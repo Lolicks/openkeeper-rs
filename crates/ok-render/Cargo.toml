@@ -18,6 +18,7 @@ bevy = { version = "0.20", default-features = false, features = [
     "bevy_ui",
     "bevy_winit",
     "bevy_window",
+    "x11",
 ] }
 ok-assets = { path = "../ok-assets" }
 ok-core = { path = "../ok-core" }

@@ -64,7 +64,7 @@ fn make_mesh(positions: Vec<[f32; 3]>, colors: Vec<[f32; 4]>, indices: Vec<u32>)
     }
     let mut mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
-        bevy::render::asset::RenderAssetUsages::RENDER_WORLD,
+        bevy::asset::RenderAssetUsages::RENDER_WORLD,
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
