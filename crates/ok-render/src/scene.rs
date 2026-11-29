@@ -168,7 +168,7 @@ impl App {
         };
         match d3d9::Renderer::new(hwnd, size.width.max(1), size.height.max(1)) {
             Ok(mut r) => {
-                log::info!("D3D9 адаптер: {}", d3d9::adapter_info());
+                log::warn!("D3D9 адаптер: {}", d3d9::adapter_info());
                 if let Some(scene) = &self.scene {
                     if let Err(e) = r.upload_scene(scene) {
                         log::error!("upload_scene: {e}");
