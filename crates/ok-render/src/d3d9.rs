@@ -12,19 +12,10 @@ use windows::Win32::Foundation::{FALSE, TRUE, HWND};
 use windows_numerics::Matrix4x4;
 use windows::Win32::Graphics::Direct3D9::*;
 
-use crate::scene::Scene;
+use crate::scene::{Scene, Vertex};
 
-/// Вершина: XYZ + цвет (D3DFVF_XYZ | D3DFVF_DIFFUSE).
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct Vertex {
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
-    pub color: u32,
-}
-
-pub const FVF: u32 = D3DFVF_XYZ | D3DFVF_DIFFUSE;
+/// Вершинный формат: XYZ + DIFFUSE + TEX1 (24 байта, вершина из scene.rs).
+pub const FVF: u32 = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1;
 
 /// Конверсия row-major матрицы в windows_numerics::Matrix4x4.
 fn to_matrix4x4(m: &Matrix) -> Matrix4x4 {
