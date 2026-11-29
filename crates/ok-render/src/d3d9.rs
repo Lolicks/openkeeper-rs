@@ -316,7 +316,9 @@ impl Renderer {
                         let tex = tex_name.as_ref().and_then(|name| {
                             if !self.textures.borrow().contains_key(name) {
                                 if let Some((w, h, px)) = textures.and_then(|c| c.get(name)) {
-                                    let _ = self.ensure_texture(name, w, h, &px);
+                                    if let Err(e) = self.ensure_texture(name, w, h, &px) {
+                                        log::error!("ensure_texture {name} ({w}x{h}): {e}");
+                                    }
                                 }
                             }
                             self.textures.borrow().get(name).cloned()
