@@ -5,6 +5,7 @@
 #[path = "loop.rs"]
 pub mod game_loop;
 
+pub mod navigation;
 pub mod world;
 
 pub use game_loop::GameLoopManager;

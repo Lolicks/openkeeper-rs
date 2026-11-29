@@ -298,23 +298,24 @@ pub const LOGIC_SYSTEM_ORDER: &[&str] = &[
 mod tests {
     use super::*;
 
-    struct Counter(u64);
+    struct Counter(Arc<AtomicU64>);
     impl GameLogicUpdatable for Counter {
         fn process_tick(&mut self, _tpf: f32) {
-            self.0 += 1;
+            self.0.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     #[test]
     fn manager_order() {
-        let mut m = GameLogicManager::new(vec![Box::new(Counter(0)), Box::new(Counter(10))]);
+        let a = Arc::new(AtomicU64::new(0));
+        let b = Arc::new(AtomicU64::new(10));
+        let mut m = GameLogicManager::new(vec![
+            Box::new(Counter(a.clone())),
+            Box::new(Counter(b.clone())),
+        ]);
         m.process_tick(0.016);
-        // Оба счётчика тикнули
-        let counts: Vec<u64> = m.systems.iter().map(|s| match s.downcast_ref::<Counter>() {
-            Some(c) => c.0,
-            None => 0,
-        }).collect();
-        assert_eq!(counts, vec![1, 11]);
+        assert_eq!(a.load(Ordering::Relaxed), 1);
+        assert_eq!(b.load(Ordering::Relaxed), 11);
     }
 
     #[test]
