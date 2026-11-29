@@ -299,7 +299,9 @@ impl App {
                     log::warn!("upload retry: {e}");
                 }
             }
-            let _ = r.render_frame(&self.camera, [0.06, 0.05, 0.08, 1.0]);
+            if let Err(e) = r.render_frame(&self.camera, [0.05, 0.15, 0.05, 1.0]) {
+                log::error!("render_frame: {e}");
+            }
 
             // Автоскриншот (автономная проверка)
             if let Some((path, delay)) = &self.shot {

@@ -271,8 +271,9 @@ impl Renderer {
 
             if self.vertex_count > 0 {
                 if let Some(vb) = &self.vertex_buffer {
-                    device.SetStreamSource(0, vb, 0, std::mem::size_of::<Vertex>() as u32).ok();
-                    device.SetFVF(FVF).ok();
+                    device.SetStreamSource(0, vb, 0, std::mem::size_of::<Vertex>() as u32)
+                        .map_err(|e| format!("SetStreamSource: {e}"))?;
+                    device.SetFVF(FVF).map_err(|e| format!("SetFVF: {e}"))?;
                     device
                         .DrawPrimitive(
                             D3DPT_TRIANGLELIST,
