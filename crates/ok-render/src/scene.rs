@@ -117,6 +117,22 @@ fn build_scene(
                 terrain.complete_resource.as_ref()
             };
             let mesh = resource.and_then(|res| meshes.get(&res.name)).map(|m| m.clone());
+            if let (Some(res), Some(Some(m))) = (resource, &resolved.get(&tid)) {
+                let mut min = [f32::MAX; 3];
+                let mut max = [f32::MIN; 3];
+                for g in &m.groups {
+                    for p in &g.positions {
+                        for i in 0..3 {
+                            min[i] = min[i].min(p[i]);
+                            max[i] = max[i].max(p[i]);
+                        }
+                    }
+                }
+                log::warn!(
+                    "mesh {} ({}): bbox min=({:.2},{:.2},{:.2}) max=({:.2},{:.2},{:.2}) групп={}",
+                    res.name, tid, min[0], min[1], min[2], max[0], max[1], max[2], m.groups.len()
+                );
+            }
             resolved.insert(tid, mesh);
         }
     }
