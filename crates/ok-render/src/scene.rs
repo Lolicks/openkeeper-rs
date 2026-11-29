@@ -14,19 +14,19 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::d3d9;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::KwdFile;
 
 #[cfg(windows)]
-use crate::d3d9::{self, Vertex};
+use crate::d3d9::{argb, Vertex};
 
 /// Приложение мира.
 struct App {
     kwd: Arc<KwdFile>,
     shot: Option<(String, f32)>,
     /// Создано окно и инициализирован рендер.
-    #[cfg(windows)]
-    renderer: Option<d3d9::Renderer>,
+    renderer: Option<crate::d3d9::Renderer>,
     window: Option<Window>,
     scene: Option<Scene>,
     camera: Camera,
@@ -80,13 +80,6 @@ fn terrain_color(terrain: &ok_assets::kwd::terrain::Terrain) -> [u8; 3] {
 
 /// Построение вершин карты из мира (порт этапа MapViewController.buildTiles).
 fn build_scene_vertices(world: &ok_game::World, kwd: &KwdFile) -> Vec<Vertex> {
-    #[cfg(not(windows))]
-    {
-        let _ = (world, kwd);
-        Vec::new()
-    }
-    #[cfg(windows)]
-    {
         let mut v = Vec::with_capacity(world.tiles.len() * 6);
         for tile in &world.tiles {
             let Some(terrain) = kwd.terrain_tiles.as_ref().and_then(|t| t.get(&tile.terrain_id)) else {
@@ -117,7 +110,7 @@ fn build_scene_vertices(world: &ok_game::World, kwd: &KwdFile) -> Vec<Vertex> {
                 let f = mix;
                 (a as f32 * (1.0 - f) + b as f32 * f).min(255.0) as u8
             };
-            let color = d3d9::argb(blend(base[0], owner[0]), blend(base[1], owner[1]), blend(base[2], owner[2]), 255);
+            let color = argb(blend(base[0], owner[0]), blend(base[1], owner[1]), blend(base[2], owner[2]), 255);
 
             let z = if is_solid {
                 0.35 // стены чуть ближе к камере
@@ -140,7 +133,6 @@ fn build_scene_vertices(world: &ok_game::World, kwd: &KwdFile) -> Vec<Vertex> {
             ]);
         }
         v
-    }
 }
 
 impl App {
@@ -302,7 +294,6 @@ impl App {
             self.camera.zoom = (self.camera.zoom * 1.05).min(200.0);
         }
 
-        #[cfg(windows)]
         if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
             if let Err(e) = r.upload_scene(scene) {
                 log::error!("upload: {e}");
@@ -328,8 +319,6 @@ impl App {
                 }
             }
         }
-        #[cfg(not(windows))]
-        let _ = (t, event_loop);
     }
 }
 

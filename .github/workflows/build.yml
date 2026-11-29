@@ -23,23 +23,9 @@ jobs:
           name: openkeeper-rs-windows-x64
           path: target/release/openkeeper-rs.exe
 
-  linux:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build release
-        run: cargo build --release
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: openkeeper-rs-linux-x64
-          path: target/release/openkeeper-rs
-
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux]
+    needs: [windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -51,3 +37,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: artifacts/**/*
+
+# Порты на другие ОС: ок, но сейчас не собираем.
+# Шов для порта готов: crates/ok-render/src/scene.rs — платформонезависимая
+# сцена (вершины/камера/ввод), d3d9.rs — Windows-бэкенд. Будущий бэкенд
+# (GL для Linux/macOS) реализует тот же интерфейс.
