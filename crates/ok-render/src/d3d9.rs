@@ -163,12 +163,12 @@ impl Renderer {
                 self.vertex_buffer = None;
                 let mut vb_out: Option<IDirect3DVertexBuffer9> = None;
                 let mut shared = windows::Win32::Foundation::HANDLE::default();
-                // MANAGED-пул: максимальная совместимость (драйвер сам решает,
-                // где лежит буфер); WRITEONLY без DYNAMIC
+                // MANAGED-пул без usage: максимальная совместимость.
+                // (WRITEONLY допустим только с DEFAULT-пулом)
                 device
                     .CreateVertexBuffer(
                         bytes_needed.max(64 * 1024),
-                        D3DUSAGE_WRITEONLY as u32,
+                        0,
                         FVF,
                         D3DPOOL_MANAGED,
                         &mut vb_out,
