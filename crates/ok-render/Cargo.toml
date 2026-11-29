@@ -9,6 +9,8 @@ description = "OpenKeeper-rs: рендер мира и эффектов"
 bevy = { version = "0.20", default-features = false, features = [
     "bevy_asset",
     "bevy_core_pipeline",
+    "bevy_pbr",
+    "bevy_log",
     "bevy_render",
     "bevy_sprite",
     "bevy_state",

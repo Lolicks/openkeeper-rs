@@ -6,7 +6,9 @@
 
 use std::sync::Arc;
 
+use bevy::pbr::StandardMaterial;
 use bevy::prelude::*;
+use bevy::render::mesh::{Indices, PrimitiveTopology};
 
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::KwdFile;
