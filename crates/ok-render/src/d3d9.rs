@@ -161,21 +161,40 @@ impl Renderer {
             };
             if recreate {
                 self.vertex_buffer = None;
+                let mut caps = D3DCAPS9::default();
+                if device.GetDeviceCaps(&mut caps).is_ok() {
+                    log::warn!(
+                        "D3D9 caps: DevCaps=0x{:08X} MaxPrimitiveCount={}",
+                        caps.DevCaps,
+                        caps.MaxPrimitiveCount
+                    );
+                }
+                let size = bytes_needed.max(64 * 1024);
                 let mut vb_out: Option<IDirect3DVertexBuffer9> = None;
                 let mut shared = windows::Win32::Foundation::HANDLE::default();
-                // MANAGED-пул без usage: максимальная совместимость.
-                // (WRITEONLY допустим только с DEFAULT-пулом)
-                device
-                    .CreateVertexBuffer(
-                        bytes_needed.max(64 * 1024),
-                        0,
-                        FVF,
-                        D3DPOOL_MANAGED,
-                        &mut vb_out,
-                        &mut shared,
-                    )
-                    .map_err(|e| format!("CreateVertexBuffer failed: {e} ({} байт)", bytes_needed.max(64 * 1024)))?;
+                // Лестница совместимости: MANAGED -> SYSTEMMEM -> DEFAULT+DYNAMIC
+                let ladder: &[(D3DPOOL, u32)] = &[
+                    (D3DPOOL_MANAGED, 0),
+                    (D3DPOOL_SYSTEMMEM, 0),
+                    (D3DPOOL_DEFAULT, (D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY) as u32),
+                ];
+                let mut last_err = String::new();
+                for (pool, usage) in ladder {
+                    match device.CreateVertexBuffer(size, *usage, FVF, *pool, &mut vb_out, &mut shared) {
+                        Ok(()) => {
+                            log::warn!("CreateVertexBuffer ok: pool={pool:?}");
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = format!("pool={pool:?}: {e}");
+                            log::warn!("CreateVertexBuffer fail {last_err}");
+                        }
+                    }
+                }
                 self.vertex_buffer = vb_out;
+                if self.vertex_buffer.is_none() {
+                    return Err(format!("ни один пул не сработал ({last_err}, {size} байт)"));
+                }
             }
 
             let vb = self.vertex_buffer.as_ref().unwrap();
