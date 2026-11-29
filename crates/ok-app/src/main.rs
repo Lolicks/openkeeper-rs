@@ -576,11 +576,15 @@ fn cmd_kmf(wad_path: &Path) -> ExitCode {
                 total_tris += tris;
                 total_verts += verts;
                 if example.is_none() && kmf.mesh.is_some() {
+                    let mesh = kmf.mesh.as_ref().unwrap();
+                    let first_geom = mesh.geoms.first().map(|g| format!("({:.3},{:.3},{:.3})", g[0], g[1], g[2])).unwrap_or("-".into());
                     example = Some(format!(
-                        "{name}: материалов={} геометрий={} спрайтов={} трис={verts}",
+                        "{name}: материалов={} геометрий={} спрайтов={} трис={verts} scale={:.3} pos=({:.2},{:.2},{:.2}) geom0={first_geom}",
                         kmf.materials.len(),
-                        kmf.mesh.as_ref().unwrap().geom_count,
-                        kmf.mesh.as_ref().unwrap().sprs_count
+                        mesh.geom_count,
+                        mesh.sprs_count,
+                        mesh.scale,
+                        mesh.pos[0], mesh.pos[1], mesh.pos[2],
                     ));
                 }
             }

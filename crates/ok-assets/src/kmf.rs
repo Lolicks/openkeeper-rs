@@ -268,8 +268,8 @@ fn parse_matl(r: &mut ByteReader, materials: &mut Vec<KmfMaterial>) -> Result<()
             m.textures.push(read_vls(r)?);
         }
         m.flag = r.read_u32()?;
-        m.brightness = r.read_u32()? as f32;
-        m.shininess = r.read_u32()? as f32;
+        m.brightness = f32::from_bits(r.read_u32()?);
+        m.shininess = f32::from_bits(r.read_u32()?);
         m.environment_mapping_texture = read_vls(r)?;
         materials.push(m);
     }
@@ -286,8 +286,12 @@ fn parse_mesh(r: &mut ByteReader) -> Result<KmfMesh, KmfError> {
     m.name = read_vls(r)?;
     m.sprs_count = r.read_u32()?;
     m.geom_count = r.read_u32()?;
-    m.pos = [r.read_u32()? as f32, r.read_u32()? as f32, r.read_u32()? as f32];
-    m.scale = r.read_u32()? as f32;
+    m.pos = [
+        f32::from_bits(r.read_u32()?),
+        f32::from_bits(r.read_u32()?),
+        f32::from_bits(r.read_u32()?),
+    ];
+    m.scale = f32::from_bits(r.read_u32()?);
     m.lod_count = r.read_u32()?;
 
     // CTRL
@@ -315,7 +319,7 @@ fn parse_mesh(r: &mut ByteReader) -> Result<KmfMesh, KmfError> {
         }
         sprite.triangle_counts = Some(triangle_counts);
         sprite.vertices_count = r.read_u32()?;
-        sprite.mm_factor = r.read_u32()? as f32;
+        sprite.mm_factor = f32::from_bits(r.read_u32()?);
         m.sprites.push(sprite);
     }
     for i in 0..m.sprs_count {
@@ -358,9 +362,9 @@ fn parse_mesh(r: &mut ByteReader) -> Result<KmfMesh, KmfError> {
     r.skip(4)?;
     for _ in 0..m.geom_count {
         m.geoms.push([
-            r.read_u32()? as f32,
-            r.read_u32()? as f32,
-            r.read_u32()? as f32,
+            f32::from_bits(r.read_u32()?),
+            f32::from_bits(r.read_u32()?),
+            f32::from_bits(r.read_u32()?),
         ]);
     }
 
@@ -380,9 +384,13 @@ fn parse_anim(r: &mut ByteReader) -> Result<KmfAnim, KmfError> {
     let index_count = r.read_u32()?;
     a.geom_count = r.read_u32()?;
     a.frame_factor_function = r.read_u32()?;
-    a.pos = [r.read_u32()? as f32, r.read_u32()? as f32, r.read_u32()? as f32];
-    a.cube_scale = r.read_u32()? as f32;
-    a.scale = r.read_u32()? as f32;
+    a.pos = [
+        f32::from_bits(r.read_u32()?),
+        f32::from_bits(r.read_u32()?),
+        f32::from_bits(r.read_u32()?),
+    ];
+    a.cube_scale = f32::from_bits(r.read_u32()?);
+    a.scale = f32::from_bits(r.read_u32()?);
     a.lod_count = r.read_u32()?;
     a.frames = frame_count;
     a.indexes = index_count;
@@ -412,7 +420,7 @@ fn parse_anim(r: &mut ByteReader) -> Result<KmfAnim, KmfError> {
         }
         sprite.triangle_counts = Some(triangle_counts);
         sprite.vertices_count = r.read_u32()?;
-        sprite.mm_factor = r.read_u32()? as f32;
+        sprite.mm_factor = f32::from_bits(r.read_u32()?);
         a.sprites.push(sprite);
     }
     for i in 0..a.sprs_count {
@@ -513,7 +521,11 @@ fn parse_grop(r: &mut ByteReader) -> Result<Vec<Grop>, KmfError> {
         r.skip(4)?;
         let mut grop = Grop::default();
         grop.name = read_vls(r)?;
-        grop.pos = [r.read_u32()? as f32, r.read_u32()? as f32, r.read_u32()? as f32];
+        grop.pos = [
+            f32::from_bits(r.read_u32()?),
+            f32::from_bits(r.read_u32()?),
+            f32::from_bits(r.read_u32()?),
+        ];
         result.push(grop);
     }
     Ok(result)
