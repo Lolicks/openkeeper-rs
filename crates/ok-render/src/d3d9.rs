@@ -195,7 +195,7 @@ impl Renderer {
                 ];
                 let mut last_err = String::new();
                 for (pool, usage) in ladder {
-                    match device.CreateVertexBuffer(size, *usage, FVF, *pool, &mut vb_out, None) {
+                    match device.CreateVertexBuffer(size, *usage, FVF, *pool, &mut vb_out, std::ptr::null_mut()) {
                         Ok(()) => {
                             log::warn!("CreateVertexBuffer ok: pool={pool:?}");
                             break;
@@ -310,7 +310,6 @@ impl Renderer {
             let (w, h) = (desc.Width, desc.Height);
 
             let mut surface_out: Option<IDirect3DSurface9> = None;
-            let mut shared = windows::Win32::Foundation::HANDLE::default();
             device
                 .CreateOffscreenPlainSurface(
                     w,
@@ -318,7 +317,7 @@ impl Renderer {
                     D3DFMT_A8R8G8B8,
                     D3DPOOL_SYSTEMMEM,
                     &mut surface_out,
-                    &mut shared,
+                    std::ptr::null_mut(),
                 )
                 .map_err(|e| format!("CreateOffscreenPlainSurface: {e}"))?;
             let sysmem = surface_out.ok_or("не создана offscreen-поверхность")?;
