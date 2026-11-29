@@ -167,6 +167,13 @@ fn build_scene(
                     Some(t) if textures.map(|c| c.has(t)).unwrap_or(false) => Some(t.clone()),
                     _ => None,
                 };
+                // Текстурные тайлы: белый diffuse (MODULATE затемнил бы текстуру);
+                // оттенок владельца добавляется на этапе света
+                let tile_color = if tex_name.is_some() {
+                    argb(255, 255, 255, 255)
+                } else {
+                    color
+                };
                 let key = tex_name.clone().unwrap_or_default();
                 let group_idx = *index_by_key.entry(key).or_insert_with(|| {
                     groups.push((tex_name, Vec::new()));
@@ -183,7 +190,7 @@ fn build_scene(
                         x: p[0] + cx,
                         y: p[1] + cy,
                         z: p[2],
-                        color,
+                        color: tile_color,
                         u: uv[0],
                         v: uv[1],
                     });
