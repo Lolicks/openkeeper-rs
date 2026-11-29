@@ -255,7 +255,7 @@ impl Renderer {
             // Матрицы: ортографическая проекция + перенос камеры
             let half_w = camera.zoom;
             let half_h = camera.zoom * (self.height as f32 / self.width as f32);
-            let proj = Matrix::ortho(-half_w, half_w, -half_h, half_h, 0.0, 10.0);
+            let proj = Matrix::ortho(-half_w, half_w, -half_h, half_h, -5.0, 10.0);
             let view = Matrix::translation(-camera.x, -camera.y, 0.0);
             let view_proj = view.mul(&proj);
             let vp_matrix = to_matrix4x4(&view_proj);
@@ -312,20 +312,17 @@ impl Renderer {
                         log::warn!(
                             "batch: tex={tex_name:?} start={start} count={count}"
                         );
-                        // ОТЛАДКА: первая текстурная партия — принудительно красная
-                        let tex = if tex_name.is_some() {
-                            let mut red = vec![0u32; 64 * 64];
-                            for px in &mut red {
-                                *px = 0xFF0000FF; // красный
+                        // Ленивое создание D3D-текстуры из кеша
+                        let tex = tex_name.as_ref().and_then(|name| {
+                            if !self.textures.borrow().contains_key(name) {
+                                if let Some((w, h, px)) = textures.and_then(|c| c.get(name)) {
+                                    if let Err(e) = self.ensure_texture(name, w, h, &px) {
+                                        log::error!("ensure_texture {name} ({w}x{h}): {e}");
+                                    }
+                                }
                             }
-                            let _ = textures;
-                            if let Err(e) = self.ensure_texture("__debug_red", 64, 64, &red) {
-                                log::error!("debug red: {e}");
-                            }
-                            self.textures.borrow().get("__debug_red").cloned()
-                        } else {
-                            None
-                        };
+                            self.textures.borrow().get(name).cloned()
+                        });
                         match &tex {
                             Some(t) => {
                                 let base: &IDirect3DBaseTexture9 = t;
