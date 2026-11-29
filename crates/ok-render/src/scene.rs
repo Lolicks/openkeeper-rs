@@ -102,7 +102,8 @@ fn build_scene(
     meshes: Option<&mut MeshCache>,
 ) -> Scene {
     // Преразрешение мешей по ресурсам terrain (один раз на имя)
-    let mut resolved: HashMap<u8, Option<MeshData>> = HashMap::new();
+    // (меш верхней поверхности, меш боковой стены) по terrain id
+    let mut resolved: HashMap<u8, (Option<MeshData>, Option<MeshData>)> = HashMap::new();
     if let Some(meshes) = meshes {
         for tile in &world.tiles {
             let tid = tile.terrain_id;
@@ -112,30 +113,27 @@ fn build_scene(
             let Some(terrain) = kwd.terrain_tiles.as_ref().and_then(|t| t.get(&tid)) else {
                 continue;
             };
-            // Порт handleTop: solid -> top_resource, остальное -> complete_resource
-            let resource = if terrain.has_flag(terrain_flag::SOLID) {
-                terrain.top_resource.as_ref()
+            // Порт handleTop/handleSide: solid -> top + side, иначе -> complete
+            if terrain.has_flag(terrain_flag::SOLID) {
+                let top = terrain
+                    .top_resource
+                    .as_ref()
+                    .and_then(|res| meshes.get(&res.name))
+                    .map(|m| m.clone());
+                let side = terrain
+                    .side_resource
+                    .as_ref()
+                    .and_then(|res| meshes.get(&res.name))
+                    .map(|m| m.clone());
+                resolved.insert(tid, (top, side));
             } else {
-                terrain.complete_resource.as_ref()
-            };
-            let mesh = resource.and_then(|res| meshes.get(&res.name)).map(|m| m.clone());
-            if let (Some(res), Some(Some(m))) = (resource, &resolved.get(&tid)) {
-                let mut min = [f32::MAX; 3];
-                let mut max = [f32::MIN; 3];
-                for g in &m.groups {
-                    for p in &g.positions {
-                        for i in 0..3 {
-                            min[i] = min[i].min(p[i]);
-                            max[i] = max[i].max(p[i]);
-                        }
-                    }
-                }
-                log::warn!(
-                    "mesh {} ({}): bbox min=({:.2},{:.2},{:.2}) max=({:.2},{:.2},{:.2}) групп={}",
-                    res.name, tid, min[0], min[1], min[2], max[0], max[1], max[2], m.groups.len()
-                );
+                let floor = terrain
+                    .complete_resource
+                    .as_ref()
+                    .and_then(|res| meshes.get(&res.name))
+                    .map(|m| m.clone());
+                resolved.insert(tid, (floor, None));
             }
-            resolved.insert(tid, mesh);
         }
     }
 
@@ -177,8 +175,62 @@ fn build_scene(
             255,
         );
 
-        // Меш terrain: группы по текстурам с переносом на тайл
-        if let Some(Some(mesh)) = resolved.get(&tile.terrain_id) {
+        // Меш terrain: группы по текстурам с переносом/поворотом на тайл
+        let (floor_mesh, side_mesh) = resolved
+            .get(&tile.terrain_id)
+            .cloned()
+            .unwrap_or((None, None));
+
+        // Выбор меша: solid -> top (+стороны), иначе -> complete (пол)
+        let mut mesh_passes: Vec<(&MeshData, f32)> = Vec::new();
+        if is_solid {
+            if let Some(m) = &floor_mesh {
+                mesh_passes.push((m, 0.0)); // верх без поворота
+            }
+        } else if let Some(m) = &floor_mesh {
+            mesh_passes.push((m, 0.0));
+        }
+
+        // Порт handleSide: стороны solid-тайла к открытым соседям
+        if is_solid {
+            if let Some(side) = &side_mesh {
+                const DIRS: [(i32, i32, f32); 4] = [
+                    (0, -1, 0.0),                  // NORTH
+                    (1, 0, -std::f32::consts::FRAC_PI_2), // EAST
+                    (0, 1, std::f32::consts::PI),  // SOUTH
+                    (-1, 0, std::f32::consts::FRAC_PI_2), // WEST
+                ];
+                for (dx, dy, angle) in DIRS {
+                    let nx = tile.x as i32 + dx;
+                    let ny = tile.y as i32 + dy;
+                    // Вне карты стена ставится (граница мира)
+                    let neighbor_solid = {
+                        let in_bounds = nx >= 0
+                            && ny >= 0
+                            && (nx as u16) < world.width
+                            && (ny as u16) < world.height;
+                        if !in_bounds {
+                            false
+                        } else {
+                            world
+                                .tile(nx as u16, ny as u16)
+                                .and_then(|t| {
+                                    kwd.terrain_tiles.as_ref().and_then(|tt| tt.get(&t.terrain_id))
+                                })
+                                .map(|t| t.has_flag(terrain_flag::SOLID))
+                                .unwrap_or(false)
+                        }
+                    };
+                    if neighbor_solid {
+                        continue;
+                    }
+                    mesh_passes.push((side, angle));
+                }
+            }
+        }
+
+        for (mesh, rotation) in &mesh_passes {
+            let (sin_a, cos_a) = rotation.sin_cos();
             for group in &mesh.groups {
                 // Текстура группы должна быть в кеше EngineTextures
                 let tex_name = match &group.texture {
@@ -199,14 +251,19 @@ fn build_scene(
                 });
                 let verts = &mut groups[group_idx].1;
 
-                // Развёртка треугольников в вершины (позиции из меша)
+                // Развёртка треугольников: поворот вокруг Z + перенос на тайл
                 for idx in &group.indices {
                     let i = *idx as usize;
                     let Some(p) = group.positions.get(i) else { continue };
                     let uv = group.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+                    let (rx, ry) = if *rotation != 0.0 {
+                        (p[0] * cos_a - p[1] * sin_a, p[0] * sin_a + p[1] * cos_a)
+                    } else {
+                        (p[0], p[1])
+                    };
                     verts.push(Vertex {
-                        x: p[0] + cx,
-                        y: p[1] + cy,
+                        x: rx + cx,
+                        y: ry + cy,
                         z: p[2],
                         color: tile_color,
                         u: uv[0],
@@ -214,7 +271,28 @@ fn build_scene(
                     });
                 }
             }
-            continue;
+        }
+
+        // Фолбэк: плоский квад только если мешей нет совсем
+        if mesh_passes.is_empty() {
+            let z = if is_solid { 0.35 } else { 0.0 };
+            let key = String::default();
+            let group_idx = *index_by_key.entry(key).or_insert_with(|| {
+                groups.push((None, Vec::new()));
+                groups.len() - 1
+            });
+            let verts = &mut groups[group_idx].1;
+
+            let (x0, x1) = (cx - 0.5, cx + 0.5);
+            let (y0, y1) = (cy - 0.5, cy + 0.5);
+            verts.extend([
+                Vertex { x: x0, y: y0, z, color, u: 0.0, v: 0.0 },
+                Vertex { x: x1, y: y1, z, color, u: 1.0, v: 1.0 },
+                Vertex { x: x1, y: y0, z, color, u: 1.0, v: 0.0 },
+                Vertex { x: x0, y: y0, z, color, u: 0.0, v: 0.0 },
+                Vertex { x: x0, y: y1, z, color, u: 0.0, v: 1.0 },
+                Vertex { x: x1, y: y1, z, color, u: 1.0, v: 1.0 },
+            ]);
         }
 
         // Фолбэк: плоский квад (нет меша/текстуры)
