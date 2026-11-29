@@ -1,8 +1,7 @@
-//! Сцена мира: геометрия тайлов, камера, цикл winit.
+//! Сцена мира: геометрия тайлов с UV, камера, цикл winit, текстуры.
 //!
-//! Порт (этап 1) `toniarts.openkeeper.view.map.MapViewController`:
-//! карта тайлов цветами terrain и владельцев; геометрия из KMF — следующий
-//! этап. Платформенный рендер — Direct3D 9 (`d3d9`).
+//! Порт (этап 1) `toniarts.openkeeper.view.map.MapViewController`.
+//! Платформенный рендер — Direct3D 9 (`d3d9`); шов под другие бэкенды.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -15,28 +14,43 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::d3d9;
+use crate::tex_cache::TextureCache;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::KwdFile;
-
-#[cfg(windows)]
-use crate::d3d9::{argb, Vertex};
 
 /// Приложение мира.
 struct App {
     kwd: Arc<KwdFile>,
-    shot: Option<(String, f32)>,
-    /// Создано окно и инициализирован рендер.
-    renderer: Option<crate::d3d9::Renderer>,
+    dk2_root: std::path::PathBuf,
+    textures: Option<TextureCache>,
+    renderer: Option<d3d9::Renderer>,
     window: Option<Window>,
     scene: Option<Scene>,
     camera: Camera,
     pressed: HashSet<PhysicalKey>,
     start: Instant,
+    shot: Option<(String, f32)>,
     shot_taken: bool,
     last_frame: Instant,
-    /// Мировые часы (сек) — логика тикается в основном потоке (этап 2 —
-    /// потоки GameLoopManager).
     world: Option<ok_game::World>,
+}
+
+/// Вершина: XYZ + цвет + UV (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Vertex {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    /// 0xAARRGGBB.
+    pub color: u32,
+    pub u: f32,
+    pub v: f32,
+}
+
+/// 0xAARRGGBB.
+pub fn argb(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
 }
 
 /// Камера (порт PlayerCamera, этап 1: ортографическая сверху).
@@ -48,12 +62,11 @@ pub struct Camera {
     pub zoom: f32,
 }
 
-/// Геометрия сцены: вершины тайлов (обновляется при изменении мира).
+/// Геометрия сцены: вершины тайлов с UV, батчи по текстуре.
 pub struct Scene {
-    #[cfg(windows)]
     pub vertices: Vec<Vertex>,
-    /// Метка времени последней перестройки.
-    pub dirty_epoch: u64,
+    /// (имя текстуры или None для плоских цветов, старт, длина в вершинах)
+    pub batches: Vec<(Option<String>, usize, usize)>,
 }
 
 /// Цвета игроков (приближение; точная палитра DK2 — отдельным этапом).
@@ -72,81 +85,115 @@ fn player_color(player_id: u8) -> [u8; 3] {
 fn terrain_color(terrain: &ok_assets::kwd::terrain::Terrain) -> [u8; 3] {
     let l = &terrain.terrain_light;
     let max = (l.red.max(l.green).max(l.blue)).max(1) as f32;
-    let f = |v: u8| -> u8 {
-        ((v as f32 / max * 0.8 + 0.15).min(1.0) * 255.0) as u8
-    };
+    let f = |v: u8| -> u8 { ((v as f32 / max * 0.8 + 0.15).min(1.0) * 255.0) as u8 };
     [f(l.red), f(l.green), f(l.blue)]
 }
 
-/// Построение вершин карты из мира (порт этапа MapViewController.buildTiles).
-fn build_scene_vertices(world: &ok_game::World, kwd: &KwdFile) -> Vec<Vertex> {
-        let mut v = Vec::with_capacity(world.tiles.len() * 6);
-        for tile in &world.tiles {
-            let Some(terrain) = kwd.terrain_tiles.as_ref().and_then(|t| t.get(&tile.terrain_id)) else {
-                continue;
-            };
+/// Построение сцены: квады с UV, батчи по текстуре terrain
+/// (complete_resource/top_resource + "MM0", как ConvertTextures).
+fn build_scene(
+    world: &ok_game::World,
+    kwd: &KwdFile,
+    textures: Option<&mut TextureCache>,
+) -> Scene {
+    let mut groups: Vec<(Option<String>, Vec<Vertex>)> = Vec::new();
+    let mut index_by_key: std::collections::HashMap<String, usize> = Default::default();
 
-            let cx = tile.x as f32 - world.width as f32 / 2.0 + 0.5;
-            let cy = tile.y as f32 - world.height as f32 / 2.0 + 0.5;
+    for tile in &world.tiles {
+        let Some(terrain) = kwd
+            .terrain_tiles
+            .as_ref()
+            .and_then(|t| t.get(&tile.terrain_id))
+        else {
+            continue;
+        };
 
-            let is_solid = terrain.has_flag(terrain_flag::SOLID);
-            let is_room = terrain.has_flag(terrain_flag::ROOM);
-            let base = terrain_color(terrain);
-            let owner = player_color(tile.owner_id);
-            let water = terrain.has_flag(terrain_flag::WATER);
-            let lava = terrain.has_flag(terrain_flag::LAVA);
+        let cx = tile.x as f32 - world.width as f32 / 2.0 + 0.5;
+        let cy = tile.y as f32 - world.height as f32 / 2.0 + 0.5;
 
-            // Цвет: base с оттенком владельца на ownable поверхностях
-            let mix = if is_room
-                || (!is_solid
-                    && tile.owner_id > 0
-                    && tile.owner_id != ok_game::world::NEUTRAL_PLAYER_ID)
-            {
-                0.55
-            } else {
-                0.0
-            };
-            let blend = |a: u8, b: u8| -> u8 {
-                let f = mix;
-                (a as f32 * (1.0 - f) + b as f32 * f).min(255.0) as u8
-            };
-            let color = argb(blend(base[0], owner[0]), blend(base[1], owner[1]), blend(base[2], owner[2]), 255);
+        let is_solid = terrain.has_flag(terrain_flag::SOLID);
+        let is_room = terrain.has_flag(terrain_flag::ROOM);
+        let base = terrain_color(terrain);
+        let owner = player_color(tile.owner_id);
 
-            let z = if is_solid {
-                0.35 // стены чуть ближе к камере
-            } else if water || lava {
-                0.1
-            } else {
-                0.0
-            };
+        // Оттенок владельца на ownable поверхностях
+        let mix = if is_room
+            || (!is_solid && tile.owner_id > 0 && tile.owner_id != ok_game::world::NEUTRAL_PLAYER_ID)
+        {
+            0.55
+        } else {
+            0.0
+        };
+        let blend = |a: u8, b: u8| -> u8 {
+            let f = mix;
+            (a as f32 * (1.0 - f) + b as f32 * f).min(255.0) as u8
+        };
+        let color = argb(
+            blend(base[0], owner[0]),
+            blend(base[1], owner[1]),
+            blend(base[2], owner[2]),
+            255,
+        );
 
-            // Квад: два треугольника (6 вершин), LH-порядок по часовой
-            let (x0, x1) = (cx - 0.5, cx + 0.5);
-            let (y0, y1) = (cy - 0.5, cy + 0.5);
-            v.extend([
-                Vertex { x: x0, y: y0, z, color },
-                Vertex { x: x1, y: y1, z, color },
-                Vertex { x: x1, y: y0, z, color },
-                Vertex { x: x0, y: y0, z, color },
-                Vertex { x: x0, y: y1, z, color },
-                Vertex { x: x1, y: y1, z, color },
-            ]);
+        let z = if is_solid { 0.35 } else { 0.0 };
+
+        // Текстура: complete_resource -> top_resource (+MM0), только те,
+        // что есть в кеше EngineTextures
+        let mut tex_name: Option<String> = None;
+        if let Some(cache) = textures.as_deref() {
+            for res in [&terrain.complete_resource, &terrain.top_resource] {
+                if let Some(res) = res {
+                    let cand = format!("{}MM0", res.name);
+                    if cache.has(&cand) {
+                        tex_name = Some(cand);
+                        break;
+                    }
+                }
+            }
         }
-        v
+
+        let key = tex_name.clone().unwrap_or_default();
+        let group_idx = *index_by_key.entry(key.clone()).or_insert_with(|| {
+            groups.push((tex_name.clone(), Vec::new()));
+            groups.len() - 1
+        });
+        let verts = &mut groups[group_idx].1;
+
+        let (x0, x1) = (cx - 0.5, cx + 0.5);
+        let (y0, y1) = (cy - 0.5, cy + 0.5);
+        verts.extend([
+            Vertex { x: x0, y: y0, z, color, u: 0.0, v: 0.0 },
+            Vertex { x: x1, y: y1, z, color, u: 1.0, v: 1.0 },
+            Vertex { x: x1, y: y0, z, color, u: 1.0, v: 0.0 },
+            Vertex { x: x0, y: y0, z, color, u: 0.0, v: 0.0 },
+            Vertex { x: x0, y: y1, z, color, u: 0.0, v: 1.0 },
+            Vertex { x: x1, y: y1, z, color, u: 1.0, v: 1.0 },
+        ]);
+    }
+
+    let mut vertices = Vec::new();
+    let mut batches = Vec::new();
+    for (tex, mut verts) in groups {
+        let start = vertices.len();
+        let count = verts.len();
+        vertices.append(&mut verts);
+        batches.push((tex, start, count));
+    }
+    Scene { vertices, batches }
 }
 
 impl App {
     fn rebuild_scene(&mut self) {
         if let Some(world) = &self.world {
-            let vertices = build_scene_vertices(world, &self.kwd);
-            self.scene = Some(Scene {
-                vertices,
-                dirty_epoch: 0,
-            });
+            let scene = build_scene(world, &self.kwd, self.textures.as_mut());
+            self.scene = Some(scene);
+            // Новая сцена — заново зальётся в буфер
+            if let Some(r) = &mut self.renderer {
+                r.invalidate_scene();
+            }
         }
     }
 
-    #[cfg(windows)]
     fn init_renderer(&mut self, window: &Window) {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let size = window.inner_size();
@@ -170,8 +217,7 @@ impl App {
             Ok(r) => {
                 log::warn!("D3D9 адаптер: {}", d3d9::adapter_info());
                 self.renderer = Some(r);
-                // Сцена зальётся на первом RedrawRequested (окно уже показано —
-                // старые драйверы Intel не принимают буферы до показа окна)
+                // Сцена зальётся на первом RedrawRequested (окно уже показано)
             }
             Err(e) => {
                 log::error!("D3D9 init: {e}");
@@ -189,6 +235,14 @@ impl ApplicationHandler for App {
         match event_loop.create_window(attrs) {
             Ok(window) => {
                 self.window = Some(window);
+                // Текстурный кеш (runtime-версия AssetsConverter.TEXTURES)
+                match TextureCache::open(&self.dk2_root) {
+                    Ok(t) => {
+                        log::warn!("TextureCache: {} текстур", t.len());
+                        self.textures = Some(t);
+                    }
+                    Err(e) => log::warn!("TextureCache недоступен: {e}"),
+                }
                 // Мир из kwd (порт new MapData + loadRooms)
                 let player_ids: Vec<u8> = self
                     .kwd
@@ -203,13 +257,9 @@ impl ApplicationHandler for App {
                     zoom: 32.0,
                 };
                 self.rebuild_scene();
-                #[cfg(windows)]
-                {
-                    // Окно уже создано; рендер инициализируем по клону HWND
-                    if let Some(w) = self.window.take() {
-                        self.init_renderer(&w);
-                        self.window = Some(w);
-                    }
+                if let Some(w) = self.window.take() {
+                    self.init_renderer(&w);
+                    self.window = Some(w);
                 }
             }
             Err(e) => {
@@ -237,13 +287,8 @@ impl ApplicationHandler for App {
                     self.pressed.remove(&event.physical_key);
                 }
             }
-            #[cfg(windows)]
-            WindowEvent::Resized(size) => {
-                // Перестройка сцены под новый размер (DeviceReset — на этапе 2)
-                if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
-                    let _ = r.upload_scene(scene);
-                }
-                let _ = size;
+            WindowEvent::Resized(_size) => {
+                // DeviceReset — этап 2
             }
             WindowEvent::RedrawRequested => {
                 self.frame(event_loop);
@@ -270,16 +315,24 @@ impl App {
         let speed = self.camera.zoom * 1.2;
         let mut dx = 0.0f32;
         let mut dy = 0.0f32;
-        if self.pressed.contains(&PhysicalKey::Code(KeyCode::KeyW)) || self.pressed.contains(&PhysicalKey::Code(KeyCode::ArrowUp)) {
+        if self.pressed.contains(&PhysicalKey::Code(KeyCode::KeyW))
+            || self.pressed.contains(&PhysicalKey::Code(KeyCode::ArrowUp))
+        {
             dy += 1.0;
         }
-        if self.pressed.contains(&PhysicalKey::Code(KeyCode::KeyS)) || self.pressed.contains(&PhysicalKey::Code(KeyCode::ArrowDown)) {
+        if self.pressed.contains(&PhysicalKey::Code(KeyCode::KeyS))
+            || self.pressed.contains(&PhysicalKey::Code(KeyCode::ArrowDown))
+        {
             dy -= 1.0;
         }
-        if self.pressed.contains(&PhysicalKey::Code(KeyCode::KeyA)) || self.pressed.contains(&PhysicalKey::Code(KeyCode::ArrowLeft)) {
+        if self.pressed.contains(&PhysicalKey::Code(KeyCode::KeyA))
+            || self.pressed.contains(&PhysicalKey::Code(KeyCode::ArrowLeft))
+        {
             dx -= 1.0;
         }
-        if self.pressed.contains(&PhysicalKey::Code(KeyCode::KeyD)) || self.pressed.contains(&PhysicalKey::Code(KeyCode::ArrowRight)) {
+        if self.pressed.contains(&PhysicalKey::Code(KeyCode::KeyD))
+            || self.pressed.contains(&PhysicalKey::Code(KeyCode::ArrowRight))
+        {
             dx += 1.0;
         }
         self.camera.x += dx * speed * dt;
@@ -293,13 +346,14 @@ impl App {
 
         if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
             if !r.scene_uploaded {
-                // Повторяем до успеха: старые драйверы могут отказывать до
-                // показа окна; на успехе логируем один раз
+                // Повторяем до успеха (старые драйверы отказывают до показа окна)
                 if let Err(e) = r.upload_scene(scene) {
                     log::warn!("upload retry: {e}");
                 }
             }
-            if let Err(e) = r.render_frame(&self.camera, [0.05, 0.15, 0.05, 1.0]) {
+            if let Err(e) =
+                r.render_frame(&self.camera, scene, self.textures.as_ref(), [0.05, 0.15, 0.05, 1.0])
+            {
                 log::error!("render_frame: {e}");
             }
 
@@ -326,7 +380,12 @@ impl App {
 }
 
 /// Сохранение RGBA в PNG.
-pub fn save_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+pub fn save_png(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::BufWriter;
     let file = std::fs::File::create(path)?;
     let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
@@ -338,10 +397,12 @@ pub fn save_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) ->
 }
 
 /// Запуск сцены мира.
-pub fn run(kwd: Arc<KwdFile>, shot: Option<(String, f32)>) {
+pub fn run(kwd: Arc<KwdFile>, dk2_root: std::path::PathBuf, shot: Option<(String, f32)>) {
     let event_loop = EventLoop::new().expect("event loop");
     let mut app = App {
         kwd,
+        dk2_root,
+        textures: None,
         shot,
         renderer: None,
         window: None,

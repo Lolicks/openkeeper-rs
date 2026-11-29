@@ -7,11 +7,16 @@
 //! Порт: `toniarts.openkeeper.view.*` (этап 1 — карта тайлами).
 
 pub mod scene;
+pub mod tex_cache;
 
 #[cfg(windows)]
 pub mod d3d9;
 
 /// Запуск мира: окно + рендер + ввод (порт Main.startup, этап 1).
-pub fn run_world(kwd: std::sync::Arc<ok_assets::kwd::KwdFile>, shot: Option<(String, f32)>) {
-    scene::run(kwd, shot);
+pub fn run_world(
+    kwd: std::sync::Arc<ok_assets::kwd::KwdFile>,
+    dk2_root: std::path::PathBuf,
+    shot: Option<(String, f32)>,
+) {
+    scene::run(kwd, dk2_root, shot);
 }

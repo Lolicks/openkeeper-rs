@@ -7,6 +7,7 @@
 
 #![cfg(windows)]
 
+use std::cell::RefCell;
 use windows::Win32::Foundation::{FALSE, TRUE, HWND};
 use windows_numerics::Matrix4x4;
 use windows::Win32::Graphics::Direct3D9::*;
@@ -101,6 +102,8 @@ pub struct Renderer {
     height: u32,
     /// Сцена успешно залита (для повторных попыток в scene.rs).
     pub scene_uploaded: bool,
+    /// Кеш D3D-текстур по имени.
+    textures: RefCell<std::collections::HashMap<String, IDirect3DTexture9>>,
 }
 
 impl Renderer {
@@ -157,6 +160,7 @@ impl Renderer {
                 width,
                 height,
                 scene_uploaded: false,
+                textures: RefCell::new(std::collections::HashMap::new()),
             })
         }
     }
@@ -228,10 +232,12 @@ impl Renderer {
         Ok(())
     }
 
-    /// Кадр: очистка, матрицы, отрисовка, Present.
+    /// Кадр: очистка, матрицы, батчи по текстурам, Present.
     pub fn render_frame(
         &mut self,
         camera: &crate::scene::Camera,
+        scene: &Scene,
+        textures: Option<&crate::tex_cache::TextureCache>,
         clear: [f32; 4],
     ) -> Result<(), String> {
         let device = self.device.as_ref().ok_or("no device")?;
@@ -270,18 +276,73 @@ impl Renderer {
             device.SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE.0 as u32).ok();
             device.SetRenderState(D3DRS_ZENABLE, TRUE.0 as u32).ok();
 
+            // Текстурные стейты: MODULATE(текстура, diffuse), альфатест для вырезов
+            device
+                .SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE.0 as u32)
+                .ok();
+            device
+                .SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE as u32)
+                .ok();
+            device
+                .SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE as u32)
+                .ok();
+            device
+                .SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32)
+                .ok();
+            device
+                .SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE as u32)
+                .ok();
+            device
+                .SetRenderState(D3DRS_ALPHATESTENABLE, TRUE.0 as u32)
+                .ok();
+            device
+                .SetRenderState(D3DRS_ALPHAREF, 128u32)
+                .ok();
+            device
+                .SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL.0 as u32)
+                .ok();
+
             if self.vertex_count > 0 {
                 if let Some(vb) = &self.vertex_buffer {
-                    device.SetStreamSource(0, vb, 0, std::mem::size_of::<Vertex>() as u32)
+                    device
+                        .SetStreamSource(0, vb, 0, std::mem::size_of::<Vertex>() as u32)
                         .map_err(|e| format!("SetStreamSource: {e}"))?;
                     device.SetFVF(FVF).map_err(|e| format!("SetFVF: {e}"))?;
-                    device
-                        .DrawPrimitive(
-                            D3DPT_TRIANGLELIST,
-                            0,
-                            (self.vertex_count / 3) as u32,
-                        )
-                        .map_err(|e| format!("DrawPrimitive: {e}"))?;
+
+                    // Батчи по текстурам; разрешение текстур заранее
+                    for (tex_name, start, count) in &scene.batches {
+                        if *count == 0 {
+                            continue;
+                        }
+                        // Ленивое создание D3D-текстуры из кеша
+                        let tex = tex_name.as_ref().and_then(|name| {
+                            if !self.textures.borrow().contains_key(name) {
+                                if let Some((w, h, px)) = textures.and_then(|c| c.get(name)) {
+                                    let _ = self.ensure_texture(name, w, h, &px);
+                                }
+                            }
+                            self.textures.borrow().get(name).cloned()
+                        });
+                        match &tex {
+                            Some(t) => {
+                                let base: &IDirect3DBaseTexture9 = t;
+                                device
+                                    .SetTexture(0, base)
+                                    .map_err(|e| format!("SetTexture: {e}"))?;
+                            }
+                            None => {
+                                device.SetTexture(0, None).ok();
+                            }
+                        }
+                        device
+                            .DrawPrimitive(
+                                D3DPT_TRIANGLELIST,
+                                *start as u32,
+                                (*count / 3) as u32,
+                            )
+                            .map_err(|e| format!("DrawPrimitive: {e}"))?;
+                    }
+                    device.SetTexture(0, None).ok();
                 }
             }
 
@@ -296,6 +357,47 @@ impl Renderer {
                 .map_err(|e| format!("Present: {e}"))?;
         }
         Ok(())
+    }
+
+    /// D3D-текстура по имени (создаётся лениво из кеша EngineTextures).
+    fn ensure_texture(
+        &self,
+        name: &str,
+        w: u32,
+        h: u32,
+        pixels: &[u32],
+    ) -> Result<IDirect3DTexture9, String> {
+        if let Some(t) = self.textures.borrow().get(name) {
+            return Ok(t.clone());
+        }
+        let device = self.device.as_ref().ok_or("no device")?;
+        unsafe {
+            let mut tex_out: Option<IDirect3DTexture9> = None;
+            device
+                .CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &mut tex_out, std::ptr::null_mut())
+                .map_err(|e| format!("CreateTexture {name}: {e}"))?;
+            let tex = tex_out.ok_or("CreateTexture не вернул текстуру")?;
+            let mut rect = D3DLOCKED_RECT::default();
+            tex.LockRect(0, &mut rect, std::ptr::null(), 0)
+                .map_err(|e| format!("LockRect {name}: {e}"))?;
+            let pitch = rect.Pitch as usize;
+            let dst = rect.pBits as *mut u8;
+            for y in 0..h as usize {
+                let row = dst.add(y * pitch) as *mut u32;
+                let src_row = &pixels[y * w as usize..(y + 1) * w as usize];
+                for (x, px) in src_row.iter().enumerate() {
+                    *row.add(x) = *px;
+                }
+            }
+            tex.UnlockRect(0).ok();
+            self.textures.borrow_mut().insert(name.to_string(), tex.clone());
+            Ok(tex)
+        }
+    }
+
+    /// Сброс заливки сцены (после перестройки мира).
+    pub fn invalidate_scene(&mut self) {
+        self.scene_uploaded = false;
     }
 
     /// Скриншот: GetRenderTargetData → PNG-совместимые RGBA пиксели.

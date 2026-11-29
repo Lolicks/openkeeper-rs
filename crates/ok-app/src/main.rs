@@ -863,7 +863,7 @@ fn cmd_render(kwd_path: &Path, config: &Config, shot: Option<(String, f32)>) -> 
         kwd.map.as_ref().unwrap().height
     );
 
-    ok_render::run_world(std::sync::Arc::new(kwd), shot);
+    ok_render::run_world(std::sync::Arc::new(kwd), config.dk2_path.clone(), shot);
     ExitCode::SUCCESS
 }
 
