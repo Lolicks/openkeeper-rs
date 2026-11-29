@@ -1,7 +1,11 @@
 //! Игровая логика OpenKeeper-rs.
 //!
-//! Порт: `toniarts.openkeeper.game.*` — мир, комнаты, claim/урон тайлов.
+//! Порт: `toniarts.openkeeper.game.*` — мир, комнаты, игровой цикл.
+
+#[path = "loop.rs"]
+pub mod game_loop;
 
 pub mod world;
 
+pub use game_loop::GameLoopManager;
 pub use world::World;

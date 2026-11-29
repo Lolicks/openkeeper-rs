@@ -860,19 +860,7 @@ fn cmd_render(kwd_path: &Path, config: &Config, shot: Option<(String, f32)>) -> 
         kwd.map.as_ref().unwrap().height
     );
 
-    let mut app = bevy::app::App::new();
-    app.add_plugins(bevy::DefaultPlugins.set(bevy::window::WindowPlugin {
-        primary_window: Some(bevy::window::Window {
-            title: "OpenKeeper-rs".into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }))
-    .add_plugins(map_view::OkWorldPlugin {
-        kwd: std::sync::Arc::new(kwd),
-        shot,
-    });
-    app.run();
+    ok_render::run_world(std::sync::Arc::new(kwd), shot);
     ExitCode::SUCCESS
 }
 
