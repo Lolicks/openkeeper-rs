@@ -56,13 +56,33 @@ fn main() -> ExitCode {
 
     match rest.first().map(String::as_str) {
         None => default_report(&config),
-        Some("render") => match rest.get(1) {
-            Some(k) => cmd_render(Path::new(k), &config),
-            None => {
-                eprintln!("Использование: openkeeper-rs render <уровень.kwd>");
-                ExitCode::FAILURE
+        Some("render") => {
+            // render <map> [--shot <png> <задержка>]
+            let pos = rest.iter().position(|a| a == "--shot");
+            let shot = match pos {
+                Some(i) => match (rest.get(i + 1), rest.get(i + 2)) {
+                    (Some(p), Some(d)) => match d.parse::<f32>() {
+                        Ok(d) => Some((p.clone(), d)),
+                        Err(_) => {
+                            eprintln!("--shot: задержка должна быть числом");
+                            return ExitCode::FAILURE;
+                        }
+                    },
+                    _ => {
+                        eprintln!("--shot требует <png> <задержка-сек>");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            match rest.get(1) {
+                Some(k) => cmd_render(Path::new(k), &config, shot),
+                None => {
+                    eprintln!("Использование: openkeeper-rs render <уровень.kwd> [--shot <png> <задержка>]");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Some("list") => match rest.get(1) {
             Some(w) => cmd_list(Path::new(w)),
             None => {
@@ -813,8 +833,8 @@ fn cmd_spr(path: &Path, out_dir: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Запуск рендера карты: `render <уровень.kwd>`.
-fn cmd_render(kwd_path: &Path, config: &Config) -> ExitCode {
+/// Запуск рендера карты: `render <уровень.kwd> [--shot <png> <задержка>]`.
+fn cmd_render(kwd_path: &Path, config: &Config, shot: Option<(String, f32)>) -> ExitCode {
     use ok_render::map_view;
 
     let mut kwd = match KwdLevel::load(kwd_path) {
@@ -850,8 +870,8 @@ fn cmd_render(kwd_path: &Path, config: &Config) -> ExitCode {
     }))
     .add_plugins(map_view::OkWorldPlugin {
         kwd: std::sync::Arc::new(kwd),
+        shot,
     });
-    map_view::spawn_camera(&mut app.world_mut().spawn_empty().commands());
     app.run();
     ExitCode::SUCCESS
 }

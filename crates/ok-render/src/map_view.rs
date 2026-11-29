@@ -23,6 +23,15 @@ pub struct CameraPan {
     pub speed: f32,
 }
 
+/// Ресурс: авто-скриншот для автономной проверки (путь + задержка, сек).
+#[derive(Resource)]
+pub struct AutoShot {
+    pub path: String,
+    pub delay: f32,
+    pub exit_after: f32,
+    taken: bool,
+}
+
 /// Цвета игроков (приближение; точная палитра DK2 — отдельным этапом).
 fn player_color(player_id: u8) -> [f32; 3] {
     match player_id {
@@ -47,24 +56,17 @@ fn terrain_color(terrain: &ok_assets::kwd::terrain::Terrain) -> [f32; 3] {
 }
 
 /// Один mesh с вершинными цветами.
-fn make_mesh(
-    positions: Vec<[f32; 3]>,
-    colors: Vec<[f32; 4]>,
-    indices: Vec<u32>,
-) -> Option<Mesh> {
+fn make_mesh(positions: Vec<[f32; 3]>, colors: Vec<[f32; 4]>, indices: Vec<u32>) -> Option<Mesh> {
     if positions.is_empty() {
         return None;
     }
     let mut mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
-        bevy::asset::RenderAssetUsages::RENDER_WORLD,
+        bevy::render::asset::RenderAssetUsages::RENDER_WORLD,
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-    mesh.insert_attribute(
-        Mesh::ATTRIBUTE_NORMAL,
-        vec![[0.0, 1.0, 0.0]; colors.len()],
-    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; colors.len()]);
     mesh.insert_indices(Indices::U32(indices));
     Some(mesh)
 }
@@ -141,7 +143,7 @@ pub fn build_map_meshes(kwd: &KwdFile) -> Option<(Mesh, Option<Mesh>)> {
     Some((floor, wall))
 }
 
-/// Система: спавн мира карты.
+/// Система: спавн мира карты и камеры.
 pub fn setup_map(
     map: Res<OkMap>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -169,6 +171,18 @@ pub fn setup_map(
             MeshMaterial3d(materials.add(unlit())),
         ));
     }
+
+    // Камера уровня: ортографическая, сверху (порт PlayerCamera, этап 1)
+    commands.spawn((
+        Camera3d::default(),
+        Transform::from_xyz(0.0, 60.0, 0.0).looking_at(Vec3::ZERO, Vec3::Y),
+        Projection::from(OrthographicProjection {
+            scale: 40.0,
+            near: 0.1,
+            far: 300.0,
+            ..OrthographicProjection::default_3d()
+        }),
+    ));
 
     info!("Мир карты заспавнен");
 }
@@ -202,7 +216,6 @@ pub fn camera_pan(
         transform.translation.z += dir.y * pan.speed * time.delta_secs();
     }
 
-    // Зум для ортографической проекции
     if let Projection::Orthographic(ortho) = projection.as_mut() {
         if keys.pressed(KeyCode::PageUp) {
             ortho.scale = (ortho.scale * 0.95).max(4.0);
@@ -210,6 +223,28 @@ pub fn camera_pan(
         if keys.pressed(KeyCode::PageDown) {
             ortho.scale = (ortho.scale * 1.05).min(200.0);
         }
+    }
+}
+
+/// Система: авто-скриншот и выход (автономная проверка рендера).
+pub fn auto_shot(
+    time: Res<Time>,
+    mut shot: ResMut<AutoShot>,
+    mut commands: Commands,
+) {
+    let t = time.elapsed_secs();
+    if !shot.taken && t >= shot.delay {
+        shot.taken = true;
+        info!("Автоскриншот -> {}", shot.path);
+        commands
+            .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
+            .observe(
+                bevy::render::view::screenshot::save_to_disk(shot.path.clone()),
+            );
+    }
+    if shot.taken && t >= shot.delay + shot.exit_after {
+        info!("Выход после скриншота");
+        std::process::exit(0);
     }
 }
 
@@ -223,6 +258,8 @@ pub fn exit_on_escape(keys: Res<ButtonInput<KeyCode>>) {
 /// Плагин мира OpenKeeper.
 pub struct OkWorldPlugin {
     pub kwd: Arc<KwdFile>,
+    /// Путь к скриншоту (None — окно живёт до ESC).
+    pub shot: Option<(String, f32)>,
 }
 
 impl Plugin for OkWorldPlugin {
@@ -233,19 +270,15 @@ impl Plugin for OkWorldPlugin {
         .insert_resource(CameraPan { speed: 12.0 })
         .add_systems(Startup, setup_map)
         .add_systems(Update, (camera_pan, exit_on_escape));
-    }
-}
 
-/// Камера уровня: ортографическая, сверху (порт PlayerCamera, этап 1).
-pub fn spawn_camera(commands: &mut Commands) {
-    commands.spawn((
-        Camera3d::default(),
-        Transform::from_xyz(0.0, 60.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
-        Projection::from(OrthographicProjection {
-            scale: 40.0,
-            near: 0.1,
-            far: 200.0,
-            ..OrthographicProjection::default_3d()
-        }),
-    ));
+        if let Some((path, delay)) = &self.shot {
+            app.insert_resource(AutoShot {
+                path: path.clone(),
+                delay: *delay,
+                exit_after: 1.5,
+                taken: false,
+            })
+            .add_systems(Update, auto_shot);
+        }
+    }
 }
