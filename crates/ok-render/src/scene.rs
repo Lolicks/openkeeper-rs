@@ -3,7 +3,7 @@
 //! Порт (этап 1) `toniarts.openkeeper.view.map.MapViewController`.
 //! Платформенный рендер — Direct3D 9 (`d3d9`); шов под другие бэкенды.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,6 +14,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::d3d9;
+use crate::mesh_cache::{MeshCache, MeshData};
 use crate::tex_cache::TextureCache;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::KwdFile;
@@ -23,6 +24,7 @@ struct App {
     kwd: Arc<KwdFile>,
     dk2_root: std::path::PathBuf,
     textures: Option<TextureCache>,
+    meshes: Option<MeshCache>,
     renderer: Option<d3d9::Renderer>,
     window: Option<Window>,
     scene: Option<Scene>,
@@ -94,8 +96,31 @@ fn terrain_color(terrain: &ok_assets::kwd::terrain::Terrain) -> [u8; 3] {
 fn build_scene(
     world: &ok_game::World,
     kwd: &KwdFile,
-    textures: Option<&mut TextureCache>,
+    textures: Option<&TextureCache>,
+    meshes: Option<&mut MeshCache>,
 ) -> Scene {
+    // Преразрешение мешей по ресурсам terrain (один раз на имя)
+    let mut resolved: HashMap<u8, Option<MeshData>> = HashMap::new();
+    if let Some(meshes) = meshes {
+        for tile in &world.tiles {
+            let tid = tile.terrain_id;
+            if resolved.contains_key(&tid) {
+                continue;
+            }
+            let Some(terrain) = kwd.terrain_tiles.as_ref().and_then(|t| t.get(&tid)) else {
+                continue;
+            };
+            // Порт handleTop: solid -> top_resource, остальное -> complete_resource
+            let resource = if terrain.has_flag(terrain_flag::SOLID) {
+                terrain.top_resource.as_ref()
+            } else {
+                terrain.complete_resource.as_ref()
+            };
+            let mesh = resource.and_then(|res| meshes.get(&res.name)).map(|m| m.clone());
+            resolved.insert(tid, mesh);
+        }
+    }
+
     let mut groups: Vec<(Option<String>, Vec<Vertex>)> = Vec::new();
     let mut index_by_key: std::collections::HashMap<String, usize> = Default::default();
 
@@ -116,7 +141,6 @@ fn build_scene(
         let base = terrain_color(terrain);
         let owner = player_color(tile.owner_id);
 
-        // Оттенок владельца на ownable поверхностях
         let mix = if is_room
             || (!is_solid && tile.owner_id > 0 && tile.owner_id != ok_game::world::NEUTRAL_PLAYER_ID)
         {
@@ -135,26 +159,44 @@ fn build_scene(
             255,
         );
 
-        let z = if is_solid { 0.35 } else { 0.0 };
+        // Меш terrain: группы по текстурам с переносом на тайл
+        if let Some(Some(mesh)) = resolved.get(&tile.terrain_id) {
+            for group in &mesh.groups {
+                // Текстура группы должна быть в кеше EngineTextures
+                let tex_name = match &group.texture {
+                    Some(t) if textures.map(|c| c.has(t)).unwrap_or(false) => Some(t.clone()),
+                    _ => None,
+                };
+                let key = tex_name.clone().unwrap_or_default();
+                let group_idx = *index_by_key.entry(key).or_insert_with(|| {
+                    groups.push((tex_name, Vec::new()));
+                    groups.len() - 1
+                });
+                let verts = &mut groups[group_idx].1;
 
-        // Текстура: complete_resource -> top_resource (+MM0), только те,
-        // что есть в кеше EngineTextures
-        let mut tex_name: Option<String> = None;
-        if let Some(cache) = textures.as_deref() {
-            for res in [&terrain.complete_resource, &terrain.top_resource] {
-                if let Some(res) = res {
-                    let cand = format!("{}MM0", res.name);
-                    if cache.has(&cand) {
-                        tex_name = Some(cand);
-                        break;
-                    }
+                // Развёртка треугольников в вершины (позиции из меша)
+                for idx in &group.indices {
+                    let i = *idx as usize;
+                    let Some(p) = group.positions.get(i) else { continue };
+                    let uv = group.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+                    verts.push(Vertex {
+                        x: p[0] + cx,
+                        y: p[1] + cy,
+                        z: p[2],
+                        color,
+                        u: uv[0],
+                        v: uv[1],
+                    });
                 }
             }
+            continue;
         }
 
-        let key = tex_name.clone().unwrap_or_default();
+        // Фолбэк: плоский квад (нет меша/текстуры)
+        let z = if is_solid { 0.35 } else { 0.0 };
+        let key = String::default();
         let group_idx = *index_by_key.entry(key.clone()).or_insert_with(|| {
-            groups.push((tex_name.clone(), Vec::new()));
+            groups.push((None, Vec::new()));
             groups.len() - 1
         });
         let verts = &mut groups[group_idx].1;
@@ -182,10 +224,11 @@ fn build_scene(
     Scene { vertices, batches }
 }
 
+
 impl App {
     fn rebuild_scene(&mut self) {
         if let Some(world) = &self.world {
-            let scene = build_scene(world, &self.kwd, self.textures.as_mut());
+            let scene = build_scene(world, &self.kwd, self.textures.as_ref(), self.meshes.as_mut());
             self.scene = Some(scene);
             // Новая сцена — заново зальётся в буфер
             if let Some(r) = &mut self.renderer {
@@ -242,6 +285,10 @@ impl ApplicationHandler for App {
                         self.textures = Some(t);
                     }
                     Err(e) => log::warn!("TextureCache недоступен: {e}"),
+                }
+                match MeshCache::open(&self.dk2_root.join("Data").join("Meshes.WAD")) {
+                    Ok(m) => self.meshes = Some(m),
+                    Err(e) => log::warn!("MeshCache недоступен: {e}"),
                 }
                 // Мир из kwd (порт new MapData + loadRooms)
                 let player_ids: Vec<u8> = self
@@ -403,6 +450,7 @@ pub fn run(kwd: Arc<KwdFile>, dk2_root: std::path::PathBuf, shot: Option<(String
         kwd,
         dk2_root,
         textures: None,
+        meshes: None,
         shot,
         renderer: None,
         window: None,
