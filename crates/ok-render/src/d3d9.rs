@@ -309,11 +309,18 @@ impl Renderer {
                         .map_err(|e| format!("SetStreamSource: {e}"))?;
                     device.SetFVF(FVF).map_err(|e| format!("SetFVF: {e}"))?;
 
-                    // Батчи по текстурам; разрешение текстур заранее
+                    log::warn!(
+                        "draw: вершин={} батчей={}",
+                        self.vertex_count,
+                        scene.batches.len()
+                    );
                     for (tex_name, start, count) in &scene.batches {
                         if *count == 0 {
                             continue;
                         }
+                        log::warn!(
+                            "batch: tex={tex_name:?} start={start} count={count}"
+                        );
                         // Ленивое создание D3D-текстуры из кеша
                         let tex = tex_name.as_ref().and_then(|name| {
                             if !self.textures.borrow().contains_key(name) {
