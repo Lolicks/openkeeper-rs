@@ -187,7 +187,6 @@ impl Renderer {
                 }
                 let size = bytes_needed.max(64 * 1024);
                 let mut vb_out: Option<IDirect3DVertexBuffer9> = None;
-                let mut shared = windows::Win32::Foundation::HANDLE::default();
                 // Лестница совместимости: MANAGED -> SYSTEMMEM -> DEFAULT+DYNAMIC
                 let ladder: &[(D3DPOOL, u32)] = &[
                     (D3DPOOL_MANAGED, 0),
@@ -196,7 +195,7 @@ impl Renderer {
                 ];
                 let mut last_err = String::new();
                 for (pool, usage) in ladder {
-                    match device.CreateVertexBuffer(size, *usage, FVF, *pool, &mut vb_out, &mut shared) {
+                    match device.CreateVertexBuffer(size, *usage, FVF, *pool, &mut vb_out, None) {
                         Ok(()) => {
                             log::warn!("CreateVertexBuffer ok: pool={pool:?}");
                             break;
