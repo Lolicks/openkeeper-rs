@@ -278,7 +278,7 @@ impl Plugin for OkWorldPlugin {
             app.insert_resource(AutoShot {
                 path: path.clone(),
                 delay: *delay,
-                exit_after: 1.5,
+                exit_after: 6.0,
                 taken: false,
             })
             .add_systems(Update, auto_shot);
