@@ -312,17 +312,20 @@ impl Renderer {
                         log::warn!(
                             "batch: tex={tex_name:?} start={start} count={count}"
                         );
-                        // Ленивое создание D3D-текстуры из кеша
-                        let tex = tex_name.as_ref().and_then(|name| {
-                            if !self.textures.borrow().contains_key(name) {
-                                if let Some((w, h, px)) = textures.and_then(|c| c.get(name)) {
-                                    if let Err(e) = self.ensure_texture(name, w, h, &px) {
-                                        log::error!("ensure_texture {name} ({w}x{h}): {e}");
-                                    }
-                                }
+                        // ОТЛАДКА: первая текстурная партия — принудительно красная
+                        let tex = if tex_name.is_some() {
+                            let mut red = vec![0u32; 64 * 64];
+                            for px in &mut red {
+                                *px = 0xFF0000FF; // красный
                             }
-                            self.textures.borrow().get(name).cloned()
-                        });
+                            let _ = textures;
+                            if let Err(e) = self.ensure_texture("__debug_red", 64, 64, &red) {
+                                log::error!("debug red: {e}");
+                            }
+                            self.textures.borrow().get("__debug_red").cloned()
+                        } else {
+                            None
+                        };
                         match &tex {
                             Some(t) => {
                                 let base: &IDirect3DBaseTexture9 = t;
