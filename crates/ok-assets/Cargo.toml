@@ -1,0 +1,11 @@
+[package]
+name = "ok-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenKeeper-rs: парсеры форматов ассетов Bullfrog/EA (Dungeon Keeper 2)"
+
+[dependencies]
+log = { workspace = true }
+thiserror = { workspace = true }
+indexmap = { workspace = true }

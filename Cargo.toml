@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ok-core",
+    "crates/ok-assets",
+    "crates/ok-game",
+    "crates/ok-render",
+    "crates/ok-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+log = "0.4"
+thiserror = "2"
+indexmap = "2"
+ok-core = { path = "crates/ok-core" }
+ok-assets = { path = "crates/ok-assets" }
+
+# Дех-оптимизация: зависимости собираются с оптимизацией,
+# сам код — быстро компилируется и достаточно быстро работает.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"

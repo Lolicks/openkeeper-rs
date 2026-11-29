@@ -1,0 +1,931 @@
+//! OpenKeeper-rs: точка входа (Windows-first).
+//!
+//! Пока — CLI-инструмент для проверки порта парсеров на реальных файлах игры.
+//! Рендер и игровой цикл подключаются в последующих вехах.
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use ok_assets::kwd::{MapDataType, KwdFile as KwdLevel};
+use ok_assets::wad::WadFile;
+use ok_core::Config;
+
+fn main() -> ExitCode {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    // Разбор общих флагов
+    let mut dk2: Option<PathBuf> = None;
+    let mut rest: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dk2" => match args.get(i + 1) {
+                Some(p) => {
+                    dk2 = Some(PathBuf::from(p));
+                    i += 1;
+                }
+                None => {
+                    eprintln!("--dk2 требует путь");
+                    return usage();
+                }
+            },
+            other => rest.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let config = match dk2 {
+        Some(p) => match Config::from_path(&p) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Ошибка: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => match Config::detect() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Ошибка: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    println!("DK2 install: {}", config.dk2_path.display());
+
+    match rest.first().map(String::as_str) {
+        None => default_report(&config),
+        Some("render") => match rest.get(1) {
+            Some(k) => cmd_render(Path::new(k), &config),
+            None => {
+                eprintln!("Использование: openkeeper-rs render <уровень.kwd>");
+                ExitCode::FAILURE
+            }
+        },
+        Some("list") => match rest.get(1) {
+            Some(w) => cmd_list(Path::new(w)),
+            None => {
+                eprintln!("Использование: openkeeper-rs list <wad>");
+                ExitCode::FAILURE
+            }
+        },
+        Some("verify") => match rest.get(1) {
+            Some(w) => cmd_verify(Path::new(w)),
+            None => {
+                eprintln!("Использование: openkeeper-rs verify <wad>");
+                ExitCode::FAILURE
+            }
+        },
+        Some("map") => match rest.get(1) {
+            Some(k) => cmd_map(Path::new(k), &config),
+            None => {
+                eprintln!("Использование: openkeeper-rs map <уровень.kwd>");
+                ExitCode::FAILURE
+            }
+        },
+        Some("kmf") => match rest.get(1) {
+            Some(w) => cmd_kmf(Path::new(w)),
+            None => {
+                eprintln!("Использование: openkeeper-rs kmf <Meshes.WAD>");
+                ExitCode::FAILURE
+            }
+        },
+        Some("str") => match rest.get(1) {
+            Some(f) => cmd_str(Path::new(f)),
+            None => {
+                eprintln!("Использование: openkeeper-rs str <файл.str>");
+                ExitCode::FAILURE
+            }
+        },
+        Some("bf4") => match (rest.get(1), rest.get(2)) {
+            (Some(f), Some(out_dir)) => cmd_bf4(Path::new(f), Path::new(out_dir)),
+            _ => {
+                eprintln!("Использование: openkeeper-rs bf4 <файл.bf4> <папка-вывода>");
+                ExitCode::FAILURE
+            }
+        },
+        Some("spr") => match (rest.get(1), rest.get(2)) {
+            (Some(f), Some(out_dir)) => cmd_spr(Path::new(f), Path::new(out_dir)),
+            _ => {
+                eprintln!("Использование: openkeeper-rs spr <файл.spr> <папка-вывода>");
+                ExitCode::FAILURE
+            }
+        },
+        Some("textures") => match (rest.get(1), rest.get(2)) {
+            (Some(dat), Some(out_dir)) => cmd_textures(Path::new(dat), Path::new(out_dir), rest.get(3).map(String::as_str)),
+            _ => {
+                eprintln!("Использование: openkeeper-rs textures <EngineTextures.dat> <папка-вывода> [фильтр-имени]");
+                ExitCode::FAILURE
+            }
+        },
+        Some("extract") => match (rest.get(1), rest.get(2), rest.get(3)) {
+            (Some(w), Some(name), Some(out)) => cmd_extract(Path::new(w), name, Path::new(out)),
+            _ => {
+                eprintln!("Использование: openkeeper-rs extract <wad> <имя> <файл-назначения>");
+                ExitCode::FAILURE
+            }
+        },
+        Some("extract-all") => match (rest.get(1), rest.get(2)) {
+            (Some(w), Some(dir)) => cmd_extract_all(Path::new(w), Path::new(dir)),
+            _ => {
+                eprintln!("Использование: openkeeper-rs extract-all <wad> <папка>");
+                ExitCode::FAILURE
+            }
+        },
+        Some(other) => {
+            eprintln!("Неизвестная команда: {other}");
+            usage()
+        }
+    }
+}
+
+fn usage() -> ExitCode {
+    eprintln!(
+        "Использование:\n  openkeeper-rs [--dk2 <путь>] [команда]\n\nКоманды:\n  (без команды)      отчёт по EngineTextures.WAD из установки DK2\n  list <wad>         список содержимого архива\n  extract <wad> <имя> <файл>\n  extract-all <wad> <папка>"
+    );
+    ExitCode::FAILURE
+}
+
+/// Отчёт по умолчанию: полный прогон EngineTextures.WAD через парсер
+/// и распаковку — проверка порта на реальных данных игры.
+fn default_report(config: &Config) -> ExitCode {
+    let wad_path = config.data_path().join("EngineTextures.WAD");
+    let wad = match WadFile::open(&wad_path) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("Не удалось открыть {}: {e}", wad_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "{}: {} записей",
+        wad_path.display(),
+        wad.wad_file_entry_count()
+    );
+
+    let entries: Vec<&str> = wad.wad_file_entries().take(10).collect();
+    for name in &entries {
+        let entry = wad.entry(name).unwrap();
+        println!(
+            "  {name} (тип: {:?}, {} -> {} байт)",
+            entry.entry_type, entry.compressed_size, entry.size
+        );
+    }
+    if wad.wad_file_entry_count() > entries.len() {
+        println!("  … и ещё {} записей", wad.wad_file_entry_count() - entries.len());
+    }
+
+    // Полная проверка распаковки всех сжатых записей
+    let mut compressed = 0usize;
+    let mut decompressed_ok = 0usize;
+    let mut size_mismatch = 0usize;
+    let mut total_bytes = 0u64;
+    for name in wad.wad_file_entries() {
+        let entry = wad.entry(name).unwrap();
+        if !entry.is_compressed() {
+            continue;
+        }
+        compressed += 1;
+        match wad.get_file_data(name) {
+            Ok(data) => {
+                if data.len() as u32 == entry.size {
+                    decompressed_ok += 1;
+                } else {
+                    size_mismatch += 1;
+                    eprintln!(
+                        "  РАСХОЖДЕНИЕ: {name}: ожидалось {} байт, получено {}",
+                        entry.size,
+                        data.len()
+                    );
+                }
+                total_bytes += data.len() as u64;
+            }
+            Err(e) => eprintln!("  ОШИБКА распаковки {name}: {e}"),
+        }
+    }
+    println!(
+        "Распаковка: {compressed} сжатых записей, {decompressed_ok} ок, {size_mismatch} расхождений размера, {total_bytes} байт распаковано"
+    );
+
+    if size_mismatch == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn cmd_verify(wad_path: &Path) -> ExitCode {
+    let wad = match WadFile::open(wad_path) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("Не удалось открыть {}: {e}", wad_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("{}: {} записей", wad_path.display(), wad.wad_file_entry_count());
+    let mut compressed = 0usize;
+    let mut decompressed_ok = 0usize;
+    let mut size_mismatch = 0usize;
+    let mut errors = 0usize;
+    let mut total_bytes = 0u64;
+    for name in wad.wad_file_entries() {
+        let entry = wad.entry(name).unwrap();
+        if !entry.is_compressed() {
+            continue;
+        }
+        compressed += 1;
+        match wad.get_file_data(name) {
+            Ok(data) => {
+                if data.len() as u32 == entry.size {
+                    decompressed_ok += 1;
+                } else {
+                    size_mismatch += 1;
+                    eprintln!(
+                        "  РАСХОЖДЕНИЕ: {name}: ожидалось {} байт, получено {}",
+                        entry.size,
+                        data.len()
+                    );
+                }
+                total_bytes += data.len() as u64;
+            }
+            Err(e) => {
+                errors += 1;
+                eprintln!("  ОШИБКА распаковки {name}: {e}");
+            }
+        }
+    }
+    println!(
+        "Распаковка: {compressed} сжатых записей, {decompressed_ok} ок, {size_mismatch} расхождений размера, {errors} ошибок, {total_bytes} байт распаковано"
+    );
+    if size_mismatch == 0 && errors == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Порт проверки KWD-уровня: LEVEL + карта + все каталоги по путям.
+fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
+    let mut kwd = match KwdLevel::load(kwd_path) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("Не удалось прочитать {}: {e}", kwd_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = kwd.load_level_set(&config.dk2_path) {
+        eprintln!("Не удалось загрузить каталоги уровня: {e}");
+        return ExitCode::FAILURE;
+    }
+    let Some(level) = &kwd.level else {
+        eprintln!("В файле нет секции LEVEL");
+        return ExitCode::FAILURE;
+    };
+    let _ = level; // используется ниже
+
+    println!("Уровень: \"{}\"", level.name);
+    if !level.description.is_empty() {
+        let mut desc = level.description.clone();
+        if desc.len() > 120 {
+            desc.truncate(120);
+            desc.push('…');
+        }
+        println!("Описание: {desc}");
+    }
+    println!(
+        "Автор: {}; тиков/сек: {}; триггер #{}; флаги: 0x{:04X}",
+        level.author, level.ticks_per_sec, level.trigger_id, level.lvl_flags
+    );
+    if let Some(pc) = level.player_count {
+        println!("Игроков: {pc}; саундтрек: {}; сообщение: {}", level.soundtrack, level.sound_category);
+    }
+    if !level.messages.is_empty() {
+        println!("Сообщений: {}", level.messages.len());
+    }
+    println!("Пути ({}):", level.paths.len());
+    for path in &level.paths {
+        println!("  {: <16} {}", path.id.name(), path.path);
+    }
+
+    // Итоги агрегированной загрузки (как в оригинале: MAP + все каталоги)
+    match &kwd.map {
+        Some(map) => {
+            println!(
+                "Карта: {} × {} тайлов ({} байт данных)",
+                map.width,
+                map.height,
+                (map.width * map.height * 4) as u64
+            );
+            // Гистограмма terrain id с именами из каталога
+            let mut hist = std::collections::BTreeMap::new();
+            for tile in &map.tiles {
+                *hist.entry(tile.terrain_id).or_insert(0u64) += 1;
+            }
+            let mut counts: Vec<(u8, u64)> = hist.into_iter().collect();
+            counts.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+            println!("Terrain (top 10):");
+            for (id, count) in counts.iter().take(10) {
+                match kwd.terrain_tiles.as_ref().and_then(|c| c.get(id)) {
+                    Some(t) => println!("  terrain {id: >3} \"{}\": {count} тайлов", t.name),
+                    None => println!("  terrain {id: >3}: {count} тайлов"),
+                }
+            }
+        }
+        None => {
+            eprintln!("Секция MAP не загрузилась");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if let Some(rooms) = &kwd.rooms {
+        println!("Комнаты ({}):", rooms.len());
+        for room in rooms.values().take(8) {
+            println!(
+                "  id {: >2} \"{}\" cost={} terrain={} construction={:?}",
+                room.room_id, room.name, room.cost, room.terrain_id, room.tile_construction
+            );
+        }
+        if rooms.len() > 8 {
+            println!("  … и ещё {}", rooms.len() - 8);
+        }
+    }
+    if let Some(objects) = &kwd.objects {
+        println!("Объекты ({}):", objects.len());
+        for object in objects.values().take(8) {
+            println!(
+                "  id {: >2} \"{}\" flags=0x{:X}",
+                object.object_id, object.name, object.flags
+            );
+        }
+    }
+    if let Some(players) = &kwd.players {
+        println!("Игроки ({}):", players.len());
+        for player in players.values() {
+            println!(
+                "  id {: >2} \"{}\" золото={} ИИ={}",
+                player.player_id, player.name, player.starting_gold, player.ai
+            );
+        }
+    }
+    if let Some(creatures) = &kwd.creatures {
+        use ok_assets::kwd::creatures::{creature_flag, animation_type};
+        println!("Существа ({}):", creatures.len());
+        let mut shown = 0;
+        for creature in creatures.values() {
+            if shown >= 6 {
+                println!("  … и ещё {}", creatures.len() - shown);
+                break;
+            }
+            let mut anims = 0;
+            for kind in 0..48u8 {
+                if creature.animation(kind).is_some() {
+                    anims += 1;
+                }
+            }
+            println!(
+                "  id {: >2} \"{}\" hp={} speed={:.2} pay={} анимаций={} flags=[{}{}{}]",
+                creature.creature_id,
+                creature.name,
+                creature.attributes.hp,
+                creature.attributes.speed,
+                creature.attributes.pay,
+                anims,
+                if creature.has_flag(creature_flag::IS_WORKER) { "worker " } else { "" },
+                if creature.has_flag(creature_flag::IS_EVIL) { "evil " } else { "" },
+                if creature.has_flag(creature_flag::AVAILABLE_VIA_PORTAL) { "portal" } else { "" },
+            );
+            shown += 1;
+        }
+        // Порт логики imp/dwarf из readCreatures
+        let imp = creatures.values().find(|c| {
+            c.has_flag(creature_flag::IS_WORKER) && c.has_flag(creature_flag::IS_EVIL)
+        });
+        let dwarf = creatures.values().find(|c| {
+            c.has_flag(creature_flag::IS_WORKER) && !c.has_flag(creature_flag::IS_EVIL)
+        });
+        if let Some(imp) = imp {
+            println!(
+                "  Imp: \"{}\" (walk={:?})",
+                imp.name,
+                imp.animation(animation_type::WALK).map(|a| a.name.clone())
+            );
+        }
+        if let Some(dwarf) = dwarf {
+            println!("  Dwarf (геройский worker): \"{}\"", dwarf.name);
+        }
+    }
+    if let Some(things) = &kwd.things {
+        use ok_assets::kwd::things::Thing;
+        let mut counts: std::collections::BTreeMap<&'static str, usize> = Default::default();
+        for thing in things {
+            let name = match thing {
+                Thing::Object(_) => "Object",
+                Thing::Trap(_) => "Trap",
+                Thing::Door(_) => "Door",
+                Thing::ActionPoint(_) => "ActionPoint",
+                Thing::NeutralCreature(_) => "NeutralCreature",
+                Thing::GoodCreature(_) => "GoodCreature",
+                Thing::KeeperCreature(_) => "KeeperCreature",
+                Thing::HeroParty(_) => "HeroParty",
+                Thing::DeadBody(_) => "DeadBody",
+                Thing::EffectGenerator(_) => "EffectGenerator",
+                Thing::Room(_) => "Room",
+                Thing::Camera(_) => "Camera",
+                Thing::Unsupported { .. } => "Unsupported",
+            };
+            *counts.entry(name).or_insert(0) += 1;
+        }
+        println!("Вещи ({}): {:?}", things.len(), counts);
+        let mut shown = 0;
+        for thing in things {
+            if let Thing::ActionPoint(ap) = thing {
+                if shown < 5 {
+                    println!(
+                        "  AP#{} \"{}\" ({},{})-({},{})",
+                        ap.id, ap.name, ap.start_x, ap.start_y, ap.end_x, ap.end_y
+                    );
+                    shown += 1;
+                }
+            }
+        }
+    }
+    println!(
+        "Каталоги: shots={:?} doors={:?} traps={:?} creatureSpells={:?} effects={:?} effectElements={:?} keeperSpells={:?} переменных={}",
+        kwd.shots.as_ref().map(|m| m.len()),
+        kwd.doors.as_ref().map(|m| m.len()),
+        kwd.traps.as_ref().map(|m| m.len()),
+        kwd.creature_spells.as_ref().map(|m| m.len()),
+        kwd.effects.as_ref().map(|m| m.len()),
+        kwd.effect_elements.as_ref().map(|m| m.len()),
+        kwd.keeper_spells.as_ref().map(|m| m.len()),
+        kwd.vars.variables.len()
+            + kwd.vars.availabilities.len()
+            + kwd.vars.research_order.len()
+            + kwd.vars.sacrifices.len()
+            + kwd.vars.creature_statistics.values().map(|m| m.len()).sum::<usize>()
+    );
+    if let Some(triggers) = &kwd.triggers {        use ok_assets::kwd::triggers::Trigger;
+        let generics = triggers
+            .iter()
+            .filter(|t| matches!(t, Trigger::Generic(_)))
+            .count();
+        let actions = triggers
+            .iter()
+            .filter(|t| matches!(t, Trigger::Action(_)))
+            .count();
+        println!(
+            "Триггеры: {} (условий: {}, действий: {})",
+            triggers.len(),
+            generics,
+            actions
+        );
+        let mut shown = 0;
+        for trigger in triggers {
+            if let Trigger::Action(a) = trigger {
+                if shown < 6 {
+                    println!(
+                        "  действие #{} type={} next={} child={} data={:?}",
+                        a.common.id, a.action_type, a.common.id_next, a.common.id_child, a.common.data
+                    );
+                    shown += 1;
+                }
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Валидация KMF-парсера: все модели из Meshes.WAD.
+fn cmd_kmf(wad_path: &Path) -> ExitCode {
+    let wad = match WadFile::open(wad_path) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("Не удалось открыть {}: {e}", wad_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut meshes = 0;
+    let mut anims = 0;
+    let mut grops = 0;
+    let mut errors = 0;
+    let mut total_tris = 0u64;
+    let mut total_verts = 0u64;
+    let mut example = None;
+    for name in wad.wad_file_entries() {
+        if !name.to_lowercase().ends_with(".kmf") {
+            continue;
+        }
+        let data = match wad.get_file_data(name) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("  ОШИБКА извлечения {name}: {e}");
+                errors += 1;
+                continue;
+            }
+        };
+        match ok_assets::kmf::KmfFile::parse(&data) {
+            Ok(kmf) => {
+                let mut tris = 0u64;
+                let mut verts = 0u64;
+                match kmf.r#type {
+                    Some(ok_assets::kmf::KmfType::Mesh) => {
+                        meshes += 1;
+                        if let Some(mesh) = &kmf.mesh {
+                            for sprite in &mesh.sprites {
+                                for lod in &sprite.triangles {
+                                    tris += lod.len() as u64;
+                                }
+                                verts += sprite.vertices.len() as u64;
+                            }
+                        }
+                    }
+                    Some(ok_assets::kmf::KmfType::Anim) => {
+                        anims += 1;
+                        if let Some(anim) = &kmf.anim {
+                            for sprite in &anim.sprites {
+                                for lod in &sprite.triangles {
+                                    tris += lod.len() as u64;
+                                }
+                                verts += sprite.vertices.len() as u64;
+                            }
+                        }
+                    }
+                    _ => grops += 1,
+                }
+                total_tris += tris;
+                total_verts += verts;
+                if example.is_none() && kmf.mesh.is_some() {
+                    example = Some(format!(
+                        "{name}: материалов={} геометрий={} спрайтов={} трис={verts}",
+                        kmf.materials.len(),
+                        kmf.mesh.as_ref().unwrap().geom_count,
+                        kmf.mesh.as_ref().unwrap().sprs_count
+                    ));
+                }
+            }
+            Err(e) => {
+                eprintln!("  ОШИБКА разбора {name}: {e} (длина данных {})", data.len());
+                errors += 1;
+            }
+        }
+    }
+    println!(
+        "KMF из {}: meshes={anims}={anims} meshes={meshes} grops={grops} ошибок={errors} треугольников={total_tris} вершин={total_verts}",
+        wad_path.display()
+    );
+    if let Some(ex) = example {
+        println!("  пример: {ex}");
+    }
+    if errors == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Сохранить текстуру в PNG (packed int -> RGBA).
+fn write_png(path: &Path, width: u32, height: u32, pixels: &[u32]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::fs::File;
+    use std::io::BufWriter;
+
+    let file = File::create(path)?;
+    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    let mut rgba = vec![0u8; pixels.len() * 4];
+    for (i, p) in pixels.iter().enumerate() {
+        rgba[i * 4] = (p >> 16) as u8; // R
+        rgba[i * 4 + 1] = (p >> 8) as u8; // G
+        rgba[i * 4 + 2] = *p as u8; // B
+        rgba[i * 4 + 3] = (p >> 24) as u8; // A
+    }
+    writer.write_image_data(&rgba)?;
+    Ok(())
+}
+
+/// Валидация DCT-декодера: декодировать текстуры из EngineTextures.
+fn cmd_textures(dat_path: &Path, out_dir: &Path, name_filter: Option<&str>) -> ExitCode {
+    let textures = match ok_assets::textures::EngineTexturesFile::open(dat_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("Не удалось открыть {}: {e}", dat_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "{}: {} текстур",
+        dat_path.display(),
+        textures.entries.len()
+    );
+    let _ = std::fs::create_dir_all(out_dir);
+    let dat_data = match std::fs::read(dat_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Не удалось прочитать .dat: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut decoder = ok_assets::textures::Dk2TextureDecoder::new();
+    let mut desync_count = 0usize;
+    let mut ok_count = 0usize;
+    let mut errors = 0usize;
+    let mut saved = 0usize;
+    let total = textures.entries.len();
+    for (i, entry) in textures.entries.iter().enumerate() {
+        if let Some(filter) = name_filter {
+            if !entry.name.contains(filter) {
+                continue;
+            }
+        }
+        if i % 500 == 0 {
+            eprintln!("... {}/{}", i, total);
+        }
+        decoder.current_name = entry.name.clone();
+        match textures.decode_texture(&dat_data, entry, &mut decoder) {
+            Ok(tex) => {
+                ok_count += 1;
+                if saved < 8 && tex.width >= 32 && tex.height >= 32 {
+                    let safe_name: String = entry
+                        .name
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                        .collect();
+                    let path = out_dir.join(format!("{safe_name}.png"));
+                    if write_png(&path, tex.width, tex.height, &tex.pixels).is_ok() {
+                        println!(
+                            "  {}: {}x{} alpha={} -> {}",
+                            entry.name, tex.width, tex.height, tex.alpha_flag,
+                            path.display()
+                        );
+                        saved += 1;
+                    }
+                }
+            }
+            Err(e) => {
+                errors += 1;
+                if errors < 6 {
+                    eprintln!("  ОШИБКА {}: {e}", entry.name);
+                }
+            }
+        }
+        let _ = i;
+    }
+    println!("Декодировано: {ok_count} ок, {errors} ошибок");
+    if errors == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Валидация STR-текстов (проверка кодовой страницы).
+fn cmd_str(path: &Path) -> ExitCode {
+    let str_file = match ok_assets::str::StrFile::open(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Не удалось прочитать {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("{}: {} записей", path.display(), str_file.entries.len());
+    let mut shown = 0;
+    for (id, text) in &str_file.entries {
+        if shown >= 12 {
+            break;
+        }
+        if !text.is_empty() {
+            let mut t = text.clone();
+            if t.chars().count() > 60 {
+                t = t.chars().take(60).collect::<String>() + "…";
+            }
+            println!("  #{}: {}", id, t.replace('\n', " / "));
+            shown += 1;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Валидация BF4-шрифтов: глифы в PNG (16 градаций серого).
+fn cmd_bf4(path: &Path, out_dir: &Path) -> ExitCode {
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Не удалось прочитать {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let font = match ok_assets::bf4::Bf4File::parse(&data) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("Ошибка разбора {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let glyphs = font.entries.iter().filter(|e| e.width > 0).count();
+    println!("{}: {} глифов", path.display(), glyphs);
+    let _ = std::fs::create_dir_all(out_dir);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("font");
+    // Сохранить первые 8 глифов одной картинкой-каталожником
+    let mut samples = vec![];
+    for (i, e) in font.entries.iter().enumerate() {
+        if samples.len() >= 8 {
+            break;
+        }
+        if e.width == 0 || e.height == 0 || e.image.is_empty() {
+            continue;
+        }
+        samples.push((i, e));
+    }
+    if samples.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+    let cell_w = samples.iter().map(|(_, e)| e.width as usize).max().unwrap() + 4;
+    let cell_h = samples.iter().map(|(_, e)| e.height as usize).max().unwrap() + 4;
+    let mut canvas = vec![0u32; cell_w * samples.len() * cell_h];
+    for (col, (_, e)) in samples.iter().enumerate() {
+        let ox = col * cell_w + 2;
+        for y in 0..e.height as usize {
+            for x in 0..e.width as usize {
+                let idx = y * ((e.width as usize + 1) / 2) + x / 2;
+                let nib = if x % 2 == 0 {
+                    e.image.get(idx).map(|b| b >> 4).unwrap_or(0)
+                } else {
+                    e.image.get(idx).map(|b| b & 0xF).unwrap_or(0)
+                } as u32;
+                let level = nib * 16 - 1.min(nib); // 0 прозрачно, иначе (c+1)*16-1
+                if nib > 0 {
+                    let v = (nib + 1) * 16 - 1;
+                    canvas[(y + 2) * cell_w + ox + x] =
+                        0xFF00_0000 | (v << 16) | (v << 8) | v;
+                }
+                let _ = level;
+            }
+        }
+    }
+    let path = out_dir.join(format!("{stem}_glyphs.png"));
+    if write_png(&path, (cell_w * samples.len()) as u32, cell_h as u32, &canvas).is_ok() {
+        println!("Каталог глифов: {}", path.display());
+    }
+    ExitCode::SUCCESS
+}
+
+/// Валидация SPR-спрайтов: кадры в PNG.
+fn cmd_spr(path: &Path, out_dir: &Path) -> ExitCode {
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Не удалось прочитать {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let spr = match ok_assets::spr::SprFile::parse(&data) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Ошибка разбора {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("{}: {} кадров", path.display(), spr.frames.len());
+    let _ = std::fs::create_dir_all(out_dir);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("spr");
+    let mut saved = 0;
+    for (i, frame) in spr.frames.iter().enumerate() {
+        if saved >= 6 {
+            break;
+        }
+        if frame.width == 0 || frame.height == 0 {
+            continue;
+        }
+        let path = out_dir.join(format!("{stem}#{i}.png"));
+        // RGBA-байты -> упакованные u32 (write_png ждёт R в битах 16-23)
+        let mut packed = Vec::with_capacity(frame.pixels.len() / 4);
+        for px in frame.pixels.chunks_exact(4) {
+            packed.push(((px[0] as u32) << 16) | ((px[1] as u32) << 8) | px[2] as u32 | ((px[3] as u32) << 24));
+        }
+        if write_png(&path, frame.width as u32, frame.height as u32, &packed).is_ok() {
+            saved += 1;
+        }
+    }
+    println!("Сохранено {saved} кадров в {}", out_dir.display());
+    ExitCode::SUCCESS
+}
+
+/// Запуск рендера карты: `render <уровень.kwd>`.
+fn cmd_render(kwd_path: &Path, config: &Config) -> ExitCode {
+    use ok_render::map_view;
+
+    let mut kwd = match KwdLevel::load(kwd_path) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("Не удалось прочитать {}: {e}", kwd_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = kwd.load_level_set(&config.dk2_path) {
+        eprintln!("Не удалось загрузить каталоги уровня: {e}");
+        return ExitCode::FAILURE;
+    }
+    if kwd.map.is_none() {
+        eprintln!("В уровне нет карты");
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "Запуск рендера: \"{}\" {}×{}",
+        kwd.level.as_ref().map(|l| l.name.as_str()).unwrap_or("?"),
+        kwd.map.as_ref().unwrap().width,
+        kwd.map.as_ref().unwrap().height
+    );
+
+    let mut app = bevy::app::App::new();
+    app.add_plugins(bevy::DefaultPlugins.set(bevy::window::WindowPlugin {
+        primary_window: Some(bevy::window::Window {
+            title: "OpenKeeper-rs".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }))
+    .add_plugins(map_view::OkWorldPlugin {
+        kwd: std::sync::Arc::new(kwd),
+    });
+    map_view::spawn_camera(&mut app.world_mut().spawn_empty().commands());
+    app.run();
+    ExitCode::SUCCESS
+}
+
+fn cmd_list(wad_path: &Path) -> ExitCode {
+    let wad = match WadFile::open(wad_path) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("Не удалось открыть {}: {e}", wad_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("{}: {} записей", wad_path.display(), wad.wad_file_entry_count());
+    for name in wad.wad_file_entries() {
+        let entry = wad.entry(name).unwrap();
+        println!(
+            "  offset={: >10} csize={: >9} size={: >9} {}",
+            entry.offset, entry.compressed_size, entry.size, name
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_extract(wad_path: &Path, name: &str, out: &Path) -> ExitCode {
+    let wad = match WadFile::open(wad_path) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("Не удалось открыть {}: {e}", wad_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    match wad.get_file_data(name) {
+        Ok(data) => {
+            if let Some(parent) = out.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::write(out, &data) {
+                Ok(_) => {
+                    println!("{} -> {} ({} байт)", name, out.display(), data.len());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Не удалось записать {}: {e}", out.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_extract_all(wad_path: &Path, dir: &Path) -> ExitCode {
+    let wad = match WadFile::open(wad_path) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("Не удалось открыть {}: {e}", wad_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    match wad.extract_all(dir) {
+        Ok(_) => {
+            println!(
+                "Извлечено {} файлов в {}",
+                wad.wad_file_entry_count(),
+                dir.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Ошибка извлечения: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

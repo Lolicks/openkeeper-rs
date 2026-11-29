@@ -1,0 +1,8 @@
+[package]
+name = "ok-game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenKeeper-rs: игровая логика (карта, существа, ИИ, экономика)"
+
+[dependencies]
