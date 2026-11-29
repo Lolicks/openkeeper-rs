@@ -112,7 +112,12 @@ impl Renderer {
             let mut pp = D3DPRESENT_PARAMETERS::default();
             pp.BackBufferWidth = width;
             pp.BackBufferHeight = height;
-            pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+            // Формат бэкбуфера = формат рабочего стола (требование оконного режима)
+            let mut mode = D3DDISPLAYMODE::default();
+            if d3d.GetAdapterDisplayMode(D3DADAPTER_DEFAULT, &mut mode).is_err() {
+                mode.Format = D3DFMT_X8R8G8B8;
+            }
+            pp.BackBufferFormat = mode.Format;
             pp.BackBufferCount = 1;
             pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
             pp.Windowed = TRUE;
@@ -121,20 +126,28 @@ impl Renderer {
             pp.AutoDepthStencilFormat = D3DFMT_D16;
             pp.PresentationInterval = D3DPRESENT_INTERVAL_DEFAULT as u32;
 
+            // Лестница vertex processing: HW -> SW (старые драйверы Intel
+            // могут криво сообщать поддержку HW VP)
+            let vp_ladder: &[(u32, &str)] = &[
+                ((D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED | D3DCREATE_FPU_PRESERVE) as u32, "HW VP"),
+                ((D3DCREATE_MIXED_VERTEXPROCESSING | D3DCREATE_MULTITHREADED | D3DCREATE_FPU_PRESERVE) as u32, "MIXED VP"),
+                ((D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED | D3DCREATE_FPU_PRESERVE) as u32, "SW VP"),
+            ];
             let mut device_out: Option<IDirect3DDevice9> = None;
-            d3d
-                .CreateDevice(
-                    D3DADAPTER_DEFAULT,
-                    D3DDEVTYPE_HAL,
-                    hwnd,
-                    (D3DCREATE_HARDWARE_VERTEXPROCESSING
-                        | D3DCREATE_MULTITHREADED
-                        | D3DCREATE_FPU_PRESERVE) as u32,
-                    &mut pp,
-                    &mut device_out,
-                )
-                .map_err(|e| format!("CreateDevice failed: {e}"))?;
-            let device = device_out.ok_or("CreateDevice не вернул устройство")?;
+            let mut last_err = String::new();
+            for (flags, name) in vp_ladder {
+                match d3d.CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd, *flags, &mut pp, &mut device_out) {
+                    Ok(()) => {
+                        log::warn!("CreateDevice ok: {name}");
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = format!("{name}: {e}");
+                        log::warn!("CreateDevice fail {last_err}");
+                    }
+                }
+            }
+            let device = device_out.ok_or(format!("CreateDevice не удался ни в одном режиме ({last_err})"))?;
 
             Ok(Renderer {
                 d3d: Some(d3d),
