@@ -525,6 +525,8 @@ fn cmd_kmf(wad_path: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Фильтр имён (опционально): openkeeper-rs kmf <wad> <подстрока>
+    let name_filter = std::env::args().nth(3);
     let mut meshes = 0;
     let mut anims = 0;
     let mut grops = 0;
@@ -536,6 +538,11 @@ fn cmd_kmf(wad_path: &Path) -> ExitCode {
         if !name.to_lowercase().ends_with(".kmf") {
             continue;
         }
+        if let Some(f) = &name_filter {
+            if !name.to_lowercase().contains(&f.to_lowercase()) {
+                continue;
+            }
+        }
         let data = match wad.get_file_data(name) {
             Ok(d) => d,
             Err(e) => {
@@ -546,6 +553,26 @@ fn cmd_kmf(wad_path: &Path) -> ExitCode {
         };
         match ok_assets::kmf::KmfFile::parse(&data) {
             Ok(kmf) => {
+                if name_filter.is_some() {
+                    if let Some(mesh) = &kmf.mesh {
+                        let mut min = [f32::MAX; 3];
+                        let mut max = [f32::MIN; 3];
+                        for g in &mesh.geoms {
+                            for i in 0..3 {
+                                min[i] = min[i].min(g[i]);
+                                max[i] = max[i].max(g[i]);
+                            }
+                        }
+                        eprintln!(
+                            "{name}: bbox min=({:.3},{:.3},{:.3}) max=({:.3},{:.3},{:.3}) scale={:.3} спрайтов={} материалов={}",
+                            min[0], min[1], min[2], max[0], max[1], max[2],
+                            mesh.scale, mesh.sprs_count, kmf.materials.len()
+                        );
+                        for m in &kmf.materials {
+                            eprintln!("  материал: tex={:?} br={:.2}", m.textures, m.brightness);
+                        }
+                    }
+                }
                 let mut tris = 0u64;
                 let mut verts = 0u64;
                 match kmf.r#type {

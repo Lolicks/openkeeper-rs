@@ -86,26 +86,22 @@ impl MeshCache {
                 continue;
             }
 
-            // Вершины спрайта (порядок как в KmfModelLoader)
+            // Вершины спрайта: СЫРЫЕ координаты KMF — карта в плоскости X/Y,
+            // высота (глубина камеры) в Z: верх скалы z=-2, пол z=0
             let positions: Vec<[f32; 3]> = sprite
                 .vertices
                 .iter()
                 .map(|v| {
-                    let g = mesh
-                        .geoms
+                    mesh.geoms
                         .get(v.geom_index as usize)
                         .copied()
-                        .unwrap_or([0.0; 3]);
-                    [g[0], -g[2], g[1]]
+                        .unwrap_or([0.0; 3])
                 })
                 .collect();
             let normals: Vec<[f32; 3]> = sprite
                 .vertices
                 .iter()
-                .map(|v| {
-                    let n = v.normal;
-                    [n[0], -n[2], n[1]]
-                })
+                .map(|v| v.normal)
                 .collect();
             let uvs: Vec<[f32; 2]> = sprite
                 .vertices
