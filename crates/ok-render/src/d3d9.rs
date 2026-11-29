@@ -59,6 +59,16 @@ impl Matrix {
         m
     }
 
+    /// Поворот вокруг оси X (row-major, row-vector).
+    pub fn rotation_x(theta: f32) -> Self {
+        let (s, c) = theta.sin_cos();
+        Matrix {
+            m: [
+                1.0, 0.0, 0.0, 0.0, 0.0, c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+
     /// Перенос.
     pub fn translation(x: f32, y: f32, z: f32) -> Self {
         let mut m = Self::identity();
@@ -255,8 +265,11 @@ impl Renderer {
             // Матрицы: ортографическая проекция + перенос камеры
             let half_w = camera.zoom;
             let half_h = camera.zoom * (self.height as f32 / self.width as f32);
-            let proj = Matrix::ortho(-half_w, half_w, -half_h, half_h, -5.0, 10.0);
-            let view = Matrix::translation(-camera.x, -camera.y, 0.0);
+            // Наклон камеры как в DK2 (порт PlayerCamera): мир поворачивается
+            // вокруг X, наклон показывает стены; диапазон глубины широкий
+            let proj = Matrix::ortho(-half_w, half_w, -half_h, half_h, -60.0, 60.0);
+            let rot = Matrix::rotation_x(camera.tilt);
+            let view = Matrix::translation(-camera.x, -camera.y, 0.0).mul(&rot);
             let view_proj = view.mul(&proj);
             let vp_matrix = to_matrix4x4(&view_proj);
             device

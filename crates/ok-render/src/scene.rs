@@ -62,6 +62,8 @@ pub struct Camera {
     pub y: f32,
     /// Половина ширины обзора в тайлах (зум).
     pub zoom: f32,
+    /// Наклон камеры (радианы, 0 = сверху).
+    pub tilt: f32,
 }
 
 /// Геометрия сцены: вершины тайлов с UV, батчи по текстуре.
@@ -325,6 +327,7 @@ impl ApplicationHandler for App {
                     x: 0.0,
                     y: 0.0,
                     zoom: 32.0,
+                    tilt: 0.7, // ~40° — как DK2
                 };
                 self.rebuild_scene();
                 if let Some(w) = self.window.take() {
@@ -413,6 +416,12 @@ impl App {
         if self.pressed.contains(&PhysicalKey::Code(KeyCode::PageDown)) {
             self.camera.zoom = (self.camera.zoom * 1.05).min(200.0);
         }
+        if self.pressed.contains(&PhysicalKey::Code(KeyCode::Insert)) {
+            self.camera.tilt = (self.camera.tilt - 0.02).max(0.0);
+        }
+        if self.pressed.contains(&PhysicalKey::Code(KeyCode::Delete)) {
+            self.camera.tilt = (self.camera.tilt + 0.02).min(1.5);
+        }
 
         if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
             if !r.scene_uploaded {
@@ -478,7 +487,7 @@ pub fn run(kwd: Arc<KwdFile>, dk2_root: std::path::PathBuf, shot: Option<(String
         renderer: None,
         window: None,
         scene: None,
-        camera: Camera { x: 0.0, y: 0.0, zoom: 32.0 },
+        camera: Camera { x: 0.0, y: 0.0, zoom: 32.0, tilt: 0.7 },
         pressed: HashSet::new(),
         start: Instant::now(),
         shot_taken: false,
