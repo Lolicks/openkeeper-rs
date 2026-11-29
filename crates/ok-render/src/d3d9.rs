@@ -309,12 +309,13 @@ impl Renderer {
                 .map_err(|e| format!("RT GetDesc: {e}"))?;
             let (w, h) = (desc.Width, desc.Height);
 
+            // Поверхность должна СОВПАДАТЬ по формату с рендер-таргетом
             let mut surface_out: Option<IDirect3DSurface9> = None;
             device
                 .CreateOffscreenPlainSurface(
                     w,
                     h,
-                    D3DFMT_A8R8G8B8,
+                    desc.Format,
                     D3DPOOL_SYSTEMMEM,
                     &mut surface_out,
                     std::ptr::null_mut(),
