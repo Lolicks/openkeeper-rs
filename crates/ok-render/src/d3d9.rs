@@ -1,0 +1,335 @@
+//! Direct3D 9 рендер (как оригинальный DK2): работает на оборудовании эпохи
+//! игры — Intel HD Graphics, любые карты с D3D9. Fixed-function T&L,
+//! вершинные цвета, ортографическая камера.
+//!
+//! Оригинальный DK2 использовал DirectX 6/7-эру; D3D9 покрывает всё железо,
+//! на котором играл оригинал.
+
+#![cfg(windows)]
+
+use windows::Win32::Foundation::{FALSE, TRUE, HWND};
+use windows_numerics::Matrix4x4;
+use windows::Win32::Graphics::Direct3D9::*;
+
+use crate::scene::Scene;
+
+/// Вершина: XYZ + цвет (D3DFVF_XYZ | D3DFVF_DIFFUSE).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Vertex {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub color: u32,
+}
+
+pub const FVF: u32 = D3DFVF_XYZ | D3DFVF_DIFFUSE;
+
+/// Конверсия row-major матрицы в windows_numerics::Matrix4x4.
+fn to_matrix4x4(m: &Matrix) -> Matrix4x4 {
+    Matrix4x4 {
+        M11: m.m[0], M12: m.m[1], M13: m.m[2], M14: m.m[3],
+        M21: m.m[4], M22: m.m[5], M23: m.m[6], M24: m.m[7],
+        M31: m.m[8], M32: m.m[9], M33: m.m[10], M34: m.m[11],
+        M41: m.m[12], M42: m.m[13], M43: m.m[14], M44: m.m[15],
+    }
+}
+
+/// D3DCOLOR: 0xAARRGGBB.
+pub fn argb(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+}
+
+/// Матрица 4×4 (row-major, как D3DMATRIX).
+#[derive(Debug, Clone, Copy)]
+pub struct Matrix {
+    pub m: [f32; 16],
+}
+
+impl Matrix {
+    pub fn identity() -> Self {
+        Matrix {
+            m: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+
+    /// Ортографическая проекция (left-handed).
+    pub fn ortho(l: f32, r: f32, b: f32, t: f32, zn: f32, zf: f32) -> Self {
+        let mut m = Self::identity();
+        m.m[0] = 2.0 / (r - l);
+        m.m[5] = 2.0 / (t - b);
+        m.m[10] = 1.0 / (zf - zn);
+        m.m[12] = -(r + l) / (r - l);
+        m.m[13] = -(t + b) / (t - b);
+        m.m[14] = -zn / (zf - zn);
+        m
+    }
+
+    /// Перенос.
+    pub fn translation(x: f32, y: f32, z: f32) -> Self {
+        let mut m = Self::identity();
+        m.m[12] = x;
+        m.m[13] = y;
+        m.m[14] = z;
+        m
+    }
+
+    fn mul(&self, o: &Matrix) -> Matrix {
+        let mut r = Matrix { m: [0.0; 16] };
+        for row in 0..4 {
+            for col in 0..4 {
+                let mut sum = 0.0;
+                for k in 0..4 {
+                    sum += self.m[row * 4 + k] * o.m[k * 4 + col];
+                }
+                r.m[row * 4 + col] = sum;
+            }
+        }
+        r
+    }
+}
+
+/// D3D9-рендер.
+pub struct Renderer {
+    d3d: Option<IDirect3D9>,
+    device: Option<IDirect3DDevice9>,
+    vertex_buffer: Option<IDirect3DVertexBuffer9>,
+    vertex_count: usize,
+    width: u32,
+    height: u32,
+}
+
+impl Renderer {
+    /// Создание устройства (порт этапа инициализации).
+    pub fn new(hwnd: HWND, width: u32, height: u32) -> Result<Renderer, String> {
+        unsafe {
+            let d3d = Direct3DCreate9(D3D_SDK_VERSION).ok_or("Direct3DCreate9 failed")?;
+
+            let mut pp = D3DPRESENT_PARAMETERS::default();
+            pp.BackBufferWidth = width;
+            pp.BackBufferHeight = height;
+            pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+            pp.BackBufferCount = 1;
+            pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+            pp.Windowed = TRUE;
+            pp.hDeviceWindow = hwnd;
+            pp.EnableAutoDepthStencil = TRUE;
+            pp.AutoDepthStencilFormat = D3DFMT_D16;
+            pp.PresentationInterval = D3DPRESENT_INTERVAL_DEFAULT as u32;
+
+            let mut device_out: Option<IDirect3DDevice9> = None;
+            d3d
+                .CreateDevice(
+                    D3DADAPTER_DEFAULT,
+                    D3DDEVTYPE_HAL,
+                    hwnd,
+                    (D3DCREATE_HARDWARE_VERTEXPROCESSING
+                        | D3DCREATE_MULTITHREADED
+                        | D3DCREATE_FPU_PRESERVE) as u32,
+                    &mut pp,
+                    &mut device_out,
+                )
+                .map_err(|e| format!("CreateDevice failed: {e}"))?;
+            let device = device_out.ok_or("CreateDevice не вернул устройство")?;
+
+            Ok(Renderer {
+                d3d: Some(d3d),
+                device: Some(device),
+                vertex_buffer: None,
+                vertex_count: 0,
+                width,
+                height,
+            })
+        }
+    }
+
+    /// Загрузка геометрии сцены в вершинный буфер.
+    pub fn upload_scene(&mut self, scene: &Scene) -> Result<(), String> {
+        let device = self.device.as_ref().ok_or("no device")?;
+        unsafe {
+            // Пересоздать буфер под размер сцены
+            let bytes_needed = (scene.vertices.len() * std::mem::size_of::<Vertex>()) as u32;
+            let recreate = match &self.vertex_buffer {
+                None => true,
+                Some(vb) => {
+                    let mut desc = D3DVERTEXBUFFER_DESC::default();
+                    vb.GetDesc(&mut desc).ok();
+                    desc.Size < bytes_needed
+                }
+            };
+            if recreate {
+                self.vertex_buffer = None;
+                let mut vb_out: Option<IDirect3DVertexBuffer9> = None;
+                let mut shared = windows::Win32::Foundation::HANDLE::default();
+                device
+                    .CreateVertexBuffer(
+                        bytes_needed.max(64 * 1024),
+                        (D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY) as u32,
+                        FVF,
+                        D3DPOOL_DEFAULT,
+                        &mut vb_out,
+                        &mut shared,
+                    )
+                    .map_err(|e| format!("CreateVertexBuffer failed: {e}"))?;
+                self.vertex_buffer = vb_out;
+            }
+
+            let vb = self.vertex_buffer.as_ref().unwrap();
+            let mut data = std::ptr::null_mut();
+            vb.Lock(0, 0, &mut data, D3DLOCK_DISCARD as u32)
+                .map_err(|e| format!("Lock failed: {e}"))?;
+            let bytes: &[u8] = std::slice::from_raw_parts(
+                scene.vertices.as_ptr() as *const u8,
+                scene.vertices.len() * std::mem::size_of::<Vertex>(),
+            );
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data as *mut u8, bytes.len());
+            vb.Unlock().map_err(|e| format!("Unlock failed: {e}"))?;
+
+            self.vertex_count = scene.vertices.len();
+        }
+        Ok(())
+    }
+
+    /// Кадр: очистка, матрицы, отрисовка, Present.
+    pub fn render_frame(
+        &mut self,
+        camera: &crate::scene::Camera,
+        clear: [f32; 4],
+    ) -> Result<(), String> {
+        let device = self.device.as_ref().ok_or("no device")?;
+        unsafe {
+            let color = argb(
+                (clear[0] * 255.0) as u8,
+                (clear[1] * 255.0) as u8,
+                (clear[2] * 255.0) as u8,
+                255,
+            );
+            device
+                .Clear(
+                    0,
+                    std::ptr::null(),
+                    (D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER) as u32,
+                    color,
+                    1.0,
+                    0,
+                )
+                .map_err(|e| format!("Clear failed: {e}"))?;
+
+            device.BeginScene().map_err(|e| format!("BeginScene: {e}"))?;
+
+            // Матрицы: ортографическая проекция + перенос камеры
+            let half_w = camera.zoom;
+            let half_h = camera.zoom * (self.height as f32 / self.width as f32);
+            let proj = Matrix::ortho(-half_w, half_w, -half_h, half_h, 0.0, 10.0);
+            let view = Matrix::translation(-camera.x, -camera.y, 0.0);
+            let view_proj = view.mul(&proj);
+            let vp_matrix = to_matrix4x4(&view_proj);
+            device
+                .SetTransform(D3DTS_PROJECTION, &vp_matrix)
+                .map_err(|e| format!("SetTransform: {e}"))?;
+
+            device.SetRenderState(D3DRS_LIGHTING, FALSE.0 as u32).ok();
+            device.SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE.0 as u32).ok();
+            device.SetRenderState(D3DRS_ZENABLE, TRUE.0 as u32).ok();
+
+            if self.vertex_count > 0 {
+                if let Some(vb) = &self.vertex_buffer {
+                    device.SetStreamSource(0, vb, 0, std::mem::size_of::<Vertex>() as u32).ok();
+                    device.SetFVF(FVF).ok();
+                    device
+                        .DrawPrimitive(
+                            D3DPT_TRIANGLELIST,
+                            0,
+                            (self.vertex_count / 3) as u32,
+                        )
+                        .map_err(|e| format!("DrawPrimitive: {e}"))?;
+                }
+            }
+
+            device.EndScene().map_err(|e| format!("EndScene: {e}"))?;
+            device
+                .Present(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    windows::Win32::Foundation::HWND::default(),
+                    std::ptr::null(),
+                )
+                .map_err(|e| format!("Present: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Скриншот: GetRenderTargetData → PNG-совместимые RGBA пиксели.
+    pub fn screenshot_rgba(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        let device = self.device.as_ref().ok_or("no device")?;
+        unsafe {
+            let rt = device
+                .GetRenderTarget(0)
+                .map_err(|e| format!("GetRenderTarget: {e}"))?;
+
+            let mut desc = D3DSURFACE_DESC::default();
+            rt.GetDesc(&mut desc)
+                .map_err(|e| format!("RT GetDesc: {e}"))?;
+            let (w, h) = (desc.Width, desc.Height);
+
+            let mut surface_out: Option<IDirect3DSurface9> = None;
+            let mut shared = windows::Win32::Foundation::HANDLE::default();
+            device
+                .CreateOffscreenPlainSurface(
+                    w,
+                    h,
+                    D3DFMT_A8R8G8B8,
+                    D3DPOOL_SYSTEMMEM,
+                    &mut surface_out,
+                    &mut shared,
+                )
+                .map_err(|e| format!("CreateOffscreenPlainSurface: {e}"))?;
+            let sysmem = surface_out.ok_or("не создана offscreen-поверхность")?;
+            device
+                .GetRenderTargetData(&rt, &sysmem)
+                .map_err(|e| format!("GetRenderTargetData: {e}"))?;
+
+            let mut rect = D3DLOCKED_RECT::default();
+            sysmem
+                .LockRect(&mut rect, std::ptr::null(), 0)
+                .map_err(|e| format!("LockRect: {e}"))?;
+            let pitch = rect.Pitch as usize;
+            let data = rect.pBits as *const u8;
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h as usize {
+                let row = data.add(y * pitch);
+                for x in 0..w as usize {
+                    let b = *row.add(x * 4);
+                    let g = *row.add(x * 4 + 1);
+                    let r = *row.add(x * 4 + 2);
+                    let a = *row.add(x * 4 + 3);
+                    rgba.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+            sysmem.UnlockRect().ok();
+            Ok((w, h, rgba))
+        }
+    }
+}
+
+/// Проверка доступности D3D9 (для диагностики).
+pub fn adapter_info() -> String {
+    unsafe {
+        let Some(d3d) = Direct3DCreate9(D3D_SDK_VERSION) else {
+            return "D3D9 недоступен".into();
+        };
+        let mut id = D3DADAPTER_IDENTIFIER9::default();
+        if d3d.GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &mut id).is_err() {
+            return "адаптер не найден".into();
+        }
+        let name_bytes: Vec<u8> = id.Description.iter().map(|&c| c as u8).collect();
+        let name = String::from_utf8_lossy(&name_bytes)
+            .trim_end_matches(char::from(0))
+            .to_string();
+        format!("{name}")
+    }
+}
+
+

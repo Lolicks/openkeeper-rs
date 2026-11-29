@@ -3,22 +3,22 @@ name = "ok-render"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "OpenKeeper-rs: рендер мира и эффектов"
+description = "OpenKeeper-rs: рендер мира (Direct3D 9 — как оригинальный DK2)"
 
 [dependencies]
-bevy = { version = "0.20", default-features = false, features = [
-    "bevy_asset",
-    "bevy_core_pipeline",
-    "bevy_pbr",
-    "bevy_log",
-    "bevy_render",
-    "bevy_sprite",
-    "bevy_state",
-    "bevy_text",
-    "bevy_ui",
-    "bevy_winit",
-    "bevy_window",
-    "x11",
-] }
 ok-assets = { path = "../ok-assets" }
 ok-core = { path = "../ok-core" }
+ok-game = { path = "../ok-game" }
+png = "0.18"
+winit = "0.30"
+raw-window-handle = "0.6"
+log = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-numerics = "0.2"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D9",
+    "Win32_Graphics_Gdi",
+] }

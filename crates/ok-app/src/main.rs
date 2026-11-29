@@ -839,7 +839,6 @@ fn cmd_spr(path: &Path, out_dir: &Path) -> ExitCode {
 
 /// Запуск рендера карты: `render <уровень.kwd> [--shot <png> <задержка>]`.
 fn cmd_render(kwd_path: &Path, config: &Config, shot: Option<(String, f32)>) -> ExitCode {
-    use ok_render::map_view;
 
     let mut kwd = match KwdLevel::load(kwd_path) {
         Ok(k) => k,

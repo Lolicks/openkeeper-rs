@@ -1,17 +1,17 @@
 //! Рендер OpenKeeper-rs.
 //!
-//! Порт: `toniarts.openkeeper.view.*` — этап 1: карта тайлами.
+//! Direct3D 9 (как оригинальный DK2): работает на оборудовании эпохи игры,
+//! включая Intel HD Graphics и всё, что умеет D3D9. Для других платформ
+//! предусмотрен трейт-бэкенд (см. `renderer`).
+//!
+//! Порт: `toniarts.openkeeper.view.*` (этап 1 — карта тайлами).
 
-pub mod map_view;
+pub mod scene;
 
-use std::sync::Arc;
+#[cfg(windows)]
+pub mod d3d9;
 
-pub use map_view::OkWorldPlugin;
-
-/// Запуск bevy-приложения мира (порт Main.startup, этап 1).
-pub fn run_world(kwd: Arc<ok_assets::kwd::KwdFile>, shot: Option<(String, f32)>) {
-    let mut app = bevy::app::App::new();
-    app.add_plugins(bevy::DefaultPlugins)
-        .add_plugins(OkWorldPlugin { kwd, shot });
-    app.run();
+/// Запуск мира: окно + рендер + ввод (порт Main.startup, этап 1).
+pub fn run_world(kwd: std::sync::Arc<ok_assets::kwd::KwdFile>, shot: Option<(String, f32)>) {
+    scene::run(kwd, shot);
 }
