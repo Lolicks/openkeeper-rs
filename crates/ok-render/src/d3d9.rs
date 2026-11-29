@@ -223,6 +223,7 @@ impl Renderer {
             );
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data as *mut u8, bytes.len());
             vb.Unlock().map_err(|e| format!("Unlock failed: {e}"))?;
+            self.vertex_count = scene.vertices.len();
         }
         Ok(())
     }
