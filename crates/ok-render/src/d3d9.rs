@@ -163,22 +163,24 @@ impl Renderer {
                 self.vertex_buffer = None;
                 let mut vb_out: Option<IDirect3DVertexBuffer9> = None;
                 let mut shared = windows::Win32::Foundation::HANDLE::default();
+                // MANAGED-пул: максимальная совместимость (драйвер сам решает,
+                // где лежит буфер); WRITEONLY без DYNAMIC
                 device
                     .CreateVertexBuffer(
                         bytes_needed.max(64 * 1024),
-                        (D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY) as u32,
+                        D3DUSAGE_WRITEONLY as u32,
                         FVF,
-                        D3DPOOL_DEFAULT,
+                        D3DPOOL_MANAGED,
                         &mut vb_out,
                         &mut shared,
                     )
-                    .map_err(|e| format!("CreateVertexBuffer failed: {e}"))?;
+                    .map_err(|e| format!("CreateVertexBuffer failed: {e} ({} байт)", bytes_needed.max(64 * 1024)))?;
                 self.vertex_buffer = vb_out;
             }
 
             let vb = self.vertex_buffer.as_ref().unwrap();
             let mut data = std::ptr::null_mut();
-            vb.Lock(0, 0, &mut data, D3DLOCK_DISCARD as u32)
+            vb.Lock(0, 0, &mut data, 0)
                 .map_err(|e| format!("Lock failed: {e}"))?;
             let bytes: &[u8] = std::slice::from_raw_parts(
                 scene.vertices.as_ptr() as *const u8,
