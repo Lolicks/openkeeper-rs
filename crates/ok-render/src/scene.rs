@@ -404,8 +404,8 @@ impl ApplicationHandler for App {
                 self.camera = Camera {
                     x: 0.0,
                     y: 0.0,
-                    zoom: 32.0,
-                    tilt: 0.7, // ~40° — как DK2
+                    zoom: 13.0,
+                    tilt: 0.85, // ~40° — как DK2
                 };
                 self.rebuild_scene();
                 if let Some(w) = self.window.take() {
@@ -565,7 +565,7 @@ pub fn run(kwd: Arc<KwdFile>, dk2_root: std::path::PathBuf, shot: Option<(String
         renderer: None,
         window: None,
         scene: None,
-        camera: Camera { x: 0.0, y: 0.0, zoom: 32.0, tilt: 0.7 },
+        camera: Camera { x: 0.0, y: 0.0, zoom: 13.0, tilt: 0.85 },
         pressed: HashSet::new(),
         start: Instant::now(),
         shot_taken: false,

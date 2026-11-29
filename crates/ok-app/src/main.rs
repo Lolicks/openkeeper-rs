@@ -437,6 +437,17 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
     }
     if let Some(things) = &kwd.things {
         use ok_assets::kwd::things::Thing;
+        for thing in things {
+            if let Thing::Camera(cam) = thing {
+                println!(
+                    "Камера: id={} pos=({:.2},{:.2},{:.2}) viewDist={:.2} zoom={:.2} lens={:.2} yaw={} pitch={} roll={} flags=0x{:X}",
+                    cam.id,
+                    cam.position[0], cam.position[1], cam.position[2],
+                    cam.view_distance_value, cam.zoom_value, cam.lens_value,
+                    cam.angle_yaw, cam.angle_pitch, cam.angle_roll, cam.flags
+                );
+            }
+        }
         let mut counts: std::collections::BTreeMap<&'static str, usize> = Default::default();
         for thing in things {
             let name = match thing {

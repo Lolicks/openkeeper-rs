@@ -59,12 +59,42 @@ impl Matrix {
         m
     }
 
-    /// Поворот вокруг оси X (row-major, row-vector).
-    pub fn rotation_x(theta: f32) -> Self {
-        let (s, c) = theta.sin_cos();
+    /// Порт D3DXMatrixPerspectiveFovLH (row-major).
+    pub fn perspective(fov_y: f32, aspect: f32, zn: f32, zf: f32) -> Self {
+        let y_scale = 1.0 / (fov_y / 2.0).tan();
+        let x_scale = y_scale / aspect;
         Matrix {
             m: [
-                1.0, 0.0, 0.0, 0.0, 0.0, c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0,
+                x_scale, 0.0, 0.0, 0.0, 0.0, y_scale, 0.0, 0.0, 0.0, 0.0, zf / (zf - zn), 1.0,
+                0.0, 0.0, -zn * zf / (zf - zn), 0.0,
+            ],
+        }
+    }
+
+    /// Порт D3DXMatrixLookAtLH (row-major).
+    pub fn look_at(eye: [f32; 3], at: [f32; 3], up: [f32; 3]) -> Self {
+        let sub = [at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]];
+        let len = (sub[0] * sub[0] + sub[1] * sub[1] + sub[2] * sub[2]).sqrt();
+        let zaxis = [sub[0] / len, sub[1] / len, sub[2] / len];
+        let cross = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        let mut xaxis = cross(up, zaxis);
+        let xl = (xaxis[0] * xaxis[0] + xaxis[1] * xaxis[1] + xaxis[2] * xaxis[2]).sqrt();
+        xaxis = [xaxis[0] / xl, xaxis[1] / xl, xaxis[2] / xl];
+        let mut yaxis = cross(zaxis, xaxis);
+        let yl = (yaxis[0] * yaxis[0] + yaxis[1] * yaxis[1] + yaxis[2] * yaxis[2]).sqrt();
+        yaxis = [yaxis[0] / yl, yaxis[1] / yl, yaxis[2] / yl];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        Matrix {
+            m: [
+                xaxis[0], yaxis[0], zaxis[0], 0.0, xaxis[1], yaxis[1], zaxis[1], 0.0, xaxis[2],
+                yaxis[2], zaxis[2], 0.0, -dot(xaxis, eye), -dot(yaxis, eye), -dot(zaxis, eye),
+                1.0,
             ],
         }
     }
@@ -262,14 +292,18 @@ impl Renderer {
 
             device.BeginScene().map_err(|e| format!("BeginScene: {e}"))?;
 
-            // Матрицы: ортографическая проекция + перенос камеры
-            let half_w = camera.zoom;
-            let half_h = camera.zoom * (self.height as f32 / self.width as f32);
-            // Наклон камеры как в DK2 (порт PlayerCamera): мир поворачивается
-            // вокруг X, наклон показывает стены; диапазон глубины широкий
-            let proj = Matrix::ortho(-half_w, half_w, -half_h, half_h, -60.0, 60.0);
-            let rot = Matrix::rotation_x(camera.tilt);
-            let view = Matrix::translation(-camera.x, -camera.y, 0.0).mul(&rot);
+            // Порт PlayerCamera: перспектива с наклоном, фокус на точке камеры
+            let dist = camera.zoom * 2.0;
+            let focus = [camera.x, camera.y, -0.5];
+            let eye = [
+                focus[0],
+                focus[1] + dist * camera.tilt.sin(),
+                focus[2] - dist * camera.tilt.cos(),
+            ];
+            let up = [0.0, 0.0, -1.0];
+            let view = Matrix::look_at(eye, focus, up);
+            let proj =
+                Matrix::perspective(0.95, self.width as f32 / self.height as f32, 0.5, 200.0);
             let view_proj = view.mul(&proj);
             let vp_matrix = to_matrix4x4(&view_proj);
             device

@@ -625,62 +625,59 @@ impl KwdFile {
                         warn!("Overrides terrain!");
                     }
                     let terrains = terrain::read_terrain(&header, r)?;
-                    // Порт setWater/setLava из readTerrain: первый WATER/LAVA
-                    let mut map = BTreeMap::new();
+                    let map = self.terrain_tiles.get_or_insert_with(BTreeMap::new);
+                    // Порт: вторая секция переопределяет отдельные id
                     for t in terrains {
                         map.insert(t.terrain_id, t);
                     }
-                    self.terrain_tiles = Some(map);
                 }
                 MapDataType::ROOMS => {
                     if self.rooms.is_some() {
                         warn!("Overrides rooms!");
                     }
                     let rooms = catalog::read_rooms(&header, r)?;
-                    let mut map = BTreeMap::new();
+                    let map = self.rooms.get_or_insert_with(BTreeMap::new);
                     for room in rooms {
                         map.insert(room.room_id, room);
                     }
-                    self.rooms = Some(map);
                 }
                 MapDataType::OBJECTS => {
                     if self.objects.is_some() {
                         warn!("Overrides objects!");
                     }
                     let objects = catalog::read_objects(&header, r)?;
-                    let mut map = BTreeMap::new();
+                    let map = self.objects.get_or_insert_with(BTreeMap::new);
                     for object in objects {
                         map.insert(object.object_id, object);
                     }
-                    self.objects = Some(map);
                 }
                 MapDataType::PLAYERS => {
                     if self.players.is_some() {
                         warn!("Overrides players!");
                     }
                     let players = catalog::read_players(&header, r)?;
-                    let mut map = BTreeMap::new();
+                    let map = self.players.get_or_insert_with(BTreeMap::new);
                     for player in players {
                         map.insert(player.player_id, player);
                     }
-                    self.players = Some(map);
                 }
                 MapDataType::CREATURES => {
                     if self.creatures.is_some() {
                         warn!("Overrides creatures!");
                     }
                     let list = creatures::read_creatures(&header, r)?;
-                    let mut map = BTreeMap::new();
+                    let map = self.creatures.get_or_insert_with(BTreeMap::new);
                     for creature in list {
                         map.insert(creature.creature_id, creature);
                     }
-                    self.creatures = Some(map);
-                }
-                MapDataType::THINGS => {
-                    if self.things.is_some() {
-                        warn!("Overrides things!");
                     }
-                    self.things = Some(things::read_things(&header, r)?);
+                MapDataType::THINGS => {
+                    // Порт readThings: вторая секция ДОБАВЛЯЕТ к существующим
+                    let read = things::read_things(&header, r)?;
+                    match &mut self.things {
+                        Some(list) => list.extend(read),
+                        None => self.things = Some(read),
+                    }
                 }
                 MapDataType::TRIGGERS => {
                     if self.triggers.is_some() {
@@ -693,34 +690,31 @@ impl KwdFile {
                         warn!("Overrides shots!");
                     }
                     let list = catalog2::read_shots(&header, r)?;
-                    let mut map = BTreeMap::new();
+                    let map = self.shots.get_or_insert_with(BTreeMap::new);
                     for shot in list {
                         map.insert(shot.shot_id, shot);
                     }
-                    self.shots = Some(map);
-                }
+                    }
                 MapDataType::DOORS => {
                     if self.doors.is_some() {
                         warn!("Overrides doors!");
                     }
                     let list = catalog2::read_doors(&header, r)?;
-                    let mut map = BTreeMap::new();
+                    let map = self.doors.get_or_insert_with(BTreeMap::new);
                     for door in list {
                         map.insert(door.door_id, door);
                     }
-                    self.doors = Some(map);
-                }
+                    }
                 MapDataType::TRAPS => {
                     if self.traps.is_some() {
                         warn!("Overrides traps!");
                     }
                     let list = catalog2::read_traps(&header, r)?;
-                    let mut map = BTreeMap::new();
+                    let map = self.traps.get_or_insert_with(BTreeMap::new);
                     for trap in list {
                         map.insert(trap.trap_id, trap);
                     }
-                    self.traps = Some(map);
-                }
+                    }
                 MapDataType::CREATURE_SPELLS => {
                     if self.creature_spells.is_some() {
                         warn!("Overrides creature spells!");
@@ -748,12 +742,11 @@ impl KwdFile {
                         warn!("Overrides effects!");
                     }
                     let list = catalog2::read_effects(&header, r)?;
-                    let mut map = BTreeMap::new();
+                    let map = self.effects.get_or_insert_with(BTreeMap::new);
                     for effect in list {
                         map.insert(effect.effect_id, effect);
                     }
-                    self.effects = Some(map);
-                }
+                    }
                 MapDataType::KEEPER_SPELLS => {
                     if self.keeper_spells.is_some() {
                         warn!("Overrides keeper spells!");
