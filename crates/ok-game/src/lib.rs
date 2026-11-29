@@ -1,9 +1,7 @@
 //! Игровая логика OpenKeeper-rs.
 //!
-//! Порт: `toniarts.openkeeper.game.*` — в процессе (ждёт парсеров ассетов).
+//! Порт: `toniarts.openkeeper.game.*` — мир, комнаты, claim/урон тайлов.
 
-/// Имя крейта (для отладочных целей).
-pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
+pub mod world;
 
-/// Версия.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub use world::World;

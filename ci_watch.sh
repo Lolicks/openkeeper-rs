@@ -33,14 +33,8 @@ if echo "$RES" | grep -q "success"; then
 fi
 if echo "$RES" | grep -q "failure"; then
   echo "=== CI ПРОВАЛ, забираю логи ==="
-  curl -s -H @/tmp/ghh.txt "https://api.github.com/repos/Lolicks/openkeeper-rs/actions/runs/$RUN_ID/jobs" > /tmp/jobs.json
-  for JID in $(python -c "
-import json
-d = json.load(open('/tmp/jobs.json'))
-for j in d['jobs']:
-    if j['conclusion'] == 'failure':
-        print(j['id'])
-"); do
+  curl -s -H @/tmp/ghh.txt "https://api.github.com/repos/Lolicks/openkeeper-rs/actions/runs/$RUN_ID/jobs" > /tmp/jobs_$RUN_ID.json
+  for JID in $(grep -o '"id":[0-9]*' /tmp/jobs_$RUN_ID.json | cut -d: -f2 | head -3); do
     curl -s -L -H @/tmp/ghh.txt "https://api.github.com/repos/Lolicks/openkeeper-rs/actions/jobs/$JID/logs" > "/tmp/ci_fail_$JID.txt"
     echo "--- ошибки job $JID ---"
     grep -E "error\[|^error:|error:" "/tmp/ci_fail_$JID.txt" | grep -v "0 errors" | sed 's/\x1b\[[0-9;]*m//g' | head -30

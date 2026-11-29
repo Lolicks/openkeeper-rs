@@ -6,3 +6,4 @@ license.workspace = true
 description = "OpenKeeper-rs: игровая логика (карта, существа, ИИ, экономика)"
 
 [dependencies]
+ok-assets = { path = "../ok-assets" }
