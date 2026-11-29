@@ -99,6 +99,8 @@ pub struct Renderer {
     vertex_count: usize,
     width: u32,
     height: u32,
+    /// Сцена успешно залита (для повторных попыток в scene.rs).
+    pub scene_uploaded: bool,
 }
 
 impl Renderer {
@@ -141,6 +143,7 @@ impl Renderer {
                 vertex_count: 0,
                 width,
                 height,
+                scene_uploaded: false,
             })
         }
     }
@@ -195,6 +198,7 @@ impl Renderer {
                 if self.vertex_buffer.is_none() {
                     return Err(format!("ни один пул не сработал ({last_err}, {size} байт)"));
                 }
+            self.scene_uploaded = true;
             }
 
             let vb = self.vertex_buffer.as_ref().unwrap();
@@ -207,8 +211,6 @@ impl Renderer {
             );
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data as *mut u8, bytes.len());
             vb.Unlock().map_err(|e| format!("Unlock failed: {e}"))?;
-
-            self.vertex_count = scene.vertices.len();
         }
         Ok(())
     }

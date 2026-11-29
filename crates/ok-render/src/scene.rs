@@ -167,14 +167,11 @@ impl App {
             }
         };
         match d3d9::Renderer::new(hwnd, size.width.max(1), size.height.max(1)) {
-            Ok(mut r) => {
+            Ok(r) => {
                 log::warn!("D3D9 адаптер: {}", d3d9::adapter_info());
-                if let Some(scene) = &self.scene {
-                    if let Err(e) = r.upload_scene(scene) {
-                        log::error!("upload_scene: {e}");
-                    }
-                }
                 self.renderer = Some(r);
+                // Сцена зальётся на первом RedrawRequested (окно уже показано —
+                // старые драйверы Intel не принимают буферы до показа окна)
             }
             Err(e) => {
                 log::error!("D3D9 init: {e}");
@@ -295,8 +292,12 @@ impl App {
         }
 
         if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
-            if let Err(e) = r.upload_scene(scene) {
-                log::error!("upload: {e}");
+            if !r.scene_uploaded {
+                // Повторяем до успеха: старые драйверы могут отказывать до
+                // показа окна; на успехе логируем один раз
+                if let Err(e) = r.upload_scene(scene) {
+                    log::warn!("upload retry: {e}");
+                }
             }
             let _ = r.render_frame(&self.camera, [0.06, 0.05, 0.08, 1.0]);
 
