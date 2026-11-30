@@ -86,22 +86,32 @@ impl MeshCache {
                 continue;
             }
 
-            // Вершины спрайта: СЫРЫЕ координаты KMF — карта в плоскости X/Y,
-            // высота (глубина камеры) в Z: верх скалы z=-2, пол z=0
+            // Вершины спрайта: порт KmfModelLoader — (v.x, -v.z, v.y), Y-up.
+            // Плюс смещение самого меша: в Java это
+            // `node.setLocalTranslation(pos.x, -pos.z, pos.y)`.
             let positions: Vec<[f32; 3]> = sprite
                 .vertices
                 .iter()
                 .map(|v| {
-                    mesh.geoms
+                    let g = mesh
+                        .geoms
                         .get(v.geom_index as usize)
                         .copied()
-                        .unwrap_or([0.0; 3])
+                        .unwrap_or([0.0; 3]);
+                    [
+                        g[0] + mesh.pos[0],
+                        -g[2] - mesh.pos[2],
+                        g[1] + mesh.pos[1],
+                    ]
                 })
                 .collect();
             let normals: Vec<[f32; 3]> = sprite
                 .vertices
                 .iter()
-                .map(|v| v.normal)
+                .map(|v| {
+                    let n = v.normal;
+                    [n[0], -n[2], n[1]]
+                })
                 .collect();
             let uvs: Vec<[f32; 2]> = sprite
                 .vertices

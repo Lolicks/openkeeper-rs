@@ -1,0 +1,722 @@
+//! Порт `PlayerCamera` (`toniarts.openkeeper.view.PlayerCamera`), 1:1.
+//!
+//! В оригинале камера — это jME `Camera`: позиция `location` + поворот
+//! `rotation` (оси left/up/dir). `PlayerCamera` хранит только фокусную
+//! плоскость `focusHeight` и линзу, а всё движение делает через `Camera`.
+//! Поэтому и здесь состояние — позиция и три оси, а не «yaw/tilt/lookAt»:
+//! так `pitch`, `roll`, `pitchAround`, `rotateAround`, `zoom` и `move`
+//! повторяют оригинал без приближений.
+//!
+//! Оси jME: Y-up, плоскость карты X/Z, `TILE_WIDTH = 1`.
+//!
+//! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
+
+use ok_assets::kwd::things::CameraThing;
+
+/// Порт `PlayerCamera.MIN_PITCH_DIRECTION_Y`.
+const MIN_PITCH_DIRECTION_Y: f32 = -0.98;
+/// Порт `PlayerCamera.MAX_PITCH_DIRECTION_Y`.
+const MAX_PITCH_DIRECTION_Y: f32 = -0.2;
+/// Порт `WorldUtils.TILE_WIDTH`.
+const TILE_WIDTH: f32 = 1.0;
+
+/// Порт `PlayerCamera.LENS_FOV_SCALE`:
+/// `FastMath.tan(0.25f) * 2f`. В Rust `f32::tan` не const, поэтому функция.
+#[inline]
+fn lens_fov_scale() -> f32 {
+    0.25f32.tan() * 2.0
+}
+
+/// Порт `Thing.Camera.CameraFlag`.
+pub mod camera_flag {
+    pub const DISABLE_YAW: u32 = 0x01;
+    pub const DISABLE_ROLL: u32 = 0x02;
+    pub const DISABLE_PITCH: u32 = 0x04;
+    pub const DISABLE_ZOOM: u32 = 0x08;
+    pub const DISABLE_VIEW_DISTANCE: u32 = 0x10;
+    pub const DISABLE_LENS: u32 = 0x20;
+    pub const DISABLE_MOVE: u32 = 0x40;
+    pub const DISABLE_CHANGE: u32 = 0x80;
+}
+
+/// Порт `Thing.Camera.CameraMode` (сырые значения enum).
+pub mod camera_mode {
+    pub const UNKNOWN_1: u16 = 1;
+    pub const POSSESSION: u16 = 2;
+    pub const GAME: u16 = 3;
+    pub const FAR: u16 = 4;
+    pub const OVERHEAD: u16 = 5;
+    pub const UNKNOWN_6: u16 = 6;
+    pub const UNKNOWN_7: u16 = 7;
+    pub const UNKNOWN_8: u16 = 8;
+    pub const UNKNOWN_9: u16 = 9;
+    pub const UNKNOWN_10: u16 = 10;
+    pub const UNKNOWN_11: u16 = 11;
+    pub const UNKNOWN_12: u16 = 12;
+    pub const UNKNOWN_13: u16 = 13;
+    pub const UNKNOWN_14: u16 = 14;
+    pub const UNKNOWN_15: u16 = 15;
+    pub const UNKNOWN_16: u16 = 16;
+    pub const UNKNOWN_17: u16 = 17;
+    pub const UNKNOWN_18: u16 = 18;
+    pub const DEFAULT: u16 = u16::MAX;
+}
+
+/// Пресет камеры уровня (порт `Thing.Camera`).
+///
+/// В Java `PlayerCamera` хранит сам `Thing.Camera` и читает поля на лету.
+/// Здесь те же поля, уже приведённые к величинам камеры.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CameraPreset {
+    /// Порт `focusHeightOf`: `position.z` записи (не `position.y`!).
+    pub focus_height: f32,
+    /// Порт `tiltOf`: `PI * anglePitch / 1024`.
+    pub tilt: f32,
+    /// Исходные углы записи (доли 1024), нужны `initialize()`.
+    pub angle_yaw: u16,
+    pub angle_roll: u16,
+    pub angle_pitch: u16,
+    pub zoom_min: f32,
+    pub zoom_max: f32,
+    /// Порт `setLens`: `lensValue`.
+    pub lens: f32,
+    /// Порт `initialize`: `cam.location.y = zoomValue`.
+    pub height: f32,
+    pub flags: u32,
+}
+
+impl CameraPreset {
+    /// Порт `focusHeightOf`, `tiltOf` и полей `Thing.Camera`.
+    pub fn from_thing(cam: &CameraThing) -> Self {
+        Self {
+            focus_height: cam.position[2],
+            tilt: std::f32::consts::PI * cam.angle_pitch as f32 / 1024.0,
+            angle_yaw: cam.angle_yaw,
+            angle_roll: cam.angle_roll,
+            angle_pitch: cam.angle_pitch,
+            zoom_min: cam.zoom_value_min,
+            zoom_max: cam.zoom_value_max,
+            lens: cam.lens_value,
+            height: cam.zoom_value,
+            flags: cam.flags,
+        }
+    }
+
+    /// Порт `EnumSet.contains`.
+    pub fn has_flag(&self, flag: u32) -> bool {
+        (self.flags & flag) != 0
+    }
+}
+
+impl Default for CameraPreset {
+    /// Аварийный пресет приложения, если в уровне нет камеры GAME.
+    /// Java в этом случае бросает `RuntimeException("Very bad")`.
+    fn default() -> Self {
+        Self {
+            focus_height: 1.0,
+            tilt: std::f32::consts::PI * 220.0 / 1024.0,
+            angle_yaw: 0,
+            angle_roll: 0,
+            angle_pitch: 220,
+            zoom_min: 0.0,
+            zoom_max: 50.0,
+            lens: 2.0,
+            height: 10.0,
+            flags: camera_flag::DISABLE_ROLL
+                | camera_flag::DISABLE_PITCH
+                | camera_flag::DISABLE_LENS,
+        }
+    }
+}
+
+/// Порт полей перехода режимов камеры (`transitioning`, `transitionTime`, ...).
+#[derive(Debug, Clone, Copy)]
+struct CameraTransition {
+    time: f32,
+    duration: f32,
+    from_tilt: f32,
+    to_tilt: f32,
+    from_lens: f32,
+    to_lens: f32,
+    from_height: f32,
+    to_height: f32,
+    from_focus_height: f32,
+    to_focus_height: f32,
+}
+
+/// Порт `PlayerCamera`.
+#[derive(Debug, Clone)]
+pub struct PlayerCamera {
+    /// Порт `Camera.location`.
+    pub eye: [f32; 3],
+    /// Порт `Camera.getLeft()` (колонка 0 поворота).
+    pub left: [f32; 3],
+    /// Порт `Camera.getUp()` (колонка 1).
+    pub up: [f32; 3],
+    /// Порт `Camera.getDirection()` (колонка 2).
+    pub dir: [f32; 3],
+    /// Высота фокусной плоскости из режима камеры.
+    pub focus_height: f32,
+    /// Порт поля `lens` (линза, не FOV).
+    pub lens: f32,
+    pub presets: CameraPreset,
+    /// Границы карты в тайлах (порт `limit`).
+    pub limit: [f32; 2],
+    transition: Option<CameraTransition>,
+}
+
+// --- Векторная математика jME (только используемые операции) ---
+
+#[inline]
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn mul(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn length(a: [f32; 3]) -> f32 {
+    dot(a, a).sqrt()
+}
+
+/// Порт `Matrix3f.fromAngleNormalAxis(angle, axis)` + `mult(vector, vector)`.
+/// Ось должна быть единичной.
+#[inline]
+fn rotate_axis(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
+    let (sin, cos) = angle.sin_cos();
+    add(
+        add(mul(v, cos), mul(cross(axis, v), sin)),
+        mul(axis, dot(axis, v) * (1.0 - cos)),
+    )
+}
+
+/// Порт `Quaternion.fromAngles` (x-z-y extrinsic, y-z'-x" intrinsic).
+#[derive(Debug, Clone, Copy)]
+struct Quat {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+impl Quat {
+    fn from_angles(x_angle: f32, y_angle: f32, z_angle: f32) -> Self {
+        let sin_z_half = (z_angle * 0.5).sin();
+        let cos_z_half = (z_angle * 0.5).cos();
+        let sin_y_half = (y_angle * 0.5).sin();
+        let cos_y_half = (y_angle * 0.5).cos();
+        let sin_x_half = (x_angle * 0.5).sin();
+        let cos_x_half = (x_angle * 0.5).cos();
+
+        let cos_yx_cos_z = cos_y_half * cos_z_half;
+        let sin_yx_sin_z = sin_y_half * sin_z_half;
+        let cos_yx_sin_z = cos_y_half * sin_z_half;
+        let sin_yx_cos_z = sin_y_half * cos_z_half;
+
+        let mut q = Self {
+            w: cos_yx_cos_z * cos_x_half - sin_yx_sin_z * sin_x_half,
+            x: cos_yx_cos_z * sin_x_half + sin_yx_sin_z * cos_x_half,
+            y: sin_yx_cos_z * cos_x_half + cos_yx_sin_z * sin_x_half,
+            z: cos_yx_sin_z * cos_x_half - sin_yx_cos_z * sin_x_half,
+        };
+        q.normalize();
+        q
+    }
+
+    fn normalize(&mut self) {
+        let n = (self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w).sqrt();
+        self.x /= n;
+        self.y /= n;
+        self.z /= n;
+        self.w /= n;
+    }
+
+    /// Порт `Quaternion.getRotationColumn(0)`.
+    fn column0(&self) -> [f32; 3] {
+        let (x, y, z, w) = (self.x, self.y, self.z, self.w);
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y + z * w),
+            2.0 * (x * z - y * w),
+        ]
+    }
+
+    /// Порт `Quaternion.getRotationColumn(1)`.
+    fn column1(&self) -> [f32; 3] {
+        let (x, y, z, w) = (self.x, self.y, self.z, self.w);
+        [
+            2.0 * (x * y - z * w),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z + x * w),
+        ]
+    }
+
+    /// Порт `Quaternion.getRotationColumn(2)`.
+    fn column2(&self) -> [f32; 3] {
+        let (x, y, z, w) = (self.x, self.y, self.z, self.w);
+        [
+            2.0 * (x * z + y * w),
+            2.0 * (y * z - x * w),
+            1.0 - 2.0 * (x * x + y * y),
+        ]
+    }
+}
+
+impl PlayerCamera {
+    /// Порт `PlayerCamera(Camera, Thing.Camera)` + `initialize()`.
+    pub fn new(presets: CameraPreset, limit: [f32; 2]) -> Self {
+        let mut cam = Self {
+            eye: [0.0; 3],
+            left: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            dir: [0.0, 0.0, 1.0],
+            focus_height: 0.0,
+            lens: 1.0,
+            presets,
+            limit,
+            transition: None,
+        };
+        cam.initialize();
+        cam
+    }
+
+    /// Порт `initialize()`: ориентация из углов записи камеры, позиция
+    /// `(0, zoomValue, 0)`, фокус и линза из пресета.
+    pub fn initialize(&mut self) {
+        let q = Quat::from_angles(
+            std::f32::consts::PI * (0.5 - self.presets.angle_pitch as f32 / 1024.0),
+            std::f32::consts::PI * (0.75 + self.presets.angle_yaw as f32 / 1024.0),
+            std::f32::consts::PI * (self.presets.angle_roll as f32 / 1024.0),
+        );
+        self.left = q.column0();
+        self.up = q.column1();
+        self.dir = q.column2();
+        self.eye = [0.0, self.presets.height, 0.0];
+        self.focus_height = self.presets.focus_height;
+        self.lens = self.presets.lens;
+    }
+
+    /// Порт `focusHeightOf` для переключения режима.
+    pub fn focus_height_of(&self) -> f32 {
+        self.focus_height
+    }
+
+    /// Порт `tiltOf(mode)`.
+    fn tilt_of(mode: &CameraPreset) -> f32 {
+        mode.tilt
+    }
+
+    /// Порт `setLens`: FOV в радианах (Java переводит в градусы для jME).
+    pub fn fov(&self) -> f32 {
+        2.0 * (lens_fov_scale() / self.lens).atan()
+    }
+
+    /// Порт `setLens`: FOV в градусах (как уходит в `cam.setFrustumPerspective`).
+    pub fn fov_degrees(&self) -> f32 {
+        self.fov().to_degrees()
+    }
+
+    /// Порт `currentTilt()`.
+    pub fn current_tilt(&self) -> f32 {
+        (-self.dir[1]).clamp(-1.0, 1.0).acos()
+    }
+
+    /// Порт `currentYaw()`.
+    pub fn current_yaw(&self) -> f32 {
+        let mut facing = self.dir;
+        if facing[0] * facing[0] + facing[2] * facing[2] < 1e-4 {
+            // Смотрим строго вниз — верх экрана задаёт направление.
+            facing = self.up;
+        }
+        facing[0].atan2(facing[2])
+    }
+
+    /// Порт `place(lookAt, yaw, tilt, height)` (без крена).
+    fn place(&mut self, look_at: [f32; 2], yaw: f32, tilt: f32, height: f32) {
+        let (sin_tilt, cos_tilt) = tilt.sin_cos();
+        let forward = [yaw.sin(), 0.0, yaw.cos()];
+
+        let dir = add(mul(forward, sin_tilt), [0.0, -cos_tilt, 0.0]);
+        let up = add(mul(forward, cos_tilt), [0.0, sin_tilt, 0.0]);
+        let left = cross(up, dir);
+
+        let distance = (height - self.focus_height) / cos_tilt;
+        self.left = left;
+        self.up = up;
+        self.dir = dir;
+        self.eye = sub([look_at[0], self.focus_height, look_at[1]], mul(dir, distance));
+    }
+
+    /// Порт `switchTo(mode, seconds)`.
+    pub fn switch_to(&mut self, mode: CameraPreset, seconds: f32) {
+        let from_tilt = self.current_tilt();
+        let to_tilt = Self::tilt_of(&mode);
+        let from_lens = self.lens;
+        let to_lens = mode.lens;
+        let from_height = self.eye[1];
+        let to_height = (from_height * to_lens / from_lens).clamp(mode.zoom_min, mode.zoom_max);
+        let from_focus_height = self.focus_height;
+        let to_focus_height = mode.focus_height;
+
+        self.presets = mode;
+        self.transition = Some(CameraTransition {
+            time: 0.0,
+            duration: seconds,
+            from_tilt,
+            to_tilt,
+            from_lens,
+            to_lens,
+            from_height,
+            to_height,
+            from_focus_height,
+            to_focus_height,
+        });
+        // Порт: `update(0f)` сразу применяет начальное состояние перехода.
+        self.update(0.0);
+    }
+
+    /// Порт `update(tpf)`: продвигает переход режимов камеры.
+    pub fn update(&mut self, tpf: f32) {
+        let Some(mut transition) = self.transition else {
+            return;
+        };
+        transition.time += tpf;
+        let t = if transition.duration > 0.0 {
+            (transition.time / transition.duration).min(1.0)
+        } else {
+            1.0
+        };
+        let transitioning = t < 1.0;
+
+        let look_at = self.look_at_point();
+        let yaw = self.current_yaw();
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+
+        self.focus_height = lerp(transition.from_focus_height, transition.to_focus_height);
+        self.lens = lerp(transition.from_lens, transition.to_lens);
+        self.place(
+            look_at,
+            yaw,
+            lerp(transition.from_tilt, transition.to_tilt),
+            lerp(transition.from_height, transition.to_height),
+        );
+
+        self.transition = if transitioning {
+            Some(transition)
+        } else {
+            None
+        };
+    }
+
+    /// Порт `zoom(value)`: движение вдоль направления взгляда.
+    pub fn zoom(&mut self, value: f32) {
+        if self.presets.has_flag(camera_flag::DISABLE_ZOOM) {
+            return;
+        }
+        let cos_tilt = Self::tilt_of(&self.presets).cos().max(1e-3);
+        let min_distance = ((self.presets.zoom_min - self.focus_height) / cos_tilt).max(0.0);
+        let max_distance = min_distance.max(
+            (self.presets.zoom_max - self.focus_height) / cos_tilt,
+        );
+        let distance = length(sub(self.look_at_3d(), self.eye));
+
+        let requested = value;
+        let value = if value > 0.0 {
+            value.min(distance - min_distance)
+        } else {
+            value.max(distance - max_distance)
+        };
+        if value == 0.0 || value.signum() != requested.signum() {
+            return;
+        }
+        self.eye = add(self.eye, mul(self.dir, value));
+    }
+
+    /// Порт `move(dx, dz)`: стрейф по плоскости карты.
+    ///
+    /// Как и оригинал, применяет либо `dx`, либо `dz`, но не оба сразу.
+    pub fn r#move(&mut self, dx: f32, dz: f32) {
+        let mut vel = self.left;
+        if dx != 0.0 {
+            vel = mul(vel, dx);
+        } else if dz != 0.0 {
+            // Порт `vel.crossLocal(Vector3f.UNIT_Y).multLocal(dz)`.
+            vel = mul(cross(vel, [0.0, 1.0, 0.0]), dz);
+        }
+
+        let mut look = self.look_at_3d();
+        look = add(look, vel);
+
+        // Порт проверки `limit`.
+        if look[0] > self.limit[0] * TILE_WIDTH {
+            look[0] = self.limit[0] * TILE_WIDTH;
+        } else if look[0] < 0.0 {
+            look[0] = 0.0;
+        }
+        if look[2] > self.limit[1] * TILE_WIDTH {
+            look[2] = self.limit[1] * TILE_WIDTH;
+        } else if look[2] < 0.0 {
+            look[2] = 0.0;
+        }
+
+        // Порт `setLookAt(Vector3f)`: сдвигаем камеру так, чтобы точка взгляда
+        // попала в новую позицию; ориентация не меняется.
+        let current = self.look_at_3d();
+        self.eye = add(self.eye, sub(look, current));
+    }
+
+    /// Порт `rotateAround(value)`.
+    pub fn rotate_around(&mut self, value: f32) {
+        let axis = [0.0, 1.0, 0.0];
+        let look = self.look_at_3d();
+        let pos = sub(self.eye, look);
+
+        self.up = rotate_axis(self.up, axis, value);
+        self.left = rotate_axis(self.left, axis, value);
+        self.dir = rotate_axis(self.dir, axis, value);
+        let pos = rotate_axis(pos, axis, value);
+
+        self.eye = add(look, pos);
+    }
+
+    /// Порт `pitch(value)`: поворот вокруг левой оси, если режим не запрещает.
+    pub fn pitch(&mut self, value: f32) {
+        if !self.presets.has_flag(camera_flag::DISABLE_PITCH) {
+            self.rotate(value, self.left);
+        }
+    }
+
+    /// Порт `pitchAround(value)`: наклон вокруг точки взгляда.
+    ///
+    /// Положительное значение смотрит ниже; если `dir.y` выходит за
+    /// `[-0.98, -0.2]`, поворот отбрасывается целиком.
+    pub fn pitch_around(&mut self, value: f32) {
+        let look = self.look_at_3d();
+        let pos = sub(self.eye, look);
+        let axis = self.left;
+
+        let up = rotate_axis(self.up, axis, value);
+        let left = rotate_axis(self.left, axis, value);
+        let dir = rotate_axis(self.dir, axis, value);
+
+        if dir[1] > MAX_PITCH_DIRECTION_Y || dir[1] < MIN_PITCH_DIRECTION_Y {
+            return;
+        }
+        let pos = rotate_axis(pos, axis, value);
+
+        self.up = up;
+        self.left = left;
+        self.dir = dir;
+        self.eye = add(look, pos);
+    }
+
+    /// Порт `rollFree(value)`: крен без проверки флагов режима.
+    pub fn roll_free(&mut self, value: f32) {
+        self.rotate(value, self.dir);
+    }
+
+    /// Порт `roll(value)`: крен, если режим не запрещает.
+    pub fn roll(&mut self, value: f32) {
+        if !self.presets.has_flag(camera_flag::DISABLE_ROLL) {
+            self.rotate(value, self.dir);
+        }
+    }
+
+    /// Порт `rotate(value, axis)`: поворот осей на месте (позиция не меняется).
+    fn rotate(&mut self, value: f32, axis: [f32; 3]) {
+        self.up = rotate_axis(self.up, axis, value);
+        self.left = rotate_axis(self.left, axis, value);
+        self.dir = rotate_axis(self.dir, axis, value);
+    }
+
+    /// Порт `getLookAtPoint()`.
+    pub fn look_at_point(&self) -> [f32; 2] {
+        let t = (self.focus_height - self.eye[1]) / self.dir[1];
+        let p = add(self.eye, mul(self.dir, t));
+        [p[0], p[2]]
+    }
+
+    /// Порт `getLookAt()`.
+    pub fn look_at_3d(&self) -> [f32; 3] {
+        let l = self.look_at_point();
+        [l[0], self.focus_height, l[1]]
+    }
+
+    /// Порт `setLookAt(Vector2f)`: сдвиг камеры к новой точке взгляда.
+    pub fn set_look_at(&mut self, position: [f32; 2]) {
+        let current = self.look_at_point();
+        self.eye[0] += position[0] - current[0];
+        self.eye[2] += position[1] - current[1];
+    }
+
+    /// Порт `setLookAt(Vector3f)`.
+    pub fn set_look_at_3d(&mut self, position: [f32; 3]) {
+        self.set_look_at([position[0], position[2]]);
+    }
+
+    /// Порт `getHeight()`.
+    pub fn get_height(&self) -> f32 {
+        self.eye[1]
+    }
+
+    /// Порт `setHeight(height)` (оригинал именно добавляет высоту).
+    pub fn set_height(&mut self, height: f32) {
+        self.eye[1] += height;
+    }
+
+    /// Порт `setLimit(Vector2f)`.
+    pub fn set_limit(&mut self, limit: [f32; 2]) {
+        self.limit = limit;
+    }
+
+    /// Порт `getLimit()`.
+    pub fn get_limit(&self) -> [f32; 2] {
+        self.limit
+    }
+
+    /// Удобный доступ к точке взгляда на фокусной плоскости.
+    pub fn look_at(&self) -> [f32; 2] {
+        self.look_at_point()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Пресет как у камеры GAME в Alcatraz.kwd:
+    /// position=(0,0,1), zoom=10, lens=2, pitch=220, roll=0.
+    fn alcatraz_preset() -> CameraPreset {
+        CameraPreset {
+            focus_height: 1.0,
+            tilt: std::f32::consts::PI * 220.0 / 1024.0,
+            angle_yaw: 0,
+            angle_roll: 0,
+            angle_pitch: 220,
+            zoom_min: 3.0,
+            zoom_max: 29.0,
+            lens: 2.0,
+            height: 10.0,
+            flags: camera_flag::DISABLE_ROLL
+                | camera_flag::DISABLE_PITCH
+                | camera_flag::DISABLE_LENS,
+        }
+    }
+
+    #[test]
+    fn fov_at_lens_two_is_half_radian() {
+        // 2 * atan(tan(0.25)) == 0.5 рад.
+        let cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+        assert!((cam.fov() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn initialize_matches_jme_angles() {
+        let cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+        // Для pitch=220, yaw=0, roll=0 у jME получается такой direction:
+        // x = 0.4418, y = -0.7807, z = -0.4418 (проверено формулой
+        // Quaternion.fromAngles + getRotationColumn(2)).
+        assert!((cam.dir[0] - 0.4418).abs() < 1e-3, "dir={:?}", cam.dir);
+        assert!((cam.dir[1] + 0.7807).abs() < 1e-3, "dir={:?}", cam.dir);
+        assert!((cam.dir[2] + 0.4418).abs() < 1e-3, "dir={:?}", cam.dir);
+        assert!((cam.eye[1] - 10.0).abs() < 1e-5);
+        assert!((cam.focus_height - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn set_look_at_points_camera_at_tile() {
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+        cam.set_look_at([12.0, 34.0]);
+        let look = cam.look_at_point();
+        assert!((look[0] - 12.0).abs() < 1e-4, "look={look:?}");
+        assert!((look[1] - 34.0).abs() < 1e-4, "look={look:?}");
+        // Высота при сдвиге не меняется.
+        assert!((cam.eye[1] - 10.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn place_straight_down_uses_height() {
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+        cam.place([10.0, 20.0], 0.0, 0.0, 10.0);
+        assert!((cam.eye[0] - 10.0).abs() < 1e-5);
+        assert!((cam.eye[1] - 10.0).abs() < 1e-5);
+        assert!((cam.eye[2] - 20.0).abs() < 1e-5);
+        assert!((cam.dir[1] + 1.0).abs() < 1e-5);
+        // up при взгляде вниз — +Z.
+        assert!((cam.up[2] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pitch_around_rejects_out_of_range() {
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+        cam.place([0.0, 0.0], 0.0, std::f32::consts::FRAC_PI_3, 10.0);
+        let before = cam.dir;
+        // Сильно вниз: dir.y станет меньше -0.98 — поворот отбрасывается.
+        cam.pitch_around(1.2);
+        assert_eq!(before, cam.dir);
+    }
+
+    #[test]
+    fn zoom_in_lowers_height_and_keeps_look_at() {
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+        cam.set_look_at([12.0, 34.0]);
+        let before_height = cam.eye[1];
+        let before_look = cam.look_at_point();
+        cam.zoom(1.0);
+        assert!(cam.eye[1] < before_height);
+        let after_look = cam.look_at_point();
+        assert!((after_look[0] - before_look[0]).abs() < 1e-4);
+        assert!((after_look[1] - before_look[1]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn move_is_limited_to_map() {
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+        cam.set_look_at([1.0, 1.0]);
+        cam.r#move(-100.0, 0.0);
+        let look = cam.look_at_point();
+        assert!(look[0] >= 0.0 && look[0] <= 61.0);
+        assert!(look[1] >= 0.0 && look[1] <= 61.0);
+    }
+
+    #[test]
+    fn switch_to_blends_and_finishes() {
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+        cam.set_look_at([30.0, 30.0]);
+        let mut overhead = alcatraz_preset();
+        overhead.tilt = 0.0;
+        overhead.lens = 1.0;
+        overhead.height = 20.0;
+        overhead.zoom_min = 5.0;
+        overhead.zoom_max = 40.0;
+        cam.switch_to(overhead, 0.5);
+        cam.update(0.5);
+        assert!((cam.lens - 1.0).abs() < 1e-4);
+        assert!(cam.dir[1] < -0.99);
+        let look = cam.look_at_point();
+        assert!((look[0] - 30.0).abs() < 1e-3);
+        assert!((look[1] - 30.0).abs() < 1e-3);
+    }
+}

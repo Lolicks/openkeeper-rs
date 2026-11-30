@@ -1,6 +1,8 @@
 //! Сцена мира: геометрия тайлов с UV, камера, цикл winit, текстуры.
 //!
 //! Порт (этап 1) `toniarts.openkeeper.view.map.MapViewController`.
+//! Система координат — как в jME: Y-up, плоскость карты X/Z,
+//! тайл `(x, y)` стоит в точке `(x, 0, y)` (`WorldUtils.pointToVector3f`).
 //! Платформенный рендер — Direct3D 9 (`d3d9`); шов под другие бэкенды.
 
 use std::collections::{HashMap, HashSet};
@@ -15,9 +17,17 @@ use winit::window::{Window, WindowId};
 
 use crate::d3d9;
 use crate::mesh_cache::{MeshCache, MeshData};
+use crate::player_camera::{camera_mode, CameraPreset, PlayerCamera};
 use crate::tex_cache::TextureCache;
 use ok_assets::kwd::terrain::terrain_flag;
+use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::KwdFile;
+
+/// Скорости из `PlayerCameraState`.
+const ZOOM_SPEED: f32 = 20.0;
+const MOVE_SPEED: f32 = 10.0;
+const ROTATION_SPEED: f32 = 4.0;
+const CAMERA_MODE_BLEND_TIME: f32 = 0.5;
 
 /// Приложение мира.
 struct App {
@@ -28,7 +38,8 @@ struct App {
     renderer: Option<d3d9::Renderer>,
     window: Option<Window>,
     scene: Option<Scene>,
-    camera: Camera,
+    /// Порт `PlayerCamera` с пресетом GAME из уровня.
+    camera: PlayerCamera,
     pressed: HashSet<PhysicalKey>,
     start: Instant,
     shot: Option<(String, f32)>,
@@ -53,17 +64,6 @@ pub struct Vertex {
 /// 0xAARRGGBB.
 pub fn argb(r: u8, g: u8, b: u8, a: u8) -> u32 {
     ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
-}
-
-/// Камера (порт PlayerCamera, этап 1: ортографическая сверху).
-#[derive(Debug, Clone, Copy)]
-pub struct Camera {
-    pub x: f32,
-    pub y: f32,
-    /// Половина ширины обзора в тайлах (зум).
-    pub zoom: f32,
-    /// Наклон камеры (радианы, 0 = сверху).
-    pub tilt: f32,
 }
 
 /// Геометрия сцены: вершины тайлов с UV, батчи по текстуре.
@@ -93,16 +93,45 @@ fn terrain_color(terrain: &ok_assets::kwd::terrain::Terrain) -> [u8; 3] {
     [f(l.red), f(l.green), f(l.blue)]
 }
 
-/// Построение сцены: квады с UV, батчи по текстуре terrain
-/// (complete_resource/top_resource + "MM0", как ConvertTextures).
+/// Пресет камеры GAME. Как в `PlayerCameraState.getCameraPresets`:
+/// более поздняя запись того же режима заменяет раннюю.
+fn game_camera_preset(kwd: &KwdFile) -> Option<CameraPreset> {
+    kwd.things.as_ref()?.iter().rev().find_map(|thing| match thing {
+        Thing::Camera(cam) if cam.id == camera_mode::GAME => Some(CameraPreset::from_thing(cam)),
+        _ => None,
+    })
+}
+
+/// Стартовая камера локального игрока.
+///
+/// В Java `PlayerCameraState` создаётся для игрока; в одиночной игре
+/// камера GAME принадлежит Keeper 1 (id 3). Пока нет выбора игрока,
+/// берём id 3, иначе первого «не ИИ».
+fn starting_camera_tile(kwd: &KwdFile, world: &ok_game::World) -> [f32; 2] {
+    let players = kwd.players.as_ref();
+    let player = players
+        .and_then(|p| p.get(&3))
+        .or_else(|| players.and_then(|p| p.values().find(|p| !p.ai)))
+        .or_else(|| players.and_then(|p| p.values().next()));
+    match player {
+        Some(p) => [
+            p.starting_camera_x as f32,
+            p.starting_camera_y as f32,
+        ],
+        None => [world.width as f32 / 2.0, world.height as f32 / 2.0],
+    }
+}
+
+/// Построение сцены: меши terrain с UV, батчи по текстуре
+/// (`complete_resource`/`top_resource`/`side_resource`, как `handleTop`/`handleSide`).
 fn build_scene(
     world: &ok_game::World,
     kwd: &KwdFile,
     textures: Option<&TextureCache>,
     meshes: Option<&mut MeshCache>,
 ) -> Scene {
-    // Преразрешение мешей по ресурсам terrain (один раз на имя)
-    // (меш верхней поверхности, меш боковой стены) по terrain id
+    // Преразрешение мешей по ресурсам terrain (один раз на terrain id):
+    // (верх/пол, боковая стена).
     let mut resolved: HashMap<u8, (Option<MeshData>, Option<MeshData>)> = HashMap::new();
     if let Some(meshes) = meshes {
         for tile in &world.tiles {
@@ -113,7 +142,7 @@ fn build_scene(
             let Some(terrain) = kwd.terrain_tiles.as_ref().and_then(|t| t.get(&tid)) else {
                 continue;
             };
-            // Порт handleTop/handleSide: solid -> top + side, иначе -> complete
+            // Порт handleTop/handleSide: SOLID -> top + side, иначе -> complete.
             if terrain.has_flag(terrain_flag::SOLID) {
                 let top = terrain
                     .top_resource
@@ -138,7 +167,7 @@ fn build_scene(
     }
 
     let mut groups: Vec<(Option<String>, Vec<Vertex>)> = Vec::new();
-    let mut index_by_key: std::collections::HashMap<String, usize> = Default::default();
+    let mut index_by_key: HashMap<String, usize> = Default::default();
 
     for tile in &world.tiles {
         let Some(terrain) = kwd
@@ -149,8 +178,9 @@ fn build_scene(
             continue;
         };
 
-        let cx = tile.x as f32 - world.width as f32 / 2.0 + 0.5;
-        let cy = tile.y as f32 - world.height as f32 / 2.0 + 0.5;
+        // Порт `AssetUtils.translateToTile`: точка тайла (x, 0, y), без центрирования.
+        let tx = tile.x as f32;
+        let tz = tile.y as f32;
 
         let is_solid = terrain.has_flag(terrain_flag::SOLID);
         let is_room = terrain.has_flag(terrain_flag::ROOM);
@@ -175,45 +205,41 @@ fn build_scene(
             255,
         );
 
-        // Меш terrain: группы по текстурам с переносом/поворотом на тайл
         let (floor_mesh, side_mesh) = resolved
             .get(&tile.terrain_id)
             .cloned()
             .unwrap_or((None, None));
 
-        // Выбор меша: solid -> top (+стороны), иначе -> complete (пол)
+        // Порт handleTop: SOLID -> top_resource, иначе -> complete_resource.
         let mut mesh_passes: Vec<(&MeshData, f32)> = Vec::new();
-        if is_solid {
-            if let Some(m) = &floor_mesh {
-                mesh_passes.push((m, 0.0)); // верх без поворота
-            }
-        } else if let Some(m) = &floor_mesh {
+        if let Some(m) = &floor_mesh {
             mesh_passes.push((m, 0.0));
         }
 
-        // Порт handleSide: стороны solid-тайла к открытым соседям
+        // Порт handleSide: стороны SOLID-тайла к не-SOLID соседям.
         if is_solid {
             if let Some(side) = &side_mesh {
+                // WallDirection: EAST(-PI/2), NORTH(0), WEST(+PI/2), SOUTH(PI).
                 const DIRS: [(i32, i32, f32); 4] = [
-                    (0, -1, 0.0),                  // NORTH
-                    (1, 0, -std::f32::consts::FRAC_PI_2), // EAST
-                    (0, 1, std::f32::consts::PI),  // SOUTH
-                    (-1, 0, std::f32::consts::FRAC_PI_2), // WEST
+                    (0, -1, 0.0),                          // NORTH
+                    (1, 0, -std::f32::consts::FRAC_PI_2),  // EAST
+                    (0, 1, std::f32::consts::PI),          // SOUTH
+                    (-1, 0, std::f32::consts::FRAC_PI_2),  // WEST
                 ];
-                for (dx, dy, angle) in DIRS {
+                for (dx, dz, angle) in DIRS {
                     let nx = tile.x as i32 + dx;
-                    let ny = tile.y as i32 + dy;
-                    // Вне карты стена ставится (граница мира)
+                    let nz = tile.y as i32 + dz;
+                    // За границей карты стена ставится (как null-сосед в Java).
                     let neighbor_solid = {
                         let in_bounds = nx >= 0
-                            && ny >= 0
+                            && nz >= 0
                             && (nx as u16) < world.width
-                            && (ny as u16) < world.height;
+                            && (nz as u16) < world.height;
                         if !in_bounds {
                             false
                         } else {
                             world
-                                .tile(nx as u16, ny as u16)
+                                .tile(nx as u16, nz as u16)
                                 .and_then(|t| {
                                     kwd.terrain_tiles.as_ref().and_then(|tt| tt.get(&t.terrain_id))
                                 })
@@ -232,13 +258,13 @@ fn build_scene(
         for (mesh, rotation) in &mesh_passes {
             let (sin_a, cos_a) = rotation.sin_cos();
             for group in &mesh.groups {
-                // Текстура группы должна быть в кеше EngineTextures
+                // Текстура группы должна быть в кеше EngineTextures.
                 let tex_name = match &group.texture {
                     Some(t) if textures.map(|c| c.has(t)).unwrap_or(false) => Some(t.clone()),
                     _ => None,
                 };
                 // Текстурные тайлы: белый diffuse (MODULATE затемнил бы текстуру);
-                // оттенок владельца добавляется на этапе света
+                // оттенок владельца добавляется на этапе света.
                 let tile_color = if tex_name.is_some() {
                     argb(255, 255, 255, 255)
                 } else {
@@ -251,20 +277,18 @@ fn build_scene(
                 });
                 let verts = &mut groups[group_idx].1;
 
-                // Развёртка треугольников: поворот вокруг Z + перенос на тайл
+                // Порт jME `wall.rotate(0, angle, 0)` + translateToTile:
+                // поворот вокруг Y, затем перенос в (x, 0, y).
                 for idx in &group.indices {
                     let i = *idx as usize;
                     let Some(p) = group.positions.get(i) else { continue };
                     let uv = group.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
-                    let (rx, ry) = if *rotation != 0.0 {
-                        (p[0] * cos_a - p[1] * sin_a, p[0] * sin_a + p[1] * cos_a)
-                    } else {
-                        (p[0], p[1])
-                    };
+                    let rx = p[0] * cos_a + p[2] * sin_a;
+                    let rz = -p[0] * sin_a + p[2] * cos_a;
                     verts.push(Vertex {
-                        x: rx + cx,
-                        y: ry + cy,
-                        z: p[2],
+                        x: rx + tx,
+                        y: p[1],
+                        z: rz + tz,
                         color: tile_color,
                         u: uv[0],
                         v: uv[1],
@@ -273,9 +297,11 @@ fn build_scene(
             }
         }
 
-        // Фолбэк: плоский квад только если мешей нет совсем
+        // Фолбэк для тайлов без мешей. В Java такого нет (просто пусто), но
+        // без него карта выглядит дырами. Пол в KMF лежит на y=1, верх скалы —
+        // на y=2, поэтому квады ставим на те же высоты.
         if mesh_passes.is_empty() {
-            let z = if is_solid { 0.35 } else { 0.0 };
+            let y = if is_solid { 2.0 } else { 1.0 };
             let key = String::default();
             let group_idx = *index_by_key.entry(key).or_insert_with(|| {
                 groups.push((None, Vec::new()));
@@ -283,37 +309,17 @@ fn build_scene(
             });
             let verts = &mut groups[group_idx].1;
 
-            let (x0, x1) = (cx - 0.5, cx + 0.5);
-            let (y0, y1) = (cy - 0.5, cy + 0.5);
+            let (x0, x1) = (tx - 0.5, tx + 0.5);
+            let (z0, z1) = (tz - 0.5, tz + 0.5);
             verts.extend([
-                Vertex { x: x0, y: y0, z, color, u: 0.0, v: 0.0 },
-                Vertex { x: x1, y: y1, z, color, u: 1.0, v: 1.0 },
-                Vertex { x: x1, y: y0, z, color, u: 1.0, v: 0.0 },
-                Vertex { x: x0, y: y0, z, color, u: 0.0, v: 0.0 },
-                Vertex { x: x0, y: y1, z, color, u: 0.0, v: 1.0 },
-                Vertex { x: x1, y: y1, z, color, u: 1.0, v: 1.0 },
+                Vertex { x: x0, y, z: z0, color, u: 0.0, v: 0.0 },
+                Vertex { x: x1, y, z: z1, color, u: 1.0, v: 1.0 },
+                Vertex { x: x1, y, z: z0, color, u: 1.0, v: 0.0 },
+                Vertex { x: x0, y, z: z0, color, u: 0.0, v: 0.0 },
+                Vertex { x: x0, y, z: z1, color, u: 0.0, v: 1.0 },
+                Vertex { x: x1, y, z: z1, color, u: 1.0, v: 1.0 },
             ]);
         }
-
-        // Фолбэк: плоский квад (нет меша/текстуры)
-        let z = if is_solid { 0.35 } else { 0.0 };
-        let key = String::default();
-        let group_idx = *index_by_key.entry(key.clone()).or_insert_with(|| {
-            groups.push((None, Vec::new()));
-            groups.len() - 1
-        });
-        let verts = &mut groups[group_idx].1;
-
-        let (x0, x1) = (cx - 0.5, cx + 0.5);
-        let (y0, y1) = (cy - 0.5, cy + 0.5);
-        verts.extend([
-            Vertex { x: x0, y: y0, z, color, u: 0.0, v: 0.0 },
-            Vertex { x: x1, y: y1, z, color, u: 1.0, v: 1.0 },
-            Vertex { x: x1, y: y0, z, color, u: 1.0, v: 0.0 },
-            Vertex { x: x0, y: y0, z, color, u: 0.0, v: 0.0 },
-            Vertex { x: x0, y: y1, z, color, u: 0.0, v: 1.0 },
-            Vertex { x: x1, y: y1, z, color, u: 1.0, v: 1.0 },
-        ]);
     }
 
     let mut vertices = Vec::new();
@@ -327,7 +333,6 @@ fn build_scene(
     Scene { vertices, batches }
 }
 
-
 impl App {
     fn rebuild_scene(&mut self) {
         if let Some(world) = &self.world {
@@ -337,6 +342,20 @@ impl App {
             if let Some(r) = &mut self.renderer {
                 r.invalidate_scene();
             }
+        }
+    }
+
+    /// Порт `PlayerCameraState.setCameraMode` (F1/F2/F3).
+    fn switch_camera_mode(&mut self, mode: u16) {
+        let preset = self.kwd.things.as_ref().and_then(|things| {
+            things.iter().rev().find_map(|thing| match thing {
+                Thing::Camera(cam) if cam.id == mode => Some(CameraPreset::from_thing(cam)),
+                _ => None,
+            })
+        });
+        match preset {
+            Some(p) => self.camera.switch_to(p, CAMERA_MODE_BLEND_TIME),
+            None => log::warn!("в уровне нет камеры режима {mode}"),
         }
     }
 
@@ -401,12 +420,34 @@ impl ApplicationHandler for App {
                     .map(|p| p.keys().copied().collect())
                     .unwrap_or_default();
                 self.world = ok_game::World::new(&self.kwd, &player_ids);
-                self.camera = Camera {
-                    x: 0.0,
-                    y: 0.0,
-                    zoom: 13.0,
-                    tilt: 0.85, // ~40° — как DK2
-                };
+
+                if let Some(world) = &self.world {
+                    // Порт PlayerCameraState.initialize:
+                    // new PlayerCamera(cam, GAME) -> setLimit -> loadCameraStartLocation.
+                    let preset = match game_camera_preset(&self.kwd) {
+                        Some(p) => p,
+                        None => {
+                            log::error!("в уровне нет камеры GAME (Java: RuntimeException)");
+                            CameraPreset::default()
+                        }
+                    };
+                    let start = starting_camera_tile(&self.kwd, world);
+                    let mut camera =
+                        PlayerCamera::new(preset, [world.width as f32, world.height as f32]);
+                    camera.set_look_at(start);
+                    log::warn!(
+                        "камера: старт=({:.1},{:.1}) eye=({:.2},{:.2},{:.2}) dir=({:.3},{:.3},{:.3})",
+                        start[0],
+                        start[1],
+                        camera.eye[0],
+                        camera.eye[1],
+                        camera.eye[2],
+                        camera.dir[0],
+                        camera.dir[1],
+                        camera.dir[2]
+                    );
+                    self.camera = camera;
+                }
                 self.rebuild_scene();
                 if let Some(w) = self.window.take() {
                     self.init_renderer(&w);
@@ -431,12 +472,22 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed {
                     self.pressed.insert(event.physical_key);
-                    if event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
-                        event_loop.exit();
+                    match event.physical_key {
+                        PhysicalKey::Code(KeyCode::Escape) => event_loop.exit(),
+                        // Порт PlayerCameraState.onAction: F1/F2/F3.
+                        PhysicalKey::Code(KeyCode::F1) => self.switch_camera_mode(camera_mode::GAME),
+                        PhysicalKey::Code(KeyCode::F2) => {
+                            self.switch_camera_mode(camera_mode::OVERHEAD)
+                        }
+                        PhysicalKey::Code(KeyCode::F3) => self.switch_camera_mode(camera_mode::FAR),
+                        _ => {}
                     }
                 } else {
                     self.pressed.remove(&event.physical_key);
                 }
+            }
+            WindowEvent::MouseWheel { .. } => {
+                // Мышь — следующим этапом (нужен MouseAxisTrigger-эквивалент).
             }
             WindowEvent::Resized(_size) => {
                 // DeviceReset — этап 2
@@ -448,7 +499,7 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -456,50 +507,88 @@ impl ApplicationHandler for App {
 }
 
 impl App {
+    /// Порт `PlayerCameraState.onAnalog` для удержания клавиш.
+    fn update_camera_input(&mut self, dt: f32) {
+        let key = |code: KeyCode| self.pressed.contains(&PhysicalKey::Code(code));
+        let ctrl = key(KeyCode::ControlLeft) || key(KeyCode::ControlRight);
+
+        // Порт `onAnalog` с value = tpf (KeyTrigger каждый кадр).
+        // Home/End (CAMERA_KEY_ZOOM_*): Ctrl — наклон, без Ctrl — зум.
+        if key(KeyCode::Home) {
+            if ctrl {
+                self.camera.pitch_around(dt * ROTATION_SPEED);
+            } else {
+                self.camera.zoom(dt * ZOOM_SPEED);
+            }
+        }
+        if key(KeyCode::End) {
+            if ctrl {
+                self.camera.pitch_around(-dt * ROTATION_SPEED);
+            } else {
+                self.camera.zoom(-dt * ZOOM_SPEED);
+            }
+        }
+        // Delete / PageDown (CAMERA_KEY_ROTATE_*): Ctrl — крен.
+        if key(KeyCode::Delete) {
+            if ctrl {
+                self.camera.roll_free(-dt * ROTATION_SPEED);
+            } else {
+                self.camera.rotate_around(-dt * ROTATION_SPEED);
+            }
+        }
+        if key(KeyCode::PageDown) {
+            if ctrl {
+                self.camera.roll_free(dt * ROTATION_SPEED);
+            } else {
+                self.camera.rotate_around(dt * ROTATION_SPEED);
+            }
+        }
+        // Ctrl+A/D — поворот, Ctrl+W/S — зум (Setting.CAMERA_ROTATE_* / ZOOM_*).
+        if ctrl {
+            if key(KeyCode::KeyA) {
+                self.camera.rotate_around(-dt * ROTATION_SPEED);
+            }
+            if key(KeyCode::KeyD) {
+                self.camera.rotate_around(dt * ROTATION_SPEED);
+            }
+            if key(KeyCode::KeyW) {
+                self.camera.zoom(dt * ZOOM_SPEED);
+            }
+            if key(KeyCode::KeyS) {
+                self.camera.zoom(-dt * ZOOM_SPEED);
+            }
+            return;
+        }
+
+        // Порт Setting.CAMERA_UP/DOWN/LEFT/RIGHT.
+        // Java зовёт move() на каждую клавишу; move() применяет dx или dz.
+        let mut dx = 0.0;
+        let mut dz = 0.0;
+        if key(KeyCode::KeyW) {
+            dz += dt * MOVE_SPEED;
+        }
+        if key(KeyCode::KeyS) {
+            dz -= dt * MOVE_SPEED;
+        }
+        if key(KeyCode::KeyA) {
+            dx += dt * MOVE_SPEED;
+        }
+        if key(KeyCode::KeyD) {
+            dx -= dt * MOVE_SPEED;
+        }
+        if dx != 0.0 || dz != 0.0 {
+            self.camera.r#move(dx, dz);
+        }
+    }
+
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let t = (now - self.start).as_secs_f32();
         let dt = (now - self.last_frame).as_secs_f32().min(0.25);
         self.last_frame = now;
 
-        // Панорамирование (порт PlayerCameraState, этап 1)
-        let speed = self.camera.zoom * 1.2;
-        let mut dx = 0.0f32;
-        let mut dy = 0.0f32;
-        if self.pressed.contains(&PhysicalKey::Code(KeyCode::KeyW))
-            || self.pressed.contains(&PhysicalKey::Code(KeyCode::ArrowUp))
-        {
-            dy += 1.0;
-        }
-        if self.pressed.contains(&PhysicalKey::Code(KeyCode::KeyS))
-            || self.pressed.contains(&PhysicalKey::Code(KeyCode::ArrowDown))
-        {
-            dy -= 1.0;
-        }
-        if self.pressed.contains(&PhysicalKey::Code(KeyCode::KeyA))
-            || self.pressed.contains(&PhysicalKey::Code(KeyCode::ArrowLeft))
-        {
-            dx -= 1.0;
-        }
-        if self.pressed.contains(&PhysicalKey::Code(KeyCode::KeyD))
-            || self.pressed.contains(&PhysicalKey::Code(KeyCode::ArrowRight))
-        {
-            dx += 1.0;
-        }
-        self.camera.x += dx * speed * dt;
-        self.camera.y += dy * speed * dt;
-        if self.pressed.contains(&PhysicalKey::Code(KeyCode::PageUp)) {
-            self.camera.zoom = (self.camera.zoom * 0.95).max(4.0);
-        }
-        if self.pressed.contains(&PhysicalKey::Code(KeyCode::PageDown)) {
-            self.camera.zoom = (self.camera.zoom * 1.05).min(200.0);
-        }
-        if self.pressed.contains(&PhysicalKey::Code(KeyCode::Insert)) {
-            self.camera.tilt = (self.camera.tilt - 0.02).max(0.0);
-        }
-        if self.pressed.contains(&PhysicalKey::Code(KeyCode::Delete)) {
-            self.camera.tilt = (self.camera.tilt + 0.02).min(1.5);
-        }
+        self.camera.update(dt);
+        self.update_camera_input(dt);
 
         if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
             if !r.scene_uploaded {
@@ -565,7 +654,7 @@ pub fn run(kwd: Arc<KwdFile>, dk2_root: std::path::PathBuf, shot: Option<(String
         renderer: None,
         window: None,
         scene: None,
-        camera: Camera { x: 0.0, y: 0.0, zoom: 13.0, tilt: 0.85 },
+        camera: PlayerCamera::new(CameraPreset::default(), [1.0, 1.0]),
         pressed: HashSet::new(),
         start: Instant::now(),
         shot_taken: false,

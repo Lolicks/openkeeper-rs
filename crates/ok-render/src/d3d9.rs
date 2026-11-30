@@ -17,6 +17,9 @@ use crate::scene::{Scene, Vertex};
 /// Вершинный формат: XYZ + DIFFUSE + TEX1 (24 байта, вершина из scene.rs).
 pub const FVF: u32 = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1;
 
+/// `D3DTS_WORLD` (в windows-rs константа не сгенерирована, значение D3D — 256).
+const D3DTS_WORLD: D3DTRANSFORMSTATETYPE = D3DTRANSFORMSTATETYPE(256);
+
 /// Конверсия row-major матрицы в windows_numerics::Matrix4x4.
 fn to_matrix4x4(m: &Matrix) -> Matrix4x4 {
     Matrix4x4 {
@@ -106,20 +109,6 @@ impl Matrix {
         m.m[13] = y;
         m.m[14] = z;
         m
-    }
-
-    fn mul(&self, o: &Matrix) -> Matrix {
-        let mut r = Matrix { m: [0.0; 16] };
-        for row in 0..4 {
-            for col in 0..4 {
-                let mut sum = 0.0;
-                for k in 0..4 {
-                    sum += self.m[row * 4 + k] * o.m[k * 4 + col];
-                }
-                r.m[row * 4 + col] = sum;
-            }
-        }
-        r
     }
 }
 
@@ -245,7 +234,6 @@ impl Renderer {
                 if self.vertex_buffer.is_none() {
                     return Err(format!("ни один пул не сработал ({last_err}, {size} байт)"));
                 }
-            self.scene_uploaded = true;
             }
 
             let vb = self.vertex_buffer.as_ref().unwrap();
@@ -259,6 +247,7 @@ impl Renderer {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data as *mut u8, bytes.len());
             vb.Unlock().map_err(|e| format!("Unlock failed: {e}"))?;
             self.vertex_count = scene.vertices.len();
+            self.scene_uploaded = true;
         }
         Ok(())
     }
@@ -266,7 +255,7 @@ impl Renderer {
     /// Кадр: очистка, матрицы, батчи по текстурам, Present.
     pub fn render_frame(
         &mut self,
-        camera: &crate::scene::Camera,
+        camera: &crate::player_camera::PlayerCamera,
         scene: &Scene,
         textures: Option<&crate::tex_cache::TextureCache>,
         clear: [f32; 4],
@@ -292,23 +281,27 @@ impl Renderer {
 
             device.BeginScene().map_err(|e| format!("BeginScene: {e}"))?;
 
-            // Порт PlayerCamera: перспектива с наклоном, фокус на точке камеры
-            let dist = camera.zoom * 2.0;
-            let focus = [camera.x, camera.y, -0.5];
-            let eye = [
-                focus[0],
-                focus[1] + dist * camera.tilt.sin(),
-                focus[2] - dist * camera.tilt.cos(),
-            ];
-            let up = [0.0, 0.0, -1.0];
-            let view = Matrix::look_at(eye, focus, up);
-            let proj =
-                Matrix::perspective(0.95, self.width as f32 / self.height as f32, 0.5, 200.0);
-            let view_proj = view.mul(&proj);
-            let vp_matrix = to_matrix4x4(&view_proj);
+            // Порт PlayerCamera: eye/at/up и FOV из линзы.
+            // Java: setFrustumPerspective(2*atan(LENS_FOV_SCALE/lens), aspect, 0.1f, 100f).
+            let eye = camera.eye;
+            let at = camera.look_at_3d();
+            let up = camera.up;
+            let aspect = self.width as f32 / self.height as f32;
+            let view = Matrix::look_at(eye, at, up);
+            let proj = Matrix::perspective(camera.fov(), aspect, 0.1, 100.0);
+
+            let view_matrix = to_matrix4x4(&view);
+            let proj_matrix = to_matrix4x4(&proj);
+            let world_matrix = to_matrix4x4(&Matrix::identity());
             device
-                .SetTransform(D3DTS_PROJECTION, &vp_matrix)
-                .map_err(|e| format!("SetTransform: {e}"))?;
+                .SetTransform(D3DTS_WORLD, &world_matrix)
+                .map_err(|e| format!("SetTransform WORLD: {e}"))?;
+            device
+                .SetTransform(D3DTS_VIEW, &view_matrix)
+                .map_err(|e| format!("SetTransform VIEW: {e}"))?;
+            device
+                .SetTransform(D3DTS_PROJECTION, &proj_matrix)
+                .map_err(|e| format!("SetTransform PROJECTION: {e}"))?;
 
             device.SetRenderState(D3DRS_LIGHTING, FALSE.0 as u32).ok();
             device.SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE.0 as u32).ok();
