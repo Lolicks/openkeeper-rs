@@ -9,6 +9,7 @@
 pub mod mesh_cache;
 pub mod player_camera;
 pub mod room_floor;
+pub mod room_wall;
 pub mod scene;
 pub mod tex_cache;
 

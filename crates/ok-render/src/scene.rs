@@ -19,10 +19,12 @@ use crate::d3d9;
 use crate::mesh_cache::{MeshCache, MeshData};
 use crate::player_camera::{camera_mode, CameraPreset, PlayerCamera};
 use crate::room_floor;
+use crate::room_wall;
 use crate::tex_cache::TextureCache;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::KwdFile;
+use ok_game::world::{has_room_walls, WallDirection};
 
 /// Скорости из `PlayerCameraState`.
 const ZOOM_SPEED: f32 = 20.0;
@@ -226,6 +228,15 @@ fn build_scene(
     let mut groups: Vec<(Option<String>, Vec<Vertex>)> = Vec::new();
     let mut index_by_key: HashMap<String, usize> = Default::default();
 
+    // Тайл комнаты → индекс инстанса (порт `roomCoordinates` в MapViewController).
+    let mut room_by_coord: HashMap<(u16, u16), usize> = HashMap::new();
+    for (index, room) in world.rooms.iter().enumerate() {
+        for &coordinate in &room.coordinates {
+            room_by_coord.insert(coordinate, index);
+        }
+    }
+    let mut missing_wall_models: HashSet<String> = HashSet::new();
+
     for tile in &world.tiles {
         let Some(terrain) = kwd
             .terrain_tiles
@@ -283,39 +294,101 @@ fn build_scene(
 
         // Порт handleSide: стороны SOLID-тайла к не-SOLID соседям.
         if is_solid {
-            if let Some(side) = &side_mesh {
-                // WallDirection: EAST(-PI/2), NORTH(0), WEST(+PI/2), SOUTH(PI).
-                const DIRS: [(i32, i32, f32); 4] = [
-                    (0, -1, 0.0),                          // NORTH
-                    (1, 0, -std::f32::consts::FRAC_PI_2),  // EAST
-                    (0, 1, std::f32::consts::PI),          // SOUTH
-                    (-1, 0, std::f32::consts::FRAC_PI_2),  // WEST
-                ];
-                for (dx, dz, angle) in DIRS {
-                    let nx = tile.x as i32 + dx;
-                    let nz = tile.y as i32 + dz;
+            // Порт `WallDirection.values()`: EAST, NORTH, WEST, SOUTH
+            // (порядок объявления enum в Java) и их углы поворота.
+            const DIRS: [(i32, i32, f32); 4] = [
+                (1, 0, -std::f32::consts::FRAC_PI_2),  // EAST
+                (0, -1, 0.0),                         // NORTH
+                (-1, 0, std::f32::consts::FRAC_PI_2), // WEST
+                (0, 1, std::f32::consts::PI),         // SOUTH
+            ];
+            const DIRECTIONS: [WallDirection; 4] = [
+                WallDirection::East,
+                WallDirection::North,
+                WallDirection::West,
+                WallDirection::South,
+            ];
+
+            for (dir_index, (dx, dz, angle)) in DIRS.iter().enumerate() {
+                let direction = DIRECTIONS[dir_index];
+                let nx = tile.x as i32 + dx;
+                let nz = tile.y as i32 + dz;
+                let in_bounds = nx >= 0
+                    && nz >= 0
+                    && (nx as u16) < world.width
+                    && (nz as u16) < world.height;
+
+                let neighbor_solid = if in_bounds {
+                    world
+                        .tile(nx as u16, nz as u16)
+                        .and_then(|t| {
+                            kwd.terrain_tiles
+                                .as_ref()
+                                .and_then(|tt| tt.get(&t.terrain_id))
+                        })
+                        .map(|t| t.has_flag(terrain_flag::SOLID))
+                        .unwrap_or(false)
+                } else {
                     // За границей карты стена ставится (как null-сосед в Java).
-                    let neighbor_solid = {
-                        let in_bounds = nx >= 0
-                            && nz >= 0
-                            && (nx as u16) < world.width
-                            && (nz as u16) < world.height;
-                        if !in_bounds {
-                            false
-                        } else {
-                            world
-                                .tile(nx as u16, nz as u16)
-                                .and_then(|t| {
-                                    kwd.terrain_tiles.as_ref().and_then(|tt| tt.get(&t.terrain_id))
-                                })
-                                .map(|t| t.has_flag(terrain_flag::SOLID))
-                                .unwrap_or(false)
+                    false
+                };
+                if neighbor_solid {
+                    continue;
+                }
+
+                // Порт `getWallSpatial`: у скалы с ALLOW_ROOM_WALLS соседняя
+                // комната со стенами строит свою стену вместо скальной.
+                let mut room_wall_requested = false;
+                if in_bounds && terrain.has_flag(terrain_flag::ALLOW_ROOM_WALLS) {
+                    if let Some(&room_index) = room_by_coord.get(&(nx as u16, nz as u16)) {
+                        let room_instance = &world.rooms[room_index];
+                        let room_def = kwd
+                            .rooms_by_terrain_id
+                            .as_ref()
+                            .and_then(|rooms| rooms.get(&room_instance.terrain_id));
+                        if let Some(room_def) = room_def {
+                            if has_room_walls(room_def) {
+                                // `getWallSpatial` может вернуть null — тогда
+                                // скальная стена не рисуется вовсе.
+                                room_wall_requested = true;
+                                for piece in room_wall::build_wall(
+                                    room_instance,
+                                    room_def,
+                                    (nx as u16, nz as u16),
+                                    direction,
+                                ) {
+                                    let Some(mesh) =
+                                        meshes.as_deref_mut().and_then(|m| m.get(&piece.model))
+                                    else {
+                                        if missing_wall_models.insert(piece.model.clone()) {
+                                            log::warn!("стена комнаты: нет меша {}", piece.model);
+                                        }
+                                        continue;
+                                    };
+                                    append_mesh(
+                                        &mut groups,
+                                        &mut index_by_key,
+                                        mesh,
+                                        piece.rotation,
+                                        [
+                                            tx + piece.translation[0],
+                                            piece.translation[1],
+                                            tz + piece.translation[2],
+                                        ],
+                                        color,
+                                        textures,
+                                    );
+                                }
+                            }
                         }
-                    };
-                    if neighbor_solid {
-                        continue;
                     }
-                    mesh_passes.push((side, angle));
+                }
+                if room_wall_requested {
+                    continue;
+                }
+
+                if let Some(side) = &side_mesh {
+                    mesh_passes.push((side, *angle));
                 }
             }
         }

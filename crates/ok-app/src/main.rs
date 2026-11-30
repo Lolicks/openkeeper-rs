@@ -414,7 +414,7 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
             );
         }
         if rooms.len() > 8 {
-            println!("  … и ещё {}", rooms.len() - 40);
+            println!("  … и ещё {}", rooms.len() - 8);
         }
     }
 
@@ -447,8 +447,13 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
                 let floor_pieces = room_def
                     .map(|r| ok_render::room_floor::build_floor(room, r).len())
                     .unwrap_or(0);
+                let wall_tiles: usize = room
+                    .wall_sections
+                    .iter()
+                    .map(|section| section.coordinates.len())
+                    .sum();
                 println!(
-                    "  room_id={: >2} terrain={: >3} \"{}\" owner={} тайлов={} центр=({},{}) пол={} кусков thing={} hp0={} destroyed={} terrain_res=({}/{}/{})",
+                    "  room_id={: >2} terrain={: >3} \"{}\" owner={} тайлов={} центр=({},{}) пол={} кусков стены={} секций/{} тайлов thing={} hp0={} destroyed={} terrain_res=({}/{}/{})",
                     room.room_id,
                     room.terrain_id,
                     name,
@@ -457,6 +462,8 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
                     center.0,
                     center.1,
                     floor_pieces,
+                    room.wall_sections.len(),
+                    wall_tiles,
                     room.has_thing,
                     room.initial_health,
                     room.destroyed,
@@ -464,6 +471,17 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
                     res(&terrain.and_then(|t| t.top_resource.clone())),
                     res(&terrain.and_then(|t| t.side_resource.clone())),
                 );
+                if !room.wall_sections.is_empty() {
+                    for section in &room.wall_sections {
+                        println!(
+                            "    стена {:?}: {} тайлов, {:?}..{:?}",
+                            section.direction,
+                            section.coordinates.len(),
+                            section.coordinates.first(),
+                            section.coordinates.last()
+                        );
+                    }
+                }
             }
             if world.rooms.len() > 16 {
                 println!("  … и ещё {}", world.rooms.len() - 16);

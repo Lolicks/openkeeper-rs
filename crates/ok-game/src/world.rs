@@ -7,8 +7,9 @@
 //!
 //! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use ok_assets::kwd::catalog::{room_flag, Room, TileConstruction};
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::{BridgeTerrainType, KwdFile};
 
@@ -156,24 +157,66 @@ pub struct RoomInstance {
     pub wall_sections: Vec<WallSection>,
 }
 
-/// Порт `WallSection`: сторона стены комнаты.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WallSectionType {
-    North,
+/// Порт `WallSection.WallDirection` — сторона света, в которую смотрит
+/// стена комнаты (не путать с `WallDirection` из `MapViewController`,
+/// где NORTH — соседний тайл сверху).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WallDirection {
     East,
-    South,
+    North,
     West,
+    South,
 }
 
-/// Порт `WallSection` (координаты сектора стены).
-#[derive(Debug, Clone, Copy)]
+impl WallDirection {
+    /// Порт `WallDirection.getAngle()`.
+    pub fn angle(self) -> f32 {
+        match self {
+            Self::East => -std::f32::consts::FRAC_PI_2,
+            Self::North => 0.0,
+            Self::West => std::f32::consts::FRAC_PI_2,
+            Self::South => std::f32::consts::PI,
+        }
+    }
+}
+
+/// Порт `WallSection` — непрерывная секция стен комнаты, смотрящая в одну
+/// сторону. `coordinates` — тайлы комнаты в порядке обхода (важен: концы
+/// секции и чередование моделей 7/8 считаются по индексу).
+#[derive(Debug, Clone)]
 pub struct WallSection {
-    pub section_type: WallSectionType,
-    /// Координаты тайла, к которому примыкает стена.
-    pub x: u16,
-    pub y: u16,
-    /// Длина секции (в тайлах).
-    pub length: u16,
+    pub direction: WallDirection,
+    pub coordinates: Vec<(u16, u16)>,
+}
+
+/// Порт `MapViewController.hasRoomWalls(Room)`.
+pub fn has_room_walls(room: &Room) -> bool {
+    room.has_flag(room_flag::HAS_WALLS)
+        || room.tile_construction == TileConstruction::HeroGateFrontEnd
+        || room.tile_construction == TileConstruction::HeroGateThreeByOne
+}
+
+/// Порт `WallSection.getWallNeighbour`: тайл со стороны, в которую смотрит
+/// стена. Учитывая, что стена смотрит на тайл комнаты, это сосед с
+/// противоположной стороны (NORTH → y + 1).
+fn wall_neighbour(p: (u16, u16), direction: WallDirection) -> (i32, i32) {
+    let (x, y) = (p.0 as i32, p.1 as i32);
+    match direction {
+        WallDirection::North => (x, y + 1),
+        WallDirection::East => (x - 1, y),
+        WallDirection::South => (x, y - 1),
+        WallDirection::West => (x + 1, y),
+    }
+}
+
+/// Порт `WallSection.getNextWallPoint`: следующий тайл вдоль стены
+/// («вправо» от направления).
+fn next_wall_point(p: (u16, u16), direction: WallDirection) -> (i32, i32) {
+    let (x, y) = (p.0 as i32, p.1 as i32);
+    match direction {
+        WallDirection::North | WallDirection::South => (x + 1, y),
+        WallDirection::East | WallDirection::West => (x, y + 1),
+    }
 }
 
 /// Событие изменения тайлов (порт notifyTileChange — для рендера/звука).
@@ -401,7 +444,14 @@ impl World {
         }
 
         self.find_room(kwd, x, y, &mut instance);
-        instance.wall_sections = self.find_wall_sections(kwd, &instance);
+        // Порт `EntityInstance.PointComparator`: Java хранит координаты в
+        // `TreeSet`, порядок — сначала y, затем x. Этот порядок важен для
+        // `WallSection.findWallSections` (обход «вправо» от стены).
+        instance.coordinates.sort_unstable_by_key(|&(x, y)| (y, x));
+        // Порт `findRoomWallSections`: секции ищутся только у комнат со стенами.
+        if room_catalog.as_ref().map(has_room_walls).unwrap_or(false) {
+            instance.wall_sections = self.find_wall_sections(kwd, &instance);
+        }
 
         let room_index = self.rooms.len() as u32;
         for (cx, cy) in &instance.coordinates {
@@ -449,80 +499,98 @@ impl World {
         }
     }
 
-    /// Порт `WallSection.findWallSections`: стороны комнаты по периметру.
+    /// Порт `WallSection.findWallSections`: непрерывные секции стен,
+    /// смотрящие в одну сторону.
     fn find_wall_sections(&self, kwd: &KwdFile, instance: &RoomInstance) -> Vec<WallSection> {
         let coords: HashSet<(u16, u16)> = instance.coordinates.iter().copied().collect();
-        let is_wall = |x: i32, y: i32| -> bool {
-            if x < 0 || y < 0 {
-                return false;
-            }
-            let (x, y) = (x as u16, y as u16);
-            if let Some(t) = self.tile(x, y) {
-                Self::has_flag(kwd, t.terrain_id, terrain_flag::SOLID)
-            } else {
-                false
-            }
-        };
-
         let mut sections = Vec::new();
-        // Север: для каждого x — непрерывная серия стен сверху
-        let mut scan = |axis: WallSectionType, coords_iter: &[(u16, u16)]| {
-            for &(x, y) in coords_iter {
-                let (wx, wy) = match axis {
-                    WallSectionType::North => (x as i32, y as i32 - 1),
-                    WallSectionType::South => (x as i32, y as i32 + 1),
-                    WallSectionType::West => (x as i32 - 1, y as i32),
-                    WallSectionType::East => (x as i32 + 1, y as i32),
-                };
-                if !is_wall(wx, wy) {
-                    continue;
-                }
-                // Не расширять уже начатую секцию: старт только если сосед
-                // вдоль оси не образует стену с его же стороны
-                let (px, py) = match axis {
-                    WallSectionType::North | WallSectionType::South => (wx - 1, wy),
-                    WallSectionType::West | WallSectionType::East => (wx, wy - 1),
-                };
-                if is_wall(px, py) {
-                    continue; // продолжение секции
-                }
-                // Считаем длину
-                let mut length = 1u16;
-                loop {
-                    let (nx, ny) = match axis {
-                        WallSectionType::North | WallSectionType::South => (wx + length as i32, wy),
-                        WallSectionType::West | WallSectionType::East => (wx, wy + length as i32),
-                    };
-                    if is_wall(nx, ny) {
-                        // Убедимся, что это та же сторона той же комнаты
-                        let (bx, by) = match axis {
-                            WallSectionType::North | WallSectionType::South => (nx, y as i32),
-                            WallSectionType::West | WallSectionType::East => (x as i32, ny),
-                        };
-                        if coords.contains(&(bx as u16, by as u16)) {
-                            length += 1;
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                sections.push(WallSection {
-                    section_type: axis,
-                    x: wx as u16,
-                    y: wy as u16,
-                    length,
-                });
+        let mut already_walled: HashMap<(u16, u16), HashSet<WallDirection>> = HashMap::new();
+
+        for &p in &instance.coordinates {
+            // Порт `findWallSections`: обход NORTH, EAST, SOUTH, WEST
+            // (не порядок объявления enum — именно этот).
+            for direction in [
+                WallDirection::North,
+                WallDirection::East,
+                WallDirection::South,
+                WallDirection::West,
+            ] {
+                self.traverse_room_walls(
+                    kwd,
+                    &coords,
+                    p,
+                    direction,
+                    &mut sections,
+                    &mut already_walled,
+                );
             }
-        };
-        for axis in [
-            WallSectionType::North,
-            WallSectionType::South,
-            WallSectionType::West,
-            WallSectionType::East,
-        ] {
-            scan(axis, &instance.coordinates);
         }
         sections
+    }
+
+    /// Порт `WallSection.traverseRoomWalls`.
+    fn traverse_room_walls(
+        &self,
+        kwd: &KwdFile,
+        coords: &HashSet<(u16, u16)>,
+        p: (u16, u16),
+        direction: WallDirection,
+        sections: &mut Vec<WallSection>,
+        already_walled: &mut HashMap<(u16, u16), HashSet<WallDirection>>,
+    ) {
+        let known = already_walled.get(&p);
+        if known.map_or(true, |set| !set.contains(&direction)) {
+            let section = self.get_room_walls(kwd, coords, p, direction);
+            if !section.is_empty() {
+                for &section_point in &section {
+                    already_walled
+                        .entry(section_point)
+                        .or_default()
+                        .insert(direction);
+                }
+                sections.push(WallSection {
+                    direction,
+                    coordinates: section,
+                });
+            }
+        }
+    }
+
+    /// Порт `WallSection.getRoomWalls`: рекурсивно идёт вдоль стены
+    /// («вправо» от направления) и собирает тайлы комнаты.
+    fn get_room_walls(
+        &self,
+        kwd: &KwdFile,
+        coords: &HashSet<(u16, u16)>,
+        p: (u16, u16),
+        direction: WallDirection,
+    ) -> Vec<(u16, u16)> {
+        let (wx, wy) = wall_neighbour(p, direction);
+        // Java `getTile` вернул бы null и упал на `getTerrainId()`;
+        // на краю карты считаем, что стены нет.
+        if wx < 0 || wy < 0 {
+            return Vec::new();
+        }
+        let Some(tile) = self.tile(wx as u16, wy as u16) else {
+            return Vec::new();
+        };
+        if !Self::has_flag(kwd, tile.terrain_id, terrain_flag::SOLID)
+            || !Self::has_flag(kwd, tile.terrain_id, terrain_flag::ALLOW_ROOM_WALLS)
+        {
+            return Vec::new();
+        }
+
+        let mut wall_points = vec![p];
+        let (nx, ny) = next_wall_point(p, direction);
+        if nx >= 0 && ny >= 0 && coords.contains(&(nx as u16, ny as u16)) {
+            wall_points.extend(self.get_room_walls(
+                kwd,
+                coords,
+                (nx as u16, ny as u16),
+                direction,
+            ));
+        }
+        wall_points
     }
 
     fn efficiency(_creature: Option<&()>) -> i32 {
@@ -911,5 +979,33 @@ mod tests {
         let m = tile_work::mine(1000, 100, 100, 1000, 25);
         assert_eq!(m.released, 250);
         assert_eq!(m.health, 75);
+    }
+
+    #[test]
+    fn wall_neighbour_matches_java() {
+        // WallSection.getWallNeighbour: NORTH -> y + 1 и т.д.
+        let p = (10, 20);
+        assert_eq!(wall_neighbour(p, WallDirection::North), (10, 21));
+        assert_eq!(wall_neighbour(p, WallDirection::East), (9, 20));
+        assert_eq!(wall_neighbour(p, WallDirection::South), (10, 19));
+        assert_eq!(wall_neighbour(p, WallDirection::West), (11, 20));
+    }
+
+    #[test]
+    fn next_wall_point_matches_java() {
+        // WallSection.getNextWallPoint: вдоль стены «вправо».
+        let p = (10, 20);
+        assert_eq!(next_wall_point(p, WallDirection::North), (11, 20));
+        assert_eq!(next_wall_point(p, WallDirection::South), (11, 20));
+        assert_eq!(next_wall_point(p, WallDirection::East), (10, 21));
+        assert_eq!(next_wall_point(p, WallDirection::West), (10, 21));
+    }
+
+    #[test]
+    fn wall_direction_angles_match_java() {
+        assert!((WallDirection::East.angle() + std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert_eq!(WallDirection::North.angle(), 0.0);
+        assert!((WallDirection::West.angle() - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!((WallDirection::South.angle() - std::f32::consts::PI).abs() < 1e-6);
     }
 }
