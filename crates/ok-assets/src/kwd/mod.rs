@@ -527,8 +527,10 @@ pub struct KwdFile {
     pub map: Option<GameMap>,
     /// Порт `KwdFile.terrainTiles`: каталог Terrain.kwd по terrain id.
     pub terrain_tiles: Option<BTreeMap<u8, terrain::Terrain>>,
-    /// Порт `KwdFile.rooms` (+ roomsByTerrainId строится при необходимости).
+    /// Порт `KwdFile.rooms` по room id.
     pub rooms: Option<BTreeMap<u8, catalog::Room>>,
+    /// Порт `KwdFile.roomsByTerrainId`: те же комнаты по terrain id.
+    pub rooms_by_terrain_id: Option<BTreeMap<u8, catalog::Room>>,
     /// Порт `KwdFile.objects` по object id.
     pub objects: Option<BTreeMap<u8, catalog::GameObject>>,
     /// Порт `KwdFile.players` по player id.
@@ -636,9 +638,12 @@ impl KwdFile {
                         warn!("Overrides rooms!");
                     }
                     let rooms = catalog::read_rooms(&header, r)?;
-                    let map = self.rooms.get_or_insert_with(BTreeMap::new);
+                    // Порт readRooms: комнаты кладутся и по roomId, и по terrainId.
+                    let by_id = self.rooms.get_or_insert_with(BTreeMap::new);
+                    let by_terrain = self.rooms_by_terrain_id.get_or_insert_with(BTreeMap::new);
                     for room in rooms {
-                        map.insert(room.room_id, room);
+                        by_id.insert(room.room_id, room.clone());
+                        by_terrain.insert(room.terrain_id, room);
                     }
                 }
                 MapDataType::OBJECTS => {

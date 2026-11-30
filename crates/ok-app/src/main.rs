@@ -370,6 +370,42 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
             println!("  … и ещё {}", rooms.len() - 8);
         }
     }
+
+    // Порт `new MapData + loadRooms`: проверка, что комнаты ищутся по
+    // terrain id (`getRoomByTerrain`), а не по room id.
+    let player_ids: Vec<u8> = kwd
+        .players
+        .as_ref()
+        .map(|p| p.keys().copied().collect())
+        .unwrap_or_default();
+    match ok_game::World::new(&kwd, &player_ids) {
+        Some(world) => {
+            println!("Мир: {} комнат(ы)", world.rooms.len());
+            for room in world.rooms.iter().take(16) {
+                let name = kwd
+                    .rooms_by_terrain_id
+                    .as_ref()
+                    .and_then(|r| r.get(&room.terrain_id))
+                    .map(|r| r.name.as_str())
+                    .unwrap_or("?");
+                println!(
+                    "  room_id={: >2} terrain={: >3} \"{}\" owner={} тайлов={} thing={} hp0={} destroyed={}",
+                    room.room_id,
+                    room.terrain_id,
+                    name,
+                    room.owner_id,
+                    room.coordinates.len(),
+                    room.has_thing,
+                    room.initial_health,
+                    room.destroyed
+                );
+            }
+            if world.rooms.len() > 16 {
+                println!("  … и ещё {}", world.rooms.len() - 16);
+            }
+        }
+        None => eprintln!("Мир не построился (World::new вернул None)"),
+    }
     if let Some(objects) = &kwd.objects {
         println!("Объекты ({}):", objects.len());
         for object in objects.values().take(8) {

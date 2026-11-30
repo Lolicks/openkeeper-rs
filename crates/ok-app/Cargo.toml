@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 ok-core = { workspace = true }
 ok-assets = { workspace = true }
+ok-game = { path = "../ok-game" }
 ok-render = { path = "../ok-render" }
 png = "0.18"
 env_logger = "0.11"

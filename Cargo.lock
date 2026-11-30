@@ -981,6 +981,7 @@ dependencies = [
  "env_logger",
  "ok-assets",
  "ok-core",
+ "ok-game",
  "ok-render",
  "png",
 ]

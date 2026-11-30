@@ -142,6 +142,11 @@ pub struct RoomInstance {
     pub terrain_id: u8,
     /// Thing.Room если комната расставлена редактором.
     pub has_thing: bool,
+    /// Порт `RoomInstance.direction` (`Thing.Room.getDirection()`).
+    pub direction: Option<ok_assets::kwd::things::RoomDirection>,
+    /// Порт `RoomInstance.initialHealth`: у комнаты из редактора — из Thing.Room,
+    /// иначе 100.
+    pub initial_health: u16,
     pub coordinates: Vec<(u16, u16)>,
     pub owner_id: u8,
     pub health: i32,
@@ -217,9 +222,10 @@ impl World {
             // - ownable terrain будет уничтожен (не принадлежит никому)
             if !players.contains(&owner_id) {
                 if terrain.has_flag(terrain_flag::ROOM) {
-                    // Сердце Подземелья определяется roomId 5 (Dungeon Heart)
+                    // Сердце Подземелья определяется roomId 5 (Dungeon Heart).
+                    // Порт `kwdFile.getRoomByTerrain(terrain.getTerrainId())`.
                     let is_dungeon_heart = kwd
-                        .rooms
+                        .rooms_by_terrain_id
                         .as_ref()
                         .and_then(|rooms| rooms.get(&terrain.terrain_id))
                         .map(|r| r.room_id == 5);
@@ -285,28 +291,24 @@ impl World {
             dirty_tiles: Vec::new(),
         };
 
-        // Порт loadRooms(): сначала комнаты из редактора, затем flood-fill
-        let mut editor_rooms = Vec::new();
+        // Порт loadRooms(): сначала комнаты из редактора, затем все тайлы.
+        // Как в Java, второй проход не пропускает координаты редактора:
+        // уже загруженные тайлы отсекаются по `tile.room_id`.
         if let Some(things) = &kwd.things {
             for thing in things {
                 if let ok_assets::kwd::things::Thing::Room(room_thing) = thing {
-                    editor_rooms.push((room_thing.pos_x, room_thing.pos_y));
+                    world.load_room(
+                        kwd,
+                        room_thing.pos_x as u16,
+                        room_thing.pos_y as u16,
+                        Some(room_thing),
+                    );
                 }
             }
         }
-        let editor_coords: HashSet<(u16, u16)> = editor_rooms
-            .iter()
-            .map(|(x, y)| (*x as u16, *y as u16))
-            .collect();
-
-        for (x, y) in &editor_coords {
-            world.load_room(kwd, *x, *y, true);
-        }
         for y in 0..height {
             for x in 0..width {
-                if !editor_coords.contains(&(x, y)) {
-                    world.load_room(kwd, x, y, false);
-                }
+                world.load_room(kwd, x, y, None);
             }
         }
 
@@ -345,7 +347,13 @@ impl World {
     }
 
     /// Порт `loadRooms`/`loadRoom`: flood-fill комнат (без диагоналей).
-    pub fn load_room(&mut self, kwd: &KwdFile, x: u16, y: u16, from_thing: bool) {
+    pub fn load_room(
+        &mut self,
+        kwd: &KwdFile,
+        x: u16,
+        y: u16,
+        thing: Option<&ok_assets::kwd::things::RoomThing>,
+    ) {
         let Some(tile) = self.tile(x, y) else {
             return;
         };
@@ -358,8 +366,10 @@ impl World {
 
         let terrain_id = tile.terrain_id;
         let owner_id = tile.owner_id;
+        // Порт `kwdFile.getRoomByTerrain(terrainId)` — поиск по terrain id,
+        // не по room id.
         let room_catalog = kwd
-            .rooms
+            .rooms_by_terrain_id
             .as_ref()
             .and_then(|rooms| rooms.get(&terrain_id))
             .cloned();
@@ -367,7 +377,11 @@ impl World {
         let mut instance = RoomInstance {
             room_id: room_catalog.as_ref().map(|r| r.room_id).unwrap_or(0),
             terrain_id,
-            has_thing: from_thing,
+            has_thing: thing.is_some(),
+            // Порт `new RoomInstance(room, thing)`: без Thing.Room
+            // `initialHealth = 100`, direction = null.
+            direction: thing.map(|t| t.direction),
+            initial_health: thing.map(|t| t.initial_health).unwrap_or(100),
             coordinates: Vec::new(),
             owner_id,
             health: 0,
@@ -375,18 +389,15 @@ impl World {
             destroyed: false,
             wall_sections: Vec::new(),
         };
-        // Как в оригинале: Сердце с 0% в редакторе стартует разрушенным
+        // Порт MapController.loadRoom:
+        // `room == getDungeonHeart() && (owner == null || owner.isDestroyed()
+        //  || initialHealth == 0)`.
+        // owner — игрок уровня по ownerId тайла (нейтральный/отсутствующий
+        // игрок даёт null); `isDestroyed()` у Keeper на старте всегда false.
         let is_heart = instance.room_id == 5;
         if is_heart {
-            let initial_health = tile.health;
-            instance.destroyed = owner_id == NEUTRAL_PLAYER_ID
-                || kwd
-                    .players
-                    .as_ref()
-                    .and_then(|p| p.get(&owner_id))
-                    .map(|p| false)
-                    .unwrap_or(true)
-                || initial_health == 0;
+            let owner_missing = !self.players.contains(&owner_id);
+            instance.destroyed = owner_missing || instance.initial_health == 0;
         }
 
         self.find_room(kwd, x, y, &mut instance);
