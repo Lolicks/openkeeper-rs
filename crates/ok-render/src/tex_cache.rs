@@ -43,7 +43,12 @@ impl TextureCache {
             format!("{name}MM3"),
         ];
         for c in &candidates {
-            if let Some(e) = self.file.entries.iter().find(|e| &e.name == c) {
+            if let Some(e) = self
+                .file
+                .entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(c))
+            {
                 return Some(e);
             }
         }

@@ -486,6 +486,36 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
             if world.rooms.len() > 16 {
                 println!("  … и ещё {}", world.rooms.len() - 16);
             }
+
+            // Диагностика воды/лавы: координаты для проверки рендера.
+            if let Some(terrains) = &kwd.terrain_tiles {
+                for terrain in terrains.values() {
+                    if !terrain.has_flag(
+                        ok_assets::kwd::terrain::terrain_flag::CONSTRUCTION_TYPE_WATER,
+                    ) {
+                        continue;
+                    }
+                    let tiles: Vec<(u16, u16)> = world
+                        .tiles
+                        .iter()
+                        .filter(|tile| tile.terrain_id == terrain.terrain_id)
+                        .map(|tile| (tile.x, tile.y))
+                        .collect();
+                    println!(
+                        "  вода/лава terrain {} \"{}\": {} тайлов, например {:?}",
+                        terrain.terrain_id,
+                        terrain.name,
+                        tiles.len(),
+                        &tiles[..tiles.len().min(8)]
+                    );
+                    if let Some(top) = &terrain.top_resource {
+                        println!(
+                            "    top: \"{}\" type={:?} flags=0x{:X}",
+                            top.name, top.r#type, top.flags
+                        );
+                    }
+                }
+            }
         }
         None => eprintln!("Мир не построился (World::new вернул None)"),
     }

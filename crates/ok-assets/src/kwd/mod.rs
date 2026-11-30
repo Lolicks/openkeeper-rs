@@ -781,6 +781,47 @@ impl KwdFile {
         }
         Ok(())
     }
+
+    /// Порт `GameMap.getWater`: первый terrain с флагом `WATER`
+    /// (`KwdFile.readTerrain` заполняет его при чтении каталога).
+    pub fn water_terrain(&self) -> Option<&terrain::Terrain> {
+        self.terrain_tiles
+            .as_ref()?
+            .values()
+            .find(|terrain| terrain.has_flag(terrain::terrain_flag::WATER))
+    }
+
+    /// Порт `GameMap.getLava`: первый terrain с флагом `LAVA`.
+    pub fn lava_terrain(&self) -> Option<&terrain::Terrain> {
+        self.terrain_tiles
+            .as_ref()?
+            .values()
+            .find(|terrain| terrain.has_flag(terrain::terrain_flag::LAVA))
+    }
+
+    /// Порт `KwdFile.getTerrainBridge(Tile.BridgeTerrainType, Terrain)`.
+    ///
+    /// Мост — только комната без `PLACEABLE_ON_LAND`; для обычного terrain
+    /// (в том числе воды/лавы) мостового terrain нет.
+    pub fn terrain_bridge(
+        &self,
+        bridge: BridgeTerrainType,
+        terrain_id: u8,
+    ) -> Option<&terrain::Terrain> {
+        let terrain = self.terrain_tiles.as_ref()?.get(&terrain_id)?;
+        if !terrain.has_flag(terrain::terrain_flag::ROOM) {
+            return None;
+        }
+        let room = self.rooms_by_terrain_id.as_ref()?.get(&terrain_id)?;
+        if room.has_flag(catalog::room_flag::PLACEABLE_ON_LAND) {
+            return None;
+        }
+        match bridge {
+            BridgeTerrainType::Water => self.water_terrain(),
+            BridgeTerrainType::Lava => self.lava_terrain(),
+            _ => None,
+        }
+    }
 }
 
 /// Порт `KwdFile.readMap(KwdHeader, IResourceReader)`: `*Map.kld`.

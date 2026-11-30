@@ -21,6 +21,7 @@ use crate::player_camera::{camera_mode, CameraPreset, PlayerCamera};
 use crate::room_floor;
 use crate::room_wall;
 use crate::tex_cache::TextureCache;
+use crate::water;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::KwdFile;
@@ -74,8 +75,25 @@ pub fn argb(r: u8, g: u8, b: u8, a: u8) -> u32 {
 /// Геометрия сцены: вершины тайлов с UV, батчи по текстуре.
 pub struct Scene {
     pub vertices: Vec<Vertex>,
-    /// (имя текстуры или None для плоских цветов, старт, длина в вершинах)
-    pub batches: Vec<(Option<String>, usize, usize)>,
+    pub batches: Vec<SceneBatch>,
+}
+
+/// Батч геометрии: текстура, диапазон вершин и режим прозрачности.
+///
+/// `alpha_blend` — порт `RenderQueue.Bucket.Transparent`: такой батч
+/// рисуется после непрозрачных, с alpha blending и без записи в Z-буфер.
+pub struct SceneBatch {
+    pub texture: Option<String>,
+    pub start: usize,
+    pub count: usize,
+    pub alpha_blend: bool,
+}
+
+/// Группа вершин до упаковки в батчи.
+struct SceneGroup {
+    texture: Option<String>,
+    alpha_blend: bool,
+    vertices: Vec<Vertex>,
 }
 
 /// Цвета игроков (приближение; точная палитра DK2 — отдельным этапом).
@@ -132,8 +150,8 @@ fn starting_camera_tile(kwd: &KwdFile, world: &ok_game::World) -> [f32; 2] {
 /// Порт `Spatial.rotate(0, angle, 0)` + `AssetUtils.translateToTile`
 /// (или `moveSpatial` + `translateToTile(root, start)`).
 fn append_mesh(
-    groups: &mut Vec<(Option<String>, Vec<Vertex>)>,
-    index_by_key: &mut HashMap<String, usize>,
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<(String, bool), usize>,
     mesh: &MeshData,
     rotation: f32,
     translation: [f32; 3],
@@ -154,12 +172,16 @@ fn append_mesh(
         } else {
             fallback_color
         };
-        let key = tex_name.clone().unwrap_or_default();
+        let key = (tex_name.clone().unwrap_or_default(), false);
         let group_idx = *index_by_key.entry(key).or_insert_with(|| {
-            groups.push((tex_name, Vec::new()));
+            groups.push(SceneGroup {
+                texture: tex_name,
+                alpha_blend: false,
+                vertices: Vec::new(),
+            });
             groups.len() - 1
         });
-        let verts = &mut groups[group_idx].1;
+        let verts = &mut groups[group_idx].vertices;
 
         // Порт jME `wall.rotate(0, angle, 0)` + translate:
         // поворот вокруг Y, затем перенос.
@@ -201,6 +223,14 @@ fn build_scene(
             let Some(terrain) = kwd.terrain_tiles.as_ref().and_then(|t| t.get(&tid)) else {
                 continue;
             };
+            // Вода/лава и quad-тайлы строятся не прямым мешем complete_resource,
+            // а конструкторами (см. ниже), поэтому в общий кэш их не кладём.
+            if terrain.has_flag(terrain_flag::CONSTRUCTION_TYPE_WATER)
+                || terrain.has_flag(terrain_flag::CONSTRUCTION_TYPE_QUAD)
+            {
+                resolved.insert(tid, (None, None));
+                continue;
+            }
             // Порт handleTop/handleSide: SOLID -> top + side, иначе -> complete.
             if terrain.has_flag(terrain_flag::SOLID) {
                 let top = terrain
@@ -225,8 +255,8 @@ fn build_scene(
         }
     }
 
-    let mut groups: Vec<(Option<String>, Vec<Vertex>)> = Vec::new();
-    let mut index_by_key: HashMap<String, usize> = Default::default();
+    let mut groups: Vec<SceneGroup> = Vec::new();
+    let mut index_by_key: HashMap<(String, bool), usize> = Default::default();
 
     // Тайл комнаты → индекс инстанса (порт `roomCoordinates` в MapViewController).
     let mut room_by_coord: HashMap<(u16, u16), usize> = HashMap::new();
@@ -236,6 +266,7 @@ fn build_scene(
         }
     }
     let mut missing_wall_models: HashSet<String> = HashSet::new();
+    let mut missing_special_models: HashSet<String> = HashSet::new();
 
     for tile in &world.tiles {
         let Some(terrain) = kwd
@@ -280,6 +311,57 @@ fn build_scene(
             blend(base[2], owner[2]),
             255,
         );
+
+        // Порт `handleTop` -> `WaterConstructor` / `SingleQuadConstructor`:
+        // эти terrain строятся кусками, а не прямым complete_resource.
+        if terrain.has_flag(terrain_flag::CONSTRUCTION_TYPE_WATER) {
+            for piece in water::build_bed(world, kwd, tile, terrain) {
+                let Some(mesh) = meshes.as_deref_mut().and_then(|m| m.get(&piece.model)) else {
+                    if missing_special_models.insert(piece.model.clone()) {
+                        log::warn!("вода/лава: нет меша {}", piece.model);
+                    }
+                    continue;
+                };
+                append_mesh(
+                    &mut groups,
+                    &mut index_by_key,
+                    mesh,
+                    piece.rotation,
+                    [
+                        tx + piece.translation[0],
+                        piece.translation[1],
+                        tz + piece.translation[2],
+                    ],
+                    color,
+                    textures,
+                );
+            }
+            continue;
+        }
+        if terrain.has_flag(terrain_flag::CONSTRUCTION_TYPE_QUAD) {
+            for piece in water::build_quad(world, kwd, tile, terrain) {
+                let Some(mesh) = meshes.as_deref_mut().and_then(|m| m.get(&piece.model)) else {
+                    if missing_special_models.insert(piece.model.clone()) {
+                        log::warn!("quad: нет меша {}", piece.model);
+                    }
+                    continue;
+                };
+                append_mesh(
+                    &mut groups,
+                    &mut index_by_key,
+                    mesh,
+                    piece.rotation,
+                    [
+                        tx + piece.translation[0],
+                        piece.translation[1],
+                        tz + piece.translation[2],
+                    ],
+                    color,
+                    textures,
+                );
+            }
+            continue;
+        }
 
         let (floor_mesh, side_mesh) = resolved
             .get(&tile.terrain_id)
@@ -410,12 +492,16 @@ fn build_scene(
         // на y=2, поэтому квады ставим на те же высоты.
         if mesh_passes.is_empty() {
             let y = if is_solid { 2.0 } else { 1.0 };
-            let key = String::default();
+            let key = (String::default(), false);
             let group_idx = *index_by_key.entry(key).or_insert_with(|| {
-                groups.push((None, Vec::new()));
+                groups.push(SceneGroup {
+                    texture: None,
+                    alpha_blend: false,
+                    vertices: Vec::new(),
+                });
                 groups.len() - 1
             });
-            let verts = &mut groups[group_idx].1;
+            let verts = &mut groups[group_idx].vertices;
 
             let (x0, x1) = (tx - 0.5, tx + 0.5);
             let (z0, z1) = (tz - 0.5, tz + 0.5);
@@ -463,13 +549,101 @@ fn build_scene(
         }
     }
 
+    // Поверхности воды/лавы: порт `refreshWaterAndLavaSurfaces` ->
+    // `Water.createMesh`. Вода прозрачная, лава — непрозрачная.
+    if let Some(terrains) = &kwd.terrain_tiles {
+        for terrain in terrains.values() {
+            if !terrain.has_flag(terrain_flag::CONSTRUCTION_TYPE_WATER) {
+                continue;
+            }
+            let is_water = terrain.has_flag(terrain_flag::WATER);
+            let top = terrain.top_resource.as_ref();
+            let mut tex_name = top
+                .map(|res| res.name.clone())
+                .filter(|name| textures.map(|c| c.has(name)).unwrap_or(false));
+            // Порт `AssetUtils.getTextureFrames`: у анимированного ресурса
+            // кадры называются `water0`, `water1`, ...; берём первый кадр.
+            if let Some(res) = top {
+                if res.flags & ok_assets::kwd::art::art_resource_flag::ANIMATING_TEXTURE != 0 {
+                    if let Some(base) = &tex_name {
+                        let frame0 = format!("{base}0");
+                        if textures.map(|c| c.has(&frame0)).unwrap_or(false) {
+                            tex_name = Some(frame0);
+                        }
+                    }
+                }
+            }
+            // Java `createAnimatingTexture`: для ALPHA-ресурса без альфы
+            // в исходной текстуре накладывается 75% непрозрачности (вода).
+            let mut alpha = 255u8;
+            if is_water {
+                let alpha_resource = top
+                    .map(|res| {
+                        res.r#type == Some(ok_assets::kwd::art::ArtResourceType::Alpha)
+                    })
+                    .unwrap_or(false);
+                let source_opaque = tex_name
+                    .as_ref()
+                    .and_then(|name| textures.and_then(|c| c.get(name)))
+                    .map(|(_, _, pixels)| pixels.iter().all(|p| p >> 24 == 255))
+                    .unwrap_or(false);
+                if alpha_resource && source_opaque {
+                    alpha = (255.0 * 0.75) as u8;
+                }
+            }
+            let fallback = if is_water {
+                argb(40, 90, 190, alpha)
+            } else {
+                let c = terrain_color(terrain);
+                argb(c[0], c[1], c[2], 255)
+            };
+            let color = if tex_name.is_some() {
+                argb(255, 255, 255, alpha)
+            } else {
+                fallback
+            };
+            let surface = water::build_surface(world, kwd, terrain.terrain_id);
+            if surface.is_empty() {
+                continue;
+            }
+            let key = (tex_name.clone().unwrap_or_default(), is_water);
+            let group_idx = *index_by_key.entry(key).or_insert_with(|| {
+                groups.push(SceneGroup {
+                    texture: tex_name,
+                    alpha_blend: is_water,
+                    vertices: Vec::new(),
+                });
+                groups.len() - 1
+            });
+            let verts = &mut groups[group_idx].vertices;
+            for v in surface {
+                verts.push(Vertex {
+                    x: v.position[0],
+                    y: v.position[1],
+                    z: v.position[2],
+                    color,
+                    u: v.uv[0],
+                    v: v.uv[1],
+                });
+            }
+        }
+    }
+
+    // Порт очередей jME: непрозрачные батчи первыми, прозрачные — последними.
+    groups.sort_by_key(|group| group.alpha_blend);
+
     let mut vertices = Vec::new();
     let mut batches = Vec::new();
-    for (tex, mut verts) in groups {
+    for group in groups {
         let start = vertices.len();
-        let count = verts.len();
-        vertices.append(&mut verts);
-        batches.push((tex, start, count));
+        let count = group.vertices.len();
+        vertices.extend(group.vertices);
+        batches.push(SceneBatch {
+            texture: group.texture,
+            start,
+            count,
+            alpha_blend: group.alpha_blend,
+        });
     }
     Scene { vertices, batches }
 }

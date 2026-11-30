@@ -37,6 +37,8 @@ impl MeshData {
 /// Кеш мешей.
 pub struct MeshCache {
     wad: WadFile,
+    /// Имя entry в нижнем регистре → настоящее имя в WAD (как canonical path в Java).
+    names: HashMap<String, String>,
     parsed: HashMap<String, Option<MeshData>>,
 }
 
@@ -44,24 +46,31 @@ impl MeshCache {
     /// `meshes_wad` — путь к Meshes.WAD.
     pub fn open(meshes_wad: &Path) -> Result<Self, String> {
         let wad = WadFile::open(meshes_wad).map_err(|e| format!("Meshes.WAD: {e}"))?;
+        let names = wad
+            .wad_file_entries()
+            .map(|name| (name.to_lowercase(), name.to_string()))
+            .collect();
         Ok(Self {
             wad,
+            names,
             parsed: HashMap::new(),
         })
     }
 
-    /// Меш по имени ресурса (name → name.kmf). None — нет/не mesh.
+    /// Меш по имени ресурса (name → name.kmf, без учёта регистра).
     pub fn get(&mut self, name: &str) -> Option<&MeshData> {
-        if !self.parsed.contains_key(name) {
-            let data = self.load_mesh(name);
-            self.parsed.insert(name.to_string(), data);
+        let key = name.to_lowercase();
+        if !self.parsed.contains_key(&key) {
+            let data = self.load_mesh(&key);
+            self.parsed.insert(key.clone(), data);
         }
-        self.parsed.get(name).and_then(|m| m.as_ref())
+        self.parsed.get(&key).and_then(|m| m.as_ref())
     }
 
     fn load_mesh(&mut self, name: &str) -> Option<MeshData> {
         let kmf_name = format!("{name}.kmf");
-        let bytes = self.wad.get_file_data(&kmf_name).ok()?;
+        let actual = self.names.get(&kmf_name)?;
+        let bytes = self.wad.get_file_data(actual).ok()?;
         let kmf = KmfFile::parse(&bytes).ok()?;
         if kmf.r#type != Some(KmfType::Mesh) {
             return None;

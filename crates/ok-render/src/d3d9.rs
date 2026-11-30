@@ -318,10 +318,13 @@ impl Renderer {
                 .SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE as u32)
                 .ok();
             device
-                .SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32)
+                .SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE.0 as u32)
                 .ok();
             device
                 .SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE as u32)
+                .ok();
+            device
+                .SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE as u32)
                 .ok();
             device
                 .SetRenderState(D3DRS_ALPHATESTENABLE, TRUE.0 as u32)
@@ -331,6 +334,17 @@ impl Renderer {
                 .ok();
             device
                 .SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL.0 as u32)
+                .ok();
+            // Alpha blending для прозрачных батчей (вода). Сортировка
+            // непрозрачные → прозрачные — в build_scene.
+            device
+                .SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA.0 as u32)
+                .ok();
+            device
+                .SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA.0 as u32)
+                .ok();
+            device
+                .SetRenderState(D3DRS_ZWRITEENABLE, TRUE.0 as u32)
                 .ok();
 
             if self.vertex_count > 0 {
@@ -345,12 +359,47 @@ impl Renderer {
                         self.vertex_count,
                         scene.batches.len()
                     );
-                    for (tex_name, start, count) in &scene.batches {
-                        if *count == 0 {
+                    for batch in &scene.batches {
+                        if batch.count == 0 {
                             continue;
                         }
+                        let tex_name = &batch.texture;
+                        let (start, count) = (batch.start, batch.count);
+                        // Порт `RenderQueue.Bucket.Transparent`: blending и
+                        // без записи Z; для непрозрачных — alpha test.
+                        device
+                            .SetRenderState(
+                                D3DRS_ALPHABLENDENABLE,
+                                if batch.alpha_blend {
+                                    TRUE.0 as u32
+                                } else {
+                                    FALSE.0 as u32
+                                },
+                            )
+                            .ok();
+                        device
+                            .SetRenderState(
+                                D3DRS_ZWRITEENABLE,
+                                if batch.alpha_blend {
+                                    FALSE.0 as u32
+                                } else {
+                                    TRUE.0 as u32
+                                },
+                            )
+                            .ok();
+                        device
+                            .SetRenderState(
+                                D3DRS_ALPHATESTENABLE,
+                                if batch.alpha_blend {
+                                    FALSE.0 as u32
+                                } else {
+                                    TRUE.0 as u32
+                                },
+                            )
+                            .ok();
                         log::warn!(
-                            "batch: tex={tex_name:?} start={start} count={count}"
+                            "batch: tex={tex_name:?} start={start} count={count} blend={}",
+                            batch.alpha_blend
                         );
                         // Ленивое создание D3D-текстуры из кеша
                         let tex = tex_name.as_ref().and_then(|name| {
@@ -377,12 +426,18 @@ impl Renderer {
                         device
                             .DrawPrimitive(
                                 D3DPT_TRIANGLELIST,
-                                *start as u32,
-                                (*count / 3) as u32,
+                                start as u32,
+                                (count / 3) as u32,
                             )
                             .map_err(|e| format!("DrawPrimitive: {e}"))?;
                     }
                     device.SetTexture(0, None).ok();
+                    device
+                        .SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE.0 as u32)
+                        .ok();
+                    device
+                        .SetRenderState(D3DRS_ZWRITEENABLE, TRUE.0 as u32)
+                        .ok();
                 }
             }
 

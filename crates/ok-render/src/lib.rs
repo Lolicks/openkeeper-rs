@@ -12,6 +12,7 @@ pub mod room_floor;
 pub mod room_wall;
 pub mod scene;
 pub mod tex_cache;
+pub mod water;
 
 #[cfg(windows)]
 pub mod d3d9;
