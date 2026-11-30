@@ -138,12 +138,12 @@ pub struct Dk2TextureDecoder {
     magic_output: [i32; 64],
 }
 
-/// Результат декодирования: упакованные пиксели (little-endian int на пиксель).
+/// Результат декодирования: пиксели в обычном `0xAARRGGBB`.
 pub struct DecodedTexture {
     pub width: u32,
     pub height: u32,
     pub alpha_flag: bool,
-    /// width × height упакованных значений (как putInt в оригинале).
+    /// width × height пикселей `0xAARRGGBB`.
     pub pixels: Vec<u32>,
 }
 
@@ -485,6 +485,23 @@ impl Dk2TextureDecoder {
         n
     }
 
+    /// Порт упаковки `EngineTextureDecoder.decompress_block` в наш `0xAARRGGBB`.
+    ///
+    /// Java пишет `value = R | G<<16 | B<<8 | A<<24` и кладёт его
+    /// little-endian; `ImageUtil` читает байты как R/G/B, поэтому реальные
+    /// каналы: R = ir, G = ib, B = ig (ir/ig/ib — имена из Java-кода).
+    fn pack_argb(ir: i32, ig: i32, ib: i32, a: i32, alpha_flag: bool) -> u32 {
+        let mut value = (Self::clamp(ir, 0, 255) as u32) << 16;
+        value |= (Self::clamp(ib, 0, 255) as u32) << 8;
+        value |= Self::clamp(ig, 0, 255) as u32;
+        if alpha_flag {
+            value |= ((Self::clamp(a, 0, 255) as u32) & 0xFF) << 24;
+        } else {
+            value |= 0xff00_0000;
+        }
+        value
+    }
+
     /// Порт `decompress(boolean alphaFlag)` — один канал (red/green/blue/alpha).
     fn decompress_channel(&mut self, bs_pos: &mut i32, channel: usize, offset: usize) {
         let mut accumulator: i64 = match channel {
@@ -606,15 +623,13 @@ impl Dk2TextureDecoder {
                 let xb = (d3 + if d3 > 0.0 { 0.5f64 } else { -0.5f64 }) as i64 & 0xFFFF_FFFF;
                 let ib = xb as i32;
 
-                let mut value = Self::clamp(ir >> 16, 0, 255) as u32;
-                value |= (Self::clamp(ig >> 16, 0, 255) as u32) << 16;
-                value |= (Self::clamp(ib >> 16, 0, 255) as u32) << 8;
-                if alpha_flag {
-                    value |= ((Self::clamp(a >> 16, 0, 255) as u32) & 0xFF) << 24;
-                } else {
-                    value |= 0xff00_0000;
-                }
-                out[out_pos + i] = value;
+                // Java (EngineTextureDecoder.decompress_block) пишет value
+                // little-endian байтами [R, B, G, A] (ir, ib, ig, a), а
+                // ImageUtil читает их как R/G/B. Наш формат — обычный
+                // 0xAARRGGBB, поэтому ir и ig меняются местами:
+                // R = ir, G = ib, B = ig.
+                out[out_pos + i] =
+                    Self::pack_argb(ir >> 16, ig >> 16, ib >> 16, a >> 16, alpha_flag);
             }
             out_pos += stride;
             inp_pos += 64;
@@ -769,5 +784,16 @@ mod tests {
         assert_eq!(t[0], 0x1_0000);
         // Последнее: 0x1A463 < 0x20000 -> d = 0, a = 0x1A463 << 3 = 0xD2318
         assert_eq!(t[63], 0xD2318i32);
+    }
+
+    #[test]
+    fn packs_argb_with_java_channel_order() {
+        // Java-байты [R, B, G, A] читаются ImageUtil как R/G/B:
+        // R = ir, G = ib, B = ig.
+        assert_eq!(Dk2TextureDecoder::pack_argb(255, 0, 0, 255, false), 0xFFFF_0000);
+        assert_eq!(Dk2TextureDecoder::pack_argb(0, 0, 255, 255, false), 0xFF00_FF00);
+        assert_eq!(Dk2TextureDecoder::pack_argb(0, 255, 0, 255, false), 0xFF00_00FF);
+        // Без alphaFlag альфа принудительно 255.
+        assert_eq!(Dk2TextureDecoder::pack_argb(0, 0, 0, 0, false), 0xFF00_0000);
     }
 }
