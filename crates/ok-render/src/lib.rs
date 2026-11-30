@@ -8,6 +8,7 @@
 
 pub mod mesh_cache;
 pub mod player_camera;
+pub mod room_floor;
 pub mod scene;
 pub mod tex_cache;
 
@@ -19,6 +20,7 @@ pub fn run_world(
     kwd: std::sync::Arc<ok_assets::kwd::KwdFile>,
     dk2_root: std::path::PathBuf,
     shot: Option<(String, f32)>,
+    look: Option<[f32; 2]>,
 ) {
-    scene::run(kwd, dk2_root, shot);
+    scene::run(kwd, dk2_root, shot, look);
 }

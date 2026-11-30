@@ -57,7 +57,7 @@ fn main() -> ExitCode {
     match rest.first().map(String::as_str) {
         None => default_report(&config),
         Some("render") => {
-            // render <map> [--shot <png> <задержка>]
+            // render <map> [--shot <png> <задержка>] [--look <x> <z>]
             let pos = rest.iter().position(|a| a == "--shot");
             let shot = match pos {
                 Some(i) => match (rest.get(i + 1), rest.get(i + 2)) {
@@ -75,10 +75,27 @@ fn main() -> ExitCode {
                 },
                 None => None,
             };
+            // Отладка камеры: смотреть в произвольный тайл карты.
+            let look = match rest.iter().position(|a| a == "--look") {
+                Some(i) => match (rest.get(i + 1), rest.get(i + 2)) {
+                    (Some(x), Some(z)) => match (x.parse::<f32>(), z.parse::<f32>()) {
+                        (Ok(x), Ok(z)) => Some([x, z]),
+                        _ => {
+                            eprintln!("--look: нужны числа <x> <z>");
+                            return ExitCode::FAILURE;
+                        }
+                    },
+                    _ => {
+                        eprintln!("--look требует <x> <z>");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
             match rest.get(1) {
-                Some(k) => cmd_render(Path::new(k), &config, shot),
+                Some(k) => cmd_render(Path::new(k), &config, shot, look),
                 None => {
-                    eprintln!("Использование: openkeeper-rs render <уровень.kwd> [--shot <png> <задержка>]");
+                    eprintln!("Использование: openkeeper-rs render <уровень.kwd> [--shot <png> <задержка>] [--look <x> <z>]");
                     ExitCode::FAILURE
                 }
             }
@@ -347,7 +364,20 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
             println!("Terrain (top 10):");
             for (id, count) in counts.iter().take(10) {
                 match kwd.terrain_tiles.as_ref().and_then(|c| c.get(id)) {
-                    Some(t) => println!("  terrain {id: >3} \"{}\": {count} тайлов", t.name),
+                    Some(t) => {
+                        let res = |r: &Option<ok_assets::kwd::art::ArtResource>| {
+                            r.as_ref()
+                                .map(|r| r.name.clone())
+                                .unwrap_or_else(|| "-".to_string())
+                        };
+                        println!(
+                            "  terrain {id: >3} \"{}\": {count} тайлов (complete={} top={} side={})",
+                            t.name,
+                            res(&t.complete_resource),
+                            res(&t.top_resource),
+                            res(&t.side_resource)
+                        );
+                    }
                     None => println!("  terrain {id: >3}: {count} тайлов"),
                 }
             }
@@ -360,14 +390,31 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
 
     if let Some(rooms) = &kwd.rooms {
         println!("Комнаты ({}):", rooms.len());
-        for room in rooms.values().take(8) {
+        for room in rooms.values().take(40) {
+            let complete = room
+                .complete_resource
+                .as_ref()
+                .map(|r| r.name.as_str())
+                .unwrap_or("-");
+            let wall = room
+                .wall_resource
+                .as_ref()
+                .map(|r| r.name.as_str())
+                .unwrap_or("-");
             println!(
-                "  id {: >2} \"{}\" cost={} terrain={} construction={:?}",
-                room.room_id, room.name, room.cost, room.terrain_id, room.tile_construction
+                "  id {: >2} \"{}\" cost={} terrain={} construction={:?} flags=0x{:X} complete={} wall={}",
+                room.room_id,
+                room.name,
+                room.cost,
+                room.terrain_id,
+                room.tile_construction,
+                room.flags,
+                complete,
+                wall
             );
         }
         if rooms.len() > 8 {
-            println!("  … и ещё {}", rooms.len() - 8);
+            println!("  … и ещё {}", rooms.len() - 40);
         }
     }
 
@@ -382,22 +429,40 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
         Some(world) => {
             println!("Мир: {} комнат(ы)", world.rooms.len());
             for room in world.rooms.iter().take(16) {
-                let name = kwd
+                let room_def = kwd
                     .rooms_by_terrain_id
                     .as_ref()
-                    .and_then(|r| r.get(&room.terrain_id))
-                    .map(|r| r.name.as_str())
-                    .unwrap_or("?");
+                    .and_then(|r| r.get(&room.terrain_id));
+                let name = room_def.map(|r| r.name.as_str()).unwrap_or("?");
+                let terrain = kwd.terrain_tiles.as_ref().and_then(|t| t.get(&room.terrain_id));
+                let res = |r: &Option<ok_assets::kwd::art::ArtResource>| {
+                    r.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| "-".to_string())
+                };
+                let center = {
+                    let n = room.coordinates.len().max(1) as u32;
+                    let sx: u32 = room.coordinates.iter().map(|&(x, _)| x as u32).sum();
+                    let sy: u32 = room.coordinates.iter().map(|&(_, y)| y as u32).sum();
+                    (sx / n, sy / n)
+                };
+                let floor_pieces = room_def
+                    .map(|r| ok_render::room_floor::build_floor(room, r).len())
+                    .unwrap_or(0);
                 println!(
-                    "  room_id={: >2} terrain={: >3} \"{}\" owner={} тайлов={} thing={} hp0={} destroyed={}",
+                    "  room_id={: >2} terrain={: >3} \"{}\" owner={} тайлов={} центр=({},{}) пол={} кусков thing={} hp0={} destroyed={} terrain_res=({}/{}/{})",
                     room.room_id,
                     room.terrain_id,
                     name,
                     room.owner_id,
                     room.coordinates.len(),
+                    center.0,
+                    center.1,
+                    floor_pieces,
                     room.has_thing,
                     room.initial_health,
-                    room.destroyed
+                    room.destroyed,
+                    res(&terrain.and_then(|t| t.complete_resource.clone())),
+                    res(&terrain.and_then(|t| t.top_resource.clone())),
+                    res(&terrain.and_then(|t| t.side_resource.clone())),
                 );
             }
             if world.rooms.len() > 16 {
@@ -611,9 +676,10 @@ fn cmd_kmf(wad_path: &Path) -> ExitCode {
                             }
                         }
                         eprintln!(
-                            "{name}: bbox min=({:.3},{:.3},{:.3}) max=({:.3},{:.3},{:.3}) scale={:.3} спрайтов={} материалов={}",
+                            "{name}: bbox min=({:.3},{:.3},{:.3}) max=({:.3},{:.3},{:.3}) scale={:.3} pos=({:.3},{:.3},{:.3}) спрайтов={} материалов={}",
                             min[0], min[1], min[2], max[0], max[1], max[2],
-                            mesh.scale, mesh.sprs_count, kmf.materials.len()
+                            mesh.scale, mesh.pos[0], mesh.pos[1], mesh.pos[2],
+                            mesh.sprs_count, kmf.materials.len()
                         );
                         for m in &kmf.materials {
                             eprintln!("  материал: tex={:?} br={:.2}", m.textures, m.brightness);
@@ -911,8 +977,13 @@ fn cmd_spr(path: &Path, out_dir: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Запуск рендера карты: `render <уровень.kwd> [--shot <png> <задержка>]`.
-fn cmd_render(kwd_path: &Path, config: &Config, shot: Option<(String, f32)>) -> ExitCode {
+/// Запуск рендера карты: `render <уровень.kwd> [--shot <png> <задержка>] [--look <x> <z>]`.
+fn cmd_render(
+    kwd_path: &Path,
+    config: &Config,
+    shot: Option<(String, f32)>,
+    look: Option<[f32; 2]>,
+) -> ExitCode {
 
     let mut kwd = match KwdLevel::load(kwd_path) {
         Ok(k) => k,
@@ -937,7 +1008,7 @@ fn cmd_render(kwd_path: &Path, config: &Config, shot: Option<(String, f32)>) -> 
         kwd.map.as_ref().unwrap().height
     );
 
-    ok_render::run_world(std::sync::Arc::new(kwd), config.dk2_path.clone(), shot);
+    ok_render::run_world(std::sync::Arc::new(kwd), config.dk2_path.clone(), shot, look);
     ExitCode::SUCCESS
 }
 

@@ -18,6 +18,7 @@ use winit::window::{Window, WindowId};
 use crate::d3d9;
 use crate::mesh_cache::{MeshCache, MeshData};
 use crate::player_camera::{camera_mode, CameraPreset, PlayerCamera};
+use crate::room_floor;
 use crate::tex_cache::TextureCache;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::Thing;
@@ -44,6 +45,8 @@ struct App {
     start: Instant,
     shot: Option<(String, f32)>,
     shot_taken: bool,
+    /// Отладка: смотреть в заданный тайл вместо стартовой камеры уровня.
+    look: Option<[f32; 2]>,
     last_frame: Instant,
     world: Option<ok_game::World>,
 }
@@ -122,18 +125,72 @@ fn starting_camera_tile(kwd: &KwdFile, world: &ok_game::World) -> [f32; 2] {
     }
 }
 
+/// Добавить меш в батчи сцены: поворот вокруг Y, затем перенос.
+///
+/// Порт `Spatial.rotate(0, angle, 0)` + `AssetUtils.translateToTile`
+/// (или `moveSpatial` + `translateToTile(root, start)`).
+fn append_mesh(
+    groups: &mut Vec<(Option<String>, Vec<Vertex>)>,
+    index_by_key: &mut HashMap<String, usize>,
+    mesh: &MeshData,
+    rotation: f32,
+    translation: [f32; 3],
+    fallback_color: u32,
+    textures: Option<&TextureCache>,
+) {
+    let (sin_a, cos_a) = rotation.sin_cos();
+    for group in &mesh.groups {
+        // Текстура группы должна быть в кеше EngineTextures.
+        let tex_name = match &group.texture {
+            Some(t) if textures.map(|c| c.has(t)).unwrap_or(false) => Some(t.clone()),
+            _ => None,
+        };
+        // Текстурные тайлы: белый diffuse (MODULATE затемнил бы текстуру);
+        // оттенок владельца добавляется на этапе света.
+        let color = if tex_name.is_some() {
+            argb(255, 255, 255, 255)
+        } else {
+            fallback_color
+        };
+        let key = tex_name.clone().unwrap_or_default();
+        let group_idx = *index_by_key.entry(key).or_insert_with(|| {
+            groups.push((tex_name, Vec::new()));
+            groups.len() - 1
+        });
+        let verts = &mut groups[group_idx].1;
+
+        // Порт jME `wall.rotate(0, angle, 0)` + translate:
+        // поворот вокруг Y, затем перенос.
+        for idx in &group.indices {
+            let i = *idx as usize;
+            let Some(p) = group.positions.get(i) else { continue };
+            let uv = group.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+            let rx = p[0] * cos_a + p[2] * sin_a;
+            let rz = -p[0] * sin_a + p[2] * cos_a;
+            verts.push(Vertex {
+                x: rx + translation[0],
+                y: p[1] + translation[1],
+                z: rz + translation[2],
+                color,
+                u: uv[0],
+                v: uv[1],
+            });
+        }
+    }
+}
+
 /// Построение сцены: меши terrain с UV, батчи по текстуре
 /// (`complete_resource`/`top_resource`/`side_resource`, как `handleTop`/`handleSide`).
 fn build_scene(
     world: &ok_game::World,
     kwd: &KwdFile,
     textures: Option<&TextureCache>,
-    meshes: Option<&mut MeshCache>,
+    mut meshes: Option<&mut MeshCache>,
 ) -> Scene {
     // Преразрешение мешей по ресурсам terrain (один раз на terrain id):
     // (верх/пол, боковая стена).
     let mut resolved: HashMap<u8, (Option<MeshData>, Option<MeshData>)> = HashMap::new();
-    if let Some(meshes) = meshes {
+    if let Some(meshes) = meshes.as_deref_mut() {
         for tile in &world.tiles {
             let tid = tile.terrain_id;
             if resolved.contains_key(&tid) {
@@ -184,6 +241,14 @@ fn build_scene(
 
         let is_solid = terrain.has_flag(terrain_flag::SOLID);
         let is_room = terrain.has_flag(terrain_flag::ROOM);
+
+        // Порт `handleTile`: обычная комната возвращает управление после
+        // RoomConstructor, terrain-меш и фолбэк для неё не рисуются.
+        // (Комнаты-мосты, у которых есть bridge terrain, — отдельный этап.)
+        if is_room {
+            continue;
+        }
+
         let base = terrain_color(terrain);
         let owner = player_color(tile.owner_id);
 
@@ -256,45 +321,15 @@ fn build_scene(
         }
 
         for (mesh, rotation) in &mesh_passes {
-            let (sin_a, cos_a) = rotation.sin_cos();
-            for group in &mesh.groups {
-                // Текстура группы должна быть в кеше EngineTextures.
-                let tex_name = match &group.texture {
-                    Some(t) if textures.map(|c| c.has(t)).unwrap_or(false) => Some(t.clone()),
-                    _ => None,
-                };
-                // Текстурные тайлы: белый diffuse (MODULATE затемнил бы текстуру);
-                // оттенок владельца добавляется на этапе света.
-                let tile_color = if tex_name.is_some() {
-                    argb(255, 255, 255, 255)
-                } else {
-                    color
-                };
-                let key = tex_name.clone().unwrap_or_default();
-                let group_idx = *index_by_key.entry(key).or_insert_with(|| {
-                    groups.push((tex_name, Vec::new()));
-                    groups.len() - 1
-                });
-                let verts = &mut groups[group_idx].1;
-
-                // Порт jME `wall.rotate(0, angle, 0)` + translateToTile:
-                // поворот вокруг Y, затем перенос в (x, 0, y).
-                for idx in &group.indices {
-                    let i = *idx as usize;
-                    let Some(p) = group.positions.get(i) else { continue };
-                    let uv = group.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
-                    let rx = p[0] * cos_a + p[2] * sin_a;
-                    let rz = -p[0] * sin_a + p[2] * cos_a;
-                    verts.push(Vertex {
-                        x: rx + tx,
-                        y: p[1],
-                        z: rz + tz,
-                        color: tile_color,
-                        u: uv[0],
-                        v: uv[1],
-                    });
-                }
-            }
+            append_mesh(
+                &mut groups,
+                &mut index_by_key,
+                mesh,
+                *rotation,
+                [tx, 0.0, tz],
+                color,
+                textures,
+            );
         }
 
         // Фолбэк для тайлов без мешей. В Java такого нет (просто пусто), но
@@ -319,6 +354,39 @@ fn build_scene(
                 Vertex { x: x0, y, z: z1, color, u: 0.0, v: 1.0 },
                 Vertex { x: x1, y, z: z1, color, u: 1.0, v: 1.0 },
             ]);
+        }
+    }
+
+    // Полы комнат: порт `MapViewController.handleRoom` ->
+    // `RoomFactory.constructRoom` -> `RoomConstructor.constructFloor`.
+    // Пол строится один раз на инстанс комнаты, а не на тайл.
+    let mut missing_floor_models: HashSet<String> = HashSet::new();
+    if let Some(meshes) = meshes.as_deref_mut() {
+        if let Some(rooms) = &kwd.rooms_by_terrain_id {
+            for room in &world.rooms {
+                let Some(room_def) = rooms.get(&room.terrain_id) else {
+                    continue;
+                };
+                let owner = player_color(room.owner_id);
+                let fallback = argb(owner[0], owner[1], owner[2], 255);
+                for piece in room_floor::build_floor(room, room_def) {
+                    let Some(mesh) = meshes.get(&piece.model) else {
+                        if missing_floor_models.insert(piece.model.clone()) {
+                            log::warn!("пол комнаты: нет меша {}", piece.model);
+                        }
+                        continue;
+                    };
+                    append_mesh(
+                        &mut groups,
+                        &mut index_by_key,
+                        mesh,
+                        piece.rotation,
+                        piece.translation,
+                        fallback,
+                        textures,
+                    );
+                }
+            }
         }
     }
 
@@ -431,7 +499,9 @@ impl ApplicationHandler for App {
                             CameraPreset::default()
                         }
                     };
-                    let start = starting_camera_tile(&self.kwd, world);
+                    let start = self
+                        .look
+                        .unwrap_or_else(|| starting_camera_tile(&self.kwd, world));
                     let mut camera =
                         PlayerCamera::new(preset, [world.width as f32, world.height as f32]);
                     camera.set_look_at(start);
@@ -643,7 +713,12 @@ pub fn save_png(
 }
 
 /// Запуск сцены мира.
-pub fn run(kwd: Arc<KwdFile>, dk2_root: std::path::PathBuf, shot: Option<(String, f32)>) {
+pub fn run(
+    kwd: Arc<KwdFile>,
+    dk2_root: std::path::PathBuf,
+    shot: Option<(String, f32)>,
+    look: Option<[f32; 2]>,
+) {
     let event_loop = EventLoop::new().expect("event loop");
     let mut app = App {
         kwd,
@@ -651,6 +726,7 @@ pub fn run(kwd: Arc<KwdFile>, dk2_root: std::path::PathBuf, shot: Option<(String
         textures: None,
         meshes: None,
         shot,
+        look,
         renderer: None,
         window: None,
         scene: None,

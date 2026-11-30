@@ -87,8 +87,10 @@ impl MeshCache {
             }
 
             // Вершины спрайта: порт KmfModelLoader — (v.x, -v.z, v.y), Y-up.
-            // Плюс смещение самого меша: в Java это
-            // `node.setLocalTranslation(pos.x, -pos.z, pos.y)`.
+            // `mesh.pos` НЕ прибавляем: в Java `AssetUtils.loadModel` сразу
+            // вызывает `resetSpatial`, который обнуляет localTranslation
+            // модели (включая `node.setLocalTranslation(pos)` из KMF-лоадера).
+            // Геометрия KMF уже в мировых координатах: пол y=1, верх y=2.
             let positions: Vec<[f32; 3]> = sprite
                 .vertices
                 .iter()
@@ -98,11 +100,7 @@ impl MeshCache {
                         .get(v.geom_index as usize)
                         .copied()
                         .unwrap_or([0.0; 3]);
-                    [
-                        g[0] + mesh.pos[0],
-                        -g[2] - mesh.pos[2],
-                        g[1] + mesh.pos[1],
-                    ]
+                    [g[0], -g[2], g[1]]
                 })
                 .collect();
             let normals: Vec<[f32; 3]> = sprite
