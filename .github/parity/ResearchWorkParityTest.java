@@ -22,6 +22,7 @@ import toniarts.openkeeper.game.component.Navigation;
 import toniarts.openkeeper.game.component.Owner;
 import toniarts.openkeeper.game.component.TaskComponent;
 import toniarts.openkeeper.game.controller.CreaturesController;
+import toniarts.openkeeper.game.controller.IDoorsController;
 import toniarts.openkeeper.game.controller.IGameController;
 import toniarts.openkeeper.game.controller.IGameTimer;
 import toniarts.openkeeper.game.controller.IGameWorldController;
@@ -221,7 +222,13 @@ class ResearchWorkParityTest {
 
         var map = mapRef[0] = map(room, wall);
         var creatures = new CreaturesController(kwd, data, settings, timer, game, map, level);
-        var lookup = new PositionSystem(map, data, creatures, null, objects);
+        // No doors in the scene. PositionSystem keeps its wrappers in a map keyed by class, so a null
+        // wrapper can come first on another JVM and fail getEntityController
+        var noDoors = proxy(IDoorsController.class, (p, m, a) -> switch (m.getName()) {
+            case "isValidEntity" -> false;
+            default -> throw new AssertionError(m.getName());
+        });
+        var lookup = new PositionSystem(map, data, creatures, noDoors, objects);
         var navigation = new NavigationService(map, lookup);
         var tasks = new TaskManager(data, world, map, objects, creatures, navigation, List.of(player), level, lookup, settings);
         var researchers = data.findEntities(null, CreatureComponent.class).stream().sorted()
