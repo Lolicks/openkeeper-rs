@@ -42,15 +42,22 @@ $dk2 = 'C:\Program Files (x86)\Dungeon Keeper 2'
 
 ### Сверка маршрутов
 
-Из одного запуска CI на ветке `ci/*` загрузите `openkeeper-rs-windows-x64` и `openkeeper-java-navigation-probe`. Распакуйте их рядом. Для второй команды нужен Java 25 (`java.exe` из переносимого JRE тоже подходит). В CI нет файлов DK2: они читаются только при запуске команд на машине с установленной игрой.
+В Windows на `The Deep End.kwd` совпали **20 из 20** результатов Java и Rust: по 10 пар координат для игроков 3 и 4, включая полные маршруты и ответы о недостижимости. Взяты оба артефакта [CI 46619192555 (`551cf41`)](https://github.com/Lolicks/openkeeper-rs/actions/runs/46619192555). Например, подход от библиотеки `(14,34)` к `(23,35)` доступен игроку 3, но не игроку 4; центр портала `(23,4)` недоступен обоим, а путь вокруг него совпадает поклеточно.
+
+Для повтора из одного запуска CI на ветке `ci/*` загрузите `openkeeper-rs-windows-x64` и `openkeeper-java-navigation-probe`. Распакуйте их рядом. Для второй команды нужен Java 25 (`java.exe` из переносимого JRE тоже подходит). В CI нет файлов DK2: они читаются только при запуске команд на машине с установленной игрой.
 
 ```powershell
 $dk2 = 'C:\Program Files (x86)\Dungeon Keeper 2'
 $level = Join-Path $dk2 'Data\editor\maps\The Deep End.kwd'
-$pairs = @(14,34,18,34, 14,34,23,37, 23,37,23,35, 22,4,23,4, 22,4,24,4)
-$rust = .\openkeeper-rs-windows-x64\openkeeper-rs.exe --dk2 $dk2 navigation $level 3 @pairs | Where-Object { $_ -like 'nav *' }
-$java = java -cp 'openkeeper-java-navigation-probe\classes;openkeeper-java-navigation-probe\lib\*' toniarts.openkeeper.tools.convert.map.InstalledNavigationProbe $dk2 $level 3 @pairs | Where-Object { $_ -like 'nav *' }
-Compare-Object $rust $java -SyncWindow 0
+$pairs = @(14,34,18,34, 14,34,23,35, 14,34,23,37, 23,37,23,35, 14,34,32,13, 22,4,23,4, 22,4,24,4, 4,20,4,21, 18,13,32,13, 0,0,0,0)
+foreach ($owner in (3,4)) {
+    $rust = @(.\openkeeper-rs-windows-x64\openkeeper-rs.exe --dk2 $dk2 navigation $level $owner @pairs | Where-Object { $_ -like 'nav *' })
+    if ($LASTEXITCODE -ne 0 -or $rust.Count -ne $pairs.Count / 4) { throw 'Rust probe failed' }
+    $java = @(java -cp 'openkeeper-java-navigation-probe\classes;openkeeper-java-navigation-probe\lib\*' toniarts.openkeeper.tools.convert.map.InstalledNavigationProbe $dk2 $level $owner @pairs | Where-Object { $_ -like 'nav *' })
+    if ($LASTEXITCODE -ne 0 -or $java.Count -ne $rust.Count) { throw 'Java probe failed' }
+    $diff = Compare-Object $rust $java -SyncWindow 0 -CaseSensitive
+    if ($diff) { $diff; throw "Route differences for player $owner" }
+}
 ```
 
 Сравниваются достижимость и полный путь обычного ходока, а не движение, бой или ИИ. Случайный выбор по seed тестируется отдельно на синтетических картах.
