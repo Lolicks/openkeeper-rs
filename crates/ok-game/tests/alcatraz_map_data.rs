@@ -6,33 +6,14 @@
 //! Тест пропускается, если установка Dungeon Keeper 2 не найдена: ассеты
 //! игры не входят в репозиторий.
 
+mod common;
+
 use std::collections::BTreeMap;
 
 use ok_assets::kwd::catalog::room_flag;
 use ok_assets::kwd::terrain::{terrain_flag, Terrain};
 use ok_assets::kwd::{BridgeTerrainType, KwdFile};
-use ok_core::Config;
 use ok_game::map_data::{MapData, NEUTRAL_PLAYER_ID};
-
-fn load_alcatraz() -> Option<(KwdFile, Config)> {
-    let config = match Config::detect() {
-        Ok(config) => config,
-        Err(_) => {
-            eprintln!("Dungeon Keeper 2 not found; skipping Alcatraz map data test");
-            return None;
-        }
-    };
-    let path = config.dk2_path.join("Data/editor/maps/Alcatraz.kwd");
-    if !path.is_file() {
-        eprintln!("{} not found; skipping Alcatraz map data test", path.display());
-        return None;
-    }
-
-    let mut kwd = KwdFile::load(&path).expect("Alcatraz.kwd must load");
-    kwd.load_level_set(&config.dk2_path)
-        .expect("Alcatraz level set must load");
-    Some((kwd, config))
-}
 
 fn terrains(kwd: &KwdFile) -> &BTreeMap<u8, Terrain> {
     kwd.terrain_tiles
@@ -42,19 +23,13 @@ fn terrains(kwd: &KwdFile) -> &BTreeMap<u8, Terrain> {
 
 #[test]
 fn alcatraz_dimensions_and_players() {
-    let Some((kwd, _config)) = load_alcatraz() else {
+    let Some((kwd, _config)) = common::load_alcatraz() else {
         return;
     };
 
     // Порт `new MapData(kwdFile, entityData, levelInfo.getPlayers().values())`:
     // в игре участвуют все игроки уровня.
-    let player_ids: Vec<u8> = kwd
-        .players
-        .as_ref()
-        .expect("Players.kld must be loaded")
-        .keys()
-        .copied()
-        .collect();
+    let player_ids = common::player_ids(&kwd);
     assert_eq!(player_ids, vec![1, 2, 3, 4]);
 
     let map = MapData::new(&kwd, &player_ids);
@@ -80,10 +55,10 @@ fn alcatraz_dimensions_and_players() {
 
 #[test]
 fn alcatraz_tile_attributes_match_terrain() {
-    let Some((kwd, _config)) = load_alcatraz() else {
+    let Some((kwd, _config)) = common::load_alcatraz() else {
         return;
     };
-    let player_ids: Vec<u8> = kwd.players.as_ref().unwrap().keys().copied().collect();
+    let player_ids = common::player_ids(&kwd);
     let map = MapData::new(&kwd, &player_ids);
     let terrain_catalog = terrains(&kwd);
 
@@ -146,10 +121,10 @@ fn alcatraz_tile_attributes_match_terrain() {
 
 #[test]
 fn alcatraz_terrain_owner_rules() {
-    let Some((kwd, _config)) = load_alcatraz() else {
+    let Some((kwd, _config)) = common::load_alcatraz() else {
         return;
     };
-    let player_ids: Vec<u8> = kwd.players.as_ref().unwrap().keys().copied().collect();
+    let player_ids = common::player_ids(&kwd);
     let map = MapData::new(&kwd, &player_ids);
     let terrain_catalog = terrains(&kwd);
     let dungeon_heart_terrain = kwd
@@ -201,10 +176,10 @@ fn alcatraz_terrain_owner_rules() {
 
 #[test]
 fn alcatraz_prison_doors() {
-    let Some((kwd, _config)) = load_alcatraz() else {
+    let Some((kwd, _config)) = common::load_alcatraz() else {
         return;
     };
-    let player_ids: Vec<u8> = kwd.players.as_ref().unwrap().keys().copied().collect();
+    let player_ids = common::player_ids(&kwd);
     let map = MapData::new(&kwd, &player_ids);
 
     // Двери тюрьмы (things 109/116) стоят на тайлах (21, 28) и (36, 28).

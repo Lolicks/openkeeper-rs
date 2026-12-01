@@ -341,14 +341,94 @@ pub fn read_objects(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<GameOb
     Ok(result)
 }
 
+/// Порт `AI.AIType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AiType {
+    #[default]
+    MasterKeeper,
+    Conqueror,
+    Psychotic,
+    Stalwart,
+    Greyman,
+    Idiot,
+    Guardian,
+    ThickSkinned,
+    Paranoid,
+}
+
+impl AiType {
+    /// Порт `IValueEnum.getValue`: значение из файла.
+    pub fn from_value(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::MasterKeeper,
+            1 => Self::Conqueror,
+            2 => Self::Psychotic,
+            3 => Self::Stalwart,
+            4 => Self::Greyman,
+            5 => Self::Idiot,
+            6 => Self::Guardian,
+            7 => Self::ThickSkinned,
+            8 => Self::Paranoid,
+            _ => return None,
+        })
+    }
+
+    pub fn value(self) -> u8 {
+        match self {
+            Self::MasterKeeper => 0,
+            Self::Conqueror => 1,
+            Self::Psychotic => 2,
+            Self::Stalwart => 3,
+            Self::Greyman => 4,
+            Self::Idiot => 5,
+            Self::Guardian => 6,
+            Self::ThickSkinned => 7,
+            Self::Paranoid => 8,
+        }
+    }
+
+    /// Порт `AI.AIType.getTranslationKey`.
+    pub fn translation_key(self) -> &'static str {
+        match self {
+            Self::MasterKeeper => "1604",
+            Self::Conqueror => "1605",
+            Self::Psychotic => "1606",
+            Self::Stalwart => "1607",
+            Self::Greyman => "1608",
+            Self::Idiot => "1609",
+            Self::Guardian => "1610",
+            Self::ThickSkinned => "1611",
+            Self::Paranoid => "1612",
+        }
+    }
+}
+
+/// Порт `AI.AIType.toString`: имя в нижнем регистре, слова с заглавной.
+impl std::fmt::Display for AiType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::MasterKeeper => "Master Keeper",
+            Self::Conqueror => "Conqueror",
+            Self::Psychotic => "Psychotic",
+            Self::Stalwart => "Stalwart",
+            Self::Greyman => "Greyman",
+            Self::Idiot => "Idiot",
+            Self::Guardian => "Guardian",
+            Self::ThickSkinned => "Thick Skinned",
+            Self::Paranoid => "Paranoid",
+        };
+        f.write_str(name)
+    }
+}
+
 /// Порт `AI` — параметры компьютерного игрока.
 ///
-/// Именованные enum'ы оригинала (AIType, CorridorStyle, …) пока хранятся
+/// Остальные именованные enum'ы оригинала (CorridorStyle, …) пока хранятся
 /// как сырые значения; имена добавятся вместе с ИИ-системой.
 #[derive(Debug, Clone, Default)]
 pub struct Ai {
     /// Порт `AI.AIType` (0 = MASTER_KEEPER и пр.).
-    pub ai_type: u8,
+    pub ai_type: AiType,
     pub speed: u8,
     pub openness: u8,
     pub remove_call_to_arms_if_total_creatures_less_than: u8,
@@ -452,7 +532,9 @@ pub fn read_players(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Player
         player.starting_gold = reader.read_i32()?;
         player.ai = reader.read_i32()? == 1;
 
-        ai.ai_type = reader.read_u8()?;
+        ai.ai_type = AiType::from_value(reader.read_u8()?).ok_or_else(|| {
+            KwdError::Other("unknown AI.AIType value in Players.kld".into())
+        })?;
         ai.speed = reader.read_u8()?;
         ai.openness = reader.read_u8()?;
         ai.remove_call_to_arms_if_total_creatures_less_than = reader.read_u8()?;
