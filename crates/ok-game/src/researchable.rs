@@ -1,10 +1,9 @@
 //! Порт `ResearchableEntity` и `ResearchableType`
 //! (`toniarts.openkeeper.game.data`).
 //!
-//! `PlayerSpell` — наследник `ResearchableEntity` в Java; в Rust он будет
-//! добавлен вместе с `PlayerSpellControl`, когда понадобится виртуальный
-//! `isUpgradedable`. Сейчас портирован базовый класс, которого достаточно
-//! для `Keeper`.
+//! Наследник Java `PlayerSpell` представлен тем же типом, но создаётся
+//! отдельным конструктором: он допускает улучшение. Сериализация jME пока
+//! не портирована.
 //!
 //! Оригинал: Copyright (C) 2014-2019 OpenKeeper, GPL-3.0-or-later.
 
@@ -19,27 +18,27 @@ pub enum ResearchableType {
     Trap,
 }
 
+impl std::fmt::Display for ResearchableType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Room => "ROOM",
+            Self::Spell => "SPELL",
+            Self::Door => "DOOR",
+            Self::Trap => "TRAP",
+        })
+    }
+}
+
 /// Порт `ResearchableEntity`: исследуемый предмет (комната, заклинание,
 /// дверь или ловушка).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ResearchableEntity {
     id: i16,
     researchable_type: Option<ResearchableType>,
     discovered: bool,
     research: i32,
     upgraded: bool,
-}
-
-impl Default for ResearchableEntity {
-    fn default() -> Self {
-        Self {
-            id: 0,
-            researchable_type: None,
-            discovered: false,
-            research: 0,
-            upgraded: false,
-        }
-    }
+    player_spell: bool,
 }
 
 impl ResearchableEntity {
@@ -56,8 +55,15 @@ impl ResearchableEntity {
             id,
             researchable_type: Some(researchable_type),
             discovered,
-            research: 0,
-            upgraded: false,
+            ..Self::default()
+        }
+    }
+
+    /// Порт конструктора `PlayerSpell(short keeperSpellId, boolean discovered)`.
+    pub fn player_spell(id: i16, discovered: bool) -> Self {
+        Self {
+            player_spell: true,
+            ..Self::with_discovered(id, discovered, ResearchableType::Spell)
         }
     }
 
@@ -93,26 +99,41 @@ impl ResearchableEntity {
         self.upgraded = upgraded;
     }
 
-    /// Порт `isUpgradedable`: базовый класс не улучшается.
+    /// Порт `isUpgradedable`: улучшаться могут только экземпляры `PlayerSpell`.
     pub fn is_upgradedable(&self) -> bool {
-        false
+        self.player_spell
     }
 }
 
 impl std::fmt::Display for ResearchableEntity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "ResearchableEntity{{id={}, researchableType={:?}, discovered={}, research={}}}",
-            self.id, self.researchable_type, self.discovered, self.research
-        )
+        if self.player_spell {
+            write!(
+                f,
+                "PlayerSpell{{keeperSpellId={}, discovered={}, upgraded={}, research={}}}",
+                self.id, self.discovered, self.upgraded, self.research
+            )
+        } else {
+            write!(f, "ResearchableEntity{{id={}, researchableType=", self.id)?;
+            match self.researchable_type {
+                Some(kind) => write!(f, "{kind}")?,
+                None => f.write_str("null")?,
+            }
+            write!(
+                f,
+                ", discovered={}, research={}}}",
+                self.discovered, self.research
+            )
+        }
     }
 }
 
-/// Порт `equals`: id и тип исследования.
+/// Порт `equals`: Java-класс, id и тип исследования.
 impl PartialEq for ResearchableEntity {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.researchable_type == other.researchable_type
+        self.id == other.id
+            && self.researchable_type == other.researchable_type
+            && self.player_spell == other.player_spell
     }
 }
 
@@ -176,7 +197,19 @@ mod tests {
         let entity = ResearchableEntity::with_discovered(3, true, ResearchableType::Spell);
         assert_eq!(
             entity.to_string(),
-            "ResearchableEntity{id=3, researchableType=Some(Spell), discovered=true, research=0}"
+            "ResearchableEntity{id=3, researchableType=SPELL, discovered=true, research=0}"
+        );
+    }
+
+    #[test]
+    fn player_spell_is_a_distinct_upgradeable_class() {
+        let spell = ResearchableEntity::player_spell(3, true);
+        assert!(spell.is_upgradedable());
+        assert_eq!(spell.researchable_type(), Some(ResearchableType::Spell));
+        assert_ne!(spell, ResearchableEntity::new(3, ResearchableType::Spell));
+        assert_eq!(
+            spell.to_string(),
+            "PlayerSpell{keeperSpellId=3, discovered=true, upgraded=false, research=0}"
         );
     }
 }

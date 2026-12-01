@@ -2,9 +2,12 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci/**']
     tags: ["v*"]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   windows:
@@ -14,18 +17,47 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release
-        run: cargo build --release
+        run: cargo build --release --locked --workspace
       - name: Tests
-        run: cargo test --release
+        run: cargo test --release --locked --workspace
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: openkeeper-rs-windows-x64
           path: target/release/openkeeper-rs.exe
+          if-no-files-found: error
+
+  java-research:
+    name: Research parity (Java reference)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: tonihele/OpenKeeper
+          ref: 59356d5e84e70f66af8669be54531a5e1f878f60
+          path: java-reference
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Compare the reference against the shared research trace
+        env:
+          OPENKEEPER_RESEARCH_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/player_research.trace
+        run: |
+          test_dir=java-reference/src/test/java/toniarts/openkeeper/tools/convert/map
+          mkdir -p "$test_dir"
+          cp .github/parity/PlayerResearchParityTest.java "$test_dir/"
+          cd java-reference
+          ./gradlew --no-daemon test --tests toniarts.openkeeper.tools.convert.map.PlayerResearchParityTest
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows]
+    needs: [windows, java-research]
     runs-on: ubuntu-latest
     permissions:
       contents: write

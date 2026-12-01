@@ -44,13 +44,36 @@ pub struct Availability {
     pub value: i32,
 }
 
-/// Порт `ResearchOrder` (типы — сырые).
+/// Порт `Variable.ResearchOrder.ResearchOrderType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum ResearchOrderType {
+    Room = 1,
+    Door = 2,
+    Trap = 3,
+    Spell = 4,
+}
+
+/// Порт `ResearchOrder`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ResearchOrder {
     /// Порт `ResearchOrderType` (сырое значение).
     pub r#type: i32,
     pub type_id: i32,
     pub research_points: i32,
+}
+
+impl ResearchOrder {
+    /// Неизвестные типы сохраняются при чтении, но Java сопоставляет их с `null`.
+    pub fn order_type(&self) -> Option<ResearchOrderType> {
+        match self.r#type {
+            1 => Some(ResearchOrderType::Room),
+            2 => Some(ResearchOrderType::Door),
+            3 => Some(ResearchOrderType::Trap),
+            4 => Some(ResearchOrderType::Spell),
+            _ => None,
+        }
+    }
 }
 
 /// Порт `Variable.Sacrifice` (типы — сырые).

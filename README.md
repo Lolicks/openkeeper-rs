@@ -7,12 +7,12 @@
 на Windows, с архитектурой, допускающей портирование на другие платформы
 (платформенно-зависимый код изолирован в `ok-app`/`ok-render`).
 
-## Сборка
+## Сборка и запуск на Windows
 
-```sh
-cargo build --release
-cargo run -p ok-app
-```
+Бинарник Windows x64 собирает [GitHub Actions](https://github.com/Lolicks/openkeeper-rs/actions/workflows/build.yml).
+Скачайте артефакт `openkeeper-rs-windows-x64` из нужного прогона `build`,
+распакуйте его и запустите `openkeeper-rs.exe`. Локальная сборка не нужна.
+Для проверки изменений без публикации релиза используйте ветку `ci/*`.
 
 Требуется установленная копия **Dungeon Keeper 2** — ассеты игры не
 распространяются вместе с проектом и загружаются из вашей установки.
@@ -24,18 +24,18 @@ cargo run -p ok-app
 
 ## CLI проверки порта
 
-```sh
+```powershell
 # отчёт по EngineTextures.WAD из вашей установки (по умолчанию)
-cargo run -p ok-app
+.\openkeeper-rs.exe
 
 # список содержимого WAD
-cargo run -p ok-app -- list "C:\Program Files (x86)\Dungeon Keeper 2\Data\Meshes.WAD"
+.\openkeeper-rs.exe list "C:\Program Files (x86)\Dungeon Keeper 2\Data\Meshes.WAD"
 
 # извлечь файл из WAD
-cargo run -p ok-app -- extract <wad> <имя_внутри_wad> <куда>
+.\openkeeper-rs.exe extract 'Meshes.WAD' 'имя_внутри_wad' 'файл_назначения'
 
 # извлечь весь WAD в папку
-cargo run -p ok-app -- extract-all <wad> <папка>
+.\openkeeper-rs.exe extract-all 'Meshes.WAD' 'папка'
 ```
 
 ## Структура
@@ -50,15 +50,7 @@ cargo run -p ok-app -- extract-all <wad> <папка>
 
 ## Дорожная карта
 
-1. **WAD-архивы** — чтение/распаковка всех ассетов ✔ (в разработке)
-2. **KWD-определения** — terrain, creatures, rooms, doors, traps, spells (Data/editor/*.kwd)
-3. **KLD-карты** — загрузка уровней кампании
-4. **Рендер карты** — процедурная геометрия тайлов, текстуры
-5. **Существа и ИИ** — задачи, поиск пути, стееринг
-6. **Экономика и комнаты** — золото, помещения, ловушки, двери, заклинания
-7. **GUI** — HUD, панели игрока, меню
-8. **Звук и видео** — SFX, музыка, TGQ-катсцены
-9. **Триггеры и кампания** — скрипты уровней, кампания, мультиплеер
+[Критерии готовности и сверки с Java](docs/parity.md).
 
 ## Лицензия
 

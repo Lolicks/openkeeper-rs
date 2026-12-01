@@ -12,7 +12,7 @@ use std::hash::{Hash, Hasher};
 
 use ok_assets::kwd::catalog::{AiType, Player};
 
-use crate::researchable::ResearchableEntity;
+use crate::researchable::{ResearchableEntity, ResearchableType};
 
 /// Порт `Player.GOOD_PLAYER_ID`.
 pub const GOOD_PLAYER_ID: i16 = 1;
@@ -50,7 +50,7 @@ pub struct Keeper {
     available_creatures: Vec<i16>,
     available_doors: Vec<ResearchableEntity>,
     available_traps: Vec<ResearchableEntity>,
-    current_research: Option<ResearchableEntity>,
+    current_research: Option<CurrentResearch>,
 
     player: Option<Player>,
     id: i16,
@@ -59,6 +59,14 @@ pub struct Keeper {
     /// Java `transient boolean resultSet` — не сохраняется.
     result_set: bool,
     allies: HashSet<i16>,
+}
+
+#[derive(Debug, Clone)]
+enum CurrentResearch {
+    /// Как в Java, цель — тот же предмет, который хранится в списке доступных.
+    Available(ResearchableType, i16),
+    /// Если предмет убрали из списка, Java удерживает ссылку на него до смены цели.
+    Detached(ResearchableEntity),
 }
 
 impl Default for Keeper {
@@ -285,16 +293,8 @@ impl Keeper {
         &self.available_rooms
     }
 
-    pub fn available_rooms_mut(&mut self) -> &mut Vec<ResearchableEntity> {
-        &mut self.available_rooms
-    }
-
     pub fn available_spells(&self) -> &[ResearchableEntity] {
         &self.available_spells
-    }
-
-    pub fn available_spells_mut(&mut self) -> &mut Vec<ResearchableEntity> {
-        &mut self.available_spells
     }
 
     pub fn available_creatures(&self) -> &[i16] {
@@ -309,24 +309,91 @@ impl Keeper {
         &self.available_doors
     }
 
-    pub fn available_doors_mut(&mut self) -> &mut Vec<ResearchableEntity> {
-        &mut self.available_doors
-    }
-
     pub fn available_traps(&self) -> &[ResearchableEntity] {
         &self.available_traps
     }
 
-    pub fn available_traps_mut(&mut self) -> &mut Vec<ResearchableEntity> {
-        &mut self.available_traps
+    pub fn available_researchables(&self, kind: ResearchableType) -> &[ResearchableEntity] {
+        match kind {
+            ResearchableType::Room => self.available_rooms(),
+            ResearchableType::Spell => self.available_spells(),
+            ResearchableType::Door => self.available_doors(),
+            ResearchableType::Trap => self.available_traps(),
+        }
     }
 
-    pub fn set_current_research(&mut self, current_research: Option<ResearchableEntity>) {
-        self.current_research = current_research;
+    fn available_researchables_mut(
+        &mut self,
+        kind: ResearchableType,
+    ) -> &mut Vec<ResearchableEntity> {
+        match kind {
+            ResearchableType::Room => &mut self.available_rooms,
+            ResearchableType::Spell => &mut self.available_spells,
+            ResearchableType::Door => &mut self.available_doors,
+            ResearchableType::Trap => &mut self.available_traps,
+        }
+    }
+
+    /// Добавляет предмет в список игрока. У каждого типа id уникальны.
+    pub fn add_available_researchable(&mut self, entity: ResearchableEntity) -> bool {
+        let Some(kind) = entity.researchable_type() else {
+            return false;
+        };
+        let entries = self.available_researchables_mut(kind);
+        if entries.iter().any(|entry| entry.id() == entity.id()) {
+            return false;
+        }
+        entries.push(entity);
+        true
+    }
+
+    /// Убирает предмет из пула, не прерывая уже выбранное исследование.
+    pub fn remove_available_researchable(&mut self, kind: ResearchableType, id: i16) -> bool {
+        let entries = self.available_researchables_mut(kind);
+        let Some(index) = entries.iter().position(|entry| entry.id() == id) else {
+            return false;
+        };
+        let entry = entries.remove(index);
+        if matches!(self.current_research, Some(CurrentResearch::Available(k, i)) if k == kind && i == id)
+        {
+            self.current_research = Some(CurrentResearch::Detached(entry));
+        }
+        true
+    }
+
+    /// Доступ к состоянию предмета (например, к открытию после появления книги).
+    pub fn available_researchable_mut(
+        &mut self,
+        kind: ResearchableType,
+        id: i16,
+    ) -> Option<&mut ResearchableEntity> {
+        self.available_researchables_mut(kind)
+            .iter_mut()
+            .find(|entry| entry.id() == id)
+    }
+
+    pub(crate) fn set_current_research(&mut self, target: Option<(ResearchableType, i16)>) {
+        self.current_research = target.map(|(kind, id)| CurrentResearch::Available(kind, id));
     }
 
     pub fn current_research(&self) -> Option<&ResearchableEntity> {
-        self.current_research.as_ref()
+        match self.current_research.as_ref()? {
+            CurrentResearch::Available(kind, id) => self
+                .available_researchables(*kind)
+                .iter()
+                .find(|entry| entry.id() == *id),
+            CurrentResearch::Detached(entry) => Some(entry),
+        }
+    }
+
+    pub(crate) fn current_research_mut(&mut self) -> Option<&mut ResearchableEntity> {
+        if let Some(CurrentResearch::Available(kind, id)) = self.current_research {
+            return self.available_researchable_mut(kind, id);
+        }
+        if let Some(CurrentResearch::Detached(entry)) = &mut self.current_research {
+            return Some(entry);
+        }
+        None
     }
 }
 
@@ -369,7 +436,6 @@ impl Hash for Keeper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::researchable::ResearchableType;
 
     #[test]
     fn default_keeper_matches_java() {
@@ -487,19 +553,11 @@ mod tests {
         assert_eq!(keeper.dungeon_heart_location(), Some((21, 30)));
         assert!(keeper.is_possession());
 
-        keeper
-            .available_rooms_mut()
-            .push(ResearchableEntity::new(1, ResearchableType::Room));
-        keeper
-            .available_spells_mut()
-            .push(ResearchableEntity::new(2, ResearchableType::Spell));
+        keeper.add_available_researchable(ResearchableEntity::new(1, ResearchableType::Room));
+        keeper.add_available_researchable(ResearchableEntity::player_spell(2, false));
         keeper.available_creatures_mut().push(7);
-        keeper
-            .available_doors_mut()
-            .push(ResearchableEntity::new(3, ResearchableType::Door));
-        keeper
-            .available_traps_mut()
-            .push(ResearchableEntity::new(4, ResearchableType::Trap));
+        keeper.add_available_researchable(ResearchableEntity::new(3, ResearchableType::Door));
+        keeper.add_available_researchable(ResearchableEntity::new(4, ResearchableType::Trap));
 
         assert_eq!(keeper.available_rooms().len(), 1);
         assert_eq!(keeper.available_spells().len(), 1);
@@ -507,9 +565,11 @@ mod tests {
         assert_eq!(keeper.available_doors().len(), 1);
         assert_eq!(keeper.available_traps().len(), 1);
 
-        let research = ResearchableEntity::new(1, ResearchableType::Room);
-        keeper.set_current_research(Some(research.clone()));
-        assert_eq!(keeper.current_research(), Some(&research));
+        keeper.set_current_research(Some((ResearchableType::Room, 1)));
+        assert!(std::ptr::eq(
+            keeper.current_research().unwrap(),
+            &keeper.available_rooms()[0]
+        ));
     }
 
     #[test]
