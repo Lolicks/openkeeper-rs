@@ -14,6 +14,8 @@ import java.util.Random;
 import org.junit.jupiter.api.Test;
 import toniarts.openkeeper.common.RoomInstance;
 import toniarts.openkeeper.game.component.CreatureComponent;
+import toniarts.openkeeper.game.component.CreatureHunger;
+import toniarts.openkeeper.game.component.Food;
 import toniarts.openkeeper.game.component.Gold;
 import toniarts.openkeeper.game.component.Position;
 import toniarts.openkeeper.game.component.Navigation;
@@ -38,6 +40,7 @@ import toniarts.openkeeper.game.map.WallSection;
 import toniarts.openkeeper.game.map.WallSection.WallDirection;
 import toniarts.openkeeper.game.navigation.NavigationService;
 import toniarts.openkeeper.game.task.TaskManager;
+import toniarts.openkeeper.game.task.TaskType;
 import toniarts.openkeeper.utils.Point;
 import toniarts.openkeeper.utils.Utils;
 import toniarts.openkeeper.utils.WorldUtils;
@@ -90,7 +93,8 @@ class ResearchWorkParityTest {
         creature.getAttributes().setDistanceCanSee(fields.length > 7 ? Float.parseFloat(fields[7]) : 0);
         // Optional 9th field: loose gold piles x,z:amount, the researchers then carry up to 100 gold
         var piles = new ArrayList<Thing.Object>();
-        if (fields.length > 8) {
+        boolean hasPiles = fields.length > 8 && !fields[8].isEmpty();
+        if (hasPiles) {
             creature.getAttributes().setMaxGoldHeld(100);
             for (String spec : fields[8].split(";")) {
                 String[] pile = spec.split("[,:]");
@@ -103,6 +107,32 @@ class ResearchWorkParityTest {
                 piles.add(object);
             }
         }
+        // Optional 10th field: hunger fill,hunger rate,eating frames at 25 fps, then the keeper's chickens x,z
+        boolean hunger = fields.length > 9;
+        if (hunger) {
+            String[] specs = fields[9].split(";");
+            String[] need = specs[0].split(",");
+            creature.getAttributes().setHungerFill(Short.parseShort(need[0]));
+            creature.getAttributes().setHungerRate(Float.parseFloat(need[1]));
+            int frames = Integer.parseInt(need[2]);
+            if (frames > 0) {
+                var art = new ArtResource();
+                art.setData(ArtResource.KEY_FRAMES, frames);
+                art.setData(ArtResource.KEY_FPS, 25);
+                creature.setAnimation(Creature.AnimationType.EATING, art);
+            }
+            for (int i = 1; i < specs.length; i++) {
+                String[] at = specs[i].split(",");
+                var object = new Thing.Object();
+                object.setObjectId((short) 9);
+                object.setPosX(Integer.parseInt(at[0]));
+                object.setPosY(Integer.parseInt(at[1]));
+                object.setPlayerId(OWNER);
+                piles.add(object);
+            }
+        }
+        var chicken = LibraryResearchParityTest.definition(9, GameObject.ObjectFlag.OBJECT_TYPE_FOOD);
+        chicken.setHp(10);
         var gold = LibraryResearchParityTest.definition(1, GameObject.ObjectFlag.OBJECT_TYPE_GOLD);
         var bystander = bystander();
         var placements = new ArrayList<Thing.KeeperCreature>();
@@ -135,6 +165,7 @@ class ResearchWorkParityTest {
             case "getObject" -> switch ((int) a[0]) {
                 case 1 -> gold;
                 case 4 -> book;
+                case 9 -> chicken;
                 case 58 -> wallBook;
                 case 64 -> shelf;
                 default -> LibraryResearchParityTest.definition((int) a[0]); // decorative pillar
@@ -220,11 +251,14 @@ class ResearchWorkParityTest {
                 } else {
                     var state = data.getComponent(c.getEntityId(), TaskComponent.class);
                     var nav = data.getComponent(c.getEntityId(), Navigation.class);
-                    String job = point(task.getTaskLocation());
+                    // A chicken eaten by another creature leaves its GoToEat without a place until the next update
+                    var at = task.getTaskLocation();
+                    String job = (hunger && task.getTaskType() == TaskType.GO_TO_EAT ? "eat:" : "") + (at == null ? "-" : point(at));
                     if (state.taskStarted || nav != null) {
                         var exact = task.getWorkPosition(c);
-                        job += String.format(Locale.ROOT, "@%.4f,%.4f>%s:%s", exact.x, exact.y,
-                                point(task.getFaceLocation()), state.taskStarted ? "work" : "walk");
+                        var face = task.getFaceLocation();
+                        job += (exact == null ? "@-" : String.format(Locale.ROOT, "@%.4f,%.4f", exact.x, exact.y))
+                                + ">" + (face == null ? "-" : point(face)) + ":" + (state.taskStarted ? "work" : "walk");
                     }
                     assignments.add(job);
                 }
@@ -236,13 +270,23 @@ class ResearchWorkParityTest {
                 state += " owners=" + String.join(",", researchers.stream()
                         .map(c -> String.valueOf(data.getComponent(c.getEntityId(), Owner.class).ownerId)).toList());
             }
-            if (fields.length > 8) {
+            if (hasPiles) {
                 state += " gold=" + String.join(",", researchers.stream().map(c -> String.valueOf(c.getGold())).toList());
                 var loose = data.findEntities(null, Gold.class, Position.class).stream()
                         .filter(id -> data.getComponent(id, CreatureComponent.class) == null)
                         .map(id -> point(WorldUtils.vectorToPoint(data.getComponent(id, Position.class).position))
                                 + ":" + data.getComponent(id, Gold.class).gold).sorted().toList();
                 state += " piles=" + (loose.isEmpty() ? "-" : String.join("/", loose));
+            }
+            if (hunger) {
+                state += " ai=" + String.join(",", researchers.stream().map(c -> String.valueOf(c.getStateMachine().getCurrentState())).toList());
+                state += " hunger=" + String.join(",", researchers.stream().map(c -> {
+                    var h = data.getComponent(c.getEntityId(), CreatureHunger.class);
+                    return h == null ? "-" : String.valueOf(h.amountNeeded);
+                }).toList());
+                var food = data.findEntities(null, Food.class, Position.class).stream()
+                        .map(id -> point(WorldUtils.vectorToPoint(data.getComponent(id, Position.class).position))).sorted().toList();
+                state += " food=" + (food.isEmpty() ? "-" : String.join("/", food));
             }
             if (!state.equals(previous)) {
                 var target = player.getKeeper().getCurrentResearch();

@@ -3,10 +3,10 @@
 
 use std::collections::BTreeMap;
 
-use ok_assets::kwd::art::ArtResourceData;
 use ok_assets::kwd::creatures::{animation_type, job_type, Creature};
 use ok_assets::kwd::KwdFile;
 
+use super::hunger::animation_seconds;
 use super::{get_tile_random, CreatureCondition, World, WorldCreatureId};
 use crate::keeper::{GOOD_PLAYER_ID, KEEPER1_ID};
 use crate::movement::{position_tile, PlanePoint};
@@ -19,9 +19,10 @@ const WANDER_RADIUS: u16 = 10;
 
 /// Перенесённые состояния `CreatureState` существа, которое не рабочий.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AiState {
+pub enum AiState {
     Idle,
     Work,
+    Eating,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -46,15 +47,7 @@ fn distance(a: Point, b: Point) -> u32 {
 }
 
 fn research_round_seconds(creature: &Creature) -> f64 {
-    match creature
-        .animation(animation_type::RESEARCHING)
-        .map(|a| &a.data)
-    {
-        Some(ArtResourceData::AnimatingMesh { frames, fps, .. }) => {
-            f64::from(*frames) / f64::from(*fps)
-        }
-        _ => 0.0,
-    }
+    animation_seconds(creature, animation_type::RESEARCHING)
 }
 
 impl World {
@@ -82,7 +75,7 @@ impl World {
 
     /// Подмножество GameLoopManager: книги, затем задания существ с отдельным
     /// тактом руления. Книга, созданная в этом такте, учитывается в следующем.
-    /// Голод, усталость, оплата и конкурирующие профессии сюда пока не входят.
+    /// Усталость, оплата и конкурирующие профессии сюда пока не входят.
     pub fn tick_research_logic(
         &mut self,
         kwd: &KwdFile,
@@ -109,7 +102,8 @@ impl World {
     }
 
     /// `CreatureController.processTick` для существа, которое не рабочий:
-    /// `initState`, таймер неподвижности, таймер задачи и `stateMachine.update`.
+    /// `initState`, таймер неподвижности, таймер задачи, `stateMachine.update`
+    /// и запись `CreatureAi` с временем входа в новое состояние.
     fn tick_researcher(
         &mut self,
         kwd: &KwdFile,
@@ -153,12 +147,20 @@ impl World {
         }
         match self.creatures[id.0].ai_state {
             Some(AiState::Work) => self.work_update(kwd, id, def, time, rng),
+            Some(AiState::Eating) => self.eating_update(kwd, id, def, time, rng),
             _ => self.idle_update(kwd, id, def, time, rng),
+        }
+        // Состояние сверяется только в конце такта: смены внутри такта
+        // не сдвигают время входа, если итог тот же.
+        let creature = &mut self.creatures[id.0];
+        if creature.recorded_state != creature.ai_state {
+            creature.recorded_state = creature.ai_state;
+            creature.state_started_at = time;
         }
     }
 
     /// `StateMachine.changeState`: `exit` прежнего состояния, затем `enter` нового.
-    fn change_state(
+    pub(super) fn change_state(
         &mut self,
         kwd: &KwdFile,
         id: WorldCreatureId,
@@ -169,23 +171,32 @@ impl World {
     ) {
         let creature = &mut self.creatures[id.0];
         if creature.ai_state == Some(AiState::Work) {
-            creature.research_work = None; // WORK.exit: unassingCurrentTask
+            // WORK.exit: unassingCurrentTask
+            creature.research_work = None;
+            creature.eat_work = None;
         }
         creature.ai_state = Some(state);
         match state {
             AiState::Idle => self.idle_enter(kwd, id, def, time, rng),
-            AiState::Work => {
-                if let Some(task) = self.creatures[id.0].research_work {
-                    self.navigate_researcher(kwd, id, task, time);
-                }
-            }
+            AiState::Work => self.navigate_to_assigned_task(kwd, id, time),
+            AiState::Eating => {}
+        }
+    }
+
+    /// `navigateToAssignedTask` для перенесённых задач не-рабочего.
+    fn navigate_to_assigned_task(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
+        let creature = &self.creatures[id.0];
+        if let Some(task) = creature.research_work {
+            self.navigate_researcher(kwd, id, task, time);
+        } else if let Some(work) = creature.eat_work {
+            self.navigate_to_food(kwd, id, work, time);
         }
     }
 
     /// `shouldFleeOrAttack`: из него пока перенесён только `checkSurroundings`.
     /// Обращение нейтральной сущности сбрасывает автомат самого существа в
     /// `IDLE`, но результат остаётся false и вызывающее состояние продолжает работу.
-    fn should_flee_or_attack(
+    pub(super) fn should_flee_or_attack(
         &mut self,
         kwd: &KwdFile,
         id: WorldCreatureId,
@@ -206,14 +217,20 @@ impl World {
         }
         // unassingCurrentTask снимает задачу, но оставляет начатый путь
         self.creatures[id.0].research_work = None;
+        self.creatures[id.0].eat_work = None;
         if !self.find_stuff_to_do(kwd, id, def, time, rng) {
             self.wander(kwd, id, time, rng);
         }
     }
 
-    /// `IDLE.update`: голод и оплата сюда пока не входят.
+    /// `IDLE.update`: оплата, ловушки и двери врага сюда пока не входят.
     fn idle_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
         if self.should_flee_or_attack(kwd, id, def, time, rng) {
+            return;
+        }
+        // Голод проверяется каждый такт, а не только при пересмотре
+        if self.is_hungry(kwd, id, time) && self.go_to_eat(kwd, id, time) {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
             return;
         }
         if self.creatures[id.0].motionless >= IDLE_RECHECK_INTERVAL {
@@ -225,8 +242,14 @@ impl World {
     }
 
     /// `findStuffToDo` → `findWork`: из профессий перенесено только исследование.
-    /// Возвращает `foundWork`.
+    /// Возвращает `foundWork`. Отряд, цель героя, логово и сон в оригинале
+    /// проверяются раньше голода, оплата и Казино — позже; всё это пока не
+    /// перенесено, поэтому из нужд остался только голод.
     fn find_stuff_to_do(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) -> bool {
+        if self.is_hungry(kwd, id, time) && self.go_to_eat(kwd, id, time) {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return true;
+        }
         let creature = &self.creatures[id.0];
         if i16::from(creature.owner_id) < KEEPER1_ID
             || !def.happy_jobs.iter().any(|job| job.job_type == job_type::RESEARCH)
@@ -257,9 +280,20 @@ impl World {
         }
     }
 
-    /// `WORK.update`: голод, сон и оплата пока не прерывают работу.
+    /// `WORK.update`: из прерываний перенесён только голод; сон и оплата
+    /// пока не прерывают работу.
     fn work_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
         if self.should_flee_or_attack(kwd, id, def, time, rng) {
+            return;
+        }
+        if let Some(work) = self.creatures[id.0].eat_work {
+            self.eat_work_update(kwd, id, def, work, time, rng);
+            return;
+        }
+        // Исследование прерывается голодом, в том числе по пути к месту.
+        // Задача еды заменила его, состояние остаётся WORK.
+        if self.creatures[id.0].research_work.is_some() && self.is_hungry(kwd, id, time) && self.go_to_eat(kwd, id, time) {
+            self.navigate_to_assigned_task(kwd, id, time);
             return;
         }
         let creature = &self.creatures[id.0];
@@ -300,6 +334,7 @@ impl World {
     fn end_research_work(&mut self, id: WorldCreatureId) {
         let creature = &mut self.creatures[id.0];
         creature.research_work = None;
+        creature.eat_work = None;
         creature.ai_state = None;
         creature.stop_navigation();
     }

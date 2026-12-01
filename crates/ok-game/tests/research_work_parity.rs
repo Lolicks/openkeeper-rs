@@ -13,12 +13,46 @@ use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
 use ok_game::level_simulation::LevelSimulation;
 use ok_game::navigation::{JavaRandom, Point};
 use ok_game::researchable::ResearchableType;
+use ok_game::world::AiState;
 use ok_game::World;
 
 const TICK: f32 = 1.0 / 30.0;
 const PLAYERS: [u8; 4] = [1, 2, 3, 4];
 
-fn fixture(wall: bool, cost: i32, frames: u32, placements: &str, sight: f32, piles: Option<&str>) -> KwdFile {
+fn mesh(name: &str, frames: u32) -> Option<ArtResource> {
+    Some(ArtResource {
+        name: name.into(),
+        flags: 0,
+        type_raw: 0,
+        r#type: Some(ArtResourceType::AnimatingMesh),
+        sometimes_one: 0,
+        start_af: None,
+        end_af: None,
+        unknown_n: None,
+        data: ArtResourceData::AnimatingMesh {
+            frames,
+            fps: 25,
+            start_dist: 0,
+            end_dist: 0,
+        },
+    })
+}
+
+fn fixture(
+    wall: bool,
+    cost: i32,
+    frames: u32,
+    placements: &str,
+    sight: f32,
+    piles: Option<&str>,
+    hunger: Option<&str>,
+) -> KwdFile {
+    // Голод: «сколько кур,раз в сколько секунд,кадров еды»; затем куры хранителя x,z
+    let mut hunger_specs = hunger.map(|spec| spec.split(';'));
+    let need: Option<Vec<&str>> = hunger_specs
+        .as_mut()
+        .map(|specs| specs.next().unwrap().split(',').collect());
+    let chickens: Vec<&str> = hunger_specs.into_iter().flatten().collect();
     let library = Room {
         room_id: 6,
         terrain_id: 15,
@@ -40,6 +74,8 @@ fn fixture(wall: bool, cost: i32, frames: u32, placements: &str, sight: f32, pil
             distance_can_see: sight,
             // Кучи золота в сценарии: исследователи носят до 100
             max_gold_held: if piles.is_some() { 100 } else { 0 },
+            hunger_fill: need.as_ref().map_or(0, |need| need[0].parse().unwrap()),
+            hunger_rate: need.as_ref().map_or(0.0, |need| need[1].parse().unwrap()),
             ..CreatureAttributes::default()
         },
         ..Creature::default()
@@ -50,25 +86,15 @@ fn fixture(wall: bool, cost: i32, frames: u32, placements: &str, sight: f32, pil
         ..JobPreference::default()
     };
     if frames > 0 {
-        creature.animations.insert(
-            animation_type::RESEARCHING,
-            Some(ArtResource {
-                name: "research-fixture".into(),
-                flags: 0,
-                type_raw: 0,
-                r#type: Some(ArtResourceType::AnimatingMesh),
-                sometimes_one: 0,
-                start_af: None,
-                end_af: None,
-                unknown_n: None,
-                data: ArtResourceData::AnimatingMesh {
-                    frames,
-                    fps: 25,
-                    start_dist: 0,
-                    end_dist: 0,
-                },
-            }),
-        );
+        creature
+            .animations
+            .insert(animation_type::RESEARCHING, mesh("research-fixture", frames));
+    }
+    let eating_frames: u32 = need.as_ref().map_or(0, |need| need[2].parse().unwrap());
+    if eating_frames > 0 {
+        creature
+            .animations
+            .insert(animation_type::EATING, mesh("eating-fixture", eating_frames));
     }
     let mut kwd = KwdFile {
         level: Some(LevelInfo {
@@ -124,6 +150,8 @@ fn fixture(wall: bool, cost: i32, frames: u32, placements: &str, sight: f32, pil
                 (1, 0.0, object_flag::OBJECT_TYPE_GOLD),
                 (4, 0.0, object_flag::OBJECT_TYPE_SPELL_BOOK),
                 (58, 0.0, 0),
+                (9, 0.0, object_flag::OBJECT_TYPE_FOOD),
+                (58, 0.0, 0),
                 (64, 0.5, 0),
             ]
             .map(|(object_id, width, flags)| {
@@ -133,6 +161,8 @@ fn fixture(wall: bool, cost: i32, frames: u32, placements: &str, sight: f32, pil
                         object_id,
                         width,
                         flags,
+                        // Курица смертна: без Health её не съесть
+                        hp: if object_id == 9 { 10 } else { 0 },
                         ..GameObject::default()
                     },
                 )
@@ -186,6 +216,16 @@ fn fixture(wall: bool, cost: i32, frames: u32, placements: &str, sight: f32, pil
                         ..ObjectThing::default()
                     })
                 }))
+                .chain(chickens.iter().map(|spec| {
+                    let (x, z) = spec.split_once(',').unwrap();
+                    Thing::Object(ObjectThing {
+                        object_id: 9,
+                        pos_x: x.parse().unwrap(),
+                        pos_y: z.parse().unwrap(),
+                        player_id: 3,
+                        ..ObjectThing::default()
+                    })
+                }))
                 .collect(),
         ),
         ..KwdFile::default()
@@ -223,8 +263,10 @@ fn replay(fields: &[&str]) -> String {
         fields[4].parse().unwrap(),
         fields[5],
         fields.get(7).map_or(0.0, |sight| sight.parse().unwrap()),
-        fields.get(8).copied(),
+        fields.get(8).copied().filter(|piles| !piles.is_empty()),
+        fields.get(9).copied(),
     );
+    let hunger = fields.len() > 9;
     let mut world = World::new(&kwd, &PLAYERS).unwrap();
     let mut simulation = LevelSimulation::new(&world, fields[1].parse().unwrap());
     let mut events = vec![format!(
@@ -237,6 +279,19 @@ fn replay(fields: &[&str]) -> String {
         let jobs = world
             .creatures()
             .map(|(_, c)| {
+                if let Some(eat) = c.eat_work() {
+                    let tile = format!("eat:{}", point(eat.tile));
+                    if !eat.started && c.navigation().is_none() {
+                        return tile;
+                    }
+                    // Съеденная другим курица ещё числится на тайле, но точного места у неё уже нет
+                    let exact = world.object(eat.food).map_or_else(
+                        || "@-".into(),
+                        |food| format!("@{:.4},{:.4}", food.position[0], food.position[2]),
+                    );
+                    let phase = if eat.started { "work" } else { "walk" };
+                    return format!("{tile}{exact}>{}:{phase}", point(eat.tile));
+                }
                 let Some(job) = c.research_work() else {
                     // Блуждание без задачи: цель пути
                     return c.navigation().map_or_else(|| "-".into(), |nav| format!("~{}", point(nav.target)));
@@ -274,7 +329,7 @@ fn replay(fields: &[&str]) -> String {
             let owners: Vec<_> = world.creatures().map(|(_, c)| c.owner_id.to_string()).collect();
             state += &format!(" owners={}", owners.join(","));
         }
-        if fields.len() > 8 {
+        if fields.len() > 8 && !fields[8].is_empty() {
             let gold: Vec<_> = world.creatures().map(|(_, c)| c.gold.to_string()).collect();
             let mut piles: Vec<_> = world
                 .objects()
@@ -286,6 +341,29 @@ fn replay(fields: &[&str]) -> String {
             piles.sort();
             let piles = if piles.is_empty() { "-".into() } else { piles.join("/") };
             state += &format!(" gold={} piles={piles}", gold.join(","));
+        }
+        if hunger {
+            let states: Vec<_> = world
+                .creatures()
+                .map(|(_, c)| match c.ai_state() {
+                    Some(AiState::Idle) => "IDLE",
+                    Some(AiState::Work) => "WORK",
+                    Some(AiState::Eating) => "EATING",
+                    None => "-",
+                })
+                .collect();
+            let needs: Vec<_> = world
+                .creatures()
+                .map(|(_, c)| c.hunger().map_or_else(|| "-".into(), |h| h.amount_needed.to_string()))
+                .collect();
+            let mut food: Vec<_> = world
+                .objects()
+                .filter(|&(id, _)| world.is_food(&kwd, id))
+                .filter_map(|(_, o)| ok_game::movement::position_tile([o.position[0], o.position[2]]).map(point))
+                .collect();
+            food.sort();
+            let food = if food.is_empty() { "-".into() } else { food.join("/") };
+            state += &format!(" ai={} hunger={} food={food}", states.join(","), needs.join(","));
         }
         if state != previous {
             let points = keeper
@@ -320,7 +398,7 @@ fn creatures_find_reserve_walk_and_research_like_java() {
 
 #[test]
 fn ownership_change_invalidates_research_before_another_tick_of_work() {
-    let kwd = fixture(false, 500, 0, "2,2", 0.0, None);
+    let kwd = fixture(false, 500, 0, "2,2", 0.0, None, None);
     let mut world = World::new(&kwd, &PLAYERS).unwrap();
     let mut rng = JavaRandom::new(18);
     for tick in 1..=60 {

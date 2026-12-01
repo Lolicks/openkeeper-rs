@@ -24,6 +24,8 @@ mod dig_work;
 pub use dig_work::DigWork;
 mod doors;
 pub use doors::{WorldDoor, WorldDoorId};
+mod hunger;
+pub use hunger::{CreatureHunger, EatWork};
 mod loose_gold;
 
 pub mod library;
@@ -34,7 +36,7 @@ mod surroundings;
 use library::{LibraryItem, LibraryStorage, LIBRARY_ROOM_ID, OBJECT_BOOKCASE_ID};
 pub use research::ResearchTick;
 use research::WorldResearch;
-pub use research_work::ResearchWork;
+pub use research_work::{AiState, ResearchWork};
 
 /// Порт `Player.NEUTRAL_PLAYER_ID`.
 pub const NEUTRAL_PLAYER_ID: u8 = 2;

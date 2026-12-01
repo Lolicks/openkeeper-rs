@@ -49,6 +49,14 @@ pub struct WorldCreature {
     pub(super) research_job_picked_at: Option<f64>,
     /// Состояние автомата; `None` до `initState`.
     pub(super) ai_state: Option<super::research_work::AiState>,
+    /// `CreatureAi`: состояние на конец прошлого такта и время входа в него.
+    pub(super) recorded_state: Option<super::research_work::AiState>,
+    pub(super) state_started_at: f64,
+    /// `CreatureHunger`; есть только у существ с `hungerFill` > 0.
+    pub(super) hunger: Option<super::CreatureHunger>,
+    /// `CreatureComponent.hungerFill`, с поправкой на уровень.
+    pub(super) hunger_fill: i32,
+    pub(super) eat_work: Option<super::EatWork>,
     /// `CreatureController.motionless`: сколько секунд существо стоит.
     pub(super) motionless: f32,
     pub(super) dig_work: Option<DigWork>,
@@ -72,6 +80,19 @@ impl WorldCreature {
 
     pub fn research_work(&self) -> Option<&ResearchWork> {
         self.research_work.as_ref()
+    }
+
+    pub fn eat_work(&self) -> Option<&super::EatWork> {
+        self.eat_work.as_ref()
+    }
+
+    pub fn hunger(&self) -> Option<&super::CreatureHunger> {
+        self.hunger.as_ref()
+    }
+
+    /// Текущее состояние автомата `CreatureState`, если он уже запущен.
+    pub fn ai_state(&self) -> Option<super::AiState> {
+        self.ai_state
     }
 
     pub fn dig_work(&self) -> Option<&DigWork> {
@@ -205,6 +226,7 @@ impl World {
                 CreatureCondition::Mobile
             };
             let max_gold = scale(i32::from(def.attributes.max_gold_held), 6); // MAX_GOLD_HELD
+            let hunger_fill = scale(i32::from(def.attributes.hunger_fill), 9); // HUNGER_FILL_CHICKENS
             let research_per_sec = i32::from(def.attributes.research_per_second);
             let research_per_tick = if research_per_sec > 0 {
                 scale(
@@ -248,6 +270,12 @@ impl World {
                 research_work: None,
                 research_job_picked_at: None,
                 ai_state: None,
+                recorded_state: None,
+                state_started_at: 0.0,
+                // CreaturesController: голод только при hungerFill > 0, отсчёт с момента появления
+                hunger: (def.attributes.hunger_fill > 0).then(|| super::CreatureHunger::new(0.0, 0)),
+                hunger_fill,
+                eat_work: None,
                 motionless: 0.0,
                 dig_work: None,
                 worker_motionless: None,
