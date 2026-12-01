@@ -169,13 +169,15 @@ class DigWorkParityTest {
                     }
                 }
                 boolean trace = fields[0].equals("finite_gold") || fields[0].equals("gems_overflow") || fields[0].equals("pickup_next_tick");
-                if (trace) imps.forEach(c -> debug(fields[0], tick, "pre", c, data, positions, swingEnd));
+                final int currentTick = tick;
+                final String scenario = fields[0];
+                if (trace) imps.forEach(c -> debug(scenario, currentTick, "pre", c, data, positions, swingEnd));
                 positions.processTick(1f / HZ);
                 navigation.processTick(1f / HZ);
                 imps.forEach(c -> c.processTick(1f / HZ));
                 tasks.processUnemployedWorkerQueue();
 
-                if (trace) imps.forEach(c -> debug(fields[0], tick, "post", c, data, positions, swingEnd));
+                if (trace) imps.forEach(c -> debug(scenario, currentTick, "post", c, data, positions, swingEnd));
 
                 var workers = imps.stream().map(c -> {
                     var task = c.getAssignedTask();
