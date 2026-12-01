@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, WindowEvent};
+use winit::dpi::PhysicalPosition;
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -23,6 +24,7 @@ use crate::player_camera::{camera_mode, CameraPreset, PlayerCamera};
 use crate::room_floor;
 use crate::room_wall;
 use crate::tex_cache::TextureCache;
+use crate::tile_picker::{self, TagDrag};
 use crate::torch;
 use crate::torch_flame;
 use crate::water;
@@ -31,7 +33,9 @@ use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::KwdFile;
 use ok_game::dungeon_heart::DungeonHeartConstruction;
+use ok_game::keeper::KEEPER1_ID;
 use ok_game::level_simulation::LevelSimulation;
+use ok_game::tile_selection::{TileIndex, TileRect};
 use ok_game::world::{has_room_walls, WallDirection, OBJECT_PRISON_DOORBAR_ID, OBJECT_PRISON_DOOR_ID};
 
 /// Скорости из `PlayerCameraState`.
@@ -39,6 +43,9 @@ const ZOOM_SPEED: f32 = 20.0;
 const MOVE_SPEED: f32 = 10.0;
 const ROTATION_SPEED: f32 = 4.0;
 const CAMERA_MODE_BLEND_TIME: f32 = 0.5;
+const LOCAL_PLAYER: u8 = KEEPER1_ID as u8;
+/// `MapViewController.TAG_OVERLAY`.
+pub(crate) const TAG_BLUE: u32 = 0xff3f40ff;
 
 /// Приложение мира.
 struct App {
@@ -56,6 +63,8 @@ struct App {
     /// Порт `PlayerCamera` с пресетом GAME из уровня.
     camera: PlayerCamera,
     pressed: HashSet<PhysicalKey>,
+    cursor: Option<PhysicalPosition<f64>>,
+    tag_drag: TagDrag,
     start: Instant,
     shot: Option<(String, f32)>,
     shot_taken: bool,
@@ -123,6 +132,7 @@ pub struct SceneBatch {
     pub alpha_blend: bool,
     /// Порт `RenderState.BlendMode.AlphaAdditive` (иначе Alpha).
     pub alpha_additive: bool,
+    pub(crate) tagged: bool,
 }
 
 /// Группа вершин до упаковки в батчи.
@@ -130,7 +140,15 @@ struct SceneGroup {
     texture: Option<String>,
     alpha_blend: bool,
     alpha_additive: bool,
+    tagged: bool,
     vertices: Vec<Vertex>,
+}
+
+type BatchKey = (String, bool, bool, bool);
+
+fn tag_color(color: u32) -> u32 {
+    let add = |shift: u32| (((color >> shift) & 255) + ((TAG_BLUE >> shift) & 255)).min(255) << shift;
+    (color & 0xff000000) | add(16) | add(8) | add(0)
 }
 
 /// Цвета игроков (приближение; точная палитра DK2 — отдельным этапом).
@@ -170,7 +188,7 @@ fn game_camera_preset(kwd: &KwdFile) -> Option<CameraPreset> {
 fn starting_camera_tile(kwd: &KwdFile, world: &ok_game::World) -> [f32; 2] {
     let players = kwd.players.as_ref();
     let player = players
-        .and_then(|p| p.get(&3))
+        .and_then(|p| p.get(&LOCAL_PLAYER))
         .or_else(|| players.and_then(|p| p.values().find(|p| !p.ai)))
         .or_else(|| players.and_then(|p| p.values().next()));
     match player {
@@ -188,12 +206,13 @@ fn starting_camera_tile(kwd: &KwdFile, world: &ok_game::World) -> [f32; 2] {
 /// (или `moveSpatial` + `translateToTile(root, start)`).
 fn append_mesh(
     groups: &mut Vec<SceneGroup>,
-    index_by_key: &mut HashMap<(String, bool, bool), usize>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
     mesh: &MeshData,
     rotation: f32,
     translation: [f32; 3],
     fallback_color: u32,
     textures: Option<&TextureCache>,
+    tagged: bool,
 ) {
     let (sin_a, cos_a) = rotation.sin_cos();
     for group in &mesh.groups {
@@ -206,19 +225,24 @@ fn append_mesh(
         // оттенок владельца добавляется на этапе света.
         let color = if tex_name.is_some() {
             argb(255, 255, 255, 255)
+        } else if tagged {
+            tag_color(fallback_color)
         } else {
             fallback_color
         };
+        let tagged = tagged && tex_name.is_some();
         let key = (
             tex_name.clone().unwrap_or_default(),
             group.alpha_blend,
             group.alpha_additive,
+            tagged,
         );
         let group_idx = *index_by_key.entry(key).or_insert_with(|| {
             groups.push(SceneGroup {
                 texture: tex_name,
                 alpha_blend: group.alpha_blend,
                 alpha_additive: group.alpha_additive,
+                tagged,
                 vertices: Vec::new(),
             });
             groups.len() - 1
@@ -307,7 +331,7 @@ fn build_scene(
     }
 
     let mut groups: Vec<SceneGroup> = Vec::new();
-    let mut index_by_key: HashMap<(String, bool, bool), usize> = Default::default();
+    let mut index_by_key: HashMap<BatchKey, usize> = Default::default();
 
     // Тайл комнаты → индекс инстанса (порт `roomCoordinates` в MapViewController).
     let mut room_by_coord: HashMap<(u16, u16), usize> = HashMap::new();
@@ -337,6 +361,7 @@ fn build_scene(
 
         let is_solid = terrain.has_flag(terrain_flag::SOLID);
         let is_room = terrain.has_flag(terrain_flag::ROOM);
+        let tagged = tile.is_selected(LOCAL_PLAYER);
 
         // Порт `handleTile`: обычная комната возвращает управление после
         // RoomConstructor, terrain-меш и фолбэк для неё не рисуются.
@@ -388,6 +413,7 @@ fn build_scene(
                     ],
                     color,
                     textures,
+                    tagged,
                 );
             }
             continue;
@@ -412,6 +438,7 @@ fn build_scene(
                     ],
                     color,
                     textures,
+                    tagged,
                 );
             }
             continue;
@@ -515,6 +542,7 @@ fn build_scene(
                                         ],
                                         color,
                                         textures,
+                                        tagged,
                                     );
                                 }
                             }
@@ -540,6 +568,7 @@ fn build_scene(
                 [tx, 0.0, tz],
                 color,
                 textures,
+                tagged,
             );
         }
 
@@ -548,12 +577,14 @@ fn build_scene(
         // на y=2, поэтому квады ставим на те же высоты.
         if mesh_passes.is_empty() {
             let y = if is_solid { 2.0 } else { 1.0 };
-            let key = (String::default(), false, false);
+            let color = if tagged { tag_color(color) } else { color };
+            let key = (String::default(), false, false, false);
             let group_idx = *index_by_key.entry(key).or_insert_with(|| {
                 groups.push(SceneGroup {
                     texture: None,
                     alpha_blend: false,
                     alpha_additive: false,
+                    tagged: false,
                     vertices: Vec::new(),
                 });
                 groups.len() - 1
@@ -602,6 +633,7 @@ fn build_scene(
                         piece.translation,
                         fallback,
                         textures,
+                        false,
                     );
                 }
             }
@@ -667,12 +699,13 @@ fn build_scene(
             if surface.is_empty() {
                 continue;
             }
-            let key = (tex_name.clone().unwrap_or_default(), is_water, false);
+            let key = (tex_name.clone().unwrap_or_default(), is_water, false, false);
             let group_idx = *index_by_key.entry(key).or_insert_with(|| {
                 groups.push(SceneGroup {
                     texture: tex_name,
                     alpha_blend: is_water,
                     alpha_additive: false,
+                    tagged: false,
                     vertices: Vec::new(),
                 });
                 groups.len() - 1
@@ -780,6 +813,7 @@ fn build_scene(
                     object.position,
                     argb(owner[0], owner[1], owner[2], 255),
                     textures,
+                    false,
                 );
             }
         }
@@ -798,6 +832,7 @@ fn build_scene(
                         creature.position(),
                         argb(255, 255, 255, 255),
                         textures,
+                        false,
                     );
                 }
             }
@@ -812,12 +847,13 @@ fn build_scene(
         .map(|t| t.has_frames("ktorch", torch_flame::FRAMES))
         .unwrap_or(false);
     let flame_group = if build_dynamic && flame_atlas {
-        let key = (torch_flame::ATLAS_NAME.to_string(), true, true);
+        let key = (torch_flame::ATLAS_NAME.to_string(), true, true, false);
         Some(*index_by_key.entry(key).or_insert_with(|| {
             groups.push(SceneGroup {
                 texture: Some(torch_flame::ATLAS_NAME.to_string()),
                 alpha_blend: true,
                 alpha_additive: true,
+                tagged: false,
                 vertices: Vec::new(),
             });
             groups.len() - 1
@@ -844,6 +880,7 @@ fn build_scene(
                     torch.position,
                     argb(255, 255, 255, 255),
                     textures,
+                    false,
                 );
             }
             if build_dynamic {
@@ -879,6 +916,7 @@ fn build_scene(
             count,
             alpha_blend: group.alpha_blend,
             alpha_additive: group.alpha_additive,
+            tagged: group.tagged,
         });
     }
     Scene {
@@ -1116,7 +1154,27 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { .. } => {
-                // Мышь — следующим этапом (нужен MouseAxisTrigger-эквивалент).
+                // Для зума колесом нужен MouseAxisTrigger-эквивалент.
+            }
+            WindowEvent::CursorMoved { position, .. } => self.cursor = Some(position),
+            WindowEvent::CursorLeft { .. } => self.cursor = None,
+            WindowEvent::Focused(false) => {
+                self.tag_drag.cancel();
+                self.pressed.clear();
+            }
+            WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
+                self.tag_mouse_button(state);
+            }
+            WindowEvent::MouseInput {
+                button: MouseButton::Right,
+                state: ElementState::Released,
+                ..
+            } => {
+                if let Some(point) = self.pointed_tile() {
+                    if self.world.as_ref().is_some_and(|world| map_point(world, point).is_some()) {
+                        self.tag_drag.cancel();
+                    }
+                }
             }
             WindowEvent::Resized(_size) => {
                 // DeviceReset — этап 2
@@ -1136,6 +1194,60 @@ impl ApplicationHandler for App {
 }
 
 impl App {
+    fn pointed_tile(&self) -> Option<TileIndex> {
+        let cursor = self.cursor?;
+        let size = self.window.as_ref()?.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return None;
+        }
+        let world = self.world.as_ref()?;
+        let ndc = [
+            (2.0 * cursor.x / f64::from(size.width) - 1.0) as f32,
+            (1.0 - 2.0 * cursor.y / f64::from(size.height)) as f32,
+        ];
+        let ray = self.renderer.as_ref()?.cursor_ray(&self.camera, ndc);
+        let hit = tile_picker::pick(self.camera.eye, ray, |point| {
+            map_point(world, point)
+                .and_then(|(x, y)| world.tile(x, y))
+                .and_then(|tile| world.terrain(&self.kwd, tile))
+                .is_none_or(|terrain| terrain.has_flag(terrain_flag::SOLID))
+        })?;
+        Some(hit.tile)
+    }
+
+    fn tag_mouse_button(&mut self, state: ElementState) {
+        let Some(point) = self.pointed_tile() else {
+            if state == ElementState::Released && self.cursor.is_none() {
+                self.tag_drag.cancel();
+            }
+            return;
+        };
+        let Some(world) = self.world.as_ref() else { return };
+        if map_point(world, point).is_none() {
+            return;
+        }
+        match state {
+            ElementState::Pressed => self.tag_drag.press(point, world.is_taggable(&self.kwd, point)),
+            ElementState::Released => {
+                if let Some(order) = self.tag_drag.release(point, LOCAL_PLAYER, |start| {
+                    map_point(world, start)
+                        .and_then(|(x, y)| world.tile(x, y))
+                        .is_some_and(|tile| tile.is_selected(LOCAL_PLAYER))
+                }) {
+                    if let Some(simulation) = &mut self.simulation {
+                        simulation.queue_tile_selection(order);
+                    }
+                }
+            }
+        }
+    }
+
+    fn tag_outline(&self) -> Option<TileRect> {
+        let point = self.pointed_tile()?;
+        let taggable = self.world.as_ref()?.is_taggable(&self.kwd, point);
+        self.tag_drag.outline(point, taggable)
+    }
+
     /// Порт `PlayerCameraState.onAnalog` для удержания клавиш.
     fn update_camera_input(&mut self, dt: f32) {
         let key = |code: KeyCode| self.pressed.contains(&PhysicalKey::Code(code));
@@ -1226,6 +1338,7 @@ impl App {
         self.update_camera_input(dt);
 
         let mut logic_advanced = false;
+        let mut tiles_changed = false;
         if let (Some(world), Some(simulation)) = (&mut self.world, &mut self.simulation) {
             let views = &mut self.creature_views;
             simulation.advance_to(world, &self.kwd, elapsed, |_, world| {
@@ -1233,13 +1346,17 @@ impl App {
                 views.observe(world);
             });
             views.advance(world, &self.kwd, dt);
+            tiles_changed = !world.drain_dirty_tiles().is_empty();
+        }
+        if tiles_changed {
+            self.static_scene = None;
         }
 
         // Анимации и существа перестраиваются каждый кадр, а такт логики
         // может добавить или передвинуть книгу даже при отсутствии анимаций.
         let phase_changed =
             self.static_phase != self.heart_construction.visibility_phase();
-        if phase_changed || logic_advanced
+        if phase_changed || logic_advanced || tiles_changed
             || self
                 .scene
                 .as_ref()
@@ -1249,6 +1366,7 @@ impl App {
             self.rebuild_scene();
         }
 
+        let outline = self.tag_outline();
         if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
             if !r.scene_uploaded {
                 // Повторяем до успеха (старые драйверы отказывают до показа окна)
@@ -1256,9 +1374,9 @@ impl App {
                     log::warn!("upload retry: {e}");
                 }
             }
-            if let Err(e) =
-                r.render_frame(&self.camera, scene, self.textures.as_ref(), [0.05, 0.15, 0.05, 1.0])
-            {
+            if let Err(e) = r.render_frame(
+                &self.camera, scene, self.textures.as_ref(), [0.05, 0.15, 0.05, 1.0], outline,
+            ) {
                 log::error!("render_frame: {e}");
             }
 
@@ -1282,6 +1400,11 @@ impl App {
             }
         }
     }
+}
+
+fn map_point(world: &ok_game::World, (x, y): TileIndex) -> Option<(u16, u16)> {
+    let (x, y) = (u16::try_from(x).ok()?, u16::try_from(y).ok()?);
+    (x < world.width && y < world.height).then_some((x, y))
 }
 
 /// Сохранение RGBA в PNG.
@@ -1325,6 +1448,8 @@ pub fn run(
         static_phase: (false, false),
         camera: PlayerCamera::new(CameraPreset::default(), [1.0, 1.0]),
         pressed: HashSet::new(),
+        cursor: None,
+        tag_drag: TagDrag::default(),
         start: Instant::now(),
         shot_taken: false,
         last_frame: Instant::now(),

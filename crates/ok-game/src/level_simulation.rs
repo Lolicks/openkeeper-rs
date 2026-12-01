@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ok_assets::kwd::KwdFile;
 
-use crate::{navigation::JavaRandom, World};
+use crate::{navigation::JavaRandom, tile_selection::TileSelection, World};
 
 const STEERING_HZ: u16 = 60;
 
@@ -54,6 +54,7 @@ impl Clock {
 pub struct LevelSimulation {
     clock: Clock,
     room_rng: JavaRandom,
+    tile_orders: Vec<TileSelection>,
 }
 
 impl LevelSimulation {
@@ -65,13 +66,23 @@ impl LevelSimulation {
                 steering: 0,
             },
             room_rng: JavaRandom::new(room_seed),
+            tile_orders: Vec::new(),
         }
+    }
+
+    /// Как `GameServerState.onSelectTiles`: применить действие перед логикой,
+    /// не менять карту из обработчика мыши.
+    pub fn queue_tile_selection(&mut self, order: TileSelection) {
+        self.tile_orders.push(order);
     }
 
     fn step(&mut self, world: &mut World, kwd: &KwdFile) -> LevelPhase {
         let phase = self.clock.step();
         match phase {
             LevelPhase::Logic(tick) => {
+                for order in self.tile_orders.drain(..) {
+                    world.select_tiles(kwd, order);
+                }
                 let hz = f64::from(self.clock.logic_hz);
                 world.tick_research_logic(
                     kwd,

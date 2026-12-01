@@ -12,13 +12,98 @@ use windows::Win32::Foundation::{FALSE, TRUE, HWND};
 use windows_numerics::Matrix4x4;
 use windows::Win32::Graphics::Direct3D9::*;
 
-use crate::scene::{Scene, Vertex};
+use ok_game::tile_selection::TileRect;
+use ok_game::world::{FLOOR_HEIGHT, TOP_HEIGHT};
+
+use crate::player_camera::PlayerCamera;
+use crate::scene::{Scene, Vertex, TAG_BLUE};
 
 /// Вершинный формат: XYZ + DIFFUSE + TEX1 (24 байта, вершина из scene.rs).
 pub const FVF: u32 = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1;
 
 /// `D3DTS_WORLD` (в windows-rs константа не сгенерирована, значение D3D — 256).
 const D3DTS_WORLD: D3DTRANSFORMSTATETYPE = D3DTRANSFORMSTATETYPE(256);
+const NEAR: f32 = 0.1;
+const FAR: f32 = 100.0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OutlineVertex {
+    x: f32,
+    y: f32,
+    z: f32,
+    rhw: f32,
+    color: u32,
+}
+
+/// `SelectionHandler.createOutline`: 12 рёбер, 6 пикселей поперёк каждого.
+/// D3D9 не поддерживает широкие линии, поэтому разворачиваем их в треугольники
+/// в экранных координатах, сохраняя глубину относительно карты.
+fn outline_vertices(
+    rect: TileRect,
+    view: &Matrix,
+    projection: &Matrix,
+    width: u32,
+    height: u32,
+) -> Vec<OutlineVertex> {
+    let (x0, z0) = (rect.min.0 as f32 - 0.5, rect.min.1 as f32 - 0.5);
+    let (x1, z1) = (rect.max.0 as f32 + 0.5, rect.max.1 as f32 + 0.5);
+    let corners = [(x0, z0), (x1, z0), (x1, z1), (x0, z1)];
+    let corner = |i: usize, y: f32| {
+        let (x, z) = corners[i];
+        let y = y + 0.01;
+        std::array::from_fn::<_, 3, _>(|c| {
+            x * view.m[c] + y * view.m[4 + c] + z * view.m[8 + c] + view.m[12 + c]
+        })
+    };
+    let project = |[x, y, z]: [f32; 3]| {
+        let rhw = 1.0 / z;
+        OutlineVertex {
+            x: (1.0 + x * projection.m[0] * rhw) * width as f32 * 0.5,
+            y: (1.0 - y * projection.m[5] * rhw) * height as f32 * 0.5,
+            z: (projection.m[10] + projection.m[14] * rhw).clamp(0.0, 1.0),
+            rhw,
+            color: TAG_BLUE,
+        }
+    };
+    let mut vertices = Vec::with_capacity(72);
+    let mut line = |mut a: [f32; 3], mut b: [f32; 3]| {
+        for (plane, far) in [(NEAR, false), (FAR, true)] {
+            let outside = |p: [f32; 3]| if far { p[2] > plane } else { p[2] < plane };
+            let clip = |a: [f32; 3], b: [f32; 3]| {
+                let t = (plane - a[2]) / (b[2] - a[2]);
+                [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, plane]
+            };
+            match (outside(a), outside(b)) {
+                (true, true) => return,
+                (true, false) => a = clip(a, b),
+                (false, true) => b = clip(b, a),
+                _ => {}
+            }
+        }
+        let (a, b) = (project(a), project(b));
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let length = dx.hypot(dy);
+        if length < 0.001 || !length.is_finite() {
+            return;
+        }
+        let (nx, ny) = (-dy * 3.0 / length, dx * 3.0 / length);
+        let side = |v: OutlineVertex, sign: f32| OutlineVertex {
+            x: v.x + nx * sign,
+            y: v.y + ny * sign,
+            ..v
+        };
+        let (a0, a1, b0, b1) = (side(a, -1.0), side(a, 1.0), side(b, -1.0), side(b, 1.0));
+        vertices.extend([a0, a1, b0, b0, a1, b1]);
+    };
+    for i in 0..4 {
+        for y in [FLOOR_HEIGHT, TOP_HEIGHT] {
+            line(corner(i, y), corner((i + 1) % 4, y));
+        }
+        line(corner(i, FLOOR_HEIGHT), corner(i, TOP_HEIGHT));
+    }
+    vertices
+}
 
 /// Конверсия row-major матрицы в windows_numerics::Matrix4x4.
 fn to_matrix4x4(m: &Matrix) -> Matrix4x4 {
@@ -127,6 +212,15 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    /// Обратная проекция курсора через те же оси и аспект, что и у кадра.
+    pub(crate) fn cursor_ray(&self, camera: &PlayerCamera, ndc: [f32; 2]) -> [f32; 3] {
+        let view = Matrix::look_at(camera.eye, camera.look_at_3d(), camera.up);
+        let tan_half = (camera.fov() * 0.5).tan();
+        let x = ndc[0] * tan_half * self.width as f32 / self.height as f32;
+        let y = ndc[1] * tan_half;
+        std::array::from_fn(|i| view.m[i * 4] * x + view.m[i * 4 + 1] * y + view.m[i * 4 + 2])
+    }
+
     /// Создание устройства (порт этапа инициализации).
     pub fn new(hwnd: HWND, width: u32, height: u32) -> Result<Renderer, String> {
         unsafe {
@@ -259,6 +353,7 @@ impl Renderer {
         scene: &Scene,
         textures: Option<&crate::tex_cache::TextureCache>,
         clear: [f32; 4],
+        outline: Option<TileRect>,
     ) -> Result<(), String> {
         let device = self.device.as_ref().ok_or("no device")?;
         unsafe {
@@ -288,7 +383,7 @@ impl Renderer {
             let up = camera.up;
             let aspect = self.width as f32 / self.height as f32;
             let view = Matrix::look_at(eye, at, up);
-            let proj = Matrix::perspective(camera.fov(), aspect, 0.1, 100.0);
+            let proj = Matrix::perspective(camera.fov(), aspect, NEAR, FAR);
 
             let view_matrix = to_matrix4x4(&view);
             let proj_matrix = to_matrix4x4(&proj);
@@ -326,6 +421,7 @@ impl Renderer {
             device
                 .SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE as u32)
                 .ok();
+            device.SetRenderState(D3DRS_TEXTUREFACTOR, TAG_BLUE).ok();
             device
                 .SetRenderState(D3DRS_ALPHATESTENABLE, TRUE.0 as u32)
                 .ok();
@@ -428,6 +524,13 @@ impl Renderer {
                                 device.SetTexture(0, None).ok();
                             }
                         }
+                        // При текущем белом освещении Flat.frag для тега
+                        // сводится к насыщенному сложению diffuse + TintOverlay.
+                        let tagged = batch.tagged && tex.is_some();
+                        device.SetTextureStageState(0, D3DTSS_COLOROP,
+                            if tagged { D3DTOP_ADD.0 } else { D3DTOP_MODULATE.0 } as u32).ok();
+                        device.SetTextureStageState(0, D3DTSS_COLORARG2,
+                            if tagged { D3DTA_TFACTOR } else { D3DTA_DIFFUSE } as u32).ok();
                         device
                             .DrawPrimitive(
                                 D3DPT_TRIANGLELIST,
@@ -446,6 +549,21 @@ impl Renderer {
                 }
             }
 
+            if let Some(rect) = outline {
+                let vertices = outline_vertices(rect, &view, &proj, self.width, self.height);
+                if !vertices.is_empty() {
+                    device.SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1.0 as u32).ok();
+                    device.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE as u32).ok();
+                    device.SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32).ok();
+                    device.SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE as u32).ok();
+                    device.SetRenderState(D3DRS_ALPHATESTENABLE, FALSE.0 as u32).ok();
+                    device.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE)
+                        .map_err(|e| format!("SetFVF outline: {e}"))?;
+                    device.DrawPrimitiveUP(D3DPT_TRIANGLELIST, (vertices.len() / 3) as u32,
+                        vertices.as_ptr().cast(), std::mem::size_of::<OutlineVertex>() as u32)
+                        .map_err(|e| format!("DrawPrimitiveUP outline: {e}"))?;
+                }
+            }
             device.EndScene().map_err(|e| format!("EndScene: {e}"))?;
             device
                 .Present(
@@ -570,5 +688,4 @@ pub fn adapter_info() -> String {
         format!("{name}")
     }
 }
-
 

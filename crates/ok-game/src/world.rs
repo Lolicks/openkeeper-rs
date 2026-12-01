@@ -37,6 +37,8 @@ pub const NEUTRAL_PLAYER_ID: u8 = 2;
 
 /// Порт `WorldUtils.FLOOR_HEIGHT` (тайл = 1 юнит).
 pub const FLOOR_HEIGHT: f32 = 1.0;
+/// Порт `WorldUtils.TOP_HEIGHT`.
+pub const TOP_HEIGHT: f32 = 2.0;
 /// Порт `WorldUtils.UNDERFLOOR_HEIGHT`.
 pub const UNDERFLOOR_HEIGHT: f32 = 0.0;
 /// Порт `AbstractRoomController.WALL_OBJECT_DISTANCE = 0x700 / 4096f`.
@@ -145,6 +147,10 @@ pub struct TileState {
 }
 
 impl TileState {
+    pub fn is_selected(&self, player_id: u8) -> bool {
+        (self.selected_by & 1u16.checked_shl(u32::from(player_id)).unwrap_or(0)) != 0
+    }
+
     pub fn is_at_full_health(&self) -> bool {
         self.max_health <= 0 || self.health >= self.max_health
     }
@@ -908,7 +914,7 @@ impl World {
         self.tiles.get_mut(y as usize * w + x as usize)
     }
 
-    fn terrain<'a>(
+    pub fn terrain<'a>(
         &self,
         kwd: &'a KwdFile,
         tile: &TileState,
@@ -1143,6 +1149,10 @@ impl World {
         self.fall_unsupported_doors(kwd, (x, y));
     }
 
+    pub(crate) fn mark_tag_changed(&mut self, point: crate::navigation::Point) {
+        self.dirty_tiles.push(point);
+    }
+
     /// Слить накопленные изменения тайлов (для рендера).
     pub fn drain_dirty_tiles(&mut self) -> Vec<(u16, u16)> {
         std::mem::take(&mut self.dirty_tiles)
@@ -1163,6 +1173,13 @@ impl World {
         tile.mana_gain = terrain.mana_gain as i16;
         if !terrain.has_flag(terrain_flag::OWNABLE) {
             tile.owner_id = NEUTRAL_PLAYER_ID;
+        }
+        for keeper in crate::keeper::KEEPER1_ID as u8..=crate::keeper::KEEPER4_ID as u8 {
+            if !terrain.has_flag(terrain_flag::TAGGABLE)
+                || !tile_work::can_damage_tile(Some(terrain), tile.owner_id, keeper)
+            {
+                tile.selected_by &= !(1u16 << keeper);
+            }
         }
     }
 

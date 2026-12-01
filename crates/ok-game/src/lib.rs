@@ -19,6 +19,7 @@ pub mod player_research;
 pub mod player_stats;
 pub mod researchable;
 pub mod room;
+pub mod tile_selection;
 pub mod tile_work;
 pub mod world;
 

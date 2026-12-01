@@ -52,6 +52,8 @@ jobs:
           OPENKEEPER_NAVIGATION_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/navigation.trace
           OPENKEEPER_MOVEMENT_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/movement.trace
           OPENKEEPER_RESEARCH_WORK_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/research_work.trace
+          OPENKEEPER_TILE_PICKER_TRACE: ${{ github.workspace }}/crates/ok-render/tests/fixtures/tile_picker.trace
+          OPENKEEPER_TILE_SELECTION_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/tile_selection.trace
         run: |
           test_dir=java-reference/src/test/java/toniarts/openkeeper/tools/convert/map
           mkdir -p "$test_dir"
