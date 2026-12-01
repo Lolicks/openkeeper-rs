@@ -37,6 +37,8 @@ mod mood;
 pub use mood::{
     CreatureMood, REASON_GENERAL, REASON_NO_FOOD, REASON_NO_LAIR, REASON_NO_PAY, REASON_NO_WORK, REASON_OTHER,
 };
+mod mood_work;
+pub use mood_work::{MoodTask, MoodWork};
 mod pay;
 mod treasury;
 pub use treasury::Treasury;
@@ -529,6 +531,10 @@ pub struct World {
     /// Такт только исследователей (`tick_research_logic`): как у
     /// InstalledResearchProbe, задач логова и сна нет.
     research_only: bool,
+    /// Порт статического `FastMath.rand` для логики существ (`chooseOnWeight`,
+    /// броски работ настроения, `Sulk`). В Java он засеян временем; здесь —
+    /// нулём, засев задаёт `set_fast_math_seed`.
+    fast_math: crate::navigation::JavaRandom,
     pub(crate) reachability: RefCell<ReachabilityCache>,
     research: WorldResearch,
     ticks_per_sec: u16,
@@ -632,6 +638,7 @@ impl World {
             pay_days: pay::PayDays::default(),
             treasuries: treasury::Treasuries::default(),
             research_only: false,
+            fast_math: crate::navigation::JavaRandom::new(0),
             reachability: RefCell::default(),
             research: WorldResearch::new(kwd, player_ids),
             ticks_per_sec: kwd.level.as_ref().map(|l| l.ticks_per_sec).unwrap_or(30),

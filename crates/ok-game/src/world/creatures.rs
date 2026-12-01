@@ -83,6 +83,14 @@ pub struct WorldCreature {
     pub(super) dies_instantly: bool,
     /// `CreatureMood`: гнев по причинам; у трупа его нет.
     pub(super) mood: Option<super::CreatureMood>,
+    /// Задача работы настроения: `Sulk`, `Leave`, `Rebel` или `Explore`.
+    pub(super) mood_work: Option<super::MoodWork>,
+    /// `CreatureMoodJob`: когда список недовольства и ярости последний раз дал работу.
+    pub(super) mood_job: (f64, f64),
+    /// `CreatureFall(PORTAL_DROP)`: существо уходит через портал.
+    pub(super) falling: bool,
+    /// `Objective(KILL_PLAYER, игрок)` взбунтовавшегося существа.
+    pub(super) kill_player: Option<u8>,
 }
 
 impl WorldCreature {
@@ -116,6 +124,30 @@ impl WorldCreature {
 
     pub fn lair_work(&self) -> Option<&super::LairWork> {
         self.lair_work.as_ref()
+    }
+
+    /// Задача работы настроения (`Sulk`, `Leave`, `Rebel`, `Explore`).
+    pub fn mood_work(&self) -> Option<&super::MoodWork> {
+        self.mood_work.as_ref()
+    }
+
+    /// `CreatureFall(PORTAL_DROP)`: существо уходит через портал и стоит.
+    pub fn is_falling(&self) -> bool {
+        self.falling
+    }
+
+    /// Игрок, которого взбунтовавшееся существо идёт убить (`KILL_PLAYER`).
+    pub fn kill_player(&self) -> Option<u8> {
+        self.kill_player
+    }
+
+    /// `unassingCurrentTask`/`setAssignedTask`: снять задачу существа, какая бы ни была.
+    pub(super) fn clear_tasks(&mut self) {
+        self.research_work = None;
+        self.eat_work = None;
+        self.lair_work = None;
+        self.pay_work = None;
+        self.mood_work = None;
     }
 
     /// `CreatureComponent.pay`: жалованье за день выплаты.
@@ -342,6 +374,10 @@ impl World {
                 dies_instantly: dies_instantly || matches!(base.creature_id, 21 | 28 | 29),
                 // CreaturesController: настроение у каждого существа, гнева нет
                 mood: (condition != CreatureCondition::Dead).then(super::CreatureMood::default),
+                mood_work: None,
+                mood_job: (f64::NEG_INFINITY, f64::NEG_INFINITY),
+                falling: false,
+                kill_player: None,
             });
         }
     }

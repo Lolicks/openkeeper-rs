@@ -14,6 +14,7 @@ import java.util.Random;
 import org.junit.jupiter.api.Test;
 import toniarts.openkeeper.common.RoomInstance;
 import toniarts.openkeeper.game.component.CreatureComponent;
+import toniarts.openkeeper.game.component.CreatureFall;
 import toniarts.openkeeper.game.component.CreatureMood;
 import toniarts.openkeeper.game.component.CreatureSleep;
 import toniarts.openkeeper.game.component.Health;
@@ -34,6 +35,7 @@ import toniarts.openkeeper.game.controller.room.AbstractRoomController.ObjectTyp
 import toniarts.openkeeper.game.controller.room.IRoomController;
 import toniarts.openkeeper.game.controller.room.LairController;
 import toniarts.openkeeper.game.controller.room.LibraryController;
+import toniarts.openkeeper.game.controller.room.ThreeByThreeController;
 import toniarts.openkeeper.game.controller.creature.CreatureState;
 import toniarts.openkeeper.game.event.GameEventService;
 import toniarts.openkeeper.game.logic.CreatureMoodSystem;
@@ -46,6 +48,7 @@ import toniarts.openkeeper.game.map.IMapDataInformation;
 import toniarts.openkeeper.game.map.IMapTileController;
 import toniarts.openkeeper.game.navigation.NavigationService;
 import toniarts.openkeeper.game.task.TaskManager;
+import com.jme3.math.FastMath;
 import toniarts.openkeeper.utils.Point;
 import toniarts.openkeeper.utils.Utils;
 import toniarts.openkeeper.utils.WorldUtils;
@@ -62,6 +65,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * Optional 9th field, the mood: anger no lair,anger no food,anger no work,unhappy threshold %,anger in lair per second,
  * hatchery (- not in the level, k known but not available, h available),hunger fill,hunger rate[,horny]. With it
  * CreatureMoodSystem ticks after CreatureSleepSystem and the creatures show their six anger counters.
+ * Optional 10th field, the mood jobs: unhappy jobs/angry jobs/portal, the jobs as TYPE:chance,... (- none), padded
+ * with NONE to the 2 and 3 jobs of a real creature; the portal as its middle x,y,owner (- none). With it FastMath.rand
+ * is seeded too, the state shows the owners, and the creatures show a falling mark and the facing of a sulker. An
+ * optional 4th part "lib" adds the Library on 1..3,1..3 (the only room type of the keeper) for the liked RESEARCH.
  */
 class MoodParityTest {
     private static final short OWNER = 3;
@@ -88,9 +95,11 @@ class MoodParityTest {
         int w = Integer.parseInt(rect[2]), h = Integer.parseInt(rect[3]);
         String[] values = fields[3].split(",");
         int ticks = Integer.parseInt(fields[4]);
-        boolean research = false;
         String[] health = fields[7].split(",");
         String[] mood = fields.length > 8 ? fields[8].split(",") : null;
+        String[] jobs = fields.length > 9 ? fields[9].split("/", -1) : null;
+        // The Library on 1..3,1..3 for the liked job RESEARCH, as the 4th part "lib" of the mood jobs
+        boolean research = jobs != null && jobs.length > 3 && jobs[3].equals("lib");
 
         // The lair as in Rooms.kwd has no furniture, beds are made by the creatures
         var lair = new Room();
@@ -107,7 +116,7 @@ class MoodParityTest {
         var step = new Variable.ResearchOrder();
         step.setType(Variable.ResearchOrder.ResearchOrderType.SPELL);
         step.setTypeId(8);
-        step.setResearchPoints(research ? Integer.parseInt(fields[7]) : 1000);
+        step.setResearchPoints(1000);
         var levelData = new GameLevel();
         levelData.setTicksPerSec(TICKS_PER_SEC);
         var shelf = LibraryResearchParityTest.definition(64);
@@ -135,6 +144,19 @@ class MoodParityTest {
             }
         }
         Room hatcheryRoom = hatchery;
+        Room portal = null;
+        if (jobs != null) {
+            creature.setUnhappyJobs(jobs(jobs[0], 2));
+            creature.setAngryJobs(jobs(jobs[1], 3));
+            if (!jobs[2].equals("-")) {
+                portal = new Room();
+                portal.setRoomId((short) 12);
+                portal.setTileConstruction(Room.TileConstruction._3_BY_3);
+                portal.setFlags(EnumSet.of(Room.RoomFlag.PLACEABLE_ON_LAND));
+                portal.setObjects(List.of((short) 0, (short) 0, (short) 0, (short) 0, (short) 0, (short) 0, (short) 0, (short) 0));
+            }
+        }
+        Room portalRoom = portal;
         var bystander = bystander();
         var placements = new ArrayList<Thing.KeeperCreature>();
         var neutrals = new ArrayList<Thing.NeutralCreature>();
@@ -180,7 +202,7 @@ class MoodParityTest {
             case "getKeeperSpellById" -> spell;
             case "getResearchOrder" -> List.of(step);
             case "getVariables" -> variables;
-            case "getRoomById" -> (int) a[0] == 2 ? lair : (int) a[0] == 4 ? hatcheryRoom : null;
+            case "getRoomById" -> (int) a[0] == 2 ? lair : (int) a[0] == 4 ? hatcheryRoom : (int) a[0] == 12 ? portalRoom : null;
             default -> throw new AssertionError(m.getName());
         });
         var player = LibraryResearchParityTest.keeper(OWNER, kwd, spell, research ? library : lair);
@@ -223,12 +245,16 @@ class MoodParityTest {
             case "getShotsController" -> null;
             default -> throw new AssertionError(m.getName());
         });
+        var events = proxy(GameEventService.class, (p, m, a) -> switch (m.getName()) {
+            case "emit", "emitToPlayer" -> null;
+            default -> throw new AssertionError(m.getName());
+        });
         var game = proxy(IGameController.class, (p, m, a) -> switch (m.getName()) {
             case "getGameWorldController" -> world;
             case "getNavigationService" -> navigationRef[0];
             case "getTaskManager" -> tasksRef[0];
             case "getEntityLookupService" -> lookupRef[0];
-            case "getGameEventService" -> null;
+            case "getGameEventService" -> events;
             default -> throw new AssertionError(m.getName());
         });
         var objectLevel = proxy(ILevelInfo.class, (p, m, a) -> switch (m.getName()) {
@@ -259,6 +285,17 @@ class MoodParityTest {
         lairRoom.construct();
         rooms.add(lairRoom);
         player.getRoomControl().init(rooms);
+        if (portal != null) {
+            String[] middle = jobs[2].split(",");
+            int px = Integer.parseInt(middle[0]), py = Integer.parseInt(middle[1]);
+            var entrance = new RoomInstance(portal);
+            entrance.setOwnerId(Short.parseShort(middle[2]));
+            for (int x = px - 1; x <= px + 1; x++) {
+                for (int y = py - 1; y <= py + 1; y++) entrance.addCoordinate(new Point(x, y));
+            }
+            entrance.setWallSections(List.of());
+            rooms.add(new ThreeByThreeController(data.createEntity(), data, kwd, entrance, objects, timer));
+        }
 
         var map = mapRef[0] = map(rooms);
         var creatures = new CreaturesController(kwd, data, settings, timer, game, map, level);
@@ -278,11 +315,8 @@ class MoodParityTest {
         var trace = new ArrayList<String>();
         trace.add("max=" + lairRoom.getObjectControl(ObjectType.LAIR).getMaxCapacity());
         ((Random) Utils.getRandom()).setSeed(Long.parseLong(fields[1]));
+        if (jobs != null) FastMath.rand.setSeed(Long.parseLong(fields[1]));
         var sleep = new CreatureSleepSystem(data, kwd, timer);
-        var events = proxy(GameEventService.class, (p, m, a) -> switch (m.getName()) {
-            case "emit" -> null;
-            default -> throw new AssertionError(m.getName());
-        });
         var moodSystem = mood == null ? null : new CreatureMoodSystem(data, kwd, List.of(player), timer, settings);
         var healthSystem = new HealthSystem(data, lookup, settings, creatures, level, List.of(player), map, timer, events);
         var books = new PlayerSpellbookSystem(data, kwd, List.of(player));
@@ -316,7 +350,7 @@ class MoodParityTest {
                 state += " books=" + libraryRoom.getObjectControl(ObjectType.SPELL_BOOK).getCurrentCapacity()
                         + " spell=" + (known.isUpgraded() ? 2 : known.isDiscovered() ? 1 : 0);
             }
-            if (!neutrals.isEmpty()) {
+            if (!neutrals.isEmpty() || jobs != null) {
                 state += " owners=" + String.join(",", keepers.stream()
                         .map(c -> String.valueOf(data.getComponent(c.getEntityId(), Owner.class).ownerId)).toList());
             }
@@ -325,7 +359,7 @@ class MoodParityTest {
                 previous = state;
             }
             for (int i = 0; i < keepers.size(); i++) {
-                String description = keeper(data, keepers.get(i), mood != null);
+                String description = keeper(data, keepers.get(i), mood != null) + (jobs != null ? moodJob(data, keepers.get(i)) : "");
                 if (!description.equals(descriptions.put(i, description))) {
                     trace.add(tick + " @" + i + "=" + description);
                 }
@@ -394,6 +428,29 @@ class MoodParityTest {
         var mood = data.getComponent(c.getEntityId(), CreatureMood.class);
         return ":f" + (hunger == null ? "-" : hunger.amountNeeded) + ":m" + (mood == null ? "-" : mood.general + ","
                 + mood.noFood + "," + mood.noLair + "," + mood.noWork + "," + mood.noPay + "," + mood.other);
+    }
+
+    /** A falling creature shows :fall, a sulker at work its facing. */
+    private static String moodJob(DefaultEntityData data, CreatureController c) {
+        String mark = data.getComponent(c.getEntityId(), CreatureFall.class) != null ? ":fall" : "";
+        var task = c.getAssignedTask();
+        var state = data.getComponent(c.getEntityId(), TaskComponent.class);
+        if (task != null && task.getTaskType() == toniarts.openkeeper.game.task.TaskType.SULK && state != null && state.taskStarted) {
+            mark += String.format(Locale.ROOT, ":r%.4f", data.getComponent(c.getEntityId(), Position.class).rotation);
+        }
+        return mark;
+    }
+
+    private static Creature.JobPreference[] jobs(String spec, int size) {
+        var jobs = new Creature.JobPreference[size];
+        String[] given = spec.equals("-") ? new String[0] : spec.split(",");
+        for (int i = 0; i < size; i++) {
+            var job = new Creature.JobPreference();
+            job.setJobType(i < given.length ? Creature.JobType.valueOf(given[i].split(":")[0]) : Creature.JobType.NONE);
+            job.setChance(i < given.length ? Short.parseShort(given[i].split(":")[1]) : 0);
+            jobs[i] = job;
+        }
+        return jobs;
     }
 
     private static String point(Point p) {
@@ -469,7 +526,10 @@ class MoodParityTest {
                     case "getIndex" -> at.y * WIDTH + at.x;
                     case "getX" -> at.x;
                     case "getY" -> at.y;
-                    case "getOwnerId" -> OWNER;
+                    case "getOwnerId" -> {
+                        var room = roomAt(rooms, at);
+                        yield room != null ? room.getOwnerId() : OWNER;
+                    }
                     default -> throw new AssertionError(m.getName());
                 });
             }
@@ -492,6 +552,11 @@ class MoodParityTest {
                 yield roomAt(rooms, at) != null ? floor : edge ? solid : land;
             }
             case "getRoomControllerByCoordinates" -> roomAt(rooms, (Point) a[0]);
+            case "getRoomControllers" -> rooms;
+            case "isSolid" -> {
+                var at = (Point) a[0];
+                yield roomAt(rooms, at) == null && (at.x == 0 || at.y == 0 || at.x == WIDTH - 1 || at.y == HEIGHT - 1);
+            }
             case "getRoomController" -> rooms.stream().filter(room -> room.getEntityId().equals(a[0])).findFirst().orElse(null);
             case "getRoomsByFunction" -> a[1] != null && (short) a[1] != OWNER ? List.of()
                     : rooms.stream().filter(room -> room.hasObjectControl((ObjectType) a[0])).toList();

@@ -74,10 +74,13 @@ impl WorldCreature {
         (i64::from(amount) * multiplier / 128).min(i64::from(i32::MAX)) as i32
     }
 
-    /// `CreatureController.isIncapacitated`: без здоровья, без сознания или
-    /// спит в логове. Падение и рука в Rust не моделируются.
+    /// `CreatureController.isIncapacitated`: без здоровья, без сознания, спит
+    /// в логове или падает (`CreatureFall`). Рука в Rust не моделируется.
     pub(super) fn is_incapacitated(&self) -> bool {
-        self.health.is_none() || self.condition != CreatureCondition::Mobile || self.recuperating.is_some()
+        self.health.is_none()
+            || self.condition != CreatureCondition::Mobile
+            || self.recuperating.is_some()
+            || self.falling
     }
 }
 
@@ -202,10 +205,7 @@ impl World {
             health.current = 0;
         }
         creature.condition = CreatureCondition::Unconscious;
-        creature.research_work = None;
-        creature.eat_work = None;
-        creature.lair_work = None;
-        creature.pay_work = None;
+        creature.clear_tasks();
         creature.ai_state = None;
         creature.stop_navigation();
     }

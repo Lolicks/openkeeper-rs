@@ -19,7 +19,7 @@ use ok_game::level_simulation::LevelSimulation;
 use ok_game::movement::position_tile;
 use ok_game::navigation::Point;
 use ok_game::researchable::ResearchableType;
-use ok_game::world::{AiState, CreatureCondition, LairWork, WorldCreature};
+use ok_game::world::{AiState, CreatureCondition, LairWork, MoodTask, WorldCreature};
 use ok_game::World;
 
 const PLAYERS: [u8; 4] = [1, 2, 3, 4];
@@ -30,6 +30,29 @@ const LAIR_TERRAIN: u8 = 16;
 const LIBRARY_TERRAIN: u8 = 15;
 /// Террейн инкубатора: на карте его нет, комната лишь известна уровню.
 const HATCHERY_TERRAIN: u8 = 17;
+/// Террейн портала (3×3).
+const PORTAL_TERRAIN: u8 = 18;
+
+/// Список работ настроения `ТИП:шанс,...` (- пусто), дополненный NONE до `N`.
+fn jobs<const N: usize>(spec: &str) -> [JobPreference; N] {
+    let mut jobs = [JobPreference::default(); N];
+    let given: Vec<&str> = if spec == "-" { Vec::new() } else { spec.split(',').collect() };
+    for (job, given) in jobs.iter_mut().zip(given) {
+        let (name, chance) = given.split_once(':').unwrap();
+        let job_type = match name {
+            "RESEARCH" => job_type::RESEARCH,
+            "LEAVE" => job_type::LEAVE,
+            "SULK" => job_type::SULK,
+            "REBEL" => job_type::REBEL,
+            "EXPLORE" => job_type::EXPLORE,
+            "TRAIN" => job_type::TRAIN,
+            "DRINK" => job_type::DRINK,
+            _ => panic!("неизвестная работа {name}"),
+        };
+        *job = JobPreference { job_type, chance: chance.parse().unwrap(), ..JobPreference::default() };
+    }
+    jobs
+}
 
 fn mesh(frames: u32) -> Option<ArtResource> {
     Some(ArtResource {
@@ -58,12 +81,19 @@ fn fixture(fields: &[&str]) -> KwdFile {
     let rect: Vec<u16> = fields[2].split(',').map(|v| v.parse().unwrap()).collect();
     let (x0, z0, w, h) = (rect[0], rect[1], rect[2], rect[3]);
     let values: Vec<i32> = fields[3].split(',').map(|v| v.parse().unwrap()).collect();
-    let research = false;
     // Лечение в логове в секунду, урон от недосыпа в секунду, регенерация на своей земле, оставляет труп
     let health: Vec<i32> = fields[7].split(',').map(|v| v.parse().unwrap()).collect();
     // Гнев без логова, без еды, без работы, порог недовольства %, гнев в логове в секунду,
     // инкубатор (- нет в уровне, k известен, h доступен), сытость от курицы, скорость голода[, horny]
     let mood: Option<Vec<&str>> = fields.get(8).map(|spec| spec.split(',').collect());
+    // Работы недовольства/ярости/портал (середина x,y,владелец или -)
+    let mood_jobs: Option<Vec<&str>> = fields.get(9).map(|spec| spec.split('/').collect());
+    let portal: Option<(u16, u16, u8)> = mood_jobs.as_ref().filter(|jobs| jobs[2] != "-").map(|jobs| {
+        let v: Vec<u16> = jobs[2].split(',').map(|v| v.parse().unwrap()).collect();
+        (v[0], v[1], v[2] as u8)
+    });
+    // Библиотека на 1..3,1..3 для любимой работы RESEARCH: четвёртая часть «lib»
+    let research = mood_jobs.as_ref().is_some_and(|jobs| jobs.get(3) == Some(&"lib"));
 
     // Логово, как в Rooms.kwd, без мебели: кровати ставят сами существа
     let lair = Room {
@@ -123,6 +153,20 @@ fn fixture(fields: &[&str]) -> KwdFile {
             });
         }
     }
+    if let Some(mood_jobs) = &mood_jobs {
+        creature.unhappy_jobs = jobs(mood_jobs[0]);
+        creature.angry_jobs = jobs(mood_jobs[1]);
+    }
+    let portal_room = Room {
+        room_id: 12,
+        terrain_id: PORTAL_TERRAIN,
+        tile_construction: TileConstruction::ThreeByThree,
+        flags: room_flag::PLACEABLE_ON_LAND,
+        ..Room::default()
+    };
+    let in_portal = move |x: u16, z: u16| {
+        portal.filter(|&(px, pz, _)| x.abs_diff(px) <= 1 && z.abs_diff(pz) <= 1).map(|(_, _, owner)| owner)
+    };
     creature.happy_jobs[0] = JobPreference { job_type: job_type::RESEARCH, chance: 100, ..JobPreference::default() };
     creature.animations.insert(animation_type::RESEARCHING, mesh(30));
 
@@ -135,7 +179,9 @@ fn fixture(fields: &[&str]) -> KwdFile {
             tiles: (0..HEIGHT)
                 .flat_map(|z| {
                     (0..WIDTH).map(move |x| Tile {
-                        terrain_id: if in_lair(x, z) {
+                        terrain_id: if in_portal(x, z).is_some() {
+                            PORTAL_TERRAIN
+                        } else if in_lair(x, z) {
                             LAIR_TERRAIN
                         } else if research && (1..=3).contains(&x) && (1..=3).contains(&z) {
                             LIBRARY_TERRAIN
@@ -145,7 +191,7 @@ fn fixture(fields: &[&str]) -> KwdFile {
                         } else {
                             1
                         },
-                        player_id: 3,
+                        player_id: in_portal(x, z).unwrap_or(3),
                         bridge: BridgeTerrainType::None,
                         unknown: 0,
                     })
@@ -158,15 +204,19 @@ fn fixture(fields: &[&str]) -> KwdFile {
                 (3, terrain_flag::SOLID),
                 (LIBRARY_TERRAIN, terrain_flag::ROOM | terrain_flag::OWNABLE),
                 (LAIR_TERRAIN, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                (PORTAL_TERRAIN, terrain_flag::ROOM | terrain_flag::OWNABLE),
             ]
             .map(|(terrain_id, flags)| (terrain_id, Terrain { terrain_id, flags, ..Terrain::default() }))
             .into(),
         ),
         rooms: Some(
-            [(2, lair.clone()), (6, library.clone())].into_iter().chain(hatchery.clone().map(|room| (4, room))).collect(),
+            [(2, lair.clone()), (6, library.clone()), (12, portal_room.clone())]
+                .into_iter()
+                .chain(hatchery.clone().map(|room| (4, room)))
+                .collect(),
         ),
         rooms_by_terrain_id: Some(
-            [(LAIR_TERRAIN, lair), (LIBRARY_TERRAIN, library)]
+            [(LAIR_TERRAIN, lair), (LIBRARY_TERRAIN, library), (PORTAL_TERRAIN, portal_room)]
                 .into_iter()
                 .chain(hatchery.map(|room| (HATCHERY_TERRAIN, room)))
                 .collect(),
@@ -243,12 +293,20 @@ fn tile_of(position: [f32; 2]) -> String {
 /// Тайл, состояние, потребность во сне, задача ТИП:<место>@<рабочая позиция>:walk|work
 /// или ~<цель блуждания>, затем L<тайл кровати> (x, если кровати уже нет), затем hp<здоровье>;
 /// со сценарием настроения ещё :f<нехватка сытости>:m<счётчики гнева по причинам>.
-fn describe(world: &World, c: &WorldCreature, moody: bool) -> String {
+fn describe(world: &World, c: &WorldCreature, moody: bool, mood_jobs: bool) -> String {
     let job = if let Some(task) = c.research_work() {
         let mut job = format!("RESEARCH:{}", point(task.furniture_tile));
         if task.elapsed.is_some() || c.navigation().is_some() {
             let phase = if task.elapsed.is_some() { "work" } else { "walk" };
             job += &format!("@{:.4},{:.4}:{phase}", task.position[0], task.position[1]);
+        }
+        job
+    } else if let Some(work) = c.mood_work() {
+        let mut job = format!("{}:{}", work.name(), point(work.tile));
+        if work.started || c.navigation().is_some() {
+            let phase = if work.started { "work" } else { "walk" };
+            let exact = work.work_position();
+            job += &format!("@{:.4},{:.4}:{phase}", exact[0], exact[1]);
         }
         job
     } else if let Some(eat) = c.eat_work() {
@@ -296,16 +354,29 @@ fn describe(world: &World, c: &WorldCreature, moody: bool) -> String {
         );
         description += &format!(":f{food}:m{mood}");
     }
+    if mood_jobs {
+        // Падающее существо помечено :fall, дующееся за работой показывает поворот
+        if c.is_falling() {
+            description += ":fall";
+        }
+        if c.mood_work().is_some_and(|work| work.task == MoodTask::Sulk && work.started) {
+            description += &format!(":r{:.4}", c.pose.rotation);
+        }
+    }
     description
 }
 
 fn replay(fields: &[&str]) -> String {
     let kwd = fixture(fields);
     let ticks: u64 = fields[4].parse().unwrap();
-    let research = false;
+    let research = fields.get(9).is_some_and(|jobs| jobs.split('/').nth(3) == Some("lib"));
     let neutrals = fields[5].contains('n');
     let moody = fields.len() > 8;
+    let mood_jobs = fields.len() > 9;
     let mut world = World::new(&kwd, &PLAYERS).unwrap();
+    if mood_jobs {
+        world.set_fast_math_seed(fields[1].parse().unwrap());
+    }
     let rect: Vec<u16> = fields[2].split(',').map(|v| v.parse().unwrap()).collect();
     let lair_room = world.tile(rect[0], rect[1]).unwrap().room_id.unwrap();
     let library_room = research.then(|| world.tile(2, 2).unwrap().room_id.unwrap());
@@ -331,7 +402,7 @@ fn replay(fields: &[&str]) -> String {
             let spell = if known.is_upgraded() { 2 } else { u8::from(known.is_discovered()) };
             state += &format!(" books={} spell={spell}", world.library(room).unwrap().used_capacity());
         }
-        if neutrals {
+        if neutrals || mood_jobs {
             let owners: Vec<_> = world.creatures().map(|(_, c)| c.owner_id.to_string()).collect();
             state += &format!(" owners={}", owners.join(","));
         }
@@ -340,7 +411,7 @@ fn replay(fields: &[&str]) -> String {
             previous = state;
         }
         for (i, (_, c)) in world.creatures().enumerate() {
-            let description = describe(world, c, moody);
+            let description = describe(world, c, moody, mood_jobs);
             if descriptions.get(i) != Some(&description) {
                 events.push(format!("{tick} @{i}={description}"));
                 if i < descriptions.len() {
@@ -385,4 +456,9 @@ fn tired_creatures_lose_health_like_java() {
 #[test]
 fn creatures_get_angry_like_java() {
     check("anger-");
+}
+
+#[test]
+fn unhappy_creatures_take_mood_jobs_like_java() {
+    check("mjob-");
 }

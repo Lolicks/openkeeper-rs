@@ -148,6 +148,10 @@ impl World {
             return;
         };
 
+        // processTick: падающее существо (CreatureFall) дальше не обрабатывается
+        if creature.falling {
+            return;
+        }
         if creature.ai_state.is_none() {
             self.change_state(kwd, id, def, AiState::Idle, time, rng);
         }
@@ -159,6 +163,9 @@ impl World {
         };
         if let Some(elapsed) = creature.research_work.as_mut().and_then(|w| w.elapsed.as_mut()) {
             *elapsed += tpf;
+        }
+        if let Some(work) = creature.mood_work.as_mut().filter(|work| work.started) {
+            work.duration += tpf;
         }
         if let Some(feet) = position_tile(creature.pose.position) {
             self.pick_up_loose_gold(kwd, id, feet);
@@ -191,10 +198,7 @@ impl World {
         let creature = &mut self.creatures[id.0];
         if creature.ai_state == Some(AiState::Work) {
             // WORK.exit: unassingCurrentTask
-            creature.research_work = None;
-            creature.eat_work = None;
-            creature.lair_work = None;
-            creature.pay_work = None;
+            creature.clear_tasks();
         }
         if creature.ai_state == Some(AiState::Sleeping) {
             // SLEEPING.exit: stopRecuperating (и показ кровати)
@@ -219,6 +223,8 @@ impl World {
             self.navigate_to_lair_work(kwd, id, work, time);
         } else if creature.pay_work.is_some() {
             self.navigate_to_pay(kwd, id, time, rng);
+        } else if let Some(work) = creature.mood_work {
+            self.navigate_to_mood_work(kwd, id, work, time);
         }
     }
 
@@ -245,10 +251,7 @@ impl World {
             return;
         }
         // unassingCurrentTask снимает задачу, но оставляет начатый путь
-        self.creatures[id.0].research_work = None;
-        self.creatures[id.0].eat_work = None;
-        self.creatures[id.0].lair_work = None;
-        self.creatures[id.0].pay_work = None;
+        self.creatures[id.0].clear_tasks();
         if !self.find_stuff_to_do(kwd, id, def, time, rng) {
             self.wander(kwd, id, time, rng);
         }
@@ -284,6 +287,11 @@ impl World {
     /// Отряд и цель героя в оригинале идут раньше логова, золото рабочих и
     /// Казино — после жалованья; они пока не перенесены.
     fn find_stuff_to_do(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) -> bool {
+        // Цель KILL_PLAYER у взбунтовавшегося: задача KillPlayer не перенесена
+        if self.follow_objective(id) {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return true;
+        }
         if self.needs_lair(def, id) && !self.has_lair(id) && self.find_lair(kwd, id, rng) {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return true;
@@ -305,6 +313,12 @@ impl World {
         if i16::from(creature.owner_id) < KEEPER1_ID {
             return false;
         }
+        // Недовольное существо раньше любимых работ ищет работу настроения
+        if self.find_mood_job(kwd, id, def, time, rng) {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return true;
+        }
+        let creature = &self.creatures[id.0];
         let picked_lately = creature.research_job_picked_at.is_some_and(|last| time - last < JOB_PICK_INTERVAL);
         if def.happy_jobs.iter().any(|job| job.job_type == job_type::RESEARCH)
             && self.try_pick_research(kwd, id, def, time, rng)
@@ -351,6 +365,10 @@ impl World {
         }
         if let Some(work) = self.creatures[id.0].pay_work {
             self.pay_work_update(kwd, id, def, work, time, rng);
+            return;
+        }
+        if let Some(work) = self.creatures[id.0].mood_work {
+            self.mood_work_update(kwd, id, def, work, time, rng);
             return;
         }
         // Исследование прерывается голодом, затем усталостью, затем
@@ -400,10 +418,7 @@ impl World {
 
     fn end_research_work(&mut self, id: WorldCreatureId) {
         let creature = &mut self.creatures[id.0];
-        creature.research_work = None;
-        creature.eat_work = None;
-        creature.lair_work = None;
-        creature.pay_work = None;
+        creature.clear_tasks();
         creature.ai_state = None;
         creature.stop_navigation();
     }
@@ -432,6 +447,8 @@ impl World {
         if !self.valid_research_room(room, creature.owner_id) {
             return false;
         }
+        // chooseOnWeight по доступным любимым работам
+        self.choose_on_weight();
         let Some((room, tile)) = self.closest_research_spot(kwd, id, rng) else {
             return false;
         };
@@ -440,7 +457,28 @@ impl World {
         self.creatures[id.0].research_work = Some(task);
         self.creatures[id.0].lair_work = None;
         self.creatures[id.0].pay_work = None;
+        self.creatures[id.0].mood_work = None;
         self.creatures[id.0].research_job_picked_at = Some(time);
+        true
+    }
+
+    /// `assignTask(RESEARCH)` из работы настроения: `assignClosestRoomTask`
+    /// без пробного `isTaskAvailable` (сценарии `mjob-lib-*`).
+    pub(super) fn assign_research_task(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        rng: &mut JavaRandom,
+    ) -> bool {
+        let Some((room, tile)) = self.closest_research_spot(kwd, id, rng) else {
+            return false;
+        };
+        let rounds = 7 + rng.next_int(7);
+        let task = self.make_research_work(kwd, def, room, tile, rounds, rng);
+        let creature = &mut self.creatures[id.0];
+        creature.clear_tasks();
+        creature.research_work = Some(task);
         true
     }
 

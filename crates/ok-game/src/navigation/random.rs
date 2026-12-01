@@ -20,6 +20,13 @@ impl JavaRandom {
         self.next(24) as f32 / (1u32 << 24) as f32
     }
 
+    /// `Random.nextDouble`: 53 случайных бита (26 + 27).
+    pub fn next_double(&mut self) -> f64 {
+        let high = u64::from(self.next(26)) << 27;
+        let low = u64::from(self.next(27));
+        (high + low) as f64 * (1.0 / (1u64 << 53) as f64)
+    }
+
     /// `Random.nextInt(bound)` без смещения от простого остатка по модулю.
     pub fn next_int(&mut self, bound: u32) -> u32 {
         assert!((1..=i32::MAX as u32).contains(&bound));

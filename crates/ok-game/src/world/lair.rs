@@ -170,8 +170,8 @@ impl World {
         let cannot_sleep_per_tick =
             misc_value(kwd, MiscType::CannotSleepModifyCreatureHealthPerSecond) as i32 / tps;
         for creature in &mut self.creatures {
-            // Без сознания и мёртвые не устают; `CreatureFall` не моделируется
-            if creature.condition != super::CreatureCondition::Mobile {
+            // Без сознания и мёртвые не устают, падающие (`CreatureFall`) пропускаются
+            if creature.condition != super::CreatureCondition::Mobile || creature.falling {
                 continue;
             }
             let Some(sleep) = creature.sleep.as_mut() else { continue };
@@ -230,7 +230,7 @@ impl World {
     }
 
     /// `CreatureController.getLairLocation`.
-    fn lair_location(&self, id: WorldCreatureId) -> Option<Point> {
+    pub(super) fn lair_location(&self, id: WorldCreatureId) -> Option<Point> {
         let bed = self.object(self.creatures[id.0].sleep?.lair?)?;
         position_tile([bed.position[0], bed.position[2]])
     }
@@ -261,7 +261,7 @@ impl World {
 
     /// `AbstractTask.isReachable`: к тайлу задачи есть переход хотя бы с
     /// одного соседнего (или с него самого), и до него есть путь.
-    fn task_reachable(&self, kwd: &KwdFile, id: WorldCreatureId, target: Point) -> bool {
+    pub(super) fn task_reachable(&self, kwd: &KwdFile, id: WorldCreatureId, target: Point) -> bool {
         let creature = &self.creatures[id.0];
         let Some(start) = position_tile(creature.pose.position) else { return false };
         let agent = self.creature_agent(kwd, creature);
@@ -287,6 +287,7 @@ impl World {
         creature.research_work = None;
         creature.eat_work = None;
         creature.pay_work = None;
+        creature.mood_work = None;
         creature.lair_work = Some(LairWork::Sleep { tile, started: false, executed: false });
         true
     }
@@ -357,6 +358,7 @@ impl World {
                 creature.research_work = None;
                 creature.eat_work = None;
                 creature.pay_work = None;
+        creature.mood_work = None;
                 creature.lair_work = Some(LairWork::Claim { room: index, tile: target, started: false, executed: false });
                 return true;
             }

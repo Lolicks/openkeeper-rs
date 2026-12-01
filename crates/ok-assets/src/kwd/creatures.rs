@@ -204,7 +204,24 @@ pub struct Resistance {
 
 /// Значения `Creature.JobType`, используемые игровыми задачами.
 pub mod job_type {
+    pub const NONE: u32 = 0;
+    pub const SLEEP: u32 = 1;
+    pub const EAT: u32 = 2;
     pub const RESEARCH: u32 = 3;
+    pub const TRAIN: u32 = 4;
+    pub const MANUFACTURE: u32 = 5;
+    pub const GUARD: u32 = 6;
+    pub const TORTURE: u32 = 7;
+    pub const PRAY: u32 = 8;
+    pub const DRINK: u32 = 9;
+    pub const LEAVE: u32 = 10;
+    pub const DESTROY_ENEMY_ROOMS: u32 = 11;
+    pub const DESTROY_WALLS: u32 = 12;
+    pub const STEAL_GOLD: u32 = 13;
+    pub const STEAL_SPELLS: u32 = 14;
+    pub const SULK: u32 = 15;
+    pub const REBEL: u32 = 16;
+    pub const EXPLORE: u32 = 24;
 }
 
 /// Порт `Creature.JobPreference` (12 байтов).

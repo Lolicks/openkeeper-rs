@@ -140,6 +140,7 @@ impl World {
         creature.research_work = None;
         creature.lair_work = None;
         creature.pay_work = None;
+        creature.mood_work = None;
         creature.eat_work = Some(EatWork { food, tile, started: false, executed: false });
         true
     }
