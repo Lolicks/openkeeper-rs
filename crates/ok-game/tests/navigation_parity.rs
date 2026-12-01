@@ -3,6 +3,7 @@ use ok_assets::kwd::catalog2::Door;
 use ok_assets::kwd::terrain::{terrain_flag, Terrain};
 use ok_assets::kwd::things::{DoorThing, Thing};
 use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, Tile};
+use ok_game::movement::{RoutePlan, RouteRequest};
 use ok_game::navigation::{get_cost, JavaRandom, Navigable, NavigationAgent, PathFinder, Point};
 use ok_game::world::WorldDoorId;
 use ok_game::World;
@@ -172,6 +173,35 @@ fn matches_navigation_trace() {
                     .collect::<Vec<_>>()
                     .join(";")
             }),
+            "plan" => {
+                let goal = end();
+                let position = [f32::from(start.0) + 0.25, f32::from(start.1) + 0.125];
+                let work = [f32::from(goal.0) - 0.25, f32::from(goal.1) + 0.125];
+                match finder.plan_movement(
+                    position,
+                    RouteRequest {
+                        target: goal,
+                        face: None,
+                        work_position: Some(work),
+                    },
+                ) {
+                    RoutePlan::Unreachable => None,
+                    RoutePlan::AttackDoor(id) => {
+                        Some(format!("door:{}", display(world.door(id).unwrap().point)))
+                    }
+                    RoutePlan::Navigate(route) => Some(format!(
+                        "{}/{}/{}",
+                        display(route.target),
+                        route.face.map_or_else(|| "-".to_owned(), display),
+                        route
+                            .waypoints
+                            .iter()
+                            .map(|[x, z]| format!("{x:.3},{z:.3}"))
+                            .collect::<Vec<_>>()
+                            .join(";")
+                    )),
+                }
+            }
             "step" => get_cost(&world, &kwd, &mover, Some(start), end(), true)
                 .map(|cost| format!("{cost:.1}")),
             "reach" => Some(finder.is_reachable(start, end()).to_string()),

@@ -366,6 +366,8 @@ pub struct Creature {
     pub unk3f1: u8,
     /// Порт `Creature.DeathFallDirection` (сырое значение).
     pub death_fall_direction: u8,
+    /// Порт `Creature.FightStyle`: 0 — NON_FIGHTER.
+    pub fight_style: u8,
     pub unk3f2: u8,
     pub sound_category: String,
     pub material: Material,
@@ -588,7 +590,7 @@ pub fn read_creatures(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Crea
         c.attributes.exp_for_next_level = reader.read_u16()?;
         // jobClass / fightStyle — сырые значения (readByteAsEnum: 1 байт)
         let _job_class = reader.read_u8()?;
-        let _fight_style = reader.read_u8()?;
+        c.fight_style = reader.read_u8()?;
         c.attributes.exp_per_second = reader.read_u16()?;
         c.attributes.exp_per_second_training = reader.read_u16()?;
         c.attributes.research_per_second = reader.read_u16()?;

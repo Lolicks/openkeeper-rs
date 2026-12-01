@@ -18,6 +18,8 @@ use ok_assets::kwd::{BridgeTerrainType, KwdFile};
 use crate::navigation::ReachabilityCache;
 use crate::researchable::ResearchableType;
 
+mod creatures;
+pub use creatures::{CreatureCondition, CreatureOrder, WorldCreature, WorldCreatureId};
 mod doors;
 pub use doors::{WorldDoor, WorldDoorId};
 
@@ -476,6 +478,7 @@ pub struct World {
     objects: Vec<Option<WorldObject>>,
     libraries: BTreeMap<u32, LibraryStorage>,
     doors: doors::WorldDoors,
+    creatures: Vec<WorldCreature>,
     pub(crate) reachability: RefCell<ReachabilityCache>,
     research: WorldResearch,
     ticks_per_sec: u16,
@@ -568,6 +571,7 @@ impl World {
             objects: Vec::new(),
             libraries: BTreeMap::new(),
             doors: doors::WorldDoors::default(),
+            creatures: Vec::new(),
             reachability: RefCell::default(),
             research: WorldResearch::new(kwd, player_ids),
             ticks_per_sec: kwd.level.as_ref().map(|l| l.ticks_per_sec).unwrap_or(30),
@@ -613,6 +617,7 @@ impl World {
         world.load_things_objects(kwd);
         world.construct_room_objects(kwd);
         world.load_doors(kwd);
+        world.load_creatures(kwd);
 
         Some(world)
     }

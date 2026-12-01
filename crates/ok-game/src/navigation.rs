@@ -15,6 +15,7 @@ use ok_assets::kwd::catalog::TileConstruction;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::KwdFile;
 
+use crate::movement::{position_tile, PlanePoint, Route, RoutePlan, RouteRequest};
 use crate::world::{World, WorldDoorId};
 
 mod random;
@@ -282,6 +283,20 @@ pub struct PathFinder<'a, A = Navigable> {
 impl<'a, A: NavigationAgent> PathFinder<'a, A> {
     pub fn new(world: &'a World, kwd: &'a KwdFile, agent: A) -> Self {
         Self { world, kwd, agent }
+    }
+
+    /// `CreatureController.createNavigation`: путь до рабочей точки или до двери.
+    pub fn plan_movement(&self, position: PlanePoint, request: RouteRequest) -> RoutePlan {
+        let Some(start) = position_tile(position) else {
+            return RoutePlan::Unreachable;
+        };
+        let Some(path) = self.find_path(start, request.target) else {
+            return RoutePlan::Unreachable;
+        };
+        Route::plan(path, position, request, |tile| {
+            let door = self.world.blocking_door(tile, self.agent.movement().owner_id)?;
+            self.agent.can_break_door(self.world, door).then_some(door)
+        })
     }
 
     fn cost(&self, from: Point, to: Point) -> Option<f32> {

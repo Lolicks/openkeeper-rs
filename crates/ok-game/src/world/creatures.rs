@@ -1,0 +1,378 @@
+//! Начальное состояние расставленных существ и их движение, без ИИ.
+
+use ok_assets::kwd::creatures::creature_flag;
+use ok_assets::kwd::terrain::terrain_flag;
+use ok_assets::kwd::things::{thing_creature_flag, thing_creature_flag2, CreatureThing, Thing};
+use ok_assets::kwd::KwdFile;
+
+use super::{World, WorldDoorId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
+use crate::keeper::GOOD_PLAYER_ID;
+use crate::movement::{
+    distance_squared, max_speed, position_tile, Ground, Health, PathRetry, PlanePoint, Pose, Route,
+    RoutePlan, RouteRequest, Steering,
+};
+use crate::navigation::{Navigable, NavigationAgent, PathFinder, Point};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WorldCreatureId(usize);
+
+/// Только состояние при загрузке; не FSM `CreatureAi`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreatureCondition {
+    Mobile,
+    Unconscious,
+    Dead,
+}
+
+#[derive(Debug)]
+pub struct WorldCreature {
+    pub creature_id: u8,
+    pub owner_id: u8,
+    pub level: u8,
+    pub trigger_id: Option<u16>,
+    pub condition: CreatureCondition,
+    pub health: Option<Health>,
+    pub gold: i32,
+    pub worker: bool,
+    pub peaceful: bool,
+    pub research_per_tick: i32,
+    pub pose: Pose,
+    base_speed: f32,
+    movement: Navigable,
+    fighter: bool,
+    navigation: Option<Route>,
+    retry: Option<PathRetry>,
+    steering: Option<Steering>,
+}
+
+impl WorldCreature {
+    pub fn position(&self) -> [f32; 3] {
+        [self.pose.position[0], FLOOR_HEIGHT, self.pose.position[1]]
+    }
+
+    pub fn navigation(&self) -> Option<&Route> {
+        self.navigation.as_ref()
+    }
+
+    pub fn base_speed(&self) -> f32 {
+        self.base_speed
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreatureOrder {
+    Moving,
+    AttackDoor(WorldDoorId),
+    Unreachable,
+    WaitingForRetry,
+    AtWorkPosition,
+    Unavailable,
+}
+
+struct CreatureAgent {
+    movement: Navigable,
+    enemy_owners: Vec<u8>,
+}
+
+impl NavigationAgent for CreatureAgent {
+    fn movement(&self) -> Navigable {
+        self.movement
+    }
+
+    fn can_break_door(&self, world: &World, id: WorldDoorId) -> bool {
+        world
+            .door(id)
+            .is_some_and(|door| self.enemy_owners.contains(&door.owner_id) && door.is_breakable())
+    }
+}
+
+struct Placed {
+    base: CreatureThing,
+    owner: u8,
+    corpse: bool,
+    dies_instantly: bool,
+}
+
+impl World {
+    pub(super) fn load_creatures(&mut self, kwd: &KwdFile) {
+        let (Some(things), Some(definitions)) = (&kwd.things, &kwd.creatures) else {
+            return;
+        };
+        // CreaturesController перебирает Things отдельно по типам в этом порядке.
+        let mut groups: [Vec<Placed>; 4] = Default::default();
+        for thing in things {
+            let (group, base, owner, corpse, dies_instantly) = match thing {
+                Thing::GoodCreature(t) => (
+                    0,
+                    t.base,
+                    GOOD_PLAYER_ID as u8,
+                    false,
+                    t.flags2 & thing_creature_flag2::DIES_INSTANTLY != 0,
+                ),
+                Thing::NeutralCreature(t) => (1, *t, NEUTRAL_PLAYER_ID, false, false),
+                Thing::KeeperCreature(t) if self.players.contains(&t.player_id) => {
+                    (2, t.base, t.player_id, false, false)
+                }
+                Thing::DeadBody(t) if self.players.contains(&t.player_id) => (
+                    3,
+                    CreatureThing {
+                        pos_x: t.pos_x,
+                        pos_y: t.pos_y,
+                        gold_held: t.gold_held,
+                        creature_id: t.creature_id,
+                        level: 1,
+                        ..Default::default()
+                    },
+                    t.player_id,
+                    true,
+                    false,
+                ),
+                _ => continue,
+            };
+            groups[group].push(Placed {
+                base,
+                owner,
+                corpse,
+                dies_instantly,
+            });
+        }
+        for Placed {
+            base,
+            owner,
+            corpse,
+            dies_instantly,
+        } in groups.into_iter().flatten()
+        {
+            let Some(def) = definitions.get(&base.creature_id) else {
+                continue;
+            };
+            let stats = kwd.vars.creature_statistics.get(&i32::from(base.level));
+            let scale = |value: i32, stat| {
+                value * stats.and_then(|s| s.get(&stat)).map_or(100, |s| s.value) / 100
+            };
+            let maximum = scale(i32::from(def.attributes.hp), 1); // StatType.HEALTH
+            let mut current = maximum * base.initial_health / 100;
+            let condition = if corpse {
+                CreatureCondition::Dead
+            } else if base.flags & thing_creature_flag::START_AS_DYING != 0 {
+                current = current.min(maximum / 6);
+                if dies_instantly || matches!(base.creature_id, 21 | 28 | 29) || current <= 0 {
+                    CreatureCondition::Dead
+                } else {
+                    CreatureCondition::Unconscious
+                }
+            } else {
+                CreatureCondition::Mobile
+            };
+            let max_gold = scale(i32::from(def.attributes.max_gold_held), 6); // MAX_GOLD_HELD
+            let research_per_sec = i32::from(def.attributes.research_per_second);
+            let research_per_tick = if research_per_sec > 0 {
+                scale(
+                    (research_per_sec / i32::from(self.ticks_per_sec.max(1))).max(1),
+                    17,
+                )
+            } else {
+                0
+            };
+            self.creatures.push(WorldCreature {
+                creature_id: base.creature_id,
+                owner_id: owner,
+                level: base.level,
+                trigger_id: (base.trigger_id != 0).then_some(base.trigger_id),
+                condition,
+                health: (condition != CreatureCondition::Dead)
+                    .then_some(Health { current, maximum }),
+                gold: (f64::from(base.gold_held) * 0.01 * f64::from(max_gold)) as i32,
+                worker: def.has_flag(creature_flag::IS_WORKER),
+                peaceful: !corpse && base.flags & thing_creature_flag::WILL_FIGHT == 0,
+                research_per_tick,
+                pose: Pose {
+                    position: [base.pos_x as f32, base.pos_y as f32],
+                    rotation: 0.0,
+                },
+                base_speed: def.attributes.speed,
+                movement: Navigable {
+                    owner_id: owner,
+                    can_move_diagonally: true,
+                    can_fly: def.has_flag(creature_flag::CAN_FLY),
+                    can_walk_on_water: def.has_flag(creature_flag::CAN_WALK_ON_WATER),
+                    can_walk_on_lava: def.has_flag(creature_flag::CAN_WALK_ON_LAVA),
+                    can_break_doors: false,
+                },
+                fighter: def.fight_style != 0,
+                navigation: None,
+                retry: None,
+                steering: None,
+            });
+        }
+    }
+
+    pub fn creatures(&self) -> impl Iterator<Item = (WorldCreatureId, &WorldCreature)> {
+        self.creatures
+            .iter()
+            .enumerate()
+            .map(|(id, creature)| (WorldCreatureId(id), creature))
+    }
+
+    pub fn creature(&self, id: WorldCreatureId) -> Option<&WorldCreature> {
+        self.creatures.get(id.0)
+    }
+
+    /// `navigateToAssignedTask`: центр цели (loc) либо более точная рабочая позиция.
+    /// Назначение самой задачи и переход к её выполнению делает вызывающий код.
+    pub fn navigate_creature_to_work(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        loc: PlanePoint,
+        work_position: Option<PlanePoint>,
+        face: Option<Point>,
+        game_time: f64,
+    ) -> CreatureOrder {
+        let Some(creature) = self
+            .creature(id)
+            .filter(|c| c.condition == CreatureCondition::Mobile)
+        else {
+            return CreatureOrder::Unavailable;
+        };
+        let Some(target) = position_tile(loc) else {
+            return CreatureOrder::Unreachable;
+        };
+        if creature
+            .retry
+            .is_some_and(|retry| retry.is_waiting(target, game_time))
+        {
+            return CreatureOrder::WaitingForRetry;
+        }
+        let work_position = work_position.filter(|p| *p != loc);
+        let (point, tolerance2) = work_position.map_or((loc, 0.5), |p| (p, 0.25 * 0.25));
+        if distance_squared(creature.pose.position, point) < tolerance2 {
+            return CreatureOrder::AtWorkPosition;
+        }
+        self.navigate_creature(
+            kwd,
+            id,
+            RouteRequest {
+                target,
+                face,
+                work_position,
+            },
+            game_time,
+        )
+    }
+
+    /// `createNavigation`: создать путь или отдать контроллеру ближайшую дверь.
+    pub fn navigate_creature(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        request: RouteRequest,
+        game_time: f64,
+    ) -> CreatureOrder {
+        let Some(creature) = self
+            .creature(id)
+            .filter(|c| c.condition == CreatureCondition::Mobile)
+        else {
+            return CreatureOrder::Unavailable;
+        };
+        let position = creature.pose.position;
+        let mut movement = creature.movement;
+        // Существо, сброшенное в жидкость, должно суметь выбраться из неё.
+        let tile = position_tile(position).and_then(|(x, z)| self.tile(x, z));
+        if let Some(tile) = tile {
+            movement.can_walk_on_water |= Self::has_flag(kwd, tile.terrain_id, terrain_flag::WATER);
+            movement.can_walk_on_lava |= Self::has_flag(kwd, tile.terrain_id, terrain_flag::LAVA);
+        }
+        let mut enemy_owners = Vec::new();
+        if creature.fighter
+            && creature.owner_id != NEUTRAL_PLAYER_ID
+            && self.players.contains(&creature.owner_id)
+        {
+            let owner = i32::from(creature.owner_id);
+            enemy_owners.extend(self.players.iter().copied().filter(|&other| {
+                let enemy = i32::from(other);
+                other != creature.owner_id
+                    && other != NEUTRAL_PLAYER_ID
+                    && !kwd.vars.player_alliances.iter().any(|a| {
+                        let pair = (a.player_id_one, a.player_id_two);
+                        pair == (owner, enemy) || pair == (enemy, owner)
+                    })
+            }));
+        }
+        let plan = PathFinder::new(
+            self,
+            kwd,
+            CreatureAgent {
+                movement,
+                enemy_owners,
+            },
+        )
+        .plan_movement(position, request);
+        let creature = &mut self.creatures[id.0];
+        match plan {
+            RoutePlan::Unreachable => {
+                creature.retry = Some(PathRetry {
+                    goal: request.target,
+                    failed_at: game_time,
+                });
+                CreatureOrder::Unreachable
+            }
+            RoutePlan::AttackDoor(door) => {
+                creature.navigation = None;
+                CreatureOrder::AttackDoor(door)
+            }
+            RoutePlan::Navigate(route) => {
+                creature.navigation = Some(route);
+                CreatureOrder::Moving
+            }
+        }
+    }
+
+    /// Цикл руления: отдельный от логики/ИИ и от частоты кадров рендера.
+    pub fn tick_creature_steering(&mut self, kwd: &KwdFile, tpf: f32) {
+        for creature in &mut self.creatures {
+            let Some(route) = creature.navigation.as_ref() else {
+                creature.steering = None;
+                continue;
+            };
+            // MovementSystem пересоздаёт руление только при смене тайла цели.
+            if creature
+                .steering
+                .as_ref()
+                .is_none_or(|s| s.target() != route.target)
+            {
+                creature.steering = Steering::new(route, creature.base_speed);
+            }
+            let ground = position_tile(creature.pose.position)
+                .filter(|&(x, z)| x < self.width && z < self.height)
+                .and_then(|(x, z)| {
+                    self.tiles
+                        .get(usize::from(z) * usize::from(self.width) + usize::from(x))
+                })
+                .map_or(Ground::Land, |tile| {
+                    if Self::has_flag(kwd, tile.terrain_id, terrain_flag::WATER) {
+                        Ground::Water
+                    } else if Self::has_flag(kwd, tile.terrain_id, terrain_flag::LAVA) {
+                        Ground::Lava
+                    } else {
+                        Ground::Land
+                    }
+                });
+            let speed = max_speed(
+                creature.base_speed,
+                creature.health,
+                creature.worker,
+                creature.movement.can_fly,
+                ground,
+            );
+            if !creature
+                .steering
+                .as_mut()
+                .is_some_and(|s| s.step(&mut creature.pose, speed, tpf))
+            {
+                creature.navigation = None;
+                creature.steering = None;
+            }
+        }
+    }
+}

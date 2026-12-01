@@ -46,11 +46,17 @@ pub struct WorldDoor {
     pub owner_id: u8,
     pub locked: bool,
     pub blueprint: bool,
+    /// Здоровье из каталога, пока без боевого урона. У чертежа здоровья нет.
+    max_health: u16,
     /// Дверь не поворачивается, когда теряет стену с одной из сторон.
     support: Support,
 }
 
 impl WorldDoor {
+    pub(super) fn is_breakable(&self) -> bool {
+        !self.blueprint && self.max_health > 0
+    }
+
     fn stands(&self, world: &World, kwd: &KwdFile) -> bool {
         world
             .tile(self.point.0, self.point.1)
@@ -112,6 +118,7 @@ impl World {
             owner_id,
             locked,
             blueprint,
+            max_health: definition.health,
             support,
         };
         if !door.stands(self, kwd) {

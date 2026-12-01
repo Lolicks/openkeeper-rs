@@ -10,6 +10,7 @@ pub mod game_time;
 pub mod game_timer;
 pub mod keeper;
 pub mod map_data;
+pub mod movement;
 pub mod navigation;
 pub mod player_gold;
 pub mod player_mana;

@@ -61,6 +61,12 @@ reach enemy 0 7 3 7 false
 reach breaker 0 7 6 7 true
 path enemy 2 7 3 7 2,7;3,7
 path enemy 3 7 2 7 -
+plan walker 1 1 2 0 2,0/-/1.250,1.125;1.000,0.000;1.750,0.125
+plan walker 3 0 3 0 3,0/-/3.250,0.125;2.750,0.125
+plan breaker 0 7 3 7 1,7/2,7/0.000,7.000;1.000,7.000
+plan breaker 1 7 3 7 door:2,7
+plan enemy 0 7 3 7 -
+plan enemy 2 7 3 7 3,7/-/2.250,7.125;2.750,7.125
 step breaker 1 7 2 7 8.0
 step walker 3 7 4 7 -
 step enemy 6 7 5 7 1.0

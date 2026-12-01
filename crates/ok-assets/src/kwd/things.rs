@@ -22,7 +22,12 @@ pub const THING_CAMERA: u32 = 205;
 
 /// Порт `Thing.Creature.CreatureFlag` (thing-уровень, 1 байт).
 pub mod thing_creature_flag {
-    pub const INITIALLY_IN_DUNGEON: u8 = 1;
+    pub const WILL_FIGHT: u8 = 0x01;
+    pub const START_AS_DYING: u8 = 0x80;
+}
+
+pub mod thing_creature_flag2 {
+    pub const DIES_INSTANTLY: u8 = 0x04;
 }
 
 /// Порт `Thing.Door.DoorFlag` (сырое значение; LOCKED и пр.).

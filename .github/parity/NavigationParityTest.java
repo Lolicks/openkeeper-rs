@@ -1,5 +1,6 @@
 package toniarts.openkeeper.tools.convert.map;
 
+import com.badlogic.gdx.math.Vector2;
 import com.simsilica.es.EntityId;
 import com.simsilica.es.base.DefaultEntityData;
 import java.lang.reflect.Proxy;
@@ -23,6 +24,7 @@ import toniarts.openkeeper.game.controller.ILevelInfo;
 import toniarts.openkeeper.game.controller.IMapController;
 import toniarts.openkeeper.game.controller.IObjectsController;
 import toniarts.openkeeper.game.controller.RoomControllerFactory;
+import toniarts.openkeeper.game.controller.creature.DoorAttackTarget;
 import toniarts.openkeeper.game.controller.room.IRoomController;
 import toniarts.openkeeper.game.data.Keeper;
 import toniarts.openkeeper.game.listener.MapListener;
@@ -31,6 +33,7 @@ import toniarts.openkeeper.game.map.IMapDataInformation;
 import toniarts.openkeeper.game.map.IMapTileInformation;
 import toniarts.openkeeper.game.navigation.NavigationService;
 import toniarts.openkeeper.game.navigation.pathfinding.INavigable;
+import toniarts.openkeeper.game.navigation.steering.SteeringUtils;
 import toniarts.openkeeper.utils.Point;
 import toniarts.openkeeper.utils.Utils;
 
@@ -91,6 +94,31 @@ class NavigationParityTest {
                     var points = new ArrayList<String>();
                     for (var node : path) points.add(display(node.getLocation()));
                     yield String.join(";", points);
+                }
+                case "plan" -> {
+                    var path = service.findPath(start, end, mover);
+                    if (path == null) yield "-";
+                    var tiles = new ArrayList<Point>();
+                    path.forEach(tile -> tiles.add(tile.getLocation()));
+                    int index = DoorAttackTarget.getDoorIndex(tiles, tile -> {
+                        var door = positions.getBlockingDoor(tile.x, tile.y, mover.getOwnerId());
+                        return door != null && mover.canBreakDoor(door);
+                    });
+                    if (index == DoorAttackTarget.ADJACENT_DOOR_INDEX) yield "door:" + display(tiles.get(index));
+                    Point target = end;
+                    Point face = null;
+                    if (index > DoorAttackTarget.ADJACENT_DOOR_INDEX) {
+                        face = tiles.get(index);
+                        target = tiles.get(index - 1);
+                        path = DoorAttackTarget.stopBefore(path, index);
+                    }
+                    var points = SteeringUtils.pathToList(path);
+                    if (face == null) {
+                        SteeringUtils.pathToPosition(points, new Vector2(start.x + 0.25f, start.y + 0.125f),
+                                new Vector2(end.x - 0.25f, end.y + 0.125f));
+                    }
+                    yield display(target) + "/" + display(face) + "/" + String.join(";", points.stream()
+                            .map(p -> String.format(Locale.ROOT, "%.3f,%.3f", p.x, p.y)).toList());
                 }
                 case "step" -> {
                     Float cost = mover.getCost(tile(start), tile(end), map, positions);
