@@ -300,6 +300,7 @@ impl World {
             owner_id: 0,
             position,
             rotation: 0.0,
+            additional_mesh: None,
             library_item: Some(LibraryItem::SpellBook {
                 kind: result
                     .researchable_type()

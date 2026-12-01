@@ -50,6 +50,13 @@ pub struct MeshCache {
     anims: HashMap<String, Option<Arc<KmfFile>>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AnimationInfo {
+    pub(crate) frames: u32,
+    /// `FrameFactorFunction.CLAMP` plays forwards, then backwards in Java.
+    pub(crate) cycle: bool,
+}
+
 impl MeshCache {
     /// `meshes_wad` — путь к Meshes.WAD.
     pub fn open(meshes_wad: &Path) -> Result<Self, String> {
@@ -81,12 +88,7 @@ impl MeshCache {
     /// `frame` — дробный номер кадра; зацикливание выполняет вызывающий код
     /// (порт `ArtResource.DOESNT_LOOP`).
     pub fn get_frame(&mut self, name: &str, frame: f32) -> Option<MeshData> {
-        let key = name.to_lowercase();
-        if !self.anims.contains_key(&key) {
-            let kmf = self.load_kmf(&key).map(Arc::new);
-            self.anims.insert(key.clone(), kmf);
-        }
-        let kmf = self.anims.get(&key)?.as_ref()?.clone();
+        let kmf = self.animation_file(name)?;
         match kmf.r#type {
             Some(KmfType::Anim) => {
                 let anim = kmf.anim.as_ref()?;
@@ -95,6 +97,24 @@ impl MeshCache {
             Some(KmfType::Mesh) => self.get(name).cloned(),
             _ => None,
         }
+    }
+
+    pub(crate) fn animation_info(&mut self, name: &str) -> Option<AnimationInfo> {
+        let kmf = self.animation_file(name)?;
+        let anim = kmf.anim.as_ref().filter(|anim| anim.frames > 0)?;
+        Some(AnimationInfo {
+            frames: anim.frames,
+            cycle: anim.frame_factor_function == 0,
+        })
+    }
+
+    fn animation_file(&mut self, name: &str) -> Option<Arc<KmfFile>> {
+        let key = name.to_lowercase();
+        if !self.anims.contains_key(&key) {
+            let kmf = self.load_kmf(&key).map(Arc::new);
+            self.anims.insert(key.clone(), kmf);
+        }
+        self.anims.get(&key)?.clone()
     }
 
     fn load_kmf(&mut self, key: &str) -> Option<KmfFile> {

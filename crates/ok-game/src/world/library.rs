@@ -8,6 +8,7 @@ use crate::researchable::ResearchableType;
 
 pub const LIBRARY_ROOM_ID: u8 = 6;
 pub(super) const OBJECT_SPELL_BOOK_ID: u8 = 4;
+pub(super) const OBJECT_BOOKCASE_ID: u8 = 64;
 const ITEMS_PER_SHELF: usize = 2;
 const STORED_HEIGHT: f32 = FLOOR_HEIGHT + 19.0 / 16.0;
 const PAIR_OFFSET: f32 = 682.0 / 4096.0;

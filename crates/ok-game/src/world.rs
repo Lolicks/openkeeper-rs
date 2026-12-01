@@ -27,7 +27,7 @@ pub mod library;
 mod research;
 mod research_work;
 
-use library::{LibraryItem, LibraryStorage, LIBRARY_ROOM_ID};
+use library::{LibraryItem, LibraryStorage, LIBRARY_ROOM_ID, OBJECT_BOOKCASE_ID};
 pub use research::ResearchTick;
 use research::WorldResearch;
 pub use research_work::ResearchWork;
@@ -184,6 +184,8 @@ pub struct WorldObject {
     /// jME-координаты: x, y (высота), z = координата карты y.
     pub position: [f32; 3],
     pub rotation: f32,
+    /// Индекс в `GameObject.additional_resources`, если задан `ObjectViewState`.
+    pub additional_mesh: Option<u8>,
     pub library_item: Option<LibraryItem>,
 }
 
@@ -681,6 +683,7 @@ impl World {
                     object.pos_y as f32,
                 ],
                 rotation: 0.0,
+                additional_mesh: None,
                 library_item,
             });
         }
@@ -716,6 +719,7 @@ impl World {
                                 center_y as f32,
                             ],
                             rotation,
+                            additional_mesh: None,
                             library_item: None,
                         });
                     };
@@ -797,6 +801,9 @@ impl World {
                                 let furniture = WorldObjectId(self.objects.len() + spawned.len());
                                 storage.add_shelf(tile, furniture);
                             }
+                            // LibraryController: вариант шкафа из координат тайла,
+                            // нечётные ряды повёрнуты на π.
+                            let bookcase = library.is_some() && object_id == OBJECT_BOOKCASE_ID;
                             spawned.push(WorldObject {
                                 object_id,
                                 owner_id: 0,
@@ -805,7 +812,14 @@ impl World {
                                     object_position_y(object_id),
                                     f32::from(tile.1),
                                 ],
-                                rotation: 0.0,
+                                rotation: if bookcase {
+                                    f32::from(tile.1 & 1) * std::f32::consts::PI
+                                } else {
+                                    0.0
+                                },
+                                additional_mesh: bookcase.then(|| {
+                                    get_tile_random((i32::from(tile.0), i32::from(tile.1)), 3) as u8
+                                }),
                                 library_item: None,
                             });
                         }
@@ -845,6 +859,7 @@ impl World {
                             p.1 as f32 + (wall_y - p.1 as i32) as f32 * WALL_OBJECT_DISTANCE,
                         ],
                         rotation: direction.angle() + std::f32::consts::PI,
+                        additional_mesh: None,
                         library_item: None,
                     });
                 }
@@ -861,6 +876,7 @@ impl World {
                                 owner_id: room.owner_id,
                                 position: [x as f32, object_position_y(object_id), y as f32],
                                 rotation: 0.0,
+                                additional_mesh: None,
                                 library_item: None,
                             });
                         }

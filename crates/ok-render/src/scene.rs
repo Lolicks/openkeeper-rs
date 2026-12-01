@@ -5,7 +5,8 @@
 //! тайл `(x, y)` стоит в точке `(x, 0, y)` (`WorldUtils.pointToVector3f`).
 //! Платформенный рендер — Direct3D 9 (`d3d9`); шов под другие бэкенды.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::RandomState, HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,6 +16,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::creature_view::CreatureViews;
 use crate::d3d9;
 use crate::mesh_cache::{MeshCache, MeshData};
 use crate::player_camera::{camera_mode, CameraPreset, PlayerCamera};
@@ -29,7 +31,8 @@ use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::KwdFile;
 use ok_game::dungeon_heart::DungeonHeartConstruction;
-use ok_game::world::{has_room_walls, WallDirection};
+use ok_game::level_simulation::LevelSimulation;
+use ok_game::world::{has_room_walls, WallDirection, OBJECT_PRISON_DOORBAR_ID, OBJECT_PRISON_DOOR_ID};
 
 /// Скорости из `PlayerCameraState`.
 const ZOOM_SPEED: f32 = 20.0;
@@ -62,6 +65,8 @@ struct App {
     zoom: Option<f32>,
     last_frame: Instant,
     world: Option<ok_game::World>,
+    simulation: Option<LevelSimulation>,
+    creature_views: CreatureViews,
     /// Время анимаций (секунды от запуска) для Anim-мешей.
     anim_time: f32,
     /// Порт `DungeonHeartConstruction` — видимость плага, шагов и арок.
@@ -102,7 +107,7 @@ pub enum ScenePart {
     Full,
     /// Террейн, комнаты, вода, статичные объекты, модели факелов.
     Static,
-    /// Анимированные объекты (двери, сердце) и пламя факелов.
+    /// Существа, подвижные предметы, анимированные объекты и пламя факелов.
     Dynamic,
 }
 
@@ -251,6 +256,7 @@ fn build_scene(
     heart_construction: &DungeonHeartConstruction,
     camera_eye: [f32; 3],
     part: ScenePart,
+    creature_views: &CreatureViews,
 ) -> Scene {
     let build_static = part != ScenePart::Dynamic;
     let build_dynamic = part != ScenePart::Static;
@@ -687,7 +693,7 @@ fn build_scene(
     }
 
     // Объекты карты: порт `PlayerEntityViewState.ObjectModelContainer` +
-    // `ObjectViewControl` (модель — `GameObject.mesh_resource`).
+    // `ObjectViewControl` (модель — ресурс из текущего ObjectViewState).
     let mut has_animations = false;
     let mut missing_object_models: HashSet<String> = HashSet::new();
     if let Some(meshes) = meshes.as_deref_mut() {
@@ -703,7 +709,12 @@ fn build_scene(
                 }
                 let Some(resource) = objects
                     .get(&object.object_id)
-                    .and_then(|definition| definition.mesh_resource.as_ref())
+                    .and_then(|definition| {
+                        object
+                            .additional_mesh
+                            .and_then(|index| definition.additional_resources.get(usize::from(index)))
+                            .or(definition.mesh_resource.as_ref())
+                    })
                 else {
                     continue;
                 };
@@ -718,13 +729,16 @@ fn build_scene(
                 // не запускается вовсе, поэтому остаётся bind-поза KMF —
                 // кадр 0. Для остальных AnimatingMesh порт
                 // `ObjectViewControl.playAnimation` играет с текущего времени.
-                let is_prison_door = matches!(object.object_id, 109 | 116);
+                let is_prison_door = matches!(object.object_id, OBJECT_PRISON_DOOR_ID | OBJECT_PRISON_DOORBAR_ID);
                 let is_animated = !is_prison_door
                     && matches!(
                         resource.data,
                         ArtResourceData::AnimatingMesh { frames, fps, .. } if frames > 0 && fps > 0
                     );
-                if is_animated != build_dynamic {
+                // Книга может появиться, исчезнуть или сменить позицию даже
+                // со статичным KMF. Она не должна попасть в кеш террейна.
+                let is_dynamic = is_animated || object.library_item.is_some();
+                if (is_dynamic && !build_dynamic) || (!is_dynamic && !build_static) {
                     continue;
                 }
                 let mut frame_mesh = None;
@@ -764,6 +778,25 @@ fn build_scene(
                     argb(owner[0], owner[1], owner[2], 255),
                     textures,
                 );
+            }
+        }
+    }
+
+    if build_dynamic {
+        if let Some(meshes) = meshes.as_deref_mut() {
+            for (id, creature) in world.creatures() {
+                has_animations = true;
+                if let Some(mesh) = creature_views.mesh(id, creature, kwd, meshes) {
+                    append_mesh(
+                        &mut groups,
+                        &mut index_by_key,
+                        &mesh,
+                        creature.pose.rotation,
+                        creature.position(),
+                        argb(255, 255, 255, 255),
+                        textures,
+                    );
+                }
             }
         }
     }
@@ -869,6 +902,7 @@ impl App {
                     &self.heart_construction,
                     self.camera.eye,
                     ScenePart::Static,
+                    &self.creature_views,
                 );
                 self.static_scene = Some(static_scene);
                 self.static_phase = phase;
@@ -882,6 +916,7 @@ impl App {
                 &self.heart_construction,
                 self.camera.eye,
                 ScenePart::Dynamic,
+                &self.creature_views,
             );
             let static_vertices = self
                 .static_scene
@@ -972,6 +1007,9 @@ impl App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
         let attrs = Window::default_attributes()
             .with_title("OpenKeeper-rs")
             .with_inner_size(winit::dpi::LogicalSize::new(960.0, 600.0));
@@ -1000,6 +1038,11 @@ impl ApplicationHandler for App {
                 self.world = ok_game::World::new(&self.kwd, &player_ids);
 
                 if let Some(world) = &self.world {
+                    self.simulation = Some(LevelSimulation::new(
+                        world,
+                        RandomState::new().hash_one(()) as i64,
+                    ));
+                    self.creature_views.observe(world);
                     // Порт `DungeonHeartConstruction(... delay ...)`: задержка
                     // берётся из переменной уровня
                     // `TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS`.
@@ -1033,6 +1076,9 @@ impl ApplicationHandler for App {
                     self.init_renderer(&w);
                     self.window = Some(w);
                 }
+                // Время загрузки карты, WAD и устройства не является игровым.
+                self.start = Instant::now();
+                self.last_frame = self.start;
             }
             Err(e) => {
                 log::error!("create_window: {e}");
@@ -1163,7 +1209,8 @@ impl App {
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
-        let t = (now - self.start).as_secs_f32();
+        let elapsed = now - self.start;
+        let t = elapsed.as_secs_f32();
         // Порт jME `tpf`: реальное время кадра, без обрезки (как в Java).
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
@@ -1175,11 +1222,21 @@ impl App {
         self.camera.update(dt);
         self.update_camera_input(dt);
 
+        let mut logic_advanced = false;
+        if let (Some(world), Some(simulation)) = (&mut self.world, &mut self.simulation) {
+            let views = &mut self.creature_views;
+            simulation.advance_to(world, &self.kwd, elapsed, |_, world| {
+                logic_advanced = true;
+                views.observe(world);
+            });
+            views.advance(world, &self.kwd, dt);
+        }
+
         // Anim-объекты (сердце, двери) и пламя: динамика каждый кадр;
         // статика берётся из кеша.
         let phase_changed =
             self.static_phase != self.heart_construction.visibility_phase();
-        if phase_changed
+        if phase_changed || logic_advanced
             || self
                 .scene
                 .as_ref()
@@ -1269,6 +1326,8 @@ pub fn run(
         shot_taken: false,
         last_frame: Instant::now(),
         world: None,
+        simulation: None,
+        creature_views: CreatureViews::default(),
         anim_time: 0.0,
         heart_construction: DungeonHeartConstruction::new(0.0),
     };
