@@ -210,6 +210,7 @@ fn keeper(world: &World, creature: &WorldCreature) -> String {
         Some(AiState::Idle) => "IDLE",
         Some(AiState::Work) => "WORK",
         Some(AiState::Eating) => "EATING",
+        Some(AiState::Sleeping) => "SLEEPING",
         None => "null",
     };
     let hunger = creature.hunger().map_or_else(|| "-".into(), |h| h.amount_needed.to_string());

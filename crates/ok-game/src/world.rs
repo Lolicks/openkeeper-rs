@@ -28,6 +28,8 @@ mod hatchery;
 pub use hatchery::{Chicken, ChickenState, Hatchery};
 mod hunger;
 pub use hunger::{CreatureHunger, EatWork};
+mod lair;
+pub use lair::{CreatureSleep, Lair, LairWork, LAIR_ROOM_ID};
 mod loose_gold;
 
 pub mod library;
@@ -508,6 +510,11 @@ pub struct World {
     chickens: BTreeMap<WorldObjectId, hatchery::Chicken>,
     /// `ChickenSpawnSystem.timeElapsed`.
     chicken_spawn_time: f64,
+    /// Логова по номеру комнаты.
+    lairs: BTreeMap<u32, lair::Lair>,
+    /// Такт только исследователей (`tick_research_logic`): как у
+    /// InstalledResearchProbe, задач логова и сна нет.
+    research_only: bool,
     pub(crate) reachability: RefCell<ReachabilityCache>,
     research: WorldResearch,
     ticks_per_sec: u16,
@@ -607,6 +614,8 @@ impl World {
             hatcheries: BTreeMap::new(),
             chickens: BTreeMap::new(),
             chicken_spawn_time: 0.0,
+            lairs: BTreeMap::new(),
+            research_only: false,
             reachability: RefCell::default(),
             research: WorldResearch::new(kwd, player_ids),
             ticks_per_sec: kwd.level.as_ref().map(|l| l.ticks_per_sec).unwrap_or(30),
@@ -942,6 +951,7 @@ impl World {
 
         self.objects.extend(spawned.into_iter().map(Some));
         self.init_hatcheries(coops);
+        self.init_lairs();
     }
 
     pub fn tile(&self, x: u16, y: u16) -> Option<&TileState> {

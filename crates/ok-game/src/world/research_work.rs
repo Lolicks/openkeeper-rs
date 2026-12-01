@@ -23,6 +23,7 @@ pub enum AiState {
     Idle,
     Work,
     Eating,
+    Sleeping,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -56,9 +57,12 @@ impl World {
     }
 
     pub(crate) fn tick_level_logic(&mut self, kwd: &KwdFile, time: f64, tpf: f32, rng: &mut JavaRandom) {
+        self.research_only = false;
         self.begin_navigation_tick();
         self.begin_gold_lookup_tick();
         self.refresh_eat_locations();
+        // GameLoopManager: CreatureSleepSystem идёт до PlayerSpellbookSystem
+        self.tick_sleep(kwd, time);
         self.tick_stored_books();
         // GameLoopManager: ChickenSpawnSystem идёт до CreatureAiSystem
         self.tick_chicken_spawn(kwd, time, tpf, rng);
@@ -80,7 +84,8 @@ impl World {
 
     /// Подмножество GameLoopManager: книги, затем задания существ с отдельным
     /// тактом руления. Книга, созданная в этом такте, учитывается в следующем.
-    /// Усталость, оплата и конкурирующие профессии сюда пока не входят.
+    /// Усталость, оплата и конкурирующие профессии сюда не входят, задач
+    /// логова и сна нет.
     pub fn tick_research_logic(
         &mut self,
         kwd: &KwdFile,
@@ -88,6 +93,7 @@ impl World {
         tpf: f32,
         rng: &mut JavaRandom,
     ) {
+        self.research_only = true;
         self.begin_navigation_tick();
         self.begin_gold_lookup_tick();
         self.tick_stored_books();
@@ -153,6 +159,7 @@ impl World {
         match self.creatures[id.0].ai_state {
             Some(AiState::Work) => self.work_update(kwd, id, def, time, rng),
             Some(AiState::Eating) => self.eating_update(kwd, id, def, time, rng),
+            Some(AiState::Sleeping) => self.sleeping_update(kwd, id, def, time, rng),
             _ => self.idle_update(kwd, id, def, time, rng),
         }
         // Состояние сверяется только в конце такта: смены внутри такта
@@ -179,12 +186,14 @@ impl World {
             // WORK.exit: unassingCurrentTask
             creature.research_work = None;
             creature.eat_work = None;
+            creature.lair_work = None;
         }
+        // SLEEPING.exit (stopRecuperating) лишь показывает кровать
         creature.ai_state = Some(state);
         match state {
             AiState::Idle => self.idle_enter(kwd, id, def, time, rng),
             AiState::Work => self.navigate_to_assigned_task(kwd, id, time),
-            AiState::Eating => {}
+            AiState::Eating | AiState::Sleeping => {}
         }
     }
 
@@ -195,6 +204,8 @@ impl World {
             self.navigate_researcher(kwd, id, task, time);
         } else if let Some(work) = creature.eat_work {
             self.navigate_to_food(kwd, id, work, time);
+        } else if let Some(work) = creature.lair_work {
+            self.navigate_to_lair_work(kwd, id, work, time);
         }
     }
 
@@ -223,6 +234,7 @@ impl World {
         // unassingCurrentTask снимает задачу, но оставляет начатый путь
         self.creatures[id.0].research_work = None;
         self.creatures[id.0].eat_work = None;
+        self.creatures[id.0].lair_work = None;
         if !self.find_stuff_to_do(kwd, id, def, time, rng) {
             self.wander(kwd, id, time, rng);
         }
@@ -247,10 +259,18 @@ impl World {
     }
 
     /// `findStuffToDo` → `findWork`: из профессий перенесено только исследование.
-    /// Возвращает `foundWork`. Отряд, цель героя, логово и сон в оригинале
-    /// проверяются раньше голода, оплата и Казино — позже; всё это пока не
-    /// перенесено, поэтому из нужд остался только голод.
+    /// Возвращает `foundWork`. Порядок нужд: логово, сон, голод. Отряд и цель
+    /// героя в оригинале идут раньше логова, оплата и Казино — после голода;
+    /// они пока не перенесены.
     fn find_stuff_to_do(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) -> bool {
+        if self.needs_lair(def, id) && !self.has_lair(id) && self.find_lair(kwd, id, rng) {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return true;
+        }
+        if self.has_lair(id) && self.is_need_for_sleep(def, id) && self.go_to_sleep(kwd, id, time) {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return true;
+        }
         if self.is_hungry(kwd, id, time) && self.go_to_eat(kwd, id, time) {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return true;
@@ -285,8 +305,8 @@ impl World {
         }
     }
 
-    /// `WORK.update`: из прерываний перенесён только голод; сон и оплата
-    /// пока не прерывают работу.
+    /// `WORK.update`: из прерываний перенесены голод и сон; оплата пока
+    /// не прерывает работу.
     fn work_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
         if self.should_flee_or_attack(kwd, id, def, time, rng) {
             return;
@@ -295,9 +315,16 @@ impl World {
             self.eat_work_update(kwd, id, def, work, time, rng);
             return;
         }
-        // Исследование прерывается голодом, в том числе по пути к месту.
-        // Задача еды заменила его, состояние остаётся WORK.
-        if self.creatures[id.0].research_work.is_some() && self.is_hungry(kwd, id, time) && self.go_to_eat(kwd, id, time) {
+        if let Some(work) = self.creatures[id.0].lair_work {
+            self.lair_work_update(kwd, id, def, work, time, rng);
+            return;
+        }
+        // Исследование прерывается голодом, затем усталостью, в том числе
+        // по пути к месту. Новая задача заменила его, состояние остаётся WORK.
+        if self.creatures[id.0].research_work.is_some()
+            && ((self.is_hungry(kwd, id, time) && self.go_to_eat(kwd, id, time))
+                || (self.has_lair(id) && self.is_need_for_sleep(def, id) && self.go_to_sleep(kwd, id, time)))
+        {
             self.navigate_to_assigned_task(kwd, id, time);
             return;
         }
@@ -340,6 +367,7 @@ impl World {
         let creature = &mut self.creatures[id.0];
         creature.research_work = None;
         creature.eat_work = None;
+        creature.lair_work = None;
         creature.ai_state = None;
         creature.stop_navigation();
     }
@@ -374,6 +402,7 @@ impl World {
         let rounds = 7 + rng.next_int(7);
         let task = self.make_research_work(kwd, def, room, tile, rounds, rng);
         self.creatures[id.0].research_work = Some(task);
+        self.creatures[id.0].lair_work = None;
         self.creatures[id.0].research_job_picked_at = Some(time);
         true
     }

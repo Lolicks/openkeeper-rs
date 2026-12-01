@@ -349,6 +349,7 @@ fn replay(fields: &[&str]) -> String {
                     Some(AiState::Idle) => "IDLE",
                     Some(AiState::Work) => "WORK",
                     Some(AiState::Eating) => "EATING",
+                    Some(AiState::Sleeping) => "SLEEPING",
                     None => "-",
                 })
                 .collect();

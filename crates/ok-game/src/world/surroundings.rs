@@ -136,8 +136,10 @@ impl World {
             if !unblocked.contains(&entity) {
                 continue;
             }
-            // `removeFromRoomStrorage` и `removeLair` относятся к самому существу;
-            // у рабочего нет ни хранилища, ни логова. `Objective` здесь не моделируется.
+            // Ошибка оригинала: `removeFromRoomStrorage` и `removeLair` относятся
+            // к самому существу, а не к цели, и оно теряет свою кровать при каждом
+            // обращении. Хранилища у существа нет. `Objective` здесь не моделируется.
+            self.remove_lair(id);
             self.set_sensed_owner(entity, owner);
             converted = true;
         }

@@ -57,6 +57,10 @@ pub struct WorldCreature {
     /// `CreatureComponent.hungerFill`, с поправкой на уровень.
     pub(super) hunger_fill: i32,
     pub(super) eat_work: Option<super::EatWork>,
+    /// `CreatureSleep`; есть только у существ с `timeSleep` > 0.
+    pub(super) sleep: Option<super::CreatureSleep>,
+    /// Задача `ClaimLair` или `GoToSleep`.
+    pub(super) lair_work: Option<super::LairWork>,
     /// `CreatureController.motionless`: сколько секунд существо стоит.
     pub(super) motionless: f32,
     pub(super) dig_work: Option<DigWork>,
@@ -88,6 +92,14 @@ impl WorldCreature {
 
     pub fn hunger(&self) -> Option<&super::CreatureHunger> {
         self.hunger.as_ref()
+    }
+
+    pub fn sleep(&self) -> Option<&super::CreatureSleep> {
+        self.sleep.as_ref()
+    }
+
+    pub fn lair_work(&self) -> Option<&super::LairWork> {
+        self.lair_work.as_ref()
     }
 
     /// Текущее состояние автомата `CreatureState`, если он уже запущен.
@@ -276,6 +288,9 @@ impl World {
                 hunger: (def.attributes.hunger_fill > 0).then(|| super::CreatureHunger::new(0.0, 0)),
                 hunger_fill,
                 eat_work: None,
+                // CreaturesController: сон только при timeSleep > 0, без кровати
+                sleep: (def.attributes.time_sleep > 0).then(|| super::CreatureSleep::new(0.0)),
+                lair_work: None,
                 motionless: 0.0,
                 dig_work: None,
                 worker_motionless: None,
