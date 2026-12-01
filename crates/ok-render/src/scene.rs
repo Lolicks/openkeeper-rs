@@ -46,6 +46,10 @@ struct App {
     renderer: Option<d3d9::Renderer>,
     window: Option<Window>,
     scene: Option<Scene>,
+    /// Кеш статической геометрии (террейн, комнаты, вода, статичные объекты).
+    static_scene: Option<Scene>,
+    /// Фаза `DungeonHeartConstruction`, для которой построен кеш.
+    static_phase: (bool, bool),
     /// Порт `PlayerCamera` с пресетом GAME из уровня.
     camera: PlayerCamera,
     pressed: HashSet<PhysicalKey>,
@@ -54,6 +58,8 @@ struct App {
     shot_taken: bool,
     /// Отладка: смотреть в заданный тайл вместо стартовой камеры уровня.
     look: Option<[f32; 2]>,
+    /// Отладка: абсолютная высота камеры (приближение).
+    zoom: Option<f32>,
     last_frame: Instant,
     world: Option<ok_game::World>,
     /// Время анимаций (секунды от запуска) для Anim-мешей.
@@ -81,6 +87,7 @@ pub fn argb(r: u8, g: u8, b: u8, a: u8) -> u32 {
 }
 
 /// Геометрия сцены: вершины тайлов с UV, батчи по текстуре.
+#[derive(Clone)]
 pub struct Scene {
     pub vertices: Vec<Vertex>,
     pub batches: Vec<SceneBatch>,
@@ -88,10 +95,22 @@ pub struct Scene {
     pub has_animations: bool,
 }
 
+/// Какая часть сцены строится: статика кешируется, динамика — каждый кадр.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ScenePart {
+    /// Всё сразу (отладка/скриншоты без кеша).
+    Full,
+    /// Террейн, комнаты, вода, статичные объекты, модели факелов.
+    Static,
+    /// Анимированные объекты (двери, сердце) и пламя факелов.
+    Dynamic,
+}
+
 /// Батч геометрии: текстура, диапазон вершин и режим прозрачности.
 ///
 /// `alpha_blend` — порт `RenderQueue.Bucket.Transparent`: такой батч
 /// рисуется после непрозрачных, с alpha blending и без записи в Z-буфер.
+#[derive(Clone)]
 pub struct SceneBatch {
     pub texture: Option<String>,
     pub start: usize,
@@ -231,10 +250,14 @@ fn build_scene(
     anim_time: f32,
     heart_construction: &DungeonHeartConstruction,
     camera_eye: [f32; 3],
+    part: ScenePart,
 ) -> Scene {
+    let build_static = part != ScenePart::Dynamic;
+    let build_dynamic = part != ScenePart::Static;
     // Преразрешение мешей по ресурсам terrain (один раз на terrain id):
     // (верх/пол, боковая стена).
     let mut resolved: HashMap<u8, (Option<MeshData>, Option<MeshData>)> = HashMap::new();
+    if build_static {
     if let Some(meshes) = meshes.as_deref_mut() {
         for tile in &world.tiles {
             let tid = tile.terrain_id;
@@ -275,20 +298,24 @@ fn build_scene(
             }
         }
     }
+    }
 
     let mut groups: Vec<SceneGroup> = Vec::new();
     let mut index_by_key: HashMap<(String, bool, bool), usize> = Default::default();
 
     // Тайл комнаты → индекс инстанса (порт `roomCoordinates` в MapViewController).
     let mut room_by_coord: HashMap<(u16, u16), usize> = HashMap::new();
-    for (index, room) in world.rooms.iter().enumerate() {
-        for &coordinate in &room.coordinates {
-            room_by_coord.insert(coordinate, index);
+    if build_static {
+        for (index, room) in world.rooms.iter().enumerate() {
+            for &coordinate in &room.coordinates {
+                room_by_coord.insert(coordinate, index);
+            }
         }
     }
     let mut missing_wall_models: HashSet<String> = HashSet::new();
     let mut missing_special_models: HashSet<String> = HashSet::new();
 
+    if build_static {
     for tile in &world.tiles {
         let Some(terrain) = kwd
             .terrain_tiles
@@ -384,14 +411,16 @@ fn build_scene(
             continue;
         }
 
-        let (floor_mesh, side_mesh) = resolved
-            .get(&tile.terrain_id)
-            .cloned()
-            .unwrap_or((None, None));
+        // Без clone: меши берутся из кэша по ссылке (клон MeshData на каждый
+        // тайл стоил десятки миллисекунд).
+        let (floor_mesh, side_mesh) = match resolved.get(&tile.terrain_id) {
+            Some((floor, side)) => (floor.as_ref(), side.as_ref()),
+            None => (None, None),
+        };
 
         // Порт handleTop: SOLID -> top_resource, иначе -> complete_resource.
         let mut mesh_passes: Vec<(&MeshData, f32)> = Vec::new();
-        if let Some(m) = &floor_mesh {
+        if let Some(m) = floor_mesh {
             mesh_passes.push((m, 0.0));
         }
 
@@ -490,7 +519,7 @@ fn build_scene(
                     continue;
                 }
 
-                if let Some(side) = &side_mesh {
+                if let Some(side) = side_mesh {
                     mesh_passes.push((side, *angle));
                 }
             }
@@ -537,11 +566,13 @@ fn build_scene(
             ]);
         }
     }
+    }
 
     // Полы комнат: порт `MapViewController.handleRoom` ->
     // `RoomFactory.constructRoom` -> `RoomConstructor.constructFloor`.
     // Пол строится один раз на инстанс комнаты, а не на тайл.
     let mut missing_floor_models: HashSet<String> = HashSet::new();
+    if build_static {
     if let Some(meshes) = meshes.as_deref_mut() {
         if let Some(rooms) = &kwd.rooms_by_terrain_id {
             for room in &world.rooms {
@@ -570,9 +601,11 @@ fn build_scene(
             }
         }
     }
+    }
 
     // Поверхности воды/лавы: порт `refreshWaterAndLavaSurfaces` ->
     // `Water.createMesh`. Вода прозрачная, лава — непрозрачная.
+    if build_static {
     if let Some(terrains) = &kwd.terrain_tiles {
         for terrain in terrains.values() {
             if !terrain.has_flag(terrain_flag::CONSTRUCTION_TYPE_WATER) {
@@ -651,6 +684,7 @@ fn build_scene(
             }
         }
     }
+    }
 
     // Объекты карты: порт `PlayerEntityViewState.ObjectModelContainer` +
     // `ObjectViewControl` (модель — `GameObject.mesh_resource`).
@@ -676,18 +710,35 @@ fn build_scene(
                 if resource.name.is_empty() {
                     continue;
                 }
-                // Порт `ObjectViewControl.playAnimation`: AnimatingMesh
-                // проигрывается с текущего времени (fps из ArtResource).
+                // Статика кешируется, анимированные меши (сердце)
+                // перестраиваются каждый кадр.
+                //
+                // Порт `ObjectViewControl.setSpatial`: для 109/116 (дверь и
+                // засов тюрьмы, `PrisonController.constructObjects`) анимация
+                // не запускается вовсе, поэтому остаётся bind-поза KMF —
+                // кадр 0. Для остальных AnimatingMesh порт
+                // `ObjectViewControl.playAnimation` играет с текущего времени.
+                let is_prison_door = matches!(object.object_id, 109 | 116);
+                let is_animated = !is_prison_door
+                    && matches!(
+                        resource.data,
+                        ArtResourceData::AnimatingMesh { frames, fps, .. } if frames > 0 && fps > 0
+                    );
+                if is_animated != build_dynamic {
+                    continue;
+                }
                 let mut frame_mesh = None;
-                if let ArtResourceData::AnimatingMesh { frames, fps, .. } = resource.data {
-                    if frames > 0 && fps > 0 {
-                        let mut frame = anim_time * fps as f32;
-                        if resource.flags & art_resource_flag::DOESNT_LOOP != 0 {
-                            frame = frame.min((frames - 1) as f32);
-                        }
-                        frame_mesh = meshes.get_frame(&resource.name, frame);
-                        if frame_mesh.is_some() {
-                            has_animations = true;
+                if !is_prison_door {
+                    if let ArtResourceData::AnimatingMesh { frames, fps, .. } = resource.data {
+                        if frames > 0 && fps > 0 {
+                            let mut frame = anim_time * fps as f32;
+                            if resource.flags & art_resource_flag::DOESNT_LOOP != 0 {
+                                frame = frame.min((frames - 1) as f32);
+                            }
+                            frame_mesh = meshes.get_frame(&resource.name, frame);
+                            if frame_mesh.is_some() {
+                                has_animations = true;
+                            }
                         }
                     }
                 }
@@ -724,7 +775,7 @@ fn build_scene(
     let flame_atlas = textures
         .map(|t| t.has_frames("ktorch", torch_flame::FRAMES))
         .unwrap_or(false);
-    let flame_group = if flame_atlas {
+    let flame_group = if build_dynamic && flame_atlas {
         let key = (torch_flame::ATLAS_NAME.to_string(), true, true);
         Some(*index_by_key.entry(key).or_insert_with(|| {
             groups.push(SceneGroup {
@@ -742,28 +793,32 @@ fn build_scene(
     if let Some(meshes) = meshes.as_deref_mut() {
         for torch in torch::build(world, kwd) {
             torch_count += 1;
-            let Some(mesh) = meshes.get(&torch.model) else {
-                if missing_torch_models.insert(torch.model.clone()) {
-                    log::warn!("факел: нет меша {}", torch.model);
-                }
-                continue;
-            };
-            append_mesh(
-                &mut groups,
-                &mut index_by_key,
-                mesh,
-                torch.rotation,
-                torch.position,
-                argb(255, 255, 255, 255),
-                textures,
-            );
-            if let Some(group_index) = flame_group {
-                torch_flame::append(
-                    &mut groups[group_index].vertices,
-                    &torch,
-                    camera_eye,
-                    anim_time,
+            if build_static {
+                let Some(mesh) = meshes.get(&torch.model) else {
+                    if missing_torch_models.insert(torch.model.clone()) {
+                        log::warn!("факел: нет меша {}", torch.model);
+                    }
+                    continue;
+                };
+                append_mesh(
+                    &mut groups,
+                    &mut index_by_key,
+                    mesh,
+                    torch.rotation,
+                    torch.position,
+                    argb(255, 255, 255, 255),
+                    textures,
                 );
+            }
+            if build_dynamic {
+                if let Some(group_index) = flame_group {
+                    torch_flame::append(
+                        &mut groups[group_index].vertices,
+                        &torch,
+                        camera_eye,
+                        anim_time,
+                    );
+                }
             }
         }
     }
@@ -776,8 +831,8 @@ fn build_scene(
     // Порт очередей jME: непрозрачные батчи первыми, прозрачные — последними.
     groups.sort_by_key(|group| (group.alpha_blend, group.alpha_additive));
 
-    let mut vertices = Vec::new();
-    let mut batches = Vec::new();
+    let mut vertices = Vec::with_capacity(groups.iter().map(|g| g.vertices.len()).sum());
+    let mut batches = Vec::with_capacity(groups.len());
     for group in groups {
         let start = vertices.len();
         let count = group.vertices.len();
@@ -800,7 +855,25 @@ fn build_scene(
 impl App {
     fn rebuild_scene(&mut self) {
         if let Some(world) = &self.world {
-            let scene = build_scene(
+            let phase = self.heart_construction.visibility_phase();
+            // Статика строится один раз (и при смене фазы сердца), динамика —
+            // каждый кадр: сердце анимировано, пламя — billboard.
+            let static_rebuilt = self.static_scene.is_none() || self.static_phase != phase;
+            if static_rebuilt {
+                let static_scene = build_scene(
+                    world,
+                    &self.kwd,
+                    self.textures.as_ref(),
+                    self.meshes.as_mut(),
+                    self.anim_time,
+                    &self.heart_construction,
+                    self.camera.eye,
+                    ScenePart::Static,
+                );
+                self.static_scene = Some(static_scene);
+                self.static_phase = phase;
+            }
+            let dynamic = build_scene(
                 world,
                 &self.kwd,
                 self.textures.as_ref(),
@@ -808,7 +881,40 @@ impl App {
                 self.anim_time,
                 &self.heart_construction,
                 self.camera.eye,
+                ScenePart::Dynamic,
             );
+            let static_vertices = self
+                .static_scene
+                .as_ref()
+                .map(|scene| scene.vertices.len())
+                .unwrap_or(0);
+            // Не клонируем статику каждый кадр: отрезаем прошлый динамический
+            // хвост и дописываем новый.
+            let mut scene = if static_rebuilt {
+                self.static_scene.clone().unwrap_or(Scene {
+                    vertices: Vec::new(),
+                    batches: Vec::new(),
+                    has_animations: false,
+                })
+            } else {
+                self.scene.take().unwrap_or_else(|| {
+                    self.static_scene.clone().unwrap_or(Scene {
+                        vertices: Vec::new(),
+                        batches: Vec::new(),
+                        has_animations: false,
+                    })
+                })
+            };
+            scene.vertices.truncate(static_vertices);
+            scene.batches.retain(|batch| batch.start < static_vertices);
+            for mut batch in dynamic.batches {
+                batch.start += static_vertices;
+                scene.batches.push(batch);
+            }
+            scene.vertices.extend(dynamic.vertices);
+            scene.has_animations = dynamic.has_animations;
+            // Порт очередей jME: непрозрачные батчи первыми, прозрачные — последними.
+            scene.batches.sort_by_key(|b| (b.alpha_blend, b.alpha_additive));
             self.scene = Some(scene);
             // Новая сцена — заново зальётся в буфер
             if let Some(r) = &mut self.renderer {
@@ -916,17 +1022,9 @@ impl ApplicationHandler for App {
                     let mut camera =
                         PlayerCamera::new(preset, [world.width as f32, world.height as f32]);
                     camera.set_look_at(start);
-                    log::warn!(
-                        "камера: старт=({:.1},{:.1}) eye=({:.2},{:.2},{:.2}) dir=({:.3},{:.3},{:.3})",
-                        start[0],
-                        start[1],
-                        camera.eye[0],
-                        camera.eye[1],
-                        camera.eye[2],
-                        camera.dir[0],
-                        camera.dir[1],
-                        camera.dir[2]
-                    );
+                    if let Some(height) = self.zoom {
+                        camera.set_height(height - camera.get_height());
+                    }
                     self.camera = camera;
                 }
                 self.rebuild_scene();
@@ -1076,12 +1174,16 @@ impl App {
         self.camera.update(dt);
         self.update_camera_input(dt);
 
-        // Anim-объекты (сердце, двери): перестраиваем геометрию каждый кадр.
-        if self
-            .scene
-            .as_ref()
-            .map(|scene| scene.has_animations)
-            .unwrap_or(false)
+        // Anim-объекты (сердце, двери) и пламя: динамика каждый кадр;
+        // статика берётся из кеша.
+        let phase_changed =
+            self.static_phase != self.heart_construction.visibility_phase();
+        if phase_changed
+            || self
+                .scene
+                .as_ref()
+                .map(|scene| scene.has_animations)
+                .unwrap_or(false)
         {
             self.rebuild_scene();
         }
@@ -1144,6 +1246,7 @@ pub fn run(
     dk2_root: std::path::PathBuf,
     shot: Option<(String, f32)>,
     look: Option<[f32; 2]>,
+    zoom: Option<f32>,
 ) {
     let event_loop = EventLoop::new().expect("event loop");
     let mut app = App {
@@ -1153,9 +1256,12 @@ pub fn run(
         meshes: None,
         shot,
         look,
+        zoom,
         renderer: None,
         window: None,
         scene: None,
+        static_scene: None,
+        static_phase: (false, false),
         camera: PlayerCamera::new(CameraPreset::default(), [1.0, 1.0]),
         pressed: HashSet::new(),
         start: Instant::now(),

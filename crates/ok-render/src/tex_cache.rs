@@ -14,6 +14,33 @@ pub struct TextureCache {
     dat: Vec<u8>,
     decoder: RefCell<Dk2TextureDecoder>,
     decoded: RefCell<HashMap<String, (u32, u32, Vec<u32>)>>,
+    /// Имя записи → индекс (точное и нижний регистр) — без линейного поиска.
+    by_name: HashMap<String, usize>,
+    by_name_lower: HashMap<String, usize>,
+    /// База без мипа (`TorchMM0` → `Torch`) → индекс; предпочитается MM0.
+    by_base: HashMap<String, usize>,
+    by_base_lower: HashMap<String, usize>,
+}
+
+/// База имени без мип-суффикса `MM<цифра>` (`TorchMM0` → `Torch`).
+fn mip_base(name: &str) -> Option<&str> {
+    let bytes = name.as_bytes();
+    if bytes.len() <= 3 {
+        return None;
+    }
+    let suffix = &bytes[bytes.len() - 3..];
+    if suffix[0].eq_ignore_ascii_case(&b'M')
+        && suffix[1].eq_ignore_ascii_case(&b'M')
+        && suffix[2].is_ascii_digit()
+    {
+        return Some(&name[..name.len() - 3]);
+    }
+    None
+}
+
+/// Заканчивается ли имя на `MM0` (любой регистр).
+fn is_mm0(name: &str) -> bool {
+    name.len() > 3 && name[name.len() - 3..].eq_ignore_ascii_case("MM0")
 }
 
 impl TextureCache {
@@ -25,32 +52,61 @@ impl TextureCache {
         let file =
             EngineTexturesFile::open(&dat).map_err(|e| format!("EngineTextures: {e}"))?;
         let dat = std::fs::read(&dat).map_err(|e| format!("чтение .dat: {e}"))?;
+        let mut by_name = HashMap::with_capacity(file.entries.len());
+        let mut by_name_lower = HashMap::with_capacity(file.entries.len());
+        let mut by_base: HashMap<String, usize> = HashMap::with_capacity(file.entries.len());
+        let mut by_base_lower: HashMap<String, usize> =
+            HashMap::with_capacity(file.entries.len());
+        for (index, entry) in file.entries.iter().enumerate() {
+            by_name.insert(entry.name.clone(), index);
+            by_name_lower.insert(entry.name.to_ascii_lowercase(), index);
+            // `TorchMM0` → база `Torch`: поиск по базе сразу даёт нужный мип.
+            if let Some(base) = mip_base(&entry.name) {
+                let prefer = is_mm0(&entry.name);
+                let replace = match by_base.get(base) {
+                    None => true,
+                    Some(&existing) => prefer && !is_mm0(&file.entries[existing].name),
+                };
+                if replace {
+                    by_base.insert(base.to_string(), index);
+                }
+                let lower = base.to_ascii_lowercase();
+                let replace_lower = match by_base_lower.get(&lower) {
+                    None => true,
+                    Some(&existing) => prefer && !is_mm0(&file.entries[existing].name),
+                };
+                if replace_lower {
+                    by_base_lower.insert(lower, index);
+                }
+            }
+        }
         Ok(Self {
             file,
             dat,
             decoder: RefCell::new(Dk2TextureDecoder::new()),
             decoded: RefCell::new(HashMap::new()),
+            by_name,
+            by_name_lower,
+            by_base,
+            by_base_lower,
         })
     }
 
-    /// Поиск записи по имени ресурса: точное имя → name+MM0..MM3.
+    /// Поиск записи по имени ресурса: точное имя → база с мипом (MM0 в
+    /// приоритете). Порт разрешения имён `ConvertTextures`.
     fn find_entry(&self, name: &str) -> Option<&ok_assets::textures::EngineTextureEntry> {
-        let candidates = [
-            name.to_string(),
-            format!("{name}MM0"),
-            format!("{name}MM1"),
-            format!("{name}MM2"),
-            format!("{name}MM3"),
-        ];
-        for c in &candidates {
-            if let Some(e) = self
-                .file
-                .entries
-                .iter()
-                .find(|e| e.name.eq_ignore_ascii_case(c))
-            {
-                return Some(e);
-            }
+        if let Some(&index) = self.by_name.get(name) {
+            return self.file.entries.get(index);
+        }
+        if let Some(&index) = self.by_base.get(name) {
+            return self.file.entries.get(index);
+        }
+        let lower = name.to_ascii_lowercase();
+        if let Some(&index) = self.by_name_lower.get(&lower) {
+            return self.file.entries.get(index);
+        }
+        if let Some(&index) = self.by_base_lower.get(&lower) {
+            return self.file.entries.get(index);
         }
         None
     }

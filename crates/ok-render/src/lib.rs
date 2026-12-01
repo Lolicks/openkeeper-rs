@@ -25,6 +25,7 @@ pub fn run_world(
     dk2_root: std::path::PathBuf,
     shot: Option<(String, f32)>,
     look: Option<[f32; 2]>,
+    zoom: Option<f32>,
 ) {
-    scene::run(kwd, dk2_root, shot, look);
+    scene::run(kwd, dk2_root, shot, look, zoom);
 }

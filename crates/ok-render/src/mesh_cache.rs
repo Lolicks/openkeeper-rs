@@ -224,7 +224,14 @@ fn anim_frame(kmf: &KmfFile, anim: &KmfAnim, frame: f32) -> Option<MeshData> {
                 valid = false;
                 break;
             };
-            let geom_index = geom_base as usize + geom_offset as usize;
+            // Java: `int geomIndex = geomBase + geomOffset` — offset знаковый
+            // (short); отрицательные значения допустимы.
+            let geom_index = geom_base as i32 + geom_offset as i32;
+            if geom_index < 0 {
+                valid = false;
+                break;
+            }
+            let geom_index = geom_index as usize;
             let Some(geom0) = anim.geometries.get(geom_index) else {
                 valid = false;
                 break;

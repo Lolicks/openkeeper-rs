@@ -92,10 +92,21 @@ fn main() -> ExitCode {
                 },
                 None => None,
             };
+            // Отладка камеры: абсолютная высота (приближение).
+            let zoom = match rest.iter().position(|a| a == "--zoom") {
+                Some(i) => match rest.get(i + 1).and_then(|v| v.parse::<f32>().ok()) {
+                    Some(z) => Some(z),
+                    None => {
+                        eprintln!("--zoom: нужна высота камеры");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
             match rest.get(1) {
-                Some(k) => cmd_render(Path::new(k), &config, shot, look),
+                Some(k) => cmd_render(Path::new(k), &config, shot, look, zoom),
                 None => {
-                    eprintln!("Использование: openkeeper-rs render <уровень.kwd> [--shot <png> <задержка>] [--look <x> <z>]");
+                    eprintln!("Использование: openkeeper-rs render <уровень.kwd> [--shot <png> <задержка>] [--look <x> <z>] [--zoom <высота>]");
                     ExitCode::FAILURE
                 }
             }
@@ -1045,7 +1056,6 @@ fn cmd_textures(dat_path: &Path, out_dir: &Path, name_filter: Option<&str>) -> E
     };
 
     let mut decoder = ok_assets::textures::Dk2TextureDecoder::new();
-    let mut desync_count = 0usize;
     let mut ok_count = 0usize;
     let mut errors = 0usize;
     let mut saved = 0usize;
@@ -1229,12 +1239,13 @@ fn cmd_spr(path: &Path, out_dir: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Запуск рендера карты: `render <уровень.kwd> [--shot <png> <задержка>] [--look <x> <z>]`.
+/// Запуск рендера карты: `render <уровень.kwd> [--shot <png> <задержка>] [--look <x> <z>] [--zoom <высота>]`.
 fn cmd_render(
     kwd_path: &Path,
     config: &Config,
     shot: Option<(String, f32)>,
     look: Option<[f32; 2]>,
+    zoom: Option<f32>,
 ) -> ExitCode {
 
     let mut kwd = match KwdLevel::load(kwd_path) {
@@ -1260,7 +1271,13 @@ fn cmd_render(
         kwd.map.as_ref().unwrap().height
     );
 
-    ok_render::run_world(std::sync::Arc::new(kwd), config.dk2_path.clone(), shot, look);
+    ok_render::run_world(
+        std::sync::Arc::new(kwd),
+        config.dk2_path.clone(),
+        shot,
+        look,
+        zoom,
+    );
     ExitCode::SUCCESS
 }
 

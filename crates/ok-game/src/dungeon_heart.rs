@@ -80,4 +80,10 @@ impl DungeonHeartConstruction {
     pub fn done(&self) -> bool {
         self.done
     }
+
+    /// Фаза видимости объектов сердца (плаг убран, строительство завершено) —
+    /// ключ кеша статической геометрии.
+    pub fn visibility_phase(&self) -> (bool, bool) {
+        (self.plugs_removed, self.done)
+    }
 }

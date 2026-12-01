@@ -406,10 +406,6 @@ impl Renderer {
                                 if batch.alpha_blend { 26u32 } else { 128u32 },
                             )
                             .ok();
-                        log::warn!(
-                            "batch: tex={tex_name:?} start={start} count={count} blend={}",
-                            batch.alpha_blend
-                        );
                         // Ленивое создание D3D-текстуры из кеша
                         let tex = tex_name.as_ref().and_then(|name| {
                             if !self.textures.borrow().contains_key(name) {
