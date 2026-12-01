@@ -70,14 +70,14 @@ impl World {
         for index in 0..self.creatures.len() {
             let id = WorldCreatureId(index);
             if self.creatures[index].worker {
-                if self.tick_digger(kwd, id, time, tpf, rng) {
-                    unemployed.push(id);
+                if let Some(request) = self.tick_digger(kwd, id, time, tpf, rng) {
+                    unemployed.push((id, request));
                 }
             } else {
                 self.tick_researcher(kwd, id, time, tpf, rng);
             }
         }
-        self.assign_diggers(kwd, unemployed, time);
+        self.assign_diggers(kwd, unemployed, time, rng);
     }
 
     /// Подмножество GameLoopManager: книги, затем задания существ с отдельным
@@ -240,7 +240,7 @@ impl World {
     /// `IDLE.wander` → `navigateToRandomPoint`: случайный доступный тайл в
     /// радиусе 10. Герой стоит на месте. Дверь врага на пути (`attackDoor`)
     /// пока не перенесена: такое существо остаётся без пути.
-    fn wander(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, rng: &mut JavaRandom) {
+    pub(super) fn wander(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, rng: &mut JavaRandom) {
         let creature = &self.creatures[id.0];
         if i16::from(creature.owner_id) == GOOD_PLAYER_ID {
             return;

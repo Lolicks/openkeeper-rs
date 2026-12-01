@@ -30,7 +30,6 @@ import toniarts.openkeeper.game.data.Keeper;
 import toniarts.openkeeper.game.event.GameEventService;
 import toniarts.openkeeper.game.logic.MovementSystem;
 import toniarts.openkeeper.game.logic.PositionSystem;
-import toniarts.openkeeper.game.navigation.INavigationService;
 import toniarts.openkeeper.game.navigation.NavigationService;
 import toniarts.openkeeper.game.task.TaskManager;
 import toniarts.openkeeper.game.task.TaskType;
@@ -139,12 +138,9 @@ class DigWorkParityTest {
         var creatures = new CreaturesController(kwd, data, settings, timer, game, map, level);
         var positions = new PositionSystem(map, data, creatures, null, objects);
         var navigation = new NavigationService(map, positions);
-        // Standing idle is deliberate in this fixture. All routes to work use NavigationService.
-        var noWander = proxy(INavigationService.class, (p, m, a) ->
-                m.getName().equals("findRandomAccessibleTile") ? null : m.invoke(navigation, a));
         var tasks = new TaskManager(data, world, map, objects, creatures, navigation, List.of(player), level, positions, settings);
         var imps = data.findEntities(null, CreatureComponent.class).stream().sorted().map(id ->
-                new CreatureController(id, data, definition, noWander, tasks, timer, settings,
+                new CreatureController(id, data, definition, navigation, tasks, timer, settings,
                         creatures, positions, map, level, objects, null, events)).toList();
         assertEquals(placements.size(), imps.size());
 

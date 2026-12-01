@@ -27,6 +27,16 @@ pub struct DigWork {
     swing_end: f32,
 }
 
+/// Откуда рабочий встал в `addToUnemployedWorkerQueue`: от этого зависит,
+/// бродит ли он, когда работы не нашлось.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorkRequest {
+    /// `IDLE.enter`: без работы бродит всегда.
+    Enter,
+    /// `IDLE.update`: бродит, только если стоит (`isStopped`).
+    Update,
+}
+
 #[derive(Default)]
 pub(super) struct DigTasks {
     queue: BTreeMap<(u8, Point), u64>,
@@ -162,18 +172,18 @@ impl World {
         time: f64,
         tpf: f32,
         rng: &mut JavaRandom,
-    ) -> bool {
+    ) -> Option<WorkRequest> {
         let creature = &mut self.creatures[id.0];
         if creature.owner_id < KEEPER1_ID as u8 {
-            return false;
+            return None;
         }
         if creature.condition != CreatureCondition::Mobile {
             if creature.dig_work.take().is_some() {
                 creature.stop_navigation();
             }
-            return false;
+            return None;
         }
-        let Some(feet) = position_tile(creature.pose.position) else { return false };
+        let Some(feet) = position_tile(creature.pose.position) else { return None };
         let stopped = creature.navigation().is_none();
         let first = creature.worker_motionless.is_none();
         let idle = if stopped { creature.worker_motionless.unwrap_or(0.0) + tpf } else { 0.0 };
@@ -184,20 +194,20 @@ impl World {
         // `WORK.update` и `IDLE.update` начинаются с `shouldFleeOrAttack`
         if self.check_surroundings(kwd, id) {
             self.creatures[id.0].dig_work = None;
-            return true;
+            return Some(WorkRequest::Enter);
         }
 
         let creature = &mut self.creatures[id.0];
         let Some(mut work) = creature.dig_work else {
             // `IDLE.enter` сразу запрашивает работу, `IDLE.update` — через 5 с без движения.
             if std::mem::take(&mut creature.worker_lost_task) || first {
-                return true;
+                return Some(WorkRequest::Enter);
             }
             if idle >= IDLE_RECHECK_SECONDS {
                 creature.worker_motionless = Some(0.0);
-                return true;
+                return Some(WorkRequest::Update);
             }
-            return false;
+            return None;
         };
 
         // `WORK` может пережить снятие метки и смену террейна до конца удара.
@@ -206,7 +216,7 @@ impl World {
             || !self.open_dig_sides(kwd, work.tile).any(|side| !self.full_dig_side(side))
         {
             self.creatures[id.0].dig_work = None;
-            return true;
+            return Some(WorkRequest::Enter);
         }
 
         work.elapsed = work.elapsed.map(|elapsed| elapsed + tpf);
@@ -223,7 +233,7 @@ impl World {
                             let creature = &mut self.creatures[id.0];
                             creature.dig_work = None;
                             creature.worker_lost_task = true;
-                            return false;
+                            return None;
                         } else {
                             let def_id = creature.creature_id;
                             let gold = self.damage_tile_with_worker(kwd, work.tile, owner, Some(id));
@@ -242,10 +252,32 @@ impl World {
             }
         }
         self.creatures[id.0].dig_work = Some(work);
-        false
+        None
     }
 
-    pub(super) fn assign_diggers(&mut self, kwd: &KwdFile, waiting: Vec<WorldCreatureId>, time: f64) {
+    /// `processUnemployedWorkerQueue`. Без работы рабочий получает `false` и
+    /// бродит. Хеш контроллера — `2697 + 32 * id`, все рабочие попадают в одну
+    /// корзину `HashMap`, поэтому обход идёт по игрокам, затем в порядке такта.
+    pub(super) fn assign_diggers(
+        &mut self,
+        kwd: &KwdFile,
+        mut waiting: Vec<(WorldCreatureId, WorkRequest)>,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) {
+        waiting.sort_by_key(|&(id, _)| self.creatures[id.0].owner_id);
+        self.assign_dig_tasks(kwd, waiting.iter().map(|&(id, _)| id).collect(), time);
+        for (id, request) in waiting {
+            let creature = &self.creatures[id.0];
+            if creature.dig_work.is_none()
+                && (request == WorkRequest::Enter || creature.navigation().is_none())
+            {
+                self.wander(kwd, id, time, rng);
+            }
+        }
+    }
+
+    fn assign_dig_tasks(&mut self, kwd: &KwdFile, waiting: Vec<WorldCreatureId>, time: f64) {
         if waiting.is_empty() || self.dig_tasks.queue.is_empty() {
             return;
         }
