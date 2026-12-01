@@ -1,8 +1,8 @@
 name: build
 
+# Проверки запускаются вручную, когда блок порта закрыт целиком (gh workflow run build.yml), и для релиза
 on:
   push:
-    branches: [main, 'ci/**']
     tags: ["v*"]
   workflow_dispatch:
 
@@ -65,6 +65,7 @@ jobs:
           OPENKEEPER_TILE_SELECTION_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/tile_selection.trace
           OPENKEEPER_DIG_WORK_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/dig_work.trace
           OPENKEEPER_HATCHERY_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/hatchery.trace
+          OPENKEEPER_LAIR_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/lair.trace
         run: |
           test_dir=java-reference/src/test/java/toniarts/openkeeper/tools/convert/map
           mkdir -p "$test_dir"
