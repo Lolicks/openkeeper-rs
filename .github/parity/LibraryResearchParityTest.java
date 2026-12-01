@@ -190,8 +190,7 @@ class LibraryResearchParityTest {
         removeShelf(LEFT);
         system.processTick(0);
         trace.add("no-shelves " + spell(next) + " " + capacity());
-        assertEquals(Files.readString(Path.of(System.getenv("OPENKEEPER_LIBRARY_TRACE"))).stripTrailing(),
-                String.join("\n", trace));
+        assertEquals(Files.readAllLines(Path.of(System.getenv("OPENKEEPER_LIBRARY_TRACE"))), trace);
         system.stop();
     }
 

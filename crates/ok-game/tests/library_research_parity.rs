@@ -411,8 +411,8 @@ fn matches_library_research_trace() {
         capacity(&world)
     ));
 
-    let expected = include_str!("fixtures/library_research.trace");
-    assert_eq!(trace.join("\n"), expected.trim_end());
+    let expected: Vec<&str> = include_str!("fixtures/library_research.trace").lines().collect();
+    assert_eq!(trace.iter().map(String::as_str).collect::<Vec<_>>(), expected);
 }
 
 #[test]
