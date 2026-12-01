@@ -17,7 +17,6 @@ import toniarts.openkeeper.game.component.Navigation;
 import toniarts.openkeeper.game.component.Position;
 import toniarts.openkeeper.game.component.TaskComponent;
 import toniarts.openkeeper.game.controller.CreaturesController;
-import toniarts.openkeeper.game.controller.GameWorldController;
 import toniarts.openkeeper.game.controller.IGameController;
 import toniarts.openkeeper.game.controller.IGameTimer;
 import toniarts.openkeeper.game.controller.IGameWorldController;
@@ -35,7 +34,6 @@ import toniarts.openkeeper.game.navigation.INavigationService;
 import toniarts.openkeeper.game.navigation.NavigationService;
 import toniarts.openkeeper.game.task.TaskManager;
 import toniarts.openkeeper.game.task.TaskType;
-import toniarts.openkeeper.game.task.AbstractTask;
 import toniarts.openkeeper.tools.convert.map.Terrain.TerrainFlag;
 import toniarts.openkeeper.tools.convert.map.Variable.MiscVariable;
 import toniarts.openkeeper.tools.convert.map.Variable.MiscVariable.MiscType;
@@ -152,8 +150,6 @@ class DigWorkParityTest {
 
         ((Random) Utils.getRandom()).setSeed(14L);
         var movement = new MovementSystem(data, map);
-        var swingEnd = AbstractTask.class.getDeclaredMethod("getExecutionDuration", toniarts.openkeeper.game.controller.creature.ICreatureController.class);
-        swingEnd.setAccessible(true);
         try {
             var transitions = new ArrayList<String>();
             var watched = List.of(fields[5].split(";")).stream().map(DigWorkParityTest::point).toList();
@@ -168,17 +164,10 @@ class DigWorkParityTest {
                         map.selectTiles(pos, pos, order.group(2).equals("+"), OWNER);
                     }
                 }
-                boolean trace = fields[0].equals("finite_gold") || fields[0].equals("gems_overflow") || fields[0].equals("pickup_next_tick");
-                final int currentTick = tick;
-                final String scenario = fields[0];
-                if (trace) imps.forEach(c -> debug(scenario, currentTick, "pre", c, data, positions, swingEnd));
                 positions.processTick(1f / HZ);
                 navigation.processTick(1f / HZ);
                 imps.forEach(c -> c.processTick(1f / HZ));
-                if (trace) imps.forEach(c -> debug(scenario, currentTick, "logic", c, data, positions, swingEnd));
                 tasks.processUnemployedWorkerQueue();
-
-                if (trace) imps.forEach(c -> debug(scenario, currentTick, "post", c, data, positions, swingEnd));
 
                 var workers = imps.stream().map(c -> {
                     var task = c.getAssignedTask();
@@ -207,56 +196,6 @@ class DigWorkParityTest {
             movement.stop();
             tasks.stop();
             positions.stop();
-        }
-    }
-
-    private static void debug(String scenario, int tick, String when,
-            toniarts.openkeeper.game.controller.creature.ICreatureController c, DefaultEntityData data,
-            PositionSystem positions, java.lang.reflect.Method swingEnd) {
-        try {
-            var task = c.getAssignedTask();
-            var component = data.getComponent(c.getEntityId(), TaskComponent.class);
-            var pile = GameWorldController.findLooseGoldPile(data, positions, c.getCreatureCoordinates());
-            var position = data.getComponent(c.getEntityId(), Position.class);
-            var workSpot = task == null ? "-" : String.valueOf(invokeBoolean(task, "hasWorkSpot"));
-            var fullPile = task == null ? "-" : String.valueOf(invokeFullPile(task, c.getCreatureCoordinates()));
-            System.out.println("dig-debug " + scenario + " tick=" + tick + " " + when + " worker=" + c.getEntityId()
-                    + " state=" + c.getStateMachine().getCurrentState()
-                    + " task=" + (task == null ? "-" : task.getId())
-                    + " started=" + (component == null ? "-" : component.taskStarted)
-                    + " duration=" + (component == null ? "-" : component.taskDuration)
-                    + " end=" + (task == null ? "-" : swingEnd.invoke(task, c))
-                    + " gold=" + c.getGold()
-                    + " valid=" + c.isAssignedTaskValid()
-                    + " workSpot=" + workSpot
-                    + " fullPileHere=" + fullPile
-                    + " atTarget=" + c.isAtAssignedTaskTarget()
-                    + " stopped=" + c.isStopped()
-                    + " tile=" + c.getCreatureCoordinates()
-                    + " pos=" + (position == null ? "-" : position.position)
-                    + " pile=" + (pile == null ? "-" : data.getComponent(pile, Gold.class).gold));
-        } catch (ReflectiveOperationException e) {
-            throw new IllegalStateException(e);
-        }
-    }
-
-    private static Boolean invokeBoolean(Object task, String name) {
-        try {
-            var method = task.getClass().getDeclaredMethod(name);
-            method.setAccessible(true);
-            return (Boolean) method.invoke(task);
-        } catch (ReflectiveOperationException e) {
-            return null;
-        }
-    }
-
-    private static Boolean invokeFullPile(Object task, Point p) {
-        try {
-            var method = task.getClass().getDeclaredMethod("isFullGoldPile", Point.class);
-            method.setAccessible(true);
-            return (Boolean) method.invoke(task, p);
-        } catch (ReflectiveOperationException e) {
-            return null;
         }
     }
 
