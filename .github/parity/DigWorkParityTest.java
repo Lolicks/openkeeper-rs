@@ -175,6 +175,7 @@ class DigWorkParityTest {
                 positions.processTick(1f / HZ);
                 navigation.processTick(1f / HZ);
                 imps.forEach(c -> c.processTick(1f / HZ));
+                if (trace) imps.forEach(c -> debug(scenario, currentTick, "logic", c, data, positions, swingEnd));
                 tasks.processUnemployedWorkerQueue();
 
                 if (trace) imps.forEach(c -> debug(scenario, currentTick, "post", c, data, positions, swingEnd));
@@ -217,6 +218,8 @@ class DigWorkParityTest {
             var component = data.getComponent(c.getEntityId(), TaskComponent.class);
             var pile = GameWorldController.findLooseGoldPile(data, positions, c.getCreatureCoordinates());
             var position = data.getComponent(c.getEntityId(), Position.class);
+            var workSpot = task == null ? "-" : String.valueOf(invokeBoolean(task, "hasWorkSpot"));
+            var fullPile = task == null ? "-" : String.valueOf(invokeFullPile(task, c.getCreatureCoordinates()));
             System.out.println("dig-debug " + scenario + " tick=" + tick + " " + when + " worker=" + c.getEntityId()
                     + " state=" + c.getStateMachine().getCurrentState()
                     + " task=" + (task == null ? "-" : task.getId())
@@ -225,6 +228,8 @@ class DigWorkParityTest {
                     + " end=" + (task == null ? "-" : swingEnd.invoke(task, c))
                     + " gold=" + c.getGold()
                     + " valid=" + c.isAssignedTaskValid()
+                    + " workSpot=" + workSpot
+                    + " fullPileHere=" + fullPile
                     + " atTarget=" + c.isAtAssignedTaskTarget()
                     + " stopped=" + c.isStopped()
                     + " tile=" + c.getCreatureCoordinates()
@@ -232,6 +237,26 @@ class DigWorkParityTest {
                     + " pile=" + (pile == null ? "-" : data.getComponent(pile, Gold.class).gold));
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException(e);
+        }
+    }
+
+    private static Boolean invokeBoolean(Object task, String name) {
+        try {
+            var method = task.getClass().getDeclaredMethod(name);
+            method.setAccessible(true);
+            return (Boolean) method.invoke(task);
+        } catch (ReflectiveOperationException e) {
+            return null;
+        }
+    }
+
+    private static Boolean invokeFullPile(Object task, Point p) {
+        try {
+            var method = task.getClass().getDeclaredMethod("isFullGoldPile", Point.class);
+            method.setAccessible(true);
+            return (Boolean) method.invoke(task, p);
+        } catch (ReflectiveOperationException e) {
+            return null;
         }
     }
 
