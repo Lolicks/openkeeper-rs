@@ -59,6 +59,8 @@ impl World {
         self.begin_navigation_tick();
         self.begin_gold_lookup_tick();
         self.tick_stored_books();
+        // GameLoopManager: ChickenSpawnSystem идёт до CreatureAiSystem
+        self.tick_chicken_spawn(kwd, time, tpf, rng);
         let mut unemployed = Vec::new();
         for index in 0..self.creatures.len() {
             let id = WorldCreatureId(index);

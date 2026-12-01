@@ -24,6 +24,8 @@ mod dig_work;
 pub use dig_work::DigWork;
 mod doors;
 pub use doors::{WorldDoor, WorldDoorId};
+mod hatchery;
+pub use hatchery::{Chicken, ChickenState, Hatchery};
 mod hunger;
 pub use hunger::{CreatureHunger, EatWork};
 mod loose_gold;
@@ -500,6 +502,12 @@ pub struct World {
     doors: doors::WorldDoors,
     creatures: Vec<WorldCreature>,
     dig_tasks: dig_work::DigTasks,
+    /// Инкубаторы по номеру комнаты.
+    hatcheries: BTreeMap<u32, hatchery::Hatchery>,
+    /// Яйца и куры с `ChickenAi`.
+    chickens: BTreeMap<WorldObjectId, hatchery::Chicken>,
+    /// `ChickenSpawnSystem.timeElapsed`.
+    chicken_spawn_time: f64,
     pub(crate) reachability: RefCell<ReachabilityCache>,
     research: WorldResearch,
     ticks_per_sec: u16,
@@ -596,6 +604,9 @@ impl World {
             doors: doors::WorldDoors::default(),
             creatures: Vec::new(),
             dig_tasks: dig_work::DigTasks::default(),
+            hatcheries: BTreeMap::new(),
+            chickens: BTreeMap::new(),
+            chicken_spawn_time: 0.0,
             reachability: RefCell::default(),
             research: WorldResearch::new(kwd, player_ids),
             ticks_per_sec: kwd.level.as_ref().map(|l| l.ticks_per_sec).unwrap_or(30),
@@ -718,6 +729,7 @@ impl World {
     /// Порт `AbstractRoomController.constructObjects` и наследников.
     fn construct_room_objects(&mut self, kwd: &KwdFile) {
         let mut spawned: Vec<WorldObject> = Vec::new();
+        let mut coops: BTreeMap<u32, Vec<WorldObjectId>> = BTreeMap::new();
 
         for (room_index, room) in self.rooms.iter().enumerate() {
             let Some(room_def) = kwd
@@ -769,7 +781,10 @@ impl World {
             // Мебель пола, objects[0..3].
             let has_floor_objects =
                 room_def.objects[0] > 0 || room_def.objects[1] > 0 || room_def.objects[2] > 0;
-            if room_def.flags & room_flag::SPECIAL_TILES != 0 && has_floor_objects {
+            // `HatcheryController.isFloorFurnitureEnabled`: курятники без SPECIAL_TILES.
+            let floor_furniture_enabled =
+                room_def.flags & room_flag::SPECIAL_TILES != 0 || room.room_id == hatchery::HATCHERY_ROOM_ID;
+            if floor_furniture_enabled && has_floor_objects {
                 if let Some(matrix) = room.matrix() {
                     let layout = room_object_layout(room.room_id);
                     let mut object_map = vec![vec![false; matrix.height()]; matrix.width()];
@@ -827,6 +842,12 @@ impl World {
                             if let Some(storage) = &mut library {
                                 let furniture = WorldObjectId(self.objects.len() + spawned.len());
                                 storage.add_shelf(tile, furniture);
+                            }
+                            if room.room_id == hatchery::HATCHERY_ROOM_ID {
+                                coops
+                                    .entry(room_index as u32)
+                                    .or_default()
+                                    .push(WorldObjectId(self.objects.len() + spawned.len()));
                             }
                             // LibraryController: вариант шкафа из координат тайла,
                             // нечётные ряды повёрнуты на π.
@@ -920,6 +941,7 @@ impl World {
         }
 
         self.objects.extend(spawned.into_iter().map(Some));
+        self.init_hatcheries(coops);
     }
 
     pub fn tile(&self, x: u16, y: u16) -> Option<&TileState> {

@@ -3,8 +3,8 @@
 //! и состояние `EATING` из `CreatureState` (OpenKeeper, GPL-3.0-or-later).
 //!
 //! Еда — объекты с флагом `OBJECT_TYPE_FOOD` (компонент `Food`), например
-//! курицы, расставленные уровнем. Инкубатор, вылупление и ИИ кур
-//! (`HatcheryController`, `ChickenSpawnSystem`, `ChickenController`) пока не перенесены.
+//! курицы, расставленные уровнем. Яйца несёт Инкубатор (`hatchery.rs`), но
+//! яйцо не еда; вылупление и ИИ кур (`ChickenController`) пока не перенесены.
 
 use ok_assets::kwd::art::ArtResourceData;
 use ok_assets::kwd::catalog::object_flag;
