@@ -6,13 +6,16 @@
 pub mod game_loop;
 
 pub mod dungeon_heart;
+pub mod game_timer;
 pub mod keeper;
 pub mod map_data;
 pub mod navigation;
 pub mod researchable;
+pub mod tile_work;
 pub mod world;
 
 pub use game_loop::GameLoopManager;
+pub use game_timer::GameTimer;
 pub use keeper::Keeper;
 pub use map_data::MapData;
 pub use world::World;
