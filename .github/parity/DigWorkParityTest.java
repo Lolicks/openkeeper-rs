@@ -168,21 +168,14 @@ class DigWorkParityTest {
                         map.selectTiles(pos, pos, order.group(2).equals("+"), OWNER);
                     }
                 }
+                boolean trace = fields[0].equals("finite_gold") || fields[0].equals("gems_overflow") || fields[0].equals("pickup_next_tick");
+                if (trace) imps.forEach(c -> debug(fields[0], tick, "pre", c, data, positions, swingEnd));
                 positions.processTick(1f / HZ);
                 navigation.processTick(1f / HZ);
                 imps.forEach(c -> c.processTick(1f / HZ));
                 tasks.processUnemployedWorkerQueue();
 
-                if (fields[0].equals("finite_gold") || fields[0].equals("gems_overflow") || fields[0].equals("pickup_next_tick")) {
-                    for (var c : imps) {
-                        var task = c.getAssignedTask();
-                        var component = data.getComponent(c.getEntityId(), TaskComponent.class);
-                        var pile = GameWorldController.findLooseGoldPile(data, positions, c.getCreatureCoordinates());
-                        System.out.println("dig-debug " + fields[0] + " tick=" + tick + " worker=" + c.getEntityId() + " task=" + (task == null ? "-" : task.getId())
-                                + " duration=" + (component == null ? "-" : component.taskDuration) + " end=" + (task == null ? "-" : swingEnd.invoke(task, c))
-                                + " gold=" + c.getGold() + " valid=" + c.isAssignedTaskValid() + " pile=" + (pile == null ? "-" : data.getComponent(pile, Gold.class).gold));
-                    }
-                }
+                if (trace) imps.forEach(c -> debug(fields[0], tick, "post", c, data, positions, swingEnd));
 
                 var workers = imps.stream().map(c -> {
                     var task = c.getAssignedTask();
@@ -211,6 +204,32 @@ class DigWorkParityTest {
             movement.stop();
             tasks.stop();
             positions.stop();
+        }
+    }
+
+    private static void debug(String scenario, int tick, String when,
+            toniarts.openkeeper.game.controller.creature.ICreatureController c, DefaultEntityData data,
+            PositionSystem positions, java.lang.reflect.Method swingEnd) {
+        try {
+            var task = c.getAssignedTask();
+            var component = data.getComponent(c.getEntityId(), TaskComponent.class);
+            var pile = GameWorldController.findLooseGoldPile(data, positions, c.getCreatureCoordinates());
+            var position = data.getComponent(c.getEntityId(), Position.class);
+            System.out.println("dig-debug " + scenario + " tick=" + tick + " " + when + " worker=" + c.getEntityId()
+                    + " state=" + c.getStateMachine().getCurrentState()
+                    + " task=" + (task == null ? "-" : task.getId())
+                    + " started=" + (component == null ? "-" : component.taskStarted)
+                    + " duration=" + (component == null ? "-" : component.taskDuration)
+                    + " end=" + (task == null ? "-" : swingEnd.invoke(task, c))
+                    + " gold=" + c.getGold()
+                    + " valid=" + c.isAssignedTaskValid()
+                    + " atTarget=" + c.isAtAssignedTaskTarget()
+                    + " stopped=" + c.isStopped()
+                    + " tile=" + c.getCreatureCoordinates()
+                    + " pos=" + (position == null ? "-" : position.position)
+                    + " pile=" + (pile == null ? "-" : data.getComponent(pile, Gold.class).gold));
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
         }
     }
 
