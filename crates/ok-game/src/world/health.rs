@@ -13,10 +13,11 @@
 //!
 //! Здоровье, упавшее до нуля, кладёт существо без сознания
 //! (`processUnconscious`), а с флагом `diesInstantly` убивает
-//! (`processDeath`). Не перенесены: исчезновение существа без
-//! `GENERATE_DEAD_BODY` (в Rust нет удаления существ, оно умирает, как
-//! `processDeath`), отсчёт до смерти без сознания и вынос раненого (существо
-//! без сознания лишь теряет `Damage`), выпадение золота (`dropLoot`) при
+//! (`processDeath`). Без сознания существо теряет `Damage` каждый такт и
+//! через `CREATURE_DYING_STATE_DURATION_SECONDS` по часам системы умирает.
+//! Не перенесены: исчезновение существа без `GENERATE_DEAD_BODY` (в Rust нет
+//! удаления существ, оно умирает, как `processDeath`), вынос раненого
+//! (`HauledBy` останавливает отсчёт), выпадение золота (`dropLoot`) при
 //! потере сознания, яд, тюрьма и пытки, `HealthGain` ловушек, задержка атак
 //! заклинаний тяжело раненного, событие `CREATURE_HURT` и продление оглушения
 //! (`extendStun`), неуязвимость (`Invulnerable`) и множители урона
@@ -89,6 +90,19 @@ impl WorldCreature {
         }
     }
 
+    /// `exit` текущего состояния автомата (`StateMachine.changeState`).
+    pub(super) fn exit_state(&mut self) {
+        match self.ai_state {
+            // WORK.exit: unassingCurrentTask
+            Some(AiState::Work) => self.clear_tasks(),
+            // SLEEPING.exit: stopRecuperating (и показ кровати)
+            Some(AiState::Sleeping) => self.recuperating = None,
+            // MELEE_ATTACK.exit: cancelMeleeHit
+            Some(AiState::MeleeAttack) => self.melee_hit = None,
+            _ => {}
+        }
+    }
+
     /// `CreatureController.isIncapacitated`: без здоровья, без сознания, спит
     /// в логове или падает (`CreatureFall`). Рука в Rust не моделируется.
     pub(super) fn is_incapacitated(&self) -> bool {
@@ -110,13 +124,29 @@ impl World {
     pub(super) fn tick_health(&mut self, kwd: &KwdFile, time: f64, tpf: f32) {
         let tps = i32::from(self.logic_ticks_per_second());
         let in_lair = misc_value(kwd, MiscType::ModifyHealthOfCreatureInLairPerSecond) as i32;
+        let time_to_death = f64::from(misc_value(kwd, MiscType::CreatureDyingStateDurationSeconds) as i32);
+        // GameTimeCounter.timeElapsed: свой счётчик системы, сумма `tpf`
+        self.health_time += f64::from(tpf);
+        let elapsed = self.health_time;
         for index in 0..self.creatures.len() {
             let id = WorldCreatureId(index);
             let creature = &mut self.creatures[index];
             let Some(health) = creature.health else { continue };
-            if creature.condition == CreatureCondition::Unconscious {
-                // Без сознания ничто не ранит и не лечит; отсчёт до смерти не перенесён
+            if let Some(since) = creature.unconscious_since {
+                // Без сознания ничто не ранит и не лечит, и идёт отсчёт до
+                // смерти. Вынос раненого (`HauledBy`) его не останавливает:
+                // переноски в Rust нет
                 creature.damage = None;
+                if elapsed - since >= time_to_death {
+                    self.process_death(id);
+                } else if health.current > 0 {
+                    // START_AS_DYING: здоровье — оставшиеся такты умирания
+                    let remaining = time_to_death - (elapsed - since);
+                    let remaining_health = (remaining * f64::from(tps) - 1e-6).ceil() as i32;
+                    if remaining_health < health.current {
+                        creature.health = Some(crate::movement::Health { current: remaining_health.max(0), ..health });
+                    }
+                }
                 continue;
             }
             creature.delay_attacks_when_badly_hurt(health, tpf);
@@ -199,9 +229,15 @@ impl World {
         }
     }
 
-    /// `processDeath`: остаётся труп без здоровья, настроения, автомата и пути.
+    /// `processDeath`: остаётся труп без здоровья, настроения, автомата и
+    /// пути. Цель атаки (`AttackTarget`), как в оригинале, остаётся. Снятие
+    /// `CreatureAi` в `CreatureAiSystem` того же такта снимает задачу и
+    /// вызывает `exit` текущего состояния.
     fn process_death(&mut self, id: WorldCreatureId) {
         let creature = &mut self.creatures[id.0];
+        creature.clear_tasks();
+        creature.exit_state();
+        creature.unconscious_since = None;
         creature.condition = CreatureCondition::Dead;
         creature.health = None;
         creature.mood = None;
@@ -209,17 +245,20 @@ impl World {
         creature.stop_navigation();
     }
 
-    /// `processUnconscious`: здоровье 0, `UNCONSCIOUS` (выход из `SLEEPING`
-    /// снимает `CreatureRecuperating`, вход останавливает существо и снимает
-    /// задачу), путь убирается. Золото не выпадает: `dropLoot` не перенесён.
+    /// `processUnconscious`: цель атаки снимается, здоровье 0, начало отсчёта
+    /// до смерти, `UNCONSCIOUS` (`exit` прежнего состояния: выход из
+    /// `SLEEPING` снимает `CreatureRecuperating`, из `MELEE_ATTACK` — идущий
+    /// удар; вход останавливает существо и снимает задачу), путь убирается.
+    /// Золото не выпадает: `dropLoot` не перенесён.
     fn process_unconscious(&mut self, id: WorldCreatureId) {
+        let elapsed = self.health_time;
         let creature = &mut self.creatures[id.0];
-        if creature.ai_state == Some(AiState::Sleeping) {
-            creature.recuperating = None;
-        }
+        creature.attack_target = None;
+        creature.exit_state();
         if let Some(health) = creature.health.as_mut() {
             health.current = 0;
         }
+        creature.unconscious_since = Some(elapsed);
         creature.condition = CreatureCondition::Unconscious;
         creature.clear_tasks();
         creature.ai_state = None;

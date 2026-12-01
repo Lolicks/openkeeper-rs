@@ -32,6 +32,7 @@ import toniarts.openkeeper.game.controller.IPlayerController;
 import toniarts.openkeeper.game.data.Keeper;
 import toniarts.openkeeper.game.controller.room.IRoomController;
 import toniarts.openkeeper.game.event.GameEventService;
+import toniarts.openkeeper.game.logic.CreatureAiSystem;
 import toniarts.openkeeper.game.logic.HealthSystem;
 import toniarts.openkeeper.game.logic.MovementSystem;
 import toniarts.openkeeper.game.logic.PositionSystem;
@@ -50,7 +51,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * fighting and fleeing (shouldFleeOrAttack), the FIGHT state with its walk to the target and its fear (isScared),
  * with HealthSystem before the creatures as in GameLoopManager.
  * Fields: name|seed|map rows separated by / (# rock, . land of player 3, , land of player 4)|ticks|
- * creatures owner:x,y:type[:health %][:p] separated by ; (p: placed without WILL_FIGHT, Peaceful)|expected|
+ * creatures owner:x,y:type[:health %][:p|:d] separated by ; (p: placed without WILL_FIGHT, Peaceful; d: START_AS_DYING)|expected|
  * creature types separated by ;, each k=v,... (hp, see, hear, fear, threat, dmg, range, recharge, delay, frames, fps,
  * start, end, swipe (frames of SWIPE, sets RANDOM_SWIPE), speed, run, style, flags as flee+evil+good+horny+fearless+onlyhorny+nobody)|
  * critical health %,flee time,dying time,back off minimum,back off maximum.
@@ -107,10 +108,15 @@ class CombatParityTest {
             placement.setPosY(Integer.parseInt(pos[1]));
             placement.setPlayerId(Short.parseShort(parts[0]));
             placement.setLevel((short) 1);
-            placement.setInitialHealth(parts.length > 3 && !parts[3].equals("p") ? Integer.parseInt(parts[3]) : 100);
+            placement.setInitialHealth(parts.length > 3 && parts[3].matches("[0-9]+") ? Integer.parseInt(parts[3]) : 100);
             boolean peaceful = parts[parts.length - 1].equals("p");
-            placement.setFlags(peaceful ? EnumSet.noneOf(Thing.Creature.CreatureFlag.class)
-                    : EnumSet.of(Thing.Creature.CreatureFlag.WILL_FIGHT));
+            var flags = peaceful ? EnumSet.noneOf(Thing.Creature.CreatureFlag.class)
+                    : EnumSet.of(Thing.Creature.CreatureFlag.WILL_FIGHT);
+            // d: START_AS_DYING, the creature lies dying from the start
+            if (parts[parts.length - 1].equals("d")) {
+                flags.add(Thing.Creature.CreatureFlag.START_AS_DYING);
+            }
+            placement.setFlags(flags);
             placements.add(placement);
         }
         var variables = new HashMap<Variable.MiscVariable.MiscType, Variable.MiscVariable>();
@@ -216,6 +222,8 @@ class CombatParityTest {
         FastMath.rand.setSeed(Long.parseLong(fields[1]));
         var healthSystem = new HealthSystem(data, lookup, settings, creatures, level, players, map, timer, events);
         var movement = new MovementSystem(data, map);
+        // Like the game: only entities with CreatureAi think; a creature that loses it (death) leaves its state
+        var ai = new CreatureAiSystem(data, creatures, tasks);
         var descriptions = new HashMap<Integer, String>();
         for (int tick = 1; tick <= ticks; tick++) {
             time[0] = (double) tick / TICKS_PER_SEC;
@@ -223,7 +231,7 @@ class CombatParityTest {
             navigation.processTick(0);
             // GameLoopManager: HealthSystem before CreatureAiSystem
             healthSystem.processTick(1f / TICKS_PER_SEC);
-            keepers.forEach(c -> c.processTick(1f / TICKS_PER_SEC));
+            ai.processTick(1f / TICKS_PER_SEC);
             for (int i = 0; i < keepers.size(); i++) {
                 String description = describe(data, ids, keepers.get(i));
                 if (!description.equals(descriptions.put(i, description))) {
@@ -234,6 +242,7 @@ class CombatParityTest {
             movement.processTick(1f / 60);
         }
         movement.stop();
+        ai.stop();
         healthSystem.stop();
         lookup.stop();
         tasks.stop();

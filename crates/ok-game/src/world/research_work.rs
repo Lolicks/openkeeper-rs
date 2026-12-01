@@ -208,18 +208,7 @@ impl World {
         rng: &mut JavaRandom,
     ) {
         let creature = &mut self.creatures[id.0];
-        if creature.ai_state == Some(AiState::Work) {
-            // WORK.exit: unassingCurrentTask
-            creature.clear_tasks();
-        }
-        if creature.ai_state == Some(AiState::Sleeping) {
-            // SLEEPING.exit: stopRecuperating (и показ кровати)
-            creature.recuperating = None;
-        }
-        if creature.ai_state == Some(AiState::MeleeAttack) {
-            // MELEE_ATTACK.exit: cancelMeleeHit
-            creature.melee_hit = None;
-        }
+        creature.exit_state();
         creature.ai_state = Some(state);
         match state {
             AiState::Idle => self.idle_enter(kwd, id, def, time, rng),

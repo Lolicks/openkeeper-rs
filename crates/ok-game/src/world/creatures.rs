@@ -3,6 +3,7 @@
 use ok_assets::kwd::creatures::creature_flag;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::{thing_creature_flag, thing_creature_flag2, CreatureThing, Thing};
+use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
 use super::{DigWork, ResearchWork, World, WorldDoorId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
@@ -104,6 +105,8 @@ pub struct WorldCreature {
     pub(super) melee: super::combat::MeleeAttack,
     /// `MeleeHit`: удар, который ещё не достиг цели.
     pub(super) melee_hit: Option<super::combat::MeleeHit>,
+    /// `Unconscious.startTime`: начало отсчёта до смерти по часам `HealthSystem`.
+    pub(super) unconscious_since: Option<f64>,
     /// `AttackTarget`.
     pub(super) attack_target: Option<WorldCreatureId>,
     /// `BackOff`.
@@ -412,6 +415,13 @@ impl World {
                     swipe: false,
                 },
                 melee_hit: None,
+                // startDying: здоровье — оставшиеся такты умирания, отсчёт с
+                // нулевого игрового времени загрузки
+                unconscious_since: (condition == CreatureCondition::Unconscious).then(|| {
+                    let tps = f64::from(kwd.level.as_ref().map_or(30, |level| level.ticks_per_sec).max(1));
+                    let duration = super::pay::misc_value(kwd, MiscType::CreatureDyingStateDurationSeconds);
+                    f64::from(current) / tps - duration
+                }),
                 attack_target: None,
                 back_off: None,
             });

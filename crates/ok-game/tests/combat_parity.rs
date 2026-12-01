@@ -1,6 +1,7 @@
 //! Сверка боя существ-не-рабочих с Java-прогоном `CombatParityTest`
 //! (fixtures/combat.trace): кого существо замечает, выбор между боем и
-//! бегством (`shouldFleeOrAttack`) и состояние `FIGHT`.
+//! бегством (`shouldFleeOrAttack`), состояние `FIGHT`, удар, потеря сознания
+//! и смерть.
 
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use ok_assets::kwd::variables::{MiscType, MiscVariable};
 use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
 use ok_game::level_simulation::LevelSimulation;
 use ok_game::movement::position_tile;
-use ok_game::world::{AiState, WorldCreature};
+use ok_game::world::{AiState, CreatureCondition, WorldCreature};
 use ok_game::World;
 
 const PLAYERS: [u8; 4] = [1, 2, 3, 4];
@@ -142,8 +143,16 @@ fn fixture(fields: &[&str]) -> KwdFile {
                     let parts: Vec<&str> = start.split(':').collect();
                     let (x, y) = parts[1].split_once(',').unwrap();
                     let peaceful = parts.last() == Some(&"p");
-                    let initial_health =
-                        parts.get(3).filter(|&&hp| hp != "p").map_or(100, |hp| hp.parse().unwrap());
+                    // d: START_AS_DYING, существо с начала лежит при смерти
+                    let dying = parts.last() == Some(&"d");
+                    let initial_health = parts
+                        .get(3)
+                        .filter(|hp| hp.bytes().all(|b| b.is_ascii_digit()))
+                        .map_or(100, |hp| hp.parse().unwrap());
+                    let mut flags = if peaceful { 0 } else { thing_creature_flag::WILL_FIGHT };
+                    if dying {
+                        flags |= thing_creature_flag::START_AS_DYING;
+                    }
                     Thing::KeeperCreature(KeeperCreature {
                         player_id: parts[0].parse().unwrap(),
                         base: CreatureThing {
@@ -152,7 +161,7 @@ fn fixture(fields: &[&str]) -> KwdFile {
                             pos_y: y.parse().unwrap(),
                             level: 1,
                             initial_health,
-                            flags: if peaceful { 0 } else { thing_creature_flag::WILL_FIGHT },
+                            flags,
                             ..CreatureThing::default()
                         },
                         ..KeeperCreature::default()
@@ -175,11 +184,13 @@ fn fixture(fields: &[&str]) -> KwdFile {
     kwd
 }
 
-/// Тайл, состояние, t<номер цели атаки>, hp<здоровье>, ~<цель пути> и
+/// Тайл, состояние (DEAD у трупа, UNCONSCIOUS без сознания), t<номер цели атаки>, hp<здоровье>, ~<цель пути> и
 /// b<проверки страха>, когда у существа уже есть `BackOff`.
 fn describe(world: &World, c: &WorldCreature) -> String {
     let (x, y) = position_tile(c.pose.position).unwrap();
     let state = match c.ai_state() {
+        _ if c.condition == CreatureCondition::Dead => "DEAD",
+        _ if c.condition == CreatureCondition::Unconscious => "UNCONSCIOUS",
         Some(AiState::Idle) => "IDLE",
         Some(AiState::Work) => "WORK",
         Some(AiState::Eating) => "EATING",
@@ -261,4 +272,9 @@ fn creatures_choose_between_fight_and_flight_like_java() {
 #[test]
 fn creatures_fight_in_melee_like_java() {
     check("melee-");
+}
+
+#[test]
+fn creatures_faint_and_die_like_java() {
+    check("death-");
 }

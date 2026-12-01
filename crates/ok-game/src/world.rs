@@ -524,6 +524,8 @@ pub struct World {
     chickens: BTreeMap<WorldObjectId, hatchery::Chicken>,
     /// `ChickenSpawnSystem.timeElapsed`.
     chicken_spawn_time: f64,
+    /// `HealthSystem.timeElapsed`.
+    health_time: f64,
     /// Логова по номеру комнаты.
     lairs: BTreeMap<u32, lair::Lair>,
     /// `PayDaySystem` и статистика дней выплаты хранителей.
@@ -639,6 +641,7 @@ impl World {
             hatcheries: BTreeMap::new(),
             chickens: BTreeMap::new(),
             chicken_spawn_time: 0.0,
+            health_time: 0.0,
             lairs: BTreeMap::new(),
             pay_days: pay::PayDays::default(),
             treasuries: treasury::Treasuries::default(),
