@@ -163,6 +163,10 @@ pub struct Steering {
     acceleration: f32,
     velocity: PlanePoint,
     angular_velocity: f32,
+    /// Собственная поза агента (`SteerableEntity`): Java берёт её из `Position`
+    /// при создании руления и дальше только пишет обратно, внешние телепорты
+    /// (например, `sleep()` на кровать) перетираются на следующем шаге.
+    agent: Option<Pose>,
 }
 
 impl Steering {
@@ -200,6 +204,7 @@ impl Steering {
             acceleration: base_speed * 4.0,
             velocity: [0.0; 2],
             angular_velocity: 0.0,
+            agent: None,
         })
     }
 
@@ -207,8 +212,16 @@ impl Steering {
         self.target
     }
 
+    /// Позиция агента, по которой Java считает скорость (`getMaxSpeed`).
+    pub(crate) fn agent_position(&self) -> Option<PlanePoint> {
+        self.agent.map(|agent| agent.position)
+    }
+
     /// Возвращает `false` в тот такт, когда Java снимает компонент `Navigation`.
-    pub fn step(&mut self, pose: &mut Pose, speed: f32, tpf: f32) -> bool {
+    pub fn step(&mut self, real_pose: &mut Pose, speed: f32, tpf: f32) -> bool {
+        // Агент создаётся из `Position` в первом шаге (processAddedEntities).
+        let mut agent = *self.agent.get_or_insert(*real_pose);
+        let pose = &mut agent;
         let mut linear = self.follow_path(pose.position, speed);
         let mut angular = 0.0;
         let mut orientation = -pose.rotation;
@@ -249,6 +262,8 @@ impl Steering {
             orientation = new_orientation;
         }
         pose.rotation = -orientation;
+        self.agent = Some(agent);
+        *real_pose = agent;
         true
     }
 

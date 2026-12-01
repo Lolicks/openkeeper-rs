@@ -481,7 +481,9 @@ impl World {
 
     /// `CreatureController.sleep`: существо ложится точно на кровать и
     /// смотрит туда же, куда она. `Navigation` не снимается, и руление
-    /// продолжает вести спящего по старому пути, как в оригинале.
+    /// продолжает вести спящего по старому пути, как в оригинале. Ошибка
+    /// оригинала: агент `MovementSystem` держит свою позицию и на следующем
+    /// шаге перетирает телепорт, спящий съезжает с кровати (см. `Steering`).
     fn sleep(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
         let bed = self.creatures[id.0]
             .sleep

@@ -303,3 +303,8 @@ fn check(prefix: &str) {
 fn creatures_claim_lairs_like_java() {
     check("claim-");
 }
+
+#[test]
+fn creatures_tire_and_sleep_like_java() {
+    check("sleep-");
+}

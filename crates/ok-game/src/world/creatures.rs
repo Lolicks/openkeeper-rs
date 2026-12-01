@@ -436,7 +436,13 @@ impl World {
             {
                 creature.steering = Steering::new(route, creature.base_speed);
             }
-            let ground = position_tile(creature.pose.position)
+            // Скорость Java считает по позиции агента, а не по `Position`.
+            let agent_position = creature
+                .steering
+                .as_ref()
+                .and_then(Steering::agent_position)
+                .unwrap_or(creature.pose.position);
+            let ground = position_tile(agent_position)
                 .filter(|&(x, z)| x < self.width && z < self.height)
                 .and_then(|(x, z)| {
                     self.tiles
