@@ -44,6 +44,14 @@ impl KmfType {
     }
 }
 
+/// Порт `Material.MaterialFlag` — битовые значения.
+pub mod material_flag {
+    pub const HAS_ALPHA: u32 = 0x0001;
+    pub const DOUBLE_SIDED: u32 = 0x0002;
+    pub const ALPHA_ADDITIVE: u32 = 0x0004;
+    pub const IS_SHININESS_SET: u32 = 0x0008;
+}
+
 /// Порт `kmf.Material` (KMF-материал, не путать с каталогом KWD).
 #[derive(Debug, Clone, Default)]
 pub struct KmfMaterial {
@@ -349,9 +357,9 @@ fn parse_mesh(r: &mut ByteReader) -> Result<KmfMesh, KmfError> {
                     v: r.read_u16()?,
                 },
                 normal: [
-                    r.read_u32()? as f32,
-                    r.read_u32()? as f32,
-                    r.read_u32()? as f32,
+                    f32::from_bits(r.read_u32()?),
+                    f32::from_bits(r.read_u32()?),
+                    f32::from_bits(r.read_u32()?),
                 ],
             });
         }
@@ -454,9 +462,9 @@ fn parse_anim(r: &mut ByteReader) -> Result<KmfAnim, KmfError> {
                     v: r.read_u16()?,
                 },
                 normal: [
-                    r.read_u32()? as f32,
-                    r.read_u32()? as f32,
-                    r.read_u32()? as f32,
+                    f32::from_bits(r.read_u32()?),
+                    f32::from_bits(r.read_u32()?),
+                    f32::from_bits(r.read_u32()?),
                 ],
                 itab_index: r.read_u16()?,
             });

@@ -5,6 +5,7 @@
 #[path = "loop.rs"]
 pub mod game_loop;
 
+pub mod dungeon_heart;
 pub mod navigation;
 pub mod world;
 

@@ -12,6 +12,8 @@ pub mod room_floor;
 pub mod room_wall;
 pub mod scene;
 pub mod tex_cache;
+pub mod torch;
+pub mod torch_flame;
 pub mod water;
 
 #[cfg(windows)]

@@ -379,6 +379,16 @@ impl Renderer {
                             .ok();
                         device
                             .SetRenderState(
+                                D3DRS_DESTBLEND,
+                                if batch.alpha_additive {
+                                    D3DBLEND_ONE.0 as u32
+                                } else {
+                                    D3DBLEND_INVSRCALPHA.0 as u32
+                                },
+                            )
+                            .ok();
+                        device
+                            .SetRenderState(
                                 D3DRS_ZWRITEENABLE,
                                 if batch.alpha_blend {
                                     FALSE.0 as u32
@@ -388,13 +398,12 @@ impl Renderer {
                             )
                             .ok();
                         device
+                            .SetRenderState(D3DRS_ALPHATESTENABLE, TRUE.0 as u32)
+                            .ok();
+                        device
                             .SetRenderState(
-                                D3DRS_ALPHATESTENABLE,
-                                if batch.alpha_blend {
-                                    FALSE.0 as u32
-                                } else {
-                                    TRUE.0 as u32
-                                },
+                                D3DRS_ALPHAREF,
+                                if batch.alpha_blend { 26u32 } else { 128u32 },
                             )
                             .ok();
                         log::warn!(

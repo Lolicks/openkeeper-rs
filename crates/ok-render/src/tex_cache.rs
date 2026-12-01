@@ -60,6 +60,55 @@ impl TextureCache {
         self.find_entry(name).is_some()
     }
 
+    /// Есть ли все кадры `prefix0..prefixN` (без декодирования).
+    /// Порт проверки кадров атласа `TorchControl.createTexture`.
+    pub fn has_frames(&self, prefix: &str, frames: usize) -> bool {
+        (0..frames).all(|i| self.find_entry(&format!("{prefix}{i}")).is_some())
+    }
+
+    /// Горизонтальный атлас из кадров `prefix0..prefixN` (порт `TextureAtlas`).
+    ///
+    /// Кадры кладутся слева направо, как в `TorchControl.createTexture`;
+    /// шейдер `LightingSprite.vert` выбирает кадр по `Time * Speed`.
+    pub fn horizontal_atlas(
+        &self,
+        prefix: &str,
+        frames: usize,
+    ) -> Option<(u32, u32, Vec<u32>)> {
+        let key = format!("{prefix}_atlas");
+        {
+            let decoded = self.decoded.borrow();
+            if let Some((w, h, px)) = decoded.get(&key) {
+                return Some((*w, *h, px.clone()));
+            }
+        }
+        let mut parts = Vec::with_capacity(frames);
+        for i in 0..frames {
+            parts.push(self.get(&format!("{prefix}{i}"))?);
+        }
+        let (frame_w, frame_h, _) = parts[0];
+        if parts
+            .iter()
+            .any(|(w, h, _)| *w != frame_w || *h != frame_h)
+        {
+            log::warn!("атлас {key}: кадры разного размера");
+            return None;
+        }
+        let fw = frame_w as usize;
+        let fh = frame_h as usize;
+        let mut pixels = vec![0u32; fw * frames * fh];
+        for (i, (_, _, part)) in parts.iter().enumerate() {
+            for y in 0..fh {
+                let src = &part[y * fw..(y + 1) * fw];
+                let dst = y * fw * frames + i * fw;
+                pixels[dst..dst + fw].copy_from_slice(src);
+            }
+        }
+        let out = (frame_w * frames as u32, frame_h, pixels);
+        self.decoded.borrow_mut().insert(key, out.clone());
+        Some(out)
+    }
+
     /// Декодированные пиксели (ARGB u32) по имени ресурса; возвращает клон.
     pub fn get(&self, name: &str) -> Option<(u32, u32, Vec<u32>)> {
         {
@@ -67,6 +116,10 @@ impl TextureCache {
             if let Some((w, h, px)) = decoded.get(name) {
                 return Some((*w, *h, px.clone()));
             }
+        }
+        // Атлас пламени факела собирается из ktorch0..19 (порт TorchControl).
+        if name == "ktorch_atlas" {
+            return self.horizontal_atlas("ktorch", 20);
         }
         let entry = self.find_entry(name)?.clone();
         let tex = self

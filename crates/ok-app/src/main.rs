@@ -388,6 +388,26 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
         }
     }
 
+    if let Some(terrains) = &kwd.terrain_tiles {
+        let torch: Vec<_> = terrains
+            .values()
+            .filter(|t| t.has_flag(ok_assets::kwd::terrain::terrain_flag::TORCH))
+            .collect();
+        println!("Terrain с TORCH ({}):", torch.len());
+        for t in torch {
+            println!(
+                "  terrain {: >3} \"{}\" solid={} impenetrable={} h={:.2} side={} top={}",
+                t.terrain_id,
+                t.name,
+                t.has_flag(ok_assets::kwd::terrain::terrain_flag::SOLID),
+                t.has_flag(ok_assets::kwd::terrain::terrain_flag::IMPENETRABLE),
+                t.light_height,
+                t.side_resource.as_ref().map(|r| r.name.as_str()).unwrap_or("-"),
+                t.top_resource.as_ref().map(|r| r.name.as_str()).unwrap_or("-")
+            );
+        }
+    }
+
     if let Some(rooms) = &kwd.rooms {
         println!("Комнаты ({}):", rooms.len());
         for room in rooms.values().take(40) {
@@ -402,13 +422,21 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
                 .map(|r| r.name.as_str())
                 .unwrap_or("-");
             println!(
-                "  id {: >2} \"{}\" cost={} terrain={} construction={:?} flags=0x{:X} complete={} wall={}",
+                "  id {: >2} \"{}\" cost={} terrain={} construction={:?} flags=0x{:X} objects={:?} torch={} torch_color=({},{},{}) torch_h={:.2} torch_i={} torch_r={:.2} complete={} wall={}",
                 room.room_id,
                 room.name,
                 room.cost,
                 room.terrain_id,
                 room.tile_construction,
                 room.flags,
+                room.objects,
+                room.torch.as_ref().map(|r| r.name.as_str()).unwrap_or("-"),
+                room.torch_color.red,
+                room.torch_color.green,
+                room.torch_color.blue,
+                room.torch_height,
+                room.torch_intensity,
+                room.torch_radius,
                 complete,
                 wall
             );
@@ -428,6 +456,13 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
     match ok_game::World::new(&kwd, &player_ids) {
         Some(world) => {
             println!("Мир: {} комнат(ы)", world.rooms.len());
+            println!(
+                "  задержка строительства сердца (var {}) = {}",
+                ok_game::world::misc_var::TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS,
+                world.level_variable(
+                    ok_game::world::misc_var::TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS
+                )
+            );
             for room in world.rooms.iter().take(16) {
                 let room_def = kwd
                     .rooms_by_terrain_id
@@ -438,12 +473,8 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
                 let res = |r: &Option<ok_assets::kwd::art::ArtResource>| {
                     r.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| "-".to_string())
                 };
-                let center = {
-                    let n = room.coordinates.len().max(1) as u32;
-                    let sx: u32 = room.coordinates.iter().map(|&(x, _)| x as u32).sum();
-                    let sy: u32 = room.coordinates.iter().map(|&(_, y)| y as u32).sum();
-                    (sx / n, sy / n)
-                };
+                // Порт `EntityInstance.getCenter()` — центр bounds, не среднее.
+                let center = room.center().unwrap_or((0, 0));
                 let floor_pieces = room_def
                     .map(|r| ok_render::room_floor::build_floor(room, r).len())
                     .unwrap_or(0);
@@ -487,6 +518,46 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
                 println!("  … и ещё {}", world.rooms.len() - 16);
             }
 
+            // Диагностика объектов карты (`Thing.Object`, сердце, мебель, двери).
+            println!("Объекты мира: {}", world.objects.len());
+            let mut object_histogram: std::collections::BTreeMap<u8, usize> =
+                Default::default();
+            for object in &world.objects {
+                *object_histogram.entry(object.object_id).or_default() += 1;
+            }
+            println!("  по id: {:?}", object_histogram);
+            for object in world.objects.iter().take(40) {
+                println!(
+                    "  id={: >3} owner={} pos=({:.3}, {:.3}, {:.3}) rot={:.3}",
+                    object.object_id,
+                    object.owner_id,
+                    object.position[0],
+                    object.position[1],
+                    object.position[2],
+                    object.rotation
+                );
+            }
+            if world.objects.len() > 40 {
+                println!("  … и ещё {}", world.objects.len() - 40);
+            }
+
+            // Диагностика факелов (порт `TorchPlacement`).
+            let torches = ok_render::torch::build(&world, &kwd);
+            println!("Факелы: {}", torches.len());
+            for torch in torches.iter().take(12) {
+                println!(
+                    "  \"{}\" pos=({:.3}, {:.3}, {:.3}) rot={:.3}",
+                    torch.model,
+                    torch.position[0],
+                    torch.position[1],
+                    torch.position[2],
+                    torch.rotation
+                );
+            }
+            if torches.len() > 12 {
+                println!("  … и ещё {}", torches.len() - 12);
+            }
+
             // Диагностика воды/лавы: координаты для проверки рендера.
             if let Some(terrains) = &kwd.terrain_tiles {
                 for terrain in terrains.values() {
@@ -526,6 +597,31 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
                 "  id {: >2} \"{}\" flags=0x{:X}",
                 object.object_id, object.name, object.flags
             );
+        }
+        for id in [13u8, 49, 50, 51, 86, 88, 96, 109, 116, 117] {
+            if let Some(object) = objects.get(&id) {
+                let res = |r: &Option<ok_assets::kwd::art::ArtResource>| {
+                    match r {
+                        Some(r) => format!(
+                            "\"{}\" type={:?} flags=0x{:X} data={:?}",
+                            r.name, r.r#type, r.flags, r.data
+                        ),
+                        None => "-".to_string(),
+                    }
+                };
+                println!(
+                    "  спец. объект {: >3} \"{}\" flags=0x{:X} hp={} start_state={} mesh={}",
+                    object.object_id,
+                    object.name,
+                    object.flags,
+                    object.hp,
+                    object.start_state,
+                    res(&object.mesh_resource)
+                );
+                for (i, r) in object.additional_resources.iter().enumerate() {
+                    println!("    доп. ресурс {}: {}", i + 1, res(&Some(r.clone())));
+                }
+            }
         }
     }
     if let Some(players) = &kwd.players {
@@ -629,6 +725,20 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
                 }
             }
         }
+        for thing in things {
+            if let Thing::Object(obj) = thing {
+                println!(
+                    "  Object id={} player={} pos=({},{}) money={} spell={} trigger={}",
+                    obj.object_id,
+                    obj.player_id,
+                    obj.pos_x,
+                    obj.pos_y,
+                    obj.money_amount,
+                    obj.keeper_spell_id,
+                    obj.trigger_id
+                );
+            }
+        }
     }
     println!(
         "Каталоги: shots={:?} doors={:?} traps={:?} creatureSpells={:?} effects={:?} effectElements={:?} keeperSpells={:?} переменных={}",
@@ -714,6 +824,50 @@ fn cmd_kmf(wad_path: &Path) -> ExitCode {
         match ok_assets::kmf::KmfFile::parse(&data) {
             Ok(kmf) => {
                 if name_filter.is_some() {
+                    if let Some(anim) = &kmf.anim {
+                        let frames = anim.frames;
+                        let mut sample = vec![0usize];
+                        if frames > 1 {
+                            sample = vec![0, frames as usize / 4, frames as usize / 2, frames as usize * 3 / 4, frames as usize - 1];
+                        }
+                        for frame in sample {
+                            let base = frame.min(frames.saturating_sub(1) as usize);
+                            let chunk = base >> 7;
+                            let local = (base & 0x7f) as f32;
+                            let mut min = [f32::MAX; 3];
+                            let mut max = [f32::MIN; 3];
+                            for sprite in &anim.sprites {
+                                if sprite.triangles.first().map(|t| t.is_empty()).unwrap_or(true) {
+                                    continue;
+                                }
+                                for vertex in &sprite.vertices {
+                                    let Some(&geom_base) = anim.itab.get(chunk).and_then(|c| c.get(vertex.itab_index as usize)) else { continue; };
+                                    let Some(offsets) = anim.offsets.get(vertex.itab_index as usize) else { continue; };
+                                    let Some(&geom_offset) = offsets.get(base) else { continue; };
+                                    let geom_index = geom_base as usize + geom_offset as usize;
+                                    let Some(g0) = anim.geometries.get(geom_index) else { continue; };
+                                    let g1 = anim.geometries.get(geom_index + 1).copied().unwrap_or(*g0);
+                                    let span = g1.frame_base as f32 - g0.frame_base as f32;
+                                    let factor = if span > 0.0 { ((local - g0.frame_base as f32) / span).clamp(0.0, 1.0) } else { 0.0 };
+                                    let c = [0, 1, 2].map(|i| g0.geometry[i] + (g1.geometry[i] - g0.geometry[i]) * factor);
+                                    let p = [c[0], -c[2], c[1]];
+                                    for i in 0..3 {
+                                        min[i] = min[i].min(p[i]);
+                                        max[i] = max[i].max(p[i]);
+                                    }
+                                }
+                            }
+                            eprintln!(
+                                "{name}: Anim кадр {frame}: bbox min=({:.3},{:.3},{:.3}) max=({:.3},{:.3},{:.3})",
+                                min[0], min[1], min[2], max[0], max[1], max[2]
+                            );
+                        }
+                        eprintln!(
+                            "{name}: Anim кадров={} спрайтов={} материалов={} frame_factor={} pos=({:.3},{:.3},{:.3})",
+                            anim.frames, anim.sprs_count, kmf.materials.len(), anim.frame_factor_function,
+                            anim.pos[0], anim.pos[1], anim.pos[2]
+                        );
+                    }
                     if let Some(mesh) = &kmf.mesh {
                         let mut min = [f32::MAX; 3];
                         let mut max = [f32::MIN; 3];
@@ -730,7 +884,57 @@ fn cmd_kmf(wad_path: &Path) -> ExitCode {
                             mesh.sprs_count, kmf.materials.len()
                         );
                         for m in &kmf.materials {
-                            eprintln!("  материал: tex={:?} br={:.2}", m.textures, m.brightness);
+                            eprintln!(
+                                "  материал: tex={:?} br={:.2} flag=0x{:X}",
+                                m.textures, m.brightness, m.flag
+                            );
+                        }
+                        // Геометрия LOD0 в плоскости X/Z: есть ли треугольники в центре.
+                        for (si, sprite) in mesh.sprites.iter().enumerate() {
+                            eprintln!(
+                                "  спрайт {}: материал={} вершин={} LOD={}",
+                                si,
+                                sprite.material_index,
+                                sprite.vertices.len(),
+                                sprite.triangles.len()
+                            );
+                            for (vi, v) in sprite.vertices.iter().take(6).enumerate() {
+                                if let Some(g) = mesh.geoms.get(v.geom_index as usize) {
+                                    eprintln!(
+                                        "    v{}: geom={} raw=({:.3},{:.3},{:.3}) uv=({},{})",
+                                        vi, v.geom_index, g[0], g[1], g[2], v.uv.u, v.uv.v
+                                    );
+                                }
+                            }
+                            let Some(tris) = sprite.triangles.first() else { continue };
+                            let mut min_r = f32::MAX;
+                            let mut center_tris = 0usize;
+                            for t in tris {
+                                let mut p = [[0.0f32; 2]; 3];
+                                for (k, idx) in t.indices.iter().enumerate() {
+                                    // Индекс треугольника → вершина спрайта → geom.
+                                    let Some(vertex) = sprite.vertices.get(*idx as usize) else { continue };
+                                    let Some(g) = mesh.geoms.get(vertex.geom_index as usize) else { continue };
+                                    // jME: x = raw.x, z = raw.y (y = -raw.z — высота).
+                                    p[k] = [g[0], g[1]];
+                                    let r = (g[0] * g[0] + g[1] * g[1]).sqrt();
+                                    min_r = min_r.min(r);
+                                }
+                                let d = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1])
+                                    - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+                                if d.abs() > 1e-6 {
+                                    let a = ((p[1][0]) * (p[2][1]) - (p[2][0]) * (p[1][1])) / d;
+                                    let b = ((p[2][0]) * (p[0][1]) - (p[0][0]) * (p[2][1])) / d;
+                                    let c = 1.0 - a - b;
+                                    if a >= 0.0 && b >= 0.0 && c >= 0.0 {
+                                        center_tris += 1;
+                                    }
+                                }
+                            }
+                            eprintln!(
+                                "  спрайт {}: LOD0 треугольников={} min_r={:.3} треугольников_через_центр={}",
+                                si, tris.len(), min_r, center_tris
+                            );
                         }
                     }
                 }
@@ -859,7 +1063,7 @@ fn cmd_textures(dat_path: &Path, out_dir: &Path, name_filter: Option<&str>) -> E
         match textures.decode_texture(&dat_data, entry, &mut decoder) {
             Ok(tex) => {
                 ok_count += 1;
-                if saved < 8 && tex.width >= 32 && tex.height >= 32 {
+                if saved < 100 && tex.width >= 32 && tex.height >= 32 {
                     let safe_name: String = entry
                         .name
                         .chars()

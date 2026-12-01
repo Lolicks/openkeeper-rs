@@ -16,6 +16,22 @@ use ok_assets::kwd::{BridgeTerrainType, KwdFile};
 /// Порт `Player.NEUTRAL_PLAYER_ID`.
 pub const NEUTRAL_PLAYER_ID: u8 = 2;
 
+/// Порт `WorldUtils.FLOOR_HEIGHT` (тайл = 1 юнит).
+pub const FLOOR_HEIGHT: f32 = 1.0;
+/// Порт `WorldUtils.UNDERFLOOR_HEIGHT`.
+pub const UNDERFLOOR_HEIGHT: f32 = 0.0;
+/// Порт `AbstractRoomController.WALL_OBJECT_DISTANCE = 0x700 / 4096f`.
+pub const WALL_OBJECT_DISTANCE: f32 = 0x700 as f32 / 4096.0;
+
+/// Порт `FiveByFiveRotatedController` — объекты сердца.
+pub const OBJECT_HEART_ID: u8 = 13;
+pub const OBJECT_ARCHES_ID: u8 = 86;
+pub const OBJECT_BIG_STEPS_ID: u8 = 88;
+pub const OBJECT_PLUG_ID: u8 = 96;
+/// Порт `PrisonController` — дверь и засов.
+pub const OBJECT_PRISON_DOOR_ID: u8 = 109;
+pub const OBJECT_PRISON_DOORBAR_ID: u8 = 116;
+
 /// Порт `TileWork.FULL_EFFICIENCY`.
 pub const FULL_EFFICIENCY: i32 = 100;
 
@@ -37,6 +53,8 @@ pub mod misc_var {
     pub const CONVERT_ROOM_HEALTH: i32 = 14;
     pub const GOLD_MINED_FROM_GEMS: i32 = 20;
     pub const CONVERT_NEUTRAL_ROOM_HEALTH: i32 = 136;
+    /// `Variable.MiscVariable.MiscType.TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS`.
+    pub const TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS: i32 = 218;
 }
 
 /// Порт `TileWork` — расчёты работы по тайлам.
@@ -157,6 +175,232 @@ pub struct RoomInstance {
     pub wall_sections: Vec<WallSection>,
 }
 
+/// Порт `Position` + `ObjectComponent`: объект карты для рендера.
+#[derive(Debug, Clone)]
+pub struct WorldObject {
+    pub object_id: u8,
+    pub owner_id: u8,
+    /// jME-координаты: x, y (высота), z = координата карты y.
+    pub position: [f32; 3],
+    pub rotation: f32,
+}
+
+/// Порт `EntityInstance.getCoordinatesAsMatrix()`.
+#[derive(Debug, Clone)]
+pub struct RoomMatrix {
+    /// `EntityInstance.getMatrixStartPoint()`: (minX, minY).
+    pub start_x: i32,
+    pub start_y: i32,
+    /// `map[x][y]`, true = тайл комнаты.
+    pub map: Vec<Vec<bool>>,
+}
+
+impl RoomMatrix {
+    pub fn width(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn height(&self) -> usize {
+        self.map.first().map(Vec::len).unwrap_or(0)
+    }
+
+    /// Порт `AbstractRoomController.hasSameTile`.
+    pub fn at(&self, x: i32, y: i32) -> bool {
+        if x < 0 || y < 0 {
+            return false;
+        }
+        self.map
+            .get(x as usize)
+            .and_then(|column| column.get(y as usize))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Все 8 соседей — тайлы комнаты.
+    pub fn all_neighbours(&self, x: usize, y: usize) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        self.at(x, y - 1)
+            && self.at(x + 1, y - 1)
+            && self.at(x + 1, y)
+            && self.at(x + 1, y + 1)
+            && self.at(x, y + 1)
+            && self.at(x - 1, y + 1)
+            && self.at(x - 1, y)
+            && self.at(x - 1, y - 1)
+    }
+}
+
+impl RoomInstance {
+    /// Порт `EntityInstance` min/max полей.
+    pub fn bounds(&self) -> Option<(i32, i32, i32, i32)> {
+        let mut iter = self.coordinates.iter();
+        let &(first_x, first_y) = iter.next()?;
+        let (mut min_x, mut max_x) = (first_x as i32, first_x as i32);
+        let (mut min_y, mut max_y) = (first_y as i32, first_y as i32);
+        for &(x, y) in iter {
+            let (x, y) = (x as i32, y as i32);
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        Some((min_x, max_x, min_y, max_y))
+    }
+
+    /// Порт `EntityInstance.getCenter()` (целочисленное деление).
+    pub fn center(&self) -> Option<(i32, i32)> {
+        let (min_x, max_x, min_y, max_y) = self.bounds()?;
+        Some(((min_x + max_x) / 2, (min_y + max_y) / 2))
+    }
+
+    /// Порт `EntityInstance.getCoordinatesAsMatrix()`.
+    pub fn matrix(&self) -> Option<RoomMatrix> {
+        let (min_x, max_x, min_y, max_y) = self.bounds()?;
+        let width = (max_x - min_x + 1) as usize;
+        let height = (max_y - min_y + 1) as usize;
+        let mut map = vec![vec![false; height]; width];
+        for &(x, y) in &self.coordinates {
+            map[(x as i32 - min_x) as usize][(y as i32 - min_y) as usize] = true;
+        }
+        Some(RoomMatrix {
+            start_x: min_x,
+            start_y: min_y,
+            map,
+        })
+    }
+
+    /// Порт `DoubleQuadController.getInsideCoordinates()`.
+    pub fn inside_coordinates(&self) -> HashSet<(u16, u16)> {
+        let Some(matrix) = self.matrix() else {
+            return HashSet::new();
+        };
+        let mut coordinates = HashSet::new();
+        let width = matrix.width();
+        let height = matrix.height();
+        if width < 3 || height < 3 {
+            return coordinates;
+        }
+        for x in 1..width - 1 {
+            for y in 1..height - 1 {
+                if !matrix.map[x][y] {
+                    continue;
+                }
+                if matrix.all_neighbours(x, y) {
+                    coordinates.insert((
+                        (matrix.start_x + x as i32) as u16,
+                        (matrix.start_y + y as i32) as u16,
+                    ));
+                }
+            }
+        }
+        coordinates
+    }
+}
+
+/// Порт `RoomControllerFactory`: раскладка мебели по комнате.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomObjectLayout {
+    AllowNeighbour,
+    AllowDiagonalNeighbourOnly,
+    Isolated,
+}
+
+/// Порт `AbstractRoomController.getRoomObjectLayout()`.
+pub fn room_object_layout(room_id: u8) -> RoomObjectLayout {
+    match room_id {
+        4 => RoomObjectLayout::Isolated,          // Hatchery
+        10 | 15 => RoomObjectLayout::AllowDiagonalNeighbourOnly, // Workshop, Casino
+        _ => RoomObjectLayout::AllowNeighbour,
+    }
+}
+
+/// Порт `WallSection.findWallFurnitureTiles`.
+pub fn find_wall_furniture_tiles(
+    room: &RoomInstance,
+    room_def: &Room,
+) -> Vec<((u16, u16), WallDirection)> {
+    let mut tiles = Vec::new();
+    if room_def.objects[3] == 0
+        || room_def.flags & room_flag::SPECIAL_WALLS == 0
+        || room.wall_sections.is_empty()
+    {
+        return tiles;
+    }
+
+    // Внутренние тайлы каждой секции (без концов).
+    let mut inner: HashMap<(u16, u16), Vec<WallDirection>> = HashMap::new();
+    for section in &room.wall_sections {
+        let coordinates = &section.coordinates;
+        if coordinates.len() < 3 {
+            continue;
+        }
+        for &p in &coordinates[1..coordinates.len() - 1] {
+            inner.entry(p).or_default().push(section.direction);
+        }
+    }
+
+    // DK II: чётность x для стен север/юг и чётность y для запад/восток.
+    // Порядок обхода WALL_FURNITURE_DIRECTIONS: SOUTH, WEST, NORTH, EAST.
+    let mut x_parity: Option<u16> = None;
+    let mut y_parity: Option<u16> = None;
+    for &p in &room.coordinates {
+        let Some(walls) = inner.get(&p) else {
+            continue;
+        };
+        for direction in [
+            WallDirection::South,
+            WallDirection::West,
+            WallDirection::North,
+            WallDirection::East,
+        ] {
+            if !walls.contains(&direction) {
+                continue;
+            }
+            if matches!(direction, WallDirection::North | WallDirection::South) {
+                let parity = *x_parity.get_or_insert(p.0 & 1);
+                if p.0 & 1 != parity {
+                    continue;
+                }
+            } else {
+                let parity = *y_parity.get_or_insert(p.1 & 1);
+                if p.1 & 1 != parity {
+                    continue;
+                }
+            }
+            tiles.push((p, direction));
+            break;
+        }
+    }
+    tiles
+}
+
+/// Порт `AbstractRoomController.nextSeed` (32-битное переполнение).
+fn next_seed(seed: i32) -> i32 {
+    seed.wrapping_mul(0x19660D).wrapping_add(0x3C6EF35F)
+}
+
+/// Порт `AbstractRoomController.random`: rotateRight + remainderUnsigned.
+fn tile_random(seed: i32, bound: i32) -> i32 {
+    if bound <= 0 {
+        return 0;
+    }
+    (seed.rotate_right(13) as u32 % bound as u32) as i32
+}
+
+/// Порт `AbstractRoomController.getTileRandom`.
+pub fn get_tile_random(p: (i32, i32), bound: i32) -> i32 {
+    let seed = tile_random(next_seed(p.1), 0x2286) ^ tile_random(next_seed(p.0), 0x16F2);
+    tile_random(next_seed(seed), bound)
+}
+
+/// Порт `ObjectsController.loadObject`: высота зависит от objectId.
+fn object_position_y(object_id: u8) -> f32 {
+    match object_id {
+        OBJECT_HEART_ID | OBJECT_BIG_STEPS_ID | OBJECT_ARCHES_ID => UNDERFLOOR_HEIGHT,
+        _ => FLOOR_HEIGHT,
+    }
+}
+
 /// Порт `WallSection.WallDirection` — сторона света, в которую смотрит
 /// стена комнаты (не путать с `WallDirection` из `MapViewController`,
 /// где NORTH — соседний тайл сверху).
@@ -231,6 +475,8 @@ pub struct World {
     pub players: HashSet<u8>,
     /// Комнаты по id инстанса.
     pub rooms: Vec<RoomInstance>,
+    /// Объекты карты (`Thing.Object`, сердце, мебель, двери).
+    pub objects: Vec<WorldObject>,
     ticks_per_sec: u16,
     /// Переменные уровня (MiscVariable по id).
     level_variables: std::collections::BTreeMap<i32, i32>,
@@ -318,6 +564,7 @@ impl World {
             tiles,
             players,
             rooms: Vec::new(),
+            objects: Vec::new(),
             ticks_per_sec: kwd
                 .level
                 .as_ref()
@@ -355,7 +602,215 @@ impl World {
             }
         }
 
+        // Порт `ObjectsController.loadObjects` + `constructObjects` комнат.
+        world.load_things_objects(kwd);
+        world.construct_room_objects(kwd);
+
         Some(world)
+    }
+
+    /// Порт `ObjectsController.loadObjects` (Thing.Object).
+    fn load_things_objects(&mut self, kwd: &KwdFile) {
+        let Some(things) = &kwd.things else {
+            return;
+        };
+        for thing in things {
+            let ok_assets::kwd::things::Thing::Object(object) = thing else {
+                continue;
+            };
+            // Порт `levelInfo.getPlayer(object.getPlayerId()) == null`.
+            if !self.players.contains(&object.player_id) {
+                continue;
+            }
+            self.objects.push(WorldObject {
+                object_id: object.object_id,
+                owner_id: object.player_id,
+                position: [
+                    object.pos_x as f32,
+                    object_position_y(object.object_id),
+                    object.pos_y as f32,
+                ],
+                rotation: 0.0,
+            });
+        }
+    }
+
+    /// Порт `AbstractRoomController.constructObjects` и наследников.
+    fn construct_room_objects(&mut self, kwd: &KwdFile) {
+        let mut spawned: Vec<WorldObject> = Vec::new();
+
+        for room in &self.rooms {
+            let Some(room_def) = kwd
+                .rooms_by_terrain_id
+                .as_ref()
+                .and_then(|rooms| rooms.get(&room.terrain_id))
+            else {
+                continue;
+            };
+
+            // `FiveByFiveRotatedController.constructObjects` не вызывает super.
+            if room.room_id == 5 {
+                if !room.destroyed {
+                    let Some((center_x, center_y)) = room.center() else {
+                        continue;
+                    };
+                    let owner = room.owner_id;
+                    let mut heart_object = |object_id: u8, rotation: f32| {
+                        spawned.push(WorldObject {
+                            object_id,
+                            owner_id: owner,
+                            position: [
+                                center_x as f32,
+                                object_position_y(object_id),
+                                center_y as f32,
+                            ],
+                            rotation,
+                        });
+                    };
+                    heart_object(OBJECT_HEART_ID, 0.0);
+                    heart_object(OBJECT_PLUG_ID, 0.0);
+                    heart_object(OBJECT_ARCHES_ID, 0.0);
+                    heart_object(OBJECT_BIG_STEPS_ID, 0.0);
+                    heart_object(
+                        OBJECT_BIG_STEPS_ID,
+                        -std::f32::consts::TAU / 3.0,
+                    );
+                    heart_object(OBJECT_BIG_STEPS_ID, std::f32::consts::TAU / 3.0);
+                }
+                continue;
+            }
+
+            // `BridgeController.constructObjects` — пусто (строятся quad-тайлами).
+            if room_def.tile_construction == TileConstruction::Quad {
+                continue;
+            }
+
+            // Мебель пола, objects[0..3].
+            let has_floor_objects =
+                room_def.objects[0] > 0 || room_def.objects[1] > 0 || room_def.objects[2] > 0;
+            if room_def.flags & room_flag::SPECIAL_TILES != 0 && has_floor_objects {
+                if let Some(matrix) = room.matrix() {
+                    let layout = room_object_layout(room.room_id);
+                    let mut object_map = vec![vec![false; matrix.height()]; matrix.width()];
+                    let mut index: i32 = -1;
+                    for x in 0..matrix.width() {
+                        for y in 0..matrix.height() {
+                            if !matrix.map[x][y] || !matrix.all_neighbours(x, y) {
+                                continue;
+                            }
+                            let at = |dx: i32, dy: i32| -> bool {
+                                let nx = x as i32 + dx;
+                                let ny = y as i32 + dy;
+                                if nx < 0 || ny < 0 {
+                                    return false;
+                                }
+                                object_map
+                                    .get(nx as usize)
+                                    .and_then(|column| column.get(ny as usize))
+                                    .copied()
+                                    .unwrap_or(false)
+                            };
+                            let n = at(0, -1);
+                            let ne = at(1, -1);
+                            let e = at(1, 0);
+                            let se = at(1, 1);
+                            let s = at(0, 1);
+                            let sw = at(-1, 1);
+                            let w = at(-1, 0);
+                            let nw = at(-1, -1);
+                            if layout == RoomObjectLayout::AllowDiagonalNeighbourOnly
+                                && (n || e || s || w)
+                            {
+                                continue;
+                            }
+                            if layout == RoomObjectLayout::Isolated
+                                && (n || e || s || w || ne || se || sw || nw)
+                            {
+                                continue;
+                            }
+                            loop {
+                                if index > 1 {
+                                    index = -1;
+                                }
+                                index += 1;
+                                if room_def.objects[index as usize] != 0 {
+                                    break;
+                                }
+                            }
+                            object_map[x][y] = true;
+                            let object_id = room_def.objects[index as usize];
+                            spawned.push(WorldObject {
+                                object_id,
+                                owner_id: 0,
+                                position: [
+                                    (matrix.start_x + x as i32) as f32,
+                                    object_position_y(object_id),
+                                    (matrix.start_y + y as i32) as f32,
+                                ],
+                                rotation: 0.0,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Мебель стен, objects[3..6] (список до первого нуля).
+            let mut wall_objects: Vec<u8> = Vec::with_capacity(3);
+            for &object_id in &room_def.objects[3..6] {
+                if object_id == 0 {
+                    break;
+                }
+                wall_objects.push(object_id);
+            }
+            if !wall_objects.is_empty() {
+                for (p, direction) in find_wall_furniture_tiles(room, room_def) {
+                    let choice =
+                        get_tile_random((p.0 as i32, p.1 as i32), wall_objects.len() as i32);
+                    let object_id = wall_objects[choice as usize];
+                    // `WallSection.getWallNeighbour` (игровое направление).
+                    let (wall_x, wall_y) = match direction {
+                        WallDirection::North => (p.0 as i32, p.1 as i32 + 1),
+                        WallDirection::East => (p.0 as i32 - 1, p.1 as i32),
+                        WallDirection::South => (p.0 as i32, p.1 as i32 - 1),
+                        WallDirection::West => (p.0 as i32 + 1, p.1 as i32),
+                    };
+                    spawned.push(WorldObject {
+                        object_id,
+                        owner_id: 0,
+                        position: [
+                            p.0 as f32 + (wall_x - p.0 as i32) as f32 * WALL_OBJECT_DISTANCE,
+                            object_position_y(object_id),
+                            p.1 as f32 + (wall_y - p.1 as i32) as f32 * WALL_OBJECT_DISTANCE,
+                        ],
+                        rotation: direction.angle() + std::f32::consts::PI,
+                    });
+                }
+            }
+
+            // `PrisonController.constructObjects`: дверь и засов.
+            if room.room_id == 11 {
+                let inside = room.inside_coordinates();
+                for &(x, y) in &room.coordinates {
+                    if inside.contains(&(x, y + 1)) {
+                        for object_id in [OBJECT_PRISON_DOOR_ID, OBJECT_PRISON_DOORBAR_ID] {
+                            spawned.push(WorldObject {
+                                object_id,
+                                owner_id: room.owner_id,
+                                position: [
+                                    x as f32,
+                                    object_position_y(object_id),
+                                    y as f32,
+                                ],
+                                rotation: 0.0,
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.objects.extend(spawned);
     }
 
     pub fn tile(&self, x: u16, y: u16) -> Option<&TileState> {
@@ -377,7 +832,9 @@ impl World {
         kwd.terrain_tiles.as_ref()?.get(&tile.terrain_id)
     }
 
-    fn level_variable(&self, id: i32) -> i32 {
+    /// Порт `gameController.getLevelVariable` — значение переменной уровня
+    /// или 0, если её нет (как в оригинале).
+    pub fn level_variable(&self, id: i32) -> i32 {
         self.level_variables.get(&id).copied().unwrap_or(0)
     }
 

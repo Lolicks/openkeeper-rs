@@ -21,10 +21,14 @@ use crate::player_camera::{camera_mode, CameraPreset, PlayerCamera};
 use crate::room_floor;
 use crate::room_wall;
 use crate::tex_cache::TextureCache;
+use crate::torch;
+use crate::torch_flame;
 use crate::water;
+use ok_assets::kwd::art::{art_resource_flag, ArtResourceData};
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::KwdFile;
+use ok_game::dungeon_heart::DungeonHeartConstruction;
 use ok_game::world::{has_room_walls, WallDirection};
 
 /// Скорости из `PlayerCameraState`.
@@ -52,6 +56,10 @@ struct App {
     look: Option<[f32; 2]>,
     last_frame: Instant,
     world: Option<ok_game::World>,
+    /// Время анимаций (секунды от запуска) для Anim-мешей.
+    anim_time: f32,
+    /// Порт `DungeonHeartConstruction` — видимость плага, шагов и арок.
+    heart_construction: DungeonHeartConstruction,
 }
 
 /// Вершина: XYZ + цвет + UV (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1).
@@ -76,6 +84,8 @@ pub fn argb(r: u8, g: u8, b: u8, a: u8) -> u32 {
 pub struct Scene {
     pub vertices: Vec<Vertex>,
     pub batches: Vec<SceneBatch>,
+    /// Есть Anim-объекты: сцену нужно перестраивать каждый кадр.
+    pub has_animations: bool,
 }
 
 /// Батч геометрии: текстура, диапазон вершин и режим прозрачности.
@@ -87,12 +97,15 @@ pub struct SceneBatch {
     pub start: usize,
     pub count: usize,
     pub alpha_blend: bool,
+    /// Порт `RenderState.BlendMode.AlphaAdditive` (иначе Alpha).
+    pub alpha_additive: bool,
 }
 
 /// Группа вершин до упаковки в батчи.
 struct SceneGroup {
     texture: Option<String>,
     alpha_blend: bool,
+    alpha_additive: bool,
     vertices: Vec<Vertex>,
 }
 
@@ -151,7 +164,7 @@ fn starting_camera_tile(kwd: &KwdFile, world: &ok_game::World) -> [f32; 2] {
 /// (или `moveSpatial` + `translateToTile(root, start)`).
 fn append_mesh(
     groups: &mut Vec<SceneGroup>,
-    index_by_key: &mut HashMap<(String, bool), usize>,
+    index_by_key: &mut HashMap<(String, bool, bool), usize>,
     mesh: &MeshData,
     rotation: f32,
     translation: [f32; 3],
@@ -172,11 +185,16 @@ fn append_mesh(
         } else {
             fallback_color
         };
-        let key = (tex_name.clone().unwrap_or_default(), false);
+        let key = (
+            tex_name.clone().unwrap_or_default(),
+            group.alpha_blend,
+            group.alpha_additive,
+        );
         let group_idx = *index_by_key.entry(key).or_insert_with(|| {
             groups.push(SceneGroup {
                 texture: tex_name,
-                alpha_blend: false,
+                alpha_blend: group.alpha_blend,
+                alpha_additive: group.alpha_additive,
                 vertices: Vec::new(),
             });
             groups.len() - 1
@@ -210,6 +228,9 @@ fn build_scene(
     kwd: &KwdFile,
     textures: Option<&TextureCache>,
     mut meshes: Option<&mut MeshCache>,
+    anim_time: f32,
+    heart_construction: &DungeonHeartConstruction,
+    camera_eye: [f32; 3],
 ) -> Scene {
     // Преразрешение мешей по ресурсам terrain (один раз на terrain id):
     // (верх/пол, боковая стена).
@@ -256,7 +277,7 @@ fn build_scene(
     }
 
     let mut groups: Vec<SceneGroup> = Vec::new();
-    let mut index_by_key: HashMap<(String, bool), usize> = Default::default();
+    let mut index_by_key: HashMap<(String, bool, bool), usize> = Default::default();
 
     // Тайл комнаты → индекс инстанса (порт `roomCoordinates` в MapViewController).
     let mut room_by_coord: HashMap<(u16, u16), usize> = HashMap::new();
@@ -492,11 +513,12 @@ fn build_scene(
         // на y=2, поэтому квады ставим на те же высоты.
         if mesh_passes.is_empty() {
             let y = if is_solid { 2.0 } else { 1.0 };
-            let key = (String::default(), false);
+            let key = (String::default(), false, false);
             let group_idx = *index_by_key.entry(key).or_insert_with(|| {
                 groups.push(SceneGroup {
                     texture: None,
                     alpha_blend: false,
+                    alpha_additive: false,
                     vertices: Vec::new(),
                 });
                 groups.len() - 1
@@ -606,11 +628,12 @@ fn build_scene(
             if surface.is_empty() {
                 continue;
             }
-            let key = (tex_name.clone().unwrap_or_default(), is_water);
+            let key = (tex_name.clone().unwrap_or_default(), is_water, false);
             let group_idx = *index_by_key.entry(key).or_insert_with(|| {
                 groups.push(SceneGroup {
                     texture: tex_name,
                     alpha_blend: is_water,
+                    alpha_additive: false,
                     vertices: Vec::new(),
                 });
                 groups.len() - 1
@@ -629,8 +652,129 @@ fn build_scene(
         }
     }
 
+    // Объекты карты: порт `PlayerEntityViewState.ObjectModelContainer` +
+    // `ObjectViewControl` (модель — `GameObject.mesh_resource`).
+    let mut has_animations = false;
+    let mut missing_object_models: HashSet<String> = HashSet::new();
+    if let Some(meshes) = meshes.as_deref_mut() {
+        if let Some(objects) = &kwd.objects {
+            for object in &world.objects {
+                // Порт `DungeonHeartConstruction`: плаг убирается через 6 с,
+                // шаги и арки скрыты до конца строительства (11 с).
+                if !heart_construction.object_visible(object.object_id) {
+                    if !heart_construction.done() {
+                        has_animations = true;
+                    }
+                    continue;
+                }
+                let Some(resource) = objects
+                    .get(&object.object_id)
+                    .and_then(|definition| definition.mesh_resource.as_ref())
+                else {
+                    continue;
+                };
+                if resource.name.is_empty() {
+                    continue;
+                }
+                // Порт `ObjectViewControl.playAnimation`: AnimatingMesh
+                // проигрывается с текущего времени (fps из ArtResource).
+                let mut frame_mesh = None;
+                if let ArtResourceData::AnimatingMesh { frames, fps, .. } = resource.data {
+                    if frames > 0 && fps > 0 {
+                        let mut frame = anim_time * fps as f32;
+                        if resource.flags & art_resource_flag::DOESNT_LOOP != 0 {
+                            frame = frame.min((frames - 1) as f32);
+                        }
+                        frame_mesh = meshes.get_frame(&resource.name, frame);
+                        if frame_mesh.is_some() {
+                            has_animations = true;
+                        }
+                    }
+                }
+                let mesh = match &frame_mesh {
+                    Some(mesh) => mesh,
+                    None => match meshes.get(&resource.name) {
+                        Some(mesh) => mesh,
+                        None => {
+                            if missing_object_models.insert(resource.name.clone()) {
+                                log::warn!("объект: нет меша {}", resource.name);
+                            }
+                            continue;
+                        }
+                    },
+                };
+                let owner = player_color(object.owner_id);
+                append_mesh(
+                    &mut groups,
+                    &mut index_by_key,
+                    mesh,
+                    object.rotation,
+                    object.position,
+                    argb(owner[0], owner[1], owner[2], 255),
+                    textures,
+                );
+            }
+        }
+    }
+
+    // Факелы: порт `MapViewController.handleTorch`/`addTorch`.
+    let mut missing_torch_models: HashSet<String> = HashSet::new();
+    // Порт `TorchControl.createTexture`: атлас ktorch0..19. Если кадров нет,
+    // Java ловит исключение и не создаёт пламя — здесь так же.
+    let flame_atlas = textures
+        .map(|t| t.has_frames("ktorch", torch_flame::FRAMES))
+        .unwrap_or(false);
+    let flame_group = if flame_atlas {
+        let key = (torch_flame::ATLAS_NAME.to_string(), true, true);
+        Some(*index_by_key.entry(key).or_insert_with(|| {
+            groups.push(SceneGroup {
+                texture: Some(torch_flame::ATLAS_NAME.to_string()),
+                alpha_blend: true,
+                alpha_additive: true,
+                vertices: Vec::new(),
+            });
+            groups.len() - 1
+        }))
+    } else {
+        None
+    };
+    let mut torch_count = 0usize;
+    if let Some(meshes) = meshes.as_deref_mut() {
+        for torch in torch::build(world, kwd) {
+            torch_count += 1;
+            let Some(mesh) = meshes.get(&torch.model) else {
+                if missing_torch_models.insert(torch.model.clone()) {
+                    log::warn!("факел: нет меша {}", torch.model);
+                }
+                continue;
+            };
+            append_mesh(
+                &mut groups,
+                &mut index_by_key,
+                mesh,
+                torch.rotation,
+                torch.position,
+                argb(255, 255, 255, 255),
+                textures,
+            );
+            if let Some(group_index) = flame_group {
+                torch_flame::append(
+                    &mut groups[group_index].vertices,
+                    &torch,
+                    camera_eye,
+                    anim_time,
+                );
+            }
+        }
+    }
+    // Пламя анимировано (20 кадров/с) и billboard-квады должны поворачиваться
+    // за камерой — сцену перестраиваем каждый кадр.
+    if flame_group.is_some() && torch_count > 0 {
+        has_animations = true;
+    }
+
     // Порт очередей jME: непрозрачные батчи первыми, прозрачные — последними.
-    groups.sort_by_key(|group| group.alpha_blend);
+    groups.sort_by_key(|group| (group.alpha_blend, group.alpha_additive));
 
     let mut vertices = Vec::new();
     let mut batches = Vec::new();
@@ -643,15 +787,28 @@ fn build_scene(
             start,
             count,
             alpha_blend: group.alpha_blend,
+            alpha_additive: group.alpha_additive,
         });
     }
-    Scene { vertices, batches }
+    Scene {
+        vertices,
+        batches,
+        has_animations,
+    }
 }
 
 impl App {
     fn rebuild_scene(&mut self) {
         if let Some(world) = &self.world {
-            let scene = build_scene(world, &self.kwd, self.textures.as_ref(), self.meshes.as_mut());
+            let scene = build_scene(
+                world,
+                &self.kwd,
+                self.textures.as_ref(),
+                self.meshes.as_mut(),
+                self.anim_time,
+                &self.heart_construction,
+                self.camera.eye,
+            );
             self.scene = Some(scene);
             // Новая сцена — заново зальётся в буфер
             if let Some(r) = &mut self.renderer {
@@ -737,6 +894,13 @@ impl ApplicationHandler for App {
                 self.world = ok_game::World::new(&self.kwd, &player_ids);
 
                 if let Some(world) = &self.world {
+                    // Порт `DungeonHeartConstruction(... delay ...)`: задержка
+                    // берётся из переменной уровня
+                    // `TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS`.
+                    let delay = world.level_variable(
+                        ok_game::world::misc_var::TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS,
+                    ) as f32;
+                    self.heart_construction = DungeonHeartConstruction::new(delay);
                     // Порт PlayerCameraState.initialize:
                     // new PlayerCamera(cam, GAME) -> setLimit -> loadCameraStartLocation.
                     let preset = match game_camera_preset(&self.kwd) {
@@ -901,11 +1065,26 @@ impl App {
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let t = (now - self.start).as_secs_f32();
-        let dt = (now - self.last_frame).as_secs_f32().min(0.25);
+        // Порт jME `tpf`: реальное время кадра, без обрезки (как в Java).
+        let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
+        self.anim_time += dt;
+        // Порт `DungeonHeartConstruction.processTick` (видимость плага,
+        // шагов и арок).
+        self.heart_construction.process_tick(dt);
 
         self.camera.update(dt);
         self.update_camera_input(dt);
+
+        // Anim-объекты (сердце, двери): перестраиваем геометрию каждый кадр.
+        if self
+            .scene
+            .as_ref()
+            .map(|scene| scene.has_animations)
+            .unwrap_or(false)
+        {
+            self.rebuild_scene();
+        }
 
         if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
             if !r.scene_uploaded {
@@ -983,6 +1162,8 @@ pub fn run(
         shot_taken: false,
         last_frame: Instant::now(),
         world: None,
+        anim_time: 0.0,
+        heart_construction: DungeonHeartConstruction::new(0.0),
     };
     event_loop.run_app(&mut app).expect("run_app");
 }
