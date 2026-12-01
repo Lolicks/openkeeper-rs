@@ -63,6 +63,9 @@ impl World {
         self.refresh_eat_locations();
         // GameLoopManager: CreatureSleepSystem идёт до PlayerSpellbookSystem
         self.tick_sleep(kwd, time);
+        // CreatureMoodSystem идёт сразу после CreatureSleepSystem (CreatureDisturbanceSystem
+        // между ним и PayDaySystem не перенесён)
+        self.tick_mood(kwd, time);
         // PayDaySystem идёт после CreatureSleepSystem и до PlayerSpellbookSystem
         self.tick_pay_day(kwd, time);
         // HealthSystem идёт после PayDaySystem и до PlayerSpellbookSystem
@@ -275,6 +278,8 @@ impl World {
     }
 
     /// `findStuffToDo` → `findWork`: из профессий перенесено только исследование.
+    /// Без него существо получает гнев без работы (`addNoWorkAnger`): другие
+    /// любимые работы, Тренировка и Казино не перенесены и считаются недоступными.
     /// Возвращает `foundWork`. Порядок нужд: логово, сон, голод, жалованье.
     /// Отряд и цель героя в оригинале идут раньше логова, золото рабочих и
     /// Казино — после жалованья; они пока не перенесены.
@@ -295,15 +300,21 @@ impl World {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return true;
         }
+        // findWork: у нейтральных и героев своих работ нет
         let creature = &self.creatures[id.0];
-        if i16::from(creature.owner_id) < KEEPER1_ID
-            || !def.happy_jobs.iter().any(|job| job.job_type == job_type::RESEARCH)
-        {
+        if i16::from(creature.owner_id) < KEEPER1_ID {
             return false;
         }
-        if self.try_pick_research(kwd, id, def, time, rng) {
+        let picked_lately = creature.research_job_picked_at.is_some_and(|last| time - last < JOB_PICK_INTERVAL);
+        if def.happy_jobs.iter().any(|job| job.job_type == job_type::RESEARCH)
+            && self.try_pick_research(kwd, id, def, time, rng)
+        {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return true;
+        }
+        // Не нашедшее работы существо гневается, если не брало работу последние 5 секунд
+        if !picked_lately {
+            self.add_no_work_anger(def, id);
         }
         false
     }

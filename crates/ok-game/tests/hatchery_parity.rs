@@ -45,7 +45,9 @@ fn animation_at(name: &str, frames: u32, fps: u32) -> ArtResource {
 /// библиотеки нет. `hunger` — «сколько кур,раз в сколько секунд,кадров еды
 /// при 25 кадр/с[,здоровья от курицы,начальное здоровье в %]», затем тайлы
 /// существ хранителя.
-fn fixture(rect: &str, settings: &str, hunger: Option<&str>) -> KwdFile {
+/// `anger` — гнев без еды: существа тогда спят (сон 1, никогда не устают),
+/// иначе `CreatureMoodSystem` их не видит.
+fn fixture(rect: &str, settings: &str, hunger: Option<&str>, anger: Option<&str>) -> KwdFile {
     let rect: Vec<u16> = rect.split(',').map(|v| v.parse().unwrap()).collect();
     let (x0, y0, w, h) = (rect[0], rect[1], rect[2], rect[3]);
     let settings: Vec<i32> = settings.split(',').map(|v| v.parse().unwrap()).collect();
@@ -98,6 +100,9 @@ fn fixture(rect: &str, settings: &str, hunger: Option<&str>) -> KwdFile {
             hunger_fill: need.as_ref().map_or(0, |need| need[0].parse().unwrap()),
             hunger_rate: need.as_ref().map_or(0.0, |need| need[1].parse().unwrap()),
             hp_from_chicken: need.as_ref().and_then(|need| need.get(3)).map_or(0, |v| v.parse().unwrap()),
+            anger_no_food: anger.map_or(0, |v| v.parse().unwrap()),
+            time_sleep: u32::from(anger.is_some()),
+            time_awake: if anger.is_some() { 100_000 } else { 0 },
             ..CreatureAttributes::default()
         },
         ..Creature::default()
@@ -207,8 +212,9 @@ fn bird(world: &World, id: WorldObjectId, chicken: &Chicken) -> String {
 
 /// Существо как в Java: тайл, состояние ИИ, сколько ещё кур нужно и задача:
 /// `GO_TO_EAT:<тайл еды>@<точное место>:<фаза>` или цель блуждания `~x,y`,
-/// затем `hp<здоровье>`, если сценарий следит за здоровьем.
-fn keeper(world: &World, creature: &WorldCreature, healthy: bool) -> String {
+/// затем `hp<здоровье>`, если сценарий следит за здоровьем, и `:m<счётчики гнева>`,
+/// если за настроением.
+fn keeper(world: &World, creature: &WorldCreature, healthy: bool, moody: bool) -> String {
     let at = point(position_tile(creature.pose.position).unwrap());
     let state = match creature.ai_state() {
         Some(AiState::Idle) => "IDLE",
@@ -238,7 +244,15 @@ fn keeper(world: &World, creature: &WorldCreature, healthy: bool) -> String {
     } else {
         String::new()
     };
-    format!("{at}:{state}:{hunger}:{job}{hp}")
+    let mood = if moody {
+        let counters = creature
+            .mood()
+            .map_or_else(|| "-".into(), |mood| mood.counters.map(|counter| counter.to_string()).join(","));
+        format!(":m{counters}")
+    } else {
+        String::new()
+    };
+    format!("{at}:{state}:{hunger}:{job}{hp}{mood}")
 }
 
 /// Запись изменений после такта логики: инкубатор, затем каждая птица по
@@ -252,6 +266,8 @@ struct Recorder {
     creatures: Vec<String>,
     /// Сценарий с курицей, лечащей существо: в описании есть здоровье.
     healthy: bool,
+    /// Сценарий гнева без еды: в описании есть счётчики настроения.
+    moody: bool,
 }
 
 impl Recorder {
@@ -278,7 +294,7 @@ impl Recorder {
             self.events.push(format!("{tick} #{}=-", self.ordinals[&id]));
         }
         for (index, (_, creature)) in world.creatures().enumerate() {
-            let description = keeper(world, creature, self.healthy);
+            let description = keeper(world, creature, self.healthy, self.moody);
             if self.creatures.get(index) != Some(&description) {
                 self.events.push(format!("{tick} @{index}={description}"));
                 if index < self.creatures.len() {
@@ -292,7 +308,7 @@ impl Recorder {
 }
 
 fn replay(fields: &[&str]) -> String {
-    let kwd = fixture(fields[2], fields[3], fields.get(7).copied());
+    let kwd = fixture(fields[2], fields[3], fields.get(7).copied(), fields.get(8).copied());
     let ticks: u64 = fields[4].parse().unwrap();
     let seed: i64 = fields[1].parse().unwrap();
     let mut world = World::new(&kwd, &PLAYERS).unwrap();
@@ -301,7 +317,7 @@ fn replay(fields: &[&str]) -> String {
     let hatchery = world.hatchery(room).unwrap();
     let coops: Vec<_> = hatchery.coops.iter().map(|&id| point(tile(world.object(id).unwrap().position))).collect();
     let healthy = fields.get(7).is_some_and(|spec| spec.split(';').next().unwrap().split(',').count() > 3);
-    let mut recorder = Recorder { healthy, ..Recorder::default() };
+    let mut recorder = Recorder { healthy, moody: fields.len() > 8, ..Recorder::default() };
     recorder.events.push(format!("coops={} max={}", coops.join("/"), world.rooms[room as usize].coordinates.len()));
     if fields[5].contains("ai") {
         // Весь такт уровня: логика 30 Гц, затем два шага руления по 1/60 с

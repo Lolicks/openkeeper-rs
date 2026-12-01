@@ -16,6 +16,7 @@ import toniarts.openkeeper.common.RoomInstance;
 import toniarts.openkeeper.game.component.ChickenAi;
 import toniarts.openkeeper.game.component.CreatureComponent;
 import toniarts.openkeeper.game.component.CreatureHunger;
+import toniarts.openkeeper.game.component.CreatureMood;
 import toniarts.openkeeper.game.component.Health;
 import toniarts.openkeeper.game.component.TaskComponent;
 import toniarts.openkeeper.game.component.Decay;
@@ -37,6 +38,8 @@ import toniarts.openkeeper.game.controller.room.HatcheryController;
 import toniarts.openkeeper.game.event.GameEventService;
 import toniarts.openkeeper.game.logic.ChickenAiSystem;
 import toniarts.openkeeper.game.logic.ChickenSpawnSystem;
+import toniarts.openkeeper.game.logic.CreatureMoodSystem;
+import toniarts.openkeeper.game.logic.CreatureSleepSystem;
 import toniarts.openkeeper.game.logic.HealthSystem;
 import toniarts.openkeeper.game.logic.MovementSystem;
 import toniarts.openkeeper.game.logic.PositionSystem;
@@ -54,6 +57,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * Tick the original hatchery, chicken spawning and chicken AI on a synthetic level with real DK II values.
  * Optional 8th field: hunger fill,hunger rate,eating frames at 25 fps[,health from a chicken,initial health %], then the
  * keeper's creatures x,z, which eat the chickens. With the health extras HealthSystem ticks too and the creatures show hp.
+ * Optional 9th field: anger no food. The creatures then sleep (time sleep 1, they never tire), CreatureSleepSystem and
+ * CreatureMoodSystem tick and the creatures show :m<the CreatureMood counters>.
  */
 class HatcheryParityTest {
     private static final short OWNER = 3;
@@ -121,6 +126,13 @@ class HatcheryParityTest {
         var creature = creature(fields.length > 7 ? fields[7] : null);
         String[] need = fields.length > 7 ? fields[7].split(";")[0].split(",") : new String[0];
         boolean healthy = need.length > 3;
+        boolean moody = fields.length > 8;
+        if (moody) {
+            creature.getAttributes().setAngerNoFood(Short.parseShort(fields[8]));
+            // CreatureMoodSystem only sees the creatures that sleep
+            creature.getAttributes().setTimeSleep(1);
+            creature.getAttributes().setTimeAwake(100000);
+        }
         var placements = new ArrayList<Thing.KeeperCreature>();
         if (fields.length > 7) {
             var specs = fields[7].split(";");
@@ -137,30 +149,15 @@ class HatcheryParityTest {
                 placements.add(placement);
             }
         }
-        var kwd = proxy(IKwdFile.class, (p, m, a) -> switch (m.getName()) {
-            case "getObject" -> definitions.computeIfAbsent((int) a[0], id -> LibraryResearchParityTest.definition(id));
-            case "getGameLevel" -> levelData;
-            case "getCreature" -> creature;
-            case "getImp" -> new Creature();
-            case "getCreatureStats" -> null;
-            case "getThings" -> a != null && a[0] == Thing.KeeperCreature.class ? placements : List.of();
-            case "getResearchOrder" -> List.of();
-            default -> throw new AssertionError(m.getName());
-        });
-        var spell = new KeeperSpell();
-        spell.setKeeperSpellId((short) 8);
-        var player = LibraryResearchParityTest.keeper(OWNER, kwd, spell, hatchery);
-        var level = proxy(ILevelInfo.class, (p, m, a) -> switch (m.getName()) {
-            case "getPlayer" -> (short) a[0] == OWNER || (short) a[0] == Player.NEUTRAL_PLAYER_ID ? player.getKeeper() : null;
-            case "getLevelData" -> kwd;
-            default -> throw new AssertionError(m.getName());
-        });
         var settings = new HashMap<Variable.MiscVariable.MiscType, Variable.MiscVariable>();
         for (var type : List.of(Variable.MiscVariable.MiscType.CREATURE_CRITICAL_HEALTH_PERCENTAGE_OF_MAX,
                 Variable.MiscVariable.MiscType.GAMBLING_MODIFY_CREATURE_MONEY_MONEY_PER_SECOND,
                 Variable.MiscVariable.MiscType.WORKER_FULL_GOLD_MARGIN,
-                Variable.MiscVariable.MiscType.MAX_GOLD_PILE_OUTSIDE_TREASURY)) {
-            settings.put(type, new Variable.MiscVariable());
+                Variable.MiscVariable.MiscType.MAX_GOLD_PILE_OUTSIDE_TREASURY,
+                Variable.MiscVariable.MiscType.CREATURE_SLEEPS_WHEN_BELOW_PERCENT_HEALTH,
+                Variable.MiscVariable.MiscType.CANNOT_SLEEP_MODIFY_CREATURE_HEALTH_PER_SECOND,
+                Variable.MiscVariable.MiscType.MODIFY_ANGER_OF_CREATURE_IN_LAIR_PER_SECOND)) {
+            settings.put(type, misc(type, 0));
         }
         settings.put(Variable.MiscVariable.MiscType.CHICKEN_GENERATION_TIME_PER_HATCHERY, misc(
                 Variable.MiscVariable.MiscType.CHICKEN_GENERATION_TIME_PER_HATCHERY, Integer.parseInt(values[0])));
@@ -177,6 +174,26 @@ class HatcheryParityTest {
                     Variable.MiscVariable.MiscType.MODIFY_HEALTH_OF_CREATURE_IN_LAIR_PER_SECOND, 0));
         }
 
+        var kwd = proxy(IKwdFile.class, (p, m, a) -> switch (m.getName()) {
+            case "getObject" -> definitions.computeIfAbsent((int) a[0], id -> LibraryResearchParityTest.definition(id));
+            case "getGameLevel" -> levelData;
+            case "getCreature" -> creature;
+            case "getImp" -> new Creature();
+            case "getCreatureStats" -> null;
+            case "getThings" -> a != null && a[0] == Thing.KeeperCreature.class ? placements : List.of();
+            case "getResearchOrder" -> List.of();
+            case "getVariables" -> settings;
+            case "getRoomById" -> (int) a[0] == 4 ? hatchery : null;
+            default -> throw new AssertionError(m.getName());
+        });
+        var spell = new KeeperSpell();
+        spell.setKeeperSpellId((short) 8);
+        var player = LibraryResearchParityTest.keeper(OWNER, kwd, spell, hatchery);
+        var level = proxy(ILevelInfo.class, (p, m, a) -> switch (m.getName()) {
+            case "getPlayer" -> (short) a[0] == OWNER || (short) a[0] == Player.NEUTRAL_PLAYER_ID ? player.getKeeper() : null;
+            case "getLevelData" -> kwd;
+            default -> throw new AssertionError(m.getName());
+        });
         IMapController[] mapRef = new IMapController[1];
         NavigationService[] navigationRef = new NavigationService[1];
         var world = proxy(IGameWorldController.class, (p, m, a) -> switch (m.getName()) {
@@ -229,6 +246,8 @@ class HatcheryParityTest {
                     case "emit" -> null;
                     default -> throw new AssertionError(m.getName());
                 })) : null;
+        var sleep = moody ? new CreatureSleepSystem(data, kwd, timer) : null;
+        var moodSystem = moody ? new CreatureMoodSystem(data, kwd, List.of(player), timer, settings) : null;
         // Changes only: the hatchery, then each bird by the order it was first seen
         String previous = "";
         var ordinals = new HashMap<com.simsilica.es.EntityId, Integer>();
@@ -238,7 +257,10 @@ class HatcheryParityTest {
             time[0] = (double) tick / TICKS_PER_SEC;
             lookup.processTick(1f / TICKS_PER_SEC);
             navigation.processTick(0);
-            // GameLoopManager: HealthSystem before ChickenSpawnSystem, the creatures and the chickens
+            // GameLoopManager: CreatureSleepSystem, CreatureMoodSystem, then HealthSystem before ChickenSpawnSystem,
+            // the creatures and the chickens
+            if (sleep != null) sleep.processTick(1f / TICKS_PER_SEC);
+            if (moodSystem != null) moodSystem.processTick(1f / TICKS_PER_SEC);
             if (healthSystem != null) healthSystem.processTick(1f / TICKS_PER_SEC);
             spawn.processTick(1f / TICKS_PER_SEC);
             keepers.forEach(c -> c.processTick(1f / TICKS_PER_SEC));
@@ -263,7 +285,7 @@ class HatcheryParityTest {
                 }
             }
             for (int i = 0; i < keepers.size(); i++) {
-                String description = keeper(data, keepers.get(i), healthy);
+                String description = keeper(data, keepers.get(i), healthy, moody);
                 if (!description.equals(creatureDescriptions.put(i, description))) {
                     events.add(tick + " @" + i + "=" + description);
                 }
@@ -279,6 +301,8 @@ class HatcheryParityTest {
         spawn.stop();
         if (chickens != null) chickens.stop();
         if (healthSystem != null) healthSystem.stop();
+        if (sleep != null) sleep.stop();
+        if (moodSystem != null) moodSystem.stop();
         lookup.stop();
         tasks.stop();
         return String.join(";", events);
@@ -313,9 +337,10 @@ class HatcheryParityTest {
 
     /**
      * Tile, AI state, chickens still needed and the task: eat:<task location>@<work position>><face>:<phase> or
-     * ~<wander target>, then hp<health> when the health is traced.
+     * ~<wander target>, then hp<health> when the health is traced and :m<general,no food,no lair,no work,no pay,other>
+     * of CreatureMood (- without one) when the mood is.
      */
-    private static String keeper(DefaultEntityData data, CreatureController c, boolean healthy) {
+    private static String keeper(DefaultEntityData data, CreatureController c, boolean healthy, boolean moody) {
         var at = point(c.getCreatureCoordinates());
         var hunger = data.getComponent(c.getEntityId(), CreatureHunger.class);
         var nav = data.getComponent(c.getEntityId(), Navigation.class);
@@ -335,7 +360,13 @@ class HatcheryParityTest {
         }
         var health = data.getComponent(c.getEntityId(), Health.class);
         return at + ":" + c.getStateMachine().getCurrentState() + ":" + (hunger == null ? "-" : hunger.amountNeeded) + ":" + job
-                + (healthy ? ":hp" + (health == null ? "-" : health.health) : "");
+                + (healthy ? ":hp" + (health == null ? "-" : health.health) : "") + (moody ? mood(data, c) : "");
+    }
+
+    private static String mood(DefaultEntityData data, CreatureController c) {
+        var mood = data.getComponent(c.getEntityId(), CreatureMood.class);
+        return ":m" + (mood == null ? "-" : mood.general + "," + mood.noFood + "," + mood.noLair + "," + mood.noWork + ","
+                + mood.noPay + "," + mood.other);
     }
 
     private static Creature creature(String spec) {

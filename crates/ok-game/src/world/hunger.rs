@@ -232,8 +232,8 @@ impl World {
 
     /// `CreatureController.sate`: сытого курица не кормит, каждая съеденная
     /// снова запускает отсчёт голода и лечит на `hpFromChicken` через
-    /// `Damage`, который `HealthSystem` применит в следующем такте. Гнев за
-    /// голод (`CreatureMood`) пока не перенесён.
+    /// `Damage`, который `HealthSystem` применит в следующем такте, и снимает
+    /// гнев без еды.
     pub(super) fn sate(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
         if !self.is_hungry(kwd, id, time) {
             return;
@@ -241,6 +241,10 @@ impl World {
         let creature = &mut self.creatures[id.0];
         if let Some(hunger) = creature.hunger.filter(|h| h.amount_needed > 0) {
             creature.hunger = Some(CreatureHunger::new(time, hunger.amount_needed - 1));
+        }
+        // Каждая съеденная курица снимает гнев без еды
+        if let Some(mood) = creature.mood.as_mut() {
+            mood.clear(super::mood::REASON_NO_FOOD);
         }
         let hp_from_chicken = kwd
             .creatures

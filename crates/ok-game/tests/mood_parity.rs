@@ -1,6 +1,7 @@
 //! Сверка здоровья существ с Java-прогоном `MoodParityTest` (fixtures/mood.trace):
 //! лечение во сне в логове, регенерация на своей земле, урон от недосыпа и
-//! потеря сознания на сцене `LairParityTest`.
+//! потеря сознания на сцене `LairParityTest`; гнев без логова, без еды и без
+//! работы, гнев во сне в логове и его предел (`CreatureMoodSystem`).
 
 use std::time::Duration;
 
@@ -10,7 +11,9 @@ use ok_assets::kwd::catalog2::KeeperSpell;
 use ok_assets::kwd::creatures::{animation_type, creature_flag, job_type, Creature, CreatureAttributes, JobPreference};
 use ok_assets::kwd::terrain::{terrain_flag, Terrain};
 use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
-use ok_assets::kwd::variables::{MiscType, MiscVariable, ResearchOrder, ResearchOrderType};
+use ok_assets::kwd::variables::{
+    Availability, AvailabilityType, AvailabilityValue, MiscType, MiscVariable, ResearchOrder, ResearchOrderType,
+};
 use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
 use ok_game::level_simulation::LevelSimulation;
 use ok_game::movement::position_tile;
@@ -25,6 +28,8 @@ const HEIGHT: u16 = 6;
 const BED: u8 = 100;
 const LAIR_TERRAIN: u8 = 16;
 const LIBRARY_TERRAIN: u8 = 15;
+/// Террейн инкубатора: на карте его нет, комната лишь известна уровню.
+const HATCHERY_TERRAIN: u8 = 17;
 
 fn mesh(frames: u32) -> Option<ArtResource> {
     Some(ArtResource {
@@ -56,6 +61,9 @@ fn fixture(fields: &[&str]) -> KwdFile {
     let research = false;
     // Лечение в логове в секунду, урон от недосыпа в секунду, регенерация на своей земле, оставляет труп
     let health: Vec<i32> = fields[7].split(',').map(|v| v.parse().unwrap()).collect();
+    // Гнев без логова, без еды, без работы, порог недовольства %, гнев в логове в секунду,
+    // инкубатор (- нет в уровне, k известен, h доступен), сытость от курицы, скорость голода[, horny]
+    let mood: Option<Vec<&str>> = fields.get(8).map(|spec| spec.split(',').collect());
 
     // Логово, как в Rooms.kwd, без мебели: кровати ставят сами существа
     let lair = Room {
@@ -89,6 +97,32 @@ fn fixture(fields: &[&str]) -> KwdFile {
         flags: if health[3] != 0 { creature_flag::GENERATE_DEAD_BODY } else { 0 },
         ..Creature::default()
     };
+    let mut hatchery = None;
+    if let Some(mood) = &mood {
+        let attributes = &mut creature.attributes;
+        attributes.anger_no_lair = mood[0].parse().unwrap();
+        attributes.anger_no_food = mood[1].parse().unwrap();
+        attributes.anger_no_work = mood[2].parse().unwrap();
+        attributes.unhappy_threshold = mood[3].parse().unwrap();
+        attributes.hunger_fill = mood[6].parse().unwrap();
+        attributes.hunger_rate = mood[7].parse().unwrap();
+        if mood.get(8) == Some(&"horny") {
+            creature.flags |= creature_flag::IS_HORNY;
+        }
+        if mood[5] != "-" {
+            hatchery = Some(Room {
+                room_id: 4,
+                terrain_id: HATCHERY_TERRAIN,
+                tile_construction: TileConstruction::Normal,
+                flags: room_flag::PLACEABLE_ON_LAND
+                    | room_flag::HAS_WALLS
+                    | room_flag::BUILDABLE
+                    | room_flag::SPECIAL_WALLS
+                    | room_flag::HAS_FLAME,
+                ..Room::default()
+            });
+        }
+    }
     creature.happy_jobs[0] = JobPreference { job_type: job_type::RESEARCH, chance: 100, ..JobPreference::default() };
     creature.animations.insert(animation_type::RESEARCHING, mesh(30));
 
@@ -128,8 +162,15 @@ fn fixture(fields: &[&str]) -> KwdFile {
             .map(|(terrain_id, flags)| (terrain_id, Terrain { terrain_id, flags, ..Terrain::default() }))
             .into(),
         ),
-        rooms: Some([(2, lair.clone()), (6, library.clone())].into()),
-        rooms_by_terrain_id: Some([(LAIR_TERRAIN, lair), (LIBRARY_TERRAIN, library)].into()),
+        rooms: Some(
+            [(2, lair.clone()), (6, library.clone())].into_iter().chain(hatchery.clone().map(|room| (4, room))).collect(),
+        ),
+        rooms_by_terrain_id: Some(
+            [(LAIR_TERRAIN, lair), (LIBRARY_TERRAIN, library)]
+                .into_iter()
+                .chain(hatchery.map(|room| (HATCHERY_TERRAIN, room)))
+                .collect(),
+        ),
         objects: Some(
             [(4, 0.0, object_flag::OBJECT_TYPE_SPELL_BOOK), (64, 0.5, 0), (BED, 0.0, 0)]
                 .map(|(object_id, width, flags)| {
@@ -168,8 +209,18 @@ fn fixture(fields: &[&str]) -> KwdFile {
         type_id: 8,
         research_points: 1000,
     }];
+    if mood.as_ref().is_some_and(|mood| mood[5] == "h") {
+        kwd.vars.availabilities.push(Availability {
+            r#type: AvailabilityType::Room as u16,
+            player_id: 3,
+            type_id: 4,
+            value: AvailabilityValue::Available as i32,
+        });
+    }
+    let lair_anger = mood.as_ref().map_or(0, |mood| mood[4].parse().unwrap());
     for (kind, value) in [
         (MiscType::CreatureSleepsWhenBelowPercentHealth, values[4]),
+        (MiscType::ModifyAngerOfCreatureInLairPerSecond, lair_anger),
         (MiscType::ModifyHealthOfCreatureInLairPerSecond, health[0]),
         (MiscType::CannotSleepModifyCreatureHealthPerSecond, health[1]),
         // Без сознания существо не умирает за время сцены (отсчёт в Rust не перенесён)
@@ -190,8 +241,9 @@ fn tile_of(position: [f32; 2]) -> String {
 }
 
 /// Тайл, состояние, потребность во сне, задача ТИП:<место>@<рабочая позиция>:walk|work
-/// или ~<цель блуждания>, затем L<тайл кровати> (x, если кровати уже нет), затем hp<здоровье>.
-fn describe(world: &World, c: &WorldCreature) -> String {
+/// или ~<цель блуждания>, затем L<тайл кровати> (x, если кровати уже нет), затем hp<здоровье>;
+/// со сценарием настроения ещё :f<нехватка сытости>:m<счётчики гнева по причинам>.
+fn describe(world: &World, c: &WorldCreature, moody: bool) -> String {
     let job = if let Some(task) = c.research_work() {
         let mut job = format!("RESEARCH:{}", point(task.furniture_tile));
         if task.elapsed.is_some() || c.navigation().is_some() {
@@ -235,7 +287,16 @@ fn describe(world: &World, c: &WorldCreature) -> String {
     };
     let need = c.sleep().map_or_else(|| "-".into(), |sleep| sleep.sleep_need.to_string());
     let hp = c.health.map_or_else(|| "-".into(), |health| health.current.to_string());
-    format!("{}:{state}:{need}:{job}:L{lair}:hp{hp}", tile_of(c.pose.position))
+    let mut description = format!("{}:{state}:{need}:{job}:L{lair}:hp{hp}", tile_of(c.pose.position));
+    if moody {
+        let food = c.hunger().map_or_else(|| "-".into(), |hunger| hunger.amount_needed.to_string());
+        let mood = c.mood().map_or_else(
+            || "-".into(),
+            |mood| mood.counters.map(|counter| counter.to_string()).join(","),
+        );
+        description += &format!(":f{food}:m{mood}");
+    }
+    description
 }
 
 fn replay(fields: &[&str]) -> String {
@@ -243,6 +304,7 @@ fn replay(fields: &[&str]) -> String {
     let ticks: u64 = fields[4].parse().unwrap();
     let research = false;
     let neutrals = fields[5].contains('n');
+    let moody = fields.len() > 8;
     let mut world = World::new(&kwd, &PLAYERS).unwrap();
     let rect: Vec<u16> = fields[2].split(',').map(|v| v.parse().unwrap()).collect();
     let lair_room = world.tile(rect[0], rect[1]).unwrap().room_id.unwrap();
@@ -278,7 +340,7 @@ fn replay(fields: &[&str]) -> String {
             previous = state;
         }
         for (i, (_, c)) in world.creatures().enumerate() {
-            let description = describe(world, c);
+            let description = describe(world, c, moody);
             if descriptions.get(i) != Some(&description) {
                 events.push(format!("{tick} @{i}={description}"));
                 if i < descriptions.len() {
@@ -318,4 +380,9 @@ fn creatures_heal_like_java() {
 #[test]
 fn tired_creatures_lose_health_like_java() {
     check("tired-");
+}
+
+#[test]
+fn creatures_get_angry_like_java() {
+    check("anger-");
 }

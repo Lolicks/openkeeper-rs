@@ -180,11 +180,12 @@ impl World {
         }
     }
 
-    /// `processDeath`: остаётся труп без здоровья, автомата и пути.
+    /// `processDeath`: остаётся труп без здоровья, настроения, автомата и пути.
     fn process_death(&mut self, id: WorldCreatureId) {
         let creature = &mut self.creatures[id.0];
         creature.condition = CreatureCondition::Dead;
         creature.health = None;
+        creature.mood = None;
         creature.ai_state = None;
         creature.stop_navigation();
     }

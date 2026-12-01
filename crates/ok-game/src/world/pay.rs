@@ -20,8 +20,11 @@
 //! на весь взятый долг. Себе существо оставляет половину взятого, не больше
 //! `maxGoldHeld`.
 //!
-//! Не перенесено: гнев за невыплату (`updateAnger`, `CreatureMood` в Rust
-//! нет), пропуск дня выплаты для пришедших позже `PAY_DAY_CUT_OFF_TIME_SECONDS`
+//! После дней выплаты каждый такт `updateAnger` (`mood.rs`): существу,
+//! которому должны, прибавляется `angerNoPay/4` гнева без жалованья (кроме
+//! рабочих и Рогатого жнеца), без долга этот гнев сброшен.
+//!
+//! Не перенесено: пропуск дня выплаты для пришедших позже `PAY_DAY_CUT_OFF_TIME_SECONDS`
 //! до него (`skipPayDayIfTooLate`: существа в Rust посреди игры не
 //! появляются), Призыв к оружию, пленники и пытаемые (их тоже нет),
 //! часы и стоимость дня выплаты для HUD (`PayDayClock`), `payDayNow`.
@@ -116,6 +119,29 @@ impl World {
                 Some(&next) if time >= next => self.pay_day(kwd, keeper, time),
                 Some(_) => {}
             }
+        }
+        for index in 0..self.creatures.len() {
+            self.update_pay_anger(kwd, WorldCreatureId(index));
+        }
+    }
+
+    /// `PayDaySystem.updateAnger`: каждый такт у каждого существа с настроением.
+    fn update_pay_anger(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+        let creature = &self.creatures[id.0];
+        if creature.mood.is_none() {
+            return;
+        }
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id));
+        let owed = creature.creature_pay.is_some_and(|pay| pay.unpaid > 0);
+        let creature = &mut self.creatures[id.0];
+        let Some(mood) = creature.mood.as_mut() else { return };
+        if !owed {
+            mood.clear(super::mood::REASON_NO_PAY);
+            return;
+        }
+        let anger = def.map_or(0, |def| super::CreatureMood::runtime_value(i32::from(def.attributes.anger_no_pay)));
+        if anger != 0 && !def.is_some_and(super::mood::is_need_anger_held) {
+            mood.add(super::mood::REASON_NO_PAY, anger);
         }
     }
 

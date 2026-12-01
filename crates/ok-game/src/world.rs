@@ -33,6 +33,10 @@ pub use hunger::{CreatureHunger, EatWork};
 mod lair;
 pub use lair::{CreatureSleep, Lair, LairWork, LAIR_ROOM_ID};
 mod loose_gold;
+mod mood;
+pub use mood::{
+    CreatureMood, REASON_GENERAL, REASON_NO_FOOD, REASON_NO_LAIR, REASON_NO_PAY, REASON_NO_WORK, REASON_OTHER,
+};
 mod pay;
 mod treasury;
 pub use treasury::Treasury;

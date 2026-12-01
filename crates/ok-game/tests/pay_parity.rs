@@ -51,6 +51,11 @@ fn treasuries(field: &str) -> Vec<[u16; 4]> {
         .collect()
 }
 
+/// Скорость гнева из поля настроения: без жалованья (0), без работы (1).
+fn anger(fields: &[&str], index: usize) -> i16 {
+    fields.get(9).and_then(|spec| spec.split(',').nth(index)).map_or(0, |v| v.parse().unwrap())
+}
+
 fn research(fields: &[&str]) -> bool {
     fields.get(8).is_some_and(|points| !points.is_empty())
 }
@@ -86,6 +91,9 @@ fn fixture(fields: &[&str]) -> KwdFile {
             research_per_second: 80,
             pay: values[0] as u16,
             max_gold_held: values[1] as u16,
+            // Гнев без жалованья[ и без работы]: только в сценариях настроения
+            anger_no_pay: anger(fields, 0),
+            anger_no_work: anger(fields, 1),
             ..CreatureAttributes::default()
         },
         ..Creature::default()
@@ -188,8 +196,9 @@ fn tile_of(position: [f32; 2]) -> String {
 }
 
 /// Тайл, состояние, долг unpaid/attempts/nextAttemptTime (- без него),
-/// задача ТИП:<место>@<рабочая позиция>:walk|work или ~<цель блуждания>, затем $<золото>.
-fn describe(c: &WorldCreature) -> String {
+/// задача ТИП:<место>@<рабочая позиция>:walk|work или ~<цель блуждания>, затем $<золото>,
+/// а со сценарием настроения ещё :m<счётчики гнева по причинам> (- без настроения).
+fn describe(c: &WorldCreature, moody: bool) -> String {
     let job = if let Some(task) = c.research_work() {
         let mut job = format!("RESEARCH:{}", point(task.furniture_tile));
         if task.elapsed.is_some() || c.navigation().is_some() {
@@ -221,7 +230,15 @@ fn describe(c: &WorldCreature) -> String {
         || "-".into(),
         |pay| format!("{}/{}/{:.4}", pay.unpaid, pay.attempts, pay.next_attempt_time),
     );
-    format!("{}:{state}:{owed}:{job}:${}", tile_of(c.pose.position), c.gold)
+    let mut description = format!("{}:{state}:{owed}:{job}:${}", tile_of(c.pose.position), c.gold);
+    if moody {
+        let mood = c.mood().map_or_else(
+            || "-".into(),
+            |mood| mood.counters.map(|counter| counter.to_string()).join(","),
+        );
+        description += &format!(":m{mood}");
+    }
+    description
 }
 
 fn replay(fields: &[&str]) -> String {
@@ -270,7 +287,7 @@ fn replay(fields: &[&str]) -> String {
             previous = state;
         }
         for (i, (_, c)) in world.creatures().enumerate() {
-            let description = describe(c);
+            let description = describe(c, fields.len() > 9);
             if descriptions.get(i) != Some(&description) {
                 events.push(format!("{tick} @{i}={description}"));
                 if i < descriptions.len() {
@@ -310,4 +327,9 @@ fn keepers_pay_their_creatures_like_java() {
 #[test]
 fn creatures_collect_pay_from_the_treasury_like_java() {
     check("collect-");
+}
+
+#[test]
+fn unpaid_creatures_get_angry_like_java() {
+    check("anger-pay-");
 }

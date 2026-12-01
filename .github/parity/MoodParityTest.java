@@ -14,6 +14,7 @@ import java.util.Random;
 import org.junit.jupiter.api.Test;
 import toniarts.openkeeper.common.RoomInstance;
 import toniarts.openkeeper.game.component.CreatureComponent;
+import toniarts.openkeeper.game.component.CreatureMood;
 import toniarts.openkeeper.game.component.CreatureSleep;
 import toniarts.openkeeper.game.component.Health;
 import toniarts.openkeeper.game.component.Navigation;
@@ -35,6 +36,7 @@ import toniarts.openkeeper.game.controller.room.LairController;
 import toniarts.openkeeper.game.controller.room.LibraryController;
 import toniarts.openkeeper.game.controller.creature.CreatureState;
 import toniarts.openkeeper.game.event.GameEventService;
+import toniarts.openkeeper.game.logic.CreatureMoodSystem;
 import toniarts.openkeeper.game.logic.CreatureSleepSystem;
 import toniarts.openkeeper.game.logic.HealthSystem;
 import toniarts.openkeeper.game.logic.MovementSystem;
@@ -57,6 +59,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * Fields: name|seed|lair x,y,w,h|time awake,time sleep,lair object,initial health %,sleeps below health %|ticks|
  * starts x,y;... (n prefix: a neutral bystander)|expected|health in lair per second,cannot sleep health per second,
  * own land health increase,generates a dead body (0/1).
+ * Optional 9th field, the mood: anger no lair,anger no food,anger no work,unhappy threshold %,anger in lair per second,
+ * hatchery (- not in the level, k known but not available, h available),hunger fill,hunger rate[,horny]. With it
+ * CreatureMoodSystem ticks after CreatureSleepSystem and the creatures show their six anger counters.
  */
 class MoodParityTest {
     private static final short OWNER = 3;
@@ -85,6 +90,7 @@ class MoodParityTest {
         int ticks = Integer.parseInt(fields[4]);
         boolean research = false;
         String[] health = fields[7].split(",");
+        String[] mood = fields.length > 8 ? fields[8].split(",") : null;
 
         // The lair as in Rooms.kwd has no furniture, beds are made by the creatures
         var lair = new Room();
@@ -111,6 +117,24 @@ class MoodParityTest {
         var creature = definition(values);
         creature.getAttributes().setOwnLandHealthIncrease(Short.parseShort(health[2]));
         if (Integer.parseInt(health[3]) != 0) creature.getFlags().add(Creature.CreatureFlag.GENERATE_DEAD_BODY);
+        Room hatchery = null;
+        if (mood != null) {
+            var attr = creature.getAttributes();
+            attr.setAngerNoLair(Short.parseShort(mood[0]));
+            attr.setAngerNoFood(Short.parseShort(mood[1]));
+            attr.setAngerNoWork(Short.parseShort(mood[2]));
+            attr.setUnhappyThreshold(Short.parseShort(mood[3]));
+            attr.setHungerFill(Short.parseShort(mood[6]));
+            attr.setHungerRate(Float.parseFloat(mood[7]));
+            if (mood.length > 8 && mood[8].equals("horny")) creature.getFlags().add(Creature.CreatureFlag.IS_HORNY);
+            if (!mood[5].equals("-")) {
+                hatchery = new Room();
+                hatchery.setRoomId((short) 4);
+                hatchery.setFlags(EnumSet.of(Room.RoomFlag.PLACEABLE_ON_LAND, Room.RoomFlag.HAS_WALLS,
+                        Room.RoomFlag.BUILDABLE, Room.RoomFlag.SPECIAL_WALLS, Room.RoomFlag.HAS_FLAME));
+            }
+        }
+        Room hatcheryRoom = hatchery;
         var bystander = bystander();
         var placements = new ArrayList<Thing.KeeperCreature>();
         var neutrals = new ArrayList<Thing.NeutralCreature>();
@@ -156,9 +180,11 @@ class MoodParityTest {
             case "getKeeperSpellById" -> spell;
             case "getResearchOrder" -> List.of(step);
             case "getVariables" -> variables;
+            case "getRoomById" -> (int) a[0] == 2 ? lair : (int) a[0] == 4 ? hatcheryRoom : null;
             default -> throw new AssertionError(m.getName());
         });
         var player = LibraryResearchParityTest.keeper(OWNER, kwd, spell, research ? library : lair);
+        if (mood != null && mood[5].equals("h")) player.getRoomControl().setTypeAvailable(hatchery, true, true);
         var level = proxy(ILevelInfo.class, (p, m, a) -> switch (m.getName()) {
             case "getPlayer" -> (short) a[0] == OWNER ? player.getKeeper() : null;
             case "getLevelData" -> kwd;
@@ -180,6 +206,8 @@ class MoodParityTest {
                 Variable.MiscVariable.MiscType.PRISON_MODIFY_CREATURE_HEALTH_PER_SECOND, 0));
         settings.put(Variable.MiscVariable.MiscType.MODIFY_HEALTH_OF_CREATURE_IN_LAIR_PER_SECOND, misc(
                 Variable.MiscVariable.MiscType.MODIFY_HEALTH_OF_CREATURE_IN_LAIR_PER_SECOND, Integer.parseInt(health[0])));
+        settings.put(Variable.MiscVariable.MiscType.MODIFY_ANGER_OF_CREATURE_IN_LAIR_PER_SECOND, misc(
+                Variable.MiscVariable.MiscType.MODIFY_ANGER_OF_CREATURE_IN_LAIR_PER_SECOND, mood == null ? 0 : Integer.parseInt(mood[4])));
 
         IMapController[] mapRef = new IMapController[1];
         // HealthSystem.processUnconscious строит контроллер через CreaturesController.createController,
@@ -255,6 +283,7 @@ class MoodParityTest {
             case "emit" -> null;
             default -> throw new AssertionError(m.getName());
         });
+        var moodSystem = mood == null ? null : new CreatureMoodSystem(data, kwd, List.of(player), timer, settings);
         var healthSystem = new HealthSystem(data, lookup, settings, creatures, level, List.of(player), map, timer, events);
         var books = new PlayerSpellbookSystem(data, kwd, List.of(player));
         var movement = new MovementSystem(data, map);
@@ -267,6 +296,8 @@ class MoodParityTest {
             navigation.processTick(0);
             // GameLoopManager: CreatureSleepSystem, PlayerSpellbookSystem, then CreatureAiSystem
             sleep.processTick(1f / TICKS_PER_SEC);
+            // GameLoopManager: CreatureMoodSystem right after CreatureSleepSystem
+            if (moodSystem != null) moodSystem.processTick(1f / TICKS_PER_SEC);
             // GameLoopManager: HealthSystem after CreatureSleepSystem, before PlayerSpellbookSystem
             healthSystem.processTick(1f / TICKS_PER_SEC);
             books.processTick(0);
@@ -294,7 +325,7 @@ class MoodParityTest {
                 previous = state;
             }
             for (int i = 0; i < keepers.size(); i++) {
-                String description = keeper(data, keepers.get(i));
+                String description = keeper(data, keepers.get(i), mood != null);
                 if (!description.equals(descriptions.put(i, description))) {
                     trace.add(tick + " @" + i + "=" + description);
                 }
@@ -304,6 +335,7 @@ class MoodParityTest {
         }
         movement.stop();
         sleep.stop();
+        if (moodSystem != null) moodSystem.stop();
         healthSystem.stop();
         books.stop();
         lookup.stop();
@@ -321,8 +353,9 @@ class MoodParityTest {
     /**
      * Tile, AI state, sleep need, the task TYPE:<location>@<work position>:walk|work or ~<wander target>,
      * then L<lair tile> (x when the bed is gone), then hp<health>. A sleeper also shows its exact place and facing.
+     * With the mood: then the chickens still needed and m<general,food,lair,work,pay,other>.
      */
-    private static String keeper(DefaultEntityData data, CreatureController c) {
+    private static String keeper(DefaultEntityData data, CreatureController c, boolean moody) {
         var at = point(c.getCreatureCoordinates());
         var sleep = data.getComponent(c.getEntityId(), CreatureSleep.class);
         var nav = data.getComponent(c.getEntityId(), Navigation.class);
@@ -353,7 +386,14 @@ class MoodParityTest {
         }
         var health = data.getComponent(c.getEntityId(), Health.class);
         return at + ":" + aiState + exact + ":" + (sleep == null ? "-" : sleep.sleepNeed) + ":" + job + ":L" + lair
-                + ":hp" + (health == null ? "-" : health.health);
+                + ":hp" + (health == null ? "-" : health.health) + (moody ? mood(data, c) : "");
+    }
+
+    private static String mood(DefaultEntityData data, CreatureController c) {
+        var hunger = data.getComponent(c.getEntityId(), toniarts.openkeeper.game.component.CreatureHunger.class);
+        var mood = data.getComponent(c.getEntityId(), CreatureMood.class);
+        return ":f" + (hunger == null ? "-" : hunger.amountNeeded) + ":m" + (mood == null ? "-" : mood.general + ","
+                + mood.noFood + "," + mood.noLair + "," + mood.noWork + "," + mood.noPay + "," + mood.other);
     }
 
     private static String point(Point p) {

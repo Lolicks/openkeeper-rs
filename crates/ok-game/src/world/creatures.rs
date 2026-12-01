@@ -81,6 +81,8 @@ pub struct WorldCreature {
     pub(super) own_land_health_increase: i32,
     /// `CreatureComponent.diesInstantly`.
     pub(super) dies_instantly: bool,
+    /// `CreatureMood`: гнев по причинам; у трупа его нет.
+    pub(super) mood: Option<super::CreatureMood>,
 }
 
 impl WorldCreature {
@@ -338,6 +340,8 @@ impl World {
                 recuperating: None,
                 own_land_health_increase,
                 dies_instantly: dies_instantly || matches!(base.creature_id, 21 | 28 | 29),
+                // CreaturesController: настроение у каждого существа, гнева нет
+                mood: (condition != CreatureCondition::Dead).then(super::CreatureMood::default),
             });
         }
     }

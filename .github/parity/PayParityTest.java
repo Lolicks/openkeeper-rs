@@ -16,6 +16,7 @@ import java.util.Random;
 import org.junit.jupiter.api.Test;
 import toniarts.openkeeper.common.RoomInstance;
 import toniarts.openkeeper.game.component.CreatureComponent;
+import toniarts.openkeeper.game.component.CreatureMood;
 import toniarts.openkeeper.game.component.CreaturePay;
 import toniarts.openkeeper.game.component.Gold;
 import toniarts.openkeeper.game.component.Navigation;
@@ -61,7 +62,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * Tick the original pay day, CreaturePay and collecting the pay from a Treasury on a synthetic level.
  * Fields: name|seed|treasuries x,y,w,h;... or -|pay,max gold held,time before first pay day,pay day frequency,
  * delay before pay re-evaluation,max gold per treasury tile|ticks|starts x,y;...|expected|
- * optional: gold put in the treasuries at the start, sum[@x,y];...|optional: research points, adds a library at 1..3 x 1..3.
+ * optional: gold put in the treasuries at the start, sum[@x,y];...|optional: research points, adds a library at 1..3 x 1..3|
+ * optional: anger no pay[,anger no work], then the description ends with :m<the CreatureMood counters>.
  */
 class PayParityTest {
     private static final short OWNER = 3;
@@ -87,6 +89,7 @@ class PayParityTest {
         String[] values = fields[3].split(",");
         int ticks = Integer.parseInt(fields[4]);
         boolean research = fields.length > 8 && !fields[8].isEmpty();
+        boolean moody = fields.length > 9;
 
         var treasury = new Room();
         treasury.setRoomId((short) 1);
@@ -114,6 +117,11 @@ class PayParityTest {
         pile.setAdditionalResources(List.of());
 
         var creature = definition(values);
+        if (moody) {
+            String[] anger = fields[9].split(",");
+            creature.getAttributes().setAngerNoPay(Short.parseShort(anger[0]));
+            if (anger.length > 1) creature.getAttributes().setAngerNoWork(Short.parseShort(anger[1]));
+        }
         var placements = new ArrayList<Thing.KeeperCreature>();
         for (String start : fields[5].split(";")) {
             String[] pos = start.split(",");
@@ -322,7 +330,7 @@ class PayParityTest {
                 previous = state;
             }
             for (int i = 0; i < keepers.size(); i++) {
-                String description = keeper(data, keepers.get(i));
+                String description = keeper(data, keepers.get(i), moody);
                 if (!description.equals(descriptions.put(i, description))) {
                     events.add(tick + " @" + i + "=" + description);
                 }
@@ -340,9 +348,10 @@ class PayParityTest {
 
     /**
      * Tile, AI state, CreaturePay unpaid/attempts/next attempt time (- without one), the task
-     * TYPE:<location>@<work position>:walk|work or ~<wander target>, then $<gold carried>.
+     * TYPE:<location>@<work position>:walk|work or ~<wander target>, then $<gold carried>, and with moody
+     * :m<general,no food,no lair,no work,no pay,other> of CreatureMood (- without one).
      */
-    private static String keeper(DefaultEntityData data, CreatureController c) {
+    private static String keeper(DefaultEntityData data, CreatureController c, boolean moody) {
         var at = point(c.getCreatureCoordinates());
         var pay = data.getComponent(c.getEntityId(), CreaturePay.class);
         var nav = data.getComponent(c.getEntityId(), Navigation.class);
@@ -362,8 +371,10 @@ class PayParityTest {
         }
         String owed = pay == null ? "-" : pay.unpaid + "/" + pay.attempts + "/"
                 + String.format(Locale.ROOT, "%.4f", pay.nextAttemptTime) + (pay.skipNextPayDay ? "/skip" : "");
+        var mood = data.getComponent(c.getEntityId(), CreatureMood.class);
         return at + ":" + c.getStateMachine().getCurrentState() + ":" + owed + ":" + job + ":$"
-                + data.getComponent(c.getEntityId(), Gold.class).gold;
+                + data.getComponent(c.getEntityId(), Gold.class).gold + (!moody ? "" : ":m" + (mood == null ? "-"
+                : mood.general + "," + mood.noFood + "," + mood.noLair + "," + mood.noWork + "," + mood.noPay + "," + mood.other));
     }
 
     private static String point(Point p) {
