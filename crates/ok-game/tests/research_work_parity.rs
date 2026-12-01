@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use ok_assets::kwd::art::{ArtResource, ArtResourceData, ArtResourceType};
 use ok_assets::kwd::catalog::{object_flag, room_flag, GameObject, Room, TileConstruction};
 use ok_assets::kwd::catalog2::KeeperSpell;
@@ -8,6 +10,7 @@ use ok_assets::kwd::terrain::{terrain_flag, Terrain};
 use ok_assets::kwd::things::{CreatureThing, KeeperCreature, Thing};
 use ok_assets::kwd::variables::{ResearchOrder, ResearchOrderType};
 use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+use ok_game::level_simulation::LevelSimulation;
 use ok_game::navigation::{JavaRandom, Point};
 use ok_game::researchable::ResearchableType;
 use ok_game::World;
@@ -182,15 +185,14 @@ fn replay(fields: &[&str]) -> String {
         fields[5],
     );
     let mut world = World::new(&kwd, &PLAYERS).unwrap();
-    let mut rng = JavaRandom::new(fields[1].parse().unwrap());
+    let mut simulation = LevelSimulation::new(&world, fields[1].parse().unwrap());
     let mut events = vec![format!(
         "rate={}",
         world.creatures().next().unwrap().1.research_per_tick
     )];
     let room = world.tile(2, 2).unwrap().room_id.unwrap();
     let mut previous = String::new();
-    for tick in 1..=330 {
-        world.tick_research_logic(&kwd, f64::from(tick) / 30.0, TICK, &mut rng);
+    simulation.advance_to(&mut world, &kwd, Duration::from_secs(11), |tick, world| {
         let jobs = world
             .creatures()
             .map(|(_, c)| {
@@ -233,10 +235,7 @@ fn replay(fields: &[&str]) -> String {
             events.push(format!("{tick} {state} points={points}"));
             previous = state;
         }
-        for _ in 0..2 {
-            world.tick_creature_steering(&kwd, 1.0 / 60.0);
-        }
-    }
+    });
     events.join(";")
 }
 

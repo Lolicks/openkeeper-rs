@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import toniarts.openkeeper.common.RoomInstance;
 import toniarts.openkeeper.game.component.CreatureComponent;
@@ -145,7 +146,8 @@ class ResearchWorkParityTest {
 
         var map = mapRef[0] = map(room, wall);
         var lookup = proxy(IEntityPositionLookup.class, (p, m, a) -> switch (m.getName()) {
-            case "getSensedEntities", "getEntitiesInLocation" -> List.of();
+            case "getSensedEntities" -> Set.of();
+            case "getEntitiesInLocation", "getEntityTypesInLocation" -> List.of();
             case "getBlockingDoor" -> null;
             default -> throw new AssertionError(m.getName());
         });
