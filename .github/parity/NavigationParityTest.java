@@ -78,6 +78,7 @@ class NavigationParityTest {
         positions = new PositionSystem(map, entities, null, doors, null);
         var service = new NavigationService(map, positions);
         var rng = (Random) Utils.getRandom();
+        var mismatches = new ArrayList<String>();
         for (String line : lines.subList(split + 1, lines.size())) {
             String[] input = line.split(" ");
             var mover = new Mover(input[1], positions);
@@ -131,8 +132,9 @@ class NavigationParityTest {
                 case "sell" -> Boolean.toString(doors.sellDoor(positions.getEntitiesInLocation(start), mover.getOwnerId()).isPresent());
                 default -> throw new IllegalArgumentException(line);
             };
-            assertEquals(input[6], actual, line);
+            if (!input[6].equals(actual)) mismatches.add(line + " (Java: " + actual + ")");
         }
+        assertEquals(List.of(), mismatches, "Navigation trace mismatches");
     }
 
     private DoorsController setupDoors(IMapController map) {

@@ -39,3 +39,18 @@ $dk2 = 'C:\Program Files (x86)\Dungeon Keeper 2'
 - При заполнении `2/2` цель осталась `SPELL:1`: следующие такты накопили `1000`, затем `1025` очков. Третья книга не появилась и заклинание не открылось.
 
 Это локальный прогон Rust с ручной подачей очков, не сравнение с Java на этой же карте. Ассеты DK2 оставались на локальной машине.
+
+### Сверка маршрутов
+
+Из одного запуска CI на ветке `ci/*` загрузите `openkeeper-rs-windows-x64` и `openkeeper-java-navigation-probe`. Распакуйте их рядом. Для второй команды нужен Java 25 (`java.exe` из переносимого JRE тоже подходит). В CI нет файлов DK2: они читаются только при запуске команд на машине с установленной игрой.
+
+```powershell
+$dk2 = 'C:\Program Files (x86)\Dungeon Keeper 2'
+$level = Join-Path $dk2 'Data\editor\maps\The Deep End.kwd'
+$pairs = @(14,34,18,34, 14,34,23,37, 23,37,23,35, 22,4,23,4, 22,4,24,4)
+$rust = .\openkeeper-rs-windows-x64\openkeeper-rs.exe --dk2 $dk2 navigation $level 3 @pairs | Where-Object { $_ -like 'nav *' }
+$java = java -cp 'openkeeper-java-navigation-probe\classes;openkeeper-java-navigation-probe\lib\*' toniarts.openkeeper.tools.convert.map.InstalledNavigationProbe $dk2 $level 3 @pairs | Where-Object { $_ -like 'nav *' }
+Compare-Object $rust $java -SyncWindow 0
+```
+
+Сравниваются достижимость и полный путь обычного ходока, а не движение, бой или ИИ. Случайный выбор по seed тестируется отдельно на синтетических картах.

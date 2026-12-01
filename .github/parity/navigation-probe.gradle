@@ -1,5 +1,8 @@
 gradle.projectsEvaluated {
     def root = gradle.rootProject
+    root.tasks.withType(Test).configureEach {
+        testLogging { exceptionFormat = 'full' }
+    }
     root.tasks.register('stageNavigationProbe', Copy) {
         dependsOn root.tasks.named('testClasses')
         into root.layout.buildDirectory.dir('navigation-probe')

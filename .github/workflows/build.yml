@@ -56,7 +56,12 @@ jobs:
           cp .github/parity/*ParityTest.java "$test_dir/"
           cp .github/parity/InstalledNavigationProbe.java "$test_dir/"
           cd java-reference
-          ./gradlew --no-daemon test --tests 'toniarts.openkeeper.tools.convert.map.*ParityTest'
+          ./gradlew --no-daemon -I ../.github/parity/navigation-probe.gradle test --tests 'toniarts.openkeeper.tools.convert.map.*ParityTest'
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: java-parity-test-results
+          path: java-reference/build/test-results/test/*.xml
       - name: Package installed-map navigation probe
         if: startsWith(github.ref, 'refs/heads/ci/')
         working-directory: java-reference
