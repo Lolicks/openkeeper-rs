@@ -176,18 +176,34 @@ class HatcheryParityTest {
         var spawn = new ChickenSpawnSystem(data, objects, List.of(player), settings, map);
         var chickens = ai ? new ChickenAiSystem(data, objects) : null;
         var movement = new MovementSystem(data, map);
+        // Changes only: the hatchery, then each bird by the order it was first seen
         String previous = "";
+        var ordinals = new HashMap<com.simsilica.es.EntityId, Integer>();
+        var descriptions = new HashMap<com.simsilica.es.EntityId, String>();
         for (int tick = 1; tick <= ticks; tick++) {
             time[0] = (double) tick / TICKS_PER_SEC;
             lookup.processTick(1f / TICKS_PER_SEC);
             navigation.processTick(0);
             spawn.processTick(1f / TICKS_PER_SEC);
             if (chickens != null) chickens.processTick(1f / TICKS_PER_SEC);
-            String state = "cap=" + room.getUsedCapacity() + " last=" + String.format(Locale.ROOT, "%.8f", room.getLastSpawnTime())
-                    + " chickens=" + String.join("/", birds(data).stream().map(id -> bird(data, id)).toList());
+            String state = "cap=" + room.getUsedCapacity() + " last=" + String.format(Locale.ROOT, "%.8f", room.getLastSpawnTime());
             if (!state.equals(previous)) {
                 events.add(tick + " " + state);
                 previous = state;
+            }
+            var alive = birds(data);
+            for (var id : alive) {
+                ordinals.computeIfAbsent(id, key -> ordinals.size());
+                String description = bird(data, id);
+                if (!description.equals(descriptions.put(id, description))) {
+                    events.add(tick + " #" + ordinals.get(id) + "=" + description);
+                }
+            }
+            for (var id : List.copyOf(descriptions.keySet())) {
+                if (!alive.contains(id)) {
+                    descriptions.remove(id);
+                    events.add(tick + " #" + ordinals.get(id) + "=-");
+                }
             }
             movement.processTick(1f / 60);
             movement.processTick(1f / 60);
@@ -223,7 +239,11 @@ class HatcheryParityTest {
             case PECKING -> "P";
         };
         var nav = data.getComponent(id, Navigation.class);
-        return kind + point(at) + flags + ":" + state + (nav == null ? "" : ">" + point(nav.target));
+        // The exact place where a chicken stopped to peck checks the steering
+        var exact = state.equals("P")
+                ? String.format(Locale.ROOT, "@%.4f,%.4f", data.getComponent(id, Position.class).position.x,
+                        data.getComponent(id, Position.class).position.z) : "";
+        return kind + point(at) + flags + ":" + state + exact + (nav == null ? "" : ">" + point(nav.target));
     }
 
     private static Variable.MiscVariable misc(Variable.MiscVariable.MiscType type, int value) {

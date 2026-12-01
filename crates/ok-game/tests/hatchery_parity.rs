@@ -7,8 +7,11 @@ use ok_assets::kwd::variables::{MiscType, MiscVariable};
 use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
 use ok_game::movement::position_tile;
 use ok_game::navigation::{JavaRandom, Point};
-use ok_game::world::ChickenState;
+use ok_game::level_simulation::LevelSimulation;
+use ok_game::world::{Chicken, ChickenState, WorldObjectId};
 use ok_game::World;
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 const PLAYERS: [u8; 4] = [1, 2, 3, 4];
 const WIDTH: u16 = 9;
@@ -124,52 +127,88 @@ fn tile(position: [f32; 3]) -> Point {
     position_tile([position[0], position[2]]).unwrap()
 }
 
-fn birds(world: &World) -> String {
-    world
-        .chickens()
-        .map(|(id, chicken)| {
-            let object = world.object(id).unwrap();
-            let kind = if object.object_id == OBJECT_EGG_ID { "e" } else { "c" };
-            let flags = format!(
-                "{}{}",
-                if chicken.stored_in.is_some() { "s" } else { "" },
-                if chicken.decay_start.is_some() { "d" } else { "" }
-            );
-            let state = match chicken.state {
-                ChickenState::HatchingStart => "HS",
-                ChickenState::HatchingEnd => "HE",
-                ChickenState::Wandering => "W",
-                ChickenState::Pecking => "P",
-            };
-            format!("{kind}{}{flags}:{state}", point(tile(object.position)))
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+/// Описание птицы как в Java: вид, тайл, `Stored`/`Decay`, состояние,
+/// точное место клевания и цель `Navigation`.
+fn bird(world: &World, id: WorldObjectId, chicken: &Chicken) -> String {
+    let object = world.object(id).unwrap();
+    let kind = if object.object_id == OBJECT_EGG_ID { "e" } else { "c" };
+    let flags = format!(
+        "{}{}",
+        if chicken.stored_in.is_some() { "s" } else { "" },
+        if chicken.decay_start.is_some() { "d" } else { "" }
+    );
+    let state = match chicken.state {
+        ChickenState::HatchingStart => "HS",
+        ChickenState::HatchingEnd => "HE",
+        ChickenState::Wandering => "W",
+        ChickenState::Pecking => "P",
+    };
+    let exact = if chicken.state == ChickenState::Pecking {
+        format!("@{:.4},{:.4}", object.position[0], object.position[2])
+    } else {
+        String::new()
+    };
+    let target = chicken.navigation.as_ref().map_or(String::new(), |route| format!(">{}", point(route.target)));
+    format!("{kind}{}{flags}:{state}{exact}{target}", point(tile(object.position)))
+}
+
+/// Запись изменений после такта логики: инкубатор, затем каждая птица по
+/// порядку первого появления (`-` — птицы больше нет).
+#[derive(Default)]
+struct Recorder {
+    events: Vec<String>,
+    previous: String,
+    ordinals: HashMap<WorldObjectId, usize>,
+    descriptions: BTreeMap<WorldObjectId, String>,
+}
+
+impl Recorder {
+    fn record(&mut self, tick: u64, world: &World, room: u32) {
+        let hatchery = world.hatchery(room).unwrap();
+        let state = format!("cap={} last={:.8}", hatchery.used_capacity, hatchery.last_spawn_time);
+        if state != self.previous {
+            self.events.push(format!("{tick} {state}"));
+            self.previous = state;
+        }
+        let mut alive = Vec::new();
+        for (id, chicken) in world.chickens() {
+            alive.push(id);
+            let next = self.ordinals.len();
+            let ordinal = *self.ordinals.entry(id).or_insert(next);
+            let description = bird(world, id, chicken);
+            if self.descriptions.insert(id, description.clone()).as_ref() != Some(&description) {
+                self.events.push(format!("{tick} #{ordinal}={description}"));
+            }
+        }
+        let gone: Vec<_> = self.descriptions.keys().copied().filter(|id| !alive.contains(id)).collect();
+        for id in gone {
+            self.descriptions.remove(&id);
+            self.events.push(format!("{tick} #{}=-", self.ordinals[&id]));
+        }
+    }
 }
 
 fn replay(fields: &[&str]) -> String {
     let kwd = fixture(fields[2], fields[3]);
-    let ticks: u32 = fields[4].parse().unwrap();
+    let ticks: u64 = fields[4].parse().unwrap();
+    let seed: i64 = fields[1].parse().unwrap();
     let mut world = World::new(&kwd, &PLAYERS).unwrap();
     let start: Vec<u16> = fields[2].split(',').take(2).map(|v| v.parse().unwrap()).collect();
     let room = world.tile(start[0], start[1]).unwrap().room_id.unwrap();
     let hatchery = world.hatchery(room).unwrap();
     let coops: Vec<_> = hatchery.coops.iter().map(|&id| point(tile(world.object(id).unwrap().position))).collect();
-    let mut events = vec![format!("coops={} max={}", coops.join("/"), world.rooms[room as usize].coordinates.len())];
-    let mut rng = JavaRandom::new(fields[1].parse().unwrap());
-    let mut previous = String::new();
-    for tick in 1..=ticks {
-        world.tick_chicken_spawn(&kwd, f64::from(tick) / 30.0, 1.0 / 30.0, &mut rng);
-        let hatchery = world.hatchery(room).unwrap();
-        let state = format!(
-            "cap={} last={:.8} chickens={}",
-            hatchery.used_capacity,
-            hatchery.last_spawn_time,
-            birds(&world)
-        );
-        if state != previous {
-            events.push(format!("{tick} {state}"));
-            previous = state;
+    let mut recorder = Recorder::default();
+    recorder.events.push(format!("coops={} max={}", coops.join("/"), world.rooms[room as usize].coordinates.len()));
+    if fields[5].contains("ai") {
+        // Весь такт уровня: логика 30 Гц, затем два шага руления по 1/60 с
+        let mut simulation = LevelSimulation::new(&world, seed);
+        let elapsed = Duration::from_nanos(ticks * 1_000_000_000 / 30);
+        simulation.advance_to(&mut world, &kwd, elapsed, |tick, world| recorder.record(tick, world, room));
+    } else {
+        let mut rng = JavaRandom::new(seed);
+        for tick in 1..=ticks {
+            world.tick_chicken_spawn(&kwd, tick as f64 / 30.0, 1.0 / 30.0, &mut rng);
+            recorder.record(tick, &world, room);
         }
     }
     let end: Vec<_> = world
@@ -179,8 +218,8 @@ fn replay(fields: &[&str]) -> String {
             format!("{:.4},{:.4}", position[0], position[2])
         })
         .collect();
-    events.push(format!("end={}", end.join("/")));
-    events.join(";")
+    recorder.events.push(format!("end={}", end.join("/")));
+    recorder.events.join(";")
 }
 
 #[test]

@@ -17,19 +17,36 @@
 //! владельцу и номеру комнаты, курятники — в порядке создания. Это совпадает
 //! с Java, пока номера сущностей курятников меньше ёмкости `HashSet` (16).
 //! Гибель вольных кур (`DecaySystem`/`HealthSystem`) не перенесена.
+//!
+//! ИИ кур — `ChickenAiSystem`, `ChickenController` и `ChickenState`: яйцо
+//! вылупляется за время анимаций `Egg-Hatch_Start` и `Egg-Hatch_End`, при выходе
+//! из `HATCHING_END` становится курицей (`transformToChicken`: та же сущность,
+//! объект 9), затем курица бродит до случайного тайла в радиусе 3 (в комнате,
+//! если она в инвентаре инкубатора) и клюёт два круга анимации `Chicken-Eat`.
+//! Руление — общий `MovementSystem` (`Steering`), как у существ.
+//! Состояние вида (`ObjectViewState.animState`) не переносится: на логику
+//! оно не влияет.
 
 use std::collections::BTreeMap;
 
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
+use ok_assets::kwd::art::{ArtResource, ArtResourceData};
+use ok_assets::kwd::terrain::terrain_flag;
+
 use super::{World, WorldObject, WorldObjectId};
-use crate::navigation::JavaRandom;
+use crate::movement::{max_speed, position_tile, Ground, Pose, Route, Steering};
+use crate::navigation::{JavaRandom, Navigable, PathFinder};
 
 /// room id Инкубатора (`HatcheryController`).
 pub const HATCHERY_ROOM_ID: u8 = 4;
 /// `ObjectsController.OBJECT_EGG_ID`.
 pub const OBJECT_EGG_ID: u8 = 47;
+/// `ObjectsController.OBJECT_CHICKEN_ID`.
+pub const OBJECT_CHICKEN_ID: u8 = 9;
+/// Радиус `ChickenController.navigateToRandomPoint`.
+const WANDER_RADIUS: u16 = 3;
 /// `ChickenSpawnSystem.SMALL_TILE_VALUES`.
 const SMALL_TILE_VALUES: [i32; 3] = [15, 13, 12];
 
@@ -55,8 +72,9 @@ pub enum ChickenState {
     Pecking,
 }
 
-/// Компоненты яйца/курицы: `ChickenAi`, `Stored`, `Decay`.
-#[derive(Debug, Clone)]
+/// Компоненты яйца/курицы: `ChickenAi`, `Stored`, `Decay`, `Navigation`
+/// и состояние `ChickenController`/`MovementSystem`.
+#[derive(Debug)]
 pub struct Chicken {
     /// `ChickenAi.chickenState`.
     pub state: ChickenState,
@@ -66,6 +84,11 @@ pub struct Chicken {
     pub stored_in: Option<u32>,
     /// `Decay.startTime` вольной курицы.
     pub decay_start: Option<f64>,
+    /// Компонент `Navigation`.
+    pub navigation: Option<Route>,
+    /// `stateMachine.getCurrentState() != null`: контроллер уже вошёл в состояние.
+    started: bool,
+    steering: Option<Steering>,
 }
 
 /// `ChickenSpawnSystem.getCooldownByHatcherySize`.
@@ -190,9 +213,168 @@ impl World {
         });
         self.chickens.insert(
             id,
-            Chicken { state: ChickenState::HatchingStart, state_start: game_time, stored_in: None, decay_start: None },
+            Chicken {
+                state: ChickenState::HatchingStart,
+                state_start: game_time,
+                stored_in: None,
+                decay_start: None,
+                navigation: None,
+                started: false,
+                steering: None,
+            },
         );
         id
+    }
+}
+
+/// `ChickenController.getAnimationTime`: кадры / частота одного круга.
+fn animation_time(resource: Option<&ArtResource>) -> f64 {
+    match resource.map(|resource| &resource.data) {
+        Some(ArtResourceData::AnimatingMesh { frames, fps, .. }) => f64::from(*frames) / f64::from(*fps),
+        _ => 0.0,
+    }
+}
+
+impl World {
+    /// `ChickenAiSystem.processTick`: контроллеры по возрастанию номера сущности,
+    /// включая яйца, созданные в этом такте.
+    pub(super) fn tick_chicken_ai(&mut self, kwd: &KwdFile, time: f64, rng: &mut JavaRandom) {
+        let ids: Vec<WorldObjectId> = self.chickens.keys().copied().collect();
+        for id in ids {
+            self.tick_chicken(kwd, id, time, rng);
+        }
+    }
+
+    /// `ChickenController.processTick`: `initState`, `stateMachine.update` и
+    /// запись `ChickenAi` с временем входа, если состояние сменилось.
+    fn tick_chicken(&mut self, kwd: &KwdFile, id: WorldObjectId, time: f64, rng: &mut JavaRandom) {
+        let Some(chicken) = self.chickens.get_mut(&id) else { return };
+        let recorded = chicken.state;
+        if !chicken.started {
+            chicken.started = true;
+            self.enter_chicken_state(kwd, id, recorded, rng);
+        }
+        let chicken = &self.chickens[&id];
+        let next = match chicken.state {
+            ChickenState::HatchingStart if self.chicken_state_time_exceeded(kwd, chicken, time) => {
+                Some(ChickenState::HatchingEnd)
+            }
+            ChickenState::HatchingEnd if self.chicken_state_time_exceeded(kwd, chicken, time) => {
+                Some(ChickenState::Wandering)
+            }
+            ChickenState::Wandering if chicken.navigation.is_none() => Some(ChickenState::Pecking),
+            ChickenState::Pecking if self.chicken_state_time_exceeded(kwd, chicken, time) => {
+                Some(ChickenState::Wandering)
+            }
+            _ => None,
+        };
+        if let Some(next) = next {
+            // DefaultStateMachine.changeState: exit старого, enter нового
+            if recorded == ChickenState::HatchingEnd {
+                self.grow_into_chicken(kwd, id);
+            }
+            let chicken = self.chickens.get_mut(&id).expect("курица");
+            chicken.state = next;
+            chicken.state_start = time;
+            self.enter_chicken_state(kwd, id, next, rng);
+        }
+    }
+
+    fn enter_chicken_state(&mut self, kwd: &KwdFile, id: WorldObjectId, state: ChickenState, rng: &mut JavaRandom) {
+        if state == ChickenState::Wandering {
+            self.navigate_chicken_to_random_point(kwd, id, rng);
+        }
+    }
+
+    /// `ChickenController.isStateTimeExceeded`: клевание длится два круга.
+    fn chicken_state_time_exceeded(&self, kwd: &KwdFile, chicken: &Chicken, time: f64) -> bool {
+        let objects = kwd.objects.as_ref();
+        let egg = objects.and_then(|objects| objects.get(&OBJECT_EGG_ID));
+        let hen = objects.and_then(|objects| objects.get(&OBJECT_CHICKEN_ID));
+        let spent = time - chicken.state_start;
+        match chicken.state {
+            ChickenState::HatchingStart => spent >= animation_time(egg.and_then(|egg| egg.mesh_resource.as_ref())),
+            ChickenState::HatchingEnd => spent >= animation_time(egg.and_then(|egg| egg.additional_resources.first())),
+            ChickenState::Pecking => {
+                spent >= animation_time(hen.and_then(|hen| hen.additional_resources.first())) * 2.0
+            }
+            ChickenState::Wandering => false,
+        }
+    }
+
+    /// `ObjectsController.transformToChicken`: `loadObject` на той же сущности
+    /// с объектом 9, тем же владельцем, позицией и поворотом. `Stored` и
+    /// `Decay` остаются.
+    fn grow_into_chicken(&mut self, _kwd: &KwdFile, id: WorldObjectId) {
+        if let Some(object) = self.objects.get_mut(id.0).and_then(Option::as_mut) {
+            object.object_id = OBJECT_CHICKEN_ID;
+            object.additional_mesh = None;
+        }
+    }
+
+    /// `ChickenController.navigateToRandomPoint` и `createNavigation`.
+    /// Пути нет — Java только пишет предупреждение.
+    fn navigate_chicken_to_random_point(&mut self, kwd: &KwdFile, id: WorldObjectId, rng: &mut JavaRandom) {
+        let Some(object) = self.object(id) else { return };
+        // Position, Mobile и Owner есть у яйца и у курицы
+        let Some(start) = position_tile([object.position[0], object.position[2]]) else { return };
+        let agent = Navigable { owner_id: object.owner_id, can_move_diagonally: true, ..Navigable::default() };
+        let finder = PathFinder::new(self, kwd, agent);
+        let destination = if self.chickens[&id].stored_in.is_some() {
+            finder.find_random_tile_in_room(start, WANDER_RADIUS, rng)
+        } else {
+            finder.find_random_accessible_tile(start, WANDER_RADIUS, rng)
+        };
+        let Some(destination) = destination else { return };
+        let Some(path) = finder.find_path(start, destination) else { return };
+        let route = Route {
+            target: destination,
+            face: None,
+            waypoints: path.points.iter().map(|&(x, y)| [f32::from(x), f32::from(y)]).collect(),
+        };
+        self.chickens.get_mut(&id).expect("курица").navigation = Some(route);
+    }
+
+    /// `MovementSystem` для кур: то же руление, что у существ, без замедления
+    /// по здоровью (у кур нет `CreatureComponent`).
+    pub fn tick_chicken_steering(&mut self, kwd: &KwdFile, tpf: f32) {
+        for (&id, chicken) in &mut self.chickens {
+            let Some(route) = chicken.navigation.as_ref() else {
+                chicken.steering = None;
+                continue;
+            };
+            let Some(object) = self.objects.get_mut(id.0).and_then(Option::as_mut) else { continue };
+            let base_speed = kwd
+                .objects
+                .as_ref()
+                .and_then(|objects| objects.get(&object.object_id))
+                .map_or(0.0, |def| def.speed);
+            if chicken.steering.as_ref().is_none_or(|s| s.target() != route.target) {
+                chicken.steering = Steering::new(route, base_speed);
+            }
+            let mut pose = Pose { position: [object.position[0], object.position[2]], rotation: object.rotation };
+            let ground = position_tile(pose.position)
+                .filter(|&(x, z)| x < self.width && z < self.height)
+                .and_then(|(x, z)| self.tiles.get(usize::from(z) * usize::from(self.width) + usize::from(x)))
+                .map_or(Ground::Land, |tile| {
+                    if Self::has_flag(kwd, tile.terrain_id, terrain_flag::WATER) {
+                        Ground::Water
+                    } else if Self::has_flag(kwd, tile.terrain_id, terrain_flag::LAVA) {
+                        Ground::Lava
+                    } else {
+                        Ground::Land
+                    }
+                });
+            let speed = max_speed(base_speed, None, false, false, ground);
+            let moving = chicken.steering.as_mut().is_some_and(|s| s.step(&mut pose, speed, tpf));
+            object.position[0] = pose.position[0];
+            object.position[2] = pose.position[1];
+            object.rotation = pose.rotation;
+            if !moving {
+                chicken.navigation = None;
+                chicken.steering = None;
+            }
+        }
     }
 }
 

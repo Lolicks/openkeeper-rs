@@ -99,7 +99,10 @@ impl LevelSimulation {
                     world.tick_level_logic(kwd, time, tpf, &mut self.room_rng);
                 }
             }
-            LevelPhase::Steering => world.tick_creature_steering(kwd, 1.0 / f32::from(STEERING_HZ)),
+            LevelPhase::Steering => {
+                world.tick_creature_steering(kwd, 1.0 / f32::from(STEERING_HZ));
+                world.tick_chicken_steering(kwd, 1.0 / f32::from(STEERING_HZ));
+            }
         }
         phase
     }

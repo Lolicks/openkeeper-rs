@@ -72,6 +72,8 @@ impl World {
                 self.tick_researcher(kwd, id, time, tpf, rng);
             }
         }
+        // GameLoopManager: ChickenAiSystem после CreatureAiSystem, до TaskManager
+        self.tick_chicken_ai(kwd, time, rng);
         self.assign_diggers(kwd, unemployed, time, rng);
     }
 

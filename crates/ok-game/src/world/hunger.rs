@@ -4,7 +4,8 @@
 //!
 //! Еда — объекты с флагом `OBJECT_TYPE_FOOD` (компонент `Food`), например
 //! курицы, расставленные уровнем. Яйца несёт Инкубатор (`hatchery.rs`), но
-//! яйцо не еда; вылупление и ИИ кур (`ChickenController`) пока не перенесены.
+//! яйцо не еда; вылупившиеся куры бродят (`hatchery.rs`), но поход к
+//! движущейся курице с Java ещё не сверен.
 
 use ok_assets::kwd::art::ArtResourceData;
 use ok_assets::kwd::catalog::object_flag;
