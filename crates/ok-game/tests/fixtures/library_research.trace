@@ -1,0 +1,25 @@
+library 3 2,2 3,2 0/4 workers=4
+start SPELL:8:0:false:false SPELL:8:0:false:false owned=true,false
+loose 2:(2.0000,2.0000,2.0000)
+left 3:(2.0000,2.1875,2.0000) 1/4 workers=4
+right 3:(3.0000,2.1875,2.0000) 2/4 workers=4
+preferred 3:(2.1665,2.1875,2.1665) 3:(1.8335,2.1875,1.8335) 3/4 workers=4
+progress SPELL:8:1:false:false
+first 3:(3.1665,2.1875,2.1665) 3:(2.8335,2.1875,1.8335) next=SPELL:8:0:false:false 4/4 workers=4
+discover SPELL:8:0:true:false
+wait SPELL:8:3:true:false 4/4 workers=4
+retry SPELL:8:5:true:false 4/4 workers=4
+released 3:(1.8335,1.0000,1.8335) 3:(2.1665,2.1875,2.1665) 3/4 workers=4
+second 3:(1.8335,2.1875,1.8335) SPELL:8:0:true:false next=- 4/4 workers=4
+upgrade SPELL:8:0:true:true
+capture 4:(2.8335,2.1875,1.8335) 4:(2.1665,2.1875,2.1665) 3:(1.8335,1.0000,1.8335) owned=false,true
+before-transfer SPELL:8:0:true:true SPELL:8:0:false:false
+transfer SPELL:8:0:false:false SPELL:8:0:true:true next=SPELL:8:0:true:true
+shelf-removed 4:(2.8335,1.0000,1.8335) 4:(3.1665,1.0000,2.1665) SPELL:8:0:true:true 2/2 workers=3
+downgrade SPELL:8:0:true:false
+book-released 4:(1.8335,1.0000,1.8335) 4:(2.1665,2.1875,2.1665) 1/2 workers=3
+forget SPELL:8:0:false:false
+editor-book 4:(1.8335,2.1875,1.8335) 2/2 workers=3
+transient SPELL:8:0:false:false 1/2 workers=3
+editor-discover SPELL:8:0:true:false
+no-shelves SPELL:8:0:false:false 0/0 workers=2

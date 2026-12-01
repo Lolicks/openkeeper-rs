@@ -692,7 +692,7 @@ fn build_scene(
     let mut missing_object_models: HashSet<String> = HashSet::new();
     if let Some(meshes) = meshes.as_deref_mut() {
         if let Some(objects) = &kwd.objects {
-            for object in &world.objects {
+            for (_, object) in world.objects() {
                 // Порт `DungeonHeartConstruction`: плаг убирается через 6 с,
                 // шаги и арки скрыты до конца строительства (11 с).
                 if !heart_construction.object_visible(object.object_id) {

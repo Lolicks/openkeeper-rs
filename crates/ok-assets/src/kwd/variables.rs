@@ -44,6 +44,50 @@ pub struct Availability {
     pub value: i32,
 }
 
+/// Порт `Variable.Availability.AvailabilityType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum AvailabilityType {
+    Room = 1,
+    Creature = 2,
+    Trap = 3,
+    Door = 4,
+    Spell = 5,
+}
+
+/// Порт `Variable.Availability.AvailabilityValue`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum AvailabilityValue {
+    Unavailable = 1,
+    Researchable = 2,
+    Available = 3,
+    UnavailableRoom = 4,
+}
+
+impl Availability {
+    pub fn availability_type(&self) -> Option<AvailabilityType> {
+        match self.r#type {
+            1 => Some(AvailabilityType::Room),
+            2 => Some(AvailabilityType::Creature),
+            3 => Some(AvailabilityType::Trap),
+            4 => Some(AvailabilityType::Door),
+            5 => Some(AvailabilityType::Spell),
+            _ => None,
+        }
+    }
+
+    pub fn availability_value(&self) -> Option<AvailabilityValue> {
+        match self.value {
+            1 => Some(AvailabilityValue::Unavailable),
+            2 => Some(AvailabilityValue::Researchable),
+            3 => Some(AvailabilityValue::Available),
+            4 => Some(AvailabilityValue::UnavailableRoom),
+            _ => None,
+        }
+    }
+}
+
 /// Порт `Variable.ResearchOrder.ResearchOrderType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]

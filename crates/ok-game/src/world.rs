@@ -7,12 +7,21 @@
 //!
 //! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use ok_assets::kwd::catalog::{room_flag, Room, TileConstruction};
+use ok_assets::kwd::catalog::{object_flag, room_flag, Room, TileConstruction};
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::{BridgeTerrainType, KwdFile};
+
+use crate::researchable::ResearchableType;
+
+pub mod library;
+mod research;
+
+use library::{LibraryItem, LibraryStorage, LIBRARY_ROOM_ID};
+pub use research::ResearchTick;
+use research::WorldResearch;
 
 /// Порт `Player.NEUTRAL_PLAYER_ID`.
 pub const NEUTRAL_PLAYER_ID: u8 = 2;
@@ -154,7 +163,11 @@ pub struct RoomInstance {
     pub wall_sections: Vec<WallSection>,
 }
 
-/// Порт `Position` + `ObjectComponent`: объект карты для рендера.
+/// Стабильная ссылка на объект внутри одного мира. Удалённые номера не переиспользуются.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorldObjectId(usize);
+
+/// Порт `Position` + `ObjectComponent`: объект карты.
 #[derive(Debug, Clone)]
 pub struct WorldObject {
     pub object_id: u8,
@@ -162,6 +175,7 @@ pub struct WorldObject {
     /// jME-координаты: x, y (высота), z = координата карты y.
     pub position: [f32; 3],
     pub rotation: f32,
+    pub library_item: Option<LibraryItem>,
 }
 
 /// Порт `EntityInstance.getCoordinatesAsMatrix()`.
@@ -454,8 +468,9 @@ pub struct World {
     pub players: HashSet<u8>,
     /// Комнаты по id инстанса.
     pub rooms: Vec<RoomInstance>,
-    /// Объекты карты (`Thing.Object`, сердце, мебель, двери).
-    pub objects: Vec<WorldObject>,
+    objects: Vec<Option<WorldObject>>,
+    libraries: BTreeMap<u32, LibraryStorage>,
+    research: WorldResearch,
     ticks_per_sec: u16,
     /// Переменные уровня (MiscVariable по id).
     level_variables: std::collections::BTreeMap<i32, i32>,
@@ -544,6 +559,8 @@ impl World {
             players,
             rooms: Vec::new(),
             objects: Vec::new(),
+            libraries: BTreeMap::new(),
+            research: WorldResearch::new(kwd, player_ids),
             ticks_per_sec: kwd
                 .level
                 .as_ref()
@@ -580,12 +597,35 @@ impl World {
                 world.load_room(kwd, x, y, None);
             }
         }
+        // GameController выбирает цель до GameWorldController.initPlayerRooms.
+        for room in &world.rooms {
+            world
+                .research
+                .set_room_owned(room.owner_id, room.room_id, true);
+        }
 
         // Порт `ObjectsController.loadObjects` + `constructObjects` комнат.
         world.load_things_objects(kwd);
         world.construct_room_objects(kwd);
 
         Some(world)
+    }
+
+    pub fn objects(&self) -> impl Iterator<Item = (WorldObjectId, &WorldObject)> {
+        self.objects
+            .iter()
+            .enumerate()
+            .filter_map(|(index, object)| Some((WorldObjectId(index), object.as_ref()?)))
+    }
+
+    pub fn object(&self, id: WorldObjectId) -> Option<&WorldObject> {
+        self.objects.get(id.0)?.as_ref()
+    }
+
+    fn push_object(&mut self, object: WorldObject) -> WorldObjectId {
+        let id = WorldObjectId(self.objects.len());
+        self.objects.push(Some(object));
+        id
     }
 
     /// Порт `ObjectsController.loadObjects` (Thing.Object).
@@ -601,15 +641,34 @@ impl World {
             if !self.players.contains(&object.player_id) {
                 continue;
             }
-            self.objects.push(WorldObject {
+            let flags = kwd
+                .objects
+                .as_ref()
+                .and_then(|objects| objects.get(&object.object_id))
+                .map_or(0, |definition| definition.flags);
+            let spellbook = flags & object_flag::OBJECT_TYPE_SPELL_BOOK != 0;
+            let library_item = if flags & object_flag::OBJECT_TYPE_GOLD != 0 {
+                None // ObjectsController.getObjectType проверяет золото первым.
+            } else if spellbook {
+                Some(LibraryItem::SpellBook {
+                    kind: ResearchableType::Spell,
+                    id: object.keeper_spell_id as i16,
+                })
+            } else if flags & object_flag::OBJECT_TYPE_SPECIAL != 0 {
+                Some(LibraryItem::Special)
+            } else {
+                None
+            };
+            self.push_object(WorldObject {
                 object_id: object.object_id,
                 owner_id: object.player_id,
                 position: [
                     object.pos_x as f32,
-                    object_position_y(object.object_id),
+                    object_position_y(object.object_id) + if spellbook { 1.0 } else { 0.0 },
                     object.pos_y as f32,
                 ],
                 rotation: 0.0,
+                library_item,
             });
         }
     }
@@ -618,7 +677,7 @@ impl World {
     fn construct_room_objects(&mut self, kwd: &KwdFile) {
         let mut spawned: Vec<WorldObject> = Vec::new();
 
-        for room in &self.rooms {
+        for (room_index, room) in self.rooms.iter().enumerate() {
             let Some(room_def) = kwd
                 .rooms_by_terrain_id
                 .as_ref()
@@ -644,6 +703,7 @@ impl World {
                                 center_y as f32,
                             ],
                             rotation,
+                            library_item: None,
                         });
                     };
                     heart_object(OBJECT_HEART_ID, 0.0);
@@ -664,6 +724,7 @@ impl World {
                 continue;
             }
 
+            let mut library = (room.room_id == LIBRARY_ROOM_ID).then(LibraryStorage::default);
             // Мебель пола, objects[0..3].
             let has_floor_objects =
                 room_def.objects[0] > 0 || room_def.objects[1] > 0 || room_def.objects[2] > 0;
@@ -718,15 +779,24 @@ impl World {
                             }
                             object_map[x][y] = true;
                             let object_id = room_def.objects[index as usize];
+                            let tile = (
+                                (matrix.start_x + x as i32) as u16,
+                                (matrix.start_y + y as i32) as u16,
+                            );
+                            if let Some(storage) = &mut library {
+                                let furniture = WorldObjectId(self.objects.len() + spawned.len());
+                                storage.add_shelf(tile, furniture);
+                            }
                             spawned.push(WorldObject {
                                 object_id,
                                 owner_id: 0,
                                 position: [
-                                    (matrix.start_x + x as i32) as f32,
+                                    f32::from(tile.0),
                                     object_position_y(object_id),
-                                    (matrix.start_y + y as i32) as f32,
+                                    f32::from(tile.1),
                                 ],
                                 rotation: 0.0,
+                                library_item: None,
                             });
                         }
                     }
@@ -743,6 +813,9 @@ impl World {
             }
             if !wall_objects.is_empty() {
                 for (p, direction) in find_wall_furniture_tiles(room, room_def) {
+                    if let Some(storage) = &mut library {
+                        storage.add_wall_furniture();
+                    }
                     let choice =
                         get_tile_random((p.0 as i32, p.1 as i32), wall_objects.len() as i32);
                     let object_id = wall_objects[choice as usize];
@@ -762,6 +835,7 @@ impl World {
                             p.1 as f32 + (wall_y - p.1 as i32) as f32 * WALL_OBJECT_DISTANCE,
                         ],
                         rotation: direction.angle() + std::f32::consts::PI,
+                        library_item: None,
                     });
                 }
             }
@@ -781,15 +855,19 @@ impl World {
                                     y as f32,
                                 ],
                                 rotation: 0.0,
+                                library_item: None,
                             });
                         }
                         break;
                     }
                 }
             }
+            if let Some(library) = library {
+                self.libraries.insert(room_index as u32, library);
+            }
         }
 
-        self.objects.extend(spawned);
+        self.objects.extend(spawned.into_iter().map(Some));
     }
 
     pub fn tile(&self, x: u16, y: u16) -> Option<&TileState> {
@@ -1368,7 +1446,7 @@ impl World {
     }
 
     /// Порт `captureRoom`.
-    fn capture_room(&mut self, kwd: &KwdFile, room_index: u32, player_id: u8) {
+    fn capture_room(&mut self, _kwd: &KwdFile, room_index: u32, player_id: u8) {
         let Some(room) = self.rooms.get(room_index as usize).cloned() else {
             return;
         };
@@ -1385,7 +1463,14 @@ impl World {
             room.owner_id = player_id;
             room.health = room.max_health;
         }
-        let _ = kwd;
+        self.capture_library_items(room_index, player_id);
+        let old_owner_has_room = self
+            .rooms
+            .iter()
+            .any(|r| r.room_id == room.room_id && r.owner_id == owner);
+        self.research
+            .set_room_owned(owner, room.room_id, old_owner_has_room);
+        self.research.set_room_owned(player_id, room.room_id, true);
     }
 
     /// Порт `isClaimableTile` (упрощённо, через флаги — порт MapInformation).

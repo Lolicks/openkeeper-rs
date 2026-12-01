@@ -361,6 +361,16 @@ impl Keeper {
         true
     }
 
+    pub fn available_researchable(
+        &self,
+        kind: ResearchableType,
+        id: i16,
+    ) -> Option<&ResearchableEntity> {
+        self.available_researchables(kind)
+            .iter()
+            .find(|entry| entry.id() == id)
+    }
+
     /// Доступ к состоянию предмета (например, к открытию после появления книги).
     pub fn available_researchable_mut(
         &mut self,
@@ -378,10 +388,7 @@ impl Keeper {
 
     pub fn current_research(&self) -> Option<&ResearchableEntity> {
         match self.current_research.as_ref()? {
-            CurrentResearch::Available(kind, id) => self
-                .available_researchables(*kind)
-                .iter()
-                .find(|entry| entry.id() == *id),
+            CurrentResearch::Available(kind, id) => self.available_researchable(*kind, *id),
             CurrentResearch::Detached(entry) => Some(entry),
         }
     }
