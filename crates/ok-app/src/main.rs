@@ -467,12 +467,13 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
     match ok_game::World::new(&kwd, &player_ids) {
         Some(world) => {
             println!("Мир: {} комнат(ы)", world.rooms.len());
+            let heart_delay_variable =
+                ok_assets::kwd::variables::MiscType::TimeBeforeDungeonHeartConstructionBegins
+                    .value();
             println!(
                 "  задержка строительства сердца (var {}) = {}",
-                ok_game::world::misc_var::TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS,
-                world.level_variable(
-                    ok_game::world::misc_var::TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS
-                )
+                heart_delay_variable,
+                world.level_variable(heart_delay_variable)
             );
             for room in world.rooms.iter().take(16) {
                 let room_def = kwd

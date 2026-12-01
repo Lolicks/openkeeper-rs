@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use ok_assets::kwd::catalog::{room_flag, Room, TileConstruction};
 use ok_assets::kwd::terrain::terrain_flag;
+use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::{BridgeTerrainType, KwdFile};
 
 /// Порт `Player.NEUTRAL_PLAYER_ID`.
@@ -34,28 +35,6 @@ pub const OBJECT_PRISON_DOORBAR_ID: u8 = 116;
 
 /// Порт `TileWork.FULL_EFFICIENCY`.
 pub const FULL_EFFICIENCY: i32 = 100;
-
-/// Порт `MapData.BRIDGE_MANA_GAIN` — мост даёт ману как построенный.
-const BRIDGE_MANA_GAIN: i16 = 15;
-
-/// Идентификаторы `Variable.MiscVariable.MiscType`, используемые картой
-/// (значения = id переменных в VARIABLES).
-pub mod misc_var {
-    pub const CLAIM_TILE_HEALTH: i32 = 4;
-    pub const ATTACK_TILE_HEALTH: i32 = 5;
-    pub const REPAIR_TILE_HEALTH: i32 = 6;
-    pub const MINE_GOLD_HEALTH: i32 = 7;
-    pub const DIG_ROCK_HEALTH: i32 = 8;
-    pub const DIG_OWN_WALL_HEALTH: i32 = 9;
-    pub const DIG_ENEMY_WALL_HEALTH: i32 = 10;
-    pub const REINFORCE_WALL_HEALTH: i32 = 12;
-    pub const REPAIR_WALL_HEALTH: i32 = 13;
-    pub const CONVERT_ROOM_HEALTH: i32 = 14;
-    pub const GOLD_MINED_FROM_GEMS: i32 = 20;
-    pub const CONVERT_NEUTRAL_ROOM_HEALTH: i32 = 136;
-    /// `Variable.MiscVariable.MiscType.TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS`.
-    pub const TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS: i32 = 218;
-}
 
 /// Порт `TileWork` — расчёты работы по тайлам.
 pub mod tile_work {
@@ -574,7 +553,7 @@ impl World {
                 .vars
                 .variables
                 .iter()
-                .map(|(id, v)| (*id, v.value))
+                .map(|(id, v)| (*id, v.value as i32))
                 .collect(),
             on_dungeon_breach: None,
             on_enemy_breach: None,
@@ -1133,15 +1112,15 @@ impl World {
         let efficiency = Self::efficiency(None);
         let mut multiplier = 1i32;
         let rate = if tile.gold > 0 {
-            misc_var::MINE_GOLD_HEALTH
+            MiscType::MineGoldHealth.value()
         } else if t.has_flag(terrain_flag::OWNABLE) {
             if tile.owner_id == player_id {
-                misc_var::DIG_OWN_WALL_HEALTH
+                MiscType::DigOwnWallHealth.value()
             } else {
-                misc_var::DIG_ENEMY_WALL_HEALTH
+                MiscType::DigEnemyWallHealth.value()
             }
         } else {
-            misc_var::DIG_ROCK_HEALTH
+            MiscType::DigRockHealth.value()
         };
         // Прочие землекопы бьют в 6 раз сильнее (пока существа не портированы — имп)
         if tile.gold == 0 && !t.has_flag(terrain_flag::OWNABLE) {
@@ -1159,7 +1138,7 @@ impl World {
             if t.has_flag(terrain_flag::IMPENETRABLE) {
                 // Самоцветы бесконечны
                 tile_destroyed = false;
-                returned_gold = self.level_variable(misc_var::GOLD_MINED_FROM_GEMS);
+                returned_gold = self.level_variable(MiscType::GoldMinedFromGems.value());
             } else {
                 let mining = tile_work::mine(
                     t.gold_value as i32,
@@ -1232,19 +1211,19 @@ impl World {
         if t.has_flag(terrain_flag::SOLID) {
             if t.has_flag(terrain_flag::OWNABLE) && tile.owner_id == player_id {
                 // Ремонт
-                rate = self.level_variable(misc_var::REPAIR_WALL_HEALTH) as f32;
+                rate = self.level_variable(MiscType::RepairWallHealth.value()) as f32;
                 one_ticks_worth = true;
             } else {
                 // Усиление скалы
-                rate = self.level_variable(misc_var::REINFORCE_WALL_HEALTH) as f32;
+                rate = self.level_variable(MiscType::ReinforceWallHealth.value()) as f32;
                 one_ticks_worth = true;
             }
         } else if tile_work::converts_at_full_health(t) {
             // Claim земли без владельца
-            rate = self.level_variable(misc_var::CLAIM_TILE_HEALTH) as f32;
+            rate = self.level_variable(MiscType::ClaimTileHealth.value()) as f32;
             one_ticks_worth = true;
         } else {
-            rate = self.level_variable(misc_var::REPAIR_TILE_HEALTH) as f32;
+            rate = self.level_variable(MiscType::RepairTileHealth.value()) as f32;
         }
 
         let healing = if one_ticks_worth {
@@ -1331,9 +1310,9 @@ impl World {
         };
         let owner = tile.owner_id;
         let rate = if owner == NEUTRAL_PLAYER_ID {
-            misc_var::CONVERT_NEUTRAL_ROOM_HEALTH
+            MiscType::ConvertNeutralRoomHealth.value()
         } else {
-            misc_var::CONVERT_ROOM_HEALTH
+            MiscType::ConvertRoomHealth.value()
         };
         let damage = tile_work::per_swing(
             self.level_variable(rate) / self.ticks_per_sec as i32,

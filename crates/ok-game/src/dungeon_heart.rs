@@ -8,6 +8,7 @@
 //! портированы — здесь только видимость объектов, как `ObjectViewState.visible`
 //! и удаление сущности плага в оригинале.
 
+use crate::game_time::GameTimeCounter;
 use crate::world::{OBJECT_ARCHES_ID, OBJECT_BIG_STEPS_ID, OBJECT_PLUG_ID};
 
 /// Порт `DungeonHeartConstruction.PLUG_REMOVAL_TIME`.
@@ -23,8 +24,8 @@ pub const ARCHES_FADE_IN_TIME: f64 = 7.0;
 pub struct DungeonHeartConstruction {
     /// Порт `delay` — `TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS`.
     delay: f32,
-    /// Порт `GameTimeCounter.timeElapsed`.
-    time_elapsed: f32,
+    /// Порт `GameTimeCounter.timeElapsed` (`double` в Java).
+    time: GameTimeCounter,
     /// Порт `plugsRemoved`.
     plugs_removed: bool,
     /// Порт `done` (шаги и арки показаны).
@@ -35,7 +36,7 @@ impl DungeonHeartConstruction {
     pub fn new(delay: f32) -> Self {
         Self {
             delay,
-            time_elapsed: 0.0,
+            time: GameTimeCounter::new(),
             plugs_removed: false,
             done: false,
         }
@@ -43,14 +44,17 @@ impl DungeonHeartConstruction {
 
     /// Порт `processTick`: без эффектов, только видимость объектов.
     pub fn process_tick(&mut self, tpf: f32) {
+        // Java вызывает super.processTick(tpf) до проверки done: время
+        // продолжает идти и после завершения строительства.
+        self.time.process_tick(tpf);
+
         if self.done {
             return;
         }
-        self.time_elapsed += tpf;
 
         // Шаги строительства считаются от начала строительства; уровень
         // может задержать его (`delay`).
-        let construction_time_elapsed = self.time_elapsed as f64 - self.delay as f64;
+        let construction_time_elapsed = self.time.time_elapsed() - self.delay as f64;
 
         // Плаг всегда исчезает до появления шагов и арок, даже если тик
         // перескочил его время.
@@ -85,5 +89,45 @@ impl DungeonHeartConstruction {
     /// ключ кеша статической геометрии.
     pub fn visibility_phase(&self) -> (bool, bool) {
         (self.plugs_removed, self.done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::{OBJECT_ARCHES_ID, OBJECT_BIG_STEPS_ID, OBJECT_PLUG_ID};
+
+    #[test]
+    fn construction_visibility_times_match_original() {
+        let mut heart = DungeonHeartConstruction::new(0.0);
+        assert!(heart.object_visible(OBJECT_PLUG_ID));
+        assert!(!heart.object_visible(OBJECT_BIG_STEPS_ID));
+        assert!(!heart.object_visible(OBJECT_ARCHES_ID));
+        assert_eq!(heart.visibility_phase(), (false, false));
+
+        // PLUG_REMOVAL_TIME = 6, сравнение строгое: ровно 6.0 ещё не убирает.
+        heart.process_tick(6.0);
+        assert!(heart.object_visible(OBJECT_PLUG_ID));
+        heart.process_tick(0.1);
+        assert!(!heart.object_visible(OBJECT_PLUG_ID));
+        assert_eq!(heart.visibility_phase(), (true, false));
+
+        // CONSTRUCTION_TIME = 11, шаги и арки появляются после него.
+        heart.process_tick(5.0);
+        assert!(heart.done());
+        assert!(heart.object_visible(OBJECT_BIG_STEPS_ID));
+        assert!(heart.object_visible(OBJECT_ARCHES_ID));
+        assert_eq!(heart.visibility_phase(), (true, true));
+    }
+
+    #[test]
+    fn delay_shifts_construction_start() {
+        let mut heart = DungeonHeartConstruction::new(2.0);
+
+        heart.process_tick(8.0);
+        assert!(heart.object_visible(OBJECT_PLUG_ID));
+
+        heart.process_tick(0.1);
+        assert!(!heart.object_visible(OBJECT_PLUG_ID));
     }
 }

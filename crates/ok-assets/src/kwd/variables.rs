@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 use super::{KwdError, KwdHeader};
 use crate::bytes::ByteReader;
 
+pub use super::misc_type::MiscType;
+
 /// Константы `Variable.*` — id типов переменных.
 pub mod var_id {
     pub const UNKNOWN_0: i32 = 0;
@@ -92,13 +94,54 @@ pub struct UnknownVariable {
     pub unknown2: i32,
 }
 
-/// Порт `Variable.MiscVariable` (`MiscType` — сырой id).
+/// Порт `ConversionUtils.FLOAT`: делитель fixed-point значений.
+const CONVERSION_FLOAT: f32 = 4096.0;
+
+/// Порт `Variable.MiscVariable`.
+///
+/// Java хранит id как `MiscType` (null для неизвестных). В Rust id остаётся
+/// сырым, чтобы не терять неизвестные переменные; [`MiscType::from_value`]
+/// даёт именованное значение.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MiscVariable {
     pub variable_id: i32,
-    pub value: i32,
+    /// Порт `getValue`: значение после конверсии `setValue`.
+    pub value: f32,
     pub unknown1: i32,
     pub unknown2: i32,
+}
+
+impl MiscVariable {
+    /// Порт `setVariableId` + `setValue`: id задаётся до значения, поэтому
+    /// конверсия зависит от типа переменной.
+    pub fn with_raw(variable_id: i32, raw_value: i32, unknown1: i32, unknown2: i32) -> Self {
+        Self {
+            variable_id,
+            value: convert_value(variable_id, raw_value),
+            unknown1,
+            unknown2,
+        }
+    }
+
+    /// Порт `getValue`.
+    pub fn get_value(&self) -> f32 {
+        self.value
+    }
+}
+
+/// Порт `MiscVariable.setValue`: особые случаи конверсии оригинала.
+fn convert_value(variable_id: i32, value: i32) -> f32 {
+    match MiscType::from_value(variable_id) {
+        Some(MiscType::LevelRating) => (value >> 12) as f32,
+        Some(
+            MiscType::BoulderDeteriorationDamagePercentagePerSecond
+            | MiscType::BoulderSpeedTilesPerSecond
+            | MiscType::TriggerTrapTriggerSpeedTilesPerSecond
+            | MiscType::DefaultTorchLightRadiusTiles
+            | MiscType::DefaultTorchLightHeightTiles,
+        ) => value as f32 / CONVERSION_FLOAT,
+        _ => value as f32,
+    }
 }
 
 /// Порт набора переменных уровня (`initVariables` + `readVariables`).
@@ -124,6 +167,13 @@ pub struct Variables {
     pub player_alliances: Vec<PlayerAlliance>,
     /// Порт `unknownVariables`.
     pub unknown_variables: Vec<UnknownVariable>,
+}
+
+impl Variables {
+    /// Порт `gameSettings.get(MiscType)`.
+    pub fn misc(&self, misc_type: MiscType) -> Option<&MiscVariable> {
+        self.variables.get(&misc_type.value())
+    }
 }
 
 /// Порт `KwdFile.readVariables(KwdHeader, IResourceReader)`.
@@ -218,15 +268,60 @@ pub fn read_variables(
                 });
             }
             _ => {
-                let misc = MiscVariable {
-                    variable_id: id,
-                    value: reader.read_i32()?,
-                    unknown1: reader.read_i32()?,
-                    unknown2: reader.read_i32()?,
-                };
+                let value = reader.read_i32()?;
+                let unknown1 = reader.read_i32()?;
+                let unknown2 = reader.read_i32()?;
+                let misc = MiscVariable::with_raw(id, value, unknown1, unknown2);
                 vars.variables.insert(id, misc);
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn misc_value_uses_java_conversions() {
+        // LEVEL_RATING: value >> 12.
+        let rating = MiscVariable::with_raw(MiscType::LevelRating.value(), 100_000, 0, 0);
+        assert_eq!(rating.get_value(), (100_000 >> 12) as f32);
+
+        // Пять fixed-point переменных делятся на ConversionUtils.FLOAT.
+        for misc_type in [
+            MiscType::BoulderDeteriorationDamagePercentagePerSecond,
+            MiscType::BoulderSpeedTilesPerSecond,
+            MiscType::TriggerTrapTriggerSpeedTilesPerSecond,
+            MiscType::DefaultTorchLightRadiusTiles,
+            MiscType::DefaultTorchLightHeightTiles,
+        ] {
+            let variable = MiscVariable::with_raw(misc_type.value(), 6144, 0, 0);
+            assert_eq!(variable.get_value(), 1.5, "{misc_type:?}");
+        }
+
+        // Обычная переменная остаётся целым значением во float.
+        let claim = MiscVariable::with_raw(MiscType::ClaimTileHealth.value(), 825, 0, 0);
+        assert_eq!(claim.get_value(), 825.0);
+
+        // Неизвестный id: parseEnum вернул бы null, значение просто во float.
+        let unknown = MiscVariable::with_raw(999, 123, 0, 0);
+        assert_eq!(unknown.get_value(), 123.0);
+    }
+
+    #[test]
+    fn misc_lookup_uses_raw_id() {
+        let mut vars = Variables::default();
+        vars.variables.insert(
+            MiscType::MaximumManaThreshold.value(),
+            MiscVariable::with_raw(MiscType::MaximumManaThreshold.value(), 200_000, 0, 0),
+        );
+
+        assert_eq!(
+            vars.misc(MiscType::MaximumManaThreshold).unwrap().get_value(),
+            200_000.0
+        );
+        assert!(vars.misc(MiscType::ClaimTileHealth).is_none());
+    }
 }

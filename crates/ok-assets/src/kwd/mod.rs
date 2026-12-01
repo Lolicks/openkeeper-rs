@@ -19,6 +19,7 @@ pub mod art;
 pub mod catalog;
 pub mod catalog2;
 pub mod creatures;
+mod misc_type;
 pub mod terrain;
 pub mod things;
 pub mod triggers;

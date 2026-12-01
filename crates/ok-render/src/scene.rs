@@ -1004,7 +1004,8 @@ impl ApplicationHandler for App {
                     // берётся из переменной уровня
                     // `TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS`.
                     let delay = world.level_variable(
-                        ok_game::world::misc_var::TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS,
+                        ok_assets::kwd::variables::MiscType::TimeBeforeDungeonHeartConstructionBegins
+                            .value(),
                     ) as f32;
                     self.heart_construction = DungeonHeartConstruction::new(delay);
                     // Порт PlayerCameraState.initialize:
