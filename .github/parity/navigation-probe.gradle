@@ -1,7 +1,10 @@
 gradle.projectsEvaluated {
     def root = gradle.rootProject
     root.tasks.withType(Test).configureEach {
-        testLogging { exceptionFormat = 'full' }
+        testLogging {
+            exceptionFormat = 'full'
+            events 'standard_out'
+        }
     }
     root.tasks.register('stageNavigationProbe', Copy) {
         dependsOn root.tasks.named('testClasses')

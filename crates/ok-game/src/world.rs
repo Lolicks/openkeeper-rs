@@ -1266,7 +1266,7 @@ impl World {
 
         let worker = worker.and_then(|id| self.creature(id));
         let efficiency = worker.map_or(FULL_EFFICIENCY, |c| c.efficiency);
-        let (rate, multiplier) = if !t.has_flag(terrain_flag::SOLID) {
+        let (rate, multiplier): (_, i32) = if !t.has_flag(terrain_flag::SOLID) {
             (MiscType::AttackTileHealth, 1)
         } else if tile.gold > 0 {
             (MiscType::MineGoldHealth, 1)
@@ -1361,7 +1361,7 @@ impl World {
         };
 
         let t = &terrain;
-        let mut rate;
+        let rate;
         let mut one_ticks_worth = false;
         if t.has_flag(terrain_flag::SOLID) {
             if t.has_flag(terrain_flag::OWNABLE) && tile.owner_id == player_id {
@@ -1471,7 +1471,7 @@ impl World {
         };
         let damage = tile_work::per_swing(
             self.level_variable(rate) / self.ticks_per_sec as i32,
-            Self::efficiency(None),
+            FULL_EFFICIENCY,
         );
 
         let Some(room_index) = tile.room_id else {

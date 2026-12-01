@@ -83,8 +83,8 @@ impl World {
         if updated.is_empty() {
             return;
         }
-        let mut queue = std::mem::take(&mut self.dig_tasks.queue);
-        queue.retain(|&(player, point), _| self.is_tile_to_dig(kwd, point, player));
+        let mut tasks = std::mem::take(&mut self.dig_tasks);
+        tasks.queue.retain(|&(player, point), _| self.is_tile_to_dig(kwd, point, player));
         // `onTilesChange` обходит изменённый тайл и затем N/E/S/W. Все метки
         // прямоугольника уже записаны; повторный просмотр не меняет дату задачи.
         for point in updated.iter().copied().flat_map(around) {
@@ -96,15 +96,15 @@ impl World {
                     && self.players.contains(&owner)
                     && tile_work::can_damage_tile(self.terrain(kwd, tile), tile.owner_id, owner)
                 {
-                    queue.entry((owner, point)).or_insert_with(|| {
-                        let serial = self.dig_tasks.next_serial;
-                        self.dig_tasks.next_serial += 1;
+                    tasks.queue.entry((owner, point)).or_insert_with(|| {
+                        let serial = tasks.next_serial;
+                        tasks.next_serial += 1;
                         serial
                     });
                 }
             }
         }
-        self.dig_tasks.queue = queue;
+        self.dig_tasks = tasks;
     }
 
     fn is_tile_to_dig(&self, kwd: &KwdFile, point: Point, owner: u8) -> bool {
