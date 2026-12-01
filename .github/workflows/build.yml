@@ -44,7 +44,11 @@ jobs:
           cp -R vendor/OpenKeeper java-reference
           chmod +x java-reference/gradlew
       - name: Apply temporary dig idle debug patch
-        run: patch -p1 -d java-reference < .github/parity/idle-debug.patch
+        run: |
+          sed -i 's/\r$//' \
+            java-reference/src/main/java/toniarts/openkeeper/game/controller/creature/CreatureController.java \
+            java-reference/src/main/java/toniarts/openkeeper/game/controller/creature/CreatureState.java
+          patch -p1 -d java-reference < .github/parity/idle-debug.patch
       - name: Compare the reference against the shared traces
         env:
           OPENKEEPER_RESEARCH_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/player_research.trace
