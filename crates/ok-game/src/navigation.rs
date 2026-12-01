@@ -7,14 +7,18 @@
 //!
 //! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
 
-use std::collections::VecDeque;
+use std::any::TypeId;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use ok_assets::kwd::catalog::TileConstruction;
 use ok_assets::kwd::terrain::terrain_flag;
-use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::KwdFile;
 
-use crate::world::World;
+use crate::world::{World, WorldDoorId};
+
+mod random;
+pub use random::JavaRandom;
 
 /// Порт `INavigable`: DEFAULT_COST.
 pub const DEFAULT_COST: f32 = 1.0;
@@ -24,7 +28,7 @@ pub const WATER_COST: f32 = 1.4;
 pub const DOOR_COST: f32 = 8.0;
 
 /// Порт `INavigable` — свойства передвигающейся сущности.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Navigable {
     pub owner_id: u8,
     pub can_move_diagonally: bool,
@@ -37,15 +41,28 @@ pub struct Navigable {
 /// Точка пути.
 pub type Point = (u16, u16);
 
-#[derive(Clone, Copy)]
-pub(crate) struct PlacedDoor {
-    owner: u8,
-    locked: bool,
+/// Правила движущейся сущности. Тип отделяет нестандартные стоимости, как в Java.
+pub trait NavigationAgent: 'static {
+    fn movement(&self) -> Navigable;
+
+    fn can_break_door(&self, _world: &World, _door: WorldDoorId) -> bool {
+        self.movement().can_break_doors
+    }
+
+    fn cost(&self, world: &World, kwd: &KwdFile, from: Point, to: Point) -> Option<f32> {
+        get_cost(world, kwd, self, Some(from), to, true)
+    }
 }
 
-const CARDINAL: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+impl NavigationAgent for Navigable {
+    fn movement(&self) -> Navigable {
+        *self
+    }
+}
 
-fn offset((x, y): Point, dx: i32, dy: i32) -> Option<Point> {
+pub(crate) const CARDINAL: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+
+pub(crate) fn offset((x, y): Point, dx: i32, dy: i32) -> Option<Point> {
     Some((
         (i32::from(x) + dx).try_into().ok()?,
         (i32::from(y) + dy).try_into().ok()?,
@@ -114,60 +131,13 @@ fn room_accessible(
     }
 }
 
-impl World {
-    // DoorsController.loadDoors discards doors without support or on another player's land.
-    pub(crate) fn load_navigation_doors(&mut self, kwd: &KwdFile) {
-        const LOCKED: u8 = 1;
-        const BLUEPRINT: u8 = 2;
-        const IS_BARRICADE: u32 = 0x0040;
-        let (Some(things), Some(catalog), Some(terrains)) =
-            (&kwd.things, &kwd.doors, &kwd.terrain_tiles)
-        else {
-            return;
-        };
-        for thing in things {
-            let Thing::Door(door) = thing else { continue };
-            if door.flag == BLUEPRINT || !self.players.contains(&door.player_id) {
-                continue;
-            }
-            let (Ok(x), Ok(y)) = (u16::try_from(door.pos_x), u16::try_from(door.pos_y)) else {
-                continue;
-            };
-            let Some(definition) = catalog.get(&door.door_id) else {
-                continue;
-            };
-            if !self
-                .tile(x, y)
-                .is_some_and(|tile| tile.owner_id == door.player_id)
-            {
-                continue;
-            }
-            let solid = |dx, dy| {
-                offset((x, y), dx, dy)
-                    .and_then(|(x, y)| self.tile(x, y))
-                    .and_then(|tile| terrains.get(&tile.terrain_id))
-                    .is_some_and(|terrain| terrain.has_flag(terrain_flag::SOLID))
-            };
-            if definition.flags & IS_BARRICADE != 0
-                || (solid(-1, 0) && solid(1, 0))
-                || (solid(0, -1) && solid(0, 1))
-            {
-                self.placed_doors.entry((x, y)).or_insert(PlacedDoor {
-                    owner: door.player_id,
-                    locked: door.flag == LOCKED,
-                });
-            }
-        }
-    }
-}
-
 /// Порт `MapIndexedGraph.getCost` — стоимость перехода from → to.
 ///
 /// `None` — тайл непроходим для этой сущности.
-pub fn get_cost(
+pub fn get_cost<A: NavigationAgent + ?Sized>(
     world: &World,
     kwd: &KwdFile,
-    navigable: &Navigable,
+    agent: &A,
     from: Option<Point>,
     to: Point,
     check_diagonal: bool,
@@ -178,6 +148,7 @@ pub fn get_cost(
     if terrain.has_flag(terrain_flag::SOLID) {
         return None;
     }
+    let navigable = agent.movement();
 
     // Нельзя протискиваться через препятствия даже по диагонали
     if check_diagonal {
@@ -189,8 +160,8 @@ pub fn get_cost(
                 // Два соседних "угла" — хотя бы один должен быть проходим
                 let hi = if f.1 < to.1 { (to.0, f.1) } else { (f.0, to.1) };
                 let lo = if f.1 > to.1 { (to.0, f.1) } else { (f.0, to.1) };
-                let has_connection = get_cost(world, kwd, navigable, from, hi, false).is_some()
-                    || get_cost(world, kwd, navigable, from, lo, false).is_some();
+                let has_connection = get_cost(world, kwd, agent, from, hi, false).is_some()
+                    || get_cost(world, kwd, agent, from, lo, false).is_some();
                 if !has_connection {
                     return None;
                 }
@@ -198,12 +169,8 @@ pub fn get_cost(
         }
     }
 
-    if world
-        .placed_doors
-        .get(&to)
-        .is_some_and(|door| door.locked || door.owner != navigable.owner_id)
-    {
-        return navigable.can_break_doors.then_some(DOOR_COST);
+    if let Some(door) = world.blocking_door(to, navigable.owner_id) {
+        return agent.can_break_door(world, door).then_some(DOOR_COST);
     }
 
     // Terrain
@@ -306,19 +273,19 @@ impl OpenList {
 }
 
 /// Порт `MapPathFinder` (libGDX `IndexedAStarPathFinder`) — A* по индексам.
-pub struct PathFinder<'a> {
+pub struct PathFinder<'a, A = Navigable> {
     world: &'a World,
     kwd: &'a KwdFile,
-    navigable: Navigable,
+    agent: A,
 }
 
-impl<'a> PathFinder<'a> {
-    pub fn new(world: &'a World, kwd: &'a KwdFile, navigable: Navigable) -> Self {
-        Self {
-            world,
-            kwd,
-            navigable,
-        }
+impl<'a, A: NavigationAgent> PathFinder<'a, A> {
+    pub fn new(world: &'a World, kwd: &'a KwdFile, agent: A) -> Self {
+        Self { world, kwd, agent }
+    }
+
+    fn cost(&self, from: Point, to: Point) -> Option<f32> {
+        self.agent.cost(self.world, self.kwd, from, to)
     }
 
     fn connections(&self, p: Point, out: &mut Vec<(Point, f32)>) {
@@ -329,14 +296,7 @@ impl<'a> PathFinder<'a> {
             if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
                 return None;
             }
-            get_cost(
-                self.world,
-                self.kwd,
-                &self.navigable,
-                Some(p),
-                (x as u16, y as u16),
-                true,
-            )
+            self.cost(p, (x as u16, y as u16))
         };
 
         // Порядок как в оригинале: N, E, S, W (+ диагонали)
@@ -355,7 +315,7 @@ impl<'a> PathFinder<'a> {
             }
         }
 
-        if self.navigable.can_move_diagonally {
+        if self.agent.movement().can_move_diagonally {
             for (a, b, pt) in [
                 (north, east, (p.0 + 1, p.1.saturating_sub(1))),
                 (north, west, (p.0.saturating_sub(1), p.1.saturating_sub(1))),
@@ -426,41 +386,90 @@ impl<'a> PathFinder<'a> {
         None
     }
 
-    /// Свежая проверка достижимости по ортогональным шагам. Кэша на такт пока нет.
+    /// Достижимость по ортогональным шагам, с кэшем до `World::begin_navigation_tick`.
     pub fn is_reachable(&self, start: Point, end: Point) -> bool {
         if self.world.tile(start.0, start.1).is_none() || self.world.tile(end.0, end.1).is_none() {
             return false;
         }
-        let index = |(x, y): Point| usize::from(y) * usize::from(self.world.width) + usize::from(x);
-        let mut visited = vec![false; self.world.tiles.len()];
-        visited[index(start)] = true;
+        let key = (
+            TypeId::of::<A>(),
+            Navigable {
+                can_break_doors: false,
+                ..self.agent.movement()
+            },
+        );
+        let cached = self
+            .world
+            .reachability
+            .borrow()
+            .0
+            .get(&key)
+            .and_then(|areas| areas.get(&start))
+            .cloned();
+        if let Some(area) = cached {
+            if area
+                .doors
+                .iter()
+                .all(|(&door, &breaks)| self.agent.can_break_door(self.world, door) == breaks)
+            {
+                return area.tiles.contains(&end);
+            }
+            // Другой участник отряда может ломать другие двери. Его область не вытесняет кэш.
+            return self.reachable_area(start).tiles.contains(&end);
+        }
+
+        let area = Arc::new(self.reachable_area(start));
+        let reusable = self
+            .neighbours(start)
+            .any(|p| area.tiles.contains(&p) && self.cost(p, start).is_some());
+        let mut cache = self.world.reachability.borrow_mut();
+        let areas = cache.0.entry(key).or_default();
+        if reusable {
+            for &point in &area.tiles {
+                areas.entry(point).or_insert_with(|| Arc::clone(&area));
+            }
+        } else {
+            // С запертой клетки можно выйти, но нельзя вернуться в неё.
+            areas.insert(start, Arc::clone(&area));
+        }
+        area.tiles.contains(&end)
+    }
+
+    fn neighbours(&self, point: Point) -> impl Iterator<Item = Point> + '_ {
+        CARDINAL.into_iter().filter_map(move |(dx, dy)| {
+            let (x, y) = offset(point, dx, dy)?;
+            self.world.tile(x, y).map(|_| (x, y))
+        })
+    }
+
+    fn reachable_area(&self, start: Point) -> ReachableArea {
+        let mut area = ReachableArea {
+            tiles: HashSet::from([start]),
+            doors: HashMap::new(),
+        };
+        let owner = self.agent.movement().owner_id;
+        let mut record_door = |point| {
+            if let Some(door) = self.world.blocking_door(point, owner) {
+                area.doors
+                    .entry(door)
+                    .or_insert_with(|| self.agent.can_break_door(self.world, door));
+            }
+        };
+        record_door(start);
         let mut queue = VecDeque::from([start]);
         while let Some(current) = queue.pop_front() {
-            if current == end {
-                return true;
-            }
-            for next in CARDINAL
-                .into_iter()
-                .filter_map(|(dx, dy)| offset(current, dx, dy))
-            {
-                if self.world.tile(next.0, next.1).is_some()
-                    && !visited[index(next)]
-                    && get_cost(
-                        self.world,
-                        self.kwd,
-                        &self.navigable,
-                        Some(current),
-                        next,
-                        true,
-                    )
-                    .is_some()
-                {
-                    visited[index(next)] = true;
+            for next in self.neighbours(current) {
+                if area.tiles.contains(&next) {
+                    continue;
+                }
+                record_door(next);
+                if self.cost(current, next).is_some() {
+                    area.tiles.insert(next);
                     queue.push_back(next);
                 }
             }
         }
-        false
+        area
     }
 
     /// Порт `findRandomAccessibleTile`: случайный проходимый тайл в радиусе.
@@ -468,11 +477,31 @@ impl<'a> PathFinder<'a> {
         &self,
         start: Point,
         radius: u16,
-        rng: &mut impl FnMut() -> u32,
+        rng: &mut JavaRandom,
+    ) -> Option<Point> {
+        self.find_random_tile(start, radius, None, rng)
+    }
+
+    pub fn find_random_tile_in_room(
+        &self,
+        start: Point,
+        radius: u16,
+        rng: &mut JavaRandom,
+    ) -> Option<Point> {
+        let room = self.world.tile(start.0, start.1)?.room_id?;
+        self.find_random_tile(start, radius, Some(room), rng)
+    }
+
+    fn find_random_tile(
+        &self,
+        start: Point,
+        radius: u16,
+        room: Option<u32>,
+        rng: &mut JavaRandom,
     ) -> Option<Point> {
         self.world.tile(start.0, start.1)?;
-        let mut candidates = Vec::new();
-        let mut visited = vec![false; self.world.tiles.len()];
+        let mut candidates = random::Candidates::new(radius);
+        let mut visited = HashSet::new();
         // Обход в глубину как в Java: включая проверку текущей клетки,
         // поскольку она тоже может попасть в множество посещённых.
         let mut stack = vec![(start, radius, 0_u8)];
@@ -486,34 +515,39 @@ impl<'a> PathFinder<'a> {
             let Some(p) = offset(*current, i % 3 - 1, i / 3 - 1) else {
                 continue;
             };
-            if self.world.tile(p.0, p.1).is_none() {
+            let Some(tile) = self.world.tile(p.0, p.1) else {
                 continue;
-            }
-            let index = usize::from(p.1) * usize::from(self.world.width) + usize::from(p.0);
-            if visited[index]
-                || get_cost(
-                    self.world,
-                    self.kwd,
-                    &self.navigable,
-                    Some(*current),
-                    p,
-                    true,
-                )
-                .is_none()
+            };
+            if visited.contains(&p)
+                || self.cost(*current, p).is_none()
+                || room.is_some_and(|id| tile.room_id != Some(id))
             {
                 continue;
             }
-            visited[index] = true;
-            if p != start {
-                candidates.push(p);
-            }
+            visited.insert(p);
+            candidates.push(p);
             let remaining = *remaining - 1;
             stack.push((p, remaining, 0));
         }
-        if candidates.is_empty() {
-            return None;
-        }
-        Some(candidates[(rng() as usize) % candidates.len()])
+        candidates.choose_except(start, rng)
+    }
+}
+
+struct ReachableArea {
+    tiles: HashSet<Point>,
+    doors: HashMap<WorldDoorId, bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct ReachabilityCache(
+    HashMap<(TypeId, Navigable), HashMap<Point, Arc<ReachableArea>>>,
+);
+
+impl World {
+    /// Порт `NavigationService.processTick`. A* всегда читает текущее состояние,
+    /// но области достижимости Java сохраняет до следующего такта логики.
+    pub fn begin_navigation_tick(&mut self) {
+        self.reachability.get_mut().0.clear();
     }
 }
 

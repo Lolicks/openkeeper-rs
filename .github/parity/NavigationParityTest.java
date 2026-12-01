@@ -9,25 +9,36 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
 import org.junit.jupiter.api.Test;
 import toniarts.openkeeper.common.RoomInstance;
+import toniarts.openkeeper.game.component.DoorComponent;
+import toniarts.openkeeper.game.component.Owner;
+import toniarts.openkeeper.game.controller.DoorsController;
+import toniarts.openkeeper.game.controller.IGameController;
+import toniarts.openkeeper.game.controller.ILevelInfo;
 import toniarts.openkeeper.game.controller.IMapController;
 import toniarts.openkeeper.game.controller.IObjectsController;
 import toniarts.openkeeper.game.controller.RoomControllerFactory;
 import toniarts.openkeeper.game.controller.room.IRoomController;
-import toniarts.openkeeper.game.logic.IEntityPositionLookup;
+import toniarts.openkeeper.game.data.Keeper;
+import toniarts.openkeeper.game.listener.MapListener;
+import toniarts.openkeeper.game.logic.PositionSystem;
 import toniarts.openkeeper.game.map.IMapDataInformation;
 import toniarts.openkeeper.game.map.IMapTileInformation;
 import toniarts.openkeeper.game.navigation.NavigationService;
 import toniarts.openkeeper.game.navigation.pathfinding.INavigable;
 import toniarts.openkeeper.utils.Point;
+import toniarts.openkeeper.utils.Utils;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /** Real NavigationService on the same synthetic map and inputs as Rust. */
 class NavigationParityTest {
+    private final DefaultEntityData entities = new DefaultEntityData();
     private final Map<Point, IMapTileInformation> tiles = new HashMap<>();
     private final Map<Point, IRoomController> rooms = new HashMap<>();
     private final Map<Character, Terrain> terrain = Map.of(
@@ -41,6 +52,8 @@ class NavigationParityTest {
             'F', terrain(18, Terrain.TerrainFlag.ROOM),
             'Q', terrain(19, Terrain.TerrainFlag.ROOM));
     private String[] rows;
+    private MapListener doorFallListener;
+    private PositionSystem positions;
 
     @Test
     void matchesNavigationTrace() throws Exception {
@@ -58,20 +71,16 @@ class NavigationParityTest {
             case "getMapData" -> data;
             case "getTerrain" -> terrain.getOrDefault(at(((IMapTileInformation) args[0]).getLocation()), terrain.get('.'));
             case "getRoomControllerByCoordinates" -> rooms.get((Point) args[0]);
+            case "addListener" -> { doorFallListener = (MapListener) args[0]; yield null; }
             default -> throw new UnsupportedOperationException(name);
         });
-        // The synthetic lookup returns the blocking door, not a blueprint or unsupported door.
-        var doors = stub(IEntityPositionLookup.class, (name, args) -> {
-            if (!name.equals("getBlockingDoor")) throw new UnsupportedOperationException(name);
-            Point p = new Point((int) args[0], (int) args[1]);
-            char tag = at(p);
-            return tag == 'L' || (tag == 'D' && (short) args[2] != 3)
-                    ? new EntityId(p.y * rows[0].length() + p.x) : null;
-        });
-        var service = new NavigationService(map, doors);
+        var doors = setupDoors(map);
+        positions = new PositionSystem(map, entities, null, doors, null);
+        var service = new NavigationService(map, positions);
+        var rng = (Random) Utils.getRandom();
         for (String line : lines.subList(split + 1, lines.size())) {
             String[] input = line.split(" ");
-            var mover = new Mover(input[1]);
+            var mover = new Mover(input[1], positions);
             var start = new Point(Integer.parseInt(input[2]), Integer.parseInt(input[3]));
             var end = new Point(Integer.parseInt(input[4]), Integer.parseInt(input[5]));
             String actual = switch (input[0]) {
@@ -83,19 +92,88 @@ class NavigationParityTest {
                     yield String.join(";", points);
                 }
                 case "step" -> {
-                    Float cost = mover.getCost(tile(start), tile(end), map, doors);
+                    Float cost = mover.getCost(tile(start), tile(end), map, positions);
                     yield cost == null ? "-" : String.format(Locale.ROOT, "%.1f", cost);
                 }
                 case "reach" -> Boolean.toString(service.isReachable(start, end, mover));
-                case "random" -> display(service.findRandomAccessibleTile(start, end.x, mover));
+                case "random", "random-room" -> {
+                    rng.setSeed(end.y);
+                    yield display(input[0].equals("random") ? service.findRandomAccessibleTile(start, end.x, mover)
+                            : service.findRandomTileInRoom(start, end.x, mover));
+                }
+                case "draw" -> Integer.toString(rng.nextInt(end.x));
+                case "tick" -> {
+                    positions.processTick(0);
+                    service.processTick(0);
+                    yield "-";
+                }
+                case "door" -> Boolean.toString(positions.getEntitiesInLocation(start).stream().anyMatch(doors::isValidEntity));
+                case "build" -> {
+                    EntityId id = positions.getEntitiesInLocation(start).stream().filter(doors::isValidEntity).findFirst().orElseThrow();
+                    doors.buildDoor(id);
+                    yield Boolean.toString(!entities.getComponent(id, DoorComponent.class).blueprint);
+                }
+                case "toggle" -> {
+                    EntityId id = positions.getEntitiesInLocation(start).stream().filter(doors::isValidEntity).findFirst().orElseThrow();
+                    var door = entities.getComponent(id, DoorComponent.class);
+                    // Same state transition as GameWorldController.interact, without input/render plumbing.
+                    if (door.blueprint || entities.getComponent(id, Owner.class).ownerId != mover.getOwnerId()) yield "false";
+                    entities.setComponent(id, new DoorComponent(door.doorId, !door.locked, false));
+                    yield "true";
+                }
+                case "dig" -> {
+                    var row = new StringBuilder(rows[start.y]);
+                    row.setCharAt(start.x, '.');
+                    rows[start.y] = row.toString();
+                    doorFallListener.onTilesChange(List.of(start));
+                    yield "-";
+                }
+                case "sell" -> Boolean.toString(doors.sellDoor(positions.getEntitiesInLocation(start), mover.getOwnerId()).isPresent());
                 default -> throw new IllegalArgumentException(line);
             };
             assertEquals(input[6], actual, line);
         }
     }
 
+    private DoorsController setupDoors(IMapController map) {
+        var placed = new ArrayList<Thing.Door>();
+        for (int y = 0; y < rows.length; y++) {
+            for (int x = 0; x < rows[y].length(); x++) {
+                char tag = rows[y].charAt(x);
+                if ("DLBCRU".indexOf(tag) < 0) continue;
+                var door = new Thing.Door();
+                door.setPosX(x);
+                door.setPosY(y);
+                door.setDoorId((short) (tag == 'R' ? 2 : 1));
+                door.setPlayerId((short) (tag == 'U' ? 4 : 3));
+                door.setFlag(switch (tag) {
+                    case 'L' -> Thing.Door.DoorFlag.LOCKED;
+                    case 'B' -> Thing.Door.DoorFlag.BLUEPRINT;
+                    default -> Thing.Door.DoorFlag.NONE;
+                });
+                placed.add(door);
+            }
+        }
+        var wooden = DoorFixtures.door((short) 1, 100, 50);
+        var barricade = DoorFixtures.door((short) 2, 100, Door.DoorFlag.IS_BARRICADE);
+        var kwd = stub(IKwdFile.class, (name, args) -> switch (name) {
+            case "getThings" -> placed;
+            case "getDoorById" -> (short) args[0] == 2 ? barricade : wooden;
+            default -> throw new UnsupportedOperationException(name);
+        });
+        var game = stub(IGameController.class, (name, args) -> switch (name) {
+            case "getEntityLookupService" -> positions;
+            default -> throw new UnsupportedOperationException(name);
+        });
+        var level = stub(ILevelInfo.class, (name, args) -> switch (name) {
+            case "getPlayer" -> new Keeper(false, (short) args[0]);
+            default -> throw new UnsupportedOperationException(name);
+        });
+        var sellShare = Variable.MiscVariable.MiscType.ROOM_SELL_VALUE_PERCENTAGE_OF_COST;
+        return new DoorsController(kwd, entities, Map.of(sellShare, DoorFixtures.miscVariable(sellShare, 50)), map, game, level);
+    }
+
     private void setupRooms() {
-        var entities = new DefaultEntityData();
         var objects = stub(IObjectsController.class, (name, args) -> switch (name) {
             case "loadObject" -> entities.createEntity();
             default -> throw new UnsupportedOperationException(name);
@@ -152,6 +230,7 @@ class NavigationParityTest {
             case "getX" -> point.x;
             case "getY" -> point.y;
             case "getIndex" -> point.y * rows[0].length() + point.x;
+            case "getOwnerId" -> (short) 3;
             default -> throw new UnsupportedOperationException(name);
         }));
     }
@@ -164,15 +243,18 @@ class NavigationParityTest {
         return p == null ? "-" : p.x + "," + p.y;
     }
 
-    private record Mover(String type) implements INavigable {
+    private record Mover(String type, PositionSystem positions) implements INavigable {
         @Override public short getOwnerId() {
-            return (short) ((type.equals("enemy") || type.equals("breaker")) ? 4 : 3);
+            return (short) ((type.equals("enemy") || type.equals("breaker") || type.equals("partial")) ? 4 : 3);
         }
         @Override public boolean canFly() { return type.equals("flyer"); }
         @Override public boolean canMoveDiagonally() { return canFly(); }
         @Override public boolean canWalkOnWater() { return type.equals("swimmer"); }
         @Override public boolean canWalkOnLava() { return type.equals("lava"); }
-        @Override public boolean canBreakDoor(EntityId door) { return type.equals("breaker"); }
+        @Override public boolean canBreakDoor(EntityId door) {
+            return type.equals("breaker") || (type.equals("partial") && positions.getEntityLocation(door) != null
+                    && positions.getEntityLocation(door).getLocation().equals(new Point(2, 7)));
+        }
     }
 
     @FunctionalInterface

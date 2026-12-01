@@ -7,6 +7,7 @@
 //!
 //! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ok_assets::kwd::catalog::{object_flag, room_flag, Room, TileConstruction};
@@ -14,7 +15,11 @@ use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::{BridgeTerrainType, KwdFile};
 
+use crate::navigation::ReachabilityCache;
 use crate::researchable::ResearchableType;
+
+mod doors;
+pub use doors::{WorldDoor, WorldDoorId};
 
 pub mod library;
 mod research;
@@ -301,7 +306,7 @@ pub enum RoomObjectLayout {
 /// Порт `AbstractRoomController.getRoomObjectLayout()`.
 pub fn room_object_layout(room_id: u8) -> RoomObjectLayout {
     match room_id {
-        4 => RoomObjectLayout::Isolated,          // Hatchery
+        4 => RoomObjectLayout::Isolated,                         // Hatchery
         10 | 15 => RoomObjectLayout::AllowDiagonalNeighbourOnly, // Workshop, Casino
         _ => RoomObjectLayout::AllowNeighbour,
     }
@@ -470,7 +475,8 @@ pub struct World {
     pub rooms: Vec<RoomInstance>,
     objects: Vec<Option<WorldObject>>,
     libraries: BTreeMap<u32, LibraryStorage>,
-    pub(crate) placed_doors: HashMap<crate::navigation::Point, crate::navigation::PlacedDoor>,
+    doors: doors::WorldDoors,
+    pub(crate) reachability: RefCell<ReachabilityCache>,
     research: WorldResearch,
     ticks_per_sec: u16,
     /// Переменные уровня (MiscVariable по id).
@@ -561,13 +567,10 @@ impl World {
             rooms: Vec::new(),
             objects: Vec::new(),
             libraries: BTreeMap::new(),
-            placed_doors: HashMap::new(),
+            doors: doors::WorldDoors::default(),
+            reachability: RefCell::default(),
             research: WorldResearch::new(kwd, player_ids),
-            ticks_per_sec: kwd
-                .level
-                .as_ref()
-                .map(|l| l.ticks_per_sec)
-                .unwrap_or(30),
+            ticks_per_sec: kwd.level.as_ref().map(|l| l.ticks_per_sec).unwrap_or(30),
             level_variables: kwd
                 .vars
                 .variables
@@ -609,7 +612,7 @@ impl World {
         // Порт `ObjectsController.loadObjects` + `constructObjects` комнат.
         world.load_things_objects(kwd);
         world.construct_room_objects(kwd);
-        world.load_navigation_doors(kwd);
+        world.load_doors(kwd);
 
         Some(world)
     }
@@ -713,10 +716,7 @@ impl World {
                     heart_object(OBJECT_PLUG_ID, 0.0);
                     heart_object(OBJECT_ARCHES_ID, 0.0);
                     heart_object(OBJECT_BIG_STEPS_ID, 0.0);
-                    heart_object(
-                        OBJECT_BIG_STEPS_ID,
-                        -std::f32::consts::TAU / 3.0,
-                    );
+                    heart_object(OBJECT_BIG_STEPS_ID, -std::f32::consts::TAU / 3.0);
                     heart_object(OBJECT_BIG_STEPS_ID, std::f32::consts::TAU / 3.0);
                 }
                 continue;
@@ -852,11 +852,7 @@ impl World {
                             spawned.push(WorldObject {
                                 object_id,
                                 owner_id: room.owner_id,
-                                position: [
-                                    x as f32,
-                                    object_position_y(object_id),
-                                    y as f32,
-                                ],
+                                position: [x as f32, object_position_y(object_id), y as f32],
                                 rotation: 0.0,
                                 library_item: None,
                             });
@@ -877,7 +873,8 @@ impl World {
         if x >= self.width || y >= self.height {
             return None;
         }
-        self.tiles.get(y as usize * self.width as usize + x as usize)
+        self.tiles
+            .get(y as usize * self.width as usize + x as usize)
     }
 
     pub fn tile_mut(&mut self, x: u16, y: u16) -> Option<&mut TileState> {
@@ -888,7 +885,11 @@ impl World {
         self.tiles.get_mut(y as usize * w + x as usize)
     }
 
-    fn terrain<'a>(&self, kwd: &'a KwdFile, tile: &TileState) -> Option<&'a ok_assets::kwd::terrain::Terrain> {
+    fn terrain<'a>(
+        &self,
+        kwd: &'a KwdFile,
+        tile: &TileState,
+    ) -> Option<&'a ok_assets::kwd::terrain::Terrain> {
         kwd.terrain_tiles.as_ref()?.get(&tile.terrain_id)
     }
 
@@ -982,13 +983,7 @@ impl World {
     }
 
     /// Порт `findRoom`: рекурсивный flood-fill по 4 сторонам.
-    fn find_room(
-        &mut self,
-        kwd: &KwdFile,
-        x: u16,
-        y: u16,
-        instance: &mut RoomInstance,
-    ) {
+    fn find_room(&mut self, kwd: &KwdFile, x: u16, y: u16, instance: &mut RoomInstance) {
         let Some(tile) = self.tile(x, y) else {
             return;
         };
@@ -1100,12 +1095,7 @@ impl World {
         let mut wall_points = vec![p];
         let (nx, ny) = next_wall_point(p, direction);
         if nx >= 0 && ny >= 0 && coords.contains(&(nx as u16, ny as u16)) {
-            wall_points.extend(self.get_room_walls(
-                kwd,
-                coords,
-                (nx as u16, ny as u16),
-                direction,
-            ));
+            wall_points.extend(self.get_room_walls(kwd, coords, (nx as u16, ny as u16), direction));
         }
         wall_points
     }
@@ -1125,8 +1115,9 @@ impl World {
         tile.is_at_full_health()
     }
 
-    fn mark_dirty(&mut self, x: u16, y: u16) {
+    fn mark_dirty(&mut self, kwd: &KwdFile, x: u16, y: u16) {
         self.dirty_tiles.push((x, y));
+        self.fall_unsupported_doors(kwd, (x, y));
     }
 
     /// Слить накопленные изменения тайлов (для рендера).
@@ -1255,7 +1246,7 @@ impl World {
             }
             let destroyed_id = t.destroyed_type_terrain_id;
             self.change_terrain(kwd, x, y, destroyed_id);
-            self.mark_dirty(x, y);
+            self.mark_dirty(kwd, x, y);
         }
 
         returned_gold
@@ -1273,7 +1264,7 @@ impl World {
                 .map(|t| t.destroyed_type_terrain_id)
                 .unwrap_or(tile.terrain_id);
             self.change_terrain(kwd, x, y, destroyed_id);
-            self.mark_dirty(x, y);
+            self.mark_dirty(kwd, x, y);
         }
     }
 
@@ -1327,7 +1318,7 @@ impl World {
             if t.has_flag(terrain_flag::SOLID) {
                 self.reinforce_corners(kwd, x, y, player_id);
             }
-            self.mark_dirty(x, y);
+            self.mark_dirty(kwd, x, y);
         }
     }
 
@@ -1381,7 +1372,7 @@ impl World {
             self.change_terrain(kwd, x, y, max_type);
         }
         self.tile_mut(x, y).unwrap().owner_id = player_id;
-        self.mark_dirty(x, y);
+        self.mark_dirty(kwd, x, y);
     }
 
     /// Порт `damageRoom`: урон делится по всем тайлам комнаты.
@@ -1449,7 +1440,7 @@ impl World {
     }
 
     /// Порт `captureRoom`.
-    fn capture_room(&mut self, _kwd: &KwdFile, room_index: u32, player_id: u8) {
+    fn capture_room(&mut self, kwd: &KwdFile, room_index: u32, player_id: u8) {
         let Some(room) = self.rooms.get(room_index as usize).cloned() else {
             return;
         };
@@ -1460,7 +1451,7 @@ impl World {
                 let max = rt.max_health;
                 Self::apply_healing(rt, max);
             }
-            self.mark_dirty(*cx, *cy);
+            self.mark_dirty(kwd, *cx, *cy);
         }
         if let Some(room) = self.rooms.get_mut(room_index as usize) {
             room.owner_id = player_id;
@@ -1481,7 +1472,11 @@ impl World {
         let Some(tile) = self.tile(x, y) else {
             return false;
         };
-        let Some(terrain) = kwd.terrain_tiles.as_ref().and_then(|t| t.get(&tile.terrain_id)) else {
+        let Some(terrain) = kwd
+            .terrain_tiles
+            .as_ref()
+            .and_then(|t| t.get(&tile.terrain_id))
+        else {
             return false;
         };
         if terrain.has_flag(terrain_flag::OWNABLE) && tile.owner_id != player_id {
