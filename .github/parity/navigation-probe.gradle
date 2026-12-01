@@ -1,0 +1,14 @@
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    root.tasks.register('stageNavigationProbe', Copy) {
+        dependsOn root.tasks.named('testClasses')
+        into root.layout.buildDirectory.dir('navigation-probe')
+        from(root.sourceSets.main.output.classesDirs) { into 'classes' }
+        from(root.sourceSets.test.output.classesDirs) {
+            include '**/InstalledNavigationProbe*.class'
+            into 'classes'
+        }
+        // Dependency jars only; the assets subproject is runtimeOnly.
+        from(root.configurations.compileClasspath) { into 'lib' }
+    }
+}

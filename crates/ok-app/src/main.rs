@@ -11,6 +11,7 @@ use ok_assets::kwd::{MapDataType, KwdFile as KwdLevel};
 use ok_assets::wad::WadFile;
 use ok_core::Config;
 
+mod navigation;
 mod research;
 
 fn main() -> ExitCode {
@@ -135,6 +136,7 @@ fn main() -> ExitCode {
             }
         },
         Some("research") => research::run(&rest[1..], &config),
+        Some("navigation") => navigation::run(&rest[1..], &config),
         Some("kmf") => match rest.get(1) {
             Some(w) => cmd_kmf(Path::new(w)),
             None => {
@@ -193,7 +195,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Использование:\n  openkeeper-rs [--dk2 <путь>] [команда]\n\nКоманды:\n  (без команды)      отчёт по EngineTextures.WAD из установки DK2\n  list <wad>         список содержимого архива\n  extract <wad> <имя> <файл>\n  extract-all <wad> <папка>\n  research <уровень.kwd> [<x> <y> <очки>...]"
+        "Использование:\n  openkeeper-rs [--dk2 <путь>] [команда]\n\nКоманды:\n  (без команды)      отчёт по EngineTextures.WAD из установки DK2\n  list <wad>         список содержимого архива\n  extract <wad> <имя> <файл>\n  extract-all <wad> <папка>\n  research <уровень.kwd> [<x> <y> <очки>...]\n  navigation <уровень.kwd> <игрок> <x1> <y1> <x2> <y2> [...]"
     );
     ExitCode::FAILURE
 }
