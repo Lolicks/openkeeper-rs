@@ -1,7 +1,7 @@
 //! Сверка боя существ-не-рабочих с Java-прогоном `CombatParityTest`
 //! (fixtures/combat.trace): кого существо замечает, выбор между боем и
-//! бегством (`shouldFleeOrAttack`), состояние `FIGHT`, удар, потеря сознания
-//! и смерть.
+//! бегством (`shouldFleeOrAttack`), состояние `FIGHT`, удар, потеря сознания,
+//! смерть, отход и бегство.
 
 use std::time::Duration;
 
@@ -277,4 +277,9 @@ fn creatures_fight_in_melee_like_java() {
 #[test]
 fn creatures_faint_and_die_like_java() {
     check("death-");
+}
+
+#[test]
+fn creatures_back_off_and_flee_like_java() {
+    check("flee-");
 }
