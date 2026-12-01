@@ -40,6 +40,7 @@ use ok_assets::kwd::KwdFile;
 
 use super::lair::LAIR_ROOM_ID;
 use super::pay::misc_value;
+use super::research_work::AiState;
 use super::{World, WorldCreature, WorldCreatureId, NEUTRAL_PLAYER_ID};
 
 /// `CreatureMoodSystem.HATCHERY_ROOM_ID`.
@@ -130,10 +131,12 @@ impl WorldCreature {
     }
 }
 
-/// `CreatureMoodSystem.isNeedAngerHeld`: из условий перенесены только
-/// рабочий и Рогатый жнец.
-pub(super) fn is_need_anger_held(def: &Creature) -> bool {
-    def.has_flag(creature_flag::IS_WORKER) || def.has_flag(creature_flag::IS_HORNY)
+/// `CreatureMoodSystem.isNeedAngerHeld`: из условий перенесены рабочий,
+/// Рогатый жнец и бой (`FIGHT`, `BACK_OFF` в `CreatureAi`).
+pub(super) fn is_need_anger_held(def: &Creature, creature: &WorldCreature) -> bool {
+    def.has_flag(creature_flag::IS_WORKER)
+        || def.has_flag(creature_flag::IS_HORNY)
+        || matches!(creature.recorded_state, Some(AiState::Fight | AiState::BackOff))
 }
 
 impl World {
@@ -153,7 +156,7 @@ impl World {
             let Some(def) = kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id)) else {
                 continue;
             };
-            let held = is_need_anger_held(def);
+            let held = is_need_anger_held(def, &self.creatures[index]);
             if !held {
                 self.apply_no_food_anger(kwd, id, def);
             }

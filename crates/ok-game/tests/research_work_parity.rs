@@ -350,6 +350,9 @@ fn replay(fields: &[&str]) -> String {
                     Some(AiState::Work) => "WORK",
                     Some(AiState::Eating) => "EATING",
                     Some(AiState::Sleeping) => "SLEEPING",
+                    Some(AiState::Fight) => "FIGHT",
+                    Some(AiState::Flee) => "FLEE",
+                    Some(AiState::BackOff) => "BACK_OFF",
                     None => "-",
                 })
                 .collect();

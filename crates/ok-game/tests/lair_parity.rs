@@ -221,6 +221,9 @@ fn describe(world: &World, c: &WorldCreature) -> String {
             "SLEEPING@{:.4},{:.4},{:.4}",
             c.pose.position[0], c.pose.position[1], c.pose.rotation
         ),
+        Some(AiState::Fight) => "FIGHT".into(),
+        Some(AiState::Flee) => "FLEE".into(),
+        Some(AiState::BackOff) => "BACK_OFF".into(),
         None => "-".into(),
     };
     let need = c.sleep().map_or_else(|| "-".into(), |sleep| sleep.sleep_need.to_string());

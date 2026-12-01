@@ -133,6 +133,7 @@ impl World {
         }
         let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id));
         let owed = creature.creature_pay.is_some_and(|pay| pay.unpaid > 0);
+        let held = def.is_some_and(|def| super::mood::is_need_anger_held(def, creature));
         let creature = &mut self.creatures[id.0];
         let Some(mood) = creature.mood.as_mut() else { return };
         if !owed {
@@ -140,7 +141,7 @@ impl World {
             return;
         }
         let anger = def.map_or(0, |def| super::CreatureMood::runtime_value(i32::from(def.attributes.anger_no_pay)));
-        if anger != 0 && !def.is_some_and(super::mood::is_need_anger_held) {
+        if anger != 0 && !held {
             mood.add(super::mood::REASON_NO_PAY, anger);
         }
     }

@@ -41,8 +41,8 @@ pub struct WorldCreature {
     pub pose: Pose,
     base_speed: f32,
     movement: Navigable,
-    fighter: bool,
-    navigation: Option<Route>,
+    pub(super) fighter: bool,
+    pub(super) navigation: Option<Route>,
     pub(super) retry: Option<PathRetry>,
     steering: Option<Steering>,
     pub(super) research_work: Option<ResearchWork>,
@@ -91,6 +91,21 @@ pub struct WorldCreature {
     pub(super) falling: bool,
     /// `Objective(KILL_PLAYER, игрок)` взбунтовавшегося существа.
     pub(super) kill_player: Option<u8>,
+    /// `Senses`; только у существ, созданных со здоровьем.
+    pub(super) senses: Option<super::combat::Senses>,
+    /// `Threat.threat` с поправкой на уровень.
+    pub(super) threat: i32,
+    /// `CreatureComponent.fear` с поправкой на уровень.
+    pub(super) fear: i32,
+    /// `Fearless`: флаг `IS_FEARLESS`.
+    pub(super) fearless: bool,
+    /// `CreatureComponent.runSpeed`, без поправки.
+    pub(super) run_speed: f32,
+    pub(super) melee: super::combat::MeleeAttack,
+    /// `AttackTarget`.
+    pub(super) attack_target: Option<WorldCreatureId>,
+    /// `BackOff`.
+    pub(super) back_off: Option<super::combat::BackOff>,
 }
 
 impl WorldCreature {
@@ -283,9 +298,10 @@ impl World {
                 continue;
             };
             let stats = kwd.vars.creature_statistics.get(&i32::from(base.level));
-            let scale = |value: i32, stat| {
-                value * stats.and_then(|s| s.get(&stat)).map_or(100, |s| s.value) / 100
-            };
+            let percent = |stat| stats.and_then(|s| s.get(&stat)).map_or(100, |s| s.value);
+            let scale = |value: i32, stat| value * percent(stat) / 100;
+            // `scaleByLevel(float, int)`
+            let scale_float = |value: f32, stat| value * percent(stat) as f32 / 100.0;
             let maximum = scale(i32::from(def.attributes.hp), 1); // StatType.HEALTH
             let mut current = maximum * base.initial_health / 100;
             let condition = if corpse {
@@ -378,6 +394,22 @@ impl World {
                 mood_job: (f64::NEG_INFINITY, f64::NEG_INFINITY),
                 falling: false,
                 kill_player: None,
+                senses: (condition != CreatureCondition::Dead).then(|| super::combat::Senses {
+                    hear: scale_float(def.attributes.distance_can_hear, 30), // DISTANCE_CAN_HEAR_TILES
+                    see: def.attributes.distance_can_see,
+                }),
+                threat: scale(i32::from(def.attributes.threat), 3), // THREAT
+                fear: scale(i32::from(def.attributes.fear), 2),     // FEAR
+                fearless: def.has_flag(creature_flag::IS_FEARLESS),
+                run_speed: def.attributes.run_speed,
+                melee: super::combat::MeleeAttack {
+                    damage: scale(i32::from(def.melee_damage), 4), // MELEE_DAMAGE
+                    recharge: scale_float(def.melee_recharge, 31),  // MELEE_RECHARGE_TIME_SECONDS
+                    range: def.melee_range,
+                    started_at: None,
+                },
+                attack_target: None,
+                back_off: None,
             });
         }
     }

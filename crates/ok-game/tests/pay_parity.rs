@@ -224,6 +224,9 @@ fn describe(c: &WorldCreature, moody: bool) -> String {
         Some(AiState::Work) => "WORK",
         Some(AiState::Eating) => "EATING",
         Some(AiState::Sleeping) => "SLEEPING",
+        Some(AiState::Fight) => "FIGHT",
+        Some(AiState::Flee) => "FLEE",
+        Some(AiState::BackOff) => "BACK_OFF",
         None => "-",
     };
     let owed = c.creature_pay().map_or_else(

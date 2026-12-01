@@ -24,6 +24,12 @@ pub enum AiState {
     Work,
     Eating,
     Sleeping,
+    /// `FIGHT`.
+    Fight,
+    /// `FLEE`.
+    Flee,
+    /// `BACK_OFF`: напуганный боец отходит от цели.
+    BackOff,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -174,6 +180,9 @@ impl World {
             Some(AiState::Work) => self.work_update(kwd, id, def, time, rng),
             Some(AiState::Eating) => self.eating_update(kwd, id, def, time, rng),
             Some(AiState::Sleeping) => self.sleeping_update(kwd, id, def, time, rng),
+            Some(AiState::Fight) => self.fight_update(kwd, id, def, time, rng),
+            Some(AiState::Flee) => self.flee_update(kwd, id, def, time, rng),
+            Some(AiState::BackOff) => self.back_off_update(kwd, id, def, time, rng),
             _ => self.idle_update(kwd, id, def, time, rng),
         }
         // Состояние сверяется только в конце такта: смены внутри такта
@@ -209,6 +218,14 @@ impl World {
             AiState::Idle => self.idle_enter(kwd, id, def, time, rng),
             AiState::Work => self.navigate_to_assigned_task(kwd, id, time, rng),
             AiState::Eating | AiState::Sleeping => {}
+            // FIGHT.enter: unassingCurrentTask
+            AiState::Fight => self.creatures[id.0].clear_tasks(),
+            // FLEE.enter: unassingCurrentTask и бегство
+            AiState::Flee => {
+                self.creatures[id.0].clear_tasks();
+                self.flee(kwd, id, time, rng);
+            }
+            AiState::BackOff => self.start_back_off(kwd, id, time),
         }
     }
 
@@ -226,23 +243,6 @@ impl World {
         } else if let Some(work) = creature.mood_work {
             self.navigate_to_mood_work(kwd, id, work, time);
         }
-    }
-
-    /// `shouldFleeOrAttack`: из него пока перенесён только `checkSurroundings`.
-    /// Обращение нейтральной сущности сбрасывает автомат самого существа в
-    /// `IDLE`, но результат остаётся false и вызывающее состояние продолжает работу.
-    pub(super) fn should_flee_or_attack(
-        &mut self,
-        kwd: &KwdFile,
-        id: WorldCreatureId,
-        def: &Creature,
-        time: f64,
-        rng: &mut JavaRandom,
-    ) -> bool {
-        if self.check_surroundings(kwd, id) {
-            self.change_state(kwd, id, def, AiState::Idle, time, rng);
-        }
-        false
     }
 
     /// `IDLE.enter`.
@@ -337,10 +337,15 @@ impl World {
     /// радиусе 10. Герой стоит на месте. Дверь врага на пути (`attackDoor`)
     /// пока не перенесена: такое существо остаётся без пути.
     pub(super) fn wander(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, rng: &mut JavaRandom) {
-        let creature = &self.creatures[id.0];
-        if i16::from(creature.owner_id) == GOOD_PLAYER_ID {
+        if i16::from(self.creatures[id.0].owner_id) == GOOD_PLAYER_ID {
             return;
         }
+        self.navigate_to_random_point(kwd, id, time, rng);
+    }
+
+    /// `navigateToRandomPoint`.
+    pub(super) fn navigate_to_random_point(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, rng: &mut JavaRandom) {
+        let creature = &self.creatures[id.0];
         let Some(start) = position_tile(creature.pose.position) else { return };
         let destination = PathFinder::new(self, kwd, self.creature_agent(kwd, creature))
             .find_random_accessible_tile(start, WANDER_RADIUS, rng);

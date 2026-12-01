@@ -68,6 +68,7 @@ jobs:
           OPENKEEPER_LAIR_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/lair.trace
           OPENKEEPER_PAY_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/pay.trace
           OPENKEEPER_MOOD_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/mood.trace
+          OPENKEEPER_COMBAT_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/combat.trace
         run: |
           test_dir=java-reference/src/test/java/toniarts/openkeeper/tools/convert/map
           mkdir -p "$test_dir"

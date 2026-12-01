@@ -206,7 +206,7 @@ impl World {
             let up_and_about = match state {
                 AiState::Sleeping | AiState::Eating => false,
                 AiState::Work => creature.lair_work.is_none() && creature.eat_work.is_none(),
-                AiState::Idle => true,
+                AiState::Idle | AiState::Fight | AiState::Flee | AiState::BackOff => true,
             };
             if cannot_sleep_per_tick != 0
                 && sleep_need > 0

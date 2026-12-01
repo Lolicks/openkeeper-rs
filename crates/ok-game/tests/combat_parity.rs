@@ -1,0 +1,223 @@
+//! Сверка боя существ-не-рабочих с Java-прогоном `CombatParityTest`
+//! (fixtures/combat.trace): кого существо замечает, выбор между боем и
+//! бегством (`shouldFleeOrAttack`) и состояние `FIGHT`.
+
+use std::time::Duration;
+
+use ok_assets::kwd::creatures::{creature_flag, Creature, CreatureAttributes};
+use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
+use ok_assets::kwd::variables::{MiscType, MiscVariable};
+use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+use ok_game::level_simulation::LevelSimulation;
+use ok_game::movement::position_tile;
+use ok_game::world::{AiState, WorldCreature};
+use ok_game::World;
+
+const PLAYERS: [u8; 4] = [1, 2, 3, 4];
+const LAND: u8 = 1;
+const ROCK: u8 = 3;
+
+/// Тип существа из `k=v,...`, по умолчанию как в `CombatParityTest.definition`.
+fn definition(creature_id: u8, spec: &str) -> Creature {
+    let values: std::collections::HashMap<&str, &str> =
+        spec.split(',').filter(|pair| !pair.is_empty()).map(|pair| pair.split_once('=').unwrap()).collect();
+    let get = |key: &str, default: &str| values.get(key).copied().unwrap_or(default).to_string();
+    let mut flags = creature_flag::NOT_TRAIN_WHEN_IDLE | creature_flag::GENERATE_DEAD_BODY;
+    for flag in get("flags", "").split('+') {
+        match flag {
+            "" => {}
+            "flee" => flags |= creature_flag::ALWAYS_FLEE,
+            "evil" => flags |= creature_flag::IS_EVIL,
+            "good" => flags |= creature_flag::IS_GOOD,
+            "horny" => flags |= creature_flag::IS_HORNY,
+            "fearless" => flags |= creature_flag::IS_FEARLESS,
+            "nobody" => flags &= !creature_flag::GENERATE_DEAD_BODY,
+            _ => panic!("неизвестный флаг {flag}"),
+        }
+    }
+    let fight_style = match get("style", "BLITZER").as_str() {
+        "NON_FIGHTER" => 0,
+        "BLITZER" => 1,
+        "BLOCKER" => 2,
+        "FLANKER" => 3,
+        "SUPPORT" => 4,
+        style => panic!("неизвестный стиль {style}"),
+    };
+    Creature {
+        creature_id,
+        flags,
+        fight_style,
+        melee_damage: get("dmg", "10").parse().unwrap(),
+        melee_range: get("range", "1").parse().unwrap(),
+        melee_recharge: get("recharge", "1").parse().unwrap(),
+        shot_delay: get("delay", "0.2").parse().unwrap(),
+        attributes: CreatureAttributes {
+            width: 0.75,
+            hp: get("hp", "100").parse().unwrap(),
+            speed: get("speed", "2").parse().unwrap(),
+            run_speed: get("run", "3").parse().unwrap(),
+            distance_can_see: get("see", "8").parse().unwrap(),
+            distance_can_hear: get("hear", "8").parse().unwrap(),
+            fear: get("fear", "0").parse().unwrap(),
+            threat: get("threat", "0").parse().unwrap(),
+            ..CreatureAttributes::default()
+        },
+        ..Creature::default()
+    }
+}
+
+fn fixture(fields: &[&str]) -> KwdFile {
+    let rows: Vec<&[u8]> = fields[2].split('/').map(str::as_bytes).collect();
+    let (width, height) = (rows[0].len(), rows.len());
+    let misc: Vec<i32> = fields[7].split(',').map(|v| v.parse().unwrap()).collect();
+    let mut kwd = KwdFile {
+        level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+        map: Some(GameMap {
+            width: width as u32,
+            height: height as u32,
+            tiles: rows
+                .iter()
+                .flat_map(|row| {
+                    row.iter().map(|&c| Tile {
+                        terrain_id: if c == b'#' { ROCK } else { LAND },
+                        player_id: match c {
+                            b'.' => 3,
+                            b',' => 4,
+                            _ => 1,
+                        },
+                        bridge: BridgeTerrainType::None,
+                        unknown: 0,
+                    })
+                })
+                .collect(),
+        }),
+        terrain_tiles: Some(
+            [(LAND, terrain_flag::OWNABLE), (ROCK, terrain_flag::SOLID)]
+                .map(|(terrain_id, flags)| (terrain_id, Terrain { terrain_id, flags, ..Terrain::default() }))
+                .into(),
+        ),
+        creatures: Some(
+            fields[6].split(';').enumerate().map(|(i, spec)| ((i + 1) as u8, definition((i + 1) as u8, spec))).collect(),
+        ),
+        things: Some(
+            fields[4]
+                .split(';')
+                .map(|start| {
+                    let parts: Vec<&str> = start.split(':').collect();
+                    let (x, y) = parts[1].split_once(',').unwrap();
+                    let peaceful = parts.last() == Some(&"p");
+                    let initial_health =
+                        parts.get(3).filter(|&&hp| hp != "p").map_or(100, |hp| hp.parse().unwrap());
+                    Thing::KeeperCreature(KeeperCreature {
+                        player_id: parts[0].parse().unwrap(),
+                        base: CreatureThing {
+                            creature_id: parts[2].parse().unwrap(),
+                            pos_x: x.parse().unwrap(),
+                            pos_y: y.parse().unwrap(),
+                            level: 1,
+                            initial_health,
+                            flags: if peaceful { 0 } else { thing_creature_flag::WILL_FIGHT },
+                            ..CreatureThing::default()
+                        },
+                        ..KeeperCreature::default()
+                    })
+                })
+                .collect(),
+        ),
+        ..KwdFile::default()
+    };
+    for (kind, value) in [
+        (MiscType::CreatureCriticalHealthPercentageOfMax, misc[0]),
+        (MiscType::ImpIdleDelayBeforeReevaluationSeconds, misc[1]),
+        (MiscType::CreatureDyingStateDurationSeconds, misc[2]),
+        (MiscType::BackOffMinimumDurationSeconds, misc[3]),
+        (MiscType::BackOffMaximumDurationSeconds, misc[4]),
+    ] {
+        let variable_id = kind.value();
+        kwd.vars.variables.insert(variable_id, MiscVariable { variable_id, value: value as f32, ..MiscVariable::default() });
+    }
+    kwd
+}
+
+/// Тайл, состояние, t<номер цели атаки>, hp<здоровье>, ~<цель пути> и
+/// b<проверки страха>, когда у существа уже есть `BackOff`.
+fn describe(world: &World, c: &WorldCreature) -> String {
+    let (x, y) = position_tile(c.pose.position).unwrap();
+    let state = match c.ai_state() {
+        Some(AiState::Idle) => "IDLE",
+        Some(AiState::Work) => "WORK",
+        Some(AiState::Eating) => "EATING",
+        Some(AiState::Sleeping) => "SLEEPING",
+        Some(AiState::Fight) => "FIGHT",
+        Some(AiState::Flee) => "FLEE",
+        Some(AiState::BackOff) => "BACK_OFF",
+        None => "null",
+    };
+    let target = c.attack_target().map_or_else(
+        || "-".into(),
+        |target| world.creatures().position(|(id, _)| id == target).unwrap().to_string(),
+    );
+    let hp = c.health.map_or_else(|| "-".into(), |health| health.current.to_string());
+    let nav = c.navigation().map_or_else(|| "-".into(), |nav| format!("~{},{}", nav.target.0, nav.target.1));
+    let back_off = c.back_off().map_or_else(String::new, |b| format!(":b{}", b.over_threat_checks));
+    format!("{x},{y}:{state}:t{target}:hp{hp}:{nav}{back_off}")
+}
+
+fn replay(fields: &[&str]) -> String {
+    let kwd = fixture(fields);
+    let ticks: u64 = fields[3].parse().unwrap();
+    let seed: i64 = fields[1].parse().unwrap();
+    let mut world = World::new(&kwd, &PLAYERS).unwrap();
+    world.set_fast_math_seed(seed);
+    let mut simulation = LevelSimulation::new(&world, seed);
+    let mut events = Vec::new();
+    let mut descriptions: Vec<String> = Vec::new();
+    // Ровно `ticks` тактов логики: конец отрезка — на такте, а не после него
+    let elapsed = Duration::from_nanos(ticks * 1_000_000_000 / 30);
+    simulation.advance_to(&mut world, &kwd, elapsed, |tick, world| {
+        if tick > ticks {
+            return;
+        }
+        for (i, (_, c)) in world.creatures().enumerate() {
+            let description = describe(world, c);
+            if descriptions.get(i) != Some(&description) {
+                events.push(format!("{tick} @{i}={description}"));
+                if i < descriptions.len() {
+                    descriptions[i] = description;
+                } else {
+                    descriptions.push(description);
+                }
+            }
+        }
+    });
+    events.join(";")
+}
+
+fn check(prefix: &str) {
+    let mut differences = Vec::new();
+    let mut checked = 0;
+    for line in include_str!("fixtures/combat.trace")
+        .lines()
+        .filter(|s| !s.is_empty() && !s.starts_with('#') && s.starts_with(prefix))
+    {
+        let fields: Vec<_> = line.split('|').collect();
+        let actual = replay(&fields);
+        checked += 1;
+        if actual != fields[5] {
+            differences.push(format!("{} | {actual}", fields[0]));
+        }
+    }
+    assert!(checked > 0, "нет сценариев {prefix}");
+    assert!(differences.is_empty(), "Combat trace mismatches (Rust transitions)\n{}", differences.join("\n"));
+}
+
+#[test]
+fn creatures_notice_enemies_like_java() {
+    check("notice-");
+}
+
+#[test]
+fn creatures_choose_between_fight_and_flight_like_java() {
+    check("decide-");
+}

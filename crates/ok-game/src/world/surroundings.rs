@@ -15,7 +15,7 @@ const DOOR_IS_BARRICADE: u32 = 0x0040;
 
 /// Сущность в индексе `PositionSystem.entitiesByMapTile`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Sensed {
+pub(super) enum Sensed {
     Creature(usize),
     Object(usize),
     Door(WorldDoorId),
@@ -33,7 +33,7 @@ impl World {
     }
 
     /// `PositionSystem.addSensedEntities`: тайлы, до которых доходят чувства.
-    fn sensed_tiles(&self, kwd: &KwdFile, start: Point, range: i32, player_id: u8, over_barricades: bool) -> HashSet<Point> {
+    pub(super) fn sensed_tiles(&self, kwd: &KwdFile, start: Point, range: i32, player_id: u8, over_barricades: bool) -> HashSet<Point> {
         let mut visited = HashSet::new();
         let mut sensed = HashSet::new();
         let mut tiles = vec![start];
@@ -63,7 +63,7 @@ impl World {
 
     /// Сущности на тайлах в том виде, в каком их видит индекс `PositionSystem`
     /// в начале такта: объекты, созданные в этом такте, попадут туда в следующем.
-    fn entities_on(&self, tiles: &HashSet<Point>) -> Vec<Sensed> {
+    pub(super) fn entities_on(&self, tiles: &HashSet<Point>) -> Vec<Sensed> {
         let creatures = self.creatures.iter().enumerate().filter_map(|(index, creature)| {
             let tile = position_tile(creature.pose.position)?;
             tiles.contains(&tile).then_some(Sensed::Creature(index))
@@ -77,7 +77,7 @@ impl World {
         creatures.chain(objects).chain(doors).collect()
     }
 
-    fn sensed_owner(&self, entity: Sensed) -> Option<u8> {
+    pub(super) fn sensed_owner(&self, entity: Sensed) -> Option<u8> {
         match entity {
             Sensed::Creature(index) => Some(self.creatures[index].owner_id),
             Sensed::Object(index) => Some(self.objects[index].as_ref()?.owner_id),
@@ -113,16 +113,10 @@ impl World {
         if owner == NEUTRAL_PLAYER_ID || i16::from(owner) == GOOD_PLAYER_ID {
             return false;
         }
-        // `Senses` есть только у существ с `Health`
-        if creature.health.is_none() {
-            return false;
-        }
+        // `Senses` есть только у существ, созданных с `Health`
+        let Some(senses) = creature.senses.filter(|_| creature.health.is_some()) else { return false };
         let Some(start) = position_tile(creature.pose.position) else { return false };
-        let range = kwd
-            .creatures
-            .as_ref()
-            .and_then(|defs| defs.get(&creature.creature_id))
-            .map_or(0, |def| def.attributes.distance_can_hear.max(def.attributes.distance_can_see) as i32);
+        let range = senses.hear.max(senses.see) as i32;
 
         let sensed = self.entities_on(&self.sensed_tiles(kwd, start, range, owner, true));
         let mut unblocked = None;

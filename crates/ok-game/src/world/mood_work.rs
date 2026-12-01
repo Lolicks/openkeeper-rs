@@ -183,7 +183,7 @@ impl World {
         let creature = &self.creatures[id.0];
         let threshold = CreatureMood::runtime_threshold(i32::from(def.attributes.unhappy_threshold));
         let state = creature.mood.map_or(0, |mood| mood.state(threshold));
-        if state == 0 || is_need_anger_held(def) {
+        if state == 0 || is_need_anger_held(def, creature) {
             return false;
         }
         let (unhappy, angry) = creature.mood_job;

@@ -1,0 +1,863 @@
+//! Бой существ, которые не рабочие: из `CreatureController` — замечание
+//! врага (`getNearestEnemy`, `isNoticed`, `hasLineOfSight` из
+//! `PositionSystem`), выбор между боем и бегством (`shouldFleeOrAttack`,
+//! `isThreatTooHigh`), цель атаки (`getAttackTarget`), страх в бою
+//! (`isScared`, `getFightThreat`), отход (`startBackOff`, `backOff`) и бегство
+//! (`flee`, `FleeDestinationFinder`), а также состояния `FIGHT`, `FLEE` и
+//! `BACK_OFF` (OpenKeeper, GPL-3.0-or-later).
+//!
+//! Не перенесены: сердца подземелий (цель-сердце, бегство к своему сердцу,
+//! ослабление угрозы рядом с ним и стойкость не-бойца у сердца — в Rust нет
+//! положения сердца хранителя), заклинания и выстрелы существ
+//! (`castCorpseSpell`, `castSupportSpell`, `CAST_SPELL`, дальние атакующие в
+//! `hasRoomForAttacker`), `Turncoat`, невидимость, пленники (тюрьма, пытки,
+//! Арена), курица из заклинания, Призыв к оружию (без флага существо всегда
+//! «рядом» с ним), отступление героя в Логово героев и бегство рабочих.
+//!
+//! Набор `getSensedEntities` в Java — `HashSet` по `EntityId`; здесь
+//! сущности идут по порядку индекса `PositionSystem` (существа по номеру,
+//! затем объекты, затем двери). От порядка зависят только равные расстояния
+//! в `findThreatLocation`, сценарии их избегают. Набор не кэшируется на такт,
+//! как в Java: позиции внутри логического такта не меняются.
+
+use ok_assets::kwd::creatures::{creature_flag, Creature};
+use ok_assets::kwd::variables::MiscType;
+use ok_assets::kwd::KwdFile;
+
+use super::pay::misc_value;
+use super::research_work::AiState;
+use super::surroundings::Sensed;
+use super::{World, WorldCreature, WorldCreatureId};
+use crate::movement::{position_tile, PlanePoint, Route, RouteRequest};
+use crate::navigation::{JavaRandom, PathFinder, Point};
+
+/// `CombatRules.MAX_MELEE_ATTACKERS`.
+const MAX_MELEE_ATTACKERS: i32 = 8;
+/// `SCARED_OVER_THREAT_CHECKS`.
+const SCARED_OVER_THREAT_CHECKS: i32 = 3;
+/// `BACK_OFF_RANGE`.
+const BACK_OFF_RANGE: f32 = 2.0;
+/// `FLEE_DISTANCE`.
+const FLEE_DISTANCE: i32 = 7;
+/// `KwdFile.ROOM_DUNGEON_HEART_ID`.
+const ROOM_DUNGEON_HEART_ID: u8 = 5;
+/// `FastMath.QUARTER_PI` (из `float` PI).
+const QUARTER_PI: f32 = 0.25 * std::f32::consts::PI;
+
+/// `OTHER_ALIGNMENT_DISTANCE_FACTOR = (float) Math.sqrt(7 / 8f)`.
+fn other_alignment_distance_factor() -> f32 {
+    f64::from(7.0f32 / 8.0).sqrt() as f32
+}
+
+/// Порт компонента `Senses`; есть только у существ, созданных со здоровьем.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Senses {
+    /// `distanceCanHear` с поправкой на уровень.
+    pub hear: f32,
+    /// `distanceCanSee`, без поправки, как в оригинале.
+    pub see: f32,
+}
+
+/// Порт компонента `CreatureMeleeAttack`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeleeAttack {
+    /// Урон с поправкой на уровень.
+    pub damage: i32,
+    /// Перезарядка в секундах с поправкой на уровень.
+    pub recharge: f32,
+    pub range: f32,
+    /// `attackStartTime` последнего удара.
+    pub started_at: Option<f64>,
+}
+
+/// Порт компонента `BackOff`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BackOff {
+    /// Сколько проверок подряд угроза в бою выше страха (до трёх).
+    pub over_threat_checks: i32,
+    /// Когда отход кончается.
+    pub end_time: f64,
+}
+
+/// `Vector3f.distance`: разности во `float`, сумма квадратов и корень в `double`.
+pub(super) fn java_distance(a: PlanePoint, b: PlanePoint) -> f32 {
+    let dx = f64::from(a[0] - b[0]);
+    let dz = f64::from(a[1] - b[1]);
+    (dx * dx + dz * dz).sqrt() as f32
+}
+
+impl WorldCreature {
+    /// `AttackTarget`: кого существо атакует.
+    pub fn attack_target(&self) -> Option<WorldCreatureId> {
+        self.attack_target
+    }
+
+    /// `BackOff`, если существо уже боялось в бою.
+    pub fn back_off(&self) -> Option<&BackOff> {
+        self.back_off.as_ref()
+    }
+
+    /// `CreatureMeleeAttack`.
+    pub fn melee(&self) -> &MeleeAttack {
+        &self.melee
+    }
+}
+
+/// `FleeDestinationFinder`: куда бежать от угрозы, как в DKII.EXE.
+struct FleeDestinationFinder<'a, T: Fn(i32, i32) -> bool, O: Fn(i32, i32) -> bool> {
+    width: i32,
+    height: i32,
+    tile_check: T,
+    own_floor: O,
+    random: &'a mut JavaRandom,
+}
+
+impl<T: Fn(i32, i32) -> bool, O: Fn(i32, i32) -> bool> FleeDestinationFinder<'_, T, O> {
+    const AREA_SIZE: i32 = 5;
+    const AROUND_TRIES: u32 = 10;
+    const AWAY_TRIES: u32 = 25;
+
+    fn find_away_from(&mut self, creature: (i32, i32), threat: (i32, i32), distance: i32) -> Option<(i32, i32)> {
+        let dx = creature.0 - threat.0;
+        let dy = creature.1 - threat.1;
+        let mut length = f64::from(dx).hypot(f64::from(dy));
+        if length == 0.0 {
+            length = 1.0;
+        }
+        let round = |v: f64| (v + 0.5).floor() as i32;
+        let min_x = clamp(threat.0 + round(f64::from(dx) / length * f64::from(distance)) - Self::AREA_SIZE / 2, self.width);
+        let min_y = clamp(threat.1 + round(f64::from(dy) / length * f64::from(distance)) - Self::AREA_SIZE / 2, self.height);
+        let max_x = clamp(min_x + Self::AREA_SIZE - 1, self.width);
+        let max_y = clamp(min_y + Self::AREA_SIZE - 1, self.height);
+
+        let mut candidates = Vec::new();
+        let mut own_floor_found = false;
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let own = (self.own_floor)(x, y);
+                if own && !own_floor_found {
+                    own_floor_found = true;
+                    candidates.clear();
+                }
+                if (own || !own_floor_found) && (self.tile_check)(x, y) && (x, y) != creature {
+                    candidates.push((x, y));
+                }
+            }
+        }
+        if !candidates.is_empty() {
+            return Some(candidates[self.random.next_int(candidates.len() as u32) as usize]);
+        }
+        if own_floor_found {
+            None
+        } else {
+            self.find_away_from_corner(creature, max_x, max_y)
+        }
+    }
+
+    fn find_away_from_corner(&mut self, creature: (i32, i32), corner_x: i32, corner_y: i32) -> Option<(i32, i32)> {
+        let dx = self.non_zero(corner_x - creature.0);
+        let dy = self.non_zero(corner_y - creature.1);
+        for _ in 0..Self::AWAY_TRIES {
+            let x = creature.0 - dx.signum() * self.random.next_int(dx.unsigned_abs() * 4) as i32;
+            let y = creature.1 - dy.signum() * self.random.next_int(dy.unsigned_abs() * 4) as i32;
+            if self.is_reachable(x, y) {
+                return Some((x, y));
+            }
+        }
+        None
+    }
+
+    fn non_zero(&mut self, value: i32) -> i32 {
+        if value != 0 {
+            value
+        } else if self.random.next_boolean() {
+            1
+        } else {
+            -1
+        }
+    }
+
+    fn is_reachable(&self, x: i32, y: i32) -> bool {
+        x >= 0 && y >= 0 && x < self.width && y < self.height && (self.tile_check)(x, y)
+    }
+
+    fn find_around(&mut self, creature: (i32, i32)) -> Option<(i32, i32)> {
+        for _ in 0..Self::AROUND_TRIES {
+            let x = creature.0 + self.random.next_int(Self::AREA_SIZE as u32) as i32 - Self::AREA_SIZE / 2;
+            let y = creature.1 + self.random.next_int(Self::AREA_SIZE as u32) as i32 - Self::AREA_SIZE / 2;
+            if self.is_reachable(x, y) {
+                return Some((x, y));
+            }
+        }
+        None
+    }
+}
+
+fn clamp(value: i32, size: i32) -> i32 {
+    value.min(size - 1).max(0)
+}
+
+impl World {
+    /// `PositionSystem.getSensedEntities`: всё на тайлах в пределах чувств, кроме самого существа.
+    pub(super) fn sensed_entities(&self, kwd: &KwdFile, id: WorldCreatureId) -> Vec<Sensed> {
+        let creature = &self.creatures[id.0];
+        let Some(senses) = creature.senses else { return Vec::new() };
+        let Some(start) = position_tile(creature.pose.position) else { return Vec::new() };
+        let range = senses.hear.max(senses.see) as i32;
+        let mut sensed = self.entities_on(&self.sensed_tiles(kwd, start, range, creature.owner_id, true));
+        sensed.retain(|&entity| entity != Sensed::Creature(id.0));
+        sensed
+    }
+
+    /// Хранитель игрока и союзы из уровня: `GameController` добавляет каждую
+    /// пару `PlayerAlliance` обоим игрокам, а Rust держит их только в уровне.
+    fn allied_in_level(kwd: &KwdFile, one: u8, two: u8) -> bool {
+        let (one, two) = (i32::from(one), i32::from(two));
+        kwd.vars.player_alliances.iter().any(|a| {
+            let pair = (a.player_id_one, a.player_id_two);
+            pair == (one, two) || pair == (two, one)
+        })
+    }
+
+    /// `Keeper.isEnemy` хранителя нашей стороны; без хранителя — false.
+    fn is_enemy_owner(&self, kwd: &KwdFile, ours: u8, theirs: u8) -> bool {
+        self.keeper(ours)
+            .is_some_and(|keeper| keeper.is_enemy(i16::from(theirs)) && !Self::allied_in_level(kwd, ours, theirs))
+    }
+
+    /// `Keeper.isAlly` хранителя нашей стороны; без хранителя — false.
+    fn is_ally_owner(&self, kwd: &KwdFile, ours: u8, theirs: u8) -> bool {
+        self.keeper(ours)
+            .is_some_and(|keeper| keeper.is_ally(i16::from(theirs)) || Self::allied_in_level(kwd, ours, theirs))
+    }
+
+    fn is_enemy(&self, kwd: &KwdFile, id: WorldCreatureId, entity: Sensed) -> bool {
+        self.sensed_owner(entity)
+            .is_some_and(|owner| self.is_enemy_owner(kwd, self.creatures[id.0].owner_id, owner))
+    }
+
+    fn is_ally(&self, kwd: &KwdFile, id: WorldCreatureId, entity: Sensed) -> bool {
+        self.sensed_owner(entity)
+            .is_some_and(|owner| self.is_ally_owner(kwd, self.creatures[id.0].owner_id, owner))
+    }
+
+    /// `isIncapacitated` для любой сущности: без `Health` — недееспособна.
+    /// `Health` у объекта есть при здоровье в каталоге больше нуля, у двери —
+    /// когда она построена, а не чертёж.
+    fn is_entity_incapacitated(&self, kwd: &KwdFile, entity: Sensed) -> bool {
+        match entity {
+            Sensed::Creature(index) => self.creatures[index].is_incapacitated(),
+            Sensed::Object(index) => !self.objects[index].as_ref().is_some_and(|object| {
+                kwd.objects.as_ref().and_then(|defs| defs.get(&object.object_id)).is_some_and(|def| def.hp > 0)
+            }),
+            Sensed::Door(door) => self.door(door).is_none_or(|door| door.blueprint),
+        }
+    }
+
+    /// `isThreat`: пленников и кур-заклинаний в Rust нет.
+    fn is_threat(&self, kwd: &KwdFile, entity: Sensed) -> bool {
+        !self.is_entity_incapacitated(kwd, entity)
+    }
+
+    /// `getThreat`: компонент `Threat` есть только у существ.
+    fn entity_threat(&self, entity: Sensed) -> i32 {
+        match entity {
+            Sensed::Creature(index) => self.creatures[index].threat,
+            _ => 0,
+        }
+    }
+
+    /// `ThreatSource.isThreateningUs`: не-существо угрожает всегда, существо —
+    /// если атакует нас.
+    fn is_threatening_us(&self, entity: Sensed, us: WorldCreatureId) -> bool {
+        match entity {
+            Sensed::Creature(index) => self.creatures[index].attack_target == Some(us),
+            _ => true,
+        }
+    }
+
+    /// `getFellowFighters`. Ошибка оригинала: у не-существа нет стиля боя
+    /// (`null` не равен `NON_FIGHTER`), поэтому своя построенная дверь или
+    /// объект со здоровьем тоже считаются бойцом рядом.
+    fn fellow_fighters(&self, kwd: &KwdFile, id: WorldCreatureId, sensed: &[Sensed]) -> i32 {
+        sensed
+            .iter()
+            .filter(|&&entity| {
+                self.is_ally(kwd, id, entity)
+                    && !self.is_entity_incapacitated(kwd, entity)
+                    && match entity {
+                        Sensed::Creature(index) => self.creatures[index].fighter,
+                        _ => true,
+                    }
+            })
+            .count() as i32
+    }
+
+    /// `getEnemyThreat`.
+    fn enemy_threat(&self, kwd: &KwdFile, id: WorldCreatureId, sensed: &[Sensed]) -> i32 {
+        sensed
+            .iter()
+            .filter(|&&entity| {
+                self.is_enemy(kwd, id, entity) && self.is_threat(kwd, entity) && self.is_threatening_us(entity, id)
+            })
+            .map(|&entity| self.entity_threat(entity))
+            .sum()
+    }
+
+    /// `getOurThreat`.
+    fn our_threat(&self, kwd: &KwdFile, id: WorldCreatureId, sensed: &[Sensed]) -> i32 {
+        sensed
+            .iter()
+            .filter(|&&entity| self.is_ally(kwd, id, entity) && self.is_threat(kwd, entity))
+            .map(|&entity| self.entity_threat(entity))
+            .sum()
+    }
+
+    /// `isHealthAtCriticalLevel`: `getHealthPercentage` во `float`.
+    fn is_health_at_critical_level(&self, kwd: &KwdFile, id: WorldCreatureId) -> bool {
+        let Some(health) = self.creatures[id.0].health else { return false };
+        let percentage = ((health.current as f32 * 100.0) / health.maximum as f32) as i32;
+        misc_value(kwd, MiscType::CreatureCriticalHealthPercentageOfMax) as f32 > percentage as f32
+    }
+
+    /// `isThreatTooHigh`.
+    fn is_threat_too_high(&self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature) -> bool {
+        let sensed = self.sensed_entities(kwd, id);
+        let creature = &self.creatures[id.0];
+        let always_flee = def.has_flag(creature_flag::ALWAYS_FLEE);
+        let threat_to_us = self.enemy_threat(kwd, id, &sensed);
+        let threat_caused = if always_flee || self.is_health_at_critical_level(kwd, id) {
+            creature.threat
+        } else {
+            self.our_threat(kwd, id, &sensed)
+        };
+        threat_to_us - threat_caused > creature.fear && (self.fellow_fighters(kwd, id, &sensed) == 0 || always_flee)
+    }
+
+    /// Своё целое Сердце подземелья под существом.
+    fn in_own_dungeon_heart(&self, id: WorldCreatureId) -> bool {
+        let creature = &self.creatures[id.0];
+        position_tile(creature.pose.position)
+            .and_then(|(x, y)| self.tile(x, y))
+            .and_then(|tile| tile.room_id)
+            .map(|room| &self.rooms[room as usize])
+            .is_some_and(|room| room.room_id == ROOM_DUNGEON_HEART_ID && room.owner_id == creature.owner_id && !room.destroyed)
+    }
+
+    /// `shouldFleeOrAttack` без сердец, Арены, Призыва к оружию и заклинания
+    /// по трупам. Обращение нейтральной сущности (`checkSurroundings`)
+    /// сбрасывает автомат самого существа в `IDLE`, но решение о бое и
+    /// бегстве всё равно принимается.
+    pub(super) fn should_flee_or_attack(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) -> bool {
+        if self.check_surroundings(kwd, id) {
+            self.change_state(kwd, id, def, AiState::Idle, time, rng);
+        }
+        let fighter = self.creatures[id.0].fighter;
+        let mut in_heart = false;
+        if !self.creatures[id.0].fearless && self.is_threat_too_high(kwd, id, def) {
+            // Боец не бежит со своего целого Сердца; не-боец стоит у сердца
+            // (`isNearOwnHeart`), но положения сердца в Rust нет
+            if !fighter || !self.in_own_dungeon_heart(id) {
+                if self.creatures[id.0].ai_state != Some(AiState::Flee) {
+                    self.change_state(kwd, id, def, AiState::Flee, time, rng);
+                }
+                return true;
+            }
+            in_heart = true;
+        }
+        let target = if fighter || in_heart { self.get_attack_target(kwd, id, def) } else { None };
+        // isNearCallToArms без флага Призыва к оружию всегда true
+        if let Some(target) = target {
+            if fighter || self.is_in_range(id, 1.0, target) {
+                if self.creatures[id.0].ai_state != Some(AiState::Fight) {
+                    self.change_state(kwd, id, def, AiState::Fight, time, rng);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `getDistanceToCreature`.
+    fn distance_to(&self, id: WorldCreatureId, other: WorldCreatureId) -> f32 {
+        java_distance(self.creatures[id.0].pose.position, self.creatures[other.0].pose.position)
+    }
+
+    /// `isInRange`: в пределах дальности или стоим на одном тайле с целью.
+    fn is_in_range(&self, id: WorldCreatureId, range: f32, target: WorldCreatureId) -> bool {
+        let creature = &self.creatures[id.0];
+        range >= self.distance_to(id, target)
+            || (creature.navigation().is_none()
+                && position_tile(creature.pose.position) == position_tile(self.creatures[target.0].pose.position))
+    }
+
+    /// `isWithinAttackDistance`: без заклинаний это дальность ближнего боя.
+    pub(super) fn is_within_attack_distance(&self, id: WorldCreatureId, target: WorldCreatureId) -> bool {
+        self.is_in_range(id, self.creatures[id.0].melee.range, target)
+    }
+
+    /// `hasPathToEntity`.
+    fn has_path_to(&self, kwd: &KwdFile, id: WorldCreatureId, target: WorldCreatureId) -> bool {
+        let creature = &self.creatures[id.0];
+        let (Some(ours), Some(theirs)) =
+            (position_tile(creature.pose.position), position_tile(self.creatures[target.0].pose.position))
+        else {
+            return false;
+        };
+        PathFinder::new(self, kwd, self.creature_agent(kwd, creature)).is_reachable(ours, theirs)
+    }
+
+    /// `isFleeing`: состояние в `CreatureAi`, то есть на конец прошлого такта
+    /// или на момент своего обновления в этом.
+    fn is_fleeing(&self, target: WorldCreatureId) -> bool {
+        self.creatures[target.0].recorded_state == Some(AiState::Flee)
+    }
+
+    /// `getAttackTarget` без Арены и сердец.
+    pub(super) fn get_attack_target(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature) -> Option<WorldCreatureId> {
+        let creature = &self.creatures[id.0];
+        if creature.peaceful {
+            self.creatures[id.0].attack_target = None;
+            return None;
+        }
+        let horny = def.has_flag(creature_flag::IS_HORNY);
+        let keep = creature.attack_target.filter(|&target| {
+            let enemy = Sensed::Creature(target.0);
+            !(self.creatures[target.0].is_incapacitated()
+                || (self.is_fleeing(target) && !horny)
+                || !self.is_enemy(kwd, id, enemy)
+                || self.is_unreachable(kwd, id, target))
+        });
+        if keep.is_some() {
+            return keep;
+        }
+        // getNearestEnemy(true) нужен только для поиска сердца врага
+        let nearest = self.nearest_enemy(kwd, id, def);
+        self.creatures[id.0].attack_target = nearest;
+        nearest
+    }
+
+    /// `isUnreachable`.
+    fn is_unreachable(&self, kwd: &KwdFile, id: WorldCreatureId, target: WorldCreatureId) -> bool {
+        self.creatures[id.0].navigation().is_none()
+            && !self.is_within_attack_distance(id, target)
+            && !self.has_path_to(kwd, id, target)
+    }
+
+    /// `getEntitiesInNoticeRange`: существа на квадрате тайлов вокруг нас,
+    /// x во внешнем цикле. Без `Senses` — ощущаемые (у живых существ Rust
+    /// `Senses` есть всегда, а без них набор пуст).
+    fn creatures_in_notice_range(&self, id: WorldCreatureId) -> Vec<WorldCreatureId> {
+        let creature = &self.creatures[id.0];
+        let (Some(senses), Some((tx, ty))) = (creature.senses, position_tile(creature.pose.position)) else {
+            return Vec::new();
+        };
+        let range = (f64::from(senses.see.max(senses.hear) / other_alignment_distance_factor())).ceil() as f32 as i32;
+        let mut found = Vec::new();
+        for x in i32::from(tx) - range..=i32::from(tx) + range {
+            for y in i32::from(ty) - range..=i32::from(ty) + range {
+                let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) else { continue };
+                if self.tile(x, y).is_none() {
+                    continue;
+                }
+                found.extend(
+                    self.creatures
+                        .iter()
+                        .enumerate()
+                        .filter(|&(index, other)| index != id.0 && position_tile(other.pose.position) == Some((x, y)))
+                        .map(|(index, _)| WorldCreatureId(index)),
+                );
+            }
+        }
+        found
+    }
+
+    /// `getNearestEnemy(false)`: ближайший замеченный враг, но прежде
+    /// ближайший из тех, кто атакует нас.
+    fn nearest_enemy(&self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature) -> Option<WorldCreatureId> {
+        let mut nearest = None;
+        let mut nearest_distance = f32::MAX;
+        let mut attacker = None;
+        let mut attacker_distance = f32::MAX;
+        for other in self.creatures_in_notice_range(id) {
+            if !(self.is_enemy(kwd, id, Sensed::Creature(other.0))
+                && !(self.creatures[other.0].is_incapacitated() || self.is_fleeing(other))
+                && self.is_noticed(kwd, id, def, other)
+                && self.has_room_for_attacker(id, other)
+                && (self.has_path_to(kwd, id, other) || self.is_within_attack_distance(id, other)))
+            {
+                continue;
+            }
+            let distance = self.distance_to(id, other);
+            if distance < nearest_distance {
+                nearest_distance = distance;
+                nearest = Some(other);
+            }
+            if distance < attacker_distance && self.creatures[other.0].attack_target == Some(id) {
+                attacker_distance = distance;
+                attacker = Some(other);
+            }
+        }
+        attacker.or(nearest)
+    }
+
+    /// `isNoticed`: видно ближе дальности зрения по прямой без скалы, слышно
+    /// ближе дальности слуха, если и путь туда (диагональ — полтора шага) короче.
+    fn is_noticed(&self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, other: WorldCreatureId) -> bool {
+        let creature = &self.creatures[id.0];
+        let Some(senses) = creature.senses else { return true };
+        let ours = creature.pose.position;
+        let theirs = self.creatures[other.0].pose.position;
+        let mut distance = java_distance(ours, theirs);
+        let other_alignment = if def.has_flag(creature_flag::IS_GOOD) {
+            creature_flag::IS_EVIL
+        } else {
+            creature_flag::IS_GOOD
+        };
+        let other_def = kwd.creatures.as_ref().and_then(|defs| defs.get(&self.creatures[other.0].creature_id));
+        if other_def.is_some_and(|d| d.has_flag(other_alignment)) {
+            distance *= other_alignment_distance_factor();
+        }
+        if distance < senses.see && self.has_line_of_sight(kwd, ours, theirs) {
+            return true;
+        }
+        if distance >= senses.hear {
+            return false;
+        }
+        let (Some(our_tile), Some(their_tile)) = (position_tile(ours), position_tile(theirs)) else { return false };
+        if our_tile == their_tile {
+            return true;
+        }
+        let Some(path) = PathFinder::new(self, kwd, self.creature_agent(kwd, creature)).find_path(our_tile, their_tile)
+        else {
+            return false;
+        };
+        let mut walk = 0.0f32;
+        let mut previous = our_tile;
+        for &tile in &path.points {
+            let dx = tile.0.abs_diff(previous.0);
+            let dy = tile.1.abs_diff(previous.1);
+            walk += f32::from(dx.max(dy)) + f32::from(dx.min(dy)) / 2.0;
+            previous = tile;
+        }
+        walk < senses.hear
+    }
+
+    /// `PositionSystem.blocksSenses`.
+    fn blocks_senses(&self, kwd: &KwdFile, x: i32, y: i32) -> bool {
+        let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) else { return true };
+        self.tile(x, y).is_none_or(|tile| {
+            self.terrain(kwd, tile)
+                .is_some_and(|t| t.has_flag(ok_assets::kwd::terrain::terrain_flag::SOLID))
+        })
+    }
+
+    /// `PositionSystem.hasLineOfSight`: по линии от тайла к тайлу; через угол
+    /// линию закрывает и любой из двух тайлов возле него (DKII.EXE 0x4512F0).
+    fn has_line_of_sight(&self, kwd: &KwdFile, from: PlanePoint, to: PlanePoint) -> bool {
+        let Some(start) = position_tile(from) else { return false };
+        let (mut x, mut y) = (i32::from(start.0), i32::from(start.1));
+        let dx = to[0] - from[0];
+        let dz = to[1] - from[1];
+        let step_x = if dx > 0.0 { 1 } else { -1 };
+        let step_y = if dz > 0.0 { 1 } else { -1 };
+        let mut edge_x = if dx == 0.0 { f32::MAX } else { ((x as f32 + step_x as f32 * 0.5) - from[0]) / dx };
+        let mut edge_y = if dz == 0.0 { f32::MAX } else { ((y as f32 + step_y as f32 * 0.5) - from[1]) / dz };
+        while edge_x < 1.0 || edge_y < 1.0 {
+            let crosses_x = edge_x <= edge_y;
+            let crosses_y = edge_y <= edge_x;
+            if crosses_x
+                && crosses_y
+                && (self.blocks_senses(kwd, x + step_x, y) || self.blocks_senses(kwd, x, y + step_y))
+            {
+                return false;
+            }
+            if crosses_x {
+                x += step_x;
+                edge_x += 1.0 / dx.abs();
+            }
+            if crosses_y {
+                y += step_y;
+                edge_y += 1.0 / dz.abs();
+            }
+            if self.blocks_senses(kwd, x, y) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `hasRoomForAttacker`: у цели место для восьми атакующих в ближнем бою.
+    /// Дальних атакующих без заклинаний нет.
+    fn has_room_for_attacker(&self, id: WorldCreatureId, target: WorldCreatureId) -> bool {
+        let mut melee = 0;
+        for (index, attacker) in self.creatures.iter().enumerate() {
+            if attacker.attack_target != Some(target) {
+                continue;
+            }
+            if index == id.0 {
+                return true;
+            }
+            melee += 1;
+        }
+        melee < MAX_MELEE_ATTACKERS
+    }
+
+    /// `isScared`: три проверки подряд с угрозой в бою выше страха.
+    pub(super) fn is_scared(&mut self, kwd: &KwdFile, id: WorldCreatureId) -> bool {
+        let creature = &self.creatures[id.0];
+        let back_off = creature.back_off;
+        let mut checks = 0;
+        if !creature.fearless && self.fight_threat(kwd, id) > creature.fear {
+            checks = back_off.map_or(1, |b| b.over_threat_checks + 1).min(SCARED_OVER_THREAT_CHECKS);
+        }
+        if back_off.is_none_or(|b| b.over_threat_checks != checks) {
+            self.creatures[id.0].back_off =
+                Some(BackOff { over_threat_checks: checks, end_time: back_off.map_or(0.0, |b| b.end_time) });
+        }
+        checks >= SCARED_OVER_THREAT_CHECKS
+    }
+
+    /// `getFightThreat`: враг делит свою угрозу поровну между своей целью и
+    /// теми, кто атакует его. Ослабления рядом с сердцем нет: нет сердца.
+    fn fight_threat(&self, kwd: &KwdFile, id: WorldCreatureId) -> i32 {
+        let our_target = self.creatures[id.0].attack_target;
+        let mut enemies: Vec<WorldCreatureId> = self
+            .creatures
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.attack_target == Some(id))
+            .map(|(index, _)| WorldCreatureId(index))
+            .collect();
+        if let Some(target) = our_target {
+            if !enemies.contains(&target) {
+                enemies.push(target);
+            }
+        }
+        let mut threat = 0;
+        for enemy in enemies {
+            let enemy_target = self.creatures[enemy.0].attack_target;
+            let shares = i32::from(enemy_target == Some(id)) + i32::from(our_target == Some(enemy));
+            let entity = Sensed::Creature(enemy.0);
+            if shares > 0 && self.is_enemy(kwd, id, entity) && self.is_threat(kwd, entity) {
+                let opponents = self.creatures.iter().filter(|c| c.attack_target == Some(enemy)).count() as i32
+                    + i32::from(enemy_target.is_some());
+                threat += shares * (self.creatures[enemy.0].threat / opponents);
+            }
+        }
+        threat
+    }
+
+    /// `startBackOff`: чем сильнее страх, тем раньше конец отхода; от того,
+    /// кто догонит, не отходят. Длительности в тактах, хоть и названы секундами.
+    pub(super) fn start_back_off(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
+        let creature = &self.creatures[id.0];
+        let fear = creature.fear;
+        let mut turns = 0;
+        if let Some(target) = creature.attack_target {
+            if fear > 0 && creature.fighter && self.creatures[target.0].run_speed <= creature.run_speed {
+                let minimum = misc_value(kwd, MiscType::BackOffMinimumDurationSeconds) as f32 as i32;
+                let maximum = misc_value(kwd, MiscType::BackOffMaximumDurationSeconds) as f32 as i32;
+                turns = minimum + (maximum - minimum) * (4 - (self.fight_threat(kwd, id) / fear).min(4));
+            }
+        }
+        let checks = creature.back_off.map_or(0, |b| b.over_threat_checks);
+        let tps = f64::from(self.logic_ticks_per_second());
+        self.creatures[id.0].back_off = Some(BackOff { over_threat_checks: checks, end_time: time + f64::from(turns) / tps });
+    }
+
+    /// `isBackOffOver`.
+    fn is_back_off_over(&self, id: WorldCreatureId, time: f64) -> bool {
+        self.creatures[id.0].back_off.is_none_or(|b| b.end_time <= time)
+    }
+
+    /// `backOff`: вне досягаемости цели существо стоит, иначе отступает на
+    /// тайл прямо от неё или вдоль стены за спиной (DK II 0x4602E0).
+    fn back_off_step(&mut self, kwd: &KwdFile, id: WorldCreatureId) -> bool {
+        let creature = &self.creatures[id.0];
+        let Some(target) = creature.attack_target else { return false };
+        let target_position = self.creatures[target.0].pose.position;
+        let position = creature.pose.position;
+        let range = BACK_OFF_RANGE.max(self.creatures[target.0].melee.range);
+        let dx = position[0] - target_position[0];
+        let dz = position[1] - target_position[1];
+        if dx * dx + dz * dz > range * range * 5.0 / 4.0 {
+            self.creatures[id.0].stop_navigation();
+            return true;
+        }
+        if creature.navigation().is_some() {
+            return true;
+        }
+        let Some(tile) = position_tile(position) else { return false };
+        let face = position_tile(target_position);
+        let round = |v: f32| (v + 0.5).floor() as i32;
+        let direction = round((f64::from(dz).atan2(f64::from(dx)) as f32) / QUARTER_PI);
+        let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
+        for turn in [0, 1, -1, 2, -2] {
+            let angle = (direction + turn) as f32 * QUARTER_PI;
+            let step_x = i32::from(tile.0) + round(f64::from(angle).cos() as f32);
+            let step_y = i32::from(tile.1) + round(f64::from(angle).sin() as f32);
+            let (Ok(step_x), Ok(step_y)) = (u16::try_from(step_x), u16::try_from(step_y)) else { continue };
+            let step = (step_x, step_y);
+            if let Some(path) = pathfinder.find_path(tile, step) {
+                let waypoints = path.points.iter().map(|&(x, y)| [f32::from(x), f32::from(y)]).collect();
+                self.creatures[id.0].navigation = Some(Route { target: step, face, waypoints });
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `navigateToAttackTarget`: туда, где цель сейчас.
+    fn navigate_to_attack_target(&mut self, kwd: &KwdFile, id: WorldCreatureId, target: WorldCreatureId, time: f64) {
+        let Some(destination) = position_tile(self.creatures[target.0].pose.position) else { return };
+        let creature = &self.creatures[id.0];
+        if creature.navigation().is_some_and(|nav| nav.target == destination) {
+            return;
+        }
+        if Some(destination) != position_tile(creature.pose.position) {
+            let request = RouteRequest { target: destination, face: None, work_position: None };
+            self.navigate_creature(kwd, id, request, time);
+        }
+    }
+
+    /// `flee`: от ближайшей угрозы, а без неё — в случайную точку (к своему
+    /// сердцу Rust не бежит: положения сердца нет).
+    pub(super) fn flee(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, rng: &mut JavaRandom) {
+        match self.find_threat_location(kwd, id) {
+            Some(threat) => self.flee_from(kwd, id, threat, time),
+            None => self.navigate_to_random_point(kwd, id, time, rng),
+        }
+    }
+
+    /// `findThreatLocation`: тайл ближайшей ощущаемой угрозы нам.
+    fn find_threat_location(&self, kwd: &KwdFile, id: WorldCreatureId) -> Option<Point> {
+        let ours = position_tile(self.creatures[id.0].pose.position)?;
+        let distance = |p: Point| {
+            let dx = f64::from(p.0) - f64::from(ours.0);
+            let dy = f64::from(p.1) - f64::from(ours.1);
+            (dx * dx + dy * dy).sqrt()
+        };
+        let mut nearest: Option<Point> = None;
+        for entity in self.sensed_entities(kwd, id) {
+            if !(self.is_enemy(kwd, id, entity)
+                && self.is_threat(kwd, entity)
+                && self.entity_threat(entity) > 0
+                && self.is_threatening_us(entity, id))
+            {
+                continue;
+            }
+            let Some(tile) = self.sensed_tile(entity) else { continue };
+            if nearest.is_none_or(|n| distance(tile) < distance(n)) {
+                nearest = Some(tile);
+            }
+        }
+        nearest
+    }
+
+    fn sensed_tile(&self, entity: Sensed) -> Option<Point> {
+        match entity {
+            Sensed::Creature(index) => position_tile(self.creatures[index].pose.position),
+            Sensed::Object(index) => {
+                let object = self.objects[index].as_ref()?;
+                position_tile([object.position[0], object.position[2]])
+            }
+            Sensed::Door(door) => Some(self.door(door)?.point),
+        }
+    }
+
+    /// `fleeFrom`. В Java `FleeDestinationFinder` берёт незасеянный
+    /// `ThreadLocalRandom`; здесь его заменяет отдельный `flee_random`, не
+    /// трогающий общие генераторы. Сценарии оставляют один вариант.
+    fn flee_from(&mut self, kwd: &KwdFile, id: WorldCreatureId, threat: Point, time: f64) {
+        let Some(ours) = position_tile(self.creatures[id.0].pose.position) else { return };
+        let owner = self.creatures[id.0].owner_id;
+        let mut random = std::mem::replace(&mut self.flee_random, JavaRandom::new(0));
+        let creature = &self.creatures[id.0];
+        let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
+        let destination = {
+            let mut finder = FleeDestinationFinder {
+                width: i32::from(self.width),
+                height: i32::from(self.height),
+                tile_check: |x: i32, y: i32| pathfinder.is_reachable(ours, (x as u16, y as u16)),
+                own_floor: |x: i32, y: i32| {
+                    self.tile(x as u16, y as u16).is_some_and(|tile| {
+                        tile.owner_id == owner
+                            && !self
+                                .terrain(kwd, tile)
+                                .is_some_and(|t| t.has_flag(ok_assets::kwd::terrain::terrain_flag::SOLID))
+                    })
+                },
+                random: &mut random,
+            };
+            let ours = (i32::from(ours.0), i32::from(ours.1));
+            finder
+                .find_away_from(ours, (i32::from(threat.0), i32::from(threat.1)), FLEE_DISTANCE)
+                .or_else(|| finder.find_around(ours))
+        };
+        self.flee_random = random;
+        if let Some((x, y)) = destination {
+            let request = RouteRequest { target: (x as u16, y as u16), face: None, work_position: None };
+            self.navigate_creature(kwd, id, request, time);
+        }
+    }
+
+    /// `FIGHT.update`: без цели — `IDLE`, напуганный отходит (`BACK_OFF`),
+    /// в досягаемости останавливается и бьёт, иначе идёт к цели.
+    pub(super) fn fight_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+        let Some(target) = self.get_attack_target(kwd, id, def) else {
+            self.change_state(kwd, id, def, AiState::Idle, time, rng);
+            return;
+        };
+        if self.is_scared(kwd, id) {
+            self.change_state(kwd, id, def, AiState::BackOff, time, rng);
+            return;
+        }
+        if self.is_within_attack_distance(id, target) {
+            self.creatures[id.0].stop_navigation();
+            self.execute_attack(kwd, id, def, target, time, rng);
+        } else {
+            self.navigate_to_attack_target(kwd, id, target, time);
+        }
+    }
+
+    /// `executeAttack`: пока не перенесён (следующий шаг).
+    fn execute_attack(
+        &mut self,
+        _kwd: &KwdFile,
+        _id: WorldCreatureId,
+        _def: &Creature,
+        _target: WorldCreatureId,
+        _time: f64,
+        _rng: &mut JavaRandom,
+    ) {
+    }
+
+    /// `FLEE.update`: по истечении времени состояния существо пересматривает
+    /// бой и бегство.
+    pub(super) fn flee_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+        let delay = misc_value(kwd, MiscType::ImpIdleDelayBeforeReevaluationSeconds);
+        if delay < time - self.creatures[id.0].state_started_at && !self.should_flee_or_attack(kwd, id, def, time, rng) {
+            self.change_state(kwd, id, def, AiState::Idle, time, rng);
+        }
+    }
+
+    /// `BACK_OFF.update`: время вышло или отступать некуда — бегство,
+    /// страх прошёл или цели нет — снова бой.
+    pub(super) fn back_off_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+        if self.is_back_off_over(id, time) {
+            self.change_state(kwd, id, def, AiState::Flee, time, rng);
+        } else if !self.is_scared(kwd, id) || self.get_attack_target(kwd, id, def).is_none() {
+            self.change_state(kwd, id, def, AiState::Fight, time, rng);
+        } else if !self.back_off_step(kwd, id) {
+            self.change_state(kwd, id, def, AiState::Flee, time, rng);
+        }
+    }
+}

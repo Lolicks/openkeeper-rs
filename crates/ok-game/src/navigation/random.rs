@@ -16,6 +16,11 @@ impl JavaRandom {
         (self.0 >> (48 - bits)) as u32
     }
 
+    /// `Random.nextBoolean`.
+    pub fn next_boolean(&mut self) -> bool {
+        self.next(1) != 0
+    }
+
     pub fn next_float(&mut self) -> f32 {
         self.next(24) as f32 / (1u32 << 24) as f32
     }

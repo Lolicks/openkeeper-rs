@@ -47,6 +47,8 @@ pub use pay::{CreaturePay, PayWork, MAX_COLLECTION_ATTEMPTS};
 pub mod library;
 mod research;
 mod research_work;
+mod combat;
+pub use combat::{BackOff, MeleeAttack, Senses};
 mod surroundings;
 
 use library::{LibraryItem, LibraryStorage, LIBRARY_ROOM_ID, OBJECT_BOOKCASE_ID};
@@ -535,6 +537,9 @@ pub struct World {
     /// броски работ настроения, `Sulk`). В Java он засеян временем; здесь —
     /// нулём, засев задаёт `set_fast_math_seed`.
     fast_math: crate::navigation::JavaRandom,
+    /// Замена незасеянного `ThreadLocalRandom` из `FleeDestinationFinder`:
+    /// отдельный генератор, чтобы бегство не сдвигало общие.
+    flee_random: crate::navigation::JavaRandom,
     pub(crate) reachability: RefCell<ReachabilityCache>,
     research: WorldResearch,
     ticks_per_sec: u16,
@@ -639,6 +644,7 @@ impl World {
             treasuries: treasury::Treasuries::default(),
             research_only: false,
             fast_math: crate::navigation::JavaRandom::new(0),
+            flee_random: crate::navigation::JavaRandom::new(0),
             reachability: RefCell::default(),
             research: WorldResearch::new(kwd, player_ids),
             ticks_per_sec: kwd.level.as_ref().map(|l| l.ticks_per_sec).unwrap_or(30),
