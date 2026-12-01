@@ -52,7 +52,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * Fields: name|seed|map rows separated by / (# rock, . land of player 3, , land of player 4)|ticks|
  * creatures owner:x,y:type[:health %][:p] separated by ; (p: placed without WILL_FIGHT, Peaceful)|expected|
  * creature types separated by ;, each k=v,... (hp, see, hear, fear, threat, dmg, range, recharge, delay, frames, fps,
- * start, end, speed, run, style, flags as flee+evil+good+horny+fearless+onlyhorny+nobody)|
+ * start, end, swipe (frames of SWIPE, sets RANDOM_SWIPE), speed, run, style, flags as flee+evil+good+horny+fearless+onlyhorny+nobody)|
  * critical health %,flee time,dying time,back off minimum,back off maximum.
  */
 class CombatParityTest {
@@ -315,6 +315,14 @@ class CombatParityTest {
             if (values.containsKey("end")) {
                 artFlags.add(ArtResource.ArtResourceFlag.HAS_END_ANIMATION);
                 art.setData(ArtResource.KEY_END_AF, Integer.parseInt(values.get("end")));
+            }
+            if (values.containsKey("swipe")) {
+                artFlags.add(ArtResource.ArtResourceFlag.RANDOM_SWIPE);
+                var swipe = new ArtResource();
+                swipe.setData(ArtResource.KEY_FRAMES, Integer.parseInt(values.get("swipe")));
+                swipe.setData(ArtResource.KEY_FPS, Integer.parseInt(values.getOrDefault("fps", "25")));
+                swipe.setFlags(EnumSet.noneOf(ArtResource.ArtResourceFlag.class));
+                creature.setAnimation(Creature.AnimationType.SWIPE, swipe);
             }
             art.setFlags(artFlags);
             creature.setAnimation(Creature.AnimationType.MELEE_ATTACK, art);

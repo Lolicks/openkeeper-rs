@@ -102,6 +102,8 @@ pub struct WorldCreature {
     /// `CreatureComponent.runSpeed`, без поправки.
     pub(super) run_speed: f32,
     pub(super) melee: super::combat::MeleeAttack,
+    /// `MeleeHit`: удар, который ещё не достиг цели.
+    pub(super) melee_hit: Option<super::combat::MeleeHit>,
     /// `AttackTarget`.
     pub(super) attack_target: Option<WorldCreatureId>,
     /// `BackOff`.
@@ -407,7 +409,9 @@ impl World {
                     recharge: scale_float(def.melee_recharge, 31),  // MELEE_RECHARGE_TIME_SECONDS
                     range: def.melee_range,
                     started_at: None,
+                    swipe: false,
                 },
+                melee_hit: None,
                 attack_target: None,
                 back_off: None,
             });

@@ -48,7 +48,7 @@ pub mod library;
 mod research;
 mod research_work;
 mod combat;
-pub use combat::{BackOff, MeleeAttack, Senses};
+pub use combat::{BackOff, MeleeAttack, MeleeHit, Senses};
 mod surroundings;
 
 use library::{LibraryItem, LibraryStorage, LIBRARY_ROOM_ID, OBJECT_BOOKCASE_ID};

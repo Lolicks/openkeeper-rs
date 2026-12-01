@@ -18,7 +18,7 @@
 //! `processDeath`), отсчёт до смерти без сознания и вынос раненого (существо
 //! без сознания лишь теряет `Damage`), выпадение золота (`dropLoot`) при
 //! потере сознания, яд, тюрьма и пытки, `HealthGain` ловушек, задержка атак
-//! тяжело раненного, событие `CREATURE_HURT` и продление оглушения
+//! заклинаний тяжело раненного, событие `CREATURE_HURT` и продление оглушения
 //! (`extendStun`), неуязвимость (`Invulnerable`) и множители урона
 //! вселения, брони, заморозки и оглушения (их состояний в Rust нет).
 
@@ -74,6 +74,21 @@ impl WorldCreature {
         (i64::from(amount) * multiplier / 128).min(i64::from(i32::MAX)) as i32
     }
 
+    /// `HealthSystem.delayAttacksWhenBadlyHurt`: у не-рабочего со здоровьем
+    /// ниже 20 % начало последнего удара каждый такт сдвигается на полтакта.
+    /// Как в оригинале, копия `CreatureMeleeAttack` с новым временем теряет
+    /// `swipe` (конструктор его не переносит), и идущий замах дальше
+    /// считается по анимации `MELEE_ATTACK`. Заклинаний в Rust нет.
+    fn delay_attacks_when_badly_hurt(&mut self, health: crate::movement::Health, tpf: f32) {
+        if self.worker || health.current >= health.maximum.wrapping_mul(20) / 100 {
+            return;
+        }
+        if let Some(started_at) = self.melee.started_at {
+            self.melee.started_at = Some(started_at + f64::from(tpf) / 2.0);
+            self.melee.swipe = false;
+        }
+    }
+
     /// `CreatureController.isIncapacitated`: без здоровья, без сознания, спит
     /// в логове или падает (`CreatureFall`). Рука в Rust не моделируется.
     pub(super) fn is_incapacitated(&self) -> bool {
@@ -92,7 +107,7 @@ impl World {
     }
 
     /// `HealthSystem.processTick` для существ, по возрастанию `EntityId`.
-    pub(super) fn tick_health(&mut self, kwd: &KwdFile, time: f64) {
+    pub(super) fn tick_health(&mut self, kwd: &KwdFile, time: f64, tpf: f32) {
         let tps = i32::from(self.logic_ticks_per_second());
         let in_lair = misc_value(kwd, MiscType::ModifyHealthOfCreatureInLairPerSecond) as i32;
         for index in 0..self.creatures.len() {
@@ -104,6 +119,7 @@ impl World {
                 creature.damage = None;
                 continue;
             }
+            creature.delay_attacks_when_badly_hurt(health, tpf);
             let change = self.health_change(kwd, id, time, tps, in_lair);
             if change == 0 {
                 continue;

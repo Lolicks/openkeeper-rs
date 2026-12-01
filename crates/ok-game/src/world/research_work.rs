@@ -30,6 +30,8 @@ pub enum AiState {
     Flee,
     /// `BACK_OFF`: напуганный боец отходит от цели.
     BackOff,
+    /// `MELEE_ATTACK`: замах и удар ближнего боя.
+    MeleeAttack,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,7 +77,7 @@ impl World {
         // PayDaySystem идёт после CreatureSleepSystem и до PlayerSpellbookSystem
         self.tick_pay_day(kwd, time);
         // HealthSystem идёт после PayDaySystem и до PlayerSpellbookSystem
-        self.tick_health(kwd, time);
+        self.tick_health(kwd, time, tpf);
         self.tick_stored_books();
         // GameLoopManager: ChickenSpawnSystem идёт до CreatureAiSystem
         self.tick_chicken_spawn(kwd, time, tpf, rng);
@@ -183,6 +185,7 @@ impl World {
             Some(AiState::Fight) => self.fight_update(kwd, id, def, time, rng),
             Some(AiState::Flee) => self.flee_update(kwd, id, def, time, rng),
             Some(AiState::BackOff) => self.back_off_update(kwd, id, def, time, rng),
+            Some(AiState::MeleeAttack) => self.melee_attack_update(kwd, id, def, time, rng),
             _ => self.idle_update(kwd, id, def, time, rng),
         }
         // Состояние сверяется только в конце такта: смены внутри такта
@@ -213,11 +216,15 @@ impl World {
             // SLEEPING.exit: stopRecuperating (и показ кровати)
             creature.recuperating = None;
         }
+        if creature.ai_state == Some(AiState::MeleeAttack) {
+            // MELEE_ATTACK.exit: cancelMeleeHit
+            creature.melee_hit = None;
+        }
         creature.ai_state = Some(state);
         match state {
             AiState::Idle => self.idle_enter(kwd, id, def, time, rng),
             AiState::Work => self.navigate_to_assigned_task(kwd, id, time, rng),
-            AiState::Eating | AiState::Sleeping => {}
+            AiState::Eating | AiState::Sleeping | AiState::MeleeAttack => {}
             // FIGHT.enter: unassingCurrentTask
             AiState::Fight => self.creatures[id.0].clear_tasks(),
             // FLEE.enter: unassingCurrentTask и бегство

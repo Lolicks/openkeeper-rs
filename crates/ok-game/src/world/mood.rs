@@ -132,11 +132,11 @@ impl WorldCreature {
 }
 
 /// `CreatureMoodSystem.isNeedAngerHeld`: из условий перенесены рабочий,
-/// Рогатый жнец и бой (`FIGHT`, `BACK_OFF` в `CreatureAi`).
+/// Рогатый жнец и бой (`FIGHT`, `MELEE_ATTACK`, `BACK_OFF` в `CreatureAi`).
 pub(super) fn is_need_anger_held(def: &Creature, creature: &WorldCreature) -> bool {
     def.has_flag(creature_flag::IS_WORKER)
         || def.has_flag(creature_flag::IS_HORNY)
-        || matches!(creature.recorded_state, Some(AiState::Fight | AiState::BackOff))
+        || matches!(creature.recorded_state, Some(AiState::Fight | AiState::MeleeAttack | AiState::BackOff))
 }
 
 impl World {

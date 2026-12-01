@@ -4,7 +4,8 @@
 
 use std::time::Duration;
 
-use ok_assets::kwd::creatures::{creature_flag, Creature, CreatureAttributes};
+use ok_assets::kwd::art::{art_resource_flag, ArtResource, ArtResourceData, ArtResourceType};
+use ok_assets::kwd::creatures::{animation_type, creature_flag, Creature, CreatureAttributes};
 use ok_assets::kwd::terrain::{terrain_flag, Terrain};
 use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
 use ok_assets::kwd::variables::{MiscType, MiscVariable};
@@ -32,6 +33,7 @@ fn definition(creature_id: u8, spec: &str) -> Creature {
             "good" => flags |= creature_flag::IS_GOOD,
             "horny" => flags |= creature_flag::IS_HORNY,
             "fearless" => flags |= creature_flag::IS_FEARLESS,
+            "onlyhorny" => flags |= creature_flag::ONLY_ATTACKABLE_BY_HORNY,
             "nobody" => flags &= !creature_flag::GENERATE_DEAD_BODY,
             _ => panic!("неизвестный флаг {flag}"),
         }
@@ -44,8 +46,41 @@ fn definition(creature_id: u8, spec: &str) -> Creature {
         "SUPPORT" => 4,
         style => panic!("неизвестный стиль {style}"),
     };
+    // Анимация замаха: frames/fps, start/end — части до и после, swipe —
+    // кадры анимации SWIPE с флагом RANDOM_SWIPE
+    let fps: u32 = get("fps", "25").parse().unwrap();
+    let art = |frames: u32, flags: u32, start_af: Option<u8>, end_af: Option<u8>| ArtResource {
+        name: "swing".into(),
+        flags,
+        type_raw: 0,
+        r#type: Some(ArtResourceType::AnimatingMesh),
+        sometimes_one: 0,
+        start_af,
+        end_af,
+        unknown_n: None,
+        data: ArtResourceData::AnimatingMesh { frames, fps, start_dist: 0, end_dist: 0 },
+    };
+    let mut animations = std::collections::HashMap::new();
+    let frames: u32 = get("frames", "0").parse().unwrap();
+    if frames > 0 {
+        let start = values.get("start").map(|v| v.parse::<u8>().unwrap());
+        let end = values.get("end").map(|v| v.parse::<u8>().unwrap());
+        let mut art_flags = 0;
+        if start.is_some() {
+            art_flags |= art_resource_flag::HAS_START_ANIMATION;
+        }
+        if end.is_some() {
+            art_flags |= art_resource_flag::HAS_END_ANIMATION;
+        }
+        if let Some(swipe) = values.get("swipe") {
+            art_flags |= art_resource_flag::RANDOM_SWIPE;
+            animations.insert(animation_type::SWIPE, Some(art(swipe.parse().unwrap(), 0, None, None)));
+        }
+        animations.insert(animation_type::MELEE_ATTACK, Some(art(frames, art_flags, start, end)));
+    }
     Creature {
         creature_id,
+        animations,
         flags,
         fight_style,
         melee_damage: get("dmg", "10").parse().unwrap(),
@@ -152,6 +187,7 @@ fn describe(world: &World, c: &WorldCreature) -> String {
         Some(AiState::Fight) => "FIGHT",
         Some(AiState::Flee) => "FLEE",
         Some(AiState::BackOff) => "BACK_OFF",
+        Some(AiState::MeleeAttack) => "MELEE_ATTACK",
         None => "null",
     };
     let target = c.attack_target().map_or_else(
@@ -220,4 +256,9 @@ fn creatures_notice_enemies_like_java() {
 #[test]
 fn creatures_choose_between_fight_and_flight_like_java() {
     check("decide-");
+}
+
+#[test]
+fn creatures_fight_in_melee_like_java() {
+    check("melee-");
 }

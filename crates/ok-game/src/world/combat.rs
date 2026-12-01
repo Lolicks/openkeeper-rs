@@ -3,16 +3,20 @@
 //! `PositionSystem`), выбор между боем и бегством (`shouldFleeOrAttack`,
 //! `isThreatTooHigh`), цель атаки (`getAttackTarget`), страх в бою
 //! (`isScared`, `getFightThreat`), отход (`startBackOff`, `backOff`) и бегство
-//! (`flee`, `FleeDestinationFinder`), а также состояния `FIGHT`, `FLEE` и
-//! `BACK_OFF` (OpenKeeper, GPL-3.0-or-later).
+//! (`flee`, `FleeDestinationFinder`), удар ближнего боя (`executeAttack`,
+//! `releaseMeleeHit`, `getMeleeDamageTaken`, `CombatRules`), а также
+//! состояния `FIGHT`, `FLEE`, `BACK_OFF` и `MELEE_ATTACK` (OpenKeeper,
+//! GPL-3.0-or-later).
 //!
 //! Не перенесены: сердца подземелий (цель-сердце, бегство к своему сердцу,
 //! ослабление угрозы рядом с ним и стойкость не-бойца у сердца — в Rust нет
 //! положения сердца хранителя), заклинания и выстрелы существ
 //! (`castCorpseSpell`, `castSupportSpell`, `CAST_SPELL`, дальние атакующие в
 //! `hasRoomForAttacker`), `Turncoat`, невидимость, пленники (тюрьма, пытки,
-//! Арена), курица из заклинания, Призыв к оружию (без флага существо всегда
-//! «рядом» с ним), отступление героя в Логово героев и бегство рабочих.
+//! Арена, в том числе её поправки урона), курица из заклинания, Призыв к
+//! оружию (без флага существо всегда «рядом» с ним), отступление героя в
+//! Логово героев, бегство рабочих, удар вселённым существом, событие
+//! `MELEE_HIT` и неуязвимость (`Invulnerable`).
 //!
 //! Набор `getSensedEntities` в Java — `HashSet` по `EntityId`; здесь
 //! сущности идут по порядку индекса `PositionSystem` (существа по номеру,
@@ -20,7 +24,8 @@
 //! в `findThreatLocation`, сценарии их избегают. Набор не кэшируется на такт,
 //! как в Java: позиции внутри логического такта не меняются.
 
-use ok_assets::kwd::creatures::{creature_flag, Creature};
+use ok_assets::kwd::art::{art_resource_flag, ArtResourceData};
+use ok_assets::kwd::creatures::{animation_type, creature_flag, Creature};
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
@@ -68,6 +73,15 @@ pub struct MeleeAttack {
     pub range: f32,
     /// `attackStartTime` последнего удара.
     pub started_at: Option<f64>,
+    /// Замах играет анимацию `SWIPE` вместо `MELEE_ATTACK`.
+    pub swipe: bool,
+}
+
+/// Порт компонента `MeleeHit`: удар, который достигнет цели в `hit_time`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeleeHit {
+    pub target: WorldCreatureId,
+    pub hit_time: f64,
 }
 
 /// Порт компонента `BackOff`.
@@ -77,6 +91,85 @@ pub struct BackOff {
     pub over_threat_checks: i32,
     /// Когда отход кончается.
     pub end_time: f64,
+}
+
+/// `ATTACK_WORK_MODIFIER`.
+const ATTACK_WORK_MODIFIER: f32 = 0.8;
+/// `CombatRules.HALF_CIRCLE_STEPS`.
+const HALF_CIRCLE_STEPS: i32 = 1024;
+/// `CombatRules.STEPS_PER_BONUS_PERCENT`.
+const STEPS_PER_BONUS_PERCENT: i32 = 20;
+/// `CombatRules.MIN_REAR_ATTACK_BONUS_PERCENT`.
+const MIN_REAR_ATTACK_BONUS_PERCENT: i32 = 16;
+
+/// `isAttackRecharged`: перезарядка делится на 0.8, и удар готов, только
+/// когда она целиком прошла.
+fn is_attack_recharged(attack: &MeleeAttack, time: f64) -> bool {
+    attack.started_at.is_none_or(|started| started + f64::from(attack.recharge / ATTACK_WORK_MODIFIER) < time)
+}
+
+/// `CombatRules.canBeHurtBy`: Рогатого жнеца не ранить, а существо с
+/// `ONLY_ATTACKABLE_BY_HORNY` ранит только он.
+fn can_be_hurt_by(attacker: &Creature, target: &Creature) -> bool {
+    if target.has_flag(creature_flag::IS_HORNY) {
+        return false;
+    }
+    !target.has_flag(creature_flag::ONLY_ATTACKABLE_BY_HORNY) || attacker.has_flag(creature_flag::IS_HORNY)
+}
+
+/// `FastMath.acos` для `float`.
+fn fast_acos(value: f32) -> f32 {
+    if -1.0 < value {
+        if value < 1.0 {
+            return f64::from(value).acos() as f32;
+        }
+        return 0.0;
+    }
+    std::f32::consts::PI
+}
+
+/// `CombatRules.addRearAttackBonus`: угол между взглядом цели и
+/// направлением на атакующего, в 1024 долях полуокружности, по 20 долей на
+/// процент; меньше 16 % бонуса не бывает.
+fn add_rear_attack_bonus(damage: i32, attacker: PlanePoint, target: PlanePoint, target_rotation: f32) -> i32 {
+    let dx = attacker[0] - target[0];
+    let dz = attacker[1] - target[1];
+    let length = f64::from(dx * dx + dz * dz).sqrt() as f32;
+    if length == 0.0 {
+        return damage;
+    }
+    let facing_x = f64::from(target_rotation).sin() as f32;
+    let facing_z = f64::from(target_rotation).cos() as f32;
+    let cos = ((facing_x * dx + facing_z * dz) / length).clamp(-1.0, 1.0);
+    let steps = (HALF_CIRCLE_STEPS - 1).min((fast_acos(cos) / std::f32::consts::PI * HALF_CIRCLE_STEPS as f32) as i32);
+    let bonus_percent = steps / STEPS_PER_BONUS_PERCENT;
+    if bonus_percent < MIN_REAR_ATTACK_BONUS_PERCENT {
+        return damage;
+    }
+    damage.wrapping_add(damage.wrapping_mul(bonus_percent) / 100)
+}
+
+/// Время состояния `MELEE_ATTACK`: начало, замах и конец анимации подряд,
+/// в тактах с округлением вверх плюс такт; состояние кончается на такт
+/// раньше последнего такта замаха. Без анимации — ноль. Анимацию не
+/// `ANIMATING_MESH` (в Java — исключение) здесь тоже считаем нулём.
+fn swing_seconds(def: &Creature, swipe: bool, ticks_per_sec: i32) -> f64 {
+    let kind = if swipe { animation_type::SWIPE } else { animation_type::MELEE_ATTACK };
+    let Some(swing) = def.animation(kind) else { return 0.0 };
+    let ArtResourceData::AnimatingMesh { frames, fps, .. } = swing.data else { return 0.0 };
+    let fps = fps as i32;
+    if fps == 0 {
+        return 0.0;
+    }
+    let mut frames = frames as i32;
+    if swing.flags & art_resource_flag::HAS_START_ANIMATION != 0 {
+        frames += i32::from(swing.start_af.unwrap_or(0));
+    }
+    if swing.flags & art_resource_flag::HAS_END_ANIMATION != 0 {
+        frames += i32::from(swing.end_af.unwrap_or(0));
+    }
+    let turns = (frames * ticks_per_sec + fps - 1) / fps + 1;
+    f64::from(turns - 2) / f64::from(ticks_per_sec)
 }
 
 /// `Vector3f.distance`: разности во `float`, сумма квадратов и корень в `double`.
@@ -100,6 +193,11 @@ impl WorldCreature {
     /// `CreatureMeleeAttack`.
     pub fn melee(&self) -> &MeleeAttack {
         &self.melee
+    }
+
+    /// `MeleeHit`, пока удар не достиг цели.
+    pub fn melee_hit(&self) -> Option<&MeleeHit> {
+        self.melee_hit.as_ref()
     }
 }
 
@@ -828,16 +926,83 @@ impl World {
         }
     }
 
-    /// `executeAttack`: пока не перенесён (следующий шаг).
+    /// `executeAttack` без сердец и заклинаний: в дальности ближнего боя и
+    /// с готовым ударом существо замахивается (`MELEE_ATTACK`), половина
+    /// замахов при флаге `RANDOM_SWIPE` и анимации `SWIPE` — по
+    /// `FastMath.rand`. Удар (`MeleeHit`) достигает цели через задержку
+    /// выстрела, округлённую вниз до целых тактов. Вне дальности оригинал
+    /// выбирает заклинание; их нет, и существо ничего не делает.
     fn execute_attack(
         &mut self,
-        _kwd: &KwdFile,
-        _id: WorldCreatureId,
-        _def: &Creature,
-        _target: WorldCreatureId,
-        _time: f64,
-        _rng: &mut JavaRandom,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        target: WorldCreatureId,
+        time: f64,
+        rng: &mut JavaRandom,
     ) {
+        let melee = self.creatures[id.0].melee;
+        if !self.is_in_range(id, melee.range, target) || !is_attack_recharged(&melee, time) {
+            return;
+        }
+        let random_swipe = def.animation(animation_type::MELEE_ATTACK).is_some_and(|melee| melee.flags & art_resource_flag::RANDOM_SWIPE != 0)
+            && def.animation(animation_type::SWIPE).is_some();
+        let swipe = random_swipe && self.fast_math.next_boolean();
+        self.creatures[id.0].melee = MeleeAttack { started_at: Some(time), swipe, ..melee };
+        self.change_state(kwd, id, def, AiState::MeleeAttack, time, rng);
+        let ticks_per_sec = i32::from(self.logic_ticks_per_second());
+        let hit_delay = f64::from((def.shot_delay * ticks_per_sec as f32) as i32) / f64::from(ticks_per_sec);
+        self.creatures[id.0].melee_hit = Some(MeleeHit { target, hit_time: time + hit_delay });
+        self.release_melee_hit(kwd, id, time);
+    }
+
+    /// `releaseMeleeHit`: удар достигает цели, даже если та отошла (в Rust
+    /// существа не исчезают с карты, и цель всегда на ней).
+    fn release_melee_hit(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
+        let Some(hit) = self.creatures[id.0].melee_hit else { return };
+        if time < hit.hit_time {
+            return;
+        }
+        self.creatures[id.0].melee_hit = None;
+        // Арены нет: getCombatPitDamage ничего не меняет
+        let damage = self.melee_damage_taken(kwd, id, hit.target, self.creatures[id.0].melee.damage);
+        // dealMeleeDamage; событие MELEE_HIT не перенесено
+        if damage > 0 {
+            self.set_damage(hit.target, damage);
+        }
+    }
+
+    /// `getMeleeDamageTaken`: неуязвимые по `canBeHurtBy` не ранятся, удар
+    /// со спины добавляет урон.
+    fn melee_damage_taken(&self, kwd: &KwdFile, id: WorldCreatureId, target: WorldCreatureId, damage: i32) -> i32 {
+        let defs = kwd.creatures.as_ref();
+        let ours = defs.and_then(|defs| defs.get(&self.creatures[id.0].creature_id));
+        let theirs = defs.and_then(|defs| defs.get(&self.creatures[target.0].creature_id));
+        if let (Some(ours), Some(theirs)) = (ours, theirs) {
+            if !can_be_hurt_by(ours, theirs) {
+                return 0;
+            }
+        }
+        let target = &self.creatures[target.0];
+        add_rear_attack_bonus(damage, self.creatures[id.0].pose.position, target.pose.position, target.pose.rotation)
+    }
+
+    /// `MELEE_ATTACK.update`: замах длится, пока не кончится анимация и не
+    /// достигнет цели удар.
+    pub(super) fn melee_attack_update(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) {
+        self.release_melee_hit(kwd, id, time);
+        let creature = &self.creatures[id.0];
+        let target_time = swing_seconds(def, creature.melee.swipe, i32::from(self.logic_ticks_per_second()));
+        if target_time < time - creature.state_started_at && creature.melee_hit.is_none() {
+            self.change_state(kwd, id, def, AiState::Fight, time, rng);
+        }
     }
 
     /// `FLEE.update`: по истечении времени состояния существо пересматривает

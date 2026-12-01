@@ -353,6 +353,7 @@ fn replay(fields: &[&str]) -> String {
                     Some(AiState::Fight) => "FIGHT",
                     Some(AiState::Flee) => "FLEE",
                     Some(AiState::BackOff) => "BACK_OFF",
+                    Some(AiState::MeleeAttack) => "MELEE_ATTACK",
                     None => "-",
                 })
                 .collect();
