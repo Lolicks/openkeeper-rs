@@ -8,7 +8,7 @@ gradle.projectsEvaluated {
         into root.layout.buildDirectory.dir('navigation-probe')
         from(root.sourceSets.main.output.classesDirs) { into 'classes' }
         from(root.sourceSets.test.output.classesDirs) {
-            include '**/InstalledNavigationProbe*.class'
+            include '**/Installed*Probe*.class'
             into 'classes'
         }
         // Include transitive runtime dependencies (e.g. SLF4J for Zay-ES),

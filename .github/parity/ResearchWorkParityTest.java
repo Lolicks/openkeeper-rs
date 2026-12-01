@@ -121,6 +121,7 @@ class ResearchWorkParityTest {
         });
         var settings = Map.of(
                 Variable.MiscVariable.MiscType.CREATURE_CRITICAL_HEALTH_PERCENTAGE_OF_MAX, new Variable.MiscVariable(),
+                Variable.MiscVariable.MiscType.GAMBLING_MODIFY_CREATURE_MONEY_MONEY_PER_SECOND, new Variable.MiscVariable(),
                 Variable.MiscVariable.MiscType.WORKER_FULL_GOLD_MARGIN, new Variable.MiscVariable());
         IMapController[] mapRef = new IMapController[1];
         var world = proxy(IGameWorldController.class, (p, m, a) -> switch (m.getName()) {

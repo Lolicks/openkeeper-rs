@@ -39,16 +39,7 @@ fn diagnose(args: &[String], config: &Config) -> Result<(), String> {
         }
         _ => return Err(usage.to_owned()),
     };
-    let mut kwd = KwdFile::load(Path::new(level))
-        .map_err(|error| format!("Не удалось прочитать {level}: {error}"))?;
-    kwd.load_level_set(&config.dk2_path)
-        .map_err(|error| format!("Не удалось загрузить каталоги уровня: {error}"))?;
-    let players: Vec<_> = kwd
-        .players
-        .as_ref()
-        .map(|players| players.keys().copied().collect())
-        .unwrap_or_default();
-    let mut world = World::new(&kwd, &players).ok_or("Не удалось построить мир")?;
+    let (_, mut world) = load_world(level, config)?;
 
     let mut found = false;
     for (index, room) in world.rooms.iter().enumerate() {
@@ -124,6 +115,20 @@ fn diagnose(args: &[String], config: &Config) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub(super) fn load_world(level: &str, config: &Config) -> Result<(KwdFile, World), String> {
+    let mut kwd = KwdFile::load(Path::new(level))
+        .map_err(|error| format!("Не удалось прочитать {level}: {error}"))?;
+    kwd.load_level_set(&config.dk2_path)
+        .map_err(|error| format!("Не удалось загрузить каталоги уровня: {error}"))?;
+    let players: Vec<_> = kwd
+        .players
+        .as_ref()
+        .map(|players| players.keys().copied().collect())
+        .unwrap_or_default();
+    let world = World::new(&kwd, &players).ok_or("Не удалось построить мир")?;
+    Ok((kwd, world))
 }
 
 fn target(world: &World, player: u8) -> String {

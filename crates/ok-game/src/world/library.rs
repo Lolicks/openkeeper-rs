@@ -81,7 +81,7 @@ impl LibraryStorage {
             )
     }
 
-    pub(super) fn stored_objects(&self) -> impl Iterator<Item = WorldObjectId> + '_ {
+    pub fn stored_objects(&self) -> impl Iterator<Item = WorldObjectId> + '_ {
         self.shelves
             .iter()
             .flat_map(|shelf| shelf.items.iter().copied())

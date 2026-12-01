@@ -13,6 +13,7 @@ use ok_core::Config;
 
 mod navigation;
 mod research;
+mod research_replay;
 
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -136,6 +137,7 @@ fn main() -> ExitCode {
             }
         },
         Some("research") => research::run(&rest[1..], &config),
+        Some("research-replay") => research_replay::run(&rest[1..], &config),
         Some("navigation") => navigation::run(&rest[1..], &config),
         Some("kmf") => match rest.get(1) {
             Some(w) => cmd_kmf(Path::new(w)),
@@ -195,7 +197,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Использование:\n  openkeeper-rs [--dk2 <путь>] [команда]\n\nКоманды:\n  (без команды)      отчёт по EngineTextures.WAD из установки DK2\n  list <wad>         список содержимого архива\n  extract <wad> <имя> <файл>\n  extract-all <wad> <папка>\n  research <уровень.kwd> [<x> <y> <очки>...]\n  navigation <уровень.kwd> <игрок> <x1> <y1> <x2> <y2> [...]"
+        "Использование:\n  openkeeper-rs [--dk2 <путь>] [команда]\n\nКоманды:\n  (без команды)      отчёт по EngineTextures.WAD из установки DK2\n  list <wad>         список содержимого архива\n  extract <wad> <имя> <файл>\n  extract-all <wad> <папка>\n  research <уровень.kwd> [<x> <y> <очки>...]\n  research-replay <уровень.kwd> <игрок> <секунды> <seed>\n  navigation <уровень.kwd> <игрок> <x1> <y1> <x2> <y2> [...]"
     );
     ExitCode::FAILURE
 }
