@@ -25,10 +25,12 @@ pub use doors::{WorldDoor, WorldDoorId};
 
 pub mod library;
 mod research;
+mod research_work;
 
 use library::{LibraryItem, LibraryStorage, LIBRARY_ROOM_ID};
 pub use research::ResearchTick;
 use research::WorldResearch;
+pub use research_work::ResearchWork;
 
 /// Порт `Player.NEUTRAL_PLAYER_ID`.
 pub const NEUTRAL_PLAYER_ID: u8 = 2;
@@ -822,7 +824,7 @@ impl World {
             if !wall_objects.is_empty() {
                 for (p, direction) in find_wall_furniture_tiles(room, room_def) {
                     if let Some(storage) = &mut library {
-                        storage.add_wall_furniture();
+                        storage.add_wall_furniture(p, WorldObjectId(self.objects.len() + spawned.len()));
                     }
                     let choice =
                         get_tile_random((p.0 as i32, p.1 as i32), wall_objects.len() as i32);

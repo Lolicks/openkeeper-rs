@@ -237,7 +237,7 @@ class LibraryResearchParityTest {
         }), 0);
     }
 
-    private static IPlayerController keeper(short id, IKwdFile kwd, KeeperSpell spell, Room room) {
+    static IPlayerController keeper(short id, IKwdFile kwd, KeeperSpell spell, Room room) {
         var keeper = new Keeper(false, id);
         var spells = new PlayerSpellControl(keeper, List.of(spell));
         spells.setTypeAvailable(spell, true, false);
@@ -286,7 +286,7 @@ class LibraryResearchParityTest {
         return thing;
     }
 
-    private static GameObject definition(int id, GameObject.ObjectFlag... flags) {
+    static GameObject definition(int id, GameObject.ObjectFlag... flags) {
         var definition = new GameObject();
         definition.setObjectId((short) id);
         var set = EnumSet.noneOf(GameObject.ObjectFlag.class);

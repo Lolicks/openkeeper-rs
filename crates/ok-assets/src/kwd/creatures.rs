@@ -202,6 +202,11 @@ pub struct Resistance {
     pub value: u8,
 }
 
+/// Значения `Creature.JobType`, используемые игровыми задачами.
+pub mod job_type {
+    pub const RESEARCH: u32 = 3;
+}
+
 /// Порт `Creature.JobPreference` (12 байтов).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JobPreference {

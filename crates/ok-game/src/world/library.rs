@@ -3,6 +3,7 @@
 //! Оригинал: Copyright (C) 2014-2026 OpenKeeper, GPL-3.0-or-later.
 
 use super::{World, WorldObject, WorldObjectId, FLOOR_HEIGHT};
+use crate::navigation::Point;
 use crate::researchable::ResearchableType;
 
 pub const LIBRARY_ROOM_ID: u8 = 6;
@@ -28,7 +29,7 @@ struct Shelf {
 #[derive(Debug, Default)]
 pub struct LibraryStorage {
     shelves: Vec<Shelf>,
-    wall_furniture: usize,
+    wall_furniture: Vec<(Point, WorldObjectId)>,
 }
 
 impl LibraryStorage {
@@ -42,7 +43,7 @@ impl LibraryStorage {
 
     /// В Java учитывается и настенная мебель, но только при подсчёте рабочих мест.
     pub fn researcher_capacity(&self) -> usize {
-        let furniture = self.shelves.len() + self.wall_furniture;
+        let furniture = self.shelves.len() + self.wall_furniture.len();
         if furniture == 0 {
             0
         } else {
@@ -62,8 +63,22 @@ impl LibraryStorage {
         });
     }
 
-    pub(super) fn add_wall_furniture(&mut self) {
-        self.wall_furniture += 1;
+    pub(super) fn add_wall_furniture(&mut self, tile: Point, furniture: WorldObjectId) {
+        self.wall_furniture.push((tile, furniture));
+    }
+
+    /// В Java RoomResearcherControl сначала перебирает напольные, затем настенные предметы.
+    pub(super) fn research_furniture(
+        &self,
+    ) -> impl Iterator<Item = (Point, WorldObjectId, bool)> + '_ {
+        self.shelves
+            .iter()
+            .map(|shelf| (shelf.tile, shelf.furniture, false))
+            .chain(
+                self.wall_furniture
+                    .iter()
+                    .map(|&(tile, object)| (tile, object, true)),
+            )
     }
 
     pub(super) fn stored_objects(&self) -> impl Iterator<Item = WorldObjectId> + '_ {

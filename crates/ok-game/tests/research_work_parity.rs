@@ -1,0 +1,289 @@
+use ok_assets::kwd::art::{ArtResource, ArtResourceData, ArtResourceType};
+use ok_assets::kwd::catalog::{object_flag, room_flag, GameObject, Room, TileConstruction};
+use ok_assets::kwd::catalog2::KeeperSpell;
+use ok_assets::kwd::creatures::{
+    animation_type, job_type, Creature, CreatureAttributes, JobPreference,
+};
+use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+use ok_assets::kwd::things::{CreatureThing, KeeperCreature, Thing};
+use ok_assets::kwd::variables::{ResearchOrder, ResearchOrderType};
+use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+use ok_game::navigation::{JavaRandom, Point};
+use ok_game::researchable::ResearchableType;
+use ok_game::World;
+
+const TICK: f32 = 1.0 / 30.0;
+const PLAYERS: [u8; 4] = [1, 2, 3, 4];
+
+fn fixture(wall: bool, cost: i32, frames: u32, placements: &str) -> KwdFile {
+    let library = Room {
+        room_id: 6,
+        terrain_id: 15,
+        tile_construction: TileConstruction::Normal,
+        flags: room_flag::BUILDABLE
+            | room_flag::HAS_WALLS
+            | room_flag::SPECIAL_TILES
+            | room_flag::SPECIAL_WALLS,
+        objects: [64, 0, 0, if wall { 58 } else { 0 }, 0, 0, 0, 0],
+        ..Room::default()
+    };
+    let mut creature = Creature {
+        creature_id: 1,
+        attributes: CreatureAttributes {
+            width: 0.75,
+            hp: 100,
+            speed: 2.0,
+            research_per_second: 80,
+            ..CreatureAttributes::default()
+        },
+        ..Creature::default()
+    };
+    creature.happy_jobs[0] = JobPreference {
+        job_type: job_type::RESEARCH,
+        chance: 100,
+        ..JobPreference::default()
+    };
+    if frames > 0 {
+        creature.animations.insert(
+            animation_type::RESEARCHING,
+            Some(ArtResource {
+                name: "research-fixture".into(),
+                flags: 0,
+                type_raw: 0,
+                r#type: Some(ArtResourceType::AnimatingMesh),
+                sometimes_one: 0,
+                start_af: None,
+                end_af: None,
+                unknown_n: None,
+                data: ArtResourceData::AnimatingMesh {
+                    frames,
+                    fps: 25,
+                    start_dist: 0,
+                    end_dist: 0,
+                },
+            }),
+        );
+    }
+    let mut kwd = KwdFile {
+        level: Some(LevelInfo {
+            ticks_per_sec: 30,
+            ..LevelInfo::default()
+        }),
+        map: Some(GameMap {
+            width: 7,
+            height: 6,
+            tiles: (0..6)
+                .flat_map(|z| {
+                    (0..7).map(move |x| Tile {
+                        terrain_id: if (1..=3).contains(&x) && (1..=3).contains(&z) {
+                            15
+                        } else if wall && (1..=3).contains(&x) && z == 0 {
+                            2
+                        } else {
+                            1
+                        },
+                        player_id: 3,
+                        bridge: BridgeTerrainType::None,
+                        unknown: 0,
+                    })
+                })
+                .collect(),
+        }),
+        terrain_tiles: Some(
+            [
+                (1, terrain_flag::OWNABLE),
+                (2, terrain_flag::SOLID | terrain_flag::ALLOW_ROOM_WALLS),
+                (15, terrain_flag::ROOM | terrain_flag::OWNABLE),
+            ]
+            .map(|(terrain_id, flags)| {
+                (
+                    terrain_id,
+                    Terrain {
+                        terrain_id,
+                        flags,
+                        ..Terrain::default()
+                    },
+                )
+            })
+            .into(),
+        ),
+        rooms: Some([(6, library.clone())].into()),
+        rooms_by_terrain_id: Some([(15, library)].into()),
+        objects: Some(
+            [
+                (4, 0.0, object_flag::OBJECT_TYPE_SPELL_BOOK),
+                (58, 0.0, 0),
+                (64, 0.5, 0),
+            ]
+            .map(|(object_id, width, flags)| {
+                (
+                    object_id,
+                    GameObject {
+                        object_id,
+                        width,
+                        flags,
+                        ..GameObject::default()
+                    },
+                )
+            })
+            .into(),
+        ),
+        keeper_spells: Some(
+            [(
+                8,
+                KeeperSpell {
+                    keeper_spell_id: 8,
+                    bonus_r_time: 1,
+                    ..KeeperSpell::default()
+                },
+            )]
+            .into(),
+        ),
+        creatures: Some([(1, creature)].into()),
+        things: Some(
+            placements
+                .split(';')
+                .map(|start| {
+                    let (x, z) = start.split_once(',').unwrap();
+                    Thing::KeeperCreature(KeeperCreature {
+                        player_id: 3,
+                        base: CreatureThing {
+                            creature_id: 1,
+                            pos_x: x.parse().unwrap(),
+                            pos_y: z.parse().unwrap(),
+                            level: 1,
+                            initial_health: 100,
+                            ..CreatureThing::default()
+                        },
+                        ..KeeperCreature::default()
+                    })
+                })
+                .collect(),
+        ),
+        ..KwdFile::default()
+    };
+    kwd.vars.research_order = vec![ResearchOrder {
+        r#type: ResearchOrderType::Spell as i32,
+        type_id: 8,
+        research_points: cost,
+    }];
+    kwd
+}
+
+fn point((x, z): Point) -> String {
+    format!("{x},{z}")
+}
+
+fn replay(fields: &[&str]) -> String {
+    let kwd = fixture(
+        fields[2] == "wall",
+        fields[3].parse().unwrap(),
+        fields[4].parse().unwrap(),
+        fields[5],
+    );
+    let mut world = World::new(&kwd, &PLAYERS).unwrap();
+    let mut rng = JavaRandom::new(fields[1].parse().unwrap());
+    let mut events = vec![format!(
+        "rate={}",
+        world.creatures().next().unwrap().1.research_per_tick
+    )];
+    let room = world.tile(2, 2).unwrap().room_id.unwrap();
+    let mut previous = String::new();
+    for tick in 1..=330 {
+        world.tick_research_logic(&kwd, f64::from(tick) / 30.0, TICK, &mut rng);
+        let jobs = world
+            .creatures()
+            .map(|(_, c)| {
+                let Some(job) = c.research_work() else {
+                    return "-".into();
+                };
+                let tile = point(job.furniture_tile);
+                let phase = if job.elapsed.is_some() {
+                    "work"
+                } else if c.navigation().is_some() {
+                    "walk"
+                } else {
+                    return tile;
+                };
+                format!(
+                    "{tile}@{:.4},{:.4}>{}:{}",
+                    job.position[0],
+                    job.position[1],
+                    point(job.face),
+                    phase
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let keeper = world.keeper(3).unwrap();
+        let known = keeper
+            .available_researchable(ResearchableType::Spell, 8)
+            .unwrap();
+        let spell = if known.is_upgraded() {
+            2
+        } else {
+            u8::from(known.is_discovered())
+        };
+        let books = world.library(room).unwrap().used_capacity();
+        let state = format!("{jobs} books={books} spell={spell}");
+        if state != previous {
+            let points = keeper
+                .current_research()
+                .map_or_else(|| "-".into(), |target| target.research().to_string());
+            events.push(format!("{tick} {state} points={points}"));
+            previous = state;
+        }
+        for _ in 0..2 {
+            world.tick_creature_steering(&kwd, 1.0 / 60.0);
+        }
+    }
+    events.join(";")
+}
+
+#[test]
+fn creatures_find_reserve_walk_and_research_like_java() {
+    let mut differences = Vec::new();
+    for line in include_str!("fixtures/research_work.trace")
+        .lines()
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+    {
+        let fields: Vec<_> = line.split('|').collect();
+        let actual = replay(&fields);
+        if actual != fields[6] {
+            differences.push(format!("{} | {actual}", fields[0]));
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "Assigned research trace mismatches (Rust transitions)\n{}",
+        differences.join("\n")
+    );
+}
+
+#[test]
+fn ownership_change_invalidates_research_before_another_tick_of_work() {
+    let kwd = fixture(false, 500, 0, "2,2");
+    let mut world = World::new(&kwd, &PLAYERS).unwrap();
+    let mut rng = JavaRandom::new(18);
+    for tick in 1..=60 {
+        world.tick_research_logic(&kwd, f64::from(tick) / 30.0, TICK, &mut rng);
+        world.tick_creature_steering(&kwd, 1.0 / 60.0);
+        world.tick_creature_steering(&kwd, 1.0 / 60.0);
+    }
+    let current = |world: &World| {
+        world
+            .keeper(3)
+            .unwrap()
+            .current_research()
+            .unwrap()
+            .research()
+    };
+    let before = current(&world);
+    assert!(before > 0);
+    world.change_room_owner(&kwd, 2, 2, 4);
+    world.tick_research_logic(&kwd, 61.0 / 30.0, TICK, &mut rng);
+    let c = world.creatures().next().unwrap().1;
+    assert!(c.research_work().is_none());
+    assert!(c.navigation().is_none());
+    assert_eq!(current(&world), before);
+}

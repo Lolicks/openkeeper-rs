@@ -71,7 +71,7 @@ pub(crate) fn offset((x, y): Point, dx: i32, dy: i32) -> Option<Point> {
 }
 
 /// Правила `RoomControllerFactory` и `IRoomController.isTileAccessible`.
-fn room_accessible(
+pub(crate) fn room_accessible(
     world: &World,
     kwd: &KwdFile,
     from: Option<Point>,

@@ -5,7 +5,7 @@ use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::{thing_creature_flag, thing_creature_flag2, CreatureThing, Thing};
 use ok_assets::kwd::KwdFile;
 
-use super::{World, WorldDoorId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
+use super::{ResearchWork, World, WorldDoorId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
 use crate::keeper::GOOD_PLAYER_ID;
 use crate::movement::{
     distance_squared, max_speed, position_tile, Ground, Health, PathRetry, PlanePoint, Pose, Route,
@@ -14,7 +14,7 @@ use crate::movement::{
 use crate::navigation::{Navigable, NavigationAgent, PathFinder, Point};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct WorldCreatureId(usize);
+pub struct WorldCreatureId(pub(super) usize);
 
 /// Только состояние при загрузке; не FSM `CreatureAi`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +43,9 @@ pub struct WorldCreature {
     navigation: Option<Route>,
     retry: Option<PathRetry>,
     steering: Option<Steering>,
+    pub(super) research_work: Option<ResearchWork>,
+    pub(super) research_job_picked_at: Option<f64>,
+    pub(super) idle_recheck: Option<f32>,
 }
 
 impl WorldCreature {
@@ -57,6 +60,30 @@ impl WorldCreature {
     pub fn base_speed(&self) -> f32 {
         self.base_speed
     }
+
+    pub fn research_work(&self) -> Option<&ResearchWork> {
+        self.research_work.as_ref()
+    }
+
+    /// `isAtAssignedTaskTarget`: неподвижность или конец пути проверяются раньше расстояния.
+    pub(super) fn is_at_work_target(&self, center: PlanePoint, exact: PlanePoint) -> bool {
+        if let Some(nav) = &self.navigation {
+            if !nav
+                .waypoints
+                .last()
+                .is_some_and(|&end| distance_squared(self.pose.position, end) < 0.1 * 0.1)
+            {
+                return false;
+            }
+        }
+        distance_squared(self.pose.position, center) < 0.5
+            || distance_squared(self.pose.position, exact) < 0.25 * 0.25
+    }
+
+    pub(super) fn stop_navigation(&mut self) {
+        self.navigation = None;
+        self.steering = None;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +96,7 @@ pub enum CreatureOrder {
     Unavailable,
 }
 
-struct CreatureAgent {
+pub(super) struct CreatureAgent {
     movement: Navigable,
     enemy_owners: Vec<u8>,
 }
@@ -203,6 +230,9 @@ impl World {
                 navigation: None,
                 retry: None,
                 steering: None,
+                research_work: None,
+                research_job_picked_at: None,
+                idle_recheck: None,
             });
         }
     }
@@ -276,6 +306,30 @@ impl World {
             return CreatureOrder::Unavailable;
         };
         let position = creature.pose.position;
+        let plan = PathFinder::new(self, kwd, self.creature_agent(kwd, creature))
+            .plan_movement(position, request);
+        let creature = &mut self.creatures[id.0];
+        match plan {
+            RoutePlan::Unreachable => {
+                creature.retry = Some(PathRetry {
+                    goal: request.target,
+                    failed_at: game_time,
+                });
+                CreatureOrder::Unreachable
+            }
+            RoutePlan::AttackDoor(door) => {
+                creature.navigation = None;
+                CreatureOrder::AttackDoor(door)
+            }
+            RoutePlan::Navigate(route) => {
+                creature.navigation = Some(route);
+                CreatureOrder::Moving
+            }
+        }
+    }
+
+    pub(super) fn creature_agent(&self, kwd: &KwdFile, creature: &WorldCreature) -> CreatureAgent {
+        let position = creature.pose.position;
         let mut movement = creature.movement;
         // Существо, сброшенное в жидкость, должно суметь выбраться из неё.
         let tile = position_tile(position).and_then(|(x, z)| self.tile(x, z));
@@ -299,32 +353,9 @@ impl World {
                     })
             }));
         }
-        let plan = PathFinder::new(
-            self,
-            kwd,
-            CreatureAgent {
-                movement,
-                enemy_owners,
-            },
-        )
-        .plan_movement(position, request);
-        let creature = &mut self.creatures[id.0];
-        match plan {
-            RoutePlan::Unreachable => {
-                creature.retry = Some(PathRetry {
-                    goal: request.target,
-                    failed_at: game_time,
-                });
-                CreatureOrder::Unreachable
-            }
-            RoutePlan::AttackDoor(door) => {
-                creature.navigation = None;
-                CreatureOrder::AttackDoor(door)
-            }
-            RoutePlan::Navigate(route) => {
-                creature.navigation = Some(route);
-                CreatureOrder::Moving
-            }
+        CreatureAgent {
+            movement,
+            enemy_owners,
         }
     }
 
