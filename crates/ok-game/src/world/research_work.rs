@@ -65,6 +65,8 @@ impl World {
         self.tick_sleep(kwd, time);
         // PayDaySystem идёт после CreatureSleepSystem и до PlayerSpellbookSystem
         self.tick_pay_day(kwd, time);
+        // HealthSystem идёт после PayDaySystem и до PlayerSpellbookSystem
+        self.tick_health(kwd, time);
         self.tick_stored_books();
         // GameLoopManager: ChickenSpawnSystem идёт до CreatureAiSystem
         self.tick_chicken_spawn(kwd, time, tpf, rng);
@@ -191,7 +193,10 @@ impl World {
             creature.lair_work = None;
             creature.pay_work = None;
         }
-        // SLEEPING.exit (stopRecuperating) лишь показывает кровать
+        if creature.ai_state == Some(AiState::Sleeping) {
+            // SLEEPING.exit: stopRecuperating (и показ кровати)
+            creature.recuperating = None;
+        }
         creature.ai_state = Some(state);
         match state {
             AiState::Idle => self.idle_enter(kwd, id, def, time, rng),

@@ -208,8 +208,9 @@ impl World {
     }
 
     /// `CreatureController.eat`: еда исчезает сразу, чтобы её не съел другой.
-    /// Существо, занятое своим делом (`IDLE`, `WORK`), садится есть; прочие
-    /// состояния здесь не встречаются, им достаётся сытость без остановки.
+    /// Существо, занятое своим делом (`IDLE`, `WORK`), садится есть;
+    /// прочие состояния здесь не встречаются, им достаётся сытость без
+    /// остановки, если существо не выведено из строя (`isIncapacitated`).
     /// Еда без `Health` (`hp` = 0) не съедается вовсе.
     fn eat(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, food: WorldObjectId, time: f64, rng: &mut JavaRandom) {
         let has_health = self
@@ -224,15 +225,15 @@ impl World {
         self.objects[food.0] = None;
         if matches!(self.creatures[id.0].ai_state, Some(AiState::Idle | AiState::Work)) {
             self.change_state(kwd, id, def, AiState::Eating, time, rng);
-        } else {
+        } else if !self.creatures[id.0].is_incapacitated() {
             self.sate(kwd, id, time);
         }
     }
 
     /// `CreatureController.sate`: сытого курица не кормит, каждая съеденная
-    /// снова запускает отсчёт голода. Лечение на `hpFromChicken` идёт через
-    /// `Damage` и `HealthSystem`, а гнев за голод — через `CreatureMood`;
-    /// ни то, ни другое пока не перенесено.
+    /// снова запускает отсчёт голода и лечит на `hpFromChicken` через
+    /// `Damage`, который `HealthSystem` применит в следующем такте. Гнев за
+    /// голод (`CreatureMood`) пока не перенесён.
     pub(super) fn sate(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
         if !self.is_hungry(kwd, id, time) {
             return;
@@ -241,6 +242,12 @@ impl World {
         if let Some(hunger) = creature.hunger.filter(|h| h.amount_needed > 0) {
             creature.hunger = Some(CreatureHunger::new(time, hunger.amount_needed - 1));
         }
+        let hp_from_chicken = kwd
+            .creatures
+            .as_ref()
+            .and_then(|defs| defs.get(&creature.creature_id))
+            .map_or(0, |def| i32::from(def.attributes.hp_from_chicken));
+        self.set_damage(id, -hp_from_chicken);
     }
 
     /// `CreatureController.makeHungry` (действие триггера): потребность

@@ -1,0 +1,215 @@
+//! Здоровье существ: компоненты `Damage`, `Regeneration`,
+//! `CreatureRecuperating`, `EntityController.setDamage`/`scaleDamage` и
+//! `HealthSystem` (OpenKeeper, GPL-3.0-or-later).
+//!
+//! Урон и лечение копятся в `Damage` и применяются в `HealthSystem` того же
+//! или следующего такта: урон от недосыпа (`CreatureSleepSystem`) — в том же,
+//! курица (`sate` в `CreatureAiSystem`) — в следующем. Существо на своей
+//! земле восстанавливает `ownLandHealthIncrease / ticksPerSec` каждый такт,
+//! герой на Логове героев — урон его местности со знаком минус. Спящий в
+//! логове (`CreatureRecuperating`) раз в секунду игрового времени получает
+//! `MODIFY_HEALTH_OF_CREATURE_IN_LAIR_PER_SECOND`; отсчёт идёт от целой
+//! секунды, в которую существо легло.
+//!
+//! Здоровье, упавшее до нуля, кладёт существо без сознания
+//! (`processUnconscious`), а с флагом `diesInstantly` убивает
+//! (`processDeath`). Не перенесены: исчезновение существа без
+//! `GENERATE_DEAD_BODY` (в Rust нет удаления существ, оно умирает, как
+//! `processDeath`), отсчёт до смерти без сознания и вынос раненого (существо
+//! без сознания лишь теряет `Damage`), выпадение золота (`dropLoot`) при
+//! потере сознания, яд, тюрьма и пытки, `HealthGain` ловушек, задержка атак
+//! тяжело раненного, событие `CREATURE_HURT` и продление оглушения
+//! (`extendStun`), неуязвимость (`Invulnerable`) и множители урона
+//! вселения, брони, заморозки и оглушения (их состояний в Rust нет).
+
+use ok_assets::kwd::creatures::creature_flag;
+use ok_assets::kwd::variables::MiscType;
+use ok_assets::kwd::KwdFile;
+
+use super::pay::misc_value;
+use super::research_work::AiState;
+use super::{CreatureCondition, World, WorldCreature, WorldCreatureId};
+use crate::keeper::GOOD_PLAYER_ID;
+use crate::movement::position_tile;
+
+/// `HealthSystem.HERO_LAIR_TERRAIN_ID`.
+const HERO_LAIR_TERRAIN_ID: u8 = 35;
+
+/// Порт компонента `CreatureRecuperating`: существо спит в логове.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CreatureRecuperating {
+    pub start_time: f64,
+    /// Последняя целая секунда, за которую начислено лечение.
+    pub health_check_time: f64,
+    /// То же для гнева (`CreatureMoodSystem`).
+    pub mood_check_time: f64,
+}
+
+impl WorldCreature {
+    /// Накопленный за такт урон (`Damage`), отрицательный — лечение.
+    pub fn damage(&self) -> Option<i32> {
+        self.damage
+    }
+
+    /// `CreatureRecuperating`, пока существо спит в логове.
+    pub fn recuperating(&self) -> Option<&CreatureRecuperating> {
+        self.recuperating.as_ref()
+    }
+
+    /// Статический `EntityController.setDamage`: урон прибавляется к уже
+    /// накопленному, сумма переполняется, как `int`.
+    pub(super) fn add_damage(&mut self, amount: i32) {
+        let total = self.damage.unwrap_or(0);
+        self.damage = Some(total.wrapping_add(self.scale_damage(amount)));
+    }
+
+    /// `EntityController.scaleDamage`: лечение не масштабируется, урон — в
+    /// 128-х долях. Вселения, брони, заморозки, оглушения и падения в Rust
+    /// нет, поэтому множитель всегда 128.
+    fn scale_damage(&self, amount: i32) -> i32 {
+        if amount <= 0 {
+            return amount;
+        }
+        let multiplier: i64 = 128;
+        (i64::from(amount) * multiplier / 128).min(i64::from(i32::MAX)) as i32
+    }
+
+    /// `CreatureController.isIncapacitated`: без здоровья, без сознания или
+    /// спит в логове. Падение и рука в Rust не моделируются.
+    pub(super) fn is_incapacitated(&self) -> bool {
+        self.health.is_none() || self.condition != CreatureCondition::Mobile || self.recuperating.is_some()
+    }
+}
+
+impl World {
+    /// Экземплярный `EntityController.setDamage`: неуязвимость (`Invulnerable`)
+    /// не перенесена, урон проходит всегда.
+    pub(super) fn set_damage(&mut self, id: WorldCreatureId, amount: i32) {
+        self.creatures[id.0].add_damage(amount);
+    }
+
+    /// `HealthSystem.processTick` для существ, по возрастанию `EntityId`.
+    pub(super) fn tick_health(&mut self, kwd: &KwdFile, time: f64) {
+        let tps = i32::from(self.logic_ticks_per_second());
+        let in_lair = misc_value(kwd, MiscType::ModifyHealthOfCreatureInLairPerSecond) as i32;
+        for index in 0..self.creatures.len() {
+            let id = WorldCreatureId(index);
+            let creature = &mut self.creatures[index];
+            let Some(health) = creature.health else { continue };
+            if creature.condition == CreatureCondition::Unconscious {
+                // Без сознания ничто не ранит и не лечит; отсчёт до смерти не перенесён
+                creature.damage = None;
+                continue;
+            }
+            let change = self.health_change(kwd, id, time, tps, in_lair);
+            if change == 0 {
+                continue;
+            }
+            if health.current + change <= 0 {
+                self.health_depleted(kwd, id);
+            } else if let Some(health) = self.creatures[index].health.as_mut() {
+                health.current = (health.current + change).min(health.maximum);
+            }
+        }
+    }
+
+    /// `HealthSystem.calculateHealthChange` без тюрьмы, пыток и `HealthGain`.
+    fn health_change(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, tps: i32, in_lair: i32) -> i32 {
+        let horny = self.creature_def(kwd, id).is_some_and(|def| def.has_flag(creature_flag::IS_HORNY));
+        let hero_lair = self.hero_lair_healing(kwd, id);
+        let own_land = self.on_own_land(id);
+        let creature = &mut self.creatures[id.0];
+        let Some(health) = creature.health else { return 0 };
+        let mut delta = 0;
+        if let Some(damage) = creature.damage.take() {
+            // Рогатого жнеца можно только лечить
+            if damage < 0 || !horny {
+                delta -= damage;
+            }
+        }
+        let hero_lair = if health.current != health.maximum { hero_lair } else { 0 };
+        delta += hero_lair;
+        // Регенерация на своей земле: у существа — каждый такт, с округлением вниз
+        if health.current != health.maximum && hero_lair == 0 && creature.own_land_health_increase > 0 && own_land {
+            delta += creature.own_land_health_increase / tps;
+        }
+        if let Some(recuperating) = creature.recuperating.as_mut() {
+            if time - recuperating.health_check_time >= 1.0 {
+                recuperating.health_check_time += 1.0;
+                delta += in_lair;
+            }
+        }
+        delta
+    }
+
+    /// `getHeroLairHealing`: герой на Логове героев.
+    fn hero_lair_healing(&self, kwd: &KwdFile, id: WorldCreatureId) -> i32 {
+        let creature = &self.creatures[id.0];
+        if i16::from(creature.owner_id) != GOOD_PLAYER_ID {
+            return 0;
+        }
+        let on_hero_lair = position_tile(creature.pose.position)
+            .and_then(|(x, z)| self.tile(x, z))
+            .is_some_and(|tile| tile.terrain_id == HERO_LAIR_TERRAIN_ID);
+        if !on_hero_lair {
+            return 0;
+        }
+        kwd.terrain_tiles
+            .as_ref()
+            .and_then(|terrains| terrains.get(&HERO_LAIR_TERRAIN_ID))
+            .map_or(0, |terrain| -i32::from(terrain.damage as i16))
+    }
+
+    /// Тайл под существом принадлежит его владельцу.
+    fn on_own_land(&self, id: WorldCreatureId) -> bool {
+        let creature = &self.creatures[id.0];
+        position_tile(creature.pose.position)
+            .and_then(|(x, z)| self.tile(x, z))
+            .is_some_and(|tile| tile.owner_id == creature.owner_id)
+    }
+
+    /// `processHealthDepleted`: без трупа существо исчезает (в Rust — умирает),
+    /// с `diesInstantly` умирает, иначе теряет сознание.
+    fn health_depleted(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+        let leaves_body =
+            self.creature_def(kwd, id).is_some_and(|def| def.has_flag(creature_flag::GENERATE_DEAD_BODY));
+        if !leaves_body || self.creatures[id.0].dies_instantly {
+            self.process_death(id);
+        } else {
+            self.process_unconscious(id);
+        }
+    }
+
+    /// `processDeath`: остаётся труп без здоровья, автомата и пути.
+    fn process_death(&mut self, id: WorldCreatureId) {
+        let creature = &mut self.creatures[id.0];
+        creature.condition = CreatureCondition::Dead;
+        creature.health = None;
+        creature.ai_state = None;
+        creature.stop_navigation();
+    }
+
+    /// `processUnconscious`: здоровье 0, `UNCONSCIOUS` (выход из `SLEEPING`
+    /// снимает `CreatureRecuperating`, вход останавливает существо и снимает
+    /// задачу), путь убирается. Золото не выпадает: `dropLoot` не перенесён.
+    fn process_unconscious(&mut self, id: WorldCreatureId) {
+        let creature = &mut self.creatures[id.0];
+        if creature.ai_state == Some(AiState::Sleeping) {
+            creature.recuperating = None;
+        }
+        if let Some(health) = creature.health.as_mut() {
+            health.current = 0;
+        }
+        creature.condition = CreatureCondition::Unconscious;
+        creature.research_work = None;
+        creature.eat_work = None;
+        creature.lair_work = None;
+        creature.pay_work = None;
+        creature.ai_state = None;
+        creature.stop_navigation();
+    }
+
+    fn creature_def<'a>(&self, kwd: &'a KwdFile, id: WorldCreatureId) -> Option<&'a ok_assets::kwd::creatures::Creature> {
+        kwd.creatures.as_ref()?.get(&self.creatures[id.0].creature_id)
+    }
+}

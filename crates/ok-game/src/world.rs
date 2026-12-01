@@ -25,6 +25,8 @@ pub use dig_work::DigWork;
 mod doors;
 pub use doors::{WorldDoor, WorldDoorId};
 mod hatchery;
+mod health;
+pub use health::CreatureRecuperating;
 pub use hatchery::{Chicken, ChickenState, Hatchery};
 mod hunger;
 pub use hunger::{CreatureHunger, EatWork};

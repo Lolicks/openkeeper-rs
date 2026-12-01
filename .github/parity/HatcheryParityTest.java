@@ -16,6 +16,7 @@ import toniarts.openkeeper.common.RoomInstance;
 import toniarts.openkeeper.game.component.ChickenAi;
 import toniarts.openkeeper.game.component.CreatureComponent;
 import toniarts.openkeeper.game.component.CreatureHunger;
+import toniarts.openkeeper.game.component.Health;
 import toniarts.openkeeper.game.component.TaskComponent;
 import toniarts.openkeeper.game.component.Decay;
 import toniarts.openkeeper.game.component.Navigation;
@@ -33,8 +34,10 @@ import toniarts.openkeeper.game.controller.ObjectsController;
 import toniarts.openkeeper.game.controller.creature.CreatureController;
 import toniarts.openkeeper.game.controller.room.AbstractRoomController.ObjectType;
 import toniarts.openkeeper.game.controller.room.HatcheryController;
+import toniarts.openkeeper.game.event.GameEventService;
 import toniarts.openkeeper.game.logic.ChickenAiSystem;
 import toniarts.openkeeper.game.logic.ChickenSpawnSystem;
+import toniarts.openkeeper.game.logic.HealthSystem;
 import toniarts.openkeeper.game.logic.MovementSystem;
 import toniarts.openkeeper.game.logic.PositionSystem;
 import toniarts.openkeeper.game.map.IMapDataInformation;
@@ -49,7 +52,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
  * Tick the original hatchery, chicken spawning and chicken AI on a synthetic level with real DK II values.
- * Optional 8th field: hunger fill,hunger rate,eating frames at 25 fps, then the keeper's creatures x,z, which eat the chickens.
+ * Optional 8th field: hunger fill,hunger rate,eating frames at 25 fps[,health from a chicken,initial health %], then the
+ * keeper's creatures x,z, which eat the chickens. With the health extras HealthSystem ticks too and the creatures show hp.
  */
 class HatcheryParityTest {
     private static final short OWNER = 3;
@@ -115,6 +119,8 @@ class HatcheryParityTest {
 
         // Hungry creatures as in ResearchWorkParityTest: they like research, but there is no library
         var creature = creature(fields.length > 7 ? fields[7] : null);
+        String[] need = fields.length > 7 ? fields[7].split(";")[0].split(",") : new String[0];
+        boolean healthy = need.length > 3;
         var placements = new ArrayList<Thing.KeeperCreature>();
         if (fields.length > 7) {
             var specs = fields[7].split(";");
@@ -126,7 +132,7 @@ class HatcheryParityTest {
                 placement.setPosY(Integer.parseInt(pos[1]));
                 placement.setPlayerId(OWNER);
                 placement.setLevel((short) 1);
-                placement.setInitialHealth(100);
+                placement.setInitialHealth(healthy ? Integer.parseInt(need[4]) : 100);
                 placement.setFlags(EnumSet.of(Thing.Creature.CreatureFlag.WILL_FIGHT));
                 placements.add(placement);
             }
@@ -160,6 +166,16 @@ class HatcheryParityTest {
                 Variable.MiscVariable.MiscType.CHICKEN_GENERATION_TIME_PER_HATCHERY, Integer.parseInt(values[0])));
         settings.put(Variable.MiscVariable.MiscType.MAX_FREE_RANGE_CHICKENS_PER_PLAYER, misc(
                 Variable.MiscVariable.MiscType.MAX_FREE_RANGE_CHICKENS_PER_PLAYER, Integer.parseInt(values[1])));
+
+        if (healthy) {
+            // HealthSystem: no lair, no deaths within the scene
+            settings.put(Variable.MiscVariable.MiscType.CREATURE_DYING_STATE_DURATION_SECONDS, misc(
+                    Variable.MiscVariable.MiscType.CREATURE_DYING_STATE_DURATION_SECONDS, 1000));
+            settings.put(Variable.MiscVariable.MiscType.PRISON_MODIFY_CREATURE_HEALTH_PER_SECOND, misc(
+                    Variable.MiscVariable.MiscType.PRISON_MODIFY_CREATURE_HEALTH_PER_SECOND, 0));
+            settings.put(Variable.MiscVariable.MiscType.MODIFY_HEALTH_OF_CREATURE_IN_LAIR_PER_SECOND, misc(
+                    Variable.MiscVariable.MiscType.MODIFY_HEALTH_OF_CREATURE_IN_LAIR_PER_SECOND, 0));
+        }
 
         IMapController[] mapRef = new IMapController[1];
         NavigationService[] navigationRef = new NavigationService[1];
@@ -208,6 +224,11 @@ class HatcheryParityTest {
         var spawn = new ChickenSpawnSystem(data, objects, List.of(player), settings, map);
         var chickens = ai ? new ChickenAiSystem(data, objects) : null;
         var movement = new MovementSystem(data, map);
+        var healthSystem = healthy ? new HealthSystem(data, lookup, settings, creatures, level, List.of(player), map, timer,
+                proxy(GameEventService.class, (p, m, a) -> switch (m.getName()) {
+                    case "emit" -> null;
+                    default -> throw new AssertionError(m.getName());
+                })) : null;
         // Changes only: the hatchery, then each bird by the order it was first seen
         String previous = "";
         var ordinals = new HashMap<com.simsilica.es.EntityId, Integer>();
@@ -217,6 +238,8 @@ class HatcheryParityTest {
             time[0] = (double) tick / TICKS_PER_SEC;
             lookup.processTick(1f / TICKS_PER_SEC);
             navigation.processTick(0);
+            // GameLoopManager: HealthSystem before ChickenSpawnSystem, the creatures and the chickens
+            if (healthSystem != null) healthSystem.processTick(1f / TICKS_PER_SEC);
             spawn.processTick(1f / TICKS_PER_SEC);
             keepers.forEach(c -> c.processTick(1f / TICKS_PER_SEC));
             if (chickens != null) chickens.processTick(1f / TICKS_PER_SEC);
@@ -240,7 +263,7 @@ class HatcheryParityTest {
                 }
             }
             for (int i = 0; i < keepers.size(); i++) {
-                String description = keeper(data, keepers.get(i));
+                String description = keeper(data, keepers.get(i), healthy);
                 if (!description.equals(creatureDescriptions.put(i, description))) {
                     events.add(tick + " @" + i + "=" + description);
                 }
@@ -255,6 +278,7 @@ class HatcheryParityTest {
         movement.stop();
         spawn.stop();
         if (chickens != null) chickens.stop();
+        if (healthSystem != null) healthSystem.stop();
         lookup.stop();
         tasks.stop();
         return String.join(";", events);
@@ -287,8 +311,11 @@ class HatcheryParityTest {
         return kind + point(at) + flags + ":" + state + exact + (nav == null ? "" : ">" + point(nav.target));
     }
 
-    /** Tile, AI state, chickens still needed and the task: eat:<task location>@<work position>><face>:<phase> or ~<wander target>. */
-    private static String keeper(DefaultEntityData data, CreatureController c) {
+    /**
+     * Tile, AI state, chickens still needed and the task: eat:<task location>@<work position>><face>:<phase> or
+     * ~<wander target>, then hp<health> when the health is traced.
+     */
+    private static String keeper(DefaultEntityData data, CreatureController c, boolean healthy) {
         var at = point(c.getCreatureCoordinates());
         var hunger = data.getComponent(c.getEntityId(), CreatureHunger.class);
         var nav = data.getComponent(c.getEntityId(), Navigation.class);
@@ -306,7 +333,9 @@ class HatcheryParityTest {
                         + ":" + (state.taskStarted ? "work" : "walk");
             }
         }
-        return at + ":" + c.getStateMachine().getCurrentState() + ":" + (hunger == null ? "-" : hunger.amountNeeded) + ":" + job;
+        var health = data.getComponent(c.getEntityId(), Health.class);
+        return at + ":" + c.getStateMachine().getCurrentState() + ":" + (hunger == null ? "-" : hunger.amountNeeded) + ":" + job
+                + (healthy ? ":hp" + (health == null ? "-" : health.health) : "");
     }
 
     private static Creature creature(String spec) {
@@ -333,6 +362,7 @@ class HatcheryParityTest {
             art.setData(ArtResource.KEY_FRAMES, Integer.parseInt(need[2]));
             art.setData(ArtResource.KEY_FPS, 25);
             creature.setAnimation(Creature.AnimationType.EATING, art);
+            if (need.length > 3) attr.setHpFromChicken(Integer.parseInt(need[3]));
         }
         return creature;
     }

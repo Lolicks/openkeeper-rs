@@ -6,11 +6,19 @@
 //! `isEnoughSleep`, `EntityController.removeLair` и состояние `SLEEPING`
 //! (OpenKeeper, GPL-3.0-or-later).
 //!
-//! Не перенесены: урон от недосыпа (`CANNOT_SLEEP_MODIFY_CREATURE_HEALTH_PER_SECOND`),
-//! лечение во сне (`CreatureRecuperating` читает `HealthSystem`), состояние
-//! `RECUPERATING`, событие `ROOM_WANTED`, пауза усталости в Казино, перенос
-//! кроватей при перестройке или продаже комнаты (`detachAllItems`) и
-//! перепроверка логова у стражника (`GUARD`).
+//! Усталое существо хранителя, которое не может лечь (не спит, не ест и не
+//! идёт в логово или к еде), каждый такт получает урон
+//! `CANNOT_SLEEP_MODIFY_CREATURE_HEALTH_PER_SECOND / ticksPerSec` (целое
+//! деление, отрицательное значение — урон). Спящий в логове получает
+//! `CreatureRecuperating`, по которому `HealthSystem` (`health.rs`) лечит его
+//! раз в секунду; раненый просыпается только с полным здоровьем
+//! (`isEnoughSleep`).
+//!
+//! Состояние `RECUPERATING` в Java недостижимо: в него никто не переходит,
+//! лечение идёт в `SLEEPING`, поэтому оно не перенесено. Не перенесены и
+//! событие `ROOM_WANTED`, пауза усталости в Казино, перенос кроватей при
+//! перестройке или продаже комнаты (`detachAllItems`) и перепроверка логова
+//! у стражника (`GUARD`).
 
 use std::collections::BTreeMap;
 
@@ -18,6 +26,7 @@ use ok_assets::kwd::creatures::Creature;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
+use super::pay::misc_value;
 use super::research_work::AiState;
 use super::{object_position_y, World, WorldCreatureId, WorldObject, WorldObjectId};
 use crate::keeper::KEEPER1_ID;
@@ -157,6 +166,9 @@ impl World {
     /// на конец прошлого такта существа (у расставленного существа — `IDLE`).
     pub(super) fn tick_sleep(&mut self, kwd: &KwdFile, time: f64) {
         let tps = i32::from(self.logic_ticks_per_second());
+        // (int) значение / ticksPerSecond: сперва отбрасывается дробь, потом делится
+        let cannot_sleep_per_tick =
+            misc_value(kwd, MiscType::CannotSleepModifyCreatureHealthPerSecond) as i32 / tps;
         for creature in &mut self.creatures {
             // Без сознания и мёртвые не устают; `CreatureFall` не моделируется
             if creature.condition != super::CreatureCondition::Mobile {
@@ -187,6 +199,21 @@ impl World {
                     sleep.sleep_need = time_sleep * tps;
                 }
                 _ => {}
+            }
+            let sleep_need = sleep.sleep_need;
+            // Уставшее существо хранителя не в постели и не на пути к ней
+            // (или к еде) каждый такт теряет (или получает) здоровье
+            let up_and_about = match state {
+                AiState::Sleeping | AiState::Eating => false,
+                AiState::Work => creature.lair_work.is_none() && creature.eat_work.is_none(),
+                AiState::Idle => true,
+            };
+            if cannot_sleep_per_tick != 0
+                && sleep_need > 0
+                && up_and_about
+                && i16::from(creature.owner_id) >= KEEPER1_ID
+            {
+                creature.add_damage(-cannot_sleep_per_tick);
             }
         }
     }
@@ -493,6 +520,13 @@ impl World {
             .and_then(|bed| self.object(bed))
             .map(|bed| (bed.position, bed.rotation));
         let creature = &mut self.creatures[id.0];
+        // Лечение и гнев в логове считаются от целой секунды, в которую существо легло
+        let recovery_time = time.floor();
+        creature.recuperating = Some(super::CreatureRecuperating {
+            start_time: time,
+            health_check_time: recovery_time,
+            mood_check_time: recovery_time,
+        });
         if let Some(sleep) = creature.sleep.as_mut() {
             sleep.last_sleep_time = time;
             sleep.sleep_start_time = time;

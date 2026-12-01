@@ -73,6 +73,14 @@ pub struct WorldCreature {
     pub(super) worker_motionless: Option<f32>,
     /// `WORK` сохраняется на один такт, если задача сама себя сняла.
     pub(super) worker_lost_task: bool,
+    /// `Damage`: урон (или лечение), который применит `HealthSystem`.
+    pub(super) damage: Option<i32>,
+    /// `CreatureRecuperating`: спит в логове.
+    pub(super) recuperating: Option<super::CreatureRecuperating>,
+    /// `Regeneration.ownLandHealthIncrease` с поправкой на уровень; компонента нет при 0.
+    pub(super) own_land_health_increase: i32,
+    /// `CreatureComponent.diesInstantly`.
+    pub(super) dies_instantly: bool,
 }
 
 impl WorldCreature {
@@ -259,6 +267,12 @@ impl World {
                 CreatureCondition::Mobile
             };
             let max_gold = scale(i32::from(def.attributes.max_gold_held), 6); // MAX_GOLD_HELD
+            // OWN_LAND_HEALTH_INCREASE_PER_SECOND; у трупа регенерации нет
+            let own_land_health_increase = if condition == CreatureCondition::Dead {
+                0
+            } else {
+                scale(i32::from(def.attributes.own_land_health_increase), 28).max(0)
+            };
             let pay = scale(i32::from(def.attributes.pay), 5); // PAY
             let hunger_fill = scale(i32::from(def.attributes.hunger_fill), 9); // HUNGER_FILL_CHICKENS
             let research_per_sec = i32::from(def.attributes.research_per_second);
@@ -320,6 +334,10 @@ impl World {
                 dig_work: None,
                 worker_motionless: None,
                 worker_lost_task: false,
+                damage: None,
+                recuperating: None,
+                own_land_health_increase,
+                dies_instantly: dies_instantly || matches!(base.creature_id, 21 | 28 | 29),
             });
         }
     }
