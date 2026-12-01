@@ -35,20 +35,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: tonihele/OpenKeeper
-          ref: 59356d5e84e70f66af8669be54531a5e1f878f60
-          path: java-reference
-          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '25'
-      - name: Apply temporary dig idle debug patch
+      - name: Use the vendored Java reference
         run: |
-          cd java-reference
-          git apply ../.github/parity/idle-debug.patch
+          cp -R vendor/OpenKeeper java-reference
+          chmod +x java-reference/gradlew
+      - name: Apply temporary dig idle debug patch
+        run: patch -p1 -d java-reference < .github/parity/idle-debug.patch
       - name: Compare the reference against the shared traces
         env:
           OPENKEEPER_RESEARCH_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/player_research.trace
