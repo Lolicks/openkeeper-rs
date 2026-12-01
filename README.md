@@ -48,6 +48,11 @@
 | `ok-render` | рендер мира и эффектов | `toniarts.openkeeper.view` |
 | `ok-app` | платформенная точка входа (Windows-first) | `toniarts.openkeeper.Main` |
 
+Исходники Java-оригинала, по которым сверяется порт, лежат в
+[`vendor/OpenKeeper`](vendor/OpenKeeper) (пин `59356d5`, GPL-3.0). Это позволяет
+читать эталон и собирать `java-reference` в CI без сетевого клона;
+подробности — в `vendor/OpenKeeper/VENDORED.md`.
+
 ## Дорожная карта
 
 [Критерии готовности и сверки с Java](docs/parity.md).
