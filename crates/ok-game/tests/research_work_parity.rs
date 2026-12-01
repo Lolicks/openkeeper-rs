@@ -83,6 +83,9 @@ fn fixture(wall: bool, cost: i32, frames: u32, placements: &str, sight: f32) -> 
                             15
                         } else if wall && (1..=3).contains(&x) && z == 0 {
                             2
+                        } else if x == 0 || z == 0 || x == 6 || z == 5 {
+                            // Край карты, как в настоящих уровнях, — скала
+                            3
                         } else {
                             1
                         },
@@ -97,6 +100,7 @@ fn fixture(wall: bool, cost: i32, frames: u32, placements: &str, sight: f32) -> 
             [
                 (1, terrain_flag::OWNABLE),
                 (2, terrain_flag::SOLID | terrain_flag::ALLOW_ROOM_WALLS),
+                (3, terrain_flag::SOLID),
                 (15, terrain_flag::ROOM | terrain_flag::OWNABLE),
             ]
             .map(|(terrain_id, flags)| {
@@ -218,7 +222,8 @@ fn replay(fields: &[&str]) -> String {
             .creatures()
             .map(|(_, c)| {
                 let Some(job) = c.research_work() else {
-                    return "-".into();
+                    // Блуждание без задачи: цель пути
+                    return c.navigation().map_or_else(|| "-".into(), |nav| format!("~{}", point(nav.target)));
                 };
                 let tile = point(job.furniture_tile);
                 let phase = if job.elapsed.is_some() {

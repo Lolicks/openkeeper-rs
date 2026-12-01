@@ -10,7 +10,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Random;
-import java.util.Set;
 import toniarts.openkeeper.game.component.CreatureAi;
 import toniarts.openkeeper.game.component.CreatureExperience;
 import toniarts.openkeeper.game.component.Navigation;
@@ -27,11 +26,9 @@ import toniarts.openkeeper.game.controller.room.AbstractRoomController.ObjectTyp
 import toniarts.openkeeper.game.data.Keeper;
 import toniarts.openkeeper.game.data.ResearchableEntity;
 import toniarts.openkeeper.game.data.ResearchableType;
-import toniarts.openkeeper.game.logic.IEntityPositionLookup;
 import toniarts.openkeeper.game.logic.MovementSystem;
 import toniarts.openkeeper.game.logic.PlayerSpellbookSystem;
 import toniarts.openkeeper.game.logic.PositionSystem;
-import toniarts.openkeeper.game.navigation.INavigationService;
 import toniarts.openkeeper.game.navigation.NavigationService;
 import toniarts.openkeeper.game.state.session.PlayerService;
 import toniarts.openkeeper.game.task.ITaskManager;
@@ -73,11 +70,7 @@ public final class InstalledResearchProbe {
         var timer = (GameTimeController) game.getGameTimer();
 
         // Do not run campaign triggers, creature spawning, demand systems or other jobs.
-        // The original task, path and door lookup, book storage, and movement are unchanged.
-        var noWander = proxy(INavigationService.class, (p, m, a) ->
-                m.getName().equals("findRandomAccessibleTile") ? null : m.invoke(navigation, a));
-        var noSensing = proxy(IEntityPositionLookup.class, (p, m, a) ->
-                m.getName().equals("getSensedEntities") ? Set.of() : m.invoke(positions, a));
+        // The original task, path and door lookup, senses, wandering, book storage and movement are unchanged.
         var tasks = game.getTaskManager();
         var researchOnly = proxy(ITaskManager.class, (p, m, a) -> switch (m.getName()) {
             case "assignTask", "isTaskAvailable" -> a[1] == Creature.JobType.RESEARCH && (boolean) m.invoke(tasks, a);
@@ -90,7 +83,7 @@ public final class InstalledResearchProbe {
                         && data.getComponent(id, Unconscious.class) == null)
                 .filter(id -> prefersResearch(kwd.getCreature(data.getComponent(id, CreatureAi.class).creatureId)))
                 .map(id -> new CreatureController(id, data, kwd.getCreature(data.getComponent(id, CreatureAi.class).creatureId),
-                        noWander, researchOnly, timer, settings, creatures, noSensing, map, level, objects,
+                        navigation, researchOnly, timer, settings, creatures, positions, map, level, objects,
                         world.getShotsController(), game.getGameEventService())).toList();
         var observed = researchers.stream().filter(c -> c.getOwnerId() == owner).toList();
         if (observed.isEmpty()) throw new IllegalArgumentException("No placed researchers for " + owner);

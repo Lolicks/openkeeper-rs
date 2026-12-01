@@ -34,7 +34,6 @@ import toniarts.openkeeper.game.map.IMapDataInformation;
 import toniarts.openkeeper.game.map.IMapTileController;
 import toniarts.openkeeper.game.map.WallSection;
 import toniarts.openkeeper.game.map.WallSection.WallDirection;
-import toniarts.openkeeper.game.navigation.INavigationService;
 import toniarts.openkeeper.game.navigation.NavigationService;
 import toniarts.openkeeper.game.task.TaskManager;
 import toniarts.openkeeper.utils.Point;
@@ -166,13 +165,9 @@ class ResearchWorkParityTest {
         var creatures = new CreaturesController(kwd, data, settings, timer, game, map, level);
         var lookup = new PositionSystem(map, data, creatures, null, objects);
         var navigation = new NavigationService(map, lookup);
-        // Idle wandering is not part of this comparison. Keep the real path,
-        // reachability and movement for every research task.
-        var taskNavigation = proxy(INavigationService.class, (p, m, a) ->
-                m.getName().equals("findRandomAccessibleTile") ? null : m.invoke(navigation, a));
-        var tasks = new TaskManager(data, world, map, objects, creatures, taskNavigation, List.of(player), level, lookup, settings);
+        var tasks = new TaskManager(data, world, map, objects, creatures, navigation, List.of(player), level, lookup, settings);
         var researchers = data.findEntities(null, CreatureComponent.class).stream().sorted()
-                .map(id -> new CreatureController(id, data, kwd.getCreature(data.getComponent(id, CreatureComponent.class).creatureId), taskNavigation, tasks, timer, settings,
+                .map(id -> new CreatureController(id, data, kwd.getCreature(data.getComponent(id, CreatureComponent.class).creatureId), navigation, tasks, timer, settings,
                         creatures, lookup, map, level, objects, null, null)).toList();
         assertEquals(placements.size() + neutrals.size(), researchers.size());
 
@@ -192,7 +187,9 @@ class ResearchWorkParityTest {
             for (var c : researchers) {
                 var task = c.getAssignedTask();
                 if (task == null) {
-                    assignments.add("-");
+                    // Wandering without a task: the path target
+                    var nav = data.getComponent(c.getEntityId(), Navigation.class);
+                    assignments.add(nav == null ? "-" : "~" + point(nav.target));
                 } else {
                     var state = data.getComponent(c.getEntityId(), TaskComponent.class);
                     var nav = data.getComponent(c.getEntityId(), Navigation.class);
@@ -306,7 +303,9 @@ class ResearchWorkParityTest {
             case "getMapData" -> tileData;
             case "getTerrain" -> {
                 var at = ((IMapTileController) a[0]).getLocation();
-                yield room.getRoomInstance().hasCoordinate(at) ? library : wall && at.y == 0 && at.x >= 1 && at.x <= 3 ? solid : land;
+                // The map edge is rock, as in the real levels
+                boolean edge = at.x == 0 || at.y == 0 || at.x == WIDTH - 1 || at.y == HEIGHT - 1;
+                yield room.getRoomInstance().hasCoordinate(at) ? library : edge ? solid : land;
             }
             case "getRoomControllerByCoordinates" -> room.getRoomInstance().hasCoordinate((Point) a[0]) ? room : null;
             case "getRoomsByFunction" -> a[0] == ObjectType.RESEARCHER && (short) a[1] == OWNER ? List.of(room) : List.of();

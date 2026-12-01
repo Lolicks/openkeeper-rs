@@ -8,12 +8,14 @@ use ok_assets::kwd::creatures::{animation_type, job_type, Creature};
 use ok_assets::kwd::KwdFile;
 
 use super::{get_tile_random, CreatureCondition, World, WorldCreatureId};
-use crate::keeper::KEEPER1_ID;
+use crate::keeper::{GOOD_PLAYER_ID, KEEPER1_ID};
 use crate::movement::{position_tile, PlanePoint};
+use crate::movement::RouteRequest;
 use crate::navigation::{offset, room_accessible, JavaRandom, PathFinder, Point};
 
 const JOB_PICK_INTERVAL: f64 = 5.0;
 const IDLE_RECHECK_INTERVAL: f32 = 5.0;
+const WANDER_RADIUS: u16 = 10;
 
 /// Перенесённые состояния `CreatureState` существа, которое не рабочий.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,8 +93,18 @@ impl World {
         self.begin_navigation_tick();
         self.begin_gold_lookup_tick();
         self.tick_stored_books();
+        // Как InstalledResearchProbe: тикают только существа хранителей,
+        // которые любят исследование.
         for index in 0..self.creatures.len() {
-            self.tick_researcher(kwd, WorldCreatureId(index), time, tpf, rng);
+            let creature = &self.creatures[index];
+            let prefers_research = kwd
+                .creatures
+                .as_ref()
+                .and_then(|defs| defs.get(&creature.creature_id))
+                .is_some_and(|def| def.happy_jobs.iter().any(|job| job.job_type == job_type::RESEARCH));
+            if i16::from(creature.owner_id) >= KEEPER1_ID && prefers_research {
+                self.tick_researcher(kwd, WorldCreatureId(index), time, tpf, rng);
+            }
         }
     }
 
@@ -191,7 +203,9 @@ impl World {
         }
         // unassingCurrentTask снимает задачу, но оставляет начатый путь
         self.creatures[id.0].research_work = None;
-        self.find_stuff_to_do(kwd, id, def, time, rng);
+        if !self.find_stuff_to_do(kwd, id, def, time, rng) {
+            self.wander(kwd, id, time, rng);
+        }
     }
 
     /// `IDLE.update`: голод и оплата сюда пока не входят.
@@ -201,21 +215,42 @@ impl World {
         }
         if self.creatures[id.0].motionless >= IDLE_RECHECK_INTERVAL {
             self.creatures[id.0].motionless = 0.0;
-            self.find_stuff_to_do(kwd, id, def, time, rng);
+            if !self.find_stuff_to_do(kwd, id, def, time, rng) && self.creatures[id.0].navigation().is_none() {
+                self.wander(kwd, id, time, rng);
+            }
         }
     }
 
     /// `findStuffToDo` → `findWork`: из профессий перенесено только исследование.
-    /// Без работы существо бродит (`wander`), это пока не перенесено.
-    fn find_stuff_to_do(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+    /// Возвращает `foundWork`.
+    fn find_stuff_to_do(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) -> bool {
         let creature = &self.creatures[id.0];
         if i16::from(creature.owner_id) < KEEPER1_ID
             || !def.happy_jobs.iter().any(|job| job.job_type == job_type::RESEARCH)
         {
-            return;
+            return false;
         }
         if self.try_pick_research(kwd, id, def, time, rng) {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return true;
+        }
+        false
+    }
+
+    /// `IDLE.wander` → `navigateToRandomPoint`: случайный доступный тайл в
+    /// радиусе 10. Герой стоит на месте. Дверь врага на пути (`attackDoor`)
+    /// пока не перенесена: такое существо остаётся без пути.
+    fn wander(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, rng: &mut JavaRandom) {
+        let creature = &self.creatures[id.0];
+        if i16::from(creature.owner_id) == GOOD_PLAYER_ID {
+            return;
+        }
+        let Some(start) = position_tile(creature.pose.position) else { return };
+        let destination = PathFinder::new(self, kwd, self.creature_agent(kwd, creature))
+            .find_random_accessible_tile(start, WANDER_RADIUS, rng);
+        if let Some(target) = destination {
+            let request = RouteRequest { target, face: None, work_position: None };
+            self.navigate_creature(kwd, id, request, time);
         }
     }
 
