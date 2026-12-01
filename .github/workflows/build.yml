@@ -45,6 +45,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
+      - name: Apply temporary dig idle debug patch
+        run: |
+          cd java-reference
+          git apply ../.github/parity/idle-debug.patch
       - name: Compare the reference against the shared traces
         env:
           OPENKEEPER_RESEARCH_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/player_research.trace
