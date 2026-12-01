@@ -470,6 +470,7 @@ pub struct World {
     pub rooms: Vec<RoomInstance>,
     objects: Vec<Option<WorldObject>>,
     libraries: BTreeMap<u32, LibraryStorage>,
+    pub(crate) placed_doors: HashMap<crate::navigation::Point, crate::navigation::PlacedDoor>,
     research: WorldResearch,
     ticks_per_sec: u16,
     /// Переменные уровня (MiscVariable по id).
@@ -560,6 +561,7 @@ impl World {
             rooms: Vec::new(),
             objects: Vec::new(),
             libraries: BTreeMap::new(),
+            placed_doors: HashMap::new(),
             research: WorldResearch::new(kwd, player_ids),
             ticks_per_sec: kwd
                 .level
@@ -607,6 +609,7 @@ impl World {
         // Порт `ObjectsController.loadObjects` + `constructObjects` комнат.
         world.load_things_objects(kwd);
         world.construct_room_objects(kwd);
+        world.load_navigation_doors(kwd);
 
         Some(world)
     }

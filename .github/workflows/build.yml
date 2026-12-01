@@ -28,7 +28,7 @@ jobs:
           if-no-files-found: error
 
   java-research:
-    name: Research parity (Java reference)
+    name: Parity (Java reference)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -45,16 +45,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
-      - name: Compare the reference against the shared research traces
+      - name: Compare the reference against the shared traces
         env:
           OPENKEEPER_RESEARCH_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/player_research.trace
           OPENKEEPER_LIBRARY_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/library_research.trace
+          OPENKEEPER_NAVIGATION_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/navigation.trace
         run: |
           test_dir=java-reference/src/test/java/toniarts/openkeeper/tools/convert/map
           mkdir -p "$test_dir"
-          cp .github/parity/*ResearchParityTest.java "$test_dir/"
+          cp .github/parity/*ParityTest.java "$test_dir/"
           cd java-reference
-          ./gradlew --no-daemon test --tests 'toniarts.openkeeper.tools.convert.map.*ResearchParityTest'
+          ./gradlew --no-daemon test --tests 'toniarts.openkeeper.tools.convert.map.*ParityTest'
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

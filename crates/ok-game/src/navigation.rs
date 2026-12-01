@@ -7,7 +7,10 @@
 //!
 //! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
 
+use std::collections::VecDeque;
+
 use ok_assets::kwd::terrain::terrain_flag;
+use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::KwdFile;
 
 use crate::world::World;
@@ -33,10 +36,71 @@ pub struct Navigable {
 /// Точка пути.
 pub type Point = (u16, u16);
 
+#[derive(Clone, Copy)]
+pub(crate) struct PlacedDoor {
+    owner: u8,
+    locked: bool,
+}
+
+const CARDINAL: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+
+fn offset((x, y): Point, dx: i32, dy: i32) -> Option<Point> {
+    Some((
+        (i32::from(x) + dx).try_into().ok()?,
+        (i32::from(y) + dy).try_into().ok()?,
+    ))
+}
+
+impl World {
+    // DoorsController.loadDoors discards doors without support or on another player's land.
+    pub(crate) fn load_navigation_doors(&mut self, kwd: &KwdFile) {
+        const LOCKED: u8 = 1;
+        const BLUEPRINT: u8 = 2;
+        const IS_BARRICADE: u32 = 0x0040;
+        let (Some(things), Some(catalog), Some(terrains)) =
+            (&kwd.things, &kwd.doors, &kwd.terrain_tiles)
+        else {
+            return;
+        };
+        for thing in things {
+            let Thing::Door(door) = thing else { continue };
+            if door.flag == BLUEPRINT || !self.players.contains(&door.player_id) {
+                continue;
+            }
+            let (Ok(x), Ok(y)) = (u16::try_from(door.pos_x), u16::try_from(door.pos_y)) else {
+                continue;
+            };
+            let Some(definition) = catalog.get(&door.door_id) else {
+                continue;
+            };
+            if !self
+                .tile(x, y)
+                .is_some_and(|tile| tile.owner_id == door.player_id)
+            {
+                continue;
+            }
+            let solid = |dx, dy| {
+                offset((x, y), dx, dy)
+                    .and_then(|(x, y)| self.tile(x, y))
+                    .and_then(|tile| terrains.get(&tile.terrain_id))
+                    .is_some_and(|terrain| terrain.has_flag(terrain_flag::SOLID))
+            };
+            if definition.flags & IS_BARRICADE != 0
+                || (solid(-1, 0) && solid(1, 0))
+                || (solid(0, -1) && solid(0, 1))
+            {
+                self.placed_doors.entry((x, y)).or_insert(PlacedDoor {
+                    owner: door.player_id,
+                    locked: door.flag == LOCKED,
+                });
+            }
+        }
+    }
+}
+
 /// Порт `MapIndexedGraph.getCost` — стоимость перехода from → to.
 ///
 /// `None` — тайл непроходим для этой сущности.
-/// `blocking_door` — есть ли дверь на тайле, которую можно сломать.
 pub fn get_cost(
     world: &World,
     kwd: &KwdFile,
@@ -71,8 +135,13 @@ pub fn get_cost(
         }
     }
 
-    // Двери: ломаемые стоят усилий, прочие останавливают.
-    // Двери добавляются на этапе дверей; здесь — проходимость тайла без двери.
+    if world
+        .placed_doors
+        .get(&to)
+        .is_some_and(|door| door.locked || door.owner != navigable.owner_id)
+    {
+        return navigable.can_break_doors.then_some(DOOR_COST);
+    }
 
     // Terrain
     if terrain.has_flag(terrain_flag::ROOM) {
@@ -112,6 +181,67 @@ impl MapPath {
     }
 }
 
+/// Очередь libGDX 1.9.8: равные дочерние узлы при спуске выбираются справа.
+struct OpenList {
+    heap: Vec<(f32, usize)>,
+    slots: Vec<Option<usize>>,
+}
+
+impl OpenList {
+    fn new(node_count: usize) -> Self {
+        Self {
+            heap: Vec::new(),
+            slots: vec![None; node_count],
+        }
+    }
+
+    fn swap(&mut self, a: usize, b: usize) {
+        self.heap.swap(a, b);
+        self.slots[self.heap[a].1] = Some(a);
+        self.slots[self.heap[b].1] = Some(b);
+    }
+
+    fn push(&mut self, cost: f32, node: usize) {
+        let mut at = self.heap.len();
+        self.heap.push((cost, node));
+        self.slots[node] = Some(at);
+        while at > 0 {
+            let parent = (at - 1) / 2;
+            if self.heap[parent].0 <= cost {
+                break;
+            }
+            self.swap(at, parent);
+            at = parent;
+        }
+    }
+
+    fn remove(&mut self, mut at: usize) -> usize {
+        let (_, removed) = self.heap.swap_remove(at);
+        self.slots[removed] = None;
+        if let Some(&(_, moved)) = self.heap.get(at) {
+            self.slots[moved] = Some(at);
+            loop {
+                let left = at * 2 + 1;
+                if left >= self.heap.len() {
+                    break;
+                }
+                let right = left + 1;
+                let child = if right < self.heap.len() && self.heap[right].0 <= self.heap[left].0 {
+                    right
+                } else {
+                    left
+                };
+                if self.heap[child].0 >= self.heap[at].0 {
+                    break;
+                }
+                self.swap(at, child);
+                at = child;
+            }
+        }
+        removed
+    }
+}
+
 /// Порт `MapPathFinder` (libGDX `IndexedAStarPathFinder`) — A* по индексам.
 pub struct PathFinder<'a> {
     world: &'a World,
@@ -136,7 +266,14 @@ impl<'a> PathFinder<'a> {
             if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
                 return None;
             }
-            get_cost(self.world, self.kwd, &self.navigable, Some(p), (x as u16, y as u16), true)
+            get_cost(
+                self.world,
+                self.kwd,
+                &self.navigable,
+                Some(p),
+                (x as u16, y as u16),
+                true,
+            )
         };
 
         // Порядок как в оригинале: N, E, S, W (+ диагонали)
@@ -171,134 +308,144 @@ impl<'a> PathFinder<'a> {
         }
     }
 
-    /// Порт `searchConnectionPath(start, endNode, heuristic)`.
+    /// Порт `searchNodePath`: включает старт и цель (один тайл, если они совпадают).
     ///
-    /// Возвращает путь из тайлов НЕ включая старт (как в libGDX
-    /// `searchNodePath` — путь начинается со следующего тайла).
     pub fn find_path(&self, start: Point, end: Point) -> Option<MapPath> {
-        if start == end {
-            return Some(MapPath { points: vec![] });
-        }
-        // Старт и цель должны быть проходимы
-        if get_cost(self.world, self.kwd, &self.navigable, None, end, false).is_none() {
-            return None;
-        }
-
-        let n = self.world.width as usize * self.world.height as usize;
-        let idx = |p: Point| -> usize { p.1 as usize * self.world.width as usize + p.0 as usize };
-        let _ = n;
-
-        let mut g_score = vec![f32::INFINITY; self.world.tiles.len()];
-        let mut came_from: Vec<Option<Point>> = vec![None; self.world.tiles.len()];
-        let mut open: Vec<(f32, Point)> = Vec::new(); // (f, point) — бинарная куча вручную
-
-        // Простой минимизирующий пуш
-        let push_open = |open: &mut Vec<(f32, Point)>, f: f32, p: Point| {
-            open.push((f, p));
-            // sift up
-            let mut i = open.len() - 1;
-            while i > 0 {
-                let parent = (i - 1) / 2;
-                if open[parent].0 <= open[i].0 {
-                    break;
-                }
-                open.swap(parent, i);
-                i = parent;
-            }
-        };
-        let pop_open = |open: &mut Vec<(f32, Point)>| -> Point {
-            let top = open[0].1;
-            let last = open.pop().unwrap();
-            if !open.is_empty() {
-                open[0] = last;
-                let mut i = 0;
-                loop {
-                    let l = i * 2 + 1;
-                    let r = i * 2 + 2;
-                    let mut smallest = i;
-                    if l < open.len() && open[l].0 < open[smallest].0 {
-                        smallest = l;
-                    }
-                    if r < open.len() && open[r].0 < open[smallest].0 {
-                        smallest = r;
-                    }
-                    if smallest == i {
-                        break;
-                    }
-                    open.swap(smallest, i);
-                    i = smallest;
-                }
-            }
-            top
-        };
-
-        g_score[idx(start)] = 0.0;
-        push_open(&mut open, map_distance(start, end), start);
-
+        self.world.tile(start.0, start.1)?;
+        self.world.tile(end.0, end.1)?;
+        let width = usize::from(self.world.width);
+        let idx = |(x, y): Point| usize::from(y) * width + usize::from(x);
+        let point = |index: usize| ((index % width) as u16, (index / width) as u16);
+        let count = self.world.tiles.len();
+        let mut costs = vec![f32::INFINITY; count];
+        let mut estimates = vec![0.0; count];
+        let mut came_from = vec![None; count];
+        let mut open = OpenList::new(count);
+        costs[idx(start)] = 0.0;
+        estimates[idx(start)] = map_distance(start, end);
+        open.push(estimates[idx(start)], idx(start));
         let mut connections = Vec::with_capacity(8);
-        let mut closed = vec![false; self.world.tiles.len()];
 
-        while !open.is_empty() {
-            let current = pop_open(&mut open);
-            if current == end {
-                // Восстановить путь
-                let mut points = Vec::new();
-                let mut cur = end;
-                while cur != start {
-                    points.push(cur);
-                    match came_from[idx(cur)] {
-                        Some(prev) => cur = prev,
-                        None => break,
-                    }
+        while !open.heap.is_empty() {
+            let current = open.remove(0);
+            if current == idx(end) {
+                let mut points = vec![end];
+                let mut node = current;
+                while let Some(prev) = came_from[node] {
+                    points.push(point(prev));
+                    node = prev;
                 }
                 points.reverse();
                 return Some(MapPath { points });
             }
-            let ci = idx(current);
-            if closed[ci] {
-                continue;
-            }
-            closed[ci] = true;
-
-            self.connections(current, &mut connections);
-            for (next, cost) in &connections {
-                let ni = idx(*next);
-                if closed[ni] {
+            self.connections(point(current), &mut connections);
+            for &(next, cost) in &connections {
+                let node = idx(next);
+                let tentative = costs[current] + cost;
+                if costs[node] <= tentative {
                     continue;
                 }
-                let tentative = g_score[ci] + cost;
-                if tentative < g_score[ni] {
-                    g_score[ni] = tentative;
-                    came_from[ni] = Some(current);
-                    let f = tentative + map_distance(*next, end);
-                    push_open(&mut open, f, *next);
-                }
+                // IndexedAStarPathFinder переоткрывает даже уже закрытый узел.
+                let heuristic = if costs[node].is_finite() {
+                    if let Some(at) = open.slots[node] {
+                        open.remove(at);
+                    }
+                    estimates[node] - costs[node]
+                } else {
+                    map_distance(next, end)
+                };
+                costs[node] = tentative;
+                estimates[node] = tentative + heuristic;
+                came_from[node] = Some(current);
+                open.push(estimates[node], node);
             }
         }
         None
     }
 
-    /// Порт `NavigationService.isReachable`: BFS/проверка досягаемости.
+    /// Свежая проверка достижимости по ортогональным шагам. Кэша на такт пока нет.
     pub fn is_reachable(&self, start: Point, end: Point) -> bool {
-        // Быстрая проверка через A*: путь найден = достижимо
-        self.find_path(start, end).is_some()
+        if self.world.tile(start.0, start.1).is_none() || self.world.tile(end.0, end.1).is_none() {
+            return false;
+        }
+        let index = |(x, y): Point| usize::from(y) * usize::from(self.world.width) + usize::from(x);
+        let mut visited = vec![false; self.world.tiles.len()];
+        visited[index(start)] = true;
+        let mut queue = VecDeque::from([start]);
+        while let Some(current) = queue.pop_front() {
+            if current == end {
+                return true;
+            }
+            for next in CARDINAL
+                .into_iter()
+                .filter_map(|(dx, dy)| offset(current, dx, dy))
+            {
+                if self.world.tile(next.0, next.1).is_some()
+                    && !visited[index(next)]
+                    && get_cost(
+                        self.world,
+                        self.kwd,
+                        &self.navigable,
+                        Some(current),
+                        next,
+                        true,
+                    )
+                    .is_some()
+                {
+                    visited[index(next)] = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+        false
     }
 
     /// Порт `findRandomAccessibleTile`: случайный проходимый тайл в радиусе.
-    pub fn find_random_accessible_tile(&self, start: Point, radius: u16, rng: &mut impl FnMut() -> u32) -> Option<Point> {
+    pub fn find_random_accessible_tile(
+        &self,
+        start: Point,
+        radius: u16,
+        rng: &mut impl FnMut() -> u32,
+    ) -> Option<Point> {
+        self.world.tile(start.0, start.1)?;
         let mut candidates = Vec::new();
-        for dy in -(radius as i32)..=(radius as i32) {
-            for dx in -(radius as i32)..=(radius as i32) {
-                let x = start.0 as i32 + dx;
-                let y = start.1 as i32 + dy;
-                if x < 0 || y < 0 || x >= self.world.width as i32 || y >= self.world.height as i32 {
-                    continue;
-                }
-                let p = (x as u16, y as u16);
-                if get_cost(self.world, self.kwd, &self.navigable, None, p, false).is_some() {
-                    candidates.push(p);
-                }
+        let mut visited = vec![false; self.world.tiles.len()];
+        // Обход в глубину как в Java: включая проверку текущей клетки,
+        // поскольку она тоже может попасть в множество посещённых.
+        let mut stack = vec![(start, radius, 0_u8)];
+        while let Some((current, remaining, next)) = stack.last_mut() {
+            if *remaining == 0 || *next == 9 {
+                stack.pop();
+                continue;
             }
+            let i = i32::from(*next);
+            *next += 1;
+            let Some(p) = offset(*current, i % 3 - 1, i / 3 - 1) else {
+                continue;
+            };
+            if self.world.tile(p.0, p.1).is_none() {
+                continue;
+            }
+            let index = usize::from(p.1) * usize::from(self.world.width) + usize::from(p.0);
+            if visited[index]
+                || get_cost(
+                    self.world,
+                    self.kwd,
+                    &self.navigable,
+                    Some(*current),
+                    p,
+                    true,
+                )
+                .is_none()
+            {
+                continue;
+            }
+            visited[index] = true;
+            if p != start {
+                candidates.push(p);
+            }
+            let remaining = *remaining - 1;
+            stack.push((p, remaining, 0));
         }
         if candidates.is_empty() {
             return None;

@@ -1,0 +1,40 @@
+...#...
+.......
+#######
+..~....
+#######
+..=....
+#######
+..D.LB.
+#######
+..#....
+#######
+..C....
+
+path walker 1 1 2 0 1,1;1,0;2,0
+path flyer 1 1 2 0 1,1;2,0
+path flyer 2 0 3 1 2,0;2,1;3,1
+step flyer 2 0 3 1 1.0
+step walker 2 0 3 1 -
+path walker 3 0 3 0 3,0
+path walker 7 0 7 0 -
+path walker 0 3 4 3 -
+path swimmer 0 3 4 3 0,3;1,3;2,3;3,3;4,3
+step swimmer 1 3 2 3 1.4
+step flyer 1 3 2 3 1.0
+reach walker 0 5 4 5 false
+reach lava 0 5 4 5 true
+reach flyer 0 5 4 5 true
+reach flyer 0 3 0 5 false
+reach walker 0 7 3 7 true
+reach enemy 0 7 3 7 false
+reach breaker 0 7 6 7 true
+path enemy 2 7 3 7 2,7;3,7
+path enemy 3 7 2 7 -
+step breaker 1 7 2 7 8.0
+step walker 3 7 4 7 -
+step enemy 6 7 5 7 1.0
+step enemy 1 11 2 11 1.0
+random walker 0 9 4 0 1,9
+random walker 0 9 1 0 1,9
+random enemy 3 7 1 0 -
