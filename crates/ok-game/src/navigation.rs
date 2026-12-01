@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 
+use ok_assets::kwd::catalog::TileConstruction;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::KwdFile;
@@ -49,6 +50,68 @@ fn offset((x, y): Point, dx: i32, dy: i32) -> Option<Point> {
         (i32::from(x) + dx).try_into().ok()?,
         (i32::from(y) + dy).try_into().ok()?,
     ))
+}
+
+/// Правила `RoomControllerFactory` и `IRoomController.isTileAccessible`.
+fn room_accessible(
+    world: &World,
+    kwd: &KwdFile,
+    from: Option<Point>,
+    to: Point,
+    room_index: u32,
+) -> bool {
+    let room = &world.rooms[room_index as usize];
+    let Some(definition) = kwd
+        .rooms_by_terrain_id
+        .as_ref()
+        .and_then(|rooms| rooms.get(&room.terrain_id))
+    else {
+        return true;
+    };
+    match definition.tile_construction {
+        TileConstruction::ThreeByThree | TileConstruction::FiveByFiveRotated => {
+            let Some((min_x, _, min_y, _)) = room.bounds() else {
+                return true;
+            };
+            let (x, y) = (i32::from(to.0) - min_x, i32::from(to.1) - min_y);
+            if definition.tile_construction == TileConstruction::ThreeByThree {
+                (x, y) != (1, 1)
+            } else {
+                x == 0 || x == 4 || y == 0 || y == 4
+            }
+        }
+        TileConstruction::DoubleQuad => {
+            let in_room =
+                |(x, y)| world.tile(x, y).and_then(|tile| tile.room_id) == Some(room_index);
+            let inside = |point| {
+                in_room(point)
+                    && (-1..=1)
+                        .all(|dy| (-1..=1).all(|dx| offset(point, dx, dy).is_some_and(in_room)))
+            };
+            let to_inside = inside(to);
+            let prison = definition.name.eq_ignore_ascii_case("Prison");
+            let pit = definition.name.eq_ignore_ascii_case("Combat Pit");
+            let Some(from) = from else {
+                return prison || !to_inside;
+            };
+            let from_inside = inside(from);
+            if from_inside == to_inside {
+                return true;
+            }
+            if prison || pit {
+                // Порядок координат RoomInstance совпадает с порядком Java.
+                let door = room
+                    .coordinates
+                    .iter()
+                    .copied()
+                    .find(|&point| offset(point, 0, 1).is_some_and(inside));
+                let outside = if from_inside { to } else { from };
+                return door == Some(outside);
+            }
+            false
+        }
+        _ => true,
+    }
 }
 
 impl World {
@@ -145,9 +208,9 @@ pub fn get_cost(
 
     // Terrain
     if terrain.has_flag(terrain_flag::ROOM) {
-        // Комнаты: проходимость решается комнатой; тайл комнаты не solid,
-        // значит пешеходен (мостики/вода в комнатах уточняются комнатой)
-        Some(DEFAULT_COST)
+        tile.room_id
+            .is_none_or(|room| room_accessible(world, kwd, from, to, room))
+            .then_some(DEFAULT_COST)
     } else if navigable.can_fly {
         Some(DEFAULT_COST)
     } else if terrain.has_flag(terrain_flag::LAVA) && !navigable.can_walk_on_lava {

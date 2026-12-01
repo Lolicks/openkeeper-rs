@@ -1,3 +1,4 @@
+use ok_assets::kwd::catalog::{Room, TileConstruction};
 use ok_assets::kwd::catalog2::Door;
 use ok_assets::kwd::terrain::{terrain_flag, Terrain};
 use ok_assets::kwd::things::{DoorThing, Thing};
@@ -7,6 +8,18 @@ use ok_game::World;
 
 #[test]
 fn matches_navigation_trace() {
+    let room_types = [
+        ('P', 15, "Portal", TileConstruction::ThreeByThree),
+        (
+            'H',
+            16,
+            "Dungeon Heart",
+            TileConstruction::FiveByFiveRotated,
+        ),
+        ('I', 17, "Prison", TileConstruction::DoubleQuad),
+        ('F', 18, "Combat Pit", TileConstruction::DoubleQuad),
+        ('Q', 19, "Double Quad", TileConstruction::DoubleQuad),
+    ];
     let mut lines = include_str!("fixtures/navigation.trace").lines();
     let rows: Vec<_> = lines.by_ref().take_while(|line| !line.is_empty()).collect();
     let mut doors = Vec::new();
@@ -32,7 +45,7 @@ fn matches_navigation_trace() {
                     '#' => 2,
                     '~' => 3,
                     '=' => 4,
-                    _ => 1,
+                    _ => room_types.iter().find(|r| r.0 == c).map_or(1, |r| r.1),
                 },
                 player_id: 3,
                 bridge: BridgeTerrainType::None,
@@ -54,6 +67,11 @@ fn matches_navigation_trace() {
                 (4, terrain_flag::LAVA),
             ]
             .into_iter()
+            .chain(
+                room_types
+                    .iter()
+                    .map(|r| (r.1, terrain_flag::OWNABLE | terrain_flag::ROOM)),
+            )
             .map(|(terrain_id, flags)| {
                 (
                     terrain_id,
@@ -65,6 +83,23 @@ fn matches_navigation_trace() {
                 )
             })
             .collect(),
+        ),
+        rooms_by_terrain_id: Some(
+            room_types
+                .into_iter()
+                .map(|(_, terrain_id, name, tile_construction)| {
+                    (
+                        terrain_id,
+                        Room {
+                            room_id: terrain_id,
+                            terrain_id,
+                            name: name.to_owned(),
+                            tile_construction,
+                            ..Room::default()
+                        },
+                    )
+                })
+                .collect(),
         ),
         doors: Some([(1, Door::default())].into()),
         things: Some(doors),
