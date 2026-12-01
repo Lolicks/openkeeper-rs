@@ -8,3 +8,6 @@ description = "OpenKeeper-rs: игровая логика (карта, суще�
 [dependencies]
 ok-assets = { path = "../ok-assets" }
 crossbeam-queue = "0.3"
+
+[dev-dependencies]
+ok-core = { path = "../ok-core" }
