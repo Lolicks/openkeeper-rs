@@ -729,7 +729,10 @@ fn build_scene(
                 // не запускается вовсе, поэтому остаётся bind-поза KMF —
                 // кадр 0. Для остальных AnimatingMesh порт
                 // `ObjectViewControl.playAnimation` играет с текущего времени.
-                let is_prison_door = matches!(object.object_id, OBJECT_PRISON_DOOR_ID | OBJECT_PRISON_DOORBAR_ID);
+                let is_prison_door = matches!(
+                    object.object_id,
+                    OBJECT_PRISON_DOOR_ID | OBJECT_PRISON_DOORBAR_ID
+                );
                 let is_animated = !is_prison_door
                     && matches!(
                         resource.data,
@@ -1065,10 +1068,10 @@ impl ApplicationHandler for App {
                         .unwrap_or_else(|| starting_camera_tile(&self.kwd, world));
                     let mut camera =
                         PlayerCamera::new(preset, [world.width as f32, world.height as f32]);
-                    camera.set_look_at(start);
                     if let Some(height) = self.zoom {
                         camera.set_height(height - camera.get_height());
                     }
+                    camera.set_look_at(start);
                     self.camera = camera;
                 }
                 self.rebuild_scene();
@@ -1232,8 +1235,8 @@ impl App {
             views.advance(world, &self.kwd, dt);
         }
 
-        // Anim-объекты (сердце, двери) и пламя: динамика каждый кадр;
-        // статика берётся из кеша.
+        // Анимации и существа перестраиваются каждый кадр, а такт логики
+        // может добавить или передвинуть книгу даже при отсутствии анимаций.
         let phase_changed =
             self.static_phase != self.heart_construction.visibility_phase();
         if phase_changed || logic_advanced
