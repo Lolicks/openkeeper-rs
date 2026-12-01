@@ -2,13 +2,15 @@
 
 use ok_assets::kwd::art::{ArtResource, ArtResourceData, ArtResourceType};
 use ok_assets::kwd::catalog::{object_flag, room_flag, GameObject, Room, TileConstruction};
+use ok_assets::kwd::creatures::{animation_type, job_type, Creature, CreatureAttributes, JobPreference};
 use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+use ok_assets::kwd::things::{CreatureThing, KeeperCreature, Thing};
 use ok_assets::kwd::variables::{MiscType, MiscVariable};
 use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
 use ok_game::movement::position_tile;
 use ok_game::navigation::{JavaRandom, Point};
 use ok_game::level_simulation::LevelSimulation;
-use ok_game::world::{Chicken, ChickenState, WorldObjectId};
+use ok_game::world::{AiState, Chicken, ChickenState, WorldCreature, WorldObjectId};
 use ok_game::World;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -20,6 +22,10 @@ const OBJECT_EGG_ID: u8 = 47;
 
 /// Анимация с частотой 30 кадров/с, как у кур и яиц в Objects.kwd.
 fn animation(name: &str, frames: u32) -> ArtResource {
+    animation_at(name, frames, 30)
+}
+
+fn animation_at(name: &str, frames: u32, fps: u32) -> ArtResource {
     ArtResource {
         name: name.into(),
         flags: 0,
@@ -29,13 +35,16 @@ fn animation(name: &str, frames: u32) -> ArtResource {
         start_af: None,
         end_af: None,
         unknown_n: None,
-        data: ArtResourceData::AnimatingMesh { frames, fps: 30, start_dist: 0, end_dist: 0 },
+        data: ArtResourceData::AnimatingMesh { frames, fps, start_dist: 0, end_dist: 0 },
     }
 }
 
 /// Карта 9x8 с краем из скалы и инкубатором `x0,y0,w,h`; курица, яйцо и
 /// курятник — с настоящими значениями из Objects.kwd/Rooms.kwd.
-fn fixture(rect: &str, settings: &str) -> KwdFile {
+/// Голодные существа как в ResearchWorkParityTest: любят исследование, но
+/// библиотеки нет. `hunger` — «сколько кур,раз в сколько секунд,кадров еды
+/// при 25 кадр/с», затем тайлы существ хранителя.
+fn fixture(rect: &str, settings: &str, hunger: Option<&str>) -> KwdFile {
     let rect: Vec<u16> = rect.split(',').map(|v| v.parse().unwrap()).collect();
     let (x0, y0, w, h) = (rect[0], rect[1], rect[2], rect[3]);
     let settings: Vec<i32> = settings.split(',').map(|v| v.parse().unwrap()).collect();
@@ -74,6 +83,26 @@ fn fixture(rect: &str, settings: &str) -> KwdFile {
         ..GameObject::default()
     };
     let coop = GameObject { object_id: 35, ..GameObject::default() };
+    let mut specs = hunger.map(|spec| spec.split(';'));
+    let need: Option<Vec<&str>> = specs.as_mut().map(|specs| specs.next().unwrap().split(',').collect());
+    let placements: Vec<&str> = specs.into_iter().flatten().collect();
+    let mut creature = Creature {
+        creature_id: 1,
+        attributes: CreatureAttributes {
+            width: 0.75,
+            hp: 100,
+            speed: 2.0,
+            research_per_second: 80,
+            hunger_fill: need.as_ref().map_or(0, |need| need[0].parse().unwrap()),
+            hunger_rate: need.as_ref().map_or(0.0, |need| need[1].parse().unwrap()),
+            ..CreatureAttributes::default()
+        },
+        ..Creature::default()
+    };
+    creature.happy_jobs[0] = JobPreference { job_type: job_type::RESEARCH, chance: 100, ..JobPreference::default() };
+    if let Some(need) = &need {
+        creature.animations.insert(animation_type::EATING, Some(animation_at("eating-fixture", need[2].parse().unwrap(), 25)));
+    }
     let mut kwd = KwdFile {
         level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
         map: Some(GameMap {
@@ -108,6 +137,27 @@ fn fixture(rect: &str, settings: &str) -> KwdFile {
         rooms: Some([(4, hatchery.clone())].into()),
         rooms_by_terrain_id: Some([(15, hatchery)].into()),
         objects: Some([(9, chicken), (OBJECT_EGG_ID, egg), (35, coop)].into()),
+        creatures: Some([(1, creature)].into()),
+        things: Some(
+            placements
+                .iter()
+                .map(|start| {
+                    let (x, z) = start.split_once(',').unwrap();
+                    Thing::KeeperCreature(KeeperCreature {
+                        player_id: 3,
+                        base: CreatureThing {
+                            creature_id: 1,
+                            pos_x: x.parse().unwrap(),
+                            pos_y: z.parse().unwrap(),
+                            level: 1,
+                            initial_health: 100,
+                            ..CreatureThing::default()
+                        },
+                        ..KeeperCreature::default()
+                    })
+                })
+                .collect(),
+        ),
         ..KwdFile::default()
     };
     for (misc, value) in [
@@ -152,6 +202,35 @@ fn bird(world: &World, id: WorldObjectId, chicken: &Chicken) -> String {
     format!("{kind}{}{flags}:{state}{exact}{target}", point(tile(object.position)))
 }
 
+/// Существо как в Java: тайл, состояние ИИ, сколько ещё кур нужно и задача:
+/// `GO_TO_EAT:<тайл еды>@<точное место>:<фаза>` или цель блуждания `~x,y`.
+fn keeper(world: &World, creature: &WorldCreature) -> String {
+    let at = point(position_tile(creature.pose.position).unwrap());
+    let state = match creature.ai_state() {
+        Some(AiState::Idle) => "IDLE",
+        Some(AiState::Work) => "WORK",
+        Some(AiState::Eating) => "EATING",
+        None => "null",
+    };
+    let hunger = creature.hunger().map_or_else(|| "-".into(), |h| h.amount_needed.to_string());
+    let job = if let Some(eat) = creature.eat_work() {
+        let mut job = format!("GO_TO_EAT:{}", point(eat.tile));
+        if eat.started || creature.navigation().is_some() {
+            let exact = world
+                .object(eat.food)
+                .map_or_else(|| "@-".into(), |food| format!("@{:.4},{:.4}", food.position[0], food.position[2]));
+            let phase = if eat.started { "work" } else { "walk" };
+            job += &format!("{exact}:{phase}");
+        }
+        job
+    } else if creature.research_work().is_some() {
+        "RESEARCH".into()
+    } else {
+        creature.navigation().map_or_else(|| "-".into(), |nav| format!("~{}", point(nav.target)))
+    };
+    format!("{at}:{state}:{hunger}:{job}")
+}
+
 /// Запись изменений после такта логики: инкубатор, затем каждая птица по
 /// порядку первого появления (`-` — птицы больше нет).
 #[derive(Default)]
@@ -160,6 +239,7 @@ struct Recorder {
     previous: String,
     ordinals: HashMap<WorldObjectId, usize>,
     descriptions: BTreeMap<WorldObjectId, String>,
+    creatures: Vec<String>,
 }
 
 impl Recorder {
@@ -185,11 +265,22 @@ impl Recorder {
             self.descriptions.remove(&id);
             self.events.push(format!("{tick} #{}=-", self.ordinals[&id]));
         }
+        for (index, (_, creature)) in world.creatures().enumerate() {
+            let description = keeper(world, creature);
+            if self.creatures.get(index) != Some(&description) {
+                self.events.push(format!("{tick} @{index}={description}"));
+                if index < self.creatures.len() {
+                    self.creatures[index] = description;
+                } else {
+                    self.creatures.push(description);
+                }
+            }
+        }
     }
 }
 
 fn replay(fields: &[&str]) -> String {
-    let kwd = fixture(fields[2], fields[3]);
+    let kwd = fixture(fields[2], fields[3], fields.get(7).copied());
     let ticks: u64 = fields[4].parse().unwrap();
     let seed: i64 = fields[1].parse().unwrap();
     let mut world = World::new(&kwd, &PLAYERS).unwrap();

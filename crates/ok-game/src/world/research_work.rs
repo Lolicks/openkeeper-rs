@@ -58,6 +58,7 @@ impl World {
     pub(crate) fn tick_level_logic(&mut self, kwd: &KwdFile, time: f64, tpf: f32, rng: &mut JavaRandom) {
         self.begin_navigation_tick();
         self.begin_gold_lookup_tick();
+        self.refresh_eat_locations();
         self.tick_stored_books();
         // GameLoopManager: ChickenSpawnSystem идёт до CreatureAiSystem
         self.tick_chicken_spawn(kwd, time, tpf, rng);

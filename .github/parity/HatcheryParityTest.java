@@ -14,6 +14,9 @@ import java.util.Random;
 import org.junit.jupiter.api.Test;
 import toniarts.openkeeper.common.RoomInstance;
 import toniarts.openkeeper.game.component.ChickenAi;
+import toniarts.openkeeper.game.component.CreatureComponent;
+import toniarts.openkeeper.game.component.CreatureHunger;
+import toniarts.openkeeper.game.component.TaskComponent;
 import toniarts.openkeeper.game.component.Decay;
 import toniarts.openkeeper.game.component.Navigation;
 import toniarts.openkeeper.game.component.ObjectComponent;
@@ -27,6 +30,7 @@ import toniarts.openkeeper.game.controller.IGameWorldController;
 import toniarts.openkeeper.game.controller.ILevelInfo;
 import toniarts.openkeeper.game.controller.IMapController;
 import toniarts.openkeeper.game.controller.ObjectsController;
+import toniarts.openkeeper.game.controller.creature.CreatureController;
 import toniarts.openkeeper.game.controller.room.AbstractRoomController.ObjectType;
 import toniarts.openkeeper.game.controller.room.HatcheryController;
 import toniarts.openkeeper.game.logic.ChickenAiSystem;
@@ -36,13 +40,17 @@ import toniarts.openkeeper.game.logic.PositionSystem;
 import toniarts.openkeeper.game.map.IMapDataInformation;
 import toniarts.openkeeper.game.map.IMapTileController;
 import toniarts.openkeeper.game.navigation.NavigationService;
+import toniarts.openkeeper.game.task.TaskManager;
 import toniarts.openkeeper.utils.Point;
 import toniarts.openkeeper.utils.Utils;
 import toniarts.openkeeper.utils.WorldUtils;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
-/** Tick the original hatchery, chicken spawning and chicken AI on a synthetic level with real DK II values. */
+/**
+ * Tick the original hatchery, chicken spawning and chicken AI on a synthetic level with real DK II values.
+ * Optional 8th field: hunger fill,hunger rate,eating frames at 25 fps, then the keeper's creatures x,z, which eat the chickens.
+ */
 class HatcheryParityTest {
     private static final short OWNER = 3;
     private static final int WIDTH = 9, HEIGHT = 8, TICKS_PER_SEC = 30;
@@ -105,12 +113,31 @@ class HatcheryParityTest {
         definitions.put(9, chicken);
         definitions.put(47, egg);
 
+        // Hungry creatures as in ResearchWorkParityTest: they like research, but there is no library
+        var creature = creature(fields.length > 7 ? fields[7] : null);
+        var placements = new ArrayList<Thing.KeeperCreature>();
+        if (fields.length > 7) {
+            var specs = fields[7].split(";");
+            for (int i = 1; i < specs.length; i++) {
+                String[] pos = specs[i].split(",");
+                var placement = new Thing.KeeperCreature();
+                placement.setCreatureId(creature.getId());
+                placement.setPosX(Integer.parseInt(pos[0]));
+                placement.setPosY(Integer.parseInt(pos[1]));
+                placement.setPlayerId(OWNER);
+                placement.setLevel((short) 1);
+                placement.setInitialHealth(100);
+                placement.setFlags(EnumSet.of(Thing.Creature.CreatureFlag.WILL_FIGHT));
+                placements.add(placement);
+            }
+        }
         var kwd = proxy(IKwdFile.class, (p, m, a) -> switch (m.getName()) {
             case "getObject" -> definitions.computeIfAbsent((int) a[0], id -> LibraryResearchParityTest.definition(id));
             case "getGameLevel" -> levelData;
+            case "getCreature" -> creature;
             case "getImp" -> new Creature();
             case "getCreatureStats" -> null;
-            case "getThings" -> List.of();
+            case "getThings" -> a != null && a[0] == Thing.KeeperCreature.class ? placements : List.of();
             case "getResearchOrder" -> List.of();
             default -> throw new AssertionError(m.getName());
         });
@@ -167,6 +194,11 @@ class HatcheryParityTest {
         });
         var lookup = new PositionSystem(map, data, creatures, noDoors, objects);
         var navigation = navigationRef[0] = new NavigationService(map, lookup);
+        var tasks = new TaskManager(data, world, map, objects, creatures, navigation, List.of(player), level, lookup, settings);
+        var keepers = data.findEntities(null, CreatureComponent.class).stream().sorted()
+                .map(id -> new CreatureController(id, data, creature, navigation, tasks, timer, settings,
+                        creatures, lookup, map, level, objects, null, null)).toList();
+        assertEquals(placements.size(), keepers.size());
 
         var events = new ArrayList<String>();
         events.add("coops=" + String.join("/", room.getFloorFurniture().stream().sorted()
@@ -180,11 +212,13 @@ class HatcheryParityTest {
         String previous = "";
         var ordinals = new HashMap<com.simsilica.es.EntityId, Integer>();
         var descriptions = new HashMap<com.simsilica.es.EntityId, String>();
+        var creatureDescriptions = new HashMap<Integer, String>();
         for (int tick = 1; tick <= ticks; tick++) {
             time[0] = (double) tick / TICKS_PER_SEC;
             lookup.processTick(1f / TICKS_PER_SEC);
             navigation.processTick(0);
             spawn.processTick(1f / TICKS_PER_SEC);
+            keepers.forEach(c -> c.processTick(1f / TICKS_PER_SEC));
             if (chickens != null) chickens.processTick(1f / TICKS_PER_SEC);
             String state = "cap=" + room.getUsedCapacity() + " last=" + String.format(Locale.ROOT, "%.8f", room.getLastSpawnTime());
             if (!state.equals(previous)) {
@@ -205,6 +239,12 @@ class HatcheryParityTest {
                     events.add(tick + " #" + ordinals.get(id) + "=-");
                 }
             }
+            for (int i = 0; i < keepers.size(); i++) {
+                String description = keeper(data, keepers.get(i));
+                if (!description.equals(creatureDescriptions.put(i, description))) {
+                    events.add(tick + " @" + i + "=" + description);
+                }
+            }
             movement.processTick(1f / 60);
             movement.processTick(1f / 60);
         }
@@ -216,6 +256,7 @@ class HatcheryParityTest {
         spawn.stop();
         if (chickens != null) chickens.stop();
         lookup.stop();
+        tasks.stop();
         return String.join(";", events);
     }
 
@@ -244,6 +285,56 @@ class HatcheryParityTest {
                 ? String.format(Locale.ROOT, "@%.4f,%.4f", data.getComponent(id, Position.class).position.x,
                         data.getComponent(id, Position.class).position.z) : "";
         return kind + point(at) + flags + ":" + state + exact + (nav == null ? "" : ">" + point(nav.target));
+    }
+
+    /** Tile, AI state, chickens still needed and the task: eat:<task location>@<work position>><face>:<phase> or ~<wander target>. */
+    private static String keeper(DefaultEntityData data, CreatureController c) {
+        var at = point(c.getCreatureCoordinates());
+        var hunger = data.getComponent(c.getEntityId(), CreatureHunger.class);
+        var nav = data.getComponent(c.getEntityId(), Navigation.class);
+        var task = c.getAssignedTask();
+        String job;
+        if (task == null) {
+            job = nav == null ? "-" : "~" + point(nav.target);
+        } else {
+            var state = data.getComponent(c.getEntityId(), TaskComponent.class);
+            var location = task.getTaskLocation();
+            job = task.getTaskType() + ":" + (location == null ? "-" : point(location));
+            if (state.taskStarted || nav != null) {
+                var exact = task.getWorkPosition(c);
+                job += (exact == null ? "@-" : String.format(Locale.ROOT, "@%.4f,%.4f", exact.x, exact.y))
+                        + ":" + (state.taskStarted ? "work" : "walk");
+            }
+        }
+        return at + ":" + c.getStateMachine().getCurrentState() + ":" + (hunger == null ? "-" : hunger.amountNeeded) + ":" + job;
+    }
+
+    private static Creature creature(String spec) {
+        var creature = new Creature();
+        creature.setCreatureId((short) 1);
+        creature.setFlags(EnumSet.of(Creature.CreatureFlag.NOT_TRAIN_WHEN_IDLE));
+        creature.setFightStyle(Creature.FightStyle.NON_FIGHTER);
+        creature.setMeleeAttackType(Creature.AttackType.NONE);
+        creature.setSpells(List.of());
+        var pref = new Creature.JobPreference();
+        pref.setJobType(Creature.JobType.RESEARCH);
+        pref.setChance((short) 100);
+        creature.setHappyJobs(new Creature.JobPreference[]{pref});
+        var attr = creature.getAttributes();
+        attr.setWidth(0.75f);
+        attr.setHp(100);
+        attr.setSpeed(2f);
+        attr.setResearchPerSecond(80);
+        if (spec != null) {
+            String[] need = spec.split(";")[0].split(",");
+            attr.setHungerFill(Short.parseShort(need[0]));
+            attr.setHungerRate(Float.parseFloat(need[1]));
+            var art = new ArtResource();
+            art.setData(ArtResource.KEY_FRAMES, Integer.parseInt(need[2]));
+            art.setData(ArtResource.KEY_FPS, 25);
+            creature.setAnimation(Creature.AnimationType.EATING, art);
+        }
+        return creature;
     }
 
     private static Variable.MiscVariable misc(Variable.MiscVariable.MiscType type, int value) {
@@ -296,6 +387,7 @@ class HatcheryParityTest {
                 yield room.getRoomInstance().hasCoordinate(at) ? floor : edge ? solid : land;
             }
             case "getRoomControllerByCoordinates" -> room.getRoomInstance().hasCoordinate((Point) a[0]) ? room : null;
+            case "getRoomController" -> room.getEntityId().equals(a[0]) ? room : null;
             case "getRoomsByFunction" -> a[0] == ObjectType.FOOD && (short) a[1] == OWNER ? List.of(room) : List.of();
             case "isWater", "isLava", "isSelected", "isClaimableWall", "isClaimableTile", "isRepairableWall", "isClaimableRoom" -> false;
             case "addListener" -> null;

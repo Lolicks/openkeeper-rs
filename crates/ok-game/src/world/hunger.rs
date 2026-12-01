@@ -4,8 +4,9 @@
 //!
 //! Еда — объекты с флагом `OBJECT_TYPE_FOOD` (компонент `Food`), например
 //! курицы, расставленные уровнем. Яйца несёт Инкубатор (`hatchery.rs`), но
-//! яйцо не еда; вылупившиеся куры бродят (`hatchery.rs`), но поход к
-//! движущейся курице с Java ещё не сверен.
+//! яйцо не еда; вылупившиеся куры бродят (`hatchery.rs`), и существо
+//! догоняет курицу: путь строится к её точке, по приходе — заново.
+//! Съеденная курица из инкубатора освобождает место в его `RoomFoodControl`.
 
 use ok_assets::kwd::art::ArtResourceData;
 use ok_assets::kwd::catalog::object_flag;
@@ -42,8 +43,9 @@ impl CreatureHunger {
 #[derive(Debug, Clone, Copy)]
 pub struct EatWork {
     pub food: WorldObjectId,
-    /// `getTaskLocation`: тайл еды в индексе `PositionSystem`. Еда не движется,
-    /// а съеденная остаётся в индексе до следующего такта.
+    /// `getTaskLocation`: тайл еды в индексе `PositionSystem`, который
+    /// обновляется в начале такта логики (курица бродит между тактами),
+    /// а съеденная еда остаётся в индексе до следующего такта.
     pub tile: Point,
     /// `TaskComponent.taskStarted`.
     pub started: bool,
@@ -140,6 +142,18 @@ impl World {
         true
     }
 
+    /// `PositionSystem.processTick` для задач `GoToEat`: тайл еды по её
+    /// позиции на начало такта. Съеденная еда сохраняет последний тайл.
+    pub(super) fn refresh_eat_locations(&mut self) {
+        for index in 0..self.creatures.len() {
+            let Some(work) = self.creatures[index].eat_work else { continue };
+            let tile = self.object(work.food).and_then(|food| position_tile([food.position[0], food.position[2]]));
+            if let (Some(tile), Some(work)) = (tile, self.creatures[index].eat_work.as_mut()) {
+                work.tile = tile;
+            }
+        }
+    }
+
     /// `GoToEat.getTarget`: точное место еды, `None`, если её уже нет.
     fn eat_target(&self, work: EatWork) -> Option<[f32; 2]> {
         self.object(work.food).map(|object| [object.position[0], object.position[2]])
@@ -203,6 +217,8 @@ impl World {
         if !has_health {
             return;
         }
+        // EntityController.remove: removeFromRoomStrorage, затем removeEntity
+        self.remove_chicken(food);
         self.objects[food.0] = None;
         if matches!(self.creatures[id.0].ai_state, Some(AiState::Idle | AiState::Work)) {
             self.change_state(kwd, id, def, AiState::Eating, time, rng);

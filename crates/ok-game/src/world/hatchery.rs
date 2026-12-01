@@ -286,6 +286,16 @@ impl World {
         }
     }
 
+    /// Курица исчезла (съедена): `removeFromRoomStrorage` — `RoomFoodControl.removeItem`
+    /// уменьшает ёмкость инкубатора, в котором курица хранится, даже если
+    /// она ушла с его тайлов. Контроллер ИИ снимается вместе с сущностью.
+    pub(super) fn remove_chicken(&mut self, id: WorldObjectId) {
+        let Some(chicken) = self.chickens.remove(&id) else { return };
+        if let Some(hatchery) = chicken.stored_in.and_then(|index| self.hatcheries.get_mut(&index)) {
+            hatchery.used_capacity -= 1;
+        }
+    }
+
     /// `ChickenController.isStateTimeExceeded`: клевание длится два круга.
     fn chicken_state_time_exceeded(&self, kwd: &KwdFile, chicken: &Chicken, time: f64) -> bool {
         let objects = kwd.objects.as_ref();
