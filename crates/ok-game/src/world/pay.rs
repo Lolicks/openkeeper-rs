@@ -10,6 +10,16 @@
 //! идёт за деньгами не больше `MAX_COLLECTION_ATTEMPTS` раз впустую, между
 //! попытками ждёт `DELAY_BEFORE_PAY_REEVALUATION_SECONDS`.
 //!
+//! За деньгами существо идёт в ближайшую сокровищницу своего хранителя, где
+//! есть золото (`TaskManager.assignCollectPayTask`), к случайному доступному
+//! тайлу, и задача `CollectPay` забирает долг из этой комнаты. Ошибки
+//! оригинала перенесены: золото берётся не с тайла, к которому подошло
+//! существо, а из куч комнаты в порядке корзин `HashMap`; если взято не всё,
+//! попытка тратится только тогда, когда не взято ничего, а время следующей
+//! попытки не сдвигается; хранитель теряет золото, только если его хватает
+//! на весь взятый долг. Себе существо оставляет половину взятого, не больше
+//! `maxGoldHeld`.
+//!
 //! Не перенесено: гнев за невыплату (`updateAnger`, `CreatureMood` в Rust
 //! нет), пропуск дня выплаты для пришедших позже `PAY_DAY_CUT_OFF_TIME_SECONDS`
 //! до него (`skipPayDayIfTooLate`: существа в Rust посреди игры не
@@ -18,11 +28,15 @@
 
 use std::collections::BTreeMap;
 
+use ok_assets::kwd::creatures::Creature;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
+use super::research_work::AiState;
 use super::{World, WorldCreatureId};
 use crate::keeper::KEEPER1_ID;
+use crate::movement::{distance_squared, position_tile, PlanePoint};
+use crate::navigation::{room_accessible, JavaRandom, PathFinder, Point};
 use crate::player_stats::PlayerStatsControl;
 
 /// `CreaturePay.MAX_COLLECTION_ATTEMPTS`: сколько походов впустую до следующего дня выплаты.
@@ -39,6 +53,22 @@ pub struct CreaturePay {
     pub next_attempt_time: f64,
 }
 
+/// Порт задачи `CollectPay`: забрать жалованье из сокровищницы.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PayWork {
+    /// Номер комнаты-сокровищницы.
+    pub room: u32,
+    /// `getTaskLocation`: тайл, к которому идёт существо.
+    pub tile: Point,
+    /// `playerId` задачи: владелец существа при назначении.
+    pub player: u8,
+    /// Место у кучи, `None`, пока его не спрашивали.
+    pub work_position: Option<PlanePoint>,
+    /// `TaskComponent.taskStarted`.
+    pub started: bool,
+    executed: bool,
+}
+
 /// Состояние `PayDaySystem` и `PlayerStatsControl` хранителей.
 #[derive(Debug, Default)]
 pub(super) struct PayDays {
@@ -46,6 +76,17 @@ pub(super) struct PayDays {
     next: BTreeMap<u8, f64>,
     /// `IPlayerController.getStatsControl` хранителей.
     stats: BTreeMap<u8, PlayerStatsControl>,
+}
+
+/// `WorldUtils.TILE_WIDTH`.
+const TILE_WIDTH: f32 = 1.0;
+
+fn center((x, z): Point) -> PlanePoint {
+    [f32::from(x), f32::from(z)]
+}
+
+fn distance(a: Point, b: Point) -> u32 {
+    u32::from(a.0.abs_diff(b.0)) + u32::from(a.1.abs_diff(b.1))
 }
 
 /// Переменная уровня как `float` (`MiscVariable.getValue`), 0 без неё.
@@ -94,7 +135,7 @@ impl World {
             // addWage → setPay(unpaid + pay, 0, gameTime)
             let unpaid = creature.creature_pay.map_or(0, |pay| pay.unpaid) + creature.pay;
             creature.creature_pay =
-                (unpaid > 0).then_some(CreaturePay { unpaid, attempts: 0, next_attempt_time: time });
+                Some(CreaturePay { unpaid, attempts: 0, next_attempt_time: time });
         }
         self.pay_days.stats.entry(keeper).or_default().pay_day();
         let frequency = misc_value(kwd, MiscType::PayDayFrequencySeconds);
@@ -104,12 +145,12 @@ impl World {
     /// `CreatureController.goToCollectPay`: поход за деньгами, если должны,
     /// попытки не исчерпаны и время пришло. Неудачный выбор сокровищницы —
     /// тоже попытка, следующая не раньше `DELAY_BEFORE_PAY_REEVALUATION_SECONDS`.
-    pub(super) fn go_to_collect_pay(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) -> bool {
+    pub(super) fn go_to_collect_pay(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, rng: &mut JavaRandom) -> bool {
         let Some(pay) = self.creatures[id.0].creature_pay else { return false };
         if pay.unpaid <= 0 || pay.attempts >= MAX_COLLECTION_ATTEMPTS || time < pay.next_attempt_time {
             return false;
         }
-        if self.assign_collect_pay_task(kwd, id) {
+        if self.assign_collect_pay_task(kwd, id, rng) {
             return true;
         }
         let delay = misc_value(kwd, MiscType::DelayBeforePayReevaluationSeconds);
@@ -118,9 +159,150 @@ impl World {
         false
     }
 
-    /// `TaskManager.assignCollectPayTask`. Сокровищниц пока нет, поэтому
-    /// задачи `CollectPay` не бывает.
-    fn assign_collect_pay_task(&mut self, _kwd: &KwdFile, _id: WorldCreatureId) -> bool {
+    /// `TaskManager.assignCollectPayTask`: сокровищницы игрока с золотом,
+    /// ближайшая по манхэттену первой (сортировка устойчивая), в каждой —
+    /// случайный доступный тайл, если до него есть путь.
+    fn assign_collect_pay_task(&mut self, kwd: &KwdFile, id: WorldCreatureId, rng: &mut JavaRandom) -> bool {
+        if self.research_only {
+            return false;
+        }
+        let creature = &self.creatures[id.0];
+        let owner = creature.owner_id;
+        let Some(start) = position_tile(creature.pose.position) else { return false };
+        let mut rooms: Vec<(u32, u32)> = self
+            .treasuries()
+            .filter(|&(index, treasury)| self.rooms[index as usize].owner_id == owner && treasury.used_capacity() > 0)
+            .map(|(index, _)| {
+                let nearest = self.rooms[index as usize].coordinates.iter().map(|&tile| distance(start, tile)).min();
+                (index, nearest.unwrap_or(i32::MAX as u32))
+            })
+            .collect();
+        rooms.sort_by_key(|&(_, nearest)| nearest);
+        for (room, _) in rooms {
+            let tiles: Vec<Point> = self.rooms[room as usize]
+                .coordinates
+                .iter()
+                .copied()
+                .filter(|&tile| room_accessible(self, kwd, None, tile, room))
+                .collect();
+            let target = match tiles.as_slice() {
+                [] => continue,
+                [only] => *only,
+                _ => tiles[rng.next_int(tiles.len() as u32) as usize],
+            };
+            let creature = &self.creatures[id.0];
+            let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
+            if pathfinder.is_reachable(start, target) {
+                // setAssignedTask снимает прежнюю задачу
+                let creature = &mut self.creatures[id.0];
+                creature.research_work = None;
+                creature.eat_work = None;
+                creature.lair_work = None;
+                creature.pay_work = Some(PayWork {
+                    room,
+                    tile: target,
+                    player: owner,
+                    work_position: None,
+                    started: false,
+                    executed: false,
+                });
+                return true;
+            }
+        }
         false
+    }
+
+    /// `CollectPay.getWorkPosition`: одно из 8 мест сетки 3×3 на тайле (без
+    /// середины), выбирается один раз при первом вопросе.
+    fn pay_work_position(&mut self, id: WorldCreatureId, rng: &mut JavaRandom) -> Option<PlanePoint> {
+        let work = self.creatures[id.0].pay_work.as_mut()?;
+        if work.work_position.is_none() {
+            let mut spot = rng.next_int(8);
+            if spot >= 4 {
+                spot += 1;
+            }
+            let [x, z] = center(work.tile);
+            work.work_position = Some([
+                x + ((spot % 3) as f32 - 1.0) * TILE_WIDTH / 3.0,
+                z + ((spot / 3) as f32 - 1.0) * TILE_WIDTH / 3.0,
+            ]);
+        }
+        work.work_position
+    }
+
+    /// `navigateToAssignedTask` для `CollectPay`: сначала ожидание повтора
+    /// пути, затем рабочая позиция; существо поворачивается к куче.
+    pub(super) fn navigate_to_pay(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, rng: &mut JavaRandom) {
+        let creature = &self.creatures[id.0];
+        let Some(work) = creature.pay_work else { return };
+        if creature.retry.is_some_and(|retry| retry.is_waiting(work.tile, time)) {
+            return;
+        }
+        let Some(position) = self.pay_work_position(id, rng) else { return };
+        self.navigate_creature_to_work(kwd, id, center(work.tile), Some(position), Some(work.tile), time);
+    }
+
+    /// `CollectPay.isValid`: полная сокровищница годится, как и любая.
+    fn pay_work_valid(&self, work: PayWork) -> bool {
+        let room = &self.rooms[work.room as usize];
+        !work.executed && room.owner_id == work.player && !room.destroyed
+    }
+
+    /// `WORK.update` с задачей `CollectPay`: нужды её не прерывают.
+    pub(super) fn pay_work_update(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        work: PayWork,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) {
+        if !self.pay_work_valid(work) {
+            self.change_state(kwd, id, def, AiState::Idle, time, rng);
+            return;
+        }
+        // isAtAssignedTaskTarget: рабочая позиция спрашивается, только если
+        // существо не у середины тайла
+        let creature = &self.creatures[id.0];
+        let at_target = creature.stopped_or_at_walk_end()
+            && (distance_squared(creature.pose.position, center(work.tile)) < 0.5 || {
+                let position = self.pay_work_position(id, rng);
+                let creature = &self.creatures[id.0];
+                position.is_some_and(|p| distance_squared(creature.pose.position, p) < 0.25 * 0.25)
+            });
+        if at_target {
+            // executeAssignedTask: отметка начала, повторная проверка, затем executeTask
+            let Some(work) = self.creatures[id.0].pay_work.as_mut() else { return };
+            work.started = true;
+            let work = *work;
+            if self.pay_work_valid(work) {
+                self.collect_pay(id, work);
+            }
+        } else if self.creatures[id.0].navigation().is_none() {
+            self.navigate_to_pay(kwd, id, time, rng);
+        }
+    }
+
+    /// `CollectPay.executeTask`: золото из сокровищницы на тайле задачи.
+    /// Ничего не взяв, существо тратит попытку. Себе оно оставляет половину
+    /// взятого, сколько унесёт. Задача одноразовая.
+    fn collect_pay(&mut self, id: WorldCreatureId, work: PayWork) {
+        if let Some(pay) = self.creatures[id.0].creature_pay {
+            let unpaid = self.substract_gold_at(pay.unpaid, work.player, work.tile);
+            let collected = pay.unpaid - unpaid;
+            let creature = &mut self.creatures[id.0];
+            creature.creature_pay = (unpaid > 0).then_some(CreaturePay {
+                unpaid,
+                attempts: if collected > 0 { pay.attempts } else { pay.attempts + 1 },
+                next_attempt_time: pay.next_attempt_time,
+            });
+            if collected > 1 {
+                creature.gold = (creature.gold + collected / 2).min(creature.max_gold);
+            }
+        }
+        if let Some(work) = self.creatures[id.0].pay_work.as_mut() {
+            work.executed = true;
+        }
     }
 }

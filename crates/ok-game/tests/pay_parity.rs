@@ -197,6 +197,16 @@ fn describe(c: &WorldCreature) -> String {
             job += &format!("@{:.4},{:.4}:{phase}", task.position[0], task.position[1]);
         }
         job
+    } else if let Some(work) = c.pay_work() {
+        let mut job = format!("COLLECT_PAY:{}", point(work.tile));
+        if work.started || c.navigation().is_some() {
+            let phase = if work.started { "work" } else { "walk" };
+            job += &match work.work_position {
+                Some([x, z]) => format!("@{x:.4},{z:.4}:{phase}"),
+                None => format!("@-:{phase}"),
+            };
+        }
+        job
     } else {
         c.navigation().map_or_else(|| "-".into(), |nav| format!("~{}", point(nav.target)))
     };
@@ -219,8 +229,20 @@ fn replay(fields: &[&str]) -> String {
     let ticks: u64 = fields[4].parse().unwrap();
     let mut world = World::new(&kwd, &PLAYERS).unwrap();
     let library_room = research(fields).then(|| world.tile(2, 2).unwrap().room_id.unwrap());
+    if let Some(deposits) = fields.get(7).filter(|d| !d.is_empty()) {
+        for deposit in deposits.split(';') {
+            let (sum, at) = match deposit.split_once('@') {
+                Some((sum, at)) => {
+                    let (x, z) = at.split_once(',').unwrap();
+                    (sum, Some((x.parse().unwrap(), z.parse().unwrap())))
+                }
+                None => (deposit, None),
+            };
+            world.add_gold(&kwd, 3, at, sum.parse().unwrap());
+        }
+    }
     let pay = world.creatures().next().unwrap().1.pay();
-    let mut events = vec![format!("max=0 pay={pay}")];
+    let mut events = vec![format!("max={} pay={pay}", world.gold_max(3))];
     let mut simulation = LevelSimulation::new(&world, fields[1].parse().unwrap());
     let mut previous = String::new();
     let mut descriptions: Vec<String> = Vec::new();
@@ -231,6 +253,13 @@ fn replay(fields: &[&str]) -> String {
             return;
         }
         let mut state = format!("gold={} paydays={}", world.keeper(3).unwrap().gold(), world.pay_days(3));
+        if world.treasuries().next().is_some() {
+            let caps: Vec<_> = world.treasuries().map(|(_, t)| t.used_capacity().to_string()).collect();
+            let mut piles: Vec<_> = world.treasuries().flat_map(|(_, t)| t.piles()).collect();
+            piles.sort_by_key(|&((x, z), _)| (z, x));
+            let piles: Vec<_> = piles.into_iter().map(|(tile, gold)| format!("{}:{gold}", point(tile))).collect();
+            state += &format!(" cap={} piles={}", caps.join(","), piles.join("/"));
+        }
         if let Some(room) = library_room {
             let known = world.keeper(3).unwrap().available_researchable(ResearchableType::Spell, 8).unwrap();
             let spell = if known.is_upgraded() { 2 } else { u8::from(known.is_discovered()) };
@@ -276,4 +305,9 @@ fn check(prefix: &str) {
 #[test]
 fn keepers_pay_their_creatures_like_java() {
     check("payday-");
+}
+
+#[test]
+fn creatures_collect_pay_from_the_treasury_like_java() {
+    check("collect-");
 }

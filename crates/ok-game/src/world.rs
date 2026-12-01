@@ -32,7 +32,9 @@ mod lair;
 pub use lair::{CreatureSleep, Lair, LairWork, LAIR_ROOM_ID};
 mod loose_gold;
 mod pay;
-pub use pay::{CreaturePay, MAX_COLLECTION_ATTEMPTS};
+mod treasury;
+pub use treasury::Treasury;
+pub use pay::{CreaturePay, PayWork, MAX_COLLECTION_ATTEMPTS};
 
 pub mod library;
 mod research;
@@ -516,6 +518,8 @@ pub struct World {
     lairs: BTreeMap<u32, lair::Lair>,
     /// `PayDaySystem` и статистика дней выплаты хранителей.
     pay_days: pay::PayDays,
+    /// Сокровищницы и золото игроков.
+    treasuries: treasury::Treasuries,
     /// Такт только исследователей (`tick_research_logic`): как у
     /// InstalledResearchProbe, задач логова и сна нет.
     research_only: bool,
@@ -620,6 +624,7 @@ impl World {
             chicken_spawn_time: 0.0,
             lairs: BTreeMap::new(),
             pay_days: pay::PayDays::default(),
+            treasuries: treasury::Treasuries::default(),
             research_only: false,
             reachability: RefCell::default(),
             research: WorldResearch::new(kwd, player_ids),
@@ -957,6 +962,7 @@ impl World {
         self.objects.extend(spawned.into_iter().map(Some));
         self.init_hatcheries(coops);
         self.init_lairs();
+        self.init_treasuries(kwd);
     }
 
     pub fn tile(&self, x: u16, y: u16) -> Option<&TileState> {

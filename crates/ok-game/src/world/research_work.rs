@@ -189,18 +189,19 @@ impl World {
             creature.research_work = None;
             creature.eat_work = None;
             creature.lair_work = None;
+            creature.pay_work = None;
         }
         // SLEEPING.exit (stopRecuperating) лишь показывает кровать
         creature.ai_state = Some(state);
         match state {
             AiState::Idle => self.idle_enter(kwd, id, def, time, rng),
-            AiState::Work => self.navigate_to_assigned_task(kwd, id, time),
+            AiState::Work => self.navigate_to_assigned_task(kwd, id, time, rng),
             AiState::Eating | AiState::Sleeping => {}
         }
     }
 
     /// `navigateToAssignedTask` для перенесённых задач не-рабочего.
-    fn navigate_to_assigned_task(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
+    fn navigate_to_assigned_task(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, rng: &mut JavaRandom) {
         let creature = &self.creatures[id.0];
         if let Some(task) = creature.research_work {
             self.navigate_researcher(kwd, id, task, time);
@@ -208,6 +209,8 @@ impl World {
             self.navigate_to_food(kwd, id, work, time);
         } else if let Some(work) = creature.lair_work {
             self.navigate_to_lair_work(kwd, id, work, time);
+        } else if creature.pay_work.is_some() {
+            self.navigate_to_pay(kwd, id, time, rng);
         }
     }
 
@@ -237,6 +240,7 @@ impl World {
         self.creatures[id.0].research_work = None;
         self.creatures[id.0].eat_work = None;
         self.creatures[id.0].lair_work = None;
+        self.creatures[id.0].pay_work = None;
         if !self.find_stuff_to_do(kwd, id, def, time, rng) {
             self.wander(kwd, id, time, rng);
         }
@@ -253,7 +257,7 @@ impl World {
             return;
         }
         // Затем жалованье, тоже каждый такт
-        if self.go_to_collect_pay(kwd, id, time) {
+        if self.go_to_collect_pay(kwd, id, time, rng) {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return;
         }
@@ -282,7 +286,7 @@ impl World {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return true;
         }
-        if self.go_to_collect_pay(kwd, id, time) {
+        if self.go_to_collect_pay(kwd, id, time, rng) {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return true;
         }
@@ -329,14 +333,18 @@ impl World {
             self.lair_work_update(kwd, id, def, work, time, rng);
             return;
         }
+        if let Some(work) = self.creatures[id.0].pay_work {
+            self.pay_work_update(kwd, id, def, work, time, rng);
+            return;
+        }
         // Исследование прерывается голодом, затем усталостью, затем
         // жалованьем, в том числе по пути к месту. Новая задача заменила его, состояние остаётся WORK.
         if self.creatures[id.0].research_work.is_some()
             && ((self.is_hungry(kwd, id, time) && self.go_to_eat(kwd, id, time))
                 || (self.has_lair(id) && self.is_need_for_sleep(def, id) && self.go_to_sleep(kwd, id, time))
-                || self.go_to_collect_pay(kwd, id, time))
+                || self.go_to_collect_pay(kwd, id, time, rng))
         {
-            self.navigate_to_assigned_task(kwd, id, time);
+            self.navigate_to_assigned_task(kwd, id, time, rng);
             return;
         }
         let creature = &self.creatures[id.0];
@@ -379,6 +387,7 @@ impl World {
         creature.research_work = None;
         creature.eat_work = None;
         creature.lair_work = None;
+        creature.pay_work = None;
         creature.ai_state = None;
         creature.stop_navigation();
     }
@@ -414,6 +423,7 @@ impl World {
         let task = self.make_research_work(kwd, def, room, tile, rounds, rng);
         self.creatures[id.0].research_work = Some(task);
         self.creatures[id.0].lair_work = None;
+        self.creatures[id.0].pay_work = None;
         self.creatures[id.0].research_job_picked_at = Some(time);
         true
     }

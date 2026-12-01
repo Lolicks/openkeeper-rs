@@ -242,6 +242,13 @@ pub enum ResearchTick {
     Stored(WorldObjectId),
 }
 
+impl WorldResearch {
+    /// Хранитель игрока для изменения его золота.
+    pub(super) fn keeper_mut(&mut self, player_id: u8) -> Option<&mut Keeper> {
+        self.players.get_mut(&player_id).map(|player| &mut player.keeper)
+    }
+}
+
 impl World {
     pub fn keeper(&self, player_id: u8) -> Option<&Keeper> {
         self.research

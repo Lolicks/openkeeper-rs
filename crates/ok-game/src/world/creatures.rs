@@ -43,7 +43,7 @@ pub struct WorldCreature {
     movement: Navigable,
     fighter: bool,
     navigation: Option<Route>,
-    retry: Option<PathRetry>,
+    pub(super) retry: Option<PathRetry>,
     steering: Option<Steering>,
     pub(super) research_work: Option<ResearchWork>,
     pub(super) research_job_picked_at: Option<f64>,
@@ -65,6 +65,8 @@ pub struct WorldCreature {
     pub(super) pay: i32,
     /// `CreaturePay`: долг, есть только после дня выплаты.
     pub(super) creature_pay: Option<super::CreaturePay>,
+    /// Задача `CollectPay`.
+    pub(super) pay_work: Option<super::PayWork>,
     /// `CreatureController.motionless`: сколько секунд существо стоит.
     pub(super) motionless: f32,
     pub(super) dig_work: Option<DigWork>,
@@ -109,6 +111,11 @@ impl WorldCreature {
     /// `CreatureComponent.pay`: жалованье за день выплаты.
     pub fn pay(&self) -> i32 {
         self.pay
+    }
+
+    /// Задача `CollectPay`, если существо идёт за жалованьем.
+    pub fn pay_work(&self) -> Option<&super::PayWork> {
+        self.pay_work.as_ref()
     }
 
     /// `CreaturePay`: долг существа, `None`, если ему ничего не должны.
@@ -308,6 +315,7 @@ impl World {
                 lair_work: None,
                 pay,
                 creature_pay: None,
+                pay_work: None,
                 motionless: 0.0,
                 dig_work: None,
                 worker_motionless: None,
