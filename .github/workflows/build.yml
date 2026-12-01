@@ -65,7 +65,9 @@ jobs:
       - name: Package installed-map navigation probe
         if: startsWith(github.ref, 'refs/heads/ci/')
         working-directory: java-reference
-        run: ./gradlew --no-daemon -I ../.github/parity/navigation-probe.gradle stageNavigationProbe
+        run: |
+          ./gradlew --no-daemon -I ../.github/parity/navigation-probe.gradle stageNavigationProbe
+          java -cp 'build/navigation-probe/classes:build/navigation-probe/lib/*' toniarts.openkeeper.tools.convert.map.InstalledNavigationProbe --check-runtime
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/heads/ci/')
         with:

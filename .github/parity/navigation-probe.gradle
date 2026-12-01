@@ -11,7 +11,12 @@ gradle.projectsEvaluated {
             include '**/InstalledNavigationProbe*.class'
             into 'classes'
         }
-        // Dependency jars only; the assets subproject is runtimeOnly.
-        from(root.configurations.compileClasspath) { into 'lib' }
+        // Include transitive runtime dependencies (e.g. SLF4J for Zay-ES),
+        // but no project artifacts, in particular not :assets.
+        def modules = root.configurations.runtimeClasspath.incoming.artifactView {
+            componentFilter { it instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier }
+        }
+        from(modules.files) { into 'lib' }
+        from(root.fileTree('lib') { include '*.jar' }) { into 'lib' }
     }
 }

@@ -19,6 +19,10 @@ import toniarts.openkeeper.utils.Point;
 /** Read local DK2 resources only when run by the user, never in CI. */
 public class InstalledNavigationProbe {
     public static void main(String[] args) {
+        if (args.length == 1 && args[0].equals("--check-runtime")) {
+            new DefaultEntityData().createEntity();
+            return;
+        }
         if (args.length < 7 || (args.length - 3) % 4 != 0) {
             throw new IllegalArgumentException("<DK2 root> <level.kwd> <player> <x1> <y1> <x2> <y2> [...]");
         }
