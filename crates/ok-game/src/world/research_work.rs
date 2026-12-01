@@ -53,6 +53,24 @@ impl World {
         self.ticks_per_sec.max(1)
     }
 
+    pub(crate) fn tick_level_logic(&mut self, kwd: &KwdFile, time: f64, tpf: f32, rng: &mut JavaRandom) {
+        self.begin_navigation_tick();
+        self.begin_gold_lookup_tick();
+        self.tick_stored_books();
+        let mut unemployed = Vec::new();
+        for index in 0..self.creatures.len() {
+            let id = WorldCreatureId(index);
+            if self.creatures[index].worker {
+                if self.tick_digger(kwd, id, time, tpf, rng) {
+                    unemployed.push(id);
+                }
+            } else {
+                self.tick_researcher(kwd, id, time, tpf, rng);
+            }
+        }
+        self.assign_diggers(kwd, unemployed, time);
+    }
+
     /// Подмножество GameLoopManager: книги, затем задания существ с отдельным
     /// тактом руления. Книга, созданная в этом такте, учитывается в следующем.
     /// Голод, усталость, оплата и конкурирующие профессии сюда пока не входят.

@@ -48,6 +48,7 @@ impl World {
         let Some(bit) = 1u16.checked_shl(u32::from(player_id)) else {
             return;
         };
+        let mut notified = Vec::new();
         // Порядок Java MapController: сначала X, затем Y в каждом столбце.
         for x in tiles.min.0.max(0)..=tiles.max.0.min(i32::from(self.width) - 1) {
             for y in tiles.min.1.max(0)..=tiles.max.1.min(i32::from(self.height) - 1) {
@@ -60,8 +61,11 @@ impl World {
                 };
                 if !terrain.has_flag(terrain_flag::TAGGABLE)
                     || (select && !tile_work::can_damage_tile(Some(terrain), tile.owner_id, player_id))
-                    || tile.is_selected(player_id) == select
                 {
+                    continue;
+                }
+                notified.push((x, y));
+                if tile.is_selected(player_id) == select {
                     continue;
                 }
                 let tile = self.tile_mut(x, y).unwrap();
@@ -73,5 +77,7 @@ impl World {
                 self.mark_tag_changed((x, y));
             }
         }
+        // Java уведомляет TaskManager после записи всех отметок прямоугольника.
+        self.sync_dig_tasks(kwd, &notified);
     }
 }

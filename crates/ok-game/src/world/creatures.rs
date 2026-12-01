@@ -1,11 +1,11 @@
-//! Начальное состояние расставленных существ и их движение, без ИИ.
+//! Начальное состояние расставленных существ и управление движением.
 
 use ok_assets::kwd::creatures::creature_flag;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::{thing_creature_flag, thing_creature_flag2, CreatureThing, Thing};
 use ok_assets::kwd::KwdFile;
 
-use super::{ResearchWork, World, WorldDoorId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
+use super::{DigWork, ResearchWork, World, WorldDoorId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
 use crate::keeper::GOOD_PLAYER_ID;
 use crate::movement::{
     distance_squared, max_speed, position_tile, Ground, Health, PathRetry, PlanePoint, Pose, Route,
@@ -33,6 +33,8 @@ pub struct WorldCreature {
     pub condition: CreatureCondition,
     pub health: Option<Health>,
     pub gold: i32,
+    pub max_gold: i32,
+    pub efficiency: i32,
     pub worker: bool,
     pub peaceful: bool,
     pub research_per_tick: i32,
@@ -46,6 +48,10 @@ pub struct WorldCreature {
     pub(super) research_work: Option<ResearchWork>,
     pub(super) research_job_picked_at: Option<f64>,
     pub(super) idle_recheck: Option<f32>,
+    pub(super) dig_work: Option<DigWork>,
+    pub(super) worker_motionless: Option<f32>,
+    /// `WORK` сохраняется на один такт, если задача сама себя сняла.
+    pub(super) worker_lost_task: bool,
 }
 
 impl WorldCreature {
@@ -65,19 +71,23 @@ impl WorldCreature {
         self.research_work.as_ref()
     }
 
-    /// `isAtAssignedTaskTarget`: неподвижность или конец пути проверяются раньше расстояния.
-    pub(super) fn is_at_work_target(&self, center: PlanePoint, exact: PlanePoint) -> bool {
-        if let Some(nav) = &self.navigation {
-            if !nav
-                .waypoints
+    pub fn dig_work(&self) -> Option<&DigWork> {
+        self.dig_work.as_ref()
+    }
+
+    pub(super) fn stopped_or_at_walk_end(&self) -> bool {
+        self.navigation.as_ref().is_none_or(|nav| {
+            nav.waypoints
                 .last()
                 .is_some_and(|&end| distance_squared(self.pose.position, end) < 0.1 * 0.1)
-            {
-                return false;
-            }
-        }
-        distance_squared(self.pose.position, center) < 0.5
-            || distance_squared(self.pose.position, exact) < 0.25 * 0.25
+        })
+    }
+
+    /// `isAtAssignedTaskTarget`: неподвижность или конец пути проверяются раньше расстояния.
+    pub(super) fn is_at_work_target(&self, center: PlanePoint, exact: PlanePoint) -> bool {
+        self.stopped_or_at_walk_end()
+            && (distance_squared(self.pose.position, center) < 0.5
+                || distance_squared(self.pose.position, exact) < 0.25 * 0.25)
     }
 
     pub(super) fn stop_navigation(&mut self) {
@@ -210,6 +220,8 @@ impl World {
                 health: (condition != CreatureCondition::Dead)
                     .then_some(Health { current, maximum }),
                 gold: (f64::from(base.gold_held) * 0.01 * f64::from(max_gold)) as i32,
+                max_gold,
+                efficiency: 80, // CreaturesController устанавливает CreatureEfficiency при создании.
                 worker: def.has_flag(creature_flag::IS_WORKER),
                 peaceful: !corpse && base.flags & thing_creature_flag::WILL_FIGHT == 0,
                 research_per_tick,
@@ -233,6 +245,9 @@ impl World {
                 research_work: None,
                 research_job_picked_at: None,
                 idle_recheck: None,
+                dig_work: None,
+                worker_motionless: None,
+                worker_lost_task: false,
             });
         }
     }

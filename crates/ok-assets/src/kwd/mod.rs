@@ -538,6 +538,8 @@ pub struct KwdFile {
     pub players: Option<BTreeMap<u8, catalog::Player>>,
     /// Порт `KwdFile.creatures` по creature id (+ imp/dwarf определяются по флагам).
     pub creatures: Option<BTreeMap<u8, creatures::Creature>>,
+    /// Первый злой рабочий в порядке чтения каталога (`KwdFile.getImp`).
+    pub imp_id: Option<u8>,
     /// Порт `KwdFile.thingsByType`: все вещи карты в порядке следования.
     pub things: Option<Vec<things::Thing>>,
     /// Порт `KwdFile.triggers`: триггеры уровня (условия и действия).
@@ -604,6 +606,16 @@ impl KwdFile {
         let data = fs::read(path.as_ref())?;
         let mut r = ByteReader::new(&data);
         self.read_file_contents(&mut r)
+    }
+
+    pub fn imp(&self) -> Option<&creatures::Creature> {
+        let definitions = self.creatures.as_ref()?;
+        self.imp_id.and_then(|id| definitions.get(&id)).or_else(|| {
+            definitions.values().find(|def| {
+                def.has_flag(creatures::creature_flag::IS_WORKER)
+                    && def.has_flag(creatures::creature_flag::IS_EVIL)
+            })
+        })
     }
 
     /// Порт `KwdFile.readFileContents(ISeekableResourceReader)`.
@@ -674,6 +686,12 @@ impl KwdFile {
                     let list = creatures::read_creatures(&header, r)?;
                     let map = self.creatures.get_or_insert_with(BTreeMap::new);
                     for creature in list {
+                        if self.imp_id.is_none()
+                            && creature.has_flag(creatures::creature_flag::IS_WORKER)
+                            && creature.has_flag(creatures::creature_flag::IS_EVIL)
+                        {
+                            self.imp_id = Some(creature.creature_id);
+                        }
                         map.insert(creature.creature_id, creature);
                     }
                     }

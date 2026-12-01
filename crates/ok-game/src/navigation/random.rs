@@ -11,12 +11,20 @@ impl JavaRandom {
         Self((seed as u64 ^ Self::MULTIPLIER) & Self::MASK)
     }
 
+    fn next(&mut self, bits: u32) -> u32 {
+        self.0 = self.0.wrapping_mul(Self::MULTIPLIER).wrapping_add(11) & Self::MASK;
+        (self.0 >> (48 - bits)) as u32
+    }
+
+    pub fn next_float(&mut self) -> f32 {
+        self.next(24) as f32 / (1u32 << 24) as f32
+    }
+
     /// `Random.nextInt(bound)` без смещения от простого остатка по модулю.
     pub fn next_int(&mut self, bound: u32) -> u32 {
         assert!((1..=i32::MAX as u32).contains(&bound));
         loop {
-            self.0 = self.0.wrapping_mul(Self::MULTIPLIER).wrapping_add(11) & Self::MASK;
-            let bits = (self.0 >> 17) as u32;
+            let bits = self.next(31);
             if bound.is_power_of_two() {
                 return ((u64::from(bound) * u64::from(bits)) >> 31) as u32;
             }

@@ -55,6 +55,7 @@ pub struct LevelSimulation {
     clock: Clock,
     room_rng: JavaRandom,
     tile_orders: Vec<TileSelection>,
+    research_only: bool,
 }
 
 impl LevelSimulation {
@@ -67,7 +68,13 @@ impl LevelSimulation {
             },
             room_rng: JavaRandom::new(room_seed),
             tile_orders: Vec::new(),
+            research_only: false,
         }
+    }
+
+    /// Для сверки с Java-прогоном, который тикает только исследователей.
+    pub fn research_only(world: &World, seed: i64) -> Self {
+        Self { research_only: true, ..Self::new(world, seed) }
     }
 
     /// Как `GameServerState.onSelectTiles`: применить действие перед логикой,
@@ -84,12 +91,13 @@ impl LevelSimulation {
                     world.select_tiles(kwd, order);
                 }
                 let hz = f64::from(self.clock.logic_hz);
-                world.tick_research_logic(
-                    kwd,
-                    tick as f64 / hz,
-                    (1.0 / hz) as f32,
-                    &mut self.room_rng,
-                );
+                let time = tick as f64 / hz;
+                let tpf = (1.0 / hz) as f32;
+                if self.research_only {
+                    world.tick_research_logic(kwd, time, tpf, &mut self.room_rng);
+                } else {
+                    world.tick_level_logic(kwd, time, tpf, &mut self.room_rng);
+                }
             }
             LevelPhase::Steering => world.tick_creature_steering(kwd, 1.0 / f32::from(STEERING_HZ)),
         }

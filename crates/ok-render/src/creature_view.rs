@@ -98,7 +98,7 @@ impl CreatureViews {
             "End",
             meshes,
         );
-        let repeat = matches!(view.animation, animation::WALK | animation::RESEARCHING);
+        let repeat = matches!(view.animation, animation::WALK | animation::DIG | animation::RESEARCHING);
         let (part, frame) = clip_pose(
             view.clip_time,
             start.as_ref().map_or(0, |(_, frames)| *frames),
@@ -122,6 +122,7 @@ fn target_animation(creature: &WorldCreature) -> u8 {
         match creature.condition {
             CreatureCondition::Dead => animation::DEATH_POSE,
             CreatureCondition::Unconscious => animation::DIE,
+            CreatureCondition::Mobile if creature.dig_work().is_some() => animation::DIG,
             CreatureCondition::Mobile if creature.research_work().is_some() => {
                 animation::RESEARCHING
             }

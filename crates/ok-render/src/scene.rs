@@ -773,7 +773,7 @@ fn build_scene(
                     );
                 // Книга может появиться, исчезнуть или сменить позицию даже
                 // со статичным KMF. Она не должна попасть в кеш террейна.
-                let is_dynamic = is_animated || object.library_item.is_some();
+                let is_dynamic = is_animated || object.library_item.is_some() || object.loose_gold.is_some();
                 if (is_dynamic && !build_dynamic) || (!is_dynamic && !build_static) {
                     continue;
                 }

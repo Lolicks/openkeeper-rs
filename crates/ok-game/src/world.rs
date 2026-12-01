@@ -20,8 +20,11 @@ use crate::researchable::ResearchableType;
 
 mod creatures;
 pub use creatures::{CreatureCondition, CreatureOrder, WorldCreature, WorldCreatureId};
+mod dig_work;
+pub use dig_work::DigWork;
 mod doors;
 pub use doors::{WorldDoor, WorldDoorId};
+mod loose_gold;
 
 pub mod library;
 mod research;
@@ -193,6 +196,8 @@ pub struct WorldObject {
     /// Индекс в `GameObject.additional_resources`, если задан `ObjectViewState`.
     pub additional_mesh: Option<u8>,
     pub library_item: Option<LibraryItem>,
+    /// Золото вне хранилища (`Gold` без `Stored`).
+    pub loose_gold: Option<i32>,
 }
 
 /// Порт `EntityInstance.getCoordinatesAsMatrix()`.
@@ -486,9 +491,12 @@ pub struct World {
     /// Комнаты по id инстанса.
     pub rooms: Vec<RoomInstance>,
     objects: Vec<Option<WorldObject>>,
+    loose_gold: BTreeMap<crate::navigation::Point, Vec<WorldObjectId>>,
+    gold_lookup_limit: usize,
     libraries: BTreeMap<u32, LibraryStorage>,
     doors: doors::WorldDoors,
     creatures: Vec<WorldCreature>,
+    dig_tasks: dig_work::DigTasks,
     pub(crate) reachability: RefCell<ReachabilityCache>,
     research: WorldResearch,
     ticks_per_sec: u16,
@@ -579,9 +587,12 @@ impl World {
             players,
             rooms: Vec::new(),
             objects: Vec::new(),
+            loose_gold: BTreeMap::new(),
+            gold_lookup_limit: 0,
             libraries: BTreeMap::new(),
             doors: doors::WorldDoors::default(),
             creatures: Vec::new(),
+            dig_tasks: dig_work::DigTasks::default(),
             reachability: RefCell::default(),
             research: WorldResearch::new(kwd, player_ids),
             ticks_per_sec: kwd.level.as_ref().map(|l| l.ticks_per_sec).unwrap_or(30),
@@ -645,6 +656,11 @@ impl World {
 
     fn push_object(&mut self, object: WorldObject) -> WorldObjectId {
         let id = WorldObjectId(self.objects.len());
+        if object.loose_gold.is_some() {
+            if let Some(tile) = crate::movement::position_tile([object.position[0], object.position[2]]) {
+                self.loose_gold.entry(tile).or_default().push(id);
+            }
+        }
         self.objects.push(Some(object));
         id
     }
@@ -691,6 +707,7 @@ impl World {
                 rotation: 0.0,
                 additional_mesh: None,
                 library_item,
+                loose_gold: (flags & object_flag::OBJECT_TYPE_GOLD != 0).then_some(object.money_amount),
             });
         }
     }
@@ -727,6 +744,7 @@ impl World {
                             rotation,
                             additional_mesh: None,
                             library_item: None,
+                            loose_gold: None,
                         });
                     };
                     heart_object(OBJECT_HEART_ID, 0.0);
@@ -827,6 +845,7 @@ impl World {
                                     get_tile_random((i32::from(tile.0), i32::from(tile.1)), 3) as u8
                                 }),
                                 library_item: None,
+                                loose_gold: None,
                             });
                         }
                     }
@@ -867,6 +886,7 @@ impl World {
                         rotation: direction.angle() + std::f32::consts::PI,
                         additional_mesh: None,
                         library_item: None,
+                        loose_gold: None,
                     });
                 }
             }
@@ -884,6 +904,7 @@ impl World {
                                 rotation: 0.0,
                                 additional_mesh: None,
                                 library_item: None,
+                                loose_gold: None,
                             });
                         }
                         break;
@@ -1129,11 +1150,6 @@ impl World {
         wall_points
     }
 
-    fn efficiency(_creature: Option<&()>) -> i32 {
-        // Существа и их эффективность подключаются на этапе существ
-        FULL_EFFICIENCY
-    }
-
     fn apply_damage(tile: &mut TileState, damage: i32) -> bool {
         tile.health = (tile.health - damage).max(0);
         tile.health == 0
@@ -1147,6 +1163,7 @@ impl World {
     fn mark_dirty(&mut self, kwd: &KwdFile, x: u16, y: u16) {
         self.dirty_tiles.push((x, y));
         self.fall_unsupported_doors(kwd, (x, y));
+        self.sync_dig_tasks(kwd, &[(x, y)]);
     }
 
     pub(crate) fn mark_tag_changed(&mut self, point: crate::navigation::Point) {
@@ -1181,6 +1198,24 @@ impl World {
                 tile.selected_by &= !(1u16 << keeper);
             }
         }
+        // `MapController.updateRoomWalls`: пересчитать секции особых стен
+        // соседних комнат. Статическая сцена обновится через mark_dirty.
+        let mut rooms = Vec::new();
+        for p in dig_work::around((x, y)) {
+            if let Some(index) = self.tile(p.0, p.1).and_then(|tile| tile.room_id) {
+                if !rooms.contains(&index) {
+                    rooms.push(index);
+                }
+            }
+        }
+        for index in rooms {
+            let room = &self.rooms[index as usize];
+            if kwd.rooms_by_terrain_id.as_ref().and_then(|defs| defs.get(&room.terrain_id))
+                .is_some_and(|def| def.has_flag(room_flag::SPECIAL_WALLS))
+            {
+                self.rooms[index as usize].wall_sections = self.find_wall_sections(kwd, room);
+            }
+        }
     }
 
     /// Порт `applyClaimTile`.
@@ -1208,6 +1243,16 @@ impl World {
 
     /// Порт `damageTile` — возвращает добытое золото.
     pub fn damage_tile(&mut self, kwd: &KwdFile, x: u16, y: u16, player_id: u8) -> i32 {
+        self.damage_tile_with_worker(kwd, (x, y), player_id, None)
+    }
+
+    fn damage_tile_with_worker(
+        &mut self,
+        kwd: &KwdFile,
+        (x, y): (u16, u16),
+        player_id: u8,
+        worker: Option<WorldCreatureId>,
+    ) -> i32 {
         let Some(tile) = self.tile(x, y).cloned() else {
             return 0;
         };
@@ -1215,31 +1260,29 @@ impl World {
             return 0;
         };
         let t = &terrain;
-        if !(t.has_flag(terrain_flag::SOLID)
-            || (t.has_flag(terrain_flag::OWNABLE) && tile.owner_id != player_id))
-        {
-            return 0; // порт исключения canDamageTile
+        if !tile_work::can_damage_tile(Some(t), tile.owner_id, player_id) {
+            return 0;
         }
 
-        let efficiency = Self::efficiency(None);
-        let mut multiplier = 1i32;
-        let rate = if tile.gold > 0 {
-            MiscType::MineGoldHealth.value()
+        let worker = worker.and_then(|id| self.creature(id));
+        let efficiency = worker.map_or(FULL_EFFICIENCY, |c| c.efficiency);
+        let (rate, multiplier) = if !t.has_flag(terrain_flag::SOLID) {
+            (MiscType::AttackTileHealth, 1)
+        } else if tile.gold > 0 {
+            (MiscType::MineGoldHealth, 1)
+        } else if worker.is_some_and(|c| kwd.imp().is_none_or(|imp| c.creature_id != imp.creature_id)) {
+            (MiscType::DigOwnWallHealth, 6)
         } else if t.has_flag(terrain_flag::OWNABLE) {
             if tile.owner_id == player_id {
-                MiscType::DigOwnWallHealth.value()
+                (MiscType::DigOwnWallHealth, 1)
             } else {
-                MiscType::DigEnemyWallHealth.value()
+                (MiscType::DigEnemyWallHealth, 1)
             }
         } else {
-            MiscType::DigRockHealth.value()
+            (MiscType::DigRockHealth, 1)
         };
-        // Прочие землекопы бьют в 6 раз сильнее (пока существа не портированы — имп)
-        if tile.gold == 0 && !t.has_flag(terrain_flag::OWNABLE) {
-            multiplier = 6;
-        }
-        let damage = tile_work::per_swing(
-            multiplier * (self.level_variable(rate) / self.ticks_per_sec as i32),
+        let damage = crate::tile_work::per_swing(
+            multiplier.wrapping_mul(self.level_variable(rate.value()) / i32::from(self.logic_ticks_per_second())),
             efficiency,
         );
         let mut returned_gold = 0i32;
@@ -1341,10 +1384,10 @@ impl World {
         let healing = if one_ticks_worth {
             tile_work::per_tick(
                 rate as i32 / self.ticks_per_sec as i32,
-                Self::efficiency(None),
+                FULL_EFFICIENCY,
             )
         } else {
-            tile_work::per_application(rate, Self::efficiency(None))
+            tile_work::per_application(rate, FULL_EFFICIENCY)
         };
 
         let converted = tile_work::converts_at_full_health(t);

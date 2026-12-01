@@ -84,7 +84,7 @@ fn replay(args: &[String], config: &Config) -> Result<(), String> {
             c.research_per_tick
         );
     }
-    let mut simulation = LevelSimulation::new(&world, seed);
+    let mut simulation = LevelSimulation::research_only(&world, seed);
     simulation.advance_to(
         &mut world,
         &kwd,

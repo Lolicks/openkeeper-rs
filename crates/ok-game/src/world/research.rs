@@ -301,6 +301,7 @@ impl World {
             position,
             rotation: 0.0,
             additional_mesh: None,
+            loose_gold: None,
             library_item: Some(LibraryItem::SpellBook {
                 kind: result
                     .researchable_type()
