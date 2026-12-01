@@ -189,7 +189,7 @@ impl World {
         let idle = if stopped { creature.worker_motionless.unwrap_or(0.0) + tpf } else { 0.0 };
         creature.worker_motionless = Some(idle);
         let owner = creature.owner_id;
-        self.pick_up_loose_gold(id, feet);
+        self.pick_up_loose_gold(kwd, id, feet);
 
         // `WORK.update` и `IDLE.update` начинаются с `shouldFleeOrAttack`
         if self.check_surroundings(kwd, id) {

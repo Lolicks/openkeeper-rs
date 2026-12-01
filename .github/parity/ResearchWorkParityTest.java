@@ -14,6 +14,8 @@ import java.util.Random;
 import org.junit.jupiter.api.Test;
 import toniarts.openkeeper.common.RoomInstance;
 import toniarts.openkeeper.game.component.CreatureComponent;
+import toniarts.openkeeper.game.component.Gold;
+import toniarts.openkeeper.game.component.Position;
 import toniarts.openkeeper.game.component.Navigation;
 import toniarts.openkeeper.game.component.Owner;
 import toniarts.openkeeper.game.component.TaskComponent;
@@ -38,6 +40,7 @@ import toniarts.openkeeper.game.navigation.NavigationService;
 import toniarts.openkeeper.game.task.TaskManager;
 import toniarts.openkeeper.utils.Point;
 import toniarts.openkeeper.utils.Utils;
+import toniarts.openkeeper.utils.WorldUtils;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -85,6 +88,22 @@ class ResearchWorkParityTest {
         // Optional 8th field: how far the researchers see, so neutral creatures can be sensed
         var creature = definition(Integer.parseInt(fields[4]));
         creature.getAttributes().setDistanceCanSee(fields.length > 7 ? Float.parseFloat(fields[7]) : 0);
+        // Optional 9th field: loose gold piles x,z:amount, the researchers then carry up to 100 gold
+        var piles = new ArrayList<Thing.Object>();
+        if (fields.length > 8) {
+            creature.getAttributes().setMaxGoldHeld(100);
+            for (String spec : fields[8].split(";")) {
+                String[] pile = spec.split("[,:]");
+                var object = new Thing.Object();
+                object.setObjectId((short) 1);
+                object.setPosX(Integer.parseInt(pile[0]));
+                object.setPosY(Integer.parseInt(pile[1]));
+                object.setMoneyAmount(Integer.parseInt(pile[2]));
+                object.setPlayerId(Player.NEUTRAL_PLAYER_ID);
+                piles.add(object);
+            }
+        }
+        var gold = LibraryResearchParityTest.definition(1, GameObject.ObjectFlag.OBJECT_TYPE_GOLD);
         var bystander = bystander();
         var placements = new ArrayList<Thing.KeeperCreature>();
         var neutrals = new ArrayList<Thing.NeutralCreature>();
@@ -114,6 +133,7 @@ class ResearchWorkParityTest {
         }
         var kwd = proxy(IKwdFile.class, (p, m, a) -> switch (m.getName()) {
             case "getObject" -> switch ((int) a[0]) {
+                case 1 -> gold;
                 case 4 -> book;
                 case 58 -> wallBook;
                 case 64 -> shelf;
@@ -124,7 +144,8 @@ class ResearchWorkParityTest {
             case "getImp" -> new Creature();
             case "getCreatureStats" -> null;
             case "getThings" -> a != null && a[0] == Thing.KeeperCreature.class ? placements
-                    : a != null && a[0] == Thing.NeutralCreature.class ? neutrals : List.of();
+                    : a != null && a[0] == Thing.NeutralCreature.class ? neutrals
+                    : a != null && a[0] == Thing.Object.class ? piles : List.of();
             case "getKeeperSpellById" -> spell;
             case "getResearchOrder" -> List.of(step);
             default -> throw new AssertionError(m.getName());
@@ -138,7 +159,8 @@ class ResearchWorkParityTest {
         var settings = Map.of(
                 Variable.MiscVariable.MiscType.CREATURE_CRITICAL_HEALTH_PERCENTAGE_OF_MAX, new Variable.MiscVariable(),
                 Variable.MiscVariable.MiscType.GAMBLING_MODIFY_CREATURE_MONEY_MONEY_PER_SECOND, new Variable.MiscVariable(),
-                Variable.MiscVariable.MiscType.WORKER_FULL_GOLD_MARGIN, new Variable.MiscVariable());
+                Variable.MiscVariable.MiscType.WORKER_FULL_GOLD_MARGIN, new Variable.MiscVariable(),
+                Variable.MiscVariable.MiscType.MAX_GOLD_PILE_OUTSIDE_TREASURY, new Variable.MiscVariable());
         IMapController[] mapRef = new IMapController[1];
         var world = proxy(IGameWorldController.class, (p, m, a) -> switch (m.getName()) {
             case "getMapController" -> mapRef[0];
@@ -149,7 +171,12 @@ class ResearchWorkParityTest {
             case "getGameWorldController" -> world;
             default -> throw new AssertionError(m.getName());
         });
-        var objects = new ObjectsController(kwd, data, settings, timer, game, level);
+        // Real levels have a neutral player, so ObjectsController loads neutral things such as gold piles
+        var objectLevel = proxy(ILevelInfo.class, (p, m, a) -> switch (m.getName()) {
+            case "getPlayer" -> (short) a[0] == OWNER || (short) a[0] == Player.NEUTRAL_PLAYER_ID ? player.getKeeper() : null;
+            default -> throw new AssertionError(m.getName());
+        });
+        var objects = new ObjectsController(kwd, data, settings, timer, game, objectLevel);
         var instance = new RoomInstance(library);
         instance.setOwnerId(OWNER);
         for (int x = 1; x <= 3; x++) {
@@ -208,6 +235,14 @@ class ResearchWorkParityTest {
             if (!neutrals.isEmpty()) {
                 state += " owners=" + String.join(",", researchers.stream()
                         .map(c -> String.valueOf(data.getComponent(c.getEntityId(), Owner.class).ownerId)).toList());
+            }
+            if (fields.length > 8) {
+                state += " gold=" + String.join(",", researchers.stream().map(c -> String.valueOf(c.getGold())).toList());
+                var loose = data.findEntities(null, Gold.class, Position.class).stream()
+                        .filter(id -> data.getComponent(id, CreatureComponent.class) == null)
+                        .map(id -> point(WorldUtils.vectorToPoint(data.getComponent(id, Position.class).position))
+                                + ":" + data.getComponent(id, Gold.class).gold).sorted().toList();
+                state += " piles=" + (loose.isEmpty() ? "-" : String.join("/", loose));
             }
             if (!state.equals(previous)) {
                 var target = player.getKeeper().getCurrentResearch();

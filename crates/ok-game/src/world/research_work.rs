@@ -148,7 +148,10 @@ impl World {
         if let Some(elapsed) = creature.research_work.as_mut().and_then(|w| w.elapsed.as_mut()) {
             *elapsed += tpf;
         }
-        match creature.ai_state {
+        if let Some(feet) = position_tile(creature.pose.position) {
+            self.pick_up_loose_gold(kwd, id, feet);
+        }
+        match self.creatures[id.0].ai_state {
             Some(AiState::Work) => self.work_update(kwd, id, def, time, rng),
             _ => self.idle_update(kwd, id, def, time, rng),
         }

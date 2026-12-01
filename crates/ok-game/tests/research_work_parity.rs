@@ -7,7 +7,7 @@ use ok_assets::kwd::creatures::{
     animation_type, job_type, Creature, CreatureAttributes, JobPreference,
 };
 use ok_assets::kwd::terrain::{terrain_flag, Terrain};
-use ok_assets::kwd::things::{CreatureThing, KeeperCreature, Thing};
+use ok_assets::kwd::things::{CreatureThing, KeeperCreature, ObjectThing, Thing};
 use ok_assets::kwd::variables::{ResearchOrder, ResearchOrderType};
 use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
 use ok_game::level_simulation::LevelSimulation;
@@ -18,7 +18,7 @@ use ok_game::World;
 const TICK: f32 = 1.0 / 30.0;
 const PLAYERS: [u8; 4] = [1, 2, 3, 4];
 
-fn fixture(wall: bool, cost: i32, frames: u32, placements: &str, sight: f32) -> KwdFile {
+fn fixture(wall: bool, cost: i32, frames: u32, placements: &str, sight: f32, piles: Option<&str>) -> KwdFile {
     let library = Room {
         room_id: 6,
         terrain_id: 15,
@@ -38,6 +38,8 @@ fn fixture(wall: bool, cost: i32, frames: u32, placements: &str, sight: f32) -> 
             speed: 2.0,
             research_per_second: 80,
             distance_can_see: sight,
+            // Кучи золота в сценарии: исследователи носят до 100
+            max_gold_held: if piles.is_some() { 100 } else { 0 },
             ..CreatureAttributes::default()
         },
         ..Creature::default()
@@ -119,6 +121,7 @@ fn fixture(wall: bool, cost: i32, frames: u32, placements: &str, sight: f32) -> 
         rooms_by_terrain_id: Some([(15, library)].into()),
         objects: Some(
             [
+                (1, 0.0, object_flag::OBJECT_TYPE_GOLD),
                 (4, 0.0, object_flag::OBJECT_TYPE_SPELL_BOOK),
                 (58, 0.0, 0),
                 (64, 0.5, 0),
@@ -171,6 +174,18 @@ fn fixture(wall: bool, cost: i32, frames: u32, placements: &str, sight: f32) -> 
                         }),
                     }
                 })
+                .chain(piles.into_iter().flat_map(|piles| piles.split(';')).map(|spec| {
+                    let (tile, amount) = spec.split_once(':').unwrap();
+                    let (x, z) = tile.split_once(',').unwrap();
+                    Thing::Object(ObjectThing {
+                        object_id: 1,
+                        pos_x: x.parse().unwrap(),
+                        pos_y: z.parse().unwrap(),
+                        money_amount: amount.parse().unwrap(),
+                        player_id: 2, // NEUTRAL_PLAYER_ID
+                        ..ObjectThing::default()
+                    })
+                }))
                 .collect(),
         ),
         ..KwdFile::default()
@@ -208,6 +223,7 @@ fn replay(fields: &[&str]) -> String {
         fields[4].parse().unwrap(),
         fields[5],
         fields.get(7).map_or(0.0, |sight| sight.parse().unwrap()),
+        fields.get(8).copied(),
     );
     let mut world = World::new(&kwd, &PLAYERS).unwrap();
     let mut simulation = LevelSimulation::new(&world, fields[1].parse().unwrap());
@@ -258,6 +274,19 @@ fn replay(fields: &[&str]) -> String {
             let owners: Vec<_> = world.creatures().map(|(_, c)| c.owner_id.to_string()).collect();
             state += &format!(" owners={}", owners.join(","));
         }
+        if fields.len() > 8 {
+            let gold: Vec<_> = world.creatures().map(|(_, c)| c.gold.to_string()).collect();
+            let mut piles: Vec<_> = world
+                .objects()
+                .filter_map(|(_, o)| {
+                    let amount = o.loose_gold?;
+                    Some(format!("{}:{amount}", point(ok_game::movement::position_tile([o.position[0], o.position[2]])?)))
+                })
+                .collect();
+            piles.sort();
+            let piles = if piles.is_empty() { "-".into() } else { piles.join("/") };
+            state += &format!(" gold={} piles={piles}", gold.join(","));
+        }
         if state != previous {
             let points = keeper
                 .current_research()
@@ -291,7 +320,7 @@ fn creatures_find_reserve_walk_and_research_like_java() {
 
 #[test]
 fn ownership_change_invalidates_research_before_another_tick_of_work() {
-    let kwd = fixture(false, 500, 0, "2,2", 0.0);
+    let kwd = fixture(false, 500, 0, "2,2", 0.0, None);
     let mut world = World::new(&kwd, &PLAYERS).unwrap();
     let mut rng = JavaRandom::new(18);
     for tick in 1..=60 {

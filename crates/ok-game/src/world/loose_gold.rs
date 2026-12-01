@@ -1,8 +1,11 @@
-//! `CreatureController.addGold` и автоподбор золота на тайле рабочего.
+//! `CreatureController.addGold` и автоподбор золота на тайле существа.
 
+use ok_assets::kwd::catalog::TileConstruction;
 use ok_assets::kwd::variables::MiscType;
+use ok_assets::kwd::KwdFile;
 
 use super::{World, WorldCreatureId, WorldObject, WorldObjectId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
+use crate::keeper::KEEPER1_ID;
 use crate::movement::position_tile;
 use crate::navigation::{JavaRandom, Point};
 
@@ -25,12 +28,25 @@ impl World {
         self.gold_lookup_limit = self.objects.len();
     }
 
-    pub(super) fn pick_up_loose_gold(&mut self, id: WorldCreatureId, point: Point) {
-        let creature = &mut self.creatures[id.0];
-        let margin = self.level_variables.get(&MiscType::WorkerFullGoldMargin.value()).copied().unwrap_or(0);
+    /// `CreatureController.pickUpLooseGold`, каждый такт до `stateMachine.update`.
+    /// Рабочий хранителя берёт золото везде, пока не «полон» (запас
+    /// `WORKER_FULL_GOLD_MARGIN`). Остальные не трогают золото в сокровищнице
+    /// и казино. Вселение и `CasinoBigWinner` пока не перенесены.
+    pub(super) fn pick_up_loose_gold(&mut self, kwd: &KwdFile, id: WorldCreatureId, point: Point) {
+        let creature = &self.creatures[id.0];
         let free = creature.max_gold - creature.gold;
-        if free <= 0 || free <= margin {
+        if free <= 0 {
             return;
+        }
+        if !creature.worker || i16::from(creature.owner_id) < KEEPER1_ID {
+            if self.keeps_gold(kwd, point) {
+                return;
+            }
+        } else {
+            let margin = self.level_variables.get(&MiscType::WorkerFullGoldMargin.value()).copied().unwrap_or(0);
+            if free <= margin {
+                return;
+            }
         }
         let Some(pile) = self.loose_pile_at(point) else { return };
         let gold = self.objects[pile.0].as_ref().unwrap().loose_gold.unwrap();
@@ -46,6 +62,21 @@ impl World {
                 self.loose_gold.remove(&point);
             }
         }
+    }
+
+    /// Комната с хранилищем `GOLD` (кроме сердца) или `GAMBLER`: в
+    /// `RoomControllerFactory` это «Treasury» и «Casino» среди обычных комнат.
+    fn keeps_gold(&self, kwd: &KwdFile, point: Point) -> bool {
+        let Some(room) = self.tile(point.0, point.1).and_then(|tile| tile.room_id) else {
+            return false;
+        };
+        kwd.rooms
+            .as_ref()
+            .and_then(|rooms| rooms.get(&self.rooms[room as usize].room_id))
+            .is_some_and(|def| {
+                def.tile_construction == TileConstruction::Normal
+                    && (def.name.eq_ignore_ascii_case("Treasury") || def.name.eq_ignore_ascii_case("Casino"))
+            })
     }
 
     pub(super) fn give_mined_gold(&mut self, id: WorldCreatureId, amount: i32, rng: &mut JavaRandom) {
