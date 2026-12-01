@@ -15,6 +15,13 @@ use crate::navigation::{offset, room_accessible, JavaRandom, PathFinder, Point};
 const JOB_PICK_INTERVAL: f64 = 5.0;
 const IDLE_RECHECK_INTERVAL: f32 = 5.0;
 
+/// Перенесённые состояния `CreatureState` существа, которое не рабочий.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AiState {
+    Idle,
+    Work,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ResearchWork {
     pub room_index: u32,
@@ -82,12 +89,15 @@ impl World {
         rng: &mut JavaRandom,
     ) {
         self.begin_navigation_tick();
+        self.begin_gold_lookup_tick();
         self.tick_stored_books();
         for index in 0..self.creatures.len() {
             self.tick_researcher(kwd, WorldCreatureId(index), time, tpf, rng);
         }
     }
 
+    /// `CreatureController.processTick` для существа, которое не рабочий:
+    /// `initState`, таймер неподвижности, таймер задачи и `stateMachine.update`.
     fn tick_researcher(
         &mut self,
         kwd: &KwdFile,
@@ -97,6 +107,9 @@ impl World {
         rng: &mut JavaRandom,
     ) {
         let creature = &self.creatures[id.0];
+        if creature.worker {
+            return;
+        }
         if creature.condition != CreatureCondition::Mobile {
             if creature.research_work.is_some() {
                 self.end_research_work(id);
@@ -111,49 +124,122 @@ impl World {
             return;
         };
 
-        if creature.research_work.is_none() {
-            if creature.worker
-                || i16::from(creature.owner_id) < KEEPER1_ID
-                || creature.navigation().is_some()
-                || !def
-                    .happy_jobs
-                    .iter()
-                    .any(|job| job.job_type == job_type::RESEARCH)
-            {
-                return;
-            }
-            let first_tick = creature.idle_recheck.is_none();
-            let idle = creature.idle_recheck.unwrap_or(IDLE_RECHECK_INTERVAL) + tpf;
-            let recheck = idle >= IDLE_RECHECK_INTERVAL;
-            self.creatures[id.0].idle_recheck = Some(if recheck { 0.0 } else { idle });
-            if !recheck || !self.try_pick_research(kwd, id, def, time, rng) || !first_tick {
-                return;
-            }
-            // На первом тике CreatureController входит в IDLE до обновления
-            // автомата. Уже стоящий у мебели исследователь может работать сразу.
+        if creature.ai_state.is_none() {
+            self.change_state(kwd, id, def, AiState::Idle, time, rng);
         }
+        let creature = &mut self.creatures[id.0];
+        creature.motionless = if creature.navigation().is_none() {
+            creature.motionless + tpf
+        } else {
+            0.0
+        };
+        if let Some(elapsed) = creature.research_work.as_mut().and_then(|w| w.elapsed.as_mut()) {
+            *elapsed += tpf;
+        }
+        match creature.ai_state {
+            Some(AiState::Work) => self.work_update(kwd, id, def, time, rng),
+            _ => self.idle_update(kwd, id, def, time, rng),
+        }
+    }
 
-        let creature = &self.creatures[id.0];
-        let mut task = creature.research_work.expect("assigned research work");
-        let owner = creature.owner_id;
-        if !self.valid_research_room(task.room_index, owner)
-            || self
-                .tile(task.furniture_tile.0, task.furniture_tile.1)
-                .and_then(|t| t.room_id)
-                != Some(task.room_index)
-        {
-            self.end_research_work(id);
-            self.try_pick_research(kwd, id, def, time, rng);
+    /// `StateMachine.changeState`: `exit` прежнего состояния, затем `enter` нового.
+    fn change_state(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        state: AiState,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) {
+        let creature = &mut self.creatures[id.0];
+        if creature.ai_state == Some(AiState::Work) {
+            creature.research_work = None; // WORK.exit: unassingCurrentTask
+        }
+        creature.ai_state = Some(state);
+        match state {
+            AiState::Idle => self.idle_enter(kwd, id, def, time, rng),
+            AiState::Work => {
+                if let Some(task) = self.creatures[id.0].research_work {
+                    self.navigate_researcher(kwd, id, task, time);
+                }
+            }
+        }
+    }
+
+    /// `shouldFleeOrAttack`: из него пока перенесён только `checkSurroundings`.
+    /// Обращение нейтральной сущности сбрасывает автомат самого существа в
+    /// `IDLE`, но результат остаётся false и вызывающее состояние продолжает работу.
+    fn should_flee_or_attack(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) -> bool {
+        if self.check_surroundings(kwd, id) {
+            self.change_state(kwd, id, def, AiState::Idle, time, rng);
+        }
+        false
+    }
+
+    /// `IDLE.enter`.
+    fn idle_enter(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+        if self.should_flee_or_attack(kwd, id, def, time, rng) {
             return;
         }
+        // unassingCurrentTask снимает задачу, но оставляет начатый путь
+        self.creatures[id.0].research_work = None;
+        self.find_stuff_to_do(kwd, id, def, time, rng);
+    }
 
-        let elapsed = task.elapsed.map(|elapsed| elapsed + tpf);
-        task.elapsed = elapsed;
+    /// `IDLE.update`: голод и оплата сюда пока не входят.
+    fn idle_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+        if self.should_flee_or_attack(kwd, id, def, time, rng) {
+            return;
+        }
+        if self.creatures[id.0].motionless >= IDLE_RECHECK_INTERVAL {
+            self.creatures[id.0].motionless = 0.0;
+            self.find_stuff_to_do(kwd, id, def, time, rng);
+        }
+    }
+
+    /// `findStuffToDo` → `findWork`: из профессий перенесено только исследование.
+    /// Без работы существо бродит (`wander`), это пока не перенесено.
+    fn find_stuff_to_do(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+        let creature = &self.creatures[id.0];
+        if i16::from(creature.owner_id) < KEEPER1_ID
+            || !def.happy_jobs.iter().any(|job| job.job_type == job_type::RESEARCH)
+        {
+            return;
+        }
+        if self.try_pick_research(kwd, id, def, time, rng) {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+        }
+    }
+
+    /// `WORK.update`: голод, сон и оплата пока не прерывают работу.
+    fn work_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+        if self.should_flee_or_attack(kwd, id, def, time, rng) {
+            return;
+        }
+        let creature = &self.creatures[id.0];
+        let owner = creature.owner_id;
+        let Some(mut task) = creature.research_work.filter(|task| {
+            self.valid_research_room(task.room_index, owner)
+                && self.tile(task.furniture_tile.0, task.furniture_tile.1).and_then(|t| t.room_id)
+                    == Some(task.room_index)
+        }) else {
+            self.change_state(kwd, id, def, AiState::Idle, time, rng);
+            return;
+        };
+
         let at_target = creature.is_at_work_target(center(task.destination), task.position);
         let stopped = creature.navigation().is_none();
         let points = creature.research_per_tick;
         if at_target {
-            let duration = elapsed.unwrap_or(0.0);
+            let duration = task.elapsed.unwrap_or(0.0);
             let round_time = research_round_seconds(def);
             if round_time > 0.0 && f64::from(duration) >= f64::from(task.rounds) * round_time {
                 if let Some(tile) = self.free_research_spot(kwd, id, task.room_index) {
@@ -168,18 +254,15 @@ impl World {
             task.elapsed = Some(duration);
             self.creatures[id.0].research_work = Some(task);
             self.tick_library_research(task.furniture_tile, owner, points);
-        } else {
-            self.creatures[id.0].research_work = Some(task);
-            if stopped {
-                self.navigate_researcher(kwd, id, task, time);
-            }
+        } else if stopped {
+            self.navigate_researcher(kwd, id, task, time);
         }
     }
 
     fn end_research_work(&mut self, id: WorldCreatureId) {
         let creature = &mut self.creatures[id.0];
         creature.research_work = None;
-        creature.idle_recheck = Some(0.0);
+        creature.ai_state = None;
         creature.stop_navigation();
     }
 
@@ -214,7 +297,6 @@ impl World {
         let task = self.make_research_work(kwd, def, room, tile, rounds, rng);
         self.creatures[id.0].research_work = Some(task);
         self.creatures[id.0].research_job_picked_at = Some(time);
-        self.navigate_researcher(kwd, id, task, time);
         true
     }
 

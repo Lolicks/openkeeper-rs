@@ -18,7 +18,7 @@ use ok_game::World;
 const TICK: f32 = 1.0 / 30.0;
 const PLAYERS: [u8; 4] = [1, 2, 3, 4];
 
-fn fixture(wall: bool, cost: i32, frames: u32, placements: &str) -> KwdFile {
+fn fixture(wall: bool, cost: i32, frames: u32, placements: &str, sight: f32) -> KwdFile {
     let library = Room {
         room_id: 6,
         terrain_id: 15,
@@ -37,6 +37,7 @@ fn fixture(wall: bool, cost: i32, frames: u32, placements: &str) -> KwdFile {
             hp: 100,
             speed: 2.0,
             research_per_second: 80,
+            distance_can_see: sight,
             ..CreatureAttributes::default()
         },
         ..Creature::default()
@@ -142,24 +143,29 @@ fn fixture(wall: bool, cost: i32, frames: u32, placements: &str) -> KwdFile {
             )]
             .into(),
         ),
-        creatures: Some([(1, creature)].into()),
+        creatures: Some([(1, creature), (2, bystander())].into()),
         things: Some(
             placements
                 .split(';')
                 .map(|start| {
-                    let (x, z) = start.split_once(',').unwrap();
-                    Thing::KeeperCreature(KeeperCreature {
-                        player_id: 3,
-                        base: CreatureThing {
-                            creature_id: 1,
-                            pos_x: x.parse().unwrap(),
-                            pos_y: z.parse().unwrap(),
-                            level: 1,
-                            initial_health: 100,
-                            ..CreatureThing::default()
-                        },
-                        ..KeeperCreature::default()
-                    })
+                    let neutral = start.strip_prefix('n');
+                    let (x, z) = neutral.unwrap_or(start).split_once(',').unwrap();
+                    let base = CreatureThing {
+                        creature_id: if neutral.is_some() { 2 } else { 1 },
+                        pos_x: x.parse().unwrap(),
+                        pos_y: z.parse().unwrap(),
+                        level: 1,
+                        initial_health: 100,
+                        ..CreatureThing::default()
+                    };
+                    match neutral {
+                        Some(_) => Thing::NeutralCreature(base),
+                        None => Thing::KeeperCreature(KeeperCreature {
+                            player_id: 3,
+                            base,
+                            ..KeeperCreature::default()
+                        }),
+                    }
                 })
                 .collect(),
         ),
@@ -173,6 +179,20 @@ fn fixture(wall: bool, cost: i32, frames: u32, placements: &str) -> KwdFile {
     kwd
 }
 
+/// Существо без профессий: нейтральный, которого может встретить исследователь.
+fn bystander() -> Creature {
+    Creature {
+        creature_id: 2,
+        attributes: CreatureAttributes {
+            width: 0.75,
+            hp: 100,
+            speed: 2.0,
+            ..CreatureAttributes::default()
+        },
+        ..Creature::default()
+    }
+}
+
 fn point((x, z): Point) -> String {
     format!("{x},{z}")
 }
@@ -183,6 +203,7 @@ fn replay(fields: &[&str]) -> String {
         fields[3].parse().unwrap(),
         fields[4].parse().unwrap(),
         fields[5],
+        fields.get(7).map_or(0.0, |sight| sight.parse().unwrap()),
     );
     let mut world = World::new(&kwd, &PLAYERS).unwrap();
     let mut simulation = LevelSimulation::new(&world, fields[1].parse().unwrap());
@@ -227,7 +248,11 @@ fn replay(fields: &[&str]) -> String {
             u8::from(known.is_discovered())
         };
         let books = world.library(room).unwrap().used_capacity();
-        let state = format!("{jobs} books={books} spell={spell}");
+        let mut state = format!("{jobs} books={books} spell={spell}");
+        if fields[5].contains('n') {
+            let owners: Vec<_> = world.creatures().map(|(_, c)| c.owner_id.to_string()).collect();
+            state += &format!(" owners={}", owners.join(","));
+        }
         if state != previous {
             let points = keeper
                 .current_research()
@@ -261,7 +286,7 @@ fn creatures_find_reserve_walk_and_research_like_java() {
 
 #[test]
 fn ownership_change_invalidates_research_before_another_tick_of_work() {
-    let kwd = fixture(false, 500, 0, "2,2");
+    let kwd = fixture(false, 500, 0, "2,2", 0.0);
     let mut world = World::new(&kwd, &PLAYERS).unwrap();
     let mut rng = JavaRandom::new(18);
     for tick in 1..=60 {
@@ -282,7 +307,8 @@ fn ownership_change_invalidates_research_before_another_tick_of_work() {
     world.change_room_owner(&kwd, 2, 2, 4);
     world.tick_research_logic(&kwd, 61.0 / 30.0, TICK, &mut rng);
     let c = world.creatures().next().unwrap().1;
+    // `unassingCurrentTask` не трогает Navigation: начатый подход к месту
+    // доходит до конца уже без задачи, как в Java.
     assert!(c.research_work().is_none());
-    assert!(c.navigation().is_none());
     assert_eq!(current(&world), before);
 }

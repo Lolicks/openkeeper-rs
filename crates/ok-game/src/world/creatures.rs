@@ -47,7 +47,10 @@ pub struct WorldCreature {
     steering: Option<Steering>,
     pub(super) research_work: Option<ResearchWork>,
     pub(super) research_job_picked_at: Option<f64>,
-    pub(super) idle_recheck: Option<f32>,
+    /// Состояние автомата; `None` до `initState`.
+    pub(super) ai_state: Option<super::research_work::AiState>,
+    /// `CreatureController.motionless`: сколько секунд существо стоит.
+    pub(super) motionless: f32,
     pub(super) dig_work: Option<DigWork>,
     pub(super) worker_motionless: Option<f32>,
     /// `WORK` сохраняется на один такт, если задача сама себя сняла.
@@ -244,7 +247,8 @@ impl World {
                 steering: None,
                 research_work: None,
                 research_job_picked_at: None,
-                idle_recheck: None,
+                ai_state: None,
+                motionless: 0.0,
                 dig_work: None,
                 worker_motionless: None,
                 worker_lost_task: false,

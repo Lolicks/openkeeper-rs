@@ -11,11 +11,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
-import java.util.Set;
 import org.junit.jupiter.api.Test;
 import toniarts.openkeeper.common.RoomInstance;
 import toniarts.openkeeper.game.component.CreatureComponent;
 import toniarts.openkeeper.game.component.Navigation;
+import toniarts.openkeeper.game.component.Owner;
 import toniarts.openkeeper.game.component.TaskComponent;
 import toniarts.openkeeper.game.controller.CreaturesController;
 import toniarts.openkeeper.game.controller.IGameController;
@@ -27,7 +27,7 @@ import toniarts.openkeeper.game.controller.ObjectsController;
 import toniarts.openkeeper.game.controller.creature.CreatureController;
 import toniarts.openkeeper.game.controller.room.AbstractRoomController.ObjectType;
 import toniarts.openkeeper.game.controller.room.LibraryController;
-import toniarts.openkeeper.game.logic.IEntityPositionLookup;
+import toniarts.openkeeper.game.logic.PositionSystem;
 import toniarts.openkeeper.game.logic.MovementSystem;
 import toniarts.openkeeper.game.logic.PlayerSpellbookSystem;
 import toniarts.openkeeper.game.map.IMapDataInformation;
@@ -83,9 +83,25 @@ class ResearchWorkParityTest {
         var wallBook = LibraryResearchParityTest.definition(58);
         var book = LibraryResearchParityTest.definition(4, GameObject.ObjectFlag.OBJECT_TYPE_SPELL_BOOK);
 
+        // Optional 8th field: how far the researchers see, so neutral creatures can be sensed
         var creature = definition(Integer.parseInt(fields[4]));
+        creature.getAttributes().setDistanceCanSee(fields.length > 7 ? Float.parseFloat(fields[7]) : 0);
+        var bystander = bystander();
         var placements = new ArrayList<Thing.KeeperCreature>();
+        var neutrals = new ArrayList<Thing.NeutralCreature>();
         for (String start : fields[5].split(";")) {
+            if (start.startsWith("n")) {
+                String[] pos = start.substring(1).split(",");
+                var neutral = new Thing.NeutralCreature();
+                neutral.setCreatureId(bystander.getId());
+                neutral.setPosX(Integer.parseInt(pos[0]));
+                neutral.setPosY(Integer.parseInt(pos[1]));
+                neutral.setLevel((short) 1);
+                neutral.setInitialHealth(100);
+                neutral.setFlags(EnumSet.noneOf(Thing.Creature.CreatureFlag.class));
+                neutrals.add(neutral);
+                continue;
+            }
             String[] pos = start.split(",");
             var placement = new Thing.KeeperCreature();
             placement.setCreatureId(creature.getId());
@@ -105,10 +121,11 @@ class ResearchWorkParityTest {
                 default -> LibraryResearchParityTest.definition((int) a[0]); // decorative pillar
             };
             case "getGameLevel" -> levelData;
-            case "getCreature" -> creature;
+            case "getCreature" -> (short) a[0] == bystander.getId() ? bystander : creature;
             case "getImp" -> new Creature();
             case "getCreatureStats" -> null;
-            case "getThings" -> a != null && a[0] == Thing.KeeperCreature.class ? placements : List.of();
+            case "getThings" -> a != null && a[0] == Thing.KeeperCreature.class ? placements
+                    : a != null && a[0] == Thing.NeutralCreature.class ? neutrals : List.of();
             case "getKeeperSpellById" -> spell;
             case "getResearchOrder" -> List.of(step);
             default -> throw new AssertionError(m.getName());
@@ -146,23 +163,18 @@ class ResearchWorkParityTest {
         player.getRoomControl().init(List.of(room));
 
         var map = mapRef[0] = map(room, wall);
-        var lookup = proxy(IEntityPositionLookup.class, (p, m, a) -> switch (m.getName()) {
-            case "getSensedEntities" -> Set.of();
-            case "getEntitiesInLocation", "getEntityTypesInLocation" -> List.of();
-            case "getBlockingDoor" -> null;
-            default -> throw new AssertionError(m.getName());
-        });
+        var creatures = new CreaturesController(kwd, data, settings, timer, game, map, level);
+        var lookup = new PositionSystem(map, data, creatures, null, objects);
         var navigation = new NavigationService(map, lookup);
         // Idle wandering is not part of this comparison. Keep the real path,
         // reachability and movement for every research task.
         var taskNavigation = proxy(INavigationService.class, (p, m, a) ->
                 m.getName().equals("findRandomAccessibleTile") ? null : m.invoke(navigation, a));
-        var creatures = new CreaturesController(kwd, data, settings, timer, game, map, level);
         var tasks = new TaskManager(data, world, map, objects, creatures, taskNavigation, List.of(player), level, lookup, settings);
         var researchers = data.findEntities(null, CreatureComponent.class).stream().sorted()
-                .map(id -> new CreatureController(id, data, creature, taskNavigation, tasks, timer, settings,
+                .map(id -> new CreatureController(id, data, kwd.getCreature(data.getComponent(id, CreatureComponent.class).creatureId), taskNavigation, tasks, timer, settings,
                         creatures, lookup, map, level, objects, null, null)).toList();
-        assertEquals(placements.size(), researchers.size());
+        assertEquals(placements.size() + neutrals.size(), researchers.size());
 
         var events = new ArrayList<String>();
         events.add("rate=" + researchers.getFirst().getResearchPerTick());
@@ -172,6 +184,7 @@ class ResearchWorkParityTest {
         String previous = "";
         for (int tick = 1; tick <= 330; tick++) {
             time[0] = (double) tick / TICKS_PER_SEC;
+            lookup.processTick(1f / TICKS_PER_SEC);
             navigation.processTick(0);
             books.processTick(0);
             researchers.forEach(c -> c.processTick(1f / TICKS_PER_SEC));
@@ -195,6 +208,10 @@ class ResearchWorkParityTest {
             var known = player.getKeeper().getAvailableSpells().getFirst();
             String state = String.join("/", assignments) + " books=" + room.getObjectControl(ObjectType.SPELL_BOOK).getCurrentCapacity()
                     + " spell=" + (known.isUpgraded() ? 2 : known.isDiscovered() ? 1 : 0);
+            if (!neutrals.isEmpty()) {
+                state += " owners=" + String.join(",", researchers.stream()
+                        .map(c -> String.valueOf(data.getComponent(c.getEntityId(), Owner.class).ownerId)).toList());
+            }
             if (!state.equals(previous)) {
                 var target = player.getKeeper().getCurrentResearch();
                 events.add(tick + " " + state + " points=" + (target == null ? "-" : target.getResearch()));
@@ -205,6 +222,7 @@ class ResearchWorkParityTest {
         }
         movement.stop();
         books.stop();
+        lookup.stop();
         tasks.stop();
         return String.join(";", events);
     }
@@ -235,6 +253,22 @@ class ResearchWorkParityTest {
             art.setData(ArtResource.KEY_FPS, 25);
             creature.setAnimation(Creature.AnimationType.RESEARCHING, art);
         }
+        return creature;
+    }
+
+    /** A creature with no jobs, for the neutral creatures a researcher may come across. */
+    private static Creature bystander() {
+        var creature = new Creature();
+        creature.setCreatureId((short) 2);
+        creature.setFlags(EnumSet.of(Creature.CreatureFlag.NOT_TRAIN_WHEN_IDLE));
+        creature.setFightStyle(Creature.FightStyle.NON_FIGHTER);
+        creature.setMeleeAttackType(Creature.AttackType.NONE);
+        creature.setSpells(List.of());
+        creature.setHappyJobs(new Creature.JobPreference[0]);
+        var attr = creature.getAttributes();
+        attr.setWidth(0.75f);
+        attr.setHp(100);
+        attr.setSpeed(2f);
         return creature;
     }
 
