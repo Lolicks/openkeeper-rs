@@ -160,7 +160,7 @@ class NavigationParityTest {
         var barricade = DoorFixtures.door((short) 2, 100, Door.DoorFlag.IS_BARRICADE);
         var kwd = stub(IKwdFile.class, (name, args) -> switch (name) {
             case "getThings" -> placed;
-            case "getDoorById" -> (short) args[0] == 2 ? barricade : wooden;
+            case "getDoorById" -> (int) args[0] == 2 ? barricade : wooden;
             default -> throw new UnsupportedOperationException(name);
         });
         var game = stub(IGameController.class, (name, args) -> switch (name) {
