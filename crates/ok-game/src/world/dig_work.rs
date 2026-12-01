@@ -181,6 +181,12 @@ impl World {
         let owner = creature.owner_id;
         self.pick_up_loose_gold(id, feet);
 
+        // `WORK.update` и `IDLE.update` начинаются с `shouldFleeOrAttack`
+        if self.check_surroundings(kwd, id) {
+            self.creatures[id.0].dig_work = None;
+            return true;
+        }
+
         let creature = &mut self.creatures[id.0];
         let Some(mut work) = creature.dig_work else {
             // `IDLE.enter` сразу запрашивает работу, `IDLE.update` — через 5 с без движения.

@@ -29,6 +29,7 @@ mod loose_gold;
 pub mod library;
 mod research;
 mod research_work;
+mod surroundings;
 
 use library::{LibraryItem, LibraryStorage, LIBRARY_ROOM_ID, OBJECT_BOOKCASE_ID};
 pub use research::ResearchTick;

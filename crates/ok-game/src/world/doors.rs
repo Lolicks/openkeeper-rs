@@ -134,6 +134,10 @@ impl World {
         self.doors.entries.get(id.0)?.as_ref()
     }
 
+    pub(super) fn door_mut(&mut self, id: WorldDoorId) -> Option<&mut WorldDoor> {
+        self.doors.entries.get_mut(id.0)?.as_mut()
+    }
+
     pub fn doors_at(&self, point: Point) -> impl Iterator<Item = (WorldDoorId, &WorldDoor)> {
         self.doors
             .by_tile
