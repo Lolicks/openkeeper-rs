@@ -61,6 +61,10 @@ pub struct WorldCreature {
     pub(super) sleep: Option<super::CreatureSleep>,
     /// Задача `ClaimLair` или `GoToSleep`.
     pub(super) lair_work: Option<super::LairWork>,
+    /// `CreatureComponent.pay`: жалованье с поправкой на уровень.
+    pub(super) pay: i32,
+    /// `CreaturePay`: долг, есть только после дня выплаты.
+    pub(super) creature_pay: Option<super::CreaturePay>,
     /// `CreatureController.motionless`: сколько секунд существо стоит.
     pub(super) motionless: f32,
     pub(super) dig_work: Option<DigWork>,
@@ -100,6 +104,16 @@ impl WorldCreature {
 
     pub fn lair_work(&self) -> Option<&super::LairWork> {
         self.lair_work.as_ref()
+    }
+
+    /// `CreatureComponent.pay`: жалованье за день выплаты.
+    pub fn pay(&self) -> i32 {
+        self.pay
+    }
+
+    /// `CreaturePay`: долг существа, `None`, если ему ничего не должны.
+    pub fn creature_pay(&self) -> Option<&super::CreaturePay> {
+        self.creature_pay.as_ref()
     }
 
     /// Текущее состояние автомата `CreatureState`, если он уже запущен.
@@ -238,6 +252,7 @@ impl World {
                 CreatureCondition::Mobile
             };
             let max_gold = scale(i32::from(def.attributes.max_gold_held), 6); // MAX_GOLD_HELD
+            let pay = scale(i32::from(def.attributes.pay), 5); // PAY
             let hunger_fill = scale(i32::from(def.attributes.hunger_fill), 9); // HUNGER_FILL_CHICKENS
             let research_per_sec = i32::from(def.attributes.research_per_second);
             let research_per_tick = if research_per_sec > 0 {
@@ -291,6 +306,8 @@ impl World {
                 // CreaturesController: сон только при timeSleep > 0, без кровати
                 sleep: (def.attributes.time_sleep > 0).then(|| super::CreatureSleep::new(0.0)),
                 lair_work: None,
+                pay,
+                creature_pay: None,
                 motionless: 0.0,
                 dig_work: None,
                 worker_motionless: None,

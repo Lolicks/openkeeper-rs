@@ -31,6 +31,8 @@ pub use hunger::{CreatureHunger, EatWork};
 mod lair;
 pub use lair::{CreatureSleep, Lair, LairWork, LAIR_ROOM_ID};
 mod loose_gold;
+mod pay;
+pub use pay::{CreaturePay, MAX_COLLECTION_ATTEMPTS};
 
 pub mod library;
 mod research;
@@ -512,6 +514,8 @@ pub struct World {
     chicken_spawn_time: f64,
     /// Логова по номеру комнаты.
     lairs: BTreeMap<u32, lair::Lair>,
+    /// `PayDaySystem` и статистика дней выплаты хранителей.
+    pay_days: pay::PayDays,
     /// Такт только исследователей (`tick_research_logic`): как у
     /// InstalledResearchProbe, задач логова и сна нет.
     research_only: bool,
@@ -615,6 +619,7 @@ impl World {
             chickens: BTreeMap::new(),
             chicken_spawn_time: 0.0,
             lairs: BTreeMap::new(),
+            pay_days: pay::PayDays::default(),
             research_only: false,
             reachability: RefCell::default(),
             research: WorldResearch::new(kwd, player_ids),

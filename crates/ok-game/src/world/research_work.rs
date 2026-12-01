@@ -63,6 +63,8 @@ impl World {
         self.refresh_eat_locations();
         // GameLoopManager: CreatureSleepSystem идёт до PlayerSpellbookSystem
         self.tick_sleep(kwd, time);
+        // PayDaySystem идёт после CreatureSleepSystem и до PlayerSpellbookSystem
+        self.tick_pay_day(kwd, time);
         self.tick_stored_books();
         // GameLoopManager: ChickenSpawnSystem идёт до CreatureAiSystem
         self.tick_chicken_spawn(kwd, time, tpf, rng);
@@ -240,13 +242,18 @@ impl World {
         }
     }
 
-    /// `IDLE.update`: оплата, ловушки и двери врага сюда пока не входят.
+    /// `IDLE.update`: ловушки и двери врага сюда пока не входят.
     fn idle_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
         if self.should_flee_or_attack(kwd, id, def, time, rng) {
             return;
         }
         // Голод проверяется каждый такт, а не только при пересмотре
         if self.is_hungry(kwd, id, time) && self.go_to_eat(kwd, id, time) {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return;
+        }
+        // Затем жалованье, тоже каждый такт
+        if self.go_to_collect_pay(kwd, id, time) {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return;
         }
@@ -259,9 +266,9 @@ impl World {
     }
 
     /// `findStuffToDo` → `findWork`: из профессий перенесено только исследование.
-    /// Возвращает `foundWork`. Порядок нужд: логово, сон, голод. Отряд и цель
-    /// героя в оригинале идут раньше логова, оплата и Казино — после голода;
-    /// они пока не перенесены.
+    /// Возвращает `foundWork`. Порядок нужд: логово, сон, голод, жалованье.
+    /// Отряд и цель героя в оригинале идут раньше логова, золото рабочих и
+    /// Казино — после жалованья; они пока не перенесены.
     fn find_stuff_to_do(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) -> bool {
         if self.needs_lair(def, id) && !self.has_lair(id) && self.find_lair(kwd, id, rng) {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
@@ -272,6 +279,10 @@ impl World {
             return true;
         }
         if self.is_hungry(kwd, id, time) && self.go_to_eat(kwd, id, time) {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return true;
+        }
+        if self.go_to_collect_pay(kwd, id, time) {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return true;
         }
@@ -305,8 +316,7 @@ impl World {
         }
     }
 
-    /// `WORK.update`: из прерываний перенесены голод и сон; оплата пока
-    /// не прерывает работу.
+    /// `WORK.update`: из прерываний перенесены голод, сон и жалованье.
     fn work_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
         if self.should_flee_or_attack(kwd, id, def, time, rng) {
             return;
@@ -319,11 +329,12 @@ impl World {
             self.lair_work_update(kwd, id, def, work, time, rng);
             return;
         }
-        // Исследование прерывается голодом, затем усталостью, в том числе
-        // по пути к месту. Новая задача заменила его, состояние остаётся WORK.
+        // Исследование прерывается голодом, затем усталостью, затем
+        // жалованьем, в том числе по пути к месту. Новая задача заменила его, состояние остаётся WORK.
         if self.creatures[id.0].research_work.is_some()
             && ((self.is_hungry(kwd, id, time) && self.go_to_eat(kwd, id, time))
-                || (self.has_lair(id) && self.is_need_for_sleep(def, id) && self.go_to_sleep(kwd, id, time)))
+                || (self.has_lair(id) && self.is_need_for_sleep(def, id) && self.go_to_sleep(kwd, id, time))
+                || self.go_to_collect_pay(kwd, id, time))
         {
             self.navigate_to_assigned_task(kwd, id, time);
             return;
