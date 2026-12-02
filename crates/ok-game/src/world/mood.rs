@@ -16,7 +16,9 @@
 //! - без жалованья — в `PayDaySystem.updateAnger` (`pay.rs`), пока существу
 //!   должны; когда долга нет, гнев сброшен;
 //! - без работы — в `findWork` (`research_work.rs`), когда существо не нашло
-//!   любимой работы и не брало её последние 5 секунд.
+//!   любимой работы и не брало её последние 5 секунд; в
+//!   `CreatureDisturbanceSystem` (`disturbance.rs`) — от мешающих работать
+//!   существ, пока существо отчитывает ближайшего из них (`TELLING_OFF`).
 //!
 //! Спящий в логове раз в игровую секунду (по `CreatureRecuperating`, от
 //! целой секунды, в которую лёг) получает к прочему гневу
@@ -30,9 +32,8 @@
 //! Не перенесены: гнев в руке (`applyInHandAnger`, руки в Rust нет),
 //! `isNeedAngerHeld` для вселения, тюрьмы, пыток, драки и Призыва к оружию
 //! (этих состояний в Rust нет), `takePay` (золото, брошенное рукой на
-//! существо), `CreatureDisturbanceSystem` (гнев без работы в Библиотеке и
-//! на Тренировке, состояние `TELLING_OFF`) и прочие источники гнева:
-//! шлепки, Казино, пытки, молитва, Арена.
+//! существо) и прочие источники гнева: шлепки, Казино, пытки, молитва,
+//! Арена.
 
 use ok_assets::kwd::creatures::{creature_flag, Creature};
 use ok_assets::kwd::variables::MiscType;
@@ -226,9 +227,14 @@ impl World {
 
     /// `CreatureController.addNoWorkAnger`.
     pub(super) fn add_no_work_anger(&mut self, def: &Creature, id: WorldCreatureId) {
+        self.add_no_work_anger_times(def, id, 1);
+    }
+
+    /// `addNoWorkAnger(entity, times)`: гнев без работы за `times` помех.
+    pub(super) fn add_no_work_anger_times(&mut self, def: &Creature, id: WorldCreatureId, times: i32) {
         let anger = CreatureMood::runtime_value(i32::from(def.attributes.anger_no_work));
         if let Some(mood) = self.creatures[id.0].mood.as_mut() {
-            mood.add(REASON_NO_WORK, anger);
+            mood.add(REASON_NO_WORK, times * anger);
         }
     }
 

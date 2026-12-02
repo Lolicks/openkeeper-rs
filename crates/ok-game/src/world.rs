@@ -22,6 +22,7 @@ mod creatures;
 pub use creatures::{CreatureCondition, CreatureOrder, WorldCreature, WorldCreatureId};
 mod dig_work;
 pub use dig_work::DigWork;
+mod disturbance;
 mod doors;
 pub use doors::{WorldDoor, WorldDoorId};
 mod experience;

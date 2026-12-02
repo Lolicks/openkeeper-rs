@@ -70,6 +70,7 @@ jobs:
           OPENKEEPER_MOOD_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/mood.trace
           OPENKEEPER_COMBAT_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/combat.trace
           OPENKEEPER_EXPERIENCE_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/experience.trace
+          OPENKEEPER_DISTURBANCE_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/disturbance.trace
         run: |
           test_dir=java-reference/src/test/java/toniarts/openkeeper/tools/convert/map
           mkdir -p "$test_dir"

@@ -32,6 +32,9 @@ pub enum AiState {
     BackOff,
     /// `MELEE_ATTACK`: замах и удар ближнего боя.
     MeleeAttack,
+    /// `TELLING_OFF`: существо отчитывает мешающего работать в Библиотеке
+    /// или на Тренировке.
+    TellingOff,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -74,9 +77,11 @@ impl World {
         self.tick_creature_experience(kwd, tpf);
         // GameLoopManager: CreatureSleepSystem идёт до PlayerSpellbookSystem
         self.tick_sleep(kwd, time);
-        // CreatureMoodSystem идёт сразу после CreatureSleepSystem (CreatureDisturbanceSystem
-        // между ним и PayDaySystem не перенесён)
+        // CreatureMoodSystem идёт сразу после CreatureSleepSystem
         self.tick_mood(kwd, time);
+        // GameLoopManager: CreatureDisturbanceSystem между CreatureMoodSystem
+        // и PayDaySystem
+        self.tick_disturbance(kwd, time, tpf, rng);
         // PayDaySystem идёт после CreatureSleepSystem и до PlayerSpellbookSystem
         self.tick_pay_day(kwd, time);
         // HealthSystem идёт после PayDaySystem и до PlayerSpellbookSystem
@@ -189,6 +194,7 @@ impl World {
             Some(AiState::Flee) => self.flee_update(kwd, id, def, time, rng),
             Some(AiState::BackOff) => self.back_off_update(kwd, id, def, time, rng),
             Some(AiState::MeleeAttack) => self.melee_attack_update(kwd, id, def, time, rng),
+            Some(AiState::TellingOff) => self.telling_off_update(kwd, id, def, time, rng),
             _ => self.idle_update(kwd, id, def, time, rng),
         }
         // Состояние сверяется только в конце такта: смены внутри такта
@@ -217,6 +223,8 @@ impl World {
             AiState::Idle => self.idle_enter(kwd, id, def, time, rng),
             AiState::Work => self.navigate_to_assigned_task(kwd, id, time, rng),
             AiState::Eating | AiState::Sleeping | AiState::MeleeAttack => {}
+            // TELLING_OFF.enter пуст
+            AiState::TellingOff => {}
             // FIGHT.enter: unassingCurrentTask
             AiState::Fight => self.creatures[id.0].clear_tasks(),
             // FLEE.enter: unassingCurrentTask и бегство
@@ -418,6 +426,23 @@ impl World {
         } else if stopped {
             self.navigate_researcher(kwd, id, task, time);
         }
+    }
+
+    /// `TELLING_OFF.update`: отчитав мешающего, существо возвращается в `IDLE`,
+    /// когда с начала удара прошёл круг анимации `MELEE_ATTACK`
+    /// (`CreatureController.isStateTimeExceeded`).
+    pub(super) fn telling_off_update(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) {
+        if animation_seconds(def, animation_type::MELEE_ATTACK) >= time - self.creatures[id.0].state_started_at {
+            return;
+        }
+        self.change_state(kwd, id, def, AiState::Idle, time, rng);
     }
 
     fn end_research_work(&mut self, id: WorldCreatureId) {
@@ -659,5 +684,20 @@ impl World {
             elapsed: None,
             rounds,
         }
+    }
+}
+
+/// Задача `RESEARCH` для сценарных тестов: `started` соответствует
+/// `TaskComponent.taskStarted` (`Some` после первого такта исполнения).
+#[cfg(test)]
+pub(crate) fn test_research_work(started: bool) -> ResearchWork {
+    ResearchWork {
+        room_index: 0,
+        furniture_tile: (0, 0),
+        destination: (0, 0),
+        position: [0.0, 0.0],
+        face: (0, 0),
+        elapsed: started.then_some(0.0),
+        rounds: 1,
     }
 }
