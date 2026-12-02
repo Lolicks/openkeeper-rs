@@ -30,6 +30,24 @@ pub struct WorldCreature {
     pub creature_id: u8,
     pub owner_id: u8,
     pub level: u8,
+    /// `CreatureComponent.height` с поправкой на уровень.
+    pub height: f32,
+    /// `CreatureExperience.experience`.
+    pub experience: i32,
+    /// `CreatureExperience.experienceToNextLevel`.
+    pub experience_to_next_level: i32,
+    /// `CreatureExperience.experiencePerSecond`.
+    pub experience_per_second: i32,
+    /// `CreatureExperience.experiencePerTickTraining`.
+    pub experience_per_tick_training: i32,
+    /// `timeWorkingByEntityId`: `None` до первого такта работы.
+    pub(super) experience_work_time: Option<f64>,
+    /// `TaskComponent.taskType == TRAIN`: потеря опыта отключена и на пути к тренировке.
+    pub(super) training_task: bool,
+    /// `TaskComponent.taskStarted`: существо уже входит в обучаемый набор.
+    pub(super) training_started: bool,
+    /// `CombatPitFighter` (Арена ещё не перенесена).
+    pub(super) combat_pit_fighter: bool,
     pub trigger_id: Option<u16>,
     pub condition: CreatureCondition,
     pub health: Option<Health>,
@@ -39,8 +57,18 @@ pub struct WorldCreature {
     pub worker: bool,
     pub peaceful: bool,
     pub research_per_tick: i32,
+    /// `CreatureComponent.manaGenPrayer`.
+    pub mana_gen_prayer: i32,
+    /// `CreatureComponent.manufacturePerTick`.
+    pub manufacture_per_tick: i32,
+    /// `CreatureComponent.decomposeValue`.
+    pub decompose_value: i32,
+    /// `CreatureComponent.tortureTimeToConvert`.
+    pub torture_time_to_convert: f32,
+    /// `CreatureComponent.posessionManaCost`.
+    pub possession_mana_cost: i32,
     pub pose: Pose,
-    base_speed: f32,
+    pub(super) base_speed: f32,
     movement: Navigable,
     pub(super) fighter: bool,
     pub(super) navigation: Option<Route>,
@@ -168,6 +196,8 @@ impl WorldCreature {
         self.lair_work = None;
         self.pay_work = None;
         self.mood_work = None;
+        self.training_task = false;
+        self.training_started = false;
     }
 
     /// `CreatureComponent.pay`: жалованье за день выплаты.
@@ -302,12 +332,8 @@ impl World {
             let Some(def) = definitions.get(&base.creature_id) else {
                 continue;
             };
-            let stats = kwd.vars.creature_statistics.get(&i32::from(base.level));
-            let percent = |stat| stats.and_then(|s| s.get(&stat)).map_or(100, |s| s.value);
-            let scale = |value: i32, stat| value * percent(stat) / 100;
-            // `scaleByLevel(float, int)`
-            let scale_float = |value: f32, stat| value * percent(stat) as f32 / 100.0;
-            let maximum = scale(i32::from(def.attributes.hp), 1); // StatType.HEALTH
+            let attrs = super::experience::attributes_at_level(kwd, def, i32::from(base.level));
+            let maximum = attrs.max_health;
             let mut current = maximum * base.initial_health / 100;
             let condition = if corpse {
                 CreatureCondition::Dead
@@ -321,43 +347,46 @@ impl World {
             } else {
                 CreatureCondition::Mobile
             };
-            let max_gold = scale(i32::from(def.attributes.max_gold_held), 6); // MAX_GOLD_HELD
-            // OWN_LAND_HEALTH_INCREASE_PER_SECOND; у трупа регенерации нет
+            // У трупа регенерации нет.
             let own_land_health_increase = if condition == CreatureCondition::Dead {
                 0
             } else {
-                scale(i32::from(def.attributes.own_land_health_increase), 28).max(0)
-            };
-            let pay = scale(i32::from(def.attributes.pay), 5); // PAY
-            let hunger_fill = scale(i32::from(def.attributes.hunger_fill), 9); // HUNGER_FILL_CHICKENS
-            let research_per_sec = i32::from(def.attributes.research_per_second);
-            let research_per_tick = if research_per_sec > 0 {
-                scale(
-                    (research_per_sec / i32::from(self.ticks_per_sec.max(1))).max(1),
-                    17,
-                )
-            } else {
-                0
+                attrs.own_land_health_increase
             };
             self.creatures.push(WorldCreature {
                 creature_id: base.creature_id,
                 owner_id: owner,
                 level: base.level,
+                height: attrs.height,
+                experience: 0,
+                // `setAttributesByLevel` при создании существа
+                experience_to_next_level: attrs.experience_to_next_level,
+                experience_per_second: attrs.experience_per_second,
+                experience_per_tick_training: attrs.experience_per_tick_training,
+                experience_work_time: None,
+                training_task: false,
+                training_started: false,
+                combat_pit_fighter: false,
                 trigger_id: (base.trigger_id != 0).then_some(base.trigger_id),
                 condition,
                 health: (condition != CreatureCondition::Dead)
                     .then_some(Health { current, maximum }),
-                gold: (f64::from(base.gold_held) * 0.01 * f64::from(max_gold)) as i32,
-                max_gold,
+                gold: (f64::from(base.gold_held) * 0.01 * f64::from(attrs.max_gold)) as i32,
+                max_gold: attrs.max_gold,
                 efficiency: 80, // CreaturesController устанавливает CreatureEfficiency при создании.
                 worker: def.has_flag(creature_flag::IS_WORKER),
                 peaceful: !corpse && base.flags & thing_creature_flag::WILL_FIGHT == 0,
-                research_per_tick,
+                research_per_tick: attrs.research_per_tick,
+                mana_gen_prayer: attrs.mana_gen_prayer,
+                manufacture_per_tick: attrs.manufacture_per_tick,
+                decompose_value: attrs.decompose_value,
+                torture_time_to_convert: attrs.torture_time_to_convert,
+                possession_mana_cost: attrs.possession_mana_cost,
                 pose: Pose {
                     position: [base.pos_x as f32, base.pos_y as f32],
                     rotation: 0.0,
                 },
-                base_speed: def.attributes.speed,
+                base_speed: attrs.speed,
                 movement: Navigable {
                     owner_id: owner,
                     can_move_diagonally: true,
@@ -377,12 +406,12 @@ impl World {
                 state_started_at: 0.0,
                 // CreaturesController: голод только при hungerFill > 0, отсчёт с момента появления
                 hunger: (def.attributes.hunger_fill > 0).then(|| super::CreatureHunger::new(0.0, 0)),
-                hunger_fill,
+                hunger_fill: attrs.hunger_fill,
                 eat_work: None,
                 // CreaturesController: сон только при timeSleep > 0, без кровати
                 sleep: (def.attributes.time_sleep > 0).then(|| super::CreatureSleep::new(0.0)),
                 lair_work: None,
-                pay,
+                pay: attrs.pay,
                 creature_pay: None,
                 pay_work: None,
                 motionless: 0.0,
@@ -400,16 +429,16 @@ impl World {
                 falling: false,
                 kill_player: None,
                 senses: (condition != CreatureCondition::Dead).then(|| super::combat::Senses {
-                    hear: scale_float(def.attributes.distance_can_hear, 30), // DISTANCE_CAN_HEAR_TILES
+                    hear: attrs.distance_can_hear,
                     see: def.attributes.distance_can_see,
                 }),
-                threat: scale(i32::from(def.attributes.threat), 3), // THREAT
-                fear: scale(i32::from(def.attributes.fear), 2),     // FEAR
+                threat: attrs.threat,
+                fear: attrs.fear,
                 fearless: def.has_flag(creature_flag::IS_FEARLESS),
-                run_speed: def.attributes.run_speed,
+                run_speed: attrs.run_speed,
                 melee: super::combat::MeleeAttack {
-                    damage: scale(i32::from(def.melee_damage), 4), // MELEE_DAMAGE
-                    recharge: scale_float(def.melee_recharge, 31),  // MELEE_RECHARGE_TIME_SECONDS
+                    damage: attrs.melee_damage,
+                    recharge: attrs.melee_recharge,
                     range: def.melee_range,
                     started_at: None,
                     swipe: false,

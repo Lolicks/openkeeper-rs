@@ -27,6 +27,18 @@ pub struct DigWork {
     swing_end: f32,
 }
 
+/// Заглушка для сценариев сверки, где важен только факт назначенной работы.
+#[cfg(test)]
+pub(super) fn test_work(tile: Point) -> DigWork {
+    DigWork {
+        tile,
+        side: tile,
+        elapsed: None,
+        serial: 0,
+        swing_end: 0.0,
+    }
+}
+
 /// Откуда рабочий встал в `addToUnemployedWorkerQueue`: от этого зависит,
 /// бродит ли он, когда работы не нашлось.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

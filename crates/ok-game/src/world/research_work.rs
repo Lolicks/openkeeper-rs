@@ -69,6 +69,9 @@ impl World {
         self.begin_navigation_tick();
         self.begin_gold_lookup_tick();
         self.refresh_eat_locations();
+        // GameLoopManager: CreatureExperienceSystem идёт после DecaySystem,
+        // WoodenBridgeDecaySystem и TremorSystem, до CreatureSleepSystem
+        self.tick_creature_experience(kwd, tpf);
         // GameLoopManager: CreatureSleepSystem идёт до PlayerSpellbookSystem
         self.tick_sleep(kwd, time);
         // CreatureMoodSystem идёт сразу после CreatureSleepSystem (CreatureDisturbanceSystem

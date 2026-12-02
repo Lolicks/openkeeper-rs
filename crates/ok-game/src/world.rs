@@ -24,6 +24,7 @@ mod dig_work;
 pub use dig_work::DigWork;
 mod doors;
 pub use doors::{WorldDoor, WorldDoorId};
+mod experience;
 mod hatchery;
 mod health;
 pub use health::CreatureRecuperating;

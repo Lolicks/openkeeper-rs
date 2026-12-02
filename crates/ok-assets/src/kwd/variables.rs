@@ -25,6 +25,42 @@ pub mod var_id {
     pub const CREATURE_FIRST_PERSON_ID: i32 = 224;
 }
 
+/// Порт `Variable.CreatureStats.StatType` — id статов уровня.
+pub mod creature_stat_type {
+    pub const HEIGHT_TILES: i32 = 0;
+    pub const HEALTH: i32 = 1;
+    pub const FEAR: i32 = 2;
+    pub const THREAT: i32 = 3;
+    pub const MELEE_DAMAGE: i32 = 4;
+    pub const PAY: i32 = 5;
+    pub const MAX_GOLD_HELD: i32 = 6;
+    pub const INITIAL_GOLD_HELD: i32 = 7;
+    pub const UNKNOWN_8: i32 = 8;
+    pub const HUNGER_FILL_CHICKENS: i32 = 9;
+    pub const MANA_GENERATED_BY_PRAYER_PER_SECOND: i32 = 10;
+    pub const UNKNOWN_11: i32 = 11;
+    pub const UNKNOWN_12: i32 = 12;
+    pub const EXPERIENCE_POINTS_FOR_NEXT_LEVEL: i32 = 13;
+    pub const UNKNOWN_14: i32 = 14;
+    pub const EXPERIENCE_POINTS_PER_SECOND: i32 = 15;
+    pub const EXPERIENCE_POINTS_FROM_TRAINING_PER_SECOND: i32 = 16;
+    pub const RESEARCH_POINTS_PER_SECOND: i32 = 17;
+    pub const MANUFACTURE_POINTS_PER_SECOND: i32 = 18;
+    pub const DECOMPOSE_VALUE: i32 = 19;
+    pub const UNKNOWN_20: i32 = 20;
+    pub const SPEED_TILES_PER_SECOND: i32 = 21;
+    pub const RUN_SPEED_TILES_PER_SECOND: i32 = 22;
+    pub const UNKNOWN_23: i32 = 23;
+    pub const TORTURE_TIME_TO_CONVERT_SECONDS: i32 = 24;
+    pub const UNKNOWN_25: i32 = 25;
+    pub const UNKNOWN_26: i32 = 26;
+    pub const POSSESSION_MANA_COST_PER_SECOND: i32 = 27;
+    pub const OWN_LAND_HEALTH_INCREASE_PER_SECOND: i32 = 28;
+    pub const UNKNOWN_29: i32 = 29;
+    pub const DISTANCE_CAN_HEAR_TILES: i32 = 30;
+    pub const MELEE_RECHARGE_TIME_SECONDS: i32 = 31;
+}
+
 /// Порт `Variable.CreaturePool`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CreaturePool {
