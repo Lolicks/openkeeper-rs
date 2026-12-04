@@ -28,6 +28,7 @@ pub use doors::{WorldDoor, WorldDoorId};
 mod experience;
 mod hatchery;
 mod health;
+mod slap;
 pub use health::CreatureRecuperating;
 pub use hatchery::{Chicken, ChickenState, Hatchery};
 mod call_to_arms;
@@ -533,6 +534,8 @@ pub struct World {
     chicken_spawn_time: f64,
     /// `HealthSystem.timeElapsed`.
     health_time: f64,
+    /// `SlapSystem.timeElapsed`.
+    slap_time: f64,
     /// Логова по номеру комнаты.
     lairs: BTreeMap<u32, lair::Lair>,
     /// `PayDaySystem` и статистика дней выплаты хранителей.
@@ -655,6 +658,7 @@ impl World {
             chickens: BTreeMap::new(),
             chicken_spawn_time: 0.0,
             health_time: 0.0,
+            slap_time: 0.0,
             lairs: BTreeMap::new(),
             pay_days: pay::PayDays::default(),
             treasuries: treasury::Treasuries::default(),

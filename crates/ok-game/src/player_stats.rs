@@ -47,7 +47,19 @@ impl PlayerStatsControl {
 
     /// Порт `creatureSlapped`.
     pub fn creature_slapped(&mut self, creature: &Creature) {
-        Self::increase_map_count(&mut self.slaps_map, creature);
+        self.creature_slapped_id(creature.creature_id);
+    }
+
+    /// `creatureSlapped` без загруженного `Creature` — для мирового состояния.
+    pub fn creature_slapped_id(&mut self, creature_id: u8) {
+        let count = self.slaps_map.get(&creature_id).copied().unwrap_or(0);
+        // Java `Integer` тоже переполняется при инкременте.
+        self.slaps_map.insert(creature_id, count.wrapping_add(1));
+    }
+
+    /// Сколько раз существо получало шлепок у этого игрока.
+    pub fn slap_count(&self, creature_id: u8) -> i32 {
+        self.slaps_map.get(&creature_id).copied().unwrap_or(0)
     }
 
     fn increase_map_count(map: &mut HashMap<u8, i32>, creature: &Creature) {

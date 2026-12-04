@@ -58,6 +58,18 @@ pub struct WorldCreature {
     pub gold: i32,
     pub max_gold: i32,
     pub efficiency: i32,
+    /// `Slapped.startTime`; таймер шлепка и бонуса к работе.
+    pub(super) slap_started_at: Option<f64>,
+    /// Бонус +10 к эффективности уже начислен.
+    pub(super) slap_work_bonus: bool,
+    /// `SpeedChange.endTime`: ускорение от шлепка действует до этого времени.
+    pub(super) slap_speed_until: Option<f64>,
+    /// `CreatureAttributes.slapDamage`.
+    pub(super) slap_damage: i32,
+    /// `CreatureAttributes.angerSlap`, разовый гнев без деления на такты.
+    pub(super) anger_slap: i32,
+    /// `CreatureAttributes.timeSleep` в секундах.
+    pub(super) time_sleep: u32,
     pub worker: bool,
     pub peaceful: bool,
     pub research_per_tick: i32,
@@ -161,6 +173,28 @@ impl WorldCreature {
 
     pub fn base_speed(&self) -> f32 {
         self.base_speed
+    }
+
+    /// `Slapped.startTime` и скорость с учётом `SpeedChange` от шлепка.
+    pub fn slap_started_at(&self) -> Option<f64> {
+        self.slap_started_at
+    }
+
+    pub fn slap_work_bonus(&self) -> bool {
+        self.slap_work_bonus
+    }
+
+    pub fn slap_speed_until(&self) -> Option<f64> {
+        self.slap_speed_until
+    }
+
+    /// `Mobile.maxSpeed` во время `SpeedChange`: +50 % к базовой скорости.
+    pub fn effective_speed(&self) -> f32 {
+        if self.slap_speed_until.is_some() {
+            self.base_speed * 150.0 / 100.0
+        } else {
+            self.base_speed
+        }
     }
 
     pub fn research_work(&self) -> Option<&ResearchWork> {
@@ -384,6 +418,12 @@ impl World {
                 gold: (f64::from(base.gold_held) * 0.01 * f64::from(attrs.max_gold)) as i32,
                 max_gold: attrs.max_gold,
                 efficiency: 80, // CreaturesController устанавливает CreatureEfficiency при создании.
+                slap_started_at: None,
+                slap_work_bonus: false,
+                slap_speed_until: None,
+                slap_damage: i32::from(def.attributes.slap_damage),
+                anger_slap: i32::from(def.attributes.anger_slap),
+                time_sleep: def.attributes.time_sleep,
                 worker: def.has_flag(creature_flag::IS_WORKER),
                 peaceful: !corpse && base.flags & thing_creature_flag::WILL_FIGHT == 0,
                 research_per_tick: attrs.research_per_tick,
@@ -608,7 +648,7 @@ impl World {
                 .as_ref()
                 .is_none_or(|s| s.target() != route.target)
             {
-                creature.steering = Steering::new(route, creature.base_speed);
+                creature.steering = Steering::new(route, creature.effective_speed());
             }
             // Скорость Java считает по позиции агента, а не по `Position`.
             let agent_position = creature
@@ -632,7 +672,7 @@ impl World {
                     }
                 });
             let speed = max_speed(
-                creature.base_speed,
+                creature.effective_speed(),
                 creature.health,
                 creature.worker,
                 creature.movement.can_fly,

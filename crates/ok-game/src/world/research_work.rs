@@ -86,6 +86,8 @@ impl World {
         self.tick_disturbance(kwd, time, tpf, rng);
         // PayDaySystem идёт после CreatureSleepSystem и до PlayerSpellbookSystem
         self.tick_pay_day(kwd, time);
+        // SlapSystem: после PayDaySystem и до HealthSystem.
+        self.tick_slap(kwd, tpf);
         // HealthSystem идёт после PayDaySystem и до PlayerSpellbookSystem
         self.tick_health(kwd, time, tpf);
         self.tick_stored_books();

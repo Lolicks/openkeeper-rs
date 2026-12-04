@@ -108,6 +108,19 @@ impl World {
         self.pay_days.stats.get(&player_id).map_or(0, PlayerStatsControl::pay_days)
     }
 
+    /// `PlayerStatsControl` игрока; запись создаётся, как у контроллера игрока.
+    pub(super) fn player_stats_mut(&mut self, player: u8) -> &mut PlayerStatsControl {
+        self.pay_days.stats.entry(player).or_default()
+    }
+
+    /// Сколько раз существо получало шлепок у игрока.
+    pub fn slap_count(&self, player: u8, creature_id: u8) -> i32 {
+        self.pay_days
+            .stats
+            .get(&player)
+            .map_or(0, |stats| stats.slap_count(creature_id))
+    }
+
     /// `PayDaySystem.processTick`: хранители по возрастанию id (`HashMap<Short>`).
     pub(super) fn tick_pay_day(&mut self, kwd: &KwdFile, time: f64) {
         let mut keepers: Vec<u8> =
