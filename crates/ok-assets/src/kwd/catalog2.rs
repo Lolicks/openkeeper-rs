@@ -15,7 +15,7 @@ pub struct Shot {
     pub name: String,
     pub mesh_resource: Option<ArtResource>,
     pub light: Light,
-    pub air_friction: f64,
+    pub air_friction: f32, // Java: float (int/65536f)
     pub mass: f32,
     pub speed: f32,
     pub data1: u32,
@@ -66,7 +66,7 @@ pub fn read_shots(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Shot>, K
         shot.name = java_trim(&reader.read_string(32)?).to_string();
         shot.mesh_resource = read_art_resource(&mut reader)?;
         shot.light = read_light(&mut reader)?;
-        shot.air_friction = reader.read_i32_as_double()?;
+        shot.air_friction = reader.read_i32_as_double()? as f32;
         shot.mass = reader.read_i32_as_float()?;
         shot.speed = reader.read_i32_as_float()?;
         shot.data1 = reader.read_u32()?;
@@ -379,8 +379,8 @@ pub struct EffectElement {
     pub name: String,
     pub art_resource: Option<ArtResource>,
     pub mass: f32,
-    pub air_friction: f64,
-    pub elasticity: f64,
+    pub air_friction: f32, // Java: float (int/65536f)
+    pub elasticity: f32, // Java: float (int/65536f)
     pub min_speed_xy: f32,
     pub max_speed_xy: f32,
     pub min_speed_yz: f32,
@@ -418,8 +418,8 @@ pub fn read_effect_elements(
         element.name = java_trim(&reader.read_string(32)?).to_string();
         element.art_resource = read_art_resource(&mut reader)?;
         element.mass = reader.read_i32_as_float()?;
-        element.air_friction = reader.read_i32_as_double()?;
-        element.elasticity = reader.read_i32_as_double()?;
+        element.air_friction = reader.read_i32_as_double()? as f32;
+        element.elasticity = reader.read_i32_as_double()? as f32;
         element.min_speed_xy = reader.read_i32_as_float()?;
         element.max_speed_xy = reader.read_i32_as_float()?;
         element.min_speed_yz = reader.read_i32_as_float()?;
@@ -454,8 +454,8 @@ pub struct Effect {
     pub art_resource: Option<ArtResource>,
     pub light: Light,
     pub mass: f32,
-    pub air_friction: f64,
-    pub elasticity: f64,
+    pub air_friction: f32, // Java: float (int/65536f)
+    pub elasticity: f32, // Java: float (int/65536f)
     pub radius: f32,
     pub min_speed_xy: f32,
     pub max_speed_xy: f32,
@@ -507,8 +507,8 @@ pub fn read_effects(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Effect
         effect.art_resource = read_art_resource(&mut reader)?;
         effect.light = read_light(&mut reader)?;
         effect.mass = reader.read_i32_as_float()?;
-        effect.air_friction = reader.read_i32_as_double()?;
-        effect.elasticity = reader.read_i32_as_double()?;
+        effect.air_friction = reader.read_i32_as_double()? as f32;
+        effect.elasticity = reader.read_i32_as_double()? as f32;
         effect.radius = reader.read_i32_as_float()?;
         effect.min_speed_xy = reader.read_i32_as_float()?;
         effect.max_speed_xy = reader.read_i32_as_float()?;

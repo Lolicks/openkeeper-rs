@@ -383,4 +383,69 @@ mod tests {
         ];
         assert_eq!(decompress_file_data(&window, "test").unwrap(), b"ABCDABC");
     }
+
+    /// Собрать минимальный WAD в памяти: заголовок, таблица, имена, данные.
+    ///
+    /// Имена повторяют `WadFile`: путь наследуется следующими записями, если у
+    /// них его нет.
+    fn synthetic_wad() -> Vec<u8> {
+        let names: [&[u8]; 3] = [b"a.txt\0", b"Sub\\b.txt\0", b"c.txt\0"];
+        let datas: [&[u8]; 3] = [b"one", b"two", b"three"];
+
+        let files = names.len() as u32;
+        let name_offset = 0x48 + 16 + files * 40;
+        let name_size = names.iter().map(|n| n.len() as u32).sum::<u32>();
+        let mut data_offset = name_offset + name_size;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"DWFB");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.resize(0x48, 0);
+        out.extend_from_slice(&files.to_le_bytes());
+        out.extend_from_slice(&name_offset.to_le_bytes());
+        out.extend_from_slice(&name_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut name_cursor = name_offset;
+        let mut entry_datas = Vec::new();
+        for (index, name) in names.iter().enumerate() {
+            let data = datas[index];
+            out.extend_from_slice(&0u32.to_le_bytes()); // unk1
+            out.extend_from_slice(&name_cursor.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(&data_offset.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // NOT_COMPRESSED
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&[0u8; 12]);
+            name_cursor += name.len() as u32;
+            data_offset += data.len() as u32;
+            entry_datas.push(data);
+        }
+        for name in names {
+            out.extend_from_slice(name);
+        }
+        for data in entry_datas {
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    #[test]
+    fn names_inherit_the_last_path_like_java() {
+        let dir = std::env::temp_dir().join(format!("ok-wad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("synthetic.wad");
+        std::fs::write(&path, synthetic_wad()).unwrap();
+
+        let wad = WadFile::open(&path).unwrap();
+        let names: Vec<&str> = wad.wad_file_entries().collect();
+        assert_eq!(names, vec!["a.txt", "Sub/b.txt", "Sub/c.txt"]);
+        assert_eq!(wad.wad_file_entry_count(), 3);
+        assert_eq!(wad.get_file_data("a.txt").unwrap(), b"one");
+        assert_eq!(wad.get_file_data("Sub/b.txt").unwrap(), b"two");
+        assert_eq!(wad.get_file_data("Sub/c.txt").unwrap(), b"three");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

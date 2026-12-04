@@ -39,6 +39,7 @@ mod lair;
 pub use lair::{CreatureSleep, Lair, LairWork, LAIR_ROOM_ID};
 mod loose_gold;
 mod mana;
+mod map_info;
 mod traps;
 pub use traps::WorldTrap;
 mod mood;
@@ -517,6 +518,9 @@ pub struct World {
     pub tiles: Vec<TileState>,
     /// Игроки, участвующие в уровне (id из Players.kld).
     pub players: HashSet<u8>,
+    /// Порт `Keeper.isDestroyed` для правил захвата (`MapInformation`).
+    /// Пока `KeeperDefeatSystem` не перенесён, множество пустое.
+    destroyed_players: HashSet<u8>,
     /// Комнаты по id инстанса.
     pub rooms: Vec<RoomInstance>,
     objects: Vec<Option<WorldObject>>,
@@ -646,6 +650,7 @@ impl World {
             height,
             tiles,
             players,
+            destroyed_players: HashSet::new(),
             rooms: Vec::new(),
             objects: Vec::new(),
             loose_gold: BTreeMap::new(),
@@ -1691,23 +1696,6 @@ impl World {
         self.research.set_room_owned(player_id, room.room_id, true);
     }
 
-    /// Порт `isClaimableTile` (упрощённо, через флаги — порт MapInformation).
-    pub fn is_claimable_tile(&self, kwd: &KwdFile, x: u16, y: u16, player_id: u8) -> bool {
-        let Some(tile) = self.tile(x, y) else {
-            return false;
-        };
-        let Some(terrain) = kwd
-            .terrain_tiles
-            .as_ref()
-            .and_then(|t| t.get(&tile.terrain_id))
-        else {
-            return false;
-        };
-        if terrain.has_flag(terrain_flag::OWNABLE) && tile.owner_id != player_id {
-            return !terrain.has_flag(terrain_flag::SOLID);
-        }
-        false
-    }
 }
 
 #[cfg(test)]

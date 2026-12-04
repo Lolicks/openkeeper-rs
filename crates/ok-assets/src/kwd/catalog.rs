@@ -261,7 +261,7 @@ pub struct GameObject {
     pub height: f32,
     pub mass: f32,
     pub speed: f32,
-    pub air_friction: f64,
+    pub air_friction: f32, // Java: float (int/65536f)
     pub material: Material,
     pub unknown3: [u8; 3],
     pub flags: u32,
@@ -314,7 +314,7 @@ pub fn read_objects(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<GameOb
         object.height = reader.read_i32_as_float()?;
         object.mass = reader.read_i32_as_float()?;
         object.speed = reader.read_i32_as_float()?;
-        object.air_friction = reader.read_i32_as_double()?;
+        object.air_friction = reader.read_i32_as_double()? as f32;
         object.material = Material::from_raw(reader.read_u8()?);
         for x in 0..3 {
             object.unknown3[x] = reader.read_u8()?;

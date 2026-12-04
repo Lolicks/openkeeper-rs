@@ -253,12 +253,22 @@ pub fn read_kwd_header(r: &mut ByteReader) -> Result<KwdHeader, KwdError> {    l
 }
 
 /// Порт `FilePath`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct FilePath {
     pub id: MapDataType,
     pub unknown2: i32,
     pub path: String,
 }
+
+/// Java `FilePath.equals`/`hashCode` учитывают только `id`: из-за этого
+/// дефолтный путь не добавляется, если тип уже есть с другим путём.
+impl PartialEq for FilePath {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for FilePath {}
 
 /// Порт `LevelReward` (сырое значение; имена вариантов добавятся вместе
 /// с игровыми системами).
@@ -310,6 +320,20 @@ pub struct LevelInfo {
 /// `HEADER_SIZE` из оригинала: порог «современного» формата LEVEL.
 const HEADER_SIZE: u32 = 25603;
 
+/// `GameLevel.LevelReward` — известные значения Java-перечисления.
+/// Java `parseEnum` даёт `null` для остальных, а `addRewardPrev/Next`
+/// отбрасывают `null` и `NONE`.
+const LEVEL_REWARDS: [u8; 37] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 12, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 29, 30, 32,
+    33, 35, 36, 39, 41, 42, 43, 44, 47, 48, 49, 50, 51,
+];
+
+fn push_reward(list: &mut Vec<LevelReward>, value: u8) {
+    if LEVEL_REWARDS.contains(&value) {
+        list.push(value);
+    }
+}
+
 /// Порт `KwdFile.readMapInfo(KwdHeader, IResourceReader)`.
 fn read_level(header: &KwdHeader, r: &mut ByteReader) -> Result<LevelInfo, KwdError> {
     let mut level = LevelInfo::default();
@@ -320,16 +344,13 @@ fn read_level(header: &KwdHeader, r: &mut ByteReader) -> Result<LevelInfo, KwdEr
     let mut f = ByteReader::new(fixed);
     let utf16 = |r: &mut ByteReader, chars: usize| -> Result<String, KwdError> {
         let bytes = r.read_bytes(chars * 2)?;
-        let mut out = String::new();
-        for pair in bytes.chunks_exact(2) {
-            let c = u16::from_le_bytes([pair[0], pair[1]]);
-            if let Some(ch) = char::from_u32(c as u32) {
-                out.push(ch);
-            } else {
-                out.push('\u{FFFD}');
-            }
-        }
-        Ok(out)
+        // Java: UTF_16LE. Суррогатная пара должна дать один символ, поэтому
+        // декодируем как последовательность code unit, а не по одному.
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        Ok(String::from_utf16_lossy(&units))
     };
 
     let mut name = java_trim(&utf16(&mut f, 64)?).to_string();
@@ -359,10 +380,10 @@ fn read_level(header: &KwdHeader, r: &mut ByteReader) -> Result<LevelInfo, KwdEr
     level.talisman_pieces = f.read_u8()?;
 
     for _ in 0..4 {
-        level.reward_prev.push(f.read_u8()?);
+        push_reward(&mut level.reward_prev, f.read_u8()?);
     }
     for _ in 0..4 {
-        level.reward_next.push(f.read_u8()?);
+        push_reward(&mut level.reward_next, f.read_u8()?);
     }
 
     level.soundtrack = f.read_u8()?;
@@ -398,8 +419,8 @@ fn read_level(header: &KwdHeader, r: &mut ByteReader) -> Result<LevelInfo, KwdEr
     if header.data_size > HEADER_SIZE {
         level.one_shot_horny_lev = Some(f.read_u8()?);
         level.player_count = Some(f.read_u8()?);
-        level.reward_prev.push(f.read_u8()?);
-        level.reward_next.push(f.read_u8()?);
+        push_reward(&mut level.reward_prev, f.read_u8()?);
+        push_reward(&mut level.reward_next, f.read_u8()?);
         level.speech_horny_id = Some(f.read_u16()?);
         level.speech_prelvl_id = Some(f.read_u16()?);
         level.speech_postlvl_win = Some(f.read_u16()?);
@@ -528,6 +549,11 @@ pub struct KwdFile {
     pub map: Option<GameMap>,
     /// Порт `KwdFile.terrainTiles`: каталог Terrain.kwd по terrain id.
     pub terrain_tiles: Option<BTreeMap<u8, terrain::Terrain>>,
+    /// Порт `GameMap.water`: первый встреченный в файле terrain с флагом
+    /// `WATER` (не «минимальный id», как при поиске по BTreeMap).
+    pub water_terrain_id: Option<u8>,
+    /// Порт `GameMap.lava`, аналогично.
+    pub lava_terrain_id: Option<u8>,
     /// Порт `KwdFile.rooms` по room id.
     pub rooms: Option<BTreeMap<u8, catalog::Room>>,
     /// Порт `KwdFile.roomsByTerrainId`: те же комнаты по terrain id.
@@ -643,6 +669,18 @@ impl KwdFile {
                     let map = self.terrain_tiles.get_or_insert_with(BTreeMap::new);
                     // Порт: вторая секция переопределяет отдельные id
                     for t in terrains {
+                        // Порт `readTerrain`: `GameMap.water/lava` — первый
+                        // встреченный terrain с флагом, в порядке файла.
+                        if self.water_terrain_id.is_none()
+                            && t.has_flag(terrain::terrain_flag::WATER)
+                        {
+                            self.water_terrain_id = Some(t.terrain_id);
+                        }
+                        if self.lava_terrain_id.is_none()
+                            && t.has_flag(terrain::terrain_flag::LAVA)
+                        {
+                            self.lava_terrain_id = Some(t.terrain_id);
+                        }
                         map.insert(t.terrain_id, t);
                     }
                 }
@@ -804,18 +842,14 @@ impl KwdFile {
     /// Порт `GameMap.getWater`: первый terrain с флагом `WATER`
     /// (`KwdFile.readTerrain` заполняет его при чтении каталога).
     pub fn water_terrain(&self) -> Option<&terrain::Terrain> {
-        self.terrain_tiles
-            .as_ref()?
-            .values()
-            .find(|terrain| terrain.has_flag(terrain::terrain_flag::WATER))
+        let id = self.water_terrain_id?;
+        self.terrain_tiles.as_ref()?.get(&id)
     }
 
-    /// Порт `GameMap.getLava`: первый terrain с флагом `LAVA`.
+    /// Порт `GameMap.getLava`: первый встреченный в файле terrain с флагом `LAVA`.
     pub fn lava_terrain(&self) -> Option<&terrain::Terrain> {
-        self.terrain_tiles
-            .as_ref()?
-            .values()
-            .find(|terrain| terrain.has_flag(terrain::terrain_flag::LAVA))
+        let id = self.lava_terrain_id?;
+        self.terrain_tiles.as_ref()?.get(&id)
     }
 
     /// Порт `KwdFile.getTerrainBridge(Tile.BridgeTerrainType, Terrain)`.
