@@ -236,6 +236,8 @@ impl World {
     /// `CreatureAi` в `CreatureAiSystem` того же такта снимает задачу и
     /// вызывает `exit` текущего состояния.
     fn process_death(&mut self, id: WorldCreatureId) {
+        // Порт `EntityController.dropLoot`: золото выпадает при смерти.
+        self.drop_loot(id);
         let creature = &mut self.creatures[id.0];
         creature.clear_tasks();
         creature.exit_state();
@@ -255,7 +257,6 @@ impl World {
     /// до смерти, `UNCONSCIOUS` (`exit` прежнего состояния: выход из
     /// `SLEEPING` снимает `CreatureRecuperating`, из `MELEE_ATTACK` — идущий
     /// удар; вход останавливает существо и снимает задачу), путь убирается.
-    /// Золото не выпадает: `dropLoot` не перенесён.
     fn process_unconscious(&mut self, id: WorldCreatureId) {
         let elapsed = self.health_time;
         let creature = &mut self.creatures[id.0];

@@ -79,6 +79,33 @@ impl World {
             })
     }
 
+    /// Порт `EntityController.dropLoot`: золото существа выпадает кучками на
+    /// его тайле. До 1000 — одна куча, до 3000 — две, иначе три; доли равные,
+    /// остаток теряется (DKII.EXE 0x48F930).
+    pub(super) fn drop_loot(&mut self, id: WorldCreatureId) {
+        let gold = self.creatures[id.0].gold;
+        if gold <= 0 {
+            return;
+        }
+        let Some(point) = position_tile(self.creatures[id.0].pose.position) else {
+            return;
+        };
+        let piles = if gold < 1000 { 1 } else if gold < 3000 { 2 } else { 3 };
+        let each = gold / piles;
+        for _ in 0..piles {
+            self.push_object(WorldObject {
+                object_id: OBJECT_GOLD_ID,
+                owner_id: NEUTRAL_PLAYER_ID,
+                position: [f32::from(point.0), FLOOR_HEIGHT, f32::from(point.1)],
+                rotation: 0.0,
+                additional_mesh: None,
+                library_item: None,
+                loose_gold: Some(each),
+            });
+        }
+        self.creatures[id.0].gold = 0;
+    }
+
     pub(super) fn give_mined_gold(&mut self, id: WorldCreatureId, amount: i32, rng: &mut JavaRandom) {
         let creature = &mut self.creatures[id.0];
         let carried = amount.min(creature.max_gold - creature.gold);
