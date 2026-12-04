@@ -297,12 +297,22 @@ fn build_scene(
             let Some(terrain) = kwd.terrain_tiles.as_ref().and_then(|t| t.get(&tid)) else {
                 continue;
             };
-            // Вода/лава и quad-тайлы строятся не прямым мешем complete_resource,
-            // а конструкторами (см. ниже), поэтому в общий кэш их не кладём.
+            // Вода и quad-тайлы строятся конструкторами (см. ниже), но у
+            // твёрдых quad-тайлов (укреплённая стена) всё равно нужна боковая
+            // модель для handleSide, иначе стены остаются плоскими.
             if terrain.has_flag(terrain_flag::CONSTRUCTION_TYPE_WATER)
                 || terrain.has_flag(terrain_flag::CONSTRUCTION_TYPE_QUAD)
             {
-                resolved.insert(tid, (None, None));
+                let side = if terrain.has_flag(terrain_flag::SOLID) {
+                    terrain
+                        .side_resource
+                        .as_ref()
+                        .and_then(|res| meshes.get(&res.name))
+                        .map(|m| m.clone())
+                } else {
+                    None
+                };
+                resolved.insert(tid, (None, side));
                 continue;
             }
             // Порт handleTop/handleSide: SOLID -> top + side, иначе -> complete.
@@ -393,6 +403,7 @@ fn build_scene(
 
         // Порт `handleTop` -> `WaterConstructor` / `SingleQuadConstructor`:
         // эти terrain строятся кусками, а не прямым complete_resource.
+        let mut has_top = false;
         if terrain.has_flag(terrain_flag::CONSTRUCTION_TYPE_WATER) {
             for piece in water::build_bed(world, kwd, tile, terrain) {
                 let Some(mesh) = meshes.as_deref_mut().and_then(|m| m.get(&piece.model)) else {
@@ -426,6 +437,7 @@ fn build_scene(
                     }
                     continue;
                 };
+                has_top = true;
                 append_mesh(
                     &mut groups,
                     &mut index_by_key,
@@ -441,12 +453,13 @@ fn build_scene(
                     tagged,
                 );
             }
-            continue;
+            // НЕ продолжаем: у твёрдых quad-тайлов (укреплённая стена)
+            // дальше строятся боковые грани, как в handleSide.
         }
 
         // Без clone: меши берутся из кэша по ссылке (клон MeshData на каждый
         // тайл стоил десятки миллисекунд).
-        let (floor_mesh, side_mesh) = match resolved.get(&tile.terrain_id) {
+        let (floor_mesh, side_mesh) = match resolved.get(&terrain.terrain_id) {
             Some((floor, side)) => (floor.as_ref(), side.as_ref()),
             None => (None, None),
         };
@@ -575,7 +588,7 @@ fn build_scene(
         // Фолбэк для тайлов без мешей. В Java такого нет (просто пусто), но
         // без него карта выглядит дырами. Пол в KMF лежит на y=1, верх скалы —
         // на y=2, поэтому квады ставим на те же высоты.
-        if mesh_passes.is_empty() {
+        if mesh_passes.is_empty() && !has_top {
             let y = if is_solid { 2.0 } else { 1.0 };
             let color = if tagged { tag_color(color) } else { color };
             let key = (String::default(), false, false, false);

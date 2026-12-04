@@ -378,7 +378,14 @@ pub fn build_surface(world: &World, kwd: &KwdFile, terrain_id: u8) -> Vec<Surfac
     let mut vertices = Vec::new();
 
     for tile in &world.tiles {
-        if tile.terrain_id != terrain_id || visited.contains(&(tile.x, tile.y)) {
+        // Порт `MapViewController.refreshWaterAndLavaSurfaces` +
+        // `findTerrainBatch`: поверхность рисуется и под мостами, когда
+        // bridge-terrain заменяет terrain тайла (вода/лава под комнатой).
+        let effective_id = kwd
+            .terrain_bridge(tile.bridge, tile.terrain_id)
+            .map(|terrain| terrain.terrain_id)
+            .unwrap_or(tile.terrain_id);
+        if effective_id != terrain_id || visited.contains(&(tile.x, tile.y)) {
             continue;
         }
         let mut batch = Vec::new();
