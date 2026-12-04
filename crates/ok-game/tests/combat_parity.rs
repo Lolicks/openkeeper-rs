@@ -200,6 +200,7 @@ fn describe(world: &World, c: &WorldCreature) -> String {
         Some(AiState::BackOff) => "BACK_OFF",
         Some(AiState::MeleeAttack) => "MELEE_ATTACK",
         Some(AiState::TellingOff) => "TELLING_OFF",
+        Some(AiState::CallToArms) => "CALL_TO_ARMS",
         None => "null",
     };
     let target = c.attack_target().map_or_else(

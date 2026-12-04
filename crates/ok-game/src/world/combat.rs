@@ -471,9 +471,10 @@ impl World {
             in_heart = true;
         }
         let target = if fighter || in_heart { self.get_attack_target(kwd, id, def) } else { None };
-        // isNearCallToArms без флага Призыва к оружию всегда true
         if let Some(target) = target {
-            if fighter || self.is_in_range(id, 1.0, target) {
+            if (fighter || self.is_in_range(id, 1.0, target))
+                && self.is_near_call_to_arms(kwd, id)
+            {
                 if self.creatures[id.0].ai_state != Some(AiState::Fight) {
                     self.change_state(kwd, id, def, AiState::Fight, time, rng);
                 }

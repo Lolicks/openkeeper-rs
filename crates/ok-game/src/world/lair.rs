@@ -211,7 +211,8 @@ impl World {
                 | AiState::Flee
                 | AiState::BackOff
                 | AiState::MeleeAttack
-                | AiState::TellingOff => true,
+                | AiState::TellingOff
+                | AiState::CallToArms => true,
             };
             if cannot_sleep_per_tick != 0
                 && sleep_need > 0

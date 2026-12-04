@@ -35,6 +35,8 @@ pub enum AiState {
     /// `TELLING_OFF`: существо отчитывает мешающего работать в Библиотеке
     /// или на Тренировке.
     TellingOff,
+    /// `CALL_TO_ARMS`: существо идёт к знамени Призыва к оружию.
+    CallToArms,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -89,6 +91,12 @@ impl World {
         self.tick_stored_books();
         // GameLoopManager: ChickenSpawnSystem идёт до CreatureAiSystem
         self.tick_chicken_spawn(kwd, time, tpf, rng);
+        // GameLoopManager: ManaCalculatorLogic между ChickenSpawnSystem и
+        // PossessedSystem/CreatureAiSystem
+        self.tick_mana(kwd, tpf);
+        // GameLoopManager: CallToArmsSystem после ManaCalculatorLogic и
+        // перед CreatureAiSystem.
+        self.tick_call_to_arms(kwd, time, rng);
         let mut unemployed = Vec::new();
         for index in 0..self.creatures.len() {
             let id = WorldCreatureId(index);
@@ -195,6 +203,9 @@ impl World {
             Some(AiState::BackOff) => self.back_off_update(kwd, id, def, time, rng),
             Some(AiState::MeleeAttack) => self.melee_attack_update(kwd, id, def, time, rng),
             Some(AiState::TellingOff) => self.telling_off_update(kwd, id, def, time, rng),
+            Some(AiState::CallToArms) => {
+                self.call_to_arms_update(kwd, id, def, time, rng)
+            }
             _ => self.idle_update(kwd, id, def, time, rng),
         }
         // Состояние сверяется только в конце такта: смены внутри такта
@@ -225,8 +236,8 @@ impl World {
             AiState::Eating | AiState::Sleeping | AiState::MeleeAttack => {}
             // TELLING_OFF.enter пуст
             AiState::TellingOff => {}
-            // FIGHT.enter: unassingCurrentTask
-            AiState::Fight => self.creatures[id.0].clear_tasks(),
+            // FIGHT.enter и CALL_TO_ARMS.enter: unassingCurrentTask
+            AiState::Fight | AiState::CallToArms => self.creatures[id.0].clear_tasks(),
             // FLEE.enter: unassingCurrentTask и бегство
             AiState::Flee => {
                 self.creatures[id.0].clear_tasks();

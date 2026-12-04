@@ -50,6 +50,10 @@ pub struct WorldCreature {
     pub(super) combat_pit_fighter: bool,
     pub trigger_id: Option<u16>,
     pub condition: CreatureCondition,
+    /// `Death.startTime` загруженного `Thing.DeadBody`: такой труп ещё даёт
+    /// `Mana(-MANA_GENERATION_IMP)` до распада в `DeathSystem`. У убитого в
+    /// игре существа `HealthSystem.processDeath` снимает `Mana` сразу.
+    pub(super) dead_body_since: Option<f64>,
     pub health: Option<Health>,
     pub gold: i32,
     pub max_gold: i32,
@@ -59,6 +63,11 @@ pub struct WorldCreature {
     pub research_per_tick: i32,
     /// `CreatureComponent.manaGenPrayer`.
     pub mana_gen_prayer: i32,
+    /// `Mana.manaGeneration` (`CreaturesController.createCreature`): у беса
+    /// `MANA_GENERATION_IMP`, у вызванного Жнеца — цена содержания.
+    pub mana_generation: i32,
+    /// `FollowTarget` на знамя Призыва к оружию.
+    pub(super) call_to_arms: Option<super::WorldBannerId>,
     /// `CreatureComponent.manufacturePerTick`.
     pub manufacture_per_tick: i32,
     /// `CreatureComponent.decomposeValue`.
@@ -369,6 +378,7 @@ impl World {
                 combat_pit_fighter: false,
                 trigger_id: (base.trigger_id != 0).then_some(base.trigger_id),
                 condition,
+                dead_body_since: corpse.then_some(0.0),
                 health: (condition != CreatureCondition::Dead)
                     .then_some(Health { current, maximum }),
                 gold: (f64::from(base.gold_held) * 0.01 * f64::from(attrs.max_gold)) as i32,
@@ -378,6 +388,12 @@ impl World {
                 peaceful: !corpse && base.flags & thing_creature_flag::WILL_FIGHT == 0,
                 research_per_tick: attrs.research_per_tick,
                 mana_gen_prayer: attrs.mana_gen_prayer,
+                mana_generation: if kwd.imp_id == Some(base.creature_id) {
+                    super::mana::MANA_GENERATION_IMP
+                } else {
+                    0
+                },
+                call_to_arms: None,
                 manufacture_per_tick: attrs.manufacture_per_tick,
                 decompose_value: attrs.decompose_value,
                 torture_time_to_convert: attrs.torture_time_to_convert,

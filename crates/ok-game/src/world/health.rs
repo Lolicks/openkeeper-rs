@@ -99,6 +99,8 @@ impl WorldCreature {
             Some(AiState::Sleeping) => self.recuperating = None,
             // MELEE_ATTACK.exit: cancelMeleeHit
             Some(AiState::MeleeAttack) => self.melee_hit = None,
+            // CALL_TO_ARMS.exit: resetFollowTarget
+            Some(AiState::CallToArms) => self.call_to_arms = None,
             _ => {}
         }
     }
@@ -239,8 +241,12 @@ impl World {
         creature.exit_state();
         creature.unconscious_since = None;
         creature.condition = CreatureCondition::Dead;
+        // `HealthSystem.processDeath` удаляет `Mana` вместе с существом,
+        // даже если труп ещё лежит до `DeathSystem`.
+        creature.dead_body_since = None;
         creature.health = None;
         creature.mood = None;
+        creature.mana_generation = 0;
         creature.ai_state = None;
         creature.stop_navigation();
     }

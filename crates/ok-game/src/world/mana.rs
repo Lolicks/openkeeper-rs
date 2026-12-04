@@ -1,0 +1,754 @@
+//! Мана хранителей: `ManaCalculatorLogic`, компонент `Mana` и
+//! `PlayerManaControl` (OpenKeeper, GPL-3.0-or-later).
+//!
+//! Раз в секунду игрового времени система пересчитывает приход и расход
+//! маны по сущностям с `Mana` + `Owner` и передаёт суммы в
+//! `PlayerManaControl.updateMana`. Источники, как в оригинале:
+//!
+//! - каждый тайл карты (`MapTileController`): `Terrain.mana_gain`, у моста
+//!   уровня — `BRIDGE_MANA_GAIN` (Rust уже хранит это в `TileState.mana_gain`);
+//! - объект Сердца Подземелья (`ObjectsController`):
+//!   `DUNGEON_HEART_MANA_GENERATION_INCREASE_PER_SECOND`;
+//! - ловушка уровня (`TrapsController`): `Mana(-trap.getManaUsage())`, если
+//!   она не blueprint (`number_of_shots != 0`) и `mana_usage > 0`;
+//! - знамя Призыва к оружию после `upkeepTime`: `Mana(-upkeep)`;
+//! - бес (`CreaturesController`): `MANA_GENERATION_IMP = -7`; загруженный
+//!   `Thing.DeadBody` даёт его до `DEAD_BODY_DIES_AFTER_SECONDS`.
+//!
+//! `ManaCalculatorLogic.tick` прибавляет `tpf` к `float`-счётчику и делает
+//! не больше одного обновления за такт (`if`, не `while`). Снимок источников
+//! сравнивается со снимком прошлой секунды в порядке `EntitySet`:
+//! добавленные, удалённые, изменившиеся. Поэтому изменения, отменённые до
+//! границы секунды, не видны — как и в Java, где `applyChanges` вызывается
+//! только на границе.
+//!
+//! Не перенесено: вселённые существа (`CreatureController.setMana` с
+//! `manaDrain`), вызванный Жнец, бонус `DUNGEON_HEART_MAX_MANA_INCREASE`,
+//! стрельба/взвод и удаление ловушек, а также удаление трупов `DeathSystem`
+//! (сущности существ в Rust не исчезают).
+//! Поэтому загруженный мёртвый бес перестаёт быть источником после распада,
+//! но сама сущность остаётся в мире.
+//! Порядок обновления контроллеров в Java — обход `HashMap`, здесь —
+//! возрастание id; на значения это не влияет, но меняет порядок слушателей.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ok_assets::kwd::catalog::room_flag;
+use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+use ok_assets::kwd::variables::MiscType;
+use ok_assets::kwd::KwdFile;
+
+use super::pay::misc_value;
+use super::{CreatureCondition, World, WorldObjectId};
+use crate::keeper::KEEPER1_ID;
+use crate::map_data::BRIDGE_MANA_GAIN;
+use crate::player_mana::PlayerManaControl;
+
+/// `CreaturesController.MANA_GENERATION_IMP`: бес тратит 7 маны в секунду.
+pub(super) const MANA_GENERATION_IMP: i32 = -7;
+
+/// `Mana` тайла при загрузке: у моста уровня `BRIDGE_MANA_GAIN` заменяет
+/// `Terrain.mana_gain` (`MapData.createMapTile`).
+pub(super) fn tile_mana_gain(kwd: &KwdFile, terrain: &Terrain) -> i32 {
+    if terrain.has_flag(terrain_flag::ROOM)
+        && kwd
+            .rooms_by_terrain_id
+            .as_ref()
+            .and_then(|rooms| rooms.get(&terrain.terrain_id))
+            .is_some_and(|room| !room.has_flag(room_flag::PLACEABLE_ON_LAND))
+    {
+        BRIDGE_MANA_GAIN
+    } else {
+        i32::from(terrain.mana_gain)
+    }
+}
+
+/// Идентификатор сущности с компонентами `Mana` + `Owner`.
+///
+/// Java использует `EntityId`; Rust хранит тайлы, объекты и существ в разных
+/// коллекциях, поэтому вид сущности закодирован в старших битах.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ManaSourceId(u64);
+
+impl ManaSourceId {
+    fn tile(index: usize) -> Self {
+        Self(index as u64)
+    }
+
+    fn object(id: WorldObjectId) -> Self {
+        Self((1u64 << 32) | id.0 as u64)
+    }
+
+    fn creature(index: usize) -> Self {
+        Self((2u64 << 32) | index as u64)
+    }
+
+    fn trap(index: usize) -> Self {
+        Self((3u64 << 32) | index as u64)
+    }
+
+    fn banner(index: usize) -> Self {
+        Self((4u64 << 32) | index as u64)
+    }
+
+    #[cfg(test)]
+    fn synthetic(id: u32) -> Self {
+        Self(u64::from(id))
+    }
+}
+
+/// `Mana.manaGeneration` + `Owner.ownerId`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ManaSource {
+    owner: u8,
+    generation: i32,
+}
+
+/// Порт `ManaCalculatorLogic` без ECS: накопление, снимок источников и
+/// суммы прихода/расхода по хранителям.
+#[derive(Default)]
+struct ManaCalculator {
+    /// `tick` — `float` в Java.
+    tick: f32,
+    sources: BTreeMap<ManaSourceId, ManaSource>,
+    /// `manaGains`: только игроки с контроллером маны.
+    gains: BTreeMap<u8, i32>,
+    losses: BTreeMap<u8, i32>,
+    players: BTreeSet<u8>,
+}
+
+impl ManaCalculator {
+    /// Конструктор `ManaCalculatorLogic` + `processAddedEntities` текущего
+    /// набора сущностей.
+    fn new(players: BTreeSet<u8>, initial: BTreeMap<ManaSourceId, ManaSource>) -> Self {
+        let mut calculator = Self {
+            players,
+            ..Self::default()
+        };
+        for source in initial.values() {
+            calculator.add_generation(source.owner, source.generation);
+        }
+        calculator.sources = initial;
+        calculator
+    }
+
+    /// `processTick`: не больше одного обновления за такт.
+    fn process_tick(&mut self, tpf: f32, current: BTreeMap<ManaSourceId, ManaSource>) -> bool {
+        self.tick += tpf;
+        if self.tick >= 1.0 {
+            self.update_sources(current);
+            self.tick -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `updateManaSources`: `EntitySet.applyChanges` — добавленные, удалённые,
+    /// затем изменившиеся.
+    fn update_sources(&mut self, current: BTreeMap<ManaSourceId, ManaSource>) {
+        let previous = std::mem::take(&mut self.sources);
+        for (&id, source) in &current {
+            if !previous.contains_key(&id) {
+                self.add_generation(source.owner, source.generation);
+            }
+        }
+        for (&id, source) in &previous {
+            if !current.contains_key(&id) {
+                self.remove_generation(source.owner, source.generation);
+            }
+        }
+        for (&id, source) in &current {
+            let Some(old) = previous.get(&id) else {
+                continue;
+            };
+            if old != source {
+                // Java сначала прибавляет новое, затем вычитает старое.
+                self.add_generation(source.owner, source.generation);
+                self.remove_generation(old.owner, old.generation);
+            }
+        }
+        self.sources = current;
+    }
+
+    /// `addManaGenerationToPlayer`.
+    fn add_generation(&mut self, player: u8, generation: i32) {
+        self.change_generation(player, generation, true);
+    }
+
+    /// `removeManaGenerationFromPlayer`.
+    fn remove_generation(&mut self, player: u8, generation: i32) {
+        self.change_generation(player, generation, false);
+    }
+
+    fn change_generation(&mut self, player: u8, generation: i32, add: bool) {
+        if generation == 0 || !self.players.contains(&player) {
+            return;
+        }
+        let (map, value) = if generation < 0 {
+            (&mut self.losses, generation.wrapping_neg())
+        } else {
+            (&mut self.gains, generation)
+        };
+        let entry = map.entry(player).or_default();
+        *entry = if add {
+            entry.wrapping_add(value)
+        } else {
+            entry.wrapping_sub(value)
+        };
+    }
+
+    fn gain(&self, player: u8) -> i32 {
+        self.gains.get(&player).copied().unwrap_or(0)
+    }
+
+    fn loose(&self, player: u8) -> i32 {
+        self.losses.get(&player).copied().unwrap_or(0)
+    }
+}
+
+/// Контроллеры маны игроков и калькулятор `ManaCalculatorLogic`.
+#[derive(Default)]
+pub(super) struct WorldMana {
+    controls: BTreeMap<u8, PlayerManaControl>,
+    calculator: ManaCalculator,
+}
+
+impl WorldMana {
+    fn new(
+        controls: BTreeMap<u8, PlayerManaControl>,
+        initial: BTreeMap<ManaSourceId, ManaSource>,
+    ) -> Self {
+        let players = controls.keys().copied().collect();
+        Self {
+            controls,
+            calculator: ManaCalculator::new(players, initial),
+        }
+    }
+
+    /// `updateManaControls`: при обновлении секунды — по контроллеру на
+    /// игрока. Возвращает `(игрок, приход, расход)` в возрастании id.
+    fn process_tick(
+        &mut self,
+        tpf: f32,
+        current: BTreeMap<ManaSourceId, ManaSource>,
+    ) -> Option<Vec<(u8, i32, i32)>> {
+        if !self.calculator.process_tick(tpf, current) {
+            return None;
+        }
+        Some(
+            self.controls
+                .keys()
+                .map(|&player| {
+                    (
+                        player,
+                        self.calculator.gain(player),
+                        self.calculator.loose(player),
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
+impl World {
+    /// `PlayerController` + `TreasuryController.construct`: контроллеры маны
+    /// создаются только хранителям (не доброму и не нейтральному игроку).
+    pub(super) fn init_mana(&mut self, kwd: &KwdFile) {
+        // В настоящем уровне переменная есть; синтетические KWD без неё
+        // оставляют мир без контроллеров маны, как и до порта.
+        if !kwd
+            .vars
+            .variables
+            .contains_key(&MiscType::MaximumManaThreshold.value())
+        {
+            return;
+        }
+        let players: Vec<u8> = self
+            .players
+            .iter()
+            .copied()
+            .filter(|&player| i16::from(player) >= KEEPER1_ID)
+            .collect();
+        let mut controls = BTreeMap::new();
+        for player in players {
+            if let Some(keeper) = self.research.keeper_mut(player) {
+                controls.insert(player, PlayerManaControl::new(keeper, &kwd.vars.variables));
+            }
+        }
+        let initial = self.mana_sources(kwd);
+        self.mana = WorldMana::new(controls, initial);
+    }
+
+    /// Снимок сущностей с `Mana` + `Owner` на границе секунды.
+    fn mana_sources(&self, kwd: &KwdFile) -> BTreeMap<ManaSourceId, ManaSource> {
+        let mut sources = BTreeMap::new();
+        for tile in &self.tiles {
+            sources.insert(
+                ManaSourceId::tile(tile.index),
+                ManaSource {
+                    owner: tile.owner_id,
+                    generation: i32::from(tile.mana_gain),
+                },
+            );
+        }
+
+        // `ObjectsController.loadObject`: `Mana` есть только у Сердца.
+        let heart_generation =
+            misc_value(kwd, MiscType::DungeonHeartManaGenerationIncreasePerSecond) as i32;
+        for (id, object) in self.objects() {
+            if object.object_id == super::OBJECT_HEART_ID {
+                sources.insert(
+                    ManaSourceId::object(id),
+                    ManaSource {
+                        owner: object.owner_id,
+                        generation: heart_generation,
+                    },
+                );
+            }
+        }
+
+        // `TrapsController.loadTrap`/`setArmed`: `Mana` есть только у
+        // взведённой ловушки с расходом.
+        for (index, trap) in self.traps.iter().enumerate() {
+            if trap.mana_generation != 0 {
+                sources.insert(
+                    ManaSourceId::trap(index),
+                    ManaSource {
+                        owner: trap.owner_id,
+                        generation: trap.mana_generation,
+                    },
+                );
+            }
+        }
+
+        // `CreatureComponent` + `Mana`: у беса отрицательный источник,
+        // у вселённого/вызванного существа — цена содержания. Загруженный
+        // `DeadBody` несёт `Mana` до распада в `DeathSystem`; убитое
+        // существо теряет компонент сразу (`HealthSystem.processDeath`).
+        let dead_body_decay =
+            f64::from(misc_value(kwd, MiscType::DeadBodyDiesAfterSeconds) as i32);
+        for (id, creature) in self.creatures() {
+            if creature.mana_generation == 0 {
+                continue;
+            }
+            let loaded_corpse = creature
+                .dead_body_since
+                .is_some_and(|since| self.health_time - since < dead_body_decay);
+            if creature.condition != CreatureCondition::Dead || loaded_corpse {
+                sources.insert(
+                    ManaSourceId::creature(id.0),
+                    ManaSource {
+                        owner: creature.owner_id,
+                        generation: creature.mana_generation,
+                    },
+                );
+            }
+        }
+
+        // `CallToArmsSystem`: `Mana(-upkeep)` появляется только после
+        // `upkeepTime` и исчезает при снятии знамени.
+        for (index, banner) in self.banners.iter().enumerate() {
+            let Some(banner) = banner else { continue };
+            if banner.mana_generation != 0 {
+                sources.insert(
+                    ManaSourceId::banner(index),
+                    ManaSource {
+                        owner: banner.owner_id,
+                        generation: banner.mana_generation,
+                    },
+                );
+            }
+        }
+
+        sources
+    }
+
+    /// `ManaCalculatorLogic.processTick` в порядке `GameLoopManager`: после
+    /// `ChickenSpawnSystem`, до `PossessedSystem`/`CreatureAiSystem`.
+    /// `PlayerManaControl.addMana`: списание/начисление по правилам
+    /// хранителя. Без контроллера (синтетический KWD) остаётся прямое
+    /// изменение, чтобы не терять ману при отсутствии переменных уровня.
+    pub(super) fn add_keeper_mana(&mut self, player_id: u8, value: i32) {
+        let World { mana, research, .. } = self;
+        if let Some(control) = mana.controls.get(&player_id) {
+            if let Some(keeper) = research.keeper_mut(player_id) {
+                control.add_mana(keeper, value);
+                return;
+            }
+        }
+        if let Some(keeper) = research.keeper_mut(player_id) {
+            keeper.set_mana(keeper.mana().wrapping_add(value).max(0));
+        }
+    }
+
+    pub(super) fn tick_mana(&mut self, kwd: &KwdFile, tpf: f32) {
+        if self.mana.controls.is_empty() {
+            return;
+        }
+        let current = self.mana_sources(kwd);
+        let World { mana, research, .. } = self;
+        let Some(updates) = mana.process_tick(tpf, current) else {
+            return;
+        };
+        for (player, gain, loose) in updates {
+            let Some(control) = mana.controls.get_mut(&player) else {
+                continue;
+            };
+            let Some(keeper) = research.keeper_mut(player) else {
+                continue;
+            };
+            control.update_mana(keeper, gain, loose);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keeper::Keeper;
+    use ok_assets::kwd::catalog2::Trap;
+    use ok_assets::kwd::things::{DeadBody, Thing, TrapThing};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, LevelInfo, Tile};
+
+    /// Разбор `id:owner:generation,...`; `-` — пустой набор.
+    fn parse_sources(spec: &str) -> BTreeMap<ManaSourceId, ManaSource> {
+        let mut sources = BTreeMap::new();
+        if spec == "-" {
+            return sources;
+        }
+        for item in spec.split(',') {
+            let mut parts = item.split(':');
+            let id = parts.next().unwrap().parse::<u32>().unwrap();
+            let owner = parts.next().unwrap().parse::<u8>().unwrap();
+            let generation = parts.next().unwrap().parse::<i32>().unwrap();
+            sources.insert(
+                ManaSourceId::synthetic(id),
+                ManaSource { owner, generation },
+            );
+        }
+        sources
+    }
+
+    /// `id,maxMana:initialMana;...`; `-` — без хранителей.
+    fn parse_players(spec: &str) -> (BTreeMap<u8, Keeper>, BTreeMap<u8, PlayerManaControl>) {
+        let mut keepers = BTreeMap::new();
+        let mut controls = BTreeMap::new();
+        if spec == "-" {
+            return (keepers, controls);
+        }
+        for item in spec.split(';') {
+            let mut parts = item.split(',');
+            let id = parts.next().unwrap().parse::<u8>().unwrap();
+            let mut values = parts.next().unwrap().split(':');
+            let max_mana = values.next().unwrap().parse::<i32>().unwrap();
+            let initial_mana = values.next().unwrap().parse::<i32>().unwrap();
+            let mut keeper = Keeper::with_ai(false, i16::from(id));
+            keeper.set_max_mana(max_mana);
+            keeper.set_mana(initial_mana);
+            keepers.insert(id, keeper);
+            controls.insert(
+                id,
+                PlayerManaControl::new(
+                    keeper_mut(&mut keepers, id),
+                    &BTreeMap::from([(
+                        MiscType::MaximumManaThreshold.value(),
+                        ok_assets::kwd::variables::MiscVariable::with_raw(
+                            MiscType::MaximumManaThreshold.value(),
+                            max_mana,
+                            0,
+                            0,
+                        ),
+                    )]),
+                ),
+            );
+        }
+        (keepers, controls)
+    }
+
+    fn keeper_mut(keepers: &mut BTreeMap<u8, Keeper>, id: u8) -> &mut Keeper {
+        keepers.get_mut(&id).unwrap()
+    }
+
+    fn replay(fields: &[&str]) -> String {
+        let (mut keepers, mut controls) = parse_players(fields[1]);
+        let steps: Vec<(&str, &str)> = fields[2]
+            .split(';')
+            .map(|step| step.split_once('/').unwrap())
+            .collect();
+        let initial = parse_sources(steps[0].1);
+        let players = controls.keys().copied().collect();
+        let mut calculator = ManaCalculator::new(players, initial);
+
+        let mut trace = Vec::new();
+        for (tpf, sources) in steps {
+            let tpf = tpf.parse::<f32>().unwrap();
+            if calculator.process_tick(tpf, parse_sources(sources)) {
+                for (&player, control) in controls.iter_mut() {
+                    let gain = calculator.gain(player);
+                    let loose = calculator.loose(player);
+                    control.update_mana(keeper_mut(&mut keepers, player), gain, loose);
+                }
+            }
+            let state: Vec<String> = keepers
+                .values()
+                .map(|keeper| {
+                    format!(
+                        "{},{},{}",
+                        keeper.mana(),
+                        keeper.mana_gain(),
+                        keeper.mana_loose()
+                    )
+                })
+                .collect();
+            trace.push(if state.is_empty() {
+                "-".to_owned()
+            } else {
+                state.join(";")
+            });
+        }
+        // Java-тест вызывает calculate/update до обновления контроллеров, что
+        // уже учтено: `ManaCalculator` хранит приход/расход, а `update_mana`
+        // применяет их к `Keeper` только на границе секунды.
+        trace.join("/")
+    }
+
+    #[test]
+    fn mana_matches_java() {
+        let mut differences = Vec::new();
+        let mut checked = 0;
+        for line in include_str!("../../tests/fixtures/mana.trace")
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        {
+            let fields: Vec<&str> = line.split('|').collect();
+            let actual = replay(&fields);
+            checked += 1;
+            if actual != fields[3] {
+                differences.push(format!("{} | {actual}", fields[0]));
+            }
+        }
+        assert!(checked > 0, "нет сценариев маны");
+        assert!(
+            differences.is_empty(),
+            "Mana trace mismatches (Rust)\n{}",
+            differences.join("\n")
+        );
+    }
+
+    #[test]
+    fn bridge_tiles_use_bridge_mana_gain() {
+        let mut kwd = KwdFile::default();
+        let mut rooms = BTreeMap::new();
+        rooms.insert(
+            17,
+            ok_assets::kwd::catalog::Room {
+                room_id: 17,
+                ..Default::default()
+            },
+        );
+        rooms.insert(
+            10,
+            ok_assets::kwd::catalog::Room {
+                room_id: 10,
+                flags: room_flag::PLACEABLE_ON_LAND,
+                ..Default::default()
+            },
+        );
+        kwd.rooms_by_terrain_id = Some(rooms);
+
+        let bridge = Terrain {
+            terrain_id: 17,
+            flags: terrain_flag::ROOM,
+            mana_gain: 0,
+            ..Default::default()
+        };
+        assert_eq!(tile_mana_gain(&kwd, &bridge), BRIDGE_MANA_GAIN);
+
+        let room = Terrain {
+            terrain_id: 10,
+            flags: terrain_flag::ROOM,
+            mana_gain: 6,
+            ..Default::default()
+        };
+        assert_eq!(tile_mana_gain(&kwd, &room), 6);
+
+        let ground = Terrain {
+            mana_gain: 4,
+            ..Default::default()
+        };
+        assert_eq!(tile_mana_gain(&kwd, &ground), 4);
+    }
+
+    fn world_fixture() -> KwdFile {
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: 30,
+                ..Default::default()
+            }),
+            map: Some(GameMap {
+                width: 1,
+                height: 1,
+                tiles: vec![Tile {
+                    terrain_id: 1,
+                    player_id: 3,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                }],
+            }),
+            terrain_tiles: Some(BTreeMap::from([(
+                1,
+                Terrain {
+                    terrain_id: 1,
+                    flags: terrain_flag::OWNABLE,
+                    ..Default::default()
+                },
+            )])),
+            creatures: Some(BTreeMap::from([(
+                1,
+                ok_assets::kwd::creatures::Creature {
+                    creature_id: 1,
+                    ..Default::default()
+                },
+            )])),
+            imp_id: Some(1),
+            things: Some(vec![
+                Thing::Trap(TrapThing {
+                    trap_id: 1,
+                    player_id: 3,
+                    number_of_shots: 1,
+                    ..Default::default()
+                }),
+                // Blueprint: `setArmed` не вызывается, `Mana` нет.
+                Thing::Trap(TrapThing {
+                    trap_id: 1,
+                    player_id: 3,
+                    number_of_shots: 0,
+                    ..Default::default()
+                }),
+                Thing::DeadBody(DeadBody {
+                    creature_id: 1,
+                    player_id: 3,
+                    ..Default::default()
+                }),
+            ]),
+            traps: Some(BTreeMap::from([(
+                1,
+                Trap {
+                    mana_usage: 5,
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        for (kind, value) in [
+            (MiscType::MaximumManaThreshold, 100.0),
+            (MiscType::DeadBodyDiesAfterSeconds, 60.0),
+        ] {
+            let variable_id = kind.value();
+            kwd.vars.variables.insert(
+                variable_id,
+                ok_assets::kwd::variables::MiscVariable {
+                    variable_id,
+                    value,
+                    ..Default::default()
+                },
+            );
+        }
+        kwd
+    }
+
+    fn heart_fixture() -> KwdFile {
+        let room = ok_assets::kwd::catalog::Room {
+            room_id: 5,
+            terrain_id: 2,
+            flags: room_flag::PLACEABLE_ON_LAND,
+            ..Default::default()
+        };
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: 30,
+                ..Default::default()
+            }),
+            map: Some(GameMap {
+                width: 3,
+                height: 3,
+                tiles: (0..9)
+                    .map(|_| Tile {
+                        terrain_id: 2,
+                        player_id: 3,
+                        bridge: BridgeTerrainType::None,
+                        unknown: 0,
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(BTreeMap::from([(
+                2,
+                Terrain {
+                    terrain_id: 2,
+                    flags: terrain_flag::ROOM | terrain_flag::OWNABLE,
+                    ..Default::default()
+                },
+            )])),
+            rooms_by_terrain_id: Some(BTreeMap::from([(2, room)])),
+            ..Default::default()
+        };
+        for (kind, value) in [
+            (MiscType::MaximumManaThreshold, 100.0),
+            (MiscType::DungeonHeartManaGenerationIncreasePerSecond, 10.0),
+        ] {
+            let variable_id = kind.value();
+            kwd.vars.variables.insert(
+                variable_id,
+                ok_assets::kwd::variables::MiscVariable {
+                    variable_id,
+                    value,
+                    ..Default::default()
+                },
+            );
+        }
+        kwd
+    }
+
+    #[test]
+    fn captured_dungeon_heart_moves_mana_to_new_owner() {
+        let kwd = heart_fixture();
+        let mut world = World::new(&kwd, &[3, 4]).unwrap();
+        let heart = world
+            .objects()
+            .find(|(_, object)| object.object_id == crate::world::OBJECT_HEART_ID)
+            .unwrap()
+            .0;
+        assert_eq!(world.object(heart).unwrap().owner_id, 3);
+
+        world.change_room_owner(&kwd, 1, 1, 4);
+        assert_eq!(world.object(heart).unwrap().owner_id, 4);
+
+        world.tick_mana(&kwd, 1.0);
+        assert_eq!(world.keeper(4).unwrap().mana_gain(), 10);
+        assert_eq!(world.keeper(3).unwrap().mana_gain(), 0);
+    }
+
+    #[test]
+    fn world_sources_include_traps_and_loaded_dead_bodies() {
+        let kwd = world_fixture();
+        let mut world = World::new(&kwd, &[3]).unwrap();
+
+        assert_eq!(world.traps().len(), 2);
+        assert_eq!(world.traps()[0].mana_generation, -5);
+        assert_eq!(world.traps()[1].mana_generation, 0);
+        let corpse = world.creatures().next().unwrap().1;
+        assert_eq!(corpse.condition, CreatureCondition::Dead);
+        assert_eq!(corpse.dead_body_since, Some(0.0));
+
+        world.tick_mana(&kwd, 1.0);
+        let keeper = world.keeper(3).unwrap();
+        assert_eq!((keeper.mana(), keeper.mana_gain(), keeper.mana_loose()), (0, 0, 12));
+
+        // `DeathSystem` убирает `Mana` загруженного трупа через 60 с.
+        world.health_time = 60.0;
+        world.tick_mana(&kwd, 1.0);
+        let keeper = world.keeper(3).unwrap();
+        assert_eq!((keeper.mana(), keeper.mana_gain(), keeper.mana_loose()), (0, 0, 5));
+    }
+}

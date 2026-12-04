@@ -30,11 +30,16 @@ mod hatchery;
 mod health;
 pub use health::CreatureRecuperating;
 pub use hatchery::{Chicken, ChickenState, Hatchery};
+mod call_to_arms;
+pub use call_to_arms::{WorldBanner, WorldBannerId, OBJECT_CALL_TO_ARMS_ID};
 mod hunger;
 pub use hunger::{CreatureHunger, EatWork};
 mod lair;
 pub use lair::{CreatureSleep, Lair, LairWork, LAIR_ROOM_ID};
 mod loose_gold;
+mod mana;
+mod traps;
+pub use traps::WorldTrap;
 mod mood;
 pub use mood::{
     CreatureMood, REASON_GENERAL, REASON_NO_FOOD, REASON_NO_LAIR, REASON_NO_PAY, REASON_NO_WORK, REASON_OTHER,
@@ -534,6 +539,12 @@ pub struct World {
     pay_days: pay::PayDays,
     /// Сокровищницы и золото игроков.
     treasuries: treasury::Treasuries,
+    /// Загруженные ловушки (`TrapsController`) в порядке `Thing.Trap`.
+    traps: Vec<traps::WorldTrap>,
+    /// Знамена Призыва к оружию (`CallToArmsSystem`).
+    banners: Vec<Option<call_to_arms::WorldBanner>>,
+    /// `ManaCalculatorLogic` и контроллеры маны хранителей.
+    mana: mana::WorldMana,
     /// Такт только исследователей (`tick_research_logic`): как у
     /// InstalledResearchProbe, задач логова и сна нет.
     research_only: bool,
@@ -621,7 +632,7 @@ impl World {
                 health: t_final.starting_health as i32,
                 max_health: t_final.max_health as i32,
                 gold: t_final.gold_value as i32,
-                mana_gain: t_final.mana_gain as i16,
+                mana_gain: mana::tile_mana_gain(kwd, t_final) as i16,
                 room_id: None,
                 selected_by: 0,
             });
@@ -647,6 +658,9 @@ impl World {
             lairs: BTreeMap::new(),
             pay_days: pay::PayDays::default(),
             treasuries: treasury::Treasuries::default(),
+            traps: Vec::new(),
+            banners: Vec::new(),
+            mana: mana::WorldMana::default(),
             research_only: false,
             fast_math: crate::navigation::JavaRandom::new(0),
             flee_random: crate::navigation::JavaRandom::new(0),
@@ -695,7 +709,11 @@ impl World {
         world.load_things_objects(kwd);
         world.construct_room_objects(kwd);
         world.load_doors(kwd);
+        world.load_traps(kwd);
         world.load_creatures(kwd);
+        // GameLoopManager: ManaCalculatorLogic создаётся после загрузки
+        // объектов и существ и сразу видит все источники маны.
+        world.init_mana(kwd);
 
         Some(world)
     }
@@ -709,6 +727,11 @@ impl World {
 
     pub fn object(&self, id: WorldObjectId) -> Option<&WorldObject> {
         self.objects.get(id.0)?.as_ref()
+    }
+
+    /// Загруженные ловушки в порядке `Thing.Trap` (`TrapsController`).
+    pub fn traps(&self) -> &[WorldTrap] {
+        &self.traps
     }
 
     fn push_object(&mut self, object: WorldObject) -> WorldObjectId {
@@ -1609,6 +1632,18 @@ impl World {
         if let Some(room) = self.rooms.get_mut(room_index as usize) {
             room.owner_id = player_id;
             room.health = room.max_health;
+        }
+        // `AbstractRoomController.captured` -> `objectControls.captured`:
+        // сердце в захваченной комнате меняет владельца вместе с комнатой,
+        // поэтому его `Mana` переходит новому хранителю.
+        for object in self.objects.iter_mut().flatten() {
+            if object.object_id != OBJECT_HEART_ID {
+                continue;
+            }
+            let tile = crate::movement::position_tile([object.position[0], object.position[2]]);
+            if tile.is_some_and(|tile| room.coordinates.contains(&tile)) {
+                object.owner_id = player_id;
+            }
         }
         self.capture_library_items(room_index, player_id);
         let old_owner_has_room = self
