@@ -1096,13 +1096,15 @@ fn cmd_textures(
             Ok(tex) => {
                 ok_count += 1;
                 if hash_only {
-                    // Хеш как в Java: байты пикселя [R, B, G, A], h = h*31 + b.
+                    // Хеш как в Java: байты пикселя в порядке массива Java
+                    // [R, G, B, A] (Java пишет little-endian значение
+                    // R | G<<16 | B<<8 | A<<24), h = h*31 + b.
                     let mut hash = 0i64;
                     for pixel in &tex.pixels {
                         let bytes = [
                             (pixel >> 16) & 0xff,
-                            *pixel & 0xff,
                             (pixel >> 8) & 0xff,
+                            *pixel & 0xff,
                             (pixel >> 24) & 0xff,
                         ];
                         for b in bytes {
