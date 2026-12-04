@@ -420,10 +420,15 @@ pub fn read_things(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Thing>,
                 Thing::Camera(t)
             }
             tag => {
-                // Просто пропустить байты (оригинал предупреждает)
+                // Java: неизвестный тип пропускается и НЕ попадает в список
+                // вещей (`thing` остаётся null).
                 log::warn!("Unsupported thing type {tag}!");
                 reader.skip(thing_tag[1] as usize)?;
-                Thing::Unsupported { tag }
+                let expected = offset + thing_tag[1] as usize;
+                if reader.position() != expected {
+                    reader.set_position(expected)?;
+                }
+                continue;
             }
         };
 

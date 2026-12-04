@@ -643,3 +643,106 @@ pub fn read_keeper_spells(
     }
     Ok(result)
 }
+
+/// Java `Door.DoorFlag`.
+pub mod door_flag {
+    pub const IS_SECRET: u32 = 0x0020;
+    pub const IS_BARRICADE: u32 = 0x0040;
+    pub const IS_GOOD: u32 = 0x0080;
+}
+
+/// Java `Trap.TrapFlag`.
+pub mod trap_flag {
+    pub const DIE_WHEN_TRIGGERED: u32 = 0x00001;
+    pub const REVEAL_WHEN_FIRED: u32 = 0x00002;
+    pub const UNKNOWN1: u32 = 0x00008;
+    pub const DISARMABLE: u32 = 0x00010;
+    pub const INVISIBLE: u32 = 0x00020;
+    pub const TRACK_NEAREST_TARGET: u32 = 0x00080;
+    pub const REQUIRE_MANA: u32 = 0x00100;
+    pub const LOOP_FIRE_ANIMATION: u32 = 0x00200;
+    pub const UNKNOWN2: u32 = 0x00400;
+    pub const GUARD_POST: u32 = 0x00800;
+    pub const OBSTACLE: u32 = 0x01000;
+    pub const DOOR_TRAP: u32 = 0x02000;
+    pub const IS_GOOD: u32 = 0x08000;
+    pub const FIRST_PERSON_OBSTACLE: u32 = 0x10000;
+    pub const SOLID_OBSTACLE: u32 = 0x20000;
+}
+
+/// Java `Shot.ShotFlag`.
+pub mod shot_flag {
+    pub const DIE_WHEN_HIT_SOLID: u32 = 0x0001;
+    pub const DIE_WHEN_HIT_THING: u32 = 0x0002;
+    pub const DIE_OVER_TIME: u32 = 0x0004;
+    pub const BOUNCE: u32 = 0x0008;
+    pub const THROWN_PROJECTILE: u32 = 0x0010;
+    pub const MOVE_TOWARDS_TARGET: u32 = 0x0020;
+    pub const KILL_EFFECTS_WHEN_DEAD: u32 = 0x0040;
+    pub const PASS_ON_SHOT_VELOCITY_TO_CREATION_EFFECT: u32 = 0x0080;
+    pub const RECOIL: u32 = 0x0100;
+}
+
+/// Java `Shot.ShotProcessFlag`.
+pub mod shot_process_flag {
+    pub const NO_PROCESSING: u32 = 0x0001;
+    pub const CONSTANT: u32 = 0x0002;
+    pub const HIT_COLLIDE_THING: u32 = 0x0004;
+    pub const HIT_SOLID: u32 = 0x0008;
+    pub const HIT_WATER: u32 = 0x0010;
+    pub const HIT_LAVA: u32 = 0x0020;
+    pub const AT_START: u32 = 0x0040;
+    pub const AT_END: u32 = 0x0080;
+    pub const HIT_THING: u32 = 0x0100;
+}
+
+/// Java `CreatureSpell.CreatureSpellFlag`.
+pub mod creature_spell_flag {
+    pub const IS_ATTACKING: u32 = 0x0001;
+    pub const IS_DEFENSIVE: u32 = 0x0002;
+    pub const CREATURE: u32 = 0x0004;
+    pub const CAST_ONLY_ON_CREATURES: u32 = 0x0008;
+    pub const IMP_TELEPORT: u32 = 0x0020;
+    pub const IMP_HASTE: u32 = 0x0040;
+    pub const CAST_ON_SELF: u32 = 0x0080;
+    pub const CAST_ON_OTHERS: u32 = 0x0100;
+}
+
+/// Java `KeeperSpell.KeeperSpellFlag`.
+pub mod keeper_spell_flag {
+    pub const CREATE_WORKER: u32 = 0x0002;
+    pub const ATTACKING: u32 = 0x0004;
+    pub const DEFENSIVE: u32 = 0x0008;
+    pub const DONT_CAST_ON_CREATURES: u32 = 0x0010;
+}
+
+/// Java `Effect.EffectFlag`.
+pub mod effect_flag {
+    pub const DIE_WHEN_HIT_SOLID: u32 = 0x0001;
+    pub const SHRINK: u32 = 0x0002;
+    pub const EXPAND: u32 = 0x0004;
+    pub const DIRECTIONAL_FRICTION: u32 = 0x0010;
+    pub const EXPAND_THEN_SHRINK: u32 = 0x0020;
+    pub const GENERATE_EFFECTS: u32 = 0x0040;
+    pub const GENERATE_EFFECT_ELEMENTS: u32 = 0x0080;
+    pub const PASS_ON_VELOCITY: u32 = 0x0100;
+    pub const UNIFORM_DISTRIBUTION: u32 = 0x0200;
+    pub const RANDOM_DISTRIBUTION: u32 = 0x0400;
+    pub const FADE_IN: u32 = 0x0800;
+    pub const FADE_OUT: u32 = 0x1000;
+    pub const FADE_IN_OUT: u32 = 0x2000;
+    pub const USE_GENERATION_SCALE: u32 = 0x4000;
+    pub const ALWAYS_TRIGGER: u32 = 0x8000;
+}
+
+/// Java `EffectElement.EffectElementFlag`.
+pub mod effect_element_flag {
+    pub const DIE_WHEN_HIT_SOLID: u32 = 0x0001;
+    pub const SHRINK: u32 = 0x0002;
+    pub const EXPAND: u32 = 0x0004;
+    pub const FADE: u32 = 0x0008;
+    pub const DIRECTIONAL_FRICTION: u32 = 0x0010;
+    pub const CAN_BE_DISTURBED: u32 = 0x0020;
+    pub const ROTATE_TO_MOVEMENT_DIRECTION: u32 = 0x0040;
+    pub const ALWAYS_TRIGGER: u32 = 0x0200;
+}

@@ -146,6 +146,20 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("kcs") => match rest.get(1) {
+            Some(f) => cmd_kcs(Path::new(f)),
+            None => {
+                eprintln!("Использование: openkeeper-rs kcs <файл.kcs>");
+                ExitCode::FAILURE
+            }
+        },
+        Some("hiscores") => match rest.get(1) {
+            Some(f) => cmd_hiscores(Path::new(f)),
+            None => {
+                eprintln!("Использование: openkeeper-rs hiscores <HiScores.dat>");
+                ExitCode::FAILURE
+            }
+        },
         Some("str") => match rest.get(1) {
             Some(f) => cmd_str(Path::new(f)),
             None => {
@@ -1144,6 +1158,43 @@ fn cmd_textures(
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// Проверка KCS-пути камеры (Paths.WAD).
+fn cmd_kcs(path: &Path) -> ExitCode {
+    match ok_assets::kcs::KcsFile::open(path) {
+        Ok(kcs) => {
+            println!("{}: {} записей", path.display(), kcs.entries.len());
+            if let Some(first) = kcs.entries.first() {
+                println!(
+                    "  позиция {:?}, направление {:?}, lens {}, near {}",
+                    first.position, first.direction, first.lens, first.near
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Не удалось прочитать {}: {e}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Проверка таблицы рекордов (HiScores.dat).
+fn cmd_hiscores(path: &Path) -> ExitCode {
+    match ok_assets::hiscores::HiScoresFile::open(path) {
+        Ok(file) => {
+            println!("{}: {} записей", path.display(), file.entries.len());
+            for entry in file.entries.iter().take(5) {
+                println!("  {} — {} ({})", entry.score, entry.name, entry.level);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Не удалось прочитать {}: {e}", path.display());
+            ExitCode::FAILURE
+        }
     }
 }
 

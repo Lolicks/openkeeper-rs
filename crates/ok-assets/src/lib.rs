@@ -4,6 +4,8 @@
 
 pub mod bf4;
 pub mod bytes;
+pub mod hiscores;
+pub mod kcs;
 pub mod kmf;
 pub mod kwd;
 pub mod spr;

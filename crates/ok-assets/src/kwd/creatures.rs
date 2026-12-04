@@ -221,7 +221,25 @@ pub mod job_type {
     pub const STEAL_SPELLS: u32 = 14;
     pub const SULK: u32 = 15;
     pub const REBEL: u32 = 16;
+    pub const STEAL_MANUFACTURE_CRATES: u32 = 17;
+    pub const KILL_CREATURES: u32 = 18;
+    pub const KILL_PLAYER: u32 = 19;
+    pub const TUNNELLING: u32 = 20;
+    pub const WAIT: u32 = 22;
+    pub const SEND_TO_ACTION_POINT: u32 = 23;
     pub const EXPLORE: u32 = 24;
+    pub const STEAL_ENEMY_GOLD: u32 = 25;
+    pub const COMBAT_PIT_SPECTATE: u32 = 26;
+    pub const JAIL_BREAK: u32 = 27;
+    pub const TOLLING: u32 = 28;
+}
+
+/// Порт `Creature.CreatureFlag3`.
+pub mod creature_flag3 {
+    pub const IS_IMMUNE_TO_LIGHTNING: u32 = 1;
+    pub const UNK_2: u32 = 2;
+    pub const UNK_4: u32 = 4;
+    pub const UNK_8: u32 = 8;
 }
 
 /// Порт `Creature.JobPreference` (12 байтов).

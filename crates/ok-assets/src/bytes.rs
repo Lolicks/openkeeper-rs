@@ -72,6 +72,11 @@ impl<'a> ByteReader<'a> {
         Ok(self.read_u32()? as i32)
     }
 
+    /// Float (little-endian), как `ByteBuffer.getFloat` в Java.
+    pub fn read_f32(&mut self) -> Result<f32, UnexpectedEof> {
+        Ok(f32::from_bits(self.read_u32()?))
+    }
+
     /// Порт `readIntegerAsFloat()`: signed int / 4096 (fixed point).
     pub fn read_i32_as_float(&mut self) -> Result<f32, UnexpectedEof> {
         Ok(self.read_i32()? as f32 / FLOAT_FIXED)
@@ -155,6 +160,12 @@ pub fn decode_windows_1252(bytes: &[u8]) -> String {
             _ => b as char,
         })
         .collect()
+}
+
+/// UTF-16 (code units) → String с заменой некорректных пар на U+FFFD,
+/// как Java `new String(bytes, UTF_16LE)`.
+pub fn decode_utf16_lossy(units: &[u16]) -> String {
+    String::from_utf16_lossy(units)
 }
 
 /// Трим, эквивалентный `String.trim()` в Java: убирает символы <= U+0020.
