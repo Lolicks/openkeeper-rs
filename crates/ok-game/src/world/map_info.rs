@@ -365,6 +365,18 @@ mod tests {
         ]
         .into_iter()
         .collect::<BTreeMap<_, _>>();
+        let rooms = [
+            (
+                BUILDABLE_ROOM_ID,
+                room(
+                    BUILDABLE_ROOM_ID,
+                    room_flag::PLACEABLE_ON_LAND | room_flag::BUILDABLE,
+                ),
+            ),
+            (HEART_ROOM_ID, room(HEART_ROOM_ID, room_flag::PLACEABLE_ON_LAND)),
+        ]
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
 
         let kwd = KwdFile {
             level: Some(LevelInfo {
@@ -377,6 +389,7 @@ mod tests {
                 tiles,
             }),
             terrain_tiles: Some(terrains),
+            rooms: Some(rooms),
             rooms_by_terrain_id: Some(rooms_by_terrain),
             ..KwdFile::default()
         };
