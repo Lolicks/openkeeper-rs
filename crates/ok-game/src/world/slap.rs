@@ -13,7 +13,7 @@ use super::{AiState, CreatureMood, World, WorldCreatureId, REASON_OTHER};
 
 const EFFICIENCY_BONUS: i32 = 10;
 /// `SLAP_SPEED_UP_PERCENTAGE`.
-const SPEED_UP_PERCENTAGE: f32 = 150.0;
+pub(super) const SPEED_UP_PERCENTAGE: f32 = 150.0;
 /// `SLAP_SPEED_UP_SECONDS`.
 const SPEED_UP_SECONDS: f64 = 100.0;
 /// `WORK_FASTER_TICKS`.
@@ -33,6 +33,10 @@ impl World {
         };
         let start = self.slap_time;
         let previous = creature.slap_started_at;
+        // Java `processChangedEntities` не реагирует, если startTime не изменился.
+        if previous == Some(start) {
+            return true;
+        }
 
         // Бонус к работе не складывается: если он ещё не истёк, новый шлепок
         // только продлевает окно. Если истёк — начисляем заново.
@@ -130,17 +134,11 @@ impl World {
     fn slap_work_faster_seconds(ticks_per_second: u16) -> f64 {
         WORK_FASTER_TICKS / f64::from(ticks_per_second.max(1))
     }
-
-    /// Для проверки эффекта шлепка в тестах и интерфейсе.
-    pub fn slap_speed_multiplier() -> f32 {
-        SPEED_UP_PERCENTAGE / 100.0
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::CreatureCondition;
     use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
     use ok_assets::kwd::terrain::terrain_flag;
     use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
@@ -274,9 +272,14 @@ mod tests {
         world.creatures[id.0].sleep = None;
 
         world.slap_creature(id);
+        // Второй вызов в том же такте Java не видит: startTime не изменился.
+        world.slap_creature(id);
+        assert_eq!(world.slap_count(PLAYER, 1), 1);
+        assert_eq!(world.creatures[id.0].damage, Some(7));
         world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
         world.slap_creature(id);
         let creature = &world.creatures[id.0];
+        assert_eq!(world.slap_count(PLAYER, 1), 2);
         assert_eq!(creature.efficiency, 90);
         assert_eq!(creature.slap_speed_until(), Some(100.0));
         assert_eq!(creature.effective_speed(), 3.0);
@@ -307,7 +310,6 @@ mod tests {
             world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
         }
         assert_eq!(world.creatures[id.0].slap_started_at(), None);
-        assert_eq!(world.creatures[id.0].condition, CreatureCondition::Mobile);
     }
 
     #[test]

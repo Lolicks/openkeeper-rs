@@ -191,7 +191,7 @@ impl WorldCreature {
     /// `Mobile.maxSpeed` во время `SpeedChange`: +50 % к базовой скорости.
     pub fn effective_speed(&self) -> f32 {
         if self.slap_speed_until.is_some() {
-            self.base_speed * 150.0 / 100.0
+            self.base_speed * super::slap::SPEED_UP_PERCENTAGE / 100.0
         } else {
             self.base_speed
         }
