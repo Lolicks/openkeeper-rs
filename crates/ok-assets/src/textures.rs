@@ -367,6 +367,10 @@ impl Dk2TextureDecoder {
 
         loop {
             guard += 1;
+            log::debug!(
+                "DCT iter {} pos {} magic {} control {:#x} index {} done {}",
+                guard, pos, magic_index, control_word, index, are_we_done
+            );
             if guard > 4096 {
                 log::warn!("DCT [{}]: prepare_decompress guard trip — data desync", self.current_name);
                 return pos;
@@ -599,8 +603,9 @@ impl Dk2TextureDecoder {
         if !alpha_flag {
             return;
         }
+        // Java после канала alpha не перезаписывает `bs_index`: позицию для
+        // следующего блока оставляет сам `prepare_decompress`.
         self.decompress_channel(&mut bs_pos, 3, 27);
-        self.bs_index = bs_pos;
     }
 
     /// Порт `EngineTextureDecoder.decompress_block(ByteBuffer, stride, alphaFlag)`.
