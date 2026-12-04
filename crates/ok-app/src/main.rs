@@ -168,9 +168,14 @@ fn main() -> ExitCode {
             }
         },
         Some("textures") => match (rest.get(1), rest.get(2)) {
-            (Some(dat), Some(out_dir)) => cmd_textures(Path::new(dat), Path::new(out_dir), rest.get(3).map(String::as_str)),
+            (Some(dat), Some(out_dir)) => cmd_textures(
+                Path::new(dat),
+                Path::new(out_dir),
+                rest.get(3).map(String::as_str),
+                rest.get(4).is_some_and(|arg| arg == "hash"),
+            ),
             _ => {
-                eprintln!("Использование: openkeeper-rs textures <EngineTextures.dat> <папка-вывода> [фильтр-имени]");
+                eprintln!("Использование: openkeeper-rs textures <EngineTextures.dat> <папка-вывода> [фильтр-имени] [hash]");
                 ExitCode::FAILURE
             }
         },
@@ -1042,7 +1047,15 @@ fn write_png(path: &Path, width: u32, height: u32, pixels: &[u32]) -> Result<(),
 }
 
 /// Валидация DCT-декодера: декодировать текстуры из EngineTextures.
-fn cmd_textures(dat_path: &Path, out_dir: &Path, name_filter: Option<&str>) -> ExitCode {
+///
+/// `hash_only`: печатать `HASH <имя> <хеш>` в формате Java-эталона и не
+/// сохранять PNG (для полной сверки всех текстур).
+fn cmd_textures(
+    dat_path: &Path,
+    out_dir: &Path,
+    name_filter: Option<&str>,
+    hash_only: bool,
+) -> ExitCode {
     let textures = match ok_assets::textures::EngineTexturesFile::open(dat_path) {
         Ok(t) => t,
         Err(e) => {
@@ -1082,7 +1095,23 @@ fn cmd_textures(dat_path: &Path, out_dir: &Path, name_filter: Option<&str>) -> E
         match textures.decode_texture(&dat_data, entry, &mut decoder) {
             Ok(tex) => {
                 ok_count += 1;
-                if saved < 100 && tex.width >= 32 && tex.height >= 32 {
+                if hash_only {
+                    // Хеш как в Java: байты пикселя [R, B, G, A], h = h*31 + b.
+                    let mut hash = 0i64;
+                    for pixel in &tex.pixels {
+                        let bytes = [
+                            (pixel >> 16) & 0xff,
+                            *pixel & 0xff,
+                            (pixel >> 8) & 0xff,
+                            (pixel >> 24) & 0xff,
+                        ];
+                        for b in bytes {
+                            hash = hash.wrapping_mul(31).wrapping_add(i64::from(b));
+                        }
+                    }
+                    println!("HASH {} {}", entry.name, hash);
+                }
+                if !hash_only && saved < 100 && tex.width >= 32 && tex.height >= 32 {
                     let safe_name: String = entry
                         .name
                         .chars()
