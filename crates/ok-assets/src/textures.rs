@@ -207,16 +207,19 @@ impl Dk2TextureDecoder {
         let mut c = get(1).wrapping_sub(get(7));
         let mut i = get(3).wrapping_add(get(5));
         let mut a = get(7).wrapping_add(get(1));
-        let xf = b as f32;
-        let xg = c as f32;
+        // Java: `double xf = b;` — дальнейшие вычисления в double,
+        // float-константы продвигаются без потерь. f32 здесь давал редкие
+        // off-by-one в пикселях.
+        let xf = f64::from(b);
+        let xg = f64::from(c);
         let mut p = i.wrapping_add(a);
         a = a.wrapping_sub(i);
 
         let rxs = xg + xf;
-        let rxf = xf * FLOAT_7AF03C + FLOAT_7AF044 * rxs;
-        let rxg = xg * FLOAT_7AF040 - FLOAT_7AF044 * rxs;
-        let ra = (rxf + if rxf > 0.0 { 0.5f32 } else { -0.5f32 }) as i32;
-        let rb = (rxg + if rxg > 0.0 { 0.5f32 } else { -0.5f32 }) as i32;
+        let rxf = xf * f64::from(FLOAT_7AF03C) + f64::from(FLOAT_7AF044) * rxs;
+        let rxg = xg * f64::from(FLOAT_7AF040) - f64::from(FLOAT_7AF044) * rxs;
+        let ra = (rxf + if rxf > 0.0 { 0.5f64 } else { -0.5f64 }) as i32;
+        let rb = (rxg + if rxg > 0.0 { 0.5f64 } else { -0.5f64 }) as i32;
 
         let sa = a;
         let rx = (sa as i64).wrapping_mul(NORM_7AF038);
@@ -279,16 +282,19 @@ impl Dk2TextureDecoder {
         let mut c = get(1).wrapping_sub(get(7));
         let mut i = get(3).wrapping_add(get(5));
         let mut a = get(7).wrapping_add(get(1));
-        let xf = b as f32;
-        let xg = c as f32;
+        // Java: `double xf = b;` — дальнейшие вычисления в double,
+        // float-константы продвигаются без потерь. f32 здесь давал редкие
+        // off-by-one в пикселях.
+        let xf = f64::from(b);
+        let xg = f64::from(c);
         let mut p = i.wrapping_add(a);
         a = a.wrapping_sub(i);
 
         let rxs = xg + xf;
-        let rxf = xf * FLOAT_7AF03C + FLOAT_7AF044 * rxs;
-        let rxg = xg * FLOAT_7AF040 - FLOAT_7AF044 * rxs;
-        let ra = (rxf + if rxf > 0.0 { 0.5f32 } else { -0.5f32 }) as i32;
-        let rb = (rxg + if rxg > 0.0 { 0.5f32 } else { -0.5f32 }) as i32;
+        let rxf = xf * f64::from(FLOAT_7AF03C) + f64::from(FLOAT_7AF044) * rxs;
+        let rxg = xg * f64::from(FLOAT_7AF040) - f64::from(FLOAT_7AF044) * rxs;
+        let ra = (rxf + if rxf > 0.0 { 0.5f64 } else { -0.5f64 }) as i32;
+        let rb = (rxg + if rxg > 0.0 { 0.5f64 } else { -0.5f64 }) as i32;
 
         let sa = a;
         let rx = (sa as i64).wrapping_mul(NORM_7AF038);
