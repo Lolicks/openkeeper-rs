@@ -733,6 +733,38 @@ impl World {
         self.objects.get(id.0)?.as_ref()
     }
 
+    /// Снять с карты предмет, который может быть поднят рукой хранителя.
+    /// Пока это золото и исследовательские/специальные предметы — мебель и
+    /// декорации комнаты намеренно не считаются переносимыми.
+    pub fn take_hand_object_at(&mut self, tile: (u16, u16)) -> Option<WorldObject> {
+        let id = self.objects().find_map(|(id, object)| {
+            let point = crate::movement::position_tile([object.position[0], object.position[2]])?;
+            (point == tile && (object.loose_gold.is_some() || object.library_item.is_some()))
+                .then_some(id)
+        })?;
+        let object = self.objects.get_mut(id.0)?.take()?;
+        if object.loose_gold.is_some() {
+            if let Some(piles) = self.loose_gold.get_mut(&tile) {
+                piles.retain(|candidate| *candidate != id);
+                if piles.is_empty() {
+                    self.loose_gold.remove(&tile);
+                }
+            }
+        }
+        Some(object)
+    }
+
+    /// Положить предмет из руки на валидный тайл. Возвращает false, если
+    /// координата за пределами карты; в этом случае предмет остаётся у игрока.
+    pub fn drop_hand_object_at(&mut self, mut object: WorldObject, tile: (u16, u16)) -> bool {
+        if tile.0 >= self.width || tile.1 >= self.height {
+            return false;
+        }
+        object.position = [f32::from(tile.0), object.position[1], f32::from(tile.1)];
+        self.push_object(object);
+        true
+    }
+
     /// Загруженные ловушки в порядке `Thing.Trap` (`TrapsController`).
     pub fn traps(&self) -> &[WorldTrap] {
         &self.traps

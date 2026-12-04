@@ -36,7 +36,10 @@ use ok_game::dungeon_heart::DungeonHeartConstruction;
 use ok_game::keeper::KEEPER1_ID;
 use ok_game::level_simulation::LevelSimulation;
 use ok_game::tile_selection::{TileIndex, TileRect};
-use ok_game::world::{has_room_walls, WallDirection, OBJECT_PRISON_DOORBAR_ID, OBJECT_PRISON_DOOR_ID};
+use ok_game::world::{
+    has_room_walls, WallDirection, WorldCreatureId, WorldObject, OBJECT_PRISON_DOORBAR_ID,
+    OBJECT_PRISON_DOOR_ID,
+};
 
 /// Скорости из `PlayerCameraState`.
 const ZOOM_SPEED: f32 = 20.0;
@@ -65,6 +68,9 @@ struct App {
     pressed: HashSet<PhysicalKey>,
     cursor: Option<PhysicalPosition<f64>>,
     tag_drag: TagDrag,
+    /// Предмет, удерживаемый рукой хранителя до сброса ПКМ.
+    hand_object: Option<WorldObject>,
+    hand_creature: Option<WorldCreatureId>,
     start: Instant,
     shot: Option<(String, f32)>,
     shot_taken: bool,
@@ -836,6 +842,8 @@ fn build_scene(
         if let Some(meshes) = meshes.as_deref_mut() {
             for (id, creature) in world.creatures() {
                 has_animations = true;
+                // Существо в руке тоже рисуется: его позицию каждый кадр
+                // переставляет cursor, поэтому перенос виден в мире.
                 if let Some(mesh) = creature_views.mesh(id, creature, kwd, meshes) {
                     append_mesh(
                         &mut groups,
@@ -1176,14 +1184,18 @@ impl ApplicationHandler for App {
                 self.pressed.clear();
             }
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
-                self.tag_mouse_button(state);
+                self.hand_mouse_button(state);
             }
             WindowEvent::MouseInput {
                 button: MouseButton::Right,
                 state: ElementState::Released,
                 ..
             } => {
-                if let Some(point) = self.pointed_tile() {
+                if self.hand_creature.is_some() {
+                    self.drop_hand_creature();
+                } else if self.hand_object.is_some() {
+                    self.drop_hand_object();
+                } else if let Some(point) = self.pointed_tile() {
                     if self.world.as_ref().is_some_and(|world| map_point(world, point).is_some()) {
                         self.tag_drag.cancel();
                     }
@@ -1226,6 +1238,66 @@ impl App {
                 .is_none_or(|terrain| terrain.has_flag(terrain_flag::SOLID))
         })?;
         Some(hit.tile)
+    }
+
+    fn hand_mouse_button(&mut self, state: ElementState) {
+        if state == ElementState::Pressed {
+            if let Some(id) = self.hand_creature {
+                // Повторный клик по существу в руке — slap, как в KeeperHandState.
+                if let Some(world) = &mut self.world {
+                    world.slap_creature(id);
+                }
+                return;
+            }
+            if self.hand_object.is_none() {
+                if let Some(point) = self.pointed_tile().and_then(|p| self.world.as_ref().and_then(|w| map_point(w, p))) {
+                    if let Some(world) = &mut self.world {
+                        self.hand_creature = world.take_hand_creature_at(point, LOCAL_PLAYER);
+                        if self.hand_creature.is_some() {
+                            self.static_scene = None;
+                            self.scene = None;
+                            return;
+                        }
+                        self.hand_object = world.take_hand_object_at(point);
+                        if self.hand_object.is_some() {
+                            self.static_scene = None;
+                            self.scene = None;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if self.hand_object.is_none() && self.hand_creature.is_none() {
+            self.tag_mouse_button(state);
+        }
+    }
+
+    fn drop_hand_creature(&mut self) {
+        let Some(point) = self.pointed_tile().and_then(|p| self.world.as_ref().and_then(|w| map_point(w, p))) else {
+            return;
+        };
+        let Some(id) = self.hand_creature else { return };
+        if let Some(world) = &mut self.world {
+            if world.drop_hand_creature_at(id, point) {
+                self.hand_creature = None;
+                self.static_scene = None;
+                self.scene = None;
+            }
+        }
+    }
+
+    fn drop_hand_object(&mut self) {
+        let Some(point) = self.pointed_tile().and_then(|p| self.world.as_ref().and_then(|w| map_point(w, p))) else {
+            return;
+        };
+        let Some(object) = self.hand_object.take() else { return };
+        if let Some(world) = &mut self.world {
+            // `point` уже прошёл проверку границ в `map_point`.
+            let _ = world.drop_hand_object_at(object, point);
+            self.static_scene = None;
+            self.scene = None;
+        }
     }
 
     fn tag_mouse_button(&mut self, state: ElementState) {
@@ -1370,6 +1442,8 @@ impl App {
         let phase_changed =
             self.static_phase != self.heart_construction.visibility_phase();
         if phase_changed || logic_advanced || tiles_changed
+            // Позицию существа в руке двигает курсор, а не логика.
+            || self.hand_creature.is_some()
             || self
                 .scene
                 .as_ref()
@@ -1377,6 +1451,22 @@ impl App {
                 .unwrap_or(false)
         {
             self.rebuild_scene();
+        }
+
+        // Существо в руке следует за курсором до сброса.
+        if let Some(id) = self.hand_creature {
+            let still_carried = self
+                .world
+                .as_ref()
+                .is_some_and(|world| world.creature_is_hand_carried(id));
+            if !still_carried {
+                // Существо убито или снято из руки другим кодом.
+                self.hand_creature = None;
+            } else if let Some(point) = self.pointed_tile() {
+                if let Some(world) = &mut self.world {
+                    world.carry_hand_creature_to(id, [point.0 as f32, point.1 as f32]);
+                }
+            }
         }
 
         let outline = self.tag_outline();
@@ -1389,6 +1479,7 @@ impl App {
             }
             if let Err(e) = r.render_frame(
                 &self.camera, scene, self.textures.as_ref(), [0.05, 0.15, 0.05, 1.0], outline,
+                    self.cursor.map(|p| [p.x, p.y]),
             ) {
                 log::error!("render_frame: {e}");
             }
@@ -1463,6 +1554,8 @@ pub fn run(
         pressed: HashSet::new(),
         cursor: None,
         tag_drag: TagDrag::default(),
+        hand_object: None,
+        hand_creature: None,
         start: Instant::now(),
         shot_taken: false,
         last_frame: Instant::now(),

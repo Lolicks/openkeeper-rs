@@ -36,6 +36,18 @@ struct OutlineVertex {
     color: u32,
 }
 
+/// Экранная вершина HUD/курсора. Аналог GUI-слоя Nifty, но без зависимости
+/// от конкретного UI-фреймворка: HUD должен работать поверх D3D9-сцены.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UiVertex {
+    x: f32,
+    y: f32,
+    z: f32,
+    rhw: f32,
+    color: u32,
+}
+
 /// `SelectionHandler.createOutline`: 12 рёбер, 6 пикселей поперёк каждого.
 /// D3D9 не поддерживает широкие линии, поэтому разворачиваем их в треугольники
 /// в экранных координатах, сохраняя глубину относительно карты.
@@ -101,6 +113,38 @@ fn outline_vertices(
             line(corner(i, y), corner((i + 1) % 4, y));
         }
         line(corner(i, FLOOR_HEIGHT), corner(i, TOP_HEIGHT));
+    }
+    vertices
+}
+
+fn ui_rect(vertices: &mut Vec<UiVertex>, x: f32, y: f32, w: f32, h: f32, color: u32) {
+    let (x0, y0, x1, y1) = (x, y, x + w, y + h);
+    let v = |x: f32, y: f32| UiVertex { x, y, z: 0.0, rhw: 1.0, color };
+    vertices.extend([v(x0, y0), v(x1, y0), v(x0, y1), v(x0, y1), v(x1, y0), v(x1, y1)]);
+}
+
+/// Минимальный рабочий HUD: верхняя панель ресурсов, нижняя панель команд
+/// и рука-курсор. Это геометрический слой, поэтому он не зависит от наличия
+/// GUI-текстур и уже виден на старых D3D9-устройствах.
+fn hud_vertices(width: u32, height: u32, cursor: Option<[f64; 2]>) -> Vec<UiVertex> {
+    let w = width as f32;
+    let h = height as f32;
+    let mut vertices = Vec::new();
+    ui_rect(&mut vertices, 0.0, 0.0, w, 68.0, argb(18, 25, 20, 235));
+    ui_rect(&mut vertices, 12.0, 10.0, 210.0, 48.0, argb(25, 65, 45, 245));
+    ui_rect(&mut vertices, 232.0, 10.0, 210.0, 48.0, argb(80, 62, 20, 245));
+    ui_rect(&mut vertices, 0.0, h - 178.0, w, 178.0, argb(12, 17, 14, 238));
+    ui_rect(&mut vertices, 12.0, h - 166.0, 190.0, 154.0, argb(25, 35, 28, 245));
+    ui_rect(&mut vertices, 220.0, h - 166.0, (w - 232.0).max(160.0), 154.0, argb(35, 40, 32, 245));
+
+    if let Some([cx, cy]) = cursor {
+        let (cx, cy) = (cx as f32, cy as f32);
+        // Белая ладонь/указатель с тёмной окантовкой: кликабельный курсор
+        // остаётся виден и на светлых, и на тёмных тайлах.
+        ui_rect(&mut vertices, cx + 2.0, cy + 2.0, 5.0, 27.0, argb(0, 0, 0, 220));
+        ui_rect(&mut vertices, cx + 7.0, cy + 18.0, 13.0, 6.0, argb(0, 0, 0, 220));
+        ui_rect(&mut vertices, cx, cy, 5.0, 27.0, argb(235, 235, 220, 255));
+        ui_rect(&mut vertices, cx + 5.0, cy + 16.0, 13.0, 6.0, argb(235, 235, 220, 255));
     }
     vertices
 }
@@ -354,6 +398,7 @@ impl Renderer {
         textures: Option<&crate::tex_cache::TextureCache>,
         clear: [f32; 4],
         outline: Option<TileRect>,
+        cursor: Option<[f64; 2]>,
     ) -> Result<(), String> {
         let device = self.device.as_ref().ok_or("no device")?;
         unsafe {
@@ -563,6 +608,32 @@ impl Renderer {
                         vertices.as_ptr().cast(), std::mem::size_of::<OutlineVertex>() as u32)
                         .map_err(|e| format!("DrawPrimitiveUP outline: {e}"))?;
                 }
+            }
+
+            // HUD/рука рисуются в экранных координатах поверх мира.
+            let hud = hud_vertices(self.width, self.height, cursor);
+            if !hud.is_empty() {
+                device.SetTexture(0, None).ok();
+                device.SetRenderState(D3DRS_ZENABLE, FALSE.0 as u32).ok();
+                device.SetRenderState(D3DRS_ZWRITEENABLE, FALSE.0 as u32).ok();
+                device.SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE.0 as u32).ok();
+                device.SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA.0 as u32).ok();
+                device.SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA.0 as u32).ok();
+                device.SetRenderState(D3DRS_ALPHATESTENABLE, FALSE.0 as u32).ok();
+                device.SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1.0 as u32).ok();
+                device.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE as u32).ok();
+                device.SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32).ok();
+                device.SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE as u32).ok();
+                device.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE)
+                    .map_err(|e| format!("SetFVF HUD: {e}"))?;
+                device.DrawPrimitiveUP(
+                    D3DPT_TRIANGLELIST,
+                    (hud.len() / 3) as u32,
+                    hud.as_ptr().cast(),
+                    std::mem::size_of::<UiVertex>() as u32,
+                ).map_err(|e| format!("DrawPrimitiveUP HUD: {e}"))?;
+                device.SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE.0 as u32).ok();
+                device.SetRenderState(D3DRS_ZWRITEENABLE, TRUE.0 as u32).ok();
             }
             device.EndScene().map_err(|e| format!("EndScene: {e}"))?;
             device

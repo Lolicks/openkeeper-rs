@@ -58,6 +58,8 @@ pub struct WorldCreature {
     pub gold: i32,
     pub max_gold: i32,
     pub efficiency: i32,
+    /// Существо удерживается рукой хранителя и временно не отображается в мире.
+    pub(super) hand_carried: bool,
     /// `Slapped.startTime`; таймер шлепка и бонуса к работе.
     pub(super) slap_started_at: Option<f64>,
     /// Бонус +10 к эффективности уже начислен.
@@ -178,6 +180,10 @@ impl WorldCreature {
     /// `Slapped.startTime` и скорость с учётом `SpeedChange` от шлепка.
     pub fn slap_started_at(&self) -> Option<f64> {
         self.slap_started_at
+    }
+
+    pub fn hand_carried(&self) -> bool {
+        self.hand_carried
     }
 
     pub fn slap_work_bonus(&self) -> bool {
@@ -418,6 +424,7 @@ impl World {
                 gold: (f64::from(base.gold_held) * 0.01 * f64::from(attrs.max_gold)) as i32,
                 max_gold: attrs.max_gold,
                 efficiency: 80, // CreaturesController устанавливает CreatureEfficiency при создании.
+                hand_carried: false,
                 slap_started_at: None,
                 slap_work_bonus: false,
                 slap_speed_until: None,
@@ -511,6 +518,56 @@ impl World {
                 back_off: None,
             });
         }
+    }
+
+    /// Поднять принадлежащее игроку живое существо рукой.
+    pub fn take_hand_creature_at(&mut self, tile: (u16, u16), player_id: u8) -> Option<WorldCreatureId> {
+        let id = self.creatures.iter().enumerate().find_map(|(index, creature)| {
+            let point = position_tile(creature.pose.position)?;
+            (point == tile
+                && creature.owner_id == player_id
+                && creature.condition == CreatureCondition::Mobile
+                && !creature.hand_carried)
+                .then_some(WorldCreatureId(index))
+        })?;
+        let creature_id = self.creatures[id.0].creature_id;
+        // Порт `CreatureController.pickUpCreature`: статистика поднятий.
+        self.player_stats_mut(player_id).creature_picked_up_id(creature_id);
+        let creature = &mut self.creatures[id.0];
+        creature.hand_carried = true;
+        creature.navigation = None;
+        Some(id)
+    }
+
+    /// Сбросить существо из руки на тайл карты.
+    pub fn drop_hand_creature_at(&mut self, id: WorldCreatureId, tile: (u16, u16)) -> bool {
+        if tile.0 >= self.width || tile.1 >= self.height {
+            return false;
+        }
+        let Some(creature) = self.creatures.get_mut(id.0) else { return false };
+        if !creature.hand_carried {
+            return false;
+        }
+        let owner_id = creature.owner_id;
+        let creature_id = creature.creature_id;
+        creature.pose.position = [f32::from(tile.0), f32::from(tile.1)];
+        creature.hand_carried = false;
+        // Порт `CreatureController.dropCreature`: статистика сбросов.
+        self.player_stats_mut(owner_id).creature_dropped_id(creature_id);
+        true
+    }
+
+    /// Существо в руке следует за курсором: позиция обновляется каждый кадр.
+    pub fn carry_hand_creature_to(&mut self, id: WorldCreatureId, position: [f32; 2]) {
+        if let Some(creature) = self.creatures.get_mut(id.0) {
+            if creature.hand_carried {
+                creature.pose.position = position;
+            }
+        }
+    }
+
+    pub fn creature_is_hand_carried(&self, id: WorldCreatureId) -> bool {
+        self.creatures.get(id.0).is_some_and(|creature| creature.hand_carried)
     }
 
     pub fn creatures(&self) -> impl Iterator<Item = (WorldCreatureId, &WorldCreature)> {
@@ -638,6 +695,11 @@ impl World {
     /// Цикл руления: отдельный от логики/ИИ и от частоты кадров рендера.
     pub fn tick_creature_steering(&mut self, kwd: &KwdFile, tpf: f32) {
         for creature in &mut self.creatures {
+            // Существо в руке не рулит: позицией управляет рука хранителя.
+            if creature.hand_carried {
+                creature.steering = None;
+                continue;
+            }
             let Some(route) = creature.navigation.as_ref() else {
                 creature.steering = None;
                 continue;

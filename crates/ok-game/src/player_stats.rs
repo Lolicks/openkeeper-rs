@@ -62,12 +62,6 @@ impl PlayerStatsControl {
         self.slaps_map.get(&creature_id).copied().unwrap_or(0)
     }
 
-    fn increase_map_count(map: &mut HashMap<u8, i32>, creature: &Creature) {
-        let count = map.get(&creature.creature_id).copied().unwrap_or(0);
-        // Java `Integer` тоже переполняется при инкременте.
-        map.insert(creature.creature_id, count.wrapping_add(1));
-    }
-
     /// Порт `hasPickedUp()`.
     pub fn has_picked_up(&self) -> bool {
         !self.pick_ups_map.is_empty()
@@ -80,7 +74,13 @@ impl PlayerStatsControl {
 
     /// Порт `creaturePickedUp`.
     pub fn creature_picked_up(&mut self, creature: &Creature) {
-        Self::increase_map_count(&mut self.pick_ups_map, creature);
+        self.creature_picked_up_id(creature.creature_id);
+    }
+
+    /// `creaturePickedUp` без загруженного `Creature` — как `creature_slapped_id`.
+    pub fn creature_picked_up_id(&mut self, creature_id: u8) {
+        let count = self.pick_ups_map.get(&creature_id).copied().unwrap_or(0);
+        self.pick_ups_map.insert(creature_id, count.wrapping_add(1));
     }
 
     /// Порт `hasDropped()`.
@@ -95,7 +95,13 @@ impl PlayerStatsControl {
 
     /// Порт `creatureDropped`.
     pub fn creature_dropped(&mut self, creature: &Creature) {
-        Self::increase_map_count(&mut self.drops_map, creature);
+        self.creature_dropped_id(creature.creature_id);
+    }
+
+    /// `creatureDropped` без загруженного `Creature`.
+    pub fn creature_dropped_id(&mut self, creature_id: u8) {
+        let count = self.drops_map.get(&creature_id).copied().unwrap_or(0);
+        self.drops_map.insert(creature_id, count.wrapping_add(1));
     }
 }
 
