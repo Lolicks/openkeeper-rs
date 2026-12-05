@@ -570,7 +570,11 @@ impl World {
                     self.creatures
                         .iter()
                         .enumerate()
-                        .filter(|&(index, other)| index != id.0 && position_tile(other.pose.position) == Some((x, y)))
+                        .filter(|&(index, other)| {
+                            index != id.0
+                                && !other.removed
+                                && position_tile(other.pose.position) == Some((x, y))
+                        })
                         .map(|(index, _)| WorldCreatureId(index)),
                 );
             }
@@ -579,7 +583,8 @@ impl World {
     }
 
     /// `getNearestEnemy(false)`: ближайший замеченный враг, но прежде
-    /// ближайший из тех, кто атакует нас.
+    /// ближайший из тех, кто атакует нас. Удалённые (`removed`) существа в
+    /// перечни целей не попадают.
     fn nearest_enemy(&self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature) -> Option<WorldCreatureId> {
         let mut nearest = None;
         let mut nearest_distance = f32::MAX;
@@ -694,11 +699,12 @@ impl World {
     }
 
     /// `hasRoomForAttacker`: у цели место для восьми атакующих в ближнем бою.
-    /// Дальних атакующих без заклинаний нет.
+    /// Дальних атакующих без заклинаний нет. Удалённые (`removed`) трупы
+    /// больше не существуют и не занимают слот, как после `removeEntity`.
     fn has_room_for_attacker(&self, id: WorldCreatureId, target: WorldCreatureId) -> bool {
         let mut melee = 0;
         for (index, attacker) in self.creatures.iter().enumerate() {
-            if attacker.attack_target != Some(target) {
+            if attacker.removed || attacker.attack_target != Some(target) {
                 continue;
             }
             if index == id.0 {
@@ -726,17 +732,19 @@ impl World {
 
     /// `getFightThreat`: враг делит свою угрозу поровну между своей целью и
     /// теми, кто атакует его. Ослабления рядом с сердцем нет: нет сердца.
+    /// Удалённые (`removed`) существа угрозы не создают и в счёт соперников
+    /// не входят.
     fn fight_threat(&self, kwd: &KwdFile, id: WorldCreatureId) -> i32 {
         let our_target = self.creatures[id.0].attack_target;
         let mut enemies: Vec<WorldCreatureId> = self
             .creatures
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.attack_target == Some(id))
+            .filter(|(_, c)| !c.removed && c.attack_target == Some(id))
             .map(|(index, _)| WorldCreatureId(index))
             .collect();
         if let Some(target) = our_target {
-            if !enemies.contains(&target) {
+            if !self.creatures[target.0].removed && !enemies.contains(&target) {
                 enemies.push(target);
             }
         }
@@ -746,8 +754,12 @@ impl World {
             let shares = i32::from(enemy_target == Some(id)) + i32::from(our_target == Some(enemy));
             let entity = Sensed::Creature(enemy.0);
             if shares > 0 && self.is_enemy(kwd, id, entity) && self.is_threat(kwd, entity) {
-                let opponents = self.creatures.iter().filter(|c| c.attack_target == Some(enemy)).count() as i32
-                    + i32::from(enemy_target.is_some());
+                let opponents = self
+                    .creatures
+                    .iter()
+                    .filter(|c| !c.removed && c.attack_target == Some(enemy))
+                    .count() as i32
+                    + i32::from(enemy_target.is_some_and(|target| !self.creatures[target.0].removed));
                 threat += shares * (self.creatures[enemy.0].threat / opponents);
             }
         }
@@ -1067,5 +1079,163 @@ impl World {
         } else if !self.back_off_step(kwd, id) {
             self.change_state(kwd, id, def, AiState::Flee, time, rng);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
+    use ok_assets::kwd::terrain::terrain_flag;
+    use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    const WIDTH: u16 = 14;
+    const HEIGHT: u16 = 8;
+
+    /// Карта 14×8 из пола; `starts` — (владелец, x, z). Все существа одного
+    /// вида, поэтому стороны различаются только владельцем.
+    fn fixture(starts: &[(u8, u16, u16)]) -> (KwdFile, World) {
+        let kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: u32::from(WIDTH),
+                height: u32::from(HEIGHT),
+                tiles: (0..HEIGHT)
+                    .flat_map(|_| {
+                        (0..WIDTH).map(|_| Tile {
+                            terrain_id: 1,
+                            player_id: 3,
+                            bridge: BridgeTerrainType::None,
+                            unknown: 0,
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [(
+                    1,
+                    ok_assets::kwd::terrain::Terrain {
+                        terrain_id: 1,
+                        flags: terrain_flag::OWNABLE,
+                        ..ok_assets::kwd::terrain::Terrain::default()
+                    },
+                )]
+                .into(),
+            ),
+            creatures: Some(
+                [(
+                    1,
+                    Creature {
+                        creature_id: 1,
+                        attributes: CreatureAttributes {
+                            width: 0.75,
+                            height: 0.75,
+                            hp: 100,
+                            speed: 2.0,
+                            run_speed: 3.0,
+                            distance_can_see: 10.0,
+                            distance_can_hear: 10.0,
+                            ..CreatureAttributes::default()
+                        },
+                        ..Creature::default()
+                    },
+                )]
+                .into(),
+            ),
+            things: Some(
+                starts
+                    .iter()
+                    .map(|&(owner, x, z)| {
+                        Thing::KeeperCreature(KeeperCreature {
+                            player_id: owner,
+                            base: CreatureThing {
+                                creature_id: 1,
+                                pos_x: i32::from(x),
+                                pos_y: i32::from(z),
+                                level: 1,
+                                initial_health: 100,
+                                flags: thing_creature_flag::WILL_FIGHT,
+                                ..CreatureThing::default()
+                            },
+                            ..KeeperCreature::default()
+                        })
+                    })
+                    .collect(),
+            ),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[3, 4]).expect("world");
+        (kwd, world)
+    }
+
+    /// C4: удалённый (`removed`) труп не занимает слот ближнего боя.
+    #[test]
+    fn removed_corpse_does_not_occupy_melee_slot() {
+        let mut starts = vec![(3u8, 2u16, 2u16)];
+        for i in 0..8u16 {
+            starts.push((4, 3 + i, 3));
+        }
+        starts.push((3, 1, 1));
+        let (_kwd, mut world) = fixture(&starts);
+        for index in 1..=8 {
+            world.creatures[index].attack_target = Some(WorldCreatureId(0));
+        }
+
+        assert!(!world.has_room_for_attacker(WorldCreatureId(9), WorldCreatureId(0)));
+        world.creatures[1].removed = true;
+        assert!(world.has_room_for_attacker(WorldCreatureId(9), WorldCreatureId(0)));
+    }
+
+    /// C4: удалённый враг не создаёт угрозы в `fightThreat`.
+    #[test]
+    fn removed_enemy_adds_no_fight_threat() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2), (4, 4, 2)]);
+        let us = WorldCreatureId(0);
+        for (index, threat) in [(1usize, 10i32), (2, 20)] {
+            let enemy = &mut world.creatures[index];
+            enemy.attack_target = Some(us);
+            enemy.threat = threat;
+        }
+        assert_eq!(world.fight_threat(&kwd, us), 30);
+
+        world.creatures[1].removed = true;
+        assert_eq!(world.fight_threat(&kwd, us), 20);
+    }
+
+    /// C12: существо в руке (`InHand`) недееспособно — не угроза и не
+    /// союзник в бою; C4: удалённое тоже недееспособно.
+    #[test]
+    fn hand_carried_and_removed_are_incapacitated() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2), (3, 3, 2), (4, 4, 2)]);
+        let us = WorldCreatureId(0);
+        let ally = WorldCreatureId(1);
+        let sensed = [Sensed::Creature(ally.0)];
+        world.creatures[ally.0].fighter = true;
+
+        assert!(!world.is_entity_incapacitated(&kwd, Sensed::Creature(ally.0)));
+        assert_eq!(world.fellow_fighters(&kwd, us, &sensed), 1);
+
+        world.creatures[ally.0].hand_carried = true;
+        assert!(world.is_entity_incapacitated(&kwd, Sensed::Creature(ally.0)));
+        assert!(!world.is_threat(&kwd, Sensed::Creature(ally.0)));
+        assert_eq!(world.fellow_fighters(&kwd, us, &sensed), 0);
+
+        world.creatures[ally.0].hand_carried = false;
+        world.creatures[ally.0].removed = true;
+        assert!(world.is_entity_incapacitated(&kwd, Sensed::Creature(ally.0)));
+        assert_eq!(world.fellow_fighters(&kwd, us, &sensed), 0);
+    }
+
+    /// C4: удалённое существо не попадает в перечень замеченных целей.
+    #[test]
+    fn removed_creature_is_not_in_notice_range() {
+        let (_kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
+        let us = WorldCreatureId(0);
+        let other = WorldCreatureId(1);
+
+        assert!(world.creatures_in_notice_range(us).contains(&other));
+        world.creatures[other.0].removed = true;
+        assert!(!world.creatures_in_notice_range(us).contains(&other));
     }
 }

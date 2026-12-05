@@ -63,8 +63,13 @@ impl World {
 
     /// Сущности на тайлах в том виде, в каком их видит индекс `PositionSystem`
     /// в начале такта: объекты, созданные в этом такте, попадут туда в следующем.
+    /// Удалённые (`removed`) существа из индекса убраны (`removeEntity`) и
+    /// чувствами не замечаются.
     pub(super) fn entities_on(&self, tiles: &HashSet<Point>) -> Vec<Sensed> {
         let creatures = self.creatures.iter().enumerate().filter_map(|(index, creature)| {
+            if creature.removed {
+                return None;
+            }
             let tile = position_tile(creature.pose.position)?;
             tiles.contains(&tile).then_some(Sensed::Creature(index))
         });
@@ -138,5 +143,99 @@ impl World {
             converted = true;
         }
         converted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
+    use ok_assets::kwd::terrain::terrain_flag;
+    use ok_assets::kwd::things::{CreatureThing, KeeperCreature, Thing};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    const WIDTH: u16 = 6;
+    const HEIGHT: u16 = 6;
+    const OWNER: u8 = 3;
+
+    fn fixture() -> World {
+        let kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: u32::from(WIDTH),
+                height: u32::from(HEIGHT),
+                tiles: (0..HEIGHT)
+                    .flat_map(|_| {
+                        (0..WIDTH).map(|_| Tile {
+                            terrain_id: 1,
+                            player_id: OWNER,
+                            bridge: BridgeTerrainType::None,
+                            unknown: 0,
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [(
+                    1,
+                    ok_assets::kwd::terrain::Terrain {
+                        terrain_id: 1,
+                        flags: terrain_flag::OWNABLE,
+                        ..ok_assets::kwd::terrain::Terrain::default()
+                    },
+                )]
+                .into(),
+            ),
+            creatures: Some(
+                [(
+                    1,
+                    Creature {
+                        creature_id: 1,
+                        attributes: CreatureAttributes {
+                            width: 0.75,
+                            hp: 100,
+                            speed: 2.0,
+                            distance_can_see: 5.0,
+                            distance_can_hear: 5.0,
+                            ..CreatureAttributes::default()
+                        },
+                        ..Creature::default()
+                    },
+                )]
+                .into(),
+            ),
+            things: Some(
+                [(2u16, 2u16), (3, 2)]
+                    .map(|(x, z)| {
+                        Thing::KeeperCreature(KeeperCreature {
+                            player_id: OWNER,
+                            base: CreatureThing {
+                                creature_id: 1,
+                                pos_x: i32::from(x),
+                                pos_y: i32::from(z),
+                                level: 1,
+                                initial_health: 100,
+                                ..CreatureThing::default()
+                            },
+                            ..KeeperCreature::default()
+                        })
+                    })
+                    .to_vec(),
+            ),
+            ..KwdFile::default()
+        };
+        World::new(&kwd, &[OWNER]).expect("world")
+    }
+
+    /// C4: удалённый (`removed`) труп исчез из `PositionSystem`, поэтому
+    /// чувства его не замечают.
+    #[test]
+    fn removed_creature_is_not_sensed() {
+        let mut world = fixture();
+        let tiles = HashSet::from([(2, 2), (3, 2)]);
+
+        assert_eq!(world.entities_on(&tiles), vec![Sensed::Creature(0), Sensed::Creature(1)]);
+        world.creatures[1].removed = true;
+        assert_eq!(world.entities_on(&tiles), vec![Sensed::Creature(0)]);
     }
 }

@@ -22,12 +22,14 @@
 //!
 //! После дней выплаты каждый такт `updateAnger` (`mood.rs`): существу,
 //! которому должны, прибавляется `angerNoPay/4` гнева без жалованья (кроме
-//! рабочих и Рогатого жнеца), без долга этот гнев сброшен.
+//! рабочих, Рогатого жнеца и существ под Призывом к оружию), без долга этот
+//! гнев сброшен. Удалённые (`removed`) существа не получают жалованья и не
+//! копят долг.
 //!
 //! Не перенесено: пропуск дня выплаты для пришедших позже `PAY_DAY_CUT_OFF_TIME_SECONDS`
 //! до него (`skipPayDayIfTooLate`: существа в Rust посреди игры не
-//! появляются), Призыв к оружию, пленники и пытаемые (их тоже нет),
-//! часы и стоимость дня выплаты для HUD (`PayDayClock`), `payDayNow`.
+//! появляются), пленники и пытаемые (их тоже нет), часы и стоимость дня
+//! выплаты для HUD (`PayDayClock`), `payDayNow`.
 
 use std::collections::BTreeMap;
 
@@ -141,12 +143,15 @@ impl World {
     /// `PayDaySystem.updateAnger`: каждый такт у каждого существа с настроением.
     fn update_pay_anger(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
         let creature = &self.creatures[id.0];
-        if creature.mood.is_none() {
+        if creature.removed || creature.mood.is_none() {
             return;
         }
         let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id));
         let owed = creature.creature_pay.is_some_and(|pay| pay.unpaid > 0);
-        let held = def.is_some_and(|def| super::mood::is_need_anger_held(def, creature));
+        let held = def.is_some_and(|def| {
+            super::mood::is_need_anger_held(def, creature)
+                || super::mood::is_held_by_call_to_arms(self, creature)
+        });
         let creature = &mut self.creatures[id.0];
         let Some(mood) = creature.mood.as_mut() else { return };
         if !owed {
@@ -159,20 +164,37 @@ impl World {
         }
     }
 
-    /// `startPayDayClock`: только при существе хранителя, которое не рабочий.
-    /// Как в оригинале, в счёт идут и трупы (у них тоже `CreatureComponent`).
+    /// `startPayDayClock`: только при существе хранителя, которое не рабочий
+    /// и ещё не удалено. Как в оригинале, в счёт идут и трупы (у них тоже
+    /// `CreatureComponent`).
     fn start_pay_day_clock(&mut self, kwd: &KwdFile, keeper: u8, time: f64) {
-        if self.creatures.iter().any(|c| c.owner_id == keeper && !c.worker) {
+        if self
+            .creatures
+            .iter()
+            .any(|c| !c.removed && c.owner_id == keeper && !c.worker)
+        {
             let first = misc_value(kwd, MiscType::TimeBeforeFirstPayDaySeconds);
             self.pay_days.next.insert(keeper, time + first);
         }
     }
 
     /// `payDay`: жалованье всем существам хранителя, включая рабочих и,
-    /// как в оригинале, трупы; затем отметка в статистике и следующий день.
+    /// как в оригинале, трупы; но не удалённым и не удержанным Призывом к
+    /// оружию (`isHeldByCallToArms`). Затем отметка в статистике и следующий
+    /// день.
     fn pay_day(&mut self, kwd: &KwdFile, keeper: u8, time: f64) {
-        for creature in self.creatures.iter_mut().filter(|c| c.owner_id == keeper) {
+        for index in 0..self.creatures.len() {
+            let paid = {
+                let creature = &self.creatures[index];
+                creature.owner_id == keeper
+                    && !creature.removed
+                    && !super::mood::is_held_by_call_to_arms(self, creature)
+            };
+            if !paid {
+                continue;
+            }
             // addWage → setPay(unpaid + pay, 0, gameTime)
+            let creature = &mut self.creatures[index];
             let unpaid = creature.creature_pay.map_or(0, |pay| pay.unpaid) + creature.pay;
             creature.creature_pay =
                 Some(CreaturePay { unpaid, attempts: 0, next_attempt_time: time });
@@ -186,7 +208,11 @@ impl World {
     /// попытки не исчерпаны и время пришло. Неудачный выбор сокровищницы —
     /// тоже попытка, следующая не раньше `DELAY_BEFORE_PAY_REEVALUATION_SECONDS`.
     pub(super) fn go_to_collect_pay(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, rng: &mut JavaRandom) -> bool {
-        let Some(pay) = self.creatures[id.0].creature_pay else { return false };
+        let creature = &self.creatures[id.0];
+        if creature.removed {
+            return false;
+        }
+        let Some(pay) = creature.creature_pay else { return false };
         if pay.unpaid <= 0 || pay.attempts >= MAX_COLLECTION_ATTEMPTS || time < pay.next_attempt_time {
             return false;
         }
@@ -345,5 +371,162 @@ impl World {
         if let Some(work) = self.creatures[id.0].pay_work.as_mut() {
             work.executed = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::{AiState, CreatureMood, WorldBanner, REASON_NO_PAY};
+    use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
+    use ok_assets::kwd::terrain::terrain_flag;
+    use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    const OWNER: u8 = 3;
+    const WIDTH: u16 = 8;
+    const HEIGHT: u16 = 6;
+
+    fn fixture(starts: &[(u8, u16, u16)]) -> (KwdFile, World) {
+        let kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: u32::from(WIDTH),
+                height: u32::from(HEIGHT),
+                tiles: (0..HEIGHT)
+                    .flat_map(|_| {
+                        (0..WIDTH).map(|_| Tile {
+                            terrain_id: 1,
+                            player_id: OWNER,
+                            bridge: BridgeTerrainType::None,
+                            unknown: 0,
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [(
+                    1,
+                    ok_assets::kwd::terrain::Terrain {
+                        terrain_id: 1,
+                        flags: terrain_flag::OWNABLE,
+                        ..ok_assets::kwd::terrain::Terrain::default()
+                    },
+                )]
+                .into(),
+            ),
+            creatures: Some(
+                [(
+                    1,
+                    Creature {
+                        creature_id: 1,
+                        attributes: CreatureAttributes {
+                            width: 0.75,
+                            hp: 100,
+                            speed: 2.0,
+                            pay: 10,
+                            anger_no_pay: 40,
+                            distance_can_see: 5.0,
+                            distance_can_hear: 5.0,
+                            ..CreatureAttributes::default()
+                        },
+                        ..Creature::default()
+                    },
+                )]
+                .into(),
+            ),
+            things: Some(
+                starts
+                    .iter()
+                    .map(|&(owner, x, z)| {
+                        Thing::KeeperCreature(KeeperCreature {
+                            player_id: owner,
+                            base: CreatureThing {
+                                creature_id: 1,
+                                pos_x: i32::from(x),
+                                pos_y: i32::from(z),
+                                level: 1,
+                                initial_health: 100,
+                                flags: thing_creature_flag::WILL_FIGHT,
+                                ..CreatureThing::default()
+                            },
+                            ..KeeperCreature::default()
+                        })
+                    })
+                    .collect(),
+            ),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[OWNER]).expect("world");
+        (kwd, world)
+    }
+
+    fn up_banner(owner_id: u8) -> WorldBanner {
+        WorldBanner {
+            owner_id,
+            position: (2, 2),
+            wave_time: 0.0,
+            upkeep_time: 0.0,
+            call_time: 0.0,
+            calls: 0,
+            remove_time: -1.0,
+            mana_generation: 0,
+        }
+    }
+
+    /// C4: удалённому существу не начисляется жалованье и не копится гнев
+    /// без жалованья.
+    #[test]
+    fn removed_creature_gets_no_wage_or_anger() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2), (3, 3, 3)]);
+        let removed = WorldCreatureId(1);
+        world.creatures[removed.0].removed = true;
+        world.creatures[removed.0].creature_pay =
+            Some(CreaturePay { unpaid: 7, attempts: 0, next_attempt_time: 0.0 });
+        world.creatures[removed.0].mood = Some(CreatureMood::default());
+
+        world.pay_day(&kwd, OWNER, 10.0);
+        assert_eq!(world.creatures[removed.0].creature_pay.map(|pay| pay.unpaid), Some(7));
+
+        world.update_pay_anger(&kwd, removed);
+        assert_eq!(world.creatures[removed.0].mood.expect("mood").get(REASON_NO_PAY), 0);
+    }
+
+    /// C14: под Призывом к оружию своего владельца существо не получает
+    /// жалованья и не копит гнев нужд.
+    #[test]
+    fn call_to_arms_suppresses_wage_and_no_pay_anger() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2)]);
+        let id = WorldCreatureId(0);
+        world.banners.push(Some(up_banner(OWNER)));
+        world.creatures[id.0].creature_pay =
+            Some(CreaturePay { unpaid: 5, attempts: 0, next_attempt_time: 0.0 });
+
+        world.pay_day(&kwd, OWNER, 10.0);
+        assert_eq!(world.creatures[id.0].creature_pay.map(|pay| pay.unpaid), Some(5));
+        world.update_pay_anger(&kwd, id);
+        assert_eq!(world.creatures[id.0].mood.expect("mood").get(REASON_NO_PAY), 0);
+
+        // Знамя опущено — жалованье приходит, гнев без жалованья растёт.
+        world.banners[0].as_mut().expect("banner").remove_time = 0.0;
+        world.pay_day(&kwd, OWNER, 11.0);
+        assert_eq!(world.creatures[id.0].creature_pay.map(|pay| pay.unpaid), Some(15));
+        world.update_pay_anger(&kwd, id);
+        assert_eq!(world.creatures[id.0].mood.expect("mood").get(REASON_NO_PAY), 40 / 4);
+    }
+
+    /// C14: состояние `CALL_TO_ARMS` удерживает и без знамени (Java
+    /// `CreatureAi.getCreatureState() == CALL_TO_ARMS`).
+    #[test]
+    fn call_to_arms_state_suppresses_wage_without_banner() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2)]);
+        let id = WorldCreatureId(0);
+        world.creatures[id.0].ai_state = Some(AiState::CallToArms);
+        world.creatures[id.0].creature_pay =
+            Some(CreaturePay { unpaid: 5, attempts: 0, next_attempt_time: 0.0 });
+
+        world.pay_day(&kwd, OWNER, 10.0);
+
+        assert_eq!(world.creatures[id.0].creature_pay.map(|pay| pay.unpaid), Some(5));
     }
 }

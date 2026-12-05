@@ -15,13 +15,15 @@
 //! (`processUnconscious`), а с флагом `diesInstantly` убивает
 //! (`processDeath`). Без сознания существо теряет `Damage` каждый такт и
 //! через `CREATURE_DYING_STATE_DURATION_SECONDS` по часам системы умирает.
-//! Не перенесены: исчезновение существа без `GENERATE_DEAD_BODY` (в Rust нет
-//! удаления существ, оно умирает, как `processDeath`), вынос раненого
-//! (`HauledBy` останавливает отсчёт), выпадение золота (`dropLoot`) при
-//! потере сознания, яд, тюрьма и пытки, `HealthGain` ловушек, задержка атак
-//! заклинаний тяжело раненного, событие `CREATURE_HURT` и продление оглушения
-//! (`extendStun`), неуязвимость (`Invulnerable`) и множители урона
-//! вселения, брони, заморозки и оглушения (их состояний в Rust нет).
+//! Как в Java `CreatureState.UNCONSCIOUS.enter`, потеря сознания сразу роняет
+//! золото (`dropLoot`), а смерть освобождает логово (`removeLair`). Существо
+//! без `GENERATE_DEAD_BODY` исчезает сразу (`EntityController.remove`: без
+//! трупа и без `DeathSystem`), но с выпадением золота и освобождением логова.
+//! Не перенесены: вынос раненого (`HauledBy` останавливает отсчёт), яд,
+//! тюрьма и пытки, `HealthGain` ловушек, задержка атак заклинаний тяжело
+//! раненного, событие `CREATURE_HURT` и продление оглушения (`extendStun`),
+//! неуязвимость (`Invulnerable`) и множители урона вселения, брони, заморозки
+//! и оглушения (их состояний в Rust нет).
 
 use ok_assets::kwd::creatures::creature_flag;
 use ok_assets::kwd::variables::MiscType;
@@ -106,9 +108,12 @@ impl WorldCreature {
     }
 
     /// `CreatureController.isIncapacitated`: без здоровья, без сознания, спит
-    /// в логове или падает (`CreatureFall`). Рука в Rust не моделируется.
+    /// в логове, падает (`CreatureFall`), удерживается рукой (`InHand`) или
+    /// уже удалён из мира (`EntityController.isRemoved`).
     pub(super) fn is_incapacitated(&self) -> bool {
-        self.health.is_none()
+        self.removed
+            || self.hand_carried
+            || self.health.is_none()
             || self.condition != CreatureCondition::Mobile
             || self.recuperating.is_some()
             || self.falling
@@ -323,25 +328,34 @@ impl World {
             .is_some_and(|tile| tile.owner_id == creature.owner_id)
     }
 
-    /// `processHealthDepleted`: без трупа существо исчезает (в Rust — умирает),
-    /// с `diesInstantly` умирает, иначе теряет сознание.
+    /// `processHealthDepleted`: без трупа существо исчезает сразу;
+    /// `diesInstantly` умирает, иначе теряет сознание.
     fn health_depleted(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
         let leaves_body =
             self.creature_def(kwd, id).is_some_and(|def| def.has_flag(creature_flag::GENERATE_DEAD_BODY));
-        if !leaves_body || self.creatures[id.0].dies_instantly {
+        if !leaves_body {
+            // Java: `EntityController.remove` → `removePossession` (золото и
+            // логово) → `removeEntity`, без `Death` и без срока распада.
+            self.remove_creature(kwd, id);
+            return;
+        }
+        if self.creatures[id.0].dies_instantly {
+            // `diesInstantly` пропускает `UNCONSCIOUS`, поэтому золото роняет
+            // `DeathSystem.removePossession` — здесь, до создания трупа.
+            self.drop_loot(kwd, id);
             self.process_death(kwd, id);
         } else {
-            self.process_unconscious(id);
+            self.process_unconscious(kwd, id);
         }
     }
 
     /// `processDeath`: остаётся труп без здоровья, настроения, автомата и
     /// пути. Цель атаки (`AttackTarget`), как в оригинале, остаётся. Снятие
     /// `CreatureAi` в `CreatureAiSystem` того же такта снимает задачу и
-    /// вызывает `exit` текущего состояния.
-    fn process_death(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
-        // Порт `EntityController.dropLoot`: золото выпадает при смерти.
-        self.drop_loot(kwd, id);
+    /// вызывает `exit` текущего состояния. `removeLair` — из
+    /// `DeathSystem.processAddedEntities` → `removePossession`.
+    pub(super) fn process_death(&mut self, _kwd: &KwdFile, id: WorldCreatureId) {
+        self.remove_lair(id);
         let creature = &mut self.creatures[id.0];
         creature.clear_tasks();
         creature.exit_state();
@@ -355,6 +369,35 @@ impl World {
         creature.mana_generation = 0;
         creature.ai_state = None;
         creature.stop_navigation();
+    }
+
+    /// `EntityController.remove` для существа без `GENERATE_DEAD_BODY`:
+    /// `removePossession` (золото и логово) и мгновенное исчезновение, без
+    /// `Death` и без отсчёта `DEAD_BODY_DIES_AFTER_SECONDS`.
+    fn remove_creature(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+        self.drop_loot(kwd, id);
+        self.remove_lair(id);
+        let position = {
+            let creature = &mut self.creatures[id.0];
+            creature.clear_tasks();
+            creature.exit_state();
+            creature.unconscious_since = None;
+            creature.condition = CreatureCondition::Dead;
+            creature.dead_body_since = None;
+            creature.health = None;
+            creature.mood = None;
+            creature.mana_generation = 0;
+            creature.ai_state = None;
+            creature.stop_navigation();
+            creature.removed = true;
+            position_tile(creature.pose.position)
+        };
+        // `EntityController.remove`: мир должен перерисовать тайл и заново
+        // посчитать достижимость без существа.
+        if let Some((x, z)) = position {
+            self.mark_dirty(kwd, x, z);
+        }
+        self.invalidate_reachability();
     }
 
     /// Порт `DeathSystem.processTick`: сущность с `Death` исчезает через
@@ -376,11 +419,12 @@ impl World {
         }
     }
 
-    /// `processUnconscious`: цель атаки снимается, здоровье 0, начало отсчёта
-    /// до смерти, `UNCONSCIOUS` (`exit` прежнего состояния: выход из
-    /// `SLEEPING` снимает `CreatureRecuperating`, из `MELEE_ATTACK` — идущий
-    /// удар; вход останавливает существо и снимает задачу), путь убирается.
-    fn process_unconscious(&mut self, id: WorldCreatureId) {
+    /// `processUnconscious` / `CreatureState.UNCONSCIOUS.enter`: цель атаки
+    /// снимается, здоровье 0, начало отсчёта до смерти, `UNCONSCIOUS` (`exit`
+    /// прежнего состояния: выход из `SLEEPING` снимает `CreatureRecuperating`,
+    /// из `MELEE_ATTACK` — идущий удар; вход останавливает существо, снимает
+    /// задачу и роняет золото `dropLoot`), путь убирается.
+    fn process_unconscious(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
         let elapsed = self.health_time;
         let creature = &mut self.creatures[id.0];
         creature.attack_target = None;
@@ -393,9 +437,176 @@ impl World {
         creature.clear_tasks();
         creature.ai_state = None;
         creature.stop_navigation();
+        // `UNCONSCIOUS.enter`: золото выпадает сразу, даже если существо
+        // потом спасут (DKII.EXE 0x4596D0). Позже смерть его уже не роняет.
+        self.drop_loot(kwd, id);
     }
 
     fn creature_def<'a>(&self, kwd: &'a KwdFile, id: WorldCreatureId) -> Option<&'a ok_assets::kwd::creatures::Creature> {
         kwd.creatures.as_ref()?.get(&self.creatures[id.0].creature_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
+    use ok_assets::kwd::terrain::terrain_flag;
+    use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    const OWNER: u8 = 3;
+    const WIDTH: u16 = 8;
+    const HEIGHT: u16 = 6;
+
+    fn definition(id: u8, dead_body: bool) -> Creature {
+        let flags = if dead_body { creature_flag::GENERATE_DEAD_BODY } else { 0 };
+        Creature {
+            creature_id: id,
+            flags,
+            attributes: CreatureAttributes {
+                width: 0.75,
+                height: 0.75,
+                hp: 100,
+                speed: 2.0,
+                run_speed: 3.0,
+                distance_can_see: 8.0,
+                distance_can_hear: 8.0,
+                time_sleep: 10,
+                ..CreatureAttributes::default()
+            },
+            ..Creature::default()
+        }
+    }
+
+    /// Карта 8×6 из пола; `starts` — (creature_id, x, z). Вид 1 оставляет
+    /// труп, вид 2 исчезает без `GENERATE_DEAD_BODY`.
+    fn fixture(starts: &[(u8, u16, u16)]) -> (KwdFile, World) {
+        let kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: u32::from(WIDTH),
+                height: u32::from(HEIGHT),
+                tiles: (0..HEIGHT)
+                    .flat_map(|_| {
+                        (0..WIDTH).map(|_| Tile {
+                            terrain_id: 1,
+                            player_id: OWNER,
+                            bridge: BridgeTerrainType::None,
+                            unknown: 0,
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [(
+                    1,
+                    ok_assets::kwd::terrain::Terrain {
+                        terrain_id: 1,
+                        flags: terrain_flag::OWNABLE,
+                        ..ok_assets::kwd::terrain::Terrain::default()
+                    },
+                )]
+                .into(),
+            ),
+            creatures: Some([(1, definition(1, true)), (2, definition(2, false))].into()),
+            things: Some(
+                starts
+                    .iter()
+                    .map(|&(creature_id, x, z)| {
+                        Thing::KeeperCreature(KeeperCreature {
+                            player_id: OWNER,
+                            base: CreatureThing {
+                                creature_id,
+                                pos_x: i32::from(x),
+                                pos_y: i32::from(z),
+                                level: 1,
+                                initial_health: 100,
+                                flags: thing_creature_flag::WILL_FIGHT,
+                                ..CreatureThing::default()
+                            },
+                            ..KeeperCreature::default()
+                        })
+                    })
+                    .collect(),
+            ),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[OWNER]).expect("world");
+        (kwd, world)
+    }
+
+    fn loose_piles(world: &World) -> Vec<i32> {
+        world.objects().filter_map(|(_, object)| object.loose_gold).collect()
+    }
+
+    /// C2: `CreatureState.UNCONSCIOUS.enter` роняет золото в том же такте;
+    /// последовавшая смерть (`processDeath`) новых куч не создаёт.
+    #[test]
+    fn knockout_drops_gold_and_death_does_not_drop_again() {
+        let (kwd, mut world) = fixture(&[(1, 2, 2)]);
+        let id = WorldCreatureId(0);
+        world.creatures[0].gold = 1500;
+
+        world.process_unconscious(&kwd, id);
+
+        assert_eq!(world.creatures[0].gold, 0);
+        assert_eq!(world.creatures[0].condition, CreatureCondition::Unconscious);
+        // 1500 < 3000 → две кучи по 750.
+        let piles = loose_piles(&world);
+        assert_eq!(piles.len(), 2);
+        assert_eq!(piles.iter().sum::<i32>(), 1500);
+
+        world.process_death(&kwd, id);
+        assert_eq!(world.creatures[0].condition, CreatureCondition::Dead);
+        assert_eq!(loose_piles(&world), piles);
+    }
+
+    /// C5: без `GENERATE_DEAD_BODY` существо исчезает сразу: без трупа и
+    /// срока распада, но с золотом и dirty-тайлом.
+    #[test]
+    fn creature_without_dead_body_is_removed_immediately() {
+        let (kwd, mut world) = fixture(&[(2, 3, 3)]);
+        let id = WorldCreatureId(0);
+        world.creatures[0].gold = 500;
+        let tile = position_tile(world.creatures[0].pose.position).expect("tile");
+        world.drain_dirty_tiles();
+
+        world.health_depleted(&kwd, id);
+
+        let creature = &world.creatures[0];
+        assert!(creature.removed);
+        assert!(creature.health.is_none());
+        assert!(creature.dead_body_since.is_none());
+        assert_eq!(creature.gold, 0);
+        assert!(world.creatures().all(|(other, _)| other != id));
+        assert_eq!(loose_piles(&world), vec![500]);
+        assert!(world.drain_dirty_tiles().contains(&tile));
+    }
+
+    /// С существом, оставляющим труп, `processHealthDepleted` не удаляет его
+    /// сразу — только теряет сознание.
+    #[test]
+    fn creature_with_dead_body_does_not_vanish() {
+        let (kwd, mut world) = fixture(&[(1, 3, 3)]);
+        let id = WorldCreatureId(0);
+
+        world.health_depleted(&kwd, id);
+
+        let creature = &world.creatures[0];
+        assert!(!creature.removed);
+        assert_eq!(creature.condition, CreatureCondition::Unconscious);
+        assert_eq!(creature.health.map(|health| health.current), Some(0));
+    }
+
+    /// C12: существо в руке недееспособно (`InHand` → `isIncapacitated`).
+    #[test]
+    fn hand_carried_creature_is_incapacitated() {
+        let (_kwd, mut world) = fixture(&[(1, 2, 2)]);
+        let id = WorldCreatureId(0);
+        assert!(!world.creatures[id.0].is_incapacitated());
+
+        world.creatures[id.0].hand_carried = true;
+        assert!(world.creatures[id.0].is_incapacitated());
     }
 }

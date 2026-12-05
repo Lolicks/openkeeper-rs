@@ -581,3 +581,133 @@ impl World {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::CreatureCondition;
+    use ok_assets::kwd::catalog::{room_flag, GameObject, Room, TileConstruction};
+    use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
+    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+    use ok_assets::kwd::things::{CreatureThing, KeeperCreature, Thing};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    const OWNER: u8 = 3;
+    const WIDTH: u16 = 9;
+    const HEIGHT: u16 = 6;
+    const LAIR_TERRAIN: u8 = 16;
+    const BED: u8 = 100;
+
+    /// Карта 9×6: скала по краю, Логово на (2..=4, 2..=3), существо хранителя
+    /// в центре логова. Кровать ставится тестом через `add_bed`, как это
+    /// делает `ClaimLair`.
+    fn fixture() -> (KwdFile, World) {
+        let lair = Room {
+            room_id: LAIR_ROOM_ID,
+            terrain_id: LAIR_TERRAIN,
+            tile_construction: TileConstruction::Normal,
+            flags: room_flag::PLACEABLE_ON_LAND | room_flag::BUILDABLE,
+            ..Room::default()
+        };
+        let kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: u32::from(WIDTH),
+                height: u32::from(HEIGHT),
+                tiles: (0..HEIGHT)
+                    .flat_map(|z| {
+                        (0..WIDTH).map(move |x| {
+                            let edge = x == 0 || z == 0 || x == WIDTH - 1 || z == HEIGHT - 1;
+                            let in_lair = (2..=4).contains(&x) && (2..=3).contains(&z);
+                            Tile {
+                                terrain_id: if edge {
+                                    3
+                                } else if in_lair {
+                                    LAIR_TERRAIN
+                                } else {
+                                    1
+                                },
+                                player_id: OWNER,
+                                bridge: BridgeTerrainType::None,
+                                unknown: 0,
+                            }
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [
+                    (1, terrain_flag::OWNABLE),
+                    (3, terrain_flag::SOLID),
+                    (LAIR_TERRAIN, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                ]
+                .map(|(terrain_id, flags)| (terrain_id, Terrain { terrain_id, flags, ..Terrain::default() }))
+                .into(),
+            ),
+            rooms: Some([(LAIR_ROOM_ID, lair.clone())].into()),
+            rooms_by_terrain_id: Some([(LAIR_TERRAIN, lair)].into()),
+            objects: Some(
+                [(BED, 0.0, 0)]
+                    .map(|(object_id, width, flags)| {
+                        (object_id, GameObject { object_id, width, flags, ..GameObject::default() })
+                    })
+                    .into(),
+            ),
+            creatures: Some(
+                [(
+                    1,
+                    Creature {
+                        creature_id: 1,
+                        lair_object_id: BED,
+                        attributes: CreatureAttributes {
+                            width: 0.75,
+                            hp: 100,
+                            speed: 2.0,
+                            time_sleep: 10,
+                            ..CreatureAttributes::default()
+                        },
+                        ..Creature::default()
+                    },
+                )]
+                .into(),
+            ),
+            things: Some(vec![Thing::KeeperCreature(KeeperCreature {
+                player_id: OWNER,
+                base: CreatureThing {
+                    creature_id: 1,
+                    pos_x: 3,
+                    pos_y: 2,
+                    level: 1,
+                    initial_health: 100,
+                    ..CreatureThing::default()
+                },
+                ..KeeperCreature::default()
+            })]),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[OWNER]).expect("world");
+        (kwd, world)
+    }
+
+    /// C1: смерть освобождает кровать (`DeathSystem` → `removePossession` →
+    /// `removeLair`): `used_capacity` падает, тайл логова снова свободен.
+    #[test]
+    fn death_frees_lair_bed_and_capacity() {
+        let (kwd, mut world) = fixture();
+        let id = WorldCreatureId(0);
+        let room = world.tile(3, 2).and_then(|tile| tile.room_id).expect("lair room");
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).cloned().expect("definition");
+        let mut rng = JavaRandom::new(0);
+        let bed = world.add_bed(&kwd, id, &def, room, (3, 2), &mut rng).expect("bed");
+        world.creatures[id.0].sleep.as_mut().expect("sleep").lair = Some(bed);
+        assert_eq!(world.lair(room).expect("lair").used_capacity(), 1);
+
+        world.process_death(&kwd, id);
+
+        let lair = world.lair(room).expect("lair");
+        assert_eq!(lair.used_capacity(), 0);
+        assert_eq!(lair.beds().count(), 0);
+        assert!(world.object(bed).is_none());
+        assert_eq!(world.creatures[id.0].condition, CreatureCondition::Dead);
+    }
+}

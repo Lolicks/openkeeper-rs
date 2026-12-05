@@ -30,10 +30,9 @@
 //! Рогатого жнеца (`isNeedAngerHeld`).
 //!
 //! Не перенесены: гнев в руке (`applyInHandAnger`, руки в Rust нет),
-//! `isNeedAngerHeld` для вселения, тюрьмы, пыток, драки и Призыва к оружию
-//! (этих состояний в Rust нет), `takePay` (золото, брошенное рукой на
-//! существо) и прочие источники гнева: шлепки, Казино, пытки, молитва,
-//! Арена.
+//! `isNeedAngerHeld` для вселения, тюрьмы и пыток (этих состояний в Rust
+//! нет), `takePay` (золото, брошенное рукой на существо) и прочие источники
+//! гнева: шлепки, Казино, пытки, молитва, Арена.
 
 use ok_assets::kwd::creatures::{creature_flag, Creature};
 use ok_assets::kwd::variables::MiscType;
@@ -132,8 +131,23 @@ impl WorldCreature {
     }
 }
 
+/// `CreatureMoodSystem.isHeldByCallToArms`: существо отвечает на Призыв к
+/// оружию (состояние `CALL_TO_ARMS`) или у его хранителя поднято знамя
+/// (DKII.EXE 0x4888C0). Такое существо не получает жалованья, не копит гнев
+/// нужд и не берёт задачу настроения.
+pub(super) fn is_held_by_call_to_arms(world: &World, creature: &WorldCreature) -> bool {
+    creature.ai_state == Some(AiState::CallToArms)
+        || world
+            .banners
+            .iter()
+            .flatten()
+            .any(|banner| banner.owner_id == creature.owner_id && banner.is_up())
+}
+
 /// `CreatureMoodSystem.isNeedAngerHeld`: из условий перенесены рабочий,
 /// Рогатый жнец и бой (`FIGHT`, `MELEE_ATTACK`, `BACK_OFF` в `CreatureAi`).
+/// Призыв к оружию проверяется отдельно (`is_held_by_call_to_arms`), как в
+/// `CreatureMoodSystem.processTick`.
 pub(super) fn is_need_anger_held(def: &Creature, creature: &WorldCreature) -> bool {
     def.has_flag(creature_flag::IS_WORKER)
         || def.has_flag(creature_flag::IS_HORNY)
@@ -157,7 +171,10 @@ impl World {
             let Some(def) = kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id)) else {
                 continue;
             };
-            let held = is_need_anger_held(def, &self.creatures[index]);
+            let held = {
+                let creature = &self.creatures[index];
+                is_need_anger_held(def, creature) || is_held_by_call_to_arms(self, creature)
+            };
             if !held {
                 self.apply_no_food_anger(kwd, id, def);
             }
