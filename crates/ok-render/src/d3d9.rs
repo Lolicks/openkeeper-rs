@@ -21,6 +21,9 @@ use crate::scene::{Scene, Vertex, TAG_BLUE};
 /// Вершинный формат: XYZ + DIFFUSE + TEX1 (24 байта, вершина из scene.rs).
 pub const FVF: u32 = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1;
 
+/// Экранный текстурированный квад курсора: XYZRHW + DIFFUSE + TEX1.
+const FVF_CURSOR: u32 = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
+
 /// `D3DTS_WORLD` (в windows-rs константа не сгенерирована, значение D3D — 256).
 const D3DTS_WORLD: D3DTRANSFORMSTATETYPE = D3DTRANSFORMSTATETYPE(256);
 const NEAR: f32 = 0.1;
@@ -46,6 +49,28 @@ struct UiVertex {
     z: f32,
     rhw: f32,
     color: u32,
+}
+
+/// Экранная вершина текстурированного курсора.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CursorVertex {
+    x: f32,
+    y: f32,
+    z: f32,
+    rhw: f32,
+    color: u32,
+    u: f32,
+    v: f32,
+}
+
+/// Что нарисовать курсором в текущем кадре.
+#[derive(Clone, Copy)]
+pub struct CursorDraw<'a> {
+    pub image: &'a crate::cursor::CursorImage,
+    /// Позиция мыши в пикселях окна (левый верхний угол).
+    pub screen: [f32; 2],
+    pub frame: u32,
 }
 
 /// `SelectionHandler.createOutline`: 12 рёбер, 6 пикселей поперёк каждого.
@@ -398,7 +423,8 @@ impl Renderer {
         textures: Option<&crate::tex_cache::TextureCache>,
         clear: [f32; 4],
         outline: Option<TileRect>,
-        cursor: Option<[f64; 2]>,
+        cursor_position: Option<[f64; 2]>,
+        cursor_image: Option<CursorDraw<'_>>,
     ) -> Result<(), String> {
         let device = self.device.as_ref().ok_or("no device")?;
         unsafe {
@@ -611,7 +637,14 @@ impl Renderer {
             }
 
             // HUD/рука рисуются в экранных координатах поверх мира.
-            let hud = hud_vertices(self.width, self.height, cursor);
+            // Геометрический курсор — только fallback, если PNG из Sprite.WAD
+            // недоступен. Текстурированный курсор рисуется последним.
+            let geometric_cursor = if cursor_image.is_some() {
+                None
+            } else {
+                cursor_position
+            };
+            let hud = hud_vertices(self.width, self.height, geometric_cursor);
             if !hud.is_empty() {
                 device.SetTexture(0, None).ok();
                 device.SetRenderState(D3DRS_ZENABLE, FALSE.0 as u32).ok();
@@ -635,6 +668,10 @@ impl Renderer {
                 device.SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE.0 as u32).ok();
                 device.SetRenderState(D3DRS_ZWRITEENABLE, TRUE.0 as u32).ok();
             }
+
+            if let Some(draw) = cursor_image {
+                self.draw_cursor(device, &draw)?;
+            }
             device.EndScene().map_err(|e| format!("EndScene: {e}"))?;
             device
                 .Present(
@@ -644,6 +681,80 @@ impl Renderer {
                     std::ptr::null(),
                 )
                 .map_err(|e| format!("Present: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Нарисовать руку-курсор поверх мира и HUD.
+    ///
+    /// Квад — экранные координаты (XYZRHW), текстура — вертикальная лента
+    /// кадров. Позиция = мышь минус hotspot (от левого верхнего угла кадра).
+    fn draw_cursor(
+        &self,
+        device: &IDirect3DDevice9,
+        draw: &CursorDraw<'_>,
+    ) -> Result<(), String> {
+        let image = draw.image;
+        let layout = image.layout;
+        let key = format!("cursor:{}", image.file);
+        let texture = self.ensure_texture(
+            &key,
+            layout.frame_width,
+            layout.texture_height(),
+            &image.pixels,
+        )?;
+        let ([u0, u1], [v0, v1]) = image.uv(draw.frame);
+
+        let x0 = draw.screen[0] - layout.hotspot_x as f32;
+        let y0 = draw.screen[1] - layout.hotspot_y as f32;
+        let x1 = x0 + layout.frame_width as f32;
+        let y1 = y0 + layout.frame_height as f32;
+        let vertex = |x: f32, y: f32, u: f32, v: f32| CursorVertex {
+            x,
+            y,
+            z: 0.0,
+            rhw: 1.0,
+            color: 0xFFFF_FFFF,
+            u,
+            v,
+        };
+        let vertices = [
+            vertex(x0, y0, u0, v0),
+            vertex(x1, y0, u1, v0),
+            vertex(x0, y1, u0, v1),
+            vertex(x0, y1, u0, v1),
+            vertex(x1, y0, u1, v0),
+            vertex(x1, y1, u1, v1),
+        ];
+
+        unsafe {
+            let base: &IDirect3DBaseTexture9 = &texture;
+            device
+                .SetTexture(0, base)
+                .map_err(|e| format!("курсор SetTexture: {e}"))?;
+            device.SetRenderState(D3DRS_ZENABLE, FALSE.0 as u32).ok();
+            device.SetRenderState(D3DRS_ZWRITEENABLE, FALSE.0 as u32).ok();
+            device.SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE.0 as u32).ok();
+            device.SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA.0 as u32).ok();
+            device.SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA.0 as u32).ok();
+            device.SetRenderState(D3DRS_ALPHATESTENABLE, FALSE.0 as u32).ok();
+            device.SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1.0 as u32).ok();
+            device.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE as u32).ok();
+            device.SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32).ok();
+            device.SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE as u32).ok();
+            device.SetFVF(FVF_CURSOR).map_err(|e| format!("SetFVF курсор: {e}"))?;
+            device
+                .DrawPrimitiveUP(
+                    D3DPT_TRIANGLELIST,
+                    (vertices.len() / 3) as u32,
+                    vertices.as_ptr().cast(),
+                    std::mem::size_of::<CursorVertex>() as u32,
+                )
+                .map_err(|e| format!("DrawPrimitiveUP курсор: {e}"))?;
+            device.SetTexture(0, None).ok();
+            device.SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE.0 as u32).ok();
+            device.SetRenderState(D3DRS_ZWRITEENABLE, TRUE.0 as u32).ok();
+            device.SetRenderState(D3DRS_ZENABLE, TRUE.0 as u32).ok();
         }
         Ok(())
     }

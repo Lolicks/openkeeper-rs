@@ -7,6 +7,7 @@
 //! Порт: `toniarts.openkeeper.view.*` (этап 1 — карта тайлами).
 
 mod creature_view;
+pub mod cursor;
 pub mod mesh_cache;
 pub mod player_camera;
 pub mod room_floor;

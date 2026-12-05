@@ -18,7 +18,9 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::creature_view::CreatureViews;
+use crate::cursor::{self, CursorKind, CursorManager};
 use crate::d3d9;
+use crate::d3d9::CursorDraw;
 use crate::mesh_cache::{MeshCache, MeshData};
 use crate::player_camera::{camera_mode, CameraPreset, PlayerCamera};
 use crate::room_floor;
@@ -67,6 +69,8 @@ struct App {
     camera: PlayerCamera,
     pressed: HashSet<PhysicalKey>,
     cursor: Option<PhysicalPosition<f64>>,
+    /// Рука-курсор из `Data/Sprite.WAD` (ленивая загрузка PNG).
+    cursors: CursorManager,
     tag_drag: TagDrag,
     /// Предмет, удерживаемый рукой хранителя до сброса ПКМ.
     hand_object: Option<WorldObject>,
@@ -1470,6 +1474,35 @@ impl App {
         }
 
         let outline = self.tag_outline();
+
+        // Порт `PlayerInteractionState`: рука хранителя выбирает курсор.
+        // IDLE по умолчанию, HOLD_GOLD с золотом в руке, HOLD_THING — с
+        // остальными предметами и существами.
+        let kind = cursor_kind(self.hand_object.as_ref(), self.hand_creature.is_some());
+        let cursor_position = self.cursor.map(|p| [p.x, p.y]);
+        // Автоскриншот без событий мыши: ставим руку в центр окна, чтобы
+        // проверить текстурированный курсор (обычный запуск это не затрагивает).
+        let render_cursor_position = cursor_position.or_else(|| {
+            if self.shot.is_some() && !self.shot_taken {
+                let size = self
+                    .window
+                    .as_ref()
+                    .map(|w| w.inner_size())
+                    .unwrap_or_default();
+                Some([size.width as f64 * 0.5, size.height as f64 * 0.5])
+            } else {
+                None
+            }
+        });
+        let cursor_draw = render_cursor_position.and_then(|position| {
+            let image = self.cursors.load_with_fallback(kind)?;
+            Some(CursorDraw {
+                image,
+                screen: [position[0] as f32, position[1] as f32],
+                frame: cursor::frame_index(image.layout.frames, t),
+            })
+        });
+
         if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
             if !r.scene_uploaded {
                 // Повторяем до успеха (старые драйверы отказывают до показа окна)
@@ -1479,7 +1512,7 @@ impl App {
             }
             if let Err(e) = r.render_frame(
                 &self.camera, scene, self.textures.as_ref(), [0.05, 0.15, 0.05, 1.0], outline,
-                    self.cursor.map(|p| [p.x, p.y]),
+                    render_cursor_position, cursor_draw,
             ) {
                 log::error!("render_frame: {e}");
             }
@@ -1511,6 +1544,18 @@ fn map_point(world: &ok_game::World, (x, y): TileIndex) -> Option<(u16, u16)> {
     (x < world.width && y < world.height).then_some((x, y))
 }
 
+/// Курсор руки: золото — `HOLD_GOLD`, прочий предмет/существо — `HOLD_THING`.
+fn cursor_kind(hand_object: Option<&WorldObject>, hand_creature: bool) -> CursorKind {
+    if hand_creature {
+        return CursorKind::HoldThing;
+    }
+    match hand_object {
+        Some(object) if object.loose_gold.is_some() => CursorKind::HoldGold,
+        Some(_) => CursorKind::HoldThing,
+        None => CursorKind::Idle,
+    }
+}
+
 /// Сохранение RGBA в PNG.
 pub fn save_png(
     path: &std::path::Path,
@@ -1537,6 +1582,7 @@ pub fn run(
     zoom: Option<f32>,
 ) {
     let event_loop = EventLoop::new().expect("event loop");
+    let cursors = CursorManager::new(&dk2_root);
     let mut app = App {
         kwd,
         dk2_root,
@@ -1553,6 +1599,7 @@ pub fn run(
         camera: PlayerCamera::new(CameraPreset::default(), [1.0, 1.0]),
         pressed: HashSet::new(),
         cursor: None,
+        cursors,
         tag_drag: TagDrag::default(),
         hand_object: None,
         hand_creature: None,
