@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use ok_assets::kwd::KwdFile;
 
-use crate::{navigation::JavaRandom, tile_selection::TileSelection, World};
+use crate::{
+    navigation::JavaRandom, tile_selection::TileSelection,
+    triggers_logic::{TriggerEvent, TriggerState, TriggerSystem}, World,
+};
 
 const STEERING_HZ: u16 = 60;
 
@@ -60,6 +63,9 @@ pub struct LevelSimulation {
     /// трассы без этой системы (например, `MoodParityTest`), отключают её,
     /// иначе уход через портал удаляет существо и сдвигает индексы.
     falls: bool,
+    /// Движок триггеров (`TriggerControl` + `PlayerTriggerLogicController`).
+    /// Загружается при первом такте, когда доступен `KwdFile`.
+    triggers: TriggerSystem,
 }
 
 impl LevelSimulation {
@@ -74,6 +80,7 @@ impl LevelSimulation {
             tile_orders: Vec::new(),
             research_only: false,
             falls: true,
+            triggers: TriggerSystem::new(),
         }
     }
 
@@ -93,6 +100,16 @@ impl LevelSimulation {
         self.tile_orders.push(order);
     }
 
+    /// Состояние триггеров уровня: флаги, таймеры, лимит, счёт.
+    pub fn trigger_state(&self) -> &TriggerState {
+        self.triggers.state()
+    }
+
+    /// Забрать события действий триггеров, накопленные с прошлого вызова.
+    pub fn take_trigger_events(&mut self) -> Vec<TriggerEvent> {
+        self.triggers.take_events()
+    }
+
     fn step(&mut self, world: &mut World, kwd: &KwdFile) -> LevelPhase {
         let phase = self.clock.step();
         match phase {
@@ -108,6 +125,10 @@ impl LevelSimulation {
                 } else {
                     world.tick_level_logic(kwd, time, tpf, &mut self.room_rng);
                 }
+                // `GameController.processTick`: после мировой логики идут
+                // лимит времени, таймеры и `TriggerControl.update(tpf)`.
+                self.triggers
+                    .tick(kwd, &world.players, time, tpf);
             }
             LevelPhase::Steering => {
                 let tpf = 1.0 / f32::from(STEERING_HZ);
@@ -184,5 +205,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Движок триггеров подключён после мирового такта: условие
+    /// `LEVEL_TIME == 0` срабатывает на первом такте, действие — на втором.
+    #[test]
+    fn trigger_engine_runs_after_world_logic_tick() {
+        use ok_assets::kwd::terrain::Terrain;
+        use ok_assets::kwd::triggers::{
+            action_type, comparison_type, target_type, Trigger, TriggerAction, TriggerCommon,
+            TriggerGeneric,
+        };
+        use ok_assets::kwd::{BridgeTerrainType, GameMap, LevelInfo, Tile};
+
+        let condition = Trigger::Generic(TriggerGeneric {
+            common: TriggerCommon {
+                id: 1,
+                id_next: 0,
+                id_child: 2,
+                repeat_times: 255,
+                data: [
+                    ("targetId".to_owned(), 0),
+                    ("flag".to_owned(), 1),
+                    ("value".to_owned(), 0),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            trigger_type: target_type::FLAG,
+            comparison: Some(comparison_type::EQUAL_TO),
+        });
+        let action = Trigger::Action(TriggerAction {
+            common: TriggerCommon {
+                id: 2,
+                id_next: 0,
+                id_child: 0,
+                repeat_times: 255,
+                data: [("textId".to_owned(), 42)].into_iter().collect(),
+            },
+            action_type: action_type::DISPLAY_TEXT_STRING,
+        });
+        let kwd = KwdFile {
+            level: Some(LevelInfo {
+                trigger_id: 1,
+                ticks_per_sec: 30,
+                ..LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: 1,
+                height: 1,
+                tiles: vec![Tile {
+                    terrain_id: 1,
+                    player_id: 2,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                }],
+            }),
+            terrain_tiles: Some(
+                [(
+                    1,
+                    Terrain {
+                        terrain_id: 1,
+                        ..Terrain::default()
+                    },
+                )]
+                .into(),
+            ),
+            triggers: Some(vec![condition, action]),
+            ..KwdFile::default()
+        };
+        let mut world = World::new(&kwd, &[]).expect("world");
+        let mut simulation = LevelSimulation::new(&world, 0);
+        // 100 мс при 30 Гц — три такта логики; действие на втором.
+        simulation.advance_to(
+            &mut world,
+            &kwd,
+            Duration::from_nanos(100_000_000),
+            |_, _| {},
+        );
+        assert_eq!(
+            simulation.take_trigger_events(),
+            vec![TriggerEvent::DisplayTextString {
+                text_id: 42,
+                trigger_id: 2
+            }]
+        );
     }
 }

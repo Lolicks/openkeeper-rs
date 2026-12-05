@@ -21,6 +21,8 @@ pub mod researchable;
 pub mod room;
 pub mod tile_selection;
 pub mod tile_work;
+#[path = "world/triggers_logic.rs"]
+pub mod triggers_logic;
 pub mod world;
 
 pub use game_loop::GameLoopManager;
@@ -33,4 +35,5 @@ pub use player_mana::PlayerManaControl;
 pub use player_research::PlayerResearchControl;
 pub use player_stats::PlayerStatsControl;
 pub use room::{IRoomController, ObjectType, RoomListener};
+pub use triggers_logic::{TriggerEvent, TriggerState, TriggerSystem};
 pub use world::World;
