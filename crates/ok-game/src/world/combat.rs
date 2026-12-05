@@ -8,9 +8,8 @@
 //! состояния `FIGHT`, `FLEE`, `BACK_OFF` и `MELEE_ATTACK` (OpenKeeper,
 //! GPL-3.0-or-later).
 //!
-//! Не перенесены: сердца подземелий (цель-сердце, бегство к своему сердцу,
-//! ослабление угрозы рядом с ним и стойкость не-бойца у сердца — в Rust нет
-//! положения сердца хранителя), заклинания и выстрелы существ
+//! Не перенесены: цель-сердце (атака вражеского Сердца), заклинания и
+//! выстрелы существ
 //! (`castCorpseSpell`, `castSupportSpell`, `CAST_SPELL`, дальние атакующие в
 //! `hasRoomForAttacker`), `Turncoat`, невидимость, пленники (тюрьма, пытки,
 //! Арена, в том числе её поправки урона), курица из заклинания, Призыв к
@@ -46,6 +45,11 @@ const BACK_OFF_RANGE: f32 = 2.0;
 const FLEE_DISTANCE: i32 = 7;
 /// `KwdFile.ROOM_DUNGEON_HEART_ID`.
 const ROOM_DUNGEON_HEART_ID: u8 = 5;
+/// `HEART_THREAT_DISTANCE`: рядом с Сердцем угроза падает не более чем в 10 раз.
+const HEART_THREAT_DISTANCE: i32 = 10;
+/// `NEAR_OWN_HEART_DISTANCE_SQUARED = 13 * WorldUtils.TILE_WIDTH²`; `TILE_WIDTH`
+/// равен 1 тайлу.
+const NEAR_OWN_HEART_DISTANCE_SQUARED: f32 = 13.0 * 13.0;
 /// `FastMath.QUARTER_PI` (из `float` PI).
 const QUARTER_PI: f32 = 0.25 * std::f32::consts::PI;
 
@@ -442,7 +446,35 @@ impl World {
             .is_some_and(|room| room.room_id == ROOM_DUNGEON_HEART_ID && room.owner_id == creature.owner_id && !room.destroyed)
     }
 
-    /// `shouldFleeOrAttack` без сердец, Арены, Призыва к оружию и заклинания
+    /// `isNearOwnHeart`: живое Сердце своего хранителя в 13² тайлах от
+    /// центра. Локация Сердца — `Keeper.dungeonHeartLocation`; комната на её
+    /// тайле должна существовать и не быть разрушенной. Именно так не-боец
+    /// у своего Сердца «стоит на месте», а не только на тайле комнаты.
+    fn is_near_own_heart(&self, id: WorldCreatureId) -> bool {
+        let creature = &self.creatures[id.0];
+        let Some((heart_x, heart_y)) = self
+            .keeper(creature.owner_id)
+            .and_then(|keeper| keeper.dungeon_heart_location())
+        else {
+            return false;
+        };
+        let (Ok(heart_x), Ok(heart_y)) = (u16::try_from(heart_x), u16::try_from(heart_y)) else {
+            return false;
+        };
+        let room = self
+            .tile(heart_x, heart_y)
+            .and_then(|tile| tile.room_id)
+            .and_then(|room| self.rooms.get(room as usize));
+        if room.is_none_or(|room| room.destroyed) {
+            return false;
+        }
+        // `Vector2.distanceSquared` во float от координат тайлов.
+        let dx = creature.pose.position[0] - f32::from(heart_x);
+        let dz = creature.pose.position[1] - f32::from(heart_y);
+        dx * dx + dz * dz < NEAR_OWN_HEART_DISTANCE_SQUARED
+    }
+
+    /// `shouldFleeOrAttack` без Арены, Призыва к оружию и заклинания
     /// по трупам. Обращение нейтральной сущности (`checkSurroundings`)
     /// сбрасывает автомат самого существа в `IDLE`, но решение о бое и
     /// бегстве всё равно принимается.
@@ -460,9 +492,14 @@ impl World {
         let fighter = self.creatures[id.0].fighter;
         let mut in_heart = false;
         if !self.creatures[id.0].fearless && self.is_threat_too_high(kwd, id, def) {
-            // Боец не бежит со своего целого Сердца; не-боец стоит у сердца
-            // (`isNearOwnHeart`), но положения сердца в Rust нет
-            if !fighter || !self.in_own_dungeon_heart(id) {
+            // Боец не бежит со своего целого Сердца; не-боец стоит на месте
+            // у своего Сердца (`isNearOwnHeart`, радиус 13² тайлов).
+            let near_heart = if fighter {
+                self.in_own_dungeon_heart(id)
+            } else {
+                self.is_near_own_heart(id)
+            };
+            if !near_heart {
                 if self.creatures[id.0].ai_state != Some(AiState::Flee) {
                     self.change_state(kwd, id, def, AiState::Flee, time, rng);
                 }
@@ -731,7 +768,8 @@ impl World {
     }
 
     /// `getFightThreat`: враг делит свою угрозу поровну между своей целью и
-    /// теми, кто атакует его. Ослабления рядом с сердцем нет: нет сердца.
+    /// теми, кто атакует его. Рядом со своим Сердцем угроза умножается на
+    /// `min(chebyshev_to_heart, 10)/10` (DK II 0x45E4F0).
     /// Удалённые (`removed`) существа угрозы не создают и в счёт соперников
     /// не входят.
     fn fight_threat(&self, kwd: &KwdFile, id: WorldCreatureId) -> i32 {
@@ -761,6 +799,17 @@ impl World {
                     .count() as i32
                     + i32::from(enemy_target.is_some_and(|target| !self.creatures[target.0].removed));
                 threat += shares * (self.creatures[enemy.0].threat / opponents);
+            }
+        }
+        if let Some((heart_x, heart_y)) = self
+            .keeper(self.creatures[id.0].owner_id)
+            .and_then(|keeper| keeper.dungeon_heart_location())
+        {
+            if let Some((tile_x, tile_y)) = position_tile(self.creatures[id.0].pose.position) {
+                let distance = (i32::from(tile_x) - heart_x)
+                    .abs()
+                    .max((i32::from(tile_y) - heart_y).abs());
+                threat = threat * distance.min(HEART_THREAT_DISTANCE) / HEART_THREAT_DISTANCE;
             }
         }
         threat
@@ -839,12 +888,29 @@ impl World {
         }
     }
 
-    /// `flee`: от ближайшей угрозы, а без неё — в случайную точку (к своему
-    /// сердцу Rust не бежит: положения сердца нет).
+    /// `flee`: от ближайшей угрозы, а без неё — к `heart.x-2, heart.y-2`
+    /// своего хранителя; случайная точка — только если Сердца нет.
     pub(super) fn flee(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, rng: &mut JavaRandom) {
         match self.find_threat_location(kwd, id) {
             Some(threat) => self.flee_from(kwd, id, threat, time),
-            None => self.navigate_to_random_point(kwd, id, time, rng),
+            None => {
+                let heart = self
+                    .keeper(self.creatures[id.0].owner_id)
+                    .and_then(|keeper| keeper.dungeon_heart_location());
+                let Some((heart_x, heart_y)) = heart else {
+                    self.navigate_to_random_point(kwd, id, time, rng);
+                    return;
+                };
+                // Отрицательная цель в Java не имеет пути; в Rust тайл —
+                // u16, поэтому просто не создаём навигацию.
+                let (Ok(target_x), Ok(target_y)) =
+                    (u16::try_from(heart_x - 2), u16::try_from(heart_y - 2))
+                else {
+                    return;
+                };
+                let request = RouteRequest { target: (target_x, target_y), face: None, work_position: None };
+                self.navigate_creature(kwd, id, request, time);
+            }
         }
     }
 
@@ -940,7 +1006,9 @@ impl World {
     }
 
     /// `CreatureController.attackDoor`: удар по соседней двери тем же уроном
-    /// и с той же перезарядкой, что и ближний удар по существу. Урон копится
+    /// и с той же перезарядкой, что и ближний удар по существу. Как и в Java,
+    /// существо переходит в `MELEE_ATTACK` (анимация замаха), после которого
+    /// `MELEE_ATTACK.update` возвращает его в `FIGHT`/`IDLE`. Урон копится
     /// в `Damage` двери и применяется в `HealthSystem`.
     pub(super) fn attack_door_now(&mut self, id: WorldCreatureId, door_id: WorldDoorId, time: f64) {
         let melee = self.creatures[id.0].melee;
@@ -956,12 +1024,28 @@ impl World {
             return;
         }
         self.creatures[id.0].melee = MeleeAttack { started_at: Some(time), ..melee };
+        // `stateMachine.changeState(MELEE_ATTACK)`: enter пуст, но `exit`
+        // прежнего состояния нужен. Как `DefaultStateMachine`, повторный вход
+        // в то же состояние — no-op. Время входа ставим сразу, иначе
+        // `melee_attack_update` в этом же такте увидит старый
+        // `state_started_at` и сбросит замах в `FIGHT` до его начала.
+        if self.creatures[id.0].ai_state != Some(AiState::MeleeAttack) {
+            self.creatures[id.0].exit_state();
+            let creature = &mut self.creatures[id.0];
+            creature.ai_state = Some(AiState::MeleeAttack);
+            creature.state_started_at = time;
+        }
         self.damage_door(door_id, melee.damage);
     }
 
     /// Удар по двери повторяется, пока она рядом и жива; перезарядка — из
     /// тех же полей `MeleeAttack`, что и у боя с существом.
     pub(super) fn update_door_attack(&mut self, id: WorldCreatureId, time: f64) {
+        // Замах уже играет: повторный удар — только после возврата в
+        // `FIGHT`/`IDLE`, как в Java (`attackDoor` из этих состояний).
+        if self.creatures[id.0].ai_state == Some(AiState::MeleeAttack) {
+            return;
+        }
         let Some(door_id) = self.creatures[id.0].attack_door else { return };
         let Some(door) = self.door(door_id) else {
             self.creatures[id.0].attack_door = None;
@@ -1085,9 +1169,14 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::research_work::AiState;
+    use crate::world::RoomInstance;
+    use ok_assets::kwd::catalog2::Door as DoorDef;
     use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
     use ok_assets::kwd::terrain::terrain_flag;
-    use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
+    use ok_assets::kwd::things::{
+        thing_creature_flag, CreatureThing, DoorThing, KeeperCreature, Thing,
+    };
     use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
 
     const WIDTH: u16 = 14;
@@ -1096,6 +1185,42 @@ mod tests {
     /// Карта 14×8 из пола; `starts` — (владелец, x, z). Все существа одного
     /// вида, поэтому стороны различаются только владельцем.
     fn fixture(starts: &[(u8, u16, u16)]) -> (KwdFile, World) {
+        fixture_with_door(starts, None)
+    }
+
+    /// Как [`fixture`], но с построенной дверью на тайле `door`.
+    fn fixture_with_door(
+        starts: &[(u8, u16, u16)],
+        door: Option<(u16, u16)>,
+    ) -> (KwdFile, World) {
+        let mut things: Vec<Thing> = starts
+            .iter()
+            .map(|&(owner, x, z)| {
+                Thing::KeeperCreature(KeeperCreature {
+                    player_id: owner,
+                    base: CreatureThing {
+                        creature_id: 1,
+                        pos_x: i32::from(x),
+                        pos_y: i32::from(z),
+                        level: 1,
+                        initial_health: 100,
+                        flags: thing_creature_flag::WILL_FIGHT,
+                        ..CreatureThing::default()
+                    },
+                    ..KeeperCreature::default()
+                })
+            })
+            .collect();
+        if let Some((x, y)) = door {
+            things.push(Thing::Door(DoorThing {
+                pos_x: i32::from(x),
+                pos_y: i32::from(y),
+                door_id: 1,
+                player_id: 3,
+                flag: 0,
+                ..DoorThing::default()
+            }));
+        }
         let kwd = KwdFile {
             level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
             map: Some(GameMap {
@@ -1123,6 +1248,19 @@ mod tests {
                 )]
                 .into(),
             ),
+            // Баррикада (`IS_BARRICADE`): не требует стен, чтобы дверь стояла.
+            doors: door.map(|_| {
+                [(
+                    1,
+                    DoorDef {
+                        door_id: 1,
+                        health: 100,
+                        flags: 0x0040,
+                        ..DoorDef::default()
+                    },
+                )]
+                .into()
+            }),
             creatures: Some(
                 [(
                     1,
@@ -1143,30 +1281,39 @@ mod tests {
                 )]
                 .into(),
             ),
-            things: Some(
-                starts
-                    .iter()
-                    .map(|&(owner, x, z)| {
-                        Thing::KeeperCreature(KeeperCreature {
-                            player_id: owner,
-                            base: CreatureThing {
-                                creature_id: 1,
-                                pos_x: i32::from(x),
-                                pos_y: i32::from(z),
-                                level: 1,
-                                initial_health: 100,
-                                flags: thing_creature_flag::WILL_FIGHT,
-                                ..CreatureThing::default()
-                            },
-                            ..KeeperCreature::default()
-                        })
-                    })
-                    .collect(),
-            ),
+            things: Some(things),
             ..KwdFile::default()
         };
         let world = World::new(&kwd, &[3, 4]).expect("world");
         (kwd, world)
+    }
+
+    /// Живая комната на тайле: `isNearOwnHeart` требует неразрушенную комнату
+    /// в точке Сердца.
+    fn add_room(world: &mut World, point: (u16, u16), owner_id: u8) {
+        let index = world.rooms.len() as u32;
+        world.rooms.push(RoomInstance {
+            room_id: 5,
+            terrain_id: 1,
+            has_thing: false,
+            direction: None,
+            initial_health: 100,
+            coordinates: vec![point],
+            owner_id,
+            health: 100,
+            max_health: 100,
+            destroyed: false,
+            wall_sections: Vec::new(),
+        });
+        world.tile_mut(point.0, point.1).unwrap().room_id = Some(index);
+    }
+
+    fn set_heart(world: &mut World, owner_id: u8, point: (i32, i32)) {
+        world
+            .research
+            .keeper_mut(owner_id)
+            .expect("keeper")
+            .set_dungeon_heart_location(Some(point));
     }
 
     /// C4: удалённый (`removed`) труп не занимает слот ближнего боя.
@@ -1237,5 +1384,76 @@ mod tests {
         assert!(world.creatures_in_notice_range(us).contains(&other));
         world.creatures[other.0].removed = true;
         assert!(!world.creatures_in_notice_range(us).contains(&other));
+    }
+
+    /// C9: не-боец в 10 тайлах от своего живого Сердца при угрозе выше
+    /// страха не бежит (радиус 13²), а после разрушения комнаты — бежит.
+    #[test]
+    fn non_fighter_stands_ground_near_own_heart() {
+        let (kwd, mut world) = fixture(&[(3, 12, 2), (4, 12, 4)]);
+        let us = WorldCreatureId(0);
+        let enemy = WorldCreatureId(1);
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+        world.creatures[enemy.0].threat = 100;
+        world.creatures[enemy.0].attack_target = Some(us);
+        set_heart(&mut world, 3, (2, 2));
+        add_room(&mut world, (2, 2), 3);
+        let mut rng = JavaRandom::new(0);
+
+        // 10 тайлов по Чебышёву: 10² < 13², Сердце живо.
+        assert!(!world.should_flee_or_attack(&kwd, us, def, 1.0, &mut rng));
+        assert_ne!(world.creatures[us.0].ai_state, Some(AiState::Flee));
+
+        // Разрушенная комната Сердца — не укрытие.
+        let room = world.tile(2, 2).unwrap().room_id.unwrap();
+        world.rooms[room as usize].destroyed = true;
+        assert!(world.should_flee_or_attack(&kwd, us, def, 2.0, &mut rng));
+        assert_eq!(world.creatures[us.0].ai_state, Some(AiState::Flee));
+    }
+
+    /// C10: `fightThreat` умножается на `min(chebyshev_to_heart, 10)/10`.
+    #[test]
+    fn fight_threat_is_lighter_near_own_heart() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
+        let us = WorldCreatureId(0);
+        world.creatures[1].threat = 30;
+        world.creatures[1].attack_target = Some(us);
+
+        set_heart(&mut world, 3, (13, 7));
+        assert_eq!(world.fight_threat(&kwd, us), 30);
+
+        // На тайле Сердца угроза умножается на 0.
+        set_heart(&mut world, 3, (2, 2));
+        assert_eq!(world.fight_threat(&kwd, us), 0);
+    }
+
+    /// C11: без угрозы бегство целится в `heart.x-2, heart.y-2`.
+    #[test]
+    fn flee_without_threat_heads_to_heart_offset() {
+        let (kwd, mut world) = fixture(&[(3, 7, 4)]);
+        set_heart(&mut world, 3, (5, 4));
+        let mut rng = JavaRandom::new(0);
+
+        world.flee(&kwd, WorldCreatureId(0), 1.0, &mut rng);
+
+        let navigation = world.creatures[0].navigation().expect("path to heart");
+        assert_eq!(navigation.target, (3, 2));
+    }
+
+    /// C19: удар по двери переводит в `MELEE_ATTACK`, а после замаха —
+    /// в `FIGHT`, как у удара по существу.
+    #[test]
+    fn attack_door_enters_melee_attack_and_resets_to_fight() {
+        let (kwd, mut world) = fixture_with_door(&[(3, 2, 2)], Some((5, 5)));
+        let id = WorldCreatureId(0);
+        let door = world.doors_at((5, 5)).next().expect("door").0;
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+
+        world.attack_door_now(id, door, 1.0);
+        assert_eq!(world.creatures[id.0].ai_state, Some(AiState::MeleeAttack));
+
+        let mut rng = JavaRandom::new(0);
+        world.melee_attack_update(&kwd, id, def, 100.0, &mut rng);
+        assert_eq!(world.creatures[id.0].ai_state, Some(AiState::Fight));
     }
 }
