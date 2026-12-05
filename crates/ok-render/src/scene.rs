@@ -22,7 +22,7 @@ use crate::cursor::{self, CursorKind, CursorManager};
 use crate::d3d9;
 use crate::d3d9::CursorDraw;
 use crate::mesh_cache::{MeshCache, MeshData};
-use crate::player_camera::{camera_mode, CameraPreset, PlayerCamera};
+use crate::player_camera::{camera_mode, CameraPreset, CameraSettings, PlayerCamera};
 use crate::room_floor;
 use crate::room_wall;
 use crate::tex_cache::TextureCache;
@@ -49,10 +49,79 @@ use ok_game::world::{
 const ZOOM_SPEED: f32 = 20.0;
 const MOVE_SPEED: f32 = 10.0;
 const ROTATION_SPEED: f32 = 4.0;
+/// `PlayerCameraState.ZOOM_MOUSE`.
+const ZOOM_MOUSE: f32 = 0.08;
+/// `PlayerCameraState.EDGE_SCROLL_MARGIN`.
+const EDGE_SCROLL_MARGIN: f64 = 5.0;
+/// Знаки edge-scroll как в Java (`PlayerCameraState:359-369`):
+/// x < margin -> `move(+d, 0)`, x >= width-margin -> `move(-d, 0)`,
+/// y < margin -> `move(0, -d)`, y >= height-margin -> `move(0, +d)`.
+///
+/// НЕ меняйте без подтверждения на живой игре: пользователь сообщил, что
+/// при этих знаках панорама идёт от курсора. `false` только для проверки
+/// обратной гипотезы (знаки инвертируются).
+const JAVA_SIGNS: bool = true;
 const CAMERA_MODE_BLEND_TIME: f32 = 0.5;
 const LOCAL_PLAYER: u8 = KEEPER1_ID as u8;
 /// `MapViewController.TAG_OVERLAY`.
 pub(crate) const TAG_BLUE: u32 = 0xff3f40ff;
+
+/// Диагональ: Java вызывает `camera.move(dx, 0)` и `camera.move(0, dz)`
+/// отдельно, потому что `move` применяет только одну ось.
+fn move_camera_axes(camera: &mut PlayerCamera, dx: f32, dz: f32) {
+    if dx != 0.0 {
+        camera.r#move(dx, 0.0);
+    }
+    if dz != 0.0 {
+        camera.r#move(0.0, dz);
+    }
+}
+
+/// Дельта edge-scroll для позиции курсора. Знаки соответствуют Java при
+/// `java_signs == true`; выход за окно движения не даёт.
+fn edge_scroll_delta(
+    cursor_x: f64,
+    cursor_y: f64,
+    width: f64,
+    height: f64,
+    distance: f32,
+    java_signs: bool,
+) -> (f32, f32) {
+    if width <= 0.0 || height <= 0.0 {
+        return (0.0, 0.0);
+    }
+    // Java: координаты за пределами окна игнорируются целиком.
+    if cursor_x < 0.0 || cursor_x >= width || cursor_y < 0.0 || cursor_y >= height {
+        return (0.0, 0.0);
+    }
+    let mut dx = 0.0;
+    let mut dz = 0.0;
+    if cursor_x < EDGE_SCROLL_MARGIN {
+        dx = distance;
+    } else if cursor_x >= width - EDGE_SCROLL_MARGIN {
+        dx = -distance;
+    }
+    if cursor_y < EDGE_SCROLL_MARGIN {
+        dz = -distance;
+    } else if cursor_y >= height - EDGE_SCROLL_MARGIN {
+        dz = distance;
+    }
+    if !java_signs {
+        dx = -dx;
+        dz = -dz;
+    }
+    (dx, dz)
+}
+
+/// D1: `world.drop` забирает предмет из руки. Если мир вернул `false`,
+/// предмет не принят и должен вернуться в руку (Java его не теряет).
+fn hand_after_drop<T>(object: T, dropped: bool) -> Option<T> {
+    if dropped {
+        None
+    } else {
+        Some(object)
+    }
+}
 
 /// Приложение мира.
 struct App {
@@ -69,6 +138,9 @@ struct App {
     static_phase: (bool, bool),
     /// Порт `PlayerCamera` с пресетом GAME из уровня.
     camera: PlayerCamera,
+    /// Порт настроек `PlayerCameraState` (`Settings.java`): чувствительность,
+    /// инверсия, скорость прокрутки. Пока нет UI настроек — дефолты Java.
+    camera_settings: CameraSettings,
     pressed: HashSet<PhysicalKey>,
     cursor: Option<PhysicalPosition<f64>>,
     /// Рука-курсор из `Data/Sprite.WAD` (ленивая загрузка PNG).
@@ -1290,12 +1362,17 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 // Порт CAMERA_MOUSE_ZOOM_*: value = MOUSE_SENSITIVITY *
-                // ZOOM_MOUSE (0.08), затем camera.zoom(value * ZOOM_SPEED 20).
+                // ZOOM_MOUSE (0.08), MOUSE_INVERT меняет знак, затем
+                // camera.zoom(value * ZOOM_SPEED 20).
                 let lines = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y,
                     winit::event::MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 120.0,
                 };
-                self.camera.zoom(lines * 0.08 * 20.0);
+                let mut value = lines * self.camera_settings.mouse_sensitivity * ZOOM_MOUSE;
+                if self.camera_settings.mouse_invert {
+                    value = -value;
+                }
+                self.camera.zoom(value * ZOOM_SPEED);
             }
             WindowEvent::CursorMoved { position, .. } => {
                 // Порт CAMERA_MOUSE_ROTATE: средняя кнопка + движение мыши.
@@ -1311,13 +1388,20 @@ impl ApplicationHandler for App {
                             key(KeyCode::ShiftLeft) || key(KeyCode::ShiftRight);
                         let ctrl =
                             key(KeyCode::ControlLeft) || key(KeyCode::ControlRight);
-                        // Порт value * MOUSE_SENSITIVITY(1.0) * 2.
-                        let angle = 2.0 * 0.005;
+                        // Порт `value * MOUSE_SENSITIVITY * 2`; 0.005 —
+                        // перевод пикселей в значение Java-события.
+                        let angle = 2.0 * 0.005 * self.camera_settings.mouse_sensitivity;
                         if !shift {
                             self.camera.rotate_around(dx * angle);
                         }
                         if !ctrl {
-                            self.camera.pitch_around(-dy * angle);
+                            // Порт `MOUSE_INVERT`: знак наклона меняется.
+                            let pitch_angle = if self.camera_settings.mouse_invert {
+                                -angle
+                            } else {
+                                angle
+                            };
+                            self.camera.pitch_around(-dy * pitch_angle);
                         }
                     }
                 }
@@ -1544,11 +1628,22 @@ impl App {
         // `EntityViewControl:157-159` возвращает null. Поэтому для не-золота
         // `DROP_THING` не проигрываем.
         let is_gold = object.loose_gold.is_some();
-        if let Some(world) = &mut self.world {
-            // `point` уже прошёл проверку границ в `map_point`.
-            let dropped = world.drop_hand_object_at(object, point);
+        let Some(world) = &mut self.world else {
+            // Мира ещё нет — предмет не принят, возвращаем в руку.
+            self.hand_object = Some(object);
+            return;
+        };
+        // D1: `drop` забирает предмет; на `false` мир его не принял.
+        // Клонируем, чтобы исходный предмет можно было вернуть в руку.
+        let dropped = world.drop_hand_object_at_for_player(
+            object.clone(),
+            point,
+            LOCAL_PLAYER,
+        );
+        self.hand_object = hand_after_drop(object, dropped);
+        if dropped {
             // Java играет реакцию после успешного `drop` (848-851).
-            if dropped && is_gold {
+            if is_gold {
                 self.reaction = Some((CursorKind::DropGold, Instant::now()));
             }
             self.static_scene = None;
@@ -1598,40 +1693,25 @@ impl App {
     }
 
     /// Порт `PlayerCameraState.updateEdgeScroll`: курсор у края окна
-    /// двигает камеру. Маргин 5 px, скорость `MOVE_SPEED * SCROLL_SPEED`.
+    /// двигает камеру. Маргин 5 px, скорость
+    /// `MOVE_SPEED * SCROLL_SPEED`; оси двигаются раздельными вызовами.
     fn update_edge_scroll(&mut self, dt: f32) {
         let Some(cursor) = self.cursor else { return };
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
         let (width, height) = (size.width as f64, size.height as f64);
-        if width <= 0.0 || height <= 0.0 {
-            return;
-        }
-        // Вне окна — не скроллим (Java: координаты за пределами игнорируются).
-        if cursor.x < 0.0 || cursor.x >= width || cursor.y < 0.0 || cursor.y >= height {
-            return;
-        }
-        const EDGE_SCROLL_MARGIN: f64 = 5.0;
-        // MOVE_SPEED 10 × SCROLL_SPEED 1.
-        let distance = dt * 10.0;
-        let mut dx = 0.0;
-        let mut dz = 0.0;
-        // Направления выверены на живой игре: камера должна идти за рукой
-        // (верхний край — вперёд, правый — вправо). В Java-коде движения
-        // камеры инвертированы относительно экранных осей.
-        if cursor.x < EDGE_SCROLL_MARGIN {
-            dx -= distance;
-        } else if cursor.x >= width - EDGE_SCROLL_MARGIN {
-            dx += distance;
-        }
-        if cursor.y < EDGE_SCROLL_MARGIN {
-            dz += distance;
-        } else if cursor.y >= height - EDGE_SCROLL_MARGIN {
-            dz -= distance;
-        }
-        if dx != 0.0 || dz != 0.0 {
-            self.camera.r#move(dx, dz);
-        }
+        // Порт `getMoveSpeed()`: MOVE_SPEED * SCROLL_SPEED.
+        let distance = dt * MOVE_SPEED * self.camera_settings.scroll_speed;
+        let (dx, dz) = edge_scroll_delta(
+            cursor.x,
+            cursor.y,
+            width,
+            height,
+            distance,
+            JAVA_SIGNS,
+        );
+        // Java вызывает move(dx, 0) и move(0, dz) отдельно.
+        move_camera_axes(&mut self.camera, dx, dz);
     }
 
     /// Порт `PlayerCameraState.onAnalog` для удержания клавиш.
@@ -1671,7 +1751,16 @@ impl App {
             }
         }
         // Ctrl+A/D — поворот, Ctrl+W/S — зум (Setting.CAMERA_ROTATE_* / ZOOM_*).
+        // Ctrl+Insert / Ctrl+PageUp — биндинги Java `ROLL_CAMERA_LEFT` и
+        // `YAW_CAMERA_LEFT` (`Settings.java:153-156`,
+        // `PlayerCameraState:603-607`).
         if ctrl {
+            if key(KeyCode::Insert) {
+                self.camera.roll(-dt * ROTATION_SPEED);
+            }
+            if key(KeyCode::PageUp) {
+                self.camera.rotate_around(-dt * ROTATION_SPEED);
+            }
             if key(KeyCode::KeyA) {
                 self.camera.rotate_around(-dt * ROTATION_SPEED);
             }
@@ -1687,25 +1776,25 @@ impl App {
             return;
         }
 
-        // Порт Setting.CAMERA_UP/DOWN/LEFT/RIGHT.
-        // Java зовёт move() на каждую клавишу; move() применяет dx или dz.
+        // Порт Setting.CAMERA_UP/DOWN/LEFT/RIGHT: скорость — `getMoveSpeed()`
+        // (`MOVE_SPEED * SCROLL_SPEED`). Java зовёт move() на каждую клавишу;
+        // `move()` применяет dx или dz, поэтому диагональ — два вызова.
+        let step = dt * MOVE_SPEED * self.camera_settings.scroll_speed;
         let mut dx = 0.0;
         let mut dz = 0.0;
         if key(KeyCode::KeyW) {
-            dz += dt * MOVE_SPEED;
+            dz += step;
         }
         if key(KeyCode::KeyS) {
-            dz -= dt * MOVE_SPEED;
+            dz -= step;
         }
         if key(KeyCode::KeyA) {
-            dx += dt * MOVE_SPEED;
+            dx += step;
         }
         if key(KeyCode::KeyD) {
-            dx -= dt * MOVE_SPEED;
+            dx -= step;
         }
-        if dx != 0.0 || dz != 0.0 {
-            self.camera.r#move(dx, dz);
-        }
+        move_camera_axes(&mut self.camera, dx, dz);
     }
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
@@ -1923,6 +2012,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn edge_scroll_axes_are_independent_and_java_signed() {
+        // N5: углы окна дают ненулевые дельты по обеим осям, знаки — Java.
+        let top_left = edge_scroll_delta(2.0, 2.0, 100.0, 100.0, 1.0, true);
+        assert!(top_left.0 > 0.0 && top_left.1 < 0.0, "{top_left:?}");
+        let bottom_right = edge_scroll_delta(99.0, 99.0, 100.0, 100.0, 1.0, true);
+        assert!(bottom_right.0 < 0.0 && bottom_right.1 > 0.0, "{bottom_right:?}");
+        // Вне окна — без движения (как Java).
+        assert_eq!(
+            edge_scroll_delta(-1.0, 50.0, 100.0, 100.0, 1.0, true),
+            (0.0, 0.0)
+        );
+        // Конфигурация обратных знаков.
+        assert_eq!(
+            edge_scroll_delta(2.0, 2.0, 100.0, 100.0, 1.0, false),
+            (-1.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn failed_drop_keeps_object_in_hand() {
+        // D1: invalid drop (мир вернул false) не теряет предмет.
+        assert_eq!(hand_after_drop(7u32, false), Some(7));
+        assert_eq!(hand_after_drop(7u32, true), None);
+    }
+
+    #[test]
+    fn separate_axes_change_both_coordinates() {
+        // N5: диагональ через раздельные вызовы меняет и X, и Z взгляда.
+        let mut cam = PlayerCamera::new(CameraPreset::default(), [61.0, 61.0]);
+        cam.set_look_at([30.0, 30.0]);
+        let before = cam.look_at_point();
+        // При yaw камеры по умолчанию оси left и cross(left, Y) имеют разные
+        // знаки по X, поэтому берём разные величины (иначе X компенсируется).
+        move_camera_axes(&mut cam, 2.0, 1.0);
+        let after = cam.look_at_point();
+        assert!((after[0] - before[0]).abs() > 1e-4, "x: {before:?} -> {after:?}");
+        assert!((after[1] - before[1]).abs() > 1e-4, "z: {before:?} -> {after:?}");
+    }
+
+    #[test]
     fn cursor_follows_interaction_state() {
         let empty = PointedCursorState::default();
         assert_eq!(cursor_kind(None, false, empty, false), CursorKind::Idle);
@@ -1992,6 +2121,7 @@ pub fn run(
         static_scene: None,
         static_phase: (false, false),
         camera: PlayerCamera::new(CameraPreset::default(), [1.0, 1.0]),
+        camera_settings: CameraSettings::default(),
         pressed: HashSet::new(),
         cursor: None,
         cursors,

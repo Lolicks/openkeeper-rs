@@ -20,6 +20,44 @@ const MAX_PITCH_DIRECTION_Y: f32 = -0.2;
 /// Порт `WorldUtils.TILE_WIDTH`.
 const TILE_WIDTH: f32 = 1.0;
 
+/// Порт `FastMath.clamp`: в отличие от `f32::clamp` не паникует, если
+/// `min > max` (безусловная замена из `PlayerCameraState`).
+#[inline]
+fn fast_math_clamp(value: f32, min: f32, max: f32) -> f32 {
+    if value < min {
+        min
+    } else if value > max {
+        max
+    } else {
+        value
+    }
+}
+
+/// Порт пользовательских настроек `PlayerCameraState` (`Settings.java`).
+///
+/// Пока в порте нет экрана/файла настроек, поэтому значения — дефолты Java:
+/// `MOUSE_SENSITIVITY = 1.0`, `MOUSE_INVERT = false`, `SCROLL_SPEED = 1.0`
+/// (`Settings.java:163-166`). Все формулы движения/обзора берут их отсюда.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraSettings {
+    /// `Setting.MOUSE_SENSITIVITY`.
+    pub mouse_sensitivity: f32,
+    /// `Setting.MOUSE_INVERT`: инвертирует наклон и колесо зума.
+    pub mouse_invert: bool,
+    /// `Setting.SCROLL_SPEED`: множитель скорости edge-scroll и клавиш.
+    pub scroll_speed: f32,
+}
+
+impl Default for CameraSettings {
+    fn default() -> Self {
+        Self {
+            mouse_sensitivity: 1.0,
+            mouse_invert: false,
+            scroll_speed: 1.0,
+        }
+    }
+}
+
 /// Порт `PlayerCamera.LENS_FOV_SCALE`:
 /// `FastMath.tan(0.25f) * 2f`. В Rust `f32::tan` не const, поэтому функция.
 #[inline]
@@ -376,7 +414,12 @@ impl PlayerCamera {
         let from_lens = self.lens;
         let to_lens = mode.lens;
         let from_height = self.eye[1];
-        let to_height = (from_height * to_lens / from_lens).clamp(mode.zoom_min, mode.zoom_max);
+        // Порт `FastMath.clamp`: при `zoom_min > zoom_max` Java не падает.
+        let to_height = fast_math_clamp(
+            from_height * to_lens / from_lens,
+            mode.zoom_min,
+            mode.zoom_max,
+        );
         let from_focus_height = self.focus_height;
         let to_focus_height = mode.focus_height;
 
@@ -718,5 +761,46 @@ mod tests {
         let look = cam.look_at_point();
         assert!((look[0] - 30.0).abs() < 1e-3);
         assert!((look[1] - 30.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn clamp_does_not_panic_when_zoom_bounds_are_inverted() {
+        // N13: Java `FastMath.clamp(value, min, max)` не бросает исключение
+        // при min > max; Rust `f32::clamp` паниковал.
+        assert_eq!(fast_math_clamp(10.0, 30.0, 3.0), 30.0);
+        assert_eq!(fast_math_clamp(50.0, 30.0, 3.0), 3.0);
+
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+        let mut inverted = alcatraz_preset();
+        inverted.zoom_min = 30.0;
+        inverted.zoom_max = 3.0;
+        // Не должно паниковать.
+        cam.switch_to(inverted, 0.5);
+        cam.update(0.5);
+        assert!(cam.get_height().is_finite());
+    }
+
+    #[test]
+    fn diagonal_requires_separate_move_calls() {
+        // N5: `move(dx, dz)` применяет только одну ось; диагональ — два вызова.
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+        cam.set_look_at([30.0, 30.0]);
+        let before = cam.look_at_point();
+
+        let mut diagonal = cam.clone();
+        diagonal.r#move(2.0, 0.0);
+        diagonal.r#move(0.0, 1.0);
+
+        let mut single = cam.clone();
+        single.r#move(2.0, 1.0);
+
+        assert_ne!(diagonal.look_at_point(), before);
+        assert_ne!(diagonal.look_at_point(), single.look_at_point());
+        assert!(
+            (diagonal.look_at_point()[0] - before[0]).abs() > 1e-4
+                && (diagonal.look_at_point()[1] - before[1]).abs() > 1e-4,
+            "диагональ должна менять обе координаты: {:?}",
+            diagonal.look_at_point()
+        );
     }
 }

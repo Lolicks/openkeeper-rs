@@ -62,6 +62,10 @@ pub struct WorldDoor {
     damage: i32,
     /// Дверь не поворачивается, когда теряет стену с одной из сторон.
     support: Support,
+    /// Порт `DoorsController.loadDoor`: поворот модели по стенам
+    /// (`0` — восток-запад, `-HALF_PI` — север-юг). Считается по стенам
+    /// ДО проверки `IS_BARRICADE`, поэтому баррикада тоже получает поворот.
+    rotation: f32,
 }
 
 impl WorldDoor {
@@ -81,10 +85,7 @@ impl WorldDoor {
     /// Дверь между стенами север-юг повёрнута на `-FastMath.HALF_PI`,
     /// иначе — 0 (восток-запад).
     pub fn rotation(&self) -> f32 {
-        match self.support {
-            Support::NorthSouth => -std::f32::consts::FRAC_PI_2,
-            _ => 0.0,
-        }
+        self.rotation
     }
 }
 
@@ -126,11 +127,20 @@ impl World {
         if !self.players.contains(&owner_id) {
             return None;
         }
+        // Порт `DoorsController.loadDoor`: поворот считается по стенам до
+        // проверки `IS_BARRICADE` — баррикада между N/S стенами тоже
+        // повёрнута на -HALF_PI.
+        let between_east_west = Support::EastWest.stands(self, kwd, point);
+        let between_north_south = Support::NorthSouth.stands(self, kwd, point);
+        let rotation = if !between_east_west && between_north_south {
+            -std::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        };
         let support = if definition.flags & IS_BARRICADE != 0 {
+            // Баррикаде стены не нужны, но поворот по ним уже вычислен.
             Support::Free
-        } else if !Support::EastWest.stands(self, kwd, point)
-            && Support::NorthSouth.stands(self, kwd, point)
-        {
+        } else if !between_east_west && between_north_south {
             Support::NorthSouth
         } else {
             Support::EastWest
@@ -152,6 +162,7 @@ impl World {
             regeneration_time: None,
             damage: 0,
             support,
+            rotation,
         };
         if !door.stands(self, kwd) {
             return None;
@@ -333,5 +344,130 @@ impl World {
         for id in fallen {
             self.remove_door(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use ok_assets::kwd::catalog::Player;
+    use ok_assets::kwd::catalog2::Door;
+    use ok_assets::kwd::terrain::Terrain;
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, Tile};
+
+    use crate::world::NEUTRAL_PLAYER_ID;
+
+    const ROCK: u8 = 1;
+    const LAND: u8 = 2;
+    const DOOR_ID: u8 = 1;
+    const PLAYER: u8 = 3;
+
+    fn terrain(terrain_id: u8, flags: u32, max_health_type: u8, destroyed: u8) -> Terrain {
+        Terrain {
+            terrain_id,
+            flags,
+            max_health_type_terrain_id: max_health_type,
+            destroyed_type_terrain_id: destroyed,
+            starting_health: 100,
+            max_health: 100,
+            ..Terrain::default()
+        }
+    }
+
+    /// 5×3: тайл двери (2, 1) — своя земля; `walls` — SOLID-скалы.
+    fn door_world(door_flags: u32, walls: &[(u16, u16)]) -> (KwdFile, World) {
+        let width = 5u16;
+        let height = 3u16;
+        let mut tiles = Vec::with_capacity(usize::from(width * height));
+        for y in 0..height {
+            for x in 0..width {
+                let solid = walls.contains(&(x, y));
+                tiles.push(Tile {
+                    terrain_id: if solid { ROCK } else { LAND },
+                    player_id: if solid { NEUTRAL_PLAYER_ID } else { PLAYER },
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                });
+            }
+        }
+        let terrains: BTreeMap<u8, Terrain> = [
+            (ROCK, terrain(ROCK, terrain_flag::SOLID, ROCK, ROCK)),
+            (LAND, terrain(LAND, terrain_flag::OWNABLE, LAND, ROCK)),
+        ]
+        .into_iter()
+        .collect();
+        let kwd = KwdFile {
+            map: Some(GameMap {
+                width: u32::from(width),
+                height: u32::from(height),
+                tiles,
+            }),
+            terrain_tiles: Some(terrains),
+            players: Some(
+                [(
+                    PLAYER,
+                    Player {
+                        player_id: PLAYER,
+                        ..Player::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            doors: Some(
+                [(
+                    DOOR_ID,
+                    Door {
+                        flags: door_flags,
+                        health: 100,
+                        door_id: DOOR_ID,
+                        ..Door::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[PLAYER]).expect("world");
+        (kwd, world)
+    }
+
+    #[test]
+    fn barricade_rotation_uses_walls_before_is_barricade() {
+        // N8: баррикада между N/S стенами повёрнута на -HALF_PI, хотя для
+        // стоек ей стены не нужны (`Support::Free`).
+        let (kwd, mut world) = door_world(IS_BARRICADE, &[(2, 0), (2, 2)]);
+        let id = world
+            .insert_door(&kwd, (2, 1), DOOR_ID, PLAYER, false, false)
+            .expect("barricade between N/S walls");
+        let door = world.door(id).expect("door");
+        assert!(matches!(door.support, Support::Free));
+        assert!(
+            (door.rotation() + std::f32::consts::FRAC_PI_2).abs() < 1e-6,
+            "rotation={}",
+            door.rotation()
+        );
+
+        // Баррикада между E/W стенами — поворот 0.
+        let (kwd, mut world) = door_world(IS_BARRICADE, &[(1, 1), (3, 1)]);
+        let id = world
+            .insert_door(&kwd, (2, 1), DOOR_ID, PLAYER, false, false)
+            .expect("barricade between E/W walls");
+        let door = world.door(id).expect("door");
+        assert_eq!(door.rotation(), 0.0);
+    }
+
+    #[test]
+    fn regular_door_rotation_matches_walls() {
+        let (kwd, mut world) = door_world(0, &[(2, 0), (2, 2)]);
+        let id = world
+            .insert_door(&kwd, (2, 1), DOOR_ID, PLAYER, false, false)
+            .expect("door between N/S walls");
+        let door = world.door(id).expect("door");
+        assert!(matches!(door.support, Support::NorthSouth));
+        assert!((door.rotation() + std::f32::consts::FRAC_PI_2).abs() < 1e-6);
     }
 }
