@@ -94,6 +94,8 @@ impl World {
         self.tick_slap(kwd, tpf);
         // HealthSystem идёт после PayDaySystem и до PlayerSpellbookSystem
         self.tick_health(kwd, time, tpf);
+        // GameLoopManager: KeeperDefeatSystem после HealthSystem и до DeathSystem.
+        self.tick_defeat(kwd, time);
         // GameLoopManager: DeathSystem после HealthSystem.
         self.tick_death(kwd);
         self.tick_stored_books();
