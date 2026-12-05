@@ -387,7 +387,9 @@ fn replay(fields: &[&str]) -> String {
     let lair_room = world.tile(rect[0], rect[1]).unwrap().room_id.unwrap();
     let library_room = research.then(|| world.tile(2, 2).unwrap().room_id.unwrap());
     let mut events = vec![format!("max={}", world.lair(lair_room).unwrap().max_capacity())];
-    let mut simulation = LevelSimulation::new(&world, fields[1].parse().unwrap());
+    // Java `MoodParityTest` не тикал `CreatureFallSystem`: существо с `Leave`
+    // остаётся помеченным `:fall` до конца прогона, без удаления из мира.
+    let mut simulation = LevelSimulation::without_falls(&world, fields[1].parse().unwrap());
     let mut previous = String::new();
     let mut descriptions: Vec<String> = Vec::new();
     // Ровно `ticks` тактов логики: конец отрезка — на такте, а не после него

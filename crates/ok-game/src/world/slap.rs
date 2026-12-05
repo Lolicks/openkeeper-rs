@@ -63,6 +63,26 @@ impl World {
                 .creature_slapped_id(creature_id);
         }
 
+        // `CreatureController.processTick`: новый `Slapped` будит
+        // `interruptWork` — рабочий в `WORK` бросает дело и уходит в `IDLE`.
+        let in_work = {
+            let creature = &self.creatures[id.0];
+            creature.worker
+                && (creature.ai_state == Some(AiState::Work)
+                    || creature.dig_work.is_some()
+                    || self.gold_work.contains_key(&id))
+        };
+        if in_work {
+            let creature = &mut self.creatures[id.0];
+            // WORK.exit: снять задачу; IDLE.enter: перезапросить работу.
+            creature.exit_state();
+            creature.clear_tasks();
+            creature.dig_work = None;
+            creature.ai_state = Some(AiState::Idle);
+            creature.worker_lost_task = true;
+            self.gold_work.remove(&id);
+        }
+
         let creature = &mut self.creatures[id.0];
         if damage != 0 {
             creature.add_damage(damage);
@@ -389,5 +409,29 @@ mod tests {
             Vec::<String>::new(),
             "Slap trace mismatches (Rust)"
         );
+    }
+
+    /// C7: `interruptWork` — новый шлепок снимает задачу рабочего и
+    /// переводит его из `WORK` в `IDLE`.
+    #[test]
+    fn slap_interrupts_worker_work() {
+        let (_kwd, mut world) = world();
+        let id = WorldCreatureId(0);
+        {
+            let creature = &mut world.creatures[id.0];
+            creature.worker = true;
+            creature.sleep = None;
+            creature.ai_state = Some(AiState::Work);
+            creature.research_work =
+                Some(crate::world::research_work::test_research_work(true));
+        }
+
+        assert!(world.slap_creature(id));
+
+        let creature = &world.creatures[id.0];
+        assert_eq!(creature.ai_state(), Some(AiState::Idle));
+        assert!(creature.research_work.is_none());
+        assert!(creature.dig_work.is_none());
+        assert!(creature.worker_lost_task);
     }
 }

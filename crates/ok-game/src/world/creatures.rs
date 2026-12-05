@@ -1,11 +1,12 @@
 //! Начальное состояние расставленных существ и управление движением.
 
-use ok_assets::kwd::creatures::creature_flag;
+use ok_assets::kwd::creatures::{animation_type, creature_flag};
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::{thing_creature_flag, thing_creature_flag2, CreatureThing, Thing};
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
+use super::research_work::AiState;
 use super::{DigWork, ResearchWork, World, WorldDoorId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
 use crate::keeper::{GOOD_PLAYER_ID, KEEPER1_ID};
 use crate::movement::{
@@ -16,6 +17,32 @@ use crate::navigation::{Navigable, NavigationAgent, PathFinder, Point};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WorldCreatureId(pub(super) usize);
+
+/// Порт `CreatureFall.FallType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallType {
+    /// Сброшено из руки, приземляется оглушённым (`DROPPED`).
+    Dropped,
+    /// Вызвано, приземляется стоя (`CONJURED`). Вызов пока не перенесён.
+    #[allow(dead_code)]
+    Conjured,
+    /// Сброшено в середину портала, проваливается и уходит из подземелья.
+    PortalDrop,
+}
+
+/// Порт компонента `CreatureFall` вместе с вертикальной координатой
+/// `Position.position.y`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CreatureFall {
+    pub fall_type: FallType,
+    /// Текущая высота `Position.position.y`.
+    pub height: f32,
+}
+
+/// `CreatureFallSystem.GRAVITY`.
+const FALL_GRAVITY: f32 = 2.0;
+/// `WorldUtils.DROP_HEIGHT`: `FLOOR_HEIGHT + 0.5 * TILE_HEIGHT` (тайл = 1).
+pub(super) const DROP_HEIGHT: f32 = FLOOR_HEIGHT + 0.5;
 
 /// Только состояние при загрузке; не FSM `CreatureAi`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,8 +170,16 @@ pub struct WorldCreature {
     pub(super) mood_work: Option<super::MoodWork>,
     /// `CreatureMoodJob`: когда список недовольства и ярости последний раз дал работу.
     pub(super) mood_job: (f64, f64),
-    /// `CreatureFall(PORTAL_DROP)`: существо уходит через портал.
+    /// `CreatureFall`: существо в воздухе, в `FALLEN` или `GETTING_UP`.
+    /// Для `Leave` его выставляет задача (`PORTAL_DROP`); `tick_creature_fall`
+    /// снимает флаг после приземления (и оглушения).
     pub(super) falling: bool,
+    /// Компонент `CreatureFall`; `None`, когда существо стоит на полу.
+    pub(super) fall: Option<CreatureFall>,
+    /// Остаток `FALLEN` + `GETTING_UP` после приземления (секунды).
+    pub(super) fall_recovery: Option<f32>,
+    /// `CreatureComponent.stunDuration` (не масштабируется уровнем).
+    pub(super) stun_duration: f32,
     /// `Objective(KILL_PLAYER, игрок)` взбунтовавшегося существа.
     pub(super) kill_player: Option<u8>,
     /// `Senses`; только у существ, созданных со здоровьем.
@@ -172,7 +207,11 @@ pub struct WorldCreature {
 
 impl WorldCreature {
     pub fn position(&self) -> [f32; 3] {
-        [self.pose.position[0], FLOOR_HEIGHT, self.pose.position[1]]
+        [
+            self.pose.position[0],
+            self.fall.map_or(FLOOR_HEIGHT, |fall| fall.height),
+            self.pose.position[1],
+        ]
     }
 
     pub fn navigation(&self) -> Option<&Route> {
@@ -234,7 +273,7 @@ impl WorldCreature {
         self.mood_work.as_ref()
     }
 
-    /// `CreatureFall(PORTAL_DROP)`: существо уходит через портал и стоит.
+    /// `CreatureFall`: существо в воздухе (или ещё не встало после падения).
     pub fn is_falling(&self) -> bool {
         self.falling
     }
@@ -498,6 +537,9 @@ impl World {
                 mood_work: None,
                 mood_job: (f64::NEG_INFINITY, f64::NEG_INFINITY),
                 falling: false,
+                fall: None,
+                fall_recovery: None,
+                stun_duration: def.attributes.stun_duration,
                 kill_player: None,
                 senses: (condition != CreatureCondition::Dead).then(|| super::combat::Senses {
                     hear: attrs.distance_can_hear,
@@ -618,6 +660,16 @@ impl World {
         let creature = &mut self.creatures[id.0];
         creature.pose.position = [f32::from(tile.0), f32::from(tile.1)];
         creature.hand_carried = false;
+        // Порт `GameWorldController.dropCreature`: сброс не телепортирует —
+        // позиция поднимается на `DROP_HEIGHT`, а `CreatureFall(DROPPED)`
+        // роняет существо с оглушением на приземлении.
+        creature.fall = Some(CreatureFall {
+            fall_type: FallType::Dropped,
+            height: DROP_HEIGHT,
+        });
+        creature.falling = true;
+        creature.fall_recovery = None;
+        creature.stop_navigation();
         // Порт `CreatureController.dropCreature`: статистика сбросов.
         self.player_stats_mut(owner_id).creature_dropped_id(creature_id);
         true
@@ -764,11 +816,139 @@ impl World {
         }
     }
 
+    /// `CreatureFallSystem.processTick`: гравитация, приземление и
+    /// `FALLEN`/`GETTING_UP`. `LevelSimulation` вызывает её в фазе руления;
+    /// скорость падения задана в юнитах в секунду, поэтому частота не важна.
+    pub fn tick_creature_fall(&mut self, kwd: &KwdFile, tpf: f32) {
+        for index in 0..self.creatures.len() {
+            let creature = &mut self.creatures[index];
+            if creature.removed {
+                // Удалённое существо не падает.
+                creature.falling = false;
+                creature.fall = None;
+                creature.fall_recovery = None;
+                continue;
+            }
+            // `Leave.executeTask` выставляет только `falling` — это
+            // `CreatureFall(PORTAL_DROP)`. Существо уже стоит на полу
+            // портала, поэтому падает с `FLOOR_HEIGHT` до `UNDERFLOOR_HEIGHT`.
+            if creature.falling && creature.fall.is_none() && creature.fall_recovery.is_none() {
+                creature.fall = Some(CreatureFall {
+                    fall_type: FallType::PortalDrop,
+                    height: FLOOR_HEIGHT,
+                });
+            }
+        }
+
+        // `Math.max(y - tpf * GRAVITY, floorHeight)`.
+        let mut landed = Vec::new();
+        for index in 0..self.creatures.len() {
+            let Some(fall) = self.creatures[index].fall else { continue };
+            let floor = match fall.fall_type {
+                FallType::PortalDrop => super::UNDERFLOOR_HEIGHT,
+                FallType::Dropped | FallType::Conjured => FLOOR_HEIGHT,
+            };
+            let height = (fall.height - tpf * FALL_GRAVITY).max(floor);
+            if height == floor {
+                self.creatures[index].fall = None;
+                landed.push((WorldCreatureId(index), fall.fall_type));
+            } else {
+                self.creatures[index].fall = Some(CreatureFall { height, ..fall });
+            }
+        }
+
+        for (id, fall_type) in landed {
+            if fall_type == FallType::PortalDrop {
+                // Провалился сквозь пол портала — уходит из подземелья.
+                self.leave_dungeon(kwd, id);
+            } else {
+                self.land_creature(kwd, id, fall_type);
+            }
+        }
+
+        // FALLEN / GETTING_UP. Пока идёт отсчёт, `falling` не пускает ИИ:
+        // так потерянное время совпадает с ожиданием анимаций.
+        for index in 0..self.creatures.len() {
+            let Some(remaining) = self.creatures[index].fall_recovery else {
+                continue;
+            };
+            let left = remaining - tpf;
+            if left <= 0.0 {
+                let creature = &mut self.creatures[index];
+                creature.fall_recovery = None;
+                creature.falling = false;
+                creature.ai_state = Some(AiState::Idle);
+                creature.state_started_at = self.health_time;
+            } else {
+                self.creatures[index].fall_recovery = Some(left);
+            }
+        }
+    }
+
+    /// Приземление (`CreatureFallSystem`): `DROPPED` со `stunDuration` > 0 —
+    /// `FALLEN`, иначе сразу `IDLE`; `CONJURED` — `IDLE`.
+    fn land_creature(&mut self, kwd: &KwdFile, id: WorldCreatureId, fall_type: FallType) {
+        let index = id.0;
+        let stun = self.creatures[index].stun_duration;
+        if fall_type == FallType::Dropped && stun > 0.0 {
+            // `isStateTimeExceeded`: FALLEN держится max(stunDuration, FALLBACK),
+            // затем GETTING_UP — длину анимации GET_UP.
+            let fallback = self.fall_animation_seconds(kwd, index, animation_type::FALLBACK);
+            let get_up = self.fall_animation_seconds(kwd, index, animation_type::GET_UP);
+            self.creatures[index].fall_recovery = Some(stun.max(fallback) + get_up);
+            return;
+        }
+        let creature = &mut self.creatures[index];
+        creature.falling = false;
+        creature.ai_state = Some(AiState::Idle);
+        creature.state_started_at = self.health_time;
+    }
+
+    fn fall_animation_seconds(&self, kwd: &KwdFile, index: usize, animation: u8) -> f32 {
+        kwd.creatures
+            .as_ref()
+            .and_then(|defs| defs.get(&self.creatures[index].creature_id))
+            .map_or(0.0, |def| super::hunger::animation_seconds(def, animation) as f32)
+    }
+
+    /// `CreaturesController.leaveDungeon`: существо проваливается через портал
+    /// и удаляется из мира. Золото оно уносит с собой, труп не остаётся.
+    fn leave_dungeon(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+        self.remove_lair(id);
+        let position = {
+            let creature = &mut self.creatures[id.0];
+            creature.clear_tasks();
+            creature.exit_state();
+            creature.gold = 0;
+            creature.hand_carried = false;
+            creature.falling = false;
+            creature.fall = None;
+            creature.fall_recovery = None;
+            creature.condition = CreatureCondition::Dead;
+            creature.dead_body_since = None;
+            creature.health = None;
+            creature.mood = None;
+            creature.mana_generation = 0;
+            creature.ai_state = None;
+            creature.stop_navigation();
+            creature.removed = true;
+            position_tile(creature.pose.position)
+        };
+        // `EntityController.removeEntity`: перерисовать тайл и пересчитать
+        // достижимость без существа.
+        if let Some((x, z)) = position {
+            self.mark_dirty(kwd, x, z);
+        }
+        self.invalidate_reachability();
+    }
+
     /// Цикл руления: отдельный от логики/ИИ и от частоты кадров рендера.
+    /// `CreatureFallSystem` тикает отдельно (`tick_creature_fall`).
     pub fn tick_creature_steering(&mut self, kwd: &KwdFile, tpf: f32) {
         for creature in &mut self.creatures {
-            // Существо в руке не рулит: позицией управляет рука хранителя.
-            if creature.hand_carried {
+            // Существо в руке или в воздухе не рулит: позицией управляют
+            // рука хранителя и `CreatureFallSystem`.
+            if creature.hand_carried || creature.falling {
                 creature.steering = None;
                 continue;
             }
@@ -919,6 +1099,9 @@ impl World {
             mood_work: None,
             mood_job: (f64::NEG_INFINITY, f64::NEG_INFINITY),
             falling: false,
+            fall: None,
+            fall_recovery: None,
+            stun_duration: 0.0,
             kill_player: None,
             senses: None,
             threat: 0,
@@ -939,5 +1122,119 @@ impl World {
             back_off: None,
         });
         id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ok_assets::kwd::terrain::terrain_flag;
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, Tile};
+
+    const OWNER: u8 = 3;
+    const WIDTH: u16 = 8;
+    const HEIGHT: u16 = 6;
+    const STEERING_TICK: f32 = 1.0 / 60.0;
+
+    fn fixture() -> (KwdFile, World) {
+        let kwd = KwdFile {
+            level: Some(ok_assets::kwd::LevelInfo {
+                ticks_per_sec: 30,
+                ..ok_assets::kwd::LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: u32::from(WIDTH),
+                height: u32::from(HEIGHT),
+                tiles: (0..HEIGHT)
+                    .flat_map(|_| {
+                        (0..WIDTH).map(|_| Tile {
+                            terrain_id: 1,
+                            player_id: OWNER,
+                            bridge: BridgeTerrainType::None,
+                            unknown: 0,
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [(
+                    1,
+                    ok_assets::kwd::terrain::Terrain {
+                        terrain_id: 1,
+                        flags: terrain_flag::OWNABLE,
+                        ..ok_assets::kwd::terrain::Terrain::default()
+                    },
+                )]
+                .into(),
+            ),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[OWNER]).expect("world");
+        (kwd, world)
+    }
+
+    /// C15: сброс из руки начинает `CreatureFall(DROPPED)` с высоты
+    /// `DROP_HEIGHT`, а не телепортирует на пол.
+    #[test]
+    fn drop_from_hand_starts_falling() {
+        let (_kwd, mut world) = fixture();
+        let id = world.push_test_creature([2.0, 2.0], OWNER, false, true);
+        assert_eq!(world.take_hand_creature_at((2, 2), OWNER), Some(id));
+
+        assert!(world.drop_hand_creature_at_for_player(id, (2, 2), OWNER));
+
+        let creature = world.creature(id).expect("creature");
+        assert!(creature.is_falling());
+        assert_eq!(
+            creature.fall.map(|fall| fall.fall_type),
+            Some(FallType::Dropped)
+        );
+        assert_eq!(creature.position()[1], DROP_HEIGHT);
+        assert!(!creature.hand_carried());
+    }
+
+    /// C15/N2: падение завершается приземлением, снимает `CreatureFall` и
+    /// переводит существо в `IDLE` (по умолчанию `stunDuration` = 0).
+    #[test]
+    fn falling_creature_lands_and_clears_fall_flag() {
+        let (kwd, mut world) = fixture();
+        let id = world.push_test_creature([2.0, 2.0], OWNER, false, true);
+        world.creatures[id.0].hand_carried = true;
+        assert!(world.drop_hand_creature_at_for_player(id, (2, 2), OWNER));
+
+        for _ in 0..600 {
+            world.tick_creature_fall(&kwd, STEERING_TICK);
+            if !world.creature(id).expect("creature").is_falling() {
+                break;
+            }
+        }
+
+        let creature = world.creature(id).expect("creature");
+        assert!(!creature.is_falling());
+        assert!(creature.fall.is_none());
+        assert_eq!(creature.position()[1], FLOOR_HEIGHT);
+        assert_eq!(creature.ai_state(), Some(AiState::Idle));
+    }
+
+    /// C6/N2: `Leave.executeTask` оставляет `falling`; `PORTAL_DROP`
+    /// проваливает существо сквозь пол и удаляет его из мира.
+    #[test]
+    fn portal_drop_removes_creature_from_world() {
+        let (kwd, mut world) = fixture();
+        let id = world.push_test_creature([2.0, 2.0], OWNER, false, true);
+        // Порт `Leave.executeTask`: `new CreatureFall(PORTAL_DROP)`.
+        world.creatures[id.0].falling = true;
+
+        for _ in 0..600 {
+            world.tick_creature_fall(&kwd, STEERING_TICK);
+            if world.creature(id).expect("creature").removed {
+                break;
+            }
+        }
+
+        let creature = world.creature(id).expect("creature");
+        assert!(creature.removed);
+        assert!(!creature.is_falling());
+        assert!(world.creatures().all(|(other, _)| other != id));
     }
 }

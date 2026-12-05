@@ -56,6 +56,10 @@ pub struct LevelSimulation {
     room_rng: JavaRandom,
     tile_orders: Vec<TileSelection>,
     research_only: bool,
+    /// Тикать ли `CreatureFallSystem`. Java-прогоны, записавшие эталонные
+    /// трассы без этой системы (например, `MoodParityTest`), отключают её,
+    /// иначе уход через портал удаляет существо и сдвигает индексы.
+    falls: bool,
 }
 
 impl LevelSimulation {
@@ -69,12 +73,18 @@ impl LevelSimulation {
             room_rng: JavaRandom::new(room_seed),
             tile_orders: Vec::new(),
             research_only: false,
+            falls: true,
         }
     }
 
     /// Для сверки с Java-прогоном, который тикает только исследователей.
     pub fn research_only(world: &World, seed: i64) -> Self {
         Self { research_only: true, ..Self::new(world, seed) }
+    }
+
+    /// Для сверки с Java-прогоном, который не тикал `CreatureFallSystem`.
+    pub fn without_falls(world: &World, seed: i64) -> Self {
+        Self { falls: false, ..Self::new(world, seed) }
     }
 
     /// Как `GameServerState.onSelectTiles`: применить действие перед логикой,
@@ -100,8 +110,12 @@ impl LevelSimulation {
                 }
             }
             LevelPhase::Steering => {
-                world.tick_creature_steering(kwd, 1.0 / f32::from(STEERING_HZ));
-                world.tick_chicken_steering(kwd, 1.0 / f32::from(STEERING_HZ));
+                let tpf = 1.0 / f32::from(STEERING_HZ);
+                if self.falls {
+                    world.tick_creature_fall(kwd, tpf);
+                }
+                world.tick_creature_steering(kwd, tpf);
+                world.tick_chicken_steering(kwd, tpf);
             }
         }
         phase

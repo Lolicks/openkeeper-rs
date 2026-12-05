@@ -373,8 +373,11 @@ impl World {
         creature.exit_state();
         creature.unconscious_since = None;
         creature.condition = CreatureCondition::Dead;
-        // `HealthSystem.processDeath` удаляет `Mana` вместе с существом,
-        // даже если труп ещё лежит до `DeathSystem`.
+        // `HealthSystem.processDeath` удаляет `CreatureFall` и `Mana` вместе
+        // с существом, даже если труп ещё лежит до `DeathSystem`.
+        creature.falling = false;
+        creature.fall = None;
+        creature.fall_recovery = None;
         creature.dead_body_since = Some(self.health_time);
         creature.health = None;
         creature.mood = None;
@@ -395,6 +398,9 @@ impl World {
             creature.exit_state();
             creature.unconscious_since = None;
             creature.condition = CreatureCondition::Dead;
+            creature.falling = false;
+            creature.fall = None;
+            creature.fall_recovery = None;
             creature.dead_body_since = None;
             creature.health = None;
             creature.mood = None;
