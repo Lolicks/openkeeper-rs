@@ -5,12 +5,12 @@
 //! Куча золота хранится как сумма на тайле, без объекта мира: её вид
 //! (`addRoomGold`, `StoredGoldVisuals`) на логику не влияет.
 //!
-//! Не перенесены: золото в Сердце подземелья и Казино (у них тоже есть
-//! хранилище `GOLD`), поэтому стартовое золото хранителя (`initPlayerMoney`
-//! кладёт его в Сердце) не начисляется; рассыпание куч при продаже или
-//! перестройке комнаты (`destroy`), захват комнаты (`captured`,
-//! `PlayerGoldControl.onCaptured`), вычитание золота без тайла (`substractGold`
-//! поровну из всех сокровищниц) и доставка золота рабочими.
+//! Не перенесены: рассыпание куч при продаже или перестройке комнаты
+//! (`destroy`) и доставка золота рабочими. Золото Сердца Подземелья
+//! (`FiveByFiveRotatedController`) входит в общий учёт: стартовое золото
+//! хранителя (`initPlayerMoney`) кладётся в Сердце, захват комнаты
+//! (`PlayerGoldControl.onCaptured/onCapturedByEnemy`) переносит вместимость и
+//! золото, а `substractGold` без тайла поровну вычитает из всех Сокровищниц.
 
 use std::collections::BTreeMap;
 
@@ -20,9 +20,15 @@ use ok_assets::kwd::KwdFile;
 
 use super::pay::misc_value;
 use super::World;
-use crate::keeper::Keeper;
+use crate::keeper::{Keeper, KEEPER1_ID};
 use crate::navigation::{room_accessible, Point};
 use crate::player_gold::PlayerGoldControl;
+use crate::room::{IRoomController, ObjectType};
+
+/// `FiveByFiveRotatedController.getNumberOfAccessibleTiles`: у Сердца
+/// Подземелья доступны только 16 тайлов по периметру 5×5, центральные 3×3 —
+/// нет. Вместимость золота считается по ним, а не по всем тайлам комнаты.
+const DUNGEON_HEART_GOLD_TILES: i32 = 16;
 
 /// Порог `HashMap.TREEIFY_THRESHOLD` и наименьшая таблица для деревьев.
 const TREEIFY_THRESHOLD: usize = 8;
@@ -55,6 +61,18 @@ impl Treasury {
             table: 16,
             used_capacity: 0,
             max_capacity: tiles as i32 * gold_per_tile,
+        }
+    }
+
+    /// `FiveByFiveRotatedController.construct`: вместимость Сердца —
+    /// `MAX_GOLD_PER_DUNGEON_HEART_TILE * 16`, независимо от числа тайлов.
+    fn heart(gold_per_tile: i32) -> Self {
+        Self {
+            gold_per_tile,
+            piles: Vec::new(),
+            table: 16,
+            used_capacity: 0,
+            max_capacity: DUNGEON_HEART_GOLD_TILES * gold_per_tile,
         }
     }
 
@@ -137,6 +155,30 @@ impl Treasury {
     }
 }
 
+/// Порт `IRoomController` для `PlayerGoldControl.onCaptured`/
+/// `onCapturedByEnemy`: у хранилища золота есть только вместимость `GOLD`.
+impl IRoomController for Treasury {
+    fn can_store_gold(&self) -> bool {
+        true
+    }
+
+    fn get_max_capacity(&self, object_type: ObjectType) -> i32 {
+        if object_type == ObjectType::Gold {
+            self.max_capacity
+        } else {
+            0
+        }
+    }
+
+    fn get_used_capacity(&self, object_type: ObjectType) -> i32 {
+        if object_type == ObjectType::Gold {
+            self.used_capacity
+        } else {
+            0
+        }
+    }
+}
+
 /// Сокровищницы по номеру комнаты и `PlayerGoldControl` игроков.
 #[derive(Default)]
 pub(super) struct Treasuries {
@@ -146,8 +188,8 @@ pub(super) struct Treasuries {
 
 impl Treasuries {
     /// `IRoomController.hasObjectControl(ObjectType.GOLD)`: у комнаты есть
-    /// хранилище золота. В порте это только обычные Сокровищницы
-    /// (`TreasuryController`); Сердце и Казино пока не заведены.
+    /// хранилище золота. В порте это обычные Сокровищницы
+    /// (`TreasuryController`) и Сердце Подземелья (`FiveByFiveRotatedController`).
     pub(super) fn has_gold_control(&self, room_index: u32) -> bool {
         self.rooms.contains_key(&room_index)
     }
@@ -184,23 +226,81 @@ impl World {
         })
     }
 
-    /// `TreasuryController.construct` и `initPlayerMoney`: хранилища и
-    /// вместимость золота игроков в порядке комнат.
+    /// `FiveByFiveRotatedController` (в `RoomControllerFactory` — единственная
+    /// комната с такой раскладкой) — Сердце Подземелья.
+    fn is_dungeon_heart(&self, kwd: &KwdFile, room_index: u32) -> bool {
+        let room = &self.rooms[room_index as usize];
+        kwd.rooms_by_terrain_id
+            .as_ref()
+            .and_then(|rooms| rooms.get(&room.terrain_id))
+            .is_some_and(|def| def.tile_construction == TileConstruction::FiveByFiveRotated)
+    }
+
+    /// `TreasuryController.construct` и `FiveByFiveRotatedController.construct`:
+    /// хранилища золота комнат.
     pub(super) fn init_treasuries(&mut self, kwd: &KwdFile) {
         let gold_per_tile = misc_value(kwd, MiscType::MaxGoldPerTreasuryTile) as i32;
+        let heart_gold_per_tile = misc_value(kwd, MiscType::MaxGoldPerDungeonHeartTile) as i32;
         for &player in &self.players {
             self.treasuries.gold.insert(player, PlayerGoldControl::new());
         }
         for index in 0..self.rooms.len() as u32 {
-            if !self.is_treasury(kwd, index) {
+            let treasury = if self.is_dungeon_heart(kwd, index) {
+                // Как `getGoldPerObject()`/`getNumberOfAccessibleTiles()` в
+                // `FiveByFiveRotatedController.construct`.
+                Treasury::heart(heart_gold_per_tile)
+            } else if self.is_treasury(kwd, index) {
+                let room = &self.rooms[index as usize];
+                Treasury::new(room.coordinates.len(), gold_per_tile)
+            } else {
+                continue;
+            };
+            if let Some(gold) = self.treasuries.gold.get_mut(&self.rooms[index as usize].owner_id) {
+                gold.set_gold_max(gold.gold_max() + treasury.max_capacity());
+            }
+            self.treasuries.rooms.insert(index, treasury);
+        }
+    }
+
+    /// `GameWorldController.initPlayerMoney`: стартовое золото хранителя
+    /// кладётся в Сердце Подземелья, остаток — по Сокровищницам. Заодно
+    /// заполняется `Keeper.dungeonHeartLocation` (порт
+    /// `PlayerRoomControl.onBuild`).
+    pub(super) fn init_player_money(&mut self, kwd: &KwdFile) {
+        let mut hearts: BTreeMap<u8, Point> = BTreeMap::new();
+        for index in 0..self.rooms.len() as u32 {
+            if !self.is_dungeon_heart(kwd, index) {
                 continue;
             }
             let room = &self.rooms[index as usize];
-            let treasury = Treasury::new(room.coordinates.len(), gold_per_tile);
-            if let Some(gold) = self.treasuries.gold.get_mut(&room.owner_id) {
-                gold.set_gold_max(gold.gold_max() + treasury.max_capacity);
+            let Some(center) = room.center() else { continue };
+            hearts
+                .entry(room.owner_id)
+                .or_insert((center.0 as u16, center.1 as u16));
+        }
+        for (&player, &(x, y)) in &hearts {
+            if let Some(keeper) = self.research.keeper_mut(player) {
+                keeper.set_dungeon_heart_location(Some((i32::from(x), i32::from(y))));
             }
-            self.treasuries.rooms.insert(index, treasury);
+        }
+
+        // Только хранители (`KEEPER1_ID` и выше) и только при наличии Сердца.
+        let starts: Vec<(u8, i32, Point)> = hearts
+            .iter()
+            .filter_map(|(&player, &heart)| {
+                let starting_gold = self
+                    .keeper(player)
+                    .and_then(Keeper::player)
+                    .map_or(0, |player| player.starting_gold);
+                (starting_gold > 0 && i16::from(player) >= KEEPER1_ID)
+                    .then_some((player, starting_gold, heart))
+            })
+            .collect();
+        for (player, starting_gold, heart) in starts {
+            let left = self.add_gold(kwd, player, Some(heart), starting_gold);
+            if left > 0 {
+                self.add_gold(kwd, player, None, left);
+            }
         }
     }
 
@@ -272,10 +372,487 @@ impl World {
         left
     }
 
+    /// `GameWorldController.substractGold(amount, playerId)`: золото
+    /// вычитается поровну из всех хранилищ игрока. Возвращает остаток,
+    /// который взять не удалось.
+    pub fn substract_gold(&mut self, amount: i32, player_id: u8) -> i32 {
+        // Если у игрока вообще нет золота, комнаты не обходим.
+        if self.keeper(player_id).is_none_or(|keeper| keeper.gold() == 0) {
+            return amount;
+        }
+
+        let mut rooms: Vec<u32> = self
+            .treasuries
+            .rooms
+            .keys()
+            .copied()
+            .filter(|&room| self.rooms[room as usize].owner_id == player_id)
+            .collect();
+        let mut money_left = amount;
+        while money_left > 0 && !rooms.is_empty() {
+            // `Math.ceil((float) moneyToSubstract / playersTreasuries.size())`.
+            let mut gold_to_remove =
+                (money_left + rooms.len() as i32 - 1) / rooms.len() as i32;
+            let mut index = 0;
+            while index < rooms.len() {
+                let room = rooms[index];
+                // `goldToRemove = Math.min(moneyToSubstract, goldToRemove)`.
+                gold_to_remove = money_left.min(gold_to_remove);
+                let Some(treasury) = self.treasuries.rooms.get_mut(&room) else {
+                    rooms.remove(index);
+                    continue;
+                };
+                // `moneyToSubstract -= goldToRemove - control.removeGold(goldToRemove)`.
+                let cannot_remove = treasury.remove_gold(gold_to_remove);
+                money_left -= gold_to_remove - cannot_remove;
+                // `if (control.getCurrentCapacity() == 0) iter.remove()`.
+                if treasury.used_capacity() == 0 {
+                    rooms.remove(index);
+                } else {
+                    index += 1;
+                }
+                if money_left == 0 {
+                    break;
+                }
+            }
+        }
+
+        // `playerControllers.get(playerId).getGoldControl().subGold(...)`.
+        self.player_gold(player_id, |gold, keeper| {
+            gold.sub_gold(keeper, amount - money_left);
+        });
+        money_left
+    }
+
+    /// `RoomListener.onCapturedByEnemy`/`onCaptured` для
+    /// `PlayerGoldControl`: старый владелец теряет вместимость и
+    /// хранящееся в комнате золото, новый — получает. Само золото остаётся
+    /// в комнате (`Treasury.used_capacity` не меняется).
+    pub(super) fn apply_room_captured_gold(&mut self, room_index: u32, owner: u8, player_id: u8) {
+        let Some(treasury) = self.treasuries.rooms.get(&room_index).cloned() else {
+            return;
+        };
+        self.player_gold(owner, |gold, keeper| {
+            gold.on_captured_by_enemy(keeper, &treasury);
+        });
+        self.player_gold(player_id, |gold, keeper| {
+            gold.on_captured(keeper, &treasury);
+        });
+    }
+
     /// `playerControllers.get(playerId).getGoldControl()` вместе с хранителем.
     fn player_gold(&mut self, player_id: u8, change: impl FnOnce(&mut PlayerGoldControl, &mut Keeper)) {
         let Some(gold) = self.treasuries.gold.get_mut(&player_id) else { return };
         let Some(keeper) = self.research.keeper_mut(player_id) else { return };
         change(gold, keeper);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use ok_assets::kwd::catalog::{room_flag, GameObject, Player, Room, TileConstruction};
+    use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
+    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+    use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
+    use ok_assets::kwd::variables::{MiscType, MiscVariable};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    use super::*;
+    use crate::level_simulation::LevelSimulation;
+    use crate::world::{WorldObject, WorldObjectId};
+
+    const ROCK: u8 = 1;
+    const FLOOR: u8 = 2;
+    const HEART: u8 = 3;
+    const TREASURY: u8 = 4;
+    const TREASURY2: u8 = 5;
+    const LAIR_TERRAIN: u8 = 6;
+
+    const NEUTRAL: u8 = 2;
+    const PLAYER: u8 = 3;
+    const OTHER: u8 = 4;
+    const GOLD_PER_TILE: i32 = 1000;
+    const BED: u8 = 100;
+
+    fn set_var(kwd: &mut KwdFile, kind: MiscType, value: f32) {
+        let variable_id = kind.value();
+        kwd.vars.variables.insert(
+            variable_id,
+            MiscVariable {
+                variable_id,
+                value,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn terrain(terrain_id: u8, flags: u32) -> Terrain {
+        Terrain {
+            terrain_id,
+            flags,
+            starting_health: 100,
+            max_health: 100,
+            ..Terrain::default()
+        }
+    }
+
+    fn heart_room_def() -> Room {
+        Room {
+            room_id: 5,
+            name: "Dungeon Heart".into(),
+            terrain_id: HEART,
+            tile_construction: TileConstruction::FiveByFiveRotated,
+            flags: room_flag::PLACEABLE_ON_LAND,
+            ..Room::default()
+        }
+    }
+
+    fn treasury_def(terrain_id: u8, room_id: u8) -> Room {
+        Room {
+            room_id,
+            name: "Treasury".into(),
+            terrain_id,
+            tile_construction: TileConstruction::Normal,
+            flags: room_flag::PLACEABLE_ON_LAND | room_flag::BUILDABLE,
+            ..Room::default()
+        }
+    }
+
+    /// Собирает синтетический уровень: `layout(x, y) -> (terrain_id, owner)`.
+    fn build_world(
+        width: u16,
+        height: u16,
+        layout: impl Fn(u16, u16) -> (u8, u8),
+        rooms: Vec<Room>,
+        players: Vec<Player>,
+        vars: &[(MiscType, f32)],
+    ) -> (KwdFile, World) {
+        let terrains: BTreeMap<u8, Terrain> = [
+            (ROCK, terrain(ROCK, terrain_flag::SOLID)),
+            (FLOOR, terrain(FLOOR, terrain_flag::OWNABLE)),
+            (HEART, terrain(HEART, terrain_flag::ROOM | terrain_flag::OWNABLE)),
+            (
+                TREASURY,
+                terrain(TREASURY, terrain_flag::ROOM | terrain_flag::OWNABLE),
+            ),
+            (
+                TREASURY2,
+                terrain(TREASURY2, terrain_flag::ROOM | terrain_flag::OWNABLE),
+            ),
+            (
+                LAIR_TERRAIN,
+                terrain(LAIR_TERRAIN, terrain_flag::ROOM | terrain_flag::OWNABLE),
+            ),
+        ]
+        .into();
+
+        let mut tiles = Vec::with_capacity(width as usize * height as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let (terrain_id, player_id) = layout(x, y);
+                tiles.push(Tile {
+                    terrain_id,
+                    player_id,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                });
+            }
+        }
+
+        let player_ids: Vec<u8> = players.iter().map(|player| player.player_id).collect();
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: 30,
+                ..LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: u32::from(width),
+                height: u32::from(height),
+                tiles,
+            }),
+            terrain_tiles: Some(terrains),
+            rooms: Some(rooms.iter().map(|room| (room.room_id, room.clone())).collect()),
+            rooms_by_terrain_id: Some(
+                rooms
+                    .iter()
+                    .map(|room| (room.terrain_id, room.clone()))
+                    .collect(),
+            ),
+            players: Some(players.into_iter().map(|player| (player.player_id, player)).collect()),
+            ..KwdFile::default()
+        };
+        for &(kind, value) in vars {
+            set_var(&mut kwd, kind, value);
+        }
+        let world = World::new(&kwd, &player_ids).expect("world");
+        (kwd, world)
+    }
+
+    fn player(player_id: u8, starting_gold: i32) -> Player {
+        Player {
+            player_id,
+            starting_gold,
+            ..Player::default()
+        }
+    }
+
+    /// 7×7: Сердце 5×5 в центре, скала по краю.
+    fn heart_world(starting_gold: i32) -> (KwdFile, World) {
+        let layout = |x: u16, y: u16| {
+            if x == 0 || y == 0 || x == 6 || y == 6 {
+                (ROCK, NEUTRAL)
+            } else if (1..=5).contains(&x) && (1..=5).contains(&y) {
+                (HEART, PLAYER)
+            } else {
+                (FLOOR, PLAYER)
+            }
+        };
+        build_world(
+            7,
+            7,
+            layout,
+            vec![heart_room_def()],
+            vec![player(PLAYER, starting_gold)],
+            &[
+                (MiscType::MaxGoldPerDungeonHeartTile, GOLD_PER_TILE as f32),
+                (MiscType::MaxGoldPerTreasuryTile, GOLD_PER_TILE as f32),
+            ],
+        )
+    }
+
+    fn heart_room(world: &World) -> u32 {
+        world.tile(3, 3).unwrap().room_id.expect("heart room")
+    }
+
+    fn spawn_gold(world: &mut World, x: u16, y: u16, amount: i32) -> WorldObjectId {
+        world.push_object(WorldObject {
+            object_id: 1,
+            owner_id: NEUTRAL,
+            position: [f32::from(x), crate::world::FLOOR_HEIGHT, f32::from(y)],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: Some(amount),
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+        })
+    }
+
+    /// E1: стартовое золото уровня кладётся в Сердце, а его вместимость
+    /// (`MAX_GOLD_PER_DUNGEON_HEART_TILE * 16`) входит в `goldMax`.
+    #[test]
+    fn starting_gold_goes_to_dungeon_heart_and_counts_in_gold_max() {
+        let (_kwd, world) = heart_world(2500);
+        let heart = heart_room(&world);
+
+        assert_eq!(world.rooms[heart as usize].room_id, 5);
+        assert_eq!(world.gold_max(PLAYER), 16 * GOLD_PER_TILE);
+        assert_eq!(world.treasury(heart).unwrap().max_capacity(), 16 * GOLD_PER_TILE);
+        assert_eq!(world.treasury(heart).unwrap().used_capacity(), 2500);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 2500);
+        assert_eq!(
+            world.keeper(PLAYER).unwrap().dungeon_heart_location(),
+            Some((3, 3))
+        );
+    }
+
+    /// E2: свободная куча золота на тайле Сердца поглощается хранилищем.
+    #[test]
+    fn loose_gold_on_dungeon_heart_is_absorbed() {
+        let (kwd, mut world) = heart_world(0);
+        let heart = heart_room(&world);
+        spawn_gold(&mut world, 3, 3, 400);
+
+        world.tick_loose_objects(&kwd);
+
+        assert_eq!(world.treasury(heart).unwrap().used_capacity(), 400);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 400);
+        assert!(world.objects().all(|(_, object)| object.loose_gold.is_none()));
+    }
+
+    /// E3: захват Сокровищницы с золотом переносит вместимость и золото от
+    /// старого владельца новому (`onCapturedByEnemy`/`onCaptured`).
+    #[test]
+    fn capturing_treasury_moves_capacity_and_gold_between_players() {
+        let layout = |x: u16, y: u16| {
+            if x == 0 || y == 0 || x == 6 || y == 4 {
+                (ROCK, NEUTRAL)
+            } else if (x == 2 || x == 3) && y == 2 {
+                (TREASURY, PLAYER)
+            } else {
+                (FLOOR, PLAYER)
+            }
+        };
+        let (kwd, mut world) = build_world(
+            7,
+            5,
+            layout,
+            vec![treasury_def(TREASURY, 1)],
+            vec![player(PLAYER, 0), player(OTHER, 0)],
+            &[(MiscType::MaxGoldPerTreasuryTile, GOLD_PER_TILE as f32)],
+        );
+        let room = world.tile(2, 2).unwrap().room_id.expect("treasury");
+
+        assert_eq!(world.gold_max(PLAYER), 2 * GOLD_PER_TILE);
+        assert_eq!(world.gold_max(OTHER), 0);
+        assert_eq!(world.add_gold(&kwd, PLAYER, None, 500), 0);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 500);
+
+        world.transfer_room(&kwd, room, OTHER);
+
+        assert_eq!(world.rooms[room as usize].owner_id, OTHER);
+        assert_eq!(world.gold_max(PLAYER), 0);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 0);
+        assert_eq!(world.gold_max(OTHER), 2 * GOLD_PER_TILE);
+        assert_eq!(world.keeper(OTHER).unwrap().gold(), 500);
+        // Золото остаётся в комнате, меняется только владелец.
+        assert_eq!(world.treasury(room).unwrap().used_capacity(), 500);
+    }
+
+    /// E6: `substractGold` поровну обходит все Сокровищницы владельца.
+    #[test]
+    fn substract_gold_is_taken_evenly_from_all_treasuries() {
+        let layout = |x: u16, y: u16| {
+            if x == 0 || y == 0 || x == 8 || y == 4 {
+                (ROCK, NEUTRAL)
+            } else if x == 2 && y == 2 {
+                (TREASURY, PLAYER)
+            } else if x == 6 && y == 2 {
+                (TREASURY2, PLAYER)
+            } else {
+                (FLOOR, PLAYER)
+            }
+        };
+        let (kwd, mut world) = build_world(
+            9,
+            5,
+            layout,
+            vec![treasury_def(TREASURY, 1), treasury_def(TREASURY2, 7)],
+            vec![player(PLAYER, 0)],
+            &[(MiscType::MaxGoldPerTreasuryTile, 100.0)],
+        );
+        let first = world.tile(2, 2).unwrap().room_id.expect("first treasury");
+        let second = world.tile(6, 2).unwrap().room_id.expect("second treasury");
+
+        assert_eq!(world.add_gold(&kwd, PLAYER, None, 150), 0);
+        assert_eq!(world.treasury(first).unwrap().used_capacity(), 100);
+        assert_eq!(world.treasury(second).unwrap().used_capacity(), 50);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 150);
+
+        // 120 = 60 из первой + 50 из второй + 10 ещё из первой.
+        assert_eq!(world.substract_gold(120, PLAYER), 0);
+        assert_eq!(world.treasury(first).unwrap().used_capacity(), 30);
+        assert_eq!(world.treasury(second).unwrap().used_capacity(), 0);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 30);
+
+        // Недостача возвращается, а взятое списывается у игрока.
+        assert_eq!(world.substract_gold(100, PLAYER), 70);
+        assert_eq!(world.treasury(first).unwrap().used_capacity(), 0);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 0);
+    }
+
+    /// E7: при захвате кровать логова переходит новому владельцу
+    /// (`RoomLairControl.captured`).
+    #[test]
+    fn captured_lair_bed_changes_owner() {
+        const LAIR_RECT: (u16, u16, u16, u16) = (5, 1, 2, 2);
+
+        let creature = Creature {
+            creature_id: 1,
+            lair_object_id: BED,
+            attributes: CreatureAttributes {
+                width: 0.75,
+                hp: 100,
+                speed: 2.0,
+                time_awake: 600,
+                time_sleep: 3,
+                ..CreatureAttributes::default()
+            },
+            ..Creature::default()
+        };
+        let lair = Room {
+            room_id: 2,
+            name: "Lair".into(),
+            terrain_id: LAIR_TERRAIN,
+            tile_construction: TileConstruction::Normal,
+            flags: room_flag::PLACEABLE_ON_LAND | room_flag::BUILDABLE,
+            ..Room::default()
+        };
+        let layout = |x: u16, y: u16| {
+            let (x0, y0, w, h) = LAIR_RECT;
+            if x == 0 || y == 0 || x == 8 || y == 5 {
+                (ROCK, NEUTRAL)
+            } else if (x0..x0 + w).contains(&x) && (y0..y0 + h).contains(&y) {
+                (LAIR_TERRAIN, PLAYER)
+            } else {
+                (FLOOR, PLAYER)
+            }
+        };
+
+        let kwd = {
+            let (mut kwd, _) = build_world(
+                9,
+                6,
+                layout,
+                vec![lair],
+                vec![player(PLAYER, 0)],
+                &[],
+            );
+            kwd.creatures = Some([(1, creature)].into());
+            kwd.objects = Some(
+                [(
+                    BED,
+                    GameObject {
+                        object_id: BED,
+                        width: 0.0,
+                        flags: 0,
+                        ..GameObject::default()
+                    },
+                )]
+                .into(),
+            );
+            kwd.things = Some(vec![Thing::KeeperCreature(KeeperCreature {
+                player_id: PLAYER,
+                base: CreatureThing {
+                    creature_id: 1,
+                    pos_x: 2,
+                    pos_y: 3,
+                    level: 1,
+                    initial_health: 100,
+                    flags: thing_creature_flag::WILL_FIGHT,
+                    ..CreatureThing::default()
+                },
+                ..KeeperCreature::default()
+            })]);
+            kwd
+        };
+        // Перестраиваем мир уже с существом и кроватью в каталоге.
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let lair_room = world.tile(5, 1).unwrap().room_id.expect("lair");
+        let mut simulation = LevelSimulation::new(&world, 21);
+        simulation.advance_to(
+            &mut world,
+            &kwd,
+            Duration::from_nanos(300 * 1_000_000_000 / 30),
+            |_, _| {},
+        );
+
+        let beds: Vec<WorldObjectId> = world
+            .objects()
+            .filter(|(_, object)| object.object_id == BED)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(beds.len(), 1, "существо должно поставить одну кровать");
+        let bed = beds[0];
+        assert_eq!(world.object(bed).unwrap().owner_id, PLAYER);
+
+        world.transfer_room(&kwd, lair_room, OTHER);
+
+        assert_eq!(world.object(bed).unwrap().owner_id, OTHER);
     }
 }

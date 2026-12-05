@@ -1194,6 +1194,9 @@ impl World {
         self.init_hatcheries(coops);
         self.init_lairs();
         self.init_treasuries(kwd);
+        // Как `GameWorldController`: комнаты и их вместимость золота уже
+        // загружены, теперь стартовое золото кладётся в Сердце.
+        self.init_player_money(kwd);
     }
 
     pub fn tile(&self, x: u16, y: u16) -> Option<&TileState> {
@@ -1916,7 +1919,7 @@ impl World {
 
     /// Порт `AbstractRoomController.captured` и уведомлений
     /// `notifyOnCapturedByEnemy` / `notifyOnCaptured`: владелец комнаты и
-    /// зависимых объектов, библиотека и исследование.
+    /// зависимых объектов, хранилище золота, библиотека и исследование.
     fn notify_room_captured(&mut self, room_index: u32, player_id: u8, owner: u8) {
         let Some(room) = self.rooms.get(room_index as usize).cloned() else {
             return;
@@ -1933,6 +1936,10 @@ impl World {
                 object.owner_id = player_id;
             }
         }
+        self.capture_room_object_owners(room_index, player_id);
+        // `MapController.notifyOnCapturedByEnemy(owner, room)` и
+        // `notifyOnCaptured(playerId, room)` -> `PlayerGoldControl`.
+        self.apply_room_captured_gold(room_index, owner, player_id);
         self.capture_library_items(room_index, player_id);
         let old_owner_has_room = self
             .rooms
@@ -1941,6 +1948,29 @@ impl World {
         self.research
             .set_room_owned(owner, room.room_id, old_owner_has_room);
         self.research.set_room_owned(player_id, room.room_id, true);
+    }
+
+    /// `AbstractRoomObjectControl.captured`: новый владелец комнаты получает
+    /// и хранимые в ней объекты. В порте это кровати логова
+    /// (`RoomLairControl`) и яйца/куры инкубатора (`RoomFoodControl`);
+    /// хранимое золото Сокровищницы не является объектом мира.
+    fn capture_room_object_owners(&mut self, room_index: u32, player_id: u8) {
+        let beds: Vec<WorldObjectId> = self
+            .lairs
+            .get(&room_index)
+            .map(|lair| lair.beds().map(|(_, bed)| bed).collect())
+            .unwrap_or_default();
+        let chickens: Vec<WorldObjectId> = self
+            .chickens
+            .iter()
+            .filter(|(_, chicken)| chicken.stored_in == Some(room_index))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in beds.into_iter().chain(chickens) {
+            if let Some(object) = self.objects.get_mut(id.0).and_then(Option::as_mut) {
+                object.owner_id = player_id;
+            }
+        }
     }
 
 }
