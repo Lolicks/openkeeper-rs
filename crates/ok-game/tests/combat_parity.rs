@@ -177,6 +177,8 @@ fn fixture(fields: &[&str]) -> KwdFile {
         (MiscType::CreatureDyingStateDurationSeconds, misc[2]),
         (MiscType::BackOffMinimumDurationSeconds, misc[3]),
         (MiscType::BackOffMaximumDurationSeconds, misc[4]),
+        // Трейс боя снят на Java-наборе без DeathSystem: труп не исчезает.
+        (MiscType::DeadBodyDiesAfterSeconds, 100_000),
     ] {
         let variable_id = kind.value();
         kwd.vars.variables.insert(variable_id, MiscVariable { variable_id, value: value as f32, ..MiscVariable::default() });
