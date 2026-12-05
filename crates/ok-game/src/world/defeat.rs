@@ -7,18 +7,309 @@
 //!
 //! Уничтожение Сердца: `heartDestroyed` (`getKiller` + `setDestroyed`),
 //! `ruinHeartRoom` (золото/вместимость и разрушение комнаты) и `abandonLand`.
-//! Не перенесены: компонент `KeeperDefeated`, `endGame`, Portal Gem и уход
-//! существ побеждённого (`sendCreaturesAway`) — E23.
+//! `sendCreaturesAway` (Java KeeperDefeatSystem.java:262-304) выполняется
+//! через 5 «ходов» (секунд) после поражения: рабочие получают урон, равный
+//! здоровью, прочие уходят из подземелья. `lastKeeperWins` проверяет
+//! последнего выжившего (`checkLastKeeperStanding`), иначе последнее Сердце
+//! оставляет Portal Gem (object 28).
+//!
+//! Не перенесено: `gameController.endGame` (Java KeeperDefeatSystem.java:
+//! 191-193, 332-334) — API результата игры отсутствует, вместо него
+//! вызывается `Keeper::claim_result`; сам вынос существа через портал
+//! (`CreatureFall(PORTAL_DROP)`/удаление, C6).
 
+use ok_assets::kwd::lev_flag;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::KwdFile;
 
-use super::{World, NEUTRAL_PLAYER_ID};
+use super::{CreatureCondition, World, WorldCreatureId, NEUTRAL_PLAYER_ID};
+use crate::keeper::{GOOD_PLAYER_ID, KEEPER1_ID};
+use crate::world::research_work::AiState;
+use crate::world::MoodTask;
 
 /// Порт `KwdFile.ROOM_DUNGEON_HEART_ID`.
 const ROOM_DUNGEON_HEART_ID: u8 = 5;
 
+/// Порт `KeeperDefeatSystem.OBJECT_PORTAL_GEM_ID`.
+const OBJECT_PORTAL_GEM_ID: u8 = 28;
+
+/// Порт `KeeperDefeatSystem.TURNS_BEFORE_CREATURES_GO`.
+const TURNS_BEFORE_CREATURES_GO: f64 = 5.0;
+
+/// Порт компонента `KeeperDefeated` (`game.component.KeeperDefeated`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeeperDefeated {
+    pub player_id: u8,
+    /// Игровое время поражения (`gameTimer.getGameTime()`).
+    pub time: f64,
+    /// Существ побеждённого больше нет: обрабатывать нечего.
+    pub creatures_gone: bool,
+}
+
 impl World {
+    /// Компонент `KeeperDefeated` хранителя, если Сердце уже уничтожено.
+    pub fn keeper_defeated(&self, player_id: u8) -> Option<&KeeperDefeated> {
+        self.defeats.get(&player_id)
+    }
+
+    /// Порт параметра `lastKeeperWins` конструктора `KeeperDefeatSystem`.
+    /// `GameLoopManager` передаёт `true`, когда игра идёт из лобби; в порте
+    /// значение по умолчанию берётся из флагов уровня и может быть задано
+    /// явно (сеть/скирмиш).
+    pub fn last_keeper_wins(&self) -> bool {
+        self.last_keeper_wins
+    }
+
+    pub fn set_last_keeper_wins(&mut self, last_keeper_wins: bool) {
+        self.last_keeper_wins = last_keeper_wins;
+    }
+
+    /// Порт `KeeperDefeatSystem.processTick` (Java KeeperDefeatSystem.java:
+    /// 119-154) в части `KeeperDefeated`: раз в такт, начиная с
+    /// `(TURNS_BEFORE_CREATURES_GO - 0.5) / ticksPerSec` после поражения,
+    /// существа побеждённого хранителя уводятся из мира. Когда уходить
+    /// больше некому, ставится `creaturesGone`.
+    ///
+    /// Вызывать после `HealthSystem` (`tick_health`) и до `DeathSystem`
+    /// (`tick_death`), как в `GameLoopManager`.
+    pub fn tick_defeat(&mut self, _kwd: &KwdFile, time: f64) {
+        let delay = (TURNS_BEFORE_CREATURES_GO - 0.5) / f64::from(self.logic_ticks_per_second());
+        let due: Vec<u8> = self
+            .defeats
+            .values()
+            .filter(|defeat| !defeat.creatures_gone && time - defeat.time >= delay)
+            .map(|defeat| defeat.player_id)
+            .collect();
+        for player_id in due {
+            // «Все существа ушли»: живые и дееспособные (не падающие в
+            // портал) ещё остались. Трупы и ушедшие не считаются.
+            let remaining = self.creatures.iter().any(|creature| {
+                creature.owner_id == player_id
+                    && !creature.removed
+                    && !creature.falling
+                    && creature.condition == CreatureCondition::Mobile
+            });
+            if remaining {
+                self.send_creatures_away(player_id);
+            } else if let Some(defeat) = self.defeats.get_mut(&player_id) {
+                defeat.creatures_gone = true;
+            }
+        }
+    }
+
+    /// Порт `KeeperDefeatSystem.sendCreaturesAway` (Java KeeperDefeatSystem.java:
+    /// 262-304). Рабочий получает урон, равный его здоровью, чтобы никто не
+    /// вернул землю. Прочие существа уходят: как и `Leave.executeTask`, в
+    /// порте они помечаются падающими в портал (`CreatureFall(PORTAL_DROP)`).
+    /// Существо в руке, без сознания/мёртвое, уже падающее, в замахе или с
+    /// задачей `LEAVE` не трогается (`LEFT_ALONE`).
+    fn send_creatures_away(&mut self, player_id: u8) {
+        let mut workers = Vec::new();
+        let mut leaving = Vec::new();
+        for (index, creature) in self.creatures.iter().enumerate() {
+            if creature.owner_id != player_id || creature.removed {
+                continue;
+            }
+            if creature.worker {
+                if creature.health.is_some_and(|health| health.current > 0) {
+                    workers.push((WorldCreatureId(index), creature.health.unwrap().current));
+                }
+                continue;
+            }
+            if creature.hand_carried
+                || creature.condition != CreatureCondition::Mobile
+                || creature.falling
+                || creature.ai_state == Some(AiState::MeleeAttack)
+                || creature
+                    .mood_work
+                    .is_some_and(|work| matches!(work.task, MoodTask::Leave { .. }))
+            {
+                continue;
+            }
+            leaving.push(WorldCreatureId(index));
+        }
+        // `EntityController.setDamage` копится в `Damage` до `HealthSystem`.
+        for (id, health) in workers {
+            self.set_damage(id, health);
+        }
+        for id in leaving {
+            self.creatures[id.0].clear_tasks();
+            // `Leave.executeTask`: `CreatureFall(PORTAL_DROP)`.
+            self.creatures[id.0].falling = true;
+        }
+    }
+
+    /// Порт `KeeperDefeatSystem.heartDestroyed` (Java KeeperDefeatSystem.java:
+    /// 176-195). `killer_id` — владелец атакующего Сердце, 0 если неизвестен
+    /// (`getKiller`, строки 204-213). Как и в Java, повторное уничтожение
+    /// уже побеждённого хранителя ничего не делает.
+    ///
+    /// Время поражения берётся из `HealthSystem.timeElapsed` — того же
+    /// тикового счётчика, что и `gameTimer.getGameTime()` в Java.
+    pub(super) fn heart_destroyed(&mut self, kwd: &KwdFile, owner_id: u8, killer_id: u8) {
+        let time = self.health_time;
+        self.heart_destroyed_at(kwd, owner_id, killer_id, time);
+    }
+
+    fn heart_destroyed_at(
+        &mut self,
+        kwd: &KwdFile,
+        owner_id: u8,
+        killer_id: u8,
+        time: f64,
+    ) {
+        // Java: `keeper == null || keeper.isDestroyed()` — выход.
+        let Some(keeper) = self.keeper(owner_id) else {
+            return;
+        };
+        if keeper.is_destroyed() {
+            return;
+        }
+        let keeper_is_ai = Self::keeper_is_ai(keeper, self.last_keeper_wins);
+        // `getKiller` возвращает 0, если внешнего атакующего нет.
+        let killer_id = if killer_id == owner_id { 0 } else { killer_id };
+        if let Some(keeper) = self.research.keeper_mut(owner_id) {
+            keeper.set_destroyed(i16::from(killer_id));
+            // Java `GameController.endGame` -> `Keeper.claimResult`:
+            // результат игры выставляется только один раз. API `endGame`
+            // отсутствует, поэтому результат забирается здесь (E23).
+            if !keeper_is_ai {
+                keeper.claim_result();
+            }
+        }
+        // `entityData.setComponent(..., KeeperDefeated(playerId, time, false))`.
+        self.defeats.insert(
+            owner_id,
+            KeeperDefeated {
+                player_id: owner_id,
+                time,
+                creatures_gone: false,
+            },
+        );
+        // Keeper.isDestroyed виден правилам захвата (`MapInformation`).
+        self.set_player_destroyed(owner_id, true);
+        // Java: `ruinHeartRoom`, затем `abandonLand`.
+        self.ruin_heart_room(kwd, owner_id);
+        self.abandon_land(kwd, owner_id);
+        // TODO(E23): `gameController.endGame(keeper.getId(), false)` для
+        // не-AI хранителя — Java KeeperDefeatSystem.java:191-193. В порте
+        // API завершения игры нет; `claim_result` выше — замена.
+        if self.last_keeper_wins {
+            self.check_last_keeper_standing();
+        } else {
+            self.check_portal_gem(kwd, owner_id);
+        }
+    }
+
+    /// Порт `KeeperDefeatSystem.getKeepersStanding` (Java
+    /// KeeperDefeatSystem.java:363-375): хранители (`id >= KEEPER1_ID`),
+    /// чьи Сердца ещё целы.
+    fn keepers_standing(&self) -> Vec<u8> {
+        self.players
+            .iter()
+            .copied()
+            .filter(|&player_id| {
+                i16::from(player_id) >= KEEPER1_ID
+                    && self.keeper(player_id).is_some_and(|keeper| !keeper.is_destroyed())
+            })
+            .collect()
+    }
+
+    /// Порт `KeeperDefeatSystem.checkLastKeeperStanding` (Java
+    /// KeeperDefeatSystem.java:306-336). Победа отдаётся только когда
+    /// оставшиеся хранители не считают друг друга врагами (союз взаимный);
+    /// иначе игра продолжается.
+    fn check_last_keeper_standing(&mut self) {
+        let standing = self.keepers_standing();
+        if standing.is_empty() {
+            return;
+        }
+        for (index, &keeper_id) in standing.iter().enumerate() {
+            let Some(keeper) = self.keeper(keeper_id) else { continue };
+            for &other_id in &standing[index + 1..] {
+                let Some(other) = self.keeper(other_id) else { continue };
+                if keeper.is_enemy(i16::from(other_id)) || other.is_enemy(i16::from(keeper_id)) {
+                    return;
+                }
+            }
+        }
+        // Java: `gameController.endGame(keeper.getId(), true)` каждому
+        // выжившему. API отсутствует — фиксируем результат `claimResult`.
+        // TODO(E23): Java KeeperDefeatSystem.java:332-334.
+        for keeper_id in standing {
+            if let Some(keeper) = self.research.keeper_mut(keeper_id) {
+                keeper.claim_result();
+            }
+        }
+    }
+
+    /// Порт `KeeperDefeatSystem.checkPortalGem` (Java KeeperDefeatSystem.java:
+    /// 338-351): если на уровне включён `HEART_MAKES_GEM` и это был
+    /// последний вражеский хранитель, на тайле его Сердца появляется
+    /// Portal Gem (object 28) героев.
+    fn check_portal_gem(&mut self, kwd: &KwdFile, keeper_id: u8) {
+        if !self.is_heart_making_gem(kwd, keeper_id) || self.keepers_standing().len() > 1 {
+            return;
+        }
+        let Some((x, y)) = self
+            .keeper(keeper_id)
+            .and_then(|keeper| keeper.dungeon_heart_location())
+        else {
+            return;
+        };
+        let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) else {
+            return;
+        };
+        self.load_portal_gem(kwd, (x, y));
+    }
+
+    /// Порт `KeeperDefeatSystem.isHeartMakingGem` (Java KeeperDefeatSystem.java:
+    /// 353-357).
+    fn is_heart_making_gem(&self, kwd: &KwdFile, keeper_id: u8) -> bool {
+        let heart_makes_gem = kwd
+            .level
+            .as_ref()
+            .is_some_and(|level| level.lvl_flags & lev_flag::HEART_MAKES_GEM != 0);
+        heart_makes_gem
+            && self
+                .keeper(keeper_id)
+                .is_some_and(|keeper| Self::keeper_is_ai(keeper, self.last_keeper_wins))
+            && self
+                .keeper(keeper_id)
+                .is_some_and(|keeper| keeper.dungeon_heart_location().is_some())
+    }
+
+    /// Порт `KeeperDefeatSystem.isAi` (Java KeeperDefeatSystem.java:359-361).
+    fn keeper_is_ai(keeper: &crate::keeper::Keeper, last_keeper_wins: bool) -> bool {
+        if last_keeper_wins {
+            return keeper.is_ai();
+        }
+        keeper.player().is_some_and(|player| player.ai)
+    }
+
+    /// Порт `ObjectsController.loadObject` в объёме Portal Gem: новый объект
+    /// на тайле Сердца, владелец — герои (`Player.GOOD_PLAYER_ID`).
+    fn load_portal_gem(&mut self, kwd: &KwdFile, tile: (u16, u16)) {
+        let position = [
+            f32::from(tile.0),
+            super::object_position_y(OBJECT_PORTAL_GEM_ID),
+            f32::from(tile.1),
+        ];
+        self.objects.push(Some(super::WorldObject {
+            object_id: OBJECT_PORTAL_GEM_ID,
+            owner_id: GOOD_PLAYER_ID as u8,
+            position,
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            health: super::object_health(kwd, OBJECT_PORTAL_GEM_ID),
+            damage: 0,
+            regeneration: super::object_regeneration(kwd, OBJECT_PORTAL_GEM_ID),
+            regeneration_time: None,
+        }));
+        self.mark_dirty(kwd, tile.0, tile.1);
+    }
     /// Порт `MapController.alterTerrain`: владелец ставится до смены
     /// местности (`changeTerrain` сам делает нейтральным не-ownable тайл),
     /// затем тайл метится изменённым.
@@ -37,37 +328,6 @@ impl World {
         }
         self.change_terrain(kwd, x, y, terrain_id);
         self.mark_dirty(kwd, x, y);
-    }
-
-    /// Порт `KeeperDefeatSystem.heartDestroyed` (Java KeeperDefeatSystem.java:
-    /// 176-195). `killer_id` — владелец атакующего Сердце, 0 если неизвестен
-    /// (`getKiller`, строки 204-213). Как и в Java, повторное уничтожение
-    /// уже побеждённого хранителя ничего не делает.
-    ///
-    /// Не перенесены: компонент `KeeperDefeated`, `endGame`,
-    /// `checkLastKeeperStanding`, Portal Gem и уход существ (E23).
-    pub(super) fn heart_destroyed(&mut self, kwd: &KwdFile, owner_id: u8, killer_id: u8) {
-        // Java: `keeper == null || keeper.isDestroyed()` — выход.
-        let Some(destroyed) = self.keeper(owner_id).map(|keeper| keeper.is_destroyed()) else {
-            return;
-        };
-        if destroyed {
-            return;
-        }
-        // `getKiller` возвращает 0, если внешнего атакующего нет.
-        let killer_id = if killer_id == owner_id { 0 } else { killer_id };
-        if let Some(keeper) = self.research.keeper_mut(owner_id) {
-            keeper.set_destroyed(i16::from(killer_id));
-            // Java `GameController.endGame` -> `Keeper.claimResult`: результат
-            // игры выставляется только один раз. `endGame` ещё не перенесён
-            // (E23), поэтому право на результат забирается здесь.
-            keeper.claim_result();
-        }
-        // Keeper.isDestroyed виден правилам захвата (`MapInformation`).
-        self.set_player_destroyed(owner_id, true);
-        // Java: `ruinHeartRoom`, затем `abandonLand`.
-        self.ruin_heart_room(kwd, owner_id);
-        self.abandon_land(kwd, owner_id);
     }
 
     /// Порт `KeeperDefeatSystem.abandonLand` (Java KeeperDefeatSystem.java:238-260).
@@ -117,7 +377,7 @@ impl World {
 mod tests {
     use std::collections::BTreeMap;
 
-    use ok_assets::kwd::catalog::{room_flag, GameObject, Room, TileConstruction};
+    use ok_assets::kwd::catalog::{room_flag, GameObject, Player, Room, TileConstruction};
     use ok_assets::kwd::terrain::{terrain_flag, Terrain};
     use ok_assets::kwd::things::{ObjectThing, Thing};
     use ok_assets::kwd::variables::{MiscType, MiscVariable};
@@ -392,5 +652,166 @@ mod tests {
 
         // Комнату Сердца Java пропускает (её руинит `ruinHeartRoom`).
         assert_eq!(world.tile(1, 1).unwrap().owner_id, PLAYER);
+    }
+
+    fn player(id: u8, ai: bool) -> Player {
+        Player {
+            player_id: id,
+            ai,
+            ..Player::default()
+        }
+    }
+
+    /// E23: поражение записывается в `KeeperDefeated`, через 5 «ходов»
+    /// рабочие получают смертельный урон, прочие уходят; после этого
+    /// ставится `creaturesGone`.
+    #[test]
+    fn defeated_keeper_loses_creatures_after_five_turns() {
+        let kwd = land_kwd();
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        world.push_test_creature([0.0, 0.0], PLAYER, true, true);
+        world.push_test_creature([4.0, 0.0], PLAYER, false, true);
+        let heart = world
+            .objects()
+            .find(|(_, object)| object.object_id == OBJECT_HEART_ID)
+            .expect("heart")
+            .0;
+
+        assert!(world.damage_object_by(heart, 100, KILLER));
+        world.tick_health(&kwd, 0.0, 0.0);
+
+        let defeat = *world.keeper_defeated(PLAYER).expect("defeat");
+        assert_eq!(defeat.player_id, PLAYER);
+        assert!(!defeat.creatures_gone);
+        world.tick_defeat(&kwd, 0.0);
+        assert!(!world.keeper_defeated(PLAYER).unwrap().creatures_gone);
+
+        // 4.5 / 30 тактов — задержка Java; берём с запасом.
+        world.tick_defeat(&kwd, 1.0);
+        let worker = world
+            .creatures()
+            .map(|(_, creature)| creature)
+            .find(|creature| creature.owner_id == PLAYER && creature.worker)
+            .expect("worker");
+        assert_eq!(worker.damage(), Some(100));
+        let other = world
+            .creatures()
+            .map(|(_, creature)| creature)
+            .find(|creature| creature.owner_id == PLAYER && !creature.worker)
+            .expect("other");
+        assert!(other.is_falling());
+        assert!(!world.keeper_defeated(PLAYER).unwrap().creatures_gone);
+
+        // Урон применяется `HealthSystem`; рабочих больше нет в строю.
+        world.tick_health(&kwd, 1.0, 1.0);
+        world.tick_defeat(&kwd, 1.1);
+        assert!(world.keeper_defeated(PLAYER).unwrap().creatures_gone);
+    }
+
+    /// E23: lastKeeperWins — последний выживший хранитель получает результат.
+    #[test]
+    fn last_keeper_standing_wins_in_skirmish() {
+        let mut kwd = land_kwd();
+        kwd.players = Some(
+            [(PLAYER, player(PLAYER, false)), (KILLER, player(KILLER, false))]
+                .into_iter()
+                .collect(),
+        );
+        let mut world = World::new(&kwd, &[PLAYER, KILLER]).expect("world");
+        world.set_last_keeper_wins(true);
+        let heart = world
+            .objects()
+            .find(|(_, object)| object.object_id == OBJECT_HEART_ID)
+            .expect("heart")
+            .0;
+
+        assert!(world.damage_object_by(heart, 100, KILLER));
+        world.tick_health(&kwd, 0.0, 0.0);
+
+        assert!(world.player_is_destroyed(PLAYER));
+        assert!(!world.keeper(KILLER).unwrap().is_destroyed());
+        // `endGame(keeperId, true)` -> `claimResult` уже вызван победителю.
+        assert!(!world
+            .research
+            .keeper_mut(KILLER)
+            .expect("winner")
+            .claim_result());
+    }
+
+    /// E24: захват комнаты Сердца заполняет `dungeon_heart_location` нового
+    /// владельца (`PlayerRoomControl.onCaptured` -> `onBuild`).
+    #[test]
+    fn captured_heart_sets_dungeon_heart_location() {
+        let mut kwd = land_kwd();
+        kwd.players = Some(
+            [(PLAYER, player(PLAYER, false)), (KILLER, player(KILLER, false))]
+                .into_iter()
+                .collect(),
+        );
+        let mut world = World::new(&kwd, &[PLAYER, KILLER]).expect("world");
+        let heart_room = world.tile(1, 1).unwrap().room_id.expect("heart room");
+
+        // Загрузка: местоположение уже известно владельцу Сердца.
+        assert_eq!(
+            world.keeper(PLAYER).unwrap().dungeon_heart_location(),
+            Some((1, 1))
+        );
+        assert_eq!(
+            world.keeper(KILLER).unwrap().dungeon_heart_location(),
+            None
+        );
+
+        world.transfer_room(&kwd, heart_room, KILLER);
+
+        assert_eq!(
+            world.keeper(KILLER).unwrap().dungeon_heart_location(),
+            Some((1, 1))
+        );
+    }
+
+    /// E23: без lastKeeperWins последнее вражеское Сердце оставляет Portal
+    /// Gem (object 28) героев на своём тайле.
+    #[test]
+    fn last_ai_heart_spawns_portal_gem() {
+        let mut kwd = land_kwd();
+        kwd.players = Some(
+            [(PLAYER, player(PLAYER, true)), (KILLER, player(KILLER, false))]
+                .into_iter()
+                .collect(),
+        );
+        kwd.level.as_mut().unwrap().lvl_flags |= ok_assets::kwd::lev_flag::HEART_MAKES_GEM;
+        if let Some(objects) = kwd.objects.as_mut() {
+            objects.insert(
+                28,
+                GameObject {
+                    object_id: 28,
+                    ..GameObject::default()
+                },
+            );
+        }
+        let mut world = World::new(&kwd, &[PLAYER, KILLER]).expect("world");
+        assert!(!world.last_keeper_wins());
+        let heart_tile = world
+            .keeper(PLAYER)
+            .unwrap()
+            .dungeon_heart_location()
+            .expect("heart location");
+        let heart = world
+            .objects()
+            .find(|(_, object)| object.object_id == OBJECT_HEART_ID)
+            .expect("heart")
+            .0;
+
+        assert!(world.damage_object_by(heart, 100, KILLER));
+        world.tick_health(&kwd, 0.0, 0.0);
+
+        let gem = world
+            .objects()
+            .find(|(_, object)| object.object_id == 28)
+            .expect("portal gem")
+            .1;
+        assert_eq!(gem.owner_id, GOOD_PLAYER_ID as u8);
+        let gem_tile = crate::movement::position_tile([gem.position[0], gem.position[2]]);
+        assert_eq!(gem_tile, Some((heart_tile.0 as u16, heart_tile.1 as u16)));
     }
 }

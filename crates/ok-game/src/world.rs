@@ -23,6 +23,7 @@ use crate::researchable::ResearchableType;
 mod creatures;
 pub use creatures::{CreatureCondition, CreatureOrder, WorldCreature, WorldCreatureId};
 mod defeat;
+pub use defeat::KeeperDefeated;
 mod dig_work;
 pub use dig_work::DigWork;
 mod disturbance;
@@ -683,6 +684,12 @@ pub struct World {
     /// Порт `Keeper.isDestroyed` для правил захвата (`MapInformation`).
     /// Заполняется при удалении Сердца Подземелья (`KeeperDefeatSystem`).
     destroyed_players: HashSet<u8>,
+    /// Порт компонента `KeeperDefeated` по игроку: время поражения и
+    /// признак, что существ больше нет (`creaturesGone`).
+    defeats: BTreeMap<u8, defeat::KeeperDefeated>,
+    /// Порт параметра `lastKeeperWins` конструктора `KeeperDefeatSystem`:
+    /// `GameLoopManager` передаёт `true` для сетевой/скирмиш-игры.
+    last_keeper_wins: bool,
     /// Порт `KeeperDefeatSystem.getKiller`: последний внешний игрок,
     /// ранивший объект. В Java убийца ищется по `AttackTarget` в момент
     /// разрушения Сердца; в порте объекты не являются целью существ, поэтому
@@ -826,6 +833,15 @@ impl World {
             tiles,
             players,
             destroyed_players: HashSet::new(),
+            defeats: BTreeMap::new(),
+            // `GameLoopManager`: `players != null && !players.isEmpty()` —
+            // лобби в порте нет, поэтому признак берётся из флагов уровня.
+            last_keeper_wins: kwd.level.as_ref().is_some_and(|level| {
+                level.lvl_flags
+                    & (ok_assets::kwd::lev_flag::IS_MULTIPLAYER_LEVEL
+                        | ok_assets::kwd::lev_flag::IS_SKIRMISH_LEVEL)
+                    != 0
+            }),
             object_attackers: BTreeMap::new(),
             rooms: Vec::new(),
             objects: Vec::new(),
@@ -2203,6 +2219,30 @@ impl World {
         self.research
             .set_room_owned(owner, room.room_id, old_owner_has_room);
         self.research.set_room_owned(player_id, room.room_id, true);
+        // `PlayerRoomControl.onCaptured` -> `onBuild`: у нового владельца
+        // появляется комната, а с ней и местоположение Сердца (E24).
+        self.on_room_built(room_index);
+    }
+
+    /// Порт `PlayerRoomControl.onBuild` в части `Keeper.dungeonHeartLocation`
+    /// (Java PlayerRoomControl.java:103-118): при появлении у хранителя
+    /// комнаты Сердца Подземелья запоминается её центр. Как и в оригинале,
+    /// уже известное местоположение не перезаписывается.
+    fn on_room_built(&mut self, room_index: u32) {
+        let Some(room) = self.rooms.get(room_index as usize) else {
+            return;
+        };
+        // `FiveByFiveRotatedController` — комната Сердца (roomId 5).
+        if room.room_id != 5 {
+            return;
+        }
+        let (owner_id, center) = (room.owner_id, room.center());
+        let Some(center) = center else { return };
+        if let Some(keeper) = self.research.keeper_mut(owner_id) {
+            if keeper.dungeon_heart_location().is_none() {
+                keeper.set_dungeon_heart_location(Some(center));
+            }
+        }
     }
 
     /// `AbstractRoomObjectControl.captured`: новый владелец комнаты получает
