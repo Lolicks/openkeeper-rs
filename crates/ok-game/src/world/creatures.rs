@@ -50,10 +50,12 @@ pub struct WorldCreature {
     pub(super) combat_pit_fighter: bool,
     pub trigger_id: Option<u16>,
     pub condition: CreatureCondition,
-    /// `Death.startTime` загруженного `Thing.DeadBody`: такой труп ещё даёт
-    /// `Mana(-MANA_GENERATION_IMP)` до распада в `DeathSystem`. У убитого в
-    /// игре существа `HealthSystem.processDeath` снимает `Mana` сразу.
+    /// `Death.startTime`: с этого времени `DeathSystem` отсчитывает распад.
+    /// Загруженный `Thing.DeadBody` стартует с 0; убитое существо — со
+    /// времени смерти (`HealthSystem.processDeath`).
     pub(super) dead_body_since: Option<f64>,
+    /// `DeathSystem` удалил сущность: слот остаётся, но существа больше нет.
+    pub(super) removed: bool,
     pub health: Option<Health>,
     pub gold: i32,
     pub max_gold: i32,
@@ -419,6 +421,7 @@ impl World {
                 trigger_id: (base.trigger_id != 0).then_some(base.trigger_id),
                 condition,
                 dead_body_since: corpse.then_some(0.0),
+                removed: false,
                 health: (condition != CreatureCondition::Dead)
                     .then_some(Health { current, maximum }),
                 gold: (f64::from(base.gold_held) * 0.01 * f64::from(attrs.max_gold)) as i32,
@@ -574,6 +577,7 @@ impl World {
         self.creatures
             .iter()
             .enumerate()
+            .filter(|(_, creature)| !creature.removed)
             .map(|(id, creature)| (WorldCreatureId(id), creature))
     }
 

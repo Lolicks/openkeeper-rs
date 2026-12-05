@@ -90,6 +90,8 @@ impl World {
         self.tick_slap(kwd, tpf);
         // HealthSystem идёт после PayDaySystem и до PlayerSpellbookSystem
         self.tick_health(kwd, time, tpf);
+        // GameLoopManager: DeathSystem после HealthSystem.
+        self.tick_death(kwd);
         self.tick_stored_books();
         // GameLoopManager: ChickenSpawnSystem идёт до CreatureAiSystem
         self.tick_chicken_spawn(kwd, time, tpf, rng);

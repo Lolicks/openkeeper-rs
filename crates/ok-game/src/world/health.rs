@@ -245,12 +245,31 @@ impl World {
         creature.condition = CreatureCondition::Dead;
         // `HealthSystem.processDeath` удаляет `Mana` вместе с существом,
         // даже если труп ещё лежит до `DeathSystem`.
-        creature.dead_body_since = None;
+        creature.dead_body_since = Some(self.health_time);
         creature.health = None;
         creature.mood = None;
         creature.mana_generation = 0;
         creature.ai_state = None;
         creature.stop_navigation();
+    }
+
+    /// Порт `DeathSystem.processTick`: сущность с `Death` исчезает через
+    /// `DEAD_BODY_DIES_AFTER_SECONDS` после смерти. `HauledBy` пока не
+    /// перенесён, поэтому перенос трупа таймер не продлевает.
+    pub(super) fn tick_death(&mut self, kwd: &KwdFile) {
+        let decay = f64::from(misc_value(kwd, MiscType::DeadBodyDiesAfterSeconds) as i32);
+        let now = self.health_time;
+        for creature in &mut self.creatures {
+            if creature.removed || creature.condition != CreatureCondition::Dead {
+                continue;
+            }
+            if creature
+                .dead_body_since
+                .is_some_and(|start| now - start >= decay)
+            {
+                creature.removed = true;
+            }
+        }
     }
 
     /// `processUnconscious`: цель атаки снимается, здоровье 0, начало отсчёта
