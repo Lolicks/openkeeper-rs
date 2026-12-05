@@ -31,6 +31,7 @@ use crate::torch;
 use crate::torch_flame;
 use crate::water;
 use ok_assets::kwd::art::{art_resource_flag, ArtResourceData};
+use ok_assets::kwd::catalog::object_flag;
 use ok_assets::kwd::catalog2::door_flag;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::Thing;
@@ -73,6 +74,10 @@ struct App {
     /// Рука-курсор из `Data/Sprite.WAD` (ленивая загрузка PNG).
     cursors: CursorManager,
     tag_drag: TagDrag,
+    /// Активное выделение тегов (ЛКМ начата на taggable-тайле). Порт
+    /// `selectionHandler.isActive()` для выбора `HOLD_PICKAXE_TAGGING`
+    /// (`PlayerInteractionState:662-663`).
+    tagging: bool,
     /// Предмет, удерживаемый рукой хранителя до сброса ПКМ.
     hand_object: Option<WorldObject>,
     hand_creature: Option<WorldCreatureId>,
@@ -1343,6 +1348,7 @@ impl ApplicationHandler for App {
                 } else if let Some(point) = self.pointed_tile() {
                     if self.world.as_ref().is_some_and(|world| map_point(world, point).is_some()) {
                         self.tag_drag.cancel();
+                        self.tagging = false;
                     }
                 }
             }
@@ -1377,8 +1383,26 @@ impl ApplicationHandler for App {
 }
 
 impl App {
+    /// Позиция указателя в экранных координатах. В режиме `--shot` событий
+    /// мыши нет; чтобы скриншот не зависел от физической позиции мыши,
+    /// ставим указатель в центр окна (обычный запуск это не затрагивает).
+    fn pointer_position(&self) -> Option<PhysicalPosition<f64>> {
+        if self.shot.is_some() && !self.shot_taken {
+            let size = self
+                .window
+                .as_ref()
+                .map(|w| w.inner_size())
+                .unwrap_or_default();
+            return Some(PhysicalPosition::new(
+                size.width as f64 * 0.5,
+                size.height as f64 * 0.5,
+            ));
+        }
+        self.cursor
+    }
+
     fn pointed_tile(&self) -> Option<TileIndex> {
-        let cursor = self.cursor?;
+        let cursor = self.pointer_position()?;
         let size = self.window.as_ref()?.inner_size();
         if size.width == 0 || size.height == 0 {
             return None;
@@ -1398,6 +1422,65 @@ impl App {
         Some(hit.tile)
     }
 
+    /// Состояние тайла под указателем, которое есть в порте (без тумана,
+    /// GUI и hover-пикинга сущностей — см. U10/U13).
+    fn pointed_cursor_state(&self) -> PointedCursorState {
+        let Some(point) = self.pointed_tile() else {
+            return PointedCursorState::default();
+        };
+        let Some(world) = self.world.as_ref() else {
+            return PointedCursorState::default();
+        };
+        let Some(tile) = map_point(world, point) else {
+            return PointedCursorState::default();
+        };
+        // `PlayerInteractionState:561-569`: `isTaggable` для исследованной
+        // земли — флаг `Terrain.TAGGABLE` (`isHighlightable` в
+        // `FogOfWarController:573-581`).
+        let taggable = world.is_taggable(&self.kwd, point);
+        // `isInteractable` (`PlayerInteractionState:399-432, 657-658`):
+        // `interactiveControl != null && (pickable || interactable) &&
+        // controlId == player`. Владелец и есть controlId у дверей/ловушек/
+        // объектов (`Owner(ownerId, ownerId)`, DoorsController:126,
+        // TrapsController:104, ObjectsController:210).
+        //  * двери и ловушки получают `Interaction(true, …)` всегда
+        //    (DoorsController:155, TrapsController:117);
+        //  * у объектов `Interaction` создаётся только при
+        //    `CAN_BE_SLAPPED || CAN_BE_PICKED_UP` (ObjectsController:265-269).
+        //    Тогда `PlayerInteractionState:429-431` даёт POINTER, если объект
+        //    `isPickable` (pickUppable) или `isInteractable` (interactable ||
+        //    slappable); при наличии Interaction хотя бы одно из этих условий
+        //    выполнено (`EntityViewControl:132-150`).
+        let own_interactive = world
+            .doors_at(tile)
+            .any(|(_, door)| door.owner_id == LOCAL_PLAYER)
+            || world
+                .traps()
+                .iter()
+                .any(|trap| trap.point == Some(tile) && trap.owner_id == LOCAL_PLAYER)
+            || world.objects().any(|(_, object)| {
+                object.owner_id == LOCAL_PLAYER
+                    && ok_game::movement::position_tile([
+                        object.position[0],
+                        object.position[2],
+                    ]) == Some(tile)
+                    && self
+                        .kwd
+                        .objects
+                        .as_ref()
+                        .and_then(|objects| objects.get(&object.object_id))
+                        .is_some_and(|definition| {
+                            definition.flags
+                                & (object_flag::CAN_BE_PICKED_UP | object_flag::CAN_BE_SLAPPED)
+                                != 0
+                        })
+            });
+        PointedCursorState {
+            taggable,
+            own_interactive,
+        }
+    }
+
     fn hand_mouse_button(&mut self, state: ElementState) {
         if state == ElementState::Pressed {
             if let Some(id) = self.hand_creature {
@@ -1414,12 +1497,14 @@ impl App {
                     if let Some(world) = &mut self.world {
                         self.hand_creature = world.take_hand_creature_at(point, LOCAL_PLAYER);
                         if self.hand_creature.is_some() {
+                            self.tagging = false;
                             self.static_scene = None;
                             self.scene = None;
                             return;
                         }
                         self.hand_object = world.take_hand_object_at(point);
                         if self.hand_object.is_some() {
+                            self.tagging = false;
                             self.static_scene = None;
                             self.scene = None;
                             return;
@@ -1452,18 +1537,20 @@ impl App {
             return;
         };
         let Some(object) = self.hand_object.take() else { return };
-        // Одноразовая анимация сброса: DropGold.png / DropThing.png.
-        self.reaction = Some((
-            if object.loose_gold.is_some() {
-                CursorKind::DropGold
-            } else {
-                CursorKind::DropThing
-            },
-            Instant::now(),
-        ));
+        // Java `PlayerInteractionState:848-851`: реакция сброса запускается
+        // только если `entityViewControl.getDropCursor() != null`.
+        // `ObjectViewControl:247-252` возвращает `DROP_GOLD` только для
+        // `OBJECT_TYPE_GOLD`, для остальных — `super.getDropCursor()`, а
+        // `EntityViewControl:157-159` возвращает null. Поэтому для не-золота
+        // `DROP_THING` не проигрываем.
+        let is_gold = object.loose_gold.is_some();
         if let Some(world) = &mut self.world {
             // `point` уже прошёл проверку границ в `map_point`.
-            let _ = world.drop_hand_object_at(object, point);
+            let dropped = world.drop_hand_object_at(object, point);
+            // Java играет реакцию после успешного `drop` (848-851).
+            if dropped && is_gold {
+                self.reaction = Some((CursorKind::DropGold, Instant::now()));
+            }
             self.static_scene = None;
             self.scene = None;
         }
@@ -1473,6 +1560,7 @@ impl App {
         let Some(point) = self.pointed_tile() else {
             if state == ElementState::Released && self.cursor.is_none() {
                 self.tag_drag.cancel();
+                self.tagging = false;
             }
             return;
         };
@@ -1481,8 +1569,15 @@ impl App {
             return;
         }
         match state {
-            ElementState::Pressed => self.tag_drag.press(point, world.is_taggable(&self.kwd, point)),
+            ElementState::Pressed => {
+                let taggable = world.is_taggable(&self.kwd, point);
+                if taggable {
+                    self.tagging = true;
+                }
+                self.tag_drag.press(point, taggable);
+            }
             ElementState::Released => {
+                self.tagging = false;
                 if let Some(order) = self.tag_drag.release(point, LOCAL_PLAYER, |start| {
                     map_point(world, start)
                         .and_then(|(x, y)| world.tile(x, y))
@@ -1679,10 +1774,9 @@ impl App {
 
         let outline = self.tag_outline();
 
-        // Порт `PlayerInteractionState`: рука хранителя выбирает курсор.
-        // IDLE по умолчанию, HOLD_GOLD с золотом в руке, HOLD_THING — с
-        // остальными предметами и существами.
-        // Реакция руки (Slap/Drop*) проигрывается один раз и перекрывает базу.
+        // Порт `PlayerInteractionState.updateCursor` (638-677).
+        // Реакция руки (Slap/DropGold) проигрывается один раз и перекрывает
+        // базовый выбор.
         let reaction = self.reaction.filter(|(kind, started)| {
             let frames = cursor::spec(*kind).frames.max(1);
             started.elapsed().as_secs_f32()
@@ -1691,24 +1785,18 @@ impl App {
         if reaction.is_none() {
             self.reaction = None;
         }
-        let base_kind = cursor_kind(self.hand_object.as_ref(), self.hand_creature.is_some());
+        let pointed = self.pointed_cursor_state();
+        let base_kind = cursor_kind(
+            self.hand_object.as_ref(),
+            self.hand_creature.is_some(),
+            pointed,
+            self.tagging,
+        );
         let kind = reaction.map_or(base_kind, |(kind, _)| kind);
         let cursor_time = reaction.map_or(t, |(_, started)| started.elapsed().as_secs_f32());
-        let cursor_position = self.cursor.map(|p| [p.x, p.y]);
-        // Автоскриншот без событий мыши: ставим руку в центр окна, чтобы
-        // проверить текстурированный курсор (обычный запуск это не затрагивает).
-        let render_cursor_position = cursor_position.or_else(|| {
-            if self.shot.is_some() && !self.shot_taken {
-                let size = self
-                    .window
-                    .as_ref()
-                    .map(|w| w.inner_size())
-                    .unwrap_or_default();
-                Some([size.width as f64 * 0.5, size.height as f64 * 0.5])
-            } else {
-                None
-            }
-        });
+        // Автоскриншот без событий мыши: `pointer_position` ставит указатель
+        // в центр окна (обычный запуск это не затрагивает).
+        let render_cursor_position = self.pointer_position().map(|p| [p.x, p.y]);
         let cursor_draw = render_cursor_position.and_then(|position| {
             let image = self.cursors.load_with_fallback(kind)?;
             Some(CursorDraw {
@@ -1759,16 +1847,58 @@ fn map_point(world: &ok_game::World, (x, y): TileIndex) -> Option<(u16, u16)> {
     (x < world.width && y < world.height).then_some((x, y))
 }
 
-/// Курсор руки: золото — `HOLD_GOLD`, прочий предмет/существо — `HOLD_THING`.
-fn cursor_kind(hand_object: Option<&WorldObject>, hand_creature: bool) -> CursorKind {
+/// Состояние тайла под указателем, доступное в порте.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PointedCursorState {
+    taggable: bool,
+    own_interactive: bool,
+}
+
+/// Курсор руки — порт `PlayerInteractionState.updateCursor` (638-677).
+///
+/// Порядок в Java: `reactionCursor` (653-656) → POINTER при
+/// `isOnGui || isInteractable || SPELL` (657-658) → pickaxe по
+/// `selectionHandler.isActive() && isTaggable` / `isTaggable` (662-665) →
+/// `keeperHandState.getItem().getInHandCursor()` (666-670) → IDLE (671-672).
+///
+/// В порте нет GUI и заклинаний, а `isTaggable` — это флаг `TAGGABLE`
+/// (`FogOfWarController:573-581`). `isInteractable()` при `isTaggable`
+/// сбрасывает `interactiveControl` (`PlayerInteractionState:399-402`),
+/// поэтому taggable проверяется раньше POINTER. Рука проверяется ещё раньше:
+/// иначе переноска золота/предмета над обычной землёй теряла бы HOLD_GOLD/
+/// HOLD_THING. Java на наведение над taggable возвращает HOLD_PICKAXE
+/// (и HOLD_PICKAXE_TAGGING при активном выделении); `CursorType.PICKAXE_TAG`
+/// в `PlayerInteractionState` не используется (`CursorFactory:93` — только
+/// объявление), поэтому берём именно курсоры PickAxeHold*.
+fn cursor_kind(
+    hand_object: Option<&WorldObject>,
+    hand_creature: bool,
+    pointed: PointedCursorState,
+    tagging: bool,
+) -> CursorKind {
     if hand_creature {
+        // `CreatureViewControl:381-383` → HOLD_THING.
         return CursorKind::HoldThing;
     }
-    match hand_object {
-        Some(object) if object.loose_gold.is_some() => CursorKind::HoldGold,
-        Some(_) => CursorKind::HoldThing,
-        None => CursorKind::Idle,
+    if let Some(object) = hand_object {
+        // `ObjectViewControl:239-244`: золото → HOLD_GOLD, иначе HOLD_THING.
+        return if object.loose_gold.is_some() {
+            CursorKind::HoldGold
+        } else {
+            CursorKind::HoldThing
+        };
     }
+    if pointed.taggable {
+        return if tagging {
+            CursorKind::HoldPickaxeTagging
+        } else {
+            CursorKind::HoldPickaxe
+        };
+    }
+    if pointed.own_interactive {
+        return CursorKind::Pointer;
+    }
+    CursorKind::Idle
 }
 
 /// Сохранение RGBA в PNG.
@@ -1786,6 +1916,56 @@ pub fn save_png(
     let mut writer = encoder.write_header()?;
     writer.write_image_data(rgba)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_follows_interaction_state() {
+        let empty = PointedCursorState::default();
+        assert_eq!(cursor_kind(None, false, empty, false), CursorKind::Idle);
+        // `PlayerInteractionState:664-665` — HOLD_PICKAXE над taggable.
+        let taggable = PointedCursorState {
+            taggable: true,
+            ..empty
+        };
+        assert_eq!(
+            cursor_kind(None, false, taggable, false),
+            CursorKind::HoldPickaxe
+        );
+        // `PlayerInteractionState:662-663` — вариант с активным выделением.
+        assert_eq!(
+            cursor_kind(None, false, taggable, true),
+            CursorKind::HoldPickaxeTagging
+        );
+        // `PlayerInteractionState:657-658` — POINTER над своим
+        // интерактивным объектом (дверь/ловушка/объект с Interaction).
+        let interactive = PointedCursorState {
+            own_interactive: true,
+            ..empty
+        };
+        assert_eq!(
+            cursor_kind(None, false, interactive, false),
+            CursorKind::Pointer
+        );
+        // `PlayerInteractionState:399-402`: при isTaggable интерактивный
+        // контрол сбрасывается, поэтому pickaxe важнее POINTER.
+        let both = PointedCursorState {
+            taggable: true,
+            own_interactive: true,
+        };
+        assert_eq!(
+            cursor_kind(None, false, both, false),
+            CursorKind::HoldPickaxe
+        );
+        // Существо в руке перекрывает состояние тайла (HOLD_THING).
+        assert_eq!(
+            cursor_kind(None, true, taggable, true),
+            CursorKind::HoldThing
+        );
+    }
 }
 
 /// Запуск сцены мира.
@@ -1816,6 +1996,7 @@ pub fn run(
         cursor: None,
         cursors,
         tag_drag: TagDrag::default(),
+        tagging: false,
         hand_object: None,
         hand_creature: None,
         middle_drag: false,
