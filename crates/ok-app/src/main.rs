@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ok_assets::kwd::{MapDataType, KwdFile as KwdLevel};
+use ok_assets::sound::{BankMapFile, SdtFile, SfChunk, SfData, SfFile};
 use ok_assets::wad::WadFile;
 use ok_core::Config;
 
@@ -167,6 +168,27 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("sdt") => match rest.get(1) {
+            Some(f) => cmd_sdt(Path::new(f)),
+            None => {
+                eprintln!("Использование: openkeeper-rs sdt <файл.sdt>");
+                ExitCode::FAILURE
+            }
+        },
+        Some("bankmap") => match rest.get(1) {
+            Some(f) => cmd_bankmap(Path::new(f)),
+            None => {
+                eprintln!("Использование: openkeeper-rs bankmap <*BANK.map>");
+                ExitCode::FAILURE
+            }
+        },
+        Some("sf") => match rest.get(1) {
+            Some(f) => cmd_sf(Path::new(f)),
+            None => {
+                eprintln!("Использование: openkeeper-rs sf <файл.sf2>");
+                ExitCode::FAILURE
+            }
+        },
         Some("bf4") => match (rest.get(1), rest.get(2)) {
             (Some(f), Some(out_dir)) => cmd_bf4(Path::new(f), Path::new(out_dir)),
             _ => {
@@ -216,7 +238,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Использование:\n  openkeeper-rs [--dk2 <путь>] [команда]\n\nКоманды:\n  (без команды)      отчёт по EngineTextures.WAD из установки DK2\n  list <wad>         список содержимого архива\n  extract <wad> <имя> <файл>\n  extract-all <wad> <папка>\n  research <уровень.kwd> [<x> <y> <очки>...]\n  research-replay <уровень.kwd> <игрок> <секунды> <seed>\n  navigation <уровень.kwd> <игрок> <x1> <y1> <x2> <y2> [...]"
+        "Использование:\n  openkeeper-rs [--dk2 <путь>] [команда]\n\nКоманды:\n  (без команды)      отчёт по EngineTextures.WAD из установки DK2\n  list <wad>         список содержимого архива\n  extract <wad> <имя> <файл>\n  extract-all <wad> <папка>\n  sdt <файл.sdt>     список записей SDT-архива\n  bankmap <*.map>    список архивов *BANK.map\n  sf <файл.sf2>      дерево чанков SoundFont 2\n  research <уровень.kwd> [<x> <y> <очки>...]\n  research-replay <уровень.kwd> <игрок> <секунды> <seed>\n  navigation <уровень.kwd> <игрок> <x1> <y1> <x2> <y2> [...]"
     );
     ExitCode::FAILURE
 }
@@ -1223,6 +1245,124 @@ fn cmd_str(path: &Path) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// Список записей SDT-архива (имя, смещение данных, размер).
+fn cmd_sdt(path: &Path) -> ExitCode {
+    let sdt = match SdtFile::open(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Не удалось прочитать {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let with_data = sdt.iter_entries().count();
+    println!(
+        "{}: {} записей ({} с данными)",
+        path.display(),
+        sdt.entries.len(),
+        with_data
+    );
+    for (index, entry) in sdt.entries.iter().enumerate() {
+        match entry {
+            Some(entry) => println!(
+                "  [{index}] {:<16} offset={} size={} header={} rate={} bits={} type={:?} samples={}",
+                entry.name,
+                entry.data_offset,
+                entry.data_size,
+                entry.header_size,
+                entry.sample_rate,
+                entry.bits_per_sample,
+                entry.sound_type,
+                entry.n_samples
+            ),
+            None => println!("  [{index}] <blank>"),
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Список архивов в *BANK.map.
+fn cmd_bankmap(path: &Path) -> ExitCode {
+    let map = match BankMapFile::open(path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("Не удалось прочитать {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!(
+        "{}: {} записей; unknown1={} unknown2=0x{:08X}",
+        path.display(),
+        map.entries.len(),
+        map.unknown1,
+        map.unknown2
+    );
+    for (index, entry) in map.entries.iter().enumerate() {
+        let flags: Vec<&str> = entry.flags.iter().map(|f| f.name()).collect();
+        println!(
+            "  [{index}] {:<24} flags=[{}] handle=0x{:08X} ref={} namePtr=0x{:08X} unused={}",
+            entry.name,
+            flags.join(","),
+            entry.archive_handle,
+            entry.ref_count,
+            entry.name_ptr,
+            entry.unused
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// Дерево чанков SoundFont 2.
+fn cmd_sf(path: &Path) -> ExitCode {
+    let sf = match SfFile::open(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Не удалось прочитать {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("{}: SoundFont 2", path.display());
+    print_sf_chunk(&sf.chunk, 0);
+    ExitCode::SUCCESS
+}
+
+fn print_sf_chunk(chunk: &SfChunk, depth: usize) {
+    let indent = "  ".repeat(depth);
+    let kind = chunk
+        .chunk_type
+        .map(|t| format!("{t:?}"))
+        .unwrap_or_else(|| "-".to_string());
+    let subtype = chunk.sub_type.map(|s| s.code()).unwrap_or("?");
+    println!(
+        "{indent}{subtype} type={kind} size={}{}",
+        chunk.size,
+        sf_data_summary(&chunk.data)
+    );
+    for child in chunk.children.values() {
+        print_sf_chunk(child, depth + 1);
+    }
+}
+
+fn sf_data_summary(data: &SfData) -> String {
+    match data {
+        SfData::None => String::new(),
+        SfData::Strings(values) => format!(" strings={values:?}"),
+        SfData::Shorts(values) => format!(" shorts={}", values.len()),
+        SfData::VersionTags(values) => format!(" versions={values:?}"),
+        SfData::PresetHeaders(values) => format!(" presets={}", values.len()),
+        SfData::PresetBags(values) => format!(" bags={}", values.len()),
+        SfData::ModLists(values) => format!(" mods={}", values.len()),
+        SfData::GenLists(values) => format!(" gens={}", values.len()),
+        SfData::Insts(values) => format!(" instruments={}", values.len()),
+        SfData::InstBags(values) => format!(" bags={}", values.len()),
+        SfData::InstModLists(values) => format!(" mods={}", values.len()),
+        SfData::InstGenLists(values) => format!(" gens={}", values.len()),
+        SfData::Samples(values) => format!(" samples={}", values.len()),
+    }
 }
 
 /// Валидация BF4-шрифтов: глифы в PNG (16 градаций серого).

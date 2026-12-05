@@ -8,6 +8,7 @@ pub mod hiscores;
 pub mod kcs;
 pub mod kmf;
 pub mod kwd;
+pub mod sound;
 pub mod spr;
 pub mod str;
 pub mod textures;
