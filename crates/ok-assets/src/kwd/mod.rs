@@ -66,6 +66,13 @@ pub(crate) fn check_offset(
 }
 
 /// Порт `MapDataTypeEnum`. Идентификаторы секций KWD.
+///
+/// Отличие от Java: `ConversionUtils.parseEnum` для неизвестного id возвращает
+/// `null`, после чего `readKwdHeader`/`switch` падают с NPE. Здесь id
+/// сохраняется сырым, [`MapDataType::from_value`] возвращает `None`, а
+/// [`read_kwd_header`] продолжает разбор — неизвестная секция пропускается по
+/// полю `size` (иначе карты с `GLOBALS` не читались бы). Это осознанное
+/// отличие; см. [`skip_section`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MapDataType(pub u32);
 
@@ -112,6 +119,37 @@ impl MapDataType {
             _ => "UNKNOWN",
         }
     }
+
+    /// Порт `ConversionUtils.parseEnum(MapDataTypeEnum.class)`:
+    /// неизвестный id → `None` (в Java — `null`).
+    pub fn from_value(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::GLOBALS),
+            100 => Some(Self::MAP),
+            110 => Some(Self::TERRAIN),
+            120 => Some(Self::ROOMS),
+            130 => Some(Self::TRAPS),
+            140 => Some(Self::DOORS),
+            150 => Some(Self::KEEPER_SPELLS),
+            160 => Some(Self::CREATURE_SPELLS),
+            170 => Some(Self::CREATURES),
+            180 => Some(Self::PLAYERS),
+            190 => Some(Self::THINGS),
+            210 => Some(Self::TRIGGERS),
+            220 => Some(Self::LEVEL),
+            230 => Some(Self::VARIABLES),
+            240 => Some(Self::OBJECTS),
+            250 => Some(Self::EFFECT_ELEMENTS),
+            260 => Some(Self::SHOTS),
+            270 => Some(Self::EFFECTS),
+            _ => None,
+        }
+    }
+
+    /// Известен ли тип секции (обратное к `parseEnum` → `null`).
+    pub fn is_known(self) -> bool {
+        Self::from_value(self.0).is_some()
+    }
 }
 
 /// Порт `ResourceChunkReader.readTimestamp()`.
@@ -149,6 +187,11 @@ pub struct KwdHeader {
 impl KwdHeader {
     /// Порт `KwdFile.KwdHeader.getItemSize()`.
     ///
+    /// Отличие от Java (осознанное): Java при `itemCount == 0` бросает
+    /// `ArithmeticException` (деление на ноль). Здесь возвращается 0, чтобы
+    /// заголовок можно было безопасно сформировать/прочитать. Секции с
+    /// `itemCount == 0` всё равно не читают записи (`for 0..item_count`).
+    ///
     /// Предупреждение: применимо не ко всем секциям.
     pub fn item_size(&self) -> u64 {
         (self.size - self.header_size as u64) / self.item_count.max(1) as u64
@@ -178,7 +221,8 @@ fn read_timestamp(r: &mut ByteReader) -> Result<Option<Timestamp>, KwdError> {
 }
 
 /// Порт `KwdFile.readKwdHeader(ISeekableResourceReader)`.
-pub fn read_kwd_header(r: &mut ByteReader) -> Result<KwdHeader, KwdError> {    let start_offset = r.position();
+pub fn read_kwd_header(r: &mut ByteReader) -> Result<KwdHeader, KwdError> {
+    let start_offset = r.position();
     let mut header_size = 28u32;
 
     let mut header = KwdHeader {
@@ -212,10 +256,16 @@ pub fn read_kwd_header(r: &mut ByteReader) -> Result<KwdHeader, KwdError> {    l
     let header_end_offset = r.read_u32()?;
 
     // Полезная нагрузка заголовка (состав и размер зависят от типа секции)
-    let payload_size = header_end_offset as i64
-        - ((r.position() - start_offset) as i64 - header_size as i64);
+    let payload_size =
+        header_end_offset as i64 - ((r.position() - start_offset) as i64 - header_size as i64);
     let payload = r.read_bytes(payload_size.max(0) as usize)?;
     header.header_size = header_size + payload.len() as u32 - 8; // минус check & data size
+
+    // Порт проверки Java: `data.getFilePointer() != startOffset + headerSize`.
+    // Java ограничивается предупреждением и продолжает.
+    if r.position() != start_offset + header.header_size as usize {
+        warn!("Incorrect parsing of file header");
+    }
     let mut p = ByteReader::new(payload);
 
     match header.id {
@@ -317,15 +367,78 @@ pub struct LevelInfo {
     pub unknown: Vec<u32>,
 }
 
+impl LevelInfo {
+    /// Порт `GameLevel.getTextTableId()`: неизвестное значение → `None`
+    /// (в Java — `null`), при этом сырое значение остаётся в поле.
+    pub fn text_table(&self) -> Option<TextTable> {
+        TextTable::from_value(self.text_table_id)
+    }
+}
+
 /// `HEADER_SIZE` из оригинала: порог «современного» формата LEVEL.
 const HEADER_SIZE: u32 = 25603;
+
+/// Порт `GameLevel.LevFlag` — битовые значения (2 байта).
+pub mod lev_flag {
+    pub const UNKNOWN: u16 = 0x0004; // всегда включён в картах
+    pub const ALWAYS_IMPRISON_ENEMIES: u16 = 0x0008;
+    pub const ONE_SHOT_HORNY: u16 = 0x0010;
+    pub const IS_SECRET_LEVEL: u16 = 0x0020;
+    pub const IS_SPECIAL_LEVEL: u16 = 0x0040;
+    pub const SHOW_HERO_KILLS: u16 = 0x0080;
+    pub const AUTO_OBJECTIVE_BOX: u16 = 0x0100;
+    pub const HEART_MAKES_GEM: u16 = 0x0200;
+    pub const IS_MULTIPLAYER_LEVEL: u16 = 0x0400;
+    pub const IS_SKIRMISH_LEVEL: u16 = 0x0800;
+    pub const FREEZE_OPTIONS: u16 = 0x1000;
+    pub const IS_MY_PET_DUNGEON_LEVEL: u16 = 0x2000;
+
+    /// Объединение всех объявленных битов. Java `parseFlagValue` отбрасывает
+    /// необъявленные биты; это маска для той же семантики.
+    pub const MASK: u16 = UNKNOWN
+        | ALWAYS_IMPRISON_ENEMIES
+        | ONE_SHOT_HORNY
+        | IS_SECRET_LEVEL
+        | IS_SPECIAL_LEVEL
+        | SHOW_HERO_KILLS
+        | AUTO_OBJECTIVE_BOX
+        | HEART_MAKES_GEM
+        | IS_MULTIPLAYER_LEVEL
+        | IS_SKIRMISH_LEVEL
+        | FREEZE_OPTIONS
+        | IS_MY_PET_DUNGEON_LEVEL;
+}
+
+/// Порт `GameLevel.TextTable`.
+///
+/// Значения 0..=59 объявлены в оригинале без пропусков; всё остальное
+/// `ConversionUtils.parseEnum` превращает в `null`. Здесь — валидирующая
+/// обёртка, чтобы не раздувать перечисление на 60 вариантов и сохранить
+/// сырое значение в [`LevelInfo::text_table_id`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextTable(pub u8);
+
+impl TextTable {
+    /// Первое необъявленное значение (LEVEL_20 = 24, MULTI_PLAYER_20 = 59).
+    pub const MAX_VALUE: u8 = 59;
+
+    /// Порт `ConversionUtils.parseEnum(TextTable.class)`: неизвестный id → `None`.
+    pub fn from_value(value: u8) -> Option<Self> {
+        (value <= Self::MAX_VALUE).then_some(Self(value))
+    }
+
+    /// Порт `IValueEnum.getValue`.
+    pub fn value(self) -> u8 {
+        self.0
+    }
+}
 
 /// `GameLevel.LevelReward` — известные значения Java-перечисления.
 /// Java `parseEnum` даёт `null` для остальных, а `addRewardPrev/Next`
 /// отбрасывают `null` и `NONE`.
 const LEVEL_REWARDS: [u8; 37] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 12, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 29, 30, 32,
-    33, 35, 36, 39, 41, 42, 43, 44, 47, 48, 49, 50, 51,
+    1, 2, 3, 4, 5, 6, 7, 8, 12, 14, 15, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 29, 30, 32, 33, 35,
+    36, 39, 41, 42, 43, 44, 47, 48, 49, 50, 51,
 ];
 
 fn push_reward(list: &mut Vec<LevelReward>, value: u8) {
@@ -375,7 +488,7 @@ fn read_level(header: &KwdHeader, r: &mut ByteReader) -> Result<LevelInfo, KwdEr
         }
     }
 
-    level.lvl_flags = f.read_u16()?;
+    level.lvl_flags = f.read_u16()? & lev_flag::MASK;
     level.sound_category = java_trim(&f.read_string(32)?).to_string();
     level.talisman_pieces = f.read_u8()?;
 
@@ -409,7 +522,19 @@ fn read_level(header: &KwdHeader, r: &mut ByteReader) -> Result<LevelInfo, KwdEr
     };
     for (obj, id) in objects.into_iter().zip(ids) {
         if obj > 0 {
-            level.introduction_override_text_ids.push((obj as u16, id));
+            // Java хранит это в HashMap (put): дубликат creature id
+            // перезаписывает предыдущий текст. Повторяем (позиция первого
+            // вхождения сохраняется).
+            let obj = obj as u16;
+            if let Some(existing) = level
+                .introduction_override_text_ids
+                .iter_mut()
+                .find(|(key, _)| *key == obj)
+            {
+                existing.1 = id;
+            } else {
+                level.introduction_override_text_ids.push((obj, id));
+            }
         }
     }
 
@@ -656,10 +781,15 @@ impl KwdFile {
                     self.level = Some(read_level(&header, r)?);
                 }
                 MapDataType::MAP => {
-                    if self.map.is_some() {
+                    // Java: `if (map == null) map = new GameMap(header.width, header.height);`
+                    // Повторная секция MAP переиспользует существующую карту —
+                    // её размеры НЕ меняются, тайлы перезаписываются.
+                    if let Some(map) = self.map.as_mut() {
                         warn!("Overrides map!");
+                        read_map_into(&header, r, map)?;
+                    } else {
+                        self.map = Some(read_map(&header, r)?);
                     }
-                    self.map = Some(read_map(&header, r)?);
                 }
                 MapDataType::TERRAIN => {
                     if self.terrain_tiles.is_some() {
@@ -676,8 +806,7 @@ impl KwdFile {
                         {
                             self.water_terrain_id = Some(t.terrain_id);
                         }
-                        if self.lava_terrain_id.is_none()
-                            && t.has_flag(terrain::terrain_flag::LAVA)
+                        if self.lava_terrain_id.is_none() && t.has_flag(terrain::terrain_flag::LAVA)
                         {
                             self.lava_terrain_id = Some(t.terrain_id);
                         }
@@ -732,7 +861,7 @@ impl KwdFile {
                         }
                         map.insert(creature.creature_id, creature);
                     }
-                    }
+                }
                 MapDataType::THINGS => {
                     // Порт readThings: вторая секция ДОБАВЛЯЕТ к существующим
                     let read = things::read_things(&header, r)?;
@@ -756,7 +885,7 @@ impl KwdFile {
                     for shot in list {
                         map.insert(shot.shot_id, shot);
                     }
-                    }
+                }
                 MapDataType::DOORS => {
                     if self.doors.is_some() {
                         warn!("Overrides doors!");
@@ -766,7 +895,7 @@ impl KwdFile {
                     for door in list {
                         map.insert(door.door_id, door);
                     }
-                    }
+                }
                 MapDataType::TRAPS => {
                     if self.traps.is_some() {
                         warn!("Overrides traps!");
@@ -776,7 +905,7 @@ impl KwdFile {
                     for trap in list {
                         map.insert(trap.trap_id, trap);
                     }
-                    }
+                }
                 MapDataType::CREATURE_SPELLS => {
                     if self.creature_spells.is_some() {
                         warn!("Overrides creature spells!");
@@ -808,7 +937,7 @@ impl KwdFile {
                     for effect in list {
                         map.insert(effect.effect_id, effect);
                     }
-                    }
+                }
                 MapDataType::KEEPER_SPELLS => {
                     if self.keeper_spells.is_some() {
                         warn!("Overrides keeper spells!");
@@ -879,26 +1008,44 @@ impl KwdFile {
 
 /// Порт `KwdFile.readMap(KwdHeader, IResourceReader)`: `*Map.kld`.
 fn read_map(header: &KwdHeader, r: &mut ByteReader) -> Result<GameMap, KwdError> {
-    let data = r.read_bytes(header.data_size as usize)?;
-    let mut reader = ByteReader::new(data);
     let width = header.width;
     let height = header.height;
-    let mut tiles = Vec::with_capacity((width * height) as usize);
-    for _ in 0..height {
-        for _ in 0..width {
-            tiles.push(Tile {
+    let tile = Tile {
+        terrain_id: 0,
+        player_id: 0,
+        bridge: BridgeTerrainType::None,
+        unknown: 0,
+    };
+    let mut map = GameMap {
+        width,
+        height,
+        tiles: vec![tile; (width * height) as usize],
+    };
+    read_map_into(header, r, &mut map)?;
+    Ok(map)
+}
+
+/// Порт повторной секции MAP: Java читает тайлы в уже существующую карту,
+/// используя ЕЁ ширину и высоту (размеры из нового заголовка игнорируются).
+fn read_map_into(
+    header: &KwdHeader,
+    r: &mut ByteReader,
+    map: &mut GameMap,
+) -> Result<(), KwdError> {
+    let data = r.read_bytes(header.data_size as usize)?;
+    let mut reader = ByteReader::new(data);
+    for y in 0..map.height {
+        for x in 0..map.width {
+            let tile = Tile {
                 terrain_id: reader.read_u8()?,
                 player_id: reader.read_u8()?,
                 bridge: BridgeTerrainType::from_raw(reader.read_u8()?),
                 unknown: reader.read_u8()?,
-            });
+            };
+            map.tiles[(y * map.width + x) as usize] = tile;
         }
     }
-    Ok(GameMap {
-        width,
-        height,
-        tiles,
-    })
+    Ok(())
 }
 
 /// Пропуск данных секции без ридера. В отличие от оригинала (который
@@ -921,5 +1068,252 @@ mod tests {
     fn map_data_type_names() {
         assert_eq!(MapDataType::LEVEL.name(), "LEVEL");
         assert_eq!(MapDataType(999).name(), "UNKNOWN");
+    }
+
+    #[test]
+    fn map_data_type_parse_enum_semantics() {
+        assert_eq!(MapDataType::from_value(0), Some(MapDataType::GLOBALS));
+        assert_eq!(MapDataType::from_value(270), Some(MapDataType::EFFECTS));
+        assert_eq!(MapDataType::from_value(999), None);
+        assert!(MapDataType(999).is_known() == false);
+        assert!(MapDataType::MAP.is_known());
+    }
+
+    #[test]
+    fn item_size_with_zero_items_is_zero_not_panic() {
+        // Java бросил бы ArithmeticException; отличие задокументировано в
+        // KwdHeader::item_size.
+        let header = KwdHeader {
+            id: MapDataType::TRAPS,
+            size: 56,
+            header_size: 56,
+            check_one: 0,
+            item_count: 0,
+            width: 0,
+            height: 0,
+            unknown: 0,
+            date_created: None,
+            date_modified: None,
+            check_two: 0,
+            data_size: 0,
+        };
+        assert_eq!(header.item_size(), 0);
+    }
+
+    // --- Синтетические KWD-секции -----------------------------------------
+
+    /// Собирает секцию так же, как `read_kwd_header`: id, индикатор размера 4,
+    /// `size`, checkOne, headerEnd, payload, data.
+    fn push_section(out: &mut Vec<u8>, id: u32, payload: &[u8], data: &[u8]) {
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        let header_size = 28 + payload.len() as u32 - 8;
+        let size = header_size + data.len() as u32;
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // checkOne
+        let header_end = payload.len() as u32 - 8;
+        out.extend_from_slice(&header_end.to_le_bytes());
+        out.extend_from_slice(payload);
+        out.extend_from_slice(data);
+    }
+
+    /// Payload обычной секции: itemCount, unknown, две пустые отметки времени,
+    /// checkTwo, dataSize (36 байтов, headerEnd = 28).
+    fn default_payload(item_count: u32, data_size: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&item_count.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes()); // unknown
+        p.extend_from_slice(&[0u8; 20]); // dateCreated + dateModified
+        p.extend_from_slice(&0u32.to_le_bytes()); // checkTwo
+        p.extend_from_slice(&data_size.to_le_bytes());
+        p
+    }
+
+    /// Payload MAP: width, height, checkTwo, dataSize (16 байтов, headerEnd = 8).
+    fn map_payload(width: u32, height: u32, data_size: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&width.to_le_bytes());
+        p.extend_from_slice(&height.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes()); // checkTwo
+        p.extend_from_slice(&data_size.to_le_bytes());
+        p
+    }
+
+    fn map_section(width: u32, height: u32, tiles: &[u8]) -> Vec<u8> {
+        let payload = map_payload(width, height, tiles.len() as u32);
+        let mut out = Vec::new();
+        push_section(&mut out, MapDataType::MAP.0, &payload, tiles);
+        out
+    }
+
+    fn parse(bytes: &[u8]) -> KwdFile {
+        let mut r = ByteReader::new(bytes);
+        let mut kwd = KwdFile::default();
+        kwd.read_file_contents(&mut r).unwrap();
+        kwd
+    }
+
+    #[test]
+    fn repeated_map_reuses_existing_dimensions() {
+        // Первая карта 2x2; вторая секция объявляет 5x5, но Java читает тайлы
+        // в существующую 2x2 (берёт 4 тайла), размеры не меняются.
+        let mut bytes = map_section(2, 2, &[0u8; 16]);
+        bytes.extend(map_section(5, 5, &[1u8; 16]));
+
+        let kwd = parse(&bytes);
+        let map = kwd.map.expect("map");
+        assert_eq!((map.width, map.height), (2, 2));
+        assert_eq!(map.tiles.len(), 4);
+        assert!(map.tiles.iter().all(|tile| tile.terrain_id == 1));
+    }
+
+    #[test]
+    fn unknown_map_data_type_is_skipped_and_does_not_abort() {
+        // Java: parseEnum -> null -> NPE. Осознанное отличие: пропускаем.
+        let mut bytes = Vec::new();
+        push_section(&mut bytes, 999, &default_payload(0, 0), &[]);
+        bytes.extend(map_section(1, 1, &[7, 8, 1, 0]));
+
+        let kwd = parse(&bytes);
+        let map = kwd.map.expect("map after unknown section");
+        assert_eq!(map.tiles[0].terrain_id, 7);
+        assert_eq!(map.tiles[0].player_id, 8);
+        assert_eq!(map.tiles[0].bridge, BridgeTerrainType::Water);
+    }
+
+    fn level_payload(data_size: u32, item_count: u16, height: u16) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&item_count.to_le_bytes());
+        p.extend_from_slice(&height.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes()); // unknown
+        p.extend_from_slice(&[0u8; 20]); // даты
+        p.extend_from_slice(&0u32.to_le_bytes()); // checkTwo
+        p.extend_from_slice(&data_size.to_le_bytes());
+        p
+    }
+
+    #[test]
+    fn introduction_overrides_behave_like_a_map() {
+        // Старый (не расширенный) LEVEL: fixed-блок ровно HEADER_SIZE + 8.
+        let mut fixed = vec![0u8; HEADER_SIZE as usize + 8];
+        // objects[8] @ 25547, ids[8] @ 25555
+        fixed[25547..25555].copy_from_slice(&[5, 5, 0, 0, 0, 0, 0, 0]);
+        let mut ids = [0u8; 16];
+        ids[0..2].copy_from_slice(&10u16.to_le_bytes());
+        ids[2..4].copy_from_slice(&20u16.to_le_bytes());
+        fixed[25555..25571].copy_from_slice(&ids);
+        // checkThree = 222, contentSize = 0
+        fixed[HEADER_SIZE as usize..HEADER_SIZE as usize + 4]
+            .copy_from_slice(&222u32.to_le_bytes());
+
+        let payload = level_payload(HEADER_SIZE, 0, 0);
+        let mut bytes = Vec::new();
+        push_section(&mut bytes, MapDataType::LEVEL.0, &payload, &fixed);
+
+        let kwd = parse(&bytes);
+        let level = kwd.level.expect("level");
+        // Дубликат creature id 5 перезаписан последним значением, 0 отброшен.
+        assert_eq!(level.introduction_override_text_ids, vec![(5, 20)]);
+        assert_eq!(level.lvl_flags, 0);
+    }
+
+    #[test]
+    fn level_flags_are_masked() {
+        let mut fixed = vec![0u8; HEADER_SIZE as usize + 8];
+        // lvlFlags @ 25484
+        let raw: u16 = 0xFFFF;
+        fixed[25484..25486].copy_from_slice(&raw.to_le_bytes());
+        fixed[HEADER_SIZE as usize..HEADER_SIZE as usize + 4]
+            .copy_from_slice(&222u32.to_le_bytes());
+
+        let payload = level_payload(HEADER_SIZE, 0, 0);
+        let mut bytes = Vec::new();
+        push_section(&mut bytes, MapDataType::LEVEL.0, &payload, &fixed);
+
+        let level = parse(&bytes).level.expect("level");
+        assert_eq!(level.lvl_flags, lev_flag::MASK);
+        assert_eq!(level.lvl_flags & 0x0003, 0);
+    }
+
+    #[test]
+    fn text_table_parse_enum_semantics() {
+        assert_eq!(TextTable::from_value(0), Some(TextTable(0)));
+        assert_eq!(TextTable::from_value(59), Some(TextTable(59)));
+        assert_eq!(TextTable::from_value(60), None);
+
+        let level = LevelInfo {
+            text_table_id: 60,
+            ..Default::default()
+        };
+        assert_eq!(level.text_table(), None);
+        let level = LevelInfo {
+            text_table_id: 24,
+            ..Default::default()
+        };
+        assert_eq!(level.text_table(), Some(TextTable(24)));
+    }
+
+    #[test]
+    fn flag_masks_drop_undeclared_bits() {
+        use crate::kwd::{art, catalog, catalog2, creatures, terrain, things};
+
+        // Явно проверяем и «все биты», и известный бит.
+        assert_eq!(
+            u32::MAX & terrain::terrain_flag::MASK,
+            terrain::terrain_flag::MASK
+        );
+        assert_eq!(0x0040_0000 & terrain::terrain_flag::MASK, 0); // не объявлен
+        assert_eq!(
+            0x0080 & terrain::terrain_flag::MASK,
+            terrain::terrain_flag::WATER
+        );
+
+        assert_eq!(
+            u32::MAX & catalog::room_flag::MASK,
+            catalog::room_flag::MASK
+        );
+        assert_eq!(0x4000 & catalog::room_flag::MASK, 0);
+        assert_eq!(
+            u32::MAX & catalog::object_flag::MASK,
+            catalog::object_flag::MASK
+        );
+        assert_eq!(0x0800 & catalog::object_flag::MASK, 0);
+
+        assert_eq!(
+            u32::MAX & creatures::creature_flag::MASK,
+            creatures::creature_flag::MASK
+        );
+        assert_eq!(u32::MAX & creatures::creature_flag2::MASK, 0xF);
+        assert_eq!(u32::MAX & creatures::creature_flag3::MASK, 0xF);
+
+        assert_eq!(u32::MAX & catalog2::door_flag::MASK, 0xE0);
+        assert_eq!(
+            u32::MAX & catalog2::trap_flag::MASK,
+            catalog2::trap_flag::MASK
+        );
+        assert_eq!(0x4 & catalog2::trap_flag::MASK, 0);
+        assert_eq!(u32::MAX & catalog2::shot_flag::MASK, 0x1FF);
+        assert_eq!(u32::MAX & catalog2::shot_process_flag::MASK, 0x1FF);
+        assert_eq!(u32::MAX & catalog2::creature_spell_flag::MASK, 0x1EF);
+        assert_eq!(u32::MAX & catalog2::keeper_spell_flag::MASK, 0x1E);
+        assert_eq!(
+            u32::MAX & catalog2::effect_flag::MASK,
+            catalog2::effect_flag::MASK
+        );
+        assert_eq!(
+            u32::MAX & catalog2::effect_element_flag::MASK,
+            catalog2::effect_element_flag::MASK
+        );
+
+        assert_eq!(
+            u32::MAX & art::art_resource_flag::MASK,
+            art::art_resource_flag::MASK
+        );
+        assert_eq!(u32::MAX & art::light_flag::MASK, 0x3887);
+
+        assert_eq!(0xFFu8 & things::thing_creature_flag::MASK, 0xFF);
+        assert_eq!(0xFFu8 & things::thing_creature_flag2::MASK, 0x0F);
+        assert_eq!(0xFFFFu16 & things::action_point_flag::MASK, 0x7D);
+        assert_eq!(u32::MAX & things::camera_flag::MASK, 0xFF);
     }
 }

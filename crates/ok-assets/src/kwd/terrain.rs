@@ -38,50 +38,82 @@ pub mod terrain_flag {
     pub const AMBIENT_COLOR_BLUE: u32 = 0x0800_0000;
     pub const TERRAIN_LIGHT: u32 = 0x1000_0000;
     pub const AMBIENT_LIGHT: u32 = 0x2000_0000;
+
+    /// Объединение объявленных битов (Java `parseFlagValue` отбрасывает
+    /// необъявленные биты).
+    pub const MASK: u32 = SOLID
+        | IMPENETRABLE
+        | OWNABLE
+        | TAGGABLE
+        | ROOM
+        | ATTACKABLE
+        | TORCH
+        | WATER
+        | LAVA
+        | ALWAYS_EXPLORED
+        | PLAYER_COLOURED_PATH
+        | PLAYER_COLOURED_WALL
+        | CONSTRUCTION_TYPE_WATER
+        | CONSTRUCTION_TYPE_QUAD
+        | UNEXPLORE_IF_DUG_BY_ANOTHER_PLAYER
+        | FILL_INABLE
+        | ALLOW_ROOM_WALLS
+        | DECAY
+        | RANDOM_TEXTURE
+        | TERRAIN_COLOR_RED
+        | TERRAIN_COLOR_GREEN
+        | TERRAIN_COLOR_BLUE
+        | DWARF_CAN_DIG_THROUGH
+        | REVEAL_THROUGH_FOG_OF_WAR
+        | AMBIENT_COLOR_RED
+        | AMBIENT_COLOR_GREEN
+        | AMBIENT_COLOR_BLUE
+        | TERRAIN_LIGHT
+        | AMBIENT_LIGHT;
 }
 
 /// Порт `Terrain` (запись 552 байта, см. C-структуру в оригинале).
 #[derive(Debug, Clone, Default)]
 pub struct Terrain {
     pub name: String,
-    pub complete_resource: Option<ArtResource>, // 0x20
-    pub side_resource: Option<ArtResource>,     // 0x74
-    pub top_resource: Option<ArtResource>,      // 0xc8
+    pub complete_resource: Option<ArtResource>,   // 0x20
+    pub side_resource: Option<ArtResource>,       // 0x74
+    pub top_resource: Option<ArtResource>,        // 0xc8
     pub tagged_top_resource: Option<ArtResource>, // 0x11c
-    pub slab_light: Light,                      // 0x170 (в данных всегда нули)
-    pub depth: f32,                             // 0x188
-    pub light_height: f32,                      // 0x18c
-    pub flags: u32,                             // 0x190
-    pub damage: u16,                            // 0x194
+    pub slab_light: Light,                        // 0x170 (в данных всегда нули)
+    pub depth: f32,                               // 0x188
+    pub light_height: f32,                        // 0x18c
+    pub flags: u32,                               // 0x190
+    pub damage: u16,                              // 0x194
     /// Иконка в Data\editor\Graphics\TerrainIcons.bmp
-    pub editor_texture_id: u16,                 // 0x196
-    pub unk198: u16,                            // 0x198
-    pub gold_value: u16,                        // 0x19a
-    pub mana_gain: u16,                         // 0x19c
-    pub max_mana_gain: u16,                     // 0x19e
-    pub tooltip_string_id: u16,                 // 0x1a0
-    pub name_string_id: u16,                    // 0x1a2
-    pub max_health_effect_id: u16,              // 0x1a4
-    pub destroyed_effect_id: u16,               // 0x1a6
-    pub general_description_string_id: u16,     // 0x1a8
-    pub strength_string_id: u16,                // 0x1aa
-    pub weakness_string_id: u16,                // 0x1ac
-    pub unk1ae: [u16; 16],                      // 0x1ae
-    pub wibble_h: u8,                           // 0x1ce
-    pub lean_h: [u8; 3],                        // 0x1cf
-    pub wibble_v: u8,                           // 0x1d2
-    pub lean_v: [u8; 3],                        // 0x1d3
-    pub terrain_id: u8,                         // 0x1d6
-    pub starting_health: u16,                   // 0x1d7
-    pub max_health_type_terrain_id: u8,         // 0x1d9
-    pub destroyed_type_terrain_id: u8,          // 0x1da
-    pub terrain_light: Color,                   // 0x1db
-    pub texture_frames: u8,                     // 0x1de
-    pub sound_category: String,                 // 0x1df
-    pub max_health: u16,                        // 0x1ff
-    pub ambient_light: Color,                   // 0x201
-    pub sound_category_first_person: String,    // 0x204
-    pub unk224: u32,                            // 0x224
+    pub editor_texture_id: u16, // 0x196
+    pub unk198: u16,                              // 0x198
+    pub gold_value: u16,                          // 0x19a
+    pub mana_gain: u16,                           // 0x19c
+    pub max_mana_gain: u16,                       // 0x19e
+    pub tooltip_string_id: u16,                   // 0x1a0
+    pub name_string_id: u16,                      // 0x1a2
+    pub max_health_effect_id: u16,                // 0x1a4
+    pub destroyed_effect_id: u16,                 // 0x1a6
+    pub general_description_string_id: u16,       // 0x1a8
+    pub strength_string_id: u16,                  // 0x1aa
+    pub weakness_string_id: u16,                  // 0x1ac
+    pub unk1ae: [u16; 16],                        // 0x1ae
+    pub wibble_h: u8,                             // 0x1ce
+    pub lean_h: [u8; 3],                          // 0x1cf
+    pub wibble_v: u8,                             // 0x1d2
+    pub lean_v: [u8; 3],                          // 0x1d3
+    pub terrain_id: u8,                           // 0x1d6
+    pub starting_health: u16,                     // 0x1d7
+    pub max_health_type_terrain_id: u8,           // 0x1d9
+    pub destroyed_type_terrain_id: u8,            // 0x1da
+    pub terrain_light: Color,                     // 0x1db
+    pub texture_frames: u8,                       // 0x1de
+    pub sound_category: String,                   // 0x1df
+    pub max_health: u16,                          // 0x1ff
+    pub ambient_light: Color,                     // 0x201
+    pub sound_category_first_person: String,      // 0x204
+    pub unk224: u32,                              // 0x224
 }
 
 impl Terrain {
@@ -109,7 +141,7 @@ pub fn read_terrain(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Terrai
         terrain.slab_light = super::art::read_light(&mut reader)?;
         terrain.depth = reader.read_i32_as_float()?;
         terrain.light_height = reader.read_i32_as_float()?;
-        terrain.flags = reader.read_u32()?;
+        terrain.flags = reader.read_u32()? & terrain_flag::MASK;
         terrain.damage = reader.read_u16()?;
         terrain.editor_texture_id = reader.read_u16()?;
         terrain.unk198 = reader.read_u16()?;
@@ -151,4 +183,40 @@ pub fn read_terrain(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Terrai
         result.push(terrain);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kwd::MapDataType;
+
+    fn header(data_len: usize) -> KwdHeader {
+        KwdHeader {
+            id: MapDataType::TERRAIN,
+            size: 56 + data_len as u64,
+            header_size: 56,
+            check_one: 0,
+            item_count: 1,
+            width: 0,
+            height: 0,
+            unknown: 0,
+            date_created: None,
+            date_modified: None,
+            check_two: 0,
+            data_size: data_len as u32,
+        }
+    }
+
+    #[test]
+    fn terrain_flags_are_masked() {
+        // flags @ 32 (name) + 4*84 (art) + 24 (light) + 4 + 4 = 400
+        let mut data = vec![0u8; 600];
+        data[400..404].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut r = ByteReader::new(&data);
+        let terrains = read_terrain(&header(data.len()), &mut r).unwrap();
+        assert_eq!(terrains[0].flags, terrain_flag::MASK);
+        // 0x0040_0000 не объявлен (между COLOR_BLUE и DWARF_CAN_DIG_THROUGH).
+        assert_eq!(terrains[0].flags & 0x0040_0000, 0);
+        assert!(!terrains[0].has_flag(0x0040_0000));
+    }
 }

@@ -5,8 +5,8 @@
 
 use thiserror::Error;
 
-use crate::bytes::{java_trim, ByteReader};
 use super::KwdError;
+use crate::bytes::{java_trim, ByteReader};
 
 /// Порт `toniarts.openkeeper.utils.Color`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -69,6 +69,23 @@ pub mod art_resource_flag {
     pub const USE_ANIMATING_TEXTURE_FOR_SELECTION: u32 = 0x1_0000;
     pub const PRELOAD: u32 = 0x2_0000;
     pub const BLOOD: u32 = 0x4_0000;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u32 = UNKNOWN
+        | PLAYER_COLOURED
+        | ANIMATING_TEXTURE
+        | HAS_START_ANIMATION
+        | HAS_END_ANIMATION
+        | RANDOM_START_FRAME
+        | ORIGIN_AT_BOTTOM
+        | DOESNT_LOOP
+        | FLAT
+        | DOESNT_USE_PROGRESSIVE_MESH
+        | RANDOM_SWIPE
+        | UNKNOWN_2
+        | USE_ANIMATING_TEXTURE_FOR_SELECTION
+        | PRELOAD
+        | BLOOD;
 }
 
 /// Атрибутный блок ArtResource (12 байтов), зависит от типа.
@@ -140,6 +157,10 @@ pub mod light_flag {
     pub const COLOR_RED: u32 = 0x0000_0800;
     pub const COLOR_GREEN: u32 = 0x0000_1000;
     pub const COLOR_BLUE: u32 = 0x0000_2000;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u32 =
+        UNKNOWN | FLICKER | PULSE | PLAYER_COLOURED | COLOR_RED | COLOR_GREEN | COLOR_BLUE;
 }
 
 /// Порт `Light` (24 байта): позиция и радиус в fixed point (0x1000 = 1.0).
@@ -177,7 +198,7 @@ pub fn read_light(r: &mut ByteReader) -> Result<Light, KwdError> {
     let y = r.read_i32_as_float()?;
     let z = r.read_i32_as_float()?;
     let radius = r.read_i32_as_float()?;
-    let flags = r.read_u32()?;
+    let flags = r.read_u32()? & light_flag::MASK;
     let red = r.read_u8()?;
     let green = r.read_u8()?;
     let blue = r.read_u8()?;
@@ -208,7 +229,7 @@ fn check_null_block(bytes: &[u8], what: &str) {
 /// Возвращает `None`, если имя пустое или тип неизвестен (как в оригинале).
 pub fn read_art_resource(r: &mut ByteReader) -> Result<Option<ArtResource>, KwdError> {
     let name = java_trim(&r.read_string(64)?).to_string();
-    let flags = r.read_u32()?;
+    let flags = r.read_u32()? & art_resource_flag::MASK;
 
     // Область mark..+12 в Java: атрибутный блок, читается по типу
     let attr = r.read_bytes(12)?;
@@ -230,9 +251,7 @@ pub fn read_art_resource(r: &mut ByteReader) -> Result<Option<ArtResource>, KwdE
             check_null_block(attr, "ArtResource (type NONE)");
             ArtResourceData::None
         }
-        Some(
-            ArtResourceType::Sprite | ArtResourceType::Alpha | ArtResourceType::AdditiveAlpha,
-        ) => {
+        Some(ArtResourceType::Sprite | ArtResourceType::Alpha | ArtResourceType::AdditiveAlpha) => {
             let mut p = ByteReader::new(attr);
             ArtResourceData::Sprite {
                 width: p.read_i32_as_float()?,
@@ -299,4 +318,54 @@ pub fn read_art_resource(r: &mut ByteReader) -> Result<Option<ArtResource>, KwdE
         return Ok(None);
     }
     Ok(Some(resource))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bytes::decode_windows_1252;
+
+    fn art_bytes(name: &[u8], type_raw: u8, flags: u32) -> Vec<u8> {
+        let mut data = vec![0u8; 84];
+        data[..name.len().min(64)].copy_from_slice(&name[..name.len().min(64)]);
+        data[64..68].copy_from_slice(&flags.to_le_bytes());
+        data[80] = type_raw;
+        data
+    }
+
+    #[test]
+    fn unknown_art_resource_type_is_null_like_java() {
+        // parseEnum -> null, readArtResource -> null (даже если имя не пустое).
+        let data = art_bytes(b"x", 99, 0);
+        let mut r = ByteReader::new(&data);
+        assert!(read_art_resource(&mut r).unwrap().is_none());
+    }
+
+    #[test]
+    fn known_art_resource_type_and_flags() {
+        let data = art_bytes(b"x", 1, u32::MAX); // SPRITE
+        let mut r = ByteReader::new(&data);
+        let resource = read_art_resource(&mut r).unwrap().expect("known type");
+        assert_eq!(resource.r#type, Some(ArtResourceType::Sprite));
+        assert_eq!(resource.flags, art_resource_flag::MASK);
+        assert_eq!(resource.flags & 0x0800, 0);
+        assert!(matches!(resource.data, ArtResourceData::Sprite { .. }));
+    }
+
+    #[test]
+    fn light_flags_are_masked() {
+        let mut data = vec![0u8; 24];
+        data[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut r = ByteReader::new(&data);
+        let light = read_light(&mut r).unwrap();
+        assert_eq!(light.flags, light_flag::MASK);
+        assert_eq!(light.flags, 0x3887);
+    }
+
+    #[test]
+    fn fixed_length_string_keeps_interior_nul_after_trim() {
+        // Java readString читает всю длину; trim срезает только края.
+        let raw = b" a\x00b \x00\x00";
+        assert_eq!(java_trim(&decode_windows_1252(raw)), "a\u{0}b");
+    }
 }

@@ -23,11 +23,48 @@ pub const THING_CAMERA: u32 = 205;
 /// Порт `Thing.Creature.CreatureFlag` (thing-уровень, 1 байт).
 pub mod thing_creature_flag {
     pub const WILL_FIGHT: u8 = 0x01;
+    pub const LEADER: u8 = 0x02;
+    pub const FOLLOWER: u8 = 0x04;
+    pub const WILL_BE_ATTACKED: u8 = 0x08;
+    pub const RETURN_TO_HERO_LAIR: u8 = 0x10;
+    pub const FREE_FRIENDS_ON_JAIL_BREAK: u8 = 0x20;
+    pub const ACT_AS_DROPPED: u8 = 0x40;
     pub const START_AS_DYING: u8 = 0x80;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u8 = 0xFF;
 }
 
 pub mod thing_creature_flag2 {
+    pub const DESTROY_ROOMS: u8 = 0x01;
+    pub const I_AM_A_TOOL: u8 = 0x02;
     pub const DIES_INSTANTLY: u8 = 0x04;
+    pub const I_AM_A_MERCENARY: u8 = 0x08;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u8 = DESTROY_ROOMS | I_AM_A_TOOL | DIES_INSTANTLY | I_AM_A_MERCENARY;
+}
+
+/// Порт `Thing.Camera.CameraFlag`.
+pub mod camera_flag {
+    pub const DISABLE_YAW: u32 = 0x01;
+    pub const DISABLE_ROLL: u32 = 0x02;
+    pub const DISABLE_PITCH: u32 = 0x04;
+    pub const DISABLE_ZOOM: u32 = 0x08;
+    pub const DISABLE_VIEW_DISTANCE: u32 = 0x10;
+    pub const DISABLE_LENS: u32 = 0x20;
+    pub const DISABLE_MOVE: u32 = 0x40;
+    pub const DISABLE_CHANGE: u32 = 0x80;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u32 = DISABLE_YAW
+        | DISABLE_ROLL
+        | DISABLE_PITCH
+        | DISABLE_ZOOM
+        | DISABLE_VIEW_DISTANCE
+        | DISABLE_LENS
+        | DISABLE_MOVE
+        | DISABLE_CHANGE;
 }
 
 /// Порт `Thing.Door.DoorFlag` (сырое значение; LOCKED и пр.).
@@ -41,6 +78,20 @@ pub type RoomDirection = u8;
 
 /// Порт `Thing.Room.RoomType` (сырое значение).
 pub type RoomType = u8;
+
+/// Порт `ActionPointFlag` (readShortAsFlag, 2 байта).
+pub mod action_point_flag {
+    pub const HERO_LAIR: u16 = 0x01;
+    pub const UNKNOWN_4: u16 = 0x04;
+    pub const UNKNOWN_8: u16 = 0x08;
+    pub const REVEAL_THROUGH_FOG_OF_WAR: u16 = 0x10;
+    pub const TOOL_BOX: u16 = 0x20;
+    pub const IGNORE_SOLID: u16 = 0x40;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u16 =
+        HERO_LAIR | UNKNOWN_4 | UNKNOWN_8 | REVEAL_THROUGH_FOG_OF_WAR | TOOL_BOX | IGNORE_SOLID;
+}
 
 /// Порт `ActionPointFlag` (readShortAsFlag, 2 байта).
 pub type ActionPointFlag = u16;
@@ -233,7 +284,9 @@ pub enum Thing {
     Room(RoomThing),
     Camera(CameraThing),
     /// Неизвестный тип (оригинал предупреждает и пропускает).
-    Unsupported { tag: u32 },
+    Unsupported {
+        tag: u32,
+    },
 }
 
 /// Порт `KwdFile.readThings(KwdHeader, IResourceReader)`.
@@ -297,7 +350,7 @@ pub fn read_things(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Thing>,
                 t.end_x = reader.read_i32()?;
                 t.end_y = reader.read_i32()?;
                 t.wait_delay = reader.read_u16()?;
-                t.flags = reader.read_u16()?; // readShortAsFlag
+                t.flags = reader.read_u16()? & action_point_flag::MASK;
                 t.trigger_id = reader.read_u16()?;
                 t.id = reader.read_u8()?;
                 t.next_waypoint_id = reader.read_u8()?;
@@ -412,7 +465,7 @@ pub fn read_things(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Thing>,
                 t.lens_value = reader.read_i32_as_float()?;
                 t.lens_value_min = reader.read_i32_as_float()?;
                 t.lens_value_max = reader.read_i32_as_float()?;
-                t.flags = reader.read_u32()?;
+                t.flags = reader.read_u32()? & camera_flag::MASK;
                 t.angle_yaw = reader.read_u16()?;
                 t.angle_roll = reader.read_u16()?;
                 t.angle_pitch = reader.read_u16()?;
@@ -454,7 +507,7 @@ fn read_creature_pos(reader: &mut ByteReader, t: &mut CreatureThing) -> Result<(
     t.pos_z = reader.read_i32()?;
     t.gold_held = reader.read_u16()?;
     t.level = reader.read_u8()?;
-    t.flags = reader.read_u8()?; // readByteAsFlag: 1 байт
+    t.flags = reader.read_u8()? & thing_creature_flag::MASK;
     Ok(())
 }
 
@@ -470,6 +523,6 @@ fn read_good_creature(reader: &mut ByteReader, t: &mut GoodCreature) -> Result<(
     for x in 0..2 {
         t.unknown1[x] = reader.read_u8()?;
     }
-    t.flags2 = reader.read_u8()?;
+    t.flags2 = reader.read_u8()? & thing_creature_flag2::MASK;
     Ok(())
 }

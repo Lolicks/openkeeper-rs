@@ -6,6 +6,7 @@
 use super::art::{read_art_resource, read_color, read_light, ArtResource, Light};
 use super::{check_offset, KwdError, KwdHeader};
 use crate::bytes::{java_trim, ByteReader};
+use log::warn;
 
 /// Порт `Room.TileConstruction` (значения 1..13, как в оригинале).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +65,23 @@ pub mod room_flag {
     pub const TORCH_COLOR_BLUE: u32 = 0x0800;
     pub const HAS_FLAME: u32 = 0x1000;
     pub const IS_GOOD: u32 = 0x2000;
+
+    /// Объединение объявленных битов (Java `parseFlagValue` отбрасывает
+    /// необъявленные).
+    pub const MASK: u32 = PLACEABLE_ON_WATER
+        | PLACEABLE_ON_LAVA
+        | PLACEABLE_ON_LAND
+        | HAS_WALLS
+        | CENTRE
+        | SPECIAL_TILES
+        | NORMAL_TILES
+        | BUILDABLE
+        | SPECIAL_WALLS
+        | TORCH_COLOR_RED
+        | TORCH_COLOR_GREEN
+        | TORCH_COLOR_BLUE
+        | HAS_FLAME
+        | IS_GOOD;
 }
 
 /// Порт `Room` (структура RoomBlock).
@@ -138,7 +156,7 @@ pub fn read_rooms(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Room>, K
         room.ceiling_height = reader.read_i32_as_float()?;
         room.research_time = reader.read_u16()?;
         room.torch_intensity = reader.read_u16()?;
-        room.flags = reader.read_u32()?;
+        room.flags = reader.read_u32()? & room_flag::MASK;
         room.tooltip_string_id = reader.read_u16()?;
         room.name_string_id = reader.read_u16()?;
         room.cost = reader.read_u16()?;
@@ -243,6 +261,33 @@ pub mod object_flag {
     pub const FIRST_PERSON_OBSTACLE: u32 = 0x0100_0000;
     pub const SOLID_OBSTACLE: u32 = 0x0200_0000;
     pub const CAST_SHADOWS: u32 = 0x0400_0000;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u32 = DIE_OVER_TIME
+        | DIE_OVER_TIME_IF_NOT_IN_ROOM
+        | OBJECT_TYPE_SPECIAL
+        | OBJECT_TYPE_SPELL_BOOK
+        | OBJECT_TYPE_CRATE
+        | OBJECT_TYPE_LAIR
+        | OBJECT_TYPE_GOLD
+        | OBJECT_TYPE_FOOD
+        | CAN_BE_PICKED_UP
+        | CAN_BE_SLAPPED
+        | DIE_WHEN_SLAPPED
+        | OBJECT_TYPE_LEVEL_GEM
+        | CAN_BE_DROPPED_ON_ANY_LAND
+        | OBSTACLE
+        | BOUNCE
+        | BOULDER_CAN_ROLL_THROUGH
+        | BOULDER_DESTROYS
+        | PILLAR
+        | DOOR_KEY
+        | DAMAGEABLE
+        | HIGHLIGHTABLE
+        | PLACEABLE
+        | FIRST_PERSON_OBSTACLE
+        | SOLID_OBSTACLE
+        | CAST_SHADOWS;
 }
 
 /// Порт `GameObject` (структура объекта карты).
@@ -319,7 +364,7 @@ pub fn read_objects(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<GameOb
         for x in 0..3 {
             object.unknown3[x] = reader.read_u8()?;
         }
-        object.flags = reader.read_u32()?;
+        object.flags = reader.read_u32()? & object_flag::MASK;
         object.hp = reader.read_u16()?;
         object.max_angle = reader.read_u16()?;
         object.x34c = reader.read_u16()?;
@@ -354,12 +399,24 @@ pub enum AiType {
     Guardian,
     ThickSkinned,
     Paranoid,
+    /// Неизвестное значение: Java `parseEnum` даёт `null` и чтение
+    /// ПРОДОЛЖАЕТСЯ. Храним сырое значение, чтобы не терять данные.
+    Unknown(u8),
 }
 
 impl AiType {
     /// Порт `IValueEnum.getValue`: значение из файла.
     pub fn from_value(value: u8) -> Option<Self> {
-        Some(match value {
+        match Self::from_raw(value) {
+            Self::Unknown(_) => None,
+            known => Some(known),
+        }
+    }
+
+    /// Как `readByteAsEnum`, но неизвестное значение не прерывает файл
+    /// (Java: `null` + продолжение).
+    pub fn from_raw(value: u8) -> Self {
+        match value {
             0 => Self::MasterKeeper,
             1 => Self::Conqueror,
             2 => Self::Psychotic,
@@ -369,8 +426,8 @@ impl AiType {
             6 => Self::Guardian,
             7 => Self::ThickSkinned,
             8 => Self::Paranoid,
-            _ => return None,
-        })
+            other => Self::Unknown(other),
+        }
     }
 
     pub fn value(self) -> u8 {
@@ -384,6 +441,7 @@ impl AiType {
             Self::Guardian => 6,
             Self::ThickSkinned => 7,
             Self::Paranoid => 8,
+            Self::Unknown(raw) => raw,
         }
     }
 
@@ -399,6 +457,7 @@ impl AiType {
             Self::Guardian => "1610",
             Self::ThickSkinned => "1611",
             Self::Paranoid => "1612",
+            Self::Unknown(_) => "",
         }
     }
 }
@@ -416,6 +475,7 @@ impl std::fmt::Display for AiType {
             Self::Guardian => "Guardian",
             Self::ThickSkinned => "Thick Skinned",
             Self::Paranoid => "Paranoid",
+            Self::Unknown(raw) => return write!(f, "Unknown({raw})"),
         };
         f.write_str(name)
     }
@@ -532,9 +592,12 @@ pub fn read_players(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Player
         player.starting_gold = reader.read_i32()?;
         player.ai = reader.read_i32()? == 1;
 
-        ai.ai_type = AiType::from_value(reader.read_u8()?).ok_or_else(|| {
-            KwdError::Other("unknown AI.AIType value in Players.kld".into())
-        })?;
+        let ai_type_raw = reader.read_u8()?;
+        // Java parseEnum: неизвестное значение -> null, чтение продолжается.
+        ai.ai_type = AiType::from_raw(ai_type_raw);
+        if matches!(ai.ai_type, AiType::Unknown(_)) {
+            warn!("Value {ai_type_raw} not specified for enum class AI.AIType!");
+        }
         ai.speed = reader.read_u8()?;
         ai.openness = reader.read_u8()?;
         ai.remove_call_to_arms_if_total_creatures_less_than = reader.read_u8()?;
@@ -633,4 +696,81 @@ pub fn read_players(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Player
         result.push(player);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(id: MapDataType, data_len: usize) -> KwdHeader {
+        KwdHeader {
+            id,
+            size: 56 + data_len as u64,
+            header_size: 56,
+            check_one: 0,
+            item_count: 1,
+            width: 0,
+            height: 0,
+            unknown: 0,
+            date_created: None,
+            date_modified: None,
+            check_two: 0,
+            data_size: data_len as u32,
+        }
+    }
+
+    use crate::kwd::MapDataType;
+
+    #[test]
+    fn ai_type_unknown_does_not_abort() {
+        // Java parseEnum -> null; мы сохраняем сырое значение.
+        assert_eq!(AiType::from_raw(99), AiType::Unknown(99));
+        assert_eq!(AiType::from_value(99), None);
+        assert_eq!(AiType::Unknown(99).value(), 99);
+        assert_eq!(AiType::Unknown(99).translation_key(), "");
+        assert_eq!(AiType::from_raw(3), AiType::Stalwart);
+    }
+
+    #[test]
+    fn players_read_continues_on_unknown_ai_type() {
+        // AIType лежит после startingGold (4) и ai (4).
+        let mut data = vec![0u8; 250];
+        data[8] = 99;
+        let mut r = ByteReader::new(&data);
+        let players = read_players(&header(MapDataType::PLAYERS, data.len()), &mut r)
+            .expect("unknown AIType must not abort");
+        assert_eq!(players.len(), 1);
+        assert_eq!(players[0].ai_attributes.ai_type, AiType::Unknown(99));
+    }
+
+    #[test]
+    fn room_flags_are_masked() {
+        // flags @ 32 (name) + 10*84 (art) + 4 + 2 + 2 = 880
+        let mut data = vec![0u8; 1200];
+        data[880..884].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut r = ByteReader::new(&data);
+        let rooms = read_rooms(&header(MapDataType::ROOMS, data.len()), &mut r).unwrap();
+        assert_eq!(rooms[0].flags, room_flag::MASK);
+        assert_eq!(rooms[0].flags & 0x4000, 0);
+    }
+
+    #[test]
+    fn unknown_material_and_tile_construction_are_kept() {
+        // Java parseEnum -> null; мы храним Unknown и продолжаем чтение.
+        assert_eq!(Material::from_raw(2), Material::Rock);
+        assert_eq!(Material::from_raw(99), Material::Unknown(99));
+        assert_eq!(TileConstruction::from_raw(1), TileConstruction::Complete);
+        assert_eq!(TileConstruction::from_raw(99), TileConstruction::Unknown(99));
+    }
+
+    #[test]
+    fn object_flags_are_masked() {
+        // flags @ 32 + 5*84 + 4*84 + 24 (light) + 16 + 4 + 1 + 3 = 836
+        let mut data = vec![0u8; 1000];
+        data[836..840].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut r = ByteReader::new(&data);
+        let objects = read_objects(&header(MapDataType::OBJECTS, data.len()), &mut r).unwrap();
+        assert_eq!(objects[0].flags, object_flag::MASK);
+        assert_eq!(objects[0].flags & 0x0800, 0);
+    }
 }

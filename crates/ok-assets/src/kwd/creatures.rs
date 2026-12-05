@@ -65,13 +65,53 @@ pub mod animation_type {
     /// Имена значений (для отладки/CLI).
     pub fn name(value: u8) -> &'static str {
         const NAMES: [&str; 48] = [
-            "WALK", "RUN", "BACK_OFF", "STAND_STILL", "STEALTH_WALK", "DEATH_POSE",
-            "RECOIL_FORWARDS", "RECOIL_BACKWARDS", "FALLBACK", "MELEE_ATTACK", "CAST_SPELL",
-            "GET_UP", "IDLE_1", "IDLE_2", "DIE", "HAPPY", "ANGRY", "STUNNED", "IN_HAND", "DANCE",
-            "DRUNK", "ENTRANCE", "SLEEPING", "EATING", "RESEARCHING", "MANUFACTURING", "TRAINING",
-            "DRINKING", "PRAYING", "TORTURED_WHEEL", "TORTURED_CHAIR", "TORTURED_CHAIR_SKELETON",
-            "SPECIAL_1", "SPECIAL_2", "DRUNKED_WALK", "DRUNKED_IDLE", "DRAGGED", "DIG", "SWIPE",
-            "IDLE_3", "IDLE_4", "IDLE_3_1", "IDLE_4_1", "ROAR", "NULL_1", "NULL_2", "NULL_3",
+            "WALK",
+            "RUN",
+            "BACK_OFF",
+            "STAND_STILL",
+            "STEALTH_WALK",
+            "DEATH_POSE",
+            "RECOIL_FORWARDS",
+            "RECOIL_BACKWARDS",
+            "FALLBACK",
+            "MELEE_ATTACK",
+            "CAST_SPELL",
+            "GET_UP",
+            "IDLE_1",
+            "IDLE_2",
+            "DIE",
+            "HAPPY",
+            "ANGRY",
+            "STUNNED",
+            "IN_HAND",
+            "DANCE",
+            "DRUNK",
+            "ENTRANCE",
+            "SLEEPING",
+            "EATING",
+            "RESEARCHING",
+            "MANUFACTURING",
+            "TRAINING",
+            "DRINKING",
+            "PRAYING",
+            "TORTURED_WHEEL",
+            "TORTURED_CHAIR",
+            "TORTURED_CHAIR_SKELETON",
+            "SPECIAL_1",
+            "SPECIAL_2",
+            "DRUNKED_WALK",
+            "DRUNKED_IDLE",
+            "DRAGGED",
+            "DIG",
+            "SWIPE",
+            "IDLE_3",
+            "IDLE_4",
+            "IDLE_3_1",
+            "IDLE_4_1",
+            "ROAR",
+            "NULL_1",
+            "NULL_2",
+            "NULL_3",
             "NULL_4",
         ];
         NAMES.get(value as usize).copied().unwrap_or("UNKNOWN")
@@ -125,6 +165,40 @@ pub mod creature_flag {
     pub const UNKNOWN_5: u32 = 0x2000_0000;
     pub const MPD_RANDOM_INVADER: u32 = 0x4000_0000;
     pub const IS_MALE: u32 = 0x8000_0000;
+
+    /// Объединение объявленных битов (здесь совпадает со всеми 32 битами).
+    pub const MASK: u32 = IS_WORKER
+        | CAN_BE_PICKED_UP
+        | CAN_BE_SLAPPED
+        | ALWAYS_FLEE
+        | CAN_WALK_ON_WATER
+        | CAN_WALK_ON_LAVA
+        | CAN_DISARM_TRAPS
+        | IS_EVIL
+        | IS_GOOD
+        | IS_IMMUNE_TO_TURNCOAT
+        | AVAILABLE_VIA_PORTAL
+        | UNKNOWN_3
+        | UNKNOWN_4
+        | CAN_FLY
+        | IS_HORNY
+        | GENERATE_DEAD_BODY
+        | CAN_BE_HYPNOTIZED
+        | IS_IMMUNE_TO_CHICKEN
+        | IS_FEARLESS
+        | CAN_BE_ELECTROCUTED
+        | NEED_BODY_FOR_FIGHT_IDLE
+        | NOT_TRAIN_WHEN_IDLE
+        | ONLY_ATTACKABLE_BY_HORNY
+        | CAN_BE_RESURECTED
+        | DOESNT_GET_ANGRY_WITH_ENEMIES
+        | FREES_FRIENDS_ON_JAILBREAK
+        | REVEALS_ADJACENT_TRAPS
+        | IS_UNIQUE
+        | CAMERA_ROLLS_WHEN_TURNING
+        | UNKNOWN_5
+        | MPD_RANDOM_INVADER
+        | IS_MALE;
 }
 
 /// Порт `Creature.CreatureFlag2`.
@@ -133,6 +207,10 @@ pub mod creature_flag2 {
     pub const IS_STONE_KNIGHT: u32 = 2;
     pub const IS_EMOTIONLESS: u32 = 4;
     pub const AVAILABLE_VIA_HERO_PORTAL: u32 = 8;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u32 =
+        IS_IMMUNE_TO_LIGHTNING | IS_STONE_KNIGHT | IS_EMOTIONLESS | AVAILABLE_VIA_HERO_PORTAL;
 }
 
 /// Порт `Creature.AttractionType`.
@@ -240,6 +318,9 @@ pub mod creature_flag3 {
     pub const UNK_2: u32 = 2;
     pub const UNK_4: u32 = 4;
     pub const UNK_8: u32 = 8;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u32 = IS_IMMUNE_TO_LIGHTNING | UNK_2 | UNK_4 | UNK_8;
 }
 
 /// Порт `Creature.JobPreference` (12 байтов).
@@ -502,8 +583,7 @@ pub fn read_creatures(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Crea
             animation_type::ROAR,
             animation_type::NULL_4,
         ] {
-            c.animations
-                .insert(kind, read_animation(&mut reader)?);
+            c.animations.insert(kind, read_animation(&mut reader)?);
         }
 
         c.icon1_resource = read_art_resource(&mut reader)?;
@@ -628,7 +708,7 @@ pub fn read_creatures(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Crea
         c.unkef0 = reader.read_u32()?;
         c.attributes.torture_time_to_convert = reader.read_i32_as_float()?;
         c.melee_recharge = reader.read_i32_as_float()?;
-        c.flags = reader.read_u32()?;
+        c.flags = reader.read_u32()? & creature_flag::MASK;
         c.attributes.exp_for_next_level = reader.read_u16()?;
         // jobClass / fightStyle — сырые значения (readByteAsEnum: 1 байт)
         c.job_class = reader.read_u8()?;
@@ -691,8 +771,10 @@ pub fn read_creatures(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Crea
         c.first_person_filter_resource = read_art_resource(&mut reader)?;
         c.unfcb = reader.read_u16()?;
         c.unk4 = reader.read_i32_as_float()?;
-        c.animations
-            .insert(animation_type::DRUNKED_IDLE, read_art_resource(&mut reader)?);
+        c.animations.insert(
+            animation_type::DRUNKED_IDLE,
+            read_art_resource(&mut reader)?,
+        );
         c.special1_swipe = reader.read_u8()?;
         c.special2_swipe = reader.read_u8()?;
         c.first_person_melee_resource = read_art_resource(&mut reader)?;
@@ -707,8 +789,7 @@ pub fn read_creatures(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Crea
             animation_type::IDLE_4_1,
             animation_type::DIG,
         ] {
-            c.animations
-                .insert(kind, read_art_resource(&mut reader)?);
+            c.animations.insert(kind, read_art_resource(&mut reader)?);
         }
 
         // Смещения анимаций
@@ -737,8 +818,10 @@ pub fn read_creatures(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Crea
         }
         c.animations
             .insert(animation_type::STAND_STILL, read_art_resource(&mut reader)?);
-        c.animations
-            .insert(animation_type::STEALTH_WALK, read_art_resource(&mut reader)?);
+        c.animations.insert(
+            animation_type::STEALTH_WALK,
+            read_art_resource(&mut reader)?,
+        );
         c.animations
             .insert(animation_type::DEATH_POSE, read_art_resource(&mut reader)?);
         c.unique_name_text_id = reader.read_u16()?;
@@ -748,12 +831,12 @@ pub fn read_creatures(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Crea
         c.first_person_special_ability1_count = reader.read_u32()?;
         c.first_person_special_ability2_count = reader.read_u32()?;
         c.unique_resource = read_art_resource(&mut reader)?;
-        c.flags3 = reader.read_u32()?;
+        c.flags3 = reader.read_u32()? & creature_flag3::MASK;
 
         // Расширенный формат
         if header.item_size() > CREATURE_SIZE {
             c.unknown_extra_bytes = Some(reader.read_bytes(80)?.to_vec());
-            c.flags2 = Some(reader.read_u32()?);
+            c.flags2 = Some(reader.read_u32()? & creature_flag2::MASK);
             c.unknown = Some(reader.read_u16()?);
             c.unknown_1 = Some(reader.read_i16_as_float()?);
         }

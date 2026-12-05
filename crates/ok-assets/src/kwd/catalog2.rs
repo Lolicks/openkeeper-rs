@@ -54,6 +54,251 @@ pub struct Shot {
     pub burn_duration: f32,
 }
 
+/// Порт `Shot.DamageType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShotDamageType {
+    None,
+    Constant,
+    RangeFromOrigin,
+    Time,
+    RingConstant,
+    AtStart,
+    AtEnd,
+    HitThing,
+    ConstantForTremor,
+}
+
+impl ShotDamageType {
+    pub fn from_value(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::None,
+            1 => Self::Constant,
+            2 => Self::RangeFromOrigin,
+            3 => Self::Time,
+            4 => Self::RingConstant,
+            5 => Self::AtStart,
+            6 => Self::AtEnd,
+            7 => Self::HitThing,
+            8 => Self::ConstantForTremor,
+            _ => return None,
+        })
+    }
+
+    pub fn value(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Constant => 1,
+            Self::RangeFromOrigin => 2,
+            Self::Time => 3,
+            Self::RingConstant => 4,
+            Self::AtStart => 5,
+            Self::AtEnd => 6,
+            Self::HitThing => 7,
+            Self::ConstantForTremor => 8,
+        }
+    }
+}
+
+/// Порт `Shot.CollideType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShotCollideType {
+    None,
+    OwnCreatures,
+    EnemyCreatures,
+    AllCreatures,
+    DeadBodies,
+}
+
+impl ShotCollideType {
+    pub fn from_value(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::None,
+            1 => Self::OwnCreatures,
+            2 => Self::EnemyCreatures,
+            3 => Self::AllCreatures,
+            4 => Self::DeadBodies,
+            _ => return None,
+        })
+    }
+
+    pub fn value(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::OwnCreatures => 1,
+            Self::EnemyCreatures => 2,
+            Self::AllCreatures => 3,
+            Self::DeadBodies => 4,
+        }
+    }
+}
+
+/// Порт `Shot.ProcessType` (значения 0..=39).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShotProcessType {
+    None,
+    CreateCreature,
+    CreateObject,
+    ModifyHealth,
+    ModifySpeed,
+    ModifyArmour,
+    ModifyMana,
+    ModifyExperienceLevel,
+    ModifyHunger,
+    Lightning,
+    Invunerable,
+    Freeze,
+    Alarm,
+    Turncoat,
+    Conceal,
+    Chicken,
+    Scapegoat,
+    Wind,
+    RaiseDead,
+    Obey,
+    Invisible,
+    Fear,
+    Boulder,
+    Alert,
+    Mesmerise,
+    SightOfEvil,
+    PossessCreature,
+    Tremor,
+    Guided,
+    Deckem,
+    Inferno,
+    Gas,
+    Trigger,
+    SummonReaper,
+    InstantaneousHit,
+    Drain,
+    CreateSingleCreature,
+    WebAreaEffect,
+    PoisonSpit,
+    JackInTheBox,
+}
+
+impl ShotProcessType {
+    pub const ALL: &'static [ShotProcessType] = &[
+        Self::None,
+        Self::CreateCreature,
+        Self::CreateObject,
+        Self::ModifyHealth,
+        Self::ModifySpeed,
+        Self::ModifyArmour,
+        Self::ModifyMana,
+        Self::ModifyExperienceLevel,
+        Self::ModifyHunger,
+        Self::Lightning,
+        Self::Invunerable,
+        Self::Freeze,
+        Self::Alarm,
+        Self::Turncoat,
+        Self::Conceal,
+        Self::Chicken,
+        Self::Scapegoat,
+        Self::Wind,
+        Self::RaiseDead,
+        Self::Obey,
+        Self::Invisible,
+        Self::Fear,
+        Self::Boulder,
+        Self::Alert,
+        Self::Mesmerise,
+        Self::SightOfEvil,
+        Self::PossessCreature,
+        Self::Tremor,
+        Self::Guided,
+        Self::Deckem,
+        Self::Inferno,
+        Self::Gas,
+        Self::Trigger,
+        Self::SummonReaper,
+        Self::InstantaneousHit,
+        Self::Drain,
+        Self::CreateSingleCreature,
+        Self::WebAreaEffect,
+        Self::PoisonSpit,
+        Self::JackInTheBox,
+    ];
+
+    pub fn from_value(value: u8) -> Option<Self> {
+        Self::ALL.get(value as usize).copied()
+    }
+
+    pub fn value(self) -> u8 {
+        Self::ALL.iter().position(|v| *v == self).unwrap_or(0) as u8
+    }
+}
+
+/// Порт `Shot.AttackCategory` (значения 4..=15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShotAttackCategory {
+    Fire,
+    Movement,
+    Lightning,
+    Gas,
+    Projectile,
+    EnchanceOther,
+    EnchanceSelf,
+    CloseCombat,
+    Generation,
+    PhysicalTrap,
+    NonLethalTrap,
+    MeleeScythe,
+}
+
+impl ShotAttackCategory {
+    pub fn from_value(value: u8) -> Option<Self> {
+        Some(match value {
+            4 => Self::Fire,
+            5 => Self::Movement,
+            6 => Self::Lightning,
+            7 => Self::Gas,
+            8 => Self::Projectile,
+            9 => Self::EnchanceOther,
+            10 => Self::EnchanceSelf,
+            11 => Self::CloseCombat,
+            12 => Self::Generation,
+            13 => Self::PhysicalTrap,
+            14 => Self::NonLethalTrap,
+            15 => Self::MeleeScythe,
+            _ => return None,
+        })
+    }
+
+    pub fn value(self) -> u8 {
+        match self {
+            Self::Fire => 4,
+            Self::Movement => 5,
+            Self::Lightning => 6,
+            Self::Gas => 7,
+            Self::Projectile => 8,
+            Self::EnchanceOther => 9,
+            Self::EnchanceSelf => 10,
+            Self::CloseCombat => 11,
+            Self::Generation => 12,
+            Self::PhysicalTrap => 13,
+            Self::NonLethalTrap => 14,
+            Self::MeleeScythe => 15,
+        }
+    }
+}
+
+impl Shot {
+    pub fn parsed_damage_type(&self) -> Option<ShotDamageType> {
+        ShotDamageType::from_value(self.damage_type)
+    }
+    pub fn parsed_collide_type(&self) -> Option<ShotCollideType> {
+        ShotCollideType::from_value(self.collide_type)
+    }
+    pub fn parsed_process_type(&self) -> Option<ShotProcessType> {
+        ShotProcessType::from_value(self.process_type)
+    }
+    pub fn parsed_attack_category(&self) -> Option<ShotAttackCategory> {
+        ShotAttackCategory::from_value(self.attack_category)
+    }
+}
+
 /// Порт `KwdFile.readShots`.
 pub fn read_shots(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Shot>, KwdError> {
     let data = r.read_bytes(header.data_size as usize)?;
@@ -71,9 +316,9 @@ pub fn read_shots(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Shot>, K
         shot.speed = reader.read_i32_as_float()?;
         shot.data1 = reader.read_u32()?;
         shot.data2 = reader.read_u32()?;
-        shot.shot_process_flags = reader.read_u32()?;
+        shot.shot_process_flags = reader.read_u32()? & shot_process_flag::MASK;
         shot.radius = reader.read_i32_as_float()?;
-        shot.flags = reader.read_u32()?;
+        shot.flags = reader.read_u32()? & shot_flag::MASK;
         shot.general_effect_id = reader.read_u16()?;
         shot.creation_effect_id = reader.read_u16()?;
         shot.death_effect_id = reader.read_u16()?;
@@ -165,7 +410,7 @@ pub fn read_doors(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Door>, K
         door.research_time = reader.read_u16()?;
         door.material = Material::from_raw(reader.read_u8()?);
         door.trap_type_id = reader.read_u8()?;
-        door.flags = reader.read_u32()?;
+        door.flags = reader.read_u32()? & door_flag::MASK;
         door.health = reader.read_u16()?;
         door.gold_cost = reader.read_u16()?;
         for x in 0..2 {
@@ -240,6 +485,45 @@ pub struct Trap {
     pub health_gain: u16,
 }
 
+/// Порт `Trap.TriggerType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrapTriggerType {
+    None,
+    LineOfSight,
+    Pressure,
+    Trigger,
+}
+
+impl TrapTriggerType {
+    /// Порт `ConversionUtils.parseEnum`: неизвестное значение → `None`
+    /// (в Java — `null`); чтение файла при этом не прерывается.
+    pub fn from_value(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::None,
+            1 => Self::LineOfSight,
+            2 => Self::Pressure,
+            3 => Self::Trigger,
+            _ => return None,
+        })
+    }
+
+    pub fn value(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::LineOfSight => 1,
+            Self::Pressure => 2,
+            Self::Trigger => 3,
+        }
+    }
+}
+
+impl Trap {
+    /// Порт `Trap.getTriggerType()` (`null` для неизвестного значения).
+    pub fn parsed_trigger_type(&self) -> Option<TrapTriggerType> {
+        TrapTriggerType::from_value(self.trigger_type)
+    }
+}
+
 /// Порт `KwdFile.readTraps`.
 pub fn read_traps(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trap>, KwdError> {
     let data = r.read_bytes(header.data_size as usize)?;
@@ -266,7 +550,7 @@ pub fn read_traps(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trap>, K
         trap.shot_data2 = reader.read_u32()?;
         trap.research_time = reader.read_u16()?;
         trap.threat = reader.read_u16()?;
-        trap.flags = reader.read_u32()?;
+        trap.flags = reader.read_u32()? & trap_flag::MASK;
         trap.health = reader.read_u16()?;
         trap.gold_cost = reader.read_u16()?;
         trap.powerless_effect_id = reader.read_u16()?;
@@ -349,7 +633,7 @@ pub fn read_creature_spells(
         spell.shot_data1 = reader.read_u32()?;
         spell.shot_data2 = reader.read_u32()?;
         spell.range = reader.read_i32_as_float()?;
-        spell.flags = reader.read_u32()?;
+        spell.flags = reader.read_u32()? & creature_spell_flag::MASK;
         spell.combat_points = reader.read_u16()?;
         spell.sound_event = reader.read_u16()?;
         spell.name_string_id = reader.read_u16()?;
@@ -380,7 +664,7 @@ pub struct EffectElement {
     pub art_resource: Option<ArtResource>,
     pub mass: f32,
     pub air_friction: f32, // Java: float (int/65536f)
-    pub elasticity: f32, // Java: float (int/65536f)
+    pub elasticity: f32,   // Java: float (int/65536f)
     pub min_speed_xy: f32,
     pub max_speed_xy: f32,
     pub min_speed_yz: f32,
@@ -427,7 +711,7 @@ pub fn read_effect_elements(
         element.min_scale = reader.read_i32_as_float()?;
         element.max_scale = reader.read_i32_as_float()?;
         element.scale_ratio = reader.read_i32_as_float()?;
-        element.flags = reader.read_u32()?;
+        element.flags = reader.read_u32()? & effect_element_flag::MASK;
         element.effect_element_id = reader.read_u16()?;
         element.min_hp = reader.read_u16()?;
         element.max_hp = reader.read_u16()?;
@@ -455,7 +739,7 @@ pub struct Effect {
     pub light: Light,
     pub mass: f32,
     pub air_friction: f32, // Java: float (int/65536f)
-    pub elasticity: f32, // Java: float (int/65536f)
+    pub elasticity: f32,   // Java: float (int/65536f)
     pub radius: f32,
     pub min_speed_xy: f32,
     pub max_speed_xy: f32,
@@ -516,7 +800,7 @@ pub fn read_effects(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Effect
         effect.max_speed_yz = reader.read_i32_as_float()?;
         effect.min_scale = reader.read_i32_as_float()?;
         effect.max_scale = reader.read_i32_as_float()?;
-        effect.flags = reader.read_u32()?;
+        effect.flags = reader.read_u32()? & effect_flag::MASK;
         effect.effect_id = reader.read_u16()?;
         effect.min_hp = reader.read_u16()?;
         effect.max_hp = reader.read_u16()?;
@@ -594,6 +878,120 @@ pub struct KeeperSpell {
     pub no_go_hand_anim_id: u8,
 }
 
+/// Порт `KeeperSpell.TargetRule`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeeperSpellTargetRule {
+    None,
+    OwnCreatures,
+    EnemyCreatures,
+    AllCreatures,
+    Land,
+    All,
+    Posession,
+}
+
+impl KeeperSpellTargetRule {
+    pub fn from_value(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::None,
+            1 => Self::OwnCreatures,
+            2 => Self::EnemyCreatures,
+            3 => Self::AllCreatures,
+            4 => Self::Land,
+            5 => Self::All,
+            6 => Self::Posession,
+            _ => return None,
+        })
+    }
+
+    pub fn value(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::OwnCreatures => 1,
+            Self::EnemyCreatures => 2,
+            Self::AllCreatures => 3,
+            Self::Land => 4,
+            Self::All => 5,
+            Self::Posession => 6,
+        }
+    }
+}
+
+/// Порт `KeeperSpell.CastRule`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeeperSpellCastRule {
+    None,
+    OwnLand,
+    OwnAndNeutralLand,
+    EnemyLand,
+    AnyLand,
+    Anywhere,
+}
+
+impl KeeperSpellCastRule {
+    pub fn from_value(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::None,
+            1 => Self::OwnLand,
+            2 => Self::OwnAndNeutralLand,
+            3 => Self::EnemyLand,
+            4 => Self::AnyLand,
+            5 => Self::Anywhere,
+            _ => return None,
+        })
+    }
+
+    pub fn value(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::OwnLand => 1,
+            Self::OwnAndNeutralLand => 2,
+            Self::EnemyLand => 3,
+            Self::AnyLand => 4,
+            Self::Anywhere => 5,
+        }
+    }
+}
+
+/// Порт `KeeperSpell.HandAnimId`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeeperSpellHandAnimId {
+    Null,
+    Point,
+}
+
+impl KeeperSpellHandAnimId {
+    pub fn from_value(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::Null,
+            1 => Self::Point,
+            _ => return None,
+        })
+    }
+
+    pub fn value(self) -> u8 {
+        match self {
+            Self::Null => 0,
+            Self::Point => 1,
+        }
+    }
+}
+
+impl KeeperSpell {
+    pub fn parsed_target_rule(&self) -> Option<KeeperSpellTargetRule> {
+        KeeperSpellTargetRule::from_value(self.target_rule)
+    }
+    pub fn parsed_cast_rule(&self) -> Option<KeeperSpellCastRule> {
+        KeeperSpellCastRule::from_value(self.cast_rule)
+    }
+    pub fn parsed_hand_anim_id(&self) -> Option<KeeperSpellHandAnimId> {
+        KeeperSpellHandAnimId::from_value(self.hand_anim_id)
+    }
+    pub fn parsed_no_go_hand_anim_id(&self) -> Option<KeeperSpellHandAnimId> {
+        KeeperSpellHandAnimId::from_value(self.no_go_hand_anim_id)
+    }
+}
+
 /// Порт `KwdFile.readKeeperSpells`.
 pub fn read_keeper_spells(
     header: &KwdHeader,
@@ -616,7 +1014,7 @@ pub fn read_keeper_spells(
         spell.research_time = reader.read_u16()?;
         spell.target_rule = reader.read_u8()?;
         spell.order_in_editor = reader.read_u8()?;
-        spell.flags = reader.read_u32()?;
+        spell.flags = reader.read_u32()? & keeper_spell_flag::MASK;
         spell.xe0_unreferenced = reader.read_u16()?;
         spell.mana_drain = reader.read_u16()?;
         spell.tooltip_string_id = reader.read_u16()?;
@@ -649,6 +1047,9 @@ pub mod door_flag {
     pub const IS_SECRET: u32 = 0x0020;
     pub const IS_BARRICADE: u32 = 0x0040;
     pub const IS_GOOD: u32 = 0x0080;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u32 = IS_SECRET | IS_BARRICADE | IS_GOOD;
 }
 
 /// Java `Trap.TrapFlag`.
@@ -668,6 +1069,23 @@ pub mod trap_flag {
     pub const IS_GOOD: u32 = 0x08000;
     pub const FIRST_PERSON_OBSTACLE: u32 = 0x10000;
     pub const SOLID_OBSTACLE: u32 = 0x20000;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u32 = DIE_WHEN_TRIGGERED
+        | REVEAL_WHEN_FIRED
+        | UNKNOWN1
+        | DISARMABLE
+        | INVISIBLE
+        | TRACK_NEAREST_TARGET
+        | REQUIRE_MANA
+        | LOOP_FIRE_ANIMATION
+        | UNKNOWN2
+        | GUARD_POST
+        | OBSTACLE
+        | DOOR_TRAP
+        | IS_GOOD
+        | FIRST_PERSON_OBSTACLE
+        | SOLID_OBSTACLE;
 }
 
 /// Java `Shot.ShotFlag`.
@@ -681,6 +1099,17 @@ pub mod shot_flag {
     pub const KILL_EFFECTS_WHEN_DEAD: u32 = 0x0040;
     pub const PASS_ON_SHOT_VELOCITY_TO_CREATION_EFFECT: u32 = 0x0080;
     pub const RECOIL: u32 = 0x0100;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u32 = DIE_WHEN_HIT_SOLID
+        | DIE_WHEN_HIT_THING
+        | DIE_OVER_TIME
+        | BOUNCE
+        | THROWN_PROJECTILE
+        | MOVE_TOWARDS_TARGET
+        | KILL_EFFECTS_WHEN_DEAD
+        | PASS_ON_SHOT_VELOCITY_TO_CREATION_EFFECT
+        | RECOIL;
 }
 
 /// Java `Shot.ShotProcessFlag`.
@@ -694,6 +1123,17 @@ pub mod shot_process_flag {
     pub const AT_START: u32 = 0x0040;
     pub const AT_END: u32 = 0x0080;
     pub const HIT_THING: u32 = 0x0100;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u32 = NO_PROCESSING
+        | CONSTANT
+        | HIT_COLLIDE_THING
+        | HIT_SOLID
+        | HIT_WATER
+        | HIT_LAVA
+        | AT_START
+        | AT_END
+        | HIT_THING;
 }
 
 /// Java `CreatureSpell.CreatureSpellFlag`.
@@ -706,6 +1146,16 @@ pub mod creature_spell_flag {
     pub const IMP_HASTE: u32 = 0x0040;
     pub const CAST_ON_SELF: u32 = 0x0080;
     pub const CAST_ON_OTHERS: u32 = 0x0100;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u32 = IS_ATTACKING
+        | IS_DEFENSIVE
+        | CREATURE
+        | CAST_ONLY_ON_CREATURES
+        | IMP_TELEPORT
+        | IMP_HASTE
+        | CAST_ON_SELF
+        | CAST_ON_OTHERS;
 }
 
 /// Java `KeeperSpell.KeeperSpellFlag`.
@@ -714,6 +1164,9 @@ pub mod keeper_spell_flag {
     pub const ATTACKING: u32 = 0x0004;
     pub const DEFENSIVE: u32 = 0x0008;
     pub const DONT_CAST_ON_CREATURES: u32 = 0x0010;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u32 = CREATE_WORKER | ATTACKING | DEFENSIVE | DONT_CAST_ON_CREATURES;
 }
 
 /// Java `Effect.EffectFlag`.
@@ -733,6 +1186,23 @@ pub mod effect_flag {
     pub const FADE_IN_OUT: u32 = 0x2000;
     pub const USE_GENERATION_SCALE: u32 = 0x4000;
     pub const ALWAYS_TRIGGER: u32 = 0x8000;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u32 = DIE_WHEN_HIT_SOLID
+        | SHRINK
+        | EXPAND
+        | DIRECTIONAL_FRICTION
+        | EXPAND_THEN_SHRINK
+        | GENERATE_EFFECTS
+        | GENERATE_EFFECT_ELEMENTS
+        | PASS_ON_VELOCITY
+        | UNIFORM_DISTRIBUTION
+        | RANDOM_DISTRIBUTION
+        | FADE_IN
+        | FADE_OUT
+        | FADE_IN_OUT
+        | USE_GENERATION_SCALE
+        | ALWAYS_TRIGGER;
 }
 
 /// Java `EffectElement.EffectElementFlag`.
@@ -745,4 +1215,145 @@ pub mod effect_element_flag {
     pub const CAN_BE_DISTURBED: u32 = 0x0020;
     pub const ROTATE_TO_MOVEMENT_DIRECTION: u32 = 0x0040;
     pub const ALWAYS_TRIGGER: u32 = 0x0200;
+
+    /// Объединение объявленных битов.
+    pub const MASK: u32 = DIE_WHEN_HIT_SOLID
+        | SHRINK
+        | EXPAND
+        | FADE
+        | DIRECTIONAL_FRICTION
+        | CAN_BE_DISTURBED
+        | ROTATE_TO_MOVEMENT_DIRECTION
+        | ALWAYS_TRIGGER;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kwd::MapDataType;
+
+    fn header(id: MapDataType, data_len: usize) -> KwdHeader {
+        KwdHeader {
+            id,
+            size: 56 + data_len as u64,
+            header_size: 56,
+            check_one: 0,
+            item_count: 1,
+            width: 0,
+            height: 0,
+            unknown: 0,
+            date_created: None,
+            date_modified: None,
+            check_two: 0,
+            data_size: data_len as u32,
+        }
+    }
+
+    #[test]
+    fn door_flags_masked_and_unknown_material_continues() {
+        let mut data = vec![0u8; 700];
+        data[550] = 99; // Material: parseEnum -> null, мы храним Unknown
+        data[552..556].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut r = ByteReader::new(&data);
+        let doors = read_doors(&header(MapDataType::DOORS, data.len()), &mut r).unwrap();
+        assert_eq!(doors[0].flags, door_flag::MASK);
+        assert_eq!(doors[0].flags, 0xE0);
+        assert_eq!(doors[0].material, Material::Unknown(99));
+    }
+
+    #[test]
+    fn trap_flags_masked_and_unknown_trigger_type_is_none() {
+        let mut data = vec![0u8; 600];
+        data[492..496].copy_from_slice(&u32::MAX.to_le_bytes());
+        data[523] = 99; // TriggerType
+        let mut r = ByteReader::new(&data);
+        let traps = read_traps(&header(MapDataType::TRAPS, data.len()), &mut r).unwrap();
+        assert_eq!(traps[0].flags, trap_flag::MASK);
+        assert_eq!(traps[0].flags & 0x4, 0);
+        assert_eq!(traps[0].parsed_trigger_type(), None);
+        assert_eq!(
+            TrapTriggerType::from_value(3),
+            Some(TrapTriggerType::Trigger)
+        );
+    }
+
+    #[test]
+    fn shot_flags_masked_and_enum_fields_parsed() {
+        let mut data = vec![0u8; 500];
+        data[160..164].copy_from_slice(&u32::MAX.to_le_bytes());
+        data[168..172].copy_from_slice(&u32::MAX.to_le_bytes());
+        data[197] = 99; // DamageType: неизвестен
+        data[198] = 2; // CollideType::ENEMY_CREATURES
+        data[199] = 39; // ProcessType::JACK_IN_THE_BOX
+        data[200] = 15; // AttackCategory::MELEE_SCYTHE
+        let mut r = ByteReader::new(&data);
+        let shots = read_shots(&header(MapDataType::SHOTS, data.len()), &mut r).unwrap();
+        assert_eq!(shots[0].shot_process_flags, shot_process_flag::MASK);
+        assert_eq!(shots[0].flags, shot_flag::MASK);
+        assert_eq!(shots[0].parsed_damage_type(), None);
+        assert_eq!(
+            shots[0].parsed_collide_type(),
+            Some(ShotCollideType::EnemyCreatures)
+        );
+        assert_eq!(
+            shots[0].parsed_process_type(),
+            Some(ShotProcessType::JackInTheBox)
+        );
+        assert_eq!(
+            shots[0].parsed_attack_category(),
+            Some(ShotAttackCategory::MeleeScythe)
+        );
+    }
+
+    #[test]
+    fn creature_spell_flags_masked() {
+        let mut data = vec![0u8; 400];
+        data[212..216].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut r = ByteReader::new(&data);
+        let spells =
+            read_creature_spells(&header(MapDataType::CREATURE_SPELLS, data.len()), &mut r)
+                .unwrap();
+        assert_eq!(spells[0].flags, creature_spell_flag::MASK);
+        assert_eq!(spells[0].flags, 0x1EF);
+    }
+
+    #[test]
+    fn effect_element_and_effect_flags_masked() {
+        let mut element = vec![0u8; 400];
+        element[156..160].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut r = ByteReader::new(&element);
+        let elements =
+            read_effect_elements(&header(MapDataType::EFFECT_ELEMENTS, element.len()), &mut r)
+                .unwrap();
+        assert_eq!(elements[0].flags, effect_element_flag::MASK);
+
+        let mut effect = vec![0u8; 500];
+        effect[180..184].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut r = ByteReader::new(&effect);
+        let effects = read_effects(&header(MapDataType::EFFECTS, effect.len()), &mut r).unwrap();
+        assert_eq!(effects[0].flags, effect_flag::MASK);
+    }
+
+    #[test]
+    fn keeper_spell_flags_and_enums() {
+        let mut data = vec![0u8; 500];
+        data[218] = 6; // TargetRule::POSESSION
+        data[220..224].copy_from_slice(&u32::MAX.to_le_bytes());
+        data[239] = 99; // CastRule: неизвестен
+        data[404] = 1; // HandAnimId::POINT
+        let mut r = ByteReader::new(&data);
+        let spells =
+            read_keeper_spells(&header(MapDataType::KEEPER_SPELLS, data.len()), &mut r).unwrap();
+        assert_eq!(spells[0].flags, keeper_spell_flag::MASK);
+        assert_eq!(spells[0].flags, 0x1E);
+        assert_eq!(
+            spells[0].parsed_target_rule(),
+            Some(KeeperSpellTargetRule::Posession)
+        );
+        assert_eq!(spells[0].parsed_cast_rule(), None);
+        assert_eq!(
+            spells[0].parsed_hand_anim_id(),
+            Some(KeeperSpellHandAnimId::Point)
+        );
+    }
 }
