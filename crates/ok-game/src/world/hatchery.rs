@@ -10,13 +10,18 @@
 //!   комнаты, а не по своему тайлу (на ёмкость это не влияет);
 //! - вольное яйцо не еда (`Food` есть только у курицы), поэтому до вылупления
 //!   не входит в счёт `MAX_FREE_RANGE_CHICKENS_PER_PLAYER`;
-//! - `break` в обходе начальных комнат безвреден: комнаты сгруппированы по типу.
+//! - `break` в обходе начальных комнат безвреден: комнаты сгруппированы по типу;
+//! - при захвате инкубатора новый `ChickenGenerator` сбрасывает таймер
+//!   (`HatcheryController.captured`): в Rust смена владельца комнаты
+//!   замечается на ближайшем `tick_chicken_spawn`, результат тот же;
+//! - вольные куры умирают через `OBJECT_TIME_TO_LIVE` (60 с) от `DecaySystem`;
+//!   объект без `Health` удаляется сразу, с `Health` — тоже (в Java урон
+//!   `maxHealth * 2` обрабатывается `HealthSystem` в том же такте).
 //!
 //! Расхождения порядка: Java обходит инкубаторы в порядке `HashMap`/`HashSet`
 //! контроллеров, а курятники — в порядке `HashSet<EntityId>`; здесь — по
 //! владельцу и номеру комнаты, курятники — в порядке создания. Это совпадает
 //! с Java, пока номера сущностей курятников меньше ёмкости `HashSet` (16).
-//! Гибель вольных кур (`DecaySystem`/`HealthSystem`) не перенесена.
 //!
 //! ИИ кур — `ChickenAiSystem`, `ChickenController` и `ChickenState`: яйцо
 //! вылупляется за время анимаций `Egg-Hatch_Start` и `Egg-Hatch_End`, при выходе
@@ -39,6 +44,8 @@ use super::{World, WorldObject, WorldObjectId};
 use crate::movement::{max_speed, position_tile, Ground, Pose, Route, Steering};
 use crate::navigation::{JavaRandom, Navigable, PathFinder};
 
+/// `ObjectsController.OBJECT_TIME_TO_LIVE`: срок жизни вольной курицы.
+pub const OBJECT_TIME_TO_LIVE: f64 = 60.0;
 /// room id Инкубатора (`HatcheryController`).
 pub const HATCHERY_ROOM_ID: u8 = 4;
 /// `ObjectsController.OBJECT_EGG_ID`.
@@ -57,6 +64,9 @@ pub struct Hatchery {
     pub last_spawn_time: f64,
     /// `ChickenGenerator.spawned`.
     pub spawned: bool,
+    /// Владелец комнаты на прошлом такте: смена означает захват и сброс
+    /// `ChickenGenerator` (`HatcheryController.captured`).
+    pub owner_id: u8,
     /// `RoomFoodControl.getCurrentCapacity`.
     pub used_capacity: i32,
     /// Курятники (мебель пола с `ChickenGenerator`) в порядке создания.
@@ -127,6 +137,7 @@ impl World {
                 Hatchery {
                     last_spawn_time: 0.0,
                     spawned: false,
+                    owner_id: room.owner_id,
                     used_capacity: 0,
                     coops: coops.get(&index).cloned().unwrap_or_default(),
                 },
@@ -138,6 +149,9 @@ impl World {
     /// по владельцам, затем `evaluateAndSpawnCreature` для каждого инкубатора
     /// игроков уровня.
     pub fn tick_chicken_spawn(&mut self, kwd: &KwdFile, game_time: f64, tpf: f32, rng: &mut JavaRandom) {
+        // `DecaySystem` идёт раньше `ChickenSpawnSystem`: вольные куры
+        // умирают до подсчёта лимита `MAX_FREE_RANGE_CHICKENS_PER_PLAYER`.
+        self.tick_chicken_decay(kwd, game_time);
         if self.hatcheries.is_empty() {
             return;
         }
@@ -164,6 +178,11 @@ impl World {
             .collect();
         order.sort_unstable();
         for (owner, index) in order {
+            // `HatcheryController.captured`: новый владелец получает свежий
+            // `ChickenGenerator` без задержки предыдущего хозяина.
+            if self.hatcheries[&index].owner_id != owner {
+                self.capture_hatchery(index, owner, elapsed);
+            }
             let hatchery = &self.hatcheries[&index];
             let room = &self.rooms[index as usize];
             let cooldown = if hatchery.spawned { cooldown_by_hatchery_size(room.coordinates.len()) } else { first_delay };
@@ -192,12 +211,54 @@ impl World {
                 let coop = hatchery.coops[rng.next_int(hatchery.coops.len() as u32) as usize];
                 let Some(position) = self.object(coop).map(|object| object.position) else { continue };
                 let egg = self.spawn_chicken(kwd, owner, position, game_time);
-                self.chickens.get_mut(&egg).expect("яйцо только что создано").decay_start = Some(elapsed);
+                self.chickens.get_mut(&egg).expect("яйцо только что создано").decay_start = Some(game_time);
                 let hatchery = self.hatcheries.get_mut(&index).expect("инкубатор");
                 hatchery.last_spawn_time = elapsed;
                 hatchery.spawned = true;
             }
         }
+    }
+
+    /// `HatcheryController.captured`: `ChickenGenerator(gameTime)` —
+    /// таймер нового владельца начинается заново, `spawned` сброшен.
+    pub fn capture_hatchery(&mut self, room_index: u32, owner_id: u8, game_time: f64) -> bool {
+        let Some(hatchery) = self.hatcheries.get_mut(&room_index) else {
+            return false;
+        };
+        hatchery.last_spawn_time = game_time;
+        hatchery.spawned = false;
+        hatchery.owner_id = owner_id;
+        true
+    }
+
+    /// `DecaySystem.processTick` для вольных кур: через `OBJECT_TIME_TO_LIVE`
+    /// после `Decay(gameTime, OBJECT_TIME_TO_LIVE)` объект исчезает.
+    pub fn tick_chicken_decay(&mut self, kwd: &KwdFile, game_time: f64) {
+        let decayed: Vec<WorldObjectId> = self
+            .chickens
+            .iter()
+            .filter_map(|(&id, chicken)| {
+                let start = chicken.decay_start?;
+                (game_time - start >= OBJECT_TIME_TO_LIVE).then_some(id)
+            })
+            .collect();
+        for id in decayed {
+            self.decay_chicken(kwd, id);
+        }
+    }
+
+    /// `DecaySystem.decay`: при наличии `Health` Java ставит урон
+    /// `maxHealth * 2` и `HealthSystem` удаляет объект в том же такте; без
+    /// `Health` — `removeEntity` сразу. Итог одинаков, поэтому объект
+    /// удаляется здесь же.
+    fn decay_chicken(&mut self, kwd: &KwdFile, id: WorldObjectId) {
+        self.remove_chicken(id);
+        if let Some(object) = self.objects.get_mut(id.0).and_then(Option::take) {
+            if let Some(point) = position_tile([object.position[0], object.position[2]]) {
+                self.mark_dirty(kwd, point.0, point.1);
+            }
+        }
+        self.invalidate_reachability();
     }
 
     /// `ObjectsController.spawnChicken`: яйцо и `ChickenAi(gameTime, HATCHING_START)`.
@@ -400,7 +461,20 @@ impl World {
 
 #[cfg(test)]
 mod tests {
-    use super::cooldown_by_hatchery_size;
+    use std::collections::BTreeMap;
+
+    use ok_assets::kwd::catalog::{room_flag, Player, Room, TileConstruction};
+    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+    use ok_assets::kwd::variables::{MiscType, MiscVariable};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    use super::*;
+
+    const ROCK: u8 = 1;
+    const HATCH: u8 = 2;
+    const COOP: u8 = 200;
+    const PLAYER: u8 = 3;
+    const OTHER: u8 = 4;
 
     #[test]
     fn cooldown_follows_hatchery_size() {
@@ -408,5 +482,176 @@ mod tests {
         for (tiles, cooldown) in expected {
             assert_eq!(cooldown_by_hatchery_size(tiles), cooldown, "{tiles} тайлов");
         }
+    }
+
+    fn bare_world() -> (KwdFile, World) {
+        let kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: 30,
+                ..Default::default()
+            }),
+            map: Some(GameMap {
+                width: 1,
+                height: 1,
+                tiles: vec![Tile {
+                    terrain_id: ROCK,
+                    player_id: PLAYER,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                }],
+            }),
+            terrain_tiles: Some(BTreeMap::from([(
+                ROCK,
+                Terrain {
+                    terrain_id: ROCK,
+                    flags: terrain_flag::SOLID,
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        let world = World::new(&kwd, &[PLAYER]).unwrap();
+        (kwd, world)
+    }
+
+    /// E14: вольная курица/яйцо исчезает через `OBJECT_TIME_TO_LIVE` (60 с).
+    #[test]
+    fn free_range_chicken_dies_after_time_to_live() {
+        let (kwd, mut world) = bare_world();
+        let id = world.push_object(WorldObject {
+            object_id: OBJECT_EGG_ID,
+            owner_id: PLAYER,
+            position: [0.0, 0.0, 0.0],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+        });
+        world.chickens.insert(
+            id,
+            Chicken {
+                state: ChickenState::HatchingStart,
+                state_start: 0.0,
+                stored_in: None,
+                decay_start: Some(10.0),
+                navigation: None,
+                started: false,
+                steering: None,
+            },
+        );
+
+        world.tick_chicken_decay(&kwd, 69.9);
+        assert!(world.object(id).is_some());
+        world.tick_chicken_decay(&kwd, 70.0);
+        assert!(world.object(id).is_none());
+        assert_eq!(world.chickens().count(), 0);
+    }
+
+    fn hatchery_world() -> (KwdFile, World) {
+        let room = Room {
+            room_id: HATCHERY_ROOM_ID,
+            name: "Hatchery".into(),
+            terrain_id: HATCH,
+            tile_construction: TileConstruction::Normal,
+            flags: room_flag::PLACEABLE_ON_LAND | room_flag::SPECIAL_TILES,
+            objects: [COOP, 0, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let mut tiles = Vec::new();
+        for y in 0..5 {
+            for x in 0..5 {
+                let terrain_id = if x == 0 || y == 0 || x == 4 || y == 4 { ROCK } else { HATCH };
+                tiles.push(Tile {
+                    terrain_id,
+                    player_id: PLAYER,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                });
+            }
+        }
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: 30,
+                ..Default::default()
+            }),
+            map: Some(GameMap {
+                width: 5,
+                height: 5,
+                tiles,
+            }),
+            terrain_tiles: Some(BTreeMap::from([
+                (
+                    ROCK,
+                    Terrain {
+                        terrain_id: ROCK,
+                        flags: terrain_flag::SOLID,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    HATCH,
+                    Terrain {
+                        terrain_id: HATCH,
+                        flags: terrain_flag::ROOM | terrain_flag::OWNABLE,
+                        ..Default::default()
+                    },
+                ),
+            ])),
+            rooms: Some(BTreeMap::from([(HATCHERY_ROOM_ID, room.clone())])),
+            rooms_by_terrain_id: Some(BTreeMap::from([(HATCH, room)])),
+            players: Some(BTreeMap::from([
+                (
+                    PLAYER,
+                    Player {
+                        player_id: PLAYER,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    OTHER,
+                    Player {
+                        player_id: OTHER,
+                        ..Default::default()
+                    },
+                ),
+            ])),
+            ..Default::default()
+        };
+        let variable_id = MiscType::ChickenGenerationTimePerHatchery.value();
+        kwd.vars.variables.insert(
+            variable_id,
+            MiscVariable {
+                variable_id,
+                value: 100.0,
+                ..Default::default()
+            },
+        );
+        let world = World::new(&kwd, &[PLAYER, OTHER]).unwrap();
+        (kwd, world)
+    }
+
+    /// E15: захват инкубатора сбрасывает `ChickenGenerator` нового владельца.
+    #[test]
+    fn captured_hatchery_resets_chicken_generator() {
+        let (kwd, mut world) = hatchery_world();
+        let room = world.tile(2, 2).unwrap().room_id.expect("инкубатор");
+        {
+            let hatchery = world.hatcheries.get_mut(&room).expect("инкубатор");
+            hatchery.spawned = true;
+            hatchery.last_spawn_time = 100.0;
+        }
+
+        world.transfer_room(&kwd, room, OTHER);
+        world.tick_chicken_spawn(&kwd, 5.0, 0.0, &mut JavaRandom::new(0));
+
+        let hatchery = world.hatchery(room).expect("инкубатор");
+        assert_eq!(hatchery.owner_id, OTHER);
+        assert!(!hatchery.spawned);
+        // `captured` ставит `lastSpawnTime = gameTime`; часы спавна на старте 0.
+        assert_eq!(hatchery.last_spawn_time, world.chicken_spawn_time);
     }
 }

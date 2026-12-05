@@ -13,7 +13,11 @@
 //!   она не blueprint (`number_of_shots != 0`) и `mana_usage > 0`;
 //! - знамя Призыва к оружию после `upkeepTime`: `Mana(-upkeep)`;
 //! - бес (`CreaturesController`): `MANA_GENERATION_IMP = -7`; загруженный
-//!   `Thing.DeadBody` даёт его до `DEAD_BODY_DIES_AFTER_SECONDS`.
+//!   `Thing.DeadBody` даёт его до `DEAD_BODY_DIES_AFTER_SECONDS`;
+//! - вселённое существо (`CreatureController.startPossession`):
+//!   `Mana(-possessionManaCost)`, возвращается в `endPossession`;
+//! - вызванный Жнец (`SummonedReaperSystem.payUpkeep`): `Mana(-manaDrain)`
+//!   после бесплатных 50 секунд, снимается при уходе.
 //!
 //! `ManaCalculatorLogic.tick` прибавляет `tpf` к `float`-счётчику и делает
 //! не больше одного обновления за такт (`if`, не `while`). Снимок источников
@@ -22,10 +26,12 @@
 //! границы секунды, не видны — как и в Java, где `applyChanges` вызывается
 //! только на границе.
 //!
-//! Не перенесено: вселённые существа (`CreatureController.setMana` с
-//! `manaDrain`), вызванный Жнец, бонус `DUNGEON_HEART_MAX_MANA_INCREASE`,
-//! стрельба/взвод и удаление ловушек, а также удаление трупов `DeathSystem`
-//! (сущности существ в Rust не исчезают).
+//! Не перенесено: бонус `DUNGEON_HEART_MAX_MANA_INCREASE`, удаление ловушек
+//! (см. `traps.rs`), а также удаление трупов `DeathSystem` (сущности существ
+//! в Rust не исчезают). Расход маны вселённого существа и вызванного Жнеца
+//! меняет `Mana.manaGeneration` через `start_possession_mana`/
+//! `start_reaper_mana`; сами PossessedSystem и SummonedReaperSystem ещё не
+//! перенесены, поэтому вызывать эти методы будет их будущий порт.
 //! Поэтому загруженный мёртвый бес перестаёт быть источником после распада,
 //! но сама сущность остаётся в мире.
 //! Порядок обновления контроллеров в Java — обход `HashMap`, здесь —
@@ -34,12 +40,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ok_assets::kwd::catalog::room_flag;
+use ok_assets::kwd::catalog2::KeeperSpellTargetRule;
 use ok_assets::kwd::terrain::{terrain_flag, Terrain};
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
 use super::pay::misc_value;
-use super::{CreatureCondition, World, WorldObjectId};
+use super::{CreatureCondition, World, WorldCreatureId, WorldObjectId};
 use crate::keeper::KEEPER1_ID;
 use crate::map_data::BRIDGE_MANA_GAIN;
 use crate::player_mana::PlayerManaControl;
@@ -212,6 +219,13 @@ impl ManaCalculator {
 pub(super) struct WorldMana {
     controls: BTreeMap<u8, PlayerManaControl>,
     calculator: ManaCalculator,
+    /// `KeeperSpellCast`: время последнего сотворения заклинания. Java хранит
+    /// его отдельной ECS-сущностью; здесь запись живёт в контроллере маны.
+    spell_casts: BTreeMap<(u8, i16), f64>,
+    /// `Possessed.manaDrain` вселённых существ: сколько вернуть при выходе.
+    possession_drains: BTreeMap<usize, i32>,
+    /// `SummonedReaper.manaDrain`, когда Жнец уже платит содержание.
+    reaper_drains: BTreeMap<usize, i32>,
 }
 
 impl WorldMana {
@@ -223,7 +237,47 @@ impl WorldMana {
         Self {
             controls,
             calculator: ManaCalculator::new(players, initial),
+            ..Self::default()
         }
+    }
+
+    /// `KeeperSpellCastValidator.findLastCast`: время последнего сотворения
+    /// или `None`, если заклинание ещё не творили.
+    pub(super) fn spell_cast_time(&self, player_id: u8, spell_id: i16) -> Option<f64> {
+        self.spell_casts.get(&(player_id, spell_id)).copied()
+    }
+
+    /// `entityData.setComponent(lastCast, new KeeperSpellCast(...))`.
+    pub(super) fn record_spell_cast(&mut self, player_id: u8, spell_id: i16, game_time: f64) {
+        self.spell_casts.insert((player_id, spell_id), game_time);
+    }
+
+    /// `CreatureController.startPossession`: `Mana(manaGeneration - manaDrain)`.
+    fn add_possession_drain(&mut self, creature_id: usize, mana_drain: i32) -> bool {
+        if self.possession_drains.contains_key(&creature_id) {
+            return false;
+        }
+        self.possession_drains.insert(creature_id, mana_drain);
+        true
+    }
+
+    /// `CreatureController.endPossession`: вернуть `possessed.manaDrain`.
+    fn remove_possession_drain(&mut self, creature_id: usize) -> Option<i32> {
+        self.possession_drains.remove(&creature_id)
+    }
+
+    /// `SummonedReaperSystem.payUpkeep`: первый платный такт.
+    fn add_reaper_drain(&mut self, creature_id: usize, mana_drain: i32) -> bool {
+        if self.reaper_drains.contains_key(&creature_id) {
+            return false;
+        }
+        self.reaper_drains.insert(creature_id, mana_drain);
+        true
+    }
+
+    /// `SummonedReaperSystem.leave`: снять содержание Жнеца.
+    fn remove_reaper_drain(&mut self, creature_id: usize) -> Option<i32> {
+        self.reaper_drains.remove(&creature_id)
     }
 
     /// `updateManaControls`: при обновлении секунды — по контроллеру на
@@ -380,6 +434,75 @@ impl World {
         if let Some(keeper) = research.keeper_mut(player_id) {
             keeper.set_mana(keeper.mana().wrapping_add(value).max(0));
         }
+    }
+
+    /// `CreatureController.startPossession` / `CreatureComponent
+    /// .posessionManaCost`: цена вселения в секунду с поправкой на улучшенное
+    /// заклинание `UPGRADED_POSSESSION_COST_PERCENTAGE`.
+    pub fn possession_mana_drain(&self, kwd: &KwdFile, id: WorldCreatureId) -> i32 {
+        let Some(creature) = self.creatures.get(id.0) else {
+            return 0;
+        };
+        let mut mana_drain = creature.possession_mana_cost;
+        let upgraded = self.keeper(creature.owner_id).is_some_and(|keeper| {
+            keeper.available_spells().iter().any(|known| {
+                known.is_upgraded()
+                    && kwd
+                        .keeper_spells
+                        .as_ref()
+                        .and_then(|spells| spells.get(&(known.id() as u8)))
+                        .and_then(|spell| spell.parsed_target_rule())
+                        == Some(KeeperSpellTargetRule::Posession)
+            })
+        });
+        if upgraded {
+            let percentage =
+                misc_value(kwd, MiscType::UpgradedPossessionCostPercentage) as i32;
+            mana_drain = mana_drain.wrapping_mul(percentage) / 100;
+        }
+        mana_drain
+    }
+
+    /// `CreatureController.startPossession`: `Mana(manaGeneration - manaDrain)`.
+    /// Java возбуждает `Possessed`, поэтому повторный вызов игнорируется.
+    pub fn start_possession_mana(&mut self, id: WorldCreatureId, mana_drain: i32) -> bool {
+        if !self.mana.add_possession_drain(id.0, mana_drain) {
+            return false;
+        }
+        let creature = &mut self.creatures[id.0];
+        creature.mana_generation = creature.mana_generation.wrapping_sub(mana_drain);
+        true
+    }
+
+    /// `CreatureController.endPossession`: вернуть `possessed.manaDrain`.
+    pub fn end_possession_mana(&mut self, id: WorldCreatureId) -> bool {
+        let Some(mana_drain) = self.mana.remove_possession_drain(id.0) else {
+            return false;
+        };
+        let creature = &mut self.creatures[id.0];
+        creature.mana_generation = creature.mana_generation.wrapping_add(mana_drain);
+        true
+    }
+
+    /// `SummonedReaperSystem.payUpkeep`: `addManaGeneration(-manaDrain)` при
+    /// первом платном такте.
+    pub fn start_reaper_mana(&mut self, id: WorldCreatureId, mana_drain: i32) -> bool {
+        if !self.mana.add_reaper_drain(id.0, mana_drain) {
+            return false;
+        }
+        let creature = &mut self.creatures[id.0];
+        creature.mana_generation = creature.mana_generation.wrapping_sub(mana_drain);
+        true
+    }
+
+    /// `SummonedReaperSystem.leave`: `addManaGeneration(manaDrain)`.
+    pub fn end_reaper_mana(&mut self, id: WorldCreatureId) -> bool {
+        let Some(mana_drain) = self.mana.remove_reaper_drain(id.0) else {
+            return false;
+        };
+        let creature = &mut self.creatures[id.0];
+        creature.mana_generation = creature.mana_generation.wrapping_add(mana_drain);
+        true
     }
 
     pub(super) fn tick_mana(&mut self, kwd: &KwdFile, tpf: f32) {
@@ -580,8 +703,7 @@ mod tests {
         assert_eq!(tile_mana_gain(&kwd, &ground), 4);
     }
 
-    fn world_fixture() -> KwdFile {
-        let mut kwd = KwdFile {
+    fn world_fixture() -> KwdFile {        let mut kwd = KwdFile {
             level: Some(LevelInfo {
                 ticks_per_sec: 30,
                 ..Default::default()
@@ -750,5 +872,145 @@ mod tests {
         world.tick_mana(&kwd, 1.0);
         let keeper = world.keeper(3).unwrap();
         assert_eq!((keeper.mana(), keeper.mana_gain(), keeper.mana_loose()), (0, 0, 5));
+    }
+
+    /// E11: `CreatureController.startPossession` добавляет `Mana(-manaDrain)`,
+    /// а `endPossession` возвращает поток; калькулятор видит источник.
+    #[test]
+    fn possessed_creature_generates_mana_loss_until_possession_ends() {
+        let kwd = possession_fixture();
+        let mut world = World::new(&kwd, &[3]).unwrap();
+        let creature = world.creatures().next().expect("существо").0;
+        world.research.keeper_mut(3).expect("хранитель").set_mana(50);
+
+        let drain = world.possession_mana_drain(&kwd, creature);
+        assert_eq!(drain, 20);
+        assert!(world.start_possession_mana(creature, drain));
+        // Повторное вселение не удваивает расход (Java `Possessed` уже есть).
+        assert!(!world.start_possession_mana(creature, drain));
+
+        world.tick_mana(&kwd, 1.0);
+        let keeper = world.keeper(3).unwrap();
+        assert_eq!((keeper.mana(), keeper.mana_loose()), (30, 20));
+
+        assert!(world.end_possession_mana(creature));
+        world.tick_mana(&kwd, 1.0);
+        let keeper = world.keeper(3).unwrap();
+        assert_eq!((keeper.mana(), keeper.mana_loose()), (30, 0));
+        assert!(!world.end_possession_mana(creature));
+    }
+
+    /// E11: `SummonedReaperSystem.payUpkeep`/`leave` — `Mana(-manaDrain)`
+    /// появляется на платном такте и снимается при уходе Жнеца.
+    #[test]
+    fn summoned_reaper_generates_mana_loss_while_paying() {
+        let kwd = possession_fixture();
+        let mut world = World::new(&kwd, &[3]).unwrap();
+        let reaper = world.creatures().next().expect("существо").0;
+        world.research.keeper_mut(3).expect("хранитель").set_mana(50);
+
+        assert!(world.start_reaper_mana(reaper, 10));
+        assert!(!world.start_reaper_mana(reaper, 10));
+        world.tick_mana(&kwd, 1.0);
+        let keeper = world.keeper(3).unwrap();
+        assert_eq!((keeper.mana(), keeper.mana_loose()), (40, 10));
+
+        assert!(world.end_reaper_mana(reaper));
+        world.tick_mana(&kwd, 1.0);
+        let keeper = world.keeper(3).unwrap();
+        assert_eq!((keeper.mana(), keeper.mana_loose()), (40, 0));
+    }
+
+    /// E11: улучшенное вселение `UPGRADED_POSSESSION_COST_PERCENTAGE`.
+    #[test]
+    fn upgraded_possession_reduces_mana_drain() {
+        let mut kwd = possession_fixture();
+        kwd.keeper_spells = Some(BTreeMap::from([(
+            1,
+            ok_assets::kwd::catalog2::KeeperSpell {
+                keeper_spell_id: 1,
+                target_rule: 6, // `TargetRule.POSESSION`
+                ..Default::default()
+            },
+        )]));
+        let variable_id = MiscType::UpgradedPossessionCostPercentage.value();
+        kwd.vars.variables.insert(
+            variable_id,
+            ok_assets::kwd::variables::MiscVariable {
+                variable_id,
+                value: 50.0,
+                ..Default::default()
+            },
+        );
+        let mut world = World::new(&kwd, &[3]).unwrap();
+        let creature = world.creatures().next().expect("существо").0;
+        {
+            let keeper = world.research.keeper_mut(3).expect("хранитель");
+            let mut spell = crate::researchable::ResearchableEntity::player_spell(1, true);
+            spell.set_upgraded(true);
+            assert!(keeper.add_available_researchable(spell));
+        }
+        assert_eq!(world.possession_mana_drain(&kwd, creature), 10);
+    }
+
+    fn possession_fixture() -> KwdFile {
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: 30,
+                ..Default::default()
+            }),
+            map: Some(GameMap {
+                width: 1,
+                height: 1,
+                tiles: vec![Tile {
+                    terrain_id: 1,
+                    player_id: 3,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                }],
+            }),
+            terrain_tiles: Some(BTreeMap::from([(
+                1,
+                Terrain {
+                    terrain_id: 1,
+                    flags: terrain_flag::OWNABLE,
+                    ..Default::default()
+                },
+            )])),
+            creatures: Some(BTreeMap::from([(
+                1,
+                ok_assets::kwd::creatures::Creature {
+                    creature_id: 1,
+                    attributes: ok_assets::kwd::creatures::CreatureAttributes {
+                        possession_mana_cost: 20,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )])),
+            things: Some(vec![Thing::KeeperCreature(
+                ok_assets::kwd::things::KeeperCreature {
+                    base: ok_assets::kwd::things::CreatureThing {
+                        creature_id: 1,
+                        level: 1,
+                        initial_health: 100,
+                        ..Default::default()
+                    },
+                    player_id: 3,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let variable_id = MiscType::MaximumManaThreshold.value();
+        kwd.vars.variables.insert(
+            variable_id,
+            ok_assets::kwd::variables::MiscVariable {
+                variable_id,
+                value: 100.0,
+                ..Default::default()
+            },
+        );
+        kwd
     }
 }

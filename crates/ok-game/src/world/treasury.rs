@@ -11,6 +11,15 @@
 //! хранителя (`initPlayerMoney`) кладётся в Сердце, захват комнаты
 //! (`PlayerGoldControl.onCaptured/onCapturedByEnemy`) переносит вместимость и
 //! золото, а `substractGold` без тайла поровну вычитает из всех Сокровищниц.
+//!
+//! E8 [low], порядок обхода: Java `GameWorldController.addGold` берёт
+//! `mapController.getRoomControllers()` (`HashMap<EntityId, IRoomController>`),
+//! а `substractGold` — его `keySet()`. Rust хранит Сокровищницы в `BTreeMap`
+//! по номеру комнаты, то есть обходит их по возрастанию номера. Для
+//! последовательно созданных комнат это совпадает с порядком `HashMap`; на
+//! суммы порядок не влияет, потому что обход идёт до нулевого остатка.
+//! Отличие возможно лишь при коллизиях `EntityId.hashCode`, поэтому пункт
+//! задокументирован, а не воспроизводит таблицу `HashMap`.
 
 use std::collections::BTreeMap;
 
@@ -1071,5 +1080,40 @@ mod tests {
         world.transfer_room(&kwd, lair_room, OTHER);
 
         assert_eq!(world.object(bed).unwrap().owner_id, OTHER);
+    }
+
+    /// E8: Сокровищницы обходятся по возрастанию номера комнаты (`BTreeMap`),
+    /// как `HashMap` последовательно созданных сущностей в Java.
+    #[test]
+    fn treasuries_are_visited_in_ascending_room_index_order() {
+        let layout = |x: u16, y: u16| {
+            if x == 0 || y == 0 || x == 8 || y == 4 {
+                (ROCK, NEUTRAL)
+            } else if x == 2 && y == 2 {
+                (TREASURY, PLAYER)
+            } else if x == 6 && y == 2 {
+                (TREASURY2, PLAYER)
+            } else {
+                (FLOOR, PLAYER)
+            }
+        };
+        let (_kwd, world) = build_world(
+            9,
+            5,
+            layout,
+            vec![treasury_def(TREASURY, 1), treasury_def(TREASURY2, 7)],
+            vec![player(PLAYER, 0)],
+            &[(MiscType::MaxGoldPerTreasuryTile, 100.0)],
+        );
+        let first = world.tile(2, 2).unwrap().room_id.expect("first treasury");
+        let second = world.tile(6, 2).unwrap().room_id.expect("second treasury");
+        assert!(first < second);
+        assert_eq!(
+            world
+                .treasuries()
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>(),
+            vec![first, second]
+        );
     }
 }

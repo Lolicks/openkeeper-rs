@@ -19,19 +19,30 @@
 //!   занятых состояний; поход к знамени и возврат в `IDLE`;
 //! - снятие по `cancelCallToArms` (`Slapped`) и удаление после анимации.
 //!
+//! Сотворение повторяет `GameWorldController.castKeeperSpell`
+//! (Java-строки 1734+) и `KeeperSpellCastValidator`: заклинание должно быть
+//! открыто (`isDiscovered`), пройти `checkCastRule`/`checkTargetRule`,
+//! перезарядиться (`isRecharged`, `KeeperSpellCast`) и оплатиться
+//! (`manaCost <= mana - mana_loose`). Последнее сотворение хранится в
+//! `WorldMana` (в Rust нет отдельной ECS-сущности `KeeperSpellCast`), поэтому
+//! запись живёт столько же, сколько контроллер маны.
+//!
 //! Не перенесено: удержание знамени в руке хранителя (в Rust нет руки),
 //! выбор доступного тайла комнаты под знаменем (используется сам тайл),
 //! анимационные состояния `ObjectViewState` и игровые события
 //! `CALL_TO_ARMS`/`CALL_TO_ARMS_UNREACHABLE`.
 
 use ok_assets::kwd::art::{ArtResource, ArtResourceData};
-use ok_assets::kwd::catalog2::KeeperSpell;
+use ok_assets::kwd::catalog2::{
+    KeeperSpell, KeeperSpellCastRule, KeeperSpellTargetRule,
+};
+use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
 use super::combat::java_distance;
 use super::pay::misc_value;
-use super::{AiState, CreatureCondition, World, WorldCreatureId};
+use super::{AiState, CreatureCondition, World, WorldCreatureId, NEUTRAL_PLAYER_ID};
 use crate::navigation::{room_accessible, JavaRandom, Point};
 
 /// `ObjectsController.OBJECT_CALL_TO_ARMS_ID`.
@@ -103,12 +114,12 @@ impl World {
         })
     }
 
-    /// Сотворение Призыва к оружию: проверка доступности заклинания и маны,
-    /// списание стоимости, замена прежнего знамени и создание нового.
+    /// Сотворение Призыва к оружию: проверка доступности заклинания, правил
+    /// сотворения и заряда, оплата, замена прежнего знамени и создание нового.
     ///
-    /// Java делает проверки в `GameWorldController.castSpell`, а само знамя
-    /// создаёт `PlayerSpellControl`; здесь обе части сведены в один метод,
-    /// чтобы вызывающий код не мог создать знамя без оплаты.
+    /// Java делает проверки в `GameWorldController.castKeeperSpell`, а само
+    /// знамя создаёт `PlayerSpellControl`; здесь обе части сведены в один
+    /// метод, чтобы вызывающий код не мог создать знамя без оплаты.
     pub fn cast_call_to_arms(
         &mut self,
         kwd: &KwdFile,
@@ -118,22 +129,42 @@ impl World {
     ) -> Option<WorldBannerId> {
         let spell = Self::call_to_arms_spell(kwd)?;
         let spell_id = i16::from(spell.keeper_spell_id);
-        self.tile(position.0, position.1)?;
+        let tile = self.tile(position.0, position.1)?;
         let keeper = self.keeper(owner_id)?;
-        if !keeper
+
+        // `PlayerSpellControl.getTypes().get(keeperSpell)` + `isDiscovered`.
+        let known = keeper
             .available_spells()
             .iter()
-            .any(|known| known.id() == spell_id)
+            .find(|known| known.id() == spell_id)?;
+        if !known.is_discovered() {
+            return None;
+        }
+
+        // `KeeperSpellCost.getManaCost`: Призыв к оружию не CREATE_WORKER,
+        // поэтому цена — базовая `manaCost` (Create Imp — E13).
+        let cost = spell.mana_cost.max(0);
+        if !check_player_mana(keeper, cost)
+            || !check_cast_rule(kwd, tile, spell, keeper)
+            || !check_target_rule(spell)
         {
             return None;
         }
-        let cost = spell.mana_cost.max(0);
-        if keeper.mana() < cost {
+
+        // `KeeperSpellCastValidator.isRecharged` до списания маны.
+        let recharge_time = f64::from(spell.recharge_time);
+        let recharged = self
+            .mana
+            .spell_cast_time(owner_id, spell_id)
+            .is_none_or(|cast_time| now - cast_time >= recharge_time);
+        if !recharged {
             return None;
         }
 
         // `PlayerManaControl.addMana(-manaCost)`.
         self.add_keeper_mana(owner_id, -cost);
+        // `entityData.setComponent(lastCast, new KeeperSpellCast(...))`.
+        self.mana.record_spell_cast(owner_id, spell_id, now);
 
         // Старое знамя того же хранителя опускается, а время содержания
         // нового не сдвигается: перемещение знамени не покупает время.
@@ -429,8 +460,51 @@ impl World {
     }
 }
 
-fn resource_seconds(resource: Option<&ArtResource>) -> f64 {
-    match resource.map(|resource| &resource.data) {
+/// `KeeperSpellCastValidator.checkPlayerMana`: `manaCost <= mana - mana_loose`.
+fn check_player_mana(keeper: &crate::keeper::Keeper, mana_cost: i32) -> bool {
+    mana_cost <= keeper.mana().wrapping_sub(keeper.mana_loose())
+}
+
+/// `KeeperSpellCastValidator.checkCastRule` (Java-строки 163+). Оригинал
+/// намеренно повторён вместе с ошибкой `OWN_AND_NEUTRAL_LAND`: там условие
+/// требует, чтобы владелец был одновременно и игроком, и нейтралом.
+fn check_cast_rule(
+    kwd: &KwdFile,
+    tile: &super::TileState,
+    spell: &KeeperSpell,
+    keeper: &crate::keeper::Keeper,
+) -> bool {
+    let solid = World::has_flag(kwd, tile.terrain_id, terrain_flag::SOLID);
+    let owner = tile.owner_id;
+    match spell.parsed_cast_rule() {
+        Some(KeeperSpellCastRule::None) => false,
+        Some(KeeperSpellCastRule::OwnLand) => !solid && i16::from(owner) == keeper.id(),
+        Some(KeeperSpellCastRule::OwnAndNeutralLand) => {
+            !solid && i16::from(owner) == keeper.id() && owner == NEUTRAL_PLAYER_ID
+        }
+        Some(KeeperSpellCastRule::EnemyLand) => !solid && keeper.is_enemy(i16::from(owner)),
+        Some(KeeperSpellCastRule::AnyLand) => !solid,
+        Some(KeeperSpellCastRule::Anywhere) | None => true,
+    }
+}
+
+/// `KeeperSpellCastValidator.checkTargetRule` без цели-существа: Призыв к
+/// оружию бросается на тайл, поэтому подходят только `ALL` и `LAND`.
+fn check_target_rule(spell: &KeeperSpell) -> bool {
+    match spell.parsed_target_rule() {
+        Some(KeeperSpellTargetRule::None) => false,
+        Some(KeeperSpellTargetRule::Land | KeeperSpellTargetRule::All) => true,
+        Some(
+            KeeperSpellTargetRule::OwnCreatures
+            | KeeperSpellTargetRule::EnemyCreatures
+            | KeeperSpellTargetRule::AllCreatures
+            | KeeperSpellTargetRule::Posession,
+        ) => false,
+        None => true,
+    }
+}
+
+fn resource_seconds(resource: Option<&ArtResource>) -> f64 {    match resource.map(|resource| &resource.data) {
         Some(ArtResourceData::AnimatingMesh { frames, fps, .. }) if *fps > 0 => {
             f64::from(*frames) / f64::from(*fps)
         }
@@ -520,6 +594,10 @@ mod tests {
                 shot_type_id: 1,
                 mana_cost: 100,
                 mana_drain: 5,
+                // `KeeperSpellCastValidator` требует допустимые правила.
+                cast_rule: 5,   // `CastRule.ANYWHERE`
+                target_rule: 5, // `TargetRule.ALL`
+                recharge_time: 5.0,
                 ..Default::default()
             },
         );
@@ -670,5 +748,110 @@ mod tests {
         );
         assert_eq!(world.creature(creature).unwrap().call_to_arms, Some(id));
         assert_eq!(world.banner(id).unwrap().calls, 1);
+    }
+
+    /// E9: `GameWorldController.castKeeperSpell` требует `isDiscovered`.
+    #[test]
+    fn undiscovered_spell_cannot_be_cast() {
+        let (mut world, kwd) = world_with_banner_data();
+        {
+            let keeper = world.research.keeper_mut(3).expect("keeper");
+            assert!(keeper.remove_available_researchable(ResearchableType::Spell, 1));
+            assert!(keeper.add_available_researchable(ResearchableEntity::player_spell(1, false)));
+        }
+        assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_none());
+        assert_eq!(world.keeper(3).unwrap().mana(), 1000);
+    }
+
+    /// E9: `KeeperSpellCastValidator.isRecharged` — повторный каст только
+    /// после `recharge_time`.
+    #[test]
+    fn spell_must_recharge_between_casts() {
+        let (mut world, kwd) = world_with_banner_data();
+        assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_some());
+        assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 4.9).is_none());
+        assert_eq!(world.keeper(3).unwrap().mana(), 900);
+        assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 5.0).is_some());
+        assert_eq!(world.keeper(3).unwrap().mana(), 800);
+        // Старое знамя опускается, но запись живёт до конца анимации.
+        assert_eq!(
+            world.banners().filter(|(_, banner)| banner.is_up()).count(),
+            1
+        );
+    }
+
+    /// E9: `KeeperSpellCastValidator.checkCastRule` — своя/вражеская земля,
+    /// SOLID и `NONE`.
+    #[test]
+    fn cast_rule_restricts_where_call_to_arms_can_be_cast() {
+        let (mut world, mut kwd) = world_with_banner_data();
+        let spells = kwd.keeper_spells.as_mut().expect("spells");
+        spells.get_mut(&1).unwrap().cast_rule = 1; // `OWN_LAND`
+        world.tile_mut(2, 2).unwrap().owner_id = 4;
+        assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_none());
+        world.tile_mut(2, 2).unwrap().owner_id = 3;
+        assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_some());
+
+        let (mut world, mut kwd) = world_with_banner_data();
+        let spells = kwd.keeper_spells.as_mut().expect("spells");
+        spells.get_mut(&1).unwrap().cast_rule = 3; // `ENEMY_LAND`
+        world.tile_mut(2, 2).unwrap().owner_id = 3;
+        assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_none());
+        world.tile_mut(2, 2).unwrap().owner_id = 4;
+        assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_some());
+
+        let (mut world, mut kwd) = world_with_banner_data();
+        let spells = kwd.keeper_spells.as_mut().expect("spells");
+        spells.get_mut(&1).unwrap().cast_rule = 4; // `ANY_LAND`
+        kwd.terrain_tiles
+            .as_mut()
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .flags |= ok_assets::kwd::terrain::terrain_flag::SOLID;
+        assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_none());
+
+        let (mut world, mut kwd) = world_with_banner_data();
+        let spells = kwd.keeper_spells.as_mut().expect("spells");
+        spells.get_mut(&1).unwrap().cast_rule = 0; // `NONE`
+        assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_none());
+    }
+
+    /// E9: `TargetRule.NONE` отклоняет каст (Призыв бросается на тайл).
+    #[test]
+    fn target_rule_none_rejects_cast() {
+        let (mut world, mut kwd) = world_with_banner_data();
+        kwd.keeper_spells
+            .as_mut()
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .target_rule = 0;
+        assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_none());
+    }
+
+    /// E10: `KeeperSpellCastValidator.checkPlayerMana` сравнивает
+    /// `cost <= mana - mana_loose`, а не `mana >= cost`.
+    #[test]
+    fn cast_mana_check_accounts_for_mana_loose() {
+        let (mut world, kwd) = world_with_banner_data();
+        {
+            let keeper = world.research.keeper_mut(3).expect("keeper");
+            keeper.set_mana(130);
+            keeper.set_mana_loose(30);
+        }
+        // 100 <= 130 - 30 — ровно хватает.
+        assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_some());
+        assert_eq!(world.keeper(3).unwrap().mana(), 30);
+
+        let (mut world, kwd) = world_with_banner_data();
+        {
+            let keeper = world.research.keeper_mut(3).expect("keeper");
+            keeper.set_mana(130);
+            keeper.set_mana_loose(31);
+        }
+        // 100 > 99 — не хватает.
+        assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_none());
+        assert_eq!(world.keeper(3).unwrap().mana(), 130);
     }
 }

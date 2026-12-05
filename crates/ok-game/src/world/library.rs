@@ -1,5 +1,12 @@
 //! Порт хранилищ `LibraryController` / `AbstractLibraryStorageControl`.
 //!
+//! Вместимость считается по всей напольной мебели комнаты
+//! (`getNumberOfAccessibleTiles() == getFloorFurnitureCount()`), а не только
+//! по шкафам: каждый предмет мебели даёт два места (`getObjectsPerTile`),
+//! общих для книг и артефактов. Порядок полок — порядок создания мебели;
+//! Java обходит `HashSet<EntityId>`, где для последовательно созданных
+//! сущностей он совпадает с порядком id.
+//!
 //! Оригинал: Copyright (C) 2014-2026 OpenKeeper, GPL-3.0-or-later.
 
 use super::{World, WorldObject, WorldObjectId, FLOOR_HEIGHT};
@@ -231,5 +238,194 @@ impl World {
                     .owner_id = player_id;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use ok_assets::kwd::catalog::{
+        room_flag, Player, Room, TileConstruction,
+    };
+    use ok_assets::kwd::catalog2::KeeperSpell;
+    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    use super::*;
+    use crate::researchable::ResearchableType;
+
+    const ROCK: u8 = 1;
+    const LIBRARY_TERRAIN: u8 = 3;
+    const PLAYER: u8 = 3;
+
+    fn library_world() -> (KwdFile, World) {
+        let room = Room {
+            room_id: LIBRARY_ROOM_ID,
+            name: "Library".into(),
+            terrain_id: LIBRARY_TERRAIN,
+            tile_construction: TileConstruction::Normal,
+            flags: room_flag::PLACEABLE_ON_LAND | room_flag::SPECIAL_TILES,
+            // Шкаф и любая другая напольная мебель: Java считает всю.
+            objects: [OBJECT_BOOKCASE_ID, 65, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let mut tiles = Vec::new();
+        for y in 0..7 {
+            for x in 0..7 {
+                let terrain_id = if (1..=5).contains(&x) && (1..=5).contains(&y) {
+                    LIBRARY_TERRAIN
+                } else {
+                    ROCK
+                };
+                tiles.push(Tile {
+                    terrain_id,
+                    player_id: PLAYER,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                });
+            }
+        }
+        let kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: 30,
+                ..Default::default()
+            }),
+            map: Some(GameMap {
+                width: 7,
+                height: 7,
+                tiles,
+            }),
+            terrain_tiles: Some(BTreeMap::from([
+                (
+                    ROCK,
+                    Terrain {
+                        terrain_id: ROCK,
+                        flags: terrain_flag::SOLID,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    LIBRARY_TERRAIN,
+                    Terrain {
+                        terrain_id: LIBRARY_TERRAIN,
+                        flags: terrain_flag::ROOM | terrain_flag::OWNABLE,
+                        ..Default::default()
+                    },
+                ),
+            ])),
+            keeper_spells: Some(BTreeMap::from([(
+                1,
+                KeeperSpell {
+                    keeper_spell_id: 1,
+                    bonus_r_time: 100,
+                    ..Default::default()
+                },
+            )])),
+            rooms: Some(BTreeMap::from([(LIBRARY_ROOM_ID, room.clone())])),
+            rooms_by_terrain_id: Some(BTreeMap::from([(
+                LIBRARY_TERRAIN,
+                room,
+            )])),
+            players: Some(BTreeMap::from([(
+                PLAYER,
+                Player {
+                    player_id: PLAYER,
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        let world = World::new(&kwd, &[PLAYER]).unwrap();
+        (kwd, world)
+    }
+
+    fn spawn_book(
+        world: &mut World,
+        x: u16,
+        y: u16,
+        kind: ResearchableType,
+        id: i16,
+    ) -> WorldObjectId {
+        world.push_object(WorldObject {
+            object_id: OBJECT_SPELL_BOOK_ID,
+            owner_id: PLAYER,
+            position: [f32::from(x), FLOOR_HEIGHT, f32::from(y)],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: Some(LibraryItem::SpellBook { kind, id }),
+            loose_gold: None,
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+        })
+    }
+
+    /// E17: вместимость — два места на каждую напольную мебель, включая
+    /// не-шкафы; полки идут в порядке создания (x, затем y).
+    #[test]
+    fn capacity_counts_all_floor_furniture_in_creation_order() {
+        let (_kwd, world) = library_world();
+        let room = world.tile(3, 3).unwrap().room_id.expect("библиотека");
+        let storage = world.library(room).expect("хранилище");
+
+        // Внутри комнаты 5×5 девять тайлов с мебелью, по два места на каждый.
+        assert_eq!(storage.max_capacity(), 9 * ITEMS_PER_SHELF);
+        assert_eq!(
+            storage.shelf_tiles().collect::<Vec<_>>(),
+            vec![
+                (2, 2),
+                (2, 3),
+                (2, 4),
+                (3, 2),
+                (3, 3),
+                (3, 4),
+                (4, 2),
+                (4, 3),
+                (4, 4),
+            ]
+        );
+    }
+
+    /// E16: свободная книга на тайле Библиотеки кладётся на полку, получает
+    /// владельца комнаты, а `PlayerSpellbookSystem` открывает заклинание.
+    #[test]
+    fn loose_spellbook_is_shelved_and_grants_discovery() {
+        let (kwd, mut world) = library_world();
+        let room = world.tile(3, 3).unwrap().room_id.expect("библиотека");
+        let book = spawn_book(&mut world, 3, 3, ResearchableType::Spell, 1);
+
+        world.tick_loose_objects(&kwd);
+
+        assert!(
+            world
+                .library(room)
+                .unwrap()
+                .stored_objects()
+                .any(|stored| stored == book)
+        );
+        assert_eq!(world.object(book).unwrap().owner_id, PLAYER);
+        let spell = world
+            .keeper(PLAYER)
+            .unwrap()
+            .available_spells()
+            .iter()
+            .find(|spell| spell.id() == 1)
+            .expect("заклинание доступно");
+        assert!(!spell.is_discovered());
+
+        // `PlayerSpellbookSystem` учитывает книги на границе такта.
+        world.tick_stored_books();
+        assert!(
+            world
+                .keeper(PLAYER)
+                .unwrap()
+                .available_spells()
+                .iter()
+                .find(|spell| spell.id() == 1)
+                .unwrap()
+                .is_discovered()
+        );
     }
 }

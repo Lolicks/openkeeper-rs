@@ -16,8 +16,9 @@ const GOOD_PLAYER_ID: u8 = 1;
 
 impl World {
     /// Порт `LooseObjectSystem.processTick`: свободно лежащие предметы
-    /// попадают в хранилище комнаты под ними. В порте свободно лежат только
-    /// кучи золота, поэтому из всей ветки Java перенесено золото.
+    /// попадают в хранилище комнаты под ними. Кучи золота уходят в
+    /// Сокровищницу (`RoomGoldControl`), книги и артефакты — на полки
+    /// Библиотеки (`RoomSpellBookControl`/`RoomSpecialControl`).
     pub(super) fn tick_loose_objects(&mut self, kwd: &KwdFile) {
         // Сначала снимок: `add_gold` ниже занимает `&mut self`.
         let piles: Vec<(WorldObjectId, Point, i32)> = self
@@ -56,6 +57,32 @@ impl World {
                 // `new Gold(goldLeft, gold.maxGold)`.
                 object.loose_gold = Some(left);
             }
+        }
+
+        // `LooseObjectSystem`: книги/артефакты без `Stored` кладутся в
+        // `RoomSpellBookControl`/`RoomSpecialControl` библиотеки под ними.
+        let library_items: Vec<(WorldObjectId, Point)> = self
+            .objects()
+            .filter_map(|(id, object)| {
+                object.library_item?;
+                let point = position_tile([object.position[0], object.position[2]])?;
+                Some((id, point))
+            })
+            .collect();
+        for (id, point) in library_items {
+            // Java LooseObjectSystem.java:104-110: на земле GOOD/NEUTRAL
+            // не-золотые предметы не подбираются.
+            let Some(tile) = self.tile(point.0, point.1) else { continue };
+            if tile.owner_id == GOOD_PLAYER_ID || tile.owner_id == NEUTRAL_PLAYER_ID {
+                continue;
+            }
+            let Some(room) = tile.room_id else { continue };
+            // `hasObjectControl(SPELL_BOOK/SPECIAL) && !isFullCapacity()`.
+            let Some(storage) = self.libraries.get(&room) else { continue };
+            if storage.used_capacity() >= storage.max_capacity() {
+                continue;
+            }
+            self.store_library_item(room, id, Some(point));
         }
     }
 
