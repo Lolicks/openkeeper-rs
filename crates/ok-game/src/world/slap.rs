@@ -9,7 +9,7 @@ use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
 use super::pay::misc_value;
-use super::{AiState, CreatureMood, World, WorldCreatureId, REASON_OTHER};
+use super::{AiState, CreatureCondition, CreatureMood, World, WorldCreatureId, REASON_OTHER};
 
 const EFFICIENCY_BONUS: i32 = 10;
 /// `SLAP_SPEED_UP_PERCENTAGE`.
@@ -19,13 +19,65 @@ const SPEED_UP_SECONDS: f64 = 100.0;
 /// `WORK_FASTER_TICKS`.
 const WORK_FASTER_TICKS: f64 = 100.0;
 
+/// `SlapRules.canSlapCreature`: пленника шлёпает только держатель, свободное
+/// существо — только владелец.
+fn can_slap_creature_rule(player_id: u8, owner_id: u8, control_id: u8, imprisoned: bool) -> bool {
+    if imprisoned {
+        control_id == player_id
+    } else {
+        owner_id == player_id
+    }
+}
+
 impl World {
+    /// `GameWorldController.canSlapCreature`: цель должна быть
+    /// `slappable`, дееспособной (не падать) и управляться игроком по
+    /// `SlapRules` (своё или пленник).
+    pub fn can_slap_creature(&self, id: WorldCreatureId, player_id: u8) -> bool {
+        let Some(creature) = self.creatures.get(id.0) else {
+            return false;
+        };
+        // `isEntityIncapacitated`: нет здоровья, без сознания, падает.
+        // Рука (`InHand`) и сон в логове шлёпку не мешают.
+        if !creature.is_slappable()
+            || creature.removed
+            || creature.health.is_none()
+            || creature.condition != CreatureCondition::Mobile
+            || creature.falling
+        {
+            return false;
+        }
+        can_slap_creature_rule(
+            player_id,
+            creature.owner_id,
+            creature.control_id(),
+            creature.is_imprisoned(),
+        )
+    }
+
+    /// Шлепок от имени игрока с проверкой `SlapRules`/дееспособности.
+    pub fn slap_creature_by(&mut self, id: WorldCreatureId, player_id: u8) -> bool {
+        if !self.can_slap_creature(id, player_id) {
+            return false;
+        }
+        self.apply_slap(id)
+    }
+
+    /// Шлепок из руки хранителя (`KeeperHandState`): рука держит только
+    /// существо под своим контролем, поэтому действует от `controlId`.
+    pub fn slap_creature(&mut self, id: WorldCreatureId) -> bool {
+        let Some(control_id) = self.creatures.get(id.0).map(|creature| creature.control_id()) else {
+            return false;
+        };
+        self.slap_creature_by(id, control_id)
+    }
+
     /// `SlapSystem.handleCreatureSlap` + начисление бонуса эффективности.
     ///
     /// Время шлепка берётся из часов `SlapSystem`; в игре действие приходит
     /// между тактами, поэтому эффекты применяются сразу, как только
     /// `processTick` увидел новый `Slapped`.
-    pub fn slap_creature(&mut self, id: WorldCreatureId) -> bool {
+    fn apply_slap(&mut self, id: WorldCreatureId) -> bool {
         let tps = i32::from(self.logic_ticks_per_second()).max(1);
         let work_faster = Self::slap_work_faster_seconds(self.logic_ticks_per_second());
         let Some(creature) = self.creatures.get_mut(id.0) else {
@@ -149,6 +201,9 @@ impl World {
                 creature.slap_speed_until = None;
             }
         }
+
+        // `TurncoatSystem` идёт сразу после `SlapSystem` и до `HealthSystem`.
+        self.tick_turncoat();
     }
 
     fn slap_work_faster_seconds(ticks_per_second: u16) -> f64 {
@@ -159,7 +214,7 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
+    use ok_assets::kwd::creatures::{creature_flag, Creature, CreatureAttributes};
     use ok_assets::kwd::terrain::terrain_flag;
     use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
     use ok_assets::kwd::variables::MiscVariable;
@@ -210,6 +265,7 @@ mod tests {
                             time_sleep: 8,
                             ..CreatureAttributes::default()
                         },
+                        flags: creature_flag::CAN_BE_SLAPPED,
                         ..Creature::default()
                     },
                 )]
@@ -433,5 +489,84 @@ mod tests {
         assert!(creature.research_work.is_none());
         assert!(creature.dig_work.is_none());
         assert!(creature.worker_lost_task);
+    }
+
+    /// U14: чужое существо не шлёпается (`SlapRules`: только владелец).
+    #[test]
+    fn foreign_creature_cannot_be_slapped() {
+        let (_kwd, mut world) = world();
+        let id = WorldCreatureId(0);
+        let foreign = 4;
+        world.creatures[id.0].owner_id = foreign;
+        world.creatures[id.0].control_id = foreign;
+        world.creatures[id.0].sleep = None;
+
+        assert!(!world.can_slap_creature(id, PLAYER));
+        assert!(!world.slap_creature_by(id, PLAYER));
+
+        let creature = &world.creatures[id.0];
+        assert!(creature.slap_started_at().is_none());
+        assert_eq!(creature.efficiency, 80);
+        assert_eq!(creature.damage, None);
+        assert_eq!(world.slap_count(PLAYER, 1), 0);
+    }
+
+    /// U14: пленника шлёпает только держатель (`controlId`), а не владелец.
+    #[test]
+    fn prisoner_is_slapped_by_holder_only() {
+        let (_kwd, mut world) = world();
+        let id = WorldCreatureId(0);
+        let owner = 4;
+        world.creatures[id.0].owner_id = owner;
+        world.creatures[id.0].control_id = PLAYER;
+        world.creatures[id.0].imprisoned = true;
+        world.creatures[id.0].sleep = None;
+
+        // Владелец больше не шлёпает своего пленника.
+        assert!(!world.can_slap_creature(id, owner));
+        // Держатель шлёпает.
+        assert!(world.can_slap_creature(id, PLAYER));
+        assert!(world.slap_creature_by(id, PLAYER));
+        assert_eq!(world.creatures[id.0].damage, Some(7));
+
+        // Пленник другого держателя — недоступен.
+        world.creatures[id.0].control_id = 5;
+        assert!(!world.can_slap_creature(id, PLAYER));
+    }
+
+    /// U14: недееспособного (без сознания) и падающего не шлёпают.
+    #[test]
+    fn incapacitated_creature_cannot_be_slapped() {
+        let (_kwd, mut world) = world();
+        let id = WorldCreatureId(0);
+        world.creatures[id.0].sleep = None;
+
+        world.creatures[id.0].condition = CreatureCondition::Unconscious;
+        assert!(!world.can_slap_creature(id, PLAYER));
+        assert!(!world.slap_creature_by(id, PLAYER));
+
+        world.creatures[id.0].condition = CreatureCondition::Mobile;
+        world.creatures[id.0].falling = true;
+        assert!(!world.can_slap_creature(id, PLAYER));
+        assert!(!world.slap_creature_by(id, PLAYER));
+        assert!(world.creatures[id.0].slap_started_at().is_none());
+    }
+
+    /// C16: `TurncoatSystem` снимает заклинание при потере сознания; сторона
+    /// возвращается к владельцу.
+    #[test]
+    fn turncoat_resets_on_unconscious() {
+        let (kwd, mut world) = world();
+        let id = WorldCreatureId(0);
+        assert!(world.turncoat_creature(id, 4, 100.0));
+        assert_eq!(world.creature_side_id(id), 4);
+
+        // Нокаут: `HealthSystem` ставит `Unconscious` уже после
+        // `TurncoatSystem`, поэтому сброс произойдёт на следующем такте.
+        world.creatures[id.0].condition = CreatureCondition::Unconscious;
+        world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
+
+        assert!(world.creatures[id.0].turncoat().is_none());
+        assert_eq!(world.creature_side_id(id), PLAYER);
     }
 }

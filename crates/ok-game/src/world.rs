@@ -21,7 +21,7 @@ use crate::navigation::ReachabilityCache;
 use crate::researchable::ResearchableType;
 
 mod creatures;
-pub use creatures::{CreatureCondition, CreatureOrder, WorldCreature, WorldCreatureId};
+pub use creatures::{CreatureCondition, CreatureOrder, Turncoat, WorldCreature, WorldCreatureId};
 mod defeat;
 pub use defeat::KeeperDefeated;
 mod dig_work;

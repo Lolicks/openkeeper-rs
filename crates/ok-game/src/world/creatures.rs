@@ -39,6 +39,17 @@ pub struct CreatureFall {
     pub height: f32,
 }
 
+/// Порт компонента `Turncoat`: существо до `end_time` сражается на стороне
+/// `player_id`, оставаясь собственностью своего хранителя (жалованье,
+/// логово, задачи).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Turncoat {
+    /// Игрок, за сторону которого сражается существо.
+    pub player_id: u8,
+    /// Игровое время, когда заклинание заканчивается.
+    pub end_time: f64,
+}
+
 /// `CreatureFallSystem.GRAVITY`.
 const FALL_GRAVITY: f32 = 2.0;
 /// `WorldUtils.DROP_HEIGHT`: `FLOOR_HEIGHT + 0.5 * TILE_HEIGHT` (тайл = 1).
@@ -56,6 +67,17 @@ pub enum CreatureCondition {
 pub struct WorldCreature {
     pub creature_id: u8,
     pub owner_id: u8,
+    /// `Owner.controlId`: хранитель, управляющий существом. У свободного
+    /// существа совпадает с `owner_id`, у пленника — держатель.
+    pub(super) control_id: u8,
+    /// `CreatureImprisoned`: существо в тюрьме чужого хранителя.
+    pub(super) imprisoned: bool,
+    /// `Interaction.slappable` (`CreatureFlag.CAN_BE_SLAPPED`).
+    pub(super) can_be_slapped: bool,
+    /// `CreatureFlag.IS_IMMUNE_TO_TURNCOAT`.
+    pub(super) immune_to_turncoat: bool,
+    /// Компонент `Turncoat`, если заклинание ещё действует.
+    pub(super) turncoat: Option<Turncoat>,
     pub level: u8,
     /// `CreatureComponent.height` с поправкой на уровень.
     pub height: f32,
@@ -237,6 +259,33 @@ impl WorldCreature {
 
     pub fn slap_speed_until(&self) -> Option<f64> {
         self.slap_speed_until
+    }
+
+    /// `Owner.controlId`: у свободного существа — владелец, у пленника —
+    /// держатель (`SlapRules.canSlapCreature`).
+    pub fn control_id(&self) -> u8 {
+        self.control_id
+    }
+
+    /// Компонент `CreatureImprisoned`.
+    pub fn is_imprisoned(&self) -> bool {
+        self.imprisoned
+    }
+
+    /// `Interaction.slappable`.
+    pub fn is_slappable(&self) -> bool {
+        self.can_be_slapped
+    }
+
+    /// Компонент `Turncoat`, пока заклинание не снято.
+    pub fn turncoat(&self) -> Option<Turncoat> {
+        self.turncoat
+    }
+
+    /// `CreatureController.getSideId`: сторона, за которую сражается
+    /// существо, — владелец или игрок из `Turncoat`.
+    pub fn side_id(&self) -> u8 {
+        self.turncoat.map_or(self.owner_id, |turncoat| turncoat.player_id)
     }
 
     /// `Mobile.maxSpeed` во время `SpeedChange`: +50 % к базовой скорости.
@@ -450,6 +499,13 @@ impl World {
             self.creatures.push(WorldCreature {
                 creature_id: base.creature_id,
                 owner_id: owner,
+                // `CreaturesController`: `Owner(ownerId, ownerId)`; пленника
+                // переводит под контроль держателя (`CreatureImprisoned`).
+                control_id: owner,
+                imprisoned: false,
+                can_be_slapped: def.has_flag(creature_flag::CAN_BE_SLAPPED),
+                immune_to_turncoat: def.has_flag(creature_flag::IS_IMMUNE_TO_TURNCOAT),
+                turncoat: None,
                 level: base.level,
                 height: attrs.height,
                 experience: 0,
@@ -698,6 +754,55 @@ impl World {
 
     pub fn creature(&self, id: WorldCreatureId) -> Option<&WorldCreature> {
         self.creatures.get(id.0)
+    }
+
+    /// `CreatureController.getSideId`: сторона существа с учётом `Turncoat`.
+    /// Общая точка для проверок вражды/союза (`combat.is_enemy`/`is_ally`).
+    pub fn creature_side_id(&self, id: WorldCreatureId) -> u8 {
+        self.creatures
+            .get(id.0)
+            .map_or(NEUTRAL_PLAYER_ID, WorldCreature::side_id)
+    }
+
+    /// `CreatureController.turncoat`: наложить `Turncoat` на `duration`
+    /// игровых секунд. Иммунные к заклинанию существа его не получают.
+    pub fn turncoat_creature(
+        &mut self,
+        id: WorldCreatureId,
+        player_id: u8,
+        duration: f64,
+    ) -> bool {
+        let Some(creature) = self.creatures.get(id.0) else {
+            return false;
+        };
+        if creature.removed || creature.immune_to_turncoat {
+            return false;
+        }
+        // `gameTimer.getGameTime() + duration`; часы TurncoatSystem — те же,
+        // что у SlapSystem (`self.slap_time`).
+        let end_time = self.slap_time + duration;
+        self.creatures[id.0].turncoat = Some(Turncoat { player_id, end_time });
+        true
+    }
+
+    /// `TurncoatSystem.processTick`: снять `Turncoat` по истечении срока, при
+    /// потере сознания (`Unconscious`), смерти или удалении существа.
+    /// Вызывается из `tick_slap` — в `GameLoopManager` `TurncoatSystem` идёт
+    /// сразу после `SlapSystem` и до `HealthSystem`.
+    pub(super) fn tick_turncoat(&mut self) {
+        let now = self.slap_time;
+        for creature in &mut self.creatures {
+            let Some(turncoat) = creature.turncoat else {
+                continue;
+            };
+            if turncoat.end_time <= now
+                || creature.removed
+                || creature.health.is_none()
+                || creature.condition != CreatureCondition::Mobile
+            {
+                creature.turncoat = None;
+            }
+        }
     }
 
     /// `navigateToAssignedTask`: центр цели (loc) либо более точная рабочая позиция.
@@ -1018,6 +1123,11 @@ impl World {
         self.creatures.push(WorldCreature {
             creature_id: 1,
             owner_id,
+            control_id: owner_id,
+            imprisoned: false,
+            can_be_slapped: true,
+            immune_to_turncoat: false,
+            turncoat: None,
             level: 1,
             height: 1.0,
             experience: 0,

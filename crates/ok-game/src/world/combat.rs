@@ -11,7 +11,7 @@
 //! Не перенесены: цель-сердце (атака вражеского Сердца), заклинания и
 //! выстрелы существ
 //! (`castCorpseSpell`, `castSupportSpell`, `CAST_SPELL`, дальние атакующие в
-//! `hasRoomForAttacker`), `Turncoat`, невидимость, пленники (тюрьма, пытки,
+//! `hasRoomForAttacker`), невидимость, пленники (тюрьма, пытки,
 //! Арена, в том числе её поправки урона), курица из заклинания, Призыв к
 //! оружию (без флага существо всегда «рядом» с ним), отступление героя в
 //! Логово героев, бегство рабочих, удар вселённым существом, событие
@@ -333,14 +333,25 @@ impl World {
             .is_some_and(|keeper| keeper.is_ally(i16::from(theirs)) || Self::allied_in_level(kwd, ours, theirs))
     }
 
+    /// Владелец для не-существа; существа с `Turncoat` сражаются за сторону
+    /// заклинания (`CreatureController.getSideId`).
+    fn sensed_side(&self, entity: Sensed) -> Option<u8> {
+        match entity {
+            Sensed::Creature(index) => Some(self.creature_side_id(WorldCreatureId(index))),
+            _ => self.sensed_owner(entity),
+        }
+    }
+
     fn is_enemy(&self, kwd: &KwdFile, id: WorldCreatureId, entity: Sensed) -> bool {
-        self.sensed_owner(entity)
-            .is_some_and(|owner| self.is_enemy_owner(kwd, self.creatures[id.0].owner_id, owner))
+        let ours = self.creature_side_id(id);
+        self.sensed_side(entity)
+            .is_some_and(|theirs| self.is_enemy_owner(kwd, ours, theirs))
     }
 
     fn is_ally(&self, kwd: &KwdFile, id: WorldCreatureId, entity: Sensed) -> bool {
-        self.sensed_owner(entity)
-            .is_some_and(|owner| self.is_ally_owner(kwd, self.creatures[id.0].owner_id, owner))
+        let ours = self.creature_side_id(id);
+        self.sensed_side(entity)
+            .is_some_and(|theirs| self.is_ally_owner(kwd, ours, theirs))
     }
 
     /// `isIncapacitated` для любой сущности: без `Health` — недееспособна.
@@ -1455,5 +1466,47 @@ mod tests {
         let mut rng = JavaRandom::new(0);
         world.melee_attack_update(&kwd, id, def, 100.0, &mut rng);
         assert_eq!(world.creatures[id.0].ai_state, Some(AiState::Fight));
+    }
+
+    /// C16: `Turncoat` переключает сторону существа в `is_enemy`/`is_ally`;
+    /// по истечении срока и при нокауте возвращается своя сторона.
+    #[test]
+    fn turncoat_switches_side_and_expires() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
+        let us = WorldCreatureId(0);
+        let other = WorldCreatureId(1);
+        let sensed = Sensed::Creature(other.0);
+
+        assert_eq!(world.creature_side_id(us), 3);
+        assert!(world.is_enemy(&kwd, us, sensed));
+        assert!(!world.is_ally(&kwd, us, sensed));
+
+        // Сторона существа — игрок 4, теперь он союзник существу 4.
+        assert!(world.turncoat_creature(us, 4, 10.0));
+        assert_eq!(world.creature_side_id(us), 4);
+        assert!(!world.is_enemy(&kwd, us, sensed));
+        assert!(world.is_ally(&kwd, us, sensed));
+        // Существо 4 тоже считает нас своим.
+        assert!(!world.is_enemy(&kwd, other, Sensed::Creature(us.0)));
+        assert!(world.is_ally(&kwd, other, Sensed::Creature(us.0)));
+
+        // Через 10 секунд заклинание кончается.
+        world.tick_slap(&kwd, 10.0);
+        assert!(world.creature(us).unwrap().turncoat().is_none());
+        assert!(world.is_enemy(&kwd, us, sensed));
+    }
+
+    /// C16: потеря сознания снимает `Turncoat` (как `TurncoatSystem`).
+    #[test]
+    fn turncoat_removed_on_unconscious() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
+        let us = WorldCreatureId(0);
+        assert!(world.turncoat_creature(us, 4, 100.0));
+
+        world.creatures[us.0].condition = crate::world::CreatureCondition::Unconscious;
+        world.tick_slap(&kwd, 1.0 / 30.0);
+
+        assert!(world.creature(us).unwrap().turncoat().is_none());
+        assert_eq!(world.creature_side_id(us), 3);
     }
 }
