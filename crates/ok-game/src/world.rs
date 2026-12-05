@@ -683,6 +683,11 @@ pub struct World {
     /// Порт `Keeper.isDestroyed` для правил захвата (`MapInformation`).
     /// Заполняется при удалении Сердца Подземелья (`KeeperDefeatSystem`).
     destroyed_players: HashSet<u8>,
+    /// Порт `KeeperDefeatSystem.getKiller`: последний внешний игрок,
+    /// ранивший объект. В Java убийца ищется по `AttackTarget` в момент
+    /// разрушения Сердца; в порте объекты не являются целью существ, поэтому
+    /// владелец запоминается при нанесении урона (`damage_object_by`).
+    object_attackers: BTreeMap<WorldObjectId, u8>,
     /// Комнаты по id инстанса.
     pub rooms: Vec<RoomInstance>,
     objects: Vec<Option<WorldObject>>,
@@ -708,6 +713,8 @@ pub struct World {
     pay_days: pay::PayDays,
     /// Сокровищницы и золото игроков.
     treasuries: treasury::Treasuries,
+    /// Задача `CarryGoldToTreasuryTask`: рабочий несёт золото в Сокровищницу.
+    gold_work: HashMap<WorldCreatureId, dig_work::GoldWork>,
     /// Загруженные ловушки (`TrapsController`) в порядке `Thing.Trap`.
     traps: Vec<traps::WorldTrap>,
     /// Знамена Призыва к оружию (`CallToArmsSystem`).
@@ -819,6 +826,7 @@ impl World {
             tiles,
             players,
             destroyed_players: HashSet::new(),
+            object_attackers: BTreeMap::new(),
             rooms: Vec::new(),
             objects: Vec::new(),
             loose_gold: BTreeMap::new(),
@@ -835,6 +843,7 @@ impl World {
             lairs: BTreeMap::new(),
             pay_days: pay::PayDays::default(),
             treasuries: treasury::Treasuries::default(),
+            gold_work: HashMap::new(),
             traps: Vec::new(),
             banners: Vec::new(),
             mana: mana::WorldMana::default(),

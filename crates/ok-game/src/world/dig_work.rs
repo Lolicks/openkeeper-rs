@@ -8,10 +8,12 @@ use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
-use super::{tile_work, CreatureCondition, World, WorldCreatureId};
+use super::{tile_work, CreatureCondition, CreatureOrder, World, WorldCreatureId};
 use crate::keeper::KEEPER1_ID;
 use crate::movement::{distance_squared, position_tile, PlanePoint};
-use crate::navigation::{offset, JavaRandom, NavigationAgent, PathFinder, Point, CARDINAL};
+use crate::navigation::{
+    offset, room_accessible, JavaRandom, NavigationAgent, PathFinder, Point, CARDINAL,
+};
 
 const SPOTS_PER_SIDE: usize = 3;
 const DIG_PRIORITY: u32 = 10;
@@ -25,6 +27,13 @@ pub struct DigWork {
     pub elapsed: Option<f32>,
     serial: u64,
     swing_end: f32,
+}
+
+/// Порт `CarryGoldToTreasuryTask`: рабочему назначен тайл Сокровищницы, куда
+/// он несёт своё золото. Задача одноразовая (`executed` в Java).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct GoldWork {
+    pub tile: Point,
 }
 
 /// Заглушка для сценариев сверки, где важен только факт назначенной работы.
@@ -101,6 +110,70 @@ fn swing_end(creature: Option<&Creature>, time: f32, first: bool, last: bool) ->
 }
 
 impl World {
+    /// Тайл Сокровищницы, к которому рабочий несёт золото, если задача выдана.
+    pub fn gold_work_target(&self, id: WorldCreatureId) -> Option<Point> {
+        self.gold_work.get(&id).map(|work| work.tile)
+    }
+
+    /// `isTooMuchGold`: `getGold() >= getFullGold() && isWorker()`, где
+    /// `getFullGold() = getMaxGold() - WORKER_FULL_GOLD_MARGIN`
+    /// (Java CreatureController.java:820-832). Нулевое золото не считается.
+    fn too_much_gold(&self, id: WorldCreatureId) -> bool {
+        let creature = &self.creatures[id.0];
+        if !creature.worker || i16::from(creature.owner_id) < KEEPER1_ID || creature.gold <= 0 {
+            return false;
+        }
+        let margin = self
+            .level_variables
+            .get(&MiscType::WorkerFullGoldMargin.value())
+            .copied()
+            .unwrap_or(0);
+        creature.gold >= creature.max_gold - margin
+    }
+
+    /// `TaskManager.assignGoldToTreasuryTask` + `assignClosestRoomTask`:
+    /// ближайшая не разрушенная Сокровищница владельца, в которой есть место.
+    /// Если у игрока нет свободной вместимости (`PlayerGoldControl
+    /// .isFullCapacity`), задача не выдаётся — Java просит построить
+    /// Сокровищницу (`ROOM_WANTED`).
+    fn assign_gold_to_treasury(&mut self, kwd: &KwdFile, id: WorldCreatureId) -> bool {
+        let creature = &self.creatures[id.0];
+        let owner = creature.owner_id;
+        if self
+            .keeper(owner)
+            .is_none_or(|keeper| keeper.gold() >= self.gold_max(owner))
+        {
+            return false;
+        }
+        let Some(start) = position_tile(creature.pose.position) else {
+            return false;
+        };
+
+        let mut best: Option<(u32, Point)> = None;
+        for (room_index, treasury) in self.treasuries.iter() {
+            let room = &self.rooms[room_index as usize];
+            if room.owner_id != owner || room.destroyed {
+                continue;
+            }
+            if treasury.used_capacity() >= treasury.max_capacity() {
+                continue;
+            }
+            for &tile in &room.coordinates {
+                if !room_accessible(self, kwd, None, tile, room_index) {
+                    continue;
+                }
+                let distance = distance(start, tile);
+                if best.is_none_or(|(best_distance, _)| distance < best_distance) {
+                    best = Some((distance, tile));
+                }
+            }
+        }
+
+        let Some((_, tile)) = best else { return false };
+        self.gold_work.insert(id, GoldWork { tile });
+        true
+    }
+
     pub(crate) fn sync_dig_tasks(&mut self, kwd: &KwdFile, updated: &[Point]) {
         if updated.is_empty() {
             return;
@@ -193,6 +266,7 @@ impl World {
             if creature.dig_work.take().is_some() {
                 creature.stop_navigation();
             }
+            self.gold_work.remove(&id);
             return None;
         }
         let Some(feet) = position_tile(creature.pose.position) else { return None };
@@ -206,7 +280,62 @@ impl World {
         // `WORK.update` и `IDLE.update` начинаются с `shouldFleeOrAttack`
         if self.check_surroundings(kwd, id) {
             self.creatures[id.0].dig_work = None;
+            self.gold_work.remove(&id);
             return Some(WorkRequest::Enter);
+        }
+
+        // `CarryGoldToTreasuryTask`: рабочий идёт к выданной Сокровищнице и
+        // сдаёт золото при прибытии (`executeTask`). Задача одноразовая.
+        if let Some(work) = self.gold_work.get(&id).copied() {
+            let at_target = self.creatures[id.0].stopped_or_at_walk_end()
+                && distance_squared(self.creatures[id.0].pose.position, center(work.tile)) < 0.5;
+            if at_target {
+                let gold = self.creatures[id.0].gold;
+                let owner = self.creatures[id.0].owner_id;
+                // `creature.substractGold(gold - addGold(playerId, location, gold))`
+                let left = self.add_gold(kwd, owner, Some(work.tile), gold);
+                self.creatures[id.0].gold -= gold - left;
+                self.gold_work.remove(&id);
+                // WORK.executeTask, затем задача становится невалидной: в
+                // следующем такте `IDLE` вновь ищет работу.
+                return Some(WorkRequest::Enter);
+            }
+            if self.creatures[id.0].stopped_or_at_walk_end() {
+                let order = self.navigate_creature_to_work(
+                    kwd,
+                    id,
+                    center(work.tile),
+                    None,
+                    Some(work.tile),
+                    time,
+                );
+                if order == CreatureOrder::Unreachable {
+                    self.gold_work.remove(&id);
+                    return Some(WorkRequest::Enter);
+                }
+            }
+            return None;
+        }
+
+        // `IDLE.enter`/`IDLE.update` и `WORK.update` после исполнения задачи:
+        // полный рабочий сдаёт золото, прежде чем брать новую работу
+        // (CreatureState.java:136-141). Назначение задачи снимает текущую.
+        if self.too_much_gold(id) && self.assign_gold_to_treasury(kwd, id) {
+            self.creatures[id.0].dig_work = None;
+            if let Some(work) = self.gold_work.get(&id).copied() {
+                if self.creatures[id.0].stopped_or_at_walk_end() {
+                    // `dropGoldToTreasury` -> `navigateToAssignedTask`.
+                    let _ = self.navigate_creature_to_work(
+                        kwd,
+                        id,
+                        center(work.tile),
+                        None,
+                        Some(work.tile),
+                        time,
+                    );
+                }
+            }
+            return None;
         }
 
         let creature = &mut self.creatures[id.0];
@@ -329,5 +458,168 @@ impl World {
                 self.navigate_creature_to_work(kwd, id, center(side), None, Some(tile), time);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use ok_assets::kwd::catalog::{room_flag, Room, TileConstruction};
+    use ok_assets::kwd::creatures::{creature_flag, Creature, CreatureAttributes};
+    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+    use ok_assets::kwd::things::{CreatureThing, KeeperCreature, Thing};
+    use ok_assets::kwd::variables::{MiscType, MiscVariable};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    use super::*;
+
+    const PLAYER: u8 = 3;
+    const NEUTRAL: u8 = 2;
+    const ROCK: u8 = 1;
+    const FLOOR: u8 = 2;
+    const TREASURY: u8 = 3;
+    const GOLD_PER_TILE: i32 = 1000;
+    const WORKER_FULL_GOLD_MARGIN: i32 = 50;
+
+    fn set_var(kwd: &mut KwdFile, kind: MiscType, value: i32) {
+        let variable_id = kind.value();
+        kwd.vars.variables.insert(
+            variable_id,
+            MiscVariable {
+                variable_id,
+                value: value as f32,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn terrain(terrain_id: u8, flags: u32) -> Terrain {
+        Terrain {
+            terrain_id,
+            flags,
+            starting_health: 100,
+            max_health: 100,
+            ..Terrain::default()
+        }
+    }
+
+    fn treasury() -> Room {
+        Room {
+            room_id: 1,
+            name: "Treasury".into(),
+            terrain_id: TREASURY,
+            tile_construction: TileConstruction::Normal,
+            flags: room_flag::PLACEABLE_ON_LAND | room_flag::BUILDABLE,
+            ..Room::default()
+        }
+    }
+
+    /// 7×5: скала по краю, Сокровищница 2×1 на (2,2)-(3,2), рабочий в (1,1).
+    fn fixture() -> KwdFile {
+        let worker = Creature {
+            creature_id: 1,
+            flags: creature_flag::IS_WORKER | creature_flag::IS_EVIL,
+            attributes: CreatureAttributes {
+                hp: 100,
+                speed: 2.0,
+                max_gold_held: GOLD_PER_TILE as u16,
+                ..CreatureAttributes::default()
+            },
+            ..Creature::default()
+        };
+        let terrains: BTreeMap<u8, Terrain> = [
+            (ROCK, terrain(ROCK, terrain_flag::SOLID)),
+            (FLOOR, terrain(FLOOR, terrain_flag::OWNABLE)),
+            (TREASURY, terrain(TREASURY, terrain_flag::ROOM | terrain_flag::OWNABLE)),
+        ]
+        .into();
+        let room = treasury();
+        let tiles = (0..5u32)
+            .flat_map(|y| {
+                (0..7u32).map(move |x| {
+                    let edge = x == 0 || y == 0 || x == 6 || y == 4;
+                    let in_treasury = (x == 2 || x == 3) && y == 2;
+                    Tile {
+                        terrain_id: if edge {
+                            ROCK
+                        } else if in_treasury {
+                            TREASURY
+                        } else {
+                            FLOOR
+                        },
+                        player_id: if edge { NEUTRAL } else { PLAYER },
+                        bridge: BridgeTerrainType::None,
+                        unknown: 0,
+                    }
+                })
+            })
+            .collect();
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: 30,
+                ..LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: 7,
+                height: 5,
+                tiles,
+            }),
+            terrain_tiles: Some(terrains),
+            rooms: Some([(1, room.clone())].into()),
+            rooms_by_terrain_id: Some([(TREASURY, room)].into()),
+            creatures: Some([(1, worker)].into()),
+            things: Some(vec![Thing::KeeperCreature(KeeperCreature {
+                player_id: PLAYER,
+                base: CreatureThing {
+                    creature_id: 1,
+                    pos_x: 1,
+                    pos_y: 1,
+                    level: 1,
+                    initial_health: 100,
+                    ..CreatureThing::default()
+                },
+                ..KeeperCreature::default()
+            })]),
+            ..KwdFile::default()
+        };
+        set_var(&mut kwd, MiscType::MaxGoldPerTreasuryTile, GOLD_PER_TILE);
+        set_var(
+            &mut kwd,
+            MiscType::WorkerFullGoldMargin,
+            WORKER_FULL_GOLD_MARGIN,
+        );
+        kwd
+    }
+
+    /// E5: рабочий с избытком золота получает задачу доставки в ближайшую
+    /// Сокровищницу владельца (`dropGoldToTreasury`/`assignGoldToTreasuryTask`)
+    /// и сдаёт золото при прибытии (`CarryGoldToTreasuryTask.executeTask`).
+    #[test]
+    fn full_worker_gets_gold_task_and_delivers_to_treasury() {
+        let kwd = fixture();
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let id = WorldCreatureId(0);
+        // too much: gold >= max_gold - WORKER_FULL_GOLD_MARGIN
+        world.creatures[id.0].gold = GOLD_PER_TILE - WORKER_FULL_GOLD_MARGIN + 10;
+        let mut rng = JavaRandom::new(0);
+
+        assert!(world.gold_work_target(id).is_none());
+        assert!(world
+            .tick_digger(&kwd, id, 0.0, 1.0 / 30.0, &mut rng)
+            .is_none());
+        assert_eq!(world.gold_work_target(id), Some((2, 2)));
+
+        // Прибыл в Сокровищницу — золото уходит хранителю и в хранилище.
+        world.creatures[id.0].pose.position = [2.0, 2.0];
+        world.creatures[id.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, id, 1.0 / 30.0, 1.0 / 30.0, &mut rng);
+
+        let carried = GOLD_PER_TILE - WORKER_FULL_GOLD_MARGIN + 10;
+        assert_eq!(world.creatures[id.0].gold, 0);
+        assert!(world.gold_work_target(id).is_none());
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), carried);
+        let room = world.tile(2, 2).unwrap().room_id.expect("treasury");
+        assert_eq!(world.treasury(room).unwrap().used_capacity(), carried);
     }
 }

@@ -187,6 +187,11 @@ pub(super) struct Treasuries {
 }
 
 impl Treasuries {
+    /// Все хранилища в порядке `HashMap`/реестра: номер комнаты и данные.
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u32, &Treasury)> + '_ {
+        self.rooms.iter().map(|(&index, treasury)| (index, treasury))
+    }
+
     /// `IRoomController.hasObjectControl(ObjectType.GOLD)`: у комнаты есть
     /// хранилище золота. В порте это обычные Сокровищницы
     /// (`TreasuryController`) и Сердце Подземелья (`FiveByFiveRotatedController`).
@@ -440,6 +445,144 @@ impl World {
         });
     }
 
+    /// Общая часть `GameWorldController.removeRoomInstance` (Java
+    /// GameWorldController.java:869-879) и `RoomGoldControl.destroy`
+    /// (RoomGoldControl.java:111-134): снять с хранителя вместимость и
+    /// хранимое золото, убрать хранилище из реестра и рассыпать золото
+    /// кучами на тайлах комнаты. `clear_tiles` — порт
+    /// `removeRoomInstances`: у проданной комнаты тайлы больше на неё не
+    /// ссылаются (`MapTileController.setRoomId(null)`).
+    fn detach_gold_room(&mut self, _kwd: &KwdFile, room_index: u32, clear_tiles: bool) -> bool {
+        let Some(room) = self.rooms.get(room_index as usize).cloned() else {
+            return false;
+        };
+        // Комната может и не хранить золото; тогда снимать с хранителя нечего.
+        if let Some(treasury) = self.treasuries.rooms.remove(&room_index) {
+            // `substractGoldCapacityFromPlayer` + `playerGoldControl.subGold(...)`.
+            let owner = room.owner_id;
+            self.player_gold(owner, |gold, keeper| {
+                gold.sub_gold(keeper, treasury.used_capacity());
+                gold.set_gold_max(gold.gold_max() - treasury.max_capacity());
+            });
+            // `RoomGoldControl.destroy`: старое золото удалено, вместо него — кучи.
+            let piles: Vec<(Point, i32)> = treasury.piles().collect();
+            for (tile, amount) in piles {
+                self.drop_loose_gold_at(tile, amount);
+            }
+        }
+        if let Some(room) = self.rooms.get_mut(room_index as usize) {
+            room.destroyed = true;
+        }
+        if clear_tiles {
+            for (x, y) in room.coordinates {
+                if let Some(tile) = self.tile_mut(x, y) {
+                    tile.room_id = None;
+                }
+            }
+        }
+        true
+    }
+
+    /// Порт `KeeperDefeatSystem.ruinHeartRoom` (Java KeeperDefeatSystem.java:
+    /// 215-229). Золото и вместимость Сердца снимаются с `PlayerGoldControl`,
+    /// сама комната помечается разрушенной, а её золото остаётся на полу.
+    pub(super) fn ruin_heart_room(&mut self, kwd: &KwdFile, player_id: u8) -> bool {
+        let Some((x, y)) = self
+            .keeper(player_id)
+            .and_then(Keeper::dungeon_heart_location)
+        else {
+            return false;
+        };
+        let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) else {
+            return false;
+        };
+        let Some(room_index) = self.tile(x, y).and_then(|tile| tile.room_id) else {
+            return false;
+        };
+        if !self.is_dungeon_heart(kwd, room_index) {
+            return false;
+        }
+        // Сердце остаётся комнатой на карте (Java `room.destroy()`), поэтому
+        // тайлы сохраняют `roomId`. Даже без GOLD-контрола комната руинится.
+        let _ = self.detach_gold_room(kwd, room_index, false);
+        if let Some(room) = self.rooms.get_mut(room_index as usize) {
+            room.destroyed = true;
+        }
+        true
+    }
+
+    /// Порт продажи комнаты: `GameWorldController.sellRoomTiles` и
+    /// `sellTile` (Java GameWorldController.java:625-638, 689-711).
+    ///
+    /// Возвращает выручку `room.getCost() * ROOM_SELL_VALUE_PERCENTAGE_OF_COST
+    /// / 100` за каждый проданный тайл. Цена комнаты берётся из каталога
+    /// (`Room.cost`); если определения нет, выручка равна нулю, как при
+    /// `cost == 0`. Сама выручка сразу распределяется по Сокровищницам игрока,
+    /// остаток падает кучей на проданном тайле (`returnSaleRevenue`,
+    /// Java GameWorldController.java:755-766).
+    pub fn sell_room(&mut self, kwd: &KwdFile, room_index: u32, player_id: u8) -> Option<i32> {
+        let room = self.rooms.get(room_index as usize)?.clone();
+        if room.destroyed || room.owner_id != player_id {
+            return None;
+        }
+        let &(x, y) = room.coordinates.first()?;
+        if !self.is_sellable(kwd, x, y, player_id) {
+            return None;
+        }
+        // Java `kwdFile.getRoomByTerrain(tile.getTerrainId())`.
+        let cost = kwd
+            .rooms_by_terrain_id
+            .as_ref()
+            .and_then(|rooms| rooms.get(&room.terrain_id))
+            .or_else(|| {
+                kwd
+                    .rooms
+                    .as_ref()
+                    .and_then(|rooms| rooms.get(&room.room_id))
+            })
+            .map_or(0, |definition| i32::from(definition.cost));
+        let percentage = misc_value(kwd, MiscType::RoomSellValuePercentageOfCost) as i32;
+        let revenue_per_tile = cost * percentage / 100;
+
+        // `sellTile`: местность проданного тайла превращается в destroyed-тип.
+        for &(x, y) in &room.coordinates {
+            let destroyed = self
+                .tile(x, y)
+                .and_then(|tile| self.terrain(kwd, tile))
+                .map(|terrain| terrain.destroyed_type_terrain_id);
+            if let Some(destroyed) = destroyed.filter(|&id| {
+                kwd.terrain_tiles
+                    .as_ref()
+                    .is_some_and(|terrains| terrains.contains_key(&id))
+            }) {
+                self.change_terrain(kwd, x, y, destroyed);
+            }
+            self.mark_dirty(kwd, x, y);
+        }
+
+        // `removeSoldRoomInstances` → `removeRoomInstance` и
+        // `RoomGoldControl.destroy` (золото комнаты).
+        self.detach_gold_room(kwd, room_index, true);
+        // Комната больше не существует в реестрах комнат.
+        self.lairs.remove(&room_index);
+        self.libraries.remove(&room_index);
+        self.hatcheries.remove(&room_index);
+        self.research
+            .set_room_owned(player_id, room.room_id, false);
+
+        // `returnSaleRevenue`: на каждый проданный тайл — в Сокровищницы,
+        // остаток — кучей на этом же тайле.
+        let mut revenue = 0;
+        for &(x, y) in &room.coordinates {
+            let left = self.add_gold(kwd, player_id, None, revenue_per_tile);
+            if left > 0 {
+                self.drop_loose_gold_at((x, y), left);
+            }
+            revenue += revenue_per_tile;
+        }
+        Some(revenue)
+    }
+
     /// `playerControllers.get(playerId).getGoldControl()` вместе с хранителем.
     fn player_gold(&mut self, player_id: u8, change: impl FnOnce(&mut PlayerGoldControl, &mut Keeper)) {
         let Some(gold) = self.treasuries.gold.get_mut(&player_id) else { return };
@@ -493,6 +636,8 @@ mod tests {
         Terrain {
             terrain_id,
             flags,
+            // Проданная/разрушенная ownable-земля становится скалой.
+            destroyed_type_terrain_id: ROCK,
             starting_health: 100,
             max_health: 100,
             ..Terrain::default()
@@ -516,6 +661,8 @@ mod tests {
             name: "Treasury".into(),
             terrain_id,
             tile_construction: TileConstruction::Normal,
+            // `Room.cost` для проверки выручки от продажи.
+            cost: 100,
             flags: room_flag::PLACEABLE_ON_LAND | room_flag::BUILDABLE,
             ..Room::default()
         }
@@ -754,6 +901,76 @@ mod tests {
         assert_eq!(world.substract_gold(100, PLAYER), 70);
         assert_eq!(world.treasury(first).unwrap().used_capacity(), 0);
         assert_eq!(world.keeper(PLAYER).unwrap().gold(), 0);
+    }
+
+    /// E4: продажа Сокровищницы снимает вместимость и золото хранителя,
+    /// убирает хранилище из реестра и рассыпает хранимое золото кучами на
+    /// тайлах комнаты (`GameWorldController.removeRoomInstance` +
+    /// `RoomGoldControl.destroy`).
+    #[test]
+    fn selling_treasury_removes_capacity_and_scatters_stored_gold() {
+        let layout = |x: u16, y: u16| {
+            if x == 0 || y == 0 || x == 6 || y == 4 {
+                (ROCK, NEUTRAL)
+            } else if (x == 2 || x == 3) && y == 2 {
+                (TREASURY, PLAYER)
+            } else {
+                (FLOOR, PLAYER)
+            }
+        };
+        let (kwd, mut world) = build_world(
+            7,
+            5,
+            layout,
+            vec![treasury_def(TREASURY, 1)],
+            vec![player(PLAYER, 0)],
+            &[
+                (MiscType::MaxGoldPerTreasuryTile, GOLD_PER_TILE as f32),
+                (MiscType::RoomSellValuePercentageOfCost, 50.0),
+            ],
+        );
+        let room = world.tile(2, 2).unwrap().room_id.expect("treasury");
+        assert_eq!(world.add_gold(&kwd, PLAYER, None, 1500), 0);
+        assert_eq!(world.gold_max(PLAYER), 2 * GOLD_PER_TILE);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 1500);
+
+        // 2 тайла × 100 золота × 50 % = 100.
+        assert_eq!(world.sell_room(&kwd, room, PLAYER), Some(100));
+
+        assert!(world.rooms[room as usize].destroyed);
+        assert!(world.treasury(room).is_none());
+        assert!(world.treasuries().next().is_none());
+        assert_eq!(world.gold_max(PLAYER), 0);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 0);
+        // Рассыпанное золото комнаты + выручка, которой некуда поместиться.
+        let loose: i32 = world.objects().filter_map(|(_, object)| object.loose_gold).sum();
+        assert_eq!(loose, 1500 + 100);
+        assert_eq!(world.tile(2, 2).unwrap().room_id, None);
+        assert_eq!(world.tile(3, 2).unwrap().room_id, None);
+        // `sellTile`: местность стала destroyed-типом, владелец нейтрал.
+        assert_eq!(world.tile(2, 2).unwrap().terrain_id, ROCK);
+        assert_eq!(world.tile(3, 2).unwrap().owner_id, NEUTRAL);
+        // Повторная продажа уже разрушенной комнаты невозможна.
+        assert_eq!(world.sell_room(&kwd, room, PLAYER), None);
+    }
+
+    /// E22: `ruinHeartRoom` помечает комнату Сердца разрушенной, снимает её
+    /// золото/вместимость с хранителя и убирает хранилище из реестра.
+    #[test]
+    fn ruined_heart_room_is_destroyed_and_loses_its_gold() {
+        let (kwd, mut world) = heart_world(2500);
+        let heart = heart_room(&world);
+        assert_eq!(world.gold_max(PLAYER), 16 * GOLD_PER_TILE);
+        assert_eq!(world.treasury(heart).unwrap().used_capacity(), 2500);
+
+        assert!(world.ruin_heart_room(&kwd, PLAYER));
+
+        assert!(world.rooms[heart as usize].destroyed);
+        assert!(world.treasury(heart).is_none());
+        assert_eq!(world.gold_max(PLAYER), 0);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 0);
+        let loose: i32 = world.objects().filter_map(|(_, object)| object.loose_gold).sum();
+        assert_eq!(loose, 2500);
     }
 
     /// E7: при захвате кровать логова переходит новому владельцу

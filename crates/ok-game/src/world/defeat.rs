@@ -5,9 +5,10 @@
 //! ownable-тайлы становятся разрушенной местностью, комнаты (кроме Сердца)
 //! меняют владельца на `NEUTRAL_PLAYER_ID`.
 //!
-//! Не перенесены (TODO в `world::health::remove_object`): `getKiller`,
-//! компонент `KeeperDefeated`, `ruinHeartRoom`, `endGame`, Portal Gem и уход
-//! существ побеждённого (`sendCreaturesAway`).
+//! Уничтожение Сердца: `heartDestroyed` (`getKiller` + `setDestroyed`),
+//! `ruinHeartRoom` (золото/вместимость и разрушение комнаты) и `abandonLand`.
+//! Не перенесены: компонент `KeeperDefeated`, `endGame`, Portal Gem и уход
+//! существ побеждённого (`sendCreaturesAway`) — E23.
 
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::KwdFile;
@@ -36,6 +37,37 @@ impl World {
         }
         self.change_terrain(kwd, x, y, terrain_id);
         self.mark_dirty(kwd, x, y);
+    }
+
+    /// Порт `KeeperDefeatSystem.heartDestroyed` (Java KeeperDefeatSystem.java:
+    /// 176-195). `killer_id` — владелец атакующего Сердце, 0 если неизвестен
+    /// (`getKiller`, строки 204-213). Как и в Java, повторное уничтожение
+    /// уже побеждённого хранителя ничего не делает.
+    ///
+    /// Не перенесены: компонент `KeeperDefeated`, `endGame`,
+    /// `checkLastKeeperStanding`, Portal Gem и уход существ (E23).
+    pub(super) fn heart_destroyed(&mut self, kwd: &KwdFile, owner_id: u8, killer_id: u8) {
+        // Java: `keeper == null || keeper.isDestroyed()` — выход.
+        let Some(destroyed) = self.keeper(owner_id).map(|keeper| keeper.is_destroyed()) else {
+            return;
+        };
+        if destroyed {
+            return;
+        }
+        // `getKiller` возвращает 0, если внешнего атакующего нет.
+        let killer_id = if killer_id == owner_id { 0 } else { killer_id };
+        if let Some(keeper) = self.research.keeper_mut(owner_id) {
+            keeper.set_destroyed(i16::from(killer_id));
+            // Java `GameController.endGame` -> `Keeper.claimResult`: результат
+            // игры выставляется только один раз. `endGame` ещё не перенесён
+            // (E23), поэтому право на результат забирается здесь.
+            keeper.claim_result();
+        }
+        // Keeper.isDestroyed виден правилам захвата (`MapInformation`).
+        self.set_player_destroyed(owner_id, true);
+        // Java: `ruinHeartRoom`, затем `abandonLand`.
+        self.ruin_heart_room(kwd, owner_id);
+        self.abandon_land(kwd, owner_id);
     }
 
     /// Порт `KeeperDefeatSystem.abandonLand` (Java KeeperDefeatSystem.java:238-260).
@@ -85,7 +117,7 @@ impl World {
 mod tests {
     use std::collections::BTreeMap;
 
-    use ok_assets::kwd::catalog::{room_flag, GameObject, Room};
+    use ok_assets::kwd::catalog::{room_flag, GameObject, Room, TileConstruction};
     use ok_assets::kwd::terrain::{terrain_flag, Terrain};
     use ok_assets::kwd::things::{ObjectThing, Thing};
     use ok_assets::kwd::variables::{MiscType, MiscVariable};
@@ -95,6 +127,7 @@ mod tests {
     use crate::world::OBJECT_HEART_ID;
 
     const PLAYER: u8 = 3;
+    const KILLER: u8 = 4;
     const LAND: u8 = 1;
     const ROOM_TERRAIN: u8 = 2;
     const HEART_TERRAIN: u8 = 3;
@@ -115,6 +148,12 @@ mod tests {
         Room {
             room_id,
             terrain_id,
+            // `RoomControllerFactory` делает Сердце `FiveByFiveRotated`.
+            tile_construction: if room_id == ROOM_DUNGEON_HEART_ID {
+                TileConstruction::FiveByFiveRotated
+            } else {
+                TileConstruction::Normal
+            },
             flags: room_flag::PLACEABLE_ON_LAND,
             ..Room::default()
         }
@@ -298,8 +337,10 @@ mod tests {
         assert!(world.object(id).is_none());
     }
 
+    /// E21/E22: смерть Сердца помечает хранителя побеждённым с известным
+    /// убийцей, руинит комнату Сердца и снимает её хранилище из реестра.
     #[test]
-    fn destroyed_heart_marks_its_keeper_destroyed() {
+    fn destroyed_heart_marks_its_keeper_destroyed_by_the_attacker() {
         let kwd = land_kwd();
         let mut world = World::new(&kwd, &[PLAYER]).expect("world");
         let heart = world
@@ -307,14 +348,29 @@ mod tests {
             .find(|(_, object)| object.object_id == OBJECT_HEART_ID)
             .expect("heart")
             .0;
+        let heart_room = world.tile(1, 1).unwrap().room_id.expect("heart room");
         assert_eq!(world.object(heart).unwrap().health.unwrap().current, 100);
         assert!(!world.player_is_destroyed(PLAYER));
+        assert!(world.treasury(heart_room).is_some());
 
-        assert!(world.damage_object(heart, 100));
+        assert!(world.damage_object_by(heart, 100, KILLER));
         world.tick_health(&kwd, 0.0, 0.0);
 
         assert!(world.object(heart).is_none());
         assert!(world.player_is_destroyed(PLAYER));
+        let keeper = world.keeper(PLAYER).expect("keeper");
+        assert!(keeper.is_destroyed());
+        assert_eq!(keeper.killer_id(), i16::from(KILLER));
+        // E21: `claimResult` уже вызван при поражении, повторно — false.
+        assert!(!world
+            .research
+            .keeper_mut(PLAYER)
+            .expect("keeper")
+            .claim_result());
+        // `ruinHeartRoom`: комната разрушена, её хранилище снято.
+        assert!(world.rooms[heart_room as usize].destroyed);
+        assert!(world.treasury(heart_room).is_none());
+        assert_eq!(world.gold_max(PLAYER), 0);
     }
 
     #[test]

@@ -187,6 +187,20 @@ impl World {
         true
     }
 
+    /// `EntityController.setDamage` для объекта с известным атакующим: порт
+    /// `AttackTarget` — при уничтожении Сердца его владелец становится
+    /// `Keeper.killerId` (`KeeperDefeatSystem.getKiller`).
+    pub fn damage_object_by(&mut self, id: WorldObjectId, amount: i32, attacker_id: u8) -> bool {
+        let Some(object) = self.objects.get(id.0).and_then(Option::as_ref) else {
+            return false;
+        };
+        // `getKiller` пропускает атакующего-владельца сердца: он не убийца.
+        if object.owner_id != attacker_id {
+            self.object_attackers.insert(id, attacker_id);
+        }
+        self.damage_object(id, amount)
+    }
+
     /// `HealthSystem` для объектов карты: урон из `Damage` и `Regeneration`
     /// (у Сердца Подземелья — раз в секунду на своей земле). `HealthSystem
     /// .processHealthDepleted` для не-существа: объект удаляется сразу, без
@@ -263,12 +277,10 @@ impl World {
             self.mark_dirty(kwd, point.0, point.1);
         }
         if object.object_id == super::OBJECT_HEART_ID {
-            self.set_player_destroyed(object.owner_id, true);
-            // TODO(KeeperDefeatSystem): Java KeeperDefeatSystem.java:183-193 —
-            // `getKiller` (204-213), компонент `KeeperDefeated` (184),
-            // `ruinHeartRoom` (215-235), `endGame` (188), `checkPortalGem`
-            // (340-354) и уход существ побеждённого (141-154, 276-329).
-            self.abandon_land(kwd, object.owner_id);
+            // Порт `KeeperDefeatSystem.getKiller`: владелец атакующего, 0 если
+            // Сердце никто не атаковал (`damage_object` без источника).
+            let killer_id = self.object_attackers.remove(&id).unwrap_or(0);
+            self.heart_destroyed(kwd, object.owner_id, killer_id);
         }
         self.invalidate_reachability();
     }
