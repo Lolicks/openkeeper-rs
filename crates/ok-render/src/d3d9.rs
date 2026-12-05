@@ -270,6 +270,8 @@ impl Matrix {
 pub struct Renderer {
     d3d: Option<IDirect3D9>,
     device: Option<IDirect3DDevice9>,
+    /// Окно устройства: нужно для `DeviceReset` при изменении размера.
+    hwnd: HWND,
     vertex_buffer: Option<IDirect3DVertexBuffer9>,
     vertex_count: usize,
     width: u32,
@@ -338,6 +340,7 @@ impl Renderer {
             Ok(Renderer {
                 d3d: Some(d3d),
                 device: Some(device),
+                hwnd,
                 vertex_buffer: None,
                 vertex_count: 0,
                 width,
@@ -346,6 +349,70 @@ impl Renderer {
                 textures: RefCell::new(std::collections::HashMap::new()),
             })
         }
+    }
+
+    /// Порт обработки `Resized`: пересоздать backbuffer под новый размер окна.
+    ///
+    /// В jME `RenderManager` на resize обновляет viewport и проекцию; D3D9
+    /// аналог — `IDirect3DDevice9::Reset` с новыми `BackBufferWidth/Height`.
+    /// Аспект и `cursor_ray` берутся из сохранённых `width/height`, поэтому
+    /// после успешного Reset обновляются автоматически.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let width = width.max(1);
+        let height = height.max(1);
+        if (width, height) == (self.width, self.height) {
+            return Ok(());
+        }
+        let device = self.device.clone().ok_or("no device")?;
+        let d3d = self.d3d.clone();
+        unsafe {
+            // Буфер мог быть создан в D3DPOOL_DEFAULT (третий вариант
+            // лестницы в upload_scene) — его обязательно освободить до Reset.
+            self.vertex_buffer = None;
+            self.scene_uploaded = false;
+
+            let mut pp = D3DPRESENT_PARAMETERS::default();
+            pp.BackBufferWidth = width;
+            pp.BackBufferHeight = height;
+            // Формат бэкбуфера = формат рабочего стола (оконный режим).
+            let mut mode = D3DDISPLAYMODE::default();
+            match &d3d {
+                Some(d3d) => {
+                    if d3d.GetAdapterDisplayMode(D3DADAPTER_DEFAULT, &mut mode).is_err() {
+                        mode.Format = D3DFMT_X8R8G8B8;
+                    }
+                }
+                None => mode.Format = D3DFMT_X8R8G8B8,
+            }
+            pp.BackBufferFormat = mode.Format;
+            pp.BackBufferCount = 1;
+            pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+            pp.Windowed = TRUE;
+            pp.hDeviceWindow = self.hwnd;
+            pp.EnableAutoDepthStencil = TRUE;
+            pp.AutoDepthStencilFormat = D3DFMT_D16;
+            pp.PresentationInterval = D3DPRESENT_INTERVAL_DEFAULT as u32;
+
+            device
+                .Reset(&mut pp)
+                .map_err(|e| format!("Reset {width}x{height}: {e}"))?;
+            // Как и в jME после resize, viewport = весь новый backbuffer.
+            let viewport = D3DVIEWPORT9 {
+                X: 0,
+                Y: 0,
+                Width: width,
+                Height: height,
+                MinZ: 0.0,
+                MaxZ: 1.0,
+            };
+            device
+                .SetViewport(&viewport)
+                .map_err(|e| format!("SetViewport {width}x{height}: {e}"))?;
+        }
+        self.width = width;
+        self.height = height;
+        log::warn!("D3D9 resize: backbuffer {width}x{height}");
+        Ok(())
     }
 
     /// Загрузка геометрии сцены в вершинный буфер.
@@ -491,6 +558,20 @@ impl Renderer {
                 .ok();
             device
                 .SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE as u32)
+                .ok();
+            // Порт `SetSamplerState` bilinear (`TorchControl.createTexture`,
+            // jME default): MIN/MAG/MIP = LINEAR. Общий stage 0 — линейная
+            // фильтрация применяется и к атласу пламени, и к текстурам мира.
+            // HUD/курсор задают только render/texture stage states, поэтому
+            // фильтрация их не ломает.
+            device
+                .SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR.0 as u32)
+                .ok();
+            device
+                .SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR.0 as u32)
+                .ok();
+            device
+                .SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR.0 as u32)
                 .ok();
             device.SetRenderState(D3DRS_TEXTUREFACTOR, TAG_BLUE).ok();
             device

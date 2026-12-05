@@ -31,6 +31,7 @@ use crate::torch;
 use crate::torch_flame;
 use crate::water;
 use ok_assets::kwd::art::{art_resource_flag, ArtResourceData};
+use ok_assets::kwd::catalog2::door_flag;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::KwdFile;
@@ -39,8 +40,8 @@ use ok_game::keeper::KEEPER1_ID;
 use ok_game::level_simulation::LevelSimulation;
 use ok_game::tile_selection::{TileIndex, TileRect};
 use ok_game::world::{
-    has_room_walls, WallDirection, WorldCreatureId, WorldObject, OBJECT_PRISON_DOORBAR_ID,
-    OBJECT_PRISON_DOOR_ID,
+    has_room_walls, WallDirection, WorldCreatureId, WorldObject, FLOOR_HEIGHT,
+    OBJECT_PRISON_DOORBAR_ID, OBJECT_PRISON_DOOR_ID,
 };
 
 /// Скорости из `PlayerCameraState`.
@@ -846,6 +847,90 @@ fn build_scene(
         }
     }
 
+    // Двери и ловушки карты (порт `MapViewController` → `DoorViewControl` /
+    // `TrapViewControl`). Пока — статичные модели из каталога:
+    // - дверь: `mesh` для баррикады, иначе `close_resource` (`DoorLoader`);
+    //   поворот 0 / -HALF_PI по опоре (`DoorsController.loadDoor`);
+    // - ловушка: `mesh_resource` (`TrapLoader`), позиция из `Thing.Trap`.
+    // Ловушка видна владельцу всегда, остальным — если не blueprint и не
+    // hidden (`TrapViewState.isShownTo`).
+    let mut missing_door_models: HashSet<String> = HashSet::new();
+    let mut missing_trap_models: HashSet<String> = HashSet::new();
+    if build_static {
+        if let Some(meshes) = meshes.as_deref_mut() {
+            if let Some(doors) = &kwd.doors {
+                for door in world.doors() {
+                    let Some(definition) = doors.get(&door.door_id) else {
+                        continue;
+                    };
+                    let is_barricade = definition.flags & door_flag::IS_BARRICADE != 0;
+                    let resource = if is_barricade {
+                        definition.mesh.as_ref()
+                    } else {
+                        definition.close_resource.as_ref()
+                    };
+                    let Some(resource) = resource else { continue };
+                    if resource.name.is_empty() {
+                        continue;
+                    }
+                    let Some(mesh) = meshes.get(&resource.name) else {
+                        if missing_door_models.insert(resource.name.clone()) {
+                            log::warn!("дверь: нет меша {}", resource.name);
+                        }
+                        continue;
+                    };
+                    let owner = player_color(door.owner_id);
+                    let (x, y) = door.point;
+                    append_mesh(
+                        &mut groups,
+                        &mut index_by_key,
+                        mesh,
+                        door.rotation(),
+                        [f32::from(x), FLOOR_HEIGHT, f32::from(y)],
+                        argb(owner[0], owner[1], owner[2], 255),
+                        textures,
+                        false,
+                    );
+                }
+            }
+            if let Some(traps) = &kwd.traps {
+                for trap in world.traps() {
+                    let Some((x, y)) = trap.point else { continue };
+                    // `TrapViewState.isShownTo(ownerId, localPlayer)`.
+                    if trap.owner_id != LOCAL_PLAYER && (trap.blueprint || trap.hidden) {
+                        continue;
+                    }
+                    let Some(resource) = traps
+                        .get(&trap.trap_id)
+                        .and_then(|definition| definition.mesh_resource.as_ref())
+                    else {
+                        continue;
+                    };
+                    if resource.name.is_empty() {
+                        continue;
+                    }
+                    let Some(mesh) = meshes.get(&resource.name) else {
+                        if missing_trap_models.insert(resource.name.clone()) {
+                            log::warn!("ловушка: нет меша {}", resource.name);
+                        }
+                        continue;
+                    };
+                    let owner = player_color(trap.owner_id);
+                    append_mesh(
+                        &mut groups,
+                        &mut index_by_key,
+                        mesh,
+                        0.0,
+                        [f32::from(x), FLOOR_HEIGHT, f32::from(y)],
+                        argb(owner[0], owner[1], owner[2], 255),
+                        textures,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
     if build_dynamic {
         if let Some(meshes) = meshes.as_deref_mut() {
             for (id, creature) in world.creatures() {
@@ -1261,8 +1346,21 @@ impl ApplicationHandler for App {
                     }
                 }
             }
-            WindowEvent::Resized(_size) => {
-                // DeviceReset — этап 2
+            WindowEvent::Resized(size) => {
+                // Порт обработки Resized в jME: пересоздать backbuffer и
+                // пересчитать аспект. `cursor_ray` берёт размер из Renderer,
+                // `pointed_tile` — из `window.inner_size()`, поэтому NDC
+                // обновляется из нового размера автоматически.
+                if size.width > 0 && size.height > 0 {
+                    if let Some(renderer) = &mut self.renderer {
+                        if let Err(e) = renderer.resize(size.width, size.height) {
+                            log::error!("D3D9 resize: {e}");
+                        }
+                    }
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
             }
             WindowEvent::RedrawRequested => {
                 self.frame(event_loop);

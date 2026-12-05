@@ -76,6 +76,16 @@ impl WorldDoor {
             .is_some_and(|tile| tile.owner_id == self.owner_id)
             && self.support.stands(world, kwd, self.point)
     }
+
+    /// Порт `DoorsController.loadDoor`: поворот модели в позиции.
+    /// Дверь между стенами север-юг повёрнута на `-FastMath.HALF_PI`,
+    /// иначе — 0 (восток-запад).
+    pub fn rotation(&self) -> f32 {
+        match self.support {
+            Support::NorthSouth => -std::f32::consts::FRAC_PI_2,
+            _ => 0.0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -154,6 +164,11 @@ impl World {
 
     pub fn door(&self, id: WorldDoorId) -> Option<&WorldDoor> {
         self.doors.entries.get(id.0)?.as_ref()
+    }
+
+    /// Все живые двери в порядке создания (для рендера).
+    pub fn doors(&self) -> impl Iterator<Item = &WorldDoor> {
+        self.doors.entries.iter().filter_map(Option::as_ref)
     }
 
     pub(super) fn door_mut(&mut self, id: WorldDoorId) -> Option<&mut WorldDoor> {
