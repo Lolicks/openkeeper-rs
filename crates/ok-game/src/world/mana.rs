@@ -40,7 +40,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ok_assets::kwd::catalog::room_flag;
-use ok_assets::kwd::catalog2::KeeperSpellTargetRule;
+use ok_assets::kwd::catalog2::{keeper_spell_flag, KeeperSpell, KeeperSpellTargetRule};
 use ok_assets::kwd::terrain::{terrain_flag, Terrain};
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
@@ -68,6 +68,34 @@ pub(super) fn tile_mana_gain(kwd: &KwdFile, terrain: &Terrain) -> i32 {
     } else {
         i32::from(terrain.mana_gain)
     }
+}
+
+/// `KeeperSpellCost.getManaCost(int baseCost, boolean createsWorker, ...)`.
+///
+/// Create Imp дорожает с каждым бесом сверх бесплатных: каждый бес за
+/// пределами `free_imps` прибавляет базовую цену ещё раз. При
+/// `imp_count <= free_imps` множитель равен 1 (E13).
+pub fn keeper_spell_mana_cost(
+    base_cost: i32,
+    creates_worker: bool,
+    imp_count: i32,
+    free_imps: i32,
+) -> i32 {
+    if !creates_worker {
+        return base_cost;
+    }
+    // Java `Math.max(0, impCount - freeImps) + 1` в int-арифметике.
+    base_cost.wrapping_mul(imp_count.wrapping_sub(free_imps).max(0).wrapping_add(1))
+}
+
+/// `KeeperSpellCost.getManaCost(KeeperSpell, int impCount, int freeImps)`.
+pub fn keeper_spell_cost(spell: &KeeperSpell, imp_count: i32, free_imps: i32) -> i32 {
+    keeper_spell_mana_cost(
+        spell.mana_cost,
+        spell.flags & keeper_spell_flag::CREATE_WORKER != 0,
+        imp_count,
+        free_imps,
+    )
 }
 
 /// Идентификатор сущности с компонентами `Mana` + `Owner`.
@@ -434,6 +462,30 @@ impl World {
         if let Some(keeper) = research.keeper_mut(player_id) {
             keeper.set_mana(keeper.mana().wrapping_add(value).max(0));
         }
+    }
+
+    /// `PlayerCreatureControl.getImpCount`: сколько у игрока существ-бесов.
+    /// Удалённые (`removed`) сущности из ECS уже удалены и не считаются;
+    /// трупы до распада, как и в Java, ещё входят в набор.
+    pub fn imp_count(&self, kwd: &KwdFile, player_id: u8) -> i32 {
+        let Some(imp) = kwd.imp() else {
+            return 0;
+        };
+        self.creatures
+            .iter()
+            .filter(|creature| {
+                !creature.removed
+                    && creature.owner_id == player_id
+                    && creature.creature_id == imp.creature_id
+            })
+            .count() as i32
+    }
+
+    /// `GameWorldController.castKeeperSpell`: цена заклинания с множителем
+    /// Create Imp по числу бесов и `MINIMUM_IMP_THRESHOLD` (E13).
+    pub fn keeper_spell_cost(&self, kwd: &KwdFile, player_id: u8, spell: &KeeperSpell) -> i32 {
+        let free_imps = misc_value(kwd, MiscType::MinimumImpThreshold) as i32;
+        keeper_spell_cost(spell, self.imp_count(kwd, player_id), free_imps)
     }
 
     /// `CreatureController.startPossession` / `CreatureComponent
@@ -951,6 +1003,61 @@ mod tests {
             assert!(keeper.add_available_researchable(spell));
         }
         assert_eq!(world.possession_mana_drain(&kwd, creature), 10);
+    }
+
+    /// E13: `KeeperSpellCost.getManaCost` — Create Imp стоит
+    /// `base * (max(0, imps - free) + 1)`; прочие заклинания — базу.
+    #[test]
+    fn create_imp_cost_grows_with_imps_beyond_free_threshold() {
+        // Числа из Java-документации: base 1500, 4 бесплатных беса.
+        assert_eq!(keeper_spell_mana_cost(1500, true, 4, 4), 1500);
+        assert_eq!(keeper_spell_mana_cost(1500, true, 5, 4), 3000);
+        assert_eq!(keeper_spell_mana_cost(1500, true, 6, 4), 4500);
+        assert_eq!(keeper_spell_mana_cost(1500, true, 3, 4), 1500);
+        // Не `CREATE_WORKER` — всегда базовая цена.
+        assert_eq!(keeper_spell_mana_cost(1500, false, 9, 4), 1500);
+
+        let spell = KeeperSpell {
+            mana_cost: 1500,
+            flags: keeper_spell_flag::CREATE_WORKER,
+            ..Default::default()
+        };
+        assert_eq!(keeper_spell_cost(&spell, 5, 4), 3000);
+        let other = KeeperSpell {
+            mana_cost: 1500,
+            ..Default::default()
+        };
+        assert_eq!(keeper_spell_cost(&other, 9, 4), 1500);
+    }
+
+    /// E13: `GameWorldController.castKeeperSpell` берёт число бесов игрока и
+    /// `MINIMUM_IMP_THRESHOLD`; удалённые бесы не считаются.
+    #[test]
+    fn keeper_spell_cost_counts_only_live_imps() {
+        let mut kwd = possession_fixture();
+        kwd.imp_id = Some(1);
+        let variable_id = MiscType::MinimumImpThreshold.value();
+        kwd.vars.variables.insert(
+            variable_id,
+            ok_assets::kwd::variables::MiscVariable {
+                variable_id,
+                value: 0.0,
+                ..Default::default()
+            },
+        );
+        let mut world = World::new(&kwd, &[3]).unwrap();
+        let spell = KeeperSpell {
+            mana_cost: 1500,
+            flags: keeper_spell_flag::CREATE_WORKER,
+            ..Default::default()
+        };
+        assert_eq!(world.imp_count(&kwd, 3), 1);
+        assert_eq!(world.keeper_spell_cost(&kwd, 3, &spell), 3000);
+
+        let imp = world.creatures().next().expect("бес").0;
+        world.creatures[imp.0].removed = true;
+        assert_eq!(world.imp_count(&kwd, 3), 0);
+        assert_eq!(world.keeper_spell_cost(&kwd, 3, &spell), 1500);
     }
 
     fn possession_fixture() -> KwdFile {

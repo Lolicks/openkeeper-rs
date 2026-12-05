@@ -23,8 +23,9 @@
 //! После дней выплаты каждый такт `updateAnger` (`mood.rs`): существу,
 //! которому должны, прибавляется `angerNoPay/4` гнева без жалованья (кроме
 //! рабочих, Рогатого жнеца и существ под Призывом к оружию), без долга этот
-//! гнев сброшен. Удалённые (`removed`) существа не получают жалованья и не
-//! копят долг.
+//! гнев сброшен. Удалённые (`removed`) существа не получают жалованья, не
+//! копят долг и не хранят `CreaturePay`: в Java сущность удаляется целиком,
+//! вместе с компонентом (E19).
 //!
 //! Не перенесено: пропуск дня выплаты для пришедших позже `PAY_DAY_CUT_OFF_TIME_SECONDS`
 //! до него (`skipPayDayIfTooLate`: существа в Rust посреди игры не
@@ -129,6 +130,7 @@ impl World {
 
     /// `PayDaySystem.processTick`: хранители по возрастанию id (`HashMap<Short>`).
     pub(super) fn tick_pay_day(&mut self, kwd: &KwdFile, time: f64) {
+        self.drop_removed_creature_pay();
         let mut keepers: Vec<u8> =
             self.players.iter().copied().filter(|&id| i16::from(id) >= KEEPER1_ID).collect();
         keepers.sort_unstable();
@@ -168,6 +170,17 @@ impl World {
         }
     }
 
+    /// `EntityController.remove`/`DeathSystem.removeEntity` убирают сущность
+    /// целиком, поэтому у удалённого существа нет и компонента `CreaturePay`:
+    /// долг не остаётся и не растёт (E19).
+    fn drop_removed_creature_pay(&mut self) {
+        for creature in &mut self.creatures {
+            if creature.removed {
+                creature.creature_pay = None;
+            }
+        }
+    }
+
     /// `startPayDayClock`: только при существе хранителя, которое не рабочий
     /// и ещё не удалено. Как в оригинале, в счёт идут и трупы (у них тоже
     /// `CreatureComponent`).
@@ -187,6 +200,7 @@ impl World {
     /// оружию (`isHeldByCallToArms`). Затем отметка в статистике и следующий
     /// день.
     fn pay_day(&mut self, kwd: &KwdFile, keeper: u8, time: f64) {
+        self.drop_removed_creature_pay();
         for index in 0..self.creatures.len() {
             let paid = {
                 let creature = &self.creatures[index];
@@ -197,11 +211,12 @@ impl World {
             if !paid {
                 continue;
             }
-            // addWage → setPay(unpaid + pay, 0, gameTime)
+            // addWage → setPay(unpaid + pay, 0, gameTime); Java удаляет
+            // компонент, когда долга не осталось (E20).
             let creature = &mut self.creatures[index];
             let unpaid = creature.creature_pay.map_or(0, |pay| pay.unpaid) + creature.pay;
             creature.creature_pay =
-                Some(CreaturePay { unpaid, attempts: 0, next_attempt_time: time });
+                (unpaid > 0).then_some(CreaturePay { unpaid, attempts: 0, next_attempt_time: time });
         }
         self.pay_days.stats.entry(keeper).or_default().pay_day();
         let frequency = misc_value(kwd, MiscType::PayDayFrequencySeconds);
@@ -478,8 +493,9 @@ mod tests {
         }
     }
 
-    /// C4: удалённому существу не начисляется жалованье и не копится гнев
-    /// без жалованья.
+    /// E19: удалённая сущность (труп после распада, ушедший через портал)
+    /// не получает жалованья и не копит долг; компонент `CreaturePay`
+    /// исчезает вместе с сущностью, как в Java.
     #[test]
     fn removed_creature_gets_no_wage_or_anger() {
         let (kwd, mut world) = fixture(&[(3, 2, 2), (3, 3, 3)]);
@@ -490,10 +506,40 @@ mod tests {
         world.creatures[removed.0].mood = Some(CreatureMood::default());
 
         world.pay_day(&kwd, OWNER, 10.0);
-        assert_eq!(world.creatures[removed.0].creature_pay.map(|pay| pay.unpaid), Some(7));
+        assert_eq!(world.creatures[removed.0].creature_pay, None);
 
         world.update_pay_anger(&kwd, removed);
         assert_eq!(world.creatures[removed.0].mood.expect("mood").get(REASON_NO_PAY), 0);
+    }
+
+    /// E19: удалённому существу не начисляется долг и при простом такте,
+    /// без явного дня выплаты.
+    #[test]
+    fn removed_creature_debt_is_dropped_on_tick() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2)]);
+        let id = WorldCreatureId(0);
+        world.creatures[id.0].removed = true;
+        world.creatures[id.0].creature_pay =
+            Some(CreaturePay { unpaid: 9, attempts: 1, next_attempt_time: 5.0 });
+
+        world.tick_pay_day(&kwd, 1.0);
+
+        assert_eq!(world.creatures[id.0].creature_pay, None);
+    }
+
+    /// E20: `setPay` в Java удаляет компонент при `unpaid == 0`, Rust не
+    /// должен хранить `CreaturePay { 0, .. }`.
+    #[test]
+    fn pay_day_removes_component_when_nothing_is_owed() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2)]);
+        let id = WorldCreatureId(0);
+        world.creatures[id.0].pay = 0;
+        world.creatures[id.0].creature_pay =
+            Some(CreaturePay { unpaid: 0, attempts: 1, next_attempt_time: 0.0 });
+
+        world.pay_day(&kwd, OWNER, 10.0);
+
+        assert_eq!(world.creatures[id.0].creature_pay, None);
     }
 
     /// C14: под Призывом к оружию своего владельца существо не получает
@@ -519,8 +565,9 @@ mod tests {
         assert_eq!(world.creatures[id.0].mood.expect("mood").get(REASON_NO_PAY), 40 / 4);
     }
 
-    /// C14: состояние `CALL_TO_ARMS` удерживает и без знамени (Java
-    /// `CreatureAi.getCreatureState() == CALL_TO_ARMS`).
+    /// C14/E18: состояние `CALL_TO_ARMS` удерживает и без знамени (Java
+    /// `CreatureAi.getCreatureState() == CALL_TO_ARMS`): ни жалованья, ни
+    /// гнева `NO_PAY`, но день выплаты всё равно считается.
     #[test]
     fn call_to_arms_state_suppresses_wage_without_banner() {
         let (kwd, mut world) = fixture(&[(3, 2, 2)]);
@@ -528,9 +575,15 @@ mod tests {
         world.creatures[id.0].ai_state = Some(AiState::CallToArms);
         world.creatures[id.0].creature_pay =
             Some(CreaturePay { unpaid: 5, attempts: 0, next_attempt_time: 0.0 });
+        let days_before = world.pay_days(OWNER);
 
         world.pay_day(&kwd, OWNER, 10.0);
-
         assert_eq!(world.creatures[id.0].creature_pay.map(|pay| pay.unpaid), Some(5));
+        // `PayDaySystem.payDay` вызывает `statsControl.payDay()` и при
+        // поднятом Призыве к оружию.
+        assert_eq!(world.pay_days(OWNER), days_before + 1);
+
+        world.update_pay_anger(&kwd, id);
+        assert_eq!(world.creatures[id.0].mood.expect("mood").get(REASON_NO_PAY), 0);
     }
 }
