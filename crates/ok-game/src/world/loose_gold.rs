@@ -82,7 +82,7 @@ impl World {
     /// Порт `EntityController.dropLoot`: золото существа выпадает кучками на
     /// его тайле. До 1000 — одна куча, до 3000 — две, иначе три; доли равные,
     /// остаток теряется (DKII.EXE 0x48F930).
-    pub(super) fn drop_loot(&mut self, id: WorldCreatureId) {
+    pub(super) fn drop_loot(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
         let gold = self.creatures[id.0].gold;
         if gold <= 0 {
             return;
@@ -101,12 +101,22 @@ impl World {
                 additional_mesh: None,
                 library_item: None,
                 loose_gold: Some(each),
+                health: super::object_health(kwd, OBJECT_GOLD_ID),
+                damage: 0,
+                regeneration: super::object_regeneration(kwd, OBJECT_GOLD_ID),
+                regeneration_time: None,
             });
         }
         self.creatures[id.0].gold = 0;
     }
 
-    pub(super) fn give_mined_gold(&mut self, id: WorldCreatureId, amount: i32, rng: &mut JavaRandom) {
+    pub(super) fn give_mined_gold(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        amount: i32,
+        rng: &mut JavaRandom,
+    ) {
         let creature = &mut self.creatures[id.0];
         let carried = amount.min(creature.max_gold - creature.gold);
         if carried > 0 {
@@ -133,6 +143,10 @@ impl World {
                 additional_mesh: None,
                 library_item: None,
                 loose_gold: Some(loose),
+                health: super::object_health(kwd, OBJECT_GOLD_ID),
+                damage: 0,
+                regeneration: super::object_regeneration(kwd, OBJECT_GOLD_ID),
+                regeneration_time: None,
             });
         }
     }

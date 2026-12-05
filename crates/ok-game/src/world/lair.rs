@@ -446,7 +446,7 @@ impl World {
         if def.lair_object_id == 0 {
             return;
         }
-        if let Some(bed) = self.add_bed(id, def, room, tile, rng) {
+        if let Some(bed) = self.add_bed(kwd, id, def, room, tile, rng) {
             if let Some(sleep) = self.creatures[id.0].sleep.as_mut() {
                 sleep.lair = Some(bed);
             }
@@ -467,7 +467,15 @@ impl World {
 
     /// `RoomLairControl.addItem`: кровать на тайле, если её ещё нет, с
     /// случайным поворотом из общего генератора.
-    fn add_bed(&mut self, id: WorldCreatureId, def: &Creature, room: u32, tile: Point, rng: &mut JavaRandom) -> Option<WorldObjectId> {
+    fn add_bed(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        room: u32,
+        tile: Point,
+        rng: &mut JavaRandom,
+    ) -> Option<WorldObjectId> {
         if let Some(&bed) = self.lairs.get(&room)?.beds.get(&tile) {
             return Some(bed);
         }
@@ -484,6 +492,10 @@ impl World {
             additional_mesh: None,
             library_item: None,
             loose_gold: None,
+            health: super::object_health(kwd, def.lair_object_id),
+            damage: 0,
+            regeneration: super::object_regeneration(kwd, def.lair_object_id),
+            regeneration_time: None,
         });
         let lair = self.lairs.get_mut(&room)?;
         lair.beds.insert(tile, bed);

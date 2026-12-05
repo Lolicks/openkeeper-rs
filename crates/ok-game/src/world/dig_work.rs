@@ -249,7 +249,7 @@ impl World {
                         } else {
                             let def_id = creature.creature_id;
                             let gold = self.damage_tile_with_worker(kwd, work.tile, owner, Some(id));
-                            self.give_mined_gold(id, gold, rng);
+                            self.give_mined_gold(kwd, id, gold, rng);
                             work.swing_end = swing_end(
                                 kwd.creatures.as_ref().and_then(|defs| defs.get(&def_id)),
                                 elapsed,

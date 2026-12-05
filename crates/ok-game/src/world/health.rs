@@ -29,7 +29,7 @@ use ok_assets::kwd::KwdFile;
 
 use super::pay::misc_value;
 use super::research_work::AiState;
-use super::{CreatureCondition, World, WorldCreature, WorldCreatureId};
+use super::{CreatureCondition, World, WorldCreature, WorldCreatureId, WorldObjectId};
 use crate::keeper::GOOD_PLAYER_ID;
 use crate::movement::position_tile;
 
@@ -140,7 +140,7 @@ impl World {
                 // переноски в Rust нет
                 creature.damage = None;
                 if elapsed - since >= time_to_death {
-                    self.process_death(id);
+                    self.process_death(kwd, id);
                 } else if health.current > 0 {
                     // START_AS_DYING: здоровье — оставшиеся такты умирания
                     let remaining = time_to_death - (elapsed - since);
@@ -164,6 +164,108 @@ impl World {
         }
         // HealthSystem обрабатывает и двери: урон из `Damage` и `Regeneration`.
         self.tick_door_health(elapsed);
+        // ...и объекты карты (`ObjectComponent` + `Health`).
+        self.tick_object_health(kwd, elapsed);
+    }
+
+    /// `EntityController.setDamage` для объекта карты: урон копится в
+    /// `Damage` и применяется в ближайшем `tick_object_health`.
+    pub fn damage_object(&mut self, id: WorldObjectId, amount: i32) -> bool {
+        let Some(object) = self
+            .objects
+            .get_mut(id.0)
+            .and_then(Option::as_mut)
+        else {
+            return false;
+        };
+        object.damage = object.damage.wrapping_add(amount);
+        true
+    }
+
+    /// `HealthSystem` для объектов карты: урон из `Damage` и `Regeneration`
+    /// (у Сердца Подземелья — раз в секунду на своей земле). `HealthSystem
+    /// .processHealthDepleted` для не-существа: объект удаляется сразу, без
+    /// `DeathSystem`.
+    fn tick_object_health(&mut self, kwd: &KwdFile, elapsed: f64) {
+        let mut destroyed: Vec<WorldObjectId> = Vec::new();
+        for index in 0..self.objects.len() {
+            let Some(object) = self.objects[index].as_ref() else { continue };
+            let Some(health) = object.health else { continue };
+            let (current, maximum) = (health.current, health.maximum);
+            let (damage, regeneration, regeneration_time) =
+                (object.damage, object.regeneration, object.regeneration_time);
+            let position = object.position;
+            let owner_id = object.owner_id;
+
+            let own_land = position_tile([position[0], position[2]])
+                .and_then(|(x, y)| self.tile(x, y))
+                .is_some_and(|tile| tile.owner_id == owner_id);
+            let mut delta = damage.wrapping_neg();
+            let mut new_regeneration_time = regeneration_time;
+            if current != maximum {
+                if own_land && regeneration > 0 {
+                    match regeneration_time {
+                        None => new_regeneration_time = Some(elapsed),
+                        Some(last) if elapsed - last >= 1.0 => {
+                            new_regeneration_time = Some(elapsed);
+                            delta = delta.wrapping_add(regeneration);
+                        }
+                        _ => {}
+                    }
+                } else if !own_land {
+                    new_regeneration_time = None;
+                }
+            }
+            if damage == 0 && delta == 0 && new_regeneration_time == regeneration_time {
+                continue;
+            }
+
+            let Some(object) = self.objects[index].as_mut() else { continue };
+            object.damage = 0;
+            object.regeneration_time = new_regeneration_time;
+            let Some(health) = object.health.as_mut() else { continue };
+            let total = i64::from(health.current) + i64::from(delta);
+            if total <= 0 {
+                health.current = 0;
+                destroyed.push(WorldObjectId(index));
+            } else {
+                health.current = total.min(i64::from(health.maximum)) as i32;
+            }
+        }
+        for id in destroyed {
+            self.remove_object(kwd, id);
+        }
+    }
+
+    /// Удаление объекта после `processHealthDepleted`: чистит индекс золота,
+    /// метит тайл dirty и сбрасывает достижимость. Если удалено Сердце
+    /// Подземелья — хранитель побеждён (`KeeperDefeatSystem.heartDestroyed`,
+    /// Java KeeperDefeatSystem.java:176-193): ставится `Keeper.isDestroyed`
+    /// и земля уходит нейтралу.
+    fn remove_object(&mut self, kwd: &KwdFile, id: WorldObjectId) {
+        let Some(object) = self.objects.get_mut(id.0).and_then(Option::take) else {
+            return;
+        };
+        if let Some(point) = position_tile([object.position[0], object.position[2]]) {
+            if object.loose_gold.is_some() {
+                if let Some(piles) = self.loose_gold.get_mut(&point) {
+                    piles.retain(|candidate| *candidate != id);
+                    if piles.is_empty() {
+                        self.loose_gold.remove(&point);
+                    }
+                }
+            }
+            self.mark_dirty(kwd, point.0, point.1);
+        }
+        if object.object_id == super::OBJECT_HEART_ID {
+            self.set_player_destroyed(object.owner_id, true);
+            // TODO(KeeperDefeatSystem): Java KeeperDefeatSystem.java:183-193 —
+            // `getKiller` (204-213), компонент `KeeperDefeated` (184),
+            // `ruinHeartRoom` (215-235), `endGame` (188), `checkPortalGem`
+            // (340-354) и уход существ побеждённого (141-154, 276-329).
+            self.abandon_land(kwd, object.owner_id);
+        }
+        self.invalidate_reachability();
     }
 
     /// `HealthSystem.calculateHealthChange` без тюрьмы, пыток и `HealthGain`.
@@ -227,7 +329,7 @@ impl World {
         let leaves_body =
             self.creature_def(kwd, id).is_some_and(|def| def.has_flag(creature_flag::GENERATE_DEAD_BODY));
         if !leaves_body || self.creatures[id.0].dies_instantly {
-            self.process_death(id);
+            self.process_death(kwd, id);
         } else {
             self.process_unconscious(id);
         }
@@ -237,9 +339,9 @@ impl World {
     /// пути. Цель атаки (`AttackTarget`), как в оригинале, остаётся. Снятие
     /// `CreatureAi` в `CreatureAiSystem` того же такта снимает задачу и
     /// вызывает `exit` текущего состояния.
-    fn process_death(&mut self, id: WorldCreatureId) {
+    fn process_death(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
         // Порт `EntityController.dropLoot`: золото выпадает при смерти.
-        self.drop_loot(id);
+        self.drop_loot(kwd, id);
         let creature = &mut self.creatures[id.0];
         creature.clear_tasks();
         creature.exit_state();

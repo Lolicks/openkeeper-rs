@@ -180,7 +180,7 @@ impl World {
                     coordinates[rng.next_int(coordinates.len() as u32) as usize]
                 };
                 let position = [f32::from(tile.0), 0.0, f32::from(tile.1)];
-                let egg = self.spawn_chicken(owner, position, game_time);
+                let egg = self.spawn_chicken(kwd, owner, position, game_time);
                 // onSpawn: RoomFoodControl.addItem — Stored, ёмкость +1
                 self.chickens.get_mut(&egg).expect("яйцо только что создано").stored_in = Some(index);
                 let hatchery = self.hatcheries.get_mut(&index).expect("инкубатор");
@@ -191,7 +191,7 @@ impl World {
                 // Utils.getRandomItem(Collection) всегда тянет nextInt
                 let coop = hatchery.coops[rng.next_int(hatchery.coops.len() as u32) as usize];
                 let Some(position) = self.object(coop).map(|object| object.position) else { continue };
-                let egg = self.spawn_chicken(owner, position, game_time);
+                let egg = self.spawn_chicken(kwd, owner, position, game_time);
                 self.chickens.get_mut(&egg).expect("яйцо только что создано").decay_start = Some(elapsed);
                 let hatchery = self.hatcheries.get_mut(&index).expect("инкубатор");
                 hatchery.last_spawn_time = elapsed;
@@ -201,7 +201,13 @@ impl World {
     }
 
     /// `ObjectsController.spawnChicken`: яйцо и `ChickenAi(gameTime, HATCHING_START)`.
-    fn spawn_chicken(&mut self, owner_id: u8, position: [f32; 3], game_time: f64) -> WorldObjectId {
+    fn spawn_chicken(
+        &mut self,
+        kwd: &KwdFile,
+        owner_id: u8,
+        position: [f32; 3],
+        game_time: f64,
+    ) -> WorldObjectId {
         let id = self.push_object(WorldObject {
             object_id: OBJECT_EGG_ID,
             owner_id,
@@ -210,6 +216,10 @@ impl World {
             additional_mesh: None,
             library_item: None,
             loose_gold: None,
+            health: super::object_health(kwd, OBJECT_EGG_ID),
+            damage: 0,
+            regeneration: super::object_regeneration(kwd, OBJECT_EGG_ID),
+            regeneration_time: None,
         });
         self.chickens.insert(
             id,

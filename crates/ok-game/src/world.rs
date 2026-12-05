@@ -15,11 +15,13 @@ use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::{BridgeTerrainType, KwdFile};
 
+use crate::movement::Health;
 use crate::navigation::ReachabilityCache;
 use crate::researchable::ResearchableType;
 
 mod creatures;
 pub use creatures::{CreatureCondition, CreatureOrder, WorldCreature, WorldCreatureId};
+mod defeat;
 mod dig_work;
 pub use dig_work::DigWork;
 mod disturbance;
@@ -228,6 +230,17 @@ pub struct WorldObject {
     pub library_item: Option<LibraryItem>,
     /// Золото вне хранилища (`Gold` без `Stored`).
     pub loose_gold: Option<i32>,
+    /// Порт компонента `Health`: объекты с `hp > 0` в каталоге. У Сердца
+    /// Подземелья значение берётся из `DUNGEON_HEART_OBJECT_HEALTH`.
+    pub health: Option<Health>,
+    /// Порт компонента `Damage`: урон, который применит `HealthSystem`
+    /// (`world::health::tick_object_health`) в ближайшем такте.
+    pub(crate) damage: i32,
+    /// Порт `Regeneration.ownLandHealthIncrease`.
+    pub(crate) regeneration: i32,
+    /// Порт `Regeneration.timeOnOwnLand`: последняя целая секунда на своей
+    /// земле; `None` — счётчик сброшен.
+    pub(crate) regeneration_time: Option<f64>,
 }
 
 /// Порт `EntityInstance.getCoordinatesAsMatrix()`.
@@ -446,6 +459,38 @@ fn object_position_y(object_id: u8) -> f32 {
     }
 }
 
+/// Порт `ObjectsController.loadObject`: `Health` объекта из каталога
+/// (`obj.getHp() > 0`). У Сердца Подземелья здоровье задаётся переменной
+/// `DUNGEON_HEART_OBJECT_HEALTH`, а не каталогом.
+fn object_health(kwd: &KwdFile, object_id: u8) -> Option<Health> {
+    let hp = kwd
+        .objects
+        .as_ref()
+        .and_then(|objects| objects.get(&object_id))
+        .map_or(0, |definition| definition.hp);
+    if hp == 0 {
+        return None;
+    }
+    let value = if object_id == OBJECT_HEART_ID {
+        pay::misc_value(kwd, MiscType::DungeonHeartObjectHealth) as i32
+    } else {
+        i32::from(hp)
+    };
+    Some(Health {
+        current: value,
+        maximum: value,
+    })
+}
+
+/// Порт `ObjectsController.loadObject`: `Regeneration` (`healthGain`) есть
+/// только у Сердца Подземелья (`DUNGEON_HEART_HEALTH_REGENERATION_PER_SECOND`).
+fn object_regeneration(kwd: &KwdFile, object_id: u8) -> i32 {
+    if object_id != OBJECT_HEART_ID {
+        return 0;
+    }
+    pay::misc_value(kwd, MiscType::DungeonHeartHealthRegenerationPerSecond) as i32
+}
+
 /// Порт `WallSection.WallDirection` — сторона света, в которую смотрит
 /// стена комнаты (не путать с `WallDirection` из `MapViewController`,
 /// где NORTH — соседний тайл сверху).
@@ -519,7 +564,7 @@ pub struct World {
     /// Игроки, участвующие в уровне (id из Players.kld).
     pub players: HashSet<u8>,
     /// Порт `Keeper.isDestroyed` для правил захвата (`MapInformation`).
-    /// Пока `KeeperDefeatSystem` не перенесён, множество пустое.
+    /// Заполняется при удалении Сердца Подземелья (`KeeperDefeatSystem`).
     destroyed_players: HashSet<u8>,
     /// Комнаты по id инстанса.
     pub rooms: Vec<RoomInstance>,
@@ -829,6 +874,10 @@ impl World {
                 additional_mesh: None,
                 library_item,
                 loose_gold: (flags & object_flag::OBJECT_TYPE_GOLD != 0).then_some(object.money_amount),
+                health: object_health(kwd, object.object_id),
+                damage: 0,
+                regeneration: object_regeneration(kwd, object.object_id),
+                regeneration_time: None,
             });
         }
     }
@@ -867,6 +916,10 @@ impl World {
                             additional_mesh: None,
                             library_item: None,
                             loose_gold: None,
+                            health: object_health(kwd, object_id),
+                            damage: 0,
+                            regeneration: object_regeneration(kwd, object_id),
+                            regeneration_time: None,
                         });
                     };
                     heart_object(OBJECT_HEART_ID, 0.0);
@@ -977,6 +1030,10 @@ impl World {
                                 }),
                                 library_item: None,
                                 loose_gold: None,
+                                health: object_health(kwd, object_id),
+                                damage: 0,
+                                regeneration: object_regeneration(kwd, object_id),
+                                regeneration_time: None,
                             });
                         }
                     }
@@ -1018,6 +1075,10 @@ impl World {
                         additional_mesh: None,
                         library_item: None,
                         loose_gold: None,
+                        health: object_health(kwd, object_id),
+                        damage: 0,
+                        regeneration: object_regeneration(kwd, object_id),
+                        regeneration_time: None,
                     });
                 }
             }
@@ -1036,6 +1097,10 @@ impl World {
                                 additional_mesh: None,
                                 library_item: None,
                                 loose_gold: None,
+                                health: object_health(kwd, object_id),
+                                damage: 0,
+                                regeneration: object_regeneration(kwd, object_id),
+                                regeneration_time: None,
                             });
                         }
                         break;

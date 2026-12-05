@@ -309,6 +309,11 @@ impl World {
             rotation: 0.0,
             additional_mesh: None,
             loose_gold: None,
+            // Каталога под рукой нет; у книги заклинаний `hp` в оригинале 0.
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
             library_item: Some(LibraryItem::SpellBook {
                 kind: result
                     .researchable_type()
