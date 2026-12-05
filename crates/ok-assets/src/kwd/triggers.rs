@@ -697,3 +697,30 @@ fn d_pos(d: &mut ByteReader, data: &mut UserData) -> Result<(), KwdError> {
     d_u16(d, data, "posY")?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Java `readAndCheckNull(size)` проверяет нули И потребляет `size` байт.
+    /// Без этого поле `value` читалось со смещения 1 вместо 4.
+    #[test]
+    fn check_null_consumes_bytes_like_java() {
+        let body = [0u8, 0, 0, 0, 0x11, 0x22, 0x33, 0x44];
+        let mut d = ByteReader::new(&body[..8]);
+        check_null(&mut d, &body, 4).unwrap();
+        assert_eq!(d.position(), 4);
+
+        let mut data = UserData::new();
+        d_u32(&mut d, &mut data, "value").unwrap();
+        assert_eq!(data.get("value"), Some(&0x4433_2211));
+    }
+
+    #[test]
+    fn non_zero_bytes_only_warn_and_still_advance() {
+        let body = [1u8, 2, 3, 0, 0, 0, 0, 0];
+        let mut d = ByteReader::new(&body[..8]);
+        check_null(&mut d, &body, 3).unwrap();
+        assert_eq!(d.position(), 3);
+    }
+}
