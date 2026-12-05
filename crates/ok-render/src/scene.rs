@@ -1087,6 +1087,14 @@ impl ApplicationHandler for App {
             Ok(window) => {
                 // Руку рисуем сами; системный курсор Windows скрыт.
                 window.set_cursor_visible(false);
+                // Winit не всегда перебивает ShowCursor-счётчик окна: гасим
+                // его до отрицательного значения (как иначе курсор остаётся).
+                #[cfg(windows)]
+                unsafe {
+                    use windows::Win32::UI::WindowsAndMessaging::ShowCursor;
+                    // windows-rs 0.61: ShowCursor(bool); счётчик уходит < 0.
+                    while ShowCursor(false) >= 0 {}
+                }
                 // Стартовая позиция руки — центр окна (до первого движения мыши).
                 let size = window.inner_size();
                 self.cursor = Some(winit::dpi::PhysicalPosition::new(
@@ -1396,6 +1404,40 @@ impl App {
         self.tag_drag.outline(point, taggable)
     }
 
+    /// Порт `PlayerCameraState.updateEdgeScroll`: курсор у края окна
+    /// двигает камеру. Маргин 5 px, скорость `MOVE_SPEED * SCROLL_SPEED`.
+    fn update_edge_scroll(&mut self, dt: f32) {
+        let Some(cursor) = self.cursor else { return };
+        let Some(window) = &self.window else { return };
+        let size = window.inner_size();
+        let (width, height) = (size.width as f64, size.height as f64);
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        // Вне окна — не скроллим (Java: координаты за пределами игнорируются).
+        if cursor.x < 0.0 || cursor.x >= width || cursor.y < 0.0 || cursor.y >= height {
+            return;
+        }
+        const EDGE_SCROLL_MARGIN: f64 = 5.0;
+        // MOVE_SPEED 10 × SCROLL_SPEED 1.
+        let distance = dt * 10.0;
+        let mut dx = 0.0;
+        let mut dz = 0.0;
+        if cursor.x < EDGE_SCROLL_MARGIN {
+            dx += distance;
+        } else if cursor.x >= width - EDGE_SCROLL_MARGIN {
+            dx -= distance;
+        }
+        if cursor.y < EDGE_SCROLL_MARGIN {
+            dz -= distance;
+        } else if cursor.y >= height - EDGE_SCROLL_MARGIN {
+            dz += distance;
+        }
+        if dx != 0.0 || dz != 0.0 {
+            self.camera.r#move(dx, dz);
+        }
+    }
+
     /// Порт `PlayerCameraState.onAnalog` для удержания клавиш.
     fn update_camera_input(&mut self, dt: f32) {
         let key = |code: KeyCode| self.pressed.contains(&PhysicalKey::Code(code));
@@ -1484,6 +1526,8 @@ impl App {
 
         self.camera.update(dt);
         self.update_camera_input(dt);
+        // Порт `PlayerCameraState.updateEdgeScroll`.
+        self.update_edge_scroll(dt);
 
         let mut logic_advanced = false;
         let mut tiles_changed = false;
