@@ -15,6 +15,7 @@ use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::{BridgeTerrainType, KwdFile};
 
+use crate::keeper::KEEPER1_ID;
 use crate::movement::Health;
 use crate::navigation::ReachabilityCache;
 use crate::researchable::ResearchableType;
@@ -630,6 +631,48 @@ fn next_wall_point(p: (u16, u16), direction: WallDirection) -> (i32, i32) {
 /// Событие изменения тайлов (порт notifyTileChange — для рендера/звука).
 pub type TileChangeCallback<'a> = Box<dyn FnMut(&[(u16, u16)]) + 'a>;
 
+/// Кэш правил «руки» (`EntityPickupValidator`/`DropValidator`). Рендер
+/// вызывает `take_hand_*`/`drop_hand_*` без `KwdFile`, поэтому нужные флаги
+/// каталога сохраняются на загрузке мира.
+#[derive(Default)]
+struct HandCatalog {
+    terrain_flags: BTreeMap<u8, u32>,
+    object_flags: BTreeMap<u8, u32>,
+    room_defs_by_terrain: BTreeMap<u8, Room>,
+    /// `ObjectsController.addLooseGold` создаёт объект золота с `Health` и
+    /// `Regeneration` из каталога (у золота их обычно нет).
+    gold_health: Option<Health>,
+    gold_regeneration: i32,
+}
+
+impl HandCatalog {
+    fn from_kwd(kwd: &KwdFile) -> Self {
+        Self {
+            terrain_flags: kwd
+                .terrain_tiles
+                .as_ref()
+                .map(|terrains| terrains.iter().map(|(&id, terrain)| (id, terrain.flags)).collect())
+                .unwrap_or_default(),
+            object_flags: kwd
+                .objects
+                .as_ref()
+                .map(|objects| objects.iter().map(|(&id, object)| (id, object.flags)).collect())
+                .unwrap_or_default(),
+            room_defs_by_terrain: kwd.rooms_by_terrain_id.clone().unwrap_or_default(),
+            gold_health: object_health(kwd, OBJECT_GOLD_ID),
+            gold_regeneration: object_regeneration(kwd, OBJECT_GOLD_ID),
+        }
+    }
+
+    /// `None` — объект не описан в каталоге (синтетика/тесты).
+    fn object_flags(&self, object_id: u8) -> Option<u32> {
+        self.object_flags.get(&object_id).copied()
+    }
+}
+
+/// Порт `ObjectsController.OBJECT_GOLD_ID`.
+const OBJECT_GOLD_ID: u8 = 1;
+
 /// Порт `MapData` + `MapController` (мир уровня).
 pub struct World {
     pub width: u16,
@@ -692,6 +735,8 @@ pub struct World {
     on_enemy_breach: Option<Box<dyn FnMut(u8) + 'static>>,
     /// Изменённые тайлы с прошлого слива уведомлений.
     dirty_tiles: Vec<(u16, u16)>,
+    /// Правила руки без `KwdFile` в сигнатурах `take_hand_*`/`drop_hand_*`.
+    hand_catalog: HandCatalog,
 }
 
 impl World {
@@ -808,6 +853,7 @@ impl World {
             on_dungeon_breach: None,
             on_enemy_breach: None,
             dirty_tiles: Vec::new(),
+            hand_catalog: HandCatalog::from_kwd(kwd),
         };
 
         // Порт loadRooms(): сначала комнаты из редактора, затем все тайлы.
@@ -861,13 +907,60 @@ impl World {
         self.objects.get(id.0)?.as_ref()
     }
 
+    /// Порт `EntityPickupValidator.isValidOwner`: `controlId` пока = `owner_id`.
+    /// Свои предметы и предметы нейтрального игрока (например, свободное
+    /// золото) поднимать можно; чужие — нет.
+    fn object_owner_allows_pickup(&self, object: &WorldObject, player_id: u8) -> bool {
+        object.owner_id == player_id || object.owner_id == NEUTRAL_PLAYER_ID
+    }
+
+    /// Порт `EntityPickupValidator.isValidLocation`: золото, SPECIAL и
+    /// нейтральные предметы — только со своей земли. Остальные — везде.
+    fn object_location_allows_pickup(
+        &self,
+        object: &WorldObject,
+        position: (u16, u16),
+        player_id: u8,
+    ) -> bool {
+        let special = matches!(object.library_item, Some(LibraryItem::Special));
+        let restricted = object.loose_gold.is_some()
+            || special
+            || object.owner_id == NEUTRAL_PLAYER_ID;
+        if !restricted {
+            return true;
+        }
+        self.tile(position.0, position.1)
+            .is_some_and(|tile| tile.owner_id == player_id)
+    }
+
+    /// Порт `Interaction.pickUppable`: флаг каталога `CAN_BE_PICKED_UP`.
+    /// Если каталога нет (синтетика), золото/SPECIAL/книги считаются
+    /// поднимаемыми, как в Java.
+    fn object_is_pick_uppable(&self, object: &WorldObject) -> bool {
+        match self.hand_catalog.object_flags(object.object_id) {
+            Some(flags) => flags & object_flag::CAN_BE_PICKED_UP != 0,
+            None => object.loose_gold.is_some() || object.library_item.is_some(),
+        }
+    }
+
     /// Снять с карты предмет, который может быть поднят рукой хранителя.
-    /// Пока это золото и исследовательские/специальные предметы — мебель и
-    /// декорации комнаты намеренно не считаются переносимыми.
+    /// Владелец — `Player.KEEPER1_ID`, как у локального игрока в рендере.
     pub fn take_hand_object_at(&mut self, tile: (u16, u16)) -> Option<WorldObject> {
+        self.take_hand_object_at_for_player(tile, KEEPER1_ID as u8)
+    }
+
+    /// Порт `GameWorldController.canPickUpEntity` для предмета.
+    pub fn take_hand_object_at_for_player(
+        &mut self,
+        tile: (u16, u16),
+        player_id: u8,
+    ) -> Option<WorldObject> {
         let id = self.objects().find_map(|(id, object)| {
             let point = crate::movement::position_tile([object.position[0], object.position[2]])?;
-            (point == tile && (object.loose_gold.is_some() || object.library_item.is_some()))
+            (point == tile
+                && self.object_is_pick_uppable(object)
+                && self.object_owner_allows_pickup(object, player_id)
+                && self.object_location_allows_pickup(object, point, player_id))
                 .then_some(id)
         })?;
         let object = self.objects.get_mut(id.0)?.take()?;
@@ -882,13 +975,166 @@ impl World {
         Some(object)
     }
 
-    /// Положить предмет из руки на валидный тайл. Возвращает false, если
-    /// координата за пределами карты; в этом случае предмет остаётся у игрока.
-    pub fn drop_hand_object_at(&mut self, mut object: WorldObject, tile: (u16, u16)) -> bool {
+    /// Порт `DropValidator.canDrop` для предмета: не SOLID, только своя
+    /// `OWNABLE`-земля (либо ничейная для `CAN_BE_DROPPED_ON_ANY_LAND`).
+    fn object_can_be_dropped(
+        &self,
+        object: &WorldObject,
+        tile: (u16, u16),
+        player_id: u8,
+    ) -> bool {
+        let Some(state) = self.tile(tile.0, tile.1) else {
+            return false;
+        };
+        let flags = self
+            .hand_catalog
+            .terrain_flags
+            .get(&state.terrain_id)
+            .copied()
+            .unwrap_or(0);
+        if flags & terrain_flag::SOLID != 0 {
+            return false;
+        }
+        if state.owner_id == player_id && flags & terrain_flag::OWNABLE != 0 {
+            return true;
+        }
+        if self
+            .hand_catalog
+            .object_flags(object.object_id)
+            .is_some_and(|flags| flags & object_flag::CAN_BE_DROPPED_ON_ANY_LAND != 0)
+        {
+            let unclaimed = flags & terrain_flag::OWNABLE == 0
+                || state.owner_id == NEUTRAL_PLAYER_ID;
+            return unclaimed
+                && flags & terrain_flag::WATER == 0
+                && flags & terrain_flag::LAVA == 0;
+        }
+        false
+    }
+
+    /// Порт `GameWorldController.isDropBlocked`: дверь запрещает сброс
+    /// любому, центральные 3×3 Сердца — только не-рабочему существу.
+    fn drop_is_blocked(&self, tile: (u16, u16), fighter: bool) -> bool {
+        if self.doors_at(tile).any(|(_, door)| !door.blueprint) {
+            return true;
+        }
+        if !fighter {
+            return false;
+        }
+        let Some(state) = self.tile(tile.0, tile.1) else {
+            return false;
+        };
+        let Some(definition) = self
+            .hand_catalog
+            .room_defs_by_terrain
+            .get(&state.terrain_id)
+        else {
+            return false;
+        };
+        if definition.tile_construction != TileConstruction::FiveByFiveRotated {
+            return false;
+        }
+        let (terrain_id, owner_id) = (state.terrain_id, state.owner_id);
+        for dx in -1i32..=1 {
+            for dy in -1i32..=1 {
+                let (Ok(x), Ok(y)) = (
+                    u16::try_from(i32::from(tile.0) + dx),
+                    u16::try_from(i32::from(tile.1) + dy),
+                ) else {
+                    return false;
+                };
+                let Some(neighbour) = self.tile(x, y) else {
+                    return false;
+                };
+                if neighbour.terrain_id != terrain_id || neighbour.owner_id != owner_id {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Мини-`KwdFile` для `add_gold`: ему нужны только определения комнат.
+    fn hand_kwd(&self) -> KwdFile {
+        KwdFile {
+            rooms_by_terrain_id: Some(self.hand_catalog.room_defs_by_terrain.clone()),
+            ..KwdFile::default()
+        }
+    }
+
+    /// Порт `GameWorldController.dropGold`: Сокровищница получает через
+    /// `addGold` (владелец комнаты — в счёт хранителя), остаток — кучей.
+    fn drop_gold_object(&mut self, tile: (u16, u16), player_id: u8, amount: i32) {
+        let mut left = amount;
+        if let Some(room) = self.tile(tile.0, tile.1).and_then(|state| state.room_id) {
+            if self.treasuries.has_gold_control(room) {
+                let kwd = self.hand_kwd();
+                left = self.add_gold(&kwd, player_id, Some(tile), amount);
+            }
+        }
+        if left > 0 {
+            self.drop_loose_gold_at(tile, left);
+        }
+    }
+
+    /// Порт `GameWorldController.dropLooseGold`: слияние с кучей на тайле,
+    /// иначе новая нейтральная куча.
+    fn drop_loose_gold_at(&mut self, tile: (u16, u16), amount: i32) {
+        let pile = self
+            .loose_gold
+            .get(&tile)
+            .and_then(|piles| piles.first().copied());
+        if let Some(pile) = pile {
+            if let Some(object) = self.objects.get_mut(pile.0).and_then(Option::as_mut) {
+                let current = object.loose_gold.unwrap_or(0);
+                object.loose_gold = Some(current + amount);
+                object.owner_id = NEUTRAL_PLAYER_ID;
+                return;
+            }
+        }
+        self.push_object(WorldObject {
+            object_id: OBJECT_GOLD_ID,
+            owner_id: NEUTRAL_PLAYER_ID,
+            position: [f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: Some(amount),
+            health: self.hand_catalog.gold_health,
+            damage: 0,
+            regeneration: self.hand_catalog.gold_regeneration,
+            regeneration_time: None,
+        });
+    }
+
+    /// Положить предмет из руки на валидный тайл. Владелец — локальный игрок.
+    pub fn drop_hand_object_at(&mut self, object: WorldObject, tile: (u16, u16)) -> bool {
+        self.drop_hand_object_at_for_player(object, tile, KEEPER1_ID as u8)
+    }
+
+    /// Порт `GameWorldController.drop` для предмета. `false` — предмет
+    /// остаётся в руке (тайл недопустим или заблокирован).
+    pub fn drop_hand_object_at_for_player(
+        &mut self,
+        mut object: WorldObject,
+        tile: (u16, u16),
+        player_id: u8,
+    ) -> bool {
         if tile.0 >= self.width || tile.1 >= self.height {
             return false;
         }
-        object.position = [f32::from(tile.0), object.position[1], f32::from(tile.1)];
+        if !self.object_can_be_dropped(&object, tile, player_id) {
+            return false;
+        }
+        if self.drop_is_blocked(tile, false) {
+            return false;
+        }
+        // Золото не становится объектом: Сокровищница/куча, исходный удалён.
+        if let Some(gold) = object.loose_gold.take() {
+            self.drop_gold_object(tile, player_id, gold);
+            return true;
+        }
+        object.position = [f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)];
         self.push_object(object);
         true
     }
@@ -2302,5 +2548,303 @@ mod tests {
         let tile = world.tile(0, 2).unwrap();
         assert_eq!(tile.terrain_id, PATH);
         assert_eq!(tile.owner_id, NEUTRAL_PLAYER_ID);
+    }
+
+    // ---- D1: правила руки (`EntityPickupValidator`/`DropValidator`) ----
+
+    use ok_assets::kwd::catalog::Player;
+    use ok_assets::kwd::catalog2::Door;
+
+    const WATER: u8 = 11;
+    const LAVA: u8 = 12;
+    const TREASURY: u8 = 14;
+    const HEART: u8 = 15;
+    const DOOR_ID: u8 = 7;
+
+    /// 8×8: строка y=0 — тайлы для правил сброса, Сердце 5×5 в (1..=5)².
+    fn hand_world() -> (KwdFile, World) {
+        let width = 8;
+        let height = 8;
+        let layout = |x: u16, y: u16| -> (u8, u8) {
+            if (1..=5).contains(&x) && (1..=5).contains(&y) {
+                return (HEART, PLAYER);
+            }
+            match (x, y) {
+                (0, 0) => (LAND, PLAYER),
+                (1, 0) => (LAND, OTHER),
+                (2, 0) => (PATH, NEUTRAL_PLAYER_ID),
+                (3, 0) => (ROCK, NEUTRAL_PLAYER_ID),
+                (4, 0) => (WATER, NEUTRAL_PLAYER_ID),
+                (5, 0) => (LAVA, NEUTRAL_PLAYER_ID),
+                (6, 0) => (TREASURY, PLAYER),
+                // Дверь между двумя скалами: (3,6) и (5,6) — стены.
+                (3, 6) | (5, 6) => (ROCK, NEUTRAL_PLAYER_ID),
+                (4, 6) => (LAND, PLAYER),
+                _ => (LAND, PLAYER),
+            }
+        };
+
+        let mut tiles = Vec::with_capacity(width as usize * height as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let (terrain_id, player_id) = layout(x, y);
+                tiles.push(Tile {
+                    terrain_id,
+                    player_id,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                });
+            }
+        }
+
+        let terrains: BTreeMap<u8, Terrain> = [
+            (ROCK, terrain(ROCK, terrain_flag::SOLID | terrain_flag::ATTACKABLE, ROCK, PATH)),
+            (LAND, terrain(LAND, terrain_flag::OWNABLE | terrain_flag::ATTACKABLE, LAND, ROCK)),
+            (PATH, terrain(PATH, terrain_flag::ATTACKABLE, LAND, PATH)),
+            (WATER, terrain(WATER, terrain_flag::WATER, WATER, WATER)),
+            (LAVA, terrain(LAVA, terrain_flag::LAVA, LAVA, LAVA)),
+            (
+                TREASURY,
+                terrain(
+                    TREASURY,
+                    terrain_flag::OWNABLE | terrain_flag::ROOM | terrain_flag::ATTACKABLE,
+                    TREASURY,
+                    ROCK,
+                ),
+            ),
+            (
+                HEART,
+                terrain(
+                    HEART,
+                    terrain_flag::OWNABLE | terrain_flag::ROOM | terrain_flag::ATTACKABLE,
+                    HEART,
+                    ROCK,
+                ),
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        let rooms: BTreeMap<u8, Room> = [
+            (
+                TREASURY,
+                Room {
+                    room_id: 9,
+                    name: "Treasury".into(),
+                    terrain_id: TREASURY,
+                    tile_construction: TileConstruction::Normal,
+                    flags: room_flag::PLACEABLE_ON_LAND,
+                    ..Room::default()
+                },
+            ),
+            (
+                HEART,
+                Room {
+                    room_id: 5,
+                    name: "Dungeon Heart".into(),
+                    terrain_id: HEART,
+                    tile_construction: TileConstruction::FiveByFiveRotated,
+                    flags: room_flag::PLACEABLE_ON_LAND,
+                    ..Room::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: 30,
+                ..LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: u32::from(width),
+                height: u32::from(height),
+                tiles,
+            }),
+            terrain_tiles: Some(terrains),
+            rooms_by_terrain_id: Some(rooms),
+            players: Some(
+                [
+                    Player {
+                        player_id: PLAYER,
+                        starting_gold: 0,
+                        ..Player::default()
+                    },
+                    Player {
+                        player_id: OTHER,
+                        starting_gold: 0,
+                        ..Player::default()
+                    },
+                ]
+                .into_iter()
+                .map(|player| (player.player_id, player))
+                .collect(),
+            ),
+            doors: Some(
+                [(
+                    DOOR_ID,
+                    Door {
+                        health: 100,
+                        ..Door::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            ..KwdFile::default()
+        };
+        set_var(&mut kwd, MiscType::MaxGoldPerTreasuryTile, 1000.0);
+        set_var(&mut kwd, MiscType::MaxGoldPerDungeonHeartTile, 1000.0);
+        let world = World::new(&kwd, &[PLAYER, OTHER]).expect("world");
+        (kwd, world)
+    }
+
+    fn hand_gold(owner_id: u8, x: u16, y: u16, amount: i32) -> WorldObject {
+        WorldObject {
+            object_id: OBJECT_GOLD_ID,
+            owner_id,
+            position: [f32::from(x), FLOOR_HEIGHT, f32::from(y)],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: Some(amount),
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+        }
+    }
+
+    fn gold_piles_on(world: &World, tile: (u16, u16)) -> Vec<i32> {
+        world
+            .objects()
+            .filter_map(|(_, object)| {
+                let point = crate::movement::position_tile([
+                    object.position[0],
+                    object.position[2],
+                ])?;
+                (point == tile).then_some(object.loose_gold?)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn foreign_and_neutral_gold_pickup_follows_land_ownership() {
+        let (_kwd, mut world) = hand_world();
+
+        // Чужое золото на своей земле: владелец не тот — нельзя.
+        world.push_object(hand_gold(OTHER, 0, 0, 100));
+        assert!(world.take_hand_object_at_for_player((0, 0), PLAYER).is_none());
+        // Даже владелец не поднимает золото с чужой земли (isValidLocation).
+        assert!(world.take_hand_object_at_for_player((0, 0), OTHER).is_none());
+
+        // Нейтральное золото на чужой земле — нельзя.
+        world.push_object(hand_gold(NEUTRAL_PLAYER_ID, 1, 0, 100));
+        assert!(world.take_hand_object_at_for_player((1, 0), PLAYER).is_none());
+
+        // Нейтральное золото на своей земле — можно.
+        world.push_object(hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 50));
+        assert!(world.take_hand_object_at_for_player((0, 0), PLAYER).is_some());
+    }
+
+    #[test]
+    fn pickup_creature_requires_own_mobile_pickable_and_not_falling() {
+        let (_kwd, mut world) = hand_world();
+        // Чужое существо.
+        world.push_test_creature([0.0, 0.0], OTHER, false, true);
+        assert!(world.take_hand_creature_at((0, 0), PLAYER).is_none());
+        // Без CAN_BE_PICKED_UP.
+        world.push_test_creature([7.0, 1.0], PLAYER, false, false);
+        assert!(world.take_hand_creature_at((7, 1), PLAYER).is_none());
+        // Падающее.
+        let falling = world.push_test_creature([7.0, 2.0], PLAYER, false, true);
+        world.creatures[falling.0].falling = true;
+        assert!(world.take_hand_creature_at((7, 2), PLAYER).is_none());
+        // Своё, живое и поднимаемое.
+        world.push_test_creature([7.0, 3.0], PLAYER, false, true);
+        assert!(world.take_hand_creature_at((7, 3), PLAYER).is_some());
+    }
+
+    #[test]
+    fn object_drop_forbidden_on_solid_water_lava_and_door() {
+        let (kwd, mut world) = hand_world();
+        let door = world
+            .add_door_blueprint(&kwd, (4, 6), DOOR_ID, PLAYER)
+            .expect("door blueprint");
+        assert!(world.build_door(door));
+
+        for tile in [(3, 0), (4, 0), (5, 0), (4, 6)] {
+            assert!(
+                !world.drop_hand_object_at_for_player(hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 10), tile, PLAYER),
+                "tile {tile:?} must be blocked"
+            );
+        }
+        // Своя земля — можно.
+        assert!(world.drop_hand_object_at_for_player(
+            hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 10),
+            (0, 0),
+            PLAYER
+        ));
+    }
+
+    #[test]
+    fn worker_drops_on_unclaimed_land_but_fighter_does_not() {
+        let (_kwd, mut world) = hand_world();
+        // Рабочий: ничейная (не-OWNABLE) земля разрешена.
+        let worker = world.push_test_creature([2.0, 0.0], PLAYER, true, true);
+        assert_eq!(world.take_hand_creature_at((2, 0), PLAYER), Some(worker));
+        assert!(world.drop_hand_creature_at_for_player(worker, (2, 0), PLAYER));
+
+        // Не-рабочий: только своя земля.
+        let fighter = world.push_test_creature([0.0, 0.0], PLAYER, false, false);
+        world.creatures[fighter.0].hand_carried = true;
+        assert!(!world.drop_hand_creature_at_for_player(fighter, (2, 0), PLAYER));
+        assert!(world.drop_hand_creature_at_for_player(fighter, (0, 0), PLAYER));
+    }
+
+    #[test]
+    fn fighter_cannot_be_dropped_in_heart_center_but_worker_can() {
+        let (_kwd, mut world) = hand_world();
+        // Центр 3×3 Сердца (3,3).
+        let fighter = world.push_test_creature([0.0, 0.0], PLAYER, false, false);
+        world.creatures[fighter.0].hand_carried = true;
+        assert!(!world.drop_hand_creature_at_for_player(fighter, (3, 3), PLAYER));
+
+        let worker = world.push_test_creature([0.0, 0.0], PLAYER, true, false);
+        world.creatures[worker.0].hand_carried = true;
+        assert!(world.drop_hand_creature_at_for_player(worker, (3, 3), PLAYER));
+    }
+
+    #[test]
+    fn gold_drop_on_treasury_credits_owner() {
+        let (_kwd, mut world) = hand_world();
+        let before = world.keeper(PLAYER).expect("keeper").gold();
+        assert!(world.drop_hand_object_at_for_player(
+            hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 250),
+            (6, 0),
+            PLAYER
+        ));
+        assert_eq!(world.keeper(PLAYER).expect("keeper").gold(), before + 250);
+        let room = world.tile(6, 0).and_then(|tile| tile.room_id).expect("treasury room");
+        assert_eq!(world.treasury(room).expect("treasury").used_capacity(), 250);
+        // Исходный объект не остался кучей.
+        assert!(gold_piles_on(&world, (6, 0)).is_empty());
+    }
+
+    #[test]
+    fn gold_drop_merges_with_existing_pile() {
+        let (_kwd, mut world) = hand_world();
+        assert!(world.drop_hand_object_at_for_player(
+            hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 100),
+            (0, 0),
+            PLAYER
+        ));
+        assert!(world.drop_hand_object_at_for_player(
+            hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 50),
+            (0, 0),
+            PLAYER
+        ));
+        assert_eq!(gold_piles_on(&world, (0, 0)), vec![150]);
     }
 }

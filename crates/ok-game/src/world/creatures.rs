@@ -7,7 +7,7 @@ use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
 use super::{DigWork, ResearchWork, World, WorldDoorId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
-use crate::keeper::GOOD_PLAYER_ID;
+use crate::keeper::{GOOD_PLAYER_ID, KEEPER1_ID};
 use crate::movement::{
     distance_squared, max_speed, position_tile, Ground, Health, PathRetry, PlanePoint, Pose, Route,
     RoutePlan, RouteRequest, Steering,
@@ -75,6 +75,8 @@ pub struct WorldCreature {
     /// `CreatureAttributes.timeSleep` в секундах.
     pub(super) time_sleep: u32,
     pub worker: bool,
+    /// `Creature.CreatureFlag.CAN_BE_PICKED_UP` (`Interaction.pickUppable`).
+    can_be_picked_up: bool,
     pub peaceful: bool,
     pub research_per_tick: i32,
     /// `CreatureComponent.manaGenPrayer`.
@@ -437,6 +439,7 @@ impl World {
                 anger_slap: i32::from(def.attributes.anger_slap),
                 time_sleep: def.attributes.time_sleep,
                 worker: def.has_flag(creature_flag::IS_WORKER),
+                can_be_picked_up: def.has_flag(creature_flag::CAN_BE_PICKED_UP),
                 peaceful: !corpse && base.flags & thing_creature_flag::WILL_FIGHT == 0,
                 research_per_tick: attrs.research_per_tick,
                 mana_gen_prayer: attrs.mana_gen_prayer,
@@ -527,13 +530,20 @@ impl World {
     }
 
     /// Поднять принадлежащее игроку живое существо рукой.
+    /// Порт `GameWorldController.canPickUpEntity`: своё (`controlId` = `owner_id`),
+    /// `Interaction.pickUppable` (`CAN_BE_PICKED_UP`), не в руке, не падает
+    /// и не недееспособно.
     pub fn take_hand_creature_at(&mut self, tile: (u16, u16), player_id: u8) -> Option<WorldCreatureId> {
         let id = self.creatures.iter().enumerate().find_map(|(index, creature)| {
             let point = position_tile(creature.pose.position)?;
             (point == tile
                 && creature.owner_id == player_id
+                && creature.can_be_picked_up
                 && creature.condition == CreatureCondition::Mobile
-                && !creature.hand_carried)
+                && creature.health.is_some()
+                && !creature.hand_carried
+                && !creature.falling
+                && !creature.removed)
                 .then_some(WorldCreatureId(index))
         })?;
         let creature_id = self.creatures[id.0].creature_id;
@@ -545,17 +555,67 @@ impl World {
         Some(id)
     }
 
-    /// Сбросить существо из руки на тайл карты.
+    /// Порт `DropValidator.canDrop` для существа: не SOLID, своя `OWNABLE`-земля;
+    /// рабочий — ещё ничейная/нейтральная земля без воды и лавы.
+    fn creature_can_be_dropped(&self, tile: (u16, u16), worker: bool, player_id: u8) -> bool {
+        let Some(state) = self.tile(tile.0, tile.1) else {
+            return false;
+        };
+        let flags = self
+            .hand_catalog
+            .terrain_flags
+            .get(&state.terrain_id)
+            .copied()
+            .unwrap_or(0);
+        if flags & terrain_flag::SOLID != 0 {
+            return false;
+        }
+        // `tool` (Hero Toolbox) не моделируется: возврат на Hero Lair пропущен.
+        if state.owner_id == player_id && flags & terrain_flag::OWNABLE != 0 {
+            return true;
+        }
+        if worker {
+            let unclaimed = flags & terrain_flag::OWNABLE == 0
+                || state.owner_id == super::NEUTRAL_PLAYER_ID;
+            return unclaimed
+                && flags & terrain_flag::WATER == 0
+                && flags & terrain_flag::LAVA == 0;
+        }
+        false
+    }
+
+    /// Сбросить существо из руки на тайл карты. Владелец — локальный игрок.
     pub fn drop_hand_creature_at(&mut self, id: WorldCreatureId, tile: (u16, u16)) -> bool {
+        self.drop_hand_creature_at_for_player(id, tile, KEEPER1_ID as u8)
+    }
+
+    /// Порт `GameWorldController.drop` для существа с проверками
+    /// `DropValidator.canDrop`/`isBlocked`.
+    pub fn drop_hand_creature_at_for_player(
+        &mut self,
+        id: WorldCreatureId,
+        tile: (u16, u16),
+        player_id: u8,
+    ) -> bool {
         if tile.0 >= self.width || tile.1 >= self.height {
             return false;
         }
-        let Some(creature) = self.creatures.get_mut(id.0) else { return false };
+        let Some(creature) = self.creatures.get(id.0) else { return false };
         if !creature.hand_carried {
+            return false;
+        }
+        let worker = creature.worker;
+        if !self.creature_can_be_dropped(tile, worker, player_id) {
+            return false;
+        }
+        // Не-рабочего нельзя ставить в центральные 3×3 Сердца; дверь —
+        // запрет для всех (общий `isBlocked`).
+        if self.drop_is_blocked(tile, !worker) {
             return false;
         }
         let owner_id = creature.owner_id;
         let creature_id = creature.creature_id;
+        let creature = &mut self.creatures[id.0];
         creature.pose.position = [f32::from(tile.0), f32::from(tile.1)];
         creature.hand_carried = false;
         // Порт `CreatureController.dropCreature`: статистика сбросов.
@@ -761,5 +821,123 @@ impl World {
                 creature.steering = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl World {
+    /// Синтетическое существо для тестов правил руки: без каталога и `things`.
+    pub(crate) fn push_test_creature(
+        &mut self,
+        position: [f32; 2],
+        owner_id: u8,
+        worker: bool,
+        can_be_picked_up: bool,
+    ) -> WorldCreatureId {
+        let id = WorldCreatureId(self.creatures.len());
+        self.creatures.push(WorldCreature {
+            creature_id: 1,
+            owner_id,
+            level: 1,
+            height: 1.0,
+            experience: 0,
+            experience_to_next_level: 0,
+            experience_per_second: 0,
+            experience_per_tick_training: 0,
+            experience_work_time: None,
+            training_task: false,
+            training_started: false,
+            combat_pit_fighter: false,
+            trigger_id: None,
+            condition: CreatureCondition::Mobile,
+            dead_body_since: None,
+            removed: false,
+            health: Some(Health {
+                current: 100,
+                maximum: 100,
+            }),
+            gold: 0,
+            max_gold: 0,
+            efficiency: 100,
+            hand_carried: false,
+            slap_started_at: None,
+            slap_work_bonus: false,
+            slap_speed_until: None,
+            slap_damage: 0,
+            anger_slap: 0,
+            time_sleep: 0,
+            worker,
+            can_be_picked_up,
+            peaceful: false,
+            research_per_tick: 0,
+            mana_gen_prayer: 0,
+            mana_generation: 0,
+            call_to_arms: None,
+            manufacture_per_tick: 0,
+            decompose_value: 0,
+            torture_time_to_convert: 0.0,
+            possession_mana_cost: 0,
+            pose: Pose {
+                position,
+                rotation: 0.0,
+            },
+            base_speed: 1.0,
+            movement: Navigable {
+                owner_id,
+                can_move_diagonally: true,
+                can_fly: false,
+                can_walk_on_water: false,
+                can_walk_on_lava: false,
+                can_break_doors: false,
+            },
+            fighter: false,
+            navigation: None,
+            retry: None,
+            steering: None,
+            research_work: None,
+            research_job_picked_at: None,
+            ai_state: None,
+            recorded_state: None,
+            state_started_at: 0.0,
+            hunger: None,
+            hunger_fill: 0,
+            eat_work: None,
+            sleep: None,
+            lair_work: None,
+            pay: 0,
+            creature_pay: None,
+            pay_work: None,
+            motionless: 0.0,
+            dig_work: None,
+            worker_motionless: None,
+            worker_lost_task: false,
+            damage: None,
+            recuperating: None,
+            own_land_health_increase: 0,
+            dies_instantly: false,
+            mood: None,
+            mood_work: None,
+            mood_job: (f64::NEG_INFINITY, f64::NEG_INFINITY),
+            falling: false,
+            kill_player: None,
+            senses: None,
+            threat: 0,
+            fear: 0,
+            fearless: false,
+            run_speed: 0.0,
+            melee: super::combat::MeleeAttack {
+                damage: 0,
+                recharge: 0.0,
+                range: 0.0,
+                started_at: None,
+                swipe: false,
+            },
+            melee_hit: None,
+            unconscious_since: None,
+            attack_target: None,
+            attack_door: None,
+            back_off: None,
+        });
+        id
     }
 }
