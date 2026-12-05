@@ -273,8 +273,7 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                         check_null(&mut d, &body[0..8], 2)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
-                    target_type::PLAYER_DUNGEON_BREACHED
-                    | target_type::PLAYER_ENEMY_BREACHED => {
+                    target_type::PLAYER_DUNGEON_BREACHED | target_type::PLAYER_ENEMY_BREACHED => {
                         d_u8(&mut d, &mut common.data, "playerId")?; // 0 = Any
                         check_null(&mut d, &body[0..8], 7)?;
                     }
@@ -636,7 +635,10 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     }
                 }
 
-                Trigger::Action(TriggerAction { common, action_type: t })
+                Trigger::Action(TriggerAction {
+                    common,
+                    action_type: t,
+                })
             }
             unknown_tag => {
                 reader.skip(tag[1] as usize)?;

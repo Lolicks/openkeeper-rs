@@ -252,7 +252,11 @@ mod tests {
         let mut ids = HashSet::new();
         for &misc_type in MiscType::ALL {
             assert_eq!(MiscType::from_value(misc_type.value()), Some(misc_type));
-            assert!(ids.insert(misc_type.value()), "duplicate id {}", misc_type.value());
+            assert!(
+                ids.insert(misc_type.value()),
+                "duplicate id {}",
+                misc_type.value()
+            );
         }
     }
 
@@ -269,7 +273,10 @@ mod tests {
         assert_eq!(MiscType::MineGoldHealth.value(), 7);
         assert_eq!(MiscType::GoldMinedFromGems.value(), 20);
         assert_eq!(MiscType::WorkerFullGoldMargin.value(), 74);
-        assert_eq!(MiscType::TimeBeforeDungeonHeartConstructionBegins.value(), 218);
+        assert_eq!(
+            MiscType::TimeBeforeDungeonHeartConstructionBegins.value(),
+            218
+        );
         assert_eq!(MiscType::MaximumManaThreshold.value(), 222);
         assert_eq!(MiscType::LevelRating.value(), 241);
         assert_eq!(MiscType::AverageTime.value(), 242);

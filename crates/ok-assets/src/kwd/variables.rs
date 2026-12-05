@@ -353,7 +353,8 @@ pub fn read_variables(
                     value: reader.read_i32()?,
                     level: reader.read_i32()?,
                 };
-                vars.creature_first_person_statistics.insert(stats.stat_id, stats);
+                vars.creature_first_person_statistics
+                    .insert(stats.stat_id, stats);
             }
             var_id::PLAYER_ALLIANCE => {
                 vars.player_alliances.push(PlayerAlliance {
@@ -422,7 +423,9 @@ mod tests {
         );
 
         assert_eq!(
-            vars.misc(MiscType::MaximumManaThreshold).unwrap().get_value(),
+            vars.misc(MiscType::MaximumManaThreshold)
+                .unwrap()
+                .get_value(),
             200_000.0
         );
         assert!(vars.misc(MiscType::ClaimTileHealth).is_none());

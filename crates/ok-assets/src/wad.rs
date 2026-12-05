@@ -384,6 +384,29 @@ mod tests {
         assert_eq!(decompress_file_data(&window, "test").unwrap(), b"ABCDABC");
     }
 
+    #[test]
+    fn decompress_medium_window_reference() {
+        // 4 литерала 'ABCD' (ветка «конец/литералы»), затем средняя ссылка
+        // flag=0x80, tmp=0, tmp2=3 → k = j - 3 - 1 = 0, копируется 4 байта.
+        let src = [
+            0x00, 0x00, 0x00, 0x00, 0x08, 0xE0, b'A', b'B', b'C', b'D', 0x80, 0x00, 0x03,
+        ];
+        assert_eq!(decompress_file_data(&src, "test").unwrap(), b"ABCDABCD");
+    }
+
+    #[test]
+    fn decompress_long_window_reference() {
+        // Те же 4 литерала, затем длинная ссылка flag=0xC0 с окном от dest[0];
+        // tmp3=3 → 8 копий, итого 12 байт.
+        let src = [
+            0x00, 0x00, 0x00, 0x00, 0x0C, 0xE0, b'A', b'B', b'C', b'D', 0xC0, 0x00, 0x03, 0x03,
+        ];
+        assert_eq!(
+            decompress_file_data(&src, "test").unwrap(),
+            b"ABCDABCDABCD"
+        );
+    }
+
     /// Собрать минимальный WAD в памяти: заголовок, таблица, имена, данные.
     ///
     /// Имена повторяют `WadFile`: путь наследуется следующими записями, если у

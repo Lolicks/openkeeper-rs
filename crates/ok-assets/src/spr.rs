@@ -134,3 +134,56 @@ impl SprFile {
         Ok(SprFile { frames })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spr_file(width: u16, height: u16, rle: &[u8]) -> Vec<u8> {
+        let data_offset = 8 + 8; // заголовок (8) + одна запись (8)
+        let mut out = Vec::new();
+        out.extend_from_slice(b"PSFB");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out.extend_from_slice(&(data_offset as u32).to_le_bytes());
+        out.extend_from_slice(rle);
+        out
+    }
+
+    #[test]
+    fn parses_frame_and_palette_rgba() {
+        // RLE: 2 пикселя — сначала счётчик 2, затем цвета палитры 5 и 6,
+        // затем 0 (переход на новую строку, y становится равен height).
+        let file = spr_file(2, 1, &[2, 5, 6, 0]);
+        let spr = SprFile::parse(&file).unwrap();
+        assert_eq!(spr.frames.len(), 1);
+        let frame = &spr.frames[0];
+        assert_eq!((frame.width, frame.height), (2, 1));
+        // PALETTE[5] = 0xFF800080, PALETTE[6] = 0xFF008080 → RGBA.
+        assert_eq!(&frame.pixels[0..4], &[0x80, 0x00, 0x80, 0xFF]);
+        assert_eq!(&frame.pixels[4..8], &[0x00, 0x80, 0x80, 0xFF]);
+    }
+
+    #[test]
+    fn transparent_skip_does_not_paint() {
+        // 0xFE >= 0x80: x += (0xFE ^ 0xFF) + 1 = 2, затем 0 завершает строку.
+        let file = spr_file(1, 1, &[0xFE, 0]);
+        let spr = SprFile::parse(&file).unwrap();
+        assert_eq!(spr.frames[0].pixels, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn palette_matches_java_endpoints() {
+        assert_eq!(PALETTE.len(), 256);
+        assert_eq!(PALETTE[0], 0xFF00_0000);
+        assert_eq!(PALETTE[255], 0xFFFF_FFFF);
+        assert_eq!(PALETTE[5], 0xFF80_0080);
+        assert_eq!(PALETTE[6], 0xFF00_8080);
+    }
+
+    #[test]
+    fn rejects_bad_tag() {
+        assert!(matches!(SprFile::parse(b"NOPE"), Err(SprError::BadTag(_))));
+    }
+}

@@ -146,6 +146,7 @@ pub struct Dk2TextureDecoder {
 }
 
 /// Результат декодирования: пиксели в обычном `0xAARRGGBB`.
+#[derive(Debug)]
 pub struct DecodedTexture {
     pub width: u32,
     pub height: u32,
@@ -654,6 +655,140 @@ impl Dk2TextureDecoder {
         }
     }
 
+    /// Порт `LoadingScreenTextureDecoder.decompress_block`.
+    ///
+    /// Ключевая особенность Java: при `alphaFlag == true` пиксели вообще не
+    /// записываются (в коде стоит закомментированный `dkabort`), поэтому
+    /// изображение остаётся нулевым (прозрачным).
+    fn decompress_block_loading(
+        &mut self,
+        out: &mut [u32],
+        out_start: usize,
+        stride: usize,
+        alpha_flag: bool,
+    ) {
+        let mut bs_pos = self.bs_index;
+        let red = self.bs_read(bs_pos, 8) as i32;
+        self.bs_index = self.prepare_decompress(red, bs_pos + 8);
+        for i in 0..8usize {
+            Self::decompress_func1(&self.decompress2_chunk, i * 8, &mut self.decompress3_chunk, i);
+        }
+        for i in 0..8usize {
+            Self::decompress_func2(&self.decompress3_chunk, i * 9, &mut self.decompress4_chunk, i * 64);
+        }
+        bs_pos = self.bs_index;
+
+        let green = self.bs_read(bs_pos, 8) as i32;
+        self.bs_index = self.prepare_decompress(green, bs_pos + 8);
+        for i in 0..8usize {
+            Self::decompress_func1(&self.decompress2_chunk, i * 8, &mut self.decompress3_chunk, i);
+        }
+        for i in 0..8usize {
+            Self::decompress_func2(
+                &self.decompress3_chunk,
+                i * 9,
+                &mut self.decompress4_chunk,
+                i * 64 + 9,
+            );
+        }
+        bs_pos = self.bs_index;
+
+        let blue = self.bs_read(bs_pos, 8) as i32;
+        self.bs_index = self.prepare_decompress(blue, bs_pos + 8);
+        for i in 0..8usize {
+            Self::decompress_func1(&self.decompress2_chunk, i * 8, &mut self.decompress3_chunk, i);
+        }
+        for i in 0..8usize {
+            Self::decompress_func2(
+                &self.decompress3_chunk,
+                i * 9,
+                &mut self.decompress4_chunk,
+                i * 64 + 18,
+            );
+        }
+        bs_pos = self.bs_index;
+
+        if alpha_flag {
+            let alpha = self.bs_read(bs_pos, 8) as i32;
+            self.bs_index = self.prepare_decompress(alpha, bs_pos + 8);
+            for i in 0..8usize {
+                Self::decompress_func1(&self.decompress2_chunk, i * 8, &mut self.decompress3_chunk, i);
+            }
+            for i in 0..8usize {
+                Self::decompress_func2(
+                    &self.decompress3_chunk,
+                    i * 9,
+                    &mut self.decompress4_chunk,
+                    i * 64 + 27,
+                );
+            }
+            // Java: пиксели не пишутся.
+            return;
+        }
+
+        let inp = &self.decompress4_chunk;
+        let mut out_pos = out_start;
+        let mut inp_pos = 0usize;
+        for _j in 0..8 {
+            for i in 0..8usize {
+                let r = inp[inp_pos + i];
+                let g = inp[inp_pos + i + 18];
+                let b = inp[inp_pos + i + 9];
+                // Java value = r | g<<16 | b<<8 | 0xFF000000, little-endian
+                // [r, b, g, a] → ImageUtil: R=r, G=b, B=g.
+                let value = Self::pack_argb(r >> 16, g >> 16, b >> 16, 0, false);
+                if out_pos + i < out.len() {
+                    out[out_pos + i] = value;
+                }
+            }
+            out_pos += stride;
+            inp_pos += 64;
+        }
+    }
+
+    /// Порт `LoadingScreenFile`/`LoadingScreenTextureDecoder`: `.444`-снимки.
+    pub fn dd_texture_loading(
+        &mut self,
+        buf: Vec<u64>,
+        width: u32,
+        height: u32,
+        alpha_flag: bool,
+    ) -> Result<DecodedTexture, TextureError> {
+        let stride = (width as usize) * 4;
+        let mut out = vec![0u32; (width as usize) * (height as usize)];
+
+        self.bs = buf;
+        self.bs_index = 0;
+        self.bs_red = 0;
+        self.bs_green = 0;
+        self.bs_blue = 0;
+        self.bs_alpha = 0;
+
+        let mut y = 0u32;
+        while y < height {
+            let mut x = 0u32;
+            while x < width {
+                let start = (y as usize) * stride + (x as usize) * 4;
+                let px_stride = stride / 4;
+                let slice_start = start / 4;
+                // Java в LoadingScreenTextureDecoder проверяет каждую запись
+                // (`pos <= limit - 4`) и молча пропускает выход за границу,
+                // поэтому неполный блок внизу не является ошибкой.
+                let (_, tail) = out.split_at_mut(slice_start);
+                self.decompress_block_loading(tail, 0, px_stride, alpha_flag);
+                x += 8;
+            }
+            y += 8;
+        }
+
+        Ok(DecodedTexture {
+            width,
+            height,
+            alpha_flag,
+            pixels: out,
+        })
+    }
+
     /// Порт `dd_texture(long[] buf, int stride, int width, int height, boolean alphaFlag)`.
     pub fn dd_texture(
         &mut self,
@@ -791,6 +926,41 @@ impl EngineTexturesFile {
     }
 }
 
+/// Порт `LoadingScreenFile`: заголовок `.444` + DCT-декодирование.
+#[derive(Debug)]
+pub struct LoadingScreenFile {
+    pub width: u16,
+    pub height: u16,
+    pub alpha_flag: bool,
+    pub image: DecodedTexture,
+}
+
+impl LoadingScreenFile {
+    /// Порт `LoadingScreenFile(byte[])`.
+    pub fn parse(data: &[u8]) -> Result<Self, TextureError> {
+        let mut r = ByteReader::new(data);
+        let width = r.read_u16()?;
+        let height = r.read_u16()?;
+        let flags = r.read_u32()?;
+        let alpha_flag = (flags as u64 >> 7) != 0;
+
+        let count = r.remaining() / 4;
+        let mut buf = Vec::with_capacity(count);
+        for _ in 0..count {
+            buf.push(r.read_u32()? as u64);
+        }
+
+        let mut decoder = Dk2TextureDecoder::new();
+        let image = decoder.dd_texture_loading(buf, width as u32, height as u32, alpha_flag)?;
+        Ok(Self {
+            width,
+            height,
+            alpha_flag,
+            image,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,5 +1003,83 @@ mod tests {
             &[16, 9, 2, 1, 8, 0x00040102]
         );
         assert_eq!(DC_CONTROL_TABLE[223], 0x00101c01);
+    }
+
+    fn loading_screen(width: u16, height: u16, flags: u32, words: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&vec![0u8; words * 4]);
+        out
+    }
+
+    #[test]
+    fn loading_screen_without_alpha_is_opaque_black() {
+        let file = LoadingScreenFile::parse(&loading_screen(8, 8, 0, 4)).unwrap();
+        assert_eq!((file.width, file.height), (8, 8));
+        assert!(!file.alpha_flag);
+        assert_eq!(file.image.pixels.len(), 64);
+        assert!(file.image.pixels.iter().all(|&p| p == 0xFF00_0000));
+    }
+
+    #[test]
+    fn loading_screen_partial_bottom_block_is_not_an_error() {
+        // Высота 300, как у реального .444: Java молча пропускает записи
+        // за пределом буфера, а не падает.
+        let file = LoadingScreenFile::parse(&loading_screen(16, 12, 0, 4)).unwrap();
+        assert_eq!(file.image.pixels.len(), 16 * 12);
+        assert!(file.image.pixels.iter().all(|&p| p == 0xFF00_0000));
+    }
+
+    #[test]
+    fn loading_screen_with_alpha_writes_no_pixels_like_java() {
+        // Java при alphaFlag не заполняет выходной буфер (закомментированный
+        // dkabort), поэтому остаются нули.
+        let file = LoadingScreenFile::parse(&loading_screen(8, 8, 1 << 7, 4)).unwrap();
+        assert!(file.alpha_flag);
+        assert!(file.image.pixels.iter().all(|&p| p == 0));
+    }
+
+    #[test]
+    fn engine_textures_dir_dat_pair_matches_java_layout() {
+        let dir_path = std::env::temp_dir().join(format!("ok-engine-{}.dir", std::process::id()));
+        let dat_path = dir_path.with_extension("dat");
+
+        let name = b"Foo\\Bar\0";
+        let mut entries = Vec::new();
+        entries.extend_from_slice(name);
+        entries.extend_from_slice(&0u32.to_le_bytes()); // offset в .dat
+
+        let mut dir = Vec::new();
+        dir.extend_from_slice(b"TCHC");
+        dir.extend_from_slice(&(entries.len() as i32).to_le_bytes()); // size
+        dir.extend_from_slice(&4i32.to_le_bytes()); // version
+        dir.extend_from_slice(&1u32.to_le_bytes()); // numberOfEntries
+        dir.extend_from_slice(&entries);
+
+        let mut dat = Vec::new();
+        dat.extend_from_slice(&8u32.to_le_bytes()); // resX
+        dat.extend_from_slice(&8u32.to_le_bytes()); // resY
+        dat.extend_from_slice(&8u32.to_le_bytes()); // size (отсюда: size - 8)
+        dat.extend_from_slice(&4u16.to_le_bytes()); // sResX
+        dat.extend_from_slice(&4u16.to_le_bytes()); // sResY
+        dat.extend_from_slice(&0x80u32.to_le_bytes()); // alphaFlag (бит 7)
+
+        std::fs::write(&dir_path, dir).unwrap();
+        std::fs::write(&dat_path, dat).unwrap();
+
+        let file = EngineTexturesFile::open(&dat_path).unwrap();
+        assert_eq!(file.entries.len(), 1);
+        let e = &file.entries[0];
+        assert_eq!(e.name, "Foo/Bar");
+        assert_eq!((e.res_x, e.res_y), (8, 8));
+        assert_eq!(e.size, 0);
+        assert_eq!((e.s_res_x, e.s_res_y), (4, 4));
+        assert!(e.alpha_flag);
+        assert_eq!(e.data_start_location, 20);
+
+        std::fs::remove_file(&dir_path).ok();
+        std::fs::remove_file(&dat_path).ok();
     }
 }

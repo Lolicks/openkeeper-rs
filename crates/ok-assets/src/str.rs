@@ -57,10 +57,15 @@ impl MbToUniFile {
         let rest = r.read_bytes(r.remaining())?;
 
         let threshold = 255usize - single_count as usize;
-        let count = (((count1 as usize - 1) + 257) * 255) - threshold * 254 + count2 as usize;
+        // Java: short/int арифметика; считаем в i64, чтобы не паниковать на
+        // вырожденных значениях, и приводим к usize.
+        let count = ((((count1 as i64) - 1) + 257) * 255)
+            - (threshold as i64) * 254
+            + count2 as i64;
+        let count = count.max(0) as usize;
 
-        // Java: ByteBuffer.asCharBuffer() — big-endian по умолчанию;
-        // здесь данные файла little-endian (нативный порядок игры)
+        // Java: ByteBuffer.asCharBuffer() на буфере, который ResourceChunkReader
+        // создаёт как LITTLE_ENDIAN, поэтому char-ы читаются как UTF-16LE.
         let mut chars = Vec::with_capacity(rest.len() / 2);
         for pair in rest.chunks_exact(2) {
             chars.push(u16::from_le_bytes([pair[0], pair[1]]));
@@ -85,6 +90,16 @@ impl MbToUniFile {
     pub fn character(&self, index: usize) -> char {
         if index < self.count {
             if let Some(c) = self.chars.get(index) {
+                return char::from_u32(*c as u32).unwrap_or('\0');
+            }
+        }
+        '\0'
+    }
+
+    /// `getCharacter` с индексом как в Java (`int`, может быть отрицательным).
+    fn character_at(&self, index: i64) -> char {
+        if index >= 0 && (index as usize) < self.count {
+            if let Some(c) = self.chars.get(index as usize) {
                 return char::from_u32(*c as u32).unwrap_or('\0');
             }
         }
@@ -139,20 +154,16 @@ impl StrFile {
         let mut entries = BTreeMap::new();
         for (i, offset) in offsets.iter().enumerate() {
             let start = offset + STR_HEADER_SIZE;
-            let end = if i < sorted.len() - 1 {
-                // Длина до следующей записи (по отсортированным смещениям)
-                let pos = sorted
-                    .binary_search(offset)
-                    .unwrap_or_else(|_| sorted.len());
-                if pos + 1 < sorted.len() {
-                    sorted[pos + 1] + STR_HEADER_SIZE
-                } else {
-                    data.len()
-                }
+            // Java: j = Collections.binarySearch(sorted, offsets[i]);
+            // длина считается до следующего смещения по ОТСОРТИРОВАННОЙ копии,
+            // а не по индексу текущей записи (смещения в немецком не отсортированы).
+            let pos = sorted.binary_search(offset).unwrap_or(0);
+            let end = if pos < sorted.len() - 1 {
+                sorted[pos + 1] + STR_HEADER_SIZE
             } else {
                 data.len()
-            };
-            let end = end.min(data.len());
+            }
+            .min(data.len());
             if start >= end {
                 entries.insert(i, String::new());
                 continue;
@@ -221,18 +232,29 @@ fn decode_entry(codepage: &MbToUniFile, data: &[u8]) -> Option<String> {
 }
 
 /// Порт `decodeChunk`: байты → символы через кодовую страницу, экранирование.
+///
+/// Многобайтовый символ занимает ДВА байта: второй читается внутри той же
+/// итерации (Java `chunk.get()`), а не на следующем шаге.
 fn decode_chunk(codepage: &MbToUniFile, chunk: &[u8]) -> String {
     let mut buffer = String::with_capacity(chunk.len());
-    for &b in chunk {
-        let mut code_page_index = b as usize; // toUnsignedByte
-        code_page_index = code_page_index.saturating_sub(1);
-        if code_page_index >= codepage.threshold() {
-            code_page_index = code_page_index * 255
-                - codepage.threshold() * 254
-                + (b as usize).saturating_sub(1);
+    let threshold = codepage.threshold() as i64;
+    let mut i = 0usize;
+    while i < chunk.len() {
+        let first = chunk[i] as i64;
+        i += 1;
+        let mut code_page_index = first - 1;
+        if code_page_index >= threshold {
+            // Java прочитал бы здесь следующий байт; на усечённом потоке
+            // (BufferUnderflowException) просто прекращаем декодирование.
+            let Some(&second) = chunk.get(i) else {
+                break;
+            };
+            i += 1;
+            code_page_index =
+                (code_page_index * 255) - threshold * 254 + (second as i64) - 1;
         }
 
-        let mut character = codepage.character(code_page_index);
+        let mut character = codepage.character_at(code_page_index);
 
         // Экранирование
         if character == '%' {
@@ -248,4 +270,119 @@ fn decode_chunk(codepage: &MbToUniFile, chunk: &[u8]) -> String {
         buffer.push(character);
     }
     buffer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Кодовая страница с threshold = 5 (single_count = 250): индексы 0..4
+    /// однобайтовые, начиная с 5 — двухбайтовые.
+    fn codepage() -> MbToUniFile {
+        let chars: [u16; 12] = [
+            b'A' as u16,
+            b'%' as u16,
+            b'\\' as u16,
+            b'\n' as u16,
+            b'B' as u16,
+            0x042F, // Я, индекс 5
+            0x0416, // Ж, индекс 6
+            0x0414, // Д, индекс 7
+            0x0415, // Е, индекс 8
+            0x0421, // С, индекс 9
+            0x0442, // т, индекс 10
+            b'z' as u16,
+        ];
+        let mut data = Vec::new();
+        data.extend_from_slice(b"BFMU");
+        data.push(250); // singleCount → threshold = 5
+        data.push(0); // unknown1
+        data.push(1); // count1
+        data.push(0); // count2
+        for c in chars {
+            data.extend_from_slice(&c.to_le_bytes());
+        }
+        MbToUniFile::parse(&data).unwrap()
+    }
+
+    fn string_chunk(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let word = ((bytes.len() as u32) << 8) | CHUNK_TYPE_STRING;
+        out.extend_from_slice(&word.to_le_bytes());
+        out.extend_from_slice(bytes);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn param_chunk(length: u32) -> Vec<u8> {
+        let word = (length << 8) | CHUNK_TYPE_PARAM;
+        word.to_le_bytes().to_vec()
+    }
+
+    #[test]
+    fn mb_to_uni_threshold_count_and_chars() {
+        let cp = codepage();
+        assert_eq!(cp.threshold(), 5);
+        assert_eq!(cp.character(0), 'A');
+        assert_eq!(cp.character(5), 'Я');
+    }
+
+    #[test]
+    fn decode_chunk_reads_two_bytes_for_multibyte() {
+        let cp = codepage();
+        // (6 - 1) * 255 - 5 * 254 + (1 - 1) = 5 → 'Я'
+        assert_eq!(decode_chunk(&cp, &[6, 1]), "Я");
+        // (6 - 1) * 255 - 5 * 254 + (6 - 1) = 10 → 'т'
+        assert_eq!(decode_chunk(&cp, &[6, 6]), "т");
+        // Однобайтовые: 1 → 'A', 2 → '%'. Java добавляет '%' дважды:
+        // сначала в ветке экранирования, затем общим append.
+        assert_eq!(decode_chunk(&cp, &[1, 2]), "A%%");
+    }
+
+    #[test]
+    fn decode_entry_handles_string_param_end_and_alignment() {
+        let cp = codepage();
+        let mut data = string_chunk(&[1, 2]); // "A%"
+        data.extend_from_slice(&param_chunk(9)); // "%10"
+        data.extend_from_slice(&string_chunk(&[6, 1])); // "Я"
+        data.extend_from_slice(&0u32.to_le_bytes()); // END
+        assert_eq!(decode_entry(&cp, &data).unwrap(), "A%%%10Я");
+    }
+
+    #[test]
+    fn parses_str_file_and_ignores_unsorted_offsets() {
+        let cp = codepage();
+        // Область данных начинается с файлового смещения 12. Две записи:
+        // offset 8 (пустая, 4 байта) и offset 12 ("A", 12 байт).
+        let entry_at_8 = 0u32.to_le_bytes().to_vec(); // один END-чанк
+        let entry_at_12 = {
+            let mut e = string_chunk(&[1]); // "A"
+            e.extend_from_slice(&0u32.to_le_bytes());
+            e
+        };
+
+        let mut data = Vec::new();
+        data.extend_from_slice(b"BFST");
+        data.extend_from_slice(&0u32.to_le_bytes()); // file id
+        data.extend_from_slice(&2u32.to_le_bytes()); // offsets count
+        // Намеренно не по порядку: запись с offset 12 идёт первой.
+        data.extend_from_slice(&12u32.to_le_bytes());
+        data.extend_from_slice(&8u32.to_le_bytes());
+        data.extend_from_slice(&entry_at_8);
+        data.extend_from_slice(&entry_at_12);
+
+        let file = StrFile::parse(&cp, &data).unwrap();
+        assert_eq!(file.entries.get(&0).map(String::as_str), Some("A"));
+        assert_eq!(file.entries.get(&1).map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn end_chunk_with_nonzero_length_is_an_error() {
+        let cp = codepage();
+        let word = (1u32 << 8) | CHUNK_TYPE_END;
+        let data = word.to_le_bytes().to_vec();
+        assert!(decode_entry(&cp, &data).is_none());
+    }
 }

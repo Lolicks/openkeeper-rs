@@ -182,6 +182,20 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("sfxmap") => match rest.get(1) {
+            Some(f) => cmd_sfxmap(Path::new(f)),
+            None => {
+                eprintln!("Использование: openkeeper-rs sfxmap <*SFX.map>");
+                ExitCode::FAILURE
+            }
+        },
+        Some("loadingscreen") => match rest.get(1) {
+            Some(f) => cmd_loadingscreen(Path::new(f)),
+            None => {
+                eprintln!("Использование: openkeeper-rs loadingscreen <файл.444>");
+                ExitCode::FAILURE
+            }
+        },
         Some("sf") => match rest.get(1) {
             Some(f) => cmd_sf(Path::new(f)),
             None => {
@@ -238,7 +252,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Использование:\n  openkeeper-rs [--dk2 <путь>] [команда]\n\nКоманды:\n  (без команды)      отчёт по EngineTextures.WAD из установки DK2\n  list <wad>         список содержимого архива\n  extract <wad> <имя> <файл>\n  extract-all <wad> <папка>\n  sdt <файл.sdt>     список записей SDT-архива\n  bankmap <*.map>    список архивов *BANK.map\n  sf <файл.sf2>      дерево чанков SoundFont 2\n  research <уровень.kwd> [<x> <y> <очки>...]\n  research-replay <уровень.kwd> <игрок> <секунды> <seed>\n  navigation <уровень.kwd> <игрок> <x1> <y1> <x2> <y2> [...]"
+        "Использование:\n  openkeeper-rs [--dk2 <путь>] [команда]\n\nКоманды:\n  (без команды)      отчёт по EngineTextures.WAD из установки DK2\n  list <wad>         список содержимого архива\n  extract <wad> <имя> <файл>\n  extract-all <wad> <папка>\n  sdt <файл.sdt>     список записей SDT-архива\n  bankmap <*.map>    список архивов *BANK.map\n  sfxmap <*.map>     дерево *SFX.map\n  loadingscreen <файл.444>\n  sf <файл.sf2>      дерево чанков SoundFont 2\n  research <уровень.kwd> [<x> <y> <очки>...]\n  research-replay <уровень.kwd> <игрок> <секунды> <seed>\n  navigation <уровень.kwd> <игрок> <x1> <y1> <x2> <y2> [...]"
     );
     ExitCode::FAILURE
 }
@@ -1048,7 +1062,7 @@ fn cmd_kmf(wad_path: &Path) -> ExitCode {
         }
     }
     println!(
-        "KMF из {}: meshes={anims}={anims} meshes={meshes} grops={grops} ошибок={errors} треугольников={total_tris} вершин={total_verts}",
+        "KMF из {}: anims={anims} meshes={meshes} grops={grops} ошибок={errors} треугольников={total_tris} вершин={total_verts}",
         wad_path.display()
     );
     if let Some(ex) = example {
@@ -1313,6 +1327,92 @@ fn cmd_bankmap(path: &Path) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+/// Список вложенных записей *SFX.map.
+fn cmd_sfxmap(path: &Path) -> ExitCode {
+    let map = match ok_assets::sound::SfxMapFile::open(path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("Не удалось прочитать {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let groups: usize = map.entries.iter().map(|e| e.groups.len()).sum();
+    let ees: usize = map
+        .entries
+        .iter()
+        .flat_map(|e| &e.groups)
+        .map(|g| g.entries.len())
+        .sum();
+    let sounds: usize = map
+        .entries
+        .iter()
+        .flat_map(|e| &e.groups)
+        .flat_map(|g| &g.entries)
+        .map(|ee| ee.sounds.len())
+        .sum();
+    println!(
+        "{}: entries={} groups={} ee={} sounds={}",
+        path.display(),
+        map.entries.len(),
+        groups,
+        ees,
+        sounds
+    );
+    for (i, entry) in map.entries.iter().enumerate() {
+        println!(
+            "  [{i}] groups={} min={} max={} scale={}",
+            entry.groups.len(),
+            entry.min_distance,
+            entry.max_distance,
+            entry.scale
+        );
+        for (j, group) in entry.groups.iter().enumerate() {
+            let data: usize = group
+                .entries
+                .iter()
+                .filter_map(|ee| ee.data.as_ref().map(|d| d.len()))
+                .sum();
+            println!(
+                "    group {j}: typeId={} ee={} data={}",
+                group.type_id,
+                group.entries.len(),
+                data
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Проверка `.444` loading screen: размеры, alpha, заполненность.
+fn cmd_loadingscreen(path: &Path) -> ExitCode {
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Не удалось прочитать {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    match ok_assets::textures::LoadingScreenFile::parse(&data) {
+        Ok(screen) => {
+            let non_zero = screen.image.pixels.iter().filter(|&&p| p != 0).count();
+            println!(
+                "{}: {}x{} alpha={} пикселей={} ненулевых={}",
+                path.display(),
+                screen.width,
+                screen.height,
+                screen.alpha_flag,
+                screen.image.pixels.len(),
+                non_zero
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Ошибка разбора {}: {e}", path.display());
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Дерево чанков SoundFont 2.

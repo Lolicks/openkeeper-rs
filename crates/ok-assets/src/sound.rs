@@ -6,6 +6,16 @@
 //! - `*.sf2` — SoundFont 2 (SFFile / SFChunk).
 //!
 //! Все форматы little-endian, строки — windows-1252.
+//!
+//! Отличие от Java (осознанное, см. отчёт о паритете): `SFChunk` в Java
+//! фактически не спускается во вложенные чанки — `readChunk(size)` уже
+//! сдвигает файловый указатель за тело, поэтому `isEOC` сразу истинен
+//! (`SFChunk.java:213-226`). Кроме того, `ConversionUtils.bits`
+//! (`ConversionUtils.java:178-188`) извлекает биты, считая offset от бита 31,
+//! из-за чего все поля `SFModulator`/`SFGenerator` для 16-битных слов
+//! читаются нулями. Здесь реализован настоящий разбор дерева и корректное
+//! извлечение бит; это надмножество данных Java (потребитель Java-данных —
+//! `SoundExtractor` — только открывает файл «для интереса»).
 
 use std::fs;
 use std::path::Path;
@@ -342,6 +352,163 @@ impl BankMapFile {
         for entry in &mut entries {
             let length = r.read_u32()? as usize;
             entry.name = java_trim(&r.read_string(length)?).to_string();
+        }
+
+        Ok(Self {
+            unknown1,
+            unknown2,
+            entries,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SfxMapFile (SFX.map)
+// ---------------------------------------------------------------------------
+
+/// Порт `sound.sfx.SfxData`, 8 байт.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SfxData {
+    pub index: u32,
+    pub unknown2: [u8; 4],
+}
+
+/// Порт `sound.sfx.SfxSoundEntry`, 16 байт.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SfxSoundEntry {
+    /// 1-based entry id in *.SDT file.
+    pub index: u32,
+    pub unknown1: u32,
+    pub unknown2: u32,
+    /// 1-based archive id in *BANK.map file.
+    pub archive_id: u32,
+}
+
+/// Порт `sound.sfx.SfxEEEntry`, 42 байта заголовка + массивы.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SfxEEEntry {
+    pub end_pointer_position: i32,
+    pub unknown: [u8; 26],
+    pub data_pointer_next: i32,
+    pub sounds: Vec<SfxSoundEntry>,
+    /// Java: `null`, если count == 0.
+    pub data: Option<Vec<SfxData>>,
+}
+
+/// Порт `sound.sfx.SfxGroupEntry`, 20 байт заголовка + записи.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SfxGroupEntry {
+    pub type_id: u32,
+    pub unknown1: u32,
+    pub unknown2: u32,
+    pub unknown3: u32,
+    pub entries: Vec<SfxEEEntry>,
+}
+
+/// Порт `sound.sfx.SfxMapFileEntry`, 24 байта заголовка + группы.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SfxMapFileEntry {
+    pub unknown1: u32,
+    pub unknown2: u16,
+    pub unknown3: u16,
+    pub min_distance: f32,
+    pub max_distance: f32,
+    pub scale: f32,
+    pub groups: Vec<SfxGroupEntry>,
+}
+
+/// Порт `sound.sfx.SfxMapFile` (`*SFX.map`).
+#[derive(Debug, Clone, Default)]
+pub struct SfxMapFile {
+    /// Java хранит `int`; значения не используются.
+    pub unknown1: i32,
+    pub unknown2: i32,
+    pub entries: Vec<SfxMapFileEntry>,
+}
+
+const SFX_MAP_HEADER_ID: [u32; 4] = [0xE9612C00, 0x11D231D0, 0xB00009B4, 0x03F293C9];
+
+impl SfxMapFile {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, SoundError> {
+        Ok(Self::parse(&fs::read(path)?)?)
+    }
+
+    /// Порт `SfxMapFile(Path)`.
+    pub fn parse(data: &[u8]) -> Result<Self, SoundError> {
+        let mut r = ByteReader::new(data);
+
+        for id in SFX_MAP_HEADER_ID {
+            if r.read_u32()? != id {
+                return Err(SoundError::InvalidHeader("SFX.map"));
+            }
+        }
+        let unknown1 = r.read_i32()?;
+        let unknown2 = r.read_i32()?;
+        let count = r.read_u32()? as usize;
+
+        // 24 байта на запись.
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let groups_count = r.read_u32()? as usize;
+            entries.push(SfxMapFileEntry {
+                unknown1: r.read_u32()?,
+                unknown2: r.read_u16()?,
+                unknown3: r.read_u16()?,
+                min_distance: r.read_f32()?,
+                max_distance: r.read_f32()?,
+                scale: r.read_f32()?,
+                groups: vec![SfxGroupEntry::default(); groups_count],
+            });
+        }
+
+        // 20 байт на группу.
+        for entry in &mut entries {
+            for group in &mut entry.groups {
+                group.type_id = r.read_u32()?;
+                let ee_count = r.read_u32()? as usize;
+                group.unknown1 = r.read_u32()?;
+                group.unknown2 = r.read_u32()?;
+                group.unknown3 = r.read_u32()?;
+                group.entries = vec![SfxEEEntry::default(); ee_count];
+            }
+        }
+
+        // Заголовки EE, затем звуки и данные.
+        for entry in &mut entries {
+            for group in &mut entry.groups {
+                for ee in &mut group.entries {
+                    let sounds_count = r.read_u32()? as usize;
+                    let data_count = r.read_u32()? as usize;
+                    ee.end_pointer_position = r.read_i32()?;
+                    ee.unknown.copy_from_slice(r.read_bytes(26)?);
+                    ee.data_pointer_next = r.read_i32()?;
+                    ee.sounds = vec![SfxSoundEntry::default(); sounds_count];
+                    ee.data = if data_count != 0 {
+                        Some(vec![SfxData::default(); data_count])
+                    } else {
+                        None
+                    };
+                }
+            }
+        }
+
+        for entry in &mut entries {
+            for group in &mut entry.groups {
+                for ee in &mut group.entries {
+                    for sound in &mut ee.sounds {
+                        sound.index = r.read_u32()?;
+                        sound.unknown1 = r.read_u32()?;
+                        sound.unknown2 = r.read_u32()?;
+                        sound.archive_id = r.read_u32()?;
+                    }
+                    if let Some(data) = &mut ee.data {
+                        for item in data {
+                            item.index = r.read_u32()?;
+                            item.unknown2.copy_from_slice(r.read_bytes(4)?);
+                        }
+                    }
+                }
+            }
         }
 
         Ok(Self {
@@ -1410,6 +1577,129 @@ mod tests {
             BankMapFile::parse(&[]),
             Err(SoundError::Eof { .. })
         ));
+    }
+
+    fn sfx_map_fixture() -> Vec<u8> {
+        let mut out = Vec::new();
+        for id in SFX_MAP_HEADER_ID {
+            push_u32(&mut out, id);
+        }
+        push_u32(&mut out, 0); // unknown1
+        push_u32(&mut out, 0); // unknown2
+        push_u32(&mut out, 1); // entries count
+
+        // SfxMapFileEntry: 24 байта.
+        push_u32(&mut out, 1); // groups count
+        push_u32(&mut out, 7); // unknown1
+        push_u16(&mut out, 2); // unknown2
+        push_u16(&mut out, 3); // unknown3
+        out.extend_from_slice(&1.5f32.to_le_bytes());
+        out.extend_from_slice(&10.0f32.to_le_bytes());
+        out.extend_from_slice(&0.25f32.to_le_bytes());
+
+        // SfxGroupEntry: 20 байт.
+        push_u32(&mut out, 36); // typeId
+        push_u32(&mut out, 1); // EE count
+        push_u32(&mut out, 11);
+        push_u32(&mut out, 12);
+        push_u32(&mut out, 13);
+
+        // SfxEEEntry: 42 байта.
+        push_u32(&mut out, 2); // sounds count
+        push_u32(&mut out, 1); // data count
+        push_u32(&mut out, (-1i32) as u32); // end_pointer_position
+        out.extend_from_slice(&[0xAB; 26]); // unknown
+        push_u32(&mut out, 123); // data_pointer_next
+
+        // SfxSoundEntry × 2 (16 байт).
+        for i in 0..2u32 {
+            push_u32(&mut out, i + 1);
+            push_u32(&mut out, 100 + i);
+            push_u32(&mut out, 200 + i);
+            push_u32(&mut out, 300 + i);
+        }
+
+        // SfxData × 1 (8 байт).
+        push_u32(&mut out, 42);
+        out.extend_from_slice(&[1, 2, 3, 4]);
+
+        out
+    }
+
+    #[test]
+    fn sfx_map_reads_nested_structure() {
+        let map = SfxMapFile::parse(&sfx_map_fixture()).unwrap();
+        assert_eq!(map.entries.len(), 1);
+
+        let entry = &map.entries[0];
+        assert_eq!(entry.unknown1, 7);
+        assert_eq!((entry.unknown2, entry.unknown3), (2, 3));
+        assert_eq!(entry.min_distance, 1.5);
+        assert_eq!(entry.max_distance, 10.0);
+        assert_eq!(entry.scale, 0.25);
+        assert_eq!(entry.groups.len(), 1);
+
+        let group = &entry.groups[0];
+        assert_eq!(group.type_id, 36);
+        assert_eq!((group.unknown1, group.unknown2, group.unknown3), (11, 12, 13));
+        assert_eq!(group.entries.len(), 1);
+
+        let ee = &group.entries[0];
+        assert_eq!(ee.end_pointer_position, -1);
+        assert_eq!(ee.unknown, [0xAB; 26]);
+        assert_eq!(ee.data_pointer_next, 123);
+        assert_eq!(ee.sounds.len(), 2);
+        assert_eq!(ee.sounds[1].index, 2);
+        assert_eq!(ee.sounds[1].archive_id, 301);
+        let data = ee.data.as_ref().unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0].index, 42);
+        assert_eq!(data[0].unknown2, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn sfx_map_rejects_bad_header() {
+        let mut data = sfx_map_fixture();
+        data[0] ^= 0xFF;
+        assert!(matches!(
+            SfxMapFile::parse(&data),
+            Err(SoundError::InvalidHeader("SFX.map"))
+        ));
+    }
+
+    #[test]
+    fn debug_real_sfx_map() {
+        let Ok(path) = std::env::var("SFX_DEBUG") else {
+            return;
+        };
+        let data = std::fs::read(path).unwrap();
+        let mut r = ByteReader::new(&data);
+        for _ in 0..4 {
+            r.read_u32().unwrap();
+        }
+        let _u1 = r.read_i32().unwrap();
+        let _u2 = r.read_i32().unwrap();
+        let count = r.read_u32().unwrap();
+        eprintln!("count={count}");
+        let mut total_groups = 0usize;
+        for i in 0..count {
+            let gc = r.read_u32().unwrap();
+            total_groups += gc as usize;
+            if i < 5 {
+                eprintln!("entry {i}: groups={gc}");
+            }
+            r.skip(4 + 2 + 2 + 12).unwrap();
+        }
+        eprintln!("total_groups={total_groups} pos={}", r.position());
+        for i in 0..total_groups {
+            let t = r.read_u32().unwrap();
+            let ec = r.read_u32().unwrap();
+            r.skip(12).unwrap();
+            if i < 5 || ec > 1000 {
+                eprintln!("group {i}: type={t} ee={ec} pos={}", r.position());
+            }
+        }
+        eprintln!("after groups pos={} len={}", r.position(), data.len());
     }
 
     fn sf_chunk(code: &[u8; 4], body: &[u8]) -> Vec<u8> {

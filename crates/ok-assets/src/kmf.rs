@@ -17,6 +17,8 @@ pub enum KmfError {
     BadHeader(String, String),
     #[error("Type must be 1-3! Was {0}!")]
     BadType(u32),
+    #[error("FrameFactorFunction must be 0 - 1! Was {0}!")]
+    BadFrameFactorFunction(u32),
 }
 
 impl From<crate::bytes::UnexpectedEof> for KmfError {
@@ -47,9 +49,20 @@ impl KmfType {
 /// Порт `Material.MaterialFlag` — битовые значения.
 pub mod material_flag {
     pub const HAS_ALPHA: u32 = 0x0001;
+    /// closely related to 0x1 but both exist in isolation too
     pub const DOUBLE_SIDED: u32 = 0x0002;
     pub const ALPHA_ADDITIVE: u32 = 0x0004;
-    pub const IS_SHININESS_SET: u32 = 0x0008;
+    pub const UNKNOWN8: u32 = 0x0008; // ice? only set on #TRANS25#icey
+    pub const UNKNOWN10: u32 = 0x0010; // only used for 'Angel Bed RibsCreature Bed_Dark Angel2'
+    pub const UNKNOWN20: u32 = 0x0020; // never used?
+    pub const IS_SHININESS_SET: u32 = 0x0040; // metal? sword, pickimpback etc.
+    pub const IS_BRIGHTNESS_SET: u32 = 0x0080; // Some sort of glow? e.g. Lava
+    pub const INVISIBLE: u32 = 0x0100; // Environment mapped, invisible guys have this???
+
+    /// Java хранит `EnumSet`, поэтому неописанные биты теряются.
+    pub const KNOWN_MASK: u32 =
+        HAS_ALPHA | DOUBLE_SIDED | ALPHA_ADDITIVE | UNKNOWN8 | UNKNOWN10 | UNKNOWN20
+            | IS_SHININESS_SET | IS_BRIGHTNESS_SET | INVISIBLE;
 }
 
 /// Порт `kmf.Material` (KMF-материал, не путать с каталогом KWD).
@@ -275,9 +288,16 @@ fn parse_matl(r: &mut ByteReader, materials: &mut Vec<KmfMaterial>) -> Result<()
         for _ in 0..textures_count {
             m.textures.push(read_vls(r)?);
         }
-        m.flag = r.read_u32()?;
+        m.flag = r.read_u32()? & material_flag::KNOWN_MASK;
         m.brightness = f32::from_bits(r.read_u32()?);
-        m.shininess = f32::from_bits(r.read_u32()?);
+        let shininess = f32::from_bits(r.read_u32()?);
+        // Java `Material.setShininess` сохраняет значение только при
+        // установленном IS_SHININESS_SET, иначе остаётся 0.0.
+        m.shininess = if m.flag & material_flag::IS_SHININESS_SET != 0 {
+            shininess
+        } else {
+            0.0
+        };
         m.environment_mapping_texture = read_vls(r)?;
         materials.push(m);
     }
@@ -391,7 +411,13 @@ fn parse_anim(r: &mut ByteReader) -> Result<KmfAnim, KmfError> {
     let frame_count = r.read_u32()?;
     let index_count = r.read_u32()?;
     a.geom_count = r.read_u32()?;
-    a.frame_factor_function = r.read_u32()?;
+    let frame_factor_function = r.read_u32()?;
+    // Java `FrameFactorFunction.toFrameFactorFunction` бросает исключение
+    // для значений вне 0..1.
+    if frame_factor_function > 1 {
+        return Err(KmfError::BadFrameFactorFunction(frame_factor_function));
+    }
+    a.frame_factor_function = frame_factor_function;
     a.pos = [
         f32::from_bits(r.read_u32()?),
         f32::from_bits(r.read_u32()?),
@@ -487,7 +513,8 @@ fn parse_anim(r: &mut ByteReader) -> Result<KmfAnim, KmfError> {
     check_header(r, "GEOM")?;
     r.skip(4)?;
     for _ in 0..a.geom_count {
-        let coordinates = r.read_u32()?;
+        // Java читает как signed int и делает арифметический сдвиг/остаток.
+        let coordinates = r.read_i32()?;
         let x = (((coordinates >> 20) % 1024) as f32 - 512.0) / 511.0;
         let y = (((coordinates >> 10) % 1024) as f32 - 512.0) / 511.0;
         let z = ((coordinates % 1024) as f32 - 512.0) / 511.0;
@@ -537,4 +564,212 @@ fn parse_grop(r: &mut ByteReader) -> Result<Vec<Grop>, KmfError> {
         result.push(grop);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn u32(out: &mut Vec<u8>, v: u32) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f32v(out: &mut Vec<u8>, v: f32) {
+        out.extend_from_slice(&v.to_bits().to_le_bytes());
+    }
+    fn cstr(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(s.as_bytes());
+        out.push(0);
+    }
+    fn section(out: &mut Vec<u8>, cc: &[u8; 4], body: &[u8]) {
+        out.extend_from_slice(cc);
+        u32(out, body.len() as u32);
+        out.extend_from_slice(body);
+    }
+
+    fn kmf_header(out: &mut Vec<u8>, r#type: u32) {
+        out.extend_from_slice(b"KMSH");
+        u32(out, 0);
+        u32(out, 1); // version
+        out.extend_from_slice(b"HEAD");
+        u32(out, 8);
+        u32(out, r#type);
+        u32(out, 0);
+    }
+
+    fn material(out: &mut Vec<u8>, name: &str, flag: u32, brightness: f32, shininess: f32) {
+        let mut b = Vec::new();
+        cstr(&mut b, name);
+        u32(&mut b, 1);
+        cstr(&mut b, "tex.png");
+        u32(&mut b, flag);
+        f32v(&mut b, brightness);
+        f32v(&mut b, shininess);
+        cstr(&mut b, "env");
+        section(out, b"MAT2", &b);
+    }
+
+    fn mesh_kmf() -> Vec<u8> {
+        let mut out = Vec::new();
+        kmf_header(&mut out, 1); // MESH
+
+        let mut matl = Vec::new();
+        u32(&mut matl, 2);
+        material(&mut matl, "m0", 0x0000, 2.0, 9.0);
+        material(&mut matl, "m1", 0x8041, 3.0, 9.0);
+        section(&mut out, b"MATL", &matl);
+
+        let mut mesh = Vec::new();
+        let mut head = Vec::new();
+        cstr(&mut head, "mesh");
+        u32(&mut head, 0); // sprsCount
+        u32(&mut head, 2); // geomCount
+        f32v(&mut head, 1.0);
+        f32v(&mut head, 2.0);
+        f32v(&mut head, 3.0);
+        f32v(&mut head, 0.5); // scale
+        u32(&mut head, 0); // lodCount
+        section(&mut mesh, b"HEAD", &head);
+
+        let mut ctrl = Vec::new();
+        u32(&mut ctrl, 0);
+        section(&mut mesh, b"CTRL", &ctrl);
+        section(&mut mesh, b"SPRS", &[]);
+        let mut geom = Vec::new();
+        for v in 1..=6 {
+            f32v(&mut geom, v as f32);
+        }
+        section(&mut mesh, b"GEOM", &geom);
+        section(&mut out, b"MESH", &mesh);
+
+        out
+    }
+
+    fn anim_kmf(frame_factor: u32, coordinates: i32) -> Vec<u8> {
+        let mut out = Vec::new();
+        kmf_header(&mut out, 2); // ANIM
+        let mut matl = Vec::new();
+        u32(&mut matl, 0);
+        section(&mut out, b"MATL", &matl);
+
+        let mut anim = Vec::new();
+        let mut head = Vec::new();
+        cstr(&mut head, "anim");
+        u32(&mut head, 0); // sprsCount
+        u32(&mut head, 1); // frameCount
+        u32(&mut head, 1); // indexCount
+        u32(&mut head, 1); // geomCount
+        u32(&mut head, frame_factor);
+        f32v(&mut head, 1.0);
+        f32v(&mut head, 2.0);
+        f32v(&mut head, 3.0);
+        f32v(&mut head, 4.0); // cubeScale
+        f32v(&mut head, 1.0); // scale
+        u32(&mut head, 0); // lodCount
+        section(&mut anim, b"HEAD", &head);
+
+        let mut ctrl = Vec::new();
+        u32(&mut ctrl, 0);
+        section(&mut anim, b"CTRL", &ctrl);
+        section(&mut anim, b"SPRS", &[]);
+
+        let mut itab = Vec::new();
+        u32(&mut itab, 0); // один кадр → один чанк
+        section(&mut anim, b"ITAB", &itab);
+
+        let mut geom = Vec::new();
+        u32(&mut geom, coordinates as u32);
+        geom.push(0); // frameBase
+        section(&mut anim, b"GEOM", &geom);
+
+        let mut vgeo = Vec::new();
+        vgeo.push(0); // indexCount * frameCount
+        section(&mut anim, b"VGEO", &vgeo);
+        section(&mut out, b"ANIM", &anim);
+
+        out
+    }
+
+    #[test]
+    fn parses_mesh_materials_and_masks_flags() {
+        let kmf = KmfFile::parse(&mesh_kmf()).unwrap();
+        assert_eq!(kmf.r#type, Some(KmfType::Mesh));
+        assert_eq!(kmf.materials.len(), 2);
+
+        let m0 = &kmf.materials[0];
+        assert_eq!(m0.textures, vec!["tex.png"]);
+        assert_eq!(m0.flag, 0);
+        assert_eq!(m0.brightness, 2.0);
+        // Без IS_SHININESS_SET значение не сохраняется (как в Java).
+        assert_eq!(m0.shininess, 0.0);
+        assert_eq!(m0.environment_mapping_texture, "env");
+
+        let m1 = &kmf.materials[1];
+        // 0x8041 → известные биты 0x0041 (HAS_ALPHA | IS_SHININESS_SET).
+        assert_eq!(m1.flag, 0x0041);
+        assert_eq!(m1.shininess, 9.0);
+
+        let mesh = kmf.mesh.as_ref().unwrap();
+        assert_eq!(mesh.name, "mesh");
+        assert_eq!(mesh.geom_count, 2);
+        assert_eq!(mesh.geoms.len(), 2);
+        assert_eq!(mesh.geoms[1], [4.0, 5.0, 6.0]);
+        assert_eq!(mesh.scale, 0.5);
+    }
+
+    #[test]
+    fn anim_geometry_uses_signed_java_arithmetic() {
+        let kmf = KmfFile::parse(&anim_kmf(0, -1)).unwrap();
+        let anim = kmf.anim.as_ref().unwrap();
+        assert_eq!(anim.frames, 1);
+        assert_eq!(anim.indexes, 1);
+        // geomCount + 1: последняя геометрия продублирована для интерполяции.
+        assert_eq!(anim.geometries.len(), 2);
+        let g = anim.geometries[0].geometry;
+        let expected = ((-1 >> 20) % 1024 - 512) as f32 / 511.0;
+        assert_eq!(g, [expected, expected, expected]);
+        assert_eq!(anim.geometries[0].geometry, anim.geometries[1].geometry);
+    }
+
+    #[test]
+    fn invalid_frame_factor_function_is_an_error() {
+        assert!(matches!(
+            KmfFile::parse(&anim_kmf(2, 0)),
+            Err(KmfError::BadFrameFactorFunction(2))
+        ));
+    }
+
+    #[test]
+    fn parses_grop() {
+        let mut out = Vec::new();
+        kmf_header(&mut out, 3); // GROP: MATL не читается
+        let mut grop = Vec::new();
+        let mut head = Vec::new();
+        u32(&mut head, 1); // element count
+        section(&mut grop, b"HEAD", &head);
+        let mut elem = Vec::new();
+        cstr(&mut elem, "g1");
+        f32v(&mut elem, 1.0);
+        f32v(&mut elem, 2.0);
+        f32v(&mut elem, 3.0);
+        section(&mut grop, b"ELEM", &elem);
+        section(&mut out, b"GROP", &grop);
+
+        let kmf = KmfFile::parse(&out).unwrap();
+        assert_eq!(kmf.r#type, Some(KmfType::Grop));
+        assert!(kmf.materials.is_empty());
+        assert_eq!(kmf.grops.len(), 1);
+        assert_eq!(kmf.grops[0].name, "g1");
+        assert_eq!(kmf.grops[0].pos, [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn rejects_bad_header_and_type() {
+        assert!(matches!(
+            KmfFile::parse(b"NOPE"),
+            Err(KmfError::BadHeader(_, _))
+        ));
+        let mut out = Vec::new();
+        kmf_header(&mut out, 9);
+        assert!(matches!(KmfFile::parse(&out), Err(KmfError::BadType(9))));
+    }
 }
