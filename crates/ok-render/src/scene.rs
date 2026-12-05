@@ -224,7 +224,36 @@ pub struct SceneBatch {
     pub alpha_blend: bool,
     /// Порт `RenderState.BlendMode.AlphaAdditive` (иначе Alpha).
     pub alpha_additive: bool,
+    /// Порт `KmfModelLoader`: `D3DCULL_NONE` только для `DOUBLE_SIDED`,
+    /// иначе обычное отсечение задних граней.
+    pub double_sided: bool,
+    /// Центр батча в мире — для сортировки Transparent far-to-near.
+    pub(crate) center: [f32; 3],
     pub(crate) tagged: bool,
+}
+
+/// Порядок отрисовки батчей для jME-очередей: непрозрачные — как в сцене,
+/// затем `RenderQueue.Bucket.Transparent` far-to-near (R18).
+pub(crate) fn batch_draw_order(batches: &[SceneBatch], eye: [f32; 3]) -> Vec<usize> {
+    let dist_sq = |p: [f32; 3]| {
+        let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
+        d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+    };
+    let mut order: Vec<usize> = (0..batches.len())
+        .filter(|&i| batches[i].count > 0)
+        .collect();
+    // Стабильная сортировка: непрозрачные сохраняют исходный порядок,
+    // прозрачные упорядочиваются по убыванию расстояния до камеры.
+    order.sort_by(|&a, &b| {
+        let ta = batches[a].alpha_blend;
+        let tb = batches[b].alpha_blend;
+        match ta.cmp(&tb) {
+            std::cmp::Ordering::Equal if ta => dist_sq(batches[b].center)
+                .total_cmp(&dist_sq(batches[a].center)),
+            other => other,
+        }
+    });
+    order
 }
 
 /// Группа вершин до упаковки в батчи.
@@ -232,11 +261,12 @@ struct SceneGroup {
     texture: Option<String>,
     alpha_blend: bool,
     alpha_additive: bool,
+    double_sided: bool,
     tagged: bool,
     vertices: Vec<Vertex>,
 }
 
-type BatchKey = (String, bool, bool, bool);
+type BatchKey = (String, bool, bool, bool, bool);
 
 fn tag_color(color: u32) -> u32 {
     let add = |shift: u32| (((color >> shift) & 255) + ((TAG_BLUE >> shift) & 255)).min(255) << shift;
@@ -255,12 +285,60 @@ fn player_color(player_id: u8) -> [u8; 3] {
     }
 }
 
-/// Базовый цвет terrain из данных (terrain_light).
-fn terrain_color(terrain: &ok_assets::kwd::terrain::Terrain) -> [u8; 3] {
-    let l = &terrain.terrain_light;
-    let max = (l.red.max(l.green).max(l.blue)).max(1) as f32;
-    let f = |v: u8| -> u8 { ((v as f32 / max * 0.8 + 0.15).min(1.0) * 255.0) as u8 };
-    [f(l.red), f(l.green), f(l.blue)]
+/// Порт `LightConstants.ROOM_LIGHTING_ENABLED`.
+const ROOM_LIGHTING_ENABLED: bool = true;
+/// Порт `LightConstants.TERRAIN_AMBIENT_ENABLED`.
+const TERRAIN_AMBIENT_ENABLED: bool = true;
+/// Порт `LightConstants.ROOM_AMBIENT_SCALE` (gamma correction в Java
+/// включена по умолчанию).
+const ROOM_AMBIENT_SCALE: f32 = 0.2;
+/// Порт `LightConstants.TERRAIN_OVER_BRIGHT_BONUS`.
+const TERRAIN_OVER_BRIGHT_BONUS: u32 = 255;
+
+/// Порт `MapViewController.getVertexAmbient` (MapViewController.java:1803-1826).
+///
+/// Ambient берётся только из `ambient_light` и только при флаге
+/// `AMBIENT_LIGHT`; иначе — чёрный. Оттенка владельца здесь нет: в Java
+/// закрашенные тайлы освещаются факелами, а не owner-tint'ом.
+///
+/// `lit_solid_terrain` — параметр конструктора `MapViewController`; в игре
+/// на карте он `false` (`PlayerMapViewState`), у model viewer — настраиваемый.
+fn terrain_ambient(
+    terrain: &ok_assets::kwd::terrain::Terrain,
+    lit_solid_terrain: bool,
+) -> [u8; 3] {
+    if !ROOM_LIGHTING_ENABLED && terrain.has_flag(terrain_flag::ROOM) {
+        return [0, 0, 0];
+    }
+    if !TERRAIN_AMBIENT_ENABLED
+        || (!lit_solid_terrain && terrain.has_flag(terrain_flag::SOLID))
+    {
+        return [0, 0, 0];
+    }
+    if !terrain.has_flag(terrain_flag::AMBIENT_LIGHT) {
+        return [0, 0, 0];
+    }
+
+    let c = terrain.ambient_light;
+    let channel = |value: u8, flag: u32| -> u32 {
+        if terrain.has_flag(flag) {
+            value as u32 + TERRAIN_OVER_BRIGHT_BONUS
+        } else {
+            value as u32
+        }
+    };
+    let scale = if terrain.has_flag(terrain_flag::ROOM) {
+        ROOM_AMBIENT_SCALE
+    } else {
+        1.0
+    };
+    // Java: `r * scale / 255f`; финальное значение клампится цветом вершины.
+    let scale_channel = |v: u32| -> u8 { (v as f32 * scale).clamp(0.0, 255.0) as u8 };
+    [
+        scale_channel(channel(c.red, terrain_flag::AMBIENT_COLOR_RED)),
+        scale_channel(channel(c.green, terrain_flag::AMBIENT_COLOR_GREEN)),
+        scale_channel(channel(c.blue, terrain_flag::AMBIENT_COLOR_BLUE)),
+    ]
 }
 
 /// Пресет камеры GAME. Как в `PlayerCameraState.getCameraPresets`:
@@ -327,6 +405,7 @@ fn append_mesh(
             tex_name.clone().unwrap_or_default(),
             group.alpha_blend,
             group.alpha_additive,
+            group.double_sided,
             tagged,
         );
         let group_idx = *index_by_key.entry(key).or_insert_with(|| {
@@ -334,6 +413,7 @@ fn append_mesh(
                 texture: tex_name,
                 alpha_blend: group.alpha_blend,
                 alpha_additive: group.alpha_additive,
+                double_sided: group.double_sided,
                 tagged,
                 vertices: Vec::new(),
             });
@@ -472,26 +552,10 @@ fn build_scene(
             continue;
         }
 
-        let base = terrain_color(terrain);
-        let owner = player_color(tile.owner_id);
-
-        let mix = if is_room
-            || (!is_solid && tile.owner_id > 0 && tile.owner_id != ok_game::world::NEUTRAL_PLAYER_ID)
-        {
-            0.55
-        } else {
-            0.0
-        };
-        let blend = |a: u8, b: u8| -> u8 {
-            let f = mix;
-            (a as f32 * (1.0 - f) + b as f32 * f).min(255.0) as u8
-        };
-        let color = argb(
-            blend(base[0], owner[0]),
-            blend(base[1], owner[1]),
-            blend(base[2], owner[2]),
-            255,
-        );
+        // Ambient — только `ambient_light` при флаге `AMBIENT_LIGHT`
+        // (`getVertexAmbient`); owner-tint в Java нет.
+        let base = terrain_ambient(terrain, false);
+        let color = argb(base[0], base[1], base[2], 255);
 
         // Порт `handleTop` -> `WaterConstructor` / `SingleQuadConstructor`:
         // эти terrain строятся кусками, а не прямым complete_resource.
@@ -683,12 +747,13 @@ fn build_scene(
         if mesh_passes.is_empty() && !has_top {
             let y = if is_solid { 2.0 } else { 1.0 };
             let color = if tagged { tag_color(color) } else { color };
-            let key = (String::default(), false, false, false);
+            let key = (String::default(), false, false, false, false);
             let group_idx = *index_by_key.entry(key).or_insert_with(|| {
                 groups.push(SceneGroup {
                     texture: None,
                     alpha_blend: false,
                     alpha_additive: false,
+                    double_sided: false,
                     tagged: false,
                     vertices: Vec::new(),
                 });
@@ -792,7 +857,7 @@ fn build_scene(
             let fallback = if is_water {
                 argb(40, 90, 190, alpha)
             } else {
-                let c = terrain_color(terrain);
+                let c = terrain_ambient(terrain, false);
                 argb(c[0], c[1], c[2], 255)
             };
             let color = if tex_name.is_some() {
@@ -804,12 +869,13 @@ fn build_scene(
             if surface.is_empty() {
                 continue;
             }
-            let key = (tex_name.clone().unwrap_or_default(), is_water, false, false);
+            let key = (tex_name.clone().unwrap_or_default(), is_water, false, false, false);
             let group_idx = *index_by_key.entry(key).or_insert_with(|| {
                 groups.push(SceneGroup {
                     texture: tex_name,
                     alpha_blend: is_water,
                     alpha_additive: false,
+                    double_sided: false,
                     tagged: false,
                     vertices: Vec::new(),
                 });
@@ -1038,12 +1104,14 @@ fn build_scene(
         .map(|t| t.has_frames("ktorch", torch_flame::FRAMES))
         .unwrap_or(false);
     let flame_group = if build_dynamic && flame_atlas {
-        let key = (torch_flame::ATLAS_NAME.to_string(), true, true, false);
+        let key = (torch_flame::ATLAS_NAME.to_string(), true, true, true, false);
         Some(*index_by_key.entry(key).or_insert_with(|| {
             groups.push(SceneGroup {
                 texture: Some(torch_flame::ATLAS_NAME.to_string()),
                 alpha_blend: true,
                 alpha_additive: true,
+                // `TorchControl`: `FaceCullMode.Off`.
+                double_sided: true,
                 tagged: false,
                 vertices: Vec::new(),
             });
@@ -1100,6 +1168,20 @@ fn build_scene(
     for group in groups {
         let start = vertices.len();
         let count = group.vertices.len();
+        // Центр батча нужен Transparent-очереди: jME сортирует её
+        // far-to-near по расстоянию до камеры (R18).
+        let center = if group.vertices.is_empty() {
+            [0.0, 0.0, 0.0]
+        } else {
+            let inv = 1.0 / group.vertices.len() as f32;
+            let mut sum = [0.0f32; 3];
+            for v in &group.vertices {
+                sum[0] += v.x;
+                sum[1] += v.y;
+                sum[2] += v.z;
+            }
+            [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+        };
         vertices.extend(group.vertices);
         batches.push(SceneBatch {
             texture: group.texture,
@@ -1107,6 +1189,8 @@ fn build_scene(
             count,
             alpha_blend: group.alpha_blend,
             alpha_additive: group.alpha_additive,
+            double_sided: group.double_sided,
+            center,
             tagged: group.tagged,
         });
     }
@@ -2094,6 +2178,73 @@ mod tests {
             cursor_kind(None, true, taggable, true),
             CursorKind::HoldThing
         );
+    }
+
+    #[test]
+    fn ambient_light_requires_flag() {
+        use ok_assets::kwd::art::Color;
+        use ok_assets::kwd::terrain::Terrain;
+
+        let mut terrain = Terrain::default();
+        terrain.ambient_light = Color {
+            red: 10,
+            green: 20,
+            blue: 30,
+            alpha: 255,
+        };
+
+        // R2: без AMBIENT_LIGHT — чёрный, даже если ambient_light заполнен.
+        terrain.flags = 0;
+        assert_eq!(terrain_ambient(&terrain, false), [0, 0, 0]);
+
+        // С флагом — ровно ambient_light (никакого terrain_light/owner-tint).
+        terrain.flags = terrain_flag::AMBIENT_LIGHT;
+        assert_eq!(terrain_ambient(&terrain, false), [10, 20, 30]);
+
+        // Over-bright bonus: флаг канала добавляет 255 и зажимается.
+        terrain.flags = terrain_flag::AMBIENT_LIGHT | terrain_flag::AMBIENT_COLOR_RED;
+        assert_eq!(terrain_ambient(&terrain, false), [255, 20, 30]);
+
+        // Room-тайлы масштабируются ROOM_AMBIENT_SCALE (gamma on).
+        terrain.ambient_light = Color {
+            red: 100,
+            green: 50,
+            blue: 0,
+            alpha: 255,
+        };
+        terrain.flags = terrain_flag::AMBIENT_LIGHT | terrain_flag::ROOM;
+        assert_eq!(terrain_ambient(&terrain, false), [20, 10, 0]);
+
+        // SOLID без litSolidTerrain — без ambient (конструктор игры).
+        terrain.flags = terrain_flag::AMBIENT_LIGHT | terrain_flag::SOLID;
+        assert_eq!(terrain_ambient(&terrain, false), [0, 0, 0]);
+        assert_eq!(terrain_ambient(&terrain, true), [100, 50, 0]);
+    }
+
+    fn test_batch(center: [f32; 3], alpha_blend: bool) -> SceneBatch {
+        SceneBatch {
+            texture: None,
+            start: 0,
+            count: 3,
+            alpha_blend,
+            alpha_additive: false,
+            double_sided: false,
+            center,
+            tagged: false,
+        }
+    }
+
+    #[test]
+    fn transparent_batches_sorted_far_to_near() {
+        // R18: opaque в исходном порядке, Transparent — дальние раньше.
+        let eye = [0.0, 0.0, 0.0];
+        let batches = vec![
+            test_batch([0.0, 0.0, 0.5], false),  // 0: opaque near
+            test_batch([0.0, 0.0, 4.0], true),   // 1: near
+            test_batch([0.0, 0.0, 10.0], true),  // 2: far
+            test_batch([0.0, 0.0, 6.0], true),   // 3: mid
+        ];
+        assert_eq!(batch_draw_order(&batches, eye), vec![0, 2, 3, 1]);
     }
 }
 

@@ -16,7 +16,7 @@ use ok_game::tile_selection::TileRect;
 use ok_game::world::{FLOOR_HEIGHT, TOP_HEIGHT};
 
 use crate::player_camera::PlayerCamera;
-use crate::scene::{Scene, Vertex, TAG_BLUE};
+use crate::scene::{batch_draw_order, Scene, Vertex, TAG_BLUE};
 
 /// Вершинный формат: XYZ + DIFFUSE + TEX1 (24 байта, вершина из scene.rs).
 pub const FVF: u32 = D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1;
@@ -28,6 +28,32 @@ const FVF_CURSOR: u32 = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
 const D3DTS_WORLD: D3DTRANSFORMSTATETYPE = D3DTRANSFORMSTATETYPE(256);
 const NEAR: f32 = 0.1;
 const FAR: f32 = 100.0;
+/// Порт Java `AlphaDiscardThreshold = 0.1` для HAS_ALPHA/ADDITIVE:
+/// D3D `GREATEREQUAL` с ref 26 отбрасывает alpha < 0.1.
+const ALPHA_DISCARD_REF: u32 = 26;
+
+/// Alpha-test только для Transparent-батчей; opaque рисуется без discard
+/// (R17). Возвращает (enable, ALPHAREF).
+fn alpha_test_state(alpha_blend: bool) -> (bool, u32) {
+    (alpha_blend, ALPHA_DISCARD_REF)
+}
+
+/// Пройдёт ли пиксель с данным alpha D3D alpha-test (R17).
+#[cfg(test)]
+fn alpha_test_keeps(pixel_alpha: u8, alpha_blend: bool) -> bool {
+    let (enabled, reference) = alpha_test_state(alpha_blend);
+    !enabled || u32::from(pixel_alpha) >= reference
+}
+
+/// Порт `KmfModelLoader.setMaterialFlags`: cull off только для
+/// `MaterialFlag.DOUBLE_SIDED`, иначе обычное отсечение задних граней (R16).
+fn cull_mode(double_sided: bool) -> u32 {
+    if double_sided {
+        D3DCULL_NONE.0 as u32
+    } else {
+        D3DCULL_CCW.0 as u32
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -537,6 +563,9 @@ impl Renderer {
                 .map_err(|e| format!("SetTransform PROJECTION: {e}"))?;
 
             device.SetRenderState(D3DRS_LIGHTING, FALSE.0 as u32).ok();
+            // Cull-режим для мира задаётся на батч по `DOUBLE_SIDED`
+            // (`KmfModelLoader.setMaterialFlags`); по умолчанию — без
+            // отсечения, чтобы экранные HUD/курсор-квады не пропали.
             device.SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE.0 as u32).ok();
             device.SetRenderState(D3DRS_ZENABLE, TRUE.0 as u32).ok();
 
@@ -574,11 +603,11 @@ impl Renderer {
                 .SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR.0 as u32)
                 .ok();
             device.SetRenderState(D3DRS_TEXTUREFACTOR, TAG_BLUE).ok();
+            // Alpha discard включается только для Transparent-батчей
+            // (HAS_ALPHA/ADDITIVE, порог 0.1). Opaque не тестируется:
+            // иначе ALPHAREF=128 резал бы обычные текстуры.
             device
-                .SetRenderState(D3DRS_ALPHATESTENABLE, TRUE.0 as u32)
-                .ok();
-            device
-                .SetRenderState(D3DRS_ALPHAREF, 128u32)
+                .SetRenderState(D3DRS_ALPHATESTENABLE, FALSE.0 as u32)
                 .ok();
             device
                 .SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL.0 as u32)
@@ -607,10 +636,10 @@ impl Renderer {
                         self.vertex_count,
                         scene.batches.len()
                     );
-                    for batch in &scene.batches {
-                        if batch.count == 0 {
-                            continue;
-                        }
+                    // Непрозрачные — в порядке сцены, Transparent — far-to-near
+                    // (jME `RenderQueue.Bucket.Transparent`, R18).
+                    for index in batch_draw_order(&scene.batches, camera.eye) {
+                        let batch = &scene.batches[index];
                         let tex_name = &batch.texture;
                         let (start, count) = (batch.start, batch.count);
                         // Порт `RenderQueue.Bucket.Transparent`: blending и
@@ -645,15 +674,24 @@ impl Renderer {
                                 },
                             )
                             .ok();
+                        // R16: cull off только для DOUBLE_SIDED.
                         device
-                            .SetRenderState(D3DRS_ALPHATESTENABLE, TRUE.0 as u32)
+                            .SetRenderState(D3DRS_CULLMODE, cull_mode(batch.double_sided))
                             .ok();
+                        // R17: alpha discard только для Transparent;
+                        // у opaque тест выключен (иначе ref 128 резал бы пиксели).
+                        let (alpha_test, alpha_ref) = alpha_test_state(batch.alpha_blend);
                         device
                             .SetRenderState(
-                                D3DRS_ALPHAREF,
-                                if batch.alpha_blend { 26u32 } else { 128u32 },
+                                D3DRS_ALPHATESTENABLE,
+                                if alpha_test { TRUE.0 as u32 } else { FALSE.0 as u32 },
                             )
                             .ok();
+                        if alpha_test {
+                            device
+                                .SetRenderState(D3DRS_ALPHAREF, alpha_ref)
+                                .ok();
+                        }
                         // Ленивое создание D3D-текстуры из кеша
                         let tex = tex_name.as_ref().and_then(|name| {
                             if !self.textures.borrow().contains_key(name) {
@@ -697,6 +735,13 @@ impl Renderer {
                         .ok();
                     device
                         .SetRenderState(D3DRS_ZWRITEENABLE, TRUE.0 as u32)
+                        .ok();
+                    // Вернуть экранный cull-режим для HUD/курсора.
+                    device
+                        .SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE.0 as u32)
+                        .ok();
+                    device
+                        .SetRenderState(D3DRS_ALPHATESTENABLE, FALSE.0 as u32)
                         .ok();
                 }
             }
@@ -949,6 +994,34 @@ pub fn adapter_info() -> String {
             .trim_end_matches(char::from(0))
             .to_string();
         format!("{name}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opaque_has_no_alpha_discard() {
+        // R17: Java ставит AlphaDiscardThreshold 0.1 только для
+        // HAS_ALPHA/ADDITIVE. Opaque с ALPHAREF=128 не должен резать пиксели.
+        assert!(alpha_test_keeps(128, false), "opaque alpha=128 проходит");
+        assert!(alpha_test_keeps(0, false), "opaque вообще без discard");
+        assert!(alpha_test_keeps(128, true), "transparent alpha=128 проходит");
+        assert!(!alpha_test_keeps(20, true), "transparent alpha<0.1 режется");
+
+        let (enabled, reference) = alpha_test_state(true);
+        assert!(enabled);
+        assert_eq!(reference, ALPHA_DISCARD_REF);
+        assert_eq!(ALPHA_DISCARD_REF, 26); // 0.1 * 255, Java threshold
+    }
+
+    #[test]
+    fn cull_off_only_for_double_sided() {
+        // R16: D3DCULL_NONE только при MaterialFlag.DOUBLE_SIDED.
+        assert_eq!(cull_mode(true), D3DCULL_NONE.0 as u32);
+        assert_eq!(cull_mode(false), D3DCULL_CCW.0 as u32);
+        assert_ne!(cull_mode(false), D3DCULL_NONE.0 as u32);
     }
 }
 

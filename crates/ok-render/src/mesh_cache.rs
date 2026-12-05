@@ -20,6 +20,9 @@ pub struct MeshGroup {
     pub alpha_blend: bool,
     /// Порт `RenderState.BlendMode.AlphaAdditive`.
     pub alpha_additive: bool,
+    /// Порт `KmfModelLoader.setMaterialFlags`: `FaceCullMode.Off` только для
+    /// `MaterialFlag.DOUBLE_SIDED`.
+    pub double_sided: bool,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
@@ -324,6 +327,7 @@ fn push_sprite(
     let alpha_blend =
         material.flag & (material_flag::HAS_ALPHA | material_flag::ALPHA_ADDITIVE) != 0;
     let alpha_additive = material.flag & material_flag::ALPHA_ADDITIVE != 0;
+    let double_sided = material.flag & material_flag::DOUBLE_SIDED != 0;
 
     let mut indices = Vec::with_capacity(triangles.len() * 3);
     for tri in triangles {
@@ -342,6 +346,7 @@ fn push_sprite(
         g.texture == texture
             && g.alpha_blend == alpha_blend
             && g.alpha_additive == alpha_additive
+            && g.double_sided == double_sided
     }) {
         let base = group.positions.len() as u32;
         group.positions.extend(positions);
@@ -353,6 +358,7 @@ fn push_sprite(
             texture,
             alpha_blend,
             alpha_additive,
+            double_sided,
             positions,
             normals,
             uvs,
