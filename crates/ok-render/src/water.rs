@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 
+use ok_assets::kwd::art::{ArtResource, ArtResourceData};
 use ok_assets::kwd::terrain::{terrain_flag, Terrain};
 use ok_assets::kwd::KwdFile;
 use ok_game::world::{TileState, World};
@@ -25,6 +26,70 @@ pub const WATER_LEVEL: f32 = 0.93;
 
 /// Порт `WorldUtils.TILE_WIDTH`.
 const TILE_WIDTH: f32 = 1.0;
+
+/// Порт `AssetUtils.createLightningSpriteMaterial`: скорость анимации кадров
+/// берётся из `resource.getData("fps")`; у ALPHA/SPRITE-ресурсов (вода) его
+/// нет, и Java подставляет 30.
+pub const TEXTURE_DEFAULT_FPS: u32 = 30;
+
+/// Порт `AssetUtils.getTextureFrames`: Java перебирает кадры `<name>0.png` …
+/// `<name>31.png` и останавливается на первом отсутствующем.
+pub const MAX_TEXTURE_FRAMES: usize = 32;
+
+/// Порт `LavaWaveControl.WAVE_AMPLITUDE`.
+pub const LAVA_WAVE_AMPLITUDE: f32 = 0.08;
+/// Порт `LavaWaveControl.WAVE_LENGTH`.
+pub const LAVA_WAVE_LENGTH: f32 = 3.0;
+/// Порт `LavaWaveControl.WAVE_SPEED`.
+pub const LAVA_WAVE_SPEED: f32 = 3.0;
+
+/// Скорость анимации текстуры: `resource.getData("fps")`, иначе 30.
+///
+/// В KWD `fps` заполнен только у `ANIMATING_MESH`; у `ANIMATING_TEXTURE`
+/// типов SPRITE/ALPHA/MESH Java получает `null` и использует 30.
+pub fn texture_animation_speed(resource: &ArtResource) -> u32 {
+    match resource.data {
+        ArtResourceData::AnimatingMesh { fps, .. } if fps > 0 => fps,
+        _ => TEXTURE_DEFAULT_FPS,
+    }
+}
+
+/// Число доступных кадров `<base>0..<base>N` (порт `getTextureFrames`).
+pub fn texture_frame_count(mut has_frame: impl FnMut(&str) -> bool) -> usize {
+    let mut count = 0;
+    for frame in 0..MAX_TEXTURE_FRAMES {
+        if has_frame(&frame.to_string()) {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+/// Кадр анимированной текстуры для времени `time` (секунды).
+///
+/// Порт `LightingSprite.vert`: `selectedTile = int(g_Time * Speed)`,
+/// `frame = mod(selectedTile, NumberOfTiles)`. `NumberOfTiles` — число
+/// реально найденных кадров, `Speed` — fps из данных (30 для воды).
+pub fn texture_frame_index(frames: usize, speed: u32, time: f32) -> usize {
+    if frames == 0 {
+        return 0;
+    }
+    let selected = (time * speed as f32) as i64;
+    selected.rem_euclid(frames as i64) as usize
+}
+
+/// Смещение высоты вершины лавы: порт `LavaWaveControl.controlUpdate`.
+///
+/// `amplitude * sin((x - time * speed) * freq) * cos(z * freq)`,
+/// `freq = 2π / WAVE_LENGTH`.
+pub fn lava_wave_offset(x: f32, z: f32, time: f32) -> f32 {
+    let freq = 2.0 * PI / LAVA_WAVE_LENGTH;
+    LAVA_WAVE_AMPLITUDE
+        * ((x - time * LAVA_WAVE_SPEED) * freq).sin()
+        * (z * freq).cos()
+}
 
 /// Один кусок дна: KMF-модель, поворот вокруг Y и локальное смещение
 /// относительно тайла (применяется после поворота, как `Spatial.move`).
@@ -374,6 +439,20 @@ fn find_terrain_batch(
 /// заданного terrain. UV каждого тайла — (0,0)…(1,1), индексы
 /// `3,4,2,2,1,3` (0-based: `2,3,1,1,0,2`).
 pub fn build_surface(world: &World, kwd: &KwdFile, terrain_id: u8) -> Vec<SurfaceVertex> {
+    build_surface_animated(world, kwd, terrain_id, None)
+}
+
+/// То же, но с волнами лавы (`LavaWaveControl`): `wave_time` — время
+/// анимации в секундах, `None` — статичная поверхность (вода).
+///
+/// Порт `LavaWaveControl.controlUpdate`: смещение считается для каждой
+/// вершины по её базовым координатам X/Z.
+pub fn build_surface_animated(
+    world: &World,
+    kwd: &KwdFile,
+    terrain_id: u8,
+    wave_time: Option<f32>,
+) -> Vec<SurfaceVertex> {
     let mut visited = HashSet::new();
     let mut vertices = Vec::new();
 
@@ -406,18 +485,18 @@ pub fn build_surface(world: &World, kwd: &KwdFile, terrain_id: u8) -> Vec<Surfac
             let x1 = (x + 0.5) * TILE_WIDTH;
             let z0 = (y - 0.5) * TILE_WIDTH;
             let z1 = (y + 0.5) * TILE_WIDTH;
-            let y_level = WATER_LEVEL;
             // vertice1..4, затем индексы 3,4,2,2,1,3.
-            let quad = [
-                ([x0, y_level, z0], [0.0, 0.0]),
-                ([x1, y_level, z0], [1.0, 0.0]),
-                ([x0, y_level, z1], [0.0, 1.0]),
-                ([x1, y_level, z1], [1.0, 1.0]),
-            ];
+            let positions = [(x0, z0), (x1, z0), (x0, z1), (x1, z1)];
             for index in [2usize, 3, 1, 1, 0, 2] {
+                let (px, pz) = positions[index];
+                let py = WATER_LEVEL
+                    + wave_time.map_or(0.0, |time| lava_wave_offset(px, pz, time));
                 vertices.push(SurfaceVertex {
-                    position: quad[index].0,
-                    uv: quad[index].1,
+                    position: [px, py, pz],
+                    uv: [
+                        if index % 2 == 0 { 0.0 } else { 1.0 },
+                        if index < 2 { 0.0 } else { 1.0 },
+                    ],
                 });
             }
         }
@@ -428,7 +507,7 @@ pub fn build_surface(world: &World, kwd: &KwdFile, terrain_id: u8) -> Vec<Surfac
 
 #[cfg(test)]
 mod tests {
-    use super::water_piece;
+    use super::*;
 
     #[test]
     fn full_surround_is_piece_3() {
@@ -456,5 +535,88 @@ mod tests {
     #[test]
     fn isolated_tile_uses_quad_fallback() {
         assert_eq!(water_piece([false; 8]), None);
+    }
+
+    #[test]
+    fn water_frames_step_with_time_and_wrap() {
+        // R7: shader `int(g_Time * Speed)`, mod по числу кадров.
+        // Вода: 32 кадра, Speed = 30 fps (Java default для ALPHA).
+        let frames = 32;
+        assert_eq!(texture_frame_index(frames, 30, 0.0), 0);
+        assert_eq!(texture_frame_index(frames, 30, 0.5), 15);
+        // 1.0 * 30 = 30; 2.0 * 30 = 60 -> 60 mod 32 = 28.
+        assert_eq!(texture_frame_index(frames, 30, 1.0), 30);
+        assert_eq!(texture_frame_index(frames, 30, 2.0), 28);
+        // Скорость из данных: явный fps важнее default.
+        assert_eq!(texture_frame_index(frames, 10, 3.3), 1);
+        // Пустой набор кадров не паникует.
+        assert_eq!(texture_frame_index(0, 30, 12.0), 0);
+    }
+
+    #[test]
+    fn texture_frame_count_stops_at_first_gap() {
+        // Порт `getTextureFrames`: Water0..Water3, дальше нет.
+        let present = ["Water0", "Water1", "Water2", "Water3"];
+        let count = texture_frame_count(|frame| present.contains(&format!("Water{frame}").as_str()));
+        assert_eq!(count, 4);
+        let none = texture_frame_count(|_| false);
+        assert_eq!(none, 0);
+    }
+
+    #[test]
+    fn texture_speed_comes_from_resource_data() {
+        use ok_assets::kwd::art::{ArtResource, ArtResourceData};
+        let alpha = ArtResource {
+            name: "Water".into(),
+            flags: 0,
+            type_raw: 2,
+            r#type: None,
+            sometimes_one: 0,
+            start_af: None,
+            end_af: None,
+            unknown_n: None,
+            data: ArtResourceData::Sprite {
+                width: 1.0,
+                height: 1.0,
+                frames: 32,
+            },
+        };
+        assert_eq!(texture_animation_speed(&alpha), TEXTURE_DEFAULT_FPS);
+
+        let anim = ArtResource {
+            data: ArtResourceData::AnimatingMesh {
+                frames: 10,
+                fps: 12,
+                start_dist: 0,
+                end_dist: 0,
+            },
+            ..alpha
+        };
+        assert_eq!(texture_animation_speed(&anim), 12);
+    }
+
+    #[test]
+    fn lava_wave_matches_java_formula() {
+        // R7: LavaWaveControl — амплитуда 0.08, длина 3, скорость 3.
+        assert_eq!(lava_wave_offset(0.0, 0.0, 0.0), 0.0);
+        // Амплитуда никогда не превышается.
+        for i in 0..100 {
+            for j in 0..20 {
+                let (x, z, t) = (i as f32 * 0.37, j as f32 * 0.41, i as f32 * 0.13);
+                let offset = lava_wave_offset(x, z, t);
+                assert!(offset.abs() <= LAVA_WAVE_AMPLITUDE + 1e-6, "{offset}");
+            }
+        }
+        // Волна бежит по X: при сдвиге времени на WAVE_LENGTH/WAVE_SPEED
+        // картина повторяется.
+        let shift = LAVA_WAVE_LENGTH / LAVA_WAVE_SPEED;
+        let a = lava_wave_offset(1.3, 0.7, 0.4);
+        let b = lava_wave_offset(1.3, 0.7, 0.4 + shift);
+        assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        // Точно воспроизводим формулу Java.
+        let freq = 2.0 * PI / LAVA_WAVE_LENGTH;
+        let expected =
+            LAVA_WAVE_AMPLITUDE * ((1.7 - 2.5 * LAVA_WAVE_SPEED) * freq).sin() * (0.9 * freq).cos();
+        assert!((lava_wave_offset(1.7, 0.9, 2.5) - expected).abs() < 1e-6);
     }
 }

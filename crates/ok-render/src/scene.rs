@@ -21,7 +21,7 @@ use crate::creature_view::CreatureViews;
 use crate::cursor::{self, CursorKind, CursorManager};
 use crate::d3d9;
 use crate::d3d9::CursorDraw;
-use crate::mesh_cache::{MeshCache, MeshData};
+use crate::mesh_cache::{MeshCache, MeshData, MeshGroup};
 use crate::player_camera::{camera_mode, CameraPreset, CameraSettings, PlayerCamera};
 use crate::room_floor;
 use crate::room_wall;
@@ -370,6 +370,85 @@ fn starting_camera_tile(kwd: &KwdFile, world: &ok_game::World) -> [f32; 2] {
     }
 }
 
+/// Вариант текстуры тайла: порт `MapViewController.setRandomTexture` и
+/// `applyDecayTexture`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TextureVariant {
+    /// Обычная первая текстура материала.
+    #[default]
+    Default,
+    /// `RANDOM_TEXTURE`: `floorMod(tile.randomTextureIndex, textures.size())`.
+    Random {
+        index: i32,
+    },
+    /// `DECAY`: `round((textures.size() - 1) * (1 - healthPercent / 100))`.
+    Decay {
+        health_percent: i32,
+    },
+}
+
+/// Порт `getHealthPercent`: `Math.round(health / maxHealth * 100)`.
+fn tile_health_percent(health: i32, max_health: i32) -> i32 {
+    if max_health <= 0 {
+        return 100;
+    }
+    (health as f32 / max_health as f32 * 100.0).round() as i32
+}
+
+/// Индекс альтернативной текстуры (в списке `alternative_textures`).
+///
+/// `None` — оставить текстуру материала по умолчанию. Как в Java, список
+/// альтернатив существует только при `size > 1`; у `RANDOM_TEXTURE` индекс 0
+/// означает «по умолчанию» (`if (tex != 0)`).
+fn variant_texture_index(variant: TextureVariant, count: usize) -> Option<usize> {
+    if count < 2 {
+        return None;
+    }
+    match variant {
+        TextureVariant::Default => None,
+        TextureVariant::Random { index } => {
+            // Java Math.floorMod (отрицательный индекс тоже валиден).
+            let index = index.rem_euclid(count as i32) as usize;
+            (index != 0).then_some(index)
+        }
+        TextureVariant::Decay { health_percent } => {
+            let slot = ((count - 1) as f32
+                * (1.0 - health_percent as f32 / 100.0))
+                .round();
+            Some((slot as usize).min(count - 1))
+        }
+    }
+}
+
+/// Выбранная текстура группы с учётом варианта, без проверки кеша.
+fn chosen_texture_name(group: &MeshGroup, variant: TextureVariant) -> Option<String> {
+    variant_texture_index(variant, group.alternative_textures.len())
+        .and_then(|index| group.alternative_textures.get(index).cloned())
+        .or_else(|| group.texture.clone())
+}
+
+/// Текстура группы меша с учётом варианта тайла.
+///
+/// Выбранная альтернатива должна быть в кеше EngineTextures; иначе остаётся
+/// текстура материала (Java при ошибке загрузки материала оставляет старую).
+fn group_texture(
+    group: &MeshGroup,
+    variant: TextureVariant,
+    textures: Option<&TextureCache>,
+) -> Option<String> {
+    let cached = |name: &str| textures.map(|cache| cache.has(name)).unwrap_or(false);
+    if let Some(name) = chosen_texture_name(group, variant) {
+        if cached(&name) {
+            return Some(name);
+        }
+    }
+    group
+        .texture
+        .as_ref()
+        .filter(|name| cached(name))
+        .cloned()
+}
+
 /// Добавить меш в батчи сцены: поворот вокруг Y, затем перенос.
 ///
 /// Порт `Spatial.rotate(0, angle, 0)` + `AssetUtils.translateToTile`
@@ -383,14 +462,12 @@ fn append_mesh(
     fallback_color: u32,
     textures: Option<&TextureCache>,
     tagged: bool,
+    variant: TextureVariant,
 ) {
     let (sin_a, cos_a) = rotation.sin_cos();
     for group in &mesh.groups {
         // Текстура группы должна быть в кеше EngineTextures.
-        let tex_name = match &group.texture {
-            Some(t) if textures.map(|c| c.has(t)).unwrap_or(false) => Some(t.clone()),
-            _ => None,
-        };
+        let tex_name = group_texture(group, variant, textures);
         // Текстурные тайлы: белый diffuse (MODULATE затемнил бы текстуру);
         // оттенок владельца добавляется на этапе света.
         let color = if tex_name.is_some() {
@@ -544,6 +621,19 @@ fn build_scene(
         let is_solid = terrain.has_flag(terrain_flag::SOLID);
         let is_room = terrain.has_flag(terrain_flag::ROOM);
         let tagged = tile.is_selected(LOCAL_PLAYER);
+        // Порт `setRandomTexture` + `applyDecayTexture`: DECAY применяется
+        // после random-текстуры и поэтому важнее, если флаги совпали.
+        let texture_variant = if terrain.has_flag(terrain_flag::DECAY) {
+            TextureVariant::Decay {
+                health_percent: tile_health_percent(tile.health, tile.max_health),
+            }
+        } else if terrain.has_flag(terrain_flag::RANDOM_TEXTURE) {
+            TextureVariant::Random {
+                index: tile.random_texture_index,
+            }
+        } else {
+            TextureVariant::Default
+        };
 
         // Порт `handleTile`: обычная комната возвращает управление после
         // RoomConstructor, terrain-меш и фолбэк для неё не рисуются.
@@ -581,6 +671,7 @@ fn build_scene(
                     color,
                     textures,
                     tagged,
+                    texture_variant,
                 );
             }
             continue;
@@ -607,6 +698,7 @@ fn build_scene(
                     color,
                     textures,
                     tagged,
+                    texture_variant,
                 );
             }
             // НЕ продолжаем: у твёрдых quad-тайлов (укреплённая стена)
@@ -712,6 +804,7 @@ fn build_scene(
                                         color,
                                         textures,
                                         tagged,
+                                        TextureVariant::Default,
                                     );
                                 }
                             }
@@ -738,6 +831,7 @@ fn build_scene(
                 color,
                 textures,
                 tagged,
+                texture_variant,
             );
         }
 
@@ -804,93 +898,9 @@ fn build_scene(
                         fallback,
                         textures,
                         false,
+                        TextureVariant::Default,
                     );
                 }
-            }
-        }
-    }
-    }
-
-    // Поверхности воды/лавы: порт `refreshWaterAndLavaSurfaces` ->
-    // `Water.createMesh`. Вода прозрачная, лава — непрозрачная.
-    if build_static {
-    if let Some(terrains) = &kwd.terrain_tiles {
-        for terrain in terrains.values() {
-            if !terrain.has_flag(terrain_flag::CONSTRUCTION_TYPE_WATER) {
-                continue;
-            }
-            let is_water = terrain.has_flag(terrain_flag::WATER);
-            let top = terrain.top_resource.as_ref();
-            let mut tex_name = top
-                .map(|res| res.name.clone())
-                .filter(|name| textures.map(|c| c.has(name)).unwrap_or(false));
-            // Порт `AssetUtils.getTextureFrames`: у анимированного ресурса
-            // кадры называются `water0`, `water1`, ...; берём первый кадр.
-            if let Some(res) = top {
-                if res.flags & ok_assets::kwd::art::art_resource_flag::ANIMATING_TEXTURE != 0 {
-                    if let Some(base) = &tex_name {
-                        let frame0 = format!("{base}0");
-                        if textures.map(|c| c.has(&frame0)).unwrap_or(false) {
-                            tex_name = Some(frame0);
-                        }
-                    }
-                }
-            }
-            // Java `createAnimatingTexture`: для ALPHA-ресурса без альфы
-            // в исходной текстуре накладывается 75% непрозрачности (вода).
-            let mut alpha = 255u8;
-            if is_water {
-                let alpha_resource = top
-                    .map(|res| {
-                        res.r#type == Some(ok_assets::kwd::art::ArtResourceType::Alpha)
-                    })
-                    .unwrap_or(false);
-                let source_opaque = tex_name
-                    .as_ref()
-                    .and_then(|name| textures.and_then(|c| c.get(name)))
-                    .map(|(_, _, pixels)| pixels.iter().all(|p| p >> 24 == 255))
-                    .unwrap_or(false);
-                if alpha_resource && source_opaque {
-                    alpha = (255.0 * 0.75) as u8;
-                }
-            }
-            let fallback = if is_water {
-                argb(40, 90, 190, alpha)
-            } else {
-                let c = terrain_ambient(terrain, false);
-                argb(c[0], c[1], c[2], 255)
-            };
-            let color = if tex_name.is_some() {
-                argb(255, 255, 255, alpha)
-            } else {
-                fallback
-            };
-            let surface = water::build_surface(world, kwd, terrain.terrain_id);
-            if surface.is_empty() {
-                continue;
-            }
-            let key = (tex_name.clone().unwrap_or_default(), is_water, false, false, false);
-            let group_idx = *index_by_key.entry(key).or_insert_with(|| {
-                groups.push(SceneGroup {
-                    texture: tex_name,
-                    alpha_blend: is_water,
-                    alpha_additive: false,
-                    double_sided: false,
-                    tagged: false,
-                    vertices: Vec::new(),
-                });
-                groups.len() - 1
-            });
-            let verts = &mut groups[group_idx].vertices;
-            for v in surface {
-                verts.push(Vertex {
-                    x: v.position[0],
-                    y: v.position[1],
-                    z: v.position[2],
-                    color,
-                    u: v.uv[0],
-                    v: v.uv[1],
-                });
             }
         }
     }
@@ -899,6 +909,129 @@ fn build_scene(
     // Объекты карты: порт `PlayerEntityViewState.ObjectModelContainer` +
     // `ObjectViewControl` (модель — ресурс из текущего ObjectViewState).
     let mut has_animations = false;
+
+    // Поверхности воды/лавы: порт `refreshWaterAndLavaSurfaces` ->
+    // `Water.createMesh`. Вода прозрачная, лава — непрозрачная.
+    //
+    // R7: поверхность динамическая. В Java кадры воды выбирает шейдер
+    // (`LightingSprite.vert`), а лаву покачивает `LavaWaveControl`; здесь
+    // кадр текстуры и высоты вершин пересчитываются при каждой сборке
+    // сцены. Поэтому поверхность живёт в Dynamic-части, а не в кеше статики.
+    if build_dynamic {
+        if let Some(terrains) = &kwd.terrain_tiles {
+            for terrain in terrains.values() {
+                if !terrain.has_flag(terrain_flag::CONSTRUCTION_TYPE_WATER) {
+                    continue;
+                }
+                let is_water = terrain.has_flag(terrain_flag::WATER);
+                let is_lava = terrain.has_flag(terrain_flag::LAVA);
+                let top = terrain.top_resource.as_ref();
+                let mut tex_name = top
+                    .map(|res| res.name.clone())
+                    .filter(|name| textures.map(|c| c.has(name)).unwrap_or(false));
+                // Порт `AssetUtils.getTextureFrames`: кадры называются
+                // `<name>0`, `<name>1`, …; `NumberOfTiles` — их число,
+                // `Speed` — fps из данных (для ALPHA Java подставляет 30).
+                if let Some(res) = top {
+                    if res.flags & art_resource_flag::ANIMATING_TEXTURE != 0 {
+                        let base = res.name.clone();
+                        let frames = textures
+                            .map(|cache| {
+                                water::texture_frame_count(|suffix| {
+                                    cache.has(&format!("{base}{suffix}"))
+                                })
+                            })
+                            .unwrap_or(0);
+                        if frames > 0 {
+                            let speed = water::texture_animation_speed(res);
+                            let frame = water::texture_frame_index(frames, speed, anim_time);
+                            tex_name = Some(format!("{base}{frame}"));
+                            has_animations = true;
+                        } else if let Some(base) = &tex_name {
+                            // Нет кадров — как раньше, первый доступный кадр.
+                            let frame0 = format!("{base}0");
+                            if textures.map(|c| c.has(&frame0)).unwrap_or(false) {
+                                tex_name = Some(frame0);
+                            }
+                        }
+                    }
+                }
+                // Java `createAnimatingTexture`: для ALPHA-ресурса без альфы
+                // в исходной текстуре накладывается 75% непрозрачности (вода).
+                let mut alpha = 255u8;
+                if is_water {
+                    let alpha_resource = top
+                        .map(|res| {
+                            res.r#type == Some(ok_assets::kwd::art::ArtResourceType::Alpha)
+                        })
+                        .unwrap_or(false);
+                    let source_opaque = tex_name
+                        .as_ref()
+                        .and_then(|name| textures.and_then(|c| c.get(name)))
+                        .map(|(_, _, pixels)| pixels.iter().all(|p| p >> 24 == 255))
+                        .unwrap_or(false);
+                    if alpha_resource && source_opaque {
+                        alpha = (255.0 * 0.75) as u8;
+                    }
+                }
+                // Порт `setTerrainMaterialLighting`: у лавы
+                // `Common/MatDefs/Light/Lighting` с DiffuseMap и Ambient из
+                // данных террейна. Динамического света в порте ещё нет (R1),
+                // поэтому текстура не модулируется цветом ambient.
+                let fallback = if is_water {
+                    argb(40, 90, 190, alpha)
+                } else {
+                    let c = terrain_ambient(terrain, false);
+                    argb(c[0], c[1], c[2], 255)
+                };
+                let color = if tex_name.is_some() {
+                    argb(255, 255, 255, alpha)
+                } else {
+                    fallback
+                };
+                // LavaWaveControl: волны по времени анимации.
+                let wave_time = is_lava.then_some(anim_time);
+                if is_lava {
+                    has_animations = true;
+                }
+                let surface =
+                    water::build_surface_animated(world, kwd, terrain.terrain_id, wave_time);
+                if surface.is_empty() {
+                    continue;
+                }
+                let key = (
+                    tex_name.clone().unwrap_or_default(),
+                    is_water,
+                    false,
+                    false,
+                    false,
+                );
+                let group_idx = *index_by_key.entry(key).or_insert_with(|| {
+                    groups.push(SceneGroup {
+                        texture: tex_name,
+                        alpha_blend: is_water,
+                        alpha_additive: false,
+                        double_sided: false,
+                        tagged: false,
+                        vertices: Vec::new(),
+                    });
+                    groups.len() - 1
+                });
+                let verts = &mut groups[group_idx].vertices;
+                for v in surface {
+                    verts.push(Vertex {
+                        x: v.position[0],
+                        y: v.position[1],
+                        z: v.position[2],
+                        color,
+                        u: v.uv[0],
+                        v: v.uv[1],
+                    });
+                }
+            }
+        }
+    }
+
     let mut missing_object_models: HashSet<String> = HashSet::new();
     if let Some(meshes) = meshes.as_deref_mut() {
         if let Some(objects) = &kwd.objects {
@@ -985,6 +1118,7 @@ fn build_scene(
                     argb(owner[0], owner[1], owner[2], 255),
                     textures,
                     false,
+                    TextureVariant::Default,
                 );
             }
         }
@@ -1033,6 +1167,7 @@ fn build_scene(
                         argb(owner[0], owner[1], owner[2], 255),
                         textures,
                         false,
+                        TextureVariant::Default,
                     );
                 }
             }
@@ -1068,6 +1203,7 @@ fn build_scene(
                         argb(owner[0], owner[1], owner[2], 255),
                         textures,
                         false,
+                        TextureVariant::Default,
                     );
                 }
             }
@@ -1090,6 +1226,7 @@ fn build_scene(
                         argb(255, 255, 255, 255),
                         textures,
                         false,
+                        TextureVariant::Default,
                     );
                 }
             }
@@ -1140,6 +1277,7 @@ fn build_scene(
                     argb(255, 255, 255, 255),
                     textures,
                     false,
+                    TextureVariant::Default,
                 );
             }
             if build_dynamic {
@@ -2245,6 +2383,118 @@ mod tests {
             test_batch([0.0, 0.0, 6.0], true),   // 3: mid
         ];
         assert_eq!(batch_draw_order(&batches, eye), vec![0, 2, 3, 1]);
+    }
+
+    fn variant_group(alternatives: &[&str]) -> MeshGroup {
+        MeshGroup {
+            texture: alternatives.first().map(|s| s.to_string()),
+            alternative_textures: alternatives.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn random_texture_uses_floor_mod_index() {
+        // R13: `Math.floorMod(tile.randomTextureIndex, textures.size())`,
+        // индекс 0 — материал по умолчанию (Java `if (tex != 0)`).
+        let group = variant_group(&["t0", "t1", "t2"]);
+        assert_eq!(
+            chosen_texture_name(&group, TextureVariant::Random { index: 0 }),
+            Some("t0".into())
+        );
+        assert_eq!(
+            chosen_texture_name(&group, TextureVariant::Random { index: 1 }),
+            Some("t1".into())
+        );
+        assert_eq!(
+            chosen_texture_name(&group, TextureVariant::Random { index: 2 }),
+            Some("t2".into())
+        );
+        // floorMod: 3 % 3 == 0, -1 % 3 == 2.
+        assert_eq!(
+            chosen_texture_name(&group, TextureVariant::Random { index: 3 }),
+            Some("t0".into())
+        );
+        assert_eq!(
+            chosen_texture_name(&group, TextureVariant::Random { index: -1 }),
+            Some("t2".into())
+        );
+        // Без альтернатив материал не меняется.
+        let single = variant_group(&["only"]);
+        assert_eq!(
+            chosen_texture_name(&single, TextureVariant::Random { index: 2 }),
+            Some("only".into())
+        );
+    }
+
+    #[test]
+    fn decay_texture_follows_health_percent() {
+        // R14: `round((size - 1) * (1 - healthPercent / 100))`.
+        let group = variant_group(&["full", "half", "broken"]);
+        assert_eq!(
+            chosen_texture_name(&group, TextureVariant::Decay { health_percent: 100 }),
+            Some("full".into())
+        );
+        assert_eq!(
+            chosen_texture_name(&group, TextureVariant::Decay { health_percent: 50 }),
+            Some("half".into())
+        );
+        assert_eq!(
+            chosen_texture_name(&group, TextureVariant::Decay { health_percent: 0 }),
+            Some("broken".into())
+        );
+        // 75% -> round(2 * 0.25) = 1.
+        assert_eq!(
+            chosen_texture_name(&group, TextureVariant::Decay { health_percent: 75 }),
+            Some("half".into())
+        );
+        // Значения за границами не выходят за список.
+        assert_eq!(
+            chosen_texture_name(&group, TextureVariant::Decay { health_percent: 150 }),
+            Some("full".into())
+        );
+        assert_eq!(
+            chosen_texture_name(&group, TextureVariant::Decay { health_percent: -50 }),
+            Some("broken".into())
+        );
+    }
+
+    #[test]
+    fn health_percent_uses_java_rounding() {
+        assert_eq!(tile_health_percent(100, 100), 100);
+        assert_eq!(tile_health_percent(50, 100), 50);
+        assert_eq!(tile_health_percent(1, 3), 33);
+        assert_eq!(tile_health_percent(2, 3), 67);
+        // maxHealth == 0 не должен давать NaN/полный decay.
+        assert_eq!(tile_health_percent(0, 0), 100);
+    }
+
+    #[test]
+    fn texture_sorter_matches_java_texture_sorter() {
+        // Порт `KmfModelLoader.TextureSorter`: числовой суффикс, затем
+        // регистронезависимое сравнение.
+        let mut names = vec![
+            "T_Rock_top2".to_string(),
+            "T_Gold_Top".to_string(),
+            "T_Gold_Top3".to_string(),
+            "T_Gold_Top2".to_string(),
+        ];
+        names.sort_by(crate::mesh_cache::texture_sorter);
+        // Как в Java: нечисловые сравниваются регистронезависимо, а среди
+        // двух числовых — по числу (`T_Rock_top2` раньше `T_Gold_Top3`).
+        assert_eq!(
+            names,
+            vec![
+                "T_Gold_Top".to_string(),
+                "T_Gold_Top2".to_string(),
+                "T_Rock_top2".to_string(),
+                "T_Gold_Top3".to_string(),
+            ]
+        );
+        // «top10» идёт после «top2» (числовое сравнение, не строковое).
+        let mut numeric = vec!["top2".to_string(), "top10".to_string()];
+        numeric.sort_by(crate::mesh_cache::texture_sorter);
+        assert_eq!(numeric, vec!["top2".to_string(), "top10".to_string()]);
     }
 }
 

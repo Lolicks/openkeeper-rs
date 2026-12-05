@@ -16,6 +16,10 @@ use ok_assets::wad::WadFile;
 pub struct MeshGroup {
     /// Имя текстуры из материала KMF (для кеша EngineTextures).
     pub texture: Option<String>,
+    /// Порт `KmfModelLoader.MATERIAL_ALTERNATIVE_TEXTURES`: DiffuseMap всех
+    /// альтернативных материалов, отсортированные `TextureSorter`. Первый —
+    /// вариант «по умолчанию»; индекс 0 в Java не меняет материал.
+    pub alternative_textures: Vec<String>,
     /// Порт `Material.setTransparent(true)`: HAS_ALPHA/ALPHA_ADDITIVE.
     pub alpha_blend: bool,
     /// Порт `RenderState.BlendMode.AlphaAdditive`.
@@ -41,6 +45,36 @@ impl MeshData {
     pub fn vertex_count(&self) -> usize {
         self.groups.iter().map(|g| g.indices.len()).sum()
     }
+}
+
+/// Числовой суффикс имени текстуры — порт `KmfModelLoader.TextureSorter`:
+/// регулярное выражение `\D+(?<number>\d+)\.png`. В KMF имена хранятся без
+/// расширения, поэтому `.png` отбрасывается.
+fn texture_number(name: &str) -> Option<u32> {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".png").unwrap_or(&lower);
+    let digits = stem.len() - stem.chars().rev().take_while(|c| c.is_ascii_digit()).count();
+    // `\D+` — перед числом должен быть хотя бы один нецифровой символ.
+    if digits == 0 || digits == stem.len() {
+        return None;
+    }
+    stem[digits..].parse().ok()
+}
+
+/// Компаратор `TextureSorter`: числовой суффикс, затем регистронезависимо.
+pub(crate) fn texture_sorter(a: &String, b: &String) -> std::cmp::Ordering {
+    match (texture_number(a), texture_number(b)) {
+        (Some(x), Some(y)) if x != y => x.cmp(&y),
+        _ => a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
+    }
+}
+
+/// Порт `createGeometry`: список DiffuseMap альтернативных материалов,
+/// отсортированный `TextureSorter`.
+fn alternative_texture_names(textures: &[String]) -> Vec<String> {
+    let mut names = textures.to_vec();
+    names.sort_by(texture_sorter);
+    names
 }
 
 /// Кеш мешей.
@@ -324,6 +358,7 @@ fn push_sprite(
         .cloned()
         .unwrap_or_default();
     let texture = material.textures.first().cloned();
+    let alternative_textures = alternative_texture_names(&material.textures);
     let alpha_blend =
         material.flag & (material_flag::HAS_ALPHA | material_flag::ALPHA_ADDITIVE) != 0;
     let alpha_additive = material.flag & material_flag::ALPHA_ADDITIVE != 0;
@@ -344,6 +379,7 @@ fn push_sprite(
 
     if let Some(group) = groups.iter_mut().find(|g| {
         g.texture == texture
+            && g.alternative_textures == alternative_textures
             && g.alpha_blend == alpha_blend
             && g.alpha_additive == alpha_additive
             && g.double_sided == double_sided
@@ -356,6 +392,7 @@ fn push_sprite(
     } else {
         groups.push(MeshGroup {
             texture,
+            alternative_textures,
             alpha_blend,
             alpha_additive,
             double_sided,
