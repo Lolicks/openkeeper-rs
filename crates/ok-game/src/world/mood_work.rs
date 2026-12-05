@@ -31,9 +31,7 @@
 //!
 //! Не перенесены: `CreatureFallSystem` (падение и уход из подземелья —
 //! существо в портале так и стоит, `CreatureFall` с него не снимается),
-//! задача `KillPlayer` (цель `KILL_PLAYER` у взбунтовавшегося перенесена, но
-//! при живом хранителе с Сердцем задачи нет, существо ведёт себя как без
-//! неё), события `CREATURE_SULK`/`CREATURE_REBELLED` и анимация `ANGRY`
+//! события `CREATURE_SULK`/`CREATURE_REBELLED` и анимация `ANGRY`
 //! (логики не меняют), `removeFromRoomStrorage` (существа в хранилищах
 //! комнат в Rust нет), комнатные работы тренировки, мастерской, охраны,
 //! пыток и молитвы и `DRINK` (этих комнат и Казино в Rust нет, такая работа
@@ -78,6 +76,9 @@ pub enum MoodTask {
     Leave { room: u32 },
     Rebel,
     Explore,
+    /// `KillPlayer`: цель `KILL_PLAYER` взбунтовавшегося — хранитель
+    /// (`keeper`), путь к ближайшему тайлу его Сердца.
+    KillPlayer { keeper: u8 },
 }
 
 /// Задача работы настроения и `TaskComponent` существа с ней.
@@ -125,6 +126,7 @@ impl MoodWork {
             MoodTask::Leave { .. } => "LEAVE",
             MoodTask::Rebel => "REBEL",
             MoodTask::Explore => "EXPLORE",
+            MoodTask::KillPlayer { .. } => "KILL_PLAYER",
         }
     }
 
@@ -333,6 +335,11 @@ impl World {
                 let Some(mood) = self.creatures[id.0].mood else { return false };
                 self.has_lair(id) && (mood.get(REASON_OTHER) > 0 || !work.started)
             }
+            // `KillPlayer.isValid`: цель жива, у неё есть Сердце, и задача всё
+            // ещё та (Objective(KILL_PLAYER, keeper)).
+            MoodTask::KillPlayer { keeper } => {
+                self.creatures[id.0].kill_player == Some(keeper) && self.kill_player_present(keeper)
+            }
             MoodTask::Leave { .. } | MoodTask::Rebel | MoodTask::Explore => true,
         }
     }
@@ -393,6 +400,9 @@ impl World {
             }
             // Explore.executeTask: unassingCurrentTask, состояние остаётся WORK
             MoodTask::Explore => self.creatures[id.0].mood_work = None,
+            // KillPlayer.executeTask пуст: дойдя до Сердца, существо остаётся
+            // с задачей, как в оригинале.
+            MoodTask::KillPlayer { .. } => {}
         }
     }
 
@@ -460,15 +470,229 @@ impl World {
         self.change_state(kwd, id, def, AiState::Idle, time, rng);
     }
 
-    /// `hasObjective && followObjective` для `KILL_PLAYER`: задача
-    /// `KillPlayer` не перенесена. Без хранителя, разрушенного или без
-    /// Сердца, как в оригинале, задачи нет; с Сердцем — тоже нет (расхождение).
-    pub(super) fn follow_objective(&self, id: WorldCreatureId) -> bool {
-        let Some(target) = self.creatures[id.0].kill_player else { return false };
-        let _present = i16::from(target) >= KEEPER1_ID
+    /// `KillPlayer.isTargetPresent`: хранитель ту цели участвует в уровне, не
+    /// разбит и у него есть Сердце.
+    fn kill_player_present(&self, keeper: u8) -> bool {
+        i16::from(keeper) >= KEEPER1_ID
             && self
-                .keeper(target)
-                .is_some_and(|keeper| !keeper.is_destroyed() && keeper.dungeon_heart_location().is_some());
-        false
+                .keeper(keeper)
+                .is_some_and(|keeper| !keeper.is_destroyed() && keeper.dungeon_heart_location().is_some())
+    }
+
+    /// Тайл цели `KillPlayer`: ближайший к существу тайл комнаты Сердца
+    /// (`KillPlayer.getTarget`); без комнаты — сам тайл Сердца.
+    fn kill_player_target(&self, id: WorldCreatureId) -> Option<(u8, Point)> {
+        let keeper = self.creatures[id.0].kill_player?;
+        if !self.kill_player_present(keeper) {
+            return None;
+        }
+        let (heart_x, heart_y) = self.keeper(keeper)?.dungeon_heart_location()?;
+        let location = (u16::try_from(heart_x).ok()?, u16::try_from(heart_y).ok()?);
+        let Some(start) = position_tile(self.creatures[id.0].pose.position) else { return None };
+        let target = self
+            .rooms
+            .iter()
+            .find(|room| room.coordinates.contains(&location))
+            .and_then(|room| {
+                room.coordinates.iter().copied().min_by_key(|&tile| {
+                    let dx = i64::from(tile.0) - i64::from(start.0);
+                    let dz = i64::from(tile.1) - i64::from(start.1);
+                    dx * dx + dz * dz
+                })
+            })
+            .unwrap_or(location);
+        Some((keeper, target))
+    }
+
+    /// `hasObjective && followObjective` для `KILL_PLAYER`:
+    /// `TaskManager.assignObjectiveTask` создаёт задачу `KillPlayer`, только
+    /// если к Сердцу цели есть путь (`wayFound`), иначе существо пробует
+    /// снова при следующем поиске работы. Копание к цели отрядом в Rust не
+    /// перенесено: путь ищется только по доступным тайлам.
+    pub(super) fn follow_objective(&mut self, kwd: &KwdFile, id: WorldCreatureId) -> bool {
+        let Some((keeper, tile)) = self.kill_player_target(id) else { return false };
+        if !self.task_reachable(kwd, id, tile) {
+            return false;
+        }
+        self.set_mood_work(id, MoodWork::new(MoodTask::KillPlayer { keeper }, tile));
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::{AiState, REASON_OTHER};
+    use ok_assets::kwd::creatures::CreatureAttributes;
+    use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    const OWNER: u8 = 3;
+    const WIDTH: u16 = 8;
+    const HEIGHT: u16 = 6;
+
+    fn fixture(starts: &[(u8, u16, u16)]) -> (KwdFile, World) {
+        let kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: u32::from(WIDTH),
+                height: u32::from(HEIGHT),
+                tiles: (0..HEIGHT)
+                    .flat_map(|_| {
+                        (0..WIDTH).map(|_| Tile {
+                            terrain_id: 1,
+                            player_id: OWNER,
+                            bridge: BridgeTerrainType::None,
+                            unknown: 0,
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [(
+                    1,
+                    ok_assets::kwd::terrain::Terrain {
+                        terrain_id: 1,
+                        flags: terrain_flag::OWNABLE,
+                        ..ok_assets::kwd::terrain::Terrain::default()
+                    },
+                )]
+                .into(),
+            ),
+            creatures: Some(
+                [(
+                    1,
+                    Creature {
+                        creature_id: 1,
+                        attributes: CreatureAttributes {
+                            width: 0.75,
+                            hp: 100,
+                            speed: 2.0,
+                            time_sleep: 10,
+                            anger_in_hand: 40,
+                            distance_can_see: 5.0,
+                            distance_can_hear: 5.0,
+                            ..CreatureAttributes::default()
+                        },
+                        ..Creature::default()
+                    },
+                )]
+                .into(),
+            ),
+            things: Some(
+                starts
+                    .iter()
+                    .map(|&(owner, x, z)| {
+                        Thing::KeeperCreature(KeeperCreature {
+                            player_id: owner,
+                            base: CreatureThing {
+                                creature_id: 1,
+                                pos_x: i32::from(x),
+                                pos_y: i32::from(z),
+                                level: 1,
+                                initial_health: 100,
+                                flags: thing_creature_flag::WILL_FIGHT,
+                                ..CreatureThing::default()
+                            },
+                            ..KeeperCreature::default()
+                        })
+                    })
+                    .collect(),
+            ),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[OWNER]).expect("world");
+        (kwd, world)
+    }
+
+    fn definition(kwd: &KwdFile) -> &Creature {
+        kwd.creatures.as_ref().expect("creatures").get(&1).expect("creature")
+    }
+
+    /// C3: `rebel` ставит цель `KILL_PLAYER` на своего хранителя, и существо
+    /// получает задачу `KillPlayer` с путём к его Сердцу.
+    #[test]
+    fn rebel_assigns_kill_player_task_to_keeper() {
+        let (kwd, mut world) = fixture(&[(OWNER, 2, 2)]);
+        let id = WorldCreatureId(0);
+        world
+            .research
+            .keeper_mut(OWNER)
+            .expect("keeper")
+            .set_dungeon_heart_location(Some((5, 4)));
+        world.creatures[id.0].ai_state = Some(AiState::Work);
+        let def = definition(&kwd);
+        let mut rng = JavaRandom::new(0);
+
+        world.rebel(&kwd, id, def, 1.0, &mut rng);
+
+        assert_eq!(world.creatures[id.0].owner_id, GOOD_PLAYER_ID as u8);
+        assert_eq!(world.creatures[id.0].kill_player, Some(OWNER));
+        assert_eq!(world.creatures[id.0].ai_state, Some(AiState::Work));
+        let work = world.creatures[id.0].mood_work.expect("KillPlayer task");
+        assert_eq!(work.task, MoodTask::KillPlayer { keeper: OWNER });
+        assert_eq!(work.target(), [5.0, 4.0]);
+    }
+
+    /// C3: без живого хранителя с Сердцем задачи нет.
+    #[test]
+    fn kill_player_objective_needs_living_keeper() {
+        let (kwd, mut world) = fixture(&[(OWNER, 2, 2)]);
+        let id = WorldCreatureId(0);
+        world.creatures[id.0].kill_player = Some(OWNER);
+
+        assert!(!world.follow_objective(&kwd, id));
+        assert!(world.creatures[id.0].mood_work.is_none());
+
+        world
+            .research
+            .keeper_mut(OWNER)
+            .expect("keeper")
+            .set_dungeon_heart_location(Some((5, 4)));
+        assert!(world.follow_objective(&kwd, id));
+    }
+
+    /// C20: `isTimeToReEvaluate` — у героя 12 тактов, у остальных 5 секунд.
+    #[test]
+    fn idle_recheck_interval_is_twelve_ticks_for_heroes() {
+        let (_kwd, mut world) = fixture(&[(OWNER, 2, 2)]);
+        let def_id = WorldCreatureId(0);
+        assert_eq!(world.idle_recheck_interval(def_id), 5.0);
+
+        world.creatures[def_id.0].owner_id = GOOD_PLAYER_ID as u8;
+        let interval = world.idle_recheck_interval(def_id);
+        let ticks = interval * f32::from(world.logic_ticks_per_second());
+        assert!((interval - 12.0 / 30.0).abs() < 1e-6, "interval {interval}");
+        assert!((ticks - 12.0).abs() < 1e-4, "ticks {ticks}");
+    }
+
+    /// C22: в руке после 20 секунд гнев `angerInHand/4` прибавляется раз в
+    /// игровую секунду; сброс из руки прекращает начисление.
+    #[test]
+    fn held_in_hand_anger_grows_once_per_second_after_twenty() {
+        let (kwd, mut world) = fixture(&[(OWNER, 2, 2)]);
+        let id = WorldCreatureId(0);
+        world.creatures[id.0].hand_carried = true;
+        let other = |world: &World| world.creatures[id.0].mood.expect("mood").get(REASON_OTHER);
+
+        world.tick_mood(&kwd, 0.0, 0.5);
+        assert_eq!(other(&world), 0);
+        // ровно 20 секунд — ещё нет
+        world.tick_mood(&kwd, 20.0, 0.5);
+        assert_eq!(other(&world), 0);
+        // больше 20, но секунда не сменилась
+        world.tick_mood(&kwd, 20.5, 0.5);
+        assert_eq!(other(&world), 0);
+        // первая целая секунда после 20
+        world.tick_mood(&kwd, 21.0, 0.5);
+        assert_eq!(other(&world), 40 / 4);
+        world.tick_mood(&kwd, 21.5, 0.5);
+        assert_eq!(other(&world), 40 / 4);
+        world.tick_mood(&kwd, 22.0, 0.5);
+        assert_eq!(other(&world), 2 * (40 / 4));
+
+        world.creatures[id.0].hand_carried = false;
+        world.tick_mood(&kwd, 23.0, 0.5);
+        assert_eq!(other(&world), 2 * (40 / 4));
     }
 }

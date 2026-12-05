@@ -29,10 +29,9 @@
 //! Существо без сознания гневается дальше. Гнева за нужды нет у рабочих и
 //! Рогатого жнеца (`isNeedAngerHeld`).
 //!
-//! Не перенесены: гнев в руке (`applyInHandAnger`, руки в Rust нет),
-//! `isNeedAngerHeld` для вселения, тюрьмы и пыток (этих состояний в Rust
-//! нет), `takePay` (золото, брошенное рукой на существо) и прочие источники
-//! гнева: шлепки, Казино, пытки, молитва, Арена.
+//! Не перенесены: `isNeedAngerHeld` для вселения, тюрьмы и пыток (этих
+//! состояний в Rust нет), `takePay` (золото, брошенное рукой на существо) и
+//! прочие источники гнева: шлепки, Казино, пытки, молитва, Арена.
 
 use ok_assets::kwd::creatures::{creature_flag, Creature};
 use ok_assets::kwd::variables::MiscType;
@@ -45,6 +44,10 @@ use super::{World, WorldCreature, WorldCreatureId, NEUTRAL_PLAYER_ID};
 
 /// `CreatureMoodSystem.HATCHERY_ROOM_ID`.
 const HATCHERY_ROOM_ID: u8 = 4;
+/// `CreatureMoodSystem.SECONDS_IN_HAND_BEFORE_ANGER`: фиксированные 20 секунд,
+/// переменная уровня `TIME_IN_HAND_BEFORE_CREATURES_BECOME_ANGRY_SECONDS` не
+/// читается, как в оригинале.
+const SECONDS_IN_HAND_BEFORE_ANGER: f64 = 20.0;
 
 /// Причины гнева, индексы счётчиков `CreatureMood`.
 pub const REASON_GENERAL: usize = 0;
@@ -156,7 +159,7 @@ pub(super) fn is_need_anger_held(def: &Creature, creature: &WorldCreature) -> bo
 
 impl World {
     /// `CreatureMoodSystem.processTick`.
-    pub(super) fn tick_mood(&mut self, kwd: &KwdFile, time: f64) {
+    pub(super) fn tick_mood(&mut self, kwd: &KwdFile, time: f64, tpf: f32) {
         let in_lair = misc_value(kwd, MiscType::ModifyAngerOfCreatureInLairPerSecond) as i32;
         for index in 0..self.creatures.len() {
             let id = WorldCreatureId(index);
@@ -171,6 +174,7 @@ impl World {
             let Some(def) = kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id)) else {
                 continue;
             };
+            self.apply_in_hand_anger(index, def, time, tpf);
             let held = {
                 let creature = &self.creatures[index];
                 is_need_anger_held(def, creature) || is_held_by_call_to_arms(self, creature)
@@ -208,6 +212,31 @@ impl World {
                 if let Some(mood) = self.creatures[index].mood.as_mut() {
                     mood.add(REASON_NO_LAIR, anger);
                 }
+            }
+        }
+    }
+
+    /// `CreatureMoodSystem.applyInHandAnger`: существо, удерживаемое рукой,
+    /// раз в игровую секунду после 20 секунд получает к прочему гневу
+    /// `angerInHand/4`. Время подъёма (`InHand.startTime`) запоминается при
+    /// первом такте в руке; при сбросе запись удаляется.
+    fn apply_in_hand_anger(&mut self, index: usize, def: &Creature, time: f64, tpf: f32) {
+        if !self.creatures[index].hand_carried {
+            self.pay_days.in_hand_since.remove(&index);
+            return;
+        }
+        let since = *self.pay_days.in_hand_since.entry(index).or_insert(time);
+        if time - since <= SECONDS_IN_HAND_BEFORE_ANGER {
+            return;
+        }
+        // Только на такте, пересекающем целую игровую секунду.
+        if time.floor() == (time - f64::from(tpf)).floor() {
+            return;
+        }
+        let anger = CreatureMood::runtime_value(i32::from(def.attributes.anger_in_hand));
+        if anger != 0 {
+            if let Some(mood) = self.creatures[index].mood.as_mut() {
+                mood.add(REASON_OTHER, anger);
             }
         }
     }

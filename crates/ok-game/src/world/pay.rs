@@ -81,6 +81,10 @@ pub(super) struct PayDays {
     next: BTreeMap<u8, f64>,
     /// `IPlayerController.getStatsControl` хранителей.
     stats: BTreeMap<u8, PlayerStatsControl>,
+    /// `InHand.startTime` для `CreatureMoodSystem.applyInHandAnger`: когда
+    /// существо подняли в руку. Карта мира, а не компонент существа, потому
+    /// что `WorldCreature` ведётся другим модулем.
+    pub(super) in_hand_since: BTreeMap<usize, f64>,
 }
 
 /// `WorldUtils.TILE_WIDTH`.

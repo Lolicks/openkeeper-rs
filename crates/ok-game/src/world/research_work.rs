@@ -15,6 +15,10 @@ use crate::navigation::{offset, room_accessible, JavaRandom, PathFinder, Point};
 
 const JOB_PICK_INTERVAL: f64 = 5.0;
 const IDLE_RECHECK_INTERVAL: f32 = 5.0;
+/// `CreatureController.HERO_IDLE_TICKS`: герой пересматривает `IDLE` через
+/// 12 тактов, остальные — через 5 секунд (`COMBAT_PIT` — 4 секунды, этой
+/// арены в Rust нет).
+const HERO_IDLE_TICKS: f32 = 12.0;
 const WANDER_RADIUS: u16 = 10;
 
 /// Перенесённые состояния `CreatureState` существа, которое не рабочий.
@@ -80,7 +84,7 @@ impl World {
         // GameLoopManager: CreatureSleepSystem идёт до PlayerSpellbookSystem
         self.tick_sleep(kwd, time);
         // CreatureMoodSystem идёт сразу после CreatureSleepSystem
-        self.tick_mood(kwd, time);
+        self.tick_mood(kwd, time, tpf);
         // GameLoopManager: CreatureDisturbanceSystem между CreatureMoodSystem
         // и PayDaySystem
         self.tick_disturbance(kwd, time, tpf, rng);
@@ -236,6 +240,10 @@ impl World {
         time: f64,
         rng: &mut JavaRandom,
     ) {
+        // `DefaultStateMachine.changeState` (gdx-ai 1.8.2) не сравнивает
+        // состояния: всегда `exit`, смена, `enter`. Поэтому `IDLE -> IDLE`
+        // перезаходит и повторно ищет работу — на этом держится
+        // `convertCreature` (`sleep-convert` в `lair_parity`).
         let creature = &mut self.creatures[id.0];
         creature.exit_state();
         creature.ai_state = Some(state);
@@ -284,6 +292,18 @@ impl World {
         }
     }
 
+    /// `isTimeToReEvaluate`: герой — `HERO_IDLE_TICKS / ticksPerSec`, остальные
+    /// — 5 секунд. У `COMBAT_PIT` в оригинале 4 секунды, но этой арены в Rust
+    /// нет. Вызывается только из `IDLE.update`, поэтому текущее состояние —
+    /// `IDLE`.
+    pub(super) fn idle_recheck_interval(&self, id: WorldCreatureId) -> f32 {
+        if i16::from(self.creatures[id.0].owner_id) == GOOD_PLAYER_ID {
+            HERO_IDLE_TICKS / f32::from(self.logic_ticks_per_second())
+        } else {
+            IDLE_RECHECK_INTERVAL
+        }
+    }
+
     /// `IDLE.update`: ловушки и двери врага сюда пока не входят.
     fn idle_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
         if self.should_flee_or_attack(kwd, id, def, time, rng) {
@@ -299,7 +319,7 @@ impl World {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return;
         }
-        if self.creatures[id.0].motionless >= IDLE_RECHECK_INTERVAL {
+        if self.creatures[id.0].motionless >= self.idle_recheck_interval(id) {
             self.creatures[id.0].motionless = 0.0;
             if !self.find_stuff_to_do(kwd, id, def, time, rng) && self.creatures[id.0].navigation().is_none() {
                 self.wander(kwd, id, time, rng);
@@ -310,12 +330,14 @@ impl World {
     /// `findStuffToDo` → `findWork`: из профессий перенесено только исследование.
     /// Без него существо получает гнев без работы (`addNoWorkAnger`): другие
     /// любимые работы, Тренировка и Казино не перенесены и считаются недоступными.
-    /// Возвращает `foundWork`. Порядок нужд: логово, сон, голод, жалованье.
-    /// Отряд и цель героя в оригинале идут раньше логова, золото рабочих и
-    /// Казино — после жалованья; они пока не перенесены.
+    /// Возвращает `foundWork`. Порядок нужд: цель героя (`KILL_PLAYER`),
+    /// логово, сон, голод, жалованье. Отряд и прочие цели героя в оригинале
+    /// идут раньше логова, золото рабочих и Казино — после жалованья; они
+    /// пока не перенесены.
     fn find_stuff_to_do(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) -> bool {
-        // Цель KILL_PLAYER у взбунтовавшегося: задача KillPlayer не перенесена
-        if self.follow_objective(id) {
+        // Цель KILL_PLAYER у взбунтовавшегося: задача KillPlayer к Сердцу
+        // хранителя-цели
+        if self.follow_objective(kwd, id) {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return true;
         }
