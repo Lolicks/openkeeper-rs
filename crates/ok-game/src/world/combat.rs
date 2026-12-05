@@ -32,7 +32,7 @@ use ok_assets::kwd::KwdFile;
 use super::pay::misc_value;
 use super::research_work::AiState;
 use super::surroundings::Sensed;
-use super::{World, WorldCreature, WorldCreatureId};
+use super::{World, WorldCreature, WorldCreatureId, WorldDoorId};
 use crate::movement::{position_tile, PlanePoint, Route, RouteRequest};
 use crate::navigation::{JavaRandom, PathFinder, Point};
 
@@ -348,7 +348,7 @@ impl World {
             Sensed::Object(index) => !self.objects[index].as_ref().is_some_and(|object| {
                 kwd.objects.as_ref().and_then(|defs| defs.get(&object.object_id)).is_some_and(|def| def.hp > 0)
             }),
-            Sensed::Door(door) => self.door(door).is_none_or(|door| door.blueprint),
+            Sensed::Door(door) => self.door(door).is_none_or(|door| door.health.is_none()),
         }
     }
 
@@ -925,6 +925,48 @@ impl World {
         } else {
             self.navigate_to_attack_target(kwd, id, target, time);
         }
+    }
+
+    /// `CreatureController.attackDoor`: удар по соседней двери тем же уроном
+    /// и с той же перезарядкой, что и ближний удар по существу. Урон копится
+    /// в `Damage` двери и применяется в `HealthSystem`.
+    pub(super) fn attack_door_now(&mut self, id: WorldCreatureId, door_id: WorldDoorId, time: f64) {
+        let melee = self.creatures[id.0].melee;
+        let Some(door) = self.door(door_id) else {
+            self.creatures[id.0].attack_door = None;
+            return;
+        };
+        if door.blueprint || !door.is_breakable() {
+            self.creatures[id.0].attack_door = None;
+            return;
+        }
+        if !is_attack_recharged(&melee, time) {
+            return;
+        }
+        self.creatures[id.0].melee = MeleeAttack { started_at: Some(time), ..melee };
+        self.damage_door(door_id, melee.damage);
+    }
+
+    /// Удар по двери повторяется, пока она рядом и жива; перезарядка — из
+    /// тех же полей `MeleeAttack`, что и у боя с существом.
+    pub(super) fn update_door_attack(&mut self, id: WorldCreatureId, time: f64) {
+        let Some(door_id) = self.creatures[id.0].attack_door else { return };
+        let Some(door) = self.door(door_id) else {
+            self.creatures[id.0].attack_door = None;
+            return;
+        };
+        if door.blueprint || !door.is_breakable() {
+            self.creatures[id.0].attack_door = None;
+            return;
+        }
+        let point = door.point;
+        let Some(ours) = position_tile(self.creatures[id.0].pose.position) else { return };
+        let dx = i32::from(ours.0).abs_diff(i32::from(point.0));
+        let dy = i32::from(ours.1).abs_diff(i32::from(point.1));
+        if dx + dy > 1 {
+            return;
+        }
+        self.attack_door_now(id, door_id, time);
     }
 
     /// `executeAttack` без сердец и заклинаний: в дальности ближнего боя и

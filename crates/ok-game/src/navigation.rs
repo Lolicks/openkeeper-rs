@@ -559,10 +559,15 @@ pub(crate) struct ReachabilityCache(
 );
 
 impl World {
+    /// Сбросить кэш областей достижимости (дверь изменила блокировку).
+    pub(crate) fn invalidate_reachability(&mut self) {
+        self.reachability.get_mut().0.clear();
+    }
+
     /// Порт `NavigationService.processTick`. A* всегда читает текущее состояние,
     /// но области достижимости Java сохраняет до следующего такта логики.
     pub fn begin_navigation_tick(&mut self) {
-        self.reachability.get_mut().0.clear();
+        self.invalidate_reachability();
     }
 }
 

@@ -162,6 +162,8 @@ pub struct WorldCreature {
     pub(super) unconscious_since: Option<f64>,
     /// `AttackTarget`.
     pub(super) attack_target: Option<WorldCreatureId>,
+    /// Дверь, которую существо бьёт ближним ударом (`CreatureController.attackDoor`).
+    pub(super) attack_door: Option<WorldDoorId>,
     /// `BackOff`.
     pub(super) back_off: Option<super::combat::BackOff>,
 }
@@ -518,6 +520,7 @@ impl World {
                     f64::from(current) / tps - duration
                 }),
                 attack_target: None,
+                attack_door: None,
                 back_off: None,
             });
         }
@@ -655,7 +658,12 @@ impl World {
                 CreatureOrder::Unreachable
             }
             RoutePlan::AttackDoor(door) => {
+                // `createNavigation` в Java при двери на первом шаге сразу
+                // вызывает `attackDoor` и не создаёт путь.
+                let creature = &mut self.creatures[id.0];
                 creature.navigation = None;
+                creature.attack_door = Some(door);
+                self.attack_door_now(id, door, game_time);
                 CreatureOrder::AttackDoor(door)
             }
             RoutePlan::Navigate(route) => {

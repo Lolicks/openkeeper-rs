@@ -198,6 +198,9 @@ impl World {
         if let Some(feet) = position_tile(creature.pose.position) {
             self.pick_up_loose_gold(kwd, id, feet);
         }
+        // Удар по двери идёт через тот же `MeleeAttack`, что и бой с
+        // существом, и повторяется по перезарядке.
+        self.update_door_attack(id, time);
         match self.creatures[id.0].ai_state {
             Some(AiState::Work) => self.work_update(kwd, id, def, time, rng),
             Some(AiState::Eating) => self.eating_update(kwd, id, def, time, rng),

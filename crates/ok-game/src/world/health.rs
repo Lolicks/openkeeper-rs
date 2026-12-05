@@ -162,6 +162,8 @@ impl World {
                 health.current = (health.current + change).min(health.maximum);
             }
         }
+        // HealthSystem обрабатывает и двери: урон из `Damage` и `Regeneration`.
+        self.tick_door_health(elapsed);
     }
 
     /// `HealthSystem.calculateHealthChange` без тюрьмы, пыток и `HealthGain`.
@@ -270,6 +272,8 @@ impl World {
                 creature.removed = true;
             }
         }
+        // DeathSystem удаляет и разрушенные двери.
+        self.tick_door_death(now, decay);
     }
 
     /// `processUnconscious`: цель атаки снимается, здоровье 0, начало отсчёта
