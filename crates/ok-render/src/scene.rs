@@ -1423,15 +1423,18 @@ impl App {
         let distance = dt * 10.0;
         let mut dx = 0.0;
         let mut dz = 0.0;
+        // Направления выверены на живой игре: камера должна идти за рукой
+        // (верхний край — вперёд, правый — вправо). В Java-коде движения
+        // камеры инвертированы относительно экранных осей.
         if cursor.x < EDGE_SCROLL_MARGIN {
-            dx += distance;
-        } else if cursor.x >= width - EDGE_SCROLL_MARGIN {
             dx -= distance;
+        } else if cursor.x >= width - EDGE_SCROLL_MARGIN {
+            dx += distance;
         }
         if cursor.y < EDGE_SCROLL_MARGIN {
-            dz -= distance;
-        } else if cursor.y >= height - EDGE_SCROLL_MARGIN {
             dz += distance;
+        } else if cursor.y >= height - EDGE_SCROLL_MARGIN {
+            dz -= distance;
         }
         if dx != 0.0 || dz != 0.0 {
             self.camera.r#move(dx, dz);
