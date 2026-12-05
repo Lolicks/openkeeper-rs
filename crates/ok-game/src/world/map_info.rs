@@ -12,7 +12,30 @@ use super::{TileState, World, NEUTRAL_PLAYER_ID};
 /// Порт `KwdFile.ROOM_DUNGEON_HEART_ID`.
 const ROOM_DUNGEON_HEART_ID: u8 = 5;
 
+/// Порт `TerrainClaimability.isClaimableFloor`: ничейный «пол», который при
+/// полном здоровье превращается в другой террейн (Dirt Path, Mana Vault).
+/// Это не `MapInformation.isClaimable` — здесь нет проверки соседства и
+/// принадлежности игроку.
+pub fn is_claimable_floor(terrain: &Terrain) -> bool {
+    !terrain.has_flag(terrain_flag::OWNABLE)
+        && terrain.starting_health < terrain.max_health
+        && terrain.terrain_id != terrain.max_health_type_terrain_id
+}
+
 impl World {
+    /// Порт `MapInformation.isSelected(Point, playerId)`.
+    pub fn is_selected(&self, x: u16, y: u16, player_id: u8) -> bool {
+        self.tile(x, y)
+            .is_some_and(|tile| tile.is_selected(player_id))
+    }
+
+    /// Порт `MapInformation.isTaggable(Point)`.
+    pub fn is_taggable_tile(&self, kwd: &KwdFile, x: u16, y: u16) -> bool {
+        self.tile(x, y)
+            .and_then(|tile| self.terrain(kwd, tile))
+            .is_some_and(|terrain| terrain.has_flag(terrain_flag::TAGGABLE))
+    }
+
     /// Порт `MapInformation.isBuildableLand`: пол, на который можно ставить
     /// комнату, но не хранилище маны (у него те же флаги, но своя мана).
     pub fn is_buildable_land(terrain: &Terrain) -> bool {
@@ -285,6 +308,7 @@ mod tests {
     const WALL: u8 = 3;
     const HEART: u8 = 4;
     const MANA_VAULT: u8 = 5;
+    const PATH: u8 = 6;
     const BUILDABLE_ROOM_ID: u8 = 7;
     const HEART_ROOM_ID: u8 = 5;
 
@@ -459,5 +483,28 @@ mod tests {
         assert!(!world.is_solid(&kwd, 1, 1));
         assert!(!world.is_water(&kwd, 1, 1));
         assert!(!world.is_lava(&kwd, 1, 1));
+    }
+
+    #[test]
+    fn claimable_floor_matches_java() {
+        // Ничейный террейн, который лечится до другого типа.
+        let mut path = terrain(PATH, terrain_flag::ATTACKABLE);
+        path.starting_health = 50;
+        path.max_health = 100;
+        path.max_health_type_terrain_id = LAND;
+        assert!(is_claimable_floor(&path));
+
+        // Ownable — не «пол» для захвата лечением.
+        let mut ownable = terrain(LAND, terrain_flag::OWNABLE);
+        ownable.starting_health = 50;
+        ownable.max_health_type_terrain_id = PATH;
+        assert!(!is_claimable_floor(&ownable));
+
+        // Уже полное здоровье или совпадающий тип — нет.
+        path.starting_health = 100;
+        assert!(!is_claimable_floor(&path));
+        path.starting_health = 50;
+        path.max_health_type_terrain_id = PATH;
+        assert!(!is_claimable_floor(&path));
     }
 }

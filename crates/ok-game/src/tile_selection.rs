@@ -45,9 +45,9 @@ impl World {
             select,
             player_id,
         } = order;
-        let Some(bit) = 1u16.checked_shl(u32::from(player_id)) else {
+        if 1u16.checked_shl(u32::from(player_id)).is_none() {
             return;
-        };
+        }
         let mut notified = Vec::new();
         // Порядок Java MapController: сначала X, затем Y в каждом столбце.
         for x in tiles.min.0.max(0)..=tiles.max.0.min(i32::from(self.width) - 1) {
@@ -69,11 +69,8 @@ impl World {
                     continue;
                 }
                 let tile = self.tile_mut(x, y).unwrap();
-                if select {
-                    tile.selected_by |= bit;
-                } else {
-                    tile.selected_by &= !bit;
-                }
+                // Порт `MapTileController.setSelected`.
+                tile.set_selected(select, player_id);
                 self.mark_tag_changed((x, y));
             }
         }

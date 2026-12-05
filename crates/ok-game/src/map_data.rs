@@ -19,6 +19,12 @@ use ok_assets::kwd::{BridgeTerrainType, KwdFile, Tile};
 /// Порт `Player.NEUTRAL_PLAYER_ID`.
 pub const NEUTRAL_PLAYER_ID: u16 = 2;
 
+/// Порт `PlayerNumbers.playerNumber`: в этом коде id игрока уже является
+/// номером палитры мини-карты (1..7), поэтому перевод — тождество.
+pub const fn player_number(player_id: u16) -> u16 {
+    player_id
+}
+
 /// Порт `MapTileController.BRIDGE_MANA_GAIN`: мана, которую мост уровня даёт
 /// владельцу каждую секунду (число зашито в DK II, DKII.EXE 0x455B90).
 pub const BRIDGE_MANA_GAIN: i32 = 1;
@@ -84,7 +90,7 @@ thread_local! {
 }
 
 /// Порт `FastMath.nextRandomInt(min, max)` — обе границы включительно.
-fn fast_math_next_random_int(min: i32, max: i32) -> i32 {
+pub(crate) fn fast_math_next_random_int(min: i32, max: i32) -> i32 {
     let bound = (max - min + 1).max(1) as u32;
     FAST_MATH_RANDOM.with(|rng| rng.borrow_mut().next_int(bound) as i32 + min)
 }
@@ -706,6 +712,29 @@ mod tests {
     }
 
     #[test]
+    fn random_texture_index_is_initialized_in_frame_range() {
+        let mut kwd = test_kwd();
+        // Террейн 1 — с флагом RANDOM_TEXTURE и четырьмя кадрами.
+        kwd.terrain_tiles.as_mut().unwrap().insert(
+            1,
+            terrain(
+                terrain_flag::OWNABLE | terrain_flag::RANDOM_TEXTURE,
+                2,
+            ),
+        );
+        let map = MapData::new(&kwd, &[5]);
+
+        let tile = map.get_tile(1, 0).unwrap();
+        assert!(
+            (0..4).contains(&tile.get_random_texture_index()),
+            "random texture index {}",
+            tile.get_random_texture_index()
+        );
+        // У террейна без RANDOM_TEXTURE индекс остаётся нулевым.
+        assert_eq!(map.get_tile(0, 0).unwrap().get_random_texture_index(), 0);
+    }
+
+    #[test]
     fn selection_and_flashing_per_player() {
         let kwd = test_kwd();
         let mut map = MapData::new(&kwd, &[5]);
@@ -725,8 +754,7 @@ mod tests {
 
     #[test]
     fn java_random_in_range() {
-        let mut rng = JavaRandom::new(42);
-        for _ in 0..1000 {
+        let mut rng = JavaRandom::new(42);        for _ in 0..1000 {
             let value = rng.next_int(7);
             assert!(value < 7);
         }
@@ -736,5 +764,12 @@ mod tests {
         for _ in 0..100 {
             assert_eq!(a.next_int(100), b.next_int(100));
         }
+    }
+
+    #[test]
+    fn player_number_is_identity() {
+        assert_eq!(player_number(0), 0);
+        assert_eq!(player_number(1), 1);
+        assert_eq!(player_number(NEUTRAL_PLAYER_ID), NEUTRAL_PLAYER_ID);
     }
 }

@@ -175,15 +175,89 @@ pub struct TileState {
     /// Золото в жиле (Gold.value / capacity).
     pub gold: i32,
     pub mana_gain: i16,
+    /// Порт `MapTile.randomTextureIndex`: случайный кадр текстуры для
+    /// террейна с флагом `RANDOM_TEXTURE`.
+    pub random_texture_index: i32,
     /// Порт `MapTile.roomId` (id инстанса комнаты).
     pub room_id: Option<u32>,
     /// Выделение тайлов игроками (порты setSelected): бит = игрок.
     pub selected_by: u16,
+    /// Мигание тайлов игроками (порты setFlashed): бит = игрок.
+    pub flashed_by: u16,
 }
 
 impl TileState {
     pub fn is_selected(&self, player_id: u8) -> bool {
         (self.selected_by & 1u16.checked_shl(u32::from(player_id)).unwrap_or(0)) != 0
+    }
+
+    /// Порт `MapTileController.setSelected`.
+    pub fn set_selected(&mut self, selected: bool, player_id: u8) {
+        let Some(bit) = 1u16.checked_shl(u32::from(player_id)) else {
+            return;
+        };
+        if selected {
+            self.selected_by |= bit;
+        } else {
+            self.selected_by &= !bit;
+        }
+    }
+
+    /// Порт `MapTileController.setFlashed` (геттер `isFlashed`).
+    pub fn is_flashed(&self, player_id: u8) -> bool {
+        (self.flashed_by & 1u16.checked_shl(u32::from(player_id)).unwrap_or(0)) != 0
+    }
+
+    /// Порт `MapTileController.setFlashed`.
+    pub fn set_flashed(&mut self, flashed: bool, player_id: u8) {
+        let Some(bit) = 1u16.checked_shl(u32::from(player_id)) else {
+            return;
+        };
+        if flashed {
+            self.flashed_by |= bit;
+        } else {
+            self.flashed_by &= !bit;
+        }
+    }
+
+    /// Порт `MapTileController.setOwnerId`.
+    pub fn set_owner_id(&mut self, owner_id: u8) {
+        self.owner_id = owner_id;
+    }
+
+    /// Порт `MapTileController.setTerrainId`.
+    pub fn set_terrain_id(&mut self, terrain_id: u8) {
+        self.terrain_id = terrain_id;
+    }
+
+    /// Порт `MapTileController.setBridgeTerrainType`.
+    pub fn set_bridge_terrain_type(&mut self, bridge: BridgeTerrainType) {
+        self.bridge = bridge;
+    }
+
+    /// Порт `MapTileController.setRandomTextureIndex`.
+    pub fn set_random_texture_index(&mut self, random_texture_index: i32) {
+        self.random_texture_index = random_texture_index;
+    }
+
+    /// Порт `MapTileController.setHealth`.
+    pub fn set_health(&mut self, health: i32) {
+        self.health = health;
+    }
+
+    /// Порт `MapTileController.setMaxHealth`.
+    pub fn set_max_health(&mut self, max_health: i32) {
+        self.max_health = max_health;
+    }
+
+    /// Порт `MapTileController.setGold`.
+    pub fn set_gold(&mut self, gold: i32) {
+        self.gold = gold;
+    }
+
+    /// Порт `MapTileController.setRoomId`.
+    pub fn set_room_id(&mut self, room_id: Option<u32>) {
+        self.room_id = room_id;
     }
 
     pub fn is_at_full_health(&self) -> bool {
@@ -685,8 +759,12 @@ impl World {
                 max_health: t_final.max_health as i32,
                 gold: t_final.gold_value as i32,
                 mana_gain: mana::tile_mana_gain(kwd, t_final) as i16,
+                // Порт `setAttributesFromTerrain`: случайный кадр текстуры
+                // выбирается только у террейна с `RANDOM_TEXTURE`.
+                random_texture_index: Self::random_texture_index(t_final),
                 room_id: None,
                 selected_by: 0,
+                flashed_by: 0,
             });
         }
 
@@ -1156,6 +1234,17 @@ impl World {
             .unwrap_or(false)
     }
 
+    /// Порт части `MapTileController.setAttributesFromTerrain`:
+    /// `FastMath.nextRandomInt(0, textureFrames - 1)` для `RANDOM_TEXTURE`.
+    /// Террейн без флага сохраняет прежний индекс (Java не сбрасывает поле).
+    fn random_texture_index(terrain: &ok_assets::kwd::terrain::Terrain) -> i32 {
+        if terrain.has_flag(terrain_flag::RANDOM_TEXTURE) && terrain.texture_frames > 0 {
+            crate::map_data::fast_math_next_random_int(0, i32::from(terrain.texture_frames) - 1)
+        } else {
+            0
+        }
+    }
+
     /// Порт `loadRooms`/`loadRoom`: flood-fill комнат (без диагоналей).
     pub fn load_room(
         &mut self,
@@ -1215,10 +1304,10 @@ impl World {
         // `TreeSet`, порядок — сначала y, затем x. Этот порядок важен для
         // `WallSection.findWallSections` (обход «вправо» от стены).
         instance.coordinates.sort_unstable_by_key(|&(x, y)| (y, x));
-        // Порт `findRoomWallSections`: секции ищутся только у комнат со стенами.
-        if room_catalog.as_ref().map(has_room_walls).unwrap_or(false) {
-            instance.wall_sections = self.find_wall_sections(kwd, &instance);
-        }
+        // Порт `MapController.loadRoom`: `WallSection.findWallSections`
+        // вызывается для каждой комнаты (`hasRoomWalls` — только оптимизация
+        // вида; она отсекает комнаты, у которых стен быть не может).
+        instance.wall_sections = self.find_wall_sections(kwd, &instance);
 
         let room_index = self.rooms.len() as u32;
         for (cx, cy) in &instance.coordinates {
@@ -1387,6 +1476,14 @@ impl World {
         tile.max_health = terrain.max_health as i32;
         tile.gold = terrain.gold_value as i32;
         tile.mana_gain = terrain.mana_gain as i16;
+        // Порт `MapTileController.setAttributesFromTerrain`: новую текстуру
+        // выбираем только у RANDOM_TEXTURE, иначе прежний индекс сохраняется.
+        if terrain.has_flag(terrain_flag::RANDOM_TEXTURE) && terrain.texture_frames > 0 {
+            tile.random_texture_index = crate::map_data::fast_math_next_random_int(
+                0,
+                i32::from(terrain.texture_frames) - 1,
+            );
+        }
         if !terrain.has_flag(terrain_flag::OWNABLE) {
             tile.owner_id = NEUTRAL_PLAYER_ID;
         }
@@ -1419,6 +1516,18 @@ impl World {
 
     /// Порт `applyClaimTile`.
     pub fn apply_claim_tile(&mut self, kwd: &KwdFile, x: u16, y: u16, player_id: u8) {
+        self.apply_claim_tile_with_worker(kwd, x, y, player_id, None);
+    }
+
+    /// Порт `applyClaimTile(point, playerId, creature)`.
+    pub fn apply_claim_tile_with_worker(
+        &mut self,
+        kwd: &KwdFile,
+        x: u16,
+        y: u16,
+        player_id: u8,
+        worker: Option<WorldCreatureId>,
+    ) {
         let Some(tile) = self.tile(x, y).cloned() else {
             return;
         };
@@ -1431,12 +1540,12 @@ impl World {
             && !(terrain.has_flag(terrain_flag::SOLID) && tile.owner_id == NEUTRAL_PLAYER_ID)
         {
             if terrain.has_flag(terrain_flag::ROOM) {
-                self.damage_room(kwd, x, y, player_id);
+                self.damage_room(kwd, x, y, player_id, worker);
             } else {
-                self.damage_tile(kwd, x, y, player_id);
+                self.damage_tile_with_worker(kwd, (x, y), player_id, worker);
             }
         } else {
-            self.heal_tile(kwd, x, y, player_id);
+            self.heal_tile_with_worker(kwd, x, y, player_id, worker);
         }
     }
 
@@ -1552,6 +1661,18 @@ impl World {
 
     /// Порт `healTile` (ремонт, усиление, claim).
     pub fn heal_tile(&mut self, kwd: &KwdFile, x: u16, y: u16, player_id: u8) {
+        self.heal_tile_with_worker(kwd, x, y, player_id, None);
+    }
+
+    /// Порт `healTile(point, playerId, creature)`.
+    pub fn heal_tile_with_worker(
+        &mut self,
+        kwd: &KwdFile,
+        x: u16,
+        y: u16,
+        player_id: u8,
+        worker: Option<WorldCreatureId>,
+    ) {
         let Some(tile) = self.tile(x, y).cloned() else {
             return;
         };
@@ -1580,13 +1701,18 @@ impl World {
             rate = self.level_variable(MiscType::RepairTileHealth.value()) as f32;
         }
 
+        // Порт `getEfficiency(creature)`: у рабочего своя эффективность,
+        // иначе `FULL_EFFICIENCY`.
+        let efficiency = worker
+            .and_then(|id| self.creature(id))
+            .map_or(FULL_EFFICIENCY, |c| c.efficiency);
         let healing = if one_ticks_worth {
             tile_work::per_tick(
                 rate as i32 / self.ticks_per_sec as i32,
-                FULL_EFFICIENCY,
+                efficiency,
             )
         } else {
-            tile_work::per_application(rate, FULL_EFFICIENCY)
+            tile_work::per_application(rate, efficiency)
         };
 
         let converted = tile_work::converts_at_full_health(t);
@@ -1624,18 +1750,34 @@ impl World {
                         terrain_flag::SOLID,
                     );
                 if diagonal_ok {
-                    self.reinforce_corner(kwd, x, ny, player_id);
-                    self.reinforce_corner(kwd, nx, y, player_id);
+                    // Java: reinforceCorner(diagonal-сосед по x, открытый по y)
+                    // и наоборот. `open` должен существовать и быть не-SOLID.
+                    self.reinforce_corner(kwd, (x, ny), (nx, y), player_id);
+                    self.reinforce_corner(kwd, (nx, y), (x, ny), player_id);
                 }
             }
         }
     }
 
-    /// Порт `reinforceCorner`.
-    fn reinforce_corner(&mut self, kwd: &KwdFile, x: u16, y: u16, player_id: u8) {
+    /// Порт `reinforceCorner`: `corner` — нейтральная недоделанная стена,
+    /// `open` — общий с ней открытый тайл (если он SOLID, угол не нужен).
+    fn reinforce_corner(
+        &mut self,
+        kwd: &KwdFile,
+        (x, y): (u16, u16),
+        (open_x, open_y): (u16, u16),
+        player_id: u8,
+    ) {
         let Some(tile) = self.tile(x, y).cloned() else {
             return;
         };
+        // Порт `corner == null || open == null` и `getTerrain(open).SOLID`.
+        let Some(open) = self.tile(open_x, open_y).cloned() else {
+            return;
+        };
+        if Self::has_flag(kwd, open.terrain_id, terrain_flag::SOLID) {
+            return;
+        }
         if tile.owner_id != NEUTRAL_PLAYER_ID || tile.is_at_full_health() {
             return;
         }
@@ -1658,7 +1800,14 @@ impl World {
     }
 
     /// Порт `damageRoom`: урон делится по всем тайлам комнаты.
-    fn damage_room(&mut self, kwd: &KwdFile, x: u16, y: u16, player_id: u8) {
+    fn damage_room(
+        &mut self,
+        kwd: &KwdFile,
+        x: u16,
+        y: u16,
+        player_id: u8,
+        worker: Option<WorldCreatureId>,
+    ) {
         let Some(tile) = self.tile(x, y).cloned() else {
             return;
         };
@@ -1668,9 +1817,13 @@ impl World {
         } else {
             MiscType::ConvertRoomHealth.value()
         };
+        // Порт `getEfficiency(creature)`.
+        let efficiency = worker
+            .and_then(|id| self.creature(id))
+            .map_or(FULL_EFFICIENCY, |c| c.efficiency);
         let damage = tile_work::per_swing(
             self.level_variable(rate) / self.ticks_per_sec as i32,
-            FULL_EFFICIENCY,
+            efficiency,
         );
 
         let Some(room_index) = tile.room_id else {
@@ -1739,6 +1892,35 @@ impl World {
             room.owner_id = player_id;
             room.health = room.max_health;
         }
+        self.notify_room_captured(room_index, player_id, owner);
+    }
+
+    /// Порт `MapController.transferRoom`: смена владельца без лечения тайлов
+    /// (в отличие от `captureRoom`), с теми же уведомлениями.
+    pub fn transfer_room(&mut self, kwd: &KwdFile, room_index: u32, player_id: u8) {
+        let Some(room) = self.rooms.get(room_index as usize).cloned() else {
+            return;
+        };
+        let previous_owner = room.owner_id;
+        for (cx, cy) in &room.coordinates {
+            if let Some(tile) = self.tile_mut(*cx, *cy) {
+                tile.owner_id = player_id;
+            }
+            self.mark_dirty(kwd, *cx, *cy);
+        }
+        if let Some(room) = self.rooms.get_mut(room_index as usize) {
+            room.owner_id = player_id;
+        }
+        self.notify_room_captured(room_index, player_id, previous_owner);
+    }
+
+    /// Порт `AbstractRoomController.captured` и уведомлений
+    /// `notifyOnCapturedByEnemy` / `notifyOnCaptured`: владелец комнаты и
+    /// зависимых объектов, библиотека и исследование.
+    fn notify_room_captured(&mut self, room_index: u32, player_id: u8, owner: u8) {
+        let Some(room) = self.rooms.get(room_index as usize).cloned() else {
+            return;
+        };
         // `AbstractRoomController.captured` -> `objectControls.captured`:
         // сердце в захваченной комнате меняет владельца вместе с комнатой,
         // поэтому его `Mana` переходит новому хранителю.
@@ -1766,6 +1948,166 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    use ok_assets::kwd::catalog::{room_flag, Room};
+    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+    use ok_assets::kwd::variables::{MiscType, MiscVariable};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    // Terrain ids of the synthetic map.
+    const ROCK: u8 = 1;
+    const LAND: u8 = 2;
+    const PATH: u8 = 3;
+    const ROOM: u8 = 4;
+    const WALL: u8 = 5;
+    const RANDOM: u8 = 6;
+    const ROOM_ID: u8 = 7;
+    const PLAYER: u8 = 3;
+    const OTHER: u8 = 4;
+
+    fn terrain(terrain_id: u8, flags: u32, max_health_type: u8, destroyed: u8) -> Terrain {
+        Terrain {
+            terrain_id,
+            flags,
+            max_health_type_terrain_id: max_health_type,
+            destroyed_type_terrain_id: destroyed,
+            starting_health: 100,
+            max_health: 100,
+            ..Terrain::default()
+        }
+    }
+
+    fn set_var(kwd: &mut KwdFile, kind: MiscType, value: f32) {
+        let variable_id = kind.value();
+        kwd.vars.variables.insert(
+            variable_id,
+            MiscVariable {
+                variable_id,
+                value,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// 5×3, y=0 сверху:
+    /// - комната 3×1 у левого края подряд со скалами (секция стен);
+    /// - земля игрока, чужая земля, путь без владельца;
+    /// - своя повреждённая стена и тайл со случайной текстурой.
+    fn test_world() -> (KwdFile, World) {
+        let layout: [(u8, u8); 15] = [
+            (LAND, PLAYER),
+            (LAND, PLAYER),
+            (LAND, PLAYER),
+            (PATH, NEUTRAL_PLAYER_ID),
+            (LAND, PLAYER),
+            (ROOM, PLAYER),
+            (ROOM, PLAYER),
+            (ROOM, PLAYER),
+            (LAND, OTHER),
+            (WALL, PLAYER),
+            (ROCK, NEUTRAL_PLAYER_ID),
+            (ROCK, NEUTRAL_PLAYER_ID),
+            (ROCK, NEUTRAL_PLAYER_ID),
+            (RANDOM, NEUTRAL_PLAYER_ID),
+            (ROCK, NEUTRAL_PLAYER_ID),
+        ];
+        let tiles = layout
+            .iter()
+            .map(|&(terrain_id, player_id)| Tile {
+                terrain_id,
+                player_id,
+                bridge: BridgeTerrainType::None,
+                unknown: 0,
+            })
+            .collect();
+
+        let mut random_terrain = terrain(RANDOM, terrain_flag::RANDOM_TEXTURE, RANDOM, RANDOM);
+        random_terrain.texture_frames = 4;
+        random_terrain.starting_health = 10;
+        random_terrain.max_health = 20;
+        let mut path_terrain = terrain(PATH, terrain_flag::ATTACKABLE, LAND, PATH);
+        path_terrain.starting_health = 50;
+
+        let terrains: BTreeMap<u8, Terrain> = [
+            (
+                ROCK,
+                terrain(
+                    ROCK,
+                    terrain_flag::SOLID | terrain_flag::ALLOW_ROOM_WALLS | terrain_flag::ATTACKABLE,
+                    ROCK,
+                    PATH,
+                ),
+            ),
+            (
+                LAND,
+                terrain(LAND, terrain_flag::OWNABLE | terrain_flag::ATTACKABLE, LAND, ROCK),
+            ),
+            (PATH, path_terrain),
+            (
+                ROOM,
+                terrain(
+                    ROOM,
+                    terrain_flag::OWNABLE | terrain_flag::ROOM | terrain_flag::ATTACKABLE,
+                    ROOM,
+                    ROCK,
+                ),
+            ),
+            (
+                WALL,
+                terrain(
+                    WALL,
+                    terrain_flag::SOLID
+                        | terrain_flag::OWNABLE
+                        | terrain_flag::ALLOW_ROOM_WALLS
+                        | terrain_flag::ATTACKABLE,
+                    WALL,
+                    ROCK,
+                ),
+            ),
+            (RANDOM, random_terrain),
+        ]
+        .into_iter()
+        .collect();
+
+        let rooms_by_terrain: BTreeMap<u8, Room> = [(
+            ROOM,
+            Room {
+                room_id: ROOM_ID,
+                terrain_id: ROOM,
+                flags: room_flag::PLACEABLE_ON_LAND,
+                ..Room::default()
+            },
+        )]
+        .into_iter()
+        .collect();
+
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: 30,
+                ..LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: 5,
+                height: 3,
+                tiles,
+            }),
+            terrain_tiles: Some(terrains),
+            rooms_by_terrain_id: Some(rooms_by_terrain),
+            ..KwdFile::default()
+        };
+        // Работа с тайлами: 300 единиц в секунду при 30 тиках — 10 за тик/удар.
+        set_var(&mut kwd, MiscType::ClaimTileHealth, 300.0);
+        set_var(&mut kwd, MiscType::RepairWallHealth, 300.0);
+        set_var(&mut kwd, MiscType::ReinforceWallHealth, 300.0);
+        set_var(&mut kwd, MiscType::RepairTileHealth, 300.0);
+        set_var(&mut kwd, MiscType::DigRockHealth, 300.0);
+        set_var(&mut kwd, MiscType::DigOwnWallHealth, 300.0);
+        set_var(&mut kwd, MiscType::DigEnemyWallHealth, 300.0);
+
+        let world = World::new(&kwd, &[PLAYER, OTHER]).expect("world");
+        (kwd, world)
+    }
 
     #[test]
     fn tile_work_math() {
@@ -1803,5 +2145,132 @@ mod tests {
         assert_eq!(WallDirection::North.angle(), 0.0);
         assert!((WallDirection::West.angle() - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
         assert!((WallDirection::South.angle() - std::f32::consts::PI).abs() < 1e-6);
+    }
+
+    #[test]
+    fn random_texture_index_and_selection_flashing_per_player() {
+        let (kwd, mut world) = test_world();
+
+        // Порт `setAttributesFromTerrain`: индекс в диапазоне кадров,
+        // у террейна без RANDOM_TEXTURE остаётся 0.
+        let random = world.tile(3, 2).unwrap();
+        assert!(
+            (0..4).contains(&random.random_texture_index),
+            "random texture index {}",
+            random.random_texture_index
+        );
+        assert_eq!(world.tile(0, 0).unwrap().random_texture_index, 0);
+
+        // setSelected / setFlashed хранятся по игрокам.
+        let tile = world.tile_mut(0, 0).unwrap();
+        assert!(!tile.is_selected(PLAYER));
+        assert!(!tile.is_flashed(PLAYER));
+        tile.set_selected(true, PLAYER);
+        tile.set_flashed(true, PLAYER);
+        assert!(tile.is_selected(PLAYER));
+        assert!(tile.is_flashed(PLAYER));
+        assert!(!tile.is_selected(OTHER));
+        assert!(!tile.is_flashed(OTHER));
+        tile.set_selected(false, PLAYER);
+        tile.set_flashed(false, PLAYER);
+        assert!(!tile.is_selected(PLAYER));
+        assert!(!tile.is_flashed(PLAYER));
+
+        // changeTerrain тоже разыгрывает случайную текстуру.
+        world.alter_terrain(&kwd, 0, 0, RANDOM, OTHER);
+        let tile = world.tile(0, 0).unwrap();
+        assert_eq!(tile.terrain_id, RANDOM);
+        assert!((0..4).contains(&tile.random_texture_index));
+    }
+
+    #[test]
+    fn load_room_finds_continuous_wall_sections() {
+        let (_kwd, world) = test_world();
+        let room_index = world.tile(0, 1).unwrap().room_id.expect("room instance");
+        let room = &world.rooms[room_index as usize];
+
+        assert_eq!(room.owner_id, PLAYER);
+        assert_eq!(room.wall_sections.len(), 1);
+        let section = &room.wall_sections[0];
+        assert_eq!(section.direction, WallDirection::North);
+        assert_eq!(section.coordinates, vec![(0, 1), (1, 1), (2, 1)]);
+    }
+
+    #[test]
+    fn alter_terrain_matches_java() {
+        let (kwd, mut world) = test_world();
+
+        // Владелец ставится до смены местности; атрибуты — из нового террейна.
+        world.alter_terrain(&kwd, 0, 0, ROOM, OTHER);
+        let tile = world.tile(0, 0).unwrap();
+        assert_eq!(tile.terrain_id, ROOM);
+        assert_eq!(tile.owner_id, OTHER);
+        assert_eq!(tile.health, 100);
+        assert_eq!(tile.max_health, 100);
+
+        // playerId == 0 не меняет владельца; не-ownable террейн всё равно
+        // становится нейтральным.
+        world.alter_terrain(&kwd, 1, 0, PATH, 0);
+        let tile = world.tile(1, 0).unwrap();
+        assert_eq!(tile.terrain_id, PATH);
+        assert_eq!(tile.owner_id, NEUTRAL_PLAYER_ID);
+    }
+
+    #[test]
+    fn transfer_room_changes_owner_without_healing_and_capture_heals() {
+        let (kwd, mut world) = test_world();
+        let room_index = world.tile(0, 1).unwrap().room_id.expect("room instance");
+        let coordinates = world.rooms[room_index as usize].coordinates.clone();
+        for &(x, y) in &coordinates {
+            world.tile_mut(x, y).unwrap().health = 40;
+        }
+
+        // Порт `transferRoom`: владелец меняется, здоровье тайлов — нет.
+        world.transfer_room(&kwd, room_index, OTHER);
+        for &(x, y) in &coordinates {
+            let tile = world.tile(x, y).unwrap();
+            assert_eq!(tile.owner_id, OTHER);
+            assert_eq!(tile.health, 40);
+        }
+        assert_eq!(world.rooms[room_index as usize].owner_id, OTHER);
+
+        // Порт `captureRoom`: владелец и полное здоровье.
+        world.change_room_owner(&kwd, 0, 1, PLAYER);
+        for &(x, y) in &coordinates {
+            let tile = world.tile(x, y).unwrap();
+            assert_eq!(tile.owner_id, PLAYER);
+            assert_eq!(tile.health, tile.max_health);
+        }
+        let room = &world.rooms[room_index as usize];
+        assert_eq!(room.owner_id, PLAYER);
+        assert_eq!(room.health, room.max_health);
+    }
+
+    #[test]
+    fn repair_claim_and_dig_arithmetic_matches_java() {
+        let (kwd, mut world) = test_world();
+
+        // Ремонт своей стены: REPAIR_WALL_HEALTH / ticks = 10 за тик.
+        world.tile_mut(4, 1).unwrap().health = 50;
+        world.heal_tile(&kwd, 4, 1, PLAYER);
+        assert_eq!(world.tile(4, 1).unwrap().health, 60);
+
+        // Захват ничейной тропы: 5 тиков по 10 доводят до 100 и превращают
+        // в LAND, владелец — заявитель (порт convertsAtFullHealth).
+        assert_eq!(world.tile(3, 0).unwrap().health, 50);
+        for _ in 0..5 {
+            world.heal_tile(&kwd, 3, 0, PLAYER);
+        }
+        let tile = world.tile(3, 0).unwrap();
+        assert_eq!(tile.terrain_id, LAND);
+        assert_eq!(tile.owner_id, PLAYER);
+        assert!(tile.is_at_full_health());
+
+        // Копание нейтральной скалы: 10 урона за удар, затем destroyed-тип.
+        world.tile_mut(0, 2).unwrap().health = 10;
+        assert_eq!(world.damage_tile(&kwd, 0, 2, PLAYER), 0);
+        let tile = world.tile(0, 2).unwrap();
+        assert_eq!(tile.terrain_id, PATH);
+        assert_eq!(tile.owner_id, NEUTRAL_PLAYER_ID);
     }
 }

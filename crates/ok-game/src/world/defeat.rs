@@ -21,7 +21,7 @@ impl World {
     /// Порт `MapController.alterTerrain`: владелец ставится до смены
     /// местности (`changeTerrain` сам делает нейтральным не-ownable тайл),
     /// затем тайл метится изменённым.
-    fn alter_terrain(
+    pub fn alter_terrain(
         &mut self,
         kwd: &KwdFile,
         x: u16,
@@ -36,24 +36,6 @@ impl World {
         }
         self.change_terrain(kwd, x, y, terrain_id);
         self.mark_dirty(kwd, x, y);
-    }
-
-    /// Порт `MapController.transferRoom` в объёме смены владельца: тайлы и
-    /// сама комната переходят игроку. Как и в Java, здоровье не трогается.
-    /// Уведомления контролов (`room.captured`) пока не перенесены.
-    fn transfer_room_owner(&mut self, kwd: &KwdFile, room_index: u32, player_id: u8) {
-        let Some(room) = self.rooms.get(room_index as usize).cloned() else {
-            return;
-        };
-        for &(x, y) in &room.coordinates {
-            if let Some(tile) = self.tile_mut(x, y) {
-                tile.owner_id = player_id;
-            }
-            self.mark_dirty(kwd, x, y);
-        }
-        if let Some(room) = self.rooms.get_mut(room_index as usize) {
-            room.owner_id = player_id;
-        }
     }
 
     /// Порт `KeeperDefeatSystem.abandonLand` (Java KeeperDefeatSystem.java:238-260).
@@ -94,7 +76,7 @@ impl World {
         }
 
         for room_index in rooms {
-            self.transfer_room_owner(kwd, room_index, NEUTRAL_PLAYER_ID);
+            self.transfer_room(kwd, room_index, NEUTRAL_PLAYER_ID);
         }
     }
 }
