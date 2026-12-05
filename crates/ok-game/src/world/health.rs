@@ -272,8 +272,6 @@ impl World {
                 creature.removed = true;
             }
         }
-        // DeathSystem удаляет и разрушенные двери.
-        self.tick_door_death(now, decay);
     }
 
     /// `processUnconscious`: цель атаки снимается, здоровье 0, начало отсчёта

@@ -126,15 +126,15 @@ fn blueprint_has_no_health_until_built() {
 }
 
 #[test]
-fn damage_to_zero_stops_blocking_and_waits_for_death_system() {
+fn damage_to_zero_removes_the_door_immediately() {
     let (kwd, mut world, door) = own_door();
     assert_eq!(world.blocking_door((1, 0), 3), Some(door));
     assert!(world.damage_door(door, 1000));
     advance(&mut world, &kwd, 0.05);
-    assert_eq!(world.door(door).unwrap().health.unwrap().current, 0);
-    // Разрушенная дверь не блокирует путь, но ещё ждёт удаления.
+    // Java `processHealthDepleted`: не-существо удаляется сразу, вместе с
+    // нулевым здоровьем.
     assert_eq!(world.blocking_door((1, 0), 3), None);
-    assert!(world.door(door).is_some());
+    assert!(world.door(door).is_none());
 }
 
 fn creature_door_setup() -> (KwdFile, World, WorldDoorId) {

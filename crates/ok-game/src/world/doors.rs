@@ -60,8 +60,6 @@ pub struct WorldDoor {
     regeneration_time: Option<f64>,
     /// `Damage`: накопленный урон, который применит `HealthSystem`.
     damage: i32,
-    /// `Death.startTime`: дверь разрушена и ждёт `DeathSystem`.
-    dead_since: Option<f64>,
     /// Дверь не поворачивается, когда теряет стену с одной из сторон.
     support: Support,
 }
@@ -70,12 +68,6 @@ impl WorldDoor {
     /// `DoorAttackTarget.isBreakable`: построенная дверь с оставшимся здоровьем.
     pub(super) fn is_breakable(&self) -> bool {
         !self.blueprint && self.health.is_some_and(|health| health.current > 0)
-    }
-
-    /// Разрушенная дверь (`Health.health == 0`) больше не блокирует путь, но
-    /// удаляется только `DeathSystem` (Java `processHealthDepleted`).
-    fn is_destroyed(&self) -> bool {
-        self.dead_since.is_some()
     }
 
     fn stands(&self, world: &World, kwd: &KwdFile) -> bool {
@@ -149,7 +141,6 @@ impl World {
             build_health: i32::from(definition.health),
             regeneration_time: None,
             damage: 0,
-            dead_since: None,
             support,
         };
         if !door.stands(self, kwd) {
@@ -181,7 +172,7 @@ impl World {
     pub fn blocking_door(&self, point: Point, player_id: u8) -> Option<WorldDoorId> {
         let (id, door) = self
             .doors_at(point)
-            .find(|(_, door)| !door.blueprint && !door.is_destroyed())?;
+            .find(|(_, door)| !door.blueprint)?;
         (door.locked || door.owner_id != player_id).then_some(id)
     }
 
@@ -263,12 +254,9 @@ impl World {
     /// затем `Regeneration` раз в секунду на своей земле (у существа — каждый
     /// такт, у двери — раз в секунду). Счётчик сбрасывается на чужой земле.
     pub(super) fn tick_door_health(&mut self, elapsed: f64) {
-        let mut destroyed = Vec::new();
+        let mut destroyed: Vec<WorldDoorId> = Vec::new();
         for index in 0..self.doors.entries.len() {
             let Some(door) = self.doors.entries[index].as_ref() else { continue };
-            if door.dead_since.is_some() {
-                continue;
-            }
             let Some(health) = door.health else { continue };
             let (current, maximum) = (health.current, health.maximum);
             let (point, owner_id, health_gain, damage) =
@@ -302,34 +290,15 @@ impl World {
             let total = health.current.wrapping_add(delta);
             if total <= 0 {
                 health.current = 0;
-                door.dead_since = Some(elapsed);
-                destroyed.push(point);
+                // Java `HealthSystem.processHealthDepleted`: не-существо
+                // (дверь) удаляется сразу, без `DeathSystem`.
+                destroyed.push(WorldDoorId(index));
             } else {
                 health.current = total.min(health.maximum);
             }
         }
-        for point in destroyed {
-            self.mark_tag_changed(point);
-            self.invalidate_reachability();
-        }
-    }
-
-    /// `DeathSystem.processTick` для разрушенной двери: удаление через
-    /// `DEAD_BODY_DIES_AFTER_SECONDS`.
-    pub(super) fn tick_door_death(&mut self, now: f64, decay: f64) {
-        let removed: Vec<_> = self
-            .doors
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| {
-                let door = slot.as_ref()?;
-                door.dead_since
-                    .is_some_and(|start| now - start >= decay)
-                    .then_some(WorldDoorId(index))
-            })
-            .collect();
-        for id in removed {
+        for id in destroyed {
+            // `remove_door` сам метит тайл dirty и сбрасывает достижимость.
             self.remove_door(id);
         }
     }
