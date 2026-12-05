@@ -75,6 +75,10 @@ struct App {
     /// Предмет, удерживаемый рукой хранителя до сброса ПКМ.
     hand_object: Option<WorldObject>,
     hand_creature: Option<WorldCreatureId>,
+    /// Средняя кнопка мыши: вращение/наклон камеры (`PlayerCameraState`).
+    middle_drag: bool,
+    /// Одноразовая реакция руки (Slap/Drop*): тип и время старта.
+    reaction: Option<(CursorKind, Instant)>,
     start: Instant,
     shot: Option<(String, f32)>,
     shot_taken: bool,
@@ -1081,6 +1085,14 @@ impl ApplicationHandler for App {
             .with_inner_size(winit::dpi::LogicalSize::new(960.0, 600.0));
         match event_loop.create_window(attrs) {
             Ok(window) => {
+                // Руку рисуем сами; системный курсор Windows скрыт.
+                window.set_cursor_visible(false);
+                // Стартовая позиция руки — центр окна (до первого движения мыши).
+                let size = window.inner_size();
+                self.cursor = Some(winit::dpi::PhysicalPosition::new(
+                    size.width as f64 / 2.0,
+                    size.height as f64 / 2.0,
+                ));
                 self.window = Some(window);
                 // Текстурный кеш (runtime-версия AssetsConverter.TEXTURES)
                 match TextureCache::open(&self.dk2_root) {
@@ -1178,10 +1190,46 @@ impl ApplicationHandler for App {
                     self.pressed.remove(&event.physical_key);
                 }
             }
-            WindowEvent::MouseWheel { .. } => {
-                // Для зума колесом нужен MouseAxisTrigger-эквивалент.
+            WindowEvent::MouseWheel { delta, .. } => {
+                // Порт CAMERA_MOUSE_ZOOM_*: value = MOUSE_SENSITIVITY *
+                // ZOOM_MOUSE (0.08), затем camera.zoom(value * ZOOM_SPEED 20).
+                let lines = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 120.0,
+                };
+                self.camera.zoom(lines * 0.08 * 20.0);
             }
-            WindowEvent::CursorMoved { position, .. } => self.cursor = Some(position),
+            WindowEvent::CursorMoved { position, .. } => {
+                // Порт CAMERA_MOUSE_ROTATE: средняя кнопка + движение мыши.
+                // Shift запирает только наклон, Ctrl — только вращение.
+                if self.middle_drag {
+                    if let Some(previous) = self.cursor {
+                        let dx = (position.x - previous.x) as f32;
+                        let dy = (position.y - previous.y) as f32;
+                        let key = |code: KeyCode| {
+                            self.pressed.contains(&PhysicalKey::Code(code))
+                        };
+                        let shift =
+                            key(KeyCode::ShiftLeft) || key(KeyCode::ShiftRight);
+                        let ctrl =
+                            key(KeyCode::ControlLeft) || key(KeyCode::ControlRight);
+                        // Порт value * MOUSE_SENSITIVITY(1.0) * 2.
+                        let angle = 2.0 * 0.005;
+                        if !shift {
+                            self.camera.rotate_around(dx * angle);
+                        }
+                        if !ctrl {
+                            self.camera.pitch_around(-dy * angle);
+                        }
+                    }
+                }
+                self.cursor = Some(position);
+            }
+            WindowEvent::MouseInput {
+                button: MouseButton::Middle,
+                state,
+                ..
+            } => self.middle_drag = state == ElementState::Pressed,
             WindowEvent::CursorLeft { .. } => self.cursor = None,
             WindowEvent::Focused(false) => {
                 self.tag_drag.cancel();
@@ -1251,6 +1299,8 @@ impl App {
                 if let Some(world) = &mut self.world {
                     world.slap_creature(id);
                 }
+                // Одноразовая анимация Slap.png (15 кадров).
+                self.reaction = Some((CursorKind::Slap, Instant::now()));
                 return;
             }
             if self.hand_object.is_none() {
@@ -1296,6 +1346,15 @@ impl App {
             return;
         };
         let Some(object) = self.hand_object.take() else { return };
+        // Одноразовая анимация сброса: DropGold.png / DropThing.png.
+        self.reaction = Some((
+            if object.loose_gold.is_some() {
+                CursorKind::DropGold
+            } else {
+                CursorKind::DropThing
+            },
+            Instant::now(),
+        ));
         if let Some(world) = &mut self.world {
             // `point` уже прошёл проверку границ в `map_point`.
             let _ = world.drop_hand_object_at(object, point);
@@ -1478,7 +1537,18 @@ impl App {
         // Порт `PlayerInteractionState`: рука хранителя выбирает курсор.
         // IDLE по умолчанию, HOLD_GOLD с золотом в руке, HOLD_THING — с
         // остальными предметами и существами.
-        let kind = cursor_kind(self.hand_object.as_ref(), self.hand_creature.is_some());
+        // Реакция руки (Slap/Drop*) проигрывается один раз и перекрывает базу.
+        let reaction = self.reaction.filter(|(kind, started)| {
+            let frames = cursor::spec(*kind).frames.max(1);
+            started.elapsed().as_secs_f32()
+                < frames as f32 * (cursor::DELAY_MS as f32 / 1000.0)
+        });
+        if reaction.is_none() {
+            self.reaction = None;
+        }
+        let base_kind = cursor_kind(self.hand_object.as_ref(), self.hand_creature.is_some());
+        let kind = reaction.map_or(base_kind, |(kind, _)| kind);
+        let cursor_time = reaction.map_or(t, |(_, started)| started.elapsed().as_secs_f32());
         let cursor_position = self.cursor.map(|p| [p.x, p.y]);
         // Автоскриншот без событий мыши: ставим руку в центр окна, чтобы
         // проверить текстурированный курсор (обычный запуск это не затрагивает).
@@ -1499,7 +1569,7 @@ impl App {
             Some(CursorDraw {
                 image,
                 screen: [position[0] as f32, position[1] as f32],
-                frame: cursor::frame_index(image.layout.frames, t),
+                frame: cursor::frame_index(image.layout.frames, cursor_time),
             })
         });
 
@@ -1603,6 +1673,8 @@ pub fn run(
         tag_drag: TagDrag::default(),
         hand_object: None,
         hand_creature: None,
+        middle_drag: false,
+        reaction: None,
         start: Instant::now(),
         shot_taken: false,
         last_frame: Instant::now(),
