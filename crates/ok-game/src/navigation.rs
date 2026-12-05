@@ -109,8 +109,18 @@ pub(crate) fn room_accessible(
             let to_inside = inside(to);
             let prison = definition.name.eq_ignore_ascii_case("Prison");
             let pit = definition.name.eq_ignore_ascii_case("Combat Pit");
+            // `PrisonController.constructObjects`: дверь — первый тайл комнаты,
+            // у которого сосед снизу внутри клетки.
+            let door = room
+                .coordinates
+                .iter()
+                .copied()
+                .find(|&point| offset(point, 0, 1).is_some_and(inside));
+            // `fromX == null && fromY == null`:
+            // `DoubleQuadController` (Combat Pit, Temple) — `!inside`;
+            // `PrisonController` — доступно, только если дверь построена.
             let Some(from) = from else {
-                return prison || !to_inside;
+                return (prison && door.is_some()) || !to_inside;
             };
             let from_inside = inside(from);
             if from_inside == to_inside {
@@ -118,11 +128,6 @@ pub(crate) fn room_accessible(
             }
             if prison || pit {
                 // Порядок координат RoomInstance совпадает с порядком Java.
-                let door = room
-                    .coordinates
-                    .iter()
-                    .copied()
-                    .find(|&point| offset(point, 0, 1).is_some_and(inside));
                 let outside = if from_inside { to } else { from };
                 return door == Some(outside);
             }
@@ -294,7 +299,9 @@ impl<'a, A: NavigationAgent> PathFinder<'a, A> {
             return RoutePlan::Unreachable;
         };
         Route::plan(path, position, request, |tile| {
-            let door = self.world.blocking_door(tile, self.agent.movement().owner_id)?;
+            let door = self
+                .world
+                .blocking_door(tile, self.agent.movement().owner_id)?;
             self.agent.can_break_door(self.world, door).then_some(door)
         })
     }
@@ -574,6 +581,9 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ok_assets::kwd::catalog::{Room, TileConstruction};
+    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, Tile};
 
     #[test]
     fn heuristic() {
@@ -586,5 +596,85 @@ mod tests {
         assert_eq!(DEFAULT_COST, 1.0);
         assert_eq!(WATER_COST, 1.4);
         assert_eq!(DOOR_COST, 8.0);
+    }
+
+    /// Две комнаты 3×3 друг под другом: сверху Prison, снизу Combat Pit.
+    fn double_quad_world() -> (KwdFile, World) {
+        let room_types = [(17, "Prison"), (18, "Combat Pit")];
+        let kwd = KwdFile {
+            map: Some(GameMap {
+                width: 3,
+                height: 6,
+                tiles: (0..18)
+                    .map(|i| Tile {
+                        terrain_id: if i < 9 { 17 } else { 18 },
+                        player_id: 3,
+                        bridge: BridgeTerrainType::None,
+                        unknown: 0,
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                room_types
+                    .iter()
+                    .map(|&(terrain_id, _)| {
+                        (
+                            terrain_id,
+                            Terrain {
+                                terrain_id,
+                                flags: terrain_flag::OWNABLE | terrain_flag::ROOM,
+                                ..Terrain::default()
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            rooms_by_terrain_id: Some(
+                room_types
+                    .iter()
+                    .map(|&(terrain_id, name)| {
+                        (
+                            terrain_id,
+                            Room {
+                                room_id: terrain_id,
+                                terrain_id,
+                                name: name.to_owned(),
+                                tile_construction: TileConstruction::DoubleQuad,
+                                ..Room::default()
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[3]).unwrap();
+        (kwd, world)
+    }
+
+    #[test]
+    fn inaccessible_from_none_matches_java() {
+        let (kwd, world) = double_quad_world();
+        let prison = world
+            .rooms
+            .iter()
+            .position(|room| room.terrain_id == 17)
+            .unwrap() as u32;
+        let pit = world
+            .rooms
+            .iter()
+            .position(|room| room.terrain_id == 18)
+            .unwrap() as u32;
+        let room_at = |x, y| world.tile(x, y).and_then(|tile| tile.room_id);
+        // Центры 3×3-комнат — единственные inside-тайлы.
+        assert_eq!(room_at(1, 1), Some(prison));
+        assert_eq!(room_at(1, 4), Some(pit));
+
+        // DoubleQuad (Combat Pit): from == None → !inside.
+        assert!(!room_accessible(&world, &kwd, None, (1, 4), pit));
+        assert!(room_accessible(&world, &kwd, None, (0, 3), pit));
+        // Prison: from == None → door.is_some() || !inside.
+        assert!(room_accessible(&world, &kwd, None, (1, 1), prison));
+        assert!(room_accessible(&world, &kwd, None, (0, 0), prison));
     }
 }

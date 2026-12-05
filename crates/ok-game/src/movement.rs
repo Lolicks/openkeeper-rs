@@ -3,19 +3,71 @@
 //! `FollowPath`, `Arrive`, `ReachOrientation`, `PrioritySteering` (Apache-2.0).
 
 use crate::navigation::{MapPath, Point};
-use crate::world::WorldDoorId;
+use crate::world::{World, WorldDoorId};
 
 /// Проекция позиции jME на XZ; центры тайлов имеют целые координаты.
 pub type PlanePoint = [f32; 2];
 
+/// `Math.round(float)`: ближайшее целое, половины — в сторону `+∞`
+/// (`-0.5` → `0`, `-2.5` → `-2`), NaN → `0`, переполнение насыщается.
+///
+/// Сумма считается в `f64`: для любого `f32` она точна, поэтому округление
+/// совпадает с `Math.round(float)` и на границе `0.49999997f` даёт `0`
+/// (наивное сложение во `f32` округлило бы сумму до `1.0`).
+fn java_round(value: f32) -> i32 {
+    (f64::from(value) + 0.5).floor() as i32
+}
+
+/// `WorldUtils.vectorToPoint(float, float)`: `Point(Math.round(x), Math.round(y))`.
+/// Java `Point` — знаковый; карта адресуется `u16`, поэтому отрицательный
+/// результат (и выход за `u16`) даёт `None`, как и любой тайл вне карты.
 pub fn position_tile([x, z]: PlanePoint) -> Option<Point> {
-    // Math.round(float) округляет половины в сторону +∞, в том числе -0.5.
-    let tile = |v| u16::try_from((f64::from(v) + 0.5).floor() as i32).ok();
+    let tile = |v: f32| u16::try_from(java_round(v)).ok();
     Some((tile(x)?, tile(z)?))
 }
 
 fn tile_center((x, y): Point) -> PlanePoint {
     [f32::from(x), f32::from(y)]
+}
+
+/// Порт `PositionSystem.isWalkingIntoBlockingDoor` + `pushBack` для одной
+/// сущности. Вызывается после смены тайла во время движения.
+///
+/// Если у сущности ещё есть маршрут (`Navigation != null`) и новый тайл занят
+/// блокирующей для неё дверью (`getBlockingDoor`), она возвращается в центр
+/// предыдущего тайла, а маршрут снимается. Java при этом не обновляет
+/// `mapTilesByEntities` — сущность остаётся в предыдущем тайле.
+///
+/// `previous_tile == None` соответствует `processAddedEntities`: сущность
+/// только запоминает тайл, отката нет. Возвращает `true`, если был откат
+/// (маршрут снят и позиция изменена).
+pub fn push_back_from_blocking_door(
+    world: &World,
+    owner_id: u8,
+    pose: &mut Pose,
+    navigation: &mut Option<Route>,
+    previous_tile: Option<Point>,
+) -> bool {
+    let Some(previous) = previous_tile else {
+        return false;
+    };
+    // Без компонента Navigation Java не проверяет дверь вовсе.
+    if navigation.is_none() {
+        return false;
+    }
+    let Some(current) = position_tile(pose.position) else {
+        return false;
+    };
+    if current == previous {
+        return false;
+    }
+    // Порт `getBlockingDoor(x, y, ownerId)`: запертая или чужая построенная дверь.
+    if world.blocking_door(current, owner_id).is_none() {
+        return false;
+    }
+    pose.position = tile_center(previous);
+    *navigation = None;
+    true
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -396,5 +448,148 @@ fn limit(v: PlanePoint, max: f32) -> PlanePoint {
         scale(v, (max2 / length2).sqrt())
     } else {
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ok_assets::kwd::catalog2::Door;
+    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+    use ok_assets::kwd::things::{DoorThing, Thing};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, Tile};
+
+    #[test]
+    fn position_tile_rounds_like_java_math_round() {
+        // Math.round(float): ближайшее целое, половины — к +∞.
+        assert_eq!(position_tile([0.49999997, 0.0]), Some((0, 0)));
+        assert_eq!(position_tile([0.5, 0.0]), Some((1, 0)));
+        assert_eq!(position_tile([1.5, 0.0]), Some((2, 0)));
+        // Отрицательные: -0.6 → -1 (нет такого тайла), -0.5 → 0.
+        assert_eq!(position_tile([-0.6, 0.0]), None);
+        assert_eq!(position_tile([-0.5, 0.0]), Some((0, 0)));
+        assert_eq!(java_round(-0.6), -1);
+        assert_eq!(java_round(-0.5), 0);
+        assert_eq!(java_round(-2.5), -2);
+        assert_eq!(java_round(2.5), 3);
+    }
+
+    /// Мир 4×1 с запертой своей дверью на тайле (1, 0).
+    fn locked_door_world() -> World {
+        let kwd = KwdFile {
+            map: Some(GameMap {
+                width: 4,
+                height: 1,
+                tiles: (0..4)
+                    .map(|_| Tile {
+                        terrain_id: 1,
+                        player_id: 3,
+                        bridge: BridgeTerrainType::None,
+                        unknown: 0,
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [(1, terrain_flag::OWNABLE)]
+                    .map(|(terrain_id, flags)| {
+                        (
+                            terrain_id,
+                            Terrain {
+                                terrain_id,
+                                flags,
+                                ..Terrain::default()
+                            },
+                        )
+                    })
+                    .into(),
+            ),
+            doors: Some(
+                [(
+                    1,
+                    Door {
+                        // IS_BARRICADE: стены не нужны, дверь ставится.
+                        flags: 0x0040,
+                        health: 100,
+                        ..Door::default()
+                    },
+                )]
+                .into(),
+            ),
+            things: Some(vec![Thing::Door(DoorThing {
+                pos_x: 1,
+                pos_y: 0,
+                door_id: 1,
+                player_id: 3,
+                flag: 1, // LOCKED
+                ..DoorThing::default()
+            })]),
+            ..KwdFile::default()
+        };
+        World::new(&kwd, &[3]).unwrap()
+    }
+
+    #[test]
+    fn pushes_back_out_of_locked_door_tile() {
+        let world = locked_door_world();
+        assert!(world.blocking_door((1, 0), 3).is_some());
+
+        let mut pose = Pose {
+            position: [1.2, 0.0],
+            rotation: 0.0,
+        };
+        let mut navigation = Some(Route {
+            target: (2, 0),
+            face: None,
+            waypoints: vec![[0.0, 0.0], [2.0, 0.0]],
+        });
+
+        assert!(push_back_from_blocking_door(
+            &world,
+            3,
+            &mut pose,
+            &mut navigation,
+            Some((0, 0)),
+        ));
+        // Откат в центр предыдущего тайла и снятие маршрута.
+        assert_eq!(pose.position, [0.0, 0.0]);
+        assert!(navigation.is_none());
+    }
+
+    #[test]
+    fn no_push_back_without_navigation_or_without_blocking_door() {
+        let world = locked_door_world();
+        let mut pose = Pose {
+            position: [1.2, 0.0],
+            rotation: 0.0,
+        };
+        // Нет Navigation — Java не проверяет дверь.
+        let mut navigation = None;
+        assert!(!push_back_from_blocking_door(
+            &world,
+            3,
+            &mut pose,
+            &mut navigation,
+            Some((0, 0)),
+        ));
+        assert_eq!(pose.position, [1.2, 0.0]);
+
+        // Своя незапертая дверь не блокирует: снимаем замок.
+        let mut world = locked_door_world();
+        let door = world.doors_at((1, 0)).next().unwrap().0;
+        assert!(world.toggle_door_lock(door, 3));
+        let mut navigation = Some(Route {
+            target: (2, 0),
+            face: None,
+            waypoints: vec![[0.0, 0.0], [2.0, 0.0]],
+        });
+        assert!(!push_back_from_blocking_door(
+            &world,
+            3,
+            &mut pose,
+            &mut navigation,
+            Some((0, 0)),
+        ));
+        assert_eq!(pose.position, [1.2, 0.0]);
+        assert!(navigation.is_some());
     }
 }
