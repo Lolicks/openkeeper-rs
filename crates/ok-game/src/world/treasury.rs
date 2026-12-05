@@ -144,6 +144,22 @@ pub(super) struct Treasuries {
     gold: BTreeMap<u8, PlayerGoldControl>,
 }
 
+impl Treasuries {
+    /// `IRoomController.hasObjectControl(ObjectType.GOLD)`: у комнаты есть
+    /// хранилище золота. В порте это только обычные Сокровищницы
+    /// (`TreasuryController`); Сердце и Казино пока не заведены.
+    pub(super) fn has_gold_control(&self, room_index: u32) -> bool {
+        self.rooms.contains_key(&room_index)
+    }
+
+    /// `IRoomObjectControl.isFullCapacity`: `currentCapacity >= maxCapacity`.
+    pub(super) fn is_gold_full(&self, room_index: u32) -> bool {
+        self.rooms
+            .get(&room_index)
+            .is_some_and(|treasury| treasury.used_capacity >= treasury.max_capacity)
+    }
+}
+
 impl World {
     /// Сокровищница комнаты с данным номером.
     pub fn treasury(&self, room_index: u32) -> Option<&Treasury> {

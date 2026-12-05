@@ -11,7 +11,66 @@ use crate::navigation::{JavaRandom, Point};
 
 const OBJECT_GOLD_ID: u8 = 1;
 
+/// `Player.GOOD_PLAYER_ID`.
+const GOOD_PLAYER_ID: u8 = 1;
+
 impl World {
+    /// Порт `LooseObjectSystem.processTick`: свободно лежащие предметы
+    /// попадают в хранилище комнаты под ними. В порте свободно лежат только
+    /// кучи золота, поэтому из всей ветки Java перенесено золото.
+    pub(super) fn tick_loose_objects(&mut self, kwd: &KwdFile) {
+        // Сначала снимок: `add_gold` ниже занимает `&mut self`.
+        let piles: Vec<(WorldObjectId, Point, i32)> = self
+            .objects()
+            .filter_map(|(id, object)| {
+                let gold = object.loose_gold?;
+                let point = position_tile([object.position[0], object.position[2]])?;
+                Some((id, point, gold))
+            })
+            .collect();
+
+        for (id, point, gold) in piles {
+            // Java LooseObjectSystem.java:104-110: на земле GOOD/NEUTRAL не
+            // подбираются не-золотые предметы. В индексе `loose_gold` лежат
+            // только кучи золота, поэтому правило для нас всегда ложно.
+            let is_gold = self.objects.get(id.0).is_some_and(|object| {
+                object.as_ref().is_some_and(|object| object.loose_gold.is_some())
+            });
+            let Some(tile) = self.tile(point.0, point.1) else { continue };
+            if (tile.owner_id == GOOD_PLAYER_ID || tile.owner_id == NEUTRAL_PLAYER_ID) && !is_gold {
+                continue;
+            }
+            let Some(room) = tile.room_id else { continue };
+            // `roomController.hasObjectControl(GOLD) && !isFullCapacity()`
+            if !self.treasuries.has_gold_control(room) || self.treasuries.is_gold_full(room) {
+                continue;
+            }
+            let owner_id = self.rooms[room as usize].owner_id;
+            // `addItem(gold, point)`: в Сокровищницу на тайле, остаток — по её
+            // тайлам; хранителю-владельцу начисляется поместившееся.
+            let left = self.add_gold(kwd, owner_id, Some(point), gold);
+            if left == 0 {
+                // `entityData.removeEntity`: убрать кучу и почистить индекс.
+                self.remove_loose_object(kwd, id, point);
+            } else if let Some(object) = self.objects.get_mut(id.0).and_then(Option::as_mut) {
+                // `new Gold(goldLeft, gold.maxGold)`.
+                object.loose_gold = Some(left);
+            }
+        }
+    }
+
+    fn remove_loose_object(&mut self, kwd: &KwdFile, id: WorldObjectId, point: Point) {
+        if self.objects.get_mut(id.0).and_then(Option::take).is_some() {
+            if let Some(piles) = self.loose_gold.get_mut(&point) {
+                piles.retain(|candidate| *candidate != id);
+                if piles.is_empty() {
+                    self.loose_gold.remove(&point);
+                }
+            }
+            self.mark_dirty(kwd, point.0, point.1);
+        }
+    }
+
     fn loose_pile_at(&self, point: Point) -> Option<WorldObjectId> {
         self.loose_gold.get(&point)?.first().copied().filter(|id| id.0 < self.gold_lookup_limit)
     }
@@ -149,5 +208,185 @@ impl World {
                 regeneration_time: None,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ok_assets::kwd::catalog::{object_flag, room_flag, GameObject, Room, TileConstruction};
+    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+    use ok_assets::kwd::variables::{MiscType, MiscVariable};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    use super::*;
+
+    const WIDTH: u16 = 7;
+    const HEIGHT: u16 = 6;
+    const FLOOR_TERRAIN: u8 = 1;
+    const ROCK_TERRAIN: u8 = 3;
+    const TREASURY_TERRAIN: u8 = 14;
+    const OWNER: u8 = 3;
+    const GOLD_PER_TILE: i32 = 100;
+
+    /// Карта 7×6: скала по краю, пол, одна Сокровищница на (2, 1).
+    fn fixture() -> KwdFile {
+        let treasury = Room {
+            room_id: 1,
+            name: "Treasury".into(),
+            terrain_id: TREASURY_TERRAIN,
+            tile_construction: TileConstruction::Normal,
+            flags: room_flag::PLACEABLE_ON_LAND | room_flag::BUILDABLE,
+            ..Room::default()
+        };
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: u32::from(WIDTH),
+                height: u32::from(HEIGHT),
+                tiles: (0..HEIGHT)
+                    .flat_map(|y| {
+                        (0..WIDTH).map(move |x| {
+                            let edge = x == 0 || y == 0 || x == WIDTH - 1 || y == HEIGHT - 1;
+                            Tile {
+                                terrain_id: if edge {
+                                    ROCK_TERRAIN
+                                } else if (x, y) == (2, 1) {
+                                    TREASURY_TERRAIN
+                                } else {
+                                    FLOOR_TERRAIN
+                                },
+                                player_id: if edge { NEUTRAL_PLAYER_ID } else { OWNER },
+                                bridge: BridgeTerrainType::None,
+                                unknown: 0,
+                            }
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [
+                    (FLOOR_TERRAIN, terrain_flag::OWNABLE),
+                    (ROCK_TERRAIN, terrain_flag::SOLID),
+                    (TREASURY_TERRAIN, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                ]
+                .map(|(terrain_id, flags)| (terrain_id, Terrain { terrain_id, flags, ..Terrain::default() }))
+                .into(),
+            ),
+            rooms: Some([(1, treasury.clone())].into()),
+            rooms_by_terrain_id: Some([(TREASURY_TERRAIN, treasury)].into()),
+            objects: Some(
+                [(OBJECT_GOLD_ID, object_flag::OBJECT_TYPE_GOLD)]
+                    .map(|(object_id, flags)| {
+                        (object_id, GameObject { object_id, width: 0.0, flags, ..GameObject::default() })
+                    })
+                    .into(),
+            ),
+            ..KwdFile::default()
+        };
+        let id = MiscType::MaxGoldPerTreasuryTile.value();
+        kwd.vars.variables.insert(
+            id,
+            MiscVariable { variable_id: id, value: GOLD_PER_TILE as f32, ..MiscVariable::default() },
+        );
+        kwd
+    }
+
+    fn world(kwd: &KwdFile) -> World {
+        World::new(kwd, &[OWNER]).expect("world")
+    }
+
+    fn spawn_gold(world: &mut World, x: u16, y: u16, amount: i32) -> WorldObjectId {
+        world.push_object(WorldObject {
+            object_id: OBJECT_GOLD_ID,
+            owner_id: NEUTRAL_PLAYER_ID,
+            position: [f32::from(x), FLOOR_HEIGHT, f32::from(y)],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: Some(amount),
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+        })
+    }
+
+    fn treasury_room(world: &World) -> u32 {
+        world.tile(2, 1).unwrap().room_id.expect("treasury room")
+    }
+
+    fn loose_piles(world: &World) -> Vec<(Point, i32)> {
+        world
+            .objects()
+            .filter_map(|(_, object)| {
+                let gold = object.loose_gold?;
+                let point = position_tile([object.position[0], object.position[2]])?;
+                Some((point, gold))
+            })
+            .collect()
+    }
+
+    /// `LooseObjectSystem.java:118-128`: куча на Сокровищнице поглощается,
+    /// хранителю начисляется ровно поместившееся, объект исчезает.
+    #[test]
+    fn gold_pile_on_treasury_is_absorbed_and_credited() {
+        let kwd = fixture();
+        let mut world = world(&kwd);
+        let room = treasury_room(&world);
+        spawn_gold(&mut world, 2, 1, 50);
+
+        world.tick_loose_objects(&kwd);
+
+        assert!(loose_piles(&world).is_empty());
+        assert_eq!(world.treasury(room).unwrap().used_capacity(), 50);
+        assert_eq!(world.keeper(OWNER).unwrap().gold(), 50);
+    }
+
+    /// `isFullCapacity`: на полной Сокровищнице куча остаётся лежать.
+    #[test]
+    fn gold_pile_stays_when_treasury_is_full() {
+        let kwd = fixture();
+        let mut world = world(&kwd);
+        let room = treasury_room(&world);
+        let left = world.add_gold(&kwd, OWNER, None, GOLD_PER_TILE);
+        assert_eq!(left, 0);
+        spawn_gold(&mut world, 2, 1, 40);
+
+        world.tick_loose_objects(&kwd);
+
+        assert_eq!(loose_piles(&world), vec![((2, 1), 40)]);
+        assert_eq!(world.treasury(room).unwrap().used_capacity(), GOLD_PER_TILE);
+        assert_eq!(world.keeper(OWNER).unwrap().gold(), GOLD_PER_TILE);
+    }
+
+    /// Если поместилось только часть, остаток остаётся в куче (`Gold(goldLeft)`).
+    #[test]
+    fn gold_pile_keeps_leftover_when_treasury_has_little_space() {
+        let kwd = fixture();
+        let mut world = world(&kwd);
+        let room = treasury_room(&world);
+        world.add_gold(&kwd, OWNER, None, 80);
+        spawn_gold(&mut world, 2, 1, 50);
+
+        world.tick_loose_objects(&kwd);
+
+        assert_eq!(loose_piles(&world), vec![((2, 1), 30)]);
+        assert_eq!(world.treasury(room).unwrap().used_capacity(), GOLD_PER_TILE);
+        assert_eq!(world.keeper(OWNER).unwrap().gold(), GOLD_PER_TILE);
+    }
+
+    /// На обычном полу (вне комнаты) `roomController == null` — не трогаем.
+    #[test]
+    fn gold_pile_on_plain_floor_is_ignored() {
+        let kwd = fixture();
+        let mut world = world(&kwd);
+        let room = treasury_room(&world);
+        spawn_gold(&mut world, 2, 3, 30);
+
+        world.tick_loose_objects(&kwd);
+
+        assert_eq!(loose_piles(&world), vec![((2, 3), 30)]);
+        assert_eq!(world.treasury(room).unwrap().used_capacity(), 0);
+        assert_eq!(world.keeper(OWNER).unwrap().gold(), 0);
     }
 }

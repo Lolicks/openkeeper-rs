@@ -114,6 +114,8 @@ impl World {
         }
         // GameLoopManager: ChickenAiSystem после CreatureAiSystem, до TaskManager
         self.tick_chicken_ai(kwd, time, rng);
+        // GameLoopManager: LooseObjectSystem после ChickenAiSystem, до TaskManager
+        self.tick_loose_objects(kwd);
         self.assign_diggers(kwd, unemployed, time, rng);
     }
 
