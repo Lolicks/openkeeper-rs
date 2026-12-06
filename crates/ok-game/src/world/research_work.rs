@@ -123,6 +123,9 @@ impl World {
         // GameLoopManager: LooseObjectSystem после ChickenAiSystem, до TaskManager
         self.tick_loose_objects(kwd);
         self.assign_diggers(kwd, unemployed, time, rng);
+        // GameLoopManager: TrapSystem и ShotSystem после TaskManager.
+        self.tick_traps(kwd, time);
+        self.tick_shots(kwd, tpf);
     }
 
     /// Подмножество GameLoopManager: книги, затем задания существ с отдельным
