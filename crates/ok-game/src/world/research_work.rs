@@ -129,6 +129,8 @@ impl World {
         // GameLoopManager: TrapSystem и ShotSystem после TaskManager.
         self.tick_traps(kwd, time);
         self.tick_shots(kwd, tpf);
+        // Порт `FogOfWarController.processTick`: обновление из наблюдателей.
+        self.update_fog_of_war(kwd);
     }
 
     /// Подмножество GameLoopManager: книги, затем задания существ с отдельным

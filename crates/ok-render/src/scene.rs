@@ -3260,6 +3260,11 @@ impl ApplicationHandler for App {
                     .map(|p| p.keys().copied().collect())
                     .unwrap_or_default();
                 self.world = ok_game::World::new(&self.kwd, &player_ids);
+                // Порт `GameClientState`: туман войны включён для локального
+                // игрока с начальным раскрытием уровня.
+                if let Some(world) = &mut self.world {
+                    world.enable_fog_of_war(&self.kwd, LOCAL_PLAYER);
+                }
 
                 if let Some(world) = &self.world {
                     self.simulation = Some(LevelSimulation::new(
