@@ -46,7 +46,7 @@ mod hunger;
 pub use hunger::{CreatureHunger, EatWork};
 mod lair;
 pub use lair::{CreatureSleep, Lair, LairWork, LAIR_ROOM_ID};
-mod fog;
+pub mod fog;
 mod spells;
 mod loose_gold;
 mod mana;
@@ -817,6 +817,9 @@ pub struct World {
     stored_corpses: HashMap<WorldCreatureId, graveyard::StoredCorpse>,
     /// Порт компонента `GraveyardDecompose`: накопленное по номеру комнаты.
     graveyard_decompose: BTreeMap<u32, i32>,
+    /// Активный туман войны локального наблюдателя
+    /// (`FogOfWarController`). `None` — туман не включён, всё видимо.
+    fog: Option<fog::FogOfWar>,
 }
 
 impl World {
@@ -953,6 +956,7 @@ impl World {
             events: events::GameEventBus::default(),
             stored_corpses: HashMap::new(),
             graveyard_decompose: BTreeMap::new(),
+            fog: None,
         };
 
         // Порт loadRooms(): сначала комнаты из редактора, затем все тайлы.
@@ -1057,6 +1061,10 @@ impl World {
         tile: (u16, u16),
         player_id: u8,
     ) -> Option<WorldObject> {
+        // U23: то, что скрыто туманом, нельзя поднять с карты.
+        if !self.is_visible_for(player_id, tile.0, tile.1) {
+            return None;
+        }
         let id = self.objects().find_map(|(id, object)| {
             let point = crate::movement::position_tile([object.position[0], object.position[2]])?;
             (point == tile
@@ -2497,6 +2505,356 @@ impl World {
         }
     }
 
+    // ---- Туман войны (R3/N9/U23) ----
+
+    /// Включить туман войны для локального наблюдателя: создать состояние
+    /// и выполнить начальное раскрытие (`seedLevelStart`).
+    pub fn enable_fog_of_war(&mut self, kwd: &KwdFile, viewer_id: u8) {
+        self.fog = Some(fog::FogOfWar::new(
+            viewer_id,
+            self.width,
+            self.height,
+            kwd,
+        ));
+        self.seed_fog_of_war(kwd);
+    }
+
+    /// `RESET_FOW`: пере-раскрыть уровень как в начале игры.
+    pub fn reset_fog_of_war(&mut self, kwd: &KwdFile) {
+        self.seed_fog_of_war(kwd);
+    }
+
+    /// `REMOVE_FOW`: раскрыть всё и больше ничего не скрывать.
+    pub fn disable_fog_of_war(&mut self) {
+        if let Some(fog) = self.fog.as_mut() {
+            fog.disable();
+        }
+    }
+
+    pub fn fog_of_war(&self) -> Option<&fog::FogOfWar> {
+        self.fog.as_ref()
+    }
+
+    pub fn fog_of_war_mut(&mut self) -> Option<&mut fog::FogOfWar> {
+        self.fog.as_mut()
+    }
+
+    fn catalog_terrain_has_flag(&self, terrain_id: u8, flag: u32) -> bool {
+        self.hand_catalog
+            .terrain_flags
+            .get(&terrain_id)
+            .is_some_and(|flags| flags & flag != 0)
+    }
+
+    /// Порт `FogOfWarController.seedLevelStart`: очистить состояние,
+    /// раскрыть свою землю с не-SOLID соседями, нейтральный
+    /// `ALWAYS_EXPLORED`, очистить границу и раскрыть action point'ы
+    /// с `REVEAL_THROUGH_FOG_OF_WAR`.
+    pub fn seed_fog_of_war(&mut self, kwd: &KwdFile) {
+        let Some(mut fog) = self.fog.take() else {
+            return;
+        };
+        fog.clear();
+        let viewer_id = fog.viewer_id();
+
+        let mut explored: Vec<(u16, u16)> = Vec::new();
+        // Сначала собираем точки, затем мутируем состояние: `kwd`-запросы
+        // не должны пересекаться с заимствованием `self.tiles`.
+        for tile in &self.tiles {
+            let Some(terrain) = self.terrain(kwd, tile) else {
+                continue;
+            };
+            if tile.owner_id == viewer_id {
+                explored.push((tile.x, tile.y));
+                if !terrain.has_flag(terrain_flag::SOLID) {
+                    for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                        let x = i32::from(tile.x) + dx;
+                        let y = i32::from(tile.y) + dy;
+                        if let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) {
+                            if x < self.width && y < self.height {
+                                explored.push((x, y));
+                            }
+                        }
+                    }
+                }
+            } else if tile.owner_id == NEUTRAL_PLAYER_ID
+                && terrain.has_flag(terrain_flag::ALWAYS_EXPLORED)
+            {
+                explored.push((tile.x, tile.y));
+            }
+        }
+        for (x, y) in explored {
+            fog.explore(i32::from(x), i32::from(y));
+        }
+
+        // `clearBorder`: граница карты всегда неисследована.
+        for x in 0..self.width {
+            fog.unexplore(i32::from(x), 0);
+            fog.unexplore(i32::from(x), i32::from(self.height) - 1);
+        }
+        for y in 0..self.height {
+            fog.unexplore(0, i32::from(y));
+            fog.unexplore(i32::from(self.width) - 1, i32::from(y));
+        }
+
+        for action_point in &self.action_points {
+            if action_point.flags
+                & ok_assets::kwd::things::action_point_flag::REVEAL_THROUGH_FOG_OF_WAR
+                != 0
+            {
+                let start = (
+                    action_point.start_x.clamp(0, i32::from(self.width) - 1) as u16,
+                    action_point.start_y.clamp(0, i32::from(self.height) - 1) as u16,
+                );
+                let end = (
+                    action_point.end_x.clamp(0, i32::from(self.width) - 1) as u16,
+                    action_point.end_y.clamp(0, i32::from(self.height) - 1) as u16,
+                );
+                fog.explore_rect(start, end);
+            }
+        }
+
+        self.fog = Some(fog);
+    }
+
+    /// Обновить туман из существ-наблюдателей. Радиус зрения — из данных
+    /// существа (`Creature.Attributes.distanceCanSee`), иначе 2 тайла.
+    pub fn update_fog_of_war(&mut self, kwd: &KwdFile) {
+        let Some(mut fog) = self.fog.take() else {
+            return;
+        };
+        let viewer_id = fog.viewer_id();
+        let mut observers = Vec::new();
+        for creature in &self.creatures {
+            if creature.owner_id != viewer_id
+                || creature.imprisoned
+                || creature.removed
+                || creature.hand_carried
+                || creature.condition == CreatureCondition::Dead
+                || creature.dead_body_since.is_some()
+            {
+                continue;
+            }
+            let Some(point) =
+                crate::movement::position_tile([creature.pose.position[0], creature.pose.position[1]])
+            else {
+                continue;
+            };
+            // Как в Java: существо в закрытой двери не видит.
+            if self.fog_door_blocks(kwd, point) {
+                continue;
+            }
+            let (vision_radius, perception_range) = kwd
+                .creatures
+                .as_ref()
+                .and_then(|creatures| creatures.get(&creature.creature_id))
+                .map(|definition| {
+                    (
+                        definition.attributes.distance_can_see,
+                        definition.attributes.perception_range,
+                    )
+                })
+                .unwrap_or((2.0, 0.0));
+            observers.push(fog::FogObserver {
+                point,
+                vision_radius,
+                perception_range,
+            });
+        }
+        fog.update_observers(&observers, |point| self.fog_blocks_sight(kwd, point));
+        self.fog = Some(fog);
+    }
+
+    /// Порт `FogOfWarController.blocksSight`: за картой и в SOLID смотреть
+    /// нельзя; построенная не-баррикада закрывает вид (порт `DoorViewState`:
+    /// открытость дверей пока не моделируется, считается закрытой).
+    fn fog_blocks_sight(&self, kwd: &KwdFile, point: crate::navigation::Point) -> bool {
+        let Some(tile) = self.tile(point.0, point.1) else {
+            return true;
+        };
+        if self.catalog_terrain_has_flag(tile.terrain_id, terrain_flag::SOLID) {
+            return true;
+        }
+        self.fog_door_blocks(kwd, point)
+    }
+
+    fn fog_door_blocks(&self, kwd: &KwdFile, point: crate::navigation::Point) -> bool {
+        self.doors_at(point).any(|(_, door)| {
+            if door.blueprint {
+                return false;
+            }
+            let barricade = kwd
+                .doors
+                .as_ref()
+                .and_then(|doors| doors.get(&door.door_id))
+                .is_some_and(|definition| {
+                    definition.flags & ok_assets::kwd::catalog2::door_flag::IS_BARRICADE != 0
+                });
+            !barricade
+        })
+    }
+
+    /// Виден ли тайл наблюдателю. Без включённого тумана всё видимо.
+    pub fn is_visible(&self, x: u16, y: u16) -> bool {
+        let Some(tile) = self.tile(x, y) else {
+            return false;
+        };
+        match self.fog.as_ref() {
+            None => true,
+            Some(fog) => {
+                let reveal_through_fog = self
+                    .catalog_terrain_has_flag(tile.terrain_id, terrain_flag::REVEAL_THROUGH_FOG_OF_WAR);
+                fog.is_visible((x, y), reveal_through_fog)
+            }
+        }
+    }
+
+    pub fn is_visible_at(&self, point: crate::tile_selection::TileIndex) -> bool {
+        match (u16::try_from(point.0), u16::try_from(point.1)) {
+            (Ok(x), Ok(y)) => self.is_visible(x, y),
+            _ => false,
+        }
+    }
+
+    /// Видимость для конкретного игрока: чужой/неизвестный наблюдатель
+    /// ничего не скрывает, чтобы логика не зависела от клиентского тумана.
+    pub fn is_visible_for(&self, player_id: u8, x: u16, y: u16) -> bool {
+        match self.fog.as_ref() {
+            Some(fog) if fog.viewer_id() == player_id => self.is_visible(x, y),
+            _ => true,
+        }
+    }
+
+    /// Исследован ли тайл (включая script-reveal). Без тумана — да.
+    pub fn is_explored(&self, x: u16, y: u16) -> bool {
+        if self.tile(x, y).is_none() {
+            return false;
+        }
+        match self.fog.as_ref() {
+            None => true,
+            Some(fog) => fog.is_explored((x, y)),
+        }
+    }
+
+    pub fn is_explored_at(&self, point: crate::tile_selection::TileIndex) -> bool {
+        match (u16::try_from(point.0), u16::try_from(point.1)) {
+            (Ok(x), Ok(y)) => self.is_explored(x, y),
+            _ => false,
+        }
+    }
+
+    pub fn is_perceived(&self, x: u16, y: u16) -> bool {
+        self.fog
+            .as_ref()
+            .is_some_and(|fog| fog.is_perceived((x, y)))
+    }
+
+    /// Порт `FogOfWarController.isHighlightable`: неизвестный тайл можно
+    /// выделить (pending), исследованный — только при флаге `TAGGABLE`.
+    pub fn is_highlightable(&self, x: u16, y: u16) -> bool {
+        let Some(tile) = self.tile(x, y) else {
+            return false;
+        };
+        if !self.is_explored(x, y) {
+            return true;
+        }
+        self.catalog_terrain_has_flag(tile.terrain_id, terrain_flag::TAGGABLE)
+    }
+
+    /// Порт `MapViewController.getTerrain`: невидимый тайл рисуется простым
+    /// камнем; воспринятый занятый тайл — `Claim Scan`, если он есть.
+    pub fn render_terrain_id(&self, x: u16, y: u16) -> Option<u8> {
+        let tile = self.tile(x, y)?;
+        if self.is_visible(x, y) {
+            return Some(tile.terrain_id);
+        }
+        if let Some(fog) = self.fog.as_ref() {
+            if fog.is_perceived((x, y))
+                && (tile.owner_id != NEUTRAL_PLAYER_ID
+                    || self.catalog_terrain_has_flag(tile.terrain_id, terrain_flag::ROOM))
+            {
+                if let Some(claim_scan) = fog.claim_scan_terrain_id() {
+                    return Some(claim_scan);
+                }
+            }
+            return Some(fog.placeholder_terrain_id().unwrap_or(tile.terrain_id));
+        }
+        Some(tile.terrain_id)
+    }
+
+    pub fn render_terrain<'a>(
+        &self,
+        kwd: &'a KwdFile,
+        x: u16,
+        y: u16,
+    ) -> Option<&'a ok_assets::kwd::terrain::Terrain> {
+        let terrain_id = self.render_terrain_id(x, y)?;
+        kwd.terrain_tiles.as_ref()?.get(&terrain_id)
+    }
+
+    /// Порт `SelectionHandler.isBlock` (N9/U23): за картой, под туманом или
+    /// на SOLID-тайле луч пикинга останавливается.
+    pub fn is_block(&self, point: crate::tile_selection::TileIndex) -> bool {
+        let (Ok(x), Ok(y)) = (u16::try_from(point.0), u16::try_from(point.1)) else {
+            return true;
+        };
+        let Some(tile) = self.tile(x, y) else {
+            return true;
+        };
+        if !self.is_visible(x, y) {
+            return true;
+        }
+        self.catalog_terrain_has_flag(tile.terrain_id, terrain_flag::SOLID)
+    }
+
+    /// U23: скрытый туманом тайл нельзя пикнуть/выбрать.
+    pub fn is_pick_blocked(&self, point: crate::tile_selection::TileIndex) -> bool {
+        self.is_block(point)
+    }
+
+    /// Объекты на видимых тайлах — для рендер-запросов. Без тумана — все.
+    pub fn visible_objects(&self) -> impl Iterator<Item = (WorldObjectId, &WorldObject)> + '_ {
+        self.objects().filter(|(_, object)| {
+            match crate::movement::position_tile([object.position[0], object.position[2]]) {
+                Some((x, y)) => self.is_visible(x, y),
+                None => self.fog.is_none(),
+            }
+        })
+    }
+
+    /// Существа на видимых тайлах; убранные и несомые рукой не рисуются.
+    pub fn visible_creatures(&self) -> impl Iterator<Item = (WorldCreatureId, &WorldCreature)> + '_ {
+        self.creatures().filter(|(_, creature)| {
+            if creature.removed || creature.hand_carried {
+                return false;
+            }
+            match crate::movement::position_tile([
+                creature.pose.position[0],
+                creature.pose.position[1],
+            ]) {
+                Some((x, y)) => self.is_visible(x, y),
+                None => self.fog.is_none(),
+            }
+        })
+    }
+
+    /// Комната рисуется, если хотя бы один её тайл виден.
+    pub fn room_visible(&self, room: &RoomInstance) -> bool {
+        if self.fog.is_none() {
+            return true;
+        }
+        room.coordinates
+            .iter()
+            .any(|&(x, y)| self.is_visible(x, y))
+    }
+
+    pub fn visible_rooms(&self) -> impl Iterator<Item = (usize, &RoomInstance)> + '_ {
+        self.rooms
+            .iter()
+            .enumerate()
+            .filter(|(_, room)| self.room_visible(room))
+    }
+
 }
 
 #[cfg(test)]
@@ -3437,5 +3795,168 @@ mod tests {
         assert!(!creature.is_tortured());
         assert!(!creature.is_combat_pit_fighter());
         assert_eq!(creature.control_id(), PLAYER);
+    }
+
+    // ---- R3/N9/U23: туман войны ----
+
+    fn fog_object(position: [f32; 3], owner_id: u8) -> WorldObject {
+        WorldObject {
+            object_id: 1,
+            owner_id,
+            position,
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: Some(LibraryItem::SpellBook {
+                kind: ResearchableType::Spell,
+                id: 0,
+            }),
+            loose_gold: None,
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+        }
+    }
+
+    fn fog_creature(
+        distance_can_see: f32,
+        perception_range: f32,
+    ) -> ok_assets::kwd::creatures::Creature {
+        let mut creature = ok_assets::kwd::creatures::Creature::default();
+        creature.creature_id = 1;
+        creature.attributes.distance_can_see = distance_can_see;
+        creature.attributes.perception_range = perception_range;
+        creature
+    }
+
+    fn set_observers(kwd: &mut KwdFile, distance_can_see: f32, perception_range: f32) {
+        kwd.creatures = Some(
+            [(1u8, fog_creature(distance_can_see, perception_range))]
+                .into_iter()
+                .collect(),
+        );
+    }
+
+    fn explored_count(world: &World) -> usize {
+        let fog = world.fog_of_war().expect("fog");
+        (0..world.width)
+            .flat_map(|x| (0..world.height).map(move |y| (x, y)))
+            .filter(|&(x, y)| fog.is_explored((x, y)))
+            .count()
+    }
+
+    #[test]
+    fn fog_seed_explores_owned_interior_and_hides_borders() {
+        let (kwd, mut world) = test_world();
+        assert!(world.is_visible(0, 2), "без тумана видно всё");
+
+        world.enable_fog_of_war(&kwd, PLAYER);
+
+        // Своя комната и её соседи внутри карты исследованы.
+        assert!(world.is_visible(1, 1));
+        assert!(world.is_explored(3, 1));
+        // Граница (`clearBorder`) всегда скрыта.
+        assert!(!world.is_visible(0, 2));
+        assert!(!world.is_visible(3, 0));
+        assert!(!world.is_explored(0, 1));
+
+        // Неисследованная тропа рисуется простым камнем, а не собой.
+        assert_eq!(world.render_terrain_id(3, 0), Some(ROCK));
+        assert_eq!(world.render_terrain_id(1, 1), Some(ROOM));
+
+        // N9/U23: скрытый тайл останавливает пикинг; открытый пол — нет.
+        assert!(world.is_block((3, 0)));
+        assert!(world.is_block((-1, 0)));
+        assert!(!world.is_block((1, 1)));
+        assert!(world.is_pick_blocked((3, 0)));
+
+        // U23: неисследованный тайл можно подсветить (pending), ROOM — нет.
+        assert!(world.is_highlightable(0, 2));
+        assert!(!world.is_highlightable(1, 1));
+    }
+
+    #[test]
+    fn fog_reveal_makes_hidden_tile_pickable_and_renders_real_terrain() {
+        let (kwd, mut world) = test_world();
+        world.enable_fog_of_war(&kwd, PLAYER);
+        assert!(!world.is_visible(3, 0));
+        assert!(world.is_block((3, 0)));
+
+        world.fog_of_war_mut().expect("fog").explore(3, 0);
+
+        assert!(world.is_visible(3, 0));
+        assert!(world.is_explored(3, 0));
+        assert_eq!(world.render_terrain_id(3, 0), Some(PATH));
+        assert!(!world.is_block((3, 0)), "тропа не SOLID");
+    }
+
+    #[test]
+    fn picking_hidden_object_is_blocked_for_the_fog_viewer_only() {
+        let (kwd, mut world) = test_world();
+        world.enable_fog_of_war(&kwd, PLAYER);
+        world.push_object(fog_object([3.0, 0.0, 0.0], PLAYER));
+
+        // Наблюдатель PLAYER не видит тайл — поднять нельзя.
+        assert!(world.take_hand_object_at_for_player((3, 0), PLAYER).is_none());
+        assert!(world.is_pick_blocked((3, 0)));
+
+        // Чужой наблюдатель (другой viewer) не скрывает тайл от PLAYER.
+        world.enable_fog_of_war(&kwd, OTHER);
+        assert!(world
+            .take_hand_object_at_for_player((3, 0), PLAYER)
+            .is_some());
+    }
+
+    #[test]
+    fn render_queries_hide_objects_creatures_and_rooms_behind_fog() {
+        let (kwd, mut world) = test_world();
+        world.enable_fog_of_war(&kwd, PLAYER);
+        world.push_object(fog_object([3.0, 0.0, 0.0], PLAYER));
+        let creature = world.push_test_creature([3.0, 0.0], PLAYER, false, false);
+
+        assert_eq!(world.visible_objects().count(), 0);
+        assert_eq!(world.visible_creatures().count(), 0);
+        assert!(world
+            .visible_creatures()
+            .all(|(id, _)| id != creature));
+
+        world.fog_of_war_mut().expect("fog").explore(3, 0);
+        assert_eq!(world.visible_objects().count(), 1);
+        assert!(world.visible_creatures().any(|(id, _)| id == creature));
+
+        // Комната скрыта целиком, когда не виден ни один её тайл.
+        world.fog_of_war_mut().expect("fog").clear();
+        assert_eq!(world.visible_rooms().count(), 0);
+        assert!(world.rooms.iter().all(|room| !world.room_visible(room)));
+    }
+
+    #[test]
+    fn observer_creature_reveals_using_radius_from_creature_data() {
+        let (mut kwd, mut world) = test_world();
+        set_observers(&mut kwd, 2.0, 0.0);
+        world.enable_fog_of_war(&kwd, PLAYER);
+        world.push_test_creature([1.0, 1.0], PLAYER, false, false);
+
+        assert!(!world.is_visible(1, 2));
+        world.fog_of_war_mut().expect("fog").clear();
+        world.update_fog_of_war(&kwd);
+        assert!(world.is_explored(1, 2), "видно стену под существом");
+        let explored_r2 = explored_count(&world);
+
+        world.fog_of_war_mut().expect("fog").clear();
+        set_observers(&mut kwd, 3.0, 4.0);
+        world.update_fog_of_war(&kwd);
+        let explored_r3 = explored_count(&world);
+        assert!(
+            explored_r3 > explored_r2,
+            "радиус из данных: {explored_r3} > {explored_r2}"
+        );
+        assert!(world.is_perceived(3, 1), "perceptionRange из данных");
+
+        // Чужое существо туман не раскрывает.
+        let before = explored_count(&world);
+        world.push_test_creature([0.0, 2.0], OTHER, false, false);
+        world.update_fog_of_war(&kwd);
+        assert_eq!(explored_count(&world), before);
     }
 }
