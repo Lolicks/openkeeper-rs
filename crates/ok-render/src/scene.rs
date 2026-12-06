@@ -60,14 +60,15 @@ const ROTATION_SPEED: f32 = 4.0;
 const ZOOM_MOUSE: f32 = 0.08;
 /// `PlayerCameraState.EDGE_SCROLL_MARGIN`.
 const EDGE_SCROLL_MARGIN: f64 = 5.0;
-/// Знаки edge-scroll как в Java (`PlayerCameraState:359-369`):
-/// x < margin -> `move(+d, 0)`, x >= width-margin -> `move(-d, 0)`,
-/// y < margin -> `move(0, -d)`, y >= height-margin -> `move(0, +d)`.
+/// Знаки edge-scroll. В Java (`PlayerCameraState:359-369`): x < margin ->
+/// `move(+d, 0)`, x >= width-margin -> `move(-d, 0)`, y < margin ->
+/// `move(0, -d)`, y >= height-margin -> `move(0, +d)`.
 ///
-/// НЕ меняйте без подтверждения на живой игре: пользователь сообщил, что
-/// при этих знаках панорама идёт от курсора. `false` только для проверки
-/// обратной гипотезы (знаки инвертируются).
-const JAVA_SIGNS: bool = true;
+/// В нашем D3D9-бэкенде вектор `left` направлен в противоположную сторону
+/// экрана, поэтому те же вызовы `move()` уводят панораму от курсора.
+/// Подтверждено на живой игре: знаки инвертированы, чтобы курсор у края
+/// двигал карту к себе.
+const JAVA_SIGNS: bool = false;
 const CAMERA_MODE_BLEND_TIME: f32 = 0.5;
 const LOCAL_PLAYER: u8 = KEEPER1_ID as u8;
 /// `MapViewController.TAG_OVERLAY`.
@@ -4467,20 +4468,22 @@ impl App {
         // Порт Setting.CAMERA_UP/DOWN/LEFT/RIGHT: скорость — `getMoveSpeed()`
         // (`MOVE_SPEED * SCROLL_SPEED`). Java зовёт move() на каждую клавишу;
         // `move()` применяет dx или dz, поэтому диагональ — два вызова.
+        // Знаки инвертированы: наш `left` противоположен экранному (см.
+        // JAVA_SIGNS), иначе W/S/A/D уводят камеру не в ту сторону.
         let step = dt * MOVE_SPEED * self.camera_settings.scroll_speed;
         let mut dx = 0.0;
         let mut dz = 0.0;
         if key(KeyCode::KeyW) {
-            dz += step;
-        }
-        if key(KeyCode::KeyS) {
             dz -= step;
         }
+        if key(KeyCode::KeyS) {
+            dz += step;
+        }
         if key(KeyCode::KeyA) {
-            dx += step;
+            dx -= step;
         }
         if key(KeyCode::KeyD) {
-            dx -= step;
+            dx += step;
         }
         move_camera_axes(&mut self.camera, dx, dz);
     }
