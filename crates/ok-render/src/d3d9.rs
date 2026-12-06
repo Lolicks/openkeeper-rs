@@ -12,7 +12,7 @@ use windows::Win32::Foundation::{FALSE, TRUE, HWND};
 use windows_numerics::Matrix4x4;
 use windows::Win32::Graphics::Direct3D9::*;
 
-use ok_game::tile_selection::TileRect;
+use ok_game::tile_selection::{SelectionColor, SelectionOutline, TileIndex, TileRect};
 use ok_game::world::{FLOOR_HEIGHT, TOP_HEIGHT};
 
 use crate::player_camera::PlayerCamera;
@@ -28,6 +28,10 @@ const FVF_CURSOR: u32 = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
 const D3DTS_WORLD: D3DTRANSFORMSTATETYPE = D3DTRANSFORMSTATETYPE(256);
 const NEAR: f32 = 0.1;
 const FAR: f32 = 100.0;
+/// Порт `SelectionHandler.OUTLINE_STEP`: шаг деформации контура.
+const OUTLINE_STEP: f32 = 0.25;
+/// Порт `SelectionHandler.FLOOR_CLEARANCE`: контур над изогнутым полом.
+const FLOOR_CLEARANCE: f32 = 0.04;
 /// Порт Java `AlphaDiscardThreshold = 0.1` для HAS_ALPHA/ADDITIVE:
 /// D3D `GREATEREQUAL` с ref 26 отбрасывает alpha < 0.1.
 const ALPHA_DISCARD_REF: u32 = 26;
@@ -104,66 +108,183 @@ pub struct CursorDraw<'a> {
 /// в экранных координатах, сохраняя глубину относительно карты.
 fn outline_vertices(
     rect: TileRect,
+    color: u32,
     view: &Matrix,
     projection: &Matrix,
     width: u32,
     height: u32,
 ) -> Vec<OutlineVertex> {
+    outline_vertices_impl(rect, color, view, projection, width, height, None)
+}
+
+/// Порт `SelectionHandler.createOutline` с деформацией рельефа
+/// (`TerrainDeformer.deform`): линия режется на шаги `OUTLINE_STEP` и
+/// приподнимается над изогнутым полом на `FLOOR_CLEARANCE`.
+///
+/// TODO(scene.rs): сцена пока не передаёт деформацию в `render_frame`;
+/// когда `TerrainDeformer` станет доступен, вызывать
+/// `Renderer::render_frame_deformed`.
+fn outline_vertices_deformed(
+    rect: TileRect,
+    color: u32,
+    view: &Matrix,
+    projection: &Matrix,
+    width: u32,
+    height: u32,
+    deform: &dyn Fn([f32; 3]) -> [f32; 3],
+) -> Vec<OutlineVertex> {
+    outline_vertices_impl(rect, color, view, projection, width, height, Some(deform))
+}
+
+fn project_outline_point(
+    [x, y, z]: [f32; 3],
+    projection: &Matrix,
+    width: u32,
+    height: u32,
+    color: u32,
+) -> OutlineVertex {
+    let rhw = 1.0 / z;
+    OutlineVertex {
+        x: (1.0 + x * projection.m[0] * rhw) * width as f32 * 0.5,
+        y: (1.0 - y * projection.m[5] * rhw) * height as f32 * 0.5,
+        z: (projection.m[10] + projection.m[14] * rhw).clamp(0.0, 1.0),
+        rhw,
+        color,
+    }
+}
+
+fn outline_vertices_impl(
+    rect: TileRect,
+    color: u32,
+    view: &Matrix,
+    projection: &Matrix,
+    width: u32,
+    height: u32,
+    deform: Option<&dyn Fn([f32; 3]) -> [f32; 3]>,
+) -> Vec<OutlineVertex> {
     let (x0, z0) = (rect.min.0 as f32 - 0.5, rect.min.1 as f32 - 0.5);
     let (x1, z1) = (rect.max.0 as f32 + 0.5, rect.max.1 as f32 + 0.5);
     let corners = [(x0, z0), (x1, z0), (x1, z1), (x0, z1)];
-    let corner = |i: usize, y: f32| {
-        let (x, z) = corners[i];
-        let y = y + 0.01;
+    let corner = |i: usize, y: f32| [corners[i].0, y, corners[i].1];
+    let to_view = |p: [f32; 3]| {
         std::array::from_fn::<_, 3, _>(|c| {
-            x * view.m[c] + y * view.m[4 + c] + z * view.m[8 + c] + view.m[12 + c]
+            p[0] * view.m[c] + p[1] * view.m[4 + c] + p[2] * view.m[8 + c] + view.m[12 + c]
         })
     };
-    let project = |[x, y, z]: [f32; 3]| {
-        let rhw = 1.0 / z;
-        OutlineVertex {
-            x: (1.0 + x * projection.m[0] * rhw) * width as f32 * 0.5,
-            y: (1.0 - y * projection.m[5] * rhw) * height as f32 * 0.5,
-            z: (projection.m[10] + projection.m[14] * rhw).clamp(0.0, 1.0),
-            rhw,
-            color: TAG_BLUE,
-        }
-    };
     let mut vertices = Vec::with_capacity(72);
-    let mut line = |mut a: [f32; 3], mut b: [f32; 3]| {
-        for (plane, far) in [(NEAR, false), (FAR, true)] {
-            let outside = |p: [f32; 3]| if far { p[2] > plane } else { p[2] < plane };
-            let clip = |a: [f32; 3], b: [f32; 3]| {
-                let t = (plane - a[2]) / (b[2] - a[2]);
-                [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, plane]
-            };
-            match (outside(a), outside(b)) {
-                (true, true) => return,
-                (true, false) => a = clip(a, b),
-                (false, true) => b = clip(b, a),
-                _ => {}
+    {
+        let mut ribbon = |mut a: [f32; 3], mut b: [f32; 3]| {
+            for (plane, far) in [(NEAR, false), (FAR, true)] {
+                let outside = |p: [f32; 3]| if far { p[2] > plane } else { p[2] < plane };
+                let clip = |a: [f32; 3], b: [f32; 3]| {
+                    let t = (plane - a[2]) / (b[2] - a[2]);
+                    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, plane]
+                };
+                match (outside(a), outside(b)) {
+                    (true, true) => return,
+                    (true, false) => a = clip(a, b),
+                    (false, true) => b = clip(b, a),
+                    _ => {}
+                }
             }
-        }
-        let (a, b) = (project(a), project(b));
-        let (dx, dy) = (b.x - a.x, b.y - a.y);
-        let length = dx.hypot(dy);
-        if length < 0.001 || !length.is_finite() {
-            return;
-        }
-        let (nx, ny) = (-dy * 3.0 / length, dx * 3.0 / length);
-        let side = |v: OutlineVertex, sign: f32| OutlineVertex {
-            x: v.x + nx * sign,
-            y: v.y + ny * sign,
-            ..v
+            let (a, b) = (
+                project_outline_point(a, projection, width, height, color),
+                project_outline_point(b, projection, width, height, color),
+            );
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let length = dx.hypot(dy);
+            if length < 0.001 || !length.is_finite() {
+                return;
+            }
+            let (nx, ny) = (-dy * 3.0 / length, dx * 3.0 / length);
+            let side = |v: OutlineVertex, sign: f32| OutlineVertex {
+                x: v.x + nx * sign,
+                y: v.y + ny * sign,
+                ..v
+            };
+            let (a0, a1, b0, b1) = (side(a, -1.0), side(a, 1.0), side(b, -1.0), side(b, 1.0));
+            vertices.extend([a0, a1, b0, b0, a1, b1]);
         };
-        let (a0, a1, b0, b1) = (side(a, -1.0), side(a, 1.0), side(b, -1.0), side(b, 1.0));
-        vertices.extend([a0, a1, b0, b0, a1, b1]);
-    };
-    for i in 0..4 {
-        for y in [FLOOR_HEIGHT, TOP_HEIGHT] {
-            line(corner(i, y), corner((i + 1) % 4, y));
+        let mut add_line = |a: [f32; 3], b: [f32; 3]| {
+            // Без деформации режем линию одним отрезком (как раньше);
+            // с деформацией — шагами Java `OUTLINE_STEP`.
+            let steps = match deform {
+                None => 1,
+                Some(_) => {
+                    let span = ((b[0] - a[0]).abs() + (b[2] - a[2]).abs())
+                        .max((b[1] - a[1]).abs());
+                    ((span / OUTLINE_STEP).ceil() as usize).max(1)
+                }
+            };
+            let mut previous: Option<[f32; 3]> = None;
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let mut point = [
+                    a[0] + (b[0] - a[0]) * t,
+                    a[1] + (b[1] - a[1]) * t,
+                    a[2] + (b[2] - a[2]) * t,
+                ];
+                if let Some(deform) = deform {
+                    // Пол между вершинами меша может оказаться выше гладкого
+                    // поля — держим линию над полом под ней.
+                    let floor = deform([point[0], FLOOR_HEIGHT, point[2]]);
+                    point = deform(point);
+                    point[1] = point[1].max(floor[1] + FLOOR_CLEARANCE);
+                }
+                point[1] += 0.01;
+                if let Some(previous) = previous {
+                    ribbon(to_view(previous), to_view(point));
+                }
+                previous = Some(point);
+            }
+        };
+        for i in 0..4 {
+            for y in [FLOOR_HEIGHT, TOP_HEIGHT] {
+                add_line(corner(i, y), corner((i + 1) % 4, y));
+            }
+            add_line(corner(i, FLOOR_HEIGHT), corner(i, TOP_HEIGHT));
         }
-        line(corner(i, FLOOR_HEIGHT), corner(i, TOP_HEIGHT));
+    }
+    vertices
+}
+
+/// Порт аддитивного `FLASH_OVERLAY` (`MapViewController.applyHighlight`).
+/// Плоские квады на полу тайлов; при деформации рельефа это приближение.
+fn flash_overlay_vertices(
+    tiles: impl Iterator<Item = TileIndex>,
+    color: u32,
+    view: &Matrix,
+    projection: &Matrix,
+    width: u32,
+    height: u32,
+) -> Vec<OutlineVertex> {
+    let to_view = |p: [f32; 3]| {
+        std::array::from_fn::<_, 3, _>(|c| {
+            p[0] * view.m[c] + p[1] * view.m[4 + c] + p[2] * view.m[8 + c] + view.m[12 + c]
+        })
+    };
+    let y = FLOOR_HEIGHT + 0.01;
+    let mut vertices = Vec::new();
+    for (tile_x, tile_z) in tiles {
+        let (x, z) = (tile_x as f32, tile_z as f32);
+        let world = [
+            [x - 0.5, y, z - 0.5],
+            [x + 0.5, y, z - 0.5],
+            [x - 0.5, y, z + 0.5],
+            [x + 0.5, y, z + 0.5],
+        ];
+        let projected: [[f32; 3]; 4] = std::array::from_fn(|i| to_view(world[i]));
+        // Тайлы за пределами near/far просто не рисуем.
+        if projected
+            .iter()
+            .any(|p| p[2] < NEAR || p[2] > FAR || !p[2].is_finite())
+        {
+            continue;
+        }
+        let v: [OutlineVertex; 4] = std::array::from_fn(|i| {
+            project_outline_point(projected[i], projection, width, height, color)
+        });
+        vertices.extend([v[0], v[1], v[2], v[2], v[1], v[3]]);
     }
     vertices
 }
@@ -306,6 +427,8 @@ pub struct Renderer {
     pub scene_uploaded: bool,
     /// Кеш D3D-текстур по имени.
     textures: RefCell<std::collections::HashMap<String, IDirect3DTexture9>>,
+    /// Тайлы с включённым `flashTile` (красное мигание, U21/R29).
+    flashed_tiles: ok_game::tile_selection::FlashedTiles,
 }
 
 impl Renderer {
@@ -373,6 +496,7 @@ impl Renderer {
                 height,
                 scene_uploaded: false,
                 textures: RefCell::new(std::collections::HashMap::new()),
+                flashed_tiles: ok_game::tile_selection::FlashedTiles::default(),
             })
         }
     }
@@ -508,7 +632,27 @@ impl Renderer {
         Ok(())
     }
 
+    /// Порт `MapViewController.flashTile` на стороне рендера.
+    ///
+    /// `enabled=true` включает красное мигание тайлов, `false` — снимает.
+    /// Возвращает затронутые тайлы для dirty-уведомлений. Вызывающий
+    /// (сцена/триггеры) синхронизирует набор с `TileState.flashed_by`.
+    pub fn flash_tile(
+        &mut self,
+        enabled: bool,
+        points: impl IntoIterator<Item = TileIndex>,
+    ) -> Vec<TileIndex> {
+        self.flashed_tiles.flash(enabled, points)
+    }
+
+    /// Снять всё мигание (перезагрузка уровня/смена игрока).
+    pub fn clear_flash_tiles(&mut self) {
+        self.flashed_tiles.clear();
+    }
+
     /// Кадр: очистка, матрицы, батчи по текстурам, Present.
+    ///
+    /// Совместимая обёртка: рамка всегда синяя (`TAG_OVERLAY`).
     pub fn render_frame(
         &mut self,
         camera: &crate::player_camera::PlayerCamera,
@@ -516,6 +660,79 @@ impl Renderer {
         textures: Option<&crate::tex_cache::TextureCache>,
         clear: [f32; 4],
         outline: Option<TileRect>,
+        cursor_position: Option<[f64; 2]>,
+        cursor_image: Option<CursorDraw<'_>>,
+    ) -> Result<(), String> {
+        self.render_frame_impl(
+            camera,
+            scene,
+            textures,
+            clear,
+            outline.map(SelectionOutline::from),
+            None,
+            cursor_position,
+            cursor_image,
+        )
+    }
+
+    /// Кадр с цветом рамки (`SelectionHandler.ColorIndicator`): RED —
+    /// невалидное действие (sell/room/door/trap), BLUE — валидное (U17/R28).
+    pub fn render_frame_with_outline(
+        &mut self,
+        camera: &crate::player_camera::PlayerCamera,
+        scene: &Scene,
+        textures: Option<&crate::tex_cache::TextureCache>,
+        clear: [f32; 4],
+        outline: Option<SelectionOutline>,
+        cursor_position: Option<[f64; 2]>,
+        cursor_image: Option<CursorDraw<'_>>,
+    ) -> Result<(), String> {
+        self.render_frame_impl(
+            camera,
+            scene,
+            textures,
+            clear,
+            outline,
+            None,
+            cursor_position,
+            cursor_image,
+        )
+    }
+
+    /// Кадр с деформацией контура по рельефу (U22). `deform` — порт
+    /// `TerrainDeformer.deform`; пока `scene.rs` не передаёт деформер,
+    /// используется плоский контур.
+    pub fn render_frame_deformed(
+        &mut self,
+        camera: &crate::player_camera::PlayerCamera,
+        scene: &Scene,
+        textures: Option<&crate::tex_cache::TextureCache>,
+        clear: [f32; 4],
+        outline: Option<SelectionOutline>,
+        deform: &dyn Fn([f32; 3]) -> [f32; 3],
+        cursor_position: Option<[f64; 2]>,
+        cursor_image: Option<CursorDraw<'_>>,
+    ) -> Result<(), String> {
+        self.render_frame_impl(
+            camera,
+            scene,
+            textures,
+            clear,
+            outline,
+            Some(deform),
+            cursor_position,
+            cursor_image,
+        )
+    }
+
+    fn render_frame_impl(
+        &mut self,
+        camera: &crate::player_camera::PlayerCamera,
+        scene: &Scene,
+        textures: Option<&crate::tex_cache::TextureCache>,
+        clear: [f32; 4],
+        outline: Option<SelectionOutline>,
+        deform: Option<&dyn Fn([f32; 3]) -> [f32; 3]>,
         cursor_position: Option<[f64; 2]>,
         cursor_image: Option<CursorDraw<'_>>,
     ) -> Result<(), String> {
@@ -746,8 +963,92 @@ impl Renderer {
                 }
             }
 
-            if let Some(rect) = outline {
-                let vertices = outline_vertices(rect, &view, &proj, self.width, self.height);
+            // U21/R29: красный аддитивный FLASH_OVERLAY поверх мигающих
+            // тайлов. Java рисует его через Tint материала; здесь — плоский
+            // экранный квад на полу тайла.
+            if !self.flashed_tiles.is_empty() {
+                let color = SelectionColor::Red.overlay();
+                let vertices = flash_overlay_vertices(
+                    self.flashed_tiles.iter(),
+                    color,
+                    &view,
+                    &proj,
+                    self.width,
+                    self.height,
+                );
+                if !vertices.is_empty() {
+                    device.SetTexture(0, None).ok();
+                    device
+                        .SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE.0 as u32)
+                        .ok();
+                    device
+                        .SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE.0 as u32)
+                        .ok();
+                    device
+                        .SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE.0 as u32)
+                        .ok();
+                    device
+                        .SetRenderState(D3DRS_ZWRITEENABLE, FALSE.0 as u32)
+                        .ok();
+                    device
+                        .SetRenderState(D3DRS_ALPHATESTENABLE, FALSE.0 as u32)
+                        .ok();
+                    device
+                        .SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1.0 as u32)
+                        .ok();
+                    device
+                        .SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE as u32)
+                        .ok();
+                    device
+                        .SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32)
+                        .ok();
+                    device
+                        .SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE as u32)
+                        .ok();
+                    device
+                        .SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE)
+                        .map_err(|e| format!("SetFVF flash: {e}"))?;
+                    device
+                        .DrawPrimitiveUP(
+                            D3DPT_TRIANGLELIST,
+                            (vertices.len() / 3) as u32,
+                            vertices.as_ptr().cast(),
+                            std::mem::size_of::<OutlineVertex>() as u32,
+                        )
+                        .map_err(|e| format!("DrawPrimitiveUP flash: {e}"))?;
+                    device
+                        .SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE.0 as u32)
+                        .ok();
+                    device
+                        .SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA.0 as u32)
+                        .ok();
+                    device
+                        .SetRenderState(D3DRS_ZWRITEENABLE, TRUE.0 as u32)
+                        .ok();
+                }
+            }
+
+            if let Some(outline) = outline {
+                let color = outline.overlay_color();
+                let vertices = match deform {
+                    Some(deform) => outline_vertices_deformed(
+                        outline.tiles,
+                        color,
+                        &view,
+                        &proj,
+                        self.width,
+                        self.height,
+                        deform,
+                    ),
+                    None => outline_vertices(
+                        outline.tiles,
+                        color,
+                        &view,
+                        &proj,
+                        self.width,
+                        self.height,
+                    ),
+                };
                 if !vertices.is_empty() {
                     device.SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1.0 as u32).ok();
                     device.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE as u32).ok();
@@ -1022,6 +1323,87 @@ mod tests {
         assert_eq!(cull_mode(true), D3DCULL_NONE.0 as u32);
         assert_eq!(cull_mode(false), D3DCULL_CCW.0 as u32);
         assert_ne!(cull_mode(false), D3DCULL_NONE.0 as u32);
+    }
+
+    fn test_view_projection() -> (Matrix, Matrix) {
+        // View = identity: world (x, height, z) -> view space. Ортопроекция
+        // смотрит вдоль Z, поэтому высота тайла — вертикаль экрана.
+        (
+            Matrix::identity(),
+            Matrix::ortho(-2.0, 2.0, -2.0, 2.0, NEAR, FAR),
+        )
+    }
+
+    #[test]
+    fn outline_uses_the_requested_indicator_color() {
+        // R28/U17: цвет рамки — параметр, а не зашитый TAG_BLUE.
+        let rect = TileRect {
+            min: (0, 1),
+            max: (0, 1),
+        };
+        let (view, proj) = test_view_projection();
+        let blue = outline_vertices(rect, SelectionColor::Blue.overlay(), &view, &proj, 640, 480);
+        let red = outline_vertices(rect, SelectionColor::Red.overlay(), &view, &proj, 640, 480);
+        assert_eq!(blue.len(), 72);
+        assert_eq!(red.len(), 72);
+        assert!(blue.iter().all(|v| v.color == 0xFF3F_40FF));
+        assert!(red.iter().all(|v| v.color == 0xFFFF_4041));
+        assert_eq!(SelectionOutline::red(rect).overlay_color(), 0xFFFF_4041);
+    }
+
+    #[test]
+    fn deformed_outline_subdivides_and_rides_above_the_floor() {
+        // U22: контур режется шагами OUTLINE_STEP и поднимается деформером.
+        let rect = TileRect {
+            min: (0, 1),
+            max: (0, 1),
+        };
+        let (view, proj) = test_view_projection();
+        let color = SelectionColor::Blue.overlay();
+        let flat = outline_vertices(rect, color, &view, &proj, 640, 480);
+        let deform = |mut p: [f32; 3]| {
+            p[1] += 0.5;
+            p
+        };
+        let lifted = outline_vertices_deformed(rect, color, &view, &proj, 640, 480, &deform);
+        assert!(
+            lifted.len() > flat.len(),
+            "деформация должна дать больше сегментов: {} vs {}",
+            lifted.len(),
+            flat.len()
+        );
+        let average_y = |vertices: &[OutlineVertex]| {
+            vertices.iter().map(|v| v.y).sum::<f32>() / vertices.len() as f32
+        };
+        // Поднятый мир проецируется выше по экрану (меньше Y).
+        assert!(average_y(&lifted) < average_y(&flat));
+    }
+
+    #[test]
+    fn flash_overlay_draws_red_quads_per_tile() {
+        // U21/R29: FLASH_OVERLAY — красный аддитивный слой.
+        let (view, proj) = test_view_projection();
+        let tiles = [(1, 1), (2, 3)];
+        let vertices = flash_overlay_vertices(
+            tiles.iter().copied(),
+            SelectionColor::Red.overlay(),
+            &view,
+            &proj,
+            640,
+            480,
+        );
+        assert_eq!(vertices.len(), tiles.len() * 6);
+        assert!(vertices.iter().all(|v| v.color == 0xFFFF_4041));
+        // За пределами near/far тайл пропускается.
+        let far = flash_overlay_vertices(
+            std::iter::once((0, 10_000)),
+            SelectionColor::Red.overlay(),
+            &view,
+            &proj,
+            640,
+            480,
+        );
+        assert!(far.is_empty());
     }
 }
 
