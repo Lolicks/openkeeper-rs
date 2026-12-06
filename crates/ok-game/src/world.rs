@@ -46,6 +46,8 @@ mod hunger;
 pub use hunger::{CreatureHunger, EatWork};
 mod lair;
 pub use lair::{CreatureSleep, Lair, LairWork, LAIR_ROOM_ID};
+mod fog;
+mod spells;
 mod loose_gold;
 mod mana;
 mod map_info;

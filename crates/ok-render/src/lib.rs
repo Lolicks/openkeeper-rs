@@ -6,6 +6,12 @@
 //!
 //! Порт: `toniarts.openkeeper.view.*` (этап 1 — карта тайлами).
 
+pub mod ceiling;
+pub mod deform;
+pub mod hud;
+pub mod palette;
+pub mod interaction_modes;
+pub mod hand_view;
 mod creature_view;
 pub mod cursor;
 pub mod effects;
