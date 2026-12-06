@@ -32,6 +32,8 @@ struct CreatureView {
     last_position: [f32; 2],
     /// `CreatureViewControl.isStopAnimation`: работа/ходьба/рука повторяются.
     repeat: bool,
+    /// `InHand`: существо скрыто из мира и рисуется hand-viewport-ом.
+    hidden_in_world: bool,
     /// Фаза `CreatureFall` (порт `CreatureFallSystem` + `CreatureViewSystem`).
     fall_phase: Option<FallPhase>,
     /// Время в `FALLEN`/`GETTING_UP` после приземления (секунды).
@@ -69,16 +71,19 @@ impl CreatureViews {
             let input = AnimInput::from_creature(creature, phase);
             let animation = choose_animation(input);
             let repeat = animation_repeats(input);
+            let hidden = hidden_in_world(creature);
             let view = self.0.entry(id).or_insert(CreatureView {
                 animation,
                 clip_time: 0.0,
                 last_position: creature.pose.position,
                 repeat,
+                hidden_in_world: hidden,
                 fall_phase: phase,
                 recovery_elapsed,
             });
             view.fall_phase = phase;
             view.recovery_elapsed = recovery_elapsed;
+            view.hidden_in_world = hidden;
             if view.animation != animation {
                 view.animation = animation;
                 view.clip_time = 0.0;
@@ -95,6 +100,9 @@ impl CreatureViews {
             let Some(view) = self.0.get_mut(&id) else {
                 continue;
             };
+            // Подъём/сброс могут случиться между тактами логики, поэтому
+            // флаг обновляется и в кадровом `advance`.
+            view.hidden_in_world = hidden_in_world(creature);
             // `CreatureFallSystem`: FALLEN/GETTING_UP отсчитываются по кадрам,
             // а `CreatureViewSystem` в это время показывает FALLBACK/GET_UP.
             let fallback = animation_seconds(kwd, creature.creature_id, animation::FALLBACK);
@@ -137,6 +145,24 @@ impl CreatureViews {
     }
 
     pub(crate) fn mesh(
+        &self,
+        id: WorldCreatureId,
+        creature: &WorldCreature,
+        kwd: &KwdFile,
+        meshes: &mut MeshCache,
+    ) -> Option<MeshData> {
+        // `CreatureViewSystem` в Java не видит `InHand`-существо: у него
+        // снят `Position`. Мировой меш не отдаём; для руки — `hand_mesh`.
+        if hidden_in_world(creature) {
+            return None;
+        }
+        self.hand_mesh(id, creature, kwd, meshes)
+    }
+
+    /// Меш для hand-viewport (`InHandLoader`): то же, что [`Self::mesh`],
+    /// но поднятое существо не скрывается — его рисует hand-viewport.
+    #[allow(dead_code)] // Интегратор hand-viewport ещё не подключён.
+    pub(crate) fn hand_mesh(
         &self,
         id: WorldCreatureId,
         creature: &WorldCreature,
@@ -198,6 +224,16 @@ impl CreatureViews {
             .animation(view.animation)?;
         animated_texture_fps(resource)
     }
+
+    /// `CreatureViewSystem`: поднятое существо (`InHand`) не рисуется в
+    /// мире. Java `GameWorldController.putToKeeperHand` снимает `Position`,
+    /// поэтому мировой вид существа не создаётся; здесь остаётся флаг.
+    #[allow(dead_code)] // Проверяется интегратором мировой сцены.
+    pub(crate) fn is_hidden_in_world(&self, id: WorldCreatureId) -> bool {
+        self.0
+            .get(&id)
+            .is_some_and(|view| view.hidden_in_world)
+    }
 }
 
 /// Вход выбора анимации — перенос `CreatureViewSystem.processTick` на
@@ -234,6 +270,25 @@ impl AnimInput {
             eat_work: creature.eat_work().is_some(),
             imprisoned: creature.is_imprisoned(),
             tortured: creature.is_tortured(),
+        }
+    }
+
+    /// Вход hand-viewport: `InHandLoader` создаёт `CreatureViewControl`
+    /// сразу с `Creature.AnimationType.IN_HAND`, поэтому мировой приоритет
+    /// падения/ходьбы к руке не применяется.
+    pub(crate) fn hand_view() -> Self {
+        Self {
+            condition: CreatureCondition::Mobile,
+            hand_carried: true,
+            navigation: false,
+            run: false,
+            fall: None,
+            ai_state: None,
+            dig_work: false,
+            research_work: false,
+            eat_work: false,
+            imprisoned: false,
+            tortured: false,
         }
     }
 }
@@ -307,6 +362,32 @@ pub(crate) fn animation_repeats(input: AnimInput) -> bool {
         animation::WALK | animation::RUN | animation::IN_HAND => true,
         _ => matches!(input.ai_state, Some(AiState::Work | AiState::Sleeping)),
     }
+}
+
+/// Порт `InHandLoaderCreatureModelContainer`: модель в руке всегда играет
+/// `IN_HAND`. Выбор — через общий `choose_animation`, чтобы hand-view не
+/// дублировал правила выбора анимации.
+pub(crate) fn hand_view_animation() -> u8 {
+    choose_animation(AnimInput::hand_view())
+}
+
+/// `CreatureViewControl.isStopAnimation` для hand-view: `IN_HAND`
+/// повторяется.
+pub(crate) fn hand_view_repeats() -> bool {
+    animation_repeats(AnimInput::hand_view())
+}
+
+/// `CreatureViewSystem`: поднятое существо скрыто из мира.
+///
+/// Java `GameWorldController.putToKeeperHand` снимает `Position` и `CreatureAi`,
+/// поэтому мировой вид (и его `CreatureViewSystem`) существо больше не видит;
+/// в Rust сущность остаётся, а `WorldCreature::hand_carried` — её флаг.
+pub(crate) fn hidden_in_world(creature: &WorldCreature) -> bool {
+    hidden_from_world(creature.hand_carried())
+}
+
+fn hidden_from_world(hand_carried: bool) -> bool {
+    hand_carried
 }
 
 /// Порт `AnimationLoader.LoopMode`.
@@ -680,6 +761,33 @@ mod tests {
         assert_eq!(choose_animation(i), animation::IDLE_1);
         i.ai_state = None;
         assert_eq!(choose_animation(i), animation::IDLE_1);
+    }
+
+    #[test]
+    fn hand_view_always_selects_in_hand_animation() {
+        // `InHandLoader` создаёт `CreatureViewControl` с IN_HAND. Вход руки
+        // не содержит мировой ходьбы/работы/падения.
+        let hand = AnimInput::hand_view();
+        assert!(hand.hand_carried);
+        assert!(hand.fall.is_none());
+        assert_eq!(hand_view_animation(), animation::IN_HAND);
+        assert!(hand_view_repeats());
+        assert_eq!(hand_view_animation(), choose_animation(hand));
+
+        // В мировом входе падение приоритетнее руки; hand-view такой вход
+        // не получает, поэтому `InHandLoader` всегда показывает IN_HAND.
+        let mut world_input = input();
+        world_input.hand_carried = true;
+        world_input.fall = Some(FallPhase::Dropped);
+        assert_eq!(choose_animation(world_input), animation::FALLBACK);
+    }
+
+    #[test]
+    fn in_hand_creature_is_hidden_from_world() {
+        // `putToKeeperHand` в Java снимает `Position`: мировая сцена
+        // существо не рисует, пока `hand_carried` не сброшен.
+        assert!(hidden_from_world(true));
+        assert!(!hidden_from_world(false));
     }
 
     #[test]
