@@ -1,1 +1,723 @@
-//! Заготовка: порт соответствующей Java-системы.
+//! Заклинания хранителя: книга, проверка сотворения, оплата и перезарядка.
+//!
+//! Порт `KeeperSpellCastValidator`, `KeeperSpellCost`,
+//! `GameWorldController.castKeeperSpell` и части `PlayerScreenController`
+//! (иконка заклинания и флаг `castable` у курсора). Состояние книги
+//! (открытие/улучшение) хранится в `Keeper::available_spells` и меняется
+//! `PlayerSpellControl`/`WorldResearch`; здесь только читается.
+//!
+//! Порядок проверок повторяет Java:
+//! 1. заклинание, хранитель и тайл существуют;
+//! 2. заклинание открыто (`isDiscovered`);
+//! 3. `checkPlayerMana` — `manaCost <= mana - mana_loose`;
+//! 4. `checkCastRule` по тайлу;
+//! 5. `checkTargetRule` по цели-существу;
+//! 6. `isRecharged` — с последнего сотворения прошло `rechargeTime`.
+//!
+//! Только после всех проверок списывается мана, записывается время
+//! перезарядки (`KeeperSpellCast`) и публикуется `SHOT_LAUNCH`. Конкретные
+//! эффекты заклинаний пока не перенесены: единственное готовое — Призыв к
+//! оружию в [`super::call_to_arms`], остальные проходят проверки и оплату,
+//! после чего остаётся TODO на `ShotsController.createShot`.
+//!
+//! Оригинал: Copyright (C) 2014-2026 OpenKeeper, GPL-3.0-or-later.
+
+use ok_assets::kwd::art::ArtResource;
+use ok_assets::kwd::catalog2::{KeeperSpell, KeeperSpellCastRule, KeeperSpellTargetRule};
+use ok_assets::kwd::creatures::creature_flag;
+use ok_assets::kwd::terrain::terrain_flag;
+use ok_assets::kwd::KwdFile;
+
+use super::events::{GameEvent, GameEventType, ThingFlag};
+use super::{World, WorldBannerId, WorldCreatureId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
+use crate::keeper::Keeper;
+use crate::navigation::Point;
+
+/// Почему `KeeperSpellCastValidator.isValidCast`/`isRecharged` отклонили каст.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeeperSpellCastFailure {
+    /// `KwdFile.getKeeperSpellById` вернул `null`.
+    UnknownSpell,
+    /// Нет хранителя с таким id (в Java `players.get(playerId) == null`).
+    UnknownKeeper,
+    /// Нет тайла по координатам.
+    UnknownTile,
+    /// `researchableEntity == null || !isDiscovered()`.
+    Undiscovered,
+    /// `checkPlayerMana` не прошёл.
+    NotEnoughMana,
+    /// `checkCastRule` не прошёл.
+    CastRule,
+    /// `checkTargetRule` не прошёл.
+    TargetRule,
+    /// `isRecharged` вернул `false`.
+    NotRecharged,
+}
+
+impl KeeperSpellCastFailure {
+    /// Стабильное имя причины — для API/подсказок без привязки к варианту.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::UnknownSpell => "unknown spell",
+            Self::UnknownKeeper => "unknown keeper",
+            Self::UnknownTile => "unknown tile",
+            Self::Undiscovered => "spell is not discovered",
+            Self::NotEnoughMana => "not enough mana",
+            Self::CastRule => "cast rule",
+            Self::TargetRule => "target rule",
+            Self::NotRecharged => "not recharged",
+        }
+    }
+}
+
+/// Порт аргументов `checkTargetRule`: цель-существо и её владелец.
+///
+/// Java передаёт `Creature`, `Owner.controlId` и два флага (`chicken`,
+/// `IS_HORNY`). В Rust куры не являются `WorldCreature`, поэтому флаг
+/// передаётся вызывающим кодом; для существ мира его заполняет
+/// [`World::keeper_spell_target`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeeperSpellTarget {
+    /// Цель — существо (`creature != null`).
+    pub creature: bool,
+    /// `Owner.controlId`; `None` — владельца нет.
+    pub owner_id: Option<i16>,
+    /// `CreatureState.CHICKEN`.
+    pub chicken: bool,
+    /// `Creature.CreatureFlag.IS_HORNY`.
+    pub horny: bool,
+}
+
+impl KeeperSpellTarget {
+    /// Каста на тайл без существа (`target == null` в Java).
+    pub const NONE: Self = Self {
+        creature: false,
+        owner_id: None,
+        chicken: false,
+        horny: false,
+    };
+
+    /// Цель — обычное существо хранителя `owner_id`.
+    pub fn creature(owner_id: i16) -> Self {
+        Self {
+            creature: true,
+            owner_id: Some(owner_id),
+            chicken: false,
+            horny: false,
+        }
+    }
+}
+
+/// Результат успешной проверки каста (цена и улучшение книги).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeeperSpellCastCheck {
+    /// `KeeperSpellCost.getManaCost`: цена с множителем Create Imp.
+    pub mana_cost: i32,
+    /// `ResearchableEntity.isUpgraded()` — выбор `bonusShot*`.
+    pub upgraded: bool,
+}
+
+/// Результат `GameWorldController.castKeeperSpell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeeperSpellCastOutcome {
+    /// Поднято знамя Призыва к оружию существующим эффектом.
+    CallToArms(WorldBannerId),
+    /// Проверки, оплата и перезарядка прошли; эффект заклинания ещё не
+    /// перенесён (каркас с TODO).
+    EffectNotPorted { shot_type_id: u8 },
+}
+
+impl KeeperSpellCastOutcome {
+    /// Знамя Призыва к оружию, если каст создал его.
+    pub fn banner_id(self) -> Option<WorldBannerId> {
+        match self {
+            Self::CallToArms(id) => Some(id),
+            Self::EffectNotPorted { .. } => None,
+        }
+    }
+
+    /// Тип выстрела, который выбрала бы Java.
+    pub fn shot_type_id(self) -> Option<u8> {
+        match self {
+            Self::CallToArms(_) => None,
+            Self::EffectNotPorted { shot_type_id } => Some(shot_type_id),
+        }
+    }
+}
+
+/// Данные для курсора: иконка заклинания и флаг «здесь можно сотворить».
+///
+/// Java рисует `keeperSpell.getGuiIcon()` рядом с рукой и накладывает
+/// `I-No_Go`, если `canCastSpell` вернул `false`. `castable` намеренно не
+/// учитывает перезарядку — так же, как `KeeperSpellCastValidator.isValidCast`
+/// в `PlayerInteractionState.canCastSpell`; саму перезарядку проверяет
+/// [`World::cast_keeper_spell`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeeperSpellCursorInfo {
+    /// `KeeperSpell.gui_icon` (может отсутствовать).
+    pub icon: Option<ArtResource>,
+    /// `isOnMap && isValidCast`.
+    pub castable: bool,
+    /// Цена, которую спишет сервер (`KeeperSpellCost.getManaCost`).
+    pub mana_cost: i32,
+    /// Первая непройденная проверка `isValidCast`, если `castable == false`.
+    pub failure: Option<KeeperSpellCastFailure>,
+}
+
+impl World {
+    /// `KwdFile.getKeeperSpellById(short)`.
+    pub fn keeper_spell<'a>(kwd: &'a KwdFile, spell_id: i16) -> Option<&'a KeeperSpell> {
+        let id = u8::try_from(spell_id).ok()?;
+        kwd.keeper_spells.as_ref()?.get(&id)
+    }
+
+    /// Порт цели существа для `checkTargetRule`: владелец (`controlId`),
+    /// курица и `IS_HORNY`.
+    pub fn keeper_spell_target(
+        &self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+    ) -> Option<KeeperSpellTarget> {
+        let creature = self.creature(id)?;
+        let horny = kwd
+            .creatures
+            .as_ref()?
+            .get(&creature.creature_id)?
+            .has_flag(creature_flag::IS_HORNY);
+        Some(KeeperSpellTarget {
+            creature: true,
+            owner_id: Some(i16::from(creature.control_id())),
+            // В порте куры — отдельный тип (`WorldObjectId`), не WorldCreature.
+            chicken: false,
+            horny,
+        })
+    }
+
+    /// `KeeperSpellCastValidator.isValidCast` + `isRecharged`, как в
+    /// `GameWorldController.castKeeperSpell`.
+    pub fn check_keeper_spell_cast(
+        &self,
+        kwd: &KwdFile,
+        player_id: u8,
+        spell_id: i16,
+        tile: Point,
+        target: KeeperSpellTarget,
+        now: f64,
+    ) -> Result<KeeperSpellCastCheck, KeeperSpellCastFailure> {
+        self.validate_keeper_spell_cast(kwd, player_id, spell_id, tile, target, Some(now))
+    }
+
+    /// `PlayerInteractionState.canCastSpell` + `keeperSpell.getGuiIcon()`.
+    ///
+    /// Перезарядка не проверяется: курсор Java показывает `castable` только
+    /// по `isValidCast`.
+    pub fn keeper_spell_cursor(
+        &self,
+        kwd: &KwdFile,
+        player_id: u8,
+        spell_id: i16,
+        tile: Point,
+        target: KeeperSpellTarget,
+    ) -> Option<KeeperSpellCursorInfo> {
+        let spell = Self::keeper_spell(kwd, spell_id)?;
+        let validation =
+            self.validate_keeper_spell_cast(kwd, player_id, spell_id, tile, target, None);
+        let mana_cost = match &validation {
+            Ok(check) => check.mana_cost,
+            Err(_) => self.keeper_spell_cost(kwd, player_id, spell),
+        };
+        Some(KeeperSpellCursorInfo {
+            icon: spell.gui_icon.clone().filter(|icon| !icon.is_null()),
+            castable: validation.is_ok(),
+            mana_cost,
+            failure: validation.err(),
+        })
+    }
+
+    /// `GameWorldController.castKeeperSpell`.
+    ///
+    /// Для Призыва к оружию вызывается уже готовый эффект
+    /// [`World::cast_call_to_arms`] (он сам проверяет правила, списывает ману
+    /// и запускает перезарядку). Для остальных заклинаний проверки, оплата и
+    /// `SHOT_LAUNCH` выполняются здесь, а создание выстрела/эффекта — TODO.
+    pub fn cast_keeper_spell(
+        &mut self,
+        kwd: &KwdFile,
+        player_id: u8,
+        spell_id: i16,
+        tile: Point,
+        target: KeeperSpellTarget,
+        now: f64,
+    ) -> Option<KeeperSpellCastOutcome> {
+        let spell = Self::keeper_spell(kwd, spell_id)?;
+
+        // Минимум уже перенесён: `call_to_arms.rs` сам валидирует, платит и
+        // записывает `KeeperSpellCast`. Не дублируем списание и перезарядку.
+        if Self::call_to_arms_spell(kwd)
+            .is_some_and(|known| i16::from(known.keeper_spell_id) == spell_id)
+        {
+            let banner = self.cast_call_to_arms(kwd, player_id, tile, now)?;
+            self.emit_keeper_spell_launch(spell, tile);
+            return Some(KeeperSpellCastOutcome::CallToArms(banner));
+        }
+
+        let check = self
+            .validate_keeper_spell_cast(kwd, player_id, spell_id, tile, target, Some(now))
+            .ok()?;
+
+        // `PlayerManaControl.addMana(-manaCost)`.
+        self.add_keeper_mana(player_id, -check.mana_cost);
+        // `entityData.setComponent(lastCast, new KeeperSpellCast(...))`.
+        self.mana.record_spell_cast(player_id, spell_id, now);
+
+        // `gameEventService.emit(SHOT_LAUNCH, KEEPER_SPELL, ...)`.
+        self.emit_keeper_spell_launch(spell, tile);
+
+        let shot_type_id = if check.upgraded
+            && kwd
+                .shots
+                .as_ref()
+                .is_some_and(|shots| shots.contains_key(&spell.bonus_shot_type_id))
+        {
+            spell.bonus_shot_type_id
+        } else {
+            spell.shot_type_id
+        };
+
+        // TODO(Java `GameWorldController.castKeeperSpell`): выбрать
+        // `bonusShotData*` по `spellUpgraded`, вызвать
+        // `ShotsController.createShot(shotTypeId, shotData1, shotData2,
+        // playerId, position, target, null)` и `ReaperSummoner.checkReaperRule`.
+        // В Rust `create_shot` не обрабатывает `Shot.ProcessType` заклинаний.
+        Some(KeeperSpellCastOutcome::EffectNotPorted { shot_type_id })
+    }
+
+    fn validate_keeper_spell_cast(
+        &self,
+        kwd: &KwdFile,
+        player_id: u8,
+        spell_id: i16,
+        tile: Point,
+        target: KeeperSpellTarget,
+        now: Option<f64>,
+    ) -> Result<KeeperSpellCastCheck, KeeperSpellCastFailure> {
+        let spell =
+            Self::keeper_spell(kwd, spell_id).ok_or(KeeperSpellCastFailure::UnknownSpell)?;
+        let keeper = self
+            .keeper(player_id)
+            .ok_or(KeeperSpellCastFailure::UnknownKeeper)?;
+        let tile_state = self
+            .tile(tile.0, tile.1)
+            .ok_or(KeeperSpellCastFailure::UnknownTile)?;
+
+        // `getSpellControl().getTypes().get(...) && isDiscovered()`.
+        let known = keeper
+            .available_spells()
+            .iter()
+            .find(|known| known.id() == spell_id)
+            .filter(|known| known.is_discovered())
+            .ok_or(KeeperSpellCastFailure::Undiscovered)?;
+
+        // `KeeperSpellCost.getManaCost` + `checkPlayerMana`.
+        let mana_cost = self.keeper_spell_cost(kwd, player_id, spell);
+        if !check_player_mana(keeper, mana_cost) {
+            return Err(KeeperSpellCastFailure::NotEnoughMana);
+        }
+        if !check_cast_rule(kwd, tile_state, spell, keeper) {
+            return Err(KeeperSpellCastFailure::CastRule);
+        }
+        if !check_target_rule(spell, keeper, target) {
+            return Err(KeeperSpellCastFailure::TargetRule);
+        }
+
+        if let Some(now) = now {
+            let recharged = self
+                .mana
+                .spell_cast_time(player_id, spell_id)
+                .is_none_or(|cast_time| now - cast_time >= f64::from(spell.recharge_time));
+            if !recharged {
+                return Err(KeeperSpellCastFailure::NotRecharged);
+            }
+        }
+
+        Ok(KeeperSpellCastCheck {
+            mana_cost,
+            upgraded: known.is_upgraded(),
+        })
+    }
+
+    fn emit_keeper_spell_launch(&mut self, spell: &KeeperSpell, tile: Point) {
+        let mut event = GameEvent::new(GameEventType::ShotLaunch);
+        event.subject_kind = Some(ThingFlag::KeeperSpell);
+        event.subject_id = i32::from(spell.keeper_spell_id);
+        event = event.at_position([f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)]);
+        self.emit_game_event(event);
+    }
+}
+
+/// `KeeperSpellCastValidator.checkPlayerMana`: `manaCost <= mana - mana_loose`.
+fn check_player_mana(keeper: &Keeper, mana_cost: i32) -> bool {
+    mana_cost <= keeper.mana().wrapping_sub(keeper.mana_loose())
+}
+
+/// `KeeperSpellCastValidator.checkCastRule`. Ошибка оригинала
+/// `OWN_AND_NEUTRAL_LAND` (владелец одновременно игрок и нейтрал) повторена
+/// как есть, как и в `call_to_arms.rs`.
+fn check_cast_rule(
+    kwd: &KwdFile,
+    tile: &super::TileState,
+    spell: &KeeperSpell,
+    keeper: &Keeper,
+) -> bool {
+    let solid = World::has_flag(kwd, tile.terrain_id, terrain_flag::SOLID);
+    let owner = tile.owner_id;
+    match spell.parsed_cast_rule() {
+        Some(KeeperSpellCastRule::None) => false,
+        Some(KeeperSpellCastRule::OwnLand) => !solid && i16::from(owner) == keeper.id(),
+        Some(KeeperSpellCastRule::OwnAndNeutralLand) => {
+            !solid && i16::from(owner) == keeper.id() && owner == NEUTRAL_PLAYER_ID
+        }
+        Some(KeeperSpellCastRule::EnemyLand) => !solid && keeper.is_enemy(i16::from(owner)),
+        Some(KeeperSpellCastRule::AnyLand) => !solid,
+        Some(KeeperSpellCastRule::Anywhere) | None => true,
+    }
+}
+
+/// `KeeperSpellCastValidator.checkTargetRule`.
+fn check_target_rule(spell: &KeeperSpell, keeper: &Keeper, target: KeeperSpellTarget) -> bool {
+    match spell.parsed_target_rule() {
+        Some(KeeperSpellTargetRule::None) => false,
+        Some(KeeperSpellTargetRule::Land | KeeperSpellTargetRule::All) => true,
+        Some(KeeperSpellTargetRule::AllCreatures) => {
+            // Заклинания вроде Chicken нельзя бросать в нейтральных существ.
+            target.creature
+                && target
+                    .owner_id
+                    .is_some_and(|owner| owner != i16::from(NEUTRAL_PLAYER_ID))
+        }
+        Some(KeeperSpellTargetRule::EnemyCreatures) => {
+            target.creature && target.owner_id.is_some_and(|owner| keeper.is_enemy(owner))
+        }
+        Some(KeeperSpellTargetRule::OwnCreatures) => {
+            target.creature && target.owner_id == Some(keeper.id())
+        }
+        Some(KeeperSpellTargetRule::Posession) => {
+            target.creature
+                && target.owner_id == Some(keeper.id())
+                && !target.chicken
+                && !target.horny
+        }
+        // Как и существующий порт `call_to_arms`, неизвестное значение
+        // правила не отклоняет каст.
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::researchable::{ResearchableEntity, ResearchableType};
+    use crate::world::OBJECT_CALL_TO_ARMS_ID;
+    use ok_assets::kwd::art::{ArtResource, ArtResourceData, ArtResourceType};
+    use ok_assets::kwd::catalog2::Shot;
+    use ok_assets::kwd::terrain::Terrain;
+    use ok_assets::kwd::variables::{MiscType, MiscVariable};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, LevelInfo, Tile};
+    use std::collections::BTreeMap;
+
+    fn icon() -> ArtResource {
+        ArtResource {
+            name: "spell".into(),
+            flags: 0,
+            type_raw: 1,
+            r#type: Some(ArtResourceType::Sprite),
+            sometimes_one: 0,
+            start_af: None,
+            end_af: None,
+            unknown_n: None,
+            data: ArtResourceData::Sprite {
+                width: 1.0,
+                height: 1.0,
+                frames: 1,
+            },
+        }
+    }
+
+    fn world_with_spells() -> (World, KwdFile) {
+        let mut kwd = KwdFile::default();
+        kwd.map = Some(GameMap {
+            width: 8,
+            height: 8,
+            tiles: (0..64)
+                .map(|_| Tile {
+                    terrain_id: 1,
+                    player_id: 3,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                })
+                .collect(),
+        });
+        kwd.terrain_tiles = Some(BTreeMap::from([(
+            1,
+            Terrain {
+                terrain_id: 1,
+                ..Default::default()
+            },
+        )]));
+        kwd.level = Some(LevelInfo {
+            ticks_per_sec: 10,
+            ..Default::default()
+        });
+
+        let mut shots = BTreeMap::new();
+        // Призыв к оружию: `Shot.ProcessType.CREATE_OBJECT`.
+        shots.insert(
+            1,
+            Shot {
+                process_type: 2,
+                ..Default::default()
+            },
+        );
+        shots.insert(2, Shot::default());
+        kwd.shots = Some(shots);
+
+        let mut spells = BTreeMap::new();
+        spells.insert(
+            1,
+            KeeperSpell {
+                keeper_spell_id: 1,
+                shot_data1: i32::from(OBJECT_CALL_TO_ARMS_ID),
+                shot_type_id: 1,
+                mana_cost: 100,
+                mana_drain: 5,
+                cast_rule: 5,   // ANYWHERE
+                target_rule: 5, // ALL
+                recharge_time: 5.0,
+                ..Default::default()
+            },
+        );
+        spells.insert(
+            2,
+            KeeperSpell {
+                keeper_spell_id: 2,
+                shot_type_id: 2,
+                mana_cost: 50,
+                cast_rule: 5,   // ANYWHERE
+                target_rule: 5, // ALL
+                recharge_time: 4.0,
+                gui_icon: Some(icon()),
+                ..Default::default()
+            },
+        );
+        kwd.keeper_spells = Some(spells);
+
+        kwd.vars.variables.insert(
+            MiscType::MaximumManaThreshold.value(),
+            MiscVariable {
+                value: 10_000.0,
+                ..Default::default()
+            },
+        );
+        kwd.vars.variables.insert(
+            MiscType::MinimumImpThreshold.value(),
+            MiscVariable {
+                value: 0.0,
+                ..Default::default()
+            },
+        );
+
+        let mut world = World::new(&kwd, &[3]).expect("world");
+        let keeper = world.research.keeper_mut(3).expect("keeper");
+        keeper.set_mana(1000);
+        keeper.add_available_researchable(ResearchableEntity::player_spell(1, true));
+        keeper.add_available_researchable(ResearchableEntity::player_spell(2, true));
+        (world, kwd)
+    }
+
+    fn spell_available(world: &mut World, spell_id: i16, discovered: bool) {
+        let keeper = world.research.keeper_mut(3).expect("keeper");
+        assert!(keeper.remove_available_researchable(ResearchableType::Spell, spell_id));
+        assert!(keeper
+            .add_available_researchable(ResearchableEntity::player_spell(spell_id, discovered)));
+    }
+
+    #[test]
+    fn cast_accepts_and_charges_mana_and_recharge() {
+        let (mut world, kwd) = world_with_spells();
+        let outcome = world
+            .cast_keeper_spell(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE, 10.0)
+            .expect("cast");
+        assert_eq!(
+            outcome,
+            KeeperSpellCastOutcome::EffectNotPorted { shot_type_id: 2 }
+        );
+        assert_eq!(world.keeper(3).unwrap().mana(), 950);
+        assert_eq!(world.mana.spell_cast_time(3, 2), Some(10.0));
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::ShotLaunch);
+        assert_eq!(events[0].subject_kind, Some(ThingFlag::KeeperSpell));
+        assert_eq!(events[0].subject_id, 2);
+        assert_eq!(events[0].tile, Some((2, 2)));
+    }
+
+    #[test]
+    fn cast_rejects_undiscovered_spell_without_payment() {
+        let (mut world, kwd) = world_with_spells();
+        spell_available(&mut world, 2, false);
+        assert!(world
+            .cast_keeper_spell(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE, 0.0)
+            .is_none());
+        assert_eq!(world.keeper(3).unwrap().mana(), 1000);
+        assert_eq!(world.mana.spell_cast_time(3, 2), None);
+        assert!(world.take_game_events().is_empty());
+    }
+
+    #[test]
+    fn cast_rejects_insufficient_mana_with_mana_loose() {
+        let (mut world, kwd) = world_with_spells();
+        {
+            let keeper = world.research.keeper_mut(3).expect("keeper");
+            keeper.set_mana(80);
+            keeper.set_mana_loose(31);
+        }
+        // 50 > 80 - 31.
+        assert!(world
+            .cast_keeper_spell(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE, 0.0)
+            .is_none());
+        assert_eq!(world.keeper(3).unwrap().mana(), 80);
+
+        world.research.keeper_mut(3).unwrap().set_mana_loose(30);
+        // 50 <= 80 - 30 — ровно хватает.
+        assert!(world
+            .cast_keeper_spell(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE, 0.0)
+            .is_some());
+        assert_eq!(world.keeper(3).unwrap().mana(), 30);
+    }
+
+    #[test]
+    fn cast_rejects_cast_rule_and_target_rule() {
+        let (mut world, mut kwd) = world_with_spells();
+        kwd.keeper_spells
+            .as_mut()
+            .unwrap()
+            .get_mut(&2)
+            .unwrap()
+            .cast_rule = KeeperSpellCastRule::OwnLand.value();
+        world.tile_mut(2, 2).unwrap().owner_id = 4;
+        assert_eq!(
+            world
+                .check_keeper_spell_cast(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE, 0.0)
+                .unwrap_err(),
+            KeeperSpellCastFailure::CastRule
+        );
+        world.tile_mut(2, 2).unwrap().owner_id = 3;
+        assert!(world
+            .check_keeper_spell_cast(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE, 0.0)
+            .is_ok());
+
+        // `TargetRule.NONE` отклоняет любой каст.
+        kwd.keeper_spells
+            .as_mut()
+            .unwrap()
+            .get_mut(&2)
+            .unwrap()
+            .target_rule = KeeperSpellTargetRule::None.value();
+        assert_eq!(
+            world
+                .check_keeper_spell_cast(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE, 0.0)
+                .unwrap_err(),
+            KeeperSpellCastFailure::TargetRule
+        );
+
+        // `OWN_CREATURES` требует своё существо.
+        kwd.keeper_spells
+            .as_mut()
+            .unwrap()
+            .get_mut(&2)
+            .unwrap()
+            .target_rule = KeeperSpellTargetRule::OwnCreatures.value();
+        assert!(world
+            .check_keeper_spell_cast(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE, 0.0)
+            .is_err());
+        assert!(world
+            .check_keeper_spell_cast(&kwd, 3, 2, (2, 2), KeeperSpellTarget::creature(3), 0.0)
+            .is_ok());
+        assert!(world
+            .check_keeper_spell_cast(&kwd, 3, 2, (2, 2), KeeperSpellTarget::creature(4), 0.0)
+            .is_err());
+    }
+
+    #[test]
+    fn cast_must_recharge_between_casts() {
+        let (mut world, kwd) = world_with_spells();
+        assert!(world
+            .cast_keeper_spell(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE, 0.0)
+            .is_some());
+        assert!(world
+            .cast_keeper_spell(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE, 3.99)
+            .is_none());
+        assert_eq!(world.keeper(3).unwrap().mana(), 950);
+        assert_eq!(world.mana.spell_cast_time(3, 2), Some(0.0));
+        assert_eq!(world.take_game_events().len(), 1);
+
+        assert!(world
+            .cast_keeper_spell(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE, 4.0)
+            .is_some());
+        assert_eq!(world.keeper(3).unwrap().mana(), 900);
+        assert_eq!(world.mana.spell_cast_time(3, 2), Some(4.0));
+    }
+
+    #[test]
+    fn call_to_arms_cast_uses_existing_effect_once() {
+        let (mut world, kwd) = world_with_spells();
+        let outcome = world
+            .cast_keeper_spell(&kwd, 3, 1, (2, 2), KeeperSpellTarget::NONE, 0.0)
+            .expect("call to arms");
+        let banner = outcome.banner_id().expect("banner");
+        assert!(world.banner(banner).unwrap().is_up());
+        assert_eq!(world.keeper(3).unwrap().mana(), 900);
+        assert_eq!(world.mana.spell_cast_time(3, 1), Some(0.0));
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::ShotLaunch);
+        assert_eq!(events[0].subject_id, 1);
+    }
+
+    #[test]
+    fn cursor_reports_icon_and_castable_without_recharge() {
+        let (mut world, kwd) = world_with_spells();
+        let info = world
+            .keeper_spell_cursor(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE)
+            .expect("cursor info");
+        assert_eq!(
+            info.icon.as_ref().map(|icon| icon.name.as_str()),
+            Some("spell")
+        );
+        assert!(info.castable);
+        assert_eq!(info.mana_cost, 50);
+        assert_eq!(info.failure, None);
+
+        // Курсор не учитывает перезарядку, как Java `canCastSpell`.
+        assert!(world
+            .cast_keeper_spell(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE, 0.0)
+            .is_some());
+        let info = world
+            .keeper_spell_cursor(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE)
+            .expect("cursor info");
+        assert!(info.castable);
+
+        spell_available(&mut world, 2, false);
+        let info = world
+            .keeper_spell_cursor(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE)
+            .expect("cursor info");
+        assert!(!info.castable);
+        assert_eq!(info.failure, Some(KeeperSpellCastFailure::Undiscovered));
+
+        assert!(world
+            .keeper_spell_cursor(&kwd, 3, 99, (2, 2), KeeperSpellTarget::NONE)
+            .is_none());
+    }
+}
