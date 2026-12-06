@@ -400,6 +400,8 @@ fn tag_color(color: u32) -> u32 {
 }
 
 /// Цвета игроков (приближение; точная палитра DK2 — отдельным этапом).
+/// TODO(R31): заменить на [`crate::palette::player_color`] — точная палитра
+/// уже портирована, но перевод сцены оставлен отдельным шагом.
 fn player_color(player_id: u8) -> [u8; 3] {
     match player_id {
         0 => [255, 255, 255],  // Hero/Good
@@ -870,6 +872,7 @@ fn default_torch_light(kwd: &KwdFile) -> ([u32; 3], f32, f32, f32) {
 }
 
 /// `PlayerColors.getRgb`: слоты 0..7, отсутствующий/неизвестный — слот 1.
+/// TODO(R31): перейти на [`crate::palette::player_color`], убрав копию таблицы.
 fn light_player_color(player_id: u8) -> [u32; 3] {
     const COLORS: [[u32; 3]; 8] = [
         [0, 0, 0],
