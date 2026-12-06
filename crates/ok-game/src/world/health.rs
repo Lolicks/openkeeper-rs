@@ -21,9 +21,10 @@
 //! трупа и без `DeathSystem`), но с выпадением золота и освобождением логова.
 //! Не перенесены: вынос раненого (`HauledBy` останавливает отсчёт), яд,
 //! тюрьма и пытки, `HealthGain` ловушек, задержка атак заклинаний тяжело
-//! раненного, событие `CREATURE_HURT` и продление оглушения (`extendStun`),
-//! неуязвимость (`Invulnerable`) и множители урона вселения, брони, заморозки
-//! и оглушения (их состояний в Rust нет).
+//! раненного, продление оглушения (`extendStun`), неуязвимость
+//! (`Invulnerable`) и множители урона вселения, брони, заморозки и оглушения
+//! (их состояний в Rust нет). Событие `CREATURE_HURT` публикуется из
+//! `calculateHealthChange`.
 
 use ok_assets::kwd::creatures::creature_flag;
 use ok_assets::kwd::variables::MiscType;
@@ -296,10 +297,12 @@ impl World {
         let creature = &mut self.creatures[id.0];
         let Some(health) = creature.health else { return 0 };
         let mut delta = 0;
+        let mut hurt = false;
         if let Some(damage) = creature.damage.take() {
             // Рогатого жнеца можно только лечить
             if damage < 0 || !horny {
                 delta -= damage;
+                hurt = damage > 0;
             }
         }
         let hero_lair = if health.current != health.maximum { hero_lair } else { 0 };
@@ -312,6 +315,15 @@ impl World {
             if time - recuperating.health_check_time >= 1.0 {
                 recuperating.health_check_time += 1.0;
                 delta += in_lair;
+            }
+        }
+        if hurt {
+            // `HealthSystem.calculateHealthChange`: `CREATURE_HURT`
+            // (`extendStun` в Rust нет — оглушения не моделируются).
+            if let Some(creature) = self.creatures.get(id.0) {
+                let event = GameEvent::new(GameEventType::CreatureHurt)
+                    .about_creature(id, creature.creature_id, creature.pose.position);
+                self.emit_game_event(event);
             }
         }
         delta
@@ -636,6 +648,47 @@ mod tests {
 
         world.creatures[id.0].hand_carried = true;
         assert!(world.creatures[id.0].is_incapacitated());
+    }
+
+    /// U34: `HealthSystem.calculateHealthChange` публикует `CREATURE_HURT`
+    /// при положительном уроне, и событие сразу доходит подписчику.
+    #[test]
+    fn damage_emits_creature_hurt_and_reaches_listener() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::world::{GameEventListener, GameEventListenerRef};
+
+        struct Recorder(Vec<GameEventType>);
+        impl GameEventListener for Recorder {
+            fn on_game_event(&mut self, event: &GameEvent) {
+                self.0.push(event.event_type);
+            }
+        }
+
+        let (kwd, mut world) = fixture(&[(1, 2, 2)]);
+        let id = WorldCreatureId(0);
+        let recorder = Arc::new(Mutex::new(Recorder(Vec::new())));
+        let listener: GameEventListenerRef = recorder.clone();
+        world.add_game_event_listener(listener);
+        world.set_damage(id, 10);
+        world.take_game_events();
+
+        world.tick_health(&kwd, 0.0, 1.0);
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::CreatureHurt);
+        assert_eq!(events[0].subject_kind, Some(super::super::ThingFlag::Creature));
+        assert_eq!(events[0].subject_id, 1);
+        assert_eq!(
+            events[0].entity,
+            Some(super::super::GameEventEntity::Creature(id))
+        );
+        assert_eq!(events[0].tile, Some((2, 2)));
+        assert_eq!(
+            recorder.lock().unwrap().0,
+            vec![GameEventType::CreatureHurt]
+        );
     }
 
     /// `HealthSystem.processDeath` (Java 607-610): смерть публикует
