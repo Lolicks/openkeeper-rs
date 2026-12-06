@@ -46,8 +46,14 @@ pub type Point = (u16, u16);
 pub trait NavigationAgent: 'static {
     fn movement(&self) -> Navigable;
 
+    /// `CreatureController.canBreakDoor`: ведомый в партии не ломает двери,
+    /// лидер ломает по своим правилам (N14).
+    fn is_party_follower(&self) -> bool {
+        false
+    }
+
     fn can_break_door(&self, _world: &World, _door: WorldDoorId) -> bool {
-        self.movement().can_break_doors
+        !self.is_party_follower() && self.movement().can_break_doors
     }
 
     fn cost(&self, world: &World, kwd: &KwdFile, from: Point, to: Point) -> Option<f32> {
@@ -596,6 +602,25 @@ mod tests {
         assert_eq!(DEFAULT_COST, 1.0);
         assert_eq!(WATER_COST, 1.4);
         assert_eq!(DOOR_COST, 8.0);
+    }
+
+    /// N14: по умолчанию сущность не ведомая; партия включается только явно.
+    #[test]
+    fn party_follower_flag_is_opt_in() {
+        assert!(!Navigable::default().is_party_follower());
+
+        struct Follower(Navigable);
+        impl NavigationAgent for Follower {
+            fn movement(&self) -> Navigable {
+                self.0
+            }
+
+            fn is_party_follower(&self) -> bool {
+                true
+            }
+        }
+
+        assert!(Follower(Navigable::default()).is_party_follower());
     }
 
     /// Две комнаты 3×3 друг под другом: сверху Prison, снизу Combat Pit.

@@ -17,6 +17,13 @@ use crate::movement::{
 };
 use crate::navigation::{Navigable, NavigationAgent, PathFinder, Point};
 
+// N1: `world/possessed.rs` объявлен здесь, потому что `world.rs` принадлежит
+// другому агенту. При переносе объявления в `world.rs` удалить `#[path]` и
+// `mod possessed;` отсюда, оставив `pub use possessed::PossessedMovement;`.
+#[path = "possessed.rs"]
+mod possessed;
+pub use possessed::PossessedMovement;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WorldCreatureId(pub(super) usize);
 
@@ -221,6 +228,12 @@ pub struct WorldCreature {
     pub torture_time_to_convert: f32,
     /// `CreatureComponent.posessionManaCost`.
     pub possession_mana_cost: i32,
+    /// `Party` component: партия существа; `None` — вне партии.
+    pub party_id: Option<u32>,
+    /// `PartyController.isPartyLeader(this)`: ведомый дверь не ломает (N14).
+    pub is_leader: bool,
+    /// `PossessedMovement`: намерение движения вселённого существа (N1).
+    pub(super) possessed_movement: Option<PossessedMovement>,
     pub pose: Pose,
     pub(super) base_speed: f32,
     movement: Navigable,
@@ -395,6 +408,22 @@ impl WorldCreature {
         self.research_work.as_ref()
     }
 
+    /// `Party.partyId`: `None` — существо вне партии.
+    pub fn party_id(&self) -> Option<u32> {
+        self.party_id
+    }
+
+    /// `PartyController.isPartyLeader(this)`: ведомый дверь не ломает (N14).
+    pub fn is_party_leader(&self) -> bool {
+        self.is_leader
+    }
+
+    /// `PossessedMovement` вселённого существа (N1); `None` — существо не
+    /// под управлением хранителя.
+    pub fn possessed_movement(&self) -> Option<PossessedMovement> {
+        self.possessed_movement
+    }
+
     pub fn eat_work(&self) -> Option<&super::EatWork> {
         self.eat_work.as_ref()
     }
@@ -495,6 +524,8 @@ pub enum CreatureOrder {
 pub(super) struct CreatureAgent {
     movement: Navigable,
     enemy_owners: Vec<u8>,
+    /// Ведомый в партии идёт за лидером и двери не ломает (N14).
+    party_follower: bool,
 }
 
 impl NavigationAgent for CreatureAgent {
@@ -502,7 +533,14 @@ impl NavigationAgent for CreatureAgent {
         self.movement
     }
 
+    fn is_party_follower(&self) -> bool {
+        self.party_follower
+    }
+
     fn can_break_door(&self, world: &World, id: WorldDoorId) -> bool {
+        if self.party_follower {
+            return false;
+        }
         world
             .door(id)
             .is_some_and(|door| self.enemy_owners.contains(&door.owner_id) && door.is_breakable())
@@ -644,6 +682,9 @@ impl World {
                 decompose_value: attrs.decompose_value,
                 torture_time_to_convert: attrs.torture_time_to_convert,
                 possession_mana_cost: attrs.possession_mana_cost,
+                party_id: None,
+                is_leader: false,
+                possessed_movement: None,
                 pose: Pose {
                     position: [base.pos_x as f32, base.pos_y as f32],
                     rotation: 0.0,
@@ -1158,6 +1199,7 @@ impl World {
         CreatureAgent {
             movement,
             enemy_owners,
+            party_follower: creature.party_id.is_some() && !creature.is_leader,
         }
     }
 
@@ -1294,6 +1336,12 @@ impl World {
             // Существо в руке или в воздухе не рулит: позицией управляют
             // рука хранителя и `CreatureFallSystem`.
             if creature.hand_carried || creature.falling {
+                creature.steering = None;
+                continue;
+            }
+            // `MovementSystem` не рулит вселёнными существами: их движением
+            // занимается `PossessedMovementSystem` (N1).
+            if creature.possessed_movement.is_some() {
                 creature.steering = None;
                 continue;
             }
@@ -1602,6 +1650,9 @@ impl World {
             decompose_value: 0,
             torture_time_to_convert: 0.0,
             possession_mana_cost: 0,
+            party_id: None,
+            is_leader: false,
+            possessed_movement: None,
             pose: Pose {
                 position,
                 rotation: 0.0,
