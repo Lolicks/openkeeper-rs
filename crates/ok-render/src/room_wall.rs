@@ -17,7 +17,7 @@
 use ok_assets::kwd::catalog::{Room, TileConstruction};
 use ok_game::world::{RoomInstance, WallDirection, WallSection};
 
-use std::f32::consts::PI;
+use std::f32::consts::{FRAC_PI_2, PI};
 
 /// Порт `WALL_INDEXES = {7, 8}`.
 const WALL_INDEXES: [u8; 2] = [7, 8];

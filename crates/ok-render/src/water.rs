@@ -343,7 +343,7 @@ pub fn build_quad(
     tile: &TileState,
     terrain: &Terrain,
 ) -> Vec<BedPiece> {
-    let Some(mut model) = quad_model_name(terrain, tile.owner_id) else {
+    let Some(model) = quad_model_name(terrain, tile.owner_id) else {
         return Vec::new();
     };
 

@@ -991,9 +991,12 @@ mod tests {
     #[test]
     fn combat_pit_places_door_on_first_tile_with_south_inside() {
         // R9: 3x3, первый тайл с полностью внутренним южным соседом — (1,0).
-        let pit = room("Pit", TileConstruction::DoubleQuad);
+        let pit = room("Combat Pit", TileConstruction::DoubleQuad);
         let pieces = build_floor(&instance(&rect(3, 3), None), &pit);
-        let doors: Vec<&FloorPiece> = pieces.iter().filter(|p| p.model == "Pit14").collect();
+        let doors: Vec<&FloorPiece> = pieces
+            .iter()
+            .filter(|p| p.model == "Combat Pit14")
+            .collect();
         assert_eq!(doors.len(), 1);
         assert_eq!(doors[0].translation, [0.75, 0.0, -0.25]);
         // 1 дверь + 8 тайлов по 4 куска `DoubleQuad`.
