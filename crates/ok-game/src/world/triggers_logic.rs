@@ -19,7 +19,9 @@
 //!
 //! Действия: `SET_OBJECTIVE`, `FLAG`, `INITIALIZE_TIMER`, `SET_TIME_LIMIT`,
 //! `DISPLAY_TEXT_STRING`, `PLAY_SPEECH`, `ALTER_TERRAIN_TYPE`,
-//! `CHANGE_ROOM_OWNER`. Остальные — явные TODO с точной строкой Java.
+//! `CHANGE_ROOM_OWNER`, `MAKE_HUNGRY`, `SHOW_HEALTH_FLOWER`,
+//! `SET_ALLIANCE`, а также пустые в Java `ALTER_SPEED`/`REMOVE_FROM_MAP`.
+//! Остальные — явные TODO с точной строкой Java.
 //!
 //! Состояние мира читается в `TriggerSnapshot` один раз за такт, поэтому
 //! движок не держит ссылку на мир во время выполнения действий.
@@ -81,6 +83,24 @@ pub enum TriggerEvent {
         show_text: bool,
         introduction: bool,
         path_id: u16,
+        trigger_id: u16,
+    },
+    /// `SHOW_HEALTH_FLOWER` (`CreatureTriggerControl.java:168-173`):
+    /// `PlayerService.showUnitFlower(entityId, value, playerId)` — цветок
+    /// здоровья/уровня над существом на `value` секунд.
+    ShowHealthFlower {
+        creature_id: WorldCreatureId,
+        value: u32,
+        player_id: u8,
+        trigger_id: u16,
+    },
+    /// `SET_ALLIANCE` (`TriggerControl.java:288-297`):
+    /// `gameController.createAlliance/breakAlliance`.
+    SetAlliance {
+        player_one_id: u8,
+        player_two_id: u8,
+        /// `available == 0` — создать союз, иначе разорвать.
+        create: bool,
         trigger_id: u16,
     },
 }
@@ -1273,23 +1293,62 @@ impl TriggerControl {
                     );
                 }
             }
+            action_type::MAKE_HUNGRY => {
+                // `CreatureTriggerControl.java:164-166`: `instanceControl.makeHungry()`.
+                // Действие живёт в дереве существа; без привязки Java упал бы
+                // на `instanceControl == null`, здесь — no-op.
+                if let Some(TriggerInstance::Creature(id)) = self.instance {
+                    world.make_creature_hungry(id);
+                }
+            }
+            action_type::SHOW_HEALTH_FLOWER => {
+                // `CreatureTriggerControl.java:168-173`:
+                // `getPlayerService().showUnitFlower(entityId, value, playerId)`.
+                if let Some(TriggerInstance::Creature(id)) = self.instance {
+                    events.push(TriggerEvent::ShowHealthFlower {
+                        creature_id: id,
+                        value: data_u32(&data, "value"),
+                        player_id: self.player_id.unwrap_or(0),
+                        trigger_id,
+                    });
+                }
+            }
+            action_type::ALTER_SPEED => {
+                // `CreatureTriggerControl.java:174-176`: `available`
+                // (0 = Walk, !0 = Run) читается, но Java ничего не меняет.
+                let _ = data_u32(&data, "available");
+            }
+            action_type::REMOVE_FROM_MAP => {
+                // `CreatureTriggerControl.java:178-179`: пустое ветвление Java.
+            }
+            action_type::SET_ALLIANCE => {
+                // `TriggerControl.java:288-297`: 0 = Create, !0 = Break.
+                // В `World` нет публичного доступа к `&mut Keeper`, поэтому
+                // действие остаётся наблюдаемым: `gameController.createAlliance`.
+                events.push(TriggerEvent::SetAlliance {
+                    player_one_id: data_u32(&data, "playerOneId") as u8,
+                    player_two_id: data_u32(&data, "playerTwoId") as u8,
+                    create: data_u32(&data, "available") == 0,
+                    trigger_id,
+                });
+            }
             other => {
                 // TODO(Java TriggerControl.java:202-354,
                 // PlayerTriggerControl.java:339-511,
                 // CreatureTriggerControl.java:152-239):
                 // CREATE_CREATURE (TriggerControl.java:206-215) — в мире нет
-                // `spawnCreature`; MAKE (217-240), CREATE_HERO_PARTY (279-286),
-                // SET_ALLIANCE (288-297), COLLAPSE_HERO_GATE (307-311),
-                // TOGGLE_EFFECT_GENERATOR (317-321), SET_MUSIC_LEVEL (313-315)
-                // — соответствующих API нет.
-                // MAKE_HUNGRY (CreatureTriggerControl.java:164-166) —
-                // `World::make_creature_hungry` есть, но действию не привязано
-                // существо-получатель; ALTER_SPEED (174-176) и REMOVE_FROM_MAP
-                // (178-179) в Java сами ничего не делают; SET_FIGHT_FLAG
-                // (181-185) требует `instanceControl`; SET_PORTAL_STATUS
+                // `spawnCreature`; MAKE (217-240) — нет контроллеров
+                // доступности комнат/существ/заклинаний; CREATE_HERO_PARTY
+                // (279-286) — спавн партии не перенесён; SET_PORTAL_STATUS
                 // (PlayerTriggerControl.java:365-368) — в мире нет
-                // `setPortalsOpen`; SET_SLAPS_LIMIT (TriggerControl.java:340-343)
-                // в Java TODO.
+                // `setPortalsOpen`; COLLAPSE_HERO_GATE (TriggerControl.java:307-311)
+                // — нет API ворот; TOGGLE_EFFECT_GENERATOR (317-321) — нет
+                // генераторов эффектов; ATTACH_PORTAL_GEM
+                // (CreatureTriggerControl.java:158-161) — компонента
+                // `PortalGem` нет; SET_FIGHT_FLAG (181-185) — у
+                // `WorldCreature` нет публичного сеттера `willFight`
+                // (`fighter` — приватное поле); SET_SLAPS_LIMIT
+                // (TriggerControl.java:340-343) — в Java TODO.
                 let _ = (other, trigger_id);
             }
         }
@@ -2580,5 +2639,208 @@ mod tests {
                 trigger_id: 8
             }]
         );
+    }
+
+    // ---- Действия существ и союзов (U25) -----------------------------------
+
+    /// Мир 2×1 с существом игрока 3 и `trigger_id` из `Thing.KeeperCreature`.
+    fn creature_instance_kwd(
+        triggers: Vec<Trigger>,
+        trigger_id: u16,
+        hunger_fill: u8,
+    ) -> KwdFile {
+        use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
+        use ok_assets::kwd::things::{CreatureThing, KeeperCreature, Thing};
+
+        let creature = Creature {
+            creature_id: 1,
+            attributes: CreatureAttributes {
+                width: 0.75,
+                height: 0.75,
+                hp: 100,
+                speed: 2.0,
+                run_speed: 3.0,
+                // Голод существует только при `hungerFill > 0`.
+                hunger_rate: 10.0,
+                hunger_fill,
+                ..CreatureAttributes::default()
+            },
+            ..Creature::default()
+        };
+        KwdFile {
+            level: Some(LevelInfo {
+                trigger_id: 0,
+                ticks_per_sec: 30,
+                ..LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: 2,
+                height: 1,
+                tiles: (0..2)
+                    .map(|_| Tile {
+                        terrain_id: 1,
+                        player_id: 3,
+                        bridge: BridgeTerrainType::None,
+                        unknown: 0,
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some([(1, terrain(1))].into()),
+            creatures: Some([(1, creature)].into()),
+            things: Some(vec![Thing::KeeperCreature(KeeperCreature {
+                player_id: 3,
+                base: CreatureThing {
+                    creature_id: 1,
+                    pos_x: 0,
+                    pos_y: 0,
+                    level: 1,
+                    initial_health: 100,
+                    trigger_id,
+                    ..CreatureThing::default()
+                },
+                ..KeeperCreature::default()
+            })]),
+            triggers: Some(triggers),
+            ..KwdFile::default()
+        }
+    }
+
+    /// `CreatureTriggerControl.java:164-166`: `MAKE_HUNGRY` вызывает
+    /// `CreatureController.makeHungry` у привязанного существа.
+    #[test]
+    fn make_hungry_action_fills_creature_hunger() {
+        let kwd = creature_instance_kwd(
+            vec![
+                always_active(1, 1, 0, 2),
+                action(2, action_type::MAKE_HUNGRY, 0, &[]),
+            ],
+            1,
+            4,
+        );
+        let mut world = build_world(&kwd, &[3]);
+        let id = world.creatures().next().expect("creature").0;
+        assert_eq!(
+            world.creature(id).expect("creature").hunger().expect("hunger").amount_needed,
+            0
+        );
+
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(
+            world.creature(id).expect("creature").hunger().expect("hunger").amount_needed,
+            4
+        );
+        assert!(system.events().is_empty());
+    }
+
+    /// `CreatureTriggerControl.java:168-173`: `SHOW_HEALTH_FLOWER` зовёт
+    /// `PlayerService.showUnitFlower(entityId, value, playerId)`.
+    #[test]
+    fn show_health_flower_action_emits_player_service_event() {
+        let kwd = creature_instance_kwd(
+            vec![
+                always_active(1, 1, 0, 2),
+                action(
+                    2,
+                    action_type::SHOW_HEALTH_FLOWER,
+                    0,
+                    &[("value", 7)],
+                ),
+            ],
+            1,
+            0,
+        );
+        let mut world = build_world(&kwd, &[3]);
+        let id = world.creatures().next().expect("creature").0;
+
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(
+            system.take_events(),
+            vec![TriggerEvent::ShowHealthFlower {
+                creature_id: id,
+                value: 7,
+                player_id: 3,
+                trigger_id: 2,
+            }]
+        );
+    }
+
+    /// `CreatureTriggerControl.java:174-179`: `ALTER_SPEED` и
+    /// `REMOVE_FROM_MAP` в Java — пустые ветвления, существо не меняется.
+    #[test]
+    fn alter_speed_and_remove_from_map_are_no_ops_like_java() {
+        let kwd = creature_instance_kwd(
+            vec![
+                always_active(1, 1, 0, 2),
+                action(
+                    2,
+                    action_type::ALTER_SPEED,
+                    3,
+                    &[("available", 1)],
+                ),
+                action(3, action_type::REMOVE_FROM_MAP, 0, &[]),
+            ],
+            1,
+            0,
+        );
+        let mut world = build_world(&kwd, &[3]);
+        let id = world.creatures().next().expect("creature").0;
+        let speed = world.creature(id).expect("creature").effective_speed();
+
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        // Действия отработали (ветка одноразовая), но ничего не изменили.
+        assert_eq!(world.creatures().count(), 1);
+        assert_eq!(
+            world.creature(id).expect("creature").effective_speed(),
+            speed
+        );
+        assert!(system.events().is_empty());
+    }
+
+    /// `TriggerControl.java:288-297`: `SET_ALLIANCE` — 0 = Create,
+    /// !0 = Break; в порте это наблюдаемое событие `gameController`.
+    #[test]
+    fn set_alliance_action_emits_controller_event() {
+        for (available, create) in [(0, true), (1, false)] {
+            let kwd = level_kwd(
+                vec![
+                    always_active(1, 1, 0, 2),
+                    action(
+                        2,
+                        action_type::SET_ALLIANCE,
+                        0,
+                        &[
+                            ("playerOneId", 3),
+                            ("playerTwoId", 4),
+                            ("available", available),
+                        ],
+                    ),
+                ],
+                1,
+            );
+            let mut world = build_world(&kwd, &[3, 4]);
+            let mut system = TriggerSystem::new();
+            for _ in 0..2 {
+                system.tick(&kwd, &mut world, 0.0, 1.0);
+            }
+            assert_eq!(
+                system.take_events(),
+                vec![TriggerEvent::SetAlliance {
+                    player_one_id: 3,
+                    player_two_id: 4,
+                    create,
+                    trigger_id: 2,
+                }],
+                "available={available}"
+            );
+        }
     }
 }
