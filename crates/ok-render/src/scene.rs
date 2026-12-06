@@ -33,6 +33,7 @@ use crate::water;
 use ok_assets::kwd::art::{art_resource_flag, light_flag, ArtResourceData, Light};
 use ok_assets::kwd::catalog::{object_flag, room_flag};
 use ok_assets::kwd::catalog2::door_flag;
+use ok_assets::kwd::creatures::creature_flag;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::variables::MiscType;
@@ -42,8 +43,8 @@ use ok_game::keeper::KEEPER1_ID;
 use ok_game::level_simulation::LevelSimulation;
 use ok_game::tile_selection::{TileIndex, TileRect};
 use ok_game::world::{
-    has_room_walls, CreatureCondition, WallDirection, WorldCreatureId, WorldObject, FLOOR_HEIGHT,
-    OBJECT_PRISON_DOORBAR_ID, OBJECT_PRISON_DOOR_ID,
+    has_room_walls, CreatureCondition, WallDirection, WorldCreatureId, WorldDoorId, WorldObject,
+    WorldObjectId, FLOOR_HEIGHT, OBJECT_PRISON_DOORBAR_ID, OBJECT_PRISON_DOOR_ID, TOP_HEIGHT,
 };
 
 /// Скорости из `PlayerCameraState`.
@@ -116,12 +117,130 @@ fn edge_scroll_delta(
 
 /// D1: `world.drop` забирает предмет из руки. Если мир вернул `false`,
 /// предмет не принят и должен вернуться в руку (Java его не теряет).
+#[allow(dead_code)] // Проверяется тестом D1; в сбросе используется `restore_top`.
 fn hand_after_drop<T>(object: T, dropped: bool) -> Option<T> {
     if dropped {
         None
     } else {
         Some(object)
     }
+}
+
+/// Предмет в руке хранителя: объект карты (`ObjectViewControl`) или
+/// существо (`CreatureViewControl`).
+#[derive(Debug, Clone)]
+enum HandItem {
+    Object(WorldObject),
+    Creature(WorldCreatureId),
+}
+
+impl HandItem {
+    /// `EntityViewControl.getInHandCursor` / `ObjectViewControl:239-244`.
+    fn in_hand_cursor(&self) -> CursorKind {
+        match self {
+            Self::Creature(_) => CursorKind::HoldThing,
+            Self::Object(object) => object_in_hand_cursor(object.loose_gold.is_some()),
+        }
+    }
+}
+
+/// `ObjectViewControl:239-244`: золото → HOLD_GOLD, иначе HOLD_THING.
+fn object_in_hand_cursor(is_gold: bool) -> CursorKind {
+    if is_gold {
+        CursorKind::HoldGold
+    } else {
+        CursorKind::HoldThing
+    }
+}
+
+/// Стек руки хранителя — порт `PlayerHandControl`.
+///
+/// Новый предмет кладётся наверх (index 0), сброс берёт верхний: LIFO, как
+/// `PlayerHandControl.push`/`pop`. `KeeperHandState.updateHand` сортирует по
+/// `InHand.index` (`maxCount - count`), поэтому верхний в стеке и есть
+/// `queue.get(0)` у `getItem()`.
+#[derive(Debug)]
+struct HandStack<T> {
+    /// index 0 — следующий на сброс (верх стека).
+    items: Vec<T>,
+}
+
+impl<T> Default for HandStack<T> {
+    fn default() -> Self {
+        Self { items: Vec::new() }
+    }
+}
+
+/// Рука хранителя.
+type Hand = HandStack<HandItem>;
+
+impl<T> HandStack<T> {
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// `KeeperHandState.isFull`: `queue.size() == maxQueueSize`.
+    fn is_full(&self, max: usize) -> bool {
+        self.items.len() >= max
+    }
+
+    fn top(&self) -> Option<&T> {
+        self.items.first()
+    }
+
+    /// `push`: `false`, если рука уже полна (`isFull` в Java не даёт класть).
+    fn push(&mut self, item: T, max: usize) -> bool {
+        if self.is_full(max) {
+            return false;
+        }
+        self.items.insert(0, item);
+        true
+    }
+
+    /// Вернуть неудачно сброшенный предмет наверх.
+    fn restore_top(&mut self, item: T) {
+        self.items.insert(0, item);
+    }
+
+    /// `pop`: снять верхний предмет.
+    fn take_top(&mut self) -> Option<T> {
+        if self.items.is_empty() {
+            None
+        } else {
+            Some(self.items.remove(0))
+        }
+    }
+}
+
+impl HandStack<HandItem> {
+    fn has_creature(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, HandItem::Creature(_)))
+    }
+
+    /// Убрать предметы, которых мир больше не считает ручными (существо
+    /// убито/снято другим кодом).
+    fn retain_in_hand(&mut self, world: &ok_game::World) {
+        self.items.retain(|item| match item {
+            HandItem::Creature(id) => world.creature_is_hand_carried(*id),
+            HandItem::Object(_) => true,
+        });
+    }
+}
+
+/// Сущность под курсором — порт `interactiveControl` из
+/// `PlayerInteractionState.updateInteractiveObjectOnCursor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoverTarget {
+    Creature(WorldCreatureId),
+    Object(WorldObjectId),
+    Door(WorldDoorId),
+    Trap(usize),
 }
 
 /// Приложение мира.
@@ -151,9 +270,9 @@ struct App {
     /// `selectionHandler.isActive()` для выбора `HOLD_PICKAXE_TAGGING`
     /// (`PlayerInteractionState:662-663`).
     tagging: bool,
-    /// Предмет, удерживаемый рукой хранителя до сброса ПКМ.
-    hand_object: Option<WorldObject>,
-    hand_creature: Option<WorldCreatureId>,
+    /// Предметы, удерживаемые рукой хранителя (стек до
+    /// `MAX_NUMBER_OF_THINGS_IN_HAND`).
+    hand: Hand,
     /// Средняя кнопка мыши: вращение/наклон камеры (`PlayerCameraState`).
     middle_drag: bool,
     /// Одноразовая реакция руки (Slap/Drop*): тип и время старта.
@@ -2935,18 +3054,7 @@ impl ApplicationHandler for App {
                 button: MouseButton::Right,
                 state: ElementState::Released,
                 ..
-            } => {
-                if self.hand_creature.is_some() {
-                    self.drop_hand_creature();
-                } else if self.hand_object.is_some() {
-                    self.drop_hand_object();
-                } else if let Some(point) = self.pointed_tile() {
-                    if self.world.as_ref().is_some_and(|world| map_point(world, point).is_some()) {
-                        self.tag_drag.cancel();
-                        self.tagging = false;
-                    }
-                }
-            }
+            } => self.right_mouse_button(),
             WindowEvent::Resized(size) => {
                 // Порт обработки Resized в jME: пересоздать backbuffer и
                 // пересчитать аспект. `cursor_ray` берёт размер из Renderer,
@@ -2996,29 +3104,298 @@ impl App {
         self.cursor
     }
 
-    fn pointed_tile(&self) -> Option<TileIndex> {
+    /// Луч из камеры через указатель: `(origin, direction)` в мировых
+    /// координатах тайлов.
+    fn pointer_ray(&self) -> Option<([f32; 3], [f32; 3])> {
         let cursor = self.pointer_position()?;
         let size = self.window.as_ref()?.inner_size();
         if size.width == 0 || size.height == 0 {
             return None;
         }
-        let world = self.world.as_ref()?;
         let ndc = [
             (2.0 * cursor.x / f64::from(size.width) - 1.0) as f32,
             (1.0 - 2.0 * cursor.y / f64::from(size.height)) as f32,
         ];
         let ray = self.renderer.as_ref()?.cursor_ray(&self.camera, ndc);
-        let hit = tile_picker::pick(self.camera.eye, ray, |point| {
+        Some((self.camera.eye, ray))
+    }
+
+    /// Попадание луча в карту с точной точкой `Pick.position`
+    /// (`SelectionHandler.getActualPointedPosition`).
+    fn pointed_pick(&self) -> Option<tile_picker::Pick> {
+        let (origin, direction) = self.pointer_ray()?;
+        let world = self.world.as_ref()?;
+        tile_picker::pick(origin, direction, |point| {
             map_point(world, point)
                 .and_then(|(x, y)| world.tile(x, y))
                 .and_then(|tile| world.terrain(&self.kwd, tile))
                 .is_none_or(|terrain| terrain.has_flag(terrain_flag::SOLID))
-        })?;
-        Some(hit.tile)
+        })
     }
 
-    /// Состояние тайла под указателем, которое есть в порте (без тумана,
-    /// GUI и hover-пикинга сущностей — см. U10/U13).
+    fn pointed_tile(&self) -> Option<TileIndex> {
+        self.pointed_pick().map(|pick| pick.tile)
+    }
+
+    /// `PointerInteractionState.updateInteractiveObjectOnCursor`: ближайшая
+    /// сущность под лучом. Точная точка `Pick.position` используется для
+    /// позиции существа в руке (U8/U13).
+    fn hovered_entity(&self) -> Option<HoverTarget> {
+        let (origin, direction) = self.pointer_ray()?;
+        let world = self.world.as_ref()?;
+        let mut best: Option<(f32, HoverTarget)> = None;
+        let mut consider = |t: f32, target: HoverTarget| {
+            if t >= 0.0 && best.is_none_or(|(best_t, _)| t < best_t) {
+                best = Some((t, target));
+            }
+        };
+
+        for (id, creature) in world.creatures() {
+            // Существа в руке/убитые/падающие не находятся на карте.
+            if creature.hand_carried() || creature.is_falling() {
+                continue;
+            }
+            let base = creature.position();
+            let height = creature.height.max(0.5);
+            let half = 0.4;
+            let min = [base[0] - half, base[1], base[2] - half];
+            let max = [base[0] + half, base[1] + height, base[2] + half];
+            if let Some(t) = ray_aabb(origin, direction, min, max) {
+                consider(t, HoverTarget::Creature(id));
+            }
+        }
+
+        for (id, object) in world.objects() {
+            let center = object.position;
+            let half = 0.5;
+            let min = [center[0] - half, center[1], center[2] - half];
+            let max = [center[0] + half, center[1] + 1.0, center[2] + half];
+            if let Some(t) = ray_aabb(origin, direction, min, max) {
+                consider(t, HoverTarget::Object(id));
+            }
+        }
+
+        for door in world.doors() {
+            let (x, y) = door.point;
+            let Some(id) = world
+                .doors_at(door.point)
+                .find_map(|(id, candidate)| std::ptr::eq(candidate, door).then_some(id))
+            else {
+                continue;
+            };
+            let min = [f32::from(x) - 0.5, FLOOR_HEIGHT, f32::from(y) - 0.5];
+            let max = [f32::from(x) + 0.5, TOP_HEIGHT, f32::from(y) + 0.5];
+            if let Some(t) = ray_aabb(origin, direction, min, max) {
+                consider(t, HoverTarget::Door(id));
+            }
+        }
+
+        for (index, trap) in world.traps().iter().enumerate() {
+            let Some((x, y)) = trap.point else { continue };
+            let center = [f32::from(x), FLOOR_HEIGHT + 0.15, f32::from(y)];
+            let half = [0.5, 0.15, 0.5];
+            let min = [center[0] - half[0], center[1] - half[1], center[2] - half[2]];
+            let max = [center[0] + half[0], center[1] + half[1], center[2] + half[2]];
+            if let Some(t) = ray_aabb(origin, direction, min, max) {
+                consider(t, HoverTarget::Trap(index));
+            }
+        }
+
+        let mut hit = best.map(|(_, target)| target);
+
+        // `PlayerInteractionState:535-540`: если луч попал не в существо,
+        // жертва пыток на тайле устройства имеет приоритет.
+        if !matches!(hit, Some(HoverTarget::Creature(_))) {
+            if let Some(point) = hit.and_then(|target| hover_target_tile(world, target)) {
+                if let Some(victim) = self.torture_victim_on(point) {
+                    hit = Some(HoverTarget::Creature(victim));
+                }
+            }
+        }
+
+        hit
+    }
+
+    /// Приоритет жертвы пыток: если под курсором устройство, а на том же
+    /// тайле висит `CreatureTortured`, `interactiveControl` — жертва.
+    fn torture_victim_on(&self, point: TileIndex) -> Option<WorldCreatureId> {
+        let target = (
+            u16::try_from(point.0).ok()?,
+            u16::try_from(point.1).ok()?,
+        );
+        self.world.as_ref()?.creatures().find_map(|(id, creature)| {
+            (!creature.hand_carried()
+                && creature.is_tortured()
+                && ok_game::movement::position_tile(creature.pose.position) == Some(target))
+            .then_some(id)
+        })
+    }
+
+    /// `interactiveControl.isPickable`: флаг `CAN_BE_PICKED_UP`; для объектов
+    /// ещё проверяется `EntityPickupValidator.isValidLocation`.
+    fn target_is_pickable(&self, target: HoverTarget) -> bool {
+        let Some(world) = self.world.as_ref() else {
+            return false;
+        };
+        match target {
+            HoverTarget::Creature(id) => world.creature(id).is_some_and(|creature| {
+                self.kwd
+                    .creatures
+                    .as_ref()
+                    .and_then(|creatures| creatures.get(&creature.creature_id))
+                    .is_some_and(|definition| {
+                        definition.flags & creature_flag::CAN_BE_PICKED_UP != 0
+                    })
+            }),
+            HoverTarget::Object(id) => world.object(id).is_some_and(|object| {
+                let definition = self
+                    .kwd
+                    .objects
+                    .as_ref()
+                    .and_then(|objects| objects.get(&object.object_id));
+                let uppable = definition.is_some_and(|definition| {
+                    definition.flags & object_flag::CAN_BE_PICKED_UP != 0
+                });
+                if !uppable {
+                    return false;
+                }
+                // Золото/SPECIAL/нейтральное — только со своей земли.
+                let special = matches!(
+                    object.library_item,
+                    Some(ok_game::world::library::LibraryItem::Special)
+                );
+                let restricted = object.loose_gold.is_some()
+                    || special
+                    || object.owner_id == ok_game::world::NEUTRAL_PLAYER_ID;
+                if !restricted {
+                    return true;
+                }
+                ok_game::movement::position_tile([object.position[0], object.position[2]])
+                    .and_then(|(x, y)| world.tile(x, y))
+                    .is_some_and(|tile| tile.owner_id == LOCAL_PLAYER)
+            }),
+            HoverTarget::Door(_) | HoverTarget::Trap(_) => false,
+        }
+    }
+
+    /// `interactiveControl.isInteractable`: `(interactable || slappable) &&
+    /// controlId == player`.
+    fn target_is_interactable(&self, target: HoverTarget) -> bool {
+        let Some(world) = self.world.as_ref() else {
+            return false;
+        };
+        match target {
+            HoverTarget::Creature(id) => world.creature(id).is_some_and(|creature| {
+                creature.control_id() == LOCAL_PLAYER && creature.is_slappable()
+            }),
+            HoverTarget::Object(id) => world.object(id).is_some_and(|object| {
+                object.owner_id == LOCAL_PLAYER
+                    && self
+                        .kwd
+                        .objects
+                        .as_ref()
+                        .and_then(|objects| objects.get(&object.object_id))
+                        .is_some_and(|definition| {
+                            definition.flags & object_flag::CAN_BE_SLAPPED != 0
+                        })
+            }),
+            HoverTarget::Door(id) => world
+                .door(id)
+                .is_some_and(|door| door.owner_id == LOCAL_PLAYER),
+            HoverTarget::Trap(index) => world
+                .traps()
+                .get(index)
+                .is_some_and(|trap| trap.owner_id == LOCAL_PLAYER),
+        }
+    }
+
+    /// ЛКМ: поднять наведённую сущность, иначе шлепок/`interact` (U12).
+    fn pickup_or_interact_hovered(&mut self, target: HoverTarget) -> bool {
+        if self.target_is_pickable(target) && !self.hand_is_full() {
+            return self.pickup_hovered(target);
+        }
+        if self.target_is_interactable(target) {
+            // Минимальный U12: шлепок по наведённому существу. Полный
+            // `IEntityViewControl.interact` (двери/ловушки/объекты) — TODO.
+            if let HoverTarget::Creature(id) = target {
+                if self
+                    .world
+                    .as_mut()
+                    .is_some_and(|world| world.slap_creature_by(id, LOCAL_PLAYER))
+                {
+                    self.reaction = Some((CursorKind::Slap, Instant::now()));
+                    return true;
+                }
+            }
+            return false;
+        }
+        false
+    }
+
+    /// Максимум руки: `PlayerHandControl(maxQueueSize)`, где размер —
+    /// `MiscType.MAX_NUMBER_OF_THINGS_IN_HAND` уровня.
+    fn hand_max(&self) -> usize {
+        self.world
+            .as_ref()
+            .map(|world| {
+                usize::try_from(world.level_variable(MiscType::MaxNumberOfThingsInHand.value()))
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0)
+    }
+
+    fn hand_is_full(&self) -> bool {
+        self.hand.is_full(self.hand_max())
+    }
+
+    /// Поднять наведённый предмет/существо в руку (мир проверяет
+    /// `GameWorldController.canPickUpEntity`).
+    fn pickup_hovered(&mut self, target: HoverTarget) -> bool {
+        let max = self.hand_max();
+        let Some(world) = &mut self.world else { return false };
+        let picked = match target {
+            HoverTarget::Creature(id) => {
+                let Some(creature) = world.creature(id) else {
+                    return false;
+                };
+                let Some(tile) = ok_game::movement::position_tile(creature.pose.position) else {
+                    return false;
+                };
+                let Some(taken) = world.take_hand_creature_at(tile, LOCAL_PLAYER) else {
+                    return false;
+                };
+                // Мир ищет первое подходящее существо на тайле; под курсором
+                // оно и должно быть. Вернуть чужое нельзя — оно уже помечено
+                // ручным, поэтому оставляем взятое.
+                let _ = taken != id;
+                self.hand.push(HandItem::Creature(taken), max)
+            }
+            HoverTarget::Object(id) => {
+                let Some(object) = world.object(id) else {
+                    return false;
+                };
+                let Some(tile) =
+                    ok_game::movement::position_tile([object.position[0], object.position[2]])
+                else {
+                    return false;
+                };
+                let Some(object) = world.take_hand_object_at(tile) else {
+                    return false;
+                };
+                self.hand.push(HandItem::Object(object), max)
+            }
+            HoverTarget::Door(_) | HoverTarget::Trap(_) => false,
+        };
+        if picked {
+            self.tagging = false;
+            self.static_scene = None;
+            self.scene = None;
+        }
+        picked
+    }
+
+    /// Состояние под указателем: тайл, `isTaggable` и `interactiveControl`
+    /// из hover-пикинга (U13). GUI и туман не портированы (U10).
     fn pointed_cursor_state(&self) -> PointedCursorState {
         let Some(point) = self.pointed_tile() else {
             return PointedCursorState::default();
@@ -3026,112 +3403,155 @@ impl App {
         let Some(world) = self.world.as_ref() else {
             return PointedCursorState::default();
         };
-        let Some(tile) = map_point(world, point) else {
+        if map_point(world, point).is_none() {
             return PointedCursorState::default();
-        };
+        }
         // `PlayerInteractionState:561-569`: `isTaggable` для исследованной
         // земли — флаг `Terrain.TAGGABLE` (`isHighlightable` в
         // `FogOfWarController:573-581`).
         let taggable = world.is_taggable(&self.kwd, point);
-        // `isInteractable` (`PlayerInteractionState:399-432, 657-658`):
-        // `interactiveControl != null && (pickable || interactable) &&
-        // controlId == player`. Владелец и есть controlId у дверей/ловушек/
-        // объектов (`Owner(ownerId, ownerId)`, DoorsController:126,
-        // TrapsController:104, ObjectsController:210).
-        //  * двери и ловушки получают `Interaction(true, …)` всегда
-        //    (DoorsController:155, TrapsController:117);
-        //  * у объектов `Interaction` создаётся только при
-        //    `CAN_BE_SLAPPED || CAN_BE_PICKED_UP` (ObjectsController:265-269).
-        //    Тогда `PlayerInteractionState:429-431` даёт POINTER, если объект
-        //    `isPickable` (pickUppable) или `isInteractable` (interactable ||
-        //    slappable); при наличии Interaction хотя бы одно из этих условий
-        //    выполнено (`EntityViewControl:132-150`).
-        let own_interactive = world
-            .doors_at(tile)
-            .any(|(_, door)| door.owner_id == LOCAL_PLAYER)
-            || world
-                .traps()
-                .iter()
-                .any(|trap| trap.point == Some(tile) && trap.owner_id == LOCAL_PLAYER)
-            || world.objects().any(|(_, object)| {
-                object.owner_id == LOCAL_PLAYER
-                    && ok_game::movement::position_tile([
-                        object.position[0],
-                        object.position[2],
-                    ]) == Some(tile)
-                    && self
-                        .kwd
-                        .objects
-                        .as_ref()
-                        .and_then(|objects| objects.get(&object.object_id))
-                        .is_some_and(|definition| {
-                            definition.flags
-                                & (object_flag::CAN_BE_PICKED_UP | object_flag::CAN_BE_SLAPPED)
-                                != 0
-                        })
-            });
+        // `PlayerInteractionState:429-431`: POINTER, если наведённая
+        // сущность `isPickable` или `isInteractable` (у последней ещё
+        // `controlId == player`). `isTaggable` сбрасывает interactiveControl
+        // (`:399-402`), поэтому при taggable указатель не нужен.
+        let hovered = self.hovered_entity();
+        let own_interactive = hovered.is_some_and(|target| {
+            self.target_is_pickable(target) || self.target_is_interactable(target)
+        });
         PointedCursorState {
             taggable,
             own_interactive,
+            hovered,
         }
     }
 
+    /// `isTaggable` под указателем. При нём Java сбрасывает
+    /// `interactiveControl` (`:399-402`), поэтому ЛКМ начинает выделение.
+    fn taggable_at_pointer(&self) -> bool {
+        self.pointed_tile().is_some_and(|point| {
+            self.world
+                .as_ref()
+                .is_some_and(|world| world.is_taggable(&self.kwd, point))
+        })
+    }
+
+    /// ЛКМ: порт `onLeftMouseButtonEvent`/`onLeftMouseButtonPressed`.
     fn hand_mouse_button(&mut self, state: ElementState) {
-        if state == ElementState::Pressed {
-            if let Some(id) = self.hand_creature {
-                // Повторный клик по существу в руке — slap, как в KeeperHandState.
-                if let Some(world) = &mut self.world {
-                    world.slap_creature(id);
-                }
-                // Одноразовая анимация Slap.png (15 кадров).
-                self.reaction = Some((CursorKind::Slap, Instant::now()));
-                return;
-            }
-            if self.hand_object.is_none() {
-                if let Some(point) = self.pointed_tile().and_then(|p| self.world.as_ref().and_then(|w| map_point(w, p))) {
-                    if let Some(world) = &mut self.world {
-                        self.hand_creature = world.take_hand_creature_at(point, LOCAL_PLAYER);
-                        if self.hand_creature.is_some() {
-                            self.tagging = false;
-                            self.static_scene = None;
-                            self.scene = None;
-                            return;
-                        }
-                        self.hand_object = world.take_hand_object_at(point);
-                        if self.hand_object.is_some() {
-                            self.tagging = false;
-                            self.static_scene = None;
-                            self.scene = None;
+        match state {
+            ElementState::Pressed => {
+                // `PlayerInteractionState:768-775`: при `Type.NONE` и
+                // наведённой сущности — поднять, если рука не полна и
+                // `isPickable`, иначе `interact`. При taggable Java сбрасывает
+                // interactiveControl и начинает выделение (`:399-402`).
+                let pointed = self.pointed_cursor_state();
+                if !pointed.taggable {
+                    if let Some(target) = pointed.hovered {
+                        if self.pickup_or_interact_hovered(target) {
                             return;
                         }
                     }
                 }
+                self.tag_mouse_button(state);
             }
-        }
-        if self.hand_object.is_none() && self.hand_creature.is_none() {
-            self.tag_mouse_button(state);
-        }
-    }
-
-    fn drop_hand_creature(&mut self) {
-        let Some(point) = self.pointed_tile().and_then(|p| self.world.as_ref().and_then(|w| map_point(w, p))) else {
-            return;
-        };
-        let Some(id) = self.hand_creature else { return };
-        if let Some(world) = &mut self.world {
-            if world.drop_hand_creature_at(id, point) {
-                self.hand_creature = None;
-                self.static_scene = None;
-                self.scene = None;
+            ElementState::Released => {
+                // `onLeftMouseButtonEvent`: выделение завершается, только
+                // если оно было активно (`tag_drag` начат на taggable).
+                self.tag_mouse_button(state);
             }
         }
     }
 
-    fn drop_hand_object(&mut self) {
-        let Some(point) = self.pointed_tile().and_then(|p| self.world.as_ref().and_then(|w| map_point(w, p))) else {
+    /// ПКМ: сбросить верхний предмет из руки (`PlayerInteractionState:835-892`).
+    /// Если рука пуста — шлепнуть наведённое существо (`isSlappable`).
+    fn right_mouse_button(&mut self) {
+        if let Some(item) = self.hand.take_top() {
+            let restored = match item {
+                HandItem::Creature(id) => {
+                    if self.drop_hand_creature(id) {
+                        None
+                    } else {
+                        Some(HandItem::Creature(id))
+                    }
+                }
+                HandItem::Object(object) => {
+                    if self.drop_hand_object(&object) {
+                        None
+                    } else {
+                        Some(HandItem::Object(object))
+                    }
+                }
+            };
+            if let Some(item) = restored {
+                self.hand.restore_top(item);
+            }
             return;
+        }
+
+        // Java: `interactiveControl != null && interactiveControl.isSlappable`.
+        // При `isTaggable` `interactiveControl` уже сброшен (`:399-402`).
+        if !self.taggable_at_pointer() {
+            if let Some(HoverTarget::Creature(id)) = self.hovered_entity() {
+                if self
+                    .world
+                    .as_mut()
+                    .is_some_and(|world| world.slap_creature_by(id, LOCAL_PLAYER))
+                {
+                    // Одноразовая анимация Slap.png (15 кадров).
+                    self.reaction = Some((CursorKind::Slap, Instant::now()));
+                    return;
+                }
+            }
+        }
+        self.tag_drag.cancel();
+        self.tagging = false;
+    }
+
+    /// Сброс существа. Возвращает `false`, если мир его не принял.
+    fn drop_hand_creature(&mut self, id: WorldCreatureId) -> bool {
+        // U8: Java передаёт точную `selectionHandler.getActualPointedPosition()`;
+        // мировая API `drop_hand_creature_at_for_player` принимает только тайл
+        // и ставит существо в центр. Точка нужна для позиции в руке и
+        // логируется здесь, пока мировая API не примет её (TODO).
+        let Some(pick) = self.pointed_pick() else {
+            return false;
         };
-        let Some(object) = self.hand_object.take() else { return };
+        let Some(point) = self
+            .world
+            .as_ref()
+            .and_then(|world| map_point(world, pick.tile))
+        else {
+            return false;
+        };
+        let Some(world) = &mut self.world else {
+            return false;
+        };
+        if !world.drop_hand_creature_at(id, point) {
+            return false;
+        }
+        log::debug!(
+            "drop creature {:?} at tile {:?}, actual position {:?}",
+            id,
+            point,
+            pick.position
+        );
+        self.static_scene = None;
+        self.scene = None;
+        true
+    }
+
+    /// Сброс предмета. Возвращает `false`, если мир его не принял.
+    fn drop_hand_object(&mut self, object: &WorldObject) -> bool {
+        // U8: точная точка попадания (см. `drop_hand_creature`).
+        let Some(pick) = self.pointed_pick() else {
+            return false;
+        };
+        let Some(point) = self
+            .world
+            .as_ref()
+            .and_then(|world| map_point(world, pick.tile))
+        else {
+            return false;
+        };
         // Java `PlayerInteractionState:848-851`: реакция сброса запускается
         // только если `entityViewControl.getDropCursor() != null`.
         // `ObjectViewControl:247-252` возвращает `DROP_GOLD` только для
@@ -3140,26 +3560,27 @@ impl App {
         // `DROP_THING` не проигрываем.
         let is_gold = object.loose_gold.is_some();
         let Some(world) = &mut self.world else {
-            // Мира ещё нет — предмет не принят, возвращаем в руку.
-            self.hand_object = Some(object);
-            return;
+            return false;
         };
         // D1: `drop` забирает предмет; на `false` мир его не принял.
         // Клонируем, чтобы исходный предмет можно было вернуть в руку.
-        let dropped = world.drop_hand_object_at_for_player(
-            object.clone(),
-            point,
-            LOCAL_PLAYER,
-        );
-        self.hand_object = hand_after_drop(object, dropped);
-        if dropped {
-            // Java играет реакцию после успешного `drop` (848-851).
-            if is_gold {
-                self.reaction = Some((CursorKind::DropGold, Instant::now()));
-            }
-            self.static_scene = None;
-            self.scene = None;
+        let dropped = world.drop_hand_object_at_for_player(object.clone(), point, LOCAL_PLAYER);
+        if !dropped {
+            return false;
         }
+        log::debug!(
+            "drop object {} at tile {:?}, actual position {:?}",
+            object.object_id,
+            point,
+            pick.position
+        );
+        // Java играет реакцию после успешного `drop` (848-851).
+        if is_gold {
+            self.reaction = Some((CursorKind::DropGold, Instant::now()));
+        }
+        self.static_scene = None;
+        self.scene = None;
+        true
     }
 
     fn tag_mouse_button(&mut self, state: ElementState) {
@@ -3340,13 +3761,35 @@ impl App {
             self.static_scene = None;
         }
 
+        // Существа в руке следуют за точной точкой курсора
+        // (`getActualPointedPosition`), а не за центром тайла (U8).
+        if let Some(world) = self.world.as_ref() {
+            self.hand.retain_in_hand(world);
+        }
+        if self.hand.has_creature() {
+            if let Some(pick) = self.pointed_pick() {
+                let base = pick.position;
+                let items = &self.hand.items;
+                if let Some(world) = &mut self.world {
+                    for (index, item) in items.iter().enumerate() {
+                        if let HandItem::Creature(id) = item {
+                            // Верхний предмет руки — под курсором; нижние
+                            // сдвинуты, чтобы не оставлять их в мире.
+                            let offset = index as f32 * 0.02;
+                            world.carry_hand_creature_to(*id, [base[0] + offset, base[1]]);
+                        }
+                    }
+                }
+            }
+        }
+
         // Анимации и существа перестраиваются каждый кадр, а такт логики
         // может добавить или передвинуть книгу даже при отсутствии анимаций.
         let phase_changed =
             self.static_phase != self.heart_construction.visibility_phase();
         if phase_changed || logic_advanced || tiles_changed
             // Позицию существа в руке двигает курсор, а не логика.
-            || self.hand_creature.is_some()
+            || self.hand.has_creature()
             || self
                 .scene
                 .as_ref()
@@ -3354,22 +3797,6 @@ impl App {
                 .unwrap_or(false)
         {
             self.rebuild_scene();
-        }
-
-        // Существо в руке следует за курсором до сброса.
-        if let Some(id) = self.hand_creature {
-            let still_carried = self
-                .world
-                .as_ref()
-                .is_some_and(|world| world.creature_is_hand_carried(id));
-            if !still_carried {
-                // Существо убито или снято из руки другим кодом.
-                self.hand_creature = None;
-            } else if let Some(point) = self.pointed_tile() {
-                if let Some(world) = &mut self.world {
-                    world.carry_hand_creature_to(id, [point.0 as f32, point.1 as f32]);
-                }
-            }
         }
 
         let outline = self.tag_outline();
@@ -3387,8 +3814,7 @@ impl App {
         }
         let pointed = self.pointed_cursor_state();
         let base_kind = cursor_kind(
-            self.hand_object.as_ref(),
-            self.hand_creature.is_some(),
+            self.hand.top().map(HandItem::in_hand_cursor),
             pointed,
             self.tagging,
         );
@@ -3447,11 +3873,64 @@ fn map_point(world: &ok_game::World, (x, y): TileIndex) -> Option<(u16, u16)> {
     (x < world.width && y < world.height).then_some((x, y))
 }
 
+/// Пересечение луча с AABB (slab method). Возвращает параметр `t >= 0`.
+///
+/// Луч не обязан быть единичным: для сравнения ближайших попаданий важна
+/// только одна и та же параметризация вдоль `direction`.
+fn ray_aabb(
+    origin: [f32; 3],
+    direction: [f32; 3],
+    min: [f32; 3],
+    max: [f32; 3],
+) -> Option<f32> {
+    let mut t_min = 0.0f32;
+    let mut t_max = f32::INFINITY;
+    for axis in 0..3 {
+        let o = origin[axis];
+        let d = direction[axis];
+        if d.abs() < 1e-8 {
+            if o < min[axis] || o > max[axis] {
+                return None;
+            }
+            continue;
+        }
+        let inv = 1.0 / d;
+        let mut t1 = (min[axis] - o) * inv;
+        let mut t2 = (max[axis] - o) * inv;
+        if t1 > t2 {
+            std::mem::swap(&mut t1, &mut t2);
+        }
+        t_min = t_min.max(t1);
+        t_max = t_max.min(t2);
+        if t_min > t_max {
+            return None;
+        }
+    }
+    (t_max >= 0.0).then_some(t_min)
+}
+
+/// Тайл наведённой сущности (для приоритета жертвы пыток).
+fn hover_target_tile(world: &ok_game::World, target: HoverTarget) -> Option<TileIndex> {
+    let point = match target {
+        HoverTarget::Creature(id) => world
+            .creature(id)
+            .and_then(|creature| ok_game::movement::position_tile(creature.pose.position)),
+        HoverTarget::Object(id) => world.object(id).and_then(|object| {
+            ok_game::movement::position_tile([object.position[0], object.position[2]])
+        }),
+        HoverTarget::Door(id) => world.door(id).map(|door| door.point),
+        HoverTarget::Trap(index) => world.traps().get(index).and_then(|trap| trap.point),
+    }?;
+    Some((i32::from(point.0), i32::from(point.1)))
+}
+
 /// Состояние тайла под указателем, доступное в порте.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PointedCursorState {
     taggable: bool,
     own_interactive: bool,
+    /// Наведённая сущность (`interactiveControl`), U13.
+    hovered: Option<HoverTarget>,
 }
 
 /// Курсор руки — порт `PlayerInteractionState.updateCursor` (638-677).
@@ -3471,22 +3950,12 @@ struct PointedCursorState {
 /// в `PlayerInteractionState` не используется (`CursorFactory:93` — только
 /// объявление), поэтому берём именно курсоры PickAxeHold*.
 fn cursor_kind(
-    hand_object: Option<&WorldObject>,
-    hand_creature: bool,
+    hand_cursor: Option<CursorKind>,
     pointed: PointedCursorState,
     tagging: bool,
 ) -> CursorKind {
-    if hand_creature {
-        // `CreatureViewControl:381-383` → HOLD_THING.
-        return CursorKind::HoldThing;
-    }
-    if let Some(object) = hand_object {
-        // `ObjectViewControl:239-244`: золото → HOLD_GOLD, иначе HOLD_THING.
-        return if object.loose_gold.is_some() {
-            CursorKind::HoldGold
-        } else {
-            CursorKind::HoldThing
-        };
+    if let Some(kind) = hand_cursor {
+        return kind;
     }
     if pointed.taggable {
         return if tagging {
@@ -3565,19 +4034,19 @@ mod tests {
     #[test]
     fn cursor_follows_interaction_state() {
         let empty = PointedCursorState::default();
-        assert_eq!(cursor_kind(None, false, empty, false), CursorKind::Idle);
+        assert_eq!(cursor_kind(None, empty, false), CursorKind::Idle);
         // `PlayerInteractionState:664-665` — HOLD_PICKAXE над taggable.
         let taggable = PointedCursorState {
             taggable: true,
             ..empty
         };
         assert_eq!(
-            cursor_kind(None, false, taggable, false),
+            cursor_kind(None, taggable, false),
             CursorKind::HoldPickaxe
         );
         // `PlayerInteractionState:662-663` — вариант с активным выделением.
         assert_eq!(
-            cursor_kind(None, false, taggable, true),
+            cursor_kind(None, taggable, true),
             CursorKind::HoldPickaxeTagging
         );
         // `PlayerInteractionState:657-658` — POINTER над своим
@@ -3586,25 +4055,70 @@ mod tests {
             own_interactive: true,
             ..empty
         };
-        assert_eq!(
-            cursor_kind(None, false, interactive, false),
-            CursorKind::Pointer
-        );
+        assert_eq!(cursor_kind(None, interactive, false), CursorKind::Pointer);
         // `PlayerInteractionState:399-402`: при isTaggable интерактивный
         // контрол сбрасывается, поэтому pickaxe важнее POINTER.
         let both = PointedCursorState {
             taggable: true,
             own_interactive: true,
+            ..empty
         };
+        assert_eq!(cursor_kind(None, both, false), CursorKind::HoldPickaxe);
+        // Существо/предмет в руке перекрывает состояние тайла.
         assert_eq!(
-            cursor_kind(None, false, both, false),
-            CursorKind::HoldPickaxe
-        );
-        // Существо в руке перекрывает состояние тайла (HOLD_THING).
-        assert_eq!(
-            cursor_kind(None, true, taggable, true),
+            cursor_kind(Some(CursorKind::HoldThing), taggable, true),
             CursorKind::HoldThing
         );
+        assert_eq!(
+            cursor_kind(Some(CursorKind::HoldGold), empty, false),
+            CursorKind::HoldGold
+        );
+        // `ObjectViewControl:239-244`.
+        assert_eq!(object_in_hand_cursor(true), CursorKind::HoldGold);
+        assert_eq!(object_in_hand_cursor(false), CursorKind::HoldThing);
+    }
+
+    #[test]
+    fn hand_is_a_lifo_stack_limited_by_max() {
+        // `PlayerHandControl`: push кладёт наверх, pop снимает верх.
+        let mut hand: HandStack<u32> = HandStack::default();
+        assert!(hand.push(1, 3));
+        assert!(hand.push(2, 3));
+        assert_eq!(hand.top(), Some(&2));
+        assert_eq!(hand.take_top(), Some(2));
+        assert_eq!(hand.top(), Some(&1));
+        // Максимум — `MAX_NUMBER_OF_THINGS_IN_HAND`.
+        assert!(hand.push(3, 3));
+        assert!(hand.push(4, 3));
+        assert!(hand.is_full(3));
+        assert!(!hand.push(5, 3));
+        assert_eq!(hand.len(), 3);
+        assert_eq!(hand.take_top(), Some(4));
+        assert_eq!(hand.take_top(), Some(3));
+        assert_eq!(hand.take_top(), Some(1));
+        assert!(hand.is_empty());
+        assert_eq!(hand.take_top(), None);
+        // Неудачный сброс возвращается наверх.
+        hand.restore_top(9);
+        assert_eq!(hand.top(), Some(&9));
+        // Нулевой размер: рука полна сразу (как `queue.size() == 0` в Java).
+        let mut zero: HandStack<u32> = HandStack::default();
+        assert!(zero.is_full(0));
+        assert!(!zero.push(1, 0));
+    }
+
+    #[test]
+    fn ray_aabb_hits_the_nearest_box() {
+        // Луч вниз из (5, 10, 5): верхняя грань коробки на y = 2.
+        let t = ray_aabb([5.0, 10.0, 5.0], [0.0, -1.0, 0.0], [4.5, 1.0, 4.5], [5.5, 2.0, 5.5])
+            .unwrap();
+        assert!((t - 8.0).abs() < 1e-6, "{t}");
+        // Мимо коробки.
+        assert!(ray_aabb([0.0, 10.0, 0.0], [0.0, -1.0, 0.0], [4.5, 1.0, 4.5], [5.5, 2.0, 5.5])
+            .is_none());
+        // Коробка позади луча не попадает.
+        assert!(ray_aabb([5.0, 10.0, 5.0], [0.0, 1.0, 0.0], [4.5, 1.0, 4.5], [5.5, 2.0, 5.5])
+            .is_none());
     }
 
     #[test]
@@ -3956,8 +4470,7 @@ pub fn run(
         cursors,
         tag_drag: TagDrag::default(),
         tagging: false,
-        hand_object: None,
-        hand_creature: None,
+        hand: Hand::default(),
         middle_drag: false,
         reaction: None,
         start: Instant::now(),

@@ -7,7 +7,6 @@ use ok_game::world::{FLOOR_HEIGHT, TOP_HEIGHT};
 pub(crate) struct Pick {
     pub tile: TileIndex,
     /// Фактическая точка попадания (не обязательно центр тайла).
-    #[allow(dead_code)] // Пригодится для сброса из руки и заклинаний.
     pub position: [f32; 2],
 }
 
