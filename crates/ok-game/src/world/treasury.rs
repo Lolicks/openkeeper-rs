@@ -28,7 +28,7 @@ use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
 use super::pay::misc_value;
-use super::World;
+use super::{GameEvent, GameEventType, World};
 use crate::keeper::{Keeper, KEEPER1_ID};
 use crate::navigation::{room_accessible, Point};
 use crate::player_gold::PlayerGoldControl;
@@ -555,6 +555,12 @@ impl World {
 
         // `sellTile`: местность проданного тайла превращается в destroyed-тип.
         for &(x, y) in &room.coordinates {
+            // `GameWorldController.sellTile`: `ROOM_SOLD` на каждый тайл.
+            self.emit_game_event(GameEvent::new(GameEventType::RoomSold).about_room(
+                room_index,
+                room.room_id,
+                Some((x, y)),
+            ));
             let destroyed = self
                 .tile(x, y)
                 .and_then(|tile| self.terrain(kwd, tile))
@@ -614,7 +620,7 @@ mod tests {
 
     use super::*;
     use crate::level_simulation::LevelSimulation;
-    use crate::world::{WorldObject, WorldObjectId};
+    use crate::world::{GameEventEntity, WorldObject, WorldObjectId};
 
     const ROCK: u8 = 1;
     const FLOOR: u8 = 2;
@@ -944,7 +950,22 @@ mod tests {
         assert_eq!(world.keeper(PLAYER).unwrap().gold(), 1500);
 
         // 2 тайла × 100 золота × 50 % = 100.
+        world.take_game_events();
         assert_eq!(world.sell_room(&kwd, room, PLAYER), Some(100));
+
+        // U34: `sellTile` публикует `ROOM_SOLD` на каждый тайл.
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 2);
+        assert!(events
+            .iter()
+            .all(|event| event.event_type == GameEventType::RoomSold));
+        assert!(events
+            .iter()
+            .all(|event| event.entity == Some(GameEventEntity::Room(room))));
+        assert!(events.iter().all(|event| event.subject_id == 1));
+        let mut sold_tiles: Vec<_> = events.iter().filter_map(|event| event.tile).collect();
+        sold_tiles.sort_unstable();
+        assert_eq!(sold_tiles, vec![(2, 2), (3, 2)]);
 
         assert!(world.rooms[room as usize].destroyed);
         assert!(world.treasury(room).is_none());

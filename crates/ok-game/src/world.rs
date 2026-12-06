@@ -2387,6 +2387,15 @@ impl World {
             room.health = room.max_health;
         }
         self.notify_room_captured(room_index, player_id, owner);
+        // `MapController.captureRoom`: `ROOM_CAPTURED` только новому
+        // владельцу и только если это не прежний владелец/нейтрал.
+        if player_id != owner && player_id != 0 && player_id != NEUTRAL_PLAYER_ID {
+            self.emit_game_event(
+                GameEvent::new(GameEventType::RoomCaptured)
+                    .about_room(room_index, room.room_id, None)
+                    .to_player(player_id),
+            );
+        }
     }
 
     /// Порт `MapController.transferRoom`: смена владельца без лечения тайлов
@@ -2770,8 +2779,14 @@ mod tests {
             world.tile_mut(x, y).unwrap().health = 40;
         }
 
+        // U34: `transferRoom` в Java `ROOM_CAPTURED` не шлёт.
+        world.take_game_events();
         // Порт `transferRoom`: владелец меняется, здоровье тайлов — нет.
         world.transfer_room(&kwd, room_index, OTHER);
+        assert!(world
+            .take_game_events()
+            .iter()
+            .all(|event| event.event_type != GameEventType::RoomCaptured));
         for &(x, y) in &coordinates {
             let tile = world.tile(x, y).unwrap();
             assert_eq!(tile.owner_id, OTHER);
@@ -2789,6 +2804,19 @@ mod tests {
         let room = &world.rooms[room_index as usize];
         assert_eq!(room.owner_id, PLAYER);
         assert_eq!(room.health, room.max_health);
+        // `MapController.captureRoom`: `ROOM_CAPTURED` новому владельцу.
+        let captured: Vec<_> = world
+            .take_game_events()
+            .into_iter()
+            .filter(|event| event.event_type == GameEventType::RoomCaptured)
+            .collect();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].player, Some(PLAYER));
+        assert_eq!(
+            captured[0].entity,
+            Some(GameEventEntity::Room(room_index))
+        );
+        assert_eq!(captured[0].subject_id, i32::from(ROOM_ID));
     }
 
     #[test]
