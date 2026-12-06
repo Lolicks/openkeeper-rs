@@ -127,8 +127,7 @@ impl LevelSimulation {
                 }
                 // `GameController.processTick`: после мировой логики идут
                 // лимит времени, таймеры и `TriggerControl.update(tpf)`.
-                self.triggers
-                    .tick(kwd, &world.players, time, tpf);
+                self.triggers.tick(kwd, world, time, tpf);
             }
             LevelPhase::Steering => {
                 let tpf = 1.0 / f32::from(STEERING_HZ);

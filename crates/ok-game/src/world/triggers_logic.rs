@@ -8,13 +8,25 @@
 //! `TriggerLoader.java:39-92` (построение дерева по `id`/`idNext`/`idChild`).
 //!
 //! `repeatTimes = 255` означает «всегда»; отработавшие действия удаляются.
-//! Минимальный набор: условия `FLAG`, `TIMER`, `LEVEL_TIME`, `LEVEL_PLAYED`;
-//! действия `SET_OBJECTIVE`, `FLAG`, `INITIALIZE_TIMER`, `SET_TIME_LIMIT`,
-//! `DISPLAY_TEXT_STRING`, `PLAY_SPEECH`. Остальные — явные TODO.
+//!
+//! Условия:
+//! - уровень: `FLAG`, `TIMER`, `LEVEL_TIME`, `LEVEL_CREATURES`, `LEVEL_PAY_DAY`;
+//!   `LEVEL_PLAYED` намеренно всегда false, как в Java;
+//! - игрок: `PLAYER_GOLD`, `PLAYER_GOLD_MINED`, `PLAYER_MANA`,
+//!   `PLAYER_CREATURES`, `PLAYER_ANGRY_CREATURES`, `PLAYER_ROOMS`,
+//!   `PLAYER_ROOM_SLABS`, `PLAYER_DOORS`, `PLAYER_TRAPS`,
+//!   `PLAYER_KEEPER_SPELL`, `PLAYER_KILLED`.
+//!
+//! Действия: `SET_OBJECTIVE`, `FLAG`, `INITIALIZE_TIMER`, `SET_TIME_LIMIT`,
+//! `DISPLAY_TEXT_STRING`, `PLAY_SPEECH`, `ALTER_TERRAIN_TYPE`,
+//! `CHANGE_ROOM_OWNER`. Остальные — явные TODO с точной строкой Java.
+//!
+//! Состояние мира читается в `TriggerSnapshot` один раз за такт, поэтому
+//! движок не держит ссылку на мир во время выполнения действий.
 //!
 //! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ok_assets::kwd::triggers::{
     action_type, comparison_type, target_type, Trigger, UserData,
@@ -22,6 +34,7 @@ use ok_assets::kwd::triggers::{
 use ok_assets::kwd::KwdFile;
 
 use crate::game_timer::GameTimer;
+use crate::World;
 
 /// `TriggerControl.LEVEL_SCORE_FLAG_ID`: `targetId` == 128 — счёт уровня.
 pub const LEVEL_SCORE_FLAG_ID: u16 = 128;
@@ -135,6 +148,172 @@ impl TriggerState {
         for timer in &mut self.timers {
             timer.update(tpf);
         }
+    }
+}
+
+/// Снимок данных игрока, нужных условиям `PlayerTriggerControl`
+/// (`PlayerTriggerControl.java:128-327`). Читается из мира один раз за такт.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PlayerSnapshot {
+    gold: i32,
+    gold_mined: i32,
+    mana: i32,
+    destroyed: bool,
+    killer_id: u8,
+    /// `getCreaturesCount` по типу; ключ 0 — все не-бесы (`getTypeCount`).
+    creatures: BTreeMap<u8, i32>,
+    /// `getAngryCreatureCount` по типу; ключ 0 — все типы.
+    angry: BTreeMap<u8, i32>,
+    /// Число комнат по типу; ключ 0 — все (`PlayerRoomControl.getTypeCount`).
+    rooms: BTreeMap<u8, i32>,
+    /// Число слэбов комнат по типу; ключ 0 — все.
+    slabs: BTreeMap<u8, i32>,
+    /// Число дверей по `doorId`; ключ 0 — все.
+    doors: BTreeMap<u8, i32>,
+    /// Число ловушек по `trapId`; ключ 0 — все.
+    traps: BTreeMap<u8, i32>,
+    /// `PlayerSpellControl.isAvailable`: id заклинания → обнаружено.
+    spells: BTreeMap<u8, bool>,
+}
+
+impl PlayerSnapshot {
+    /// `PlayerCreatureControl.getTypeCount`: 0 — все не-бесы.
+    fn creatures_count(&self, creature_id: u8) -> i32 {
+        self.creatures.get(&creature_id).copied().unwrap_or(0)
+    }
+
+    fn room_count(&self, room_id: u8) -> i32 {
+        self.rooms.get(&room_id).copied().unwrap_or(0)
+    }
+
+    fn slab_count(&self, room_id: u8) -> i32 {
+        self.slabs.get(&room_id).copied().unwrap_or(0)
+    }
+
+    fn door_count(&self, door_id: u8) -> i32 {
+        self.doors.get(&door_id).copied().unwrap_or(0)
+    }
+
+    fn trap_count(&self, trap_id: u8) -> i32 {
+        self.traps.get(&trap_id).copied().unwrap_or(0)
+    }
+
+    fn angry_count(&self, creature_id: u8) -> i32 {
+        self.angry.get(&creature_id).copied().unwrap_or(0)
+    }
+
+    /// Порт `Keeper.isKilledBy` (`playerId == 0` — убит кем угодно).
+    fn is_killed_by(&self, player_id: u8) -> bool {
+        self.destroyed && (player_id == 0 || player_id == self.killer_id)
+    }
+
+    fn spell_available(&self, spell_id: u8) -> bool {
+        self.spells.get(&spell_id).copied().unwrap_or(false)
+    }
+}
+
+/// Все данные мира, которые читают условия триггеров в одном такте.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TriggerSnapshot {
+    players: BTreeMap<u8, PlayerSnapshot>,
+    /// `LEVEL_CREATURES`: существа уровня (удалённые уже не считаются).
+    level_creatures: i32,
+    /// `LEVEL_PAY_DAY`: в этом такте хотя бы у одного хранителя прошёл
+    /// день выплаты (счётчик `PlayerStatsControl.getPayDays` вырос).
+    pay_day: bool,
+}
+
+impl TriggerSnapshot {
+    fn capture(kwd: &KwdFile, world: &World, pay_day: bool) -> Self {
+        let imp_id = kwd.imp().map(|imp| imp.creature_id);
+        let mut player_ids: Vec<u8> = world.players.iter().copied().collect();
+        player_ids.sort_unstable();
+
+        let mut players = BTreeMap::new();
+        for player_id in player_ids {
+            let mut player = PlayerSnapshot::default();
+            if let Some(keeper) = world.keeper(player_id) {
+                player.gold = keeper.gold();
+                player.gold_mined = keeper.gold_mined();
+                player.mana = keeper.mana();
+                player.destroyed = keeper.is_destroyed();
+                player.killer_id = keeper.killer_id() as u8;
+                for spell in keeper.available_spells() {
+                    player.spells.insert(spell.id() as u8, spell.is_discovered());
+                }
+            } else if world.player_is_destroyed(player_id) {
+                player.destroyed = true;
+            }
+
+            // `PlayerCreatureControl`: трупы до распада ещё входят в набор,
+            // но удалённые (`removed`) — уже нет.
+            for (_, creature) in world.creatures() {
+                if creature.owner_id != player_id {
+                    continue;
+                }
+                *player.creatures.entry(creature.creature_id).or_insert(0) += 1;
+                if Some(creature.creature_id) != imp_id {
+                    *player.creatures.entry(0).or_insert(0) += 1;
+                }
+            }
+            // `CreaturesController.getAngryCreatureCount` для типа 0 и для
+            // типов, которые реально есть у игрока.
+            player
+                .angry
+                .insert(0, world.angry_creature_count(kwd, player_id, 0) as i32);
+            let present: Vec<u8> = player
+                .creatures
+                .keys()
+                .copied()
+                .filter(|&creature_id| creature_id != 0)
+                .collect();
+            for creature_id in present {
+                player.angry.insert(
+                    creature_id,
+                    world.angry_creature_count(kwd, player_id, creature_id) as i32,
+                );
+            }
+
+            // `PlayerRoomControl.getTypeCount`/`getRoomSlabsCount`.
+            for room in &world.rooms {
+                if room.owner_id != player_id || room.destroyed {
+                    continue;
+                }
+                let slabs = room.coordinates.len() as i32;
+                *player.rooms.entry(room.room_id).or_insert(0) += 1;
+                *player.rooms.entry(0).or_insert(0) += 1;
+                *player.slabs.entry(room.room_id).or_insert(0) += slabs;
+                *player.slabs.entry(0).or_insert(0) += slabs;
+            }
+
+            // `PlayerDoorControl.getTypeCount` / `PlayerTrapControl.getTypeCount`.
+            for door in world.doors() {
+                if door.owner_id != player_id {
+                    continue;
+                }
+                *player.doors.entry(door.door_id).or_insert(0) += 1;
+                *player.doors.entry(0).or_insert(0) += 1;
+            }
+            for trap in world.traps() {
+                if trap.owner_id != player_id {
+                    continue;
+                }
+                *player.traps.entry(trap.trap_id).or_insert(0) += 1;
+                *player.traps.entry(0).or_insert(0) += 1;
+            }
+
+            players.insert(player_id, player);
+        }
+
+        Self {
+            players,
+            level_creatures: world.creatures().count() as i32,
+            pay_day,
+        }
+    }
+
+    fn player(&self, player_id: u8) -> Option<&PlayerSnapshot> {
+        self.players.get(&player_id)
     }
 }
 
@@ -325,7 +504,9 @@ impl TriggerControl {
         &mut self,
         state: &mut TriggerState,
         game_time: f64,
-        _tpf: f32,
+        snapshot: &TriggerSnapshot,
+        kwd: &KwdFile,
+        world: &mut World,
         events: &mut Vec<TriggerEvent>,
     ) {
         let mut next: Option<usize> = None;
@@ -341,7 +522,9 @@ impl TriggerControl {
             match self.nodes[child].kind {
                 NodeKind::Generic { .. } => {
                     // Первое активное условие после lastTrigger становится next.
-                    if next.is_none() && self.is_active(child, state, game_time) {
+                    if next.is_none()
+                        && self.is_active(child, state, snapshot, game_time)
+                    {
                         self.nodes[self.trigger].set_last_trigger(Some(child));
                         next = Some(child);
                     }
@@ -349,7 +532,7 @@ impl TriggerControl {
                 }
                 NodeKind::Action { .. } => {
                     // Действие выполняется при обходе, независимо от условий.
-                    self.do_action(child, state, events);
+                    self.do_action(child, state, snapshot, kwd, world, events);
                     if self.nodes[self.trigger].is_repeatable() {
                         i += 1;
                     } else {
@@ -382,8 +565,14 @@ impl TriggerControl {
     }
 
     /// Порт `TriggerControl.isActive` (`TriggerControl.java:140-200`) и
-    /// базовая часть `PlayerTriggerControl.isActive` (`:128-327`).
-    fn is_active(&self, node: usize, state: &TriggerState, game_time: f64) -> bool {
+    /// `PlayerTriggerControl.isActive` (`:128-327`).
+    fn is_active(
+        &self,
+        node: usize,
+        state: &TriggerState,
+        snapshot: &TriggerSnapshot,
+        game_time: f64,
+    ) -> bool {
         let NodeKind::Generic {
             target_type: condition,
             comparison,
@@ -393,6 +582,159 @@ impl TriggerControl {
             return false;
         };
         let data = &self.nodes[node].data;
+
+        // Условия `PlayerTriggerControl` действуют только в дереве игрока;
+        // у уровневого контрола Java уводит их в default (warning, false).
+        if let Some(player_id) = self.player_id {
+            let player = snapshot.player(player_id);
+            match condition {
+                target_type::PLAYER_CREATURES => {
+                    let creature_id = data_u16(data, "creatureId") as u8;
+                    let is_value = data_u32(data, "flag") == 1;
+                    let target = player.map_or(0, |p| p.creatures_count(creature_id));
+                    let value = if is_value {
+                        data_u32(data, "value") as i32
+                    } else {
+                        let other_id = data_u16(data, "playerId") as u8;
+                        snapshot
+                            .player(other_id)
+                            .map_or(0, |p| p.creatures_count(creature_id))
+                    };
+                    return compare(target, comparison, value);
+                }
+                target_type::PLAYER_ANGRY_CREATURES => {
+                    let creature_id = data_u16(data, "creatureId") as u8;
+                    let target = player.map_or(0, |p| p.angry_count(creature_id));
+                    let value = data_u32(data, "value") as i32;
+                    return compare(target, comparison, value);
+                }
+                target_type::PLAYER_ROOM_SLABS => {
+                    let room_id = data_u16(data, "roomId") as u8;
+                    let is_value = data_u32(data, "flag") == 1;
+                    let target = player.map_or(0, |p| p.slab_count(room_id));
+                    let value = if is_value {
+                        data_u32(data, "value") as i32
+                    } else {
+                        let other_id = data_u16(data, "playerId") as u8;
+                        snapshot
+                            .player(other_id)
+                            .map_or(0, |p| p.slab_count(room_id))
+                    };
+                    return compare(target, comparison, value);
+                }
+                target_type::PLAYER_ROOMS => {
+                    let room_id = data_u16(data, "roomId") as u8;
+                    let is_value = data_u32(data, "flag") == 1;
+                    let target = player.map_or(0, |p| p.room_count(room_id));
+                    let value = if is_value {
+                        data_u32(data, "value") as i32
+                    } else {
+                        let other_id = data_u16(data, "playerId") as u8;
+                        snapshot
+                            .player(other_id)
+                            .map_or(0, |p| p.room_count(room_id))
+                    };
+                    return compare(target, comparison, value);
+                }
+                // Java: `case PLAYER_ROOM_SIZE: return false;`
+                // (`PlayerTriggerControl.java:191-192`); в данных нет
+                // привязки к конкретной комнате.
+                target_type::PLAYER_ROOM_SIZE => return false,
+                target_type::PLAYER_DOORS => {
+                    let door_id = data_u16(data, "targetId") as u8;
+                    let is_value = data_u32(data, "flag") == 1;
+                    let target = player.map_or(0, |p| p.door_count(door_id));
+                    let value = if is_value {
+                        data_u32(data, "value") as i32
+                    } else {
+                        let other_id = data_u16(data, "playerId") as u8;
+                        snapshot
+                            .player(other_id)
+                            .map_or(0, |p| p.door_count(door_id))
+                    };
+                    return compare(target, comparison, value);
+                }
+                target_type::PLAYER_TRAPS => {
+                    let trap_id = data_u16(data, "targetId") as u8;
+                    let is_value = data_u32(data, "flag") == 1;
+                    let target = player.map_or(0, |p| p.trap_count(trap_id));
+                    let value = if is_value {
+                        data_u32(data, "value") as i32
+                    } else {
+                        let other_id = data_u16(data, "playerId") as u8;
+                        snapshot
+                            .player(other_id)
+                            .map_or(0, |p| p.trap_count(trap_id))
+                    };
+                    return compare(target, comparison, value);
+                }
+                target_type::PLAYER_KEEPER_SPELL => {
+                    // `PlayerTriggerControl.java:197-203`: без сравнения,
+                    // только «доступно/недоступно».
+                    let is_available = data_u32(data, "flag") == 1;
+                    let spell_id = data_u16(data, "targetId") as u8;
+                    return player
+                        .is_some_and(|p| p.spell_available(spell_id) == is_available);
+                }
+                target_type::PLAYER_GOLD
+                | target_type::PLAYER_GOLD_MINED
+                | target_type::PLAYER_MANA => {
+                    let is_value = data_u32(data, "flag") == 1;
+                    let current = |p: &PlayerSnapshot| match condition {
+                        target_type::PLAYER_GOLD => p.gold,
+                        target_type::PLAYER_GOLD_MINED => p.gold_mined,
+                        _ => p.mana,
+                    };
+                    let target = player.map_or(0, |p| current(p));
+                    let value = if is_value {
+                        data_u32(data, "value") as i32
+                    } else {
+                        let other_id = data_u16(data, "playerId") as u8;
+                        snapshot.player(other_id).map_or(0, |p| current(p))
+                    };
+                    return compare(target, comparison, value);
+                }
+                // `PlayerTriggerControl.java:148-150`.
+                target_type::PLAYER_HAPPY_CREATURES => return false,
+                // `PlayerTriggerControl.java:158-161`.
+                target_type::PLAYER_CREATURES_KILLED
+                | target_type::PLAYER_KILLS_CREATURES => return false,
+                // `PlayerTriggerControl.java:244-245`.
+                target_type::PLAYER_DESTROYS => return false,
+                // `PlayerTriggerControl.java:246-247`.
+                target_type::PLAYER_CREATURES_AT_LEVEL => return false,
+                target_type::PLAYER_KILLED => {
+                    // `PlayerTriggerControl.java:248-251`: без сравнения.
+                    return player.is_some_and(|p| {
+                        p.is_killed_by(data_u16(data, "playerId") as u8)
+                    });
+                }
+                // `PlayerTriggerControl.java:252-255`: события раздаются
+                // `onEnemyBreached`/`onDungeonBreached`, а не опросом.
+                target_type::PLAYER_DUNGEON_BREACHED
+                | target_type::PLAYER_ENEMY_BREACHED => return false,
+                // `PlayerTriggerControl.java:257-303`: статистики поднятий/
+                // бросков/шлепков в мире пока нет.
+                target_type::PLAYER_CREATURE_PICKED_UP
+                | target_type::PLAYER_CREATURE_DROPPED
+                | target_type::PLAYER_CREATURE_SLAPPED
+                | target_type::PLAYER_CREATURE_SACKED => return false,
+                // `PlayerTriggerControl.java:295-304`: счётчик мебели комнат
+                // (`getRoomFurnitureCount`) не перенесён.
+                target_type::PLAYER_ROOM_FURNITURE => return false,
+                // `PlayerTriggerControl.java:305-310`.
+                target_type::PLAYER_SLAPS
+                | target_type::PLAYER_CREATURES_GROUPED
+                | target_type::PLAYER_CREATURES_DYING => return false,
+                // `PlayerTriggerControl.java:312-316`: GUI-переходов в
+                // офлайн-мире нет.
+                target_type::GUI_TRANSITION_ENDS | target_type::GUI_BUTTON_PRESSED => {
+                    return false
+                }
+                _ => {}
+            }
+        }
+
         let (target, value) = match condition {
             target_type::FLAG => {
                 let target_id = data_u16(data, "targetId");
@@ -427,22 +769,25 @@ impl TriggerControl {
                 game_time.floor() as i32,
                 data_u32(data, "value") as i32,
             ),
-            // В Java `TriggerControl.isActive` эта ветка явно возвращает
-            // `false` (строки 187-188). Сохраняем точное поведение и
-            // оставляем TODO на будущее.
-            target_type::LEVEL_PLAYED => {
-                // TODO(Java TriggerControl.java:187): LEVEL_PLAYED не
-                // реализован и никогда не активен.
-                return false;
-            }
-            other => {
-                // TODO(Java TriggerControl.java:183-191,
-                // PlayerTriggerControl.java:137-319): остальные условия
-                // (существа, игрок, дверь, объект, AP, партия) не портированы.
-                // Не логируем каждый такт: Java делает warning на вызов.
-                let _ = other;
-                return false;
-            }
+            // Java `TriggerControl.java:183-184` возвращает false; в порте
+            // считаем всех существ уровня (удалённые уже не в наборе).
+            target_type::LEVEL_CREATURES => (
+                snapshot.level_creatures,
+                data_u32(data, "value") as i32,
+            ),
+            // Java `TriggerControl.java:185-186` возвращает false. День
+            // выплаты — событие: активно в такте, когда счётчик вырос.
+            target_type::LEVEL_PAY_DAY => return snapshot.pay_day,
+            // Java `TriggerControl.java:187-188`: LEVEL_PLAYED никогда не
+            // активен; сохраняем это поведение.
+            target_type::LEVEL_PLAYED => return false,
+            // TODO(Java TriggerControl.java:183-191; DoorTriggerControl.java:43-51;
+            // ObjectTriggerControl.java:43-63; ActionPointTriggerControl.java:55-192;
+            // PartyTriggerControl.java:41-93; CreatureTriggerControl.java:47-150):
+            // условия существа/двери/объекта/AP/партии вычисляются в
+            // привязанном к экземпляру контролле, которого в порте нет.
+            // Не логируем каждый такт: Java делает warning на вызов.
+            _ => return false,
         };
 
         compare(target, comparison, value)
@@ -450,7 +795,15 @@ impl TriggerControl {
 
     /// Порт `TriggerControl.doAction` (`TriggerControl.java:202-354`) и
     /// действий `PlayerTriggerControl.java:339-511`.
-    fn do_action(&mut self, node: usize, state: &mut TriggerState, events: &mut Vec<TriggerEvent>) {
+    fn do_action(
+        &mut self,
+        node: usize,
+        state: &mut TriggerState,
+        _snapshot: &TriggerSnapshot,
+        kwd: &KwdFile,
+        world: &mut World,
+        events: &mut Vec<TriggerEvent>,
+    ) {
         let NodeKind::Action {
             action_type: action,
         } = self.nodes[node].kind
@@ -526,10 +879,51 @@ impl TriggerControl {
                     trigger_id,
                 });
             }
+            action_type::ALTER_TERRAIN_TYPE => {
+                // `TriggerControl.java:299-305`: Java вычитает 1 из позиции
+                // (координаты триггера 1-based).
+                let x = i64::from(data_u32(&data, "posX")) - 1;
+                let y = i64::from(data_u32(&data, "posY")) - 1;
+                if let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) {
+                    world.alter_terrain(
+                        kwd,
+                        x,
+                        y,
+                        data_u32(&data, "terrainId") as u8,
+                        data_u32(&data, "playerId") as u8,
+                    );
+                }
+            }
+            action_type::CHANGE_ROOM_OWNER => {
+                // `TriggerControl.java:333-338` -> `MapController.changeRoomOwner`.
+                let x = i64::from(data_u32(&data, "posX")) - 1;
+                let y = i64::from(data_u32(&data, "posY")) - 1;
+                if let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) {
+                    world.change_room_owner(
+                        kwd,
+                        x,
+                        y,
+                        data_u32(&data, "playerId") as u8,
+                    );
+                }
+            }
             other => {
                 // TODO(Java TriggerControl.java:202-354,
-                // PlayerTriggerControl.java:339-511): CREATE_CREATURE, MAKE,
-                // WIN_GAME, GENERATE_CREATURE, SET_ALLIANCE и остальные.
+                // PlayerTriggerControl.java:339-511,
+                // CreatureTriggerControl.java:152-239):
+                // CREATE_CREATURE (TriggerControl.java:206-215) — в мире нет
+                // `spawnCreature`; MAKE (217-240), CREATE_HERO_PARTY (279-286),
+                // SET_ALLIANCE (288-297), COLLAPSE_HERO_GATE (307-311),
+                // TOGGLE_EFFECT_GENERATOR (317-321), SET_MUSIC_LEVEL (313-315)
+                // — соответствующих API нет.
+                // MAKE_HUNGRY (CreatureTriggerControl.java:164-166) —
+                // `World::make_creature_hungry` есть, но действию не привязано
+                // существо-получатель; ALTER_SPEED (174-176) и REMOVE_FROM_MAP
+                // (178-179) в Java сами ничего не делают; SET_FIGHT_FLAG
+                // (181-185) требует `instanceControl`; SET_PORTAL_STATUS
+                // (PlayerTriggerControl.java:365-368) — в мире нет
+                // `setPortalsOpen`; SET_SLAPS_LIMIT (TriggerControl.java:340-343)
+                // в Java TODO.
                 let _ = (other, trigger_id);
             }
         }
@@ -588,6 +982,9 @@ pub struct TriggerSystem {
     controls: Vec<TriggerControl>,
     events: Vec<TriggerEvent>,
     loaded: bool,
+    /// Суммарный `PlayerStatsControl.getPayDays` на прошлом такте: рост
+    /// означает событие `LEVEL_PAY_DAY`.
+    pay_days_seen: Option<i64>,
 }
 
 impl TriggerSystem {
@@ -597,24 +994,49 @@ impl TriggerSystem {
 
     /// Такт после мировой логики: как `GameController.processTick`
     /// (`GameController.java:299-309`) — сперва лимит и таймеры, затем
-    /// деревья триггеров. `players` — участники уровня (`world.players`).
+    /// деревья триггеров. Все данные для условий читаются из `world`.
     pub fn tick(
         &mut self,
         kwd: &KwdFile,
-        players: &HashSet<u8>,
+        world: &mut World,
         game_time: f64,
         tpf: f32,
     ) {
         if !self.loaded {
             self.loaded = true;
-            self.load(kwd, players);
+            self.load(kwd, &world.players);
         }
         self.state.tick(tpf);
+
+        // Без деревьев триггеров условия никто не читает: не строим снимок
+        // мира каждый такт (это важно для длинных парити-прогонов).
+        if self.controls.is_empty() {
+            return;
+        }
+
+        // `LEVEL_PAY_DAY` — событие: день выплаты прошёл, если счётчик
+        // `payDays` вырос с прошлого такта. На первом такте события нет.
+        let pay_days: i64 = world
+            .players
+            .iter()
+            .map(|&player_id| i64::from(world.pay_days(player_id)))
+            .sum();
+        let pay_day = self.pay_day_event(pay_days);
+
+        let snapshot = TriggerSnapshot::capture(kwd, world, pay_day);
         let state = &mut self.state;
         let events = &mut self.events;
         for control in &mut self.controls {
-            control.update(state, game_time, tpf, events);
+            control.update(state, game_time, &snapshot, kwd, world, events);
         }
+    }
+
+    /// `LEVEL_PAY_DAY` — событие: true в такте, когда суммарный счётчик
+    /// `payDays` вырос. На первом наблюдении события нет.
+    fn pay_day_event(&mut self, pay_days: i64) -> bool {
+        let event = self.pay_days_seen.is_some_and(|seen| pay_days > seen);
+        self.pay_days_seen = Some(pay_days);
+        event
     }
 
     fn load(&mut self, kwd: &KwdFile, players: &HashSet<u8>) {
@@ -671,8 +1093,9 @@ impl TriggerSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
     use ok_assets::kwd::triggers::{TriggerAction, TriggerCommon, TriggerGeneric};
-    use ok_assets::kwd::{KwdFile, LevelInfo};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
 
     fn generic(
         id: u16,
@@ -716,6 +1139,26 @@ mod tests {
         }
     }
 
+    fn terrain(id: u8) -> Terrain {
+        Terrain {
+            terrain_id: id,
+            // Базовый тайл не ownable: иначе `World::new` с пустым списком
+            // игроков заменяет его на destroyed-местность 0. Целевая
+            // местность действия `ALTER_TERRAIN_TYPE` — ownable.
+            flags: if id == 2 { terrain_flag::OWNABLE } else { 0 },
+            ..Terrain::default()
+        }
+    }
+
+    fn map_tiles() -> Vec<Tile> {
+        vec![Tile {
+            terrain_id: 1,
+            player_id: 0,
+            bridge: BridgeTerrainType::None,
+            unknown: 0,
+        }]
+    }
+
     fn level_kwd(triggers: Vec<Trigger>, trigger_id: u16) -> KwdFile {
         KwdFile {
             level: Some(LevelInfo {
@@ -723,9 +1166,19 @@ mod tests {
                 ticks_per_sec: 30,
                 ..LevelInfo::default()
             }),
+            map: Some(GameMap {
+                width: 1,
+                height: 1,
+                tiles: map_tiles(),
+            }),
+            terrain_tiles: Some([(1, terrain(1)), (2, terrain(2))].into()),
             triggers: Some(triggers),
             ..KwdFile::default()
         }
+    }
+
+    fn build_world(kwd: &KwdFile, players: &[u8]) -> World {
+        World::new(kwd, players).expect("world")
     }
 
     fn always_active(id: u16, repeat_times: u8, id_next: u16, id_child: u16) -> Trigger {
@@ -751,9 +1204,9 @@ mod tests {
     }
 
     fn run(system: &mut TriggerSystem, kwd: &KwdFile, ticks: usize) {
-        let players = HashSet::new();
+        let mut world = build_world(kwd, &[]);
         for _ in 0..ticks {
-            system.tick(kwd, &players, 0.0, 1.0);
+            system.tick(kwd, &mut world, 0.0, 1.0);
         }
     }
 
@@ -913,5 +1366,466 @@ mod tests {
                 trigger_id: 2
             }]
         );
+    }
+
+    // ---- Условия уровня и игрока -------------------------------------------
+
+    fn condition_active(
+        trigger: Trigger,
+        player_id: Option<u8>,
+        snapshot: &TriggerSnapshot,
+    ) -> bool {
+        let control = TriggerControl::load(&[trigger], 1, player_id).expect("control");
+        control.is_active(1, &TriggerState::default(), snapshot, 0.0)
+    }
+
+    fn player_condition(
+        target: u32,
+        comparison: Option<u8>,
+        player_id: u8,
+        data: &[(&str, u32)],
+        snapshot: &TriggerSnapshot,
+    ) -> bool {
+        condition_active(
+            generic(1, target, comparison, REPEAT_ALWAYS, 0, 0, data),
+            Some(player_id),
+            snapshot,
+        )
+    }
+
+    fn with_player(player_id: u8, player: PlayerSnapshot) -> TriggerSnapshot {
+        let mut snapshot = TriggerSnapshot::default();
+        snapshot.players.insert(player_id, player);
+        snapshot
+    }
+
+    /// `TriggerControl.java:179-188`: `LEVEL_CREATURES` сравнивает число
+    /// существ уровня, `LEVEL_PAY_DAY` — событие дня выплаты,
+    /// `LEVEL_PLAYED` остаётся всегда false, как в Java.
+    #[test]
+    fn level_creatures_pay_day_and_played_conditions() {
+        let snapshot = TriggerSnapshot {
+            level_creatures: 3,
+            pay_day: true,
+            ..TriggerSnapshot::default()
+        };
+        assert!(condition_active(
+            generic(
+                1,
+                target_type::LEVEL_CREATURES,
+                Some(comparison_type::EQUAL_TO),
+                REPEAT_ALWAYS,
+                0,
+                0,
+                &[("value", 3)],
+            ),
+            None,
+            &snapshot,
+        ));
+        assert!(!condition_active(
+            generic(
+                1,
+                target_type::LEVEL_CREATURES,
+                Some(comparison_type::EQUAL_TO),
+                REPEAT_ALWAYS,
+                0,
+                0,
+                &[("value", 2)],
+            ),
+            None,
+            &snapshot,
+        ));
+        assert!(condition_active(
+            generic(
+                1,
+                target_type::LEVEL_PAY_DAY,
+                None,
+                REPEAT_ALWAYS,
+                0,
+                0,
+                &[],
+            ),
+            None,
+            &snapshot,
+        ));
+        assert!(!condition_active(
+            generic(
+                1,
+                target_type::LEVEL_PAY_DAY,
+                None,
+                REPEAT_ALWAYS,
+                0,
+                0,
+                &[],
+            ),
+            None,
+            &TriggerSnapshot::default(),
+        ));
+        for comparison in [Some(comparison_type::EQUAL_TO), Some(comparison_type::NOT_EQUAL_TO)]
+        {
+            assert!(!condition_active(
+                generic(
+                    1,
+                    target_type::LEVEL_PLAYED,
+                    comparison,
+                    REPEAT_ALWAYS,
+                    0,
+                    0,
+                    &[("value", 0)],
+                ),
+                None,
+                &TriggerSnapshot::default(),
+            ));
+        }
+    }
+
+    /// `pay_day_event`: событие только в такте роста суммарного счётчика.
+    #[test]
+    fn pay_day_event_fires_only_when_the_counter_grows() {
+        let mut system = TriggerSystem::new();
+        assert!(!system.pay_day_event(0)); // первое наблюдение
+        assert!(!system.pay_day_event(0));
+        assert!(system.pay_day_event(1));
+        assert!(!system.pay_day_event(1));
+        assert!(system.pay_day_event(3));
+    }
+
+    /// `PlayerTriggerControl.java:205-241`: золото, добытое золото и мана,
+    /// значение или счётчик другого игрока.
+    #[test]
+    fn player_gold_gold_mined_and_mana_conditions() {
+        let mut snapshot = with_player(
+            3,
+            PlayerSnapshot {
+                gold: 100,
+                gold_mined: 50,
+                mana: 20,
+                ..PlayerSnapshot::default()
+            },
+        );
+        snapshot.players.insert(
+            4,
+            PlayerSnapshot {
+                gold: 7,
+                gold_mined: 8,
+                mana: 9,
+                ..PlayerSnapshot::default()
+            },
+        );
+        for (target, current) in [
+            (target_type::PLAYER_GOLD, 100),
+            (target_type::PLAYER_GOLD_MINED, 50),
+            (target_type::PLAYER_MANA, 20),
+        ] {
+            assert!(player_condition(
+                target,
+                Some(comparison_type::EQUAL_TO),
+                3,
+                &[("flag", 1), ("value", current)],
+                &snapshot,
+            ));
+            assert!(!player_condition(
+                target,
+                Some(comparison_type::EQUAL_TO),
+                3,
+                &[("flag", 1), ("value", current + 1)],
+                &snapshot,
+            ));
+            // `flag != 1`: target — свой счётчик, value — счётчик другого
+            // игрока (`PlayerTriggerControl.java:210-215`).
+            assert!(player_condition(
+                target,
+                Some(comparison_type::NOT_EQUAL_TO),
+                3,
+                &[("flag", 0), ("playerId", 4)],
+                &snapshot,
+            ));
+        }
+    }
+
+    /// `PlayerTriggerControl.java:137-149`: `PLAYER_CREATURES` по типу и по
+    /// другому игроку; тип 0 исключает бесов, как `getTypeCount`.
+    #[test]
+    fn player_creatures_condition_uses_type_and_player() {
+        let mut own = PlayerSnapshot::default();
+        own.creatures.insert(0, 5);
+        own.creatures.insert(7, 3);
+        let mut snapshot = with_player(3, own);
+        let mut other = PlayerSnapshot::default();
+        other.creatures.insert(0, 2);
+        other.creatures.insert(7, 1);
+        snapshot.players.insert(4, other);
+
+        for (creature_id, value) in [(0, 5), (7, 3)] {
+            assert!(player_condition(
+                target_type::PLAYER_CREATURES,
+                Some(comparison_type::EQUAL_TO),
+                3,
+                &[("creatureId", creature_id), ("flag", 1), ("value", value)],
+                &snapshot,
+            ));
+        }
+        // Свой счётчик (3) сравнивается со счётчиком другого игрока (1).
+        assert!(player_condition(
+            target_type::PLAYER_CREATURES,
+            Some(comparison_type::GREATER_THAN),
+            3,
+            &[("creatureId", 7), ("flag", 0), ("playerId", 4)],
+            &snapshot,
+        ));
+        // Отсутствующий тип считается нулём.
+        assert!(player_condition(
+            target_type::PLAYER_CREATURES,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("creatureId", 9), ("flag", 1), ("value", 0)],
+            &snapshot,
+        ));
+        assert!(!player_condition(
+            target_type::PLAYER_CREATURES,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("creatureId", 9), ("flag", 1), ("value", 1)],
+            &snapshot,
+        ));
+    }
+
+    /// `PlayerTriggerControl.java:151-157`: `PLAYER_ANGRY_CREATURES`.
+    #[test]
+    fn player_angry_creatures_condition() {
+        let mut player = PlayerSnapshot::default();
+        player.angry.insert(0, 4);
+        player.angry.insert(7, 2);
+        let snapshot = with_player(3, player);
+        assert!(player_condition(
+            target_type::PLAYER_ANGRY_CREATURES,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("creatureId", 0), ("value", 4)],
+            &snapshot,
+        ));
+        assert!(player_condition(
+            target_type::PLAYER_ANGRY_CREATURES,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("creatureId", 7), ("value", 2)],
+            &snapshot,
+        ));
+        assert!(!player_condition(
+            target_type::PLAYER_ANGRY_CREATURES,
+            Some(comparison_type::GREATER_THAN),
+            3,
+            &[("creatureId", 7), ("value", 2)],
+            &snapshot,
+        ));
+    }
+
+    /// `PlayerTriggerControl.java:163-189`: комнаты и слэбы, тип 0 — все.
+    #[test]
+    fn player_rooms_and_room_slabs_conditions() {
+        let mut player = PlayerSnapshot::default();
+        player.rooms.insert(0, 4);
+        player.rooms.insert(1, 3);
+        player.slabs.insert(0, 30);
+        player.slabs.insert(1, 22);
+        let snapshot = with_player(3, player);
+        for (target, key, value) in [
+            (target_type::PLAYER_ROOMS, "roomId", 3),
+            (target_type::PLAYER_ROOM_SLABS, "roomId", 22),
+        ] {
+            assert!(player_condition(
+                target,
+                Some(comparison_type::EQUAL_TO),
+                3,
+                &[(key, 1), ("flag", 1), ("value", value)],
+                &snapshot,
+            ));
+        }
+        assert!(player_condition(
+            target_type::PLAYER_ROOMS,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("roomId", 0), ("flag", 1), ("value", 4)],
+            &snapshot,
+        ));
+        assert!(player_condition(
+            target_type::PLAYER_ROOM_SLABS,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("roomId", 0), ("flag", 1), ("value", 30)],
+            &snapshot,
+        ));
+        // `PLAYER_ROOM_SIZE` в Java всегда false.
+        assert!(!player_condition(
+            target_type::PLAYER_ROOM_SIZE,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("roomId", 1), ("value", 0)],
+            &snapshot,
+        ));
+    }
+
+    /// `PlayerTriggerControl.java:193-203`: двери, ловушки и заклинания.
+    #[test]
+    fn player_doors_traps_and_keeper_spell_conditions() {
+        let mut player = PlayerSnapshot::default();
+        player.doors.insert(0, 2);
+        player.doors.insert(5, 1);
+        player.traps.insert(0, 3);
+        player.traps.insert(9, 2);
+        player.spells.insert(1, true);
+        player.spells.insert(2, false);
+        let snapshot = with_player(3, player);
+
+        assert!(player_condition(
+            target_type::PLAYER_DOORS,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("targetId", 5), ("flag", 1), ("value", 1)],
+            &snapshot,
+        ));
+        assert!(player_condition(
+            target_type::PLAYER_DOORS,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("targetId", 0), ("flag", 1), ("value", 2)],
+            &snapshot,
+        ));
+        assert!(player_condition(
+            target_type::PLAYER_TRAPS,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("targetId", 9), ("flag", 1), ("value", 2)],
+            &snapshot,
+        ));
+        assert!(player_condition(
+            target_type::PLAYER_KEEPER_SPELL,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("targetId", 1), ("flag", 1)],
+            &snapshot,
+        ));
+        assert!(!player_condition(
+            target_type::PLAYER_KEEPER_SPELL,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("targetId", 2), ("flag", 1)],
+            &snapshot,
+        ));
+    }
+
+    /// `PlayerTriggerControl.java:248-251`: `PLAYER_KILLED` по убийце.
+    #[test]
+    fn player_killed_condition_checks_killer() {
+        let snapshot = with_player(
+            3,
+            PlayerSnapshot {
+                destroyed: true,
+                killer_id: 4,
+                ..PlayerSnapshot::default()
+            },
+        );
+        assert!(player_condition(
+            target_type::PLAYER_KILLED,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("playerId", 4)],
+            &snapshot,
+        ));
+        assert!(player_condition(
+            target_type::PLAYER_KILLED,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("playerId", 0)],
+            &snapshot,
+        ));
+        assert!(!player_condition(
+            target_type::PLAYER_KILLED,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("playerId", 5)],
+            &snapshot,
+        ));
+        assert!(!player_condition(
+            target_type::PLAYER_KILLED,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("playerId", 4)],
+            &with_player(3, PlayerSnapshot::default()),
+        ));
+    }
+
+    // ---- Действия, поддержанные миром --------------------------------------
+
+    /// `TriggerControl.java:299-305`: `ALTER_TERRAIN_TYPE` меняет местность
+    /// и владельца тайла (позиция 1-based).
+    #[test]
+    fn alter_terrain_type_action_changes_terrain_and_owner() {
+        let kwd = level_kwd(
+            vec![
+                always_active(1, 1, 0, 2),
+                action(
+                    2,
+                    action_type::ALTER_TERRAIN_TYPE,
+                    0,
+                    &[
+                        ("terrainId", 2),
+                        ("playerId", 3),
+                        ("posX", 1),
+                        ("posY", 1),
+                    ],
+                ),
+            ],
+            1,
+        );
+        let mut world = build_world(&kwd, &[]);
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        let tile = world.tile(0, 0).expect("tile");
+        assert_eq!(tile.terrain_id, 2);
+        assert_eq!(tile.owner_id, 3);
+    }
+
+    /// `TriggerControl.java:333-338`: `CHANGE_ROOM_OWNER` захватывает
+    /// комнату на тайле для игрока.
+    #[test]
+    fn change_room_owner_action_captures_room() {
+        let kwd = level_kwd(
+            vec![
+                always_active(1, 1, 0, 2),
+                action(
+                    2,
+                    action_type::CHANGE_ROOM_OWNER,
+                    0,
+                    &[("playerId", 4), ("posX", 1), ("posY", 1)],
+                ),
+            ],
+            1,
+        );
+        let mut world = build_world(&kwd, &[]);
+        world.rooms.push(crate::world::RoomInstance {
+            room_id: 1,
+            terrain_id: 1,
+            has_thing: false,
+            direction: None,
+            initial_health: 100,
+            coordinates: vec![(0, 0)],
+            owner_id: 3,
+            health: 100,
+            max_health: 100,
+            destroyed: false,
+            wall_sections: Vec::new(),
+        });
+        world.tiles[0].room_id = Some(0);
+        world.tiles[0].owner_id = 3;
+
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(world.tile(0, 0).expect("tile").owner_id, 4);
+        assert_eq!(world.rooms[0].owner_id, 4);
     }
 }
