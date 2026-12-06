@@ -6,7 +6,7 @@ use ok_assets::kwd::KwdFile;
 
 use crate::{
     navigation::JavaRandom, tile_selection::TileSelection,
-    triggers_logic::{TriggerEvent, TriggerState, TriggerSystem}, World,
+    triggers_logic::{TriggerEvent, TriggerState, TriggerSystem}, GameEvent, GameEventType, World,
 };
 
 const STEERING_HZ: u16 = 60;
@@ -110,12 +110,26 @@ impl LevelSimulation {
         self.triggers.take_events()
     }
 
+    /// Забрать игровые события (`GameEventType`), накопленные миром с
+    /// прошлого вызова. Удобно клиенту, который не держит `World`.
+    pub fn take_game_events(&mut self, world: &mut World) -> Vec<GameEvent> {
+        world.take_game_events()
+    }
+
     fn step(&mut self, world: &mut World, kwd: &KwdFile) -> LevelPhase {
         let phase = self.clock.step();
         match phase {
             LevelPhase::Logic(tick) => {
                 for order in self.tile_orders.drain(..) {
-                    world.select_tiles(kwd, order);
+                    // `MapController.selectTiles`: `true`, если был хотя бы
+                    // один taggable тайл — Java шлёт `TILES_TAGGED` игроку.
+                    let tagged = world.select_tiles(kwd, order);
+                    if tagged {
+                        world.emit_game_event(
+                            GameEvent::new(GameEventType::TilesTagged)
+                                .to_player(order.player_id),
+                        );
+                    }
                 }
                 let hz = f64::from(self.clock.logic_hz);
                 let time = tick as f64 / hz;
@@ -124,6 +138,10 @@ impl LevelSimulation {
                     world.tick_research_logic(kwd, time, tpf, &mut self.room_rng);
                 } else {
                     world.tick_level_logic(kwd, time, tpf, &mut self.room_rng);
+                    // GameLoopManager: GraveyardSystem идёт сразу после
+                    // DeathSystem, внутри мирового такта она должна видеть
+                    // тела, у которых в этом такте истёк срок распада.
+                    world.tick_graveyard(kwd);
                 }
                 // `GameController.processTick`: после мировой логики идут
                 // лимит времени, таймеры и `TriggerControl.update(tpf)`.

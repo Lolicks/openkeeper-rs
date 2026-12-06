@@ -6,7 +6,7 @@ use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::KwdFile;
 
-use super::World;
+use super::{GameEvent, GameEventType, World};
 use crate::movement::Health;
 use crate::navigation::{offset, Point, CARDINAL};
 
@@ -272,6 +272,11 @@ impl World {
         }
         // Дверь больше не блокирует тайл.
         self.mark_tag_changed(door.point);
+        // `DOOR_DESTROYED` в Java — условие триггера, которое опрашивает
+        // `DoorTriggerControl`; в порте дополнительно сообщаем шиной.
+        self.emit_game_event(
+            GameEvent::new(GameEventType::DoorDestroyed).about_door(id, door.door_id, door.point),
+        );
         // N15: кэш достижимости живёт до `World::begin_navigation_tick`,
         // как `NavigationService.processTick` в Java. Немедленный сброс здесь
         // давал расхождение: изменение двери внутри такта не должно быть
@@ -474,6 +479,30 @@ mod tests {
         let door = world.door(id).expect("door");
         assert!(matches!(door.support, Support::NorthSouth));
         assert!((door.rotation() + std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+    }
+
+    /// U34: `remove_door` публикует `DOOR_DESTROYED` — в Java это условие
+    /// триггера `DoorTriggerControl`, в порте ещё и событие шины.
+    #[test]
+    fn removing_door_emits_door_destroyed() {
+        let (kwd, mut world) = door_world(0, &[(2, 0), (2, 2)]);
+        let id = world
+            .insert_door(&kwd, (2, 1), DOOR_ID, PLAYER, false, false)
+            .expect("door");
+        world.take_game_events();
+
+        assert!(world.remove_door(id));
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::DoorDestroyed);
+        assert_eq!(events[0].subject_kind, Some(super::super::ThingFlag::Door));
+        assert_eq!(events[0].subject_id, i32::from(DOOR_ID));
+        assert_eq!(
+            events[0].entity,
+            Some(super::super::GameEventEntity::Door(id))
+        );
+        assert_eq!(events[0].tile, Some((2, 1)));
     }
 
     #[test]

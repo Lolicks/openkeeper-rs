@@ -22,7 +22,7 @@ use ok_assets::kwd::creatures::Creature;
 use ok_assets::kwd::variables::{creature_stat_type as stat, MiscType};
 use ok_assets::kwd::KwdFile;
 
-use super::{CreatureCondition, World, WorldCreatureId};
+use super::{CreatureCondition, GameEvent, GameEventType, World, WorldCreatureId};
 use crate::world::research_work::AiState;
 
 /// `Utils.MAX_CREATURE_LEVEL`.
@@ -365,7 +365,16 @@ impl World {
         creature.melee.recharge = attrs.melee_recharge;
         // `goldComponent.gold` вызывающий код возвращает из сохранённого
         // значения, поэтому золото в руках не меняется.
-        // `setSpells` и `CREATURE_LEVEL_UP` не перенесены.
+        // `CreaturesController.levelUpCreature`: событие видно всем.
+        let (creature_id, position) = {
+            let creature = &self.creatures[id.0];
+            (creature.creature_id, creature.pose.position)
+        };
+        self.emit_game_event(
+            GameEvent::new(GameEventType::CreatureLevelUp)
+                .about_creature(id, creature_id, position),
+        );
+        // `setSpells` пока не перенесён.
     }
 
     /// `isFightingACreature` + `isEntityWorking` из `handleEntity`.
@@ -483,7 +492,9 @@ mod tests {
 
     use crate::movement::Route;
     use crate::world::research_work::AiState;
-    use crate::world::{CreatureCondition, World, WorldCreature, WorldCreatureId};
+    use crate::world::{
+        CreatureCondition, GameEventType, World, WorldCreature, WorldCreatureId,
+    };
 
     const TICKS_PER_SEC: u16 = 30;
     const OWNER: u8 = 3;
@@ -806,5 +817,66 @@ mod tests {
             "Experience trace mismatches (Rust transitions)\n{}",
             differences.join("\n")
         );
+    }
+
+    /// U34: `CreaturesController.levelUpCreature` публикует
+    /// `CREATURE_LEVEL_UP` о существе с его позицией.
+    #[test]
+    fn level_up_emits_creature_level_up_event() {
+        let kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: TICKS_PER_SEC,
+                ..LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: 1,
+                height: 1,
+                tiles: vec![Tile {
+                    terrain_id: 1,
+                    player_id: OWNER,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                }],
+            }),
+            terrain_tiles: Some(
+                [(
+                    1,
+                    Terrain {
+                        terrain_id: 1,
+                        flags: terrain_flag::OWNABLE,
+                        ..Terrain::default()
+                    },
+                )]
+                .into(),
+            ),
+            creatures: Some([(1, definition(1, ""))].into()),
+            things: Some(vec![Thing::KeeperCreature(KeeperCreature {
+                player_id: OWNER,
+                base: CreatureThing {
+                    creature_id: 1,
+                    pos_x: 0,
+                    pos_y: 0,
+                    level: 1,
+                    initial_health: 100,
+                    flags: thing_creature_flag::WILL_FIGHT,
+                    ..CreatureThing::default()
+                },
+                ..KeeperCreature::default()
+            })]),
+            ..KwdFile::default()
+        };
+        let mut world = World::new(&kwd, &[OWNER]).expect("world");
+        world.take_game_events();
+
+        world.level_up_creature(&kwd, WorldCreatureId(0), 2, 0);
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::CreatureLevelUp);
+        assert_eq!(
+            events[0].entity,
+            Some(super::super::GameEventEntity::Creature(WorldCreatureId(0)))
+        );
+        assert_eq!(events[0].tile, Some((0, 0)));
     }
 }

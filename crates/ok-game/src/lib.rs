@@ -35,4 +35,7 @@ pub use player_research::PlayerResearchControl;
 pub use player_stats::PlayerStatsControl;
 pub use room::{IRoomController, ObjectType, RoomListener};
 pub use triggers_logic::{TriggerEvent, TriggerState, TriggerSystem};
-pub use world::World;
+pub use world::{
+    GameEvent, GameEventEntity, GameEventType, GameEventListener, GameEventListenerRef, ThingFlag,
+    World,
+};

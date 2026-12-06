@@ -9,7 +9,10 @@ use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
 use super::pay::misc_value;
-use super::{AiState, CreatureCondition, CreatureMood, World, WorldCreatureId, REASON_OTHER};
+use super::{
+    AiState, CreatureCondition, CreatureMood, GameEvent, GameEventType, World, WorldCreatureId,
+    REASON_OTHER,
+};
 
 const EFFICIENCY_BONUS: i32 = 10;
 /// `SLAP_SPEED_UP_PERCENTAGE`.
@@ -60,7 +63,7 @@ impl World {
         if !self.can_slap_creature(id, player_id) {
             return false;
         }
-        self.apply_slap(id)
+        self.apply_slap(id, player_id)
     }
 
     /// Шлепок из руки хранителя (`KeeperHandState`): рука держит только
@@ -77,7 +80,7 @@ impl World {
     /// Время шлепка берётся из часов `SlapSystem`; в игре действие приходит
     /// между тактами, поэтому эффекты применяются сразу, как только
     /// `processTick` увидел новый `Slapped`.
-    fn apply_slap(&mut self, id: WorldCreatureId) -> bool {
+    fn apply_slap(&mut self, id: WorldCreatureId, player_id: u8) -> bool {
         let tps = i32::from(self.logic_ticks_per_second()).max(1);
         let work_faster = Self::slap_work_faster_seconds(self.logic_ticks_per_second());
         let Some(creature) = self.creatures.get_mut(id.0) else {
@@ -156,6 +159,18 @@ impl World {
         if creature.slap_speed_until.is_none() {
             creature.slap_speed_until = Some(start + SPEED_UP_SECONDS);
         }
+
+        // `GameWorldController.notifySlap`: шлепок пришёл из руки игрока,
+        // поэтому `HAND_SLAP` получает только он, а `SLAPPED` — все (место —
+        // позиция существа на момент шлепка).
+        let (creature_id, position) = {
+            let creature = &self.creatures[id.0];
+            (creature.creature_id, creature.pose.position)
+        };
+        self.emit_game_event(GameEvent::new(GameEventType::HandSlap).to_player(player_id));
+        self.emit_game_event(
+            GameEvent::new(GameEventType::Slapped).about_creature(id, creature_id, position),
+        );
 
         true
     }
@@ -295,6 +310,29 @@ mod tests {
         );
         let world = World::new(&kwd, &[PLAYER]).expect("world");
         (kwd, world)
+    }
+
+    /// U34: `SlapSystem`/`GameWorldController.notifySlap` публикует
+    /// `HAND_SLAP` только шлёпнувшему и `SLAPPED` всем.
+    #[test]
+    fn slap_emits_hand_slap_and_slapped_events() {
+        let (_kwd, mut world) = world();
+        world.take_game_events();
+        let id = WorldCreatureId(0);
+
+        assert!(world.slap_creature(id));
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event_type, GameEventType::HandSlap);
+        assert_eq!(events[0].player, Some(PLAYER));
+        assert_eq!(events[1].event_type, GameEventType::Slapped);
+        assert_eq!(events[1].player, None);
+        assert_eq!(events[1].subject_kind, Some(super::super::ThingFlag::Creature));
+        assert_eq!(
+            events[1].entity,
+            Some(super::super::GameEventEntity::Creature(id))
+        );
     }
 
     #[test]

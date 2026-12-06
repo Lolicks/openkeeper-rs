@@ -22,6 +22,11 @@ use crate::researchable::ResearchableType;
 
 mod creatures;
 pub use creatures::{CreatureCondition, CreatureOrder, Turncoat, WorldCreature, WorldCreatureId};
+mod events;
+pub use events::{
+    GameEvent, GameEventEntity, GameEventType, GameEventListener, GameEventListenerRef, ThingFlag,
+};
+mod graveyard;
 mod defeat;
 pub use defeat::KeeperDefeated;
 mod dig_work;
@@ -804,6 +809,12 @@ pub struct World {
     dirty_tiles: Vec<(u16, u16)>,
     /// Правила руки без `KwdFile` в сигнатурах `take_hand_*`/`drop_hand_*`.
     hand_catalog: HandCatalog,
+    /// Шина `GameEventType`: очередь для клиентов и подписчики.
+    events: events::GameEventBus,
+    /// Порт `GraveyardSystem.corpses`: тело, лежащее в Кладбище.
+    stored_corpses: HashMap<WorldCreatureId, graveyard::StoredCorpse>,
+    /// Порт компонента `GraveyardDecompose`: накопленное по номеру комнаты.
+    graveyard_decompose: BTreeMap<u32, i32>,
 }
 
 impl World {
@@ -937,6 +948,9 @@ impl World {
             on_enemy_breach: None,
             dirty_tiles: Vec::new(),
             hand_catalog: HandCatalog::from_kwd(kwd),
+            events: events::GameEventBus::default(),
+            stored_corpses: HashMap::new(),
+            graveyard_decompose: BTreeMap::new(),
         };
 
         // Порт loadRooms(): сначала комнаты из редактора, затем все тайлы.
@@ -1058,6 +1072,11 @@ impl World {
                 }
             }
         }
+        // `GameWorldController.putToKeeperHand`: предмет покинул карту.
+        self.emit_game_event(
+            GameEvent::new(GameEventType::PickedUp)
+                .about_object(id, object.object_id, object.position),
+        );
         Some(object)
     }
 
@@ -1217,11 +1236,19 @@ impl World {
         }
         // Золото не становится объектом: Сокровищница/куча, исходный удалён.
         if let Some(gold) = object.loose_gold.take() {
+            let event = GameEvent::new(GameEventType::Dropped).about_object_type(
+                object.object_id,
+                [f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)],
+            );
             self.drop_gold_object(tile, player_id, gold);
+            self.emit_game_event(event);
             return true;
         }
         object.position = [f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)];
+        let event = GameEvent::new(GameEventType::Dropped)
+            .about_object_type(object.object_id, object.position);
         self.push_object(object);
+        self.emit_game_event(event);
         true
     }
 
@@ -3086,6 +3113,32 @@ mod tests {
             PLAYER
         ));
         assert_eq!(gold_piles_on(&world, (0, 0)), vec![150]);
+    }
+
+    /// U34: рука публикует `PICKED_UP`/`DROPPED` с типом предмета и местом,
+    /// как `GameWorldController.putToKeeperHand`/`drop`.
+    #[test]
+    fn hand_object_events_carry_type_and_position() {
+        let (_kwd, mut world) = hand_world();
+        world.push_object(hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 50));
+
+        let gold = world
+            .take_hand_object_at_for_player((0, 0), PLAYER)
+            .expect("pick up neutral gold on own land");
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::PickedUp);
+        assert_eq!(events[0].subject_kind, Some(ThingFlag::Object));
+        assert_eq!(events[0].subject_id, i32::from(OBJECT_GOLD_ID));
+        assert_eq!(events[0].tile, Some((0, 0)));
+
+        assert!(world.drop_hand_object_at_for_player(gold, (0, 0), PLAYER));
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::Dropped);
+        assert_eq!(events[0].subject_kind, Some(ThingFlag::Object));
+        assert_eq!(events[0].subject_id, i32::from(OBJECT_GOLD_ID));
+        assert_eq!(events[0].tile, Some((0, 0)));
     }
 
     // ---- U7: сброс существа в особые места ----

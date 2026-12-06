@@ -31,7 +31,10 @@ use ok_assets::kwd::KwdFile;
 
 use super::pay::misc_value;
 use super::research_work::AiState;
-use super::{CreatureCondition, World, WorldCreature, WorldCreatureId, WorldObjectId};
+use super::{
+    CreatureCondition, GameEvent, GameEventType, World, WorldCreature, WorldCreatureId,
+    WorldObjectId,
+};
 use crate::keeper::GOOD_PLAYER_ID;
 use crate::movement::position_tile;
 
@@ -367,6 +370,13 @@ impl World {
     /// вызывает `exit` текущего состояния. `removeLair` — из
     /// `DeathSystem.processAddedEntities` → `removePossession`.
     pub(super) fn process_death(&mut self, _kwd: &KwdFile, id: WorldCreatureId) {
+        // `HealthSystem.processDeath`: смерть существа (а не удаление трупа)
+        // сообщается шиной один раз, пока у него ещё есть `CreatureComponent`.
+        if let Some(creature) = self.creatures.get(id.0) {
+            let event = GameEvent::new(GameEventType::CreatureDie)
+                .about_creature(id, creature.creature_id, creature.pose.position);
+            self.emit_game_event(event);
+        }
         self.remove_lair(id);
         let creature = &mut self.creatures[id.0];
         creature.clear_tasks();
@@ -626,5 +636,27 @@ mod tests {
 
         world.creatures[id.0].hand_carried = true;
         assert!(world.creatures[id.0].is_incapacitated());
+    }
+
+    /// `HealthSystem.processDeath` (Java 607-610): смерть публикует
+    /// `CREATURE_DIE` о существе с его позицией.
+    #[test]
+    fn death_emits_creature_die_event() {
+        let (kwd, mut world) = fixture(&[(1, 2, 3)]);
+        let id = WorldCreatureId(0);
+        world.take_game_events();
+
+        world.process_death(&kwd, id);
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::CreatureDie);
+        assert_eq!(events[0].subject_kind, Some(super::super::ThingFlag::Creature));
+        assert_eq!(events[0].subject_id, 1);
+        assert_eq!(
+            events[0].entity,
+            Some(super::super::GameEventEntity::Creature(id))
+        );
+        assert_eq!(events[0].tile, Some((2, 3)));
     }
 }
