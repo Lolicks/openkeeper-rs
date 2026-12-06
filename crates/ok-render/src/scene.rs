@@ -17,7 +17,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use crate::creature_view::CreatureViews;
+use crate::creature_view::{self, CreatureViews};
 use crate::cursor::{self, CursorKind, CursorManager};
 use crate::d3d9;
 use crate::d3d9::CursorDraw;
@@ -42,7 +42,7 @@ use ok_game::keeper::KEEPER1_ID;
 use ok_game::level_simulation::LevelSimulation;
 use ok_game::tile_selection::{TileIndex, TileRect};
 use ok_game::world::{
-    has_room_walls, WallDirection, WorldCreatureId, WorldObject, FLOOR_HEIGHT,
+    has_room_walls, CreatureCondition, WallDirection, WorldCreatureId, WorldObject, FLOOR_HEIGHT,
     OBJECT_PRISON_DOORBAR_ID, OBJECT_PRISON_DOOR_ID,
 };
 
@@ -1311,6 +1311,19 @@ fn chosen_texture_name(group: &MeshGroup, variant: TextureVariant) -> Option<Str
         .or_else(|| group.texture.clone())
 }
 
+/// Анимированная текстура модели (R30): `fps` из ArtResource и время сцены.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AnimatedTexture {
+    pub fps: u32,
+    pub time: f32,
+}
+
+impl AnimatedTexture {
+    fn new(resource: &ok_assets::kwd::art::ArtResource, time: f32) -> Option<Self> {
+        creature_view::animated_texture_fps(resource).map(|fps| Self { fps, time })
+    }
+}
+
 /// Текстура группы меша с учётом варианта тайла.
 ///
 /// Выбранная альтернатива должна быть в кеше EngineTextures; иначе остаётся
@@ -1319,8 +1332,24 @@ fn group_texture(
     group: &MeshGroup,
     variant: TextureVariant,
     textures: Option<&TextureCache>,
+    animation: Option<AnimatedTexture>,
 ) -> Option<String> {
     let cached = |name: &str| textures.map(|cache| cache.has(name)).unwrap_or(false);
+    // R30: `AssetUtils.assignAnimatingTextures` — кадр выбирает
+    // `LightingSprite.vert` по `g_Time * Speed`.
+    if let Some(animation) = animation {
+        if let Some(index) = creature_view::texture_frame_index(
+            animation.fps,
+            animation.time,
+            group.alternative_textures.len(),
+        ) {
+            if let Some(name) = group.alternative_textures.get(index) {
+                if cached(name) {
+                    return Some(name.clone());
+                }
+            }
+        }
+    }
     if let Some(name) = chosen_texture_name(group, variant) {
         if cached(&name) {
             return Some(name);
@@ -1347,11 +1376,12 @@ fn append_mesh(
     textures: Option<&TextureCache>,
     tagged: bool,
     variant: TextureVariant,
+    animation: Option<AnimatedTexture>,
 ) {
     let (sin_a, cos_a) = rotation.sin_cos();
     for group in &mesh.groups {
         // Текстура группы должна быть в кеше EngineTextures.
-        let tex_name = group_texture(group, variant, textures);
+        let tex_name = group_texture(group, variant, textures, animation);
         // Текстурные тайлы: белый diffuse (MODULATE затемнил бы текстуру);
         // оттенок владельца добавляется на этапе света.
         let color = if tex_name.is_some() {
@@ -1399,6 +1429,301 @@ fn append_mesh(
                 v: uv[1],
             });
         }
+    }
+}
+
+/// Ортонормированный базис билборда: `right` и `up` в плоскости экрана.
+fn billboard_axes(center: [f32; 3], eye: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let mut view = [
+        center[0] - eye[0],
+        center[1] - eye[1],
+        center[2] - eye[2],
+    ];
+    let length = (view[0] * view[0] + view[1] * view[1] + view[2] * view[2]).sqrt();
+    if length < 1e-6 {
+        view = [0.0, 0.0, 1.0];
+    } else {
+        view = [view[0] / length, view[1] / length, view[2] / length];
+    }
+    // right = worldUp × view.
+    let mut right = [
+        view[2] * 1.0 - view[1] * 0.0,
+        view[0] * 0.0 - view[2] * 0.0,
+        view[1] * 0.0 - view[0] * 1.0,
+    ];
+    let right_length =
+        (right[0] * right[0] + right[1] * right[1] + right[2] * right[2]).sqrt();
+    if right_length < 1e-6 {
+        right = [1.0, 0.0, 0.0];
+    } else {
+        right = [
+            right[0] / right_length,
+            right[1] / right_length,
+            right[2] / right_length,
+        ];
+    }
+    // up = view × right.
+    let up = [
+        view[1] * right[2] - view[2] * right[1],
+        view[2] * right[0] - view[0] * right[2],
+        view[0] * right[1] - view[1] * right[0],
+    ];
+    (right, up)
+}
+
+fn flower_point(
+    center: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    x: f32,
+    y: f32,
+) -> [f32; 3] {
+    [
+        center[0] + right[0] * x + up[0] * y,
+        center[1] + right[1] * x + up[1] * y,
+        center[2] + right[2] * x + up[2] * y,
+    ]
+}
+
+fn push_flower_quad(
+    vertices: &mut Vec<Vertex>,
+    center: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    cx: f32,
+    cy: f32,
+    half_width: f32,
+    half_height: f32,
+    color: u32,
+) {
+    let p = |dx: f32, dy: f32| {
+        let point = flower_point(
+            center,
+            right,
+            up,
+            cx + dx * half_width,
+            cy + dy * half_height,
+        );
+        Vertex {
+            x: point[0],
+            y: point[1],
+            z: point[2],
+            color,
+            u: 0.0,
+            v: 0.0,
+        }
+    };
+    vertices.extend([p(-1.0, -1.0), p(1.0, -1.0), p(1.0, 1.0)]);
+    vertices.extend([p(-1.0, -1.0), p(1.0, 1.0), p(-1.0, 1.0)]);
+}
+
+/// Сегмент кольца между углами `a0`/`a1` (радиусы `inner`/`outer`).
+fn push_flower_arc(
+    vertices: &mut Vec<Vertex>,
+    center: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    inner: f32,
+    outer: f32,
+    a0: f32,
+    a1: f32,
+    color: u32,
+) {
+    let at = |radius: f32, angle: f32| {
+        let point = flower_point(center, right, up, radius * angle.cos(), radius * angle.sin());
+        Vertex {
+            x: point[0],
+            y: point[1],
+            z: point[2],
+            color,
+            u: 0.0,
+            v: 0.0,
+        }
+    };
+    let (i0, i1, o0, o1) = (at(inner, a0), at(inner, a1), at(outer, a0), at(outer, a1));
+    vertices.extend([i0, o0, o1]);
+    vertices.extend([i0, o1, i1]);
+}
+
+fn push_flower_disc(
+    vertices: &mut Vec<Vertex>,
+    center: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    radius: f32,
+    color: u32,
+) {
+    const SEGMENTS: usize = 16;
+    let at = |angle: f32| {
+        let point = flower_point(center, right, up, radius * angle.cos(), radius * angle.sin());
+        Vertex {
+            x: point[0],
+            y: point[1],
+            z: point[2],
+            color,
+            u: 0.0,
+            v: 0.0,
+        }
+    };
+    let hub = Vertex {
+        x: center[0],
+        y: center[1],
+        z: center[2],
+        color,
+        u: 0.0,
+        v: 0.0,
+    };
+    for i in 0..SEGMENTS {
+        let a0 = std::f32::consts::TAU * i as f32 / SEGMENTS as f32;
+        let a1 = std::f32::consts::TAU * (i + 1) as f32 / SEGMENTS as f32;
+        vertices.extend([hub, at(a0), at(a1)]);
+    }
+}
+
+/// Цвет кольца здоровья: полное — зелёное, пустое — красное.
+fn flower_health_color(index: u8) -> u32 {
+    match index {
+        0 => argb(60, 220, 60, 220),
+        1 => argb(150, 220, 40, 220),
+        2 => argb(230, 220, 40, 220),
+        3 => argb(240, 150, 30, 220),
+        4 => argb(240, 80, 40, 220),
+        _ => argb(200, 40, 40, 220),
+    }
+}
+
+/// R22: цветок над существом. Java использует текстуры `H-0N`/`SL-XX`;
+/// в порте GUI-текстур нет, поэтому кольцо здоровья и деления уровня
+/// собраны из квадов с вершинными цветами.
+fn append_flower(
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
+    center: [f32; 3],
+    camera_eye: [f32; 3],
+    owner: [u8; 3],
+    health_index: u8,
+    level_pips: u8,
+    selected: bool,
+) {
+    // `tagged` не даёт `apply_lighting` перекрасить цветок; alpha_blend
+    // ставит его в прозрачную очередь поверх существ.
+    let key = (String::default(), true, false, true, true);
+    let group_idx = *index_by_key.entry(key).or_insert_with(|| {
+        groups.push(SceneGroup {
+            texture: None,
+            alpha_blend: true,
+            alpha_additive: false,
+            double_sided: true,
+            tagged: true,
+            vertices: Vec::new(),
+        });
+        groups.len() - 1
+    });
+    let vertices = &mut groups[group_idx].vertices;
+    let (right, up) = billboard_axes(center, camera_eye);
+
+    // Выделение — приоритетное кольцо снаружи.
+    if selected {
+        const RING_SEGMENTS: usize = 32;
+        for i in 0..RING_SEGMENTS {
+            let a0 = std::f32::consts::TAU * i as f32 / RING_SEGMENTS as f32;
+            let a1 = std::f32::consts::TAU * (i + 1) as f32 / RING_SEGMENTS as f32;
+            push_flower_arc(
+                vertices,
+                center,
+                right,
+                up,
+                0.30,
+                0.34,
+                a0,
+                a1,
+                argb(255, 255, 255, 235),
+            );
+        }
+    }
+
+    // Кольцо здоровья: 5 сегментов, `health_index` 0 — все заполнены.
+    let filled = creature_view::FLOWER_HEALTH_SEGMENTS.saturating_sub(health_index);
+    let color = flower_health_color(health_index);
+    if filled > 0 {
+        let segment = std::f32::consts::TAU / f32::from(creature_view::FLOWER_HEALTH_SEGMENTS);
+        let gap = segment * 0.08;
+        for i in 0..filled {
+            let a0 = f32::from(i) * segment + gap;
+            let a1 = f32::from(i + 1) * segment - gap;
+            push_flower_arc(vertices, center, right, up, 0.17, 0.27, a0, a1, color);
+        }
+    }
+
+    // Центр — цвет владельца; деления уровня рисуются поверх.
+    push_flower_disc(
+        vertices,
+        center,
+        right,
+        up,
+        0.15,
+        argb(owner[0], owner[1], owner[2], 235),
+    );
+    if level_pips > 0 {
+        let pip_width = 0.016;
+        let pip_gap = 0.006;
+        let total = f32::from(level_pips) * pip_width + f32::from(level_pips - 1) * pip_gap;
+        let start = -total / 2.0 + pip_width / 2.0;
+        for i in 0..level_pips {
+            let x = start + f32::from(i) * (pip_width + pip_gap);
+            push_flower_quad(
+                vertices,
+                center,
+                right,
+                up,
+                x,
+                -0.045,
+                pip_width / 2.0,
+                0.011,
+                argb(255, 255, 255, 235),
+            );
+        }
+    }
+}
+
+/// R22: показать цветок выбранным/раненым/недееспособным существам.
+fn append_creature_flowers(
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
+    world: &ok_game::World,
+    camera_eye: [f32; 3],
+) {
+    for (_, creature) in world.creatures() {
+        if creature.hand_carried() {
+            continue;
+        }
+        let Some(health) = creature.health else { continue };
+        let selected = ok_game::movement::position_tile(creature.pose.position)
+            .and_then(|(x, y)| world.tile(x, y))
+            .is_some_and(|tile| tile.is_selected(LOCAL_PLAYER));
+        let damaged = health.current < health.maximum;
+        let impaired = creature.condition != CreatureCondition::Mobile
+            || creature.is_falling()
+            || creature.is_imprisoned()
+            || creature.is_tortured();
+        if !creature_view::flower_visible(selected, damaged, impaired) {
+            continue;
+        }
+        let center = [
+            creature.pose.position[0],
+            creature.position()[1] + creature.height + 0.25,
+            creature.pose.position[1],
+        ];
+        append_flower(
+            groups,
+            index_by_key,
+            center,
+            camera_eye,
+            player_color(creature.owner_id),
+            creature_view::flower_health_index(health.current, health.maximum),
+            creature_view::flower_level_pips(creature.level),
+            selected,
+        );
     }
 }
 
@@ -1566,6 +1891,7 @@ fn build_scene(
                     textures,
                     tagged,
                     texture_variant,
+                    None,
                 );
             }
             continue;
@@ -1593,6 +1919,7 @@ fn build_scene(
                     textures,
                     tagged,
                     texture_variant,
+                    None,
                 );
             }
             // НЕ продолжаем: у твёрдых quad-тайлов (укреплённая стена)
@@ -1699,6 +2026,7 @@ fn build_scene(
                                         textures,
                                         tagged,
                                         TextureVariant::Default,
+                                        None,
                                     );
                                 }
                             }
@@ -1726,6 +2054,7 @@ fn build_scene(
                 textures,
                 tagged,
                 texture_variant,
+                None,
             );
         }
 
@@ -1793,6 +2122,7 @@ fn build_scene(
                         textures,
                         false,
                         TextureVariant::Default,
+                        None,
                     );
                 }
             }
@@ -1969,9 +2299,15 @@ fn build_scene(
                         resource.data,
                         ArtResourceData::AnimatingMesh { frames, fps, .. } if frames > 0 && fps > 0
                     );
+                // R30: анимированная текстура выбирается по времени сцены,
+                // поэтому модель нельзя кешировать в статике.
+                let texture_animation = AnimatedTexture::new(resource, anim_time);
                 // Книга может появиться, исчезнуть или сменить позицию даже
                 // со статичным KMF. Она не должна попасть в кеш террейна.
-                let is_dynamic = is_animated || object.library_item.is_some() || object.loose_gold.is_some();
+                let is_dynamic = is_animated
+                    || texture_animation.is_some()
+                    || object.library_item.is_some()
+                    || object.loose_gold.is_some();
                 if (is_dynamic && !build_dynamic) || (!is_dynamic && !build_static) {
                     continue;
                 }
@@ -2013,6 +2349,7 @@ fn build_scene(
                     textures,
                     false,
                     TextureVariant::Default,
+                    texture_animation,
                 );
             }
         }
@@ -2027,78 +2364,95 @@ fn build_scene(
     // hidden (`TrapViewState.isShownTo`).
     let mut missing_door_models: HashSet<String> = HashSet::new();
     let mut missing_trap_models: HashSet<String> = HashSet::new();
-    if build_static {
-        if let Some(meshes) = meshes.as_deref_mut() {
-            if let Some(doors) = &kwd.doors {
-                for door in world.doors() {
-                    let Some(definition) = doors.get(&door.door_id) else {
-                        continue;
-                    };
-                    let is_barricade = definition.flags & door_flag::IS_BARRICADE != 0;
-                    let resource = if is_barricade {
-                        definition.mesh.as_ref()
-                    } else {
-                        definition.close_resource.as_ref()
-                    };
-                    let Some(resource) = resource else { continue };
-                    if resource.name.is_empty() {
-                        continue;
+    if let Some(meshes) = meshes.as_deref_mut() {
+        if let Some(doors) = &kwd.doors {
+            for door in world.doors() {
+                let Some(definition) = doors.get(&door.door_id) else {
+                    continue;
+                };
+                let is_barricade = definition.flags & door_flag::IS_BARRICADE != 0;
+                let resource = if is_barricade {
+                    definition.mesh.as_ref()
+                } else {
+                    definition.close_resource.as_ref()
+                };
+                let Some(resource) = resource else { continue };
+                if resource.name.is_empty() {
+                    continue;
+                }
+                // R30: анимированная текстура — динамическая часть сцены.
+                let texture_animation = AnimatedTexture::new(resource, anim_time);
+                let animated = texture_animation.is_some();
+                if (animated && !build_dynamic) || (!animated && !build_static) {
+                    continue;
+                }
+                let Some(mesh) = meshes.get(&resource.name) else {
+                    if missing_door_models.insert(resource.name.clone()) {
+                        log::warn!("дверь: нет меша {}", resource.name);
                     }
-                    let Some(mesh) = meshes.get(&resource.name) else {
-                        if missing_door_models.insert(resource.name.clone()) {
-                            log::warn!("дверь: нет меша {}", resource.name);
-                        }
-                        continue;
-                    };
-                    let owner = player_color(door.owner_id);
-                    let (x, y) = door.point;
-                    append_mesh(
-                        &mut groups,
-                        &mut index_by_key,
-                        mesh,
-                        door.rotation(),
-                        [f32::from(x), FLOOR_HEIGHT, f32::from(y)],
-                        argb(owner[0], owner[1], owner[2], 255),
-                        textures,
-                        false,
-                        TextureVariant::Default,
-                    );
+                    continue;
+                };
+                let owner = player_color(door.owner_id);
+                let (x, y) = door.point;
+                append_mesh(
+                    &mut groups,
+                    &mut index_by_key,
+                    mesh,
+                    door.rotation(),
+                    [f32::from(x), FLOOR_HEIGHT, f32::from(y)],
+                    argb(owner[0], owner[1], owner[2], 255),
+                    textures,
+                    false,
+                    TextureVariant::Default,
+                    texture_animation,
+                );
+                if animated {
+                    has_animations = true;
                 }
             }
-            if let Some(traps) = &kwd.traps {
-                for trap in world.traps() {
-                    let Some((x, y)) = trap.point else { continue };
-                    // `TrapViewState.isShownTo(ownerId, localPlayer)`.
-                    if trap.owner_id != LOCAL_PLAYER && (trap.blueprint || trap.hidden) {
-                        continue;
+        }
+        if let Some(traps) = &kwd.traps {
+            for trap in world.traps() {
+                let Some((x, y)) = trap.point else { continue };
+                // `TrapViewState.isShownTo(ownerId, localPlayer)`.
+                if trap.owner_id != LOCAL_PLAYER && (trap.blueprint || trap.hidden) {
+                    continue;
+                }
+                let Some(resource) = traps
+                    .get(&trap.trap_id)
+                    .and_then(|definition| definition.mesh_resource.as_ref())
+                else {
+                    continue;
+                };
+                if resource.name.is_empty() {
+                    continue;
+                }
+                let texture_animation = AnimatedTexture::new(resource, anim_time);
+                let animated = texture_animation.is_some();
+                if (animated && !build_dynamic) || (!animated && !build_static) {
+                    continue;
+                }
+                let Some(mesh) = meshes.get(&resource.name) else {
+                    if missing_trap_models.insert(resource.name.clone()) {
+                        log::warn!("ловушка: нет меша {}", resource.name);
                     }
-                    let Some(resource) = traps
-                        .get(&trap.trap_id)
-                        .and_then(|definition| definition.mesh_resource.as_ref())
-                    else {
-                        continue;
-                    };
-                    if resource.name.is_empty() {
-                        continue;
-                    }
-                    let Some(mesh) = meshes.get(&resource.name) else {
-                        if missing_trap_models.insert(resource.name.clone()) {
-                            log::warn!("ловушка: нет меша {}", resource.name);
-                        }
-                        continue;
-                    };
-                    let owner = player_color(trap.owner_id);
-                    append_mesh(
-                        &mut groups,
-                        &mut index_by_key,
-                        mesh,
-                        0.0,
-                        [f32::from(x), FLOOR_HEIGHT, f32::from(y)],
-                        argb(owner[0], owner[1], owner[2], 255),
-                        textures,
-                        false,
-                        TextureVariant::Default,
-                    );
+                    continue;
+                };
+                let owner = player_color(trap.owner_id);
+                append_mesh(
+                    &mut groups,
+                    &mut index_by_key,
+                    mesh,
+                    0.0,
+                    [f32::from(x), FLOOR_HEIGHT, f32::from(y)],
+                    argb(owner[0], owner[1], owner[2], 255),
+                    textures,
+                    false,
+                    TextureVariant::Default,
+                    texture_animation,
+                );
+                if animated {
+                    has_animations = true;
                 }
             }
         }
@@ -2111,6 +2465,13 @@ fn build_scene(
                 // Существо в руке тоже рисуется: его позицию каждый кадр
                 // переставляет cursor, поэтому перенос виден в мире.
                 if let Some(mesh) = creature_views.mesh(id, creature, kwd, meshes) {
+                    // R30: анимированная текстура текущей анимации существа.
+                    let texture_animation = creature_views
+                        .texture_animation_fps(id, creature, kwd)
+                        .map(|fps| AnimatedTexture {
+                            fps,
+                            time: anim_time,
+                        });
                     append_mesh(
                         &mut groups,
                         &mut index_by_key,
@@ -2121,10 +2482,18 @@ fn build_scene(
                         textures,
                         false,
                         TextureVariant::Default,
+                        texture_animation,
                     );
                 }
             }
         }
+        // R22: UnitFlower — билборд здоровья/уровня над существом.
+        append_creature_flowers(
+            &mut groups,
+            &mut index_by_key,
+            world,
+            camera_eye,
+        );
     }
 
     // Факелы: порт `MapViewController.handleTorch`/`addTorch`.
@@ -2172,6 +2541,7 @@ fn build_scene(
                     textures,
                     false,
                     TextureVariant::Default,
+                    None,
                 );
             }
             if build_dynamic {
@@ -2432,7 +2802,7 @@ impl ApplicationHandler for App {
                         world,
                         RandomState::new().hash_one(()) as i64,
                     ));
-                    self.creature_views.observe(world);
+                    self.creature_views.observe(world, &self.kwd);
                     // Порт `DungeonHeartConstruction(... delay ...)`: задержка
                     // берётся из переменной уровня
                     // `TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS`.
@@ -2962,7 +3332,7 @@ impl App {
             let views = &mut self.creature_views;
             simulation.advance_to(world, &self.kwd, elapsed, |_, world| {
                 logic_advanced = true;
-                views.observe(world);
+                views.observe(world, &self.kwd);
             });
             views.advance(world, &self.kwd, dt);
             tiles_changed = !world.drain_dirty_tiles().is_empty();
