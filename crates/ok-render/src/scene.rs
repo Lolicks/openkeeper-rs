@@ -3311,8 +3311,16 @@ impl App {
 
     /// ЛКМ: поднять наведённую сущность, иначе шлепок/`interact` (U12).
     fn pickup_or_interact_hovered(&mut self, target: HoverTarget) -> bool {
-        if self.target_is_pickable(target) && !self.hand_is_full() {
-            return self.pickup_hovered(target);
+        if self.target_is_pickable(target) {
+            if self.hand_is_full() {
+                // Java `pickupObject` при полной руке возвращает false и не
+                // переходит к `interact`.
+                return false;
+            }
+            // Java входит в ветку pickup и не начинает выделение, даже если
+            // мир отклонил подъём.
+            let _ = self.pickup_hovered(target);
+            return true;
         }
         if self.target_is_interactable(target) {
             // Минимальный U12: шлепок по наведённому существу. Полный
