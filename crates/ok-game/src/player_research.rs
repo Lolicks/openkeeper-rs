@@ -118,6 +118,113 @@ fn researchable_type(step: &ResearchOrder) -> Option<ResearchableType> {
     })
 }
 
+/// Порт `PlayerSpellListener` (часть `PlayerResearchableEntityListener`).
+/// Java вызывает `onEntityAdded` и при открытии, и при улучшении.
+pub trait PlayerSpellListener: Send {
+    fn on_entity_added(&mut self, keeper_id: i16, spell: &ResearchableEntity);
+    fn on_entity_removed(&mut self, keeper_id: i16, spell: &ResearchableEntity);
+}
+
+pub type PlayerSpellListenerRef = Arc<Mutex<dyn PlayerSpellListener>>;
+
+/// Порт `PlayerSpellControl` (`game/controller/player`).
+///
+/// Хранит открытие/улучшение заклинаний в списке `Keeper::available_spells`.
+/// Состояние исследования живёт в `Keeper`, а книга создаётся в мире
+/// (`WorldResearch` / `PlayerSpellbookSystem`): при появлении книги
+/// [`on_research_results_added`](Self::on_research_results_added) открывает
+/// заклинание, при повторной — улучшает; при исчезновении книги снимается
+/// улучшение, затем открытие.
+#[derive(Default)]
+pub struct PlayerSpellControl {
+    listeners: Vec<PlayerSpellListenerRef>,
+}
+
+impl PlayerSpellControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Порт `setSpellDiscovered(KeeperSpell, boolean)`.
+    pub fn set_spell_discovered(&self, keeper: &mut Keeper, spell_id: i16, discovered: bool) {
+        let keeper_id = keeper.id();
+        let Some(spell) = keeper.available_researchable_mut(ResearchableType::Spell, spell_id)
+        else {
+            return;
+        };
+        spell.set_discovered(discovered);
+        for listener in &self.listeners {
+            listener
+                .lock()
+                .expect("player spell listener mutex poisoned")
+                .on_entity_added(keeper_id, spell);
+        }
+    }
+
+    /// Порт `onResearchResultsAdded`: первая книга открывает заклинание,
+    /// следующая — улучшает.
+    pub fn on_research_results_added(&self, keeper: &mut Keeper, spell_id: i16) {
+        let keeper_id = keeper.id();
+        let Some(spell) = keeper.available_researchable_mut(ResearchableType::Spell, spell_id)
+        else {
+            return;
+        };
+        if spell.is_discovered() {
+            spell.set_upgraded(true);
+        } else {
+            spell.set_discovered(true);
+        }
+        for listener in &self.listeners {
+            listener
+                .lock()
+                .expect("player spell listener mutex poisoned")
+                .on_entity_added(keeper_id, spell);
+        }
+    }
+
+    /// Порт `onResearchResultsRemoved`: сначала снимается улучшение, затем
+    /// открытие.
+    pub fn on_research_results_removed(&self, keeper: &mut Keeper, spell_id: i16) {
+        let keeper_id = keeper.id();
+        let Some(spell) = keeper.available_researchable_mut(ResearchableType::Spell, spell_id)
+        else {
+            return;
+        };
+        if spell.is_upgraded() {
+            spell.set_upgraded(false);
+        } else {
+            spell.set_discovered(false);
+        }
+        for listener in &self.listeners {
+            listener
+                .lock()
+                .expect("player spell listener mutex poisoned")
+                .on_entity_removed(keeper_id, spell);
+        }
+    }
+
+    /// Порт `isAvailable(KeeperSpell)`.
+    pub fn is_available(keeper: &Keeper, spell_id: i16) -> bool {
+        keeper
+            .available_researchable(ResearchableType::Spell, spell_id)
+            .is_some_and(ResearchableEntity::is_discovered)
+    }
+
+    pub fn add_listener(&mut self, listener: PlayerSpellListenerRef) {
+        self.listeners.push(listener);
+    }
+
+    pub fn remove_listener(&mut self, listener: &PlayerSpellListenerRef) {
+        if let Some(index) = self
+            .listeners
+            .iter()
+            .position(|current| Arc::ptr_eq(current, listener))
+        {
+            self.listeners.remove(index);
+        }
+    }
+}
+
 fn set_next_research_target(keeper: &mut Keeper, order: &[ResearchOrder]) {
     let keeper_state: &Keeper = keeper;
     let current = keeper_state.current_research();
@@ -143,7 +250,8 @@ fn set_next_research_target(keeper: &mut Keeper, order: &[ResearchOrder]) {
             candidates().find(|(_, entity)| {
                 entity.is_upgradedable()
                     && is_discovered(entity)
-                    && !(entity.is_upgraded() || (entity.is_discovered() && Some(*entity) == current))
+                    && !(entity.is_upgraded()
+                        || (entity.is_discovered() && Some(*entity) == current))
             })
         })
         .map(|(kind, entity)| (kind, entity.id()));
@@ -197,7 +305,9 @@ mod tests {
         control.initialize(&mut keeper, &order);
         assert!(control.research(&mut keeper, &order, 2).is_none());
         assert!(keeper.remove_available_researchable(ResearchableType::Room, 3));
-        assert!(keeper.add_available_researchable(ResearchableEntity::new(3, ResearchableType::Room)));
+        assert!(
+            keeper.add_available_researchable(ResearchableEntity::new(3, ResearchableType::Room))
+        );
 
         let completed = control.research(&mut keeper, &order, 1).unwrap();
         assert_eq!(completed.research(), 3);
@@ -242,5 +352,74 @@ mod tests {
         );
         assert!(control.research(&mut keeper, &order, 1).is_none());
         assert_eq!(keeper.current_research().unwrap().research(), i32::MIN);
+    }
+
+    struct SpellRecorder(Vec<String>);
+
+    impl PlayerSpellListener for SpellRecorder {
+        fn on_entity_added(&mut self, keeper_id: i16, spell: &ResearchableEntity) {
+            self.0.push(format!("added {keeper_id} {}", spell.id()));
+        }
+
+        fn on_entity_removed(&mut self, keeper_id: i16, spell: &ResearchableEntity) {
+            self.0.push(format!("removed {keeper_id} {}", spell.id()));
+        }
+    }
+
+    #[test]
+    fn spellbook_discovers_upgrades_and_removes_books() {
+        let mut keeper = Keeper::with_ai(false, 3);
+        keeper.add_available_researchable(ResearchableEntity::player_spell(8, false));
+        let mut control = PlayerSpellControl::new();
+        let recorder = Arc::new(Mutex::new(SpellRecorder(Vec::new())));
+        control.add_listener(recorder.clone());
+
+        control.on_research_results_added(&mut keeper, 8);
+        let spell = keeper
+            .available_researchable(ResearchableType::Spell, 8)
+            .unwrap();
+        assert!(spell.is_discovered());
+        assert!(!spell.is_upgraded());
+        assert!(PlayerSpellControl::is_available(&keeper, 8));
+
+        control.on_research_results_added(&mut keeper, 8);
+        let spell = keeper
+            .available_researchable(ResearchableType::Spell, 8)
+            .unwrap();
+        assert!(spell.is_discovered());
+        assert!(spell.is_upgraded());
+
+        control.on_research_results_removed(&mut keeper, 8);
+        let spell = keeper
+            .available_researchable(ResearchableType::Spell, 8)
+            .unwrap();
+        assert!(spell.is_discovered());
+        assert!(!spell.is_upgraded());
+
+        control.on_research_results_removed(&mut keeper, 8);
+        let spell = keeper
+            .available_researchable(ResearchableType::Spell, 8)
+            .unwrap();
+        assert!(!spell.is_discovered());
+        assert!(!spell.is_upgraded());
+        assert!(!PlayerSpellControl::is_available(&keeper, 8));
+
+        control.set_spell_discovered(&mut keeper, 8, true);
+        assert!(PlayerSpellControl::is_available(&keeper, 8));
+
+        // Неизвестный id ничего не меняет и не уведомляет.
+        control.on_research_results_added(&mut keeper, 99);
+        control.set_spell_discovered(&mut keeper, 99, true);
+
+        assert_eq!(
+            recorder.lock().unwrap().0,
+            vec![
+                "added 3 8",
+                "added 3 8",
+                "removed 3 8",
+                "removed 3 8",
+                "added 3 8",
+            ]
+        );
     }
 }
