@@ -30,11 +30,12 @@ use crate::tile_picker::{self, TagDrag};
 use crate::torch;
 use crate::torch_flame;
 use crate::water;
-use ok_assets::kwd::art::{art_resource_flag, ArtResourceData};
-use ok_assets::kwd::catalog::object_flag;
+use ok_assets::kwd::art::{art_resource_flag, light_flag, ArtResourceData, Light};
+use ok_assets::kwd::catalog::{object_flag, room_flag};
 use ok_assets::kwd::catalog2::door_flag;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::Thing;
+use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 use ok_game::dungeon_heart::DungeonHeartConstruction;
 use ok_game::keeper::KEEPER1_ID;
@@ -168,6 +169,12 @@ struct App {
     world: Option<ok_game::World>,
     simulation: Option<LevelSimulation>,
     creature_views: CreatureViews,
+    /// R1: ambient-карта тайлов и запечённые источники статики.
+    ambient: AmbientGrid,
+    /// Статические источники (террейн/факелы/порталы).
+    static_lights: LightField,
+    /// Снимок статики + сущностей для запекания в статичную геометрию.
+    baked_lights: LightField,
     /// Время анимаций (секунды от запуска) для Anim-мешей.
     anim_time: f32,
     /// Порт `DungeonHeartConstruction` — видимость плага, шагов и арок.
@@ -339,6 +346,883 @@ fn terrain_ambient(
         scale_channel(channel(c.green, terrain_flag::AMBIENT_COLOR_GREEN)),
         scale_channel(channel(c.blue, terrain_flag::AMBIENT_COLOR_BLUE)),
     ]
+}
+
+// ---------------------------------------------------------------------------
+// R1: динамическое освещение.
+//
+// Порт `LightConstants` / `LightRules` / `LightSource` / `SceneLights` и
+// `DkLighting/*.glsl` в объёме, который укладывается в fixed-function D3D9
+// (вершинный цвет вместо шейдера). Источники собираются из данных карты:
+//   * terrain lights (TERRAIN_LIGHT) — пути/вода/лава/интерьер комнат;
+//   * slab lights (`Terrain.slab_light`);
+//   * факелы (те же `TorchPlacement`, что и модели);
+//   * portal light комнат 3/25;
+//   * object lights и creature lights.
+// Falloff — точная DK2-таблица `dkFalloff`, плюс мягкий хвост за радиусом;
+// цвет каналов /255 с over-bright бонусами, player-coloured и флаги
+// (torch edge tint, yields-to-torches) как в шейдере.
+//
+// TODO(R1): пульсация/мерцание (flicker/pulse) источников — статика
+// запекается один раз; движущиеся существа/объекты освещают только свои
+// dynamic-вершины, а не закэшированный террейн; cursor light, fog-of-war
+// (claim scan), эффекты и снаряды пока не перенесены.
+// ---------------------------------------------------------------------------
+
+/// `LightConstants.MAX_LIGHT_RADIUS_TILES`.
+const MAX_LIGHT_RADIUS_TILES: f32 = 4.5;
+/// `DkFalloff.glsllib` `DK_SOFT_FALLOFF_TAIL_TILES` (в Java-константе 0.01;
+/// берём значение шейдера, чтобы картинка совпадала с GPU-путём).
+const SOFT_FALLOFF_TAIL_TILES: f32 = 0.1;
+/// `LightConstants.OVER_BRIGHT_BONUS`.
+const OVER_BRIGHT_BONUS: u32 = 256;
+/// `LightConstants.TERRAIN_LIGHT_RADIUS_TILES`.
+const TERRAIN_LIGHT_RADIUS_TILES: f32 = 1.125;
+/// `LightConstants.TERRAIN_LIGHT_INTENSITY`.
+const TERRAIN_LIGHT_INTENSITY: f32 = 0.4;
+/// `LightConstants.ROOM_TERRAIN_LIGHT_INTENSITY`.
+const ROOM_TERRAIN_LIGHT_INTENSITY: f32 = 1.0;
+/// `LightConstants.SLAB_LIGHT_INTENSITY`.
+const SLAB_LIGHT_INTENSITY: f32 = 1.0;
+/// `LightConstants.THING_LIGHT_RADIUS_SCALE`.
+const THING_LIGHT_RADIUS_SCALE: f32 = 2.0 / 3.0;
+/// `LightConstants.PLAYER_COLOURED_MIN`.
+const PLAYER_COLOURED_MIN: u32 = 32;
+/// `LightConstants.PLAYER_COLOURED_LIGHT_MAX_RADIUS_TILES`.
+const PLAYER_COLOURED_LIGHT_MAX_RADIUS_TILES: f32 = 0.8;
+/// `LightConstants.OBJECT_LIGHT_INTENSITY`.
+const OBJECT_LIGHT_INTENSITY: f32 = 180.0 / 128.0;
+/// `LightConstants.CREATURE_LIGHT_INTENSITY`.
+const CREATURE_LIGHT_INTENSITY: f32 = 1.0;
+/// `LightConstants.TORCH_LIGHT_MAX_RADIUS_TILES`.
+const TORCH_LIGHT_MAX_RADIUS_TILES: f32 = 4.0;
+/// `LightConstants.TORCH_MAX_CHANNEL`.
+const TORCH_MAX_CHANNEL: u32 = 300;
+/// `LightConstants.TORCH_OVER_BRIGHT_BONUS`.
+const TORCH_OVER_BRIGHT_BONUS: u32 = 255;
+/// `LightConstants.DEFAULT_TORCH_*_FALLBACK`.
+const DEFAULT_TORCH_RED_FALLBACK: u32 = 300;
+const DEFAULT_TORCH_GREEN_FALLBACK: u32 = 200;
+const DEFAULT_TORCH_BLUE_FALLBACK: u32 = 100;
+const DEFAULT_TORCH_INTENSITY_FALLBACK: f32 = 180.0 / 128.0;
+const DEFAULT_TORCH_RADIUS_FALLBACK: f32 = 1.5;
+const DEFAULT_TORCH_HEIGHT_FALLBACK: f32 = 1.5;
+/// `LightConstants.PORTAL_*`.
+const PORTAL_LIGHT_RADIUS_TILES: f32 = 1.4;
+const PORTAL_LIGHT_INTENSITY: f32 = 2.0;
+const PORTAL_LIGHT_RGB: [u32; 3] = [255, 33, 26];
+
+/// Флаги источника (`SceneLights.writeLight`).
+const LIGHT_FLAG_SMOOTH_FALLOFF: u16 = 1;
+const LIGHT_FLAG_YIELDS_TO_TORCHES: u16 = 4;
+const LIGHT_FLAG_TORCH: u16 = 8;
+
+/// Один источник света. Позиция — jME-координаты (Y вверх), цвет уже
+/// поделён на 255 (over-bright каналы могут быть > 1), интенсивность —
+/// эффективная (у статики без мерцания).
+#[derive(Debug, Clone, Copy)]
+struct LightSource {
+    position: [f32; 3],
+    color: [f32; 3],
+    intensity: f32,
+    radius: f32,
+    flags: u16,
+}
+
+/// Порт `DkFalloff.glsllib` `dkFalloff`.
+fn dk_falloff(n: f32) -> f32 {
+    if n < 0.5 {
+        1e6
+    } else if n < 256.0 {
+        0.25 + 16.0 / n
+    } else {
+        n - 256.0
+    }
+}
+
+/// Порт `dkFalloffMonotonic` (cursor light и другие smooth-источники).
+fn dk_falloff_monotonic(n: f32) -> f32 {
+    if n < 0.5 {
+        1e6
+    } else {
+        0.25 + 16.0 / n
+    }
+}
+
+/// Один канал `dkSoftClampValue` (knee 0.85, ceiling 1.0).
+fn soft_clamp_value(x: f32) -> f32 {
+    const KNEE: f32 = 0.85;
+    const CEILING: f32 = 1.0;
+    if x <= KNEE {
+        x
+    } else {
+        let span = CEILING - KNEE;
+        let excess = x - KNEE;
+        CEILING - (span * span) / (excess + span)
+    }
+}
+
+/// `dkSoftClampFloor`: hue-preserving сжатие суммы перед умножением на
+/// текстуру. `DK_MIN_AMBIENT_FLOOR` в шейдере = 0, поэтому тёмное остаётся
+/// тёмным.
+fn soft_clamp(sum: [f32; 3]) -> [f32; 3] {
+    let peak = sum[0].max(sum[1]).max(sum[2]);
+    if peak > 0.85 {
+        let scale = soft_clamp_value(peak) / peak;
+        [sum[0] * scale, sum[1] * scale, sum[2] * scale]
+    } else {
+        sum
+    }
+}
+
+fn with_bonus(channel: u32, flag: bool, bonus: u32) -> u32 {
+    if flag {
+        channel + bonus
+    } else {
+        channel
+    }
+}
+
+fn unit_channel(channel: u32) -> f32 {
+    channel as f32 / 255.0
+}
+
+fn byte_channel(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+/// Вклад одного источника в точку — порт `computeFlatLight`-ветки шейдера
+/// без нормального члена (у fixed-function вершин нормалей нет):
+/// `k = (r²-d²) * F(floor(16·d²)) / r² * intensity`, затем `color * min(k,1)`.
+fn light_contribution(light: &LightSource, point: [f32; 3]) -> [f32; 3] {
+    let d = [
+        light.position[0] - point[0],
+        light.position[1] - point[1],
+        light.position[2] - point[2],
+    ];
+    let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    let radius = light.radius + SOFT_FALLOFF_TAIL_TILES;
+    let r2 = radius * radius;
+    if r2 <= 0.0 || d2 >= r2 {
+        return [0.0, 0.0, 0.0];
+    }
+    let n = (16.0 * d2).floor();
+    let f = if light.flags & LIGHT_FLAG_SMOOTH_FALLOFF != 0 {
+        dk_falloff_monotonic(n)
+    } else {
+        dk_falloff(n)
+    };
+    let k = ((r2 - d2) * f / r2 * light.intensity).min(1.0);
+    if k <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    [
+        light.color[0] * k,
+        light.color[1] * k,
+        light.color[2] * k,
+    ]
+}
+
+/// `dkTorchEdgeTint`: к краю пятна факела зелёный/синий гаснут быстрее
+/// красного.
+fn torch_edge_tint(contribution: [f32; 3], color: [f32; 3]) -> [f32; 3] {
+    let peak = color[0].max(color[1]).max(color[2]);
+    let f = if peak > 0.0 {
+        (contribution[0]
+            .max(contribution[1])
+            .max(contribution[2])
+            / peak)
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    [
+        contribution[0],
+        contribution[1] * f.powf(0.8),
+        contribution[2] * f.powf(1.4),
+    ]
+}
+
+/// Набор источников с равномерной сеткой по тайлам 1×1, чтобы не
+/// перебирать все источники на каждую вершину.
+#[derive(Debug, Clone, Default)]
+struct LightField {
+    sources: Vec<LightSource>,
+    grid: HashMap<(i32, i32), Vec<usize>>,
+    max_radius: f32,
+}
+
+impl LightField {
+    fn new(sources: Vec<LightSource>) -> Self {
+        let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        let mut max_radius: f32 = 0.0;
+        for (index, light) in sources.iter().enumerate() {
+            max_radius = max_radius.max(light.radius);
+            grid.entry((
+                light.position[0].floor() as i32,
+                light.position[2].floor() as i32,
+            ))
+            .or_default()
+            .push(index);
+        }
+        Self {
+            sources,
+            grid,
+            max_radius,
+        }
+    }
+
+    /// Суммарный вклад всех источников в точку с учётом
+    /// `yields-to-torches`: вода/лава уступают факелу пропорционально его
+    /// силе (шейдер `Vertex.vert`).
+    fn contribution(&self, point: [f32; 3]) -> [f32; 3] {
+        if self.sources.is_empty() {
+            return [0.0, 0.0, 0.0];
+        }
+        let range = (self.max_radius + SOFT_FALLOFF_TAIL_TILES).ceil() as i32;
+        let cx = point[0].floor() as i32;
+        let cz = point[2].floor() as i32;
+        let mut sum = [0.0f32; 3];
+        let mut yielding = [0.0f32; 3];
+        let mut torch_strength = 0.0f32;
+        for gx in cx - range..=cx + range {
+            for gz in cz - range..=cz + range {
+                let Some(indices) = self.grid.get(&(gx, gz)) else {
+                    continue;
+                };
+                for &index in indices {
+                    let light = &self.sources[index];
+                    let mut c = light_contribution(light, point);
+                    if c == [0.0, 0.0, 0.0] {
+                        continue;
+                    }
+                    if light.flags & LIGHT_FLAG_TORCH != 0 {
+                        let peak = light.color[0].max(light.color[1]).max(light.color[2]);
+                        let lit = c[0].max(c[1]).max(c[2]);
+                        torch_strength = torch_strength.max(if peak > 0.0 {
+                            (lit / peak).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        });
+                        c = torch_edge_tint(c, light.color);
+                    }
+                    if light.flags & LIGHT_FLAG_YIELDS_TO_TORCHES != 0 {
+                        for i in 0..3 {
+                            yielding[i] += c[i];
+                        }
+                    } else {
+                        for i in 0..3 {
+                            sum[i] += c[i];
+                        }
+                    }
+                }
+            }
+        }
+        let yield_scale = 1.0 - torch_strength.clamp(0.0, 1.0);
+        [
+            sum[0] + yielding[0] * yield_scale,
+            sum[1] + yielding[1] * yield_scale,
+            sum[2] + yielding[2] * yield_scale,
+        ]
+    }
+}
+
+/// Ambient-карта тайлов (порт `SceneLights.initAmbientMap`): цвет
+/// `getVertexAmbient`, билинейная выборка в мировых координатах, как
+/// `textureLod(AmbientMap, (worldPos.xz + 0.5) / size)`.
+#[derive(Debug, Clone, Default)]
+struct AmbientGrid {
+    width: usize,
+    height: usize,
+    colors: Vec<[u8; 3]>,
+}
+
+impl AmbientGrid {
+    fn from_world(world: &ok_game::World, kwd: &KwdFile) -> Self {
+        let width = world.width as usize;
+        let height = world.height as usize;
+        let mut colors = vec![[0u8; 3]; width * height];
+        for tile in &world.tiles {
+            let x = tile.x as usize;
+            let y = tile.y as usize;
+            if x >= width || y >= height {
+                continue;
+            }
+            let ambient = kwd
+                .terrain_tiles
+                .as_ref()
+                .and_then(|tiles| tiles.get(&tile.terrain_id))
+                .map(|terrain| terrain_ambient(terrain, false))
+                .unwrap_or([0, 0, 0]);
+            colors[y * width + x] = ambient;
+        }
+        Self {
+            width,
+            height,
+            colors,
+        }
+    }
+
+    fn at(&self, x: f32, z: f32) -> [f32; 3] {
+        if self.width == 0 || self.height == 0 {
+            return [0.0, 0.0, 0.0];
+        }
+        // Тексельный центр тайла i — i+0.5; координата текселя = world + 0.5.
+        let qx = x + 0.5;
+        let qz = z + 0.5;
+        let fx = qx - 0.5;
+        let fz = qz - 0.5;
+        let x0 = fx.floor();
+        let z0 = fz.floor();
+        let tx = fx - x0;
+        let tz = fz - z0;
+        let clamp = |v: f32, size: usize| -> usize {
+            (v as i32).clamp(0, size as i32 - 1) as usize
+        };
+        let x0i = clamp(x0, self.width);
+        let x1i = clamp(x0 + 1.0, self.width);
+        let z0i = clamp(z0, self.height);
+        let z1i = clamp(z0 + 1.0, self.height);
+        let sample = |xi: usize, zi: usize| -> [f32; 3] {
+            let c = self.colors[zi * self.width + xi];
+            [
+                c[0] as f32 / 255.0,
+                c[1] as f32 / 255.0,
+                c[2] as f32 / 255.0,
+            ]
+        };
+        let a = sample(x0i, z0i);
+        let b = sample(x1i, z0i);
+        let c = sample(x0i, z1i);
+        let d = sample(x1i, z1i);
+        let mut result = [0.0f32; 3];
+        for i in 0..3 {
+            let top = a[i] + (b[i] - a[i]) * tx;
+            let bottom = c[i] + (d[i] - c[i]) * tx;
+            result[i] = top + (bottom - top) * tz;
+        }
+        result
+    }
+}
+
+fn misc_value(kwd: &KwdFile, kind: MiscType) -> f32 {
+    kwd.vars
+        .variables
+        .get(&kind.value())
+        .map(|variable| variable.get_value())
+        .unwrap_or(0.0)
+}
+
+/// `LightConstants.getDefaultTorchLight*`.
+fn default_torch_light(kwd: &KwdFile) -> ([u32; 3], f32, f32, f32) {
+    let channel = |kind: MiscType, fallback: u32| -> u32 {
+        let value = misc_value(kwd, kind) as u32;
+        if value > 0 {
+            value
+        } else {
+            fallback
+        }
+    };
+    let intensity = misc_value(kwd, MiscType::DefaultTorchLightIntensity) / 128.0;
+    let radius = misc_value(kwd, MiscType::DefaultTorchLightRadiusTiles);
+    let height = misc_value(kwd, MiscType::DefaultTorchLightHeightTiles);
+    (
+        [
+            channel(MiscType::DefaultTorchLightRed, DEFAULT_TORCH_RED_FALLBACK),
+            channel(MiscType::DefaultTorchLightGreen, DEFAULT_TORCH_GREEN_FALLBACK),
+            channel(MiscType::DefaultTorchLightBlue, DEFAULT_TORCH_BLUE_FALLBACK),
+        ],
+        if intensity > 0.0 {
+            intensity
+        } else {
+            DEFAULT_TORCH_INTENSITY_FALLBACK
+        },
+        if radius > 0.0 {
+            radius
+        } else {
+            DEFAULT_TORCH_RADIUS_FALLBACK
+        },
+        if height > 0.0 {
+            height
+        } else {
+            DEFAULT_TORCH_HEIGHT_FALLBACK
+        },
+    )
+}
+
+/// `PlayerColors.getRgb`: слоты 0..7, отсутствующий/неизвестный — слот 1.
+fn light_player_color(player_id: u8) -> [u32; 3] {
+    const COLORS: [[u32; 3]; 8] = [
+        [0, 0, 0],
+        [191, 213, 224],
+        [255, 255, 255],
+        [230, 50, 50],
+        [50, 78, 230],
+        [50, 230, 51],
+        [226, 230, 50],
+        [230, 50, 212],
+    ];
+    COLORS.get(player_id as usize).copied().unwrap_or(COLORS[1])
+}
+
+/// Цвет thing-light: over-bright биты + `PLAYER_COLOURED`.
+/// `None` — света нет (`LightConstants.isLightEnabled`: цвет нулевой).
+fn thing_light_color(light: &Light, owner_id: u8, apply_player_colour: bool) -> Option<[f32; 3]> {
+    let color = light.color;
+    if color.red == 0 && color.green == 0 && color.blue == 0 {
+        return None;
+    }
+    let mut rgb = [
+        with_bonus(
+            color.red as u32,
+            light.flags & light_flag::COLOR_RED != 0,
+            OVER_BRIGHT_BONUS,
+        ),
+        with_bonus(
+            color.green as u32,
+            light.flags & light_flag::COLOR_GREEN != 0,
+            OVER_BRIGHT_BONUS,
+        ),
+        with_bonus(
+            color.blue as u32,
+            light.flags & light_flag::COLOR_BLUE != 0,
+            OVER_BRIGHT_BONUS,
+        ),
+    ];
+    let player_coloured = apply_player_colour && light.flags & light_flag::PLAYER_COLOURED != 0;
+    if player_coloured {
+        let player = light_player_color(owner_id);
+        for (channel, &player_channel) in rgb.iter_mut().zip(player.iter()) {
+            *channel = PLAYER_COLOURED_MIN.max(*channel * player_channel / 255);
+        }
+    }
+    Some([
+        unit_channel(rgb[0]),
+        unit_channel(rgb[1]),
+        unit_channel(rgb[2]),
+    ])
+}
+
+/// Радиус thing-light: `fileRadius * 2/3`, не больше `MAX_LIGHT_RADIUS_TILES`;
+/// player-coloured дополнительно ужимается до 0.8 тайла.
+fn thing_light_radius(light: &Light, player_coloured: bool) -> f32 {
+    let mut radius = light.radius * THING_LIGHT_RADIUS_SCALE;
+    radius = radius.min(MAX_LIGHT_RADIUS_TILES);
+    if player_coloured {
+        radius = radius.min(PLAYER_COLOURED_LIGHT_MAX_RADIUS_TILES);
+    }
+    radius
+}
+
+fn is_player_coloured(light: &Light, apply_player_colour: bool) -> bool {
+    apply_player_colour && light.flags & light_flag::PLAYER_COLOURED != 0
+}
+
+/// `LightConstants.toJmeOffset`: mKPos (x, y, z) -> jME (x, z, y).
+fn to_jme_offset(pos: [f32; 3]) -> [f32; 3] {
+    [pos[0], pos[2], pos[1]]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TorchLightDirection {
+    North,
+    West,
+    South,
+    East,
+}
+
+/// Тайл и направление по мировой позиции модели факела (`TorchPlacement`):
+/// модель стоит в центре тайла, смещённая на полтайла к стене.
+fn torch_tile_from_position(position: [f32; 3]) -> Option<(u16, u16, TorchLightDirection)> {
+    let fx = position[0].fract();
+    let fz = position[2].fract();
+    let (tx, ty, direction) = if (fx.abs() - 0.5).abs() < 0.01 && fz.abs() < 0.01 {
+        let direction = if fx < 0.0 {
+            TorchLightDirection::West
+        } else {
+            TorchLightDirection::East
+        };
+        (position[0] - fx, position[2], direction)
+    } else if (fz.abs() - 0.5).abs() < 0.01 && fx.abs() < 0.01 {
+        let direction = if fz < 0.0 {
+            TorchLightDirection::North
+        } else {
+            TorchLightDirection::South
+        };
+        (position[0], position[2] - fz, direction)
+    } else {
+        return None;
+    };
+    let tx = tx.round();
+    let ty = ty.round();
+    if !(0.0..=u16::MAX as f32).contains(&tx) || !(0.0..=u16::MAX as f32).contains(&ty) {
+        return None;
+    }
+    Some((tx as u16, ty as u16, direction))
+}
+
+/// `TorchPlacement.getTorchLightPosition`: свет прижат к стене.
+fn torch_light_position(
+    x: u16,
+    y: u16,
+    direction: TorchLightDirection,
+    height: f32,
+) -> [f32; 3] {
+    let (u, v) = match direction {
+        TorchLightDirection::North => (0.5, 0.125),
+        TorchLightDirection::East => (0.875, 0.5),
+        TorchLightDirection::South => (0.5, 0.875),
+        TorchLightDirection::West => (0.125, 0.5),
+    };
+    [x as f32 - 0.5 + u, height, y as f32 - 0.5 + v]
+}
+
+/// Цвет/интенсивность/радиус/высота факела — порт `MapViewController.addTorch`
+/// (ветка комнаты и глобальные `DEFAULT_TORCH_LIGHT_*`).
+fn torch_light_params(
+    world: &ok_game::World,
+    kwd: &KwdFile,
+    x: u16,
+    y: u16,
+) -> Option<([f32; 3], f32, f32, f32)> {
+    let terrain = world
+        .tile(x, y)
+        .and_then(|tile| kwd.terrain_tiles.as_ref()?.get(&tile.terrain_id))?;
+    let (default_rgb, default_intensity, default_radius, default_height) =
+        default_torch_light(kwd);
+
+    if terrain.has_flag(terrain_flag::ROOM) {
+        let room = kwd
+            .rooms_by_terrain_id
+            .as_ref()
+            .and_then(|rooms| rooms.get(&terrain.terrain_id))?;
+        // Флаг канала добавляет полное значение (255), затем канал
+        // ограничивается TORCH_MAX_CHANNEL.
+        let channel = |value: u8, flag: u32| -> u32 {
+            with_bonus(
+                value as u32,
+                room.flags & flag != 0,
+                TORCH_OVER_BRIGHT_BONUS,
+            )
+            .min(TORCH_MAX_CHANNEL)
+        };
+        let red = channel(room.torch_color.red, room_flag::TORCH_COLOR_RED);
+        let green = channel(room.torch_color.green, room_flag::TORCH_COLOR_GREEN);
+        let blue = channel(room.torch_color.blue, room_flag::TORCH_COLOR_BLUE);
+        let default_light = red == 0 && green == 0 && blue == 0;
+        let (rgb, intensity, radius, height) = if default_light {
+            (
+                default_rgb,
+                default_intensity,
+                default_radius,
+                DEFAULT_TORCH_HEIGHT_FALLBACK,
+            )
+        } else {
+            (
+                [red, green, blue],
+                room.torch_intensity as f32 / 128.0,
+                room.torch_radius,
+                room.torch_height,
+            )
+        };
+        let radius = radius.min(TORCH_LIGHT_MAX_RADIUS_TILES);
+        return Some((
+            [
+                unit_channel(rgb[0]),
+                unit_channel(rgb[1]),
+                unit_channel(rgb[2]),
+            ],
+            intensity,
+            radius,
+            height,
+        ));
+    }
+
+    Some((
+        [
+            unit_channel(default_rgb[0]),
+            unit_channel(default_rgb[1]),
+            unit_channel(default_rgb[2]),
+        ],
+        default_intensity,
+        default_radius.min(TORCH_LIGHT_MAX_RADIUS_TILES),
+        default_height,
+    ))
+}
+
+fn room_coordinate_index(world: &ok_game::World) -> HashMap<(u16, u16), usize> {
+    let mut index = HashMap::new();
+    for (room_index, room) in world.rooms.iter().enumerate() {
+        for &coordinate in &room.coordinates {
+            index.insert(coordinate, room_index);
+        }
+    }
+    index
+}
+
+/// Все 8 соседей — тайлы той же комнаты (`isInteriorRoomSlab`).
+fn is_interior_room_tile(
+    room_by_coord: &HashMap<(u16, u16), usize>,
+    room_index: usize,
+    x: u16,
+    y: u16,
+) -> bool {
+    for dy in -1i32..=1 {
+        for dx in -1i32..=1 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let nx = x as i32 + dx;
+            let ny = y as i32 + dy;
+            if nx < 0 || ny < 0 {
+                return false;
+            }
+            if room_by_coord.get(&(nx as u16, ny as u16)) != Some(&room_index) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `MapViewController.getTerrainLightColour`.
+fn terrain_light_color(terrain: &ok_assets::kwd::terrain::Terrain) -> [f32; 3] {
+    let color = terrain.terrain_light;
+    let channel = |value: u8, flag: u32| -> f32 {
+        unit_channel(with_bonus(
+            value as u32,
+            terrain.has_flag(flag),
+            TERRAIN_OVER_BRIGHT_BONUS,
+        ))
+    };
+    [
+        channel(color.red, terrain_flag::TERRAIN_COLOR_RED),
+        channel(color.green, terrain_flag::TERRAIN_COLOR_GREEN),
+        channel(color.blue, terrain_flag::TERRAIN_COLOR_BLUE),
+    ]
+}
+
+/// Источники, не зависящие от сущностей: terrain/slab/torch/portal.
+fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSource> {
+    let mut sources = Vec::new();
+    let room_by_coord = room_coordinate_index(world);
+
+    // handleTerrainLight: TERRAIN_LIGHT у обычных тайлов и у интерьера
+    // комнат (кроме Сердца Подземелья). Fog-of-war/claim scan пока нет —
+    // все тайлы считаем исследованными.
+    for tile in &world.tiles {
+        let Some(terrain) = kwd
+            .terrain_tiles
+            .as_ref()
+            .and_then(|tiles| tiles.get(&tile.terrain_id))
+        else {
+            continue;
+        };
+        let is_room = terrain.has_flag(terrain_flag::ROOM);
+        let mut intensity = TERRAIN_LIGHT_INTENSITY;
+        if is_room {
+            if !ROOM_LIGHTING_ENABLED {
+                continue;
+            }
+            let Some(&room_index) = room_by_coord.get(&(tile.x, tile.y)) else {
+                continue;
+            };
+            let room = &world.rooms[room_index];
+            // Сердце Подземелья (roomId 5) не получает terrain light.
+            if room.room_id == 5 {
+                continue;
+            }
+            if !is_interior_room_tile(&room_by_coord, room_index, tile.x, tile.y) {
+                continue;
+            }
+            intensity = ROOM_TERRAIN_LIGHT_INTENSITY;
+        }
+        if !terrain.has_flag(terrain_flag::TERRAIN_LIGHT) {
+            continue;
+        }
+        let mut flags = 0;
+        if terrain.has_flag(terrain_flag::WATER) || terrain.has_flag(terrain_flag::LAVA) {
+            flags |= LIGHT_FLAG_YIELDS_TO_TORCHES;
+        }
+        sources.push(LightSource {
+            position: [tile.x as f32, terrain.light_height, tile.y as f32],
+            color: terrain_light_color(terrain),
+            intensity,
+            radius: TERRAIN_LIGHT_RADIUS_TILES,
+            flags,
+        });
+    }
+
+    // handleSlabLight: собственный Light-блок террейна.
+    for tile in &world.tiles {
+        let Some(terrain) = kwd
+            .terrain_tiles
+            .as_ref()
+            .and_then(|tiles| tiles.get(&tile.terrain_id))
+        else {
+            continue;
+        };
+        let light = terrain.slab_light;
+        let Some(color) = thing_light_color(&light, tile.owner_id, true) else {
+            continue;
+        };
+        let offset = to_jme_offset(light.pos);
+        sources.push(LightSource {
+            position: [
+                tile.x as f32 + offset[0],
+                offset[1],
+                tile.y as f32 + offset[2],
+            ],
+            color,
+            intensity: SLAB_LIGHT_INTENSITY,
+            radius: light.radius.min(MAX_LIGHT_RADIUS_TILES),
+            flags: 0,
+        });
+    }
+
+    // addTorch: те же позиции моделей, что строит torch::build.
+    for placement in torch::build(world, kwd) {
+        let Some((x, y, direction)) = torch_tile_from_position(placement.position) else {
+            continue;
+        };
+        let Some((color, intensity, radius, height)) = torch_light_params(world, kwd, x, y)
+        else {
+            continue;
+        };
+        sources.push(LightSource {
+            position: torch_light_position(x, y, direction, height),
+            color,
+            intensity,
+            radius,
+            flags: LIGHT_FLAG_TORCH,
+        });
+    }
+
+    // Portal light комнат 3 (Portal) и 25 (Hero Portal).
+    for room in &world.rooms {
+        if room.room_id != 3 && room.room_id != 25 || room.coordinates.is_empty() {
+            continue;
+        }
+        let count = room.coordinates.len() as i64;
+        let sum_x: i64 = room.coordinates.iter().map(|c| c.0 as i64).sum();
+        let sum_y: i64 = room.coordinates.iter().map(|c| c.1 as i64).sum();
+        let center_x = (sum_x / count) as f32;
+        let center_y = (sum_y / count) as f32;
+        let nearest = room
+            .coordinates
+            .iter()
+            .min_by(|a, b| {
+                let da = (a.0 as f32 - center_x).powi(2) + (a.1 as f32 - center_y).powi(2);
+                let db = (b.0 as f32 - center_x).powi(2) + (b.1 as f32 - center_y).powi(2);
+                da.total_cmp(&db)
+            })
+            .copied();
+        let Some((x, y)) = nearest else { continue };
+        sources.push(LightSource {
+            position: [x as f32, 0.49, y as f32],
+            color: [
+                unit_channel(PORTAL_LIGHT_RGB[0]),
+                unit_channel(PORTAL_LIGHT_RGB[1]),
+                unit_channel(PORTAL_LIGHT_RGB[2]),
+            ],
+            intensity: PORTAL_LIGHT_INTENSITY,
+            radius: PORTAL_LIGHT_RADIUS_TILES,
+            flags: 0,
+        });
+    }
+
+    sources
+}
+
+/// Источники от сущностей: объекты и существа (порт `applyThingLight`).
+fn collect_entity_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSource> {
+    let mut sources = Vec::new();
+
+    if let Some(objects) = &kwd.objects {
+        for (_, object) in world.objects() {
+            let Some(definition) = objects.get(&object.object_id) else {
+                continue;
+            };
+            let light = definition.light;
+            let Some(color) = thing_light_color(&light, object.owner_id, true) else {
+                continue;
+            };
+            let player_coloured = is_player_coloured(&light, true);
+            let offset = to_jme_offset(light.pos);
+            sources.push(LightSource {
+                position: [
+                    object.position[0] + offset[0],
+                    object.position[1] + offset[1],
+                    object.position[2] + offset[2],
+                ],
+                color,
+                intensity: OBJECT_LIGHT_INTENSITY,
+                radius: thing_light_radius(&light, player_coloured),
+                flags: 0,
+            });
+        }
+    }
+
+    if let Some(creatures) = &kwd.creatures {
+        for (_, creature) in world.creatures() {
+            let Some(definition) = creatures.get(&creature.creature_id) else {
+                continue;
+            };
+            let light = definition.light;
+            let Some(color) = thing_light_color(&light, creature.owner_id, true) else {
+                continue;
+            };
+            let player_coloured = is_player_coloured(&light, true);
+            let offset = to_jme_offset(light.pos);
+            let position = creature.position();
+            sources.push(LightSource {
+                position: [
+                    position[0] + offset[0],
+                    position[1] + offset[1],
+                    position[2] + offset[2],
+                ],
+                color,
+                intensity: CREATURE_LIGHT_INTENSITY,
+                radius: thing_light_radius(&light, player_coloured),
+                flags: 0,
+            });
+        }
+    }
+
+    sources
+}
+
+/// Запечь освещение в вершинные цвета группы (fixed-function путь вместо
+/// `DkLighting/Vertex.vert`). Аддитивные батчи (пламя, эффекты) и tagged
+/// (у них цвет вершины не используется — ADD texturefactor) не трогаем.
+fn apply_lighting(
+    groups: &mut [SceneGroup],
+    fields: &[&LightField],
+    ambient: &AmbientGrid,
+) {
+    for group in groups.iter_mut() {
+        if group.alpha_additive || group.tagged {
+            continue;
+        }
+        for vertex in &mut group.vertices {
+            let alpha = ((vertex.color >> 24) & 0xff) as u8;
+            let point = [vertex.x, vertex.y, vertex.z];
+            let mut sum = ambient.at(point[0], point[2]);
+            for field in fields {
+                let contribution = field.contribution(point);
+                sum[0] += contribution[0];
+                sum[1] += contribution[1];
+                sum[2] += contribution[2];
+            }
+            let lit = soft_clamp(sum);
+            vertex.color = argb(
+                byte_channel(lit[0]),
+                byte_channel(lit[1]),
+                byte_channel(lit[2]),
+                alpha,
+            );
+        }
+    }
 }
 
 /// Пресет камеры GAME. Как в `PlayerCameraState.getCameraPresets`:
@@ -528,6 +1412,16 @@ fn build_scene(
     anim_time: f32,
     heart_construction: &DungeonHeartConstruction,
     camera_eye: [f32; 3],
+    ambient: &AmbientGrid,
+    // Свет, запекаемый в статику (статические источники + снимок
+    // объектных/сущностных на момент перестройки кэша).
+    // Комментарий к параметру (doc-комментарии у параметров запрещены).
+    baked_lights: &LightField,
+    // Только статические источники (террейн/факелы/порталы) — ими
+    // динамические модели освещаются каждый кадр.
+    static_lights: &LightField,
+    // Текущие источники сущностей (объекты/существа).
+    dynamic_lights: &LightField,
     part: ScenePart,
     creature_views: &CreatureViews,
 ) -> Scene {
@@ -841,14 +1735,14 @@ fn build_scene(
         if mesh_passes.is_empty() && !has_top {
             let y = if is_solid { 2.0 } else { 1.0 };
             let color = if tagged { tag_color(color) } else { color };
-            let key = (String::default(), false, false, false, false);
+            let key = (String::default(), false, false, false, tagged);
             let group_idx = *index_by_key.entry(key).or_insert_with(|| {
                 groups.push(SceneGroup {
                     texture: None,
                     alpha_blend: false,
                     alpha_additive: false,
                     double_sided: false,
-                    tagged: false,
+                    tagged,
                     vertices: Vec::new(),
                 });
                 groups.len() - 1
@@ -1298,6 +2192,14 @@ fn build_scene(
         has_animations = true;
     }
 
+    // R1: освещение. Dynamic-часть получает статические источники и текущие
+    // источники сущностей; статика — запечённый снимок (см. TODO выше).
+    let fields: &[&LightField] = match part {
+        ScenePart::Dynamic => &[static_lights, dynamic_lights],
+        _ => &[baked_lights],
+    };
+    apply_lighting(&mut groups, fields, ambient);
+
     // Порт очередей jME: непрозрачные батчи первыми, прозрачные — последними.
     groups.sort_by_key(|group| (group.alpha_blend, group.alpha_additive));
 
@@ -1347,6 +2249,14 @@ impl App {
             // каждый кадр: сердце анимировано, пламя — billboard.
             let static_rebuilt = self.static_scene.is_none() || self.static_phase != phase;
             if static_rebuilt {
+                // R1: ambient и источники света пересобираются вместе со
+                // статикой (террейн мог измениться).
+                self.ambient = AmbientGrid::from_world(world, &self.kwd);
+                let static_sources = collect_static_lights(world, &self.kwd);
+                self.static_lights = LightField::new(static_sources.clone());
+                let mut baked_sources = static_sources;
+                baked_sources.extend(collect_entity_lights(world, &self.kwd));
+                self.baked_lights = LightField::new(baked_sources);
                 let static_scene = build_scene(
                     world,
                     &self.kwd,
@@ -1355,12 +2265,18 @@ impl App {
                     self.anim_time,
                     &self.heart_construction,
                     self.camera.eye,
+                    &self.ambient,
+                    &self.baked_lights,
+                    &self.static_lights,
+                    &LightField::default(),
                     ScenePart::Static,
                     &self.creature_views,
                 );
                 self.static_scene = Some(static_scene);
                 self.static_phase = phase;
             }
+            // Текущие источники сущностей (двигаются каждый кадр).
+            let dynamic_lights = LightField::new(collect_entity_lights(world, &self.kwd));
             let dynamic = build_scene(
                 world,
                 &self.kwd,
@@ -1369,6 +2285,10 @@ impl App {
                 self.anim_time,
                 &self.heart_construction,
                 self.camera.eye,
+                &self.ambient,
+                &self.baked_lights,
+                &self.static_lights,
+                &dynamic_lights,
                 ScenePart::Dynamic,
                 &self.creature_views,
             );
@@ -2373,6 +3293,145 @@ mod tests {
     }
 
     #[test]
+    fn dk_falloff_matches_dk2_table() {
+        // F(n) = 0.25 + 16/n для 0<n<256; n-256 за пределами таблицы.
+        assert_eq!(dk_falloff(1.0), 16.25);
+        assert_eq!(dk_falloff(16.0), 1.25);
+        assert_eq!(dk_falloff(256.0), 0.0);
+        assert_eq!(dk_falloff(300.0), 44.0);
+        assert_eq!(dk_falloff(0.4), 1e6);
+        // Monotonic-вариант не имеет второго «яркого» плеча.
+        assert_eq!(dk_falloff_monotonic(256.0), 0.3125);
+        assert_eq!(dk_falloff_monotonic(0.4), 1e6);
+    }
+
+    fn test_light(position: [f32; 3], color: [f32; 3], intensity: f32, radius: f32) -> LightSource {
+        LightSource {
+            position,
+            color,
+            intensity,
+            radius,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn light_contribution_falls_off_with_distance() {
+        let light = test_light([0.0, 0.0, 0.0], [1.0, 0.5, 0.0], 1.0, 1.5);
+        // В самом источнике — полная насыпь (k клампится к 1).
+        assert_eq!(light_contribution(&light, [0.0, 0.0, 0.0]), [1.0, 0.5, 0.0]);
+        // Ровно на (radius + tail) — уже вне досягаемости.
+        assert_eq!(light_contribution(&light, [1.6, 0.0, 0.0]), [0.0, 0.0, 0.0]);
+        // 1.5 тайла: n=36, F=0.6944…, k=(2.56-2.25)*F/2.56 ≈ 0.08409.
+        let far = light_contribution(&light, [1.5, 0.0, 0.0]);
+        assert!((far[0] - 0.084092).abs() < 1e-4, "{far:?}");
+        assert!((far[1] - 0.042046).abs() < 1e-4, "{far:?}");
+        assert_eq!(far[2], 0.0);
+        // Интенсивность масштабирует вклад.
+        let dim = LightSource { intensity: 0.5, ..light };
+        let half = light_contribution(&dim, [1.5, 0.0, 0.0]);
+        assert!((half[0] - far[0] * 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn no_lights_means_no_light() {
+        // R1: без источников и без ambient всё чёрное.
+        let field = LightField::default();
+        assert_eq!(field.contribution([3.0, 1.0, 4.0]), [0.0, 0.0, 0.0]);
+        let ambient = AmbientGrid::default();
+        assert_eq!(ambient.at(3.0, 4.0), [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn thing_light_color_uses_flags_and_player_colour() {
+        use ok_assets::kwd::art::{light_flag, Color, Light};
+        let mut light = Light {
+            pos: [0.0; 3],
+            radius: 3.0,
+            flags: 0,
+            color: Color { red: 200, green: 100, blue: 50, alpha: 255 },
+        };
+        // Обычный цвет: каналы /255.
+        let color = thing_light_color(&light, 0, true).unwrap();
+        assert!((color[0] - 200.0 / 255.0).abs() < 1e-6);
+        assert!((color[2] - 50.0 / 255.0).abs() < 1e-6);
+
+        // COLOR_RED добавляет over-bright бонус 256.
+        light.flags = light_flag::COLOR_RED;
+        let color = thing_light_color(&light, 0, true).unwrap();
+        assert!((color[0] - 456.0 / 255.0).abs() < 1e-6);
+
+        // PLAYER_COLOURED: slot 3 = (230, 50, 50), пол max(32, c*p/255).
+        light.flags = light_flag::PLAYER_COLOURED;
+        let color = thing_light_color(&light, 3, true).unwrap();
+        // 200 * 230 / 255 = 180 (целочисленно, как в Java).
+        assert!((color[0] - 180.0 / 255.0).abs() < 1e-6);
+        assert!((color[1] - 32.0 / 255.0).abs() < 1e-6);
+        assert!((color[2] - 32.0 / 255.0).abs() < 1e-6);
+        // Без применения цвета владельца — исходный цвет.
+        let neutral = thing_light_color(&light, 3, false).unwrap();
+        assert!((neutral[0] - 200.0 / 255.0).abs() < 1e-6);
+
+        // Нулевой цвет = света нет (isLightEnabled).
+        light.color = Color { red: 0, green: 0, blue: 0, alpha: 255 };
+        assert!(thing_light_color(&light, 0, true).is_none());
+
+        // Радиус: 2/3 от файлового, для player-coloured — не больше 0.8.
+        light.color = Color { red: 1, green: 0, blue: 0, alpha: 255 };
+        light.flags = 0;
+        assert!((thing_light_radius(&light, false) - 2.0).abs() < 1e-6);
+        assert!((thing_light_radius(&light, true) - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn torch_light_uses_room_colour_or_defaults() {
+        // Чистая проверка формул цвета факела без мира: over-bright бонус и
+        // ограничение TORCH_MAX_CHANNEL.
+        let channel = |value: u8, flag: bool| -> u32 {
+            with_bonus(value as u32, flag, TORCH_OVER_BRIGHT_BONUS).min(TORCH_MAX_CHANNEL)
+        };
+        assert_eq!(channel(44, true), 299);
+        assert_eq!(channel(244, true), TORCH_MAX_CHANNEL); // 244+255 = 499 -> 300
+        assert_eq!(channel(0, false), 0);
+        // Нулевые каналы — сигнал «взять DEFAULT_TORCH_LIGHT_*».
+        assert_eq!(channel(0, false) + channel(0, false) + channel(0, false), 0);
+    }
+
+    #[test]
+    fn torch_edge_tint_reddens_the_edge() {
+        let color = [1.0, 1.0, 1.0];
+        let center = torch_edge_tint([1.0, 1.0, 1.0], color);
+        assert_eq!(center, [1.0, 1.0, 1.0]);
+        let edge = torch_edge_tint([0.25, 0.25, 0.25], color);
+        assert!(edge[0] > edge[1], "{edge:?}");
+        assert!(edge[1] > edge[2], "{edge:?}");
+    }
+
+    #[test]
+    fn ambient_grid_samples_bilinearly() {
+        let grid = AmbientGrid {
+            width: 2,
+            height: 1,
+            colors: vec![[255, 0, 0], [0, 255, 0]],
+        };
+        assert_eq!(grid.at(0.0, 0.0), [1.0, 0.0, 0.0]);
+        assert_eq!(grid.at(1.0, 0.0), [0.0, 1.0, 0.0]);
+        // На границе тайлов — 50/50.
+        let middle = grid.at(0.5, 0.0);
+        assert!((middle[0] - 0.5).abs() < 1e-6);
+        assert!((middle[1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn soft_clamp_compresses_only_above_knee() {
+        assert_eq!(soft_clamp([0.5, 0.2, 0.1]), [0.5, 0.2, 0.1]);
+        let clamped = soft_clamp([2.0, 1.0, 0.5]);
+        // Самая яркая компонента сжимается к 1.0, оттенок сохраняется.
+        assert!(clamped[0] < 1.0 && clamped[0] > 0.85);
+        assert!(clamped[0] > clamped[1] && clamped[1] > clamped[2]);
+    }
+
+    #[test]
     fn transparent_batches_sorted_far_to_near() {
         // R18: opaque в исходном порядке, Transparent — дальние раньше.
         let eye = [0.0, 0.0, 0.0];
@@ -2538,6 +3597,9 @@ pub fn run(
         world: None,
         simulation: None,
         creature_views: CreatureViews::default(),
+        ambient: AmbientGrid::default(),
+        static_lights: LightField::default(),
+        baked_lights: LightField::default(),
         anim_time: 0.0,
         heart_construction: DungeonHeartConstruction::new(0.0),
     };
