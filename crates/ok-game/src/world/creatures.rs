@@ -9,7 +9,10 @@ use ok_assets::kwd::KwdFile;
 
 use super::pay::misc_value;
 use super::research_work::AiState;
-use super::{DigWork, ResearchWork, World, WorldDoorId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
+use super::{
+    DigWork, GameEvent, GameEventType, ResearchWork, World, WorldDoorId, FLOOR_HEIGHT,
+    NEUTRAL_PLAYER_ID,
+};
 use crate::keeper::{GOOD_PLAYER_ID, KEEPER1_ID};
 use crate::movement::{
     distance_squared, max_speed, position_tile, Ground, Health, PathRetry, PlanePoint, Pose, Route,
@@ -782,11 +785,16 @@ impl World {
                 .then_some(WorldCreatureId(index))
         })?;
         let creature_id = self.creatures[id.0].creature_id;
+        let position = self.creatures[id.0].pose.position;
         // Порт `CreatureController.pickUpCreature`: статистика поднятий.
         self.player_stats_mut(player_id).creature_picked_up_id(creature_id);
         let creature = &mut self.creatures[id.0];
         creature.hand_carried = true;
         creature.navigation = None;
+        // `GameWorldController.pickUpEntity`: `PICKED_UP` о существе.
+        self.emit_game_event(
+            GameEvent::new(GameEventType::PickedUp).about_creature(id, creature_id, position),
+        );
         Some(id)
     }
 
@@ -1009,6 +1017,14 @@ impl World {
         }
         // Порт `CreatureController.dropCreature`: статистика сбросов.
         self.player_stats_mut(owner_id).creature_dropped_id(creature_id);
+        // `GameWorldController.drop`: `DROPPED` о существе на месте сброса.
+        self.emit_game_event(
+            GameEvent::new(GameEventType::Dropped).about_creature(
+                id,
+                creature_id,
+                [f32::from(tile.0), f32::from(tile.1)],
+            ),
+        );
         true
     }
 
@@ -1301,6 +1317,23 @@ impl World {
     /// `CreaturesController.leaveDungeon`: существо проваливается через портал
     /// и удаляется из мира. Золото оно уносит с собой, труп не остаётся.
     fn leave_dungeon(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+        // `CreaturesController.leaveDungeon`: `CREATURE_LEFT` своему
+        // хранителю. Вызванного Рогатого жнеца удаляют через
+        // `CreaturesController.createController(...).remove()`, без события.
+        let (owner_id, creature_id, summoned_reaper) = {
+            let creature = &self.creatures[id.0];
+            (
+                creature.owner_id,
+                creature.creature_id,
+                creature.summoned_reaper.is_some(),
+            )
+        };
+        if !summoned_reaper {
+            let mut event = GameEvent::new(GameEventType::CreatureLeft);
+            event.subject_kind = Some(super::ThingFlag::Creature);
+            event.subject_id = i32::from(creature_id);
+            self.emit_game_event(event.to_player(owner_id));
+        }
         self.remove_lair(id);
         let position = {
             let creature = &mut self.creatures[id.0];
@@ -1792,6 +1825,37 @@ mod tests {
         assert!(!creature.hand_carried());
     }
 
+    /// U34: подъём и сброс существа публикуют `PICKED_UP`/`DROPPED`.
+    #[test]
+    fn hand_pickup_and_drop_emit_events() {
+        use crate::world::GameEventEntity;
+
+        let (_kwd, mut world) = fixture();
+        let id = world.push_test_creature([2.0, 2.0], OWNER, false, true);
+        world.take_game_events();
+
+        assert_eq!(world.take_hand_creature_at((2, 2), OWNER), Some(id));
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::PickedUp);
+        assert_eq!(
+            events[0].entity,
+            Some(GameEventEntity::Creature(id))
+        );
+        assert_eq!(events[0].subject_id, 1);
+        assert_eq!(events[0].tile, Some((2, 2)));
+
+        assert!(world.drop_hand_creature_at_for_player(id, (2, 2), OWNER));
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::Dropped);
+        assert_eq!(
+            events[0].entity,
+            Some(GameEventEntity::Creature(id))
+        );
+        assert_eq!(events[0].tile, Some((2, 2)));
+    }
+
     /// C15/N2: падение завершается приземлением, снимает `CreatureFall` и
     /// переводит существо в `IDLE` (по умолчанию `stunDuration` = 0).
     #[test]
@@ -1823,6 +1887,7 @@ mod tests {
         let id = world.push_test_creature([2.0, 2.0], OWNER, false, true);
         // Порт `Leave.executeTask`: `new CreatureFall(PORTAL_DROP)`.
         world.creatures[id.0].falling = true;
+        world.take_game_events();
 
         for _ in 0..600 {
             world.tick_creature_fall(&kwd, STEERING_TICK);
@@ -1835,6 +1900,12 @@ mod tests {
         assert!(creature.removed);
         assert!(!creature.is_falling());
         assert!(world.creatures().all(|(other, _)| other != id));
+        // `CreaturesController.leaveDungeon`: событие только своему хранителю.
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::CreatureLeft);
+        assert_eq!(events[0].player, Some(OWNER));
+        assert_eq!(events[0].subject_id, 1);
     }
 
     /// C8: `getResearchPerTick` добавляет
