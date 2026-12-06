@@ -321,6 +321,43 @@ pub struct WorldObject {
     pub(crate) regeneration_time: Option<f64>,
 }
 
+/// Порт `Thing.ActionPoint`: waypoint'ы и цели скриптов.
+///
+/// Java `ActionPointTriggerControl` читает `start`/`end` (включительно) и
+/// `triggerId`; здесь те же данные хранятся в мире, чтобы экземплярное
+/// условие `AP_*` вычислялось по тайлам без повторного разбора KWD.
+#[derive(Debug, Clone, Default)]
+pub struct WorldActionPoint {
+    /// 0-based координаты, как `Thing.ActionPoint`.
+    pub start_x: i32,
+    pub start_y: i32,
+    pub end_x: i32,
+    pub end_y: i32,
+    pub wait_delay: u16,
+    pub flags: ok_assets::kwd::things::ActionPointFlag,
+    /// Корень триггера экземпляра (`Thing.ActionPoint.trigger_id`).
+    pub trigger_id: u16,
+    pub id: u8,
+    pub next_waypoint_id: u8,
+    pub name: String,
+}
+
+/// Порт `Thing.HeroParty`: партия героев уровня.
+///
+/// В мир существа партии пока не превращаются (`CREATE_HERO_PARTY` не
+/// реализован), поэтому хранится только описание и `trigger_id`; условия
+/// `PARTY_*`, которым нужны участники, остаются TODO.
+#[derive(Debug, Clone, Default)]
+pub struct WorldHeroParty {
+    pub trigger_id: u16,
+    pub party_id: u8,
+    pub name: String,
+    /// Число записей `hero_party_members` в KWD.
+    pub member_count: usize,
+    /// `PartyController.isCreated`; без спавна партии всегда `false`.
+    pub created: bool,
+}
+
 /// Порт `EntityInstance.getCoordinatesAsMatrix()`.
 #[derive(Debug, Clone)]
 pub struct RoomMatrix {
@@ -730,6 +767,14 @@ pub struct World {
     gold_work: HashMap<WorldCreatureId, dig_work::GoldWork>,
     /// Загруженные ловушки (`TrapsController`) в порядке `Thing.Trap`.
     traps: Vec<traps::WorldTrap>,
+    /// `triggerId` из `Thing.Object` по стабильному id объекта.
+    object_trigger_ids: BTreeMap<WorldObjectId, u16>,
+    /// `triggerId` из `Thing.Door`; порядок — порядок `Thing.Door` в KWD.
+    door_trigger_ids: Vec<(WorldDoorId, u16)>,
+    /// `Thing.ActionPoint` уровня (условия `AP_*`, `CREATE_HERO_PARTY`).
+    action_points: Vec<WorldActionPoint>,
+    /// `Thing.HeroParty` уровня (условия `PARTY_*`).
+    hero_parties: Vec<WorldHeroParty>,
     /// Летящие выстрелы (`ShotSystem`/`ShotsController`).
     shots: Vec<shots::WorldShot>,
     /// Знамена Призыва к оружию (`CallToArmsSystem`).
@@ -869,6 +914,10 @@ impl World {
             treasuries: treasury::Treasuries::default(),
             gold_work: HashMap::new(),
             traps: Vec::new(),
+            object_trigger_ids: BTreeMap::new(),
+            door_trigger_ids: Vec::new(),
+            action_points: Vec::new(),
+            hero_parties: Vec::new(),
             shots: Vec::new(),
             banners: Vec::new(),
             mana: mana::WorldMana::default(),
@@ -921,7 +970,10 @@ impl World {
         world.load_things_objects(kwd);
         world.construct_room_objects(kwd);
         world.load_doors(kwd);
+        world.load_door_trigger_ids(kwd);
         world.load_traps(kwd);
+        world.load_action_points(kwd);
+        world.load_hero_parties(kwd);
         world.load_creatures(kwd);
         // GameLoopManager: ManaCalculatorLogic создаётся после загрузки
         // объектов и существ и сразу видит все источники маны.
@@ -1178,6 +1230,44 @@ impl World {
         &self.traps
     }
 
+    /// `Thing.Object.trigger_id` для объекта карты (0/None — триггера нет).
+    pub fn object_trigger_id(&self, id: WorldObjectId) -> Option<u16> {
+        self.object_trigger_ids.get(&id).copied().filter(|&trigger| trigger != 0)
+    }
+
+    /// Все `Thing.Object.trigger_id` в порядке загрузки.
+    pub fn object_trigger_ids(&self) -> impl Iterator<Item = (WorldObjectId, u16)> + '_ {
+        self.object_trigger_ids
+            .iter()
+            .map(|(&id, &trigger)| (id, trigger))
+    }
+
+    /// `Thing.Door.trigger_id` для двери (None — триггера нет).
+    pub fn door_trigger_id(&self, id: WorldDoorId) -> Option<u16> {
+        self.door_trigger_ids
+            .iter()
+            .find_map(|&(candidate, trigger)| (candidate == id).then_some(trigger))
+    }
+
+    /// Все `Thing.Door.trigger_id` в порядке `Thing.Door`.
+    pub fn door_trigger_ids(&self) -> impl Iterator<Item = (WorldDoorId, u16)> + '_ {
+        self.door_trigger_ids.iter().copied()
+    }
+
+    /// Порт `LevelInfo.getActionPoints()` (`Thing.ActionPoint`).
+    pub fn action_points(&self) -> &[WorldActionPoint] {
+        &self.action_points
+    }
+
+    pub fn action_point(&self, index: usize) -> Option<&WorldActionPoint> {
+        self.action_points.get(index)
+    }
+
+    /// Порт `CreaturesController.getParties()` (`Thing.HeroParty`).
+    pub fn hero_parties(&self) -> &[WorldHeroParty] {
+        &self.hero_parties
+    }
+
     /// Летящие выстрелы (`ShotSystem`) в порядке создания.
     pub fn shots(&self) -> &[WorldShot] {
         &self.shots
@@ -1225,7 +1315,7 @@ impl World {
             } else {
                 None
             };
-            self.push_object(WorldObject {
+            let id = self.push_object(WorldObject {
                 object_id: object.object_id,
                 owner_id: object.player_id,
                 position: [
@@ -1241,6 +1331,93 @@ impl World {
                 damage: 0,
                 regeneration: object_regeneration(kwd, object.object_id),
                 regeneration_time: None,
+            });
+            // `Thing.Object.trigger_id`: корень триггера экземпляра.
+            if object.trigger_id != 0 {
+                self.object_trigger_ids.insert(id, object.trigger_id);
+            }
+        }
+    }
+
+    /// Привязать `Thing.Door.trigger_id` к загруженным дверям.
+    ///
+    /// Двери создаются в `WorldDoors` (модуль `doors`), но стабильный
+    /// `WorldDoorId` доступен через `doors_at`; дверь на тайле одна, поэтому
+    /// ключ — позиция + `door_id` + владелец. Как `DoorTriggerLogicController`,
+    /// храним только ненулевые корни в порядке `Thing.Door`.
+    fn load_door_trigger_ids(&mut self, kwd: &KwdFile) {
+        let Some(things) = &kwd.things else {
+            return;
+        };
+        let mut used: HashSet<WorldDoorId> = HashSet::new();
+        let mut bindings = Vec::new();
+        for thing in things {
+            let ok_assets::kwd::things::Thing::Door(door) = thing else {
+                continue;
+            };
+            if door.trigger_id == 0 {
+                continue;
+            }
+            let (Ok(x), Ok(y)) = (u16::try_from(door.pos_x), u16::try_from(door.pos_y)) else {
+                continue;
+            };
+            let candidate = self
+                .doors_at((x, y))
+                .find(|(id, live)| {
+                    !used.contains(id)
+                        && live.door_id == door.door_id
+                        && live.owner_id == door.player_id
+                })
+                .map(|(id, _)| id);
+            if let Some(id) = candidate {
+                used.insert(id);
+                bindings.push((id, door.trigger_id));
+            }
+        }
+        self.door_trigger_ids = bindings;
+    }
+
+    /// Порт `LevelInfo.getActionPoints()`: данные `Thing.ActionPoint`.
+    fn load_action_points(&mut self, kwd: &KwdFile) {
+        let Some(things) = &kwd.things else {
+            return;
+        };
+        for thing in things {
+            let ok_assets::kwd::things::Thing::ActionPoint(point) = thing else {
+                continue;
+            };
+            self.action_points.push(WorldActionPoint {
+                start_x: point.start_x,
+                start_y: point.start_y,
+                end_x: point.end_x,
+                end_y: point.end_y,
+                wait_delay: point.wait_delay,
+                flags: point.flags,
+                trigger_id: point.trigger_id,
+                id: point.id,
+                next_waypoint_id: point.next_waypoint_id,
+                name: point.name.clone(),
+            });
+        }
+    }
+
+    /// Порт `CreaturesController.getParties()`: описания `Thing.HeroParty`.
+    fn load_hero_parties(&mut self, kwd: &KwdFile) {
+        let Some(things) = &kwd.things else {
+            return;
+        };
+        for thing in things {
+            let ok_assets::kwd::things::Thing::HeroParty(party) = thing else {
+                continue;
+            };
+            self.hero_parties.push(WorldHeroParty {
+                trigger_id: party.trigger_id,
+                party_id: party.id,
+                name: party.name.clone(),
+                member_count: party.hero_party_members.len(),
+                // Партия создаётся действием `CREATE_HERO_PARTY`/спавном;
+                // в порте этого ещё нет.
+                created: false,
             });
         }
     }
