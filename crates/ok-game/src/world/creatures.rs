@@ -1,5 +1,6 @@
 //! Начальное состояние расставленных существ и управление движением.
 
+use ok_assets::kwd::catalog::TileConstruction;
 use ok_assets::kwd::creatures::{animation_type, creature_flag};
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::{thing_creature_flag, thing_creature_flag2, CreatureThing, Thing};
@@ -55,6 +56,27 @@ const FALL_GRAVITY: f32 = 2.0;
 /// `WorldUtils.DROP_HEIGHT`: `FLOOR_HEIGHT + 0.5 * TILE_HEIGHT` (тайл = 1).
 pub(super) const DROP_HEIGHT: f32 = FLOOR_HEIGHT + 0.5;
 
+/// Особый эффект сброса существа на тайл комнаты
+/// (`GameWorldController.dropCreature`, Java 1388-1545).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropRoomEffect {
+    /// Обычная земля или комната без особых правил.
+    None,
+    /// Бассейн Храма: существо приносится в жертву. `SacrificeController`
+    /// не портирован, поэтому сброс отклоняется (TODO в вызове).
+    Sacrifice,
+    /// Тюрьма или Комната Пыток: существо становится пленником/пытаемым,
+    /// падение не начинается. `imprisoned == false` означает пытки.
+    Captive { control_id: u8, imprisoned: bool },
+    /// Центр своего Портала: существо уходит из подземелья
+    /// (`CreatureFall(PORTAL_DROP)`).
+    Portal,
+    /// Яма Арены: `CombatPitFighter`, контроль переходит хранителю Арены.
+    PitFighter { control_id: u8 },
+    /// Своя тюрьма: пленник освобождается и сбрасывается обычным падением.
+    ReleasePrisoner,
+}
+
 /// Только состояние при загрузке; не FSM `CreatureAi`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreatureCondition {
@@ -72,6 +94,9 @@ pub struct WorldCreature {
     pub(super) control_id: u8,
     /// `CreatureImprisoned`: существо в тюрьме чужого хранителя.
     pub(super) imprisoned: bool,
+    /// `CreatureTortured` в упрощённом виде: устройства пыток
+    /// (`RoomTortureeControl`) не портированы, поэтому хранится только статус.
+    pub(super) tortured: bool,
     /// `Interaction.slappable` (`CreatureFlag.CAN_BE_SLAPPED`).
     pub(super) can_be_slapped: bool,
     /// `CreatureFlag.IS_IMMUNE_TO_TURNCOAT`.
@@ -270,6 +295,17 @@ impl WorldCreature {
     /// Компонент `CreatureImprisoned`.
     pub fn is_imprisoned(&self) -> bool {
         self.imprisoned
+    }
+
+    /// Упрощённый компонент `CreatureTortured` (устройства пыток не
+    /// портированы, см. `GameWorldController.java:1429-1443`).
+    pub fn is_tortured(&self) -> bool {
+        self.tortured
+    }
+
+    /// `CombatPitFighter`: существо сброшено в яму Арены.
+    pub fn is_combat_pit_fighter(&self) -> bool {
+        self.combat_pit_fighter
     }
 
     /// `Interaction.slappable`.
@@ -503,6 +539,7 @@ impl World {
                 // переводит под контроль держателя (`CreatureImprisoned`).
                 control_id: owner,
                 imprisoned: false,
+                tortured: false,
                 can_be_slapped: def.has_flag(creature_flag::CAN_BE_SLAPPED),
                 immune_to_turncoat: def.has_flag(creature_flag::IS_IMMUNE_TO_TURNCOAT),
                 turncoat: None,
@@ -682,6 +719,84 @@ impl World {
         false
     }
 
+    /// Комната и её определение под тайлом (порт `roomController` из
+    /// `GameWorldController.dropCreature`).
+    fn room_at_tile(
+        &self,
+        tile: (u16, u16),
+    ) -> Option<(&super::RoomInstance, &ok_assets::kwd::catalog::Room)> {
+        let state = self.tile(tile.0, tile.1)?;
+        let room = self.rooms.get(state.room_id? as usize)?;
+        let definition = self
+            .hand_catalog
+            .room_defs_by_terrain
+            .get(&room.terrain_id)?;
+        Some((room, definition))
+    }
+
+    /// Особый эффект сброса (`GameWorldController.dropCreature`, Java
+    /// 1399-1449). Порядок проверок повторяет оригинал: Храм, Портал,
+    /// плен/пытки, Арена.
+    fn drop_room_effect(
+        &self,
+        tile: (u16, u16),
+        creature_owner_id: u8,
+        creature_id: u8,
+        worker: bool,
+    ) -> DropRoomEffect {
+        let Some((room, definition)) = self.room_at_tile(tile) else {
+            return DropRoomEffect::None;
+        };
+        // Порт `roomController instanceof TempleController && isSacrificePool`.
+        if definition.name.eq_ignore_ascii_case("Temple")
+            && room.inside_coordinates().contains(&tile)
+        {
+            return DropRoomEffect::Sacrifice;
+        }
+        // Порт `ThreeByThreeController.isLeavingDungeon`: только середина
+        // собственного Портала, и бесы остаются в подземелье.
+        let imp = self.hand_catalog.imp_creature_id == Some(creature_id);
+        if definition.tile_construction == TileConstruction::ThreeByThree
+            && !imp
+            && room.owner_id == creature_owner_id
+            && room.center() == Some((i32::from(tile.0), i32::from(tile.1)))
+        {
+            return DropRoomEffect::Portal;
+        }
+        // Порт `getCaptiveState`: TORTUREE проверяется раньше PRISONER.
+        if definition.name.eq_ignore_ascii_case("Torture Chamber") {
+            // Своего беса Комната Пыток не пытает.
+            if imp && room.owner_id == creature_owner_id {
+                return DropRoomEffect::None;
+            }
+            return DropRoomEffect::Captive {
+                control_id: room.owner_id,
+                imprisoned: false,
+            };
+        }
+        if definition.name.eq_ignore_ascii_case("Prison")
+            && room.inside_coordinates().contains(&tile)
+        {
+            if room.owner_id != creature_owner_id {
+                return DropRoomEffect::Captive {
+                    control_id: room.owner_id,
+                    imprisoned: true,
+                };
+            }
+            return DropRoomEffect::ReleasePrisoner;
+        }
+        // Порт `CombatPitController.addFighter`: рабочие не дерутся.
+        if definition.name.eq_ignore_ascii_case("Combat Pit")
+            && !worker
+            && room.inside_coordinates().contains(&tile)
+        {
+            return DropRoomEffect::PitFighter {
+                control_id: room.owner_id,
+            };
+        }
+        DropRoomEffect::None
+    }
+
     /// Сбросить существо из руки на тайл карты. Владелец — локальный игрок.
     pub fn drop_hand_creature_at(&mut self, id: WorldCreatureId, tile: (u16, u16)) -> bool {
         self.drop_hand_creature_at_for_player(id, tile, KEEPER1_ID as u8)
@@ -713,19 +828,85 @@ impl World {
         }
         let owner_id = creature.owner_id;
         let creature_id = creature.creature_id;
+        // Порт `GameWorldController.dropCreature`: особые комнаты — Храм,
+        // Портал, Тюрьма/Пытки, Арена.
+        let effect = self.drop_room_effect(tile, owner_id, creature_id, worker);
+        if effect == DropRoomEffect::Sacrifice {
+            // TODO(U7): GameWorldController.java:1400-1403 — `SacrificeController`
+            // не портирован, поэтому сброс в бассейн Храма отклоняется.
+            return false;
+        }
+
         let creature = &mut self.creatures[id.0];
         creature.pose.position = [f32::from(tile.0), f32::from(tile.1)];
         creature.hand_carried = false;
-        // Порт `GameWorldController.dropCreature`: сброс не телепортирует —
-        // позиция поднимается на `DROP_HEIGHT`, а `CreatureFall(DROPPED)`
-        // роняет существо с оглушением на приземлении.
-        creature.fall = Some(CreatureFall {
-            fall_type: FallType::Dropped,
-            height: DROP_HEIGHT,
-        });
-        creature.falling = true;
         creature.fall_recovery = None;
         creature.stop_navigation();
+        match effect {
+            DropRoomEffect::Sacrifice => unreachable!("checked above"),
+            // Порт `tortureOrImprisonment`: без падения, на полу комнаты.
+            DropRoomEffect::Captive {
+                control_id,
+                imprisoned,
+            } => {
+                creature.falling = false;
+                creature.fall = None;
+                creature.control_id = control_id;
+                creature.imprisoned = imprisoned;
+                // TODO(U7): GameWorldController.java:1429-1443 — устройств пыток
+                // (`RoomTortureeControl`) в Rust нет, храним только статус.
+                creature.tortured = !imprisoned;
+                creature.combat_pit_fighter = false;
+            }
+            // Порт `ThreeByThreeController.isLeavingDungeon` +
+            // `CreatureFall(PORTAL_DROP)`: проваливается и уходит из мира
+            // (удаление — существующий C6 в `tick_creature_fall`).
+            DropRoomEffect::Portal => {
+                creature.control_id = owner_id;
+                creature.fall = Some(CreatureFall {
+                    fall_type: FallType::PortalDrop,
+                    height: DROP_HEIGHT,
+                });
+                creature.falling = true;
+            }
+            // Порт `CombatPitController.addFighter`: флаг бойца и контроль
+            // хранителя Арены; падение обычное (`DROPPED`).
+            DropRoomEffect::PitFighter { control_id } => {
+                // TODO(U7): GameWorldController.java:1448 — система боёв Арены
+                // (`CombatPitFighter`/`CombatPitController`) не портирована.
+                creature.combat_pit_fighter = true;
+                creature.control_id = control_id;
+                creature.fall = Some(CreatureFall {
+                    fall_type: FallType::Dropped,
+                    height: DROP_HEIGHT,
+                });
+                creature.falling = true;
+            }
+            // Своя тюрьма: освобождение (порт не-пленного ветвления
+            // `getCaptiveState` + `Owner(ownerId, ownerId)`).
+            DropRoomEffect::ReleasePrisoner => {
+                creature.imprisoned = false;
+                creature.tortured = false;
+                creature.control_id = owner_id;
+                creature.combat_pit_fighter = false;
+                creature.fall = Some(CreatureFall {
+                    fall_type: FallType::Dropped,
+                    height: DROP_HEIGHT,
+                });
+                creature.falling = true;
+            }
+            DropRoomEffect::None => {
+                // Обычная земля/комната: контроль возвращается владельцу,
+                // `CreatureFall(DROPPED)` роняет существо с оглушением.
+                creature.control_id = owner_id;
+                creature.combat_pit_fighter = false;
+                creature.fall = Some(CreatureFall {
+                    fall_type: FallType::Dropped,
+                    height: DROP_HEIGHT,
+                });
+                creature.falling = true;
+            }
+        }
         // Порт `CreatureController.dropCreature`: статистика сбросов.
         self.player_stats_mut(owner_id).creature_dropped_id(creature_id);
         true
@@ -1125,6 +1306,7 @@ impl World {
             owner_id,
             control_id: owner_id,
             imprisoned: false,
+            tortured: false,
             can_be_slapped: true,
             immune_to_turncoat: false,
             turncoat: None,

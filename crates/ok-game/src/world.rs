@@ -46,6 +46,8 @@ mod mana;
 mod map_info;
 mod traps;
 pub use traps::WorldTrap;
+mod shots;
+pub use shots::{ShotSource, WorldShot};
 mod mood;
 pub use mood::{
     CreatureMood, REASON_GENERAL, REASON_NO_FOOD, REASON_NO_LAIR, REASON_NO_PAY, REASON_NO_WORK, REASON_OTHER,
@@ -644,6 +646,9 @@ struct HandCatalog {
     /// `Regeneration` из каталога (у золота их обычно нет).
     gold_health: Option<Health>,
     gold_regeneration: i32,
+    /// `Creature.creatureId` беса (`kwdFile.getImp()`), нужен правилам
+    /// сброса в Портал/Пытки без `KwdFile` в сигнатуре.
+    imp_creature_id: Option<u8>,
 }
 
 impl HandCatalog {
@@ -662,6 +667,7 @@ impl HandCatalog {
             room_defs_by_terrain: kwd.rooms_by_terrain_id.clone().unwrap_or_default(),
             gold_health: object_health(kwd, OBJECT_GOLD_ID),
             gold_regeneration: object_regeneration(kwd, OBJECT_GOLD_ID),
+            imp_creature_id: kwd.imp().map(|imp| imp.creature_id),
         }
     }
 
@@ -724,6 +730,8 @@ pub struct World {
     gold_work: HashMap<WorldCreatureId, dig_work::GoldWork>,
     /// Загруженные ловушки (`TrapsController`) в порядке `Thing.Trap`.
     traps: Vec<traps::WorldTrap>,
+    /// Летящие выстрелы (`ShotSystem`/`ShotsController`).
+    shots: Vec<shots::WorldShot>,
     /// Знамена Призыва к оружию (`CallToArmsSystem`).
     banners: Vec<Option<call_to_arms::WorldBanner>>,
     /// `ManaCalculatorLogic` и контроллеры маны хранителей.
@@ -861,6 +869,7 @@ impl World {
             treasuries: treasury::Treasuries::default(),
             gold_work: HashMap::new(),
             traps: Vec::new(),
+            shots: Vec::new(),
             banners: Vec::new(),
             mana: mana::WorldMana::default(),
             research_only: false,
@@ -1167,6 +1176,11 @@ impl World {
     /// Загруженные ловушки в порядке `Thing.Trap` (`TrapsController`).
     pub fn traps(&self) -> &[WorldTrap] {
         &self.traps
+    }
+
+    /// Летящие выстрелы (`ShotSystem`) в порядке создания.
+    pub fn shots(&self) -> &[WorldShot] {
+        &self.shots
     }
 
     fn push_object(&mut self, object: WorldObject) -> WorldObjectId {
@@ -2895,5 +2909,273 @@ mod tests {
             PLAYER
         ));
         assert_eq!(gold_piles_on(&world, (0, 0)), vec![150]);
+    }
+
+    // ---- U7: сброс существа в особые места ----
+
+    const PORTAL: u8 = 20;
+    const PRISON: u8 = 21;
+    const TEMPLE: u8 = 22;
+    const TORTURE: u8 = 23;
+    const PIT: u8 = 24;
+
+    /// 16×10: обычная земля и комнаты Portal (3×3), Prison, Temple, Pit
+    /// (5×5) и Torture Chamber (3×3). Все комнаты своей земли.
+    fn special_drop_world() -> (KwdFile, World) {
+        let width = 16;
+        let height = 10;
+        let layout = |x: u16, y: u16| -> (u8, u8) {
+            if x <= 2 && y <= 2 {
+                (PORTAL, PLAYER)
+            } else if (4..=8).contains(&x) && y <= 4 {
+                (PRISON, PLAYER)
+            } else if (10..=14).contains(&x) && y <= 4 {
+                (TEMPLE, PLAYER)
+            } else if x <= 2 && (4..=6).contains(&y) {
+                (TORTURE, PLAYER)
+            } else if (4..=8).contains(&x) && (5..=9).contains(&y) {
+                (PIT, PLAYER)
+            } else {
+                (LAND, PLAYER)
+            }
+        };
+
+        let mut tiles = Vec::with_capacity(width as usize * height as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let (terrain_id, player_id) = layout(x, y);
+                tiles.push(Tile {
+                    terrain_id,
+                    player_id,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                });
+            }
+        }
+
+        let room_terrain = |terrain_id: u8| {
+            terrain(
+                terrain_id,
+                terrain_flag::OWNABLE | terrain_flag::ROOM | terrain_flag::ATTACKABLE,
+                terrain_id,
+                ROCK,
+            )
+        };
+        let terrains: BTreeMap<u8, Terrain> = [
+            (LAND, terrain(LAND, terrain_flag::OWNABLE | terrain_flag::ATTACKABLE, LAND, ROCK)),
+            (PORTAL, room_terrain(PORTAL)),
+            (PRISON, room_terrain(PRISON)),
+            (TEMPLE, room_terrain(TEMPLE)),
+            (TORTURE, room_terrain(TORTURE)),
+            (PIT, room_terrain(PIT)),
+        ]
+        .into_iter()
+        .collect();
+
+        let rooms: BTreeMap<u8, Room> = [
+            (
+                PORTAL,
+                Room {
+                    room_id: 1,
+                    name: "Portal".into(),
+                    terrain_id: PORTAL,
+                    tile_construction: TileConstruction::ThreeByThree,
+                    flags: room_flag::PLACEABLE_ON_LAND,
+                    ..Room::default()
+                },
+            ),
+            (
+                PRISON,
+                Room {
+                    room_id: 11,
+                    name: "Prison".into(),
+                    terrain_id: PRISON,
+                    tile_construction: TileConstruction::DoubleQuad,
+                    flags: room_flag::PLACEABLE_ON_LAND,
+                    ..Room::default()
+                },
+            ),
+            (
+                TEMPLE,
+                Room {
+                    room_id: 14,
+                    name: "Temple".into(),
+                    terrain_id: TEMPLE,
+                    tile_construction: TileConstruction::DoubleQuad,
+                    flags: room_flag::PLACEABLE_ON_LAND,
+                    ..Room::default()
+                },
+            ),
+            (
+                TORTURE,
+                Room {
+                    room_id: 13,
+                    name: "Torture Chamber".into(),
+                    terrain_id: TORTURE,
+                    tile_construction: TileConstruction::Normal,
+                    flags: room_flag::PLACEABLE_ON_LAND,
+                    ..Room::default()
+                },
+            ),
+            (
+                PIT,
+                Room {
+                    room_id: 17,
+                    name: "Combat Pit".into(),
+                    terrain_id: PIT,
+                    tile_construction: TileConstruction::DoubleQuad,
+                    flags: room_flag::PLACEABLE_ON_LAND,
+                    ..Room::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        let kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: 30,
+                ..LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: u32::from(width),
+                height: u32::from(height),
+                tiles,
+            }),
+            terrain_tiles: Some(terrains),
+            rooms_by_terrain_id: Some(rooms),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[PLAYER, OTHER]).expect("world");
+        (kwd, world)
+    }
+
+    /// Существо в руке, сброшенное в клетку чужой тюрьмы, становится
+    /// пленником: `imprisoned`, `controlId` — владелец комнаты.
+    #[test]
+    fn prison_drop_imprisons_enemy_creature() {
+        let (_kwd, mut world) = special_drop_world();
+        let prisoner = world.push_test_creature([0.0, 0.0], OTHER, false, true);
+        world.creatures[prisoner.0].hand_carried = true;
+
+        assert!(world.drop_hand_creature_at_for_player(prisoner, (6, 2), PLAYER));
+
+        let creature = world.creature(prisoner).expect("creature");
+        assert!(creature.is_imprisoned());
+        assert_eq!(creature.control_id(), PLAYER);
+        assert!(!creature.is_falling());
+        assert!(!creature.is_tortured());
+    }
+
+    /// Своя тюрьма пленника освобождает: `imprisoned` снят, контроль
+    /// возвращён владельцу (`Owner(ownerId, ownerId)`).
+    #[test]
+    fn prison_drop_of_own_creature_releases_control() {
+        let (_kwd, mut world) = special_drop_world();
+        let prisoner = world.push_test_creature([0.0, 0.0], PLAYER, false, true);
+        world.creatures[prisoner.0].hand_carried = true;
+        world.creatures[prisoner.0].imprisoned = true;
+        world.creatures[prisoner.0].control_id = OTHER;
+
+        assert!(world.drop_hand_creature_at_for_player(prisoner, (6, 2), PLAYER));
+
+        let creature = world.creature(prisoner).expect("creature");
+        assert!(!creature.is_imprisoned());
+        assert_eq!(creature.control_id(), PLAYER);
+    }
+
+    /// Центр своего Портала — `CreatureFall(PORTAL_DROP)`, существо
+    /// проваливается и удаляется из мира (C6).
+    #[test]
+    fn portal_center_drop_falls_through_and_removes_creature() {
+        let (kwd, mut world) = special_drop_world();
+        let id = world.push_test_creature([0.0, 0.0], PLAYER, false, true);
+        world.creatures[id.0].hand_carried = true;
+
+        assert!(world.drop_hand_creature_at_for_player(id, (1, 1), PLAYER));
+        let creature = world.creature(id).expect("creature");
+        assert!(creature.is_falling());
+        assert_eq!(
+            creature.fall.map(|fall| fall.fall_type),
+            Some(super::creatures::FallType::PortalDrop)
+        );
+
+        for _ in 0..600 {
+            world.tick_creature_fall(&kwd, 0.1);
+            if world.creature(id).expect("creature").removed {
+                break;
+            }
+        }
+        assert!(world.creature(id).expect("creature").removed);
+    }
+
+    /// Бассейн Храма: `SacrificeController` не портирован, поэтому сброс
+    /// отклоняется и существо остаётся в руке (TODO на Java 1400-1403).
+    #[test]
+    fn temple_pool_drop_is_refused() {
+        let (_kwd, mut world) = special_drop_world();
+        let id = world.push_test_creature([0.0, 0.0], PLAYER, false, true);
+        world.creatures[id.0].hand_carried = true;
+
+        assert!(!world.drop_hand_creature_at_for_player(id, (12, 2), PLAYER));
+        let creature = world.creature(id).expect("creature");
+        assert!(creature.hand_carried());
+        assert!(!creature.is_imprisoned());
+        assert!(!creature.is_tortured());
+    }
+
+    /// Комната Пыток: статус `tortured` и контроль владельца комнаты
+    /// (устройства пыток не портированы, TODO на Java 1429-1443).
+    #[test]
+    fn torture_room_drop_sets_tortured_status() {
+        let (_kwd, mut world) = special_drop_world();
+        let id = world.push_test_creature([0.0, 0.0], OTHER, false, true);
+        world.creatures[id.0].hand_carried = true;
+
+        assert!(world.drop_hand_creature_at_for_player(id, (1, 5), PLAYER));
+
+        let creature = world.creature(id).expect("creature");
+        assert!(creature.is_tortured());
+        assert!(!creature.is_imprisoned());
+        assert_eq!(creature.control_id(), PLAYER);
+        assert!(!creature.is_falling());
+    }
+
+    /// Арена: флаг `CombatPitFighter` и контроль хранителя ямы; падение
+    /// обычное (система боёв Арены пока TODO на Java 1448).
+    #[test]
+    fn combat_pit_drop_marks_fighter() {
+        let (_kwd, mut world) = special_drop_world();
+        let id = world.push_test_creature([0.0, 0.0], OTHER, false, true);
+        world.creatures[id.0].hand_carried = true;
+
+        assert!(world.drop_hand_creature_at_for_player(id, (6, 7), PLAYER));
+
+        let creature = world.creature(id).expect("creature");
+        assert!(creature.is_combat_pit_fighter());
+        assert_eq!(creature.control_id(), PLAYER);
+        assert!(creature.is_falling());
+    }
+
+    /// Обычная земля не трогает особые ветки: обычное падение, контроль
+    /// владельца, без плена/пыток/арены.
+    #[test]
+    fn normal_land_drop_does_not_hit_special_branches() {
+        let (_kwd, mut world) = special_drop_world();
+        let id = world.push_test_creature([0.0, 0.0], PLAYER, false, true);
+        world.creatures[id.0].hand_carried = true;
+
+        assert!(world.drop_hand_creature_at_for_player(id, (9, 7), PLAYER));
+
+        let creature = world.creature(id).expect("creature");
+        assert!(creature.is_falling());
+        assert_eq!(
+            creature.fall.map(|fall| fall.fall_type),
+            Some(super::creatures::FallType::Dropped)
+        );
+        assert!(!creature.is_imprisoned());
+        assert!(!creature.is_tortured());
+        assert!(!creature.is_combat_pit_fighter());
+        assert_eq!(creature.control_id(), PLAYER);
     }
 }
