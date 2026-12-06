@@ -29,8 +29,8 @@
 //!
 //! Не перенесено: удержание знамени в руке хранителя (в Rust нет руки),
 //! выбор доступного тайла комнаты под знаменем (используется сам тайл),
-//! анимационные состояния `ObjectViewState` и игровые события
-//! `CALL_TO_ARMS`/`CALL_TO_ARMS_UNREACHABLE`.
+//! анимационные состояния `ObjectViewState` и событие `CALL_TO_ARMS`
+//! (`CALL_TO_ARMS_UNREACHABLE` публикуется из `call_to_arms_update`).
 
 use ok_assets::kwd::art::{ArtResource, ArtResourceData};
 use ok_assets::kwd::catalog2::{
@@ -42,7 +42,10 @@ use ok_assets::kwd::KwdFile;
 
 use super::combat::java_distance;
 use super::pay::misc_value;
-use super::{AiState, CreatureCondition, World, WorldCreatureId, NEUTRAL_PLAYER_ID};
+use super::{
+    AiState, CreatureCondition, GameEvent, GameEventType, World, WorldCreatureId,
+    NEUTRAL_PLAYER_ID,
+};
 use crate::navigation::{room_accessible, JavaRandom, Point};
 
 /// `ObjectsController.OBJECT_CALL_TO_ARMS_ID`.
@@ -331,6 +334,12 @@ impl World {
                     | super::CreatureOrder::Unavailable
                     | super::CreatureOrder::WaitingForRetry
             ) {
+                // `CreatureController.heedCallToArms`: пути к знамени нет
+                // (`createNavigation` вернул true) — событие владельцу.
+                let owner_id = self.creatures[id.0].owner_id;
+                self.emit_game_event(
+                    GameEvent::new(GameEventType::CallToArmsUnreachable).to_player(owner_id),
+                );
                 self.change_state(kwd, id, def, AiState::Idle, now, rng);
             }
         }
