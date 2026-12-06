@@ -166,8 +166,7 @@ impl TextureCache {
     }
 
     /// Декодированные пиксели (ARGB u32) по имени ресурса; возвращает клон.
-    pub fn get(&self, name: &str) -> Option<(u32, u32, Vec<u32>)> {
-        {
+    pub fn get(&self, name: &str) -> Option<(u32, u32, Vec<u32>)> {        {
             let decoded = self.decoded.borrow();
             if let Some((w, h, px)) = decoded.get(name) {
                 return Some((*w, *h, px.clone()));
@@ -187,6 +186,15 @@ impl TextureCache {
             .borrow_mut()
             .insert(name.to_string(), out.clone());
         Some(out)
+    }
+
+    /// Добавить сгенерированную текстуру (например, собранный `UnitFlower`).
+    /// Имя должно быть уникальным и неизменным: рендер кэширует D3D-текстуру
+    /// по этому имени.
+    pub fn put(&self, name: &str, width: u32, height: u32, pixels: Vec<u32>) {
+        self.decoded
+            .borrow_mut()
+            .insert(name.to_string(), (width, height, pixels));
     }
 
     pub fn len(&self) -> usize {

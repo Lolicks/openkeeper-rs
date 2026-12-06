@@ -2008,132 +2008,191 @@ fn flower_point(
     ]
 }
 
+/// Квад UnitFlower: 0.5×0.5 мира, UV как в `UnitFlowerControl.createMesh`
+/// (низ-лево 0,1 … верх-право 1,0).
 fn push_flower_quad(
     vertices: &mut Vec<Vertex>,
     center: [f32; 3],
     right: [f32; 3],
     up: [f32; 3],
-    cx: f32,
-    cy: f32,
-    half_width: f32,
-    half_height: f32,
+    half: f32,
     color: u32,
 ) {
-    let p = |dx: f32, dy: f32| {
-        let point = flower_point(
-            center,
-            right,
-            up,
-            cx + dx * half_width,
-            cy + dy * half_height,
-        );
+    let at = |dx: f32, dy: f32, u: f32, v: f32| {
+        let point = flower_point(center, right, up, dx * half, dy * half);
         Vertex {
             x: point[0],
             y: point[1],
             z: point[2],
             color,
-            u: 0.0,
-            v: 0.0,
+            u,
+            v,
         }
     };
-    vertices.extend([p(-1.0, -1.0), p(1.0, -1.0), p(1.0, 1.0)]);
-    vertices.extend([p(-1.0, -1.0), p(1.0, 1.0), p(-1.0, 1.0)]);
+    vertices.extend([
+        at(-1.0, -1.0, 0.0, 1.0),
+        at(1.0, -1.0, 1.0, 1.0),
+        at(1.0, 1.0, 1.0, 0.0),
+    ]);
+    vertices.extend([
+        at(-1.0, -1.0, 0.0, 1.0),
+        at(1.0, 1.0, 1.0, 0.0),
+        at(-1.0, 1.0, 0.0, 0.0),
+    ]);
 }
 
-/// Сегмент кольца между углами `a0`/`a1` (радиусы `inner`/`outer`).
-fn push_flower_arc(
-    vertices: &mut Vec<Vertex>,
-    center: [f32; 3],
-    right: [f32; 3],
-    up: [f32; 3],
-    inner: f32,
-    outer: f32,
-    a0: f32,
-    a1: f32,
-    color: u32,
-) {
-    let at = |radius: f32, angle: f32| {
-        let point = flower_point(center, right, up, radius * angle.cos(), radius * angle.sin());
-        Vertex {
-            x: point[0],
-            y: point[1],
-            z: point[2],
-            color,
-            u: 0.0,
-            v: 0.0,
-        }
-    };
-    let (i0, i1, o0, o1) = (at(inner, a0), at(inner, a1), at(outer, a0), at(outer, a1));
-    vertices.extend([i0, o0, o1]);
-    vertices.extend([i0, o1, i1]);
-}
-
-fn push_flower_disc(
-    vertices: &mut Vec<Vertex>,
-    center: [f32; 3],
-    right: [f32; 3],
-    up: [f32; 3],
-    radius: f32,
-    color: u32,
-) {
-    const SEGMENTS: usize = 16;
-    let at = |angle: f32| {
-        let point = flower_point(center, right, up, radius * angle.cos(), radius * angle.sin());
-        Vertex {
-            x: point[0],
-            y: point[1],
-            z: point[2],
-            color,
-            u: 0.0,
-            v: 0.0,
-        }
-    };
-    let hub = Vertex {
-        x: center[0],
-        y: center[1],
-        z: center[2],
-        color,
-        u: 0.0,
-        v: 0.0,
-    };
-    for i in 0..SEGMENTS {
-        let a0 = std::f32::consts::TAU * i as f32 / SEGMENTS as f32;
-        let a1 = std::f32::consts::TAU * (i + 1) as f32 / SEGMENTS as f32;
-        vertices.extend([hub, at(a0), at(a1)]);
+/// Билинейный сэмпл ARGB-текстуры, как `texture2D` на GPU. Координаты в
+/// [0,1], `v` — сверху вниз (как у D3D-текстуры).
+fn flower_sample(pixels: &[u32], width: u32, height: u32, u: f32, v: f32) -> [f32; 4] {
+    if width == 0 || height == 0 {
+        return [0.0; 4];
     }
+    let x = (u * width as f32 - 0.5).clamp(0.0, (width - 1) as f32);
+    let y = (v * height as f32 - 0.5).clamp(0.0, (height - 1) as f32);
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let channel = |pixel: u32, shift: u32| ((pixel >> shift) & 0xff) as f32 / 255.0;
+    let read = |xx: u32, yy: u32| {
+        let pixel = pixels[(yy * width + xx) as usize];
+        [
+            channel(pixel, 16),
+            channel(pixel, 8),
+            channel(pixel, 0),
+            channel(pixel, 24),
+        ]
+    };
+    let p00 = read(x0, y0);
+    let p10 = read(x1, y0);
+    let p01 = read(x0, y1);
+    let p11 = read(x1, y1);
+    std::array::from_fn(|c| {
+        let top = p00[c] + (p10[c] - p00[c]) * fx;
+        let bottom = p01[c] + (p11[c] - p01[c]) * fx;
+        top + (bottom - top) * fy
+    })
 }
 
-/// Цвет кольца здоровья: полное — зелёное, пустое — красное.
-fn flower_health_color(index: u8) -> u32 {
-    match index {
-        0 => argb(60, 220, 60, 220),
-        1 => argb(150, 220, 40, 220),
-        2 => argb(230, 220, 40, 220),
-        3 => argb(240, 150, 30, 220),
-        4 => argb(240, 80, 40, 220),
-        _ => argb(200, 40, 40, 220),
+/// `finalColor = src + dst * (1 - src.a)` из `UnitFlower.frag`.
+fn flower_over(src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
+    std::array::from_fn(|c| src[c] + dst[c] * (1.0 - src[3]))
+}
+
+fn flower_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Порт `UnitFlower.frag`: центр `SL-XX` кладётся первым, кольцо `H-0N`
+/// поверх него, результат умножается на цвет игрока, затем дуга опыта
+/// вычитает 0.2. Текстуры — оригинальные `GUI/moods/*` из EngineTextures.
+///
+/// Результат собирается один раз на комбинацию (здоровье, иконка, цвет,
+/// шаг опыта) и кладётся в `TextureCache`; рендер лениво создаёт из него
+/// D3D-текстуру.
+fn compose_unit_flower(
+    textures: &TextureCache,
+    health_index: u8,
+    icon: Option<&str>,
+    color: [u8; 3],
+    experience: f32,
+) -> Option<String> {
+    let health_name = format!("GUI/moods/H-0{health_index}");
+    let (health_width, health_height, health_pixels) = textures.get(&health_name)?;
+    let center = icon.and_then(|name| textures.get(name));
+    let bucket = (experience.clamp(0.0, 1.0) * 127.0).round() as u8;
+    let experience = f32::from(bucket) / 127.0;
+    let name = format!(
+        "__unit_flower/{health_index}/{}/{r:02x}{g:02x}{b:02x}/{bucket}",
+        icon.unwrap_or("-"),
+        r = color[0],
+        g = color[1],
+        b = color[2],
+    );
+    if textures.get(&name).is_some() {
+        return Some(name);
     }
+    let size = 64u32;
+    let tint = [
+        f32::from(color[0]) / 255.0,
+        f32::from(color[1]) / 255.0,
+        f32::from(color[2]) / 255.0,
+    ];
+    let mut pixels = vec![0u32; (size * size) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let u = (x as f32 + 0.5) / size as f32;
+            let v = (y as f32 + 0.5) / size as f32;
+            // Центр и кольцо сэмплируются из центральной половины квада.
+            let uc = (u - 0.5) * 2.0 + 0.5;
+            let vc = (v - 0.5) * 2.0 + 0.5;
+            let mut final_color = [0.0f32; 4];
+            if (0.0..=1.0).contains(&uc) && (0.0..=1.0).contains(&vc) {
+                if let Some((w, h, px)) = &center {
+                    let sample = flower_sample(px, *w, *h, uc, 1.0 - vc);
+                    final_color = flower_over(sample, final_color);
+                }
+                let sample = flower_sample(&health_pixels, health_width, health_height, uc, 1.0 - vc);
+                final_color = flower_over(sample, final_color);
+            }
+            for channel in 0..3 {
+                final_color[channel] *= tint[channel];
+            }
+            // Дуга опыта (`EXPERIENCE` в шейдере).
+            let p = [2.0 * u - 1.0, 2.0 * v - 1.0];
+            let distance = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            let radius = 0.33f32;
+            let arc = 1.0 - experience;
+            let mut angle = p[0].atan2(p[1]) * (1.0 / std::f32::consts::PI) * 0.5 - 0.5;
+            angle -= angle.floor();
+            let width = 1.0 / size as f32;
+            let circle = flower_smoothstep(radius + width, radius - width, distance);
+            let segment = if arc >= angle { 1.0 } else { 0.0 };
+            let covered = if arc >= 1.0 { 1.0 } else { segment };
+            if circle * covered == 1.0 {
+                for channel in 0..3 {
+                    final_color[channel] -= 0.2;
+                }
+            }
+            let to_byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+            pixels[(y * size + x) as usize] = (to_byte(final_color[3]) << 24)
+                | (to_byte(final_color[0]) << 16)
+                | (to_byte(final_color[1]) << 8)
+                | to_byte(final_color[2]);
+        }
+    }
+    textures.put(&name, size, size, pixels);
+    Some(name)
 }
 
-/// R22: цветок над существом. Java использует текстуры `H-0N`/`SL-XX`;
-/// в порте GUI-текстур нет, поэтому кольцо здоровья и деления уровня
-/// собраны из квадов с вершинными цветами.
+/// R22: цветок над существом — порт `CreatureFlowerControl`/`UnitFlowerControl`:
+/// билборд с оригинальными текстурами `H-0N` и `SL-XX`, тонированный цветом
+/// владельца.
 fn append_flower(
     groups: &mut Vec<SceneGroup>,
     index_by_key: &mut HashMap<BatchKey, usize>,
+    textures: &TextureCache,
     center: [f32; 3],
     camera_eye: [f32; 3],
     owner: [u8; 3],
     health_index: u8,
-    level_pips: u8,
-    selected: bool,
+    level: u8,
+    experience: f32,
 ) {
-    // `tagged` не даёт `apply_lighting` перекрасить цветок; alpha_blend
-    // ставит его в прозрачную очередь поверх существ.
-    let key = (String::default(), true, false, true, true);
+    let icon = format!("GUI/moods/SL-{level:02}");
+    let Some(texture) = compose_unit_flower(textures, health_index, Some(&icon), owner, experience)
+    else {
+        return;
+    };
+    // `tagged` исключает цветок из освещения сцены; текстура уже содержит
+    // итоговый цвет (умножение на цвет игрока сделано при сборке).
+    let key = (texture.clone(), true, false, true, true);
     let group_idx = *index_by_key.entry(key).or_insert_with(|| {
         groups.push(SceneGroup {
-            texture: None,
+            texture: Some(texture),
             alpha_blend: true,
             alpha_additive: false,
             double_sided: true,
@@ -2142,71 +2201,16 @@ fn append_flower(
         });
         groups.len() - 1
     });
-    let vertices = &mut groups[group_idx].vertices;
     let (right, up) = billboard_axes(center, camera_eye);
-
-    // Выделение — приоритетное кольцо снаружи.
-    if selected {
-        const RING_SEGMENTS: usize = 32;
-        for i in 0..RING_SEGMENTS {
-            let a0 = std::f32::consts::TAU * i as f32 / RING_SEGMENTS as f32;
-            let a1 = std::f32::consts::TAU * (i + 1) as f32 / RING_SEGMENTS as f32;
-            push_flower_arc(
-                vertices,
-                center,
-                right,
-                up,
-                0.30,
-                0.34,
-                a0,
-                a1,
-                argb(255, 255, 255, 235),
-            );
-        }
-    }
-
-    // Кольцо здоровья: 5 сегментов, `health_index` 0 — все заполнены.
-    let filled = creature_view::FLOWER_HEALTH_SEGMENTS.saturating_sub(health_index);
-    let color = flower_health_color(health_index);
-    if filled > 0 {
-        let segment = std::f32::consts::TAU / f32::from(creature_view::FLOWER_HEALTH_SEGMENTS);
-        let gap = segment * 0.08;
-        for i in 0..filled {
-            let a0 = f32::from(i) * segment + gap;
-            let a1 = f32::from(i + 1) * segment - gap;
-            push_flower_arc(vertices, center, right, up, 0.17, 0.27, a0, a1, color);
-        }
-    }
-
-    // Центр — цвет владельца; деления уровня рисуются поверх.
-    push_flower_disc(
-        vertices,
+    // `createMesh(0.5f, 0.5f)`: полуразмер 0.25.
+    push_flower_quad(
+        &mut groups[group_idx].vertices,
         center,
         right,
         up,
-        0.15,
-        argb(owner[0], owner[1], owner[2], 235),
+        0.25,
+        0xffff_ffff,
     );
-    if level_pips > 0 {
-        let pip_width = 0.016;
-        let pip_gap = 0.006;
-        let total = f32::from(level_pips) * pip_width + f32::from(level_pips - 1) * pip_gap;
-        let start = -total / 2.0 + pip_width / 2.0;
-        for i in 0..level_pips {
-            let x = start + f32::from(i) * (pip_width + pip_gap);
-            push_flower_quad(
-                vertices,
-                center,
-                right,
-                up,
-                x,
-                -0.045,
-                pip_width / 2.0,
-                0.011,
-                argb(255, 255, 255, 235),
-            );
-        }
-    }
 }
 
 /// R22: показать цветок выбранным/раненым/недееспособным существам.
@@ -2214,6 +2218,7 @@ fn append_creature_flowers(
     groups: &mut Vec<SceneGroup>,
     index_by_key: &mut HashMap<BatchKey, usize>,
     world: &ok_game::World,
+    textures: &TextureCache,
     camera_eye: [f32; 3],
 ) {
     for (_, creature) in world.visible_creatures() {
@@ -2232,20 +2237,29 @@ fn append_creature_flowers(
         if !creature_view::flower_visible(selected, damaged, impaired) {
             continue;
         }
+        // `CreatureFlowerControl.getHeight`: центр квада на высоте существа
+        // (меш `createMesh` центрирован по y на `getHeight()`).
         let center = [
             creature.pose.position[0],
-            creature.position()[1] + creature.height + 0.25,
+            creature.position()[1] + creature.height,
             creature.pose.position[1],
         ];
+        let experience = if creature.experience_to_next_level > 0 {
+            (creature.experience as f32 / creature.experience_to_next_level as f32)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         append_flower(
             groups,
             index_by_key,
+            textures,
             center,
             camera_eye,
             player_color(creature.owner_id),
             creature_view::flower_health_index(health.current, health.maximum),
-            creature_view::flower_level_pips(creature.level),
-            selected,
+            creature.level,
+            experience,
         );
     }
 }
@@ -3237,12 +3251,16 @@ fn build_scene(
             }
         }
         // R22: UnitFlower — билборд здоровья/уровня над существом.
-        append_creature_flowers(
-            &mut groups,
-            &mut index_by_key,
-            world,
-            camera_eye,
-        );
+        // Без кеша текстур оригинала цветок не из чего собрать.
+        if let Some(textures) = textures {
+            append_creature_flowers(
+                &mut groups,
+                &mut index_by_key,
+                world,
+                textures,
+                camera_eye,
+            );
+        }
         // R26: частицы эффектов — билборды с вершинным цветом.
         append_effect_particles(
             &mut groups,

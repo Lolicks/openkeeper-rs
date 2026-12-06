@@ -1005,9 +1005,12 @@ impl Renderer {
                                 device.SetTexture(0, None).ok();
                             }
                         }
-                        // При текущем белом освещении Flat.frag для тега
-                        // сводится к насыщенному сложению diffuse + TintOverlay.
-                        let tagged = batch.tagged && tex.is_some();
+                        // Tagged-батч без текстуры — цветная заливка
+                        // выделения через TFACTOR. UnitFlower тоже tagged
+                        // (его нельзя освещать сценой), но у него есть
+                        // текстура: её модулируем диффузом, а не складываем
+                        // с цветом выделения.
+                        let tagged = batch.tagged && tex.is_none();
                         device.SetTextureStageState(0, D3DTSS_COLOROP,
                             if tagged { D3DTOP_ADD.0 } else { D3DTOP_MODULATE.0 } as u32).ok();
                         device.SetTextureStageState(0, D3DTSS_COLORARG2,
