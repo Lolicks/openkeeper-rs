@@ -1005,6 +1005,14 @@ impl Renderer {
                                 device.SetTexture(0, None).ok();
                             }
                         }
+                        // R22: UnitFlower в Java создан с
+                        // `setDepthTest(false)` — цветок всегда поверх мира.
+                        device
+                            .SetRenderState(
+                                D3DRS_ZENABLE,
+                                if batch.tagged { FALSE.0 as u32 } else { TRUE.0 as u32 },
+                            )
+                            .ok();
                         // Tagged-батч без текстуры — цветная заливка
                         // выделения через TFACTOR. UnitFlower тоже tagged
                         // (его нельзя освещать сценой), но у него есть
