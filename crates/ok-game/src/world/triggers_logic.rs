@@ -17,6 +17,9 @@
 //!   `PLAYER_ROOM_SLABS`, `PLAYER_DOORS`, `PLAYER_TRAPS`,
 //!   `PLAYER_KEEPER_SPELL`, `PLAYER_KILLED`.
 //!
+//! Условия-события игрока: `PLAYER_CREATURE_PICKED_UP`, `PLAYER_CREATURE_DROPPED`
+//! и `PLAYER_CREATURE_SLAPPED` читают `PlayerStatsControl` (`PlayerTriggerControl.java:257-291`).
+//!
 //! Действия: `SET_OBJECTIVE`, `FLAG`, `INITIALIZE_TIMER`, `SET_TIME_LIMIT`,
 //! `DISPLAY_TEXT_STRING`, `PLAY_SPEECH`, `ALTER_TERRAIN_TYPE`,
 //! `CHANGE_ROOM_OWNER`, `MAKE_HUNGRY`, `SHOW_HEALTH_FLOWER`,
@@ -29,7 +32,9 @@
 //! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
+use ok_assets::kwd::creatures::Creature;
 use ok_assets::kwd::triggers::{
     action_type, comparison_type, target_type, Trigger, UserData,
 };
@@ -37,8 +42,10 @@ use ok_assets::kwd::KwdFile;
 
 use crate::game_timer::GameTimer;
 use crate::movement::position_tile;
+use crate::player_stats::PlayerStatsControl;
 use crate::world::{
-    CreatureCondition, WorldActionPoint, WorldCreatureId, WorldDoorId, WorldObjectId,
+    CreatureCondition, GameEvent, GameEventEntity, GameEventListener, GameEventListenerRef,
+    GameEventType, WorldActionPoint, WorldCreatureId, WorldDoorId, WorldObjectId,
     NEUTRAL_PLAYER_ID,
 };
 use crate::World;
@@ -199,6 +206,10 @@ pub(crate) struct PlayerSnapshot {
     traps: BTreeMap<u8, i32>,
     /// `PlayerSpellControl.isAvailable`: id заклинания → обнаружено.
     spells: BTreeMap<u8, bool>,
+    /// Порт `PlayerStatsControl`: поднятия/сбросы/шлепки существ
+    /// (`PlayerTriggerControl.java:257-291`). Копия на такт, чтобы условия
+    /// читались без мира.
+    stats: PlayerStatsControl,
 }
 
 impl PlayerSnapshot {
@@ -235,6 +246,43 @@ impl PlayerSnapshot {
     fn spell_available(&self, spell_id: u8) -> bool {
         self.spells.get(&spell_id).copied().unwrap_or(false)
     }
+
+    /// Порт `PlayerStatsControl.hasPickedUp()` / `hasPickedUp(Creature)`.
+    /// `creature_id == 0` — любое существо.
+    fn has_picked_up(&self, creature_id: u8) -> bool {
+        if creature_id == 0 {
+            self.stats.has_picked_up()
+        } else {
+            self.stats.has_picked_up_creature(&creature_key(creature_id))
+        }
+    }
+
+    /// Порт `PlayerStatsControl.hasDropped()` / `hasDropped(Creature)`.
+    fn has_dropped(&self, creature_id: u8) -> bool {
+        if creature_id == 0 {
+            self.stats.has_dropped()
+        } else {
+            self.stats.has_dropped_creature(&creature_key(creature_id))
+        }
+    }
+
+    /// Порт `PlayerStatsControl.hasSlapped()` / `hasSlapped(Creature)`.
+    fn has_slapped(&self, creature_id: u8) -> bool {
+        if creature_id == 0 {
+            self.stats.has_slapped()
+        } else {
+            self.stats.has_slapped_creature(&creature_key(creature_id))
+        }
+    }
+}
+
+/// `PlayerStatsControl` хранит `Creature` по `creatureId` (`Creature.equals`
+/// сравнивает только id), поэтому для запроса достаточно заглушки.
+fn creature_key(creature_id: u8) -> Creature {
+    Creature {
+        creature_id,
+        ..Creature::default()
+    }
 }
 
 /// Все данные мира, которые читают условия триггеров в одном такте.
@@ -249,7 +297,12 @@ pub(crate) struct TriggerSnapshot {
 }
 
 impl TriggerSnapshot {
-    fn capture(kwd: &KwdFile, world: &World, pay_day: bool) -> Self {
+    fn capture(
+        kwd: &KwdFile,
+        world: &World,
+        pay_day: bool,
+        hand_stats: &BTreeMap<u8, PlayerStatsControl>,
+    ) -> Self {
         let imp_id = kwd.imp().map(|imp| imp.creature_id);
         let mut player_ids: Vec<u8> = world.players.iter().copied().collect();
         player_ids.sort_unstable();
@@ -269,6 +322,10 @@ impl TriggerSnapshot {
             } else if world.player_is_destroyed(player_id) {
                 player.destroyed = true;
             }
+
+            // `PlayerController.getStatsControl`: поднятия/сбросы/шлепки
+            // (`PlayerStatsControl` пополняется из событий руки U34).
+            player.stats = hand_stats.get(&player_id).cloned().unwrap_or_default();
 
             // `PlayerCreatureControl`: трупы до распада ещё входят в набор,
             // но удалённые (`removed`) — уже нет.
@@ -804,14 +861,30 @@ impl TriggerControl {
                 }
                 // `PlayerTriggerControl.java:252-255`: события раздаются
                 // `onEnemyBreached`/`onDungeonBreached`, а не опросом.
+                // TODO(Java PlayerTriggerControl.java:93-126): в порте нет
+                // `GameEventType` для breach'ей и нет публичной подписки:
+                // поля `World.on_dungeon_breach`/`on_enemy_breach` приватны,
+                // сеттеров у `World` нет.
                 target_type::PLAYER_DUNGEON_BREACHED
                 | target_type::PLAYER_ENEMY_BREACHED => return false,
-                // `PlayerTriggerControl.java:257-303`: статистики поднятий/
-                // бросков/шлепков в мире пока нет.
-                target_type::PLAYER_CREATURE_PICKED_UP
-                | target_type::PLAYER_CREATURE_DROPPED
-                | target_type::PLAYER_CREATURE_SLAPPED
-                | target_type::PLAYER_CREATURE_SACKED => return false,
+                // `PlayerTriggerControl.java:257-267`: `hasPickedUp[Creature]`
+                // из `PlayerStatsControl` (пополняется `take_hand_creature_at`).
+                target_type::PLAYER_CREATURE_PICKED_UP => {
+                    let creature_id = data_u16(data, "creatureId") as u8;
+                    return player.is_some_and(|p| p.has_picked_up(creature_id));
+                }
+                // `PlayerTriggerControl.java:269-279`: `hasDropped[Creature]`.
+                target_type::PLAYER_CREATURE_DROPPED => {
+                    let creature_id = data_u16(data, "creatureId") as u8;
+                    return player.is_some_and(|p| p.has_dropped(creature_id));
+                }
+                // `PlayerTriggerControl.java:281-291`: `hasSlapped[Creature]`.
+                target_type::PLAYER_CREATURE_SLAPPED => {
+                    let creature_id = data_u16(data, "creatureId") as u8;
+                    return player.is_some_and(|p| p.has_slapped(creature_id));
+                }
+                // `PlayerTriggerControl.java:293-294`: Java всегда false.
+                target_type::PLAYER_CREATURE_SACKED => return false,
                 // `PlayerTriggerControl.java:295-304`: счётчик мебели комнат
                 // (`getRoomFurnitureCount`) не перенесён.
                 target_type::PLAYER_ROOM_FURNITURE => return false,
@@ -1442,6 +1515,28 @@ fn compare_f32(target: f32, comparison: Option<u8>, value: f32) -> bool {
     }
 }
 
+/// Слушатель шины `U34` для условий руки. Java-условия
+/// `PLAYER_CREATURE_PICKED_UP`/`_DROPPED`/`_SLAPPED` читают
+/// `PlayerStatsControl`, который пополняют `GameWorldController` и
+/// `SlapSystem`; в порте статистики нет публичного чтения, поэтому события
+/// `PICKED_UP`/`DROPPED`/`SLAPPED` копятся здесь и разбираются в такте
+/// триггеров по владельцу существа.
+#[derive(Debug, Default)]
+pub(crate) struct HandEventRecorder {
+    events: Vec<GameEvent>,
+}
+
+impl GameEventListener for HandEventRecorder {
+    fn on_game_event(&mut self, event: &GameEvent) {
+        if matches!(
+            event.event_type,
+            GameEventType::PickedUp | GameEventType::Dropped | GameEventType::Slapped
+        ) {
+            self.events.push(event.clone());
+        }
+    }
+}
+
 /// Порт `TriggerControl` для уровня и `PlayerTriggerLogicController` для
 /// игроков. Держит общее `LevelInfo` (флаги/таймеры/лимит/счёт) и очередь
 /// событий.
@@ -1465,6 +1560,12 @@ pub struct TriggerSystem {
     /// Суммарный `PlayerStatsControl.getPayDays` на прошлом такте: рост
     /// означает событие `LEVEL_PAY_DAY`.
     pay_days_seen: Option<i64>,
+    /// Накопитель событий руки (шина U34).
+    hand_events: Arc<Mutex<HandEventRecorder>>,
+    /// Слушатель `hand_events` зарегистрирован в `World`.
+    hand_listener_added: bool,
+    /// Собственный порт `PlayerStatsControl` по хранителям.
+    hand_stats: BTreeMap<u8, PlayerStatsControl>,
 }
 
 impl TriggerSystem {
@@ -1499,6 +1600,16 @@ impl TriggerSystem {
         // в `AbstractThingTriggerLogicController.processTick`.
         self.sync_new_instances(kwd, world);
 
+        // Шина `U34`: события руки публикуются мировой логикой до такта
+        // триггеров, поэтому подписываемся один раз и разбираем накопленное.
+        if !self.hand_listener_added {
+            let concrete: Arc<Mutex<HandEventRecorder>> = Arc::clone(&self.hand_events);
+            let listener: GameEventListenerRef = concrete;
+            world.add_game_event_listener(listener);
+            self.hand_listener_added = true;
+        }
+        self.drain_hand_events(world);
+
         // `LEVEL_PAY_DAY` — событие: день выплаты прошёл, если счётчик
         // `payDays` вырос с прошлого такта. На первом такте события нет.
         let pay_days: i64 = world
@@ -1508,7 +1619,7 @@ impl TriggerSystem {
             .sum();
         let pay_day = self.pay_day_event(pay_days);
 
-        let snapshot = TriggerSnapshot::capture(kwd, world, pay_day);
+        let snapshot = TriggerSnapshot::capture(kwd, world, pay_day, &self.hand_stats);
         let state = &mut self.state;
         let events = &mut self.events;
         for control in &mut self.controls {
@@ -1516,6 +1627,30 @@ impl TriggerSystem {
         }
         for control in &mut self.instance_controls {
             control.update(state, game_time, &snapshot, kwd, world, events);
+        }
+    }
+
+    /// Разобрать события руки в `PlayerStatsControl` по владельцу существа
+    /// (как `GameWorldController.pickUp/drop` и `SlapSystem` в Java).
+    fn drain_hand_events(&mut self, world: &World) {
+        let mut recorder = self
+            .hand_events
+            .lock()
+            .expect("hand event recorder mutex poisoned");
+        for event in recorder.events.drain(..) {
+            let Some(GameEventEntity::Creature(id)) = event.entity else {
+                continue;
+            };
+            let Some(creature) = world.creature(id) else {
+                continue;
+            };
+            let stats = self.hand_stats.entry(creature.owner_id).or_default();
+            match event.event_type {
+                GameEventType::PickedUp => stats.creature_picked_up_id(creature.creature_id),
+                GameEventType::Dropped => stats.creature_dropped_id(creature.creature_id),
+                GameEventType::Slapped => stats.creature_slapped_id(creature.creature_id),
+                _ => {}
+            }
         }
     }
 
@@ -2842,5 +2977,222 @@ mod tests {
                 "available={available}"
             );
         }
+    }
+
+    // ---- Условия-события игрока (U26) --------------------------------------
+
+    /// Снимок игрока 3 со статистикой поднятий/сбросов/шлепков.
+    fn stats_snapshot(stats: PlayerStatsControl) -> TriggerSnapshot {
+        with_player(
+            3,
+            PlayerSnapshot {
+                stats,
+                ..PlayerSnapshot::default()
+            },
+        )
+    }
+
+    /// `PlayerTriggerControl.java:257-267`: `PLAYER_CREATURE_PICKED_UP` —
+    /// `hasPickedUp()` для `creatureId == 0`, иначе `hasPickedUp(Creature)`.
+    #[test]
+    fn player_creature_picked_up_condition_reads_stats() {
+        let mut stats = PlayerStatsControl::new();
+        stats.creature_picked_up_id(1);
+        let snapshot = stats_snapshot(stats);
+
+        assert!(player_condition(
+            target_type::PLAYER_CREATURE_PICKED_UP,
+            None,
+            3,
+            &[],
+            &snapshot
+        ));
+        assert!(player_condition(
+            target_type::PLAYER_CREATURE_PICKED_UP,
+            None,
+            3,
+            &[("creatureId", 1)],
+            &snapshot
+        ));
+        assert!(!player_condition(
+            target_type::PLAYER_CREATURE_PICKED_UP,
+            None,
+            3,
+            &[("creatureId", 2)],
+            &snapshot
+        ));
+        assert!(
+            !player_condition(
+                target_type::PLAYER_CREATURE_PICKED_UP,
+                None,
+                4,
+                &[],
+                &snapshot
+            ),
+            "статистика другого игрока"
+        );
+        assert!(!player_condition(
+            target_type::PLAYER_CREATURE_PICKED_UP,
+            None,
+            3,
+            &[],
+            &TriggerSnapshot::default()
+        ));
+    }
+
+    /// `PlayerTriggerControl.java:269-279`: `PLAYER_CREATURE_DROPPED`.
+    #[test]
+    fn player_creature_dropped_condition_reads_stats() {
+        let mut stats = PlayerStatsControl::new();
+        stats.creature_dropped_id(1);
+        let snapshot = stats_snapshot(stats);
+
+        assert!(player_condition(
+            target_type::PLAYER_CREATURE_DROPPED,
+            None,
+            3,
+            &[],
+            &snapshot
+        ));
+        assert!(player_condition(
+            target_type::PLAYER_CREATURE_DROPPED,
+            None,
+            3,
+            &[("creatureId", 1)],
+            &snapshot
+        ));
+        assert!(!player_condition(
+            target_type::PLAYER_CREATURE_DROPPED,
+            None,
+            3,
+            &[("creatureId", 2)],
+            &snapshot
+        ));
+        assert!(!player_condition(
+            target_type::PLAYER_CREATURE_DROPPED,
+            None,
+            4,
+            &[],
+            &snapshot
+        ));
+    }
+
+    /// `PlayerTriggerControl.java:281-291`: `PLAYER_CREATURE_SLAPPED`.
+    #[test]
+    fn player_creature_slapped_condition_reads_stats() {
+        let mut stats = PlayerStatsControl::new();
+        stats.creature_slapped_id(1);
+        let snapshot = stats_snapshot(stats);
+
+        assert!(player_condition(
+            target_type::PLAYER_CREATURE_SLAPPED,
+            None,
+            3,
+            &[],
+            &snapshot
+        ));
+        assert!(player_condition(
+            target_type::PLAYER_CREATURE_SLAPPED,
+            None,
+            3,
+            &[("creatureId", 1)],
+            &snapshot
+        ));
+        assert!(!player_condition(
+            target_type::PLAYER_CREATURE_SLAPPED,
+            None,
+            3,
+            &[("creatureId", 2)],
+            &snapshot
+        ));
+        assert!(!player_condition(
+            target_type::PLAYER_CREATURE_SLAPPED,
+            None,
+            4,
+            &[],
+            &snapshot
+        ));
+    }
+
+    /// `PlayerTriggerControl.java:293-294`: `PLAYER_CREATURE_SACKED` в Java
+    /// всегда false, даже при непустой статистике.
+    #[test]
+    fn player_creature_sacked_condition_is_always_false_like_java() {
+        let mut stats = PlayerStatsControl::new();
+        stats.creature_slapped_id(1);
+        stats.creature_picked_up_id(1);
+        stats.creature_dropped_id(1);
+        let snapshot = stats_snapshot(stats);
+
+        assert!(!player_condition(
+            target_type::PLAYER_CREATURE_SACKED,
+            None,
+            3,
+            &[],
+            &snapshot
+        ));
+    }
+
+    /// Шина `U34`: `take_hand_creature_at` публикует `PICKED_UP`, слушатель
+    /// `TriggerSystem` превращает его в `PlayerStatsControl`, и условие
+    /// `PLAYER_CREATURE_PICKED_UP` открывает ветку игрока.
+    #[test]
+    fn picked_up_event_feeds_player_trigger_condition() {
+        use ok_assets::kwd::catalog::Player;
+        use ok_assets::kwd::creatures::creature_flag;
+
+        let mut kwd = creature_instance_kwd(
+            vec![
+                generic(
+                    1,
+                    target_type::PLAYER_CREATURE_PICKED_UP,
+                    None,
+                    REPEAT_ALWAYS,
+                    0,
+                    2,
+                    &[("creatureId", 0)],
+                ),
+                text_action(2, 0, 99),
+            ],
+            0,
+            0,
+        );
+        kwd.creatures
+            .as_mut()
+            .expect("creatures")
+            .get_mut(&1)
+            .expect("creature")
+            .flags |= creature_flag::CAN_BE_PICKED_UP;
+        kwd.players = Some(
+            [(
+                3,
+                Player {
+                    player_id: 3,
+                    trigger_id: 1,
+                    ..Player::default()
+                },
+            )]
+            .into(),
+        );
+
+        let mut world = build_world(&kwd, &[3]);
+        let mut system = TriggerSystem::new();
+        // Первый такт регистрирует слушателя шины.
+        system.tick(&kwd, &mut world, 0.0, 1.0);
+        assert!(system.events().is_empty());
+
+        world
+            .take_hand_creature_at((0, 0), 3)
+            .expect("существо поднято");
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(
+            system.take_events(),
+            vec![TriggerEvent::DisplayTextString {
+                text_id: 99,
+                trigger_id: 2
+            }]
+        );
     }
 }
