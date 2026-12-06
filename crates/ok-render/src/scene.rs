@@ -326,6 +326,16 @@ struct App {
     /// Отладка: абсолютная высота камеры (приближение).
     zoom: Option<f32>,
     last_frame: Instant,
+    /// Профилирование (OK_PROFILE=1): fps и время секций.
+    profile: bool,
+    prof_frames: u32,
+    prof_rebuild: f64,
+    prof_static: f64,
+    prof_dynamic: f64,
+    prof_static_verts: usize,
+    prof_dynamic_verts: usize,
+    prof_render: f64,
+    prof_last: Instant,
     world: Option<ok_game::World>,
     simulation: Option<LevelSimulation>,
     creature_views: CreatureViews,
@@ -344,6 +354,8 @@ struct App {
     effects: EffectSystem,
     /// Поле деформации рельефа (`deform::Deformer`): вершины сцены и контур.
     deformer: Option<Deformer>,
+    /// Кэш статического освещения динамических вершин (см. `StaticLightCache`).
+    light_cache: StaticLightCache,
 }
 
 /// Вершина: XYZ + цвет + UV (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1).
@@ -745,32 +757,96 @@ fn torch_edge_tint(contribution: [f32; 3], color: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Кэш статической части освещения для Dynamic-сцены.
+///
+/// Статическое поле (террейн/факелы/порталы) меняется только при перестройке
+/// статики, а большинство динамических вершин (двери, ловушки, объекты с
+/// анимированной текстурой, вода) стоят в мире на месте. Поэтому вклад
+/// статики+ambient кэшируется по точной позиции вершины (побитовое
+/// сравнение — никакой интерполяции), а вклад движущихся источников
+/// сущностей считается каждый кадр. Результат совпадает с полным расчётом
+/// один-в-один.
+#[derive(Debug, Clone, Default)]
+struct StaticLightCache {
+    positions: Vec<[f32; 3]>,
+    sums: Vec<[f32; 3]>,
+}
+
 /// Набор источников с равномерной сеткой по тайлам 1×1, чтобы не
 /// перебирать все источники на каждую вершину.
 #[derive(Debug, Clone, Default)]
 struct LightField {
     sources: Vec<LightSource>,
+    /// Для каждой клетки — индексы всех источников, которые могут задеть
+    /// любую точку этой клетки. Источник разложен по всем клеткам в
+    /// пределах своего радиуса на этапе построения, поэтому на вершину
+    /// достаточно одного обращения к сетке вместо обхода `(2r+1)²` клеток.
     grid: HashMap<(i32, i32), Vec<usize>>,
-    max_radius: f32,
+    /// Источники с аномально большим радиусом, которые дорого раскладывать
+    /// по клеткам; они проверяются на каждой вершине как раньше.
+    wide: Vec<usize>,
 }
 
 impl LightField {
     fn new(sources: Vec<LightSource>) -> Self {
         let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-        let mut max_radius: f32 = 0.0;
+        let mut wide = Vec::new();
         for (index, light) in sources.iter().enumerate() {
-            max_radius = max_radius.max(light.radius);
-            grid.entry((
-                light.position[0].floor() as i32,
-                light.position[2].floor() as i32,
-            ))
-            .or_default()
-            .push(index);
+            // Источник, который заведомо даёт нулевой вклад, в сетку не
+            // кладём — визуально это ничего не меняет.
+            if light.radius <= 0.0
+                || light.intensity <= 0.0
+                || light.color == [0.0, 0.0, 0.0]
+            {
+                continue;
+            }
+            let reach = light.radius + SOFT_FALLOFF_TAIL_TILES;
+            // Точка в клетке `px` может быть ближе к источнику в клетке
+            // `cx`, чем |px-cx| (на 1 клетку внутри клетки), поэтому
+            // нижняя граница расстояния по XZ — max(0,|d|-1). В сетку
+            // кладём только клетки, для которых эта граница не дальше
+            // радиуса: 3D-расстояние не меньше XZ, значит остальные клетки
+            // заведомо нулевые. Точную проверку всё равно делает
+            // `light_contribution`.
+            let cells = reach.ceil() as i32;
+            if cells > 32 {
+                wide.push(index);
+                continue;
+            }
+            let cx = light.position[0].floor() as i32;
+            let cz = light.position[2].floor() as i32;
+            let reach2 = reach * reach;
+            for ddx in -cells..=cells {
+                let dx = ((ddx.abs() - 1).max(0)) as f32;
+                for ddz in -cells..=cells {
+                    let dz = ((ddz.abs() - 1).max(0)) as f32;
+                    if dx * dx + dz * dz > reach2 {
+                        continue;
+                    }
+                    grid.entry((cx + ddx, cz + ddz))
+                        .or_default()
+                        .push(index);
+                }
+            }
+        }
+        if std::env::var_os("OK_PROFILE").is_some() {
+            let entries: usize = grid.values().map(|v| v.len()).sum();
+            let max_list = grid.values().map(|v| v.len()).max().unwrap_or(0);
+            let max_r = sources.iter().map(|l| l.radius).fold(0.0f32, f32::max);
+            eprintln!(
+                "OK_LIGHT sources={} cells={} entries={} max_list={} max_radius={:.2} wide={}",
+                sources.len(),
+                grid.len(),
+                entries,
+                max_list,
+                max_r,
+                wide.len()
+            );
         }
         Self {
             sources,
             grid,
-            max_radius,
+            wide,
         }
     }
 
@@ -781,44 +857,44 @@ impl LightField {
         if self.sources.is_empty() {
             return [0.0, 0.0, 0.0];
         }
-        let range = (self.max_radius + SOFT_FALLOFF_TAIL_TILES).ceil() as i32;
         let cx = point[0].floor() as i32;
         let cz = point[2].floor() as i32;
         let mut sum = [0.0f32; 3];
         let mut yielding = [0.0f32; 3];
         let mut torch_strength = 0.0f32;
-        for gx in cx - range..=cx + range {
-            for gz in cz - range..=cz + range {
-                let Some(indices) = self.grid.get(&(gx, gz)) else {
-                    continue;
-                };
-                for &index in indices {
-                    let light = &self.sources[index];
-                    let mut c = light_contribution(light, point);
-                    if c == [0.0, 0.0, 0.0] {
-                        continue;
-                    }
-                    if light.flags & LIGHT_FLAG_TORCH != 0 {
-                        let peak = light.color[0].max(light.color[1]).max(light.color[2]);
-                        let lit = c[0].max(c[1]).max(c[2]);
-                        torch_strength = torch_strength.max(if peak > 0.0 {
-                            (lit / peak).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        });
-                        c = torch_edge_tint(c, light.color);
-                    }
-                    if light.flags & LIGHT_FLAG_YIELDS_TO_TORCHES != 0 {
-                        for i in 0..3 {
-                            yielding[i] += c[i];
-                        }
-                    } else {
-                        for i in 0..3 {
-                            sum[i] += c[i];
-                        }
-                    }
+        let local = self.grid.get(&(cx, cz));
+        let mut accumulate = |light: &LightSource| {
+            let mut c = light_contribution(light, point);
+            if c == [0.0, 0.0, 0.0] {
+                return;
+            }
+            if light.flags & LIGHT_FLAG_TORCH != 0 {
+                let peak = light.color[0].max(light.color[1]).max(light.color[2]);
+                let lit = c[0].max(c[1]).max(c[2]);
+                torch_strength = torch_strength.max(if peak > 0.0 {
+                    (lit / peak).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                });
+                c = torch_edge_tint(c, light.color);
+            }
+            if light.flags & LIGHT_FLAG_YIELDS_TO_TORCHES != 0 {
+                for i in 0..3 {
+                    yielding[i] += c[i];
+                }
+            } else {
+                for i in 0..3 {
+                    sum[i] += c[i];
                 }
             }
+        };
+        if let Some(indices) = local {
+            for &index in indices {
+                accumulate(&self.sources[index]);
+            }
+        }
+        for &index in &self.wide {
+            accumulate(&self.sources[index]);
         }
         let yield_scale = 1.0 - torch_strength.clamp(0.0, 1.0);
         [
@@ -1399,32 +1475,276 @@ fn collect_entity_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
 /// `DkLighting/Vertex.vert`). Аддитивные батчи (пламя, эффекты) и tagged
 /// (у них цвет вершины не используется — ADD texturefactor) не трогаем.
 fn apply_lighting(
-    groups: &mut [SceneGroup],
+    vertices: &mut [Vertex],
+    batches: &[SceneBatch],
+    fields: &[&LightField],
+    ambient: &AmbientGrid,
+    cache: Option<&mut StaticLightCache>,
+) {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for batch in batches {
+        if batch.alpha_additive || batch.tagged || batch.count == 0 {
+            continue;
+        }
+        let end = (batch.start + batch.count).min(vertices.len());
+        if batch.start < end {
+            ranges.push((batch.start, end));
+        }
+    }
+    let total: usize = ranges.iter().map(|(start, end)| end - start).sum();
+    // Кэшированный путь Dynamic-сцены: вклад статики (первое поле) и ambient
+    // кэшируются по точной позиции вершины, вклад остальных (движущихся)
+    // источников добавляется каждый кадр.
+    if let Some(cache) = cache {
+        let len = vertices.len();
+        if cache.positions.len() != len {
+            cache.positions.clear();
+            cache.positions.resize(len, [f32::NAN; 3]);
+            cache.sums.clear();
+            cache.sums.resize(len, [0.0; 3]);
+        }
+        // Вырезаем диапазоны из буфера вершин и из обоих массивов кэша.
+        let mut vertex_slices: Vec<&mut [Vertex]> = Vec::with_capacity(ranges.len());
+        let mut position_slices: Vec<&mut [[f32; 3]]> = Vec::with_capacity(ranges.len());
+        let mut sum_slices: Vec<&mut [[f32; 3]]> = Vec::with_capacity(ranges.len());
+        let mut rest_vertices = vertices;
+        let mut rest_positions: &mut [[f32; 3]] = cache.positions.as_mut_slice();
+        let mut rest_sums: &mut [[f32; 3]] = cache.sums.as_mut_slice();
+        let mut cursor = 0usize;
+        for (start, end) in ranges {
+            let (_, tail) = rest_vertices.split_at_mut(start - cursor);
+            let (vertex_slice, tail) = tail.split_at_mut(end - start);
+            rest_vertices = tail;
+            let (_, tail) = rest_positions.split_at_mut(start - cursor);
+            let (position_slice, tail) = tail.split_at_mut(end - start);
+            rest_positions = tail;
+            let (_, tail) = rest_sums.split_at_mut(start - cursor);
+            let (sum_slice, tail) = tail.split_at_mut(end - start);
+            rest_sums = tail;
+            cursor = end;
+            vertex_slices.push(vertex_slice);
+            position_slices.push(position_slice);
+            sum_slices.push(sum_slice);
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(16);
+        let mut hits = 0usize;
+        if workers <= 1 || total < 8192 {
+            for ((vertex_slice, position_slice), sum_slice) in vertex_slices
+                .into_iter()
+                .zip(position_slices)
+                .zip(sum_slices)
+            {
+                hits += apply_lighting_cached_slice(
+                    vertex_slice,
+                    position_slice,
+                    sum_slice,
+                    fields,
+                    ambient,
+                );
+            }
+        } else {
+            let target = total.div_ceil(workers);
+            let count = vertex_slices.len();
+            let mut bounds: Vec<(usize, usize)> = Vec::new();
+            let mut accumulated = 0usize;
+            let mut start = 0usize;
+            for (index, slice) in vertex_slices.iter().enumerate() {
+                accumulated += slice.len();
+                if bounds.len() + 1 < workers
+                    && accumulated >= target * (bounds.len() + 1)
+                    && index + 1 < count
+                {
+                    bounds.push((start, index + 1));
+                    start = index + 1;
+                }
+            }
+            bounds.push((start, count));
+            // Раскладываем тройки срезов по границам.
+            let mut buckets: Vec<(
+                Vec<&mut [Vertex]>,
+                Vec<&mut [[f32; 3]]>,
+                Vec<&mut [[f32; 3]]>,
+            )> = Vec::new();
+            let mut position_slices = position_slices.into_iter().peekable();
+            let mut sum_slices = sum_slices.into_iter().peekable();
+            let mut vertex_slices = vertex_slices.into_iter();
+            let mut bucket = (Vec::new(), Vec::new(), Vec::new());
+            let mut next_bound = 0usize;
+            for index in 0..count {
+                if let Some(vertices) = vertex_slices.next() {
+                    bucket.0.push(vertices);
+                }
+                if let Some(positions) = position_slices.next() {
+                    bucket.1.push(positions);
+                }
+                if let Some(sums) = sum_slices.next() {
+                    bucket.2.push(sums);
+                }
+                if next_bound < bounds.len() && index + 1 == bounds[next_bound].1 {
+                    buckets.push(std::mem::take(&mut bucket));
+                    next_bound += 1;
+                }
+            }
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(buckets.len());
+                for (vertices, positions, sums) in buckets {
+                    handles.push(scope.spawn(move || {
+                        let mut hits = 0usize;
+                        for ((vertex_slice, position_slice), sum_slice) in
+                            vertices.into_iter().zip(positions).zip(sums)
+                        {
+                            hits += apply_lighting_cached_slice(
+                                vertex_slice,
+                                position_slice,
+                                sum_slice,
+                                fields,
+                                ambient,
+                            );
+                        }
+                        hits
+                    }));
+                }
+                for handle in handles {
+                    hits += handle.join().unwrap_or(0);
+                }
+            });
+        }
+        if std::env::var_os("OK_PROFILE").is_some() {
+            eprintln!("OK_CACHE lit={} hits={}", total, hits);
+        }
+        return;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(16);
+    // Вырезаем освещаемые диапазоны из общего буфера (они не пересекаются).
+    let mut slices: Vec<&mut [Vertex]> = Vec::with_capacity(ranges.len());
+    let mut rest = vertices;
+    let mut cursor = 0usize;
+    for (start, end) in ranges {
+        let (_, tail) = rest.split_at_mut(start - cursor);
+        let (slice, tail) = tail.split_at_mut(end - start);
+        rest = tail;
+        cursor = end;
+        slices.push(slice);
+    }
+    if workers <= 1 || total < 8192 || slices.len() < 2 {
+        for slice in slices {
+            apply_lighting_slice(slice, fields, ambient);
+        }
+        return;
+    }
+    // Освещение каждой вершины независимо, поэтому делим диапазоны по
+    // потокам. Порядок вершин и значения не меняются — результат тот же,
+    // что при последовательном проходе.
+    let target = total.div_ceil(workers);
+    let slices_len_hint = slices.len();
+    let mut chunks: Vec<Vec<&mut [Vertex]>> = Vec::new();
+    let mut current: Vec<&mut [Vertex]> = Vec::new();
+    let mut accumulated = 0usize;
+    for slice in slices {
+        accumulated += slice.len();
+        current.push(slice);
+        if chunks.len() + 1 < workers && accumulated >= target * (chunks.len() + 1) {
+            chunks.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    if std::env::var_os("OK_PROFILE").is_some() {
+        eprintln!(
+            "OK_LIT workers={} total={} slices={} chunks={}",
+            workers,
+            total,
+            slices_len_hint,
+            chunks.len()
+        );
+    }
+    std::thread::scope(move |scope| {
+        for chunk in chunks {
+            scope.spawn(move || {
+                for slice in chunk {
+                    apply_lighting_slice(slice, fields, ambient);
+                }
+            });
+        }
+    });
+}
+
+fn apply_lighting_cached_slice(
+    vertices: &mut [Vertex],
+    positions: &mut [[f32; 3]],
+    sums: &mut [[f32; 3]],
+    fields: &[&LightField],
+    ambient: &AmbientGrid,
+) -> usize {
+    let mut hits = 0usize;
+    for ((vertex, position), sum_slot) in vertices
+        .iter_mut()
+        .zip(positions.iter_mut())
+        .zip(sums.iter_mut())
+    {
+        let point = [vertex.x, vertex.y, vertex.z];
+        let mut sum = if *position == point {
+            hits += 1;
+            *sum_slot
+        } else {
+            let mut sum = ambient.at(point[0], point[2]);
+            if let Some(field) = fields.first() {
+                let contribution = field.contribution(point);
+                for channel in 0..3 {
+                    sum[channel] += contribution[channel];
+                }
+            }
+            *position = point;
+            *sum_slot = sum;
+            sum
+        };
+        for field in &fields[1..] {
+            let contribution = field.contribution(point);
+            for channel in 0..3 {
+                sum[channel] += contribution[channel];
+            }
+        }
+        let alpha = ((vertex.color >> 24) & 0xff) as u8;
+        let lit = soft_clamp(sum);
+        vertex.color = argb(
+            byte_channel(lit[0]),
+            byte_channel(lit[1]),
+            byte_channel(lit[2]),
+            alpha,
+        );
+    }
+    hits
+}
+
+fn apply_lighting_slice(
+    slice: &mut [Vertex],
     fields: &[&LightField],
     ambient: &AmbientGrid,
 ) {
-    for group in groups.iter_mut() {
-        if group.alpha_additive || group.tagged {
-            continue;
+    for vertex in slice {
+        let alpha = ((vertex.color >> 24) & 0xff) as u8;
+        let point = [vertex.x, vertex.y, vertex.z];
+        let mut sum = ambient.at(point[0], point[2]);
+        for field in fields {
+            let contribution = field.contribution(point);
+            sum[0] += contribution[0];
+            sum[1] += contribution[1];
+            sum[2] += contribution[2];
         }
-        for vertex in &mut group.vertices {
-            let alpha = ((vertex.color >> 24) & 0xff) as u8;
-            let point = [vertex.x, vertex.y, vertex.z];
-            let mut sum = ambient.at(point[0], point[2]);
-            for field in fields {
-                let contribution = field.contribution(point);
-                sum[0] += contribution[0];
-                sum[1] += contribution[1];
-                sum[2] += contribution[2];
-            }
-            let lit = soft_clamp(sum);
-            vertex.color = argb(
-                byte_channel(lit[0]),
-                byte_channel(lit[1]),
-                byte_channel(lit[2]),
-                alpha,
-            );
-        }
+        let lit = soft_clamp(sum);
+        vertex.color = argb(
+            byte_channel(lit[0]),
+            byte_channel(lit[1]),
+            byte_channel(lit[2]),
+            alpha,
+        );
     }
 }
 
@@ -2093,9 +2413,25 @@ fn build_scene(
     creature_views: &CreatureViews,
     effects: &EffectSystem,
     deformer: Option<&Deformer>,
+    // Кэш статической части освещения (только для Dynamic-части).
+    light_cache: Option<&mut StaticLightCache>,
 ) -> Scene {
     let build_static = part != ScenePart::Dynamic;
     let build_dynamic = part != ScenePart::Static;
+    let prof = part == ScenePart::Dynamic && std::env::var_os("OK_PROFILE").is_some();
+    let mut prof_mark = Instant::now();
+    macro_rules! prof_stage {
+        ($name:literal) => {
+            if prof {
+                eprintln!(
+                    "OK_DYN {} {:.2}ms",
+                    $name,
+                    prof_mark.elapsed().as_secs_f64() * 1000.0
+                );
+                prof_mark = Instant::now();
+            }
+        };
+    }
     // Преразрешение мешей по ресурсам terrain (один раз на terrain id):
     // (верх/пол, боковая стена).
     let mut resolved: HashMap<u8, (Option<MeshData>, Option<MeshData>)> = HashMap::new();
@@ -2623,6 +2959,7 @@ fn build_scene(
         }
     }
 
+    prof_stage!("water");
     let mut missing_object_models: HashSet<String> = HashSet::new();
     if let Some(meshes) = meshes.as_deref_mut() {
         if let Some(objects) = &kwd.objects {
@@ -2722,6 +3059,7 @@ fn build_scene(
         }
     }
 
+    prof_stage!("objects");
     // Двери и ловушки карты (порт `MapViewController` → `DoorViewControl` /
     // `TrapViewControl`). Пока — статичные модели из каталога:
     // - дверь: `mesh` для баррикады, иначе `close_resource` (`DoorLoader`);
@@ -2914,6 +3252,7 @@ fn build_scene(
         );
     }
 
+    prof_stage!("doors_traps");
     // Факелы: порт `MapViewController.handleTorch`/`addTorch`.
     let mut missing_torch_models: HashSet<String> = HashSet::new();
     // Порт `TorchControl.createTexture`: атлас ktorch0..19. Если кадров нет,
@@ -2974,12 +3313,14 @@ fn build_scene(
             }
         }
     }
+    prof_stage!("torches");
     // Пламя анимировано (20 кадров/с) и billboard-квады должны поворачиваться
     // за камерой — сцену перестраиваем каждый кадр.
     if flame_group.is_some() && torch_count > 0 {
         has_animations = true;
     }
 
+    prof_stage!("flame_end");
     // U22/R27: изгиб рельефа. Применяется к собранной мировой геометрии до
     // освещения, чтобы свет считался по деформированным позициям.
     if let Some(deformer) = deformer {
@@ -2988,14 +3329,13 @@ fn build_scene(
         }
     }
 
+    prof_stage!("deform");
     // R1: освещение. Dynamic-часть получает статические источники и текущие
     // источники сущностей; статика — запечённый снимок (см. TODO выше).
     let fields: &[&LightField] = match part {
         ScenePart::Dynamic => &[static_lights, dynamic_lights],
         _ => &[baked_lights],
     };
-    apply_lighting(&mut groups, fields, ambient);
-
     // Порт очередей jME: непрозрачные батчи первыми, прозрачные — последними.
     groups.sort_by_key(|group| (group.alpha_blend, group.alpha_additive));
 
@@ -3030,6 +3370,11 @@ fn build_scene(
             tagged: group.tagged,
         });
     }
+    prof_stage!("packing");
+    // Освещение применяется к уже упакованному буферу: так его можно
+    // ровно разделить между потоками (см. `apply_lighting`).
+    apply_lighting(&mut vertices, &batches, fields, ambient, light_cache);
+    prof_stage!("lighting");
     let static_vertex_count = static_prefix_len(part, vertices.len());
     Scene {
         vertices,
@@ -3065,6 +3410,8 @@ impl App {
             // каждый кадр: сердце анимировано, пламя — billboard.
             let static_rebuilt = self.static_scene.is_none() || self.static_phase != phase;
             if static_rebuilt {
+                // Статическое поле пересобрано — кэш его вклада недействителен.
+                self.light_cache.positions.clear();
                 // R1: ambient и источники света пересобираются вместе со
                 // статикой (террейн мог измениться).
                 self.ambient = AmbientGrid::from_world(world, &self.kwd);
@@ -3075,6 +3422,7 @@ impl App {
                 self.baked_lights = LightField::new(baked_sources);
                 // U22/R27: поле деформации пересобирается вместе со статикой.
                 self.deformer = Some(build_deformer(world, &self.kwd));
+                let static_started = Instant::now();
                 let static_scene = build_scene(
                     world,
                     &self.kwd,
@@ -3092,12 +3440,16 @@ impl App {
                     &self.creature_views,
                     &self.effects,
                     self.deformer.as_ref(),
+                    None,
                 );
+                self.prof_static += static_started.elapsed().as_secs_f64();
+                self.prof_static_verts = static_scene.vertices.len();
                 self.static_scene = Some(static_scene);
                 self.static_phase = phase;
             }
             // Текущие источники сущностей (двигаются каждый кадр).
             let dynamic_lights = LightField::new(collect_entity_lights(world, &self.kwd));
+            let dynamic_started = Instant::now();
             let dynamic = build_scene(
                 world,
                 &self.kwd,
@@ -3115,7 +3467,10 @@ impl App {
                 &self.creature_views,
                 &self.effects,
                 self.deformer.as_ref(),
+                Some(&mut self.light_cache),
             );
+            self.prof_dynamic += dynamic_started.elapsed().as_secs_f64();
+            self.prof_dynamic_verts = dynamic.vertices.len();
             let static_vertices = self
                 .static_scene
                 .as_ref()
@@ -4203,7 +4558,9 @@ impl App {
                 .map(|scene| scene.has_animations)
                 .unwrap_or(false)
         {
+            let started = Instant::now();
             self.rebuild_scene();
+            self.prof_rebuild += started.elapsed().as_secs_f64();
         }
 
         // U17/R28: цвет рамки по валидности действия (BLUE/RED).
@@ -4251,6 +4608,7 @@ impl App {
         // TODO(R25): миникарта — `minimap::rebuild_fit_mode`/`rebuild_zoomed_mode`
         // уже дают RGBA-растр, но в d3d9 нет API для оверлея (только курсор);
         // подключить, когда появится путь UI-текстуры.
+        let render_started = Instant::now();
         if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
             if !r.scene_uploaded {
                 // Повторяем до успеха (старые драйверы отказывают до показа окна)
@@ -4289,6 +4647,32 @@ impl App {
                 if self.shot_taken && t >= delay + 2.0 {
                     event_loop.exit();
                 }
+            }
+        }
+        self.prof_render += render_started.elapsed().as_secs_f64();
+        if self.profile {
+            self.prof_frames += 1;
+            let nowp = Instant::now();
+            let secs = nowp.duration_since(self.prof_last).as_secs_f64();
+            if secs >= 1.0 {
+                let frames = f64::from(self.prof_frames);
+                log::warn!(
+                    "OK_PROFILE fps={:.1} rebuild={:.2}ms static={:.2}ms dynamic={:.2}ms render={:.2}ms verts={}/{}/{}",
+                    frames / secs,
+                    self.prof_rebuild * 1000.0 / frames,
+                    self.prof_static * 1000.0 / frames,
+                    self.prof_dynamic * 1000.0 / frames,
+                    self.prof_render * 1000.0 / frames,
+                    self.prof_static_verts,
+                    self.prof_dynamic_verts,
+                    self.scene.as_ref().map(|s| s.vertices.len()).unwrap_or(0),
+                );
+                self.prof_frames = 0;
+                self.prof_rebuild = 0.0;
+                self.prof_static = 0.0;
+                self.prof_dynamic = 0.0;
+                self.prof_render = 0.0;
+                self.prof_last = nowp;
             }
         }
     }
@@ -4969,6 +5353,15 @@ pub fn run(
         start: Instant::now(),
         shot_taken: false,
         last_frame: Instant::now(),
+        profile: std::env::var_os("OK_PROFILE").is_some(),
+        prof_frames: 0,
+        prof_rebuild: 0.0,
+        prof_static: 0.0,
+        prof_dynamic: 0.0,
+        prof_static_verts: 0,
+        prof_dynamic_verts: 0,
+        prof_render: 0.0,
+        prof_last: Instant::now(),
         world: None,
         simulation: None,
         creature_views: CreatureViews::default(),
@@ -4979,6 +5372,7 @@ pub fn run(
         heart_construction: DungeonHeartConstruction::new(0.0),
         effects,
         deformer: None,
+        light_cache: StaticLightCache::default(),
     };
     event_loop.run_app(&mut app).expect("run_app");
 }

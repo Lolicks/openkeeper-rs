@@ -920,7 +920,9 @@ impl Renderer {
                         .map_err(|e| format!("SetStreamSource: {e}"))?;
                     device.SetFVF(FVF).map_err(|e| format!("SetFVF: {e}"))?;
 
-                    log::warn!(
+                    // Диагностика только по RUST_LOG=debug: warn на каждый
+                    // кадр сам по себе ронял FPS.
+                    log::debug!(
                         "draw: вершин={} батчей={}",
                         self.vertex_count,
                         scene.batches.len()
