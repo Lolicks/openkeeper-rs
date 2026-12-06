@@ -22,7 +22,7 @@
 //!
 //! Действия: `SET_OBJECTIVE`, `FLAG`, `INITIALIZE_TIMER`, `SET_TIME_LIMIT`,
 //! `DISPLAY_TEXT_STRING`, `PLAY_SPEECH`, `ALTER_TERRAIN_TYPE`,
-//! `CHANGE_ROOM_OWNER`, `MAKE_HUNGRY`, `SHOW_HEALTH_FLOWER`,
+//! `CHANGE_ROOM_OWNER`, `MAKE_HUNGRY`, `SHOW_HEALTH_FLOWER`, `SET_FIGHT_FLAG`,
 //! `SET_ALLIANCE`, а также пустые в Java `ALTER_SPEED`/`REMOVE_FROM_MAP`.
 //! Остальные — явные TODO с точной строкой Java.
 //!
@@ -1405,23 +1405,55 @@ impl TriggerControl {
                     trigger_id,
                 });
             }
+            // TODO(Java CreatureTriggerControl.java:181-185):
+            // `SET_FIGHT_FLAG` (`instanceControl.setWillFight(available == 1)`,
+            // 1 = Fight) — в Java это снятие/установка компонента `Peaceful`;
+            // в порте есть флаг `WorldCreature::peaceful`, но нет публичного
+            // сеттера, а сам `WorldCreature` живёт в приватном поле `World`.
+            action_type::SET_FIGHT_FLAG => {
+                let _ = data_u32(&data, "available");
+            }
+            // TODO(Java TriggerControl.java:206-215): `CREATE_CREATURE`
+            // (`CreaturesController.spawnCreature`, `SpawnType.PLACE`) —
+            // в `World` нет публичного спавна существ.
+            action_type::CREATE_CREATURE => {}
+            // TODO(Java PlayerTriggerControl.java:347-363): `GENERATE_CREATURE`
+            // спавнит у первого входа Портала (`spawnCreature`,
+            // `SpawnType.ENTRANCE`) — спавна существ нет.
+            action_type::GENERATE_CREATURE => {}
+            // TODO(Java TriggerControl.java:279-286): `CREATE_HERO_PARTY` —
+            // `creaturesController.spawnHeroParty` не перенесён.
+            action_type::CREATE_HERO_PARTY => {}
+            // TODO(Java TriggerControl.java:217-240): `MAKE` включает/
+            // выключает доступность комнат/существ/заклинаний
+            // (`setTypeAvailable`); в `World` доступность только читается.
+            action_type::MAKE => {}
+            // TODO(Java PlayerTriggerControl.java:365-368): `SET_PORTAL_STATUS`
+            // (`RoomControl.setPortalsOpen`) — API порталов в `World` нет.
+            action_type::SET_PORTAL_STATUS => {}
+            // TODO(Java TriggerControl.java:307-311): `COLLAPSE_HERO_GATE` —
+            // в самом Java пусто; API HeroGate в `World` нет.
+            action_type::COLLAPSE_HERO_GATE => {}
+            // TODO(Java TriggerControl.java:317-321): `TOGGLE_EFFECT_GENERATOR`
+            // (`gameController.setEffectGeneratorEnabled`) — генераторов
+            // эффектов в `World` нет.
+            action_type::TOGGLE_EFFECT_GENERATOR => {}
+            // TODO(Java CreatureTriggerControl.java:158-161):
+            // `ATTACH_PORTAL_GEM` (`instanceControl.attachPortalGem`) —
+            // компонента `PortalGem` у `WorldCreature` нет.
+            action_type::ATTACH_PORTAL_GEM => {}
+            // TODO(Java TriggerControl.java:340-343): `SET_SLAPS_LIMIT` —
+            // в Java пусто (`value` 0 = Off).
+            action_type::SET_SLAPS_LIMIT => {
+                let _ = data_u32(&data, "value");
+            }
             other => {
                 // TODO(Java TriggerControl.java:202-354,
                 // PlayerTriggerControl.java:339-511,
-                // CreatureTriggerControl.java:152-239):
-                // CREATE_CREATURE (TriggerControl.java:206-215) — в мире нет
-                // `spawnCreature`; MAKE (217-240) — нет контроллеров
-                // доступности комнат/существ/заклинаний; CREATE_HERO_PARTY
-                // (279-286) — спавн партии не перенесён; SET_PORTAL_STATUS
-                // (PlayerTriggerControl.java:365-368) — в мире нет
-                // `setPortalsOpen`; COLLAPSE_HERO_GATE (TriggerControl.java:307-311)
-                // — нет API ворот; TOGGLE_EFFECT_GENERATOR (317-321) — нет
-                // генераторов эффектов; ATTACH_PORTAL_GEM
-                // (CreatureTriggerControl.java:158-161) — компонента
-                // `PortalGem` нет; SET_FIGHT_FLAG (181-185) — у
-                // `WorldCreature` нет публичного сеттера `willFight`
-                // (`fighter` — приватное поле); SET_SLAPS_LIMIT
-                // (TriggerControl.java:340-343) — в Java TODO.
+                // CreatureTriggerControl.java:152-239): прочие действия
+                // требуют API камеры/GUI (`ZOOM_TO`,
+                // `ZOOM_TO_ACTION_POINT`, `FOLLOW_CAMERA_PATH`, ...),
+                // которого в офлайн-`World` нет.
                 let _ = (other, trigger_id);
             }
         }
