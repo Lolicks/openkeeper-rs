@@ -272,7 +272,10 @@ impl World {
         }
         // Дверь больше не блокирует тайл.
         self.mark_tag_changed(door.point);
-        self.invalidate_reachability();
+        // N15: кэш достижимости живёт до `World::begin_navigation_tick`,
+        // как `NavigationService.processTick` в Java. Немедленный сброс здесь
+        // давал расхождение: изменение двери внутри такта не должно быть
+        // видно кэшу до следующего такта.
         true
     }
 
@@ -324,7 +327,8 @@ impl World {
             }
         }
         for id in destroyed {
-            // `remove_door` сам метит тайл dirty и сбрасывает достижимость.
+            // Кэш достижимости сбросит `World::begin_navigation_tick`
+            // в начале следующего такта (N15).
             self.remove_door(id);
         }
     }
@@ -357,6 +361,7 @@ mod tests {
     use ok_assets::kwd::terrain::Terrain;
     use ok_assets::kwd::{BridgeTerrainType, GameMap, Tile};
 
+    use crate::navigation::{Navigable, PathFinder};
     use crate::world::NEUTRAL_PLAYER_ID;
 
     const ROCK: u8 = 1;
@@ -469,5 +474,36 @@ mod tests {
         let door = world.door(id).expect("door");
         assert!(matches!(door.support, Support::NorthSouth));
         assert!((door.rotation() + std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reachability_cache_is_cleared_at_tick_start_not_on_remove_door() {
+        // N15: Java `NavigationService.processTick` очищает кэш достижимости
+        // в начале такта; удаление двери внутри такта кэш не сбрасывает.
+        let (kwd, mut world) = door_world(0, &[(2, 0), (2, 2)]);
+        let id = world
+            .insert_door(&kwd, (2, 1), DOOR_ID, PLAYER, false, false)
+            .expect("door in the only passage");
+        // Дверь чужая для игрока 4 и он её не ломает — тайл непроходим.
+        let other = Navigable {
+            owner_id: 4,
+            can_break_doors: false,
+            ..Navigable::default()
+        };
+        let finder = PathFinder::new(&world, &kwd, other);
+        assert!(!finder.is_reachable((1, 1), (3, 1)));
+
+        assert!(world.remove_door(id));
+        // Тот же такт: кэш ещё жив, как в Java.
+        let finder = PathFinder::new(&world, &kwd, other);
+        assert!(
+            !finder.is_reachable((1, 1), (3, 1)),
+            "кэш достижимости должен жить до начала следующего такта"
+        );
+
+        // Начало следующего такта — единственная точка сброса.
+        world.begin_navigation_tick();
+        let finder = PathFinder::new(&world, &kwd, other);
+        assert!(finder.is_reachable((1, 1), (3, 1)));
     }
 }

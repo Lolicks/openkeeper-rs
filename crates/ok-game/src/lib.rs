@@ -29,7 +29,6 @@ pub use game_loop::GameLoopManager;
 pub use game_time::{GameTimeController, GameTimeCounter, IGameTimer};
 pub use game_timer::GameTimer;
 pub use keeper::Keeper;
-pub use map_data::MapData;
 pub use player_gold::PlayerGoldControl;
 pub use player_mana::PlayerManaControl;
 pub use player_research::PlayerResearchControl;

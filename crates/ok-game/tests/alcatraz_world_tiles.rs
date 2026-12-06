@@ -1,4 +1,9 @@
-//! Интеграционная проверка порта `MapData` на реальной карте Alcatraz.
+//! Интеграционная проверка канонической модели тайлов `World`/`TileState`
+//! на реальной карте Alcatraz.
+//!
+//! N16: ранее этот файл проверял дублирующий `MapData`/`MapTileController`.
+//! Дублирующая модель удалена, проверки перенесены на `World`, чтобы они
+//! закрепляли единственную модель тайлов порта.
 //!
 //! Оригинал: `toniarts.openkeeper.game.map.MapData`,
 //! Copyright (C) 2014-2020 OpenKeeper, GPL-3.0-or-later.
@@ -13,12 +18,18 @@ use std::collections::BTreeMap;
 use ok_assets::kwd::catalog::room_flag;
 use ok_assets::kwd::terrain::{terrain_flag, Terrain};
 use ok_assets::kwd::{BridgeTerrainType, KwdFile};
-use ok_game::map_data::{MapData, NEUTRAL_PLAYER_ID};
+use ok_game::world::NEUTRAL_PLAYER_ID;
+use ok_game::World;
 
 fn terrains(kwd: &KwdFile) -> &BTreeMap<u8, Terrain> {
     kwd.terrain_tiles
         .as_ref()
         .expect("Terrain.kwd must be loaded")
+}
+
+fn load_world(kwd: &KwdFile) -> World {
+    let player_ids = common::player_ids(kwd);
+    World::new(kwd, &player_ids).expect("World::new must build Alcatraz")
 }
 
 #[test]
@@ -27,30 +38,23 @@ fn alcatraz_dimensions_and_players() {
         return;
     };
 
-    // Порт `new MapData(kwdFile, entityData, levelInfo.getPlayers().values())`:
-    // в игре участвуют все игроки уровня.
+    // Порт `new MapData(...)` + `loadRooms()`: в игре участвуют все игроки.
     let player_ids = common::player_ids(&kwd);
     assert_eq!(player_ids, vec![1, 2, 3, 4]);
 
-    let map = MapData::new(&kwd, &player_ids);
-    assert_eq!(map.get_width(), 61);
-    assert_eq!(map.get_height(), 61);
-    assert_eq!(map.get_size(), 61 * 61);
-    assert_eq!(map.iter().count(), 61 * 61);
+    let world = load_world(&kwd);
+    assert_eq!(world.width, 61);
+    assert_eq!(world.height, 61);
+    assert_eq!(world.tiles.len(), 61 * 61);
 
-    // Индексация и порядок `MapIterator`: построчно, x быстрее y.
-    for (index, tile) in map.iter().enumerate() {
-        assert_eq!(tile.get_index(), index);
-        assert_eq!(
-            tile.get_location(),
-            ((index % 61) as u16, (index / 61) as u16)
-        );
-        assert!(map.get_tile(tile.get_x() as i32, tile.get_y() as i32).is_some());
+    // Индексация и порядок обхода: построчно, x быстрее y.
+    for (index, tile) in world.tiles.iter().enumerate() {
+        assert_eq!(tile.index, index);
+        assert_eq!((tile.x, tile.y), ((index % 61) as u16, (index / 61) as u16));
+        assert!(world.tile(tile.x, tile.y).is_some());
     }
-    assert!(map.get_tile(-1, 0).is_none());
-    assert!(map.get_tile(0, -1).is_none());
-    assert!(map.get_tile(61, 0).is_none());
-    assert!(map.get_tile(0, 61).is_none());
+    assert!(world.tile(61, 0).is_none());
+    assert!(world.tile(0, 61).is_none());
 }
 
 #[test]
@@ -58,37 +62,36 @@ fn alcatraz_tile_attributes_match_terrain() {
     let Some((kwd, _config)) = common::load_alcatraz() else {
         return;
     };
-    let player_ids = common::player_ids(&kwd);
-    let map = MapData::new(&kwd, &player_ids);
+    let world = load_world(&kwd);
     let terrain_catalog = terrains(&kwd);
 
-    for tile in map.iter() {
+    for tile in &world.tiles {
         let terrain = terrain_catalog
-            .get(&(tile.get_terrain_id() as u8))
-            .unwrap_or_else(|| panic!("unknown terrain {} at {:?}", tile.get_terrain_id(), tile.get_location()));
+            .get(&tile.terrain_id)
+            .unwrap_or_else(|| panic!("unknown terrain {} at {:?}", tile.terrain_id, (tile.x, tile.y)));
 
         // Порт `setAttributesFromTerrain`: health/gold/mana из террейна.
-        assert_eq!(tile.get_health(), terrain.starting_health as i32, "{:?}", tile.get_location());
-        assert_eq!(tile.get_max_health(), terrain.max_health as i32, "{:?}", tile.get_location());
-        assert_eq!(tile.get_gold(), terrain.gold_value as i32, "{:?}", tile.get_location());
+        assert_eq!(tile.health, terrain.starting_health as i32, "{:?}", (tile.x, tile.y));
+        assert_eq!(tile.max_health, terrain.max_health as i32, "{:?}", (tile.x, tile.y));
+        assert_eq!(tile.gold, terrain.gold_value as i32, "{:?}", (tile.x, tile.y));
 
         let room = kwd
             .rooms_by_terrain_id
             .as_ref()
-            .and_then(|rooms| rooms.get(&(tile.get_terrain_id() as u8)));
+            .and_then(|rooms| rooms.get(&tile.terrain_id));
         let bridge_mana = terrain.has_flag(terrain_flag::ROOM)
             && room
                 .map(|room| !room.has_flag(room_flag::PLACEABLE_ON_LAND))
                 .unwrap_or(false);
         let expected_mana = if bridge_mana { 1 } else { terrain.mana_gain as i32 };
-        assert_eq!(tile.get_mana_gain(), expected_mana, "{:?}", tile.get_location());
+        assert_eq!(i32::from(tile.mana_gain), expected_mana, "{:?}", (tile.x, tile.y));
 
         // Вода/лава под мостом выставляются по флагу террейна; иначе
-        // остаётся флаг из тайла карты (порт `MapData.createMapTile`).
+        // остаётся флаг из тайла карты (порт `createMapTile`).
         let raw_tile = kwd
             .map
             .as_ref()
-            .and_then(|map| map.tile(tile.get_x() as u32, tile.get_y() as u32))
+            .and_then(|map| map.tile(tile.x as u32, tile.y as u32))
             .expect("raw map tile must exist");
         let expected_bridge = if terrain.has_flag(terrain_flag::LAVA) {
             BridgeTerrainType::Lava
@@ -98,21 +101,19 @@ fn alcatraz_tile_attributes_match_terrain() {
             raw_tile.bridge
         };
         assert_eq!(
-            tile.get_bridge_terrain_type(),
-            expected_bridge,
+            tile.bridge, expected_bridge,
             "{:?} terrain {}",
-            tile.get_location(),
-            tile.get_terrain_id()
+            (tile.x, tile.y),
+            tile.terrain_id
         );
 
         // Случайный индекс текстуры лежит в диапазоне кадров.
         if terrain.has_flag(terrain_flag::RANDOM_TEXTURE) && terrain.texture_frames > 0 {
-            let index = tile.get_random_texture_index();
             assert!(
-                (0..terrain.texture_frames as i32).contains(&index),
+                (0..terrain.texture_frames as i32).contains(&tile.random_texture_index),
                 "{:?}: random texture index {} out of 0..{}",
-                tile.get_location(),
-                index,
+                (tile.x, tile.y),
+                tile.random_texture_index,
                 terrain.texture_frames
             );
         }
@@ -125,7 +126,7 @@ fn alcatraz_terrain_owner_rules() {
         return;
     };
     let player_ids = common::player_ids(&kwd);
-    let map = MapData::new(&kwd, &player_ids);
+    let world = load_world(&kwd);
     let terrain_catalog = terrains(&kwd);
     let dungeon_heart_terrain = kwd
         .rooms
@@ -134,42 +135,38 @@ fn alcatraz_terrain_owner_rules() {
         .map(|room| room.terrain_id)
         .expect("Dungeon Heart room must exist");
 
-    let mut owners = BTreeMap::<u16, usize>::new();
-    for tile in map.iter() {
+    let mut owners = BTreeMap::<u8, usize>::new();
+    for tile in &world.tiles {
         let terrain = terrain_catalog
-            .get(&(tile.get_terrain_id() as u8))
+            .get(&tile.terrain_id)
             .expect("terrain must exist");
-        let owner = tile.get_owner_id();
+        let owner = tile.owner_id;
         *owners.entry(owner).or_default() += 1;
 
         if !terrain.has_flag(terrain_flag::OWNABLE) {
             // Невладеемый террейн (скала, золото, вода...) — нейтральный игрок.
-            assert_eq!(owner, NEUTRAL_PLAYER_ID, "{:?}", tile.get_location());
+            assert_eq!(owner, NEUTRAL_PLAYER_ID, "{:?}", (tile.x, tile.y));
         } else {
             // Владеемый террейн — только существующий игрок, нейтрал или 0.
             assert!(
-                player_ids.iter().any(|&id| id as u16 == owner)
+                player_ids.iter().any(|&id| id == owner)
                     || owner == NEUTRAL_PLAYER_ID
                     || owner == 0,
                 "unexpected owner {} at {:?}",
                 owner,
-                tile.get_location()
+                (tile.x, tile.y)
             );
         }
 
         // Сердце подземелья сохраняет владельца, даже если игрок не участвует.
-        if tile.get_terrain_id() as u8 == dungeon_heart_terrain {
-            assert_ne!(owner, 0, "Dungeon Heart must keep its owner at {:?}", tile.get_location());
+        if tile.terrain_id == dungeon_heart_terrain {
+            assert_ne!(owner, 0, "Dungeon Heart must keep its owner at {:?}", (tile.x, tile.y));
         }
     }
 
     // В Alcatraz есть тайлы всех четырёх игроков и нейтральные.
     for id in player_ids {
-        assert!(
-            owners.contains_key(&(id as u16)),
-            "player {} owns no tiles",
-            id
-        );
+        assert!(owners.contains_key(&id), "player {} owns no tiles", id);
     }
     assert!(owners.contains_key(&NEUTRAL_PLAYER_ID));
 }
@@ -179,22 +176,22 @@ fn alcatraz_prison_doors() {
     let Some((kwd, _config)) = common::load_alcatraz() else {
         return;
     };
-    let player_ids = common::player_ids(&kwd);
-    let map = MapData::new(&kwd, &player_ids);
+    let world = load_world(&kwd);
 
     // Двери тюрьмы (things 109/116) стоят на тайлах (21, 28) и (36, 28).
     for (x, y) in [(21, 28), (36, 28)] {
-        let tile = map.get_tile(x, y).expect("door tile must exist");
-        assert_eq!(tile.get_terrain_id(), 20, "Prison terrain at ({x}, {y})");
-        assert_eq!(tile.get_owner_id(), 1, "Prison owner at ({x}, {y})");
-        assert_eq!(tile.get_location(), (x as u16, y as u16));
+        let tile = world.tile(x, y).expect("door tile must exist");
+        assert_eq!(tile.terrain_id, 20, "Prison terrain at ({x}, {y})");
+        assert_eq!(tile.owner_id, 1, "Prison owner at ({x}, {y})");
+        assert_eq!((tile.x, tile.y), (x, y));
     }
 
     // Тюремные комнаты принадлежат игроку 1 и содержат по 30 тайлов.
-    let prison_tiles: Vec<_> = map
+    let prison_tiles: Vec<_> = world
+        .tiles
         .iter()
-        .filter(|tile| tile.get_terrain_id() == 20)
+        .filter(|tile| tile.terrain_id == 20)
         .collect();
     assert_eq!(prison_tiles.len(), 60);
-    assert!(prison_tiles.iter().all(|tile| tile.get_owner_id() == 1));
+    assert!(prison_tiles.iter().all(|tile| tile.owner_id == 1));
 }

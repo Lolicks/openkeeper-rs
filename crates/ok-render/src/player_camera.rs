@@ -11,7 +11,8 @@
 //!
 //! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
 
-use ok_assets::kwd::things::CameraThing;
+use ok_assets::kwd::things::{CameraThing, Thing};
+use ok_assets::kwd::KwdFile;
 
 /// Порт `PlayerCamera.MIN_PITCH_DIRECTION_Y`.
 const MIN_PITCH_DIRECTION_Y: f32 = -0.98;
@@ -148,7 +149,13 @@ impl CameraPreset {
 
 impl Default for CameraPreset {
     /// Аварийный пресет приложения, если в уровне нет камеры GAME.
-    /// Java в этом случае бросает `RuntimeException("Very bad")`.
+    ///
+    /// N12: Java `PlayerCamera(Camera, Thing.Camera)` бросает
+    /// `RuntimeException("Very bad")`, если пресет `null`, — молчаливая
+    /// подстановка этого пресета при загрузке уровня расходится с оригиналом.
+    /// Оставлен только для placeholder камеры в `scene::run` (до загрузки
+    /// уровня) и тестов. Загрузку уровня делать через
+    /// [`PlayerCamera::new_for_level`] или [`PlayerCamera::try_for_level`].
     fn default() -> Self {
         Self {
             focus_height: 1.0,
@@ -165,6 +172,31 @@ impl Default for CameraPreset {
                 | camera_flag::DISABLE_LENS,
         }
     }
+}
+
+/// Ошибка загрузки камеры уровня: в `Thing`-ах нет записи `CameraMode.GAME`.
+///
+/// Порт `RuntimeException("Very bad")` из конструктора Java
+/// `PlayerCamera(Camera, Thing.Camera)` при `presets == null` (N12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingGameCamera;
+
+impl std::fmt::Display for MissingGameCamera {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Текст исключения Java.
+        f.write_str("Very bad")
+    }
+}
+
+impl std::error::Error for MissingGameCamera {}
+
+/// Порт `PlayerCameraState.getCameraPresets(Thing.CameraMode.GAME)`:
+/// последняя запись GAME заменяет раннюю (обход с конца списка).
+pub fn game_camera_preset(kwd: &KwdFile) -> Option<CameraPreset> {
+    kwd.things.as_ref()?.iter().rev().find_map(|thing| match thing {
+        Thing::Camera(cam) if cam.id == camera_mode::GAME => Some(CameraPreset::from_thing(cam)),
+        _ => None,
+    })
 }
 
 /// Порт полей перехода режимов камеры (`transitioning`, `transitionTime`, ...).
@@ -338,6 +370,27 @@ impl PlayerCamera {
         };
         cam.initialize();
         cam
+    }
+
+    /// Загрузка камеры уровня: порт `new PlayerCamera(cam, Thing.Camera GAME)`.
+    ///
+    /// N12: в Java отсутствие камеры GAME (`presets == null`) сразу бросает
+    /// `RuntimeException("Very bad")`. Это непроверяемое исключение, и
+    /// продолжать без камеры нельзя, поэтому Rust-аналог — паника с тем же
+    /// текстом. Там, где нужен контролируемый выход, используйте
+    /// [`Self::try_for_level`].
+    #[track_caller]
+    pub fn new_for_level(kwd: &KwdFile, limit: [f32; 2]) -> Self {
+        match Self::try_for_level(kwd, limit) {
+            Ok(camera) => camera,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// Проверяемый вариант [`Self::new_for_level`]: `Err`, если камеры GAME нет.
+    pub fn try_for_level(kwd: &KwdFile, limit: [f32; 2]) -> Result<Self, MissingGameCamera> {
+        let preset = game_camera_preset(kwd).ok_or(MissingGameCamera)?;
+        Ok(Self::new(preset, limit))
     }
 
     /// Порт `initialize()`: ориентация из углов записи камеры, позиция
@@ -802,5 +855,60 @@ mod tests {
             "диагональ должна менять обе координаты: {:?}",
             diagonal.look_at_point()
         );
+    }
+
+    fn camera_thing(id: u16, focus_height: f32) -> CameraThing {
+        CameraThing {
+            id,
+            position: [0.0, 0.0, focus_height],
+            zoom_value: 10.0,
+            zoom_value_min: 0.0,
+            zoom_value_max: 50.0,
+            lens_value: 2.0,
+            angle_pitch: 220,
+            ..CameraThing::default()
+        }
+    }
+
+    fn kwd_with_cameras(cameras: &[CameraThing]) -> KwdFile {
+        KwdFile {
+            things: Some(cameras.iter().cloned().map(Thing::Camera).collect()),
+            ..KwdFile::default()
+        }
+    }
+
+    #[test]
+    fn game_camera_preset_prefers_last_game_entry() {
+        // `PlayerCameraState.getCameraPresets`: более поздняя запись заменяет.
+        let kwd = kwd_with_cameras(&[
+            camera_thing(camera_mode::GAME, 1.0),
+            camera_thing(camera_mode::POSSESSION, 2.0),
+            camera_thing(camera_mode::GAME, 3.0),
+        ]);
+        let preset = game_camera_preset(&kwd).expect("GAME camera");
+        assert_eq!(preset.focus_height, 3.0);
+    }
+
+    #[test]
+    fn missing_game_camera_is_an_error_not_a_silent_default() {
+        // N12: Java бросает `RuntimeException("Very bad")`.
+        let kwd = kwd_with_cameras(&[camera_thing(camera_mode::POSSESSION, 5.0)]);
+        let error = PlayerCamera::try_for_level(&kwd, [61.0, 61.0]).unwrap_err();
+        assert_eq!(error, MissingGameCamera);
+        assert_eq!(error.to_string(), "Very bad");
+    }
+
+    #[test]
+    #[should_panic(expected = "Very bad")]
+    fn new_for_level_panics_like_java_without_game_camera() {
+        let kwd = kwd_with_cameras(&[]);
+        let _ = PlayerCamera::new_for_level(&kwd, [61.0, 61.0]);
+    }
+
+    #[test]
+    fn new_for_level_builds_camera_from_game_camera() {
+        let kwd = kwd_with_cameras(&[camera_thing(camera_mode::GAME, 1.0)]);
+        let cam = PlayerCamera::new_for_level(&kwd, [61.0, 61.0]);
+        assert_eq!(cam.focus_height, 1.0);
     }
 }
