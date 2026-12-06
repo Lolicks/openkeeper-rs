@@ -126,7 +126,12 @@ pub fn build_floor(instance: &RoomInstance, room: &Room) -> Vec<FloorPiece> {
         TileConstruction::DoubleQuad => {
             if room.name.eq_ignore_ascii_case("Prison") {
                 prison(instance, name)
+            } else if room.name.eq_ignore_ascii_case("Combat Pit") {
+                // Порт `RoomFactory`: Combat Pit -> `CombatPitConstructor`.
+                combat_pit(instance, name)
             } else {
+                // Temple: пол строится как у `DoubleQuadConstructor`; водоёмы
+                // отдельно — `build_temple_pools`.
                 double_quad(instance, name)
             }
         }
@@ -139,8 +144,19 @@ pub fn build_floor(instance: &RoomInstance, room: &Room) -> Vec<FloorPiece> {
                 quad(instance, name)
             }
         }
-        TileConstruction::Normal => normal(instance, name),
-        // Остальные конструкции (HeroGate*) — следующий этап.
+        TileConstruction::Normal => {
+            // Порт `RoomFactory`: "Work Shop" -> `WorkshopConstructor`.
+            if room.name.eq_ignore_ascii_case("Work Shop") {
+                workshop(instance, name)
+            } else {
+                normal(instance, name)
+            }
+        }
+        // Порт `RoomFactory`: HeroGate* -> отдельные конструкторы R8.
+        TileConstruction::HeroGate => hero_gate(instance, room, name),
+        TileConstruction::HeroGateTwoByTwo => hero_gate_two_by_two(instance, name),
+        TileConstruction::HeroGateThreeByOne => hero_gate_three_by_one(instance, name),
+        TileConstruction::HeroGateFrontEnd => hero_gate_front_end(instance, name),
         _ => Vec::new(),
     }
 }
@@ -572,12 +588,228 @@ fn double_quad_tile(
     }
 }
 
-/// Порт `NormalConstructor.constructFloor`.
-fn normal(instance: &RoomInstance, name: &str) -> Vec<FloorPiece> {
+/// Порт `CombatPitConstructor.constructFloor`: пол `DoubleQuadConstructor`
+/// плюс дверь `14` на первом тайле, у которого южный сосед полностью внутри.
+fn combat_pit(instance: &RoomInstance, name: &str) -> Vec<FloorPiece> {
     let Some(matrix) = RoomMatrix::from_room(instance) else {
         return Vec::new();
     };
     let mut pieces = Vec::new();
+    let mut door = false;
+    // Java: внешний цикл по y, внутренний по x.
+    for y in 0..matrix.height as i32 {
+        for x in 0..matrix.width as i32 {
+            if !matrix.has(x, y) {
+                continue;
+            }
+            let wx = matrix.start_x as f32 + x as f32;
+            let wz = matrix.start_y as f32 + y as f32;
+            if !door && matrix.is_inside(x, y + 1) {
+                pieces.push(FloorPiece {
+                    model: format!("{name}14"),
+                    rotation: 0.0,
+                    translation: [wx - 0.25, 0.0, wz - 0.25],
+                });
+                door = true;
+                continue;
+            }
+            double_quad_tile(&mut pieces, &matrix, name, x, y, [wx, 0.0, wz]);
+        }
+    }
+    pieces
+}
+
+/// Один связный водоём внутри комнаты (порт `EntityInstance<Terrain>` из
+/// `TempleConstructor`). Координаты — мировые, в порядке `TreeSet` (y, x).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaterPool {
+    pub coordinates: Vec<(u16, u16)>,
+}
+
+/// Порт `TempleConstructor.constructFloor`: водоёмы — связные (N/E/S/W)
+/// области полностью внутренних тайлов. Пол строится как `double_quad`.
+pub fn build_temple_pools(instance: &RoomInstance) -> Vec<WaterPool> {
+    let Some(matrix) = RoomMatrix::from_room(instance) else {
+        return Vec::new();
+    };
+    let mut visited = std::collections::HashSet::new();
+    let mut pools = Vec::new();
+    // Java: внешний цикл по y, внутренний по x.
+    for y in 0..matrix.height as i32 {
+        for x in 0..matrix.width as i32 {
+            if !matrix.has(x, y) || visited.contains(&(x, y)) {
+                continue;
+            }
+            if !matrix.is_inside(x, y) {
+                continue;
+            }
+            let mut batch = Vec::new();
+            find_inside_batch(&matrix, x, y, &mut visited, &mut batch);
+            if batch.is_empty() {
+                continue;
+            }
+            batch.sort_unstable_by_key(|&(x, y)| (y, x));
+            pools.push(WaterPool {
+                coordinates: batch
+                    .into_iter()
+                    .map(|(x, y)| {
+                        (
+                            (matrix.start_x + x) as u16,
+                            (matrix.start_y + y) as u16,
+                        )
+                    })
+                    .collect(),
+            });
+        }
+    }
+    pools
+}
+
+/// Порт `TempleConstructor.findInsideBatch`: заливка только по полностью
+/// внутренним тайлам, четыре стороны.
+fn find_inside_batch(
+    matrix: &RoomMatrix,
+    x: i32,
+    y: i32,
+    visited: &mut std::collections::HashSet<(i32, i32)>,
+    out: &mut Vec<(i32, i32)>,
+) {
+    if visited.contains(&(x, y)) || !matrix.is_inside(x, y) {
+        return;
+    }
+    visited.insert((x, y));
+    out.push((x, y));
+    find_inside_batch(matrix, x, y - 1, visited, out);
+    find_inside_batch(matrix, x + 1, y, visited, out);
+    find_inside_batch(matrix, x, y + 1, visited, out);
+    find_inside_batch(matrix, x - 1, y, visited, out);
+}
+
+/// Порт `HeroGateConstructor.constructFloor` (R8).
+fn hero_gate(instance: &RoomInstance, room: &Room, name: &str) -> Vec<FloorPiece> {
+    let mut pieces = Vec::new();
+    let has = |x: u16, y: u16| instance.coordinates.contains(&(x, y));
+    for (x, y) in sorted_coordinates(instance) {
+        let n = y > 0 && has(x, y - 1);
+        let e = has((x as i32 + 1) as u16, y);
+        let s = has(x, (y as i32 + 1) as u16);
+        let w = x > 0 && has(x - 1, y);
+
+        let mut piece = 2;
+        let mut angle = 0.0f32;
+        if !n && e && w {
+            piece = 1;
+        } else if !s && !e && !w {
+            // Тупик: сначала кладётся `cap_resource`, затем обычный кусок 9.
+            if let Some(cap) = room.cap_resource.as_ref() {
+                pieces.push(FloorPiece {
+                    model: cap.name.clone(),
+                    rotation: 0.0,
+                    translation: [x as f32, 0.0, y as f32],
+                });
+            }
+            piece = 9;
+        } else if !w {
+            piece = 3;
+        } else if !e {
+            piece = 3;
+            angle = -PI;
+        }
+
+        pieces.push(FloorPiece {
+            model: format!("{name}{piece}"),
+            rotation: angle,
+            translation: [x as f32, 0.0, y as f32],
+        });
+    }
+    pieces
+}
+
+/// Порт `HeroGateTwoByTwoConstructor.constructFloor` (R8): куски 0..n по
+/// порядку координат.
+fn hero_gate_two_by_two(instance: &RoomInstance, name: &str) -> Vec<FloorPiece> {
+    sorted_coordinates(instance)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (x, y))| FloorPiece {
+            model: format!("{name}{i}"),
+            rotation: 0.0,
+            translation: [x as f32, 0.0, y as f32],
+        })
+        .collect()
+}
+
+/// Порт `HeroGateThreeByOneConstructor.constructFloor` (R8).
+///
+/// `Thing.Room.Direction`: NORTH = 0, EAST = 2, SOUTH = 4, WEST = 6.
+fn hero_gate_three_by_one(instance: &RoomInstance, name: &str) -> Vec<FloorPiece> {
+    let direction = instance.direction;
+    let west_or_south = matches!(direction, Some(6) | Some(4));
+    let angle = match direction {
+        Some(0) => -FRAC_PI_2, // NORTH
+        Some(2) => PI,        // EAST
+        Some(4) => FRAC_PI_2, // SOUTH
+        _ => 0.0,             // WEST (и отсутствие направления)
+    };
+    sorted_coordinates(instance)
+        .into_iter()
+        .enumerate()
+        .map(|(j, (x, y))| {
+            let piece = if west_or_south { j as i32 + 3 } else { 5 - j as i32 };
+            FloorPiece {
+                model: format!("{name}{piece}"),
+                rotation: angle,
+                translation: [x as f32, 0.0, y as f32],
+            }
+        })
+        .collect()
+}
+
+/// Порт `HeroGateFrontEndConstructor.constructFloor` (R8): только пол
+/// (кампанейский стол/уровни — UI, в мир не переносится). Куски 1..n,
+/// для 13 и 15 — копия тайла на один назад (фикс широкого экрана).
+fn hero_gate_front_end(instance: &RoomInstance, name: &str) -> Vec<FloorPiece> {
+    let mut pieces = Vec::new();
+    for (i, (x, y)) in sorted_coordinates(instance).into_iter().enumerate() {
+        let piece = i + 1;
+        pieces.push(FloorPiece {
+            model: format!("{name}{piece}"),
+            rotation: 0.0,
+            translation: [x as f32, 0.0, y as f32],
+        });
+        if piece == 13 || piece == 15 {
+            pieces.push(FloorPiece {
+                model: format!("{name}{piece}"),
+                rotation: 0.0,
+                translation: [x as f32, 0.0, y as f32 + 1.0],
+            });
+        }
+    }
+    pieces
+}
+
+/// Порт `NormalConstructor.constructFloor` (обычная комната).
+fn normal(instance: &RoomInstance, name: &str) -> Vec<FloorPiece> {
+    normal_floor(instance, name, false)
+}
+
+/// Порт `WorkshopConstructor` (R10): большие плиты не касаются даже
+/// сторонами (диагональ разрешена). Состояние `bigTiles` ведётся в том же
+/// порядке обхода, что и Java (x снаружи, y внутри).
+fn workshop(instance: &RoomInstance, name: &str) -> Vec<FloorPiece> {
+    normal_floor(instance, name, true)
+}
+
+fn normal_floor(instance: &RoomInstance, name: &str, workshop: bool) -> Vec<FloorPiece> {
+    let Some(matrix) = RoomMatrix::from_room(instance) else {
+        return Vec::new();
+    };
+    let mut pieces = Vec::new();
+    let mut big_tiles = if workshop {
+        Some(vec![false; matrix.width * matrix.height])
+    } else {
+        None
+    };
     // Java: внешний цикл по x, внутренний по y.
     for x in 0..matrix.width as i32 {
         for y in 0..matrix.height as i32 {
@@ -587,8 +819,14 @@ fn normal(instance: &RoomInstance, name: &str) -> Vec<FloorPiece> {
             let wx = matrix.start_x as f32 + x as f32;
             let wz = matrix.start_y as f32 + y as f32;
             let [n, ne, e, se, s, sw, w, nw] = matrix.neighbours(x, y);
-            if n && ne && e && se && s && sw && w && nw {
-                // `useBigFloorTile` по умолчанию true.
+            let all_neighbours = n && ne && e && se && s && sw && w && nw;
+            let use_big = all_neighbours
+                && big_tiles
+                    .as_mut()
+                    .map_or(true, |state| {
+                        workshop_use_big(state, matrix.width, matrix.height, x, y)
+                    });
+            if use_big {
                 pieces.push(FloorPiece {
                     model: format!("{name}9"),
                     rotation: 0.0,
@@ -606,4 +844,209 @@ fn normal(instance: &RoomInstance, name: &str) -> Vec<FloorPiece> {
         }
     }
     pieces
+}
+
+/// Порт `WorkshopConstructor.useBigFloorTile`.
+fn workshop_use_big(
+    state: &mut [bool],
+    width: usize,
+    height: usize,
+    x: i32,
+    y: i32,
+) -> bool {
+    let at = |x: i32, y: i32| -> bool {
+        if x < 0 || y < 0 || x as usize >= width || y as usize >= height {
+            return false;
+        }
+        state[y as usize * width + x as usize]
+    };
+    let n = at(x, y - 1);
+    let e = at(x + 1, y);
+    let s = at(x, y + 1);
+    let w = at(x - 1, y);
+    if !n && !e && !s && !w {
+        state[y as usize * width + x as usize] = true;
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ok_assets::kwd::art::{ArtResource, ArtResourceData};
+
+    fn art(name: &str) -> ArtResource {
+        ArtResource {
+            name: name.into(),
+            flags: 0,
+            type_raw: 0,
+            r#type: None,
+            sometimes_one: 0,
+            start_af: None,
+            end_af: None,
+            unknown_n: None,
+            data: ArtResourceData::Sprite {
+                width: 1.0,
+                height: 1.0,
+                frames: 1,
+            },
+        }
+    }
+
+    fn room(name: &str, tile_construction: TileConstruction) -> Room {
+        Room {
+            name: name.into(),
+            complete_resource: Some(art(name)),
+            cap_resource: Some(art("GateCap")),
+            tile_construction,
+            ..Room::default()
+        }
+    }
+
+    fn instance(coordinates: &[(u16, u16)], direction: Option<u8>) -> RoomInstance {
+        RoomInstance {
+            room_id: 1,
+            terrain_id: 1,
+            has_thing: false,
+            direction,
+            initial_health: 100,
+            coordinates: coordinates.to_vec(),
+            owner_id: 1,
+            health: 100,
+            max_health: 100,
+            destroyed: false,
+            wall_sections: Vec::new(),
+        }
+    }
+
+    fn rect(width: u16, height: u16) -> Vec<(u16, u16)> {
+        let mut coordinates = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                coordinates.push((x, y));
+            }
+        }
+        coordinates
+    }
+
+    #[test]
+    fn hero_gate_floor_pieces_match_constructor() {
+        // R8: ветки `HeroGateConstructor.constructFloor` для 1x3 коридора.
+        let gate = room("Gate", TileConstruction::HeroGate);
+        let pieces = build_floor(&instance(&[(0, 0), (1, 0), (2, 0)], None), &gate);
+        let models: Vec<&str> = pieces.iter().map(|p| p.model.as_str()).collect();
+        assert_eq!(models, ["Gate3", "Gate1", "Gate3"]);
+        // Восточный край поворачивается на -PI (`!E`).
+        assert_eq!(pieces[2].rotation, -PI);
+        // Куски стоят в мировых координатах тайла.
+        assert_eq!(pieces[1].translation, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn hero_gate_dead_end_emits_cap_before_piece_9() {
+        // R8: `!S && !E && !W` — cap_resource + обычный кусок 9 на том же тайле.
+        let gate = room("Gate", TileConstruction::HeroGate);
+        let pieces = build_floor(&instance(&[(5, 5)], None), &gate);
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[0].model, "GateCap");
+        assert_eq!(pieces[1].model, "Gate9");
+        assert_eq!(pieces[0].translation, [5.0, 0.0, 5.0]);
+        assert_eq!(pieces[1].translation, [5.0, 0.0, 5.0]);
+    }
+
+    #[test]
+    fn hero_gate_two_by_two_floor_uses_coordinate_order() {
+        // R8: `HeroGateTwoByTwoConstructor` — модель = имя + индекс.
+        let gate = room("Gate2x2", TileConstruction::HeroGateTwoByTwo);
+        let pieces = build_floor(&instance(&rect(2, 2), None), &gate);
+        let models: Vec<&str> = pieces.iter().map(|p| p.model.as_str()).collect();
+        assert_eq!(models, ["Gate2x20", "Gate2x21", "Gate2x22", "Gate2x23"]);
+        assert_eq!(pieces[2].translation, [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn hero_gate_three_by_one_floor_rotates_by_direction() {
+        // R8: NORTH -> 5-j и -HALF_PI.
+        let gate = room("Gate3x1", TileConstruction::HeroGateThreeByOne);
+        let north = build_floor(
+            &instance(&[(0, 0), (1, 0), (2, 0)], Some(0)),
+            &gate,
+        );
+        let models: Vec<&str> = north.iter().map(|p| p.model.as_str()).collect();
+        assert_eq!(models, ["Gate3x15", "Gate3x14", "Gate3x13"]);
+        assert!(north.iter().all(|p| p.rotation == -FRAC_PI_2));
+
+        // WEST -> j+3 и без поворота.
+        let west = build_floor(
+            &instance(&[(0, 0), (1, 0), (2, 0)], Some(6)),
+            &gate,
+        );
+        let models: Vec<&str> = west.iter().map(|p| p.model.as_str()).collect();
+        assert_eq!(models, ["Gate3x13", "Gate3x14", "Gate3x15"]);
+        assert!(west.iter().all(|p| p.rotation == 0.0));
+    }
+
+    #[test]
+    fn combat_pit_places_door_on_first_tile_with_south_inside() {
+        // R9: 3x3, первый тайл с полностью внутренним южным соседом — (1,0).
+        let pit = room("Pit", TileConstruction::DoubleQuad);
+        let pieces = build_floor(&instance(&rect(3, 3), None), &pit);
+        let doors: Vec<&FloorPiece> = pieces.iter().filter(|p| p.model == "Pit14").collect();
+        assert_eq!(doors.len(), 1);
+        assert_eq!(doors[0].translation, [0.75, 0.0, -0.25]);
+        // 1 дверь + 8 тайлов по 4 куска `DoubleQuad`.
+        assert_eq!(pieces.len(), 1 + 8 * 4);
+    }
+
+    #[test]
+    fn temple_pools_cover_fully_inside_tiles() {
+        // R9: у 5x5 полностью внутренние — 3x3 = 9 тайлов, один водоём.
+        let temple = room("Temple", TileConstruction::DoubleQuad);
+        let pools = build_temple_pools(&instance(&rect(5, 5), None));
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].coordinates.len(), 9);
+        assert!(pools[0].coordinates.contains(&(1, 1)));
+        assert!(pools[0].coordinates.contains(&(3, 3)));
+        assert!(!pools[0].coordinates.contains(&(0, 0)));
+    }
+
+    #[test]
+    fn temple_floor_is_still_double_quad() {
+        // R9: водоёмы не заменяют пол — он строится для всех тайлов.
+        let temple = room("Temple", TileConstruction::DoubleQuad);
+        let pieces = build_floor(&instance(&rect(3, 3), None), &temple);
+        assert_eq!(pieces.len(), 9 * 4);
+    }
+
+    #[test]
+    fn workshop_big_tiles_never_touch_orthogonally() {
+        // R10: в обычной комнате 4 больших плиты (2x2 внутри), в Work Shop —
+        // только две, и они соприкасаются лишь по диагонали.
+        let normal_room = room("Lair", TileConstruction::Normal);
+        let normal_pieces = build_floor(&instance(&rect(4, 4), None), &normal_room);
+        let normal_big: Vec<[f32; 3]> = normal_pieces
+            .iter()
+            .filter(|p| p.model == "Lair9")
+            .map(|p| p.translation)
+            .collect();
+        assert_eq!(normal_big.len(), 4);
+
+        let workshop = room("Work Shop", TileConstruction::Normal);
+        let pieces = build_floor(&instance(&rect(4, 4), None), &workshop);
+        let big: Vec<[f32; 3]> = pieces
+            .iter()
+            .filter(|p| p.model == "Work Shop9")
+            .map(|p| p.translation)
+            .collect();
+        assert_eq!(big.len(), 2);
+        // Все пары больших плит — не соседи по стороне.
+        for (i, a) in big.iter().enumerate() {
+            for b in &big[i + 1..] {
+                let manhattan = (a[0] - b[0]).abs() + (a[2] - b[2]).abs();
+                assert!(manhattan > 1.0, "big tiles touch: {a:?} {b:?}");
+            }
+        }
+    }
 }
