@@ -715,6 +715,13 @@ impl World {
             point: Some(point),
             blueprint: true,
             hidden: trap.flags & ok_assets::kwd::catalog2::trap_flag::INVISIBLE != 0,
+            // `setArmed` для чертежа не вызывается: `Health`/`HealthGain` нет.
+            health: 0,
+            max_health: 0,
+            health_gain: 0,
+            health_gain_time: None,
+            recharged_time: 0.0,
+            charge_start_time: None,
         });
         TrapPlacementFailure::None
     }

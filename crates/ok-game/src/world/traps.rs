@@ -1,25 +1,34 @@
-//! Порт загрузки ловушек `TrapsController` и оплаты выстрела `TrapSystem`
-//! (OpenKeeper, GPL-3.0-or-later).
+//! Порт `TrapsController` и `TrapSystem` (OpenKeeper, GPL-3.0-or-later).
 //!
 //! Ловушки уровня создаются из `Thing.Trap` с владельцем и компонентом
 //! `Mana(-trap.getManaUsage())`, если они не blueprint (`number_of_shots != 0`)
 //! и `manaUsage > 0` (`TrapsController.loadTrap` -> `setArmed`). Взведённая
-//! ловушка платит эту ману каждый час, пока стоит. Перед выстрелом
-//! `TrapSystem.payForShot` списывает `manaCostToFire`, если у ловушки есть
-//! `REQUIRE_MANA`; добрый игрок не платит, а без маны выстрела нет.
-//! Для рендера дополнительно хранятся позиция тайла, blueprint и hidden
-//! (`TrapViewState`); сам поиск цели, стрельба и лечение ловушки не
-//! перенесены, поэтому `pay_for_shot` вызывается будущим `TrapSystem`.
+//! ловушка платит эту ману каждый час, пока стоит, и получает
+//! `Health`/`HealthGain` из каталога.
+//!
+//! `TrapSystem.processTick`: не-blueprint ловушки лечатся раз в секунду
+//! (`HealthGain`), ждут перезарядки, ищут жертву (ближайший враг по линии
+//! видимости для `LINE_OF_SIGHT`, существо на своём тайле для
+//! `PRESSURE`/`TRIGGER`), заряжаются `chargeTime` и стреляют, списывая
+//! `manaCostToFire` (`REQUIRE_MANA`). После выстрела ловушка перезаряжается
+//! `rechargeTime`, а `REVEAL_WHEN_FIRED` раскрывает её другим игрокам.
+//! Скрытые ловушки раскрывают существа с `REVEALS_ADJACENT_TRAPS` в 3×3.
+//! Волны Trigger-ловушек и дверные ловушки не перенесены (в отчёте).
 
-use ok_assets::kwd::catalog2::trap_flag;
+use ok_assets::kwd::catalog2::{trap_flag, Trap, TrapTriggerType};
+use ok_assets::kwd::creatures::creature_flag;
 use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::KwdFile;
 
-use super::World;
+use super::{World, WorldCreatureId, NEUTRAL_PLAYER_ID};
+use crate::movement::position_tile;
 use crate::navigation::Point;
 
-/// Порт загруженной `Thing.Trap` (`TrapsController.loadTrap`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Порт `TrapSystem.TRAP_REVEAL_RANGE`: своя клетка и восемь вокруг.
+const TRAP_REVEAL_RANGE: i32 = 1;
+
+/// Порт загруженной `Thing.Trap` (`TrapsController.loadTrap` + `TrapFiring`).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WorldTrap {
     pub trap_id: u8,
     pub owner_id: u8,
@@ -34,6 +43,17 @@ pub struct WorldTrap {
     pub blueprint: bool,
     /// `TrapViewState.hidden`: `Trap.TrapFlag.INVISIBLE`.
     pub hidden: bool,
+    /// `Health(trap.getHealth(), trap.getHealth())`; 0 у blueprint.
+    pub health: i32,
+    pub max_health: i32,
+    /// `HealthGain.healthGain`; 0 — компонента нет.
+    pub health_gain: i32,
+    /// `HealthGain.nextGainTime`; `None` — прибавка ещё не запланирована.
+    pub health_gain_time: Option<f64>,
+    /// `TrapFiring.rechargedTime`: до этого времени ловушка не стреляет.
+    pub recharged_time: f64,
+    /// `TrapFiring.chargeStartTime`; `None` — `NOT_CHARGING`.
+    pub charge_start_time: Option<f64>,
 }
 
 impl World {
@@ -70,6 +90,9 @@ impl World {
             } else {
                 0
             };
+            // `setArmed`: `Health` и `HealthGain` только у взведённой ловушки.
+            let health = if armed { i32::from(definition.health) } else { 0 };
+            let health_gain = if armed { i32::from(definition.health_gain) } else { 0 };
             self.traps.push(WorldTrap {
                 trap_id: trap.trap_id,
                 owner_id: trap.player_id,
@@ -78,12 +101,18 @@ impl World {
                 point,
                 blueprint,
                 hidden: definition.flags & trap_flag::INVISIBLE != 0,
+                health,
+                max_health: health,
+                health_gain,
+                health_gain_time: None,
+                recharged_time: 0.0,
+                charge_start_time: None,
             });
         }
     }
 
     /// `TrapsController.setArmed`/`armTrap`: взведённая ловушка получает
-    /// `Mana(-manaUsage)` (или теряет её при снятии с взвода).
+    /// `Health`/`HealthGain` и `Mana(-manaUsage)`; blueprint снимает флаг.
     pub fn set_trap_armed(&mut self, kwd: &KwdFile, index: usize, armed: bool) -> bool {
         let Some(trap) = self.traps.get(index) else {
             return false;
@@ -100,9 +129,19 @@ impl World {
         } else {
             0
         };
+        let health = if armed { i32::from(definition.health) } else { 0 };
+        let health_gain = if armed { i32::from(definition.health_gain) } else { 0 };
         let trap = &mut self.traps[index];
         trap.armed = armed;
         trap.mana_generation = mana_generation;
+        trap.health = health;
+        trap.max_health = health;
+        trap.health_gain = health_gain;
+        trap.health_gain_time = None;
+        // `armTrap` снимает `TrapViewState.blueprint`.
+        if armed {
+            trap.blueprint = false;
+        }
         true
     }
 
@@ -138,13 +177,387 @@ impl World {
         self.add_keeper_mana(owner_id, -mana_cost);
         true
     }
+
+    /// Порт `TrapSystem.processTick`: лечение, раскрытие и обработка ловушек.
+    /// Вызывать после `tick_health` и до `tick_shots` (как `GameLoopManager`:
+    /// `HealthSystem` … `TrapSystem` → `ShotSystem`).
+    pub fn tick_traps(&mut self, kwd: &KwdFile, time: f64) {
+        self.reveal_hidden_traps(kwd);
+        for index in 0..self.traps.len() {
+            if self.traps[index].blueprint {
+                continue;
+            }
+            self.tick_trap_health_gain(index, time);
+            self.process_trap(kwd, index, time);
+        }
+    }
+
+    /// `HealthGain`: раз в секунду по фиксированному такту. В Java прибавка
+    /// идёт в `HealthSystem` «где бы ловушка ни стояла»; здесь так же.
+    fn tick_trap_health_gain(&mut self, index: usize, time: f64) {
+        let trap = &mut self.traps[index];
+        if trap.health_gain <= 0 || trap.max_health <= 0 {
+            return;
+        }
+        match trap.health_gain_time {
+            None => trap.health_gain_time = Some(time + 1.0),
+            Some(next) if time >= next => {
+                trap.health_gain_time = Some(next + 1.0);
+                if trap.health != trap.max_health {
+                    trap.health = (trap.health + trap.health_gain).min(trap.max_health);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn process_trap(&mut self, kwd: &KwdFile, index: usize, time: f64) {
+        let trap = self.traps[index];
+        let Some(definition) = kwd
+            .traps
+            .as_ref()
+            .and_then(|traps| traps.get(&trap.trap_id))
+        else {
+            return;
+        };
+        if time < trap.recharged_time {
+            return;
+        }
+        // `trap.getShotTypeId() == 0`: стрелять нечем (Guard Post).
+        if definition.shot_type_id == 0 {
+            return;
+        }
+        let target = self.trap_find_target(kwd, &trap, definition);
+        let Some(target) = target else {
+            // Потеря жертвы начинает заряд заново.
+            if self.traps[index].charge_start_time.is_some() {
+                self.traps[index].charge_start_time = None;
+            }
+            return;
+        };
+        let charge_start = trap.charge_start_time.unwrap_or(time);
+        if time - charge_start < f64::from(definition.charge_time)
+            || !self.trap_fire(kwd, index, target, time)
+        {
+            if self.traps[index].charge_start_time != Some(charge_start) {
+                self.traps[index].charge_start_time = Some(charge_start);
+            }
+        }
+    }
+
+    /// `TrapSystem.fire`: оплата, выстрел (летящий или мгновенный), раскрытие
+    /// и перезарядка. `false` — владелец не заплатил, попытка повторится.
+    fn trap_fire(
+        &mut self,
+        kwd: &KwdFile,
+        index: usize,
+        target: WorldCreatureId,
+        time: f64,
+    ) -> bool {
+        let trap = self.traps[index];
+        let Some(point) = trap.point else {
+            return false;
+        };
+        let Some(definition) = kwd
+            .traps
+            .as_ref()
+            .and_then(|traps| traps.get(&trap.trap_id))
+        else {
+            return false;
+        };
+        let Some(creature) = self.creature(target) else {
+            return false;
+        };
+        let target_position = {
+            let position = creature.position();
+            [position[0], position[1] + creature.height / 2.0, position[2]]
+        };
+        if !self.trap_pay_for_shot(kwd, index) {
+            return false;
+        }
+        let trap_position = [f32::from(point.0), super::FLOOR_HEIGHT, f32::from(point.1)];
+        let start = trap_shot_start(trap_position, target_position, definition.shot_offset);
+        // `fireFlyingShot`: летит только `LINE_OF_SIGHT`; `PRESSURE`/`TRIGGER`
+        // бьют мгновенно (`createShot`).
+        let flying = definition.parsed_trigger_type() == Some(TrapTriggerType::LineOfSight);
+        let fired = flying
+            && self.fire_shot(
+                kwd,
+                definition.shot_type_id,
+                definition.shot_data1 as i32,
+                definition.shot_data2 as i32,
+                trap.owner_id,
+                start,
+                Some(target),
+                Some(super::shots::ShotSource::Trap(index)),
+                0.0,
+            );
+        if !fired {
+            self.create_shot(
+                kwd,
+                definition.shot_type_id,
+                definition.shot_data1 as i32,
+                definition.shot_data2 as i32,
+                trap.owner_id,
+                trap_position,
+                Some(target),
+                None,
+            );
+        }
+        if definition.flags & trap_flag::REVEAL_WHEN_FIRED != 0 {
+            self.traps[index].hidden = false;
+        }
+        self.traps[index].recharged_time = time + f64::from(definition.recharge_time);
+        self.traps[index].charge_start_time = None;
+        true
+    }
+
+    /// `TrapSystem.findTarget` по `TriggerType`. Волны Trigger-ловушек и
+    /// захват триггера соседней Trigger-ловушкой не перенесены.
+    fn trap_find_target(
+        &self,
+        kwd: &KwdFile,
+        trap: &WorldTrap,
+        definition: &Trap,
+    ) -> Option<WorldCreatureId> {
+        let trigger = definition.parsed_trigger_type()?;
+        let point = trap.point?;
+        match trigger {
+            TrapTriggerType::LineOfSight => self.trap_target_in_sight(
+                kwd,
+                trap,
+                point,
+                definition.trigger_data as i32,
+            ),
+            TrapTriggerType::Pressure => {
+                self.trap_target_on_tile(kwd, trap.owner_id, point, true)
+            }
+            TrapTriggerType::Trigger => {
+                self.trap_target_on_tile(kwd, trap.owner_id, point, false)
+            }
+            TrapTriggerType::None => None,
+        }
+    }
+
+    /// `findTargetInSight`: ближайший враг в радиусе `range` тайлов, которого
+    /// видно по `PositionSystem.hasLineOfSight`.
+    fn trap_target_in_sight(
+        &self,
+        kwd: &KwdFile,
+        trap: &WorldTrap,
+        point: Point,
+        range: i32,
+    ) -> Option<WorldCreatureId> {
+        if range < 0 {
+            return None;
+        }
+        let trap_position = [f32::from(point.0), f32::from(point.1)];
+        let mut closest = (range * range) as f32;
+        let mut target = None;
+        for (id, creature) in self.creatures() {
+            if !self.is_enemy_of(trap.owner_id, creature.owner_id)
+                || !self.can_set_off_traps(kwd, creature, true)
+            {
+                continue;
+            }
+            let position = creature.position();
+            let dx = position[0] - trap_position[0];
+            let dz = position[2] - trap_position[1];
+            let distance_squared = dx * dx + dz * dz;
+            if distance_squared < closest
+                && self.trap_has_line_of_sight(
+                    kwd,
+                    trap_position,
+                    [position[0], position[2]],
+                )
+            {
+                closest = distance_squared;
+                target = Some(id);
+            }
+        }
+        target
+    }
+
+    /// `findTargetOnTile`: существо на тайле ловушки; чужое и не нейтральное.
+    fn trap_target_on_tile(
+        &self,
+        kwd: &KwdFile,
+        owner_id: u8,
+        point: Point,
+        check_creature_type: bool,
+    ) -> Option<WorldCreatureId> {
+        for (id, creature) in self.creatures() {
+            if position_tile(creature.pose.position) != Some(point) {
+                continue;
+            }
+            let creature_owner = creature.owner_id;
+            if creature_owner != owner_id
+                && creature_owner != NEUTRAL_PLAYER_ID
+                && self.can_set_off_traps(kwd, creature, check_creature_type)
+            {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// `isEnemy` через хранителя владельца; без контроллера — как в Java.
+    fn is_enemy_of(&self, owner_id: u8, other_id: u8) -> bool {
+        self.keeper(owner_id)
+            .map_or(other_id != owner_id && other_id != NEUTRAL_PLAYER_ID, |keeper| {
+                keeper.is_enemy(i16::from(other_id))
+            })
+    }
+
+    /// `canSetOffTraps`: жив, в сознании, не в руке/тюрьме; тип не `IS_HORNY`.
+    fn can_set_off_traps(
+        &self,
+        kwd: &KwdFile,
+        creature: &super::WorldCreature,
+        check_creature_type: bool,
+    ) -> bool {
+        if creature.health.is_none_or(|health| health.current <= 0)
+            || creature.condition != super::CreatureCondition::Mobile
+            || creature.hand_carried()
+            || creature.imprisoned
+            || creature.removed
+        {
+            return false;
+        }
+        if check_creature_type {
+            return kwd
+                .creatures
+                .as_ref()
+                .and_then(|creatures| creatures.get(&creature.creature_id))
+                .is_none_or(|definition| definition.flags & creature_flag::IS_HORNY == 0);
+        }
+        true
+    }
+
+    /// `TrapSystem.revealHiddenTraps`/`isRevealed`: враг с
+    /// `REVEALS_ADJACENT_TRAPS` в 3×3 раскрывает скрытую ловушку.
+    fn reveal_hidden_traps(&mut self, kwd: &KwdFile) {
+        for index in 0..self.traps.len() {
+            let trap = self.traps[index];
+            if !trap.hidden || trap.blueprint {
+                continue;
+            }
+            let Some(point) = trap.point else {
+                continue;
+            };
+            let revealed = self.creatures().any(|(_, creature)| {
+                let Some(creature_tile) = position_tile(creature.pose.position) else {
+                    return false;
+                };
+                let dx = i32::from(creature_tile.0) - i32::from(point.0);
+                let dy = i32::from(creature_tile.1) - i32::from(point.1);
+                dx.abs() <= TRAP_REVEAL_RANGE
+                    && dy.abs() <= TRAP_REVEAL_RANGE
+                    && self.is_enemy_of(creature.owner_id, trap.owner_id)
+                    && self.can_set_off_traps(kwd, creature, false)
+                    && kwd
+                        .creatures
+                        .as_ref()
+                        .and_then(|creatures| creatures.get(&creature.creature_id))
+                        .is_some_and(|definition| {
+                            definition.flags & creature_flag::REVEALS_ADJACENT_TRAPS != 0
+                        })
+            });
+            if revealed {
+                self.traps[index].hidden = false;
+            }
+        }
+    }
+
+    /// `PositionSystem.blocksSenses`: выход за карту и `SOLID` закрывают линию.
+    fn trap_blocks_senses(&self, kwd: &KwdFile, x: i32, y: i32) -> bool {
+        let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) else {
+            return true;
+        };
+        self.tile(x, y).is_none_or(|tile| {
+            self.terrain(kwd, tile).is_some_and(|terrain| {
+                terrain.has_flag(ok_assets::kwd::terrain::terrain_flag::SOLID)
+            })
+        })
+    }
+
+    /// `PositionSystem.hasLineOfSight` (как `world::combat`): от тайла к тайлу,
+    /// через угол линию закрывает любой из двух тайлов возле него.
+    fn trap_has_line_of_sight(&self, kwd: &KwdFile, from: [f32; 2], to: [f32; 2]) -> bool {
+        let Some(start) = position_tile(from) else {
+            return false;
+        };
+        let (mut x, mut y) = (i32::from(start.0), i32::from(start.1));
+        let dx = to[0] - from[0];
+        let dz = to[1] - from[1];
+        let step_x = if dx > 0.0 { 1 } else { -1 };
+        let step_y = if dz > 0.0 { 1 } else { -1 };
+        let mut edge_x = if dx == 0.0 {
+            f32::MAX
+        } else {
+            ((x as f32 + step_x as f32 * 0.5) - from[0]) / dx
+        };
+        let mut edge_y = if dz == 0.0 {
+            f32::MAX
+        } else {
+            ((y as f32 + step_y as f32 * 0.5) - from[1]) / dz
+        };
+        while edge_x < 1.0 || edge_y < 1.0 {
+            let crosses_x = edge_x <= edge_y;
+            let crosses_y = edge_y <= edge_x;
+            if crosses_x
+                && crosses_y
+                && (self.trap_blocks_senses(kwd, x + step_x, y)
+                    || self.trap_blocks_senses(kwd, x, y + step_y))
+            {
+                return false;
+            }
+            if crosses_x {
+                x += step_x;
+                edge_x += 1.0 / dx.abs();
+            }
+            if crosses_y {
+                y += step_y;
+                edge_y += 1.0 / dz.abs();
+            }
+            if self.trap_blocks_senses(kwd, x, y) {
+                return false;
+            }
+        }
+        true
+    }
 }
+
+/// `TrapSystem.getShotStart`: выстрел начинается перед ловушкой, повёрнутой
+/// к жертве, и выше пола на `shotOffset.z`.
+fn trap_shot_start(trap_position: [f32; 3], target_position: [f32; 3], offset: [f32; 3]) -> [f32; 3] {
+    let mut result = trap_position;
+    let forward = [
+        target_position[0] - trap_position[0],
+        0.0,
+        target_position[2] - trap_position[2],
+    ];
+    let length_squared = forward[0] * forward[0] + forward[2] * forward[2];
+    if length_squared > 0.0 {
+        let length = length_squared.sqrt();
+        result[0] -= forward[0] / length * offset[1];
+        result[2] -= forward[2] / length * offset[1];
+    }
+    result[1] += offset[2];
+    result
+}
+
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
-    use ok_assets::kwd::catalog2::{trap_flag, Trap};
+    use ok_assets::kwd::catalog2::{
+        shot_flag, trap_flag, Shot, ShotCollideType, ShotDamageType, Trap, TrapTriggerType,
+    };
+    use ok_assets::kwd::creatures::{
+        creature_flag, Creature, CreatureAttributes,
+    };
     use ok_assets::kwd::terrain::{terrain_flag, Terrain};
     use ok_assets::kwd::things::{Thing, TrapThing};
     use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
@@ -152,6 +565,7 @@ mod tests {
     use super::*;
 
     const PLAYER: u8 = 3;
+    const ENEMY: u8 = 4;
     const GOOD: u8 = 1;
 
     fn fixture(player_id: u8, number_of_shots: u8, flags: u32) -> KwdFile {
@@ -254,5 +668,182 @@ mod tests {
             .set_mana(0);
         assert!(world.trap_pay_for_shot(&good, 0));
         assert_eq!(world.keeper(GOOD).unwrap().mana(), 0);
+    }
+
+    /// Мир 3×3: ловушка на (1, 1), необязательный враг на (2, 1),
+    /// каталоги ловушки и летящего выстрела.
+    fn trapping_fixture(
+        trap_flags: u32,
+        creature_flags: u32,
+        trigger_type: u8,
+        with_creature: bool,
+    ) -> (KwdFile, World) {
+        let kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: 30,
+                ..Default::default()
+            }),
+            map: Some(GameMap {
+                width: 3,
+                height: 3,
+                tiles: [1u8; 9]
+                    .into_iter()
+                    .map(|terrain_id| Tile {
+                        terrain_id,
+                        player_id: PLAYER,
+                        bridge: BridgeTerrainType::None,
+                        unknown: 0,
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(BTreeMap::from([(
+                1,
+                Terrain {
+                    terrain_id: 1,
+                    flags: terrain_flag::OWNABLE,
+                    ..Default::default()
+                },
+            )])),
+            things: Some(vec![Thing::Trap(TrapThing {
+                pos_x: 1,
+                pos_y: 1,
+                trap_id: 1,
+                player_id: PLAYER,
+                number_of_shots: 1,
+                ..Default::default()
+            })]),
+            traps: Some(BTreeMap::from([(
+                1,
+                Trap {
+                    shot_type_id: 1,
+                    charge_time: 0.0,
+                    recharge_time: 10.0,
+                    trigger_type,
+                    trigger_data: 5,
+                    mana_usage: 5,
+                    mana_cost_to_fire: 40,
+                    health: 50,
+                    health_gain: 10,
+                    flags: trap_flags,
+                    ..Default::default()
+                },
+            )])),
+            shots: Some(BTreeMap::from([(
+                1,
+                Shot {
+                    shot_id: 1,
+                    speed: 1.0,
+                    flags: shot_flag::MOVE_TOWARDS_TARGET,
+                    health: 5,
+                    radius: 0.5,
+                    collide_type: ShotCollideType::EnemyCreatures.value(),
+                    damage_type: ShotDamageType::HitThing.value(),
+                    ..Default::default()
+                },
+            )])),
+            creatures: Some(BTreeMap::from([(
+                1,
+                Creature {
+                    creature_id: 1,
+                    flags: creature_flags,
+                    attributes: CreatureAttributes {
+                        width: 1.0,
+                        height: 1.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        if with_creature {
+            world.push_test_creature([2.0, 1.0], ENEMY, false, false);
+        }
+        (kwd, world)
+    }
+
+    /// U29: взведённая ловушка выбирает врага по LOS, заряжается и стреляет,
+    /// списывая `manaCostToFire`; перезарядка не даёт стрелять каждый такт.
+    #[test]
+    fn trap_fires_at_enemy_and_pays_mana() {
+        let (kwd, mut world) =
+            trapping_fixture(trap_flag::REQUIRE_MANA, 0, TrapTriggerType::LineOfSight.value(), true);
+        world
+            .research
+            .keeper_mut(PLAYER)
+            .expect("хранитель")
+            .set_mana(100);
+        world.tick_traps(&kwd, 0.0);
+
+        assert_eq!(world.keeper(PLAYER).unwrap().mana(), 60);
+        assert_eq!(world.shots().len(), 1);
+        let shot = &world.shots()[0];
+        assert_eq!(shot.shot_id, 1);
+        assert_eq!(shot.owner_id, PLAYER);
+        assert_eq!(shot.target, Some(WorldCreatureId(0)));
+        assert_eq!(world.traps()[0].recharged_time, 10.0);
+        assert_eq!(world.traps()[0].charge_start_time, None);
+
+        // Перезарядка: на 0.5 с ловушка молчит.
+        world.tick_traps(&kwd, 0.5);
+        assert_eq!(world.shots().len(), 1);
+    }
+
+    /// U29: без маны выстрела нет, заряд сохраняется и попытка повторяется.
+    #[test]
+    fn trap_without_mana_keeps_charging() {
+        let (kwd, mut world) =
+            trapping_fixture(trap_flag::REQUIRE_MANA, 0, TrapTriggerType::LineOfSight.value(), true);
+        world
+            .research
+            .keeper_mut(PLAYER)
+            .expect("хранитель")
+            .set_mana(20);
+        world.tick_traps(&kwd, 0.0);
+        assert!(world.shots().is_empty());
+        assert_eq!(world.traps()[0].charge_start_time, Some(0.0));
+        assert_eq!(world.keeper(PLAYER).unwrap().mana(), 20);
+
+        world.tick_traps(&kwd, 1.0);
+        assert!(world.shots().is_empty());
+        assert_eq!(world.traps()[0].charge_start_time, Some(0.0));
+    }
+
+    /// U29: `HealthGain` — раз в секунду по фиксированному такту.
+    #[test]
+    fn trap_regenerates_health_once_per_second() {
+        let (kwd, mut world) =
+            trapping_fixture(0, 0, TrapTriggerType::None.value(), false);
+        world.traps[0].health = 20;
+
+        world.tick_traps(&kwd, 0.0);
+        assert_eq!(world.traps()[0].health, 20);
+        assert_eq!(world.traps()[0].health_gain_time, Some(1.0));
+        world.tick_traps(&kwd, 0.5);
+        assert_eq!(world.traps()[0].health, 20);
+        world.tick_traps(&kwd, 1.0);
+        assert_eq!(world.traps()[0].health, 30);
+        world.tick_traps(&kwd, 2.0);
+        assert_eq!(world.traps()[0].health, 40);
+    }
+
+    /// U29: враг с `REVEALS_ADJACENT_TRAPS` раскрывает скрытую ловушку.
+    #[test]
+    fn hidden_trap_is_revealed_by_adjacent_enemy() {
+        let (kwd, mut world) = trapping_fixture(
+            trap_flag::INVISIBLE,
+            creature_flag::REVEALS_ADJACENT_TRAPS,
+            TrapTriggerType::None.value(),
+            true,
+        );
+        assert!(world.traps()[0].hidden);
+        world.tick_traps(&kwd, 0.0);
+        assert!(!world.traps()[0].hidden);
+
+        let (kwd, mut world) =
+            trapping_fixture(trap_flag::INVISIBLE, 0, TrapTriggerType::None.value(), true);
+        world.tick_traps(&kwd, 0.0);
+        assert!(world.traps()[0].hidden);
     }
 }
