@@ -7,7 +7,7 @@ use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::KwdFile;
 
 use super::{GameEvent, GameEventType, World};
-use crate::movement::Health;
+use crate::movement::{position_tile, Health};
 use crate::navigation::{offset, Point, CARDINAL};
 
 const LOCKED: u8 = 1;
@@ -17,6 +17,29 @@ const IS_BARRICADE: u32 = 0x0040;
 /// Ссылка на дверь не переиспользуется после её удаления.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WorldDoorId(usize);
+
+/// Порт компонента `DoorViewState`: визуальное состояние двери
+/// (`DoorsController.loadDoor`, `DoorViewSystem`, `DoorViewControl`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DoorViewState {
+    pub door_id: u8,
+    pub locked: bool,
+    pub blueprint: bool,
+    /// `DoorViewSystem`: на тайле двери стоит существо её владельца.
+    pub open: bool,
+    /// Время логики, когда `open` последний раз изменилось; `None` — дверь
+    /// ещё в начальной позе (`DoorViewControl.setSpatial` играет ее конечным
+    /// кадром, без анимации).
+    pub animation_started_at: Option<f64>,
+}
+
+impl DoorViewState {
+    /// Сколько секунд open/close-анимация играет к моменту `now`.
+    pub fn animation_elapsed(&self, now: f64) -> Option<f64> {
+        self.animation_started_at
+            .map(|start| (now - start).max(0.0))
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Support {
@@ -47,6 +70,16 @@ pub struct WorldDoor {
     pub owner_id: u8,
     pub locked: bool,
     pub blueprint: bool,
+    /// Порт `DoorViewState.open`: дверь открыта, пока на её тайле стоит
+    /// существо её владельца (`DoorViewSystem`). Логика проходимости читает
+    /// это поле в `blocking_door` (аудит: open-состояние в блокировке пути).
+    pub open: bool,
+    /// Время логики, когда `open` последний раз менялось; `None` — дверь
+    /// ещё в начальной позе.
+    pub animation_started_at: Option<f64>,
+    /// Порт `Interaction.interactable`: `DoorsController.loadDoor` ставит
+    /// каждой двери `Interaction(true, false, false, false, false)`.
+    pub interactable: bool,
     /// Порт компонента `Health`: у чертежа его нет (`DoorsController.loadDoor`
     /// вызывает `setBuilt` только для построенной двери). `maximum` — из
     /// каталога `Door.health`.
@@ -86,6 +119,36 @@ impl WorldDoor {
     /// иначе — 0 (восток-запад).
     pub fn rotation(&self) -> f32 {
         self.rotation
+    }
+
+    /// `DoorViewSystem` следит только за построенными и незапертыми
+    /// дверями (`AndFilter locked == false, blueprint == false`).
+    fn is_watched(&self) -> bool {
+        !self.blueprint && !self.locked
+    }
+
+    /// `GameWorldController.canInteract` для двери: владелец, компонент
+    /// `Interaction` и `isEntityIncapacitated`.
+    pub fn can_interact(&self, player_id: u8) -> bool {
+        self.interactable && self.owner_id == player_id && !self.is_incapacitated()
+    }
+
+    /// `isEntityIncapacitated`: без `Health`; `Unconscious` и `CreatureFall`
+    /// у двери не бывает.
+    pub fn is_incapacitated(&self) -> bool {
+        self.health.is_none()
+    }
+
+    /// View-данные (`DoorViewState`): open/blueprint/locked и тайминг
+    /// open/close-анимации.
+    pub fn view(&self) -> DoorViewState {
+        DoorViewState {
+            door_id: self.door_id,
+            locked: self.locked,
+            blueprint: self.blueprint,
+            open: self.open,
+            animation_started_at: self.animation_started_at,
+        }
     }
 }
 
@@ -151,6 +214,11 @@ impl World {
             owner_id,
             locked,
             blueprint,
+            // `DoorsController.loadDoor`: `DoorViewState(doorId, locked,
+            // blueprint, false)` — новая дверь закрыта.
+            open: false,
+            animation_started_at: None,
+            interactable: true,
             // `setBuilt` в Java: Health(door.health, door.health); у чертежа
             // компонента нет, но значение каталога запоминается для постройки.
             health: (!blueprint).then_some(Health {
@@ -195,11 +263,40 @@ impl World {
             .filter_map(|&id| Some((id, self.door(id)?)))
     }
 
+    /// Порт `DoorViewState` для одной двери.
+    pub fn door_view(&self, id: WorldDoorId) -> Option<DoorViewState> {
+        self.door(id).map(WorldDoor::view)
+    }
+
+    /// View-данные всех живых дверей (для рендера `DoorViewControl`).
+    pub fn door_views(&self) -> impl Iterator<Item = (WorldDoorId, DoorViewState)> + '_ {
+        self.doors
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                entry.as_ref().map(|door| (WorldDoorId(index), door.view()))
+            })
+    }
+
+    /// Время логики, которым датируется `DoorViewState::animation_started_at`.
+    pub fn logic_time(&self) -> f64 {
+        self.health_time
+    }
+
+    /// `PositionSystem.getBlockingDoor` с учётом open-состояния: открытая
+    /// дверь не блокирует путь. Запертая дверь всегда закрыта
+    /// (`GameWorldController.interact` закрывает её при запирании), поэтому
+    /// проверка замка идёт первой.
     pub fn blocking_door(&self, point: Point, player_id: u8) -> Option<WorldDoorId> {
-        let (id, door) = self
-            .doors_at(point)
-            .find(|(_, door)| !door.blueprint)?;
-        (door.locked || door.owner_id != player_id).then_some(id)
+        let (id, door) = self.doors_at(point).find(|(_, door)| !door.blueprint)?;
+        if door.locked {
+            return Some(id);
+        }
+        if door.open {
+            return None;
+        }
+        (door.owner_id != player_id).then_some(id)
     }
 
     /// Создать чертёж после проверки стоимости и прочих условий строительства.
@@ -237,14 +334,26 @@ impl World {
         was_blueprint
     }
 
+    /// Порт `GameWorldController.interact` для двери: публичное
+    /// переключение замка с проверками `canInteract` (владение, `Interaction`,
+    /// недееспособность). Запирание закрывает дверь, как в Java
+    /// (`!locked ? false : open`), отпирание оставляет open как есть.
     pub fn toggle_door_lock(&mut self, id: WorldDoorId, player_id: u8) -> bool {
-        let Some(Some(door)) = self.doors.entries.get_mut(id.0) else {
+        let now = self.health_time;
+        let Some(door) = self.door_mut(id) else {
             return false;
         };
-        if door.blueprint || door.owner_id != player_id {
+        if door.blueprint || !door.can_interact(player_id) {
             return false;
         }
-        door.locked = !door.locked;
+        let was_locked = door.locked;
+        door.locked = !was_locked;
+        if !was_locked && door.open {
+            // `GameWorldController.interact`: `... !doorComponent.locked ?
+            // false : doorViewState.open`.
+            door.open = false;
+            door.animation_started_at = Some(now);
+        }
         let point = door.point;
         self.mark_tag_changed(point);
         true
@@ -274,14 +383,59 @@ impl World {
         self.mark_tag_changed(door.point);
         // `DOOR_DESTROYED` в Java — условие триггера, которое опрашивает
         // `DoorTriggerControl`; в порте дополнительно сообщаем шиной.
-        self.emit_game_event(
-            GameEvent::new(GameEventType::DoorDestroyed).about_door(id, door.door_id, door.point),
-        );
+        self.emit_game_event(GameEvent::new(GameEventType::DoorDestroyed).about_door(
+            id,
+            door.door_id,
+            door.point,
+        ));
         // N15: кэш достижимости живёт до `World::begin_navigation_tick`,
         // как `NavigationService.processTick` в Java. Немедленный сброс здесь
         // давал расхождение: изменение двери внутри такта не должно быть
         // видно кэшу до следующего такта.
         true
+    }
+
+    /// Порт `DoorViewSystem.processTick`: дверь открыта, пока на её тайле
+    /// стоит существо её владельца; когда существо уходит, дверь закрывается.
+    /// Запертые и чертёжные двери системой не наблюдаются и остаются как есть.
+    pub fn tick_door_views(&mut self, elapsed: f64) {
+        if self.doors.entries.is_empty() {
+            return;
+        }
+        // `IEntityPositionLookup.getEntitiesInLocation`: у вынесенного в руку
+        // (`InHand`) существа Java снимает `Position`, поэтому оно не
+        // учитывается; удалённых существ в мире нет.
+        let occupants: Vec<(Point, u8)> = self
+            .creatures
+            .iter()
+            .filter(|creature| !creature.removed && !creature.hand_carried)
+            .filter_map(|creature| {
+                let point = position_tile(creature.pose.position)?;
+                Some((point, creature.owner_id))
+            })
+            .collect();
+        for index in 0..self.doors.entries.len() {
+            let Some(door) = self.doors.entries[index].as_ref() else {
+                continue;
+            };
+            if !door.is_watched() {
+                continue;
+            }
+            let (point, owner_id, open) = (door.point, door.owner_id, door.open);
+            let should_be_open = occupants
+                .iter()
+                .any(|&(other, owner)| other == point && owner == owner_id);
+            if open == should_be_open {
+                continue;
+            }
+            let Some(door) = self.doors.entries[index].as_mut() else {
+                continue;
+            };
+            door.open = should_be_open;
+            // `DoorViewControl.setState`: при смене open анимация играется
+            // с начала; начальная поза (`None`) — конечный кадр.
+            door.animation_started_at = Some(elapsed);
+        }
     }
 
     /// `HealthSystem.calculateHealthChange` для двери: урон из `Damage`,
@@ -290,7 +444,9 @@ impl World {
     pub(super) fn tick_door_health(&mut self, elapsed: f64) {
         let mut destroyed: Vec<WorldDoorId> = Vec::new();
         for index in 0..self.doors.entries.len() {
-            let Some(door) = self.doors.entries[index].as_ref() else { continue };
+            let Some(door) = self.doors.entries[index].as_ref() else {
+                continue;
+            };
             let Some(health) = door.health else { continue };
             let (current, maximum) = (health.current, health.maximum);
             let (point, owner_id, health_gain, damage) =
@@ -317,10 +473,14 @@ impl World {
             if damage == 0 && delta == 0 && regeneration_time == door.regeneration_time {
                 continue;
             }
-            let Some(door) = self.doors.entries[index].as_mut() else { continue };
+            let Some(door) = self.doors.entries[index].as_mut() else {
+                continue;
+            };
             door.regeneration_time = regeneration_time;
             door.damage = 0;
-            let Some(health) = door.health.as_mut() else { continue };
+            let Some(health) = door.health.as_mut() else {
+                continue;
+            };
             let total = health.current.wrapping_add(delta);
             if total <= 0 {
                 health.current = 0;
@@ -336,6 +496,10 @@ impl World {
             // в начале следующего такта (N15).
             self.remove_door(id);
         }
+        // `DoorViewSystem` идёт в GameLoopManager позже, но позиции существ
+        // в логическом такте не меняются (руление отдельно), поэтому
+        // состояние вида можно обновить здесь же после HealthSystem.
+        self.tick_door_views(elapsed);
     }
 
     /// Слушатель `DoorFallListener`: проверяет изменённую клетку и её соседей.
@@ -363,16 +527,19 @@ mod tests {
 
     use ok_assets::kwd::catalog::Player;
     use ok_assets::kwd::catalog2::Door;
+    use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
     use ok_assets::kwd::terrain::Terrain;
+    use ok_assets::kwd::things::{CreatureThing, KeeperCreature, Thing};
     use ok_assets::kwd::{BridgeTerrainType, GameMap, Tile};
 
-    use crate::navigation::{Navigable, PathFinder};
+    use crate::navigation::{get_cost, Navigable, PathFinder, DEFAULT_COST, DOOR_COST};
     use crate::world::NEUTRAL_PLAYER_ID;
 
     const ROCK: u8 = 1;
     const LAND: u8 = 2;
     const DOOR_ID: u8 = 1;
     const PLAYER: u8 = 3;
+    const CREATURE_ID: u8 = 1;
 
     fn terrain(terrain_id: u8, flags: u32, max_health_type: u8, destroyed: u8) -> Terrain {
         Terrain {
@@ -387,7 +554,7 @@ mod tests {
     }
 
     /// 5×3: тайл двери (2, 1) — своя земля; `walls` — SOLID-скалы.
-    fn door_world(door_flags: u32, walls: &[(u16, u16)]) -> (KwdFile, World) {
+    fn door_kwd(door_flags: u32, walls: &[(u16, u16)]) -> KwdFile {
         let width = 5u16;
         let height = 3u16;
         let mut tiles = Vec::with_capacity(usize::from(width * height));
@@ -441,8 +608,62 @@ mod tests {
             ),
             ..KwdFile::default()
         };
+        kwd
+    }
+
+    fn door_world(door_flags: u32, walls: &[(u16, u16)]) -> (KwdFile, World) {
+        let kwd = door_kwd(door_flags, walls);
         let world = World::new(&kwd, &[PLAYER]).expect("world");
         (kwd, world)
+    }
+
+    /// Мир с дверью (2, 1) владельца `PLAYER` и одним существом `owner` на
+    /// тайле `at`.
+    fn door_world_with_creature(owner: u8, at: (i32, i32)) -> (KwdFile, World, WorldDoorId) {
+        let mut kwd = door_kwd(0, &[(2, 0), (2, 2)]);
+        kwd.creatures = Some(
+            [(
+                CREATURE_ID,
+                Creature {
+                    creature_id: CREATURE_ID,
+                    attributes: CreatureAttributes {
+                        hp: 100,
+                        speed: 1.0,
+                        ..CreatureAttributes::default()
+                    },
+                    ..Creature::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        kwd.things = Some(vec![Thing::KeeperCreature(KeeperCreature {
+            player_id: owner,
+            base: CreatureThing {
+                pos_x: at.0,
+                pos_y: at.1,
+                creature_id: CREATURE_ID,
+                level: 1,
+                initial_health: 100,
+                ..CreatureThing::default()
+            },
+            ..KeeperCreature::default()
+        })]);
+        let mut players = vec![PLAYER];
+        if owner != PLAYER {
+            players.push(owner);
+        }
+        let mut world = World::new(&kwd, &players).expect("world");
+        let id = world
+            .insert_door(&kwd, (2, 1), DOOR_ID, PLAYER, false, false)
+            .expect("door");
+        (kwd, world, id)
+    }
+
+    /// Логический такт дверей: `HealthSystem` + хук `DoorViewSystem`.
+    fn advance_doors(world: &mut World, elapsed: f64) {
+        world.health_time = elapsed;
+        world.tick_door_health(elapsed);
     }
 
     #[test]
@@ -534,5 +755,157 @@ mod tests {
         world.begin_navigation_tick();
         let finder = PathFinder::new(&world, &kwd, other);
         assert!(finder.is_reachable((1, 1), (3, 1)));
+    }
+
+    /// U30: `DoorViewSystem` открывает дверь своему существу на её тайле и
+    /// закрывает, когда оно уходит. `DoorViewState` отдаёт open/blueprint/
+    /// locked и время начала open/close-анимации.
+    #[test]
+    fn door_opens_for_owner_creature_and_closes_when_it_leaves() {
+        let (_kwd, mut world, id) = door_world_with_creature(PLAYER, (2, 1));
+        assert_eq!(
+            world.door_view(id),
+            Some(DoorViewState {
+                door_id: DOOR_ID,
+                locked: false,
+                blueprint: false,
+                open: false,
+                animation_started_at: None,
+            })
+        );
+
+        advance_doors(&mut world, 1.5);
+        let view = world.door_view(id).expect("view");
+        assert!(view.open);
+        assert!(!view.locked);
+        assert!(!view.blueprint);
+        assert_eq!(view.animation_started_at, Some(1.5));
+        assert_eq!(view.animation_elapsed(2.0), Some(0.5));
+        assert_eq!(world.door_views().count(), 1);
+
+        // Существо ушло с тайла (позицию двигает руление).
+        world.creatures[0].pose.position = [3.0, 1.0];
+        advance_doors(&mut world, 2.5);
+        assert!(!world.door(id).unwrap().open);
+        assert_eq!(world.door(id).unwrap().animation_started_at, Some(2.5));
+    }
+
+    #[test]
+    fn door_stays_closed_for_foreign_creature() {
+        let (_kwd, mut world, id) = door_world_with_creature(4, (2, 1));
+        advance_doors(&mut world, 1.0);
+        let door = world.door(id).unwrap();
+        assert!(!door.open);
+        assert_eq!(door.animation_started_at, None);
+    }
+
+    #[test]
+    fn auto_open_skips_locked_and_blueprint_doors() {
+        let (_kwd, mut world, id) = door_world_with_creature(PLAYER, (2, 1));
+        assert!(world.toggle_door_lock(id, PLAYER));
+        advance_doors(&mut world, 1.0);
+        assert!(!world.door(id).unwrap().open);
+
+        let (kwd, mut world) = door_world(0, &[(2, 0), (2, 2)]);
+        let blueprint = world
+            .insert_door(&kwd, (2, 1), DOOR_ID, PLAYER, false, true)
+            .expect("blueprint");
+        advance_doors(&mut world, 1.0);
+        assert!(!world.door(blueprint).unwrap().open);
+    }
+
+    /// U31: `GameWorldController.interact` запирает дверь и закрывает её,
+    /// отпирание сохраняет open; следующая проверка вида снова открывает.
+    #[test]
+    fn lock_closes_open_door_and_unlock_waits_for_owner() {
+        let (_kwd, mut world, id) = door_world_with_creature(PLAYER, (2, 1));
+        advance_doors(&mut world, 1.0);
+        assert!(world.door(id).unwrap().open);
+
+        assert!(world.toggle_door_lock(id, PLAYER));
+        let door = world.door(id).unwrap();
+        assert!(door.locked);
+        assert!(!door.open);
+        assert_eq!(door.animation_started_at, Some(1.0));
+
+        // Запертая дверь не наблюдается `DoorViewSystem` и остаётся закрытой.
+        advance_doors(&mut world, 2.0);
+        assert!(!world.door(id).unwrap().open);
+
+        // `!locked ? false : open`: отпирание не открывает дверь само.
+        assert!(world.toggle_door_lock(id, PLAYER));
+        assert!(!world.door(id).unwrap().locked);
+        assert!(!world.door(id).unwrap().open);
+        advance_doors(&mut world, 3.0);
+        assert!(world.door(id).unwrap().open);
+        assert_eq!(world.door(id).unwrap().animation_started_at, Some(3.0));
+    }
+
+    /// U31: `canInteract` — только владелец, при наличии `Interaction`
+    /// (`interactable`) и не недееспособная дверь (`Health` есть).
+    #[test]
+    fn toggle_lock_checks_owner_interaction_and_health() {
+        let (_kwd, mut world, id) = door_world_with_creature(PLAYER, (0, 0));
+        assert!(!world.toggle_door_lock(id, 4), "чужая дверь");
+        assert!(!world.door(id).unwrap().locked);
+
+        world.door_mut(id).unwrap().interactable = false;
+        assert!(!world.toggle_door_lock(id, PLAYER), "нет Interaction");
+        world.door_mut(id).unwrap().interactable = true;
+
+        assert!(world.toggle_door_lock(id, PLAYER));
+        assert!(world.door(id).unwrap().locked);
+
+        world.door_mut(id).unwrap().health = None;
+        assert!(
+            !world.toggle_door_lock(id, PLAYER),
+            "без Health дверь недееспособна"
+        );
+        assert!(world.door(id).unwrap().locked);
+
+        let (kwd, mut world) = door_world(0, &[(2, 0), (2, 2)]);
+        let blueprint = world
+            .insert_door(&kwd, (2, 1), DOOR_ID, PLAYER, false, true)
+            .expect("blueprint");
+        assert!(!world.toggle_door_lock(blueprint, PLAYER));
+    }
+
+    /// Аудит: open-состояние участвует в блокировке пути. Открытая дверь не
+    /// блокирует никого и стоит `DEFAULT_COST`; запертая блокирует всех.
+    #[test]
+    fn open_door_does_not_block_path_or_add_door_cost() {
+        let (kwd, mut world, id) = door_world_with_creature(PLAYER, (2, 1));
+        let breaker = Navigable {
+            owner_id: 4,
+            can_break_doors: true,
+            ..Navigable::default()
+        };
+        let walker = Navigable {
+            owner_id: 4,
+            ..Navigable::default()
+        };
+
+        assert_eq!(world.blocking_door((2, 1), 4), Some(id));
+        assert_eq!(
+            get_cost(&world, &kwd, &breaker, Some((1, 1)), (2, 1), false),
+            Some(DOOR_COST)
+        );
+        assert!(!PathFinder::new(&world, &kwd, walker).is_reachable((1, 1), (2, 1)));
+
+        advance_doors(&mut world, 1.0);
+        assert!(world.door(id).unwrap().open);
+        assert_eq!(world.blocking_door((2, 1), 4), None);
+        assert_eq!(
+            get_cost(&world, &kwd, &breaker, Some((1, 1)), (2, 1), false),
+            Some(DEFAULT_COST)
+        );
+        world.begin_navigation_tick();
+        assert!(PathFinder::new(&world, &kwd, walker).is_reachable((1, 1), (2, 1)));
+
+        // Замок важнее open: запертая дверь блокирует всех.
+        assert!(world.toggle_door_lock(id, PLAYER));
+        world.door_mut(id).unwrap().open = true;
+        assert_eq!(world.blocking_door((2, 1), 4), Some(id));
+        assert_eq!(world.blocking_door((2, 1), PLAYER), Some(id));
     }
 }

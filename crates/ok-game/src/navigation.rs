@@ -588,7 +588,10 @@ impl World {
 mod tests {
     use super::*;
     use ok_assets::kwd::catalog::{Room, TileConstruction};
+    use ok_assets::kwd::catalog2::Door;
+    use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
     use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+    use ok_assets::kwd::things::{CreatureThing, DoorThing, KeeperCreature, Thing};
     use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, Tile};
 
     #[test]
@@ -701,5 +704,133 @@ mod tests {
         // Prison: from == None → door.is_some() || !inside.
         assert!(room_accessible(&world, &kwd, None, (1, 1), prison));
         assert!(room_accessible(&world, &kwd, None, (0, 0), prison));
+    }
+
+    /// 3×1: дверь-баррикада (1, 0) игрока 3 и его существо на том же тайле.
+    fn door_with_owner_creature_world() -> (KwdFile, World) {
+        let kwd = KwdFile {
+            map: Some(GameMap {
+                width: 3,
+                height: 1,
+                tiles: (0..3)
+                    .map(|_| Tile {
+                        terrain_id: 1,
+                        player_id: 3,
+                        bridge: BridgeTerrainType::None,
+                        unknown: 0,
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [(
+                    1,
+                    Terrain {
+                        terrain_id: 1,
+                        flags: terrain_flag::OWNABLE,
+                        ..Terrain::default()
+                    },
+                )]
+                .into(),
+            ),
+            players: Some(
+                [3u8, 4]
+                    .into_iter()
+                    .map(|player_id| {
+                        (
+                            player_id,
+                            ok_assets::kwd::catalog::Player {
+                                player_id,
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            creatures: Some(
+                [(
+                    1,
+                    Creature {
+                        creature_id: 1,
+                        attributes: CreatureAttributes {
+                            hp: 100,
+                            speed: 1.0,
+                            ..CreatureAttributes::default()
+                        },
+                        ..Creature::default()
+                    },
+                )]
+                .into(),
+            ),
+            doors: Some(
+                [(
+                    1,
+                    Door {
+                        flags: 0x0040, // IS_BARRICADE
+                        health: 100,
+                        door_id: 1,
+                        ..Door::default()
+                    },
+                )]
+                .into(),
+            ),
+            things: Some(vec![
+                Thing::KeeperCreature(KeeperCreature {
+                    player_id: 3,
+                    base: CreatureThing {
+                        pos_x: 1,
+                        pos_y: 0,
+                        creature_id: 1,
+                        level: 1,
+                        initial_health: 100,
+                        ..CreatureThing::default()
+                    },
+                    ..KeeperCreature::default()
+                }),
+                Thing::Door(DoorThing {
+                    pos_x: 1,
+                    pos_y: 0,
+                    door_id: 1,
+                    player_id: 3,
+                    ..DoorThing::default()
+                }),
+            ]),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[3, 4]).unwrap();
+        (kwd, world)
+    }
+
+    /// U30: открытая дверь не блокирует путь и стоит `DEFAULT_COST`, а не
+    /// `DOOR_COST`; закрытая чужая — блокирует.
+    #[test]
+    fn open_door_is_not_blocking_in_navigation() {
+        let (kwd, mut world) = door_with_owner_creature_world();
+        let door = world.doors_at((1, 0)).next().unwrap().0;
+        let breaker = Navigable {
+            owner_id: 4,
+            can_break_doors: true,
+            ..Navigable::default()
+        };
+        let walker = Navigable {
+            owner_id: 4,
+            ..Navigable::default()
+        };
+
+        assert_eq!(world.blocking_door((1, 0), 4), Some(door));
+        assert_eq!(
+            get_cost(&world, &kwd, &breaker, Some((0, 0)), (1, 0), false),
+            Some(DOOR_COST)
+        );
+        assert!(!PathFinder::new(&world, &kwd, walker).is_reachable((0, 0), (1, 0)));
+
+        world.tick_door_views(1.0);
+        assert!(world.door(door).unwrap().open);
+        assert_eq!(world.blocking_door((1, 0), 4), None);
+        assert_eq!(
+            get_cost(&world, &kwd, &breaker, Some((0, 0)), (1, 0), false),
+            Some(DEFAULT_COST)
+        );
+        world.begin_navigation_tick();
+        assert!(PathFinder::new(&world, &kwd, walker).is_reachable((0, 0), (1, 0)));
     }
 }
