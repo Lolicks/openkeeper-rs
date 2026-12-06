@@ -31,8 +31,8 @@
 //!
 //! Не перенесены: `CreatureFallSystem` (падение и уход из подземелья —
 //! существо в портале так и стоит, `CreatureFall` с него не снимается),
-//! события `CREATURE_SULK`/`CREATURE_REBELLED` и анимация `ANGRY`
-//! (логики не меняют), `removeFromRoomStrorage` (существа в хранилищах
+//! событие `CREATURE_SULK` и анимация `ANGRY` (логики не меняют),
+//! `removeFromRoomStrorage` (существа в хранилищах
 //! комнат в Rust нет), комнатные работы тренировки, мастерской, охраны,
 //! пыток и молитвы и `DRINK` (этих комнат и Казино в Rust нет, такая работа
 //! недоступна, а `ROOM_WANTED` не посылается). Удаления комнат в Rust нет,
@@ -47,7 +47,7 @@ use ok_assets::kwd::KwdFile;
 use super::mood::{is_need_anger_held, CreatureMood, REASON_OTHER};
 use super::pay::misc_value;
 use super::research_work::AiState;
-use super::{World, WorldCreatureId, NEUTRAL_PLAYER_ID};
+use super::{GameEvent, GameEventType, World, WorldCreatureId, NEUTRAL_PLAYER_ID};
 use crate::keeper::{GOOD_PLAYER_ID, KEEPER1_ID};
 use crate::movement::{position_tile, PlanePoint};
 use crate::navigation::{JavaRandom, Point};
@@ -466,7 +466,8 @@ impl World {
         // Как и convertCreature, меняется только Owner (не владелец в Navigable)
         creature.owner_id = GOOD_PLAYER_ID as u8;
         creature.kill_player = Some(keeper);
-        // emitToPlayer(CREATURE_REBELLED) не перенесён
+        // `CreatureController.rebel`: событие видит только прежний хранитель.
+        self.emit_game_event(GameEvent::new(GameEventType::CreatureRebelled).to_player(keeper));
         self.change_state(kwd, id, def, AiState::Idle, time, rng);
     }
 
@@ -625,6 +626,12 @@ mod tests {
         let mut rng = JavaRandom::new(0);
 
         world.rebel(&kwd, id, def, 1.0, &mut rng);
+
+        // U34: `CREATURE_REBELLED` получает прежний хранитель.
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::CreatureRebelled);
+        assert_eq!(events[0].player, Some(OWNER));
 
         assert_eq!(world.creatures[id.0].owner_id, GOOD_PLAYER_ID as u8);
         assert_eq!(world.creatures[id.0].kill_player, Some(OWNER));
