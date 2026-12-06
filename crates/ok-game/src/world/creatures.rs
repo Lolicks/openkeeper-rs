@@ -1,12 +1,13 @@
 //! Начальное состояние расставленных существ и управление движением.
 
 use ok_assets::kwd::catalog::TileConstruction;
-use ok_assets::kwd::creatures::{animation_type, creature_flag};
+use ok_assets::kwd::creatures::{animation_type, creature_flag, AttractionType, Creature};
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::{thing_creature_flag, thing_creature_flag2, CreatureThing, Thing};
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
+use super::pay::misc_value;
 use super::research_work::AiState;
 use super::{DigWork, ResearchWork, World, WorldDoorId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
 use crate::keeper::{GOOD_PLAYER_ID, KEEPER1_ID};
@@ -49,6 +50,56 @@ pub struct Turncoat {
     pub player_id: u8,
     /// Игровое время, когда заклинание заканчивается.
     pub end_time: f64,
+}
+
+/// `SummonedReaperSystem.UPKEEP_DELAY_SECONDS`: первые 50 секунд Жнец
+/// бесплатен.
+pub const REAPER_UPKEEP_DELAY_SECONDS: f64 = 50.0;
+/// `SummonedReaperSystem.LEAVE_DURATION_SECONDS`: через сколько после начала
+/// ухода Жнец исчезает.
+pub const REAPER_LEAVE_DURATION_SECONDS: f64 = 6.0;
+/// `SummonedReaperSystem.MANA_CHECK_INTERVAL_SECONDS`.
+const REAPER_MANA_CHECK_INTERVAL_SECONDS: f64 = 1.0;
+
+/// Порт компонента `SummonedReaper`. Создаётся заклинанием вызова Рогатого
+/// жнеца; `None` у обычных существ.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SummonedReaper {
+    /// `SummonedReaper.summonTime`: когда Жнец появился.
+    pub summon_time: f64,
+    /// `SummonedReaper.lifetime`: сколько секунд он остаётся; `0` — пока
+    /// хранитель платит ману.
+    pub lifetime: f64,
+    /// `SummonedReaper.manaDrain`: мана в секунду после бесплатных 50 секунд.
+    pub mana_drain: i32,
+    /// `SummonedReaper.manaCheckTime`: время последней проверки оплаты,
+    /// `None` — `NOT_YET`, хранитель ещё не платит.
+    pub mana_check_time: Option<f64>,
+    /// `SummonedReaper.leaveTime`: когда Жнец начал уходить, `None` —
+    /// `NOT_YET`.
+    pub leave_time: Option<f64>,
+}
+
+impl SummonedReaper {
+    pub fn new(summon_time: f64, lifetime: f64, mana_drain: i32) -> Self {
+        Self {
+            summon_time,
+            lifetime,
+            mana_drain,
+            mana_check_time: None,
+            leave_time: None,
+        }
+    }
+
+    /// `SummonedReaper.isLeaving`.
+    pub fn is_leaving(&self) -> bool {
+        self.leave_time.is_some()
+    }
+
+    /// `SummonedReaper.isPaying`.
+    pub fn is_paying(&self) -> bool {
+        self.mana_check_time.is_some()
+    }
 }
 
 /// `CreatureFallSystem.GRAVITY`.
@@ -103,6 +154,8 @@ pub struct WorldCreature {
     pub(super) immune_to_turncoat: bool,
     /// Компонент `Turncoat`, если заклинание ещё действует.
     pub(super) turncoat: Option<Turncoat>,
+    /// Компонент `SummonedReaper`, если существо вызвано заклинанием.
+    pub(super) summoned_reaper: Option<SummonedReaper>,
     pub level: u8,
     /// `CreatureComponent.height` с поправкой на уровень.
     pub height: f32,
@@ -316,6 +369,11 @@ impl WorldCreature {
     /// Компонент `Turncoat`, пока заклинание не снято.
     pub fn turncoat(&self) -> Option<Turncoat> {
         self.turncoat
+    }
+
+    /// Компонент `SummonedReaper`, пока Жнец существует.
+    pub fn summoned_reaper(&self) -> Option<SummonedReaper> {
+        self.summoned_reaper
     }
 
     /// `CreatureController.getSideId`: сторона, за которую сражается
@@ -543,6 +601,7 @@ impl World {
                 can_be_slapped: def.has_flag(creature_flag::CAN_BE_SLAPPED),
                 immune_to_turncoat: def.has_flag(creature_flag::IS_IMMUNE_TO_TURNCOAT),
                 turncoat: None,
+                summoned_reaper: None,
                 level: base.level,
                 height: attrs.height,
                 experience: 0,
@@ -1288,6 +1347,199 @@ impl World {
             }
         }
     }
+
+    /// `CreatureController.getResearchPerTick`: на первом такте каждой
+    /// секунды шлёпнутое существо получает
+    /// `ticksPerSec² * процент * points / 100` (C8).
+    pub fn research_per_tick_for(&self, kwd: &KwdFile, id: WorldCreatureId, time: f64) -> i32 {
+        let creature = &self.creatures[id.0];
+        let points = creature.research_per_tick;
+        if creature.slap_started_at.is_none() {
+            return points;
+        }
+        let ticks_per_sec = i32::from(self.logic_ticks_per_second());
+        // `Math.round(gameTimer.getGameTime() * ticksPerSecond)`; время
+        // положительное, поэтому `f64::round` совпадает с `Math.round`.
+        if (time * f64::from(ticks_per_sec)).round() as i64 % i64::from(ticks_per_sec) != 0 {
+            return points;
+        }
+        // Java приводит значение настройки к int и считает в int.
+        let bonus_percentage =
+            misc_value(kwd, MiscType::IncreasedWorkRatePecentageFromSlapping) as i32;
+        points.wrapping_add(
+            ticks_per_sec
+                .wrapping_mul(ticks_per_sec)
+                .wrapping_mul(bonus_percentage)
+                .wrapping_mul(points)
+                / 100,
+        )
+    }
+
+    /// `CreatureAttraction.isSatisfied`: комнаты заданного типа суммарно не
+    /// меньше `roomSize` тайлов, золота и маны не меньше заданного. Тип
+    /// `CREATURE` в оригинале не останавливает выбор, `ROOM` без размера
+    /// (0) всегда удовлетворён.
+    pub fn creature_attraction_satisfied(&self, creature: &Creature, player_id: u8) -> bool {
+        for attraction in creature.attractions.iter() {
+            match attraction.r#type {
+                AttractionType::Room => {
+                    let room_id = attraction.room_id.unwrap_or(0);
+                    let required = usize::from(attraction.room_size.unwrap_or(0));
+                    let tiles: usize = self
+                        .rooms
+                        .iter()
+                        .filter(|room| {
+                            !room.destroyed && room.room_id == room_id && room.owner_id == player_id
+                        })
+                        .map(|room| room.coordinates.len())
+                        .sum();
+                    if tiles < required {
+                        return false;
+                    }
+                }
+                AttractionType::Gold => {
+                    let Some(amount) = attraction.amount else { continue };
+                    if self.keeper(player_id).map_or(0, |keeper| keeper.gold())
+                        < i32::from(amount)
+                    {
+                        return false;
+                    }
+                }
+                AttractionType::Mana => {
+                    let Some(amount) = attraction.amount else { continue };
+                    if self.keeper(player_id).map_or(0, |keeper| keeper.mana())
+                        < i32::from(amount)
+                    {
+                        return false;
+                    }
+                }
+                // `CREATURE`: сравнение с нулём никогда не мешает; `None`/неизвестный.
+                AttractionType::Creature | AttractionType::None | AttractionType::Unknown(_) => {}
+            }
+        }
+        true
+    }
+
+    /// Создать компонент `SummonedReaper` (вызов Рогатого жнеца). Заклинание
+    /// вызова в Rust ещё не перенесено, поэтому компонент ставится напрямую.
+    pub fn summon_reaper(
+        &mut self,
+        id: WorldCreatureId,
+        summon_time: f64,
+        lifetime: f64,
+        mana_drain: i32,
+    ) -> bool {
+        let Some(creature) = self.creatures.get_mut(id.0) else {
+            return false;
+        };
+        creature.summoned_reaper = Some(SummonedReaper::new(summon_time, lifetime, mana_drain));
+        true
+    }
+
+    /// `SummonedReaper` существа, если оно вызвано.
+    pub fn summoned_reaper(&self, id: WorldCreatureId) -> Option<SummonedReaper> {
+        self.creatures.get(id.0)?.summoned_reaper
+    }
+
+    /// `SummonedReaperSystem.processTick` (C17): бесплатные 50 секунд, затем
+    /// ежесекундная проверка маны через `startReaperMana`/`endReaperMana`,
+    /// уход по шлепку/сроку/нехватке маны и удаление через 6 секунд.
+    pub(super) fn tick_summoned_reapers(&mut self, kwd: &KwdFile, time: f64) {
+        for index in 0..self.creatures.len() {
+            let id = WorldCreatureId(index);
+            let Some(reaper) = self.creatures[index].summoned_reaper else {
+                continue;
+            };
+            if self.creatures[index].removed {
+                continue;
+            }
+            if let Some(leave_time) = reaper.leave_time {
+                if time >= leave_time + REAPER_LEAVE_DURATION_SECONDS {
+                    // `creaturesController.createController(entityId).remove()`.
+                    self.leave_dungeon(kwd, id);
+                }
+                continue;
+            }
+            if self.reaper_is_dismissed(id, reaper, time) {
+                self.leave_reaper(id, time);
+            }
+        }
+    }
+
+    /// `SummonedReaperSystem.isDismissed`.
+    fn reaper_is_dismissed(
+        &mut self,
+        id: WorldCreatureId,
+        reaper: SummonedReaper,
+        time: f64,
+    ) -> bool {
+        // «Шлепок отправляет его обратно».
+        if self.creatures[id.0]
+            .slap_started_at
+            .is_some_and(|slap| slap >= reaper.summon_time)
+        {
+            return true;
+        }
+        if reaper.lifetime > 0.0 {
+            return time >= reaper.summon_time + reaper.lifetime;
+        }
+        if reaper.mana_drain > 0 && time >= reaper.summon_time + REAPER_UPKEEP_DELAY_SECONDS {
+            return !self.reaper_pay_upkeep(id, reaper, time);
+        }
+        false
+    }
+
+    /// `SummonedReaperSystem.payUpkeep`: первый платный такт только включает
+    /// дренаж, дальше раз в секунду проверяется, что маны хватает.
+    fn reaper_pay_upkeep(
+        &mut self,
+        id: WorldCreatureId,
+        reaper: SummonedReaper,
+        time: f64,
+    ) -> bool {
+        let Some(check_time) = reaper.mana_check_time else {
+            self.start_reaper_mana(id, reaper.mana_drain);
+            self.set_reaper_mana_check(id, time);
+            return true;
+        };
+        if time - check_time < REAPER_MANA_CHECK_INTERVAL_SECONDS {
+            return true;
+        }
+        let owner_id = self.creatures[id.0].owner_id;
+        if self
+            .keeper(owner_id)
+            .is_none_or(|keeper| keeper.mana() < reaper.mana_drain)
+        {
+            return false;
+        }
+        self.set_reaper_mana_check(id, time);
+        true
+    }
+
+    fn set_reaper_mana_check(&mut self, id: WorldCreatureId, time: f64) {
+        if let Some(reaper) = self.creatures[id.0].summoned_reaper.as_mut() {
+            reaper.mana_check_time = Some(time);
+        }
+    }
+
+    /// `SummonedReaperSystem.leave`: снять дренаж, задачу и навигацию; через
+    /// `LEAVE_DURATION_SECONDS` `tick_summoned_reapers` удалит существо.
+    fn leave_reaper(&mut self, id: WorldCreatureId, time: f64) {
+        if self.creatures[id.0]
+            .summoned_reaper
+            .is_some_and(|reaper| reaper.is_paying())
+        {
+            self.end_reaper_mana(id);
+        }
+        let creature = &mut self.creatures[id.0];
+        creature.clear_tasks();
+        creature.ai_state = None;
+        creature.stop_navigation();
+        if let Some(reaper) = creature.summoned_reaper.as_mut() {
+            reaper.leave_time = Some(time);
+            reaper.mana_check_time = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1310,6 +1562,7 @@ impl World {
             can_be_slapped: true,
             immune_to_turncoat: false,
             turncoat: None,
+            summoned_reaper: None,
             level: 1,
             height: 1.0,
             experience: 0,
@@ -1420,7 +1673,10 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::RoomInstance;
+    use ok_assets::kwd::creatures::Attraction;
     use ok_assets::kwd::terrain::terrain_flag;
+    use ok_assets::kwd::variables::MiscVariable;
     use ok_assets::kwd::{BridgeTerrainType, GameMap, Tile};
 
     const OWNER: u8 = 3;
@@ -1528,5 +1784,163 @@ mod tests {
         assert!(creature.removed);
         assert!(!creature.is_falling());
         assert!(world.creatures().all(|(other, _)| other != id));
+    }
+
+    /// C8: `getResearchPerTick` добавляет
+    /// `ticksPerSec² * процент * points / 100` на первом такте секунды, а
+    /// между ними отдаёт сырые очки.
+    #[test]
+    fn slapped_creature_researches_faster_once_a_second() {
+        let (mut kwd, mut world) = fixture();
+        kwd.vars.variables.insert(
+            MiscType::IncreasedWorkRatePecentageFromSlapping.value(),
+            MiscVariable::with_raw(
+                MiscType::IncreasedWorkRatePecentageFromSlapping.value(),
+                100,
+                0,
+                0,
+            ),
+        );
+        let id = world.push_test_creature([2.0, 2.0], OWNER, false, false);
+        world.creatures[id.0].research_per_tick = 3;
+
+        // Без `Slapped` бонуса нет.
+        assert_eq!(world.research_per_tick_for(&kwd, id, 1.0), 3);
+
+        // Шлепок в 0 с: на такте 15 (половина секунды) — ещё сырые очки.
+        world.creatures[id.0].slap_started_at = Some(0.0);
+        assert_eq!(world.research_per_tick_for(&kwd, id, 0.5), 3);
+        // На первом такте секунды: 3 + 30² * 100 * 3 / 100.
+        assert_eq!(world.research_per_tick_for(&kwd, id, 1.0), 3 + 2700);
+    }
+
+    /// C23: `CreatureAttraction.isSatisfied` — комнаты заданного типа и
+    /// владельца, золото и мана; `CREATURE` не мешает.
+    #[test]
+    fn creature_attraction_checks_rooms_gold_and_mana() {
+        let (_kwd, mut world) = fixture();
+        let room_requirement = Attraction {
+            r#type: AttractionType::Room,
+            room_id: Some(7),
+            room_size: Some(3),
+            ..Attraction::default()
+        };
+        let creature = Creature {
+            attractions: [room_requirement, Attraction::default()],
+            ..Creature::default()
+        };
+
+        // Комнат нет — требование не выполнено.
+        assert!(!world.creature_attraction_satisfied(&creature, OWNER));
+        world.rooms.push(RoomInstance {
+            room_id: 7,
+            terrain_id: 1,
+            has_thing: false,
+            direction: None,
+            initial_health: 100,
+            coordinates: vec![(0, 0), (1, 0), (2, 0)],
+            owner_id: OWNER,
+            health: 100,
+            max_health: 100,
+            destroyed: false,
+            wall_sections: Vec::new(),
+        });
+        assert!(world.creature_attraction_satisfied(&creature, OWNER));
+        // Чужие комнаты не считаются.
+        assert!(!world.creature_attraction_satisfied(&creature, 4));
+
+        // Золото и мана.
+        let gold_creature = Creature {
+            attractions: [
+                Attraction {
+                    r#type: AttractionType::Gold,
+                    room_id: None,
+                    room_size: None,
+                    amount: Some(50),
+                },
+                Attraction::default(),
+            ],
+            ..Creature::default()
+        };
+        world.research.keeper_mut(OWNER).unwrap().set_gold(49);
+        assert!(!world.creature_attraction_satisfied(&gold_creature, OWNER));
+        world.research.keeper_mut(OWNER).unwrap().set_gold(50);
+        assert!(world.creature_attraction_satisfied(&gold_creature, OWNER));
+
+        let mana_creature = Creature {
+            attractions: [
+                Attraction {
+                    r#type: AttractionType::Mana,
+                    room_id: None,
+                    room_size: None,
+                    amount: Some(30),
+                },
+                Attraction::default(),
+            ],
+            ..Creature::default()
+        };
+        world.research.keeper_mut(OWNER).unwrap().set_mana(29);
+        assert!(!world.creature_attraction_satisfied(&mana_creature, OWNER));
+        world.research.keeper_mut(OWNER).unwrap().set_mana(30);
+        assert!(world.creature_attraction_satisfied(&mana_creature, OWNER));
+    }
+
+    /// C17: первые 50 секунд Жнец бесплатен, затем дренаж через mana-хук;
+    /// при нехватке маны уходит и исчезает через 6 секунд.
+    #[test]
+    fn summoned_reaper_pays_after_delay_and_leaves_when_broke() {
+        let (kwd, mut world) = fixture();
+        let id = world.push_test_creature([2.0, 2.0], OWNER, false, false);
+        world.research.keeper_mut(OWNER).unwrap().set_mana(100);
+        assert!(world.summon_reaper(id, 0.0, 0.0, 10));
+
+        // 49-я секунда: ещё бесплатно.
+        world.tick_summoned_reapers(&kwd, 49.0);
+        assert_eq!(world.creatures[id.0].mana_generation, 0);
+        assert!(!world.summoned_reaper(id).unwrap().is_paying());
+        assert!(!world.summoned_reaper(id).unwrap().is_leaving());
+
+        // 50-я: начинается дренаж; проверка маны — только через секунду.
+        world.tick_summoned_reapers(&kwd, 50.0);
+        assert_eq!(world.creatures[id.0].mana_generation, -10);
+        assert!(world.summoned_reaper(id).unwrap().is_paying());
+        world.tick_summoned_reapers(&kwd, 50.5);
+        assert!(!world.summoned_reaper(id).unwrap().is_leaving());
+
+        // Маны меньше цены — Жнец уходит, дренаж снят.
+        world.research.keeper_mut(OWNER).unwrap().set_mana(5);
+        world.tick_summoned_reapers(&kwd, 51.0);
+        let reaper = world.summoned_reaper(id).unwrap();
+        assert!(reaper.is_leaving());
+        assert!(!reaper.is_paying());
+        assert_eq!(world.creatures[id.0].mana_generation, 0);
+        assert_eq!(world.creatures[id.0].ai_state, None);
+
+        world.tick_summoned_reapers(&kwd, 56.9);
+        assert!(!world.creature(id).unwrap().removed);
+        world.tick_summoned_reapers(&kwd, 57.0);
+        assert!(world.creature(id).unwrap().removed);
+    }
+
+    /// C17: Жнец с ограниченным сроком уходит по таймеру, а шлепок
+    /// отправляет его обратно досрочно.
+    #[test]
+    fn summoned_reaper_leaves_on_lifetime_or_slap() {
+        let (kwd, mut world) = fixture();
+        let id = world.push_test_creature([2.0, 2.0], OWNER, false, false);
+        // `lifetime` важнее дренажа: маны не требуется.
+        assert!(world.summon_reaper(id, 0.0, 10.0, 10));
+        world.tick_summoned_reapers(&kwd, 9.0);
+        assert!(!world.summoned_reaper(id).unwrap().is_leaving());
+        world.tick_summoned_reapers(&kwd, 10.0);
+        assert!(world.summoned_reaper(id).unwrap().is_leaving());
+        // Дренаж за бесплатный срок не включался.
+        assert_eq!(world.creatures[id.0].mana_generation, 0);
+
+        let slapped = world.push_test_creature([3.0, 3.0], OWNER, false, false);
+        assert!(world.summon_reaper(slapped, 5.0, 100.0, 0));
+        world.creatures[slapped.0].slap_started_at = Some(6.0);
+        world.tick_summoned_reapers(&kwd, 6.0);
+        assert!(world.summoned_reaper(slapped).unwrap().is_leaving());
     }
 }

@@ -31,7 +31,7 @@ use ok_assets::kwd::KwdFile;
 use super::pay::misc_value;
 use super::research_work::AiState;
 use super::surroundings::Sensed;
-use super::{World, WorldCreature, WorldCreatureId, WorldDoorId};
+use super::{World, WorldCreature, WorldCreatureId, WorldDoorId, NEUTRAL_PLAYER_ID};
 use crate::movement::{position_tile, PlanePoint, Route, RouteRequest};
 use crate::navigation::{JavaRandom, PathFinder, Point};
 
@@ -520,8 +520,11 @@ impl World {
         }
         let target = if fighter || in_heart { self.get_attack_target(kwd, id, def) } else { None };
         if let Some(target) = target {
+            // `stateMachine.isInState(FIGHT) || isNearCallToArms` (C21):
+            // уже начатый бой не прерывается отсутствием знамени.
             if (fighter || self.is_in_range(id, 1.0, target))
-                && self.is_near_call_to_arms(kwd, id)
+                && (self.creatures[id.0].ai_state == Some(AiState::Fight)
+                    || self.is_near_call_to_arms(kwd, id))
             {
                 if self.creatures[id.0].ai_state != Some(AiState::Fight) {
                     self.change_state(kwd, id, def, AiState::Fight, time, rng);
@@ -1016,6 +1019,60 @@ impl World {
         }
     }
 
+    /// `CreatureController.attackAdjacentDoor` / `DoorAttackTarget`: IDLE
+    /// существа хранителя (не героя) ищет вражескую дверь на четырёх
+    /// соседних тайлах и бьёт её ближним ударом (C18). Ловушки Rust пока не
+    /// размечает, поэтому `attackVisibleTrap` не перенесён.
+    pub(super) fn attack_adjacent_door(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        time: f64,
+    ) -> bool {
+        let creature = &self.creatures[id.0];
+        // Готовность: `Peaceful` и `DoorAttackTarget.attacksAdjacentWhenIdle`
+        // (только существа хранителей, не герои и не нейтральные).
+        if creature.peaceful
+            || creature.worker
+            || i16::from(creature.owner_id) <= i16::from(NEUTRAL_PLAYER_ID)
+            // `DoorAttackTarget.canBreak`: не-боец двери не ломает.
+            || def.fight_style == 0
+        {
+            return false;
+        }
+        let Some((x, z)) = position_tile(creature.pose.position) else {
+            return false;
+        };
+        let side = self.creature_side_id(id);
+        // `NEIGHBOURS = {{0,-1},{1,0},{0,1},{-1,0}}`.
+        for (dx, dz) in [(0i32, -1i32), (1, 0), (0, 1), (-1, 0)] {
+            let (Ok(nx), Ok(nz)) = (u16::try_from(i32::from(x) + dx), u16::try_from(i32::from(z) + dz))
+            else {
+                continue;
+            };
+            // `getBlockingDoor(tile)`: своя незапертая дверь не мешает.
+            let Some(door_id) = self.blocking_door((nx, nz), creature.owner_id) else {
+                continue;
+            };
+            let Some(door) = self.door(door_id) else {
+                continue;
+            };
+            if door.blueprint
+                || !door.is_breakable()
+                || !self.is_enemy_owner(kwd, side, door.owner_id)
+            {
+                continue;
+            }
+            // `attackDoor`: удар по перезарядке, состояние `MELEE_ATTACK`;
+            // `update_door_attack` продолжить бой, пока дверь рядом.
+            self.creatures[id.0].attack_door = Some(door_id);
+            self.attack_door_now(id, door_id, time);
+            return true;
+        }
+        false
+    }
+
     /// `CreatureController.attackDoor`: удар по соседней двери тем же уроном
     /// и с той же перезарядкой, что и ближний удар по существу. Как и в Java,
     /// существо переходит в `MELEE_ATTACK` (анимация замаха), после которого
@@ -1508,5 +1565,82 @@ mod tests {
 
         assert!(world.creature(us).unwrap().turncoat().is_none());
         assert_eq!(world.creature_side_id(us), 3);
+    }
+
+    /// C21: `shouldFleeOrAttack` пускает в бой и из состояния `FIGHT`, даже
+    /// когда знамени Призыва к оружию рядом нет.
+    #[test]
+    fn fight_state_allows_attack_without_call_to_arms() {
+        let (mut kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
+        // `CallToArmsFightDistanceTiles` в тестовых переменных нет — 0,
+        // поэтому далёкое знамя гарантированно «не рядом».
+        let us = WorldCreatureId(0);
+        let enemy = WorldCreatureId(1);
+        world.creatures[us.0].fighter = true;
+        world.creatures[us.0].attack_target = Some(enemy);
+        world.banners.push(Some(crate::world::WorldBanner {
+            owner_id: 3,
+            position: (12, 7),
+            wave_time: 0.0,
+            upkeep_time: 0.0,
+            call_time: 0.0,
+            calls: 0,
+            remove_time: -1.0,
+            mana_generation: 0,
+        }));
+        let def = kwd.creatures.as_mut().and_then(|defs| defs.get_mut(&1)).unwrap();
+        def.fight_style = 1;
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+        let mut rng = JavaRandom::new(0);
+
+        assert!(!world.is_near_call_to_arms(&kwd, us));
+        // Не в `FIGHT` и не у знамени — боя нет.
+        assert!(!world.should_flee_or_attack(&kwd, us, def, 1.0, &mut rng));
+
+        world.creatures[us.0].ai_state = Some(AiState::Fight);
+        assert!(world.should_flee_or_attack(&kwd, us, def, 1.0, &mut rng));
+    }
+
+    /// C18: IDLE-существо хранителя бьёт соседнюю вражескую дверь через
+    /// существующий `attackDoor`.
+    #[test]
+    fn idle_attacks_adjacent_enemy_door() {
+        let (mut kwd, mut world) = fixture_with_door(&[(3, 2, 2)], Some((3, 2)));
+        let id = WorldCreatureId(0);
+        let door = world.doors_at((3, 2)).next().expect("door").0;
+        // Дверь врага: владелец и тайл принадлежат игроку 4.
+        world.door_mut(door).unwrap().owner_id = 4;
+        world.tile_mut(3, 2).unwrap().set_owner_id(4);
+        let def = kwd.creatures.as_mut().and_then(|defs| defs.get_mut(&1)).unwrap();
+        def.fight_style = 1;
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+
+        assert!(world.attack_adjacent_door(&kwd, id, def, 1.0));
+        assert_eq!(world.creatures[id.0].attack_door, Some(door));
+        assert_eq!(world.creatures[id.0].ai_state, Some(AiState::MeleeAttack));
+    }
+
+    /// C18: своя дверь и отсутствие двери рядом не запускают удар; герой
+    /// двери не ломает (`attacksAdjacentWhenIdle`).
+    #[test]
+    fn idle_ignores_own_door_and_heroes() {
+        let (mut kwd, mut world) = fixture_with_door(&[(3, 2, 2)], Some((3, 2)));
+        let id = WorldCreatureId(0);
+        let def = kwd.creatures.as_mut().and_then(|defs| defs.get_mut(&1)).unwrap();
+        def.fight_style = 1;
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+        // Своя дверь на соседнем тайле.
+        assert!(!world.attack_adjacent_door(&kwd, id, def, 1.0));
+
+        // Герой (`GOOD_PLAYER_ID` = 1, не выше нейтрального) двери не ищет.
+        world.creatures[id.0].owner_id = 1;
+        assert!(!world.attack_adjacent_door(&kwd, id, def, 1.0));
+
+        // Двери нет вовсе.
+        let (_kwd, mut empty) = fixture(&[(3, 2, 2)]);
+        let empty_id = WorldCreatureId(0);
+        let empty_def = _kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+        assert!(!empty.attack_adjacent_door(&_kwd, empty_id, empty_def, 1.0));
+        assert_eq!(empty.creatures[empty_id.0].ai_state, None);
     }
 }

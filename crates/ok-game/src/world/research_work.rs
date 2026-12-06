@@ -104,6 +104,9 @@ impl World {
         // GameLoopManager: ManaCalculatorLogic между ChickenSpawnSystem и
         // PossessedSystem/CreatureAiSystem
         self.tick_mana(kwd, tpf);
+        // GameLoopManager: SummonedReaperSystem после PossessedSystem и перед
+        // CreatureAiSystem; мана Жнеца уже учтена на этом такте (C17).
+        self.tick_summoned_reapers(kwd, time);
         // GameLoopManager: CallToArmsSystem после ManaCalculatorLogic и
         // перед CreatureAiSystem.
         self.tick_call_to_arms(kwd, time, rng);
@@ -189,6 +192,14 @@ impl World {
 
         // processTick: падающее существо (CreatureFall) дальше не обрабатывается
         if creature.falling {
+            return;
+        }
+        // `SummonedReaperSystem.leave` удалил `CreatureAi`: уходящий Жнец
+        // ничего не решает и не ходит до удаления (C17).
+        if creature
+            .summoned_reaper
+            .is_some_and(|reaper| reaper.is_leaving())
+        {
             return;
         }
         if creature.ai_state.is_none() {
@@ -290,6 +301,10 @@ impl World {
         if self.should_flee_or_attack(kwd, id, def, time, rng) {
             return;
         }
+        // `IDLE.enter`: вражеская дверь на соседнем тайле (C18).
+        if self.attack_adjacent_door(kwd, id, def, time) {
+            return;
+        }
         // unassingCurrentTask снимает задачу, но оставляет начатый путь
         self.creatures[id.0].clear_tasks();
         if !self.find_stuff_to_do(kwd, id, def, time, rng) {
@@ -312,6 +327,10 @@ impl World {
     /// `IDLE.update`: ловушки и двери врага сюда пока не входят.
     fn idle_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
         if self.should_flee_or_attack(kwd, id, def, time, rng) {
+            return;
+        }
+        // `IDLE.update`: вражеская дверь на соседнем тайле (C18).
+        if self.attack_adjacent_door(kwd, id, def, time) {
             return;
         }
         // Голод проверяется каждый такт, а не только при пересмотре
@@ -453,7 +472,8 @@ impl World {
 
         let at_target = creature.is_at_work_target(center(task.destination), task.position);
         let stopped = creature.navigation().is_none();
-        let points = creature.research_per_tick;
+        // `getResearchPerTick`: бонус шлепка на первом такте секунды (C8).
+        let points = self.research_per_tick_for(kwd, id, time);
         if at_target {
             let duration = task.elapsed.unwrap_or(0.0);
             let round_time = research_round_seconds(def);
