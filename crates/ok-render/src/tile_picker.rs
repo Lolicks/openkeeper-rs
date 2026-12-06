@@ -1,6 +1,6 @@
 //! Порт `TilePicker`: луч может попасть в верх стены, бок стены или пол.
 
-use ok_game::tile_selection::{TileIndex, TileRect, TileSelection};
+use ok_game::tile_selection::{SelectionDrag, TileIndex};
 use ok_game::world::{FLOOR_HEIGHT, TOP_HEIGHT};
 
 #[derive(Debug, Clone, Copy)]
@@ -62,47 +62,16 @@ pub(crate) fn pick(
 }
 
 /// `SelectionHandler` без режима строительства и без тумана войны.
-#[derive(Default)]
-pub(crate) struct TagDrag {
-    start: Option<TileIndex>,
-}
-
-impl TagDrag {
-    pub fn press(&mut self, point: TileIndex, taggable: bool) {
-        if taggable && self.start.is_none() {
-            self.start = Some(point);
-        }
-    }
-
-    pub fn outline(&self, point: TileIndex, taggable: bool) -> Option<TileRect> {
-        self.start
-            .or(taggable.then_some(point))
-            .map(|start| TileRect::between(start, point))
-    }
-
-    pub fn release(
-        &mut self,
-        point: TileIndex,
-        player_id: u8,
-        is_selected: impl FnOnce(TileIndex) -> bool,
-    ) -> Option<TileSelection> {
-        let start = self.start.take()?;
-        // Проверяется реальное начало, а не нормализованный угол прямоугольника.
-        Some(TileSelection {
-            tiles: TileRect::between(start, point),
-            select: !is_selected(start),
-            player_id,
-        })
-    }
-
-    pub fn cancel(&mut self) {
-        self.start = None;
-    }
-}
+///
+/// Семантика — `ok_game::tile_selection::SelectionDrag` (U19): драг
+/// начинается на любом видимом тайле, гейта `Terrain.TAGGABLE` нет, а
+/// решение select/deselect на отпускании учитывает pending-метку тумана.
+pub(crate) type TagDrag = SelectionDrag;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ok_game::tile_selection::{TileRect, TileSelection};
 
     #[test]
     fn agrees_with_java_tile_picker() {
@@ -128,20 +97,35 @@ mod tests {
     }
 
     #[test]
-    fn release_uses_the_current_tag_of_the_unsorted_start() {
+    fn drag_starts_without_taggable_and_uses_pending_on_release() {
+        // U19: гейта по taggable нет — драг стартует на любом тайле.
         let mut drag = TagDrag::default();
-        assert!(drag.outline((8, 9), false).is_none());
-        drag.press((8, 9), false);
-        assert!(drag.release((4, 5), 3, |_| false).is_none());
-        drag.press((8, 9), true);
+        assert!(drag.outline((8, 9)).is_none());
+        drag.press((8, 9));
+        assert!(drag.is_active());
         let rect = TileRect { min: (4, 5), max: (8, 9) };
-        assert_eq!(drag.outline((4, 5), false), Some(rect));
-        let order = drag.release((4, 5), 3, |point| point == (8, 9)).unwrap();
+        assert_eq!(drag.outline((4, 5)), Some(rect));
+
+        // Старт уже selected — драг снимает выделение.
+        let order = drag.release((4, 5), 3, |p| p == (8, 9), |_| false).unwrap();
         assert_eq!(order.tiles, rect);
         assert!(!order.select);
-        assert!(drag.outline((4, 5), false).is_none());
-        drag.press((8, 9), true);
+
+        // Старт не selected, но pending-tagged — тоже снятие.
+        drag.press((8, 9));
+        let order = drag.release((4, 5), 3, |_| false, |p| p == (8, 9)).unwrap();
+        assert!(!order.select);
+
+        // Обычный старт — выделение.
+        drag.press((8, 9));
+        let order = drag.release((4, 5), 3, |_| false, |_| false).unwrap();
+        assert!(order.select);
+        assert_eq!(order.player_id, 3);
+
+        // Без нажатия заказа нет; cancel сбрасывает драг.
+        assert!(drag.release((4, 5), 3, |_| false, |_| false).is_none());
+        drag.press((8, 9));
         drag.cancel();
-        assert!(drag.release((4, 5), 3, |_| false).is_none());
+        assert!(drag.outline((4, 5)).is_none());
     }
 }

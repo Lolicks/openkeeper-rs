@@ -21,6 +21,8 @@ use crate::creature_view::{self, CreatureViews};
 use crate::cursor::{self, CursorKind, CursorManager};
 use crate::d3d9;
 use crate::d3d9::CursorDraw;
+use crate::deform::{self, DeformPins, Deformer, TileShape};
+use crate::effects::{EffectCatalog, EffectSystem};
 use crate::mesh_cache::{MeshCache, MeshData, MeshGroup};
 use crate::player_camera::{camera_mode, CameraPreset, CameraSettings, PlayerCamera};
 use crate::room_floor;
@@ -41,7 +43,10 @@ use ok_assets::kwd::KwdFile;
 use ok_game::dungeon_heart::DungeonHeartConstruction;
 use ok_game::keeper::KEEPER1_ID;
 use ok_game::level_simulation::LevelSimulation;
-use ok_game::tile_selection::{TileIndex, TileRect};
+use ok_game::tile_selection::{
+    PendingTaggedTiles, SelectionColor, SelectionOutline, TileIndex, TileRect, TileTint,
+    FLASH_OVERLAY, TAG_TINT,
+};
 use ok_game::world::{
     has_room_walls, CreatureCondition, WallDirection, WorldCreatureId, WorldDoorId, WorldObject,
     WorldObjectId, FLOOR_HEIGHT, OBJECT_PRISON_DOORBAR_ID, OBJECT_PRISON_DOOR_ID, TOP_HEIGHT,
@@ -67,6 +72,39 @@ const CAMERA_MODE_BLEND_TIME: f32 = 0.5;
 const LOCAL_PLAYER: u8 = KEEPER1_ID as u8;
 /// `MapViewController.TAG_OVERLAY`.
 pub(crate) const TAG_BLUE: u32 = 0xff3f40ff;
+
+/// Порт `InteractionSelectionHandler.getColorIndicator`: без предмета в руке
+/// Java для `Type.NONE` всегда отдаёт BLUE; с предметом цвет зависит от
+/// допустимости сброса на тайл (RED — невалидно).
+fn selection_valid(has_hand_item: bool, target_ok: bool) -> bool {
+    !has_hand_item || target_ok
+}
+
+/// Порт конструктора `TerrainDeformer`: поле собирается из terrain тайлов и
+/// пинов дверей (точки двери не двигаются, чтобы рама совпадала со стеной).
+fn build_deformer(world: &ok_game::World, kwd: &KwdFile) -> Deformer {
+    let mut pins = DeformPins::new();
+    for door in world.doors() {
+        let (x, y) = door.point;
+        pins.add_door(i32::from(x), i32::from(y));
+    }
+    let tiles = |x: i32, y: i32| -> TileShape {
+        let (Ok(tx), Ok(ty)) = (u16::try_from(x), u16::try_from(y)) else {
+            return TileShape::OFF_MAP;
+        };
+        world
+            .render_terrain_id(tx, ty)
+            .and_then(|id| kwd.terrain_tiles.as_ref().and_then(|tt| tt.get(&id)))
+            .map(TileShape::from_terrain)
+            .unwrap_or(TileShape::OFF_MAP)
+    };
+    Deformer::new(
+        world.width as usize,
+        world.height as usize,
+        tiles,
+        &pins,
+    )
+}
 
 /// Диагональ: Java вызывает `camera.move(dx, 0)` и `camera.move(0, dz)`
 /// отдельно, потому что `move` применяет только одну ось.
@@ -266,10 +304,13 @@ struct App {
     /// Рука-курсор из `Data/Sprite.WAD` (ленивая загрузка PNG).
     cursors: CursorManager,
     tag_drag: TagDrag,
-    /// Активное выделение тегов (ЛКМ начата на taggable-тайле). Порт
+    /// Активное выделение тегов (ЛКМ зажата). Порт
     /// `selectionHandler.isActive()` для выбора `HOLD_PICKAXE_TAGGING`
     /// (`PlayerInteractionState:662-663`).
     tagging: bool,
+    /// Pending-метки тумана (`FogOfWarController.markPendingTagged`): тайлы,
+    /// которые должны выглядеть tagged до раскрытия их настоящего terrain.
+    pending_tagged: PendingTaggedTiles,
     /// Предметы, удерживаемые рукой хранителя (стек до
     /// `MAX_NUMBER_OF_THINGS_IN_HAND`).
     hand: Hand,
@@ -298,6 +339,11 @@ struct App {
     anim_time: f32,
     /// Порт `DungeonHeartConstruction` — видимость плага, шагов и арок.
     heart_construction: DungeonHeartConstruction,
+    /// Симуляция эффектов (`Effects.kwd`/`EffectElements.kwd`): частицы
+    /// рисуются в Dynamic-части сцены.
+    effects: EffectSystem,
+    /// Поле деформации рельефа (`deform::Deformer`): вершины сцены и контур.
+    deformer: Option<Deformer>,
 }
 
 /// Вершина: XYZ + цвет + UV (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1).
@@ -325,6 +371,20 @@ pub struct Scene {
     pub batches: Vec<SceneBatch>,
     /// Есть Anim-объекты: сцену нужно перестраивать каждый кадр.
     pub has_animations: bool,
+    /// Число вершин статического префикса. При `ScenePart::Full` — 0
+    /// (грузить всё), у статической части — все её вершины. Рендер копирует
+    /// в D3D9 только хвост `[static_vertex_count..]`, когда статика не
+    /// менялась.
+    pub static_vertex_count: usize,
+}
+
+/// Число вершин статического префикса для части сцены: у Static — все,
+/// у Dynamic — только хвост, у Full — 0 (грузить всё).
+fn static_prefix_len(part: ScenePart, total: usize) -> usize {
+    match part {
+        ScenePart::Static => total,
+        ScenePart::Full | ScenePart::Dynamic => 0,
+    }
 }
 
 /// Какая часть сцены строится: статика кешируется, динамика — каждый кадр.
@@ -394,9 +454,30 @@ struct SceneGroup {
 
 type BatchKey = (String, bool, bool, bool, bool);
 
-fn tag_color(color: u32) -> u32 {
-    let add = |shift: u32| (((color >> shift) & 255) + ((TAG_BLUE >> shift) & 255)).min(255) << shift;
+/// Аддитивное сложение `overlay` с цветом вершины (порт `TintOverlay`).
+fn tag_color_with(color: u32, overlay: u32) -> u32 {
+    let add = |shift: u32| (((color >> shift) & 255) + ((overlay >> shift) & 255)).min(255) << shift;
     (color & 0xff000000) | add(16) | add(8) | add(0)
+}
+
+/// Порт `MapViewController.applyHighlight`: мигание важнее tagged, pending-
+/// метка тумана выглядит как tagged. `World::tint_at` отдаёт уже выбранную
+/// пару для flashed/selected; pending добавляется поверх.
+fn tile_highlight(
+    world: &ok_game::World,
+    tile: &ok_game::world::TileState,
+    pending_tagged: &PendingTaggedTiles,
+    player_id: u8,
+) -> Option<TileTint> {
+    let point = (i32::from(tile.x), i32::from(tile.y));
+    let pending = pending_tagged.is_pending_tagged(point, |p| world.is_visible_at(p));
+    combine_highlight(world.tint_at(point, player_id), pending)
+}
+
+/// Мигание/выделение из `World::tint_at` важнее pending-метки; pending
+/// выглядит как обычный tagged (`TAG_TINT`).
+fn combine_highlight(tint: Option<TileTint>, pending: bool) -> Option<TileTint> {
+    tint.or_else(|| pending.then_some(TAG_TINT))
 }
 
 /// Цвета игроков (приближение; точная палитра DK2 — отдельным этапом).
@@ -1074,7 +1155,7 @@ fn torch_light_params(
 
 fn room_coordinate_index(world: &ok_game::World) -> HashMap<(u16, u16), usize> {
     let mut index = HashMap::new();
-    for (room_index, room) in world.rooms.iter().enumerate() {
+    for (room_index, room) in world.visible_rooms() {
         for &coordinate in &room.coordinates {
             index.insert(coordinate, room_index);
         }
@@ -1261,7 +1342,7 @@ fn collect_entity_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
     let mut sources = Vec::new();
 
     if let Some(objects) = &kwd.objects {
-        for (_, object) in world.objects() {
+        for (_, object) in world.visible_objects() {
             let Some(definition) = objects.get(&object.object_id) else {
                 continue;
             };
@@ -1286,7 +1367,7 @@ fn collect_entity_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
     }
 
     if let Some(creatures) = &kwd.creatures {
-        for (_, creature) in world.creatures() {
+        for (_, creature) in world.visible_creatures() {
             let Some(definition) = creatures.get(&creature.creature_id) else {
                 continue;
             };
@@ -1505,11 +1586,10 @@ fn append_mesh(
         // Текстура группы должна быть в кеше EngineTextures.
         let tex_name = group_texture(group, variant, textures, animation);
         // Текстурные тайлы: белый diffuse (MODULATE затемнил бы текстуру);
-        // оттенок владельца добавляется на этапе света.
+        // подсветка tagged/flash уже добавлена вызывающим в fallback_color
+        // для нетекстурных мешей.
         let color = if tex_name.is_some() {
             argb(255, 255, 255, 255)
-        } else if tagged {
-            tag_color(fallback_color)
         } else {
             fallback_color
         };
@@ -1815,7 +1895,7 @@ fn append_creature_flowers(
     world: &ok_game::World,
     camera_eye: [f32; 3],
 ) {
-    for (_, creature) in world.creatures() {
+    for (_, creature) in world.visible_creatures() {
         if creature.hand_carried() {
             continue;
         }
@@ -1849,11 +1929,151 @@ fn append_creature_flowers(
     }
 }
 
+/// R26: частицы эффектов как билборды (`EffectParticleEmitter` в Java).
+/// Позиция/размер/цвет берутся из `EffectSystem::render_data`; текстура —
+/// `ArtResource` элемента. Меш-частицы пока не рисуются — для них нужен
+/// `MeshCache`, масштаб и полный поворот (TODO(R26)).
+fn append_effect_particles(
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
+    effects: &EffectSystem,
+    textures: Option<&TextureCache>,
+    camera_eye: [f32; 3],
+) {
+    for particle in effects.render_data() {
+        if particle.mesh || particle.size <= 0.0 {
+            continue;
+        }
+        let Some(element) = effects.catalog().element(particle.element_id) else {
+            continue;
+        };
+        let Some(resource) = element.art_resource.as_ref() else {
+            continue;
+        };
+        if resource.name.is_empty() {
+            continue;
+        }
+        let tex = textures
+            .filter(|cache| cache.has(&resource.name))
+            .map(|_| resource.name.clone());
+        let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0) as u8;
+        let color = argb(
+            channel(particle.color[0]),
+            channel(particle.color[1]),
+            channel(particle.color[2]),
+            channel(particle.color[3]),
+        );
+        // Билборды (спрайты) всегда прозрачные; additive — AlphaAdditive.
+        let key = (
+            tex.clone().unwrap_or_default(),
+            true,
+            particle.additive,
+            true,
+            false,
+        );
+        let group_idx = *index_by_key.entry(key).or_insert_with(|| {
+            groups.push(SceneGroup {
+                texture: tex,
+                alpha_blend: true,
+                alpha_additive: particle.additive,
+                double_sided: true,
+                tagged: false,
+                vertices: Vec::new(),
+            });
+            groups.len() - 1
+        });
+        let (right, up) = billboard_axes(particle.position, camera_eye);
+        let half = particle.size * 0.5;
+        let corner = |sx: f32, sy: f32| Vertex {
+            x: particle.position[0] + right[0] * sx * half + up[0] * sy * half,
+            y: particle.position[1] + right[1] * sx * half + up[1] * sy * half,
+            z: particle.position[2] + right[2] * sx * half + up[2] * sy * half,
+            color,
+            u: if sx < 0.0 { 0.0 } else { 1.0 },
+            v: if sy < 0.0 { 1.0 } else { 0.0 },
+        };
+        groups[group_idx].vertices.extend([
+            corner(-1.0, -1.0),
+            corner(1.0, -1.0),
+            corner(1.0, 1.0),
+            corner(-1.0, -1.0),
+            corner(1.0, 1.0),
+            corner(-1.0, 1.0),
+        ]);
+    }
+}
+
+/// Материал поверхности воды/лавы: (имя текстуры, цвет вершин, кадр
+/// анимированной текстуры). Общий для обычных водоёмов и водоёмов Temple
+/// (`TempleConstructor` берёт `GameMap.getWater`).
+fn water_surface_material(
+    terrain: &ok_assets::kwd::terrain::Terrain,
+    textures: Option<&TextureCache>,
+    anim_time: f32,
+) -> (Option<String>, u32, bool) {
+    let is_water = terrain.has_flag(terrain_flag::WATER);
+    let top = terrain.top_resource.as_ref();
+    let mut tex_name = top
+        .map(|res| res.name.clone())
+        .filter(|name| textures.map(|cache| cache.has(name)).unwrap_or(false));
+    let mut animated = false;
+    // Порт `AssetUtils.getTextureFrames`: кадры называются `<name>0`,
+    // `<name>1`, …; `NumberOfTiles` — их число, `Speed` — fps из данных.
+    if let Some(res) = top {
+        if res.flags & art_resource_flag::ANIMATING_TEXTURE != 0 {
+            let base = res.name.clone();
+            let frames = textures
+                .map(|cache| {
+                    water::texture_frame_count(|suffix| cache.has(&format!("{base}{suffix}")))
+                })
+                .unwrap_or(0);
+            if frames > 0 {
+                let speed = water::texture_animation_speed(res);
+                let frame = water::texture_frame_index(frames, speed, anim_time);
+                tex_name = Some(format!("{base}{frame}"));
+                animated = true;
+            } else if let Some(base) = &tex_name {
+                // Нет кадров — первый доступный кадр.
+                let frame0 = format!("{base}0");
+                if textures.map(|cache| cache.has(&frame0)).unwrap_or(false) {
+                    tex_name = Some(frame0);
+                }
+            }
+        }
+    }
+    // Java `createAnimatingTexture`: для ALPHA-ресурса без альфы в исходной
+    // текстуре накладывается 75% непрозрачности (вода).
+    let mut alpha = 255u8;
+    if is_water {
+        let alpha_resource = top
+            .map(|res| res.r#type == Some(ok_assets::kwd::art::ArtResourceType::Alpha))
+            .unwrap_or(false);
+        let source_opaque = tex_name
+            .as_ref()
+            .and_then(|name| textures.and_then(|cache| cache.get(name)))
+            .map(|(_, _, pixels)| pixels.iter().all(|p| p >> 24 == 255))
+            .unwrap_or(false);
+        if alpha_resource && source_opaque {
+            alpha = (255.0 * 0.75) as u8;
+        }
+    }
+    let color = if tex_name.is_some() {
+        argb(255, 255, 255, alpha)
+    } else if is_water {
+        argb(40, 90, 190, alpha)
+    } else {
+        let c = terrain_ambient(terrain, false);
+        argb(c[0], c[1], c[2], 255)
+    };
+    (tex_name, color, animated)
+}
+
 /// Построение сцены: меши terrain с UV, батчи по текстуре
 /// (`complete_resource`/`top_resource`/`side_resource`, как `handleTop`/`handleSide`).
 fn build_scene(
     world: &ok_game::World,
     kwd: &KwdFile,
+    pending_tagged: &PendingTaggedTiles,
     textures: Option<&TextureCache>,
     mut meshes: Option<&mut MeshCache>,
     anim_time: f32,
@@ -1871,6 +2091,8 @@ fn build_scene(
     dynamic_lights: &LightField,
     part: ScenePart,
     creature_views: &CreatureViews,
+    effects: &EffectSystem,
+    deformer: Option<&Deformer>,
 ) -> Scene {
     let build_static = part != ScenePart::Dynamic;
     let build_dynamic = part != ScenePart::Static;
@@ -1880,7 +2102,11 @@ fn build_scene(
     if build_static {
     if let Some(meshes) = meshes.as_deref_mut() {
         for tile in &world.tiles {
-            let tid = tile.terrain_id;
+            // Невидимые туманом тайлы рисуются placeholder-terrain
+            // (`MapViewController.getTerrain` -> `World::render_terrain_id`).
+            let Some(tid) = world.render_terrain_id(tile.x, tile.y) else {
+                continue;
+            };
             if resolved.contains_key(&tid) {
                 continue;
             }
@@ -1936,7 +2162,7 @@ fn build_scene(
     // Тайл комнаты → индекс инстанса (порт `roomCoordinates` в MapViewController).
     let mut room_by_coord: HashMap<(u16, u16), usize> = HashMap::new();
     if build_static {
-        for (index, room) in world.rooms.iter().enumerate() {
+        for (index, room) in world.visible_rooms() {
             for &coordinate in &room.coordinates {
                 room_by_coord.insert(coordinate, index);
             }
@@ -1947,10 +2173,15 @@ fn build_scene(
 
     if build_static {
     for tile in &world.tiles {
+        // Невидимый тайл — простой камень (`render_terrain_id`), поэтому
+        // флаги ROOM/SOLID/вода берутся у отрендеренного terrain.
+        let Some(render_terrain_id) = world.render_terrain_id(tile.x, tile.y) else {
+            continue;
+        };
         let Some(terrain) = kwd
             .terrain_tiles
             .as_ref()
-            .and_then(|t| t.get(&tile.terrain_id))
+            .and_then(|t| t.get(&render_terrain_id))
         else {
             continue;
         };
@@ -1961,7 +2192,11 @@ fn build_scene(
 
         let is_solid = terrain.has_flag(terrain_flag::SOLID);
         let is_room = terrain.has_flag(terrain_flag::ROOM);
-        let tagged = tile.is_selected(LOCAL_PLAYER);
+        // `World::tint_at` (flashed важнее selected) + pending-метки тумана.
+        let highlight = tile_highlight(world, tile, pending_tagged, LOCAL_PLAYER);
+        // TFACTOR общий (`TAG_BLUE`), поэтому синий tagged-батч — только для
+        // selected/pending; мигание рисует отдельный FLASH_OVERLAY.
+        let tagged = highlight.is_some_and(|tint| tint.overlay != FLASH_OVERLAY);
         // Порт `setRandomTexture` + `applyDecayTexture`: DECAY применяется
         // после random-текстуры и поэтому важнее, если флаги совпали.
         let texture_variant = if terrain.has_flag(terrain_flag::DECAY) {
@@ -1978,19 +2213,62 @@ fn build_scene(
 
         // Порт `handleTile`: обычная комната возвращает управление после
         // RoomConstructor, terrain-меш и фолбэк для неё не рисуются.
-        // (Комнаты-мосты, у которых есть bridge terrain, — отдельный этап.)
         if is_room {
+            // R12: комната-мост над водой/лавой — bridge-terrain заменяет
+            // terrain тайла, и Java всё равно строит `WaterConstructor`
+            // (дно). `build_bed_for_tile` сам разрешает bridge и для обычной
+            // комнаты возвращает пусто.
+            let bed_terrain = water::effective_terrain(kwd, tile);
+            let bed_base = bed_terrain
+                .map(|terrain| {
+                    let c = terrain_ambient(terrain, false);
+                    argb(c[0], c[1], c[2], 255)
+                })
+                .unwrap_or_else(|| argb(0, 0, 0, 255));
+            let bed_color = match highlight {
+                Some(tint) => tag_color_with(bed_base, tint.overlay),
+                None => bed_base,
+            };
+            if let Some(meshes) = meshes.as_deref_mut() {
+                for piece in water::build_bed_for_tile(world, kwd, tile) {
+                    let Some(mesh) = meshes.get(&piece.model) else {
+                        if missing_special_models.insert(piece.model.clone()) {
+                            log::warn!("комната-мост: нет меша {}", piece.model);
+                        }
+                        continue;
+                    };
+                    append_mesh(
+                        &mut groups,
+                        &mut index_by_key,
+                        mesh,
+                        piece.rotation,
+                        [
+                            tx + piece.translation[0],
+                            piece.translation[1],
+                            tz + piece.translation[2],
+                        ],
+                        bed_color,
+                        textures,
+                        tagged,
+                        texture_variant,
+                        None,
+                    );
+                }
+            }
             continue;
         }
 
         // Ambient — только `ambient_light` при флаге `AMBIENT_LIGHT`
         // (`getVertexAmbient`); owner-tint в Java нет.
         let base = terrain_ambient(terrain, false);
-        let color = argb(base[0], base[1], base[2], 255);
+        let base_color = argb(base[0], base[1], base[2], 255);
+        let color = match highlight {
+            Some(tint) => tag_color_with(base_color, tint.overlay),
+            None => base_color,
+        };
 
         // Порт `handleTop` -> `WaterConstructor` / `SingleQuadConstructor`:
         // эти terrain строятся кусками, а не прямым complete_resource.
-        let mut has_top = false;
         if terrain.has_flag(terrain_flag::CONSTRUCTION_TYPE_WATER) {
             for piece in water::build_bed(world, kwd, tile, terrain) {
                 let Some(mesh) = meshes.as_deref_mut().and_then(|m| m.get(&piece.model)) else {
@@ -2026,7 +2304,6 @@ fn build_scene(
                     }
                     continue;
                 };
-                has_top = true;
                 append_mesh(
                     &mut groups,
                     &mut index_by_key,
@@ -2089,11 +2366,11 @@ fn build_scene(
 
                 let neighbor_solid = if in_bounds {
                     world
-                        .tile(nx as u16, nz as u16)
-                        .and_then(|t| {
+                        .render_terrain_id(nx as u16, nz as u16)
+                        .and_then(|id| {
                             kwd.terrain_tiles
                                 .as_ref()
-                                .and_then(|tt| tt.get(&t.terrain_id))
+                                .and_then(|tt| tt.get(&id))
                         })
                         .map(|t| t.has_flag(terrain_flag::SOLID))
                         .unwrap_or(false)
@@ -2180,37 +2457,8 @@ fn build_scene(
             );
         }
 
-        // Фолбэк для тайлов без мешей. В Java такого нет (просто пусто), но
-        // без него карта выглядит дырами. Пол в KMF лежит на y=1, верх скалы —
-        // на y=2, поэтому квады ставим на те же высоты.
-        if mesh_passes.is_empty() && !has_top {
-            let y = if is_solid { 2.0 } else { 1.0 };
-            let color = if tagged { tag_color(color) } else { color };
-            let key = (String::default(), false, false, false, tagged);
-            let group_idx = *index_by_key.entry(key).or_insert_with(|| {
-                groups.push(SceneGroup {
-                    texture: None,
-                    alpha_blend: false,
-                    alpha_additive: false,
-                    double_sided: false,
-                    tagged,
-                    vertices: Vec::new(),
-                });
-                groups.len() - 1
-            });
-            let verts = &mut groups[group_idx].vertices;
-
-            let (x0, x1) = (tx - 0.5, tx + 0.5);
-            let (z0, z1) = (tz - 0.5, tz + 0.5);
-            verts.extend([
-                Vertex { x: x0, y, z: z0, color, u: 0.0, v: 0.0 },
-                Vertex { x: x1, y, z: z1, color, u: 1.0, v: 1.0 },
-                Vertex { x: x1, y, z: z0, color, u: 1.0, v: 0.0 },
-                Vertex { x: x0, y, z: z0, color, u: 0.0, v: 0.0 },
-                Vertex { x: x0, y, z: z1, color, u: 0.0, v: 1.0 },
-                Vertex { x: x1, y, z: z1, color, u: 1.0, v: 1.0 },
-            ]);
-        }
+        // R32: плоского fallback-квада нет — в Java тайл без меша просто
+        // не рисуется (`handleTop`/`handleSide` возвращают null).
     }
     }
 
@@ -2221,7 +2469,7 @@ fn build_scene(
     if build_static {
     if let Some(meshes) = meshes.as_deref_mut() {
         if let Some(rooms) = &kwd.rooms_by_terrain_id {
-            for room in &world.rooms {
+            for (_, room) in world.visible_rooms() {
                 let Some(room_def) = rooms.get(&room.terrain_id) else {
                     continue;
                 };
@@ -2271,70 +2519,11 @@ fn build_scene(
                 }
                 let is_water = terrain.has_flag(terrain_flag::WATER);
                 let is_lava = terrain.has_flag(terrain_flag::LAVA);
-                let top = terrain.top_resource.as_ref();
-                let mut tex_name = top
-                    .map(|res| res.name.clone())
-                    .filter(|name| textures.map(|c| c.has(name)).unwrap_or(false));
-                // Порт `AssetUtils.getTextureFrames`: кадры называются
-                // `<name>0`, `<name>1`, …; `NumberOfTiles` — их число,
-                // `Speed` — fps из данных (для ALPHA Java подставляет 30).
-                if let Some(res) = top {
-                    if res.flags & art_resource_flag::ANIMATING_TEXTURE != 0 {
-                        let base = res.name.clone();
-                        let frames = textures
-                            .map(|cache| {
-                                water::texture_frame_count(|suffix| {
-                                    cache.has(&format!("{base}{suffix}"))
-                                })
-                            })
-                            .unwrap_or(0);
-                        if frames > 0 {
-                            let speed = water::texture_animation_speed(res);
-                            let frame = water::texture_frame_index(frames, speed, anim_time);
-                            tex_name = Some(format!("{base}{frame}"));
-                            has_animations = true;
-                        } else if let Some(base) = &tex_name {
-                            // Нет кадров — как раньше, первый доступный кадр.
-                            let frame0 = format!("{base}0");
-                            if textures.map(|c| c.has(&frame0)).unwrap_or(false) {
-                                tex_name = Some(frame0);
-                            }
-                        }
-                    }
+                let (tex_name, color, animated_texture) =
+                    water_surface_material(terrain, textures, anim_time);
+                if animated_texture {
+                    has_animations = true;
                 }
-                // Java `createAnimatingTexture`: для ALPHA-ресурса без альфы
-                // в исходной текстуре накладывается 75% непрозрачности (вода).
-                let mut alpha = 255u8;
-                if is_water {
-                    let alpha_resource = top
-                        .map(|res| {
-                            res.r#type == Some(ok_assets::kwd::art::ArtResourceType::Alpha)
-                        })
-                        .unwrap_or(false);
-                    let source_opaque = tex_name
-                        .as_ref()
-                        .and_then(|name| textures.and_then(|c| c.get(name)))
-                        .map(|(_, _, pixels)| pixels.iter().all(|p| p >> 24 == 255))
-                        .unwrap_or(false);
-                    if alpha_resource && source_opaque {
-                        alpha = (255.0 * 0.75) as u8;
-                    }
-                }
-                // Порт `setTerrainMaterialLighting`: у лавы
-                // `Common/MatDefs/Light/Lighting` с DiffuseMap и Ambient из
-                // данных террейна. Динамического света в порте ещё нет (R1),
-                // поэтому текстура не модулируется цветом ambient.
-                let fallback = if is_water {
-                    argb(40, 90, 190, alpha)
-                } else {
-                    let c = terrain_ambient(terrain, false);
-                    argb(c[0], c[1], c[2], 255)
-                };
-                let color = if tex_name.is_some() {
-                    argb(255, 255, 255, alpha)
-                } else {
-                    fallback
-                };
                 // LavaWaveControl: волны по времени анимации.
                 let wave_time = is_lava.then_some(anim_time);
                 if is_lava {
@@ -2376,12 +2565,68 @@ fn build_scene(
                 }
             }
         }
+        // R9: водоёмы Temple (`TempleConstructor` добавляет Water.construct
+        // для полностью внутренних тайлов). Тайлы — комнатные, поэтому
+        // поверхность строится по координатам пула, а материал берётся у
+        // `GameMap.getWater` (`kwd.water_terrain`).
+        if let (Some(rooms), Some(water_terrain)) =
+            (&kwd.rooms_by_terrain_id, kwd.water_terrain())
+        {
+            let (temple_tex, temple_color, animated_texture) =
+                water_surface_material(water_terrain, textures, anim_time);
+            if animated_texture {
+                has_animations = true;
+            }
+            for (_, room) in world.visible_rooms() {
+                let Some(room_def) = rooms.get(&room.terrain_id) else {
+                    continue;
+                };
+                if !room_def.name.eq_ignore_ascii_case("Temple") {
+                    continue;
+                }
+                for pool in room_floor::build_temple_pools(room) {
+                    let surface = water::build_surface_quads(&pool.coordinates, None);
+                    if surface.is_empty() {
+                        continue;
+                    }
+                    let key = (
+                        temple_tex.clone().unwrap_or_default(),
+                        true,
+                        false,
+                        false,
+                        false,
+                    );
+                    let group_idx = *index_by_key.entry(key).or_insert_with(|| {
+                        groups.push(SceneGroup {
+                            texture: temple_tex.clone(),
+                            alpha_blend: true,
+                            alpha_additive: false,
+                            double_sided: false,
+                            tagged: false,
+                            vertices: Vec::new(),
+                        });
+                        groups.len() - 1
+                    });
+                    let verts = &mut groups[group_idx].vertices;
+                    for v in surface {
+                        verts.push(Vertex {
+                            x: v.position[0],
+                            y: v.position[1],
+                            z: v.position[2],
+                            color: temple_color,
+                            u: v.uv[0],
+                            v: v.uv[1],
+                        });
+                    }
+                }
+            }
+        }
     }
 
     let mut missing_object_models: HashSet<String> = HashSet::new();
     if let Some(meshes) = meshes.as_deref_mut() {
         if let Some(objects) = &kwd.objects {
-            for (_, object) in world.objects() {
+            for (_, object) in world.visible_objects() {
                 // Порт `DungeonHeartConstruction`: плаг убирается через 6 с,
                 // шаги и арки скрыты до конца строительства (11 с).
                 if !heart_construction.object_visible(object.object_id) {
@@ -2488,15 +2733,34 @@ fn build_scene(
     let mut missing_trap_models: HashSet<String> = HashSet::new();
     if let Some(meshes) = meshes.as_deref_mut() {
         if let Some(doors) = &kwd.doors {
-            for door in world.doors() {
+            // Двери — динамика: `DoorViewState.open` и кадры анимации
+            // открытия/закрытия меняются от логики (`DoorViewControl`).
+            let logic_time = world.logic_time();
+            for (id, view) in world.door_views() {
+                let Some(door) = world.door(id) else {
+                    continue;
+                };
                 let Some(definition) = doors.get(&door.door_id) else {
                     continue;
                 };
+                if !build_dynamic {
+                    continue;
+                }
                 let is_barricade = definition.flags & door_flag::IS_BARRICADE != 0;
+                // `DoorLoader`: баррикада — `mesh`; иначе по состоянию
+                // `open_resource`/`close_resource` (`DoorViewControl.setSpatial`).
                 let resource = if is_barricade {
                     definition.mesh.as_ref()
+                } else if view.open {
+                    definition
+                        .open_resource
+                        .as_ref()
+                        .or(definition.close_resource.as_ref())
                 } else {
-                    definition.close_resource.as_ref()
+                    definition
+                        .close_resource
+                        .as_ref()
+                        .or(definition.open_resource.as_ref())
                 };
                 let Some(resource) = resource else { continue };
                 if resource.name.is_empty() {
@@ -2504,15 +2768,39 @@ fn build_scene(
                 }
                 // R30: анимированная текстура — динамическая часть сцены.
                 let texture_animation = AnimatedTexture::new(resource, anim_time);
-                let animated = texture_animation.is_some();
-                if (animated && !build_dynamic) || (!animated && !build_static) {
-                    continue;
-                }
-                let Some(mesh) = meshes.get(&resource.name) else {
-                    if missing_door_models.insert(resource.name.clone()) {
-                        log::warn!("дверь: нет меша {}", resource.name);
+                // Кадры открытия/закрытия: при `animation_started_at == None`
+                // дверь сразу в конечной позе (открыта/закрыта).
+                let mut door_animated = false;
+                let mut frame_mesh = None;
+                if !is_barricade {
+                    if let ArtResourceData::AnimatingMesh { frames, fps, .. } = resource.data {
+                        if frames > 0 && fps > 0 {
+                            let last = (frames - 1) as f32;
+                            let elapsed = view.animation_elapsed(logic_time);
+                            let duration = f64::from(frames) / f64::from(fps);
+                            let (frame, moving) = match elapsed {
+                                Some(seconds) if seconds < duration => {
+                                    ((seconds as f32 * fps as f32).min(last), true)
+                                }
+                                _ => (if view.open { last } else { 0.0 }, false),
+                            };
+                            door_animated = moving;
+                            frame_mesh = meshes.get_frame(&resource.name, frame);
+                        }
                     }
-                    continue;
+                }
+                let animated = texture_animation.is_some() || door_animated;
+                let mesh = match &frame_mesh {
+                    Some(mesh) => mesh,
+                    None => match meshes.get(&resource.name) {
+                        Some(mesh) => mesh,
+                        None => {
+                            if missing_door_models.insert(resource.name.clone()) {
+                                log::warn!("дверь: нет меша {}", resource.name);
+                            }
+                            continue;
+                        }
+                    },
                 };
                 let owner = player_color(door.owner_id);
                 let (x, y) = door.point;
@@ -2582,7 +2870,7 @@ fn build_scene(
 
     if build_dynamic {
         if let Some(meshes) = meshes.as_deref_mut() {
-            for (id, creature) in world.creatures() {
+            for (id, creature) in world.visible_creatures() {
                 has_animations = true;
                 // Существо в руке тоже рисуется: его позицию каждый кадр
                 // переставляет cursor, поэтому перенос виден в мире.
@@ -2614,6 +2902,14 @@ fn build_scene(
             &mut groups,
             &mut index_by_key,
             world,
+            camera_eye,
+        );
+        // R26: частицы эффектов — билборды с вершинным цветом.
+        append_effect_particles(
+            &mut groups,
+            &mut index_by_key,
+            effects,
+            textures,
             camera_eye,
         );
     }
@@ -2684,6 +2980,14 @@ fn build_scene(
         has_animations = true;
     }
 
+    // U22/R27: изгиб рельефа. Применяется к собранной мировой геометрии до
+    // освещения, чтобы свет считался по деформированным позициям.
+    if let Some(deformer) = deformer {
+        for group in groups.iter_mut() {
+            deform::deform_vertices(deformer, &mut group.vertices);
+        }
+    }
+
     // R1: освещение. Dynamic-часть получает статические источники и текущие
     // источники сущностей; статика — запечённый снимок (см. TODO выше).
     let fields: &[&LightField] = match part {
@@ -2726,14 +3030,34 @@ fn build_scene(
             tagged: group.tagged,
         });
     }
+    let static_vertex_count = static_prefix_len(part, vertices.len());
     Scene {
         vertices,
         batches,
         has_animations,
+        static_vertex_count,
     }
 }
 
 impl App {
+    /// Синхронизировать мигающие тайлы с рендером (`MapViewController.flashTile`).
+    /// Источник истины — `TileState::is_flashed`, поэтому пересылаем весь
+    /// набор после каждого изменения тайлов (смена размера редка).
+    fn sync_renderer_flash_tiles(&mut self) {
+        let Some(world) = &self.world else { return };
+        let flashed: Vec<TileIndex> = world
+            .tiles
+            .iter()
+            .filter(|tile| tile.is_flashed(LOCAL_PLAYER))
+            .map(|tile| (i32::from(tile.x), i32::from(tile.y)))
+            .collect();
+        let Some(renderer) = &mut self.renderer else { return };
+        renderer.clear_flash_tiles();
+        if !flashed.is_empty() {
+            renderer.flash_tile(true, flashed);
+        }
+    }
+
     fn rebuild_scene(&mut self) {
         if let Some(world) = &self.world {
             let phase = self.heart_construction.visibility_phase();
@@ -2749,9 +3073,12 @@ impl App {
                 let mut baked_sources = static_sources;
                 baked_sources.extend(collect_entity_lights(world, &self.kwd));
                 self.baked_lights = LightField::new(baked_sources);
+                // U22/R27: поле деформации пересобирается вместе со статикой.
+                self.deformer = Some(build_deformer(world, &self.kwd));
                 let static_scene = build_scene(
                     world,
                     &self.kwd,
+                    &self.pending_tagged,
                     self.textures.as_ref(),
                     self.meshes.as_mut(),
                     self.anim_time,
@@ -2763,6 +3090,8 @@ impl App {
                     &LightField::default(),
                     ScenePart::Static,
                     &self.creature_views,
+                    &self.effects,
+                    self.deformer.as_ref(),
                 );
                 self.static_scene = Some(static_scene);
                 self.static_phase = phase;
@@ -2772,6 +3101,7 @@ impl App {
             let dynamic = build_scene(
                 world,
                 &self.kwd,
+                &self.pending_tagged,
                 self.textures.as_ref(),
                 self.meshes.as_mut(),
                 self.anim_time,
@@ -2783,6 +3113,8 @@ impl App {
                 &dynamic_lights,
                 ScenePart::Dynamic,
                 &self.creature_views,
+                &self.effects,
+                self.deformer.as_ref(),
             );
             let static_vertices = self
                 .static_scene
@@ -2796,6 +3128,7 @@ impl App {
                     vertices: Vec::new(),
                     batches: Vec::new(),
                     has_animations: false,
+                    static_vertex_count: 0,
                 })
             } else {
                 self.scene.take().unwrap_or_else(|| {
@@ -2803,6 +3136,7 @@ impl App {
                         vertices: Vec::new(),
                         batches: Vec::new(),
                         has_animations: false,
+                        static_vertex_count: 0,
                     })
                 })
             };
@@ -2814,12 +3148,20 @@ impl App {
             }
             scene.vertices.extend(dynamic.vertices);
             scene.has_animations = dynamic.has_animations;
+            // Рендер копирует в D3D9 только хвост после статического префикса.
+            scene.static_vertex_count = static_vertices;
             // Порт очередей jME: непрозрачные батчи первыми, прозрачные — последними.
             scene.batches.sort_by_key(|b| (b.alpha_blend, b.alpha_additive));
             self.scene = Some(scene);
-            // Новая сцена — заново зальётся в буфер
+            // Статика пересобралась — полная перезаливка; иначе только
+            // динамический хвост (главный источник лагов — Lock/Unlock
+            // всего буфера каждый кадр).
             if let Some(r) = &mut self.renderer {
-                r.invalidate_scene();
+                if static_rebuilt {
+                    r.invalidate_scene();
+                } else {
+                    r.invalidate_dynamic();
+                }
             }
         }
     }
@@ -2957,6 +3299,7 @@ impl ApplicationHandler for App {
                     self.init_renderer(&w);
                     self.window = Some(w);
                 }
+                self.sync_renderer_flash_tiles();
                 // Время загрузки карты, WAD и устройства не является игровым.
                 self.start = Instant::now();
                 self.last_frame = self.start;
@@ -3128,12 +3471,9 @@ impl App {
     fn pointed_pick(&self) -> Option<tile_picker::Pick> {
         let (origin, direction) = self.pointer_ray()?;
         let world = self.world.as_ref()?;
-        tile_picker::pick(origin, direction, |point| {
-            map_point(world, point)
-                .and_then(|(x, y)| world.tile(x, y))
-                .and_then(|tile| world.terrain(&self.kwd, tile))
-                .is_none_or(|terrain| terrain.has_flag(terrain_flag::SOLID))
-        })
+        // U23: `SelectionHandler.isBlock` — за картой, под туманом или на
+        // SOLID-тайле луч останавливается.
+        tile_picker::pick(origin, direction, |point| world.is_block(point))
     }
 
     fn pointed_tile(&self) -> Option<TileIndex> {
@@ -3153,7 +3493,7 @@ impl App {
             }
         };
 
-        for (id, creature) in world.creatures() {
+        for (id, creature) in world.visible_creatures() {
             // Существа в руке/убитые/падающие не находятся на карте.
             if creature.hand_carried() || creature.is_falling() {
                 continue;
@@ -3168,7 +3508,7 @@ impl App {
             }
         }
 
-        for (id, object) in world.objects() {
+        for (id, object) in world.visible_objects() {
             let center = object.position;
             let half = 0.5;
             let min = [center[0] - half, center[1], center[2] - half];
@@ -3608,31 +3948,76 @@ impl App {
         }
         match state {
             ElementState::Pressed => {
-                let taggable = world.is_taggable(&self.kwd, point);
-                if taggable {
-                    self.tagging = true;
-                }
-                self.tag_drag.press(point, taggable);
+                // U19: Java `selectionHandler.setActive(true)` — драг
+                // начинается на любом видимом тайле, а не только taggable.
+                self.tagging = true;
+                self.tag_drag.press(point);
             }
             ElementState::Released => {
                 self.tagging = false;
-                if let Some(order) = self.tag_drag.release(point, LOCAL_PLAYER, |start| {
-                    map_point(world, start)
-                        .and_then(|(x, y)| world.tile(x, y))
-                        .is_some_and(|tile| tile.is_selected(LOCAL_PLAYER))
-                }) {
+                // Java `onLeftMouseButtonReleased`: select/deselect по
+                // реальному старту, pending-метка тумана — тоже tagged.
+                let pending_tagged = &self.pending_tagged;
+                if let Some(order) = self.tag_drag.release(
+                    point,
+                    LOCAL_PLAYER,
+                    |start| {
+                        map_point(world, start)
+                            .and_then(|(x, y)| world.tile(x, y))
+                            .is_some_and(|tile| tile.is_selected(LOCAL_PLAYER))
+                    },
+                    |start| {
+                        pending_tagged.is_pending_tagged(start, |p| world.is_visible_at(p))
+                    },
+                ) {
+                    let select = order.select;
+                    let points: Vec<TileIndex> = order.tiles.points().collect();
                     if let Some(simulation) = &mut self.simulation {
                         simulation.queue_tile_selection(order);
+                    }
+                    // Java `markPendingTaggedTiles(getRectPoints(selectionArea), select)`:
+                    // неисследованные тайлы драга локально выглядят tagged.
+                    let changed =
+                        self.pending_tagged
+                            .mark(points, select, |p| world.is_visible_at(p));
+                    if !changed.is_empty() {
+                        self.static_scene = None;
+                        self.scene = None;
                     }
                 }
             }
         }
     }
 
+    /// Цвет рамки (`SelectionColor::from_valid`): BLUE — действие возможно,
+    /// RED — нет. Порт `InteractionSelectionHandler.getColorIndicator`.
+    fn selection_color(&self, point: Option<TileIndex>) -> SelectionColor {
+        let target_ok = point.is_some_and(|point| self.drop_target_valid(point));
+        SelectionColor::from_valid(selection_valid(self.hand.top().is_some(), target_ok))
+    }
+
+    /// Тайл пригоден для сброса из руки: в пределах карты и не твёрдый.
+    fn drop_target_valid(&self, point: TileIndex) -> bool {
+        let Some(world) = self.world.as_ref() else {
+            return false;
+        };
+        let Some((x, y)) = map_point(world, point) else {
+            return false;
+        };
+        world
+            .tile(x, y)
+            .and_then(|tile| world.terrain(&self.kwd, tile))
+            .is_some_and(|terrain| !terrain.has_flag(terrain_flag::SOLID))
+    }
+
     fn tag_outline(&self) -> Option<TileRect> {
         let point = self.pointed_tile()?;
+        // `SelectionHandler.isVisible`: активный драг виден всегда, а без
+        // него — только над taggable-тайлом (рамка в один тайл).
         let taggable = self.world.as_ref()?.is_taggable(&self.kwd, point);
-        self.tag_drag.outline(point, taggable)
+        self.tag_drag
+            .outline(point)
+            .or_else(|| taggable.then(|| TileRect::between(point, point)))
     }
 
     /// Порт `PlayerCameraState.updateEdgeScroll`: курсор у края окна
@@ -3751,6 +4136,8 @@ impl App {
         // Порт `DungeonHeartConstruction.processTick` (видимость плага,
         // шагов и арок).
         self.heart_construction.process_tick(dt);
+        // R26: симуляция эффектов (тик 20 Гц внутри).
+        self.effects.update(dt);
 
         self.camera.update(dt);
         self.update_camera_input(dt);
@@ -3770,6 +4157,8 @@ impl App {
         }
         if tiles_changed {
             self.static_scene = None;
+            // U21/R29: красный FLASH_OVERLAY поверх мигающих тайлов.
+            self.sync_renderer_flash_tiles();
         }
 
         // Существа в руке следуют за точной точкой курсора
@@ -3801,6 +4190,8 @@ impl App {
         if phase_changed || logic_advanced || tiles_changed
             // Позицию существа в руке двигает курсор, а не логика.
             || self.hand.has_creature()
+            || self.effects.particle_count() > 0
+            || self.effects.effect_count() > 0
             || self
                 .scene
                 .as_ref()
@@ -3810,7 +4201,11 @@ impl App {
             self.rebuild_scene();
         }
 
-        let outline = self.tag_outline();
+        // U17/R28: цвет рамки по валидности действия (BLUE/RED).
+        let outline = self.tag_outline().map(|tiles| {
+            let point = self.tag_drag.start().or_else(|| self.pointed_tile());
+            SelectionOutline::new(tiles, self.selection_color(point))
+        });
 
         // Порт `PlayerInteractionState.updateCursor` (638-677).
         // Реакция руки (Slap/DropGold) проигрывается один раз и перекрывает
@@ -3843,6 +4238,14 @@ impl App {
             })
         });
 
+        // U22: та же деформация, что и у вершин мира.
+        let deform = {
+            let deformer = self.deformer.as_ref();
+            move |point: [f32; 3]| deformer.map_or(point, |deformer| deformer.deform(point))
+        };
+        // TODO(R25): миникарта — `minimap::rebuild_fit_mode`/`rebuild_zoomed_mode`
+        // уже дают RGBA-растр, но в d3d9 нет API для оверлея (только курсор);
+        // подключить, когда появится путь UI-текстуры.
         if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
             if !r.scene_uploaded {
                 // Повторяем до успеха (старые драйверы отказывают до показа окна)
@@ -3850,11 +4253,18 @@ impl App {
                     log::warn!("upload retry: {e}");
                 }
             }
-            if let Err(e) = r.render_frame(
-                &self.camera, scene, self.textures.as_ref(), [0.05, 0.15, 0.05, 1.0], outline,
-                    render_cursor_position, cursor_draw,
+            // U22: контур по деформированному рельефу.
+            if let Err(e) = r.render_frame_deformed(
+                &self.camera,
+                scene,
+                self.textures.as_ref(),
+                [0.05, 0.15, 0.05, 1.0],
+                outline,
+                &deform,
+                render_cursor_position,
+                cursor_draw,
             ) {
-                log::error!("render_frame: {e}");
+                log::error!("render_frame_deformed: {e}");
             }
 
             // Автоскриншот (автономная проверка)
@@ -4173,6 +4583,71 @@ mod tests {
         assert_eq!(terrain_ambient(&terrain, true), [100, 50, 0]);
     }
 
+    #[test]
+    fn scene_vertices_follow_the_deformer() {
+        // U22/R27: `deform::DeformVertex` для `scene::Vertex` — сцена и
+        // контур используют одно и то же поле.
+        use crate::deform::{self, DeformPins, Deformer, TileShape};
+        let tiles = |x: i32, _y: i32| {
+            TileShape::new(
+                x == 0,
+                0.1875,
+                0.094,
+                [0.0; 3],
+                [0.0; 3],
+            )
+        };
+        let deformer = Deformer::new(2, 2, tiles, &DeformPins::new());
+        let mut vertex = Vertex {
+            x: 0.5,
+            y: 1.0,
+            z: 0.5,
+            color: 0,
+            u: 0.0,
+            v: 0.0,
+        };
+        let expected = deformer.deform([0.5, 1.0, 0.5]);
+        deform::deform_vertices(&deformer, std::slice::from_mut(&mut vertex));
+        assert_eq!([vertex.x, vertex.y, vertex.z], expected);
+    }
+
+    #[test]
+    fn static_prefix_len_by_scene_part() {
+        // Static — все вершины статические; Dynamic — только хвост;
+        // Full — 0, рендер грузит всё.
+        assert_eq!(static_prefix_len(ScenePart::Static, 500), 500);
+        assert_eq!(static_prefix_len(ScenePart::Dynamic, 500), 0);
+        assert_eq!(static_prefix_len(ScenePart::Full, 500), 0);
+    }
+
+    #[test]
+    fn selection_indicator_color_follows_validity() {
+        // U17/R28: `SelectionColor::from_valid`.
+        assert_eq!(
+            SelectionColor::from_valid(selection_valid(false, false)),
+            SelectionColor::Blue
+        );
+        assert_eq!(
+            SelectionColor::from_valid(selection_valid(true, true)),
+            SelectionColor::Blue
+        );
+        assert_eq!(
+            SelectionColor::from_valid(selection_valid(true, false)),
+            SelectionColor::Red
+        );
+    }
+
+    #[test]
+    fn pending_tag_looks_tagged_but_flash_wins() {
+        use ok_game::tile_selection::FLASH_TINT;
+        // Pending-метка даёт цвет обычного tagged.
+        assert_eq!(combine_highlight(None, true), Some(TAG_TINT));
+        assert_eq!(combine_highlight(None, false), None);
+        // Настоящее состояние важнее pending: мигание перекрывает tag.
+        assert_eq!(combine_highlight(Some(FLASH_TINT), true), Some(FLASH_TINT));
+        assert_eq!(combine_highlight(Some(TAG_TINT), false), Some(TAG_TINT));
+    }
+
     fn test_batch(center: [f32; 3], alpha_blend: bool) -> SceneBatch {
         SceneBatch {
             texture: None,
@@ -4461,6 +4936,7 @@ pub fn run(
 ) {
     let event_loop = EventLoop::new().expect("event loop");
     let cursors = CursorManager::new(&dk2_root);
+    let effects = EffectSystem::new(EffectCatalog::from_kwd(&kwd));
     let mut app = App {
         kwd,
         dk2_root,
@@ -4481,6 +4957,7 @@ pub fn run(
         cursors,
         tag_drag: TagDrag::default(),
         tagging: false,
+        pending_tagged: PendingTaggedTiles::default(),
         hand: Hand::default(),
         middle_drag: false,
         reaction: None,
@@ -4495,6 +4972,8 @@ pub fn run(
         baked_lights: LightField::default(),
         anim_time: 0.0,
         heart_construction: DungeonHeartConstruction::new(0.0),
+        effects,
+        deformer: None,
     };
     event_loop.run_app(&mut app).expect("run_app");
 }

@@ -55,7 +55,44 @@ fn cull_mode(double_sided: bool) -> u32 {
     if double_sided {
         D3DCULL_NONE.0 as u32
     } else {
-        D3DCULL_CCW.0 as u32
+        D3DCULL_CW.0 as u32
+    }
+}
+
+/// Что копировать в вершинный буфер в `upload_scene`.
+///
+/// Главный источник лагов — заливка всего буфера (~281k вершин) каждый кадр.
+/// Если статический префикс не менялся, достаточно переписать хвост.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadPlan {
+    /// Полная перезаливка (буфер пересоздан/статика изменилась/нужна загрузка).
+    Full,
+    /// Только динамический хвост начиная с `start`.
+    Tail { start: usize, count: usize },
+    /// Нечего копировать: сцена пуста или состоит только из статики.
+    None,
+}
+
+fn upload_plan(
+    scene_len: usize,
+    static_count: usize,
+    uploaded_static: usize,
+    force_full: bool,
+    needs_recreate: bool,
+) -> UploadPlan {
+    let static_count = static_count.min(scene_len);
+    // `static_count == 0` — порт `ScenePart::Full`: грузить всё.
+    if force_full || needs_recreate || static_count == 0 || static_count != uploaded_static {
+        return UploadPlan::Full;
+    }
+    let count = scene_len - static_count;
+    if count == 0 {
+        UploadPlan::None
+    } else {
+        UploadPlan::Tail {
+            start: static_count,
+            count,
+        }
     }
 }
 
@@ -425,6 +462,11 @@ pub struct Renderer {
     height: u32,
     /// Сцена успешно залита (для повторных попыток в scene.rs).
     pub scene_uploaded: bool,
+    /// `static_vertex_count` последней полной заливки: при совпадении можно
+    /// копировать только динамический хвост.
+    uploaded_static: usize,
+    /// Требуется полная перезаливка (статический префикс изменился).
+    full_upload: bool,
     /// Кеш D3D-текстур по имени.
     textures: RefCell<std::collections::HashMap<String, IDirect3DTexture9>>,
     /// Тайлы с включённым `flashTile` (красное мигание, U21/R29).
@@ -495,6 +537,8 @@ impl Renderer {
                 width,
                 height,
                 scene_uploaded: false,
+                uploaded_static: 0,
+                full_upload: true,
                 textures: RefCell::new(std::collections::HashMap::new()),
                 flashed_tiles: ok_game::tile_selection::FlashedTiles::default(),
             })
@@ -616,18 +660,46 @@ impl Renderer {
                 }
             }
 
-            let vb = self.vertex_buffer.as_ref().unwrap();
-            let mut data = std::ptr::null_mut();
-            vb.Lock(0, 0, &mut data, 0)
-                .map_err(|e| format!("Lock failed: {e}"))?;
-            let bytes: &[u8] = std::slice::from_raw_parts(
-                scene.vertices.as_ptr() as *const u8,
-                scene.vertices.len() * std::mem::size_of::<Vertex>(),
+            let vertex_size = std::mem::size_of::<Vertex>();
+            let static_count = scene.static_vertex_count.min(scene.vertices.len());
+            let plan = upload_plan(
+                scene.vertices.len(),
+                static_count,
+                self.uploaded_static,
+                self.full_upload,
+                recreate,
             );
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data as *mut u8, bytes.len());
-            vb.Unlock().map_err(|e| format!("Unlock failed: {e}"))?;
+            let vb = self.vertex_buffer.as_ref().unwrap();
+            match plan {
+                UploadPlan::Full => {
+                    let mut data = std::ptr::null_mut();
+                    vb.Lock(0, 0, &mut data, 0)
+                        .map_err(|e| format!("Lock failed: {e}"))?;
+                    let bytes: &[u8] = std::slice::from_raw_parts(
+                        scene.vertices.as_ptr() as *const u8,
+                        scene.vertices.len() * vertex_size,
+                    );
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), data as *mut u8, bytes.len());
+                    vb.Unlock().map_err(|e| format!("Unlock failed: {e}"))?;
+                    self.uploaded_static = static_count;
+                }
+                UploadPlan::Tail { start, count } => {
+                    // Lock с offset и длиной хвоста: статический префикс
+                    // остаётся в буфере как есть.
+                    let offset = (start * vertex_size) as u32;
+                    let tail_bytes = (count * vertex_size) as u32;
+                    let mut data = std::ptr::null_mut();
+                    vb.Lock(offset, tail_bytes, &mut data, 0)
+                        .map_err(|e| format!("Lock tail failed: {e}"))?;
+                    let src = scene.vertices[start..start + count].as_ptr() as *const u8;
+                    std::ptr::copy_nonoverlapping(src, data as *mut u8, tail_bytes as usize);
+                    vb.Unlock().map_err(|e| format!("Unlock tail failed: {e}"))?;
+                }
+                UploadPlan::None => {}
+            }
             self.vertex_count = scene.vertices.len();
             self.scene_uploaded = true;
+            self.full_upload = false;
         }
         Ok(())
     }
@@ -1222,8 +1294,14 @@ impl Renderer {
         }
     }
 
-    /// Сброс заливки сцены (после перестройки мира).
+    /// Сброс заливки сцены: статика пересобралась, нужна полная перезаливка.
     pub fn invalidate_scene(&mut self) {
+        self.scene_uploaded = false;
+        self.full_upload = true;
+    }
+
+    /// Перестроилась только динамика: переписать хвост после статики.
+    pub fn invalidate_dynamic(&mut self) {
         self.scene_uploaded = false;
     }
 
@@ -1318,10 +1396,30 @@ mod tests {
     }
 
     #[test]
+    fn upload_plan_copies_only_the_dynamic_tail() {
+        // Статика не менялась — копируется только хвост [static..].
+        assert_eq!(
+            upload_plan(100, 80, 80, false, false),
+            UploadPlan::Tail { start: 80, count: 20 }
+        );
+        // Только статика — копировать нечего.
+        assert_eq!(upload_plan(80, 80, 80, false, false), UploadPlan::None);
+        // Пустая сцена — `static_count == 0`, по контракту Full.
+        assert_eq!(upload_plan(0, 0, 0, false, false), UploadPlan::Full);
+        // Полная перезаливка: флаг, пересоздание буфера, смена статики.
+        assert_eq!(upload_plan(100, 80, 80, true, false), UploadPlan::Full);
+        assert_eq!(upload_plan(100, 80, 80, false, true), UploadPlan::Full);
+        assert_eq!(upload_plan(100, 70, 80, false, false), UploadPlan::Full);
+        // `ScenePart::Full` (static_count == 0) всегда грузит всё.
+        assert_eq!(upload_plan(100, 0, 0, false, false), UploadPlan::Full);
+    }
+
+    #[test]
     fn cull_off_only_for_double_sided() {
-        // R16: D3DCULL_NONE только при MaterialFlag.DOUBLE_SIDED.
+        // R16: D3DCULL_NONE только при MaterialFlag.DOUBLE_SIDED. Лицевые грани
+        // в данных — CCW, поэтому D3D отсекает CW-сторону (иначе пропадают тайлы).
         assert_eq!(cull_mode(true), D3DCULL_NONE.0 as u32);
-        assert_eq!(cull_mode(false), D3DCULL_CCW.0 as u32);
+        assert_eq!(cull_mode(false), D3DCULL_CW.0 as u32);
         assert_ne!(cull_mode(false), D3DCULL_NONE.0 as u32);
     }
 
