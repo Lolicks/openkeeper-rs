@@ -14,8 +14,8 @@
 //! `hasRoomForAttacker`), невидимость, пленники (тюрьма, пытки,
 //! Арена, в том числе её поправки урона), курица из заклинания, Призыв к
 //! оружию (без флага существо всегда «рядом» с ним), отступление героя в
-//! Логово героев, бегство рабочих, удар вселённым существом, событие
-//! `MELEE_HIT` и неуязвимость (`Invulnerable`).
+//! Логово героев, бегство рабочих, удар вселённым существом и неуязвимость
+//! (`Invulnerable`). Событие `MELEE_HIT` публикуется в `releaseMeleeHit`.
 //!
 //! Набор `getSensedEntities` в Java — `HashSet` по `EntityId`; здесь
 //! сущности идут по порядку индекса `PositionSystem` (существа по номеру,
@@ -31,7 +31,10 @@ use ok_assets::kwd::KwdFile;
 use super::pay::misc_value;
 use super::research_work::AiState;
 use super::surroundings::Sensed;
-use super::{World, WorldCreature, WorldCreatureId, WorldDoorId, NEUTRAL_PLAYER_ID};
+use super::{
+    GameEvent, GameEventType, World, WorldCreature, WorldCreatureId, WorldDoorId,
+    NEUTRAL_PLAYER_ID,
+};
 use crate::movement::{position_tile, PlanePoint, Route, RouteRequest};
 use crate::navigation::{JavaRandom, PathFinder, Point};
 
@@ -1173,10 +1176,16 @@ impl World {
         self.creatures[id.0].melee_hit = None;
         // Арены нет: getCombatPitDamage ничего не меняет
         let damage = self.melee_damage_taken(kwd, id, hit.target, self.creatures[id.0].melee.damage);
-        // dealMeleeDamage; событие MELEE_HIT не перенесено
+        // `dealMeleeDamage`: урон цели и `MELEE_HIT` об атакующем.
         if damage > 0 {
             self.set_damage(hit.target, damage);
         }
+        let attacker = &self.creatures[id.0];
+        let mut event = GameEvent::new(GameEventType::MeleeHit)
+            .about_creature(id, attacker.creature_id, attacker.pose.position);
+        event.target_kind = Some(super::ThingFlag::Creature);
+        event.target_id = hit.target.0 as i32;
+        self.emit_game_event(event);
     }
 
     /// `getMeleeDamageTaken`: неуязвимые по `canBeHurtBy` не ранятся, удар
@@ -1382,6 +1391,37 @@ mod tests {
             .keeper_mut(owner_id)
             .expect("keeper")
             .set_dungeon_heart_location(Some(point));
+    }
+
+    /// U34: `releaseMeleeHit`/`dealMeleeDamage` публикует `MELEE_HIT`:
+    /// субъект — атакующий, цель — пострадавший.
+    #[test]
+    fn releasing_melee_hit_emits_event() {
+        use crate::world::{GameEventEntity, ThingFlag};
+
+        let (kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
+        let attacker = WorldCreatureId(0);
+        let target = WorldCreatureId(1);
+        world.creatures[attacker.0].melee.damage = 5;
+        world.creatures[attacker.0].melee_hit = Some(MeleeHit {
+            target,
+            hit_time: 0.0,
+        });
+        world.take_game_events();
+
+        world.release_melee_hit(&kwd, attacker, 1.0);
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::MeleeHit);
+        assert_eq!(
+            events[0].entity,
+            Some(GameEventEntity::Creature(attacker))
+        );
+        assert_eq!(events[0].subject_id, 1);
+        assert_eq!(events[0].target_kind, Some(ThingFlag::Creature));
+        assert_eq!(events[0].target_id, target.0 as i32);
+        assert_eq!(events[0].tile, Some((2, 2)));
     }
 
     /// C4: удалённый (`removed`) труп не занимает слот ближнего боя.
