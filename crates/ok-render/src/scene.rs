@@ -2813,12 +2813,11 @@ impl ApplicationHandler for App {
                     self.heart_construction = DungeonHeartConstruction::new(delay);
                     // Порт PlayerCameraState.initialize:
                     // new PlayerCamera(cam, GAME) -> setLimit -> loadCameraStartLocation.
+                    // Java `PlayerCamera` бросает RuntimeException("Very bad")
+                    // если в уровне нет камеры GAME — не подменяем пресетом.
                     let preset = match game_camera_preset(&self.kwd) {
                         Some(p) => p,
-                        None => {
-                            log::error!("в уровне нет камеры GAME (Java: RuntimeException)");
-                            CameraPreset::default()
-                        }
+                        None => panic!("Very bad"),
                     };
                     let start = self
                         .look
