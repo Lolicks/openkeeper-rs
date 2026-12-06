@@ -20,6 +20,94 @@ use ok_assets::wad::WadFile;
 /// `Cursor.DELAY`: задержка одного кадра анимации, мс.
 pub const DELAY_MS: u32 = 30;
 
+/// `PlayerInteractionState.InteractionState.Type` (состав 1:1 с Java).
+///
+/// В порте пока нет режимов постройки/продажи (U16), но тип нужен, чтобы
+/// выбрать значок и цену у курсора (`CursorIcon`, U18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum InteractionKind {
+    #[default]
+    None,
+    Room,
+    Sell,
+    Spell,
+    Trap,
+    Door,
+    StuffInHand,
+}
+
+/// `CursorIcon.Icon` — значок рядом с рукой.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CursorIconKind {
+    PlaceRoom,
+    PlaceDoor,
+    PlaceTrap,
+    Sell,
+}
+
+impl InteractionKind {
+    /// `CursorIcon.getIcon`: обычная рука (включая копание) без значка.
+    pub fn icon(self) -> Option<CursorIconKind> {
+        match self {
+            Self::Room => Some(CursorIconKind::PlaceRoom),
+            Self::Door => Some(CursorIconKind::PlaceDoor),
+            Self::Trap => Some(CursorIconKind::PlaceTrap),
+            Self::Sell => Some(CursorIconKind::Sell),
+            Self::None | Self::Spell | Self::StuffInHand => None,
+        }
+    }
+}
+
+/// `CursorIcon.PriceKind`: как показана цена (цвета оригинала).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PriceKind {
+    /// `AFFORDABLE`: хранителю хватает золота.
+    Affordable,
+    /// `TOO_EXPENSIVE`: не хватает.
+    TooExpensive,
+    /// `SALE`: выручка от продажи.
+    Sale,
+}
+
+/// `CursorIcon.Price(int amount, PriceKind kind)` — только число и вид.
+///
+/// Текст цифр не выдумывается: потребитель рисует `amount` шрифтом игры
+/// (U18 закрывает числовую часть; иконки/цифры — отдельный рендер).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Price {
+    pub amount: i32,
+    pub kind: PriceKind,
+}
+
+impl Price {
+    /// `CursorIcon.Price.cost(long cost, int gold)`.
+    ///
+    /// `None`, когда платить нечего (`cost <= 0`). Стоимость обрезается до
+    /// `i32::MAX`, как `(int) Math.min(cost, Integer.MAX_VALUE)`.
+    pub fn cost(cost: i64, gold: i32) -> Option<Self> {
+        if cost <= 0 {
+            return None;
+        }
+        let amount = cost.min(i64::from(i32::MAX)) as i32;
+        Some(Self {
+            amount,
+            kind: if cost <= i64::from(gold) {
+                PriceKind::Affordable
+            } else {
+                PriceKind::TooExpensive
+            },
+        })
+    }
+
+    /// `CursorIcon.Price.sale(int value)`: `None`, когда продавать нечего.
+    pub fn sale(value: i32) -> Option<Self> {
+        (value > 0).then_some(Self {
+            amount: value,
+            kind: PriceKind::Sale,
+        })
+    }
+}
+
 /// `CursorFactory.CursorType` (порядок и состав 1:1 с Java).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CursorKind {
@@ -349,6 +437,67 @@ impl CursorManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn building_and_selling_have_their_icons() {
+        // Порт `CursorIconTest.buildingAndSellingHaveTheirIcons`.
+        assert_eq!(
+            InteractionKind::Room.icon(),
+            Some(CursorIconKind::PlaceRoom)
+        );
+        assert_eq!(
+            InteractionKind::Door.icon(),
+            Some(CursorIconKind::PlaceDoor)
+        );
+        assert_eq!(
+            InteractionKind::Trap.icon(),
+            Some(CursorIconKind::PlaceTrap)
+        );
+        assert_eq!(InteractionKind::Sell.icon(), Some(CursorIconKind::Sell));
+        // `thePlainHandHasNoIcon`: NONE/STUFF_IN_HAND/SPELL без значка.
+        assert_eq!(InteractionKind::None.icon(), None);
+        assert_eq!(InteractionKind::StuffInHand.icon(), None);
+        assert_eq!(InteractionKind::Spell.icon(), None);
+    }
+
+    #[test]
+    fn price_matches_java_cost_and_sale() {
+        // `costIsLightRedIfTheKeeperCanAffordIt`.
+        assert_eq!(
+            Price::cost(900, 900),
+            Some(Price {
+                amount: 900,
+                kind: PriceKind::Affordable
+            })
+        );
+        assert_eq!(
+            Price::cost(900, 899),
+            Some(Price {
+                amount: 900,
+                kind: PriceKind::TooExpensive
+            })
+        );
+        // `nothingToPayOrToSellShowsNoPrice`.
+        assert_eq!(Price::cost(0, 1000), None);
+        assert_eq!(Price::cost(-5, 1000), None);
+        assert_eq!(Price::sale(0), None);
+        assert_eq!(Price::sale(-1), None);
+        // `saleShowsWhatSellingGivesBack`.
+        assert_eq!(
+            Price::sale(375),
+            Some(Price {
+                amount: 375,
+                kind: PriceKind::Sale
+            })
+        );
+    }
+
+    #[test]
+    fn price_cost_clamps_to_i32_max() {
+        let price = Price::cost(i64::from(i32::MAX) + 10, 1).unwrap();
+        assert_eq!(price.amount, i32::MAX);
+        assert_eq!(price.kind, PriceKind::TooExpensive);
+    }
 
     #[test]
     fn point_idle_layout_matches_java() {
