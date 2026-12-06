@@ -8,6 +8,7 @@
 
 mod creature_view;
 pub mod cursor;
+pub mod effects;
 pub mod mesh_cache;
 pub mod minimap;
 pub mod player_camera;
