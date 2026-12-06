@@ -273,6 +273,29 @@ pub fn build_bed(world: &World, kwd: &KwdFile, tile: &TileState, terrain: &Terra
     }
 }
 
+/// Эффективный terrain тайла: bridge-terrain комнаты-моста заменяет terrain
+/// тайла (порт `KwdFile.getTerrainBridge` в `MapViewController.handleTile`).
+pub fn effective_terrain<'a>(kwd: &'a KwdFile, tile: &TileState) -> Option<&'a Terrain> {
+    kwd.terrain_bridge(tile.bridge, tile.terrain_id)
+        .or_else(|| kwd.terrain_tiles.as_ref()?.get(&tile.terrain_id))
+}
+
+/// Дно воды/лавы для любого тайла, включая комнату-мост (R12).
+///
+/// Java после обработки комнаты подменяет terrain на bridge-terrain и
+/// вызывает `handleTop` — то есть строит `WaterConstructor` под комнатой.
+/// Здесь terrain разрешается тем же правилом, поэтому вызов работает и для
+/// обычного тайла воды/лавы, и для тайла комнаты над водой/лавой.
+pub fn build_bed_for_tile(world: &World, kwd: &KwdFile, tile: &TileState) -> Vec<BedPiece> {
+    let Some(terrain) = effective_terrain(kwd, tile) else {
+        return Vec::new();
+    };
+    if !terrain.has_flag(terrain_flag::CONSTRUCTION_TYPE_WATER) {
+        return Vec::new();
+    }
+    build_bed(world, kwd, tile, terrain)
+}
+
 /// Порт `SingleTileConstructor.isSolidTile`.
 fn is_solid_tile(world: &World, kwd: &KwdFile, x: i32, y: i32) -> bool {
     if x < 0 || y < 0 || x >= world.width as i32 || y >= world.height as i32 {
@@ -288,6 +311,30 @@ fn is_solid_tile(world: &World, kwd: &KwdFile, x: i32, y: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// Порт `MapViewController.handleTop`: у Hero Lair (terrain id 35) без
+/// `complete_resource` модель называется `hero_outpost_floor` (R11).
+pub const HERO_LAIR_TERRAIN_ID: u8 = 35;
+const HERO_OUTPOST_FLOOR: &str = "hero_outpost_floor";
+
+/// Имя модели для `SingleQuadConstructor.construct` (R11).
+///
+/// Java: `(model == null && terrain.getTerrainId() == 35)
+/// ? "hero_outpost_floor" : model.getName()`, затем для OWNABLE (кроме 35)
+/// добавляется `ownerId - 1 + "_"`.
+pub fn quad_model_name(terrain: &Terrain, owner_id: u8) -> Option<String> {
+    let mut model = match terrain.complete_resource.as_ref() {
+        Some(resource) => resource.name.clone(),
+        None if terrain.terrain_id == HERO_LAIR_TERRAIN_ID => HERO_OUTPOST_FLOOR.to_string(),
+        None => return None,
+    };
+
+    // Если ownable, первым идёт playerId. Исключение — Hero Lair (id 35).
+    if terrain.has_flag(terrain_flag::OWNABLE) && terrain.terrain_id != HERO_LAIR_TERRAIN_ID {
+        model.push_str(&format!("{}_", owner_id as i32 - 1));
+    }
+    Some(model)
+}
+
 /// Порт `SingleQuadConstructor.construct`: 2×2 куска пола/верха terrain
 /// с `CONSTRUCTION_TYPE_QUAD`.
 pub fn build_quad(
@@ -296,15 +343,9 @@ pub fn build_quad(
     tile: &TileState,
     terrain: &Terrain,
 ) -> Vec<BedPiece> {
-    let Some(resource) = terrain.complete_resource.as_ref() else {
+    let Some(mut model) = quad_model_name(terrain, tile.owner_id) else {
         return Vec::new();
     };
-    let mut model = resource.name.clone();
-
-    // Если ownable, первым идёт playerId. Исключение — Hero Lair (id 35).
-    if terrain.has_flag(terrain_flag::OWNABLE) && terrain.terrain_id != 35 {
-        model.push_str(&format!("{}_", tile.owner_id as i32 - 1));
-    }
 
     let solid = is_solid_tile(world, kwd, tile.x as i32, tile.y as i32);
     let (x, y) = (tile.x as i32, tile.y as i32);
@@ -478,30 +519,44 @@ pub fn build_surface_animated(
         );
 
         // Порт `Water.createMesh`: координаты в порядке `TreeSet` (y, x).
-        batch.sort_unstable_by_key(|&(x, y)| (y, x));
-        for (x, y) in batch {
-            let (x, y) = (x as f32, y as f32);
-            let x0 = (x - 0.5) * TILE_WIDTH;
-            let x1 = (x + 0.5) * TILE_WIDTH;
-            let z0 = (y - 0.5) * TILE_WIDTH;
-            let z1 = (y + 0.5) * TILE_WIDTH;
-            // vertice1..4, затем индексы 3,4,2,2,1,3.
-            let positions = [(x0, z0), (x1, z0), (x0, z1), (x1, z1)];
-            for index in [2usize, 3, 1, 1, 0, 2] {
-                let (px, pz) = positions[index];
-                let py = WATER_LEVEL
-                    + wave_time.map_or(0.0, |time| lava_wave_offset(px, pz, time));
-                vertices.push(SurfaceVertex {
-                    position: [px, py, pz],
-                    uv: [
-                        if index % 2 == 0 { 0.0 } else { 1.0 },
-                        if index < 2 { 0.0 } else { 1.0 },
-                    ],
-                });
-            }
-        }
+        vertices.extend(build_surface_quads(&batch, wave_time));
     }
 
+    vertices
+}
+
+/// Квады поверхности (6 вершин на тайл) для произвольного набора координат.
+///
+/// Порт `Water.createMesh` без привязки к terrain-каталогу: используется и
+/// для обычных водоёмов, и для водоёмов Temple (R9), у которых тайлы — это
+/// тайлы комнаты, а не terrain воды.
+pub fn build_surface_quads(
+    coordinates: &[(u16, u16)],
+    wave_time: Option<f32>,
+) -> Vec<SurfaceVertex> {
+    let mut coordinates = coordinates.to_vec();
+    coordinates.sort_unstable_by_key(|&(x, y)| (y, x));
+    let mut vertices = Vec::with_capacity(coordinates.len() * 6);
+    for (x, y) in coordinates {
+        let (x, y) = (x as f32, y as f32);
+        let x0 = (x - 0.5) * TILE_WIDTH;
+        let x1 = (x + 0.5) * TILE_WIDTH;
+        let z0 = (y - 0.5) * TILE_WIDTH;
+        let z1 = (y + 0.5) * TILE_WIDTH;
+        // vertice1..4, затем индексы 3,4,2,2,1,3.
+        let positions = [(x0, z0), (x1, z0), (x0, z1), (x1, z1)];
+        for index in [2usize, 3, 1, 1, 0, 2] {
+            let (px, pz) = positions[index];
+            let py = WATER_LEVEL + wave_time.map_or(0.0, |time| lava_wave_offset(px, pz, time));
+            vertices.push(SurfaceVertex {
+                position: [px, py, pz],
+                uv: [
+                    if index % 2 == 0 { 0.0 } else { 1.0 },
+                    if index < 2 { 0.0 } else { 1.0 },
+                ],
+            });
+        }
+    }
     vertices
 }
 
@@ -618,5 +673,200 @@ mod tests {
         let expected =
             LAVA_WAVE_AMPLITUDE * ((1.7 - 2.5 * LAVA_WAVE_SPEED) * freq).sin() * (0.9 * freq).cos();
         assert!((lava_wave_offset(1.7, 0.9, 2.5) - expected).abs() < 1e-6);
+    }
+
+    fn sprite(name: &str) -> ArtResource {
+        ArtResource {
+            name: name.into(),
+            flags: 0,
+            type_raw: 0,
+            r#type: None,
+            sometimes_one: 0,
+            start_af: None,
+            end_af: None,
+            unknown_n: None,
+            data: ArtResourceData::Sprite {
+                width: 1.0,
+                height: 1.0,
+                frames: 1,
+            },
+        }
+    }
+
+    fn terrain(terrain_id: u8, flags: u32) -> Terrain {
+        Terrain {
+            terrain_id,
+            flags,
+            ..Terrain::default()
+        }
+    }
+
+    #[test]
+    fn quad_model_name_uses_hero_outpost_floor_for_lair() {
+        // R11: terrain id 35 без complete_resource -> hero_outpost_floor;
+        // OWNABLE-суффикс к нему не применяется.
+        let lair = terrain(HERO_LAIR_TERRAIN_ID, terrain_flag::OWNABLE);
+        assert_eq!(
+            quad_model_name(&lair, 2).as_deref(),
+            Some(HERO_OUTPOST_FLOOR)
+        );
+
+        // Обычный ownable terrain получает суффикс ownerId - 1.
+        let mut path = terrain(7, terrain_flag::OWNABLE);
+        path.complete_resource = Some(sprite("Path"));
+        assert_eq!(quad_model_name(&path, 3).as_deref(), Some("Path2_"));
+
+        // Без ресурса и не Hero Lair — пусто (Java упал бы, рендер молчит).
+        assert_eq!(quad_model_name(&terrain(9, 0), 1), None);
+    }
+
+    #[test]
+    fn hero_lair_quad_builds_outpost_floor_pieces() {
+        // R11: полный путь `build_quad` для id 35 без complete_resource.
+        use ok_assets::kwd::{GameMap, Tile};
+
+        let kwd = KwdFile {
+            map: Some(GameMap {
+                width: 1,
+                height: 1,
+                tiles: vec![Tile {
+                    terrain_id: HERO_LAIR_TERRAIN_ID,
+                    player_id: 1,
+                    bridge: ok_assets::kwd::BridgeTerrainType::None,
+                    unknown: 0,
+                }],
+            }),
+            terrain_tiles: Some(
+                [
+                    (1, terrain(1, 0)),
+                    (
+                        HERO_LAIR_TERRAIN_ID,
+                        terrain(
+                            HERO_LAIR_TERRAIN_ID,
+                            terrain_flag::OWNABLE | terrain_flag::CONSTRUCTION_TYPE_QUAD,
+                        ),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[1]).expect("world");
+        let tile = world.tile(0, 0).expect("tile");
+        let lair = kwd
+            .terrain_tiles
+            .as_ref()
+            .and_then(|t| t.get(&HERO_LAIR_TERRAIN_ID))
+            .expect("terrain");
+        let pieces = build_quad(&world, &kwd, tile, lair);
+        assert_eq!(pieces.len(), 4);
+        assert!(
+            pieces
+                .iter()
+                .all(|p| p.model.starts_with(HERO_OUTPOST_FLOOR)),
+            "{:?}",
+            pieces.iter().map(|p| &p.model).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn room_bridge_builds_water_bed() {
+        // R12: тайл комнаты над водой: effective terrain — вода, дно строится.
+        use ok_assets::kwd::catalog::Room;
+        use ok_assets::kwd::{BridgeTerrainType, GameMap, Tile};
+        use std::collections::BTreeMap;
+
+        const ROOM_TERRAIN: u8 = 2;
+        const WATER_TERRAIN: u8 = 3;
+
+        let mut water = terrain(
+            WATER_TERRAIN,
+            terrain_flag::WATER | terrain_flag::CONSTRUCTION_TYPE_WATER,
+        );
+        water.complete_resource = Some(sprite("Water"));
+
+        let room = Room {
+            room_id: 1,
+            terrain_id: ROOM_TERRAIN,
+            name: "Stone Bridge".into(),
+            flags: 0, // не PLACEABLE_ON_LAND -> мост возможен
+            ..Room::default()
+        };
+
+        let kwd = KwdFile {
+            map: Some(GameMap {
+                width: 1,
+                height: 1,
+                tiles: vec![Tile {
+                    terrain_id: ROOM_TERRAIN,
+                    player_id: 1,
+                    bridge: BridgeTerrainType::Water,
+                    unknown: 0,
+                }],
+            }),
+            terrain_tiles: Some(BTreeMap::from([
+                (ROOM_TERRAIN, terrain(ROOM_TERRAIN, terrain_flag::ROOM)),
+                (WATER_TERRAIN, water),
+            ])),
+            rooms_by_terrain_id: Some(BTreeMap::from([(ROOM_TERRAIN, room)])),
+            water_terrain_id: Some(WATER_TERRAIN),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[1]).expect("world");
+        let tile = world.tile(0, 0).expect("tile");
+
+        assert_eq!(
+            effective_terrain(&kwd, tile).map(|t| t.terrain_id),
+            Some(WATER_TERRAIN)
+        );
+        let bed = build_bed_for_tile(&world, &kwd, tile);
+        assert!(!bed.is_empty());
+        assert!(bed.iter().all(|p| p.model.starts_with("Water")), "{bed:?}");
+    }
+
+    #[test]
+    fn ordinary_water_tile_still_builds_bed() {
+        // R12: без моста работает прежний путь (свой terrain).
+        use ok_assets::kwd::{BridgeTerrainType, GameMap, Tile};
+
+        let mut water = terrain(
+            3,
+            terrain_flag::WATER | terrain_flag::CONSTRUCTION_TYPE_WATER,
+        );
+        water.complete_resource = Some(sprite("Lava"));
+        let kwd = KwdFile {
+            map: Some(GameMap {
+                width: 1,
+                height: 1,
+                tiles: vec![Tile {
+                    terrain_id: 3,
+                    player_id: 0,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                }],
+            }),
+            terrain_tiles: Some([(3, water)].into_iter().collect()),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[]).expect("world");
+        let tile = world.tile(0, 0).expect("tile");
+        assert_eq!(
+            effective_terrain(&kwd, tile).map(|t| t.terrain_id),
+            Some(3)
+        );
+        assert!(!build_bed_for_tile(&world, &kwd, tile).is_empty());
+    }
+
+    #[test]
+    fn surface_quads_cover_coordinates_at_water_level() {
+        // R9: поверхность для водоёма Temple из мировых координат.
+        let vertices = build_surface_quads(&[(2, 3), (1, 3)], None);
+        assert_eq!(vertices.len(), 12); // 2 тайла * 6 вершин
+        assert!(vertices.iter().all(|v| v.position[1] == WATER_LEVEL));
+        // Первый тайл — (1,3) после сортировки по (y, x).
+        let xs: Vec<f32> = vertices.iter().map(|v| v.position[0]).collect();
+        assert!(xs.iter().any(|x| (*x - 0.5).abs() < 1e-6));
+        assert!(xs.iter().any(|x| (*x - 1.5).abs() < 1e-6));
     }
 }
