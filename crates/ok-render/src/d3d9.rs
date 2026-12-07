@@ -12,6 +12,7 @@ use windows::Win32::Foundation::{FALSE, TRUE, HWND};
 use windows_numerics::Matrix4x4;
 use windows::Win32::Graphics::Direct3D9::*;
 
+use ok_assets::font::FontAsset;
 use ok_game::tile_selection::{SelectionColor, SelectionOutline, TileIndex, TileRect};
 use ok_game::world::{FLOOR_HEIGHT, TOP_HEIGHT};
 
@@ -148,6 +149,16 @@ pub struct CursorDraw<'a> {
     /// Позиция мыши в пикселях окна (левый верхний угол).
     pub screen: [f32; 2],
     pub frame: u32,
+}
+
+/// Экранный UI-слой кадра: команды, шрифты и оригинальные текстуры.
+///
+/// Рисуется поверх мира и HUD, под курсором (см. `render_frame_with_ui`).
+#[derive(Clone, Copy)]
+pub struct UiFrame<'a> {
+    pub commands: &'a [crate::ui_draw::DrawCommand],
+    pub fonts: &'a [FontAsset],
+    pub textures: &'a crate::tex_cache::TextureCache,
 }
 
 /// `SelectionHandler.createOutline`: 12 рёбер, 6 пикселей поперёк каждого.
@@ -754,6 +765,7 @@ impl Renderer {
             None,
             cursor_position,
             cursor_image,
+            None,
         )
     }
 
@@ -778,6 +790,7 @@ impl Renderer {
             None,
             cursor_position,
             cursor_image,
+            None,
         )
     }
 
@@ -804,6 +817,42 @@ impl Renderer {
             Some(deform),
             cursor_position,
             cursor_image,
+            None,
+        )
+    }
+
+    /// Кадр с экранным UI (`crate::ui_draw`) поверх мира и HUD.
+    ///
+    /// UI рисуется после HUD и до курсора, между `BeginScene`/`EndScene`.
+    /// `ui_textures` — оригинальные EngineTextures, `ui_fonts` — шрифты,
+    /// сгенерированные из BF4 (`FontAsset`).
+    pub fn render_frame_with_ui(
+        &mut self,
+        camera: &crate::player_camera::PlayerCamera,
+        scene: &Scene,
+        textures: Option<&crate::tex_cache::TextureCache>,
+        clear: [f32; 4],
+        outline: Option<SelectionOutline>,
+        cursor_position: Option<[f64; 2]>,
+        cursor_image: Option<CursorDraw<'_>>,
+        ui_commands: &[crate::ui_draw::DrawCommand],
+        ui_fonts: &[FontAsset],
+        ui_textures: &crate::tex_cache::TextureCache,
+    ) -> Result<(), String> {
+        self.render_frame_impl(
+            camera,
+            scene,
+            textures,
+            clear,
+            outline,
+            None,
+            cursor_position,
+            cursor_image,
+            Some(UiFrame {
+                commands: ui_commands,
+                fonts: ui_fonts,
+                textures: ui_textures,
+            }),
         )
     }
 
@@ -817,6 +866,7 @@ impl Renderer {
         deform: Option<&dyn Fn([f32; 3]) -> [f32; 3]>,
         cursor_position: Option<[f64; 2]>,
         cursor_image: Option<CursorDraw<'_>>,
+        ui: Option<UiFrame<'_>>,
     ) -> Result<(), String> {
         let device = self.device.as_ref().ok_or("no device")?;
         unsafe {
@@ -1212,6 +1262,11 @@ impl Renderer {
                 device.SetRenderState(D3DRS_ZWRITEENABLE, TRUE.0 as u32).ok();
             }
 
+            // UI поверх мира и HUD, но под курсором.
+            if let Some(ui) = ui {
+                self.draw_ui_device(device, ui.commands, ui.fonts, ui.textures)?;
+            }
+
             if let Some(draw) = cursor_image {
                 self.draw_cursor(device, &draw)?;
             }
@@ -1224,6 +1279,105 @@ impl Renderer {
                     std::ptr::null(),
                 )
                 .map_err(|e| format!("Present: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Нарисовать экранный UI (`crate::ui_draw`) текущим устройством.
+    ///
+    /// Вызывать между `BeginScene`/`EndScene`. Внутри кадра это делает
+    /// `render_frame_with_ui` — после HUD и до курсора. Текстуры берутся из
+    /// оригинального `TextureCache` (EngineTextures), страницы шрифта — из
+    /// `fonts` (`FontAsset.pages`), D3D-текстуры кешируются в `Renderer`.
+    pub fn draw_ui(
+        &self,
+        commands: &[crate::ui_draw::DrawCommand],
+        fonts: &[FontAsset],
+        textures: &crate::tex_cache::TextureCache,
+    ) -> Result<(), String> {
+        let device = self.device.clone().ok_or("no device")?;
+        self.draw_ui_device(&device, commands, fonts, textures)
+    }
+
+    /// Общая отрисовка UI с уже полученным устройством.
+    fn draw_ui_device(
+        &self,
+        device: &IDirect3DDevice9,
+        commands: &[crate::ui_draw::DrawCommand],
+        fonts: &[FontAsset],
+        textures: &crate::tex_cache::TextureCache,
+    ) -> Result<(), String> {
+        let batches = crate::ui_draw::build(commands, fonts, textures);
+        if batches.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            device.SetRenderState(D3DRS_ZENABLE, FALSE.0 as u32).ok();
+            device.SetRenderState(D3DRS_ZWRITEENABLE, FALSE.0 as u32).ok();
+            device.SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE.0 as u32).ok();
+            device.SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA.0 as u32).ok();
+            device.SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA.0 as u32).ok();
+            device.SetRenderState(D3DRS_ALPHATESTENABLE, FALSE.0 as u32).ok();
+            device.SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE.0 as u32).ok();
+            // Тинт/цвет текста: diffuse модулирует текстуру.
+            device
+                .SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE.0 as u32)
+                .ok();
+            device
+                .SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE as u32)
+                .ok();
+            device
+                .SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE as u32)
+                .ok();
+            device
+                .SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE.0 as u32)
+                .ok();
+            device
+                .SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE as u32)
+                .ok();
+            device
+                .SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE as u32)
+                .ok();
+            device
+                .SetFVF(crate::ui_draw::FVF)
+                .map_err(|e| format!("SetFVF UI: {e}"))?;
+
+            for batch in &batches {
+                let texture = match &batch.texture {
+                    crate::ui_draw::BatchTexture::Image(name) => {
+                        let Some((w, h, pixels)) = textures.get(name) else {
+                            log::warn!("UI: текстура {name:?} не декодировалась");
+                            continue;
+                        };
+                        self.ensure_texture(name, w, h, pixels.as_slice())?
+                    }
+                    crate::ui_draw::BatchTexture::FontPage { font, page } => {
+                        let Some(font_asset) = fonts.get(*font) else {
+                            continue;
+                        };
+                        let Some((w, h, pixels)) = font_asset.pages.get(*page as usize) else {
+                            continue;
+                        };
+                        let key = format!("ui-font:{font}:{page}");
+                        self.ensure_texture(&key, *w, *h, pixels.as_slice())?
+                    }
+                };
+                let base: &IDirect3DBaseTexture9 = &texture;
+                device.SetTexture(0, base).ok();
+                device
+                    .DrawPrimitiveUP(
+                        D3DPT_TRIANGLELIST,
+                        (batch.vertices.len() / 3) as u32,
+                        batch.vertices.as_ptr().cast(),
+                        std::mem::size_of::<crate::ui_draw::UiVertex>() as u32,
+                    )
+                    .map_err(|e| format!("DrawPrimitiveUP UI: {e}"))?;
+            }
+
+            device.SetTexture(0, None).ok();
+            device.SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE.0 as u32).ok();
+            device.SetRenderState(D3DRS_ZWRITEENABLE, TRUE.0 as u32).ok();
+            device.SetRenderState(D3DRS_ZENABLE, TRUE.0 as u32).ok();
         }
         Ok(())
     }

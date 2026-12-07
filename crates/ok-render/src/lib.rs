@@ -25,6 +25,7 @@ pub mod tex_cache;
 mod tile_picker;
 pub mod torch;
 pub mod torch_flame;
+pub mod ui_draw;
 pub mod water;
 
 #[cfg(windows)]
