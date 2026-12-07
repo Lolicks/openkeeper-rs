@@ -479,10 +479,11 @@ mod tests {
     #[test]
     fn decompress_long_reference_counter_boundaries() {
         // Минимум окна: tmp3 = 0 -> 0 + 0 + 4 + 1 = 5 копий с dest[0].
+        // 4 литерала + 5 копий = 9 байт.
         let src = [0xE0, b'A', b'B', b'C', b'D', 0xC0, 0x00, 0x03, 0x00];
         assert_eq!(
-            decompress_file_data(&stream(5, &src), "test").unwrap(),
-            b"ABCDA"
+            decompress_file_data(&stream(9, &src), "test").unwrap(),
+            b"ABCDABCDA"
         );
 
         // Максимум окна: flag 0xCC -> (0xCC&0x0C)<<6 = 768, tmp3 = 255 ->
