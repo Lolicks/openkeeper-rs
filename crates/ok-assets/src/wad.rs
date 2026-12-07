@@ -338,7 +338,7 @@ fn decompress_file_data(src: &[u8], file_name: &str) -> Result<Vec<u8>, WadError
             // Конец потока или длинная литеральная серия
             let counter0 = (f & 0x1F) * 4 + 4;
             let mut counter = counter0;
-            if (counter0 as u8) as usize > 0x70 {
+            if counter0 > 0x70 {
                 finished = true;
                 counter = f & 3;
             }
@@ -404,6 +404,103 @@ mod tests {
         assert_eq!(
             decompress_file_data(&src, "test").unwrap(),
             b"ABCDABCDABCD"
+        );
+    }
+
+    /// Заголовок потока: чётный первый байт, пропущенный второй, decsize (BE).
+    fn stream(decsize: usize, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![
+            0x00,
+            0x00,
+            ((decsize >> 16) & 0xFF) as u8,
+            ((decsize >> 8) & 0xFF) as u8,
+            (decsize & 0xFF) as u8,
+        ];
+        v.extend_from_slice(body);
+        v
+    }
+
+    #[test]
+    fn decompress_literal_branch_counter_boundaries() {
+        // flag & 0x1F = 27 -> counter = 27*4+4 = 112 = 0x70: ещё НЕ finished,
+        // копируются все 112 литералов.
+        let payload: Vec<u8> = (0..112).map(|n| n as u8).collect();
+        let mut body = vec![0xFB];
+        body.extend_from_slice(&payload);
+        assert_eq!(
+            decompress_file_data(&stream(112, &body), "test").unwrap(),
+            payload
+        );
+
+        // flag & 0x1F = 28 -> counter = 116 = 0x74 > 0x70: finished, flag&3 = 0 литералов.
+        assert_eq!(
+            decompress_file_data(&stream(1, &[0xFC]), "test").unwrap(),
+            vec![0u8]
+        );
+
+        // 0xFF -> counter = 128 (> 0x70), finished, затем flag&3 = 3 литерала.
+        assert_eq!(
+            decompress_file_data(&stream(3, &[0xFF, b'X', b'Y', b'Z']), "test").unwrap(),
+            b"XYZ"
+        );
+    }
+
+    #[test]
+    fn decompress_short_reference_counter_boundaries() {
+        // 'ABCD' (flag 0xE0), затем короткая ссылка 0x1F: 3 литерала 'XYZ',
+        // окно ((0x1F>>2)&7)+2 = 9 -> 9+1 копий с dest[j-6-1] = dest[0].
+        let body = [0xE0, b'A', b'B', b'C', b'D', 0x1F, 0x06, b'X', b'Y', b'Z'];
+        assert_eq!(
+            decompress_file_data(&stream(17, &body), "test").unwrap(),
+            b"ABCDXYZABCDXYZABC"
+        );
+    }
+
+    #[test]
+    fn decompress_medium_reference_counter_boundaries() {
+        // Максимум окна: flag 0xBF -> (0xBF&0x3F)+4 = 67 копий с dest[0].
+        let src = [0xE0, b'A', b'B', b'C', b'D', 0xBF, 0x00, 0x03];
+        let out = decompress_file_data(&stream(71, &src), "test").unwrap();
+        assert_eq!(out.len(), 71);
+        for (n, &byte) in out.iter().enumerate() {
+            assert_eq!(byte, b"ABCD"[n % 4], "byte {n}");
+        }
+
+        // Литеральная сторона: tmp >> 6 = 3 байта 'XYZ' перед окном.
+        let src = [
+            0xE0, b'A', b'B', b'C', b'D', 0x80, 0xC0, 0x03, b'X', b'Y', b'Z',
+        ];
+        assert_eq!(
+            decompress_file_data(&stream(11, &src), "test").unwrap(),
+            b"ABCDXYZDXYZ"
+        );
+    }
+
+    #[test]
+    fn decompress_long_reference_counter_boundaries() {
+        // Минимум окна: tmp3 = 0 -> 0 + 0 + 4 + 1 = 5 копий с dest[0].
+        let src = [0xE0, b'A', b'B', b'C', b'D', 0xC0, 0x00, 0x03, 0x00];
+        assert_eq!(
+            decompress_file_data(&stream(5, &src), "test").unwrap(),
+            b"ABCDA"
+        );
+
+        // Максимум окна: flag 0xCC -> (0xCC&0x0C)<<6 = 768, tmp3 = 255 ->
+        // 255+768+4+1 = 1028 копий.
+        let src = vec![0xE0, b'A', b'B', b'C', b'D', 0xCC, 0x00, 0x03, 0xFF];
+        let out = decompress_file_data(&stream(1032, &src), "test").unwrap();
+        assert_eq!(out.len(), 1032);
+        for (n, &byte) in out.iter().enumerate() {
+            assert_eq!(byte, b"ABCD"[n % 4], "byte {n}");
+        }
+
+        // Литеральная сторона: flag 0xC3 -> flag&3 = 3 литерала 'XYZ'.
+        let src = [
+            0xE0, b'A', b'B', b'C', b'D', 0xC3, 0x00, 0x03, 0x00, b'X', b'Y', b'Z',
+        ];
+        assert_eq!(
+            decompress_file_data(&stream(12, &src), "test").unwrap(),
+            b"ABCDXYZDXYZD"
         );
     }
 

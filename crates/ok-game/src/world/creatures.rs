@@ -787,7 +787,8 @@ impl World {
         let creature_id = self.creatures[id.0].creature_id;
         let position = self.creatures[id.0].pose.position;
         // Порт `CreatureController.pickUpCreature`: статистика поднятий.
-        self.player_stats_mut(player_id).creature_picked_up_id(creature_id);
+        self.player_stats_mut(player_id)
+            .creature_picked_up_id(i16::from(creature_id));
         let creature = &mut self.creatures[id.0];
         creature.hand_carried = true;
         creature.navigation = None;
@@ -1016,7 +1017,8 @@ impl World {
             }
         }
         // Порт `CreatureController.dropCreature`: статистика сбросов.
-        self.player_stats_mut(owner_id).creature_dropped_id(creature_id);
+        self.player_stats_mut(owner_id)
+            .creature_dropped_id(i16::from(creature_id));
         // `GameWorldController.drop`: `DROPPED` о существе на месте сброса.
         self.emit_game_event(
             GameEvent::new(GameEventType::Dropped).about_creature(

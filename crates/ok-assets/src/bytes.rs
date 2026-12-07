@@ -123,9 +123,11 @@ impl<'a> ByteReader<'a> {
 
 /// Декодирование windows-1252.
 ///
-/// Порт `ConversionUtils.toString(byte[])`. Байты 0x80..=0x9F, не определённые
-/// в cp1252, Java-чарсет отображает на соответствующие C1-управляющие символы —
-/// здесь то же поведение (`b as char`).
+/// Порт `ConversionUtils.toString(byte[])`:
+/// `new String(bytes, Charset.forName("windows-1252"))`.
+/// В JDK charset `windows-1252` неопределённые байты 0x81, 0x8D, 0x8F, 0x90,
+/// 0x9D декодируются в U+FFFD (REPLACEMENT CHARACTER), а не в C1-управляющие
+/// символы. Здесь воспроизводится именно это поведение JDK.
 pub fn decode_windows_1252(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -157,6 +159,8 @@ pub fn decode_windows_1252(bytes: &[u8]) -> String {
             0x9C => '\u{0153}',
             0x9E => '\u{017E}',
             0x9F => '\u{0178}',
+            // Байты, не определённые в cp1252: JDK декодирует их в U+FFFD.
+            0x81 | 0x8D | 0x8F | 0x90 | 0x9D => '\u{FFFD}',
             _ => b as char,
         })
         .collect()
@@ -186,7 +190,16 @@ mod tests {
     #[test]
     fn decodes_cp1252() {
         assert_eq!(decode_windows_1252(b"a\x80b"), "a\u{20AC}b");
-        assert_eq!(decode_windows_1252(&[0x81]), "\u{0081}");
+        assert_eq!(decode_windows_1252(&[0x92]), "\u{2019}");
+        assert_eq!(decode_windows_1252(&[0xFF]), "\u{00FF}");
+    }
+
+    #[test]
+    fn cp1252_undefined_bytes_map_to_replacement_char() {
+        // JDK windows-1252: эти пять байтов не определены -> U+FFFD.
+        for &b in &[0x81u8, 0x8D, 0x8F, 0x90, 0x9D] {
+            assert_eq!(decode_windows_1252(&[b]), "\u{FFFD}", "byte 0x{b:02X}");
+        }
     }
 
     #[test]

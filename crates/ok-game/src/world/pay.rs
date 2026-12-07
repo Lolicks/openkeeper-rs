@@ -125,7 +125,7 @@ impl World {
         self.pay_days
             .stats
             .get(&player)
-            .map_or(0, |stats| stats.slap_count(creature_id))
+            .map_or(0, |stats| stats.slap_count(i16::from(creature_id)))
     }
 
     /// `PayDaySystem.processTick`: хранители по возрастанию id (`HashMap<Short>`).

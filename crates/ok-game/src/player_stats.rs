@@ -1,8 +1,11 @@
 //! Порт `PlayerStatsControl` (`toniarts.openkeeper.game.controller.player`).
 //!
 //! В Java ключ карт — `Creature`, у которого `equals`/`hashCode` определены
-//! по `creatureId`. В Rust ключом служит тот же id, поэтому поведение
-//! совпадает: разные объекты с одинаковым id — один и тот же ключ.
+//! только по `creatureId` (`Creature.java:1562-1582`). Поле `creatureId`
+//! объявлено как `short` (`Creature.java:550`), то есть ключ имеет ширину
+//! Java `short`. Поэтому в Rust ключом служит `i16`, а не `u8`: id 300 не
+//! должен усекаться до 44 и схлопывать двух разных существ в одну запись.
+//! Разные объекты с одинаковым id — один и тот же ключ.
 //!
 //! Оригинал: Copyright (C) 2014-2016 OpenKeeper, GPL-3.0-or-later.
 
@@ -14,9 +17,10 @@ use ok_assets::kwd::creatures::Creature;
 #[derive(Debug, Clone, Default)]
 pub struct PlayerStatsControl {
     pay_days: i32,
-    slaps_map: HashMap<u8, i32>,
-    pick_ups_map: HashMap<u8, i32>,
-    drops_map: HashMap<u8, i32>,
+    /// Ключ — `Creature.creatureId` (`short` в Java), поэтому `i16`.
+    slaps_map: HashMap<i16, i32>,
+    pick_ups_map: HashMap<i16, i32>,
+    drops_map: HashMap<i16, i32>,
 }
 
 impl PlayerStatsControl {
@@ -31,7 +35,9 @@ impl PlayerStatsControl {
 
     /// Порт `hasSlapped(Creature)`.
     pub fn has_slapped_creature(&self, creature: &Creature) -> bool {
-        self.slaps_map.contains_key(&creature.creature_id)
+        // `WorldCreature`/`Creature` пока хранит id как `u8`, но ключ
+        // статистики — ширины Java `short`; расширяем без потерь.
+        self.slaps_map.contains_key(&i16::from(creature.creature_id))
     }
 
     /// Порт `payDay`: считает день выплаты игрока.
@@ -47,18 +53,18 @@ impl PlayerStatsControl {
 
     /// Порт `creatureSlapped`.
     pub fn creature_slapped(&mut self, creature: &Creature) {
-        self.creature_slapped_id(creature.creature_id);
+        self.creature_slapped_id(i16::from(creature.creature_id));
     }
 
     /// `creatureSlapped` без загруженного `Creature` — для мирового состояния.
-    pub fn creature_slapped_id(&mut self, creature_id: u8) {
+    pub fn creature_slapped_id(&mut self, creature_id: i16) {
         let count = self.slaps_map.get(&creature_id).copied().unwrap_or(0);
         // Java `Integer` тоже переполняется при инкременте.
         self.slaps_map.insert(creature_id, count.wrapping_add(1));
     }
 
     /// Сколько раз существо получало шлепок у этого игрока.
-    pub fn slap_count(&self, creature_id: u8) -> i32 {
+    pub fn slap_count(&self, creature_id: i16) -> i32 {
         self.slaps_map.get(&creature_id).copied().unwrap_or(0)
     }
 
@@ -69,16 +75,16 @@ impl PlayerStatsControl {
 
     /// Порт `hasPickedUp(Creature)`.
     pub fn has_picked_up_creature(&self, creature: &Creature) -> bool {
-        self.pick_ups_map.contains_key(&creature.creature_id)
+        self.pick_ups_map.contains_key(&i16::from(creature.creature_id))
     }
 
     /// Порт `creaturePickedUp`.
     pub fn creature_picked_up(&mut self, creature: &Creature) {
-        self.creature_picked_up_id(creature.creature_id);
+        self.creature_picked_up_id(i16::from(creature.creature_id));
     }
 
     /// `creaturePickedUp` без загруженного `Creature` — как `creature_slapped_id`.
-    pub fn creature_picked_up_id(&mut self, creature_id: u8) {
+    pub fn creature_picked_up_id(&mut self, creature_id: i16) {
         let count = self.pick_ups_map.get(&creature_id).copied().unwrap_or(0);
         self.pick_ups_map.insert(creature_id, count.wrapping_add(1));
     }
@@ -90,16 +96,16 @@ impl PlayerStatsControl {
 
     /// Порт `hasDropped(Creature)`.
     pub fn has_dropped_creature(&self, creature: &Creature) -> bool {
-        self.drops_map.contains_key(&creature.creature_id)
+        self.drops_map.contains_key(&i16::from(creature.creature_id))
     }
 
     /// Порт `creatureDropped`.
     pub fn creature_dropped(&mut self, creature: &Creature) {
-        self.creature_dropped_id(creature.creature_id);
+        self.creature_dropped_id(i16::from(creature.creature_id));
     }
 
     /// `creatureDropped` без загруженного `Creature`.
-    pub fn creature_dropped_id(&mut self, creature_id: u8) {
+    pub fn creature_dropped_id(&mut self, creature_id: i16) {
         let count = self.drops_map.get(&creature_id).copied().unwrap_or(0);
         self.drops_map.insert(creature_id, count.wrapping_add(1));
     }
@@ -158,8 +164,9 @@ mod tests {
     fn creature_identity_uses_creature_id() {
         let mut stats = PlayerStatsControl::new();
         let imp = creature(3);
-        // Java `Creature.equals` сравнивает только `creatureId`, поэтому
-        // другой объект с тем же id — тот же ключ.
+        // Java `Creature.equals`/`hashCode` (Creature.java:1562-1582)
+        // сравнивают только `creatureId`, поэтому другой объект с тем же
+        // id — тот же ключ.
         let same_imp = creature(3);
         let other = creature(4);
 
@@ -167,11 +174,50 @@ mod tests {
         assert!(stats.has_slapped_creature(&same_imp));
         assert!(!stats.has_slapped_creature(&other));
 
-        // Повторный слэп увеличивает счётчик того же ключа, а не создаёт
-        // второй. Проверяем через отсутствие новых ключей у другого id.
+        // Повторный слэп другим объектом с тем же id увеличивает счётчик
+        // того же ключа, а не создаёт второй.
         stats.creature_slapped(&same_imp);
-        stats.creature_slapped(&other);
-        assert!(stats.has_slapped_creature(&imp));
-        assert!(stats.has_slapped_creature(&other));
+        assert_eq!(stats.slap_count(3), 2);
+        assert_eq!(stats.slap_count(4), 0);
+    }
+
+    #[test]
+    fn same_id_is_one_entry_in_all_maps() {
+        let mut stats = PlayerStatsControl::new();
+        let first = creature(7);
+        let copy = creature(7);
+
+        stats.creature_slapped(&first);
+        stats.creature_slapped(&copy);
+        stats.creature_picked_up(&first);
+        stats.creature_picked_up(&copy);
+        stats.creature_dropped(&first);
+        stats.creature_dropped(&copy);
+
+        // Один id — ровно одна запись во всех трёх картах.
+        assert_eq!(stats.slaps_map.len(), 1);
+        assert_eq!(stats.pick_ups_map.len(), 1);
+        assert_eq!(stats.drops_map.len(), 1);
+        assert_eq!(stats.slap_count(7), 2);
+        assert_eq!(stats.pick_ups_map.get(&7), Some(&2));
+        assert_eq!(stats.drops_map.get(&7), Some(&2));
+    }
+
+    #[test]
+    fn creature_id_key_has_short_width() {
+        let mut stats = PlayerStatsControl::new();
+
+        // Java хранит `creatureId` в `short` (i16). id 300 — валидный
+        // ключ и не должен усекаться до 300 & 0xFF == 44, иначе два
+        // разных существа схлопнулись бы в одну запись.
+        stats.creature_slapped_id(300);
+        assert_eq!(stats.slap_count(300), 1);
+        assert_eq!(stats.slap_count(44), 0);
+
+        // Верхняя граница знакового short.
+        stats.creature_picked_up_id(i16::MAX);
+        stats.creature_dropped_id(i16::MAX);
+        assert_eq!(stats.pick_ups_map.get(&i16::MAX), Some(&1));
+        assert_eq!(stats.drops_map.get(&i16::MAX), Some(&1));
     }
 }

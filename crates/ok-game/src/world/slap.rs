@@ -115,7 +115,7 @@ impl World {
 
         if self.players.contains(&owner_id) {
             self.player_stats_mut(owner_id)
-                .creature_slapped_id(creature_id);
+                .creature_slapped_id(i16::from(creature_id));
         }
 
         // `CreatureController.processTick`: новый `Slapped` будит

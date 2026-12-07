@@ -320,6 +320,71 @@ mod tests {
         assert!(control.is_anything_to_research(&keeper));
     }
 
+    /// D-03: `CurrentResearch::Available` обязан разрешаться в тот же элемент,
+    /// что лежит в списке игрока, а не в его копию. Тогда прогресс, записанный
+    /// через контроллер, список или `current_research`, — одно и то же поле;
+    /// после удаления из списка Java удерживает ссылку (`Detached`) до смены
+    /// цели, и новый элемент с тем же id начинает с нуля.
+    #[test]
+    fn available_target_shares_state_with_list_and_detaches_on_removal() {
+        let order = [step(ResearchOrderType::Room, 3, 10)];
+        let mut keeper = Keeper::default();
+        keeper.add_available_researchable(ResearchableEntity::new(3, ResearchableType::Room));
+        let control = PlayerResearchControl::new();
+        control.initialize(&mut keeper, &order);
+
+        // Available разрешается в элемент списка, а не в копию.
+        assert!(std::ptr::eq(
+            keeper.current_research().unwrap(),
+            &keeper.available_rooms()[0]
+        ));
+
+        // Прогресс, добавленный контроллером, виден и через список, и через
+        // current_research.
+        assert!(control.research(&mut keeper, &order, 4).is_none());
+        assert_eq!(keeper.available_rooms()[0].research(), 4);
+        assert_eq!(keeper.current_research().unwrap().research(), 4);
+
+        // Запись через список (путь книги/доступности) видна через цель.
+        keeper
+            .available_researchable_mut(ResearchableType::Room, 3)
+            .unwrap()
+            .set_research(5);
+        assert_eq!(keeper.current_research().unwrap().research(), 5);
+
+        // Запись через current_research попадает в элемент списка.
+        keeper.current_research_mut().unwrap().set_research(6);
+        assert_eq!(keeper.available_rooms()[0].research(), 6);
+
+        // Как в Java, удаление из списка не сбрасывает цель: тот же объект
+        // остаётся текущим вместе с накопленным прогрессом.
+        assert!(keeper.remove_available_researchable(ResearchableType::Room, 3));
+        assert!(keeper.available_rooms().is_empty());
+        assert_eq!(keeper.current_research().unwrap().research(), 6);
+
+        // Дальнейшее исследование продвигает отсоединённую цель, а не
+        // добавленную заново запись с тем же id.
+        assert!(control.research(&mut keeper, &order, 2).is_none());
+        assert_eq!(keeper.current_research().unwrap().research(), 8);
+        assert!(
+            keeper.add_available_researchable(ResearchableEntity::new(3, ResearchableType::Room))
+        );
+        assert_eq!(keeper.available_rooms()[0].research(), 0);
+        assert_eq!(keeper.current_research().unwrap().research(), 8);
+
+        // complete_research сбрасывает отсоединённую цель; как в Java, новая
+        // запись равна прежней цели (id и тип), поэтому второй раз не выбирается.
+        control.complete_research(&mut keeper, &order);
+        assert!(!control.is_anything_to_research(&keeper));
+        assert_eq!(keeper.available_rooms()[0].research(), 0);
+
+        // После повторного initialize список снова становится источником цели.
+        control.initialize(&mut keeper, &order);
+        let current = keeper.current_research().unwrap();
+        assert_eq!(current.id(), 3);
+        assert_eq!(current.research(), 0);
+    }
+
     #[test]
     fn thresholds_preserve_int_ids_and_java_int_overflow() {
         let order = [

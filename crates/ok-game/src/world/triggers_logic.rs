@@ -1678,9 +1678,15 @@ impl TriggerSystem {
             };
             let stats = self.hand_stats.entry(creature.owner_id).or_default();
             match event.event_type {
-                GameEventType::PickedUp => stats.creature_picked_up_id(creature.creature_id),
-                GameEventType::Dropped => stats.creature_dropped_id(creature.creature_id),
-                GameEventType::Slapped => stats.creature_slapped_id(creature.creature_id),
+                GameEventType::PickedUp => {
+                    stats.creature_picked_up_id(i16::from(creature.creature_id))
+                }
+                GameEventType::Dropped => {
+                    stats.creature_dropped_id(i16::from(creature.creature_id))
+                }
+                GameEventType::Slapped => {
+                    stats.creature_slapped_id(i16::from(creature.creature_id))
+                }
                 _ => {}
             }
         }

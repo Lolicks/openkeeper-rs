@@ -22,7 +22,7 @@ use crate::cursor::{self, CursorKind, CursorManager};
 use crate::d3d9;
 use crate::d3d9::CursorDraw;
 use crate::deform::{self, DeformPins, Deformer, TileShape};
-use crate::effects::{EffectCatalog, EffectSystem};
+use crate::effects::{EffectCatalog, EffectSystem, NEUTRAL_PLAYER_ID};
 use crate::mesh_cache::{MeshCache, MeshData, MeshGroup};
 use crate::player_camera::{camera_mode, CameraPreset, CameraSettings, PlayerCamera};
 use crate::room_floor;
@@ -40,7 +40,7 @@ use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
-use ok_game::dungeon_heart::DungeonHeartConstruction;
+use ok_game::dungeon_heart::{DungeonHeartConstruction, HeartPlug};
 use ok_game::keeper::KEEPER1_ID;
 use ok_game::level_simulation::LevelSimulation;
 use ok_game::tile_selection::{
@@ -49,7 +49,8 @@ use ok_game::tile_selection::{
 };
 use ok_game::world::{
     has_room_walls, CreatureCondition, WallDirection, WorldCreatureId, WorldDoorId, WorldObject,
-    WorldObjectId, FLOOR_HEIGHT, OBJECT_PRISON_DOORBAR_ID, OBJECT_PRISON_DOOR_ID, TOP_HEIGHT,
+    WorldObjectId, FLOOR_HEIGHT, OBJECT_PLUG_ID, OBJECT_PRISON_DOORBAR_ID, OBJECT_PRISON_DOOR_ID,
+    TOP_HEIGHT,
 };
 
 /// Скорости из `PlayerCameraState`.
@@ -3646,14 +3647,38 @@ impl ApplicationHandler for App {
                         RandomState::new().hash_one(()) as i64,
                     ));
                     self.creature_views.observe(world, &self.kwd);
-                    // Порт `DungeonHeartConstruction(... delay ...)`: задержка
-                    // берётся из переменной уровня
-                    // `TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS`.
+                    // Порт `DungeonHeartConstruction(...)`: задержка берётся из
+                    // переменной уровня
+                    // `TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS`,
+                    // эффект разлёта плага — из `miscEffectId` объекта 96,
+                    // а плаги и их позиции — из объектов мира (как
+                    // `EntityData.findEntities` в Java).
                     let delay = world.level_variable(
                         ok_assets::kwd::variables::MiscType::TimeBeforeDungeonHeartConstructionBegins
                             .value(),
                     ) as f32;
-                    self.heart_construction = DungeonHeartConstruction::new(delay);
+                    let plug_effect_id = self
+                        .kwd
+                        .objects
+                        .as_ref()
+                        .and_then(|objects| objects.get(&OBJECT_PLUG_ID))
+                        .map(|object| object.misc_effect_id)
+                        .unwrap_or(0);
+                    let heart_plugs: Vec<HeartPlug> = world
+                        .objects()
+                        .filter(|(_, object)| object.object_id == OBJECT_PLUG_ID)
+                        .map(|(_, object)| HeartPlug {
+                            // Java ставит эффекты на пол в центре сердца.
+                            position: [object.position[0], FLOOR_HEIGHT, object.position[2]],
+                            owner_id: object.owner_id,
+                        })
+                        .collect();
+                    self.heart_construction = DungeonHeartConstruction::new(
+                        delay,
+                        world.logic_ticks_per_second(),
+                        plug_effect_id,
+                        heart_plugs,
+                    );
                     // Порт PlayerCameraState.initialize:
                     // new PlayerCamera(cam, GAME) -> setLimit -> loadCameraStartLocation.
                     // Java `PlayerCamera` бросает RuntimeException("Very bad")
@@ -4506,6 +4531,40 @@ impl App {
         move_camera_axes(&mut self.camera, dx, dz);
     }
 
+    /// Порт `PlayerEntityViewState.showGeneratedEffect` для эффектов
+    /// `DungeonHeartConstruction`: эффект ставится на пол сердца, а
+    /// `CUBE_GEN`-эффекты (сырое значение 4) эмитятся всю свою жизнь.
+    fn spawn_heart_construction_effects(&mut self) {
+        for effect in self.heart_construction.take_effects() {
+            // Java `showGeneratedEffect` не играет эффект в тумане войны.
+            let visible = match (
+                &self.world,
+                ok_game::movement::position_tile([effect.position[0], effect.position[2]]),
+            ) {
+                (Some(world), Some((x, y))) => world.is_visible(x, y),
+                _ => false,
+            };
+            if !visible {
+                continue;
+            }
+            let cube_gen = self
+                .effects
+                .catalog()
+                .effect(effect.effect_id)
+                .is_some_and(|definition| definition.generation_type == 4);
+            if let Some(id) = self.effects.spawn(
+                effect.effect_id,
+                effect.position,
+                NEUTRAL_PLAYER_ID,
+                false,
+            ) {
+                if cube_gen {
+                    self.effects.generate_throughout_lifetime(id);
+                }
+            }
+        }
+    }
+
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let elapsed = now - self.start;
@@ -4515,8 +4574,9 @@ impl App {
         self.last_frame = now;
         self.anim_time += dt;
         // Порт `DungeonHeartConstruction.processTick` (видимость плага,
-        // шагов и арок).
+        // шагов и арок, эффекты строительства).
         self.heart_construction.process_tick(dt);
+        self.spawn_heart_construction_effects();
         // R26: симуляция эффектов (тик 20 Гц внутри).
         self.effects.update(dt);
 
@@ -5390,7 +5450,7 @@ pub fn run(
         static_lights: LightField::default(),
         baked_lights: LightField::default(),
         anim_time: 0.0,
-        heart_construction: DungeonHeartConstruction::new(0.0),
+        heart_construction: DungeonHeartConstruction::new(0.0, 30, 0, Vec::new()),
         effects,
         deformer: None,
         light_cache: StaticLightCache::default(),
