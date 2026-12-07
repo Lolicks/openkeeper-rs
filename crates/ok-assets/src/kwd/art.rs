@@ -17,8 +17,11 @@ pub struct Color {
     pub alpha: u8,
 }
 
-/// Порт `ArtResource.ArtResourceType`. `parseEnum` возвращает null для
-/// неизвестных значений — здесь `None`.
+/// Порт `ArtResource.ArtResourceType`.
+///
+/// `ConversionUtils.parseEnum` для неизвестного байта возвращает `null`; здесь
+/// [`ArtResourceType::from_raw`] возвращает `None`. Осознанное расхождение в
+/// потребителе [`read_art_resource`] — см. его документацию.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtResourceType {
     None,
@@ -226,7 +229,18 @@ fn check_null_block(bytes: &[u8], what: &str) {
 
 /// Порт `KwdFile.readArtResource(IResourceChunkReader)` (84 байта).
 ///
-/// Возвращает `None`, если имя пустое или тип неизвестен (как в оригинале).
+/// Пустое имя трактуется как `null`, как и в оригинале (после чтения Java
+/// возвращает null при `name.isEmpty()`).
+///
+/// Осознанное расхождение для неизвестного `ArtResourceType`: Java
+/// `switch (artResource.getType())` (KwdFile.java:781) при `parseEnum → null`
+/// бросает `NullPointerException`, потому что `switch` по enum-ссылке не
+/// допускает `null` (объявленная `default`-ветка недостижима). Здесь вместо
+/// падения пишется предупреждение, 12 байтов проверяются на нули и
+/// возвращается null-запись. Это сохраняет читаемость карт с повреждёнными
+/// данными; строгое воспроизведение NPE сломало бы существующие карты.
+/// Аналогичные не-`art.rs` enum (`Material`/`TileConstruction`/`JobClass`/
+/// `FightStyle`) живут в catalog.rs/creatures.rs — они не входят в эту правку.
 pub fn read_art_resource(r: &mut ByteReader) -> Result<Option<ArtResource>, KwdError> {
     let name = java_trim(&r.read_string(64)?).to_string();
     let flags = r.read_u32()? & art_resource_flag::MASK;

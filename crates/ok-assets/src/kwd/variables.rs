@@ -6,6 +6,7 @@
 //! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
 
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 
 use super::{KwdError, KwdHeader};
 use crate::bytes::ByteReader;
@@ -189,12 +190,32 @@ pub struct PlayerAlliance {
 }
 
 /// Порт `Variable.Unknown`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+///
+/// Java-класс лежит в `HashSet`, и его `equals`/`hashCode` сравнивают только
+/// `value` и `unknown1` (Variable.java:714-735): `variableId` и `unknown2`
+/// игнорируются. Поэтому `PartialEq`/`Hash` реализованы вручную, а не через
+/// `derive` (иначе дубликаты не отбрасывались бы).
+#[derive(Debug, Clone, Copy, Default)]
 pub struct UnknownVariable {
     pub variable_id: i32,
     pub value: i32,
     pub unknown1: i32,
     pub unknown2: i32,
+}
+
+impl PartialEq for UnknownVariable {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value && self.unknown1 == other.unknown1
+    }
+}
+
+impl Eq for UnknownVariable {}
+
+impl Hash for UnknownVariable {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.value.hash(state);
+        self.unknown1.hash(state);
+    }
 }
 
 /// Порт `ConversionUtils.FLOAT`: делитель fixed-point значений.
@@ -252,8 +273,14 @@ fn convert_value(variable_id: i32, value: i32) -> f32 {
 /// GlobalVariables.kwd читается первым, файл карты переопределяет его.
 #[derive(Debug, Clone, Default)]
 pub struct Variables {
-    /// Порт `variables` (MiscVariable по id).
+    /// Порт `variables` (MiscVariable по id) для известных `MiscType`.
     pub variables: BTreeMap<i32, MiscVariable>,
+    /// Порт `variables.put(null, ...)`: Java `parseEnum` для неизвестного
+    /// `MiscType` возвращает `null`, поэтому все неизвестные переменные
+    /// схлопываются в одну запись (побеждает последняя). Здесь она хранится
+    /// отдельно (с сохранением сырого id последней записи), чтобы не менять
+    /// тип публичной карты `variables`. См. `KwdFile.readVariables`.
+    pub unknown_misc_variable: Option<MiscVariable>,
     /// Порт `availabilities`.
     pub availabilities: Vec<Availability>,
     /// Порт `researchOrder` — порядок = порядок записей.
@@ -276,6 +303,12 @@ impl Variables {
     /// Порт `gameSettings.get(MiscType)`.
     pub fn misc(&self, misc_type: MiscType) -> Option<&MiscVariable> {
         self.variables.get(&misc_type.value())
+    }
+
+    /// Порт `variables.get(null)` — единственная запись для неизвестных
+    /// `MiscType` (Java хранит их под `null`-ключом).
+    pub fn unknown_misc(&self) -> Option<&MiscVariable> {
+        self.unknown_misc_variable.as_ref()
     }
 }
 
@@ -357,26 +390,42 @@ pub fn read_variables(
                     .insert(stats.stat_id, stats);
             }
             var_id::PLAYER_ALLIANCE => {
-                vars.player_alliances.push(PlayerAlliance {
+                let alliance = PlayerAlliance {
                     player_id_one: reader.read_i32()?,
                     player_id_two: reader.read_i32()?,
                     unknown1: reader.read_i32()?,
-                });
+                };
+                // Java: playerAlliances — HashSet, повторный равный элемент не
+                // добавляется (PlayerAlliance.equals сравнивает все три поля).
+                if !vars.player_alliances.contains(&alliance) {
+                    vars.player_alliances.push(alliance);
+                }
             }
             var_id::UNKNOWN_0 | var_id::UNKNOWN_77 => {
-                vars.unknown_variables.push(UnknownVariable {
+                let unknown = UnknownVariable {
                     variable_id: id,
                     value: reader.read_i32()?,
                     unknown1: reader.read_i32()?,
                     unknown2: reader.read_i32()?,
-                });
+                };
+                // Java: unknownVariables — HashSet; equals/hashCode игнорируют
+                // variableId и unknown2 (см. impl для UnknownVariable).
+                if !vars.unknown_variables.contains(&unknown) {
+                    vars.unknown_variables.push(unknown);
+                }
             }
             _ => {
                 let value = reader.read_i32()?;
                 let unknown1 = reader.read_i32()?;
                 let unknown2 = reader.read_i32()?;
                 let misc = MiscVariable::with_raw(id, value, unknown1, unknown2);
-                vars.variables.insert(id, misc);
+                if MiscType::from_value(id).is_some() {
+                    vars.variables.insert(id, misc);
+                } else {
+                    // Java `parseEnum` → null-ключ: все неизвестные MiscType
+                    // схлопываются в одну запись в Map, побеждает последняя.
+                    vars.unknown_misc_variable = Some(misc);
+                }
             }
         }
     }
@@ -429,5 +478,107 @@ mod tests {
             200_000.0
         );
         assert!(vars.misc(MiscType::ClaimTileHealth).is_none());
+    }
+
+    // --- Паритет с Java HashMap/HashSet в readVariables -------------------
+
+    use crate::kwd::MapDataType;
+
+    fn header(item_count: u32, data_size: u32) -> KwdHeader {
+        KwdHeader {
+            id: MapDataType::VARIABLES,
+            size: 0,
+            header_size: 0,
+            check_one: 0,
+            item_count,
+            width: 0,
+            height: 0,
+            unknown: 0,
+            date_created: None,
+            date_modified: None,
+            check_two: 0,
+            data_size,
+        }
+    }
+
+    fn record(id: i32, a: i32, b: i32, c: i32) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&id.to_le_bytes());
+        out[4..8].copy_from_slice(&a.to_le_bytes());
+        out[8..12].copy_from_slice(&b.to_le_bytes());
+        out[12..16].copy_from_slice(&c.to_le_bytes());
+        out
+    }
+
+    fn parse_vars(records: &[[u8; 16]]) -> Variables {
+        let mut data = Vec::new();
+        for r in records {
+            data.extend_from_slice(r);
+        }
+        let h = header(records.len() as u32, data.len() as u32);
+        let mut vars = Variables::default();
+        read_variables(&h, &mut ByteReader::new(&data), &mut vars).unwrap();
+        vars
+    }
+
+    #[test]
+    fn unknown_misc_types_collapse_like_java_null_key() {
+        // Java: parseEnum → null → variables.put(null, ...): одна запись,
+        // побеждает последняя.
+        let vars = parse_vars(&[
+            record(999, 10, 0, 0),
+            record(1000, 20, 0, 0),
+        ]);
+        assert!(
+            vars.variables.is_empty(),
+            "неизвестные MiscType не должны попадать в карту по сырому id"
+        );
+        let unknown = vars.unknown_misc().expect("null-key entry");
+        assert_eq!(unknown.value, 20.0);
+        assert_eq!(unknown.variable_id, 1000, "сохранён сырой id последней");
+    }
+
+    #[test]
+    fn known_misc_type_stays_in_raw_id_map() {
+        let id = MiscType::ClaimTileHealth.value();
+        let vars = parse_vars(&[record(id, 825, 0, 0)]);
+        assert!(vars.unknown_misc().is_none());
+        assert_eq!(vars.variables.get(&id).expect("known").value, 825.0);
+    }
+
+    #[test]
+    fn player_alliances_behave_like_hash_set() {
+        let id = var_id::PLAYER_ALLIANCE;
+        let vars = parse_vars(&[
+            record(id, 1, 2, 3),
+            record(id, 1, 2, 3), // дубликат
+            record(id, 1, 2, 4), // отличается unknown1
+        ]);
+        assert_eq!(vars.player_alliances.len(), 2);
+        assert!(vars
+            .player_alliances
+            .contains(&PlayerAlliance {
+                player_id_one: 1,
+                player_id_two: 2,
+                unknown1: 3,
+            }));
+    }
+
+    #[test]
+    fn unknown_variables_behave_like_hash_set_with_java_equals() {
+        // Unknown.equals игнорирует variableId и unknown2: записи с разными
+        // id/unknown2, но одинаковыми value+unknown1 — дубликаты.
+        let vars = parse_vars(&[
+            record(var_id::UNKNOWN_0, 5, 7, 1),
+            record(var_id::UNKNOWN_77, 5, 7, 2), // равен первой по Java
+            record(var_id::UNKNOWN_0, 6, 7, 1),  // другой value
+        ]);
+        assert_eq!(vars.unknown_variables.len(), 2);
+        assert!(vars.unknown_variables.contains(&UnknownVariable {
+            variable_id: 123, // игнорируется
+            value: 5,
+            unknown1: 7,
+            unknown2: 999, // игнорируется
+        }));
     }
 }

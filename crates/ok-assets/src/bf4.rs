@@ -13,6 +13,10 @@ pub enum Bf4Error {
     BadHeader(String),
     #[error("unexpected end of BF4 data at offset {0}")]
     Eof(usize),
+    /// Java `FourBitWriter` пишет `data[position]` без проверки (AIOOBE);
+    /// здесь переполнение буфера — явная ошибка.
+    #[error("BF4 image data overflows the output buffer")]
+    ImageOverflow,
 }
 
 impl From<crate::bytes::UnexpectedEof> for Bf4Error {
@@ -87,16 +91,18 @@ struct FourBitWriter<'a> {
 }
 
 impl<'a> FourBitWriter<'a> {
-    fn write(&mut self, value: u8) {
+    fn write(&mut self, value: u8) -> Result<(), Bf4Error> {
+        if self.position >= self.data.len() {
+            return Err(Bf4Error::ImageOverflow);
+        }
         if self.whole_byte {
-            if self.position < self.data.len() {
-                self.data[self.position] = value << 4;
-            }
-        } else if self.position < self.data.len() {
+            self.data[self.position] = value << 4;
+        } else {
             self.data[self.position] |= value & 0x0F;
             self.position += 1;
         }
         self.whole_byte = !self.whole_byte;
+        Ok(())
     }
 }
 
@@ -198,8 +204,11 @@ impl Bf4File {
 fn read_font_entry(r: &mut ByteReader) -> Result<Bf4Entry, Bf4Error> {
     // character: UTF16, 1 символ (2 байта)
     let ch_bytes = r.read_bytes(2)?;
+    // Java: `new String(bytes, UTF_16LE).charAt(0)`. Одиночная суррогатная
+    // единица у Java-декодера заменяется на U+FFFD, а `char::from_u32` для неё
+    // возвращает None — раньше здесь получался '\0'.
     let character =
-        char::from_u32(u16::from_le_bytes([ch_bytes[0], ch_bytes[1]]) as u32).unwrap_or('\0');
+        char::from_u32(u16::from_le_bytes([ch_bytes[0], ch_bytes[1]]) as u32).unwrap_or('\u{FFFD}');
     let unknown1 = r.read_u16()?;
     let data_size = r.read_i32()?;
     let total_size = r.read_u32()?;
@@ -221,7 +230,7 @@ fn read_font_entry(r: &mut ByteReader) -> Result<Bf4Entry, Bf4Error> {
             return Err(Bf4Error::Eof(0));
         }
         let bytes = r.read_bytes(data_size as usize)?.to_vec();
-        image = decode_font_image(&flag, &bytes, width as usize, height as usize);
+        image = decode_font_image(&flag, &bytes, width as usize, height as usize)?;
     }
 
     Ok(Bf4Entry {
@@ -243,7 +252,12 @@ fn read_font_entry(r: &mut ByteReader) -> Result<Bf4Entry, Bf4Error> {
 }
 
 /// Порт `decodeFontImage`: RLE4 / 1-бит → 4-бит, с паддингом при нечётной ширине.
-fn decode_font_image(flag: &FontEntryFlag, bytes: &[u8], width: usize, height: usize) -> Vec<u8> {
+fn decode_font_image(
+    flag: &FontEntryFlag,
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>, Bf4Error> {
     // Размер растрового буфера Java (`MultiPixelPackedSampleModel`, 4 bpp,
     // TYPE_BYTE): scanlineStride = ceil(width / 2), поэтому для нечётной
     // ширины в каждой строке есть паддинг-полубайт.
@@ -253,8 +267,8 @@ fn decode_font_image(flag: &FontEntryFlag, bytes: &[u8], width: usize, height: u
     decoded[..copy_len].copy_from_slice(&bytes[..copy_len]);
 
     match flag {
-        FontEntryFlag::Rle4Data => decode_rle4(&mut decoded),
-        FontEntryFlag::OneBitMonochrome => decode_one_bit(&mut decoded, width, height),
+        FontEntryFlag::Rle4Data => decode_rle4(&mut decoded)?,
+        FontEntryFlag::OneBitMonochrome => decode_one_bit(&mut decoded, width, height)?,
         _ => {}
     }
 
@@ -274,20 +288,20 @@ fn decode_font_image(flag: &FontEntryFlag, bytes: &[u8], width: usize, height: u
         for _ in 0..height {
             for _ in 0..width {
                 let v = reader.read_bits(4) as u8;
-                writer.write(v);
+                writer.write(v)?;
             }
-            writer.write(0); // паддинг
+            writer.write(0)?; // паддинг
         }
-        result
+        Ok(result)
     } else {
         // Java копирует ровно data.length байт растрового буфера.
         decoded.truncate(data_len);
-        decoded
+        Ok(decoded)
     }
 }
 
 /// Порт `decodeRLE4`.
-fn decode_rle4(data: &mut [u8]) {
+fn decode_rle4(data: &mut [u8]) -> Result<(), Bf4Error> {
     let values = data.to_vec();
     let mut reader = BitReader {
         data: &values,
@@ -305,19 +319,20 @@ fn decode_rle4(data: &mut [u8]) {
             if count != 0 {
                 let value = reader.read_bits(4) as u8;
                 for _ in 0..count {
-                    writer.write(value);
+                    writer.write(value)?;
                 }
             } else {
                 break; // Конец потока
             }
         } else {
-            writer.write(value);
+            writer.write(value)?;
         }
     }
+    Ok(())
 }
 
 /// Порт `decodeOneBit`: 1-бит → 4-бит (255 & 0xF = 15).
-fn decode_one_bit(data: &mut [u8], width: usize, height: usize) {
+fn decode_one_bit(data: &mut [u8], width: usize, height: usize) -> Result<(), Bf4Error> {
     let values = data.to_vec();
     let mut reader = BitReader {
         data: &values,
@@ -332,12 +347,13 @@ fn decode_one_bit(data: &mut [u8], width: usize, height: usize) {
         for _ in 0..width {
             let bit = reader.read_bits(1);
             if bit == 1 {
-                writer.write(255);
+                writer.write(255)?;
             } else {
-                writer.write(0);
+                writer.write(0)?;
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -400,22 +416,60 @@ mod tests {
     #[test]
     fn one_bit_monochrome_becomes_four_bit() {
         // 0xAA = 1010_1010, старший бит первым.
-        let image = decode_font_image(&FontEntryFlag::OneBitMonochrome, &[0xAA], 8, 1);
+        let image =
+            decode_font_image(&FontEntryFlag::OneBitMonochrome, &[0xAA], 8, 1).unwrap();
         assert_eq!(image, vec![0xF0, 0xF0, 0xF0, 0xF0]);
     }
 
     #[test]
     fn rle4_decodes_values_and_stops_at_end_marker() {
         // Полубайты: 5, 6, 7, 8, 0(конец), 0.
-        let image = decode_font_image(&FontEntryFlag::Rle4Data, &[0x56, 0x78, 0x00], 4, 1);
+        let image =
+            decode_font_image(&FontEntryFlag::Rle4Data, &[0x56, 0x78, 0x00], 4, 1).unwrap();
         assert_eq!(image, vec![0x56, 0x78]);
     }
 
     #[test]
     fn odd_width_has_padding_per_scanline() {
         // Java-растр: ceil(3/2) * 2 = 4 байта, а не width*height/2.
-        let image = decode_font_image(&FontEntryFlag::None, &[0x12, 0x34, 0x50], 3, 2);
+        let image =
+            decode_font_image(&FontEntryFlag::None, &[0x12, 0x34, 0x50], 3, 2).unwrap();
         assert_eq!(image, vec![0x12, 0x30, 0x45, 0x00]);
+    }
+
+    #[test]
+    fn four_bit_writer_reports_overflow() {
+        // Java пишет data[position] без проверки (AIOOBE); Rust раньше молча
+        // отбрасывал ниббл. Теперь — ошибка.
+        let mut buf = [0u8; 1];
+        let mut writer = FourBitWriter {
+            data: &mut buf,
+            position: 0,
+            whole_byte: true,
+        };
+        writer.write(0xA).unwrap();
+        writer.write(0xB).unwrap();
+        assert_eq!(buf[0], 0xAB);
+        assert!(matches!(writer.write(0xC), Err(Bf4Error::ImageOverflow)));
+    }
+
+    #[test]
+    fn rle4_overflow_is_error() {
+        // 2x1 — один байт буфера (2 ниббла), команда RLE 0/15 пишет 15.
+        assert!(matches!(
+            decode_font_image(&FontEntryFlag::Rle4Data, &[0x0F, 0x00], 2, 1),
+            Err(Bf4Error::ImageOverflow)
+        ));
+    }
+
+    #[test]
+    fn invalid_utf16_code_unit_becomes_replacement_char() {
+        // Java `new String(bytes, UTF_16LE)` заменяет одиночный суррогат
+        // на U+FFFD; `char::from_u32` для него даёт None.
+        let mut entry = entry_bytes('A', 0, 1, 1, &[0x00, 0x00]);
+        entry[0..2].copy_from_slice(&0xD800u16.to_le_bytes());
+        let font = Bf4File::parse(&font(0, 0, &[entry])).unwrap();
+        assert_eq!(font.entries[0].character, '\u{FFFD}');
     }
 
     #[test]

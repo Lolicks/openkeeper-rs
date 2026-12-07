@@ -54,6 +54,12 @@ pub struct WorldTrap {
     pub recharged_time: f64,
     /// `TrapFiring.chargeStartTime`; `None` — `NOT_CHARGING`.
     pub charge_start_time: Option<f64>,
+    /// Компонент `Threat(threat)` ловушки (`TrapSystem.fire`); 0 — компонента
+    /// нет. Java ставит его при `threat > 0 && threatDuration > 0`.
+    pub threat: i32,
+    /// `TrapFiring.threatEndTime`: до этого времени `Threat` висит, затем
+    /// `processTrap` его снимает. 0 — таймер не запущен.
+    pub threat_end_time: f64,
 }
 
 impl World {
@@ -107,6 +113,8 @@ impl World {
                 health_gain_time: None,
                 recharged_time: 0.0,
                 charge_start_time: None,
+                threat: 0,
+                threat_end_time: 0.0,
             });
         }
     }
@@ -213,6 +221,11 @@ impl World {
 
     fn process_trap(&mut self, kwd: &KwdFile, index: usize, time: f64) {
         let trap = self.traps[index];
+        // `processTrap`: истёкший `Threat` снимается ещё до проверки
+        // перезарядки (`gameTime >= firing.threatEndTime`).
+        if trap.threat != 0 && time >= trap.threat_end_time {
+            self.traps[index].threat = 0;
+        }
         let Some(definition) = kwd
             .traps
             .as_ref()
@@ -307,6 +320,14 @@ impl World {
         if definition.flags & trap_flag::REVEAL_WHEN_FIRED != 0 {
             self.traps[index].hidden = false;
         }
+        // «Каждый выстрел заново угрожает врагам»: `Threat` только при
+        // положительных threat/threatDuration, иначе прежний таймер живёт.
+        let mut threat_end_time = trap.threat_end_time;
+        if definition.threat > 0 && definition.threat_duration > 0.0 {
+            self.traps[index].threat = i32::from(definition.threat);
+            threat_end_time = time + f64::from(definition.threat_duration);
+        }
+        self.traps[index].threat_end_time = threat_end_time;
         self.traps[index].recharged_time = time + f64::from(definition.recharge_time);
         self.traps[index].charge_start_time = None;
         true
@@ -677,6 +698,8 @@ mod tests {
         creature_flags: u32,
         trigger_type: u8,
         with_creature: bool,
+        threat: u16,
+        threat_duration: f32,
     ) -> (KwdFile, World) {
         let kwd = KwdFile {
             level: Some(LevelInfo {
@@ -725,6 +748,8 @@ mod tests {
                     health: 50,
                     health_gain: 10,
                     flags: trap_flags,
+                    threat,
+                    threat_duration,
                     ..Default::default()
                 },
             )])),
@@ -768,7 +793,7 @@ mod tests {
     #[test]
     fn trap_fires_at_enemy_and_pays_mana() {
         let (kwd, mut world) =
-            trapping_fixture(trap_flag::REQUIRE_MANA, 0, TrapTriggerType::LineOfSight.value(), true);
+            trapping_fixture(trap_flag::REQUIRE_MANA, 0, TrapTriggerType::LineOfSight.value(), true, 0, 0.0);
         world
             .research
             .keeper_mut(PLAYER)
@@ -790,11 +815,65 @@ mod tests {
         assert_eq!(world.shots().len(), 1);
     }
 
+    /// `TrapSystem.fire`: при `threat > 0` и `threatDuration > 0` ловушка
+    /// получает `Threat`, `processTrap` снимает его по `threatEndTime`.
+    #[test]
+    fn trap_fire_sets_threat_and_clears_it_after_duration() {
+        let (kwd, mut world) = trapping_fixture(
+            trap_flag::REQUIRE_MANA,
+            0,
+            TrapTriggerType::LineOfSight.value(),
+            true,
+            10,
+            0.5,
+        );
+        world
+            .research
+            .keeper_mut(PLAYER)
+            .expect("хранитель")
+            .set_mana(100);
+        world.tick_traps(&kwd, 0.0);
+        assert_eq!(world.traps()[0].threat, 10);
+        assert_eq!(world.traps()[0].threat_end_time, 0.5);
+
+        // До истечения `Threat` живёт, хотя ловушка на перезарядке.
+        world.tick_traps(&kwd, 0.4);
+        assert_eq!(world.traps()[0].threat, 10);
+        // По `threatEndTime` компонент снимается.
+        world.tick_traps(&kwd, 0.5);
+        assert_eq!(world.traps()[0].threat, 0);
+    }
+
+    /// `TrapSystem.fire`: без положительных `threat`/`threatDuration`
+    /// компонент `Threat` не создаётся.
+    #[test]
+    fn trap_fire_without_threat_fields_creates_no_threat() {
+        let (kwd, mut world) =
+            trapping_fixture(trap_flag::REQUIRE_MANA, 0, TrapTriggerType::LineOfSight.value(), true, 0, 1.0);
+        world
+            .research
+            .keeper_mut(PLAYER)
+            .expect("хранитель")
+            .set_mana(100);
+        world.tick_traps(&kwd, 0.0);
+        assert_eq!(world.traps()[0].threat, 0);
+
+        let (kwd, mut world) =
+            trapping_fixture(trap_flag::REQUIRE_MANA, 0, TrapTriggerType::LineOfSight.value(), true, 10, 0.0);
+        world
+            .research
+            .keeper_mut(PLAYER)
+            .expect("хранитель")
+            .set_mana(100);
+        world.tick_traps(&kwd, 0.0);
+        assert_eq!(world.traps()[0].threat, 0);
+    }
+
     /// U29: без маны выстрела нет, заряд сохраняется и попытка повторяется.
     #[test]
     fn trap_without_mana_keeps_charging() {
         let (kwd, mut world) =
-            trapping_fixture(trap_flag::REQUIRE_MANA, 0, TrapTriggerType::LineOfSight.value(), true);
+            trapping_fixture(trap_flag::REQUIRE_MANA, 0, TrapTriggerType::LineOfSight.value(), true, 0, 0.0);
         world
             .research
             .keeper_mut(PLAYER)
@@ -814,7 +893,7 @@ mod tests {
     #[test]
     fn trap_regenerates_health_once_per_second() {
         let (kwd, mut world) =
-            trapping_fixture(0, 0, TrapTriggerType::None.value(), false);
+            trapping_fixture(0, 0, TrapTriggerType::None.value(), false, 0, 0.0);
         world.traps[0].health = 20;
 
         world.tick_traps(&kwd, 0.0);
@@ -836,13 +915,15 @@ mod tests {
             creature_flag::REVEALS_ADJACENT_TRAPS,
             TrapTriggerType::None.value(),
             true,
+            0,
+            0.0,
         );
         assert!(world.traps()[0].hidden);
         world.tick_traps(&kwd, 0.0);
         assert!(!world.traps()[0].hidden);
 
         let (kwd, mut world) =
-            trapping_fixture(trap_flag::INVISIBLE, 0, TrapTriggerType::None.value(), true);
+            trapping_fixture(trap_flag::INVISIBLE, 0, TrapTriggerType::None.value(), true, 0, 0.0);
         world.tick_traps(&kwd, 0.0);
         assert!(world.traps()[0].hidden);
     }

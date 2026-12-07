@@ -46,7 +46,7 @@ use super::{
     AiState, CreatureCondition, GameEvent, GameEventType, World, WorldCreatureId,
     NEUTRAL_PLAYER_ID,
 };
-use crate::navigation::{room_accessible, JavaRandom, Point};
+use crate::navigation::{room_accessible, JavaRandom, PathFinder, Point};
 
 /// `ObjectsController.OBJECT_CALL_TO_ARMS_ID`.
 pub const OBJECT_CALL_TO_ARMS_ID: u8 = 10;
@@ -318,6 +318,11 @@ impl World {
             self.change_state(kwd, id, def, AiState::Idle, now, rng);
             return;
         };
+        // `heedCallToArms`: пока существо идёт, оно ничего не переназначает
+        // (`if (!isStopped()) return true`).
+        if !self.creatures[id.0].stopped_or_at_walk_end() {
+            return;
+        }
         let Some(ours) = crate::movement::position_tile(self.creatures[id.0].pose.position) else {
             self.change_state(kwd, id, def, AiState::Idle, now, rng);
             return;
@@ -342,7 +347,39 @@ impl World {
                 );
                 self.change_state(kwd, id, def, AiState::Idle, now, rng);
             }
+        } else {
+            // `heedCallToArms`: `navigateToRandomPointAroundTarget(banner, 2)` —
+            // у знамени существо топчется по соседним тайлам, а не стоит.
+            self.navigate_to_random_point_around_banner(kwd, id, banner.position, now, rng);
         }
+    }
+
+    /// `CreatureController.navigateToRandomPointAroundTarget(target, 2)`.
+    /// Знамя не движется (`Navigation` у него нет), поэтому отправной точкой
+    /// служит сам тайл знамени; `p != ourPosition` отсекает текущий тайл.
+    fn navigate_to_random_point_around_banner(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        banner: Point,
+        now: f64,
+        rng: &mut JavaRandom,
+    ) {
+        let Some(ours) = crate::movement::position_tile(self.creatures[id.0].pose.position) else {
+            return;
+        };
+        let destination = {
+            let agent = self.creature_agent(kwd, &self.creatures[id.0]);
+            PathFinder::new(self, kwd, agent).find_random_accessible_tile(banner, 2, rng)
+        };
+        let Some(destination) = destination else {
+            return;
+        };
+        if destination == ours {
+            return;
+        }
+        let plane = [f32::from(destination.0), f32::from(destination.1)];
+        self.navigate_creature_to_work(kwd, id, plane, None, None, now);
     }
 
     /// `CreatureController.isNearCallToArms`: бой можно начинать, только
@@ -400,8 +437,16 @@ impl World {
         };
         for index in 0..self.creatures.len() {
             let creature = &self.creatures[index];
+            // `BUSY_STATES` Java дополнительно содержит IMPRISONED, TORTURED,
+            // PICKED_UP, FALLEN/GETTING_UP, UNCONSCIOUS и DEAD. В Rust это
+            // флаги/условие существа: плен, пытки, рука хранителя, падение и
+            // `condition != Mobile`; остальных состояний автомата в порте нет.
             if creature.owner_id != owner_id
                 || creature.worker
+                || creature.imprisoned
+                || creature.tortured
+                || creature.hand_carried
+                || creature.falling
                 || creature.condition != CreatureCondition::Mobile
                 || creature
                     .ai_state
@@ -757,6 +802,82 @@ mod tests {
         );
         assert_eq!(world.creature(creature).unwrap().call_to_arms, Some(id));
         assert_eq!(world.banner(id).unwrap().calls, 1);
+    }
+
+    /// `CallToArmsSystem.BUSY_STATES`: пленные, пытаемые, несомые и падающие
+    /// существа не получают приказ (Java исключает их состояния).
+    #[test]
+    fn banner_skips_creatures_in_busy_states() {
+        let (mut world, kwd) = world_with_banner_data();
+        let free = world.creatures().next().expect("creature").0;
+        let imprisoned = world.push_test_creature([1.0, 0.0], 3, false, false);
+        let tortured = world.push_test_creature([2.0, 0.0], 3, false, false);
+        let hand_carried = world.push_test_creature([3.0, 0.0], 3, false, false);
+        let falling = world.push_test_creature([4.0, 0.0], 3, false, false);
+        world.creatures[imprisoned.0].imprisoned = true;
+        world.creatures[tortured.0].tortured = true;
+        world.creatures[hand_carried.0].hand_carried = true;
+        world.creatures[falling.0].falling = true;
+
+        let id = world
+            .cast_call_to_arms(&kwd, 3, (2, 2), 0.0)
+            .expect("banner");
+        world.tick_call_to_arms(&kwd, 0.0, &mut JavaRandom::new(0));
+
+        assert_eq!(
+            world.creature(free).unwrap().ai_state(),
+            Some(AiState::CallToArms)
+        );
+        for busy in [imprisoned, tortured, hand_carried, falling] {
+            assert_ne!(
+                world.creature(busy).unwrap().ai_state(),
+                Some(AiState::CallToArms),
+                "занятое существо не должно отвечать на призыв"
+            );
+            assert_eq!(world.creature(busy).unwrap().call_to_arms, None);
+        }
+        assert_eq!(world.banner(id).unwrap().calls, 1);
+    }
+
+    /// `heedCallToArms`: в пределах 2 тайлов от знамени существо ходит по
+    /// случайному соседнему тайлу (`navigateToRandomPointAroundTarget`).
+    #[test]
+    fn creature_near_banner_mills_around_instead_of_standing() {
+        let (mut world, kwd) = world_with_banner_data();
+        let id = world.creatures().next().expect("creature").0;
+        world
+            .cast_call_to_arms(&kwd, 3, (2, 2), 0.0)
+            .expect("banner");
+        world.tick_call_to_arms(&kwd, 0.0, &mut JavaRandom::new(0));
+        assert_eq!(
+            world.creature(id).unwrap().ai_state(),
+            Some(AiState::CallToArms)
+        );
+
+        // Существо стоит на тайле знамени без пути.
+        world.creatures[id.0].pose.position = [2.0, 2.0];
+        world.creatures[id.0].stop_navigation();
+        assert!(world.creature(id).unwrap().navigation().is_none());
+
+        let def = kwd
+            .creatures
+            .as_ref()
+            .unwrap()
+            .get(&world.creatures[id.0].creature_id)
+            .unwrap()
+            .clone();
+        world.call_to_arms_update(&kwd, id, &def, 1.0, &mut JavaRandom::new(0));
+
+        let route = world
+            .creature(id)
+            .unwrap()
+            .navigation()
+            .expect("путь вокруг знамени");
+        assert_ne!(route.target, (2, 2));
+        assert!(
+            route.target.0.abs_diff(2).max(route.target.1.abs_diff(2)) <= 2,
+            "цель должна быть не дальше 2 тайлов от знамени"
+        );
     }
 
     /// E9: `GameWorldController.castKeeperSpell` требует `isDiscovered`.

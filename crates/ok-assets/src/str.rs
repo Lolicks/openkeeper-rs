@@ -97,13 +97,21 @@ impl MbToUniFile {
     }
 
     /// `getCharacter` с индексом как в Java (`int`, может быть отрицательным).
-    fn character_at(&self, index: i64) -> char {
-        if index >= 0 && (index as usize) < self.count {
-            if let Some(c) = self.chars.get(index as usize) {
-                return char::from_u32(*c as u32).unwrap_or('\0');
-            }
+    ///
+    /// Java: `index < count ? charBuffer.charAt(index) : 0`. Отрицательный
+    /// индекс (и индекс в пределах `count`, но за реальным `charBuffer`)
+    /// бросает `IndexOutOfBoundsException`, поэтому здесь это `None`.
+    fn character_at(&self, index: i64) -> Option<char> {
+        if index < 0 {
+            return None;
         }
-        '\0'
+        if index as usize >= self.count {
+            // Java возвращает '\0' для index >= count.
+            return Some('\0');
+        }
+        self.chars
+            .get(index as usize)
+            .map(|&c| char::from_u32(c as u32).unwrap_or('\0'))
     }
 }
 
@@ -209,7 +217,7 @@ fn decode_entry(codepage: &MbToUniFile, data: &[u8]) -> Option<String> {
                     return None;
                 }
                 let chunk = r.read_bytes(chunk_length).ok()?;
-                buffer.push_str(&decode_chunk(codepage, chunk));
+                buffer.push_str(&decode_chunk(codepage, chunk)?);
             }
             _ => {
                 log::error!("Invalid chunk type!");
@@ -235,7 +243,7 @@ fn decode_entry(codepage: &MbToUniFile, data: &[u8]) -> Option<String> {
 ///
 /// Многобайтовый символ занимает ДВА байта: второй читается внутри той же
 /// итерации (Java `chunk.get()`), а не на следующем шаге.
-fn decode_chunk(codepage: &MbToUniFile, chunk: &[u8]) -> String {
+fn decode_chunk(codepage: &MbToUniFile, chunk: &[u8]) -> Option<String> {
     let mut buffer = String::with_capacity(chunk.len());
     let threshold = codepage.threshold() as i64;
     let mut i = 0usize;
@@ -244,17 +252,20 @@ fn decode_chunk(codepage: &MbToUniFile, chunk: &[u8]) -> String {
         i += 1;
         let mut code_page_index = first - 1;
         if code_page_index >= threshold {
-            // Java прочитал бы здесь следующий байт; на усечённом потоке
-            // (BufferUnderflowException) просто прекращаем декодирование.
+            // Java `chunk.get()` на усечённом многобайтовом символе бросает
+            // BufferUnderflowException; здесь — ошибка декодирования чанка.
             let Some(&second) = chunk.get(i) else {
-                break;
+                log::error!("Truncated multibyte character in string chunk!");
+                return None;
             };
             i += 1;
             code_page_index =
                 (code_page_index * 255) - threshold * 254 + (second as i64) - 1;
         }
 
-        let mut character = codepage.character_at(code_page_index);
+        // Java бросает IndexOutOfBoundsException на отрицательном индексе или
+        // на индексе за реальным charBuffer.
+        let mut character = codepage.character_at(code_page_index)?;
 
         // Экранирование
         if character == '%' {
@@ -269,7 +280,7 @@ fn decode_chunk(codepage: &MbToUniFile, chunk: &[u8]) -> String {
         }
         buffer.push(character);
     }
-    buffer
+    Some(buffer)
 }
 
 #[cfg(test)]
@@ -333,12 +344,28 @@ mod tests {
     fn decode_chunk_reads_two_bytes_for_multibyte() {
         let cp = codepage();
         // (6 - 1) * 255 - 5 * 254 + (1 - 1) = 5 → 'Я'
-        assert_eq!(decode_chunk(&cp, &[6, 1]), "Я");
+        assert_eq!(decode_chunk(&cp, &[6, 1]).as_deref(), Some("Я"));
         // (6 - 1) * 255 - 5 * 254 + (6 - 1) = 10 → 'т'
-        assert_eq!(decode_chunk(&cp, &[6, 6]), "т");
+        assert_eq!(decode_chunk(&cp, &[6, 6]).as_deref(), Some("т"));
         // Однобайтовые: 1 → 'A', 2 → '%'. Java добавляет '%' дважды:
         // сначала в ветке экранирования, затем общим append.
-        assert_eq!(decode_chunk(&cp, &[1, 2]), "A%%");
+        assert_eq!(decode_chunk(&cp, &[1, 2]).as_deref(), Some("A%%"));
+    }
+
+    #[test]
+    fn decode_chunk_rejects_truncated_multibyte_instead_of_truncating() {
+        let cp = codepage();
+        // Первый байт 6 даёт индекс >= threshold, но второго байта нет:
+        // Java `chunk.get()` бросает BufferUnderflowException.
+        assert_eq!(decode_chunk(&cp, &[6]), None);
+    }
+
+    #[test]
+    fn decode_chunk_rejects_negative_codepage_index() {
+        let cp = codepage();
+        // Байт 0 даёт индекс -1: Java charAt(-1) бросает
+        // IndexOutOfBoundsException, раньше Rust подставлял '\0'.
+        assert_eq!(decode_chunk(&cp, &[0]), None);
     }
 
     #[test]

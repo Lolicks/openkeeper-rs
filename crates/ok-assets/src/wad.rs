@@ -79,6 +79,15 @@ impl WadFileEntry {
 const WAD_HEADER_IDENTIFIER: &[u8; 4] = b"DWFB";
 const WAD_HEADER_VERSION: u32 = 2;
 
+/// Порт `PathUtils.convertFileSeparators`: и '/' и '\' заменяются на
+/// `File.separator` текущей ОС (на Windows — '\', иначе '/').
+fn convert_file_separators(name: &str) -> String {
+    let sep = std::path::MAIN_SEPARATOR;
+    name.chars()
+        .map(|c| if c == '/' || c == '\\' { sep } else { c })
+        .collect()
+}
+
 /// Порт `WadFile`: структура архива и методы доступа к содержимому.
 #[derive(Debug)]
 pub struct WadFile {
@@ -155,9 +164,10 @@ impl WadFile {
             let decoded = decode_windows_1252(&name_array[start..end]);
             let name = java_trim(&decoded);
 
-            // Канонический разделитель — '/', имена в архиве хранятся с '\\'
-            let name = name.replace('\\', "/");
-            if let Some(idx) = name.rfind('/') {
+            // Как Java: оба разделителя сводятся к File.separator ОС
+            // (на Windows — '\'), поэтому ключи записей совпадают с Java.
+            let name = convert_file_separators(name);
+            if let Some(idx) = name.rfind(std::path::MAIN_SEPARATOR) {
                 path_prefix = name[..=idx].to_string();
             } else if !path_prefix.is_empty() {
                 let full = format!("{path_prefix}{name}");
@@ -270,6 +280,9 @@ fn decompress_file_data(src: &[u8], file_name: &str) -> Result<Vec<u8>, WadError
             let mut counter = f & 3;
             while counter != 0 {
                 counter -= 1;
+                if j >= dest.len() {
+                    return Err(WadError::DecompressOOB);
+                }
                 dest[j] = read_src(i)?;
                 i += 1;
                 j += 1;
@@ -281,6 +294,9 @@ fn decompress_file_data(src: &[u8], file_name: &str) -> Result<Vec<u8>, WadError
             let counter = ((f >> 2) & 7) + 2;
             for _ in 0..counter + 1 {
                 // do-while: counter+1 копий
+                if j >= dest.len() {
+                    return Err(WadError::DecompressOOB);
+                }
                 dest[j] = *dest.get(k as usize).ok_or(WadError::DecompressOOB)?;
                 k += 1;
                 j += 1;
@@ -294,6 +310,9 @@ fn decompress_file_data(src: &[u8], file_name: &str) -> Result<Vec<u8>, WadError
             let mut counter = (tmp as usize) >> 6;
             while counter != 0 {
                 counter -= 1;
+                if j >= dest.len() {
+                    return Err(WadError::DecompressOOB);
+                }
                 dest[j] = read_src(i)?;
                 i += 1;
                 j += 1;
@@ -304,6 +323,9 @@ fn decompress_file_data(src: &[u8], file_name: &str) -> Result<Vec<u8>, WadError
             k -= 1;
             let counter = (flag & 0x3F) as usize + 3;
             for _ in 0..counter + 1 {
+                if j >= dest.len() {
+                    return Err(WadError::DecompressOOB);
+                }
                 dest[j] = *dest.get(k as usize).ok_or(WadError::DecompressOOB)?;
                 k += 1;
                 j += 1;
@@ -319,6 +341,9 @@ fn decompress_file_data(src: &[u8], file_name: &str) -> Result<Vec<u8>, WadError
             let mut counter = f & 3;
             while counter != 0 {
                 counter -= 1;
+                if j >= dest.len() {
+                    return Err(WadError::DecompressOOB);
+                }
                 dest[j] = read_src(i)?;
                 i += 1;
                 j += 1;
@@ -330,6 +355,9 @@ fn decompress_file_data(src: &[u8], file_name: &str) -> Result<Vec<u8>, WadError
             k -= 1;
             let counter = (tmp3 as usize) + ((f & 0x0C) << 6) + 4;
             for _ in 0..counter + 1 {
+                if j >= dest.len() {
+                    return Err(WadError::DecompressOOB);
+                }
                 dest[j] = *dest.get(k as usize).ok_or(WadError::DecompressOOB)?;
                 k += 1;
                 j += 1;
@@ -344,6 +372,9 @@ fn decompress_file_data(src: &[u8], file_name: &str) -> Result<Vec<u8>, WadError
             }
             while counter != 0 {
                 counter -= 1;
+                if j >= dest.len() {
+                    return Err(WadError::DecompressOOB);
+                }
                 dest[j] = read_src(i)?;
                 i += 1;
                 j += 1;
@@ -367,6 +398,25 @@ mod tests {
         assert!(decompress_file_data(&[], "test").is_err());
         // Ссылка в пустое окно — ошибка, не паника
         assert!(decompress_file_data(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00], "test").is_err());
+    }
+
+    #[test]
+    fn decompress_destination_overflow_is_error_not_panic() {
+        // decsize = 1, но ветка 0xE0 пишет 4 литерала: Java бросил бы AIOOBE
+        // на dest[j], Rust раньше паниковал на индексации.
+        assert!(matches!(
+            decompress_file_data(&stream(1, &[0xE0, b'A', b'B', b'C', b'D']), "test"),
+            Err(WadError::DecompressOOB)
+        ));
+        // То же для ссылки в окно за пределом dest: 4 литерала помещаются,
+        // затем короткая ссылка пишет ещё 3 байта в буфер длиной 4.
+        assert!(matches!(
+            decompress_file_data(
+                &stream(4, &[0xE0, b'A', b'B', b'C', b'D', 0x00, 0x03]),
+                "test"
+            ),
+            Err(WadError::DecompressOOB)
+        ));
     }
 
     #[test]
@@ -560,12 +610,19 @@ mod tests {
         std::fs::write(&path, synthetic_wad()).unwrap();
 
         let wad = WadFile::open(&path).unwrap();
+        // Java сводит разделители к File.separator: на Windows ключи с '\'.
+        let sep = std::path::MAIN_SEPARATOR;
+        let expected = [
+            "a.txt".to_string(),
+            format!("Sub{sep}b.txt"),
+            format!("Sub{sep}c.txt"),
+        ];
         let names: Vec<&str> = wad.wad_file_entries().collect();
-        assert_eq!(names, vec!["a.txt", "Sub/b.txt", "Sub/c.txt"]);
+        assert_eq!(names, expected.iter().map(String::as_str).collect::<Vec<_>>());
         assert_eq!(wad.wad_file_entry_count(), 3);
-        assert_eq!(wad.get_file_data("a.txt").unwrap(), b"one");
-        assert_eq!(wad.get_file_data("Sub/b.txt").unwrap(), b"two");
-        assert_eq!(wad.get_file_data("Sub/c.txt").unwrap(), b"three");
+        assert_eq!(wad.get_file_data(&expected[0]).unwrap(), b"one");
+        assert_eq!(wad.get_file_data(&expected[1]).unwrap(), b"two");
+        assert_eq!(wad.get_file_data(&expected[2]).unwrap(), b"three");
 
         std::fs::remove_dir_all(&dir).ok();
     }

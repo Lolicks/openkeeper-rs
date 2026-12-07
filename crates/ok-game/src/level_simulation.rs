@@ -138,9 +138,12 @@ impl LevelSimulation {
                     world.tick_research_logic(kwd, time, tpf, &mut self.room_rng);
                 } else {
                     world.tick_level_logic(kwd, time, tpf, &mut self.room_rng);
-                    // GameLoopManager: GraveyardSystem идёт сразу после
-                    // DeathSystem, внутри мирового такта она должна видеть
-                    // тела, у которых в этом такте истёк срок распада.
+                    // TODO(D-аудит 2): в Java `GraveyardSystem` стоит сразу
+                    // после `DeathSystem` (GameLoopManager.java:156-158). Здесь
+                    // она тикает после всего `tick_level_logic`, поэтому видит
+                    // тела после AI/ловушек/выстрелов. Точный перенос — вызов
+                    // внутри `tick_level_logic` рядом с `tick_death`
+                    // (world/research_work.rs, вне файлов этой правки).
                     world.tick_graveyard(kwd);
                 }
                 // `GameController.processTick`: после мировой логики идут
@@ -152,7 +155,12 @@ impl LevelSimulation {
                 if self.falls {
                     world.tick_creature_fall(kwd, tpf);
                 }
+                // `GameLoopManager` кладёт в steering-`GameLogicManager` сначала
+                // `MovementSystem`, затем `PossessedMovementSystem`. Первый
+                // пропускает вселённых существ, поэтому их двигает второй —
+                // сразу после обычного руления, в том же такте.
                 world.tick_creature_steering(kwd, tpf);
+                world.tick_possessed(kwd, tpf);
                 world.tick_chicken_steering(kwd, tpf);
             }
         }
@@ -306,6 +314,73 @@ mod tests {
                 text_id: 42,
                 trigger_id: 2
             }]
+        );
+    }
+
+    /// Ровная карта 4x3 из земли игрока 3 для проверки фазы `Steering`.
+    fn flat_world() -> (KwdFile, World) {
+        use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+        use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, Tile};
+
+        let tiles = (0..3u16)
+            .flat_map(|_| {
+                (0..4u16).map(|_| Tile {
+                    terrain_id: 1,
+                    player_id: 3,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                })
+            })
+            .collect();
+        let kwd = KwdFile {
+            map: Some(GameMap {
+                width: 4,
+                height: 3,
+                tiles,
+            }),
+            terrain_tiles: Some(
+                [(
+                    1,
+                    Terrain {
+                        terrain_id: 1,
+                        flags: terrain_flag::OWNABLE,
+                        ..Terrain::default()
+                    },
+                )]
+                .into(),
+            ),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[3]).expect("world");
+        (kwd, world)
+    }
+
+    /// `MovementSystem` пропускает вселённое существо, поэтому фаза
+    /// `Steering` обязана сразу за ним вызывать `PossessedMovementSystem`
+    /// (`GameLoopManager.java:216-218`), иначе существо не двигается.
+    #[test]
+    fn possessed_creature_moves_in_steering_phase() {
+        let (kwd, mut world) = flat_world();
+        let id = world.push_test_creature([1.0, 1.0], 3, false, true);
+        assert!(world.set_possessed_movement(id, [1.0, 0.0], 0.0, 1.0));
+        let mut simulation = LevelSimulation::research_only(&world, 0);
+
+        // Первый такт — логика: вселённое существо не двигается.
+        assert!(matches!(
+            simulation.step(&mut world, &kwd),
+            LevelPhase::Logic(_)
+        ));
+        assert!(
+            (world.creature(id).expect("creature").pose.position[0] - 1.0).abs() < 1e-6
+        );
+
+        // Второй такт — Steering: один шаг на 1/60 с.
+        assert_eq!(simulation.step(&mut world, &kwd), LevelPhase::Steering);
+        let expected = 1.0 + 1.0 / f32::from(STEERING_HZ);
+        let x = world.creature(id).expect("creature").pose.position[0];
+        assert!(
+            (x - expected).abs() < 1e-5,
+            "x={x}, expected={expected}: PossessedMovementSystem не тикает"
         );
     }
 }

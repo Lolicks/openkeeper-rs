@@ -572,12 +572,17 @@ fn read_level(header: &KwdHeader, r: &mut ByteReader) -> Result<LevelInfo, KwdEr
 
         // Пути относительные, расширение может отсутствовать (считаем .kwd)
         let path = path.replace('\\', "/");
-        let path = if path.len() >= 4 && &path[path.len() - 4..path.len() - 3] != "." {
-            format!("{path}.kwd")
-        } else if path.len() < 4 {
-            format!("{path}.kwd")
-        } else {
+        // Java (KwdFile.java:1228): `path.substring(length - 4, length - 3)` —
+        // четвёртый с конца СИМВОЛ (индексы UTF-16; для cp1252-строки это
+        // совпадает с chars()). Байтовый срез паниковал бы, попав внутрь
+        // многобайтового символа. Для строк короче 4 символов Java бросает
+        // StringIndexOutOfBoundsException; здесь осознанно дописываем ".kwd",
+        // сохраняя прежнее поведение парсера.
+        let chars: Vec<char> = path.chars().collect();
+        let path = if chars.len() >= 4 && chars[chars.len() - 4] == '.' {
             path
+        } else {
+            format!("{path}.kwd")
         };
 
         if id == MapDataType::GLOBALS {
@@ -662,6 +667,43 @@ impl GameMap {
             return None;
         }
         Some(&self.tiles[(y * self.width + x) as usize])
+    }
+}
+
+/// Слияние повторной секции-каталога по id.
+///
+/// Порт Java (`creatureSpells`/`effectElements`/`keeperSpells` в
+/// KwdFile.java:1734-1775, 1790-1831, 1924-1973): при повторной секции в лог
+/// пишется "Overrides ...!", после чего записи кладутся `put` в уже
+/// существующую коллекцию. Поэтому базовые записи сохраняются, а совпавший
+/// id перезаписывается новой записью.
+fn merge_map_by<K: Ord, V>(
+    slot: &mut Option<BTreeMap<K, V>>,
+    values: impl IntoIterator<Item = (K, V)>,
+) {
+    let map = slot.get_or_insert_with(BTreeMap::new);
+    for (id, value) in values {
+        map.insert(id, value);
+    }
+}
+
+/// Слияние повторной секции TRIGGERS по id.
+///
+/// Порт Java `triggers.put(trigger.getId(), trigger)` (KwdFile.java:2379-2874)
+/// в уже существующую `HashMap`: запись с тем же id заменяется, остальные
+/// сохраняются, новые добавляются. Порядок базовых записей не меняется.
+fn merge_triggers_by_id(
+    slot: &mut Option<Vec<triggers::Trigger>>,
+    values: Vec<triggers::Trigger>,
+) {
+    let list = slot.get_or_insert_with(Vec::new);
+    for trigger in values {
+        let id = trigger.id();
+        if let Some(existing) = list.iter_mut().find(|item| item.id() == id) {
+            *existing = trigger;
+        } else {
+            list.push(trigger);
+        }
     }
 }
 
@@ -769,7 +811,72 @@ impl KwdFile {
         })
     }
 
+    /// Порт `KwdFile.getRooms()` (KwdFile.java:3150-3158): значения каталога,
+    /// стабильно отсортированные по `order_in_editor` (`Room.compareTo`).
+    /// Порядок BTreeMap по id для редакторского порядка не годится.
+    pub fn get_rooms(&self) -> Vec<&catalog::Room> {
+        let mut rooms: Vec<&catalog::Room> = self
+            .rooms
+            .as_ref()
+            .map(|map| map.values().collect())
+            .unwrap_or_default();
+        rooms.sort_by_key(|room| room.order_in_editor);
+        rooms
+    }
+
+    /// Порт `KwdFile.getDoors()` (KwdFile.java:3171-3176): по `order_in_editor`.
+    pub fn get_doors(&self) -> Vec<&catalog2::Door> {
+        let mut doors: Vec<&catalog2::Door> = self
+            .doors
+            .as_ref()
+            .map(|map| map.values().collect())
+            .unwrap_or_default();
+        doors.sort_by_key(|door| door.order_in_editor);
+        doors
+    }
+
+    /// Порт `KwdFile.getTraps()` (KwdFile.java:3198-3203): по `order_in_editor`.
+    pub fn get_traps(&self) -> Vec<&catalog2::Trap> {
+        let mut traps: Vec<&catalog2::Trap> = self
+            .traps
+            .as_ref()
+            .map(|map| map.values().collect())
+            .unwrap_or_default();
+        traps.sort_by_key(|trap| trap.order_in_editor);
+        traps
+    }
+
+    /// Порт `KwdFile.getKeeperSpells()` (KwdFile.java:3160-3165): по
+    /// `order_in_editor`.
+    pub fn get_keeper_spells(&self) -> Vec<&catalog2::KeeperSpell> {
+        let mut spells: Vec<&catalog2::KeeperSpell> = self
+            .keeper_spells
+            .as_ref()
+            .map(|map| map.values().collect())
+            .unwrap_or_default();
+        spells.sort_by_key(|spell| spell.order_in_editor);
+        spells
+    }
+
+    /// Порт `KwdFile.getShots()` (KwdFile.java:3178-3183): по `shot_id`
+    /// (`Shot.compareTo`). BTreeMap уже упорядочен по ключу-`shot_id`;
+    /// сортировка оставлена явно, чтобы контракт не зависел от реализации.
+    pub fn get_shots(&self) -> Vec<&catalog2::Shot> {
+        let mut shots: Vec<&catalog2::Shot> = self
+            .shots
+            .as_ref()
+            .map(|map| map.values().collect())
+            .unwrap_or_default();
+        shots.sort_by_key(|shot| shot.shot_id);
+        shots
+    }
+
     /// Порт `KwdFile.readFileContents(ISeekableResourceReader)`.
+    ///
+    /// Повторные секции-каталоги сливаются в существующие коллекции
+    /// (см. `merge_map_by` / `merge_triggers_by_id`), как Java делает
+    /// `put`/`add` в уже созданную коллекцию: базовые записи сохраняются,
+    /// совпавшие id перезаписываются.
     fn read_file_contents(&mut self, r: &mut ByteReader) -> Result<(), KwdError> {
         while r.remaining() > 0 {
             let header = read_kwd_header(r)?;
@@ -874,7 +981,8 @@ impl KwdFile {
                     if self.triggers.is_some() {
                         warn!("Overrides triggers!");
                     }
-                    self.triggers = Some(triggers::read_triggers(&header, r)?);
+                    let read = triggers::read_triggers(&header, r)?;
+                    merge_triggers_by_id(&mut self.triggers, read);
                 }
                 MapDataType::SHOTS => {
                     if self.shots.is_some() {
@@ -911,22 +1019,21 @@ impl KwdFile {
                         warn!("Overrides creature spells!");
                     }
                     let list = catalog2::read_creature_spells(&header, r)?;
-                    let mut map = BTreeMap::new();
-                    for spell in list {
-                        map.insert(spell.creature_spell_id, spell);
-                    }
-                    self.creature_spells = Some(map);
+                    merge_map_by(
+                        &mut self.creature_spells,
+                        list.into_iter().map(|spell| (spell.creature_spell_id, spell)),
+                    );
                 }
                 MapDataType::EFFECT_ELEMENTS => {
                     if self.effect_elements.is_some() {
                         warn!("Overrides effect elements!");
                     }
                     let list = catalog2::read_effect_elements(&header, r)?;
-                    let mut map = BTreeMap::new();
-                    for element in list {
-                        map.insert(element.effect_element_id, element);
-                    }
-                    self.effect_elements = Some(map);
+                    merge_map_by(
+                        &mut self.effect_elements,
+                        list.into_iter()
+                            .map(|element| (element.effect_element_id, element)),
+                    );
                 }
                 MapDataType::EFFECTS => {
                     if self.effects.is_some() {
@@ -943,11 +1050,10 @@ impl KwdFile {
                         warn!("Overrides keeper spells!");
                     }
                     let list = catalog2::read_keeper_spells(&header, r)?;
-                    let mut map = BTreeMap::new();
-                    for spell in list {
-                        map.insert(spell.keeper_spell_id, spell);
-                    }
-                    self.keeper_spells = Some(map);
+                    merge_map_by(
+                        &mut self.keeper_spells,
+                        list.into_iter().map(|spell| (spell.keeper_spell_id, spell)),
+                    );
                 }
                 MapDataType::VARIABLES => {
                     if !self.vars.variables.is_empty() {
@@ -1315,5 +1421,255 @@ mod tests {
         assert_eq!(0xFFu8 & things::thing_creature_flag2::MASK, 0x0F);
         assert_eq!(0xFFFFu16 & things::action_point_flag::MASK, 0x7D);
         assert_eq!(u32::MAX & things::camera_flag::MASK, 0xFF);
+    }
+
+    // --- Слияние повторных секций (override) ------------------------------
+
+    /// Собирает секцию обычного каталога из готовых записей фиксированного
+    /// размера. `push_section`/`default_payload` дают корректные заголовок и
+    /// itemSize.
+    fn catalog_section(id: MapDataType, records: &[Vec<u8>]) -> Vec<u8> {
+        let record_size = records.first().map_or(0, Vec::len);
+        let mut data = Vec::with_capacity(record_size * records.len());
+        for record in records {
+            assert_eq!(record.len(), record_size, "records must share a size");
+            data.extend_from_slice(record);
+        }
+        let payload = default_payload(records.len() as u32, data.len() as u32);
+        let mut out = Vec::new();
+        push_section(&mut out, id.0, &payload, &data);
+        out
+    }
+
+    fn creature_spell_record(id: u8, shot_data1: u32) -> Vec<u8> {
+        // 266 байтов; shotData1 @200, creatureSpellId @230.
+        let mut record = vec![0u8; 266];
+        record[200..204].copy_from_slice(&shot_data1.to_le_bytes());
+        record[230] = id;
+        record
+    }
+
+    fn effect_element_record(id: u16, next_effect_id: u16) -> Vec<u8> {
+        // 182 байта; effectElementId @160, nextEffectId @180.
+        let mut record = vec![0u8; 182];
+        record[160..162].copy_from_slice(&id.to_le_bytes());
+        record[180..182].copy_from_slice(&next_effect_id.to_le_bytes());
+        record
+    }
+
+    fn keeper_spell_record(id: u8, shot_data1: i32) -> Vec<u8> {
+        // 406 байтов; shotData1 @208, keeperSpellId @238.
+        let mut record = vec![0u8; 406];
+        record[208..212].copy_from_slice(&shot_data1.to_le_bytes());
+        record[238] = id;
+        record
+    }
+
+    fn trigger_section(entries: &[(u16, u16)]) -> Vec<u8> {
+        let mut data = Vec::new();
+        for (id, id_next) in entries {
+            data.extend_from_slice(&triggers::TRIGGER_GENERIC.to_le_bytes());
+            data.extend_from_slice(&16u32.to_le_bytes()); // размер тела
+            let mut body = [0u8; 16];
+            body[8..10].copy_from_slice(&id.to_le_bytes());
+            body[10..12].copy_from_slice(&id_next.to_le_bytes());
+            // body[14] = triggerType (0 = NONE), body[15] = repeatTimes.
+            data.extend_from_slice(&body);
+        }
+        let payload = default_payload(entries.len() as u32, data.len() as u32);
+        let mut out = Vec::new();
+        push_section(&mut out, MapDataType::TRIGGERS.0, &payload, &data);
+        out
+    }
+
+    #[test]
+    fn repeated_creature_spells_merge_by_id() {
+        let mut bytes = catalog_section(
+            MapDataType::CREATURE_SPELLS,
+            &[creature_spell_record(1, 10), creature_spell_record(2, 20)],
+        );
+        bytes.extend(catalog_section(
+            MapDataType::CREATURE_SPELLS,
+            &[creature_spell_record(2, 99)],
+        ));
+
+        let kwd = parse(&bytes);
+        let spells = kwd.creature_spells.expect("creature spells");
+        assert_eq!(spells.len(), 2, "базовые записи не должны теряться");
+        assert_eq!(spells.get(&1).expect("id 1").shot_data1, 10);
+        assert_eq!(spells.get(&2).expect("id 2").shot_data1, 99, "override");
+    }
+
+    #[test]
+    fn repeated_effect_elements_merge_by_id() {
+        let mut bytes = catalog_section(
+            MapDataType::EFFECT_ELEMENTS,
+            &[effect_element_record(1, 10), effect_element_record(2, 20)],
+        );
+        bytes.extend(catalog_section(
+            MapDataType::EFFECT_ELEMENTS,
+            &[effect_element_record(2, 99)],
+        ));
+
+        let kwd = parse(&bytes);
+        let elements = kwd.effect_elements.expect("effect elements");
+        assert_eq!(elements.len(), 2, "базовые записи не должны теряться");
+        assert_eq!(elements.get(&1).expect("id 1").next_effect_id, 10);
+        assert_eq!(
+            elements.get(&2).expect("id 2").next_effect_id,
+            99,
+            "override"
+        );
+    }
+
+    #[test]
+    fn repeated_keeper_spells_merge_by_id() {
+        let mut bytes = catalog_section(
+            MapDataType::KEEPER_SPELLS,
+            &[keeper_spell_record(1, 10), keeper_spell_record(2, 20)],
+        );
+        bytes.extend(catalog_section(
+            MapDataType::KEEPER_SPELLS,
+            &[keeper_spell_record(2, 99)],
+        ));
+
+        let kwd = parse(&bytes);
+        let spells = kwd.keeper_spells.expect("keeper spells");
+        assert_eq!(spells.len(), 2, "базовые записи не должны теряться");
+        assert_eq!(spells.get(&1).expect("id 1").shot_data1, 10);
+        assert_eq!(spells.get(&2).expect("id 2").shot_data1, 99, "override");
+    }
+
+    #[test]
+    fn repeated_triggers_merge_by_id() {
+        let mut bytes = trigger_section(&[(1, 100), (2, 100)]);
+        bytes.extend(trigger_section(&[(2, 200), (3, 300)]));
+
+        let kwd = parse(&bytes);
+        let triggers = kwd.triggers.expect("triggers");
+        assert_eq!(triggers.len(), 3, "базовые триггеры не должны теряться");
+        assert_eq!(
+            triggers.iter().map(|t| t.id()).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "порядок первого вхождения сохраняется, новые — в конец"
+        );
+        match &triggers[1] {
+            triggers::Trigger::Generic(t) => assert_eq!(t.common.id_next, 200),
+            other => panic!("expected generic trigger, got {other:?}"),
+        }
+    }
+
+    // --- Порядок каталогов, как в Java getRooms()/getDoors()/... ---------
+
+    #[test]
+    fn catalog_accessors_use_editor_order() {
+        let mut kwd = KwdFile::default();
+
+        let mut rooms = BTreeMap::new();
+        for (id, order) in [(10u8, 30u8), (20, 10), (30, 20)] {
+            rooms.insert(
+                id,
+                catalog::Room {
+                    room_id: id,
+                    order_in_editor: order,
+                    ..Default::default()
+                },
+            );
+        }
+        kwd.rooms = Some(rooms);
+
+        let mut doors = BTreeMap::new();
+        for (id, order) in [(4u8, 40u8), (2, 20), (9, 10)] {
+            doors.insert(
+                id,
+                catalog2::Door {
+                    door_id: id,
+                    order_in_editor: order,
+                    ..Default::default()
+                },
+            );
+        }
+        kwd.doors = Some(doors);
+
+        let mut traps = BTreeMap::new();
+        for (id, order) in [(7u8, 70u8), (5, 50), (6, 60)] {
+            traps.insert(
+                id,
+                catalog2::Trap {
+                    trap_id: id,
+                    order_in_editor: order,
+                    ..Default::default()
+                },
+            );
+        }
+        kwd.traps = Some(traps);
+
+        let mut keeper_spells = BTreeMap::new();
+        for (id, order) in [(3u8, 33u8), (1, 11), (2, 22)] {
+            keeper_spells.insert(
+                id,
+                catalog2::KeeperSpell {
+                    keeper_spell_id: id,
+                    order_in_editor: order,
+                    ..Default::default()
+                },
+            );
+        }
+        kwd.keeper_spells = Some(keeper_spells);
+
+        let mut shots = BTreeMap::new();
+        for id in [5u8, 1, 3] {
+            shots.insert(
+                id,
+                catalog2::Shot {
+                    shot_id: id,
+                    ..Default::default()
+                },
+            );
+        }
+        kwd.shots = Some(shots);
+
+        assert_eq!(
+            kwd.get_rooms()
+                .iter()
+                .map(|r| r.room_id)
+                .collect::<Vec<_>>(),
+            vec![20, 30, 10]
+        );
+        assert_eq!(
+            kwd.get_doors()
+                .iter()
+                .map(|d| d.door_id)
+                .collect::<Vec<_>>(),
+            vec![9, 2, 4]
+        );
+        assert_eq!(
+            kwd.get_traps()
+                .iter()
+                .map(|t| t.trap_id)
+                .collect::<Vec<_>>(),
+            vec![5, 6, 7]
+        );
+        assert_eq!(
+            kwd.get_keeper_spells()
+                .iter()
+                .map(|s| s.keeper_spell_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            kwd.get_shots().iter().map(|s| s.shot_id).collect::<Vec<_>>(),
+            vec![1, 3, 5]
+        );
+    }
+
+    #[test]
+    fn missing_catalogs_yield_empty_accessors() {
+        let kwd = KwdFile::default();
+        assert!(kwd.get_rooms().is_empty());
+        assert!(kwd.get_doors().is_empty());
+        assert!(kwd.get_traps().is_empty());
+        assert!(kwd.get_keeper_spells().is_empty());
+        assert!(kwd.get_shots().is_empty());
     }
 }

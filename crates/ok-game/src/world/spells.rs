@@ -31,6 +31,7 @@ use ok_assets::kwd::KwdFile;
 use super::events::{GameEvent, GameEventType, ThingFlag};
 use super::{World, WorldBannerId, WorldCreatureId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
 use crate::keeper::Keeper;
+use crate::movement::position_tile;
 use crate::navigation::Point;
 
 /// Почему `KeeperSpellCastValidator.isValidCast`/`isRecharged` отклонили каст.
@@ -76,6 +77,10 @@ impl KeeperSpellCastFailure {
 /// `IS_HORNY`). В Rust куры не являются `WorldCreature`, поэтому флаг
 /// передаётся вызывающим кодом; для существ мира его заполняет
 /// [`World::keeper_spell_target`].
+///
+/// `tile` — тайл цели: `GameWorldController.castKeeperSpell` при
+/// `target != null` заменяет им тайл каста до `checkCastRule`. Для существ
+/// мира его заполняет [`World::keeper_spell_target`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeeperSpellTarget {
     /// Цель — существо (`creature != null`).
@@ -86,6 +91,8 @@ pub struct KeeperSpellTarget {
     pub chicken: bool,
     /// `Creature.CreatureFlag.IS_HORNY`.
     pub horny: bool,
+    /// Тайл цели (`entityPositionLookup.getEntityLocation(target)`).
+    pub tile: Option<Point>,
 }
 
 impl KeeperSpellTarget {
@@ -95,6 +102,7 @@ impl KeeperSpellTarget {
         owner_id: None,
         chicken: false,
         horny: false,
+        tile: None,
     };
 
     /// Цель — обычное существо хранителя `owner_id`.
@@ -104,6 +112,7 @@ impl KeeperSpellTarget {
             owner_id: Some(owner_id),
             chicken: false,
             horny: false,
+            tile: None,
         }
     }
 }
@@ -190,6 +199,7 @@ impl World {
             // В порте куры — отдельный тип (`WorldObjectId`), не WorldCreature.
             chicken: false,
             horny,
+            tile: position_tile(creature.pose.position),
         })
     }
 
@@ -306,8 +316,16 @@ impl World {
         let keeper = self
             .keeper(player_id)
             .ok_or(KeeperSpellCastFailure::UnknownKeeper)?;
+        // `castKeeperSpell`: при наличии цели `mapTile` берётся из позиции
+        // цели (`entityPositionLookup.getEntityLocation(target)`), а не из
+        // переданного тайла каста.
+        let rule_tile = if target.creature {
+            target.tile.unwrap_or(tile)
+        } else {
+            tile
+        };
         let tile_state = self
-            .tile(tile.0, tile.1)
+            .tile(rule_tile.0, rule_tile.1)
             .ok_or(KeeperSpellCastFailure::UnknownTile)?;
 
         // `getSpellControl().getTypes().get(...) && isDiscovered()`.
@@ -647,6 +665,41 @@ mod tests {
         assert!(world
             .check_keeper_spell_cast(&kwd, 3, 2, (2, 2), KeeperSpellTarget::creature(4), 0.0)
             .is_err());
+    }
+
+    /// `GameWorldController.castKeeperSpell`: при цели-существе `checkCastRule`
+    /// проверяет тайл цели, а не тайл каста.
+    #[test]
+    fn cast_rule_uses_target_tile_when_target_is_creature() {
+        let (mut world, mut kwd) = world_with_spells();
+        kwd.keeper_spells
+            .as_mut()
+            .unwrap()
+            .get_mut(&2)
+            .unwrap()
+            .cast_rule = KeeperSpellCastRule::OwnLand.value();
+        // Тайл каста чужой, тайл цели свой — каст разрешён.
+        world.tile_mut(2, 2).unwrap().owner_id = 4;
+        world.tile_mut(4, 4).unwrap().owner_id = 3;
+        let target = KeeperSpellTarget {
+            tile: Some((4, 4)),
+            ..KeeperSpellTarget::creature(3)
+        };
+        assert!(world
+            .check_keeper_spell_cast(&kwd, 3, 2, (2, 2), target, 0.0)
+            .is_ok());
+
+        // Тайл каста свой, тайл цели чужой — отклонено.
+        let target = KeeperSpellTarget {
+            tile: Some((2, 2)),
+            ..KeeperSpellTarget::creature(3)
+        };
+        assert_eq!(
+            world
+                .check_keeper_spell_cast(&kwd, 3, 2, (4, 4), target, 0.0)
+                .unwrap_err(),
+            KeeperSpellCastFailure::CastRule
+        );
     }
 
     #[test]

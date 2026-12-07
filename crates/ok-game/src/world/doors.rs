@@ -71,8 +71,8 @@ pub struct WorldDoor {
     pub locked: bool,
     pub blueprint: bool,
     /// Порт `DoorViewState.open`: дверь открыта, пока на её тайле стоит
-    /// существо её владельца (`DoorViewSystem`). Логика проходимости читает
-    /// это поле в `blocking_door` (аудит: open-состояние в блокировке пути).
+    /// существо её владельца (`DoorViewSystem`). Только представление:
+    /// `blocking_door`/навигация это поле не читают, как в Java.
     pub open: bool,
     /// Время логики, когда `open` последний раз менялось; `None` — дверь
     /// ещё в начальной позе.
@@ -284,17 +284,16 @@ impl World {
         self.health_time
     }
 
-    /// `PositionSystem.getBlockingDoor` с учётом open-состояния: открытая
-    /// дверь не блокирует путь. Запертая дверь всегда закрыта
-    /// (`GameWorldController.interact` закрывает её при запирании), поэтому
-    /// проверка замка идёт первой.
+    /// `PositionSystem.getBlockingDoor`: `open` не учитывается вовсе — это
+    /// визуальное состояние (`DoorViewState`, `DoorViewSystem`: «we don't
+    /// really care in logic that is the door open or not»). Блокируют
+    /// только запертая дверь и дверь чужого владельца. Запертая дверь всегда
+    /// закрыта (`GameWorldController.interact` закрывает её при запирании),
+    /// поэтому проверка замка идёт первой.
     pub fn blocking_door(&self, point: Point, player_id: u8) -> Option<WorldDoorId> {
         let (id, door) = self.doors_at(point).find(|(_, door)| !door.blueprint)?;
         if door.locked {
             return Some(id);
-        }
-        if door.open {
-            return None;
         }
         (door.owner_id != player_id).then_some(id)
     }
@@ -532,7 +531,7 @@ mod tests {
     use ok_assets::kwd::things::{CreatureThing, KeeperCreature, Thing};
     use ok_assets::kwd::{BridgeTerrainType, GameMap, Tile};
 
-    use crate::navigation::{get_cost, Navigable, PathFinder, DEFAULT_COST, DOOR_COST};
+    use crate::navigation::{get_cost, Navigable, PathFinder, DOOR_COST};
     use crate::world::NEUTRAL_PLAYER_ID;
 
     const ROCK: u8 = 1;
@@ -870,10 +869,11 @@ mod tests {
         assert!(!world.toggle_door_lock(blueprint, PLAYER));
     }
 
-    /// Аудит: open-состояние участвует в блокировке пути. Открытая дверь не
-    /// блокирует никого и стоит `DEFAULT_COST`; запертая блокирует всех.
+    /// Java `PositionSystem.getBlockingDoor` состояние open не читает:
+    /// открытая чужая дверь по-прежнему блокирует путь (`DOOR_COST` /
+    /// недостижима), своя открытая — нет; запертая блокирует всех.
     #[test]
-    fn open_door_does_not_block_path_or_add_door_cost() {
+    fn open_door_blocks_foreign_path_but_not_owner() {
         let (kwd, mut world, id) = door_world_with_creature(PLAYER, (2, 1));
         let breaker = Navigable {
             owner_id: 4,
@@ -886,6 +886,7 @@ mod tests {
         };
 
         assert_eq!(world.blocking_door((2, 1), 4), Some(id));
+        assert_eq!(world.blocking_door((2, 1), PLAYER), None);
         assert_eq!(
             get_cost(&world, &kwd, &breaker, Some((1, 1)), (2, 1), false),
             Some(DOOR_COST)
@@ -894,18 +895,113 @@ mod tests {
 
         advance_doors(&mut world, 1.0);
         assert!(world.door(id).unwrap().open);
-        assert_eq!(world.blocking_door((2, 1), 4), None);
+        // Открытая чужая дверь блокирует: open — только представление.
+        assert_eq!(world.blocking_door((2, 1), 4), Some(id));
+        assert_eq!(world.blocking_door((2, 1), PLAYER), None);
         assert_eq!(
             get_cost(&world, &kwd, &breaker, Some((1, 1)), (2, 1), false),
-            Some(DEFAULT_COST)
+            Some(DOOR_COST)
         );
         world.begin_navigation_tick();
-        assert!(PathFinder::new(&world, &kwd, walker).is_reachable((1, 1), (2, 1)));
+        assert!(!PathFinder::new(&world, &kwd, walker).is_reachable((1, 1), (2, 1)));
 
         // Замок важнее open: запертая дверь блокирует всех.
         assert!(world.toggle_door_lock(id, PLAYER));
         world.door_mut(id).unwrap().open = true;
         assert_eq!(world.blocking_door((2, 1), 4), Some(id));
         assert_eq!(world.blocking_door((2, 1), PLAYER), Some(id));
+    }
+
+    /// Мир 5×3 с дверью (2, 1) владельца `PLAYER` и существом-наблюдателем
+    /// `PLAYER` на ней же (`distanceCanSee` = 2). `open` открывает дверь
+    /// штатным `DoorViewSystem` (своё существо на тайле).
+    fn fog_world_with_door(door_flags: u32, open: bool) -> (KwdFile, World) {
+        let mut kwd = door_kwd(door_flags, &[(2, 0), (2, 2)]);
+        kwd.creatures = Some(
+            [(
+                CREATURE_ID,
+                Creature {
+                    creature_id: CREATURE_ID,
+                    attributes: CreatureAttributes {
+                        hp: 100,
+                        speed: 1.0,
+                        distance_can_see: 2.0,
+                        ..CreatureAttributes::default()
+                    },
+                    ..Creature::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        kwd.things = Some(vec![Thing::KeeperCreature(KeeperCreature {
+            player_id: PLAYER,
+            base: CreatureThing {
+                pos_x: 2,
+                pos_y: 1,
+                creature_id: CREATURE_ID,
+                level: 1,
+                initial_health: 100,
+                ..CreatureThing::default()
+            },
+            ..KeeperCreature::default()
+        })]);
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        world
+            .insert_door(&kwd, (2, 1), DOOR_ID, PLAYER, false, false)
+            .expect("door");
+        if open {
+            advance_doors(&mut world, 1.0);
+            assert!(world.doors_at((2, 1)).next().unwrap().1.open);
+        }
+        (kwd, world)
+    }
+
+    fn explored_tiles(world: &World) -> usize {
+        (0..world.width)
+            .flat_map(|x| (0..world.height).map(move |y| (x, y)))
+            .filter(|&(x, y)| world.is_explored(x, y))
+            .count()
+    }
+
+    /// Включить туман, стереть начальное раскрытие и обновить только из
+    /// существ-наблюдателей.
+    fn explored_after_observer_update(kwd: &KwdFile, world: &mut World) -> usize {
+        world.enable_fog_of_war(kwd, PLAYER);
+        world.fog_of_war_mut().expect("fog").clear();
+        world.update_fog_of_war(kwd);
+        explored_tiles(world)
+    }
+
+    /// Java `FogOfWarController.updateCreatureVision` пропускает наблюдателя
+    /// только на тайле из `closedDoorTiles` (`!DoorViewState.open`); открытая
+    /// дверь обзор не отнимает.
+    #[test]
+    fn fog_skips_observer_on_closed_door_and_keeps_open_door_vision() {
+        let (kwd, mut world) = fog_world_with_door(0, false);
+        assert_eq!(
+            explored_after_observer_update(&kwd, &mut world),
+            0,
+            "закрытая дверь: наблюдатель пропущен"
+        );
+
+        let (kwd, mut world) = fog_world_with_door(0, true);
+        assert!(
+            explored_after_observer_update(&kwd, &mut world) > 0,
+            "открытая дверь: наблюдатель видит"
+        );
+        assert!(world.is_explored(1, 1));
+    }
+
+    /// `closedDoorTiles` пополняется по `!open` без проверки `IS_BARRICADE`,
+    /// поэтому закрытая баррикада тоже скрывает наблюдателя, а открытая — нет.
+    #[test]
+    fn fog_skips_observer_on_closed_barricade_and_open_barricade_does_not() {
+        let (kwd, mut world) = fog_world_with_door(IS_BARRICADE, false);
+        assert_eq!(explored_after_observer_update(&kwd, &mut world), 0);
+
+        let (kwd, mut world) = fog_world_with_door(IS_BARRICADE, true);
+        assert!(explored_after_observer_update(&kwd, &mut world) > 0);
+        assert!(world.is_explored(1, 1));
     }
 }

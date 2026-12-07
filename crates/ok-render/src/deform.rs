@@ -429,6 +429,27 @@ impl Deformer {
     /// Порт `TerrainDeformer.deform`: двигает мировую позицию через поле.
     /// Позиции вне решётки (выше верха стены или за картой) не меняются.
     pub fn deform(&self, p: [f32; 3]) -> [f32; 3] {
+        self.deform_impl(p, None)
+    }
+
+    /// Порт `TerrainDeformer.deform(Vector3f, Vector3f)`: двигает позицию и
+    /// нормаль поверхности. Нормаль переносится обратно-транспонированной
+    /// матрицей Якоби поля и снова нормализуется.
+    pub fn deform_with_normal(
+        &self,
+        p: [f32; 3],
+        normal: [f32; 3],
+    ) -> ([f32; 3], [f32; 3]) {
+        let mut jacobian = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let position = self.deform_impl(p, Some(&mut jacobian));
+        (position, normal_through_jacobian(jacobian, normal))
+    }
+
+    /// Общая часть `deform`: заодно копит якобиан, если он нужен.
+    fn deform_impl(&self, p: [f32; 3], mut jacobian: Option<&mut [[f32; 3]; 3]>) -> [f32; 3] {
+        if let Some(j) = jacobian.as_deref_mut() {
+            *j = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        }
         if self.points_x < 2 || self.points_y < 2 {
             return p;
         }
@@ -457,18 +478,36 @@ impl Deformer {
             for a in 0..2 {
                 let lu = if a == 0 { 1.0 - fu } else { fu };
                 let lv = if b == 0 { 1.0 - fv } else { fv };
+                let du = if a == 0 { -1.0 } else { 1.0 };
+                let dv = if b == 0 { -1.0 } else { 1.0 };
                 for c in 0..2 {
                     let level = k0 + c;
                     if level < 1 || level > LEVELS {
                         continue; // Уровни-якоря не двигаются.
                     }
                     let lw = if c == 0 { 1.0 - fw } else { fw };
+                    let dw = if c == 0 { -1.0 } else { 1.0 };
                     let weight = lu * lv * lw;
                     let i = i0 + a;
                     let j = j0 + b;
                     let point = self.displacements[(j * self.points_x + i) * LEVELS + (level - 1)];
                     for k in 0..3 {
                         displacement[k] += weight * point[k];
+                    }
+                    if let Some(jacobian) = jacobian.as_deref_mut() {
+                        // d/dx = 2 d/du, d/dy = 2 d/dw, d/dz = 2 d/dv.
+                        let gx = 2.0 * du * lv * lw;
+                        let gy = 2.0 * lu * lv * dw;
+                        let gz = 2.0 * lu * dv * lw;
+                        jacobian[0][0] += gx * point[0];
+                        jacobian[0][1] += gy * point[0];
+                        jacobian[0][2] += gz * point[0];
+                        jacobian[1][0] += gx * point[1];
+                        jacobian[1][1] += gy * point[1];
+                        jacobian[1][2] += gz * point[1];
+                        jacobian[2][0] += gx * point[2];
+                        jacobian[2][1] += gy * point[2];
+                        jacobian[2][2] += gz * point[2];
                     }
                 }
             }
@@ -480,6 +519,59 @@ impl Deformer {
             p[2] + displacement[2],
         ]
     }
+}
+
+/// `inverse(transpose(jacobian)) * normal` с повторной нормализацией —
+/// ровно как `TerrainDeformer.deform(position, normal)`. Вырожденный
+/// якобиан оставляет нормаль как есть.
+fn normal_through_jacobian(jacobian: [[f32; 3]; 3], normal: [f32; 3]) -> [f32; 3] {
+    let inv = invert3(jacobian);
+    let [n0, n1, n2] = normal;
+    // (J^-1)^T * n: строка i — i-й столбец J^-1.
+    let mut result = [
+        inv[0][0] * n0 + inv[1][0] * n1 + inv[2][0] * n2,
+        inv[0][1] * n0 + inv[1][1] * n1 + inv[2][1] * n2,
+        inv[0][2] * n0 + inv[1][2] * n1 + inv[2][2] * n2,
+    ];
+    let length =
+        (result[0] * result[0] + result[1] * result[1] + result[2] * result[2]).sqrt();
+    if length > 1e-8 {
+        result[0] /= length;
+        result[1] /= length;
+        result[2] /= length;
+        result
+    } else {
+        normal
+    }
+}
+
+/// Обратная матрица 3×3 (метод присоединённой матрицы). Вырожденную
+/// матрицу возвращает единичной: нормаль тогда не меняется.
+fn invert3(m: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if det.abs() < 1e-8 {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let inv_det = 1.0 / det;
+    [
+        [
+            (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * inv_det,
+            (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv_det,
+            (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv_det,
+        ],
+        [
+            (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * inv_det,
+            (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv_det,
+            (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * inv_det,
+        ],
+        [
+            (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * inv_det,
+            (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv_det,
+            (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv_det,
+        ],
+    ]
 }
 
 /// Тайлы пинов раскрываются в 3 x 3 решёточных точки каждого тайла.
@@ -549,6 +641,18 @@ impl DeformVertex for crate::water::SurfaceVertex {
 pub fn deform_vertices<V: DeformVertex>(deformer: &Deformer, vertices: &mut [V]) {
     for vertex in vertices {
         vertex.set_position(deformer.deform(vertex.position()));
+    }
+}
+
+/// Порт деформации поверхности воды/лавы (`Water.createMesh`): поле
+/// сэмплируется на уровне пола (`WorldUtils.FLOOR_HEIGHT`), меняются только
+/// X и Z. Сама поверхность остаётся ровной — `wibble` не делает воду
+/// волнистой.
+pub fn deform_surface_xz<V: DeformVertex>(deformer: &Deformer, vertices: &mut [V]) {
+    for vertex in vertices {
+        let position = vertex.position();
+        let bank = deformer.deform([position[0], FLOOR_Y, position[2]]);
+        vertex.set_position([bank[0], position[1], bank[2]]);
     }
 }
 
@@ -773,5 +877,38 @@ mod tests {
         assert_eq!(TileShape::OFF_MAP.wibble_v, 0.094);
         assert_eq!(TileShape::OFF_MAP.lean_h, [0.0; 3]);
         assert_eq!(TileShape::OFF_MAP.lean_v, [0.0; 3]);
+    }
+
+    #[test]
+    fn water_surface_keeps_its_level_and_samples_the_floor() {
+        // `Water.createMesh`: поле сэмплируется на FLOOR_Y, меняются только
+        // X/Z; высота поверхности (WATER_LEVEL = 0.93) остаётся прежней.
+        let deformer = solid_wibble();
+        let surface_y = 0.93;
+        let mut vertices = [[1.0, surface_y, 1.0], [1.5, surface_y, 1.0]];
+        deform_surface_xz(&deformer, &mut vertices);
+
+        let bank = deformer.deform([1.0, FLOOR_Y, 1.0]);
+        close(vertices[0], [bank[0], surface_y, bank[2]]);
+        let edge = deformer.deform([1.5, FLOOR_Y, 1.0]);
+        close(vertices[1], [edge[0], surface_y, edge[2]]);
+        // Высота не изменилась даже там, где поле двигает Y.
+        assert_ne!(bank[1], FLOOR_Y);
+    }
+
+    #[test]
+    fn normal_follows_the_jacobian_and_stays_normalized() {
+        // Плоская карта (scale 0) не меняет ни позицию, ни нормаль.
+        let flat = Deformer::with_scale(3, 3, constant(TileShape::OFF_MAP), &DeformPins::new(), 0.0);
+        let (position, normal) = flat.deform_with_normal([1.0, 2.0, 1.0], [0.0, -1.0, 0.0]);
+        assert_eq!(position, [1.0, 2.0, 1.0]);
+        assert_eq!(normal, [0.0, -1.0, 0.0]);
+
+        // На деформированной карте нормаль остаётся единичной длины.
+        let deformer = solid_wibble();
+        let (_, normal) = deformer.deform_with_normal([1.0, 2.0, 1.0], [0.0, -1.0, 0.0]);
+        let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        assert!((length - 1.0).abs() < 1e-4, "{normal:?} len={length}");
+        assert!(normal[1].abs() > 1e-8);
     }
 }

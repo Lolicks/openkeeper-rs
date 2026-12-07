@@ -17,6 +17,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::ceiling;
 use crate::creature_view::{self, CreatureViews};
 use crate::cursor::{self, CursorKind, CursorManager};
 use crate::d3d9;
@@ -89,6 +90,12 @@ fn build_deformer(world: &ok_game::World, kwd: &KwdFile) -> Deformer {
     for door in world.doors() {
         let (x, y) = door.point;
         pins.add_door(i32::from(x), i32::from(y));
+    }
+    // Java `MapViewController.addRoomInstances`: `PillarPlacement` ->
+    // `deformer.setStraight` — точки тайлов-колонн не двигаются, чтобы
+    // прямые модели колонн стыковались со стенами.
+    for &(x, y) in &ceiling::pillar_tiles(world) {
+        pins.add_straight(i32::from(x), i32::from(y));
     }
     let tiles = |x: i32, y: i32| -> TileShape {
         let (Ok(tx), Ok(ty)) = (u16::try_from(x), u16::try_from(y)) else {
@@ -429,7 +436,12 @@ pub struct SceneBatch {
     pub double_sided: bool,
     /// Центр батча в мире — для сортировки Transparent far-to-near.
     pub(crate) center: [f32; 3],
+    /// Выделенный/помеченный тайл: аддитивный `TAG_OVERLAY` (TFACTOR).
     pub(crate) tagged: bool,
+    /// Готовая текстура (UnitFlower) — сцену не освещать.
+    pub(crate) unlit: bool,
+    /// Билборд поверх мира: `D3DRS_ZENABLE = FALSE` (UnitFlower).
+    pub(crate) no_depth_test: bool,
 }
 
 /// Порядок отрисовки батчей для jME-очередей: непрозрачные — как в сцене,
@@ -456,17 +468,49 @@ pub(crate) fn batch_draw_order(batches: &[SceneBatch], eye: [f32; 3]) -> Vec<usi
     order
 }
 
+/// Как применяется изгиб рельефа к группе вершин.
+///
+/// Java деформирует только terrain top/side, полы/стены комнат и дно
+/// водоёмов; у поверхности воды/лавы двигаются лишь X/Z
+/// (`Water.createMesh`). Существа, объекты, двери, ловушки, цветы и частицы
+/// через `TerrainDeformer` не проходят.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DeformKind {
+    /// Геометрия не деформируется.
+    None,
+    /// Полная 3D-деформация позиции вершины.
+    Full,
+    /// Поверхность воды/лавы: поле на `FLOOR_Y`, меняются только X/Z.
+    SurfaceXz,
+}
+
 /// Группа вершин до упаковки в батчи.
 struct SceneGroup {
     texture: Option<String>,
     alpha_blend: bool,
     alpha_additive: bool,
     double_sided: bool,
+    /// Выделенный/помеченный тайл: к освещённому цвету добавляется
+    /// `TAG_BASE`, а в рендере — аддитивный `TAG_OVERLAY`.
     tagged: bool,
+    /// Геометрия со своей готовой текстурой (UnitFlower) — сцену не освещать.
+    unlit: bool,
+    /// Билборд поверх мира (UnitFlower): `setDepthTest(false)` в Java.
+    no_depth_test: bool,
+    deform: DeformKind,
     vertices: Vec<Vertex>,
 }
 
-type BatchKey = (String, bool, bool, bool, bool);
+type BatchKey = (
+    String,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    DeformKind,
+);
 
 /// Аддитивное сложение `overlay` с цветом вершины (порт `TintOverlay`).
 fn tag_color_with(color: u32, overlay: u32) -> u32 {
@@ -1474,8 +1518,10 @@ fn collect_entity_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
 }
 
 /// Запечь освещение в вершинные цвета группы (fixed-function путь вместо
-/// `DkLighting/Vertex.vert`). Аддитивные батчи (пламя, эффекты) и tagged
-/// (у них цвет вершины не используется — ADD texturefactor) не трогаем.
+/// `DkLighting/Vertex.vert`). Аддитивные батчи (пламя, эффекты) и
+/// unlit-батчи (UnitFlower, готовая текстура) не трогаем. Tagged теперь
+/// освещается как обычный тайл — `TAG_BASE` добавляется позже
+/// (`add_tag_base`), а `TAG_OVERLAY` рисует аддитивная стадия TFACTOR.
 fn apply_lighting(
     vertices: &mut [Vertex],
     batches: &[SceneBatch],
@@ -1485,7 +1531,7 @@ fn apply_lighting(
 ) {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for batch in batches {
-        if batch.alpha_additive || batch.tagged || batch.count == 0 {
+        if batch.alpha_additive || batch.unlit || batch.count == 0 {
             continue;
         }
         let end = (batch.start + batch.count).min(vertices.len());
@@ -1750,6 +1796,30 @@ fn apply_lighting_slice(
     }
 }
 
+/// Порт `Tint` из `applyHighlight`: `TAG_BASE` прибавляется к освещённому
+/// цвету вершины (канал клампится). Делается после `apply_lighting`, чтобы
+/// не зависеть от источников. `TAG_OVERLAY` добавляет D3D9-стадия TFACTOR.
+fn add_tag_base(vertices: &mut [Vertex], batches: &[SceneBatch]) {
+    let base = TAG_TINT.base;
+    let base_r = ((base >> 16) & 0xff) as u32;
+    let base_g = ((base >> 8) & 0xff) as u32;
+    let base_b = (base & 0xff) as u32;
+    for batch in batches {
+        if !batch.tagged || batch.count == 0 {
+            continue;
+        }
+        let start = batch.start.min(vertices.len());
+        let end = (batch.start + batch.count).min(vertices.len());
+        for vertex in &mut vertices[start..end] {
+            let alpha = vertex.color & 0xff00_0000;
+            let red = (((vertex.color >> 16) & 0xff) as u32).saturating_add(base_r).min(255);
+            let green = (((vertex.color >> 8) & 0xff) as u32).saturating_add(base_g).min(255);
+            let blue = ((vertex.color & 0xff) as u32).saturating_add(base_b).min(255);
+            vertex.color = alpha | (red << 16) | (green << 8) | blue;
+        }
+    }
+}
+
 /// Пресет камеры GAME. Как в `PlayerCameraState.getCameraPresets`:
 /// более поздняя запись того же режима заменяет раннюю.
 fn game_camera_preset(kwd: &KwdFile) -> Option<CameraPreset> {
@@ -1900,6 +1970,7 @@ fn append_mesh(
     fallback_color: u32,
     textures: Option<&TextureCache>,
     tagged: bool,
+    deform: DeformKind,
     variant: TextureVariant,
     animation: Option<AnimatedTexture>,
 ) {
@@ -1908,20 +1979,21 @@ fn append_mesh(
         // Текстура группы должна быть в кеше EngineTextures.
         let tex_name = group_texture(group, variant, textures, animation);
         // Текстурные тайлы: белый diffuse (MODULATE затемнил бы текстуру);
-        // подсветка tagged/flash уже добавлена вызывающим в fallback_color
-        // для нетекстурных мешей.
+        // освещение и tag-тинт считаются позже в apply_lighting/add_tag_base.
         let color = if tex_name.is_some() {
             argb(255, 255, 255, 255)
         } else {
             fallback_color
         };
-        let tagged = tagged && tex_name.is_some();
         let key = (
             tex_name.clone().unwrap_or_default(),
             group.alpha_blend,
             group.alpha_additive,
             group.double_sided,
             tagged,
+            false,
+            false,
+            deform,
         );
         let group_idx = *index_by_key.entry(key).or_insert_with(|| {
             groups.push(SceneGroup {
@@ -1930,6 +2002,9 @@ fn append_mesh(
                 alpha_additive: group.alpha_additive,
                 double_sided: group.double_sided,
                 tagged,
+                unlit: false,
+                no_depth_test: false,
+                deform,
                 vertices: Vec::new(),
             });
             groups.len() - 1
@@ -1953,6 +2028,15 @@ fn append_mesh(
                 v: uv[1],
             });
         }
+    }
+}
+
+/// Применить изгиб рельефа к группе согласно её [`DeformKind`].
+fn deform_group(deformer: &Deformer, group: &mut SceneGroup) {
+    match group.deform {
+        DeformKind::None => {}
+        DeformKind::Full => deform::deform_vertices(deformer, &mut group.vertices),
+        DeformKind::SurfaceXz => deform::deform_surface_xz(deformer, &mut group.vertices),
     }
 }
 
@@ -2188,16 +2272,29 @@ fn append_flower(
     else {
         return;
     };
-    // `tagged` исключает цветок из освещения сцены; текстура уже содержит
-    // итоговый цвет (умножение на цвет игрока сделано при сборке).
-    let key = (texture.clone(), true, false, true, true);
+    // UnitFlower в Java: `setDepthTest(false)` и собственная текстура —
+    // сцену не освещать, поверх мира. Это отдельные флаги, а не `tagged`
+    // (tagged теперь только выделение тайла).
+    let key = (
+        texture.clone(),
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        DeformKind::None,
+    );
     let group_idx = *index_by_key.entry(key).or_insert_with(|| {
         groups.push(SceneGroup {
             texture: Some(texture),
             alpha_blend: true,
             alpha_additive: false,
             double_sided: true,
-            tagged: true,
+            tagged: false,
+            unlit: true,
+            no_depth_test: true,
+            deform: DeformKind::None,
             vertices: Vec::new(),
         });
         groups.len() - 1
@@ -2306,6 +2403,9 @@ fn append_effect_particles(
             particle.additive,
             true,
             false,
+            false,
+            false,
+            DeformKind::None,
         );
         let group_idx = *index_by_key.entry(key).or_insert_with(|| {
             groups.push(SceneGroup {
@@ -2314,6 +2414,9 @@ fn append_effect_particles(
                 alpha_additive: particle.additive,
                 double_sided: true,
                 tagged: false,
+                unlit: false,
+                no_depth_test: false,
+                deform: DeformKind::None,
                 vertices: Vec::new(),
             });
             groups.len() - 1
@@ -2602,6 +2705,7 @@ fn build_scene(
                         bed_color,
                         textures,
                         tagged,
+                        DeformKind::Full,
                         texture_variant,
                         None,
                     );
@@ -2642,6 +2746,7 @@ fn build_scene(
                     color,
                     textures,
                     tagged,
+                    DeformKind::Full,
                     texture_variant,
                     None,
                 );
@@ -2669,6 +2774,7 @@ fn build_scene(
                     color,
                     textures,
                     tagged,
+                    DeformKind::Full,
                     texture_variant,
                     None,
                 );
@@ -2776,6 +2882,7 @@ fn build_scene(
                                         color,
                                         textures,
                                         tagged,
+                                        DeformKind::Full,
                                         TextureVariant::Default,
                                         None,
                                     );
@@ -2804,6 +2911,7 @@ fn build_scene(
                 color,
                 textures,
                 tagged,
+                DeformKind::Full,
                 texture_variant,
                 None,
             );
@@ -2828,6 +2936,20 @@ fn build_scene(
                 let owner = player_color(room.owner_id);
                 let fallback = argb(owner[0], owner[1], owner[2], 255);
                 for piece in room_floor::build_floor(room, room_def) {
+                    // `RoomConstructor.hideUnexploredFloorTiles`: куски пола
+                    // невидимых тайлов не попадают в батч. Куски смещены не
+                    // больше чем на полтайла (или на целый тайл у ворот),
+                    // поэтому округление перевода даёт тайл куска.
+                    let px = piece.translation[0].round() as i32;
+                    let pz = piece.translation[2].round() as i32;
+                    if let (Ok(x), Ok(y)) = (u16::try_from(px), u16::try_from(pz)) {
+                        // Куски, чей перевод попадает вне комнаты (копии
+                        // ворот), привязаны в Java к тайлу-якорю — их не
+                        // отсекаем по округлённому тайлу.
+                        if room.coordinates.contains(&(x, y)) && !world.is_visible(x, y) {
+                            continue;
+                        }
+                    }
                     let Some(mesh) = meshes.get(&piece.model) else {
                         if missing_floor_models.insert(piece.model.clone()) {
                             log::warn!("пол комнаты: нет меша {}", piece.model);
@@ -2843,6 +2965,7 @@ fn build_scene(
                         fallback,
                         textures,
                         false,
+                        DeformKind::Full,
                         TextureVariant::Default,
                         None,
                     );
@@ -2892,6 +3015,11 @@ fn build_scene(
                     false,
                     false,
                     false,
+                    false,
+                    false,
+                    // `Water.createMesh`: поверхность деформируется только
+                    // по X/Z, высота остаётся WATER_LEVEL.
+                    DeformKind::SurfaceXz,
                 );
                 let group_idx = *index_by_key.entry(key).or_insert_with(|| {
                     groups.push(SceneGroup {
@@ -2900,6 +3028,9 @@ fn build_scene(
                         alpha_additive: false,
                         double_sided: false,
                         tagged: false,
+                        unlit: false,
+                        no_depth_test: false,
+                        deform: DeformKind::SurfaceXz,
                         vertices: Vec::new(),
                     });
                     groups.len() - 1
@@ -2947,6 +3078,10 @@ fn build_scene(
                         false,
                         false,
                         false,
+                        false,
+                        false,
+                        // Water surface: только X/Z (`Water.createMesh`).
+                        DeformKind::SurfaceXz,
                     );
                     let group_idx = *index_by_key.entry(key).or_insert_with(|| {
                         groups.push(SceneGroup {
@@ -2955,6 +3090,9 @@ fn build_scene(
                             alpha_additive: false,
                             double_sided: false,
                             tagged: false,
+                            unlit: false,
+                            no_depth_test: false,
+                            deform: DeformKind::SurfaceXz,
                             vertices: Vec::new(),
                         });
                         groups.len() - 1
@@ -3068,6 +3206,7 @@ fn build_scene(
                     argb(owner[0], owner[1], owner[2], 255),
                     textures,
                     false,
+                    DeformKind::None,
                     TextureVariant::Default,
                     texture_animation,
                 );
@@ -3167,6 +3306,7 @@ fn build_scene(
                     argb(owner[0], owner[1], owner[2], 255),
                     textures,
                     false,
+                    DeformKind::None,
                     TextureVariant::Default,
                     texture_animation,
                 );
@@ -3212,6 +3352,7 @@ fn build_scene(
                     argb(owner[0], owner[1], owner[2], 255),
                     textures,
                     false,
+                    DeformKind::None,
                     TextureVariant::Default,
                     texture_animation,
                 );
@@ -3245,6 +3386,7 @@ fn build_scene(
                         argb(255, 255, 255, 255),
                         textures,
                         false,
+                        DeformKind::None,
                         TextureVariant::Default,
                         texture_animation,
                     );
@@ -3281,7 +3423,16 @@ fn build_scene(
         .map(|t| t.has_frames("ktorch", torch_flame::FRAMES))
         .unwrap_or(false);
     let flame_group = if build_dynamic && flame_atlas {
-        let key = (torch_flame::ATLAS_NAME.to_string(), true, true, true, false);
+        let key = (
+            torch_flame::ATLAS_NAME.to_string(),
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            DeformKind::None,
+        );
         Some(*index_by_key.entry(key).or_insert_with(|| {
             groups.push(SceneGroup {
                 texture: Some(torch_flame::ATLAS_NAME.to_string()),
@@ -3290,6 +3441,9 @@ fn build_scene(
                 // `TorchControl`: `FaceCullMode.Off`.
                 double_sided: true,
                 tagged: false,
+                unlit: false,
+                no_depth_test: false,
+                deform: DeformKind::None,
                 vertices: Vec::new(),
             });
             groups.len() - 1
@@ -3299,7 +3453,18 @@ fn build_scene(
     };
     let mut torch_count = 0usize;
     if let Some(meshes) = meshes.as_deref_mut() {
-        for torch in torch::build(world, kwd) {
+        for mut torch in torch::build(world, kwd) {
+            // Java `attachTorchModel`: модель двигается через поле целиком
+            // (`deformer.deform(worldPosition)`), вершины не деформируются.
+            // Пламя — дочерний узел модели, значит едет вместе с ней.
+            if let Some(deformer) = deformer {
+                torch.position = deformer.deform(torch.position);
+            }
+            // Модели может не быть (`Room.torch` пуст) — свет уже собран
+            // отдельно, а модель и пламя в этом случае не рисуются.
+            if !torch.has_model() {
+                continue;
+            }
             torch_count += 1;
             if build_static {
                 let Some(mesh) = meshes.get(&torch.model) else {
@@ -3317,6 +3482,7 @@ fn build_scene(
                     argb(255, 255, 255, 255),
                     textures,
                     false,
+                    DeformKind::None,
                     TextureVariant::Default,
                     None,
                 );
@@ -3341,11 +3507,12 @@ fn build_scene(
     }
 
     prof_stage!("flame_end");
-    // U22/R27: изгиб рельефа. Применяется к собранной мировой геометрии до
-    // освещения, чтобы свет считался по деформированным позициям.
+    // U22/R27: изгиб рельефа. Java деформирует только terrain top/side,
+    // полы/стены комнат и дно водоёмов; поверхность воды/лавы — только по
+    // X/Z. Поэтому у каждой группы свой DeformKind.
     if let Some(deformer) = deformer {
         for group in groups.iter_mut() {
-            deform::deform_vertices(deformer, &mut group.vertices);
+            deform_group(deformer, group);
         }
     }
 
@@ -3388,12 +3555,17 @@ fn build_scene(
             double_sided: group.double_sided,
             center,
             tagged: group.tagged,
+            unlit: group.unlit,
+            no_depth_test: group.no_depth_test,
         });
     }
     prof_stage!("packing");
     // Освещение применяется к уже упакованному буферу: так его можно
     // ровно разделить между потоками (см. `apply_lighting`).
     apply_lighting(&mut vertices, &batches, fields, ambient, light_cache);
+    // Java `applyHighlight`: `TAG_BASE` добавляется к уже освещённому цвету
+    // вершины (аддитивный `Tint` шейдера), поэтому только после освещения.
+    add_tag_base(&mut vertices, &batches);
     prof_stage!("lighting");
     let static_vertex_count = static_prefix_len(part, vertices.len());
     Scene {
@@ -5081,6 +5253,109 @@ mod tests {
         assert_eq!([vertex.x, vertex.y, vertex.z], expected);
     }
 
+    fn deform_test_group(kind: DeformKind) -> SceneGroup {
+        SceneGroup {
+            texture: None,
+            alpha_blend: false,
+            alpha_additive: false,
+            double_sided: false,
+            tagged: false,
+            unlit: false,
+            no_depth_test: false,
+            deform: kind,
+            vertices: vec![Vertex {
+                x: 1.0,
+                y: 1.0,
+                z: 1.0,
+                color: 0,
+                u: 0.0,
+                v: 0.0,
+            }],
+        }
+    }
+
+    #[test]
+    fn only_terrain_groups_are_deformed() {
+        // (1): Java деформирует terrain/полы/стены/дно, но не существ/объекты.
+        use crate::deform::{DeformPins, Deformer, TileShape};
+        let shape = TileShape::new(true, 0.25, 0.125, [0.0; 3], [0.0; 3]);
+        let deformer = Deformer::new(3, 3, move |_, _| shape, &DeformPins::new());
+
+        let mut full = deform_test_group(DeformKind::Full);
+        deform_group(&deformer, &mut full);
+        let expected = deformer.deform([1.0, 1.0, 1.0]);
+        assert_eq!(
+            [full.vertices[0].x, full.vertices[0].y, full.vertices[0].z],
+            expected
+        );
+
+        // Объекты/существа/эффекты не двигаются.
+        let mut none = deform_test_group(DeformKind::None);
+        deform_group(&deformer, &mut none);
+        assert_eq!(
+            [none.vertices[0].x, none.vertices[0].y, none.vertices[0].z],
+            [1.0, 1.0, 1.0]
+        );
+
+        // (2) Поверхность воды: X/Z от поля на FLOOR_Y, Y не меняется.
+        let mut surface = deform_test_group(DeformKind::SurfaceXz);
+        surface.vertices[0].y = crate::water::WATER_LEVEL;
+        deform_group(&deformer, &mut surface);
+        let bank = deformer.deform([1.0, deform::FLOOR_Y, 1.0]);
+        assert_eq!(surface.vertices[0].y, crate::water::WATER_LEVEL);
+        assert!((surface.vertices[0].x - bank[0]).abs() < 1e-6);
+        assert!((surface.vertices[0].z - bank[2]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tagged_batch_adds_tag_base_after_lighting() {
+        // (6): tagged тайл получает TAG_BASE поверх освещённого цвета.
+        let base = TAG_TINT.base;
+        let mut vertices = vec![Vertex {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+            color: argb(10, 20, 30, 255),
+            u: 0.0,
+            v: 0.0,
+        }];
+        let mut batch = test_batch([0.0, 0.0, 0.0], false);
+        batch.count = 1;
+        batch.tagged = true;
+        add_tag_base(&mut vertices, &[batch]);
+        let color = vertices[0].color;
+        assert_eq!((color >> 24) & 0xff, 255);
+        assert_eq!((color >> 16) & 0xff, 10 + ((base >> 16) & 0xff));
+        assert_eq!((color >> 8) & 0xff, 20 + ((base >> 8) & 0xff));
+        assert_eq!(color & 0xff, 30 + (base & 0xff));
+    }
+
+    #[test]
+    fn unit_flower_batch_is_not_scene_lit() {
+        // UnitFlower: unlit + no_depth_test, в отличие от tagged-тайлов.
+        let mut vertices = vec![Vertex {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+            color: argb(1, 2, 3, 255),
+            u: 0.0,
+            v: 0.0,
+        }];
+        let mut batch = test_batch([0.0, 0.0, 0.0], false);
+        batch.count = 1;
+        batch.unlit = true;
+        batch.no_depth_test = true;
+        apply_lighting(
+            &mut vertices,
+            &[batch],
+            &[],
+            &AmbientGrid::default(),
+            None,
+        );
+        // Цвет готовой текстуры не перезаписан сценой.
+        assert_eq!(vertices[0].color, argb(1, 2, 3, 255));
+    }
+
     #[test]
     fn static_prefix_len_by_scene_part() {
         // Static — все вершины статические; Dynamic — только хвост;
@@ -5128,6 +5403,8 @@ mod tests {
             double_sided: false,
             center,
             tagged: false,
+            unlit: false,
+            no_depth_test: false,
         }
     }
 

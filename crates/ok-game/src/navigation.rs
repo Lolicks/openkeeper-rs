@@ -800,10 +800,11 @@ mod tests {
         (kwd, world)
     }
 
-    /// U30: открытая дверь не блокирует путь и стоит `DEFAULT_COST`, а не
-    /// `DOOR_COST`; закрытая чужая — блокирует.
+    /// Java `getBlockingDoor`/`MapIndexedGraph.getCost` состояние open не
+    /// читают: открытая чужая дверь блокирует путь (`DOOR_COST` /
+    /// недостижима), своя открытая — нет.
     #[test]
-    fn open_door_is_not_blocking_in_navigation() {
+    fn open_door_blocks_foreign_navigation_but_not_owner() {
         let (kwd, mut world) = door_with_owner_creature_world();
         let door = world.doors_at((1, 0)).next().unwrap().0;
         let breaker = Navigable {
@@ -813,6 +814,10 @@ mod tests {
         };
         let walker = Navigable {
             owner_id: 4,
+            ..Navigable::default()
+        };
+        let owner = Navigable {
+            owner_id: 3,
             ..Navigable::default()
         };
 
@@ -825,12 +830,22 @@ mod tests {
 
         world.tick_door_views(1.0);
         assert!(world.door(door).unwrap().open);
-        assert_eq!(world.blocking_door((1, 0), 4), None);
+        // Открытая чужая дверь блокирует: open — только представление.
+        assert_eq!(world.blocking_door((1, 0), 4), Some(door));
         assert_eq!(
             get_cost(&world, &kwd, &breaker, Some((0, 0)), (1, 0), false),
+            Some(DOOR_COST)
+        );
+        world.begin_navigation_tick();
+        assert!(!PathFinder::new(&world, &kwd, walker).is_reachable((0, 0), (1, 0)));
+
+        // Своя открытая дверь не блокирует.
+        assert_eq!(world.blocking_door((1, 0), 3), None);
+        assert_eq!(
+            get_cost(&world, &kwd, &owner, Some((0, 0)), (1, 0), false),
             Some(DEFAULT_COST)
         );
         world.begin_navigation_tick();
-        assert!(PathFinder::new(&world, &kwd, walker).is_reachable((0, 0), (1, 0)));
+        assert!(PathFinder::new(&world, &kwd, owner).is_reachable((0, 0), (1, 0)));
     }
 }

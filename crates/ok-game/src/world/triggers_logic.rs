@@ -10,12 +10,14 @@
 //! `repeatTimes = 255` означает «всегда»; отработавшие действия удаляются.
 //!
 //! Условия:
-//! - уровень: `FLAG`, `TIMER`, `LEVEL_TIME`, `LEVEL_CREATURES`, `LEVEL_PAY_DAY`;
-//!   `LEVEL_PLAYED` намеренно всегда false, как в Java;
+//! - уровень: `FLAG`, `TIMER`, `LEVEL_TIME`; `LEVEL_CREATURES`,
+//!   `LEVEL_PAY_DAY` и `LEVEL_PLAYED` всегда false, как в Java
+//!   (`TriggerControl.java:183-188`);
 //! - игрок: `PLAYER_GOLD`, `PLAYER_GOLD_MINED`, `PLAYER_MANA`,
 //!   `PLAYER_CREATURES`, `PLAYER_ANGRY_CREATURES`, `PLAYER_ROOMS`,
-//!   `PLAYER_ROOM_SLABS`, `PLAYER_DOORS`, `PLAYER_TRAPS`,
-//!   `PLAYER_KEEPER_SPELL`, `PLAYER_KILLED`.
+//!   `PLAYER_ROOM_SLABS`, `PLAYER_ROOM_FURNITURE`, `PLAYER_KEEPER_SPELL`,
+//!   `PLAYER_KILLED`; `PLAYER_DOORS` и `PLAYER_TRAPS` всегда false, как в
+//!   Java (`PlayerTriggerControl.java:193-196`).
 //!
 //! Условия-события игрока: `PLAYER_CREATURE_PICKED_UP`, `PLAYER_CREATURE_DROPPED`
 //! и `PLAYER_CREATURE_SLAPPED` читают `PlayerStatsControl` (`PlayerTriggerControl.java:257-291`).
@@ -200,10 +202,9 @@ pub(crate) struct PlayerSnapshot {
     rooms: BTreeMap<u8, i32>,
     /// Число слэбов комнат по типу; ключ 0 — все.
     slabs: BTreeMap<u8, i32>,
-    /// Число дверей по `doorId`; ключ 0 — все.
-    doors: BTreeMap<u8, i32>,
-    /// Число ловушек по `trapId`; ключ 0 — все.
-    traps: BTreeMap<u8, i32>,
+    /// `PlayerRoomControl.getRoomFurnitureCount` по типу комнаты; ключ 0 —
+    /// все комнаты (`RoomScriptFurnitureCounter`).
+    furniture: BTreeMap<u8, i32>,
     /// `PlayerSpellControl.isAvailable`: id заклинания → обнаружено.
     spells: BTreeMap<u8, bool>,
     /// Порт `PlayerStatsControl`: поднятия/сбросы/шлепки существ
@@ -226,12 +227,8 @@ impl PlayerSnapshot {
         self.slabs.get(&room_id).copied().unwrap_or(0)
     }
 
-    fn door_count(&self, door_id: u8) -> i32 {
-        self.doors.get(&door_id).copied().unwrap_or(0)
-    }
-
-    fn trap_count(&self, trap_id: u8) -> i32 {
-        self.traps.get(&trap_id).copied().unwrap_or(0)
+    fn furniture_count(&self, room_id: u8) -> i32 {
+        self.furniture.get(&room_id).copied().unwrap_or(0)
     }
 
     fn angry_count(&self, creature_id: u8) -> i32 {
@@ -289,23 +286,26 @@ fn creature_key(creature_id: u8) -> Creature {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TriggerSnapshot {
     players: BTreeMap<u8, PlayerSnapshot>,
-    /// `LEVEL_CREATURES`: существа уровня (удалённые уже не считаются).
-    level_creatures: i32,
-    /// `LEVEL_PAY_DAY`: в этом такте хотя бы у одного хранителя прошёл
-    /// день выплаты (счётчик `PlayerStatsControl.getPayDays` вырос).
-    pay_day: bool,
 }
 
 impl TriggerSnapshot {
     fn capture(
         kwd: &KwdFile,
         world: &World,
-        pay_day: bool,
         hand_stats: &BTreeMap<u8, PlayerStatsControl>,
     ) -> Self {
         let imp_id = kwd.imp().map(|imp| imp.creature_id);
         let mut player_ids: Vec<u8> = world.players.iter().copied().collect();
         player_ids.sort_unstable();
+
+        // `getFloorFurniture` + `getWallFurniture`: в Java это наборы
+        // контроллера комнаты. В `World` такой привязки нет, поэтому мебель
+        // ищется по позиции (`liveFurnitureTile`), как и в Java, среди всех
+        // объектов мира; тип комнаты и `objects` каталога отсекают лишнее.
+        let furniture: Vec<(u8, [f32; 3])> = world
+            .objects()
+            .map(|(_, object)| (object.object_id, object.position))
+            .collect();
 
         let mut players = BTreeMap::new();
         for player_id in player_ids {
@@ -356,7 +356,8 @@ impl TriggerSnapshot {
                 );
             }
 
-            // `PlayerRoomControl.getTypeCount`/`getRoomSlabsCount`.
+            // `PlayerRoomControl.getTypeCount`/`getRoomSlabsCount`/
+            // `getRoomFurnitureCount`.
             for room in &world.rooms {
                 if room.owner_id != player_id || room.destroyed {
                     continue;
@@ -366,37 +367,158 @@ impl TriggerSnapshot {
                 *player.rooms.entry(0).or_insert(0) += 1;
                 *player.slabs.entry(room.room_id).or_insert(0) += slabs;
                 *player.slabs.entry(0).or_insert(0) += slabs;
-            }
 
-            // `PlayerDoorControl.getTypeCount` / `PlayerTrapControl.getTypeCount`.
-            for door in world.doors() {
-                if door.owner_id != player_id {
-                    continue;
-                }
-                *player.doors.entry(door.door_id).or_insert(0) += 1;
-                *player.doors.entry(0).or_insert(0) += 1;
-            }
-            for trap in world.traps() {
-                if trap.owner_id != player_id {
-                    continue;
-                }
-                *player.traps.entry(trap.trap_id).or_insert(0) += 1;
-                *player.traps.entry(0).or_insert(0) += 1;
+                let room_def = kwd
+                    .rooms_by_terrain_id
+                    .as_ref()
+                    .and_then(|rooms| rooms.get(&room.terrain_id));
+                let furniture_count =
+                    script_furniture_count(room, room_def, furniture.iter().copied());
+                *player.furniture.entry(room.room_id).or_insert(0) += furniture_count;
+                *player.furniture.entry(0).or_insert(0) += furniture_count;
             }
 
             players.insert(player_id, player);
         }
 
-        Self {
-            players,
-            level_creatures: world.creatures().count() as i32,
-            pay_day,
-        }
+        Self { players }
     }
 
     fn player(&self, player_id: u8) -> Option<&PlayerSnapshot> {
         self.players.get(&player_id)
     }
+}
+
+/// `RoomScriptFurnitureCounter.GRAVEYARD_CRYPT_ID`.
+const GRAVEYARD_CRYPT_ID: u8 = 75;
+/// `RoomScriptFurnitureCounter.UNSIGNED_SHORT_MAX`.
+const SCRIPT_FURNITURE_UNSIGNED_SHORT_MAX: i32 = 0xffff;
+
+/// Порт `RoomScriptFurnitureCounter.count` (`PlayerRoomControl
+/// .getRoomFurnitureCount`): счётчик `PLAYER_ROOM_FURNITURE` по «нативным»
+/// идентификаторам комнат. `furniture` — все объекты мира в виде
+/// `(objectId, position)`; принадлежность комнате проверяется по тайлу
+/// (`liveFurnitureTile`), как в Java. Удалённые объекты (`Death`) в
+/// `World::objects` уже отсутствуют.
+fn script_furniture_count(
+    room: &crate::world::RoomInstance,
+    room_def: Option<&ok_assets::kwd::catalog::Room>,
+    furniture: impl Iterator<Item = (u8, [f32; 3])>,
+) -> i32 {
+    let coordinates: HashSet<(u16, u16)> = room.coordinates.iter().copied().collect();
+    let count = match room.room_id {
+        // 3 — Portal.
+        3 => 0,
+        // 11 — Prison: generic sentinel, not cells or inmates.
+        11 => SCRIPT_FURNITURE_UNSIGNED_SHORT_MAX,
+        // 6, 7, 10, 15 — Library, Training Room, Workshop, Casino. Native
+        // code adds one for each nonempty room, not once per player.
+        6 | 7 | 10 | 15 => {
+            let objects = count_configured_objects(room_def, &coordinates, furniture)
+                & SCRIPT_FURNITURE_UNSIGNED_SHORT_MAX;
+            if objects == 0 { 0 } else { objects + 1 }
+        }
+        // 12 — Torture Chamber.
+        12 => count_configured_objects(room_def, &coordinates, furniture),
+        // 13, 16 — Temple and Combat Pit count the boundary, not the
+        // enclosed interior.
+        13 | 16 => {
+            room.coordinates.len() as i32
+                - count_interior_tiles(&coordinates, &HashSet::new())
+        }
+        // 14 — Graveyard excludes crypt tiles from the interior.
+        14 => {
+            let crypts = crypt_tiles(&coordinates, furniture);
+            count_interior_tiles(&coordinates, &crypts)
+        }
+        _ => room.coordinates.len() as i32,
+    };
+    // The native room field is 16-bit; PlayerRoomControl sums these wider.
+    count & SCRIPT_FURNITURE_UNSIGNED_SHORT_MAX
+}
+
+/// `RoomScriptFurnitureCounter.countConfiguredObjects`: живые объекты,
+/// чей тип входит в первые шесть `objects` каталога комнаты.
+fn count_configured_objects(
+    room_def: Option<&ok_assets::kwd::catalog::Room>,
+    coordinates: &HashSet<(u16, u16)>,
+    furniture: impl Iterator<Item = (u8, [f32; 3])>,
+) -> i32 {
+    let Some(room_def) = room_def else {
+        return 0;
+    };
+    let types: HashSet<u8> = room_def.objects[..6.min(room_def.objects.len())]
+        .iter()
+        .copied()
+        .filter(|&object_id| object_id != 0)
+        .collect();
+    if types.is_empty() {
+        return 0;
+    }
+    let mut count = 0;
+    for (object_id, position) in furniture {
+        if types.contains(&object_id)
+            && live_furniture_tile(coordinates, position).is_some()
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// `RoomScriptFurnitureCounter.cryptTiles`: тайлы живых склепов в комнате.
+fn crypt_tiles(
+    coordinates: &HashSet<(u16, u16)>,
+    furniture: impl Iterator<Item = (u8, [f32; 3])>,
+) -> HashSet<(u16, u16)> {
+    let mut result = HashSet::new();
+    for (object_id, position) in furniture {
+        if object_id == GRAVEYARD_CRYPT_ID {
+            if let Some(tile) = live_furniture_tile(coordinates, position) {
+                result.insert(tile);
+            }
+        }
+    }
+    result
+}
+
+/// `RoomScriptFurnitureCounter.liveFurnitureTile`: объект жив (есть в мире)
+/// и стоит на тайле этой комнаты.
+fn live_furniture_tile(
+    coordinates: &HashSet<(u16, u16)>,
+    position: [f32; 3],
+) -> Option<(u16, u16)> {
+    let tile = position_tile([position[0], position[2]])?;
+    coordinates.contains(&tile).then_some(tile)
+}
+
+/// `RoomScriptFurnitureCounter.countInteriorTiles`.
+fn count_interior_tiles(
+    coordinates: &HashSet<(u16, u16)>,
+    excluded: &HashSet<(u16, u16)>,
+) -> i32 {
+    coordinates
+        .iter()
+        .filter(|&&tile| !excluded.contains(&tile) && is_interior(coordinates, tile))
+        .count() as i32
+}
+
+/// `RoomScriptFurnitureCounter.isInterior`: все восемь соседей — тайлы
+/// комнаты.
+fn is_interior(coordinates: &HashSet<(u16, u16)>, (x, y): (u16, u16)) -> bool {
+    for dy in -1_i64..=1 {
+        for dx in -1_i64..=1 {
+            let nx = i64::from(x) + dx;
+            let ny = i64::from(y) + dy;
+            if !(0..=i64::from(u16::MAX)).contains(&nx)
+                || !(0..=i64::from(u16::MAX)).contains(&ny)
+                || !coordinates.contains(&(nx as u16, ny as u16))
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -790,34 +912,9 @@ impl TriggerControl {
                 // (`PlayerTriggerControl.java:191-192`); в данных нет
                 // привязки к конкретной комнате.
                 target_type::PLAYER_ROOM_SIZE => return false,
-                target_type::PLAYER_DOORS => {
-                    let door_id = data_u16(data, "targetId") as u8;
-                    let is_value = data_u32(data, "flag") == 1;
-                    let target = player.map_or(0, |p| p.door_count(door_id));
-                    let value = if is_value {
-                        data_u32(data, "value") as i32
-                    } else {
-                        let other_id = data_u16(data, "playerId") as u8;
-                        snapshot
-                            .player(other_id)
-                            .map_or(0, |p| p.door_count(door_id))
-                    };
-                    return compare(target, comparison, value);
-                }
-                target_type::PLAYER_TRAPS => {
-                    let trap_id = data_u16(data, "targetId") as u8;
-                    let is_value = data_u32(data, "flag") == 1;
-                    let target = player.map_or(0, |p| p.trap_count(trap_id));
-                    let value = if is_value {
-                        data_u32(data, "value") as i32
-                    } else {
-                        let other_id = data_u16(data, "playerId") as u8;
-                        snapshot
-                            .player(other_id)
-                            .map_or(0, |p| p.trap_count(trap_id))
-                    };
-                    return compare(target, comparison, value);
-                }
+                // `PlayerTriggerControl.java:193-196`: Java всегда false
+                // (счётчики дверей/ловушек в условиях не используются).
+                target_type::PLAYER_DOORS | target_type::PLAYER_TRAPS => return false,
                 target_type::PLAYER_KEEPER_SPELL => {
                     // `PlayerTriggerControl.java:197-203`: без сравнения,
                     // только «доступно/недоступно».
@@ -885,9 +982,16 @@ impl TriggerControl {
                 }
                 // `PlayerTriggerControl.java:293-294`: Java всегда false.
                 target_type::PLAYER_CREATURE_SACKED => return false,
-                // `PlayerTriggerControl.java:295-304`: счётчик мебели комнат
-                // (`getRoomFurnitureCount`) не перенесён.
-                target_type::PLAYER_ROOM_FURNITURE => return false,
+                // `PlayerTriggerControl.java:295-304`: DKII игнорирует
+                // flag/player и сравнивает `Integer.compare(target, value)` с
+                // нулём; для всех компараторов это эквивалентно сравнению
+                // самих чисел. `roomId == 0` — все типы комнат.
+                target_type::PLAYER_ROOM_FURNITURE => {
+                    let room_id = data_u16(data, "roomId") as u8;
+                    let target = player.map_or(0, |p| p.furniture_count(room_id));
+                    let value = data_u32(data, "value") as i32;
+                    return compare(target, comparison, value);
+                }
                 // `PlayerTriggerControl.java:305-310`.
                 target_type::PLAYER_SLAPS
                 | target_type::PLAYER_CREATURES_GROUPED
@@ -935,18 +1039,11 @@ impl TriggerControl {
                 game_time.floor() as i32,
                 data_u32(data, "value") as i32,
             ),
-            // Java `TriggerControl.java:183-184` возвращает false; в порте
-            // считаем всех существ уровня (удалённые уже не в наборе).
-            target_type::LEVEL_CREATURES => (
-                snapshot.level_creatures,
-                data_u32(data, "value") as i32,
-            ),
-            // Java `TriggerControl.java:185-186` возвращает false. День
-            // выплаты — событие: активно в такте, когда счётчик вырос.
-            target_type::LEVEL_PAY_DAY => return snapshot.pay_day,
-            // Java `TriggerControl.java:187-188`: LEVEL_PLAYED никогда не
-            // активен; сохраняем это поведение.
-            target_type::LEVEL_PLAYED => return false,
+            // Java `TriggerControl.java:183-188`: LEVEL_CREATURES,
+            // LEVEL_PAY_DAY и LEVEL_PLAYED безусловно возвращают false.
+            target_type::LEVEL_CREATURES
+            | target_type::LEVEL_PAY_DAY
+            | target_type::LEVEL_PLAYED => return false,
             // TODO(Java TriggerControl.java:183-191; DoorTriggerControl.java:43-51;
             // ObjectTriggerControl.java:43-63; ActionPointTriggerControl.java:55-192;
             // PartyTriggerControl.java:41-93; CreatureTriggerControl.java:47-150):
@@ -1589,9 +1686,6 @@ pub struct TriggerSystem {
     loaded: bool,
     /// Есть ли в `KwdFile.triggers` хоть одно дерево.
     has_triggers: bool,
-    /// Суммарный `PlayerStatsControl.getPayDays` на прошлом такте: рост
-    /// означает событие `LEVEL_PAY_DAY`.
-    pay_days_seen: Option<i64>,
     /// Накопитель событий руки (шина U34).
     hand_events: Arc<Mutex<HandEventRecorder>>,
     /// Слушатель `hand_events` зарегистрирован в `World`.
@@ -1642,16 +1736,7 @@ impl TriggerSystem {
         }
         self.drain_hand_events(world);
 
-        // `LEVEL_PAY_DAY` — событие: день выплаты прошёл, если счётчик
-        // `payDays` вырос с прошлого такта. На первом такте события нет.
-        let pay_days: i64 = world
-            .players
-            .iter()
-            .map(|&player_id| i64::from(world.pay_days(player_id)))
-            .sum();
-        let pay_day = self.pay_day_event(pay_days);
-
-        let snapshot = TriggerSnapshot::capture(kwd, world, pay_day, &self.hand_stats);
+        let snapshot = TriggerSnapshot::capture(kwd, world, &self.hand_stats);
         let state = &mut self.state;
         let events = &mut self.events;
         for control in &mut self.controls {
@@ -1690,14 +1775,6 @@ impl TriggerSystem {
                 _ => {}
             }
         }
-    }
-
-    /// `LEVEL_PAY_DAY` — событие: true в такте, когда суммарный счётчик
-    /// `payDays` вырос. На первом наблюдении события нет.
-    fn pay_day_event(&mut self, pay_days: i64) -> bool {
-        let event = self.pay_days_seen.is_some_and(|seen| pay_days > seen);
-        self.pay_days_seen = Some(pay_days);
-        event
     }
 
     fn load(&mut self, kwd: &KwdFile, world: &World) {
@@ -2192,95 +2269,34 @@ mod tests {
         snapshot
     }
 
-    /// `TriggerControl.java:179-188`: `LEVEL_CREATURES` сравнивает число
-    /// существ уровня, `LEVEL_PAY_DAY` — событие дня выплаты,
-    /// `LEVEL_PLAYED` остаётся всегда false, как в Java.
+    /// `TriggerControl.java:183-188`: `LEVEL_CREATURES`, `LEVEL_PAY_DAY` и
+    /// `LEVEL_PLAYED` безусловно возвращают false независимо от снимка,
+    /// значения и компаратора.
     #[test]
-    fn level_creatures_pay_day_and_played_conditions() {
-        let snapshot = TriggerSnapshot {
-            level_creatures: 3,
-            pay_day: true,
-            ..TriggerSnapshot::default()
-        };
-        assert!(condition_active(
-            generic(
-                1,
-                target_type::LEVEL_CREATURES,
+    fn level_creatures_pay_day_and_played_are_always_false_like_java() {
+        let cases: [(u32, &[(&str, u32)]); 3] = [
+            (target_type::LEVEL_CREATURES, &[("value", 0)]),
+            (target_type::LEVEL_PAY_DAY, &[]),
+            (target_type::LEVEL_PLAYED, &[("value", 0)]),
+        ];
+        for (target, data) in cases {
+            for comparison in [
+                None,
                 Some(comparison_type::EQUAL_TO),
-                REPEAT_ALWAYS,
-                0,
-                0,
-                &[("value", 3)],
-            ),
-            None,
-            &snapshot,
-        ));
-        assert!(!condition_active(
-            generic(
-                1,
-                target_type::LEVEL_CREATURES,
-                Some(comparison_type::EQUAL_TO),
-                REPEAT_ALWAYS,
-                0,
-                0,
-                &[("value", 2)],
-            ),
-            None,
-            &snapshot,
-        ));
-        assert!(condition_active(
-            generic(
-                1,
-                target_type::LEVEL_PAY_DAY,
-                None,
-                REPEAT_ALWAYS,
-                0,
-                0,
-                &[],
-            ),
-            None,
-            &snapshot,
-        ));
-        assert!(!condition_active(
-            generic(
-                1,
-                target_type::LEVEL_PAY_DAY,
-                None,
-                REPEAT_ALWAYS,
-                0,
-                0,
-                &[],
-            ),
-            None,
-            &TriggerSnapshot::default(),
-        ));
-        for comparison in [Some(comparison_type::EQUAL_TO), Some(comparison_type::NOT_EQUAL_TO)]
-        {
-            assert!(!condition_active(
-                generic(
-                    1,
-                    target_type::LEVEL_PLAYED,
-                    comparison,
-                    REPEAT_ALWAYS,
-                    0,
-                    0,
-                    &[("value", 0)],
-                ),
-                None,
-                &TriggerSnapshot::default(),
-            ));
+                Some(comparison_type::NOT_EQUAL_TO),
+                Some(comparison_type::LESS_THAN),
+                Some(comparison_type::GREATER_OR_EQUAL_TO),
+            ] {
+                assert!(
+                    !condition_active(
+                        generic(1, target, comparison, REPEAT_ALWAYS, 0, 0, data),
+                        None,
+                        &TriggerSnapshot::default(),
+                    ),
+                    "target={target}, comparison={comparison:?}"
+                );
+            }
         }
-    }
-
-    /// `pay_day_event`: событие только в такте роста суммарного счётчика.
-    #[test]
-    fn pay_day_event_fires_only_when_the_counter_grows() {
-        let mut system = TriggerSystem::new();
-        assert!(!system.pay_day_event(0)); // первое наблюдение
-        assert!(!system.pay_day_event(0));
-        assert!(system.pay_day_event(1));
-        assert!(!system.pay_day_event(1));
-        assert!(system.pay_day_event(3));
     }
 
     /// `PlayerTriggerControl.java:205-241`: золото, добытое золото и мана,
@@ -2458,39 +2474,335 @@ mod tests {
         ));
     }
 
-    /// `PlayerTriggerControl.java:193-203`: двери, ловушки и заклинания.
+    fn room_instance(room_id: u8, coordinates: &[(u16, u16)]) -> crate::world::RoomInstance {
+        crate::world::RoomInstance {
+            room_id,
+            terrain_id: 1,
+            has_thing: false,
+            direction: None,
+            initial_health: 100,
+            coordinates: coordinates.to_vec(),
+            owner_id: 3,
+            health: 100,
+            max_health: 100,
+            destroyed: false,
+            wall_sections: Vec::new(),
+        }
+    }
+
+    fn room_definition(room_id: u8, objects: [u8; 8]) -> ok_assets::kwd::catalog::Room {
+        ok_assets::kwd::catalog::Room {
+            room_id,
+            objects,
+            ..Default::default()
+        }
+    }
+
+    /// `RoomScriptFurnitureCounter`: Portal = 0, Prison = 0xFFFF, обычная
+    /// комната — число тайлов.
     #[test]
-    fn player_doors_traps_and_keeper_spell_conditions() {
+    fn script_furniture_count_uses_native_room_ids() {
+        let coordinates = [(0, 0), (1, 0), (0, 1), (1, 1)];
+        let empty = std::iter::empty::<(u8, [f32; 3])>();
+        assert_eq!(
+            script_furniture_count(&room_instance(1, &coordinates), None, empty),
+            4
+        );
+        assert_eq!(
+            script_furniture_count(
+                &room_instance(3, &coordinates),
+                None,
+                std::iter::empty()
+            ),
+            0,
+            "Portal"
+        );
+        assert_eq!(
+            script_furniture_count(
+                &room_instance(11, &coordinates),
+                None,
+                std::iter::empty()
+            ),
+            0xffff,
+            "Prison"
+        );
+    }
+
+    /// `countConfiguredObjects`: Library добавляет 1 за непустую комнату,
+    /// Torture Chamber — нет; типы берутся из первых шести `objects`.
+    #[test]
+    fn script_furniture_count_counts_configured_objects() {
+        let coordinates = [(0, 0), (1, 0), (0, 1), (1, 1)];
+        let definition = room_definition(6, [7, 0, 0, 0, 0, 0, 0, 0]);
+        let furniture: [(u8, [f32; 3]); 4] = [
+            (7, [0.0, 0.0, 0.0]),
+            (7, [1.0, 0.0, 0.0]),
+            (8, [0.0, 0.0, 1.0]), // тип не из списка
+            (7, [9.0, 0.0, 9.0]), // вне комнаты
+        ];
+        assert_eq!(
+            script_furniture_count(
+                &room_instance(6, &coordinates),
+                Some(&definition),
+                furniture.iter().copied()
+            ),
+            3,
+            "два объекта + 1 за непустую библиотеку"
+        );
+        assert_eq!(
+            script_furniture_count(
+                &room_instance(12, &coordinates),
+                Some(&definition),
+                furniture.iter().copied()
+            ),
+            2,
+            "Torture Chamber без +1"
+        );
+        assert_eq!(
+            script_furniture_count(
+                &room_instance(6, &coordinates),
+                Some(&room_definition(6, [0; 8])),
+                furniture.iter().copied()
+            ),
+            0,
+            "нет настроенных типов"
+        );
+    }
+
+    /// Temple/Combat Pit считают границу, Graveyard исключает склепы.
+    #[test]
+    fn script_furniture_count_counts_boundary_and_graveyard_crypts() {
+        let mut coordinates = Vec::new();
+        for y in 0..3 {
+            for x in 0..3 {
+                coordinates.push((x, y));
+            }
+        }
+        let empty = std::iter::empty::<(u8, [f32; 3])>();
+        assert_eq!(
+            script_furniture_count(&room_instance(13, &coordinates), None, empty),
+            8,
+            "3x3: 9 тайлов - 1 внутренний"
+        );
+        assert_eq!(
+            script_furniture_count(
+                &room_instance(16, &coordinates),
+                None,
+                std::iter::empty()
+            ),
+            8,
+            "Combat Pit"
+        );
+        assert_eq!(
+            script_furniture_count(
+                &room_instance(13, &[(0, 0), (1, 0), (0, 1), (1, 1)]),
+                None,
+                std::iter::empty()
+            ),
+            4,
+            "2x2: внутренних тайлов нет"
+        );
+
+        // Внутренний тайл 3x3 — центр; склеп на нём исключается.
+        assert_eq!(
+            script_furniture_count(
+                &room_instance(14, &coordinates),
+                None,
+                std::iter::empty()
+            ),
+            1
+        );
+        let crypt: [(u8, [f32; 3]); 1] = [(GRAVEYARD_CRYPT_ID, [1.0, 0.0, 1.0])];
+        assert_eq!(
+            script_furniture_count(
+                &room_instance(14, &coordinates),
+                None,
+                crypt.iter().copied()
+            ),
+            0,
+            "склеп в центре"
+        );
+        let outside: [(u8, [f32; 3]); 1] = [(GRAVEYARD_CRYPT_ID, [9.0, 0.0, 9.0])];
+        assert_eq!(
+            script_furniture_count(
+                &room_instance(14, &coordinates),
+                None,
+                outside.iter().copied()
+            ),
+            1,
+            "склеп вне комнаты не учитывается"
+        );
+    }
+
+    /// `PlayerTriggerControl.java:295-304`: сравнение числа мебели;
+    /// `roomId == 0` — все комнаты, отсутствующий компаратор — false.
+    #[test]
+    fn player_room_furniture_condition_matches_java() {
         let mut player = PlayerSnapshot::default();
-        player.doors.insert(0, 2);
-        player.doors.insert(5, 1);
-        player.traps.insert(0, 3);
-        player.traps.insert(9, 2);
+        player.furniture.insert(0, 10);
+        player.furniture.insert(6, 7);
+        let snapshot = with_player(3, player);
+
+        let cases: [(u8, u8, u32, bool); 7] = [
+            (0u8, comparison_type::EQUAL_TO, 10, true),
+            (0, comparison_type::NOT_EQUAL_TO, 10, false),
+            (0, comparison_type::GREATER_THAN, 9, true),
+            (6, comparison_type::GREATER_OR_EQUAL_TO, 7, true),
+            (6, comparison_type::LESS_THAN, 8, true),
+            (6, comparison_type::NOT_EQUAL_TO, 7, false),
+            (6, comparison_type::GREATER_THAN, 7, false),
+        ];
+        for (room_id, comparison, value, expected) in cases {
+            assert_eq!(
+                player_condition(
+                    target_type::PLAYER_ROOM_FURNITURE,
+                    Some(comparison),
+                    3,
+                    &[("roomId", u32::from(room_id)), ("value", value)],
+                    &snapshot,
+                ),
+                expected,
+                "roomId={room_id}, comparison={comparison}"
+            );
+        }
+        assert!(!player_condition(
+            target_type::PLAYER_ROOM_FURNITURE,
+            None,
+            3,
+            &[("roomId", 0), ("value", 0)],
+            &snapshot
+        ));
+        assert!(
+            player_condition(
+                target_type::PLAYER_ROOM_FURNITURE,
+                Some(comparison_type::EQUAL_TO),
+                3,
+                &[("roomId", 0), ("value", 0)],
+                &TriggerSnapshot::default()
+            ),
+            "нет игрока — счётчик 0"
+        );
+    }
+
+    /// Интеграция: `TriggerSnapshot::capture` считает мебель, реально
+    /// построенную в комнате, и условие её читает.
+    #[test]
+    fn capture_counts_constructed_room_furniture() {
+        use ok_assets::kwd::catalog::{room_flag, Room as RoomDefinition};
+
+        let tiles = (0..9)
+            .map(|_| Tile {
+                terrain_id: 1,
+                player_id: 3,
+                bridge: BridgeTerrainType::None,
+                unknown: 0,
+            })
+            .collect();
+        let kwd = KwdFile {
+            level: Some(LevelInfo {
+                trigger_id: 0,
+                ticks_per_sec: 30,
+                ..LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: 3,
+                height: 3,
+                tiles,
+            }),
+            terrain_tiles: Some(
+                [(
+                    1,
+                    Terrain {
+                        terrain_id: 1,
+                        flags: terrain_flag::ROOM | terrain_flag::OWNABLE,
+                        ..Terrain::default()
+                    },
+                )]
+                .into(),
+            ),
+            rooms_by_terrain_id: Some(
+                [(
+                    1,
+                    RoomDefinition {
+                        room_id: 6,
+                        flags: room_flag::SPECIAL_TILES,
+                        objects: [7, 0, 0, 0, 0, 0, 0, 0],
+                        ..RoomDefinition::default()
+                    },
+                )]
+                .into(),
+            ),
+            ..KwdFile::default()
+        };
+        let world = build_world(&kwd, &[3]);
+        let snapshot = TriggerSnapshot::capture(&kwd, &world, &BTreeMap::new());
+        let player = snapshot.player(3).expect("player");
+        // Library: одна построенная единица мебели в центре + 1 за
+        // непустую комнату (`RoomScriptFurnitureCounter`).
+        assert_eq!(player.furniture_count(6), 2);
+        assert_eq!(player.furniture_count(0), 2);
+        assert!(player_condition(
+            target_type::PLAYER_ROOM_FURNITURE,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("roomId", 6), ("value", 2)],
+            &snapshot
+        ));
+        assert!(!player_condition(
+            target_type::PLAYER_ROOM_FURNITURE,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("roomId", 6), ("value", 3)],
+            &snapshot
+        ));
+    }
+
+    /// `PlayerTriggerControl.java:193-196`: `PLAYER_DOORS` и `PLAYER_TRAPS`
+    /// в Java безусловно возвращают false, даже если двери/ловушки есть.
+    #[test]
+    fn player_doors_and_traps_are_always_false_like_java() {
+        let mut player = PlayerSnapshot::default();
+        // Снимок игрока существует; счётчики дверей/ловушек не читаются.
+        player.rooms.insert(0, 2);
+        let snapshot = with_player(3, player);
+
+        let cases: [(u32, &[(&str, u32)]); 3] = [
+            (
+                target_type::PLAYER_DOORS,
+                &[("targetId", 0), ("flag", 1), ("value", 0)],
+            ),
+            (
+                target_type::PLAYER_DOORS,
+                &[("targetId", 5), ("flag", 0), ("playerId", 4)],
+            ),
+            (
+                target_type::PLAYER_TRAPS,
+                &[("targetId", 9), ("flag", 1), ("value", 0)],
+            ),
+        ];
+        for (target, data) in cases {
+            for comparison in [
+                None,
+                Some(comparison_type::EQUAL_TO),
+                Some(comparison_type::NOT_EQUAL_TO),
+                Some(comparison_type::GREATER_THAN),
+            ] {
+                assert!(
+                    !player_condition(target, comparison, 3, data, &snapshot),
+                    "target={target}, comparison={comparison:?}"
+                );
+            }
+        }
+    }
+
+    /// `PlayerTriggerControl.java:197-203`: `PLAYER_KEEPER_SPELL`.
+    #[test]
+    fn player_keeper_spell_condition() {
+        let mut player = PlayerSnapshot::default();
         player.spells.insert(1, true);
         player.spells.insert(2, false);
         let snapshot = with_player(3, player);
 
-        assert!(player_condition(
-            target_type::PLAYER_DOORS,
-            Some(comparison_type::EQUAL_TO),
-            3,
-            &[("targetId", 5), ("flag", 1), ("value", 1)],
-            &snapshot,
-        ));
-        assert!(player_condition(
-            target_type::PLAYER_DOORS,
-            Some(comparison_type::EQUAL_TO),
-            3,
-            &[("targetId", 0), ("flag", 1), ("value", 2)],
-            &snapshot,
-        ));
-        assert!(player_condition(
-            target_type::PLAYER_TRAPS,
-            Some(comparison_type::EQUAL_TO),
-            3,
-            &[("targetId", 9), ("flag", 1), ("value", 2)],
-            &snapshot,
-        ));
         assert!(player_condition(
             target_type::PLAYER_KEEPER_SPELL,
             Some(comparison_type::EQUAL_TO),

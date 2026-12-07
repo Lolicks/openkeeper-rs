@@ -18,6 +18,18 @@ pub enum TextureError {
     BadHeader(String),
     #[error("texture data too short for {width}x{height}")]
     TooShort { width: u32, height: u32 },
+    /// Java `bs_read` индексирует `bs[word_index]` без проверки (AIOOBE).
+    /// Здесь выход за диапазон — явная ошибка битого потока.
+    #[error("texture bitstream read out of bounds (bit position {pos}, {len} 32-bit word(s))")]
+    BitstreamOutOfBounds { pos: i32, len: usize },
+    /// Java на рассинхронизированных данных либо зацикливается, либо бросает
+    /// AIOOBE. Возвращаем ошибку вместо молчаливого неполного результата.
+    #[error("corrupt texture data: {0}")]
+    CorruptData(&'static str),
+    /// Java `readUnsignedInteger() - 8` даёт отрицательный int; здесь —
+    /// явная ошибка вместо wrapping-подстановки огромного u32.
+    #[error("texture entry size {size} is smaller than its 8-byte header")]
+    BadEntrySize { size: u32 },
 }
 
 impl From<crate::bytes::UnexpectedEof> for TextureError {
@@ -173,21 +185,29 @@ impl Dk2TextureDecoder {
     }
 
     /// Порт `bs_read(int pos, int bits)`.
-    fn bs_read(&self, pos: i32, bits: u32) -> i64 {
-        let word_index = (pos >> 5) as usize;
+    ///
+    /// Java читает `bs[word_index]` без проверки границы (AIOOBE). Повторяем
+    /// проверку w2 (`word_index + 1 < len`), но выход за пределы первого слова
+    /// (включая отрицательный `word_index`) отдаём как ошибку, а не нули:
+    /// нули маскировали бы битый поток.
+    fn bs_read(&self, pos: i32, bits: u32) -> Result<i64, TextureError> {
+        let word_index = pos >> 5;
+        if word_index < 0 || word_index as usize >= self.bs.len() {
+            return Err(TextureError::BitstreamOutOfBounds {
+                pos,
+                len: self.bs.len(),
+            });
+        }
+        let word_index = word_index as usize;
         let shamt = (pos & 0x1f) as u32;
-        let mut w1 = if word_index < self.bs.len() {
-            (self.bs[word_index] << shamt) & 0xFFFF_FFFF
-        } else {
-            0
-        };
+        let mut w1 = (self.bs[word_index] << shamt) & 0xFFFF_FFFF;
         let w2 = if shamt != 0 && word_index + 1 < self.bs.len() {
             (self.bs[word_index + 1] >> (32 - shamt)) & 0xFFFF_FFFF
         } else {
             0
         };
         w1 |= w2;
-        (w1 >> (32 - bits)) as i64
+        Ok((w1 >> (32 - bits)) as i64)
     }
 
     /// Порт `decompress_func1(IntBuffer in, IntBuffer out)`.
@@ -354,7 +374,12 @@ impl Dk2TextureDecoder {
     }
 
     /// Порт `prepare_decompress(int value, int pos)` — возвращает новую позицию.
-    fn prepare_decompress(&mut self, value: i32, pos: i32) -> i32 {
+    ///
+    /// Java на битых данных зацикливается (`while (true)`) или бросает AIOOBE
+    /// при неверном `magic_index`/`out_index`. Все такие случаи отдаём как
+    /// ошибку: молча вернуть текущую позицию означало бы продолжить
+    /// декодирование с неполным/мусорным результатом.
+    fn prepare_decompress(&mut self, value: i32, pos: i32) -> Result<i32, TextureError> {
         let mut xindex: i32 = 0;
         let mut index: i32 = 0;
         let mut control_word: i32 = 0;
@@ -377,10 +402,12 @@ impl Dk2TextureDecoder {
             );
             if guard > 4096 {
                 log::warn!("DCT [{}]: prepare_decompress guard trip — data desync", self.current_name);
-                return pos;
+                return Err(TextureError::CorruptData(
+                    "prepare_decompress did not converge (bitstream desync)",
+                ));
             }
             if !are_we_done {
-                let read = self.bs_read(pos, 17) as i32;
+                let read = self.bs_read(pos, 17)? as i32;
                 xindex = read;
                 index = read;
             }
@@ -391,12 +418,12 @@ impl Dk2TextureDecoder {
                 }
                 are_we_done = false;
                 if (control_word & 0xff00) == 0x4100 {
-                    return pos.wrapping_add(control_word >> 16);
+                    return Ok(pos.wrapping_add(control_word >> 16));
                 }
                 if (control_word & 0xff00) > 0x4100 {
                     // Прочитать следующий control
                     pos = pos.wrapping_add(control_word >> 16);
-                    let mut unk14 = self.bs_read(pos, 14) as i32;
+                    let mut unk14 = self.bs_read(pos, 14)? as i32;
                     pos += 14;
                     magic_index = ((magic_index as i16)
                         .wrapping_sub((((unk14 & 0xff00) >> 8) as i16)))
@@ -409,12 +436,12 @@ impl Dk2TextureDecoder {
                             }
                             magic_index = ((magic_index as i16).wrapping_sub(1)) as i32;
                         } else {
-                            unk14 = self.bs_read(pos, 8) as i32;
+                            unk14 = self.bs_read(pos, 8)? as i32;
                             pos += 8;
                             unk14 = unk14.wrapping_sub(0x100);
                         }
                     } else {
-                        unk14 = self.bs_read(pos, 8) as i32;
+                        unk14 = self.bs_read(pos, 8)? as i32;
                         pos += 8;
                     }
                     control_word = unk14;
@@ -439,17 +466,21 @@ impl Dk2TextureDecoder {
                 }
                 let mi_idx = magic_index + 1;
                 if mi_idx < 0 || mi_idx as usize >= DC_CONTROL_TABLE.len() {
-                    // В Java здесь был бы ArrayIndexOutOfBounds; битовый поток разсинхронизировался
-                    // (наблюдается на GOG-кэше в хвостах каналов; изображение успевает декодироваться)
-                    log::debug!("DCT [{}]: magic_index out of range ({magic_index})", self.current_name);
-                    return pos;
+                    // В Java здесь был бы ArrayIndexOutOfBounds: битовый поток
+                    // разсинхронизировался.
+                    log::warn!("DCT [{}]: magic_index out of range ({magic_index})", self.current_name);
+                    return Err(TextureError::CorruptData(
+                        "prepare_decompress magic_index out of range",
+                    ));
                 }
                 let out_index = DC_CONTROL_TABLE[mi_idx as usize] as usize;
                 if out_index >= self.decompress2_chunk.len()
                     || out_index >= self.magic_output.len()
                 {
                     log::warn!("DCT [{}]: out_index {} за пределами чанка — data desync", self.current_name, out_index);
-                    return pos;
+                    return Err(TextureError::CorruptData(
+                        "prepare_decompress output index out of range",
+                    ));
                 }
                 self.decompress2_chunk[out_index] =
                     ((control_word as i16) as i32).wrapping_mul(self.magic_output[out_index]);
@@ -521,7 +552,12 @@ impl Dk2TextureDecoder {
     }
 
     /// Порт `decompress(boolean alphaFlag)` — один канал (red/green/blue/alpha).
-    fn decompress_channel(&mut self, bs_pos: &mut i32, channel: usize, offset: usize) {
+    fn decompress_channel(
+        &mut self,
+        bs_pos: &mut i32,
+        channel: usize,
+        offset: usize,
+    ) -> Result<(), TextureError> {
         let mut accumulator: i64 = match channel {
             0 => self.bs_red,
             1 => self.bs_green,
@@ -529,13 +565,13 @@ impl Dk2TextureDecoder {
             _ => self.bs_alpha,
         };
         let mut value: i32 = 0;
-        let jt_index = self.bs_read(*bs_pos, 8) as usize;
+        let jt_index = self.bs_read(*bs_pos, 8)? as usize;
         let mut jt_value = JUMP_TABLE[jt_index.min(255)] as i32;
         *bs_pos += jt_value & 0xf;
         jt_value >>= 4;
         if jt_value != 0 {
             // значение знаковое
-            value = self.bs_read(*bs_pos, jt_value as u32) as i32;
+            value = self.bs_read(*bs_pos, jt_value as u32)? as i32;
             if (value & (1 << (jt_value - 1))) == 0 {
                 value -= (1 << jt_value) - 1;
             }
@@ -543,7 +579,7 @@ impl Dk2TextureDecoder {
         }
 
         accumulator += value as i64;
-        let blanket_fill = self.bs_read(*bs_pos, 2) as i32;
+        let blanket_fill = self.bs_read(*bs_pos, 2)? as i32;
         if blanket_fill == 2 {
             *bs_pos += 2;
             for j in 0..8usize {
@@ -561,7 +597,7 @@ impl Dk2TextureDecoder {
             }
             self.bs_index = *bs_pos;
         } else {
-            self.bs_index = self.prepare_decompress(accumulator as i32, *bs_pos);
+            self.bs_index = self.prepare_decompress(accumulator as i32, *bs_pos)?;
             for i in 0..8usize {
                 Self::decompress_func1(
                     &self.decompress2_chunk,
@@ -585,36 +621,43 @@ impl Dk2TextureDecoder {
             2 => self.bs_blue = accumulator,
             _ => self.bs_alpha = accumulator,
         }
+        Ok(())
     }
 
     /// Порт `EngineTextureDecoder.decompress(boolean alphaFlag)`.
-    fn decompress(&mut self, alpha_flag: bool) {
+    fn decompress(&mut self, alpha_flag: bool) -> Result<(), TextureError> {
         let mut bs_pos = self.bs_index;
 
         // red (offset 0, int-сдвиг)
-        self.decompress_channel(&mut bs_pos, 0, 0);
+        self.decompress_channel(&mut bs_pos, 0, 0)?;
         bs_pos = self.bs_index;
 
         // green (offset 9)
-        self.decompress_channel(&mut bs_pos, 1, 9);
+        self.decompress_channel(&mut bs_pos, 1, 9)?;
         bs_pos = self.bs_index;
 
         // blue (offset 18)
-        self.decompress_channel(&mut bs_pos, 2, 18);
+        self.decompress_channel(&mut bs_pos, 2, 18)?;
         bs_pos = self.bs_index;
 
         // alpha (offset 27)
         if !alpha_flag {
-            return;
+            return Ok(());
         }
         // Java после канала alpha не перезаписывает `bs_index`: позицию для
         // следующего блока оставляет сам `prepare_decompress`.
-        self.decompress_channel(&mut bs_pos, 3, 27);
+        self.decompress_channel(&mut bs_pos, 3, 27)
     }
 
     /// Порт `EngineTextureDecoder.decompress_block(ByteBuffer, stride, alphaFlag)`.
-    fn decompress_block(&mut self, out: &mut [u32], out_start: usize, stride: usize, alpha_flag: bool) {
-        self.decompress(alpha_flag);
+    fn decompress_block(
+        &mut self,
+        out: &mut [u32],
+        out_start: usize,
+        stride: usize,
+        alpha_flag: bool,
+    ) -> Result<(), TextureError> {
+        self.decompress(alpha_flag)?;
 
         let inp = &self.decompress4_chunk;
         let mut out_pos = out_start;
@@ -653,6 +696,7 @@ impl Dk2TextureDecoder {
             out_pos += stride;
             inp_pos += 64;
         }
+        Ok(())
     }
 
     /// Порт `LoadingScreenTextureDecoder.decompress_block`.
@@ -666,10 +710,10 @@ impl Dk2TextureDecoder {
         out_start: usize,
         stride: usize,
         alpha_flag: bool,
-    ) {
+    ) -> Result<(), TextureError> {
         let mut bs_pos = self.bs_index;
-        let red = self.bs_read(bs_pos, 8) as i32;
-        self.bs_index = self.prepare_decompress(red, bs_pos + 8);
+        let red = self.bs_read(bs_pos, 8)? as i32;
+        self.bs_index = self.prepare_decompress(red, bs_pos + 8)?;
         for i in 0..8usize {
             Self::decompress_func1(&self.decompress2_chunk, i * 8, &mut self.decompress3_chunk, i);
         }
@@ -678,8 +722,8 @@ impl Dk2TextureDecoder {
         }
         bs_pos = self.bs_index;
 
-        let green = self.bs_read(bs_pos, 8) as i32;
-        self.bs_index = self.prepare_decompress(green, bs_pos + 8);
+        let green = self.bs_read(bs_pos, 8)? as i32;
+        self.bs_index = self.prepare_decompress(green, bs_pos + 8)?;
         for i in 0..8usize {
             Self::decompress_func1(&self.decompress2_chunk, i * 8, &mut self.decompress3_chunk, i);
         }
@@ -693,8 +737,8 @@ impl Dk2TextureDecoder {
         }
         bs_pos = self.bs_index;
 
-        let blue = self.bs_read(bs_pos, 8) as i32;
-        self.bs_index = self.prepare_decompress(blue, bs_pos + 8);
+        let blue = self.bs_read(bs_pos, 8)? as i32;
+        self.bs_index = self.prepare_decompress(blue, bs_pos + 8)?;
         for i in 0..8usize {
             Self::decompress_func1(&self.decompress2_chunk, i * 8, &mut self.decompress3_chunk, i);
         }
@@ -709,8 +753,8 @@ impl Dk2TextureDecoder {
         bs_pos = self.bs_index;
 
         if alpha_flag {
-            let alpha = self.bs_read(bs_pos, 8) as i32;
-            self.bs_index = self.prepare_decompress(alpha, bs_pos + 8);
+            let alpha = self.bs_read(bs_pos, 8)? as i32;
+            self.bs_index = self.prepare_decompress(alpha, bs_pos + 8)?;
             for i in 0..8usize {
                 Self::decompress_func1(&self.decompress2_chunk, i * 8, &mut self.decompress3_chunk, i);
             }
@@ -723,7 +767,7 @@ impl Dk2TextureDecoder {
                 );
             }
             // Java: пиксели не пишутся.
-            return;
+            return Ok(());
         }
 
         let inp = &self.decompress4_chunk;
@@ -744,6 +788,7 @@ impl Dk2TextureDecoder {
             out_pos += stride;
             inp_pos += 64;
         }
+        Ok(())
     }
 
     /// Порт `LoadingScreenFile`/`LoadingScreenTextureDecoder`: `.444`-снимки.
@@ -772,10 +817,11 @@ impl Dk2TextureDecoder {
                 let px_stride = stride / 4;
                 let slice_start = start / 4;
                 // Java в LoadingScreenTextureDecoder проверяет каждую запись
-                // (`pos <= limit - 4`) и молча пропускает выход за границу,
-                // поэтому неполный блок внизу не является ошибкой.
+                // (`pos <= limit - 4`) и молча пропускает выход за границу
+                // выходного буфера; сам битовый поток при этом должен быть
+                // корректным (иначе prepare_decompress вернёт ошибку).
                 let (_, tail) = out.split_at_mut(slice_start);
-                self.decompress_block_loading(tail, 0, px_stride, alpha_flag);
+                self.decompress_block_loading(tail, 0, px_stride, alpha_flag)?;
                 x += 8;
             }
             y += 8;
@@ -818,7 +864,7 @@ impl Dk2TextureDecoder {
                     return Err(TextureError::TooShort { width, height });
                 }
                 let (_, tail) = out.split_at_mut(slice_start);
-                self.decompress_block(tail, 0, px_stride, alpha_flag);
+                self.decompress_block(tail, 0, px_stride, alpha_flag)?;
                 x += 8;
             }
             y += 8;
@@ -896,7 +942,17 @@ impl EngineTexturesFile {
             };
             entry.res_x = t.read_u32()?;
             entry.res_y = t.read_u32()?;
-            entry.size = t.read_u32()?.wrapping_sub(8); // размер указан от этого места
+            // Java: `readUnsignedInteger() - 8` (int). Для size < 8 Java
+            // получает отрицательный размер и падает при readChunk; здесь —
+            // checked-вычитание с явной ошибкой. Значения > i32::MAX в Java
+            // тоже становятся отрицательными int, поэтому отвергаем и их.
+            let raw_size = t.read_u32()?;
+            if raw_size > i32::MAX as u32 {
+                return Err(TextureError::BadEntrySize { size: raw_size });
+            }
+            entry.size = raw_size
+                .checked_sub(8)
+                .ok_or(TextureError::BadEntrySize { size: raw_size })?; // размер указан от этого места
             entry.s_res_x = t.read_u16()?;
             entry.s_res_y = t.read_u16()?;
             entry.alpha_flag = (t.read_u32()? >> 7) != 0;
@@ -916,9 +972,19 @@ impl EngineTexturesFile {
     ) -> Result<DecodedTexture, TextureError> {
         let start = entry.data_start_location as usize;
         let count = (entry.size as usize) / 4;
-        let end = (start + count * 4).min(dat_data.len());
+        // Java `readChunk(size)`/чтение за концом файла бросает исключение.
+        // Проверяем checked-арифметикой, чтобы не паниковать и не пытаться
+        // выделить буфер огромного размера на битом заголовке.
+        let available = dat_data.len().saturating_sub(start);
+        if start > dat_data.len() || count > available / 4 {
+            return Err(TextureError::TooShort {
+                width: entry.res_x,
+                height: entry.res_y,
+            });
+        }
+        let end = start + count * 4;
         let mut buf = Vec::with_capacity(count);
-        let mut r = ByteReader::new(&dat_data[start.min(dat_data.len())..end]);
+        let mut r = ByteReader::new(&dat_data[start..end]);
         for _ in 0..count {
             buf.push(r.read_u32()? as u64);
         }
@@ -1015,30 +1081,48 @@ mod tests {
     }
 
     #[test]
-    fn loading_screen_without_alpha_is_opaque_black() {
-        let file = LoadingScreenFile::parse(&loading_screen(8, 8, 0, 4)).unwrap();
-        assert_eq!((file.width, file.height), (8, 8));
-        assert!(!file.alpha_flag);
-        assert_eq!(file.image.pixels.len(), 64);
-        assert!(file.image.pixels.iter().all(|&p| p == 0xFF00_0000));
+    fn bs_read_out_of_bounds_is_error_not_zero_bits() {
+        let mut d = Dk2TextureDecoder::new();
+        d.bs = vec![0u64; 1];
+        // Последнее слово читается, как в Java (w2 при этом 0).
+        assert!(d.bs_read(0, 8).is_ok());
+        assert!(d.bs_read(31, 2).is_ok());
+        // Java упал бы AIOOBE, Rust раньше подставлял нули.
+        assert!(matches!(
+            d.bs_read(32, 8),
+            Err(TextureError::BitstreamOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            d.bs_read(-1, 8),
+            Err(TextureError::BitstreamOutOfBounds { .. })
+        ));
     }
 
     #[test]
-    fn loading_screen_partial_bottom_block_is_not_an_error() {
-        // Высота 300, как у реального .444: Java молча пропускает записи
-        // за пределом буфера, а не падает.
-        let file = LoadingScreenFile::parse(&loading_screen(16, 12, 0, 4)).unwrap();
-        assert_eq!(file.image.pixels.len(), 16 * 12);
-        assert!(file.image.pixels.iter().all(|&p| p == 0xFF00_0000));
+    fn prepare_decompress_desync_is_error_not_partial_result() {
+        let mut d = Dk2TextureDecoder::new();
+        d.bs = vec![0u64; 4];
+        // Нулевой поток не даёт прогресса: Java зациклился бы, раньше Rust
+        // молча возвращал текущую позицию.
+        assert!(matches!(
+            d.prepare_decompress(0, 0),
+            Err(TextureError::CorruptData(_))
+        ));
     }
 
     #[test]
-    fn loading_screen_with_alpha_writes_no_pixels_like_java() {
-        // Java при alphaFlag не заполняет выходной буфер (закомментированный
-        // dkabort), поэтому остаются нули.
-        let file = LoadingScreenFile::parse(&loading_screen(8, 8, 1 << 7, 4)).unwrap();
-        assert!(file.alpha_flag);
-        assert!(file.image.pixels.iter().all(|&p| p == 0));
+    fn loading_screen_with_zero_bitstream_is_reported_as_corrupt() {
+        // Нулевой DCT-поток не валиден (Java зацикливается в
+        // prepare_decompress); ошибка лучше нулевого «чёрного» изображения.
+        assert!(matches!(
+            LoadingScreenFile::parse(&loading_screen(8, 8, 0, 4)),
+            Err(TextureError::CorruptData(_))
+        ));
+        // То же для alpha-варианта: ошибка возникает до ветки «пиксели не пишутся».
+        assert!(matches!(
+            LoadingScreenFile::parse(&loading_screen(8, 8, 1 << 7, 4)),
+            Err(TextureError::CorruptData(_))
+        ));
     }
 
     #[test]
@@ -1078,6 +1162,45 @@ mod tests {
         assert_eq!((e.s_res_x, e.s_res_y), (4, 4));
         assert!(e.alpha_flag);
         assert_eq!(e.data_start_location, 20);
+
+        std::fs::remove_file(&dir_path).ok();
+        std::fs::remove_file(&dat_path).ok();
+    }
+
+    #[test]
+    fn engine_textures_rejects_entry_size_smaller_than_header() {
+        // Java `readUnsignedInteger() - 8` для size < 8 даёт отрицательный int
+        // и падает; Rust раньше подставлял огромный u32 (wrapping_sub).
+        let dir_path =
+            std::env::temp_dir().join(format!("ok-engine-badsize-{}.dir", std::process::id()));
+        let dat_path = dir_path.with_extension("dat");
+
+        let mut entries = Vec::new();
+        entries.extend_from_slice(b"Tiny\0");
+        entries.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut dir = Vec::new();
+        dir.extend_from_slice(b"TCHC");
+        dir.extend_from_slice(&(entries.len() as i32).to_le_bytes());
+        dir.extend_from_slice(&4i32.to_le_bytes());
+        dir.extend_from_slice(&1u32.to_le_bytes());
+        dir.extend_from_slice(&entries);
+
+        let mut dat = Vec::new();
+        dat.extend_from_slice(&1u32.to_le_bytes()); // resX
+        dat.extend_from_slice(&1u32.to_le_bytes()); // resY
+        dat.extend_from_slice(&4u32.to_le_bytes()); // size < 8
+        dat.extend_from_slice(&0u16.to_le_bytes());
+        dat.extend_from_slice(&0u16.to_le_bytes());
+        dat.extend_from_slice(&0u32.to_le_bytes());
+
+        std::fs::write(&dir_path, dir).unwrap();
+        std::fs::write(&dat_path, dat).unwrap();
+
+        assert!(matches!(
+            EngineTexturesFile::open(&dat_path),
+            Err(TextureError::BadEntrySize { size: 4 })
+        ));
 
         std::fs::remove_file(&dir_path).ok();
         std::fs::remove_file(&dat_path).ok();

@@ -49,6 +49,16 @@ fn alpha_test_keeps(pixel_alpha: u8, alpha_blend: bool) -> bool {
     !enabled || u32::from(pixel_alpha) >= reference
 }
 
+/// `D3DRS_ZENABLE` для батча: глубина отключается только у билбордов
+/// (UnitFlower, Java `setDepthTest(false)`), а не у tagged-тайлов.
+fn z_enable(no_depth_test: bool) -> u32 {
+    if no_depth_test {
+        FALSE.0 as u32
+    } else {
+        TRUE.0 as u32
+    }
+}
+
 /// Порт `KmfModelLoader.setMaterialFlags`: cull off только для
 /// `MaterialFlag.DOUBLE_SIDED`, иначе обычное отсечение задних граней (R16).
 fn cull_mode(double_sided: bool) -> u32 {
@@ -1007,22 +1017,36 @@ impl Renderer {
                         }
                         // R22: UnitFlower в Java создан с
                         // `setDepthTest(false)` — цветок всегда поверх мира.
+                        // Это отдельный флаг: tagged-тайлы глубину не
+                        // отключают (`applyHighlight` не трогает ZENABLE).
                         device
-                            .SetRenderState(
-                                D3DRS_ZENABLE,
-                                if batch.tagged { FALSE.0 as u32 } else { TRUE.0 as u32 },
-                            )
+                            .SetRenderState(D3DRS_ZENABLE, z_enable(batch.no_depth_test))
                             .ok();
-                        // Tagged-батч без текстуры — цветная заливка
-                        // выделения через TFACTOR. UnitFlower тоже tagged
-                        // (его нельзя освещать сценой), но у него есть
-                        // текстура: её модулируем диффузом, а не складываем
-                        // с цветом выделения.
-                        let tagged = batch.tagged && tex.is_none();
-                        device.SetTextureStageState(0, D3DTSS_COLOROP,
-                            if tagged { D3DTOP_ADD.0 } else { D3DTOP_MODULATE.0 } as u32).ok();
-                        device.SetTextureStageState(0, D3DTSS_COLORARG2,
-                            if tagged { D3DTA_TFACTOR } else { D3DTA_DIFFUSE } as u32).ok();
+                        // Базовая стадия: MODULATE(текстура, освещённый
+                        // diffuse). У tagged-тайлов к diffuse уже прибавлен
+                        // TAG_BASE (`add_tag_base`), а здесь аддитивная
+                        // стадия 1 добавляет постоянный TAG_OVERLAY (TFACTOR)
+                        // поверх текстуры — порт `TintOverlay`.
+                        device
+                            .SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE.0 as u32)
+                            .ok();
+                        device
+                            .SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE as u32)
+                            .ok();
+                        if batch.tagged {
+                            device
+                                .SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_ADD.0 as u32)
+                                .ok();
+                            device
+                                .SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT as u32)
+                                .ok();
+                            device
+                                .SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_TFACTOR as u32)
+                                .ok();
+                            device
+                                .SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE.0 as u32)
+                                .ok();
+                        }
                         device
                             .DrawPrimitive(
                                 D3DPT_TRIANGLELIST,
@@ -1030,6 +1054,13 @@ impl Renderer {
                                 (count / 3) as u32,
                             )
                             .map_err(|e| format!("DrawPrimitive: {e}"))?;
+                        if batch.tagged {
+                            // Стадия 1 общая на кадр — после tagged-батча
+                            // вернуть её выключенной.
+                            device
+                                .SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE.0 as u32)
+                                .ok();
+                        }
                     }
                     device.SetTexture(0, None).ok();
                     device
@@ -1406,6 +1437,14 @@ mod tests {
         assert!(enabled);
         assert_eq!(reference, ALPHA_DISCARD_REF);
         assert_eq!(ALPHA_DISCARD_REF, 26); // 0.1 * 255, Java threshold
+    }
+
+    #[test]
+    fn depth_test_only_off_for_billboards() {
+        // (6): UnitFlower — единственный no_depth_test; tagged-тайлы
+        // выделяются тинтом и глубину не отключают (как Java).
+        assert_eq!(z_enable(false), TRUE.0 as u32);
+        assert_eq!(z_enable(true), FALSE.0 as u32);
     }
 
     #[test]

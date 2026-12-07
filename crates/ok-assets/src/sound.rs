@@ -39,8 +39,37 @@ pub enum SoundError {
     InvalidHeader(&'static str),
     #[error("SF2 chunk code {0:?} not supported")]
     UnsupportedChunk(String),
+    /// Java `entry.getType().getExtension()` бросает NPE для неизвестного
+    /// типа; здесь — явная ошибка.
+    #[error("SDT entry \"{0}\" has an unknown sound type")]
+    UnknownSoundType(String),
     #[error("{0}")]
     Other(String),
+}
+
+/// Порт `PathUtils.convertFileSeparators`: и '/' и '\' заменяются на
+/// `File.separator` текущей ОС (на Windows — '\', иначе '/').
+fn convert_file_separators(name: &str) -> String {
+    let sep = std::path::MAIN_SEPARATOR;
+    name.chars()
+        .map(|c| if c == '/' || c == '\\' { sep } else { c })
+        .collect()
+}
+
+/// Порт регулярки Java `[^\s]+(\.(?i)(mp2|wav))$` (с `Matcher.find()`):
+/// имя должно заканчиваться на .mp2/.wav, а перед точкой должен быть хотя бы
+/// один не-пробельный символ.
+fn has_known_audio_extension(lower: &str) -> bool {
+    let is_ascii_space =
+        |c: char| matches!(c, ' ' | '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r');
+    for ext in [".mp2", ".wav"] {
+        if let Some(stem) = lower.strip_suffix(ext) {
+            if stem.chars().next_back().is_some_and(|c| !is_ascii_space(c)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl From<UnexpectedEof> for SoundError {
@@ -111,18 +140,26 @@ pub struct SdtFileEntry {
 
 impl SdtFileEntry {
     /// Порт `SdtFile.fixFileExtension` (используется только имя и тип).
-    pub fn fixed_file_name(&self) -> String {
-        let name = self.name.replace('\\', "/");
+    ///
+    /// Java для неизвестного `SoundType` (`null`) падает с NPE на
+    /// `entry.getType().getExtension()`. Здесь возвращается ошибка — безопаснее,
+    /// чем имя с точкой и пустым расширением.
+    pub fn fixed_file_name(&self) -> Result<String, SoundError> {
+        // Java сначала применяет convertFileSeparators, поэтому на Windows
+        // результат содержит '\', как и ключи WAD.
+        let name = convert_file_separators(&self.name);
         let lower = name.to_ascii_lowercase();
-        let has_known_ext = lower.ends_with(".mp2") || lower.ends_with(".wav");
-        if !has_known_ext {
-            let extension = self.sound_type.map(SoundType::extension).unwrap_or("");
-            if let Some(idx) = name.rfind('.') {
-                return format!("{}.{extension}", &name[..idx]);
-            }
-            return format!("{name}.{extension}");
+        if has_known_audio_extension(&lower) {
+            return Ok(name);
         }
-        name
+        let sound_type = self
+            .sound_type
+            .ok_or_else(|| SoundError::UnknownSoundType(self.name.clone()))?;
+        let extension = sound_type.extension();
+        if let Some(idx) = name.rfind('.') {
+            return Ok(format!("{}.{extension}", &name[..idx]));
+        }
+        Ok(format!("{name}.{extension}"))
     }
 }
 
@@ -1772,5 +1809,56 @@ mod tests {
         push_u32(&mut data, 100);
         data.extend_from_slice(b"sfbk");
         assert!(matches!(SfFile::parse(&data), Err(SoundError::Other(_))));
+    }
+
+    fn sdt_entry_for(name: &str, sound_type: Option<SoundType>) -> SdtFileEntry {
+        SdtFileEntry {
+            header_size: 40,
+            data_size: 1,
+            name: name.to_string(),
+            sample_rate: 22050,
+            bits_per_sample: 16,
+            sound_type,
+            unknown3: 0,
+            n_samples: 0,
+            unknown4: 0,
+            data_offset: 0,
+        }
+    }
+
+    #[test]
+    fn fixed_file_name_uses_native_separators_like_java() {
+        let sep = std::path::MAIN_SEPARATOR;
+        // Известное расширение: Java возвращает имя без изменений, кроме
+        // convertFileSeparators (на Windows — '\').
+        let entry = sdt_entry_for("Global/Track_Zero.WAV", Some(SoundType::WavMono));
+        assert_eq!(
+            entry.fixed_file_name().unwrap(),
+            format!("Global{sep}Track_Zero.WAV")
+        );
+        // Без известного расширения частичное расширение отбрасывается.
+        let entry = sdt_entry_for("Sound.wa", Some(SoundType::Mp2Mono));
+        assert_eq!(entry.fixed_file_name().unwrap(), "Sound.mp2");
+        // NONE — известный тип с пустым расширением, как Java: имя + '.'.
+        let entry = sdt_entry_for("Blank", Some(SoundType::None));
+        assert_eq!(entry.fixed_file_name().unwrap(), "Blank.");
+    }
+
+    #[test]
+    fn fixed_file_name_unknown_type_is_error() {
+        // Java упал бы с NPE на entry.getType().getExtension().
+        let entry = sdt_entry_for("Broken", None);
+        assert!(matches!(
+            entry.fixed_file_name(),
+            Err(SoundError::UnknownSoundType(_))
+        ));
+    }
+
+    #[test]
+    fn fixed_file_name_extension_must_follow_non_space_like_java_regex() {
+        // Java regex `[^\s]+(\.(mp2|wav))$` не считает ".wav" расширением,
+        // если перед точкой нет не-пробельного символа.
+        let entry = sdt_entry_for(".wav", Some(SoundType::WavMono));
+        assert_eq!(entry.fixed_file_name().unwrap(), ".wav");
     }
 }

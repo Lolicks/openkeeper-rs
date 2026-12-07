@@ -101,13 +101,19 @@ impl World {
     /// 262-304). Рабочий получает урон, равный его здоровью, чтобы никто не
     /// вернул землю. Прочие существа уходят: как и `Leave.executeTask`, в
     /// порте они помечаются падающими в портал (`CreatureFall(PORTAL_DROP)`).
-    /// Существо в руке, без сознания/мёртвое, уже падающее, в замахе или с
-    /// задачей `LEAVE` не трогается (`LEFT_ALONE`).
+    /// Пленный (`CreatureImprisoned`) пропускается раньше всех, в том числе
+    /// рабочий. Прочие существа `LEFT_ALONE` — в руке, пытаемые, без
+    /// сознания/мёртвые, падающие, в замахе или с задачей `LEAVE` — не
+    /// трогаются.
     fn send_creatures_away(&mut self, player_id: u8) {
         let mut workers = Vec::new();
         let mut leaving = Vec::new();
         for (index, creature) in self.creatures.iter().enumerate() {
             if creature.owner_id != player_id || creature.removed {
+                continue;
+            }
+            // Java: `CreatureImprisoned` проверяется до ветки рабочего.
+            if creature.imprisoned {
                 continue;
             }
             if creature.worker {
@@ -116,7 +122,10 @@ impl World {
                 }
                 continue;
             }
+            // `LEFT_ALONE`: к уже портированным состояниям добавлены пытки
+            // (`CreatureTortured`).
             if creature.hand_carried
+                || creature.tortured
                 || creature.condition != CreatureCondition::Mobile
                 || creature.falling
                 || creature.ai_state == Some(AiState::MeleeAttack)
@@ -706,6 +715,29 @@ mod tests {
         world.tick_health(&kwd, 1.0, 1.0);
         world.tick_defeat(&kwd, 1.1);
         assert!(world.keeper_defeated(PLAYER).unwrap().creatures_gone);
+    }
+
+    /// `KeeperDefeatSystem.sendCreaturesAway`: пленные и пытаемые остаются,
+    /// пленный рабочий не получает смертельный урон (`CreatureImprisoned`
+    /// проверяется до ветки рабочего, `TORTURED` входит в `LEFT_ALONE`).
+    #[test]
+    fn send_creatures_away_leaves_imprisoned_and_tortured_alone() {
+        let kwd = land_kwd();
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let imprisoned = world.push_test_creature([0.0, 0.0], PLAYER, false, true);
+        let tortured = world.push_test_creature([1.0, 0.0], PLAYER, false, true);
+        let free = world.push_test_creature([2.0, 0.0], PLAYER, false, true);
+        let imprisoned_worker = world.push_test_creature([3.0, 0.0], PLAYER, true, true);
+        world.creatures[imprisoned.0].imprisoned = true;
+        world.creatures[tortured.0].tortured = true;
+        world.creatures[imprisoned_worker.0].imprisoned = true;
+
+        world.send_creatures_away(PLAYER);
+
+        assert!(!world.creatures[imprisoned.0].falling);
+        assert!(!world.creatures[tortured.0].falling);
+        assert!(world.creatures[free.0].falling);
+        assert_eq!(world.creatures[imprisoned_worker.0].damage, None);
     }
 
     /// E23: lastKeeperWins — последний выживший хранитель получает результат.

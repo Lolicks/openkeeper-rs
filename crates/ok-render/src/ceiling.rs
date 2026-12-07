@@ -21,6 +21,7 @@ use ok_assets::kwd::terrain::{terrain_flag, Terrain};
 use ok_assets::kwd::KwdFile;
 use ok_game::world::{RoomInstance, TileState, World};
 
+use crate::deform::Deformer;
 use crate::mesh_cache::MeshCache;
 use crate::tex_cache::TextureCache;
 
@@ -431,6 +432,25 @@ fn patch_vertex_index(i: usize, j: usize) -> usize {
     j * 3 + i
 }
 
+/// Порт `Ceiling.touchesAny`: тайловое пространство, края включительно.
+fn touches_any(tiles: &HashSet<(u16, u16)>, px: f32, py: f32) -> bool {
+    if tiles.is_empty() {
+        return false;
+    }
+    let x0 = (px + 0.5).floor() as i32;
+    let x1 = (px - 0.5).ceil() as i32;
+    let y0 = (py + 0.5).floor() as i32;
+    let y1 = (py - 0.5).ceil() as i32;
+    for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+        if let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) {
+            if tiles.contains(&(x, y)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn add_vertex(
     vertices: &mut Vec<CeilingVertex>,
     samples: &mut ClearanceFieldSamples<'_>,
@@ -438,14 +458,25 @@ fn add_vertex(
     u: f32,
     v: f32,
     height: f32,
+    deformer: Option<&Deformer>,
+    straight: &HashSet<(u16, u16)>,
 ) {
     // Позиция в тайловом пространстве — та же единица, в которой
     // `ClearanceField` индексирует твёрдость.
     let px = tile.0 as f32 - 0.5 + u;
     let py = tile.1 as f32 - 0.5 + v;
+    let mut position = [px * TILE_WIDTH, UNDERFLOOR_HEIGHT + height, py * TILE_WIDTH];
+    let mut normal = normal_at(samples, px, py);
+    // `Ceiling.addVertex`: на грани стены потолок ниже и изгибается вместе
+    // с ней; над столбами (straight) и выше поля деформации — не трогаем.
+    if let Some(deformer) = deformer {
+        if !touches_any(straight, px, py) {
+            (position, normal) = deformer.deform_with_normal(position, normal);
+        }
+    }
     vertices.push(CeilingVertex {
-        position: [px * TILE_WIDTH, UNDERFLOOR_HEIGHT + height, py * TILE_WIDTH],
-        normal: normal_at(samples, px, py),
+        position,
+        normal,
         uv: [u, v],
     });
 }
@@ -456,6 +487,8 @@ fn add_vertex(
 fn create_mesh(
     tiles: &[(u16, u16)],
     samples: &mut ClearanceFieldSamples<'_>,
+    deformer: Option<&Deformer>,
+    straight: &HashSet<(u16, u16)>,
 ) -> (Vec<CeilingVertex>, Vec<u32>) {
     let mut vertices = Vec::with_capacity(tiles.len() * 9);
     let mut indices = Vec::with_capacity(tiles.len() * 24);
@@ -470,7 +503,16 @@ fn create_mesh(
                 let v = j as f32 * STEP;
                 let height = height_at(samples, tile.0 as f32 - 0.5 + u, tile.1 as f32 - 0.5 + v);
                 heights[patch_vertex_index(i, j)] = height;
-                add_vertex(&mut vertices, samples, tile, u, v, height);
+                add_vertex(
+                    &mut vertices,
+                    samples,
+                    tile,
+                    u,
+                    v,
+                    height,
+                    deformer,
+                    straight,
+                );
             }
         }
 
@@ -496,7 +538,16 @@ fn create_mesh(
 
                 if (center_height - flat_height).abs() > SPLIT_THRESHOLD {
                     let center = vertices.len() as u32;
-                    add_vertex(&mut vertices, samples, tile, u, v, center_height);
+                    add_vertex(
+                        &mut vertices,
+                        samples,
+                        tile,
+                        u,
+                        v,
+                        center_height,
+                        deformer,
+                        straight,
+                    );
 
                     indices.extend_from_slice(&[
                         top_left,
@@ -596,8 +647,9 @@ pub fn build_ceiling(
     kwd: &KwdFile,
     _meshes: Option<&mut MeshCache>,
     textures: Option<&TextureCache>,
+    deformer: Option<&Deformer>,
 ) -> Vec<CeilingBatch> {
-    build_ceiling_with_visibility(world, kwd, textures, |_, _| true)
+    build_ceiling_with_visibility(world, kwd, textures, deformer, |_, _| true)
 }
 
 /// То же, но с фильтром видимости fog-of-war: невидимые тайлы патча не
@@ -606,6 +658,7 @@ pub fn build_ceiling_with_visibility<F>(
     world: &World,
     kwd: &KwdFile,
     textures: Option<&TextureCache>,
+    deformer: Option<&Deformer>,
     mut visible: F,
 ) -> Vec<CeilingBatch>
 where
@@ -679,7 +732,7 @@ where
             .clone()
             .unwrap_or_else(|| DEFAULT_CEILING_TEXTURE.to_string());
         let material = material_for(terrain, &requested, textures);
-        let (vertices, indices) = create_mesh(&tiles, &mut samples);
+        let (vertices, indices) = create_mesh(&tiles, &mut samples, deformer, &pillars);
         batches.push(CeilingBatch {
             terrain_id,
             ceiling_resource,
@@ -934,7 +987,7 @@ mod tests {
     #[test]
     fn open_map_builds_one_batch_with_nine_vertices_per_tile() {
         let (kwd, world) = make_world(&[LAND; 9], 3, 3, None);
-        let batches = build_ceiling(&world, &kwd, None, None);
+        let batches = build_ceiling(&world, &kwd, None, None, None);
         assert_eq!(batches.len(), 1);
         let batch = &batches[0];
         assert_eq!(batch.terrain_id, LAND);
@@ -971,7 +1024,7 @@ mod tests {
     fn solid_tiles_have_no_patch_and_are_not_in_batches() {
         let layout = [LAND, LAND, LAND, LAND, ROCK, LAND, LAND, LAND, LAND];
         let (kwd, world) = make_world(&layout, 3, 3, None);
-        let batches = build_ceiling(&world, &kwd, None, None);
+        let batches = build_ceiling(&world, &kwd, None, None, None);
         assert_eq!(batches.len(), 1);
         let batch = &batches[0];
         assert_eq!(batch.tiles.len(), 8);
@@ -987,7 +1040,7 @@ mod tests {
         assert_eq!(world.rooms.len(), 1);
         assert_eq!(world.tile(1, 1).unwrap().room_id, Some(0));
 
-        let batches = build_ceiling(&world, &kwd, None, None);
+        let batches = build_ceiling(&world, &kwd, None, None, None);
         assert_eq!(batches.len(), 2);
 
         let default = batches
@@ -1015,7 +1068,8 @@ mod tests {
     #[test]
     fn visibility_filter_drops_invisible_tiles() {
         let (kwd, world) = make_world(&[LAND; 9], 3, 3, None);
-        let batches = build_ceiling_with_visibility(&world, &kwd, None, |x, y| !(x == 0 && y == 0));
+        let batches =
+            build_ceiling_with_visibility(&world, &kwd, None, None, |x, y| !(x == 0 && y == 0));
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].tiles.len(), 8);
         assert!(!batches[0].tiles.contains(&(0, 0)));
@@ -1063,7 +1117,7 @@ mod tests {
         }
         world.rooms.push(room_instance(1, coordinates));
 
-        let batches = build_ceiling(&world, &kwd, None, None);
+        let batches = build_ceiling(&world, &kwd, None, None, None);
         let tiles: Vec<(u16, u16)> = batches.iter().flat_map(|b| b.tiles.clone()).collect();
         assert_eq!(tiles.len(), 21);
         for corner in [(0, 0), (4, 0), (0, 4), (4, 4)] {
@@ -1112,5 +1166,39 @@ mod tests {
         let material = material_for(&plain, "Ceiling", None);
         assert_eq!(material.ambient, None);
         assert_eq!(material.specular, None);
+    }
+
+    #[test]
+    fn touches_any_includes_tile_edges() {
+        // Порт `Ceiling.touchesAny`: тайл (1,1) занимает 0.5..1.5.
+        let tiles: HashSet<(u16, u16)> = [(1u16, 1u16)].into_iter().collect();
+        assert!(touches_any(&tiles, 1.0, 1.0));
+        assert!(touches_any(&tiles, 0.5, 0.5), "угол включён");
+        assert!(touches_any(&tiles, 1.5, 1.0), "ребро включено");
+        assert!(!touches_any(&tiles, 3.0, 3.0));
+        assert!(!touches_any(&HashSet::new(), 1.0, 1.0));
+    }
+
+    #[test]
+    fn ceiling_vertices_follow_the_deformer() {
+        // (8): низкий потолок у стены изгибается вместе со стеной.
+        use crate::deform::{DeformPins, Deformer, TileShape};
+        let layout = [LAND, LAND, LAND, LAND, ROCK, LAND, LAND, LAND, LAND];
+        let (kwd, world) = make_world(&layout, 3, 3, None);
+        let shape = |x: i32, y: i32| {
+            let solid = layout[y as usize * 3 + x as usize] == ROCK;
+            TileShape::new(solid, 0.25, 0.125, [0.0; 3], [0.0; 3])
+        };
+        let deformer = Deformer::new(3, 3, shape, &DeformPins::new());
+
+        let plain = build_ceiling(&world, &kwd, None, None, None);
+        let bent = build_ceiling(&world, &kwd, None, None, Some(&deformer));
+        assert_eq!(plain.len(), bent.len());
+        let changed = plain
+            .iter()
+            .flat_map(|batch| batch.vertices.iter())
+            .zip(bent.iter().flat_map(|batch| batch.vertices.iter()))
+            .any(|(a, b)| a.position != b.position || a.normal != b.normal);
+        assert!(changed, "потолок не деформирован");
     }
 }

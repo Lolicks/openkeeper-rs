@@ -132,18 +132,18 @@ fn has_resource(resource: &Option<ArtResource>) -> bool {
         .unwrap_or(false)
 }
 
-/// Порт `MapViewController.getTorchTerrain`.
+/// Порт `MapViewController.getTorchTerrain`: террейн соседа берётся через
+/// fog-aware `getTerrain` (`World::render_terrain`), а не из сырого тайла.
 fn torch_terrain<'a>(
     kwd: &'a KwdFile,
     world: &ok_game::World,
     x: i32,
     y: i32,
 ) -> Option<&'a Terrain> {
-    if x < 0 || y < 0 {
+    let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) else {
         return None;
-    }
-    let tile = world.tile(x as u16, y as u16)?;
-    let terrain = kwd.terrain_tiles.as_ref()?.get(&tile.terrain_id)?;
+    };
+    let terrain = world.render_terrain(kwd, x, y)?;
     if has_torches(terrain) {
         Some(terrain)
     } else {
@@ -152,11 +152,21 @@ fn torch_terrain<'a>(
 }
 
 /// Готовый факел: модель, мировая позиция и поворот.
+///
+/// `model` — пустая строка, когда у комнаты нет модели факела, но свет всё
+/// равно ставится (Java `name == null`, `addTorchLight` безусловен).
 #[derive(Debug, Clone)]
 pub struct TorchPlacement {
     pub model: String,
     pub position: [f32; 3],
     pub rotation: f32,
+}
+
+impl TorchPlacement {
+    /// Есть ли у факела модель (иначе — только источник света).
+    pub fn has_model(&self) -> bool {
+        !self.model.is_empty()
+    }
 }
 
 /// Порт `handleTorch`/`addTorch` для всех тайлов карты.
@@ -171,14 +181,16 @@ pub fn build(world: &ok_game::World, kwd: &KwdFile) -> Vec<TorchPlacement> {
 
     let mut result = Vec::new();
     for tile in &world.tiles {
-        let Some(terrain) = kwd
-            .terrain_tiles
-            .as_ref()
-            .and_then(|t| t.get(&tile.terrain_id))
-        else {
+        // Java: `torchesEnabled && fogOfWarInformation.isExplored(p)` — на
+        // неисследованном тайле факела (и света от него) нет.
+        if !world.is_explored(tile.x, tile.y) {
+            continue;
+        }
+        // Террейн — через fog-aware `getTerrain`, как в `handleTile`.
+        let Some(terrain) = world.render_terrain(kwd, tile.x, tile.y) else {
             continue;
         };
-        // Факелы только на не-SOLID полу (fog of war считаем исследованным).
+        // Факелы только на не-SOLID полу.
         if terrain.has_flag(terrain_flag::SOLID) {
             continue;
         }
@@ -214,7 +226,7 @@ fn add_torch(
     kwd: &KwdFile,
 ) -> Option<TorchPlacement> {
     // Модель `Torch1`, если комната не задаёт свою.
-    let mut model = Some("Torch1".to_string());
+    let mut model = "Torch1".to_string();
     let mut height = wall_terrain.light_height;
     let (angle, offset) = direction.placement();
 
@@ -226,11 +238,14 @@ fn add_torch(
         else {
             return None;
         };
+        // Java: `name = null`, если у комнаты нет ресурса факела, но свет
+        // добавляется всё равно. Пустая строка = модель отсутствует.
         model = room_def
             .torch
             .as_ref()
             .filter(|r| !r.name.is_empty())
-            .map(|r| r.name.clone());
+            .map(|r| r.name.clone())
+            .unwrap_or_default();
         // Флаги TORCH_COLOR_* добавляют полный канал (LightConstants.withBonus).
         let bonus = |channel: u8, flag: u32| -> u8 {
             if room_def.flags & flag != 0 {
@@ -252,7 +267,9 @@ fn add_torch(
         let _ = room;
     }
 
-    model.map(|model| TorchPlacement {
+    // `addTorchLight` безусловен: размещение создаётся всегда, даже без
+    // модели. Свет собирает scene по позиции/повороту этого размещения.
+    Some(TorchPlacement {
         model,
         position: [
             tile_x as f32 + offset.0,
@@ -261,4 +278,96 @@ fn add_torch(
         ],
         rotation: angle,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use ok_assets::kwd::art::{ArtResource, ArtResourceData};
+    use ok_assets::kwd::catalog::Room;
+
+    fn art_resource(name: &str) -> ArtResource {
+        ArtResource {
+            name: name.to_string(),
+            flags: 0,
+            type_raw: 2,
+            r#type: None,
+            sometimes_one: 0,
+            start_af: None,
+            end_af: None,
+            unknown_n: None,
+            data: ArtResourceData::None,
+        }
+    }
+
+    fn room(torch: Option<&str>) -> Room {
+        Room {
+            terrain_id: 7,
+            torch: torch.map(art_resource),
+            // Нулевой цвет — fallback-высота 1.5 (`DEFAULT_TORCH_LIGHT_HEIGHT...`).
+            torch_color: Default::default(),
+            ..Room::default()
+        }
+    }
+
+    fn kwd_with_room(room: Room) -> KwdFile {
+        let mut rooms = BTreeMap::new();
+        rooms.insert(7u8, room);
+        KwdFile {
+            rooms_by_terrain_id: Some(rooms),
+            ..KwdFile::default()
+        }
+    }
+
+    #[test]
+    fn wall_torch_defaults_to_torch1() {
+        let kwd = KwdFile::default();
+        let wall = Terrain {
+            light_height: 1.75,
+            ..Terrain::default()
+        };
+        let floor = Terrain::default();
+        let placement =
+            add_torch(2, 3, TorchDirection::North, &wall, &floor, None, &kwd).expect("факел");
+        assert_eq!(placement.model, "Torch1");
+        assert_eq!(placement.position, [2.0, 1.75, 2.5]);
+        assert!((placement.rotation + std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!(placement.has_model());
+    }
+
+    #[test]
+    fn room_torch_uses_room_resource_name() {
+        let kwd = kwd_with_room(room(Some("MyTorch")));
+        let wall = Terrain::default();
+        let floor = Terrain {
+            terrain_id: 7,
+            flags: terrain_flag::ROOM,
+            ..Terrain::default()
+        };
+        let placement =
+            add_torch(1, 1, TorchDirection::East, &wall, &floor, None, &kwd).expect("факел");
+        assert_eq!(placement.model, "MyTorch");
+        assert!(placement.has_model());
+    }
+
+    #[test]
+    fn room_without_torch_resource_still_places_the_light() {
+        // Java: `name = null`, модель не ставится, но `addTorchLight`
+        // всё равно вызывается. В порте модель — пустая строка.
+        let kwd = kwd_with_room(room(None));
+        let wall = Terrain::default();
+        let floor = Terrain {
+            terrain_id: 7,
+            flags: terrain_flag::ROOM,
+            ..Terrain::default()
+        };
+        let placement =
+            add_torch(1, 1, TorchDirection::West, &wall, &floor, None, &kwd).expect("свет");
+        assert!(!placement.has_model());
+        assert!(placement.model.is_empty());
+        // fallback-высота светлой комнаты.
+        assert_eq!(placement.position[1], DEFAULT_TORCH_LIGHT_HEIGHT);
+    }
 }

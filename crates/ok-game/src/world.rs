@@ -2640,8 +2640,14 @@ impl World {
             else {
                 continue;
             };
-            // Как в Java: существо в закрытой двери не видит.
-            if self.fog_door_blocks(kwd, point) {
+            // Как в Java `updateCreatureVision`: пропускаем только тайл из
+            // `closedDoorTiles`, который пополняется при `!DoorViewState.open`
+            // (blueprint-двери не в счёт). `IS_BARRICADE` здесь не важен, а
+            // открытая дверь обзор не отнимает.
+            let closed_door = self
+                .doors_at(point)
+                .any(|(_, door)| !door.blueprint && !door.open);
+            if closed_door {
                 continue;
             }
             let (vision_radius, perception_range) = kwd
@@ -2666,8 +2672,7 @@ impl World {
     }
 
     /// Порт `FogOfWarController.blocksSight`: за картой и в SOLID смотреть
-    /// нельзя; построенная не-баррикада закрывает вид (порт `DoorViewState`:
-    /// открытость дверей пока не моделируется, считается закрытой).
+    /// нельзя; построенная не-баррикада закрывает вид независимо от `open`.
     fn fog_blocks_sight(&self, kwd: &KwdFile, point: crate::navigation::Point) -> bool {
         let Some(tile) = self.tile(point.0, point.1) else {
             return true;
@@ -2678,6 +2683,11 @@ impl World {
         self.fog_door_blocks(kwd, point)
     }
 
+    /// `FogOfWarController.blocksSight`: построенная не-баррикадная дверь
+    /// закрывает вид независимо от `open` (Java `DoorViewState.open` — только
+    /// представление). Для пропуска наблюдателя `update_fog_of_war` этот
+    /// предикат не использует: там важны только закрытые двери
+    /// (`closedDoorTiles`).
     fn fog_door_blocks(&self, kwd: &KwdFile, point: crate::navigation::Point) -> bool {
         self.doors_at(point).any(|(_, door)| {
             if door.blueprint {

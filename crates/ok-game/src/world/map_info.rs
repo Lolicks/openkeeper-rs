@@ -722,6 +722,8 @@ impl World {
             health_gain_time: None,
             recharged_time: 0.0,
             charge_start_time: None,
+            threat: 0,
+            threat_end_time: 0.0,
         });
         TrapPlacementFailure::None
     }
