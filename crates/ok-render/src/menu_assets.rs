@@ -12,6 +12,7 @@
 //! Файлы установки нужны только [`MenuAssets::load`]; unit-тесты покрывают
 //! лишь [`substitute`] и не требуют установленного Dungeon Keeper 2.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Cursor as IoCursor;
@@ -96,6 +97,12 @@ pub struct MenuAssets {
     pub texts: HashMap<u32, String>,
     /// Логотип `(ширина, высота, пиксели 0xRRGGBBAA)`; `None`, если нет.
     pub logo: Option<(u32, u32, Vec<u32>)>,
+    /// Каталог `Data/Text/Default` — откуда читаются STR-бандлы уровней.
+    text_dir: PathBuf,
+    /// `Data/FrontEnd.WAD` — картинки целей брифинга.
+    frontend_wad: PathBuf,
+    /// Кеш изображений FrontEnd.WAD по запрошенному имени записи.
+    images: RefCell<HashMap<String, Option<(u32, u32, Vec<u32>)>>>,
 }
 
 impl MenuAssets {
@@ -115,7 +122,8 @@ impl MenuAssets {
 
         let texts = load_texts(&text_dir.join("Text.str"))?;
 
-        let logo = match load_logo(&dk2_root.join(FRONTEND_WAD)) {
+        let frontend_wad = dk2_root.join(FRONTEND_WAD);
+        let logo = match load_logo(&frontend_wad) {
             Ok(logo) => logo,
             Err(error) => {
                 log::warn!("меню: логотип не загружен: {error}");
@@ -123,8 +131,94 @@ impl MenuAssets {
             }
         };
 
-        Ok(Self { fonts, texts, logo })
+        Ok(Self {
+            fonts,
+            texts,
+            logo,
+            text_dir,
+            frontend_wad,
+            images: RefCell::new(HashMap::new()),
+        })
     }
+
+    /// Прочитать STR-бандл `Data/Text/Default/<name>.str` (кодовая страница
+    /// `MBToUni.dat` лежит рядом) в карту «индекс -> текст».
+    ///
+    /// Имя бандла — без расширения, например `LEVEL1_BRIEFING`. Ошибка
+    /// (нет файла, битый заголовок) означает, что брифинга нет.
+    pub fn load_str_bundle(
+        &self,
+        name: &str,
+    ) -> Result<HashMap<u32, String>, MenuAssetsError> {
+        load_texts(&self.text_dir.join(format!("{name}.str")))
+    }
+
+    /// Достать PNG из `Data/FrontEnd.WAD` и декодировать в RGBA-пиксели
+    /// `(ширина, высота, 0xRRGGBBAA)`.
+    ///
+    /// Разделители пути и регистр не важны: записи WAD на Windows хранят
+    /// `\`, а Nifty-имена используют `/`. Результат кешируется по
+    /// запрошенному имени; `None` — записи нет или PNG не декодировался.
+    pub fn frontend_image(&self, name: &str) -> Option<(u32, u32, Vec<u32>)> {
+        if let Some(cached) = self.images.borrow().get(name) {
+            return (*cached).clone();
+        }
+        let image = self.read_frontend_image(name);
+        self.images
+            .borrow_mut()
+            .insert(name.to_string(), image.clone());
+        image
+    }
+
+    /// Загрузка одного изображения FrontEnd.WAD без учёта кеша.
+    fn read_frontend_image(&self, name: &str) -> Option<(u32, u32, Vec<u32>)> {
+        let wad = match WadFile::open(&self.frontend_wad) {
+            Ok(wad) => wad,
+            Err(error) => {
+                log::warn!("меню: FrontEnd.WAD: {error}");
+                return None;
+            }
+        };
+        let Some(entry) = find_wad_entry(&wad, name) else {
+            log::warn!("меню: в FrontEnd.WAD нет {name}");
+            return None;
+        };
+        let bytes = match wad.get_file_data(&entry) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                log::warn!("меню: {entry}: {error}");
+                return None;
+            }
+        };
+        match decode_png_rgba(&bytes, &entry) {
+            Ok(image) => Some(image),
+            Err(error) => {
+                log::warn!("меню: {error}");
+                None
+            }
+        }
+    }
+}
+
+/// Нормализованное имя записи WAD: `/` и `\` — к одному виду, без регистра.
+fn normalize_wad_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c == '/' || c == '\\' {
+                '/'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+/// Найти запись WAD по имени без учёта регистра и вида разделителей.
+fn find_wad_entry(wad: &WadFile, name: &str) -> Option<String> {
+    let wanted = normalize_wad_name(name);
+    wad.wad_file_entries()
+        .find(|candidate| normalize_wad_name(candidate) == wanted)
+        .map(|candidate| candidate.to_string())
 }
 
 /// Разобрать один BF4-шрифт в `FontAsset` с именем грани `face`.

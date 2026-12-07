@@ -12,14 +12,15 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ok_assets::font::FontAsset;
+use ok_assets::kwd::KwdFile;
 use ok_ui::{DrawCommand, DrawKind, Screen, UiDocument, UiNode};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
@@ -40,11 +41,20 @@ const MAIN_MENU_XML: &str =
 const LOGO_TEXTURE: &str = "Textures/Logo.png";
 /// Чёрный фон (3D-фронтенд позже).
 const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+/// Экран брифинга перед запуском кампанейного уровня.
+const BRIEFING_SCREEN: &str = "briefing";
+/// Текст Java `showBriefing` при отсутствии бандла уровня.
+const NO_BRIEFING: &str = "No Briefing available";
+/// Шаблон картинки целей из `MainMenuScreenController.OBJECTIVE_IMAGE_URL`.
+const OBJECTIVE_IMAGE_URL: &str = "Textures/Obj_Shots";
 
 /// Запуск главного меню. Ошибки загрузки логируются, окно не открывается.
 ///
-/// Внешний цикл: меню -> выбранный уровень -> после закрытия игры меню
-/// (дебрифинг с итогом, затем `start`, как в оригинальном фронтенде).
+/// `EventLoop` и окно создаются ровно один раз: winit на Windows не даёт
+/// пересоздать event loop в том же процессе. Выбранный уровень запускается
+/// дочерним процессом из самого event loop (см. [`MenuApp::spawn_level`]),
+/// а после его выхода меню просто показывает дебрифинг / `start`, не
+/// закрывая и не пересоздавая окно.
 pub fn run(dk2_root: PathBuf) {
     let assets = match MenuAssets::load(&dk2_root) {
         Ok(assets) => assets,
@@ -54,115 +64,20 @@ pub fn run(dk2_root: PathBuf) {
             return;
         }
     };
-
-    let mut next = MenuStart::Start;
-    loop {
-        let Some(level) = run_menu_once(&dk2_root, &assets, &next) else {
-            return;
-        };
-        record_attempt(&level);
-        next = match play_level(&dk2_root, &level) {
-            Ok(LevelOutcome::Won) => {
-                mark_level_completed(&level);
-                MenuStart::Debrief { won: true }
-            }
-            Ok(LevelOutcome::Lost) => MenuStart::Debrief { won: false },
-            Ok(LevelOutcome::None) => MenuStart::Start,
-            Err(error) => {
-                log::error!("меню: {} не запущен: {error}", level.file_name());
-                MenuStart::Start
-            }
-        };
-    }
-}
-
-/// Показать меню до выхода или выбора уровня.
-fn run_menu_once(
-    dk2_root: &Path,
-    assets: &MenuAssets,
-    start: &MenuStart,
-) -> Option<CampaignLevel> {
-    let mut doc = match UiDocument::parse(MAIN_MENU_XML) {
-        Ok(doc) => doc,
-        Err(error) => {
-            log::error!("меню: MainMenu.xml: {error}");
-            return None;
-        }
+    let Some(mut app) = MenuApp::new(dk2_root, assets) else {
+        return;
     };
-    if doc.screen("start").is_none() {
-        log::error!("меню: в MainMenu.xml нет экрана start");
-        return None;
-    }
-    // Попап подтверждения не собирается `UiDocument` (это `<popup>`), поэтому
-    // добавляем его синтетическим экраном с оригинальными текстами.
-    doc.screens.push(confirm_screen());
-    enable_load_game(&mut doc);
-    apply_texts(&mut doc, &assets.texts);
-
-    // Экран после игры: дебрифинг (порт `showDebriefingScreen`) или `start`.
-    let screen = match start {
-        MenuStart::Debrief { won } => {
-            if fill_debriefing(&mut doc, &assets.texts, *won) {
-                "debriefing"
-            } else {
-                "start"
-            }
-        }
-        MenuStart::Start => "start",
-    };
-
-    // Оригинальные EngineTextures нужны только для команд-картинок; логотип
-    // кладём в кеш вручную (он лежит в Data/FrontEnd.WAD).
-    let textures = match TextureCache::open(dk2_root) {
-        Ok(textures) => textures,
-        Err(error) => {
-            log::warn!("меню: EngineTextures недоступен: {error}");
-            TextureCache::empty()
-        }
-    };
-    if let Some((width, height, pixels)) = &assets.logo {
-        textures.put(LOGO_TEXTURE, *width, *height, logo_argb(pixels));
-    }
-
-    let fonts: Vec<FontAsset> = assets
-        .fonts
-        .iter()
-        .map(|(_, font)| font.clone())
-        .collect();
 
     let event_loop = match EventLoop::new() {
         Ok(event_loop) => event_loop,
         Err(error) => {
             log::error!("меню: event loop: {error}");
-            return None;
+            return;
         }
-    };
-    let mut app = MenuApp {
-        window: None,
-        renderer: None,
-        doc,
-        screen: screen.to_string(),
-        fonts,
-        textures,
-        cursors: CursorManager::new(dk2_root),
-        cursor: None,
-        hovered: None,
-        camera: PlayerCamera::new(CameraPreset::default(), [1.0, 1.0]),
-        scene: Scene {
-            vertices: Vec::new(),
-            batches: Vec::new(),
-            has_animations: false,
-            static_vertex_count: 0,
-        },
-        start: Instant::now(),
-        dk2_root: dk2_root.to_path_buf(),
-        progress: load_progress(),
-        outcome: None,
     };
     if let Err(error) = event_loop.run_app(&mut app) {
         log::error!("меню: run_app: {error}");
     }
-    app.outcome.map(|MenuOutcome::Play(level)| level)
 }
 
 /// Прогресс кампании из `~/.OpenKeeper/openkeeper.properties`.
@@ -181,8 +96,7 @@ fn load_progress() -> CampaignProgress {
 }
 
 /// Увеличить и сохранить число попыток выбранного уровня.
-fn record_attempt(level: &CampaignLevel) {
-    let mut progress = load_progress();
+fn record_attempt(progress: &mut CampaignProgress, level: &CampaignLevel) {
     let attempts = progress.increase_attempts(level);
     if let Err(error) = progress.save() {
         log::warn!("меню: сохранить попытки: {error}");
@@ -191,44 +105,6 @@ fn record_attempt(level: &CampaignLevel) {
         "меню: {} — попытка {attempts}",
         level.file_name()
     );
-}
-
-/// Запустить KWD-уровень в отдельном процессе и дождаться закрытия окна.
-///
-/// Почему отдельный процесс: winit на Windows не даёт создать второй
-/// `EventLoop` в том же процессе, а `scene::run` создаёт свой. Меню и игра —
-/// разные процессы одного и того же exe; после выхода из игры меню
-/// переоткрывается. Позже это можно свести к одному event loop.
-///
-/// Игра сообщает итог через `OPENKEEPER_RESULT_FILE` (см. `scene.rs`):
-/// путь передаётся в `Command::env`, файл читается после выхода.
-fn play_level(
-    dk2_root: &Path,
-    level: &CampaignLevel,
-) -> Result<LevelOutcome, String> {
-    let path = level.resolve_path(dk2_root);
-    if !path.is_file() {
-        return Err(format!("{}: файл уровня не найден", path.display()));
-    }
-    let exe = std::env::current_exe()
-        .map_err(|error| format!("текущий exe: {error}"))?;
-    let result_file = result_file_path();
-    let _ = std::fs::remove_file(&result_file);
-    log::warn!("меню: игра {} ({})", level.file_name(), path.display());
-    let status = std::process::Command::new(&exe)
-        .arg("--dk2")
-        .arg(dk2_root)
-        .arg("render")
-        .arg(&path)
-        .env("OPENKEEPER_RESULT_FILE", &result_file)
-        .status()
-        .map_err(|error| format!("запуск игры: {error}"))?;
-    let outcome = read_level_outcome(&result_file);
-    let _ = std::fs::remove_file(&result_file);
-    if !status.success() {
-        return Err(format!("игра завершилась: {status}"));
-    }
-    Ok(outcome)
 }
 
 /// Уникальный временный файл для итога дочерней игры.
@@ -260,20 +136,6 @@ fn read_level_outcome(path: &Path) -> LevelOutcome {
             }
             LevelOutcome::None
         }
-    }
-}
-
-/// Отметить уровень пройденным и сохранить прогресс (`mark_completed`).
-fn mark_level_completed(level: &CampaignLevel) {
-    let mut progress = load_progress();
-    progress.mark_completed(level);
-    if let Err(error) = progress.save() {
-        log::error!(
-            "меню: сохранить прохождение {}: {error}",
-            level.file_name()
-        );
-    } else {
-        log::warn!("меню: {} пройден", level.file_name());
     }
 }
 
@@ -323,20 +185,6 @@ fn reset_level(progress: &mut CampaignProgress, level: CampaignLevel) {
     progress.set_attempts(&level, 0);
 }
 
-/// Чем закончился очередной показ меню: `None` в [`MenuApp::outcome`] —
-/// выход, `Play` — запустить кампанейный уровень.
-enum MenuOutcome {
-    Play(CampaignLevel),
-}
-
-/// С какого экрана открывается меню после очередной игры.
-enum MenuStart {
-    /// Обычный запуск: экран `start`.
-    Start,
-    /// Дебрифинг после игры: победа или поражение.
-    Debrief { won: bool },
-}
-
 /// Итог дочерней игры из временного файла результата.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LevelOutcome {
@@ -363,13 +211,88 @@ struct MenuApp {
     start: Instant,
     /// Корень установки DK2 — путь к картам кампании.
     dk2_root: PathBuf,
+    /// Ассеты меню: бандлы брифинга и картинки FrontEnd.WAD.
+    assets: MenuAssets,
     /// Прогресс кампании (Java Properties).
     progress: CampaignProgress,
-    /// Уровень, выбранный для запуска после выхода из меню.
-    outcome: Option<MenuOutcome>,
+    /// Уровень, чей брифинг сейчас показан (стартует по `startLevel(campaign)`).
+    pending: Option<CampaignLevel>,
+    /// Запущенная дочерняя игра: пока она идёт, окно меню скрыто.
+    game: Option<PendingGame>,
+}
+
+/// Дочерний процесс уровня: итог читается после его выхода.
+struct PendingGame {
+    child: std::process::Child,
+    level: CampaignLevel,
+    result_path: PathBuf,
 }
 
 impl MenuApp {
+    /// Собрать меню: разметка, ассеты и прогресс. `None` — ошибка разметки.
+    fn new(dk2_root: PathBuf, assets: MenuAssets) -> Option<MenuApp> {
+        let mut doc = match UiDocument::parse(MAIN_MENU_XML) {
+            Ok(doc) => doc,
+            Err(error) => {
+                log::error!("меню: MainMenu.xml: {error}");
+                return None;
+            }
+        };
+        if doc.screen("start").is_none() {
+            log::error!("меню: в MainMenu.xml нет экрана start");
+            return None;
+        }
+        // Попап подтверждения не собирается `UiDocument` (это `<popup>`),
+        // поэтому добавляем его синтетическим экраном с оригинальными текстами.
+        doc.screens.push(confirm_screen());
+        enable_load_game(&mut doc);
+        apply_texts(&mut doc, &assets.texts);
+
+        // Оригинальные EngineTextures нужны только для команд-картинок;
+        // логотип кладём в кеш вручную (он лежит в Data/FrontEnd.WAD).
+        let textures = match TextureCache::open(&dk2_root) {
+            Ok(textures) => textures,
+            Err(error) => {
+                log::warn!("меню: EngineTextures недоступен: {error}");
+                TextureCache::empty()
+            }
+        };
+        if let Some((width, height, pixels)) = &assets.logo {
+            textures.put(LOGO_TEXTURE, *width, *height, logo_argb(pixels));
+        }
+
+        let fonts: Vec<FontAsset> = assets
+            .fonts
+            .iter()
+            .map(|(_, font)| font.clone())
+            .collect();
+
+        Some(MenuApp {
+            window: None,
+            renderer: None,
+            doc,
+            screen: "start".to_string(),
+            fonts,
+            textures,
+            cursors: CursorManager::new(&dk2_root),
+            cursor: None,
+            hovered: None,
+            camera: PlayerCamera::new(CameraPreset::default(), [1.0, 1.0]),
+            scene: Scene {
+                vertices: Vec::new(),
+                batches: Vec::new(),
+                has_animations: false,
+                static_vertex_count: 0,
+            },
+            start: Instant::now(),
+            dk2_root,
+            assets,
+            progress: load_progress(),
+            pending: None,
+            game: None,
+        })
+    }
+
     fn init_renderer(&mut self) {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let Some(window) = &self.window else { return };
@@ -444,15 +367,16 @@ impl MenuApp {
     fn dispatch(&mut self, event_loop: &ActiveEventLoop, action: &str) {
         match action {
             "quitToOS()" => {
+                self.stop_game();
                 event_loop.exit();
                 return;
             }
             "newCampaign()" => {
-                self.new_campaign(event_loop);
+                self.new_campaign();
                 return;
             }
             "confirmNewCampaign()" => {
-                self.confirm_new_campaign(event_loop);
+                self.confirm_new_campaign();
                 return;
             }
             "cancelNewCampaign()" => {
@@ -464,9 +388,14 @@ impl MenuApp {
                 log::warn!("меню: loadGame not implemented");
                 return;
             }
+            "startLevel(campaign)" => {
+                self.begin_pending_level();
+                return;
+            }
             "cancelLevelSelect()" => {
                 // 3D-карта кампании подключается позже — пока в start.
-                log::warn!("меню: дебрифинг закрыт — start");
+                log::warn!("меню: выбор уровня закрыт — start");
+                self.pending = None;
                 self.show_screen("start");
                 return;
             }
@@ -477,7 +406,10 @@ impl MenuApp {
             .and_then(|rest| rest.strip_suffix(')'))
         {
             match target {
-                "quitGame" | "quitToOS" => event_loop.exit(),
+                "quitGame" | "quitToOS" => {
+                    self.stop_game();
+                    event_loop.exit()
+                }
                 other if self.doc.screen(other).is_some() => {
                     log::warn!("меню: экран {other}");
                     self.show_screen(other);
@@ -495,7 +427,7 @@ impl MenuApp {
     }
 
     /// Порт `newCampaign`: если прогресс уже есть — подтверждение сброса.
-    fn new_campaign(&mut self, event_loop: &ActiveEventLoop) {
+    fn new_campaign(&mut self) {
         let next = self.progress.next_playable_level();
         if next > LAST_LEVEL {
             log::warn!("меню: все уровни кампании пройдены");
@@ -506,25 +438,173 @@ impl MenuApp {
             self.show_screen("confirmNewCampaign");
             return;
         }
-        self.start_level(next, event_loop);
+        self.select_level(next);
     }
 
-    /// Порт `confirmNewCampaign`: сброс прогресса и старт Level1.
-    fn confirm_new_campaign(&mut self, event_loop: &ActiveEventLoop) {
+    /// Порт `confirmNewCampaign`: сброс прогресса и брифинг Level1.
+    fn confirm_new_campaign(&mut self) {
         reset_campaign_progress(&mut self.progress);
         if let Err(error) = self.progress.save() {
             log::error!("меню: сохранить сброс кампании: {error}");
         }
-        log::warn!("меню: прогресс сброшен, старт Level1");
-        self.start_level(1, event_loop);
+        log::warn!("меню: прогресс сброшен, Level1");
+        self.select_level(1);
     }
 
-    /// Запомнить уровень и выйти из цикла меню: игру запустит [`run`].
-    fn start_level(&mut self, number: u8, event_loop: &ActiveEventLoop) {
+    /// Выбрать уровень и показать его брифинг (`showBriefing`), не запуская
+    /// игру. Запуск — по кнопке `startLevel(campaign)`.
+    fn select_level(&mut self, number: u8) {
         let level = choose_level(&self.dk2_root, number);
-        log::warn!("меню: выбран {}", level.file_name());
-        self.outcome = Some(MenuOutcome::Play(level));
-        event_loop.exit();
+        log::warn!("меню: выбран {} — брифинг", level.file_name());
+        fill_briefing(
+            &mut self.doc,
+            &self.assets,
+            &self.textures,
+            &self.dk2_root,
+            &level,
+        );
+        self.pending = Some(level);
+        self.show_screen(BRIEFING_SCREEN);
+    }
+
+    /// `startLevel(campaign)`: запустить `pending` в дочернем процессе.
+    fn begin_pending_level(&mut self) {
+        let Some(level) = self.pending.take() else {
+            log::warn!("меню: нет выбранного уровня для запуска");
+            return;
+        };
+        log::warn!("меню: старт {}", level.file_name());
+        self.spawn_level(level);
+    }
+
+    /// Запустить KWD-уровень дочерним процессом, не блокируя event loop.
+    ///
+    /// Почему отдельный процесс: winit на Windows не даёт создать второй
+    /// `EventLoop` в том же процессе, а `scene::run` создаёт свой. Меню
+    /// скрывается до выхода игры, итог сообщается через
+    /// `OPENKEEPER_RESULT_FILE` (см. `scene.rs`).
+    fn spawn_level(&mut self, level: CampaignLevel) {
+        let path = level.resolve_path(&self.dk2_root);
+        if !path.is_file() {
+            log::error!("меню: {}: файл уровня не найден", path.display());
+            self.show_screen("start");
+            return;
+        }
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                log::error!("меню: текущий exe: {error}");
+                self.show_screen("start");
+                return;
+            }
+        };
+        let result_path = result_file_path();
+        let _ = std::fs::remove_file(&result_path);
+        record_attempt(&mut self.progress, &level);
+        log::warn!("меню: игра {} ({})", level.file_name(), path.display());
+        match std::process::Command::new(&exe)
+            .arg("--dk2")
+            .arg(&self.dk2_root)
+            .arg("render")
+            .arg(&path)
+            .env("OPENKEEPER_RESULT_FILE", &result_path)
+            .spawn()
+        {
+            Ok(child) => {
+                if let Some(window) = &self.window {
+                    window.set_visible(false);
+                }
+                log::warn!("меню: игра запущена, pid {}", child.id());
+                self.game = Some(PendingGame {
+                    child,
+                    level,
+                    result_path,
+                });
+            }
+            Err(error) => {
+                log::error!("меню: {} не запущен: {error}", level.file_name());
+                let _ = std::fs::remove_file(&result_path);
+                self.show_screen("start");
+            }
+        }
+    }
+
+    /// Опрос дочерней игры; вызывается из `about_to_wait` каждый тик.
+    fn poll_game(&mut self) {
+        let poll = self.game.as_mut().map(|game| game.child.try_wait());
+        match poll {
+            None | Some(Ok(None)) => {}
+            Some(Ok(Some(_status))) => {
+                if let Some(game) = self.game.take() {
+                    self.finish_game(game);
+                }
+            }
+            Some(Err(error)) => {
+                log::warn!("меню: опрос игры: {error}");
+                if let Some(mut game) = self.game.take() {
+                    let _ = game.child.kill();
+                    let _ = game.child.wait();
+                    let _ = std::fs::remove_file(&game.result_path);
+                }
+                self.show_screen("start");
+            }
+        }
+    }
+
+    /// Игра завершилась: показать окно меню и экран итога.
+    fn finish_game(&mut self, mut game: PendingGame) {
+        let _ = game.child.wait();
+        if let Some(window) = &self.window {
+            window.set_visible(true);
+            window.focus_window();
+            window.request_redraw();
+        }
+        let outcome = read_level_outcome(&game.result_path);
+        let _ = std::fs::remove_file(&game.result_path);
+        match outcome {
+            LevelOutcome::Won => {
+                self.progress.mark_completed(&game.level);
+                if let Err(error) = self.progress.save() {
+                    log::error!(
+                        "меню: сохранить прохождение {}: {error}",
+                        game.level.file_name()
+                    );
+                } else {
+                    log::warn!("меню: {} пройден", game.level.file_name());
+                }
+                self.show_debriefing(true);
+            }
+            LevelOutcome::Lost => self.show_debriefing(false),
+            LevelOutcome::None => {
+                log::warn!(
+                    "меню: {} закрыт без результата — start",
+                    game.level.file_name()
+                );
+                self.show_screen("start");
+            }
+        }
+    }
+
+    /// Дебрифинг с итогом (`fill_debriefing`) или `start`, если его нет.
+    fn show_debriefing(&mut self, won: bool) {
+        if fill_debriefing(&mut self.doc, &self.assets.texts, won) {
+            self.show_screen("debriefing");
+        } else {
+            self.show_screen("start");
+        }
+    }
+
+    /// Остановить дочернюю игру (при выходе из меню) и убрать её результат.
+    fn stop_game(&mut self) {
+        let Some(mut game) = self.game.take() else {
+            return;
+        };
+        let _ = game.child.kill();
+        let _ = game.child.wait();
+        let _ = std::fs::remove_file(&game.result_path);
+        if let Some(window) = &self.window {
+            window.set_visible(true);
+        }
     }
 
     fn frame(&mut self) {
@@ -613,7 +693,11 @@ impl ApplicationHandler for MenuApp {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                // Если игра ещё идёт — сначала убить дочерний процесс.
+                self.stop_game();
+                event_loop.exit();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed
                     && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
@@ -623,6 +707,10 @@ impl ApplicationHandler for MenuApp {
                     match self.screen.as_str() {
                         "singlePlayer" => self.show_screen("start"),
                         "confirmNewCampaign" => self.show_screen("singlePlayer"),
+                        "briefing" => {
+                            self.pending = None;
+                            self.show_screen("start");
+                        }
                         _ => event_loop.exit(),
                     }
                 }
@@ -654,10 +742,25 @@ impl ApplicationHandler for MenuApp {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_game();
+        if self.game.is_some() {
+            // Игра в дочернем процессе: без периодического пробуждения
+            // event loop не узнает о её выходе (своих оконных событий нет).
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(100),
+            ));
+            return;
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
         if let Some(window) = &self.window {
             window.request_redraw();
         }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Страховка для всех путей выхода: не оставлять игру-сироту.
+        self.stop_game();
     }
 }
 
@@ -792,6 +895,198 @@ fn fill_debriefing(
     screen.set_text("levelWon", &crate::menu_assets::substitute(key, texts));
     screen.set_text("timeTaken", "0");
     true
+}
+
+/// Заполнить экран `briefing` (порт `MainMenuScreenController.showBriefing`).
+///
+/// Значения берутся из STR-бандла `LEVEL<n>_BRIEFING`: `0` — имя уровня,
+/// `1` — подзаголовок, `2` — главная цель, `3..=5` — подцели. Заголовок
+/// собирается как в Java: `"имя" - подзаголовок` (имя пустое у секретных
+/// уровней). Картинки `Textures/Obj_Shots/<имя>-0/1.png` берутся из
+/// `FrontEnd.WAD`; отсутствующая картинка просто не рисуется. Без бандла —
+/// `No Briefing available`, панели целей скрыты, но `startLevel` доступен.
+fn fill_briefing(
+    doc: &mut UiDocument,
+    assets: &MenuAssets,
+    textures: &TextureCache,
+    dk2_root: &Path,
+    level: &CampaignLevel,
+) {
+    let Some(screen) = doc.screen_mut(BRIEFING_SCREEN) else {
+        log::warn!("меню: в MainMenu.xml нет экрана briefing");
+        return;
+    };
+
+    prepare_briefing_buttons(screen);
+    // Картинки по умолчанию не рисуются (у узлов нет `filename`).
+    hide_briefing_image(screen, "mainObjectiveImage");
+    hide_briefing_image(screen, "subObjectiveImage");
+
+    let base = briefing_base_name(level, dk2_root);
+    let Some(bundle) = load_briefing_bundle(assets, level, &base)
+        .filter(|bundle| !bundle.is_empty())
+    else {
+        hide_briefing_panel(screen, "mainObjectivePanel");
+        hide_briefing_panel(screen, "subObjectivePanel");
+        screen.set_text("levelTitle", NO_BRIEFING);
+        return;
+    };
+
+    let text = |index: u32| bundle.get(&index).cloned().unwrap_or_default();
+    let level_name = text(0);
+    let subtitle = text(1);
+    let title = if level_name.is_empty() {
+        subtitle
+    } else {
+        format!("\"{level_name}\" - {subtitle}")
+    };
+    screen.set_text("levelTitle", &title);
+    screen.set_text("mainObjective", &text(2));
+
+    let sub1 = text(3);
+    let sub2 = text(4);
+    let sub3 = text(5);
+    let has_subs = !(sub1.is_empty() && sub2.is_empty() && sub3.is_empty());
+    screen.set_text("subObjective1", &sub1);
+    screen.set_text("subObjective2", &sub2);
+    screen.set_text("subObjective3", &sub3);
+
+    if let Some(texture) = briefing_image(assets, textures, &base, 0) {
+        show_briefing_image(screen, "mainObjectiveImage", &texture);
+    }
+    if has_subs {
+        if let Some(texture) = briefing_image(assets, textures, &base, 1) {
+            show_briefing_image(screen, "subObjectiveImage", &texture);
+        }
+    } else {
+        hide_briefing_panel(screen, "subObjectivePanel");
+    }
+}
+
+/// Имя уровня из KWD (`GameLevel.getName`), иначе имя файла карты.
+fn briefing_base_name(level: &CampaignLevel, dk2_root: &Path) -> String {
+    match KwdFile::load(level.resolve_path(dk2_root)) {
+        Ok(kwd) => match kwd.level {
+            Some(info) if !info.name.is_empty() => info.name,
+            _ => level.file_name(),
+        },
+        Err(error) => {
+            log::debug!("меню: KWD {}: {error}", level.file_name());
+            level.file_name()
+        }
+    }
+}
+
+/// Прочитать бандл `LEVEL<n>_BRIEFING`; порядок кандидатов как в Java.
+fn load_briefing_bundle(
+    assets: &MenuAssets,
+    level: &CampaignLevel,
+    base: &str,
+) -> Option<HashMap<u32, String>> {
+    let mut candidates = vec![format!("{base}_BRIEFING")];
+    let prefix = match level.kind {
+        LevelType::Level => "LEVEL",
+        LevelType::Secret => "LEVELS",
+        LevelType::MPD => "LEVELMPD",
+    };
+    let fallback = format!(
+        "{prefix}{}{}_BRIEFING",
+        level.level,
+        level.variation().to_uppercase()
+    );
+    if !candidates
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(&fallback))
+    {
+        candidates.push(fallback);
+    }
+
+    for name in candidates {
+        match assets.load_str_bundle(&name) {
+            Ok(bundle) => return Some(bundle),
+            // Нет файла (обычный случай) или битый бандл — пробуем дальше.
+            Err(error) => log::debug!("меню: бандл {name}: {error}"),
+        }
+    }
+    log::warn!("меню: брифинг для {} не найден", level.file_name());
+    None
+}
+
+/// Пиксели `Textures/Obj_Shots/<base>-<index>.png` в кеш текстур.
+fn briefing_image(
+    assets: &MenuAssets,
+    textures: &TextureCache,
+    base: &str,
+    index: u8,
+) -> Option<String> {
+    let name = format!("{OBJECTIVE_IMAGE_URL}/{base}-{index}.png");
+    let (width, height, pixels) = assets.frontend_image(&name)?;
+    textures.put(&name, width, height, logo_argb(&pixels));
+    Some(name)
+}
+
+fn show_briefing_image(screen: &mut Screen, id: &str, texture: &str) {
+    if let Some(node) = find_node_mut(&mut screen.root, id) {
+        node.attrs
+            .insert("filename".to_string(), texture.to_string());
+    }
+}
+
+fn hide_briefing_image(screen: &mut Screen, id: &str) {
+    if let Some(node) = find_node_mut(&mut screen.root, id) {
+        node.attrs.remove("filename");
+    }
+}
+
+/// Скрыть панель: у `ok_ui` нет `hide`, поэтому убираем её содержимое.
+fn hide_briefing_panel(screen: &mut Screen, id: &str) {
+    if let Some(node) = find_node_mut(&mut screen.root, id) {
+        node.children.clear();
+    }
+}
+
+/// Дать кнопкам брифинга видимый размер и подпись: Nifty-шаблоны
+/// `okButton`/`cancelButton` в порте не описаны, а без размера у control
+/// нулевая высота и он не попадает в hit-тест.
+fn prepare_briefing_buttons(screen: &mut Screen) {
+    for (name, label, click) in [
+        ("okButton", "OK", "startLevel(campaign)"),
+        ("cancelButton", "Cancel", "cancelLevelSelect()"),
+    ] {
+        let Some(button) = find_control_mut(&mut screen.root, name) else {
+            continue;
+        };
+        button.attrs.insert("click".to_string(), click.to_string());
+        button.attrs.insert("width".to_string(), "140px".to_string());
+        button.attrs.insert("height".to_string(), "36px".to_string());
+        button
+            .attrs
+            .insert("backgroundColor".to_string(), "#222222".to_string());
+        button.text = Some(label.to_string());
+        let mut caption = UiNode::default();
+        caption.tag = "text".to_string();
+        caption
+            .attrs
+            .insert("font".to_string(), "Interface/Fonts/Frontend20.fnt".to_string());
+        caption
+            .attrs
+            .insert("color".to_string(), "#bbbcbb".to_string());
+        caption
+            .attrs
+            .insert("align".to_string(), "center".to_string());
+        caption.text = Some(label.to_string());
+        button.children = vec![caption];
+    }
+}
+
+/// Найти узел `control` по атрибуту `name`.
+fn find_control_mut<'a>(node: &'a mut UiNode, name: &str) -> Option<&'a mut UiNode> {
+    if node.attrs.get("name").map(String::as_str) == Some(name) {
+        return Some(node);
+    }
+    node.children
+        .iter_mut()
+        .find_map(|child| find_control_mut(child, name))
 }
 
 /// Развернуть `${menu.N}` и `${PROP.VERSION}` прямо в узлах разметки.
