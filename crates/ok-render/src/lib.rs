@@ -7,6 +7,7 @@
 //! Порт: `toniarts.openkeeper.view.*` (этап 1 — карта тайлами).
 
 pub mod ceiling;
+pub mod campaign;
 pub mod deform;
 pub mod hud;
 pub mod palette;
