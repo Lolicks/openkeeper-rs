@@ -492,6 +492,8 @@ pub struct Renderer {
     textures: RefCell<std::collections::HashMap<String, IDirect3DTexture9>>,
     /// Тайлы с включённым `flashTile` (красное мигание, U21/R29).
     flashed_tiles: ok_game::tile_selection::FlashedTiles,
+    /// HUD мира (верх/низ экрана); в главном меню выключен.
+    hud_enabled: bool,
 }
 
 impl Renderer {
@@ -562,6 +564,7 @@ impl Renderer {
                 full_upload: true,
                 textures: RefCell::new(std::collections::HashMap::new()),
                 flashed_tiles: ok_game::tile_selection::FlashedTiles::default(),
+                hud_enabled: true,
             })
         }
     }
@@ -572,6 +575,11 @@ impl Renderer {
     /// аналог — `IDirect3DDevice9::Reset` с новыми `BackBufferWidth/Height`.
     /// Аспект и `cursor_ray` берутся из сохранённых `width/height`, поэтому
     /// после успешного Reset обновляются автоматически.
+    /// Включает/выключает HUD мира (в главном меню он не нужен).
+    pub fn set_hud_enabled(&mut self, enabled: bool) {
+        self.hud_enabled = enabled;
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
         let width = width.max(1);
         let height = height.max(1);
@@ -1237,7 +1245,11 @@ impl Renderer {
             } else {
                 cursor_position
             };
-            let hud = hud_vertices(self.width, self.height, geometric_cursor);
+            let hud = if self.hud_enabled {
+                hud_vertices(self.width, self.height, geometric_cursor)
+            } else {
+                Vec::new()
+            };
             if !hud.is_empty() {
                 device.SetTexture(0, None).ok();
                 device.SetRenderState(D3DRS_ZENABLE, FALSE.0 as u32).ok();

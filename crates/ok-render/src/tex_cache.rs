@@ -111,8 +111,31 @@ impl TextureCache {
         None
     }
 
+    /// Пустой кеш: только для собранных вручную текстур (логотип меню).
+    ///
+    /// `Renderer` кэширует D3D-текстуры по имени, поэтому `put` и `get`
+    /// работают и без установленного `EngineTextures.dat`.
+    pub fn empty() -> Self {
+        Self {
+            file: EngineTexturesFile { entries: Vec::new() },
+            dat: Vec::new(),
+            decoder: RefCell::new(Dk2TextureDecoder::new()),
+            decoded: RefCell::new(HashMap::new()),
+            by_name: HashMap::new(),
+            by_name_lower: HashMap::new(),
+            by_base: HashMap::new(),
+            by_base_lower: HashMap::new(),
+        }
+    }
+
     /// Есть ли запись с таким именем (без декодирования).
+    ///
+    /// Учитывает и текстуры, добавленные через [`TextureCache::put`]: иначе
+    /// `ui_draw` отбросил бы команду логотипа, хотя пиксели уже в кеше.
     pub fn has(&self, name: &str) -> bool {
+        if self.decoded.borrow().contains_key(name) {
+            return true;
+        }
         self.find_entry(name).is_some()
     }
 

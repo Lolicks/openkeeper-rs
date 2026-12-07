@@ -15,6 +15,8 @@ pub mod hand_view;
 mod creature_view;
 pub mod cursor;
 pub mod effects;
+pub mod menu;
+pub mod menu_assets;
 pub mod mesh_cache;
 pub mod minimap;
 pub mod player_camera;

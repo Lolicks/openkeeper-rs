@@ -243,6 +243,11 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("menu") => {
+            println!("Главное меню: {}", config.dk2_path.display());
+            ok_render::menu::run(config.dk2_path.clone());
+            ExitCode::SUCCESS
+        },
         Some(other) => {
             eprintln!("Неизвестная команда: {other}");
             usage()
@@ -252,7 +257,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Использование:\n  openkeeper-rs [--dk2 <путь>] [команда]\n\nКоманды:\n  (без команды)      отчёт по EngineTextures.WAD из установки DK2\n  list <wad>         список содержимого архива\n  extract <wad> <имя> <файл>\n  extract-all <wad> <папка>\n  sdt <файл.sdt>     список записей SDT-архива\n  bankmap <*.map>    список архивов *BANK.map\n  sfxmap <*.map>     дерево *SFX.map\n  loadingscreen <файл.444>\n  sf <файл.sf2>      дерево чанков SoundFont 2\n  research <уровень.kwd> [<x> <y> <очки>...]\n  research-replay <уровень.kwd> <игрок> <секунды> <seed>\n  navigation <уровень.kwd> <игрок> <x1> <y1> <x2> <y2> [...]"
+        "Использование:\n  openkeeper-rs [--dk2 <путь>] [команда]\n\nКоманды:\n  (без команды)      отчёт по EngineTextures.WAD из установки DK2\n  list <wad>         список содержимого архива\n  extract <wad> <имя> <файл>\n  extract-all <wad> <папка>\n  sdt <файл.sdt>     список записей SDT-архива\n  bankmap <*.map>    список архивов *BANK.map\n  sfxmap <*.map>     дерево *SFX.map\n  loadingscreen <файл.444>\n  sf <файл.sf2>      дерево чанков SoundFont 2\n  research <уровень.kwd> [<x> <y> <очки>...]\n  research-replay <уровень.kwd> <игрок> <секунды> <seed>\n  navigation <уровень.kwd> <игрок> <x1> <y1> <x2> <y2> [...]\n  menu               главное меню (D3D9, оригинальные ассеты DK2)"
     );
     ExitCode::FAILURE
 }
