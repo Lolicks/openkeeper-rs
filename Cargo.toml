@@ -6,6 +6,7 @@ members = [
     "crates/ok-game",
     "crates/ok-render",
     "crates/ok-app",
+    "crates/ok-ui",
 ]
 
 [workspace.package]

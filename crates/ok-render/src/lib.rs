@@ -28,6 +28,9 @@ pub mod torch_flame;
 pub mod ui_draw;
 pub mod water;
 
+/// Экранный UI: команды `ok-ui` и их упаковка в батчи вершин D3D9.
+pub use ui_draw::{BatchTexture, DrawCommand, DrawKind, UiBatch, UiVertex};
+
 #[cfg(windows)]
 pub mod d3d9;
 

@@ -9,9 +9,7 @@ description = "OpenKeeper-rs: рендер мира (Direct3D 9 — как ор�
 ok-assets = { path = "../ok-assets" }
 ok-core = { path = "../ok-core" }
 ok-game = { path = "../ok-game" }
-# ok-ui = { path = "../ok-ui" }  # включить, когда crates/ok-ui появится в репозитории:
-# сейчас его нет, а путь на несуществующий crate ломает сборку. Модель команд
-# UI пока объявлена в src/ui_draw.rs (см. границу ok_ui::DrawCommand).
+ok-ui = { path = "../ok-ui" }
 png = "0.18"
 winit = "0.30"
 raw-window-handle = "0.6"

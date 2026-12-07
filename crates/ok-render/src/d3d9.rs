@@ -151,12 +151,12 @@ pub struct CursorDraw<'a> {
     pub frame: u32,
 }
 
-/// Экранный UI-слой кадра: команды, шрифты и оригинальные текстуры.
+/// Экранный UI-слой кадра: команды `ok-ui`, шрифты и оригинальные текстуры.
 ///
 /// Рисуется поверх мира и HUD, под курсором (см. `render_frame_with_ui`).
 #[derive(Clone, Copy)]
 pub struct UiFrame<'a> {
-    pub commands: &'a [crate::ui_draw::DrawCommand],
+    pub commands: &'a [ok_ui::DrawCommand],
     pub fonts: &'a [FontAsset],
     pub textures: &'a crate::tex_cache::TextureCache,
 }
@@ -821,7 +821,7 @@ impl Renderer {
         )
     }
 
-    /// Кадр с экранным UI (`crate::ui_draw`) поверх мира и HUD.
+    /// Кадр с экранным UI (`ok_ui::DrawCommand`) поверх мира и HUD.
     ///
     /// UI рисуется после HUD и до курсора, между `BeginScene`/`EndScene`.
     /// `ui_textures` — оригинальные EngineTextures, `ui_fonts` — шрифты,
@@ -835,7 +835,7 @@ impl Renderer {
         outline: Option<SelectionOutline>,
         cursor_position: Option<[f64; 2]>,
         cursor_image: Option<CursorDraw<'_>>,
-        ui_commands: &[crate::ui_draw::DrawCommand],
+        ui_commands: &[ok_ui::DrawCommand],
         ui_fonts: &[FontAsset],
         ui_textures: &crate::tex_cache::TextureCache,
     ) -> Result<(), String> {
@@ -1283,7 +1283,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Нарисовать экранный UI (`crate::ui_draw`) текущим устройством.
+    /// Нарисовать экранный UI (`ok_ui::DrawCommand`) текущим устройством.
     ///
     /// Вызывать между `BeginScene`/`EndScene`. Внутри кадра это делает
     /// `render_frame_with_ui` — после HUD и до курсора. Текстуры берутся из
@@ -1291,7 +1291,7 @@ impl Renderer {
     /// `fonts` (`FontAsset.pages`), D3D-текстуры кешируются в `Renderer`.
     pub fn draw_ui(
         &self,
-        commands: &[crate::ui_draw::DrawCommand],
+        commands: &[ok_ui::DrawCommand],
         fonts: &[FontAsset],
         textures: &crate::tex_cache::TextureCache,
     ) -> Result<(), String> {
@@ -1303,7 +1303,7 @@ impl Renderer {
     fn draw_ui_device(
         &self,
         device: &IDirect3DDevice9,
-        commands: &[crate::ui_draw::DrawCommand],
+        commands: &[ok_ui::DrawCommand],
         fonts: &[FontAsset],
         textures: &crate::tex_cache::TextureCache,
     ) -> Result<(), String> {
@@ -1343,13 +1343,14 @@ impl Renderer {
                 .map_err(|e| format!("SetFVF UI: {e}"))?;
 
             for batch in &batches {
-                let texture = match &batch.texture {
+                let texture: Option<IDirect3DTexture9> = match &batch.texture {
+                    crate::ui_draw::BatchTexture::Solid => None,
                     crate::ui_draw::BatchTexture::Image(name) => {
                         let Some((w, h, pixels)) = textures.get(name) else {
                             log::warn!("UI: текстура {name:?} не декодировалась");
                             continue;
                         };
-                        self.ensure_texture(name, w, h, pixels.as_slice())?
+                        Some(self.ensure_texture(name, w, h, pixels.as_slice())?)
                     }
                     crate::ui_draw::BatchTexture::FontPage { font, page } => {
                         let Some(font_asset) = fonts.get(*font) else {
@@ -1359,10 +1360,16 @@ impl Renderer {
                             continue;
                         };
                         let key = format!("ui-font:{font}:{page}");
-                        self.ensure_texture(&key, *w, *h, pixels.as_slice())?
+                        Some(self.ensure_texture(&key, *w, *h, pixels.as_slice())?)
                     }
                 };
-                let base: &IDirect3DBaseTexture9 = &texture;
+                let base: Option<&IDirect3DBaseTexture9> = match texture.as_ref() {
+                    Some(texture) => {
+                        let base: &IDirect3DBaseTexture9 = texture;
+                        Some(base)
+                    }
+                    None => None,
+                };
                 device.SetTexture(0, base).ok();
                 device
                     .DrawPrimitiveUP(

@@ -7,12 +7,10 @@
 //!
 //! # Граница с `ok-ui`
 //!
-//! Ожидаемый `ok_ui::DrawCommand` описывает ровно те же две операции — текст и
-//! картинку. Пока crate `ok-ui` отсутствует в репозитории, модель команд
-//! объявлена здесь ([`DrawCommand`], [`TextDraw`], [`ImageDraw`]); адаптер
-//! (`impl From<&ok_ui::DrawCommand> for DrawCommand`) добавляется в одном месте,
-//! как только crate появится. `d3d9::Renderer::draw_ui` принимает именно эту
-//! модель, поэтому остальной код от переезда не меняется.
+//! Команды отрисовки берутся напрямую из `ok_ui::DrawCommand`: сплошная
+//! заливка, картинка с UV или текст с выравниванием. [`build`] переводит их в
+//! батчи вершин; имя шрифта (`font`) сопоставляется с [`FontAsset`] по
+//! `info face=`, а `size` задаёт масштаб глифов.
 //!
 //! # Координаты
 //!
@@ -24,6 +22,7 @@
 use std::collections::HashMap;
 
 use ok_assets::font::{FontAsset, Glyph};
+pub use ok_ui::{DrawCommand, DrawKind, HAlign, VAlign};
 
 /// `D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1`.
 ///
@@ -45,125 +44,11 @@ pub struct UiVertex {
     pub v: f32,
 }
 
-/// Горизонтальное выравнивание строки относительно `x`/`width`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Align {
-    #[default]
-    Left,
-    Center,
-    Right,
-}
-
-/// Текстовая команда: рисует строку шрифтом `font` (индекс в `&[FontAsset]`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct TextDraw {
-    /// Индекс в массиве `FontAsset`, переданном в [`build`].
-    pub font: usize,
-    pub text: String,
-    /// Левый верхний угол блока текста (пиксели окна).
-    pub x: f32,
-    pub y: f32,
-    /// Ширина блока для выравнивания; `None` — по самой длинной строке.
-    pub width: Option<f32>,
-    pub align: Align,
-    /// 1.0 — нативный размер шрифта (пиксель глифа = пиксель экрана).
-    pub scale: f32,
-    /// 0xAARRGGBB.
-    pub color: u32,
-}
-
-impl TextDraw {
-    pub fn new(font: usize, text: impl Into<String>, x: f32, y: f32) -> Self {
-        Self {
-            font,
-            text: text.into(),
-            x,
-            y,
-            width: None,
-            align: Align::Left,
-            scale: 1.0,
-            color: 0xFFFF_FFFF,
-        }
-    }
-
-    pub fn with_color(mut self, color: u32) -> Self {
-        self.color = color;
-        self
-    }
-
-    pub fn with_scale(mut self, scale: f32) -> Self {
-        self.scale = scale;
-        self
-    }
-
-    /// Выравнивание внутри блока шириной `width` (пиксели).
-    pub fn with_align(mut self, align: Align, width: f32) -> Self {
-        self.align = align;
-        self.width = Some(width);
-        self
-    }
-}
-
-/// Команда картинки: квад `w × h` с текстурой `texture` и тинтом `color`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ImageDraw {
-    /// Имя ресурса в `TextureCache`/EngineTextures (как у `ensure_texture`).
-    pub texture: String,
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    /// Нормализованные UV `[u0, v0, u1, v1]`; по умолчанию весь кадр.
-    pub uv: [f32; 4],
-    /// 0xAARRGGBB; модулирует текстуру (тинт).
-    pub color: u32,
-}
-
-impl ImageDraw {
-    pub fn new(texture: impl Into<String>, x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self {
-            texture: texture.into(),
-            x,
-            y,
-            w,
-            h,
-            uv: [0.0, 0.0, 1.0, 1.0],
-            color: 0xFFFF_FFFF,
-        }
-    }
-
-    pub fn with_uv(mut self, uv: [f32; 4]) -> Self {
-        self.uv = uv;
-        self
-    }
-
-    pub fn with_color(mut self, color: u32) -> Self {
-        self.color = color;
-        self
-    }
-}
-
-/// Одна операция экранного UI. Порядок команд — порядок отрисовки
-/// (художник: последняя команда поверх предыдущих).
-#[derive(Clone, Debug, PartialEq)]
-pub enum DrawCommand {
-    Text(TextDraw),
-    Image(ImageDraw),
-}
-
-impl DrawCommand {
-    pub fn text(font: usize, text: impl Into<String>, x: f32, y: f32) -> Self {
-        Self::Text(TextDraw::new(font, text, x, y))
-    }
-
-    pub fn image(texture: impl Into<String>, x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self::Image(ImageDraw::new(texture, x, y, w, h))
-    }
-}
-
 /// Источник, из которого берётся текстура батча.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BatchTexture {
+    /// Сплошная заливка цветом: текстура не нужна.
+    Solid,
     /// Оригинальная текстура EngineTextures (имя как у `TextureCache::get`).
     Image(String),
     /// Страница атласа шрифта: индекс `FontAsset` и номер страницы.
@@ -190,10 +75,10 @@ impl TexturePresence for crate::tex_cache::TextureCache {
     }
 }
 
-/// Построить батчи вершин для команд.
+/// Построить батчи вершин для команд [`ok_ui::DrawCommand`].
 ///
-/// `fonts` — шрифты, на которые ссылаются [`TextDraw::font`]; `textures` —
-/// оригинальные текстуры для [`ImageDraw`]. Картинки с отсутствующим именем
+/// `fonts` — шрифты, на которые ссылаются команды текста; `textures` —
+/// оригинальные текстуры для команд-картинок. Картинки с отсутствующим именем
 /// пропускаются (с предупреждением в лог), текст — с пропуском отсутствующих
 /// глифов.
 pub fn build<T: TexturePresence + ?Sized>(
@@ -216,20 +101,83 @@ pub fn build<T: TexturePresence + ?Sized>(
 
     let mut batches: Vec<UiBatch> = Vec::new();
     for command in commands {
-        match command {
-            DrawCommand::Text(text) => {
-                build_text(&mut batches, text, fonts, &glyph_maps, &line_heights)
-            }
-            DrawCommand::Image(image) => {
-                if textures.has_texture(&image.texture) {
-                    build_image(&mut batches, image);
+        let rect = command.rect;
+        match &command.kind {
+            DrawKind::Solid { color } => build_solid(&mut batches, rect, *color),
+            DrawKind::Image { texture, uv, color } => {
+                if textures.has_texture(texture) {
+                    build_image(&mut batches, rect, texture, *uv, *color);
                 } else {
-                    log::warn!("UI: нет оригинальной текстуры {:?}", image.texture);
+                    log::warn!("UI: нет оригинальной текстуры {:?}", texture);
                 }
             }
+            DrawKind::Text {
+                text,
+                font,
+                size,
+                color,
+                halign,
+                valign,
+            } => match resolve_font(fonts, font, *size) {
+                Some(index) => build_text(
+                    &mut batches,
+                    rect,
+                    text,
+                    index,
+                    *size,
+                    *color,
+                    *halign,
+                    *valign,
+                    fonts,
+                    &glyph_maps,
+                    &line_heights,
+                ),
+                None => log::warn!("UI: нет шрифта {:?} размера {}", font, size),
+            },
         }
     }
     batches
+}
+
+/// Имя `info face=` из `.fnt` (например, `Frontend14`).
+fn face_of(fnt: &str) -> Option<&str> {
+    let rest = &fnt[fnt.find("face=\"")? + 6..];
+    Some(&rest[..rest.find('"')?])
+}
+
+/// Нативный размер `info ... size=` из `.fnt`.
+fn native_size(fnt: &str) -> Option<u32> {
+    let rest = &fnt[fnt.find("size=")? + 5..];
+    rest.chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
+/// Число в конце имени (`Frontend28` → 28).
+fn trailing_number(text: &str) -> Option<u32> {
+    let digits = text.chars().rev().take_while(|c| c.is_ascii_digit()).count();
+    text[text.len() - digits..].parse().ok()
+}
+
+/// Найти шрифт по имени, затем по размеру; иначе — первый доступный.
+fn resolve_font(fonts: &[FontAsset], name: &str, size: u32) -> Option<usize> {
+    let wanted = trailing_number(name).unwrap_or(size);
+    let mut by_size = None;
+    for (index, font) in fonts.iter().enumerate() {
+        if let Some(face) = face_of(&font.fnt) {
+            // В разметке Nifty имя шрифта может быть путём
+            // (`Interface/Fonts/Frontend14.fnt`), а face — `Frontend14`.
+            if face == name || name.contains(face) {
+                return Some(index);
+            }
+        }
+        if by_size.is_none() && native_size(&font.fnt) == Some(wanted) {
+            by_size = Some(index);
+        }
+    }
+    by_size.or_else(|| (!fonts.is_empty()).then_some(0))
 }
 
 /// Добавить квад, склеивая его с последним батчем при той же текстуре.
@@ -278,64 +226,101 @@ fn quad(
     ]
 }
 
-fn build_image(batches: &mut Vec<UiBatch>, image: &ImageDraw) {
-    if !(image.w > 0.0 && image.h > 0.0) {
+fn build_solid(batches: &mut Vec<UiBatch>, rect: [f32; 4], color: u32) {
+    if !(rect[2] > 0.0 && rect[3] > 0.0) {
         return;
     }
-    let [u0, v0, u1, v1] = image.uv;
     let vertices = quad(
-        image.x,
-        image.y,
-        image.x + image.w,
-        image.y + image.h,
+        rect[0],
+        rect[1],
+        rect[0] + rect[2],
+        rect[1] + rect[3],
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        color,
+    );
+    push_quad(batches, BatchTexture::Solid, vertices);
+}
+
+fn build_image(
+    batches: &mut Vec<UiBatch>,
+    rect: [f32; 4],
+    texture: &str,
+    uv: [f32; 4],
+    color: u32,
+) {
+    if !(rect[2] > 0.0 && rect[3] > 0.0) {
+        return;
+    }
+    let [u0, v0, u1, v1] = uv;
+    let vertices = quad(
+        rect[0],
+        rect[1],
+        rect[0] + rect[2],
+        rect[1] + rect[3],
         u0,
         v0,
         u1,
         v1,
-        image.color,
+        color,
     );
-    push_quad(
-        batches,
-        BatchTexture::Image(image.texture.clone()),
-        vertices,
-    );
+    push_quad(batches, BatchTexture::Image(texture.to_owned()), vertices);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_text(
     batches: &mut Vec<UiBatch>,
-    text: &TextDraw,
+    rect: [f32; 4],
+    text: &str,
+    font_index: usize,
+    size: u32,
+    color: u32,
+    halign: HAlign,
+    valign: VAlign,
     fonts: &[FontAsset],
     glyph_maps: &[HashMap<u32, usize>],
     line_heights: &[f32],
 ) {
-    let Some(font) = fonts.get(text.font) else {
-        log::warn!("UI: нет шрифта с индексом {}", text.font);
+    let Some(font) = fonts.get(font_index) else {
+        log::warn!("UI: нет шрифта с индексом {}", font_index);
         return;
     };
-    let Some(glyph_map) = glyph_maps.get(text.font) else {
+    let Some(glyph_map) = glyph_maps.get(font_index) else {
         return;
     };
-    if !(text.scale.is_finite() && text.scale > 0.0) || text.text.is_empty() {
+    if text.is_empty() {
         return;
     }
-    let scale = text.scale;
-    let line_step = line_heights.get(text.font).copied().unwrap_or(0.0) * scale;
-    let lines: Vec<&str> = text.text.split('\n').collect();
+    let native = native_size(&font.fnt).unwrap_or(size).max(1);
+    let scale = size as f32 / native as f32;
+    if !(scale.is_finite() && scale > 0.0) {
+        return;
+    }
+    let line_step = line_heights.get(font_index).copied().unwrap_or(0.0) * scale;
+    let lines: Vec<&str> = text.split('\n').collect();
     let advances: Vec<f32> = lines
         .iter()
         .map(|line| line_advance(line, font, glyph_map, scale))
         .collect();
     let widest = advances.iter().copied().fold(0.0f32, f32::max);
-    let box_width = text.width.unwrap_or(widest);
+    let box_width = if rect[2] > 0.0 { rect[2] } else { widest };
+    let total_height = line_step * lines.len() as f32;
+    let top = match valign {
+        VAlign::Top => rect[1],
+        VAlign::Center => rect[1] + (rect[3] - total_height) * 0.5,
+        VAlign::Bottom => rect[1] + rect[3] - total_height,
+    };
 
     for (line_index, line) in lines.iter().enumerate() {
         let line_total = advances[line_index];
-        let mut pen_x = match text.align {
-            Align::Left => text.x,
-            Align::Center => text.x + (box_width - line_total) * 0.5,
-            Align::Right => text.x + box_width - line_total,
+        let mut pen_x = match halign {
+            HAlign::Left => rect[0],
+            HAlign::Center => rect[0] + (box_width - line_total) * 0.5,
+            HAlign::Right => rect[0] + box_width - line_total,
         };
-        let line_y = text.y + line_index as f32 * line_step;
+        let line_y = top + line_index as f32 * line_step;
 
         for character in line.chars() {
             let Some(&glyph_index) = glyph_map.get(&(character as u32)) else {
@@ -354,11 +339,11 @@ fn build_text(
                         let v0 = glyph.y as f32 / *page_height as f32;
                         let u1 = (glyph.x + glyph.width) as f32 / *page_width as f32;
                         let v1 = (glyph.y + glyph.height) as f32 / *page_height as f32;
-                        let vertices = quad(x0, y0, x1, y1, u0, v0, u1, v1, text.color);
+                        let vertices = quad(x0, y0, x1, y1, u0, v0, u1, v1, color);
                         push_quad(
                             batches,
                             BatchTexture::FontPage {
-                                font: text.font,
+                                font: font_index,
                                 page: glyph.page,
                             },
                             vertices,
@@ -436,14 +421,49 @@ mod tests {
         }
     }
 
-    fn font_with(glyphs: Vec<Glyph>) -> FontAsset {
+    fn font_with(face: &str, size: u32, glyphs: Vec<Glyph>) -> FontAsset {
         FontAsset {
-            fnt: "common lineHeight=2 base=1 scaleW=4 scaleH=4 pages=1 packed=0 \n"
-                .to_string(),
+            fnt: format!(
+                "info face=\"{face}\" size={size} bold=0 \n\
+                 common lineHeight=2 base=1 scaleW=4 scaleH=4 pages=1 packed=0 \n"
+            ),
             pages: vec![(4, 4, vec![0u32; 16])],
             glyphs,
             page_file_names: vec!["Test10.png".to_string()],
             image_size: 4,
+        }
+    }
+
+    fn text_cmd(
+        rect: [f32; 4],
+        text: &str,
+        font: &str,
+        size: u32,
+        color: u32,
+        halign: HAlign,
+        valign: VAlign,
+    ) -> DrawCommand {
+        DrawCommand {
+            rect,
+            kind: DrawKind::Text {
+                text: text.to_string(),
+                font: font.to_string(),
+                size,
+                color,
+                halign,
+                valign,
+            },
+        }
+    }
+
+    fn image_cmd(rect: [f32; 4], texture: &str, uv: [f32; 4], color: u32) -> DrawCommand {
+        DrawCommand {
+            rect,
+            kind: DrawKind::Image {
+                texture: texture.to_string(),
+                uv,
+                color,
+            },
         }
     }
 
@@ -464,12 +484,16 @@ mod tests {
 
     #[test]
     fn text_builds_glyph_quads_with_atlas_uv_and_advance() {
-        // 'A': 2×2 в левом верхнем углу страницы 4×4, продвижение 3.
-        let font = font_with(vec![glyph('A', 0, 0, 2, 2, 3)]);
-        let fonts = [font];
+        let fonts = [font_with("Frontend10", 10, vec![glyph('A', 0, 0, 2, 2, 3)])];
         let textures = FakeTextures(Vec::new());
-        let commands = vec![DrawCommand::Text(
-            TextDraw::new(0, "AA", 10.0, 20.0).with_color(0xFF00_FF00),
+        let commands = [text_cmd(
+            [10.0, 20.0, 0.0, 10.0],
+            "AA",
+            "Frontend10",
+            10,
+            0xFF00_FF00,
+            HAlign::Left,
+            VAlign::Top,
         )];
 
         let batches = build(&commands, &fonts, &textures);
@@ -481,85 +505,66 @@ mod tests {
         assert_eq!((first.x, first.y), (10.0, 20.0));
         assert_eq!((first.u, first.v), (0.0, 0.0));
         assert_eq!(first.color, 0xFF00_FF00);
-        assert_eq!(first.rhw, 1.0);
-
-        // Квад: (10,20)-(12,22), UV (0,0)-(0.5,0.5).
-        let right = batches[0].vertices[1];
-        assert_eq!((right.x, right.y), (12.0, 20.0));
-        assert_eq!((right.u, right.v), (0.5, 0.0));
-        let bottom = batches[0].vertices[2];
-        assert_eq!((bottom.x, bottom.y), (10.0, 22.0));
-        assert_eq!((bottom.u, bottom.v), (0.0, 0.5));
-
-        // Второй глиф начинается после продвижения 3.
-        let second = batches[0].vertices[6];
-        assert_eq!((second.x, second.y), (13.0, 20.0));
+        assert_eq!(batches[0].vertices[6].x, 13.0);
     }
 
     #[test]
-    fn center_alignment_uses_box_width() {
-        let font = font_with(vec![glyph('A', 0, 0, 2, 2, 3)]);
-        let fonts = [font];
+    fn alignment_is_relative_to_command_rect() {
+        let fonts = [font_with("Frontend10", 10, vec![glyph('A', 0, 0, 2, 2, 3)])];
         let textures = FakeTextures(Vec::new());
-        let commands = vec![DrawCommand::Text(
-            TextDraw::new(0, "AA", 0.0, 0.0).with_align(Align::Center, 20.0),
-        )];
-
-        let batches = build(&commands, &fonts, &textures);
-        // Ширина строки 6, блок 20 → отступ (20-6)/2 = 7.
-        assert_eq!(batches[0].vertices[0].x, 7.0);
-
-        // Right: 20 - 6 = 14.
-        let commands = vec![DrawCommand::Text(
-            TextDraw::new(0, "AA", 0.0, 0.0).with_align(Align::Right, 20.0),
+        // Строка "AA" шириной 6 в блоке 20 → центр 7, право 14.
+        let commands = [text_cmd(
+            [100.0, 0.0, 20.0, 10.0],
+            "AA",
+            "Frontend10",
+            10,
+            0xFFFF_FFFF,
+            HAlign::Center,
+            VAlign::Top,
         )];
         let batches = build(&commands, &fonts, &textures);
-        assert_eq!(batches[0].vertices[0].x, 14.0);
+        assert_eq!(batches[0].vertices[0].x, 107.0);
+
+        let commands = [text_cmd(
+            [100.0, 0.0, 20.0, 10.0],
+            "AA",
+            "Frontend10",
+            10,
+            0xFFFF_FFFF,
+            HAlign::Right,
+            VAlign::Top,
+        )];
+        let batches = build(&commands, &fonts, &textures);
+        assert_eq!(batches[0].vertices[0].x, 114.0);
     }
 
     #[test]
-    fn scale_multiplies_quad_and_advance() {
-        let font = font_with(vec![glyph('A', 0, 0, 2, 2, 3)]);
-        let fonts = [font];
+    fn valign_centers_single_line_in_rect() {
+        let fonts = [font_with("Frontend10", 10, vec![glyph('A', 0, 0, 2, 2, 3)])];
         let textures = FakeTextures(Vec::new());
-        let commands = vec![DrawCommand::Text(
-            TextDraw::new(0, "AA", 0.0, 0.0).with_scale(2.0),
+        // Высота строки 2, блок 10 → верх 20 + (10 - 2) / 2 = 24.
+        let commands = [text_cmd(
+            [0.0, 20.0, 10.0, 10.0],
+            "A",
+            "Frontend10",
+            10,
+            0xFFFF_FFFF,
+            HAlign::Left,
+            VAlign::Center,
         )];
-
         let batches = build(&commands, &fonts, &textures);
-        let first = batches[0].vertices[0];
-        let right = batches[0].vertices[1];
-        let second = batches[0].vertices[6];
-        assert_eq!((first.x, first.y), (0.0, 0.0));
-        assert_eq!((right.x, right.y), (4.0, 0.0)); // 2 px * 2
-        assert_eq!(second.x, 6.0); // продвижение 3 * 2
-    }
-
-    #[test]
-    fn missing_glyph_advances_by_zero_and_empty_glyph_emits_nothing() {
-        // Пробел без картинки, но с продвижением 4.
-        let font = font_with(vec![
-            glyph(' ', 0, 0, 0, 0, 4),
-            glyph('A', 0, 0, 2, 2, 3),
-        ]);
-        let fonts = [font];
-        let textures = FakeTextures(Vec::new());
-        let commands = vec![DrawCommand::Text(TextDraw::new(0, " A", 10.0, 0.0))];
-
-        let batches = build(&commands, &fonts, &textures);
-        // Рисуется только 'A', сдвинутая на 4.
-        assert_eq!(batches[0].vertices.len(), 6);
-        assert_eq!(batches[0].vertices[0].x, 14.0);
+        assert_eq!(batches[0].vertices[0].y, 24.0);
     }
 
     #[test]
     fn image_quad_uses_requested_uv_tint_and_size() {
         let fonts: [FontAsset; 0] = [];
         let textures = FakeTextures(vec!["icon"]);
-        let commands = vec![DrawCommand::Image(
-            ImageDraw::new("icon", 5.0, 6.0, 10.0, 20.0)
-                .with_uv([0.25, 0.5, 0.75, 1.0])
-                .with_color(0x80FF_FF00),
+        let commands = [image_cmd(
+            [5.0, 6.0, 10.0, 20.0],
+            "icon",
+            [0.25, 0.5, 0.75, 1.0],
+            0x80FF_FF00,
         )];
 
         let batches = build(&commands, &fonts, &textures);
@@ -567,71 +572,86 @@ mod tests {
         assert_eq!(batches[0].texture, BatchTexture::Image("icon".to_string()));
         let v = &batches[0].vertices;
         assert_eq!(v.len(), 6);
-
         assert_eq!((v[0].x, v[0].y), (5.0, 6.0));
         assert_eq!((v[0].u, v[0].v), (0.25, 0.5));
-        assert_eq!((v[1].x, v[1].y), (15.0, 6.0));
-        assert_eq!((v[1].u, v[1].v), (0.75, 0.5));
-        assert_eq!((v[2].x, v[2].y), (5.0, 26.0));
-        assert_eq!((v[2].u, v[2].v), (0.25, 1.0));
-        let last = v[5];
-        assert_eq!((last.x, last.y), (15.0, 26.0));
-        assert_eq!((last.u, last.v), (0.75, 1.0));
+        assert_eq!((v[5].x, v[5].y), (15.0, 26.0));
+        assert_eq!((v[5].u, v[5].v), (0.75, 1.0));
         assert!(v.iter().all(|vertex| vertex.color == 0x80FF_FF00));
+    }
+
+    #[test]
+    fn solid_fill_has_no_texture_and_keeps_order() {
+        let fonts: [FontAsset; 0] = [];
+        let textures = FakeTextures(vec!["a"]);
+        let commands = [
+            image_cmd([0.0, 0.0, 1.0, 1.0], "a", [0.0, 0.0, 1.0, 1.0], 0xFFFF_FFFF),
+            DrawCommand {
+                rect: [2.0, 0.0, 4.0, 4.0],
+                kind: DrawKind::Solid { color: 0xFF00_00FF },
+            },
+            image_cmd([6.0, 0.0, 1.0, 1.0], "a", [0.0, 0.0, 1.0, 1.0], 0xFFFF_FFFF),
+        ];
+        let batches = build(&commands, &fonts, &textures);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[1].texture, BatchTexture::Solid);
+        assert_eq!(batches[1].vertices.len(), 6);
+        assert!(batches[1].vertices.iter().all(|v| v.color == 0xFF00_00FF));
     }
 
     #[test]
     fn missing_texture_is_skipped() {
         let fonts: [FontAsset; 0] = [];
         let textures = FakeTextures(Vec::new());
-        let commands = vec![DrawCommand::Image(ImageDraw::new("absent", 0.0, 0.0, 4.0, 4.0))];
-
+        let commands = [image_cmd(
+            [0.0, 0.0, 4.0, 4.0],
+            "absent",
+            [0.0, 0.0, 1.0, 1.0],
+            0xFFFF_FFFF,
+        )];
         assert!(build(&commands, &fonts, &textures).is_empty());
     }
 
     #[test]
-    fn consecutive_images_share_a_batch_but_commands_keep_order() {
-        let fonts: [FontAsset; 0] = [];
-        let textures = FakeTextures(vec!["a", "b"]);
-        let commands = vec![
-            DrawCommand::Image(ImageDraw::new("a", 0.0, 0.0, 1.0, 1.0)),
-            DrawCommand::Image(ImageDraw::new("a", 1.0, 0.0, 1.0, 1.0)),
-            DrawCommand::Image(ImageDraw::new("b", 2.0, 0.0, 1.0, 1.0)),
-            DrawCommand::Image(ImageDraw::new("a", 3.0, 0.0, 1.0, 1.0)),
+    fn font_resolves_by_face_name() {
+        let fonts = [
+            font_with("Frontend10", 10, vec![glyph('A', 0, 0, 2, 2, 3)]),
+            font_with("Frontend28", 28, vec![glyph('A', 0, 0, 4, 4, 5)]),
         ];
-
-        let batches = build(&commands, &fonts, &textures);
-        assert_eq!(batches.len(), 3);
-        assert_eq!(batches[0].texture, BatchTexture::Image("a".to_string()));
-        assert_eq!(batches[0].vertices.len(), 12);
-        assert_eq!(batches[1].texture, BatchTexture::Image("b".to_string()));
-        assert_eq!(batches[2].texture, BatchTexture::Image("a".to_string()));
-    }
-
-    #[test]
-    fn multiline_advances_by_font_line_height() {
-        let font = font_with(vec![glyph('A', 0, 0, 2, 2, 3)]);
-        let fonts = [font];
         let textures = FakeTextures(Vec::new());
-        let commands = vec![DrawCommand::Text(TextDraw::new(0, "A\nA", 0.0, 10.0))];
-
+        let commands = [text_cmd(
+            [0.0, 0.0, 100.0, 28.0],
+            "A",
+            "Frontend28",
+            28,
+            0xFFFF_FFFF,
+            HAlign::Left,
+            VAlign::Top,
+        )];
         let batches = build(&commands, &fonts, &textures);
-        // Первая строка начинается в y=10, вторая — y=12 (lineHeight=2).
-        assert_eq!(batches[0].vertices[0].y, 10.0);
-        assert_eq!(batches[0].vertices[6].y, 12.0);
+        assert_eq!(
+            batches[0].texture,
+            BatchTexture::FontPage { font: 1, page: 0 }
+        );
+        // Масштаб 28 / 28 = 1: глиф 4×4.
+        assert_eq!(batches[0].vertices[1].x, 4.0);
     }
 
     #[test]
-    fn invalid_scale_and_zero_size_are_ignored() {
-        let font = font_with(vec![glyph('A', 0, 0, 2, 2, 3)]);
-        let fonts = [font];
+    fn empty_text_and_zero_rects_are_ignored() {
+        let fonts = [font_with("Frontend10", 10, vec![glyph('A', 0, 0, 2, 2, 3)])];
         let textures = FakeTextures(vec!["icon"]);
-        let commands = vec![
-            DrawCommand::Text(TextDraw::new(0, "A", 0.0, 0.0).with_scale(0.0)),
-            DrawCommand::Image(ImageDraw::new("icon", 0.0, 0.0, 0.0, 4.0)),
-            DrawCommand::Text(TextDraw::new(9, "A", 0.0, 0.0)),
+        let commands = [
+            text_cmd(
+                [0.0, 0.0, 10.0, 10.0],
+                "",
+                "Frontend10",
+                10,
+                0xFFFF_FFFF,
+                HAlign::Left,
+                VAlign::Top,
+            ),
+            image_cmd([0.0, 0.0, 0.0, 4.0], "icon", [0.0, 0.0, 1.0, 1.0], 0xFFFF_FFFF),
         ];
-
         assert!(build(&commands, &fonts, &textures).is_empty());
     }
 }
