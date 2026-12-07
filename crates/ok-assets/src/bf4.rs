@@ -442,15 +442,17 @@ mod tests {
         // Java пишет data[position] без проверки (AIOOBE); Rust раньше молча
         // отбрасывал ниббл. Теперь — ошибка.
         let mut buf = [0u8; 1];
-        let mut writer = FourBitWriter {
-            data: &mut buf,
-            position: 0,
-            whole_byte: true,
-        };
-        writer.write(0xA).unwrap();
-        writer.write(0xB).unwrap();
+        {
+            let mut writer = FourBitWriter {
+                data: &mut buf,
+                position: 0,
+                whole_byte: true,
+            };
+            writer.write(0xA).unwrap();
+            writer.write(0xB).unwrap();
+            assert!(matches!(writer.write(0xC), Err(Bf4Error::ImageOverflow)));
+        }
         assert_eq!(buf[0], 0xAB);
-        assert!(matches!(writer.write(0xC), Err(Bf4Error::ImageOverflow)));
     }
 
     #[test]
