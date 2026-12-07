@@ -12,11 +12,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
 use ok_assets::font::FontAsset;
-use ok_assets::kwd::KwdFile;
 use ok_ui::{DrawCommand, DrawKind, Screen, UiDocument, UiNode};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
@@ -169,18 +167,30 @@ fn record_attempt(level: &CampaignLevel) {
     );
 }
 
-/// Загрузить KWD-уровень и запустить мир; возврат — после закрытия его окна.
+/// Запустить KWD-уровень в отдельном процессе и дождаться закрытия окна.
+///
+/// Почему отдельный процесс: winit на Windows не даёт создать второй
+/// `EventLoop` в том же процессе, а `scene::run` создаёт свой. Меню и игра —
+/// разные процессы одного и того же exe; после выхода из игры меню
+/// переоткрывается. Позже это можно свести к одному event loop.
 fn play_level(dk2_root: &Path, level: &CampaignLevel) -> Result<(), String> {
     let path = level.resolve_path(dk2_root);
-    let mut kwd = KwdFile::load(&path)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    kwd.load_level_set(dk2_root)
-        .map_err(|error| format!("каталоги уровня {}: {error}", level.file_name()))?;
-    if kwd.map.is_none() {
-        return Err(format!("{}: нет карты", level.file_name()));
+    if !path.is_file() {
+        return Err(format!("{}: файл уровня не найден", path.display()));
     }
+    let exe = std::env::current_exe()
+        .map_err(|error| format!("текущий exe: {error}"))?;
     log::warn!("меню: игра {} ({})", level.file_name(), path.display());
-    crate::run_world(Arc::new(kwd), dk2_root.to_path_buf(), None, None, None);
+    let status = std::process::Command::new(&exe)
+        .arg("--dk2")
+        .arg(dk2_root)
+        .arg("render")
+        .arg(&path)
+        .status()
+        .map_err(|error| format!("запуск игры: {error}"))?;
+    if !status.success() {
+        return Err(format!("игра завершилась: {status}"));
+    }
     Ok(())
 }
 
