@@ -444,14 +444,17 @@ mod tests {
         assert!(asset.fnt.contains("page id=1 file=\"Test10_1.png\"\n"));
 
         // Первая страница пустая (прозрачная), вторая — глиф с отсечением 2x2.
+        // Java: drawImage не масштабирует и не переносит за край, а клипует по
+        // границам страницы. Глиф 4x2: строки [1,2,3,4] и [1,2,3,4]; в страницу
+        // 2x2 попадает только левый верхний угол — обе строки по [1,2].
         assert_eq!(asset.pages[0].2, vec![0u32; 4]);
         assert_eq!(
             asset.pages[1].2,
             vec![
                 argb(PALETTE[1]),
                 argb(PALETTE[2]),
-                argb(PALETTE[3]),
-                argb(PALETTE[4])
+                argb(PALETTE[1]),
+                argb(PALETTE[2])
             ]
         );
     }
