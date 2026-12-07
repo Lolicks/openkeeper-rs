@@ -43,8 +43,8 @@ const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 /// Запуск главного меню. Ошибки загрузки логируются, окно не открывается.
 ///
-/// Внешний цикл: меню -> выбранный уровень -> после закрытия игры снова меню
-/// (экран `start`, как в оригинальном фронтенде).
+/// Внешний цикл: меню -> выбранный уровень -> после закрытия игры меню
+/// (дебрифинг с итогом, затем `start`, как в оригинальном фронтенде).
 pub fn run(dk2_root: PathBuf) {
     let assets = match MenuAssets::load(&dk2_root) {
         Ok(assets) => assets,
@@ -55,19 +55,33 @@ pub fn run(dk2_root: PathBuf) {
         }
     };
 
+    let mut next = MenuStart::Start;
     loop {
-        let Some(level) = run_menu_once(&dk2_root, &assets) else {
+        let Some(level) = run_menu_once(&dk2_root, &assets, &next) else {
             return;
         };
         record_attempt(&level);
-        if let Err(error) = play_level(&dk2_root, &level) {
-            log::error!("меню: {} не запущен: {error}", level.file_name());
-        }
+        next = match play_level(&dk2_root, &level) {
+            Ok(LevelOutcome::Won) => {
+                mark_level_completed(&level);
+                MenuStart::Debrief { won: true }
+            }
+            Ok(LevelOutcome::Lost) => MenuStart::Debrief { won: false },
+            Ok(LevelOutcome::None) => MenuStart::Start,
+            Err(error) => {
+                log::error!("меню: {} не запущен: {error}", level.file_name());
+                MenuStart::Start
+            }
+        };
     }
 }
 
 /// Показать меню до выхода или выбора уровня.
-fn run_menu_once(dk2_root: &Path, assets: &MenuAssets) -> Option<CampaignLevel> {
+fn run_menu_once(
+    dk2_root: &Path,
+    assets: &MenuAssets,
+    start: &MenuStart,
+) -> Option<CampaignLevel> {
     let mut doc = match UiDocument::parse(MAIN_MENU_XML) {
         Ok(doc) => doc,
         Err(error) => {
@@ -84,6 +98,18 @@ fn run_menu_once(dk2_root: &Path, assets: &MenuAssets) -> Option<CampaignLevel> 
     doc.screens.push(confirm_screen());
     enable_load_game(&mut doc);
     apply_texts(&mut doc, &assets.texts);
+
+    // Экран после игры: дебрифинг (порт `showDebriefingScreen`) или `start`.
+    let screen = match start {
+        MenuStart::Debrief { won } => {
+            if fill_debriefing(&mut doc, &assets.texts, *won) {
+                "debriefing"
+            } else {
+                "start"
+            }
+        }
+        MenuStart::Start => "start",
+    };
 
     // Оригинальные EngineTextures нужны только для команд-картинок; логотип
     // кладём в кеш вручную (он лежит в Data/FrontEnd.WAD).
@@ -115,7 +141,7 @@ fn run_menu_once(dk2_root: &Path, assets: &MenuAssets) -> Option<CampaignLevel> 
         window: None,
         renderer: None,
         doc,
-        screen: "start".to_string(),
+        screen: screen.to_string(),
         fonts,
         textures,
         cursors: CursorManager::new(dk2_root),
@@ -173,25 +199,82 @@ fn record_attempt(level: &CampaignLevel) {
 /// `EventLoop` в том же процессе, а `scene::run` создаёт свой. Меню и игра —
 /// разные процессы одного и того же exe; после выхода из игры меню
 /// переоткрывается. Позже это можно свести к одному event loop.
-fn play_level(dk2_root: &Path, level: &CampaignLevel) -> Result<(), String> {
+///
+/// Игра сообщает итог через `OPENKEEPER_RESULT_FILE` (см. `scene.rs`):
+/// путь передаётся в `Command::env`, файл читается после выхода.
+fn play_level(
+    dk2_root: &Path,
+    level: &CampaignLevel,
+) -> Result<LevelOutcome, String> {
     let path = level.resolve_path(dk2_root);
     if !path.is_file() {
         return Err(format!("{}: файл уровня не найден", path.display()));
     }
     let exe = std::env::current_exe()
         .map_err(|error| format!("текущий exe: {error}"))?;
+    let result_file = result_file_path();
+    let _ = std::fs::remove_file(&result_file);
     log::warn!("меню: игра {} ({})", level.file_name(), path.display());
     let status = std::process::Command::new(&exe)
         .arg("--dk2")
         .arg(dk2_root)
         .arg("render")
         .arg(&path)
+        .env("OPENKEEPER_RESULT_FILE", &result_file)
         .status()
         .map_err(|error| format!("запуск игры: {error}"))?;
+    let outcome = read_level_outcome(&result_file);
+    let _ = std::fs::remove_file(&result_file);
     if !status.success() {
         return Err(format!("игра завершилась: {status}"));
     }
-    Ok(())
+    Ok(outcome)
+}
+
+/// Уникальный временный файл для итога дочерней игры.
+fn result_file_path() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "openkeeper-result-{}-{nanos}-{counter}.txt",
+        std::process::id()
+    ))
+}
+
+/// Прочитать итог игры; нет файла или пусто — игра не завершена.
+fn read_level_outcome(path: &Path) -> LevelOutcome {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match text.trim() {
+            "won" => LevelOutcome::Won,
+            "lost" => LevelOutcome::Lost,
+            _ => LevelOutcome::None,
+        },
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("меню: результат {}: {error}", path.display());
+            }
+            LevelOutcome::None
+        }
+    }
+}
+
+/// Отметить уровень пройденным и сохранить прогресс (`mark_completed`).
+fn mark_level_completed(level: &CampaignLevel) {
+    let mut progress = load_progress();
+    progress.mark_completed(level);
+    if let Err(error) = progress.save() {
+        log::error!(
+            "меню: сохранить прохождение {}: {error}",
+            level.file_name()
+        );
+    } else {
+        log::warn!("меню: {} пройден", level.file_name());
+    }
 }
 
 /// Уровень для номера: для ветвлений 6/11/15 берём существующую вариацию.
@@ -244,6 +327,22 @@ fn reset_level(progress: &mut CampaignProgress, level: CampaignLevel) {
 /// выход, `Play` — запустить кампанейный уровень.
 enum MenuOutcome {
     Play(CampaignLevel),
+}
+
+/// С какого экрана открывается меню после очередной игры.
+enum MenuStart {
+    /// Обычный запуск: экран `start`.
+    Start,
+    /// Дебрифинг после игры: победа или поражение.
+    Debrief { won: bool },
+}
+
+/// Итог дочерней игры из временного файла результата.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LevelOutcome {
+    Won,
+    Lost,
+    None,
 }
 
 struct MenuApp {
@@ -363,6 +462,12 @@ impl MenuApp {
             }
             "loadGame()" => {
                 log::warn!("меню: loadGame not implemented");
+                return;
+            }
+            "cancelLevelSelect()" => {
+                // 3D-карта кампании подключается позже — пока в start.
+                log::warn!("меню: дебрифинг закрыт — start");
+                self.show_screen("start");
                 return;
             }
             _ => {}
@@ -667,6 +772,26 @@ fn find_node_mut<'a>(node: &'a mut UiNode, id: &str) -> Option<&'a mut UiNode> {
     node.children
         .iter_mut()
         .find_map(|child| find_node_mut(child, id))
+}
+
+/// Заполнить экран `debriefing` (порт `showDebriefingScreen`).
+///
+/// `levelWon` — текст `menu.21` (победа) или `menu.22` (поражение) из
+/// `Text.str`, `timeTaken` — `"0"`; прочие поля остаются как в XML (`?`).
+/// `false`, если экрана нет в разметке.
+fn fill_debriefing(
+    doc: &mut UiDocument,
+    texts: &HashMap<u32, String>,
+    won: bool,
+) -> bool {
+    let Some(screen) = doc.screen_mut("debriefing") else {
+        log::warn!("меню: в MainMenu.xml нет экрана debriefing");
+        return false;
+    };
+    let key = if won { "${menu.21}" } else { "${menu.22}" };
+    screen.set_text("levelWon", &crate::menu_assets::substitute(key, texts));
+    screen.set_text("timeTaken", "0");
+    true
 }
 
 /// Развернуть `${menu.N}` и `${PROP.VERSION}` прямо в узлах разметки.

@@ -36,6 +36,6 @@ pub use player_stats::PlayerStatsControl;
 pub use room::{IRoomController, ObjectType, RoomListener};
 pub use triggers_logic::{TriggerEvent, TriggerState, TriggerSystem};
 pub use world::{
-    GameEvent, GameEventEntity, GameEventType, GameEventListener, GameEventListenerRef, ThingFlag,
-    World,
+    GameEvent, GameEventEntity, GameEventType, GameEventListener, GameEventListenerRef, GameResult,
+    ThingFlag, World,
 };

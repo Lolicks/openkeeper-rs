@@ -49,9 +49,9 @@ use ok_game::tile_selection::{
     FLASH_OVERLAY, TAG_TINT,
 };
 use ok_game::world::{
-    has_room_walls, CreatureCondition, WallDirection, WorldCreatureId, WorldDoorId, WorldObject,
-    WorldObjectId, FLOOR_HEIGHT, OBJECT_PLUG_ID, OBJECT_PRISON_DOORBAR_ID, OBJECT_PRISON_DOOR_ID,
-    TOP_HEIGHT,
+    has_room_walls, CreatureCondition, GameResult, WallDirection, WorldCreatureId, WorldDoorId,
+    WorldObject, WorldObjectId, FLOOR_HEIGHT, OBJECT_PLUG_ID, OBJECT_PRISON_DOORBAR_ID,
+    OBJECT_PRISON_DOOR_ID, TOP_HEIGHT,
 };
 
 /// Скорости из `PlayerCameraState`.
@@ -365,6 +365,8 @@ struct App {
     deformer: Option<Deformer>,
     /// Кэш статического освещения динамических вершин (см. `StaticLightCache`).
     light_cache: StaticLightCache,
+    /// Итог игры уже записан в `OPENKEEPER_RESULT_FILE` (пишем один раз).
+    result_reported: bool,
 }
 
 /// Вершина: XYZ + цвет + UV (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1).
@@ -4007,6 +4009,27 @@ impl ApplicationHandler for App {
     }
 }
 
+/// Записать итог игры в `OPENKEEPER_RESULT_FILE` (порт `endGame`).
+///
+/// Содержимое — `won`/`lost`; меню читает файл после выхода дочернего
+/// процесса. Без переменной окружения результат только логируется.
+fn write_game_result(result: GameResult) {
+    let text = match result {
+        GameResult::Won => "won",
+        GameResult::Lost => "lost",
+        GameResult::None => return,
+    };
+    let Some(path) = std::env::var_os("OPENKEEPER_RESULT_FILE") else {
+        log::warn!("результат игры: {text} (OPENKEEPER_RESULT_FILE не задан)");
+        return;
+    };
+    let path = std::path::PathBuf::from(path);
+    match std::fs::write(&path, text) {
+        Ok(()) => log::warn!("результат игры: {text} -> {}", path.display()),
+        Err(error) => log::error!("результат игры: {}: {error}", path.display()),
+    }
+}
+
 impl App {
     /// Позиция указателя в экранных координатах. В режиме `--shot` событий
     /// мыши нет; чтобы скриншот не зависел от физической позиции мыши,
@@ -4768,6 +4791,22 @@ impl App {
             views.advance(world, &self.kwd, dt);
             tiles_changed = !world.drain_dirty_tiles().is_empty();
         }
+
+        // Порт `GameController.endGame`: раз в кадр проверяем итог игры.
+        // Записываем его один раз и продолжаем работу до закрытия окна.
+        let game_result = self
+            .world
+            .as_ref()
+            .map(|world| world.game_result(LOCAL_PLAYER));
+        if let Some(result) = game_result {
+            if matches!(result, GameResult::Won | GameResult::Lost)
+                && !self.result_reported
+            {
+                self.result_reported = true;
+                write_game_result(result);
+            }
+        }
+
         if tiles_changed {
             self.static_scene = None;
             // U21/R29: красный FLASH_OVERLAY поверх мигающих тайлов.
@@ -5731,6 +5770,7 @@ pub fn run(
         effects,
         deformer: None,
         light_cache: StaticLightCache::default(),
+        result_reported: false,
     };
     event_loop.run_app(&mut app).expect("run_app");
 }

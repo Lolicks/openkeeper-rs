@@ -29,6 +29,8 @@ pub use events::{
 mod graveyard;
 mod defeat;
 pub use defeat::KeeperDefeated;
+mod result;
+pub use result::GameResult;
 mod dig_work;
 pub use dig_work::DigWork;
 mod disturbance;
