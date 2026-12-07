@@ -1476,7 +1476,15 @@ mod tests {
             // body[14] = triggerType (0 = NONE), body[15] = repeatTimes.
             data.extend_from_slice(&body);
         }
-        let payload = default_payload(entries.len() as u32, data.len() as u32);
+        // TRIGGERS-заголовок особый: два u32 счётчика, unknown и две
+        // отметки времени (40 байт payload), как в read_kwd_header.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes()); // unknown
+        payload.extend_from_slice(&[0u8; 20]); // dateCreated + dateModified
+        payload.extend_from_slice(&0u32.to_le_bytes()); // checkTwo
+        payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
         let mut out = Vec::new();
         push_section(&mut out, MapDataType::TRIGGERS.0, &payload, &data);
         out
