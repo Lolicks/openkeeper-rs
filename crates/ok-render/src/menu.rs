@@ -4,7 +4,7 @@
 //! оригинальный логотип `Logo.png`, тексты `Text.str` (`menu.71`, `menu.72`,
 //! `menu.1675`, `menu.94`, `menu.73`, `menu.28`), стиль `menuText`
 //! (Frontend28, цвет `#bbbcbb` из XML) и подпись «Open Source Edition».
-//! Фон чёрный: 3D-фронтенд подключается позже.
+//! `selectCampaignLevel` рисует 3D-карту кампании (`Frontend`) на чёрном фоне.
 //!
 //! Разметка — встроенный `assets/Interface/MainMenu.xml` из Java-эталона,
 //! раскладка и команды отрисовки — `ok_ui`, вершины и D3D-текстуры —
@@ -29,6 +29,7 @@ use crate::campaign::{
 };
 use crate::cursor::{CursorKind, CursorManager};
 use crate::d3d9::{self, CursorDraw};
+use crate::frontend::Frontend;
 use crate::menu_assets::MenuAssets;
 use crate::player_camera::{CameraPreset, PlayerCamera};
 use crate::scene::Scene;
@@ -39,10 +40,14 @@ const MAIN_MENU_XML: &str =
     include_str!("../../../vendor/OpenKeeper/assets/Interface/MainMenu.xml");
 /// Имя текстуры из `<image filename="..."/>` в `MainMenu.xml`.
 const LOGO_TEXTURE: &str = "Textures/Logo.png";
-/// Чёрный фон (3D-фронтенд позже).
+/// Чёрный фон (3D-карта кампании рисуется поверх него).
 const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// Экран брифинга перед запуском кампанейного уровня.
 const BRIEFING_SCREEN: &str = "briefing";
+/// Экран 3D-карты кампании (выбор уровня).
+const SELECT_SCREEN: &str = "selectCampaignLevel";
+/// ID локального игрока (`Player.KEEPER1_ID`) — стартовая камера.
+const KEEPER1_ID: u8 = 3;
 /// Текст Java `showBriefing` при отсутствии бандла уровня.
 const NO_BRIEFING: &str = "No Briefing available";
 /// Шаблон картинки целей из `MainMenuScreenController.OBJECTIVE_IMAGE_URL`.
@@ -91,6 +96,26 @@ fn load_progress() -> CampaignProgress {
         Err(error) => {
             log::warn!("меню: прогресс {}: {error}", path.display());
             CampaignProgress::new(path)
+        }
+    }
+}
+
+/// Стартовая камера фронтенда: `starting_camera_x/y` игрока (как
+/// `loadCameraStartLocation`), иначе центр стола кампании.
+fn frontend_start_tile(frontend: &Frontend) -> [f32; 2] {
+    let player = frontend
+        .kwd()
+        .players
+        .as_ref()
+        .and_then(|players| players.get(&KEEPER1_ID));
+    match player {
+        Some(player) => [
+            player.starting_camera_x as f32,
+            player.starting_camera_y as f32,
+        ],
+        None => {
+            let base = frontend.base_translation();
+            [base[0], base[2]]
         }
     }
 }
@@ -206,6 +231,12 @@ struct MenuApp {
     /// Действие (`goToScreen(...)`) под указателем — порт hover.
     hovered: Option<String>,
     camera: PlayerCamera,
+    /// 3D-фронтенд кампании; `None` — ассеты недоступны, работает fallback.
+    frontend: Option<Frontend>,
+    /// Загрузка фронтенда уже пробовалась (ровно один раз за сессию).
+    frontend_tried: bool,
+    /// Спот фронтенда под указателем (для `Frontend::scene`).
+    spot_hover: Option<usize>,
     /// Пустая сцена: рисуется только UI на чёрном фоне.
     scene: Scene,
     start: Instant,
@@ -278,6 +309,9 @@ impl MenuApp {
             cursor: None,
             hovered: None,
             camera: PlayerCamera::new(CameraPreset::default(), [1.0, 1.0]),
+            frontend: None,
+            frontend_tried: false,
+            spot_hover: None,
             scene: Scene {
                 vertices: Vec::new(),
                 batches: Vec::new(),
@@ -324,10 +358,55 @@ impl MenuApp {
         window.request_redraw();
     }
 
+    /// Загрузить 3D-фронтенд ровно один раз и настроить стартовую камеру.
+    fn ensure_frontend(&mut self) {
+        if self.frontend.is_some() || self.frontend_tried {
+            return;
+        }
+        self.frontend_tried = true;
+        let frontend = match Frontend::load(&self.dk2_root) {
+            Ok(frontend) => frontend,
+            Err(error) => {
+                log::warn!("меню: 3D-карта недоступна ({error}) — fallback briefing");
+                return;
+            }
+        };
+        let limit = [
+            frontend.world().width as f32,
+            frontend.world().height as f32,
+        ];
+        let mut camera = match PlayerCamera::try_for_level(frontend.kwd(), limit) {
+            Ok(camera) => camera,
+            Err(error) => {
+                log::warn!("меню: нет камеры GAME фронтенда ({error}) — default");
+                PlayerCamera::new(CameraPreset::default(), limit)
+            }
+        };
+        let start = frontend_start_tile(&frontend);
+        camera.set_look_at(start);
+        log::warn!("меню: 3D-карта загружена, стартовая камера {start:?}");
+        self.camera = camera;
+        self.frontend = Some(frontend);
+    }
+
+    /// Открыть выбор уровня: 3D-карта, либо прежний прямой брифинг.
+    fn open_campaign_level(&mut self) {
+        self.pending = None;
+        self.ensure_frontend();
+        if self.frontend.is_some() {
+            self.show_screen(SELECT_SCREEN);
+        } else {
+            let next = self.progress.next_playable_level();
+            log::warn!("меню: 3D-карта недоступна — брифинг уровня {next}");
+            self.select_level(next);
+        }
+    }
+
     /// Пересчитать действие под указателем и залогировать смену hover.
     fn update_hover(&mut self) {
         let Some(position) = self.cursor else {
             self.hovered = None;
+            self.spot_hover = None;
             return;
         };
         let Some(window) = &self.window else { return };
@@ -339,12 +418,43 @@ impl MenuApp {
             screen.layout(size.width as f32, size.height as f32);
             screen.hit(position.x as f32, position.y as f32)
         });
+        let ui_hit = next.is_some();
         if next != self.hovered {
             if let Some(action) = &next {
                 log::debug!("меню: hover {action}");
             }
             self.hovered = next;
         }
+        // UI приоритетнее карты; на карте — ближайший playable-спот.
+        self.spot_hover = if self.screen == SELECT_SCREEN && !ui_hit {
+            self.picked_level()
+                .and_then(|level| self.frontend.as_ref()?.spot_index(&level))
+        } else {
+            None
+        };
+    }
+
+    /// Луч из камеры через указатель (те же оси/аспект, что у кадра).
+    fn pointer_ray(&self) -> Option<([f32; 3], [f32; 3])> {
+        let position = self.cursor?;
+        let size = self.window.as_ref()?.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return None;
+        }
+        let ndc = [
+            (2.0 * position.x / f64::from(size.width) - 1.0) as f32,
+            (1.0 - 2.0 * position.y / f64::from(size.height)) as f32,
+        ];
+        let renderer = self.renderer.as_ref()?;
+        let ray = renderer.cursor_ray(&self.camera, ndc);
+        Some((self.camera.eye, ray))
+    }
+
+    /// Уровень 3D-карты под указателем (порт `MainMenuInteraction`).
+    fn picked_level(&self) -> Option<CampaignLevel> {
+        let frontend = self.frontend.as_ref()?;
+        let (origin, direction) = self.pointer_ray()?;
+        frontend.pick(origin, direction)
     }
 
     fn click(&mut self, event_loop: &ActiveEventLoop) {
@@ -360,6 +470,14 @@ impl MenuApp {
         });
         if let Some(action) = action {
             self.dispatch(event_loop, &action);
+            return;
+        }
+        // Клик мимо UI на 3D-карте: выбрать playable-уровень.
+        if self.screen == SELECT_SCREEN {
+            if let Some(level) = self.picked_level() {
+                log::warn!("меню: карта — выбран {}", level.file_name());
+                self.select_campaign(level);
+            }
         }
     }
 
@@ -393,8 +511,8 @@ impl MenuApp {
                 return;
             }
             "cancelLevelSelect()" => {
-                // 3D-карта кампании подключается позже — пока в start.
-                log::warn!("меню: выбор уровня закрыт — start");
+                // Отмена брифинга — возврат в главное меню.
+                log::warn!("меню: брифинг закрыт — start");
                 self.pending = None;
                 self.show_screen("start");
                 return;
@@ -418,43 +536,70 @@ impl MenuApp {
             }
             return;
         }
+        // `doTransition(...,selectCampaignLevel,...)` из XML: 3D-карта.
+        if action.starts_with("doTransition(") && action.contains(",selectCampaignLevel,") {
+            self.open_campaign_level();
+            return;
+        }
+        if action.starts_with("doTransition(") && action.contains(",singlePlayer,") {
+            self.show_screen("singlePlayer");
+            return;
+        }
         log::warn!("меню: неизвестное действие {action} (игнорируется)");
     }
 
     fn show_screen(&mut self, screen: &str) {
+        let was_map = self.screen == SELECT_SCREEN;
+        let is_map = screen == SELECT_SCREEN;
+        if was_map && !is_map {
+            if let Some(frontend) = &self.frontend {
+                frontend.set_arrows_visible(false);
+            }
+        }
         self.screen = screen.to_string();
         self.hovered = None;
+        self.spot_hover = None;
+        if is_map {
+            prepare_map_buttons(&mut self.doc);
+            self.ensure_frontend();
+            if let Some(frontend) = &self.frontend {
+                let now = self.start.elapsed().as_secs_f32();
+                frontend.set_arrows_visible(true);
+                frontend.restart_highlight(now);
+            }
+        }
     }
 
     /// Порт `newCampaign`: если прогресс уже есть — подтверждение сброса.
     fn new_campaign(&mut self) {
         let next = self.progress.next_playable_level();
-        if next > LAST_LEVEL {
-            log::warn!("меню: все уровни кампании пройдены");
-            return;
-        }
         if next > 1 {
             log::warn!("меню: прогресс есть (следующий {next}) — confirmNewCampaign");
             self.show_screen("confirmNewCampaign");
             return;
         }
-        self.select_level(next);
+        self.open_campaign_level();
     }
 
-    /// Порт `confirmNewCampaign`: сброс прогресса и брифинг Level1.
+    /// Порт `confirmNewCampaign`: сброс прогресса и выбор уровня на карте.
     fn confirm_new_campaign(&mut self) {
         reset_campaign_progress(&mut self.progress);
         if let Err(error) = self.progress.save() {
             log::error!("меню: сохранить сброс кампании: {error}");
         }
-        log::warn!("меню: прогресс сброшен, Level1");
-        self.select_level(1);
+        log::warn!("меню: прогресс сброшен — карта кампании");
+        self.open_campaign_level();
     }
 
     /// Выбрать уровень и показать его брифинг (`showBriefing`), не запуская
     /// игру. Запуск — по кнопке `startLevel(campaign)`.
     fn select_level(&mut self, number: u8) {
         let level = choose_level(&self.dk2_root, number);
+        self.select_campaign(level);
+    }
+
+    /// Показать брифинг выбранного уровня (клик по карте или fallback).
+    fn select_campaign(&mut self, level: CampaignLevel) {
         log::warn!("меню: выбран {} — брифинг", level.file_name());
         fill_briefing(
             &mut self.doc,
@@ -626,6 +771,20 @@ impl MenuApp {
         }
 
         let elapsed = self.start.elapsed().as_secs_f32();
+        // 3D-карта кампании: сцена строится каждый кадр (база внутри клона).
+        let frontend_scene = if self.screen == SELECT_SCREEN {
+            self.frontend.as_ref().map(|frontend| {
+                frontend.scene(&self.progress, self.spot_hover, elapsed)
+            })
+        } else {
+            None
+        };
+        let scene = frontend_scene.as_ref().unwrap_or(&self.scene);
+        let scene_textures = if frontend_scene.is_some() {
+            self.frontend.as_ref().and_then(|frontend| frontend.textures())
+        } else {
+            None
+        };
         let cursor_image = self.cursor.and_then(|position| {
             let image = self.cursors.load_with_fallback(CursorKind::Idle)?;
             Some(CursorDraw {
@@ -639,8 +798,8 @@ impl MenuApp {
         let Some(renderer) = self.renderer.as_mut() else { return };
         let result = renderer.render_frame_with_ui(
             &self.camera,
-            &self.scene,
-            None,
+            scene,
+            scene_textures,
             CLEAR,
             None,
             cursor_position,
@@ -707,6 +866,7 @@ impl ApplicationHandler for MenuApp {
                     match self.screen.as_str() {
                         "singlePlayer" => self.show_screen("start"),
                         "confirmNewCampaign" => self.show_screen("singlePlayer"),
+                        "selectCampaignLevel" => self.show_screen("singlePlayer"),
                         "briefing" => {
                             self.pending = None;
                             self.show_screen("start");
@@ -1077,6 +1237,38 @@ fn prepare_briefing_buttons(screen: &mut Screen) {
         caption.text = Some(label.to_string());
         button.children = vec![caption];
     }
+}
+
+/// Сделать кнопку Cancel на 3D-карте видимой и кликабельной (как в брифинге).
+fn prepare_map_buttons(doc: &mut UiDocument) {
+    let Some(screen) = doc.screen_mut(SELECT_SCREEN) else {
+        return;
+    };
+    let Some(button) = find_control_mut(&mut screen.root, "cancelButton") else {
+        return;
+    };
+    button
+        .attrs
+        .insert("click".to_string(), "doTransition(252,singlePlayer,274)".to_string());
+    button.attrs.insert("width".to_string(), "140px".to_string());
+    button.attrs.insert("height".to_string(), "36px".to_string());
+    button
+        .attrs
+        .insert("backgroundColor".to_string(), "#222222".to_string());
+    button.text = Some("Cancel".to_string());
+    let mut caption = UiNode::default();
+    caption.tag = "text".to_string();
+    caption
+        .attrs
+        .insert("font".to_string(), "Interface/Fonts/Frontend20.fnt".to_string());
+    caption
+        .attrs
+        .insert("color".to_string(), "#bbbcbb".to_string());
+    caption
+        .attrs
+        .insert("align".to_string(), "center".to_string());
+    caption.text = Some("Cancel".to_string());
+    button.children = vec![caption];
 }
 
 /// Найти узел `control` по атрибуту `name`.

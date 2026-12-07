@@ -72,7 +72,7 @@ const EDGE_SCROLL_MARGIN: f64 = 5.0;
 /// двигал карту к себе.
 const JAVA_SIGNS: bool = false;
 const CAMERA_MODE_BLEND_TIME: f32 = 0.5;
-const LOCAL_PLAYER: u8 = KEEPER1_ID as u8;
+pub(crate) const LOCAL_PLAYER: u8 = KEEPER1_ID as u8;
 /// `MapViewController.TAG_OVERLAY`.
 pub(crate) const TAG_BLUE: u32 = 0xff3f40ff;
 
@@ -3578,6 +3578,199 @@ fn build_scene(
     }
 }
 
+/// Модель 3D-фронтенда (меню/экраны): меш, трансформ и необязательные
+/// переопределения текстуры и цвета. `unlit` — модель без освещения.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FrontendModel {
+    pub name: String,
+    pub rotation: f32,
+    pub translation: [f32; 3],
+    pub texture: Option<String>,
+    pub tint: Option<u32>,
+    pub unlit: bool,
+}
+
+/// Добавить меш фронтенда в группы сцены: поворот вокруг Y, затем перенос
+/// (как [`append_mesh`]), с переопределением текстуры/цвета модели.
+fn append_frontend_mesh(
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
+    mesh: &MeshData,
+    model: &FrontendModel,
+    textures: Option<&TextureCache>,
+) {
+    let (sin_a, cos_a) = model.rotation.sin_cos();
+    // По умолчанию белый, как у `append_mesh`; явный tint не перетирается
+    // ни текстурой, ни освещением (освещение к extras не применяется).
+    let color = model.tint.unwrap_or(argb(255, 255, 255, 255));
+    for group in &mesh.groups {
+        let tex_name = model
+            .texture
+            .clone()
+            .or_else(|| group_texture(group, TextureVariant::Default, textures, None));
+        // Unlit-модели помечаются tagged: фронтенд-рендер пропускает для них
+        // освещение (обычные меши — tagged=false).
+        let tagged = model.unlit;
+        let key = (
+            tex_name.clone().unwrap_or_default(),
+            group.alpha_blend,
+            group.alpha_additive,
+            group.double_sided,
+            tagged,
+            false,
+            false,
+            DeformKind::None,
+        );
+        let group_idx = *index_by_key.entry(key).or_insert_with(|| {
+            groups.push(SceneGroup {
+                texture: tex_name,
+                alpha_blend: group.alpha_blend,
+                alpha_additive: group.alpha_additive,
+                double_sided: group.double_sided,
+                tagged,
+                unlit: false,
+                no_depth_test: false,
+                deform: DeformKind::None,
+                vertices: Vec::new(),
+            });
+            groups.len() - 1
+        });
+        for idx in &group.indices {
+            let Some(p) = group.positions.get(*idx as usize) else {
+                continue;
+            };
+            let uv = group.uvs.get(*idx as usize).copied().unwrap_or([0.0, 0.0]);
+            let rx = p[0] * cos_a + p[2] * sin_a;
+            let rz = -p[0] * sin_a + p[2] * cos_a;
+            groups[group_idx].vertices.push(Vertex {
+                x: rx + model.translation[0],
+                y: p[1] + model.translation[1],
+                z: rz + model.translation[2],
+                color,
+                u: uv[0],
+                v: uv[1],
+            });
+        }
+    }
+}
+
+/// Построить сцену для 3D-фронтенда: обычная сцена мира плюс `extras`
+/// (модели меню/экранов) поверх неё. Поведение игрового `run`/`App` не
+/// меняется: это отдельная точка входа для фронтенда.
+pub(crate) fn build_frontend_scene(
+    world: &ok_game::World,
+    kwd: &KwdFile,
+    textures: Option<&TextureCache>,
+    meshes: &mut MeshCache,
+    camera_eye: [f32; 3],
+    extras: &[FrontendModel],
+) -> Scene {
+    // Приватные аргументы `build_scene` — дефолтные, как при обычной
+    // перестройке статики (`App::rebuild_scene`).
+    let pending_tagged = PendingTaggedTiles::default();
+    let ambient = AmbientGrid::from_world(world, kwd);
+    let static_sources = collect_static_lights(world, kwd);
+    let static_lights = LightField::new(static_sources.clone());
+    let mut baked_sources = static_sources;
+    baked_sources.extend(collect_entity_lights(world, kwd));
+    let baked_lights = LightField::new(baked_sources);
+    let dynamic_lights = LightField::new(collect_entity_lights(world, kwd));
+    let deformer = build_deformer(world, kwd);
+    let creature_views = CreatureViews::default();
+    let effects = EffectSystem::new(EffectCatalog::from_kwd(kwd));
+    // Нейтральный `DungeonHeartConstruction` без плагов: шаги и арки не
+    // показываются.
+    let heart_construction = DungeonHeartConstruction::new(0.0, 1, 0, Vec::new());
+    let mut scene = build_scene(
+        world,
+        kwd,
+        &pending_tagged,
+        textures,
+        Some(&mut *meshes),
+        0.0,
+        &heart_construction,
+        camera_eye,
+        &ambient,
+        &baked_lights,
+        &static_lights,
+        &dynamic_lights,
+        ScenePart::Full,
+        &creature_views,
+        &effects,
+        Some(&deformer),
+        Some(&mut StaticLightCache::default()),
+    );
+    // Extras добавляются после упаковки/освещения обычной сцены.
+    let mut groups = Vec::new();
+    let mut index_by_key = HashMap::new();
+    collect_frontend_groups(&mut groups, &mut index_by_key, meshes, textures, extras);
+    push_scene_groups(&mut scene, groups);
+    scene
+}
+
+/// Собрать группы вершин моделей фронтенда (без изменения сцены).
+fn collect_frontend_groups(
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
+    meshes: &mut MeshCache,
+    textures: Option<&TextureCache>,
+    extras: &[FrontendModel],
+) {
+    for model in extras {
+        let Some(mesh) = meshes.get(&model.name) else {
+            continue;
+        };
+        append_frontend_mesh(groups, index_by_key, mesh, model, textures);
+    }
+}
+
+/// Добавить готовые группы в сцену: вершины + батчи (с центром батча).
+fn push_scene_groups(scene: &mut Scene, groups: Vec<SceneGroup>) {
+    for group in groups {
+        let start = scene.vertices.len();
+        let count = group.vertices.len();
+        let center = if group.vertices.is_empty() {
+            [0.0, 0.0, 0.0]
+        } else {
+            let inv = 1.0 / group.vertices.len() as f32;
+            let mut sum = [0.0f32; 3];
+            for v in &group.vertices {
+                sum[0] += v.x;
+                sum[1] += v.y;
+                sum[2] += v.z;
+            }
+            [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+        };
+        scene.vertices.extend(group.vertices);
+        scene.batches.push(SceneBatch {
+            texture: group.texture,
+            start,
+            count,
+            alpha_blend: group.alpha_blend,
+            alpha_additive: group.alpha_additive,
+            double_sided: group.double_sided,
+            center,
+            tagged: group.tagged,
+            unlit: group.unlit,
+            no_depth_test: group.no_depth_test,
+        });
+    }
+}
+
+/// Добавить extras фронтенда в уже построенную сцену (базовая сцена мира
+/// строится один раз, extras — каждый кадр).
+pub(crate) fn append_frontend_models(
+    scene: &mut Scene,
+    meshes: &mut MeshCache,
+    textures: Option<&TextureCache>,
+    extras: &[FrontendModel],
+) {
+    let mut groups = Vec::new();
+    let mut index_by_key = HashMap::new();
+    collect_frontend_groups(&mut groups, &mut index_by_key, meshes, textures, extras);
+    push_scene_groups(scene, groups);
+}
+
 impl App {
     /// Синхронизировать мигающие тайлы с рендером (`MapViewController.flashTile`).
     /// Источник истины — `TileState::is_flashed`, поэтому пересылаем весь
@@ -4979,7 +5172,7 @@ fn map_point(world: &ok_game::World, (x, y): TileIndex) -> Option<(u16, u16)> {
 ///
 /// Луч не обязан быть единичным: для сравнения ближайших попаданий важна
 /// только одна и та же параметризация вдоль `direction`.
-fn ray_aabb(
+pub(crate) fn ray_aabb(
     origin: [f32; 3],
     direction: [f32; 3],
     min: [f32; 3],
