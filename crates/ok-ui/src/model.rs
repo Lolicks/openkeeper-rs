@@ -179,6 +179,12 @@ pub struct Screen {
     pub(crate) rects: RefCell<HashMap<String, [f32; 4]>>,
     /// Прямоугольники интерактивных узлов в порядке отрисовки (z-index).
     pub(crate) hit_rects: RefCell<Vec<([f32; 4], String)>>,
+    /// Значения ползунков по id (0..1 доля между `min` и `max`).
+    pub(crate) slider_values: RefCell<HashMap<String, f32>>,
+    /// Состояние чекбоксов по id.
+    pub(crate) checked_values: RefCell<HashMap<String, bool>>,
+    /// Выбранный текст выпадающих списков по id.
+    pub(crate) drop_down_values: RefCell<HashMap<String, String>>,
 }
 
 impl Screen {
@@ -193,7 +199,81 @@ impl Screen {
             images: HashMap::new(),
             rects: RefCell::new(HashMap::new()),
             hit_rects: RefCell::new(Vec::new()),
+            slider_values: RefCell::new(HashMap::new()),
+            checked_values: RefCell::new(HashMap::new()),
+            drop_down_values: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// Задать значение ползунка (0..1).
+    pub fn set_slider_value(&self, id: &str, value: f32) {
+        self.slider_values
+            .borrow_mut()
+            .insert(id.to_owned(), value.clamp(0.0, 1.0));
+    }
+
+    /// Значение ползунка: заданное, иначе `initial`/`min` из разметки.
+    pub fn slider_value(&self, id: &str) -> Option<f32> {
+        if let Some(value) = self.slider_values.borrow().get(id) {
+            return Some(*value);
+        }
+        let node = find_node(&self.root, id)?;
+        let (min, max) = slider_range(node);
+        let initial = node
+            .attrs
+            .get("initial")
+            .and_then(|value| value.trim().parse::<f32>().ok())
+            .unwrap_or(min);
+        Some(slider_fraction(initial, min, max))
+    }
+
+    /// Задать абсолютное значение ползунка (в диапазоне `min`..`max`).
+    pub fn set_slider_absolute(&self, id: &str, value: f32) {
+        if let Some(node) = find_node(&self.root, id) {
+            let (min, max) = slider_range(node);
+            self.set_slider_value(id, slider_fraction(value, min, max));
+        }
+    }
+
+    /// Абсолютное значение ползунка (`min`..`max`), если узел есть.
+    pub fn slider_absolute_value(&self, id: &str) -> Option<f32> {
+        let node = find_node(&self.root, id)?;
+        let (min, max) = slider_range(node);
+        let fraction = self.slider_value(id).unwrap_or(0.0);
+        Some(slider_value_at(fraction, min, max))
+    }
+
+    /// Задать состояние чекбокса.
+    pub fn set_checked(&self, id: &str, checked: bool) {
+        self.checked_values.borrow_mut().insert(id.to_owned(), checked);
+    }
+
+    /// Состояние чекбокса: заданное, иначе атрибут `checked` разметки.
+    pub fn is_checked(&self, id: &str) -> bool {
+        if let Some(value) = self.checked_values.borrow().get(id) {
+            return *value;
+        }
+        find_node(&self.root, id)
+            .and_then(|node| node.attrs.get("checked"))
+            .map(|value| value.trim() == "true")
+            .unwrap_or(false)
+    }
+
+    /// Задать видимый текст выпадающего списка.
+    pub fn set_drop_down_value(&self, id: &str, value: &str) {
+        self.drop_down_values
+            .borrow_mut()
+            .insert(id.to_owned(), value.to_owned());
+    }
+
+    /// Текст выпадающего списка (по умолчанию — атрибут `text`).
+    pub fn drop_down_value(&self, id: &str) -> Option<String> {
+        if let Some(value) = self.drop_down_values.borrow().get(id) {
+            return Some(value.clone());
+        }
+        find_node(&self.root, id)
+            .and_then(|node| node.attrs.get("text"))
+            .cloned()
     }
 
     /// Задаёт текст по id узла.
@@ -327,7 +407,49 @@ impl UiDocument {
     }
 }
 
-/// Ищет стиль по id, допуская ссылку с ведущим `#`.
+/// Ищет узел по id в поддереве.
+pub(crate) fn find_node<'a>(node: &'a UiNode, id: &str) -> Option<&'a UiNode> {
+    if node.id.as_deref() == Some(id) {
+        return Some(node);
+    }
+    node.children
+        .iter()
+        .find_map(|child| find_node(child, id))
+}
+
+/// Диапазон ползунка из атрибутов `min`/`max` (по умолчанию 0..1).
+pub(crate) fn slider_range(node: &UiNode) -> (f32, f32) {
+    let min = node
+        .attrs
+        .get("min")
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let max = node
+        .attrs
+        .get("max")
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .unwrap_or(1.0);
+    if max <= min {
+        (min, min + 1.0)
+    } else {
+        (min, max)
+    }
+}
+
+/// Доля ползунка 0..1 для абсолютного значения.
+pub(crate) fn slider_fraction(value: f32, min: f32, max: f32) -> f32 {
+    if max <= min {
+        return 0.0;
+    }
+    ((value - min) / (max - min)).clamp(0.0, 1.0)
+}
+
+/// Обратное преобразование доли ползунка в абсолютное значение.
+pub(crate) fn slider_value_at(fraction: f32, min: f32, max: f32) -> f32 {
+    min + fraction.clamp(0.0, 1.0) * (max - min)
+}
+
+/// Ищет узел по id, допуская ссылку с ведущим `#`.
 fn styles_lookup<'a>(
     styles: &'a HashMap<String, HashMap<String, String>>,
     id: &str,
