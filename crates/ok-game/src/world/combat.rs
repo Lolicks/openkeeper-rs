@@ -1191,8 +1191,16 @@ impl World {
         let attacker = &self.creatures[id.0];
         let mut event = GameEvent::new(GameEventType::MeleeHit)
             .about_creature(id, attacker.creature_id, attacker.pose.position);
+        // Java `emitAt` кладёт в `targetId` тип жертвы (`CreatureComponent.creatureId`),
+        // а не номер экземпляра.
+        let target_type_id = self.creature_type_id(hit.target).unwrap_or(0);
+        event.target_material = kwd
+            .creatures
+            .as_ref()
+            .and_then(|defs| defs.get(&target_type_id))
+            .map(|definition| definition.material);
         event.target_kind = Some(super::ThingFlag::Creature);
-        event.target_id = hit.target.0 as i32;
+        event.target_id = i32::from(target_type_id);
         self.emit_game_event(event);
     }
 
@@ -1410,6 +1418,8 @@ mod tests {
         let (kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
         let attacker = WorldCreatureId(0);
         let target = WorldCreatureId(1);
+        // java: targetId — тип жертвы, а не номер экземпляра.
+        world.creatures[target.0].creature_id = 4;
         world.creatures[attacker.0].melee.damage = 5;
         world.creatures[attacker.0].melee_hit = Some(MeleeHit {
             target,
@@ -1428,7 +1438,8 @@ mod tests {
         );
         assert_eq!(events[0].subject_id, 1);
         assert_eq!(events[0].target_kind, Some(ThingFlag::Creature));
-        assert_eq!(events[0].target_id, target.0 as i32);
+        assert_eq!(events[0].target_id, 4);
+        assert_ne!(events[0].target_id, target.0 as i32);
         assert_eq!(events[0].tile, Some((2, 2)));
     }
 

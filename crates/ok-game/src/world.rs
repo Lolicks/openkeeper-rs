@@ -2044,7 +2044,17 @@ impl World {
             && !(terrain.has_flag(terrain_flag::SOLID) && tile.owner_id == NEUTRAL_PLAYER_ID)
         {
             if terrain.has_flag(terrain_flag::ROOM) {
+                let previous_owner = tile.owner_id;
                 self.damage_room(kwd, x, y, player_id, worker);
+                // `ClaimTileTask`: комната перешла в руки рабочего — один
+                // `CREATURE_CLAIM_TILE` (не при починке своей комнаты).
+                if let Some(worker) = worker {
+                    let captured = previous_owner != player_id
+                        && self.tile(x, y).is_some_and(|tile| tile.owner_id == player_id);
+                    if captured {
+                        self.emit_creature_event(GameEventType::CreatureClaimTile, worker, (x, y));
+                    }
+                }
             } else {
                 self.damage_tile_with_worker(kwd, (x, y), player_id, worker);
             }
@@ -2139,6 +2149,16 @@ impl World {
                     cb(player_id);
                 }
             }
+            // `MapController.damageTile`: `TERRAIN_DESTROYED` до смены
+            // террейна, с типом прежнего террейна.
+            let mut event = GameEvent::new(GameEventType::TerrainDestroyed);
+            event.subject_kind = Some(ThingFlag::Terrain);
+            event.subject_id = i32::from(t.terrain_id);
+            event = event
+                .at_tile((x, y))
+                .at_position([f32::from(x), FLOOR_HEIGHT, f32::from(y)]);
+            self.emit_game_event(event);
+
             let destroyed_id = t.destroyed_type_terrain_id;
             self.change_terrain(kwd, x, y, destroyed_id);
             self.mark_dirty(kwd, x, y);
@@ -2226,9 +2246,19 @@ impl World {
                 let max_type = t.max_health_type_terrain_id;
                 self.change_terrain(kwd, x, y, max_type);
                 self.tile_mut(x, y).unwrap().owner_id = player_id;
+                // `ClaimTileTask`: земля никому не принадлежала и стала
+                // своей — рабочий объявляет `CREATURE_CLAIM_TILE`.
+                if let Some(worker) = worker {
+                    self.emit_creature_event(GameEventType::CreatureClaimTile, worker, (x, y));
+                }
             }
             if t.has_flag(terrain_flag::SOLID) {
                 self.reinforce_corners(kwd, x, y, player_id);
+                // `ClaimWallTileTask`/`RepairWallTileTask`: стена доделана
+                // до полного здоровья — `CREATURE_REINFORCE_WALL`.
+                if let Some(worker) = worker {
+                    self.emit_creature_event(GameEventType::CreatureReinforceWall, worker, (x, y));
+                }
             }
             self.mark_dirty(kwd, x, y);
         }
@@ -2405,6 +2435,39 @@ impl World {
                     .about_room(room_index, room.room_id, None)
                     .to_player(player_id),
             );
+        }
+    }
+
+    /// Порт `GameWorldController.notifyBuildEvents`: одно событие на всю
+    /// закладку в её верхнем левом тайле и по одному на каждый появившийся
+    /// тайл. `announce_placement` соответствует `!placementAnnounced`: за
+    /// одну закладку `ROOM_TILES_LAID` приходит один раз.
+    pub fn notify_room_build_events(
+        &mut self,
+        room_id: u8,
+        plots: &[(u16, u16)],
+        build_tiles: &[(u16, u16)],
+        announce_placement: bool,
+    ) {
+        let min_x = plots.iter().map(|plot| plot.0).min().unwrap_or(0);
+        let min_y = plots.iter().map(|plot| plot.1).min().unwrap_or(0);
+        if announce_placement {
+            let mut event = GameEvent::new(GameEventType::RoomTilesLaid);
+            event.subject_kind = Some(ThingFlag::Room);
+            event.subject_id = i32::from(room_id);
+            event = event
+                .at_tile((min_x, min_y))
+                .at_position([f32::from(min_x), FLOOR_HEIGHT, f32::from(min_y)]);
+            self.emit_game_event(event);
+        }
+        for &(x, y) in build_tiles {
+            let mut event = GameEvent::new(GameEventType::RoomTileBuilt);
+            event.subject_kind = Some(ThingFlag::Room);
+            event.subject_id = i32::from(room_id);
+            event = event
+                .at_tile((x, y))
+                .at_position([f32::from(x), FLOOR_HEIGHT, f32::from(y)]);
+            self.emit_game_event(event);
         }
     }
 
@@ -3215,6 +3278,101 @@ mod tests {
         let tile = world.tile(0, 2).unwrap();
         assert_eq!(tile.terrain_id, PATH);
         assert_eq!(tile.owner_id, NEUTRAL_PLAYER_ID);
+    }
+
+    /// `ClaimTileTask`: захват ничейной земли рабочим публикует
+    /// `CREATURE_CLAIM_TILE` о его типе на тайле.
+    #[test]
+    fn claiming_ground_emits_creature_claim_tile() {
+        let (kwd, mut world) = test_world();
+        world.take_game_events();
+        let worker = world.push_test_creature([3.0, 0.0], PLAYER, true, false);
+
+        for _ in 0..5 {
+            world.heal_tile_with_worker(&kwd, 3, 0, PLAYER, Some(worker));
+        }
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::CreatureClaimTile);
+        assert_eq!(events[0].subject_kind, Some(ThingFlag::Creature));
+        assert_eq!(events[0].subject_id, 1);
+        assert_eq!(
+            events[0].entity,
+            Some(GameEventEntity::Creature(worker))
+        );
+        assert_eq!(events[0].tile, Some((3, 0)));
+    }
+
+    /// `ClaimWallTileTask`/`RepairWallTileTask`: доделанная стена публикует
+    /// `CREATURE_REINFORCE_WALL` о рабочем на тайле.
+    #[test]
+    fn finished_wall_emits_creature_reinforce_wall() {
+        let (kwd, mut world) = test_world();
+        world.tile_mut(4, 1).unwrap().health = 50;
+        world.take_game_events();
+        let worker = world.push_test_creature([4.0, 1.0], PLAYER, true, false);
+
+        for _ in 0..5 {
+            world.heal_tile_with_worker(&kwd, 4, 1, PLAYER, Some(worker));
+        }
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].event_type,
+            GameEventType::CreatureReinforceWall
+        );
+        assert_eq!(events[0].subject_kind, Some(ThingFlag::Creature));
+        assert_eq!(
+            events[0].entity,
+            Some(GameEventEntity::Creature(worker))
+        );
+        assert_eq!(events[0].tile, Some((4, 1)));
+    }
+
+    /// `MapController.damageTile`: разрушенный террейн публикует
+    /// `TERRAIN_DESTROYED` с типом прежнего террейна до его смены.
+    #[test]
+    fn destroyed_terrain_emits_terrain_destroyed() {
+        let (kwd, mut world) = test_world();
+        world.tile_mut(0, 2).unwrap().health = 10;
+        world.take_game_events();
+
+        assert_eq!(world.damage_tile(&kwd, 0, 2, PLAYER), 0);
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::TerrainDestroyed);
+        assert_eq!(events[0].subject_kind, Some(ThingFlag::Terrain));
+        assert_eq!(events[0].subject_id, i32::from(ROCK));
+        assert_eq!(events[0].tile, Some((0, 2)));
+    }
+
+    /// `GameWorldController.notifyBuildEvents`: одно `ROOM_TILES_LAID` на
+    /// закладку в верхнем левом тайле и `ROOM_TILE_BUILT` на каждый тайл.
+    #[test]
+    fn room_build_events_are_published() {
+        let (_kwd, mut world) = test_world();
+        world.take_game_events();
+
+        world.notify_room_build_events(
+            ROOM_ID,
+            &[(0, 1), (1, 1)],
+            &[(0, 1), (1, 1)],
+            true,
+        );
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].event_type, GameEventType::RoomTilesLaid);
+        assert_eq!(events[0].subject_kind, Some(ThingFlag::Room));
+        assert_eq!(events[0].subject_id, i32::from(ROOM_ID));
+        assert_eq!(events[0].tile, Some((0, 1)));
+        assert_eq!(events[1].event_type, GameEventType::RoomTileBuilt);
+        assert_eq!(events[1].tile, Some((0, 1)));
+        assert_eq!(events[2].event_type, GameEventType::RoomTileBuilt);
+        assert_eq!(events[2].tile, Some((1, 1)));
     }
 
     // ---- D1: правила руки (`EntityPickupValidator`/`DropValidator`) ----

@@ -24,6 +24,7 @@ use crate::d3d9;
 use crate::d3d9::CursorDraw;
 use crate::deform::{self, DeformPins, Deformer, TileShape};
 use crate::effects::{EffectCatalog, EffectSystem, NEUTRAL_PLAYER_ID};
+use crate::game_sound::GameSoundPlayer;
 use crate::hud::HudValues;
 use crate::hud_assets::{HudAssets, HudUiState};
 use crate::mesh_cache::{MeshCache, MeshData, MeshGroup};
@@ -385,6 +386,8 @@ struct App {
     light_cache: StaticLightCache,
     /// Итог игры уже записан в `OPENKEEPER_RESULT_FILE` (пишем один раз).
     result_reported: bool,
+    /// Порт `GameEventSoundPlayer`: звуки событий и дверей (R...).
+    game_sounds: GameSoundPlayer,
 }
 
 /// Вершина: XYZ + цвет + UV (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1).
@@ -5126,6 +5129,14 @@ impl App {
             tiles_changed = !world.drain_dirty_tiles().is_empty();
         }
 
+        // Порт `GameEventSoundPlayer`: события этого такта (после
+        // `advance_to`) и разница состояний дверей. Без звукового движка
+        // очередь всё равно вычерпывается.
+        if let Some(world) = self.world.as_mut() {
+            self.game_sounds
+                .update(world, &self.kwd, self.audio.as_ref(), now);
+        }
+
         // Порт `GameController.endGame`: раз в кадр проверяем итог игры.
         // Записываем его один раз и продолжаем работу до закрытия окна.
         let game_result = self
@@ -6131,6 +6142,7 @@ pub fn run(
         deformer: None,
         light_cache: StaticLightCache::default(),
         result_reported: false,
+        game_sounds: GameSoundPlayer::default(),
     };
     event_loop.run_app(&mut app).expect("run_app");
 }

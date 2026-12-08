@@ -19,6 +19,7 @@ pub mod cursor;
 pub mod cutscene;
 pub mod effects;
 pub mod frontend;
+pub mod game_sound;
 pub mod menu;
 pub mod menu_assets;
 pub mod mesh_cache;

@@ -1038,6 +1038,9 @@ impl World {
         creature.hand_carried = false;
         creature.fall_recovery = None;
         creature.stop_navigation();
+        // `tortureOrImprisonment`: падения нет, `CreatureFallSystem` не
+        // объявит касание пола, Java шлёт `CREATURE_LAND` сразу.
+        let mut no_fall_landing = false;
         match effect {
             DropRoomEffect::Sacrifice => unreachable!("checked above"),
             // Порт `tortureOrImprisonment`: без падения, на полу комнаты.
@@ -1045,6 +1048,7 @@ impl World {
                 control_id,
                 imprisoned,
             } => {
+                no_fall_landing = true;
                 creature.falling = false;
                 creature.fall = None;
                 creature.control_id = control_id;
@@ -1103,6 +1107,16 @@ impl World {
                 creature.falling = true;
             }
         }
+        if no_fall_landing {
+            // `GameWorldController.drop`: `CREATURE_LAND` на месте сброса.
+            self.emit_game_event(
+                GameEvent::new(GameEventType::CreatureLand).about_creature(
+                    id,
+                    creature_id,
+                    [f32::from(tile.0), f32::from(tile.1)],
+                ),
+            );
+        }
         // Порт `CreatureController.dropCreature`: статистика сбросов.
         self.player_stats_mut(owner_id)
             .creature_dropped_id(i16::from(creature_id));
@@ -1140,6 +1154,12 @@ impl World {
 
     pub fn creature(&self, id: WorldCreatureId) -> Option<&WorldCreature> {
         self.creatures.get(id.0)
+    }
+
+    /// `CreatureController.getCreatureId`: id типа существа по его
+    /// стабильной ссылке (`GameEvent.targetId` в Java — тип, не экземпляр).
+    pub(crate) fn creature_type_id(&self, id: WorldCreatureId) -> Option<u8> {
+        self.creatures.get(id.0).map(|creature| creature.creature_id)
     }
 
     /// `CreatureController.getSideId`: сторона существа с учётом `Turncoat`.
@@ -1350,6 +1370,25 @@ impl World {
         }
 
         for (id, fall_type) in landed {
+            // `CreatureFallSystem.processTick`: `CREATURE_LAND` на касании
+            // пола, до ухода через портал и смены состояния.
+            let floor = if fall_type == FallType::PortalDrop {
+                super::UNDERFLOOR_HEIGHT
+            } else {
+                FLOOR_HEIGHT
+            };
+            let (creature_id, position) = {
+                let creature = &self.creatures[id.0];
+                (creature.creature_id, creature.pose.position)
+            };
+            let mut event = GameEvent::new(GameEventType::CreatureLand).about_creature(
+                id,
+                creature_id,
+                position,
+            );
+            event.position = Some([position[0], floor, position[1]]);
+            self.emit_game_event(event);
+
             if fall_type == FallType::PortalDrop {
                 // Провалился сквозь пол портала — уходит из подземелья.
                 self.leave_dungeon(kwd, id);
@@ -1966,6 +2005,37 @@ mod tests {
         assert!(creature.fall.is_none());
         assert_eq!(creature.position()[1], FLOOR_HEIGHT);
         assert_eq!(creature.ai_state(), Some(AiState::Idle));
+    }
+
+    /// `CreatureFallSystem.processTick`: касание пола публикует
+    /// `CREATURE_LAND` о существе в точке приземления.
+    #[test]
+    fn landing_emits_creature_land_event() {
+        use crate::world::{GameEventEntity, GameEventType};
+
+        let (kwd, mut world) = fixture();
+        let id = world.push_test_creature([2.0, 2.0], OWNER, false, true);
+        world.creatures[id.0].hand_carried = true;
+        assert!(world.drop_hand_creature_at_for_player(id, (2, 2), OWNER));
+        world.take_game_events();
+
+        for _ in 0..600 {
+            world.tick_creature_fall(&kwd, STEERING_TICK);
+            if !world.creature(id).expect("creature").is_falling() {
+                break;
+            }
+        }
+
+        let events = world.take_game_events();
+        let land = events
+            .iter()
+            .find(|event| event.event_type == GameEventType::CreatureLand)
+            .expect("CREATURE_LAND");
+        assert_eq!(land.subject_kind, Some(crate::world::ThingFlag::Creature));
+        assert_eq!(land.subject_id, 1);
+        assert_eq!(land.entity, Some(GameEventEntity::Creature(id)));
+        assert_eq!(land.tile, Some((2, 2)));
+        assert_eq!(land.position.map(|p| p[1]), Some(FLOOR_HEIGHT));
     }
 
     /// C6/N2: `Leave.executeTask` оставляет `falling`; `PORTAL_DROP`

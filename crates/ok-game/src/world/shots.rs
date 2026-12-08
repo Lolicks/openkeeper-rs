@@ -23,7 +23,10 @@ use ok_assets::kwd::catalog2::{
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::KwdFile;
 
-use super::{World, WorldCreatureId, WorldDoorId, WorldObjectId, NEUTRAL_PLAYER_ID};
+use super::{
+    GameEvent, GameEventEntity, GameEventType, ThingFlag, World, WorldCreatureId, WorldDoorId,
+    WorldObjectId, NEUTRAL_PLAYER_ID,
+};
 use crate::movement::position_tile;
 
 /// `ShotFlightRules.MAX_STEP`: шаг не больше четверти тайла.
@@ -170,9 +173,39 @@ impl World {
             position,
             rotation: 0.0,
         };
+        // `ShotsController.createShot`: `notifyShotHit` до урона.
+        if let Some(target) = target {
+            self.notify_shot_hit(kwd, shot_id, target);
+        }
         self.shot_hit_thing_damage(definition, &shot, target);
         self.shot_damage_area(kwd, definition, &shot);
         true
+    }
+
+    /// `ShotsController.notifyShotHit`: `SHOT_HIT` о типе выстрела и типе
+    /// цели; в Java `emitAt` кладёт в `targetKind`/`targetId` вид цели
+    /// (здесь — существо и его `creatureId`), позиция — цель.
+    fn notify_shot_hit(&mut self, kwd: &KwdFile, shot_id: u8, target: WorldCreatureId) {
+        let Some(target_type_id) = self.creature_type_id(target) else {
+            return;
+        };
+        let Some(position) = self.creature(target).map(|creature| creature.position()) else {
+            return;
+        };
+        let material = kwd
+            .creatures
+            .as_ref()
+            .and_then(|defs| defs.get(&target_type_id))
+            .map(|definition| definition.material);
+        let mut event = GameEvent::new(GameEventType::ShotHit);
+        event.subject_kind = Some(ThingFlag::Shot);
+        event.subject_id = i32::from(shot_id);
+        event.target_kind = Some(ThingFlag::Creature);
+        event.target_id = i32::from(target_type_id);
+        event.target_material = material;
+        event.entity = Some(GameEventEntity::Creature(target));
+        event = event.at_position(position);
+        self.emit_game_event(event);
     }
 
     /// `ShotsController.getAimPoint`: середина существа по высоте.
@@ -798,6 +831,51 @@ mod tests {
         assert!(world.shots().is_empty());
         world.tick_health(&kwd, 0.0, 0.0);
         assert_eq!(world.creature(enemy).unwrap().health.unwrap().current, 90);
+    }
+
+    /// `ShotsController.notifyShotHit`: мгновенный выстрел публикует
+    /// `SHOT_HIT` с типом цели (creatureId), а не номером экземпляра.
+    #[test]
+    fn instant_shot_publishes_shot_hit_event() {
+        use crate::world::{GameEventEntity, GameEventType, ThingFlag};
+
+        let (kwd, mut world) = world_with(
+            5,
+            vec![1; 5],
+            vec![shot_definition(
+                1,
+                0,
+                0,
+                5,
+                ShotDamageType::HitThing,
+                ShotCollideType::EnemyCreatures,
+            )],
+        );
+        let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+        world.creatures[enemy.0].creature_id = 7;
+        world.take_game_events();
+
+        assert!(world.create_shot(
+            &kwd,
+            1,
+            10,
+            0,
+            ENEMY,
+            [0.0, 1.0, 0.0],
+            Some(enemy),
+            None,
+        ));
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.event_type, GameEventType::ShotHit);
+        assert_eq!(event.subject_kind, Some(ThingFlag::Shot));
+        assert_eq!(event.subject_id, 1);
+        assert_eq!(event.target_kind, Some(ThingFlag::Creature));
+        assert_eq!(event.target_id, 7);
+        assert_eq!(event.entity, Some(GameEventEntity::Creature(enemy)));
+        assert_eq!(event.tile, Some((2, 0)));
     }
 
     /// U28: стена останавливает выстрел; `DIE_WHEN_HIT_SOLID` удаляет его.

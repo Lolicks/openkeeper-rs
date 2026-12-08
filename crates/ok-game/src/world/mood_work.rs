@@ -417,8 +417,10 @@ impl World {
             work.next_sound = work.stand_end - SOUND_INTERVAL;
             work.next_turn = work.stand_end - (stand_time / TURN_INTERVAL * TURN_INTERVAL) as f32;
             // sulkOutLoud: событие CREATURE_SULK и анимация ANGRY
+            self.emit_creature_event(GameEventType::CreatureSulk, id, work.tile);
         } else if duration >= work.stand_end {
             // событие CREATURE_SULK
+            self.emit_creature_event(GameEventType::CreatureSulk, id, work.tile);
             let angle = self.fast_math.next_float() * TWO_PI;
             let [x, z] = center(work.tile);
             let (cos, sin) = (f64::from(angle).cos() as f32, f64::from(angle).sin() as f32);
@@ -428,6 +430,7 @@ impl World {
             turn = false;
         } else if duration >= work.next_sound {
             // sulkOutLoud
+            self.emit_creature_event(GameEventType::CreatureSulk, id, work.tile);
             work.next_sound = work.stand_end;
         }
         if turn && duration >= work.next_turn {
@@ -639,6 +642,27 @@ mod tests {
         let work = world.creatures[id.0].mood_work.expect("KillPlayer task");
         assert_eq!(work.task, MoodTask::KillPlayer { keeper: OWNER });
         assert_eq!(work.target(), [5.0, 4.0]);
+    }
+
+    /// `Sulk.sulkOutLoud`: обида в логове публикует `CREATURE_SULK`
+    /// (id типа существа) на тайле задачи.
+    #[test]
+    fn sulk_emits_creature_sulk_event() {
+        use crate::world::{GameEventEntity, GameEventType, ThingFlag};
+
+        let (kwd, mut world) = fixture(&[(OWNER, 2, 2)]);
+        let id = WorldCreatureId(0);
+        world.take_game_events();
+
+        world.sulk(&kwd, id, MoodWork::new(MoodTask::Sulk, (2, 2)), 0.0);
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::CreatureSulk);
+        assert_eq!(events[0].subject_kind, Some(ThingFlag::Creature));
+        assert_eq!(events[0].subject_id, 1);
+        assert_eq!(events[0].entity, Some(GameEventEntity::Creature(id)));
+        assert_eq!(events[0].tile, Some((2, 2)));
     }
 
     /// C3: без живого хранителя с Сердцем задачи нет.

@@ -17,6 +17,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use ok_assets::kwd::catalog::Material;
+
 use super::{World, WorldCreatureId, WorldDoorId, WorldObjectId};
 use crate::movement::position_tile;
 
@@ -151,6 +153,10 @@ pub struct GameEvent {
     pub target_kind: Option<ThingFlag>,
     /// Порт `GameEvent.targetId`.
     pub target_id: i32,
+    /// Материал типа цели (Rust): Java `GameEventSounds.getMaterial` берёт
+    /// его из KWD по `targetKind`/`targetId`. Для ударов и попаданий он
+    /// нужен подписчику, чтобы выбрать звук импакта, не имея KWD под рукой.
+    pub target_material: Option<Material>,
     /// Сущность, чтобы отличать события одного и того же типа.
     pub entity: Option<GameEventEntity>,
     /// Мировая позиция (`Position.position`), если у события есть место.
@@ -169,6 +175,7 @@ impl GameEvent {
             subject_id: 0,
             target_kind: None,
             target_id: 0,
+            target_material: None,
             entity: None,
             position: None,
             tile: None,
@@ -315,6 +322,24 @@ impl World {
     /// `GameEventService.emit*` — единственная точка публикации.
     pub(crate) fn emit_game_event(&mut self, event: GameEvent) {
         self.events.emit(event);
+    }
+
+    /// `CreatureController.fireEvent(type, location)`: событие о существе
+    /// (`ThingFlag.CREATURE`, id типа) в данном тайле.
+    pub(crate) fn emit_creature_event(
+        &mut self,
+        event_type: GameEventType,
+        id: WorldCreatureId,
+        tile: (u16, u16),
+    ) {
+        let Some(creature_id) = self.creature_type_id(id) else {
+            return;
+        };
+        self.emit_game_event(GameEvent::new(event_type).about_creature(
+            id,
+            creature_id,
+            [f32::from(tile.0), f32::from(tile.1)],
+        ));
     }
 }
 
