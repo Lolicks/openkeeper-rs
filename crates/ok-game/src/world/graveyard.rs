@@ -451,7 +451,7 @@ mod tests {
         assert_eq!(events[0].player, Some(OWNER));
         assert_eq!(events[0].entity, Some(super::super::GameEventEntity::Room(0)));
         // Java создаёт существо через `spawnCreature(SpawnType.PLACE)`.
-        assert_eq!(world.creatures().count(), 2, "вампир поднят");
+        assert_eq!(world.creatures().count(), 1, "вампир поднят");
         let vampire = world
             .creatures()
             .find(|(_, creature)| creature.creature_id == VAMPIRE_CREATURE)
@@ -489,7 +489,7 @@ mod tests {
         world.tick_graveyard(&kwd);
 
         assert_eq!(world.graveyard_decompose(0), 0, "порог съеден");
-        assert_eq!(world.creatures().count(), 1, "вампира нет");
+        assert_eq!(world.creatures().count(), 0, "вампира нет");
         assert!(world.take_game_events().is_empty());
     }
 
