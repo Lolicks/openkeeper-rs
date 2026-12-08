@@ -257,6 +257,19 @@ impl HudAssets {
                 return Some(action);
             }
         }
+        // Вкладки могут перекрываться внутренними панелями (viewport/content),
+        // у которых нет действия. Проверяем прямоугольники самих вкладок.
+        for tab in HudTab::ALL {
+            if let Some(rect) = screen.rect(tab.id()) {
+                let contains = x >= rect[0]
+                    && y >= rect[1]
+                    && x <= rect[0] + rect[2]
+                    && y <= rect[1] + rect[3];
+                if contains {
+                    return Some(HudAction::Tab(tab));
+                }
+            }
+        }
         // В XML клик `mapbf-01`/продажи висит на дочерней панели `sell_0`
         // без размеров (`height` 0), поэтому берём прямоугольник её
         // родителя `tab-sell-content`.
