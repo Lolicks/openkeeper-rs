@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 
-use crate::model::{DrawCommand, DrawKind, HAlign, Screen, UiNode, VAlign};
+use crate::model::{
+    slider_fraction, slider_range, DrawCommand, DrawKind, HAlign, Screen, UiNode, VAlign,
+};
 
 /// Ширина виртуального экрана по умолчанию (для `hit` без layout).
 pub(crate) const DEFAULT_W: f32 = 1024.0;
@@ -155,6 +157,10 @@ fn attr_true(node: &UiNode, key: &str) -> bool {
 }
 
 fn action_of(node: &UiNode) -> Option<String> {
+    // Nifty `customTab` кликабелен по типу контрола, без `interact`.
+    if node.attrs.get("name").is_some_and(|name| name == "customTab") {
+        return node.id.clone();
+    }
     if let Some((_, action)) = &node.interact {
         if !action.is_empty() {
             return Some(action.clone());
