@@ -74,7 +74,7 @@ impl HandViewModel {
     /// случае тоже не создаёт `itemNode` (`getInHandMesh() == null`).
     pub fn from_creature(
         kwd: &KwdFile,
-        creature_id: u8,
+        creature_id: i16,
         cursor: [f32; 2],
         player_id: u8,
         index: i32,

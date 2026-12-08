@@ -111,7 +111,8 @@ pub struct CreatureThing {
     pub flags: u8,
     pub initial_health: i32,
     pub trigger_id: u16,
-    pub creature_id: u8,
+    /// `creatureId` (`short` в Java; в файле один байт).
+    pub creature_id: i16,
     /// Только NeutralCreature.
     pub unknown1: u8,
 }
@@ -212,7 +213,8 @@ pub struct DeadBody {
     pub pos_y: i32,
     pub pos_z: i32,
     pub gold_held: u16,
-    pub creature_id: u8,
+    /// `creatureId` (`short` в Java; в файле один байт).
+    pub creature_id: i16,
     pub player_id: u8,
 }
 
@@ -362,7 +364,7 @@ pub fn read_things(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Thing>,
                 read_creature_pos(&mut reader, &mut t)?;
                 t.initial_health = reader.read_i32()?;
                 t.trigger_id = reader.read_u16()?;
-                t.creature_id = reader.read_u8()?;
+                t.creature_id = i16::from(reader.read_u8()?);
                 t.unknown1 = reader.read_u8()?;
                 Thing::NeutralCreature(t)
             }
@@ -377,7 +379,7 @@ pub fn read_things(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Thing>,
                 t.base.initial_health = reader.read_i32()?;
                 t.objective_target_action_point_id = reader.read_i32()?;
                 t.base.trigger_id = reader.read_u16()?;
-                t.base.creature_id = reader.read_u8()?;
+                t.base.creature_id = i16::from(reader.read_u8()?);
                 t.player_id = reader.read_u8()?;
                 Thing::KeeperCreature(t)
             }
@@ -404,7 +406,7 @@ pub fn read_things(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Thing>,
                 t.pos_y = reader.read_i32()?;
                 t.pos_z = reader.read_i32()?;
                 t.gold_held = reader.read_u16()?;
-                t.creature_id = reader.read_u8()?;
+                t.creature_id = i16::from(reader.read_u8()?);
                 t.player_id = reader.read_u8()?;
                 Thing::DeadBody(t)
             }
@@ -519,7 +521,7 @@ fn read_good_creature(reader: &mut ByteReader, t: &mut GoodCreature) -> Result<(
     t.base.trigger_id = reader.read_u16()?;
     t.objective_target_player_id = reader.read_u8()?;
     t.objective = reader.read_u8()?;
-    t.base.creature_id = reader.read_u8()?;
+    t.base.creature_id = i16::from(reader.read_u8()?);
     for x in 0..2 {
         t.unknown1[x] = reader.read_u8()?;
     }

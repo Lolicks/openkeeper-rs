@@ -286,7 +286,7 @@ impl World {
 
     /// `CreaturesController.getAngryCreatureCount`: существа хранителя (не
     /// рабочие, со здоровьем) в ярости; тип 0 — любые. С Java не сверено.
-    pub fn angry_creature_count(&self, kwd: &KwdFile, player: u8, creature_id: u8) -> usize {
+    pub fn angry_creature_count(&self, kwd: &KwdFile, player: u8, creature_id: i16) -> usize {
         self.creatures
             .iter()
             .filter(|c| c.owner_id == player && c.health.is_some())

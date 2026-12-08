@@ -8,11 +8,16 @@
 //! * `paint_markers` — маркеры (сердце, существа, ловушки, двери) поверх
 //!   тайлов в тех же пиксельных координатах;
 //! * yaw-функции (`disc_uv`, `panel_local_to_raster_pixel`, северный
-//!   указатель) — поворот диска и попадание клика в тайл.
+//!   указатель) — поворот диска и попадание клика в тайл;
+//! * [`LiveMinimap`] — состояние панели (`MinimapPanelState`): кэш классов,
+//!   throttle 0.15 с, зум кнопкой и заливка в [`TextureCache`].
 //!
-//! Интеграция в `scene.rs` намеренно не сделана: корень рисует мир своим
-//! путём, а этот модуль пока предоставляет только чистый API и тесты.
+//! Поворот диска (yaw) и контур обзора требуют произвольного квада/полигона,
+//! которых нет в `ok_ui::DrawCommand`; они задокументированы как follow-up.
+//! Зум (`rebuild_zoomed_mode`) и маркеры поддерживаются полностью.
 
+use ok_assets::kwd::{terrain::terrain_flag, KwdFile};
+use ok_game::World;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 /// Порт `MinimapRasteriser.RASTER_SIZE`.
@@ -41,6 +46,26 @@ pub const NORTH_INDICATOR_ORBIT_RADIUS: f32 =
     (DISC_RADIUS_PX - NORTH_INDICATOR_MARGIN_PX - NORTH_INDICATOR_HALF_SIZE_PX) / RASTER_SIZE as f32;
 /// Порт `MinimapDisc.SEGMENTS`.
 pub const DISC_SEGMENTS: usize = 32;
+/// Стабильное имя текстуры живой миникарты в [`TextureCache`].
+pub const LIVE_TEXTURE_NAME: &str = "ok.minimap.live";
+/// Порт `MinimapPanelState.REBUILD_INTERVAL`.
+pub const REBUILD_INTERVAL: f32 = 0.15;
+/// Порт `MinimapPanelState.BLINK_INTERVAL`.
+pub const BLINK_INTERVAL: f32 = 0.5;
+/// Порт `MinimapPanelState.MIN_ZOOM`: fit-режим.
+pub const MIN_ZOOM: i32 = -1;
+/// Порт `MinimapPanelState.MAX_ZOOM`: 16 px/тайл.
+pub const MAX_ZOOM: i32 = 4;
+/// Порт `MapColourClassifier`: roomId 5 — Сердце Подземелья.
+pub const DUNGEON_HEART_ROOM_ID: u8 = 5;
+/// Порт `MiscType.DungeonHeartReportingDistanceTiles`.
+pub const MISC_DUNGEON_HEART_REPORTING_DISTANCE: i32 = 183;
+/// Порт `MiscType.GuardPostReportingDistanceTiles`.
+pub const MISC_GUARD_POST_REPORTING_DISTANCE: i32 = 191;
+/// Палитра классов (`MinimapAssets.PALETTE_PATH`).
+pub const PALETTE_TEXTURE: &str = "Textures/GUI/Map/MapColours.png";
+/// Камень/фон растра (`MinimapAssets.ROCK_TEXTURE_PATH`).
+pub const ROCK_TEXTURE: &str = "Textures/GUI/Map/Map-BG.png";
 
 /// Порт `MapColourClass`: 16-битные классы, которые эмитит
 /// `MapColourClassifier`.
@@ -281,6 +306,202 @@ impl Palette {
             return OPAQUE_WHITE;
         }
         self.colour_index_for_class(class, neutral_player_number)
+    }
+}
+
+/// Минимальные данные тайла для `MapColourClassifier.classify`.
+///
+/// Отдельная структура позволяет тестировать правила тумана/владельца/сердца
+/// без постройки `World` и `KwdFile`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileClassInput {
+    /// `fogOfWarInformation.isExplored(p)`.
+    pub explored: bool,
+    /// `isPerceived(p) && REVEAL_THROUGH_FOG_OF_WAR`.
+    pub perceived_through_fog: bool,
+    /// `room.getOwnerId()`, если тайл принадлежит комнате.
+    pub room_owner: Option<i16>,
+    /// `room.isDungeonHeart()`.
+    pub is_dungeon_heart: bool,
+    /// `tile.getOwnerId()` (2 — нейтральный).
+    pub owner_id: i16,
+    pub solid: bool,
+    pub impenetrable: bool,
+    pub gold_value: u16,
+    pub water: bool,
+    pub lava: bool,
+    /// `TerrainClaimability.isClaimableFloor`.
+    pub claimable_floor: bool,
+}
+
+/// Порт `MapColourClassifier.classify`.
+pub fn classify_tile(input: &TileClassInput, neutral_player_number: i16) -> u16 {
+    if !(input.explored || input.perceived_through_fog) {
+        return cc::UNEXPLORED_OR_IMPENETRABLE;
+    }
+    if input.is_dungeon_heart {
+        let owner = input.room_owner.unwrap_or(input.owner_id);
+        return cc::DUNGEON_HEART_BASE + player_slot(owner);
+    }
+    if input.owner_id != neutral_player_number {
+        let base = if input.solid {
+            cc::OWNED_SOLID_BASE
+        } else {
+            cc::OWNED_FLOOR_BASE
+        };
+        return base + player_slot(input.owner_id);
+    }
+    if let Some(owner) = input.room_owner {
+        return cc::OWNED_FLOOR_BASE + player_slot(owner);
+    }
+    if input.solid {
+        if input.gold_value != 0 {
+            return if input.impenetrable {
+                cc::GEMS
+            } else {
+                cc::GOLD
+            };
+        }
+        return if input.impenetrable {
+            cc::UNEXPLORED_OR_IMPENETRABLE
+        } else {
+            cc::DIGGABLE_ROCK
+        };
+    }
+    if input.water {
+        return cc::WATER;
+    }
+    if input.lava {
+        return cc::LAVA;
+    }
+    if input.claimable_floor {
+        cc::CLAIMABLE_FLOOR
+    } else {
+        cc::NEUTRAL_OWNED_SENTINEL
+    }
+}
+
+/// Порт `PlayerNumbers.playerNumber`: id владельца уже равен слоту 1..7.
+#[inline]
+fn player_slot(owner_id: i16) -> u16 {
+    owner_id.max(0) as u16
+}
+
+/// Пересчитать сетку классов из мира: туман, комнаты, владельцы и флаги
+/// террейна (`MapColourClassifier` + `MapColourGrid.recomputeRect`).
+pub fn recompute_grid_from_world(world: &World, kwd: &KwdFile, grid: &mut ColourGrid) {
+    let neutral = NEUTRAL_PLAYER_ID as i16;
+    for y in 0..grid.height() {
+        for x in 0..grid.width() {
+            let class = classify_world_tile(world, kwd, x, y, neutral);
+            grid.set(x as i32, y as i32, class);
+        }
+    }
+}
+
+/// Класс одного тайла мира (порт `MapColourClassifier.classify`).
+pub fn classify_world_tile(
+    world: &World,
+    kwd: &KwdFile,
+    x: usize,
+    y: usize,
+    neutral_player_number: i16,
+) -> u16 {
+    let (Ok(xu), Ok(yu)) = (u16::try_from(x), u16::try_from(y)) else {
+        return cc::UNEXPLORED_OR_IMPENETRABLE;
+    };
+    let Some(tile) = world.tile(xu, yu) else {
+        return cc::UNEXPLORED_OR_IMPENETRABLE;
+    };
+    let terrain = kwd
+        .terrain_tiles
+        .as_ref()
+        .and_then(|terrains| terrains.get(&tile.terrain_id));
+    let flags = terrain.map_or(0, |terrain| terrain.flags);
+    let room = tile
+        .room_id
+        .and_then(|id| world.rooms.get(id as usize))
+        .filter(|room| !room.destroyed);
+    let reveal = flags & terrain_flag::REVEAL_THROUGH_FOG_OF_WAR != 0;
+    let input = TileClassInput {
+        explored: world.is_explored(xu, yu),
+        perceived_through_fog: reveal && world.is_perceived(xu, yu),
+        room_owner: room.map(|room| room.owner_id as i16),
+        is_dungeon_heart: room.is_some_and(|room| room.room_id == DUNGEON_HEART_ROOM_ID),
+        owner_id: tile.owner_id as i16,
+        solid: flags & terrain_flag::SOLID != 0,
+        impenetrable: flags & terrain_flag::IMPENETRABLE != 0,
+        gold_value: terrain.map_or(0, |terrain| terrain.gold_value),
+        water: flags & terrain_flag::WATER != 0,
+        lava: flags & terrain_flag::LAVA != 0,
+        claimable_floor: terrain.is_some_and(|terrain| {
+            flags & terrain_flag::OWNABLE == 0
+                && terrain.starting_health < terrain.max_health
+                && terrain.terrain_id != terrain.max_health_type_terrain_id
+        }),
+    };
+    classify_tile(&input, neutral_player_number)
+}
+
+/// Порт `MinimapPanelState` throttle: отдельные таймеры fit/zoomed, мигание
+/// 0.5 с и «грязный» кадр (тайлы/зум) вне очереди.
+#[derive(Clone, Debug)]
+pub struct RebuildCadence {
+    fit_since: f32,
+    zoomed_since: f32,
+    blink_since: f32,
+    blink_parity: bool,
+    dash_phase: i32,
+}
+
+impl Default for RebuildCadence {
+    fn default() -> Self {
+        Self {
+            // Java стартует с Float.MAX_VALUE: первый кадр всегда due.
+            fit_since: f32::MAX,
+            zoomed_since: f32::MAX,
+            blink_since: 0.0,
+            blink_parity: true,
+            dash_phase: 0,
+        }
+    }
+}
+
+impl RebuildCadence {
+    /// Продвинуть таймеры. `dirty` (изменение мира/зума) форсирует пересборку.
+    /// Возвращает `true`, если растру нужен пересчёт.
+    pub fn tick(&mut self, dt: f32, zoom: i32, dirty: bool) -> bool {
+        self.blink_since += dt;
+        while self.blink_since >= BLINK_INTERVAL {
+            self.blink_since -= BLINK_INTERVAL;
+            self.blink_parity = !self.blink_parity;
+            self.dash_phase = self.dash_phase.wrapping_add(1);
+        }
+        self.fit_since += dt;
+        self.zoomed_since += dt;
+        let due = if zoom == MIN_ZOOM {
+            self.fit_since >= REBUILD_INTERVAL
+        } else {
+            self.zoomed_since >= REBUILD_INTERVAL
+        };
+        if due || dirty {
+            if zoom == MIN_ZOOM {
+                self.fit_since = 0.0;
+            } else {
+                self.zoomed_since = 0.0;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn blink_parity(&self) -> bool {
+        self.blink_parity
+    }
+
+    pub fn dash_phase(&self) -> i32 {
+        self.dash_phase
     }
 }
 
@@ -1068,6 +1289,291 @@ pub fn clip_to_circle(xy: &[f32], cx: f32, cy: f32, radius: f32) -> Vec<f32> {
     out
 }
 
+/// Собрать маркеры `MinimapMarkerPainter` из мира: своё сердце, существа,
+/// ловушки и двери. Видимость — исследованность тайла для чужих объектов
+/// (свои рисуются всегда, как в Java).
+pub fn collect_world_markers(
+    world: &World,
+    viewer: u8,
+    heart_radius_tiles: f32,
+    guard_radius_tiles: f32,
+) -> Vec<Marker> {
+    let mut markers = Vec::new();
+    if let Some((x, y)) = world
+        .keeper(viewer)
+        .and_then(|keeper| keeper.dungeon_heart_location())
+    {
+        markers.push(Marker::new(
+            MarkerKind::HeartRing {
+                radius_tiles: heart_radius_tiles,
+            },
+            x as f32,
+            y as f32,
+            viewer as i16,
+        ));
+    }
+    for (id, creature) in world.creatures() {
+        if world.creature_is_hand_carried(id) {
+            continue;
+        }
+        let [x, z] = creature.pose.position;
+        let own = creature.owner_id == viewer;
+        if !own {
+            let explored = ok_game::movement::position_tile([x, z])
+                .is_some_and(|(tx, ty)| world.is_explored(tx, ty));
+            if !explored {
+                continue;
+            }
+        }
+        markers.push(Marker::new(
+            MarkerKind::Creature {
+                possessed: false,
+                pulse_max_radius_tiles: heart_radius_tiles * 1.5,
+            },
+            x,
+            z,
+            creature.owner_id as i16,
+        ));
+    }
+    for door in world.doors() {
+        let (x, y) = door.point;
+        let own = door.owner_id == viewer;
+        if !own && !world.is_explored(x, y) {
+            continue;
+        }
+        markers.push(Marker::new(
+            MarkerKind::Door { rotation: 0.0 },
+            x as f32,
+            y as f32,
+            door.owner_id as i16,
+        ));
+    }
+    for trap in world.traps() {
+        let Some((x, y)) = trap.point else { continue };
+        let own = trap.owner_id == viewer;
+        if !own && (trap.hidden || trap.blueprint || !world.is_explored(x, y)) {
+            continue;
+        }
+        markers.push(Marker::new(
+            MarkerKind::Trap {
+                guard_post: false,
+                guard_post_radius_tiles: guard_radius_tiles,
+            },
+            x as f32,
+            y as f32,
+            trap.owner_id as i16,
+        ));
+    }
+    markers
+}
+
+/// Живая панель миникарты (`MinimapPanelState`): сетка классов, растр,
+/// throttle и зум. Пиксели отдаются в `TextureCache::put` под
+/// [`LIVE_TEXTURE_NAME`].
+pub struct LiveMinimap {
+    grid: ColourGrid,
+    palette: Palette,
+    rock_rgba: Vec<u8>,
+    raster: Vec<u8>,
+    pixels: Vec<u32>,
+    /// -1 — fit, 0..=4 — zoomed.
+    pub zoom: i32,
+    cadence: RebuildCadence,
+    rotation_phase: i32,
+    dirty: bool,
+    revision: u64,
+    viewer: u8,
+    neutral_player_number: i16,
+    heart_radius_tiles: f32,
+    guard_radius_tiles: f32,
+}
+
+impl LiveMinimap {
+    /// Загрузить палитру `MapColours.png` и камень `Map-BG.png` из
+    /// [`TextureCache`](crate::tex_cache::TextureCache).
+    pub fn from_textures(
+        width: usize,
+        height: usize,
+        textures: &crate::tex_cache::TextureCache,
+        viewer: u8,
+        heart_radius_tiles: f32,
+        guard_radius_tiles: f32,
+    ) -> Result<Self, String> {
+        let (palette_width, _, palette_pixels) = textures
+            .get(PALETTE_TEXTURE)
+            .ok_or_else(|| format!("нет текстуры {PALETTE_TEXTURE}"))?;
+        if palette_width < 37 {
+            return Err(format!(
+                "MapColours.png: ширина {palette_width} < 37 пикселей"
+            ));
+        }
+        let row: Vec<[u8; 3]> = palette_pixels
+            .iter()
+            .take(palette_width as usize)
+            .map(|argb| {
+                [
+                    (argb >> 16) as u8,
+                    (argb >> 8) as u8,
+                    *argb as u8,
+                ]
+            })
+            .collect();
+        let palette = Palette::from_rgb_row(&row);
+
+        let (rock_width, rock_height, rock_pixels) = textures
+            .get(ROCK_TEXTURE)
+            .ok_or_else(|| format!("нет текстуры {ROCK_TEXTURE}"))?;
+        let rock_rgba = resize_rock_rgba(rock_width, rock_height, &rock_pixels)?;
+        let mut raster = rock_rgba.clone();
+        let mut pixels = vec![0u32; RASTER_SIZE * RASTER_SIZE];
+        rgba_to_argb_pixels(&raster, &mut pixels);
+
+        Ok(Self {
+            grid: ColourGrid::new(width.max(1), height.max(1)),
+            palette,
+            rock_rgba,
+            raster: std::mem::take(&mut raster),
+            pixels,
+            zoom: MIN_ZOOM,
+            cadence: RebuildCadence::default(),
+            rotation_phase: 0,
+            dirty: true,
+            revision: 0,
+            viewer,
+            neutral_player_number: NEUTRAL_PLAYER_ID as i16,
+            heart_radius_tiles,
+            guard_radius_tiles,
+        })
+    }
+
+    pub fn zoom_in(&mut self) {
+        self.set_zoom((self.zoom + 1).min(MAX_ZOOM));
+    }
+
+    pub fn zoom_out(&mut self) {
+        self.set_zoom((self.zoom - 1).max(MIN_ZOOM));
+    }
+
+    fn set_zoom(&mut self, zoom: i32) {
+        if zoom != self.zoom {
+            self.zoom = zoom;
+            self.dirty = true;
+        }
+    }
+
+    /// Пересчитать растр, если истёк Java-throttle (0.15 с), пришёл `dirty`
+    /// или сменился зум. Возвращает `true`, если пиксели изменились.
+    pub fn update(
+        &mut self,
+        dt: f32,
+        world: &World,
+        kwd: &KwdFile,
+        camera_tile: (f32, f32),
+    ) -> bool {
+        let dirty = self.dirty || self.revision == 0;
+        if !self.cadence.tick(dt, self.zoom, dirty) {
+            return false;
+        }
+        self.dirty = false;
+        self.rotation_phase = self.rotation_phase.wrapping_add(1);
+        recompute_grid_from_world(world, kwd, &mut self.grid);
+        let markers = collect_world_markers(
+            world,
+            self.viewer,
+            self.heart_radius_tiles,
+            self.guard_radius_tiles,
+        );
+        let (camera_x, camera_y) = camera_tile;
+        let (width, height) = (self.grid.width() as i32, self.grid.height() as i32);
+        let blink = self.cadence.blink_parity();
+        let projection = if self.zoom == MIN_ZOOM {
+            rebuild_fit_mode(
+                &self.grid,
+                &self.palette,
+                &self.rock_rgba,
+                self.neutral_player_number,
+                self.rotation_phase,
+                &mut self.raster,
+            );
+            MarkerProjection::fit(width, height)
+        } else {
+            rebuild_zoomed_mode(
+                &self.grid,
+                &self.palette,
+                &self.rock_rgba,
+                self.neutral_player_number,
+                camera_x,
+                camera_y,
+                self.zoom,
+                self.rotation_phase,
+                &mut self.raster,
+            );
+            MarkerProjection::zoomed(camera_x, camera_y, self.zoom)
+        };
+        paint_markers(
+            &mut self.raster,
+            &self.palette,
+            projection,
+            &markers,
+            self.neutral_player_number,
+            self.rotation_phase,
+            blink,
+        );
+        let heart_tile = world
+            .keeper(self.viewer)
+            .and_then(|keeper| keeper.dungeon_heart_location())
+            .map(|(x, y)| (x as f32, y as f32));
+        paint_heart_direction_line(
+            &mut self.raster,
+            projection,
+            heart_tile,
+            self.cadence.dash_phase(),
+        );
+        rgba_to_argb_pixels(&self.raster, &mut self.pixels);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// `TextureCache::put`-совместимые ARGB-пиксели 128×128.
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+/// `Map-BG.png` (обычно 128×128) -> ровно 128×128 RGBA (nearest).
+fn resize_rock_rgba(width: u32, height: u32, pixels: &[u32]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || pixels.len() < (width * height) as usize {
+        return Err(format!(
+            "{ROCK_TEXTURE}: некорректный размер {width}x{height}"
+        ));
+    }
+    let mut out = vec![0u8; RGBA_BYTES];
+    for y in 0..RASTER_SIZE {
+        let sy = (y as u32 * height / RASTER_SIZE as u32) as usize;
+        for x in 0..RASTER_SIZE {
+            let sx = (x as u32 * width / RASTER_SIZE as u32) as usize;
+            let argb = pixels[sy * width as usize + sx];
+            let i = (y * RASTER_SIZE + x) * 4;
+            out[i..i + 4].copy_from_slice(&argb_to_rgba(argb));
+        }
+    }
+    Ok(out)
+}
+
+/// RGBA-байты -> `0xAARRGGBB` для `TextureCache::put`.
+fn rgba_to_argb_pixels(rgba: &[u8], out: &mut [u32]) {
+    for (pixel, chunk) in out.iter_mut().zip(rgba.chunks_exact(4)) {
+        *pixel = (u32::from(chunk[3]) << 24)
+            | (u32::from(chunk[0]) << 16)
+            | (u32::from(chunk[1]) << 8)
+            | u32::from(chunk[2]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1392,6 +1898,147 @@ mod tests {
         let py = zoomed_pixel_y(7.5, 10.0, 8);
         let ty = zoomed_tile_y(py, 10.0, 8);
         assert!((ty - 7.5).abs() < 1e-5);
+    }
+
+    fn tile(explored: bool) -> TileClassInput {
+        TileClassInput {
+            explored,
+            perceived_through_fog: false,
+            room_owner: None,
+            is_dungeon_heart: false,
+            owner_id: NEUTRAL_PLAYER_ID as i16,
+            solid: false,
+            impenetrable: false,
+            gold_value: 0,
+            water: false,
+            lava: false,
+            claimable_floor: true,
+        }
+    }
+
+    #[test]
+    fn classify_fog_hides_until_explored_or_revealed() {
+        assert_eq!(
+            classify_tile(&tile(false), NEUTRAL_PLAYER_ID as i16),
+            cc::UNEXPLORED_OR_IMPENETRABLE
+        );
+        assert_eq!(
+            classify_tile(&tile(true), NEUTRAL_PLAYER_ID as i16),
+            cc::CLAIMABLE_FLOOR
+        );
+        // `isPerceived && REVEAL_THROUGH_FOG_OF_WAR` виден даже без explored.
+        let mut revealed = tile(false);
+        revealed.perceived_through_fog = true;
+        assert_eq!(
+            classify_tile(&revealed, NEUTRAL_PLAYER_ID as i16),
+            cc::CLAIMABLE_FLOOR
+        );
+    }
+
+    #[test]
+    fn classify_owner_heart_and_terrain_flags() {
+        let neutral = NEUTRAL_PLAYER_ID as i16;
+        // Владелец: пол и стена — разные базы.
+        let mut owned = tile(true);
+        owned.owner_id = 3;
+        assert_eq!(
+            classify_tile(&owned, neutral),
+            cc::OWNED_FLOOR_BASE + 3
+        );
+        owned.solid = true;
+        assert_eq!(
+            classify_tile(&owned, neutral),
+            cc::OWNED_SOLID_BASE + 3
+        );
+        // Сердце Подземелья важнее владельца тайла.
+        let mut heart = tile(true);
+        heart.is_dungeon_heart = true;
+        heart.room_owner = Some(4);
+        assert_eq!(
+            classify_tile(&heart, neutral),
+            cc::DUNGEON_HEART_BASE + 4
+        );
+        // Нейтральный тайл комнаты — пол её владельца.
+        let mut room = tile(true);
+        room.room_owner = Some(5);
+        assert_eq!(classify_tile(&room, neutral), cc::OWNED_FLOOR_BASE + 5);
+        // Не-владельческий террейн: золото/алмазы/вода/лава/камень.
+        let mut gold = tile(true);
+        gold.solid = true;
+        gold.gold_value = 10;
+        assert_eq!(classify_tile(&gold, neutral), cc::GOLD);
+        gold.impenetrable = true;
+        assert_eq!(classify_tile(&gold, neutral), cc::GEMS);
+        gold.gold_value = 0;
+        assert_eq!(
+            classify_tile(&gold, neutral),
+            cc::UNEXPLORED_OR_IMPENETRABLE
+        );
+        gold.impenetrable = false;
+        assert_eq!(classify_tile(&gold, neutral), cc::DIGGABLE_ROCK);
+        let mut water = tile(true);
+        water.water = true;
+        assert_eq!(classify_tile(&water, neutral), cc::WATER);
+        water.water = false;
+        water.lava = true;
+        assert_eq!(classify_tile(&water, neutral), cc::LAVA);
+    }
+
+    #[test]
+    fn classified_owner_and_fog_rasterise_to_palette_colours() {
+        let palette = palette_with_class_colours();
+        let mut grid = ColourGrid::new(2, 1);
+        let mut fog = tile(false);
+        grid.set(0, 0, classify_tile(&fog, NEUTRAL_PLAYER_ID as i16));
+        fog = tile(true);
+        fog.owner_id = 3;
+        fog.solid = true;
+        grid.set(1, 0, classify_tile(&fog, NEUTRAL_PLAYER_ID as i16));
+        let rock = rock_buffer();
+        let mut out = vec![0u8; RGBA_BYTES];
+        rebuild_fit_mode(&grid, &palette, &rock, NEUTRAL_PLAYER_ID, 0, &mut out);
+        let fit = FitGeometry::new(2, 1);
+        // Неисследованный тайл остаётся камнем.
+        assert_eq!(pixel(&out, fit.origin_x as usize, fit.origin_y as usize), ROCK);
+        // Тайл (1,0) — цвет класса OWNED_SOLID_BASE + 3.
+        assert_eq!(
+            pixel(&out, (fit.origin_x + 45) as usize, fit.origin_y as usize),
+            argb_to_rgba(palette.argb((cc::OWNED_SOLID_BASE + 3) as usize))
+        );
+    }
+
+    #[test]
+    fn rebuild_cadence_is_015s_per_mode_and_dirty_forces() {
+        let mut cadence = RebuildCadence::default();
+        // Стартовое значение Float.MAX_VALUE — первый кадр due.
+        assert!(cadence.tick(0.0, MIN_ZOOM, false));
+        assert!(!cadence.tick(0.05, MIN_ZOOM, false));
+        assert!(!cadence.tick(0.05, MIN_ZOOM, false));
+        assert!(cadence.tick(0.05, MIN_ZOOM, false)); // 0.15 c
+        // Зум-режим имеет собственный таймер: после переключения due сразу
+        // (таймер zoomed ещё не сбрасывался после старта).
+        assert!(cadence.tick(0.0, 2, false));
+        assert!(!cadence.tick(0.10, 2, false));
+        assert!(cadence.tick(0.05, 2, false));
+        // Грязный кадр пересобирает вне очереди и сбрасывает таймер.
+        assert!(!cadence.tick(0.0, 2, false));
+        assert!(cadence.tick(0.0, 2, true));
+        assert!(!cadence.tick(0.05, 2, false));
+    }
+
+    #[test]
+    fn rebuild_cadence_blinks_every_half_second() {
+        let mut cadence = RebuildCadence::default();
+        assert!(cadence.blink_parity());
+        let dash = cadence.dash_phase();
+        cadence.tick(0.25, MIN_ZOOM, false);
+        assert!(cadence.blink_parity());
+        cadence.tick(0.25, MIN_ZOOM, false);
+        assert!(!cadence.blink_parity());
+        assert_eq!(cadence.dash_phase(), dash + 1);
+        cadence.tick(0.5, MIN_ZOOM, false);
+        assert!(cadence.blink_parity());
+        assert_eq!(cadence.dash_phase(), dash + 2);
     }
 }
 

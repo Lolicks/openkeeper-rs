@@ -163,7 +163,7 @@ impl World {
     }
 }
 
-fn creature_def<'a>(kwd: &'a KwdFile, creature_id: &u8) -> Option<&'a Creature> {
+fn creature_def<'a>(kwd: &'a KwdFile, creature_id: &i16) -> Option<&'a Creature> {
     kwd.creatures.as_ref()?.get(creature_id)
 }
 

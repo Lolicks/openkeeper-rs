@@ -148,7 +148,8 @@ pub enum CreatureCondition {
 
 #[derive(Debug)]
 pub struct WorldCreature {
-    pub creature_id: u8,
+    /// `CreatureComponent.creatureId` (`short` в Java).
+    pub creature_id: i16,
     pub owner_id: u8,
     /// `Owner.controlId`: хранитель, управляющий существом. У свободного
     /// существа совпадает с `owner_id`, у пленника — держатель.
@@ -818,7 +819,7 @@ impl World {
     pub(super) fn spawn_creature(
         &mut self,
         kwd: &KwdFile,
-        creature_id: u8,
+        creature_id: i16,
         owner_id: u8,
         position: [f32; 2],
         level: u8,
@@ -875,7 +876,7 @@ impl World {
         let position = self.creatures[id.0].pose.position;
         // Порт `CreatureController.pickUpCreature`: статистика поднятий.
         self.player_stats_mut(player_id)
-            .creature_picked_up_id(i16::from(creature_id));
+            .creature_picked_up_id(creature_id);
         let creature = &mut self.creatures[id.0];
         creature.hand_carried = true;
         creature.navigation = None;
@@ -937,7 +938,7 @@ impl World {
         &self,
         tile: (u16, u16),
         creature_owner_id: u8,
-        creature_id: u8,
+        creature_id: i16,
         worker: bool,
     ) -> DropRoomEffect {
         let Some((room, definition)) = self.room_at_tile(tile) else {
@@ -1119,7 +1120,7 @@ impl World {
         }
         // Порт `CreatureController.dropCreature`: статистика сбросов.
         self.player_stats_mut(owner_id)
-            .creature_dropped_id(i16::from(creature_id));
+            .creature_dropped_id(creature_id);
         // `GameWorldController.drop`: `DROPPED` о существе на месте сброса.
         self.emit_game_event(
             GameEvent::new(GameEventType::Dropped).about_creature(
@@ -1158,7 +1159,7 @@ impl World {
 
     /// `CreatureController.getCreatureId`: id типа существа по его
     /// стабильной ссылке (`GameEvent.targetId` в Java — тип, не экземпляр).
-    pub(crate) fn creature_type_id(&self, id: WorldCreatureId) -> Option<u8> {
+    pub(crate) fn creature_type_id(&self, id: WorldCreatureId) -> Option<i16> {
         self.creatures.get(id.0).map(|creature| creature.creature_id)
     }
 

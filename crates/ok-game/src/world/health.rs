@@ -499,7 +499,7 @@ mod tests {
     const WIDTH: u16 = 8;
     const HEIGHT: u16 = 6;
 
-    fn definition(id: u8, dead_body: bool) -> Creature {
+    fn definition(id: i16, dead_body: bool) -> Creature {
         let flags = if dead_body { creature_flag::GENERATE_DEAD_BODY } else { 0 };
         Creature {
             creature_id: id,
@@ -521,7 +521,7 @@ mod tests {
 
     /// Карта 8×6 из пола; `starts` — (creature_id, x, z). Вид 1 оставляет
     /// труп, вид 2 исчезает без `GENERATE_DEAD_BODY`.
-    fn fixture(starts: &[(u8, u16, u16)]) -> (KwdFile, World) {
+    fn fixture(starts: &[(i16, u16, u16)]) -> (KwdFile, World) {
         let kwd = KwdFile {
             level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
             map: Some(GameMap {

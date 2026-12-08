@@ -87,6 +87,11 @@ pub const TEX_MAP_QUERY: &str = "Textures/GUI/Map/mapbf-00.png";
 pub const TEX_SELL: &str = "Textures/GUI/Map/mapbf-01.png";
 pub const TEX_MENU: &str = "Textures/GUI/Map/mapbf-02.png";
 pub const TEX_ZOOM: &str = "Textures/GUI/Map/mapbf-03.png";
+/// Выделенные кадры кнопок миникарты (эффекты `onHover`/`onCustom`).
+pub const TEX_MAP_QUERY_SELECTED: &str = "Textures/GUI/Map/selected-mapbf-00.png";
+pub const TEX_SELL_SELECTED: &str = "Textures/GUI/Map/selected-mapbf-01.png";
+pub const TEX_MENU_SELECTED: &str = "Textures/GUI/Map/selected-mapbf-02.png";
+pub const TEX_ZOOM_SELECTED: &str = "Textures/GUI/Map/selected-mapbf-03.png";
 pub const TEX_TOGGLE: &str = "Textures/GUI/Icons/i-mise.png";
 pub const TEX_OBJECTIVE: &str = "Textures/GUI/Tabs/Messages/mt-objective-00.png";
 pub const TEX_CALL_TO_ARMS: &str = "Textures/GUI/Spells/call_to_arms-kill.png";
@@ -188,7 +193,7 @@ pub enum WorkerView {
 /// Одна карточка существа (`CreatureCardControl`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CreatureCard {
-    pub creature_id: u8,
+    pub creature_id: i16,
     pub name: Option<String>,
     pub portrait: Option<String>,
     pub name_string_id: Option<u16>,
@@ -220,7 +225,7 @@ impl CreatureCard {
 /// Порт `WorkerAmountControl`: бесы и их занятия.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WorkerAmount {
-    pub creature_id: u8,
+    pub creature_id: i16,
     pub name: Option<String>,
     pub portrait: Option<String>,
     pub total: i32,
@@ -1394,7 +1399,7 @@ impl HudCreatures {
     pub fn from_world(world: &World, kwd: &KwdFile, player_id: u8) -> Self {
         let imp_id = kwd.imp_id;
         let mut workers: Option<WorkerAmount> = None;
-        let mut cards: BTreeMap<u8, CreatureCard> = BTreeMap::new();
+        let mut cards: BTreeMap<i16, CreatureCard> = BTreeMap::new();
 
         for (_, creature) in world.creatures() {
             if creature.owner_id != player_id {
@@ -1505,7 +1510,7 @@ fn heart_health_percent(world: &World, player_id: u8) -> i32 {
         .unwrap_or(0)
 }
 
-fn card_type_id(kwd: &KwdFile, creature_id: u8) -> u8 {
+fn card_type_id(kwd: &KwdFile, creature_id: i16) -> i16 {
     kwd.creatures
         .as_ref()
         .and_then(|creatures| creatures.get(&creature_id))
@@ -1513,7 +1518,7 @@ fn card_type_id(kwd: &KwdFile, creature_id: u8) -> u8 {
         .map_or(creature_id, |creature| creature.clone_creature_id)
 }
 
-fn creature_definition(kwd: &KwdFile, card_id: u8) -> Option<&Creature> {
+fn creature_definition(kwd: &KwdFile, card_id: i16) -> Option<&Creature> {
     kwd.creatures.as_ref()?.get(&card_id)
 }
 
@@ -1549,7 +1554,7 @@ fn creature_items(creatures: &HudCreatures) -> Vec<HudTabItem> {
     let mut items = Vec::new();
     if let Some(worker) = &creatures.workers {
         items.push(HudTabItem {
-            id: i16::from(worker.creature_id),
+            id: worker.creature_id,
             kind: HudItemKind::Creature,
             name: worker.name.clone(),
             icon: worker.portrait.clone(),
@@ -1562,7 +1567,7 @@ fn creature_items(creatures: &HudCreatures) -> Vec<HudTabItem> {
     }
     for card in &creatures.cards {
         items.push(HudTabItem {
-            id: i16::from(card.creature_id),
+            id: card.creature_id,
             kind: HudItemKind::Creature,
             name: card.name.clone(),
             icon: card.portrait.clone(),

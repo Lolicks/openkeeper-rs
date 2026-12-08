@@ -501,7 +501,7 @@ mod tests {
     const ROWS: [&str; 3] = ["..........", "..........", ".........."];
 
     /// Запись типа существа из `k=v,...`, по умолчанию как в `ExperienceParityTest`.
-    fn definition(id: u8, spec: &str) -> Creature {
+    fn definition(id: i16, spec: &str) -> Creature {
         let values: HashMap<&str, &str> = spec
             .split(',')
             .filter(|pair| !pair.is_empty())
@@ -651,7 +651,7 @@ mod tests {
                 fields[3]
                     .split(';')
                     .enumerate()
-                    .map(|(index, spec)| ((index + 1) as u8, definition((index + 1) as u8, spec)))
+                    .map(|(index, spec)| ((index + 1) as i16, definition((index + 1) as i16, spec)))
                     .collect(),
             ),
             things: Some(

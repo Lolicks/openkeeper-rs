@@ -23,11 +23,15 @@ pub mod category;
 pub mod decoder;
 pub mod engine;
 pub mod mixer;
+pub mod music;
 pub mod settings;
+pub mod throttle;
 
 pub use engine::AudioEngine;
 pub use mixer::MixCategory;
+pub use music::MusicLevel;
 pub use settings::Volumes;
+pub use throttle::{Footstep, FootstepThrottle, SoundThrottle};
 
 use thiserror::Error;
 

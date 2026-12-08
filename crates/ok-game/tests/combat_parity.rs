@@ -21,7 +21,7 @@ const LAND: u8 = 1;
 const ROCK: u8 = 3;
 
 /// Тип существа из `k=v,...`, по умолчанию как в `CombatParityTest.definition`.
-fn definition(creature_id: u8, spec: &str) -> Creature {
+fn definition(creature_id: i16, spec: &str) -> Creature {
     let values: std::collections::HashMap<&str, &str> =
         spec.split(',').filter(|pair| !pair.is_empty()).map(|pair| pair.split_once('=').unwrap()).collect();
     let get = |key: &str, default: &str| values.get(key).copied().unwrap_or(default).to_string();
@@ -134,7 +134,7 @@ fn fixture(fields: &[&str]) -> KwdFile {
                 .into(),
         ),
         creatures: Some(
-            fields[6].split(';').enumerate().map(|(i, spec)| ((i + 1) as u8, definition((i + 1) as u8, spec))).collect(),
+            fields[6].split(';').enumerate().map(|(i, spec)| ((i + 1) as i16, definition((i + 1) as i16, spec))).collect(),
         ),
         things: Some(
             fields[4]

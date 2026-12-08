@@ -694,7 +694,7 @@ struct HandCatalog {
     gold_regeneration: i32,
     /// `Creature.creatureId` беса (`kwdFile.getImp()`), нужен правилам
     /// сброса в Портал/Пытки без `KwdFile` в сигнатуре.
-    imp_creature_id: Option<u8>,
+    imp_creature_id: Option<i16>,
 }
 
 impl HandCatalog {
@@ -4001,7 +4001,7 @@ mod tests {
 
     fn set_observers(kwd: &mut KwdFile, distance_can_see: f32, perception_range: f32) {
         kwd.creatures = Some(
-            [(1u8, fog_creature(distance_can_see, perception_range))]
+            [(1i16, fog_creature(distance_can_see, perception_range))]
                 .into_iter()
                 .collect(),
         );

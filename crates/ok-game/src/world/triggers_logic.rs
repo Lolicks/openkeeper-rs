@@ -195,9 +195,9 @@ pub(crate) struct PlayerSnapshot {
     destroyed: bool,
     killer_id: u8,
     /// `getCreaturesCount` по типу; ключ 0 — все не-бесы (`getTypeCount`).
-    creatures: BTreeMap<u8, i32>,
+    creatures: BTreeMap<i16, i32>,
     /// `getAngryCreatureCount` по типу; ключ 0 — все типы.
-    angry: BTreeMap<u8, i32>,
+    angry: BTreeMap<i16, i32>,
     /// Число комнат по типу; ключ 0 — все (`PlayerRoomControl.getTypeCount`).
     rooms: BTreeMap<u8, i32>,
     /// Число слэбов комнат по типу; ключ 0 — все.
@@ -215,7 +215,7 @@ pub(crate) struct PlayerSnapshot {
 
 impl PlayerSnapshot {
     /// `PlayerCreatureControl.getTypeCount`: 0 — все не-бесы.
-    fn creatures_count(&self, creature_id: u8) -> i32 {
+    fn creatures_count(&self, creature_id: i16) -> i32 {
         self.creatures.get(&creature_id).copied().unwrap_or(0)
     }
 
@@ -231,7 +231,7 @@ impl PlayerSnapshot {
         self.furniture.get(&room_id).copied().unwrap_or(0)
     }
 
-    fn angry_count(&self, creature_id: u8) -> i32 {
+    fn angry_count(&self, creature_id: i16) -> i32 {
         self.angry.get(&creature_id).copied().unwrap_or(0)
     }
 
@@ -246,7 +246,7 @@ impl PlayerSnapshot {
 
     /// Порт `PlayerStatsControl.hasPickedUp()` / `hasPickedUp(Creature)`.
     /// `creature_id == 0` — любое существо.
-    fn has_picked_up(&self, creature_id: u8) -> bool {
+    fn has_picked_up(&self, creature_id: i16) -> bool {
         if creature_id == 0 {
             self.stats.has_picked_up()
         } else {
@@ -255,7 +255,7 @@ impl PlayerSnapshot {
     }
 
     /// Порт `PlayerStatsControl.hasDropped()` / `hasDropped(Creature)`.
-    fn has_dropped(&self, creature_id: u8) -> bool {
+    fn has_dropped(&self, creature_id: i16) -> bool {
         if creature_id == 0 {
             self.stats.has_dropped()
         } else {
@@ -264,7 +264,7 @@ impl PlayerSnapshot {
     }
 
     /// Порт `PlayerStatsControl.hasSlapped()` / `hasSlapped(Creature)`.
-    fn has_slapped(&self, creature_id: u8) -> bool {
+    fn has_slapped(&self, creature_id: i16) -> bool {
         if creature_id == 0 {
             self.stats.has_slapped()
         } else {
@@ -275,7 +275,7 @@ impl PlayerSnapshot {
 
 /// `PlayerStatsControl` хранит `Creature` по `creatureId` (`Creature.equals`
 /// сравнивает только id), поэтому для запроса достаточно заглушки.
-fn creature_key(creature_id: u8) -> Creature {
+fn creature_key(creature_id: i16) -> Creature {
     Creature {
         creature_id,
         ..Creature::default()
@@ -343,7 +343,7 @@ impl TriggerSnapshot {
             player
                 .angry
                 .insert(0, world.angry_creature_count(kwd, player_id, 0) as i32);
-            let present: Vec<u8> = player
+            let present: Vec<i16> = player
                 .creatures
                 .keys()
                 .copied()
@@ -861,7 +861,7 @@ impl TriggerControl {
             let player = snapshot.player(player_id);
             match condition {
                 target_type::PLAYER_CREATURES => {
-                    let creature_id = data_u16(data, "creatureId") as u8;
+                    let creature_id = data_u16(data, "creatureId") as i16;
                     let is_value = data_u32(data, "flag") == 1;
                     let target = player.map_or(0, |p| p.creatures_count(creature_id));
                     let value = if is_value {
@@ -875,7 +875,7 @@ impl TriggerControl {
                     return compare(target, comparison, value);
                 }
                 target_type::PLAYER_ANGRY_CREATURES => {
-                    let creature_id = data_u16(data, "creatureId") as u8;
+                    let creature_id = data_u16(data, "creatureId") as i16;
                     let target = player.map_or(0, |p| p.angry_count(creature_id));
                     let value = data_u32(data, "value") as i32;
                     return compare(target, comparison, value);
@@ -967,17 +967,17 @@ impl TriggerControl {
                 // `PlayerTriggerControl.java:257-267`: `hasPickedUp[Creature]`
                 // из `PlayerStatsControl` (пополняется `take_hand_creature_at`).
                 target_type::PLAYER_CREATURE_PICKED_UP => {
-                    let creature_id = data_u16(data, "creatureId") as u8;
+                    let creature_id = data_u16(data, "creatureId") as i16;
                     return player.is_some_and(|p| p.has_picked_up(creature_id));
                 }
                 // `PlayerTriggerControl.java:269-279`: `hasDropped[Creature]`.
                 target_type::PLAYER_CREATURE_DROPPED => {
-                    let creature_id = data_u16(data, "creatureId") as u8;
+                    let creature_id = data_u16(data, "creatureId") as i16;
                     return player.is_some_and(|p| p.has_dropped(creature_id));
                 }
                 // `PlayerTriggerControl.java:281-291`: `hasSlapped[Creature]`.
                 target_type::PLAYER_CREATURE_SLAPPED => {
-                    let creature_id = data_u16(data, "creatureId") as u8;
+                    let creature_id = data_u16(data, "creatureId") as i16;
                     return player.is_some_and(|p| p.has_slapped(creature_id));
                 }
                 // `PlayerTriggerControl.java:293-294`: Java всегда false.
@@ -1255,7 +1255,7 @@ impl TriggerControl {
             // false; здесь сравнение реального счётчика с `value`.
             target_type::AP_CONGREGATE_IN => {
                 let player_id = data_u16(data, "playerId") as u8;
-                let target_id = data_u16(data, "targetId") as u8;
+                let target_id = data_u16(data, "targetId") as i16;
                 let target_type = data_u16(data, "targetType") as u8;
                 match target_type {
                     0 | 3 => {
@@ -1764,13 +1764,13 @@ impl TriggerSystem {
             let stats = self.hand_stats.entry(creature.owner_id).or_default();
             match event.event_type {
                 GameEventType::PickedUp => {
-                    stats.creature_picked_up_id(i16::from(creature.creature_id))
+                    stats.creature_picked_up_id(creature.creature_id)
                 }
                 GameEventType::Dropped => {
-                    stats.creature_dropped_id(i16::from(creature.creature_id))
+                    stats.creature_dropped_id(creature.creature_id)
                 }
                 GameEventType::Slapped => {
-                    stats.creature_slapped_id(i16::from(creature.creature_id))
+                    stats.creature_slapped_id(creature.creature_id)
                 }
                 _ => {}
             }

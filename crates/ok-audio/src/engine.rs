@@ -4,17 +4,18 @@
 //! кладёт голос в микшер и отдаёт 20-мс стереобуферы в [`AudioBackend`].
 //! Разрешение категории/события оставлено модулю [`crate::archive`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::archive::{self, ClipRequest, SoundBank};
+use crate::archive::{self, ClipFormat, ClipRequest, SoundBank};
 use crate::backend::AudioBackend;
 use crate::decoder;
 use crate::mixer::{self, MixCategory, Mixer, Voice, BUFFER_FRAMES};
 use crate::settings::Volumes;
+use crate::throttle::{Footstep, FootstepThrottle};
 use crate::{AudioError, Position, SoundHandle};
 
 /// Сколько ждать, пока поток звука выделит слот под handle.
@@ -42,6 +43,20 @@ enum Command {
         intensity: i32,
         reply: SyncSender<SoundHandle>,
     },
+    /// Переключить текущую игровую музыку по интенсивности 0..100.
+    SetMusicIntensity(i32),
+    /// File-based fallback: музыка из WAV/MP2 вне `MUSIC`-категории.
+    MusicFile {
+        path: PathBuf,
+        reply: SyncSender<SoundHandle>,
+    },
+    /// Шаг существа: событие 0x314/0x315 категории `category`.
+    Footstep {
+        category: Arc<str>,
+        step: Footstep,
+        pos: Option<Position>,
+        reply: SyncSender<SoundHandle>,
+    },
     Stop(SoundHandle),
     StopAll(Arc<str>),
     /// Запрос «голос ещё звучит» (порт `SoundManager.isPlaying`).
@@ -60,6 +75,9 @@ enum Command {
 pub struct AudioEngine {
     tx: mpsc::Sender<Command>,
     thread: Option<JoinHandle<()>>,
+    /// Общий бюджет шагов (3 за 200 мс) на всех существ.
+    footsteps: Mutex<FootstepThrottle>,
+    footstep_clock: Instant,
 }
 
 impl AudioEngine {
@@ -74,6 +92,8 @@ impl AudioEngine {
         Ok(Self {
             tx,
             thread: Some(thread),
+            footsteps: Mutex::new(FootstepThrottle::default()),
+            footstep_clock: Instant::now(),
         })
     }
 
@@ -97,6 +117,50 @@ impl AudioEngine {
         self.request(|reply| Command::Music {
             track,
             intensity,
+            reply,
+        })
+    }
+
+    /// Переключает уже играющую игровую музыку на сегмент для интенсивности
+    /// 0..100 (`MusicLevel::intensity`). Если музыка не играет или источник
+    /// файловый, вызов только запоминает интенсивность.
+    pub fn set_music_intensity(&self, intensity: i32) {
+        let _ = self
+            .tx
+            .send(Command::SetMusicIntensity(intensity.clamp(0, 100)));
+    }
+
+    /// File-based fallback: играет музыку из WAV/MP2-файла (gapless не
+    /// гарантируется). Для уровней, где нет события `MUSIC` в архиве.
+    pub fn play_music_file(&self, path: impl Into<PathBuf>) -> SoundHandle {
+        self.request(|reply| Command::MusicFile {
+            path: path.into(),
+            reply,
+        })
+    }
+
+    /// Шаг существа: `category` — категория существа/материала тайла,
+    /// `step` — 0x314/0x315, `pos` — тайл шага. Не чаще 3 шагов за 200 мс
+    /// на весь движок (`FootstepSounds.tryAcquire`).
+    pub fn play_footstep(
+        &self,
+        category: &str,
+        step: Footstep,
+        pos: Option<Position>,
+    ) -> SoundHandle {
+        let now_ms = self.footstep_clock.elapsed().as_millis() as u64;
+        let allowed = self
+            .footsteps
+            .lock()
+            .map(|mut throttle| throttle.try_acquire(now_ms))
+            .unwrap_or(false);
+        if !allowed {
+            return SoundHandle::NONE;
+        }
+        self.request(|reply| Command::Footstep {
+            category: Arc::from(category),
+            step,
+            pos,
             reply,
         })
     }
@@ -173,6 +237,16 @@ impl Drop for AudioEngine {
     }
 }
 
+/// Играющая игровая музыка: трек (`None` — файл) и текущий сегмент.
+#[derive(Debug, Clone, Copy)]
+struct MusicPlayback {
+    track: Option<u32>,
+    /// 0-based группа; `None` для файлового источника.
+    group: Option<usize>,
+    intensity: i32,
+    handle: SoundHandle,
+}
+
 struct EngineState {
     bank: SoundBank,
     mixer: Mixer,
@@ -181,6 +255,8 @@ struct EngineState {
     active: Vec<(SoundHandle, Arc<str>)>,
     listener: Position,
     paused: bool,
+    music: Option<MusicPlayback>,
+    music_intensity: i32,
 }
 
 impl EngineState {
@@ -192,6 +268,8 @@ impl EngineState {
             active: Vec::new(),
             listener: Position::default(),
             paused: false,
+            music: None,
+            music_intensity: 0,
         }
     }
 
@@ -235,7 +313,9 @@ impl EngineState {
                     let _ = reply.send(SoundHandle::NONE);
                 } else {
                     match self.bank.resolve(&category, event, -1) {
-                        Some(clip) => self.start_clip(category, clip, pos, reply),
+                        Some(clip) => {
+                            self.start_clip(category, clip, pos, reply);
+                        }
                         None => {
                             let _ = reply.send(SoundHandle::NONE);
                         }
@@ -252,7 +332,8 @@ impl EngineState {
                     Some(mut clip) => {
                         clip.looping = false;
                         clip.category = MixCategory::Voice;
-                        self.start_clip(Arc::from(archive::SPEECH_PREFIX), clip, None, reply);
+                        let _ =
+                            self.start_clip(Arc::from(archive::SPEECH_PREFIX), clip, None, reply);
                     }
                     None => {
                         let _ = reply.send(SoundHandle::NONE);
@@ -264,27 +345,95 @@ impl EngineState {
                 intensity,
                 reply,
             } => {
-                let clip = if self.paused {
+                self.stop_music();
+                self.music_intensity = intensity.clamp(0, 100);
+                let segment = if self.paused {
                     None
                 } else {
-                    self.bank.resolve_music(track, intensity)
+                    self.bank
+                        .resolve_music_segment(track, self.music_intensity, None)
                 };
-                match clip {
-                    Some(mut clip) => {
+                match segment {
+                    Some(segment) => {
+                        let group = segment.group_index;
+                        let mut clip = segment.clip;
                         clip.looping = true;
                         clip.category = MixCategory::Music;
-                        self.start_clip(Arc::from("MUSIC"), clip, None, reply);
+                        if let Some(handle) =
+                            self.start_clip(Arc::from("MUSIC"), clip, None, reply)
+                        {
+                            self.music = Some(MusicPlayback {
+                                track: Some(track),
+                                group: Some(group),
+                                intensity: self.music_intensity,
+                                handle,
+                            });
+                        }
                     }
                     None => {
                         let _ = reply.send(SoundHandle::NONE);
                     }
                 }
             }
+            Command::SetMusicIntensity(intensity) => {
+                self.music_intensity = intensity.clamp(0, 100);
+                self.switch_music_if_needed();
+            }
+            Command::MusicFile { path, reply } => {
+                self.stop_music();
+                let clip = if self.paused {
+                    None
+                } else {
+                    clip_from_file(&path)
+                };
+                match clip {
+                    Some(mut clip) => {
+                        clip.looping = true;
+                        clip.category = MixCategory::Music;
+                        if let Some(handle) =
+                            self.start_clip(Arc::from("MUSIC"), clip, None, reply)
+                        {
+                            self.music = Some(MusicPlayback {
+                                track: None,
+                                group: None,
+                                intensity: self.music_intensity,
+                                handle,
+                            });
+                        }
+                    }
+                    None => {
+                        let _ = reply.send(SoundHandle::NONE);
+                    }
+                }
+            }
+            Command::Footstep {
+                category,
+                step,
+                pos,
+                reply,
+            } => {
+                if self.paused {
+                    let _ = reply.send(SoundHandle::NONE);
+                } else {
+                    match self.bank.resolve(&category, step.event(), -1) {
+                        Some(clip) => {
+                            let _ = self.start_clip(category, clip, pos, reply);
+                        }
+                        None => {
+                            let _ = reply.send(SoundHandle::NONE);
+                        }
+                    }
+                }
+            }
             Command::Stop(handle) => {
                 self.mixer.stop(handle);
                 self.active.retain(|(active, _)| *active != handle);
+                if self.music.is_some_and(|music| music.handle == handle) {
+                    self.music = None;
+                }
             }
             Command::StopAll(category) => {
+                let music = category.as_ref().eq_ignore_ascii_case("MUSIC");
                 let mixer = &mut self.mixer;
                 self.active.retain(|(handle, name)| {
                     if name.as_ref().eq_ignore_ascii_case(category.as_ref()) {
@@ -294,6 +443,9 @@ impl EngineState {
                         true
                     }
                 });
+                if music {
+                    self.music = None;
+                }
             }
             Command::IsPlaying { handle, reply } => {
                 let _ = reply.send(self.mixer.is_active(handle));
@@ -324,32 +476,36 @@ impl EngineState {
         clip: ClipRequest,
         pos: Option<Position>,
         reply: SyncSender<SoundHandle>,
-    ) {
-        let Some((distance_gain, pan)) = self.spatial(&clip, pos) else {
+    ) -> Option<SoundHandle> {
+        let Some(voice) = self.decode_voice(&clip, pos) else {
             let _ = reply.send(SoundHandle::NONE);
-            return;
+            return None;
         };
         let Some(handle) = self.mixer.reserve() else {
             let _ = reply.send(SoundHandle::NONE);
-            return;
+            return None;
         };
         self.active.push((handle, category));
-        // handle выдаётся сразу: декодирование длинного клипа не должно
-        // задерживать игру, stop дойдёт до голоса после декодирования.
         let _ = reply.send(handle);
+        if !self.mixer.set_voice(handle, voice) {
+            self.active.retain(|(active, _)| *active != handle);
+            return None;
+        }
+        Some(handle)
+    }
 
+    /// Декодирует клип в голос и считает позиционную громкость/панораму.
+    fn decode_voice(&self, clip: &ClipRequest, pos: Option<Position>) -> Option<Voice> {
+        let (distance_gain, pan) = self.spatial(clip, pos)?;
         let decoded = match decoder::decode_clip(&clip.to_sdt_clip()) {
             Ok(decoded) => decoded,
             Err(error) => {
                 log::warn!("failed to decode a sound clip: {error}");
-                self.mixer.stop(handle);
-                self.active.retain(|(active, _)| *active != handle);
-                return;
+                return None;
             }
         };
-
         let gain = (clip.gain.clamp(0.0, 1.0) * distance_gain).clamp(0.0, 1.0);
-        let voice = Voice {
+        Some(Voice {
             samples: Arc::from(decoded.samples),
             rate: decoded.rate,
             pos: 0.0,
@@ -357,9 +513,49 @@ impl EngineState {
             pan,
             looped: clip.looping,
             category: clip.category,
+        })
+    }
+
+    fn stop_music(&mut self) {
+        if let Some(music) = self.music.take() {
+            self.mixer.stop(music.handle);
+            self.active.retain(|(handle, _)| *handle != music.handle);
+        }
+    }
+
+    /// `MusicLevel::intensity` -> следующий сегмент трека. Голос заменяется в
+    /// том же слоте после декодирования, поэтому между сегментами нет
+    /// тишины (gapless на границе 20-мс буфера).
+    fn switch_music_if_needed(&mut self) {
+        let Some(music) = self.music else { return };
+        let Some(track) = music.track else {
+            // Интенсивность не влияет на файловый fallback.
+            return;
         };
-        if !self.mixer.set_voice(handle, voice) {
-            self.active.retain(|(active, _)| *active != handle);
+        if self.paused || !self.mixer.is_active(music.handle) {
+            self.music = None;
+            return;
+        }
+        let Some(segment) =
+            self.bank
+                .resolve_music_segment(track, self.music_intensity, music.group)
+        else {
+            return;
+        };
+        if Some(segment.group_index) == music.group {
+            if let Some(current) = self.music.as_mut() {
+                current.intensity = self.music_intensity;
+            }
+            return;
+        }
+        let Some(voice) = self.decode_voice(&segment.clip, None) else {
+            return;
+        };
+        if self.mixer.set_voice(music.handle, voice) {
+            if let Some(current) = self.music.as_mut() {
+                current.group = Some(segment.group_index);
+                current.intensity = self.music_intensity;
+            }
         }
     }
 
@@ -382,6 +578,39 @@ impl EngineState {
         };
         Some((gain, pan))
     }
+}
+
+/// File-based fallback: WAV (только RIFF) или MPEG-1/2 layer 1/2.
+fn clip_from_file(path: &Path) -> Option<ClipRequest> {
+    let bytes = std::fs::read(path).ok()?;
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    let format = match extension.as_str() {
+        "wav" | "wave"
+            if bytes.len() >= 12
+                && bytes.starts_with(b"RIFF")
+                && bytes[8..12].starts_with(b"WAVE") =>
+        {
+            ClipFormat::Wav
+        }
+        "mp2" | "mp1" | "mpa" => ClipFormat::Mp2,
+        _ => return None,
+    };
+    Some(ClipRequest {
+        payload: Arc::from(bytes),
+        format,
+        clip_name: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        sample_rate: 0,
+        channels: 0,
+        bits_per_sample: 16,
+        pcm_bytes: None,
+        gain: 1.0,
+        max_distance: 0.0,
+        looping: true,
+        category: MixCategory::Music,
+    })
 }
 
 /// `AudioSpec.qmixerMaximumInTiles`: максимум группы в тайлах.

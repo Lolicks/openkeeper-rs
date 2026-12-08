@@ -7,13 +7,23 @@
 //!
 //! Очередь событий вычерпывается всегда, даже без звукового устройства:
 //! иначе она росла бы безгранично.
+//!
+//! Что подключено: [`SoundThrottle`] тикает раз за кадр и режет 29 частых
+//! событий на медленных кадрах; `exclusive` не даёт перезапускать
+//! `CREATURE_HURT`/`TORTURE_WHEEL`, пока звучит предыдущий голос;
+//! `CreatureLand` играет шаг по материалу тайла (`AudioEngine::play_footstep`).
+//!
+//! Не подключено (нет `scene`/`AmbienceDriver` в разрешённых файлах): ambient
+//! beds `AMBIENCE`/`ONE_SHOT_ATMOS` (0x155/0x2EA), `SoundEventFlag.DEFERRED`
+//! (очередь отложенных голосов) и анимационные шаги ходьбы
+//! (`CreatureViewControl.playFootsteps`); API шага уже есть.
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ok_assets::kwd::catalog2::door_flag;
 use ok_assets::kwd::KwdFile;
-use ok_audio::{AudioEngine, Position, SoundHandle};
+use ok_audio::{AudioEngine, Footstep, Position, SoundHandle, SoundThrottle};
 use ok_game::movement::position_tile;
 use ok_game::world::{
     GameEvent, GameEventEntity, GameEventType, ThingFlag, World, WorldDoorId,
@@ -44,10 +54,6 @@ const HAND: &str = "HAND";
 /// `RoomCaptureSpeech`: ROOMA080..ROOMA095 (MentorType id 141..156).
 const ROOM_CAPTURE_BASE: u32 = 141;
 const ROOM_CAPTURE_DEFAULT: u32 = 156;
-
-/// `SoundThrottle`: события, которые не повторяются чаще, чем раз в 100 мс.
-const THROTTLE_MS: u64 = 100;
-const THROTTLED_EVENTS: [u32; 2] = [0xDB, 0x114];
 
 /// Один клип события: категория, id события и позиция (None — глобальный).
 enum EventSound {
@@ -84,8 +90,10 @@ pub struct GameSoundPlayer {
     seen: HashSet<FrameKey>,
     /// `isExclusive`: событие не перезапускается, пока звучит предыдущее.
     exclusive: HashMap<(GameEventEntity, GameEventType), SoundHandle>,
-    /// Время последнего запуска для [`THROTTLED_EVENTS`].
-    last_played: HashMap<u32, Instant>,
+    /// Медленные кадры: [`SoundThrottle`] отбрасывает часть частых событий.
+    throttle: SoundThrottle,
+    /// Начало отсчёта для `tick` дросселя; первый кадр только ставит точку.
+    throttle_origin: Option<Instant>,
     /// Снимок состояний дверей с прошлого кадра.
     doors: HashMap<WorldDoorId, DoorState>,
 }
@@ -101,13 +109,21 @@ impl GameSoundPlayer {
         now: Instant,
     ) {
         self.seen.clear();
+        let now_ms = match self.throttle_origin {
+            Some(origin) => now.saturating_duration_since(origin).as_millis() as u64,
+            None => {
+                self.throttle_origin = Some(now);
+                0
+            }
+        };
+        self.throttle.tick(now_ms);
         if let Some(audio) = audio {
             // `exclusiveSounds.values().removeIf(handle -> !isPlaying(handle))`.
             self.exclusive.retain(|_, handle| audio.is_playing(*handle));
         }
         let events = world.take_game_events();
         for event in &events {
-            self.play_event(world, kwd, audio, event, now);
+            self.play_event(world, kwd, audio, event);
         }
         self.sync_doors(world, kwd, audio);
     }
@@ -118,7 +134,6 @@ impl GameSoundPlayer {
         kwd: &KwdFile,
         audio: Option<&AudioEngine>,
         event: &GameEvent,
-        now: Instant,
     ) {
         let Some(audio) = audio else { return };
         // Только события для всех или для локального хранителя.
@@ -155,11 +170,10 @@ impl GameSoundPlayer {
                     event: event_id,
                     position,
                 } => {
-                    if !self.throttle_allow(event_id, now) {
+                    if !self.throttle.allow(event_id) {
                         continue;
                     }
                     let handle = audio.play(&category, event_id, position);
-                    self.last_played.insert(event_id, now);
                     if let Some(key) = exclusive_key {
                         if !handle.is_none() {
                             self.exclusive.insert(key, handle);
@@ -168,16 +182,33 @@ impl GameSoundPlayer {
                 }
             }
         }
+        self.play_landing_footstep(world, kwd, audio, event);
     }
 
-    /// `SoundThrottle`: 0xDB/0x114 не чаще раза в 100 мс.
-    fn throttle_allow(&self, event_id: u32, now: Instant) -> bool {
-        if !THROTTLED_EVENTS.contains(&event_id) {
-            return true;
+    /// `CreatureLand` — шаг по материалу тайла (существо/террейн), общий
+    /// бюджет 3 шага за 200 мс держит [`AudioEngine::play_footstep`].
+    fn play_landing_footstep(
+        &self,
+        world: &World,
+        kwd: &KwdFile,
+        audio: &AudioEngine,
+        event: &GameEvent,
+    ) {
+        if event.event_type != GameEventType::CreatureLand {
+            return;
         }
-        self.last_played.get(&event_id).is_none_or(|last| {
-            now.saturating_duration_since(*last) >= Duration::from_millis(THROTTLE_MS)
-        })
+        let Some((x, y)) = event_tile(event) else {
+            return;
+        };
+        let category = terrain_category(world, kwd, x, y)
+            .or_else(|| category(kwd, event.subject_kind, event.subject_id));
+        if let Some(category) = category {
+            audio.play_footstep(
+                &category,
+                Footstep::A,
+                Some(Position::new(f32::from(x), f32::from(y))),
+            );
+        }
     }
 
     /// Порт `DoorViewControl.setState`: open/close и lock/unlock по разнице
@@ -245,6 +276,14 @@ fn event_tile(event: &GameEvent) -> Option<(u16, u16)> {
     event
         .tile
         .or_else(|| event.position.and_then(|p| position_tile([p[0], p[2]])))
+}
+
+/// Категория материала тайла (`Terrain.sound_category`), если она есть.
+fn terrain_category(world: &World, kwd: &KwdFile, x: u16, y: u16) -> Option<String> {
+    let tile = world.tile(x, y)?;
+    let terrain = world.terrain(kwd, tile)?;
+    let category = terrain.sound_category.trim();
+    (!category.is_empty()).then(|| category.to_string())
 }
 
 fn frame_key(event: &GameEvent) -> FrameKey {
@@ -338,16 +377,29 @@ fn add(
 /// `GameEventSounds.getCategory`: категория типа вещи по её id.
 fn category(kwd: &KwdFile, kind: Option<ThingFlag>, id: i32) -> Option<String> {
     let kind = kind?;
-    let id = u8::try_from(id).ok()?;
     let category = match kind {
-        ThingFlag::Creature => kwd.creatures.as_ref()?.get(&id)?.sound_category.clone(),
-        ThingFlag::Object => kwd.objects.as_ref()?.get(&id)?.sound_category.clone(),
-        ThingFlag::Door => kwd.doors.as_ref()?.get(&id)?.sound_category.clone(),
-        ThingFlag::Trap => kwd.traps.as_ref()?.get(&id)?.sound_category.clone(),
-        ThingFlag::Room => kwd.rooms.as_ref()?.get(&id)?.sound_category.clone(),
-        ThingFlag::Terrain => kwd.terrain_tiles.as_ref()?.get(&id)?.sound_category.clone(),
-        ThingFlag::Shot => kwd.shots.as_ref()?.get(&id)?.sound_category.clone(),
-        ThingFlag::KeeperSpell => kwd.keeper_spells.as_ref()?.get(&id)?.sound_category.clone(),
+        // `Creature.creatureId` — Java `short`, ключ каталога существ `i16`.
+        ThingFlag::Creature => {
+            let id = i16::try_from(id).ok()?;
+            kwd.creatures.as_ref()?.get(&id)?.sound_category.clone()
+        }
+        _ => {
+            let id = u8::try_from(id).ok()?;
+            match kind {
+                ThingFlag::Creature => unreachable!(),
+                ThingFlag::Object => kwd.objects.as_ref()?.get(&id)?.sound_category.clone(),
+                ThingFlag::Door => kwd.doors.as_ref()?.get(&id)?.sound_category.clone(),
+                ThingFlag::Trap => kwd.traps.as_ref()?.get(&id)?.sound_category.clone(),
+                ThingFlag::Room => kwd.rooms.as_ref()?.get(&id)?.sound_category.clone(),
+                ThingFlag::Terrain => {
+                    kwd.terrain_tiles.as_ref()?.get(&id)?.sound_category.clone()
+                }
+                ThingFlag::Shot => kwd.shots.as_ref()?.get(&id)?.sound_category.clone(),
+                ThingFlag::KeeperSpell => {
+                    kwd.keeper_spells.as_ref()?.get(&id)?.sound_category.clone()
+                }
+            }
+        }
     };
     (!category.trim().is_empty()).then_some(category)
 }
@@ -373,4 +425,55 @@ fn room_capture_speech(sound_category: &str) -> u32 {
         _ => return ROOM_CAPTURE_DEFAULT,
     };
     ROOM_CAPTURE_BASE + offset
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(event_type: GameEventType) -> GameEvent {
+        GameEvent::new(event_type)
+    }
+
+    #[test]
+    fn frame_dedupe_keeps_one_sound_per_entity_and_type() {
+        let mut seen = HashSet::new();
+        let mut first = event(GameEventType::CreatureHurt);
+        first.entity = Some(GameEventEntity::Room(7));
+        let mut duplicate = event(GameEventType::CreatureHurt);
+        duplicate.entity = Some(GameEventEntity::Room(7));
+        let mut other_type = event(GameEventType::MeleeHit);
+        other_type.entity = Some(GameEventEntity::Room(7));
+
+        assert!(seen.insert(frame_key(&first)));
+        assert!(!seen.insert(frame_key(&duplicate)));
+        // Другой тип события о той же сущности — это другой звук.
+        assert!(seen.insert(frame_key(&other_type)));
+    }
+
+    #[test]
+    fn frame_dedupe_falls_back_to_tile_then_bare_type() {
+        let mut seen = HashSet::new();
+        let tile_a = event(GameEventType::PickedUp).at_tile((3, 4));
+        let tile_a_dup = event(GameEventType::PickedUp).at_tile((3, 4));
+        let tile_b = event(GameEventType::PickedUp).at_tile((5, 6));
+        let bare_a = event(GameEventType::TilesTagged);
+        let bare_a_dup = event(GameEventType::TilesTagged);
+
+        assert!(seen.insert(frame_key(&tile_a)));
+        assert!(!seen.insert(frame_key(&tile_a_dup)));
+        assert!(seen.insert(frame_key(&tile_b)));
+        assert!(seen.insert(frame_key(&bare_a)));
+        assert!(!seen.insert(frame_key(&bare_a_dup)));
+    }
+
+    #[test]
+    fn sound_throttle_is_inert_at_normal_frame_rates() {
+        let mut throttle = SoundThrottle::new();
+        throttle.tick(0);
+        throttle.tick(20);
+        for _ in 0..50 {
+            assert!(throttle.allow(CREATURE_HIT));
+        }
+    }
 }

@@ -16,7 +16,12 @@ use ok_assets::bf4::Bf4File;
 use ok_assets::font::FontAsset;
 use ok_ui::{DrawCommand, DrawKind, UiDocument};
 
-use crate::hud::{HudTab, HudValues, TEX_PAY_DAY};
+use crate::hud::{
+    HudTab, HudValues, MAP_BUTTON_SIZE, TEX_MAP, TEX_MAP_QUERY, TEX_MAP_QUERY_SELECTED,
+    TEX_MENU, TEX_MENU_SELECTED, TEX_PAY_DAY, TEX_SELL, TEX_SELL_SELECTED, TEX_ZOOM,
+    TEX_ZOOM_SELECTED,
+};
+use crate::minimap::LIVE_TEXTURE_NAME;
 use crate::tex_cache::TextureCache;
 
 /// Встроенная разметка Java-эталона.
@@ -76,6 +81,14 @@ pub struct HudUiState {
     pub call_to_arms_visible: bool,
     /// Активная вкладка `CustomTabGroupControl` (`onTabChange`).
     pub active_tab: HudTab,
+    /// Кнопка HUD под курсором (`onHover`): показываем `selected-*` кадр.
+    pub hovered: Option<HudAction>,
+    /// Выбранный режим (`onCustom customKey="select"`).
+    pub selected: Option<HudAction>,
+    /// Живой растр миникарты уже залит в `TextureCache`.
+    pub minimap_live: bool,
+    /// Миникарта не в fit-режиме — кнопка `mapbf-03` в selected-кадре.
+    pub minimap_zoomed: bool,
 }
 
 /// Действие HUD, которое вернул `Screen::hit` (строки `interact`/id из
@@ -123,6 +136,8 @@ pub struct HudAssets {
     document: UiDocument,
     /// Шрифты в порядке `INGAME_FONT_FILES` (грани `Ingame10..28`).
     pub fonts: Vec<FontAsset>,
+    /// Имена картинок XML, реально присутствующие в `TextureCache`.
+    available: std::collections::HashSet<String>,
 }
 
 impl HudAssets {
@@ -147,11 +162,16 @@ impl HudAssets {
         }
         // Остальные имена из XML проверяем и предупреждаем (ui_draw их
         // пропустит): так видно, каких ресурсов не хватает в установке.
+        let mut available = std::collections::HashSet::new();
         if let Some(screen) = document.screen("hud") {
             let mut names = Vec::new();
             collect_image_names(&screen.root, &mut names);
-            for name in names.iter().filter(|name| !textures.has(name.as_str())) {
-                log::warn!("HUD: в EngineTextures нет текстуры {name}");
+            for name in names {
+                if textures.has(name.as_str()) {
+                    available.insert(name);
+                } else {
+                    log::warn!("HUD: в EngineTextures нет текстуры {name}");
+                }
             }
         }
 
@@ -166,7 +186,11 @@ impl HudAssets {
             fonts.push(FontAsset::build(&bf4, size, &format!("{face}.png")));
         }
 
-        Ok(Self { document, fonts })
+        Ok(Self {
+            document,
+            fonts,
+            available,
+        })
     }
 
     /// Собрать команды отрисовки экрана `hud` для физического viewport.
@@ -245,7 +269,88 @@ impl HudAssets {
             }
         }
 
+        // Живой растр миникарты: `MinimapPanelState` рисует его вместо
+        // `map.png`-подложки, но под рамкой и кнопками. Вставляем перед
+        // командой `map.png` (она — рамка карты).
+        if state.minimap_live {
+            if let Some(rect) = screen.rect("minimapImage") {
+                let minimap = DrawCommand {
+                    rect,
+                    kind: DrawKind::Image {
+                        texture: LIVE_TEXTURE_NAME.to_string(),
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: 0xFFFF_FFFF,
+                    },
+                };
+                let frame = commands.iter().position(|command| {
+                    matches!(
+                        &command.kind,
+                        DrawKind::Image { texture, .. } if texture == TEX_MAP
+                    )
+                });
+                match frame {
+                    Some(index) => commands.insert(index, minimap),
+                    None => commands.push(minimap),
+                }
+            }
+        }
+
+        // Кнопки по углам карты (`mapbf-*`): hit-действия остаются в
+        // `HudAssets::hit`, это только визуальные кадры (`onHover`/`select`
+        // в XML — `selected-*`). Базовый кадр рисуется всегда, чтобы кнопка
+        // была видимой; при наведении/выборе — выделенный.
+        let available = &self.available;
+        let minimap_rect = screen.rect("minimapImage");
+        let query_rect = minimap_rect.map(|rect| {
+            [rect[0], rect[1], MAP_BUTTON_SIZE, MAP_BUTTON_SIZE]
+        });
+        let sell_rect = screen.rect("tab-sell-content");
+        let menu_rect = screen.rect("menuButton");
+        let zoom_rect = screen.rect("zoomButton");
+        let mut push_button = |commands: &mut Vec<DrawCommand>,
+                               rect: [f32; 4],
+                               action: HudAction,
+                               base: &str,
+                               selected: &str,
+                               force_selected: bool| {
+            let is_selected =
+                force_selected || state.hovered == Some(action) || state.selected == Some(action);
+            let texture = if is_selected && available.contains(selected) {
+                selected
+            } else if available.contains(base) {
+                base
+            } else {
+                return;
+            };
+            commands.push(DrawCommand {
+                rect,
+                kind: DrawKind::Image {
+                    texture: texture.to_string(),
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: 0xFFFF_FFFF,
+                },
+            });
+        };
+        if let Some(rect) = query_rect {
+            push_button(&mut commands, rect, HudAction::Query, TEX_MAP_QUERY, TEX_MAP_QUERY_SELECTED, false);
+        }
+        if let Some(rect) = sell_rect {
+            push_button(&mut commands, rect, HudAction::Sell, TEX_SELL, TEX_SELL_SELECTED, false);
+        }
+        if let Some(rect) = menu_rect {
+            push_button(&mut commands, rect, HudAction::PauseMenu, TEX_MENU, TEX_MENU_SELECTED, false);
+        }
+        if let Some(rect) = zoom_rect {
+            push_button(&mut commands, rect, HudAction::Zoom, TEX_ZOOM, TEX_ZOOM_SELECTED, state.minimap_zoomed);
+        }
+
         commands
+    }
+
+    /// Прямоугольник живого растра миникарты (`minimapImage`) после
+    /// последней раскладки `commands`.
+    pub fn minimap_rect(&self) -> Option<[f32; 4]> {
+        self.document.screen("hud")?.rect("minimapImage")
     }
 
     /// Действие HUD под точкой экрана (после последней раскладки в
@@ -307,9 +412,17 @@ mod tests {
     use ok_ui::UiDocument;
 
     fn assets() -> HudAssets {
+        let document = UiDocument::parse(GAME_HUD_XML).expect("GameHUD.xml");
+        let mut available = std::collections::HashSet::new();
+        if let Some(screen) = document.screen("hud") {
+            let mut names = Vec::new();
+            collect_image_names(&screen.root, &mut names);
+            available.extend(names);
+        }
         HudAssets {
-            document: UiDocument::parse(GAME_HUD_XML).expect("GameHUD.xml"),
+            document,
             fonts: Vec::new(),
+            available,
         }
     }
 
@@ -409,5 +522,57 @@ mod tests {
             HudAction::from_hit("playButtonSound(GUI_BUTTON_INFO)"),
             Some(HudAction::Query)
         );
+    }
+
+    /// Живой растр вставляется перед рамкой `map.png` (под кнопками).
+    #[test]
+    fn live_minimap_draws_under_map_frame() {
+        let mut assets = assets();
+        let state = HudUiState {
+            minimap_live: true,
+            ..HudUiState::default()
+        };
+        let commands = assets.commands(1280.0, 720.0, &HudValues::default(), &state);
+        let live = commands
+            .iter()
+            .position(|command| {
+                matches!(&command.kind, DrawKind::Image { texture, .. } if texture == LIVE_TEXTURE_NAME)
+            })
+            .expect("live minimap command");
+        let frame = commands
+            .iter()
+            .position(|command| {
+                matches!(&command.kind, DrawKind::Image { texture, .. } if texture == TEX_MAP)
+            })
+            .expect("map frame command");
+        assert!(live < frame, "live {live} must be under frame {frame}");
+        let rect = commands[live].rect;
+        assert_eq!(rect[2], 180.0);
+        assert_eq!(rect[3], 180.0);
+    }
+
+    /// Базовые кадры кнопок видны, hover/select переключает на `selected-*`.
+    #[test]
+    fn minimap_buttons_use_selected_frames() {
+        let mut assets = assets();
+        let commands = assets.commands(1280.0, 720.0, &HudValues::default(), &HudUiState::default());
+        for base in [TEX_MAP_QUERY, TEX_SELL, TEX_MENU, TEX_ZOOM] {
+            assert!(image_texture(&commands, base), "base frame {base}");
+        }
+
+        let hovered = HudUiState {
+            hovered: Some(HudAction::Zoom),
+            ..HudUiState::default()
+        };
+        let commands = assets.commands(1280.0, 720.0, &HudValues::default(), &hovered);
+        assert!(image_texture(&commands, TEX_ZOOM_SELECTED));
+        assert!(!image_texture(&commands, TEX_ZOOM));
+
+        let zoomed = HudUiState {
+            minimap_zoomed: true,
+            ..HudUiState::default()
+        };
+        let commands = assets.commands(1280.0, 720.0, &HudValues::default(), &zoomed);
+        assert!(image_texture(&commands, TEX_ZOOM_SELECTED));
     }
 }

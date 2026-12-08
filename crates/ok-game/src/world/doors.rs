@@ -538,7 +538,7 @@ mod tests {
     const LAND: u8 = 2;
     const DOOR_ID: u8 = 1;
     const PLAYER: u8 = 3;
-    const CREATURE_ID: u8 = 1;
+    const CREATURE_ID: i16 = 1;
 
     fn terrain(terrain_id: u8, flags: u32, max_health_type: u8, destroyed: u8) -> Terrain {
         Terrain {

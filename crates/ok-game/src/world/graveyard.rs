@@ -284,11 +284,11 @@ mod tests {
     const OWNER: u8 = 3;
     const GRAVE: u8 = 1;
     const LAND: u8 = 2;
-    const CORPSE_CREATURE: u8 = 1;
-    const VAMPIRE_CREATURE: u8 = 2;
+    const CORPSE_CREATURE: i16 = 1;
+    const VAMPIRE_CREATURE: i16 = 2;
     const DECOMPOSE_VALUE: u16 = 5;
 
-    fn creature(id: u8, flags: u32, decompose_value: u16) -> Creature {
+    fn creature(id: i16, flags: u32, decompose_value: u16) -> Creature {
         Creature {
             creature_id: id,
             flags,

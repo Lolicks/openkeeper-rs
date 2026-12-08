@@ -205,7 +205,7 @@ impl GameEvent {
     pub fn about_creature(
         mut self,
         id: WorldCreatureId,
-        creature_id: u8,
+        creature_id: i16,
         position: [f32; 2],
     ) -> Self {
         self.subject_kind = Some(ThingFlag::Creature);

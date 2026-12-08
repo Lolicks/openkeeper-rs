@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ok_assets::font::FontAsset;
+use ok_assets::hiscores::HiScoresFile;
 use ok_assets::kwd::KwdFile;
 use ok_audio::{AudioEngine, SoundHandle, Volumes};
 use ok_ui::{DrawCommand, DrawKind, Screen, UiDocument, UiNode};
@@ -50,6 +51,34 @@ const BRIEFING_SCREEN: &str = "briefing";
 const CUTSCENE_SCREEN: &str = "cutscene";
 /// Экран 3D-карты кампании (выбор уровня).
 const SELECT_SCREEN: &str = "selectCampaignLevel";
+/// Корень настроек и дополнительные экраны `MainMenu.xml`.
+const OPTIONS_MAIN: &str = "optionsMain";
+const OPTIONS_SOUND: &str = "optionsSound";
+const OPTIONS_CONTROL: &str = "optionsControl";
+const OPTIONS_GRAPHICS: &str = "optionsGraphics";
+const EXTRAS_SCREEN: &str = "extras";
+const HISCORES_SCREEN: &str = "hiscores";
+const MOVIES_SCREEN: &str = "movies";
+const CREDITS_SCREEN: &str = "credits";
+const CUTSCENE_LOCKED_SCREEN: &str = "cutsceneLocked";
+/// HiScores.dat из установки (Java конвертирует его в HiScores.okh).
+const HISCORES_FILE: &str = "Data/Settings/HiScores.dat";
+/// Шаг прокрутки титров, px/с.
+const CREDITS_SCROLL_SPEED: f32 = 36.0;
+/// Высота ленты титров: после неё прокрутка начинается заново.
+const CREDITS_LENGTH: f32 = 1400.0;
+/// Ключи Java `Settings.Setting.getKey()` для `openkeeper.properties`.
+const KEY_MASTER_VOLUME: &str = "MasterVolume";
+const KEY_MUSIC_VOLUME: &str = "MusicVolume";
+const KEY_VOICE_VOLUME: &str = "VoiceVolume";
+const KEY_SFX_VOLUME: &str = "SfxVolume";
+const KEY_MUSIC_ENABLED: &str = "MusicEnabled";
+const KEY_VOICE_ENABLED: &str = "VoiceEnabled";
+const KEY_SFX_ENABLED: &str = "SfxEnabled";
+const KEY_GAME_SPEED: &str = "GameSpeed";
+const KEY_SCROLL_SPEED: &str = "ScrollSpeed";
+const KEY_MOUSE_SENSITIVITY: &str = "MouseSensitivity";
+const KEY_MOUSE_INVERT: &str = "MouseInvert";
 /// ID локального игрока (`Player.KEEPER1_ID`) — стартовая камера.
 const KEEPER1_ID: u8 = 3;
 /// Текст Java `showBriefing` при отсутствии бандла уровня.
@@ -231,6 +260,164 @@ enum LevelOutcome {
     None,
 }
 
+/// Настройки меню, сохраняемые в `openkeeper.properties` теми же ключами,
+/// что и Java `Settings.Setting` (`MasterVolume`, `GameSpeed`, ...).
+#[derive(Clone, Debug, PartialEq)]
+struct MenuSettings {
+    master_volume: f32,
+    music_volume: f32,
+    voice_volume: f32,
+    sfx_volume: f32,
+    music_enabled: bool,
+    voice_enabled: bool,
+    sfx_enabled: bool,
+    game_speed: f32,
+    scroll_speed: f32,
+    mouse_sensitivity: f32,
+    mouse_invert: bool,
+}
+
+impl Default for MenuSettings {
+    fn default() -> Self {
+        Self {
+            master_volume: 1.0,
+            music_volume: 0.5,
+            voice_volume: 1.0,
+            sfx_volume: 0.5,
+            music_enabled: true,
+            voice_enabled: true,
+            sfx_enabled: true,
+            game_speed: 1.0,
+            scroll_speed: 1.0,
+            mouse_sensitivity: 1.0,
+            mouse_invert: false,
+        }
+    }
+}
+
+impl MenuSettings {
+    /// Прочитать настройки из Properties; отсутствующие ключи — умолчания.
+    fn load(progress: &CampaignProgress) -> Self {
+        let defaults = Self::default();
+        let float = |key: &str, fallback: f32| {
+            progress
+                .get(key)
+                .and_then(|value| value.trim().parse::<f32>().ok())
+                .unwrap_or(fallback)
+        };
+        let boolean = |key: &str, fallback: bool| {
+            progress.get(key).map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "true" | "on" | "1" | "yes"
+                )
+            })
+            .unwrap_or(fallback)
+        };
+        Self {
+            master_volume: float(KEY_MASTER_VOLUME, defaults.master_volume),
+            music_volume: float(KEY_MUSIC_VOLUME, defaults.music_volume),
+            voice_volume: float(KEY_VOICE_VOLUME, defaults.voice_volume),
+            sfx_volume: float(KEY_SFX_VOLUME, defaults.sfx_volume),
+            music_enabled: boolean(KEY_MUSIC_ENABLED, defaults.music_enabled),
+            voice_enabled: boolean(KEY_VOICE_ENABLED, defaults.voice_enabled),
+            sfx_enabled: boolean(KEY_SFX_ENABLED, defaults.sfx_enabled),
+            game_speed: float(KEY_GAME_SPEED, defaults.game_speed),
+            scroll_speed: float(KEY_SCROLL_SPEED, defaults.scroll_speed),
+            mouse_sensitivity: float(KEY_MOUSE_SENSITIVITY, defaults.mouse_sensitivity),
+            mouse_invert: boolean(KEY_MOUSE_INVERT, defaults.mouse_invert),
+        }
+    }
+
+    /// Записать настройки в Properties (файл сохраняет вызывающий).
+    fn save(&self, progress: &mut CampaignProgress) {
+        let mut put = |key: &str, value: String| progress.set(key, value);
+        put(KEY_MASTER_VOLUME, self.master_volume.to_string());
+        put(KEY_MUSIC_VOLUME, self.music_volume.to_string());
+        put(KEY_VOICE_VOLUME, self.voice_volume.to_string());
+        put(KEY_SFX_VOLUME, self.sfx_volume.to_string());
+        put(KEY_MUSIC_ENABLED, self.music_enabled.to_string());
+        put(KEY_VOICE_ENABLED, self.voice_enabled.to_string());
+        put(KEY_SFX_ENABLED, self.sfx_enabled.to_string());
+        put(KEY_GAME_SPEED, self.game_speed.to_string());
+        put(KEY_SCROLL_SPEED, self.scroll_speed.to_string());
+        put(KEY_MOUSE_SENSITIVITY, self.mouse_sensitivity.to_string());
+        put(KEY_MOUSE_INVERT, self.mouse_invert.to_string());
+    }
+
+    /// Громкости для [`AudioEngine::set_volumes`].
+    fn volumes(&self) -> Volumes {
+        Volumes::new(
+            self.master_volume,
+            if self.music_enabled { self.music_volume } else { 0.0 },
+            if self.voice_enabled { self.voice_volume } else { 0.0 },
+            if self.sfx_enabled { self.sfx_volume } else { 0.0 },
+        )
+    }
+}
+
+/// Экран, куда Java-меню возвращает по Esc (без учёта брифинга/катсцены).
+fn escape_target(screen: &str) -> Option<&'static str> {
+    match screen {
+        "singlePlayer" => Some("start"),
+        "confirmNewCampaign" => Some("singlePlayer"),
+        SELECT_SCREEN => Some("singlePlayer"),
+        OPTIONS_MAIN => Some("start"),
+        OPTIONS_GRAPHICS | OPTIONS_SOUND | OPTIONS_CONTROL => Some(OPTIONS_MAIN),
+        EXTRAS_SCREEN => Some("start"),
+        HISCORES_SCREEN | MOVIES_SCREEN | CUTSCENE_LOCKED_SCREEN | CREDITS_SCREEN => {
+            Some(EXTRAS_SCREEN)
+        }
+        _ => None,
+    }
+}
+
+/// Пункт списка роликов: `playMovie(...)` или сообщение о блокировке.
+fn movie_action(def: &CutsceneDef, progress: &CampaignProgress) -> String {
+    if cutscene_viewable(def, progress) {
+        format!("playMovie({})", def.click)
+    } else {
+        format!("goToScreen({CUTSCENE_LOCKED_SCREEN})")
+    }
+}
+
+/// Порт `Cutscene.isViewable` по статусам уровней кампании.
+fn cutscene_viewable(def: &CutsceneDef, progress: &CampaignProgress) -> bool {
+    if def.click.starts_with("CutSceneLevel") {
+        let number = def
+            .image
+            .parse::<u8>()
+            .map(|image| image.saturating_add(1))
+            .ok()
+            .or_else(|| {
+                def.click
+                    .strip_prefix("CutSceneLevel")
+                    .and_then(|rest| rest.parse().ok())
+            })
+            .unwrap_or(0);
+        return variations(number)
+            .iter()
+            .any(|variation| {
+                progress.level_status(&CampaignLevel::with_variation(
+                    LevelType::Level,
+                    number,
+                    *variation,
+                )) == LevelStatus::Completed
+            })
+            || (variations(number).is_empty()
+                && progress.level_status(&CampaignLevel::new(LevelType::Level, number))
+                    == LevelStatus::Completed);
+    }
+    match def.image.as_str() {
+        "Intro" => true,
+        "Outro" => {
+            progress.level_status(&CampaignLevel::new(LevelType::Level, 20))
+                == LevelStatus::Completed
+        }
+        _ => false,
+    }
+}
+
 struct MenuApp {
     window: Option<Window>,
     renderer: Option<d3d9::Renderer>,
@@ -259,6 +446,15 @@ struct MenuApp {
     assets: MenuAssets,
     /// Прогресс кампании (Java Properties).
     progress: CampaignProgress,
+    /// Настройки звука/управления из тех же Properties.
+    settings: MenuSettings,
+    /// Ползунок, который сейчас тянут мышью.
+    dragging_slider: Option<String>,
+    /// Прокрутка титров и время прошлого шага.
+    credits_scroll: f32,
+    credits_last: Instant,
+    /// Куда вернуться после ролика из списка (`movies`), иначе как Java.
+    cutscene_return: Option<String>,
     /// Уровень, чей брифинг сейчас показан (стартует по `startLevel(campaign)`).
     pending: Option<CampaignLevel>,
     /// Запущенная дочерняя игра: пока она идёт, окно меню скрыто.
@@ -307,6 +503,7 @@ impl MenuApp {
         doc.screens.push(confirm_screen());
         enable_load_game(&mut doc);
         apply_texts(&mut doc, &assets.texts);
+        prepare_extra_screens(&mut doc);
 
         // Оригинальные EngineTextures нужны только для команд-картинок;
         // логотип кладём в кеш вручную (он лежит в Data/FrontEnd.WAD).
@@ -328,10 +525,12 @@ impl MenuApp {
             .collect();
 
         // Звук меню не критичен: без движка окно и ввод работают как раньше.
+        let progress = load_progress();
+        let settings = MenuSettings::load(&progress);
         let audio = match AudioEngine::new(&dk2_root) {
             Ok(audio) => {
-                // Громкости по умолчанию — те же, что в настройках игры.
-                audio.set_volumes(Volumes::default());
+                // Громкости из openkeeper.properties (умолчания как в игре).
+                audio.set_volumes(settings.volumes());
                 Some(audio)
             }
             Err(error) => {
@@ -363,7 +562,12 @@ impl MenuApp {
             start: Instant::now(),
             dk2_root,
             assets,
-            progress: load_progress(),
+            progress,
+            settings,
+            dragging_slider: None,
+            credits_scroll: 0.0,
+            credits_last: Instant::now(),
+            cutscene_return: None,
             pending: None,
             game: None,
             audio,
@@ -505,6 +709,7 @@ impl MenuApp {
         self.cutscene_frame = None;
         self.cutscene_frame_size = None;
         self.cutscene_to_debriefing = to_debriefing;
+        self.cutscene_return = None;
         self.cutscene_last = Instant::now();
         self.cutscene = Some(player);
         self.show_screen(CUTSCENE_SCREEN);
@@ -575,6 +780,12 @@ impl MenuApp {
         if !self.cutscene_queue.is_empty() {
             let next = self.cutscene_queue.remove(0);
             self.start_cutscene(next, false);
+            return;
+        }
+        // Ролик из extras/movies возвращает в свой список (не в start).
+        if let Some(target) = self.cutscene_return.take() {
+            self.start_ambient();
+            self.show_screen(&target);
             return;
         }
         if to_debriefing {
@@ -715,6 +926,27 @@ impl MenuApp {
         if let Some(action) = action {
             // Звук клика — до dispatch: смена экрана не должна его обрывать.
             self.play_click(&action);
+            let kind = self
+                .doc
+                .screen(&self.screen)
+                .and_then(|screen| find_node(&screen.root, &action))
+                .and_then(|node| node.attrs.get("name"))
+                .map(|name| name.trim().to_string());
+            match kind.as_deref() {
+                Some("horizontalSlider") => {
+                    self.dragging_slider = Some(action);
+                    self.drag_slider_to(position.x as f32);
+                    return;
+                }
+                Some("checkbox") => {
+                    if let Some(screen) = self.doc.screen(&self.screen) {
+                        let checked = screen.is_checked(&action);
+                        screen.set_checked(&action, !checked);
+                    }
+                    return;
+                }
+                _ => {}
+            }
             self.dispatch(event_loop, &action);
             return;
         }
@@ -724,6 +956,24 @@ impl MenuApp {
                 log::warn!("меню: карта — выбран {}", level.file_name());
                 self.select_campaign(level);
             }
+        }
+    }
+
+    /// Поставить ползунок по координате x указателя.
+    fn drag_slider_to(&mut self, x: f32) {
+        let Some(id) = self.dragging_slider.clone() else {
+            return;
+        };
+        let Some(screen) = self.doc.screen(&self.screen) else {
+            return;
+        };
+        let Some(rect) = screen.rect(&id) else { return };
+        if rect[2] > 0.0 {
+            let fraction = ((x - rect[0]) / rect[2]).clamp(0.0, 1.0);
+            screen.set_slider_value(&id, fraction);
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
         }
     }
 
@@ -763,7 +1013,31 @@ impl MenuApp {
                 self.show_screen("start");
                 return;
             }
+            "applySoundSettings()" => {
+                self.commit_sound_settings();
+                return;
+            }
+            "applyControlSettings()" => {
+                self.commit_control_settings();
+                return;
+            }
+            "applyGraphicsSettings()" => {
+                // Звук/управление портированы; графику пока не применяем.
+                self.show_screen(OPTIONS_MAIN);
+                return;
+            }
+            "restartCredits()" => {
+                self.restart_credits();
+                return;
+            }
             _ => {}
+        }
+        if let Some(movie) = action
+            .strip_prefix("playMovie(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            self.play_movie(movie);
+            return;
         }
         if let Some(target) = action
             .strip_prefix("goToScreen(")
@@ -787,8 +1061,18 @@ impl MenuApp {
             self.open_campaign_level();
             return;
         }
-        if action.starts_with("doTransition(") && action.contains(",singlePlayer,") {
-            self.show_screen("singlePlayer");
+        // Остальные `doTransition(id, screen, static)` просто меняют экран.
+        if let Some(target) = action
+            .strip_prefix("doTransition(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .and_then(|inner| inner.split(',').nth(1))
+        {
+            let target = target.trim();
+            if self.doc.screen(target).is_some() {
+                self.show_screen(target);
+            } else {
+                log::warn!("меню: нет экрана {target} в действии {action}");
+            }
             return;
         }
         log::warn!("меню: неизвестное действие {action} (игнорируется)");
@@ -805,6 +1089,8 @@ impl MenuApp {
         self.screen = screen.to_string();
         self.hovered = None;
         self.spot_hover = None;
+        self.dragging_slider = None;
+        self.on_screen_start(screen);
         if is_map {
             prepare_map_buttons(&mut self.doc);
             self.ensure_frontend();
@@ -814,6 +1100,156 @@ impl MenuApp {
                 frontend.restart_highlight(now);
             }
         }
+    }
+
+    /// Действия `onStartScreen`: заполнить списки и значения из настроек.
+    fn on_screen_start(&mut self, screen: &str) {
+        match screen {
+            OPTIONS_SOUND => self.apply_settings_to_sound_screen(),
+            OPTIONS_CONTROL => self.apply_settings_to_control_screen(),
+            HISCORES_SCREEN => fill_hiscores(&mut self.doc, &self.dk2_root, &self.assets.texts),
+            MOVIES_SCREEN => fill_movies(&mut self.doc, &self.progress, &self.assets.texts),
+            CREDITS_SCREEN => {
+                self.credits_scroll = 0.0;
+                self.credits_last = Instant::now();
+                fill_credits(&mut self.doc, &self.assets.texts);
+            }
+            _ => {}
+        }
+    }
+
+    /// Показать сохранённые громкости на экране звука (`setSoundSettingsToGUI`).
+    fn apply_settings_to_sound_screen(&self) {
+        let Some(screen) = self.doc.screen(OPTIONS_SOUND) else {
+            return;
+        };
+        for (id, value) in [
+            ("masterVolume", self.settings.master_volume),
+            ("musicVolume", self.settings.music_volume),
+            ("voiceVolume", self.settings.voice_volume),
+            ("sfxVolume", self.settings.sfx_volume),
+        ] {
+            screen.set_slider_absolute(id, value);
+        }
+        screen.set_checked("musicEnabled", self.settings.music_enabled);
+        screen.set_checked("voiceEnabled", self.settings.voice_enabled);
+        screen.set_checked("sfxEnabled", self.settings.sfx_enabled);
+    }
+
+    /// Показать сохранённые управление/скорость (`setControlSettingsToGUI`).
+    fn apply_settings_to_control_screen(&self) {
+        let Some(screen) = self.doc.screen(OPTIONS_CONTROL) else {
+            return;
+        };
+        for (id, value) in [
+            ("mouseSensitivity", self.settings.mouse_sensitivity),
+            ("gameSpeed", self.settings.game_speed),
+            ("scrollSpeed", self.settings.scroll_speed),
+        ] {
+            screen.set_slider_absolute(id, value);
+        }
+        screen.set_checked("invertMouse", self.settings.mouse_invert);
+    }
+
+    /// `applySoundSettings`: сохранить ползунки/чекбоксы и применить звук.
+    fn commit_sound_settings(&mut self) {
+        let Some(screen) = self.doc.screen(OPTIONS_SOUND) else {
+            return;
+        };
+        for (id, target) in [
+            ("masterVolume", &mut self.settings.master_volume),
+            ("musicVolume", &mut self.settings.music_volume),
+            ("voiceVolume", &mut self.settings.voice_volume),
+            ("sfxVolume", &mut self.settings.sfx_volume),
+        ] {
+            if let Some(value) = screen.slider_absolute_value(id) {
+                *target = value;
+            }
+        }
+        self.settings.music_enabled = screen.is_checked("musicEnabled");
+        self.settings.voice_enabled = screen.is_checked("voiceEnabled");
+        self.settings.sfx_enabled = screen.is_checked("sfxEnabled");
+        if let Some(audio) = &self.audio {
+            audio.set_volumes(self.settings.volumes());
+        }
+        self.save_settings();
+        log::warn!("меню: настройки звука сохранены");
+        self.show_screen(OPTIONS_MAIN);
+    }
+
+    /// OK экрана управления: сохранить скорости/чувствительность мыши.
+    fn commit_control_settings(&mut self) {
+        let Some(screen) = self.doc.screen(OPTIONS_CONTROL) else {
+            return;
+        };
+        for (id, target) in [
+            ("mouseSensitivity", &mut self.settings.mouse_sensitivity),
+            ("gameSpeed", &mut self.settings.game_speed),
+            ("scrollSpeed", &mut self.settings.scroll_speed),
+        ] {
+            if let Some(value) = screen.slider_absolute_value(id) {
+                *target = value;
+            }
+        }
+        self.settings.mouse_invert = screen.is_checked("invertMouse");
+        self.save_settings();
+        log::warn!("меню: настройки управления сохранены");
+        self.show_screen(OPTIONS_MAIN);
+    }
+
+    /// Записать [`MenuSettings`] в `openkeeper.properties`.
+    fn save_settings(&mut self) {
+        self.settings.save(&mut self.progress);
+        if let Err(error) = self.progress.save() {
+            log::error!("меню: сохранить настройки: {error}");
+        }
+    }
+
+    /// `playMovie`: ролик из списка (или `trailer` из extras).
+    fn play_movie(&mut self, movie: &str) {
+        let found = cutscene::cutscenes()
+            .iter()
+            .find(|def| def.click == movie)
+            .cloned();
+        let (def, return_screen) = match found {
+            Some(def) => (def, MOVIES_SCREEN),
+            None => (
+                CutsceneDef {
+                    level: 0,
+                    image: String::new(),
+                    click: movie.to_string(),
+                    movie: movie.to_string(),
+                    speech_id: None,
+                },
+                EXTRAS_SCREEN,
+            ),
+        };
+        self.start_cutscene(def, false);
+        if self.cutscene.is_some() {
+            self.cutscene_return = Some(return_screen.to_string());
+        }
+    }
+
+    /// Прокрутить титры (вызывается из `about_to_wait`).
+    fn update_credits(&mut self) {
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.credits_last)
+            .as_secs_f32();
+        self.credits_last = now;
+        self.credits_scroll += dt * CREDITS_SCROLL_SPEED;
+        // После последней строки титры начинаются заново.
+        if self.credits_scroll > CREDITS_LENGTH {
+            self.credits_scroll = 0.0;
+        }
+        apply_credits_scroll(&mut self.doc, self.credits_scroll);
+    }
+
+    /// `restartCredits`: сбросить прокрутку с начала.
+    fn restart_credits(&mut self) {
+        self.credits_scroll = 0.0;
+        self.credits_last = Instant::now();
+        apply_credits_scroll(&mut self.doc, 0.0);
     }
 
     /// Порт `newCampaign`: если прогресс уже есть — подтверждение сброса.
@@ -1220,25 +1656,32 @@ impl ApplicationHandler for MenuApp {
                 if event.state == ElementState::Pressed
                     && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
                 {
-                    // Esc на singlePlayer возвращает в start, на попапе
-                    // подтверждения — закрывает его; иначе выходит из игры.
-                    match self.screen.as_str() {
-                        "singlePlayer" => self.show_screen("start"),
-                        "confirmNewCampaign" => self.show_screen("singlePlayer"),
-                        "selectCampaignLevel" => self.show_screen("singlePlayer"),
-                        "briefing" => {
+                    // Esc/back как в Java: подэкран — к родителю, start — выход.
+                    match escape_target(&self.screen) {
+                        Some(target) => self.show_screen(target),
+                        None if self.screen == "briefing" => {
                             self.pending = None;
                             self.show_screen("start");
                         }
-                        _ => event_loop.exit(),
+                        None => event_loop.exit(),
                     }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some(position);
+                if self.dragging_slider.is_some() {
+                    self.drag_slider_to(position.x as f32);
+                }
                 self.update_hover();
             }
             WindowEvent::CursorLeft { .. } => self.cursor = None,
+            WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state: ElementState::Released,
+                ..
+            } => {
+                self.dragging_slider = None;
+            }
             WindowEvent::MouseInput {
                 button: MouseButton::Left,
                 state: ElementState::Pressed,
@@ -1281,6 +1724,16 @@ impl ApplicationHandler for MenuApp {
         // Катсцена требует покадрового `dt`, даже без оконных событий.
         if self.cutscene.is_some() {
             self.update_cutscene();
+        }
+        if self.screen == CREDITS_SCREEN {
+            self.update_credits();
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(33),
+            ));
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return;
         }
         event_loop.set_control_flow(ControlFlow::Wait);
         if let Some(window) = &self.window {
@@ -1642,6 +2095,160 @@ fn prepare_map_buttons(doc: &mut UiDocument) {
     button.children = vec![caption];
 }
 
+/// Подготовить экраны настроек/дополнений: кнопкам нужны размеры и подписи,
+/// ползункам/чекбоксам — размеры, иначе у Nifty-контролов нулевая высота.
+fn prepare_extra_screens(doc: &mut UiDocument) {
+    prepare_screen_buttons(doc, OPTIONS_MAIN, &[("okButton", "OK", None)]);
+    prepare_screen_buttons(
+        doc,
+        OPTIONS_GRAPHICS,
+        &[
+            ("okButton", "OK", None),
+            ("cancelButton", "Cancel", None),
+        ],
+    );
+    prepare_screen_buttons(
+        doc,
+        OPTIONS_SOUND,
+        &[
+            ("okButton", "OK", None),
+            ("cancelButton", "Cancel", None),
+        ],
+    );
+    prepare_screen_buttons(
+        doc,
+        OPTIONS_CONTROL,
+        &[
+            ("okButton", "OK", Some("applyControlSettings()")),
+            ("cancelButton", "Cancel", Some(OPTIONS_MAIN)),
+        ],
+    );
+    prepare_screen_buttons(doc, EXTRAS_SCREEN, &[("okButton", "OK", None)]);
+    prepare_screen_buttons(doc, HISCORES_SCREEN, &[("okButton", "OK", None)]);
+    prepare_screen_buttons(doc, MOVIES_SCREEN, &[("okButton", "OK", None)]);
+    prepare_screen_buttons(
+        doc,
+        CUTSCENE_LOCKED_SCREEN,
+        &[("okButton", "OK", None)],
+    );
+    prepare_screen_buttons(doc, CREDITS_SCREEN, &[("okButton", "OK", None)]);
+    for screen_id in [OPTIONS_GRAPHICS, OPTIONS_SOUND, OPTIONS_CONTROL] {
+        if let Some(screen) = doc.screen_mut(screen_id) {
+            prepare_controls(&mut screen.root);
+        }
+    }
+    prepare_keyboard_table(doc);
+    if let Some(screen) = doc.screen_mut(CREDITS_SCREEN) {
+        if let Some(panel) = find_control_mut(&mut screen.root, "creditsPanel") {
+            panel
+                .attrs
+                .insert("childLayout".to_string(), "vertical".to_string());
+            panel.attrs.insert("height".to_string(), "*".to_string());
+            panel.attrs.insert("width".to_string(), "80%".to_string());
+        }
+    }
+}
+
+/// Подготовить кнопки одного экрана; `Some(click)` заменяет действие из XML.
+fn prepare_screen_buttons(
+    doc: &mut UiDocument,
+    screen_id: &str,
+    buttons: &[(&str, &str, Option<&str>)],
+) {
+    let Some(screen) = doc.screen_mut(screen_id) else {
+        return;
+    };
+    for &(name, label, click) in buttons {
+        let Some(button) = find_control_mut(&mut screen.root, name) else {
+            continue;
+        };
+        prepare_button(button, label);
+        if let Some(click) = click {
+            let action = if click.contains('(') {
+                click.to_string()
+            } else {
+                format!("goToScreen({click})")
+            };
+            button.attrs.insert("click".to_string(), action);
+        }
+    }
+}
+
+/// Кнопка с видимым размером и подписью (шаблоны Nifty не подключены).
+fn prepare_button(button: &mut UiNode, label: &str) {
+    button.attrs.insert("width".to_string(), "140px".to_string());
+    button.attrs.insert("height".to_string(), "36px".to_string());
+    button
+        .attrs
+        .insert("backgroundColor".to_string(), "#222222".to_string());
+    button.text = Some(label.to_string());
+    let mut caption = UiNode::default();
+    caption.tag = "text".to_string();
+    caption
+        .attrs
+        .insert("font".to_string(), "Interface/Fonts/Frontend20.fnt".to_string());
+    caption
+        .attrs
+        .insert("color".to_string(), "#bbbcbb".to_string());
+    caption
+        .attrs
+        .insert("align".to_string(), "center".to_string());
+    caption.text = Some(label.to_string());
+    button.children = vec![caption];
+}
+
+/// Дать ползункам/чекбоксам/спискам минимальный видимый размер.
+fn prepare_controls(node: &mut UiNode) {
+    if node.tag == "control" {
+        match node.attrs.get("name").map(String::as_str) {
+            Some("horizontalSlider") => {
+                node.attrs
+                    .entry("height".to_string())
+                    .or_insert_with(|| "20px".to_string());
+            }
+            Some("checkbox") => {
+                node.attrs
+                    .entry("width".to_string())
+                    .or_insert_with(|| "20px".to_string());
+                node.attrs
+                    .entry("height".to_string())
+                    .or_insert_with(|| "20px".to_string());
+            }
+            Some("dropDown") => {
+                node.attrs
+                    .entry("height".to_string())
+                    .or_insert_with(|| "24px".to_string());
+            }
+            _ => {}
+        }
+    }
+    for child in &mut node.children {
+        prepare_controls(child);
+    }
+}
+
+/// Заполнить `keyboardSetup` таблицей по умолчанию (только чтение).
+fn prepare_keyboard_table(doc: &mut UiDocument) {
+    let Some(screen) = doc.screen_mut(OPTIONS_CONTROL) else {
+        return;
+    };
+    let Some(table) = find_control_mut(&mut screen.root, "keyboardSetup") else {
+        return;
+    };
+    table
+        .attrs
+        .insert("childLayout".to_string(), "vertical".to_string());
+    table.attrs.insert("height".to_string(), "*".to_string());
+    table.children = vec![
+        list_row(&[("Action", "55%", "left"), ("Keys", "45%", "left")]),
+        list_row(&[("Camera up", "55%", "left"), ("W", "45%", "left")]),
+        list_row(&[("Camera down", "55%", "left"), ("S", "45%", "left")]),
+        list_row(&[("Camera left", "55%", "left"), ("A", "45%", "left")]),
+        list_row(&[("Camera right", "55%", "left"), ("D", "45%", "left")]),
+        list_row(&[("Pause / Options", "55%", "left"), ("Esc", "45%", "left")]),
+    ];
+}
+
 /// Найти узел `control` по атрибуту `name`.
 fn find_control_mut<'a>(node: &'a mut UiNode, name: &str) -> Option<&'a mut UiNode> {
     if node.attrs.get("name").map(String::as_str) == Some(name) {
@@ -1650,6 +2257,207 @@ fn find_control_mut<'a>(node: &'a mut UiNode, name: &str) -> Option<&'a mut UiNo
     node.children
         .iter_mut()
         .find_map(|child| find_control_mut(child, name))
+}
+
+/// Найти узел по id (неизменяемая версия [`find_node_mut`]).
+fn find_node<'a>(node: &'a UiNode, id: &str) -> Option<&'a UiNode> {
+    if node.id.as_deref() == Some(id) {
+        return Some(node);
+    }
+    node.children
+        .iter()
+        .find_map(|child| find_node(child, id))
+}
+
+/// Текстовая строка списка: подпись, шрифт, цвет, ширина и выравнивание.
+fn list_text(text: &str, width: &str, align: &str) -> UiNode {
+    let mut attrs = HashMap::new();
+    attrs.insert(
+        "font".to_string(),
+        "Interface/Fonts/Frontend20.fnt".to_string(),
+    );
+    attrs.insert("color".to_string(), "#bbbcbb".to_string());
+    attrs.insert("width".to_string(), width.to_string());
+    attrs.insert("textHAlign".to_string(), align.to_string());
+    UiNode {
+        tag: "text".to_string(),
+        attrs,
+        text: Some(text.to_string()),
+        ..UiNode::default()
+    }
+}
+
+/// Строка таблицы: панель с несколькими текстами.
+fn list_row(columns: &[(&str, &str, &str)]) -> UiNode {
+    let mut attrs = HashMap::new();
+    attrs.insert("childLayout".to_string(), "horizontal".to_string());
+    attrs.insert("width".to_string(), "100%".to_string());
+    attrs.insert("height".to_string(), "28px".to_string());
+    UiNode {
+        tag: "panel".to_string(),
+        attrs,
+        children: columns
+            .iter()
+            .map(|&(text, width, align)| list_text(text, width, align))
+            .collect(),
+        ..UiNode::default()
+    }
+}
+
+/// `generateHiscoreList`: первые 10 записей из `HiScores.dat`.
+fn fill_hiscores(doc: &mut UiDocument, dk2_root: &Path, texts: &HashMap<u32, String>) {
+    let Some(screen) = doc.screen_mut(HISCORES_SCREEN) else {
+        return;
+    };
+    let Some(list) = find_node_mut(&mut screen.root, "hiscoreList") else {
+        return;
+    };
+    list.children.clear();
+    let header = [
+        ("${menu.80}", "15%", "right"),
+        ("${menu.82}", "25%", "right"),
+        ("${menu.2042}", "15%", "center"),
+        ("${menu.83}", "*", "left"),
+    ];
+    let header = header
+        .map(|(key, width, align)| {
+            (crate::menu_assets::substitute(key, texts), width, align)
+        });
+    list.children.push(list_row(&[
+        (header[0].0.as_str(), header[0].1, header[0].2),
+        (header[1].0.as_str(), header[1].1, header[1].2),
+        (header[2].0.as_str(), header[2].1, header[2].2),
+        (header[3].0.as_str(), header[3].1, header[3].2),
+    ]));
+
+    let path = dk2_root.join(HISCORES_FILE);
+    let mut entries = match HiScoresFile::open(&path) {
+        Ok(file) => file.entries,
+        Err(error) => {
+            log::warn!("меню: {}: {error}", path.display());
+            Vec::new()
+        }
+    };
+    entries.sort_by(|a, b| b.score.cmp(&a.score));
+    entries.truncate(10);
+    for (index, entry) in entries.iter().enumerate() {
+        let rank = (index + 1).to_string();
+        let score = entry.score.to_string();
+        list.children.push(list_row(&[
+            (rank.as_str(), "15%", "right"),
+            (score.as_str(), "25%", "right"),
+            (entry.level.as_str(), "15%", "center"),
+            (entry.name.as_str(), "*", "left"),
+        ]));
+    }
+}
+
+/// `generateMovieList`: список роликов с locked-состоянием.
+fn fill_movies(doc: &mut UiDocument, progress: &CampaignProgress, texts: &HashMap<u32, String>) {
+    let Some(screen) = doc.screen_mut(MOVIES_SCREEN) else {
+        return;
+    };
+    let Some(list) = find_node_mut(&mut screen.root, "movieList") else {
+        return;
+    };
+    list.children.clear();
+    for def in cutscene::cutscenes() {
+        let viewable = cutscene_viewable(def, progress);
+        let name = crate::menu_assets::substitute(&def.movie, texts);
+        let label = if viewable {
+            name
+        } else {
+            format!("{name} (locked)")
+        };
+        let action = movie_action(def, progress);
+        let mut attrs = HashMap::new();
+        attrs.insert("childLayout".to_string(), "horizontal".to_string());
+        attrs.insert("width".to_string(), "100%".to_string());
+        attrs.insert("height".to_string(), "28px".to_string());
+        attrs.insert("click".to_string(), action);
+        let row = UiNode {
+            tag: "panel".to_string(),
+            attrs,
+            children: vec![list_text(&label, "*", "left")],
+            ..UiNode::default()
+        };
+        list.children.push(row);
+    }
+}
+
+/// Текст титров (`CreditsControl.xml`): пары «имя — роль».
+const CREDIT_LINES: &[(&str, &str)] = &[
+    ("Colin Robinson", "${menu.2733}"),
+    ("Nick Goldsworthy", "${menu.377}"),
+    ("Pete Blow", "${menu.379}"),
+    ("Graham Harbour", "${menu.379}"),
+    ("Wayne Frost", "${menu.379}"),
+    ("Jon Lawrence", "${menu.2734}"),
+    ("Alex Peters", "${menu.381}"),
+    ("Martin Bell", "${menu.402}"),
+    ("Andy Cakebread", "${menu.380}"),
+    ("Paul Carpenter", "${menu.380}"),
+    ("Michael A Carr", "${menu.380}"),
+    ("Alex Dowdeswell", "${menu.380}"),
+    ("David Foskett", "${menu.380}"),
+    ("Colin Moore", "${menu.380}"),
+    ("Mark Stacey", "${menu.380}"),
+    ("Matthew Whitton", "${menu.380}"),
+    ("Thomas Anderson", "${menu.380}"),
+    ("Carsten Sorenson", "${menu.380}"),
+    ("Mark Huntley", "${menu.416}"),
+    ("Ian Shaw", "${menu.415}"),
+    ("Robin Green", "${menu.415}"),
+    ("Jarl Ostensen", "${menu.415}"),
+    ("Mark Feldman", "${menu.415}"),
+    ("Martin Griffiths", "${menu.2735}"),
+    ("Austin Ellis", "${menu.2737}"),
+    ("Mark Lamport", "${menu.385}"),
+];
+
+/// Собрать прокручиваемую ленту титров в `creditsPanel`.
+fn fill_credits(doc: &mut UiDocument, texts: &HashMap<u32, String>) {
+    let Some(screen) = doc.screen_mut(CREDITS_SCREEN) else {
+        return;
+    };
+    let Some(panel) = find_control_mut(&mut screen.root, "creditsPanel") else {
+        return;
+    };
+    let mut attrs = HashMap::new();
+    attrs.insert("childLayout".to_string(), "vertical".to_string());
+    attrs.insert("width".to_string(), "100%".to_string());
+    attrs.insert("marginTop".to_string(), "0px".to_string());
+    let mut scroll = UiNode {
+        id: Some("creditScroll".to_string()),
+        tag: "panel".to_string(),
+        attrs,
+        ..UiNode::default()
+    };
+    let mut gap = HashMap::new();
+    gap.insert("height".to_string(), "200px".to_string());
+    scroll.children.push(UiNode {
+        tag: "panel".to_string(),
+        attrs: gap,
+        ..UiNode::default()
+    });
+    for &(name, role) in CREDIT_LINES {
+        let role = crate::menu_assets::substitute(role, texts);
+        scroll.children.push(list_row(&[
+            (name, "50%", "left"),
+            (role.as_str(), "50%", "right"),
+        ]));
+    }
+    panel.children = vec![scroll];
+}
+
+/// Сдвинуть ленту титров на `scroll` пикселей вверх.
+fn apply_credits_scroll(doc: &mut UiDocument, scroll: f32) {
+    if let Some(screen) = doc.screen_mut(CREDITS_SCREEN) {
+        if let Some(node) = find_node_mut(&mut screen.root, "creditScroll") {
+            node.attrs
+                .insert("marginTop".to_string(), format!("-{scroll:.1}px"));
+        }
+    }
 }
 
 /// Развернуть `${menu.N}` и `${PROP.VERSION}` прямо в узлах разметки.
@@ -1714,5 +2522,79 @@ fn highlight(commands: &mut [DrawCommand], label: &str) {
                 *color = 0xFFFF_FFFF;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_properties(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "openkeeper-menu-{}-{tag}.properties",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn escape_returns_to_java_parent_screen() {
+        assert_eq!(escape_target(SELECT_SCREEN), Some("singlePlayer"));
+        assert_eq!(escape_target(OPTIONS_MAIN), Some("start"));
+        assert_eq!(escape_target(OPTIONS_GRAPHICS), Some(OPTIONS_MAIN));
+        assert_eq!(escape_target(OPTIONS_SOUND), Some(OPTIONS_MAIN));
+        assert_eq!(escape_target(OPTIONS_CONTROL), Some(OPTIONS_MAIN));
+        assert_eq!(escape_target(EXTRAS_SCREEN), Some("start"));
+        assert_eq!(escape_target(HISCORES_SCREEN), Some(EXTRAS_SCREEN));
+        assert_eq!(escape_target(MOVIES_SCREEN), Some(EXTRAS_SCREEN));
+        assert_eq!(escape_target(CREDITS_SCREEN), Some(EXTRAS_SCREEN));
+        assert_eq!(escape_target(CUTSCENE_LOCKED_SCREEN), Some(EXTRAS_SCREEN));
+        assert_eq!(escape_target("start"), None);
+    }
+
+    #[test]
+    fn menu_settings_round_trip_through_properties() {
+        let path = temp_properties("round-trip");
+        let mut progress = CampaignProgress::new(&path);
+        let settings = MenuSettings {
+            master_volume: 0.25,
+            music_volume: 0.5,
+            voice_volume: 0.75,
+            sfx_volume: 0.1,
+            music_enabled: false,
+            voice_enabled: true,
+            sfx_enabled: false,
+            game_speed: 2.0,
+            scroll_speed: 0.5,
+            mouse_sensitivity: 1.5,
+            mouse_invert: true,
+        };
+        settings.save(&mut progress);
+        progress.save().expect("save properties");
+        let loaded = CampaignProgress::load(&path).expect("load properties");
+        assert_eq!(MenuSettings::load(&loaded), settings);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn movie_list_follows_campaign_progress() {
+        let progress = CampaignProgress::new("unused.properties");
+        let intro = cutscene::cutscene(0).expect("intro cutscene");
+        assert!(cutscene_viewable(intro, &progress));
+        assert_eq!(movie_action(intro, &progress), "playMovie(INTRO)");
+
+        let level1 = cutscene::cutscene(1).expect("level 1 cutscene");
+        assert!(!cutscene_viewable(level1, &progress));
+        assert_eq!(
+            movie_action(level1, &progress),
+            format!("goToScreen({CUTSCENE_LOCKED_SCREEN})")
+        );
+
+        let mut progress = CampaignProgress::new("unused.properties");
+        progress.mark_completed(&CampaignLevel::new(LevelType::Level, 1));
+        assert!(cutscene_viewable(level1, &progress));
+        assert_eq!(
+            movie_action(level1, &progress),
+            "playMovie(CutSceneLevel1)"
+        );
     }
 }

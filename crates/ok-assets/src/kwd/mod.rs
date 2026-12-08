@@ -730,9 +730,9 @@ pub struct KwdFile {
     /// Порт `KwdFile.players` по player id.
     pub players: Option<BTreeMap<u8, catalog::Player>>,
     /// Порт `KwdFile.creatures` по creature id (+ imp/dwarf определяются по флагам).
-    pub creatures: Option<BTreeMap<u8, creatures::Creature>>,
+    pub creatures: Option<BTreeMap<i16, creatures::Creature>>,
     /// Первый злой рабочий в порядке чтения каталога (`KwdFile.getImp`).
-    pub imp_id: Option<u8>,
+    pub imp_id: Option<i16>,
     /// Порт `KwdFile.thingsByType`: все вещи карты в порядке следования.
     pub things: Option<Vec<things::Thing>>,
     /// Порт `KwdFile.triggers`: триггеры уровня (условия и действия).

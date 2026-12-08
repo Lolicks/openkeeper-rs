@@ -114,7 +114,8 @@ pub struct Room {
     pub return_percentage: u8,
     pub terrain_id: u8,
     pub tile_construction: TileConstruction,
-    pub created_creature_id: u8,
+    /// `Room.createdCreatureId` (`short` в Java; в файле один байт).
+    pub created_creature_id: i16,
     pub torch_color: super::art::Color,
     pub objects: [u8; 8],
     pub sound_category: String,
@@ -171,7 +172,7 @@ pub fn read_rooms(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Room>, K
         room.return_percentage = reader.read_u8()?;
         room.terrain_id = reader.read_u8()?;
         room.tile_construction = TileConstruction::from_raw(reader.read_u8()?);
-        room.created_creature_id = reader.read_u8()?;
+        room.created_creature_id = i16::from(reader.read_u8()?);
         // Редактор хранит цвет без флага (см. Room.RoomFlag.TORCH_COLOR_*)
         room.torch_color = read_color(&mut reader)?;
         for x in 0..8 {

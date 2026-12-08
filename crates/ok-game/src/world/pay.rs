@@ -139,11 +139,11 @@ impl World {
     }
 
     /// Сколько раз существо получало шлепок у игрока.
-    pub fn slap_count(&self, player: u8, creature_id: u8) -> i32 {
+    pub fn slap_count(&self, player: u8, creature_id: i16) -> i32 {
         self.pay_days
             .stats
             .get(&player)
-            .map_or(0, |stats| stats.slap_count(i16::from(creature_id)))
+            .map_or(0, |stats| stats.slap_count(creature_id))
     }
 
     /// `PayDaySystem.processTick`: хранители по возрастанию id (`HashMap<Short>`).

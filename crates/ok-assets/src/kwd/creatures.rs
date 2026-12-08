@@ -431,7 +431,8 @@ pub struct Creature {
     pub anger_string_id_hatred: u16,
     pub anger_string_id_torture: u16,
     pub translation_sound_category: String,
-    pub clone_creature_id: u8,
+    /// `Creature.cloneCreatureId` (`short` в Java, читается один байт).
+    pub clone_creature_id: i16,
     /// Порт `Creature.GammaEffect` (сырое значение).
     pub first_person_gamma_effect: u8,
     pub first_person_walk_cycle_scale: u8,
@@ -479,7 +480,8 @@ pub struct Creature {
     pub first_person_special_ability1: u8,
     pub first_person_special_ability2: u8,
     pub unkf48: [u8; 3],
-    pub creature_id: u8,
+    /// `Creature.creatureId` (`short` в Java; в KWD хранится один байт).
+    pub creature_id: i16,
     pub unk3ea: [u8; 2],
     pub melee_attack_type: u8,
     pub unk3eb2: u8,
@@ -609,7 +611,7 @@ pub fn read_creatures(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Crea
 
         c.translation_sound_category = java_trim(&reader.read_string(32)?).to_string();
         c.attributes.shuffle_speed = reader.read_i32_as_float()?;
-        c.clone_creature_id = reader.read_u8()?;
+        c.clone_creature_id = i16::from(reader.read_u8()?);
         c.first_person_gamma_effect = reader.read_u8()?;
         c.first_person_walk_cycle_scale = reader.read_u8()?;
         c.intro_camera_path_index = reader.read_u8()?;
@@ -753,7 +755,7 @@ pub fn read_creatures(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Crea
         for x in 0..3 {
             c.unkf48[x] = reader.read_u8()?;
         }
-        c.creature_id = reader.read_u8()?;
+        c.creature_id = i16::from(reader.read_u8()?);
         for x in 0..2 {
             c.unk3ea[x] = reader.read_u8()?;
         }

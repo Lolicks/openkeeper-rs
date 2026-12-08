@@ -413,7 +413,7 @@ pub(crate) fn loop_mode(frame_factor_cycle: bool, repeat: bool) -> LoopMode {
 }
 
 /// Длительность анимации существа по данным KWD (секунды).
-fn animation_seconds(kwd: &KwdFile, creature_id: u8, kind: u8) -> f32 {
+fn animation_seconds(kwd: &KwdFile, creature_id: i16, kind: u8) -> f32 {
     let Some(resource) = kwd
         .creatures
         .as_ref()

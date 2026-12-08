@@ -192,6 +192,14 @@ impl ClipRequest {
     }
 }
 
+/// Сегмент музыки, выбранный по property-ссылкам (`SoundSequencer.next`).
+#[derive(Debug, Clone)]
+pub struct MusicSegment {
+    /// 0-based индекс группы в событии.
+    pub group_index: usize,
+    pub clip: ClipRequest,
+}
+
 /// Один клип внутри группы (`SoundSample`).
 #[derive(Debug, Clone)]
 pub struct SoundSample {
@@ -279,6 +287,36 @@ impl SoundEvent {
 
     pub fn is_repeating(&self) -> bool {
         self.flags & event_flag::REPEATING != 0
+    }
+
+    /// Порт `SoundSequencer.next`: 0-based группы, достижимые по ссылкам
+    /// группы `from_group` (или первичной) и подходящие под `property`
+    /// (интенсивность музыки). Ссылки повторяются в данных и тем самым
+    /// взвешивают выбор, как в Java.
+    pub fn music_link_targets(&self, property: i32, from_group: Option<usize>) -> Vec<usize> {
+        let from = from_group
+            .filter(|index| *index < self.groups.len())
+            .unwrap_or(0);
+        let Some(group) = self.groups.get(from) else {
+            return Vec::new();
+        };
+        group
+            .links
+            .iter()
+            .filter_map(|link| {
+                let target = (link.group_index as usize).checked_sub(1)?;
+                (target < self.groups.len() && link.matches(property)).then_some(target)
+            })
+            .collect()
+    }
+
+    /// Первая группа с сэмплами: file-based fallback, когда ни одна
+    /// property-ссылка не подошла (в Java музыка замолкает, здесь играем
+    /// базовый файл события).
+    pub fn fallback_group(&self) -> Option<usize> {
+        self.groups
+            .iter()
+            .position(|group| !group.samples.is_empty())
     }
 }
 
@@ -553,8 +591,18 @@ impl SoundBank {
         let group = self.select_group(event, property)?;
         let sample = self.pick_sample(&group.samples)?;
         let clip = sample.read_clip()?;
+        Some(self.clip_request(category_name, group, event.is_repeating(), clip))
+    }
 
-        Some(ClipRequest {
+    /// Собирает [`ClipRequest`] из группы и уже извлечённого клипа.
+    fn clip_request(
+        &self,
+        category_name: &str,
+        group: &SoundEventGroup,
+        looping: bool,
+        clip: SdtClip,
+    ) -> ClipRequest {
+        ClipRequest {
             payload: clip.bytes,
             format: clip.format,
             clip_name: clip.name,
@@ -564,9 +612,9 @@ impl SoundBank {
             pcm_bytes: clip.pcm_bytes,
             gain: self.group_gain(group),
             max_distance: group.max_distance,
-            looping: event.is_repeating(),
+            looping,
             category: mix_category(category_name),
-        })
+        }
     }
 
     /// Речь по id события (`SoundManager.playSound` для SPEECH_*).
@@ -574,9 +622,61 @@ impl SoundBank {
         self.resolve(SPEECH_MENTOR, id, -1)
     }
 
+    /// Следующий сегмент музыки строго по `SoundSequencer`: идём по ссылкам
+    /// `from_group` (или первичной группы) и выбираем равномерно среди
+    /// подходящих под интенсивность. `None` — ни одна ссылка не подошла.
+    pub fn next_music_segment(
+        &self,
+        track: u32,
+        intensity: i32,
+        from_group: Option<usize>,
+    ) -> Option<MusicSegment> {
+        let category = self.category("MUSIC")?;
+        let event = category.events.get(&track)?;
+        let targets = event.music_link_targets(intensity, from_group);
+        if targets.is_empty() {
+            return None;
+        }
+        let index = targets[(self.next_rand() % targets.len() as u64) as usize];
+        self.music_segment(category.as_ref(), event, index)
+    }
+
+    /// Сегмент музыки с file-based fallback: если property-ссылки не
+    /// подошли, играем базовую группу события вместо тишины.
+    pub fn resolve_music_segment(
+        &self,
+        track: u32,
+        intensity: i32,
+        from_group: Option<usize>,
+    ) -> Option<MusicSegment> {
+        if let Some(segment) = self.next_music_segment(track, intensity, from_group) {
+            return Some(segment);
+        }
+        let category = self.category("MUSIC")?;
+        let event = category.events.get(&track)?;
+        let index = event.fallback_group()?;
+        self.music_segment(category.as_ref(), event, index)
+    }
+
     /// Сегмент музыки по треку и интенсивности 0..100 (`SoundSequencer`).
     pub fn resolve_music(&self, track: u32, intensity: i32) -> Option<ClipRequest> {
-        self.resolve("MUSIC", track, intensity)
+        self.resolve_music_segment(track, intensity, None)
+            .map(|segment| segment.clip)
+    }
+
+    fn music_segment(
+        &self,
+        category: &SoundCategory,
+        event: &SoundEvent,
+        index: usize,
+    ) -> Option<MusicSegment> {
+        let group = event.groups.get(index)?;
+        let sample = self.pick_sample(&group.samples)?;
+        let clip = sample.read_clip()?;
+        Some(MusicSegment {
+            group_index: index,
+            clip: self.clip_request(&category.name, group, event.is_repeating(), clip),
+        })
     }
 
     /// `SoundEngine.selectGroup`: первичная группа либо группа, достижимая по
@@ -745,5 +845,79 @@ mod tests {
             sdt.read_clip(0),
             Err(ArchiveError::ClipOutOfRange { .. })
         ));
+    }
+
+    fn sample_group(links: &[(u16, u8, u8)], with_sample: bool) -> SoundEventGroup {
+        SoundEventGroup {
+            volume_min: 100,
+            volume_max: 100,
+            pitch_min: 0,
+            pitch_max: 0,
+            delay_min: 0,
+            delay_max: 0,
+            property_key1: 0,
+            property_flags1: 0,
+            property_key2: 0,
+            property_flags2: 0,
+            cumulative_weight: 1,
+            max_distance: 0.0,
+            samples: if with_sample {
+                vec![SoundSample {
+                    clip: 1,
+                    cumulative_weight: 1,
+                    duration_ms: 1_000,
+                    bank_ref: 1,
+                    archive: None,
+                }]
+            } else {
+                Vec::new()
+            },
+            links: links
+                .iter()
+                .map(|&(group_index, property_min, property_max)| SoundLink {
+                    group_index,
+                    property_min,
+                    property_max,
+                })
+                .collect(),
+        }
+    }
+
+    /// MUSIC-событие как 343/345: первичная группа без сэмплов ссылается на
+    /// сегменты по диапазонам интенсивности.
+    fn music_event() -> SoundEvent {
+        SoundEvent {
+            id: 343,
+            priority: 0,
+            flags: event_flag::PROPERTY_LINKS | event_flag::REPEATING,
+            groups: vec![
+                sample_group(&[(2, 0, 39), (3, 40, 100)], false),
+                sample_group(&[(2, 0, 39)], true),
+                sample_group(&[(3, 40, 100)], true),
+            ],
+        }
+    }
+
+    #[test]
+    fn music_intensity_selects_the_linked_group() {
+        let event = music_event();
+        assert_eq!(event.music_link_targets(0, None), vec![1]);
+        assert_eq!(event.music_link_targets(20, None), vec![1]);
+        assert_eq!(event.music_link_targets(40, None), vec![2]);
+        assert_eq!(event.music_link_targets(100, None), vec![2]);
+        // Из текущего сегмента ссылка ведёт только в его же диапазон.
+        assert_eq!(event.music_link_targets(20, Some(1)), vec![1]);
+        assert!(event.music_link_targets(80, Some(1)).is_empty());
+    }
+
+    #[test]
+    fn music_falls_back_to_the_first_group_with_a_file() {
+        let event = music_event();
+        assert_eq!(event.fallback_group(), Some(1));
+        let no_samples = SoundEvent {
+            groups: vec![sample_group(&[], false)],
+            ..music_event()
+        };
+        assert_eq!(no_samples.fallback_group(), None);
     }
 }

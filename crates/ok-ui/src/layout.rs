@@ -6,9 +6,7 @@
 
 use std::collections::HashMap;
 
-use crate::model::{
-    slider_fraction, slider_range, DrawCommand, DrawKind, HAlign, Screen, UiNode, VAlign,
-};
+use crate::model::{DrawCommand, DrawKind, HAlign, Screen, UiNode, VAlign};
 
 /// Ширина виртуального экрана по умолчанию (для `hit` без layout).
 pub(crate) const DEFAULT_W: f32 = 1024.0;
@@ -159,6 +157,16 @@ fn attr_true(node: &UiNode, key: &str) -> bool {
 fn action_of(node: &UiNode) -> Option<String> {
     // Nifty `customTab` кликабелен по типу контрола, без `interact`.
     if node.attrs.get("name").is_some_and(|name| name == "customTab") {
+        return node.id.clone();
+    }
+    // Ползунки и чекбоксы без `<interact>` всё равно кликабельны: меню
+    // получает id контрола и само меняет значение.
+    if node.tag == "control"
+        && matches!(
+            node.attrs.get("name").map(String::as_str),
+            Some("horizontalSlider" | "checkbox")
+        )
+    {
         return node.id.clone();
     }
     if let Some((_, action)) = &node.interact {
@@ -398,8 +406,81 @@ fn draw_control(node: &UiNode, rect: Rect, screen: &Screen, out: &mut Vec<DrawCo
             push_image(node, "image", rect, screen, out)
         }
         "iconText" => push_image(node, "icon", rect, screen, out),
+        "horizontalSlider" => draw_slider(node, rect, screen, out),
+        "checkbox" => draw_checkbox(node, rect, screen, out),
+        "dropDown" => draw_drop_down(node, rect, screen, out),
         _ => {}
     }
+}
+
+/// Ползунок: тёмная дорожка, заливка до значения и светлая ручка.
+fn draw_slider(node: &UiNode, rect: Rect, screen: &Screen, out: &mut Vec<DrawCommand>) {
+    let Some(id) = &node.id else { return };
+    let fraction = screen.slider_value(id).unwrap_or(0.0);
+    let track_h = rect[3].min(6.0).max(2.0);
+    let track_y = rect[1] + (rect[3] - track_h) * 0.5;
+    out.push(DrawCommand {
+        rect: [rect[0], track_y, rect[2], track_h],
+        kind: DrawKind::Solid { color: 0xFF33_3333 },
+    });
+    if fraction > 0.0 {
+        out.push(DrawCommand {
+            rect: [rect[0], track_y, rect[2] * fraction, track_h],
+            kind: DrawKind::Solid { color: 0xFFCC_BB11 },
+        });
+    }
+    let knob_w = 10.0_f32.min(rect[2]);
+    let knob_h = rect[3].min(18.0).max(track_h);
+    let knob_x = (rect[0] + rect[2] * fraction - knob_w * 0.5)
+        .clamp(rect[0], (rect[0] + rect[2] - knob_w).max(rect[0]));
+    out.push(DrawCommand {
+        rect: [knob_x, rect[1] + (rect[3] - knob_h) * 0.5, knob_w, knob_h],
+        kind: DrawKind::Solid { color: 0xFFEE_EEEE },
+    });
+}
+
+/// Чекбокс: квадрат с рамкой и отметкой внутри.
+fn draw_checkbox(node: &UiNode, rect: Rect, screen: &Screen, out: &mut Vec<DrawCommand>) {
+    let Some(id) = &node.id else { return };
+    let side = rect[2].min(rect[3]).min(20.0).max(2.0);
+    let x = rect[0] + (rect[2] - side) * 0.5;
+    let y = rect[1] + (rect[3] - side) * 0.5;
+    out.push(DrawCommand {
+        rect: [x, y, side, side],
+        kind: DrawKind::Solid { color: 0xFF22_2222 },
+    });
+    if screen.is_checked(id) {
+        let inset = (side * 0.25).max(2.0);
+        out.push(DrawCommand {
+            rect: [x + inset, y + inset, side - inset * 2.0, side - inset * 2.0],
+            kind: DrawKind::Solid { color: 0xFFCC_BB11 },
+        });
+    }
+}
+
+/// Выпадающий список без раскрытия: рамка и выбранный текст.
+fn draw_drop_down(node: &UiNode, rect: Rect, screen: &Screen, out: &mut Vec<DrawCommand>) {
+    out.push(DrawCommand {
+        rect,
+        kind: DrawKind::Solid { color: 0xFF22_2222 },
+    });
+    let text = node
+        .id
+        .as_deref()
+        .and_then(|id| screen.drop_down_value(id))
+        .or_else(|| node.attrs.get("text").cloned())
+        .unwrap_or_default();
+    out.push(DrawCommand {
+        rect,
+        kind: DrawKind::Text {
+            text,
+            font: "Interface/Fonts/Frontend20.fnt".to_owned(),
+            size: 20,
+            color: 0xFFBB_BCBB,
+            halign: HAlign::Center,
+            valign: VAlign::Center,
+        },
+    });
 }
 
 fn resolve_text(screen: &Screen, node: &UiNode) -> String {

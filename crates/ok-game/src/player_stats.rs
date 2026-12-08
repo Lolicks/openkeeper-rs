@@ -35,9 +35,7 @@ impl PlayerStatsControl {
 
     /// Порт `hasSlapped(Creature)`.
     pub fn has_slapped_creature(&self, creature: &Creature) -> bool {
-        // `WorldCreature`/`Creature` пока хранит id как `u8`, но ключ
-        // статистики — ширины Java `short`; расширяем без потерь.
-        self.slaps_map.contains_key(&i16::from(creature.creature_id))
+        self.slaps_map.contains_key(&creature.creature_id)
     }
 
     /// Порт `payDay`: считает день выплаты игрока.
@@ -53,7 +51,7 @@ impl PlayerStatsControl {
 
     /// Порт `creatureSlapped`.
     pub fn creature_slapped(&mut self, creature: &Creature) {
-        self.creature_slapped_id(i16::from(creature.creature_id));
+        self.creature_slapped_id(creature.creature_id);
     }
 
     /// `creatureSlapped` без загруженного `Creature` — для мирового состояния.
@@ -75,12 +73,12 @@ impl PlayerStatsControl {
 
     /// Порт `hasPickedUp(Creature)`.
     pub fn has_picked_up_creature(&self, creature: &Creature) -> bool {
-        self.pick_ups_map.contains_key(&i16::from(creature.creature_id))
+        self.pick_ups_map.contains_key(&creature.creature_id)
     }
 
     /// Порт `creaturePickedUp`.
     pub fn creature_picked_up(&mut self, creature: &Creature) {
-        self.creature_picked_up_id(i16::from(creature.creature_id));
+        self.creature_picked_up_id(creature.creature_id);
     }
 
     /// `creaturePickedUp` без загруженного `Creature` — как `creature_slapped_id`.
@@ -96,12 +94,12 @@ impl PlayerStatsControl {
 
     /// Порт `hasDropped(Creature)`.
     pub fn has_dropped_creature(&self, creature: &Creature) -> bool {
-        self.drops_map.contains_key(&i16::from(creature.creature_id))
+        self.drops_map.contains_key(&creature.creature_id)
     }
 
     /// Порт `creatureDropped`.
     pub fn creature_dropped(&mut self, creature: &Creature) {
-        self.creature_dropped_id(i16::from(creature.creature_id));
+        self.creature_dropped_id(creature.creature_id);
     }
 
     /// `creatureDropped` без загруженного `Creature`.
@@ -115,7 +113,7 @@ impl PlayerStatsControl {
 mod tests {
     use super::*;
 
-    fn creature(id: u8) -> Creature {
+    fn creature(id: i16) -> Creature {
         Creature {
             creature_id: id,
             ..Creature::default()

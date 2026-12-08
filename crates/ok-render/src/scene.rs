@@ -312,6 +312,10 @@ struct App {
     hud_assets: Option<HudAssets>,
     /// Видимость подвижных панелей HUD (правила `PlayerScreenController`).
     hud_state: HudUiState,
+    /// Живая миникарта (`MinimapPanelState`): растр + throttle 0.15 с.
+    minimap: Option<crate::minimap::LiveMinimap>,
+    /// `MapColours.png`/`Map-BG.png` недоступны — не пытаться снова.
+    minimap_failed: bool,
     meshes: Option<MeshCache>,
     renderer: Option<d3d9::Renderer>,
     window: Option<Window>,
@@ -3832,6 +3836,21 @@ impl App {
         let values = HudValues::panel_from_world(world, LOCAL_PLAYER).unwrap_or_default();
         self.hud_state.battle_visible = values.battles > 0;
         self.hud_state.call_to_arms_visible = values.call_to_arms_raised;
+        // `onHover`: selected-кадр кнопки миникарты/вкладки под курсором.
+        if let Some(cursor) = self.cursor {
+            self.hud_state.hovered = self
+                .hud_assets
+                .as_ref()
+                .and_then(|assets| assets.hit(cursor.x as f32, cursor.y as f32));
+        }
+        self.hud_state.minimap_live = self
+            .minimap
+            .as_ref()
+            .is_some_and(|minimap| minimap.revision() > 0);
+        self.hud_state.minimap_zoomed = self
+            .minimap
+            .as_ref()
+            .is_some_and(|minimap| minimap.zoom != crate::minimap::MIN_ZOOM);
         let assets = self.hud_assets.as_mut()?;
         Some(assets.commands(
             size.width.max(1) as f32,
@@ -3839,6 +3858,71 @@ impl App {
             &values,
             &self.hud_state,
         ))
+    }
+
+    /// Обновить живую миникарту (`MinimapPanelState.update`): ленивая
+    /// загрузка палитры/камня, throttle 0.15 с и заливка `TextureCache::put`
+    /// под стабильным [`crate::minimap::LIVE_TEXTURE_NAME`].
+    fn update_live_minimap(&mut self, dt: f32, dirty: bool) {
+        if self.hud_assets.is_none() || self.minimap_failed {
+            return;
+        }
+        let Some(world) = self.world.as_ref() else {
+            return;
+        };
+        if self.minimap.is_none() {
+            let Some(textures) = self.textures.as_ref() else {
+                return;
+            };
+            let misc = |id: i32| {
+                self.kwd
+                    .vars
+                    .variables
+                    .get(&id)
+                    .map_or(0.0, |variable| variable.value)
+            };
+            let heart_radius = misc(crate::minimap::MISC_DUNGEON_HEART_REPORTING_DISTANCE);
+            let guard_radius = misc(crate::minimap::MISC_GUARD_POST_REPORTING_DISTANCE);
+            match crate::minimap::LiveMinimap::from_textures(
+                world.width as usize,
+                world.height as usize,
+                textures,
+                LOCAL_PLAYER,
+                heart_radius,
+                guard_radius,
+            ) {
+                Ok(minimap) => self.minimap = Some(minimap),
+                Err(error) => {
+                    log::warn!("миникарта: {error}");
+                    self.minimap_failed = true;
+                    return;
+                }
+            }
+        }
+        // Точка взгляда на полу; при взгляде вдоль горизонта берём позицию
+        // камеры (как `getCameraGroundPoint` для possession).
+        let ground = if self.camera.dir[1].abs() > 1e-3 {
+            self.camera.look_at_point()
+        } else {
+            [self.camera.eye[0], self.camera.eye[2]]
+        };
+        let camera_tile = crate::minimap::world_to_tile(ground[0], ground[1]);
+        let Some(minimap) = self.minimap.as_mut() else {
+            return;
+        };
+        let changed = minimap.update(dt, world, &self.kwd, camera_tile);
+        if !changed {
+            return;
+        }
+        let pixels = minimap.pixels().to_vec();
+        let size = crate::minimap::RASTER_SIZE as u32;
+        if let Some(textures) = self.textures.as_ref() {
+            textures.put(crate::minimap::LIVE_TEXTURE_NAME, size, size, pixels);
+        }
+        // D3D-текстура кэшируется по имени: явно перезалить кадр.
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.invalidate_texture(crate::minimap::LIVE_TEXTURE_NAME);
+        }
     }
 
     /// ЛКМ по оригинальному HUD: порт `onClick`/`onTabChange` в Nifty.
@@ -3865,9 +3949,25 @@ impl App {
             HudAction::TogglePanel => {
                 self.hud_state.message_box_visible = !self.hud_state.message_box_visible
             }
-            // `mapbf-00/01/03`: выбор/зум миникарты — игровое состояние, TODO.
-            HudAction::Query | HudAction::Sell | HudAction::Zoom => {
-                log::debug!("HUD: {action:?} (игровое состояние не перенесено)");
+            // `mapbf-03` (`resizeMap()`): левый клик — зум внутрь; растровый
+            // throttle пересоберёт кадр на следующем `update`.
+            HudAction::Zoom => {
+                if let Some(minimap) = self.minimap.as_mut() {
+                    minimap.zoom_in();
+                }
+                log::debug!("HUD: миникарта zoom-in");
+            }
+            // `mapbf-01` (`select(sell,0)`): выделенный кадр кнопки.
+            HudAction::Sell => {
+                self.hud_state.selected = if self.hud_state.selected == Some(HudAction::Sell) {
+                    None
+                } else {
+                    Some(HudAction::Sell)
+                };
+            }
+            // `mapbf-00`: полноэкранная карта не портирована.
+            HudAction::Query => {
+                log::debug!("HUD: Query (полноэкранная карта не перенесена)");
             }
         }
         true
@@ -5264,6 +5364,9 @@ impl App {
         // Автоскриншот без событий мыши: `pointer_position` ставит указатель
         // в центр окна (обычный запуск это не затрагивает).
         let render_cursor_position = self.pointer_position().map(|p| [p.x, p.y]);
+        // R25: живая миникарта (`MinimapPanelState`): пересборка по throttle
+        // 0.15 с / грязным тайлам, заливка в TextureCache до сборки HUD.
+        self.update_live_minimap(dt, tiles_changed);
         // Оригинальный HUD собираем до заимствования `cursors`/`deformer`:
         // `hud_commands` берёт &mut self.
         let ui_hud = self.hud_commands();
@@ -5281,9 +5384,9 @@ impl App {
             let deformer = self.deformer.as_ref();
             move |point: [f32; 3]| deformer.map_or(point, |deformer| deformer.deform(point))
         };
-        // TODO(R25): миникарта — `minimap::rebuild_fit_mode`/`rebuild_zoomed_mode`
-        // уже дают RGBA-растр, но в d3d9 нет API для оверлея (только курсор);
-        // подключить, когда появится путь UI-текстуры.
+        // Follow-up: yaw-поворот диска и контур обзора (`MinimapFrustum`)
+        // требуют произвольного квада/полигона; `ok_ui::DrawCommand` их не
+        // выражает, поэтому панель остаётся north-up.
         let render_started = Instant::now();
         if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
             if !r.scene_uploaded {
@@ -6133,6 +6236,8 @@ pub fn run(
         textures: None,
         hud_assets: None,
         hud_state: HudUiState::default(),
+        minimap: None,
+        minimap_failed: false,
         meshes: None,
         shot,
         look,
