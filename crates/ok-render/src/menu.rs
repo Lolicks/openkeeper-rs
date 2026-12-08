@@ -26,7 +26,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::campaign::{
-    CampaignLevel, CampaignProgress, LevelStatus, LevelType, LAST_LEVEL,
+    CampaignLevel, CampaignProgress, LevelStatus, LevelType, SecretLevelStatus, LAST_LEVEL,
 };
 use crate::cursor::{CursorKind, CursorManager};
 use crate::d3d9::{self, CursorDraw};
@@ -137,18 +137,6 @@ fn frontend_start_tile(frontend: &Frontend) -> [f32; 2] {
     }
 }
 
-/// Увеличить и сохранить число попыток выбранного уровня.
-fn record_attempt(progress: &mut CampaignProgress, level: &CampaignLevel) {
-    let attempts = progress.increase_attempts(level);
-    if let Err(error) = progress.save() {
-        log::warn!("меню: сохранить попытки: {error}");
-    }
-    log::warn!(
-        "меню: {} — попытка {attempts}",
-        level.file_name()
-    );
-}
-
 /// Уникальный временный файл для итога дочерней игры.
 fn result_file_path() -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -217,8 +205,13 @@ fn reset_campaign_progress(progress: &mut CampaignProgress) {
             }
         }
     }
-    for number in 1..6u8 {
-        progress.set(format!("SECRET_LEVEL_STATUS{number}"), "NOT_DISCOVED");
+    // Секретные уровни 1..=5 (Java `i < 6`). MPD прогресс Java не
+    // сбрасывает, поэтому и здесь он остаётся нетронутым.
+    for number in 1..=5u8 {
+        progress.set_secret_level_status(
+            &CampaignLevel::new(LevelType::Secret, number),
+            SecretLevelStatus::NotDiscovered,
+        );
     }
 }
 
@@ -749,7 +742,8 @@ impl MenuApp {
         };
         let result_path = result_file_path();
         let _ = std::fs::remove_file(&result_path);
-        record_attempt(&mut self.progress, &level);
+        // Как Java PlayerState.endGame: попытка засчитывается только при
+        // победе (см. finish_game), а не при запуске уровня.
         log::warn!("меню: игра {} ({})", level.file_name(), path.display());
         match std::process::Command::new(&exe)
             .arg("--dk2")
@@ -817,17 +811,28 @@ impl MenuApp {
         let _ = std::fs::remove_file(&game.result_path);
         match outcome {
             LevelOutcome::Won => {
+                // Java PlayerState.endGame (только победа): увеличить
+                // попытки, отметить COMPLETED, LEVEL_NUMBER = level + 1 и
+                // сохранить настройки. Поражение прогресс не меняет.
+                let next_level = game.level.level.saturating_add(1);
+                let attempts = self.progress.increase_attempts(&game.level);
                 self.progress.mark_completed(&game.level);
+                self.progress.set_level_number(next_level);
                 if let Err(error) = self.progress.save() {
                     log::error!(
                         "меню: сохранить прохождение {}: {error}",
                         game.level.file_name()
                     );
                 } else {
-                    log::warn!("меню: {} пройден", game.level.file_name());
+                    log::warn!(
+                        "меню: {} пройден (попытка {attempts}), LevelNumber={next_level}",
+                        game.level.file_name()
+                    );
                 }
                 self.show_debriefing(true);
             }
+            // Поражение: Java показывает только дебрифинг, прогресс и
+            // попытки не трогаются.
             LevelOutcome::Lost => self.show_debriefing(false),
             LevelOutcome::None => {
                 log::warn!(

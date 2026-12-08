@@ -15,7 +15,9 @@ use ok_assets::kwd::KwdFile;
 use ok_game::world::FLOOR_HEIGHT;
 use ok_game::World;
 
-use crate::campaign::{CampaignLevel, CampaignProgress, LevelStatus, LevelType};
+use crate::campaign::{
+    CampaignLevel, CampaignProgress, LevelStatus, LevelType, SecretLevelStatus,
+};
 use crate::mesh_cache::{MeshCache, MeshData, MeshGroup};
 use crate::scene::{argb, Scene};
 use crate::tex_cache::TextureCache;
@@ -106,10 +108,14 @@ fn is_playable(level: &CampaignLevel, next: u8) -> bool {
     level.level > 0 && level.level <= next
 }
 
-/// Секретный уровень виден, если он найден/в процессе (`x == 5` учитывается
-/// отдельно — он скрыт при отсутствии FullMoon API).
+/// Секретный уровень виден, если он найден или проходится
+/// (`HeroGateFrontEndConstructor`: `DISCOVERED`/`IN_PROGRESS`). Secret 5
+/// обрабатывается отдельно — без FullMoon API он не строится.
 fn secret_visible(level: &CampaignLevel, progress: &CampaignProgress) -> bool {
-    progress.level_status(level) != LevelStatus::NotCompleted
+    matches!(
+        progress.secret_level_status(level),
+        SecretLevelStatus::Discovered | SecretLevelStatus::InProgress
+    )
 }
 
 /// Текстура уровня: `_E` (мигание 8 с, затем сплошная), иначе `_D` для
@@ -664,8 +670,12 @@ mod tests {
         let mut progress = CampaignProgress::new("test.properties");
         let secret = CampaignLevel::new(LevelType::Secret, 1);
         assert!(!secret_visible(&secret, &progress));
-        progress.set_level_status(&secret, LevelStatus::InProgress);
+        progress.set_secret_level_status(&secret, SecretLevelStatus::Discovered);
         assert!(secret_visible(&secret, &progress));
+        progress.set_secret_level_status(&secret, SecretLevelStatus::InProgress);
+        assert!(secret_visible(&secret, &progress));
+        progress.set_secret_level_status(&secret, SecretLevelStatus::NotDiscovered);
+        assert!(!secret_visible(&secret, &progress));
     }
 
     #[test]

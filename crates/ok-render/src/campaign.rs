@@ -3,7 +3,7 @@
 //! Порт `toniarts.openkeeper.game.data.CampaignLevel` и кампанейной части
 //! `Settings.java`: уровни 1..=20, ветвления 6/11/15 и Java Properties
 //! `~/.OpenKeeper/openkeeper.properties` (ключи `LEVEL_STATUS<n><var>`,
-//! `LEVEL_ATTEMPTS<n><var>`, `LevelNumber`).
+//! `LEVEL_ATTEMPTS<n><var>`, `SECRET_LEVEL_STATUS<n>`, `LevelNumber`).
 //!
 //! Файл свойств общий с остальными настройками игры, поэтому загрузка
 //! сохраняет все прочитанные пары, а не только кампанейные.
@@ -152,6 +152,48 @@ impl fmt::Display for LevelStatus {
     }
 }
 
+/// Статус секретного уровня (`Settings.SecretLevelStatus`).
+///
+/// Java сохраняет `NOT_DISCOVED` именно с такой опечаткой, поэтому
+/// сериализованное значение первого варианта — `NOT_DISCOVED`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SecretLevelStatus {
+    /// Ещё не найден (`NOT_DISCOVED`).
+    #[default]
+    NotDiscovered,
+    /// Найден, но не начат (`DISCOVERED`).
+    Discovered,
+    /// Найден и проходится (`IN_PROGRESS`).
+    InProgress,
+}
+
+impl SecretLevelStatus {
+    /// Строка в файле свойств (Java `Enum.toString`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SecretLevelStatus::NotDiscovered => "NOT_DISCOVED",
+            SecretLevelStatus::Discovered => "DISCOVERED",
+            SecretLevelStatus::InProgress => "IN_PROGRESS",
+        }
+    }
+
+    /// Разбор сохранённого значения; неизвестные значения игнорируются.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "NOT_DISCOVED" => Some(SecretLevelStatus::NotDiscovered),
+            "DISCOVERED" => Some(SecretLevelStatus::Discovered),
+            "IN_PROGRESS" => Some(SecretLevelStatus::InProgress),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SecretLevelStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Прогресс кампании, читаемый и сохраняемый в Java Properties.
 ///
 /// `path` всегда задаётся явно; [`default_path`](Self::default_path) лишь
@@ -247,23 +289,26 @@ impl CampaignProgress {
         fs::write(&self.path, self.to_properties())
     }
 
-    /// Ключ статуса: как в Java, у MPD и Secret свои префиксы.
-    fn status_key(level: &CampaignLevel) -> String {
-        match level.kind {
-            LevelType::Level => format!("LEVEL_STATUS{}", level.setting_suffix()),
-            LevelType::MPD => format!("MPD_LEVEL_STATUS{}", level.level),
-            LevelType::Secret => format!("SECRET_LEVEL_STATUS{}", level.level),
-        }
-    }
-
     /// Ключ числа попыток: `LEVEL_ATTEMPTS<level><var>`.
     fn attempts_key(level: &CampaignLevel) -> String {
         format!("LEVEL_ATTEMPTS{}", level.setting_suffix())
     }
 
-    /// Статус уровня (по умолчанию `NOT_COMPLETED`).
+    /// Ключ статуса секретного уровня: `SECRET_LEVEL_STATUS<level>`.
+    fn secret_status_key(level: &CampaignLevel) -> String {
+        format!("SECRET_LEVEL_STATUS{}", level.level)
+    }
+
+    /// Статус уровня (`Settings.getLevelStatus`, по умолчанию
+    /// `NOT_COMPLETED`). У секретных уровней своего `LevelStatus` нет
+    /// (Java возвращает `null`), поэтому для них — `NOT_COMPLETED`.
     pub fn level_status(&self, level: &CampaignLevel) -> LevelStatus {
-        self.get(&Self::status_key(level))
+        let key = match level.kind {
+            LevelType::Level => format!("LEVEL_STATUS{}", level.setting_suffix()),
+            LevelType::MPD => format!("MPD_LEVEL_STATUS{}", level.level),
+            LevelType::Secret => return LevelStatus::NotCompleted,
+        };
+        self.get(&key)
             .and_then(LevelStatus::parse)
             .unwrap_or_default()
     }
@@ -275,9 +320,48 @@ impl CampaignProgress {
             .unwrap_or(0)
     }
 
-    /// Задать статус уровня.
+    /// Задать статус уровня (`Settings.setLevelStatus`). Как и в Java,
+    /// для секретных уровней ничего не делает.
     pub fn set_level_status(&mut self, level: &CampaignLevel, status: LevelStatus) {
-        self.set(Self::status_key(level), status.as_str());
+        match level.kind {
+            LevelType::Level => {
+                self.set(format!("LEVEL_STATUS{}", level.setting_suffix()), status.as_str());
+            }
+            LevelType::MPD => {
+                self.set(format!("MPD_LEVEL_STATUS{}", level.level), status.as_str());
+            }
+            LevelType::Secret => {}
+        }
+    }
+
+    /// Статус секретного уровня (`Settings.getSecredLevelStatus`), по
+    /// умолчанию `NOT_DISCOVED`. Как и в Java, для не-секретных уровней
+    /// статуса нет.
+    pub fn secret_level_status(&self, level: &CampaignLevel) -> SecretLevelStatus {
+        if level.kind != LevelType::Secret {
+            return SecretLevelStatus::NotDiscovered;
+        }
+        self.get(&Self::secret_status_key(level))
+            .and_then(SecretLevelStatus::parse)
+            .unwrap_or_default()
+    }
+
+    /// Псевдоним [`secret_level_status`](Self::secret_level_status) в стиле
+    /// Java `Settings.getSecredLevelStatus`.
+    pub fn get_secret_level_status(&self, level: &CampaignLevel) -> SecretLevelStatus {
+        self.secret_level_status(level)
+    }
+
+    /// Задать статус секретного уровня (`Settings.setSecredLevelStatus`);
+    /// как в Java, только для уровней типа `Secret`.
+    pub fn set_secret_level_status(
+        &mut self,
+        level: &CampaignLevel,
+        status: SecretLevelStatus,
+    ) {
+        if level.kind == LevelType::Secret {
+            self.set(Self::secret_status_key(level), status.as_str());
+        }
     }
 
     /// Задать число попыток.
@@ -661,6 +745,55 @@ mod tests {
         assert_eq!(progress.level_number(), 0);
         assert_eq!(progress.level_status(&plain_level(1)), LevelStatus::NotCompleted);
         assert_eq!(progress.level_attempts(&plain_level(1)), 0);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn secret_status_uses_java_spelling_and_default() {
+        // Java: NOT_DISCOVED (с опечаткой) — именно так пишется в файл.
+        assert_eq!(SecretLevelStatus::NotDiscovered.as_str(), "NOT_DISCOVED");
+        assert_eq!(
+            SecretLevelStatus::parse("NOT_DISCOVED"),
+            Some(SecretLevelStatus::NotDiscovered)
+        );
+        assert_eq!(
+            SecretLevelStatus::parse("DISCOVERED"),
+            Some(SecretLevelStatus::Discovered)
+        );
+        assert_eq!(
+            SecretLevelStatus::parse("IN_PROGRESS"),
+            Some(SecretLevelStatus::InProgress)
+        );
+        assert_eq!(SecretLevelStatus::parse("COMPLETED"), None);
+    }
+
+    #[test]
+    fn secret_level_status_round_trips() {
+        let path = temp_path("secret-status");
+        let secret = CampaignLevel::new(LevelType::Secret, 1);
+        let mut progress = CampaignProgress::new(&path);
+        assert_eq!(
+            progress.secret_level_status(&secret),
+            SecretLevelStatus::NotDiscovered
+        );
+
+        progress.set_secret_level_status(&secret, SecretLevelStatus::Discovered);
+        assert_eq!(progress.get("SECRET_LEVEL_STATUS1"), Some("DISCOVERED"));
+        progress.set_secret_level_status(&secret, SecretLevelStatus::InProgress);
+        progress.save().unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("SECRET_LEVEL_STATUS1=IN_PROGRESS"));
+        let mut loaded = CampaignProgress::load(&path).unwrap();
+        assert_eq!(
+            loaded.secret_level_status(&secret),
+            SecretLevelStatus::InProgress
+        );
+
+        // У обычных уровней статус секретного не пишется (как в Java).
+        let regular = plain_level(1);
+        loaded.set_secret_level_status(&regular, SecretLevelStatus::Discovered);
+        assert_eq!(loaded.get("SECRET_LEVEL_STATUS1"), Some("IN_PROGRESS"));
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }
