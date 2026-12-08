@@ -563,9 +563,19 @@ fn collect_screens(
             }
             if child.tag == "interact" {
                 if interact.is_none() {
-                    if let Some((k, v)) = child.attrs.iter().next() {
-                        interact = Some((k.clone(), v.clone()));
-                    }
+                    // Nifty: у узла бывает onClick и onSecondaryClick; основное — onClick.
+                    let chosen = child
+                        .attrs
+                        .get("onClick")
+                        .map(|value| ("onClick".to_string(), value.clone()))
+                        .or_else(|| {
+                            child
+                                .attrs
+                                .iter()
+                                .next()
+                                .map(|(key, value)| (key.clone(), value.clone()))
+                        });
+                    interact = chosen;
                 }
                 continue;
             }
@@ -616,9 +626,19 @@ fn convert_node(
     for child in &node.children {
         if child.tag == "interact" {
             if interact.is_none() {
-                if let Some((k, v)) = child.attrs.iter().next() {
-                    interact = Some((k.clone(), v.clone()));
-                }
+                // Nifty: у узла бывает onClick и onSecondaryClick; основное — onClick.
+                let chosen = child
+                    .attrs
+                    .get("onClick")
+                    .map(|value| ("onClick".to_string(), value.clone()))
+                    .or_else(|| {
+                        child
+                            .attrs
+                            .iter()
+                            .next()
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                    });
+                interact = chosen;
             }
             continue;
         }
