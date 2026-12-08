@@ -9,6 +9,7 @@ description = "OpenKeeper-rs: рендер мира (Direct3D 9 — как ор�
 ok-assets = { path = "../ok-assets" }
 ok-core = { path = "../ok-core" }
 ok-game = { path = "../ok-game" }
+ok-audio = { path = "../ok-audio" }
 ok-ui = { path = "../ok-ui" }
 png = "0.18"
 winit = "0.30"

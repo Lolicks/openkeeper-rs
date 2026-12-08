@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use ok_assets::font::FontAsset;
 use ok_assets::kwd::KwdFile;
+use ok_audio::{AudioEngine, SoundHandle, Volumes};
 use ok_ui::{DrawCommand, DrawKind, Screen, UiDocument, UiNode};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
@@ -52,6 +53,22 @@ const KEEPER1_ID: u8 = 3;
 const NO_BRIEFING: &str = "No Briefing available";
 /// Шаблон картинки целей из `MainMenuScreenController.OBJECTIVE_IMAGE_URL`.
 const OBJECTIVE_IMAGE_URL: &str = "Textures/Obj_Shots";
+
+/// Категории звука (`GlobalCategory` в Java).
+const FRONT_END: &str = "FRONT_END";
+const OBJECT_FE_PARCHMENT: &str = "OBJECT_FE_PARCHMENT";
+const ONE_SHOT_ATMOS: &str = "ONE_SHOT_ATMOS";
+const ROOM_HERO_GATE: &str = "ROOM_HERO_GATE";
+
+/// События `FRONT_END`/кнопок (`MainMenu.xml`, `MyControls.xml`).
+const FRONT_END_HOVER: u32 = 0x30F;
+const FRONT_END_CLICK: u32 = 0x30A;
+const FRONT_END_OK: u32 = 0x30D;
+const FRONT_END_BACK: u32 = 0x30E;
+
+/// `ThingSounds.AMBIENT_BED` / `AMBIENT_BED_2` из `FrontEndSounds`.
+const AMBIENT_BED: u32 = 0x2EA;
+const AMBIENT_BED_2: u32 = 0x2EB;
 
 /// Запуск главного меню. Ошибки загрузки логируются, окно не открывается.
 ///
@@ -250,6 +267,10 @@ struct MenuApp {
     pending: Option<CampaignLevel>,
     /// Запущенная дочерняя игра: пока она идёт, окно меню скрыто.
     game: Option<PendingGame>,
+    /// Звуковой движок; `None` — звук недоступен, меню работает молча.
+    audio: Option<AudioEngine>,
+    /// Голоса фонового звукоряда (`FrontEndSounds` в Java).
+    ambient: Vec<SoundHandle>,
 }
 
 /// Дочерний процесс уровня: итог читается после его выхода.
@@ -298,6 +319,19 @@ impl MenuApp {
             .map(|(_, font)| font.clone())
             .collect();
 
+        // Звук меню не критичен: без движка окно и ввод работают как раньше.
+        let audio = match AudioEngine::new(&dk2_root) {
+            Ok(audio) => {
+                // Громкости по умолчанию — те же, что в настройках игры.
+                audio.set_volumes(Volumes::default());
+                Some(audio)
+            }
+            Err(error) => {
+                log::warn!("меню: звук недоступен: {error}");
+                None
+            }
+        };
+
         Some(MenuApp {
             window: None,
             renderer: None,
@@ -324,6 +358,8 @@ impl MenuApp {
             progress: load_progress(),
             pending: None,
             game: None,
+            audio,
+            ambient: Vec::new(),
         })
     }
 
@@ -356,6 +392,70 @@ impl MenuApp {
             Err(error) => log::error!("меню: D3D9 init: {error}"),
         }
         window.request_redraw();
+    }
+
+    /// Голос FRONT_END на новый кликабельный пункт (`onStartHover`).
+    fn play_hover(&self) {
+        if let Some(audio) = &self.audio {
+            audio.play(FRONT_END, FRONT_END_HOVER, None);
+        }
+    }
+
+    /// Клик по UI: пункт `menuText` — FRONT_END 0x30A, кнопки — как
+    /// `MyControls.xml` (OBJECT_FE_PARCHMENT 0x30D/0x30E).
+    fn play_click(&self, action: &str) {
+        let Some(audio) = &self.audio else { return };
+        let (category, event) = match action {
+            "confirmNewCampaign()" | "startLevel(campaign)" => {
+                (OBJECT_FE_PARCHMENT, FRONT_END_OK)
+            }
+            "cancelNewCampaign()" | "cancelLevelSelect()"
+            | "doTransition(252,singlePlayer,274)" => {
+                (OBJECT_FE_PARCHMENT, FRONT_END_BACK)
+            }
+            _ => (FRONT_END, FRONT_END_CLICK),
+        };
+        audio.play(category, event, None);
+    }
+
+    /// `FrontEndSounds.start`: два слоя ONE_SHOT_ATMOS и арка героя.
+    fn start_ambient(&mut self) {
+        if !self.ambient.is_empty() {
+            return;
+        }
+        let Some(audio) = &self.audio else { return };
+        // Оригинал запускает атмосферу дважды — глобальный слой и фронтенд.
+        let handles = [
+            audio.play(ONE_SHOT_ATMOS, AMBIENT_BED, None),
+            audio.play(ONE_SHOT_ATMOS, AMBIENT_BED, None),
+            // Арка прямо перед камерой: обе подложки слышны слушателю.
+            audio.play(ROOM_HERO_GATE, AMBIENT_BED, None),
+            audio.play(ROOM_HERO_GATE, AMBIENT_BED_2, None),
+        ];
+        self.ambient = handles
+            .into_iter()
+            .filter(|handle| !handle.is_none())
+            .collect();
+    }
+
+    /// `FrontEndSounds.stop`.
+    fn stop_ambient(&mut self) {
+        let Some(audio) = &self.audio else {
+            self.ambient.clear();
+            return;
+        };
+        for handle in self.ambient.drain(..) {
+            audio.stop(handle);
+        }
+    }
+
+    /// Выход: снять фоновые голоса и все голоса меню.
+    fn shutdown_audio(&mut self) {
+        self.stop_ambient();
+        let Some(audio) = &self.audio else { return };
+        for category in [FRONT_END, OBJECT_FE_PARCHMENT, ONE_SHOT_ATMOS, ROOM_HERO_GATE] {
+            audio.stop_all(category);
+        }
     }
 
     /// Загрузить 3D-фронтенд ровно один раз и настроить стартовую камеру.
@@ -422,6 +522,8 @@ impl MenuApp {
         if next != self.hovered {
             if let Some(action) = &next {
                 log::debug!("меню: hover {action}");
+                // Повтор на тот же пункт не звучит: сравнение выше.
+                self.play_hover();
             }
             self.hovered = next;
         }
@@ -469,6 +571,8 @@ impl MenuApp {
             screen.hit(position.x as f32, position.y as f32)
         });
         if let Some(action) = action {
+            // Звук клика — до dispatch: смена экрана не должна его обрывать.
+            self.play_click(&action);
             self.dispatch(event_loop, &action);
             return;
         }
@@ -659,6 +763,8 @@ impl MenuApp {
                 if let Some(window) = &self.window {
                     window.set_visible(false);
                 }
+                // На время игры фон меню молчит (Java setEnabled(false)).
+                self.stop_ambient();
                 log::warn!("меню: игра запущена, pid {}", child.id());
                 self.game = Some(PendingGame {
                     child,
@@ -692,6 +798,7 @@ impl MenuApp {
                     let _ = std::fs::remove_file(&game.result_path);
                 }
                 self.show_screen("start");
+                self.start_ambient();
             }
         }
     }
@@ -704,6 +811,8 @@ impl MenuApp {
             window.focus_window();
             window.request_redraw();
         }
+        // Возврат из игры — снова звукоряд меню (Java setEnabled(true)).
+        self.start_ambient();
         let outcome = read_level_outcome(&game.result_path);
         let _ = std::fs::remove_file(&game.result_path);
         match outcome {
@@ -837,6 +946,8 @@ impl ApplicationHandler for MenuApp {
                 ));
                 self.window = Some(window);
                 self.init_renderer();
+                // Старт меню: фон фронтенда включает `FrontEndSounds.start`.
+                self.start_ambient();
             }
             Err(error) => {
                 log::error!("меню: create_window: {error}");
@@ -921,6 +1032,7 @@ impl ApplicationHandler for MenuApp {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         // Страховка для всех путей выхода: не оставлять игру-сироту.
         self.stop_game();
+        self.shutdown_audio();
     }
 }
 

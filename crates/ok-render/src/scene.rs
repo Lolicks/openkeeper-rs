@@ -53,6 +53,16 @@ use ok_game::world::{
     WorldObject, WorldObjectId, FLOOR_HEIGHT, OBJECT_PLUG_ID, OBJECT_PRISON_DOORBAR_ID,
     OBJECT_PRISON_DOOR_ID, TOP_HEIGHT,
 };
+use ok_audio::{AudioEngine, Position, Volumes};
+
+/// `GlobalType.AMBIENCE`: событие категории `AMBIENCE`
+/// (`AmbienceDriver.AMBIENCE_EVENT = 0x155`).
+const AMBIENCE_EVENT: u32 = 0x155;
+/// `SoundState.MUSIC_TRACKS`: трек уровня -> событие категории `MUSIC`.
+/// Трек 2 (событие 344) в данных отсутствует — как в Java.
+const MUSIC_TRACKS: [u32; 4] = [343, 343, 344, 345];
+/// `MusicLevel.SILENT`: в начале уровня музыка тихая, её поднимают бои.
+const MUSIC_LEVEL_SILENT: i32 = 0;
 
 /// Скорости из `PlayerCameraState`.
 const ZOOM_SPEED: f32 = 20.0;
@@ -298,6 +308,8 @@ struct App {
     meshes: Option<MeshCache>,
     renderer: Option<d3d9::Renderer>,
     window: Option<Window>,
+    /// Звук игры: `None`, если архив/устройство недоступны (игра без звука).
+    audio: Option<AudioEngine>,
     scene: Option<Scene>,
     /// Кеш статической геометрии (террейн, комнаты, вода, статичные объекты).
     static_scene: Option<Scene>,
@@ -3772,6 +3784,49 @@ pub(crate) fn append_frontend_models(
 }
 
 impl App {
+    /// Порт `PlayerCameraState`: слушатель — позиция камеры, а при взгляде
+    /// вниз — точка взгляда на полу (`getLookAt`).
+    fn update_audio_listener(&self) {
+        let Some(audio) = &self.audio else { return };
+        let position = if self.camera.dir[1] < -0.01 {
+            let [x, y] = self.camera.look_at_point();
+            Position::new(x, y)
+        } else {
+            Position::new(self.camera.eye[0], self.camera.eye[2])
+        };
+        audio.set_listener(position);
+    }
+
+    /// Порт `SoundState.startLevelBackground` и `AmbienceDriver`: фон уровня
+    /// (`AMBIENCE` 0x155) и трек уровня из `MUSIC_TRACKS`, если он есть.
+    fn start_level_audio(&mut self) {
+        let Some(audio) = &self.audio else { return };
+        // `Main.applySoundSettings`: громкости настроек игры (дефолты Java).
+        audio.set_volumes(Volumes::default());
+        self.update_audio_listener();
+        audio.play("AMBIENCE", AMBIENCE_EVENT, None);
+        // `SoundState.startLevelBackground`: MusicLevel начинается с SILENT,
+        // поэтому интенсивность 0; без события остаётся только ambient.
+        let track = self.kwd.level.as_ref().map_or(0, |level| level.soundtrack);
+        let event = MUSIC_TRACKS
+            .get(track as usize)
+            .copied()
+            .filter(|event| *event != 0);
+        if let Some(event) = event {
+            if audio.play_music(event, MUSIC_LEVEL_SILENT).is_none() {
+                log::warn!("MUSIC event {event} не найден");
+            }
+        }
+    }
+
+    /// Порт `SoundManager.shutdown`/`stopAll`: снять фоновые голоса уровня.
+    /// `AudioEngine::drop` затем шлёт `Shutdown` и глушит остальные голоса.
+    fn stop_level_audio(&mut self) {
+        let Some(audio) = self.audio.take() else { return };
+        audio.stop_all("AMBIENCE");
+        audio.stop_all("MUSIC");
+    }
+
     /// Синхронизировать мигающие тайлы с рендером (`MapViewController.flashTile`).
     /// Источник истины — `TileState::is_flashed`, поэтому пересылаем весь
     /// набор после каждого изменения тайлов (смена размера редка).
@@ -3960,6 +4015,19 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
+        // Звук не критичен: ошибка архива/устройства не мешает рендеру.
+        if self.audio.is_none() {
+            self.audio = match AudioEngine::new(&self.dk2_root) {
+                Ok(audio) => {
+                    audio.set_paused(false);
+                    Some(audio)
+                }
+                Err(error) => {
+                    log::warn!("звук недоступен: {error}");
+                    None
+                }
+            };
+        }
         let attrs = Window::default_attributes()
             .with_title("OpenKeeper-rs")
             .with_inner_size(winit::dpi::LogicalSize::new(960.0, 600.0));
@@ -4065,6 +4133,10 @@ impl ApplicationHandler for App {
                     camera.set_look_at(start);
                     self.camera = camera;
                 }
+                // Вход в уровень: фон, музыка и громкости (если звук есть).
+                if self.world.is_some() {
+                    self.start_level_audio();
+                }
                 self.rebuild_scene();
                 if let Some(w) = self.window.take() {
                     self.init_renderer(&w);
@@ -4160,9 +4232,15 @@ impl ApplicationHandler for App {
                 ..
             } => self.middle_drag = state == ElementState::Pressed,
             WindowEvent::CursorLeft { .. } => self.cursor = None,
-            WindowEvent::Focused(false) => {
-                self.tag_drag.cancel();
-                self.pressed.clear();
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.tag_drag.cancel();
+                    self.pressed.clear();
+                }
+                // Пауза окна: `SoundState.setEnabled` -> `setPaused`.
+                if let Some(audio) = &self.audio {
+                    audio.set_paused(!focused);
+                }
             }
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
                 self.hand_mouse_button(state);
@@ -4199,6 +4277,11 @@ impl ApplicationHandler for App {
         if let Some(w) = &self.window {
             w.request_redraw();
         }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Выход/закрытие: stop_all для фоновых голосов уровня.
+        self.stop_level_audio();
     }
 }
 
@@ -4972,6 +5055,8 @@ impl App {
         self.update_camera_input(dt);
         // Порт `PlayerCameraState.updateEdgeScroll`.
         self.update_edge_scroll(dt);
+        // Слушатель следует за камерой (позиционные голоса — позже).
+        self.update_audio_listener();
 
         let mut logic_advanced = false;
         let mut tiles_changed = false;
@@ -5926,6 +6011,7 @@ pub fn run(
         zoom,
         renderer: None,
         window: None,
+        audio: None,
         scene: None,
         static_scene: None,
         static_phase: (false, false),

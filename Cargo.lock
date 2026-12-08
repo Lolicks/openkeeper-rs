@@ -1059,6 +1059,7 @@ version = "0.1.0"
 dependencies = [
  "log",
  "ok-assets",
+ "ok-audio",
  "ok-core",
  "ok-game",
  "ok-ui",
