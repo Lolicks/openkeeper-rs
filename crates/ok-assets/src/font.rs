@@ -1,10 +1,13 @@
 //! Порт `FontCreator` (`toniarts.openkeeper.tools.convert.FontCreator`) и
 //! части `ConvertFonts`: сборка bitmap-шрифта Nifty/AngelCode (`.fnt` +
-//! страницы глифов) из BF4. Файлы не пишутся — только байты страниц и текст.
+//! страницы глифов) из BF4. Пишется только текст `.fnt`; страницы отдаются
+//! как ARGB/RGBA-данные, а PNG кодирует вызывающий код (в крейте нет
+//! зависимости `png`).
 //!
 //! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use crate::bf4::Bf4File;
 
@@ -159,6 +162,39 @@ impl FontAsset {
             page_file_names,
             image_size: size,
         }
+    }
+
+    /// Записать `.fnt` (UTF-8) в файл. Порт записи `descriptionFileName` из
+    /// `ConvertFonts.handleFontFile` (`Files.newBufferedWriter` с UTF-8,
+    /// `CREATE`/`TRUNCATE_EXISTING`).
+    ///
+    /// PNG-страницы здесь не пишутся: в ok-assets нет зависимости `png`
+    /// (её меняет только интегратор), поэтому кодирование PNG оставлено
+    /// вызывающему коду. Пиксели страниц отдают [`Self::page_pixels`] и
+    /// [`Self::page_rgba`].
+    pub fn write_fnt(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        std::fs::write(path, self.fnt.as_bytes())
+    }
+
+    /// ARGB-пиксели страницы `page` (строками сверху вниз).
+    pub fn page_pixels(&self, page: usize) -> Option<&[u32]> {
+        self.pages.get(page).map(|(_, _, pixels)| pixels.as_slice())
+    }
+
+    /// RGBA-байты страницы `page` для PNG-кодировщика вызывающего кода:
+    /// по 4 байта на пиксель (R, G, B, A), строками сверху вниз.
+    /// Прозрачный индекс 0 (`0x00000000`) → `(0, 0, 0, 0)`, остальные
+    /// палитровые цвета → `(v, v, v, 255)`.
+    pub fn page_rgba(&self, page: usize) -> Option<Vec<u8>> {
+        let (_, _, pixels) = self.pages.get(page)?;
+        let mut out = Vec::with_capacity(pixels.len() * 4);
+        for &argb in pixels {
+            out.push((argb >> 16) as u8); // R
+            out.push((argb >> 8) as u8); // G
+            out.push(argb as u8); // B
+            out.push((argb >> 24) as u8); // A
+        }
+        Some(out)
     }
 }
 
@@ -487,6 +523,112 @@ mod tests {
             Some(("Hero10".to_string(), 10))
         );
         assert_eq!(base_name_from_bf4_file("README.txt"), None);
+    }
+
+    #[test]
+    fn fnt_text_matches_java_byte_for_byte() {
+        // Те же глифы, что в builds_single_page_and_fnt: страница 4x4.
+        let a = entry_bytes('A', 3, 2, &[0x12, 0x30]);
+        let b = entry_bytes('B', 5, 2, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        let asset = FontAsset::from_bf4(&bf4(&[a, b]), 10, "Test10.png").unwrap();
+
+        // Ровно то, что собирает FontCreator: порядок секций, пробелы и
+        // переводы строк (заголовок после символов, но склеен раньше них).
+        let expected = concat!(
+            "info face=\"Test10\" size=10 bold=0 italic=0 unicode=1 stretchH=100 ",
+            "smooth=0 aa=0 padding=0,0,0,0 spacing=1,1 \n",
+            "common lineHeight=2 base=26 scaleW=4 scaleH=4 pages=1 packed=0 \n",
+            "page id=0 file=\"Test10.png\"\n",
+            "chars count=66\n",
+            "char id=65    x=0    y=0    width=3    height=2    xoffset=0    ",
+            "yoffset=0    xadvance=0    page=0    chnl=0\n",
+            "char id=66    x=0    y=2    width=5    height=2    xoffset=0    ",
+            "yoffset=0    xadvance=0    page=0    chnl=0\n",
+        );
+        assert_eq!(asset.fnt, expected);
+    }
+
+    #[test]
+    fn splits_glyphs_across_multiple_pages() {
+        // Пять глифов 2x2: maxHeight 2, totalWidth 10 → area 20, сторона 4.
+        // На страницу 4x4 влезает 4 глифа (2 в ряд, 2 ряда) → вторая страница.
+        let entries: Vec<Vec<u8>> = ['A', 'B', 'C', 'D', 'E']
+            .into_iter()
+            .map(|c| entry_bytes(c, 2, 2, &[0x12, 0x34]))
+            .collect();
+        let asset = FontAsset::from_bf4(&bf4(&entries), 10, "Test10.png").unwrap();
+
+        assert_eq!(asset.image_size, 4);
+        assert_eq!(asset.pages.len(), 2);
+        assert_eq!(
+            asset.page_file_names,
+            vec!["Test10_0.png".to_string(), "Test10_1.png".to_string()]
+        );
+
+        // Координаты упаковки: A(0,0) B(2,0) C(0,2) D(2,2), E уже на новой.
+        let coords: Vec<(u32, u32, u32)> = asset
+            .glyphs
+            .iter()
+            .map(|g| (g.x, g.y, g.page))
+            .collect();
+        assert_eq!(coords, vec![(0, 0, 0), (2, 0, 0), (0, 2, 0), (2, 2, 0), (0, 0, 1)]);
+
+        assert!(asset.fnt.contains("pages=2 packed=0"));
+        assert!(asset.fnt.contains("page id=0 file=\"Test10_0.png\"\n"));
+        assert!(asset.fnt.contains("page id=1 file=\"Test10_1.png\"\n"));
+        // Пустых страниц нет: каждая получила свою порцию глифов.
+        assert_eq!(asset.pages[0].2.iter().filter(|&&p| p != 0).count(), 4 * 4);
+        assert_eq!(asset.pages[1].2.iter().filter(|&&p| p != 0).count(), 4);
+    }
+
+    #[test]
+    fn zero_sized_glyph_is_listed_but_does_not_advance() {
+        // У Z нет изображения: строка char пишется, но x не растёт.
+        let a = entry_bytes('A', 2, 2, &[0x12, 0x34]);
+        let z = entry_bytes('Z', 0, 0, &[]);
+        let asset = FontAsset::from_bf4(&bf4(&[a, z]), 10, "Test10.png").unwrap();
+
+        assert_eq!(asset.glyphs.len(), 2);
+        let gz = asset.glyphs[1];
+        assert_eq!(
+            (gz.character, gz.x, gz.y, gz.width, gz.height, gz.page),
+            ('Z' as u32, 2, 0, 0, 0, 0)
+        );
+        assert_eq!(asset.pages.len(), 1);
+        assert!(asset.fnt.contains(
+            "char id=90    x=2    y=0    width=0    height=0    xoffset=0    \
+             yoffset=0    xadvance=0    page=0    chnl=0\n"
+        ));
+    }
+
+    #[test]
+    fn page_data_is_exposed_as_argb_and_rgba() {
+        let a = entry_bytes('A', 3, 2, &[0x12, 0x30]);
+        let b = entry_bytes('B', 5, 2, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        let asset = FontAsset::from_bf4(&bf4(&[a, b]), 10, "Test10.png").unwrap();
+
+        // Первый пиксель — ниббл 1 (непрозрачный серый 31), (0,3) пуст.
+        assert_eq!(asset.page_pixels(0).unwrap()[0], argb(PALETTE[1]));
+        let rgba = asset.page_rgba(0).unwrap();
+        assert_eq!(rgba.len(), 4 * 4 * 4);
+        assert_eq!(&rgba[0..4], &[PALETTE[1], PALETTE[1], PALETTE[1], 0xFF]);
+        assert_eq!(&rgba[3 * 4..3 * 4 + 4], &[0, 0, 0, 0]);
+
+        // За пределами страниц данных нет.
+        assert!(asset.page_pixels(1).is_none());
+        assert!(asset.page_rgba(1).is_none());
+    }
+
+    #[test]
+    fn write_fnt_writes_utf8_file() {
+        let a = entry_bytes('A', 2, 2, &[0x12, 0x34]);
+        let asset = FontAsset::from_bf4(&bf4(&[a]), 10, "Test10.png").unwrap();
+
+        let path = std::env::temp_dir().join(format!("ok-font-{}.fnt", std::process::id()));
+        asset.write_fnt(&path).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(written, asset.fnt);
+        std::fs::remove_file(&path).ok();
     }
 }
 

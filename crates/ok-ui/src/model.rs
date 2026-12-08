@@ -185,6 +185,18 @@ pub struct Screen {
     pub(crate) checked_values: RefCell<HashMap<String, bool>>,
     /// Выбранный текст выпадающих списков по id.
     pub(crate) drop_down_values: RefCell<HashMap<String, String>>,
+    /// Введённый текст текстовых полей по id.
+    pub(crate) text_values: RefCell<HashMap<String, String>>,
+    /// Позиция каретки текстовых полей по id (в символах).
+    pub(crate) caret_positions: RefCell<HashMap<String, usize>>,
+    /// Выбранная строка таблиц по id (индекс строки).
+    pub(crate) table_selections: RefCell<HashMap<String, usize>>,
+    /// Смещение прокрутки scrollPanel по id: [x, y].
+    pub(crate) scroll_offsets: RefCell<HashMap<String, [f32; 2]>>,
+    /// Предел прокрутки scrollPanel по id (содержимое минус видимая область).
+    pub(crate) scroll_limits: RefCell<HashMap<String, [f32; 2]>>,
+    /// Прямоугольники строк таблиц: (id таблицы, индекс строки, прямоугольник).
+    pub(crate) table_rows: RefCell<Vec<(String, usize, [f32; 4])>>,
 }
 
 impl Screen {
@@ -202,6 +214,12 @@ impl Screen {
             slider_values: RefCell::new(HashMap::new()),
             checked_values: RefCell::new(HashMap::new()),
             drop_down_values: RefCell::new(HashMap::new()),
+            text_values: RefCell::new(HashMap::new()),
+            caret_positions: RefCell::new(HashMap::new()),
+            table_selections: RefCell::new(HashMap::new()),
+            scroll_offsets: RefCell::new(HashMap::new()),
+            scroll_limits: RefCell::new(HashMap::new()),
+            table_rows: RefCell::new(Vec::new()),
         }
     }
 

@@ -242,3 +242,94 @@ fn decode_numeric(ent: &str) -> Option<char> {
     };
     char::from_u32(code)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tags_attributes_and_text() {
+        let node = parse_xml(r#"<panel id="root">привет<image filename="a.png" /></panel>"#)
+            .expect("разбор");
+        assert_eq!(node.tag, "panel");
+        assert_eq!(node.attrs.get("id").map(String::as_str), Some("root"));
+        assert_eq!(node.text, "привет");
+        assert_eq!(node.children.len(), 1);
+        assert_eq!(node.children[0].tag, "image");
+        assert_eq!(
+            node.children[0].attrs.get("filename").map(String::as_str),
+            Some("a.png")
+        );
+    }
+
+    #[test]
+    fn accepts_single_and_double_quoted_attributes() {
+        let node = parse_xml(r#"<a one='1' two="2" three='it"s' four="it's" />"#).expect("разбор");
+        assert_eq!(node.attrs.get("one").map(String::as_str), Some("1"));
+        assert_eq!(node.attrs.get("two").map(String::as_str), Some("2"));
+        assert_eq!(node.attrs.get("three").map(String::as_str), Some("it\"s"));
+        assert_eq!(node.attrs.get("four").map(String::as_str), Some("it's"));
+    }
+
+    #[test]
+    fn self_closing_tag_has_no_children() {
+        let node = parse_xml("<layer/>").expect("разбор");
+        assert_eq!(node.tag, "layer");
+        assert!(node.children.is_empty());
+        assert!(node.text.is_empty());
+    }
+
+    #[test]
+    fn skips_comments_and_keeps_markup_around_them() {
+        let node = parse_xml(
+            "<!-- header --><panel><!-- inside --><text>ok</text><!-- tail --></panel><!-- end -->",
+        )
+        .expect("разбор");
+        assert_eq!(node.tag, "panel");
+        assert_eq!(node.children.len(), 1);
+        assert_eq!(node.children[0].text, "ok");
+    }
+
+    #[test]
+    fn cdata_is_text_without_markup() {
+        let node = parse_xml("<text><![CDATA[a < b & c]]></text>").expect("разбор");
+        assert_eq!(node.text, "a < b & c");
+        assert!(node.children.is_empty());
+    }
+
+    #[test]
+    fn skips_doctype_and_declaration() {
+        let input = "<?xml version=\"1.0\"?>\n<!DOCTYPE nifty [<!ENTITY x \"ignored>\">]>\n<root attr=\"v\">t</root>";
+        let node = parse_xml(input).expect("разбор");
+        assert_eq!(node.tag, "root");
+        assert_eq!(node.attrs.get("attr").map(String::as_str), Some("v"));
+        assert_eq!(node.text, "t");
+    }
+
+    #[test]
+    fn decodes_five_entities_and_numeric_references() {
+        let node = parse_xml(
+            "<a value=\"&amp;&lt;&gt;&quot;&apos;\">&#65;&#x42;&#x43;</a>",
+        )
+        .expect("разбор");
+        assert_eq!(
+            node.attrs.get("value").map(String::as_str),
+            Some("&<>\"'")
+        );
+        assert_eq!(node.text, "ABC");
+    }
+
+    #[test]
+    fn unknown_entity_is_kept_literally() {
+        let node = parse_xml("<a>&unknown; &#x110000;</a>").expect("разбор");
+        assert_eq!(node.text, "&unknown; &#x110000;");
+    }
+
+    #[test]
+    fn mismatched_close_tag_is_an_error() {
+        assert!(parse_xml("<a></b>").is_err());
+        assert!(parse_xml("<a>").is_err());
+        assert!(parse_xml("").is_err());
+        assert!(parse_xml("<!-- only comment -->").is_err());
+    }
+}
