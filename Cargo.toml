@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ok-core",
     "crates/ok-assets",
+    "crates/ok-audio",
     "crates/ok-game",
     "crates/ok-render",
     "crates/ok-app",

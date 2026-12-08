@@ -1,0 +1,749 @@
+//! Разрешение категорий и событий звука через `SFX.map`, `BANK.map` и `*.sdt`.
+//!
+//! Порт `toniarts.openkeeper.game.sound.SoundCategory` / `SoundArchive` /
+//! `SoundEvent` / `SoundEventGroup` / `SoundLink` / `SoundSample`.
+//!
+//! `SFX.map` рантайма разбирает [`crate::category`]; legacy
+//! `ok_assets::sound::SfxMapFile` здесь намеренно не используется. `BANK.map`
+//! читается существующим [`ok_assets::sound::BankMapFile`] — это тот же формат
+//! и он не является legacy-описанием `SFX.map`.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ok_assets::sound::{BankMapFile, SoundType};
+use thiserror::Error;
+
+use crate::category::{self, event_flag, SfxError};
+use crate::mixer::MixCategory;
+
+/// Префикс имён речевых категорий (`SoundCategory.SPEECH_PREFIX`).
+pub const SPEECH_PREFIX: &str = "SPEECH";
+pub const SPEECH_MENTOR: &str = "SPEECH_MENTOR";
+pub const SPEECH_MULTIPLAYER: &str = "SPEECH_MULTIPLAYER";
+pub const SPEECH_HORNY: &str = "SPEECH_HORNY";
+pub const SPEECH_MYPETDUNGEON: &str = "SPEECH_MYPETDUNGEON";
+
+/// Каналы из `SoundManager`: номера битов маски канала категории.
+pub const CHANNEL_MASTER: u8 = 0;
+pub const CHANNEL_MUSIC: u8 = 1;
+pub const CHANNEL_SPEECH: u8 = 2;
+pub const CHANNEL_EFFECTS: u8 = 3;
+
+/// Ошибка загрузки звукового банка.
+#[derive(Error, Debug)]
+pub enum ArchiveError {
+    #[error("sound archive I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Assets(#[from] ok_assets::sound::SoundError),
+    #[error(transparent)]
+    Category(#[from] SfxError),
+    #[error("SDT clip index {index} is out of range (0..{count})")]
+    ClipOutOfRange { index: u32, count: usize },
+    #[error("SDT clip {0} is a BLANK entry")]
+    BlankClip(u32),
+    #[error("SDT clip {0} points past the end of the archive")]
+    TruncatedClip(u32),
+    #[error("SDT clip {0} has an unknown sound type")]
+    UnknownClipFormat(u32),
+}
+
+/// Формат закодированных данных клипа.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipFormat {
+    /// PCM без контейнера (Java добавляет RIFF-заголовок только при экспорте).
+    Wav,
+    /// MPEG-1/2 audio layer 1/2.
+    Mp2,
+}
+
+/// Клип, извлечённый из `*.sdt` по 1-based индексу.
+#[derive(Debug, Clone)]
+pub struct SdtClip {
+    /// Имя клипа из 16-байтного поля записи (с исправленным расширением).
+    pub name: String,
+    /// Данные клипа как они лежат в архиве.
+    pub bytes: Arc<[u8]>,
+    pub format: ClipFormat,
+    pub sample_rate: u32,
+    /// 1 — моно, 2 — стерео.
+    pub channels: u8,
+    pub bits_per_sample: u8,
+    /// Длина декодированного клипа в байтах 16-битного PCM (`nSamples`).
+    pub pcm_bytes: Option<u32>,
+}
+
+/// Запись `*.sdt`: 40-байтный заголовок и абсолютное смещение данных.
+#[derive(Debug, Clone)]
+pub struct SdtFile {
+    data: Arc<[u8]>,
+    entries: Vec<Option<ok_assets::sound::SdtFileEntry>>,
+}
+
+impl SdtFile {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ArchiveError> {
+        let data = std::fs::read(path)?;
+        Self::parse(&data)
+    }
+
+    pub fn parse(data: &[u8]) -> Result<Self, ArchiveError> {
+        let parsed = ok_assets::sound::SdtFile::parse(data)?;
+        Ok(Self {
+            data: Arc::from(data),
+            entries: parsed.entries,
+        })
+    }
+
+    /// Число записей, включая пустые BLANK-слоты.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Все слоты; `None` — BLANK-запись, как `null` в Java.
+    pub fn entries(&self) -> impl Iterator<Item = Option<&ok_assets::sound::SdtFileEntry>> {
+        self.entries.iter().map(Option::as_ref)
+    }
+
+    /// Извлекает клип по 1-based индексу (`SoundArchive` использует 1-based).
+    pub fn read_clip(&self, index: u32) -> Result<SdtClip, ArchiveError> {
+        let slot = index
+            .checked_sub(1)
+            .and_then(|i| self.entries.get(i as usize))
+            .ok_or(ArchiveError::ClipOutOfRange {
+                index,
+                count: self.entries.len(),
+            })?;
+        let entry = slot.as_ref().ok_or(ArchiveError::BlankClip(index))?;
+
+        let start = entry.data_offset as usize;
+        let end = start
+            .checked_add(entry.data_size as usize)
+            .filter(|end| *end <= self.data.len())
+            .ok_or(ArchiveError::TruncatedClip(index))?;
+
+        let (format, channels) = match entry.sound_type {
+            Some(SoundType::WavMono) => (ClipFormat::Wav, 1),
+            Some(SoundType::WavStereo) => (ClipFormat::Wav, 2),
+            Some(SoundType::Mp2Mono) => (ClipFormat::Mp2, 1),
+            Some(SoundType::Mp2Stereo) => (ClipFormat::Mp2, 2),
+            _ => return Err(ArchiveError::UnknownClipFormat(index)),
+        };
+        let name = entry
+            .fixed_file_name()
+            .unwrap_or_else(|_| entry.name.clone());
+
+        Ok(SdtClip {
+            name,
+            bytes: Arc::from(&self.data[start..end]),
+            format,
+            sample_rate: entry.sample_rate as u32,
+            channels,
+            bits_per_sample: entry.bits_per_sample,
+            pcm_bytes: (entry.n_samples > 0).then_some(entry.n_samples),
+        })
+    }
+}
+
+/// Готовый к проигрыванию клип, выбранный из события.
+#[derive(Debug, Clone)]
+pub struct ClipRequest {
+    /// Закодированные данные клипа.
+    pub payload: Arc<[u8]>,
+    /// Формат данных (WAV PCM или MPEG layer 1/2).
+    pub format: ClipFormat,
+    /// Имя клипа для диагностики.
+    pub clip_name: String,
+    /// Частота из заголовка `*.sdt`.
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub bits_per_sample: u8,
+    /// Длина в байтах 16-битного PCM: клипы обрезаются до неё, чтобы
+    /// последовательные сегменты музыки стыковались без щелчков.
+    pub pcm_bytes: Option<u32>,
+    /// Громкость группы (volumeMin..volumeMax), 0..1.
+    pub gain: f32,
+    /// Максимальная слышимость группы в тайлах (`SoundEventGroup.maxDistance`).
+    pub max_distance: f32,
+    /// Голос зациклен (музыка, ambience bed).
+    pub looping: bool,
+    /// Канал громкости.
+    pub category: MixCategory,
+}
+
+impl ClipRequest {
+    /// Представление для [`crate::decoder::decode_clip`].
+    pub fn to_sdt_clip(&self) -> SdtClip {
+        SdtClip {
+            name: self.clip_name.clone(),
+            bytes: self.payload.clone(),
+            format: self.format,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            bits_per_sample: self.bits_per_sample,
+            pcm_bytes: self.pcm_bytes,
+        }
+    }
+}
+
+/// Один клип внутри группы (`SoundSample`).
+#[derive(Debug, Clone)]
+pub struct SoundSample {
+    /// 1-based индекс клипа в архиве.
+    pub clip: u32,
+    /// Накопленный вес для выбора клипа.
+    pub cumulative_weight: i32,
+    /// Длительность в мс для цепочек.
+    pub duration_ms: i32,
+    /// 1-based ссылка на `BANK.map`.
+    pub bank_ref: u16,
+    /// Разрешённый архив клипа.
+    pub archive: Option<Arc<SoundArchive>>,
+}
+
+impl SoundSample {
+    /// 1-based имя клипа, если архив найден.
+    pub fn clip_name(&self) -> Option<&str> {
+        self.archive.as_ref()?.clip_name(self.clip)
+    }
+
+    /// Извлекает данные клипа из `*.sdt`.
+    pub fn read_clip(&self) -> Option<SdtClip> {
+        self.archive.as_ref()?.read_clip(self.clip)
+    }
+}
+
+/// Ссылка на другую группу события (`SoundLink`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoundLink {
+    /// 1-based индекс группы в событии.
+    pub group_index: u16,
+    pub property_min: u8,
+    pub property_max: u8,
+}
+
+impl SoundLink {
+    pub fn matches(&self, property: i32) -> bool {
+        property < 0
+            || (property >= self.property_min as i32 && property <= self.property_max as i32)
+    }
+}
+
+/// Выбираемая группа клипов события (`SoundEventGroup`).
+#[derive(Debug, Clone)]
+pub struct SoundEventGroup {
+    pub volume_min: u8,
+    pub volume_max: u8,
+    pub pitch_min: i8,
+    pub pitch_max: i8,
+    pub delay_min: u16,
+    pub delay_max: u16,
+    pub property_key1: u8,
+    pub property_flags1: u8,
+    pub property_key2: u8,
+    pub property_flags2: u8,
+    pub cumulative_weight: u16,
+    pub max_distance: f32,
+    pub samples: Vec<SoundSample>,
+    pub links: Vec<SoundLink>,
+}
+
+/// Событие категории (`SoundEvent`).
+#[derive(Debug, Clone)]
+pub struct SoundEvent {
+    pub id: u32,
+    pub priority: i32,
+    pub flags: u16,
+    pub groups: Vec<SoundEventGroup>,
+}
+
+impl SoundEvent {
+    /// Группа по 1-based индексу, как `SoundEvent.getGroup`.
+    pub fn group(&self, index1_based: usize) -> Option<&SoundEventGroup> {
+        self.groups.get(index1_based.checked_sub(1)?)
+    }
+
+    pub fn has_property_links(&self) -> bool {
+        self.flags & event_flag::PROPERTY_LINKS != 0
+    }
+
+    pub fn is_deferred(&self) -> bool {
+        self.flags & event_flag::DEFERRED != 0
+    }
+
+    pub fn is_repeating(&self) -> bool {
+        self.flags & event_flag::REPEATING != 0
+    }
+}
+
+/// Одна категория: `SFX.map` и `BANK.map` (`SoundCategory`).
+#[derive(Debug, Clone)]
+pub struct SoundCategory {
+    pub name: String,
+    pub folder: PathBuf,
+    pub channel_mask: u8,
+    pub eax_environment: u16,
+    pub eax_volume: f32,
+    pub eax_decay: f32,
+    pub eax_damping: f32,
+    pub events: BTreeMap<u32, SoundEvent>,
+}
+
+impl SoundCategory {
+    pub fn event(&self, id: u32) -> Option<&SoundEvent> {
+        self.events.get(&id)
+    }
+
+    pub fn has_event(&self, id: u32) -> bool {
+        self.events.contains_key(&id)
+    }
+
+    /// Бит канала выставлен в маске категории.
+    pub fn uses_channel(&self, channel: u8) -> bool {
+        channel < 8 && self.channel_mask & (1 << channel) != 0
+    }
+}
+
+/// Загруженный `*.sdt` с именами клипов (`SoundArchive`).
+#[derive(Debug, Clone)]
+pub struct SoundArchive {
+    pub name: String,
+    pub sdt_path: Option<PathBuf>,
+    /// Разобранный архив, готовый отдавать клипы.
+    pub sdt: Option<Arc<SdtFile>>,
+    /// Имена клипов 0-based; `None` — пустая запись BLANK.
+    pub clip_names: Vec<Option<String>>,
+    /// Длина каждого клипа в байтах 16-битного PCM.
+    pub clip_pcm_bytes: Vec<u32>,
+}
+
+impl SoundArchive {
+    /// Загружает архив по имени из `BANK.map`; ищет `HD.sdt`, затем `HW.sdt`
+    /// относительно `sfx` (`SoundArchive.doLoad`).
+    pub fn load(sfx_root: &Path, archive_name: &str) -> Self {
+        let name = archive_name
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string();
+        let sdt_path = find_sdt_file(sfx_root, &name);
+        let sdt = sdt_path
+            .as_ref()
+            .and_then(|path| SdtFile::open(path).ok())
+            .map(Arc::new);
+
+        let mut clip_names = Vec::new();
+        let mut clip_pcm_bytes = Vec::new();
+        if let Some(archive) = &sdt {
+            for entry in archive.entries() {
+                clip_names.push(entry.and_then(|entry| entry.fixed_file_name().ok()));
+                clip_pcm_bytes.push(entry.map(|entry| entry.n_samples).unwrap_or(0));
+            }
+        }
+
+        Self {
+            name,
+            sdt_path,
+            sdt,
+            clip_names,
+            clip_pcm_bytes,
+        }
+    }
+
+    /// 1-based имя клипа.
+    pub fn clip_name(&self, clip: u32) -> Option<&str> {
+        self.clip_names
+            .get(clip.checked_sub(1)? as usize)?
+            .as_deref()
+    }
+
+    /// 1-based длина клипа в байтах PCM.
+    pub fn clip_pcm_bytes(&self, clip: u32) -> Option<u32> {
+        self.clip_pcm_bytes
+            .get(clip.checked_sub(1)? as usize)
+            .copied()
+    }
+
+    /// 1-based клип из `*.sdt`.
+    pub fn read_clip(&self, clip: u32) -> Option<SdtClip> {
+        self.sdt.as_ref()?.read_clip(clip).ok()
+    }
+
+    pub fn clip_count(&self) -> usize {
+        self.clip_names.len()
+    }
+}
+
+fn find_sdt_file(sfx_root: &Path, archive_name: &str) -> Option<PathBuf> {
+    for part in ["HD.sdt", "HW.sdt"] {
+        let path = sfx_root.join(format!("{archive_name}{part}"));
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Корень звуковых данных и кэш разобранных категорий/архивов.
+#[derive(Debug)]
+pub struct SoundBank {
+    sfx_root: PathBuf,
+    /// Ключ — (useGlobal, имя категории в верхнем регистре).
+    categories: RefCell<HashMap<(bool, String), Option<Arc<SoundCategory>>>>,
+    /// Ключ — имя архива из `BANK.map` в нижнем регистре.
+    archives: RefCell<HashMap<String, Option<Arc<SoundArchive>>>>,
+    rng: Cell<u64>,
+}
+
+impl SoundBank {
+    /// `dk2_root/Data/Sound/sfx`, как `PathUtils.DKII_SFX_FOLDER`.
+    pub fn open(dk2_root: impl AsRef<Path>) -> Result<Self, ArchiveError> {
+        Ok(Self {
+            sfx_root: dk2_root.as_ref().join("Data").join("Sound").join("sfx"),
+            categories: RefCell::new(HashMap::new()),
+            archives: RefCell::new(HashMap::new()),
+            rng: Cell::new(0x9E37_79B9_7F4A_7C15),
+        })
+    }
+
+    pub fn sfx_root(&self) -> &Path {
+        &self.sfx_root
+    }
+
+    /// Категория по имени: SPEECH_* сначала локальная, остальные — сначала
+    /// глобальная (`SoundManager.loadCategory`).
+    pub fn category(&self, name: &str) -> Option<Arc<SoundCategory>> {
+        if name.is_empty() {
+            return None;
+        }
+        let speech = name.to_ascii_uppercase().starts_with(SPEECH_PREFIX);
+        let order: [bool; 2] = if speech { [false, true] } else { [true, false] };
+        for use_global in order {
+            if let Some(category) = self.cached_category(name, use_global) {
+                return Some(category);
+            }
+        }
+        None
+    }
+
+    fn cached_category(&self, name: &str, use_global: bool) -> Option<Arc<SoundCategory>> {
+        let key = (use_global, name.to_ascii_uppercase());
+        if let Some(hit) = self.categories.borrow().get(&key) {
+            return hit.clone();
+        }
+        let loaded = self.parse_category(name, use_global).map(Arc::new);
+        self.categories.borrow_mut().insert(key, loaded.clone());
+        loaded
+    }
+
+    fn parse_category(&self, name: &str, use_global: bool) -> Option<SoundCategory> {
+        let lower = name.to_ascii_lowercase();
+        let folder = if use_global {
+            self.sfx_root.join("Global")
+        } else {
+            self.sfx_root.join(&lower)
+        };
+        let data = std::fs::read(folder.join(format!("{lower}SFX.map"))).ok()?;
+        let map = category::SfxMap::parse(&data).ok()?;
+        if map.events.is_empty() {
+            return None;
+        }
+        let bank = BankMapFile::open(folder.join(format!("{lower}BANK.map"))).ok();
+
+        let category::SfxMap {
+            channel_mask,
+            eax_environment,
+            eax_volume,
+            eax_decay,
+            eax_damping,
+            events: sfx_events,
+            ..
+        } = map;
+
+        let mut events = BTreeMap::new();
+        for (id, sfx_event) in sfx_events {
+            let groups = sfx_event
+                .groups
+                .into_iter()
+                .map(|group| SoundEventGroup {
+                    volume_min: group.volume_min,
+                    volume_max: group.volume_max,
+                    pitch_min: group.pitch_min,
+                    pitch_max: group.pitch_max,
+                    delay_min: group.delay_min,
+                    delay_max: group.delay_max,
+                    property_key1: group.property_key1,
+                    property_flags1: group.property_flags1,
+                    property_key2: group.property_key2,
+                    property_flags2: group.property_flags2,
+                    cumulative_weight: group.cumulative_weight,
+                    max_distance: group.max_distance,
+                    samples: group
+                        .samples
+                        .into_iter()
+                        .map(|sample| SoundSample {
+                            clip: sample.clip,
+                            cumulative_weight: sample.cumulative_weight,
+                            duration_ms: sample.duration_ms,
+                            bank_ref: sample.bank_ref,
+                            archive: self.archive_for(bank.as_ref(), sample.bank_ref),
+                        })
+                        .collect(),
+                    links: group
+                        .links
+                        .into_iter()
+                        .map(|link| SoundLink {
+                            group_index: link.group_index,
+                            property_min: link.property_min,
+                            property_max: link.property_max,
+                        })
+                        .collect(),
+                })
+                .collect();
+            events.insert(
+                id,
+                SoundEvent {
+                    id,
+                    priority: sfx_event.priority,
+                    flags: sfx_event.flags,
+                    groups,
+                },
+            );
+        }
+
+        Some(SoundCategory {
+            name: name.to_string(),
+            folder,
+            channel_mask,
+            eax_environment,
+            eax_volume,
+            eax_decay,
+            eax_damping,
+            events,
+        })
+    }
+
+    fn archive_for(&self, bank: Option<&BankMapFile>, bank_ref: u16) -> Option<Arc<SoundArchive>> {
+        let entry = bank?.entries.get((bank_ref as usize).checked_sub(1)?)?;
+        let key = entry.name.to_ascii_lowercase();
+        if let Some(hit) = self.archives.borrow().get(&key) {
+            return hit.clone();
+        }
+        let archive = Arc::new(SoundArchive::load(&self.sfx_root, &entry.name));
+        self.archives
+            .borrow_mut()
+            .insert(key, Some(archive.clone()));
+        Some(archive)
+    }
+
+    /// Событие `event` категории `category`, с разрешением property-ссылок.
+    pub fn resolve(
+        &self,
+        category_name: &str,
+        event_id: u32,
+        property: i32,
+    ) -> Option<ClipRequest> {
+        let category = self.category(category_name)?;
+        let event = category.events.get(&event_id)?;
+        let group = self.select_group(event, property)?;
+        let sample = self.pick_sample(&group.samples)?;
+        let clip = sample.read_clip()?;
+
+        Some(ClipRequest {
+            payload: clip.bytes,
+            format: clip.format,
+            clip_name: clip.name,
+            sample_rate: clip.sample_rate,
+            channels: clip.channels,
+            bits_per_sample: clip.bits_per_sample,
+            pcm_bytes: clip.pcm_bytes,
+            gain: self.group_gain(group),
+            max_distance: group.max_distance,
+            looping: event.is_repeating(),
+            category: mix_category(category_name),
+        })
+    }
+
+    /// Речь по id события (`SoundManager.playSound` для SPEECH_*).
+    pub fn resolve_speech(&self, id: u32) -> Option<ClipRequest> {
+        self.resolve(SPEECH_MENTOR, id, -1)
+    }
+
+    /// Сегмент музыки по треку и интенсивности 0..100 (`SoundSequencer`).
+    pub fn resolve_music(&self, track: u32, intensity: i32) -> Option<ClipRequest> {
+        self.resolve("MUSIC", track, intensity)
+    }
+
+    /// `SoundEngine.selectGroup`: первичная группа либо группа, достижимая по
+    /// property-ссылкам и подходящая под текущее свойство.
+    fn select_group<'a>(
+        &self,
+        event: &'a SoundEvent,
+        property: i32,
+    ) -> Option<&'a SoundEventGroup> {
+        let primary = event.groups.first()?;
+        if property < 0 || !event.has_property_links() {
+            return Some(primary);
+        }
+
+        // Все группы, достижимые из первичной (primary.resolve()).
+        let mut reachable = vec![false; event.groups.len()];
+        let mut queue = vec![0usize];
+        reachable[0] = true;
+        while let Some(index) = queue.pop() {
+            for link in &event.groups[index].links {
+                if let Some(target) = (link.group_index as usize).checked_sub(1) {
+                    if target < reachable.len() && !reachable[target] {
+                        reachable[target] = true;
+                        queue.push(target);
+                    }
+                }
+            }
+        }
+
+        let candidates: Vec<usize> = event
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(index, group)| {
+                reachable[*index]
+                    && group.links.iter().any(|link| {
+                        link.group_index as usize == index + 1 || link.matches(property)
+                    })
+            })
+            .map(|(index, _)| index)
+            .collect();
+
+        if candidates.is_empty() {
+            return Some(primary);
+        }
+        let chosen = self.pick_index(&candidates, |index| {
+            event.groups[index].cumulative_weight as i32
+        });
+        event.groups.get(chosen)
+    }
+
+    fn pick_sample<'a>(&self, samples: &'a [SoundSample]) -> Option<&'a SoundSample> {
+        if samples.is_empty() {
+            return None;
+        }
+        let indices: Vec<usize> = (0..samples.len()).collect();
+        let index = self.pick_index(&indices, |index| samples[index].cumulative_weight);
+        samples.get(index)
+    }
+
+    /// Взвешенный выбор по схеме DKII: веса — накопленные суммы, общий вес
+    /// равен весу последнего кандидата (`SoundRng.pick`).
+    fn pick_index(&self, candidates: &[usize], weight: impl Fn(usize) -> i32) -> usize {
+        let total = candidates
+            .last()
+            .map(|index| weight(*index).max(0))
+            .unwrap_or(0);
+        if total <= 0 {
+            return candidates[0];
+        }
+        let roll = (self.next_rand() % total as u64) as i32;
+        for candidate in candidates {
+            if roll < weight(*candidate) {
+                return *candidate;
+            }
+        }
+        *candidates.last().unwrap()
+    }
+
+    fn group_gain(&self, group: &SoundEventGroup) -> f32 {
+        let low = group.volume_min as i32 - 100;
+        let high = group.volume_max as i32 - 100;
+        let volume = 100 + self.random_range(low, high);
+        (volume.clamp(0, 127) as f32 / 100.0).clamp(0.0, 1.0)
+    }
+
+    fn random_range(&self, low: i32, high: i32) -> i32 {
+        let span = (high - low + 1).max(1) as u64;
+        low + (self.next_rand() % span) as i32
+    }
+
+    fn next_rand(&self) -> u64 {
+        let mut x = self.rng.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng.set(x);
+        x
+    }
+}
+
+fn mix_category(name: &str) -> MixCategory {
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with(SPEECH_PREFIX) {
+        MixCategory::Voice
+    } else if upper == "MUSIC" {
+        MixCategory::Music
+    } else {
+        MixCategory::Sfx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put_u16(b: &mut Vec<u8>, v: u16) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_u32(b: &mut Vec<u8>, v: u32) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// Минимальный `*.sdt`: одна WAV_MONO-запись с 4 байтами PCM.
+    fn synthetic_sdt() -> Vec<u8> {
+        let mut b = Vec::new();
+        put_u32(&mut b, 1); // count
+        put_u32(&mut b, 8); // entry offset
+        put_u32(&mut b, 40); // header size
+        put_u32(&mut b, 4); // data size
+        let mut name = [0u8; 16];
+        name[..8].copy_from_slice(b"TEST.WAV");
+        b.extend_from_slice(&name);
+        put_u16(&mut b, 22_050);
+        b.push(16); // bits per sample
+        b.push(2); // WavMono
+        put_u32(&mut b, 0);
+        put_u32(&mut b, 4); // nSamples
+        put_u32(&mut b, 0);
+        b.extend_from_slice(&[1, 0, 2, 0]);
+        b
+    }
+
+    #[test]
+    fn reads_a_synthetic_sdt_clip() {
+        let sdt = SdtFile::parse(&synthetic_sdt()).unwrap();
+        let clip = sdt.read_clip(1).unwrap();
+        assert_eq!(clip.name, "TEST.WAV");
+        assert_eq!(clip.format, ClipFormat::Wav);
+        assert_eq!(clip.channels, 1);
+        assert_eq!(clip.bits_per_sample, 16);
+        assert_eq!(clip.sample_rate, 22_050);
+        assert_eq!(clip.pcm_bytes, Some(4));
+        assert_eq!(&*clip.bytes, &[1, 0, 2, 0]);
+    }
+
+    #[test]
+    fn rejects_out_of_range_and_blank_clips() {
+        let sdt = SdtFile::parse(&synthetic_sdt()).unwrap();
+        assert!(matches!(
+            sdt.read_clip(2),
+            Err(ArchiveError::ClipOutOfRange { .. })
+        ));
+        assert!(matches!(
+            sdt.read_clip(0),
+            Err(ArchiveError::ClipOutOfRange { .. })
+        ));
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "ok-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenKeeper-rs: звуковой движок Dungeon Keeper 2 (SFX.map/BANK.map/SDT, микшер, waveOut)"
+
+[dependencies]
+ok-assets = { path = "../ok-assets" }
+symphonia = { version = "0.5.4", default-features = false, features = ["mp1", "mp2"] }
+log = { workspace = true }
+thiserror = { workspace = true }
