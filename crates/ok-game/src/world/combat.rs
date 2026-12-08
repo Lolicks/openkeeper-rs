@@ -19,9 +19,10 @@
 //!
 //! Набор `getSensedEntities` в Java — `HashSet` по `EntityId`; здесь
 //! сущности идут по порядку индекса `PositionSystem` (существа по номеру,
-//! затем объекты, затем двери). От порядка зависят только равные расстояния
-//! в `findThreatLocation`, сценарии их избегают. Набор не кэшируется на такт,
-//! как в Java: позиции внутри логического такта не меняются.
+//! затем объекты, затем двери, затем ловушки). От порядка зависят только
+//! равные расстояния в `findThreatLocation`, сценарии их избегают. Набор не
+//! кэшируется на такт, как в Java: позиции внутри логического такта не
+//! меняются.
 
 use ok_assets::kwd::art::{art_resource_flag, ArtResourceData};
 use ok_assets::kwd::creatures::{animation_type, creature_flag, Creature};
@@ -367,6 +368,9 @@ impl World {
                 kwd.objects.as_ref().and_then(|defs| defs.get(&object.object_id)).is_some_and(|def| def.hp > 0)
             }),
             Sensed::Door(door) => self.door(door).is_none_or(|door| door.health.is_none()),
+            // `TrapSystem.fire` ставит `Threat` только живой ловушке
+            // (`Health` есть, когда `numberOfShots != 0` и она взведена).
+            Sensed::Trap(index) => self.traps[index].health <= 0,
         }
     }
 
@@ -375,10 +379,13 @@ impl World {
         !self.is_entity_incapacitated(kwd, entity)
     }
 
-    /// `getThreat`: компонент `Threat` есть только у существ.
+    /// `getThreat`: компонент `Threat` у существ и ловушек. У ловушки он
+    /// равен `Trap.threat` с момента выстрела до `threatEndTime`
+    /// (`TrapSystem.processTrap` снимает его в `tick_traps`).
     fn entity_threat(&self, entity: Sensed) -> i32 {
         match entity {
             Sensed::Creature(index) => self.creatures[index].threat,
+            Sensed::Trap(index) => self.traps[index].threat,
             _ => 0,
         }
     }
@@ -964,6 +971,7 @@ impl World {
                 position_tile([object.position[0], object.position[2]])
             }
             Sensed::Door(door) => Some(self.door(door)?.point),
+            Sensed::Trap(index) => self.traps[index].point,
         }
     }
 
@@ -1682,5 +1690,59 @@ mod tests {
         let empty_def = _kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
         assert!(!empty.attack_adjacent_door(&_kwd, empty_id, empty_def, 1.0));
         assert_eq!(empty.creatures[empty_id.0].ai_state, None);
+    }
+
+    /// Ловушка, которая только что выстрелила: `TrapSystem.fire` кладёт
+    /// `Threat(threat)` и `threatEndTime`.
+    fn add_threat_trap(world: &mut World, owner: u8, point: (u16, u16), threat: i32, end_time: f64) {
+        world.traps.push(crate::world::WorldTrap {
+            trap_id: 1,
+            owner_id: owner,
+            armed: true,
+            mana_generation: 0,
+            point: Some(point),
+            blueprint: false,
+            hidden: false,
+            health: 100,
+            max_health: 100,
+            health_gain: 0,
+            health_gain_time: None,
+            recharged_time: 0.0,
+            charge_start_time: None,
+            threat,
+            threat_end_time: end_time,
+        });
+    }
+
+    /// Ловушка врага после выстрела ощущается как угроза, и существо бежит
+    /// от её тайла через обычный путь `findThreatLocation`/`flee`.
+    #[test]
+    fn trap_threat_is_sensed_and_makes_creature_flee() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2)]);
+        add_threat_trap(&mut world, 4, (3, 2), 100, 5.0);
+        let us = WorldCreatureId(0);
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+        let mut rng = JavaRandom::new(0);
+
+        assert!(world.sensed_entities(&kwd, us).contains(&Sensed::Trap(0)));
+        assert!(world.should_flee_or_attack(&kwd, us, def, 1.0, &mut rng));
+        assert_eq!(world.creatures[us.0].ai_state, Some(AiState::Flee));
+        assert_eq!(world.find_threat_location(&kwd, us), Some((3, 2)));
+    }
+
+    /// `TrapSystem.processTrap`: по `threatEndTime` `Threat` снимается, и
+    /// ловушка перестаёт пугать.
+    #[test]
+    fn trap_threat_expires_with_end_time() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2)]);
+        add_threat_trap(&mut world, 4, (3, 2), 100, 1.0);
+        let us = WorldCreatureId(0);
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+        let mut rng = JavaRandom::new(0);
+
+        assert!(world.should_flee_or_attack(&kwd, us, def, 0.9, &mut rng));
+        world.tick_traps(&kwd, 1.0);
+        assert_eq!(world.traps()[0].threat, 0);
+        assert!(!world.should_flee_or_attack(&kwd, us, def, 1.0, &mut rng));
     }
 }

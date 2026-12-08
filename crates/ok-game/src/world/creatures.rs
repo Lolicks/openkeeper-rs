@@ -631,7 +631,47 @@ impl World {
             } else {
                 attrs.own_land_health_increase
             };
-            self.creatures.push(WorldCreature {
+            // `Peaceful` получают только расставленные в редакторе существа
+            // без `WILL_FIGHT`; спавн из Graveyard его не добавляет.
+            let peaceful = !corpse && base.flags & thing_creature_flag::WILL_FIGHT == 0;
+            self.push_creature(
+                kwd,
+                def,
+                &base,
+                owner,
+                condition,
+                corpse,
+                peaceful,
+                dies_instantly,
+                attrs,
+                current,
+                maximum,
+                own_land_health_increase,
+            );
+        }
+    }
+
+    /// Общая сборка `WorldCreature` для загрузки (`load_creatures`) и
+    /// внутреннего спавна (`spawn_creature`). Поля повторяют
+    /// `CreaturesController.loadCreature`.
+    #[allow(clippy::too_many_arguments)]
+    fn push_creature(
+        &mut self,
+        kwd: &KwdFile,
+        def: &Creature,
+        base: &CreatureThing,
+        owner: u8,
+        condition: CreatureCondition,
+        corpse: bool,
+        peaceful: bool,
+        dies_instantly: bool,
+        attrs: super::experience::LevelAttributes,
+        current: i32,
+        maximum: i32,
+        own_land_health_increase: i32,
+    ) -> WorldCreatureId {
+        let id = WorldCreatureId(self.creatures.len());
+        self.creatures.push(WorldCreature {
                 creature_id: base.creature_id,
                 owner_id: owner,
                 // `CreaturesController`: `Owner(ownerId, ownerId)`; пленника
@@ -672,7 +712,7 @@ impl World {
                 time_sleep: def.attributes.time_sleep,
                 worker: def.has_flag(creature_flag::IS_WORKER),
                 can_be_picked_up: def.has_flag(creature_flag::CAN_BE_PICKED_UP),
-                peaceful: !corpse && base.flags & thing_creature_flag::WILL_FIGHT == 0,
+                peaceful,
                 research_per_tick: attrs.research_per_tick,
                 mana_gen_prayer: attrs.mana_gen_prayer,
                 mana_generation: if kwd.imp_id == Some(base.creature_id) {
@@ -764,7 +804,54 @@ impl World {
                 attack_door: None,
                 back_off: None,
             });
-        }
+        id
+    }
+
+    /// Порт `CreaturesController.spawnCreature(short, short, int, Vector2f,
+    /// SpawnType.PLACE)`: внутренний спавн существа по определению из KWD.
+    /// `None`, если вида нет в каталоге (`kwdFile.getCreature` вернул бы
+    /// `null`). Как и Java, создаёт здоровое существо нужного уровня без
+    /// золота и триггера; `SpawnType.PLACE` — стоя на полу.
+    ///
+    /// Склепы и точная вместимость Кладбища по-прежнему TODO: в Rust нет
+    /// `GraveyardController.constructObjects`, см. `world/graveyard.rs`.
+    pub(super) fn spawn_creature(
+        &mut self,
+        kwd: &KwdFile,
+        creature_id: u8,
+        owner_id: u8,
+        position: [f32; 2],
+        level: u8,
+    ) -> Option<WorldCreatureId> {
+        let def = kwd.creatures.as_ref()?.get(&creature_id)?;
+        let base = CreatureThing {
+            creature_id,
+            pos_x: position[0] as i32,
+            pos_y: position[1] as i32,
+            level,
+            initial_health: 100,
+            ..CreatureThing::default()
+        };
+        let attrs = super::experience::attributes_at_level(kwd, def, i32::from(level));
+        let maximum = attrs.max_health;
+        let current = maximum * base.initial_health / 100;
+        let own_land_health_increase = attrs.own_land_health_increase;
+        let id = self.push_creature(
+            kwd,
+            def,
+            &base,
+            owner_id,
+            CreatureCondition::Mobile,
+            false,
+            false,
+            false,
+            attrs,
+            current,
+            maximum,
+            own_land_health_increase,
+        );
+        self.creatures[id.0].pose.position = position;
+        Some(id)
     }
 
     /// Поднять принадлежащее игроку живое существо рукой.

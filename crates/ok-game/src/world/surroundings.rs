@@ -19,6 +19,8 @@ pub(super) enum Sensed {
     Creature(usize),
     Object(usize),
     Door(WorldDoorId),
+    /// Ловушка (`WorldTrap`): после выстрела у неё есть `Threat`.
+    Trap(usize),
 }
 
 impl World {
@@ -79,7 +81,13 @@ impl World {
             tiles.contains(&tile).then_some(Sensed::Object(index))
         });
         let doors = tiles.iter().flat_map(|&point| self.doors_at(point).map(|(id, _)| Sensed::Door(id)));
-        creatures.chain(objects).chain(doors).collect()
+        // `TrapSystem.fire` кладёт `Threat` на ловушку с `Position`, поэтому
+        // `PositionSystem` замечает её наравне с прочими сущностями.
+        let traps = self.traps.iter().enumerate().filter_map(|(index, trap)| {
+            let tile = trap.point?;
+            tiles.contains(&tile).then_some(Sensed::Trap(index))
+        });
+        creatures.chain(objects).chain(doors).chain(traps).collect()
     }
 
     pub(super) fn sensed_owner(&self, entity: Sensed) -> Option<u8> {
@@ -87,6 +95,7 @@ impl World {
             Sensed::Creature(index) => Some(self.creatures[index].owner_id),
             Sensed::Object(index) => Some(self.objects[index].as_ref()?.owner_id),
             Sensed::Door(id) => Some(self.door(id)?.owner_id),
+            Sensed::Trap(index) => Some(self.traps[index].owner_id),
         }
     }
 
@@ -103,6 +112,7 @@ impl World {
                     door.owner_id = owner;
                 }
             }
+            Sensed::Trap(index) => self.traps[index].owner_id = owner,
         }
     }
 

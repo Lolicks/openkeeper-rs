@@ -98,6 +98,9 @@ impl World {
         self.tick_defeat(kwd, time);
         // GameLoopManager: DeathSystem после HealthSystem.
         self.tick_death(kwd);
+        // GameLoopManager: GraveyardSystem идёт сразу после DeathSystem
+        // (GameLoopManager.java:156-158) и до остальных систем такта.
+        self.tick_graveyard(kwd);
         self.tick_stored_books();
         // GameLoopManager: ChickenSpawnSystem идёт до CreatureAiSystem
         self.tick_chicken_spawn(kwd, time, tpf, rng);

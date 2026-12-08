@@ -138,13 +138,6 @@ impl LevelSimulation {
                     world.tick_research_logic(kwd, time, tpf, &mut self.room_rng);
                 } else {
                     world.tick_level_logic(kwd, time, tpf, &mut self.room_rng);
-                    // TODO(D-аудит 2): в Java `GraveyardSystem` стоит сразу
-                    // после `DeathSystem` (GameLoopManager.java:156-158). Здесь
-                    // она тикает после всего `tick_level_logic`, поэтому видит
-                    // тела после AI/ловушек/выстрелов. Точный перенос — вызов
-                    // внутри `tick_level_logic` рядом с `tick_death`
-                    // (world/research_work.rs, вне файлов этой правки).
-                    world.tick_graveyard(kwd);
                 }
                 // `GameController.processTick`: после мировой логики идут
                 // лимит времени, таймеры и `TriggerControl.update(tpf)`.

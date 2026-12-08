@@ -13,12 +13,13 @@
 //!   (`CreatureCondition::Dead` с `dead_body_since`), лежащий на тайле
 //!   Кладбища. Импы пока не таскают тела в комнату (U7), поэтому «положено
 //!   в Кладбище» — это «умерло/лежит на его тайле».
-//! - API спавна существ (`CreaturesController.spawnCreature`) не портирован.
-//!   При достижении порога публикуется `GRAVEYARD_VAMPIRE_RISEN` и оставлен
-//!   TODO: когда спавн появится, поднимать `created_creature_id` первого
-//!   уровня у случайного склепа (`OBJECT_CRYPT_ID = 75`) или в центре.
-//! - Склепы (`GraveyardController.constructObjects`) тоже не портированы,
-//!   поэтому вместимость считается как «окружённые тайлы» минус
+//! - `World::spawn_creature` повторяет `CreaturesController.spawnCreature`
+//!   для `SpawnType.PLACE`: вампир поднимается `created_creature_id` первого
+//!   уровня за владельцем у склепа (`OBJECT_CRYPT_ID = 75`) или в центре
+//!   комнаты; событие `GRAVEYARD_VAMPIRE_RISEN` публикуется только при
+//!   успешном спавне.
+//! - Склепы (`GraveyardController.constructObjects`) не портированы, поэтому
+//!   в мире их нет, а вместимость считается как «окружённые тайлы» минус
 //!   `tileCount / TILES_PER_CRYPT`; точная раскладка склепов — TODO.
 
 use std::collections::HashMap;
@@ -34,6 +35,9 @@ use crate::movement::position_tile;
 
 /// `GraveyardController.TILES_PER_CRYPT`.
 const TILES_PER_CRYPT: usize = 10;
+
+/// `GraveyardController.OBJECT_CRYPT_ID`, у которого поднимается вампир.
+const OBJECT_CRYPT_ID: u8 = 75;
 
 /// Порт `GraveyardSystem.StoredCorpse`: тело, лежащее в Кладбище.
 #[derive(Debug, Clone, Copy)]
@@ -195,13 +199,13 @@ impl World {
         vampires >= max_vampires
     }
 
-    /// Порт `GraveyardSystem.raiseVampire`.
+    /// Порт `GraveyardSystem.raiseVampire`: `spawnCreature(createdCreatureId,
+    /// ownerId, 1, location, SpawnType.PLACE)` и событие только при успехе.
     ///
-    /// TODO(U33): `CreaturesController.spawnCreature` в порте отсутствует.
-    /// Когда он появится, здесь нужно создать `created_creature_id` первого
-    /// уровня за `owner_id` у случайного склепа (`OBJECT_CRYPT_ID = 75`) или
-    /// в центре комнаты (`SpawnType.PLACE`), как Java GraveyardSystem.java:
-    /// 160-182.
+    /// Java берёт случайный склеп (`OBJECT_CRYPT_ID = 75`), иначе центр
+    /// комнаты. Склепы в порте не расставляются (`constructObjects` — TODO),
+    /// поэтому на практике используется центр; для нескольких склепов
+    /// выбирается первый, чтобы не добавлять RNG в `GraveyardSystem`.
     fn raise_vampire(&mut self, kwd: &KwdFile, room_index: u32) {
         let Some(room) = self.rooms.get(room_index as usize) else {
             return;
@@ -219,17 +223,41 @@ impl World {
         }
         let owner_id = room.owner_id;
         let room_id = room.room_id;
-        let tile = room
-            .center()
+        let center = room.center();
+        let location = self.crypt_position(room).or_else(|| {
+            let (x, y) = center?;
+            Some([x as f32, y as f32])
+        });
+        let Some(location) = location else {
+            return;
+        };
+        let tile = center
             .and_then(|(x, y)| Some((u16::try_from(x).ok()?, u16::try_from(y).ok()?)))
             .or_else(|| room.coordinates.first().copied());
 
-        // Спавна нет, но владелец всё равно должен узнать о подъёме.
-        self.emit_game_event(
-            GameEvent::new(GameEventType::GraveyardVampireRisen)
-                .about_room(room_index, room_id, tile)
-                .to_player(owner_id),
-        );
+        if self
+            .spawn_creature(kwd, creature_id, owner_id, location, 1)
+            .is_some()
+        {
+            self.emit_game_event(
+                GameEvent::new(GameEventType::GraveyardVampireRisen)
+                    .about_room(room_index, room_id, tile)
+                    .to_player(owner_id),
+            );
+        }
+    }
+
+    /// Склеп (`OBJECT_CRYPT_ID`) на тайле этой Кладбища, если он есть.
+    fn crypt_position(&self, room: &RoomInstance) -> Option<[f32; 2]> {
+        self.objects().find_map(|(_, object)| {
+            if object.object_id != OBJECT_CRYPT_ID {
+                return None;
+            }
+            let tile = position_tile([object.position[0], object.position[2]])?;
+            room.coordinates
+                .contains(&tile)
+                .then_some([object.position[0], object.position[2]])
+        })
     }
 
     /// Порт компонента `GraveyardDecompose` для комнаты (0 — не Кладбище).
@@ -364,6 +392,16 @@ mod tests {
                 ..MiscVariable::default()
             },
         );
+        // Для теста порядка: тело не исчезает в первом же `tick_death`.
+        let decay_id = MiscType::DeadBodyDiesAfterSeconds.value();
+        kwd.vars.variables.insert(
+            decay_id,
+            MiscVariable {
+                variable_id: decay_id,
+                value: 1.0,
+                ..MiscVariable::default()
+            },
+        );
         let world = World::new(&kwd, &[OWNER]).expect("world");
         (kwd, world)
     }
@@ -412,6 +450,86 @@ mod tests {
         assert_eq!(events[0].event_type, GameEventType::GraveyardVampireRisen);
         assert_eq!(events[0].player, Some(OWNER));
         assert_eq!(events[0].entity, Some(super::super::GameEventEntity::Room(0)));
+        // Java создаёт существо через `spawnCreature(SpawnType.PLACE)`.
+        assert_eq!(world.creatures().count(), 2, "вампир поднят");
+        let vampire = world
+            .creatures()
+            .find(|(_, creature)| creature.creature_id == VAMPIRE_CREATURE)
+            .map(|(_, creature)| creature)
+            .expect("vampire");
+        assert_eq!(vampire.owner_id, OWNER);
+        assert_eq!(vampire.level, 1);
+        assert_eq!(vampire.condition, CreatureCondition::Mobile);
+        assert!(vampire.health.is_some(), "PLACE создаёт здоровое существо");
+        assert_eq!(vampire.pose.position, [2.0, 2.0], "центр комнаты без склепов");
+    }
+
+    /// Неудачный `spawnCreature` (нет вида в каталоге) не публикует событие и
+    /// не оставляет вампира; сам API возвращает `None`.
+    #[test]
+    fn vampire_spawn_failure_emits_no_event() {
+        let grave: Vec<(u16, u16)> =
+            (0..6).flat_map(|y| (0..6).map(move |x| (x, y))).collect();
+        let (mut kwd, mut world) = fixture(6, 6, &grave, vec![dead_body(2, 2)], 5.0);
+        kwd.rooms_by_terrain_id
+            .as_mut()
+            .expect("rooms")
+            .get_mut(&GRAVE)
+            .expect("graveyard")
+            .created_creature_id = 99;
+        assert!(
+            world
+                .spawn_creature(&kwd, 99, OWNER, [1.0, 1.0], 1)
+                .is_none(),
+            "неизвестный вид не спавнится"
+        );
+
+        world.tick_graveyard(&kwd);
+        world.creatures[0].removed = true;
+        world.tick_graveyard(&kwd);
+
+        assert_eq!(world.graveyard_decompose(0), 0, "порог съеден");
+        assert_eq!(world.creatures().count(), 1, "вампира нет");
+        assert!(world.take_game_events().is_empty());
+    }
+
+    /// Успешный внутренний спавн создаёт живое существо нужного уровня в
+    /// заданной точке.
+    #[test]
+    fn spawn_creature_places_living_creature() {
+        let (kwd, mut world) = fixture(6, 6, &[(0, 0)], vec![], 5.0);
+        let id = world
+            .spawn_creature(&kwd, VAMPIRE_CREATURE, OWNER, [4.0, 3.0], 1)
+            .expect("vampire spawned");
+        let creature = world.creature(id).expect("creature");
+        assert_eq!(creature.creature_id, VAMPIRE_CREATURE);
+        assert_eq!(creature.owner_id, OWNER);
+        assert_eq!(creature.level, 1);
+        assert_eq!(creature.condition, CreatureCondition::Mobile);
+        assert_eq!(creature.pose.position, [4.0, 3.0]);
+        assert_eq!(creature.health.expect("health").maximum, 100);
+    }
+
+    /// Порт `GameLoopManager`: `GraveyardSystem` тикает сразу после
+    /// `DeathSystem` внутри `tick_level_logic` и видит тело в том же такте.
+    #[test]
+    fn graveyard_runs_inside_level_logic_after_death() {
+        let grave: Vec<(u16, u16)> =
+            (0..6).flat_map(|y| (0..6).map(move |x| (x, y))).collect();
+        let (kwd, mut world) = fixture(6, 6, &grave, vec![dead_body(2, 2)], 5.0);
+        let corpse = world
+            .creatures()
+            .find(|(_, creature)| creature.condition == CreatureCondition::Dead)
+            .map(|(id, _)| id)
+            .expect("corpse");
+        let mut rng = crate::navigation::JavaRandom::new(0);
+
+        world.tick_level_logic(&kwd, 0.0, 1.0 / 30.0, &mut rng);
+
+        assert!(
+            world.stored_corpses.contains_key(&corpse),
+            "GraveyardSystem отработала внутри tick_level_logic"
+        );
     }
 
     /// Пока лимит вампиров достигнут, Кладбище копит дальше и событие не
