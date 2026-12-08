@@ -54,6 +54,82 @@ pub struct DrawCommand {
     pub kind: DrawKind,
 }
 
+/// Объявление собственного контрола (`<controlDefinition name=...>`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ControlDefinition {
+    /// Имя контрола, на которое ссылается `<control name=...>`.
+    pub name: String,
+    /// Стиль контрола (`style`), если задан.
+    pub style: Option<String>,
+    /// Атрибуты самого объявления.
+    pub attrs: HashMap<String, String>,
+    /// Шаблон содержимого контрола; содержит `$param`-подстановки.
+    pub root: UiNode,
+}
+
+impl ControlDefinition {
+    /// Копия шаблона с подстановкой `$param` из атрибутов экземпляра.
+    pub fn instantiate(&self, params: &HashMap<String, String>) -> UiNode {
+        let mut node = self.root.clone();
+        apply_params(&mut node, params);
+        node
+    }
+}
+
+/// Подставляет `$name` в атрибуты, текст и действие узла и его детей.
+pub fn apply_params(node: &mut UiNode, params: &HashMap<String, String>) {
+    for value in node.attrs.values_mut() {
+        *value = expand_params(value.as_str(), params);
+    }
+    if let Some(text) = node.text.as_mut() {
+        *text = expand_params(text.as_str(), params);
+    }
+    if let Some((_, action)) = node.interact.as_mut() {
+        *action = expand_params(action.as_str(), params);
+    }
+    if let Some(id) = node.id.as_mut() {
+        *id = expand_params(id.as_str(), params);
+    }
+    for child in &mut node.children {
+        apply_params(child, params);
+    }
+}
+
+/// Разворачивает `$name` вхождения по таблице параметров.
+pub fn expand_params(text: &str, params: &HashMap<String, String>) -> String {
+    if !text.contains('$') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('$') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos + 1..];
+        let end = tail
+            .char_indices()
+            .take_while(|(_, c)| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .map(|(i, c)| i + c.len_utf8())
+            .last()
+            .unwrap_or(0);
+        if end == 0 {
+            out.push('$');
+            rest = tail;
+            continue;
+        }
+        let key = &tail[..end];
+        match params.get(key) {
+            Some(value) => out.push_str(value),
+            None => {
+                out.push('$');
+                out.push_str(key);
+            }
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Ошибка интерфейса.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiError {
@@ -81,6 +157,13 @@ pub struct UiNode {
     pub interact: Option<(String, String)>,
 }
 
+/// Заменённое изображение узла (для динамики).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ImageOverride {
+    pub texture: String,
+    pub uv: [f32; 4],
+}
+
 /// Экран интерфейса: корневой узел, подписи по id и действия по id.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
@@ -88,6 +171,12 @@ pub struct Screen {
     pub root: UiNode,
     pub(crate) texts: HashMap<String, String>,
     pub actions: HashMap<String, String>,
+    /// Явные переопределения видимости по id (`visible`/`visibleToMouse`).
+    pub(crate) visible: HashMap<String, bool>,
+    /// Явные переопределения изображения по id (текстура и uv).
+    pub(crate) images: HashMap<String, ImageOverride>,
+    /// Прямоугольники всех узлов по id после последней раскладки.
+    pub(crate) rects: RefCell<HashMap<String, [f32; 4]>>,
     /// Прямоугольники интерактивных узлов в порядке отрисовки (z-index).
     pub(crate) hit_rects: RefCell<Vec<([f32; 4], String)>>,
 }
@@ -100,6 +189,9 @@ impl Screen {
             root,
             texts: HashMap::new(),
             actions: HashMap::new(),
+            visible: HashMap::new(),
+            images: HashMap::new(),
+            rects: RefCell::new(HashMap::new()),
             hit_rects: RefCell::new(Vec::new()),
         }
     }
@@ -114,10 +206,60 @@ impl Screen {
         self.texts.get(id).map(String::as_str)
     }
 
+    /// Показывает или скрывает узел (и его поддерево) по id.
+    pub fn set_visible(&mut self, id: &str, visible: bool) {
+        self.visible.insert(id.to_owned(), visible);
+    }
+
+    /// Переопределение видимости: `Some` после [`Screen::set_visible`].
+    pub fn is_visible(&self, id: &str) -> Option<bool> {
+        self.visible.get(id).copied()
+    }
+
+    /// Заменяет изображение узла текстурой и uv (для полос здоровья, иконок).
+    pub fn set_image(&mut self, id: &str, texture: &str, uv: [f32; 4]) {
+        self.images.insert(
+            id.to_owned(),
+            ImageOverride {
+                texture: texture.to_owned(),
+                uv,
+            },
+        );
+    }
+
+    /// Текущее переопределение изображения узла.
+    pub fn image(&self, id: &str) -> Option<(&str, [f32; 4])> {
+        self.images
+            .get(id)
+            .map(|o| (o.texture.as_str(), o.uv))
+    }
+
+    /// Прямоугольник узла после последней раскладки, если узел видим.
+    pub fn rect(&self, id: &str) -> Option<[f32; 4]> {
+        if self.rects.borrow().is_empty() {
+            let _ = self.layout(crate::layout::DEFAULT_W, crate::layout::DEFAULT_H);
+        }
+        self.rects.borrow().get(id).copied()
+    }
+
+    /// Видимость узла с учётом атрибута `visible` и переопределения.
+    pub(crate) fn effective_visible(&self, node: &UiNode) -> bool {
+        if let Some(id) = &node.id {
+            if let Some(visible) = self.visible.get(id) {
+                return *visible;
+            }
+        }
+        node.attrs
+            .get("visible")
+            .map(|v| v.trim() != "false")
+            .unwrap_or(true)
+    }
+
     /// Вычисляет команды отрисовки для области w x h.
     pub fn layout(&self, w: f32, h: f32) -> Vec<DrawCommand> {
-        let (commands, hits) = crate::layout::layout_screen(self, w, h);
+        let (commands, hits, rects) = crate::layout::layout_screen(self, w, h);
         *self.hit_rects.borrow_mut() = hits;
+        *self.rects.borrow_mut() = rects;
         commands
     }
 
@@ -140,6 +282,10 @@ impl Screen {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UiDocument {
     pub screens: Vec<Screen>,
+    /// Объявленные стили по id.
+    pub styles: HashMap<String, HashMap<String, String>>,
+    /// Объявленные контролы (`controlDefinition`) по имени.
+    pub controls: HashMap<String, ControlDefinition>,
 }
 
 impl UiDocument {
@@ -153,16 +299,41 @@ impl UiDocument {
         self.screens.iter_mut().find(|s| s.id == id)
     }
 
+    /// Объявленный контрол по имени (`<controlDefinition name=...>`).
+    pub fn control(&self, name: &str) -> Option<&ControlDefinition> {
+        self.controls.get(name)
+    }
+
+    /// Атрибуты стиля по id (ведущий `#` допускается).
+    pub fn style(&self, id: &str) -> Option<&HashMap<String, String>> {
+        styles_lookup(&self.styles, id)
+    }
+
     /// Разбирает XML-разметку и собирает все экраны документа.
     pub fn parse(xml_text: &str) -> Result<UiDocument, UiError> {
         let root = xml::parse_xml(xml_text)?;
         let mut styles: HashMap<String, HashMap<String, String>> = HashMap::new();
         collect_styles(&root, &mut styles);
         resolve_bases(&mut styles);
+        let mut controls = HashMap::new();
+        collect_controls(&root, &styles, &mut controls);
         let mut screens = Vec::new();
         collect_screens(&root, &styles, &mut screens)?;
-        Ok(UiDocument { screens })
+        Ok(UiDocument {
+            screens,
+            styles,
+            controls,
+        })
     }
+}
+
+/// Ищет стиль по id, допуская ссылку с ведущим `#`.
+fn styles_lookup<'a>(
+    styles: &'a HashMap<String, HashMap<String, String>>,
+    id: &str,
+) -> Option<&'a HashMap<String, String>> {
+    let plain = id.trim_start_matches('#');
+    styles.get(plain).or_else(|| styles.get(id))
 }
 
 /// Собирает объявления `<style id=...>` с их `<attributes>`.
@@ -203,6 +374,51 @@ fn resolve_bases(styles: &mut HashMap<String, HashMap<String, String>>) {
         if !changed {
             break;
         }
+    }
+}
+
+/// Собирает объявления `<controlDefinition>` в таблицу по имени.
+fn collect_controls(
+    node: &xml::XmlNode,
+    styles: &HashMap<String, HashMap<String, String>>,
+    controls: &mut HashMap<String, ControlDefinition>,
+) {
+    if node.tag == "controlDefinition" {
+        if let Some(name) = node.attrs.get("name") {
+            let mut parts = Vec::new();
+            for child in &node.children {
+                if matches!(child.tag.as_str(), "effect" | "interact") {
+                    continue;
+                }
+                if let Ok(part) = convert_node(child, styles) {
+                    parts.push(part);
+                }
+            }
+            let root = if parts.len() == 1 {
+                parts.remove(0)
+            } else {
+                UiNode {
+                    id: node.attrs.get("id").cloned(),
+                    tag: "panel".into(),
+                    attrs: node.attrs.clone(),
+                    children: parts,
+                    text: None,
+                    interact: None,
+                }
+            };
+            controls.insert(
+                name.clone(),
+                ControlDefinition {
+                    name: name.clone(),
+                    style: node.attrs.get("style").cloned(),
+                    attrs: node.attrs.clone(),
+                    root,
+                },
+            );
+        }
+    }
+    for child in &node.children {
+        collect_controls(child, styles, controls);
     }
 }
 
@@ -255,10 +471,18 @@ fn convert_node(
     styles: &HashMap<String, HashMap<String, String>>,
 ) -> Result<UiNode, UiError> {
     let mut attrs = node.attrs.clone();
-    if let Some(style) = node.attrs.get("style").and_then(|s| styles.get(s)) {
-        for (k, v) in style {
-            attrs.entry(k.clone()).or_insert_with(|| v.clone());
+    let merge_style = |name: &str, attrs: &mut HashMap<String, String>| {
+        if let Some(style) = styles_lookup(styles, name) {
+            for (k, v) in style {
+                attrs.entry(k.clone()).or_insert_with(|| v.clone());
+            }
         }
+    };
+    if let Some(style) = node.attrs.get("style") {
+        merge_style(style, &mut attrs);
+    }
+    if let Some(style) = node.attrs.get("textStyle") {
+        merge_style(style, &mut attrs);
     }
     let tag = node.tag.clone();
     let text = attrs
@@ -274,6 +498,9 @@ fn convert_node(
                     interact = Some((k.clone(), v.clone()));
                 }
             }
+            continue;
+        }
+        if child.tag == "effect" {
             continue;
         }
         children.push(convert_node(child, styles)?);

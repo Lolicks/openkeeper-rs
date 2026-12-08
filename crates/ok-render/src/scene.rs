@@ -24,6 +24,8 @@ use crate::d3d9;
 use crate::d3d9::CursorDraw;
 use crate::deform::{self, DeformPins, Deformer, TileShape};
 use crate::effects::{EffectCatalog, EffectSystem, NEUTRAL_PLAYER_ID};
+use crate::hud::HudValues;
+use crate::hud_assets::{HudAssets, HudUiState};
 use crate::mesh_cache::{MeshCache, MeshData, MeshGroup};
 use crate::player_camera::{camera_mode, CameraPreset, CameraSettings, PlayerCamera};
 use crate::room_floor;
@@ -305,6 +307,10 @@ struct App {
     kwd: Arc<KwdFile>,
     dk2_root: std::path::PathBuf,
     textures: Option<TextureCache>,
+    /// Оригинальный HUD из `GameHUD.xml`; `None` — старый `hud_vertices`.
+    hud_assets: Option<HudAssets>,
+    /// Видимость подвижных панелей HUD (правила `PlayerScreenController`).
+    hud_state: HudUiState,
     meshes: Option<MeshCache>,
     renderer: Option<d3d9::Renderer>,
     window: Option<Window>,
@@ -3784,6 +3790,54 @@ pub(crate) fn append_frontend_models(
 }
 
 impl App {
+    /// Загрузить оригинальный HUD или оставить старый `hud_vertices`.
+    ///
+    /// Старый путь форсируется `OK_LEGACY_HUD` (или `OK_HUD_UI=0`); он же
+    /// остаётся fallback, если `GameHUD.xml`/BF4-шрифт/обязательная текстура
+    /// недоступны — с предупреждением в лог.
+    fn init_hud_assets(&mut self) {
+        let force_legacy = std::env::var_os("OK_LEGACY_HUD").is_some()
+            || std::env::var("OK_HUD_UI").map(|v| v == "0").unwrap_or(false);
+        if force_legacy {
+            log::warn!("HUD: старый hud_vertices (OK_LEGACY_HUD/OK_HUD_UI=0)");
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_hud_enabled(true);
+            }
+            return;
+        }
+        match HudAssets::load(&self.dk2_root, self.textures.as_ref()) {
+            Ok(assets) => {
+                log::warn!("HUD: GameHUD.xml, шрифтов {}", assets.fonts.len());
+                self.hud_assets = Some(assets);
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_hud_enabled(false);
+                }
+            }
+            Err(error) => {
+                log::warn!("HUD: {error}; используется старый hud_vertices");
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_hud_enabled(true);
+                }
+            }
+        }
+    }
+
+    /// Команды экрана `hud` на текущий кадр (значения мира + видимость).
+    fn hud_commands(&mut self) -> Option<Vec<ok_ui::DrawCommand>> {
+        let size = self.window.as_ref()?.inner_size();
+        let world = self.world.as_ref()?;
+        let values = HudValues::panel_from_world(world, LOCAL_PLAYER).unwrap_or_default();
+        self.hud_state.battle_visible = values.battles > 0;
+        self.hud_state.call_to_arms_visible = values.call_to_arms_raised;
+        let assets = self.hud_assets.as_mut()?;
+        Some(assets.commands(
+            size.width.max(1) as f32,
+            size.height.max(1) as f32,
+            &values,
+            &self.hud_state,
+        ))
+    }
+
     /// Порт `PlayerCameraState`: слушатель — позиция камеры, а при взгляде
     /// вниз — точка взгляда на полу (`getLookAt`).
     fn update_audio_listener(&self) {
@@ -4058,6 +4112,8 @@ impl ApplicationHandler for App {
                     }
                     Err(e) => log::warn!("TextureCache недоступен: {e}"),
                 }
+                // Оригинальный HUD из GameHUD.xml (или старый hud_vertices).
+                self.init_hud_assets();
                 match MeshCache::open(&self.dk2_root.join("Data").join("Meshes.WAD")) {
                     Ok(m) => self.meshes = Some(m),
                     Err(e) => log::warn!("MeshCache недоступен: {e}"),
@@ -5161,6 +5217,9 @@ impl App {
         // Автоскриншот без событий мыши: `pointer_position` ставит указатель
         // в центр окна (обычный запуск это не затрагивает).
         let render_cursor_position = self.pointer_position().map(|p| [p.x, p.y]);
+        // Оригинальный HUD собираем до заимствования `cursors`/`deformer`:
+        // `hud_commands` берёт &mut self.
+        let ui_hud = self.hud_commands();
         let cursor_draw = render_cursor_position.and_then(|position| {
             let image = self.cursors.load_with_fallback(kind)?;
             Some(CursorDraw {
@@ -5186,18 +5245,38 @@ impl App {
                     log::warn!("upload retry: {e}");
                 }
             }
-            // U22: контур по деформированному рельефу.
-            if let Err(e) = r.render_frame_deformed(
-                &self.camera,
-                scene,
-                self.textures.as_ref(),
-                [0.05, 0.15, 0.05, 1.0],
-                outline,
-                &deform,
-                render_cursor_position,
-                cursor_draw,
-            ) {
-                log::error!("render_frame_deformed: {e}");
+            // U22: контур по деформированному рельефу. Когда оригинальный
+            // HUD загружен, его команды рисуются поверх мира и до курсора.
+            let rendered = if let (Some(commands), Some(ui_textures), Some(assets)) =
+                (ui_hud.as_ref(), self.textures.as_ref(), self.hud_assets.as_ref())
+            {
+                r.render_frame_with_ui_deformed(
+                    &self.camera,
+                    scene,
+                    self.textures.as_ref(),
+                    [0.05, 0.15, 0.05, 1.0],
+                    outline,
+                    &deform,
+                    render_cursor_position,
+                    cursor_draw,
+                    commands,
+                    &assets.fonts,
+                    ui_textures,
+                )
+            } else {
+                r.render_frame_deformed(
+                    &self.camera,
+                    scene,
+                    self.textures.as_ref(),
+                    [0.05, 0.15, 0.05, 1.0],
+                    outline,
+                    &deform,
+                    render_cursor_position,
+                    cursor_draw,
+                )
+            };
+            if let Err(e) = rendered {
+                log::error!("render_frame: {e}");
             }
 
             // Автоскриншот (автономная проверка)
@@ -6005,6 +6084,8 @@ pub fn run(
         kwd,
         dk2_root,
         textures: None,
+        hud_assets: None,
+        hud_state: HudUiState::default(),
         meshes: None,
         shot,
         look,

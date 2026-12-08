@@ -8,8 +8,9 @@
 //!
 //! Здесь нет шрифтов, текстур и D3D9. Модуль отдаёт данные (`HudModel`),
 //! геометрию (`HudLayout`) и простые примитивы (`HudPrimitive`: квад и
-//! текст-плейсхолдер). Интегратор сам решает, чем рисовать квад и каким
-//! шрифтом выводить текст; `scene.rs`/`d3d9.rs` намеренно не изменялись.
+//! текст-плейсхолдер). Оригинальный `GameHUD.xml` собирает `hud_assets`,
+//! `scene.rs` передаёт его команды в `d3d9.rs`; старый геометрический HUD
+//! остаётся fallback (`OK_LEGACY_HUD`).
 //!
 //! Координаты — пиксели окна, начало в левом верхнем углу (как Nifty и
 //! D3D9-экранный слой). Размеры взяты из `GameHUD.xml`:
@@ -1334,6 +1335,36 @@ impl HudValues {
             pay_day_cost,
             pay_day_clock: None,
             creatures: HudCreatures::from_world(world, kwd, player_id),
+            battles: 0,
+            call_to_arms_raised: world
+                .banners()
+                .any(|(_, banner)| banner.owner_id == player_id && banner.is_up()),
+        })
+    }
+
+    /// Только значения верхней панели для оригинального `GameHUD.xml`:
+    /// золото, мана, сердце и день выплаты. Карточки существ и статистика
+    /// не собираются — это дешёвый путь для каждого кадра.
+    pub fn panel_from_world(world: &World, player_id: u8) -> Option<Self> {
+        let keeper = world.keeper(player_id)?;
+        let pay_day_cost = world
+            .creatures()
+            .filter(|(_, creature)| {
+                creature.owner_id == player_id
+                    && !creature.is_imprisoned()
+                    && !creature.is_tortured()
+            })
+            .fold(0i32, |sum, (_, creature)| sum.wrapping_add(creature.pay()));
+        Some(Self {
+            gold: keeper.gold(),
+            mana: keeper.mana(),
+            mana_gain: keeper.mana_gain(),
+            mana_loose: keeper.mana_loose(),
+            heart_health_percent: heart_health_percent(world, player_id),
+            pay_day_days: world.pay_days(player_id),
+            pay_day_cost,
+            pay_day_clock: None,
+            creatures: HudCreatures::default(),
             battles: 0,
             call_to_arms_raised: world
                 .banners()

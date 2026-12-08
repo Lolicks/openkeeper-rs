@@ -1,0 +1,531 @@
+//! Катсцены кампании: речь ментора, название фильма и TGQ-ролик.
+//!
+//! Порт `toniarts.openkeeper.game.state.CutsceneState` и таблицы
+//! `MainMenuScreenController.Cutscene`. Сначала играет речь ментора
+//! (`SPEECH_MENTOR`), затем 2 секунды показывается название ролика
+//! (фаза [`Phase::ReadingDelay`]), затем сам ролик из
+//! `Data/Movies/<click>.TGQ` (фаза [`Phase::Movie`]).
+//!
+//! Плеер не рисует кадры сам: [`CutscenePlayer::current_frame`] отдаёт
+//! пиксели в формате `0xAARRGGBB`, а [`CutscenePlayer::frame_texture_name`]
+//! — постоянное имя для [`crate::tex_cache::TextureCache::put`]. Кадр
+//! декодируется только при его смене (25 fps), поэтому `update` и отрисовка
+//! не тратят время на повторный `TgqFrame::to_rgba`.
+
+use std::path::Path;
+use std::sync::OnceLock;
+
+use ok_assets::tgq::TgqFile;
+use ok_audio::{AudioEngine, SoundHandle};
+
+/// Задержка чтения названия ролика после речи (`POST_SPEECH_READING_DELAY`).
+pub const READING_DELAY_SECONDS: f32 = 2.0;
+
+/// Частота кадров ролика (значение `TgqFile::fps` в Java-эталоне).
+pub const MOVIE_FPS: u32 = 25;
+
+/// Имя текстуры кадра для `TextureCache::put` (постоянное для всех кадров).
+pub const FRAME_TEXTURE_NAME: &str = "cutscene_frame";
+
+/// Подкаталог установки DK2 с роликами (`DKII_MOVIES_FOLDER`).
+const MOVIES_DIR: &str = "Data/Movies";
+
+/// Описание катсцены — порт `MainMenuScreenController.Cutscene`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutsceneDef {
+    /// Номер уровня кампании (0 — Intro, 20 — Outro).
+    pub level: u8,
+    /// Имя кадра списка роликов (`000`..`018`, `Intro`, `Outro`).
+    pub image: String,
+    /// Имя TGQ-файла без расширения (`INTRO`, `CutSceneLevel1`, ...).
+    pub click: String,
+    /// Ключ текста названия (`${menu.77}`, `${speech.1417}`, ...).
+    pub movie: String,
+    /// Номер `miscNNN`, как в Java-таблице; `None` — речи нет.
+    pub speech_id: Option<u16>,
+}
+
+impl CutsceneDef {
+    /// Id события `SPEECH_MENTOR` для [`CutsceneDef::speech_id`].
+    ///
+    /// В Java `CutsceneState` превращает `miscNNN` через
+    /// `MentorType.forMisc`, потому что id событий идут не подряд.
+    pub fn speech_event_id(&self) -> Option<u16> {
+        self.speech_id.and_then(mentor_misc_event_id)
+    }
+}
+
+/// `miscNNN` → id события `SPEECH_MENTOR` (порт `MentorType.forMisc`).
+///
+/// Id не непрерывны: служебная запись `INVLD001` занимает 1293, а первые
+/// 20 реплик начинаются с 1147.
+pub fn mentor_misc_event_id(misc: u16) -> Option<u16> {
+    match misc {
+        1..=20 => Some(1146 + misc),
+        21..=24 => Some(1268 + misc),
+        25..=228 => Some(1269 + misc),
+        _ => None,
+    }
+}
+
+/// Таблица катсцен из `MainMenuScreenController` (порядок и данные эталона).
+fn build_table() -> Vec<CutsceneDef> {
+    fn row(level: u8, image: &str, click: &str, movie: &str, speech: &str) -> CutsceneDef {
+        CutsceneDef {
+            level,
+            image: image.to_string(),
+            click: click.to_string(),
+            movie: movie.to_string(),
+            speech_id: speech.parse().ok(),
+        }
+    }
+
+    vec![
+        row(0, "Intro", "INTRO", "${menu.77}", ""),
+        row(1, "000", "CutSceneLevel1", "${speech.1417}", "149"),
+        row(2, "001", "CutSceneLevel2", "${speech.1439}", "171"),
+        row(3, "002", "CutSceneLevel3", "${speech.1435}", "165"),
+        row(4, "003", "CutSceneLevel4", "${speech.1445}", "177"),
+        row(5, "004", "CutSceneLevel5", "${speech.1428}", "160"),
+        row(6, "005", "CutSceneLevel6", "${speech.1426}", "158"),
+        row(7, "006", "CutSceneLevel7", "${speech.1430}", "162"),
+        row(8, "007", "CutSceneLevel8", "${speech.1432}", "164"),
+        row(9, "008", "CutSceneLevel9", "${speech.1441}", "173"),
+        row(10, "009", "CutSceneLevel10", "${speech.1431}", "163"),
+        row(11, "010", "CutSceneLevel11", "${speech.1433}", "167"),
+        row(12, "011", "CutSceneLevel12", "${speech.1419}", "151"),
+        row(13, "012", "CutSceneLevel13", "${speech.1414}", "146"),
+        row(14, "013", "CutSceneLevel14", "${speech.1437}", "169"),
+        row(15, "014", "CutSceneLevel15", "${speech.1416}", "148"),
+        row(16, "015", "CutSceneLevel16", "${speech.1420}", "152"),
+        row(17, "016", "CutSceneLevel17", "${speech.1421}", "153"),
+        row(18, "017", "CutSceneLevel18", "${speech.1443}", "175"),
+        row(19, "018", "CutSceneLevel19", "${speech.1422}", "154"),
+        row(20, "Outro", "Outro", "${menu.2843}", ""),
+    ]
+}
+
+/// Все катсцены (порт `CUTSCENES`).
+pub fn cutscenes() -> &'static [CutsceneDef] {
+    static TABLE: OnceLock<Vec<CutsceneDef>> = OnceLock::new();
+    TABLE.get_or_init(build_table)
+}
+
+/// Катсцена уровня, если она есть (`getCutscene`).
+pub fn cutscene(level: u8) -> Option<&'static CutsceneDef> {
+    cutscenes().iter().find(|def| def.level == level)
+}
+
+/// Фаза проигрывания катсцены.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Идёт речь ментора: ждём окончания или известной длительности.
+    Speech,
+    /// Пауза на чтение названия ролика (2 секунды).
+    ReadingDelay,
+    /// Проигрывается TGQ-ролик.
+    Movie,
+    /// Всё закончено, плеер можно убирать.
+    Done,
+}
+
+/// Декодированный кадр с индексом для кэша «только при смене».
+struct CachedFrame {
+    index: usize,
+    width: u32,
+    height: u32,
+    pixels: Vec<u32>,
+}
+
+/// Проигрыватель одной катсцены.
+pub struct CutscenePlayer {
+    def: CutsceneDef,
+    phase: Phase,
+    movie: Option<TgqFile>,
+    /// Речь реально запущена через [`AudioEngine::play_speech`].
+    speech_started: bool,
+    /// Внешний сигнал «речь закончилась».
+    speech_done: bool,
+    speech_elapsed: f32,
+    speech_duration: Option<f32>,
+    speech_handle: SoundHandle,
+    reading_elapsed: f32,
+    movie_elapsed: f32,
+    frame_cache: Option<CachedFrame>,
+}
+
+impl CutscenePlayer {
+    /// Плеер без ролика и без звука (тесты, а также сцена без TGQ).
+    ///
+    /// Если у катсцены есть речь, первая фаза — [`Phase::Speech`]; так как
+    /// звук не запущен, первый `update` сразу переведёт в
+    /// [`Phase::ReadingDelay`] (аудио нет).
+    pub fn new(def: CutsceneDef) -> Self {
+        let phase = if def.speech_id.is_some() {
+            Phase::Speech
+        } else {
+            Phase::ReadingDelay
+        };
+        Self {
+            def,
+            phase,
+            movie: None,
+            speech_started: false,
+            speech_done: false,
+            speech_elapsed: 0.0,
+            speech_duration: None,
+            speech_handle: SoundHandle::NONE,
+            reading_elapsed: 0.0,
+            movie_elapsed: 0.0,
+            frame_cache: None,
+        }
+    }
+
+    /// Загружает `Data/Movies/<click>.TGQ` и запускает речь, если есть звук.
+    ///
+    /// Отсутствующий или битый ролик не ошибка: как в Java-эталоне, пишет
+    /// предупреждение в лог, и после задержки плеер сразу переходит в
+    /// [`Phase::Done`].
+    pub fn open(
+        dk2_root: impl AsRef<Path>,
+        def: CutsceneDef,
+        audio: Option<&AudioEngine>,
+    ) -> Self {
+        let movie = load_movie(dk2_root.as_ref(), &def.click);
+        let mut player = Self::new(def);
+        player.movie = movie;
+        player.start_speech(audio);
+        player
+    }
+
+    /// Описание катсцены.
+    pub fn def(&self) -> &CutsceneDef {
+        &self.def
+    }
+
+    /// Текущая фаза.
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// Завершена ли катсцена.
+    pub fn is_done(&self) -> bool {
+        self.phase == Phase::Done
+    }
+
+    /// Handle запущенной речи (`SoundHandle::NONE`, если речи нет).
+    pub fn speech_handle(&self) -> SoundHandle {
+        self.speech_handle
+    }
+
+    /// Продолжительность ролика в секундах (0, если ролика нет).
+    pub fn movie_duration(&self) -> f32 {
+        let Some(movie) = &self.movie else {
+            return 0.0;
+        };
+        let fps = movie.fps.max(1) as f32;
+        movie.video_frames.len() as f32 / fps
+    }
+
+    /// Сообщает плееру, что речь закончилась (внешний флаг).
+    pub fn finish_speech(&mut self) {
+        self.speech_done = true;
+        if self.phase == Phase::Speech {
+            self.begin_reading();
+        }
+    }
+
+    /// Ограничивает ожидание речи известной длительностью клипа.
+    pub fn set_speech_duration(&mut self, seconds: f32) {
+        self.speech_duration = Some(seconds.max(0.0));
+        self.speech_elapsed = 0.0;
+    }
+
+    /// Пропуск катсцены: сразу в [`Phase::Done`].
+    pub fn skip(&mut self) {
+        self.finish();
+    }
+
+    /// Продвигает таймлайн на `dt` секунд.
+    pub fn update(&mut self, dt: f32) {
+        let dt = dt.max(0.0);
+        match self.phase {
+            Phase::Speech => {
+                if !self.speech_started || self.speech_done {
+                    // Аудио нет (или оно уже закончилось) — сразу к названию.
+                    self.begin_reading();
+                    return;
+                }
+                if let Some(duration) = self.speech_duration {
+                    self.speech_elapsed += dt;
+                    if self.speech_elapsed >= duration {
+                        self.begin_reading();
+                    }
+                }
+            }
+            Phase::ReadingDelay => {
+                self.reading_elapsed += dt;
+                if self.reading_elapsed >= READING_DELAY_SECONDS {
+                    self.begin_movie();
+                }
+            }
+            Phase::Movie => {
+                self.movie_elapsed += dt;
+                let duration = self.movie_duration();
+                if duration <= 0.0 || self.movie_elapsed >= duration {
+                    self.finish();
+                }
+            }
+            Phase::Done => {}
+        }
+    }
+
+    /// Имя текстуры кадра для `TextureCache::put` (фиксированное).
+    pub fn frame_texture_name(&self) -> &'static str {
+        FRAME_TEXTURE_NAME
+    }
+
+    fn start_speech(&mut self, audio: Option<&AudioEngine>) {
+        let Some(event_id) = self.def.speech_event_id() else {
+            self.begin_reading();
+            return;
+        };
+        let Some(audio) = audio else {
+            self.begin_reading();
+            return;
+        };
+        let handle = audio.play_speech(event_id as u32);
+        if handle.is_none() {
+            self.begin_reading();
+        } else {
+            self.speech_handle = handle;
+            self.speech_started = true;
+            self.phase = Phase::Speech;
+        }
+    }
+
+    fn begin_reading(&mut self) {
+        self.phase = Phase::ReadingDelay;
+        self.reading_elapsed = 0.0;
+    }
+
+    fn begin_movie(&mut self) {
+        self.movie_elapsed = 0.0;
+        self.frame_cache = None;
+        if self.movie_duration() <= 0.0 {
+            self.finish();
+        } else {
+            self.phase = Phase::Movie;
+        }
+    }
+
+    fn finish(&mut self) {
+        self.phase = Phase::Done;
+    }
+}
+
+impl CutscenePlayer {
+    /// Индекс текущего кадра ролика (по 25 fps); `None` вне фазы ролика.
+    pub fn current_frame_index(&self) -> Option<usize> {
+        if self.phase != Phase::Movie {
+            return None;
+        }
+        let movie = self.movie.as_ref()?;
+        if movie.video_frames.is_empty() {
+            return None;
+        }
+        let fps = movie.fps.max(1) as f32;
+        let index = (self.movie_elapsed * fps) as usize;
+        Some(index.min(movie.video_frames.len() - 1))
+    }
+
+    /// Кадр ролика `(ширина, высота, пиксели 0xAARRGGBB)`.
+    ///
+    /// `TgqFrame::to_rgba` вызывается только когда индекс кадра меняется;
+    /// повторный вызов в том же кадре возвращает кэш. Вне [`Phase::Movie`]
+    /// (чёрный экран речи/названия) возвращает `None`.
+    pub fn current_frame(&mut self) -> Option<(u32, u32, Vec<u32>)> {
+        let index = self.current_frame_index()?;
+        if let Some(cached) = &self.frame_cache {
+            if cached.index == index {
+                return Some((cached.width, cached.height, cached.pixels.clone()));
+            }
+        }
+        let (width, height, rgba) = {
+            let movie = self.movie.as_ref()?;
+            let frame = movie.video_frames.get(index)?;
+            (frame.width(), frame.height(), frame.to_rgba())
+        };
+        let pixels = rgba_to_argb(&rgba);
+        self.frame_cache = Some(CachedFrame {
+            index,
+            width,
+            height,
+            pixels: pixels.clone(),
+        });
+        Some((width, height, pixels))
+    }
+}
+
+/// RGBA8 от `TgqFrame::to_rgba` → упакованные `0xAARRGGBB` для кеша текстур.
+fn rgba_to_argb(rgba: &[u8]) -> Vec<u32> {
+    rgba.chunks_exact(4)
+        .map(|p| {
+            ((p[3] as u32) << 24)
+                | ((p[0] as u32) << 16)
+                | ((p[1] as u32) << 8)
+                | p[2] as u32
+        })
+        .collect()
+}
+
+/// Чтение и разбор TGQ; `None` — ролика нет или он повреждён.
+fn load_movie(dk2_root: &Path, click: &str) -> Option<TgqFile> {
+    let path = dk2_root
+        .join(MOVIES_DIR)
+        .join(format!("{click}.TGQ"));
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            log::warn!("cutscene {click}: не удалось прочитать {}: {error}", path.display());
+            return None;
+        }
+    };
+    match TgqFile::parse(&bytes) {
+        Ok(movie) => Some(movie),
+        Err(error) => {
+            log::warn!("cutscene {click}: ошибка TGQ {}: {error}", path.display());
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn def(level: u8, speech: Option<u16>) -> CutsceneDef {
+        CutsceneDef {
+            level,
+            image: "000".to_string(),
+            click: "TestMovie".to_string(),
+            movie: "${menu.1}".to_string(),
+            speech_id: speech,
+        }
+    }
+
+    #[test]
+    fn table_matches_java_reference() {
+        let table = cutscenes();
+        assert_eq!(table.len(), 21);
+        for (index, entry) in table.iter().enumerate() {
+            assert_eq!(entry.level as usize, index);
+        }
+
+        let intro = cutscene(0).unwrap();
+        assert_eq!(intro.image, "Intro");
+        assert_eq!(intro.click, "INTRO");
+        assert_eq!(intro.movie, "${menu.77}");
+        assert_eq!(intro.speech_id, None);
+
+        let first = cutscene(1).unwrap();
+        assert_eq!(first.image, "000");
+        assert_eq!(first.click, "CutSceneLevel1");
+        assert_eq!(first.movie, "${speech.1417}");
+        assert_eq!(first.speech_id, Some(149));
+        assert_eq!(first.speech_event_id(), Some(1418));
+
+        let last_level = cutscene(19).unwrap();
+        assert_eq!(last_level.click, "CutSceneLevel19");
+        assert_eq!(last_level.speech_event_id(), Some(1423));
+
+        let outro = cutscene(20).unwrap();
+        assert_eq!(outro.image, "Outro");
+        assert_eq!(outro.click, "Outro");
+        assert_eq!(outro.speech_id, None);
+
+        assert_eq!(cutscene(21), None);
+    }
+
+    #[test]
+    fn misc_mapping_skips_invalid_slot() {
+        assert_eq!(mentor_misc_event_id(1), Some(1147));
+        assert_eq!(mentor_misc_event_id(20), Some(1166));
+        assert_eq!(mentor_misc_event_id(21), Some(1289));
+        assert_eq!(mentor_misc_event_id(24), Some(1292));
+        assert_eq!(mentor_misc_event_id(25), Some(1294));
+        assert_eq!(mentor_misc_event_id(145), Some(1414));
+        assert_eq!(mentor_misc_event_id(228), Some(1497));
+        assert_eq!(mentor_misc_event_id(0), None);
+        assert_eq!(mentor_misc_event_id(229), None);
+    }
+
+    #[test]
+    fn reading_delay_precedes_movie_and_finishes_without_tgq() {
+        let mut player = CutscenePlayer::new(def(1, None));
+        assert_eq!(player.phase(), Phase::ReadingDelay);
+        player.update(1.9);
+        assert_eq!(player.phase(), Phase::ReadingDelay);
+        assert!(player.current_frame().is_none());
+        player.update(0.2);
+        assert_eq!(player.phase(), Phase::Done);
+        player.update(10.0);
+        assert_eq!(player.phase(), Phase::Done);
+    }
+
+    #[test]
+    fn speech_without_audio_goes_to_reading_delay() {
+        let mut player = CutscenePlayer::new(def(1, Some(149)));
+        assert_eq!(player.phase(), Phase::Speech);
+        player.update(0.016);
+        assert_eq!(player.phase(), Phase::ReadingDelay);
+        player.update(2.0);
+        assert_eq!(player.phase(), Phase::Done);
+    }
+
+    #[test]
+    fn speech_waits_for_flag_or_duration() {
+        let mut player = CutscenePlayer::new(def(1, Some(149)));
+        player.speech_started = true;
+        player.update(30.0);
+        assert_eq!(player.phase(), Phase::Speech);
+        player.finish_speech();
+        assert_eq!(player.phase(), Phase::ReadingDelay);
+
+        let mut timed = CutscenePlayer::new(def(2, Some(171)));
+        timed.speech_started = true;
+        timed.set_speech_duration(3.0);
+        timed.update(1.0);
+        assert_eq!(timed.phase(), Phase::Speech);
+        timed.update(2.0);
+        assert_eq!(timed.phase(), Phase::ReadingDelay);
+    }
+
+    #[test]
+    fn skip_finishes_from_any_phase() {
+        let mut player = CutscenePlayer::new(def(1, None));
+        player.skip();
+        assert!(player.is_done());
+        assert_eq!(player.current_frame(), None);
+        player.skip();
+        assert!(player.is_done());
+
+        let mut waiting = CutscenePlayer::new(def(1, Some(149)));
+        waiting.speech_started = true;
+        waiting.skip();
+        assert!(waiting.is_done());
+    }
+
+    #[test]
+    fn fixed_frame_texture_name() {
+        let player = CutscenePlayer::new(def(1, None));
+        assert_eq!(player.frame_texture_name(), FRAME_TEXTURE_NAME);
+        assert_eq!(player.frame_texture_name(), "cutscene_frame");
+    }
+
+    #[test]
+    fn rgba_packing_is_argb() {
+        assert_eq!(rgba_to_argb(&[255, 0, 0, 255]), vec![0xFFFF_0000]);
+        assert_eq!(rgba_to_argb(&[0, 255, 0, 128]), vec![0x8000_FF00]);
+    }
+}

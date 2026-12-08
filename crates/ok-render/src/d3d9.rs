@@ -864,6 +864,44 @@ impl Renderer {
         )
     }
 
+    /// Кадр с экранным UI и деформацией контура по рельефу.
+    ///
+    /// Это `render_frame_with_ui` + порт `TerrainDeformer.deform`, который
+    /// использует сцена мира: HUD-команды рисуются поверх мира, курсор —
+    /// последним. Нужен, чтобы переход на оригинальный `GameHUD.xml` не
+    /// терял деформированный контур выделения.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame_with_ui_deformed(
+        &mut self,
+        camera: &crate::player_camera::PlayerCamera,
+        scene: &Scene,
+        textures: Option<&crate::tex_cache::TextureCache>,
+        clear: [f32; 4],
+        outline: Option<SelectionOutline>,
+        deform: &dyn Fn([f32; 3]) -> [f32; 3],
+        cursor_position: Option<[f64; 2]>,
+        cursor_image: Option<CursorDraw<'_>>,
+        ui_commands: &[ok_ui::DrawCommand],
+        ui_fonts: &[FontAsset],
+        ui_textures: &crate::tex_cache::TextureCache,
+    ) -> Result<(), String> {
+        self.render_frame_impl(
+            camera,
+            scene,
+            textures,
+            clear,
+            outline,
+            Some(deform),
+            cursor_position,
+            cursor_image,
+            Some(UiFrame {
+                commands: ui_commands,
+                fonts: ui_fonts,
+                textures: ui_textures,
+            }),
+        )
+    }
+
     fn render_frame_impl(
         &mut self,
         camera: &crate::player_camera::PlayerCamera,
@@ -1309,6 +1347,14 @@ impl Renderer {
     ) -> Result<(), String> {
         let device = self.device.clone().ok_or("no device")?;
         self.draw_ui_device(&device, commands, fonts, textures)
+    }
+
+    /// Пометить D3D-текстуру устаревшей: следующий кадр загрузит её заново.
+    ///
+    /// `ensure_texture` кеширует текстуры по имени, поэтому кадры видео с
+    /// постоянным именем нужно явно перезаливать (`TextureCache::put`).
+    pub fn invalidate_texture(&self, name: &str) {
+        self.textures.borrow_mut().remove(name);
     }
 
     /// Общая отрисовка UI с уже полученным устройством.

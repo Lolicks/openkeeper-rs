@@ -29,6 +29,7 @@ use crate::campaign::{
     CampaignLevel, CampaignProgress, LevelStatus, LevelType, SecretLevelStatus, LAST_LEVEL,
 };
 use crate::cursor::{CursorKind, CursorManager};
+use crate::cutscene::{self, CutsceneDef, CutscenePlayer, Phase};
 use crate::d3d9::{self, CursorDraw};
 use crate::frontend::Frontend;
 use crate::menu_assets::MenuAssets;
@@ -45,6 +46,8 @@ const LOGO_TEXTURE: &str = "Textures/Logo.png";
 const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// Экран брифинга перед запуском кампанейного уровня.
 const BRIEFING_SCREEN: &str = "briefing";
+/// Чёрный экран катсцены: название ролика, затем сам ролик.
+const CUTSCENE_SCREEN: &str = "cutscene";
 /// Экран 3D-карты кампании (выбор уровня).
 const SELECT_SCREEN: &str = "selectCampaignLevel";
 /// ID локального игрока (`Player.KEEPER1_ID`) — стартовая камера.
@@ -264,6 +267,18 @@ struct MenuApp {
     audio: Option<AudioEngine>,
     /// Голоса фонового звукоряда (`FrontEndSounds` в Java).
     ambient: Vec<SoundHandle>,
+    /// Играющая катсцена (порт `CutsceneState`); `None` — её нет.
+    cutscene: Option<CutscenePlayer>,
+    /// Момент прошлого обновления катсцены (для `dt`).
+    cutscene_last: Instant,
+    /// После катсцены показать дебрифинг победы (иначе — `start`).
+    cutscene_to_debriefing: bool,
+    /// Индекс уже загруженного в кеш кадра ролика.
+    cutscene_frame: Option<usize>,
+    /// Размер последнего загруженного кадра для letterbox.
+    cutscene_frame_size: Option<(u32, u32)>,
+    /// Очередь следующих роликов intro (`BullfrogIntro.tgq` -> `INTRO.TGQ`).
+    cutscene_queue: Vec<CutsceneDef>,
 }
 
 /// Дочерний процесс уровня: итог читается после его выхода.
@@ -353,6 +368,12 @@ impl MenuApp {
             game: None,
             audio,
             ambient: Vec::new(),
+            cutscene: None,
+            cutscene_last: Instant::now(),
+            cutscene_to_debriefing: false,
+            cutscene_frame: None,
+            cutscene_frame_size: None,
+            cutscene_queue: Vec::new(),
         })
     }
 
@@ -449,6 +470,134 @@ impl MenuApp {
         for category in [FRONT_END, OBJECT_FE_PARCHMENT, ONE_SHOT_ATMOS, ROOM_HERO_GATE] {
             audio.stop_all(category);
         }
+    }
+
+    /// Запустить катсцену (порт `playLevelWonCutscene` + `showCutscene`).
+    ///
+    /// Чёрный экран `cutscene` получает название ролика из `Text.str`,
+    /// речь ментора и TGQ-ролик играет [`CutscenePlayer`]. Звукоряд меню
+    /// умолкает на время катсцены (Java отключает `FrontEndSounds`).
+    fn start_cutscene(&mut self, def: CutsceneDef, to_debriefing: bool) {
+        if self.doc.screen(CUTSCENE_SCREEN).is_none() {
+            log::warn!("меню: в MainMenu.xml нет экрана cutscene");
+            if to_debriefing {
+                self.show_debriefing(true);
+            } else {
+                self.show_screen("start");
+            }
+            return;
+        }
+        log::warn!(
+            "меню: катсцена {} (уровень {})",
+            def.click,
+            def.level
+        );
+        let mut player = CutscenePlayer::open(&self.dk2_root, def.clone(), self.audio.as_ref());
+        // Без речи Java запускает ролик сразу, без паузы на чтение названия.
+        if def.speech_id.is_none() {
+            player.update(cutscene::READING_DELAY_SECONDS);
+        }
+        let movie_name = crate::menu_assets::substitute(&def.movie, &self.assets.texts);
+        if let Some(screen) = self.doc.screen_mut(CUTSCENE_SCREEN) {
+            screen.set_text("cutsceneMovieName", &movie_name);
+        }
+        self.stop_ambient();
+        self.cutscene_frame = None;
+        self.cutscene_frame_size = None;
+        self.cutscene_to_debriefing = to_debriefing;
+        self.cutscene_last = Instant::now();
+        self.cutscene = Some(player);
+        self.show_screen(CUTSCENE_SCREEN);
+    }
+
+    /// Intro при запуске меню: `BullfrogIntro.tgq`, затем `INTRO.TGQ`
+    /// (порт `Main.playIntro`). Отсутствующий ролик пропускается.
+    fn start_intro(&mut self) {
+        let bullfrog = CutsceneDef {
+            level: 0,
+            image: String::new(),
+            click: "BullfrogIntro".to_string(),
+            movie: String::new(),
+            speech_id: None,
+        };
+        self.cutscene_queue.clear();
+        if let Some(intro) = cutscene::cutscene(0).cloned() {
+            self.cutscene_queue.push(intro);
+        }
+        self.start_cutscene(bullfrog, false);
+    }
+
+    /// Продвинуть катсцену на прошедшее время и завершить по `Done`.
+    fn update_cutscene(&mut self) {
+        let done = {
+            let Some(player) = self.cutscene.as_mut() else {
+                return;
+            };
+            let now = Instant::now();
+            let dt = now
+                .saturating_duration_since(self.cutscene_last)
+                .as_secs_f32();
+            self.cutscene_last = now;
+            // Порт `SoundManager.isPlaying(speechHandle)`: без звукового
+            // движка или при его отсутствии речь считается законченной.
+            if player.phase() == Phase::Speech {
+                let handle = player.speech_handle();
+                let playing = match &self.audio {
+                    Some(audio) if !handle.is_none() => audio.is_playing(handle),
+                    _ => false,
+                };
+                if !playing {
+                    player.finish_speech();
+                }
+            }
+            player.update(dt);
+            player.is_done()
+        };
+        if done {
+            self.finish_cutscene();
+        }
+    }
+
+    /// Катсцена закончилась: остановить речь и перейти к дебрифингу/меню.
+    fn finish_cutscene(&mut self) {
+        let to_debriefing = self.cutscene_to_debriefing;
+        if let Some(player) = self.cutscene.take() {
+            let handle = player.speech_handle();
+            if !handle.is_none() {
+                if let Some(audio) = &self.audio {
+                    audio.stop(handle);
+                }
+            }
+        }
+        self.cutscene_frame = None;
+        self.cutscene_frame_size = None;
+        log::warn!("меню: катсцена закончена");
+        if !self.cutscene_queue.is_empty() {
+            let next = self.cutscene_queue.remove(0);
+            self.start_cutscene(next, false);
+            return;
+        }
+        if to_debriefing {
+            self.start_ambient();
+            self.show_debriefing(true);
+        } else {
+            self.start_ambient();
+            self.show_screen("start");
+        }
+    }
+
+    /// Пропуск катсцены (Esc/Space/Enter/ЛКМ): сразу к следующему экрану.
+    fn skip_cutscene(&mut self) {
+        {
+            let Some(player) = self.cutscene.as_mut() else {
+                return;
+            };
+            log::warn!("меню: катсцена пропущена");
+            player.skip();
+        }
+        // Пропуск intro пропускает всю последовательность роликов.
+        self.cutscene_queue.clear();
+        self.finish_cutscene();
     }
 
     /// Загрузить 3D-фронтенд ровно один раз и настроить стартовую камеру.
@@ -805,8 +954,6 @@ impl MenuApp {
             window.focus_window();
             window.request_redraw();
         }
-        // Возврат из игры — снова звукоряд меню (Java setEnabled(true)).
-        self.start_ambient();
         let outcome = read_level_outcome(&game.result_path);
         let _ = std::fs::remove_file(&game.result_path);
         match outcome {
@@ -829,16 +976,33 @@ impl MenuApp {
                         game.level.file_name()
                     );
                 }
-                self.show_debriefing(true);
+                // Порт `pendingCutsceneLevel`: катсцена победы только у
+                // кампанейного уровня типа Level, затем дебрифинг.
+                let level_cutscene = if game.level.kind == LevelType::Level {
+                    cutscene::cutscene(game.level.level).cloned()
+                } else {
+                    None
+                };
+                match level_cutscene {
+                    Some(def) => self.start_cutscene(def, true),
+                    None => {
+                        self.start_ambient();
+                        self.show_debriefing(true);
+                    }
+                }
             }
             // Поражение: Java показывает только дебрифинг, прогресс и
             // попытки не трогаются.
-            LevelOutcome::Lost => self.show_debriefing(false),
+            LevelOutcome::Lost => {
+                self.start_ambient();
+                self.show_debriefing(false);
+            }
             LevelOutcome::None => {
                 log::warn!(
                     "меню: {} закрыт без результата — start",
                     game.level.file_name()
                 );
+                self.start_ambient();
                 self.show_screen("start");
             }
         }
@@ -884,6 +1048,58 @@ impl MenuApp {
             }
         }
 
+        // Катсцена: чёрный фон (letterbox) и кадр ролика по центру с
+        // сохранением пропорций. Название ролика рисует экран `cutscene`.
+        let mut cutscene_frame_dirty = false;
+        if self.cutscene.is_some() {
+            commands.insert(
+                0,
+                DrawCommand {
+                    rect: [0.0, 0.0, width, height],
+                    kind: DrawKind::Solid {
+                        color: 0xFF00_0000,
+                    },
+                },
+            );
+            let mut frame_size = None;
+            if let Some(player) = self.cutscene.as_mut() {
+                if let Some(index) = player.current_frame_index() {
+                    if self.cutscene_frame != Some(index) {
+                        if let Some((fw, fh, pixels)) = player.current_frame() {
+                            self.textures.put(
+                                cutscene::FRAME_TEXTURE_NAME,
+                                fw,
+                                fh,
+                                pixels,
+                            );
+                            self.cutscene_frame = Some(index);
+                            self.cutscene_frame_size = Some((fw, fh));
+                            cutscene_frame_dirty = true;
+                        }
+                    }
+                }
+                frame_size = self.cutscene_frame_size;
+            }
+            if let Some((fw, fh)) = frame_size {
+                let (fw, fh) = (fw.max(1) as f32, fh.max(1) as f32);
+                let scale = (width / fw).min(height / fh);
+                let (dw, dh) = (fw * scale, fh * scale);
+                commands.push(DrawCommand {
+                    rect: [
+                        (width - dw) * 0.5,
+                        (height - dh) * 0.5,
+                        dw,
+                        dh,
+                    ],
+                    kind: DrawKind::Image {
+                        texture: cutscene::FRAME_TEXTURE_NAME.to_string(),
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: 0xFFFF_FFFF,
+                    },
+                });
+            }
+        }
+
         let elapsed = self.start.elapsed().as_secs_f32();
         // 3D-карта кампании: сцена строится каждый кадр (база внутри клона).
         let frontend_scene = if self.screen == SELECT_SCREEN {
@@ -899,17 +1115,30 @@ impl MenuApp {
         } else {
             None
         };
-        let cursor_image = self.cursor.and_then(|position| {
-            let image = self.cursors.load_with_fallback(CursorKind::Idle)?;
-            Some(CursorDraw {
-                image,
-                screen: [position.x as f32, position.y as f32],
-                frame: image.frame_index(elapsed),
+        // Катсцена идёт без курсора (Java скрывает указатель).
+        let in_cutscene = self.cutscene.is_some();
+        let cursor_image = if in_cutscene {
+            None
+        } else {
+            self.cursor.and_then(|position| {
+                let image = self.cursors.load_with_fallback(CursorKind::Idle)?;
+                Some(CursorDraw {
+                    image,
+                    screen: [position.x as f32, position.y as f32],
+                    frame: image.frame_index(elapsed),
+                })
             })
-        });
-        let cursor_position = self.cursor.map(|position| [position.x, position.y]);
+        };
+        let cursor_position = if in_cutscene {
+            None
+        } else {
+            self.cursor.map(|position| [position.x, position.y])
+        };
 
         let Some(renderer) = self.renderer.as_mut() else { return };
+        if cutscene_frame_dirty {
+            renderer.invalidate_texture(cutscene::FRAME_TEXTURE_NAME);
+        }
         let result = renderer.render_frame_with_ui(
             &self.camera,
             scene,
@@ -953,6 +1182,8 @@ impl ApplicationHandler for MenuApp {
                 self.init_renderer();
                 // Старт меню: фон фронтенда включает `FrontEndSounds.start`.
                 self.start_ambient();
+                // Порт `playIntro`: ролики идут до появления экрана start.
+                self.start_intro();
             }
             Err(error) => {
                 log::error!("меню: create_window: {error}");
@@ -974,6 +1205,18 @@ impl ApplicationHandler for MenuApp {
                 event_loop.exit();
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                // Катсцену пропускают Esc/Space/Enter (до обработки экранов).
+                if event.state == ElementState::Pressed && self.cutscene.is_some() {
+                    if matches!(
+                        event.physical_key,
+                        PhysicalKey::Code(
+                            KeyCode::Escape | KeyCode::Space | KeyCode::Enter
+                        )
+                    ) {
+                        self.skip_cutscene();
+                        return;
+                    }
+                }
                 if event.state == ElementState::Pressed
                     && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
                 {
@@ -1000,7 +1243,14 @@ impl ApplicationHandler for MenuApp {
                 button: MouseButton::Left,
                 state: ElementState::Pressed,
                 ..
-            } => self.click(event_loop),
+            } => {
+                // ЛКМ по катсцене — пропуск, а не клик по UI.
+                if self.cutscene.is_some() {
+                    self.skip_cutscene();
+                } else {
+                    self.click(event_loop);
+                }
+            }
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
                     if let Some(renderer) = &mut self.renderer {
@@ -1027,6 +1277,10 @@ impl ApplicationHandler for MenuApp {
                 Instant::now() + Duration::from_millis(100),
             ));
             return;
+        }
+        // Катсцена требует покадрового `dt`, даже без оконных событий.
+        if self.cutscene.is_some() {
+            self.update_cutscene();
         }
         event_loop.set_control_flow(ControlFlow::Wait);
         if let Some(window) = &self.window {

@@ -1,7 +1,10 @@
 //! Раскладка интерфейса: прямоугольники узлов и список команд отрисовки.
 //!
 //! Повторяет базовую геометрию Nifty: px/%, `height="*"` (остаток),
-//! align/valign, childLayout horizontal/vertical/center, padding/margin.
+//! align/valign, childLayout horizontal/vertical/center/overlay/absolute,
+//! padding/margin, childClip, а также imageMode repeat и resize (9-slice).
+
+use std::collections::HashMap;
 
 use crate::model::{DrawCommand, DrawKind, HAlign, Screen, UiNode, VAlign};
 
@@ -12,30 +15,47 @@ pub(crate) const DEFAULT_H: f32 = 768.0;
 
 type Rect = [f32; 4];
 type Hit = ([f32; 4], String);
+type Rects = HashMap<String, Rect>;
 
-pub(crate) fn layout_screen(screen: &Screen, w: f32, h: f32) -> (Vec<DrawCommand>, Vec<Hit>) {
-    let mut commands = Vec::new();
-    let mut hits = Vec::new();
+pub(crate) fn layout_screen(
+    screen: &Screen,
+    w: f32,
+    h: f32,
+) -> (Vec<DrawCommand>, Vec<Hit>, Rects) {
     let w = w.max(0.0);
     let h = h.max(0.0);
+    let screen_rect = [0.0, 0.0, w, h];
+    let mut commands = Vec::new();
+    let mut hits = Vec::new();
+    let mut rects = HashMap::new();
     let rect = root_rect(&screen.root, w, h);
-    layout_node(&screen.root, rect, screen, &mut commands, &mut hits);
+    layout_node(
+        &screen.root,
+        rect,
+        screen,
+        Some(screen_rect),
+        &mut commands,
+        &mut hits,
+        &mut rects,
+    );
     for command in &mut commands {
-        command.rect = clamp_rect(command.rect, w, h);
+        command.rect = intersect(command.rect, screen_rect);
     }
     for hit in &mut hits {
-        hit.0 = clamp_rect(hit.0, w, h);
+        hit.0 = intersect(hit.0, screen_rect);
     }
-    (commands, hits)
+    commands.retain(|c| c.rect[2] > 0.0 && c.rect[3] > 0.0);
+    hits.retain(|h| h.0[2] > 0.0 && h.0[3] > 0.0);
+    (commands, hits, rects)
 }
 
-/// Обрезает прямоугольник по границам экрана, сохраняя его начало.
-fn clamp_rect(rect: Rect, w: f32, h: f32) -> Rect {
-    let x = rect[0].max(0.0).min(w);
-    let y = rect[1].max(0.0).min(h);
-    let rw = rect[2].max(0.0).min((w - x).max(0.0));
-    let rh = rect[3].max(0.0).min((h - y).max(0.0));
-    [x, y, rw, rh]
+/// Пересечение двух прямоугольников; размер не бывает отрицательным.
+fn intersect(a: Rect, b: Rect) -> Rect {
+    let x = a[0].max(b[0]);
+    let y = a[1].max(b[1]);
+    let x2 = (a[0] + a[2].max(0.0)).min(b[0] + b[2].max(0.0));
+    let y2 = (a[1] + a[3].max(0.0)).min(b[1] + b[3].max(0.0));
+    [x, y, (x2 - x).max(0.0), (y2 - y).max(0.0)]
 }
 
 /// Прямоугольник корня: экран целиком, либо размер/выравнивание самого узла.
@@ -54,15 +74,51 @@ fn layout_node(
     node: &UiNode,
     rect: Rect,
     screen: &Screen,
+    clip: Option<Rect>,
     commands: &mut Vec<DrawCommand>,
     hits: &mut Vec<Hit>,
+    rects: &mut Rects,
 ) {
-    if let Some(action) = action_of(node) {
-        hits.push((rect, action));
+    if !screen.effective_visible(node) {
+        return;
     }
-    draw(node, rect, screen, commands);
+    if let Some(id) = &node.id {
+        rects.insert(id.clone(), rect);
+    }
+    draw(node, rect, screen, clip, commands);
+    if mouse_visible(node) {
+        if let Some(action) = action_of(node) {
+            let r = match clip {
+                Some(c) => intersect(rect, c),
+                None => rect,
+            };
+            if r[2] > 0.0 && r[3] > 0.0 {
+                hits.push((r, action));
+            }
+        }
+    }
     let inner = content_rect(node, rect);
-    layout_children(node, inner, screen, commands, hits);
+    let child_clip = if attr_true(node, "childClip") {
+        let base = clip.unwrap_or(rect);
+        Some(intersect(base, rect))
+    } else {
+        clip
+    };
+    layout_children(node, rect, inner, screen, child_clip, commands, hits, rects);
+}
+
+fn mouse_visible(node: &UiNode) -> bool {
+    node.attrs
+        .get("visibleToMouse")
+        .map(|v| v.trim() != "false")
+        .unwrap_or(true)
+}
+
+fn attr_true(node: &UiNode, key: &str) -> bool {
+    node.attrs
+        .get(key)
+        .map(|v| v.trim() == "true")
+        .unwrap_or(false)
 }
 
 fn action_of(node: &UiNode) -> Option<String> {
@@ -75,7 +131,14 @@ fn action_of(node: &UiNode) -> Option<String> {
     node.attrs.get("click").cloned()
 }
 
-fn draw(node: &UiNode, rect: Rect, screen: &Screen, out: &mut Vec<DrawCommand>) {
+fn draw(
+    node: &UiNode,
+    rect: Rect,
+    screen: &Screen,
+    clip: Option<Rect>,
+    out: &mut Vec<DrawCommand>,
+) {
+    let start = out.len();
     if let Some(color) = node
         .attrs
         .get("backgroundColor")
@@ -86,30 +149,184 @@ fn draw(node: &UiNode, rect: Rect, screen: &Screen, out: &mut Vec<DrawCommand>) 
             kind: DrawKind::Solid { color },
         });
     }
+    if node.attrs.contains_key("backgroundImage") {
+        push_image(node, "backgroundImage", rect, screen, out);
+    }
     match node.tag.as_str() {
-        "image" => {
-            if let Some(filename) = node.attrs.get("filename") {
-                let color = node
-                    .attrs
-                    .get("color")
-                    .and_then(|s| parse_color(s))
-                    .unwrap_or(0xFFFF_FFFF);
-                out.push(DrawCommand {
-                    rect,
-                    kind: DrawKind::Image {
-                        texture: filename.clone(),
-                        uv: [0.0, 0.0, 1.0, 1.0],
-                        color,
-                    },
-                });
-            }
-        }
+        "image" => push_image(node, "filename", rect, screen, out),
         "text" | "label" => draw_text(node, rect, screen, out),
-        "control" if node.attrs.get("name").map(|s| s.as_str()) == Some("label") => {
-            draw_text(node, rect, screen, out)
-        }
+        "control" => draw_control(node, rect, screen, out),
         _ => {}
     }
+    if let Some(c) = clip {
+        for command in &mut out[start..] {
+            command.rect = intersect(command.rect, c);
+        }
+    }
+}
+
+/// Рисует изображение из атрибута `key` (или переопределение по id).
+fn push_image(
+    node: &UiNode,
+    key: &str,
+    rect: Rect,
+    screen: &Screen,
+    out: &mut Vec<DrawCommand>,
+) {
+    let color = node
+        .attrs
+        .get("color")
+        .and_then(|s| parse_color(s))
+        .unwrap_or(0xFFFF_FFFF);
+    if let Some(id) = &node.id {
+        if let Some((texture, uv)) = screen.image(id) {
+            out.push(image_command(texture, uv, color, rect));
+            return;
+        }
+    }
+    let Some(texture) = node.attrs.get(key) else {
+        return;
+    };
+    let mode = node.attrs.get("imageMode").map(String::as_str);
+    if let Some(params) = mode.and_then(|m| m.strip_prefix("repeat:")) {
+        if push_repeat(texture, params, rect, color, out) {
+            return;
+        }
+    }
+    if let Some(params) = mode.and_then(|m| m.strip_prefix("resize:")) {
+        if push_nine_part(texture, params, rect, color, out) {
+            return;
+        }
+    }
+    out.push(image_command(texture, [0.0, 0.0, 1.0, 1.0], color, rect));
+}
+
+fn image_command(texture: &str, uv: [f32; 4], color: u32, rect: Rect) -> DrawCommand {
+    DrawCommand {
+        rect,
+        kind: DrawKind::Image {
+            texture: texture.to_owned(),
+            uv,
+            color,
+        },
+    }
+}
+
+fn parse_ints(params: &str) -> Vec<i32> {
+    params
+        .split(',')
+        .filter_map(|t| t.trim().parse::<i32>().ok())
+        .collect()
+}
+
+/// `repeat:x,y,w,h`: повторяет исходный прямоугольник w x h по всей области.
+fn push_repeat(
+    texture: &str,
+    params: &str,
+    rect: Rect,
+    color: u32,
+    out: &mut Vec<DrawCommand>,
+) -> bool {
+    let nums = parse_ints(params);
+    if nums.len() < 4 || rect[2] <= 0.0 || rect[3] <= 0.0 {
+        return false;
+    }
+    let tw = nums[2].max(1) as f32;
+    let th = nums[3].max(1) as f32;
+    let cols = ((rect[2] / tw).ceil() as i32).clamp(1, 256);
+    let rows = ((rect[3] / th).ceil() as i32).clamp(1, 256);
+    let mut count = 0;
+    'rows: for row in 0..rows {
+        for col in 0..cols {
+            if count >= 4096 {
+                break 'rows;
+            }
+            let x = rect[0] + col as f32 * tw;
+            let y = rect[1] + row as f32 * th;
+            let w = (rect[0] + rect[2] - x).min(tw);
+            let h = (rect[1] + rect[3] - y).min(th);
+            if w <= 0.0 || h <= 0.0 {
+                continue;
+            }
+            let uv = [0.0, 0.0, (w / tw).min(1.0), (h / th).min(1.0)];
+            out.push(image_command(texture, uv, color, [x, y, w, h]));
+            count += 1;
+        }
+    }
+    count > 0
+}
+
+/// `resize:w1,w2,w3,h1, w4,w5,w6,h2, w7,w8,w9,h3` — девять частей.
+fn push_nine_part(
+    texture: &str,
+    params: &str,
+    rect: Rect,
+    color: u32,
+    out: &mut Vec<DrawCommand>,
+) -> bool {
+    let mut n = parse_ints(params);
+    if n.len() == 4 {
+        // resize:l,t,r,b — средняя часть в один пиксель исходника.
+        let (l, t, r, b) = (n[0].max(0), n[1].max(0), n[2].max(0), n[3].max(0));
+        n = vec![l, 1, r, t, l, 1, r, 1, l, 1, r, b];
+    }
+    if n.len() < 12 || rect[2] <= 0.0 || rect[3] <= 0.0 {
+        return false;
+    }
+    let rows = [
+        (n[0].max(0), n[1].max(0), n[2].max(0), n[3].max(0)),
+        (n[4].max(0), n[5].max(0), n[6].max(0), n[7].max(0)),
+        (n[8].max(0), n[9].max(0), n[10].max(0), n[11].max(0)),
+    ];
+    let native_w = rows
+        .iter()
+        .map(|r| r.0 + r.1 + r.2)
+        .max()
+        .unwrap_or(0);
+    let native_h = rows[0].3 + rows[1].3 + rows[2].3;
+    if native_w <= 0 || native_h <= 0 {
+        return false;
+    }
+    let top_h = rows[0].3 as f32;
+    let bottom_h = (rows[2].3 as f32).min((rect[3] - top_h).max(0.0));
+    let middle_h = (rect[3] - top_h - bottom_h).max(0.0);
+    let dest_h = [top_h.min(rect[3]), middle_h, bottom_h];
+    let dest_y = [rect[1], rect[1] + dest_h[0], rect[1] + dest_h[0] + dest_h[1]];
+    let src_y = [0, rows[0].3, rows[0].3 + rows[1].3];
+    let start = out.len();
+    for i in 0..3 {
+        let (left, middle, right, src_h) = rows[i];
+        if dest_h[i] <= 0.0 || src_h <= 0 {
+            continue;
+        }
+        let src_cols = [left, middle, right];
+        let left_w = (left as f32).min(rect[2]);
+        let right_w = (right as f32).min((rect[2] - left_w).max(0.0));
+        let dest_cols = [
+            left_w,
+            (rect[2] - left_w - right_w).max(0.0),
+            right_w,
+        ];
+        let mut dx = rect[0];
+        let mut sx = 0;
+        for c in 0..3 {
+            if dest_cols[c] > 0.0 && src_cols[c] > 0 {
+                let u0 = sx as f32 / native_w as f32;
+                let u1 = (sx + src_cols[c]) as f32 / native_w as f32;
+                let v0 = src_y[i] as f32 / native_h as f32;
+                let v1 = (src_y[i] + src_h) as f32 / native_h as f32;
+                out.push(image_command(
+                    texture,
+                    [u0, v0, u1.min(1.0), v1.min(1.0)],
+                    color,
+                    [dx, dest_y[i], dest_cols[c], dest_h[i]],
+                ));
+            }
+            dx += dest_cols[c];
+            sx += src_cols[c];
+        }
+    }
+    out.len() > start
 }
 
 fn draw_text(node: &UiNode, rect: Rect, screen: &Screen, out: &mut Vec<DrawCommand>) {
@@ -131,6 +348,19 @@ fn draw_text(node: &UiNode, rect: Rect, screen: &Screen, out: &mut Vec<DrawComma
             valign: valign_of(node),
         },
     });
+}
+
+/// Контролы как узлы: label — текст, guiIcon/customTab/iconText — картинка.
+fn draw_control(node: &UiNode, rect: Rect, screen: &Screen, out: &mut Vec<DrawCommand>) {
+    let name = node.attrs.get("name").map(String::as_str).unwrap_or("");
+    match name {
+        "label" => draw_text(node, rect, screen, out),
+        n if n.starts_with("guiIcon") || n == "customTab" => {
+            push_image(node, "image", rect, screen, out)
+        }
+        "iconText" => push_image(node, "icon", rect, screen, out),
+        _ => {}
+    }
 }
 
 fn resolve_text(screen: &Screen, node: &UiNode) -> String {
@@ -193,21 +423,22 @@ fn font_of(node: &UiNode) -> String {
         .unwrap_or_else(|| "Frontend14".to_owned())
 }
 
+/// Кегль по имени шрифта: Frontend28.fnt, Ingame10.fnt, ...28.fnt.
 fn size_of(font: &str, node: &UiNode) -> u32 {
     if let Some(size) = node.attrs.get("size").and_then(|s| s.trim().parse().ok()) {
         return size;
     }
-    let lower = font.to_ascii_lowercase();
-    if let Some(pos) = lower.find("frontend") {
-        let digits: String = font[pos + 8..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if let Ok(n) = digits.parse() {
-            return n;
-        }
-    }
-    14
+    let file = font.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(font);
+    let stem = file.strip_suffix(".fnt").unwrap_or(file);
+    let digits: String = stem
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    digits.parse().unwrap_or(14)
 }
 
 fn halign_of(node: &UiNode) -> HAlign {
@@ -246,95 +477,6 @@ fn content_rect(node: &UiNode, rect: Rect) -> Rect {
     ]
 }
 
-fn layout_children(
-    parent: &UiNode,
-    inner: Rect,
-    screen: &Screen,
-    commands: &mut Vec<DrawCommand>,
-    hits: &mut Vec<Hit>,
-) {
-    if parent.children.is_empty() {
-        return;
-    }
-    match parent.attrs.get("childLayout").map(|s| s.as_str()) {
-        Some("horizontal") => axis(parent, inner, false, screen, commands, hits),
-        Some("center") => centered(parent, inner, screen, commands, hits),
-        _ => axis(parent, inner, true, screen, commands, hits),
-    }
-}
-
-fn axis(
-    parent: &UiNode,
-    inner: Rect,
-    vertical: bool,
-    screen: &Screen,
-    commands: &mut Vec<DrawCommand>,
-    hits: &mut Vec<Hit>,
-) {
-    let main_base = if vertical { inner[3] } else { inner[2] };
-    let mut fixed = 0.0;
-    let mut stars = 0usize;
-    for child in &parent.children {
-        let m = sides(child, "margin");
-        match main_size(child, vertical, main_base) {
-            Some(size) => {
-                fixed += size + if vertical { m[1] + m[3] } else { m[0] + m[2] }
-            }
-            None => stars += 1,
-        }
-    }
-    let per = if stars > 0 {
-        ((main_base - fixed) / stars as f32).max(0.0)
-    } else {
-        0.0
-    };
-    let mut cursor = if vertical { inner[1] } else { inner[0] };
-    for child in &parent.children {
-        let m = sides(child, "margin");
-        let size = main_size(child, vertical, main_base).unwrap_or(per);
-        let rect = if vertical {
-            let cross = (inner[2] - m[0] - m[2]).max(0.0);
-            let w = dim(child, "width", inner[2]).unwrap_or(cross).max(0.0);
-            let x = inner[0] + m[0] + align_offset(cross - w, halign_of(child));
-            let r = [x, cursor + m[1], w, size];
-            cursor += m[1] + size + m[3];
-            r
-        } else {
-            let cross = (inner[3] - m[1] - m[3]).max(0.0);
-            let h = dim(child, "height", inner[3]).unwrap_or(cross).max(0.0);
-            let y = inner[1] + m[1] + align_offset_v(cross - h, valign_of(child));
-            let r = [cursor + m[0], y, size, h];
-            cursor += m[0] + size + m[2];
-            r
-        };
-        layout_node(child, rect, screen, commands, hits);
-    }
-}
-
-fn centered(
-    parent: &UiNode,
-    inner: Rect,
-    screen: &Screen,
-    commands: &mut Vec<DrawCommand>,
-    hits: &mut Vec<Hit>,
-) {
-    for child in &parent.children {
-        let m = sides(child, "margin");
-        let cross_w = (inner[2] - m[0] - m[2]).max(0.0);
-        let cross_h = (inner[3] - m[1] - m[3]).max(0.0);
-        let w = dim(child, "width", inner[2]).unwrap_or(cross_w).max(0.0);
-        let h = match child.attrs.get("height").map(|s| s.as_str()) {
-            Some("*") => cross_h,
-            Some(_) => dim(child, "height", inner[3]).unwrap_or(cross_h),
-            None if child.tag == "layer" => cross_h,
-            None => auto_size(child, cross_h),
-        };
-        let x = inner[0] + m[0] + align_offset(cross_w - w, halign_of(child));
-        let y = inner[1] + m[1] + align_offset_v(cross_h - h, valign_of(child));
-        layout_node(child, [x, y, w, h], screen, commands, hits);
-    }
-}
-
 fn main_size(child: &UiNode, vertical: bool, base: f32) -> Option<f32> {
     let key = if vertical { "height" } else { "width" };
     if let Some(value) = child.attrs.get(key) {
@@ -344,8 +486,6 @@ fn main_size(child: &UiNode, vertical: bool, base: f32) -> Option<f32> {
         return Some(parse_dim(value, base).unwrap_or(0.0));
     }
     if vertical {
-        // Слой всегда растягивается на всю доступную высоту, панель без
-        // явной высоты — по содержимому.
         if child.tag == "layer" {
             return None;
         }
@@ -479,3 +619,180 @@ fn parse_color(value: &str) -> Option<u32> {
         _ => None,
     }
 }
+
+fn layout_children(
+    parent: &UiNode,
+    rect: Rect,
+    inner: Rect,
+    screen: &Screen,
+    clip: Option<Rect>,
+    commands: &mut Vec<DrawCommand>,
+    hits: &mut Vec<Hit>,
+    rects: &mut Rects,
+) {
+    let children: Vec<&UiNode> = parent
+        .children
+        .iter()
+        .filter(|c| screen.effective_visible(c))
+        .collect();
+    if children.is_empty() {
+        return;
+    }
+    match parent.attrs.get("childLayout").map(|s| s.trim()) {
+        Some("horizontal") => axis(&children, inner, false, screen, clip, commands, hits, rects),
+        Some("vertical") => axis(&children, inner, true, screen, clip, commands, hits, rects),
+        Some("center") => centered(&children, inner, screen, clip, commands, hits, rects),
+        Some("overlay") => overlay(&children, inner, screen, clip, commands, hits, rects),
+        Some("absolute") => absolute(rect, inner, &children, screen, clip, commands, hits, rects),
+        Some("absolute-inside") => {
+            absolute(inner, inner, &children, screen, clip, commands, hits, rects)
+        }
+        None if parent.tag == "screen"
+            && children.len() > 1
+            && children.iter().all(|c| c.tag == "layer") =>
+        {
+            overlay(&children, inner, screen, clip, commands, hits, rects)
+        }
+        _ => axis(&children, inner, true, screen, clip, commands, hits, rects),
+    }
+}
+
+fn axis(
+    children: &[&UiNode],
+    inner: Rect,
+    vertical: bool,
+    screen: &Screen,
+    clip: Option<Rect>,
+    commands: &mut Vec<DrawCommand>,
+    hits: &mut Vec<Hit>,
+    rects: &mut Rects,
+) {
+    let main_base = if vertical { inner[3] } else { inner[2] };
+    let mut fixed = 0.0;
+    let mut stars = 0usize;
+    for child in children {
+        let m = sides(child, "margin");
+        match main_size(child, vertical, main_base) {
+            Some(size) => {
+                fixed += size + if vertical { m[1] + m[3] } else { m[0] + m[2] }
+            }
+            None => stars += 1,
+        }
+    }
+    let per = if stars > 0 {
+        ((main_base - fixed) / stars as f32).max(0.0)
+    } else {
+        0.0
+    };
+    let mut cursor = if vertical { inner[1] } else { inner[0] };
+    for child in children {
+        let m = sides(child, "margin");
+        let size = main_size(child, vertical, main_base).unwrap_or(per);
+        let child_rect = if vertical {
+            let cross = (inner[2] - m[0] - m[2]).max(0.0);
+            let w = dim(child, "width", inner[2]).unwrap_or(cross).max(0.0);
+            let x = inner[0] + m[0] + align_offset(cross - w, halign_of(child));
+            let r = [x, cursor + m[1], w, size];
+            cursor += m[1] + size + m[3];
+            r
+        } else {
+            let cross = (inner[3] - m[1] - m[3]).max(0.0);
+            let h = dim(child, "height", inner[3]).unwrap_or(cross).max(0.0);
+            let y = inner[1] + m[1] + align_offset_v(cross - h, valign_of(child));
+            let r = [cursor + m[0], y, size, h];
+            cursor += m[0] + size + m[2];
+            r
+        };
+        layout_node(child, child_rect, screen, clip, commands, hits, rects);
+    }
+}
+
+fn centered(
+    children: &[&UiNode],
+    inner: Rect,
+    screen: &Screen,
+    clip: Option<Rect>,
+    commands: &mut Vec<DrawCommand>,
+    hits: &mut Vec<Hit>,
+    rects: &mut Rects,
+) {
+    for child in children {
+        let m = sides(child, "margin");
+        let cross_w = (inner[2] - m[0] - m[2]).max(0.0);
+        let cross_h = (inner[3] - m[1] - m[3]).max(0.0);
+        let w = dim(child, "width", inner[2]).unwrap_or(cross_w).max(0.0);
+        let h = match child.attrs.get("height").map(|s| s.trim()) {
+            Some("*") => cross_h,
+            Some(_) => dim(child, "height", inner[3]).unwrap_or(cross_h),
+            None if child.tag == "layer" => cross_h,
+            None => auto_size(child, cross_h),
+        };
+        let x = inner[0] + m[0] + align_offset(cross_w - w, halign_of(child));
+        let y = inner[1] + m[1] + align_offset_v(cross_h - h, valign_of(child));
+        layout_node(child, [x, y, w, h], screen, clip, commands, hits, rects);
+    }
+}
+
+/// childLayout="overlay": все дети занимают одну и ту же область.
+fn overlay(
+    children: &[&UiNode],
+    inner: Rect,
+    screen: &Screen,
+    clip: Option<Rect>,
+    commands: &mut Vec<DrawCommand>,
+    hits: &mut Vec<Hit>,
+    rects: &mut Rects,
+) {
+    for child in children {
+        let m = sides(child, "margin");
+        let cross_w = (inner[2] - m[0] - m[2]).max(0.0);
+        let cross_h = (inner[3] - m[1] - m[3]).max(0.0);
+        let w = dim(child, "width", inner[2]).unwrap_or(cross_w).max(0.0);
+        let h = match child.attrs.get("height").map(|s| s.trim()) {
+            Some("*") => cross_h,
+            Some(_) => dim(child, "height", inner[3]).unwrap_or(cross_h),
+            None if child.tag == "layer" => cross_h,
+            None if is_text_like(child) => auto_height(child),
+            None => cross_h,
+        };
+        let x = inner[0] + m[0] + align_offset(cross_w - w, halign_of(child));
+        let y = inner[1] + m[1] + align_offset_v(cross_h - h, valign_of(child));
+        layout_node(child, [x, y, w, h], screen, clip, commands, hits, rects);
+    }
+}
+
+/// childLayout="absolute"/"absolute-inside": координаты x/y из атрибутов.
+fn absolute(
+    base: Rect,
+    inner: Rect,
+    children: &[&UiNode],
+    screen: &Screen,
+    clip: Option<Rect>,
+    commands: &mut Vec<DrawCommand>,
+    hits: &mut Vec<Hit>,
+    rects: &mut Rects,
+) {
+    for child in children {
+        let m = sides(child, "margin");
+        let w = dim(child, "width", inner[2]).unwrap_or(inner[2]).max(0.0);
+        let h = match child.attrs.get("height").map(|s| s.trim()) {
+            Some("*") => (inner[3] - m[1] - m[3]).max(0.0),
+            Some(_) => dim(child, "height", inner[3]).unwrap_or(inner[3]).max(0.0),
+            None if is_text_like(child) => auto_height(child),
+            None => 0.0,
+        };
+        let free_w = (base[2] - m[0] - m[2] - w).max(0.0);
+        let free_h = (base[3] - m[1] - m[3] - h).max(0.0);
+        let x = match dim(child, "x", base[2]) {
+            Some(value) => base[0] + value,
+            None => base[0] + m[0] + align_offset(free_w, halign_of(child)),
+        };
+        let y = match dim(child, "y", base[3]) {
+            Some(value) => base[1] + value,
+            None => base[1] + m[1] + align_offset_v(free_h, valign_of(child)),
+        };
+        layout_node(child, [x, y, w, h], screen, clip, commands, hits, rects);
+    }
+}
+
+

@@ -44,6 +44,11 @@ enum Command {
     },
     Stop(SoundHandle),
     StopAll(Arc<str>),
+    /// Запрос «голос ещё звучит» (порт `SoundManager.isPlaying`).
+    IsPlaying {
+        handle: SoundHandle,
+        reply: SyncSender<bool>,
+    },
     SetListener(Position),
     SetVolumes(Volumes),
     SetPaused(bool),
@@ -104,6 +109,28 @@ impl AudioEngine {
     /// Останавливает все голоса категории `category`.
     pub fn stop_all(&self, category: &str) {
         let _ = self.tx.send(Command::StopAll(Arc::from(category)));
+    }
+
+    /// Звучит ли ещё голос `handle` (порт `SoundManager.isPlaying`).
+    ///
+    /// `false` для [`SoundHandle::NONE`] и устаревших handle. Ответ приходит
+    /// из звукового потока, поэтому запрос ограничен [`REPLY_TIMEOUT`].
+    pub fn is_playing(&self, handle: SoundHandle) -> bool {
+        if handle.is_none() {
+            return false;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(Command::IsPlaying {
+                handle,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx.recv_timeout(REPLY_TIMEOUT).unwrap_or(false)
     }
 
     /// Двигает слушателя (позиционные громкость и панорама).
@@ -267,6 +294,9 @@ impl EngineState {
                         true
                     }
                 });
+            }
+            Command::IsPlaying { handle, reply } => {
+                let _ = reply.send(self.mixer.is_active(handle));
             }
             Command::SetListener(pos) => self.listener = pos,
             Command::SetVolumes(volumes) => self.mixer.set_volumes(volumes),

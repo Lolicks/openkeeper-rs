@@ -43,6 +43,30 @@ fn is_mm0(name: &str) -> bool {
     name.len() > 3 && name[name.len() - 3..].eq_ignore_ascii_case("MM0")
 }
 
+/// Имя текстуры Nifty → имя записи `EngineTextures`.
+///
+/// Убирает ведущий `Textures/` и расширение `.png`, приводит `\` к `/`.
+/// Регистр не меняется: точный поиск сам проверяет оба варианта.
+fn normalize_texture_name(name: &str) -> Option<String> {
+    let mut normalized = name.replace('\\', "/");
+    let has_prefix = {
+        let bytes = normalized.as_bytes();
+        bytes.len() >= 9 && bytes[..9].eq_ignore_ascii_case(b"Textures/")
+    };
+    if has_prefix {
+        normalized = normalized[9..].to_string();
+    }
+    normalized = normalized.trim_start_matches('/').to_string();
+    let has_png = {
+        let bytes = normalized.as_bytes();
+        bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".png")
+    };
+    if has_png {
+        normalized.truncate(normalized.len() - 4);
+    }
+    (!normalized.is_empty()).then_some(normalized)
+}
+
 impl TextureCache {
     /// `dk2_root` — корень установки DK2 (там лежит DK2TextureCache).
     pub fn open(dk2_root: &Path) -> Result<Self, String> {
@@ -94,7 +118,27 @@ impl TextureCache {
 
     /// Поиск записи по имени ресурса: точное имя → база с мипом (MM0 в
     /// приоритете). Порт разрешения имён `ConvertTextures`.
+    ///
+    /// Имена Nifty (`Textures/GUI/Windows/Bar-00.png`) не совпадают с
+    /// записями `EngineTextures` (`GUI/Windows/Bar-00`), поэтому после
+    /// точного поиска пробуется нормализованное имя без `Textures/` и `.png`.
     fn find_entry(&self, name: &str) -> Option<&ok_assets::textures::EngineTextureEntry> {
+        if let Some(entry) = self.find_entry_exact(name) {
+            return Some(entry);
+        }
+        let normalized = normalize_texture_name(name)?;
+        if normalized != name {
+            self.find_entry_exact(&normalized)
+        } else {
+            None
+        }
+    }
+
+    /// Точный поиск по имени записи (с учётом мип-суффикса).
+    fn find_entry_exact(
+        &self,
+        name: &str,
+    ) -> Option<&ok_assets::textures::EngineTextureEntry> {
         if let Some(&index) = self.by_name.get(name) {
             return self.file.entries.get(index);
         }
