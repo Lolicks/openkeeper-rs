@@ -270,6 +270,24 @@ impl HudAssets {
                 }
             }
         }
+        // Кнопки миникарты тоже могут перекрываться внутренними узлами.
+        let contains = |id: &str| {
+            screen.rect(id).is_some_and(|rect| {
+                x >= rect[0]
+                    && y >= rect[1]
+                    && x <= rect[0] + rect[2]
+                    && y <= rect[1] + rect[3]
+            })
+        };
+        if contains("menuButton") {
+            return Some(HudAction::PauseMenu);
+        }
+        if contains("zoomButton") {
+            return Some(HudAction::Zoom);
+        }
+        if contains("toggleButton") {
+            return Some(HudAction::TogglePanel);
+        }
         // В XML клик `mapbf-01`/продажи висит на дочерней панели `sell_0`
         // без размеров (`height` 0), поэтому берём прямоугольник её
         // родителя `tab-sell-content`.
