@@ -93,17 +93,16 @@ fn absolute_coordinates_and_visibility() {
     let mut doc = hud_document();
     let screen = doc.screen_mut("hud").unwrap();
     screen.layout(1024.0, 768.0);
-    assert!(screen.rect("messageBox").is_none(), "скрытый messageBox попал в раскладку");
+    // `objective` — скрытая панель с id; `messageBox` в XML — control без id.
+    assert!(screen.rect("objective").is_none(), "скрытый objective попал в раскладку");
     let middle = screen.rect("middle").expect("нет middle");
-    screen.set_visible("messageBox", true);
+    screen.set_visible("objective", true);
     screen.layout(1024.0, 768.0);
-    let message_box = screen.rect("messageBox").expect("messageBox не раскрылся");
-    let expected_x = middle[0] + middle[2] * 0.45;
-    let expected_y = middle[1] + middle[3] * 0.5;
-    assert!((message_box[0] - expected_x).abs() < 1.0, "x {}", message_box[0]);
-    assert!((message_box[1] - expected_y).abs() < 1.0, "y {}", message_box[1]);
-    assert!((message_box[2] - 450.0).abs() < 0.5, "ширина {}", message_box[2]);
-    assert!((message_box[3] - 250.0).abs() < 0.5, "высота {}", message_box[3]);
+    let objective = screen.rect("objective").expect("objective не раскрылся");
+    assert!((objective[0] - middle[0]).abs() < 1.0, "x {}", objective[0]);
+    assert!((objective[1] - middle[1]).abs() < 1.0, "y {}", objective[1]);
+    assert!((objective[2] - middle[2]).abs() < 1.0, "ширина {}", objective[2]);
+    assert!((objective[3] - middle[3]).abs() < 1.0, "высота {}", objective[3]);
 }
 
 #[test]
