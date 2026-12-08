@@ -2059,12 +2059,19 @@ mod tests {
         assert!(creature.removed);
         assert!(!creature.is_falling());
         assert!(world.creatures().all(|(other, _)| other != id));
-        // `CreaturesController.leaveDungeon`: событие только своему хранителю.
+        // `CreatureFallSystem`: CREATURE_LAND на касании пола, затем
+        // `leaveDungeon` -> CREATURE_LEFT (оба события, как в Java).
         let events = world.take_game_events();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_type, GameEventType::CreatureLeft);
-        assert_eq!(events[0].player, Some(OWNER));
-        assert_eq!(events[0].subject_id, 1);
+        assert_eq!(events.len(), 2);
+        assert!(events
+            .iter()
+            .any(|event| event.event_type == GameEventType::CreatureLand));
+        let left = events
+            .iter()
+            .find(|event| event.event_type == GameEventType::CreatureLeft)
+            .expect("CREATURE_LEFT");
+        assert_eq!(left.player, Some(OWNER));
+        assert_eq!(left.subject_id, 1);
     }
 
     /// C8: `getResearchPerTick` добавляет
