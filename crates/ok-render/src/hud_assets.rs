@@ -297,8 +297,9 @@ impl HudAssets {
 
         // Кнопки по углам карты (`mapbf-*`): hit-действия остаются в
         // `HudAssets::hit`, это только визуальные кадры (`onHover`/`select`
-        // в XML — `selected-*`). Базовый кадр рисуется всегда, чтобы кнопка
-        // была видимой; при наведении/выборе — выделенный.
+        // в XML — `selected-*`). В Nifty базовый кадр не рисуется вовсе: в
+        // XML он висит на `onHover`/`onClick`, поэтому по умолчанию кнопка
+        // прозрачна, при наведении/выборе — выделенный кадр.
         let available = &self.available;
         let minimap_rect = screen.rect("minimapImage");
         let query_rect = minimap_rect.map(|rect| {
@@ -315,7 +316,12 @@ impl HudAssets {
                                force_selected: bool| {
             let is_selected =
                 force_selected || state.hovered == Some(action) || state.selected == Some(action);
-            let texture = if is_selected && available.contains(selected) {
+            // Базовый кадр в XML показывается только по клику; без наведения
+            // и выбора кнопки нет (Nifty не рисует `onHover`-эффекты заранее).
+            if !is_selected {
+                return;
+            }
+            let texture = if available.contains(selected) {
                 selected
             } else if available.contains(base) {
                 base
@@ -551,13 +557,13 @@ mod tests {
         assert_eq!(rect[3], 180.0);
     }
 
-    /// Базовые кадры кнопок видны, hover/select переключает на `selected-*`.
+    /// Как в Nifty: без наведения кнопок нет, hover/select даёт `selected-*`.
     #[test]
     fn minimap_buttons_use_selected_frames() {
         let mut assets = assets();
         let commands = assets.commands(1280.0, 720.0, &HudValues::default(), &HudUiState::default());
         for base in [TEX_MAP_QUERY, TEX_SELL, TEX_MENU, TEX_ZOOM] {
-            assert!(image_texture(&commands, base), "base frame {base}");
+            assert!(!image_texture(&commands, base), "base frame {base} без наведения");
         }
 
         let hovered = HudUiState {
