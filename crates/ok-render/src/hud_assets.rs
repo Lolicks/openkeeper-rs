@@ -16,7 +16,7 @@ use ok_assets::bf4::Bf4File;
 use ok_assets::font::FontAsset;
 use ok_ui::{DrawCommand, DrawKind, UiDocument};
 
-use crate::hud::HudValues;
+use crate::hud::{HudTab, HudValues, TEX_PAY_DAY};
 use crate::tex_cache::TextureCache;
 
 /// Встроенная разметка Java-эталона.
@@ -47,7 +47,7 @@ const REQUIRED_TEXTURES: [&str; 5] = [
 /// Собрать имена картинок из узлов экрана (атрибуты `filename`,
 /// `backgroundImage`, `image`, `icon`) без повторов.
 fn collect_image_names(node: &ok_ui::UiNode, out: &mut Vec<String>) {
-    for key in ["filename", "backgroundImage", "image", "icon"] {
+    for key in ["filename", "backgroundImage", "image", "active", "icon"] {
         if let Some(value) = node.attrs.get(key) {
             if value.starts_with("Textures/") && !out.iter().any(|name| name == value) {
                 out.push(value.clone());
@@ -74,6 +74,48 @@ pub struct HudUiState {
     pub battle_visible: bool,
     /// Порт `updateCallToArms`: наше знамя поднято.
     pub call_to_arms_visible: bool,
+    /// Активная вкладка `CustomTabGroupControl` (`onTabChange`).
+    pub active_tab: HudTab,
+}
+
+/// Действие HUD, которое вернул `Screen::hit` (строки `interact`/id из
+/// `GameHUD.xml`). Пока чисто визуальное состояние, игровые панели — TODO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudAction {
+    Tab(HudTab),
+    /// `menuButton`, `mapbf-02.png`; `pauseMenu()`.
+    PauseMenu,
+    /// `mapbf-00.png`; `playButtonSound(GUI_BUTTON_INFO)`.
+    Query,
+    /// `mapbf-01.png`; `select(sell,0)`.
+    Sell,
+    /// `mapbf-03.png`; `resizeMap()`.
+    Zoom,
+    /// `toggleButton`; `togglePanel()`.
+    TogglePanel,
+    /// `mt-objective`; `toggleObjective()`.
+    Objective,
+}
+
+impl HudAction {
+    /// Разбирает строку `Screen::hit` (`onClick` или id узла).
+    pub fn from_hit(hit: &str) -> Option<Self> {
+        let hit = hit.trim();
+        for tab in HudTab::ALL {
+            if hit == tab.id() {
+                return Some(Self::Tab(tab));
+            }
+        }
+        match hit {
+            "pauseMenu()" => Some(Self::PauseMenu),
+            "playButtonSound(GUI_BUTTON_INFO)" => Some(Self::Query),
+            "select(sell,0)" => Some(Self::Sell),
+            "resizeMap()" => Some(Self::Zoom),
+            "togglePanel()" => Some(Self::TogglePanel),
+            "toggleObjective()" => Some(Self::Objective),
+            _ => None,
+        }
+    }
 }
 
 /// Загруженные ассеты оригинального HUD.
@@ -131,7 +173,7 @@ impl HudAssets {
     ///
     /// Значения подставляются через `Screen::set_text`, видимость — через
     /// `Screen::set_visible` по правилам Java. Сердце и кольцо дня выплаты —
-    /// `Image` с UV по проценту; монета `payDay` из XML остаётся под кольцом.
+    /// `Image` с UV по проценту; монета `payDay` из XML рисуется поверх кольца.
     pub fn commands(
         &mut self,
         width: f32,
@@ -161,24 +203,180 @@ impl HudAssets {
 
         let mut commands = screen.layout(width.max(1.0), height.max(1.0));
 
-        // Кольцо дня выплаты: доля оставшегося времени по UV. Пока компонент
-        // `PayDayClock` не перенесён в мир, `None` — кольцо не рисуется.
+        // Активная вкладка: как вложенный `#selector` в `buttonImage`, поверх
+        // базовой `t-creatures`/`t-rooms`/... рисуется `selected-*`.
+        if let Some(rect) = screen.rect(state.active_tab.id()) {
+            commands.push(DrawCommand {
+                rect,
+                kind: DrawKind::Image {
+                    texture: state.active_tab.active_image().to_string(),
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: 0xFFFF_FFFF,
+                },
+            });
+        }
+
+        // Кольцо дня выплаты: доля оставшегося времени (`timeLeft/period`)
+        // по UV. Как в Java, кольцо лежит под монетой `payDay`, поэтому
+        // вставляем его прямо перед командой монеты, а не поверх HUD.
         if let Some(clock) = values.pay_day_clock {
             let fraction = clock.time_left_fraction();
             if fraction > 0.0 {
                 if let Some(rect) = screen.rect("payDay") {
-                    commands.push(DrawCommand {
+                    let ring = DrawCommand {
                         rect,
                         kind: DrawKind::Image {
                             texture: TEX_PAYDAY_RING.to_string(),
                             uv: [0.0, 0.0, 1.0, fraction],
                             color: 0xFFFF_FFFF,
                         },
+                    };
+                    let coin = commands.iter().position(|command| {
+                        matches!(
+                            &command.kind,
+                            DrawKind::Image { texture, .. } if texture == TEX_PAY_DAY
+                        )
                     });
+                    match coin {
+                        Some(index) => commands.insert(index, ring),
+                        None => commands.push(ring),
+                    }
                 }
             }
         }
 
         commands
+    }
+
+    /// Действие HUD под точкой экрана (после последней раскладки в
+    /// [`HudAssets::commands`]); `None` — не HUD или fallback на старый HUD.
+    pub fn hit(&self, x: f32, y: f32) -> Option<HudAction> {
+        let screen = self.document.screen("hud")?;
+        if let Some(hit) = screen.hit(x, y) {
+            if let Some(action) = HudAction::from_hit(&hit) {
+                return Some(action);
+            }
+        }
+        // В XML клик `mapbf-01`/продажи висит на дочерней панели `sell_0`
+        // без размеров (`height` 0), поэтому берём прямоугольник её
+        // родителя `tab-sell-content`.
+        let sell = screen.rect("tab-sell-content")?;
+        let contains = x >= sell[0]
+            && y >= sell[1]
+            && x <= sell[0] + sell[2]
+            && y <= sell[1] + sell[3];
+        contains.then_some(HudAction::Sell)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hud::PayDayClock;
+    use ok_ui::UiDocument;
+
+    fn assets() -> HudAssets {
+        HudAssets {
+            document: UiDocument::parse(GAME_HUD_XML).expect("GameHUD.xml"),
+            fonts: Vec::new(),
+        }
+    }
+
+    fn image_texture<'a>(commands: &'a [DrawCommand], texture: &str) -> bool {
+        commands.iter().any(|command| {
+            matches!(
+                &command.kind,
+                DrawKind::Image { texture: name, .. } if name == texture
+            )
+        })
+    }
+
+    /// Активная вкладка меняет текстуру (`selected-*`), а `hit` возвращает
+    /// id вкладки при высоте кнопки 64 px.
+    #[test]
+    fn active_tab_icon_and_tab_hit() {
+        let mut assets = assets();
+        let state = HudUiState {
+            active_tab: HudTab::Rooms,
+            ..HudUiState::default()
+        };
+        let commands = assets.commands(1280.0, 720.0, &HudValues::default(), &state);
+        assert!(image_texture(&commands, HudTab::Rooms.button_image()));
+        assert!(image_texture(&commands, HudTab::Rooms.active_image()));
+        assert!(!image_texture(&commands, HudTab::Creatures.active_image()));
+
+        let rect = assets
+            .document
+            .screen("hud")
+            .expect("hud")
+            .rect("tab-room")
+            .expect("tab-room rect");
+        assert_eq!(rect[3], 64.0);
+        assert_eq!(
+            assets.hit(rect[0] + 32.0, rect[1] + 32.0),
+            Some(HudAction::Tab(HudTab::Rooms))
+        );
+    }
+
+    /// Кольцо дня выплаты: UV по `timeLeft/period`, и оно лежит под монетой.
+    #[test]
+    fn payday_ring_fraction_is_below_coin() {
+        let mut assets = assets();
+        let values = HudValues {
+            pay_day_clock: Some(PayDayClock {
+                time_left: 1,
+                period: 4,
+                cost: 0,
+            }),
+            ..HudValues::default()
+        };
+        let commands = assets.commands(1280.0, 720.0, &values, &HudUiState::default());
+        let ring = commands
+            .iter()
+            .position(|command| {
+                matches!(&command.kind, DrawKind::Image { texture, .. } if texture == TEX_PAYDAY_RING)
+            })
+            .expect("ring");
+        let coin = commands
+            .iter()
+            .position(|command| {
+                matches!(&command.kind, DrawKind::Image { texture, .. } if texture == TEX_PAY_DAY)
+            })
+            .expect("coin");
+        assert!(ring < coin, "ring {ring} must be under coin {coin}");
+        match &commands[ring].kind {
+            DrawKind::Image { uv, .. } => assert_eq!(*uv, [0.0, 0.0, 1.0, 0.25]),
+            _ => unreachable!(),
+        }
+    }
+
+    /// `mapbf-01..03` и кнопка паузы дают действия HUD; продажа берётся по
+    /// прямоугольнику `tab-sell-content` (клик в XML — на дочерней панели).
+    #[test]
+    fn minimap_corner_hit_ids() {
+        let mut assets = assets();
+        let _ = assets.commands(1280.0, 720.0, &HudValues::default(), &HudUiState::default());
+        let screen = assets.document.screen("hud").expect("hud");
+
+        let menu = screen.rect("menuButton").expect("menu");
+        assert_eq!(
+            assets.hit(menu[0] + 32.0, menu[1] + 8.0),
+            Some(HudAction::PauseMenu)
+        );
+        let zoom = screen.rect("zoomButton").expect("zoom");
+        assert_eq!(
+            assets.hit(zoom[0] + 32.0, zoom[1] + 8.0),
+            Some(HudAction::Zoom)
+        );
+        let sell = screen.rect("tab-sell-content").expect("sell");
+        assert_eq!(
+            assets.hit(sell[0] + 32.0, sell[1] + 32.0),
+            Some(HudAction::Sell)
+        );
+        // `mapbf-00` (`playButtonSound`) — действие запроса миникарты.
+        assert_eq!(
+            HudAction::from_hit("playButtonSound(GUI_BUTTON_INFO)"),
+            Some(HudAction::Query)
+        );
     }
 }

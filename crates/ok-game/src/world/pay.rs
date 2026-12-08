@@ -29,8 +29,10 @@
 //!
 //! Не перенесено: пропуск дня выплаты для пришедших позже `PAY_DAY_CUT_OFF_TIME_SECONDS`
 //! до него (`skipPayDayIfTooLate`: существа в Rust посреди игры не
-//! появляются), пленники и пытаемые (их тоже нет), часы и стоимость дня
-//! выплаты для HUD (`PayDayClock`), `payDayNow`.
+//! появляются), пленники и пытаемые (их тоже нет), `payDayNow`.
+//!
+//! Часы для HUD (`PayDayClock`) отдаёт [`World::pay_day_clock`]: остаток и
+//! период в целых секундах, как `PayDaySystem.updatePayDayClocks`.
 
 use std::collections::BTreeMap;
 
@@ -80,6 +82,11 @@ pub struct PayWork {
 pub(super) struct PayDays {
     /// `nextPayDays`: нет записи, пока часы хранителя не запущены.
     next: BTreeMap<u8, f64>,
+    /// `lastPayDays`: когда часы запустились или прошла выплата. Вместе с
+    /// `next` даёт `PayDayClock.period`.
+    last: BTreeMap<u8, f64>,
+    /// `gameTime` последнего такта `PayDaySystem.processTick`.
+    now: f64,
     /// `IPlayerController.getStatsControl` хранителей.
     stats: BTreeMap<u8, PlayerStatsControl>,
     /// `InHand.startTime` для `CreatureMoodSystem.applyInHandAnger`: когда
@@ -115,6 +122,17 @@ impl World {
         self.pay_days.stats.get(&player_id).map_or(0, PlayerStatsControl::pay_days)
     }
 
+    /// `PayDaySystem.updatePayDayClocks`: `(timeLeft, period)` в целых
+    /// секундах. `timeLeft` — `ceil(nextPayDay - gameTime)`, `period` —
+    /// `round(nextPayDay - lastPayDay)`. `None`, пока часы не запущены.
+    pub fn pay_day_clock(&self, player_id: u8) -> Option<(i32, i32)> {
+        let next = *self.pay_days.next.get(&player_id)?;
+        let last = *self.pay_days.last.get(&player_id)?;
+        let time_left = (next - self.pay_days.now).ceil() as i32;
+        let period = (next - last).round() as i32;
+        Some((time_left, period))
+    }
+
     /// `PlayerStatsControl` игрока; запись создаётся, как у контроллера игрока.
     pub(super) fn player_stats_mut(&mut self, player: u8) -> &mut PlayerStatsControl {
         self.pay_days.stats.entry(player).or_default()
@@ -130,6 +148,7 @@ impl World {
 
     /// `PayDaySystem.processTick`: хранители по возрастанию id (`HashMap<Short>`).
     pub(super) fn tick_pay_day(&mut self, kwd: &KwdFile, time: f64) {
+        self.pay_days.now = time;
         self.drop_removed_creature_pay();
         let mut keepers: Vec<u8> =
             self.players.iter().copied().filter(|&id| i16::from(id) >= KEEPER1_ID).collect();
@@ -192,6 +211,7 @@ impl World {
         {
             let first = misc_value(kwd, MiscType::TimeBeforeFirstPayDaySeconds);
             self.pay_days.next.insert(keeper, time + first);
+            self.pay_days.last.insert(keeper, time);
         }
     }
 
@@ -221,6 +241,7 @@ impl World {
         self.pay_days.stats.entry(keeper).or_default().pay_day();
         let frequency = misc_value(kwd, MiscType::PayDayFrequencySeconds);
         self.pay_days.next.insert(keeper, time + frequency);
+        self.pay_days.last.insert(keeper, time);
     }
 
     /// `CreatureController.goToCollectPay`: поход за деньгами, если должны,
@@ -585,5 +606,18 @@ mod tests {
 
         world.update_pay_anger(&kwd, id);
         assert_eq!(world.creatures[id.0].mood.expect("mood").get(REASON_NO_PAY), 0);
+    }
+
+    /// `PayDaySystem.updatePayDayClocks`: остаток округляется вверх, период —
+    /// от прошлой выплаты (или запуска часов) до следующей.
+    #[test]
+    fn pay_day_clock_matches_java_time_left_and_period() {
+        let (_kwd, mut world) = fixture(&[(3, 2, 2)]);
+        world.pay_days.next.insert(OWNER, 110.0);
+        world.pay_days.last.insert(OWNER, 10.0);
+        world.pay_days.now = 60.25;
+
+        assert_eq!(world.pay_day_clock(OWNER), Some((50, 100)));
+        assert_eq!(world.pay_day_clock(4), None);
     }
 }

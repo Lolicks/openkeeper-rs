@@ -261,7 +261,7 @@ pub struct HudValues {
     pub pay_day_days: i32,
     /// Порт `PayDaySystem.getPayDayCost`.
     pub pay_day_cost: i32,
-    /// Порт компонента `PayDayClock`; `None`, пока часы не перенесены в мир.
+    /// Порт компонента `PayDayClock` из `World::pay_day_clock`.
     pub pay_day_clock: Option<PayDayClock>,
     pub creatures: HudCreatures,
     /// Сколько битв существ игрока видно (`Battle` в порт ещё не перенесён).
@@ -376,6 +376,12 @@ pub enum HudTab {
     Rooms,
     Spells,
     Workshop,
+}
+
+impl Default for HudTab {
+    fn default() -> Self {
+        Self::Creatures
+    }
 }
 
 impl HudTab {
@@ -1311,9 +1317,10 @@ impl HudModel {
 }
 
 impl HudValues {
-    /// Значения верхней панели из мира. `pay_day_clock` остаётся `None`:
-    /// часы дня выплаты в `ok-game` пока не перенесены, их может передать
-    /// интегратор через `HudModel::set_pay_day_clock`.
+    /// Значения верхней панели из мира. Часы дня выплаты берутся из
+    /// `World::pay_day_clock` (остаток/период как в `PayDaySystem`), стоимость
+    /// — из жалованья существ; `HudModel::set_pay_day_clock` оставлен для
+    /// тестов и интегратора.
     pub fn from_world(world: &World, kwd: &KwdFile, player_id: u8) -> Option<Self> {
         let keeper = world.keeper(player_id)?;
         let pay_day_cost = world
@@ -1324,6 +1331,9 @@ impl HudValues {
                     && !creature.is_tortured()
             })
             .fold(0i32, |sum, (_, creature)| sum.wrapping_add(creature.pay()));
+        let pay_day_clock = world.pay_day_clock(player_id).map(|(time_left, period)| {
+            PayDayClock { time_left, period, cost: pay_day_cost }
+        });
 
         Some(Self {
             gold: keeper.gold(),
@@ -1333,7 +1343,7 @@ impl HudValues {
             heart_health_percent: heart_health_percent(world, player_id),
             pay_day_days: world.pay_days(player_id),
             pay_day_cost,
-            pay_day_clock: None,
+            pay_day_clock,
             creatures: HudCreatures::from_world(world, kwd, player_id),
             battles: 0,
             call_to_arms_raised: world
@@ -1355,6 +1365,9 @@ impl HudValues {
                     && !creature.is_tortured()
             })
             .fold(0i32, |sum, (_, creature)| sum.wrapping_add(creature.pay()));
+        let pay_day_clock = world.pay_day_clock(player_id).map(|(time_left, period)| {
+            PayDayClock { time_left, period, cost: pay_day_cost }
+        });
         Some(Self {
             gold: keeper.gold(),
             mana: keeper.mana(),
@@ -1363,7 +1376,7 @@ impl HudValues {
             heart_health_percent: heart_health_percent(world, player_id),
             pay_day_days: world.pay_days(player_id),
             pay_day_cost,
-            pay_day_clock: None,
+            pay_day_clock,
             creatures: HudCreatures::default(),
             battles: 0,
             call_to_arms_raised: world

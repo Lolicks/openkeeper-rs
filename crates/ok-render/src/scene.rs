@@ -26,7 +26,7 @@ use crate::deform::{self, DeformPins, Deformer, TileShape};
 use crate::effects::{EffectCatalog, EffectSystem, NEUTRAL_PLAYER_ID};
 use crate::game_sound::GameSoundPlayer;
 use crate::hud::HudValues;
-use crate::hud_assets::{HudAssets, HudUiState};
+use crate::hud_assets::{HudAction, HudAssets, HudUiState};
 use crate::mesh_cache::{MeshCache, MeshData, MeshGroup};
 use crate::player_camera::{camera_mode, CameraPreset, CameraSettings, PlayerCamera};
 use crate::room_floor;
@@ -3841,6 +3841,38 @@ impl App {
         ))
     }
 
+    /// ЛКМ по оригинальному HUD: порт `onClick`/`onTabChange` в Nifty.
+    /// Возвращает `true`, если клик поглощён HUD (игровые панели — TODO).
+    fn hud_click(&mut self) -> bool {
+        let Some(cursor) = self.cursor else { return false };
+        let Some(action) = self
+            .hud_assets
+            .as_ref()
+            .and_then(|assets| assets.hit(cursor.x as f32, cursor.y as f32))
+        else {
+            return false;
+        };
+        match action {
+            HudAction::Tab(tab) => self.hud_state.active_tab = tab,
+            // `pauseMenu()`/`onPaused`: optionsMenu виден, пока пауза.
+            HudAction::PauseMenu => {
+                self.hud_state.options_visible = !self.hud_state.options_visible
+            }
+            HudAction::Objective => {
+                self.hud_state.objective_visible = !self.hud_state.objective_visible
+            }
+            // `togglePanel` двигает bottomPanel; здесь — видимость сообщений.
+            HudAction::TogglePanel => {
+                self.hud_state.message_box_visible = !self.hud_state.message_box_visible
+            }
+            // `mapbf-00/01/03`: выбор/зум миникарты — игровое состояние, TODO.
+            HudAction::Query | HudAction::Sell | HudAction::Zoom => {
+                log::debug!("HUD: {action:?} (игровое состояние не перенесено)");
+            }
+        }
+        true
+    }
+
     /// Порт `PlayerCameraState`: слушатель — позиция камеры, а при взгляде
     /// вниз — точка взгляда на полу (`getLookAt`).
     fn update_audio_listener(&self) {
@@ -4724,6 +4756,10 @@ impl App {
     fn hand_mouse_button(&mut self, state: ElementState) {
         match state {
             ElementState::Pressed => {
+                // Оригинальный HUD рисуется поверх мира: сначала Nifty-клик.
+                if self.hud_click() {
+                    return;
+                }
                 // `PlayerInteractionState:768-775`: при `Type.NONE` и
                 // наведённой сущности — поднять, если рука не полна и
                 // `isPickable`, иначе `interact`. При taggable Java сбрасывает

@@ -114,6 +114,39 @@ fn mouse_visible(node: &UiNode) -> bool {
         .unwrap_or(true)
 }
 
+/// Отступ вкладки в ряду: `nifty-tab-button`/`-active` задают `marginLeft`
+/// 4 px, а у экземпляров `customTab` в XML своего margin нет.
+fn child_margin(node: &UiNode, vertical: bool) -> [f32; 4] {
+    let mut margin = sides(node, "margin");
+    if !vertical && is_custom_tab(node) && margin[0] == 0.0 {
+        margin[0] = 4.0;
+    }
+    margin
+}
+
+/// Контрол с именем `name` (`<control name=...>`).
+fn control_is(node: &UiNode, name: &str) -> bool {
+    node.tag == "control"
+        && node
+            .attrs
+            .get("name")
+            .map(|value| value.trim() == name)
+            .unwrap_or(false)
+}
+
+/// Порт `CustomTabControl`: экземпляр в `GameHUD.xml` не задаёт размеры,
+/// их даёт стиль `nifty-tab` (`width/height` 100%). Кнопка вкладки в
+/// оригинальном HUD — 64×64.
+fn is_custom_tab(node: &UiNode) -> bool {
+    control_is(node, "customTab")
+}
+
+/// Порт `CustomTabGroupControl`: его дети-вкладки раскладываются в ряд
+/// кнопок, а не столбцом по умолчанию.
+fn is_custom_tab_group(node: &UiNode) -> bool {
+    control_is(node, "customTabGroup")
+}
+
 fn attr_true(node: &UiNode, key: &str) -> bool {
     node.attrs
         .get(key)
@@ -479,6 +512,11 @@ fn content_rect(node: &UiNode, rect: Rect) -> Rect {
 
 fn main_size(child: &UiNode, vertical: bool, base: f32) -> Option<f32> {
     let key = if vertical { "height" } else { "width" };
+    // `nifty-tab` в Java даёт вкладке размер, даже если экземпляр в XML его
+    // не задаёт: без этого высота `customTab` была 0 и кнопки не рисовались.
+    if is_custom_tab(child) {
+        return Some(dim(child, key, base).unwrap_or(64.0));
+    }
     if let Some(value) = child.attrs.get(key) {
         if value.trim() == "*" {
             return None;
@@ -638,14 +676,20 @@ fn layout_children(
     if children.is_empty() {
         return;
     }
+    // `CustomTabGroupControl` перекладывает вкладки в ряд кнопок 64 px.
+    if is_custom_tab_group(parent) {
+        return axis(&children, inner, false, screen, clip, commands, hits, rects);
+    }
     match parent.attrs.get("childLayout").map(|s| s.trim()) {
         Some("horizontal") => axis(&children, inner, false, screen, clip, commands, hits, rects),
         Some("vertical") => axis(&children, inner, true, screen, clip, commands, hits, rects),
         Some("center") => centered(&children, inner, screen, clip, commands, hits, rects),
         Some("overlay") => overlay(&children, inner, screen, clip, commands, hits, rects),
-        Some("absolute") => absolute(rect, inner, &children, screen, clip, commands, hits, rects),
+        Some("absolute") => {
+            absolute(rect, inner, false, &children, screen, clip, commands, hits, rects)
+        }
         Some("absolute-inside") => {
-            absolute(inner, inner, &children, screen, clip, commands, hits, rects)
+            absolute(inner, inner, true, &children, screen, clip, commands, hits, rects)
         }
         None if parent.tag == "screen"
             && children.len() > 1
@@ -671,7 +715,7 @@ fn axis(
     let mut fixed = 0.0;
     let mut stars = 0usize;
     for child in children {
-        let m = sides(child, "margin");
+        let m = child_margin(child, vertical);
         match main_size(child, vertical, main_base) {
             Some(size) => {
                 fixed += size + if vertical { m[1] + m[3] } else { m[0] + m[2] }
@@ -686,7 +730,7 @@ fn axis(
     };
     let mut cursor = if vertical { inner[1] } else { inner[0] };
     for child in children {
-        let m = sides(child, "margin");
+        let m = child_margin(child, vertical);
         let size = main_size(child, vertical, main_base).unwrap_or(per);
         let child_rect = if vertical {
             let cross = (inner[2] - m[0] - m[2]).max(0.0);
@@ -697,7 +741,9 @@ fn axis(
             r
         } else {
             let cross = (inner[3] - m[1] - m[3]).max(0.0);
-            let h = dim(child, "height", inner[3]).unwrap_or(cross).max(0.0);
+            let h = dim(child, "height", inner[3])
+                .unwrap_or_else(|| if is_custom_tab(child) { cross.min(64.0) } else { cross })
+                .max(0.0);
             let y = inner[1] + m[1] + align_offset_v(cross - h, valign_of(child));
             let r = [cursor + m[0], y, size, h];
             cursor += m[0] + size + m[2];
@@ -765,6 +811,7 @@ fn overlay(
 fn absolute(
     base: Rect,
     inner: Rect,
+    keep_inside: bool,
     children: &[&UiNode],
     screen: &Screen,
     clip: Option<Rect>,
@@ -783,15 +830,73 @@ fn absolute(
         };
         let free_w = (base[2] - m[0] - m[2] - w).max(0.0);
         let free_h = (base[3] - m[1] - m[3] - h).max(0.0);
-        let x = match dim(child, "x", base[2]) {
+        let mut x = match dim(child, "x", base[2]) {
             Some(value) => base[0] + value,
             None => base[0] + m[0] + align_offset(free_w, halign_of(child)),
         };
-        let y = match dim(child, "y", base[3]) {
+        let mut y = match dim(child, "y", base[3]) {
             Some(value) => base[1] + value,
             None => base[1] + m[1] + align_offset_v(free_h, valign_of(child)),
         };
+        // `absolute-inside` = `AbsolutePositionLayout.KeepInsidePostProcess`:
+        // `x/y="100%"` — правый/нижний край, а не вылет за родителя.
+        if keep_inside {
+            let max_x = (base[0] + base[2] - w).max(base[0]);
+            let max_y = (base[1] + base[3] - h).max(base[1]);
+            x = x.max(base[0]).min(max_x);
+            y = y.max(base[1]).min(max_y);
+        }
         layout_node(child, [x, y, w, h], screen, clip, commands, hits, rects);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::UiDocument;
+
+    fn hud_screen() -> crate::Screen {
+        let document = UiDocument::parse(include_str!(
+            "../../../vendor/OpenKeeper/assets/Interface/GameHUD.xml"
+        ))
+        .expect("GameHUD.xml");
+        let screen = document.screen("hud").expect("hud screen").clone();
+        let _ = screen.layout(1280.0, 720.0);
+        screen
+    }
+
+    /// `customTab` получает 64 px из стиля `nifty-tab`, вкладки идут в ряд,
+    /// а `Screen::hit` возвращает id вкладки.
+    #[test]
+    fn custom_tabs_have_64px_rects_and_hit_ids() {
+        let screen = hud_screen();
+        let ids = ["tab-creature", "tab-room", "tab-spell", "tab-workshop"];
+        let mut previous_x = -1.0;
+        for id in ids {
+            let rect = screen.rect(id).expect("tab rect");
+            assert_eq!(rect[2], 64.0, "{id} width");
+            assert_eq!(rect[3], 64.0, "{id} height");
+            assert!(rect[0] > previous_x, "{id} laid out in a row");
+            previous_x = rect[0];
+            let center = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+            assert_eq!(screen.hit(center.0, center.1).as_deref(), Some(id));
+        }
+    }
+
+    /// Кнопки миникарты берут действие из `interact` в `GameHUD.xml`.
+    #[test]
+    fn minimap_buttons_return_hud_actions() {
+        let screen = hud_screen();
+        let menu = screen.rect("menuButton").expect("menu button");
+        assert_eq!(
+            screen.hit(menu[0] + 32.0, menu[1] + 8.0).as_deref(),
+            Some("pauseMenu()")
+        );
+        let zoom = screen.rect("zoomButton").expect("zoom button");
+        assert_eq!(
+            screen.hit(zoom[0] + 32.0, zoom[1] + 8.0).as_deref(),
+            Some("resizeMap()")
+        );
     }
 }
 
