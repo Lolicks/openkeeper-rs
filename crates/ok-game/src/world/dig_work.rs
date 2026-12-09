@@ -370,6 +370,10 @@ impl World {
         tpf: f32,
         rng: &mut JavaRandom,
     ) -> Option<WorkRequest> {
+        // `TaskComponent.taskStarted`: с первой обработки задача исполняется,
+        // время на ней копится с этого такта (`WORK.update`).
+        let just_started = !self.creatures[id.0].worker_task_started;
+        self.creatures[id.0].worker_task_started = true;
         let creature = &mut self.creatures[id.0];
         if creature.owner_id < KEEPER1_ID as u8 {
             return None;
@@ -479,7 +483,11 @@ impl World {
         }
         let execute_allowed = still_valid || swing_playing;
 
-        work.elapsed = work.elapsed.map(|elapsed| elapsed + tpf);
+        if just_started {
+            work.elapsed = Some(0.0);
+        } else {
+            work.elapsed = work.elapsed.map(|elapsed| elapsed + tpf);
+        }
         if self.creatures[id.0].stopped_or_at_walk_end() {
             if let Some(side) = self.dig_target(kwd, id, feet, work.tile) {
                 work.side = side;
