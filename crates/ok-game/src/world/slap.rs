@@ -351,8 +351,9 @@ mod tests {
             creature.navigation = None;
         }
 
-        world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
         assert!(world.slap_creature(id));
+        world.advance_logic_time(1.0 / f32::from(TICKS_PER_SEC));
+        world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
         let creature = &world.creatures[id.0];
         assert_eq!(creature.efficiency, 90);
         assert_eq!(creature.damage, Some(7));
@@ -391,6 +392,7 @@ mod tests {
         world.slap_creature(id);
         assert_eq!(world.slap_count(PLAYER, 1), 1);
         assert_eq!(world.creatures[id.0].damage, Some(7));
+        world.advance_logic_time(1.0 / f32::from(TICKS_PER_SEC));
         world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
         world.slap_creature(id);
         let creature = &world.creatures[id.0];
@@ -406,7 +408,8 @@ mod tests {
         let id = WorldCreatureId(0);
         world.creatures[id.0].sleep = None;
         world.slap_creature(id);
-        for _ in 0..101 {
+        for _ in 0..100 {
+            world.advance_logic_time(1.0 / f32::from(TICKS_PER_SEC));
             world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
         }
         assert_eq!(world.creatures[id.0].efficiency, 80);
@@ -421,7 +424,8 @@ mod tests {
         let id = WorldCreatureId(0);
         world.creatures[id.0].sleep = None;
         world.slap_creature(id);
-        for _ in 0..(10 * u32::from(TICKS_PER_SEC) + 1) {
+        for _ in 0..(10 * u32::from(TICKS_PER_SEC)) {
+            world.advance_logic_time(1.0 / f32::from(TICKS_PER_SEC));
             world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
         }
         assert_eq!(world.creatures[id.0].slap_started_at(), None);
@@ -471,12 +475,13 @@ mod tests {
                 });
             }
 
-            // Время такта растёт до систем: шлепок на тике виден в этом же такте.
+            // Порядок Java: действие игрока (шлепок) из очереди, затем
+            // время такта растёт, затем системы, включая `SlapSystem`.
             for tick in 0..ticks {
-                world.advance_logic_time(1.0 / f32::from(TICKS_PER_SEC));
                 if slap_ticks.contains(&tick) {
                     world.slap_creature(id);
                 }
+                world.advance_logic_time(1.0 / f32::from(TICKS_PER_SEC));
                 world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
             }
 
