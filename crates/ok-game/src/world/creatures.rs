@@ -701,7 +701,9 @@ impl World {
                 removed: false,
                 health: (condition != CreatureCondition::Dead)
                     .then_some(Health { current, maximum }),
-                gold: (f64::from(base.gold_held) * 0.01 * f64::from(attrs.max_gold)) as i32,
+                // `getStartingGold`: `(int) (percent * 0.01 * maxGold)`; float
+                // точно не даёт целого при 100 %, поэтому округление вниз.
+                gold: (i32::from(base.gold_held) * attrs.max_gold / 100).min(attrs.max_gold),
                 max_gold: attrs.max_gold,
                 efficiency: 80, // CreaturesController устанавливает CreatureEfficiency при создании.
                 hand_carried: false,
