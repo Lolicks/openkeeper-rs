@@ -96,7 +96,7 @@ pub(super) struct PayDays {
 }
 
 /// `WorldUtils.TILE_WIDTH`.
-const TILE_WIDTH: f32 = 1.0;
+pub(crate) const TILE_WIDTH: f32 = 1.0;
 
 fn center((x, z): Point) -> PlanePoint {
     [f32::from(x), f32::from(z)]

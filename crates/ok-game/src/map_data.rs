@@ -44,6 +44,11 @@ pub(crate) fn fast_math_next_random_int(min: i32, max: i32) -> i32 {
     FAST_MATH_RANDOM.with(|rng| rng.borrow_mut().next_int(bound) as i32 + min)
 }
 
+/// Порт `FastMath.nextRandomFloat` (`FastMath.rand.nextFloat()`).
+pub(crate) fn fast_math_next_random_float() -> f32 {
+    FAST_MATH_RANDOM.with(|rng| rng.borrow_mut().next_float())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

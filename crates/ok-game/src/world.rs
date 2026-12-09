@@ -67,6 +67,7 @@ mod pay;
 mod treasury;
 pub use treasury::Treasury;
 pub use pay::{CreaturePay, PayWork, MAX_COLLECTION_ATTEMPTS};
+use pay::TILE_WIDTH;
 
 pub mod library;
 mod research;
@@ -1208,10 +1209,18 @@ impl World {
                 return;
             }
         }
+        // `ObjectsController.addLooseGold` сдвигает кучу внутри тайла
+        // (`nextFloat(TILE_WIDTH) - TILE_WIDTH / 2`), чтобы кучи не слипались:
+        // поиск кучи идёт по позиции сущности, и две кучи на одном тайле
+        // должны быть в разных местах.
+        let offset = |value: u16| {
+            let jitter = crate::map_data::fast_math_next_random_float() - 0.5;
+            f32::from(value) + jitter * TILE_WIDTH
+        };
         self.push_object(WorldObject {
             object_id: OBJECT_GOLD_ID,
             owner_id: NEUTRAL_PLAYER_ID,
-            position: [f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)],
+            position: [offset(tile.0), FLOOR_HEIGHT, offset(tile.1)],
             rotation: 0.0,
             additional_mesh: None,
             library_item: None,
