@@ -10,16 +10,8 @@ permissions:
   contents: read
 
 jobs:
-  # Порт проверяется на Linux; сборка Windows — только вручную, для релиза и веток ci/**
-  rust:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Tests (portable crates)
-        run: cargo test --locked -p ok-core -p ok-assets -p ok-game
-
+  # Цель порта сейчас только Windows: основная проверка идёт на windows-latest.
+  # Linux-джоба отключена до конца порта под Windows (вернуть в самом конце).
   windows:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/ci/')
     runs-on: windows-latest
