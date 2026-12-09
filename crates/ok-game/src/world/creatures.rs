@@ -1854,6 +1854,7 @@ impl World {
             dig_work: None,
             worker_motionless: None,
             worker_lost_task: false,
+            worker_task_started: false,
             damage: None,
             recuperating: None,
             own_land_health_increase: 0,
