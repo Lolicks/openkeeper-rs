@@ -120,8 +120,9 @@ impl World {
     /// и казино. Вселение и `CasinoBigWinner` пока не перенесены.
     pub(super) fn pick_up_loose_gold(&mut self, kwd: &KwdFile, id: WorldCreatureId, point: Point) {
         let creature = &self.creatures[id.0];
+        let free = creature.max_gold - creature.gold;
         // `gold.gold >= gold.maxGold` — проверка до правил комнат.
-        if creature.gold >= creature.max_gold {
+        if free <= 0 {
             return;
         }
         if !creature.worker || i16::from(creature.owner_id) < KEEPER1_ID {
@@ -137,8 +138,6 @@ impl World {
         }
         let Some(pile) = self.loose_pile_at(point) else { return };
         let gold = self.objects[pile.0].as_ref().unwrap().loose_gold.unwrap();
-        // `giveObject` берёт всю кучу, лишнее возвращается кучей на полу.
-        let free = self.creatures[id.0].max_gold - self.creatures[id.0].gold;
         let taken = gold.min(free);
         self.creatures[id.0].gold += taken;
         let left = gold - taken;
