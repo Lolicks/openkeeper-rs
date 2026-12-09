@@ -121,18 +121,17 @@ impl World {
     pub(super) fn pick_up_loose_gold(&mut self, kwd: &KwdFile, id: WorldCreatureId, point: Point) {
         let creature = &self.creatures[id.0];
         let free = creature.max_gold - creature.gold;
-        // `gold.gold >= gold.maxGold` — проверка до правил комнат.
         if free <= 0 {
             return;
         }
+        // Ручной подбор (Java остаётся в CreatureController.pickUpLooseGold).
         if !creature.worker || i16::from(creature.owner_id) < KEEPER1_ID {
             if self.keeps_gold(kwd, point) {
                 return;
             }
         } else {
-            // Полный рабочий хранителя больше не подбирает (0x488930).
             let margin = self.level_variables.get(&MiscType::WorkerFullGoldMargin.value()).copied().unwrap_or(0);
-            if creature.gold >= creature.max_gold - margin {
+            if free <= margin {
                 return;
             }
         }
