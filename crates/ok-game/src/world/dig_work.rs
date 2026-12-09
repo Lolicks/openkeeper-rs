@@ -23,6 +23,21 @@ const IDLE_RECHECK_SECONDS: f32 = 5.0;
 fn task_priority(kind: WorkKind) -> u32 {
     match kind {
         WorkKind::Dig => 10,
+        // ClaimWallTileTask переопределяет приоритет.
+        WorkKind::ClaimWall => 176,
+        WorkKind::Claim | WorkKind::RepairWall | WorkKind::ClaimRoom => 100,
+    }
+}
+
+/// `AbstractTask.isRemovable` для задачи в очереди: `!isValid(null)`.
+fn task_is_valid(world: &World, kwd: &KwdFile, point: Point, owner: u8, kind: WorkKind) -> bool {
+    match kind {
+        WorkKind::Dig => world.is_tile_to_dig(kwd, point, owner),
+        // С существом эти задачи дополнительно требуют снятой метки.
+        WorkKind::ClaimWall => world.is_claimable_wall(kwd, point.0, point.1, owner),
+        WorkKind::Claim => world.is_claimable_tile(kwd, point.0, point.1, owner),
+        WorkKind::RepairWall => world.is_repairable_wall(kwd, point.0, point.1, owner),
+        WorkKind::ClaimRoom => world.is_claimable_room(kwd, point.0, point.1, owner),
     }
 }
 
@@ -44,6 +59,14 @@ pub struct DigWork {
 enum WorkKind {
     /// `DigTileTask` (`DIG_TILE`).
     Dig,
+    /// `ClaimTileTask` (`CLAIM_TILE`).
+    Claim,
+    /// `ClaimWallTileTask` (`CLAIM_WALL`).
+    ClaimWall,
+    /// `RepairWallTileTask` (`REPAIR_WALL`).
+    RepairWall,
+    /// `ClaimRoomTask` (`CLAIM_ROOM`).
+    ClaimRoom,
 }
 
 /// Порт `CarryGoldToTreasuryTask`: рабочему назначен тайл Сокровищницы, куда
@@ -103,6 +126,32 @@ fn center((x, z): Point) -> PlanePoint {
 
 fn distance(a: Point, b: Point) -> u32 {
     u32::from(a.0.abs_diff(b.0)) + u32::from(a.1.abs_diff(b.1))
+}
+
+/// `AbstractTileTask.getLoopEnd`: когда заканчивается виток рабочей анимации,
+/// играющей с начала работы.
+fn loop_end(creature: Option<&Creature>, animation: u8, elapsed: f32) -> f32 {
+    let Some(animation) = creature.and_then(|def| def.animation(animation)) else {
+        return elapsed;
+    };
+    let ArtResourceData::AnimatingMesh { frames, fps, .. } = animation.data else {
+        return elapsed;
+    };
+    if fps == 0 {
+        return elapsed;
+    }
+    let round = frames as f32 / fps as f32;
+    (elapsed / round).ceil() * round
+}
+
+/// `AbstractTileTask.isBlowDue`: первый удар в такт начала работы, затем
+/// каждый такт после конца витка анимации. Возвращает новый `swing_end`.
+fn blow_end(creature: Option<&Creature>, animation: u8, elapsed: f32, swing_end: f32) -> f32 {
+    if swing_end == 0.0 {
+        elapsed + loop_end(creature, animation, elapsed)
+    } else {
+        swing_end
+    }
 }
 
 fn swing_end(creature: Option<&Creature>, time: f32, first: bool, last: bool) -> f32 {
@@ -204,27 +253,65 @@ impl World {
             return;
         }
         let mut tasks = std::mem::take(&mut self.dig_tasks);
-        tasks.queue.retain(|&(player, point), _| self.is_tile_to_dig(kwd, point, player));
+        tasks.queue.retain(|&(player, point), work| {
+            if !task_is_valid(self, kwd, point, player, work.kind) {
+                return false;
+            }
+            // После снятия отметки тайл может дать другую работу
+            // (`createTerrainTask` в том же обходе).
+            if let Some(replacement) = self.terrain_task(kwd, point, player) {
+                work.kind = replacement;
+            }
+            true
+        });
         // `onTilesChange` обходит изменённый тайл и затем N/E/S/W. Все метки
         // прямоугольника уже записаны; повторный просмотр не меняет дату задачи.
         for point in updated.iter().copied().flat_map(around) {
-            let Some(tile) = self.tile(point.0, point.1).filter(|t| t.selected_by != 0) else {
-                continue;
-            };
             for owner in KEEPER1_ID as u8..16 {
-                if tile.is_selected(owner)
-                    && self.players.contains(&owner)
-                    && tile_work::can_damage_tile(self.terrain(kwd, tile), tile.owner_id, owner)
-                {
-                    tasks.queue.entry((owner, point)).or_insert_with(|| {
-                        let serial = tasks.next_serial;
-                        tasks.next_serial += 1;
-                        QueuedWork { kind: WorkKind::Dig, serial }
-                    });
+                if !self.players.contains(&owner) {
+                    continue;
                 }
+                let Some(kind) = self.terrain_task(kwd, point, owner) else {
+                    continue;
+                };
+                tasks.queue.entry((owner, point)).or_insert_with(|| {
+                    let serial = tasks.next_serial;
+                    tasks.next_serial += 1;
+                    QueuedWork { kind, serial }
+                });
             }
         }
         self.dig_tasks = tasks;
+    }
+
+    /// Порт `TaskManager.createTerrainTask`: какую работу даёт тайл игроку.
+    /// Порядок проверок важен: копание, стена, захват, ремонт, комната.
+    fn terrain_task(&self, kwd: &KwdFile, point: Point, player_id: u8) -> Option<WorkKind> {
+        let tile = self.tile(point.0, point.1)?;
+        let terrain = self.terrain(kwd, tile)?;
+        if self.is_selected(point.0, point.1, player_id) {
+            return Some(WorkKind::Dig);
+        }
+        if self.is_claimable_wall(kwd, point.0, point.1, player_id) {
+            // Ничейная укреплённая стена становится работой только ниже
+            // половины здоровья (DKII.EXE 0x453E90).
+            if !terrain.has_flag(terrain_flag::OWNABLE)
+                || i32::from(tile.health) < i32::from(tile.max_health) / 2
+            {
+                return Some(WorkKind::ClaimWall);
+            }
+            return None;
+        }
+        if self.is_claimable_tile(kwd, point.0, point.1, player_id) {
+            return Some(WorkKind::Claim);
+        }
+        if self.is_repairable_wall(kwd, point.0, point.1, player_id) {
+            return Some(WorkKind::RepairWall);
+        }
+        if self.is_claimable_room(kwd, point.0, point.1, player_id) {
+            return Some(WorkKind::ClaimRoom);
+        }
+        None
     }
 
     fn is_tile_to_dig(&self, kwd: &KwdFile, point: Point, owner: u8) -> bool {
@@ -376,14 +463,21 @@ impl World {
             return None;
         };
 
-        // `WORK` может пережить снятие метки и смену террейна до конца удара.
-        let still_tagged = self.is_tile_to_dig(kwd, work.tile, owner);
-        if !(still_tagged || work.swing_end > 0.0)
-            || !self.open_dig_sides(kwd, work.tile).any(|side| !self.full_dig_side(side))
+        // `WORK.update`: `!isAssignedTaskValid() && !(isTooMuchGold() && dropGoldToTreasury())`
+        // уводит в `IDLE` (задача снимается в `WORK.exit`). С существом
+        // `DigTileTask.isValid` требует открытой стороны (`hasWorkSpot`), а
+        // `ClaimTileTask` живёт, пока играет конец анимации (`duration < 0`).
+        let swing_playing = work.swing_end > 0.0 || work.elapsed.is_some_and(|elapsed| elapsed < 0.0);
+        let has_spot = self.open_dig_sides(kwd, work.tile).any(|side| !self.full_dig_side(side));
+        let still_valid = task_is_valid(self, kwd, work.tile, owner, work.kind)
+            && (work.kind != WorkKind::Dig || has_spot);
+        if (!still_valid && !swing_playing)
+            && !(self.too_much_gold(id) && self.assign_gold_to_treasury(kwd, id))
         {
             self.creatures[id.0].dig_work = None;
             return Some(WorkRequest::Enter);
         }
+        let execute_allowed = still_valid || swing_playing;
 
         work.elapsed = work.elapsed.map(|elapsed| elapsed + tpf);
         if self.creatures[id.0].stopped_or_at_walk_end() {
@@ -392,24 +486,58 @@ impl World {
                 let creature = &self.creatures[id.0];
                 if distance_squared(creature.pose.position, center(side)) < 0.5 {
                     let elapsed = *work.elapsed.get_or_insert(0.0);
-                    if elapsed >= work.swing_end {
-                        if !still_tagged {
-                            work.swing_end = 0.0;
-                        } else if self.full_dig_side(feet) {
-                            let creature = &mut self.creatures[id.0];
-                            creature.dig_work = None;
-                            creature.worker_lost_task = true;
-                            return None;
-                        } else {
-                            let def_id = creature.creature_id;
-                            let gold = self.damage_tile_with_worker(kwd, work.tile, owner, Some(id));
-                            self.give_mined_gold(kwd, id, gold, rng);
-                            work.swing_end = swing_end(
-                                kwd.creatures.as_ref().and_then(|defs| defs.get(&def_id)),
-                                elapsed,
-                                work.swing_end == 0.0,
-                                !self.is_tile_to_dig(kwd, work.tile, owner),
-                            );
+                    if execute_allowed && elapsed >= work.swing_end {
+                        let def_id = creature.creature_id;
+                        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&def_id));
+                        match work.kind {
+                            WorkKind::Dig => {
+                                if !still_valid {
+                                    work.swing_end = 0.0;
+                                } else if self.full_dig_side(feet) {
+                                    let creature = &mut self.creatures[id.0];
+                                    creature.dig_work = None;
+                                    creature.worker_lost_task = true;
+                                    return None;
+                                } else {
+                                    let gold = self.damage_tile_with_worker(kwd, work.tile, owner, Some(id));
+                                    self.give_mined_gold(kwd, id, gold, rng);
+                                    work.swing_end = swing_end(
+                                        def,
+                                        elapsed,
+                                        work.swing_end == 0.0,
+                                        !self.is_tile_to_dig(kwd, work.tile, owner),
+                                    );
+                                }
+                            }
+                            // `ClaimTileTask`: ничейный «пол» захватывается
+                            // каждый такт начиная со второго, комната и стены
+                            // — ударами (EATING или SLEEPING).
+                            WorkKind::Claim => {
+                                if self.is_ground_tile(kwd, work.tile) {
+                                    if elapsed > 0.0 {
+                                        let tile = work.tile;
+                                        self.apply_claim_tile_with_worker(kwd, tile.0, tile.1, owner, Some(id));
+                                    }
+                                } else if elapsed >= work.swing_end {
+                                    let tile = work.tile;
+                                    self.apply_claim_tile_with_worker(kwd, tile.0, tile.1, owner, Some(id));
+                                    work.swing_end = blow_end(def, animation_type::EATING, elapsed, work.swing_end);
+                                }
+                            }
+                            WorkKind::ClaimWall | WorkKind::RepairWall => {
+                                if elapsed >= work.swing_end {
+                                    let tile = work.tile;
+                                    self.apply_claim_tile_with_worker(kwd, tile.0, tile.1, owner, Some(id));
+                                    work.swing_end = blow_end(def, animation_type::SLEEPING, elapsed, work.swing_end);
+                                }
+                            }
+                            WorkKind::ClaimRoom => {
+                                if elapsed >= work.swing_end {
+                                    let tile = work.tile;
+                                    self.apply_claim_tile_with_worker(kwd, tile.0, tile.1, owner, Some(id));
+                                    work.swing_end = blow_end(def, animation_type::EATING, elapsed, work.swing_end);
+                                }
+                            }
                         }
                     }
                 } else if stopped {
@@ -419,6 +547,16 @@ impl World {
         }
         self.creatures[id.0].dig_work = Some(work);
         None
+    }
+
+    /// `ClaimTileTask.isGround`: не твёрдый террейн, который при полном
+    /// здоровье превращается в другой.
+    fn is_ground_tile(&self, kwd: &KwdFile, tile: Point) -> bool {
+        self.tile(tile.0, tile.1)
+            .and_then(|tile| self.terrain(kwd, tile))
+            .is_some_and(|terrain| {
+                !terrain.has_flag(terrain_flag::SOLID) && tile_work::converts_at_full_health(terrain)
+            })
     }
 
     /// `processUnemployedWorkerQueue`. Без работы рабочий получает `false` и
@@ -652,5 +790,41 @@ mod tests {
         assert_eq!(world.keeper(PLAYER).unwrap().gold(), carried);
         let room = world.tile(2, 2).unwrap().room_id.expect("treasury");
         assert_eq!(world.treasury(room).unwrap().used_capacity(), carried);
+    }
+
+    /// Захват ничейного «пола»: `TaskManager.createTerrainTask` даёт
+    /// `ClaimTileTask`, рабочий подходит и захватывает тайл
+    /// (`ClaimTileTask.executeTask` → `MapController.applyClaimTile`).
+    #[test]
+    fn worker_claims_unowned_floor_tile() {
+        let mut kwd = fixture();
+        let dirt_id = 4u8;
+        let claimed_id = 5u8;
+        let mut dirt = terrain(dirt_id, 0);
+        dirt.max_health_type_terrain_id = claimed_id;
+        dirt.starting_health = 50;
+        let claimed = terrain(claimed_id, terrain_flag::OWNABLE);
+        if let Some(terrains) = kwd.terrain_tiles.as_mut() {
+            terrains.insert(dirt_id, dirt);
+            terrains.insert(claimed_id, claimed);
+        }
+        // (2,1) — нейтральный «пол», который при полном здоровье становится своим.
+        kwd.map.as_mut().unwrap().tiles[7 + 2].terrain_id = dirt_id;
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let id = WorldCreatureId(0);
+        world.sync_dig_tasks(&kwd, &[(2, 1)]);
+        let mut rng = JavaRandom::new(0);
+
+        assert!(world.tick_digger(&kwd, id, 0.0, 1.0 / 30.0, &mut rng).is_some());
+        let work = world.creatures[id.0].dig_work.expect("claim work");
+        assert_eq!(work.tile, (2, 1));
+        assert_eq!(work.kind, WorkKind::Claim);
+
+        // Рабочий на месте: следующий такт исполняет задачу.
+        world.creatures[id.0].pose.position = [f32::from(work.side.0), f32::from(work.side.1)];
+        world.creatures[id.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, id, 1.0 / 30.0, 1.0 / 30.0, &mut rng);
+        assert_eq!(world.tile(2, 1).unwrap().terrain_id, claimed_id);
+        assert_eq!(world.tile(2, 1).unwrap().owner_id, PLAYER);
     }
 }
