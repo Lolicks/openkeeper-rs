@@ -539,6 +539,18 @@ mod tests {
     }
 
     #[test]
+    fn repeated_misc_variable_overrides_by_id() {
+        // Java: variables.put(key, ...) в HashMap — запись с тем же MiscType
+        // заменяется (вторая секция VARIABLES переопределяет GlobalVariables).
+        let id = MiscType::ClaimTileHealth.value();
+        let vars = parse_vars(&[record(id, 825, 0, 0), record(id, 900, 1, 2)]);
+        let variable = vars.variables.get(&id).expect("known");
+        assert_eq!(variable.value, 900.0);
+        assert_eq!(variable.unknown1, 1);
+        assert_eq!(vars.variables.len(), 1);
+    }
+
+    #[test]
     fn known_misc_type_stays_in_raw_id_map() {
         let id = MiscType::ClaimTileHealth.value();
         let vars = parse_vars(&[record(id, 825, 0, 0)]);

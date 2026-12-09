@@ -191,10 +191,12 @@ impl KwdHeader {
     /// `ArithmeticException` (деление на ноль). Здесь возвращается 0, чтобы
     /// заголовок можно было безопасно сформировать/прочитать. Секции с
     /// `itemCount == 0` всё равно не читают записи (`for 0..item_count`).
+    /// При `size < headerSize` Java получил бы отрицательное число
+    /// (переполнение long), здесь осознанно 0.
     ///
     /// Предупреждение: применимо не ко всем секциям.
     pub fn item_size(&self) -> u64 {
-        (self.size - self.header_size as u64) / self.item_count.max(1) as u64
+        self.size.saturating_sub(self.header_size as u64) / self.item_count.max(1) as u64
     }
 }
 
@@ -698,12 +700,7 @@ fn merge_triggers_by_id(
 ) {
     let list = slot.get_or_insert_with(Vec::new);
     for trigger in values {
-        let id = trigger.id();
-        if let Some(existing) = list.iter_mut().find(|item| item.id() == id) {
-            *existing = trigger;
-        } else {
-            list.push(trigger);
-        }
+        triggers::insert_trigger(list, trigger);
     }
 }
 
@@ -1257,6 +1254,37 @@ mod tests {
         let mut kwd = KwdFile::default();
         kwd.read_file_contents(&mut r).unwrap();
         kwd
+    }
+
+    /// Секция THINGS целиком через общий парсер: вещь читается из данных.
+    #[test]
+    fn things_section_is_parsed() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1i32.to_le_bytes()); // posX
+        body.extend_from_slice(&2i32.to_le_bytes()); // posY
+        body.extend_from_slice(&0i32.to_le_bytes()); // unknown1
+        body.extend_from_slice(&3u16.to_le_bytes()); // triggerId
+        body.push(4); // doorId
+        body.push(5); // playerId
+        body.push(things::door_flag::BLUEPRINT);
+        body.extend_from_slice(&[0, 0, 0]); // unknown2
+
+        let mut data = things::THING_DOOR.to_le_bytes().to_vec();
+        data.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        data.extend_from_slice(&body);
+
+        let payload = default_payload(1, data.len() as u32);
+        let mut bytes = Vec::new();
+        push_section(&mut bytes, MapDataType::THINGS.0, &payload, &data);
+
+        let kwd = parse(&bytes);
+        let list = kwd.things.expect("things");
+        assert_eq!(list.len(), 1);
+        let things::Thing::Door(door) = &list[0] else {
+            panic!("expected door");
+        };
+        assert_eq!(door.flag, things::door_flag::BLUEPRINT);
+        assert_eq!((door.pos_x, door.pos_y), (1, 2));
     }
 
     #[test]

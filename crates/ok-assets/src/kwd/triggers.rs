@@ -140,7 +140,7 @@ pub mod action_type {
     pub const SET_TIMER_SPEECH: u32 = 51;
 }
 
-/// Порт `TriggerGeneric.ComparisonType`.
+/// Порт `TriggerGeneric.ComparisonType` (`TriggerGeneric.java:31-57`).
 pub mod comparison_type {
     pub const NONE: u8 = 0;
     pub const LESS_THAN: u8 = 1;
@@ -149,6 +149,28 @@ pub mod comparison_type {
     pub const GREATER_THAN: u8 = 4;
     pub const GREATER_OR_EQUAL_TO: u8 = 5;
     pub const NOT_EQUAL_TO: u8 = 6;
+}
+
+/// Порт `ConversionUtils.parseEnum(value, ComparisonType.class)`:
+/// неизвестное значение в Java даёт `null` (с предупреждением).
+///
+/// Раньше здесь сохранялось сырое значение, и потребители получали
+/// `Some(unknown)` вместо `None`.
+pub fn parse_comparison(value: u8) -> Option<u8> {
+    match value {
+        comparison_type::NONE
+        | comparison_type::LESS_THAN
+        | comparison_type::LESS_OR_EQUAL_TO
+        | comparison_type::EQUAL_TO
+        | comparison_type::GREATER_THAN
+        | comparison_type::GREATER_OR_EQUAL_TO
+        | comparison_type::NOT_EQUAL_TO => Some(value),
+        other => {
+            // Java: "Value {0} not specified for enum class {1}!"
+            log::warn!("Value {other} not specified for ComparisonType!");
+            None
+        }
+    }
 }
 
 /// Данные триггера: порт `setUserData(name, value)` — те же строковые ключи.
@@ -218,7 +240,12 @@ fn check_null(d: &mut ByteReader, body: &[u8], len: usize) -> Result<(), KwdErro
 /// Порт `KwdFile.readTriggers(KwdHeader, IResourceReader)`.
 pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigger>, KwdError> {
     // Оригинал: readChunk(size - headerSize) — не dataSize!
-    let chunk = ((header.size - header.header_size as u64).min(r.remaining() as u64)) as usize;
+    // Осознанное отличие от Java: при size < headerSize Java бросил бы
+    // исключение (отрицательная длина чанка), здесь читается 0 байт.
+    let chunk = header
+        .size
+        .saturating_sub(header.header_size as u64)
+        .min(r.remaining() as u64) as usize;
     let data = r.read_bytes(chunk)?;
     let mut reader = ByteReader::new(data);
 
@@ -233,81 +260,85 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
         let trigger = match tag[0] {
             TRIGGER_GENERIC => {
                 let body = reader.read_bytes(tag[1] as usize)?;
+                // Java берёт triggerType/repeatTimes от конца записи
+                // (KwdFile.java:2399-2403). Запись короче 2 байт в Java
+                // упала бы на индексе; здесь осознанно используем 0.
                 let n = body.len();
-                let trigger_type = body[n - 2];
-                let repeat_times = body[n - 1];
+                let trigger_type = body.get(n.wrapping_sub(2)).copied().unwrap_or(0);
+                let repeat_times = body.get(n.wrapping_sub(1)).copied().unwrap_or(0);
                 let mut common = TriggerCommon {
                     repeat_times,
                     ..Default::default()
                 };
-                // id/idNext/idChild после 8 байтов данных
-                common.id = u16::from_le_bytes([body[8], body[9]]);
-                common.id_next = u16::from_le_bytes([body[10], body[11]]);
-                common.id_child = u16::from_le_bytes([body[12], body[13]]);
+                // id/idNext/idChild после 8 байтов данных. Короткая запись в
+                // Java бросила бы исключение; здесь осознанно 0.
+                common.id = le_u16_at(&body, 8);
+                common.id_next = le_u16_at(&body, 10);
+                common.id_child = le_u16_at(&body, 12);
                 // body[14..16] — пропуск в оригинале
 
-                let mut d = ByteReader::new(&body[..8]);
+                let mut d = ByteReader::new(&body[..body.len().min(8)]);
                 let mut comparison = None;
                 let t = trigger_type as u32;
                 match t {
                     target_type::AP_CONGREGATE_IN | target_type::AP_POSESSED_CREATURE_ENTERS => {
-                        comparison = Some(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8()?);
                         d_u8(&mut d, &mut common.data, "playerId")?;
                         d_u8(&mut d, &mut common.data, "targetId")?; // creatureId, objectId
                         d_u8(&mut d, &mut common.data, "targetType")?; // 3 = Creature, 6 = Object
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::AP_SLAB_TYPES => {
-                        comparison = Some(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8()?);
                         d_u8(&mut d, &mut common.data, "playerId")?;
                         d_u8(&mut d, &mut common.data, "terrainId")?;
-                        check_null(&mut d, &body[0..8], 1)?;
+                        check_null(&mut d, &body, 1)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::AP_TAG_PART_OF
                     | target_type::AP_TAG_ALL_OF
                     | target_type::AP_CLAIM_PART_OF
                     | target_type::AP_CLAIM_ALL_OF => {
-                        comparison = Some(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8()?);
                         d_u8(&mut d, &mut common.data, "playerId")?;
-                        check_null(&mut d, &body[0..8], 2)?;
+                        check_null(&mut d, &body, 2)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PLAYER_DUNGEON_BREACHED | target_type::PLAYER_ENEMY_BREACHED => {
                         d_u8(&mut d, &mut common.data, "playerId")?; // 0 = Any
-                        check_null(&mut d, &body[0..8], 7)?;
+                        check_null(&mut d, &body, 7)?;
                     }
                     target_type::PLAYER_KILLED => {
                         d_u8(&mut d, &mut common.data, "playerId")?; // 0 = Any
-                        check_null(&mut d, &body[0..8], 3)?;
+                        check_null(&mut d, &body, 3)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PLAYER_CREATURE_PICKED_UP
                     | target_type::PLAYER_CREATURE_SLAPPED
                     | target_type::PLAYER_CREATURE_SACKED => {
                         d_u8(&mut d, &mut common.data, "creatureId")?; // 0 = Any
-                        check_null(&mut d, &body[0..8], 7)?;
+                        check_null(&mut d, &body, 7)?;
                     }
                     target_type::PLAYER_CREATURE_DROPPED => {
                         d_u8(&mut d, &mut common.data, "creatureId")?; // 0 = Any
                         d_u8(&mut d, &mut common.data, "roomId")?; // 0 = Any
-                        check_null(&mut d, &body[0..8], 6)?;
+                        check_null(&mut d, &body, 6)?;
                     }
                     target_type::PLAYER_CREATURES | target_type::PLAYER_HAPPY_CREATURES => {
-                        comparison = Some(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8()?);
                         d_u8(&mut d, &mut common.data, "creatureId")?;
                         d_u8(&mut d, &mut common.data, "flag")?; // 0x1 = Value, !0x1 = Player
                         d_u8(&mut d, &mut common.data, "playerId")?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PLAYER_ANGRY_CREATURES => {
-                        comparison = Some(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8()?);
                         d_u8(&mut d, &mut common.data, "creatureId")?; // 0 = Any
-                        check_null(&mut d, &body[0..8], 2)?; // Фиксированный порог гнева
+                        check_null(&mut d, &body, 2)?; // Фиксированный порог гнева
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PLAYER_CREATURES_KILLED | target_type::PLAYER_KILLS_CREATURES => {
-                        comparison = Some(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8()?);
                         d_u8(&mut d, &mut common.data, "targetId")?; // playerId
                         d_u8(&mut d, &mut common.data, "flag")?;
                         d_u8(&mut d, &mut common.data, "playerId")?;
@@ -316,14 +347,14 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     target_type::PLAYER_ROOMS
                     | target_type::PLAYER_ROOM_SLABS
                     | target_type::PLAYER_ROOM_SIZE => {
-                        comparison = Some(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8()?);
                         d_u8(&mut d, &mut common.data, "roomId")?;
                         d_u8(&mut d, &mut common.data, "flag")?;
                         d_u8(&mut d, &mut common.data, "playerId")?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PLAYER_ROOM_FURNITURE => {
-                        comparison = Some(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8()?);
                         d_u8(&mut d, &mut common.data, "roomId")?;
                         d_u8(&mut d, &mut common.data, "flag")?; // Игнорируется DKII
                         d_u8(&mut d, &mut common.data, "playerId")?; // Игнорируется DKII
@@ -333,7 +364,7 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | target_type::PLAYER_TRAPS
                     | target_type::PLAYER_KEEPER_SPELL
                     | target_type::PLAYER_DESTROYS => {
-                        comparison = Some(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8()?);
                         d_u8(&mut d, &mut common.data, "targetId")?; // doorId/trapId/keeperSpellId
                         d_u8(&mut d, &mut common.data, "flag")?;
                         d_u8(&mut d, &mut common.data, "playerId")?;
@@ -345,21 +376,21 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | target_type::PLAYER_MANA
                     | target_type::PLAYER_CREATURES_GROUPED
                     | target_type::PLAYER_CREATURES_DYING => {
-                        comparison = Some(d.read_u8()?);
-                        check_null(&mut d, &body[0..8], 1)?;
+                        comparison = parse_comparison(d.read_u8()?);
+                        check_null(&mut d, &body, 1)?;
                         d_u8(&mut d, &mut common.data, "flag")?;
                         d_u8(&mut d, &mut common.data, "playerId")?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PLAYER_CREATURES_AT_LEVEL => {
-                        comparison = Some(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8()?);
                         d_u8(&mut d, &mut common.data, "targetId")?; // = 0, уровень
                         d_u8(&mut d, &mut common.data, "flag")?;
                         d_u8(&mut d, &mut common.data, "playerId")?; // тоже уровень
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::CREATURE_CREATED => {
-                        check_null(&mut d, &body[0..8], 4)?;
+                        check_null(&mut d, &body, 4)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::LEVEL_PLAYED
@@ -369,33 +400,33 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | target_type::CREATURE_HEALTH
                     | target_type::LEVEL_TIME
                     | target_type::LEVEL_CREATURES => {
-                        comparison = Some(d.read_u8()?);
-                        check_null(&mut d, &body[0..8], 3)?;
+                        comparison = parse_comparison(d.read_u8()?);
+                        check_null(&mut d, &body, 3)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PARTY_MEMBERS_KILLED
                     | target_type::PARTY_MEMBERS_INCAPACITATED => {
-                        comparison = Some(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8()?);
                         d_u8(&mut d, &mut common.data, "unknown")?;
-                        check_null(&mut d, &body[0..8], 2)?;
+                        check_null(&mut d, &body, 2)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::GUI_BUTTON_PRESSED => {
                         // Misc Button = 0, Room = 1, Creature = 2, Door = 3, Trap = 4, Keeper Spell = 5
                         d_u8(&mut d, &mut common.data, "targetType")?;
                         d_u8(&mut d, &mut common.data, "targetId")?;
-                        check_null(&mut d, &body[0..8], 2)?;
+                        check_null(&mut d, &body, 2)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::FLAG => {
-                        comparison = Some(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8()?);
                         d_u8(&mut d, &mut common.data, "targetId")?; // flagId
                         d_u8(&mut d, &mut common.data, "flag")?; // 0x1 = Value, !0x1 = Flag
                         d_u8(&mut d, &mut common.data, "flagId")?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::TIMER => {
-                        comparison = Some(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8()?);
                         d_u8(&mut d, &mut common.data, "targetId")?; // timerId
                         d_u8(&mut d, &mut common.data, "flag")?;
                         d_u8(&mut d, &mut common.data, "timerId")?;
@@ -422,10 +453,10 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | target_type::CREATURE_PICKS_UP_PORTAL_GEM
                     | target_type::CREATURE_HUNGER_SATED
                     | target_type::PARTY_CREATED => {
-                        check_null(&mut d, &body[0..8], 8)?;
+                        check_null(&mut d, &body, 8)?;
                     }
                     _ => {
-                        check_null(&mut d, &body[0..8], 8)?;
+                        check_null(&mut d, &body, 8)?;
                         log::warn!("Unsupported Type of TriggerGeneric");
                     }
                 }
@@ -438,41 +469,45 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
             }
             TRIGGER_ACTION => {
                 let body = reader.read_bytes(tag[1] as usize)?;
+                // Как и у Generic: type/repeatTimes от конца записи
+                // (KwdFile.java:2626-2632), короткая запись в Java упала бы.
                 let n = body.len();
-                let action_type = body[n - 2] as u32;
-                let repeat_times = body[n - 1];
+                let action_type = body.get(n.wrapping_sub(2)).copied().unwrap_or(0) as u32;
+                let repeat_times = body.get(n.wrapping_sub(1)).copied().unwrap_or(0);
                 let mut common = TriggerCommon {
                     repeat_times,
                     ..Default::default()
                 };
-                common.id = u16::from_le_bytes([body[8], body[9]]);
-                common.id_next = u16::from_le_bytes([body[10], body[11]]);
-                common.id_child = u16::from_le_bytes([body[12], body[13]]);
+                // Как и у Generic: id/idNext/idChild после 8 байтов данных,
+                // короткая запись в Java упала бы; здесь осознанно 0.
+                common.id = le_u16_at(&body, 8);
+                common.id_next = le_u16_at(&body, 10);
+                common.id_child = le_u16_at(&body, 12);
 
-                let mut d = ByteReader::new(&body[..8]);
+                let mut d = ByteReader::new(&body[..body.len().min(8)]);
                 let t = action_type;
                 match t {
                     action_type::ALTER_TERRAIN_TYPE => {
                         d_u8(&mut d, &mut common.data, "terrainId")?;
                         d_u8(&mut d, &mut common.data, "playerId")?;
-                        check_null(&mut d, &body[0..8], 2)?;
+                        check_null(&mut d, &body, 2)?;
                         d_pos(&mut d, &mut common.data)?;
                     }
                     action_type::COLLAPSE_HERO_GATE => {
-                        check_null(&mut d, &body[0..8], 4)?;
+                        check_null(&mut d, &body, 4)?;
                         d_pos(&mut d, &mut common.data)?;
                     }
                     action_type::CHANGE_ROOM_OWNER => {
-                        check_null(&mut d, &body[0..8], 1)?;
+                        check_null(&mut d, &body, 1)?;
                         d_u8(&mut d, &mut common.data, "playerId")?;
-                        check_null(&mut d, &body[0..8], 2)?;
+                        check_null(&mut d, &body, 2)?;
                         d_pos(&mut d, &mut common.data)?;
                     }
                     action_type::SET_ALLIANCE => {
                         d_u8(&mut d, &mut common.data, "playerOneId")?;
                         d_u8(&mut d, &mut common.data, "playerTwoId")?;
                         d_u8(&mut d, &mut common.data, "available")?; // 0 = Create, !0 = Break
-                        check_null(&mut d, &body[0..8], 5)?;
+                        check_null(&mut d, &body, 5)?;
                     }
                     action_type::SET_CREATURE_MOODS
                     | action_type::SET_SYSTEM_MESSAGES
@@ -483,21 +518,21 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | action_type::SET_PORTAL_STATUS => {
                         // 0 = Closed, !0 = Open
                         d_u8(&mut d, &mut common.data, "available")?;
-                        check_null(&mut d, &body[0..8], 7)?;
+                        check_null(&mut d, &body, 7)?;
                     }
                     action_type::SET_SLAPS_LIMIT => {
-                        check_null(&mut d, &body[0..8], 4)?;
+                        check_null(&mut d, &body, 4)?;
                         d_u32(&mut d, &mut common.data, "value")?; // 0 = Off
                     }
                     action_type::INITIALIZE_TIMER => {
                         d_u8(&mut d, &mut common.data, "timerId")?; // timerId + 1, 16 - Time Limit
-                        check_null(&mut d, &body[0..8], 3)?;
+                        check_null(&mut d, &body, 3)?;
                         d_u32(&mut d, &mut common.data, "value")?; // Time limit (max 100 s)
                     }
                     action_type::FLAG => {
                         d_u8(&mut d, &mut common.data, "flagId")?; // flagId + 1, 128 - level score
                         d_u8(&mut d, &mut common.data, "flag")?; // Equal = 12 | Plus = 20 | Minus = 36
-                        check_null(&mut d, &body[0..8], 2)?;
+                        check_null(&mut d, &body, 2)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     action_type::MAKE => {
@@ -505,22 +540,22 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                         d_u8(&mut d, &mut common.data, "type")?; // MakeType
                         d_u8(&mut d, &mut common.data, "targetId")?;
                         d_u8(&mut d, &mut common.data, "available")?; // 0 = Unavailable
-                        check_null(&mut d, &body[0..8], 4)?;
+                        check_null(&mut d, &body, 4)?;
                     }
                     action_type::DISPLAY_SLAB_OWNER => {
                         d_u8(&mut d, &mut common.data, "available")?;
-                        check_null(&mut d, &body[0..8], 7)?;
+                        check_null(&mut d, &body, 7)?;
                     }
                     action_type::DISPLAY_NEXT_ROOM_TYPE
                     | action_type::MAKE_OBJECTIVE // 0 = Off, 1 = Kill, 2 = Imprison, 3 = Convert
                     | action_type::ZOOM_TO_ACTION_POINT => {
                         d_u8(&mut d, &mut common.data, "targetId")?;
-                        check_null(&mut d, &body[0..8], 7)?;
+                        check_null(&mut d, &body, 7)?;
                     }
                     action_type::DISPLAY_OBJECTIVE => {
                         d_u32(&mut d, &mut common.data, "objectiveId")?;
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
-                        check_null(&mut d, &body[0..8], 3)?;
+                        check_null(&mut d, &body, 3)?;
                     }
                     action_type::PLAY_SPEECH => {
                         d_u32(&mut d, &mut common.data, "speechId")?;
@@ -530,7 +565,7 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     }
                     action_type::DISPLAY_TEXT_STRING => {
                         d_u32(&mut d, &mut common.data, "textId")?;
-                        check_null(&mut d, &body[0..8], 4)?;
+                        check_null(&mut d, &body, 4)?;
                     }
                     action_type::ATTACH_PORTAL_GEM
                     | action_type::MAKE_HUNGRY
@@ -541,40 +576,40 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | action_type::FORCE_FIRST_PERSON
                     | action_type::LOSE_SUBOBJECTIVE
                     | action_type::WIN_SUBOBJECTIVE => {
-                        check_null(&mut d, &body[0..8], 8)?;
+                        check_null(&mut d, &body, 8)?;
                     }
                     action_type::SET_MUSIC_LEVEL | action_type::SHOW_HEALTH_FLOWER => {
                         d_u32(&mut d, &mut common.data, "value")?;
-                        check_null(&mut d, &body[0..8], 4)?;
+                        check_null(&mut d, &body, 4)?;
                     }
                     action_type::SET_TIME_LIMIT => {
                         d_u8(&mut d, &mut common.data, "timerId")?; // timerId + 1, 16 - Time Limit
-                        check_null(&mut d, &body[0..8], 3)?;
+                        check_null(&mut d, &body, 3)?;
                         d_u32(&mut d, &mut common.data, "value")?; // Секунды
                     }
                     action_type::FOLLOW_CAMERA_PATH => {
                         d_u8(&mut d, &mut common.data, "pathId")?;
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
                         d_u8(&mut d, &mut common.data, "available")?; // 0 = Show Ceiling, !0 = Hide
-                        check_null(&mut d, &body[0..8], 5)?;
+                        check_null(&mut d, &body, 5)?;
                     }
                     action_type::FLASH_BUTTON => {
                         d_u8(&mut d, &mut common.data, "type")?; // MakeType
                         d_u8(&mut d, &mut common.data, "targetId")?;
                         d_u8(&mut d, &mut common.data, "available")?;
-                        check_null(&mut d, &body[0..8], 1)?;
+                        check_null(&mut d, &body, 1)?;
                         d_u32(&mut d, &mut common.data, "value")?; // Секунды
                     }
                     action_type::FLASH_ACTION_POINT => {
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
                         d_u8(&mut d, &mut common.data, "available")?;
-                        check_null(&mut d, &body[0..8], 2)?;
+                        check_null(&mut d, &body, 2)?;
                         d_u32(&mut d, &mut common.data, "value")?; // Секунды
                     }
                     action_type::REVEAL_ACTION_POINT => {
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
                         d_u8(&mut d, &mut common.data, "available")?; // 0 = Reveal, !0 = Conceal
-                        check_null(&mut d, &body[0..8], 6)?;
+                        check_null(&mut d, &body, 6)?;
                     }
                     action_type::ROTATE_AROUND_ACTION_POINT => {
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
@@ -592,45 +627,45 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     action_type::SET_OBJECTIVE => {
                         d_u8(&mut d, &mut common.data, "playerId")?;
                         d_u8(&mut d, &mut common.data, "type")?; // Creature.JobType
-                        check_null(&mut d, &body[0..8], 2)?;
+                        check_null(&mut d, &body, 2)?;
                         d_u32(&mut d, &mut common.data, "actionPointId")?;
                     }
                     action_type::CREATE_HERO_PARTY => {
                         d_u8(&mut d, &mut common.data, "partyId")?; // partyId + 1
                         d_u8(&mut d, &mut common.data, "type")?; // 0 = None, 1 = IP, 2 = IP Random
-                        check_null(&mut d, &body[0..8], 2)?;
+                        check_null(&mut d, &body, 2)?;
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
-                        check_null(&mut d, &body[0..8], 3)?;
+                        check_null(&mut d, &body, 3)?;
                     }
                     action_type::TOGGLE_EFFECT_GENERATOR => {
                         d_u8(&mut d, &mut common.data, "generatorId")?; // generatorId + 1
                         d_u8(&mut d, &mut common.data, "available")?;
-                        check_null(&mut d, &body[0..8], 6)?;
+                        check_null(&mut d, &body, 6)?;
                     }
                     action_type::GENERATE_CREATURE => {
                         d_u8(&mut d, &mut common.data, "creatureId")?; // creatureId + 1
                         d_u8(&mut d, &mut common.data, "level")?;
-                        check_null(&mut d, &body[0..8], 6)?;
+                        check_null(&mut d, &body, 6)?;
                     }
                     action_type::INFORMATION => {
                         d_u32(&mut d, &mut common.data, "informationId")?;
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
-                        check_null(&mut d, &body[0..8], 3)?;
+                        check_null(&mut d, &body, 3)?;
                     }
                     action_type::SEND_TO_AP => {
-                        check_null(&mut d, &body[0..8], 4)?;
+                        check_null(&mut d, &body, 4)?;
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
-                        check_null(&mut d, &body[0..8], 3)?;
+                        check_null(&mut d, &body, 3)?;
                     }
                     action_type::CREATE_PORTAL_GEM => {
                         d_u8(&mut d, &mut common.data, "objectId")?;
                         d_u8(&mut d, &mut common.data, "playerId")?;
-                        check_null(&mut d, &body[0..8], 2)?;
+                        check_null(&mut d, &body, 2)?;
                         // posX + 1, posY + 1
                         d_pos(&mut d, &mut common.data)?;
                     }
                     _ => {
-                        check_null(&mut d, &body[0..8], 8)?;
+                        check_null(&mut d, &body, 8)?;
                         log::warn!("Unsupported Type of TriggerAction");
                     }
                 }
@@ -643,6 +678,12 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
             unknown_tag => {
                 reader.skip(tag[1] as usize)?;
                 log::warn!("Unsupported trigger type {unknown_tag}!");
+                // Java не пропускает checkOffset и для неизвестного тега
+                // (KwdFile.java:2864-2878): в норме смещение уже совпадает.
+                let expected = offset + tag[1] as usize;
+                if reader.position() != expected {
+                    reader.set_position(expected)?;
+                }
                 continue;
             }
         };
@@ -659,20 +700,37 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
         }
         // Java кладёт триггеры в HashMap по id: дубликат перезаписывает
         // прежний. Повторяем это (позиция первого вхождения сохраняется).
-        let id = trigger_id(&trigger);
-        if let Some(existing) = result.iter_mut().find(|item| trigger_id(item) == id) {
-            *existing = trigger;
-        } else {
-            result.push(trigger);
-        }
+        insert_trigger(&mut result, trigger);
     }
     Ok(result)
+}
+
+/// Little-endian u16 по смещению; недостающие байты считаются нулями
+/// (Java на короткой записи бросил бы исключение).
+fn le_u16_at(body: &[u8], at: usize) -> u16 {
+    let lo = body.get(at).copied().unwrap_or(0);
+    let hi = body.get(at + 1).copied().unwrap_or(0);
+    u16::from_le_bytes([lo, hi])
 }
 
 fn trigger_id(trigger: &Trigger) -> u16 {
     match trigger {
         Trigger::Generic(t) => t.common.id,
         Trigger::Action(t) => t.common.id,
+    }
+}
+
+/// Порт `triggers.put(trigger.getId(), trigger)` (`KwdFile.java:2874`).
+///
+/// Запись с тем же id заменяется на месте (порядок первого вхождения
+/// сохраняется), новая добавляется в конец. Повторная секция TRIGGERS
+/// использует эту же функцию через `mod::merge_triggers_by_id`.
+pub(crate) fn insert_trigger(list: &mut Vec<Trigger>, trigger: Trigger) {
+    let id = trigger_id(&trigger);
+    if let Some(existing) = list.iter_mut().find(|item| trigger_id(item) == id) {
+        *existing = trigger;
+    } else {
+        list.push(trigger);
     }
 }
 
@@ -724,5 +782,295 @@ mod tests {
         let mut d = ByteReader::new(&body[..8]);
         check_null(&mut d, &body, 3).unwrap();
         assert_eq!(d.position(), 3);
+    }
+
+    /// `ConversionUtils.parseEnum` (`ConversionUtils.java:236-245`):
+    /// известное значение сохраняется, неизвестное даёт `null` → `None`.
+    #[test]
+    fn comparison_parse_enum_semantics() {
+        for value in 0..=6u8 {
+            assert_eq!(parse_comparison(value), Some(value));
+        }
+        assert_eq!(parse_comparison(7), None);
+        assert_eq!(parse_comparison(255), None);
+    }
+
+    /// Собирает запись триггера в формате KwdFile.readTriggers: тег
+    /// [тип][размер], 8 байт данных, id/idNext/idChild, затем triggerType и
+    /// repeatTimes (последние 2 байта, они же «пропуск» после id-полей).
+    fn record(tag: u32, data: [u8; 8], id: u16, next: u16, child: u16, kind: u8, repeat: u8) -> Vec<u8> {
+        let mut body = Vec::with_capacity(16);
+        body.extend_from_slice(&data);
+        body.extend_from_slice(&id.to_le_bytes());
+        body.extend_from_slice(&next.to_le_bytes());
+        body.extend_from_slice(&child.to_le_bytes());
+        body.push(kind);
+        body.push(repeat);
+        let mut out = tag.to_le_bytes().to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn parse(records: &[Vec<u8>]) -> Vec<Trigger> {
+        let mut data = Vec::new();
+        for r in records {
+            data.extend_from_slice(r);
+        }
+        let header = KwdHeader {
+            id: super::super::MapDataType::TRIGGERS,
+            size: 40 + data.len() as u64,
+            header_size: 40,
+            check_one: 0,
+            item_count: records.len() as u32,
+            width: 0,
+            height: 0,
+            unknown: 0,
+            date_created: None,
+            date_modified: None,
+            check_two: 0,
+            data_size: data.len() as u32,
+        };
+        read_triggers(&header, &mut ByteReader::new(&data)).unwrap()
+    }
+
+    /// `KwdFile.java:2406-2615`: параметры типов с comparison и value.
+    #[test]
+    fn generic_trigger_parameters() {
+        // PLAYER_GOLD: comparison, 1 пропуск, flag, playerId, value.
+        let data = [3, 0, 1, 2, 0x10, 0x27, 0, 0];
+        let triggers = parse(&[record(
+            TRIGGER_GENERIC,
+            data,
+            5,
+            6,
+            7,
+            target_type::PLAYER_GOLD as u8,
+            255,
+        )]);
+        let Trigger::Generic(t) = &triggers[0] else {
+            panic!("expected generic");
+        };
+        assert_eq!(t.trigger_type, target_type::PLAYER_GOLD);
+        assert_eq!(t.comparison, Some(comparison_type::EQUAL_TO));
+        assert_eq!((t.common.id, t.common.id_next, t.common.id_child), (5, 6, 7));
+        assert_eq!(t.common.repeat_times, 255);
+        assert_eq!(t.common.data.get("flag"), Some(&1));
+        assert_eq!(t.common.data.get("playerId"), Some(&2));
+        assert_eq!(t.common.data.get("value"), Some(&10_000));
+    }
+
+    /// Неизвестное значение comparison в Java даёт `null` (не сырое число).
+    #[test]
+    fn generic_unknown_comparison_is_none() {
+        let data = [200, 0, 1, 2, 0, 0, 0, 0];
+        let triggers = parse(&[record(
+            TRIGGER_GENERIC,
+            data,
+            1,
+            0,
+            0,
+            target_type::PLAYER_MANA as u8,
+            0,
+        )]);
+        let Trigger::Generic(t) = &triggers[0] else {
+            panic!("expected generic");
+        };
+        assert_eq!(t.comparison, None);
+    }
+
+    /// `KwdFile.java:2538-2559`: события без параметров.
+    #[test]
+    fn generic_event_without_parameters() {
+        let triggers = parse(&[record(
+            TRIGGER_GENERIC,
+            [0; 8],
+            9,
+            0,
+            0,
+            target_type::CREATURE_KILLED as u8,
+            1,
+        )]);
+        let Trigger::Generic(t) = &triggers[0] else {
+            panic!("expected generic");
+        };
+        assert_eq!(t.trigger_type, target_type::CREATURE_KILLED);
+        assert_eq!(t.comparison, None);
+        assert!(t.common.data.is_empty());
+    }
+
+    /// `KwdFile.java:2396-2398` + `2864-2869`: NONE не разбирается (default),
+    /// поэтому в данных ничего не сохраняется.
+    #[test]
+    fn generic_none_type_has_no_parameters() {
+        let triggers = parse(&[record(
+            TRIGGER_GENERIC,
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            1,
+            0,
+            0,
+            target_type::NONE as u8,
+            0,
+        )]);
+        let Trigger::Generic(t) = &triggers[0] else {
+            panic!("expected generic");
+        };
+        assert_eq!(t.trigger_type, target_type::NONE);
+        assert!(t.common.data.is_empty());
+    }
+
+    /// `KwdFile.java:2795-2802`: CREATE_CREATURE с позицией.
+    #[test]
+    fn action_create_creature_parameters() {
+        let mut data = [0u8; 8];
+        data[..6].copy_from_slice(&[1, 2, 3, 4, 10, 0]); // creature/player/level/flag/posX
+        data[6..].copy_from_slice(&20u16.to_le_bytes()); // posY
+        let triggers = parse(&[record(TRIGGER_ACTION, data, 3, 0, 0, action_type::CREATE_CREATURE as u8, 0)]);
+        let Trigger::Action(t) = &triggers[0] else {
+            panic!("expected action");
+        };
+        assert_eq!(t.action_type, action_type::CREATE_CREATURE);
+        for (key, value) in [
+            ("creatureId", 1),
+            ("playerId", 2),
+            ("level", 3),
+            ("flag", 4),
+            ("posX", 10),
+            ("posY", 20),
+        ] {
+            assert_eq!(t.common.data.get(key), Some(&value), "{key}");
+        }
+    }
+
+    /// `KwdFile.java:2851-2854`: неизвестный тип действия читается как 8
+    /// нулевых байтов и запись всё равно попадает в результат.
+    #[test]
+    fn action_unknown_type_is_kept() {
+        let triggers = parse(&[record(TRIGGER_ACTION, [0; 8], 4, 0, 0, 250, 7)]);
+        let Trigger::Action(t) = &triggers[0] else {
+            panic!("expected action");
+        };
+        assert_eq!(t.action_type, 250);
+        assert_eq!(t.common.id, 4);
+        assert_eq!(t.common.repeat_times, 7);
+        assert!(t.common.data.is_empty());
+    }
+
+    /// `KwdFile.java:2515-2527`: PLAYER_SLAPS читает comparison, 1 пропуск,
+    /// flag, playerId и value.
+    #[test]
+    fn generic_player_slaps_layout() {
+        let data = [6, 0, 0, 3, 0x2A, 0, 0, 0];
+        let triggers = parse(&[record(
+            TRIGGER_GENERIC,
+            data,
+            1,
+            0,
+            0,
+            target_type::PLAYER_SLAPS as u8,
+            0,
+        )]);
+        let Trigger::Generic(t) = &triggers[0] else {
+            panic!("expected generic");
+        };
+        assert_eq!(t.comparison, Some(comparison_type::NOT_EQUAL_TO));
+        assert_eq!(t.common.data.get("flag"), Some(&0));
+        assert_eq!(t.common.data.get("playerId"), Some(&3));
+        assert_eq!(t.common.data.get("value"), Some(&42));
+    }
+
+    /// `KwdFile.java:2702-2708`: DISPLAY_SLAB_OWNER читает available и 7
+    /// нулевых байтов.
+    #[test]
+    fn action_display_slab_owner_layout() {
+        let triggers = parse(&[record(
+            TRIGGER_ACTION,
+            [1, 0, 0, 0, 0, 0, 0, 0],
+            1,
+            0,
+            0,
+            action_type::DISPLAY_SLAB_OWNER as u8,
+            0,
+        )]);
+        let Trigger::Action(t) = &triggers[0] else {
+            panic!("expected action");
+        };
+        assert_eq!(t.common.data.get("available"), Some(&1));
+        assert_eq!(t.common.data.len(), 1);
+    }
+
+    /// `KwdFile.java:2709-2715`: ZOOM_TO_ACTION_POINT читает targetId и 7
+    /// нулевых байтов.
+    #[test]
+    fn action_zoom_to_action_point_layout() {
+        let triggers = parse(&[record(
+            TRIGGER_ACTION,
+            [9, 0, 0, 0, 0, 0, 0, 0],
+            2,
+            0,
+            0,
+            action_type::ZOOM_TO_ACTION_POINT as u8,
+            0,
+        )]);
+        let Trigger::Action(t) = &triggers[0] else {
+            panic!("expected action");
+        };
+        assert_eq!(t.common.data.get("targetId"), Some(&9));
+    }
+
+    /// `KwdFile.java:2788-2793`: ROTATE_AROUND_ACTION_POINT читает два байта,
+    /// угол u16 и время u32.
+    #[test]
+    fn action_rotate_around_action_point_layout() {
+        let mut data = [0u8; 8];
+        data[..2].copy_from_slice(&[4, 1]); // actionPointId, available
+        data[2..4].copy_from_slice(&90u16.to_le_bytes()); // angle
+        data[4..].copy_from_slice(&500u32.to_le_bytes()); // time
+        let triggers = parse(&[record(
+            TRIGGER_ACTION,
+            data,
+            7,
+            8,
+            0,
+            action_type::ROTATE_AROUND_ACTION_POINT as u8,
+            0,
+        )]);
+        let Trigger::Action(t) = &triggers[0] else {
+            panic!("expected action");
+        };
+        assert_eq!(t.common.data.get("actionPointId"), Some(&4));
+        assert_eq!(t.common.data.get("available"), Some(&1));
+        assert_eq!(t.common.data.get("angle"), Some(&90));
+        assert_eq!(t.common.data.get("time"), Some(&500));
+        assert_eq!((t.common.id, t.common.id_next), (7, 8));
+    }
+
+    /// Короткая запись (меньше 16 байт) не паникует: недостающие поля = 0.
+    /// Java на таких данных бросила бы исключение индексации.
+    #[test]
+    fn short_record_does_not_panic() {
+        let mut body = vec![0u8; 4];
+        body.extend_from_slice(&7u16.to_le_bytes());
+        let mut raw = TRIGGER_GENERIC.to_le_bytes().to_vec();
+        raw.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&body);
+        let triggers = parse(&[raw]);
+        let Trigger::Generic(t) = &triggers[0] else {
+            panic!("expected generic");
+        };
+        assert_eq!(t.common.id, 7);
+        assert_eq!(t.common.id_next, 0);
+    }
+
+    /// `KwdFile.java:2864-2869`: неизвестный тег триггера пропускается и НЕ
+    /// попадает в результат (`trigger` остаётся null).
+    #[test]
+    fn unknown_trigger_tag_is_skipped() {
+        let triggers = parse(&[
+            record(999, [0; 8], 1, 0, 0, 0, 0),
+            record(TRIGGER_GENERIC, [0; 8], 2, 0, 0, target_type::NONE as u8, 0),
+        ]);
+        assert_eq!(triggers.len(), 1);
+        assert_eq!(triggers[0].id(), 2);
     }
 }
