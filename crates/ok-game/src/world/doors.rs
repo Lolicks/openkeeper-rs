@@ -281,7 +281,7 @@ impl World {
 
     /// Время логики, которым датируется `DoorViewState::animation_started_at`.
     pub fn logic_time(&self) -> f64 {
-        self.health_time
+        self.game_time
     }
 
     /// `PositionSystem.getBlockingDoor`: `open` не учитывается вовсе — это
@@ -338,7 +338,7 @@ impl World {
     /// недееспособность). Запирание закрывает дверь, как в Java
     /// (`!locked ? false : open`), отпирание оставляет open как есть.
     pub fn toggle_door_lock(&mut self, id: WorldDoorId, player_id: u8) -> bool {
-        let now = self.health_time;
+        let now = self.game_time;
         let Some(door) = self.door_mut(id) else {
             return false;
         };
@@ -661,7 +661,7 @@ mod tests {
 
     /// Логический такт дверей: `HealthSystem` + хук `DoorViewSystem`.
     fn advance_doors(world: &mut World, elapsed: f64) {
-        world.health_time = elapsed;
+        world.game_time = elapsed;
         world.tick_door_health(elapsed);
     }
 

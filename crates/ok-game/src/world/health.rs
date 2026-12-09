@@ -136,9 +136,8 @@ impl World {
         let tps = i32::from(self.logic_ticks_per_second());
         let in_lair = misc_value(kwd, MiscType::ModifyHealthOfCreatureInLairPerSecond) as i32;
         let time_to_death = f64::from(misc_value(kwd, MiscType::CreatureDyingStateDurationSeconds) as i32);
-        // GameTimeCounter.timeElapsed: свой счётчик системы, сумма `tpf`
-        self.health_time += f64::from(tpf);
-        let elapsed = self.health_time;
+        // HealthSystem делит часы с остальными системами такта (`GameTimer`).
+        let elapsed = self.game_time;
         for index in 0..self.creatures.len() {
             let id = WorldCreatureId(index);
             let creature = &mut self.creatures[index];
@@ -400,7 +399,7 @@ impl World {
         creature.falling = false;
         creature.fall = None;
         creature.fall_recovery = None;
-        creature.dead_body_since = Some(self.health_time);
+        creature.dead_body_since = Some(self.game_time);
         creature.health = None;
         creature.mood = None;
         creature.mana_generation = 0;
@@ -445,7 +444,7 @@ impl World {
     /// перенесён, поэтому перенос трупа таймер не продлевает.
     pub(super) fn tick_death(&mut self, kwd: &KwdFile) {
         let decay = f64::from(misc_value(kwd, MiscType::DeadBodyDiesAfterSeconds) as i32);
-        let now = self.health_time;
+        let now = self.game_time;
         for creature in &mut self.creatures {
             if creature.removed || creature.condition != CreatureCondition::Dead {
                 continue;
@@ -465,7 +464,7 @@ impl World {
     /// из `MELEE_ATTACK` — идущий удар; вход останавливает существо, снимает
     /// задачу и роняет золото `dropLoot`), путь убирается.
     fn process_unconscious(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
-        let elapsed = self.health_time;
+        let elapsed = self.game_time;
         let creature = &mut self.creatures[id.0];
         creature.attack_target = None;
         creature.exit_state();

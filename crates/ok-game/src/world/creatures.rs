@@ -1186,8 +1186,8 @@ impl World {
             return false;
         }
         // `gameTimer.getGameTime() + duration`; часы TurncoatSystem — те же,
-        // что у SlapSystem (`self.slap_time`).
-        let end_time = self.slap_time + duration;
+        // что у SlapSystem (`self.game_time`).
+        let end_time = self.game_time + duration;
         self.creatures[id.0].turncoat = Some(Turncoat { player_id, end_time });
         true
     }
@@ -1197,7 +1197,7 @@ impl World {
     /// Вызывается из `tick_slap` — в `GameLoopManager` `TurncoatSystem` идёт
     /// сразу после `SlapSystem` и до `HealthSystem`.
     pub(super) fn tick_turncoat(&mut self) {
-        let now = self.slap_time;
+        let now = self.game_time;
         for creature in &mut self.creatures {
             let Some(turncoat) = creature.turncoat else {
                 continue;
@@ -1410,7 +1410,7 @@ impl World {
                 creature.fall_recovery = None;
                 creature.falling = false;
                 creature.ai_state = Some(AiState::Idle);
-                creature.state_started_at = self.health_time;
+                creature.state_started_at = self.game_time;
             } else {
                 self.creatures[index].fall_recovery = Some(left);
             }
@@ -1433,7 +1433,7 @@ impl World {
         let creature = &mut self.creatures[index];
         creature.falling = false;
         creature.ai_state = Some(AiState::Idle);
-        creature.state_started_at = self.health_time;
+        creature.state_started_at = self.game_time;
     }
 
     fn fall_animation_seconds(&self, kwd: &KwdFile, index: usize, animation: u8) -> f32 {

@@ -8,7 +8,7 @@ use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
-use super::{tile_work, CreatureCondition, CreatureOrder, World, WorldCreatureId};
+use super::{tile_work, CreatureCondition, CreatureOrder, GameEventType, World, WorldCreatureId};
 use crate::keeper::KEEPER1_ID;
 use crate::movement::{distance_squared, position_tile, PlanePoint};
 use crate::navigation::{
@@ -128,6 +128,11 @@ fn loop_end(creature: Option<&Creature>, animation: u8, elapsed: f32) -> f32 {
     }
     let round = frames as f32 / fps as f32;
     (elapsed / round).ceil() * round
+}
+
+/// `AbstractTileTask.getLoopEnd` как абсолютное время конца витка.
+fn loop_end_of(creature: Option<&Creature>, animation: u8, elapsed: f32) -> f32 {
+    loop_end(creature, animation, elapsed)
 }
 
 /// `AbstractTileTask.isBlowDue`: первый удар — в такт начала работы, дальше
@@ -298,12 +303,22 @@ impl World {
         None
     }
 
+    /// Порт `Task.isValid` без существа (`AbstractTask.isRemovable` берёт
+    /// `!isValid(null)`): стена и ремонт требуют ещё и снятой метки.
+    /// Копание здесь — только `isTileToDig()`: `hasWorkSpot` в
+    /// `DigTileTask.isValid` проверяется лишь при живом существе.
     fn is_task_valid(&self, kwd: &KwdFile, point: Point, owner: u8, kind: WorkKind) -> bool {
         match kind {
             WorkKind::Dig => self.is_tile_to_dig(kwd, point, owner),
-            WorkKind::ClaimWall => self.is_claimable_wall(kwd, point.0, point.1, owner),
+            WorkKind::ClaimWall => {
+                self.is_claimable_wall(kwd, point.0, point.1, owner)
+                    && !self.is_selected(point.0, point.1, owner)
+            }
             WorkKind::Claim => self.is_claimable_tile(kwd, point.0, point.1, owner),
-            WorkKind::RepairWall => self.is_repairable_wall(kwd, point.0, point.1, owner),
+            WorkKind::RepairWall => {
+                self.is_repairable_wall(kwd, point.0, point.1, owner)
+                    && !self.is_selected(point.0, point.1, owner)
+            }
             WorkKind::ClaimRoom => self.is_claimable_room(kwd, point.0, point.1, owner),
         }
     }
@@ -457,14 +472,21 @@ impl World {
             return None;
         };
 
-        // `WORK` может пережить снятие метки и смену террейна до конца удара.
-        let still_valid = self.is_task_valid(kwd, work.tile, owner, work.kind);
-        let no_spot = work.kind == WorkKind::Dig
-            && !self.open_dig_sides(kwd, work.tile).any(|side| !self.full_dig_side(side));
-        if !(still_valid || work.swing_end > 0.0) || no_spot {
+        // `WORK.update`: `!isAssignedTaskValid() && !(isTooMuchGold() && dropGoldToTreasury())`
+        // уводит в `IDLE` (иначе задача снимается в `WORK.exit`). С существом
+        // `DigTileTask.isValid` требует открытой стороны (`hasWorkSpot`), а
+        // `ClaimTileTask` живёт, пока играет конец анимации (`duration < 0`).
+        let swing_playing = work.swing_end > 0.0 || work.elapsed.is_some_and(|elapsed| elapsed < 0.0);
+        let has_spot = self.open_dig_sides(kwd, work.tile).any(|side| !self.full_dig_side(side));
+        let still_valid = self.is_task_valid(kwd, work.tile, owner, work.kind)
+            && (work.kind != WorkKind::Dig || has_spot);
+        if (!still_valid && !swing_playing)
+            && !(self.too_much_gold(id) && self.assign_gold_to_treasury(kwd, id))
+        {
             self.creatures[id.0].dig_work = None;
             return Some(WorkRequest::Enter);
         }
+        let execute_allowed = still_valid || swing_playing;
 
         work.elapsed = work.elapsed.map(|elapsed| elapsed + tpf);
         if self.creatures[id.0].stopped_or_at_walk_end() {
@@ -473,7 +495,7 @@ impl World {
                 let creature = &self.creatures[id.0];
                 if distance_squared(creature.pose.position, center(side)) < 0.5 {
                     let elapsed = *work.elapsed.get_or_insert(0.0);
-                    if elapsed >= work.swing_end {
+                    if execute_allowed && elapsed >= work.swing_end {
                         let def_id = creature.creature_id;
                         let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&def_id));
                         match work.kind {
@@ -496,22 +518,49 @@ impl World {
                                     );
                                 }
                             }
-                            // `ClaimTileTask`: ничейный «пол» захватывается
-                            // каждый такт начиная со второго, комната — ударами
-                            // (анимация EATING), стены — SLEEPING.
+                            // `ClaimTileTask`: конец анимации (отрицательное
+                            // время) сначала доигрывается, потом сбрасывается;
+                            // ничейный «пол» захватывается каждый такт начиная
+                            // со второго, комната — ударами (EATING).
                             WorkKind::Claim => {
-                                if self.is_ground_tile(kwd, work.tile) {
-                                    if elapsed > 0.0 {
+                                if let Some(duration) = work.elapsed {
+                                    let loop_end = -duration;
+                                    if loop_end > 0.0 {
+                                        if elapsed >= loop_end {
+                                            work.elapsed = Some(0.0);
+                                        }
+                                    } else if self.is_ground_tile(kwd, work.tile) {
+                                        if elapsed > 0.0 {
+                                            self.apply_claim_tile_with_worker(kwd, work.tile.0, work.tile.1, owner, Some(id));
+                                            if !self.is_claimable_tile(kwd, work.tile.0, work.tile.1, owner) {
+                                                self.emit_creature_event(
+                                                    GameEventType::CreatureClaimTile,
+                                                    id,
+                                                    work.tile,
+                                                );
+                                                let end = loop_end_of(def, animation_type::EATING, elapsed);
+                                                if end > elapsed {
+                                                    work.elapsed = Some(-end);
+                                                }
+                                            }
+                                        }
+                                    } else if elapsed >= work.swing_end {
                                         self.apply_claim_tile_with_worker(kwd, work.tile.0, work.tile.1, owner, Some(id));
+                                        work.swing_end = blow_end(def, animation_type::EATING, elapsed, work.swing_end);
                                     }
-                                } else if elapsed >= work.swing_end {
-                                    self.apply_claim_tile_with_worker(kwd, work.tile.0, work.tile.1, owner, Some(id));
-                                    work.swing_end = blow_end(def, animation_type::EATING, elapsed, work.swing_end);
                                 }
                             }
                             WorkKind::ClaimWall | WorkKind::RepairWall => {
                                 if elapsed >= work.swing_end {
                                     self.apply_claim_tile_with_worker(kwd, work.tile.0, work.tile.1, owner, Some(id));
+                                    // Готовая работа объявляется, когда задача стала невалидной
+                                    if !self.is_task_valid(kwd, work.tile, owner, work.kind) {
+                                        self.emit_creature_event(
+                                            GameEventType::CreatureReinforceWall,
+                                            id,
+                                            work.tile,
+                                        );
+                                    }
                                     work.swing_end = blow_end(def, animation_type::SLEEPING, elapsed, work.swing_end);
                                 }
                             }

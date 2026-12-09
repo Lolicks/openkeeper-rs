@@ -73,7 +73,20 @@ impl World {
         self.ticks_per_sec.max(1)
     }
 
+    /// Порт `GameTimeController.processTick` в списке систем `GameController`:
+    /// время игры растёт до систем такта, каждая видит уже новое значение.
+    pub(crate) fn advance_logic_time(&mut self, tpf: f32) {
+        self.game_time += f64::from(tpf);
+        self.logic_tick = self.logic_tick.wrapping_add(1);
+    }
+
+    /// Порт `getGameTime`.
+    pub fn game_time(&self) -> f64 {
+        self.game_time
+    }
+
     pub(crate) fn tick_level_logic(&mut self, kwd: &KwdFile, time: f64, tpf: f32, rng: &mut JavaRandom) {
+        self.advance_logic_time(tpf);
         self.research_only = false;
         self.begin_navigation_tick();
         self.begin_gold_lookup_tick();
@@ -147,6 +160,7 @@ impl World {
         tpf: f32,
         rng: &mut JavaRandom,
     ) {
+        self.advance_logic_time(tpf);
         self.research_only = true;
         self.begin_navigation_tick();
         self.begin_gold_lookup_tick();

@@ -156,7 +156,7 @@ impl World {
     /// Время поражения берётся из `HealthSystem.timeElapsed` — того же
     /// тикового счётчика, что и `gameTimer.getGameTime()` в Java.
     pub(super) fn heart_destroyed(&mut self, kwd: &KwdFile, owner_id: u8, killer_id: u8) {
-        let time = self.health_time;
+        let time = self.game_time;
         self.heart_destroyed_at(kwd, owner_id, killer_id, time);
     }
 

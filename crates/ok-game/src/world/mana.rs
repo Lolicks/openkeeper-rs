@@ -416,7 +416,7 @@ impl World {
             }
             let loaded_corpse = creature
                 .dead_body_since
-                .is_some_and(|since| self.health_time - since < dead_body_decay);
+                .is_some_and(|since| self.game_time - since < dead_body_decay);
             if creature.condition != CreatureCondition::Dead || loaded_corpse {
                 sources.insert(
                     ManaSourceId::creature(id.0),
@@ -920,7 +920,7 @@ mod tests {
         assert_eq!((keeper.mana(), keeper.mana_gain(), keeper.mana_loose()), (0, 0, 12));
 
         // `DeathSystem` убирает `Mana` загруженного трупа через 60 с.
-        world.health_time = 60.0;
+        world.game_time = 60.0;
         world.tick_mana(&kwd, 1.0);
         let keeper = world.keeper(3).unwrap();
         assert_eq!((keeper.mana(), keeper.mana_gain(), keeper.mana_loose()), (0, 0, 5));

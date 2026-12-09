@@ -86,7 +86,7 @@ impl World {
         let Some(creature) = self.creatures.get_mut(id.0) else {
             return false;
         };
-        let start = self.slap_time;
+        let start = self.game_time;
         let previous = creature.slap_started_at;
         // Java `processChangedEntities` не реагирует, если startTime не изменился.
         if previous == Some(start) {
@@ -177,8 +177,7 @@ impl World {
 
     /// `SlapSystem.processTick` после `super.processTick`.
     pub(super) fn tick_slap(&mut self, kwd: &KwdFile, tpf: f32) {
-        self.slap_time += f64::from(tpf);
-        let elapsed = self.slap_time;
+        let elapsed = self.game_time;
         let before = elapsed - f64::from(tpf);
         let work_faster = Self::slap_work_faster_seconds(self.logic_ticks_per_second());
         // Java приводит значение настройки к int до сравнения с double.
