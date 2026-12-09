@@ -120,8 +120,8 @@ impl World {
     /// и казино. Вселение и `CasinoBigWinner` пока не перенесены.
     pub(super) fn pick_up_loose_gold(&mut self, kwd: &KwdFile, id: WorldCreatureId, point: Point) {
         let creature = &self.creatures[id.0];
-        let free = creature.max_gold - creature.gold;
-        if free <= 0 {
+        // `gold.gold >= gold.maxGold` — проверка до правил комнат.
+        if creature.gold >= creature.max_gold {
             return;
         }
         if !creature.worker || i16::from(creature.owner_id) < KEEPER1_ID {
@@ -129,17 +129,21 @@ impl World {
                 return;
             }
         } else {
+            // Полный рабочий хранителя больше не подбирает (0x488930).
             let margin = self.level_variables.get(&MiscType::WorkerFullGoldMargin.value()).copied().unwrap_or(0);
-            if free <= margin {
+            if creature.gold >= creature.max_gold - margin {
                 return;
             }
         }
         let Some(pile) = self.loose_pile_at(point) else { return };
         let gold = self.objects[pile.0].as_ref().unwrap().loose_gold.unwrap();
+        // `giveObject` берёт всю кучу, лишнее возвращается кучей на полу.
+        let free = self.creatures[id.0].max_gold - self.creatures[id.0].gold;
         let taken = gold.min(free);
         self.creatures[id.0].gold += taken;
-        if taken < gold {
-            self.objects[pile.0].as_mut().unwrap().loose_gold = Some(gold - taken);
+        let left = gold - taken;
+        if left > 0 {
+            self.objects[pile.0].as_mut().unwrap().loose_gold = Some(left);
         } else {
             self.objects[pile.0] = None;
             let piles = self.loose_gold.get_mut(&point).unwrap();
