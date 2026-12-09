@@ -839,10 +839,11 @@ mod tests {
         assert_eq!(work.tile, (2, 1));
         assert_eq!(work.kind, WorkKind::Claim);
 
-        // Рабочий на месте: следующий такт исполняет задачу.
+        // Рабочий на месте: второй такт только копит время, третий исполняет.
         world.creatures[id.0].pose.position = [f32::from(work.side.0), f32::from(work.side.1)];
         world.creatures[id.0].stop_navigation();
         let _ = world.tick_digger(&kwd, id, 1.0 / 30.0, 1.0 / 30.0, &mut rng);
+        let _ = world.tick_digger(&kwd, id, 2.0 / 30.0, 1.0 / 30.0, &mut rng);
         assert_eq!(world.tile(2, 1).unwrap().terrain_id, claimed_id);
         assert_eq!(world.tile(2, 1).unwrap().owner_id, PLAYER);
     }
