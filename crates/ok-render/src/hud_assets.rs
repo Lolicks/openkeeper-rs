@@ -64,6 +64,20 @@ fn collect_image_names(node: &ok_ui::UiNode, out: &mut Vec<String>) {
     }
 }
 
+/// То же по сырому XML: `ok-ui` не переносит в модель узлов `<effect>`
+/// (`onHover`/`onClick`/`onCustom`), а Nifty рисует их картинки поверх узла.
+/// Без этого набора кнопки миникарты (`mapbf-*`) считались бы отсутствующими.
+fn collect_raw_texture_names(node: &ok_ui::xml::XmlNode, out: &mut Vec<String>) {
+    for value in node.attrs.values() {
+        if value.starts_with("Textures/") && !out.iter().any(|name| name == value) {
+            out.push(value.clone());
+        }
+    }
+    for child in &node.children {
+        collect_raw_texture_names(child, out);
+    }
+}
+
 /// Видимость подвижных частей HUD (порт правил `PlayerScreenController`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HudUiState {
@@ -163,15 +177,18 @@ impl HudAssets {
         // Остальные имена из XML проверяем и предупреждаем (ui_draw их
         // пропустит): так видно, каких ресурсов не хватает в установке.
         let mut available = std::collections::HashSet::new();
+        let mut names = Vec::new();
         if let Some(screen) = document.screen("hud") {
-            let mut names = Vec::new();
             collect_image_names(&screen.root, &mut names);
-            for name in names {
-                if textures.has(name.as_str()) {
-                    available.insert(name);
-                } else {
-                    log::warn!("HUD: в EngineTextures нет текстуры {name}");
-                }
+        }
+        if let Ok(raw) = ok_ui::xml::parse_xml(GAME_HUD_XML) {
+            collect_raw_texture_names(&raw, &mut names);
+        }
+        for name in names {
+            if textures.has(name.as_str()) {
+                available.insert(name);
+            } else {
+                log::warn!("HUD: в EngineTextures нет текстуры {name}");
             }
         }
 
@@ -420,11 +437,12 @@ mod tests {
     fn assets() -> HudAssets {
         let document = UiDocument::parse(GAME_HUD_XML).expect("GameHUD.xml");
         let mut available = std::collections::HashSet::new();
+        let mut names = Vec::new();
         if let Some(screen) = document.screen("hud") {
-            let mut names = Vec::new();
             collect_image_names(&screen.root, &mut names);
-            available.extend(names);
         }
+        collect_raw_texture_names(&ok_ui::xml::parse_xml(GAME_HUD_XML).expect("сырой XML"), &mut names);
+        available.extend(names);
         HudAssets {
             document,
             fonts: Vec::new(),
