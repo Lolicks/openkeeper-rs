@@ -761,6 +761,9 @@ pub struct World {
     hatcheries: BTreeMap<u32, hatchery::Hatchery>,
     /// Яйца и куры с `ChickenAi`.
     chickens: BTreeMap<WorldObjectId, hatchery::Chicken>,
+    /// `ChickenSpawnSystem.timeElapsed`: собственный счётчик системы (Java
+    /// `GameTimeCounter`), от него считается `lastSpawnTime` инкубатора.
+    chicken_spawn_time: f64,
     /// Порт `GameTimeController.getGameTime`: единое время такта логики.
     /// Растёт в `advance_logic_time` до систем, как `GameController
     /// .processTick` с `GameTimeController` в списке систем.
@@ -925,6 +928,7 @@ impl World {
             dig_tasks: dig_work::DigTasks::default(),
             hatcheries: BTreeMap::new(),
             chickens: BTreeMap::new(),
+            chicken_spawn_time: 0.0,
             game_time: 0.0,
             logic_tick: 0,
             lairs: BTreeMap::new(),

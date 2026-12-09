@@ -155,7 +155,11 @@ impl World {
         if self.hatcheries.is_empty() {
             return;
         }
-        let elapsed = self.game_time;
+        // `timeElapsed` системы: сумма `tpf` с её старта, отдельно от
+        // `GameTimeController` (в Java это два разных счётчика, и
+        // `lastSpawnTime` хранит именно этот).
+        self.chicken_spawn_time += f64::from(tpf);
+        let elapsed = self.chicken_spawn_time;
         let first_delay = self.level_variable(MiscType::ChickenGenerationTimePerHatchery.value());
         let max_free_range = self.level_variable(MiscType::MaxFreeRangeChickensPerPlayer.value());
 
@@ -651,6 +655,6 @@ mod tests {
         assert_eq!(hatchery.owner_id, OTHER);
         assert!(!hatchery.spawned);
         // `captured` ставит `lastSpawnTime = gameTime`; часы спавна на старте 0.
-        assert_eq!(hatchery.last_spawn_time, world.game_time);
+        assert_eq!(hatchery.last_spawn_time, world.chicken_spawn_time);
     }
 }
