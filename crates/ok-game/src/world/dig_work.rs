@@ -376,7 +376,6 @@ impl World {
         // `TaskComponent.taskStarted`: с первой обработки задача исполняется,
         // время на ней копится с этого такта (`WORK.update`).
         let just_started = !self.creatures[id.0].worker_task_started;
-        self.creatures[id.0].worker_task_started = true;
         let creature = &mut self.creatures[id.0];
         if creature.owner_id < KEEPER1_ID as u8 {
             return None;
@@ -491,7 +490,16 @@ impl World {
         } else {
             work.elapsed = work.elapsed.map(|elapsed| elapsed + tpf);
         }
-        if self.creatures[id.0].stopped_or_at_walk_end() {
+        // `navigateToAssignedTask`: если рабочий уже стоит на месте работы,
+        // путь не создаётся (иначе `isAtAssignedTaskTarget` не видит прибытия).
+        let at_work = position_tile(self.creatures[id.0].pose.position) == Some(work.side);
+        let arrived = if at_work {
+            true
+        } else {
+            self.creatures[id.0].stopped_or_at_walk_end()
+        };
+        self.creatures[id.0].worker_task_started = true;
+        if arrived {
             if let Some(side) = self.dig_target(kwd, id, feet, work.tile) {
                 work.side = side;
                 let creature = &self.creatures[id.0];
