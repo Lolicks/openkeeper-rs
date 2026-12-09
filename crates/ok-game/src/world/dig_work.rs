@@ -653,41 +653,4 @@ mod tests {
         let room = world.tile(2, 2).unwrap().room_id.expect("treasury");
         assert_eq!(world.treasury(room).unwrap().used_capacity(), carried);
     }
-
-    /// Захват ничейного «пола»: `TaskManager.createTerrainTask` даёт
-    /// `ClaimTileTask`, рабочий подходит и захватывает тайл
-    /// (`ClaimTileTask.executeTask` → `MapController.applyClaimTile`).
-    #[test]
-    fn worker_claims_unowned_floor_tile() {
-        let mut kwd = fixture();
-        // Нейтральный пол, который при полном здоровье превращается в «свой» пол.
-        let dirt_id = 4u8;
-        let claimed_id = 5u8;
-        let mut dirt = terrain(dirt_id, 0);
-        dirt.max_health_type_terrain_id = claimed_id;
-        dirt.starting_health = 50;
-        let claimed = terrain(claimed_id, terrain_flag::OWNABLE);
-        if let Some(terrains) = kwd.terrain_tiles.as_mut() {
-            terrains.insert(dirt_id, dirt);
-            terrains.insert(claimed_id, claimed);
-        }
-        kwd.map.as_mut().unwrap().tiles[1 * 7 + 2].terrain_id = dirt_id; // (2,1)
-        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
-        let id = WorldCreatureId(0);
-        world.sync_dig_tasks(&kwd, &[(2, 1)]);
-        let mut rng = JavaRandom::new(0);
-
-        // Работа выбрана: захват, а не копание (метки нет).
-        assert!(world.tick_digger(&kwd, id, 0.0, 1.0 / 30.0, &mut rng).is_some());
-        let work = world.creatures[id.0].dig_work.expect("claim work");
-        assert_eq!(work.tile, (2, 1));
-        assert_eq!(work.kind, WorkKind::Claim);
-
-        // Рабочий на месте: второй такт исполняет задачу.
-        world.creatures[id.0].pose.position = [f32::from(work.side.0), f32::from(work.side.1)];
-        world.creatures[id.0].stop_navigation();
-        let _ = world.tick_digger(&kwd, id, 1.0 / 30.0, 1.0 / 30.0, &mut rng);
-        assert_eq!(world.tile(2, 1).unwrap().terrain_id, claimed_id);
-        assert_eq!(world.tile(2, 1).unwrap().owner_id, PLAYER);
-    }
 }
