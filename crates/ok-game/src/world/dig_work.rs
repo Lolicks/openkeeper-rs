@@ -351,6 +351,9 @@ impl World {
             }
         }
         accessible.sort_by_key(|&side| distance(start, side));
+        // `AbstractTask.isReachable(creature, target)`: у цели должен быть
+        // доступный сосед, иначе задача недостижима (цель может быть
+        // непроходимой, например, ничейный пол вне владения).
         let pathfinder = PathFinder::new(self, kwd, agent);
         // AbstractTask.isReachable требует хотя бы один доступный переход
         // к позиции (включая проверку позиции относительно неё самой).
