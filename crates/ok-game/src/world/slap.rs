@@ -363,19 +363,23 @@ mod tests {
         assert_eq!(creature.effective_speed(), 3.0);
         assert_eq!(world.slap_count(PLAYER, 1), 1);
 
-        // Через 98 тактов бонус ещё действует, на 99-м (всего 100 тактов
-        // после шлепка) заканчивается.
-        for _ in 0..98 {
+        // Бонус к работе длится `WORK_FASTER_TICKS` тактов (100/30 с): после
+        // 99 тактов ещё действует, на 100-м заканчивается.
+        let tick = |world: &mut World| {
+            world.advance_logic_time(1.0 / f32::from(TICKS_PER_SEC));
             world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
+        };
+        for _ in 0..98 {
+            tick(&mut world);
         }
         assert_eq!(world.creatures[id.0].efficiency, 90);
-        world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
+        tick(&mut world);
         assert_eq!(world.creatures[id.0].efficiency, 80);
 
         // Ускорение живёт 100 секунд, затем возвращается базовая скорость.
         assert_eq!(world.creatures[id.0].effective_speed(), 3.0);
         for _ in 0..(100 * u32::from(TICKS_PER_SEC) - 100) {
-            world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
+            tick(&mut world);
         }
         assert_eq!(world.creatures[id.0].effective_speed(), 2.0);
     }
