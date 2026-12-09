@@ -1606,7 +1606,8 @@ mod tests {
         assert!(!world.is_enemy(&kwd, other, Sensed::Creature(us.0)));
         assert!(world.is_ally(&kwd, other, Sensed::Creature(us.0)));
 
-        // Через 10 секунд заклинание кончается.
+        // Через 10 секунд заклинание кончается (время такта растёт до систем).
+        world.advance_logic_time(10.0);
         world.tick_slap(&kwd, 10.0);
         assert!(world.creature(us).unwrap().turncoat().is_none());
         assert!(world.is_enemy(&kwd, us, sensed));

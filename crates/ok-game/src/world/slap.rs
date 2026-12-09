@@ -351,6 +351,7 @@ mod tests {
             creature.navigation = None;
         }
 
+        world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
         assert!(world.slap_creature(id));
         let creature = &world.creatures[id.0];
         assert_eq!(creature.efficiency, 90);
@@ -361,8 +362,9 @@ mod tests {
         assert_eq!(creature.effective_speed(), 3.0);
         assert_eq!(world.slap_count(PLAYER, 1), 1);
 
-        // Через 99 тактов бонус ещё действует, на 100-м заканчивается.
-        for _ in 0..99 {
+        // Через 98 тактов бонус ещё действует, на 99-м (всего 100 тактов
+        // после шлепка) заканчивается.
+        for _ in 0..98 {
             world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
         }
         assert_eq!(world.creatures[id.0].efficiency, 90);
@@ -404,7 +406,7 @@ mod tests {
         let id = WorldCreatureId(0);
         world.creatures[id.0].sleep = None;
         world.slap_creature(id);
-        for _ in 0..100 {
+        for _ in 0..101 {
             world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
         }
         assert_eq!(world.creatures[id.0].efficiency, 80);
@@ -419,7 +421,7 @@ mod tests {
         let id = WorldCreatureId(0);
         world.creatures[id.0].sleep = None;
         world.slap_creature(id);
-        for _ in 0..(10 * u32::from(TICKS_PER_SEC)) {
+        for _ in 0..(10 * u32::from(TICKS_PER_SEC) + 1) {
             world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
         }
         assert_eq!(world.creatures[id.0].slap_started_at(), None);
@@ -469,7 +471,9 @@ mod tests {
                 });
             }
 
+            // Время такта растёт до систем: шлепок на тике виден в этом же такте.
             for tick in 0..ticks {
+                world.advance_logic_time(1.0 / f32::from(TICKS_PER_SEC));
                 if slap_ticks.contains(&tick) {
                     world.slap_creature(id);
                 }
