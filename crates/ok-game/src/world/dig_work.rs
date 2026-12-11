@@ -1545,6 +1545,10 @@ impl World {
                     .keeper(owner)
                     .is_some_and(|keeper| keeper.is_enemy(i16::from(creature.owner_id)))
                     && self.any_prison_has_room(kwd, owner)
+                    && !(self.keeper_ai_attrs.contains_key(&owner)
+                        && creature.no_prisoner_mask
+                            & super::keeper_ai_battles::no_prisoner_bit(owner)
+                            != 0)
                 {
                     consider(
                         &mut best,

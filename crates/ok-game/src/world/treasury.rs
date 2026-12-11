@@ -191,8 +191,8 @@ impl IRoomController for Treasury {
 /// Сокровищницы по номеру комнаты и `PlayerGoldControl` игроков.
 #[derive(Default)]
 pub(super) struct Treasuries {
-    rooms: BTreeMap<u32, Treasury>,
-    gold: BTreeMap<u8, PlayerGoldControl>,
+    pub(super) rooms: BTreeMap<u32, Treasury>,
+    pub(super) gold: BTreeMap<u8, PlayerGoldControl>,
 }
 
 impl Treasuries {

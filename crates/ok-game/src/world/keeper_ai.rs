@@ -218,6 +218,12 @@ impl Default for KeeperAiState {
     }
 }
 
+/// Центр комнаты как тайл (`RoomInstance.center` даёт `(i32, i32)`).
+fn centre_point(room: &super::RoomInstance) -> Option<Point> {
+    room.center()
+        .and_then(|(x, y)| u16::try_from(x).ok().zip(u16::try_from(y).ok()))
+}
+
 fn point_distance_sq(a: Point, b: Point) -> i32 {
     let dx = i32::from(a.0) - i32::from(b.0);
     let dy = i32::from(a.1) - i32::from(b.1);
@@ -299,7 +305,7 @@ pub(super) fn ai_preset(kwd: &KwdFile, type_raw: u8, map_name: &str) -> Ai {
     ai.boulder_traps_on_route_to_breach_points = [1, 1, 0, 1, 0, 0, 1, 1, 0][i] == 1;
     ai.chance_of_looking_to_use_traps_and_doors = at(&[99, 70, 30, 99, 50, 25, 99, 50, 25]);
     ai.attack_when_number_of_creatures_is_at_least = at(&[15, 10, 5, 15, 15, 15, 4, 4, 4]);
-    let max_level = misc_value(kwd, MiscType::CombatPitMaxExperienceLevel).max(0) as u8;
+    let max_level = misc_value(kwd, MiscType::CombatPitMaxExperienceLevel).max(0.0) as u8;
     ai.min_level_for_creatures =
         at(&[8, 5, 0, 8, 5, 2, 0, 0, 0]).min(max_level);
     let require = [1, 1, 0, 1, 1, 1, 1, 1, 1][i] == 1;
@@ -373,7 +379,7 @@ impl World {
             let from_level = kwd
                 .players
                 .as_ref()
-                .and_then(|players| players.iter().find(|p| p.player_id == player_id));
+                .and_then(|players| players.values().find(|p| p.player_id == player_id));
             let is_ai_type = keeper.is_ai();
             let level_ai = from_level.map(|p| p.ai);
             if !is_ai_type && level_ai.map_or(false, |is_ai| !is_ai) {
@@ -418,6 +424,7 @@ impl World {
     /// Порт `KeeperAiSystem.processTick` (без Battles/Invasions/
     /// Creatures/Traps — отдельными кусками).
     pub(super) fn tick_keeper_ai(&mut self, kwd: &KwdFile, rng: &mut JavaRandom) {
+        self.ai_apply_changes();
         let tps = self.logic_ticks_per_second();
         let player_ids: Vec<u8> = self.keeper_ai.keys().copied().collect();
         for player_id in player_ids {
@@ -476,14 +483,50 @@ impl World {
             }
         }
         self.ask_for_rooms(kwd, player_id, state, tps_i);
-        // KeeperAiBattles / KeeperAiInvasions / KeeperAiCreatures /
-        // KeeperAiTraps — следующими кусками; их вызовы здесь отсутствуют.
+        // KeeperAiCreatures.answerMoods — следующим куском (K3).
+
+        // Взгляд на атаку занимает весь ход при ответе.
+        if state.attack_look_ticks > 0 {
+            state.attack_look_ticks -= 1;
+        }
+        self.ai_look_for_attack(kwd, player_id, ai, state, tps_i, rng);
+        if actions > 0 && self.ai_respond_to_attack(kwd, player_id, state) {
+            actions = 0;
+        }
+        // Призыв к оружию на пути к врагу (KeeperAiInvasions).
+        if actions > 0 && self.ai_invasion_call_to_arms(kwd, player_id, ai, state, rng) {
+            actions -= 1;
+        }
+        // Флаг Призыва к оружию снимается только с действием в запасе.
+        if actions > 0 {
+            self.ai_lift_call_to_arms(kwd, player_id, ai, state, tps_i);
+        }
+        let creature_level = if self.keeper(player_id).is_some_and(|keeper| keeper.is_ai()) {
+            i32::from(ai.min_level_for_creatures)
+        } else {
+            0
+        };
+        if actions > 0 && self.ai_retreat_injured(kwd, player_id, ai, creature_level) {
+            actions -= 1;
+        }
 
         // Спецпредмет на своей земле (без действия).
         self.ai_use_special(kwd, player_id);
-        if actions > 0 && self.ai_create_imp(kwd, player_id, ai, rng) {
+        // KeeperAiCreatures.dropIntoTraining / KeeperAiTraps — K3.
+
+        // В бою — флаг/заклинания, иначе — импы.
+        if self.ai_is_fighting(player_id) {
+            if actions > 0
+                && (self.ai_battle_call_to_arms(kwd, player_id, ai, state, tps_i)
+                    || self.ai_cast_battle_spell(kwd, player_id, ai, rng))
+            {
+                actions -= 1;
+            }
+        } else if actions > 0 && self.ai_create_imp(kwd, player_id, ai, rng) {
             actions -= 1;
         }
+
+        // KeeperAiCreatures (рука, шлепки, пленники) — K3.
         if actions > 0 && self.ai_cast_sight_of_evil(kwd, player_id, ai, rng) {
             actions -= 1;
         }
@@ -492,11 +535,22 @@ impl World {
             actions = match state.task {
                 KeeperAiTask::Plan => {
                     let all_rooms_placed = self.ai_next_room(kwd, player_id, ai, true).is_none();
-                    let planned = self.ai_plan_room(kwd, player_id, ai, state, tps_i, rng);
+                    let mut planned = self.ai_plan_invasion(
+                        kwd,
+                        player_id,
+                        ai,
+                        state,
+                        creature_level,
+                        all_rooms_placed,
+                        tps_i,
+                        rng,
+                    );
+                    if !planned {
+                        planned = self.ai_plan_room(kwd, player_id, ai, state, tps_i, rng);
+                    }
                     if state.task == KeeperAiTask::Plan && !planned {
                         self.ai_mine_gold_if_low(kwd, player_id, ai, state, rng);
                     }
-                    let _ = all_rooms_placed;
                     actions - 1
                 }
                 KeeperAiTask::FindRoomSite => {
@@ -513,7 +567,10 @@ impl World {
                 }
                 KeeperAiTask::GoToGold => {
                     let target = state.target;
-                    if let (Some(target), Some(nearest)) = (target, self.ai_nearest_room_tile(kwd, player_id, target)) {
+                    if let (Some(_), Some(nearest)) = (
+                        target,
+                        target.and_then(|t| self.ai_nearest_room_tile(kwd, player_id, t)),
+                    ) {
                         state.current = Some(nearest);
                         self.set_task(state, KeeperAiTask::DigPath);
                         state.next_task = KeeperAiTask::TagGold;
@@ -549,7 +606,11 @@ impl World {
         let Some(spell) = kwd
             .keeper_spells
             .as_ref()
-            .and_then(|spells| spells.iter().find(|s| s.has_flag(ok_assets::kwd::keeper_spells::KeeperSpellFlag::CREATE_WORKER)))
+            .and_then(|spells| {
+                spells
+                    .values()
+                    .find(|s| s.flags & ok_assets::kwd::catalog2::keeper_spell_flag::CREATE_WORKER != 0)
+            })
         else {
             return false;
         };
@@ -571,7 +632,7 @@ impl World {
             return false;
         };
         let mana_before = keeper.map_or(0, |keeper| keeper.mana());
-        self.cast_keeper_spell(kwd, player_id, spell_id, (x, y), super::KeeperSpellTarget::NONE, self.game_time);
+        self.cast_keeper_spell(kwd, player_id, spell_id, (x, y), super::spells::KeeperSpellTarget::NONE, self.game_time);
         self.keeper(player_id).map_or(false, |keeper| keeper.mana() < mana_before)
     }
 
@@ -612,7 +673,7 @@ impl World {
             return false;
         }
         let mana_before = self.keeper(player_id).map_or(0, |keeper| keeper.mana());
-        self.cast_keeper_spell(kwd, player_id, SPELL_SIGHT_OF_EVIL, tile, super::KeeperSpellTarget::NONE, self.game_time);
+        self.cast_keeper_spell(kwd, player_id, SPELL_SIGHT_OF_EVIL, tile, super::spells::KeeperSpellTarget::NONE, self.game_time);
         self.keeper(player_id).map_or(false, |keeper| keeper.mana() < mana_before)
     }
 
@@ -700,7 +761,7 @@ impl World {
             .and_then(|rooms| rooms.get(&room_id))
             .and_then(|room| {
                 self.keeper(player_id)
-                    .and_then(|keeper| keeper.available_researchable(ResearchableType::Room, room_id))
+                    .and_then(|keeper| keeper.available_researchable(ResearchableType::Room, i16::from(room_id)))
             })
             .is_some_and(|entity| entity.is_discovered());
         if !available {
@@ -732,7 +793,7 @@ impl World {
         state.portals = portals;
         if room_id == 0 {
             for &candidate in &ROOMS_TO_GROW {
-                if candidate == 1 && self.ai_tagged_gold(player_id).iter().any(|&tile| {
+                if candidate == 1 && self.ai_tagged_gold(kwd, player_id).iter().any(|&tile| {
                     self.tile(tile.0, tile.1)
                         .and_then(|t| self.terrain(kwd, t))
                         .is_some_and(|terrain| terrain.has_flag(ok_assets::kwd::terrain::terrain_flag::IMPENETRABLE))
@@ -758,7 +819,7 @@ impl World {
         }
         let discovered = self
             .keeper(player_id)
-            .and_then(|keeper| keeper.available_researchable(ResearchableType::Room, room_id))
+            .and_then(|keeper| keeper.available_researchable(ResearchableType::Room, i16::from(room_id)))
             .is_some_and(|entity| entity.is_discovered());
         if discovered {
             state.wanted_room_id = room_id;
@@ -808,7 +869,7 @@ impl World {
             let _ = room;
             let discovered = self
                 .keeper(player_id)
-                .and_then(|keeper| keeper.available_researchable(ResearchableType::Room, room_id))
+                .and_then(|keeper| keeper.available_researchable(ResearchableType::Room, i16::from(room_id)))
                 .is_some_and(|entity| entity.is_discovered());
             if discovered == researched && self.room_type_count(player_id, room_id) == 0 {
                 return Some(room_id);
@@ -845,7 +906,7 @@ impl World {
             if room.owner_id != super::NEUTRAL_PLAYER_ID || room.destroyed || !matches {
                 continue;
             }
-            let (Some(centre), Some(tile)) = (room.center(), room.coordinates.first().copied())
+            let (Some(centre), Some(tile)) = (centre_point(room), room.coordinates.first().copied())
             else {
                 continue;
             };
@@ -1030,7 +1091,7 @@ impl World {
                             && room.owner_id == player_id
                             && !room.destroyed
                     })
-                    .filter_map(|room| room.center())
+                    .filter_map(|room| centre_point(room))
                     .collect();
                 if !neighbours.is_empty() {
                     state.current =
@@ -1058,7 +1119,7 @@ impl World {
                         .and_then(|rooms| rooms.get(&room.room_id))
                         .is_some_and(|def| def.has_flag(room_flag::PLACEABLE_ON_LAND))
             })
-            .filter_map(|room| room.center().or_else(|| room.coordinates.first().copied()))
+            .filter_map(|room| centre_point(room).or_else(|| room.coordinates.first().copied()))
             .collect();
         if rooms.is_empty() {
             return heart;
@@ -1183,7 +1244,7 @@ impl World {
             if room.owner_id != player_id || room.destroyed {
                 continue;
             }
-            let Some(reference) = room.center().or_else(|| room.coordinates.first().copied())
+            let Some(reference) = centre_point(room).or_else(|| room.coordinates.first().copied())
             else {
                 continue;
             };
@@ -1269,7 +1330,7 @@ impl World {
                 if let Some(heart) = self.ai_heart_point(player_id) {
                     let tile = (heart.0 + 1, heart.1 + 1);
                     let mana_before = self.keeper(player_id).map_or(0, |keeper| keeper.mana());
-                    self.cast_keeper_spell(kwd, player_id, SPELL_CREATE_GOLD, tile, super::KeeperSpellTarget::NONE, self.game_time);
+                    self.cast_keeper_spell(kwd, player_id, SPELL_CREATE_GOLD, tile, super::spells::KeeperSpellTarget::NONE, self.game_time);
                     let _ = (mana_before, rng);
                 }
             }
@@ -1547,6 +1608,13 @@ impl World {
                 self.ai_finish_path(state, tps, true);
                 return actions;
             }
+            // Тоннель в землю врага останавливается у неё.
+            if state.invasion_target_id != 0
+                && self.ai_stop_tunnel(kwd, player_id, ai, state)
+            {
+                self.ai_finish_path(state, tps, true);
+                return actions;
+            }
             let Some(tile) = self.tile(current.0, current.1).cloned() else {
                 self.ai_finish_path(state, tps, false);
                 return actions;
@@ -1575,7 +1643,7 @@ impl World {
                 }
             } else if flags & ok_assets::kwd::terrain::terrain_flag::TAGGABLE == 0
                 || !tile_work::can_damage_tile(
-                    self.terrain(kwd, &tile).expect("terrain"),
+                    self.terrain(kwd, &tile),
                     tile.owner_id,
                     player_id,
                 )
@@ -1616,7 +1684,7 @@ impl World {
             }
             let discovered = self
                 .keeper(player_id)
-                .and_then(|keeper| keeper.available_researchable(ResearchableType::Room, room_id))
+                .and_then(|keeper| keeper.available_researchable(ResearchableType::Room, i16::from(room_id)))
                 .is_some_and(|entity| entity.is_discovered());
             if discovered {
                 return Some(room_id);
@@ -1710,7 +1778,7 @@ impl World {
                 return (-1, dug);
             };
             pos_item = (nx, ny);
-            if self.ai_is_diggable(kwd, (nx, ny)) {
+            if self.ai_is_diggable(kwd, (i32::from(nx), i32::from(ny))) {
                 dug += 1;
                 if dug > tiles_to_dig {
                     return (nearest.max(1), dug);
@@ -1796,7 +1864,7 @@ impl World {
                 return false;
             };
             pos = (nx, ny);
-            if self.ai_is_diggable(kwd, (nx, ny)) {
+            if self.ai_is_diggable(kwd, (i32::from(nx), i32::from(ny))) {
                 state.current = Some(pos);
                 state.wall_heading = heading_i as usize;
                 return true;

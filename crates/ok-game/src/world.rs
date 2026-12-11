@@ -79,6 +79,8 @@ pub use mood_work::{MoodTask, MoodWork};
 mod pay;
 mod keeper_ai;
 pub use keeper_ai::{KeeperAiState, KeeperAiTask};
+mod keeper_ai_battles;
+pub use keeper_ai_battles::KeeperAiEnemyState;
 mod prison;
 pub use prison::PrisonStorage;
 mod torture;
@@ -886,6 +888,8 @@ pub struct World {
     keeper_ai_attrs: BTreeMap<u8, ok_assets::kwd::catalog::Ai>,
     /// Очередь просьб комнат от существ по хранителям (`RoomWanted`).
     room_wanted: BTreeMap<u8, Vec<u8>>,
+    /// Состояния вторжений по парам (хранитель, враг) (`KeeperAiEnemy`).
+    keeper_ai_enemies: BTreeMap<(u8, u8), keeper_ai_battles::KeeperAiEnemyState>,
     /// Порт `KeeperInformation`: что палач знает о хранителе.
     keeper_info: BTreeMap<(u8, u8), torture::KeeperInfo>,
     /// Порт `CasinoDisco`: начало дискотеки по номеру комнаты.
@@ -1046,6 +1050,7 @@ impl World {
             keeper_ai: BTreeMap::new(),
             keeper_ai_attrs: BTreeMap::new(),
             room_wanted: BTreeMap::new(),
+            keeper_ai_enemies: BTreeMap::new(),
             keeper_info: BTreeMap::new(),
             casino_discos: BTreeMap::new(),
             spinning: BTreeMap::new(),

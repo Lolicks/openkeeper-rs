@@ -299,6 +299,12 @@ pub struct WorldCreature {
     pub(super) imprisoned_health_check: Option<f64>,
     /// Задача `Torture` палача.
     pub(super) torture_work: Option<super::TortureWork>,
+    /// `KeeperAiDropped`: время создания/приземления для ИИ.
+    pub(super) ai_dropped_at: Option<f64>,
+    /// Внутреннее для метки приземления ИИ.
+    pub(super) ai_was_falling: bool,
+    /// `KeeperAiNoPrisoner`: биты хранителей, не берущих в плен (1<<id).
+    pub(super) no_prisoner_mask: u32,
     pub(super) research_job_picked_at: Option<f64>,
     /// Состояние автомата; `None` до `initState`.
     pub(super) ai_state: Option<super::research_work::AiState>,
@@ -878,6 +884,9 @@ impl World {
                 tortured_info: None,
                 imprisoned_health_check: None,
                 torture_work: None,
+                ai_dropped_at: Some(self.game_time),
+                ai_was_falling: false,
+                no_prisoner_mask: 0,
                 research_job_picked_at: None,
                 ai_state: None,
                 recorded_state: None,
@@ -2030,6 +2039,9 @@ impl World {
             tortured_info: None,
             imprisoned_health_check: None,
             torture_work: None,
+            ai_dropped_at: None,
+            ai_was_falling: false,
+            no_prisoner_mask: 0,
             research_job_picked_at: None,
             ai_state: None,
             recorded_state: None,
