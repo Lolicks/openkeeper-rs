@@ -472,7 +472,9 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                 })
             }
             TRIGGER_ACTION => {
-                let body = reader.read_bytes(tag[1] as usize)?;
+                // Короткая запись: порт терпимее Java (см. short_record_does_not_panic).
+                let short = (tag[1] as usize).min(reader.remaining());
+                let body = reader.read_bytes(short)?;
                 // Как и у Generic: type/repeatTimes от конца записи
                 // (KwdFile.java:2626-2632), короткая запись в Java упала бы.
                 let n = body.len();
