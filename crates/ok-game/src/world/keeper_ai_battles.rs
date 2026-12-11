@@ -290,10 +290,10 @@ impl World {
                 continue;
             };
             let opponent_owner = match target {
-                super::Sensed::Creature(index) => self.creatures.get(index).map(|c| c.owner_id),
-                super::Sensed::Door(door_id) => self.door(door_id).map(|d| d.owner_id),
-                super::Sensed::Trap(index) => self.traps.get(index).map(|t| t.owner_id),
-                super::Sensed::Object(object_id) => {
+                super::surroundings::Sensed::Creature(index) => self.creatures.get(index).map(|c| c.owner_id),
+                super::surroundings::Sensed::Door(door_id) => self.door(door_id).map(|d| d.owner_id),
+                super::surroundings::Sensed::Trap(index) => self.traps.get(index).map(|t| t.owner_id),
+                super::surroundings::Sensed::Object(object_id) => {
                     self.object(object_id).map(|o| o.owner_id)
                 }
             };
@@ -326,7 +326,7 @@ impl World {
                     keeper.available_researchable(crate::researchable::ResearchableType::Spell, SPELL_CALL_TO_ARMS)
                 })
                 .is_some_and(|entity| entity.is_discovered());
-            let reachable = match (heart_tile, self.ai_walker(player_id)) {
+            let reachable = match (heart_tile, self.ai_walker(kwd, player_id)) {
                 (Some(from), Some(walker)) => {
                     let agent = self.creature_agent(kwd, walker);
                     PathFinder::new(self, kwd, agent).is_reachable(from, tile)
@@ -357,19 +357,25 @@ impl World {
         false
     }
 
-    fn ai_walker(&self, player_id: u8) -> Option<&super::WorldCreature> {
-        self.ai_walker_id(player_id)
+    fn ai_walker(&self, kwd: &KwdFile, player_id: u8) -> Option<&super::WorldCreature> {
+        self.ai_walker_id(kwd, player_id)
             .map(|id| &self.creatures[id.0])
     }
 
     /// Существо, с которым ИИ спрашивает дорогу (`getWalker`).
-    fn ai_walker_id(&self, player_id: u8) -> Option<WorldCreatureId> {
+    fn ai_walker_id(&self, kwd: &KwdFile, player_id: u8) -> Option<WorldCreatureId> {
         let creatures = self.ai_creatures(player_id);
         // Первое существо, не умеющее ходить по воде или лаве.
         for &id in &creatures {
             let creature = &self.creatures[id.0];
-            if !creature.movement_flags.can_walk_on_water
-                || !creature.movement_flags.can_walk_on_lava
+            let flags = kwd
+                .creatures
+                .as_ref()
+                .and_then(|defs| defs.get(&creature.creature_id))
+                .map(|def| def.flags)
+                .unwrap_or(0);
+            if flags & ok_assets::kwd::creatures::creature_flag::CAN_WALK_ON_WATER == 0
+                || flags & ok_assets::kwd::creatures::creature_flag::CAN_WALK_ON_LAVA == 0
             {
                 return Some(id);
             }
@@ -399,12 +405,12 @@ impl World {
             let opponent_owner = self.creatures[fighter.0]
                 .attack_target
                 .and_then(|target| match target {
-                    super::Sensed::Creature(index) => {
+                    super::surroundings::Sensed::Creature(index) => {
                         self.creatures.get(index).map(|c| c.owner_id)
                     }
-                    super::Sensed::Door(door_id) => self.door(door_id).map(|d| d.owner_id),
-                    super::Sensed::Trap(index) => self.traps.get(index).map(|t| t.owner_id),
-                    super::Sensed::Object(object_id) => {
+                    super::surroundings::Sensed::Door(door_id) => self.door(door_id).map(|d| d.owner_id),
+                    super::surroundings::Sensed::Trap(index) => self.traps.get(index).map(|t| t.owner_id),
+                    super::surroundings::Sensed::Object(object_id) => {
                         self.object(object_id).map(|o| o.owner_id)
                     }
                 });
@@ -459,13 +465,13 @@ impl World {
         ai: &Ai,
         defensive: bool,
         rng: &mut JavaRandom,
-    ) -> Option<ok_assets::kwd::keeper_spells::KeeperSpell> {
+    ) -> Option<ok_assets::kwd::catalog2::KeeperSpell> {
         let Some(spells) = kwd.keeper_spells.as_ref() else {
             return None;
         };
-        let mut sorted: Vec<&ok_assets::kwd::keeper_spells::KeeperSpell> = spells.values().collect();
+        let mut sorted: Vec<&ok_assets::kwd::catalog2::KeeperSpell> = spells.values().collect();
         sorted.sort_by_key(|spell| spell.keeper_spell_id);
-        let mut last: Option<ok_assets::kwd::keeper_spells::KeeperSpell> = None;
+        let mut last: Option<ok_assets::kwd::catalog2::KeeperSpell> = None;
         for spell in sorted {
             let flag_ok = if defensive {
                 spell.flags & keeper_spell_flag::DEFENSIVE != 0
@@ -656,14 +662,14 @@ impl World {
                 for enemy in self.ai_creatures(other_id) {
                     let target_owner = self.creatures[enemy.0].attack_target.and_then(|target| {
                         match target {
-                            super::Sensed::Creature(index) => {
+                            super::surroundings::Sensed::Creature(index) => {
                                 self.creatures.get(index).map(|c| c.owner_id)
                             }
-                            super::Sensed::Door(door_id) => {
+                            super::surroundings::Sensed::Door(door_id) => {
                                 self.door(door_id).map(|d| d.owner_id)
                             }
-                            super::Sensed::Trap(index) => self.traps.get(index).map(|t| t.owner_id),
-                            super::Sensed::Object(object_id) => {
+                            super::surroundings::Sensed::Trap(index) => self.traps.get(index).map(|t| t.owner_id),
+                            super::surroundings::Sensed::Object(object_id) => {
                                 self.object(object_id).map(|o| o.owner_id)
                             }
                         }
@@ -1281,7 +1287,7 @@ impl World {
         rng: &mut JavaRandom,
     ) -> Option<Point> {
         let creatures = self.ai_creatures(player_id);
-        let walker_id = self.ai_walker_id(player_id)?;
+        let walker_id = self.ai_walker_id(kwd, player_id)?;
         let walker_position = self.creatures[walker_id.0].pose.position;
         let Some(walker_tile) = position_tile(walker_position) else {
             return None;

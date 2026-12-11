@@ -1362,7 +1362,8 @@ impl World {
         for x in x1..=x2 {
             for y in y1..=y2 {
                 if !self.is_selected(x, y, player_id) && self.ai_has_gold(kwd, (x, y)) {
-                    state.gold_tags.copy_within(0..state.gold_tags.len() - 1, 1);
+                    let tags_len = state.gold_tags.len();
+                    state.gold_tags.copy_within(0..tags_len - 1, 1);
                     state.gold_tags[0] = Some((x, y));
                 }
                 if let Some(tile) = self.tile_mut(x, y) {
@@ -1997,7 +1998,17 @@ impl World {
                             storage.add_shelf(tile, furniture_id);
                         }
                         if room.room_id == super::hatchery::HATCHERY_ROOM_ID {
-                            self.hatcheries.entry(room_index).or_default().push(furniture_id);
+                            self.hatcheries
+                                .entry(room_index)
+                                .or_insert_with(|| super::hatchery::Hatchery {
+                                    last_spawn_time: 0.0,
+                                    spawned: false,
+                                    owner_id: room.owner_id,
+                                    used_capacity: 0,
+                                    coops: Vec::new(),
+                                })
+                                .coops
+                                .push(furniture_id);
                         }
                     }
                 }
@@ -2362,9 +2373,10 @@ impl<'a> RoomSiteFinder<'a> {
             let Some(tile) = self.world.tile(tx, ty) else {
                 return false;
             };
-            let behind_exists = (u16::try_from(x + out_x), u16::try_from(y + out_y))
-                .map(|(bx, by)| self.world.tile(bx, by).is_some())
-                .unwrap_or(false);
+            let behind_exists = u16::try_from(x + out_x)
+                .ok()
+                .zip(u16::try_from(y + out_y).ok())
+                .is_some_and(|(bx, by)| self.world.tile(bx, by).is_some());
             if !behind_exists {
                 return false;
             }
