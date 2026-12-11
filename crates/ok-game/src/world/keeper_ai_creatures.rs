@@ -172,7 +172,7 @@ impl World {
                 else {
                     return;
                 };
-                let Some(object) = self.take_hand_object_at_for_player(&kwd, chicken_tile, player_id)
+                let Some(object) = self.take_hand_object_at_for_player(kwd, chicken_tile, player_id)
                 else {
                     return;
                 };

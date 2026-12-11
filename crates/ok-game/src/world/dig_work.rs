@@ -1519,6 +1519,9 @@ impl World {
 
             // Захват врагов и спасение своих (`CaptureEnemyCreatureTask` /
             // `RescueCreatureTask`, приоритет очереди 100).
+            // Просьбы PRISONER публикуем после обхода: итератор держит
+            // `&self.creatures`, `publish_room_wanted` требует `&mut self`.
+            let mut prisoner_requests = 0u32;
             for (index, creature) in self.creatures.iter().enumerate() {
                 if creature.removed
                     || creature.condition != CreatureCondition::Unconscious
@@ -1552,7 +1555,7 @@ impl World {
                     && self.room_type_count(owner, 11) == 0
                 {
                     // `assignClosestRoomTask(PRISONER)`: Тюрем нет — просьба.
-                    self.publish_room_wanted(owner, super::keeper_ai::WANTED_PRISONER);
+                    prisoner_requests += 1;
                 } else if self
                     .keeper(owner)
                     .is_some_and(|keeper| keeper.is_enemy(i16::from(creature.owner_id)))
@@ -1569,6 +1572,10 @@ impl World {
                         tile,
                     );
                 }
+            }
+
+            for _ in 0..prisoner_requests {
+                self.publish_room_wanted(owner, super::keeper_ai::WANTED_PRISONER);
             }
 
             if let Some((_, work, tile)) = best {

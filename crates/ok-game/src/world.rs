@@ -1166,13 +1166,13 @@ impl World {
         kwd: &KwdFile,
         tile: (u16, u16),
     ) -> Option<WorldObject> {
-        self.take_hand_object_at_for_player(&kwd, kwd, tile, KEEPER1_ID as u8)
+        self.take_hand_object_at_for_player(kwd, tile, KEEPER1_ID as u8)
     }
 
     /// Порт `GameWorldController.canPickUpEntity` для предмета.
     /// Спецпредмет на своей земле вместо подъёма активируется
     /// (`activateSpecialOnOwnLand`).
-    pub fn take_hand_object_at_for_player(&kwd, 
+    pub fn take_hand_object_at_for_player(
         &mut self,
         kwd: &KwdFile,
         tile: (u16, u16),

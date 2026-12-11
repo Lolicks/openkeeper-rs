@@ -208,8 +208,8 @@ impl World {
                     .as_ref()
                     .and_then(|terrains| terrains.get(&terrain_id))
                 {
-                    tile.max_health = new_terrain.max_health;
-                    tile.health = new_terrain.starting_health;
+                    tile.max_health = i32::from(new_terrain.max_health);
+                    tile.health = i32::from(new_terrain.starting_health);
                 }
                 tile.room_id = None;
             }
@@ -257,8 +257,8 @@ impl World {
                     .as_ref()
                     .and_then(|terrains| terrains.get(&terrain_id))
                 {
-                    tile.max_health = new_terrain.max_health;
-                    tile.health = new_terrain.starting_health;
+                    tile.max_health = i32::from(new_terrain.max_health);
+                    tile.health = i32::from(new_terrain.starting_health);
                 }
             }
         }
@@ -280,7 +280,7 @@ impl World {
                         shot.parsed_process_type()
                             == Some(ok_assets::kwd::catalog2::ShotProcessType::Freeze)
                     })
-                    .map(|shot| f64::from(shot.shot_data1))
+                    .map(|shot| f64::from(shot.data1))
             })
             .unwrap_or(5.0);
         let now = self.game_time;
