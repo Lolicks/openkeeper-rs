@@ -183,6 +183,8 @@ impl World {
         self.tick_prisons(kwd);
         // GameLoopManager: CreatureTorturingSystem после PrisonOvercrowdingSystem.
         self.tick_torturing(kwd, tpf);
+        // SacrificeController: жертвы, брошенные в бассейн Храма.
+        self.tick_sacrifice(kwd);
         self.assign_diggers(kwd, unemployed, time, rng);
         // GameLoopManager: TrapSystem и ShotSystem после TaskManager;
         // FreezeSystem — между ними.

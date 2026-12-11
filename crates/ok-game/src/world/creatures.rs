@@ -305,6 +305,8 @@ pub struct WorldCreature {
     pub(super) ai_was_falling: bool,
     /// `KeeperAiMood`: последнее виденное ИИ настроение (0 — нет записи).
     pub(super) ai_mood_seen: u8,
+    /// Брошено рукой в бассейн Храма: жертва исполняется следующим тактом.
+    pub(super) pending_sacrifice: bool,
     /// `KeeperAiNoPrisoner`: биты хранителей, не берущих в плен (1<<id).
     pub(super) no_prisoner_mask: u32,
     pub(super) research_job_picked_at: Option<f64>,
@@ -889,6 +891,7 @@ impl World {
                 ai_dropped_at: Some(self.game_time),
                 ai_was_falling: false,
                 ai_mood_seen: 0,
+                pending_sacrifice: false,
                 no_prisoner_mask: 0,
                 research_job_picked_at: None,
                 ai_state: None,
@@ -1026,6 +1029,7 @@ impl World {
             .creature_picked_up_id(creature_id);
         let creature = &mut self.creatures[id.0];
         creature.hand_carried = true;
+        creature.pending_sacrifice = false;
         creature.navigation = None;
         // `GameWorldController.pickUpEntity`: `PICKED_UP` о существе.
         self.emit_game_event(
@@ -1175,11 +1179,6 @@ impl World {
         // Порт `GameWorldController.dropCreature`: особые комнаты — Храм,
         // Портал, Тюрьма/Пытки, Арена.
         let effect = self.drop_room_effect(tile, owner_id, creature_id, worker);
-        if effect == DropRoomEffect::Sacrifice {
-            // TODO(U7): GameWorldController.java:1400-1403 — `SacrificeController`
-            // не портирован, поэтому сброс в бассейн Храма отклоняется.
-            return false;
-        }
 
         let creature = &mut self.creatures[id.0];
         creature.pose.position = [f32::from(tile.0), f32::from(tile.1)];
@@ -1190,7 +1189,15 @@ impl World {
         // объявит касание пола, Java шлёт `CREATURE_LAND` сразу.
         let mut no_fall_landing = false;
         match effect {
-            DropRoomEffect::Sacrifice => unreachable!("checked above"),
+            // Порт `SacrificeController`: жертва следующим тактом
+            // (`tick_sacrifice`), без падения, как в `tortureOrImprisonment`.
+            DropRoomEffect::Sacrifice => {
+                no_fall_landing = true;
+                creature.falling = false;
+                creature.fall = None;
+                creature.pending_sacrifice = true;
+                creature.combat_pit_fighter = false;
+            }
             // Порт `tortureOrImprisonment`: без падения, на полу комнаты.
             DropRoomEffect::Captive {
                 control_id,
@@ -2045,6 +2052,7 @@ impl World {
             ai_dropped_at: None,
             ai_was_falling: false,
             ai_mood_seen: 0,
+            pending_sacrifice: false,
             no_prisoner_mask: 0,
             research_job_picked_at: None,
             ai_state: None,

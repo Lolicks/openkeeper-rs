@@ -83,6 +83,7 @@ mod keeper_ai_battles;
 pub use keeper_ai_battles::KeeperAiEnemyState;
 mod keeper_ai_creatures;
 mod keeper_ai_traps;
+mod sacrifice;
 mod prison;
 pub use prison::PrisonStorage;
 mod torture;
@@ -892,6 +893,8 @@ pub struct World {
     room_wanted: BTreeMap<u8, Vec<u8>>,
     /// Состояния вторжений по парам (хранитель, враг) (`KeeperAiEnemy`).
     keeper_ai_enemies: BTreeMap<(u8, u8), keeper_ai_battles::KeeperAiEnemyState>,
+    /// История жертв по Храмам (`SacrificeHistory`).
+    sacrifice_histories: sacrifice::SacrificeHistories,
     /// Порт `KeeperInformation`: что палач знает о хранителе.
     keeper_info: BTreeMap<(u8, u8), torture::KeeperInfo>,
     /// Порт `CasinoDisco`: начало дискотеки по номеру комнаты.
@@ -1053,6 +1056,7 @@ impl World {
             keeper_ai_attrs: BTreeMap::new(),
             room_wanted: BTreeMap::new(),
             keeper_ai_enemies: BTreeMap::new(),
+            sacrifice_histories: BTreeMap::new(),
             keeper_info: BTreeMap::new(),
             casino_discos: BTreeMap::new(),
             spinning: BTreeMap::new(),

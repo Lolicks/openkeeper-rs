@@ -538,7 +538,7 @@ impl World {
     /// `EntityController.remove` для существа без `GENERATE_DEAD_BODY`:
     /// `removePossession` (золото и логово) и мгновенное исчезновение, без
     /// `Death` и без отсчёта `DEAD_BODY_DIES_AFTER_SECONDS`.
-    fn remove_creature(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+    pub(super) fn remove_creature(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
         self.drop_loot(kwd, id);
         self.remove_lair(id);
         let position = {
