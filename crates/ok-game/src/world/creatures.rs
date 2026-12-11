@@ -273,8 +273,6 @@ pub struct WorldCreature {
     pub(super) worker_motionless: Option<f32>,
     /// `WORK` сохраняется на один такт, если задача сама себя сняла.
     pub(super) worker_lost_task: bool,
-    /// `TaskComponent.taskStarted`: задача уже обрабатывалась.
-    pub(super) worker_task_started: bool,
     /// `Damage`: урон (или лечение), который применит `HealthSystem`.
     pub(super) damage: Option<i32>,
     /// `CreatureRecuperating`: спит в логове.
@@ -769,7 +767,6 @@ impl World {
                 dig_work: None,
                 worker_motionless: None,
                 worker_lost_task: false,
-                worker_task_started: false,
                 damage: None,
                 recuperating: None,
                 own_land_health_increase,
@@ -1867,7 +1864,6 @@ impl World {
             dig_work: None,
             worker_motionless: None,
             worker_lost_task: false,
-            worker_task_started: false,
             damage: None,
             recuperating: None,
             own_land_health_increase: 0,

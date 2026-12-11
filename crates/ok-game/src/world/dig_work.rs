@@ -373,9 +373,6 @@ impl World {
         tpf: f32,
         rng: &mut JavaRandom,
     ) -> Option<WorkRequest> {
-        // `TaskComponent.taskStarted`: с первой обработки задача исполняется,
-        // время на ней копится с этого такта (`WORK.update`).
-        let just_started = !self.creatures[id.0].worker_task_started;
         let creature = &mut self.creatures[id.0];
         if creature.owner_id < KEEPER1_ID as u8 {
             return None;
@@ -491,21 +488,14 @@ impl World {
         }
         let execute_allowed = still_valid || swing_playing;
 
-        if just_started {
-            work.elapsed = Some(0.0);
-        } else {
-            work.elapsed = work.elapsed.map(|elapsed| elapsed + tpf);
-        }
-        // `navigateToAssignedTask`: если рабочий уже стоит на месте работы,
-        // путь не создаётся (иначе `isAtAssignedTaskTarget` не видит прибытия).
-        let at_work = position_tile(self.creatures[id.0].pose.position) == Some(work.side);
-        let arrived = if at_work {
-            true
-        } else {
-            self.creatures[id.0].stopped_or_at_walk_end()
-        };
-        self.creatures[id.0].worker_task_started = true;
-        if arrived {
+        // `TaskComponent.taskDuration`: время копится только после первого
+        // исполнения (`taskStarted` ставится в `executeAssignedTask`), до
+        // этого `elapsed` остаётся `None` и вставляется нулём в момент
+        // первого удара — как в откаченном сверённом варианте.
+        work.elapsed = work.elapsed.map(|elapsed| elapsed + tpf);
+        // `isAtAssignedTaskTarget`: остановился или у конца пути — и
+        // только затем проверяется близость к точке работы (< 0.5 ниже).
+        if self.creatures[id.0].stopped_or_at_walk_end() {
             if let Some(side) = self.dig_target(kwd, id, feet, work.tile) {
                 work.side = side;
                 let creature = &self.creatures[id.0];
