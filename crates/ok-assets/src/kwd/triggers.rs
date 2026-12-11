@@ -692,8 +692,9 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
             }
         };
 
-        // Проверка смещения по размеру из тега
-        let expected = offset + tag[1] as usize;
+        // Проверка смещения по размеру из тега. Короткая запись дальше
+        // доступного буфера не ищется (порт осознанно терпимее Java).
+        let expected = (offset + tag[1] as usize).min(reader.position() + reader.remaining());
         if reader.position() != expected {
             log::warn!(
                 "Record size differs from expected! Buffer offset is {} and should be {}!",
