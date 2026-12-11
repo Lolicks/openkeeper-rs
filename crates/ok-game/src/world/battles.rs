@@ -158,16 +158,21 @@ impl World {
     /// Порт `BattleSystem.processTick`.
     pub(super) fn tick_battles(&mut self, time: f64) {
         // Уход: мёртвые/взятые/без ИИ — сразу, остальные по сроку.
-        for creature in &mut self.creatures {
-            let Some(member) = creature.battle_member else {
-                continue;
-            };
-            let gone = creature.removed
-                || creature.hand_carried()
-                || creature.ai_state.is_none();
-            if gone || (!self.creature_is_fighting(creature) && time >= member.leave_time) {
-                creature.battle_member = None;
-            }
+        let to_leave: Vec<usize> = self
+            .creatures
+            .iter()
+            .enumerate()
+            .filter_map(|(index, creature)| {
+                let member = creature.battle_member?;
+                let gone = creature.removed
+                    || creature.hand_carried()
+                    || creature.ai_state.is_none();
+                (gone || (!self.creature_is_fighting(creature) && time >= member.leave_time))
+                    .then_some(index)
+            })
+            .collect();
+        for index in to_leave {
+            self.creatures[index].battle_member = None;
         }
         // Битвы без участников исчезают; центры и владельцы пересчитываются.
         let mut members: Vec<(u64, WorldCreatureId)> = Vec::new();

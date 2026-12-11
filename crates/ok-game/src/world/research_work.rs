@@ -124,7 +124,7 @@ impl World {
         // GameLoopManager: KeeperDefeatSystem после HealthSystem и до DeathSystem.
         self.tick_defeat(kwd, time);
         // GameLoopManager: DeathSystem после HealthSystem.
-        self.tick_death(kwd);
+        self.tick_death(kwd, tpf);
         // GameLoopManager: GraveyardSystem идёт сразу после DeathSystem
         // (GameLoopManager.java:156-158) и до остальных систем такта.
         self.tick_graveyard(kwd);
@@ -164,6 +164,8 @@ impl World {
         self.tick_battles(time);
         // GameLoopManager: LooseObjectSystem после ChickenAiSystem, до TaskManager
         self.tick_loose_objects(kwd);
+        // GameLoopManager: HaulingSystem сразу после LooseObjectSystem.
+        self.tick_hauling();
         self.assign_diggers(kwd, unemployed, time, rng);
         // GameLoopManager: TrapSystem и ShotSystem после TaskManager;
         // FreezeSystem — между ними.
@@ -678,6 +680,7 @@ impl World {
         self.creatures[id.0].training_task = false;
         self.creatures[id.0].training_started = false;
         self.creatures[id.0].manufacture_work = None;
+        self.creatures[id.0].haul_work = None;
         self.creatures[id.0].lair_work = None;
         self.creatures[id.0].pay_work = None;
         self.creatures[id.0].mood_work = None;

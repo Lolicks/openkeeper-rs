@@ -97,6 +97,8 @@ pub struct WorkshopCrate {
     pub object: WorldObjectId,
     pub kind: ResearchableType,
     pub type_id: i16,
+    /// Компонент `HauledBy`: рабочий, который несёт ящик.
+    pub hauled_by: Option<WorldCreatureId>,
 }
 
 /// Хранилище ящиков одной мастерской.
@@ -683,6 +685,7 @@ impl World {
         let creature = &mut self.creatures[id.0];
         creature.research_work = None;
         creature.train_work = None;
+        creature.haul_work = None;
         creature.training_task = false;
         creature.training_started = false;
         creature.eat_work = None;
@@ -797,6 +800,7 @@ impl World {
             object: object_id,
             kind: order.kind,
             type_id: order.type_id,
+            hauled_by: None,
         });
     }
 }

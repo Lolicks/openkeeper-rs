@@ -285,6 +285,8 @@ pub struct WorldCreature {
     pub(super) manufacture_work: Option<super::ManufactureWork>,
     /// Компонент `BattleMember`: битва, в которой сражается существо.
     pub(super) battle_member: Option<super::BattleMember>,
+    /// Компонент `HauledBy`: рабочий, который тащит это тело.
+    pub(super) hauled_by: Option<WorldCreatureId>,
     pub(super) research_job_picked_at: Option<f64>,
     /// Состояние автомата; `None` до `initState`.
     pub(super) ai_state: Option<super::research_work::AiState>,
@@ -309,6 +311,9 @@ pub struct WorldCreature {
     /// `CreatureController.motionless`: сколько секунд существо стоит.
     pub(super) motionless: f32,
     pub(super) dig_work: Option<DigWork>,
+    /// Задача перевозки рабочего (`ArmTrapTask`/`FetchCorpseTask` и
+    /// их доставки, `HaulingSystem`).
+    pub(super) haul_work: Option<super::dig_work::HaulWork>,
     pub(super) worker_motionless: Option<f32>,
     /// `WORK` сохраняется на один такт, если задача сама себя сняла.
     pub(super) worker_lost_task: bool,
@@ -466,6 +471,11 @@ impl WorldCreature {
         self.battle_member
     }
 
+    /// Компонент `HauledBy`: рабочий, тащащий это тело.
+    pub fn hauled_by(&self) -> Option<WorldCreatureId> {
+        self.hauled_by
+    }
+
     /// `TaskComponent.taskStarted` задачи тренировки (опыт тренировки).
     pub fn training_started(&self) -> bool {
         self.training_started
@@ -553,6 +563,11 @@ impl WorldCreature {
 
     pub fn dig_work(&self) -> Option<&DigWork> {
         self.dig_work.as_ref()
+    }
+
+    /// Задача перевозки (`ArmTrapTask`/`FetchCorpseTask`), если назначена.
+    pub fn haul_work(&self) -> Option<&super::dig_work::HaulWork> {
+        self.haul_work.as_ref()
     }
 
     pub(super) fn stopped_or_at_walk_end(&self) -> bool {
@@ -821,6 +836,7 @@ impl World {
                 train_work: None,
                 manufacture_work: None,
                 battle_member: None,
+                hauled_by: None,
                 research_job_picked_at: None,
                 ai_state: None,
                 recorded_state: None,
@@ -837,6 +853,7 @@ impl World {
                 pay_work: None,
                 motionless: 0.0,
                 dig_work: None,
+                haul_work: None,
                 worker_motionless: None,
                 worker_lost_task: false,
                 damage: None,
@@ -1965,6 +1982,7 @@ impl World {
             train_work: None,
             manufacture_work: None,
             battle_member: None,
+            hauled_by: None,
             research_job_picked_at: None,
             ai_state: None,
             recorded_state: None,
@@ -1979,6 +1997,7 @@ impl World {
             pay_work: None,
             motionless: 0.0,
             dig_work: None,
+            haul_work: None,
             worker_motionless: None,
             worker_lost_task: false,
             damage: None,

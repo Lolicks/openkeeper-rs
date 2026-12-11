@@ -250,6 +250,15 @@ impl World {
         self.doors.entries.iter().filter_map(Option::as_ref)
     }
 
+    /// Живые двери со стабильными id в порядке создания.
+    pub(super) fn door_entries(&self) -> impl Iterator<Item = (WorldDoorId, &WorldDoor)> {
+        self.doors
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, door)| door.as_ref().map(|door| (WorldDoorId(index), door)))
+    }
+
     pub(super) fn door_mut(&mut self, id: WorldDoorId) -> Option<&mut WorldDoor> {
         self.doors.entries.get_mut(id.0)?.as_mut()
     }

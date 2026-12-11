@@ -412,6 +412,7 @@ impl World {
                 creature.research_work = None;
                 creature.train_work = None;
                 creature.manufacture_work = None;
+                creature.haul_work = None;
                 creature.training_task = false;
                 creature.training_started = false;
                 creature.eat_work = None;

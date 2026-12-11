@@ -49,7 +49,7 @@ pub(super) struct StoredCorpse {
 }
 
 /// Порт `RoomControllerFactory`: комнату зовут «Graveyard».
-fn is_graveyard_room(kwd: &KwdFile, room: &RoomInstance) -> bool {
+pub(super) fn is_graveyard_room(kwd: &KwdFile, room: &RoomInstance) -> bool {
     kwd.rooms_by_terrain_id
         .as_ref()
         .and_then(|rooms| rooms.get(&room.terrain_id))
@@ -59,7 +59,7 @@ fn is_graveyard_room(kwd: &KwdFile, room: &RoomInstance) -> bool {
 /// `RoomCorpseControl.getMaxCapacity`: тайлы, окружённые Кладбищем, минус
 /// склепы (`getCryptCount`). Склепы в порте не расставляются, поэтому их
 /// число — только оценка `tileCount / TILES_PER_CRYPT`.
-fn corpse_capacity(room: &RoomInstance) -> i32 {
+pub(super) fn corpse_capacity(room: &RoomInstance) -> i32 {
     let accessible = room.inside_coordinates().len() as i32;
     let crypts = (room.coordinates.len() / TILES_PER_CRYPT) as i32;
     accessible.saturating_sub(crypts).max(0)

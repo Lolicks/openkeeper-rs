@@ -8,12 +8,15 @@ use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
-use super::{tile_work, CreatureCondition, CreatureOrder, World, WorldCreatureId};
+use super::{
+    tile_work, CreatureCondition, CreatureOrder, World, WorldCreatureId, WorldObjectId,
+};
 use crate::keeper::KEEPER1_ID;
 use crate::movement::{distance_squared, position_tile, PlanePoint};
 use crate::navigation::{
     offset, room_accessible, JavaRandom, NavigationAgent, PathFinder, Point, CARDINAL,
 };
+use crate::researchable::ResearchableType;
 
 const SPOTS_PER_SIDE: usize = 3;
 const IDLE_RECHECK_SECONDS: f32 = 5.0;
@@ -74,6 +77,37 @@ enum WorkKind {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct GoldWork {
     pub tile: Point,
+}
+
+/// Чертёж, куда несут ящик (`ArmTrapTask` — ловушка, `BuildDoorTask` — дверь).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlueprintRef {
+    Trap(usize),
+    Door(super::WorldDoorId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HaulPhase {
+    Fetch,
+    Deliver,
+}
+
+/// Порт задач перевозки рабочего: `ArmTrapTask` + `DeliverTrapCrateTask`
+/// (ящик из мастерской к чертежу), `FetchCorpseTask` (тело в Кладбище).
+/// Приоритет очереди задач — 100 (`AbstractTask`), как у остальных
+/// задач, кроме копания (10) и захвата стены (176).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum HaulWork {
+    Crate {
+        object: WorldObjectId,
+        blueprint: BlueprintRef,
+        phase: HaulPhase,
+    },
+    Corpse {
+        corpse: WorldCreatureId,
+        spot: Option<Point>,
+        phase: HaulPhase,
+    },
 }
 
 /// Заглушка для сценариев сверки, где важен только факт назначенной работы.
@@ -381,6 +415,7 @@ impl World {
             if creature.dig_work.take().is_some() {
                 creature.stop_navigation();
             }
+            creature.haul_work = None;
             self.gold_work.remove(&id);
             return None;
         }
@@ -415,6 +450,7 @@ impl World {
         // `WORK.update` и `IDLE.update` начинаются с `shouldFleeOrAttack`
         if self.check_surroundings(kwd, id) {
             self.creatures[id.0].dig_work = None;
+            self.creatures[id.0].haul_work = None;
             self.gold_work.remove(&id);
             return Some(WorkRequest::Enter);
         }
@@ -469,6 +505,16 @@ impl World {
                         time,
                     );
                 }
+            }
+            return None;
+        }
+
+        // Перевозка (`ArmTrapTask`/`DeliverTrapCrateTask`,
+        // `FetchCorpseTask`): задачи из очереди рабочих, приоритет 100.
+        if let Some(work) = self.creatures[id.0].haul_work {
+            if self.haul_update(kwd, id, work, time, rng) {
+                self.creatures[id.0].haul_work = None;
+                return Some(WorkRequest::Enter);
             }
             return None;
         }
@@ -610,9 +656,12 @@ impl World {
     ) {
         waiting.sort_by_key(|&(id, _)| self.creatures[id.0].owner_id);
         self.assign_dig_tasks(kwd, waiting.iter().map(|&(id, _)| id).collect(), time);
+        let waiting_ids: Vec<WorldCreatureId> = waiting.iter().map(|&(id, _)| id).collect();
+        self.assign_haul_tasks(kwd, &waiting_ids, time, rng);
         for (id, request) in waiting {
             let creature = &self.creatures[id.0];
             if creature.dig_work.is_none()
+                && creature.haul_work.is_none()
                 && (request == WorkRequest::Enter || creature.navigation().is_none())
             {
                 self.wander(kwd, id, time, rng);
@@ -675,6 +724,556 @@ impl World {
                 });
                 *counts.entry(serial).or_default() += 1;
                 self.navigate_creature_to_work(kwd, id, center(side), None, Some(tile), time);
+            }
+        }
+    }
+
+    /// Порт `HaulingSystem.processTick`: перевозимый следует за
+    /// перевозчиком; без задачи перевозчика (`TaskComponent` снят)
+    /// перевозка прекращается на месте.
+    pub(super) fn tick_hauling(&mut self) {
+        let mut crate_moves: Vec<(WorldObjectId, PlanePoint)> = Vec::new();
+        let mut crate_drops: Vec<(u32, usize)> = Vec::new();
+        for (&room_index, storage) in &self.workshops {
+            for (slot, krate) in storage.crates.iter().enumerate() {
+                let Some(hauler) = krate.hauled_by else { continue };
+                let valid = self.creatures.get(hauler.0).is_some_and(|creature| {
+                    !creature.removed
+                        && matches!(creature.haul_work, Some(HaulWork::Crate { object, .. }) if object == krate.object)
+                });
+                if valid {
+                    crate_moves.push((krate.object, self.creatures[hauler.0].pose.position));
+                } else {
+                    crate_drops.push((room_index, slot));
+                }
+            }
+        }
+        for (room_index, slot) in crate_drops {
+            if let Some(krate) = self
+                .workshops
+                .get_mut(&room_index)
+                .and_then(|storage| storage.crates.get_mut(slot))
+            {
+                krate.hauled_by = None;
+            }
+        }
+        for (object, position) in crate_moves {
+            if let Some(object) = self.objects.get_mut(object.0).and_then(Option::as_mut) {
+                object.position[0] = position[0];
+                object.position[2] = position[1];
+            }
+        }
+
+        let mut corpse_moves: Vec<(usize, PlanePoint)> = Vec::new();
+        let mut corpse_drops: Vec<usize> = Vec::new();
+        for (index, creature) in self.creatures.iter().enumerate() {
+            let Some(hauler) = creature.hauled_by else { continue };
+            let valid = self.creatures.get(hauler.0).is_some_and(|hauler_creature| {
+                !hauler_creature.removed
+                    && matches!(hauler_creature.haul_work, Some(HaulWork::Corpse { corpse, .. }) if corpse.0 == index)
+            });
+            if valid {
+                corpse_moves.push((index, self.creatures[hauler.0].pose.position));
+            } else {
+                corpse_drops.push(index);
+            }
+        }
+        for index in corpse_drops {
+            self.creatures[index].hauled_by = None;
+        }
+        for (index, position) in corpse_moves {
+            self.creatures[index].pose.position = position;
+        }
+    }
+
+    fn find_crate(&self, object: WorldObjectId) -> Option<(u32, usize)> {
+        for (&room_index, storage) in &self.workshops {
+            if let Some(slot) = storage.crates.iter().position(|krate| krate.object == object) {
+                return Some((room_index, slot));
+            }
+        }
+        None
+    }
+
+    fn blueprint_tile(&self, blueprint: BlueprintRef) -> Option<Point> {
+        match blueprint {
+            BlueprintRef::Trap(index) => self.traps.get(index).and_then(|trap| trap.point),
+            BlueprintRef::Door(id) => self.door(id).map(|door| door.point),
+        }
+    }
+
+    fn blueprint_is_blueprint(&self, blueprint: BlueprintRef) -> bool {
+        match blueprint {
+            BlueprintRef::Trap(index) => {
+                self.traps.get(index).is_some_and(|trap| trap.blueprint)
+            }
+            BlueprintRef::Door(id) => self.door(id).is_some_and(|door| door.blueprint),
+        }
+    }
+
+    /// Исполнение задачи перевозки; `true` — задача завершена или
+    /// невалидна (снять её, как `WORK.update` с невалидной задачей).
+    fn haul_update(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        work: HaulWork,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) -> bool {
+        match work {
+            HaulWork::Crate { object, blueprint, phase } => {
+                self.haul_crate_update(kwd, id, object, blueprint, phase, time)
+            }
+            HaulWork::Corpse { corpse, spot, phase } => {
+                self.haul_corpse_update(kwd, id, corpse, spot, phase, time, rng)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn haul_crate_update(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        object: WorldObjectId,
+        blueprint: BlueprintRef,
+        phase: HaulPhase,
+        time: f64,
+    ) -> bool {
+        let Some((room_index, slot)) = self.find_crate(object) else {
+            return true;
+        };
+        if !self.blueprint_is_blueprint(blueprint) {
+            return true;
+        }
+        let blueprint_tile = self.blueprint_tile(blueprint);
+        let Some(blueprint_tile) = blueprint_tile else { return true };
+        match phase {
+            HaulPhase::Fetch => {
+                let hauled_by = self.workshops[&room_index].crates[slot].hauled_by;
+                if hauled_by.is_some_and(|hauler| hauler != id) {
+                    return true;
+                }
+                let Some(crate_object) =
+                    self.object(object).and_then(|object| {
+                        position_tile([object.position[0], object.position[2]])
+                    })
+                else {
+                    return true;
+                };
+                let creature = &self.creatures[id.0];
+                let at_target = creature.stopped_or_at_walk_end()
+                    && distance_squared(creature.pose.position, center(crate_object)) < 0.5;
+                if at_target {
+                    // `ArmTrapTask.executeTask`: из хранилища, `setHaulable`,
+                    // дальше — доставка к чертежу.
+                    if let Some(krate) = self
+                        .workshops
+                        .get_mut(&room_index)
+                        .and_then(|storage| storage.crates.get_mut(slot))
+                    {
+                        krate.hauled_by = Some(id);
+                    }
+                    self.creatures[id.0].haul_work = Some(HaulWork::Crate {
+                        object,
+                        blueprint,
+                        phase: HaulPhase::Deliver,
+                    });
+                    let order = self.navigate_creature_to_work(
+                        kwd,
+                        id,
+                        center(blueprint_tile),
+                        None,
+                        Some(blueprint_tile),
+                        time,
+                    );
+                    return order == CreatureOrder::Unreachable;
+                }
+                if creature.stopped_or_at_walk_end() {
+                    // Цель задачи — текущий тайл ящика (Java:
+                    // `getTaskLocation` по позиции ящика).
+                    let order = self.navigate_creature_to_work(
+                        kwd,
+                        id,
+                        center(crate_object),
+                        None,
+                        Some(crate_object),
+                        time,
+                    );
+                    return order == CreatureOrder::Unreachable;
+                }
+                false
+            }
+            HaulPhase::Deliver => {
+                let hauled_by = self.workshops[&room_index].crates[slot].hauled_by;
+                if hauled_by != Some(id) {
+                    return true;
+                }
+                let creature = &self.creatures[id.0];
+                let at_target = creature.stopped_or_at_walk_end()
+                    && distance_squared(creature.pose.position, center(blueprint_tile)) < 0.5;
+                if !at_target {
+                    if creature.stopped_or_at_walk_end() {
+                        let order = self.navigate_creature_to_work(
+                            kwd,
+                            id,
+                            center(blueprint_tile),
+                            None,
+                            Some(blueprint_tile),
+                            time,
+                        );
+                        return order == CreatureOrder::Unreachable;
+                    }
+                    return false;
+                }
+                // `DeliverTrapCrateTask.executeTask`: отпустить ящик,
+                // вооружить ловушку/дверь, ящик исчезает.
+                if let Some(storage) = self.workshops.get_mut(&room_index) {
+                    if slot < storage.crates.len() {
+                        storage.crates.remove(slot);
+                    }
+                }
+                if object.0 < self.objects.len() {
+                    self.objects[object.0] = None;
+                }
+                match blueprint {
+                    BlueprintRef::Trap(index) => {
+                        self.set_trap_armed(kwd, index, true);
+                    }
+                    BlueprintRef::Door(door_id) => {
+                        self.build_door(door_id);
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn haul_corpse_update(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        corpse: WorldCreatureId,
+        spot: Option<Point>,
+        phase: HaulPhase,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) -> bool {
+        let owner = self.creatures[id.0].owner_id;
+        let corpse_state = self.creatures.get(corpse.0).and_then(|creature| {
+            (!creature.removed
+                && creature.condition == CreatureCondition::Dead
+                && creature.dead_body_since.is_some()
+                && !self.stored_corpses.contains_key(&corpse))
+            .then_some((creature.hauled_by, position_tile(creature.pose.position)))
+        });
+        let Some((hauled_by, Some(corpse_tile))) = corpse_state else {
+            return true;
+        };
+        match phase {
+            HaulPhase::Fetch => {
+                if hauled_by.is_some_and(|hauler| hauler != id) {
+                    return true;
+                }
+                let creature = &self.creatures[id.0];
+                let at_target = creature.stopped_or_at_walk_end()
+                    && distance_squared(creature.pose.position, center(corpse_tile)) < 0.5;
+                if at_target {
+                    // `FetchCorpseTask.executeTask`:
+                    // `assignClosestRoomTask(CORPSE)` + `HauledBy`.
+                    let Some(spot) = self.graveyard_spot(kwd, id, owner, rng) else {
+                        return true;
+                    };
+                    self.creatures[corpse.0].hauled_by = Some(id);
+                    self.creatures[id.0].haul_work = Some(HaulWork::Corpse {
+                        corpse,
+                        spot: Some(spot),
+                        phase: HaulPhase::Deliver,
+                    });
+                    let order = self.navigate_creature_to_work(
+                        kwd,
+                        id,
+                        center(spot),
+                        None,
+                        Some(spot),
+                        time,
+                    );
+                    return order == CreatureOrder::Unreachable;
+                }
+                if creature.stopped_or_at_walk_end() {
+                    let order = self.navigate_creature_to_work(
+                        kwd,
+                        id,
+                        center(corpse_tile),
+                        None,
+                        Some(corpse_tile),
+                        time,
+                    );
+                    return order == CreatureOrder::Unreachable;
+                }
+                false
+            }
+            HaulPhase::Deliver => {
+                if hauled_by != Some(id) {
+                    return true;
+                }
+                let Some(spot) = spot else { return true };
+                let spot_room = self.tile(spot.0, spot.1).and_then(|tile| tile.room_id);
+                let spot_valid = spot_room.is_some_and(|room_index| {
+                    self.rooms.get(room_index as usize).is_some_and(|room| {
+                        room.owner_id == owner
+                            && !room.destroyed
+                            && super::graveyard::is_graveyard_room(kwd, room)
+                    })
+                });
+                if !spot_valid {
+                    self.creatures[corpse.0].hauled_by = None;
+                    return true;
+                }
+                let creature = &self.creatures[id.0];
+                let at_target = creature.stopped_or_at_walk_end()
+                    && distance_squared(creature.pose.position, center(spot)) < 0.5;
+                if at_target {
+                    // Тело положено: `tick_graveyard` увидит его на тайле.
+                    self.creatures[corpse.0].hauled_by = None;
+                    return true;
+                }
+                if creature.stopped_or_at_walk_end() {
+                    let order = self.navigate_creature_to_work(
+                        kwd,
+                        id,
+                        center(spot),
+                        None,
+                        Some(spot),
+                        time,
+                    );
+                    return order == CreatureOrder::Unreachable;
+                }
+                false
+            }
+        }
+    }
+
+    /// Свободное место Кладбища для рабочего (`assignClosestRoomTask`
+    /// для `CORPSE`): ближайшая комната с местом, случайный свободный
+    /// достижимый внутренний тайл.
+    fn graveyard_spot(
+        &self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        owner: u8,
+        rng: &mut JavaRandom,
+    ) -> Option<Point> {
+        let creature = self.creature(id)?;
+        let start = position_tile(creature.pose.position)?;
+        let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
+        let mut rooms: BTreeMap<u32, u32> = BTreeMap::new();
+        for (index, room) in self.rooms.iter().enumerate() {
+            if room.owner_id != owner
+                || room.destroyed
+                || !super::graveyard::is_graveyard_room(kwd, room)
+            {
+                continue;
+            }
+            let stored = self
+                .stored_corpses
+                .values()
+                .filter(|stored| stored.room_index == index as u32)
+                .count() as i32;
+            if stored >= super::graveyard::corpse_capacity(room) {
+                continue;
+            }
+            if let Some(nearest) = room.coordinates.iter().map(|&t| distance(start, t)).min() {
+                rooms.insert(nearest, index as u32);
+            }
+        }
+        for index in rooms.into_values() {
+            let room = &self.rooms[index as usize];
+            let occupied: Vec<Point> = self
+                .stored_corpses
+                .iter()
+                .filter(|(_, stored)| stored.room_index == index)
+                .filter_map(|(corpse_id, _)| {
+                    self.creatures
+                        .get(corpse_id.0)
+                        .and_then(|creature| position_tile(creature.pose.position))
+                })
+                .collect();
+            let spots: Vec<Point> = room
+                .inside_coordinates()
+                .into_iter()
+                .filter(|tile| !occupied.contains(tile) && pathfinder.is_reachable(start, *tile))
+                .collect();
+            if spots.is_empty() {
+                continue;
+            }
+            let chosen = spots[rng.next_int(spots.len() as u32) as usize];
+            return Some(chosen);
+        }
+        None
+    }
+
+    /// Назначение перевозочных задач безработным рабочим после
+    /// копания: `updateCrateDeliveryTasks` и задачи `FetchCorpseTask`
+    /// в одной очереди с приоритетом 100.
+    fn assign_haul_tasks(
+        &mut self,
+        kwd: &KwdFile,
+        waiting: &[WorldCreatureId],
+        time: f64,
+        rng: &mut JavaRandom,
+    ) {
+        for &id in waiting {
+            let (owner, has_work) = {
+                let creature = &self.creatures[id.0];
+                (
+                    creature.owner_id,
+                    creature.dig_work.is_some() || creature.haul_work.is_some(),
+                )
+            };
+            if has_work || self.gold_work.contains_key(&id) {
+                continue;
+            }
+            let Some(start) = position_tile(self.creatures[id.0].pose.position) else {
+                continue;
+            };
+            let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0]));
+            // Кандидаты: (очки = дистанция + приоритет 100, работа).
+            let mut best: Option<(u32, HaulWork, Point)> = None;
+            let consider = |best: &mut Option<(u32, HaulWork, Point)>, score: u32, work: HaulWork, tile: Point| {
+                if best.as_ref().map_or(true, |(best_score, _, _)| score < *best_score) {
+                    *best = Some((score, work, tile));
+                }
+            };
+            // Ящики к чертежам (`TrapDeliveries.next` по видам).
+            let under_way_objects: Vec<WorldObjectId> = self
+                .creatures
+                .iter()
+                .filter_map(|creature| match creature.haul_work {
+                    Some(HaulWork::Crate { object, .. }) => Some(object),
+                    _ => None,
+                })
+                .collect();
+            let under_way_blueprints: Vec<BlueprintRef> = self
+                .creatures
+                .iter()
+                .filter_map(|creature| match creature.haul_work {
+                    Some(HaulWork::Crate { blueprint, .. }) => Some(blueprint),
+                    _ => None,
+                })
+                .collect();
+            let mut promised: Vec<WorldObjectId> = Vec::new();
+            let mut deliver = |blueprints: &[(BlueprintRef, i16)],
+                               crates: &[(WorldObjectId, i16, Point)],
+                               best: &mut Option<(u32, HaulWork, Point)>| {
+                for &(blueprint, type_id) in blueprints {
+                    if under_way_blueprints.contains(&blueprint) {
+                        continue;
+                    }
+                    for &(object, crate_type, crate_tile) in crates {
+                        if crate_type == type_id
+                            && !promised.contains(&object)
+                            && !under_way_objects.contains(&object)
+                        {
+                            promised.push(object);
+                            if pathfinder.is_reachable(start, crate_tile) {
+                                consider(
+                                    best,
+                                    distance(start, crate_tile) + 100,
+                                    HaulWork::Crate {
+                                        object,
+                                        blueprint,
+                                        phase: HaulPhase::Fetch,
+                                    },
+                                    crate_tile,
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+            };
+            let trap_blueprints: Vec<(BlueprintRef, i16)> = self
+                .traps
+                .iter()
+                .enumerate()
+                .filter(|(_, trap)| trap.blueprint && trap.owner_id == owner)
+                .map(|(index, trap)| (BlueprintRef::Trap(index), i16::from(trap.trap_id)))
+                .collect();
+            let door_blueprints: Vec<(BlueprintRef, i16)> = self
+                .door_entries()
+                .filter(|(_, door)| door.blueprint && door.owner_id == owner)
+                .map(|(door_id, door)| (BlueprintRef::Door(door_id), i16::from(door.door_id)))
+                .collect();
+            let mut trap_crates: Vec<(WorldObjectId, i16, Point)> = Vec::new();
+            let mut door_crates: Vec<(WorldObjectId, i16, Point)> = Vec::new();
+            for (&room_index, storage) in &self.workshops {
+                let Some(room) = self.rooms.get(room_index as usize) else { continue };
+                if room.owner_id != owner || room.destroyed {
+                    continue;
+                }
+                for krate in &storage.crates {
+                    if krate.hauled_by.is_some() {
+                        continue;
+                    }
+                    let Some(object) = self.object(krate.object) else { continue };
+                    let Some(tile) = position_tile([object.position[0], object.position[2]]) else {
+                        continue;
+                    };
+                    match krate.kind {
+                        ResearchableType::Trap => trap_crates.push((krate.object, krate.type_id, tile)),
+                        ResearchableType::Door => door_crates.push((krate.object, krate.type_id, tile)),
+                        _ => {}
+                    }
+                }
+            }
+            deliver(&trap_blueprints, &trap_crates, &mut best);
+            deliver(&door_blueprints, &door_crates, &mut best);
+
+            // Трупы в Кладбище (`FetchCorpseTask`).
+            for (index, creature) in self.creatures.iter().enumerate() {
+                if creature.removed
+                    || creature.condition != CreatureCondition::Dead
+                    || creature.dead_body_since.is_none()
+                    || creature.hauled_by.is_some()
+                    || self.stored_corpses.contains_key(&WorldCreatureId(index))
+                {
+                    continue;
+                }
+                let Some(def) = kwd
+                    .creatures
+                    .as_ref()
+                    .and_then(|defs| defs.get(&creature.creature_id))
+                else {
+                    continue;
+                };
+                if !def.has_flag(ok_assets::kwd::creatures::creature_flag::GENERATE_DEAD_BODY) {
+                    continue;
+                }
+                let Some(tile) = position_tile(creature.pose.position) else { continue };
+                if self.tile(tile.0, tile.1).map_or(true, |t| t.owner_id != owner) {
+                    continue;
+                }
+                if !pathfinder.is_reachable(start, tile) {
+                    continue;
+                }
+                consider(
+                    &mut best,
+                    distance(start, tile) + 100,
+                    HaulWork::Corpse {
+                        corpse: WorldCreatureId(index),
+                        spot: None,
+                        phase: HaulPhase::Fetch,
+                    },
+                    tile,
+                );
+            }
+
+            if let Some((_, work, tile)) = best {
+                self.creatures[id.0].haul_work = Some(work);
+                let _ = self.navigate_creature_to_work(kwd, id, center(tile), None, Some(tile), time);
             }
         }
     }
@@ -886,5 +1485,227 @@ mod tests {
         let _ = world.tick_digger(&kwd, id, 2.0 / 30.0, 1.0 / 30.0, &mut rng);
         assert_eq!(world.tile(2, 1).unwrap().terrain_id, claimed_id);
         assert_eq!(world.tile(2, 1).unwrap().owner_id, PLAYER);
+    }
+
+    fn haul_fixture() -> (KwdFile, World, WorldCreatureId) {
+        use ok_assets::kwd::catalog::{room_flag, Room};
+        use ok_assets::kwd::catalog2::Trap;
+        use ok_assets::kwd::creatures::creature_flag;
+        use ok_assets::kwd::things::{thing_creature_flag, TrapThing};
+        let kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: 12,
+                height: 8,
+                tiles: (0..8)
+                    .flat_map(|y| {
+                        (0..12).map(move |x| Tile {
+                            terrain_id: if (1..=3).contains(&x) && (1..=3).contains(&y) {
+                                14
+                            } else {
+                                1
+                            },
+                            player_id: PLAYER,
+                            bridge: BridgeTerrainType::None,
+                            unknown: 0,
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [
+                    (1, terrain_flag::OWNABLE),
+                    (14, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                ]
+                .into_iter()
+                .map(|(id, flags)| {
+                    (
+                        id,
+                        Terrain { terrain_id: id, flags, ..Terrain::default() },
+                    )
+                })
+                .collect(),
+            ),
+            rooms_by_terrain_id: Some(
+                [Room {
+                    room_id: 14,
+                    terrain_id: 14,
+                    name: "Graveyard".to_string(),
+                    flags: room_flag::SPECIAL_TILES,
+                    ..Room::default()
+                }]
+                .into_iter()
+                .map(|room| (room.terrain_id, room))
+                .collect(),
+            ),
+            creatures: Some(
+                [
+                    (
+                        1,
+                        Creature {
+                            creature_id: 1,
+                            flags: creature_flag::IS_WORKER,
+                            attributes: CreatureAttributes {
+                                width: 0.75,
+                                hp: 100,
+                                speed: 2.0,
+                                ..CreatureAttributes::default()
+                            },
+                            ..Creature::default()
+                        },
+                    ),
+                    (
+                        2,
+                        Creature {
+                            creature_id: 2,
+                            flags: creature_flag::GENERATE_DEAD_BODY,
+                            attributes: CreatureAttributes {
+                                width: 0.75,
+                                hp: 100,
+                                speed: 2.0,
+                                ..CreatureAttributes::default()
+                            },
+                            ..Creature::default()
+                        },
+                    ),
+                ]
+                .into(),
+            ),
+            traps: Some([(1, Trap { trap_id: 1, ..Trap::default() })].into()),
+            things: Some(vec![
+                Thing::KeeperCreature(KeeperCreature {
+                    player_id: PLAYER,
+                    base: CreatureThing {
+                        creature_id: 1,
+                        pos_x: 6,
+                        pos_y: 5,
+                        level: 1,
+                        initial_health: 100,
+                        flags: thing_creature_flag::WILL_FIGHT,
+                        ..CreatureThing::default()
+                    },
+                    ..KeeperCreature::default()
+                }),
+                Thing::KeeperCreature(KeeperCreature {
+                    player_id: PLAYER,
+                    base: CreatureThing {
+                        creature_id: 2,
+                        pos_x: 8,
+                        pos_y: 6,
+                        level: 1,
+                        initial_health: 100,
+                        flags: thing_creature_flag::WILL_FIGHT,
+                        ..CreatureThing::default()
+                    },
+                    ..KeeperCreature::default()
+                }),
+                Thing::Trap(TrapThing {
+                    pos_x: 9,
+                    pos_y: 6,
+                    number_of_shots: 0,
+                    trap_id: 1,
+                    player_id: PLAYER,
+                    ..TrapThing::default()
+                }),
+            ]),
+            ..KwdFile::default()
+        };
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        // Ящик ловушки в мастерской (2,2): объект + запись хранилища.
+        let room_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == 14)
+            .expect("graveyard room") as u32;
+        let crate_object = world.push_object(super::super::WorldObject {
+            object_id: 40,
+            owner_id: 0,
+            position: [2.0, 1.0, 2.0],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+            decay: None,
+        });
+        world.workshops.entry(room_index).or_default().crates.push(super::super::WorkshopCrate {
+            object: crate_object,
+            kind: ResearchableType::Trap,
+            type_id: 1,
+            hauled_by: None,
+        });
+        // Труп существа 2 на своей земле (8,6).
+        let corpse = WorldCreatureId(1);
+        world.creatures[corpse.0].condition = crate::world::CreatureCondition::Dead;
+        world.creatures[corpse.0].dead_body_since = Some(0.0);
+        world.creatures[corpse.0].health = None;
+        (kwd, world, WorldCreatureId(0))
+    }
+
+    #[test]
+    fn worker_delivers_crate_and_arms_trap() {
+        let (kwd, mut world, worker) = haul_fixture();
+        let mut rng = JavaRandom::new(9);
+        world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+        let work = world.creatures[worker.0].haul_work.expect("haul assigned");
+        assert!(matches!(work, HaulWork::Crate { phase: HaulPhase::Fetch, .. }));
+        // Рабочий у ящика: подбор и фаза доставки.
+        world.creatures[worker.0].pose.position = [2.0, 2.0];
+        world.creatures[worker.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
+        let room_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == 14)
+            .expect("room") as u32;
+        assert_eq!(world.workshops[&room_index].crates[0].hauled_by, Some(worker));
+        // Перевозка следует за рабочим.
+        world.creatures[worker.0].pose.position = [5.0, 5.0];
+        world.tick_hauling();
+        let crate_object = world.workshops[&room_index].crates[0].object;
+        assert_eq!(
+            world.object(crate_object).expect("crate").position,
+            [5.0, 1.0, 5.0]
+        );
+        // До чертежа: ловушка взведена, ящик исчез.
+        world.creatures[worker.0].pose.position = [9.0, 6.0];
+        world.creatures[worker.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
+        assert!(world.creatures[worker.0].haul_work.is_none());
+        assert!(world.traps.iter().any(|trap| trap.armed && !trap.blueprint));
+        assert!(world.object(crate_object).is_none());
+        assert!(world.workshops[&room_index].crates.is_empty());
+    }
+
+    #[test]
+    fn worker_drags_corpse_to_graveyard() {
+        let (kwd, mut world, worker) = haul_fixture();
+        // Убираем ловушечный чертёж, чтобы выбирался именно труп.
+        world.traps.clear();
+        let mut rng = JavaRandom::new(9);
+        world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+        let work = world.creatures[worker.0].haul_work.expect("corpse haul assigned");
+        assert!(matches!(work, HaulWork::Corpse { phase: HaulPhase::Fetch, .. }));
+        let corpse = WorldCreatureId(1);
+        world.creatures[worker.0].pose.position = [8.0, 6.0];
+        world.creatures[worker.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
+        assert_eq!(world.creatures[corpse.0].hauled_by, Some(worker));
+        // Тело следует за рабочим.
+        world.creatures[worker.0].pose.position = [4.0, 4.0];
+        world.tick_hauling();
+        assert_eq!(world.creatures[corpse.0].pose.position, [4.0, 4.0]);
+        // До места в Кладбище (единственный внутренний тайл (2,2)).
+        world.creatures[worker.0].pose.position = [2.0, 2.0];
+        world.creatures[worker.0].stop_navigation();
+        world.tick_hauling();
+        let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
+        assert!(world.creatures[worker.0].haul_work.is_none());
+        assert_eq!(world.creatures[corpse.0].hauled_by, None);
+        world.tick_graveyard(&kwd);
+        assert!(world.stored_corpses.contains_key(&corpse));
     }
 }

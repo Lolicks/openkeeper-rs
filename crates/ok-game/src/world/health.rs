@@ -545,13 +545,19 @@ impl World {
     }
 
     /// Порт `DeathSystem.processTick`: сущность с `Death` исчезает через
-    /// `DEAD_BODY_DIES_AFTER_SECONDS` после смерти. `HauledBy` пока не
-    /// перенесён, поэтому перенос трупа таймер не продлевает.
-    pub(super) fn tick_death(&mut self, kwd: &KwdFile) {
+    /// `DEAD_BODY_DIES_AFTER_SECONDS` после смерти; тело, которое тащат
+    /// (`HauledBy`), не истлевает — начало отсчёта сдвигается на `tpf`.
+    pub(super) fn tick_death(&mut self, kwd: &KwdFile, tpf: f32) {
         let decay = f64::from(misc_value(kwd, MiscType::DeadBodyDiesAfterSeconds) as i32);
         let now = self.game_time;
         for creature in &mut self.creatures {
             if creature.removed || creature.condition != CreatureCondition::Dead {
+                continue;
+            }
+            if creature.hauled_by.is_some() {
+                if let Some(start) = creature.dead_body_since.as_mut() {
+                    *start += f64::from(tpf);
+                }
                 continue;
             }
             if creature
