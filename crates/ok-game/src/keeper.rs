@@ -43,6 +43,9 @@ pub struct Keeper {
     max_mana: i32,
     attracted_creatures: i32,
     portal_creature_capacity: i32,
+    /// Порт `PlayerRoomControl.portalsOpen`: порталы открыты для притяжения
+    /// существ (`CreatureSpawnSystem`).
+    portals_open: bool,
     dungeon_heart_location: Option<(i32, i32)>,
     possession: bool,
     available_rooms: Vec<ResearchableEntity>,
@@ -83,6 +86,7 @@ impl Default for Keeper {
             max_mana: 0,
             attracted_creatures: 0,
             portal_creature_capacity: 0,
+            portals_open: true,
             dungeon_heart_location: None,
             possession: false,
             available_rooms: Vec::new(),
@@ -261,6 +265,16 @@ impl Keeper {
     /// Порт `getPortalCreatureCapacity`: лимит порталов.
     pub fn portal_creature_capacity(&self) -> i32 {
         self.portal_creature_capacity
+    }
+
+    /// Порт `PlayerRoomControl.isPortalsOpen`.
+    pub fn portals_open(&self) -> bool {
+        self.portals_open
+    }
+
+    /// Порт `PlayerRoomControl.setPortalsOpen`.
+    pub fn set_portals_open(&mut self, open: bool) {
+        self.portals_open = open;
     }
 
     /// Порт `setPortalCreatures(int, int)`.

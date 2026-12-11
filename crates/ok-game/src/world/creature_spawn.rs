@@ -1,0 +1,997 @@
+//! Порт `CreatureSpawnSystem` и выбора существа порталом
+//! (`PortalCreatureChoice`) — OpenKeeper, GPL-3.0-or-later.
+//!
+//! Часы входов: портал (`ThreeByThreeController`, компонент
+//! `CreatureGenerator`) ведёт `lastSpawnTime` и `generatedCount`;
+//! пауза цикла — `ENTRANCE_GENERATION_SPEED_SECONDS + generated²`,
+//! за 3 с до цикла шлётся событие `PortalPreparing` (один раз на цикл).
+//! Сердце (`FiveByFiveRotatedController`, `ImpGenerator`) раз в
+//! `TIME_BEFORE_FREE_IMP_GENERATED_SECONDS` даёт бесплатного беса, пока
+//! их меньше `MINIMUM_IMP_THRESHOLD`.
+//!
+//! Не перенесены уникальные существа секретных комнат
+//! (`PortalCreatureChoice.chooseUniqueCreature`, только скирмиш/
+//! мультиплеер-уровни): на кампаниях ветка не срабатывает.
+
+use std::collections::{BTreeMap, HashSet};
+
+use ok_assets::kwd::catalog::TileConstruction;
+use ok_assets::kwd::creatures::{creature_flag, creature_flag2, AttractionType, Creature};
+use ok_assets::kwd::variables::MiscType;
+use ok_assets::kwd::KwdFile;
+
+use crate::navigation::JavaRandom;
+
+use super::creatures::CreatureCondition;
+use super::events::{GameEvent, GameEventType};
+use super::pay::misc_value;
+use super::World;
+
+/// `PortalCreatureChoice.PORTAL_ROOM_ID`.
+const PORTAL_ROOM_ID: u8 = 3;
+/// `CreatureSpawnSystem.HERO_PORTAL_ROOM_ID`.
+const HERO_PORTAL_ROOM_ID: u8 = 25;
+const LIBRARY_ROOM_ID: u8 = 6;
+const TRAINING_ROOM_ID: u8 = 7;
+const WORKSHOP_ROOM_ID: u8 = 10;
+const TORTURE_CHAMBER_ROOM_ID: u8 = 12;
+const TEMPLE_ROOM_ID: u8 = 13;
+const CASINO_ROOM_ID: u8 = 15;
+/// `PortalCreatureChoice.PENALTY_GENERATIONS`.
+pub(super) const PENALTY_GENERATIONS: i32 = 10;
+const FAVOURED_GENERATIONS: i32 = 10;
+const FIRST_GENERATION_FAVOUR: f64 = 200.0;
+const GOBLIN_BED_OBJECT_ID: u8 = 22;
+
+/// Состояние входа-генератора (`CreatureGenerator`/`ImpGenerator`).
+#[derive(Debug, Clone, Copy)]
+struct EntranceState {
+    owner_id: u8,
+    last_spawn_time: f64,
+    generated_count: i32,
+    last_preparation_time: f64,
+}
+
+/// Состояние `CreatureSpawnSystem` и `PortalCreatureChoice`.
+#[derive(Debug, Default)]
+pub(super) struct CreatureSpawnState {
+    /// Часы входов по индексу комнаты.
+    entrances: BTreeMap<u32, EntranceState>,
+    /// `CreatureTypeAttraction`: (игрок, тип существа) → оставшееся
+    /// благоволение в поколениях.
+    pub(super) favour: BTreeMap<(u8, i16), i32>,
+    /// `CreatureTypePenalty`: (игрок, тип существа) → оставшийся штраф
+    /// в поколениях (`leaveDungeon` ставит `PENALTY_GENERATIONS`).
+    pub(super) penalty: BTreeMap<(u8, i16), i32>,
+    /// `CreatureSpawnSystem.start()` уже выполнился.
+    started: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntranceKind {
+    Portal,
+    Heart,
+}
+
+impl World {
+    /// Порт `CreatureSpawnSystem.processTick`: после спавнов обновить
+    /// числа порталов, если множество притянутых изменилось.
+    pub(super) fn tick_creature_spawn(&mut self, kwd: &KwdFile, rng: &mut JavaRandom) {
+        let now = self.game_time;
+        if !self.creature_spawn.started {
+            self.creature_spawn.started = true;
+            let players: Vec<u8> = self.sorted_players();
+            for player in players {
+                self.sync_portal_limit(kwd, player);
+                if !self.portal_limit_reached(player)
+                    && self.free_lair_space(kwd, player) >= 0
+                {
+                    self.update_attractable_types(kwd, player, false);
+                }
+            }
+        }
+        // Снапшот входов: комнаты-контроллеры в порту — просто комнаты
+        // с конструкцией 3x3 (порталы) и 5x5 rotated (сердца).
+        let mut entrances: Vec<(u32, u8, EntranceKind, u8, (i32, i32))> = Vec::new();
+        for (index, room) in self.rooms.iter().enumerate() {
+            if room.destroyed {
+                continue;
+            }
+            let Some(def) = kwd
+                .rooms_by_terrain_id
+                .as_ref()
+                .and_then(|rooms| rooms.get(&room.terrain_id))
+            else {
+                continue;
+            };
+            let (kind, coordinate) = match def.tile_construction {
+                TileConstruction::ThreeByThree => {
+                    let Some(center) = room.center() else { continue };
+                    (EntranceKind::Portal, center)
+                }
+                TileConstruction::FiveByFiveRotated => {
+                    let Some(matrix) = room.matrix() else { continue };
+                    // `ImpGenerator.start` — начало матрицы комнаты.
+                    (EntranceKind::Heart, (matrix.start_x, matrix.start_y))
+                }
+                _ => continue,
+            };
+            if self.keeper(room.owner_id).is_none() {
+                continue;
+            }
+            entrances.push((
+                index as u32,
+                room.owner_id,
+                kind,
+                room.room_id,
+                coordinate,
+            ));
+        }
+
+        let entrance_speed = misc_value(kwd, MiscType::EntranceGenerationSpeedSeconds);
+        let free_imp_cooldown = misc_value(kwd, MiscType::TimeBeforeFreeImpGeneratedSeconds);
+        let minimum_imps = misc_value(kwd, MiscType::MinimumImpThreshold) as i32;
+
+        for (room_index, owner, kind, room_id, coordinate) in entrances {
+            // Часы входа (`getOrCreate` + сброс при захвате).
+            let state = self
+                .creature_spawn
+                .entrances
+                .entry(room_index)
+                .or_insert_with(|| match kind {
+                    EntranceKind::Portal => EntranceState {
+                        owner_id: owner,
+                        last_spawn_time: now,
+                        generated_count: 0,
+                        last_preparation_time: 0.0,
+                    },
+                    EntranceKind::Heart => EntranceState {
+                        owner_id: owner,
+                        // `Double.MIN_VALUE` у сердца ≈ 0.
+                        last_spawn_time: 0.0,
+                        generated_count: 0,
+                        last_preparation_time: 0.0,
+                    },
+                });
+            if state.owner_id != owner {
+                // `captured`: портал начинает новый цикл, сердце —
+                // с `Double.MIN_VALUE`.
+                *state = match kind {
+                    EntranceKind::Portal => EntranceState {
+                        owner_id: owner,
+                        last_spawn_time: now,
+                        generated_count: 0,
+                        last_preparation_time: 0.0,
+                    },
+                    EntranceKind::Heart => EntranceState {
+                        owner_id: owner,
+                        last_spawn_time: 0.0,
+                        generated_count: 0,
+                        last_preparation_time: 0.0,
+                    },
+                };
+            }
+            let last_spawn = state.last_spawn_time;
+            let generated = state.generated_count;
+            let time_since = now - last_spawn;
+
+            match kind {
+                EntranceKind::Heart => {
+                    let imp_id = kwd.imp().map(|imp| imp.creature_id);
+                    let keeper_destroyed = self
+                        .keeper(owner)
+                        .map_or(true, |keeper| keeper.is_destroyed());
+                    if time_since >= free_imp_cooldown
+                        && !keeper_destroyed
+                        && imp_id.is_some_and(|imp| {
+                            self.creature_type_count(owner, imp) < minimum_imps
+                        })
+                    {
+                        let imp_id = imp_id.expect("checked above");
+                        let position = [coordinate.0 as f32, coordinate.1 as f32];
+                        if self
+                            .spawn_creature(kwd, imp_id, owner, position, 1)
+                            .is_some()
+                        {
+                            // `emit(IMPS_CREATED, vector2fToVector3(spot))`:
+                            // y = TILE_HEIGHT / 2.
+                            let event = GameEvent::new(GameEventType::ImpsCreated)
+                                .at_position([position[0], 0.5, position[1]]);
+                            self.emit_game_event(event);
+                            if let Some(state) =
+                                self.creature_spawn.entrances.get_mut(&room_index)
+                            {
+                                state.last_spawn_time = now;
+                            }
+                        }
+                    }
+                }
+                EntranceKind::Portal => {
+                    let cooldown = entrance_speed + f64::from(generated).powi(2);
+                    if time_since < cooldown {
+                        // Подготовка за 3 с до цикла (`preparePortalSpawn`).
+                        let preparation = last_spawn + cooldown - 3.0;
+                        if now >= preparation
+                            && !self.portal_limit_reached(owner)
+                            && self.can_choose_creature(kwd, owner, room_id)
+                        {
+                            let state = self
+                                .creature_spawn
+                                .entrances
+                                .entry(room_index)
+                                .or_insert(EntranceState {
+                                    owner_id: owner,
+                                    last_spawn_time: last_spawn,
+                                    generated_count: generated,
+                                    last_preparation_time: 0.0,
+                                });
+                            if state.last_preparation_time != preparation {
+                                state.last_preparation_time = preparation;
+                                let tile = if let Some((c0, c1)) = u16::try_from(coordinate.0)
+                                    .ok()
+                                    .zip(u16::try_from(coordinate.1).ok())
+                                {
+                                    Some((c0, c1))
+                                } else {
+                                    None
+                                };
+                                let mut event =
+                                    GameEvent::new(GameEventType::PortalPreparing)
+                                        .about_room(room_index, room_id, tile);
+                                // `pointToVector3f`: y = 0.
+                                event.position =
+                                    Some([coordinate.0 as f32, 0.0, coordinate.1 as f32]);
+                                self.emit_game_event(event);
+                            }
+                        }
+                        continue;
+                    }
+                    // Цикл наступил: часы идут, даже если притянуть некого.
+                    if let Some(state) = self.creature_spawn.entrances.get_mut(&room_index) {
+                        state.last_spawn_time = now;
+                    }
+                    let portals_open = self.keeper(owner).map_or(false, |k| k.portals_open());
+                    if !portals_open || self.portal_limit_reached(owner) {
+                        continue;
+                    }
+                    let Some(creature_id) =
+                        self.choose_creature(kwd, owner, room_id, rng)
+                    else {
+                        continue;
+                    };
+                    let position = [coordinate.0 as f32, coordinate.1 as f32];
+                    if let Some(id) = self.spawn_creature(kwd, creature_id, owner, position, 1)
+                    {
+                        // `new PortalAttracted()` + `onSpawn`.
+                        if let Some(creature) = self.creatures.get_mut(id.0) {
+                            creature.portal_attracted = true;
+                        }
+                        if let Some(state) = self.creature_spawn.entrances.get_mut(&room_index)
+                        {
+                            state.last_spawn_time = now;
+                            state.generated_count += 1;
+                        }
+                        self.sync_portal_limit(kwd, owner);
+                    }
+                }
+            }
+        }
+
+        // После спавнов числа порталов могли измениться (смерти, уход).
+        for player in self.sorted_players() {
+            self.sync_portal_limit(kwd, player);
+        }
+    }
+
+    fn sorted_players(&self) -> Vec<u8> {
+        let mut players: Vec<u8> = self.players.iter().copied().collect();
+        players.sort_unstable();
+        players
+    }
+
+    /// Живые (не удалённые) существа игрока заданного типа.
+    fn creature_type_count(&self, player_id: u8, creature_id: i16) -> i32 {
+        self.creatures
+            .iter()
+            .filter(|creature| {
+                !creature.removed
+                    && creature.owner_id == player_id
+                    && creature.creature_id == creature_id
+            })
+            .count() as i32
+    }
+
+    /// `CreatureSpawnSystem.getAttractedCreatureCount`: живые притянутые
+    /// порталами (без `Death`).
+    fn portal_attracted_count(&self, player_id: u8) -> i32 {
+        self.creatures
+            .iter()
+            .filter(|creature| {
+                !creature.removed
+                    && creature.portal_attracted
+                    && creature.owner_id == player_id
+                    && creature.condition != CreatureCondition::Dead
+            })
+            .count() as i32
+    }
+
+    /// `CreatureSpawnSystem.getPortalCapacity`:
+    /// первый портал + каждый следующий.
+    fn portal_capacity(&self, kwd: &KwdFile, player_id: u8) -> i32 {
+        let portals = self
+            .rooms
+            .iter()
+            .filter(|room| {
+                !room.destroyed
+                    && room.owner_id == player_id
+                    && (room.room_id == PORTAL_ROOM_ID || room.room_id == HERO_PORTAL_ROOM_ID)
+            })
+            .count() as i32;
+        let first = misc_value(kwd, MiscType::CreaturesSupportedByFirstPortal) as i32;
+        let additional =
+            misc_value(kwd, MiscType::CreaturesSupportedPerAdditionalPortal) as i32;
+        get_portal_capacity(portals, first, additional)
+    }
+
+    /// `CreatureSpawnSystem.updatePortalLimit` (только при изменениях).
+    fn sync_portal_limit(&mut self, kwd: &KwdFile, player_id: u8) {
+        let attracted = self.portal_attracted_count(player_id);
+        let capacity = self.portal_capacity(kwd, player_id);
+        if let Some(keeper) = self.keeper_mut(player_id) {
+            if keeper.attracted_creatures() != attracted
+                || keeper.portal_creature_capacity() != capacity
+            {
+                keeper.set_portal_creatures(attracted, capacity);
+            }
+        }
+    }
+
+    /// `CreatureSpawnSystem.isCreatureLimitReached`.
+    fn portal_limit_reached(&self, player_id: u8) -> bool {
+        self.keeper(player_id).map_or(true, |keeper| {
+            keeper.attracted_creatures() >= keeper.portal_creature_capacity()
+        })
+    }
+
+    /// `PortalCreatureChoice.getFreeLairSpace`: свободные места логова
+    /// минус существа без кровати, которым она ещё нужна.
+    fn free_lair_space(&self, kwd: &KwdFile, player_id: u8) -> i32 {
+        let mut space: i32 = 0;
+        for (&room_index, lair) in &self.lairs {
+            let Some(room) = self.rooms.get(room_index as usize) else {
+                continue;
+            };
+            if room.destroyed || room.owner_id != player_id || room.room_id != LAIR_ROOM_ID {
+                continue;
+            }
+            space += lair.max_capacity() as i32 - lair.used_capacity() as i32;
+        }
+        for (index, creature) in self.creatures.iter().enumerate() {
+            if creature.removed || creature.owner_id != player_id {
+                continue;
+            }
+            let Some(def) = kwd
+                .creatures
+                .as_ref()
+                .and_then(|defs| defs.get(&creature.creature_id))
+            else {
+                continue;
+            };
+            if def.lair_object_id == 0 {
+                continue;
+            }
+            if !self.has_lair(super::WorldCreatureId(index)) {
+                space -= 1;
+            }
+        }
+        space
+    }
+}
+
+/// `CreatureSpawnSystem.getPortalCapacity(portals, first, perAdditional)`.
+fn get_portal_capacity(portals: i32, first: i32, per_additional: i32) -> i32 {
+    if portals <= 0 {
+        0
+    } else {
+        first + (portals - 1) * per_additional
+    }
+}
+
+const LAIR_ROOM_ID: u8 = 2;
+
+/// Комната первого притяжения существа (`getFirstAttractionRoomId`):
+/// для золота/маны — младший байт суммы, для остальных — комната.
+fn first_attraction_room_id(def: &Creature) -> i32 {
+    let first = &def.attractions[0];
+    match first.r#type {
+        AttractionType::Gold | AttractionType::Mana => i32::from(first.amount.unwrap_or(0) & 0xFF),
+        _ => i32::from(first.room_id.unwrap_or(0)),
+    }
+}
+
+impl World {
+    /// `PortalCreatureChoice.getWeight` до благоволения и штрафа.
+    fn creature_weight(&self, kwd: &KwdFile, def: &Creature, player_id: u8) -> i32 {
+        let room_id = first_attraction_room_id(def);
+        if room_id == i32::from(LAIR_ROOM_ID) {
+            return if def.lair_object_id == GOBLIN_BED_OBJECT_ID {
+                3
+            } else {
+                1
+            };
+        }
+        let mut capacity: i32 = 0;
+        for (index, room) in self.rooms.iter().enumerate() {
+            if room.destroyed || room.owner_id != player_id || i32::from(room.room_id) != room_id
+            {
+                continue;
+            }
+            capacity += self.attraction_capacity(kwd, index, room);
+        }
+        (capacity - self.creature_type_count(player_id, def.creature_id)).max(0)
+    }
+
+    /// `PortalCreatureChoice.getAttractionCapacity`: мебель комнат
+    /// (в порту мебель — объекты карты на тайлах комнаты из списков
+    /// `Room.objects` определения).
+    fn attraction_capacity(
+        &self,
+        kwd: &KwdFile,
+        room_index: usize,
+        room: &super::RoomInstance,
+    ) -> i32 {
+        let (floor, wall) = self.room_furniture_counts(kwd, room);
+        let furniture = floor + wall;
+        match room.room_id {
+            PORTAL_ROOM_ID => 0,
+            LIBRARY_ROOM_ID | TRAINING_ROOM_ID | WORKSHOP_ROOM_ID | CASINO_ROOM_ID => {
+                if furniture > 0 {
+                    furniture + 1
+                } else {
+                    0
+                }
+            }
+            TORTURE_CHAMBER_ROOM_ID => furniture,
+            TEMPLE_ROOM_ID => {
+                if floor > 0 {
+                    2
+                } else {
+                    0
+                }
+            }
+            _ => {
+                let _ = room_index;
+                room.coordinates.len() as i32
+            }
+        }
+    }
+
+    /// Мебель пола (объекты `objects[0..3]`) и стен (`objects[3..6]`)
+    /// комнаты: объекты, чья позиция (с округлением) на её тайлах.
+    fn room_furniture_counts(
+        &self,
+        kwd: &KwdFile,
+        room: &super::RoomInstance,
+    ) -> (i32, i32) {
+        let Some(def) = kwd
+            .rooms_by_terrain_id
+            .as_ref()
+            .and_then(|rooms| rooms.get(&room.terrain_id))
+        else {
+            return (0, 0);
+        };
+        let floor_ids: HashSet<u8> = def.objects[0..3].iter().copied().filter(|&id| id != 0).collect();
+        let wall_ids: HashSet<u8> = def.objects[3..6].iter().copied().filter(|&id| id != 0).collect();
+        if floor_ids.is_empty() && wall_ids.is_empty() {
+            return (0, 0);
+        }
+        let tiles: HashSet<(u16, u16)> = room.coordinates.iter().copied().collect();
+        let mut floor = 0;
+        let mut wall = 0;
+        for (_, object) in self.objects() {
+            let tile = (
+                object.position[0].round() as i32,
+                object.position[2].round() as i32,
+            );
+            let Ok(tile) = (
+                u16::try_from(tile.0),
+                u16::try_from(tile.1),
+            ) else {
+                continue;
+            };
+            if !tiles.contains(&tile) {
+                continue;
+            }
+            if floor_ids.contains(&object.object_id) {
+                floor += 1;
+            } else if wall_ids.contains(&object.object_id) {
+                wall += 1;
+            }
+        }
+        (floor, wall)
+    }
+
+    /// Пул игрока: тип есть и ещё не набран (`weight > pool` в Java —
+    /// `pool.getValue() > creatures`).
+    fn available_from_pool(&self, kwd: &KwdFile, def: &Creature, player_id: u8) -> bool {
+        let Some(pool) = kwd
+            .vars
+            .creature_pools
+            .get(&i32::from(player_id))
+            .and_then(|pools| pools.get(&i32::from(def.creature_id)))
+        else {
+            return false;
+        };
+        pool.value > self.creature_type_count(player_id, def.creature_id)
+    }
+
+    /// Доступность типа для притяжения: пул + требования притяжения.
+    fn spawn_available(
+        &self,
+        kwd: &KwdFile,
+        def: &Creature,
+        player_id: u8,
+    ) -> bool {
+        self.available_from_pool(kwd, def, player_id)
+            && self.creature_attraction_satisfied(def, player_id)
+    }
+
+    /// `PortalCreatureChoice.isAttractable`.
+    fn is_attractable(&self, kwd: &KwdFile, def: &Creature, player_id: u8) -> bool {
+        !def.has_flag(creature_flag::IS_UNIQUE)
+            && self.spawn_available(kwd, def, player_id)
+            && self.creature_weight(kwd, def, player_id) > 0
+    }
+
+    /// Типы, доступные игроку (`getTypesAvailable`): `available_creatures`
+    /// хранителя, отсортированы по id.
+    fn available_creature_defs<'a>(&'a self, kwd: &'a KwdFile, player_id: u8) -> Vec<&'a Creature> {
+        let Some(keeper) = self.keeper(player_id) else {
+            return Vec::new();
+        };
+        let Some(defs) = kwd.creatures.as_ref() else {
+            return Vec::new();
+        };
+        keeper
+            .available_creatures()
+            .iter()
+            .filter_map(|id| defs.get(id))
+            .collect()
+    }
+
+    /// `PortalCreatureChoice.updateAttractableTypes`.
+    fn update_attractable_types(&mut self, kwd: &KwdFile, player_id: u8, favour_new: bool) {
+        let defs: Vec<(i16, i32, bool)> = self
+            .available_creature_defs(kwd, player_id)
+            .iter()
+            .map(|def| {
+                (
+                    def.creature_id,
+                    first_attraction_room_id(def),
+                    self.is_attractable(kwd, def, player_id),
+                )
+            })
+            .collect();
+        for (creature_id, first_room, attractable) in defs {
+            if self
+                .creature_spawn
+                .favour
+                .contains_key(&(player_id, creature_id))
+                || !attractable
+            {
+                continue;
+            }
+            let favoured = favour_new && first_room != i32::from(LAIR_ROOM_ID);
+            let favour = if favoured { FAVOURED_GENERATIONS } else { 0 };
+            self.creature_spawn
+                .favour
+                .insert((player_id, creature_id), favour);
+        }
+    }
+
+    /// `PortalCreatureChoice.canChooseCreature` (без изменения состояния).
+    fn can_choose_creature(&self, kwd: &KwdFile, player_id: u8, entrance_room_id: u8) -> bool {
+        if self.free_lair_space(kwd, player_id) < 0 {
+            return false;
+        }
+        self.available_creature_defs(kwd, player_id).iter().any(|def| {
+            is_available_via(def, entrance_room_id) && self.is_attractable(kwd, def, player_id)
+        })
+    }
+
+    /// `PortalCreatureChoice.chooseCreature`.
+    fn choose_creature(
+        &mut self,
+        kwd: &KwdFile,
+        player_id: u8,
+        entrance_room_id: u8,
+        rng: &mut JavaRandom,
+    ) -> Option<i16> {
+        if self.free_lair_space(kwd, player_id) < 0 {
+            return None;
+        }
+        self.update_attractable_types(kwd, player_id, true);
+        // Веса кандидатов в порядке `getTypesAvailable`.
+        let mut weights: Vec<(i16, f64)> = Vec::new();
+        for def in self.available_creature_defs(kwd, player_id) {
+            if !is_available_via(def, entrance_room_id)
+                || !self.is_attractable(kwd, def, player_id)
+            {
+                continue;
+            }
+            let generations = self
+                .creature_spawn
+                .favour
+                .get(&(player_id, def.creature_id))
+                .copied()
+                .unwrap_or(0);
+            let multiplier = if generations == FAVOURED_GENERATIONS {
+                FIRST_GENERATION_FAVOUR
+            } else {
+                f64::from(generations.max(1))
+            };
+            let divisor = self.penalty_divisor(player_id, def.creature_id);
+            let weight =
+                f64::from(self.creature_weight(kwd, def, player_id)) * multiplier / divisor;
+            weights.push((def.creature_id, weight));
+        }
+        if weights.is_empty() {
+            return None;
+        }
+        // Каждое поколение уменьшает благоволение и штраф.
+        let player_favour: Vec<(u8, i16)> = self
+            .creature_spawn
+            .favour
+            .iter()
+            .filter(|(&(owner, _), &favour)| owner == player_id && favour > 0)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in player_favour {
+            if let Some(favour) = self.creature_spawn.favour.get_mut(&key) {
+                *favour -= 1;
+            }
+        }
+        let mut to_remove: Vec<(u8, i16)> = Vec::new();
+        for (&key, penalty) in self.creature_spawn.penalty.iter_mut() {
+            if key.0 != player_id {
+                continue;
+            }
+            if *penalty > 1 {
+                *penalty -= 1;
+            } else {
+                to_remove.push(key);
+            }
+        }
+        for key in to_remove {
+            self.creature_spawn.penalty.remove(&key);
+        }
+        let total: f64 = weights.iter().map(|(_, weight)| weight).sum();
+        if total == 0.0 {
+            return None;
+        }
+        let roll = rng.next_double() * total;
+        let mut cumulative = 0.0;
+        let mut last = weights[weights.len() - 1].0;
+        for (creature_id, weight) in &weights {
+            cumulative += weight;
+            last = *creature_id;
+            if roll < cumulative {
+                return Some(*creature_id);
+            }
+        }
+        Some(last)
+    }
+
+    /// `PortalCreatureChoice.getPenaltyDivisor`: на первом поколении
+    /// штрафа тип не приходит совсем (`+inf`).
+    fn penalty_divisor(&self, player_id: u8, creature_id: i16) -> f64 {
+        match self.creature_spawn.penalty.get(&(player_id, creature_id)) {
+            Some(&penalty) if penalty == PENALTY_GENERATIONS => f64::INFINITY,
+            Some(&penalty) => f64::from(penalty),
+            None => 1.0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ok_assets::kwd::catalog::Room;
+    use ok_assets::kwd::creatures::{Attraction, CreatureAttributes};
+    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+    use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
+    use ok_assets::kwd::variables::{Availability, CreaturePool, MiscVariable, Variables};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    const OWNER: u8 = 3;
+
+    fn creature(id: i16, flags: u32, first: Attraction) -> Creature {
+        Creature {
+            creature_id: id,
+            flags,
+            lair_object_id: 21,
+            attractions: [first, Attraction::default()],
+            attributes: CreatureAttributes {
+                width: 0.75,
+                hp: 100,
+                speed: 2.0,
+                ..CreatureAttributes::default()
+            },
+            ..Creature::default()
+        }
+    }
+
+    fn fixture(training: bool) -> (KwdFile, World) {
+        let room_attraction = |room_id: u8, room_size: u8| Attraction {
+            r#type: AttractionType::Room,
+            room_id: Some(room_id),
+            room_size: Some(room_size),
+            amount: None,
+        };
+        let mut creatures: BTreeMap<i16, Creature> = BTreeMap::new();
+        creatures.insert(
+            1,
+            creature(1, creature_flag::IS_WORKER | creature_flag::IS_EVIL, Attraction::default()),
+        );
+        creatures.insert(
+            2,
+            creature(2, creature_flag::AVAILABLE_VIA_PORTAL, room_attraction(2, 1)),
+        );
+        creatures.insert(
+            3,
+            creature(3, creature_flag::AVAILABLE_VIA_PORTAL, room_attraction(7, 2)),
+        );
+        let mut pool: BTreeMap<i32, CreaturePool> = BTreeMap::new();
+        pool.insert(2, CreaturePool { creature_id: 2, value: 5, player_id: 3 });
+        if training {
+            pool.insert(3, CreaturePool { creature_id: 3, value: 5, player_id: 3 });
+        }
+        let mut availabilities = vec![
+            Availability { r#type: 2, player_id: 3, type_id: 1, value: 3 },
+            Availability { r#type: 2, player_id: 3, type_id: 2, value: 3 },
+        ];
+        if training {
+            availabilities.push(Availability { r#type: 2, player_id: 3, type_id: 3, value: 3 });
+        }
+        let misc = |id: i32, value: f32| {
+            (
+                id,
+                MiscVariable { variable_id: id, value, unknown1: 0, unknown2: 0 },
+            )
+        };
+        let kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: 12,
+                height: 9,
+                tiles: (0..9)
+                    .flat_map(|y| {
+                        (0..12).map(move |x| {
+                            let terrain_id = if (1..=5).contains(&x) && (1..=5).contains(&y) {
+                                5 // сердце 5x5
+                            } else if (7..=9).contains(&x) && (1..=3).contains(&y) {
+                                3 // портал 3x3
+                            } else if (7..=9).contains(&x) && (5..=8).contains(&y) {
+                                2 // логово 3x4
+                            } else if (1..=2).contains(&x) && (7..=8).contains(&y) {
+                                7 // тренировка 2x2
+                            } else {
+                                1
+                            };
+                            Tile {
+                                terrain_id,
+                                player_id: OWNER,
+                                bridge: BridgeTerrainType::None,
+                                unknown: 0,
+                            }
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [
+                    (1, 0),
+                    (2, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                    (3, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                    (5, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                    (7, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                ]
+                .into_iter()
+                .map(|(id, flags)| {
+                    (
+                        id,
+                        Terrain { terrain_id: id, flags, ..Terrain::default() },
+                    )
+                })
+                .collect(),
+            ),
+            rooms_by_terrain_id: Some(
+                [
+                    Room { room_id: 2, terrain_id: 2, ..Room::default() },
+                    Room {
+                        room_id: 3,
+                        terrain_id: 3,
+                        tile_construction: TileConstruction::ThreeByThree,
+                        ..Room::default()
+                    },
+                    Room {
+                        room_id: 5,
+                        terrain_id: 5,
+                        tile_construction: TileConstruction::FiveByFiveRotated,
+                        ..Room::default()
+                    },
+                    Room { room_id: 7, terrain_id: 7, ..Room::default() },
+                ]
+                .into_iter()
+                .map(|room| (room.terrain_id, room))
+                .collect(),
+            ),
+            creatures: Some(creatures),
+            vars: Variables {
+                variables: [
+                    misc(MiscType::EntranceGenerationSpeedSeconds.value(), 10.0),
+                    misc(MiscType::MinimumImpThreshold.value(), 2.0),
+                    misc(MiscType::TimeBeforeFreeImpGeneratedSeconds.value(), 30.0),
+                    misc(MiscType::CreaturesSupportedByFirstPortal.value(), 5.0),
+                    misc(MiscType::CreaturesSupportedPerAdditionalPortal.value(), 5.0),
+                ]
+                .into_iter()
+                .collect(),
+                creature_pools: [(3, pool)].into_iter().collect(),
+                availabilities,
+                ..Variables::default()
+            },
+            things: Some(vec![Thing::KeeperCreature(KeeperCreature {
+                player_id: OWNER,
+                base: CreatureThing {
+                    creature_id: 1,
+                    pos_x: 3,
+                    pos_y: 3,
+                    level: 1,
+                    initial_health: 100,
+                    flags: thing_creature_flag::WILL_FIGHT,
+                    ..CreatureThing::default()
+                },
+                ..KeeperCreature::default()
+            })]),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[OWNER]).expect("world");
+        (kwd, world)
+    }
+
+    fn count(world: &World, creature_id: i16) -> usize {
+        world
+            .creatures
+            .iter()
+            .filter(|c| !c.removed && c.creature_id == creature_id)
+            .count()
+    }
+
+    #[test]
+    fn free_imp_after_cooldown() {
+        let (kwd, mut world) = fixture(false);
+        let mut rng = JavaRandom::new(1);
+        world.game_time = 29.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert_eq!(count(&world, 1), 1, "до срока беса нет");
+        world.game_time = 30.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert_eq!(count(&world, 1), 2, "Сердце дало беса на месте (1,1)");
+        let imp = world
+            .creatures
+            .iter()
+            .filter(|c| !c.removed && c.creature_id == 1)
+            .last()
+            .expect("imp");
+        assert_eq!(imp.pose.position, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn portal_spawns_with_growing_cooldown() {
+        let (kwd, mut world) = fixture(false);
+        let mut rng = JavaRandom::new(1);
+        world.game_time = 0.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert_eq!(count(&world, 2), 0);
+        // Цикл 0: скорость 10 + 0².
+        world.game_time = 10.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert_eq!(count(&world, 2), 1);
+        let keeper = world.keeper(OWNER).expect("keeper");
+        assert_eq!(keeper.attracted_creatures(), 1);
+        assert_eq!(keeper.portal_creature_capacity(), 5);
+        // Цикл 1: 10 + 1² = 11 → следующий на t=21, не раньше.
+        world.game_time = 20.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert_eq!(count(&world, 2), 1);
+        world.game_time = 21.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert_eq!(count(&world, 2), 2);
+    }
+
+    #[test]
+    fn portal_limit_stops_spawns() {
+        let (kwd, mut world) = fixture(false);
+        let mut rng = JavaRandom::new(7);
+        world.game_time = 0.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        // Циклы: 10, +11=21, +12=33, +13=46, +14=60 → пять существ (лимит 5).
+        for t in [10.0, 21.0, 33.0, 46.0, 60.0] {
+            world.game_time = t;
+            world.tick_creature_spawn(&kwd, &mut rng);
+        }
+        assert_eq!(count(&world, 2), 5);
+        // Лимит достигнут: цикл на t=75 проходит, существо не приходит.
+        world.game_time = 75.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert_eq!(count(&world, 2), 5);
+    }
+
+    #[test]
+    fn favour_boosts_new_type_and_decays() {
+        let (kwd, mut world) = fixture(true);
+        world.game_time = 0.0;
+        let mut rng = JavaRandom::new(1);
+        world.tick_creature_spawn(&kwd, &mut rng);
+        // Тип 3 только что стал доступен: благоволение 10 поколений.
+        world
+            .creature_spawn
+            .favour
+            .insert((OWNER, 3), FAVOURED_GENERATIONS);
+        for _ in 0..20 {
+            world
+                .creature_spawn
+                .favour
+                .insert((OWNER, 3), FAVOURED_GENERATIONS);
+            let picked = world
+                .choose_creature(&kwd, OWNER, PORTAL_ROOM_ID, &mut rng)
+                .expect("кандидаты есть");
+            assert_eq!(picked, 3, "первое поколение: вес ×200");
+            assert_eq!(world.creature_spawn.favour[&(OWNER, 3)], 9);
+        }
+    }
+
+    #[test]
+    fn penalty_blocks_type_for_one_generation() {
+        let (kwd, mut world) = fixture(false);
+        world.game_time = 0.0;
+        let mut rng = JavaRandom::new(1);
+        world.tick_creature_spawn(&kwd, &mut rng);
+        world
+            .creature_spawn
+            .penalty
+            .insert((OWNER, 2), PENALTY_GENERATIONS);
+        assert_eq!(world.choose_creature(&kwd, OWNER, PORTAL_ROOM_ID, &mut rng), None);
+        // Штраф уменьшился на поколение, несмотря на отказ.
+        assert_eq!(world.creature_spawn.penalty[&(OWNER, 2)], 9);
+    }
+
+    #[test]
+    fn no_lair_space_blocks_choice() {
+        let (kwd, mut world) = fixture(false);
+        // Помечаем всех существ без кроватей и убираем логово из мира:
+        // свободного места нет (0 логова − существа без кровати).
+        for room in &mut world.rooms {
+            if room.room_id == LAIR_ROOM_ID {
+                room.destroyed = true;
+            }
+        }
+        world.game_time = 0.0;
+        let mut rng = JavaRandom::new(1);
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert!(world.free_lair_space(&kwd, OWNER) < 0);
+        assert_eq!(world.choose_creature(&kwd, OWNER, PORTAL_ROOM_ID, &mut rng), None);
+    }
+}
+
+/// `PortalCreatureChoice.isAvailableVia`.
+fn is_available_via(def: &Creature, entrance_room_id: u8) -> bool {
+    match entrance_room_id {
+        PORTAL_ROOM_ID => def.has_flag(creature_flag::AVAILABLE_VIA_PORTAL),
+        HERO_PORTAL_ROOM_ID => def
+            .flags2
+            .map_or(false, |flags| flags & creature_flag2::AVAILABLE_VIA_HERO_PORTAL != 0),
+        _ => false,
+    }
+}

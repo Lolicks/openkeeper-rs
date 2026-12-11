@@ -84,6 +84,25 @@ impl WorldResearch {
                 let Ok(type_id) = u8::try_from(type_id) else {
                     continue;
                 };
+                // `GameController.setAvailability` (CREATURE):
+                // `PlayerCreatureControl.setTypeAvailable` ведёт список
+                // `Keeper.availableCreatures` (`typesAvailable` порталов).
+                if kind == AvailabilityType::Creature {
+                    let creature_available = matches!(
+                        record.availability_value(),
+                        Some(AvailabilityValue::Available | AvailabilityValue::Researchable)
+                    );
+                    let creatures = player.keeper.available_creatures_mut();
+                    let creature_id = record.type_id as i16;
+                    if creature_available {
+                        if let Err(index) = creatures.binary_search(&creature_id) {
+                            creatures.insert(index, creature_id);
+                        }
+                    } else if let Ok(index) = creatures.binary_search(&creature_id) {
+                        creatures.remove(index);
+                    }
+                    continue;
+                }
                 let kind = match kind {
                     AvailabilityType::Room
                         if kwd

@@ -129,6 +129,8 @@ impl World {
         // (GameLoopManager.java:156-158) и до остальных систем такта.
         self.tick_graveyard(kwd);
         self.tick_stored_books();
+        // GameLoopManager: CreatureSpawnSystem идёт перед ChickenSpawnSystem.
+        self.tick_creature_spawn(kwd, rng);
         // GameLoopManager: ChickenSpawnSystem идёт до CreatureAiSystem
         self.tick_chicken_spawn(kwd, time, tpf, rng);
         // GameLoopManager: ManaCalculatorLogic между ChickenSpawnSystem и

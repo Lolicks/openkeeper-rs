@@ -197,6 +197,9 @@ pub struct WorldCreature {
     pub(super) chicken_end: Option<f64>,
     /// Компонент `SummonedReaper`, если существо вызвано заклинанием.
     pub(super) summoned_reaper: Option<SummonedReaper>,
+    /// Компонент `PortalAttracted`: существо пришло через портал и считается
+    /// в лимите порталов (`CreatureSpawnSystem`).
+    pub(super) portal_attracted: bool,
     pub level: u8,
     /// `CreatureComponent.height` с поправкой на уровень.
     pub height: f32,
@@ -721,6 +724,7 @@ impl World {
                 on_fire: None,
                 chicken_end: None,
                 summoned_reaper: None,
+                portal_attracted: false,
                 level: base.level,
                 height: attrs.height,
                 experience: 0,
@@ -1542,6 +1546,12 @@ impl World {
             event.subject_kind = Some(super::ThingFlag::Creature);
             event.subject_id = i32::from(creature_id);
             self.emit_game_event(event.to_player(owner_id));
+            // `CreaturesController.leaveDungeon`: порталы хранителя
+            // некоторое время избегают типа ушедшего существа.
+            self.creature_spawn.penalty.insert(
+                (owner_id, creature_id),
+                super::creature_spawn::PENALTY_GENERATIONS,
+            );
         }
         self.remove_lair(id);
         let position = {
@@ -1860,6 +1870,7 @@ impl World {
             on_fire: None,
             chicken_end: None,
             summoned_reaper: None,
+            portal_attracted: false,
             level: 1,
             height: 1.0,
             experience: 0,

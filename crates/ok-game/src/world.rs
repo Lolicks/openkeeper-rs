@@ -39,6 +39,7 @@ pub use doors::{WorldDoor, WorldDoorId};
 mod experience;
 mod hatchery;
 mod health;
+mod creature_spawn;
 mod decay;
 pub use decay::OBJECT_TIME_TO_LIVE;
 mod slap;
@@ -846,6 +847,9 @@ pub struct World {
     fog: Option<fog::FogOfWar>,
     /// Порт `WoodenBridgeDecaySystem.decayingTiles`: конец срока моста по тайлу.
     wooden_bridge_decay: BTreeMap<(u16, u16), f64>,
+    /// Состояние `CreatureSpawnSystem` и выбора порталов
+    /// (`PortalCreatureChoice`): часы входов, благоволение и штрафы типов.
+    creature_spawn: creature_spawn::CreatureSpawnState,
 }
 
 impl World {
@@ -987,6 +991,7 @@ impl World {
             graveyard_decompose: BTreeMap::new(),
             fog: None,
             wooden_bridge_decay: BTreeMap::new(),
+            creature_spawn: creature_spawn::CreatureSpawnState::default(),
         };
 
         // Порт loadRooms(): сначала комнаты из редактора, затем все тайлы.
