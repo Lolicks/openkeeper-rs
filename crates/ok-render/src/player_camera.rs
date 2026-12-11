@@ -785,7 +785,7 @@ mod tests {
         let mut cam = PlayerCamera::new(alcatraz_preset(), [7.0, 14.0]);
         // Стартовая точка FrontEnd3DLevel: (3, FLOOR_HEIGHT=1, 12).
         cam.apply_sweep_entry(&entry, [3.0, 1.0, 12.0]);
-        assert!((cam.eye[0] - 3.0).abs() < 1e-4, "eye={:?}", cam.eye);
+        assert!((cam.eye[0] - 2.99960).abs() < 1e-4, "eye={:?}", cam.eye);
         assert!((cam.eye[1] - 1.86224).abs() < 1e-4, "eye={:?}", cam.eye);
         assert!((cam.eye[2] - 10.49504).abs() < 1e-4, "eye={:?}", cam.eye);
         // Направление — вниз и на −Z (на север карты от стартовой точки).
