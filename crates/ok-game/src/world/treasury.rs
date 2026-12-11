@@ -461,7 +461,7 @@ impl World {
     /// кучами на тайлах комнаты. `clear_tiles` — порт
     /// `removeRoomInstances`: у проданной комнаты тайлы больше на неё не
     /// ссылаются (`MapTileController.setRoomId(null)`).
-    fn detach_gold_room(&mut self, _kwd: &KwdFile, room_index: u32, clear_tiles: bool) -> bool {
+    pub(super) fn detach_gold_room(&mut self, _kwd: &KwdFile, room_index: u32, clear_tiles: bool) -> bool {
         let Some(room) = self.rooms.get(room_index as usize).cloned() else {
             return false;
         };
@@ -596,6 +596,45 @@ impl World {
             revenue += revenue_per_tile;
         }
         Some(revenue)
+    }
+
+    /// `GameWorldController.addGoldCapacityToPlayer` (Java
+    /// GameWorldController.java:349-355): команда хранителя получает
+    /// вместимость хранилища комнаты. После `destroyRoomTiles` комната
+    /// перезагружается (`load_room`) новым инстансом, а в порте хранилище
+    /// строится только при загрузке мира. Поэтому оно создаётся здесь
+    /// заново, как `TreasuryController.construct`/
+    /// `FiveByFiveRotatedController.construct`: по числу тайлов или
+    /// периметру Сердца.
+    ///
+    /// В Java `restoreGoldCapacity` вызывается для координат уничтоженных
+    /// комнат, а у перезагруженного инстанса `getGoldMax` уже равен нулю
+    /// (`removeRoomInstance` его вычел), поэтому повторное начисление
+    /// вместимости даёт ровно одно хранилище на инстанс.
+    pub(super) fn add_gold_capacity_to_player(&mut self, kwd: &KwdFile, room_index: u32) {
+        let Some(room) = self.rooms.get(room_index as usize).cloned() else {
+            return;
+        };
+        let capacity = if self.is_dungeon_heart(kwd, room_index) {
+            // `FiveByFiveRotatedController.construct`.
+            let heart_gold_per_tile = misc_value(kwd, MiscType::MaxGoldPerDungeonHeartTile) as i32;
+            let treasury = Treasury::heart(heart_gold_per_tile);
+            let capacity = treasury.max_capacity();
+            self.treasuries.rooms.insert(room_index, treasury);
+            capacity
+        } else if self.is_treasury(kwd, room_index) {
+            // `TreasuryController.construct`.
+            let gold_per_tile = misc_value(kwd, MiscType::MaxGoldPerTreasuryTile) as i32;
+            let treasury = Treasury::new(room.coordinates.len(), gold_per_tile);
+            let capacity = treasury.max_capacity();
+            self.treasuries.rooms.insert(room_index, treasury);
+            capacity
+        } else {
+            return;
+        };
+        self.player_gold(room.owner_id, |gold, _keeper| {
+            gold.set_gold_max(gold.gold_max() + capacity);
+        });
     }
 
     /// `playerControllers.get(playerId).getGoldControl()` вместе с хранителем.
@@ -802,6 +841,7 @@ mod tests {
             damage: 0,
             regeneration: 0,
             regeneration_time: None,
+            decay: None,
         })
     }
 

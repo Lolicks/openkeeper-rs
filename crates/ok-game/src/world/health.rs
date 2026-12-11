@@ -204,6 +204,21 @@ impl World {
         self.damage_object(id, amount)
     }
 
+    /// `EntityController.setDamage` для объекта без атакующего: Decay
+    /// (`DecaySystem.decay`, Java DecaySystem.java:72-81) ранит объект, не
+    /// записывая убийцу. Вызывается из `World::tick_decay`.
+    pub(super) fn set_object_damage(&mut self, id: WorldObjectId, amount: i32) -> bool {
+        self.damage_object(id, amount)
+    }
+
+    /// `EntityController.remove` для объекта, у которого нет `Health`
+    /// (Java `DecaySystem.decay` вызывает его напрямую, DecaySystem.java:79).
+    /// `World::tick_decay` использует тот же путь удаления, что и
+    /// `tick_object_health` (метка тайла dirty, индекс золота, достижимость).
+    pub(super) fn remove_decayed_object(&mut self, kwd: &KwdFile, id: WorldObjectId) {
+        self.remove_object(kwd, id);
+    }
+
     /// `HealthSystem` для объектов карты: урон из `Damage` и `Regeneration`
     /// (у Сердца Подземелья — раз в секунду на своей земле). `HealthSystem
     /// .processHealthDepleted` для не-существа: объект удаляется сразу, без
@@ -264,7 +279,7 @@ impl World {
     /// Подземелья — хранитель побеждён (`KeeperDefeatSystem.heartDestroyed`,
     /// Java KeeperDefeatSystem.java:176-193): ставится `Keeper.isDestroyed`
     /// и земля уходит нейтралу.
-    fn remove_object(&mut self, kwd: &KwdFile, id: WorldObjectId) {
+    pub(super) fn remove_object(&mut self, kwd: &KwdFile, id: WorldObjectId) {
         let Some(object) = self.objects.get_mut(id.0).and_then(Option::take) else {
             return;
         };

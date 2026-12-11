@@ -236,6 +236,13 @@ impl World {
 
     /// `DecaySystem.processTick` для вольных кур: через `OBJECT_TIME_TO_LIVE`
     /// после `Decay(gameTime, OBJECT_TIME_TO_LIVE)` объект исчезает.
+    ///
+    /// TODO(decay): общий механизм теперь есть (`World::tick_decay` +
+    /// `World::add_decay`), но у вольной курицы в Java ещё есть `Stored`, а
+    /// `setRoomStorageToItem` снимает `Decay` при помещении в комнату
+    /// (`AbstractRoomObjectControl.java:235-237`). Для переноса нужно
+    /// отвязать `decay_start` от `stored_in` (поле `RoomFoodControl`); пока
+    /// поведение (и тесты `hatchery_parity`) сохраняются этим отдельным путём.
     pub fn tick_chicken_decay(&mut self, kwd: &KwdFile, game_time: f64) {
         let decayed: Vec<WorldObjectId> = self
             .chickens
@@ -284,6 +291,7 @@ impl World {
             damage: 0,
             regeneration: super::object_regeneration(kwd, OBJECT_EGG_ID),
             regeneration_time: None,
+            decay: None,
         });
         self.chickens.insert(
             id,
@@ -533,6 +541,7 @@ mod tests {
             damage: 0,
             regeneration: 0,
             regeneration_time: None,
+            decay: None,
         });
         world.chickens.insert(
             id,

@@ -471,8 +471,9 @@ impl World {
 
         // `WORK.update`: `!isAssignedTaskValid() && !(isTooMuchGold() && dropGoldToTreasury())`
         // уводит в `IDLE` (задача снимается в `WORK.exit`). С существом
-        // `DigTileTask.isValid` требует открытой стороны (`hasWorkSpot`), а
-        // `ClaimTileTask` живёт, пока играет конец анимации (`duration < 0`).
+        // `DigTileTask.isValid` требует открытой стороны (`hasWorkSpot`),
+        // `ClaimTileTask` живёт, пока играет конец анимации (`duration < 0`),
+        // а стены (`isBlowDue`) остаются валидными, пока удар может сработать.
         let swing_playing = work.swing_end > 0.0 || work.elapsed.is_some_and(|elapsed| elapsed < 0.0);
         let has_spot = self.open_dig_sides(kwd, work.tile).any(|side| !self.full_dig_side(side));
         let still_valid = task_is_valid(self, kwd, work.tile, owner, work.kind)
@@ -834,7 +835,11 @@ mod tests {
         world.sync_dig_tasks(&kwd, &[(2, 1)]);
         let mut rng = JavaRandom::new(0);
 
-        assert!(world.tick_digger(&kwd, id, 0.0, 1.0 / 30.0, &mut rng).is_some());
+        let request = world
+            .tick_digger(&kwd, id, 0.0, 1.0 / 30.0, &mut rng)
+            .expect("work request");
+        // Как `assign_diggers` в такте уровня: очередь выдаёт задачу рабочему.
+        world.assign_diggers(&kwd, vec![(id, request)], 0.0, &mut rng);
         let work = world.creatures[id.0].dig_work.expect("claim work");
         assert_eq!(work.tile, (2, 1));
         assert_eq!(work.kind, WorkKind::Claim);

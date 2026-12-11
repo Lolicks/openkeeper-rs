@@ -228,6 +228,7 @@ impl World {
             health_gain: i32::from(definition.health_gain),
             build_health: i32::from(definition.health),
             regeneration_time: None,
+            decay: None,
             damage: 0,
             support,
             rotation,

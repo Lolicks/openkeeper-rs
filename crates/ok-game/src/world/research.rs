@@ -314,6 +314,7 @@ impl World {
             damage: 0,
             regeneration: 0,
             regeneration_time: None,
+            decay: None,
             library_item: Some(LibraryItem::SpellBook {
                 kind: result
                     .researchable_type()

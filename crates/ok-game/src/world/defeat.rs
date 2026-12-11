@@ -316,6 +316,7 @@ impl World {
             damage: 0,
             regeneration: super::object_regeneration(kwd, OBJECT_PORTAL_GEM_ID),
             regeneration_time: None,
+            decay: None,
         }));
         self.mark_dirty(kwd, tile.0, tile.1);
     }

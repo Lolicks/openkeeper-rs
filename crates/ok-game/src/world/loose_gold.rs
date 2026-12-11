@@ -193,6 +193,7 @@ impl World {
                 damage: 0,
                 regeneration: super::object_regeneration(kwd, OBJECT_GOLD_ID),
                 regeneration_time: None,
+                decay: None,
             });
         }
         self.creatures[id.0].gold = 0;
@@ -235,6 +236,7 @@ impl World {
                 damage: 0,
                 regeneration: super::object_regeneration(kwd, OBJECT_GOLD_ID),
                 regeneration_time: None,
+                decay: None,
             });
         }
     }
@@ -337,6 +339,7 @@ mod tests {
             damage: 0,
             regeneration: 0,
             regeneration_time: None,
+            decay: None,
         })
     }
 

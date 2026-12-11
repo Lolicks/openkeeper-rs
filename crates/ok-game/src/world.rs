@@ -39,6 +39,8 @@ pub use doors::{WorldDoor, WorldDoorId};
 mod experience;
 mod hatchery;
 mod health;
+mod decay;
+pub use decay::{Decay, OBJECT_TIME_TO_LIVE};
 mod slap;
 pub use health::CreatureRecuperating;
 pub use hatchery::{Chicken, ChickenState, Hatchery};
@@ -329,6 +331,16 @@ pub struct WorldObject {
     /// Порт `Regeneration.timeOnOwnLand`: последняя целая секунда на своей
     /// земле; `None` — счётчик сброшен.
     pub(crate) regeneration_time: Option<f64>,
+    /// Порт компонента `Decay`: через `duration` после `start` объект
+    /// распадается (`DecaySystem`, см. `World::tick_decay`).
+    pub decay: Option<Decay>,
+}
+
+/// Порт компонента `Decay` (`game.component.Decay`): время начала и срок.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Decay {
+    pub start_time: f64,
+    pub duration: f64,
 }
 
 /// Порт `Thing.ActionPoint`: waypoint'ы и цели скриптов.
@@ -826,6 +838,8 @@ pub struct World {
     /// Активный туман войны локального наблюдателя
     /// (`FogOfWarController`). `None` — туман не включён, всё видимо.
     fog: Option<fog::FogOfWar>,
+    /// Порт `WoodenBridgeDecaySystem.decayingTiles`: конец срока моста по тайлу.
+    wooden_bridge_decay: BTreeMap<(u16, u16), f64>,
 }
 
 impl World {
@@ -963,6 +977,7 @@ impl World {
             stored_corpses: HashMap::new(),
             graveyard_decompose: BTreeMap::new(),
             fog: None,
+            wooden_bridge_decay: BTreeMap::new(),
         };
 
         // Порт loadRooms(): сначала комнаты из редактора, затем все тайлы.
@@ -1001,6 +1016,9 @@ impl World {
         world.load_action_points(kwd);
         world.load_hero_parties(kwd);
         world.load_creatures(kwd);
+        // GameLoopManager: WoodenBridgeDecaySystem строит компоненты
+        // WoodenBridgeDecay для существующих мостов над лавой при создании.
+        world.init_wooden_bridge_decay(kwd);
         // GameLoopManager: ManaCalculatorLogic создаётся после загрузки
         // объектов и существ и сразу видит все источники маны.
         world.init_mana(kwd);
@@ -1233,6 +1251,7 @@ impl World {
             damage: 0,
             regeneration: self.hand_catalog.gold_regeneration,
             regeneration_time: None,
+            decay: None,
         });
     }
 
@@ -1382,6 +1401,7 @@ impl World {
                 damage: 0,
                 regeneration: object_regeneration(kwd, object.object_id),
                 regeneration_time: None,
+                decay: None,
             });
             // `Thing.Object.trigger_id`: корень триггера экземпляра.
             if object.trigger_id != 0 {
@@ -1511,6 +1531,7 @@ impl World {
                             damage: 0,
                             regeneration: object_regeneration(kwd, object_id),
                             regeneration_time: None,
+                            decay: None,
                         });
                     };
                     heart_object(OBJECT_HEART_ID, 0.0);
@@ -1625,6 +1646,7 @@ impl World {
                                 damage: 0,
                                 regeneration: object_regeneration(kwd, object_id),
                                 regeneration_time: None,
+                                decay: None,
                             });
                         }
                     }
@@ -1670,6 +1692,7 @@ impl World {
                         damage: 0,
                         regeneration: object_regeneration(kwd, object_id),
                         regeneration_time: None,
+                        decay: None,
                     });
                 }
             }
@@ -1692,6 +1715,7 @@ impl World {
                                 damage: 0,
                                 regeneration: object_regeneration(kwd, object_id),
                                 regeneration_time: None,
+                                decay: None,
                             });
                         }
                         break;
@@ -3550,6 +3574,7 @@ mod tests {
             damage: 0,
             regeneration: 0,
             regeneration_time: None,
+            decay: None,
         }
     }
 
@@ -3997,6 +4022,7 @@ mod tests {
             damage: 0,
             regeneration: 0,
             regeneration_time: None,
+            decay: None,
         }
     }
 

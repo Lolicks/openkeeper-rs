@@ -1347,6 +1347,7 @@ mod tests {
             damage: 0,
             regeneration: 0,
             regeneration_time: None,
+            decay: None,
         }
     }
 

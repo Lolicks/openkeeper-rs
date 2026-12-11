@@ -87,6 +87,10 @@ impl World {
 
     pub(crate) fn tick_level_logic(&mut self, kwd: &KwdFile, time: f64, tpf: f32, rng: &mut JavaRandom) {
         self.advance_logic_time(tpf);
+        // GameLoopManager: DecaySystem — первая система такта, за ней
+        // WoodenBridgeDecaySystem (GameLoopManager.java:129-132).
+        self.tick_decay(kwd);
+        self.tick_wooden_bridge_decay(kwd);
         self.research_only = false;
         self.begin_navigation_tick();
         self.begin_gold_lookup_tick();

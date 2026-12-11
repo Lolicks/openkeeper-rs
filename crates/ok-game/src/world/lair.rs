@@ -496,6 +496,7 @@ impl World {
             damage: 0,
             regeneration: super::object_regeneration(kwd, def.lair_object_id),
             regeneration_time: None,
+            decay: None,
         });
         let lair = self.lairs.get_mut(&room)?;
         lair.beds.insert(tile, bed);
