@@ -403,7 +403,7 @@ impl World {
                             creature.dig_work = None;
                             creature.ai_state = None;
                             creature.possessed_movement = Some(
-                                super::possessed::PossessedMovement::new(
+                                super::creatures::PossessedMovement::new(
                                     [0.0, 0.0],
                                     creature.pose.rotation,
                                     0.0,
