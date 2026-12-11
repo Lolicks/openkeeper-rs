@@ -1328,14 +1328,7 @@ impl HudValues {
     /// тестов и интегратора.
     pub fn from_world(world: &World, kwd: &KwdFile, player_id: u8) -> Option<Self> {
         let keeper = world.keeper(player_id)?;
-        let pay_day_cost = world
-            .creatures()
-            .filter(|(_, creature)| {
-                creature.owner_id == player_id
-                    && !creature.is_imprisoned()
-                    && !creature.is_tortured()
-            })
-            .fold(0i32, |sum, (_, creature)| sum.wrapping_add(creature.pay()));
+        let pay_day_cost = world.pay_day_cost(player_id);
         let pay_day_clock = world.pay_day_clock(player_id).map(|(time_left, period)| {
             PayDayClock { time_left, period, cost: pay_day_cost }
         });
@@ -1362,14 +1355,7 @@ impl HudValues {
     /// не собираются — это дешёвый путь для каждого кадра.
     pub fn panel_from_world(world: &World, player_id: u8) -> Option<Self> {
         let keeper = world.keeper(player_id)?;
-        let pay_day_cost = world
-            .creatures()
-            .filter(|(_, creature)| {
-                creature.owner_id == player_id
-                    && !creature.is_imprisoned()
-                    && !creature.is_tortured()
-            })
-            .fold(0i32, |sum, (_, creature)| sum.wrapping_add(creature.pay()));
+        let pay_day_cost = world.pay_day_cost(player_id);
         let pay_day_clock = world.pay_day_clock(player_id).map(|(time_left, period)| {
             PayDayClock { time_left, period, cost: pay_day_cost }
         });

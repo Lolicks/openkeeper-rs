@@ -27,9 +27,12 @@
 //! копят долг и не хранят `CreaturePay`: в Java сущность удаляется целиком,
 //! вместе с компонентом (E19).
 //!
-//! Не перенесено: пропуск дня выплаты для пришедших позже `PAY_DAY_CUT_OFF_TIME_SECONDS`
-//! до него (`skipPayDayIfTooLate`: существа в Rust посреди игры не
-//! появляются), пленники и пытаемые (их тоже нет), `payDayNow`.
+//! Пропуск дня выплаты для пришедших позже `PAY_DAY_CUT_OFF_TIME_SECONDS`
+//! до него перенесён (`skipPayDayIfTooLate`): новорождённое существо
+//! получает `CreaturePay` с `skip_next_pay_day`, ближайшая выплата его
+//! пропускает и флаг гаснет (`addWage`). Пленники и пытаемые жалованья не
+//! получают (`isPaid`) и не входят в стоимость дня выплаты для HUD
+//! (`getPayDayCost` → [`World::pay_day_cost`]). `payDayNow` тоже перенесён.
 //!
 //! Часы для HUD (`PayDayClock`) отдаёт [`World::pay_day_clock`]: остаток и
 //! период в целых секундах, как `PayDaySystem.updatePayDayClocks`.
@@ -50,8 +53,7 @@ use crate::player_stats::PlayerStatsControl;
 /// `CreaturePay.MAX_COLLECTION_ATTEMPTS`: сколько походов впустую до следующего дня выплаты.
 pub const MAX_COLLECTION_ATTEMPTS: i32 = 2;
 
-/// Порт компонента `CreaturePay`: долг существа. Флаг `skipNextPayDay`
-/// не перенесён вместе с `skipPayDayIfTooLate`.
+/// Порт компонента `CreaturePay`: долг существа.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CreaturePay {
     pub unpaid: i32,
@@ -59,6 +61,11 @@ pub struct CreaturePay {
     pub attempts: i32,
     /// Раньше этого времени существо за деньгами не идёт.
     pub next_attempt_time: f64,
+    /// `skipNextPayDay`: ставиться только в `skipPayDayIfTooLate`
+    /// (новорождённое существо ближе отсечки ко дню выплаты); ближайший
+    /// день выплаты пропускает его и гасит флаг. Все прочие записи
+    /// компонента в Java пишут `false`.
+    pub skip_next_pay_day: bool,
 }
 
 /// Порт задачи `CollectPay`: забрать жалованье из сокровищницы.
@@ -89,6 +96,11 @@ pub(super) struct PayDays {
     now: f64,
     /// `IPlayerController.getStatsControl` хранителей.
     stats: BTreeMap<u8, PlayerStatsControl>,
+    /// Индексы существ, созданных со времени прошлого такта `tick_pay_day`
+    /// (`EntitySet.getAddedEntities` в Java): `skipPayDayIfTooLate`
+    /// смотрит только на них. Заполняет `note_payday_added`
+    /// (`push_creature` — единая точка создания существ).
+    added: Vec<usize>,
     /// `InHand.startTime` для `CreatureMoodSystem.applyInHandAnger`: когда
     /// существо подняли в руку. Карта мира, а не компонент существа, потому
     /// что `WorldCreature` ведётся другим модулем.
@@ -146,10 +158,82 @@ impl World {
             .map_or(0, |stats| stats.slap_count(creature_id))
     }
 
+    /// Отметить только что созданное существо для ближайшего
+    /// `skipPayDayIfTooLate` (аналог `getAddedEntities`). Вызывается из
+    /// `push_creature` — единой точки создания существ (загрузка уровня
+    /// и внутренний спавн). На первом такте часы выплаты ещё не запущены,
+    /// поэтому загруженные существа отсечкой не затрагиваются, как в Java.
+    pub(super) fn note_payday_added(&mut self, id: WorldCreatureId) {
+        self.pay_days.added.push(id.0);
+    }
+
+    /// `PayDaySystem.getPayDayCost`: жалованья существ хранителя, которым
+    /// платят в ближайший день выплаты: свой хранитель, не пленник и не
+    /// пытаемый (`isPaid`), без `skipNextPayDay`. Удалённые сущности в
+    /// Java отсутствуют, в Rust их отрезает итератор `creatures()`.
+    pub fn pay_day_cost(&self, player_id: u8) -> i32 {
+        self.creatures()
+            .filter(|(_, creature)| {
+                creature.owner_id == player_id
+                    && !creature.imprisoned
+                    && !creature.tortured
+                    && !creature.creature_pay.is_some_and(|pay| pay.skip_next_pay_day)
+            })
+            .fold(0i32, |sum, (_, creature)| sum.wrapping_add(creature.pay))
+    }
+
+    /// `PayDaySystem.payDayNow`: ближайший день выплаты — на следующем
+    /// такте. До запуска часов хранителя ничего не делает
+    /// (`nextPayDays.replace` по отсутствующему ключу).
+    pub fn pay_day_now(&mut self, player_id: u8) {
+        if let Some(next) = self.pay_days.next.get_mut(&player_id) {
+            *next = 0.0;
+        }
+    }
+
+    /// `PayDaySystem.skipPayDayIfTooLate`: новорождённое существо, до
+    /// дня выплаты которого осталось меньше отсечки
+    /// (`PAY_DAY_CUT_OFF_TIME_SECONDS`, в «тиках» оригинала: значение /
+    /// `ticksPerSec`), получает пустой долг с `skip_next_pay_day` —
+    /// ближайшую выплату оно пропустит. Отсечка применяется только
+    /// когда `CreaturePay` у существа ещё нет (условие `pay == null`).
+    fn skip_payday_if_too_late(&mut self, kwd: &KwdFile, time: f64) {
+        let added = std::mem::take(&mut self.pay_days.added);
+        if added.is_empty() {
+            return;
+        }
+        let ticks_per_sec =
+            f64::from(kwd.level.as_ref().map_or(30, |level| level.ticks_per_sec).max(1));
+        let cut_off = misc_value(kwd, MiscType::PayDayCutOffTimeSeconds) / ticks_per_sec;
+        for index in added {
+            let Some(creature) = self.creatures.get(index) else { continue };
+            if creature.removed || creature.creature_pay.is_some() {
+                continue;
+            }
+            let owner_id = creature.owner_id;
+            if self
+                .pay_days
+                .next
+                .get(&owner_id)
+                .is_some_and(|&next| next - time < cut_off)
+            {
+                self.creatures[index].creature_pay = Some(CreaturePay {
+                    unpaid: 0,
+                    attempts: 0,
+                    next_attempt_time: 0.0,
+                    skip_next_pay_day: true,
+                });
+            }
+        }
+    }
+
     /// `PayDaySystem.processTick`: хранители по возрастанию id (`HashMap<Short>`).
     pub(super) fn tick_pay_day(&mut self, kwd: &KwdFile, time: f64) {
         self.pay_days.now = time;
         self.drop_removed_creature_pay();
+        // Java `processTick`: сначала отсечка для только что добавленных
+        // существ, затем часы и выплаты хранителей.
+        self.skip_payday_if_too_late(kwd, time);
         let mut keepers: Vec<u8> =
             self.players.iter().copied().filter(|&id| i16::from(id) >= KEEPER1_ID).collect();
         keepers.sort_unstable();
@@ -216,8 +300,9 @@ impl World {
     }
 
     /// `payDay`: жалованье всем существам хранителя, включая рабочих и,
-    /// как в оригинале, трупы; но не удалённым и не удержанным Призывом к
-    /// оружию (`isHeldByCallToArms`). Затем отметка в статистике и следующий
+    /// как в оригинале, трупы; но не удалённым, не пленникам и не
+    /// пытаемым (`isPaid`) и не удержанным Призывом к оружию
+    /// (`isHeldByCallToArms`). Затем отметка в статистике и следующий
     /// день.
     fn pay_day(&mut self, kwd: &KwdFile, keeper: u8, time: f64) {
         self.drop_removed_creature_pay();
@@ -226,17 +311,35 @@ impl World {
                 let creature = &self.creatures[index];
                 creature.owner_id == keeper
                     && !creature.removed
+                    && !creature.imprisoned
+                    && !creature.tortured
                     && !super::mood::is_held_by_call_to_arms(self, creature)
             };
             if !paid {
                 continue;
             }
-            // addWage → setPay(unpaid + pay, 0, gameTime); Java удаляет
-            // компонент, когда долга не осталось (E20).
             let creature = &mut self.creatures[index];
-            let unpaid = creature.creature_pay.map_or(0, |pay| pay.unpaid) + creature.pay;
-            creature.creature_pay =
-                (unpaid > 0).then_some(CreaturePay { unpaid, attempts: 0, next_attempt_time: time });
+            // addWage: с `skipNextPayDay` жалованье пропускается, долг и
+            // попытки сбрасываются (setPay(unpaid, 0, gameTime)), флаг
+            // гаснет; без него — setPay(unpaid + pay, 0, gameTime). Java
+            // удаляет компонент, когда долга не осталось (E20).
+            if let Some(pay) = creature.creature_pay.filter(|pay| pay.skip_next_pay_day) {
+                let unpaid = pay.unpaid;
+                creature.creature_pay = (unpaid > 0).then_some(CreaturePay {
+                    unpaid,
+                    attempts: 0,
+                    next_attempt_time: time,
+                    skip_next_pay_day: false,
+                });
+            } else {
+                let unpaid = creature.creature_pay.map_or(0, |pay| pay.unpaid) + creature.pay;
+                creature.creature_pay = (unpaid > 0).then_some(CreaturePay {
+                    unpaid,
+                    attempts: 0,
+                    next_attempt_time: time,
+                    skip_next_pay_day: false,
+                });
+            }
         }
         self.pay_days.stats.entry(keeper).or_default().pay_day();
         let frequency = misc_value(kwd, MiscType::PayDayFrequencySeconds);
@@ -261,7 +364,12 @@ impl World {
         }
         let delay = misc_value(kwd, MiscType::DelayBeforePayReevaluationSeconds);
         self.creatures[id.0].creature_pay =
-            Some(CreaturePay { unpaid: pay.unpaid, attempts: pay.attempts + 1, next_attempt_time: time + delay });
+            Some(CreaturePay {
+                unpaid: pay.unpaid,
+                attempts: pay.attempts + 1,
+                next_attempt_time: time + delay,
+                skip_next_pay_day: false,
+            });
         false
     }
 
@@ -403,6 +511,8 @@ impl World {
                 unpaid,
                 attempts: if collected > 0 { pay.attempts } else { pay.attempts + 1 },
                 next_attempt_time: pay.next_attempt_time,
+                // CollectPay в Java всегда пишет `skipNextPayDay = false`.
+                skip_next_pay_day: false,
             });
             if collected > 1 {
                 creature.gold = (creature.gold + collected / 2).min(creature.max_gold);
@@ -523,7 +633,7 @@ mod tests {
         let removed = WorldCreatureId(1);
         world.creatures[removed.0].removed = true;
         world.creatures[removed.0].creature_pay =
-            Some(CreaturePay { unpaid: 7, attempts: 0, next_attempt_time: 0.0 });
+            Some(CreaturePay { unpaid: 7, attempts: 0, next_attempt_time: 0.0, skip_next_pay_day: false });
         world.creatures[removed.0].mood = Some(CreatureMood::default());
 
         world.pay_day(&kwd, OWNER, 10.0);
@@ -541,7 +651,7 @@ mod tests {
         let id = WorldCreatureId(0);
         world.creatures[id.0].removed = true;
         world.creatures[id.0].creature_pay =
-            Some(CreaturePay { unpaid: 9, attempts: 1, next_attempt_time: 5.0 });
+            Some(CreaturePay { unpaid: 9, attempts: 1, next_attempt_time: 5.0, skip_next_pay_day: false });
 
         world.tick_pay_day(&kwd, 1.0);
 
@@ -556,7 +666,7 @@ mod tests {
         let id = WorldCreatureId(0);
         world.creatures[id.0].pay = 0;
         world.creatures[id.0].creature_pay =
-            Some(CreaturePay { unpaid: 0, attempts: 1, next_attempt_time: 0.0 });
+            Some(CreaturePay { unpaid: 0, attempts: 1, next_attempt_time: 0.0, skip_next_pay_day: false });
 
         world.pay_day(&kwd, OWNER, 10.0);
 
@@ -571,7 +681,7 @@ mod tests {
         let id = WorldCreatureId(0);
         world.banners.push(Some(up_banner(OWNER)));
         world.creatures[id.0].creature_pay =
-            Some(CreaturePay { unpaid: 5, attempts: 0, next_attempt_time: 0.0 });
+            Some(CreaturePay { unpaid: 5, attempts: 0, next_attempt_time: 0.0, skip_next_pay_day: false });
 
         world.pay_day(&kwd, OWNER, 10.0);
         assert_eq!(world.creatures[id.0].creature_pay.map(|pay| pay.unpaid), Some(5));
@@ -595,7 +705,7 @@ mod tests {
         let id = WorldCreatureId(0);
         world.creatures[id.0].ai_state = Some(AiState::CallToArms);
         world.creatures[id.0].creature_pay =
-            Some(CreaturePay { unpaid: 5, attempts: 0, next_attempt_time: 0.0 });
+            Some(CreaturePay { unpaid: 5, attempts: 0, next_attempt_time: 0.0, skip_next_pay_day: false });
         let days_before = world.pay_days(OWNER);
 
         world.pay_day(&kwd, OWNER, 10.0);
@@ -619,5 +729,113 @@ mod tests {
 
         assert_eq!(world.pay_day_clock(OWNER), Some((50, 100)));
         assert_eq!(world.pay_day_clock(4), None);
+    }
+
+    fn set_misc(kwd: &mut KwdFile, kind: ok_assets::kwd::variables::MiscType, value: f32) {
+        let id = kind.value();
+        kwd.vars.variables.insert(
+            id,
+            ok_assets::kwd::variables::MiscVariable {
+                variable_id: id,
+                value,
+                ..ok_assets::kwd::variables::MiscVariable::default()
+            },
+        );
+    }
+
+    /// Часы выплаты: первая через 100 с, дальше каждые 100 с, отсечка
+    /// `120 / 30 tps = 4` с до дня выплаты (как `PAY_DAY_CUT_OFF_TIME_SECONDS`).
+    fn clock_fixture() -> (KwdFile, World) {
+        let (mut kwd, world) = fixture(&[(3, 2, 2)]);
+        set_misc(&mut kwd, ok_assets::kwd::variables::MiscType::TimeBeforeFirstPayDaySeconds, 100.0);
+        set_misc(&mut kwd, ok_assets::kwd::variables::MiscType::PayDayFrequencySeconds, 100.0);
+        set_misc(&mut kwd, ok_assets::kwd::variables::MiscType::PayDayCutOffTimeSeconds, 120.0);
+        (kwd, world)
+    }
+
+    /// `skipPayDayIfTooLate`: существо, созданное ближе 4 с до дня
+    /// выплаты, день пропускает (флаг гаснет, долга нет), а со следующего
+    /// дня выплаты получает жалованье как все.
+    #[test]
+    fn spawned_too_late_skips_next_pay_day() {
+        let (kwd, mut world) = clock_fixture();
+        let veteran = WorldCreatureId(0);
+        world.tick_pay_day(&kwd, 0.0);
+        assert_eq!(world.creatures[veteran.0].creature_pay, None);
+
+        let recruit = world.spawn_creature(&kwd, 1, OWNER, [4.0, 4.0], 1).expect("spawn");
+        world.tick_pay_day(&kwd, 97.0);
+        assert_eq!(
+            world.creatures[recruit.0].creature_pay,
+            Some(CreaturePay { unpaid: 0, attempts: 0, next_attempt_time: 0.0, skip_next_pay_day: true })
+        );
+        // В стоимость ближайшего дня выплаты новичок не входит.
+        assert_eq!(world.pay_day_cost(OWNER), 10);
+
+        world.tick_pay_day(&kwd, 100.0);
+        assert_eq!(world.creatures[veteran.0].creature_pay.map(|pay| pay.unpaid), Some(10));
+        assert_eq!(world.creatures[recruit.0].creature_pay, None);
+
+        world.tick_pay_day(&kwd, 200.0);
+        assert_eq!(
+            world.creatures[recruit.0].creature_pay,
+            Some(CreaturePay { unpaid: 10, attempts: 0, next_attempt_time: 200.0, skip_next_pay_day: false })
+        );
+    }
+
+    /// Граница отсечки строгая (`<` в Java): ровно за 4 с до дня выплаты
+    /// существо ещё получает жалованье на нём.
+    #[test]
+    fn spawned_at_cut_off_boundary_is_paid() {
+        let (kwd, mut world) = clock_fixture();
+        world.tick_pay_day(&kwd, 0.0);
+        let recruit = world.spawn_creature(&kwd, 1, OWNER, [4.0, 4.0], 1).expect("spawn");
+
+        world.tick_pay_day(&kwd, 96.0);
+        assert_eq!(world.creatures[recruit.0].creature_pay, None);
+
+        world.tick_pay_day(&kwd, 100.0);
+        assert_eq!(world.creatures[recruit.0].creature_pay.map(|pay| pay.unpaid), Some(10));
+    }
+
+    /// `isPaid`: пленник и пытаемый жалованья не получают и в стоимость
+    /// дня выплаты не входят; с `skipNextPayDay` — тоже не входит.
+    #[test]
+    fn imprisoned_and_tortured_get_no_wage_or_cost() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2), (3, 3, 3)]);
+        let prisoner = WorldCreatureId(0);
+        let tortured = WorldCreatureId(1);
+        world.creatures[prisoner.0].imprisoned = true;
+        world.creatures[tortured.0].tortured = true;
+        assert_eq!(world.pay_day_cost(OWNER), 0);
+
+        world.pay_day(&kwd, OWNER, 10.0);
+        assert_eq!(world.creatures[prisoner.0].creature_pay, None);
+        assert_eq!(world.creatures[tortured.0].creature_pay, None);
+
+        world.creatures[prisoner.0].imprisoned = false;
+        assert_eq!(world.pay_day_cost(OWNER), 10);
+        world.creatures[prisoner.0].creature_pay =
+            Some(CreaturePay { unpaid: 0, attempts: 0, next_attempt_time: 0.0, skip_next_pay_day: true });
+        assert_eq!(world.pay_day_cost(OWNER), 0);
+    }
+
+    /// `payDayNow`: выплата на следующем такте, дальше — по частоте;
+    /// для хранителя без запущенных часов — no-op, как `replace` в Java.
+    #[test]
+    fn pay_day_now_brings_pay_day_forward() {
+        let (kwd, mut world) = clock_fixture();
+        let id = WorldCreatureId(0);
+        world.tick_pay_day(&kwd, 0.0);
+        assert_eq!(world.pay_day_clock(OWNER), Some((100, 100)));
+
+        world.pay_day_now(4);
+        assert_eq!(world.pay_day_clock(4), None);
+
+        world.pay_day_now(OWNER);
+        world.tick_pay_day(&kwd, 1.0);
+        assert_eq!(world.creatures[id.0].creature_pay.map(|pay| pay.unpaid), Some(10));
+        assert_eq!(world.pay_days(OWNER), 1);
+        assert_eq!(world.pay_day_clock(OWNER), Some((100, 100)));
     }
 }

@@ -810,6 +810,9 @@ impl World {
                 attack_door: None,
                 back_off: None,
             });
+        // `PayDaySystem.skipPayDayIfTooLate` смотрит только на существ,
+        // добавленных с прошлого такта (Java `getAddedEntities`).
+        self.note_payday_added(id);
         id
     }
 
