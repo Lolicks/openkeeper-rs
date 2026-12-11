@@ -577,6 +577,8 @@ impl World {
 
         // `CasinoController.remove`: переключатель и колёса рулетки.
         self.remove_casino_objects(room_index);
+        // `RoomPrisonerControl.destroy`: пленники тюрьмы на свободе.
+        self.remove_prison(room_index);
         // `removeSoldRoomInstances` → `removeRoomInstance` и
         // `RoomGoldControl.destroy` (золото комнаты).
         self.detach_gold_room(kwd, room_index, true);

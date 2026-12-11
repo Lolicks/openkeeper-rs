@@ -310,7 +310,7 @@ impl World {
 
     /// Места под кровать (`getAvailableCoordinates`): доступные тайлы комнаты
     /// без кровати; у заполненного логова мест нет.
-    fn lair_spots(&self, kwd: &KwdFile, room: u32) -> Vec<Point> {
+    pub(super) fn lair_spots(&self, kwd: &KwdFile, room: u32) -> Vec<Point> {
         let lair = &self.lairs[&room];
         if lair.is_full_capacity() {
             return Vec::new();
@@ -551,7 +551,7 @@ impl World {
     /// продолжает вести спящего по старому пути, как в оригинале. Ошибка
     /// оригинала: агент `MovementSystem` держит свою позицию и на следующем
     /// шаге перетирает телепорт, спящий съезжает с кровати (см. `Steering`).
-    fn sleep(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+    pub(super) fn sleep(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
         let bed = self.creatures[id.0]
             .sleep
             .and_then(|sleep| sleep.lair)

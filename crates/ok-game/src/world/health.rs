@@ -217,9 +217,15 @@ impl World {
             let Some(health) = creature.health else { continue };
             if let Some(since) = creature.unconscious_since {
                 // Без сознания ничто не ранит и не лечит, и идёт отсчёт до
-                // смерти. Вынос раненого (`HauledBy`) его не останавливает:
-                // переноски в Rust нет
+                // смерти. Пока существо тащат (`HauledBy`), отсчёт стоит
+                // (DKII.EXE 0x4599D0).
                 creature.damage = None;
+                if creature.hauled_by.is_some() {
+                    if let Some(since) = creature.unconscious_since.as_mut() {
+                        *since += f64::from(tpf);
+                    }
+                    continue;
+                }
                 if elapsed - since >= time_to_death {
                     self.process_death(kwd, id);
                 } else if health.current > 0 {
@@ -567,6 +573,22 @@ impl World {
                 creature.removed = true;
             }
         }
+    }
+
+    /// `CreatureController.wakeUp`: проснуться с оставшимся здоровьем
+    /// (в Rust `health.current` у без сознания — оставшиеся такты
+    /// умирания, как `START_AS_DYING` в оригинале).
+    pub(super) fn wake_up_creature(&mut self, id: WorldCreatureId) {
+        let creature = &mut self.creatures[id.0];
+        if creature.condition != CreatureCondition::Unconscious {
+            return;
+        }
+        if let Some(health) = creature.health.as_mut() {
+            health.current = health.current.clamp(1, health.maximum.max(1));
+        }
+        creature.unconscious_since = None;
+        creature.condition = CreatureCondition::Mobile;
+        creature.ai_state = None;
     }
 
     /// `processUnconscious` / `CreatureState.UNCONSCIOUS.enter`: цель атаки

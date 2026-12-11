@@ -174,6 +174,10 @@ impl World {
         self.tick_loose_objects(kwd);
         // GameLoopManager: HaulingSystem сразу после LooseObjectSystem.
         self.tick_hauling();
+        // PrisonOvercrowdingSystem и регистрация брошенных пленников:
+        // в оригинале — отдельный такт после HaulingSystem по списку
+        // систем (бросок делается при вселении в `store_prisoner`).
+        self.tick_prisons(kwd);
         self.assign_diggers(kwd, unemployed, time, rng);
         // GameLoopManager: TrapSystem и ShotSystem после TaskManager;
         // FreezeSystem — между ними.

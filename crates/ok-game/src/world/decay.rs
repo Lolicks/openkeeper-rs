@@ -329,6 +329,8 @@ impl World {
     fn remove_room_instance(&mut self, kwd: &KwdFile, room_index: u32) {
         // `CasinoController.remove`: переключатель и колёса рулетки.
         self.remove_casino_objects(room_index);
+        // `RoomPrisonerControl.destroy`: пленники тюрьмы на свободе.
+        self.remove_prison(room_index);
         // `removeRoomInstances` снимает `roomId` с тайлов и сигналит комнате.
         self.detach_gold_room(kwd, room_index, true);
     }

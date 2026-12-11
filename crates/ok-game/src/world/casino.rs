@@ -35,7 +35,7 @@ use super::events::{GameEvent, GameEventType};
 use super::mood::{REASON_GENERAL, REASON_NO_WORK, REASON_OTHER};
 use super::pay::misc_value;
 use super::research_work::AiState;
-use super::{World, WorldCreatureId};
+use super::{World, WorldCreatureId, WorldObjectId};
 
 /// Комната Казино (id 15).
 pub(super) const CASINO_ROOM_ID: u8 = 15;

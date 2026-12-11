@@ -77,6 +77,8 @@ pub use mood::{
 mod mood_work;
 pub use mood_work::{MoodTask, MoodWork};
 mod pay;
+mod prison;
+pub use prison::PrisonStorage;
 mod treasury;
 pub use treasury::Treasury;
 pub use pay::{CreaturePay, PayWork, MAX_COLLECTION_ATTEMPTS};
@@ -870,6 +872,8 @@ pub struct World {
     battles: Vec<battles::Battle>,
     /// Состояния Казино по номеру комнаты (`Casino` на комнате).
     casinos: BTreeMap<u32, casino::CasinoRoom>,
+    /// Порт `RoomPrisonerControl`: пленники по комнатам тюрем.
+    prisons: BTreeMap<u32, prison::PrisonStorage>,
     /// Порт `CasinoDisco`: начало дискотеки по номеру комнаты.
     casino_discos: BTreeMap<u32, f64>,
     /// Порт `Spin`: конец вращения объекта (`SpinSystem`).
@@ -1023,6 +1027,7 @@ impl World {
             battles: Vec::new(),
             next_battle_id: 1,
             casinos: BTreeMap::new(),
+            prisons: BTreeMap::new(),
             casino_discos: BTreeMap::new(),
             spinning: BTreeMap::new(),
         };

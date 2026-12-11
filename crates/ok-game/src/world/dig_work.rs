@@ -87,7 +87,7 @@ pub(super) enum BlueprintRef {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HaulPhase {
+pub(super) enum HaulPhase {
     Fetch,
     Deliver,
 }
@@ -105,6 +105,19 @@ pub(super) enum HaulWork {
     },
     Corpse {
         corpse: WorldCreatureId,
+        spot: Option<Point>,
+        phase: HaulPhase,
+    },
+    /// `CaptureEnemyCreatureTask`: унести врага без сознания в тюрьму.
+    Capture {
+        target: WorldCreatureId,
+        spot: Option<(u32, Point)>,
+        phase: HaulPhase,
+    },
+    /// `RescueCreatureTask` + `CarryCreatureToLairTask`: унести своё
+    /// существо без сознания в логово (рабочего — просто разбудить).
+    Rescue {
+        target: WorldCreatureId,
         spot: Option<Point>,
         phase: HaulPhase,
     },
@@ -770,7 +783,9 @@ impl World {
             let Some(hauler) = creature.hauled_by else { continue };
             let valid = self.creatures.get(hauler.0).is_some_and(|hauler_creature| {
                 !hauler_creature.removed
-                    && matches!(hauler_creature.haul_work, Some(HaulWork::Corpse { corpse, .. }) if corpse.0 == index)
+                    && (matches!(hauler_creature.haul_work, Some(HaulWork::Corpse { corpse, .. }) if corpse.0 == index)
+                        || matches!(hauler_creature.haul_work, Some(HaulWork::Capture { target, .. }) if target.0 == index)
+                        || matches!(hauler_creature.haul_work, Some(HaulWork::Rescue { target, .. }) if target.0 == index))
             });
             if valid {
                 corpse_moves.push((index, self.creatures[hauler.0].pose.position));
@@ -827,6 +842,12 @@ impl World {
             }
             HaulWork::Corpse { corpse, spot, phase } => {
                 self.haul_corpse_update(kwd, id, corpse, spot, phase, time, rng)
+            }
+            HaulWork::Capture { target, spot, phase } => {
+                self.haul_capture_update(kwd, id, target, spot, phase, time, rng)
+            }
+            HaulWork::Rescue { target, spot, phase } => {
+                self.haul_rescue_update(kwd, id, target, spot, phase, time, rng)
             }
         }
     }
@@ -1056,6 +1077,226 @@ impl World {
         }
     }
 
+    /// `CaptureEnemyCreatureTask`: цель без сознания на своей земле,
+    /// тюрьма не полна; в пути тащит в тюрьму, там — пленник.
+    #[allow(clippy::too_many_arguments)]
+    fn haul_capture_update(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        target: WorldCreatureId,
+        spot: Option<(u32, Point)>,
+        phase: HaulPhase,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) -> bool {
+        let owner = self.creatures[id.0].owner_id;
+        let target_state = self.creatures.get(target.0).and_then(|creature| {
+            (!creature.removed
+                && creature.condition == CreatureCondition::Unconscious
+                && creature.hauled_by.is_none_or(|hauler| hauler == id))
+            .then_some((
+                creature.hauled_by,
+                creature.imprisoned,
+                position_tile(creature.pose.position),
+            ))
+        });
+        let Some((hauled_by, imprisoned, Some(target_tile))) = target_state else {
+            return true;
+        };
+        if imprisoned {
+            return true;
+        }
+        // Цель должна лежать на земле рабочего.
+        if self.tile(target_tile.0, target_tile.1).map_or(true, |t| t.owner_id != owner) {
+            return true;
+        }
+        match phase {
+            HaulPhase::Fetch => {
+                let creature = &self.creatures[id.0];
+                let at_target = creature.stopped_or_at_walk_end()
+                    && distance_squared(creature.pose.position, center(target_tile)) < 0.5;
+                if at_target {
+                    let Some(spot) = self.prison_spot(kwd, id, owner, rng) else {
+                        return true;
+                    };
+                    self.creatures[target.0].hauled_by = Some(id);
+                    self.creatures[id.0].haul_work = Some(HaulWork::Capture {
+                        target,
+                        spot: Some(spot),
+                        phase: HaulPhase::Deliver,
+                    });
+                    let order = self.navigate_creature_to_work(
+                        kwd,
+                        id,
+                        center(spot.1),
+                        None,
+                        Some(spot.1),
+                        time,
+                    );
+                    return order == CreatureOrder::Unreachable;
+                }
+                if creature.stopped_or_at_walk_end() {
+                    let order = self.navigate_creature_to_work(
+                        kwd,
+                        id,
+                        center(target_tile),
+                        None,
+                        Some(target_tile),
+                        time,
+                    );
+                    return order == CreatureOrder::Unreachable;
+                }
+                false
+            }
+            HaulPhase::Deliver => {
+                if hauled_by != Some(id) {
+                    return true;
+                }
+                let Some((room_index, spot)) = spot else { return true };
+                let creature = &self.creatures[id.0];
+                let at_target = creature.stopped_or_at_walk_end()
+                    && distance_squared(creature.pose.position, center(spot)) < 0.5;
+                if at_target {
+                    self.store_prisoner(kwd, room_index, target, spot);
+                    return true;
+                }
+                if creature.stopped_or_at_walk_end() {
+                    let order = self.navigate_creature_to_work(
+                        kwd,
+                        id,
+                        center(spot),
+                        None,
+                        Some(spot),
+                        time,
+                    );
+                    return order == CreatureOrder::Unreachable;
+                }
+                false
+            }
+        }
+    }
+
+    /// `RescueCreatureTask` + `CarryCreatureToLairTask`: своё существо
+    /// без сознания на своей земле — рабочего разбудить на месте,
+    /// остальных унести в логово (там спит или просыпается).
+    #[allow(clippy::too_many_arguments)]
+    fn haul_rescue_update(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        target: WorldCreatureId,
+        spot: Option<Point>,
+        phase: HaulPhase,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) -> bool {
+        let owner = self.creatures[id.0].owner_id;
+        let target_state = self.creatures.get(target.0).and_then(|creature| {
+            (!creature.removed
+                && creature.condition == CreatureCondition::Unconscious
+                && creature.recuperating.is_none()
+                && creature.hauled_by.is_none_or(|hauler| hauler == id))
+            .then_some((
+                creature.hauled_by,
+                creature.worker,
+                position_tile(creature.pose.position),
+            ))
+        });
+        let Some((hauled_by, target_worker, Some(target_tile))) = target_state else {
+            return true;
+        };
+        if self.tile(target_tile.0, target_tile.1).map_or(true, |t| t.owner_id != owner) {
+            return true;
+        }
+        match phase {
+            HaulPhase::Fetch => {
+                let creature = &self.creatures[id.0];
+                let at_target = creature.stopped_or_at_walk_end()
+                    && distance_squared(creature.pose.position, center(target_tile)) < 0.5;
+                if at_target {
+                    // Рабочий поднимается сам (`wakeUp` + выход из задачи).
+                    if target_worker {
+                        self.wake_up_creature(target);
+                        return true;
+                    }
+                    let Some(spot) = self.rescue_lair_spot(kwd, target) else {
+                        return true;
+                    };
+                    self.creatures[target.0].hauled_by = Some(id);
+                    self.creatures[id.0].haul_work = Some(HaulWork::Rescue {
+                        target,
+                        spot: Some(spot),
+                        phase: HaulPhase::Deliver,
+                    });
+                    let order = self.navigate_creature_to_work(
+                        kwd,
+                        id,
+                        center(spot),
+                        None,
+                        Some(spot),
+                        time,
+                    );
+                    return order == CreatureOrder::Unreachable;
+                }
+                if creature.stopped_or_at_walk_end() {
+                    let order = self.navigate_creature_to_work(
+                        kwd,
+                        id,
+                        center(target_tile),
+                        None,
+                        Some(target_tile),
+                        time,
+                    );
+                    return order == CreatureOrder::Unreachable;
+                }
+                false
+            }
+            HaulPhase::Deliver => {
+                if hauled_by != Some(id) {
+                    return true;
+                }
+                let Some(spot) = spot else { return true };
+                let creature = &self.creatures[id.0];
+                let at_target = creature.stopped_or_at_walk_end()
+                    && distance_squared(creature.pose.position, center(spot)) < 0.5;
+                if !at_target {
+                    if creature.stopped_or_at_walk_end() {
+                        let order = self.navigate_creature_to_work(
+                            kwd,
+                            id,
+                            center(spot),
+                            None,
+                            Some(spot),
+                            time,
+                        );
+                        return order == CreatureOrder::Unreachable;
+                    }
+                    return false;
+                }
+                self.creatures[target.0].hauled_by = None;
+                // `CarryCreatureToLairTask.executeTask`: со своим
+                // логовом — спать на кровати, без — проснуться здесь.
+                let has_lair = self.lair_location(target).is_some();
+                if has_lair {
+                    self.creatures[target.0].condition = CreatureCondition::Mobile;
+                    self.creatures[target.0].unconscious_since = None;
+                    if let Some(def) = kwd
+                        .creatures
+                        .as_ref()
+                        .and_then(|defs| defs.get(&self.creatures[target.0].creature_id))
+                        .cloned()
+                    {
+                        self.sleep(kwd, target, &def, time, rng);
+                    }
+                } else {
+                    self.wake_up_creature(target);
+                }
+                true
+            }
+        }
+    }
+
     /// Свободное место Кладбища для рабочего (`assignClosestRoomTask`
     /// для `CORPSE`): ближайшая комната с местом, случайный свободный
     /// достижимый внутренний тайл.
@@ -1269,6 +1510,49 @@ impl World {
                     },
                     tile,
                 );
+            }
+
+            // Захват врагов и спасение своих (`CaptureEnemyCreatureTask` /
+            // `RescueCreatureTask`, приоритет очереди 100).
+            for (index, creature) in self.creatures.iter().enumerate() {
+                if creature.removed
+                    || creature.condition != CreatureCondition::Unconscious
+                    || creature.hauled_by.is_some()
+                {
+                    continue;
+                }
+                let Some(tile) = position_tile(creature.pose.position) else { continue };
+                if self.tile(tile.0, tile.1).map_or(true, |t| t.owner_id != owner) {
+                    continue;
+                }
+                if !pathfinder.is_reachable(start, tile) {
+                    continue;
+                }
+                let target = WorldCreatureId(index);
+                if creature.owner_id == owner {
+                    if creature.recuperating.is_some()
+                        || self.rescue_lair_spot(kwd, target).is_none()
+                    {
+                        continue;
+                    }
+                    consider(
+                        &mut best,
+                        distance(start, tile) + 100,
+                        HaulWork::Rescue { target, spot: None, phase: HaulPhase::Fetch },
+                        tile,
+                    );
+                } else if self
+                    .keeper(owner)
+                    .is_some_and(|keeper| keeper.is_enemy(i16::from(creature.owner_id)))
+                    && self.any_prison_has_room(kwd, owner)
+                {
+                    consider(
+                        &mut best,
+                        distance(start, tile) + 100,
+                        HaulWork::Capture { target, spot: None, phase: HaulPhase::Fetch },
+                        tile,
+                    );
+                }
             }
 
             if let Some((_, work, tile)) = best {
