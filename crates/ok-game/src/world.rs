@@ -40,7 +40,7 @@ mod experience;
 mod hatchery;
 mod health;
 mod decay;
-pub use decay::{Decay, OBJECT_TIME_TO_LIVE};
+pub use decay::OBJECT_TIME_TO_LIVE;
 mod slap;
 pub use health::CreatureRecuperating;
 pub use hatchery::{Chicken, ChickenState, Hatchery};

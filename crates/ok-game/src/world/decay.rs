@@ -24,6 +24,8 @@
 //! `GameWorldController.destroyRoomTiles` (Java GameWorldController.java:
 //! 778-880).
 
+use ok_assets::kwd::catalog::room_flag;
+use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
@@ -159,7 +161,7 @@ impl World {
     /// Порт `WoodenBridgeDecaySystem` для одного тайла
     /// (`GameWorldController.buildRoomTiles`, Java GameWorldController.java:
     /// 541-544).
-    pub fn add_wooden_bridge_decay(&mut self, _kwd: &KwdFile, x: u16, y: u16) {
+    pub fn add_wooden_bridge_decay(&mut self, kwd: &KwdFile, x: u16, y: u16) {
         let lifetime = misc_value(kwd, MiscType::WoodBridgeLifeOnLavaSeconds);
         self.wooden_bridge_decay
             .insert((x, y), self.game_time + lifetime);
