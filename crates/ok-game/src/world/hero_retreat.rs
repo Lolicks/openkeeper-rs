@@ -544,7 +544,7 @@ mod tests {
         let chebyshev = i32::from(target.0)
             .abs_diff(12)
             .max(i32::from(target.1).abs_diff(12));
-        assert_eq!(chebyshev, OWN_LAND_WANDER_DISTANCE);
+        assert_eq!(chebyshev, OWN_LAND_WANDER_DISTANCE as u32);
 
         // Пока идёт — никуда не сворачивает и цель не меняет.
         world.hero_recuperating_update(&kwd, id, &def, 2.0, &mut rng);
