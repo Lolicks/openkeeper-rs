@@ -152,6 +152,15 @@ impl World {
         self.lairs.get(&room_index)
     }
 
+    /// Регистрация хранилища свежепостроенного Логова.
+    pub(super) fn register_lair_room(&mut self, room_index: u32) {
+        if let Some(room) = self.rooms.get(room_index as usize) {
+            let max_capacity = room.coordinates.len();
+            self.lairs
+                .insert(room_index, Lair { max_capacity, ..Lair::default() });
+        }
+    }
+
     /// `LairController.construct`: хранилище кроватей на все тайлы комнаты.
     pub(super) fn init_lairs(&mut self) {
         for (index, room) in self.rooms.iter().enumerate() {

@@ -2122,10 +2122,7 @@ impl World {
             return;
         };
         if room.room_id == super::lair::LAIR_ROOM_ID {
-            self.lairs.insert(
-                room_index,
-                super::lair::Lair { max_capacity: room.coordinates.len(), ..Default::default() },
-            );
+            self.register_lair_room(room_index);
         }
         if room.room_id == 1 {
             self.register_treasury_room(kwd, room_index);
