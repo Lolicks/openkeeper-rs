@@ -6,10 +6,10 @@
 //! (`flee`, `FleeDestinationFinder`), удар ближнего боя (`executeAttack`,
 //! `releaseMeleeHit`, `getMeleeDamageTaken`, `CombatRules`), а также
 //! состояния `FIGHT`, `FLEE`, `BACK_OFF` и `MELEE_ATTACK` (OpenKeeper,
-//! GPL-3.0-or-later).
+//! GPL-3.0-or-later). Цель-Сердце — `getTargetWhileAttackingHeart` и
+//! `DungeonHeartTarget` (атака вражеского Сердца с тайлов его комнаты).
 //!
-//! Не перенесены: цель-сердце (атака вражеского Сердца), заклинания и
-//! выстрелы существ
+//! Не перенесены: заклинания и выстрелы существ
 //! (`castCorpseSpell`, `castSupportSpell`, `CAST_SPELL`, дальние атакующие в
 //! `hasRoomForAttacker`), невидимость, пленники (тюрьма, пытки,
 //! Арена, в том числе её поправки урона), курица из заклинания, Призыв к
@@ -33,8 +33,8 @@ use super::pay::misc_value;
 use super::research_work::AiState;
 use super::surroundings::Sensed;
 use super::{
-    GameEvent, GameEventType, World, WorldCreature, WorldCreatureId, WorldDoorId,
-    NEUTRAL_PLAYER_ID,
+    GameEvent, GameEventType, World, WorldCreature, WorldCreatureId, WorldDoorId, WorldObjectId,
+    NEUTRAL_PLAYER_ID, OBJECT_HEART_ID,
 };
 use crate::movement::{position_tile, PlanePoint, Route, RouteRequest};
 use crate::navigation::{JavaRandom, PathFinder, Point};
@@ -51,6 +51,12 @@ const FLEE_DISTANCE: i32 = 7;
 const ROOM_DUNGEON_HEART_ID: u8 = 5;
 /// `HEART_THREAT_DISTANCE`: рядом с Сердцем угроза падает не более чем в 10 раз.
 const HEART_THREAT_DISTANCE: i32 = 10;
+/// `DungeonHeartTarget.PILLARS`: смещения Arch Pillars от центра Сердца.
+const HEART_PILLARS: [(f32, f32); 3] = [(0.0, -1.2), (-1.1, 0.6), (1.1, 0.6)];
+/// `DungeonHeartTarget.OBJECT_REACH`.
+const HEART_OBJECT_REACH: f32 = 0.5;
+/// `DungeonHeartTarget.RING_DISTANCE`.
+const HEART_RING_DISTANCE: i32 = 2;
 /// `NEAR_OWN_HEART_DISTANCE_SQUARED = 13 * WorldUtils.TILE_WIDTH²`; `TILE_WIDTH`
 /// равен 1 тайлу.
 const NEAR_OWN_HEART_DISTANCE_SQUARED: f32 = 13.0 * 13.0;
@@ -86,10 +92,32 @@ pub struct MeleeAttack {
 }
 
 /// Порт компонента `MeleeHit`: удар, который достигнет цели в `hit_time`.
+/// Ровно одно из полей `target`/`heart_target` задано: цель — существо или
+/// Сердце Подземелья (объект `OBJECT_HEART_ID`), как `MeleeHit.target` в Java.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeleeHit {
-    pub target: WorldCreatureId,
+    pub target: Option<WorldCreatureId>,
+    pub heart_target: Option<WorldObjectId>,
     pub hit_time: f64,
+}
+
+impl MeleeHit {
+    /// Удар по существу.
+    pub fn creature(target: WorldCreatureId, hit_time: f64) -> Self {
+        Self { target: Some(target), heart_target: None, hit_time }
+    }
+
+    /// Удар по Сердцу Подземелья.
+    pub fn heart(heart_target: WorldObjectId, hit_time: f64) -> Self {
+        Self { target: None, heart_target: Some(heart_target), hit_time }
+    }
+}
+
+/// Цель боя из `CreatureController.getAttackTarget`: существо или Сердце.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FightTarget {
+    Creature(WorldCreatureId),
+    Heart(WorldObjectId),
 }
 
 /// Порт компонента `BackOff`.
@@ -187,10 +215,27 @@ pub(super) fn java_distance(a: PlanePoint, b: PlanePoint) -> f32 {
     (dx * dx + dz * dz).sqrt() as f32
 }
 
+/// `DungeonHeartTarget.isInReach`: стоящий здесь в пределах дальности
+/// ближнего боя плюс полтайла от любой Arch Pillar Сердца. Арифметика
+/// `Vector2f.distanceSquared` — во `float`, как в Java.
+fn heart_is_in_reach(position: PlanePoint, heart_tile: Point, melee_range: f32) -> bool {
+    let reach = melee_range + HEART_OBJECT_REACH;
+    HEART_PILLARS.iter().any(|&(dx, dz)| {
+        let offset_x = position[0] - (f32::from(heart_tile.0) + dx);
+        let offset_z = position[1] - (f32::from(heart_tile.1) + dz);
+        offset_x * offset_x + offset_z * offset_z <= reach * reach
+    })
+}
+
 impl WorldCreature {
     /// `AttackTarget`: кого существо атакует.
     pub fn attack_target(&self) -> Option<WorldCreatureId> {
         self.attack_target
+    }
+
+    /// Сердце Подземелья как цель атаки (`AttackTarget` на объект Сердца).
+    pub fn heart_attack_target(&self) -> Option<WorldObjectId> {
+        self.heart_attack_target
     }
 
     /// `BackOff`, если существо уже боялось в бою.
@@ -530,9 +575,15 @@ impl World {
         }
         let target = if fighter || in_heart { self.get_attack_target(kwd, id, def) } else { None };
         if let Some(target) = target {
+            // `isInRange(TILE_WIDTH, target)` для не-бойца у своего Сердца;
+            // для Сердца-цели расстояние — до его центра.
+            let in_one_tile = match target {
+                FightTarget::Creature(enemy) => self.is_in_range(id, 1.0, enemy),
+                FightTarget::Heart(heart) => self.is_heart_in_range(id, heart, 1.0),
+            };
             // `stateMachine.isInState(FIGHT) || isNearCallToArms` (C21):
             // уже начатый бой не прерывается отсутствием знамени.
-            if (fighter || self.is_in_range(id, 1.0, target))
+            if (fighter || in_one_tile)
                 && (self.creatures[id.0].ai_state == Some(AiState::Fight)
                     || self.is_near_call_to_arms(kwd, id))
             {
@@ -580,15 +631,28 @@ impl World {
         self.creatures[target.0].recorded_state == Some(AiState::Flee)
     }
 
-    /// `getAttackTarget` без Арены и сердец.
-    pub(super) fn get_attack_target(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature) -> Option<WorldCreatureId> {
-        let creature = &self.creatures[id.0];
-        if creature.peaceful {
+    /// `getAttackTarget` без Арены: годная цель-существо сохраняется,
+    /// цель-Сердце пересматривается через `getTargetWhileAttackingHeart`,
+    /// новая цель — ближайший враг, а если бойцов среди замеченных врагов
+    /// нет — Сердце врага ближе этой цели (или любое достижимое без неё).
+    pub(super) fn get_attack_target(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature) -> Option<FightTarget> {
+        let peaceful = self.creatures[id.0].peaceful;
+        let heart_target = self.creatures[id.0].heart_attack_target;
+        let current_target = self.creatures[id.0].attack_target;
+        if peaceful {
             self.creatures[id.0].attack_target = None;
+            self.creatures[id.0].heart_attack_target = None;
             return None;
         }
+        // Java сначала разбирает уже выбранное Сердце.
+        if let Some(heart) = heart_target {
+            if self.is_heart_to_attack(kwd, id, def, heart) {
+                return Some(self.get_target_while_attacking_heart(kwd, id, def, heart));
+            }
+            self.creatures[id.0].heart_attack_target = None;
+        }
         let horny = def.has_flag(creature_flag::IS_HORNY);
-        let keep = creature.attack_target.filter(|&target| {
+        let keep = current_target.filter(|&target| {
             let enemy = Sensed::Creature(target.0);
             !(self.creatures[target.0].is_incapacitated()
                 || (self.is_fleeing(target) && !horny)
@@ -596,13 +660,156 @@ impl World {
                 || !self.is_enemy(kwd, id, enemy)
                 || self.is_unreachable(kwd, id, target))
         });
-        if keep.is_some() {
-            return keep;
+        if let Some(target) = keep {
+            self.creatures[id.0].heart_attack_target = None;
+            return Some(FightTarget::Creature(target));
         }
-        // getNearestEnemy(true) нужен только для поиска сердца врага
-        let nearest = self.nearest_enemy(kwd, id, def);
+        let nearest = self.nearest_enemy(kwd, id, def, false);
+        // `getNearestEnemy(true)` нужен только для поиска сердца врага:
+        // Сердце берётся лишь когда замеченных врагов-бойцов нет вовсе.
+        let heart = if self.nearest_enemy(kwd, id, def, true).is_none() {
+            let max_distance = nearest.map_or(f32::MAX, |enemy| self.distance_to(id, enemy));
+            self.nearest_enemy_heart(kwd, id, def, max_distance)
+        } else {
+            None
+        };
+        if let Some(heart) = heart {
+            self.creatures[id.0].attack_target = None;
+            self.creatures[id.0].heart_attack_target = Some(heart);
+            return Some(FightTarget::Heart(heart));
+        }
         self.creatures[id.0].attack_target = nearest;
+        self.creatures[id.0].heart_attack_target = None;
+        nearest.map(FightTarget::Creature)
+    }
+
+    /// `isHeartToAttack`: живое (есть `Health` больше нуля) Сердце врага,
+    /// а существо — боец по стилю боя (`NON_FIGHTER` Сердца не атакует).
+    fn is_heart_to_attack(&self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, heart: WorldObjectId) -> bool {
+        if def.fight_style == 0 {
+            return false;
+        }
+        let Some(object) = self.object(heart) else { return false };
+        object.object_id == OBJECT_HEART_ID
+            && object.health.is_some_and(|health| health.current > 0)
+            && self.is_enemy_owner(kwd, self.creature_side_id(id), object.owner_id)
+    }
+
+    /// `getTargetWhileAttackingHeart`: боец врага прерывает атаку Сердца
+    /// всегда, рабочий — только если он ближе Сердца; иначе бьём дальше.
+    fn get_target_while_attacking_heart(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, heart: WorldObjectId) -> FightTarget {
+        let enemy = match self.nearest_enemy(kwd, id, def, true) {
+            Some(enemy) => Some(enemy),
+            None => match self.nearest_enemy(kwd, id, def, false) {
+                Some(enemy) if self.distance_to(id, enemy) < self.distance_to_heart(id, heart) => Some(enemy),
+                _ => None,
+            },
+        };
+        if let Some(enemy) = enemy {
+            self.creatures[id.0].attack_target = Some(enemy);
+            self.creatures[id.0].heart_attack_target = None;
+            return FightTarget::Creature(enemy);
+        }
+        FightTarget::Heart(heart)
+    }
+
+    /// `getNearestEnemyHeart`: ближайший ощущаемый вражеский Сердце с
+    /// достижимым тайлом атаки, ближе `max_distance` от существа.
+    fn nearest_enemy_heart(&self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, max_distance: f32) -> Option<WorldObjectId> {
+        let mut nearest = None;
+        let mut nearest_distance = max_distance;
+        for entity in self.sensed_entities(kwd, id) {
+            let Sensed::Object(index) = entity else { continue };
+            let heart = WorldObjectId(index);
+            if !self.is_heart_to_attack(kwd, id, def, heart) || self.heart_attack_tile(kwd, id, heart).is_none() {
+                continue;
+            }
+            let distance = self.distance_to_heart(id, heart);
+            if distance < nearest_distance {
+                nearest_distance = distance;
+                nearest = Some(heart);
+            }
+        }
         nearest
+    }
+
+    /// Тайл центра Сердца (`getHeartTile`).
+    fn heart_tile(&self, heart: WorldObjectId) -> Option<Point> {
+        self.object(heart)
+            .and_then(|object| position_tile([object.position[0], object.position[2]]))
+    }
+
+    /// `getDistanceToCreature` для Сердца.
+    fn distance_to_heart(&self, id: WorldCreatureId, heart: WorldObjectId) -> f32 {
+        let Some(object) = self.object(heart) else { return f32::MAX };
+        java_distance(self.creatures[id.0].pose.position, [object.position[0], object.position[2]])
+    }
+
+    /// `isWithinAttackDistance` для Сердца.
+    fn is_within_heart_attack_distance(&self, id: WorldCreatureId, heart: WorldObjectId) -> bool {
+        let Some(heart_tile) = self.heart_tile(heart) else { return false };
+        let creature = &self.creatures[id.0];
+        heart_is_in_reach(creature.pose.position, heart_tile, creature.melee.range)
+    }
+
+    /// `isInRange(range, heart)`: в пределах дальности от центра Сердца
+    /// или стоим на его тайле, как `isInRange` для существа.
+    fn is_heart_in_range(&self, id: WorldCreatureId, heart: WorldObjectId, range: f32) -> bool {
+        range >= self.distance_to_heart(id, heart)
+            || (self.creatures[id.0].navigation().is_none()
+                && position_tile(self.creatures[id.0].pose.position) == self.heart_tile(heart))
+    }
+
+    /// `getHeartAttackTile`: ближайший к существу тайл кольца вокруг
+    /// Сердца (манхэттенское расстояние не меньше `RING_DISTANCE`), откуда
+    /// Столб уже в досягаемости и куда есть путь. Как в Java, сплошные
+    /// тайлы отсекаются без поиска пути.
+    fn heart_attack_tile(&self, kwd: &KwdFile, id: WorldCreatureId, heart: WorldObjectId) -> Option<Point> {
+        let creature = &self.creatures[id.0];
+        let our_tile = position_tile(creature.pose.position)?;
+        let heart_tile = self.heart_tile(heart)?;
+        let melee_range = creature.melee.range;
+        let mut ring = Vec::new();
+        for dx in -HEART_RING_DISTANCE..=HEART_RING_DISTANCE {
+            for dz in -HEART_RING_DISTANCE..=HEART_RING_DISTANCE {
+                if dx.abs() + dz.abs() < HEART_RING_DISTANCE {
+                    continue;
+                }
+                let (Ok(x), Ok(z)) = (
+                    u16::try_from(i32::from(heart_tile.0) + dx),
+                    u16::try_from(i32::from(heart_tile.1) + dz),
+                ) else {
+                    continue;
+                };
+                if heart_is_in_reach([f32::from(x), f32::from(z)], heart_tile, melee_range) {
+                    ring.push((x, z));
+                }
+            }
+        }
+        let distance = |tile: Point| {
+            java_distance(
+                [f32::from(tile.0), f32::from(tile.1)],
+                [f32::from(our_tile.0), f32::from(our_tile.1)],
+            )
+        };
+        ring.sort_by(|&a, &b| distance(a).partial_cmp(&distance(b)).unwrap_or(std::cmp::Ordering::Equal));
+        for tile in ring {
+            if tile == our_tile
+                || (self.is_walkable(kwd, tile)
+                    && PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0])).is_reachable(our_tile, tile))
+            {
+                return Some(tile);
+            }
+        }
+        None
+    }
+
+    /// `isWalkable`: тайл есть на карте и местность не сплошная.
+    fn is_walkable(&self, kwd: &KwdFile, tile: Point) -> bool {
+        self.tile(tile.0, tile.1).is_some_and(|tile| {
+            self.terrain(kwd, tile)
+                .is_none_or(|terrain| !terrain.has_flag(ok_assets::kwd::terrain::terrain_flag::SOLID))
+        })
     }
 
     /// `isUnreachable`.
@@ -644,10 +851,10 @@ impl World {
         found
     }
 
-    /// `getNearestEnemy(false)`: ближайший замеченный враг, но прежде
-    /// ближайший из тех, кто атакует нас. Удалённые (`removed`) существа в
-    /// перечни целей не попадают.
-    fn nearest_enemy(&self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature) -> Option<WorldCreatureId> {
+    /// `getNearestEnemy`: ближайший замеченный враг, но прежде ближайший
+    /// из тех, кто атакует нас; с `fighters_only` рабочие исключены.
+    /// Удалённые (`removed`) существа в перечни целей не попадают.
+    fn nearest_enemy(&self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, fighters_only: bool) -> Option<WorldCreatureId> {
         let mut nearest = None;
         let mut nearest_distance = f32::MAX;
         let mut attacker = None;
@@ -656,7 +863,8 @@ impl World {
             if !(self.is_enemy(kwd, id, Sensed::Creature(other.0))
                 && !(self.creatures[other.0].is_incapacitated()
                     || self.is_fleeing(other)
-                    || self.creatures[other.0].invisible.is_some())
+                    || self.creatures[other.0].invisible.is_some()
+                    || (fighters_only && self.creatures[other.0].worker))
                 && self.is_noticed(kwd, id, def, other)
                 && self.has_room_for_attacker(id, other)
                 && (self.has_path_to(kwd, id, other) || self.is_within_attack_distance(id, other)))
@@ -800,6 +1008,8 @@ impl World {
     /// Удалённые (`removed`) существа угрозы не создают и в счёт соперников
     /// не входят.
     fn fight_threat(&self, kwd: &KwdFile, id: WorldCreatureId) -> i32 {
+        // Цель-Сердце здесь не участвует: у объекта нет `Threat`, и в Java
+        // его вклад в `getFightThreat` — ноль (`heart_attack_target` отдельно).
         let our_target = self.creatures[id.0].attack_target;
         let mut enemies: Vec<WorldCreatureId> = self
             .creatures
@@ -848,12 +1058,16 @@ impl World {
         let creature = &self.creatures[id.0];
         let fear = creature.fear;
         let mut turns = 0;
-        if let Some(target) = creature.attack_target {
-            if fear > 0 && creature.fighter && self.creatures[target.0].run_speed <= creature.run_speed {
-                let minimum = misc_value(kwd, MiscType::BackOffMinimumDurationSeconds) as f32 as i32;
-                let maximum = misc_value(kwd, MiscType::BackOffMaximumDurationSeconds) as f32 as i32;
-                turns = minimum + (maximum - minimum) * (4 - (self.fight_threat(kwd, id) / fear).min(4));
-            }
+        // У Сердца нет скорости бега: в Java от цели без `CreatureComponent`
+        // отходят всегда (`targetCreature == null` в `startBackOff`).
+        let can_outrun = match creature.attack_target {
+            Some(target) => self.creatures[target.0].run_speed <= creature.run_speed,
+            None => creature.heart_attack_target.is_some(),
+        };
+        if fear > 0 && creature.fighter && can_outrun {
+            let minimum = misc_value(kwd, MiscType::BackOffMinimumDurationSeconds) as f32 as i32;
+            let maximum = misc_value(kwd, MiscType::BackOffMaximumDurationSeconds) as f32 as i32;
+            turns = minimum + (maximum - minimum) * (4 - (self.fight_threat(kwd, id) / fear).min(4));
         }
         let checks = creature.back_off.map_or(0, |b| b.over_threat_checks);
         let tps = f64::from(self.logic_ticks_per_second());
@@ -869,10 +1083,18 @@ impl World {
     /// тайл прямо от неё или вдоль стены за спиной (DK II 0x4602E0).
     fn back_off_step(&mut self, kwd: &KwdFile, id: WorldCreatureId) -> bool {
         let creature = &self.creatures[id.0];
-        let Some(target) = creature.attack_target else { return false };
-        let target_position = self.creatures[target.0].pose.position;
+        // У Сердца нет `CreatureMeleeAttack`: Java берёт дальность цели 0.
+        let (target_position, target_range) = match creature.attack_target {
+            Some(target) => (self.creatures[target.0].pose.position, self.creatures[target.0].melee.range),
+            None => {
+                let Some(object) = creature.heart_attack_target.and_then(|heart| self.object(heart)) else {
+                    return false;
+                };
+                ([object.position[0], object.position[2]], 0.0)
+            }
+        };
         let position = creature.pose.position;
-        let range = BACK_OFF_RANGE.max(self.creatures[target.0].melee.range);
+        let range = BACK_OFF_RANGE.max(target_range);
         let dx = position[0] - target_position[0];
         let dz = position[1] - target_position[1];
         if dx * dx + dz * dz > range * range * 5.0 / 4.0 {
@@ -911,6 +1133,33 @@ impl World {
         }
         if Some(destination) != position_tile(creature.pose.position) {
             let request = RouteRequest { target: destination, face: None, work_position: None };
+            self.navigate_creature(kwd, id, request, time);
+        }
+    }
+
+    /// `navigateToHeart`: уже выбранный навигацией тайл в досягаемости
+    /// Столба не трогаем; иначе идти на тайл атаки лицом к Сердцу.
+    /// Достижимого тайла нет — цель снять (`setAttackTarget(null)` в Java).
+    fn navigate_to_heart(&mut self, kwd: &KwdFile, id: WorldCreatureId, heart: WorldObjectId, time: f64) {
+        let Some(heart_tile) = self.heart_tile(heart) else {
+            self.creatures[id.0].heart_attack_target = None;
+            return;
+        };
+        let (navigation_target, melee_range) = {
+            let creature = &self.creatures[id.0];
+            (creature.navigation().map(|navigation| navigation.target), creature.melee.range)
+        };
+        if let Some(target) = navigation_target {
+            if heart_is_in_reach([f32::from(target.0), f32::from(target.1)], heart_tile, melee_range) {
+                return;
+            }
+        }
+        let Some(attack_tile) = self.heart_attack_tile(kwd, id, heart) else {
+            self.creatures[id.0].heart_attack_target = None;
+            return;
+        };
+        if Some(attack_tile) != position_tile(self.creatures[id.0].pose.position) {
+            let request = RouteRequest { target: attack_tile, face: Some(heart_tile), work_position: None };
             self.navigate_creature(kwd, id, request, time);
         }
     }
@@ -1025,11 +1274,23 @@ impl World {
             self.change_state(kwd, id, def, AiState::BackOff, time, rng);
             return;
         }
-        if self.is_within_attack_distance(id, target) {
-            self.creatures[id.0].stop_navigation();
-            self.execute_attack(kwd, id, def, target, time, rng);
-        } else {
-            self.navigate_to_attack_target(kwd, id, target, time);
+        match target {
+            FightTarget::Creature(enemy) => {
+                if self.is_within_attack_distance(id, enemy) {
+                    self.creatures[id.0].stop_navigation();
+                    self.execute_attack(kwd, id, def, target, time, rng);
+                } else {
+                    self.navigate_to_attack_target(kwd, id, enemy, time);
+                }
+            }
+            FightTarget::Heart(heart) => {
+                if self.is_within_heart_attack_distance(id, heart) {
+                    self.creatures[id.0].stop_navigation();
+                    self.execute_attack(kwd, id, def, target, time, rng);
+                } else {
+                    self.navigate_to_heart(kwd, id, heart, time);
+                }
+            }
         }
     }
 
@@ -1147,23 +1408,28 @@ impl World {
         self.attack_door_now(id, door_id, time);
     }
 
-    /// `executeAttack` без сердец и заклинаний: в дальности ближнего боя и
-    /// с готовым ударом существо замахивается (`MELEE_ATTACK`), половина
-    /// замахов при флаге `RANDOM_SWIPE` и анимации `SWIPE` — по
-    /// `FastMath.rand`. Удар (`MeleeHit`) достигает цели через задержку
-    /// выстрела, округлённую вниз до целых тактов. Вне дальности оригинал
-    /// выбирает заклинание; их нет, и существо ничего не делает.
+    /// `executeAttack` без заклинаний: в дальности ближнего боя (для
+    /// Сердца — в досягаемости Столба) и с готовым ударом существо
+    /// замахивается (`MELEE_ATTACK`), половина замахов при флаге
+    /// `RANDOM_SWIPE` и анимации `SWIPE` — по `FastMath.rand`. Удар
+    /// (`MeleeHit`) достигает цели через задержку выстрела, округлённую
+    /// вниз до целых тактов. Вне дальности оригинал выбирает заклинание;
+    /// их нет, и существо ничего не делает.
     fn execute_attack(
         &mut self,
         kwd: &KwdFile,
         id: WorldCreatureId,
         def: &Creature,
-        target: WorldCreatureId,
+        target: FightTarget,
         time: f64,
         rng: &mut JavaRandom,
     ) {
         let melee = self.creatures[id.0].melee;
-        if !self.is_in_range(id, melee.range, target) || !is_attack_recharged(&melee, time) {
+        let in_reach = match target {
+            FightTarget::Creature(enemy) => self.is_in_range(id, melee.range, enemy),
+            FightTarget::Heart(heart) => self.is_within_heart_attack_distance(id, heart),
+        };
+        if !in_reach || !is_attack_recharged(&melee, time) {
             return;
         }
         let random_swipe = def.animation(animation_type::MELEE_ATTACK).is_some_and(|melee| melee.flags & art_resource_flag::RANDOM_SWIPE != 0)
@@ -1173,7 +1439,11 @@ impl World {
         self.change_state(kwd, id, def, AiState::MeleeAttack, time, rng);
         let ticks_per_sec = i32::from(self.logic_ticks_per_second());
         let hit_delay = f64::from((def.shot_delay * ticks_per_sec as f32) as i32) / f64::from(ticks_per_sec);
-        self.creatures[id.0].melee_hit = Some(MeleeHit { target, hit_time: time + hit_delay });
+        let hit_time = time + hit_delay;
+        self.creatures[id.0].melee_hit = Some(match target {
+            FightTarget::Creature(enemy) => MeleeHit::creature(enemy, hit_time),
+            FightTarget::Heart(heart) => MeleeHit::heart(heart, hit_time),
+        });
         self.release_melee_hit(kwd, id, time);
     }
 
@@ -1185,18 +1455,49 @@ impl World {
             return;
         }
         self.creatures[id.0].melee_hit = None;
+        let melee_damage = self.creatures[id.0].melee.damage;
+        if let Some(heart) = hit.heart_target {
+            // Сердце ещё на карте — иначе в Java удар не долетает (`Position`
+            // цели). Урон объекта идёт как есть (`getMeleeDamageTaken` без
+            // проверки `canBeHurtBy` и бонуса за спину), владелец атакующего
+            // запоминается для `KeeperDefeatSystem.getKiller`.
+            let Some((target_type_id, target_material)) = self.object(heart).map(|object| {
+                (
+                    i32::from(object.object_id),
+                    kwd.objects
+                        .as_ref()
+                        .and_then(|defs| defs.get(&object.object_id))
+                        .map(|definition| definition.material),
+                )
+            }) else {
+                return;
+            };
+            if melee_damage > 0 {
+                let attacker_id = self.creatures[id.0].owner_id;
+                self.damage_object_by(heart, melee_damage, attacker_id);
+            }
+            let attacker = &self.creatures[id.0];
+            let mut event = GameEvent::new(GameEventType::MeleeHit)
+                .about_creature(id, attacker.creature_id, attacker.pose.position);
+            event.target_kind = Some(super::ThingFlag::Object);
+            event.target_id = target_type_id;
+            event.target_material = target_material;
+            self.emit_game_event(event);
+            return;
+        }
+        let Some(target) = hit.target else { return };
         // Арены нет: getCombatPitDamage ничего не меняет
-        let damage = self.melee_damage_taken(kwd, id, hit.target, self.creatures[id.0].melee.damage);
+        let damage = self.melee_damage_taken(kwd, id, target, melee_damage);
         // `dealMeleeDamage`: урон цели и `MELEE_HIT` об атакующем.
         if damage > 0 {
-            self.set_damage(hit.target, damage);
+            self.set_damage(target, damage);
         }
         let attacker = &self.creatures[id.0];
         let mut event = GameEvent::new(GameEventType::MeleeHit)
             .about_creature(id, attacker.creature_id, attacker.pose.position);
         // Java `emitAt` кладёт в `targetId` тип жертвы (`CreatureComponent.creatureId`),
         // а не номер экземпляра.
-        let target_type_id = self.creature_type_id(hit.target).unwrap_or(0);
+        let target_type_id = self.creature_type_id(target).unwrap_or(0);
         event.target_material = kwd
             .creatures
             .as_ref()
@@ -1412,6 +1713,38 @@ mod tests {
             .set_dungeon_heart_location(Some(point));
     }
 
+    /// Сердце Подземелья как объект карты (`OBJECT_HEART_ID`) в точке `tile`.
+    fn add_heart_object(world: &mut World, owner_id: u8, tile: (u16, u16), health: i32) -> WorldObjectId {
+        let id = WorldObjectId(world.objects.len());
+        world.objects.push(Some(crate::world::WorldObject {
+            object_id: crate::world::OBJECT_HEART_ID,
+            owner_id,
+            position: [f32::from(tile.0), crate::world::FLOOR_HEIGHT, f32::from(tile.1)],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            health: Some(crate::movement::Health { current: health, maximum: health }),
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+            decay: None,
+        }));
+        // Индекс ощущаемого перестраивается в начале такта.
+        world.begin_gold_lookup_tick();
+        id
+    }
+
+    /// Существо fixture становится бойцом с ударом как в `DungeonHeartAttackTest`:
+    /// урон 10, дальность 0.5.
+    fn make_fighter(kwd: &mut KwdFile, world: &mut World, id: WorldCreatureId) {
+        world.creatures[id.0].fighter = true;
+        world.creatures[id.0].melee.damage = 10;
+        world.creatures[id.0].melee.range = 0.5;
+        let def = kwd.creatures.as_mut().and_then(|defs| defs.get_mut(&1)).expect("creature def");
+        def.fight_style = 1;
+    }
+
     /// U34: `releaseMeleeHit`/`dealMeleeDamage` публикует `MELEE_HIT`:
     /// субъект — атакующий, цель — пострадавший.
     #[test]
@@ -1424,10 +1757,7 @@ mod tests {
         // java: targetId — тип жертвы, а не номер экземпляра.
         world.creatures[target.0].creature_id = 4;
         world.creatures[attacker.0].melee.damage = 5;
-        world.creatures[attacker.0].melee_hit = Some(MeleeHit {
-            target,
-            hit_time: 0.0,
-        });
+        world.creatures[attacker.0].melee_hit = Some(MeleeHit::creature(target, 0.0));
         world.take_game_events();
 
         world.release_melee_hit(&kwd, attacker, 1.0);
@@ -1759,5 +2089,162 @@ mod tests {
         world.tick_traps(&kwd, 1.0);
         assert_eq!(world.traps()[0].threat, 0);
         assert!(!world.should_flee_or_attack(&kwd, us, def, 1.0, &mut rng));
+    }
+
+    /// `DungeonHeartTarget.isInReach`: Столбы в пределах дальности 0.5 + 0.5.
+    #[test]
+    fn heart_reach_matches_pillars() {
+        let heart_tile = (10, 10);
+        assert!(heart_is_in_reach([10.0, 7.9], heart_tile, 0.5));
+        assert!(heart_is_in_reach([8.4, 10.8], heart_tile, 0.5));
+        assert!(heart_is_in_reach([11.9, 11.0], heart_tile, 0.5));
+        assert!(!heart_is_in_reach([10.0, 7.7], heart_tile, 0.5));
+        assert!(!heart_is_in_reach([9.0, 8.0], heart_tile, 0.5));
+        assert!(!heart_is_in_reach([10.0, 12.0], heart_tile, 0.5));
+    }
+
+    /// Нет врагов-существ: боец входит в `FIGHT` с Сердцем, бьёт его за
+    /// здоровьем по тикам, а уничтожение Сердца побеждает его хранителя
+    /// с убийцей — атакующим (`damage_object_by` + `tick_health`).
+    #[test]
+    fn fighter_attacks_enemy_heart_and_destroys_it() {
+        use crate::world::ThingFlag;
+
+        let (mut kwd, mut world) = fixture(&[(3, 7, 2)]);
+        let id = WorldCreatureId(0);
+        make_fighter(&mut kwd, &mut world, id);
+        let heart = add_heart_object(&mut world, 4, (7, 4), 15);
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+        let mut rng = JavaRandom::new(0);
+
+        assert!(world.should_flee_or_attack(&kwd, id, def, 1.0, &mut rng));
+        assert_eq!(world.creatures[id.0].ai_state, Some(AiState::Fight));
+        assert_eq!(world.creatures[id.0].heart_attack_target, Some(heart));
+        assert_eq!(world.creatures[id.0].attack_target, None);
+        world.take_game_events();
+
+        // Тайл (7, 2) — кольцо Сердца: Столб (7, 2.8) в пределах 0.5 + 0.5.
+        world.fight_update(&kwd, id, def, 1.0, &mut rng);
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::MeleeHit);
+        assert_eq!(events[0].target_kind, Some(ThingFlag::Object));
+        assert_eq!(events[0].target_id, i32::from(crate::world::OBJECT_HEART_ID));
+        assert_eq!(world.creatures[id.0].melee_hit, None);
+        world.tick_health(&kwd, 1.0, 0.0);
+        assert_eq!(world.object(heart).expect("heart").health.expect("health").current, 5);
+        assert!(!world.player_is_destroyed(4));
+
+        // После замаха — снова `FIGHT`, второй удар добивает Сердце.
+        world.melee_attack_update(&kwd, id, def, 2.0, &mut rng);
+        assert_eq!(world.creatures[id.0].ai_state, Some(AiState::Fight));
+        world.fight_update(&kwd, id, def, 3.0, &mut rng);
+        world.tick_health(&kwd, 3.0, 0.0);
+
+        assert!(world.object(heart).is_none());
+        assert!(world.player_is_destroyed(4));
+        assert_eq!(world.keeper(4).expect("keeper").killer_id(), 3);
+        // Следующий выбор цели мёртвое Сердце уже не держит.
+        assert_eq!(world.get_attack_target(&kwd, id, def), None);
+        assert_eq!(world.creatures[id.0].heart_attack_target, None);
+    }
+
+    /// Своё и союзное Сердце целью не становится (`isHeartToAttack`).
+    #[test]
+    fn own_and_allied_hearts_are_never_targets() {
+        let (mut kwd, mut world) = fixture(&[(3, 7, 2)]);
+        let id = WorldCreatureId(0);
+        make_fighter(&mut kwd, &mut world, id);
+        let heart = add_heart_object(&mut world, 3, (7, 4), 100);
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+        let mut rng = JavaRandom::new(0);
+
+        assert!(!world.should_flee_or_attack(&kwd, id, def, 1.0, &mut rng));
+        assert_ne!(world.creatures[id.0].ai_state, Some(AiState::Fight));
+        assert_eq!(world.creatures[id.0].heart_attack_target, None);
+        assert_eq!(world.creatures[id.0].attack_target, None);
+        assert_eq!(world.get_attack_target(&kwd, id, def), None);
+        assert_eq!(world.object(heart).expect("heart").health.expect("health").current, 100);
+
+        let (mut kwd, mut world) = fixture(&[(3, 7, 2)]);
+        make_fighter(&mut kwd, &mut world, id);
+        let heart = add_heart_object(&mut world, 4, (7, 4), 100);
+        world
+            .research
+            .keeper_mut(3)
+            .expect("keeper")
+            .create_alliance(4);
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+
+        assert!(!world.should_flee_or_attack(&kwd, id, def, 1.0, &mut rng));
+        assert_eq!(world.creatures[id.0].heart_attack_target, None);
+        assert_eq!(world.get_attack_target(&kwd, id, def), None);
+        assert_eq!(world.object(heart).expect("heart").health.expect("health").current, 100);
+    }
+
+    /// Не-боец (`NON_FIGHTER`) Сердце не атакует (`isHeartToAttack`).
+    #[test]
+    fn non_fighter_does_not_target_heart() {
+        let (_kwd, mut world) = fixture(&[(3, 7, 2)]);
+        let id = WorldCreatureId(0);
+        let heart = add_heart_object(&mut world, 4, (7, 4), 100);
+        let def = _kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+
+        assert_eq!(world.get_attack_target(&_kwd, id, def), None);
+        assert_eq!(world.creatures[id.0].heart_attack_target, None);
+        assert!(world.object(heart).is_some());
+    }
+
+    /// `getTargetWhileAttackingHeart`: боец прерывает атаку всегда,
+    /// рабочий — только ближе Сердца; дальний рабочий Сердце не уводит.
+    #[test]
+    fn attacking_heart_retargets_to_closer_or_fighter_enemy() {
+        let (mut kwd, mut world) = fixture(&[(3, 7, 2), (4, 7, 6)]);
+        let id = WorldCreatureId(0);
+        let enemy = WorldCreatureId(1);
+        make_fighter(&mut kwd, &mut world, id);
+        let heart = add_heart_object(&mut world, 4, (7, 4), 100);
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+
+        // Рабочий в 4 тайлах при Сердце в 2: остаёмся на Сердце.
+        world.creatures[enemy.0].worker = true;
+        world.creatures[id.0].heart_attack_target = Some(heart);
+        assert_eq!(world.get_attack_target(&kwd, id, def), Some(FightTarget::Heart(heart)));
+        assert_eq!(world.creatures[id.0].attack_target, None);
+
+        // Рабочий в 1 тайле — ближе Сердца: переключаемся на него.
+        world.creatures[enemy.0].pose.position = [8.0, 2.0];
+        assert_eq!(world.get_attack_target(&kwd, id, def), Some(FightTarget::Creature(enemy)));
+        assert_eq!(world.creatures[id.0].attack_target, Some(enemy));
+        assert_eq!(world.creatures[id.0].heart_attack_target, None);
+
+        // Боец в 4 тайлах прерывает атаку Сердца независимо от расстояния.
+        world.creatures[enemy.0].worker = false;
+        world.creatures[enemy.0].pose.position = [7.0, 6.0];
+        world.creatures[id.0].attack_target = None;
+        world.creatures[id.0].heart_attack_target = Some(heart);
+        assert_eq!(world.get_attack_target(&kwd, id, def), Some(FightTarget::Creature(enemy)));
+        assert_eq!(world.creatures[id.0].heart_attack_target, None);
+    }
+
+    /// Вне досягаемости Столба `FIGHT` ведёт существо на ближайший тайл
+    /// кольца Сердца, откуда Столб в пределах дальности (`navigateToHeart`).
+    #[test]
+    fn fighter_walks_to_nearest_heart_attack_tile() {
+        let (mut kwd, mut world) = fixture(&[(3, 8, 7)]);
+        let id = WorldCreatureId(0);
+        make_fighter(&mut kwd, &mut world, id);
+        let heart = add_heart_object(&mut world, 4, (7, 3), 100);
+        world.creatures[id.0].ai_state = Some(AiState::Fight);
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+        let mut rng = JavaRandom::new(0);
+
+        world.fight_update(&kwd, id, def, 1.0, &mut rng);
+
+        assert_eq!(world.creatures[id.0].heart_attack_target, Some(heart));
+        assert_eq!(world.creatures[id.0].melee_hit, None);
+        let navigation = world.creatures[id.0].navigation().expect("route to heart");
+        assert_eq!(navigation.target, (8, 4));
+        assert_eq!(navigation.face, Some((7, 3)));
     }
 }

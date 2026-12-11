@@ -399,6 +399,10 @@ pub struct WorldCreature {
     pub(super) unconscious_since: Option<f64>,
     /// `AttackTarget`.
     pub(super) attack_target: Option<WorldCreatureId>,
+    /// `AttackTarget` на Сердце Подземелья (`DungeonHeartTarget`): объект
+    /// Сердца врага, пока существо его бьёт. Взаимоисключающе с
+    /// `attack_target`, как один компонент `AttackTarget` в Java.
+    pub(super) heart_attack_target: Option<super::WorldObjectId>,
     /// Дверь, которую существо бьёт ближним ударом (`CreatureController.attackDoor`).
     pub(super) attack_door: Option<WorldDoorId>,
     /// `BackOff`.
@@ -1035,6 +1039,7 @@ impl World {
                     f64::from(current) / tps - duration
                 }),
                 attack_target: None,
+                heart_attack_target: None,
                 attack_door: None,
                 back_off: None,
             });
@@ -2193,6 +2198,7 @@ impl World {
             melee_hit: None,
             unconscious_since: None,
             attack_target: None,
+            heart_attack_target: None,
             attack_door: None,
             back_off: None,
         });
