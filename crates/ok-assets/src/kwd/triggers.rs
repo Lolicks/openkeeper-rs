@@ -702,7 +702,8 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                 expected
             );
             if expected > reader.position() {
-                let skip = expected - reader.position();
+                // Нехватка байт в короткой записи допустима (порт терпимее Java).
+                let skip = (expected - reader.position()).min(reader.remaining());
                 reader.skip(skip)?;
             } else {
                 reader.set_position(expected)?;
