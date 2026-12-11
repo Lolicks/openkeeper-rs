@@ -61,7 +61,8 @@ pub(crate) fn pick(
     None
 }
 
-/// `SelectionHandler` без режима строительства и без тумана войны.
+/// `SelectionHandler` без режима строительства (туман передаётся
+/// предикатом `is_block`, см. `World::is_block`).
 ///
 /// Семантика — `ok_game::tile_selection::SelectionDrag` (U19): драг
 /// начинается на любом видимом тайле, гейта `Terrain.TAGGABLE` нет, а

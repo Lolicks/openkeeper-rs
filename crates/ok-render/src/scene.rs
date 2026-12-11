@@ -19,7 +19,7 @@ use winit::window::{Window, WindowId};
 
 use crate::ceiling;
 use crate::creature_view::{self, CreatureViews};
-use crate::cursor::{self, CursorKind, CursorManager};
+use crate::cursor::{self, CursorKind, CursorManager, InteractionKind};
 use crate::d3d9;
 use crate::d3d9::CursorDraw;
 use crate::deform::{self, DeformPins, Deformer, TileShape};
@@ -388,6 +388,14 @@ struct App {
     deformer: Option<Deformer>,
     /// Кэш статического освещения динамических вершин (см. `StaticLightCache`).
     light_cache: StaticLightCache,
+    /// Порт `MapViewController.ceilingVisible`: тоггл показа потолка,
+    /// изначально выключен (`PlayerMapViewState:191`), включается при
+    /// вселении существа (`PlayerState:215`).
+    ceiling_visible: bool,
+    /// Порт `InteractionState.type` (`PlayerInteractionState`): в режиме
+    /// ROOM курсорный свет скрыт (`updateCursorLight`). Режимы в порте пока
+    /// не переключаются, поле хранит `None`.
+    interaction_kind: InteractionKind,
     /// Итог игры уже записан в `OPENKEEPER_RESULT_FILE` (пишем один раз).
     result_reported: bool,
     /// Порт `GameEventSoundPlayer`: звуки событий и дверей (R...).
@@ -432,6 +440,31 @@ fn static_prefix_len(part: ScenePart, total: usize) -> usize {
     match part {
         ScenePart::Static => total,
         ScenePart::Full | ScenePart::Dynamic => 0,
+    }
+}
+
+/// Настройки потолка на кадр сборки сцены (порт полей
+/// `MapViewController.ceilingEnabled`/`ceilingVisible`).
+#[derive(Clone, Copy)]
+struct CeilingConfig {
+    /// `ceilingEnabled`: потолок строится вообще (`true` в игре,
+    /// `GameClientState.java:435`).
+    enabled: bool,
+    /// `ceilingVisible`: тоггл показа уже построенного потолка
+    /// (`setCeilingVisible`), изначально `false` (`PlayerMapViewState:191`).
+    visible: bool,
+}
+
+impl CeilingConfig {
+    /// `ceilingVisible`: поверхность действительно рисуется.
+    ///
+    /// В Java `refreshCeilingSurface` строит `ceilingSurface` при
+    /// `ceilingEnabled` и лишь вешает на скрытую `CullHint.Always`
+    /// (`MapViewController.java:423,479-481`). В порте скрытый потолок не
+    /// строится вовсе: `set_ceiling_visible` сбрасывает статику, поэтому
+    /// наблюдаемо это то же самое, а работа не тратится.
+    fn shown(&self) -> bool {
+        self.enabled && self.visible
     }
 }
 
@@ -528,6 +561,30 @@ struct SceneGroup {
     vertices: Vec<Vertex>,
 }
 
+/// Обычная группа сцены.
+fn scene_group(
+    texture: Option<String>,
+    alpha_blend: bool,
+    alpha_additive: bool,
+    double_sided: bool,
+    tagged: bool,
+    unlit: bool,
+    no_depth_test: bool,
+    deform: DeformKind,
+) -> SceneGroup {
+    SceneGroup {
+        texture,
+        alpha_blend,
+        alpha_additive,
+        double_sided,
+        tagged,
+        unlit,
+        no_depth_test,
+        deform,
+        vertices: Vec::new(),
+    }
+}
+
 type BatchKey = (
     String,
     bool,
@@ -535,6 +592,12 @@ type BatchKey = (
     bool,
     bool,
     bool,
+    bool,
+    /// `unlit`: группа не входит в общий проход освещения. Потолок
+    /// освещён сам (источники посчитаны при его сборке), поэтому не должен
+    /// слиться с terrain-группой той же текстуры.
+    bool,
+    /// `no_depth_test`: билборд поверх мира (UnitFlower).
     bool,
     DeformKind,
 );
@@ -651,9 +714,10 @@ fn terrain_ambient(
 // (torch edge tint, yields-to-torches) как в шейдере.
 //
 // TODO(R1): пульсация/мерцание (flicker/pulse) источников — статика
-// запекается один раз; движущиеся существа/объекты освещают только свои
-// dynamic-вершины, а не закэшированный террейн; cursor light, fog-of-war
-// (claim scan), эффекты и снаряды пока не перенесены.
+// запекается один раз; движущиеся источники (существа/объекты и курсорный
+// свет, `App::update_cursor_light`) освещают только dynamic-вершины, а не
+// закэшированный террейн; claim scan (цвет по воспринятому тайлу),
+// ambient-карта тумана, эффекты и снаряды пока не перенесены.
 // ---------------------------------------------------------------------------
 
 /// `LightConstants.MAX_LIGHT_RADIUS_TILES`.
@@ -698,6 +762,14 @@ const DEFAULT_TORCH_HEIGHT_FALLBACK: f32 = 1.5;
 const PORTAL_LIGHT_RADIUS_TILES: f32 = 1.4;
 const PORTAL_LIGHT_INTENSITY: f32 = 2.0;
 const PORTAL_LIGHT_RGB: [u32; 3] = [255, 33, 26];
+/// `LightConstants.CURSOR_LIGHT_*`.
+const CURSOR_LIGHT_RADIUS_TILES: f32 = 1.5;
+const CURSOR_LIGHT_INTENSITY: f32 = 255.0 / 128.0;
+const CURSOR_LIGHT_HEIGHT: f32 = 2.5;
+/// `CURSOR_LIGHT_HEIGHT_OPEN = WorldUtils.FLOOR_HEIGHT + 0.1f`.
+const CURSOR_LIGHT_HEIGHT_OPEN: f32 = ok_game::world::FLOOR_HEIGHT + 0.1;
+/// `LightConstants.MAX_COLOUR`: белый цвет курсора (over-bright).
+const CURSOR_LIGHT_MAX_COLOUR: f32 = 511.0;
 
 /// Флаги источника (`SceneLights.writeLight`).
 const LIGHT_FLAG_SMOOTH_FALLOFF: u16 = 1;
@@ -1354,14 +1426,26 @@ fn terrain_light_color(terrain: &ok_assets::kwd::terrain::Terrain) -> [f32; 3] {
     ]
 }
 
+/// Порт `SceneLights.hiddenByFog` (251-256) для тайловых источников
+/// (torch/terrain/slab): тайл не исследован и не воспринят — света нет.
+/// Воспринятые тайлы остаются (свечение claim scan / золотых жил).
+/// В Java проверка идёт по `fogOfWar.isExplored`/`isPerceived` владельца
+/// (`Point` источника); в порте источник не несёт владельца, поэтому
+/// проверяется тайл, на котором он стоит.
+fn tile_light_visible(world: &ok_game::World, x: u16, y: u16) -> bool {
+    world.is_explored(x, y) || world.is_perceived(x, y)
+}
+
 /// Источники, не зависящие от сущностей: terrain/slab/torch/portal.
 fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSource> {
     let mut sources = Vec::new();
     let room_by_coord = room_coordinate_index(world);
 
     // handleTerrainLight: TERRAIN_LIGHT у обычных тайлов и у интерьера
-    // комнат (кроме Сердца Подземелья). Fog-of-war/claim scan пока нет —
-    // все тайлы считаем исследованными.
+    // комнат (кроме Сердца Подземелья). Тайловые источники неисследованного
+    // и невоспринятого тайла не подставляются вовсе (`SceneLights.hiddenByFog`,
+    // 251-256). Claim scan (цвет по воспринятому тайлу) и ambient-карта
+    // тумана в fixed-function пути пока не перенесены (TODO).
     for tile in &world.tiles {
         let Some(terrain) = kwd
             .terrain_tiles
@@ -1370,6 +1454,9 @@ fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
         else {
             continue;
         };
+        if !tile_light_visible(world, tile.x, tile.y) {
+            continue;
+        }
         let is_room = terrain.has_flag(terrain_flag::ROOM);
         let mut intensity = TERRAIN_LIGHT_INTENSITY;
         if is_room {
@@ -1414,6 +1501,9 @@ fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
         else {
             continue;
         };
+        if !tile_light_visible(world, tile.x, tile.y) {
+            continue;
+        }
         let light = terrain.slab_light;
         let Some(color) = thing_light_color(&light, tile.owner_id, true) else {
             continue;
@@ -1432,7 +1522,8 @@ fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
         });
     }
 
-    // addTorch: те же позиции моделей, что строит torch::build.
+    // addTorch: те же позиции моделей, что строит torch::build (он уже
+    // пропускает неисследованные тайлы, `handleTorch` в Java).
     for placement in torch::build(world, kwd) {
         let Some((x, y, direction)) = torch_tile_from_position(placement.position) else {
             continue;
@@ -2020,20 +2111,21 @@ fn append_mesh(
             tagged,
             false,
             false,
+            false,
+            false,
             deform,
         );
         let group_idx = *index_by_key.entry(key).or_insert_with(|| {
-            groups.push(SceneGroup {
-                texture: tex_name,
-                alpha_blend: group.alpha_blend,
-                alpha_additive: group.alpha_additive,
-                double_sided: group.double_sided,
+            groups.push(scene_group(
+                tex_name,
+                group.alpha_blend,
+                group.alpha_additive,
+                group.double_sided,
                 tagged,
-                unlit: false,
-                no_depth_test: false,
+                false,
+                false,
                 deform,
-                vertices: Vec::new(),
-            });
+            ));
             groups.len() - 1
         });
         let verts = &mut groups[group_idx].vertices;
@@ -2310,20 +2402,21 @@ fn append_flower(
         false,
         true,
         true,
+        false,
+        true,
         DeformKind::None,
     );
     let group_idx = *index_by_key.entry(key).or_insert_with(|| {
-        groups.push(SceneGroup {
-            texture: Some(texture),
-            alpha_blend: true,
-            alpha_additive: false,
-            double_sided: true,
-            tagged: false,
-            unlit: true,
-            no_depth_test: true,
-            deform: DeformKind::None,
-            vertices: Vec::new(),
-        });
+        groups.push(scene_group(
+            Some(texture),
+            true,
+            false,
+            true,
+            false,
+            true,
+            true,
+            DeformKind::None,
+        ));
         groups.len() - 1
     });
     let (right, up) = billboard_axes(center, camera_eye);
@@ -2432,20 +2525,21 @@ fn append_effect_particles(
             false,
             false,
             false,
+            false,
+            false,
             DeformKind::None,
         );
         let group_idx = *index_by_key.entry(key).or_insert_with(|| {
-            groups.push(SceneGroup {
-                texture: tex,
-                alpha_blend: true,
-                alpha_additive: particle.additive,
-                double_sided: true,
-                tagged: false,
-                unlit: false,
-                no_depth_test: false,
-                deform: DeformKind::None,
-                vertices: Vec::new(),
-            });
+            groups.push(scene_group(
+                tex,
+                true,
+                particle.additive,
+                true,
+                false,
+                false,
+                false,
+                DeformKind::None,
+            ));
             groups.len() - 1
         });
         let (right, up) = billboard_axes(particle.position, camera_eye);
@@ -2561,6 +2655,8 @@ fn build_scene(
     deformer: Option<&Deformer>,
     // Кэш статической части освещения (только для Dynamic-части).
     light_cache: Option<&mut StaticLightCache>,
+    // Потолок кадра (тоггл `ceilingVisible`, см. `CeilingConfig`).
+    ceiling_config: CeilingConfig,
 ) -> Scene {
     let build_static = part != ScenePart::Dynamic;
     let build_dynamic = part != ScenePart::Static;
@@ -3044,22 +3140,23 @@ fn build_scene(
                     false,
                     false,
                     false,
+                    false,
+                    false,
                     // `Water.createMesh`: поверхность деформируется только
                     // по X/Z, высота остаётся WATER_LEVEL.
                     DeformKind::SurfaceXz,
                 );
                 let group_idx = *index_by_key.entry(key).or_insert_with(|| {
-                    groups.push(SceneGroup {
-                        texture: tex_name,
-                        alpha_blend: is_water,
-                        alpha_additive: false,
-                        double_sided: false,
-                        tagged: false,
-                        unlit: false,
-                        no_depth_test: false,
-                        deform: DeformKind::SurfaceXz,
-                        vertices: Vec::new(),
-                    });
+                    groups.push(scene_group(
+                        tex_name,
+                        is_water,
+                        false,
+                        false,
+                        false,
+                        false,
+                        false,
+                        DeformKind::SurfaceXz,
+                    ));
                     groups.len() - 1
                 });
                 let verts = &mut groups[group_idx].vertices;
@@ -3107,21 +3204,22 @@ fn build_scene(
                         false,
                         false,
                         false,
+                        false,
+                        false,
                         // Water surface: только X/Z (`Water.createMesh`).
                         DeformKind::SurfaceXz,
                     );
                     let group_idx = *index_by_key.entry(key).or_insert_with(|| {
-                        groups.push(SceneGroup {
-                            texture: temple_tex.clone(),
-                            alpha_blend: true,
-                            alpha_additive: false,
-                            double_sided: false,
-                            tagged: false,
-                            unlit: false,
-                            no_depth_test: false,
-                            deform: DeformKind::SurfaceXz,
-                            vertices: Vec::new(),
-                        });
+                        groups.push(scene_group(
+                            temple_tex.clone(),
+                            true,
+                            false,
+                            false,
+                            false,
+                            false,
+                            false,
+                            DeformKind::SurfaceXz,
+                        ));
                         groups.len() - 1
                     });
                     let verts = &mut groups[group_idx].vertices;
@@ -3458,21 +3556,22 @@ fn build_scene(
             false,
             false,
             false,
+            false,
+            false,
             DeformKind::None,
         );
         Some(*index_by_key.entry(key).or_insert_with(|| {
-            groups.push(SceneGroup {
-                texture: Some(torch_flame::ATLAS_NAME.to_string()),
-                alpha_blend: true,
-                alpha_additive: true,
+            groups.push(scene_group(
+                Some(torch_flame::ATLAS_NAME.to_string()),
+                true,
+                true,
                 // `TorchControl`: `FaceCullMode.Off`.
-                double_sided: true,
-                tagged: false,
-                unlit: false,
-                no_depth_test: false,
-                deform: DeformKind::None,
-                vertices: Vec::new(),
-            });
+                true,
+                false,
+                false,
+                false,
+                DeformKind::None,
+            ));
             groups.len() - 1
         }))
     } else {
@@ -3534,6 +3633,52 @@ fn build_scene(
     }
 
     prof_stage!("flame_end");
+    // Потолок пещеры: порт `MapViewController.refreshCeilingSurface`
+    // (строится вместе со статикой, как `ceilingSurface` в `map`).
+    // Показывается только по тогглу (`ceilingVisible`, включается при
+    // вселении, `PlayerState:215`). Геометрия потолка уже изогнута полем
+    // внутри `Ceiling.addVertex`, поэтому в общем deform-проходе её нет
+    // (`DeformKind::None`).
+    if build_static && ceiling_config.shown() {
+        let mut batches = ceiling::build_ceiling_with_visibility(
+            world,
+            kwd,
+            textures,
+            deformer,
+            |x, y| world.is_visible(x, y),
+        );
+        // Потолок освещается общим списком источников (`LightData` шейдера),
+        // вклад каждого источника считается по нормали потолка. Статический
+        // список уже отсеян по туману (`hiddenByFog`, см.
+        // `collect_static_lights`), как `SceneLights.update` (152).
+        // `IgnoreObjectLights` у материала потолка (`Ceiling.construct`)
+        // отбрасывает light-ы объектов; их в статике и нет.
+        // TODO: в Java потолок, как и террейн, каждый кадр получает ещё и
+        // движущиеся источники (существа, курсор) из общего `LightData`.
+        // В порте потолок запечён со статикой и их не видит.
+        let sources = collect_static_lights(world, kwd);
+        let lights: Vec<_> = sources
+            .iter()
+            .map(|source| {
+                (
+                    (
+                        source.position,
+                        source.radius,
+                        source.intensity,
+                        source.color,
+                    ),
+                    source.flags & LIGHT_FLAG_SMOOTH_FALLOFF != 0,
+                    source.flags & LIGHT_FLAG_TORCH != 0,
+                    source.flags & LIGHT_FLAG_YIELDS_TO_TORCHES != 0,
+                )
+            })
+            .collect();
+        for batch in &mut batches {
+            batch.compute_brightness(lights.iter().copied());
+        }
+        append_ceiling_groups(&mut groups, &mut index_by_key, &batches);
+    }
+
     // U22/R27: изгиб рельефа. Java деформирует только terrain top/side,
     // полы/стены комнат и дно водоёмов; поверхность воды/лавы — только по
     // X/Z. Поэтому у каждой группы свой DeformKind.
@@ -3644,20 +3789,21 @@ fn append_frontend_mesh(
             tagged,
             false,
             false,
+            false,
+            false,
             DeformKind::None,
         );
         let group_idx = *index_by_key.entry(key).or_insert_with(|| {
-            groups.push(SceneGroup {
-                texture: tex_name,
-                alpha_blend: group.alpha_blend,
-                alpha_additive: group.alpha_additive,
-                double_sided: group.double_sided,
+            groups.push(scene_group(
+                tex_name,
+                group.alpha_blend,
+                group.alpha_additive,
+                group.double_sided,
                 tagged,
-                unlit: false,
-                no_depth_test: false,
-                deform: DeformKind::None,
-                vertices: Vec::new(),
-            });
+                false,
+                false,
+                DeformKind::None,
+            ));
             groups.len() - 1
         });
         for idx in &group.indices {
@@ -3724,6 +3870,12 @@ pub(crate) fn build_frontend_scene(
         &effects,
         Some(&deformer),
         Some(&mut StaticLightCache::default()),
+        // Главное меню строит `MapViewController` с `ceilingEnabled = false`
+        // (`MainMenuState:197`), тоггла видимости у него нет.
+        CeilingConfig {
+            enabled: false,
+            visible: false,
+        },
     );
     // Extras добавляются после упаковки/освещения обычной сцены.
     let mut groups = Vec::new();
@@ -3779,6 +3931,90 @@ fn push_scene_groups(scene: &mut Scene, groups: Vec<SceneGroup>) {
             unlit: group.unlit,
             no_depth_test: group.no_depth_test,
         });
+    }
+}
+
+/// Потолок в группы сцены: порт `MapViewController.refreshCeilingSurface`
+/// (батчи `CeilingBatch` → геометрия `Ceiling.construct`).
+///
+/// Индексы батча разворачиваются в triangle list: D3D9-рендер рисует только
+/// `DrawPrimitive` (`d3d9.rs:1147`), индексного буфера нет.
+///
+/// Материал: `Ceiling.construct` берёт `Lighting.j3md` + `Ambient`/
+/// `Specular`/`Diffuse` из `setTerrainMaterialLighting`, затем
+/// `createVertexMaterial`. Но `Vertex.j3md` (`vVertexColor`) использует
+/// только `Ambient`, а его в `createVertexMaterial` перекрывает
+/// `AmbientMap` (с `AmbientScale = 0` у потолка), поэтому `Specular`/
+/// `Diffuse` материала на итоговый цвет не влияют. В fixed-function D3D9
+/// цвет вершины = вклад источников (см. [`ceiling::CeilingBatch::compute_brightness`]).
+fn append_ceiling_groups(
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
+    batches: &[ceiling::CeilingBatch],
+) {
+    for batch in batches {
+        let texture = batch.material.texture.clone();
+        // Потолок не входит в общий проход освещения (`apply_lighting`):
+        // его цвет уже посчитан из источников, и удвоение ambient нельзя
+        // допустить. `unlit` в ключе не даёт слиться с terrain-группой той
+        // же текстуры.
+        let key = (
+            texture.clone().unwrap_or_default(),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            DeformKind::None,
+        );
+        let group_idx = *index_by_key.entry(key).or_insert_with(|| {
+            let mut group = scene_group(
+                texture,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                DeformKind::None,
+            );
+            group.unlit = true;
+            groups.push(group);
+            groups.len() - 1
+        });
+        let group = &mut groups[group_idx];
+        let vertices = &batch.vertices;
+        for index in batch.triangles() {
+            let Some(vertex) = vertices.get(index as usize) else {
+                continue;
+            };
+            // `Vertex.vert`: `vVertexColor` = `dkSoftClampFloor(sum, ...)`,
+            // где `sum` = ambient карты тайла (у потолка `AmbientScale = 0`,
+            // `Ceiling.construct`) + globalAmbient + вклад источников.
+            // Ambient-цвет материала потолка нигде не используется: в
+            // `createVertexMaterial` его перекрывает `AmbientMap`.
+            // Насыщение hue-preserving и по сумме целиком (как `dkSoftClamp`),
+            // а не по каналам: иначе оранжевый факел на потолке терял бы
+            // оттенок.
+            let lit = soft_clamp(vertex.brightness);
+            let color = argb(
+                byte_channel(lit[0]),
+                byte_channel(lit[1]),
+                byte_channel(lit[2]),
+                255,
+            );
+            group.vertices.push(Vertex {
+                x: vertex.position[0],
+                y: vertex.position[1],
+                z: vertex.position[2],
+                color,
+                u: vertex.uv[0],
+                v: vertex.uv[1],
+            });
+        }
     }
 }
 
@@ -4072,14 +4308,21 @@ impl App {
                     &self.effects,
                     self.deformer.as_ref(),
                     None,
+                    CeilingConfig {
+                        enabled: true,
+                        visible: self.ceiling_visible,
+                    },
                 );
                 self.prof_static += static_started.elapsed().as_secs_f64();
                 self.prof_static_verts = static_scene.vertices.len();
                 self.static_scene = Some(static_scene);
                 self.static_phase = phase;
             }
-            // Текущие источники сущностей (двигаются каждый кадр).
-            let dynamic_lights = LightField::new(collect_entity_lights(world, &self.kwd));
+            // Текущие источники сущностей (двигаются каждый кадр) плюс
+            // курсорный свет (`updateCursorLight` вызывается каждый кадр).
+            let mut dynamic_sources = collect_entity_lights(world, &self.kwd);
+            dynamic_sources.extend(self.update_cursor_light());
+            let dynamic_lights = LightField::new(dynamic_sources);
             let dynamic_started = Instant::now();
             let dynamic = build_scene(
                 world,
@@ -4099,6 +4342,11 @@ impl App {
                 &self.effects,
                 self.deformer.as_ref(),
                 Some(&mut self.light_cache),
+                // Динамика потолка не строит: он часть статики.
+                CeilingConfig {
+                    enabled: true,
+                    visible: self.ceiling_visible,
+                },
             );
             self.prof_dynamic += dynamic_started.elapsed().as_secs_f64();
             self.prof_dynamic_verts = dynamic.vertices.len();
@@ -4498,6 +4746,122 @@ fn write_game_result(result: GameResult) {
 }
 
 impl App {
+    /// Порт `MapViewController.setCeilingVisible` (541-547) /
+    /// `PlayerMapViewState.setCeilingVisible`: показать или скрыть потолок.
+    ///
+    /// В Java тоггл лишь меняет `CullHint` уже построенной поверхности;
+    /// в порте скрытый потолок не строится вовсе, поэтому кеш статики
+    /// сбрасывается и потолок пересобирается при показе.
+    ///
+    /// Изначально выключен (`PlayerMapViewState.java:191`), включается при
+    /// вселении существа (`PlayerState.java:215`) и снова гасится на выходе
+    /// (`PlayerState.java:232`). Вселение в порте ещё не перенесено; `run`
+    /// держит тоггл выключенным.
+    #[allow(dead_code)]
+    pub fn set_ceiling_visible(&mut self, visible: bool) {
+        if self.ceiling_visible == visible {
+            return;
+        }
+        self.ceiling_visible = visible;
+        self.static_scene = None;
+    }
+
+    /// Порт `InteractionState.setType` в объёме курсорного света: тип
+    /// взаимодействия решает, виден ли свет (в режиме ROOM он скрыт,
+    /// `PlayerInteractionState.java:602`). Переключение режимов
+    /// (`InteractionModes`) в `App` ещё не перенесено — этот сеттер и есть
+    /// шов, через который его подключит тот, кто перенесёт режимы.
+    #[allow(dead_code)]
+    pub fn set_interaction_kind(&mut self, kind: InteractionKind) {
+        self.interaction_kind = kind;
+    }
+
+    /// Курсорный свет — порт `PlayerInteractionState.updateCursorLight`
+    /// (594-627) + `LightRules.updateCursorLight` (415-427).
+    ///
+    /// Порядок как в Java:
+    /// 1. `visible = isOnMap && !isOnGui && type != ROOM` (602);
+    /// 2. `onBorder` по указанному тайлу, только если видно (604-610);
+    /// 3. `overSolid` (твёрдый или неисследованный тайл) выбирает высоту:
+    ///    стена `CURSOR_LIGHT_HEIGHT` (2.5), открытая земля
+    ///    `CURSOR_LIGHT_HEIGHT_OPEN` (пол + 0.1) (614-619);
+    /// 4. луч указателя пересекается с плоскостью этой высоты
+    ///    (`getPointedPositionAtHeight`);
+    /// 5. `explored = visible && !onBorder` (626): на границе карты свет
+    ///    остаётся включённым, но чёрным; белый (`MAX_COLOUR` 511) — на
+    ///    не-граничном тайле. На неисследованном он белый: рука освещает
+    ///    туман, на который указывает (отклонение от оригинала), хотя сам
+    ///    тайл и получает «каменную» высоту.
+    ///
+    /// `None` = света в кадре нет (`enabled = false`): не на карте, на GUI,
+    /// в режиме ROOM или луч не пересекает плоскость света.
+    fn update_cursor_light(&self) -> Option<LightSource> {
+        let world = self.world.as_ref()?;
+        let (origin, direction) = self.pointer_ray()?;
+        // `isOnGui`: курсор над кнопкой HUD (`isCursorOnGUI`).
+        let on_gui = self.cursor.is_some_and(|cursor| {
+            self.hud_assets
+                .as_ref()
+                .is_some_and(|assets| assets.hit(cursor.x as f32, cursor.y as f32).is_some())
+        });
+        // `isOnMap` (`PlayerInteractionState.java:630-634`): не на GUI, и
+        // пик по карте попал в её тайл. Отсечение туманом (`isBlock`) уже
+        // внутри пика; луч за карту даёт тайл вне её границ.
+        let pick = if on_gui {
+            None
+        } else {
+            tile_picker::pick(origin, direction, |point| world.is_block(point))
+        };
+        let Some(pick) = pick else {
+            return None;
+        };
+        let Some((x, y)) = map_point(world, pick.tile) else {
+            return None;
+        };
+        // `visible = isOnMap && !isOnGui && type != ROOM`
+        // (`PlayerInteractionState.java:602`; `isOnMap` уже включает
+        // `!isOnGui`). Скрытый свет в кадр не попадает:
+        // `LightRules.updateCursorLight` ставит `enabled=false`
+        // (`LightSource.isEnabled`), а `SceneLights.update` такие источники
+        // пропускает (`SceneLights.java:152`).
+        let visible = self.interaction_kind != InteractionKind::Room;
+        if !visible {
+            return None;
+        }
+        // `onBorder` (`PlayerInteractionState.java:604-610`): край карты.
+        // Свет там остаётся включённым, но чёрным.
+        let on_border =
+            x < 1 || y < 1 || x >= world.width - 1 || y >= world.height - 1;
+        // `overSolid = !visible || isSolid(p) || !isExplored(p)`
+        // (617-618): неисследованный (включая воспринятый claim scan)
+        // тайл рисуется камнем, поэтому получает высоту стены.
+        let over_solid = world.is_solid(&self.kwd, x, y) || !world.is_explored(x, y);
+        let height = if over_solid {
+            CURSOR_LIGHT_HEIGHT
+        } else {
+            CURSOR_LIGHT_HEIGHT_OPEN
+        };
+        // `getPointedPositionAtHeight` (`SelectionHandler.java:120-128`):
+        // луч от камеры до плоскости высоты света. При почти горизонтальном
+        // луче Java возвращает прошлую точку; в порте без состояния такой
+        // луч просто не даёт света.
+        let position = point_ray_at_height(origin, direction, height)?;
+        // `explored = visible && !onBorder` (626): белый (`MAX_COLOUR`) на
+        // не-граничном тайле, иначе чёрный (свет включён, но не светит).
+        // Исследованность здесь не проверяется: рука освещает туман, на
+        // который указывает (отклонение от оригинала).
+        let explored = !on_border;
+        let value = if explored { CURSOR_LIGHT_MAX_COLOUR } else { 0.0 };
+        Some(LightSource {
+            position,
+            color: [value / 255.0, value / 255.0, value / 255.0],
+            intensity: CURSOR_LIGHT_INTENSITY,
+            radius: CURSOR_LIGHT_RADIUS_TILES,
+            // `LightSource.needsSmoothFalloff`: только курсор.
+            flags: LIGHT_FLAG_SMOOTH_FALLOFF,
+        })
+    }
+
     /// Позиция указателя в экранных координатах. В режиме `--shot` событий
     /// мыши нет; чтобы скриншот не зависел от физической позиции мыши,
     /// ставим указатель в центр окна (обычный запуск это не затрагивает).
@@ -5325,6 +5689,8 @@ impl App {
             || self.hand.has_creature()
             || self.effects.particle_count() > 0
             || self.effects.effect_count() > 0
+            // Курсорный свет двигается с мышью и камерой каждый кадр.
+            || self.update_cursor_light().is_some()
             || self
                 .scene
                 .as_ref()
@@ -5516,6 +5882,26 @@ pub(crate) fn ray_aabb(
         }
     }
     (t_max >= 0.0).then_some(t_min)
+}
+
+/// Порт `SelectionHandler.getPointedPositionAtHeight`: пересечение луча
+/// указателя с горизонтальной плоскостью `height`. `direction` не обязан
+/// быть единичным (Java: `far - near`); при почти горизонтальном луче
+/// возвращается `None` (Java оставляет прошлую точку).
+fn point_ray_at_height(
+    origin: [f32; 3],
+    direction: [f32; 3],
+    height: f32,
+) -> Option<[f32; 3]> {
+    if direction[1].abs() < 1e-5 {
+        return None;
+    }
+    let t = (height - origin[1]) / direction[1];
+    Some([
+        origin[0] + direction[0] * t,
+        height,
+        origin[2] + direction[2] * t,
+    ])
 }
 
 /// Тайл наведённой сущности (для приоритета жертвы пыток).
@@ -5800,24 +6186,16 @@ mod tests {
     }
 
     fn deform_test_group(kind: DeformKind) -> SceneGroup {
-        SceneGroup {
-            texture: None,
-            alpha_blend: false,
-            alpha_additive: false,
-            double_sided: false,
-            tagged: false,
-            unlit: false,
-            no_depth_test: false,
-            deform: kind,
-            vertices: vec![Vertex {
-                x: 1.0,
-                y: 1.0,
-                z: 1.0,
-                color: 0,
-                u: 0.0,
-                v: 0.0,
-            }],
-        }
+        let mut group = scene_group(None, false, false, false, false, false, false, kind);
+        group.vertices = vec![Vertex {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+            color: 0,
+            u: 0.0,
+            v: 0.0,
+        }];
+        group
     }
 
     #[test]
@@ -6282,6 +6660,9 @@ pub fn run(
         effects,
         deformer: None,
         light_cache: StaticLightCache::default(),
+        // `PlayerMapViewState:191`: потолок скрыт до вселения.
+        ceiling_visible: false,
+        interaction_kind: InteractionKind::None,
         result_reported: false,
         game_sounds: GameSoundPlayer::default(),
     };

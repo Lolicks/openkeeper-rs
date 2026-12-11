@@ -40,6 +40,49 @@ const SEARCH_LIMIT: f32 = 4.0;
 /// Порт `ClearanceField.SEARCH_RADIUS`.
 const SEARCH_RADIUS: i32 = 5;
 
+/// `DkFalloff.glsllib` `DK_SOFT_FALLOFF_TAIL_TILES` (как в scene.rs).
+pub const SOFT_FALLOFF_TAIL: f32 = 0.1;
+
+/// Порт `dkFalloff` (таблица DK2, как [`crate::scene`]).
+fn dk_falloff(n: f32) -> f32 {
+    if n < 0.5 {
+        1e6
+    } else if n < 256.0 {
+        0.25 + 16.0 / n
+    } else {
+        n - 256.0
+    }
+}
+
+/// Порт `dkFalloffMonotonic` (только для smooth-источников, курсор).
+fn dk_falloff_monotonic(n: f32) -> f32 {
+    if n < 0.5 {
+        1e6
+    } else {
+        0.25 + 16.0 / n
+    }
+}
+
+/// `dkTorchEdgeTint` (`DkFalloff.glsllib`): к краю пятна факела зелёный и
+/// синий гаснут быстрее красного (0.8/1.4).
+fn torch_edge_tint(contribution: [f32; 3], color: [f32; 3]) -> [f32; 3] {
+    let peak = color[0].max(color[1]).max(color[2]);
+    let f = if peak > 0.0 {
+        (contribution[0]
+            .max(contribution[1])
+            .max(contribution[2])
+            / peak)
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    [
+        contribution[0],
+        contribution[1] * f.powf(0.8),
+        contribution[2] * f.powf(1.4),
+    ]
+}
+
 /// Порт `Ceiling.HEIGHT_APEX`.
 pub const HEIGHT_APEX: f32 = 4.0;
 /// Порт `Ceiling.STEP`: половина тайла между вершинами и для нормалей.
@@ -351,12 +394,14 @@ pub fn normal_at(samples: &mut ClearanceFieldSamples<'_>, px: f32, py: f32) -> [
     [slope_u / length, -1.0 / length, slope_v / length]
 }
 
-/// Вершина потолка: позиция, нормаль и UV.
+/// Вершина потолка: позиция, нормаль, UV и суммарный вклад источников
+/// (по каналам, до `dkSoftClamp`; потолок освещают только источники ниже).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CeilingVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    pub brightness: [f32; 3],
 }
 
 /// Ссылка на материал батча — порт материала `Ceiling.construct`.
@@ -392,6 +437,81 @@ pub struct CeilingBatch {
     pub vertices: Vec<CeilingVertex>,
     /// Треугольники (индексы в `vertices`).
     pub indices: Vec<u32>,
+}
+
+impl CeilingBatch {
+    /// Индексы, развёрнутые в неиндексированный triangle list: D3D9-рендер
+    /// рисует только `DrawPrimitive` (`d3d9.rs:1147`), без индексного буфера.
+    /// Каждый треугольник `(a, b, c)` даёт вершины `[a, b, c]` по порядку.
+    pub fn triangles(&self) -> impl Iterator<Item = u32> + '_ {
+        self.indices.iter().copied()
+    }
+
+    /// Вершины батча в порядке triangle list (для неиндексированного пути).
+    pub fn triangle_vertices(&self) -> impl Iterator<Item = CeilingVertex> + '_ {
+        self.triangles()
+            .filter_map(|index| self.vertices.get(index as usize).copied())
+    }
+
+    /// Суммарная яркость источников в вершинах батча: порт per-light цикла
+    /// `Vertex.vert` без насыщения канала (его делает `dkSoftClamp` суммы).
+    ///
+    /// `lights` — источники в jME-координатах (`[x, высота, z]`), как у
+    /// `LightSource`: позиция, радиус, интенсивность, цвет и флаг
+    /// `smoothFalloff` (bit 0, у курсора).
+    pub fn compute_brightness<L>(&mut self, lights: L)
+    where
+        L: IntoIterator<Item = (([f32; 3], f32, f32, [f32; 3]), bool, bool, bool)>,
+    {
+        // (позиция, радиус, интенсивность, цвет), smooth, torch, yields.
+        let lights: Vec<_> = lights.into_iter().collect();
+        for vertex in &mut self.vertices {
+            let mut sum = [0.0f32; 3];
+            let mut yielding = [0.0f32; 3];
+            let mut torch_strength = 0.0f32;
+            for &((position, radius, intensity, color), smooth, torch, yields) in &lights {
+                // `dkPointLightContribution` возвращает `lightColor * min(k, 1)`:
+                // насыщение по k до умножения на цвет (в `source_brightness`
+                // уже внутри).
+                let k = source_brightness(
+                    vertex.position,
+                    vertex.normal,
+                    position,
+                    radius,
+                    intensity,
+                    smooth,
+                );
+                if k <= 0.0 {
+                    continue;
+                }
+                let mut contribution = [color[0] * k, color[1] * k, color[2] * k];
+                if torch {
+                    // `Vertex.vert`: сила факела до edge-tint, затем тинт.
+                    let peak = color[0].max(color[1]).max(color[2]);
+                    let lit = contribution[0]
+                        .max(contribution[1])
+                        .max(contribution[2]);
+                    torch_strength =
+                        torch_strength.max(if peak > 0.0 { (lit / peak).clamp(0.0, 1.0) } else { 0.0 });
+                    contribution = torch_edge_tint(contribution, color);
+                }
+                if yields {
+                    for channel in 0..3 {
+                        yielding[channel] += contribution[channel];
+                    }
+                } else {
+                    for channel in 0..3 {
+                        sum[channel] += contribution[channel];
+                    }
+                }
+            }
+            let yield_scale = 1.0 - torch_strength.clamp(0.0, 1.0);
+            for channel in 0..3 {
+                sum[channel] += yielding[channel] * yield_scale;
+            }
+            vertex.brightness = sum;
+        }
+    }
 }
 
 /// Тинт ambient порта `MapViewController.setTerrainMaterialLighting`.
@@ -478,7 +598,54 @@ fn add_vertex(
         position,
         normal,
         uv: [u, v],
+        // Шейдер суммирует только свет: ambient карты масштабирован нулём
+        // (`Ceiling.construct`: `AmbientScale = 0`).
+        brightness: [0.0; 3],
     });
+}
+
+/// Яркость источника в точке потолка — точный `dkPointLightContribution`
+/// (`DkFalloff.glsllib`) с нормальным членом: нормаль потолка смотрит вниз,
+/// поэтому источник должен быть НИЖЕ поверхности, иначе вклад нулевой.
+///
+/// Невыразимо в fixed-function D3D9 (per-light цикл шейдера), поэтому
+/// яркость сворачивается в множитель цвета вершины, а цвет источника
+/// теряется (взят максимум канала). Ambient/Specular материала
+/// (`setTerrainMaterialLighting`) переносятся как материал батча.
+pub fn source_brightness(
+    position: [f32; 3],
+    normal: [f32; 3],
+    light_position: [f32; 3],
+    radius: f32,
+    intensity: f32,
+    smooth_falloff: bool,
+) -> f32 {
+    let d = [
+        light_position[0] - position[0],
+        light_position[1] - position[1],
+        light_position[2] - position[2],
+    ];
+    let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    let r = radius + SOFT_FALLOFF_TAIL;
+    let r2 = r * r;
+    if r2 <= 0.0 || d2 >= r2 {
+        return 0.0;
+    }
+    let facing = normal[0] * d[0] + normal[1] * d[1] + normal[2] * d[2];
+    // `dkPointLightContribution`: у верхних граней |facing|, иначе max(facing, 0).
+    let lam = if normal[1] > 0.5 {
+        facing.abs()
+    } else {
+        facing.max(0.0)
+    } * intensity;
+    let n = (16.0 * d2).floor();
+    let f = if smooth_falloff {
+        dk_falloff_monotonic(n)
+    } else {
+        dk_falloff(n)
+    };
+    let k = (r2 - d2) * f * (1.0 / r2) * lam;
+    k.min(1.0).max(0.0)
 }
 
 /// Меш одного материального батча: 3×3 вершин на тайл, 2×2 квада,
@@ -678,14 +845,21 @@ where
 
     // Твёрдость для ClearanceField: SOLID или столб. Один проход, чтобы
     // окно поиска не переразрешал террейн 81 раз на тайл.
+    //
+    // Как `MapViewController.createSolidGrid` (493-509): используется
+    // `getTerrain(t)`, то есть для невидимого тайла — заглушка тумана
+    // (`World::render_terrain_id`), а не настоящий террейн. Поэтому под
+    // туманом потолок упирается в «каменную» стену и заканчивается точно на
+    // границе видимости.
     let mut solid = vec![false; width * height];
     for tile in &world.tiles {
         let index = tile.y as usize * width + tile.x as usize;
         if index >= solid.len() {
             continue;
         }
-        solid[index] = terrains
-            .get(&tile.terrain_id)
+        solid[index] = world
+            .render_terrain_id(tile.x, tile.y)
+            .and_then(|id| terrains.get(&id))
             .map(|terrain| terrain.has_flag(terrain_flag::SOLID))
             .unwrap_or(true);
     }
@@ -700,7 +874,13 @@ where
     let mut batch_tiles: BTreeMap<(u8, Option<String>), Vec<(u16, u16)>> = BTreeMap::new();
     let mut ceiling_tile_count = 0usize;
     for tile in &world.tiles {
-        let Some(terrain) = terrains.get(&tile.terrain_id) else {
+        // Java `refreshCeilingSurface` (443-449) берёт `getTerrain(tile)`:
+        // невидимый тайл разрешается в заглушку тумана, а он SOLID и в
+        // батч не попадает (тот же отсев, что и явная проверка `isVisible`).
+        let Some(terrain) = world
+            .render_terrain_id(tile.x, tile.y)
+            .and_then(|id| terrains.get(&id))
+        else {
             continue;
         };
         if terrain.has_flag(terrain_flag::SOLID)
@@ -1200,5 +1380,65 @@ mod tests {
             .zip(bent.iter().flat_map(|batch| batch.vertices.iter()))
             .any(|(a, b)| a.position != b.position || a.normal != b.normal);
         assert!(changed, "потолок не деформирован");
+    }
+
+    #[test]
+    fn ceiling_brightness_only_from_lights_below() {
+        // Нормаль потолка смотрит вниз: источник НИЖЕ освещает, выше — нет
+        // (`dkPointLightContribution`, нормальный член `max(facing, 0)`).
+        let position = [0.0, 4.0, 0.0];
+        let normal = [0.0, -1.0, 0.0];
+        let below = source_brightness(position, normal, [0.0, 3.0, 0.0], 1.5, 1.0, false);
+        let above = source_brightness(position, normal, [0.0, 5.0, 0.0], 1.5, 1.0, false);
+        assert!(below > 0.0, "источник под потолком должен светить");
+        assert_eq!(above, 0.0, "источник над потолком не светит");
+        // За радиусом + мягким хвостом вклада нет.
+        let far = source_brightness(position, normal, [0.0, 0.0, 0.0], 1.5, 1.0, false);
+        assert_eq!(far, 0.0);
+    }
+
+    #[test]
+    fn brightness_sums_and_yields_to_torches() {
+        let mut batch = CeilingBatch {
+            terrain_id: LAND,
+            ceiling_resource: None,
+            material: material_for(&Terrain::default(), "Ceiling", None),
+            tiles: vec![(0, 0)],
+            vertices: vec![CeilingVertex {
+                position: [0.0, 4.0, 0.0],
+                normal: [0.0, -1.0, 0.0],
+                uv: [0.0, 0.0],
+                brightness: [0.0; 3],
+            }],
+            indices: vec![0],
+        };
+        let light = (([0.0, 3.0, 0.0], 1.5, 1.0, [1.0, 1.0, 1.0]), false, false, false);
+        // Один обычный источник: яркость = цвет * k.
+        batch.compute_brightness([light]);
+        let plain = batch.vertices[0].brightness;
+        assert!(plain[0] > 0.0 && plain[0] < 1.0);
+        assert_eq!(plain[0], plain[1]);
+        assert_eq!(plain[1], plain[2]);
+
+        // Только факел.
+        let torch = (([0.0, 3.0, 0.0], 1.5, 1.0, [1.0, 1.0, 1.0]), false, true, false);
+        batch.compute_brightness([torch]);
+        let torch_only = batch.vertices[0].brightness;
+        assert!(torch_only[0] > 0.0);
+        // Только уступающий источник (факела нет — не ослаблен).
+        let yielding = (([0.0, 3.0, 0.0], 1.5, 1.0, [1.0, 1.0, 1.0]), false, false, true);
+        batch.compute_brightness([yielding]);
+        let yield_only = batch.vertices[0].brightness;
+        assert!(yield_only[0] > 0.0);
+
+        // Вместе: уступающий гасится силой факела
+        // (`Vertex.vert`: `sum += yieldingSum * (1 - clamp(torchStrength))`).
+        batch.compute_brightness([torch, yielding]);
+        let mixed = batch.vertices[0].brightness;
+        assert!(mixed[0] > torch_only[0], "вклад уступающего добавляется");
+        assert!(
+            mixed[0] < torch_only[0] + yield_only[0],
+            "уступающий источник ослаблен факелом"
+        );
     }
 }
