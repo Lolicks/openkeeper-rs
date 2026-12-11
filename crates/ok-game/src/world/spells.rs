@@ -15,15 +15,18 @@
 //! 6. `isRecharged` — с последнего сотворения прошло `rechargeTime`.
 //!
 //! Только после всех проверок списывается мана, записывается время
-//! перезарядки (`KeeperSpellCast`) и публикуется `SHOT_LAUNCH`. Конкретные
-//! эффекты заклинаний пока не перенесены: единственное готовое — Призыв к
-//! оружию в [`super::call_to_arms`], остальные проходят проверки и оплату,
-//! после чего остаётся TODO на `ShotsController.createShot`.
+//! перезарядки (`KeeperSpellCast`) и публикуется `SHOT_LAUNCH`, затем
+//! `ShotsController.createShot` выстрела заклинания (урон + `process` у
+//! [`super::shots`]); Призыв к оружию идёт своим путём в
+//! [`super::call_to_arms`]. Отдельно проверяется правило жнеца
+//! (`ReaperSummoner.checkReaperRule`).
 //!
 //! Оригинал: Copyright (C) 2014-2026 OpenKeeper, GPL-3.0-or-later.
 
 use ok_assets::kwd::art::ArtResource;
-use ok_assets::kwd::catalog2::{KeeperSpell, KeeperSpellCastRule, KeeperSpellTargetRule};
+use ok_assets::kwd::catalog2::{
+    KeeperSpell, KeeperSpellCastRule, KeeperSpellTargetRule, ShotProcessType,
+};
 use ok_assets::kwd::creatures::creature_flag;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::KwdFile;
@@ -53,6 +56,8 @@ pub enum KeeperSpellCastFailure {
     TargetRule,
     /// `isRecharged` вернул `false`.
     NotRecharged,
+    /// `ReaperSummoner.checkReaperRule`: у хранителя уже есть Рогатый жнец.
+    ReaperAlreadySummoned,
 }
 
 impl KeeperSpellCastFailure {
@@ -67,6 +72,7 @@ impl KeeperSpellCastFailure {
             Self::CastRule => "cast rule",
             Self::TargetRule => "target rule",
             Self::NotRecharged => "not recharged",
+            Self::ReaperAlreadySummoned => "reaper already summoned",
         }
     }
 }
@@ -93,6 +99,8 @@ pub struct KeeperSpellTarget {
     pub horny: bool,
     /// Тайл цели (`entityPositionLookup.getEntityLocation(target)`).
     pub tile: Option<Point>,
+    /// Существо-цель (`EntityId target` в Java) для `createShot`.
+    pub creature_id: Option<WorldCreatureId>,
 }
 
 impl KeeperSpellTarget {
@@ -103,6 +111,7 @@ impl KeeperSpellTarget {
         chicken: false,
         horny: false,
         tile: None,
+        creature_id: None,
     };
 
     /// Цель — обычное существо хранителя `owner_id`.
@@ -113,6 +122,7 @@ impl KeeperSpellTarget {
             chicken: false,
             horny: false,
             tile: None,
+            creature_id: None,
         }
     }
 }
@@ -131,9 +141,9 @@ pub struct KeeperSpellCastCheck {
 pub enum KeeperSpellCastOutcome {
     /// Поднято знамя Призыва к оружию существующим эффектом.
     CallToArms(WorldBannerId),
-    /// Проверки, оплата и перезарядка прошли; эффект заклинания ещё не
-    /// перенесён (каркас с TODO).
-    EffectNotPorted { shot_type_id: u8 },
+    /// Проверки, оплата и перезарядка прошли; выстрел заклинания создан
+    /// (`ShotsController.createShot`).
+    ShotCreated { shot_type_id: u8 },
 }
 
 impl KeeperSpellCastOutcome {
@@ -141,7 +151,7 @@ impl KeeperSpellCastOutcome {
     pub fn banner_id(self) -> Option<WorldBannerId> {
         match self {
             Self::CallToArms(id) => Some(id),
-            Self::EffectNotPorted { .. } => None,
+            Self::ShotCreated { .. } => None,
         }
     }
 
@@ -149,7 +159,7 @@ impl KeeperSpellCastOutcome {
     pub fn shot_type_id(self) -> Option<u8> {
         match self {
             Self::CallToArms(_) => None,
-            Self::EffectNotPorted { shot_type_id } => Some(shot_type_id),
+            Self::ShotCreated { shot_type_id } => Some(shot_type_id),
         }
     }
 }
@@ -200,6 +210,7 @@ impl World {
             chicken: false,
             horny,
             tile: position_tile(creature.pose.position),
+            creature_id: Some(id),
         })
     }
 
@@ -294,12 +305,46 @@ impl World {
             spell.shot_type_id
         };
 
-        // TODO(Java `GameWorldController.castKeeperSpell`): выбрать
-        // `bonusShotData*` по `spellUpgraded`, вызвать
         // `ShotsController.createShot(shotTypeId, shotData1, shotData2,
-        // playerId, position, target, null)` и `ReaperSummoner.checkReaperRule`.
-        // В Rust `create_shot` не обрабатывает `Shot.ProcessType` заклинаний.
-        Some(KeeperSpellCastOutcome::EffectNotPorted { shot_type_id })
+        // playerId, position, target, null)`: данные — бонусные при
+        // улучшенной книге, позиция — тайл каста на полу.
+        let (shot_data1, shot_data2) = if check.upgraded {
+            (spell.bonus_shot_data1, spell.bonus_shot_data2)
+        } else {
+            (spell.shot_data1, spell.shot_data2)
+        };
+        self.create_shot(
+            kwd,
+            shot_type_id,
+            shot_data1,
+            shot_data2,
+            player_id,
+            [f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)],
+            target.creature_id,
+            None,
+        );
+        Some(KeeperSpellCastOutcome::ShotCreated { shot_type_id })
+    }
+
+    /// Порт `ReaperSummoner.checkReaperRule`: заклинание вызова жнеца
+    /// нельзя сотворить, пока у хранителя есть Рогатый жнец.
+    fn check_reaper_rule(&self, kwd: &KwdFile, spell: &KeeperSpell, player_id: u8) -> bool {
+        let summon_reaper = kwd
+            .shots
+            .as_ref()
+            .and_then(|shots| shots.get(&spell.shot_type_id))
+            .is_some_and(|shot| shot.parsed_process_type() == Some(ShotProcessType::SummonReaper));
+        if !summon_reaper {
+            return true;
+        }
+        !self.creatures().any(|(_, creature)| {
+            creature.owner_id == player_id
+                && kwd
+                    .creatures
+                    .as_ref()
+                    .and_then(|defs| defs.get(&creature.creature_id))
+                    .is_some_and(|def| def.has_flag(creature_flag::IS_HORNY))
+        })
     }
 
     fn validate_keeper_spell_cast(
@@ -346,6 +391,11 @@ impl World {
         }
         if !check_target_rule(spell, keeper, target) {
             return Err(KeeperSpellCastFailure::TargetRule);
+        }
+        // `ReaperSummoner.checkReaperRule`: только на настоящем касте
+        // (курсор Java смотрит лишь `isValidCast`).
+        if now.is_some() && !self.check_reaper_rule(kwd, spell, player_id) {
+            return Err(KeeperSpellCastFailure::ReaperAlreadySummoned);
         }
 
         if let Some(now) = now {
@@ -567,7 +617,7 @@ mod tests {
             .expect("cast");
         assert_eq!(
             outcome,
-            KeeperSpellCastOutcome::EffectNotPorted { shot_type_id: 2 }
+            KeeperSpellCastOutcome::ShotCreated { shot_type_id: 2 }
         );
         assert_eq!(world.keeper(3).unwrap().mana(), 950);
         assert_eq!(world.mana.spell_cast_time(3, 2), Some(10.0));

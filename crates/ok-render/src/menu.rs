@@ -457,6 +457,9 @@ struct MenuApp {
     cutscene_return: Option<String>,
     /// Уровень, чей брифинг сейчас показан (стартует по `startLevel(campaign)`).
     pending: Option<CampaignLevel>,
+    /// Сыграный уровень для экрана дебрифинга (порт состояния Java
+    /// `debriefingCampaignLevel`): заголовок, картинки и речь ментора.
+    debrief_level: Option<CampaignLevel>,
     /// Запущенная дочерняя игра: пока она идёт, окно меню скрыто.
     game: Option<PendingGame>,
     /// Звуковой движок; `None` — звук недоступен, меню работает молча.
@@ -578,6 +581,7 @@ impl MenuApp {
             cutscene_frame: None,
             cutscene_frame_size: None,
             cutscene_queue: Vec::new(),
+            debrief_level: None,
         })
     }
 
@@ -1394,6 +1398,7 @@ impl MenuApp {
         let _ = std::fs::remove_file(&game.result_path);
         match outcome {
             LevelOutcome::Won => {
+                self.debrief_level = Some(game.level.clone());
                 // Java PlayerState.endGame (только победа): увеличить
                 // попытки, отметить COMPLETED, LEVEL_NUMBER = level + 1 и
                 // сохранить настройки. Поражение прогресс не меняет.
@@ -1430,6 +1435,7 @@ impl MenuApp {
             // Поражение: Java показывает только дебрифинг, прогресс и
             // попытки не трогаются.
             LevelOutcome::Lost => {
+                self.debrief_level = Some(game.level.clone());
                 self.start_ambient();
                 self.show_debriefing(false);
             }
@@ -1444,9 +1450,48 @@ impl MenuApp {
         }
     }
 
-    /// Дебрифинг с итогом (`fill_debriefing`) или `start`, если его нет.
+    /// Дебрифинг с итогом (`fillDebriefingScreen`) или `start`, если его нет.
     fn show_debriefing(&mut self, won: bool) {
         if fill_debriefing(&mut self.doc, &self.assets.texts, won) {
+            // Заголовок (`GameLevel.getTitle`), картинки целей и речь
+            // ментора — как в Java для сыгранного уровня.
+            if let Some(level) = self.debrief_level.clone() {
+                let base = briefing_base_name(&level, &self.dk2_root);
+                if let Some(bundle) = load_briefing_bundle(&self.assets, &level, &base) {
+                    let level_name = bundle.get(&0).cloned().unwrap_or_default();
+                    let subtitle = bundle.get(&1).cloned().unwrap_or_default();
+                    let title = if level_name.is_empty() {
+                        subtitle
+                    } else {
+                        format!("\"{level_name}\" - {subtitle}")
+                    };
+                    if let Some(screen) = self.doc.screen_mut("debriefing") {
+                        screen.set_text("dLevelTitle", &title);
+                    }
+                }
+                if let Some(screen) = self.doc.screen_mut("debriefing") {
+                    hide_briefing_image(screen, "dMainObjectiveImage");
+                    hide_briefing_image(screen, "dSubObjectiveImage");
+                }
+                if let Some(texture) = briefing_image(&self.assets, &self.textures, &base, 0) {
+                    if let Some(screen) = self.doc.screen_mut("debriefing") {
+                        show_briefing_image(screen, "dMainObjectiveImage", &texture);
+                    }
+                }
+                if level.kind == LevelType::Level {
+                    if let Some(texture) = briefing_image(&self.assets, &self.textures, &base, 1) {
+                        if let Some(screen) = self.doc.screen_mut("debriefing") {
+                            show_briefing_image(screen, "dSubObjectiveImage", &texture);
+                        }
+                    }
+                }
+                // `playLevelSpeech(level, won ? 1 : 2)` (`SPEECH_MENTOR`).
+                if let Some(event) = cutscene::mentor_level_event_id(level.level, if won { 1 } else { 2 }) {
+                    if let Some(audio) = &self.audio {
+                        audio.play_speech(u32::from(event));
+                    }
+                }
+            }
             self.show_screen("debriefing");
         } else {
             self.show_screen("start");
@@ -1861,10 +1906,33 @@ fn find_node_mut<'a>(node: &'a mut UiNode, id: &str) -> Option<&'a mut UiNode> {
         .find_map(|child| find_node_mut(child, id))
 }
 
-/// Заполнить экран `debriefing` (порт `showDebriefingScreen`).
+/// Порт `Utils.timeToString`: дни без ведущего пробела, часы и минуты и
+/// секунды через `:`, итог обрезан по краям.
+fn time_to_string(mut time: i32) -> String {
+    let mut result = String::new();
+    let days = time / 86400;
+    if days != 0 {
+        time -= days * 86400;
+        result += &days.to_string();
+    }
+    let hours = time / 3600;
+    if hours != 0 {
+        time -= hours * 3600;
+        result += &format!(" {hours:02}:");
+    }
+    let minutes = time / 60;
+    time -= minutes * 60;
+    result += &format!("{minutes:02}:{time:02}");
+    result.trim().to_string()
+}
+
+/// Заполнить экран `debriefing` (порт `fillDebriefingScreen`).
 ///
 /// `levelWon` — текст `menu.21` (победа) или `menu.22` (поражение) из
-/// `Text.str`, `timeTaken` — `"0"`; прочие поля остаются как в XML (`?`).
+/// `Text.str`. Время берётся как в Java: `timeTaken` захардкожен в 0
+/// (данные `TIME_TAKEN` у оригинала закомментированы, FIXME там же), то
+/// есть `Utils.timeToString(0)` = `"00:00"`. Заголовок, картинки и речь —
+/// в `show_debriefing`.
 /// `false`, если экрана нет в разметке.
 fn fill_debriefing(
     doc: &mut UiDocument,
@@ -1877,7 +1945,7 @@ fn fill_debriefing(
     };
     let key = if won { "${menu.21}" } else { "${menu.22}" };
     screen.set_text("levelWon", &crate::menu_assets::substitute(key, texts));
-    screen.set_text("timeTaken", "0");
+    screen.set_text("timeTaken", &time_to_string(0));
     true
 }
 
@@ -2534,6 +2602,14 @@ mod tests {
             "openkeeper-menu-{}-{tag}.properties",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn time_to_string_matches_java_utils() {
+        assert_eq!(time_to_string(0), "00:00");
+        assert_eq!(time_to_string(65), "01:05");
+        assert_eq!(time_to_string(3661), "01:01:01");
+        assert_eq!(time_to_string(90061), "1 01:01:01");
     }
 
     #[test]

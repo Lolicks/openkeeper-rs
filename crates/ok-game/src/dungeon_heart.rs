@@ -15,7 +15,7 @@
 //! Оригинал: Copyright (C) 2014-2018 OpenKeeper, GPL-3.0-or-later.
 
 use crate::game_time::GameTimeCounter;
-use crate::world::{OBJECT_ARCHES_ID, OBJECT_BIG_STEPS_ID, OBJECT_PLUG_ID};
+use crate::world::{WorldObjectId, OBJECT_ARCHES_ID, OBJECT_BIG_STEPS_ID, OBJECT_PLUG_ID};
 
 /// Порт `DungeonHeartConstruction.PLUG_REMOVAL_TIME`.
 pub const PLUG_REMOVAL_TIME: f64 = 6.0;
@@ -49,6 +49,10 @@ pub struct HeartPlug {
     pub position: [f32; 3],
     /// Порт `Owner.ownerId`.
     pub owner_id: u8,
+    /// Объект плага в мире: в момент разлёта удаляется из мира
+    /// (`entityData.removeEntity`, Java DungeonHeartConstruction.java:192),
+    /// а не только скрывается из вида.
+    pub object: WorldObjectId,
 }
 
 /// Порт `GameEventService.emitEffect`: эффект и точка, где он играет.
@@ -82,6 +86,8 @@ pub struct DungeonHeartConstruction {
     done: bool,
     /// Эффекты, ожидающие передачи в `ok-render`.
     pending_effects: Vec<HeartEffect>,
+    /// Плаги, подлежащие удалению из мира вызывающим (`ok-render`).
+    pending_removed: Vec<WorldObjectId>,
 }
 
 impl DungeonHeartConstruction {
@@ -110,6 +116,7 @@ impl DungeonHeartConstruction {
             arches_fading_in: false,
             done: false,
             pending_effects: Vec::new(),
+            pending_removed: Vec::new(),
         }
     }
 
@@ -152,6 +159,9 @@ impl DungeonHeartConstruction {
                     effect_id: self.plug_effect_id,
                     position: plug.position,
                 });
+                // Java: `entityData.removeEntity(entityId)` (строка 192) —
+                // плаг уходит из мира, вызывающий удаляет его объектом.
+                self.pending_removed.push(plug.object);
             }
             self.plugs_removed = true;
         }
@@ -189,6 +199,11 @@ impl DungeonHeartConstruction {
         std::mem::take(&mut self.pending_effects)
     }
 
+    /// Забрать плаги, подлежащие удалению из мира (`removeEntity` в Java).
+    pub fn take_removed_plugs(&mut self) -> Vec<WorldObjectId> {
+        std::mem::take(&mut self.pending_removed)
+    }
+
     /// Порт `ObjectViewState.visible` для объектов сердца.
     ///
     /// Плаг виден до удаления; шаги и арки скрыты, пока строительство не
@@ -217,7 +232,9 @@ impl DungeonHeartConstruction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::{FLOOR_HEIGHT, OBJECT_ARCHES_ID, OBJECT_BIG_STEPS_ID, OBJECT_PLUG_ID};
+    use crate::world::{
+        WorldObjectId, FLOOR_HEIGHT, OBJECT_ARCHES_ID, OBJECT_BIG_STEPS_ID, OBJECT_PLUG_ID,
+    };
 
     const PLUG_EFFECT_ID: u16 = 208;
     const TICKS_PER_SECOND: u16 = 4;
@@ -231,6 +248,7 @@ mod tests {
             vec![HeartPlug {
                 position: [0.0, FLOOR_HEIGHT, 0.0],
                 owner_id: 3,
+                object: WorldObjectId(7),
             }],
         )
     }
@@ -337,6 +355,9 @@ mod tests {
         run_for(&mut heart, 0.2);
         let effects = heart.take_effects();
         assert_eq!(count_effects(&effects, PLUG_EFFECT_ID), 1);
+        // Плаг уходит из мира (`removeEntity`), а не только скрывается.
+        assert_eq!(heart.take_removed_plugs(), vec![WorldObjectId(7)]);
+        assert!(heart.take_removed_plugs().is_empty());
     }
 
     #[test]
@@ -394,10 +415,12 @@ mod tests {
                 HeartPlug {
                     position: [10.0, FLOOR_HEIGHT, 20.0],
                     owner_id: 3,
+                    object: WorldObjectId(0),
                 },
                 HeartPlug {
                     position: [30.0, FLOOR_HEIGHT, 40.0],
                     owner_id: 4,
+                    object: WorldObjectId(1),
                 },
             ],
         );

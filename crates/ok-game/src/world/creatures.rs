@@ -824,7 +824,7 @@ impl World {
     ///
     /// Склепы и точная вместимость Кладбища по-прежнему TODO: в Rust нет
     /// `GraveyardController.constructObjects`, см. `world/graveyard.rs`.
-    pub(super) fn spawn_creature(
+    pub(crate) fn spawn_creature(
         &mut self,
         kwd: &KwdFile,
         creature_id: i16,
@@ -1177,6 +1177,16 @@ impl World {
         self.creatures
             .get(id.0)
             .map_or(NEUTRAL_PLAYER_ID, WorldCreature::side_id)
+    }
+
+    /// `CreatureController.setWillFight`: `will_fight` снимает `Peaceful`,
+    /// иначе ставит его (действие триггеров `SET_FIGHT_FLAG`).
+    pub fn set_creature_will_fight(&mut self, id: WorldCreatureId, will_fight: bool) {
+        if let Some(creature) = self.creatures.get_mut(id.0) {
+            if !creature.removed {
+                creature.peaceful = !will_fight;
+            }
+        }
     }
 
     /// `CreatureController.turncoat`: наложить `Turncoat` на `duration`

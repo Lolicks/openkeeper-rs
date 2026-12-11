@@ -1600,7 +1600,18 @@ fn build_tabs(
 /// Порт `populateRoomTab` + `createRoomIcon`.
 fn room_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
     let mut items = Vec::new();
-    for entity in keeper.available_rooms() {
+    // Java держит списки доступного сортированными по `orderInEditor`
+    // (`Room.compareTo`, binarySearch-вставка): вкладка обходит именно
+    // этот порядок, а не порядок id.
+    let mut entities: Vec<_> = keeper.available_rooms().iter().collect();
+    let editor_order = kwd.get_rooms();
+    entities.sort_by_key(|entity| {
+        editor_order
+            .iter()
+            .position(|room| i16::from(room.room_id) == entity.id())
+            .unwrap_or(usize::MAX)
+    });
+    for entity in entities {
         let Ok(id) = u8::try_from(entity.id()) else {
             continue;
         };
@@ -1643,7 +1654,16 @@ fn room_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
 fn spell_items(world: &World, kwd: &KwdFile, keeper: &Keeper, player_id: u8) -> Vec<HudTabItem> {
     let mut items = Vec::new();
     let available_mana = keeper.mana().wrapping_sub(keeper.mana_loose());
-    for entity in keeper.available_spells() {
+    // Порядок вкладки — `orderInEditor` заклинаний, как `typesAvailable` в Java.
+    let mut entities: Vec<_> = keeper.available_spells().iter().collect();
+    let editor_order = kwd.get_keeper_spells();
+    entities.sort_by_key(|entity| {
+        editor_order
+            .iter()
+            .position(|spell| i16::from(spell.keeper_spell_id) == entity.id())
+            .unwrap_or(usize::MAX)
+    });
+    for entity in entities {
         if entity.id() == ONE_SHOT_REAPER_SPELL_ID {
             continue;
         }
@@ -1695,7 +1715,16 @@ fn spell_items(world: &World, kwd: &KwdFile, keeper: &Keeper, player_id: u8) -> 
 /// Порт `populateManufactureTab`: двери и ловушки мастерской.
 fn workshop_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
     let mut items = Vec::new();
-    for entity in keeper.available_doors() {
+    // Порядок — `orderInEditor` дверей, как `typesAvailable` в Java.
+    let mut entities: Vec<_> = keeper.available_doors().iter().collect();
+    let editor_order = kwd.get_doors();
+    entities.sort_by_key(|entity| {
+        editor_order
+            .iter()
+            .position(|door| i16::from(door.door_id) == entity.id())
+            .unwrap_or(usize::MAX)
+    });
+    for entity in entities {
         let Ok(id) = u8::try_from(entity.id()) else {
             continue;
         };
@@ -1731,7 +1760,16 @@ fn workshop_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
             ..HudTabItem::default()
         });
     }
-    for entity in keeper.available_traps() {
+    // Порядок ловушек — `orderInEditor`, как `typesAvailable` в Java.
+    let mut entities: Vec<_> = keeper.available_traps().iter().collect();
+    let editor_order = kwd.get_traps();
+    entities.sort_by_key(|entity| {
+        editor_order
+            .iter()
+            .position(|trap| i16::from(trap.trap_id) == entity.id())
+            .unwrap_or(usize::MAX)
+    });
+    for entity in entities {
         let Ok(id) = u8::try_from(entity.id()) else {
             continue;
         };
@@ -2312,5 +2350,34 @@ mod tests {
         assert!(elements.iter().any(|element| element.id == "killStat"));
         assert_eq!(model.statistics.value(StatKind::Kills), "7");
         assert_eq!(elements.len(), elements.len()); // элементы имеют стабильные id
+    }
+
+    /// Java держит доступные комнаты сортированными по `orderInEditor`
+    /// (`Room.compareTo`): вкладка идёт в редакторском порядке, не по id.
+    #[test]
+    fn room_tab_follows_editor_order_not_id_order() {
+        use ok_assets::kwd::catalog::Room;
+        use ok_game::researchable::{ResearchableEntity, ResearchableType};
+
+        let room = |room_id: u8, order_in_editor: u8| Room {
+            room_id,
+            order_in_editor,
+            ..Room::default()
+        };
+        let kwd = KwdFile {
+            rooms: Some([(1, room(1, 30)), (2, room(2, 10)), (3, room(3, 20))].into()),
+            ..KwdFile::default()
+        };
+        let mut keeper = Keeper::default();
+        for id in [1, 2, 3] {
+            assert!(keeper.add_available_researchable(ResearchableEntity::new(
+                id,
+                ResearchableType::Room
+            )));
+        }
+
+        let items = room_items(&kwd, &keeper);
+        let ids: Vec<i16> = items.iter().map(|item| item.id).collect();
+        assert_eq!(ids, vec![2, 3, 1]);
     }
 }

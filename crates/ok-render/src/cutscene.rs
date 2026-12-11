@@ -68,6 +68,26 @@ pub fn mentor_misc_event_id(misc: u16) -> Option<u16> {
     }
 }
 
+/// `MentorType.forLevel(level, index)`: речь брифинга (index 0) и
+/// дебрифингов победы/поражения (1/2) кампанейного уровня. Записи
+/// `LEV<уровень><номер>` в enum идут подряд с id 1200; на уровень —
+/// 3–11 реплик (уровни 6, 11, 15 с вариациями — больше).
+pub fn mentor_level_event_id(level: u8, index: u8) -> Option<u16> {
+    const FIRST: [u16; 20] = [
+        1200, 1203, 1206, 1209, 1212, 1216, 1224, 1228, 1232, 1236, 1240, 1251, 1255, 1259, 1263,
+        1271, 1275, 1279, 1283, 1286,
+    ];
+    const COUNT: [u16; 20] = [3, 3, 3, 3, 4, 8, 4, 4, 4, 4, 11, 4, 4, 4, 8, 4, 4, 4, 3, 3];
+    if !(1..=20).contains(&level) {
+        return None;
+    }
+    let slot = (level - 1) as usize;
+    if u16::from(index) >= COUNT[slot] {
+        return None;
+    }
+    Some(FIRST[slot] + u16::from(index))
+}
+
 /// Таблица катсцен из `MainMenuScreenController` (порядок и данные эталона).
 fn build_table() -> Vec<CutsceneDef> {
     fn row(level: u8, image: &str, click: &str, movie: &str, speech: &str) -> CutsceneDef {
@@ -458,6 +478,19 @@ mod tests {
         assert_eq!(mentor_misc_event_id(228), Some(1497));
         assert_eq!(mentor_misc_event_id(0), None);
         assert_eq!(mentor_misc_event_id(229), None);
+    }
+
+    #[test]
+    fn level_speech_ids_are_contiguous_from_1200() {
+        // `MentorType.forLevel`: LEV<уровень><index+1>, id подряд с 1200.
+        assert_eq!(mentor_level_event_id(1, 0), Some(1200));
+        assert_eq!(mentor_level_event_id(1, 2), Some(1202));
+        assert_eq!(mentor_level_event_id(11, 10), Some(1250));
+        assert_eq!(mentor_level_event_id(11, 11), None);
+        assert_eq!(mentor_level_event_id(20, 2), Some(1288));
+        assert_eq!(mentor_level_event_id(20, 3), None);
+        assert_eq!(mentor_level_event_id(0, 0), None);
+        assert_eq!(mentor_level_event_id(21, 0), None);
     }
 
     #[test]

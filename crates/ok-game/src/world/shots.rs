@@ -9,17 +9,26 @@
 //! истечении и исчезает по флагам `DIE_WHEN_HIT_*`/`DIE_OVER_TIME`. Урон
 //! копится в `Damage` и применяется ближайшим `HealthSystem`, как в Java.
 //!
-//! Эффекты (`GameEventService.emitEffect`) не перенесены: шины событий
-//! `GameEventType` в порте ещё нет (U34). Дочерние выстрелы поддерживаются,
-//! если id есть в каталоге `Shots.kwd`. Вода/лава: Java `ShotSystem` их не
-//! обрабатывает, здесь попадание включается флагами `HIT_WATER`/`HIT_LAVA`
-//! и оставляет `hit_water_shot_id`/`hit_lava_shot_id`.
+//! Эффекты (`GameEventService.emitEffect`) не перенесены (U34). Обработка
+//! по `ShotProcessType` (`ShotsController.process`) подключена для
+//! `CREATE_CREATURE`, `CREATE_OBJECT`, `MODIFY_HEALTH`, `TURNCOAT`,
+//! `DRAIN`, `INSTANTANEOUS_HIT`, `SUMMON_REAPER`, `RAISE_DEAD`,
+//! `POSSESS_CREATURE` и пустого `FEAR`; остальные процессоры Java
+//! (`LIGHTNING`, `INFERNO`, `WIND`, `FREEZE`, `POISON_SPIT`, `ALARM`,
+//! `TREMOR`, `CHICKEN`, `SIGHT_OF_EVIL`, `MODIFY_ARMOUR`, `INVISIBLE`,
+//! `INVUNERABLE`) требуют отсутствующих в мире компонентов и систем —
+//! пока no-op, как неописанные типы у Java (только warning в лог).
+//! Дочерние выстрелы поддерживаются, если id есть в каталоге `Shots.kwd`.
+//! Вода/лава: Java `ShotSystem` их не обрабатывает, здесь попадание
+//! включается флагами `HIT_WATER`/`HIT_LAVA` и оставляет
+//! `hit_water_shot_id`/`hit_lava_shot_id`.
 
 use ok_assets::kwd::catalog::object_flag;
 use ok_assets::kwd::catalog2::{
     shot_flag, shot_process_flag, Shot, ShotAttackCategory, ShotCollideType,
     ShotDamageType, ShotProcessType,
 };
+use ok_assets::kwd::creatures::creature_flag;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::KwdFile;
 
@@ -136,8 +145,8 @@ impl World {
     }
 
     /// Порт `ShotsController.createShot`: мгновенный выстрел (`Pressure`/
-    /// `Trigger` ловушки) — урон сразу, без летящей сущности. `process`
-    /// (заклинания/эффекты) не перенесён.
+    /// `Trigger` ловушки, заклинания хранителя) — урон и `process` сразу,
+    /// без летящей сущности.
     pub fn create_shot(
         &mut self,
         kwd: &KwdFile,
@@ -179,7 +188,234 @@ impl World {
         }
         self.shot_hit_thing_damage(definition, &shot, target);
         self.shot_damage_area(kwd, definition, &shot);
+        // `ShotsController.createShot`: `damage` затем `process`.
+        self.shot_process(kwd, &shot, target);
         true
+    }
+
+    /// Порт `ShotsController.process` (процессоры `Shot.ProcessType`):
+    /// параллельно с Java подключены процессоры, опирающиеся на
+    /// существующие системы мира; остальные — no-op (см. заголовок).
+    fn shot_process(&mut self, kwd: &KwdFile, shot: &WorldShot, target: Option<WorldCreatureId>) {
+        let Some(definition) = kwd.shots.as_ref().and_then(|shots| shots.get(&shot.shot_id)) else {
+            return;
+        };
+        match definition.parsed_process_type() {
+            Some(ShotProcessType::CreateCreature) => {
+                // `spawnCreature(..., CONJURE)`: падение с `DROP_HEIGHT`.
+                for _ in 0..shot.shot_data2 {
+                    if let Some(id) = self.spawn_creature(
+                        kwd,
+                        shot.shot_data1 as i16,
+                        shot.owner_id,
+                        [shot.position[0], shot.position[2]],
+                        1,
+                    ) {
+                        let creature = &mut self.creatures[id.0];
+                        creature.fall = Some(super::creatures::CreatureFall {
+                            fall_type: super::creatures::FallType::Conjured,
+                            height: super::creatures::DROP_HEIGHT,
+                        });
+                        creature.falling = true;
+                    }
+                }
+            }
+            Some(ShotProcessType::CreateObject) => {
+                let object_id = shot.shot_data1 as u8;
+                let gold = kwd
+                    .objects
+                    .as_ref()
+                    .and_then(|objects| objects.get(&object_id))
+                    .is_some_and(|object| object.flags & object_flag::OBJECT_TYPE_GOLD != 0);
+                if kwd
+                    .objects
+                    .as_ref()
+                    .is_some_and(|objects| objects.contains_key(&object_id))
+                {
+                    self.push_object(super::WorldObject {
+                        object_id,
+                        owner_id: shot.owner_id,
+                        position: [
+                            shot.position[0],
+                            super::object_position_y(object_id),
+                            shot.position[2],
+                        ],
+                        rotation: 0.0,
+                        additional_mesh: None,
+                        // Java generic-ветка: `Spellbook(null, null)` —
+                        // инертна; Rust-библиотечной сущности не создаём.
+                        library_item: None,
+                        loose_gold: gold.then_some(shot.shot_data2),
+                        health: super::object_health(kwd, object_id),
+                        damage: 0,
+                        regeneration: super::object_regeneration(kwd, object_id),
+                        regeneration_time: None,
+                        decay: None,
+                    });
+                }
+            }
+            Some(ShotProcessType::ModifyHealth) => {
+                if let Some(target) = target {
+                    self.set_damage(target, -shot.shot_data1);
+                }
+            }
+            Some(ShotProcessType::Turncoat) => {
+                if let Some(target) = target {
+                    self.turncoat_creature(target, shot.owner_id, f64::from(shot.shot_data1));
+                }
+            }
+            Some(ShotProcessType::Drain) => {
+                if let (Some(target), Some(ShotSource::Creature(shooter))) = (target, shot.shooter) {
+                    let amounts = (
+                        self.creature(target).and_then(|creature| creature.health),
+                        self.creature(shooter).and_then(|creature| creature.health),
+                    );
+                    if let (Some(target_health), Some(shooter_health)) = amounts {
+                        let amount = (shooter_health.maximum.wrapping_mul(shot.shot_data1) / 100)
+                            .min(target_health.current);
+                        self.set_damage(target, amount);
+                        self.set_damage(shooter, -amount);
+                    }
+                }
+            }
+            Some(ShotProcessType::InstantaneousHit) => {
+                if definition.death_shot_id != 0 {
+                    self.create_shot(
+                        kwd,
+                        definition.death_shot_id,
+                        shot.shot_data1,
+                        shot.shot_data2,
+                        shot.owner_id,
+                        shot.position,
+                        target,
+                        None,
+                    );
+                }
+            }
+            Some(ShotProcessType::SummonReaper) => {
+                // Порт `ReaperSummoner.summon`.
+                let reaper_id = kwd.creatures.as_ref().and_then(|defs| {
+                    defs.iter()
+                        .find(|(_, def)| def.has_flag(creature_flag::IS_HORNY))
+                        .map(|(&id, _)| id)
+                });
+                if let Some(reaper_id) = reaper_id {
+                    let timed = shot.shot_data1 > 0;
+                    let level = if timed {
+                        kwd.level
+                            .as_ref()
+                            .and_then(|level| level.one_shot_horny_lev)
+                            .unwrap_or(0)
+                            .max(1)
+                    } else {
+                        10 // `ReaperSummoner.SPELL_REAPER_LEVEL`
+                    };
+                    let mana_drain = if timed {
+                        0
+                    } else {
+                        kwd.get_keeper_spells()
+                            .into_iter()
+                            .find(|spell| spell.shot_type_id == shot.shot_id && spell.shot_data1 == 0)
+                            .map_or(0, |spell| i32::from(spell.mana_drain))
+                    };
+                    if let Some(id) = self.spawn_creature(
+                        kwd,
+                        reaper_id,
+                        shot.owner_id,
+                        [shot.position[0], shot.position[2]],
+                        level,
+                    ) {
+                        let creature = &mut self.creatures[id.0];
+                        creature.fall = Some(super::creatures::CreatureFall {
+                            fall_type: super::creatures::FallType::Conjured,
+                            height: super::creatures::DROP_HEIGHT,
+                        });
+                        creature.falling = true;
+                        let now = self.game_time;
+                        self.summon_reaper(
+                            id,
+                            now,
+                            if timed { f64::from(shot.shot_data1) } else { 0.0 },
+                            mana_drain,
+                        );
+                    }
+                }
+            }
+            Some(ShotProcessType::RaiseDead) => {
+                // Порт `raiseDead` + `turnCreatureIntoAnother`: трупы на
+                // тайле цели заменяются новым существом у того же места
+                // (эффект 324 не эмитится — `emitEffect` не перенесён).
+                if let Some(target) = target {
+                    if let Some(tile) =
+                        self.creature(target).and_then(|creature| position_tile(creature.pose.position))
+                    {
+                        let bodies: Vec<WorldCreatureId> = self
+                            .creatures()
+                            .filter(|(_, creature)| {
+                                creature.condition == super::CreatureCondition::Dead
+                                    && position_tile(creature.pose.position) == Some(tile)
+                            })
+                            .map(|(id, _)| id)
+                            .collect();
+                        for id in bodies {
+                            let (position, rotation) = {
+                                let creature = &self.creatures[id.0];
+                                (creature.pose.position, creature.pose.rotation)
+                            };
+                            self.end_possession_mana(id);
+                            let old = &mut self.creatures[id.0];
+                            old.removed = true;
+                            old.possessed_movement = None;
+                            old.fall = None;
+                            old.falling = false;
+                            old.creature_pay = None;
+                            if let Some(new_id) = self.spawn_creature(
+                                kwd,
+                                shot.shot_data1 as i16,
+                                shot.owner_id,
+                                position,
+                                1,
+                            ) {
+                                self.creatures[new_id.0].pose.rotation = rotation;
+                            }
+                        }
+                    }
+                }
+            }
+            Some(ShotProcessType::PossessCreature) => {
+                // Порт `startPossession`: цена маны, снятие маршрута и
+                // задач, `CreatureAi` отсутствует (`ai_state = None`).
+                if let Some(target) = target {
+                    let valid = self.creature(target).is_some_and(|creature| {
+                        !creature.removed && creature.possessed_movement.is_none()
+                    });
+                    if valid {
+                        let drain = self.possession_mana_drain(kwd, target);
+                        if self.start_possession_mana(target, drain) {
+                            self.gold_work.remove(&target);
+                            let creature = &mut self.creatures[target.0];
+                            creature.stop_navigation();
+                            creature.research_work = None;
+                            creature.eat_work = None;
+                            creature.lair_work = None;
+                            creature.mood_work = None;
+                            creature.pay_work = None;
+                            creature.dig_work = None;
+                            creature.ai_state = None;
+                            creature.possessed_movement = Some(
+                                super::possessed::PossessedMovement::new(
+                                    [0.0, 0.0],
+                                    creature.pose.rotation,
+                                    0.0,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            // `FEAR` у Java пуст; остальные процессоры — см. заголовок.
+            _ => {}
+        }
     }
 
     /// `ShotsController.notifyShotHit`: `SHOT_HIT` о типе выстрела и типе
@@ -229,9 +465,11 @@ impl World {
         if shot_is_out_of_range(shot.start, shot.position, shot.max_range) {
             health = 0;
         }
-        // `ShotProcessFlag.CONSTANT` вызывает `process` каждый ход
-        // (заклинания/газ); процессоры `ShotProcessType` в порте ещё не
-        // перенесены (U34/U28), поэтому здесь только урон и полёт.
+        // `ShotSystem`: `CONSTANT` вызывает `process` каждый ход
+        // (`fly`, цель — никто, стрелок — стрелок выстрела).
+        if definition.shot_process_flags & shot_process_flag::CONSTANT != 0 {
+            self.shot_process(kwd, &shot, None);
+        }
 
         let mut thing = None;
         if definition.parsed_process_type() == Some(ShotProcessType::InstantaneousHit) {
@@ -253,6 +491,11 @@ impl World {
         if let Some(target) = thing {
             self.create_child_shot(kwd, &shot, definition.hit_thing_shot_id, shot.position);
             self.shot_hit_thing_damage(definition, &shot, Some(target));
+            // `ShotsController.hit`: `process` только с флагом
+            // `HIT_COLLIDE_THING` у выстрела.
+            if definition.shot_process_flags & shot_process_flag::HIT_COLLIDE_THING != 0 {
+                self.shot_process(kwd, &shot, Some(target));
+            }
             if definition.flags & shot_flag::DIE_WHEN_HIT_THING != 0 {
                 health = 0;
             }
@@ -876,6 +1119,105 @@ mod tests {
         assert_eq!(event.target_id, 7);
         assert_eq!(event.entity, Some(GameEventEntity::Creature(enemy)));
         assert_eq!(event.tile, Some((2, 0)));
+    }
+
+    /// `ShotsController.process` (`MODIFY_HEALTH`): выстрел лечит цель
+    /// на `shotData1` через `Damage` с обратным знаком.
+    #[test]
+    fn modify_health_process_heals_target() {
+        let mut shot = shot_definition(
+            1,
+            0,
+            0,
+            5,
+            ShotDamageType::None,
+            ShotCollideType::AllCreatures,
+        );
+        shot.process_type = ShotProcessType::ModifyHealth.value();
+        let (kwd, mut world) = world_with(5, vec![1; 5], vec![shot]);
+        let friend = world.push_test_creature([2.0, 0.0], PLAYER, false, false);
+        world.creatures[friend.0]
+            .health
+            .as_mut()
+            .expect("health")
+            .current = 50;
+
+        assert!(world.create_shot(
+            &kwd,
+            1,
+            30,
+            0,
+            PLAYER,
+            [0.0, 1.0, 0.0],
+            Some(friend),
+            None,
+        ));
+        world.tick_health(&kwd, 0.0, 0.0);
+        assert_eq!(world.creature(friend).unwrap().health.unwrap().current, 80);
+    }
+
+    /// `CREATE_CREATURE`: `shotData2` существ уровня 1 в точке выстрела,
+    /// каждое — в `CreatureFall(CONJURED)`.
+    #[test]
+    fn create_creature_process_spawns_conjured_creatures() {
+        let mut shot = shot_definition(
+            1,
+            0,
+            0,
+            5,
+            ShotDamageType::None,
+            ShotCollideType::AllCreatures,
+        );
+        shot.process_type = ShotProcessType::CreateCreature.value();
+        let (kwd, mut world) = world_with(5, vec![1; 5], vec![shot]);
+        assert_eq!(world.creatures().count(), 0);
+
+        assert!(world.create_shot(
+            &kwd,
+            1,
+            1,
+            2,
+            PLAYER,
+            [1.0, 1.0, 1.0],
+            None,
+            None,
+        ));
+        let spawned: Vec<_> = world.creatures().collect();
+        assert_eq!(spawned.len(), 2);
+        for (_, creature) in spawned {
+            assert!(creature.falling);
+            assert_eq!(creature.pose.position, [1.0, 1.0]);
+        }
+    }
+
+    /// `TURNCOAT`: цель переходит на сторону выстрела на `shotData1` секунд.
+    #[test]
+    fn turncoat_process_turns_target() {
+        let mut shot = shot_definition(
+            1,
+            0,
+            0,
+            5,
+            ShotDamageType::None,
+            ShotCollideType::AllCreatures,
+        );
+        shot.process_type = ShotProcessType::Turncoat.value();
+        let (kwd, mut world) = world_with(5, vec![1; 5], vec![shot]);
+        let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+
+        assert!(world.create_shot(
+            &kwd,
+            1,
+            30,
+            0,
+            PLAYER,
+            [0.0, 1.0, 0.0],
+            Some(enemy),
+            None,
+        ));
+        let turncoat = world.creature(enemy).unwrap().turncoat().expect("turncoat");
+        assert_eq!(turncoat.player_id, PLAYER);
+        assert_eq!(turncoat.end_time, 30.0);
     }
 
     /// U28: стена останавливает выстрел; `DIE_WHEN_HIT_SOLID` удаляет его.

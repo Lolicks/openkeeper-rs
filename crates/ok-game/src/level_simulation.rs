@@ -66,6 +66,12 @@ pub struct LevelSimulation {
     /// Движок триггеров (`TriggerControl` + `PlayerTriggerLogicController`).
     /// Загружается при первом такте, когда доступен `KwdFile`.
     triggers: TriggerSystem,
+    /// Пауза оригинала (`GameLoopManager.pause`): абсолютное время
+    /// замораживается на момент постановки, после снятия паузы часы
+    /// продолжаются со сдвигом — без залпа навёрстывающих тактов.
+    paused_at: Option<Duration>,
+    /// Суммарное время, проведённое на паузе до текущего отрезка.
+    paused_total: Duration,
 }
 
 impl LevelSimulation {
@@ -81,6 +87,8 @@ impl LevelSimulation {
             research_only: false,
             falls: true,
             triggers: TriggerSystem::new(),
+            paused_at: None,
+            paused_total: Duration::ZERO,
         }
     }
 
@@ -160,6 +168,30 @@ impl LevelSimulation {
         phase
     }
 
+    /// Пауза/возобновление (`GameLoopManager.pause`/`resume`): `elapsed` —
+    /// то же абсолютное время, что получает `advance_to`. Повторная
+    /// постановка на паузу начало отрезка не сдвигает.
+    pub fn set_paused(&mut self, paused: bool, elapsed: Duration) {
+        if paused {
+            if self.paused_at.is_none() {
+                self.paused_at = Some(elapsed);
+            }
+        } else if let Some(since) = self.paused_at.take() {
+            self.paused_total += elapsed.saturating_sub(since);
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    fn effective_elapsed(&self, elapsed: Duration) -> Duration {
+        match self.paused_at {
+            Some(since) => since.saturating_sub(self.paused_total),
+            None => elapsed.saturating_sub(self.paused_total),
+        }
+    }
+
     /// Обновляет мир до абсолютного времени уровня, не завися от частей,
     /// которыми время поступило от рендера. Обработчик видит конец такта логики.
     pub fn advance_to(
@@ -169,6 +201,7 @@ impl LevelSimulation {
         elapsed: Duration,
         mut after_logic: impl FnMut(u64, &World),
     ) {
+        let elapsed = self.effective_elapsed(elapsed);
         while self.clock.due(elapsed) {
             if let LevelPhase::Logic(tick) = self.step(world, kwd) {
                 after_logic(tick, world);
@@ -375,5 +408,34 @@ mod tests {
             (x - expected).abs() < 1e-5,
             "x={x}, expected={expected}: PossessedMovementSystem не тикает"
         );
+    }
+
+    /// Пауза (`GameLoopManager.pause`) замораживает часы: за время паузы
+    /// тактов нет, после снятия — без залпа навёрстывания.
+    #[test]
+    fn pause_freezes_clock_and_resume_continues_without_burst() {
+        let (kwd, mut world) = flat_world();
+        let mut simulation = LevelSimulation::new(&world, 0);
+        let mut logic_ticks = 0u64;
+
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(100), |_, _| logic_ticks += 1);
+        let before_pause = logic_ticks;
+        assert!(before_pause > 0);
+        assert!(!simulation.is_paused());
+
+        simulation.set_paused(true, Duration::from_millis(100));
+        assert!(simulation.is_paused());
+        // Повторная постановка начало паузы не двигает.
+        simulation.set_paused(true, Duration::from_millis(400));
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(5_000), |_, _| logic_ticks += 1);
+        assert_eq!(logic_ticks, before_pause);
+
+        simulation.set_paused(false, Duration::from_millis(5_100));
+        assert!(!simulation.is_paused());
+        // Сразу после возобновления — только такты за прошедшие 100 мс
+        // эффективного времени, без навёрстывания 5 секунд паузы.
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(5_200), |_, _| logic_ticks += 1);
+        let resumed = logic_ticks - before_pause;
+        assert!(resumed > 0 && resumed <= 4, "resumed={resumed}");
     }
 }

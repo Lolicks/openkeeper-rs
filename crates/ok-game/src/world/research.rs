@@ -55,11 +55,17 @@ impl WorldResearch {
                 owned_only_rooms: HashSet::new(),
             };
 
-            if let Some(spells) = &kwd.keeper_spells {
-                for (&id, spell) in spells {
-                    if spell.bonus_r_time != 0 {
-                        set_available(&mut player.keeper, ResearchableType::Spell, id, true, false);
-                    }
+            // Java `GameController.setupPlayers`: заклинания обходятся в
+            // порядке `getKeeperSpells()` (`orderInEditor`).
+            for spell in kwd.get_keeper_spells() {
+                if spell.bonus_r_time != 0 {
+                    set_available(
+                        &mut player.keeper,
+                        ResearchableType::Spell,
+                        spell.keeper_spell_id,
+                        true,
+                        false,
+                    );
                 }
             }
 
@@ -255,6 +261,11 @@ impl World {
             .players
             .get(&player_id)
             .map(|player| &player.keeper)
+    }
+
+    /// Изменяемый хранитель игрока (действия триггеров `MAKE`).
+    pub fn keeper_mut(&mut self, player_id: u8) -> Option<&mut Keeper> {
+        self.research.keeper_mut(player_id)
     }
 
     pub fn research_target_cost(&self, player_id: u8) -> Option<i32> {

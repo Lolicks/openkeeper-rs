@@ -387,6 +387,11 @@ impl World {
             self.gold_work.remove(&id);
             return None;
         }
+        // `startPossession` снимает `CreatureAi`: вселённый рабочий не
+        // тикает, как и вселённое обычное существо.
+        if creature.possessed_movement.is_some() {
+            return None;
+        }
         let Some(feet) = position_tile(creature.pose.position) else { return None };
         let stopped = creature.navigation().is_none();
         let first = creature.worker_motionless.is_none();
@@ -834,6 +839,9 @@ mod tests {
         let mut dirt = terrain(dirt_id, 0);
         dirt.max_health_type_terrain_id = claimed_id;
         dirt.starting_health = 50;
+        // Стартовать с полного здоровья (50/50): конверсия в `healTile`
+        // происходит при достижении максимума, а не по объёму лечения.
+        dirt.max_health = 50;
         let claimed = terrain(claimed_id, terrain_flag::OWNABLE);
         if let Some(terrains) = kwd.terrain_tiles.as_mut() {
             terrains.insert(dirt_id, dirt);

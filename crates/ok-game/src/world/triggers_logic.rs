@@ -25,7 +25,9 @@
 //! Действия: `SET_OBJECTIVE`, `FLAG`, `INITIALIZE_TIMER`, `SET_TIME_LIMIT`,
 //! `DISPLAY_TEXT_STRING`, `PLAY_SPEECH`, `ALTER_TERRAIN_TYPE`,
 //! `CHANGE_ROOM_OWNER`, `MAKE_HUNGRY`, `SHOW_HEALTH_FLOWER`, `SET_FIGHT_FLAG`,
-//! `SET_ALLIANCE`, а также пустые в Java `ALTER_SPEED`/`REMOVE_FROM_MAP`.
+//! `SET_ALLIANCE`, `CREATE_CREATURE`, `GENERATE_CREATURE`, `MAKE` (комнаты,
+//! существа и заклинания; двери и ловушки у Java пустые), а также пустые в
+//! Java `ALTER_SPEED`/`REMOVE_FROM_MAP`/`SET_SLAPS_LIMIT`/`COLLAPSE_HERO_GATE`.
 //! Остальные — явные TODO с точной строкой Java.
 //!
 //! Состояние мира читается в `TriggerSnapshot` один раз за такт, поэтому
@@ -43,7 +45,9 @@ use ok_assets::kwd::triggers::{
 use ok_assets::kwd::KwdFile;
 
 use crate::game_timer::GameTimer;
+use crate::keeper::Keeper;
 use crate::movement::position_tile;
+use crate::researchable::{ResearchableEntity, ResearchableType};
 use crate::player_stats::PlayerStatsControl;
 use crate::world::{
     CreatureCondition, GameEvent, GameEventEntity, GameEventListener, GameEventListenerRef,
@@ -56,6 +60,8 @@ use crate::World;
 pub const LEVEL_SCORE_FLAG_ID: u16 = 128;
 /// `TriggerControl.TIME_LIMIT_TIMER_ID`: `targetId`/`timerId` == 16 — лимит.
 pub const TIME_LIMIT_TIMER_ID: u16 = 16;
+/// Порт `KwdFile.ROOM_PORTAL_ID`: комната портала (`GENERATE_CREATURE`).
+const ROOM_PORTAL_ID: u8 = 3;
 /// `TriggerGenericData.repeatTimes`: 255 = повторять всегда.
 pub const REPEAT_ALWAYS: u8 = 255;
 
@@ -1502,34 +1508,123 @@ impl TriggerControl {
                     trigger_id,
                 });
             }
-            // TODO(Java CreatureTriggerControl.java:181-185):
-            // `SET_FIGHT_FLAG` (`instanceControl.setWillFight(available == 1)`,
-            // 1 = Fight) — в Java это снятие/установка компонента `Peaceful`;
-            // в порте есть флаг `WorldCreature::peaceful`, но нет публичного
-            // сеттера, а сам `WorldCreature` живёт в приватном поле `World`.
+            // `CreatureTriggerControl.java:181-185`: `setWillFight`
+            // (`available == 1` — Fight) ставит/снимает `Peaceful`.
             action_type::SET_FIGHT_FLAG => {
-                let _ = data_u32(&data, "available");
+                if let Some(TriggerInstance::Creature(id)) = self.instance {
+                    world.set_creature_will_fight(id, data_u32(&data, "available") == 1);
+                }
             }
-            // TODO(Java TriggerControl.java:206-215): `CREATE_CREATURE`
-            // (`CreaturesController.spawnCreature`, `SpawnType.PLACE`) —
-            // в `World` нет публичного спавна существ.
-            action_type::CREATE_CREATURE => {}
-            // TODO(Java PlayerTriggerControl.java:347-363): `GENERATE_CREATURE`
-            // спавнит у первого входа Портала (`spawnCreature`,
-            // `SpawnType.ENTRANCE`) — спавна существ нет.
-            action_type::GENERATE_CREATURE => {}
+            // `TriggerControl.java:206-215`: `spawnCreature(..., PLACE)`;
+            // флаги Java помечает TODO и не применяет — здесь так же.
+            action_type::CREATE_CREATURE => {
+                let creature_id = data_u16(&data, "creatureId") as i16;
+                let player_id = data_u32(&data, "playerId") as u8;
+                let level = data_u32(&data, "level").min(255) as u8;
+                let position = [
+                    data_u32(&data, "posX") as f32,
+                    data_u32(&data, "posY") as f32,
+                ];
+                world.spawn_creature(kwd, creature_id, player_id, position, level);
+            }
+            // `PlayerTriggerControl.java:347-363`: первое найденное
+            // `ICreatureEntrance`-помещение-портал игрока, спавн в центре
+            // (вход портала). Порядок комнат в Java — множество; здесь —
+            // порядок создания комнат в мире.
+            action_type::GENERATE_CREATURE => {
+                let creature_id = data_u16(&data, "creatureId") as i16;
+                let level = data_u32(&data, "level").min(255) as u8;
+                let player_id = self.player_id.unwrap_or(0);
+                let entrance = world
+                    .rooms
+                    .iter()
+                    .filter(|room| {
+                        !room.destroyed && room.owner_id == player_id && room.room_id == ROOM_PORTAL_ID
+                    })
+                    .find_map(|room| room.center());
+                if let Some((x, y)) = entrance {
+                    world.spawn_creature(kwd, creature_id, player_id, [x as f32, y as f32], level);
+                }
+            }
             // TODO(Java TriggerControl.java:279-286): `CREATE_HERO_PARTY` —
             // `creaturesController.spawnHeroParty` не перенесён.
             action_type::CREATE_HERO_PARTY => {}
-            // TODO(Java TriggerControl.java:217-240): `MAKE` включает/
-            // выключает доступность комнат/существ/заклинаний
-            // (`setTypeAvailable`); в `World` доступность только читается.
-            action_type::MAKE => {}
+            // `TriggerControl.java:217-240`: `MAKE` (`MakeType`:
+            // 1 = ROOM, 2 = CREATURE, 5 = KEEPER_SPELL; 0/3/4 в Java пустые
+            // ветки, `setTypeAvailable(type, available)` с
+            // `discovered == available`).
+            action_type::MAKE => {
+                use ok_assets::kwd::catalog::room_flag;
+
+                let available = data_u32(&data, "available") != 0;
+                let player_id = data_u32(&data, "playerId") as u8;
+                let target_id = data_u16(&data, "targetId") as i16;
+                match data_u32(&data, "type") {
+                    1 => {
+                        // Комната: только BUILDABLE (`PlayerRoomControl`).
+                        let buildable = u8::try_from(target_id).ok().and_then(|id| {
+                            kwd.rooms
+                                .as_ref()
+                                .and_then(|rooms| rooms.get(&id))
+                                .map(|room| room.has_flag(room_flag::BUILDABLE))
+                        });
+                        if buildable == Some(true) {
+                            if let Some(keeper) = world.keeper_mut(player_id) {
+                                set_make_available(keeper, ResearchableType::Room, target_id, available);
+                            }
+                        }
+                    }
+                    2 => {
+                        // Существо: список сортируется по
+                        // `Creature.compareTo` (`orderInEditor`).
+                        if kwd
+                            .creatures
+                            .as_ref()
+                            .is_some_and(|defs| defs.contains_key(&target_id))
+                        {
+                            if let Some(keeper) = world.keeper_mut(player_id) {
+                                let creatures = keeper.available_creatures_mut();
+                                if available {
+                                    if !creatures.contains(&target_id) {
+                                        creatures.push(target_id);
+                                    }
+                                } else {
+                                    creatures.retain(|&creature| creature != target_id);
+                                }
+                                creatures.sort_by_key(|&creature| {
+                                    kwd.creatures
+                                        .as_ref()
+                                        .and_then(|defs| defs.get(&creature))
+                                        .map_or(u8::MAX, |def| def.order_in_editor)
+                                });
+                            }
+                        }
+                    }
+                    5 => {
+                        if let Ok(id) = u8::try_from(target_id) {
+                            if kwd
+                                .keeper_spells
+                                .as_ref()
+                                .is_some_and(|spells| spells.contains_key(&id))
+                            {
+                                if let Some(keeper) = world.keeper_mut(player_id) {
+                                    set_make_available(
+                                        keeper,
+                                        ResearchableType::Spell,
+                                        target_id,
+                                        available,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             // TODO(Java PlayerTriggerControl.java:365-368): `SET_PORTAL_STATUS`
             // (`RoomControl.setPortalsOpen`) — API порталов в `World` нет.
             action_type::SET_PORTAL_STATUS => {}
-            // TODO(Java TriggerControl.java:307-311): `COLLAPSE_HERO_GATE` —
-            // в самом Java пусто; API HeroGate в `World` нет.
+            // `PlayerTriggerControl.java:307-311`: ветка пуста в самом Java.
             action_type::COLLAPSE_HERO_GATE => {}
             // TODO(Java TriggerControl.java:317-321): `TOGGLE_EFFECT_GENERATOR`
             // (`gameController.setEffectGeneratorEnabled`) — генераторов
@@ -1539,8 +1634,8 @@ impl TriggerControl {
             // `ATTACH_PORTAL_GEM` (`instanceControl.attachPortalGem`) —
             // компонента `PortalGem` у `WorldCreature` нет.
             action_type::ATTACH_PORTAL_GEM => {}
-            // TODO(Java TriggerControl.java:340-343): `SET_SLAPS_LIMIT` —
-            // в Java пусто (`value` 0 = Off).
+            // `PlayerTriggerControl.java:340-343`: в Java пусто
+            // (`value` 0 = Off), no-op — паритет.
             action_type::SET_SLAPS_LIMIT => {
                 let _ = data_u32(&data, "value");
             }
@@ -1554,6 +1649,25 @@ impl TriggerControl {
                 let _ = (other, trigger_id);
             }
         }
+    }
+}
+
+/// `setTypeAvailable(type, available)` у Java-контроллеров доступности:
+/// существующая запись меняет `discovered` на `available`, недоступность
+/// убирает запись из списка (как `set_available` в `world::research`).
+fn set_make_available(keeper: &mut Keeper, kind: ResearchableType, id: i16, available: bool) {
+    if let Some(entry) = keeper.available_researchable_mut(kind, id) {
+        entry.set_discovered(available);
+        if !available {
+            keeper.remove_available_researchable(kind, id);
+        }
+    } else if available {
+        let entry = if kind == ResearchableType::Spell {
+            ResearchableEntity::player_spell(id, true)
+        } else {
+            ResearchableEntity::with_discovered(id, true, kind)
+        };
+        keeper.add_available_researchable(entry);
     }
 }
 
@@ -3218,6 +3332,189 @@ mod tests {
             4
         );
         assert!(system.events().is_empty());
+    }
+
+    /// `TriggerControl.java:206-215`: `CREATE_CREATURE` спавнит существо
+    /// (`SpawnType.PLACE`) в точке триггера.
+    #[test]
+    fn create_creature_action_spawns_creature() {
+        use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
+
+        let mut kwd = level_kwd(
+            vec![
+                always_active(1, 1, 0, 2),
+                action(
+                    2,
+                    action_type::CREATE_CREATURE,
+                    0,
+                    &[
+                        ("creatureId", 9),
+                        ("playerId", 3),
+                        ("level", 1),
+                        ("posX", 2),
+                        ("posY", 1),
+                    ],
+                ),
+            ],
+            1,
+        );
+        kwd.creatures = Some(
+            [(
+                9,
+                Creature {
+                    creature_id: 9,
+                    attributes: CreatureAttributes {
+                        width: 0.75,
+                        hp: 100,
+                        speed: 2.0,
+                        ..CreatureAttributes::default()
+                    },
+                    ..Creature::default()
+                },
+            )]
+            .into(),
+        );
+        let mut world = build_world(&kwd, &[3]);
+        assert_eq!(world.creatures().count(), 0);
+
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        let spawned: Vec<_> = world.creatures().collect();
+        assert_eq!(spawned.len(), 1);
+        let creature = spawned[0].1;
+        assert_eq!(creature.creature_id, 9);
+        assert_eq!(creature.owner_id, 3);
+        assert_eq!(creature.pose.position, [2.0, 1.0]);
+    }
+
+    /// `TriggerControl.java:217-240`: `MAKE` включает доступность комнат,
+    /// заклинаний и существ у игрока (двери/ловушки — пустые ветки Java).
+    #[test]
+    fn make_action_toggles_availabilities() {
+        use ok_assets::kwd::catalog::{room_flag, Room};
+        use ok_assets::kwd::catalog2::KeeperSpell;
+        use ok_assets::kwd::creatures::Creature;
+
+        let make_kwd = |make_type: u32, available: u32| {
+            let mut kwd = level_kwd(
+                vec![
+                    always_active(1, 1, 0, 2),
+                    action(
+                        2,
+                        action_type::MAKE,
+                        0,
+                        &[
+                            ("type", make_type),
+                            ("available", available),
+                            ("playerId", 3),
+                            ("targetId", 7),
+                        ],
+                    ),
+                ],
+                1,
+            );
+            kwd.rooms = Some(
+                [(
+                    7,
+                    Room {
+                        room_id: 7,
+                        flags: room_flag::BUILDABLE,
+                        ..Room::default()
+                    },
+                )]
+                .into(),
+            );
+            kwd.keeper_spells = Some(
+                [(
+                    7,
+                    KeeperSpell {
+                        keeper_spell_id: 7,
+                        ..KeeperSpell::default()
+                    },
+                )]
+                .into(),
+            );
+            kwd.creatures = Some(
+                [(
+                    7,
+                    Creature {
+                        creature_id: 7,
+                        ..Creature::default()
+                    },
+                )]
+                .into(),
+            );
+            kwd
+        };
+
+        // ROOM (1): доступен и открыт.
+        let kwd = make_kwd(1, 1);
+        let mut world = build_world(&kwd, &[3]);
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        let keeper = world.keeper(3).expect("keeper");
+        assert!(keeper
+            .available_rooms()
+            .iter()
+            .any(|entry| entry.id() == 7 && entry.is_discovered()));
+
+        // ROOM (1) с available=0: записи нет.
+        let kwd = make_kwd(1, 0);
+        let mut world = build_world(&kwd, &[3]);
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert!(world.keeper(3).expect("keeper").available_rooms().is_empty());
+
+        // KEEPER_SPELL (5): доступен и открыт.
+        let kwd = make_kwd(5, 1);
+        let mut world = build_world(&kwd, &[3]);
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        let keeper = world.keeper(3).expect("keeper");
+        assert!(keeper
+            .available_spells()
+            .iter()
+            .any(|entry| entry.id() == 7 && entry.is_discovered()));
+
+        // CREATURE (2): существо в списке доступных.
+        let kwd = make_kwd(2, 1);
+        let mut world = build_world(&kwd, &[3]);
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(world.keeper(3).expect("keeper").available_creatures(), &[7]);
+    }
+
+    /// `CreatureTriggerControl.java:181-185`: `SET_FIGHT_FLAG` с
+    /// `available=0` ставит `Peaceful`, с `1` — снимает.
+    #[test]
+    fn set_fight_flag_action_toggles_peaceful() {
+        let kwd = creature_instance_kwd(
+            vec![
+                always_active(1, 1, 0, 2),
+                action(2, action_type::SET_FIGHT_FLAG, 0, &[("available", 0)]),
+            ],
+            1,
+            4,
+        );
+        let mut world = build_world(&kwd, &[3]);
+        let id = world.creatures().next().expect("creature").0;
+        assert!(!world.creature(id).expect("creature").peaceful);
+
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert!(world.creature(id).expect("creature").peaceful);
     }
 
     /// `CreatureTriggerControl.java:168-173`: `SHOW_HEALTH_FLOWER` зовёт

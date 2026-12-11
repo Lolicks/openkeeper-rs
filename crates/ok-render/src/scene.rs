@@ -4541,10 +4541,11 @@ impl ApplicationHandler for App {
                     let heart_plugs: Vec<HeartPlug> = world
                         .objects()
                         .filter(|(_, object)| object.object_id == OBJECT_PLUG_ID)
-                        .map(|(_, object)| HeartPlug {
+                        .map(|(id, object)| HeartPlug {
                             // Java ставит эффекты на пол в центре сердца.
                             position: [object.position[0], FLOOR_HEIGHT, object.position[2]],
                             owner_id: object.owner_id,
+                            object: id,
                         })
                         .collect();
                     self.heart_construction = DungeonHeartConstruction::new(
@@ -4605,7 +4606,12 @@ impl ApplicationHandler for App {
                 if event.state == ElementState::Pressed {
                     self.pressed.insert(event.physical_key);
                     match event.physical_key {
-                        PhysicalKey::Code(KeyCode::Escape) => event_loop.exit(),
+                        // Java по умолчанию: Esc = PAUSE_OR_OPTIONS
+                        // (`Settings.java:122`), открывает меню паузы и
+                        // не закрывает приложение (`Main.java:428`).
+                        PhysicalKey::Code(KeyCode::Escape) => {
+                            self.hud_state.options_visible = !self.hud_state.options_visible
+                        }
                         // Порт PlayerCameraState.onAction: F1/F2/F3.
                         PhysicalKey::Code(KeyCode::F1) => self.switch_camera_mode(camera_mode::GAME),
                         PhysicalKey::Code(KeyCode::F2) => {
@@ -5565,6 +5571,13 @@ impl App {
     /// `DungeonHeartConstruction`: эффект ставится на пол сердца, а
     /// `CUBE_GEN`-эффекты (сырое значение 4) эмитятся всю свою жизнь.
     fn spawn_heart_construction_effects(&mut self) {
+        // `entityData.removeEntity` в Java: плаг удаляется из мира, а не
+        // только скрывается из вида.
+        for object in self.heart_construction.take_removed_plugs() {
+            if let Some(world) = &mut self.world {
+                world.remove_world_object(&self.kwd, object);
+            }
+        }
         for effect in self.heart_construction.take_effects() {
             // Java `showGeneratedEffect` не играет эффект в тумане войны.
             let visible = match (
@@ -5603,9 +5616,14 @@ impl App {
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
         self.anim_time += dt;
+        // Пауза оригинала (`GameLoopManager.pause`): логика, руление и
+        // анимационные системы стоят, рендер и камера продолжают.
+        let paused = self.hud_state.options_visible;
         // Порт `DungeonHeartConstruction.processTick` (видимость плага,
         // шагов и арок, эффекты строительства).
-        self.heart_construction.process_tick(dt);
+        if !paused {
+            self.heart_construction.process_tick(dt);
+        }
         self.spawn_heart_construction_effects();
         // R26: симуляция эффектов (тик 20 Гц внутри).
         self.effects.update(dt);
@@ -5620,12 +5638,15 @@ impl App {
         let mut logic_advanced = false;
         let mut tiles_changed = false;
         if let (Some(world), Some(simulation)) = (&mut self.world, &mut self.simulation) {
+            simulation.set_paused(paused, elapsed);
             let views = &mut self.creature_views;
             simulation.advance_to(world, &self.kwd, elapsed, |_, world| {
                 logic_advanced = true;
                 views.observe(world, &self.kwd);
             });
-            views.advance(world, &self.kwd, dt);
+            if !paused {
+                views.advance(world, &self.kwd, dt);
+            }
             tiles_changed = !world.drain_dirty_tiles().is_empty();
         }
 

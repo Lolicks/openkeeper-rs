@@ -274,6 +274,14 @@ impl World {
         }
     }
 
+    /// Публичное удаление объекта из мира для внешних систем уровня
+    /// (`DungeonHeartConstruction` в `ok-render` убирает плаг =
+    /// `entityData.removeEntity`, Java DungeonHeartConstruction.java:192).
+    /// Та же очистка индексов, что и у `remove_object`.
+    pub fn remove_world_object(&mut self, kwd: &KwdFile, id: WorldObjectId) {
+        self.remove_object(kwd, id);
+    }
+
     /// Удаление объекта после `processHealthDepleted`: чистит индекс золота,
     /// метит тайл dirty и сбрасывает достижимость. Если удалено Сердце
     /// Подземелья — хранитель побеждён (`KeeperDefeatSystem.heartDestroyed`,

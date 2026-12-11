@@ -217,6 +217,11 @@ impl World {
         if creature.falling {
             return;
         }
+        // `startPossession` снимает `CreatureAi`: вселённое существо ИИ
+        // не тикает, им управляет только намерение хранителя.
+        if creature.possessed_movement.is_some() {
+            return;
+        }
         // `SummonedReaperSystem.leave` удалил `CreatureAi`: уходящий Жнец
         // ничего не решает и не ходит до удаления (C17).
         if creature
