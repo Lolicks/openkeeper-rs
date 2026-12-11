@@ -17,8 +17,7 @@
 //! (`SpinSystem`; визуальное состояние вращения в рендере не задано,
 //! recorded только время конца вращения).
 //!
-//! Не перенесено: переключатель выплат кликом по мебели
-//! (`switchFurniture` в рендере), анимации азартной игры с циклами
+//! Не перенесено: анимации азартной игры с циклами
 //! (`getGambleAnimation` в `CreatureViewSystem`).
 
 use std::collections::BTreeMap;
@@ -53,7 +52,7 @@ const ROULETTE_TABLE_OBJECT_ID: u8 = 87;
 /// `CasinoController.ROULETTE_WHEEL_OBJECT_ID`.
 const ROULETTE_WHEEL_OBJECT_ID: u8 = 30;
 /// `CasinoController.OBJECT_PAY_OUT_ADJUSTER_ID`.
-const PAY_OUT_ADJUSTER_OBJECT_ID: u8 = 95;
+pub(super) const PAY_OUT_ADJUSTER_OBJECT_ID: u8 = 95;
 /// `CasinoController.ROULETTE_WHEEL_OFFSET` (2000/4096 тайла).
 const ROULETTE_WHEEL_OFFSET: f32 = 2000.0 / 4096.0;
 /// `CasinoSystem.DISCO_DURATION_SECONDS`.
@@ -937,7 +936,9 @@ impl World {
 
     /// Порт `CasinoController.switchFurniture`: клик по переключателю
     /// меняет режим выплат (индикатор — `additional_mesh` 0/1).
-    /// Вызов из взаимодействия с мебелью пока не подключён.
+    /// Вызывается из `take_hand_object_at_for_player`
+    /// (`GameWorldController.switchRoomFurniture`); владельца комнаты
+    /// там же проверяет вызывающий, здесь — тип и целостность комнаты.
     pub fn switch_casino_pay_out(&mut self, object: WorldObjectId) -> bool {
         let Some(object_data) = self.object(object) else { return false };
         if object_data.object_id != PAY_OUT_ADJUSTER_OBJECT_ID {
@@ -950,6 +951,12 @@ impl World {
         let Some(room_index) = self.tile(tile.0, tile.1).and_then(|t| t.room_id) else {
             return false;
         };
+        let Some(room) = self.rooms.get(room_index as usize) else {
+            return false;
+        };
+        if room.room_id != CASINO_ROOM_ID || room.destroyed {
+            return false;
+        }
         let next = match self.casino_pay_out(room_index) {
             PayOut::Smiles => PayOut::Money,
             PayOut::Money => PayOut::Smiles,
@@ -1410,6 +1417,38 @@ mod tests {
         world.collect_work_update(&kwd, id, &kwd.creatures.as_ref().expect("defs")[&2], 11.1, &mut rng);
         assert_eq!(world.creatures[id.0].gold, before + 1000);
         assert!(world.creatures[id.0].casino_big_winner.is_none());
+    }
+
+    #[test]
+    fn pay_out_adjuster_click_flips_mode_for_owner_only() {
+        const ENEMY: u8 = 4;
+        let (kwd, mut world, _) = fixture();
+        let casino = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == CASINO_ROOM_ID)
+            .expect("casino") as u32;
+        let (adjuster, tile) = world
+            .objects()
+            .find_map(|(id, object)| {
+                let tile = position_tile([object.position[0], object.position[2]])?;
+                (object.object_id == PAY_OUT_ADJUSTER_OBJECT_ID).then_some((id, tile))
+            })
+            .expect("pay-out adjuster");
+        // Фикстура ставит Money.
+        assert_eq!(world.casino_pay_out(casino), PayOut::Money);
+        // Чужой клик режим не переключает.
+        assert!(world.take_hand_object_at_for_player(&kwd, tile, ENEMY).is_none());
+        assert_eq!(world.casino_pay_out(casino), PayOut::Money);
+        // Свой клик: предмет не поднят, режим Money -> Smiles.
+        assert!(world.take_hand_object_at_for_player(&kwd, tile, OWNER).is_none());
+        assert!(world.object(adjuster).is_some());
+        assert_eq!(world.casino_pay_out(casino), PayOut::Smiles);
+        assert_eq!(world.object(adjuster).and_then(|object| object.additional_mesh), Some(0));
+        // Второй клик обратно: Smiles -> Money.
+        assert!(world.take_hand_object_at_for_player(&kwd, tile, OWNER).is_none());
+        assert_eq!(world.casino_pay_out(casino), PayOut::Money);
+        assert_eq!(world.object(adjuster).and_then(|object| object.additional_mesh), Some(1));
     }
 }
 

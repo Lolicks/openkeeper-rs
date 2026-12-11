@@ -1200,6 +1200,33 @@ impl World {
                 return None;
             }
         }
+        // `GameWorldController.switchRoomFurniture`: клик по переключателю
+        // мебели своей комнаты (засов тюрьмы, регулятор выплат Казино)
+        // переключает комнату, а не поднимает предмет в руку.
+        let furniture = self.objects().find_map(|(id, object)| {
+            let point = crate::movement::position_tile([object.position[0], object.position[2]])?;
+            (point == tile
+                && (object.object_id == OBJECT_PRISON_DOORBAR_ID
+                    || object.object_id == casino::PAY_OUT_ADJUSTER_OBJECT_ID))
+                .then_some((id, object.object_id))
+        });
+        if let Some((furniture_id, furniture_object_id)) = furniture {
+            let room_owner = self
+                .tile(tile.0, tile.1)
+                .and_then(|state| state.room_id)
+                .and_then(|room_index| self.rooms.get(room_index as usize))
+                .map(|room| room.owner_id);
+            if room_owner == Some(player_id) {
+                let switched = if furniture_object_id == OBJECT_PRISON_DOORBAR_ID {
+                    self.switch_prison_furniture(furniture_id)
+                } else {
+                    self.switch_casino_pay_out(furniture_id)
+                };
+                if switched {
+                    return None;
+                }
+            }
+        }
         let id = self.objects().find_map(|(id, object)| {
             let point = crate::movement::position_tile([object.position[0], object.position[2]])?;
             (point == tile

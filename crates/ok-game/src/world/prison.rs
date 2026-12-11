@@ -17,7 +17,10 @@ use crate::movement::position_tile;
 use crate::navigation::{room_accessible, JavaRandom, PathFinder, Point};
 
 use super::pay::misc_value;
-use super::{World, WorldCreatureId};
+use super::{World, WorldCreatureId, WorldObjectId};
+
+/// Комната Тюрьмы (id 11).
+pub(super) const PRISON_ROOM_ID: u8 = 11;
 
 #[cfg(test)]
 mod tests {
@@ -268,6 +271,38 @@ mod tests {
         );
         assert!(world.creatures[worker.0].haul_work.is_none());
     }
+
+    #[test]
+    fn prison_door_bar_click_toggles_open() {
+        let (kwd, mut world) = fixture();
+        let room_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == 11)
+            .expect("prison") as u32;
+        let (door_bar, tile) = world
+            .objects()
+            .find_map(|(id, object)| {
+                let tile = position_tile([object.position[0], object.position[2]])?;
+                (object.object_id == super::super::OBJECT_PRISON_DOORBAR_ID)
+                    .then_some((id, tile))
+            })
+            .expect("prison door bar");
+        assert!(world.prison_open(room_index));
+        assert!(!world.prison_is_full(room_index));
+        // Чужой клик по засову тюрьму не переключает.
+        assert!(world.take_hand_object_at_for_player(&kwd, tile, ENEMY).is_none());
+        assert!(world.prison_open(room_index));
+        // Свой клик: предмет не поднят, тюрьма закрыта и полна.
+        assert!(world.take_hand_object_at_for_player(&kwd, tile, OWNER).is_none());
+        assert!(world.object(door_bar).is_some());
+        assert!(!world.prison_open(room_index));
+        assert!(world.prison_is_full(room_index));
+        // Второй клик открывает обратно.
+        assert!(world.take_hand_object_at_for_player(&kwd, tile, OWNER).is_none());
+        assert!(world.prison_open(room_index));
+        assert!(!world.prison_is_full(room_index));
+    }
 }
 
 /// Хранилище пленников одной тюрьмы (`RoomPrisonerControl`).
@@ -307,6 +342,35 @@ impl World {
     /// `PrisonController.setOpen`.
     pub fn set_prison_open(&mut self, room_index: u32, open: bool) {
         self.prisons.entry(room_index).or_default().open = open;
+    }
+
+    /// Порт `PrisonController.switchFurniture`: клик по засову двери
+    /// тюрьмы (`OBJECT_PRISON_DOORBAR_ID`) открывает/закрывает её.
+    /// В Java `setOpen` только ставит `PrisonStatus`, событий нет;
+    /// владельца комнаты в `switchRoomFurniture` проверяет вызывающий.
+    pub(super) fn switch_prison_furniture(&mut self, object: WorldObjectId) -> bool {
+        let Some(object_data) = self.object(object) else {
+            return false;
+        };
+        if object_data.object_id != super::OBJECT_PRISON_DOORBAR_ID {
+            return false;
+        }
+        let position = object_data.position;
+        let Some(tile) = position_tile([position[0], position[2]]) else {
+            return false;
+        };
+        let Some(room_index) = self.tile(tile.0, tile.1).and_then(|t| t.room_id) else {
+            return false;
+        };
+        let Some(room) = self.rooms.get(room_index as usize) else {
+            return false;
+        };
+        if room.room_id != PRISON_ROOM_ID || room.destroyed {
+            return false;
+        }
+        let open = !self.prison_open(room_index);
+        self.set_prison_open(room_index, open);
+        true
     }
 
     /// `RoomPrisonerControl.getMaxCapacity`: внутренние тайлы плюс один.
