@@ -1774,8 +1774,8 @@ mod tests {
         assert_ne!(creature.pose.rotation, rotation_before);
         assert!(creature.fall_recovery.is_some());
         world.tick_health(&kwd, 0.0, 0.0);
-        // 100 * (1+3)/(2*3) = 66; 66*10/100 = 6.
-        assert_eq!(world.creature(enemy).unwrap().health.unwrap().current, 94);
+        // Дистанция 0: 100 * (0+3)/(2*3) = 50; 50*10/100 = 5.
+        assert_eq!(world.creature(enemy).unwrap().health.unwrap().current, 95);
     }
 
     /// `LIGHTNING`: урон как есть, на воде вдвое, сбивание с ног.
