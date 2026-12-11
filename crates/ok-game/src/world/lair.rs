@@ -212,6 +212,7 @@ impl World {
                 | AiState::BackOff
                 | AiState::MeleeAttack
                 | AiState::TellingOff
+                | AiState::Chicken
                 | AiState::CallToArms => true,
             };
             if cannot_sleep_per_tick != 0
