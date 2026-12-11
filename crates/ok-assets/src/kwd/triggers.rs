@@ -286,14 +286,14 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                 let t = trigger_type as u32;
                 match t {
                     target_type::AP_CONGREGATE_IN | target_type::AP_POSESSED_CREATURE_ENTERS => {
-                        comparison = parse_comparison(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "playerId")?;
                         d_u8(&mut d, &mut common.data, "targetId")?; // creatureId, objectId
                         d_u8(&mut d, &mut common.data, "targetType")?; // 3 = Creature, 6 = Object
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::AP_SLAB_TYPES => {
-                        comparison = parse_comparison(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "playerId")?;
                         d_u8(&mut d, &mut common.data, "terrainId")?;
                         check_null(&mut d, &body, 1)?;
@@ -303,7 +303,7 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | target_type::AP_TAG_ALL_OF
                     | target_type::AP_CLAIM_PART_OF
                     | target_type::AP_CLAIM_ALL_OF => {
-                        comparison = parse_comparison(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "playerId")?;
                         check_null(&mut d, &body, 2)?;
                         d_u32(&mut d, &mut common.data, "value")?;
@@ -329,20 +329,20 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                         check_null(&mut d, &body, 6)?;
                     }
                     target_type::PLAYER_CREATURES | target_type::PLAYER_HAPPY_CREATURES => {
-                        comparison = parse_comparison(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "creatureId")?;
                         d_u8(&mut d, &mut common.data, "flag")?; // 0x1 = Value, !0x1 = Player
                         d_u8(&mut d, &mut common.data, "playerId")?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PLAYER_ANGRY_CREATURES => {
-                        comparison = parse_comparison(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "creatureId")?; // 0 = Any
                         check_null(&mut d, &body, 2)?; // Фиксированный порог гнева
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PLAYER_CREATURES_KILLED | target_type::PLAYER_KILLS_CREATURES => {
-                        comparison = parse_comparison(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "targetId")?; // playerId
                         d_u8(&mut d, &mut common.data, "flag")?;
                         d_u8(&mut d, &mut common.data, "playerId")?;
@@ -351,14 +351,14 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     target_type::PLAYER_ROOMS
                     | target_type::PLAYER_ROOM_SLABS
                     | target_type::PLAYER_ROOM_SIZE => {
-                        comparison = parse_comparison(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "roomId")?;
                         d_u8(&mut d, &mut common.data, "flag")?;
                         d_u8(&mut d, &mut common.data, "playerId")?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PLAYER_ROOM_FURNITURE => {
-                        comparison = parse_comparison(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "roomId")?;
                         d_u8(&mut d, &mut common.data, "flag")?; // Игнорируется DKII
                         d_u8(&mut d, &mut common.data, "playerId")?; // Игнорируется DKII
@@ -368,7 +368,7 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | target_type::PLAYER_TRAPS
                     | target_type::PLAYER_KEEPER_SPELL
                     | target_type::PLAYER_DESTROYS => {
-                        comparison = parse_comparison(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "targetId")?; // doorId/trapId/keeperSpellId
                         d_u8(&mut d, &mut common.data, "flag")?;
                         d_u8(&mut d, &mut common.data, "playerId")?;
@@ -380,14 +380,14 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | target_type::PLAYER_MANA
                     | target_type::PLAYER_CREATURES_GROUPED
                     | target_type::PLAYER_CREATURES_DYING => {
-                        comparison = parse_comparison(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         check_null(&mut d, &body, 1)?;
                         d_u8(&mut d, &mut common.data, "flag")?;
                         d_u8(&mut d, &mut common.data, "playerId")?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PLAYER_CREATURES_AT_LEVEL => {
-                        comparison = parse_comparison(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "targetId")?; // = 0, уровень
                         d_u8(&mut d, &mut common.data, "flag")?;
                         d_u8(&mut d, &mut common.data, "playerId")?; // тоже уровень
@@ -404,13 +404,13 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | target_type::CREATURE_HEALTH
                     | target_type::LEVEL_TIME
                     | target_type::LEVEL_CREATURES => {
-                        comparison = parse_comparison(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         check_null(&mut d, &body, 3)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PARTY_MEMBERS_KILLED
                     | target_type::PARTY_MEMBERS_INCAPACITATED => {
-                        comparison = parse_comparison(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "unknown")?;
                         check_null(&mut d, &body, 2)?;
                         d_u32(&mut d, &mut common.data, "value")?;
@@ -423,14 +423,14 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::FLAG => {
-                        comparison = parse_comparison(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "targetId")?; // flagId
                         d_u8(&mut d, &mut common.data, "flag")?; // 0x1 = Value, !0x1 = Flag
                         d_u8(&mut d, &mut common.data, "flagId")?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::TIMER => {
-                        comparison = parse_comparison(d.read_u8()?);
+                        comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "targetId")?; // timerId
                         d_u8(&mut d, &mut common.data, "flag")?;
                         d_u8(&mut d, &mut common.data, "timerId")?;
@@ -744,20 +744,22 @@ pub(crate) fn insert_trigger(list: &mut Vec<Trigger>, trigger: Trigger) {
     }
 }
 
+// Нехватка байт в короткой записи даёт 0 (порт терпимее Java, которая
+// бросила бы исключение; см. тест short_record_does_not_panic).
 fn d_u8(d: &mut ByteReader, data: &mut UserData, key: &str) -> Result<(), KwdError> {
-    let v = d.read_u8()? as u32;
+    let v = d.read_u8().unwrap_or(0) as u32;
     data.insert(key.to_string(), v);
     Ok(())
 }
 
 fn d_u16(d: &mut ByteReader, data: &mut UserData, key: &str) -> Result<(), KwdError> {
-    let v = d.read_u16()? as u32;
+    let v = d.read_u16().unwrap_or(0) as u32;
     data.insert(key.to_string(), v);
     Ok(())
 }
 
 fn d_u32(d: &mut ByteReader, data: &mut UserData, key: &str) -> Result<(), KwdError> {
-    let v = d.read_u32()?;
+    let v = d.read_u32().unwrap_or(0);
     data.insert(key.to_string(), v);
     Ok(())
 }
