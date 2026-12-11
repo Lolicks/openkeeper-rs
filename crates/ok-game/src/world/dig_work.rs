@@ -472,21 +472,30 @@ impl World {
         };
 
         // `WORK.update`: `!isAssignedTaskValid() && !(isTooMuchGold() && dropGoldToTreasury())`
-        // уводит в `IDLE` (задача снимается в `WORK.exit`). С существом
-        // `DigTileTask.isValid` требует открытой стороны (`hasWorkSpot`),
-        // `ClaimTileTask` живёт, пока играет конец анимации (`duration < 0`),
-        // а стены (`isBlowDue`) остаются валидными, пока удар может сработать.
-        let swing_playing = work.swing_end > 0.0 || work.elapsed.is_some_and(|elapsed| elapsed < 0.0);
+        // уводит в `IDLE` (задача снимается в `WORK.exit`). Валидность —
+        // по задачам Java: копание `(isTileToDig || swingEnd > 0) &&
+        // hasWorkSpot` (полная сторона снимает задачу сразу, даже посреди
+        // удара); захват земли — `isClaimableTile || stored < 0` (конец
+        // анимации сыгран); стены — `isClaimableWall/Repairable &&
+        // !selected`; комната — `isClaimableRoom`.
         let has_spot = self.open_dig_sides(kwd, work.tile).any(|side| !self.full_dig_side(side));
-        let still_valid = task_is_valid(self, kwd, work.tile, owner, work.kind)
-            && (work.kind != WorkKind::Dig || has_spot);
-        if (!still_valid && !swing_playing)
-            && !(self.too_much_gold(id) && self.assign_gold_to_treasury(kwd, id))
-        {
+        let tile_to_dig = self.is_tile_to_dig(kwd, work.tile, owner);
+        let valid = match work.kind {
+            WorkKind::Dig => (tile_to_dig || work.swing_end > 0.0) && has_spot,
+            WorkKind::Claim => {
+                task_is_valid(self, kwd, work.tile, owner, work.kind) || work.swing_end < 0.0
+            }
+            WorkKind::ClaimWall | WorkKind::RepairWall => {
+                task_is_valid(self, kwd, work.tile, owner, work.kind)
+                    && !self.is_selected(work.tile.0, work.tile.1, owner)
+            }
+            WorkKind::ClaimRoom => task_is_valid(self, kwd, work.tile, owner, work.kind),
+        };
+        if !valid && !(self.too_much_gold(id) && self.assign_gold_to_treasury(kwd, id)) {
             self.creatures[id.0].dig_work = None;
             return Some(WorkRequest::Enter);
         }
-        let execute_allowed = still_valid || swing_playing;
+        let execute_allowed = valid;
 
         // `TaskComponent.taskDuration`: время копится только после первого
         // исполнения (`taskStarted` ставится в `executeAssignedTask`), до
@@ -506,7 +515,7 @@ impl World {
                         let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&def_id));
                         match work.kind {
                             WorkKind::Dig => {
-                                if !still_valid {
+                                if !tile_to_dig {
                                     work.swing_end = 0.0;
                                 } else if self.full_dig_side(feet) {
                                     let creature = &mut self.creatures[id.0];
