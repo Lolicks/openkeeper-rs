@@ -118,7 +118,12 @@ mod tests {
                             start_af: None,
                             end_af: None,
                             unknown_n: None,
-                            data: ArtResourceData::AnimatingMesh { frames: 10, fps: 10 },
+                            data: ArtResourceData::AnimatingMesh {
+                                frames: 10,
+                                fps: 10,
+                                start_dist: 0,
+                                end_dist: 0,
+                            },
                         }],
                         ..GameObject::default()
                     },
@@ -548,7 +553,7 @@ impl World {
                 .and_then(|objects| objects.get(&object.object_id))
                 .and_then(|object_def| object_def.additional_resources.first())
                 .and_then(|recoil| match &recoil.data {
-                    ArtResourceData::AnimatingMesh { frames, fps }
+                    ArtResourceData::AnimatingMesh { frames, fps, .. }
                         if recoil.r#type == Some(ArtResourceType::AnimatingMesh) && *fps > 0 =>
                     {
                         Some(f64::from(*frames) / f64::from(*fps))
