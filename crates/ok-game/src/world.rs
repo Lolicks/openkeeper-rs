@@ -870,6 +870,10 @@ pub struct World {
     battles: Vec<battles::Battle>,
     /// Состояния Казино по номеру комнаты (`Casino` на комнате).
     casinos: BTreeMap<u32, casino::CasinoRoom>,
+    /// Порт `CasinoDisco`: начало дискотеки по номеру комнаты.
+    casino_discos: BTreeMap<u32, f64>,
+    /// Порт `Spin`: конец вращения объекта (`SpinSystem`).
+    spinning: BTreeMap<WorldObjectId, f64>,
     next_battle_id: u64,
 }
 
@@ -1019,6 +1023,8 @@ impl World {
             battles: Vec::new(),
             next_battle_id: 1,
             casinos: BTreeMap::new(),
+            casino_discos: BTreeMap::new(),
+            spinning: BTreeMap::new(),
         };
 
         // Порт loadRooms(): сначала комнаты из редактора, затем все тайлы.
@@ -1784,6 +1790,9 @@ impl World {
         }
 
         self.objects.extend(spawned.into_iter().map(Some));
+        // `CasinoController.constructObjects`: переключатель выплат и
+        // колёса рулетки поверх обычной мебели Казино.
+        self.construct_casino_objects(kwd);
         self.init_hatcheries(coops);
         self.init_lairs();
         self.init_treasuries(kwd);

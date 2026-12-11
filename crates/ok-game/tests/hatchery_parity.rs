@@ -231,6 +231,8 @@ Some(AiState::CallToArms) => "CALL_TO_ARMS",
         Some(AiState::Stunned) => "STUNNED",
 Some(AiState::Stunned) => "STUNNED",
         Some(AiState::Chicken) => "CHICKEN",
+        Some(AiState::Celebrating) => "CELEBRATING",
+        Some(AiState::Dancing) => "DANCING",
         None => "null",
     };
     let hunger = creature.hunger().map_or_else(|| "-".into(), |h| h.amount_needed.to_string());

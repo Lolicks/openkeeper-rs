@@ -47,6 +47,8 @@ pub enum AiState {
     Chicken,
     /// `CELEBRATING`: крупный победитель Казино празднует 10 секунд.
     Celebrating,
+    /// `DANCING`: существо танцует в диско-Казино.
+    Dancing,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -159,13 +161,15 @@ impl World {
             }
         }
         // GameLoopManager: CasinoSystem после CreatureAiSystem.
-        self.tick_casino(kwd, tpf);
+        self.tick_casino(kwd, tpf, rng);
         // GameLoopManager: ChickenAiSystem после CreatureAiSystem, до TaskManager
         self.tick_chicken_ai(kwd, time, rng);
         // GameLoopManager: TrainingDummySystem после ChickenAiSystem.
         self.tick_training_dummy(kwd, time);
         // GameLoopManager: BattleSystem после DoorViewSystem.
         self.tick_battles(time);
+        // GameLoopManager: SpinSystem после BattleSystem.
+        self.tick_spin();
         // GameLoopManager: LooseObjectSystem после ChickenAiSystem, до TaskManager
         self.tick_loose_objects(kwd);
         // GameLoopManager: HaulingSystem сразу после LooseObjectSystem.
@@ -306,6 +310,7 @@ impl World {
             }
             Some(AiState::Chicken) => self.chicken_update(kwd, id, def, time, rng),
             Some(AiState::Celebrating) => self.celebrating_update(kwd, id, def, time, rng),
+            Some(AiState::Dancing) => self.dancing_update(kwd, id, def, time, rng),
             _ => self.idle_update(kwd, id, def, time, rng),
         }
         // Состояние сверяется только в конце такта: смены внутри такта
@@ -352,6 +357,8 @@ impl World {
             AiState::Stunned => {}
             // CELEBRATING.enter пуст.
             AiState::Celebrating => {}
+            // DANCING.enter пуст.
+            AiState::Dancing => {}
             // CHICKEN.enter: задачи сняты и задана точка клевания.
             AiState::Chicken => {}
         }
@@ -504,6 +511,11 @@ impl World {
         // Сбор выигрыша Казино (`collectWinnings` в findStuffToDo).
         if self.try_collect_winnings(kwd, id, time, rng) {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return true;
+        }
+        // Танец в своём диско-Казино (`goToDisco` в findStuffToDo).
+        if self.go_to_disco(kwd, id, rng) {
+            self.change_state(kwd, id, def, AiState::Dancing, time, rng);
             return true;
         }
         // findWork: у нейтральных и героев своих работ нет

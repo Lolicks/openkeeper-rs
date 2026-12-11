@@ -207,6 +207,8 @@ Some(AiState::CallToArms) => "CALL_TO_ARMS",
         Some(AiState::Stunned) => "STUNNED",
 Some(AiState::Stunned) => "STUNNED",
         Some(AiState::Chicken) => "CHICKEN",
+        Some(AiState::Celebrating) => "CELEBRATING",
+        Some(AiState::Dancing) => "DANCING",
         None => "null",
     };
     let target = c.attack_target().map_or_else(

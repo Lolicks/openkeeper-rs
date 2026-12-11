@@ -10,10 +10,16 @@
 //! Сокровищнице или Сердце; не успел за
 //! `GAMBLING_JACKPOT_PAY_TIME_LIMIT` — все существа хранителя злятся.
 //!
-//! Не перенесено: дискотека Казино (`CasinoDisco`, состояние
-//! `DANCING`, фейерверки) и рулетка (`SpinSystem`) — следующим куском;
-//! переключатель выплат на мебели (`switchFurniture`, объект 95)
-//! и колёса рулетки (объект 30) при постройке комнат тоже там.
+//! Дискотека: крупный победитель празднует, его Казино уходит в
+//! дискотеку на 90 с (или до пустой комнаты): остальные существа
+//! хранителя танцуют (`DANCING`, анимация `DANCE`), каждые 12 с —
+//! фейерверк над случайным тайлом. Колёса рулетки крутятся 21 такт
+//! (`SpinSystem`; визуальное состояние вращения в рендере не задано,
+//! recorded только время конца вращения).
+//!
+//! Не перенесено: переключатель выплат кликом по мебели
+//! (`switchFurniture` в рендере), анимации азартной игры с циклами
+//! (`getGambleAnimation` в `CreatureViewSystem`).
 
 use std::collections::BTreeMap;
 
@@ -44,6 +50,18 @@ const CASINO_SHARE_INTERVAL_SECONDS: i32 = 4;
 const BIG_WINNER_CELEBRATION_SECONDS: f64 = 10.0;
 /// `CasinoController.ROULETTE_TABLE_OBJECT_ID`.
 const ROULETTE_TABLE_OBJECT_ID: u8 = 87;
+/// `CasinoController.ROULETTE_WHEEL_OBJECT_ID`.
+const ROULETTE_WHEEL_OBJECT_ID: u8 = 30;
+/// `CasinoController.OBJECT_PAY_OUT_ADJUSTER_ID`.
+const PAY_OUT_ADJUSTER_OBJECT_ID: u8 = 95;
+/// `CasinoController.ROULETTE_WHEEL_OFFSET` (2000/4096 тайла).
+const ROULETTE_WHEEL_OFFSET: f32 = 2000.0 / 4096.0;
+/// `CasinoSystem.DISCO_DURATION_SECONDS`.
+const DISCO_DURATION_SECONDS: f64 = 90.0;
+/// `CasinoSystem.FIREWORKS_INTERVAL_SECONDS`.
+const FIREWORKS_INTERVAL_SECONDS: f64 = 12.0;
+/// `SpinSystem.SPIN_TICKS`.
+const SPIN_TICKS: f64 = 21.0;
 
 /// Режим выплат Казино (`Casino.PayOut`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,6 +432,10 @@ impl World {
                     self.add_loose_gold_pile(kwd, (centre.0, centre.1), amount, rng);
                 }
             }
+            // Одно из колёс рулетки на тайле мебели крутится.
+            if let Some(task) = self.creatures[id.0].gamble_work {
+                self.spin_roulette_wheel(task.furniture_tile, rng);
+            }
         }
         // Джекпот.
         let chance = if smiles {
@@ -487,9 +509,9 @@ impl World {
         true
     }
 
-    /// Порт `CasinoSystem.processTick` (без дискотеки): объявление
-    /// победителя, отсчёт времени на получение, гнев за просрочку.
-    pub(super) fn tick_casino(&mut self, kwd: &KwdFile, tpf: f32) {
+    /// Порт `CasinoSystem.processTick`: объявление победителя и
+    /// дискотека, отсчёт времени на получение, гнев за просрочку.
+    pub(super) fn tick_casino(&mut self, kwd: &KwdFile, tpf: f32, rng: &mut JavaRandom) {
         let pct = misc_value(
             kwd,
             MiscType::GamblingJackpotPayTimeLimitMissedAngerPercentageModifier,
@@ -528,6 +550,8 @@ impl World {
             creature.ai_state = Some(AiState::Celebrating);
             creature.state_started_at = self.game_time;
             creature.recorded_state = Some(AiState::Celebrating);
+            drop(creature);
+            self.start_disco(kwd, id, owner, position, rng);
         }
         // Отсчёт времени на получение выигрыша.
         let mut missed: Vec<WorldCreatureId> = Vec::new();
@@ -552,6 +576,381 @@ impl World {
                 }
             }
         }
+
+        // Дискотеки: конец по времени/пустоте, фейерверки раз в 12 с.
+        let now = self.game_time;
+        let disco_rooms: Vec<u32> = self.casino_discos.keys().copied().collect();
+        for room_index in disco_rooms {
+            let Some(&start) = self.casino_discos.get(&room_index) else {
+                continue;
+            };
+            let disco_time = now - start;
+            let has_creatures = self.creatures.iter().any(|creature| {
+                !creature.removed
+                    && position_tile(creature.pose.position).is_some_and(|tile| {
+                        self.tile(tile.0, tile.1).and_then(|t| t.room_id) == Some(room_index)
+                    })
+            });
+            if disco_time > DISCO_DURATION_SECONDS || !has_creatures {
+                self.casino_discos.remove(&room_index);
+                let (room_id, centre) = self
+                    .rooms
+                    .get(room_index as usize)
+                    .map(|room| (room.room_id, room.center()))
+                    .unwrap_or((CASINO_ROOM_ID, None));
+                self.emit_game_event(
+                    GameEvent::new(GameEventType::CasinoDiscoEnd)
+                        .about_room(room_index, room_id, centre.map(|(x, y)| (x.max(0) as u16, y.max(0) as u16))),
+                );
+            } else if (disco_time / FIREWORKS_INTERVAL_SECONDS) as i64
+                > ((disco_time - f64::from(tpf)) / FIREWORKS_INTERVAL_SECONDS) as i64
+            {
+                // `fireworks`: случайный тайл Казино.
+                if let Some(room) = self.rooms.get(room_index as usize) {
+                    if !room.coordinates.is_empty() {
+                        let tile =
+                            room.coordinates[rng.next_int(room.coordinates.len() as u32) as usize];
+                        let mut event = GameEvent::new(GameEventType::CasinoFireworks)
+                            .at_position([f32::from(tile.0), 0.0, f32::from(tile.1)]);
+                        event.tile = Some(tile);
+                        self.emit_game_event(event);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `CasinoSystem.startDisco` (без самого события джекпота):
+    /// дискотека комнаты победителя и танцующие сограждане.
+    fn start_disco(
+        &mut self,
+        kwd: &KwdFile,
+        winner: WorldCreatureId,
+        owner: u8,
+        position: [f32; 2],
+        rng: &mut JavaRandom,
+    ) {
+        let Some(tile) = position_tile(position) else { return };
+        let Some(room_index) = self.tile(tile.0, tile.1).and_then(|t| t.room_id) else {
+            return;
+        };
+        let Some(room) = self.rooms.get(room_index as usize) else {
+            return;
+        };
+        if room.room_id != CASINO_ROOM_ID || self.casino_discos.contains_key(&room_index) {
+            return;
+        }
+        let centre = room.center();
+        self.casino_discos.insert(room_index, self.game_time);
+        self.emit_game_event(
+            GameEvent::new(GameEventType::CasinoDiscoStart).about_room(
+                room_index,
+                room.room_id,
+                centre.map(|(x, y)| (x.max(0) as u16, y.max(0) as u16)),
+            ),
+        );
+        // Остальные существа хранителя в Казино начинают танцевать.
+        let dancers: Vec<WorldCreatureId> = self
+            .creatures
+            .iter()
+            .enumerate()
+            .filter(|(index, creature)| {
+                *index != winner.0
+                    && !creature.removed
+                    && creature.owner_id == owner
+                    && creature.condition == super::CreatureCondition::Mobile
+                    && position_tile(creature.pose.position).is_some_and(|tile| {
+                        self.tile(tile.0, tile.1).and_then(|t| t.room_id) == Some(room_index)
+                    })
+            })
+            .map(|(index, _)| WorldCreatureId(index))
+            .collect();
+        for dancer in dancers {
+            if self.go_to_disco(kwd, dancer, rng) {
+                let creature = &mut self.creatures[dancer.0];
+                creature.clear_tasks();
+                creature.ai_state = Some(AiState::Dancing);
+                creature.state_started_at = self.game_time;
+                creature.recorded_state = Some(AiState::Dancing);
+            }
+        }
+    }
+
+    /// `CreatureController.isAtDisco`: комната существа — дискотека
+    /// его же хранителя.
+    fn is_at_disco(&self, id: WorldCreatureId) -> bool {
+        let creature = &self.creatures[id.0];
+        let Some(tile) = position_tile(creature.pose.position) else {
+            return false;
+        };
+        let Some(room_index) = self.tile(tile.0, tile.1).and_then(|t| t.room_id) else {
+            return false;
+        };
+        self.casino_discos.contains_key(&room_index)
+            && self
+                .rooms
+                .get(room_index as usize)
+                .is_some_and(|room| room.owner_id == creature.owner_id)
+    }
+
+    /// `CreatureController.goToDisco`: рабочий/нейтральный/без анимации
+    /// танца — нельзя; уже на дискотеке — танцевать на месте; иначе
+    /// случайный доступный тайл своего диско-Казино.
+    pub(super) fn go_to_disco(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        rng: &mut JavaRandom,
+    ) -> bool {
+        let creature = &self.creatures[id.0];
+        if creature.worker || i16::from(creature.owner_id) < KEEPER1_ID {
+            return false;
+        }
+        let has_dance = kwd
+            .creatures
+            .as_ref()
+            .and_then(|defs| defs.get(&creature.creature_id))
+            .is_some_and(|def| {
+                def.animation(ok_assets::kwd::creatures::animation_type::DANCE).is_some()
+            });
+        if !has_dance {
+            return false;
+        }
+        if self.is_at_disco(id) {
+            return true;
+        }
+        let owner = creature.owner_id;
+        let discos: Vec<u32> = self
+            .casino_discos
+            .keys()
+            .copied()
+            .filter(|&room_index| {
+                self.rooms
+                    .get(room_index as usize)
+                    .is_some_and(|room| room.owner_id == owner && !room.destroyed)
+            })
+            .collect();
+        for room_index in discos {
+            let tiles: Vec<Point> = self.rooms[room_index as usize]
+                .coordinates
+                .iter()
+                .copied()
+                .filter(|&tile| room_accessible(self, kwd, None, tile, room_index))
+                .collect();
+            if tiles.is_empty() {
+                continue;
+            }
+            let destination = tiles[rng.next_int(tiles.len() as u32) as usize];
+            let order = self.navigate_creature_to_work(
+                kwd,
+                id,
+                center(destination),
+                None,
+                Some(destination),
+                self.game_time,
+            );
+            if order != super::CreatureOrder::Unreachable {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `DANCING.update`: танцевать, пока дискотека не закончилась.
+    pub(super) fn dancing_update(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) {
+        let stopped = self.creatures[id.0].navigation().is_none();
+        if stopped && !self.is_at_disco(id) {
+            self.change_state(kwd, id, def, AiState::Idle, time, rng);
+        }
+    }
+
+    /// `Gamble.spinRouletteWheel`: одно из колёс рулетки на тайле
+    /// мебели начинает крутиться (`SpinSystem` остановит через 21 такт).
+    fn spin_roulette_wheel(&mut self, furniture_tile: Point, rng: &mut JavaRandom) {
+        let wheels: Vec<WorldObjectId> = self
+            .objects()
+            .filter(|(_, object)| {
+                object.object_id == ROULETTE_WHEEL_OBJECT_ID
+                    && object.position[0].round() as i32 == i32::from(furniture_tile.0)
+                    && object.position[2].round() as i32 == i32::from(furniture_tile.1)
+            })
+            .map(|(id, _)| id)
+            .collect();
+        if wheels.is_empty() {
+            return;
+        }
+        let wheel = wheels[rng.next_int(wheels.len() as u32) as usize];
+        let end = self.game_time + SPIN_TICKS / f64::from(self.logic_ticks_per_second().max(1));
+        self.spinning.insert(wheel, end);
+    }
+
+    /// Порт `SpinSystem.processTick`: истёкшее вращение снимается.
+    pub(super) fn tick_spin(&mut self) {
+        let now = self.game_time;
+        self.spinning.retain(|_, end| *end > now);
+    }
+
+    /// Постройка Казино (`CasinoController.constructObjects`):
+    /// переключатель выплат вместо первой мебели без мебели над ней
+    /// и колёса у каждой рулетки. Вызывается после общей мебели комнат.
+    pub(super) fn construct_casino_objects(&mut self, kwd: &KwdFile) {
+        let casino_rooms: Vec<u32> = self
+            .rooms
+            .iter()
+            .enumerate()
+            .filter(|(_, room)| room.room_id == CASINO_ROOM_ID && !room.destroyed)
+            .map(|(index, _)| index as u32)
+            .collect();
+        for room_index in casino_rooms {
+            let Some(room) = self.rooms.get(room_index as usize).cloned() else {
+                continue;
+            };
+            let Some(def) = kwd
+                .rooms_by_terrain_id
+                .as_ref()
+                .and_then(|rooms| rooms.get(&room.terrain_id))
+                .cloned()
+            else {
+                continue;
+            };
+            let floor_ids: Vec<u8> =
+                def.objects[0..3].iter().copied().filter(|&id| id != 0).collect();
+            // Мебель пола комнаты по тайлам.
+            let mut furniture: Vec<(Point, WorldObjectId, u8)> = Vec::new();
+            for (object_id, object) in self.objects() {
+                if !floor_ids.contains(&object.object_id) {
+                    continue;
+                }
+                let Some(tile) = position_tile([object.position[0], object.position[2]]) else {
+                    continue;
+                };
+                if self.tile(tile.0, tile.1).and_then(|t| t.room_id) == Some(room_index) {
+                    furniture.push((tile, object_id, object.object_id));
+                }
+            }
+            let furniture_tiles: std::collections::HashSet<Point> =
+                furniture.iter().map(|(tile, _, _)| *tile).collect();
+            // Переключатель выплат.
+            for &point in &room.coordinates {
+                let Some((_, object, _)) = furniture.iter().find(|(tile, _, _)| *tile == point)
+                else {
+                    continue;
+                };
+                let above = [(point.0.wrapping_sub(1), point.1.wrapping_sub(1)), (point.0, point.1.wrapping_sub(1)), (point.0 + 1, point.1.wrapping_sub(1))];
+                if above.iter().any(|tile| furniture_tiles.contains(tile)) {
+                    continue;
+                }
+                let object = *object;
+                if object.0 < self.objects.len() {
+                    self.objects[object.0] = None;
+                }
+                self.push_object(super::WorldObject {
+                    object_id: PAY_OUT_ADJUSTER_OBJECT_ID,
+                    owner_id: room.owner_id,
+                    position: [
+                        f32::from(point.0),
+                        super::object_position_y(PAY_OUT_ADJUSTER_OBJECT_ID),
+                        f32::from(point.1),
+                    ],
+                    rotation: 0.0,
+                    additional_mesh: Some(0),
+                    library_item: None,
+                    loose_gold: None,
+                    health: super::object_health(kwd, PAY_OUT_ADJUSTER_OBJECT_ID),
+                    damage: 0,
+                    regeneration: super::object_regeneration(kwd, PAY_OUT_ADJUSTER_OBJECT_ID),
+                    regeneration_time: None,
+                    decay: None,
+                });
+                break;
+            }
+            // Колёса рулетки у каждой рулетки.
+            let tables: Vec<[f32; 3]> = furniture
+                .iter()
+                .filter(|(_, _, object_id)| *object_id == ROULETTE_TABLE_OBJECT_ID)
+                .filter_map(|(_, object, _)| self.object(*object).map(|o| o.position))
+                .collect();
+            for position in tables {
+                for dz in [ROULETTE_WHEEL_OFFSET, -ROULETTE_WHEEL_OFFSET] {
+                    self.push_object(super::WorldObject {
+                        object_id: ROULETTE_WHEEL_OBJECT_ID,
+                        owner_id: super::NEUTRAL_PLAYER_ID,
+                        position: [position[0], position[1], position[2] + dz],
+                        rotation: 0.0,
+                        additional_mesh: None,
+                        library_item: None,
+                        loose_gold: None,
+                        health: super::object_health(kwd, ROULETTE_WHEEL_OBJECT_ID),
+                        damage: 0,
+                        regeneration: super::object_regeneration(kwd, ROULETTE_WHEEL_OBJECT_ID),
+                        regeneration_time: None,
+                        decay: None,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Снятие Казино (`CasinoController.remove`): переключатель и
+    /// колёса исчезают вместе с комнатой; состояние и дискотека тоже.
+    pub(super) fn remove_casino_objects(&mut self, room_index: u32) {
+        self.casinos.remove(&room_index);
+        self.casino_discos.remove(&room_index);
+        let targets: Vec<WorldObjectId> = self
+            .objects()
+            .filter(|(_, object)| {
+                (object.object_id == PAY_OUT_ADJUSTER_OBJECT_ID
+                    || object.object_id == ROULETTE_WHEEL_OBJECT_ID)
+                    && position_tile([object.position[0], object.position[2]])
+                        .is_some_and(|tile| {
+                            self.tile(tile.0, tile.1).and_then(|t| t.room_id)
+                                == Some(room_index)
+                        })
+            })
+            .map(|(id, _)| id)
+            .collect();
+        for object in targets {
+            if object.0 < self.objects.len() {
+                self.objects[object.0] = None;
+            }
+            self.spinning.remove(&object);
+        }
+    }
+
+    /// Порт `CasinoController.switchFurniture`: клик по переключателю
+    /// меняет режим выплат (индикатор — `additional_mesh` 0/1).
+    /// Вызов из взаимодействия с мебелью пока не подключён.
+    pub fn switch_casino_pay_out(&mut self, object: WorldObjectId) -> bool {
+        let Some(object_data) = self.object(object) else { return false };
+        if object_data.object_id != PAY_OUT_ADJUSTER_OBJECT_ID {
+            return false;
+        }
+        let position = object_data.position;
+        let Some(tile) = position_tile([position[0], position[2]]) else {
+            return false;
+        };
+        let Some(room_index) = self.tile(tile.0, tile.1).and_then(|t| t.room_id) else {
+            return false;
+        };
+        let next = match self.casino_pay_out(room_index) {
+            PayOut::Smiles => PayOut::Money,
+            PayOut::Money => PayOut::Smiles,
+        };
+        self.set_casino_pay_out(room_index, next);
+        if let Some(object) = self.objects.get_mut(object.0).and_then(Option::as_mut) {
+            object.additional_mesh = Some(match next {
+                PayOut::Smiles => 0,
+                PayOut::Money => 1,
+            });
+        }
+        true
     }
 
     /// `CreatureController.collectWinnings` (без награды за Шлепок):
@@ -802,16 +1201,38 @@ mod tests {
             creatures: Some(
                 [(
                     2,
-                    Creature {
-                        creature_id: 2,
-                        lair_object_id: 21,
-                        attributes: CreatureAttributes {
-                            width: 0.75,
-                            hp: 100,
-                            speed: 2.0,
-                            ..CreatureAttributes::default()
-                        },
-                        ..Creature::default()
+                    {
+                        let mut def = Creature {
+                            creature_id: 2,
+                            lair_object_id: 21,
+                            attributes: CreatureAttributes {
+                                width: 0.75,
+                                hp: 100,
+                                speed: 2.0,
+                                ..CreatureAttributes::default()
+                            },
+                            ..Creature::default()
+                        };
+                        def.animations.insert(
+                            ok_assets::kwd::creatures::animation_type::DANCE,
+                            Some(ok_assets::kwd::art::ArtResource {
+                                name: "dance".to_string(),
+                                flags: 0,
+                                type_raw: 6,
+                                r#type: Some(ok_assets::kwd::art::ArtResourceType::AnimatingMesh),
+                                sometimes_one: 0,
+                                start_af: None,
+                                end_af: None,
+                                unknown_n: None,
+                                data: ok_assets::kwd::art::ArtResourceData::AnimatingMesh {
+                                    frames: 10,
+                                    fps: 10,
+                                    start_dist: 0,
+                                    end_dist: 0,
+                                },
+                            }),
+                        );
+                        def
                     },
                 )]
                 .into(),
@@ -922,6 +1343,30 @@ mod tests {
         assert!(world.creatures[id.0].casino_big_winner.is_none());
         let mood = world.creatures[other.0].mood.expect("mood");
         assert_eq!(mood.get(REASON_OTHER), 2000);
+    }
+
+    #[test]
+    fn disco_starts_dancers_and_ends_when_empty() {
+        let (kwd, mut world, id) = fixture();
+        let other = WorldCreatureId(1);
+        let settings = gamble_settings(&kwd);
+        assert!(world.hit_jackpot(&kwd, id, OWNER, &settings));
+        // Победитель и сосед — на тайлах Казино.
+        world.creatures[id.0].pose.position = [2.0, 2.0];
+        world.creatures[id.0].stop_navigation();
+        world.creatures[other.0].pose.position = [1.0, 2.0];
+        world.creatures[other.0].stop_navigation();
+        let mut rng = JavaRandom::new(5);
+        world.tick_casino(&kwd, 1.0 / 30.0, &mut rng);
+        assert_eq!(world.casino_discos.len(), 1);
+        assert_eq!(world.creatures[id.0].ai_state, Some(AiState::Celebrating));
+        assert_eq!(world.creatures[other.0].ai_state, Some(AiState::Dancing));
+        // Казино опустело — дискотека заканчивается.
+        world.creatures[id.0].pose.position = [6.0, 5.0];
+        world.creatures[other.0].pose.position = [7.0, 5.0];
+        world.game_time = 1.0;
+        world.tick_casino(&kwd, 1.0 / 30.0, &mut rng);
+        assert!(world.casino_discos.is_empty());
     }
 
     #[test]

@@ -214,6 +214,7 @@ impl World {
                 | AiState::TellingOff
                 | AiState::Chicken
                 | AiState::Celebrating
+                | AiState::Dancing
                 | AiState::CallToArms => true,
             };
             if cannot_sleep_per_tick != 0
