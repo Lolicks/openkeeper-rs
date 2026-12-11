@@ -259,7 +259,11 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
 
         let trigger = match tag[0] {
             TRIGGER_GENERIC => {
-                let body = reader.read_bytes(tag[1] as usize)?;
+                // Java читает тело байт за байтом и на коротком файле бросает
+                // исключение; порт осознанно ограничивает длину доступными
+                // байтами (см. тест short_record_does_not_panic).
+                let short = (tag[1] as usize).min(reader.remaining());
+                let body = reader.read_bytes(short)?;
                 // Java берёт triggerType/repeatTimes от конца записи
                 // (KwdFile.java:2399-2403). Запись короче 2 байт в Java
                 // упала бы на индексе; здесь осознанно используем 0.
