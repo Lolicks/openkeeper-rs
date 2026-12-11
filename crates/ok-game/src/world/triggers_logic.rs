@@ -333,10 +333,12 @@ impl TriggerSnapshot {
             // (`PlayerStatsControl` пополняется из событий руки U34).
             player.stats = hand_stats.get(&player_id).cloned().unwrap_or_default();
 
-            // `PlayerCreatureControl`: трупы до распада ещё входят в набор,
-            // но удалённые (`removed`) — уже нет.
+            // `PlayerCreatureControl` (`PlayerCreatureSystem`): набор —
+            // `CreatureComponent + Health + Owner`, поэтому считаются только
+            // живые существа. Удалённые (`removed`) и так отсекает
+            // `World::creatures`, а трупы без `Health` отсекаются здесь.
             for (_, creature) in world.creatures() {
-                if creature.owner_id != player_id {
+                if creature.owner_id != player_id || creature.health.is_none() {
                     continue;
                 }
                 *player.creatures.entry(creature.creature_id).or_insert(0) += 1;

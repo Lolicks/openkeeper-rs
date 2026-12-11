@@ -5580,32 +5580,49 @@ impl App {
             }
         }
         for effect in self.heart_construction.take_effects() {
-            // Java `showGeneratedEffect` не играет эффект в тумане войны.
-            let visible = match (
-                &self.world,
-                ok_game::movement::position_tile([effect.position[0], effect.position[2]]),
-            ) {
-                (Some(world), Some((x, y))) => world.is_visible(x, y),
-                _ => false,
-            };
-            if !visible {
-                continue;
+            self.spawn_visible_effect(effect.effect_id, effect.position);
+        }
+    }
+
+    /// Общая постановка порождённого эффекта: Java
+    /// `showGeneratedEffect` не играет эффект в тумане войны, а
+    /// `CUBE_GEN`-эффекты (сырое значение 4) эмитятся всю свою жизнь.
+    /// `yaw` из `emitEffect` портал не несёт — `EffectSystem::spawn`
+    /// ориентацию не принимает (как у `HeartEffect`).
+    fn spawn_visible_effect(&mut self, effect_id: u16, position: [f32; 3]) {
+        let visible = match (
+            &self.world,
+            ok_game::movement::position_tile([position[0], position[2]]),
+        ) {
+            (Some(world), Some((x, y))) => world.is_visible(x, y),
+            _ => false,
+        };
+        if !visible {
+            return;
+        }
+        let cube_gen = self
+            .effects
+            .catalog()
+            .effect(effect_id)
+            .is_some_and(|definition| definition.generation_type == 4);
+        if let Some(id) = self.effects.spawn(effect_id, position, NEUTRAL_PLAYER_ID, false) {
+            if cube_gen {
+                self.effects.generate_throughout_lifetime(id);
             }
-            let cube_gen = self
-                .effects
-                .catalog()
-                .effect(effect.effect_id)
-                .is_some_and(|definition| definition.generation_type == 4);
-            if let Some(id) = self.effects.spawn(
-                effect.effect_id,
-                effect.position,
-                NEUTRAL_PLAYER_ID,
-                false,
-            ) {
-                if cube_gen {
-                    self.effects.generate_throughout_lifetime(id);
-                }
-            }
+        }
+    }
+
+    /// Порт `showGeneratedEffect` для эффектов такта логики
+    /// (`OnFireSystem`, `SpecialIdleEffectSystem`): очередь мира
+    /// забирается после `advance_to`, туман войны проверяет
+    /// `spawn_visible_effect`.
+    fn spawn_generated_effects(&mut self) {
+        let generated = match &mut self.world {
+            Some(world) => world.take_generated_effects(),
+            None => return,
+        };
+        for effect in generated {
+            self.spawn_visible_effect(effect.effect_id, effect.position);
         }
     }
 
@@ -5650,6 +5667,10 @@ impl App {
             }
             tiles_changed = !world.drain_dirty_tiles().is_empty();
         }
+
+        // Эффекты, порождённые тактом логики выше (`emitEffect`):
+        // пламя `OnFire` и искры спецпредметов, с проверкой тумана.
+        self.spawn_generated_effects();
 
         // Порт `GameEventSoundPlayer`: события этого такта (после
         // `advance_to`) и разница состояний дверей. Без звукового движка

@@ -22,9 +22,11 @@ use crate::researchable::ResearchableType;
 
 mod creatures;
 pub use creatures::{CreatureCondition, CreatureOrder, Turncoat, WorldCreature, WorldCreatureId};
+mod effects_tick;
 mod events;
 pub use events::{
-    GameEvent, GameEventEntity, GameEventType, GameEventListener, GameEventListenerRef, ThingFlag,
+    GameEvent, GameEventEntity, GameEventType, GameEventListener, GameEventListenerRef,
+    GeneratedEffect, ThingFlag,
 };
 mod graveyard;
 mod defeat;
@@ -860,6 +862,9 @@ pub struct World {
     hand_catalog: HandCatalog,
     /// Шина `GameEventType`: очередь для клиентов и подписчики.
     events: events::GameEventBus,
+    /// Очередь `emitEffect` для клиента (`ok-render`): эффекты пламени
+    /// `OnFire` и искр спецпредметов, накопленные до `take_generated_effects`.
+    pending_generated_effects: Vec<events::GeneratedEffect>,
     /// Порт `GraveyardSystem.corpses`: тело, лежащее в Кладбище.
     stored_corpses: HashMap<WorldCreatureId, graveyard::StoredCorpse>,
     /// Порт компонента `GraveyardDecompose`: накопленное по номеру комнаты.
@@ -1040,6 +1045,7 @@ impl World {
             dirty_tiles: Vec::new(),
             hand_catalog: HandCatalog::from_kwd(kwd),
             events: events::GameEventBus::default(),
+            pending_generated_effects: Vec::new(),
             stored_corpses: HashMap::new(),
             graveyard_decompose: BTreeMap::new(),
             fog: None,

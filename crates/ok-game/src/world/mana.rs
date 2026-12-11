@@ -464,21 +464,12 @@ impl World {
         }
     }
 
-    /// `PlayerCreatureControl.getImpCount`: сколько у игрока существ-бесов.
-    /// Удалённые (`removed`) сущности из ECS уже удалены и не считаются;
-    /// трупы до распада, как и в Java, ещё входят в набор.
+    /// `PlayerCreatureControl.getImpCount`: сколько у игрока живых бесов.
+    /// `PlayerCreatureSystem` ведёт множество `CreatureComponent + Health +
+    /// Owner`, поэтому трупы без `Health` (до распада) и удалённые
+    /// (`removed`) сущности не считаются — как в `keeper_imp_count`.
     pub fn imp_count(&self, kwd: &KwdFile, player_id: u8) -> i32 {
-        let Some(imp) = kwd.imp() else {
-            return 0;
-        };
-        self.creatures
-            .iter()
-            .filter(|creature| {
-                !creature.removed
-                    && creature.owner_id == player_id
-                    && creature.creature_id == imp.creature_id
-            })
-            .count() as i32
+        self.keeper_imp_count(kwd, player_id)
     }
 
     /// `GameWorldController.castKeeperSpell`: цена заклинания с множителем

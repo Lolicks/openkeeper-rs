@@ -258,6 +258,17 @@ impl GameEvent {
     }
 }
 
+/// Порт `GameEventService.emitEffect(effectId, position, yaw)`: эффект,
+/// порождённый чистой логикой в момент такта (`OnFireSystem`,
+/// `SpecialIdleEffectSystem`). Повторяет `HeartEffect`
+/// (`dungeon_heart`), но с `yaw` — третьим аргументом Java.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeneratedEffect {
+    pub effect_id: u16,
+    pub position: [f32; 3],
+    pub yaw: f32,
+}
+
 /// Подписчик шины событий. Как `PlayerGoldListenerRef`, держится в `Arc`,
 /// чтобы его можно было снять по идентичности.
 pub trait GameEventListener {
@@ -322,6 +333,27 @@ impl World {
     /// `GameEventService.emit*` — единственная точка публикации.
     pub(crate) fn emit_game_event(&mut self, event: GameEvent) {
         self.events.emit(event);
+    }
+
+    /// Эффекты с прошлого вызова (порт клиентской очереди
+    /// `PlayerEntityViewState.showGeneratedEffect`): `ok-render` забирает
+    /// их после такта логики и передаёт в `EffectSystem`.
+    pub fn take_generated_effects(&mut self) -> Vec<GeneratedEffect> {
+        std::mem::take(&mut self.pending_generated_effects)
+    }
+
+    /// `GameEventService.emitEffect` — постановка эффекта в очередь мира.
+    pub(crate) fn emit_generated_effect(
+        &mut self,
+        effect_id: u16,
+        position: [f32; 3],
+        yaw: f32,
+    ) {
+        self.pending_generated_effects.push(GeneratedEffect {
+            effect_id,
+            position,
+            yaw,
+        });
     }
 
     /// `CreatureController.fireEvent(type, location)`: событие о существе

@@ -442,6 +442,14 @@ impl World {
     /// Creatures/Traps — отдельными кусками).
     pub(super) fn tick_keeper_ai(&mut self, kwd: &KwdFile, rng: &mut JavaRandom) {
         self.ai_apply_changes();
+        // Отклонение от порядка `GameLoopManager`: `OnFireSystem` и
+        // `SpecialIdleEffectSystem` — отдельные системы списка, но у них
+        // нет своего слота в `tick_level_logic`, поэтому чисто визуальные
+        // эффекты такта порождаются здесь, раз в такт логики. `rng` —
+        // общий логический генератор (в Java `FastMath.nextRandomFloat`
+        // незасеян, разброс пламени на результат не влияет).
+        self.tick_on_fire(kwd, rng);
+        self.tick_special_idle(kwd);
         let tps = self.logic_ticks_per_second();
         let player_ids: Vec<u8> = self.keeper_ai.keys().copied().collect();
         for player_id in player_ids {
