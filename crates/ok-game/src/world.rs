@@ -81,6 +81,8 @@ mod keeper_ai;
 pub use keeper_ai::{KeeperAiState, KeeperAiTask};
 mod keeper_ai_battles;
 pub use keeper_ai_battles::KeeperAiEnemyState;
+mod keeper_ai_creatures;
+mod keeper_ai_traps;
 mod prison;
 pub use prison::PrisonStorage;
 mod torture;

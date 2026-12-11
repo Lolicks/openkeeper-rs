@@ -303,6 +303,8 @@ pub struct WorldCreature {
     pub(super) ai_dropped_at: Option<f64>,
     /// Внутреннее для метки приземления ИИ.
     pub(super) ai_was_falling: bool,
+    /// `KeeperAiMood`: последнее виденное ИИ настроение (0 — нет записи).
+    pub(super) ai_mood_seen: u8,
     /// `KeeperAiNoPrisoner`: биты хранителей, не берущих в плен (1<<id).
     pub(super) no_prisoner_mask: u32,
     pub(super) research_job_picked_at: Option<f64>,
@@ -886,6 +888,7 @@ impl World {
                 torture_work: None,
                 ai_dropped_at: Some(self.game_time),
                 ai_was_falling: false,
+                ai_mood_seen: 0,
                 no_prisoner_mask: 0,
                 research_job_picked_at: None,
                 ai_state: None,
@@ -2041,6 +2044,7 @@ impl World {
             torture_work: None,
             ai_dropped_at: None,
             ai_was_falling: false,
+            ai_mood_seen: 0,
             no_prisoner_mask: 0,
             research_job_picked_at: None,
             ai_state: None,

@@ -144,7 +144,7 @@ impl World {
             .collect()
     }
 
-    fn ai_is_fighting_creature(&self, id: WorldCreatureId) -> bool {
+    pub(super) fn ai_is_fighting_creature(&self, id: WorldCreatureId) -> bool {
         let creature = &self.creatures[id.0];
         matches!(
             creature.ai_state,
@@ -167,7 +167,7 @@ impl World {
             .sum()
     }
 
-    fn ai_heart_drop_tile(&self, player_id: u8) -> Option<Point> {
+    pub(super) fn ai_heart_drop_tile(&self, player_id: u8) -> Option<Point> {
         self.ai_heart_point(player_id)
             .map(|heart| (heart.0 + 2, heart.1))
     }
@@ -233,7 +233,7 @@ impl World {
                     .is_some_and(|at| now - at < LEAVE_ALONE_AFTER_DROP_SECONDS))
     }
 
-    fn ai_is_helpless(&self, id: WorldCreatureId) -> bool {
+    pub(super) fn ai_is_helpless(&self, id: WorldCreatureId) -> bool {
         let c = &self.creatures[id.0];
         c.condition == super::CreatureCondition::Dead
             || c.condition == super::CreatureCondition::Unconscious
@@ -248,7 +248,7 @@ impl World {
             || c.recuperating.is_some()
     }
 
-    fn ai_is_resting(&self, id: WorldCreatureId) -> bool {
+    pub(super) fn ai_is_resting(&self, id: WorldCreatureId) -> bool {
         let c = &self.creatures[id.0];
         if c.ai_state == Some(AiState::Sleeping) {
             return true;

@@ -483,7 +483,7 @@ impl World {
             }
         }
         self.ask_for_rooms(kwd, player_id, state, tps_i);
-        // KeeperAiCreatures.answerMoods — следующим куском (K3).
+        self.ai_answer_moods(kwd, player_id, ai);
 
         // Взгляд на атаку занимает весь ход при ответе.
         if state.attack_look_ticks > 0 {
@@ -512,7 +512,17 @@ impl World {
 
         // Спецпредмет на своей земле (без действия).
         self.ai_use_special(kwd, player_id);
-        // KeeperAiCreatures.dropIntoTraining / KeeperAiTraps — K3.
+        // На половине тактов, пока войско не готово, — в тренировки.
+        if rng.next_int(100) < 50
+            && actions > 0
+            && !self.ai_is_army_ready(kwd, player_id, ai, creature_level)
+        {
+            actions = self.ai_drop_into_training(kwd, player_id, creature_level, actions, rng);
+        }
+        // На десятой части тактов — ловушки и двери.
+        if actions > 0 && rng.next_int(100) < 10 {
+            actions = self.ai_place_traps_and_doors(kwd, player_id, ai, actions, rng);
+        }
 
         // В бою — флаг/заклинания, иначе — импы.
         if self.ai_is_fighting(player_id) {
@@ -526,7 +536,24 @@ impl World {
             actions -= 1;
         }
 
-        // KeeperAiCreatures (рука, шлепки, пленники) — K3.
+        // Рука и работа: по настройкам — исследование и подъём праздных.
+        let hand_policy = i32::from(ai.likelyhood_to_moving_creatures_to_library_for_researching);
+        if actions > 0 && hand_policy <= rng.next_int(3) as i32 {
+            if self.ai_has_spells_to_research(player_id) {
+                self.ai_make_room_for_researcher(kwd, player_id);
+            }
+            if self.ai_empty_hand(kwd, player_id) {
+                actions -= 1;
+            }
+            actions = self.ai_pick_up_idle(kwd, player_id, ai, creature_level, actions, rng);
+        }
+        // Праздные получают шлепок, пленник решает судьбу.
+        if actions > 0 {
+            actions = self.ai_slap_idle(kwd, player_id, actions, rng);
+        }
+        if actions > 0 {
+            actions = self.ai_see_to_prisoners(kwd, player_id, ai, actions, rng);
+        }
         if actions > 0 && self.ai_cast_sight_of_evil(kwd, player_id, ai, rng) {
             actions -= 1;
         }
