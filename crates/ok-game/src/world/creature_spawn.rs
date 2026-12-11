@@ -743,9 +743,10 @@ mod tests {
             creature(3, creature_flag::AVAILABLE_VIA_PORTAL, room_attraction(7, 2)),
         );
         let mut pool: BTreeMap<i32, CreaturePool> = BTreeMap::new();
-        pool.insert(2, CreaturePool { creature_id: 2, value: 5, player_id: 3 });
         if training {
             pool.insert(3, CreaturePool { creature_id: 3, value: 5, player_id: 3 });
+        } else {
+            pool.insert(2, CreaturePool { creature_id: 2, value: 5, player_id: 3 });
         }
         let mut availabilities = vec![
             Availability { r#type: 2, player_id: 3, type_id: 1, value: 3 },
@@ -774,8 +775,8 @@ mod tests {
                                 3 // портал 3x3
                             } else if (7..=9).contains(&x) && (5..=8).contains(&y) {
                                 2 // логово 3x4
-                            } else if (1..=2).contains(&x) && (7..=8).contains(&y) {
-                                7 // тренировка 2x2
+                            } else if (1..=3).contains(&x) && (6..=8).contains(&y) {
+                                7 // тренировка 3x3
                             } else {
                                 1
                             };
@@ -821,7 +822,13 @@ mod tests {
                         tile_construction: TileConstruction::FiveByFiveRotated,
                         ..Room::default()
                     },
-                    Room { room_id: 7, terrain_id: 7, ..Room::default() },
+                    Room {
+                        room_id: 7,
+                        terrain_id: 7,
+                        flags: ok_assets::kwd::catalog::room_flag::SPECIAL_TILES,
+                        objects: [30, 0, 0, 0, 0, 0, 0, 0],
+                        ..Room::default()
+                    },
                 ]
                 .into_iter()
                 .map(|room| (room.terrain_id, room))
@@ -917,14 +924,14 @@ mod tests {
         let mut rng = JavaRandom::new(7);
         world.game_time = 0.0;
         world.tick_creature_spawn(&kwd, &mut rng);
-        // Циклы: 10, +11=21, +12=33, +13=46, +14=60 → пять существ (лимит 5).
-        for t in [10.0, 21.0, 33.0, 46.0, 60.0] {
+        // Циклы: 10, +11=21, +14=35, +19=54, +26=80 → пять существ (лимит 5).
+        for t in [10.0, 21.0, 35.0, 54.0, 80.0] {
             world.game_time = t;
             world.tick_creature_spawn(&kwd, &mut rng);
         }
         assert_eq!(count(&world, 2), 5);
-        // Лимит достигнут: цикл на t=75 проходит, существо не приходит.
-        world.game_time = 75.0;
+        // Лимит достигнут: цикл на t=80+35=115 проходит, существо не приходит.
+        world.game_time = 115.0;
         world.tick_creature_spawn(&kwd, &mut rng);
         assert_eq!(count(&world, 2), 5);
     }
