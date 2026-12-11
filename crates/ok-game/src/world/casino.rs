@@ -87,9 +87,9 @@ pub struct GambleWork {
     pub furniture_tile: Point,
     pub position: PlanePoint,
     pub face: Point,
-    elapsed: f32,
-    seconds_gambled: i32,
-    last_time: f64,
+    pub(super) elapsed: f32,
+    pub(super) seconds_gambled: i32,
+    pub(super) last_time: f64,
     /// `TaskComponent.taskStarted` (пауза голода в `isHungry`).
     pub started: bool,
 }

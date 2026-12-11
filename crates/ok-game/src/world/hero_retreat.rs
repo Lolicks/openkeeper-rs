@@ -452,7 +452,7 @@ mod tests {
                 ),
                 hero_lair(),
             ],
-            &[3],
+            &[1, 3],
         );
         (kwd, world, WorldCreatureId(0))
     }
@@ -469,7 +469,7 @@ mod tests {
 
         let (_kwd, world) = fixture(
             vec![hero(thing_creature_flag::WILL_FIGHT, 12, 12), hero_lair()],
-            &[3],
+            &[1, 3],
         );
         assert!(!world.creature(WorldCreatureId(0)).expect("hero").return_to_hero_lair());
     }
@@ -579,7 +579,7 @@ mod tests {
                 })
             })
             .collect();
-        let (kwd, mut world) = fixture(things, &[3, 4]);
+        let (kwd, mut world) = fixture(things, &[1, 3, 4]);
         for creature in &mut world.creatures {
             creature.combat_pit_fighter = true;
         }

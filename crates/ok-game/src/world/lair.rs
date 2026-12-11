@@ -785,11 +785,19 @@ mod tests {
     fn started_gamble_pauses_sleep_fatigue() {
         let (kwd, mut world) = fixture();
         let id = WorldCreatureId(0);
-        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).cloned().expect("definition");
-        let mut rng = JavaRandom::new(0);
         world.creatures[id.0].gold = 1000;
-        assert!(world.go_gambling(&kwd, id, &def, 0.0, &mut rng), "gamble assigned");
-        world.creatures[id.0].gamble_work.as_mut().expect("gamble").started = true;
+        // Начатая задача GAMBLE в WORK (назначение ставит `go_gambling`;
+        // здесь важна только начатая задача для паузы усталости).
+        world.creatures[id.0].gamble_work = Some(super::super::casino::GambleWork {
+            room_index: 0,
+            furniture_tile: (6, 2),
+            position: [6.0, 2.0],
+            face: (6, 2),
+            elapsed: 0.0,
+            seconds_gambled: 0,
+            last_time: 0.0,
+            started: true,
+        });
         world.creatures[id.0].recorded_state = Some(AiState::Work);
         let sleep = world.creatures[id.0].sleep.as_mut().expect("sleep");
         sleep.last_sleep_time = 0.0;
