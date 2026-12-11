@@ -165,7 +165,7 @@ pub(super) fn is_need_anger_held(def: &Creature, creature: &WorldCreature) -> bo
         || creature.imprisoned
         || creature.tortured
         || creature.tortured_info.is_some()
-        || matches!(creature.recorded_state, Some(AiState::Fight | AiState::MeleeAttack | AiState::BackOff))
+        || matches!(creature.recorded_state, Some(AiState::Fight | AiState::MeleeAttack | AiState::BackOff | AiState::CastSpell))
         || creature
             .torture_work
             .as_ref()

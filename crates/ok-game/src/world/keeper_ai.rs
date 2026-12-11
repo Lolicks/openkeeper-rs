@@ -9,9 +9,12 @@
 //! Не перенесено отдельными кусками: `KeeperAiBattles` (ответ на
 //! атаки, боевые заклинания, отступление), `KeeperAiInvasions`
 //! (нападения), `KeeperAiCreatures` (настроения, рука, пленники),
-//! `KeeperAiTraps` (ловушки и двери); события `RoomWanted` от
-//! существ (очередь изучена, но производители не подключены);
-//! журнал решений (`logDecisions`).
+//! `KeeperAiTraps` (ловушки и двери); журнал решений (`logDecisions`).
+//! Просьбы `RoomWanted` от существ кладутся в очередь ИИ
+//! (`publish_room_wanted`) и там же публикуются адресату игровым
+//! событием `GameEventType::RoomWanted` — расширение порта
+//! (наблюдаемость по аудиту): в Java это внутреннее событие шины
+//! `EventBus` только для ИИ, варианта `GameEventType` для него нет.
 
 use std::collections::BTreeMap;
 
@@ -27,7 +30,7 @@ use crate::researchable::ResearchableType;
 
 use super::pay::misc_value;
 use super::tile_work;
-use super::{World, WorldCreatureId, WorldObjectId};
+use super::{GameEvent, GameEventType, ThingFlag, World, WorldCreatureId, WorldObjectId};
 
 /// `KeeperAiSystem.TASK_TIME_OUT_SECONDS` (тайм-аут задачи в тактах — ниже).
 const TASK_TIME_OUT_SECONDS: i32 = 420;
@@ -375,9 +378,25 @@ pub(super) fn ai_preset(kwd: &KwdFile, type_raw: u8, map_name: &str) -> Ai {
 }
 
 impl World {
-    /// Публикация `RoomWanted` (хвост очереди хранителя для ИИ).
+    /// Публикация `RoomWanted`: просьба кладётся в очередь хранителя для
+    /// ИИ и дополнительно публикуется игровым событием этому хранителю.
+    ///
+    /// В Java `RoomWanted` — не `GameEventType`, а внутреннее событие шины
+    /// `ServerEvents.ROOM_WANTED` (`EventBus`), которое слушает только
+    /// `KeeperAiSystem`; игроку такого события там нет. Публикация
+    /// `GameEventType::RoomWanted` адресату — расширение порта
+    /// (наблюдаемость, по аудиту), а не поведение Java. Субъект прост:
+    /// тип комнаты из `ROOMS_WANTED` по виду просьбы, 0 — вид не картируется.
     pub(super) fn publish_room_wanted(&mut self, player_id: u8, kind: u8) {
         self.room_wanted.entry(player_id).or_default().push(kind);
+        let room_id = ROOMS_WANTED
+            .iter()
+            .find(|&&(wanted_kind, _)| wanted_kind == kind)
+            .map_or(0, |&(_, room_id)| room_id);
+        let mut event = GameEvent::new(GameEventType::RoomWanted).to_player(player_id);
+        event.subject_kind = Some(ThingFlag::Room);
+        event.subject_id = i32::from(room_id);
+        self.emit_game_event(event);
     }
 
     pub(super) fn ai_heart_point(&self, player_id: u8) -> Option<Point> {
@@ -2676,5 +2695,35 @@ mod tests {
         let built = world.rooms.iter().any(|room| room.owner_id == 4 && room.room_id != 5);
         let tagged_any = (0..14u16).any(|x| world.is_selected(x, 3, 4));
         assert!(state.task != KeeperAiTask::Plan || tagged_any || built);
+    }
+
+    /// `RoomWanted`: просьба существ становится в очередь ИИ и дополнительно
+    /// публикуется адресату игровым событием (расширение порта: в Java
+    /// `GameEventType` для неё нет, это внутреннее событие `EventBus`).
+    /// Субъект — тип комнаты из `ROOMS_WANTED` (логово — 2), у
+    /// некартируемого вида — 0.
+    #[test]
+    fn room_wanted_queues_for_ai_and_emits_game_event() {
+        let (_kwd, mut world) = fixture();
+        world.take_game_events();
+        world.publish_room_wanted(4, WANTED_LAIR);
+        let queue = world.room_wanted.get(&4).expect("room wanted queue");
+        assert_eq!(queue.as_slice(), &[WANTED_LAIR]);
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::RoomWanted);
+        assert_eq!(events[0].player, Some(4));
+        assert_eq!(events[0].subject_kind, Some(ThingFlag::Room));
+        assert_eq!(events[0].subject_id, 2);
+
+        world.publish_room_wanted(4, u8::MAX);
+        let queue = world.room_wanted.get(&4).expect("room wanted queue");
+        assert_eq!(queue.as_slice(), &[WANTED_LAIR, u8::MAX]);
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::RoomWanted);
+        assert_eq!(events[0].player, Some(4));
+        assert_eq!(events[0].subject_id, 0, "вид просьбы вне ROOMS_WANTED не картируется");
     }
 }

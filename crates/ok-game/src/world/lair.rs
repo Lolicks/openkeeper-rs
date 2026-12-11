@@ -16,7 +16,7 @@
 //!
 //! Состояние `RECUPERATING` в Java недостижимо: в него никто не переходит,
 //! лечение идёт в `SLEEPING`, поэтому оно не перенесено. Не перенесены и
-//! событие `ROOM_WANTED`, пауза усталости в Казино, перенос кроватей при
+//! событие `ROOM_WANTED` игроку, перенос кроватей при
 //! перестройке или продаже комнаты (`detachAllItems`) и перепроверка логова
 //! у стражника (`GUARD`).
 
@@ -188,8 +188,14 @@ impl World {
                 continue;
             };
             let state = creature.recorded_state.unwrap_or(AiState::Idle);
-            // Обустройство логова не копит усталость (Казино тоже, но оно не перенесено)
-            if state == AiState::Work && matches!(creature.lair_work, Some(LairWork::Claim { started: true, .. })) {
+            // `CreatureSleepSystem`: обустройство логова и Казино с начатой
+            // задачей (`CLAIM_LAIR`/`GAMBLE` в `WORK`) усталость не копят;
+            // часы бодрости идут дальше, поэтому защёлка срабатывает сразу
+            // после выхода из задачи.
+            if state == AiState::Work
+                && (matches!(creature.lair_work, Some(LairWork::Claim { started: true, .. }))
+                    || creature.gamble_work.is_some_and(|work| work.started))
+            {
                 continue;
             }
             // updateSleep
@@ -224,6 +230,8 @@ impl World {
                 | AiState::Chicken
                 | AiState::Celebrating
                 | AiState::Dancing
+                | AiState::HeroRecuperating
+                | AiState::CastSpell
                 | AiState::CallToArms => true,
             };
             if cannot_sleep_per_tick != 0
@@ -635,10 +643,11 @@ mod tests {
     const HEIGHT: u16 = 6;
     const LAIR_TERRAIN: u8 = 16;
     const BED: u8 = 100;
+    const CASINO_TERRAIN: u8 = 15;
 
-    /// Карта 9×6: скала по краю, Логово на (2..=4, 2..=3), существо хранителя
-    /// в центре логова. Кровать ставится тестом через `add_bed`, как это
-    /// делает `ClaimLair`.
+    /// Карта 9×6: скала по краю, Логово на (2..=4, 2..=3), Казино на
+    /// (5..=7, 1..=4), существо хранителя в центре логова. Кровать ставится
+    /// тестом через `add_bed`, как это делает `ClaimLair`.
     fn fixture() -> (KwdFile, World) {
         let lair = Room {
             room_id: LAIR_ROOM_ID,
@@ -657,11 +666,14 @@ mod tests {
                         (0..WIDTH).map(move |x| {
                             let edge = x == 0 || z == 0 || x == WIDTH - 1 || z == HEIGHT - 1;
                             let in_lair = (2..=4).contains(&x) && (2..=3).contains(&z);
+                            let in_casino = (5..=7).contains(&x) && (1..=4).contains(&z);
                             Tile {
                                 terrain_id: if edge {
                                     3
                                 } else if in_lair {
                                     LAIR_TERRAIN
+                                } else if in_casino {
+                                    CASINO_TERRAIN
                                 } else {
                                     1
                                 },
@@ -678,12 +690,29 @@ mod tests {
                     (1, terrain_flag::OWNABLE),
                     (3, terrain_flag::SOLID),
                     (LAIR_TERRAIN, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                    (CASINO_TERRAIN, terrain_flag::ROOM | terrain_flag::OWNABLE),
                 ]
                 .map(|(terrain_id, flags)| (terrain_id, Terrain { terrain_id, flags, ..Terrain::default() }))
                 .into(),
             ),
             rooms: Some([(LAIR_ROOM_ID, lair.clone())].into()),
-            rooms_by_terrain_id: Some([(LAIR_TERRAIN, lair)].into()),
+            rooms_by_terrain_id: Some(
+                [
+                    (LAIR_TERRAIN, lair),
+                    (
+                        CASINO_TERRAIN,
+                        Room {
+                            room_id: 15,
+                            terrain_id: CASINO_TERRAIN,
+                            tile_construction: TileConstruction::Normal,
+                            flags: room_flag::SPECIAL_TILES,
+                            objects: [32, 0, 0, 0, 0, 0, 0, 0],
+                            ..Room::default()
+                        },
+                    ),
+                ]
+                .into(),
+            ),
             objects: Some(
                 [(BED, 0.0, 0)]
                     .map(|(object_id, width, flags)| {
@@ -747,5 +776,35 @@ mod tests {
         assert_eq!(lair.beds().count(), 0);
         assert!(world.object(bed).is_none());
         assert_eq!(world.creatures[id.0].condition, CreatureCondition::Dead);
+    }
+
+    /// Пауза усталости в Казино (`CreatureSleepSystem`): с начатой задачей
+    /// `GAMBLE` в `WORK` такт сна полностью пропускается — ни защёлка
+    /// усталости, ни урон за невозможность спать; без задачи защёлка есть.
+    #[test]
+    fn started_gamble_pauses_sleep_fatigue() {
+        let (kwd, mut world) = fixture();
+        let id = WorldCreatureId(0);
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).cloned().expect("definition");
+        let mut rng = JavaRandom::new(0);
+        world.creatures[id.0].gold = 1000;
+        assert!(world.go_gambling(&kwd, id, &def, 0.0, &mut rng), "gamble assigned");
+        world.creatures[id.0].gamble_work.as_mut().expect("gamble").started = true;
+        world.creatures[id.0].recorded_state = Some(AiState::Work);
+        let sleep = world.creatures[id.0].sleep.as_mut().expect("sleep");
+        sleep.last_sleep_time = 0.0;
+        sleep.sleep_need = 0;
+
+        world.tick_sleep(&kwd, 100.0);
+
+        let sleep = world.creatures[id.0].sleep.expect("sleep");
+        assert_eq!(sleep.sleep_need, 0);
+        assert_eq!(sleep.last_sleep_time, 0.0);
+
+        world.creatures[id.0].gamble_work = None;
+        world.tick_sleep(&kwd, 100.0);
+        let sleep = world.creatures[id.0].sleep.expect("sleep");
+        assert_eq!(sleep.sleep_need, 10 * 30);
+        assert_eq!(sleep.last_sleep_time, 100.0);
     }
 }

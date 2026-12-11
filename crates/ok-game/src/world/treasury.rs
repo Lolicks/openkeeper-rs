@@ -598,6 +598,13 @@ impl World {
         self.remove_prison(room_index);
         // `RoomTortureeControl.destroy`: жертвы Пыточной на свободе.
         self.remove_torture_chamber(room_index);
+        // `AbstractRoomController.remove`/`removeObjects` и кровати логова:
+        // в оригинале `removeSoldRoomInstances` сначала отделяет кровати
+        // (`detachLairs`), а `reattachLairs` удаляет те, что остались на
+        // проданных тайлах; здесь продаётся вся комната, поэтому мебель и
+        // кровати удаляются сразу, а существа теряют ссылку на кровать и
+        // задачи этого логова (`removeLair`).
+        self.remove_room_furniture_objects(kwd, room_index);
         // `removeSoldRoomInstances` → `removeRoomInstance` и
         // `RoomGoldControl.destroy` (золото комнаты).
         self.detach_gold_room(kwd, room_index, true);
@@ -682,7 +689,7 @@ mod tests {
 
     use super::*;
     use crate::level_simulation::LevelSimulation;
-    use crate::world::{GameEventEntity, WorldObject, WorldObjectId};
+    use crate::world::{AiState, GameEventEntity, WorldCreatureId, WorldObject, WorldObjectId};
 
     const ROCK: u8 = 1;
     const FLOOR: u8 = 2;
@@ -1199,5 +1206,123 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![first, second]
         );
+    }
+
+    /// Продажа логова удаляет кровать вместе с комнатой (`detachLairs` +
+    /// `removeLair` при продаже всей комнаты): спящее существо теряет
+    /// кровать (`has_lair` ложно) и просыпается в `sleeping_update`.
+    #[test]
+    fn selling_lair_removes_bed_and_wakes_sleeping_creature() {
+        const LAIR_RECT: (u16, u16, u16, u16) = (5, 1, 2, 2);
+
+        let creature = Creature {
+            creature_id: 1,
+            lair_object_id: BED,
+            attributes: CreatureAttributes {
+                width: 0.75,
+                hp: 100,
+                speed: 2.0,
+                time_awake: 600,
+                time_sleep: 3,
+                ..CreatureAttributes::default()
+            },
+            ..Creature::default()
+        };
+        let lair = Room {
+            room_id: 2,
+            name: "Lair".into(),
+            terrain_id: LAIR_TERRAIN,
+            tile_construction: TileConstruction::Normal,
+            flags: room_flag::PLACEABLE_ON_LAND | room_flag::BUILDABLE,
+            ..Room::default()
+        };
+        let layout = |x: u16, y: u16| {
+            let (x0, y0, w, h) = LAIR_RECT;
+            if x == 0 || y == 0 || x == 8 || y == 5 {
+                (ROCK, NEUTRAL)
+            } else if (x0..x0 + w).contains(&x) && (y0..y0 + h).contains(&y) {
+                (LAIR_TERRAIN, PLAYER)
+            } else {
+                (FLOOR, PLAYER)
+            }
+        };
+        let kwd = {
+            let (mut kwd, _) = build_world(
+                9,
+                6,
+                layout,
+                vec![lair],
+                vec![player(PLAYER, 0)],
+                &[],
+            );
+            kwd.creatures = Some([(1, creature)].into());
+            kwd.objects = Some(
+                [(
+                    BED,
+                    GameObject {
+                        object_id: BED,
+                        width: 0.0,
+                        flags: 0,
+                        ..GameObject::default()
+                    },
+                )]
+                .into(),
+            );
+            kwd.things = Some(vec![Thing::KeeperCreature(KeeperCreature {
+                player_id: PLAYER,
+                base: CreatureThing {
+                    creature_id: 1,
+                    pos_x: 2,
+                    pos_y: 3,
+                    level: 1,
+                    initial_health: 100,
+                    flags: thing_creature_flag::WILL_FIGHT,
+                    ..CreatureThing::default()
+                },
+                ..KeeperCreature::default()
+            })]);
+            kwd
+        };
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let lair_room = world.tile(5, 1).unwrap().room_id.expect("lair");
+        let mut simulation = LevelSimulation::new(&world, 21);
+        simulation.advance_to(
+            &mut world,
+            &kwd,
+            Duration::from_nanos(300 * 1_000_000_000 / 30),
+            |_, _| {},
+        );
+        let beds: Vec<WorldObjectId> = world
+            .objects()
+            .filter(|(_, object)| object.object_id == BED)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(beds.len(), 1, "существо должно поставить одну кровать");
+        let bed = beds[0];
+
+        let id = WorldCreatureId(0);
+        let def = kwd
+            .creatures
+            .as_ref()
+            .and_then(|defs| defs.get(&1))
+            .cloned()
+            .expect("creature definition");
+        let mut rng = crate::navigation::JavaRandom::new(0);
+        world.sleep(&kwd, id, &def, 10.0, &mut rng);
+        assert_eq!(world.creatures[id.0].ai_state, Some(AiState::Sleeping));
+        assert!(world.has_lair(id));
+
+        assert!(world.sell_room(&kwd, lair_room, PLAYER).is_some());
+
+        assert!(world.object(bed).is_none(), "кровать логова удалена с комнатой");
+        assert!(world.lair(lair_room).is_none(), "реестр логова снят");
+        assert!(!world.has_lair(id), "без кровати логова больше нет");
+        assert_eq!(world.creatures[id.0].sleep.as_ref().expect("sleep").lair, None);
+        assert_eq!(world.creatures[id.0].lair_work, None);
+
+        // Спящий без кровати просыпается обычным путём (`sleeping_update`
+        // переводит его в IDLE; дальше `idle_enter` может сразу дать работу).
+        world.sleeping_update(&kwd, id, &def, 11.0, &mut rng);
+        assert_ne!(world.creatures[id.0].ai_state, Some(AiState::Sleeping));
     }
 }

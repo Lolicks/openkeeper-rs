@@ -509,6 +509,9 @@ impl World {
                     if valid {
                         let drain = self.possession_mana_drain(kwd, target);
                         if self.start_possession_mana(target, drain) {
+                            if let Some(keeper) = self.keeper_mut(shot.owner_id) {
+                                keeper.set_possession(true);
+                            }
                             self.gold_work.remove(&target);
                             let creature = &mut self.creatures[target.0];
                             creature.stop_navigation();

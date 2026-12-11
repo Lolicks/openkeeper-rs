@@ -162,6 +162,13 @@ impl LevelSimulation {
                 // сразу после обычного руления, в том же такте.
                 world.tick_creature_steering(kwd, tpf);
                 world.tick_possessed(kwd, tpf);
+                // Порт `PossessedSystem`: проверка маны вселения и взмахи
+                // вселённых существ. В Java система идёт в логическом списке
+                // после `ManaCalculatorLogic`, но здесь логика вселённых
+                // тикает рядом с их рулением (`tick_possessed_logic` сама
+                // считает секунду проверки маны по `tpf`, а перезарядку —
+                // по общему игровому времени).
+                world.tick_possessed_logic(kwd, tpf);
                 world.tick_chicken_steering(kwd, tpf);
             }
         }

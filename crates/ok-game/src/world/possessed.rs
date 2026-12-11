@@ -1,5 +1,6 @@
-//! Порт `PossessedMovementSystem` и компонента `PossessedMovement`
-//! (`toniarts.openkeeper.game.logic`, `game.component`).
+//! Порт `PossessedMovementSystem`, компонента `PossessedMovement` и
+//! логической части `PossessedSystem` (`toniarts.openkeeper.game.logic`,
+//! `game.component`).
 //!
 //! Вселённое существо рулится не `MovementSystem`, а намерением хранителя:
 //! каждый кадр приходят направление, поворот и скорость. Система двигает
@@ -8,13 +9,32 @@
 //! останавливается за `TILE_WIDTH / 6` до грани тайла (в центре своего).
 //! Оси двигаются отдельно, поэтому вдоль препятствия существо скользит.
 //!
+//! `tick_possessed_logic` — порт `PossessedSystem.processTick`: раз в
+//! секунду игрового времени проверка маны хранителя (`hasEnoughMana`), а
+//! при нехватке или отсутствии контроллера маны — `endPossession`; в том
+//! же такте исполняется намерение атаки хранителя
+//! (`CreatureController.executePossessedAttack`). В Java обе части живут
+//! в компоненте `Possessed` рядом с `PossessedMovement`; в Rust вселение
+//! представлено одним `possessed_movement`, поэтому поля `Possessed`
+//! (удержание атаки, время нажатия, счётчик проверки маны) лежат в
+//! `PossessedMovement`, а цена содержания — как раньше, в
+//! `WorldMana.possession_drains` (см. `mana.rs`).
+//!
 //! Оригинал: Copyright (C) 2014-2026 OpenKeeper, GPL-3.0-or-later.
 
+use ok_assets::kwd::terrain::terrain_flag;
+use ok_assets::kwd::variables::{creature_stat_type, MiscType};
 use ok_assets::kwd::KwdFile;
 
-use super::{CreatureAgent, World, WorldCreatureId};
+use super::super::combat::java_distance;
+use super::super::research_work::AiState;
+use super::super::ThingFlag;
+use super::{CreatureAgent, GameEvent, GameEventType, World, WorldCreatureId};
 use crate::movement::PlanePoint;
 use crate::navigation::get_cost;
+
+/// `CreatureController.ATTACK_WORK_MODIFIER`: перезарядка делится на него.
+const ATTACK_WORK_MODIFIER: f32 = 0.8;
 
 /// `WorldUtils.TILE_WIDTH`.
 pub const TILE_WIDTH: f32 = 1.0;
@@ -31,6 +51,18 @@ pub struct PossessedMovement {
     pub rotation: f32,
     /// Мировых единиц в секунду.
     pub speed: f32,
+    /// `Possessed.attackHeld`: кнопка атаки ещё удерживается. Ставит
+    /// `World::set_possessed_attack` (поток сессии в Java); взмах делает
+    /// только логический такт.
+    pub attack_held: bool,
+    /// `Possessed.attackPressTime`: игровое время нажатия атаки; `None` —
+    /// ожидающего взмаха нет (Java `NaN`). Отпущенная кнопка с ещё не
+    /// сделанным взмахом даёт ровно один взмах.
+    pub attack_press_time: Option<f64>,
+    /// Секунды с последней проверки маны вселения: аналог пары
+    /// (`Possessed.manaCheckTime`, `GameTimeCounter.timeElapsed`) из
+    /// `PossessedSystem`. Проверка — после целой секунды, как там.
+    pub mana_check_elapsed: f64,
 }
 
 impl PossessedMovement {
@@ -39,7 +71,15 @@ impl PossessedMovement {
             direction,
             rotation,
             speed,
+            attack_held: false,
+            attack_press_time: None,
+            mana_check_elapsed: 0.0,
         }
+    }
+
+    /// `Possessed.isAttackPending`.
+    pub fn is_attack_pending(&self) -> bool {
+        self.attack_held || self.attack_press_time.is_some()
     }
 }
 
@@ -58,7 +98,16 @@ impl World {
             return false;
         };
         creature.stop_navigation();
-        creature.possessed_movement = Some(PossessedMovement::new(direction, rotation, speed));
+        // Java `setPossessedMovement` пишет только компонент движения и не
+        // трогает `Possessed`: намерение атаки и счётчик проверки маны из
+        // прошлого кадра сохраняются.
+        let mut movement = PossessedMovement::new(direction, rotation, speed);
+        if let Some(previous) = creature.possessed_movement {
+            movement.attack_held = previous.attack_held;
+            movement.attack_press_time = previous.attack_press_time;
+            movement.mana_check_elapsed = previous.mana_check_elapsed;
+        }
+        creature.possessed_movement = Some(movement);
         true
     }
 
@@ -77,6 +126,74 @@ impl World {
             .and_then(|creature| creature.possessed_movement)
     }
 
+    /// Порт `CreatureController.setPossessedAttack`: только записывает
+    /// намерение атаки; взмах исполняет логический `tick_possessed_logic`.
+    /// `false` — существа нет, оно удалено или не вселено (`Possessed`
+    /// отсутствует). Нажатие запоминает время; отпускание после уже
+    /// сделанного взмаха снимает ожидание, а до взмаха оставляет его —
+    /// короткий клик всё равно получит свой удар.
+    pub fn set_possessed_attack(&mut self, id: WorldCreatureId, attacking: bool) -> bool {
+        let now = self.game_time;
+        let Some(creature) = self.creatures.get_mut(id.0) else {
+            return false;
+        };
+        if creature.removed {
+            return false;
+        }
+        let Some(current) = creature.possessed_movement else {
+            return false;
+        };
+        // `hasSwungSince`: взмах с момента нажатия уже был? Читаем до
+        // заимствования компонента движением, чтобы не держать два доступа.
+        let swung = current.attack_press_time.is_some_and(|press| {
+            creature.melee.started_at.is_some_and(|started| started >= press)
+        });
+        let movement = creature.possessed_movement.as_mut().expect("checked above");
+        if attacking {
+            movement.attack_held = true;
+            movement.attack_press_time = Some(now);
+        } else if current.is_attack_pending() {
+            if swung {
+                movement.attack_press_time = None;
+            }
+            movement.attack_held = false;
+        }
+        true
+    }
+
+    /// Порт `CreatureController.endPossession` (через `setPossession(false)`):
+    /// вернуть поток маны, снять вселение с задачами и маршрутизацией и
+    /// вернуть существо в `IDLE`, как `FreezeSystem` возвращает замороженное
+    /// (`ai_state` + время входа в состояние). Флаг вселения хранителя
+    /// (`GameController.setPossession(null, owner)`) гасится здесь;
+    /// взводится на старте вселения (выстрел `PossessCreature` в
+    /// `shots.rs`). `false` — существа нет или вселения не было.
+    pub fn end_possession(&mut self, id: WorldCreatureId) -> bool {
+        let owner_id = {
+            let Some(creature) = self.creatures.get_mut(id.0) else {
+                return false;
+            };
+            if creature.removed || creature.possessed_movement.is_none() {
+                return false;
+            }
+            let owner_id = creature.owner_id;
+            creature.possessed_movement = None;
+            creature.stop_navigation();
+            creature.clear_tasks();
+            creature.dig_work = None;
+            creature.haul_work = None;
+            creature.ai_state = Some(AiState::Idle);
+            creature.state_started_at = self.game_time;
+            owner_id
+        };
+        self.end_possession_mana(id);
+        self.gold_work.remove(&id);
+        if let Some(keeper) = self.keeper_mut(owner_id) {
+            keeper.set_possession(false);
+        }
+        true
+    }
+
     /// `Party` component для правил партии (N14): `party_id` = `None` —
     /// вне партии; `is_leader` учитывается только внутри партии.
     pub fn set_creature_party(
@@ -93,11 +210,9 @@ impl World {
         true
     }
 
-    /// Порт `PossessedMovementSystem.processTick`.
-    ///
-    /// TODO(N1): `LevelSimulation::step` должен вызывать
-    /// `world.tick_possessed(kwd, tpf);` в фазе `Steering` сразу после
-    /// `world.tick_creature_steering(kwd, tpf);` — в Java `MovementSystem` и
+    /// Порт `PossessedMovementSystem.processTick`. Вызывается из
+    /// `LevelSimulation` в фазе `Steering` сразу после
+    /// `tick_creature_steering` — в Java `MovementSystem` и
     /// `PossessedMovementSystem` идут подряд в одном `GameLogicManager` с
     /// частотой 60 Гц.
     pub fn tick_possessed(&mut self, kwd: &KwdFile, tpf: f32) {
@@ -128,6 +243,255 @@ impl World {
             }
         }
     }
+
+    /// Порт `PossessedSystem.processTick`: проверка маны раз в секунду
+    /// игрового времени и взмахи вселённых существ.
+    ///
+    /// В Java система сидит в логическом `GameLogicManager` сразу после
+    /// `ManaCalculatorLogic`; здесь вызов стоит в `LevelSimulation` рядом
+    /// с рулением вселённых, поэтому секунда проверки считается
+    /// собственным счётчиком на существе (`mana_check_elapsed`, шаг —
+    /// переданный `tpf`), а перезарядка удара берёт общее игровое время
+    /// (`game_time`), как `gameTimer` в оригинале. Видимость — `pub(crate)`
+    /// (модуль `possessed` вложен в `creatures`, `pub(super)` не дотянулся
+    /// бы до `level_simulation`), как у `tick_level_logic`.
+    pub(crate) fn tick_possessed_logic(&mut self, kwd: &KwdFile, tpf: f32) {
+        // Проверка маны: `timeElapsed - manaCheckTime >= 1`. Успешная
+        // проверка ставит `manaCheckTime = timeElapsed` — остаток секунды
+        // не переносится, счётчик здесь просто сбрасывается.
+        let mut due: Vec<WorldCreatureId> = Vec::new();
+        for index in 0..self.creatures.len() {
+            let creature = &mut self.creatures[index];
+            if creature.removed {
+                continue;
+            }
+            let Some(movement) = creature.possessed_movement.as_mut() else {
+                continue;
+            };
+            movement.mana_check_elapsed += f64::from(tpf);
+            if movement.mana_check_elapsed >= 1.0 {
+                movement.mana_check_elapsed = 0.0;
+                due.push(WorldCreatureId(index));
+            }
+        }
+        for id in due {
+            // Без записи о цене содержания (`start_possession_mana` не
+            // вызывался) цена — ноль, как `Possessed.manaDrain` по умолчанию;
+            // контроллера маны нет — вселение всё равно кончается.
+            let mana_drain = self.possession_drain(id).unwrap_or(0);
+            let owner_id = self.creatures[id.0].owner_id;
+            if !self.has_enough_possession_mana(owner_id, mana_drain) {
+                self.end_possession(id);
+            }
+        }
+
+        // `processAttacks`: у каждого вселённого с ожидающей атакой —
+        // один `executePossessedAttack` за такт, пока кнопка удерживается.
+        for index in 0..self.creatures.len() {
+            let id = WorldCreatureId(index);
+            let Some(movement) = self.creatures[index].possessed_movement else {
+                continue;
+            };
+            if self.creatures[index].removed || !movement.is_attack_pending() {
+                continue;
+            }
+            let held = movement.attack_held;
+            let press_time = movement.attack_press_time;
+            self.execute_possessed_attack(kwd, id);
+            // Отпущенная атака расходует своё единственное нажатие, даже
+            // если перезарядка взмах не пустила; новое нажатие за время
+            // взмаха не затираем.
+            if !held {
+                if let Some(live) = self.creatures[index].possessed_movement.as_mut() {
+                    if live.attack_press_time == press_time && !live.attack_held {
+                        live.attack_press_time = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Порт `CreatureController.executePossessedAttack`: удар с поправками
+    /// первого лица; цель — ближайшее существо-конус перед собой на
+    /// окружающих тайлах, рабочий без цели копает впереди. Дальность
+    /// ближнего боя не учитывается.
+    fn execute_possessed_attack(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+        let (melee, position, rotation, owner_id, worker) = {
+            let creature = &self.creatures[id.0];
+            (
+                creature.melee,
+                creature.pose.position,
+                creature.pose.rotation,
+                creature.owner_id,
+                creature.worker,
+            )
+        };
+        let time = self.game_time;
+        // Статы первого лица: урон и перезарядка — проценты от обычных,
+        // перезарядка ещё умножается на `FIRST_PERSON_RECHARGE_MODIFY_PERCENTAGE`
+        // (в Java переменной нет — 100).
+        let damage_percent = first_person_percentage(kwd, creature_stat_type::MELEE_DAMAGE);
+        let recharge_percent =
+            first_person_percentage(kwd, creature_stat_type::MELEE_RECHARGE_TIME_SECONDS);
+        let recharge_modify = kwd
+            .vars
+            .misc(MiscType::FirstPersonRechargeModifyPercentage)
+            .map_or(100.0, |variable| variable.get_value());
+        let first_person_recharge =
+            melee.recharge * recharge_percent as f32 / 100.0 * recharge_modify / 100.0;
+        if !attack_recharged(melee.started_at, first_person_recharge, time) {
+            return;
+        }
+
+        if let Some(target) = self.possessed_attack_target(id, position, rotation, owner_id) {
+            // `hitWithMelee`: перезарядка идёт от исходного удара, урон —
+            // от первого лица, без бонуса за спину и `canBeHurtBy`, как в
+            // `dealMeleeDamage`.
+            self.creatures[id.0].melee.started_at = Some(time);
+            let damage = melee.damage.wrapping_mul(damage_percent) / 100;
+            if damage > 0 {
+                self.set_damage(target, damage);
+            }
+            let attacker = &self.creatures[id.0];
+            let mut event = GameEvent::new(GameEventType::MeleeHit)
+                .about_creature(id, attacker.creature_id, attacker.pose.position);
+            let target_type_id = self.creature_type_id(target).unwrap_or(0);
+            event.target_material = kwd
+                .creatures
+                .as_ref()
+                .and_then(|definitions| definitions.get(&target_type_id))
+                .map(|definition| definition.material);
+            event.target_kind = Some(ThingFlag::Creature);
+            event.target_id = i32::from(target_type_id);
+            self.emit_game_event(event);
+        } else if worker {
+            self.dig_tile_in_front(kwd, id, position, rotation, owner_id, time);
+        }
+    }
+
+    /// `getPossessedAttackTarget`: ближайшее существо на тайлах 3×3 вокруг
+    /// (центр включён, как `getSurroundingTiles(..., true)`), не своё и не
+    /// недееспособное, в конусе перед собой.
+    fn possessed_attack_target(
+        &self,
+        id: WorldCreatureId,
+        position: PlanePoint,
+        rotation: f32,
+        owner_id: u8,
+    ) -> Option<WorldCreatureId> {
+        let center = (tile_coord(position[0]), tile_coord(position[1]));
+        let mut nearest: Option<(f32, WorldCreatureId)> = None;
+        for (index, other) in self.creatures.iter().enumerate() {
+            if index == id.0 || other.removed || other.owner_id == owner_id {
+                continue;
+            }
+            if other.is_incapacitated() {
+                continue;
+            }
+            let tile = (
+                tile_coord(other.pose.position[0]),
+                tile_coord(other.pose.position[1]),
+            );
+            if (tile.0 - center.0).abs() > 1 || (tile.1 - center.1).abs() > 1 {
+                continue;
+            }
+            // Тайл обязан существовать на карте.
+            let (Ok(x), Ok(y)) = (u16::try_from(tile.0), u16::try_from(tile.1)) else {
+                continue;
+            };
+            if self.tile(x, y).is_none() {
+                continue;
+            }
+            if !is_in_front(position, rotation, other.pose.position) {
+                continue;
+            }
+            let distance = java_distance(position, other.pose.position);
+            if nearest.is_none_or(|(best, _)| distance < best) {
+                nearest = Some((distance, WorldCreatureId(index)));
+            }
+        }
+        nearest.map(|(_, target)| target)
+    }
+
+    /// `digTileInFront`: рабочий вселённого копает тайл строго по
+    /// доминирующей оси взгляда, если местность твёрдая (а не
+    /// `IMPENETRABLE` без золота). Золото от добычи — существу в пределах
+    /// `max_gold`; излишек в Java падает кучей под ноги, здесь не
+    /// материализуется (нет генератора случайных смещений в сигнатуре).
+    fn dig_tile_in_front(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        position: PlanePoint,
+        rotation: f32,
+        owner_id: u8,
+        time: f64,
+    ) -> bool {
+        let facing_x = rotation.sin();
+        let facing_z = rotation.cos();
+        let (mut tile_x, mut tile_y) = (tile_coord(position[0]), tile_coord(position[1]));
+        if facing_x.abs() >= facing_z.abs() {
+            tile_x += if facing_x > 0.0 { 1 } else { -1 };
+        } else {
+            tile_y += if facing_z > 0.0 { 1 } else { -1 };
+        }
+        let (Ok(x), Ok(y)) = (u16::try_from(tile_x), u16::try_from(tile_y)) else {
+            return false;
+        };
+        let (gold_on_tile, solid, impenetrable) = {
+            let Some(tile) = self.tile(x, y) else { return false };
+            let Some(terrain) = self.terrain(kwd, tile) else {
+                return false;
+            };
+            (
+                tile.gold,
+                terrain.has_flag(terrain_flag::SOLID),
+                terrain.has_flag(terrain_flag::IMPENETRABLE),
+            )
+        };
+        if !solid || (impenetrable && gold_on_tile <= 0) {
+            return false;
+        }
+        let gold = self.damage_tile(kwd, x, y, owner_id);
+        self.creatures[id.0].melee.started_at = Some(time);
+        if gold > 0 {
+            let creature = &mut self.creatures[id.0];
+            let room = creature.max_gold - creature.gold;
+            if room > 0 {
+                creature.gold += gold.min(room);
+            }
+        }
+        true
+    }
+}
+
+/// `CreatureController.getFirstPersonPercentage`: 100 плюс прирост стата.
+fn first_person_percentage(kwd: &KwdFile, stat_type: i32) -> i32 {
+    100 + kwd
+        .vars
+        .creature_first_person_statistics
+        .get(&stat_type)
+        .map_or(0, |stats| stats.value)
+}
+
+/// `CreatureController.isAttackRecharged` для взмаха вселённого существа:
+/// перезарядка первого лица делится на `ATTACK_WORK_MODIFIER`, и удар
+/// готов, только когда она целиком прошла.
+fn attack_recharged(started_at: Option<f64>, recharge: f32, time: f64) -> bool {
+    started_at.is_none_or(|started| started + f64::from(recharge / ATTACK_WORK_MODIFIER) < time)
+}
+
+/// `CreatureController.isInFront` и `POSSESSED_ATTACK_MIN_FACING`:
+/// конус ±60° перед взглядом; совпадение позиций считается «впереди».
+fn is_in_front(position: PlanePoint, rotation: f32, target: PlanePoint) -> bool {
+    let dx = target[0] - position[0];
+    let dz = target[1] - position[1];
+    let length = (dx * dx + dz * dz).sqrt();
+    if length == 0.0 {
+        return true;
+    }
+    let facing = (rotation.sin() * dx + rotation.cos() * dz) / length;
+    facing >= (341.0 / 2048.0 * std::f32::consts::TAU).cos()
 }
 
 /// `Math.round` одного `f32`, как `WorldUtils.vectorToPoint`.
@@ -191,9 +555,11 @@ fn limit_approach(
 mod tests {
     use super::*;
     use ok_assets::kwd::catalog2::Door;
+    use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
     use ok_assets::kwd::terrain::{terrain_flag, Terrain};
-    use ok_assets::kwd::things::{DoorThing, Thing};
-    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, Tile};
+    use ok_assets::kwd::things::{CreatureThing, DoorThing, KeeperCreature, Thing};
+    use ok_assets::kwd::variables::{MiscType, MiscVariable};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
 
     use crate::navigation::{NavigationAgent, PathFinder};
 
@@ -479,5 +845,198 @@ mod tests {
         assert!(PathFinder::new(&world, &kwd, leader)
             .find_path((0, 0), (4, 0))
             .is_some());
+    }
+
+    /// Мир с контроллером маны и ценой вселения 20/с, как фикстура маны.
+    fn possession_mana_world() -> (KwdFile, World, WorldCreatureId) {
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: 30,
+                ..LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: 3,
+                height: 3,
+                tiles: (0..9)
+                    .map(|_| Tile {
+                        terrain_id: LAND,
+                        player_id: OWNER,
+                        bridge: BridgeTerrainType::None,
+                        unknown: 0,
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [(
+                    LAND,
+                    Terrain {
+                        terrain_id: LAND,
+                        flags: terrain_flag::OWNABLE,
+                        ..Terrain::default()
+                    },
+                )]
+                .into(),
+            ),
+            creatures: Some(
+                [(
+                    1,
+                    Creature {
+                        creature_id: 1,
+                        attributes: CreatureAttributes {
+                            possession_mana_cost: 20,
+                            ..CreatureAttributes::default()
+                        },
+                        ..Creature::default()
+                    },
+                )]
+                .into(),
+            ),
+            things: Some(vec![Thing::KeeperCreature(KeeperCreature {
+                player_id: OWNER,
+                base: CreatureThing {
+                    creature_id: 1,
+                    pos_x: 1,
+                    pos_y: 1,
+                    level: 1,
+                    initial_health: 100,
+                    ..CreatureThing::default()
+                },
+                ..KeeperCreature::default()
+            })]),
+            ..KwdFile::default()
+        };
+        let variable_id = MiscType::MaximumManaThreshold.value();
+        kwd.vars.variables.insert(
+            variable_id,
+            MiscVariable {
+                variable_id,
+                value: 1000.0,
+                ..MiscVariable::default()
+            },
+        );
+        let mut world = World::new(&kwd, &[OWNER]).expect("world");
+        let id = world.creatures().next().expect("creature").0;
+        (kwd, world, id)
+    }
+
+    /// `PossessedSystem`: до секунды мана не проверяется; на границе
+    /// секунды без маны вселение кончается и существо уходит в `IDLE`.
+    #[test]
+    fn mana_out_ends_possession_after_one_second_and_restores_idle() {
+        use crate::world::AiState;
+
+        let (kwd, mut world, id) = possession_mana_world();
+        let drain = world.possession_mana_drain(&kwd, id);
+        assert_eq!(drain, 20);
+        assert!(world.start_possession_mana(id, drain));
+        // Сторона старта вселения (`shots.rs`): движение и флаг хранителя.
+        assert!(world.set_possessed_movement(id, [0.0, 0.0], 0.0, 0.0));
+        world.creatures[id.0].ai_state = Some(AiState::Work);
+        world.keeper_mut(OWNER).expect("keeper").set_possession(true);
+        assert_eq!(world.creatures[id.0].mana_generation, -20);
+
+        // Полсекунды: проверки ещё нет, вселение живёт при нулевой мане.
+        world.tick_possessed_logic(&kwd, 0.5);
+        assert!(world.possessed_movement(id).is_some());
+
+        // Целая секунда: маны на содержание нет — конец вселения.
+        world.tick_possessed_logic(&kwd, 0.5);
+        assert!(world.possessed_movement(id).is_none());
+        assert_eq!(world.creatures[id.0].ai_state, Some(AiState::Idle));
+        assert!(!world.keeper(OWNER).expect("keeper").is_possession());
+        // Поток маны возвращён ровно один раз.
+        assert_eq!(world.creatures[id.0].mana_generation, 0);
+        assert!(!world.end_possession_mana(id));
+    }
+
+    /// `PossessedSystem`: при достаточной мане (`mana - drain + gain -
+    /// loose > 0`) вселение продолжается и после секундной проверки.
+    #[test]
+    fn possession_continues_with_enough_mana() {
+        let (kwd, mut world, id) = possession_mana_world();
+        let drain = world.possession_mana_drain(&kwd, id);
+        assert!(world.start_possession_mana(id, drain));
+        assert!(world.set_possessed_movement(id, [0.0, 0.0], 0.0, 0.0));
+        world.keeper_mut(OWNER).expect("keeper").set_mana(50);
+
+        world.tick_possessed_logic(&kwd, 1.0);
+        assert!(world.possessed_movement(id).is_some());
+        // Следующая проверка — ещё через секунду, не раньше.
+        world.keeper_mut(OWNER).expect("keeper").set_mana(10);
+        world.tick_possessed_logic(&kwd, 0.5);
+        assert!(world.possessed_movement(id).is_some());
+        world.tick_possessed_logic(&kwd, 0.5);
+        assert!(world.possessed_movement(id).is_none());
+    }
+
+    /// `executePossessedAttack`: взмах — в конусе перед собой и раз за
+    /// перезарядку; удерживаемая кнопка бьёт снова после перезарядки,
+    /// отпущенная до взмаха — ровно один раз.
+    #[test]
+    fn possessed_attack_swings_in_cone_once_per_recharge() {
+        let (kwd, mut world) = flat_world(5, 5, &[]);
+        let attacker = world.push_test_creature([2.0, 2.0], OWNER, false, true);
+        let front = world.push_test_creature([2.0, 3.0], ENEMY, false, true);
+        let behind = world.push_test_creature([2.0, 1.0], ENEMY, false, true);
+        let own = world.push_test_creature([2.0, 3.0], OWNER, false, true);
+        assert!(world.set_possessed_movement(attacker, [0.0, 0.0], 0.0, 0.0));
+        world.creatures[attacker.0].melee.damage = 10;
+        world.creatures[attacker.0].melee.recharge = 1.0;
+
+        assert!(world.set_possessed_attack(attacker, true));
+        world.tick_possessed_logic(&kwd, 1.0 / 60.0);
+        // Урон первого лица без статов в KWD — обычный; цель одна, спереди.
+        assert_eq!(world.creature(front).expect("front").damage(), Some(10));
+        assert_eq!(world.creature(behind).expect("behind").damage(), None);
+        assert_eq!(world.creature(own).expect("own").damage(), None);
+        assert_eq!(
+            world.creatures[attacker.0].melee.started_at,
+            Some(0.0)
+        );
+
+        // Тот же момент: перезарядка ещё не прошла — второго взмаха нет.
+        world.tick_possessed_logic(&kwd, 1.0 / 60.0);
+        assert_eq!(world.creature(front).expect("front").damage(), Some(10));
+
+        // Перезарядка первого лица: 1.0 / 0.8 = 1.25 с; кнопка удержана.
+        world.game_time = 1.26;
+        world.tick_possessed_logic(&kwd, 1.0 / 60.0);
+        assert_eq!(world.creature(front).expect("front").damage(), Some(20));
+        assert_eq!(
+            world.creatures[attacker.0].melee.started_at,
+            Some(1.26)
+        );
+
+        // Отпускание после взмаха снимает ожидание: дальше тишина.
+        assert!(world.set_possessed_attack(attacker, false));
+        let movement = world.possessed_movement(attacker).expect("movement");
+        assert!(!movement.attack_held);
+        assert_eq!(movement.attack_press_time, None);
+        world.game_time = 3.0;
+        world.tick_possessed_logic(&kwd, 1.0 / 60.0);
+        assert_eq!(world.creature(front).expect("front").damage(), Some(20));
+
+        // Клик короче такта: отпустили до взмаха — один взмах всё же будет.
+        assert!(world.set_possessed_attack(attacker, true));
+        assert!(world.set_possessed_attack(attacker, false));
+        world.tick_possessed_logic(&kwd, 1.0 / 60.0);
+        assert_eq!(world.creature(front).expect("front").damage(), Some(30));
+        let movement = world.possessed_movement(attacker).expect("movement");
+        assert!(!movement.is_attack_pending());
+    }
+
+    /// `executePossessedAttack` без цели: рабочий вселённое копает тайл
+    /// перед собой, и взмах уходит в перезарядку.
+    #[test]
+    fn possessed_worker_digs_tile_in_front_without_target() {
+        let (kwd, mut world) = flat_world(5, 5, &[(2, 3)]);
+        let worker = world.push_test_creature([2.0, 2.0], OWNER, true, true);
+        assert!(world.set_possessed_movement(worker, [0.0, 0.0], 0.0, 0.0));
+        world.creatures[worker.0].melee.recharge = 1.0;
+
+        assert!(world.set_possessed_attack(worker, true));
+        world.tick_possessed_logic(&kwd, 1.0 / 60.0);
+
+        assert_eq!(world.creatures[worker.0].melee.started_at, Some(0.0));
     }
 }

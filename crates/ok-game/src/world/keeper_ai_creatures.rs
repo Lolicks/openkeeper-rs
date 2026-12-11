@@ -112,7 +112,7 @@ impl World {
             && !self.ai_is_helpless(id)
             && !matches!(
                 creature.ai_state,
-                Some(AiState::Fight | AiState::MeleeAttack | AiState::Flee)
+                Some(AiState::Fight | AiState::MeleeAttack | AiState::Flee | AiState::CastSpell)
             )
     }
 

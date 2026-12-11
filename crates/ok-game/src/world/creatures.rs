@@ -29,6 +29,13 @@ use crate::navigation::{Navigable, NavigationAgent, PathFinder, Point};
 mod possessed;
 pub use possessed::PossessedMovement;
 
+// Аналогично `possessed` выше: `world/creature_spells.rs` объявлен здесь,
+// потому что `world.rs` принадлежит другому агенту. При переносе
+// объявления в `world.rs` удалить `#[path]` и `mod creature_spells;`
+// отсюда (в файле пути `super::super::` станут `super::`).
+#[path = "creature_spells.rs"]
+mod creature_spells;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WorldCreatureId(pub(super) usize);
 
@@ -87,6 +94,20 @@ pub(super) struct Frozen {
 pub(super) struct Poisoned {
     pub(super) ticks_left: i32,
     pub(super) damage: i32,
+}
+
+/// Заклинание в книге существа: порт компонента `CreatureSpell`
+/// (`game.component`), сокращённый до id каталога и момента готовности.
+/// Дистанция и перезарядка берутся из каталога по id при касте, как
+/// `range`/`rechargeTime` runtime-компонента при создании в Java.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct CreatureSpellSlot {
+    /// `CreatureSpell.creatureSpellId`: ключ каталога
+    /// `KwdFile.creature_spells`.
+    pub(super) spell_id: u8,
+    /// Момент, когда заклинание снова готово (`start + recharge / 0.8`);
+    /// `-inf` у свежего заклинания — готово всегда.
+    pub(super) recharge_until: f64,
 }
 
 /// Порт компонента `SummonedReaper`. Создаётся заклинанием вызова Рогатого
@@ -284,6 +305,10 @@ pub struct WorldCreature {
     /// В Java `Objective` хранит обе цели; `TaskManager` читает по виду
     /// задачи ровно одну, её и сохраняет это поле при загрузке.
     pub hero_objective_target: i32,
+    /// Компонент `ReturnToHeroLair`: флаг `RETURN_TO_HERO_LAIR` вещи
+    /// `GoodCreature` (раненый герой отступает в Логово героев,
+    /// `CreatureController.withdrawToHeroLair`).
+    pub(super) return_to_hero_lair: bool,
     /// `PossessedMovement`: намерение движения вселённого существа (N1).
     pub(super) possessed_movement: Option<PossessedMovement>,
     pub pose: Pose,
@@ -407,6 +432,10 @@ pub struct WorldCreature {
     pub(super) attack_door: Option<WorldDoorId>,
     /// `BackOff`.
     pub(super) back_off: Option<super::combat::BackOff>,
+    /// `CreatureSpells`: заклинания, доступные по уровню (`setSpells`).
+    pub(super) spellbook: Vec<CreatureSpellSlot>,
+    /// `CastShot`: заклинание, которое существо ещё не выпустило, и его цель.
+    pub(super) cast_pending: Option<(u8, WorldCreatureId)>,
 }
 
 impl WorldCreature {
@@ -463,6 +492,12 @@ impl WorldCreature {
     /// `CombatPitFighter`: существо сброшено в яму Арены.
     pub fn is_combat_pit_fighter(&self) -> bool {
         self.combat_pit_fighter
+    }
+
+    /// Компонент `ReturnToHeroLair`: герой возвращается в Логово героев
+    /// при тяжёлом ранении.
+    pub fn return_to_hero_lair(&self) -> bool {
+        self.return_to_hero_lair
     }
 
     /// `Interaction.slappable`.
@@ -734,6 +769,9 @@ struct Placed {
     hero_party_id: i32,
     hero_objective_kind: u8,
     hero_objective_target: i32,
+    /// `ReturnToHeroLair` из флага `RETURN_TO_HERO_LAIR` вещи `GoodCreature`;
+    /// у прочих типов вещи — `false`.
+    return_to_hero_lair: bool,
 }
 
 impl World {
@@ -753,6 +791,7 @@ impl World {
                 hero_party_id,
                 hero_objective_kind,
                 hero_objective_target,
+                return_to_hero_lair,
             ) = match thing {
                 Thing::GoodCreature(t) => (
                     0,
@@ -765,10 +804,13 @@ impl World {
                     0,
                     t.objective,
                     good_creature_objective_target(t),
+                    // `spawnCreature(GoodCreature)`: флаг вещи даёт компонент
+                    // `ReturnToHeroLair`.
+                    t.base.flags & thing_creature_flag::RETURN_TO_HERO_LAIR != 0,
                 ),
-                Thing::NeutralCreature(t) => (1, *t, NEUTRAL_PLAYER_ID, false, false, 0, 0, 0),
+                Thing::NeutralCreature(t) => (1, *t, NEUTRAL_PLAYER_ID, false, false, 0, 0, 0, false),
                 Thing::KeeperCreature(t) if self.players.contains(&t.player_id) => {
-                    (2, t.base, t.player_id, false, false, 0, 0, 0)
+                    (2, t.base, t.player_id, false, false, 0, 0, 0, false)
                 }
                 Thing::DeadBody(t) if self.players.contains(&t.player_id) => (
                     3,
@@ -786,6 +828,7 @@ impl World {
                     0,
                     0,
                     0,
+                    false,
                 ),
                 _ => continue,
             };
@@ -797,6 +840,7 @@ impl World {
                 hero_party_id,
                 hero_objective_kind,
                 hero_objective_target,
+                return_to_hero_lair,
             });
         }
         for Placed {
@@ -807,6 +851,7 @@ impl World {
             hero_party_id,
             hero_objective_kind,
             hero_objective_target,
+            return_to_hero_lair,
         } in groups.into_iter().flatten()
         {
             let Some(def) = definitions.get(&base.creature_id) else {
@@ -852,6 +897,7 @@ impl World {
                 hero_party_id,
                 hero_objective_kind,
                 hero_objective_target,
+                return_to_hero_lair,
             );
         }
     }
@@ -877,6 +923,7 @@ impl World {
         hero_party_id: i32,
         hero_objective_kind: u8,
         hero_objective_target: i32,
+        return_to_hero_lair: bool,
     ) -> WorldCreatureId {
         let id = WorldCreatureId(self.creatures.len());
         self.creatures.push(WorldCreature {
@@ -948,6 +995,7 @@ impl World {
                 hero_party_id,
                 hero_objective_kind,
                 hero_objective_target,
+                return_to_hero_lair,
                 possessed_movement: None,
                 pose: Pose {
                     position: [base.pos_x as f32, base.pos_y as f32],
@@ -1042,7 +1090,12 @@ impl World {
                 heart_attack_target: None,
                 attack_door: None,
                 back_off: None,
+                spellbook: Vec::new(),
+                cast_pending: None,
             });
+        // `CreaturesController.createCreature`: заклинания по уровню;
+        // общий конструктор загрузки и `spawn_creature`.
+        self.set_spells(kwd, id);
         // `PayDaySystem.skipPayDayIfTooLate` смотрит только на существ,
         // добавленных с прошлого такта (Java `getAddedEntities`).
         self.note_payday_added(id);
@@ -1096,6 +1149,7 @@ impl World {
             0,
             objective::NONE,
             0,
+            false,
         );
         self.creatures[id.0].pose.position = position;
         Some(id)
@@ -2119,6 +2173,7 @@ impl World {
             hero_party_id: 0,
             hero_objective_kind: 0,
             hero_objective_target: 0,
+            return_to_hero_lair: false,
             possessed_movement: None,
             pose: Pose {
                 position,
@@ -2201,6 +2256,8 @@ impl World {
             heart_attack_target: None,
             attack_door: None,
             back_off: None,
+            spellbook: Vec::new(),
+            cast_pending: None,
         });
         id
     }

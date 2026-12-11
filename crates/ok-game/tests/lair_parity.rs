@@ -233,6 +233,8 @@ Some(AiState::Stunned) => "STUNNED".into(),
         Some(AiState::Chicken) => "CHICKEN".into(),
         Some(AiState::Celebrating) => "CELEBRATING".into(),
         Some(AiState::Dancing) => "DANCING".into(),
+        Some(AiState::HeroRecuperating) => "HERO_RECUPERATING".into(),
+        Some(AiState::CastSpell) => "CAST_SPELL".into(),
         None => "-".into(),
     };
     let need = c.sleep().map_or_else(|| "-".into(), |sleep| sleep.sleep_need.to_string());

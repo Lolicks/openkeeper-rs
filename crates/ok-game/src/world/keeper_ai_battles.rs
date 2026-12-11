@@ -148,7 +148,7 @@ impl World {
         let creature = &self.creatures[id.0];
         matches!(
             creature.ai_state,
-            Some(AiState::Fight | AiState::MeleeAttack | AiState::Flee)
+            Some(AiState::Fight | AiState::MeleeAttack | AiState::Flee | AiState::CastSpell)
         ) && creature.attack_target.is_some()
     }
 

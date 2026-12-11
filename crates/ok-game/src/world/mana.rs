@@ -527,6 +527,26 @@ impl World {
         true
     }
 
+    /// `Possessed.manaDrain` вселённого существа из `start_possession_mana`;
+    /// `None` — вселения через заклинание не было. Для проверки маны в
+    /// `PossessedSystem` (`world/possessed.rs`).
+    pub(super) fn possession_drain(&self, id: WorldCreatureId) -> Option<i32> {
+        self.mana.possession_drains.get(&id.0).copied()
+    }
+
+    /// `PossessedSystem.processTick`: контроллера маны у владельца нет или
+    /// `PlayerManaControl.hasEnoughMana(manaDrain)` ложно — вселение
+    /// прекращается. Без хранителя контроллера быть не может.
+    pub(super) fn has_enough_possession_mana(&self, player_id: u8, mana_drain: i32) -> bool {
+        let Some(control) = self.mana.controls.get(&player_id) else {
+            return false;
+        };
+        let Some(keeper) = self.keeper(player_id) else {
+            return false;
+        };
+        control.has_enough_mana(keeper, mana_drain)
+    }
+
     /// `SummonedReaperSystem.payUpkeep`: `addManaGeneration(-manaDrain)` при
     /// первом платном такте.
     pub fn start_reaper_mana(&mut self, id: WorldCreatureId, mana_drain: i32) -> bool {

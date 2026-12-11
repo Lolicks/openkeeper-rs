@@ -14,6 +14,13 @@ use crate::movement::{position_tile, PlanePoint};
 use crate::movement::RouteRequest;
 use crate::navigation::{offset, room_accessible, JavaRandom, PathFinder, Point};
 
+// `world/hero_retreat.rs` объявлен здесь, потому что `world.rs` принадлежит
+// другому агенту (прецедент `possessed` в `creatures.rs`). При переносе
+// объявления в `world.rs` (`mod hero_retreat;`) удалить `#[path]` и эту
+// строку; импорты в `hero_retreat.rs` от места объявления не зависят.
+#[path = "hero_retreat.rs"]
+mod hero_retreat;
+
 const JOB_PICK_INTERVAL: f64 = 5.0;
 const IDLE_RECHECK_INTERVAL: f32 = 5.0;
 /// `CreatureController.HERO_IDLE_TICKS`: герой пересматривает `IDLE` через
@@ -27,6 +34,11 @@ const WANDER_RADIUS: u16 = 10;
 pub enum AiState {
     Idle,
     Work,
+    /// `HERO_RECUPERATING`: раненый герой отступает в Логово героев и
+    /// бродит по своей земле до полного здоровья (`hero_retreat.rs`).
+    /// Стоит сразу после `Work`, чтобы не конфликтовать с вариантами в
+    /// конце перечисления у других агентов.
+    HeroRecuperating,
     Eating,
     Sleeping,
     /// `FIGHT`.
@@ -50,6 +62,8 @@ pub enum AiState {
     Celebrating,
     /// `DANCING`: существо танцует в диско-Казино.
     Dancing,
+    /// `CAST_SPELL`: существо творит заклинание (`creature_spells.rs`).
+    CastSpell,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -289,7 +303,16 @@ impl World {
         // по прибытии. У прочих существ вид `NONE` — метод выходит сразу.
         if matches!(
             self.creatures[id.0].hero_objective_kind,
-            objective::SEND_TO_ACTION_POINT | objective::WAIT
+            objective::SEND_TO_ACTION_POINT
+                | objective::WAIT
+                | objective::STEAL_GOLD
+                | objective::KILL_CREATURES
+                | objective::DESTROY_ROOMS
+                | objective::DESTROY_WALLS
+                | objective::STEAL_SPELLS
+                | objective::STEAL_MAFUFACTURE_CRATES
+                | objective::JAIL_BREAK
+                | objective::KILL_PLAYER
         ) {
             self.hero_objective_update(kwd, id, time);
         }
@@ -324,6 +347,9 @@ impl World {
         self.update_door_attack(id, time);
         match self.creatures[id.0].ai_state {
             Some(AiState::Work) => self.work_update(kwd, id, def, time, rng),
+            Some(AiState::HeroRecuperating) => {
+                self.hero_recuperating_update(kwd, id, def, time, rng)
+            }
             Some(AiState::Eating) => self.eating_update(kwd, id, def, time, rng),
             Some(AiState::Sleeping) => self.sleeping_update(kwd, id, def, time, rng),
             Some(AiState::Fight) => self.fight_update(kwd, id, def, time, rng),
@@ -337,6 +363,7 @@ impl World {
             Some(AiState::Chicken) => self.chicken_update(kwd, id, def, time, rng),
             Some(AiState::Celebrating) => self.celebrating_update(kwd, id, def, time, rng),
             Some(AiState::Dancing) => self.dancing_update(kwd, id, def, time, rng),
+            Some(AiState::CastSpell) => self.cast_spell_update(kwd, id, def, time, rng),
             _ => self.idle_update(kwd, id, def, time, rng),
         }
         // Состояние сверяется только в конце такта: смены внутри такта
@@ -363,11 +390,19 @@ impl World {
         // перезаходит и повторно ищет работу — на этом держится
         // `convertCreature` (`sleep-convert` в `lair_parity`).
         let creature = &mut self.creatures[id.0];
+        // `CAST_SPELL.exit`: отмена невыпущенного выстрела (`cancelCastShot`);
+        // в `exit_state` (`health.rs`) этого состояния пока нет.
+        if creature.ai_state == Some(AiState::CastSpell) && state != AiState::CastSpell {
+            creature.cast_pending = None;
+        }
         creature.exit_state();
         creature.ai_state = Some(state);
         match state {
             AiState::Idle => self.idle_enter(kwd, id, def, time, rng),
             AiState::Work => self.navigate_to_assigned_task(kwd, id, time, rng),
+            // HERO_RECUPERATING.enter пуст: навигацию к Логову героев уже
+            // создал `withdrawToHeroLair` (`hero_retreat.rs`).
+            AiState::HeroRecuperating => {}
             AiState::Eating | AiState::Sleeping | AiState::MeleeAttack => {}
             // TELLING_OFF.enter пуст
             AiState::TellingOff => {}
@@ -385,6 +420,8 @@ impl World {
             AiState::Celebrating => {}
             // DANCING.enter пуст.
             AiState::Dancing => {}
+            // CAST_SPELL.enter пуст; выстрел выпускает `cast_spell_update`.
+            AiState::CastSpell => {}
             // CHICKEN.enter: задачи сняты и задана точка клевания.
             AiState::Chicken => {}
         }

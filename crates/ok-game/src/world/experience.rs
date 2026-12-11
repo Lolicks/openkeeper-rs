@@ -10,13 +10,13 @@
 //! заводит счётчик времени (нулевой вклад), опыт сверх порога нового уровня
 //! теряется, а не переносится.
 //!
-//! Не перенесены: `setSpells` и событие `CREATURE_LEVEL_UP` (заклинаний и
-//! слушателей уровня в Rust нет), а также установка `TaskComponent` типа
-//! `TRAIN` и `CombatPitFighter` — комнаты тренировки и Арены ещё не
-//! реализованы. Поля `training_task`/`training_started`/`combat_pit_fighter`
-//! уже повторяют их влияние на опыт и будут выставляться этими системами.
-//! Состояния `CAST_SPELL` в Rust тоже нет: оригинал считает его боем, но без
-//! заклинаний оно недостижимо.
+//! Не перенесены установка `TaskComponent` типа `TRAIN` и
+//! `CombatPitFighter` — комнаты тренировки и Арены ещё не реализованы.
+//! Поля `training_task`/`training_started`/`combat_pit_fighter` уже
+//! повторяют их влияние на опыт и будут выставляться этими системами.
+//! `setSpells` перенесён в `creature_spells.rs` и вызывается здесь при
+//! повышении уровня, как в `CreaturesController.levelUpCreature`;
+//! состояние `CAST_SPELL` оригинал считает боем для опыта.
 
 use ok_assets::kwd::creatures::Creature;
 use ok_assets::kwd::variables::{creature_stat_type as stat, MiscType};
@@ -374,7 +374,8 @@ impl World {
             GameEvent::new(GameEventType::CreatureLevelUp)
                 .about_creature(id, creature_id, position),
         );
-        // `setSpells` пока не перенесён.
+        // `CreaturesController.levelUpCreature`: заклинания по новому уровню.
+        self.set_spells(kwd, id);
     }
 
     /// `isFightingACreature` + `isEntityWorking` из `handleEntity`.
@@ -399,7 +400,7 @@ impl World {
         let creature = &self.creatures[id.0];
         if !matches!(
             creature.ai_state,
-            Some(AiState::Fight | AiState::MeleeAttack)
+            Some(AiState::Fight | AiState::MeleeAttack | AiState::CastSpell)
         ) {
             return false;
         }

@@ -1228,6 +1228,48 @@ impl World {
                 }
             }
         }
+        // `GameWorldController.pickUp`: после спецпредметов и мебели —
+        // `turnLevelIndicator(entity, 1)`. Индикатор уровня My Pet Dungeon
+        // никогда не уходит в руку: клик поворачивает его на уровень
+        // вверх (10 → 1), шлёпок — вниз (отдельный путь, здесь только
+        // клик). Поля компонента в порте нет, поэтому уровень держим в
+        // `additional_mesh` (level − 1; `None` — начальный 1), а
+        // `rotation` шагает на 1/10 оборота за щелчок. Индикатор
+        // опознаётся не по id, а по `start_state == 51`, как в Java.
+        const MPD_LEVEL_INDICATOR_START_STATE: u8 = 51;
+        const MAX_CREATURE_LEVEL: u8 = 10;
+        let indicator = self.objects().find_map(|(id, object)| {
+            let point = crate::movement::position_tile([object.position[0], object.position[2]])?;
+            (point == tile
+                && kwd.objects
+                    .as_ref()
+                    .and_then(|objects| objects.get(&object.object_id))
+                    .is_some_and(|definition| {
+                        definition.start_state == MPD_LEVEL_INDICATOR_START_STATE
+                    }))
+            .then_some(id)
+        });
+        if let Some(indicator_id) = indicator {
+            if self
+                .tile(tile.0, tile.1)
+                .is_some_and(|state| state.owner_id == player_id)
+            {
+                if let Some(object) = self
+                    .objects
+                    .get_mut(indicator_id.0)
+                    .and_then(Option::as_mut)
+                {
+                    let level = object
+                        .additional_mesh
+                        .map_or(1, |mesh| mesh.saturating_add(1))
+                        .clamp(1, MAX_CREATURE_LEVEL);
+                    let next = level % MAX_CREATURE_LEVEL + 1;
+                    object.additional_mesh = Some(next - 1);
+                    object.rotation += std::f32::consts::TAU / f32::from(MAX_CREATURE_LEVEL);
+                }
+                return None;
+            }
+        }
         let id = self.objects().find_map(|(id, object)| {
             let point = crate::movement::position_tile([object.position[0], object.position[2]])?;
             (point == tile
@@ -1906,6 +1948,13 @@ impl World {
         }
 
         self.objects.extend(spawned.into_iter().map(Some));
+        // `GraveyardController.constructObjects`: склепы Кладбищ поверх
+        // обычной мебели (room_id 14).
+        for room_index in 0..self.rooms.len() {
+            if self.rooms[room_index].room_id == 14 {
+                self.construct_one_graveyard_crypts(kwd, room_index as u32);
+            }
+        }
         // `CasinoController.constructObjects`: переключатель выплат и
         // колёса рулетки поверх обычной мебели Казино.
         self.construct_casino_objects(kwd);
@@ -2727,6 +2776,7 @@ impl World {
             }
         }
         self.capture_room_object_owners(room_index, player_id);
+        self.release_prisoners(room_index);
         // `MapController.notifyOnCapturedByEnemy(owner, room)` и
         // `notifyOnCaptured(playerId, room)` -> `PlayerGoldControl`.
         self.apply_room_captured_gold(room_index, owner, player_id);
@@ -4401,5 +4451,59 @@ mod tests {
         world.push_test_creature([0.0, 2.0], OTHER, false, false);
         world.update_fog_of_war(&kwd, 0.0);
         assert_eq!(explored_count(&world), before);
+    }
+
+    /// `GameWorldController.turnLevelIndicator(entity, 1)`: клик по
+    /// индикатору уровня My Pet Dungeon на своём тайле поворачивает его
+    /// (уровень в `additional_mesh`, шаг `rotation` — 1/10 оборота) и
+    /// предмет не уходит в руку; чужой клик уходит в обычный поиск
+    /// подъёма (здесь — мимо: флага подъёма у индикатора нет).
+    #[test]
+    fn level_indicator_click_turns_for_tile_owner_only() {
+        const INDICATOR_OBJECT_ID: u8 = 55;
+        const MPD_LEVEL_INDICATOR_START_STATE: u8 = 51;
+        let (mut kwd, mut world) = hand_world();
+        kwd.objects = Some(BTreeMap::from([(
+            INDICATOR_OBJECT_ID,
+            ok_assets::kwd::catalog::GameObject {
+                object_id: INDICATOR_OBJECT_ID,
+                start_state: MPD_LEVEL_INDICATOR_START_STATE,
+                ..Default::default()
+            },
+        )]));
+        let indicator = world.push_object(WorldObject {
+            object_id: INDICATOR_OBJECT_ID,
+            owner_id: PLAYER,
+            position: [0.0, FLOOR_HEIGHT, 0.0],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+            decay: None,
+        });
+
+        // Чужой клик: индикатор не поворачивается и не поднимается.
+        assert!(world.take_hand_object_at_for_player(&kwd, (0, 0), OTHER).is_none());
+        let object = world.object(indicator).expect("индикатор остался на карте");
+        assert_eq!(object.additional_mesh, None);
+        assert_eq!(object.rotation, 0.0);
+
+        // Свой клик: предмет не поднят, уровень 1 -> 2, поворот на шаг.
+        assert!(world.take_hand_object_at_for_player(&kwd, (0, 0), PLAYER).is_none());
+        let object = world.object(indicator).expect("индикатор остался на карте");
+        assert_eq!(object.additional_mesh, Some(1), "уровень 2");
+        assert!((object.rotation - std::f32::consts::TAU / 10.0).abs() < 1e-6);
+
+        // Ещё девять кликов: 3..10 и цикл обратно к 1.
+        for _ in 0..9 {
+            assert!(world.take_hand_object_at_for_player(&kwd, (0, 0), PLAYER).is_none());
+        }
+        let object = world.object(indicator).expect("индикатор остался на карте");
+        assert_eq!(object.additional_mesh, Some(0), "после 10 уровень снова 1");
+        assert!((object.rotation - std::f32::consts::TAU).abs() < 1e-5);
     }
 }

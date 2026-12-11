@@ -129,6 +129,7 @@ impl World {
                 || creature.condition != CreatureCondition::Mobile
                 || creature.falling
                 || creature.ai_state == Some(AiState::MeleeAttack)
+                || creature.ai_state == Some(AiState::CastSpell)
                 || creature
                     .mood_work
                     .is_some_and(|work| matches!(work.task, MoodTask::Leave { .. }))

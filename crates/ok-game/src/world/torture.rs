@@ -10,10 +10,13 @@
 //! жертву на устройстве, а без жертвы сам ложится на устройство —
 //! устройство при этом занято и жертву на него не кладут.
 //!
-//! Не перенесено: анимация ударов электростула по кадрам
-//! (`isShockDue` — событие шока на такте секунды пытки), укладка
-//! жертв при перестройке комнаты (`refreshDevices` — при потере
-//! устройств жертвы освобождаются только при снятии комнаты).
+//! Событие шока электростула (`CreatureTorturingSystem.playTortureSounds`
+//! + `CreatureViewSystem.isShockDue`): первый шок при посадке, затем каждые
+//! 6 с (3 с электрошока + 3 с сидения), без кадров анимации скелета.
+//!
+//! Не перенесено: укладка жертв при перестройке комнаты
+//! (`refreshDevices` — при потере устройств жертвы освобождаются только
+//! при снятии комнаты).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -24,7 +27,7 @@ use ok_assets::kwd::KwdFile;
 use crate::movement::{position_tile, PlanePoint};
 use crate::navigation::{offset, room_accessible, JavaRandom, PathFinder, Point};
 
-use super::events::{GameEvent, GameEventType};
+use super::events::{GameEvent, GameEventType, ThingFlag};
 use super::mood::REASON_OTHER;
 use super::pay::misc_value;
 use super::research_work::AiState;
@@ -44,6 +47,14 @@ mod tests {
     const ENEMY: u8 = 4;
 
     fn fixture() -> (KwdFile, World) {
+        fixture_with(8, false, 3.0)
+    }
+
+    fn fixture_with(
+        device_object: u8,
+        electrocutable: bool,
+        time_to_convert: f32,
+    ) -> (KwdFile, World) {
         let kwd = KwdFile {
             level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
             map: Some(GameMap {
@@ -84,7 +95,7 @@ mod tests {
                     terrain_id: 12,
                     name: "Torture Chamber".to_string(),
                     flags: room_flag::SPECIAL_TILES,
-                    objects: [8, 0, 0, 0, 0, 0, 0, 0],
+                    objects: [device_object, 0, 0, 0, 0, 0, 0, 0],
                     ..Room::default()
                 }]
                 .into_iter()
@@ -97,13 +108,18 @@ mod tests {
                         2,
                         Creature {
                             creature_id: 2,
+                            flags: if electrocutable {
+                                ok_assets::kwd::creatures::creature_flag::CAN_BE_ELECTROCUTED
+                            } else {
+                                0
+                            },
                             attributes: CreatureAttributes {
                                 width: 0.75,
                                 hp: 100,
                                 speed: 2.0,
                                 torture_hp_change: -5,
                                 torture_mood_change: 100,
-                                torture_time_to_convert: 3.0,
+                                torture_time_to_convert: time_to_convert,
                                 ..CreatureAttributes::default()
                             },
                             ..Creature::default()
@@ -202,6 +218,34 @@ mod tests {
         assert!(world.creatures[victim.0].tortured_info.is_none());
     }
 
+    /// Шок электростула (`isShockDue`): первый при посадке, затем каждые
+    /// 6 с (3 с электрошока + 3 с сидения); субъект — стул, цель — жертва.
+    #[test]
+    fn electric_chair_shocks_on_electrocution_cycle() {
+        let (kwd, mut world) = fixture_with(ELECTRIC_CHAIR_OBJECT_ID, true, 100.0);
+        world.tick_torturing(&kwd, 1.0 / 30.0);
+        let events: Vec<_> = world
+            .take_game_events()
+            .into_iter()
+            .filter(|event| event.event_type == GameEventType::TortureElectrocuted)
+            .collect();
+        assert_eq!(events.len(), 1, "первый шок при посадке");
+        assert_eq!(events[0].subject_kind, Some(ThingFlag::Object));
+        assert_eq!(events[0].subject_id, i32::from(ELECTRIC_CHAIR_OBJECT_ID));
+        assert_eq!(events[0].target_kind, Some(ThingFlag::Creature));
+        assert_eq!(events[0].target_id, 2);
+        for (time, expected) in [(3.0, 0), (5.9, 0), (6.0, 1), (9.0, 0), (12.0, 1)] {
+            world.game_time = time;
+            world.tick_torturing(&kwd, 1.0 / 30.0);
+            let count = world
+                .take_game_events()
+                .iter()
+                .filter(|event| event.event_type == GameEventType::TortureElectrocuted)
+                .count();
+            assert_eq!(count, expected, "t={time}");
+        }
+    }
+
     #[test]
     fn torturer_whips_victim() {
         let (kwd, mut world) = fixture();
@@ -243,6 +287,12 @@ mod tests {
 
 /// `RoomTortureeControl.ELECTRIC_CHAIR_OBJECT_ID`.
 const ELECTRIC_CHAIR_OBJECT_ID: u8 = 61;
+/// `CreatureViewSystem.ELECTROCUTION_TIME`: электростул бьёт жертву 3 с,
+/// затем даёт ей сидеть 3 с; событие шока — в начале каждого электрошока.
+const ELECTROCUTION_TIME: f64 = 3.0;
+/// Период событий шока (`isShockDue`): начало электрошока каждые
+/// `2 * ELECTROCUTION_TIME` секунд, первый — сразу при посадке.
+const SHOCK_CYCLE_SECONDS: f64 = ELECTROCUTION_TIME * 2.0;
 /// `RoomTortureeControl.TORTURE_COALS_OBJECT_ID` / `TORTURE_WATER_OBJECT_ID`:
 /// подставки под колёсами жертв не держат.
 const TROUGH_OBJECT_IDS: [u8; 2] = [62, 63];
@@ -265,6 +315,9 @@ pub struct CreatureTorturedInfo {
     pub device: WorldObjectId,
     /// Внутреннее: информация о хранителе уже рассказана (`revealInformation` срабатывает один раз при уходе из множества пыток смертью).
     revealed: bool,
+    /// Внутреннее: время следующего события шока электростула
+    /// (`CreatureViewState` в порту нет, цикл ведёт сама пытка).
+    next_shock_time: f64,
 }
 
 /// Задача `Torture` палача.
@@ -402,6 +455,8 @@ impl World {
                 health_check_time: self.game_time,
                 device,
                 revealed: false,
+                // Первый шок — сразу при посадке (`isShockDue`).
+                next_shock_time: self.game_time,
             });
         }
         self.tortures
@@ -513,14 +568,25 @@ impl World {
             // Звуки пыток каждый такт (`playTortureSounds`).
             let device_kind = self.object(info.device).map(|object| object.object_id);
             if device_kind == Some(ELECTRIC_CHAIR_OBJECT_ID) {
-                if now - info.torture_check_time >= interval {
-                    let position = self.creatures[victim.0].pose.position;
-                    let event = GameEvent::new(GameEventType::TortureElectrocuted).about_object(
+                // `playTortureSounds` + `isShockDue`: шок в начале каждого
+                // электрошока (3 с бьёт, 3 с сидит), первый — при посадке.
+                // Побочных эффектов у события в Java нет, только звук/вид.
+                if now >= info.next_shock_time {
+                    let (creature_id, position) = {
+                        let creature = &self.creatures[victim.0];
+                        (creature.creature_id, creature.pose.position)
+                    };
+                    let mut event = GameEvent::new(GameEventType::TortureElectrocuted).about_object(
                         info.device,
                         ELECTRIC_CHAIR_OBJECT_ID,
                         [position[0], super::FLOOR_HEIGHT, position[1]],
                     );
+                    event.target_kind = Some(ThingFlag::Creature);
+                    event.target_id = i32::from(creature_id);
                     self.emit_game_event(event);
+                    if let Some(info) = self.creatures[victim.0].tortured_info.as_mut() {
+                        info.next_shock_time = now + SHOCK_CYCLE_SECONDS;
+                    }
                 }
             } else {
                 let (creature_id, position) = {

@@ -9,16 +9,17 @@
 //! `TIME_BEFORE_FREE_IMP_GENERATED_SECONDS` даёт бесплатного беса, пока
 //! их меньше `MINIMUM_IMP_THRESHOLD`.
 //!
-//! Не перенесены уникальные существа секретных комнат
-//! (`PortalCreatureChoice.chooseUniqueCreature`, только скирмиш/
-//! мультиплеер-уровни): на кампаниях ветка не срабатывает.
+//! Уникальные существа секретных комнат (`PortalCreatureChoice`): только
+//! на скирмиш/мультиплеер-уровнях, один раз за уровень на хранителя,
+//! перед обычным существом портала. Вызываются жёсткими схемами комнат
+//! (`UNIQUE_LAYOUTS`), а не `SPECIAL_TILES` и не существами из level things.
 
 use std::collections::{BTreeMap, HashSet};
 
 use ok_assets::kwd::catalog::TileConstruction;
 use ok_assets::kwd::creatures::{creature_flag, creature_flag2, AttractionType, Creature};
 use ok_assets::kwd::variables::MiscType;
-use ok_assets::kwd::KwdFile;
+use ok_assets::kwd::{lev_flag, KwdFile};
 
 use crate::navigation::JavaRandom;
 
@@ -43,6 +44,172 @@ const FAVOURED_GENERATIONS: i32 = 10;
 const FIRST_GENERATION_FAVOUR: f64 = 200.0;
 const GOBLIN_BED_OBJECT_ID: u8 = 22;
 
+/// Схема секретной комнаты уникального существа (`UniqueLayout`):
+/// центральная комната хранителя заданного типа и точного размера,
+/// вокруг неё на тайлах любого игрока — узор типов комнат от левого
+/// верхнего угла центральной комнаты.
+#[derive(Debug, Clone, Copy)]
+struct UniqueLayout {
+    creature_id: i16,
+    room_id: u8,
+    room_size: usize,
+    pattern: UniquePattern,
+}
+
+/// Узор схемы: как помощники `cornered`/`ringed` в Java, плюс две
+/// явные матрицы последних схем.
+#[derive(Debug, Clone, Copy)]
+enum UniquePattern {
+    /// Квадрат: углы одного типа, остальное — другого (`cornered`).
+    Cornered { size: usize, corner: u8, rest: u8 },
+    /// Квадрат: кольцо одного типа, внутренность — другого (`ringed`).
+    Ringed { size: usize, ring: u8, inner: u8 },
+    /// Явная матрица типов комнат по строкам сверху вниз.
+    Explicit(&'static [&'static [u8]]),
+}
+
+impl UniquePattern {
+    fn dimensions(self) -> (usize, usize) {
+        match self {
+            UniquePattern::Cornered { size, .. } | UniquePattern::Ringed { size, .. } => {
+                (size, size)
+            }
+            UniquePattern::Explicit(rows) => {
+                (rows.len(), rows.first().map_or(0, |row| row.len()))
+            }
+        }
+    }
+
+    fn at(self, row: usize, column: usize) -> u8 {
+        match self {
+            UniquePattern::Cornered { size, corner, rest } => {
+                let last = size - 1;
+                if (row == 0 || row == last) && (column == 0 || column == last) {
+                    corner
+                } else {
+                    rest
+                }
+            }
+            UniquePattern::Ringed { size, ring, inner } => {
+                if row == 0 || row == size - 1 || column == 0 || column == size - 1 {
+                    ring
+                } else {
+                    inner
+                }
+            }
+            UniquePattern::Explicit(rows) => rows[row][column],
+        }
+    }
+}
+
+/// `PortalCreatureChoice.UNIQUE_LAYOUTS` в порядке проверки оригинала.
+const UNIQUE_LAYOUTS: &[UniqueLayout] = &[
+    UniqueLayout {
+        creature_id: 32,
+        room_id: 2,
+        room_size: 1,
+        pattern: UniquePattern::Cornered { size: 3, corner: 2, rest: 4 },
+    },
+    UniqueLayout {
+        creature_id: 33,
+        room_id: 4,
+        room_size: 1,
+        pattern: UniquePattern::Cornered { size: 3, corner: 4, rest: 2 },
+    },
+    UniqueLayout {
+        creature_id: 34,
+        room_id: 2,
+        room_size: 1,
+        pattern: UniquePattern::Cornered { size: 5, corner: 2, rest: 6 },
+    },
+    UniqueLayout {
+        creature_id: 35,
+        room_id: 2,
+        room_size: 1,
+        pattern: UniquePattern::Cornered { size: 5, corner: 2, rest: 10 },
+    },
+    UniqueLayout {
+        creature_id: 36,
+        room_id: 7,
+        room_size: 16,
+        pattern: UniquePattern::Ringed { size: 5, ring: 7, inner: 9 },
+    },
+    UniqueLayout {
+        creature_id: 37,
+        room_id: 1,
+        room_size: 1,
+        pattern: UniquePattern::Cornered { size: 5, corner: 1, rest: 11 },
+    },
+    UniqueLayout {
+        creature_id: 38,
+        room_id: 12,
+        room_size: 16,
+        pattern: UniquePattern::Ringed { size: 5, ring: 12, inner: 11 },
+    },
+    UniqueLayout {
+        creature_id: 39,
+        room_id: 2,
+        room_size: 1,
+        pattern: UniquePattern::Cornered { size: 5, corner: 2, rest: 7 },
+    },
+    UniqueLayout {
+        creature_id: 40,
+        room_id: 1,
+        room_size: 1,
+        pattern: UniquePattern::Cornered { size: 5, corner: 1, rest: 15 },
+    },
+    UniqueLayout {
+        creature_id: 41,
+        room_id: 10,
+        room_size: 24,
+        pattern: UniquePattern::Ringed { size: 7, ring: 10, inner: 4 },
+    },
+    UniqueLayout {
+        creature_id: 42,
+        room_id: 6,
+        room_size: 32,
+        pattern: UniquePattern::Explicit(&[
+            &[6, 6, 6, 6, 6, 6, 6],
+            &[6, 6, 6, 14, 14, 14, 6],
+            &[6, 6, 6, 14, 14, 14, 6],
+            &[6, 14, 14, 14, 14, 14, 6],
+            &[6, 14, 14, 14, 6, 6, 6],
+            &[6, 14, 14, 14, 6, 6, 6],
+            &[6, 6, 6, 6, 6, 6, 6],
+        ]),
+    },
+    UniqueLayout {
+        creature_id: 43,
+        room_id: 7,
+        room_size: 24,
+        pattern: UniquePattern::Ringed { size: 7, ring: 7, inner: 16 },
+    },
+    UniqueLayout {
+        creature_id: 44,
+        room_id: 1,
+        room_size: 7,
+        pattern: UniquePattern::Explicit(&[
+            &[1, 2, 2, 2, 2, 2, 7],
+            &[1, 13, 13, 13, 13, 13, 7],
+            &[1, 13, 13, 13, 13, 13, 7],
+            &[1, 13, 13, 13, 13, 13, 7],
+            &[1, 13, 13, 13, 13, 13, 7],
+            &[1, 13, 13, 13, 13, 13, 7],
+            &[1, 12, 12, 12, 12, 12, 7],
+        ]),
+    },
+];
+
+/// `PortalCreatureChoice.isUniqueLayoutLevel`: схемы секретных комнат
+/// вызываются только на скирмиш- и мультиплеер-уровнях.
+fn is_unique_layout_level(kwd: &KwdFile) -> bool {
+    kwd.level.as_ref().is_some_and(|level| {
+        level.lvl_flags
+            & (lev_flag::IS_SKIRMISH_LEVEL | lev_flag::IS_MULTIPLAYER_LEVEL)
+            != 0
+    })
+}
+
 /// Состояние входа-генератора (`CreatureGenerator`/`ImpGenerator`).
 #[derive(Debug, Clone, Copy)]
 struct EntranceState {
@@ -63,6 +230,10 @@ pub(super) struct CreatureSpawnState {
     /// `CreatureTypePenalty`: (игрок, тип существа) → оставшийся штраф
     /// в поколениях (`leaveDungeon` ставит `PENALTY_GENERATIONS`).
     pub(super) penalty: BTreeMap<(u8, i16), i32>,
+    /// Уникальные существа, уже вызванные схемой этому хранителю:
+    /// каждое приходит не более одного раза за уровень. В Java тот же
+    /// факт хранит запись `CreatureTypeAttraction` с благоволением 0.
+    unique_claimed: HashSet<(u8, i16)>,
     /// `CreatureSpawnSystem.start()` уже выполнился.
     started: bool,
 }
@@ -131,6 +302,9 @@ impl World {
         let entrance_speed = misc_value(kwd, MiscType::EntranceGenerationSpeedSeconds);
         let free_imp_cooldown = misc_value(kwd, MiscType::TimeBeforeFreeImpGeneratedSeconds);
         let minimum_imps = misc_value(kwd, MiscType::MinimumImpThreshold) as i32;
+        // `CreatureSpawnSystem.start`: уникальные существа — только
+        // скирмиш/мультиплеер (`uniqueLayouts` в Java).
+        let unique_layouts = is_unique_layout_level(kwd);
 
         for (room_index, owner, kind, room_id, coordinate) in entrances {
             // Часы входа (`getOrCreate` + сброс при захвате).
@@ -213,7 +387,9 @@ impl World {
                         let preparation = last_spawn + cooldown - 3.0;
                         if now >= preparation
                             && !self.portal_limit_reached(owner)
-                            && self.can_choose_creature(kwd, owner, room_id)
+                            && (self.can_choose_creature(kwd, owner, room_id)
+                                || (unique_layouts
+                                    && self.can_choose_unique_creature(kwd, owner)))
                         {
                             let state = self
                                 .creature_spawn
@@ -254,8 +430,15 @@ impl World {
                     if !portals_open || self.portal_limit_reached(owner) {
                         continue;
                     }
-                    let Some(creature_id) =
-                        self.choose_creature(kwd, owner, room_id, rng)
+                    // Схема секретной комнаты зовёт своё существо раньше
+                    // обычного выбора; без схемы — обычный выбор портала.
+                    let unique_id = if unique_layouts {
+                        self.choose_unique_creature(kwd, owner)
+                    } else {
+                        None
+                    };
+                    let Some(creature_id) = unique_id
+                        .or_else(|| self.choose_creature(kwd, owner, room_id, rng))
                     else {
                         continue;
                     };
@@ -737,6 +920,118 @@ impl World {
             None => 1.0,
         }
     }
+
+    /// `PortalCreatureChoice.canChooseUniqueCreature`: проверка без
+    /// потребления уникального существа (для `PortalPreparing`).
+    fn can_choose_unique_creature(&self, kwd: &KwdFile, player_id: u8) -> bool {
+        self.find_unique_creature(kwd, player_id).is_some()
+    }
+
+    /// `PortalCreatureChoice.chooseUniqueCreature`: вызванное схемой
+    /// существо помечается у хранителя и больше за уровень не приходит.
+    /// Пул уровня, требования притяжения и благоволение здесь не участвуют.
+    fn choose_unique_creature(&mut self, kwd: &KwdFile, player_id: u8) -> Option<i16> {
+        let creature_id = self.find_unique_creature(kwd, player_id)?;
+        self.creature_spawn
+            .unique_claimed
+            .insert((player_id, creature_id));
+        Some(creature_id)
+    }
+
+    /// Поиск первой (в порядке `UNIQUE_LAYOUTS`) построенной схемы,
+    /// которую этот хранитель ещё не вызывал.
+    fn find_unique_creature(&self, kwd: &KwdFile, player_id: u8) -> Option<i16> {
+        if self.free_lair_space(kwd, player_id) < 0 {
+            return None;
+        }
+        let mut room_types: Option<BTreeMap<(u16, u16), u8>> = None;
+        for layout in UNIQUE_LAYOUTS {
+            if self
+                .creature_spawn
+                .unique_claimed
+                .contains(&(player_id, layout.creature_id))
+            {
+                continue;
+            }
+            let room_types = room_types.get_or_insert_with(|| self.all_room_types());
+            if self.is_unique_layout_built(layout, player_id, room_types) {
+                // `kwdFile.getCreature(id)` в Java — `creatures.get(id)`:
+                // типа в каталоге может не быть, тогда схемы дальше в
+                // этом вызове уже не проверяются и существо не помечается.
+                return kwd
+                    .creatures
+                    .as_ref()
+                    .and_then(|defs| defs.get(&layout.creature_id))
+                    .map(|def| def.creature_id);
+            }
+        }
+        None
+    }
+
+    /// Типы комнат по тайлам всех живых комнат в мире (`getRoomTypes` —
+    /// комнаты всех игроков, не только этого хранителя).
+    fn all_room_types(&self) -> BTreeMap<(u16, u16), u8> {
+        let mut room_types = BTreeMap::new();
+        for room in &self.rooms {
+            if room.destroyed {
+                continue;
+            }
+            for &coordinate in &room.coordinates {
+                room_types.insert(coordinate, room.room_id);
+            }
+        }
+        room_types
+    }
+
+    /// `PortalCreatureChoice.isLayoutBuilt`: у хранителя есть комната
+    /// типа схемы точного размера, и узор от её левого верхнего угла
+    /// совпадает с типами комнат на карте.
+    fn is_unique_layout_built(
+        &self,
+        layout: &UniqueLayout,
+        player_id: u8,
+        room_types: &BTreeMap<(u16, u16), u8>,
+    ) -> bool {
+        self.rooms
+            .iter()
+            .filter(|room| {
+                !room.destroyed
+                    && room.owner_id == player_id
+                    && room.room_id == layout.room_id
+                    && room.coordinates.len() == layout.room_size
+            })
+            .any(|room| is_unique_layout_at(layout, &room.coordinates, room_types))
+    }
+}
+
+/// `PortalCreatureChoice.isLayoutAt`: узор против типов комнат от
+/// левого верхнего угла (минимальные x/y) центральной комнаты.
+fn is_unique_layout_at(
+    layout: &UniqueLayout,
+    coordinates: &[(u16, u16)],
+    room_types: &BTreeMap<(u16, u16), u8>,
+) -> bool {
+    let Some(left) = coordinates.iter().map(|point| point.0).min() else {
+        return false;
+    };
+    let Some(top) = coordinates.iter().map(|point| point.1).min() else {
+        return false;
+    };
+    let (rows, columns) = layout.pattern.dimensions();
+    for row in 0..rows {
+        for column in 0..columns {
+            let (Ok(x), Ok(y)) = (
+                u16::try_from(i32::from(left) + column as i32),
+                u16::try_from(i32::from(top) + row as i32),
+            ) else {
+                return false;
+            };
+            if room_types.get(&(x, y)) != Some(&layout.pattern.at(row, column)) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1018,6 +1313,133 @@ mod tests {
         assert_eq!(world.choose_creature(&kwd, OWNER, PORTAL_ROOM_ID, &mut rng), None);
         // Штраф уменьшился на поколение, несмотря на отказ.
         assert_eq!(world.creature_spawn.penalty[&(OWNER, 2)], 9);
+    }
+
+    /// Комната схемы прямо в мире (вне карты фикстуры, как в Java-тесте).
+    fn push_room(
+        world: &mut World,
+        room_id: u8,
+        owner_id: u8,
+        coordinates: &[(u16, u16)],
+    ) {
+        world.rooms.push(crate::world::RoomInstance {
+            room_id,
+            terrain_id: 0,
+            has_thing: false,
+            direction: None,
+            initial_health: 100,
+            coordinates: coordinates.to_vec(),
+            owner_id,
+            health: 100,
+            max_health: 100,
+            destroyed: false,
+            wall_sections: Vec::new(),
+        });
+    }
+
+    /// Схема существа 32 (`cornered(3, 2, 4)`) в углу (20, 20):
+    /// логова по углам, укладочная — крестом.
+    fn build_firefly_layout(world: &mut World, owner_id: u8) {
+        for point in [(20, 20), (22, 20), (20, 22), (22, 22)] {
+            push_room(world, 2, owner_id, &[point]);
+        }
+        push_room(
+            world,
+            4,
+            owner_id,
+            &[(21, 20), (20, 21), (21, 21), (22, 21), (21, 22)],
+        );
+    }
+
+    /// Добавить определение уникального существа 32 в каталог фикстуры.
+    fn add_unique32(kwd: &mut KwdFile) {
+        kwd.creatures.as_mut().expect("creatures").insert(
+            32,
+            creature(
+                32,
+                creature_flag::IS_UNIQUE | creature_flag::AVAILABLE_VIA_PORTAL,
+                Attraction::default(),
+            ),
+        );
+    }
+
+    #[test]
+    fn unique_layout_level_gate_is_skirmish_and_multiplayer_only() {
+        let (mut kwd, _world) = fixture(false);
+        assert!(!is_unique_layout_level(&kwd), "кампания: без флагов — нет");
+        kwd.level.as_mut().expect("level").lvl_flags = lev_flag::IS_SKIRMISH_LEVEL;
+        assert!(is_unique_layout_level(&kwd));
+        kwd.level.as_mut().expect("level").lvl_flags = lev_flag::IS_MULTIPLAYER_LEVEL;
+        assert!(is_unique_layout_level(&kwd));
+        kwd.level.as_mut().expect("level").lvl_flags = lev_flag::HEART_MAKES_GEM;
+        assert!(!is_unique_layout_level(&kwd), "прочие флаги гейтом не являются");
+    }
+
+    #[test]
+    fn unique_layout_calls_once_and_can_does_not_consume() {
+        let (mut kwd, mut world) = fixture(false);
+        add_unique32(&mut kwd);
+        build_firefly_layout(&mut world, OWNER);
+
+        assert!(world.can_choose_unique_creature(&kwd, OWNER));
+        assert!(world.can_choose_unique_creature(&kwd, OWNER), "подготовка не потребляет");
+        assert_eq!(world.choose_unique_creature(&kwd, OWNER), Some(32));
+        assert_eq!(world.choose_unique_creature(&kwd, OWNER), None, "один раз за уровень");
+        assert!(!world.can_choose_unique_creature(&kwd, OWNER));
+        assert!(world
+            .creature_spawn
+            .unique_claimed
+            .contains(&(OWNER, 32)));
+    }
+
+    #[test]
+    fn unique_layout_incomplete_calls_nobody() {
+        let (mut kwd, mut world) = fixture(false);
+        add_unique32(&mut kwd);
+        // Нет углового логова (22, 22) — схема не построена.
+        for point in [(20, 20), (22, 20), (20, 22)] {
+            push_room(&mut world, 2, OWNER, &[point]);
+        }
+        push_room(
+            &mut world,
+            4,
+            OWNER,
+            &[(21, 20), (20, 21), (21, 21), (22, 21), (21, 22)],
+        );
+        assert!(!world.can_choose_unique_creature(&kwd, OWNER));
+        assert_eq!(world.choose_unique_creature(&kwd, OWNER), None);
+    }
+
+    #[test]
+    fn unique_layout_needs_the_keepers_own_central_room() {
+        let (mut kwd, mut world) = fixture(false);
+        add_unique32(&mut kwd);
+        // Вся схема чужая (игрок 9): типы комнат совпадут, но центральные
+        // комнаты не свои — хранителю OWNER никто не приходит.
+        build_firefly_layout(&mut world, 9);
+        assert_eq!(world.choose_unique_creature(&kwd, OWNER), None);
+        assert_eq!(world.choose_unique_creature(&kwd, 9), Some(32));
+    }
+
+    #[test]
+    fn portal_calls_unique_before_ordinary_creature() {
+        let (mut kwd, mut world) = fixture(false);
+        kwd.level.as_mut().expect("level").lvl_flags |= lev_flag::IS_SKIRMISH_LEVEL;
+        add_unique32(&mut kwd);
+        build_firefly_layout(&mut world, OWNER);
+        let mut rng = JavaRandom::new(1);
+        world.game_time = 0.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        // Цикл 0 как в обычном тесте портала: приходит уникальное, не тип 2.
+        world.game_time = 10.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert_eq!(count(&world, 32), 1);
+        assert_eq!(count(&world, 2), 0);
+        // Следующий цикл (10 + 1²): уникальное уже было, приходит обычное.
+        world.game_time = 21.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert_eq!(count(&world, 32), 1);
+        assert_eq!(count(&world, 2), 1);
     }
 
     #[test]

@@ -463,10 +463,48 @@ impl World {
         let idle = if stopped { creature.worker_motionless.unwrap_or(0.0) + tpf } else { 0.0 };
         creature.worker_motionless = Some(idle);
         let owner = creature.owner_id;
+        let def_id = creature.creature_id;
         self.pick_up_loose_gold(kwd, id, feet);
 
-        // `WORK.update` и `IDLE.update` начинаются с `shouldFleeOrAttack`
-        if self.check_surroundings(kwd, id) {
+        // `WORK.update` и `IDLE.update` начинаются с `shouldFleeOrAttack`.
+        // Автомат рабочего ведёт `tick_digger`, а не `tick_researcher`,
+        // поэтому боевые состояния исполняются здесь же, как в
+        // `tick_researcher`. Обращение нейтральных прежним вызовом
+        // `check_surroundings` сохранено явным флагом: оно по-прежнему
+        // снимает задачу и ставит рабочего в очередь безработных в этом
+        // же такте, если бой/бегство не выбраны (`should_flee_or_attack`
+        // внутри повторно проверит окрестности, уже без нейтральных).
+        // `clear_tasks` рабочие задачи не знает, поэтому копание,
+        // перевозку и сдачу золота при выходе из работы снимаем вручную,
+        // как `WORK.exit`/`FIGHT.enter`/`FLEE.enter` (`unassingCurrentTask`);
+        // отпущенный груз подберёт `tick_hauling`.
+        if let Some(def) = kwd.creatures.as_ref().and_then(|defs| defs.get(&def_id)) {
+            match self.creatures[id.0].ai_state {
+                Some(
+                    super::AiState::Fight
+                    | super::AiState::Flee
+                    | super::AiState::BackOff
+                    | super::AiState::CastSpell
+                    | super::AiState::MeleeAttack,
+                ) => return self.tick_worker_combat(kwd, id, def, time, rng),
+                _ => {
+                    let converted = self.check_surroundings(kwd, id);
+                    if self.should_flee_or_attack(kwd, id, def, time, rng) {
+                        self.creatures[id.0].dig_work = None;
+                        self.creatures[id.0].haul_work = None;
+                        self.gold_work.remove(&id);
+                        self.sync_worker_ai_state(id, time);
+                        return None;
+                    }
+                    if converted {
+                        self.creatures[id.0].dig_work = None;
+                        self.creatures[id.0].haul_work = None;
+                        self.gold_work.remove(&id);
+                        return Some(WorkRequest::Enter);
+                    }
+                }
+            }
+        } else if self.check_surroundings(kwd, id) {
             self.creatures[id.0].dig_work = None;
             self.creatures[id.0].haul_work = None;
             self.gold_work.remove(&id);
@@ -649,6 +687,61 @@ impl World {
             }
         }
         self.creatures[id.0].dig_work = Some(work);
+        None
+    }
+
+    /// Запись `CreatureAi` в конце такта — хвост `tick_researcher`:
+    /// смена внутри такта сдвигает время входа только при новом итоге.
+    fn sync_worker_ai_state(&mut self, id: WorldCreatureId, time: f64) {
+        let creature = &mut self.creatures[id.0];
+        if creature.recorded_state != creature.ai_state {
+            creature.recorded_state = creature.ai_state;
+            creature.state_started_at = time;
+        }
+    }
+
+    /// Такт рабочего в боевом состоянии — диспетчер `tick_researcher`
+    /// для `FIGHT`/`FLEE`/`BACK_OFF`/`MELEE_ATTACK`. Если бой в этом такте
+    /// кончился, переход в `IDLE` у боевого обновления проходит через
+    /// `idle_enter` не-рабочего (он ищет еду/сон/работу не-рабочего), поэтому
+    /// не-рабочие задачи снимаем и возвращаем рабочего в очередь
+    /// безработных, где ему выберут работу копания/перевозки.
+    fn tick_worker_combat(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) -> Option<WorkRequest> {
+        self.creatures[id.0].dig_work = None;
+        self.creatures[id.0].haul_work = None;
+        self.gold_work.remove(&id);
+        match self.creatures[id.0].ai_state {
+            Some(super::AiState::Fight) => self.fight_update(kwd, id, def, time, rng),
+            Some(super::AiState::Flee) => self.flee_update(kwd, id, def, time, rng),
+            Some(super::AiState::BackOff) => self.back_off_update(kwd, id, def, time, rng),
+            Some(super::AiState::CastSpell) => self.cast_spell_update(kwd, id, def, time, rng),
+            Some(super::AiState::MeleeAttack) => self.melee_attack_update(kwd, id, def, time, rng),
+            _ => {}
+        }
+        let in_combat = matches!(
+            self.creatures[id.0].ai_state,
+            Some(
+                super::AiState::Fight
+                | super::AiState::Flee
+                | super::AiState::BackOff
+                | super::AiState::CastSpell
+                | super::AiState::MeleeAttack
+            )
+        );
+        if !in_combat {
+            self.creatures[id.0].clear_tasks();
+            self.creatures[id.0].ai_state = Some(super::AiState::Idle);
+            self.sync_worker_ai_state(id, time);
+            return Some(WorkRequest::Enter);
+        }
+        self.sync_worker_ai_state(id, time);
         None
     }
 
@@ -1328,7 +1421,7 @@ impl World {
                 .values()
                 .filter(|stored| stored.room_index == index as u32)
                 .count() as i32;
-            if stored >= super::graveyard::corpse_capacity(room) {
+            if stored >= self.corpse_capacity_for_room(room) {
                 continue;
             }
             if let Some(nearest) = room.coordinates.iter().map(|&t| distance(start, t)).min() {
@@ -1609,7 +1702,7 @@ mod tests {
     use ok_assets::kwd::catalog::{room_flag, Room, TileConstruction};
     use ok_assets::kwd::creatures::{creature_flag, Creature, CreatureAttributes};
     use ok_assets::kwd::terrain::{terrain_flag, Terrain};
-    use ok_assets::kwd::things::{CreatureThing, KeeperCreature, Thing};
+    use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
     use ok_assets::kwd::variables::{MiscType, MiscVariable};
     use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
 
@@ -2030,5 +2123,130 @@ mod tests {
         assert_eq!(world.creatures[corpse.0].hauled_by, None);
         world.tick_graveyard(&kwd);
         assert!(world.stored_corpses.contains_key(&corpse));
+    }
+
+    /// Фикстура боевого такта: рабочий (1,1) и враг игрока 4 на (2,1),
+    /// чувства вида расширены до 5 тайлов, существа не `Peaceful`.
+    /// У `fighter` вид — боец (`fight_style = 1` до спавна).
+    fn enemy_fixture(fighter: bool) -> (KwdFile, World) {
+        let mut kwd = fixture();
+        let def = kwd
+            .creatures
+            .as_mut()
+            .and_then(|defs| defs.get_mut(&1))
+            .expect("worker def");
+        def.attributes.distance_can_see = 5.0;
+        def.attributes.distance_can_hear = 5.0;
+        if fighter {
+            def.fight_style = 1;
+        }
+        let things = kwd.things.as_mut().expect("things");
+        if let Some(Thing::KeeperCreature(worker)) = things.first_mut() {
+            worker.base.flags = thing_creature_flag::WILL_FIGHT;
+        }
+        things.push(Thing::KeeperCreature(KeeperCreature {
+            player_id: 4,
+            base: CreatureThing {
+                creature_id: 1,
+                pos_x: 2,
+                pos_y: 1,
+                level: 1,
+                initial_health: 100,
+                flags: thing_creature_flag::WILL_FIGHT,
+                ..CreatureThing::default()
+            },
+            ..KeeperCreature::default()
+        }));
+        let world = World::new(&kwd, &[PLAYER, 4]).expect("world");
+        (kwd, world)
+    }
+
+    /// Рабочий в (1,1) с назначенным копанием скалы (1,0): тайл отмечен,
+    /// сторона работы — тайл самого рабочего.
+    fn digging_imp(world: &mut World) -> WorldCreatureId {
+        let id = WorldCreatureId(0);
+        world.tile_mut(1, 0).expect("dig tile").set_selected(true, PLAYER);
+        world.creatures[id.0].dig_work = Some(super::test_work((1, 0)));
+        id
+    }
+
+    /// `WORK.update` начинается с `shouldFleeOrAttack`: копающий боец с
+    /// врагом в пределах чувств переходит в `FIGHT`, копание и перевозка
+    /// снимаются, запроса в очередь безработных нет.
+    #[test]
+    fn digging_fighter_imp_fights_enemy_in_sense_range() {
+        let (kwd, mut world) = enemy_fixture(true);
+        let id = digging_imp(&mut world);
+        let enemy = WorldCreatureId(1);
+        world.creatures[id.0].haul_work = Some(HaulWork::Corpse {
+            corpse: enemy,
+            spot: None,
+            phase: HaulPhase::Fetch,
+        });
+        let mut rng = JavaRandom::new(0);
+
+        let request = world.tick_digger(&kwd, id, 1.0, 1.0 / 30.0, &mut rng);
+
+        assert_eq!(request, None);
+        assert_eq!(
+            world.creatures[id.0].ai_state,
+            Some(super::super::AiState::Fight)
+        );
+        assert_eq!(
+            world.creatures[id.0].recorded_state,
+            Some(super::super::AiState::Fight)
+        );
+        assert!(world.creatures[id.0].dig_work.is_none());
+        assert!(world.creatures[id.0].haul_work.is_none());
+    }
+
+    /// Не-боец с угрозой выше страха (`Threat` атакующего врага) вместо
+    /// копания переходит в `FLEE` и теряет задачу копания.
+    #[test]
+    fn digging_non_fighter_imp_flees_attacking_enemy() {
+        let (kwd, mut world) = enemy_fixture(false);
+        let id = digging_imp(&mut world);
+        let enemy = WorldCreatureId(1);
+        world.creatures[enemy.0].threat = 100;
+        world.creatures[enemy.0].attack_target = Some(id);
+        let mut rng = JavaRandom::new(0);
+
+        let request = world.tick_digger(&kwd, id, 1.0, 1.0 / 30.0, &mut rng);
+
+        assert_eq!(request, None);
+        assert_eq!(
+            world.creatures[id.0].ai_state,
+            Some(super::super::AiState::Flee)
+        );
+        assert_eq!(
+            world.creatures[id.0].recorded_state,
+            Some(super::super::AiState::Flee)
+        );
+        assert!(world.creatures[id.0].dig_work.is_none());
+    }
+
+    /// Без врагов проверка боя/бегства ничего не меняет: назначенный
+    /// рабочий в этом же такте исполняет первый удар по тайлу.
+    #[test]
+    fn digging_imp_without_enemies_keeps_digging() {
+        let kwd = fixture();
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let id = digging_imp(&mut world);
+        let mut rng = JavaRandom::new(0);
+
+        let request = world.tick_digger(&kwd, id, 1.0, 1.0 / 30.0, &mut rng);
+
+        assert_eq!(request, None);
+        assert_ne!(
+            world.creatures[id.0].ai_state,
+            Some(super::super::AiState::Fight)
+        );
+        assert_ne!(
+            world.creatures[id.0].ai_state,
+            Some(super::super::AiState::Flee)
+        );
+        let work = world.creatures[id.0].dig_work.expect("digging continues");
+        assert_eq!(work.tile, (1, 0));
+        assert!(work.elapsed.is_some());
     }
 }

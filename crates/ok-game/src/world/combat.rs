@@ -609,9 +609,10 @@ impl World {
                 && position_tile(creature.pose.position) == position_tile(self.creatures[target.0].pose.position))
     }
 
-    /// `isWithinAttackDistance`: без заклинаний это дальность ближнего боя.
-    pub(super) fn is_within_attack_distance(&self, id: WorldCreatureId, target: WorldCreatureId) -> bool {
-        self.is_in_range(id, self.creatures[id.0].melee.range, target)
+    /// `isWithinAttackDistance`: с заклинаниями дальность считается по
+    /// готовым атакующим заклинаниям (`creature_spells.rs`).
+    pub(super) fn is_within_attack_distance(&self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, target: WorldCreatureId, time: f64) -> bool {
+        self.is_within_attack_distance_with_spells(kwd, id, def, target, time)
     }
 
     /// `hasPathToEntity`.
@@ -636,6 +637,9 @@ impl World {
     /// новая цель — ближайший враг, а если бойцов среди замеченных врагов
     /// нет — Сердце врага ближе этой цели (или любое достижимое без неё).
     pub(super) fn get_attack_target(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature) -> Option<FightTarget> {
+        if self.creatures[id.0].combat_pit_fighter {
+            return self.combat_pit_opponent(kwd, id).map(FightTarget::Creature);
+        }
         let peaceful = self.creatures[id.0].peaceful;
         let heart_target = self.creatures[id.0].heart_attack_target;
         let current_target = self.creatures[id.0].attack_target;
@@ -658,7 +662,7 @@ impl World {
                 || (self.is_fleeing(target) && !horny)
                 || self.creatures[target.0].invisible.is_some()
                 || !self.is_enemy(kwd, id, enemy)
-                || self.is_unreachable(kwd, id, target))
+                || self.is_unreachable(kwd, id, def, target))
         });
         if let Some(target) = keep {
             self.creatures[id.0].heart_attack_target = None;
@@ -813,9 +817,9 @@ impl World {
     }
 
     /// `isUnreachable`.
-    fn is_unreachable(&self, kwd: &KwdFile, id: WorldCreatureId, target: WorldCreatureId) -> bool {
+    fn is_unreachable(&self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, target: WorldCreatureId) -> bool {
         self.creatures[id.0].navigation().is_none()
-            && !self.is_within_attack_distance(id, target)
+            && !self.is_within_attack_distance(kwd, id, def, target, self.game_time)
             && !self.has_path_to(kwd, id, target)
     }
 
@@ -867,7 +871,7 @@ impl World {
                     || (fighters_only && self.creatures[other.0].worker))
                 && self.is_noticed(kwd, id, def, other)
                 && self.has_room_for_attacker(id, other)
-                && (self.has_path_to(kwd, id, other) || self.is_within_attack_distance(id, other)))
+                && (self.has_path_to(kwd, id, other) || self.is_within_attack_distance(kwd, id, def, other, self.game_time)))
             {
                 continue;
             }
@@ -1270,13 +1274,19 @@ impl World {
             self.change_state(kwd, id, def, AiState::Idle, time, rng);
             return;
         };
+        if self.withdraw_to_hero_lair(kwd, id, def) {
+            return;
+        }
         if self.is_scared(kwd, id) {
             self.change_state(kwd, id, def, AiState::BackOff, time, rng);
             return;
         }
+        if self.creature_cast_support_spell(kwd, id, def, time, rng) {
+            return;
+        }
         match target {
             FightTarget::Creature(enemy) => {
-                if self.is_within_attack_distance(id, enemy) {
+                if self.is_within_attack_distance(kwd, id, def, enemy, time) {
                     self.creatures[id.0].stop_navigation();
                     self.execute_attack(kwd, id, def, target, time, rng);
                 } else {
@@ -1429,7 +1439,13 @@ impl World {
             FightTarget::Creature(enemy) => self.is_in_range(id, melee.range, enemy),
             FightTarget::Heart(heart) => self.is_within_heart_attack_distance(id, heart),
         };
-        if !in_reach || !is_attack_recharged(&melee, time) {
+        if !in_reach {
+            if let FightTarget::Creature(enemy) = target {
+                self.creature_cast_attack_spell(kwd, id, def, enemy, time, rng);
+            }
+            return;
+        }
+        if !is_attack_recharged(&melee, time) {
             return;
         }
         let random_swipe = def.animation(animation_type::MELEE_ATTACK).is_some_and(|melee| melee.flags & art_resource_flag::RANDOM_SWIPE != 0)

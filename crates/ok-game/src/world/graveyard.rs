@@ -18,11 +18,15 @@
 //!   уровня за владельцем у склепа (`OBJECT_CRYPT_ID = 75`) или в центре
 //!   комнаты; событие `GRAVEYARD_VAMPIRE_RISEN` публикуется только при
 //!   успешном спавне.
-//! - Склепы (`GraveyardController.constructObjects`) не портированы, поэтому
-//!   в мире их нет, а вместимость считается как «окружённые тайлы» минус
-//!   `tileCount / TILES_PER_CRYPT`; точная раскладка склепов — TODO.
+//! - Склепы расставляет `construct_one_graveyard_crypts` (порт
+//!   `GraveyardController.constructObjects`): `tileCount / TILES_PER_CRYPT`
+//!   объектов 75 на случайных тайлах, у каждого из которых все восемь
+//!   соседей — тайлы Кладбища и нет склепов-соседей; звонок из
+//!   `World::construct_room_objects` добавляет координатор. Вместимость —
+//!   окружённые тайлы минус размещённые склепы; до их размещения — оценка
+//!   `tileCount / TILES_PER_CRYPT`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ok_assets::kwd::creatures::creature_flag;
 use ok_assets::kwd::variables::MiscType;
@@ -30,8 +34,9 @@ use ok_assets::kwd::KwdFile;
 
 use super::events::{GameEvent, GameEventType};
 use super::pay::misc_value;
-use super::{CreatureCondition, RoomInstance, World, WorldCreatureId};
+use super::{CreatureCondition, RoomInstance, RoomMatrix, World, WorldCreatureId, WorldObject};
 use crate::movement::position_tile;
+use crate::navigation::JavaRandom;
 
 /// `GraveyardController.TILES_PER_CRYPT`.
 const TILES_PER_CRYPT: usize = 10;
@@ -56,13 +61,62 @@ pub(super) fn is_graveyard_room(kwd: &KwdFile, room: &RoomInstance) -> bool {
         .is_some_and(|definition| definition.name.eq_ignore_ascii_case("Graveyard"))
 }
 
-/// `RoomCorpseControl.getMaxCapacity`: тайлы, окружённые Кладбищем, минус
-/// склепы (`getCryptCount`). Склепы в порте не расставляются, поэтому их
-/// число — только оценка `tileCount / TILES_PER_CRYPT`.
+/// `GraveyardController.getCryptCount`: один склеп на каждые 10 тайлов.
+fn crypt_count(tile_count: usize) -> usize {
+    tile_count / TILES_PER_CRYPT
+}
+
+/// Оценка вместимости до расстановки склепов (комнаты, загруженные до
+/// вызова `construct_one_graveyard_crypts`): окружённые тайлы минус
+/// оценка `tileCount / TILES_PER_CRYPT`. После расстановки фактическую
+/// вместимость считает `World::corpse_capacity_for_room`; этот запасной
+/// вариант также использует назначение тел в `dig_work`.
 pub(super) fn corpse_capacity(room: &RoomInstance) -> i32 {
     let accessible = room.inside_coordinates().len() as i32;
-    let crypts = (room.coordinates.len() / TILES_PER_CRYPT) as i32;
+    let crypts = crypt_count(room.coordinates.len()) as i32;
     accessible.saturating_sub(crypts).max(0)
+}
+
+/// Порт `GraveyardController.isCryptTile`: сам тайл и все восемь соседей —
+/// тайлы комнаты, и ни один из них не занят уже выбранным склепом.
+fn is_crypt_tile(matrix: &RoomMatrix, crypts: &[(i32, i32)], x: i32, y: i32) -> bool {
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            let neighbour = (x + dx, y + dy);
+            if !matrix.at(neighbour.0, neighbour.1) || crypts.contains(&neighbour) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Порт `GraveyardController.chooseCryptTiles`: кандидатов пересобирают
+/// после каждого выбора (порядок — `x` внешний, `y` внутренний, как в
+/// `boolean[][] map[x][y]`), пока хватает подходящих тайлов.
+fn choose_crypt_tiles(
+    matrix: &RoomMatrix,
+    count: usize,
+    rng: &mut JavaRandom,
+) -> Vec<(i32, i32)> {
+    let mut crypts = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut candidates = Vec::new();
+        for x in 0..matrix.width() {
+            for y in 0..matrix.height() {
+                let (x, y) = (x as i32, y as i32);
+                if is_crypt_tile(matrix, &crypts, x, y) {
+                    candidates.push((x, y));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        let pick = candidates[rng.next_int(candidates.len() as u32) as usize];
+        crypts.push(pick);
+    }
+    crypts
 }
 
 impl World {
@@ -175,7 +229,7 @@ impl World {
                     && !room.destroyed
                     && is_graveyard_room(kwd, room)
             })
-            .map(corpse_capacity)
+            .map(|room| self.corpse_capacity_for_room(room))
             .sum();
 
         let definitions = kwd.creatures.as_ref();
@@ -199,13 +253,80 @@ impl World {
         vampires >= max_vampires
     }
 
+    /// Фактическая вместимость под тела: порт
+    /// `AbstractRoomObjectControl.calculateMaxCapacity` для
+    /// `RoomCorpseControl` из `GraveyardController.construct` — тайлы,
+    /// окружённые Кладбищем, минус тайлы размещённых склепов. Пока склепы
+    /// не расставлены, запасной вариант — оценка `corpse_capacity`.
+    pub(super) fn corpse_capacity_for_room(&self, room: &RoomInstance) -> i32 {
+        let crypts = self.crypt_tiles(room);
+        if crypts.is_empty() {
+            return corpse_capacity(room);
+        }
+        let inside = room.inside_coordinates();
+        let excluded = crypts.iter().filter(|tile| inside.contains(tile)).count() as i32;
+        (inside.len() as i32).saturating_sub(excluded).max(0)
+    }
+
+    /// Порт `GraveyardController.constructObjects` для одной комнаты:
+    /// `tileCount / TILES_PER_CRYPT` склепов (`OBJECT_CRYPT_ID`) на тайлах
+    /// из `chooseCryptTiles`. Идемпотентно: если в комнате уже есть склеп —
+    /// выход. В Java выбор идёт незасеянным статическим `Random`; постройка
+    /// комнат в порте детерминирована, поэтому локальный генератор сеется
+    /// от левого верхнего угла комнаты.
+    pub(super) fn construct_one_graveyard_crypts(&mut self, kwd: &KwdFile, room_index: u32) {
+        let Some(room) = self.rooms.get(room_index as usize).cloned() else {
+            return;
+        };
+        if room.destroyed || !is_graveyard_room(kwd, &room) {
+            return;
+        }
+        if !self.crypt_positions(&room).is_empty() {
+            return;
+        }
+        let Some(matrix) = room.matrix() else {
+            return;
+        };
+        let count = crypt_count(room.coordinates.len());
+        if count == 0 {
+            return;
+        }
+        let seed = (i64::from(matrix.start_x) << 16) ^ i64::from(matrix.start_y);
+        let mut rng = JavaRandom::new(seed);
+        for (mx, my) in choose_crypt_tiles(&matrix, count, &mut rng) {
+            let tile = (
+                (matrix.start_x + mx) as u16,
+                (matrix.start_y + my) as u16,
+            );
+            self.push_object(WorldObject {
+                object_id: OBJECT_CRYPT_ID,
+                owner_id: room.owner_id,
+                position: [
+                    f32::from(tile.0),
+                    super::object_position_y(OBJECT_CRYPT_ID),
+                    f32::from(tile.1),
+                ],
+                rotation: 0.0,
+                additional_mesh: None,
+                library_item: None,
+                loose_gold: None,
+                health: super::object_health(kwd, OBJECT_CRYPT_ID),
+                damage: 0,
+                regeneration: super::object_regeneration(kwd, OBJECT_CRYPT_ID),
+                regeneration_time: None,
+                decay: None,
+            });
+        }
+    }
+
     /// Порт `GraveyardSystem.raiseVampire`: `spawnCreature(createdCreatureId,
     /// ownerId, 1, location, SpawnType.PLACE)` и событие только при успехе.
     ///
-    /// Java берёт случайный склеп (`OBJECT_CRYPT_ID = 75`), иначе центр
-    /// комнаты. Склепы в порте не расставляются (`constructObjects` — TODO),
-    /// поэтому на практике используется центр; для нескольких склепов
-    /// выбирается первый, чтобы не добавлять RNG в `GraveyardSystem`.
+    /// Java берёт случайный склеп (`OBJECT_CRYPT_ID = 75`,
+    /// `Utils.getRandomItem`), иначе центр комнаты. В цепочке
+    /// `GraveyardSystem` нет генератора игры, поэтому броски — из
+    /// `fast_math` (порт статических генераторов мира; одиночный склеп
+    /// броска не тратит, как `getRandomItem`).
     fn raise_vampire(&mut self, kwd: &KwdFile, room_index: u32) {
         let Some(room) = self.rooms.get(room_index as usize) else {
             return;
@@ -224,16 +345,24 @@ impl World {
         let owner_id = room.owner_id;
         let room_id = room.room_id;
         let center = room.center();
-        let location = self.crypt_position(room).or_else(|| {
+        let crypts = self.crypt_positions(room);
+        let tile = center
+            .and_then(|(x, y)| Some((u16::try_from(x).ok()?, u16::try_from(y).ok()?)))
+            .or_else(|| room.coordinates.first().copied());
+        let crypt_location = if crypts.is_empty() {
+            None
+        } else if crypts.len() == 1 {
+            Some(crypts[0])
+        } else {
+            Some(crypts[self.fast_math.next_int(crypts.len() as u32) as usize])
+        };
+        let location = crypt_location.or_else(|| {
             let (x, y) = center?;
             Some([x as f32, y as f32])
         });
         let Some(location) = location else {
             return;
         };
-        let tile = center
-            .and_then(|(x, y)| Some((u16::try_from(x).ok()?, u16::try_from(y).ok()?)))
-            .or_else(|| room.coordinates.first().copied());
 
         if self
             .spawn_creature(kwd, creature_id, owner_id, location, 1)
@@ -247,17 +376,31 @@ impl World {
         }
     }
 
-    /// Склеп (`OBJECT_CRYPT_ID`) на тайле этой Кладбища, если он есть.
-    fn crypt_position(&self, room: &RoomInstance) -> Option<[f32; 2]> {
-        self.objects().find_map(|(_, object)| {
+    /// Позиции всех склепов (`OBJECT_CRYPT_ID`) на тайлах этой Кладбища,
+    /// по одному на тайл, в порядке создания объектов.
+    fn crypt_positions(&self, room: &RoomInstance) -> Vec<[f32; 2]> {
+        let mut seen: HashSet<(u16, u16)> = HashSet::new();
+        let mut positions = Vec::new();
+        for (_, object) in self.objects() {
             if object.object_id != OBJECT_CRYPT_ID {
-                return None;
+                continue;
             }
-            let tile = position_tile([object.position[0], object.position[2]])?;
-            room.coordinates
-                .contains(&tile)
-                .then_some([object.position[0], object.position[2]])
-        })
+            let Some(tile) = position_tile([object.position[0], object.position[2]]) else {
+                continue;
+            };
+            if room.coordinates.contains(&tile) && seen.insert(tile) {
+                positions.push([object.position[0], object.position[2]]);
+            }
+        }
+        positions
+    }
+
+    /// Тайлы всех склепов этой Кладбища (см. `crypt_positions`).
+    fn crypt_tiles(&self, room: &RoomInstance) -> Vec<(u16, u16)> {
+        self.crypt_positions(room)
+            .iter()
+            .filter_map(|position| position_tile(*position))
+            .collect()
     }
 
     /// Порт компонента `GraveyardDecompose` для комнаты (0 — не Кладбище).
@@ -589,5 +732,114 @@ mod tests {
 
         assert_eq!(world.graveyard_decompose(0), 0);
         assert!(world.take_game_events().is_empty());
+    }
+
+    fn crypt_tiles_in_world(world: &World) -> Vec<(u16, u16)> {
+        let mut tiles: Vec<(u16, u16)> = world
+            .objects()
+            .filter(|(_, object)| object.object_id == OBJECT_CRYPT_ID)
+            .filter_map(|(_, object)| {
+                crate::movement::position_tile([object.position[0], object.position[2]])
+            })
+            .collect();
+        tiles.sort_unstable();
+        tiles
+    }
+
+    /// Кладбище 5×5: 25 тайлов — 2 склепа по правилу Java (все соседи —
+    /// тайлы комнаты, без склепов-соседей); повторный вызов ничего не
+    /// добавляет.
+    #[test]
+    fn construct_places_crypts_on_expected_tiles_5x5() {
+        let grave: Vec<(u16, u16)> =
+            (0..5).flat_map(|y| (0..5).map(move |x| (x, y))).collect();
+        let (kwd, mut world) = fixture(5, 5, &grave, vec![], 5.0);
+
+        world.construct_one_graveyard_crypts(&kwd, 0);
+        world.construct_one_graveyard_crypts(&kwd, 0);
+
+        let crypts: Vec<([f32; 3], u8)> = world
+            .objects()
+            .filter(|(_, object)| object.object_id == OBJECT_CRYPT_ID)
+            .map(|(_, object)| (object.position, object.owner_id))
+            .collect();
+        assert_eq!(crypts.len(), 2, "25 / 10 = 2 склепа, без дублей");
+        let tiles = crypt_tiles_in_world(&world);
+        assert_eq!(tiles, vec![(2, 3), (3, 1)]);
+        assert!(crypts.iter().all(|(_, owner)| *owner == OWNER));
+        assert!(
+            crypts
+                .iter()
+                .all(|(position, _)| position[1] == super::super::object_position_y(75))
+        );
+        let inside = world.rooms[0].inside_coordinates();
+        assert!(tiles.iter().all(|tile| inside.contains(tile)));
+        let chebyshev = (i32::from(tiles[0].0) - i32::from(tiles[1].0))
+            .abs()
+            .max((i32::from(tiles[0].1) - i32::from(tiles[1].1)).abs());
+        assert!(chebyshev > 1, "склепы не соседи: {tiles:?}");
+    }
+
+    /// Вместимость после расстановки склепов — фактическая (окружённые
+    /// тайлы минус размещённые склепы), а не оценка `tileCount / 10`.
+    #[test]
+    fn capacity_excludes_actual_crypt_tiles() {
+        let grave: Vec<(u16, u16)> =
+            (0..5).flat_map(|y| (0..5).map(move |x| (x, y))).collect();
+        let (kwd, mut world) = fixture(5, 5, &grave, vec![], 5.0);
+        let room = world.rooms[0].clone();
+        assert_eq!(corpse_capacity(&room), 7, "оценка: 9 окружённых - 25/10");
+        assert_eq!(world.corpse_capacity_for_room(&room), 7, "запасной вариант без склепов");
+
+        world.push_object(super::super::WorldObject {
+            object_id: OBJECT_CRYPT_ID,
+            owner_id: OWNER,
+            position: [2.0, super::super::object_position_y(75), 2.0],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            health: super::super::object_health(&kwd, OBJECT_CRYPT_ID),
+            damage: 0,
+            regeneration: super::super::object_regeneration(&kwd, OBJECT_CRYPT_ID),
+            regeneration_time: None,
+            decay: None,
+        });
+
+        assert_eq!(
+            world.corpse_capacity_for_room(&room),
+            8,
+            "факт: 9 окружённых - 1 размещённый склеп"
+        );
+    }
+
+    /// Вампир поднимается на случайном склепе комнаты, а не в её центре.
+    #[test]
+    fn vampire_rises_on_crypt_tile() {
+        let grave: Vec<(u16, u16)> =
+            (0..6).flat_map(|y| (0..6).map(move |x| (x, y))).collect();
+        let (kwd, mut world) = fixture(6, 6, &grave, vec![dead_body(2, 2)], 5.0);
+        world.construct_one_graveyard_crypts(&kwd, 0);
+        let crypt_tiles = crypt_tiles_in_world(&world);
+        assert!(!crypt_tiles.is_empty(), "склепы расставлены");
+
+        world.tick_graveyard(&kwd);
+        world.creatures[0].removed = true;
+        world.tick_graveyard(&kwd);
+
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::GraveyardVampireRisen);
+        let vampire = world
+            .creatures()
+            .find(|(_, creature)| creature.creature_id == VAMPIRE_CREATURE)
+            .map(|(_, creature)| creature)
+            .expect("vampire");
+        assert_ne!(vampire.pose.position, [2.0, 2.0], "не центр комнаты");
+        let tile = crate::movement::position_tile(vampire.pose.position).expect("tile");
+        assert!(
+            crypt_tiles.contains(&tile),
+            "вампир на склепе {tile:?}, склепы: {crypt_tiles:?}"
+        );
     }
 }

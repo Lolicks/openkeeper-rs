@@ -321,11 +321,10 @@ impl World {
 
     /// Порт `GameWorldController.removeRoomInstance` (Java
     /// GameWorldController.java:869-879) и `MapController.removeRoomInstances`
-    /// (MapController.java:411-438) в части Сокровищницы: хранитель теряет
-    /// вместимость и хранимое золото комнаты, тайлы больше на неё не
-    /// ссылаются, а золото рассыпается кучами. `RoomController.remove()`
-    /// (мебель комнаты) в порте не перенесён: объекты мебели остаются в мире,
-    /// как и при продаже (`sell_room`).
+    /// (MapController.java:411-438): хранитель теряет вместимость и хранимое
+    /// золото комнаты, тайлы больше на неё не ссылаются, а золото рассыпается
+    /// кучами; мебель и кровати комнаты удаляются вместе с ней
+    /// (`AbstractRoomController.removeObjects` и `RoomLairControl.destroy`).
     fn remove_room_instance(&mut self, kwd: &KwdFile, room_index: u32) {
         // `CasinoController.remove`: переключатель и колёса рулетки.
         self.remove_casino_objects(room_index);
@@ -333,8 +332,113 @@ impl World {
         self.remove_prison(room_index);
         // `RoomTortureeControl.destroy`: жертвы Пыточной на свободе.
         self.remove_torture_chamber(room_index);
+        // `AbstractRoomController.remove` (мебель пола/стен) +
+        // `RoomLairControl.destroy` (кровати логова).
+        self.remove_room_furniture_objects(kwd, room_index);
         // `removeRoomInstances` снимает `roomId` с тайлов и сигналит комнате.
         self.detach_gold_room(kwd, room_index, true);
+    }
+
+    /// Порт `AbstractRoomController.removeObjects` (Java
+    /// AbstractRoomController.java:404-420) и `RoomLairControl.destroy`
+    /// (Java RoomLairControl.java:121-126, `removeAllObjects`): мебель пола
+    /// и стен комнаты удаляется из мира вместе с комнатой, кровати логова —
+    /// тоже. Отдельных списков мебели у комнат в порте нет (кроме реестров
+    /// логова, библиотеки и инкубатора), поэтому мебель определяется как в
+    /// `room_furniture_tiles`/`furniture_at`: объект из списка `objects`
+    /// определения комнаты, стоящий на её тайле. Кучи золота и хранимые
+    /// предметы библиотеки не мебель и остаются в мире.
+    ///
+    /// Как `GameWorldController.removeLair` (Java GameWorldController.java:
+    /// 904-915): существо, чья кровать (`CreatureSleep.lairObjectId`) удалена,
+    /// теряет ссылку на неё, а задачи `ClaimLair`/`GoToSleep` этой комнаты
+    /// снимаются; без кровати `has_lair` ложно, и спящий просыпается в
+    /// `sleeping_update`. Вызывается также из продажи комнаты (`sell_room` в
+    /// `treasury.rs`), где Java сначала отделяет кровати (`detachLairs`),
+    /// а затем удаляет те, что не перевесились на оставшиеся тайлы логова.
+    pub(super) fn remove_room_furniture_objects(&mut self, kwd: &KwdFile, room_index: u32) {
+        let Some(room) = self.rooms.get(room_index as usize).cloned() else {
+            return;
+        };
+        let furniture_ids: Vec<u8> = kwd
+            .rooms_by_terrain_id
+            .as_ref()
+            .and_then(|rooms| rooms.get(&room.terrain_id))
+            .map(|def| {
+                def.objects[0..6]
+                    .iter()
+                    .copied()
+                    .filter(|&id| id != 0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let object_tile = |object: &super::WorldObject| -> Option<(u16, u16)> {
+            let (Ok(x), Ok(y)) = (
+                u16::try_from(object.position[0].round() as i32),
+                u16::try_from(object.position[2].round() as i32),
+            ) else {
+                return None;
+            };
+            Some((x, y))
+        };
+        // Кровати логова: реестр комнаты (`objectsByCoordinate`) и кровати,
+        // на которые ссылаются существа и которые стоят на тайлах комнаты.
+        let mut beds: Vec<WorldObjectId> = self
+            .lairs
+            .get(&room_index)
+            .map(|lair| lair.beds().map(|(_, bed)| bed).collect())
+            .unwrap_or_default();
+        for creature in &self.creatures {
+            if let Some(bed) = creature.sleep.and_then(|sleep| sleep.lair) {
+                if !beds.contains(&bed)
+                    && self.object(bed).is_some_and(|object| {
+                        object_tile(object).is_some_and(|tile| room.coordinates.contains(&tile))
+                    })
+                {
+                    beds.push(bed);
+                }
+            }
+        }
+        // Существа теряют кровать и задачи этого логова.
+        for creature in &mut self.creatures {
+            let bed_removed = creature.sleep.is_some_and(|sleep| {
+                sleep.lair.is_some_and(|bed| beds.contains(&bed))
+            });
+            if bed_removed {
+                if let Some(sleep) = creature.sleep.as_mut() {
+                    sleep.lair = None;
+                }
+            }
+            let work_removed = match creature.lair_work {
+                Some(super::LairWork::Claim { room: claimed, .. }) => claimed == room_index,
+                Some(super::LairWork::Sleep { tile, .. }) => {
+                    bed_removed || room.coordinates.contains(&tile)
+                }
+                None => false,
+            };
+            if work_removed {
+                creature.lair_work = None;
+            }
+        }
+        self.lairs.remove(&room_index);
+        let targets: Vec<WorldObjectId> = self
+            .objects()
+            .filter(|&(id, object)| {
+                if object.loose_gold.is_some() || object.library_item.is_some() {
+                    return false;
+                }
+                beds.contains(&id)
+                    || (furniture_ids.contains(&object.object_id)
+                        && object_tile(object)
+                            .is_some_and(|tile| room.coordinates.contains(&tile)))
+            })
+            .map(|(id, _)| id)
+            .collect();
+        for id in targets {
+            self.spinning.remove(&id);
+            self.dummy_recoils.remove(&id);
+            self.remove_object(kwd, id);
+        }
     }
 
     /// Порт `GameWorldController.restoreGoldCapacity` (Java
@@ -385,4 +489,173 @@ pub(super) fn surrounding_tiles(
         add(x + 1, y + 1); // SE
     }
     tiles
+}
+
+#[cfg(test)]
+mod tests {
+    use ok_assets::kwd::catalog::{room_flag, GameObject, Room, TileConstruction};
+    use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
+    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+    use ok_assets::kwd::things::{CreatureThing, KeeperCreature, Thing};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    use super::*;
+    use crate::world::{LairWork, WorldCreatureId, WorldObject};
+
+    const OWNER: u8 = 3;
+    const FLOOR: u8 = 1;
+    const ROCK: u8 = 3;
+    const LAIR_TERRAIN: u8 = 16;
+    const BED: u8 = 100;
+    const FURNITURE: u8 = 101;
+    const OTHER_OBJECT: u8 = 102;
+
+    fn test_terrain(terrain_id: u8, flags: u32) -> Terrain {
+        Terrain {
+            terrain_id,
+            flags,
+            destroyed_type_terrain_id: ROCK,
+            starting_health: 100,
+            max_health: 100,
+            ..Terrain::default()
+        }
+    }
+
+    /// Карта 9×6: скала по краю, Логово на (2..=4, 2..=3) с напольной мебелью
+    /// FURNITURE в определении комнаты, существо хранителя в центре логова.
+    fn fixture() -> (KwdFile, World) {
+        let lair = Room {
+            room_id: 2,
+            terrain_id: LAIR_TERRAIN,
+            tile_construction: TileConstruction::Normal,
+            flags: room_flag::PLACEABLE_ON_LAND | room_flag::BUILDABLE,
+            objects: [FURNITURE, 0, 0, 0, 0, 0, 0, 0],
+            ..Room::default()
+        };
+        let kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: 9,
+                height: 6,
+                tiles: (0..6)
+                    .flat_map(|z| {
+                        (0..9).map(move |x| {
+                            let edge = x == 0 || z == 0 || x == 8 || z == 5;
+                            let in_lair = (2..=4).contains(&x) && (2..=3).contains(&z);
+                            Tile {
+                                terrain_id: if edge {
+                                    ROCK
+                                } else if in_lair {
+                                    LAIR_TERRAIN
+                                } else {
+                                    FLOOR
+                                },
+                                player_id: OWNER,
+                                bridge: BridgeTerrainType::None,
+                                unknown: 0,
+                            }
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [
+                    (FLOOR, terrain_flag::OWNABLE),
+                    (ROCK, terrain_flag::SOLID),
+                    (LAIR_TERRAIN, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                ]
+                .map(|(terrain_id, flags)| (terrain_id, test_terrain(terrain_id, flags)))
+                .into(),
+            ),
+            rooms: Some([(2, lair.clone())].into()),
+            rooms_by_terrain_id: Some([(LAIR_TERRAIN, lair)].into()),
+            objects: Some(
+                [BED, FURNITURE, OTHER_OBJECT]
+                    .map(|object_id| {
+                        (object_id, GameObject { object_id, ..GameObject::default() })
+                    })
+                    .into(),
+            ),
+            creatures: Some(
+                [(
+                    1,
+                    Creature {
+                        creature_id: 1,
+                        lair_object_id: BED,
+                        attributes: CreatureAttributes {
+                            width: 0.75,
+                            hp: 100,
+                            speed: 2.0,
+                            time_sleep: 10,
+                            ..CreatureAttributes::default()
+                        },
+                        ..Creature::default()
+                    },
+                )]
+                .into(),
+            ),
+            things: Some(vec![Thing::KeeperCreature(KeeperCreature {
+                player_id: OWNER,
+                base: CreatureThing {
+                    creature_id: 1,
+                    pos_x: 3,
+                    pos_y: 2,
+                    level: 1,
+                    initial_health: 100,
+                    ..CreatureThing::default()
+                },
+                ..KeeperCreature::default()
+            })]),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[OWNER]).expect("world");
+        (kwd, world)
+    }
+
+    fn spawn_object(world: &mut World, object_id: u8, x: u16, y: u16) -> WorldObjectId {
+        world.push_object(WorldObject {
+            object_id,
+            owner_id: OWNER,
+            position: [f32::from(x), 0.0, f32::from(y)],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+            decay: None,
+        })
+    }
+
+    /// Разрушение комнаты через путь распада (`destroy_room_tiles`):
+    /// мебель комнаты и кровать логова удаляются из мира, существо теряет
+    /// кровать и задачу логова, прочий объект на тайле комнаты остаётся.
+    #[test]
+    fn destroying_room_removes_its_furniture_and_beds() {
+        let (kwd, mut world) = fixture();
+        let room = world.tile(3, 2).and_then(|tile| tile.room_id).expect("lair room");
+        let id = WorldCreatureId(0);
+        let bed = spawn_object(&mut world, BED, 3, 2);
+        let furniture = spawn_object(&mut world, FURNITURE, 2, 2);
+        let other = spawn_object(&mut world, OTHER_OBJECT, 3, 2);
+        world.creatures[id.0].sleep.as_mut().expect("sleep").lair = Some(bed);
+        world.creatures[id.0].lair_work = Some(LairWork::Claim {
+            room,
+            tile: (3, 2),
+            started: false,
+            executed: false,
+        });
+        assert!(world.has_lair(id));
+
+        world.destroy_room_tiles(&kwd, &[(3, 2)]);
+
+        assert!(world.object(bed).is_none(), "кровать логова удалена с комнатой");
+        assert!(world.object(furniture).is_none(), "мебель комнаты удалена с ней");
+        assert!(world.object(other).is_some(), "прочий объект — не мебель комнаты");
+        assert!(!world.has_lair(id));
+        assert_eq!(world.creatures[id.0].sleep.as_ref().expect("sleep").lair, None);
+        assert_eq!(world.creatures[id.0].lair_work, None);
+    }
 }

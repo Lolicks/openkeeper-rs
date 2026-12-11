@@ -6,11 +6,13 @@
 //! очередь (`take_game_events`), а подписчики (`GameEventListener`) получают
 //! их сразу при публикации.
 //!
-//! `GameEventType` повторяет `game/event/GameEventType.java`; единственное
-//! добавление — [`GameEventType::DoorDestroyed`]: в Java `DOOR_DESTROYED` —
-//! это условие триггера, которое опрашивает `DoorTriggerControl`, отдельного
-//! `GameEventType` там нет. В порте событие удобнее публиковать из
-//! `World::remove_door`, поэтому вариант помечен как расширение Rust.
+//! `GameEventType` повторяет `game/event/GameEventType.java` по порядку
+//! вариантов; расширения Rust стоят в конце: [`GameEventType::DoorDestroyed`]
+//! (в Java `DOOR_DESTROYED` — условие триггера, которое опрашивает
+//! `DoorTriggerControl`, отдельного `GameEventType` там нет; в порте событие
+//! удобнее публиковать из `World::remove_door`) и
+//! [`GameEventType::RoomWanted`] — наблюдаемость порта по аудиту: в Java
+//! `RoomWanted` — только внутреннее событие шины `EventBus` для ИИ.
 //!
 //! Событие адресуется либо всем (`player == None`), либо одному хранителю
 //! (`emitToPlayer` в Java).
@@ -139,6 +141,14 @@ pub enum GameEventType {
 
     /// Расширение Rust: дверь уничтожена (условие триггера `DOOR_DESTROYED`).
     DoorDestroyed,
+
+    /// Расширение Rust (наблюдаемость порта, по аудиту): существам нужна
+    /// комната. В Java `RoomWanted` — не `GameEventType`, а внутреннее
+    /// событие шины `EventBus` (`ServerEvents.ROOM_WANTED`), которое
+    /// слушает только `KeeperAiSystem`; отдельного события игроку там нет.
+    /// Здесь событие публикуется адресату-хранителю, субъект — тип
+    /// (id) комнаты, о которой просят (0, если вид просьбы не картируется).
+    RoomWanted,
 }
 
 /// Порт `GameEvent`: что случилось и с чем.
@@ -427,6 +437,22 @@ mod tests {
         );
         // Очередь по-прежнему видит все события.
         assert_eq!(bus.take().len(), 2);
+    }
+
+    #[test]
+    fn room_wanted_variant_is_addressed_to_one_player() {
+        let mut bus = GameEventBus::default();
+        let mut event = GameEvent::new(GameEventType::RoomWanted).to_player(4);
+        event.subject_kind = Some(ThingFlag::Room);
+        event.subject_id = 2;
+        bus.emit(event);
+
+        let events = bus.take();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::RoomWanted);
+        assert_eq!(events[0].player, Some(4));
+        assert_eq!(events[0].subject_kind, Some(ThingFlag::Room));
+        assert_eq!(events[0].subject_id, 2);
     }
 
     #[test]

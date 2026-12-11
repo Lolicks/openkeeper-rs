@@ -380,6 +380,7 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
         Some(AiState::MeleeAttack | AiState::TellingOff) => animation::MELEE_ATTACK,
         Some(AiState::Celebrating) => animation::HAPPY,
         Some(AiState::Dancing) => animation::DANCE,
+        Some(AiState::CastSpell) => animation::CAST_SPELL,
         // Java `getAnimation` для этих состояний отдаёт `STAND_STILL`.
         Some(
             AiState::Fight
@@ -387,6 +388,7 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
             | AiState::BackOff
             | AiState::CallToArms
             | AiState::Stunned
+            | AiState::HeroRecuperating
             | AiState::Chicken,
         ) => {
             animation::STAND_STILL

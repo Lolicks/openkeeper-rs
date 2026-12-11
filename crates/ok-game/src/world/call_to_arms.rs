@@ -58,6 +58,7 @@ const BUSY_STATES: &[AiState] = &[
     AiState::Fight,
     AiState::MeleeAttack,
     AiState::Flee,
+    AiState::CastSpell,
 ];
 
 /// Идентификатор знамени. Индексы стабильны, удалённое знамя остаётся
