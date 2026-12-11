@@ -2516,7 +2516,7 @@ impl<'a> RoomSiteFinder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ok_assets::kwd::catalog::{room_flag, Room};
+    use ok_assets::kwd::catalog::{room_flag, Room, TileConstruction};
     use ok_assets::kwd::terrain::{terrain_flag, Terrain};
     use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
 
@@ -2590,6 +2590,7 @@ mod tests {
                         room_id: 5,
                         terrain_id: 5,
                         name: "Dungeon Heart".to_string(),
+                        tile_construction: TileConstruction::FiveByFiveRotated,
                         ..Room::default()
                     },
                 )]
