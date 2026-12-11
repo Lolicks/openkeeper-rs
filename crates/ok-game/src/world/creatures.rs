@@ -191,6 +191,8 @@ pub struct WorldCreature {
     pub(super) invulnerable: Option<f64>,
     /// `Invisible.endTime`, пока невидимость действует.
     pub(super) invisible: Option<f64>,
+    /// `OnFire.endTime`, пока существо горит (эффекты пламени — U34).
+    pub(super) on_fire: Option<f64>,
     /// Компонент `SummonedReaper`, если существо вызвано заклинанием.
     pub(super) summoned_reaper: Option<SummonedReaper>,
     pub level: u8,
@@ -714,6 +716,7 @@ impl World {
                 armour: None,
                 invulnerable: None,
                 invisible: None,
+                on_fire: None,
                 summoned_reaper: None,
                 level: base.level,
                 height: attrs.height,
@@ -1482,6 +1485,34 @@ impl World {
         creature.state_started_at = self.game_time;
     }
 
+    /// Порт `CreatureController.knockDown`: сбить с ног в `FALLEN` до
+    /// подъёма (`GETTING_UP`); повторный удар перезапускает оглушение.
+    /// Без `CreatureAi` (в руке, падает, вселён) и недееспособных — no-op.
+    pub(super) fn knock_down(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+        let index = id.0;
+        {
+            let creature = &self.creatures[index];
+            if creature.removed
+                || creature.possessed_movement.is_some()
+                || creature.fall.is_some()
+                || creature.hand_carried
+                || creature.health.is_none()
+                || creature.condition != CreatureCondition::Mobile
+            {
+                return;
+            }
+        }
+        self.creatures[index].exit_state();
+        self.creatures[index].clear_tasks();
+        self.gold_work.remove(&id);
+        let fallback = self.fall_animation_seconds(kwd, index, animation_type::FALLBACK);
+        let get_up = self.fall_animation_seconds(kwd, index, animation_type::GET_UP);
+        let creature = &mut self.creatures[index];
+        creature.stop_navigation();
+        creature.fall_recovery = Some(fallback + get_up);
+        creature.falling = true;
+    }
+
     fn fall_animation_seconds(&self, kwd: &KwdFile, index: usize, animation: u8) -> f32 {
         kwd.creatures
             .as_ref()
@@ -1823,6 +1854,7 @@ impl World {
             armour: None,
             invulnerable: None,
             invisible: None,
+            on_fire: None,
             summoned_reaper: None,
             level: 1,
             height: 1.0,

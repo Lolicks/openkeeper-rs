@@ -93,6 +93,10 @@ impl World {
         // WoodenBridgeDecaySystem (GameLoopManager.java:129-132).
         self.tick_decay(kwd);
         self.tick_wooden_bridge_decay(kwd);
+        // GameLoopManager: TremorSystem третья, после Decay-систем; тревоги
+        // снимает DecaySystem выше по тому же сроку.
+        self.tick_alarms();
+        self.tick_tremors(kwd, rng);
         self.research_only = false;
         self.begin_navigation_tick();
         self.begin_gold_lookup_tick();
@@ -113,6 +117,8 @@ impl World {
         self.tick_slap(kwd, tpf);
         // HealthSystem идёт после PayDaySystem и до PlayerSpellbookSystem
         self.tick_health(kwd, time, tpf);
+        // GameLoopManager: InfernoSystem сразу после HealthSystem.
+        self.tick_infernos(kwd);
         // GameLoopManager: KeeperDefeatSystem после HealthSystem и до DeathSystem.
         self.tick_defeat(kwd, time);
         // GameLoopManager: DeathSystem после HealthSystem.

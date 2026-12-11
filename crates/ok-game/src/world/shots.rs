@@ -14,10 +14,10 @@
 //! `CREATE_CREATURE`, `CREATE_OBJECT`, `MODIFY_HEALTH`, `MODIFY_ARMOUR`,
 //! `TURNCOAT`, `DRAIN`, `INSTANTANEOUS_HIT`, `SUMMON_REAPER`, `RAISE_DEAD`,
 //! `POSSESS_CREATURE`, `FREEZE`, `POISON_SPIT`, `INVISIBLE`,
-//! `INVUNERABLE` и пустого `FEAR`; остальные процессоры Java
-//! (`LIGHTNING`, `INFERNO`, `WIND`, `ALARM`, `TREMOR`, `CHICKEN`,
-//! `SIGHT_OF_EVIL`) требуют отсутствующих в мире сущностей и систем —
-//! пока no-op, как неописанные типы у Java (только warning в лог).
+//! `INVUNERABLE`, `ALARM`, `TREMOR`, `INFERNO`, `WIND`, `LIGHTNING` и
+//! пустого `FEAR`; остальные процессоры Java (`CHICKEN`,
+//! `SIGHT_OF_EVIL`) требуют отсутствующих состояний и вида — пока no-op,
+//! как неописанные типы у Java (только warning в лог).
 //! Дочерние выстрелы поддерживаются, если id есть в каталоге `Shots.kwd`.
 //! Вода/лава: Java `ShotSystem` их не обрабатывает, здесь попадание
 //! включается флагами `HIT_WATER`/`HIT_LAVA` и оставляет
@@ -28,7 +28,8 @@ use ok_assets::kwd::catalog2::{
     shot_flag, shot_process_flag, Shot, ShotAttackCategory, ShotCollideType,
     ShotDamageType, ShotProcessType,
 };
-use ok_assets::kwd::creatures::creature_flag;
+use ok_assets::kwd::creatures::{creature_flag, creature_flag3};
+use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::KwdFile;
 
@@ -74,6 +75,50 @@ pub struct WorldShot {
     /// `Position.rotation` (`FastMath.atan2(velocity.x, velocity.z)`).
     pub rotation: f32,
 }
+
+/// Порт сущности `Alarm`: тревога хранителя на `ALARM_DURATION` секунд
+/// (`DecaySystem` снимает по сроку).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorldAlarm {
+    pub player_id: u8,
+    pub position: [f32; 3],
+    pub expires_at: f64,
+}
+
+/// Порт компонента `Tremor`: дрожание земли с `start_time` до `end_time`
+/// в радиусе `radius` тайлов от `centre` (`TremorSystem`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorldTremor {
+    pub centre: (u16, u16),
+    pub radius: i32,
+    pub start_time: f64,
+    pub end_time: f64,
+}
+
+/// Порт сущности с `InfernoArea`: горящая зона Инферно (`InfernoSystem`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorldInferno {
+    pub position: [f32; 3],
+    pub damage: i32,
+    pub radius: i32,
+    pub burns: u32,
+    pub expires_at: f64,
+}
+
+/// `ShotsController.ALARM_DURATION`: срок жизни тревоги в секундах.
+const ALARM_DURATION: f64 = 50.0;
+/// `ShotsController.ON_FIRE_TICKS`: срок горения существа в игровых тиках.
+const ON_FIRE_TICKS: f64 = 10.0;
+/// `TremorSystem.MAX_RADIUS` в тайлах.
+const TREMOR_MAX_RADIUS: i32 = 5;
+/// `TremorSystem.MAX_TREMORS`: одновременных дрожаний не больше восьми.
+const TREMOR_MAX: usize = 8;
+/// `TremorSystem.AROUND`: тайлы вокруг, по часовой от севера, свой — последним.
+const TREMOR_AROUND: [(i32, i32); 9] = [
+    (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, 0),
+];
+/// `WindShotProcessor.SPIN`: оборот существа в центре ветра за ход.
+const WIND_SPIN: f32 = core::f32::consts::TAU * 0.75;
 
 /// Точка попадания площадного урона (`EntityId` в Java).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,7 +231,7 @@ impl World {
         if let Some(target) = target {
             self.notify_shot_hit(kwd, shot_id, target);
         }
-        self.shot_hit_thing_damage(definition, &shot, target);
+        self.shot_hit_thing_damage(kwd, definition, &shot, target, false);
         self.shot_damage_area(kwd, definition, &shot);
         // `ShotsController.createShot`: `damage` затем `process`.
         self.shot_process(kwd, &shot, target);
@@ -486,8 +531,270 @@ impl World {
                     }
                 }
             }
+            Some(ShotProcessType::Alarm) => {
+                // Порт `ShotsController.raiseAlarm`: одна тревога на хранителя.
+                if !self.alarms.iter().any(|alarm| alarm.player_id == shot.owner_id) {
+                    self.alarms.push(WorldAlarm {
+                        player_id: shot.owner_id,
+                        position: shot.position,
+                        expires_at: self.game_time + ALARM_DURATION,
+                    });
+                    self.emit_game_event(
+                        GameEvent::new(GameEventType::AlarmRaised).to_player(shot.owner_id),
+                    );
+                }
+            }
+            Some(ShotProcessType::Tremor) => {
+                // Порт процессора `TREMOR`: сущность дрожания на shotData1 секунд.
+                if let Some(tile) = position_tile([shot.position[0], shot.position[2]]) {
+                    self.tremors.push(WorldTremor {
+                        centre: tile,
+                        radius: shot.shot_data2,
+                        start_time: self.game_time,
+                        end_time: self.game_time + f64::from(shot.shot_data1),
+                    });
+                }
+            }
+            Some(ShotProcessType::Inferno) => {
+                // Порт `InfernoShotProcessor`: огонь на `health` тиков выстрела.
+                let ticks_per_second =
+                    f64::from(kwd.level.as_ref().map_or(0, |level| level.ticks_per_sec));
+                self.infernos.push(WorldInferno {
+                    position: shot.position,
+                    damage: shot.shot_data1,
+                    radius: shot.shot_data2,
+                    burns: 0,
+                    expires_at: self.game_time + f64::from(definition.health) / ticks_per_second,
+                });
+            }
+            Some(ShotProcessType::Wind) => {
+                // Порт `WindShotProcessor`: крутит существ в радиусе
+                // `shotData1`, сбивает с ног, чужим наносит процент урона.
+                let radius = shot.shot_data1;
+                if radius > 0 {
+                    if let Some((cx, cy)) = position_tile([shot.position[0], shot.position[2]]) {
+                        let x0 = (i32::from(cx) - radius).max(0);
+                        let x1 = (i32::from(cx) + radius).min(i32::from(self.width));
+                        let y0 = (i32::from(cy) - radius).max(0);
+                        let y1 = (i32::from(cy) + radius).min(i32::from(self.height));
+                        let shooter = match shot.shooter {
+                            Some(ShotSource::Creature(id)) => Some(id),
+                            _ => None,
+                        };
+                        let mut blown = Vec::new();
+                        for (id, creature) in self.creatures() {
+                            let Some(tile) = position_tile(creature.pose.position) else {
+                                continue;
+                            };
+                            if Some(id) == shooter
+                                || !(x0..x1).contains(&i32::from(tile.0))
+                                || !(y0..y1).contains(&i32::from(tile.1))
+                                || creature.health.is_none()
+                            {
+                                continue;
+                            }
+                            let dx = creature.pose.position[0] - shot.position[0];
+                            let dz = creature.pose.position[1] - shot.position[2];
+                            let distance = (dx * dx + dz * dz).sqrt();
+                            if distance < radius as f32 {
+                                blown.push((id, distance));
+                            }
+                        }
+                        for (id, distance) in blown {
+                            let spin = WIND_SPIN * radius as f32 / (distance + radius as f32);
+                            self.creatures[id.0].pose.rotation -= spin;
+                            if shot.shot_data2 > 0
+                                && self.creatures[id.0].owner_id != shot.owner_id
+                            {
+                                let hp = kwd
+                                    .creatures
+                                    .as_ref()
+                                    .and_then(|defs| {
+                                        defs.get(&self.creatures[id.0].creature_id)
+                                    })
+                                    .map_or(0, |def| def.attributes.hp);
+                                let damage = ((hp as f32 * (distance + radius as f32)
+                                    / (radius * 2) as f32)
+                                    as i32)
+                                    * shot.shot_data2
+                                    / 100;
+                                self.creatures[id.0].add_damage(damage);
+                            }
+                            self.knock_down(kwd, id);
+                        }
+                    }
+                }
+            }
+            Some(ShotProcessType::Lightning) => {
+                // Порт `LightningShotProcessor`: урон как есть (вдвое на
+                // воде), иммунных не трогает, сбивает с ног не вселённых,
+                // не пленников и не Рогатого жнеца. Болт для вида (U34)
+                // не создаётся.
+                if let Some(target) = target {
+                    let strike = self.creature(target).map(|creature| {
+                        let def = kwd
+                            .creatures
+                            .as_ref()
+                            .and_then(|defs| defs.get(&creature.creature_id));
+                        let immune = def.is_some_and(|def| {
+                            def.flags3 & creature_flag3::IS_IMMUNE_TO_LIGHTNING != 0
+                        });
+                        let horny = def.is_some_and(|def| def.has_flag(creature_flag::IS_HORNY));
+                        let on_water = position_tile(creature.pose.position).is_some_and(|tile| {
+                            self.tile(tile.0, tile.1)
+                                .and_then(|tile| self.terrain(kwd, tile))
+                                .is_some_and(|terrain| terrain.has_flag(terrain_flag::WATER))
+                        });
+                        let possessed = creature.possessed_movement.is_some();
+                        let imprisoned = creature.imprisoned;
+                        (immune, horny, on_water, possessed, imprisoned)
+                    });
+                    if let Some((immune, horny, on_water, possessed, imprisoned)) = strike {
+                        if !immune {
+                            let damage = if on_water {
+                                shot.shot_data1.wrapping_mul(2)
+                            } else {
+                                shot.shot_data1
+                            };
+                            self.creatures[target.0].add_damage(damage);
+                            if !possessed && !imprisoned && !horny {
+                                self.knock_down(kwd, target);
+                            }
+                        }
+                    }
+                }
+            }
             // `FEAR` у Java пуст; остальные процессоры — см. заголовок.
             _ => {}
+        }
+    }
+
+    /// `DecaySystem`: тревоги с истёкшим `Decay` уходят из мира.
+    pub(super) fn tick_alarms(&mut self) {
+        self.alarms.retain(|alarm| alarm.expires_at > self.game_time);
+    }
+
+    /// Порт `TremorSystem.processTick`: истёкшие дрожания снимаются,
+    /// одновременно — не больше `MAX_TREMORS` (новейшие побеждают).
+    pub(super) fn tick_tremors(
+        &mut self,
+        kwd: &KwdFile,
+        rng: &mut crate::navigation::JavaRandom,
+    ) {
+        self.tremors.retain(|tremor| tremor.end_time > self.game_time);
+        if self.tremors.len() > TREMOR_MAX {
+            self.tremors
+                .sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
+            let excess = self.tremors.len() - TREMOR_MAX;
+            self.tremors.drain(..excess);
+        }
+        let tremors = self.tremors.clone();
+        for tremor in &tremors {
+            self.shake_tremor(kwd, tremor, rng);
+        }
+    }
+
+    fn shake_tremor(
+        &mut self,
+        kwd: &KwdFile,
+        tremor: &WorldTremor,
+        rng: &mut crate::navigation::JavaRandom,
+    ) {
+        let radius = tremor.radius.min(TREMOR_MAX_RADIUS);
+        if radius < 0 {
+            return;
+        }
+        let size = radius * 2 + 1;
+        let pick = rng.next_int((size * size) as u32) as i32;
+        let x = i32::from(tremor.centre.0) + pick % size - size / 2;
+        let y = i32::from(tremor.centre.1) + pick / size - size / 2;
+        let mut epicentre = None;
+        for &(dx, dy) in &TREMOR_AROUND {
+            if let (Ok(px), Ok(py)) = (u16::try_from(x + dx), u16::try_from(y + dy)) {
+                if self.tile(px, py).is_some_and(|tile| {
+                    !self
+                        .terrain(kwd, tile)
+                        .is_some_and(|terrain| terrain.has_flag(terrain_flag::SOLID))
+                }) {
+                    epicentre = Some((px, py));
+                    break;
+                }
+            }
+        }
+        let Some(epicentre) = epicentre else { return };
+        let damage_per_tile =
+            self.level_variable(MiscType::TremorDamagePerTerrainTilePerSecond.value());
+        for &(dx, dy) in &TREMOR_AROUND {
+            let (Ok(px), Ok(py)) = (
+                u16::try_from(i32::from(epicentre.0) + dx),
+                u16::try_from(i32::from(epicentre.1) + dy),
+            ) else {
+                continue;
+            };
+            let Some(tile) = self.tile(px, py).cloned() else { continue };
+            let Some(terrain) = self.terrain(kwd, &tile).cloned() else { continue };
+            let is_wall = terrain.has_flag(terrain_flag::SOLID)
+                && terrain.has_flag(terrain_flag::OWNABLE);
+            if is_wall && tile.owner_id != NEUTRAL_PLAYER_ID {
+                let half = damage_per_tile / 2;
+                let amount = if half <= 0 {
+                    half
+                } else {
+                    half + rng.next_int(half as u32) as i32
+                };
+                self.apply_terrain_damage(kwd, px, py, amount);
+            }
+        }
+    }
+
+    /// Порт `InfernoSystem.processTick`: каждый такт жжёт всех существ
+    /// в радиусе (первый ожог — только половина площади); срок — `Decay`.
+    pub(super) fn tick_infernos(&mut self, kwd: &KwdFile) {
+        self.infernos.retain(|fire| fire.expires_at > self.game_time);
+        for index in 0..self.infernos.len() {
+            let fire = self.infernos[index];
+            let mut reach_squared = (fire.radius * fire.radius) as f32;
+            if fire.burns == 0 {
+                reach_squared /= 2.0;
+            }
+            if let Some(centre) = position_tile([fire.position[0], fire.position[2]]) {
+                let mut victims = Vec::new();
+                for (id, creature) in self.creatures() {
+                    if creature.health.is_none() {
+                        continue;
+                    }
+                    let Some(tile) = position_tile(creature.pose.position) else {
+                        continue;
+                    };
+                    if (i32::from(tile.0) - i32::from(centre.0)).abs() > fire.radius
+                        || (i32::from(tile.1) - i32::from(centre.1)).abs() > fire.radius
+                    {
+                        continue;
+                    }
+                    let fireproof = kwd
+                        .creatures
+                        .as_ref()
+                        .and_then(|defs| defs.get(&creature.creature_id))
+                        .is_some_and(|def| {
+                            (def.has_flag(creature_flag::CAN_WALK_ON_LAVA)
+                                && !def.has_flag(creature_flag::CAN_FLY))
+                                || def.has_flag(creature_flag::IS_HORNY)
+                                || def.has_flag(creature_flag::ONLY_ATTACKABLE_BY_HORNY)
+                        });
+                    if fireproof {
+                        continue;
+                    }
+                    let dx = creature.pose.position[0] - fire.position[0];
+                    let dz = creature.pose.position[1] - fire.position[2];
+                    if dx * dx + dz * dz < reach_squared {
+                        victims.push(id);
+                    }
+                }
+                for id in victims {
+                    self.creatures[id.0].add_damage(fire.damage);
+                }
+            }
+            self.infernos[index].burns += 1;
         }
     }
 
@@ -563,7 +870,7 @@ impl World {
         }
         if let Some(target) = thing {
             self.create_child_shot(kwd, &shot, definition.hit_thing_shot_id, shot.position);
-            self.shot_hit_thing_damage(definition, &shot, Some(target));
+            self.shot_hit_thing_damage(kwd, definition, &shot, Some(target), true);
             // `ShotsController.hit`: `process` только с флагом
             // `HIT_COLLIDE_THING` у выстрела.
             if definition.shot_process_flags & shot_process_flag::HIT_COLLIDE_THING != 0 {
@@ -799,12 +1106,17 @@ impl World {
         None
     }
 
-    /// `ShotsController.hit`: `HIT_THING` — урон `shot_data1` цели.
+    /// `ShotsController.hit` / `damage` (`HIT_THING`): урон `shot_data1`
+    /// цели статическим `setDamage` (неуязвимость не спасает от
+    /// мгновенного выстрела). Летящий выстрел неуязвимого не ранит и не
+    /// поджигает (`hit`), мгновенный — ранит всегда (`damage`).
     fn shot_hit_thing_damage(
         &mut self,
+        kwd: &KwdFile,
         shot: &Shot,
         flight: &WorldShot,
         target: Option<WorldCreatureId>,
+        flying: bool,
     ) {
         if shot.parsed_damage_type() != Some(ShotDamageType::HitThing)
             || flight.shot_data1 <= 0
@@ -812,8 +1124,40 @@ impl World {
             return;
         }
         if let Some(target) = target {
-            self.set_damage(target, flight.shot_data1);
+            if flying {
+                if self.creatures[target.0].invulnerable.is_some() {
+                    return;
+                }
+                self.shot_set_alight(kwd, shot, target);
+            }
+            self.creatures[target.0].add_damage(flight.shot_data1);
         }
+    }
+
+    /// Порт `ShotsController.setAlight`: огненный летящий выстрел
+    /// поджигает существо с меньше чем 21 % здоровья, стоящее не на воде;
+    /// повторное попадание обновляет срок (`ON_FIRE_TICKS`).
+    fn shot_set_alight(&mut self, kwd: &KwdFile, shot: &Shot, target: WorldCreatureId) {
+        if shot.parsed_attack_category() != Some(ShotAttackCategory::Fire) {
+            return;
+        }
+        let Some(creature) = self.creature(target) else { return };
+        let Some(health) = creature.health else { return };
+        if health.maximum <= 0 || i64::from(health.current) * 100 / i64::from(health.maximum) >= 21 {
+            return;
+        }
+        let Some(tile) = position_tile(creature.pose.position) else { return };
+        let on_water = self
+            .tile(tile.0, tile.1)
+            .and_then(|tile| self.terrain(kwd, tile))
+            .is_some_and(|terrain| terrain.has_flag(terrain_flag::WATER));
+        if on_water {
+            return;
+        }
+        let ticks_per_second =
+            f64::from(kwd.level.as_ref().map_or(0, |level| level.ticks_per_sec));
+        self.creatures[target.0].on_fire =
+            Some(self.game_time + ON_FIRE_TICKS / ticks_per_second);
     }
 
     /// `ShotsController.damageArea` по `DamageType`.
@@ -855,7 +1199,8 @@ impl World {
             }
         }
         for id in hits {
-            self.set_damage(id, flight.shot_data1);
+            // `damageArea` в Java — статический `setDamage`.
+            self.creatures[id.0].add_damage(flight.shot_data1);
         }
     }
 
@@ -889,7 +1234,8 @@ impl World {
                 return;
             }
             match target {
-                AreaTarget::Creature(id) => self.set_damage(id, damage),
+                // `damageFromOrigin` в Java — статический `setDamage`.
+                AreaTarget::Creature(id) => self.creatures[id.0].add_damage(damage),
                 AreaTarget::Object(id) => {
                     self.damage_object(id, damage);
                 }
@@ -1375,6 +1721,141 @@ mod tests {
         assert_eq!(world.creature(friend).unwrap().damage(), None);
         world.set_damage(friend, -20);
         assert_eq!(world.creature(friend).unwrap().damage(), Some(-20));
+    }
+
+    /// `ALARM`: тревога одна на хранителя, событие — одно, снимается по сроку.
+    #[test]
+    fn alarm_raises_once_and_expires() {
+        use crate::world::{GameEventType, ThingFlag};
+
+        let (kwd, mut world) = world_with(5, vec![1; 5], vec![process_shot(ShotProcessType::Alarm)]);
+        world.take_game_events();
+        assert!(world.create_shot(&kwd, 1, 0, 0, PLAYER, [1.0, 1.0, 1.0], None, None));
+        assert!(world.create_shot(&kwd, 1, 0, 0, PLAYER, [2.0, 1.0, 1.0], None, None));
+        assert_eq!(world.alarms().len(), 1);
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::AlarmRaised);
+        let _ = ThingFlag::KeeperSpell;
+
+        world.game_time = 51.0;
+        world.tick_alarms();
+        assert!(world.alarms().is_empty());
+    }
+
+    /// `INFERNO`: каждый такт жжёт в радиусе, первый ожог — полрадиуса.
+    #[test]
+    fn inferno_burns_creatures_in_radius() {
+        let mut shot = process_shot(ShotProcessType::Inferno);
+        shot.health = 300;
+        let (kwd, mut world) = world_with(5, vec![1; 5], vec![shot]);
+        let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+
+        assert!(world.create_shot(&kwd, 1, 10, 2, PLAYER, [2.0, 1.0, 0.0], None, None));
+        // Первый ожог: reach² = 4/2 = 2, дистанция 1 — жжёт.
+        world.tick_infernos(&kwd);
+        world.tick_health(&kwd, 0.0, 0.0);
+        assert_eq!(world.creature(enemy).unwrap().health.unwrap().current, 90);
+        world.tick_infernos(&kwd);
+        world.tick_health(&kwd, 0.0, 0.0);
+        assert_eq!(world.creature(enemy).unwrap().health.unwrap().current, 80);
+    }
+
+    /// `WIND`: крутит, сбивает с ног и наносит процентный урон врагам.
+    #[test]
+    fn wind_spins_knocks_down_and_damages() {
+        let (mut kwd, mut world) = world_with(5, vec![1; 5], vec![process_shot(ShotProcessType::Wind)]);
+        kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap().attributes.hp = 100;
+        let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+        let rotation_before = world.creature(enemy).unwrap().pose.rotation;
+
+        assert!(world.create_shot(&kwd, 1, 3, 10, PLAYER, [2.0, 1.0, 0.0], None, None));
+        let creature = world.creature(enemy).unwrap();
+        assert_ne!(creature.pose.rotation, rotation_before);
+        assert!(creature.fall_recovery.is_some());
+        world.tick_health(&kwd, 0.0, 0.0);
+        // 100 * (1+3)/(2*3) = 66; 66*10/100 = 6.
+        assert_eq!(world.creature(enemy).unwrap().health.unwrap().current, 94);
+    }
+
+    /// `LIGHTNING`: урон как есть, на воде вдвое, сбивание с ног.
+    #[test]
+    fn lightning_damages_and_knocks_down() {
+        let (kwd, mut world) = world_with(
+            5,
+            vec![1, 3, 1, 1, 1],
+            vec![process_shot(ShotProcessType::Lightning)],
+        );
+        let dry = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+        let wet = world.push_test_creature([1.0, 0.0], ENEMY, false, false);
+
+        assert!(world.create_shot(&kwd, 1, 20, 0, PLAYER, [2.0, 1.0, 0.0], Some(dry), None));
+        assert!(world.create_shot(&kwd, 1, 20, 0, PLAYER, [1.0, 1.0, 0.0], Some(wet), None));
+        assert!(world.creature(dry).unwrap().fall_recovery.is_some());
+        world.tick_health(&kwd, 0.0, 0.0);
+        assert_eq!(world.creature(dry).unwrap().health.unwrap().current, 80);
+        assert_eq!(world.creature(wet).unwrap().health.unwrap().current, 60);
+    }
+
+    /// Огненный летящий выстрел поджигает существо ниже 21 % здоровья.
+    #[test]
+    fn fire_shot_sets_creature_alight() {
+        let mut shot = shot_definition(
+            1,
+            shot_flag::DIE_WHEN_HIT_THING,
+            0,
+            5,
+            ShotDamageType::HitThing,
+            ShotCollideType::EnemyCreatures,
+        );
+        shot.attack_category = ShotAttackCategory::Fire.value();
+        let (kwd, mut world) = world_with(5, vec![1; 5], vec![shot]);
+        let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+        world.creatures[enemy.0].health.as_mut().unwrap().current = 15;
+        world.add_shot(shot_at([0.0, 1.0, 0.0], [0.5, 0.0, 0.0], 5));
+        for _ in 0..12 {
+            world.tick_shots(&kwd, 1.0 / 30.0);
+        }
+        let creature = world.creature(enemy).unwrap();
+        assert_eq!(creature.damage(), Some(10));
+        assert!(creature.on_fire.is_some());
+
+        world.tick_health(&kwd, 1.0, 0.0);
+        assert!(world.creature(enemy).unwrap().on_fire.is_none());
+    }
+
+    /// `TREMOR`: стены в радиусе эпицентра получают урон.
+    #[test]
+    fn tremor_damages_walls() {
+        use ok_assets::kwd::terrain::terrain_flag as tf;
+        use ok_assets::kwd::variables::MiscVariable;
+
+        let (mut kwd, mut world) = world_with(
+            5,
+            vec![1, 2, 1, 1, 1],
+            vec![process_shot(ShotProcessType::Tremor)],
+        );
+        // Тайл 2 — укреплённая стена владельца 3 (не нейтральная) с запасом здоровья.
+        {
+            let wall = kwd.terrain_tiles.as_mut().unwrap().get_mut(&2).unwrap();
+            wall.flags = tf::SOLID | tf::OWNABLE;
+            wall.starting_health = 20;
+            wall.max_health = 20;
+        }
+        let tremor_var = MiscType::TremorDamagePerTerrainTilePerSecond.value();
+        kwd.vars.variables.insert(
+            tremor_var,
+            MiscVariable::with_raw(tremor_var, 20, 0, 0),
+        );
+        world = World::new(&kwd, &[PLAYER]).unwrap();
+        world.tile_mut(1, 0).unwrap().owner_id = PLAYER;
+        assert!(world.create_shot(&kwd, 1, 30, 2, PLAYER, [2.0, 1.0, 0.0], None, None));
+        let mut rng = crate::navigation::JavaRandom::new(0);
+        let health_before = world.tile(1, 0).unwrap().health;
+        for _ in 0..100 {
+            world.tick_tremors(&kwd, &mut rng);
+        }
+        assert!(world.tile(1, 0).unwrap().health < health_before);
     }
 
     /// U28: стена останавливает выстрел; `DIE_WHEN_HIT_SOLID` удаляет его.

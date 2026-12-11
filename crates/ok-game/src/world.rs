@@ -802,6 +802,12 @@ pub struct World {
     hero_parties: Vec<WorldHeroParty>,
     /// Летящие выстрелы (`ShotSystem`/`ShotsController`).
     shots: Vec<shots::WorldShot>,
+    /// Поднятые тревоги (`Alarm`, `DecaySystem` снимает по сроку).
+    alarms: Vec<shots::WorldAlarm>,
+    /// Дрожания земли (`TremorSystem`).
+    tremors: Vec<shots::WorldTremor>,
+    /// Горящий Инферно (`InfernoSystem`).
+    infernos: Vec<shots::WorldInferno>,
     /// Знамена Призыва к оружию (`CallToArmsSystem`).
     banners: Vec<Option<call_to_arms::WorldBanner>>,
     /// `ManaCalculatorLogic` и контроллеры маны хранителей.
@@ -955,6 +961,9 @@ impl World {
             action_points: Vec::new(),
             hero_parties: Vec::new(),
             shots: Vec::new(),
+            alarms: Vec::new(),
+            tremors: Vec::new(),
+            infernos: Vec::new(),
             banners: Vec::new(),
             mana: mana::WorldMana::default(),
             research_only: false,
@@ -1341,6 +1350,21 @@ impl World {
     /// Летящие выстрелы (`ShotSystem`) в порядке создания.
     pub fn shots(&self) -> &[WorldShot] {
         &self.shots
+    }
+
+    /// Поднятые тревоги в порядке создания.
+    pub fn alarms(&self) -> &[shots::WorldAlarm] {
+        &self.alarms
+    }
+
+    /// Активные дрожания земли в порядке создания.
+    pub fn tremors(&self) -> &[shots::WorldTremor] {
+        &self.tremors
+    }
+
+    /// Горящие Инферно в порядке создания.
+    pub fn infernos(&self) -> &[shots::WorldInferno] {
+        &self.infernos
     }
 
     fn push_object(&mut self, object: WorldObject) -> WorldObjectId {

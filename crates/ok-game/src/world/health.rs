@@ -161,6 +161,9 @@ impl World {
             if creature.invisible.is_some_and(|end| end <= time) {
                 creature.invisible = None;
             }
+            if creature.on_fire.is_some_and(|end| end <= time) {
+                creature.on_fire = None;
+            }
             if let Some(poisoned) = creature.poisoned {
                 if creature.frozen.is_some() {
                     continue;
@@ -495,6 +498,7 @@ impl World {
         // `HealthSystem.processDeath` удаляет `Poisoned` вместе с существом.
         creature.frozen = None;
         creature.poisoned = None;
+        creature.on_fire = None;
         creature.dead_body_since = Some(self.game_time);
         creature.health = None;
         creature.mood = None;
@@ -520,6 +524,7 @@ impl World {
             creature.fall_recovery = None;
             creature.frozen = None;
             creature.poisoned = None;
+            creature.on_fire = None;
             creature.dead_body_since = None;
             creature.health = None;
             creature.mood = None;
