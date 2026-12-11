@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use ok_assets::font::FontAsset;
 use ok_assets::hiscores::HiScoresFile;
+use ok_assets::kcs::{KcsEntry, KcsFile};
 use ok_assets::kwd::KwdFile;
+use ok_assets::wad::WadFile;
 use ok_audio::{AudioEngine, SoundHandle, Volumes};
 use ok_ui::{DrawCommand, DrawKind, Screen, UiDocument, UiNode};
 use winit::application::ApplicationHandler;
@@ -815,7 +817,11 @@ impl MenuApp {
         self.finish_cutscene();
     }
 
-    /// Загрузить 3D-фронтенд ровно один раз и настроить стартовую камеру.
+    /// Загрузить 3D-фронтенд ровно один раз. Камеру здесь не ставим: в
+    /// Java фронтенд смотрит свип-камерой (`EnginePath*` из Paths.WAD,
+    /// `MainMenuState.loadCameraStartLocation`), а не GAME-пресетом
+    /// уровня — его применяет [`Self::open_campaign_level`] при входе
+    /// на экран карты.
     fn ensure_frontend(&mut self) {
         if self.frontend.is_some() || self.frontend_tried {
             return;
@@ -828,29 +834,73 @@ impl MenuApp {
                 return;
             }
         };
-        let limit = [
-            frontend.world().width as f32,
-            frontend.world().height as f32,
-        ];
-        let mut camera = match PlayerCamera::try_for_level(frontend.kwd(), limit) {
-            Ok(camera) => camera,
-            Err(error) => {
-                log::warn!("меню: нет камеры GAME фронтенда ({error}) — default");
-                PlayerCamera::new(CameraPreset::default(), limit)
-            }
-        };
-        let start = frontend_start_tile(&frontend);
-        camera.set_look_at(start);
-        log::warn!("меню: 3D-карта загружена, стартовая камера {start:?}");
-        self.camera = camera;
+        log::warn!("меню: 3D-карта загружена");
         self.frontend = Some(frontend);
     }
 
+    /// Запись свипа камеры из `Data/Paths.WAD` (`EnginePath251.KCS` и т.п.):
+    /// первая по `first=true`, иначе последняя (Java на стопе перехода
+    /// применяет последнюю запись свипа, `Cinematic.onStop`).
+    fn sweep_entry(&self, path_name: &str, first: bool) -> Option<KcsEntry> {
+        let wad_path = self.dk2_root.join("Data").join("Paths.WAD");
+        let wad = match WadFile::open(&wad_path) {
+            Ok(wad) => wad,
+            Err(error) => {
+                log::warn!("меню: {}: {error}", wad_path.display());
+                return None;
+            }
+        };
+        let target = format!("{path_name}.KCS");
+        let name = wad
+            .wad_file_entries()
+            .find(|entry| entry.eq_ignore_ascii_case(&target))?;
+        let data = wad.get_file_data(name).ok()?;
+        let kcs = KcsFile::parse(&data).ok()?;
+        if first {
+            kcs.entries.first().copied()
+        } else {
+            kcs.entries.last().copied()
+        }
+    }
+
+    /// Поставить камеру на запись свипа от стартовой точки игрока
+    /// фронтенда (`starting_camera_x/y` + `FLOOR_HEIGHT`), как
+    /// `MainMenuState.loadCameraStartLocation(transition)`
+    /// + `Cinematic.applyCameraSweepEntry`.
+    fn apply_camera_sweep(&mut self, path_name: &str, first: bool) {
+        let Some(frontend) = &self.frontend else {
+            return;
+        };
+        let start_tile = frontend_start_tile(frontend);
+        let start_location = [
+            start_tile[0],
+            ok_game::world::FLOOR_HEIGHT,
+            start_tile[1],
+        ];
+        match self.sweep_entry(path_name, first) {
+            Some(entry) => {
+                self.camera.apply_sweep_entry(&entry, start_location);
+                log::warn!(
+                    "меню: камера — {path_name} (первая={first}), глаз {:?}",
+                    self.camera.eye
+                );
+            }
+            None => {
+                log::warn!("меню: свип {path_name} недоступен — камера без изменений");
+            }
+        }
+    }
+
     /// Открыть выбор уровня: 3D-карта, либо прежний прямой брифинг.
+    ///
+    /// Порт `newCampaign`/`confirmNewCampaign`: Java идёт переходом
+    /// `EnginePath251` на `selectCampaignLevel` без статического свипа,
+    /// поэтому камера остаётся на последней записи 251.
     fn open_campaign_level(&mut self) {
         self.pending = None;
         self.ensure_frontend();
         if self.frontend.is_some() {
+            self.apply_camera_sweep("EnginePath251", false);
             self.show_screen(SELECT_SCREEN);
         } else {
             let next = self.progress.next_playable_level();
@@ -1000,6 +1050,10 @@ impl MenuApp {
             "cancelNewCampaign()" => {
                 log::warn!("меню: новая кампания отменена");
                 self.show_screen("singlePlayer");
+                return;
+            }
+            "startSkirmish()" => {
+                self.start_skirmish();
                 return;
             }
             "loadGame()" => {
@@ -1275,6 +1329,20 @@ impl MenuApp {
         }
         log::warn!("меню: прогресс сброшен — карта кампании");
         self.open_campaign_level();
+    }
+
+    /// Порт `startSkirmish`: локальное лобби и переход на экран
+    /// `skirmishLobby` (Java: `createLocalLobby` +
+    /// `doTransition("271", "skirmishLobby", "273")`). Само состояние
+    /// лобби (таблица игроков, AI-слоты, выбор карты) ещё не портировано —
+    /// показывается экран как есть из разметки, без данных лобби.
+    fn start_skirmish(&mut self) {
+        log::warn!("меню: startSkirmish — экран skirmishLobby");
+        if self.doc.screen("skirmishLobby").is_some() {
+            self.show_screen("skirmishLobby");
+        } else {
+            log::warn!("меню: нет экрана skirmishLobby");
+        }
     }
 
     /// Выбрать уровень и показать его брифинг (`showBriefing`), не запуская

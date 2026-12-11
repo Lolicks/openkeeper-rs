@@ -11,6 +11,7 @@
 //!
 //! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
 
+use ok_assets::kcs::KcsEntry;
 use ok_assets::kwd::things::{CameraThing, Thing};
 use ok_assets::kwd::KwdFile;
 
@@ -409,6 +410,35 @@ impl PlayerCamera {
         self.lens = self.presets.lens;
     }
 
+    /// Порт `Cinematic.applyCameraSweepEntry` вместе с конверсией записи
+    /// `ConvertPaths`: оси KCS переводятся в jME-систему
+    /// (`ConversionUtils.convertVector`: `(x, -z, y)`), из них собирается
+    /// та же матрица, что Java превращает в кватернион камеры; здесь
+    /// кватернион не нужен — в поля ложатся её колонки, как в
+    /// [`Self::initialize`]. Камера ставится на `start_location` плюс
+    /// позиция записи (`MainMenuState` передаёт туда стартовую точку
+    /// игрока с `FLOOR_HEIGHT` по Y). FOV записи — в радианах (Java
+    /// хранит градусы `RAD_TO_DEG*lens` и отдаёт их в
+    /// `setFrustumPerspective`); поле линзы восстанавливается из него.
+    pub fn apply_sweep_entry(&mut self, entry: &KcsEntry, start_location: [f32; 3]) {
+        fn convert(v: [f32; 3]) -> [f32; 3] {
+            [v[0], -v[2], v[1]]
+        }
+        let direction = convert(entry.direction);
+        let left = convert(entry.left);
+        let up = convert(entry.up);
+        self.left = [-direction[0], direction[1], direction[2]];
+        self.up = [left[0], -left[1], -left[2]];
+        self.dir = [-up[0], up[1], up[2]];
+        let position = convert(entry.position);
+        self.eye = [
+            start_location[0] + position[0],
+            start_location[1] + position[1],
+            start_location[2] + position[2],
+        ];
+        self.lens = lens_fov_scale() / (entry.lens * 0.5).tan();
+    }
+
     /// Порт `focusHeightOf` для переключения режима.
     pub fn focus_height_of(&self) -> f32 {
         self.focus_height
@@ -739,6 +769,28 @@ mod tests {
         assert!((cam.dir[2] + 0.4418).abs() < 1e-3, "dir={:?}", cam.dir);
         assert!((cam.eye[1] - 10.0).abs() < 1e-5);
         assert!((cam.focus_height - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sweep_entry_matches_engine_path_251_last() {
+        // Последняя запись EnginePath251.kcs из Paths.WAD (как в файле).
+        let entry = KcsEntry {
+            position: [-0.00039703, -1.5049565, -0.86223626],
+            direction: [0.99999982, -0.00066100, 0.0],
+            left: [0.00051906, 0.78526545, 0.61915892],
+            up: [-0.00040926, -0.61915880, 0.78526568],
+            lens: 1.3247049,
+            near: 3600.0,
+        };
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [7.0, 14.0]);
+        // Стартовая точка FrontEnd3DLevel: (3, FLOOR_HEIGHT=1, 12).
+        cam.apply_sweep_entry(&entry, [3.0, 1.0, 12.0]);
+        assert!((cam.eye[0] - 3.0).abs() < 1e-4, "eye={:?}", cam.eye);
+        assert!((cam.eye[1] - 1.86224).abs() < 1e-4, "eye={:?}", cam.eye);
+        assert!((cam.eye[2] - 10.49504).abs() < 1e-4, "eye={:?}", cam.eye);
+        // Направление — вниз и на −Z (на север карты от стартовой точки).
+        assert!(cam.dir[1] < -0.78 && cam.dir[2] < -0.61, "dir={:?}", cam.dir);
+        assert!((cam.fov_degrees() - 75.9).abs() < 0.01, "fov={}", cam.fov_degrees());
     }
 
     #[test]
