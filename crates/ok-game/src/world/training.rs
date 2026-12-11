@@ -93,11 +93,11 @@ mod tests {
                     Creature {
                         creature_id: 2,
                         lair_object_id: 21,
+                        melee_recharge: 1.0,
                         attributes: CreatureAttributes {
                             width: 0.75,
                             hp: 100,
                             speed: 2.0,
-                            melee_recharge: 1.0,
                             ..CreatureAttributes::default()
                         },
                         ..Creature::default()
@@ -393,6 +393,7 @@ impl World {
         ];
         let creature = &mut self.creatures[id.0];
         creature.research_work = None;
+        creature.manufacture_work = None;
         creature.eat_work = None;
         creature.lair_work = None;
         creature.pay_work = None;
