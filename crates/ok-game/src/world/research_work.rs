@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use ok_assets::kwd::creatures::{animation_type, creature_flag, job_type, Creature};
+use ok_assets::kwd::things::objective;
 use ok_assets::kwd::KwdFile;
 
 use super::hunger::animation_seconds;
@@ -283,7 +284,16 @@ impl World {
         {
             return;
         }
-        if creature.ai_state.is_none() {
+        // Задача героя `SEND_TO_ACTION_POINT`/`WAIT` ведётся до автомата
+        // (`hero_parties.rs`): маршрут к точке действия и переход в `WAIT`
+        // по прибытии. У прочих существ вид `NONE` — метод выходит сразу.
+        if matches!(
+            self.creatures[id.0].hero_objective_kind,
+            objective::SEND_TO_ACTION_POINT | objective::WAIT
+        ) {
+            self.hero_objective_update(kwd, id, time);
+        }
+        if self.creatures[id.0].ai_state.is_none() {
             self.change_state(kwd, id, def, AiState::Idle, time, rng);
         }
         let creature = &mut self.creatures[id.0];

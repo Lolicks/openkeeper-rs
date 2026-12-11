@@ -3,7 +3,9 @@
 use ok_assets::kwd::catalog::TileConstruction;
 use ok_assets::kwd::creatures::{animation_type, creature_flag, AttractionType, Creature};
 use ok_assets::kwd::terrain::terrain_flag;
-use ok_assets::kwd::things::{thing_creature_flag, thing_creature_flag2, CreatureThing, Thing};
+use ok_assets::kwd::things::{
+    objective, thing_creature_flag, thing_creature_flag2, CreatureThing, GoodCreature, Thing,
+};
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
@@ -269,6 +271,19 @@ pub struct WorldCreature {
     pub party_id: Option<u32>,
     /// `PartyController.isPartyLeader(this)`: ведомый дверь не ломает (N14).
     pub is_leader: bool,
+    /// `Thing.HeroParty.id` геройской партии существа (`0` — вне партии).
+    /// Отдельно от `party_id` (`Party`-компонент Java): здесь id вещи
+    /// партии из KWD, по нему `PARTY_*`-условия и спавн партии находят
+    /// своих существ. Поля — `pub`, как соседние `party_id`/`is_leader`:
+    /// `triggers_logic` живёт в корне крейта и читает их напрямую.
+    pub hero_party_id: i32,
+    /// `Thing.HeroParty.Objective` существа (сырое значение; `0` — `NONE`).
+    pub hero_objective_kind: u8,
+    /// Цель задачи героя: id action point для `SEND_TO_ACTION_POINT`,
+    /// иначе id игрока-цели (`KILL_PLAYER`/`KILL_CREATURES`/`STEAL_GOLD`).
+    /// В Java `Objective` хранит обе цели; `TaskManager` читает по виду
+    /// задачи ровно одну, её и сохраняет это поле при загрузке.
+    pub hero_objective_target: i32,
     /// `PossessedMovement`: намерение движения вселённого существа (N1).
     pub(super) possessed_movement: Option<PossessedMovement>,
     pub pose: Pose,
@@ -540,6 +555,21 @@ impl WorldCreature {
         self.is_leader
     }
 
+    /// `Thing.HeroParty.id` геройской партии (`0` — вне партии).
+    pub fn hero_party_id(&self) -> i32 {
+        self.hero_party_id
+    }
+
+    /// `Thing.HeroParty.Objective` существа (сырое значение).
+    pub fn hero_objective_kind(&self) -> u8 {
+        self.hero_objective_kind
+    }
+
+    /// Цель задачи героя: id action point или id игрока по виду задачи.
+    pub fn hero_objective_target(&self) -> i32 {
+        self.hero_objective_target
+    }
+
     /// `PossessedMovement` вселённого существа (N1); `None` — существо не
     /// под управлением хранителя.
     pub fn possessed_movement(&self) -> Option<PossessedMovement> {
@@ -680,11 +710,26 @@ impl NavigationAgent for CreatureAgent {
     }
 }
 
+/// Цель задачи из `Thing.GoodCreature`: `SEND_TO_ACTION_POINT` читает
+/// action point (`TaskManager.java:1145-1152`), остальные задачи с целью
+/// (`KILL_PLAYER`/`KILL_CREATURES`/`STEAL_GOLD`) — игрока
+/// (`TaskManager.java:1160-1171`).
+pub(super) fn good_creature_objective_target(member: &GoodCreature) -> i32 {
+    match member.objective {
+        objective::SEND_TO_ACTION_POINT => member.objective_target_action_point_id,
+        _ => i32::from(member.objective_target_player_id),
+    }
+}
+
 struct Placed {
     base: CreatureThing,
     owner: u8,
     corpse: bool,
     dies_instantly: bool,
+    /// Задача героя из `Thing.GoodCreature`; у остальных типов — `0`/`NONE`.
+    hero_party_id: i32,
+    hero_objective_kind: u8,
+    hero_objective_target: i32,
 }
 
 impl World {
@@ -695,17 +740,31 @@ impl World {
         // CreaturesController перебирает Things отдельно по типам в этом порядке.
         let mut groups: [Vec<Placed>; 4] = Default::default();
         for thing in things {
-            let (group, base, owner, corpse, dies_instantly) = match thing {
+            let (
+                group,
+                base,
+                owner,
+                corpse,
+                dies_instantly,
+                hero_party_id,
+                hero_objective_kind,
+                hero_objective_target,
+            ) = match thing {
                 Thing::GoodCreature(t) => (
                     0,
                     t.base,
                     GOOD_PLAYER_ID as u8,
                     false,
                     t.flags2 & thing_creature_flag2::DIES_INSTANTLY != 0,
+                    // Одиночный герой из Things к партии не принадлежит;
+                    // вид и цель задачи сохраняются (`Objective` в Java).
+                    0,
+                    t.objective,
+                    good_creature_objective_target(t),
                 ),
-                Thing::NeutralCreature(t) => (1, *t, NEUTRAL_PLAYER_ID, false, false),
+                Thing::NeutralCreature(t) => (1, *t, NEUTRAL_PLAYER_ID, false, false, 0, 0, 0),
                 Thing::KeeperCreature(t) if self.players.contains(&t.player_id) => {
-                    (2, t.base, t.player_id, false, false)
+                    (2, t.base, t.player_id, false, false, 0, 0, 0)
                 }
                 Thing::DeadBody(t) if self.players.contains(&t.player_id) => (
                     3,
@@ -720,6 +779,9 @@ impl World {
                     t.player_id,
                     true,
                     false,
+                    0,
+                    0,
+                    0,
                 ),
                 _ => continue,
             };
@@ -728,6 +790,9 @@ impl World {
                 owner,
                 corpse,
                 dies_instantly,
+                hero_party_id,
+                hero_objective_kind,
+                hero_objective_target,
             });
         }
         for Placed {
@@ -735,6 +800,9 @@ impl World {
             owner,
             corpse,
             dies_instantly,
+            hero_party_id,
+            hero_objective_kind,
+            hero_objective_target,
         } in groups.into_iter().flatten()
         {
             let Some(def) = definitions.get(&base.creature_id) else {
@@ -777,6 +845,9 @@ impl World {
                 current,
                 maximum,
                 own_land_health_increase,
+                hero_party_id,
+                hero_objective_kind,
+                hero_objective_target,
             );
         }
     }
@@ -799,6 +870,9 @@ impl World {
         current: i32,
         maximum: i32,
         own_land_health_increase: i32,
+        hero_party_id: i32,
+        hero_objective_kind: u8,
+        hero_objective_target: i32,
     ) -> WorldCreatureId {
         let id = WorldCreatureId(self.creatures.len());
         self.creatures.push(WorldCreature {
@@ -867,6 +941,9 @@ impl World {
                 possession_mana_cost: attrs.possession_mana_cost,
                 party_id: None,
                 is_leader: false,
+                hero_party_id,
+                hero_objective_kind,
+                hero_objective_target,
                 possessed_movement: None,
                 pose: Pose {
                     position: [base.pos_x as f32, base.pos_y as f32],
@@ -1009,6 +1086,11 @@ impl World {
             current,
             maximum,
             own_land_health_increase,
+            // Внутренний спавн (`spawnCreature(short, ...)` в Java) задачи
+            // не назначает; партию и задачу ставит вызывающий (`spawnHeroParty`).
+            0,
+            objective::NONE,
+            0,
         );
         self.creatures[id.0].pose.position = position;
         Some(id)
@@ -2029,6 +2111,9 @@ impl World {
             possession_mana_cost: 0,
             party_id: None,
             is_leader: false,
+            hero_party_id: 0,
+            hero_objective_kind: 0,
+            hero_objective_target: 0,
             possessed_movement: None,
             pose: Pose {
                 position,

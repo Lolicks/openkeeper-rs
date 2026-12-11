@@ -25,7 +25,8 @@
 //! Действия: `SET_OBJECTIVE`, `FLAG`, `INITIALIZE_TIMER`, `SET_TIME_LIMIT`,
 //! `DISPLAY_TEXT_STRING`, `PLAY_SPEECH`, `ALTER_TERRAIN_TYPE`,
 //! `CHANGE_ROOM_OWNER`, `MAKE_HUNGRY`, `SHOW_HEALTH_FLOWER`, `SET_FIGHT_FLAG`,
-//! `SET_ALLIANCE`, `CREATE_CREATURE`, `GENERATE_CREATURE`, `MAKE` (комнаты,
+//! `SET_ALLIANCE`, `CREATE_CREATURE`, `GENERATE_CREATURE`,
+//! `CREATE_HERO_PARTY` (`world/hero_parties.rs`), `MAKE` (комнаты,
 //! существа и заклинания; двери и ловушки у Java пустые), а также пустые в
 //! Java `ALTER_SPEED`/`REMOVE_FROM_MAP`/`SET_SLAPS_LIMIT`/`COLLAPSE_HERO_GATE`.
 //! Остальные — явные TODO с точной строкой Java.
@@ -39,6 +40,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use ok_assets::kwd::creatures::Creature;
+use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::triggers::{
     action_type, comparison_type, target_type, Trigger, UserData,
 };
@@ -1196,29 +1198,57 @@ impl TriggerControl {
                         .get(index)
                         .is_some_and(|party| party.created),
                 ),
-                // TODO(Java PartyTriggerControl.java:54-66): нужны реальные
-                // участники (`getActualMembers`), а спавн партии не перенесён.
-                target_type::PARTY_MEMBERS_KILLED => Some(
-                    world
-                        .hero_parties()
-                        .get(index)
-                        .is_some_and(|party| party.created)
-                        && compare(0, comparison, data_u32(data, "value") as i32),
-                ),
-                // `:73-75`: Java сравнивает 0 со значением без возврата.
+                // `:53-64`: партия создана — число участников с `isDead()`
+                // (`Health` нет); участники — живые слоты мира с
+                // `hero_party_id` партии (`getActualMembers` в Java).
+                target_type::PARTY_MEMBERS_KILLED => {
+                    let Some(party) = world.hero_parties().get(index) else {
+                        return Some(false);
+                    };
+                    if !party.created {
+                        return Some(false);
+                    }
+                    let party_id = i32::from(party.party_id);
+                    let killed = world
+                        .creatures()
+                        .filter(|(_, creature)| {
+                            creature.hero_party_id() == party_id && creature.health.is_none()
+                        })
+                        .count() as i32;
+                    Some(compare(
+                        killed,
+                        comparison,
+                        data_u32(data, "value") as i32,
+                    ))
+                }
+                // `:66-68`: Java значение читает, но счётчик не считает —
+                // всегда сравнивается 0, паритета ради.
                 target_type::PARTY_MEMBERS_CAPTURED => Some(compare(
                     0,
                     comparison,
                     data_u32(data, "value") as i32,
                 )),
-                // TODO(Java PartyTriggerControl.java:76-77): участники.
-                target_type::PARTY_MEMBERS_INCAPACITATED => Some(
-                    world
-                        .hero_parties()
-                        .get(index)
-                        .is_some_and(|party| party.created)
-                        && compare(0, comparison, data_u32(data, "value") as i32),
-                ),
+                // `:70-81`: партия создана — число `isIncapacitated()`.
+                target_type::PARTY_MEMBERS_INCAPACITATED => {
+                    let Some(party) = world.hero_parties().get(index) else {
+                        return Some(false);
+                    };
+                    if !party.created {
+                        return Some(false);
+                    }
+                    let party_id = i32::from(party.party_id);
+                    let incapacitated = world
+                        .creatures()
+                        .filter(|(_, creature)| {
+                            creature.hero_party_id() == party_id && creature.is_incapacitated()
+                        })
+                        .count() as i32;
+                    Some(compare(
+                        incapacitated,
+                        comparison,
+                        data_u32(data, "value") as i32,
+                    ))
+                }
                 _ => None,
             },
         }
@@ -1548,9 +1578,35 @@ impl TriggerControl {
                     world.spawn_creature(kwd, creature_id, player_id, [x as f32, y as f32], level);
                 }
             }
-            // TODO(Java TriggerControl.java:279-286): `CREATE_HERO_PARTY` —
-            // `creaturesController.spawnHeroParty` не перенесён.
-            action_type::CREATE_HERO_PARTY => {}
+            // `TriggerControl.java:279-286`: партия из `kwd.things` по
+            // `partyId` (значение как есть — ключ карты `heroParties` в
+            // Java), спавн в центре action point `actionPointId`
+            // (`WorldUtils.ActionPointToVector2f`). Без такой точки —
+            // позиции членов вещи (отклонение: Java без AP не спавнит).
+            action_type::CREATE_HERO_PARTY => {
+                let party_id = data_u32(&data, "partyId");
+                let action_point_id = data_u32(&data, "actionPointId");
+                let spawn_position = world
+                    .action_points()
+                    .iter()
+                    .find(|ap| u32::from(ap.id) == action_point_id)
+                    .map(|ap| {
+                        [
+                            (ap.start_x + ap.end_x) as f32 / 2.0,
+                            (ap.start_y + ap.end_y) as f32 / 2.0,
+                        ]
+                    });
+                if let Some(party) = kwd.things.as_ref().and_then(|things| {
+                    things.iter().find_map(|thing| match thing {
+                        Thing::HeroParty(party) if u32::from(party.id) == party_id => {
+                            Some(party)
+                        }
+                        _ => None,
+                    })
+                }) {
+                    world.spawn_hero_party_at(kwd, party, spawn_position);
+                }
+            }
             // `TriggerControl.java:217-240`: `MAKE` (`MakeType`:
             // 1 = ROOM, 2 = CREATURE, 5 = KEEPER_SPELL; 0/3/4 в Java пустые
             // ветки, `setTypeAvailable(type, available)` с

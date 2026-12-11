@@ -125,7 +125,7 @@ impl WorldCreature {
     /// `CreatureController.isIncapacitated`: без здоровья, без сознания, спит
     /// в логове, падает (`CreatureFall`), удерживается рукой (`InHand`) или
     /// уже удалён из мира (`EntityController.isRemoved`).
-    pub(super) fn is_incapacitated(&self) -> bool {
+    pub fn is_incapacitated(&self) -> bool {
         self.removed
             || self.hand_carried
             || self.health.is_none()
