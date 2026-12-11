@@ -260,17 +260,17 @@ fn move_point(p: Point, heading: usize) -> (i32, i32) {
 /// Пресеты компьютерных типов (`AiPresets.create` + `getTypeOnMap`).
 pub(super) fn ai_preset(kwd: &KwdFile, type_raw: u8, map_name: &str) -> Ai {
     let (becomes, types): (u8, &[u8]) = match map_name {
-        "Spiral" | "Pass" => (5, &[0, 3, 8]),
-        "Caverns" => (6, &[0, 5, 3, 8, 2, 4]),
-        "Clover" => (6, &[0, 5, 3, 2, 4]),
-        "Olympia" => (0, &[6]),
+        "Spiral" | "Pass" => (1, &[0, 3, 4]),
+        "Caverns" => (2, &[0, 1, 3, 4, 6, 7]),
+        "Clover" => (2, &[0, 1, 3, 6, 7]),
+        "Olympia" => (0, &[2]),
         "OnSlaught" => (0, &[6, 3, 8, 7, 2, 4, 5]),
-        "Siege" => (0, &[7, 4, 5]),
-        "Frosty's Castle" => (0, &[8, 2, 5]),
-        "Frosty's Lair" => (0, &[8, 7]),
-        "Frosty's Realm" => (0, &[2]),
-        "Furnace" => (0, &[2]),
-        "No Mans Land" => (0, &[8, 5]),
+        "Siege" => (0, &[5, 7, 8]),
+        "Frosty's Castle" => (0, &[4, 6, 8]),
+        "Frosty's Lair" => (0, &[0, 5]),
+        "Frosty's Realm" => (0, &[6]),
+        "Furnace" => (0, &[6]),
+        "No Mans Land" => (0, &[4, 6]),
         _ => (type_raw, &[]),
     };
     let becomes = if types.contains(&type_raw) { becomes } else { type_raw };
@@ -2608,6 +2608,9 @@ mod tests {
                             imps_to_tiles_ratio: 15,
                             maximum_number_of_imps: 20,
                             mine_gold_until_gold_held_is_greater_than: 9000,
+                            openness: 50,
+                            build_area_end_x: 13,
+                            build_area_end_y: 9,
                             ..Ai::default()
                         },
                         ..ok_assets::kwd::catalog::Player::default()
@@ -2644,7 +2647,7 @@ mod tests {
         // выход из комнат до x=6, зазор до x=7, квадрат в скале.
         let site = finder.find((3, 3), 3, 9, 1).expect("site");
         assert_eq!(site.corner.0, 7);
-        assert!(site.corner.1 >= 1 && site.corner.1 <= 3);
+        assert_eq!(site.corner.1, 4);
     }
 
     #[test]

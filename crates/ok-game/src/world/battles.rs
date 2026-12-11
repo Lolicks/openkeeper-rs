@@ -216,6 +216,9 @@ impl World {
     /// `BattleSystem.isFighting`: состояние FIGHT, не боец Арены,
     /// цель атаки — существо.
     fn creature_is_fighting(&self, creature: &super::WorldCreature) -> bool {
+        if creature.removed || creature.hand_carried {
+            return false;
+        }
         if creature.ai_state != Some(AiState::Fight) {
             return false;
         }

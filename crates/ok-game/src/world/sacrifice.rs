@@ -201,10 +201,10 @@ pub type SacrificeHistories = BTreeMap<u32, Vec<(u8, i16, i32)>>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ok_assets::kwd::catalog::{room_flag, Room};
+    use ok_assets::kwd::catalog::{room_flag, Room, TileConstruction};
     use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
     use ok_assets::kwd::terrain::{terrain_flag, Terrain};
-    use ok_assets::kwd::variables::{Sacrifice, Variables};
+    use ok_assets::kwd::variables::{MiscType, MiscVariable, Sacrifice, Variables};
     use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
 
     const OWNER: u8 = 3;
@@ -222,6 +222,15 @@ mod tests {
             speech_id: 7,
             reward_value: 500,
         }];
+        vars.variables.insert(
+            MiscType::MaxGoldPerTreasuryTile.value(),
+            MiscVariable {
+                variable_id: MiscType::MaxGoldPerTreasuryTile.value(),
+                value: 1000.0,
+                unknown1: 0,
+                unknown2: 0,
+            },
+        );
         let kwd = KwdFile {
             level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
             map: Some(GameMap {
@@ -232,6 +241,8 @@ mod tests {
                         (0..10).map(move |x| Tile {
                             terrain_id: if (1..=5).contains(&x) && (1..=5).contains(&y) {
                                 13
+                            } else if (8..=9).contains(&x) && (6..=7).contains(&y) {
+                                9
                             } else {
                                 1
                             },
@@ -246,6 +257,7 @@ mod tests {
                 [
                     (1, terrain_flag::OWNABLE),
                     (13, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                    (9, terrain_flag::ROOM | terrain_flag::OWNABLE),
                 ]
                 .into_iter()
                 .map(|(id, flags)| {
@@ -257,13 +269,22 @@ mod tests {
                 .collect(),
             ),
             rooms_by_terrain_id: Some(
-                [Room {
-                    room_id: 13,
-                    terrain_id: 13,
-                    name: "Temple".to_string(),
-                    flags: room_flag::SPECIAL_TILES,
-                    ..Room::default()
-                }]
+                [
+                    Room {
+                        room_id: 13,
+                        terrain_id: 13,
+                        name: "Temple".to_string(),
+                        flags: room_flag::SPECIAL_TILES,
+                        ..Room::default()
+                    },
+                    Room {
+                        room_id: 9,
+                        name: "Treasury".to_string(),
+                        terrain_id: 9,
+                        tile_construction: TileConstruction::Normal,
+                        ..Room::default()
+                    },
+                ]
                 .into_iter()
                 .map(|room| (room.terrain_id, room))
                 .collect(),

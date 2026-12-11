@@ -1143,7 +1143,7 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ok_assets::kwd::catalog::{room_flag, Room};
+    use ok_assets::kwd::catalog::{room_flag, Room, TileConstruction};
     use ok_assets::kwd::creatures::CreatureAttributes;
     use ok_assets::kwd::terrain::{terrain_flag, Terrain};
     use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
@@ -1165,7 +1165,7 @@ mod tests {
                 tiles: (0..8)
                     .flat_map(|y| {
                         (0..12).map(move |x| Tile {
-                            terrain_id: if (1..=3).contains(&x) && (1..=3).contains(&y) {
+                            terrain_id: if (1..=4).contains(&x) && (1..=4).contains(&y) {
                                 15
                             } else if (8..=9).contains(&x) && (6..=7).contains(&y) {
                                 9
@@ -1203,7 +1203,13 @@ mod tests {
                         objects: [32, 0, 0, 0, 0, 0, 0, 0],
                         ..Room::default()
                     },
-                    Room { room_id: 9, terrain_id: 9, ..Room::default() },
+                    Room {
+                        room_id: 9,
+                        name: "Treasury".to_string(),
+                        terrain_id: 9,
+                        tile_construction: TileConstruction::Normal,
+                        ..Room::default()
+                    },
                 ]
                 .into_iter()
                 .map(|room| (room.terrain_id, room))
@@ -1263,6 +1269,7 @@ mod tests {
                         100.0,
                     ),
                     misc(MiscType::MaxGoldPileOutsideTreasury, 5000.0),
+                    misc(MiscType::MaxGoldPerTreasuryTile, 1000.0),
                 ]
                 .into_iter()
                 .collect(),
@@ -1319,7 +1326,8 @@ mod tests {
         let mut rng = JavaRandom::new(5);
         world.tick_researcher(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
         let task = world.creatures[id.0].gamble_work.expect("gamble assigned");
-        assert_eq!(task.furniture_tile, (2, 2));
+        // Первая мебель (2,2) заменена переключателем выплат Казино.
+        assert_eq!(task.furniture_tile, (3, 3));
         world.creatures[id.0].pose.position = task.position;
         world.creatures[id.0].stop_navigation();
         world.tick_researcher(&kwd, id, 0.5, 1.0 / 30.0, &mut rng);

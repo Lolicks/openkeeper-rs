@@ -33,7 +33,7 @@ use super::{World, WorldCreatureId};
 mod tests {
     use super::*;
     use ok_assets::kwd::art::ArtResource;
-    use ok_assets::kwd::catalog::{room_flag, GameObject, Room};
+    use ok_assets::kwd::catalog::{room_flag, GameObject, Room, TileConstruction};
     use ok_assets::kwd::creatures::CreatureAttributes;
     use ok_assets::kwd::terrain::{terrain_flag, Terrain};
     use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
@@ -56,6 +56,8 @@ mod tests {
                         (0..10).map(move |x| Tile {
                             terrain_id: if (1..=3).contains(&x) && (1..=3).contains(&y) {
                                 7
+                            } else if (8..=9).contains(&x) && (6..=7).contains(&y) {
+                                9
                             } else {
                                 1
                             },
@@ -70,19 +72,29 @@ mod tests {
                 [
                     (1, terrain_flag::OWNABLE),
                     (7, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                    (9, terrain_flag::ROOM | terrain_flag::OWNABLE),
                 ]
                 .into_iter()
                 .map(|(id, flags)| (id, Terrain { terrain_id: id, flags, ..Terrain::default() }))
                 .collect(),
             ),
             rooms_by_terrain_id: Some(
-                [Room {
-                    room_id: 7,
-                    terrain_id: 7,
-                    flags: room_flag::SPECIAL_TILES,
-                    objects: [30, 0, 0, 0, 0, 0, 0, 0],
-                    ..Room::default()
-                }]
+                [
+                    Room {
+                        room_id: 7,
+                        terrain_id: 7,
+                        flags: room_flag::SPECIAL_TILES,
+                        objects: [30, 0, 0, 0, 0, 0, 0, 0],
+                        ..Room::default()
+                    },
+                    Room {
+                        room_id: 9,
+                        name: "Treasury".to_string(),
+                        terrain_id: 9,
+                        tile_construction: TileConstruction::Normal,
+                        ..Room::default()
+                    },
+                ]
                 .into_iter()
                 .map(|room| (room.terrain_id, room))
                 .collect(),
@@ -134,6 +146,7 @@ mod tests {
                 variables: [
                     misc(MiscType::ModifyPlayerGoldWhileTrainingPerSecond.value(), 5.0),
                     misc(MiscType::TrainingRoomMaxExperienceLevel.value(), 10.0),
+                    misc(MiscType::MaxGoldPerTreasuryTile.value(), 1000.0),
                 ]
                 .into_iter()
                 .collect(),
@@ -155,7 +168,7 @@ mod tests {
             ..KwdFile::default()
         };
         let mut world = World::new(&kwd, &[OWNER]).expect("world");
-        world.keeper_mut(OWNER).expect("keeper").set_gold(100);
+        world.add_gold(&kwd, OWNER, None, 100);
         let id = WorldCreatureId(0);
         (kwd, world, id)
     }

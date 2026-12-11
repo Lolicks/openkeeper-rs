@@ -4073,17 +4073,18 @@ mod tests {
         assert!(world.creature(id).expect("creature").removed);
     }
 
-    /// Бассейн Храма: `SacrificeController` не портирован, поэтому сброс
-    /// отклоняется и существо остаётся в руке (TODO на Java 1400-1403).
+    /// Бассейн Храма: сброс принимается, существо помечается
+    /// жертвой (`pending_sacrifice`, исполняется `tick_sacrifice`).
     #[test]
-    fn temple_pool_drop_is_refused() {
+    fn temple_pool_drop_sacrifices_creature() {
         let (kwd, mut world) = special_drop_world();
         let id = world.push_test_creature([0.0, 0.0], PLAYER, false, true);
         world.creatures[id.0].hand_carried = true;
 
-        assert!(!world.drop_hand_creature_at_for_player(id, (12, 2), PLAYER));
+        assert!(world.drop_hand_creature_at_for_player(id, (12, 2), PLAYER));
         let creature = world.creature(id).expect("creature");
-        assert!(creature.hand_carried());
+        assert!(!creature.hand_carried());
+        assert!(world.creatures[id.0].pending_sacrifice);
         assert!(!creature.is_imprisoned());
         assert!(!creature.is_tortured());
     }

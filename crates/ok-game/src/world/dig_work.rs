@@ -1389,6 +1389,22 @@ impl World {
             // Кандидаты: (очки = дистанция + приоритет 100, работа).
             let mut best: Option<(u32, HaulWork, Point)> = None;
             let consider = |best: &mut Option<(u32, HaulWork, Point)>, score: u32, work: HaulWork, tile: Point| {
+                // `TaskWorkerPriorityComparator`: ящик ловушки уносится
+                // к чертежу раньше остальных задач, независимо от очков.
+                let is_trap_crate = |work: &HaulWork| {
+                    matches!(
+                        work,
+                        HaulWork::Crate {
+                            blueprint: BlueprintRef::Trap(_),
+                            ..
+                        }
+                    )
+                };
+                if best.as_ref().is_some_and(|(_, best_work, _)| is_trap_crate(best_work))
+                    && !is_trap_crate(&work)
+                {
+                    return;
+                }
                 if best.as_ref().map_or(true, |(best_score, _, _)| score < *best_score) {
                     *best = Some((score, work, tile));
                 }
