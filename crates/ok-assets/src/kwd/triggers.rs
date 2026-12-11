@@ -275,14 +275,11 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     repeat_times,
                     ..Default::default()
                 };
-                // id/idNext/idChild после 8 байтов данных. Короткая запись в
-                // Java бросила бы исключение; здесь осознанно 0.
-                common.id = le_u16_at(&body, 8);
-                common.id_next = le_u16_at(&body, 10);
-                common.id_child = le_u16_at(&body, 12);
-                // body[14..16] — пропуск в оригинале
-
-                let mut d = ByteReader::new(&body[..body.len().min(8)]);
+                // Параметры типа читаются из начала записи; id/idNext/idChild
+                // лежат после 8 байтов данных (общий хвост). Короткая запись:
+                // недостающие параметры нули, id берётся со сдвигом на число
+                // недостающих байт (порт терпимее Java, см. тест).
+                let mut d = ByteReader::new(&body);
                 // check_null в Java читает и падает на короткой записи; здесь терпимо.
                 let short_body = body.clone();
                 let mut comparison = None;
@@ -467,6 +464,14 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                         log::warn!("Unsupported Type of TriggerGeneric");
                     }
                 }
+
+                // Параметры типа в полной записи занимают ровно 8 байт; на
+                // короткой id читается со сдвигом на недостающие байты.
+                let tail = d.position().min(8);
+                let shifted = body.get(tail..).unwrap_or(&[]);
+                common.id = le_u16_at(shifted, 0);
+                common.id_next = le_u16_at(shifted, 2);
+                common.id_child = le_u16_at(shifted, 4);
 
                 Trigger::Generic(TriggerGeneric {
                     common,
