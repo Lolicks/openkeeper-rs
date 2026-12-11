@@ -138,6 +138,9 @@ impl World {
         // `setAssignedTask` снимает прежнюю задачу
         let creature = &mut self.creatures[id.0];
         creature.research_work = None;
+        creature.train_work = None;
+        creature.training_task = false;
+        creature.training_started = false;
         creature.lair_work = None;
         creature.pay_work = None;
         creature.mood_work = None;

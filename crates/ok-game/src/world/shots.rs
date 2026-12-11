@@ -513,6 +513,9 @@ impl World {
                             let creature = &mut self.creatures[target.0];
                             creature.stop_navigation();
                             creature.research_work = None;
+                            creature.train_work = None;
+                            creature.training_task = false;
+                            creature.training_started = false;
                             creature.eat_work = None;
                             creature.lair_work = None;
                             creature.mood_work = None;

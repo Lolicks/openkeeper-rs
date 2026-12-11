@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use ok_assets::kwd::creatures::{animation_type, job_type, Creature};
+use ok_assets::kwd::creatures::{animation_type, creature_flag, job_type, Creature};
 use ok_assets::kwd::KwdFile;
 
 use super::hunger::animation_seconds;
@@ -155,6 +155,8 @@ impl World {
         }
         // GameLoopManager: ChickenAiSystem после CreatureAiSystem, до TaskManager
         self.tick_chicken_ai(kwd, time, rng);
+        // GameLoopManager: TrainingDummySystem после ChickenAiSystem.
+        self.tick_training_dummy(kwd, time);
         // GameLoopManager: LooseObjectSystem после ChickenAiSystem, до TaskManager
         self.tick_loose_objects(kwd);
         self.assign_diggers(kwd, unemployed, time, rng);
@@ -214,7 +216,7 @@ impl World {
             return;
         }
         if creature.condition != CreatureCondition::Mobile {
-            if creature.research_work.is_some() {
+            if creature.research_work.is_some() || creature.train_work.is_some() {
                 self.end_research_work(id);
             }
             return;
@@ -336,6 +338,15 @@ impl World {
         let creature = &self.creatures[id.0];
         if let Some(task) = creature.research_work {
             self.navigate_researcher(kwd, id, task, time);
+        } else if let Some(task) = creature.train_work {
+            self.navigate_creature_to_work(
+                kwd,
+                id,
+                center(task.dummy_tile),
+                Some(task.position),
+                Some(task.dummy_tile),
+                time,
+            );
         } else if let Some(work) = creature.eat_work {
             self.navigate_to_food(kwd, id, work, time);
         } else if let Some(work) = creature.lair_work {
@@ -416,9 +427,9 @@ impl World {
         }
     }
 
-    /// `findStuffToDo` → `findWork`: из профессий перенесено только исследование.
-    /// Без него существо получает гнев без работы (`addNoWorkAnger`): другие
-    /// любимые работы, Тренировка и Казино не перенесены и считаются недоступными.
+    /// `findStuffToDo` → `findWork`: из профессий перенесены исследование и
+    /// (после гнева без работы) тренировка. Другие любимые работы и Казино
+    /// не перенесены и считаются недоступными.
     /// Возвращает `foundWork`. Порядок нужд: цель героя (`KILL_PLAYER`),
     /// логово, сон, голод, жалованье. Отряд и прочие цели героя в оригинале
     /// идут раньше логова, золото рабочих и Казино — после жалованья; они
@@ -468,6 +479,14 @@ impl World {
         if !picked_lately {
             self.add_no_work_anger(def, id);
         }
+        // Дальше — Тренировка, если вид не относится к `NOT_TRAIN_WHEN_IDLE`
+        // (`findWork` в оригинале; Казино идёт после неё).
+        if !def.has_flag(creature_flag::NOT_TRAIN_WHEN_IDLE)
+            && self.try_assign_train(kwd, id, time, rng)
+        {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return true;
+        }
         false
     }
 
@@ -514,14 +533,20 @@ impl World {
             self.mood_work_update(kwd, id, def, work, time, rng);
             return;
         }
-        // Исследование прерывается голодом, затем усталостью, затем
-        // жалованьем, в том числе по пути к месту. Новая задача заменила его, состояние остаётся WORK.
-        if self.creatures[id.0].research_work.is_some()
+        // Исследование и тренировка прерываются голодом, затем
+        // усталостью, затем жалованьем, в том числе по пути к месту.
+        // Новая задача заменила их, состояние остаётся WORK.
+        if (self.creatures[id.0].research_work.is_some()
+            || self.creatures[id.0].train_work.is_some())
             && ((self.is_hungry(kwd, id, time) && self.go_to_eat(kwd, id, time))
                 || (self.has_lair(id) && self.is_need_for_sleep(def, id) && self.go_to_sleep(kwd, id, time))
                 || self.go_to_collect_pay(kwd, id, time, rng))
         {
             self.navigate_to_assigned_task(kwd, id, time, rng);
+            return;
+        }
+        if self.creatures[id.0].train_work.is_some() {
+            self.train_work_update(kwd, id, def, time, rng);
             return;
         }
         let creature = &self.creatures[id.0];

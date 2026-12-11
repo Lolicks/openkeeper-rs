@@ -40,6 +40,8 @@ mod experience;
 mod hatchery;
 mod health;
 mod creature_spawn;
+mod training;
+pub use training::TrainWork;
 mod decay;
 pub use decay::OBJECT_TIME_TO_LIVE;
 mod slap;
@@ -850,6 +852,8 @@ pub struct World {
     /// Состояние `CreatureSpawnSystem` и выбора порталов
     /// (`PortalCreatureChoice`): часы входов, благоволение и штрафы типов.
     creature_spawn: creature_spawn::CreatureSpawnState,
+    /// Порт `TrainingDummySystem`: конец отката (`DummyRecoil`) по объекту.
+    dummy_recoils: BTreeMap<WorldObjectId, f64>,
 }
 
 impl World {
@@ -992,6 +996,7 @@ impl World {
             fog: None,
             wooden_bridge_decay: BTreeMap::new(),
             creature_spawn: creature_spawn::CreatureSpawnState::default(),
+            dummy_recoils: BTreeMap::new(),
         };
 
         // Порт loadRooms(): сначала комнаты из редактора, затем все тайлы.

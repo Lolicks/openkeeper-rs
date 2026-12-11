@@ -249,6 +249,8 @@ pub(crate) struct AnimInput {
     pub ai_state: Option<AiState>,
     pub dig_work: bool,
     pub research_work: bool,
+    /// `Train` у манекена (`taskStarted`): взмахи (`MELEE_ATTACK`).
+    pub training: bool,
     pub eat_work: bool,
     pub imprisoned: bool,
     pub tortured: bool,
@@ -267,6 +269,7 @@ impl AnimInput {
             ai_state: creature.ai_state(),
             dig_work: creature.dig_work().is_some(),
             research_work: creature.research_work().is_some(),
+            training: creature.train_work().is_some() && creature.training_started(),
             eat_work: creature.eat_work().is_some(),
             imprisoned: creature.is_imprisoned(),
             tortured: creature.is_tortured(),
@@ -286,6 +289,7 @@ impl AnimInput {
             ai_state: None,
             dig_work: false,
             research_work: false,
+            training: false,
             eat_work: false,
             imprisoned: false,
             tortured: false,
@@ -334,6 +338,8 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
                 animation::DIG
             } else if input.research_work {
                 animation::RESEARCHING
+            } else if input.training {
+                animation::MELEE_ATTACK
             } else if input.eat_work {
                 animation::EATING
             } else {
@@ -632,6 +638,7 @@ mod tests {
             ai_state: Some(AiState::Idle),
             dig_work: false,
             research_work: false,
+            training: false,
             eat_work: false,
             imprisoned: false,
             tortured: false,

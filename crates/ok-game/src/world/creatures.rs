@@ -279,6 +279,8 @@ pub struct WorldCreature {
     pub(super) retry: Option<PathRetry>,
     steering: Option<Steering>,
     pub(super) research_work: Option<ResearchWork>,
+    /// Задача `Train`: тренировка в Тренировочной комнате.
+    pub(super) train_work: Option<super::TrainWork>,
     pub(super) research_job_picked_at: Option<f64>,
     /// Состояние автомата; `None` до `initState`.
     pub(super) ai_state: Option<super::research_work::AiState>,
@@ -445,6 +447,16 @@ impl WorldCreature {
         self.research_work.as_ref()
     }
 
+    /// Задача `Train`, если существо тренируется.
+    pub fn train_work(&self) -> Option<&super::TrainWork> {
+        self.train_work.as_ref()
+    }
+
+    /// `TaskComponent.taskStarted` задачи тренировки (опыт тренировки).
+    pub fn training_started(&self) -> bool {
+        self.training_started
+    }
+
     /// `Party.partyId`: `None` — существо вне партии.
     pub fn party_id(&self) -> Option<u32> {
         self.party_id
@@ -495,6 +507,7 @@ impl WorldCreature {
     /// `unassingCurrentTask`/`setAssignedTask`: снять задачу существа, какая бы ни была.
     pub(super) fn clear_tasks(&mut self) {
         self.research_work = None;
+        self.train_work = None;
         self.eat_work = None;
         self.lair_work = None;
         self.pay_work = None;
@@ -790,6 +803,7 @@ impl World {
                 retry: None,
                 steering: None,
                 research_work: None,
+                train_work: None,
                 research_job_picked_at: None,
                 ai_state: None,
                 recorded_state: None,
@@ -1931,6 +1945,7 @@ impl World {
             retry: None,
             steering: None,
             research_work: None,
+            train_work: None,
             research_job_picked_at: None,
             ai_state: None,
             recorded_state: None,

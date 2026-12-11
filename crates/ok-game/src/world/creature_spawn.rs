@@ -289,14 +289,49 @@ impl World {
         players
     }
 
-    /// Живые (не удалённые) существа игрока заданного типа.
+    /// Живые существа игрока заданного типа. Условие как у EntitySet
+    /// `PlayerCreatureSystem` (`CreatureComponent + Health + Owner`):
+    /// мёртвые (без `Health` после `processDeath`) не считаются.
     fn creature_type_count(&self, player_id: u8, creature_id: i16) -> i32 {
         self.creatures
             .iter()
             .filter(|creature| {
                 !creature.removed
+                    && creature.health.is_some()
                     && creature.owner_id == player_id
                     && creature.creature_id == creature_id
+            })
+            .count() as i32
+    }
+
+    /// Порт `PlayerCreatureControl.getTypeCount(creature)`
+    /// (`PlayerCreatureSystem` ведёт множества; здесь — подсчёт по факту).
+    pub fn keeper_creature_type_count(
+        &self,
+        player_id: u8,
+        creature_id: i16,
+    ) -> i32 {
+        self.creature_type_count(player_id, creature_id)
+    }
+
+    /// Порт `PlayerCreatureControl.getImpCount`.
+    pub fn keeper_imp_count(&self, kwd: &KwdFile, player_id: u8) -> i32 {
+        kwd.imp().map_or(0, |imp| {
+            self.creature_type_count(player_id, imp.creature_id)
+        })
+    }
+
+    /// Порт `PlayerCreatureControl.getTypeCount()`: живые существа
+    /// хранителя, исключая бесов.
+    pub fn keeper_creature_count(&self, kwd: &KwdFile, player_id: u8) -> i32 {
+        let imp_id = kwd.imp().map(|imp| imp.creature_id);
+        self.creatures
+            .iter()
+            .filter(|creature| {
+                !creature.removed
+                    && creature.health.is_some()
+                    && creature.owner_id == player_id
+                    && Some(creature.creature_id) != imp_id
             })
             .count() as i32
     }
@@ -467,27 +502,28 @@ impl World {
     }
 
     /// Мебель пола (объекты `objects[0..3]`) и стен (`objects[3..6]`)
-    /// комнаты: объекты, чья позиция (с округлением) на её тайлах.
-    fn room_furniture_counts(
+    /// комнаты: тайлы объектов, чья позиция (с округлением) на её тайлах.
+    /// Порядок — порядок создания объектов в мире.
+    pub(super) fn room_furniture_tiles(
         &self,
         kwd: &KwdFile,
         room: &super::RoomInstance,
-    ) -> (i32, i32) {
+    ) -> (Vec<(u16, u16)>, Vec<(u16, u16)>) {
         let Some(def) = kwd
             .rooms_by_terrain_id
             .as_ref()
             .and_then(|rooms| rooms.get(&room.terrain_id))
         else {
-            return (0, 0);
+            return (Vec::new(), Vec::new());
         };
         let floor_ids: HashSet<u8> = def.objects[0..3].iter().copied().filter(|&id| id != 0).collect();
         let wall_ids: HashSet<u8> = def.objects[3..6].iter().copied().filter(|&id| id != 0).collect();
         if floor_ids.is_empty() && wall_ids.is_empty() {
-            return (0, 0);
+            return (Vec::new(), Vec::new());
         }
         let tiles: HashSet<(u16, u16)> = room.coordinates.iter().copied().collect();
-        let mut floor = 0;
-        let mut wall = 0;
+        let mut floor = Vec::new();
+        let mut wall = Vec::new();
         for (_, object) in self.objects() {
             let tile = (
                 object.position[0].round() as i32,
@@ -504,12 +540,21 @@ impl World {
                 continue;
             }
             if floor_ids.contains(&object.object_id) {
-                floor += 1;
+                floor.push(tile);
             } else if wall_ids.contains(&object.object_id) {
-                wall += 1;
+                wall.push(tile);
             }
         }
         (floor, wall)
+    }
+
+    fn room_furniture_counts(
+        &self,
+        kwd: &KwdFile,
+        room: &super::RoomInstance,
+    ) -> (i32, i32) {
+        let (floor, wall) = self.room_furniture_tiles(kwd, room);
+        (floor.len() as i32, wall.len() as i32)
     }
 
     /// Пул игрока: тип есть и ещё не набран (`weight > pool` в Java —
