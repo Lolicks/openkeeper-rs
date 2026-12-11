@@ -3508,6 +3508,9 @@ mod tests {
         );
         let mut world = build_world(&kwd, &[3]);
         let id = world.creatures().next().expect("creature").0;
+        // Фикстура без WILL_FIGHT: `Peaceful` изначально есть.
+        assert!(world.creature(id).expect("creature").peaceful);
+        world.set_creature_will_fight(id, true);
         assert!(!world.creature(id).expect("creature").peaceful);
 
         let mut system = TriggerSystem::new();
