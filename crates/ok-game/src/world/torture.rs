@@ -680,6 +680,14 @@ impl World {
         let Some(start) = position_tile(creature.pose.position) else {
             return false;
         };
+        // `assignClosestRoomTask(TORTUREE)`: Пыточных нет — просьба.
+        if !self
+            .rooms
+            .iter()
+            .any(|room| room.owner_id == owner && Self::is_torture_room(kwd, room))
+        {
+            self.publish_room_wanted(owner, super::keeper_ai::WANTED_TORTUREE);
+        }
         let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
         let mut rooms: BTreeMap<u32, u32> = BTreeMap::new();
         for (index, room) in self.rooms.iter().enumerate() {

@@ -290,7 +290,12 @@ impl World {
             }
         }
 
-        let Some((_, tile)) = best else { return false };
+        let Some((_, tile)) = best else {
+            // `assignGoldToTreasuryTask`: полная или отсутствующая
+            // Сокровищница — просьба GOLD компьютерному игроку.
+            self.publish_room_wanted(owner, super::keeper_ai::WANTED_GOLD);
+            return false;
+        };
         self.gold_work.insert(id, GoldWork { tile });
         true
     }
@@ -1541,6 +1546,13 @@ impl World {
                         HaulWork::Rescue { target, spot: None, phase: HaulPhase::Fetch },
                         tile,
                     );
+                } else if self
+                    .keeper(owner)
+                    .is_some_and(|keeper| keeper.is_enemy(i16::from(creature.owner_id)))
+                    && self.room_type_count(owner, 11) == 0
+                {
+                    // `assignClosestRoomTask(PRISONER)`: Тюрем нет — просьба.
+                    self.publish_room_wanted(owner, super::keeper_ai::WANTED_PRISONER);
                 } else if self
                     .keeper(owner)
                     .is_some_and(|keeper| keeper.is_enemy(i16::from(creature.owner_id)))

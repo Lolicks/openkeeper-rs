@@ -351,6 +351,15 @@ impl World {
         }
         let creature = &self.creatures[id.0];
         let Some(start) = position_tile(creature.pose.position) else { return false };
+        // `assignClosestRoomTask(LAIR)`: комнат нет — просьба LAIR.
+        let has_lair_room = self
+            .rooms
+            .iter()
+            .any(|room| room.room_id == LAIR_ROOM_ID && room.owner_id == creature.owner_id);
+        if !has_lair_room {
+            let owner = creature.owner_id;
+            self.publish_room_wanted(owner, super::keeper_ai::WANTED_LAIR);
+        }
         // Как TreeMap в TaskManager: более поздняя комната на той же дистанции заменяет предыдущую.
         let mut rooms = BTreeMap::new();
         for &index in self.lairs.keys() {

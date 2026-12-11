@@ -127,7 +127,7 @@ impl World {
     /// `TaskManager.assignEatTask`: ближайшая по манхэттену доступная еда
     /// своего игрока. Сортировка устойчивая, при равных расстояниях первой
     /// идёт еда, загруженная раньше (у Java это порядок `HashSet` малых id).
-    /// Событие `ROOM_WANTED` (просьба построить Инкубатор) не перенесено.
+    /// Без еды — просьба о Инкубаторе (`ROOM_WANTED` FOOD).
     fn assign_eat_task(&mut self, kwd: &KwdFile, id: WorldCreatureId) -> bool {
         let creature = &self.creatures[id.0];
         let Some(start) = position_tile(creature.pose.position) else { return false };
@@ -137,6 +137,8 @@ impl World {
             .filter_map(|(food, object)| Some((food, position_tile([object.position[0], object.position[2]])?)))
             .collect();
         if foods.is_empty() {
+            let owner = self.creatures[id.0].owner_id;
+            self.publish_room_wanted(owner, super::keeper_ai::WANTED_FOOD);
             return false;
         }
         let distance = |p: Point| u32::from(start.0.abs_diff(p.0)) + u32::from(start.1.abs_diff(p.1));

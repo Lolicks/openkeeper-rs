@@ -382,6 +382,9 @@ impl World {
             return false;
         }
         let Some((room_index, dummy_tile)) = self.closest_train_spot(kwd, id, rng) else {
+            if self.room_type_count(owner, 7) == 0 {
+                self.publish_room_wanted(owner, super::keeper_ai::WANTED_TRAINEE);
+            }
             return false;
         };
         // `Train.getWorkPosition`: случайный угол, один раз на задачу.

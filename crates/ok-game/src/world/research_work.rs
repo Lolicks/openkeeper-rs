@@ -748,6 +748,11 @@ impl World {
         // findWork сперва вызывает isTaskAvailable (создаёт пробный Research),
         // затем assignTask (новый выбор места и новый бросок числа раундов).
         let Some((room, _)) = self.closest_research_spot(kwd, id, rng) else {
+            // `assignClosestRoomTask(RESEARCHER)`: комнат нет — просьба.
+            if self.room_type_count(creature.owner_id, 6) == 0 {
+                let owner = creature.owner_id;
+                self.publish_room_wanted(owner, super::keeper_ai::WANTED_RESEARCHER);
+            }
             return false;
         };
         rng.next_int(7);

@@ -62,6 +62,18 @@ const ROOMS_NOT_BUILT: [u8; 6] = [3, 5, 8, 9, 17, 22];
 const ROOMS_TO_GROW: [u8; 7] = [1, 2, 11, 14, 6, 7, 10];
 /// Спецпредметы, которые берёт компьютерный игрок (`SPECIALS_USED`).
 const SPECIALS_USED: [u8; 12] = [117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 128, 129];
+/// Типы просьб комнат (`ObjectType` для `RoomWanted`).
+pub(super) const WANTED_GOLD: u8 = 0;
+pub(super) const WANTED_LAIR: u8 = 1;
+pub(super) const WANTED_FOOD: u8 = 2;
+pub(super) const WANTED_RESEARCHER: u8 = 3;
+pub(super) const WANTED_TRAINEE: u8 = 4;
+pub(super) const WANTED_MANUFACTURER: u8 = 5;
+pub(super) const WANTED_PRISONER: u8 = 6;
+pub(super) const WANTED_TORTUREE: u8 = 7;
+pub(super) const WANTED_WORSHIPPER: u8 = 8;
+pub(super) const WANTED_GAMBLER: u8 = 9;
+
 /// Комната, которую просят существа, по типу хранилища (`ROOMS_WANTED`):
 /// золото, логово, еда, исследователь, тренирующийся, производитель,
 /// пленник, жертва пыток, молящийся, игрок.
@@ -363,6 +375,11 @@ pub(super) fn ai_preset(kwd: &KwdFile, type_raw: u8, map_name: &str) -> Ai {
 }
 
 impl World {
+    /// Публикация `RoomWanted` (хвост очереди хранителя для ИИ).
+    pub(super) fn publish_room_wanted(&mut self, player_id: u8, kind: u8) {
+        self.room_wanted.entry(player_id).or_default().push(kind);
+    }
+
     pub(super) fn ai_heart_point(&self, player_id: u8) -> Option<Point> {
         self.keeper(player_id)?
             .dungeon_heart_location()

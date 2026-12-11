@@ -682,6 +682,10 @@ impl World {
             return false;
         }
         let Some((room, tile)) = self.closest_manufacture_spot(kwd, id, rng) else {
+            if self.room_type_count(creature.owner_id, 10) == 0 {
+                let owner = creature.owner_id;
+                self.publish_room_wanted(owner, super::keeper_ai::WANTED_MANUFACTURER);
+            }
             return false;
         };
         let rounds = 6 + rng.next_int(7);

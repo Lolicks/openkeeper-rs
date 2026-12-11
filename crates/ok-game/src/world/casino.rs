@@ -318,6 +318,10 @@ impl World {
             return false;
         }
         let Some((room_index, tile)) = self.closest_casino_spot(kwd, id, rng) else {
+            if self.room_type_count(creature.owner_id, 15) == 0 {
+                let owner = creature.owner_id;
+                self.publish_room_wanted(owner, super::keeper_ai::WANTED_GAMBLER);
+            }
             return false;
         };
         let task = self.make_gamble_work(kwd, def, room_index, tile, time, rng);
