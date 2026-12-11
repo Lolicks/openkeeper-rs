@@ -309,6 +309,11 @@ pub struct WorldCreature {
     /// `GoodCreature` (раненый герой отступает в Логово героев,
     /// `CreatureController.withdrawToHeroLair`).
     pub(super) return_to_hero_lair: bool,
+    /// `CreatureComponent.tool`: герой из Hero Toolbox — флаг
+    /// `I_AM_A_TOOL` вещи `GoodCreature` (`CreatureFlag2` вещи, не
+    /// определения существа; ставится только при загрузке,
+    /// `CreaturesController.loadCreatures`).
+    pub(super) tool: bool,
     /// `PossessedMovement`: намерение движения вселённого существа (N1).
     pub(super) possessed_movement: Option<PossessedMovement>,
     pub pose: Pose,
@@ -772,6 +777,9 @@ struct Placed {
     /// `ReturnToHeroLair` из флага `RETURN_TO_HERO_LAIR` вещи `GoodCreature`;
     /// у прочих типов вещи — `false`.
     return_to_hero_lair: bool,
+    /// `CreatureComponent.tool` из флага `I_AM_A_TOOL` вещи `GoodCreature`
+    /// (`flags2` вещи); у прочих типов вещи — `false`.
+    tool: bool,
 }
 
 impl World {
@@ -792,6 +800,7 @@ impl World {
                 hero_objective_kind,
                 hero_objective_target,
                 return_to_hero_lair,
+                tool,
             ) = match thing {
                 Thing::GoodCreature(t) => (
                     0,
@@ -807,10 +816,15 @@ impl World {
                     // `spawnCreature(GoodCreature)`: флаг вещи даёт компонент
                     // `ReturnToHeroLair`.
                     t.base.flags & thing_creature_flag::RETURN_TO_HERO_LAIR != 0,
+                    // `loadCreatures`: только `GoodCreature` с флагом вещи
+                    // `I_AM_A_TOOL` становится Hero Toolbox существом.
+                    t.flags2 & thing_creature_flag2::I_AM_A_TOOL != 0,
                 ),
-                Thing::NeutralCreature(t) => (1, *t, NEUTRAL_PLAYER_ID, false, false, 0, 0, 0, false),
+                Thing::NeutralCreature(t) => {
+                    (1, *t, NEUTRAL_PLAYER_ID, false, false, 0, 0, 0, false, false)
+                }
                 Thing::KeeperCreature(t) if self.players.contains(&t.player_id) => {
-                    (2, t.base, t.player_id, false, false, 0, 0, 0, false)
+                    (2, t.base, t.player_id, false, false, 0, 0, 0, false, false)
                 }
                 Thing::DeadBody(t) if self.players.contains(&t.player_id) => (
                     3,
@@ -829,6 +843,7 @@ impl World {
                     0,
                     0,
                     false,
+                    false,
                 ),
                 _ => continue,
             };
@@ -841,6 +856,7 @@ impl World {
                 hero_objective_kind,
                 hero_objective_target,
                 return_to_hero_lair,
+                tool,
             });
         }
         for Placed {
@@ -852,6 +868,7 @@ impl World {
             hero_objective_kind,
             hero_objective_target,
             return_to_hero_lair,
+            tool,
         } in groups.into_iter().flatten()
         {
             let Some(def) = definitions.get(&base.creature_id) else {
@@ -898,6 +915,7 @@ impl World {
                 hero_objective_kind,
                 hero_objective_target,
                 return_to_hero_lair,
+                tool,
             );
         }
     }
@@ -924,6 +942,7 @@ impl World {
         hero_objective_kind: u8,
         hero_objective_target: i32,
         return_to_hero_lair: bool,
+        tool: bool,
     ) -> WorldCreatureId {
         let id = WorldCreatureId(self.creatures.len());
         self.creatures.push(WorldCreature {
@@ -996,6 +1015,7 @@ impl World {
                 hero_objective_kind,
                 hero_objective_target,
                 return_to_hero_lair,
+                tool,
                 possessed_movement: None,
                 pose: Pose {
                     position: [base.pos_x as f32, base.pos_y as f32],
@@ -1146,9 +1166,12 @@ impl World {
             own_land_health_increase,
             // Внутренний спавн (`spawnCreature(short, ...)` в Java) задачи
             // не назначает; партию и задачу ставит вызывающий (`spawnHeroParty`).
+            // `tool` здесь не ставится: в Java его задаёт только загрузка
+            // `GoodCreature` (`loadCreatures`).
             0,
             objective::NONE,
             0,
+            false,
             false,
         );
         self.creatures[id.0].pose.position = position;
@@ -1203,7 +1226,7 @@ impl World {
         if flags & terrain_flag::SOLID != 0 {
             return false;
         }
-        // `tool` (Hero Toolbox) не моделируется: возврат на Hero Lair пропущен.
+        // Возврат `tool` (Hero Toolbox) на Hero Lair при сбросе не реализован.
         if state.owner_id == player_id && flags & terrain_flag::OWNABLE != 0 {
             return true;
         }
@@ -2174,6 +2197,7 @@ impl World {
             hero_objective_kind: 0,
             hero_objective_target: 0,
             return_to_hero_lair: false,
+            tool: false,
             possessed_movement: None,
             pose: Pose {
                 position,

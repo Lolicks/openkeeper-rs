@@ -23,10 +23,14 @@ use ok_assets::kwd::variables::{creature_stat_type as stat, MiscType};
 use ok_assets::kwd::KwdFile;
 
 use super::{CreatureCondition, GameEvent, GameEventType, World, WorldCreatureId};
+use crate::movement::position_tile;
 use crate::world::research_work::AiState;
 
 /// `Utils.MAX_CREATURE_LEVEL`.
 pub const MAX_CREATURE_LEVEL: i32 = 10;
+
+/// `CreaturesController.HERO_LAIR_TERRAIN_ID`.
+const HERO_LAIR_TERRAIN_ID: u8 = 35;
 
 /// Порт `CreatureExperienceSystem.ExperienceGainReason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +398,38 @@ impl World {
         }
     }
 
+    /// `CreaturesController.levelUpTools`: живые Hero Toolbox существа
+    /// (`tool == true`, с компонентом здоровья), всё ещё стоящие на
+    /// Hero Lair, получают уровень индикатора и ноль опыта. Игрока
+    /// оригинал не фильтрует: `tool`-существа принадлежат GOOD, а
+    /// индикатор поворачивает хранитель. Существо в руке теряет
+    /// позицию (Java снимает `Position`), поэтому не попадает в набор.
+    pub(super) fn level_up_tools(&mut self, kwd: &KwdFile, level: i32) {
+        let targets: Vec<WorldCreatureId> = self
+            .creatures
+            .iter()
+            .enumerate()
+            .filter_map(|(index, creature)| {
+                if !creature.tool
+                    || creature.removed
+                    || creature.hand_carried
+                    || creature.condition == CreatureCondition::Dead
+                    || creature.health.is_none()
+                    || i32::from(creature.level) == level
+                {
+                    return None;
+                }
+                let tile = position_tile(creature.pose.position)?;
+                self.tile(tile.0, tile.1)
+                    .is_some_and(|state| state.terrain_id == HERO_LAIR_TERRAIN_ID)
+                    .then_some(WorldCreatureId(index))
+            })
+            .collect();
+        for id in targets {
+            self.level_up_creature(kwd, id, level, 0);
+        }
+    }
+
     /// `isFightingACreature`: цель — существо, путь не строится, состояние
     /// боя уже наступило.
     fn is_fighting_a_creature(&self, id: WorldCreatureId) -> bool {
@@ -485,7 +521,10 @@ mod tests {
 
     use ok_assets::kwd::creatures::{creature_flag, Creature, CreatureAttributes};
     use ok_assets::kwd::terrain::{terrain_flag, Terrain};
-    use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
+    use ok_assets::kwd::things::{
+        thing_creature_flag, thing_creature_flag2, CreatureThing, GoodCreature, KeeperCreature,
+        Thing,
+    };
     use ok_assets::kwd::variables::{
         creature_stat_type as stat, CreatureStats, MiscType, MiscVariable,
     };
@@ -879,5 +918,99 @@ mod tests {
             Some(super::super::GameEventEntity::Creature(WorldCreatureId(0)))
         );
         assert_eq!(events[0].tile, Some((0, 0)));
+    }
+
+    /// `CreaturesController.levelUpTools`: `tool` на Hero Lair получает
+    /// уровень индикатора с нулём опыта; не-tool, tool вне Hero Lair и
+    /// мёртвый tool не меняются, повторный вызов с тем же уровнем молчит.
+    #[test]
+    fn level_up_tools_levels_only_tools_on_hero_lair() {
+        const HERO_LAIR: u8 = 35;
+        let hero = |x: i32, tool: bool| GoodCreature {
+            base: CreatureThing {
+                creature_id: 22,
+                pos_x: x,
+                pos_y: 0,
+                level: 1,
+                initial_health: 100,
+                flags: thing_creature_flag::WILL_FIGHT,
+                ..CreatureThing::default()
+            },
+            flags2: if tool {
+                thing_creature_flag2::I_AM_A_TOOL
+            } else {
+                0
+            },
+            ..GoodCreature::default()
+        };
+        let kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: TICKS_PER_SEC,
+                ..LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: 4,
+                height: 1,
+                tiles: [HERO_LAIR, HERO_LAIR, 1, HERO_LAIR]
+                    .into_iter()
+                    .map(|terrain_id| Tile {
+                        terrain_id,
+                        player_id: OWNER,
+                        bridge: BridgeTerrainType::None,
+                        unknown: 0,
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [
+                    (
+                        1,
+                        Terrain {
+                            terrain_id: 1,
+                            flags: terrain_flag::OWNABLE,
+                            ..Terrain::default()
+                        },
+                    ),
+                    (
+                        HERO_LAIR,
+                        Terrain {
+                            terrain_id: HERO_LAIR,
+                            flags: terrain_flag::OWNABLE,
+                            ..Terrain::default()
+                        },
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            creatures: Some([(22, definition(22, ""))].into()),
+            things: Some(vec![
+                Thing::GoodCreature(hero(0, true)),
+                Thing::GoodCreature(hero(1, false)),
+                Thing::GoodCreature(hero(2, true)),
+                Thing::GoodCreature(hero(3, true)),
+            ]),
+            ..KwdFile::default()
+        };
+        let mut world = World::new(&kwd, &[OWNER]).expect("world");
+        assert_eq!(world.creatures.len(), 4);
+        // Мёртвый tool: в Java у трупа нет компонента Health.
+        world.creatures[3].condition = CreatureCondition::Dead;
+        world.creatures[3].health = None;
+        world.creatures[0].experience = 50;
+        world.take_game_events();
+
+        world.level_up_tools(&kwd, 4);
+
+        let levels: Vec<u8> = world.creatures.iter().map(|creature| creature.level).collect();
+        assert_eq!(levels, [4, 1, 1, 1]);
+        assert_eq!(world.creatures[0].experience, 0);
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::CreatureLevelUp);
+
+        // Тот же уровень снова: Java пропускает (`level != level` в фильтре).
+        world.level_up_tools(&kwd, 4);
+        assert!(world.take_game_events().is_empty());
     }
 }

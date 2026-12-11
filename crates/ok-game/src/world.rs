@@ -1236,6 +1236,9 @@ impl World {
         // `additional_mesh` (level − 1; `None` — начальный 1), а
         // `rotation` шагает на 1/10 оборота за щелчок. Индикатор
         // опознаётся не по id, а по `start_state == 51`, как в Java.
+        // После поворота — `CreaturesController.levelUpTools(level)`.
+        // Шлёпок вниз (`turnLevelIndicator(entity, -1)`) здесь недоступен:
+        // в порте шлёпок есть только по существам, пути шлёпка по объекту нет.
         const MPD_LEVEL_INDICATOR_START_STATE: u8 = 51;
         const MAX_CREATURE_LEVEL: u8 = 10;
         let indicator = self.objects().find_map(|(id, object)| {
@@ -1254,6 +1257,7 @@ impl World {
                 .tile(tile.0, tile.1)
                 .is_some_and(|state| state.owner_id == player_id)
             {
+                let mut new_level = None;
                 if let Some(object) = self
                     .objects
                     .get_mut(indicator_id.0)
@@ -1266,6 +1270,10 @@ impl World {
                     let next = level % MAX_CREATURE_LEVEL + 1;
                     object.additional_mesh = Some(next - 1);
                     object.rotation += std::f32::consts::TAU / f32::from(MAX_CREATURE_LEVEL);
+                    new_level = Some(next);
+                }
+                if let Some(level) = new_level {
+                    self.level_up_tools(kwd, i32::from(level));
                 }
                 return None;
             }
@@ -4505,5 +4513,63 @@ mod tests {
         let object = world.object(indicator).expect("индикатор остался на карте");
         assert_eq!(object.additional_mesh, Some(0), "после 10 уровень снова 1");
         assert!((object.rotation - std::f32::consts::TAU).abs() < 1e-5);
+    }
+
+    /// `GameWorldController.turnLevelIndicator` + `levelUpTools`: клик
+    /// поворачивает индикатор на уровень 2, и tool-герой (Good, владелец
+    /// 1 — не кликающий хранитель) на Hero Lair получает уровень 2;
+    /// не-tool на Hero Lair и tool вне Hero Lair остаются на 1.
+    #[test]
+    fn level_indicator_turn_levels_tools_on_hero_lair() {
+        const INDICATOR_OBJECT_ID: u8 = 55;
+        const MPD_LEVEL_INDICATOR_START_STATE: u8 = 51;
+        const HERO_LAIR: u8 = 35;
+        const GOOD: u8 = 1;
+        let (mut kwd, mut world) = hand_world();
+        kwd.objects = Some(BTreeMap::from([(
+            INDICATOR_OBJECT_ID,
+            ok_assets::kwd::catalog::GameObject {
+                object_id: INDICATOR_OBJECT_ID,
+                start_state: MPD_LEVEL_INDICATOR_START_STATE,
+                ..Default::default()
+            },
+        )]));
+        kwd.creatures = Some(BTreeMap::from([(
+            1,
+            ok_assets::kwd::creatures::Creature {
+                creature_id: 1,
+                ..Default::default()
+            },
+        )]));
+        let indicator = world.push_object(WorldObject {
+            object_id: INDICATOR_OBJECT_ID,
+            owner_id: PLAYER,
+            position: [0.0, FLOOR_HEIGHT, 0.0],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+            decay: None,
+        });
+
+        let tool_on_lair = world.push_test_creature([2.0, 0.0], GOOD, false, false);
+        world.creatures[tool_on_lair.0].tool = true;
+        world.tile_mut(2, 0).unwrap().terrain_id = HERO_LAIR;
+        let plain_on_lair = world.push_test_creature([3.0, 0.0], GOOD, false, false);
+        world.tile_mut(3, 0).unwrap().terrain_id = HERO_LAIR;
+        let tool_off_lair = world.push_test_creature([0.0, 2.0], GOOD, false, false);
+        world.creatures[tool_off_lair.0].tool = true;
+
+        assert!(world.take_hand_object_at_for_player(&kwd, (0, 0), PLAYER).is_none());
+
+        let object = world.object(indicator).expect("индикатор остался на карте");
+        assert_eq!(object.additional_mesh, Some(1), "уровень 2");
+        assert_eq!(world.creatures[tool_on_lair.0].level, 2);
+        assert_eq!(world.creatures[plain_on_lair.0].level, 1);
+        assert_eq!(world.creatures[tool_off_lair.0].level, 1);
     }
 }
