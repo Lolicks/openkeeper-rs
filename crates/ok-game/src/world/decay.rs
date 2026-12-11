@@ -331,6 +331,8 @@ impl World {
         self.remove_casino_objects(room_index);
         // `RoomPrisonerControl.destroy`: пленники тюрьмы на свободе.
         self.remove_prison(room_index);
+        // `RoomTortureeControl.destroy`: жертвы Пыточной на свободе.
+        self.remove_torture_chamber(room_index);
         // `removeRoomInstances` снимает `roomId` с тайлов и сигналит комнате.
         self.detach_gold_room(kwd, room_index, true);
     }

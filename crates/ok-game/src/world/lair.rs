@@ -299,6 +299,7 @@ impl World {
         creature.haul_work = None;
         creature.gamble_work = None;
         creature.collect_work = None;
+        creature.torture_work = None;
         creature.training_task = false;
         creature.training_started = false;
         creature.eat_work = None;
@@ -377,6 +378,7 @@ impl World {
                 creature.haul_work = None;
                 creature.gamble_work = None;
                 creature.collect_work = None;
+                creature.torture_work = None;
                 creature.training_task = false;
                 creature.training_started = false;
                 creature.eat_work = None;

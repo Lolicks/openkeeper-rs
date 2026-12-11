@@ -293,6 +293,12 @@ pub struct WorldCreature {
     pub(super) gamble_work: Option<super::GambleWork>,
     /// Задача `CollectWinnings`: сбор выигрыша.
     pub(super) collect_work: Option<super::CollectWork>,
+    /// Компонент `CreatureTortured`: состояние жертвы пыток.
+    pub(super) tortured_info: Option<super::CreatureTorturedInfo>,
+    /// `CreatureImprisoned.healthCheckTime` (пер-секундное лечение в тюрьме).
+    pub(super) imprisoned_health_check: Option<f64>,
+    /// Задача `Torture` палача.
+    pub(super) torture_work: Option<super::TortureWork>,
     pub(super) research_job_picked_at: Option<f64>,
     /// Состояние автомата; `None` до `initState`.
     pub(super) ai_state: Option<super::research_work::AiState>,
@@ -492,6 +498,16 @@ impl WorldCreature {
         self.gamble_work.as_ref()
     }
 
+    /// Компонент `CreatureTortured`, если существо — жертва пыток.
+    pub fn tortured_info(&self) -> Option<&super::CreatureTorturedInfo> {
+        self.tortured_info.as_ref()
+    }
+
+    /// Задача `Torture`, если существо пытает (или терпит пытку).
+    pub fn torture_work(&self) -> Option<&super::TortureWork> {
+        self.torture_work.as_ref()
+    }
+
     /// `TaskComponent.taskStarted` задачи тренировки (опыт тренировки).
     pub fn training_started(&self) -> bool {
         self.training_started
@@ -551,6 +567,7 @@ impl WorldCreature {
         self.manufacture_work = None;
         self.gamble_work = None;
         self.collect_work = None;
+        self.torture_work = None;
         self.eat_work = None;
         self.lair_work = None;
         self.pay_work = None;
@@ -858,6 +875,9 @@ impl World {
                 casino_big_winner: None,
                 gamble_work: None,
                 collect_work: None,
+                tortured_info: None,
+                imprisoned_health_check: None,
+                torture_work: None,
                 research_job_picked_at: None,
                 ai_state: None,
                 recorded_state: None,
@@ -2007,6 +2027,9 @@ impl World {
             casino_big_winner: None,
             gamble_work: None,
             collect_work: None,
+            tortured_info: None,
+            imprisoned_health_check: None,
+            torture_work: None,
             research_job_picked_at: None,
             ai_state: None,
             recorded_state: None,

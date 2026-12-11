@@ -178,6 +178,8 @@ impl World {
         // в оригинале — отдельный такт после HaulingSystem по списку
         // систем (бросок делается при вселении в `store_prisoner`).
         self.tick_prisons(kwd);
+        // GameLoopManager: CreatureTorturingSystem после PrisonOvercrowdingSystem.
+        self.tick_torturing(kwd, tpf);
         self.assign_diggers(kwd, unemployed, time, rng);
         // GameLoopManager: TrapSystem и ShotSystem после TaskManager;
         // FreezeSystem — между ними.
@@ -240,6 +242,7 @@ impl World {
                 || creature.manufacture_work.is_some()
                 || creature.gamble_work.is_some()
                 || creature.collect_work.is_some()
+                || creature.torture_work.is_some()
             {
                 self.end_research_work(id);
             }
@@ -402,6 +405,15 @@ impl World {
             );
         } else if let Some(task) = creature.collect_work {
             self.navigate_creature_to_work(kwd, id, center(task.tile), None, Some(task.tile), time);
+        } else if let Some(task) = creature.torture_work {
+            self.navigate_creature_to_work(
+                kwd,
+                id,
+                center(task.device_tile),
+                Some(task.position),
+                Some(task.face),
+                time,
+            );
         } else if let Some(work) = creature.eat_work {
             self.navigate_to_food(kwd, id, work, time);
         } else if let Some(work) = creature.lair_work {
@@ -546,6 +558,12 @@ impl World {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return true;
         }
+        if def.happy_jobs.iter().any(|job| job.job_type == job_type::TORTURE)
+            && self.try_assign_torture(kwd, id, def, time, rng)
+        {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return true;
+        }
         // Не нашедшее работы существо гневается, если не брало работу последние 5 секунд
         if !picked_lately {
             self.add_no_work_anger(def, id);
@@ -614,6 +632,11 @@ impl World {
         // жалованьем (`WORK.update` в оригинале).
         if self.creatures[id.0].collect_work.is_some() {
             self.collect_work_update(kwd, id, def, time, rng);
+            return;
+        }
+        // `Torture` тоже вне прерываемого списка.
+        if self.creatures[id.0].torture_work.is_some() {
+            self.torture_work_update(kwd, id, def, time, rng);
             return;
         }
         // Исследование, тренировка, мастерская и азартные игры прерываются голодом,
@@ -741,6 +764,7 @@ impl World {
         self.creatures[id.0].haul_work = None;
         self.creatures[id.0].gamble_work = None;
         self.creatures[id.0].collect_work = None;
+        self.creatures[id.0].torture_work = None;
         self.creatures[id.0].lair_work = None;
         self.creatures[id.0].pay_work = None;
         self.creatures[id.0].mood_work = None;

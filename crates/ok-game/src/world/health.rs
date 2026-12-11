@@ -393,6 +393,9 @@ impl World {
     /// `HealthSystem.calculateHealthChange` без тюрьмы, пыток и `HealthGain`.
     fn health_change(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, tps: i32, in_lair: i32) -> i32 {
         let horny = self.creature_def(kwd, id).is_some_and(|def| def.has_flag(creature_flag::IS_HORNY));
+        let torture_change = self
+            .creature_def(kwd, id)
+            .map_or(0, |def| i32::from(def.attributes.torture_hp_change));
         let hero_lair = self.hero_lair_healing(kwd, id);
         let own_land = self.on_own_land(id);
         let creature = &mut self.creatures[id.0];
@@ -407,6 +410,24 @@ impl World {
             }
         }
         let hero_lair = if health.current != health.maximum { hero_lair } else { 0 };
+        // Тюрьма: раз в секунду лечение, прочие изменения не идут.
+        if creature.imprisoned {
+            let check = creature.imprisoned_health_check.get_or_insert(time);
+            if time - *check >= 1.0 {
+                *check += 1.0;
+                delta += misc_value(kwd, MiscType::PrisonModifyCreatureHealthPerSecond) as i32;
+                return delta;
+            }
+        }
+        // Пытки: раз в `tortureInterval` — `tortureHpChange` жертвы.
+        if let Some(info) = creature.tortured_info.as_mut() {
+            let interval = super::torture::torture_interval(tps);
+            if time - info.health_check_time >= interval {
+                info.health_check_time += interval;
+                delta += torture_change;
+                return delta;
+            }
+        }
         delta += hero_lair;
         // Регенерация на своей земле: у существа — каждый такт, с округлением вниз
         if health.current != health.maximum && hero_lair == 0 && creature.own_land_health_increase > 0 && own_land {

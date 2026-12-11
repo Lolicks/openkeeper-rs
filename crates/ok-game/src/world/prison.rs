@@ -405,6 +405,7 @@ impl World {
         {
             let creature = &mut self.creatures[prisoner.0];
             creature.imprisoned = true;
+            creature.imprisoned_health_check = Some(self.game_time);
             creature.control_id = owner;
             creature.pose.position = [f32::from(spot.0), f32::from(spot.1)];
             creature.hauled_by = None;
@@ -419,7 +420,7 @@ impl World {
         let extra = self.prison_prisoner_count(room_index) - self.prison_capacity(room_index);
         if extra > 0 {
             let pct = misc_value(kwd, MiscType::OvercrowdingJailBreakPercentagePerExtraCreature) as i32;
-            if self.fast_math.next_int(100) < extra * pct {
+            if (self.fast_math.next_int(100) as i32) < extra * pct {
                 self.release_prisoners(room_index);
             }
         }

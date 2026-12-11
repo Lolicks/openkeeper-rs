@@ -79,6 +79,8 @@ pub use mood_work::{MoodTask, MoodWork};
 mod pay;
 mod prison;
 pub use prison::PrisonStorage;
+mod torture;
+pub use torture::{CreatureTorturedInfo, KeeperInfo, TortureStorage, TortureWork};
 mod treasury;
 pub use treasury::Treasury;
 pub use pay::{CreaturePay, PayWork, MAX_COLLECTION_ATTEMPTS};
@@ -874,6 +876,10 @@ pub struct World {
     casinos: BTreeMap<u32, casino::CasinoRoom>,
     /// Порт `RoomPrisonerControl`: пленники по комнатам тюрем.
     prisons: BTreeMap<u32, prison::PrisonStorage>,
+    /// Порт `RoomTortureeControl`: жертвы по Пыточным.
+    tortures: BTreeMap<u32, torture::TortureStorage>,
+    /// Порт `KeeperInformation`: что палач знает о хранителе.
+    keeper_info: BTreeMap<(u8, u8), torture::KeeperInfo>,
     /// Порт `CasinoDisco`: начало дискотеки по номеру комнаты.
     casino_discos: BTreeMap<u32, f64>,
     /// Порт `Spin`: конец вращения объекта (`SpinSystem`).
@@ -1028,6 +1034,8 @@ impl World {
             next_battle_id: 1,
             casinos: BTreeMap::new(),
             prisons: BTreeMap::new(),
+            tortures: BTreeMap::new(),
+            keeper_info: BTreeMap::new(),
             casino_discos: BTreeMap::new(),
             spinning: BTreeMap::new(),
         };
