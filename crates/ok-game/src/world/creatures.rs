@@ -193,6 +193,8 @@ pub struct WorldCreature {
     pub(super) invisible: Option<f64>,
     /// `OnFire.endTime`, пока существо горит (эффекты пламени — U34).
     pub(super) on_fire: Option<f64>,
+    /// Момент конца состояния `CHICKEN` (`CreatureAi.duration`).
+    pub(super) chicken_end: Option<f64>,
     /// Компонент `SummonedReaper`, если существо вызвано заклинанием.
     pub(super) summoned_reaper: Option<SummonedReaper>,
     pub level: u8,
@@ -717,6 +719,7 @@ impl World {
                 invulnerable: None,
                 invisible: None,
                 on_fire: None,
+                chicken_end: None,
                 summoned_reaper: None,
                 level: base.level,
                 height: attrs.height,
@@ -1855,6 +1858,7 @@ impl World {
             invulnerable: None,
             invisible: None,
             on_fire: None,
+            chicken_end: None,
             summoned_reaper: None,
             level: 1,
             height: 1.0,

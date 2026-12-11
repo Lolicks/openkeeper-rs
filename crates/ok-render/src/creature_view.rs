@@ -349,7 +349,8 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
             | AiState::Flee
             | AiState::BackOff
             | AiState::CallToArms
-            | AiState::Stunned,
+            | AiState::Stunned
+            | AiState::Chicken,
         ) => {
             animation::STAND_STILL
         }

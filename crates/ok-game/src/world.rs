@@ -2742,9 +2742,25 @@ impl World {
         self.fog = Some(fog);
     }
 
+    /// Порт `FogOfWarController.startSightOfEvil` для локального
+    /// наблюдателя: окно Sight of Evil в его тумане.
+    pub fn reveal_sight_of_evil(
+        &mut self,
+        centre: crate::navigation::Point,
+        radius: i32,
+        duration_ticks: i32,
+        player_id: u8,
+    ) {
+        if let Some(fog) = &mut self.fog {
+            if fog.viewer_id() == player_id {
+                fog.start_sight_of_evil(centre, radius, duration_ticks);
+            }
+        }
+    }
+
     /// Обновить туман из существ-наблюдателей. Радиус зрения — из данных
     /// существа (`Creature.Attributes.distanceCanSee`), иначе 2 тайла.
-    pub fn update_fog_of_war(&mut self, kwd: &KwdFile) {
+    pub fn update_fog_of_war(&mut self, kwd: &KwdFile, tpf: f32) {
         let Some(mut fog) = self.fog.take() else {
             return;
         };
@@ -2793,6 +2809,8 @@ impl World {
             });
         }
         fog.update_observers(&observers, |point| self.fog_blocks_sight(kwd, point));
+        // `updateSightOfEvil`: окно заклинания тикает игровыми тактами.
+        fog.tick_sight(f64::from(tpf) * f64::from(self.logic_ticks_per_second()));
         self.fog = Some(fog);
     }
 
@@ -4171,13 +4189,13 @@ mod tests {
 
         assert!(!world.is_visible(1, 2));
         world.fog_of_war_mut().expect("fog").clear();
-        world.update_fog_of_war(&kwd);
+        world.update_fog_of_war(&kwd, 0.0);
         assert!(world.is_explored(1, 2), "видно стену под существом");
         let explored_r2 = explored_count(&world);
 
         world.fog_of_war_mut().expect("fog").clear();
         set_observers(&mut kwd, 3.0, 4.0);
-        world.update_fog_of_war(&kwd);
+        world.update_fog_of_war(&kwd, 0.0);
         let explored_r3 = explored_count(&world);
         assert!(
             explored_r3 > explored_r2,
@@ -4188,7 +4206,7 @@ mod tests {
         // Чужое существо туман не раскрывает.
         let before = explored_count(&world);
         world.push_test_creature([0.0, 2.0], OTHER, false, false);
-        world.update_fog_of_war(&kwd);
+        world.update_fog_of_war(&kwd, 0.0);
         assert_eq!(explored_count(&world), before);
     }
 }

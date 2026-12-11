@@ -14,10 +14,9 @@
 //! `CREATE_CREATURE`, `CREATE_OBJECT`, `MODIFY_HEALTH`, `MODIFY_ARMOUR`,
 //! `TURNCOAT`, `DRAIN`, `INSTANTANEOUS_HIT`, `SUMMON_REAPER`, `RAISE_DEAD`,
 //! `POSSESS_CREATURE`, `FREEZE`, `POISON_SPIT`, `INVISIBLE`,
-//! `INVUNERABLE`, `ALARM`, `TREMOR`, `INFERNO`, `WIND`, `LIGHTNING` и
-//! пустого `FEAR`; остальные процессоры Java (`CHICKEN`,
-//! `SIGHT_OF_EVIL`) требуют отсутствующих состояний и вида — пока no-op,
-//! как неописанные типы у Java (только warning в лог).
+//! `INVUNERABLE`, `ALARM`, `TREMOR`, `INFERNO`, `WIND`, `LIGHTNING`,
+//! `CHICKEN`, `SIGHT_OF_EVIL` и пустого `FEAR` — все процессоры Java
+//! подключены; неописанные типы остаются no-op, как у Java (warning в лог).
 //! Дочерние выстрелы поддерживаются, если id есть в каталоге `Shots.kwd`.
 //! Вода/лава: Java `ShotSystem` их не обрабатывает, здесь попадание
 //! включается флагами `HIT_WATER`/`HIT_LAVA` и оставляет
@@ -661,6 +660,58 @@ impl World {
                                 self.knock_down(kwd, target);
                             }
                         }
+                    }
+                }
+            }
+            Some(ShotProcessType::Chicken) => {
+                // Порт `CreatureController.turnIntoChicken(shotData1)`:
+                // иммунных и занятых непрерываемыми состояниями не трогает.
+                if let Some(target) = target {
+                    let turn = self.creature(target).is_some_and(|creature| {
+                        !creature.removed
+                            && creature.possessed_movement.is_none()
+                            && !kwd.creatures
+                                .as_ref()
+                                .and_then(|defs| defs.get(&creature.creature_id))
+                                .is_some_and(|def| def.has_flag(creature_flag::IS_IMMUNE_TO_CHICKEN))
+                            && matches!(
+                                creature.ai_state,
+                                None | Some(
+                                    super::AiState::Idle
+                                        | super::AiState::Work
+                                        | super::AiState::Eating
+                                        | super::AiState::Sleeping
+                                        | super::AiState::Fight
+                                        | super::AiState::Flee
+                                        | super::AiState::MeleeAttack
+                                        | super::AiState::Chicken
+                                )
+                            )
+                    });
+                    if turn {
+                        self.gold_work.remove(&target);
+                        let creature = &mut self.creatures[target.0];
+                        creature.exit_state();
+                        creature.clear_tasks();
+                        creature.stop_navigation();
+                        creature.ai_state = Some(super::AiState::Chicken);
+                        creature.state_started_at = self.game_time;
+                        creature.chicken_end =
+                            Some(self.game_time + f64::from(shot.shot_data1));
+                    }
+                }
+            }
+            Some(ShotProcessType::SightOfEvil) => {
+                // Порт процессора `SIGHT_OF_EVIL`: радиус — shotData1,
+                // длительность — здоровье выстрела в игровых тиках.
+                if shot.shot_data1 > 0 {
+                    if let Some(tile) = position_tile([shot.position[0], shot.position[2]]) {
+                        self.reveal_sight_of_evil(
+                            tile,
+                            shot.shot_data1,
+                            i32::from(definition.health),
+                            shot.owner_id,
+                        );
                     }
                 }
             }
@@ -1856,6 +1907,50 @@ mod tests {
             world.tick_tremors(&kwd, &mut rng);
         }
         assert!(world.tile(1, 0).unwrap().health < health_before);
+    }
+
+    /// `CHICKEN`: прерываемое существо клюёт до конца срока, затем `IDLE`.
+    #[test]
+    fn chicken_process_turns_and_expires() {
+        let (kwd, mut world) = world_with(
+            5,
+            vec![1; 5],
+            vec![process_shot(ShotProcessType::Chicken)],
+        );
+        let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+
+        assert!(world.create_shot(&kwd, 1, 5, 0, PLAYER, [0.0, 1.0, 0.0], Some(enemy), None));
+        assert_eq!(
+            world.creature(enemy).unwrap().ai_state,
+            Some(crate::world::AiState::Chicken)
+        );
+
+        let mut rng = crate::navigation::JavaRandom::new(0);
+        world.tick_researcher(&kwd, enemy, 4.9, 0.25, &mut rng);
+        assert_eq!(
+            world.creature(enemy).unwrap().ai_state,
+            Some(crate::world::AiState::Chicken)
+        );
+        world.tick_researcher(&kwd, enemy, 5.0, 0.25, &mut rng);
+        assert_eq!(
+            world.creature(enemy).unwrap().ai_state,
+            Some(crate::world::AiState::Idle)
+        );
+    }
+
+    /// `SIGHT_OF_EVIL`: тайлы под окном видны хранителю без исследования.
+    #[test]
+    fn sight_of_evil_reveals_temporarily() {
+        let mut shot = process_shot(ShotProcessType::SightOfEvil);
+        shot.health = 30;
+        let (kwd, mut world) = world_with(9, vec![1; 9], vec![shot]);
+        world.enable_fog_of_war(&kwd, PLAYER);
+
+        assert!(world.create_shot(&kwd, 1, 3, 0, PLAYER, [4.0, 1.0, 0.0], None, None));
+        world.update_fog_of_war(&kwd, 0.25);
+        let fog = world.fog_of_war().expect("fog");
+        assert!(fog.is_visible((4, 0), false));
+        assert!(!fog.is_explored((4, 0)));
     }
 
     /// U28: стена останавливает выстрел; `DIE_WHEN_HIT_SOLID` удаляет его.

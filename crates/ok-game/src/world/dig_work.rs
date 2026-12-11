@@ -393,6 +393,17 @@ impl World {
         if creature.frozen.is_some() {
             return None;
         }
+        // `CHICKEN`: рабочий клюёт землю до конца срока заклинания.
+        if creature.ai_state == Some(super::AiState::Chicken) {
+            match creature.chicken_end {
+                Some(end) if time >= end => {
+                    creature.chicken_end = None;
+                    creature.ai_state = Some(super::AiState::Idle);
+                    creature.state_started_at = time;
+                }
+                _ => return None,
+            }
+        }
         let Some(feet) = position_tile(creature.pose.position) else { return None };
         let stopped = creature.navigation().is_none();
         let first = creature.worker_motionless.is_none();

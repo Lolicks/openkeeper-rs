@@ -43,6 +43,8 @@ pub enum AiState {
     CallToArms,
     /// `STUNNED`: заморожено (`FreezeSystem`) — стоит до оттаивания.
     Stunned,
+    /// `CHICKEN`: заклинание Chicken — клюёт землю до `chicken_end`.
+    Chicken,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -160,7 +162,7 @@ impl World {
         self.tick_freeze(time);
         self.tick_shots(kwd, tpf);
         // Порт `FogOfWarController.processTick`: обновление из наблюдателей.
-        self.update_fog_of_war(kwd);
+        self.update_fog_of_war(kwd, tpf);
     }
 
     /// Подмножество GameLoopManager: книги, затем задания существ с отдельным
@@ -277,6 +279,7 @@ impl World {
             Some(AiState::CallToArms) => {
                 self.call_to_arms_update(kwd, id, def, time, rng)
             }
+            Some(AiState::Chicken) => self.chicken_update(kwd, id, def, time, rng),
             _ => self.idle_update(kwd, id, def, time, rng),
         }
         // Состояние сверяется только в конце такта: смены внутри такта
@@ -321,6 +324,8 @@ impl World {
             AiState::BackOff => self.start_back_off(kwd, id, time),
             // STUNNED.enter пуст: заморозка уже сняла задачи и остановку.
             AiState::Stunned => {}
+            // CHICKEN.enter: задачи сняты и задана точка клевания.
+            AiState::Chicken => {}
         }
     }
 
@@ -365,6 +370,20 @@ impl World {
             HERO_IDLE_TICKS / f32::from(self.logic_ticks_per_second())
         } else {
             IDLE_RECHECK_INTERVAL
+        }
+    }
+
+    /// `CHICKEN.update`: по истечении срока — обратно в себя (`IDLE`);
+    /// пока стоит — клюёт землю (случайная точка поблизости).
+    fn chicken_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+        let expired = self.creatures[id.0].chicken_end.is_some_and(|end| time >= end);
+        if expired {
+            self.creatures[id.0].chicken_end = None;
+            self.change_state(kwd, id, def, AiState::Idle, time, rng);
+            return;
+        }
+        if self.creatures[id.0].navigation().is_none() {
+            self.navigate_to_random_point(kwd, id, time, rng);
         }
     }
 

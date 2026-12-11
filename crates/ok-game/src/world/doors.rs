@@ -969,7 +969,7 @@ mod tests {
     fn explored_after_observer_update(kwd: &KwdFile, world: &mut World) -> usize {
         world.enable_fog_of_war(kwd, PLAYER);
         world.fog_of_war_mut().expect("fog").clear();
-        world.update_fog_of_war(kwd);
+        world.update_fog_of_war(kwd, 0.0);
         explored_tiles(world)
     }
 

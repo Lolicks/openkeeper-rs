@@ -349,6 +349,8 @@ fn describe(world: &World, c: &WorldCreature, moody: bool, mood_jobs: bool) -> S
         Some(AiState::CallToArms) => "CALL_TO_ARMS".into(),
 Some(AiState::CallToArms) => "CALL_TO_ARMS".into(),
         Some(AiState::Stunned) => "STUNNED".into(),
+Some(AiState::Stunned) => "STUNNED".into(),
+        Some(AiState::Chicken) => "CHICKEN".into(),
         None => "-".into(),
     };
     let need = c.sleep().map_or_else(|| "-".into(), |sleep| sleep.sleep_need.to_string());

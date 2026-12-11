@@ -229,6 +229,8 @@ fn describe(world: &World, c: &WorldCreature) -> String {
         Some(AiState::CallToArms) => "CALL_TO_ARMS".into(),
 Some(AiState::CallToArms) => "CALL_TO_ARMS".into(),
         Some(AiState::Stunned) => "STUNNED".into(),
+Some(AiState::Stunned) => "STUNNED".into(),
+        Some(AiState::Chicken) => "CHICKEN".into(),
         None => "-".into(),
     };
     let need = c.sleep().map_or_else(|| "-".into(), |sleep| sleep.sleep_need.to_string());

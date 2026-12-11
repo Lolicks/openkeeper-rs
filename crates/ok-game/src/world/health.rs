@@ -499,6 +499,7 @@ impl World {
         creature.frozen = None;
         creature.poisoned = None;
         creature.on_fire = None;
+        creature.chicken_end = None;
         creature.dead_body_since = Some(self.game_time);
         creature.health = None;
         creature.mood = None;
@@ -525,6 +526,7 @@ impl World {
             creature.frozen = None;
             creature.poisoned = None;
             creature.on_fire = None;
+            creature.chicken_end = None;
             creature.dead_body_since = None;
             creature.health = None;
             creature.mood = None;

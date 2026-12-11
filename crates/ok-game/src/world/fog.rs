@@ -31,6 +31,77 @@ pub fn clamp_vision_radius(distance_can_see: f32) -> i32 {
     radius.clamp(2, 7)
 }
 
+/// Порт `SightOfEvilReveal`: временное окно заклинания Sight of Evil.
+/// Диск растёт от нуля до полного радиуса, держится и сжимается обратно;
+/// ничего не исследуется навсегда.
+#[derive(Debug, Clone, Copy)]
+struct SightReveal {
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+    duration_ticks: i32,
+    elapsed: f64,
+}
+
+/// `SightOfEvilReveal.MAX_RADIUS` в тайлах.
+const SIGHT_MAX_RADIUS: i32 = 7;
+/// `SightOfEvilReveal.DISC_RADIUS`: полный радиус диска в 1/256 тайла.
+const SIGHT_DISC_RADIUS: f64 = 5.0 * 256.0;
+/// `SightOfEvilReveal.FADE`: затухание края диска в 1/256 тайла.
+const SIGHT_FADE: f64 = 2.0;
+/// `SightOfEvilReveal.FULL_SIZE_TICKS`: такты на полном размере.
+const SIGHT_FULL_TICKS: i32 = 16;
+
+impl SightReveal {
+    fn new(centre: Point, radius: i32, duration_ticks: i32, width: u16, height: u16) -> Self {
+        let r = radius.min(SIGHT_MAX_RADIUS);
+        let clamp_x = |value: i32| value.clamp(0, i32::from(width));
+        let clamp_y = |value: i32| value.clamp(0, i32::from(height));
+        Self {
+            min_x: clamp_x(i32::from(centre.0) - r),
+            min_y: clamp_y(i32::from(centre.1) - r),
+            max_x: clamp_x(i32::from(centre.0) + r),
+            max_y: clamp_y(i32::from(centre.1) + r),
+            duration_ticks,
+            elapsed: 0.0,
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.elapsed >= f64::from(self.duration_ticks)
+    }
+
+    fn disc_radius(&self) -> f64 {
+        let grow_ticks = (self.duration_ticks - SIGHT_FULL_TICKS) / 2;
+        if grow_ticks <= 0 {
+            return SIGHT_DISC_RADIUS;
+        }
+        let mut ticks = self.elapsed;
+        if ticks > f64::from(self.duration_ticks / 2) {
+            ticks = f64::from(self.duration_ticks) - ticks;
+        }
+        ticks = ticks.min(f64::from(grow_ticks));
+        ticks * SIGHT_DISC_RADIUS / f64::from(grow_ticks)
+    }
+
+    fn is_revealed(&self, x: i32, y: i32) -> bool {
+        if x < self.min_x || x >= self.max_x || y < self.min_y || y >= self.max_y
+            || self.elapsed < 0.0 || self.is_over()
+        {
+            return false;
+        }
+        let disc_radius = self.disc_radius();
+        if disc_radius <= 0.0 {
+            return false;
+        }
+        let dx = x - (self.min_x + self.max_x) / 2;
+        let dy = y - (self.min_y + self.max_y) / 2;
+        let distance = ((dx * dx + dy * dy) as f64).sqrt().floor() * 256.0;
+        distance < disc_radius - SIGHT_FADE
+    }
+}
+
 /// Порт `FogState`: что наблюдатель уже исследовал (навсегда) и что
 /// воспринял (только для `REVEAL_THROUGH_FOG_OF_WAR`).
 #[derive(Debug, Clone)]
@@ -41,6 +112,8 @@ pub struct FogState {
     fog_enabled: bool,
     explored: Vec<bool>,
     perceived: Vec<bool>,
+    sight: Option<SightReveal>,
+    sight_tiles: Vec<bool>,
     dirty_tiles: BTreeSet<Point>,
 }
 
@@ -54,6 +127,8 @@ impl FogState {
             fog_enabled: true,
             explored: vec![false; size],
             perceived: vec![false; size],
+            sight: None,
+            sight_tiles: vec![false; size],
             dirty_tiles: BTreeSet::new(),
         }
     }
@@ -124,8 +199,62 @@ impl FogState {
     pub fn clear_all(&mut self) {
         mark_all_set_bits_dirty(&self.explored, self.width, &mut self.dirty_tiles);
         mark_all_set_bits_dirty(&self.perceived, self.width, &mut self.dirty_tiles);
+        mark_all_set_bits_dirty(&self.sight_tiles, self.width, &mut self.dirty_tiles);
         self.explored.fill(false);
         self.perceived.fill(false);
+        self.sight_tiles.fill(false);
+        self.sight = None;
+    }
+
+    /// `FogOfWarController.startSightOfEvil`: начать временное раскрытие.
+    pub fn start_sight_of_evil(&mut self, centre: Point, radius: i32, duration_ticks: i32) {
+        self.clear_sight_tiles();
+        self.sight = Some(SightReveal::new(
+            centre,
+            radius,
+            duration_ticks,
+            self.width,
+            self.height,
+        ));
+    }
+
+    fn clear_sight_tiles(&mut self) {
+        let width = usize::from(self.width);
+        for (index, revealed) in self.sight_tiles.iter_mut().enumerate() {
+            if *revealed {
+                *revealed = false;
+                self.dirty_tiles
+                    .insert(((index % width) as u16, (index / width) as u16));
+            }
+        }
+    }
+
+    /// `FogOfWarController.updateSightOfEvil`: продвинуть окно и отметить
+    /// изменившиеся тайлы dirty.
+    pub fn tick_sight(&mut self, elapsed_delta_ticks: f64) {
+        let Some(mut sight) = self.sight else { return };
+        sight.elapsed += elapsed_delta_ticks;
+        if sight.is_over() {
+            self.sight = None;
+            self.clear_sight_tiles();
+            return;
+        }
+        self.sight = Some(sight);
+        for y in sight.min_y..sight.max_y {
+            for x in sight.min_x..sight.max_x {
+                let Some(index) = self.index(x, y) else { continue };
+                let now = sight.is_revealed(x, y);
+                if self.sight_tiles[index] != now {
+                    self.sight_tiles[index] = now;
+                    self.dirty_tiles.insert((x as u16, y as u16));
+                }
+            }
+        }
+    }
+
+    pub fn is_sight_revealed(&self, x: i32, y: i32) -> bool {
+        self.index(x, y)
+            .is_some_and(|index| self.sight_tiles[index])
     }
 
     pub fn reveal_all(&mut self) {
@@ -342,9 +471,10 @@ impl FogOfWarRules {
     }
 
     /// Правило видимости рендера: исследованное видно всегда,
-    /// воспринятое — только если террейн `REVEAL_THROUGH_FOG_OF_WAR`.
+    /// воспринятое — только если террейн `REVEAL_THROUGH_FOG_OF_WAR`,
+    /// подсвеченное Sight of Evil — пока окно активно.
     pub fn is_visible(state: &FogState, x: i32, y: i32, reveal_through_fog: bool) -> bool {
-        if state.is_explored(x, y) {
+        if state.is_explored(x, y) || state.is_sight_revealed(x, y) {
             return true;
         }
         reveal_through_fog && state.is_perceived(x, y)
@@ -505,6 +635,16 @@ impl FogOfWar {
 
     pub fn is_perceived(&self, point: Point) -> bool {
         self.state.is_perceived(i32::from(point.0), i32::from(point.1))
+    }
+
+    /// `startSightOfEvil` для этого наблюдателя (остальные не видят).
+    pub fn start_sight_of_evil(&mut self, centre: Point, radius: i32, duration_ticks: i32) {
+        self.state.start_sight_of_evil(centre, radius, duration_ticks);
+    }
+
+    /// Продвинуть окно Sight of Evil на `elapsed_ticks` игровых тактов.
+    pub fn tick_sight(&mut self, elapsed_ticks: f64) {
+        self.state.tick_sight(elapsed_ticks);
     }
 
     /// Скриптовое раскрытие/сокрытие тайлов действия. Возвращает тайлы,
