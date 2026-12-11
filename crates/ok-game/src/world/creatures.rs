@@ -283,6 +283,8 @@ pub struct WorldCreature {
     pub(super) train_work: Option<super::TrainWork>,
     /// Задача `Manufacture`: производство в мастерской.
     pub(super) manufacture_work: Option<super::ManufactureWork>,
+    /// Компонент `BattleMember`: битва, в которой сражается существо.
+    pub(super) battle_member: Option<super::BattleMember>,
     pub(super) research_job_picked_at: Option<f64>,
     /// Состояние автомата; `None` до `initState`.
     pub(super) ai_state: Option<super::research_work::AiState>,
@@ -457,6 +459,11 @@ impl WorldCreature {
     /// Задача `Manufacture`, если существо производит в мастерской.
     pub fn manufacture_work(&self) -> Option<&super::ManufactureWork> {
         self.manufacture_work.as_ref()
+    }
+
+    /// Компонент `BattleMember`, если существо в битве.
+    pub fn battle_member(&self) -> Option<super::BattleMember> {
+        self.battle_member
     }
 
     /// `TaskComponent.taskStarted` задачи тренировки (опыт тренировки).
@@ -813,6 +820,7 @@ impl World {
                 research_work: None,
                 train_work: None,
                 manufacture_work: None,
+                battle_member: None,
                 research_job_picked_at: None,
                 ai_state: None,
                 recorded_state: None,
@@ -1956,6 +1964,7 @@ impl World {
             research_work: None,
             train_work: None,
             manufacture_work: None,
+            battle_member: None,
             research_job_picked_at: None,
             ai_state: None,
             recorded_state: None,

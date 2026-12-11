@@ -39,6 +39,8 @@ pub use doors::{WorldDoor, WorldDoorId};
 mod experience;
 mod hatchery;
 mod health;
+mod battles;
+pub use battles::{Battle, BattleMember};
 mod creature_spawn;
 mod manufacture;
 pub use manufacture::{
@@ -862,6 +864,9 @@ pub struct World {
     manufactures: BTreeMap<u8, manufacture::PlayerManufactureControl>,
     /// Хранилища ящиков мастерских по номеру комнаты.
     workshops: BTreeMap<u32, manufacture::WorkshopStorage>,
+    /// Порт `BattleSystem`: битвы (`Battle` — сущности оригинала).
+    battles: Vec<battles::Battle>,
+    next_battle_id: u64,
 }
 
 impl World {
@@ -1007,6 +1012,8 @@ impl World {
             dummy_recoils: BTreeMap::new(),
             manufactures: BTreeMap::new(),
             workshops: BTreeMap::new(),
+            battles: Vec::new(),
+            next_battle_id: 1,
         };
 
         // Порт loadRooms(): сначала комнаты из редактора, затем все тайлы.

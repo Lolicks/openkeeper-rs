@@ -607,7 +607,7 @@ impl World {
                     (i32::from(tile.0), i32::from(tile.1)),
                     2048,
                 );
-                f32::from(random) * std::f32::consts::TAU / 2048.0
+                random as f32 * std::f32::consts::TAU / 2048.0
             };
             position = [
                 object_position[0] + angle.sin() * distance,

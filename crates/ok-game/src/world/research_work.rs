@@ -160,6 +160,8 @@ impl World {
         self.tick_chicken_ai(kwd, time, rng);
         // GameLoopManager: TrainingDummySystem после ChickenAiSystem.
         self.tick_training_dummy(kwd, time);
+        // GameLoopManager: BattleSystem после DoorViewSystem.
+        self.tick_battles(time);
         // GameLoopManager: LooseObjectSystem после ChickenAiSystem, до TaskManager
         self.tick_loose_objects(kwd);
         self.assign_diggers(kwd, unemployed, time, rng);

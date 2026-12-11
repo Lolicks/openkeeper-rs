@@ -10,7 +10,7 @@
 use std::hash::{Hash, Hasher};
 
 /// Порт `ResearchableType`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ResearchableType {
     Room,
     Spell,

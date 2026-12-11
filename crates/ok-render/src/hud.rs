@@ -1343,7 +1343,7 @@ impl HudValues {
             pay_day_cost,
             pay_day_clock,
             creatures: HudCreatures::from_world(world, kwd, player_id),
-            battles: 0,
+            battles: world.player_battles(player_id).len(),
             call_to_arms_raised: world
                 .banners()
                 .any(|(_, banner)| banner.owner_id == player_id && banner.is_up()),
@@ -1369,7 +1369,7 @@ impl HudValues {
             pay_day_cost,
             pay_day_clock,
             creatures: HudCreatures::default(),
-            battles: 0,
+            battles: world.player_battles(player_id).len(),
             call_to_arms_raised: world
                 .banners()
                 .any(|(_, banner)| banner.owner_id == player_id && banner.is_up()),
