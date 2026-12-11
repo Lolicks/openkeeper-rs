@@ -27,7 +27,8 @@
 //! `CHANGE_ROOM_OWNER`, `MAKE_HUNGRY`, `SHOW_HEALTH_FLOWER`, `SET_FIGHT_FLAG`,
 //! `SET_ALLIANCE`, `CREATE_CREATURE`, `GENERATE_CREATURE`,
 //! `CREATE_HERO_PARTY` (`world/hero_parties.rs`), `MAKE` (комнаты,
-//! существа и заклинания; двери и ловушки у Java пустые), а также пустые в
+//! существа и заклинания; двери и ловушки у Java пустые),
+//! `SET_PORTAL_STATUS`, а также пустые в
 //! Java `ALTER_SPEED`/`REMOVE_FROM_MAP`/`SET_SLAPS_LIMIT`/`COLLAPSE_HERO_GATE`.
 //! Остальные — явные TODO с точной строкой Java.
 //!
@@ -1679,9 +1680,15 @@ impl TriggerControl {
                     _ => {}
                 }
             }
-            // TODO(Java PlayerTriggerControl.java:365-368): `SET_PORTAL_STATUS`
-            // (`RoomControl.setPortalsOpen`) — API порталов в `World` нет.
-            action_type::SET_PORTAL_STATUS => {}
+            // `PlayerTriggerControl.java:365-368`: `available` (!= 0 — Open)
+            // ставится хранителю этого контролa (`RoomControl.setPortalsOpen`).
+            action_type::SET_PORTAL_STATUS => {
+                if let Some(player_id) = self.player_id {
+                    if let Some(keeper) = world.keeper_mut(player_id) {
+                        keeper.set_portals_open(data_u32(&data, "available") != 0);
+                    }
+                }
+            }
             // `PlayerTriggerControl.java:307-311`: ветка пуста в самом Java.
             action_type::COLLAPSE_HERO_GATE => {}
             // TODO(Java TriggerControl.java:317-321): `TOGGLE_EFFECT_GENERATOR`
@@ -3576,6 +3583,46 @@ mod tests {
             system.tick(&kwd, &mut world, 0.0, 1.0);
         }
         assert!(world.creature(id).expect("creature").peaceful);
+    }
+
+    /// `PlayerTriggerControl.java:365-368`: `SET_PORTAL_STATUS` ставит
+    /// `portals_open` контролa-игрока (`available` 0 — закрыты, иначе открыты).
+    #[test]
+    fn set_portal_status_flips_keepers_portals_open() {
+        use ok_assets::kwd::catalog::Player;
+
+        for (available, expected) in [(0, false), (1, true)] {
+            let mut kwd = level_kwd(
+                vec![
+                    always_active(1, 1, 0, 2),
+                    action(2, action_type::SET_PORTAL_STATUS, 0, &[("available", available)]),
+                ],
+                0,
+            );
+            kwd.players = Some(
+                [(
+                    3,
+                    Player {
+                        player_id: 3,
+                        trigger_id: 1,
+                        ..Player::default()
+                    },
+                )]
+                .into(),
+            );
+            let mut world = build_world(&kwd, &[3]);
+            assert!(world.keeper(3).expect("keeper").portals_open());
+
+            let mut system = TriggerSystem::new();
+            for _ in 0..2 {
+                system.tick(&kwd, &mut world, 0.0, 1.0);
+            }
+            assert_eq!(
+                world.keeper(3).expect("keeper").portals_open(),
+                expected,
+                "available={available}"
+            );
+        }
     }
 
     /// `CreatureTriggerControl.java:168-173`: `SHOW_HEALTH_FLOWER` зовёт

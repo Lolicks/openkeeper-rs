@@ -1340,9 +1340,33 @@ impl World {
         }
     }
 
-    /// Порт `GameWorldController.dropGold`: Сокровищница получает через
-    /// `addGold` (владелец комнаты — в счёт хранителя), остаток — кучей.
+    /// Порт `GameWorldController.dropGold`: золото, брошенное на существо
+    /// с жалованьем (`pay > 0`), — его жалованье из рук (`takePay`:
+    /// существо удерживает половину, долг и гнев без жалованья сняты);
+    /// иначе Сокровищница получает через `addGold` (владелец комнаты — в
+    /// счёт хранителя), остаток — кучей.
     fn drop_gold_object(&mut self, tile: (u16, u16), player_id: u8, amount: i32) {
+        let payee = self.creatures.iter().position(|creature| {
+            !creature.removed
+                && !creature.hand_carried
+                && creature.health.is_some()
+                && creature.pay > 0
+                && crate::movement::position_tile(creature.pose.position) == Some(tile)
+        });
+        if let Some(index) = payee {
+            let creature = &mut self.creatures[index];
+            // `takePay`: половина суммы в золото существа (Java ограничивает
+            // `maxGold`; нуль там у синтетических существ — не ограничиваем).
+            let kept = creature.gold.saturating_add(amount / 2);
+            creature.gold = if creature.max_gold > 0 { kept.min(creature.max_gold) } else { kept };
+            if creature.creature_pay.is_some_and(|pay| pay.unpaid > 0) {
+                creature.creature_pay = None;
+            }
+            if let Some(mood) = creature.mood.as_mut() {
+                mood.clear(mood::REASON_NO_PAY);
+            }
+            return;
+        }
         let mut left = amount;
         if let Some(room) = self.tile(tile.0, tile.1).and_then(|state| state.room_id) {
             if self.treasuries.has_gold_control(room) {
@@ -3883,6 +3907,41 @@ mod tests {
             PLAYER
         ));
         assert_eq!(gold_piles_on(&world, (0, 0)), vec![150]);
+    }
+
+    /// `takePay` (`CreatureController.java:2447-2460`): золото из руки на
+    /// тайле существа с жалованьем — половина ему (с ограничением
+    /// `max_gold`), долг снят, гнев без жалованья очищен; кучи и
+    /// Сокровищницы нет.
+    #[test]
+    fn gold_dropped_on_paid_creature_is_take_pay() {
+        let (_kwd, mut world) = hand_world();
+        let creature_id = world.push_test_creature([0.0, 0.0], PLAYER, false, false);
+        let creature = &mut world.creatures[creature_id.0];
+        creature.gold = 100;
+        creature.max_gold = 1000;
+        creature.pay = 50;
+        creature.creature_pay = Some(CreaturePay {
+            unpaid: 30,
+            attempts: 1,
+            next_attempt_time: 5.0,
+            skip_next_pay_day: false,
+        });
+        creature.mood = Some(CreatureMood {
+            counters: [0, 0, 0, 0, 1234, 0],
+        });
+
+        assert!(world.drop_hand_object_at_for_player(
+            hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 101),
+            (0, 0),
+            PLAYER
+        ));
+
+        let creature = &world.creatures[creature_id.0];
+        assert_eq!(creature.gold, 150, "половина от 101 — 50 (целочисленно)");
+        assert_eq!(creature.creature_pay, None, "долг снят");
+        assert_eq!(creature.mood.expect("mood").get(REASON_NO_PAY), 0, "гнев без жалованья снят");
+        assert!(gold_piles_on(&world, (0, 0)).is_empty(), "кучи нет");
     }
 
     /// U34: рука публикует `PICKED_UP`/`DROPPED` с типом предмета и местом,

@@ -29,9 +29,11 @@
 //! Существо без сознания гневается дальше. Гнева за нужды нет у рабочих и
 //! Рогатого жнеца (`isNeedAngerHeld`).
 //!
-//! Не перенесены: `isNeedAngerHeld` для вселения, тюрьмы и пыток (этих
-//! состояний в Rust нет), `takePay` (золото, брошенное рукой на существо) и
-//! прочие источники гнева: шлепки, Казино, пытки, молитва, Арена.
+//! `isNeedAngerHeld` перенесён полностью для существующих в Rust
+//! состояний: вселение, тюрьма, пытки и добровольная пытка
+//! (`CreatureMoodSystem.java:211-221,255-259`); `takePay` — в `world.rs`
+//! (`drop_gold_object`). Не перенесены прочие источники гнева: шлепки,
+//! Казино, пытки, молитва, Арена.
 
 use ok_assets::kwd::creatures::{creature_flag, Creature};
 use ok_assets::kwd::variables::MiscType;
@@ -147,14 +149,27 @@ pub(super) fn is_held_by_call_to_arms(world: &World, creature: &WorldCreature) -
             .any(|banner| banner.owner_id == creature.owner_id && banner.is_up())
 }
 
-/// `CreatureMoodSystem.isNeedAngerHeld`: из условий перенесены рабочий,
-/// Рогатый жнец и бой (`FIGHT`, `MELEE_ATTACK`, `BACK_OFF` в `CreatureAi`).
+/// `CreatureMoodSystem.isNeedAngerHeld` (`:211-221`): рабочий, Рогатый
+/// жнец, вселённое (`Possessed`), пленник, пытаемое, состояния боя
+/// (`FIGHT`/`MELEE_ATTACK`/`BACK_OFF` в `CreatureAi`; состояний
+/// `CAST_SPELL`/`IMPRISONED`/`TORTURED`/`ENTERING_DUNGEON` в Rust нет —
+/// их несут сами флаги пленника/жертвы) и добровольно пытающее себя
+/// существо (`isTorturingItself`, `:255-259`: задача `TORTURE` началась, а
+/// цели-существа нет — в Rust `torture_work` с `whip=false` и `started`).
 /// Призыв к оружию проверяется отдельно (`is_held_by_call_to_arms`), как в
 /// `CreatureMoodSystem.processTick`.
 pub(super) fn is_need_anger_held(def: &Creature, creature: &WorldCreature) -> bool {
     def.has_flag(creature_flag::IS_WORKER)
         || def.has_flag(creature_flag::IS_HORNY)
+        || creature.possessed_movement.is_some()
+        || creature.imprisoned
+        || creature.tortured
+        || creature.tortured_info.is_some()
         || matches!(creature.recorded_state, Some(AiState::Fight | AiState::MeleeAttack | AiState::BackOff))
+        || creature
+            .torture_work
+            .as_ref()
+            .is_some_and(|work| !work.whip && work.started)
 }
 
 impl World {
@@ -344,5 +359,112 @@ mod tests {
         assert_eq!(mood.state(32768), 0);
         assert_eq!(mood.average(), 32767 / 6);
         assert_eq!(CreatureMood::runtime_value(-7), -1);
+    }
+
+    /// Мир 4×4 с одним существом вида 1 для `is_need_anger_held`.
+    fn mood_fixture() -> (KwdFile, World, WorldCreatureId) {
+        use ok_assets::kwd::creatures::{CreatureAttributes};
+        use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+        use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
+        use ok_assets::kwd::{BridgeTerrainType, GameMap, LevelInfo, Tile};
+
+        let kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: 4,
+                height: 4,
+                tiles: (0..4)
+                    .flat_map(|_| {
+                        (0..4).map(|_| Tile {
+                            terrain_id: 1,
+                            player_id: 3,
+                            bridge: BridgeTerrainType::None,
+                            unknown: 0,
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [(
+                    1,
+                    Terrain {
+                        terrain_id: 1,
+                        flags: terrain_flag::OWNABLE,
+                        ..Terrain::default()
+                    },
+                )]
+                .into(),
+            ),
+            creatures: Some(
+                [(
+                    1,
+                    Creature {
+                        creature_id: 1,
+                        attributes: CreatureAttributes { hp: 100, ..CreatureAttributes::default() },
+                        ..Creature::default()
+                    },
+                )]
+                .into(),
+            ),
+            things: Some(vec![Thing::KeeperCreature(KeeperCreature {
+                player_id: 3,
+                base: CreatureThing {
+                    creature_id: 1,
+                    pos_x: 1,
+                    pos_y: 1,
+                    level: 1,
+                    initial_health: 100,
+                    flags: thing_creature_flag::WILL_FIGHT,
+                    ..CreatureThing::default()
+                },
+                ..KeeperCreature::default()
+            })]),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[3]).expect("world");
+        (kwd, world, WorldCreatureId(0))
+    }
+
+    /// `isNeedAngerHeld`: гнев нужд удерживают вселение, тюрьма, пытки и
+    /// добровольная пытка (`whip=false`, задача началась); палач с кнутом
+    /// и незачатая задача удержания не дают.
+    #[test]
+    fn need_anger_held_for_possessed_imprisoned_tortured_and_self_torture() {
+        use super::super::{TortureWork, WorldObjectId};
+
+        let (kwd, mut world, id) = mood_fixture();
+        let def = kwd.creatures.as_ref().expect("creatures").get(&1).expect("def").clone();
+        let held = |world: &World| is_need_anger_held(&def, &world.creatures[id.0]);
+        assert!(!held(&world));
+
+        world.creatures[id.0].imprisoned = true;
+        assert!(held(&world), "пленник");
+        world.creatures[id.0].imprisoned = false;
+
+        world.creatures[id.0].tortured = true;
+        assert!(held(&world), "жертва пыток");
+        world.creatures[id.0].tortured = false;
+
+        assert!(world.set_possessed_movement(id, [1.0, 0.0], 0.5, 2.0));
+        assert!(held(&world), "вселённое");
+        assert!(world.clear_possessed_movement(id));
+        assert!(!held(&world));
+
+        world.creatures[id.0].torture_work = Some(TortureWork {
+            room_index: 0,
+            device: WorldObjectId(0),
+            device_tile: (0, 0),
+            position: [0.0, 0.0],
+            face: (0, 0),
+            whip: false,
+            started: true,
+        });
+        assert!(held(&world), "пытает себя");
+        world.creatures[id.0].torture_work.as_mut().expect("work").whip = true;
+        assert!(!held(&world), "палач жертву не держит");
+        let work = world.creatures[id.0].torture_work.as_mut().expect("work");
+        work.whip = false;
+        work.started = false;
+        assert!(!held(&world), "незачатая задача не держит");
     }
 }

@@ -19,8 +19,13 @@
 //! золото (`dropLoot`), а смерть освобождает логово (`removeLair`). Существо
 //! без `GENERATE_DEAD_BODY` исчезает сразу (`EntityController.remove`: без
 //! трупа и без `DeathSystem`), но с выпадением золота и освобождением логова.
+//! Пытаемое существо умирает сразу, без бессознательного ожидания; пленник
+//! при достаточной вместимости тюрем хозяина тюрьмы поднимается Скелетом
+//! (`PRISON_SKELETON_RISEN` ему), иначе умирает (`processHealthDepleted`).
+//! Замороженное существо при смерти раскалывается и не оставляет трупа
+//! (`processDeath` → `shatter` → `remove`).
 //! Не перенесены: вынос раненого (`HauledBy` останавливает отсчёт), яд,
-//! тюрьма и пытки, `HealthGain` ловушек, задержка атак заклинаний тяжело
+//! `HealthGain` ловушек, задержка атак заклинаний тяжело
 //! раненного, продление оглушения (`extendStun`), неуязвимость
 //! (`Invulnerable`) и множители урона вселения, брони, заморозки и оглушения
 //! (их состояний в Rust нет). Событие `CREATURE_HURT` публикуется из
@@ -239,12 +244,15 @@ impl World {
                 continue;
             }
             creature.delay_attacks_when_badly_hurt(health, tpf);
+            // `damageEntities.containsId` в Java: снимок `Damage` на начало
+            // такта; здесь — `Damage`, накопленный к моменту расчёта.
+            let had_damage = creature.damage.is_some();
             let change = self.health_change(kwd, id, time, tps, in_lair);
             if change == 0 {
                 continue;
             }
             if health.current + change <= 0 {
-                self.health_depleted(kwd, id);
+                self.health_depleted(kwd, id, had_damage);
             } else if let Some(health) = self.creatures[index].health.as_mut() {
                 health.current = (health.current + change).min(health.maximum);
             }
@@ -478,8 +486,9 @@ impl World {
     }
 
     /// `processHealthDepleted`: без трупа существо исчезает сразу;
-    /// `diesInstantly` умирает, иначе теряет сознание.
-    fn health_depleted(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+    /// `diesInstantly` и пытаемое умирают сразу, пленник поднимается
+    /// Скелетом или умирает, прочие теряют сознание.
+    fn health_depleted(&mut self, kwd: &KwdFile, id: WorldCreatureId, had_damage: bool) {
         let leaves_body =
             self.creature_def(kwd, id).is_some_and(|def| def.has_flag(creature_flag::GENERATE_DEAD_BODY));
         if !leaves_body {
@@ -493,9 +502,126 @@ impl World {
             // `DeathSystem.removePossession` — здесь, до создания трупа.
             self.drop_loot(kwd, id);
             self.process_death(kwd, id);
-        } else {
-            self.process_unconscious(kwd, id);
+            return;
         }
+        // Пытаемые умирают сразу, пропуская бессознательное ожидание.
+        if self.creatures[id.0].tortured || self.creatures[id.0].tortured_info.is_some() {
+            self.drop_loot(kwd, id);
+            self.process_death(kwd, id);
+            return;
+        }
+        if self.creatures[id.0].imprisoned {
+            // Java: Скелет — только без `Damage` в такте смерти и при
+            // вместимости тюрем контролирующего хранителя; иначе — смерть,
+            // а не бессознательное ожидание.
+            if !had_damage {
+                if let Some(skeleton_id) = self.room_created_creature_id(kwd, id) {
+                    let skeleton_exists = kwd
+                        .creatures
+                        .as_ref()
+                        .is_some_and(|defs| defs.contains_key(&skeleton_id));
+                    if skeleton_exists && self.can_rise_as_skeleton(kwd, id, skeleton_id) {
+                        self.rise_as_skeleton(kwd, id, skeleton_id);
+                        return;
+                    }
+                }
+            }
+            self.drop_loot(kwd, id);
+            self.process_death(kwd, id);
+            return;
+        }
+        self.process_unconscious(kwd, id);
+    }
+
+    /// `getRoomCreatureId`: `createdCreatureId` комнаты под существом
+    /// (`0` — комнаты/вида нет).
+    fn room_created_creature_id(&self, kwd: &KwdFile, id: WorldCreatureId) -> Option<i16> {
+        let tile = position_tile(self.creatures[id.0].pose.position)?;
+        let room_index = self.tile(tile.0, tile.1)?.room_id?;
+        let room = self.rooms.get(room_index as usize)?;
+        let created = kwd
+            .rooms_by_terrain_id
+            .as_ref()?
+            .get(&room.terrain_id)?
+            .created_creature_id;
+        (created != 0).then_some(created)
+    }
+
+    /// `canRiseAsSkeleton` + `MapController.getPlayerSkeletonCapacity`:
+    /// сумма `prison_capacity` (внутренние тайлы + 1) по тюрьмам
+    /// контролирующего хранителя больше числа Скелетов этого вида у него.
+    fn can_rise_as_skeleton(&self, kwd: &KwdFile, id: WorldCreatureId, skeleton_id: i16) -> bool {
+        let control_id = self.creatures[id.0].control_id;
+        let capacity: i32 = self
+            .rooms
+            .iter()
+            .enumerate()
+            .filter(|(_, room)| {
+                room.owner_id == control_id && !room.destroyed && Self::is_prison_room(kwd, room)
+            })
+            .map(|(index, _)| self.prison_capacity(index as u32))
+            .sum();
+        let count = self
+            .creatures
+            .iter()
+            .filter(|creature| {
+                !creature.removed && creature.owner_id == control_id && creature.creature_id == skeleton_id
+            })
+            .count() as i32;
+        capacity > count
+    }
+
+    /// Подъём Скелета на месте пленника: порт `turnCreatureIntoAnother`
+    /// (в Java — новая сущность уровня 1; здесь тот же слот существа).
+    /// Хранитель тюрьмы (`control_id`) становится владельцем Скелета.
+    fn rise_as_skeleton(&mut self, kwd: &KwdFile, id: WorldCreatureId, skeleton_id: i16) {
+        let keeper_id = self.creatures[id.0].control_id;
+        let Some(def) = kwd.creatures.as_ref().and_then(|defs| defs.get(&skeleton_id)) else {
+            return;
+        };
+        let max_health = super::experience::attributes_at_level(kwd, def, 1).max_health;
+        let worker = def.has_flag(creature_flag::IS_WORKER);
+        // `removePossession`: золото, логово и место в хранилище тюрьмы.
+        self.drop_loot(kwd, id);
+        self.remove_lair(id);
+        for storage in self.prisons.values_mut() {
+            storage.prisoners.retain(|(prisoner, _)| *prisoner != id);
+        }
+        let creature = &mut self.creatures[id.0];
+        creature.exit_state();
+        creature.clear_tasks();
+        creature.creature_id = skeleton_id;
+        creature.owner_id = keeper_id;
+        creature.control_id = keeper_id;
+        creature.worker = worker;
+        creature.level = 1;
+        creature.imprisoned = false;
+        creature.imprisoned_health_check = None;
+        creature.tortured = false;
+        creature.tortured_info = None;
+        creature.condition = CreatureCondition::Mobile;
+        creature.health = Some(crate::movement::Health { current: max_health, maximum: max_health });
+        creature.unconscious_since = None;
+        creature.dead_body_since = None;
+        creature.damage = None;
+        creature.frozen = None;
+        creature.poisoned = None;
+        creature.on_fire = None;
+        creature.hauled_by = None;
+        creature.attack_target = None;
+        creature.attack_door = None;
+        creature.back_off = None;
+        creature.melee_hit = None;
+        creature.battle_member = None;
+        creature.ai_state = None;
+        creature.recorded_state = None;
+        if creature.mood.is_some() {
+            creature.mood = Some(super::mood::CreatureMood::default());
+        }
+        creature.stop_navigation();
+        self.emit_game_event(
+            GameEvent::new(GameEventType::PrisonSkeletonRisen).to_player(keeper_id),
+        );
     }
 
     /// `processDeath`: остаётся труп без здоровья, настроения, автомата и
@@ -503,13 +629,19 @@ impl World {
     /// `CreatureAi` в `CreatureAiSystem` того же такта снимает задачу и
     /// вызывает `exit` текущего состояния. `removeLair` — из
     /// `DeathSystem.processAddedEntities` → `removePossession`.
-    pub(super) fn process_death(&mut self, _kwd: &KwdFile, id: WorldCreatureId) {
+    pub(super) fn process_death(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
         // `HealthSystem.processDeath`: смерть существа (а не удаление трупа)
         // сообщается шиной один раз, пока у него ещё есть `CreatureComponent`.
         if let Some(creature) = self.creatures.get(id.0) {
             let event = GameEvent::new(GameEventType::CreatureDie)
                 .about_creature(id, creature.creature_id, creature.pose.position);
             self.emit_game_event(event);
+        }
+        // Замороженное существо раскалывается (`shatter`): без трупа,
+        // `remove` уносит золото/логово и саму сущность.
+        if self.creatures[id.0].frozen.is_some() {
+            self.remove_creature(kwd, id);
+            return;
         }
         self.remove_lair(id);
         let creature = &mut self.creatures[id.0];
@@ -643,6 +775,7 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ok_assets::kwd::catalog::{room_flag, Room};
     use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
     use ok_assets::kwd::terrain::terrain_flag;
     use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
@@ -765,7 +898,7 @@ mod tests {
         let tile = position_tile(world.creatures[0].pose.position).expect("tile");
         world.drain_dirty_tiles();
 
-        world.health_depleted(&kwd, id);
+        world.health_depleted(&kwd, id, false);
 
         let creature = &world.creatures[0];
         assert!(creature.removed);
@@ -784,7 +917,7 @@ mod tests {
         let (kwd, mut world) = fixture(&[(1, 3, 3)]);
         let id = WorldCreatureId(0);
 
-        world.health_depleted(&kwd, id);
+        world.health_depleted(&kwd, id, false);
 
         let creature = &world.creatures[0];
         assert!(!creature.removed);
@@ -864,5 +997,197 @@ mod tests {
             Some(super::super::GameEventEntity::Creature(id))
         );
         assert_eq!(events[0].tile, Some((2, 3)));
+    }
+
+    const ENEMY: u8 = 4;
+    const PRISON_TERRAIN: u8 = 11;
+    const SKELETON_ID: i16 = 3;
+
+    /// Тюрьма OWNER 3×3 с `created_creature_id = SKELETON_ID` и пленником
+    /// ENEMY на внутреннем тайле (2,2); вместимость — 2.
+    fn prison_fixture() -> (KwdFile, World, WorldCreatureId) {
+        let mut skeleton = definition(SKELETON_ID, true);
+        skeleton.attributes.hp = 80;
+        let kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: u32::from(WIDTH),
+                height: u32::from(HEIGHT),
+                tiles: (0..HEIGHT)
+                    .flat_map(|y| {
+                        (0..WIDTH).map(move |x| Tile {
+                            terrain_id: if (1..=3).contains(&x) && (1..=3).contains(&y) {
+                                PRISON_TERRAIN
+                            } else {
+                                1
+                            },
+                            player_id: OWNER,
+                            bridge: BridgeTerrainType::None,
+                            unknown: 0,
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [
+                    (1, terrain_flag::OWNABLE),
+                    (PRISON_TERRAIN, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                ]
+                .into_iter()
+                .map(|(id, flags)| {
+                    (
+                        id,
+                        ok_assets::kwd::terrain::Terrain {
+                            terrain_id: id,
+                            flags,
+                            ..ok_assets::kwd::terrain::Terrain::default()
+                        },
+                    )
+                })
+                .collect(),
+            ),
+            rooms_by_terrain_id: Some(
+                [Room {
+                    room_id: 11,
+                    terrain_id: PRISON_TERRAIN,
+                    name: "Prison".to_string(),
+                    flags: room_flag::SPECIAL_TILES,
+                    created_creature_id: SKELETON_ID,
+                    ..Room::default()
+                }]
+                .into_iter()
+                .map(|room| (room.terrain_id, room))
+                .collect(),
+            ),
+            creatures: Some([(1, definition(1, true)), (SKELETON_ID, skeleton)].into()),
+            things: Some(vec![Thing::KeeperCreature(KeeperCreature {
+                player_id: ENEMY,
+                base: CreatureThing {
+                    creature_id: 1,
+                    pos_x: 2,
+                    pos_y: 2,
+                    level: 1,
+                    initial_health: 100,
+                    flags: thing_creature_flag::WILL_FIGHT,
+                    ..CreatureThing::default()
+                },
+                ..KeeperCreature::default()
+            })]),
+            ..KwdFile::default()
+        };
+        let mut world = World::new(&kwd, &[OWNER, ENEMY]).expect("world");
+        let prisoner = WorldCreatureId(0);
+        let room_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == 11)
+            .expect("prison") as u32;
+        world.store_prisoner(&kwd, room_index, prisoner, (2, 2));
+        world.take_game_events();
+        (kwd, world, prisoner)
+    }
+
+    /// Пленник при свободной вместимости поднимается Скелетом хозяина
+    /// тюрьмы, с полным здоровьем и событием только ему.
+    #[test]
+    fn imprisoned_rises_as_skeleton_for_prison_keeper() {
+        let (kwd, mut world, id) = prison_fixture();
+        let room_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == 11)
+            .expect("prison") as u32;
+        assert_eq!(world.prison_prisoner_count(room_index), 1);
+
+        world.health_depleted(&kwd, id, false);
+
+        let creature = &world.creatures[id.0];
+        assert_eq!(creature.creature_id, SKELETON_ID);
+        assert_eq!(creature.owner_id, OWNER);
+        assert_eq!(creature.control_id(), OWNER);
+        assert!(!creature.is_imprisoned());
+        assert_eq!(creature.health.map(|health| (health.current, health.maximum)), Some((80, 80)));
+        assert_eq!(creature.condition, CreatureCondition::Mobile);
+        assert!(creature.ai_state.is_none());
+        assert_eq!(world.prison_prisoner_count(room_index), 0);
+        let events = world.take_game_events();
+        assert!(
+            events.iter().any(|event| {
+                event.event_type == GameEventType::PrisonSkeletonRisen && event.player == Some(OWNER)
+            }),
+            "события: {events:?}"
+        );
+    }
+
+    /// Вместимость исчерпана двумя Скелетами: пленник умирает, не поднимаясь.
+    #[test]
+    fn imprisoned_dies_when_skeleton_capacity_exhausted() {
+        let (kwd, mut world, id) = prison_fixture();
+        for position in [[5.0, 5.0], [6.0, 5.0]] {
+            world.spawn_creature(&kwd, SKELETON_ID, OWNER, position, 1).expect("skeleton");
+        }
+        world.take_game_events();
+
+        world.health_depleted(&kwd, id, false);
+
+        let creature = &world.creatures[id.0];
+        assert_eq!(creature.creature_id, 1);
+        assert_eq!(creature.condition, CreatureCondition::Dead);
+        assert!(creature.health.is_none());
+        assert!(creature.dead_body_since.is_some());
+        assert!(!creature.removed);
+        let events = world.take_game_events();
+        assert!(events.iter().all(|event| event.event_type != GameEventType::PrisonSkeletonRisen));
+    }
+
+    /// Пленник, убитый уроном в такт смерти (`Damage`), не поднимается.
+    #[test]
+    fn imprisoned_killed_by_damage_does_not_rise() {
+        let (kwd, mut world, id) = prison_fixture();
+
+        world.health_depleted(&kwd, id, true);
+
+        let creature = &world.creatures[id.0];
+        assert_eq!(creature.creature_id, 1);
+        assert_eq!(creature.condition, CreatureCondition::Dead);
+    }
+
+    /// Пытаемое существо умирает сразу, без бессознательного ожидания.
+    #[test]
+    fn tortured_creature_dies_outright() {
+        let (kwd, mut world) = fixture(&[(1, 2, 2)]);
+        let id = WorldCreatureId(0);
+        world.creatures[0].tortured = true;
+
+        world.health_depleted(&kwd, id, false);
+
+        let creature = &world.creatures[0];
+        assert_eq!(creature.condition, CreatureCondition::Dead);
+        assert!(creature.health.is_none());
+        assert!(creature.dead_body_since.is_some());
+        assert!(!creature.removed);
+    }
+
+    /// Замороженное умирающее существо раскалывается: событие смерти есть,
+    /// трупа нет — Кладбищу брать нечего.
+    #[test]
+    fn frozen_creature_shatters_without_corpse() {
+        let (kwd, mut world) = fixture(&[(1, 2, 2)]);
+        let id = WorldCreatureId(0);
+        world.creatures[0].frozen = Some(super::super::creatures::Frozen {
+            start_time: 0.0,
+            duration: 10.0,
+        });
+        world.take_game_events();
+
+        world.process_death(&kwd, id);
+
+        let creature = &world.creatures[0];
+        assert!(creature.removed);
+        assert!(creature.dead_body_since.is_none());
+        assert!(world.creatures().all(|(other, _)| other != id));
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, GameEventType::CreatureDie);
     }
 }
