@@ -265,7 +265,7 @@ impl World {
         if ai.disposal_method == DISPOSAL_SACRIFICE {
             if let Some(temple) = self.ai_room_index(player_id, ROOM_TEMPLE) {
                 let room = &self.rooms[temple as usize];
-                let pool: Vec<Point> = room.inside_coordinates();
+                let pool: Vec<Point> = room.inside_coordinates().into_iter().collect();
                 if !pool.is_empty() {
                     let tile = pool[self.fast_math.next_int(pool.len() as u32) as usize];
                     if self.ai_carry(player_id, id, tile) {
@@ -334,7 +334,8 @@ impl World {
                 }
                 actions -= 1;
                 let pit = pit_room.expect("pit");
-                let tiles = self.rooms[pit as usize].inside_coordinates();
+                let tiles: Vec<Point> =
+                    self.rooms[pit as usize].inside_coordinates().into_iter().collect();
                 if !tiles.is_empty() {
                     let tile = tiles[rng.next_int(tiles.len() as u32) as usize];
                     self.ai_carry(player_id, id, tile);
@@ -656,7 +657,7 @@ impl World {
             };
         } else if room_id == ROOM_TEMPLE {
             let inside = room.inside_coordinates();
-            if let Some(&pool) = inside.first() {
+            if let Some(&pool) = inside.iter().next() {
                 tile = Some(pool);
             }
         }

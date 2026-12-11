@@ -289,14 +289,7 @@ impl World {
             let Some(target) = self.creatures[fighter.0].attack_target else {
                 continue;
             };
-            let opponent_owner = match target {
-                super::surroundings::Sensed::Creature(index) => self.creatures.get(index).map(|c| c.owner_id),
-                super::surroundings::Sensed::Door(door_id) => self.door(door_id).map(|d| d.owner_id),
-                super::surroundings::Sensed::Trap(index) => self.traps.get(index).map(|t| t.owner_id),
-                super::surroundings::Sensed::Object(object_id) => {
-                    self.object(object_id).map(|o| o.owner_id)
-                }
-            };
+            let opponent_owner = self.creatures.get(target.0).map(|c| c.owner_id);
             let Some(opponent_owner) = opponent_owner else {
                 continue;
             };
@@ -404,16 +397,7 @@ impl World {
             };
             let opponent_owner = self.creatures[fighter.0]
                 .attack_target
-                .and_then(|target| match target {
-                    super::surroundings::Sensed::Creature(index) => {
-                        self.creatures.get(index).map(|c| c.owner_id)
-                    }
-                    super::surroundings::Sensed::Door(door_id) => self.door(door_id).map(|d| d.owner_id),
-                    super::surroundings::Sensed::Trap(index) => self.traps.get(index).map(|t| t.owner_id),
-                    super::surroundings::Sensed::Object(object_id) => {
-                        self.object(object_id).map(|o| o.owner_id)
-                    }
-                });
+                .and_then(|target| self.creatures.get(target.0).map(|c| c.owner_id));
             if !defensive && opponent_owner.is_none() {
                 return false;
             }
@@ -660,20 +644,7 @@ impl World {
                     continue;
                 }
                 for enemy in self.ai_creatures(other_id) {
-                    let target_owner = self.creatures[enemy.0].attack_target.and_then(|target| {
-                        match target {
-                            super::surroundings::Sensed::Creature(index) => {
-                                self.creatures.get(index).map(|c| c.owner_id)
-                            }
-                            super::surroundings::Sensed::Door(door_id) => {
-                                self.door(door_id).map(|d| d.owner_id)
-                            }
-                            super::surroundings::Sensed::Trap(index) => self.traps.get(index).map(|t| t.owner_id),
-                            super::surroundings::Sensed::Object(object_id) => {
-                                self.object(object_id).map(|o| o.owner_id)
-                            }
-                        }
-                    });
+                    let target_owner = self.creatures[enemy.0].attack_target.and_then(|target| self.creatures.get(target.0).map(|c| c.owner_id));
                     if target_owner == Some(player_id) {
                         place = position_tile(self.creatures[enemy.0].pose.position);
                         break;
