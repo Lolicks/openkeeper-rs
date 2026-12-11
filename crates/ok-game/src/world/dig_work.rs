@@ -622,28 +622,39 @@ impl World {
                 }
             }
         }
-        // Все заявки — одного приоритета профессии; число занятых мест влияет
-        // на доступность, но не на порядок компаратора. При полном равенстве
-        // Java обходит HashMap контроллеров, здесь сохраняем порядок существ.
+        // Порт `TaskWorkerPriorityComparator`: сначала `points`
+        // (расстояние + приоритет задачи), при равенстве — дата добавления.
+        // При полном равенстве Java обходит HashMap контроллеров, здесь
+        // сохраняем порядок существ.
         candidates.sort_by_key(|&(score, serial, id, ..)| (score, serial, id.0));
+        // Абстрактные задачи разрешают одного исполнителя
+        // (`getMaxAllowedNumberOfAsignees`), копание даёт три места на сторону.
         let mut counts = BTreeMap::<_, usize>::new();
         for work in self.creatures.iter().filter_map(|creature| creature.dig_work) {
             *counts.entry(work.serial).or_default() += 1;
         }
         for (_, serial, id, start, tile) in candidates {
-            let creature = &self.creatures[id.0];
-            let count = counts.entry(serial).or_default();
-            if creature.dig_work.is_some()
-                || *count >= SPOTS_PER_SIDE * self.open_dig_sides(kwd, tile).count()
-                || !self.is_tile_to_dig(kwd, tile, creature.owner_id)
+            let (owner, has_work) = {
+                let creature = &self.creatures[id.0];
+                (creature.owner_id, creature.dig_work.is_some())
+            };
+            let kind = self.dig_tasks.queue.get(&(owner, tile)).map(|work| work.kind).unwrap_or(WorkKind::Dig);
+            let max = if kind == WorkKind::Dig {
+                SPOTS_PER_SIDE * self.open_dig_sides(kwd, tile).count()
+            } else {
+                1
+            };
+            if has_work
+                || counts.get(&serial).copied().unwrap_or(0) >= max
+                || !task_is_valid(self, kwd, tile, owner, kind)
             {
                 continue;
             }
             if let Some(side) = self.dig_target(kwd, id, start, tile) {
                 self.creatures[id.0].dig_work = Some(DigWork {
-                    tile, side, elapsed: None, serial, swing_end: 0.0, kind: WorkKind::Dig,
+                    tile, side, elapsed: None, serial, swing_end: 0.0, kind,
                 });
-                *count += 1;
+                *counts.entry(serial).or_default() += 1;
                 self.navigate_creature_to_work(kwd, id, center(side), None, Some(tile), time);
             }
         }
