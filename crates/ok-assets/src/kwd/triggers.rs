@@ -701,7 +701,12 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                 reader.position(),
                 expected
             );
-            reader.set_position(expected)?;
+            if expected > reader.position() {
+                let skip = expected - reader.position();
+                reader.skip(skip)?;
+            } else {
+                reader.set_position(expected)?;
+            }
         }
         // Java кладёт триггеры в HashMap по id: дубликат перезаписывает
         // прежний. Повторяем это (позиция первого вхождения сохраняется).
