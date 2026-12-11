@@ -199,7 +199,7 @@ impl World {
     /// `CreatureController.processTick` для существа, которое не рабочий:
     /// `initState`, таймер неподвижности, таймер задачи, `stateMachine.update`
     /// и запись `CreatureAi` с временем входа в новое состояние.
-    fn tick_researcher(
+    pub(super) fn tick_researcher(
         &mut self,
         kwd: &KwdFile,
         id: WorldCreatureId,
