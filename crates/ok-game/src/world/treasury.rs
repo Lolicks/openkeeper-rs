@@ -276,6 +276,23 @@ impl World {
         }
     }
 
+    /// Регистрация хранилища свежепостроенной Сокровищницы
+    /// (`TreasuryController.construct` для одного инстанса).
+    pub(super) fn register_treasury_room(&mut self, kwd: &KwdFile, room_index: u32) {
+        if self.treasuries.rooms.contains_key(&room_index) {
+            return;
+        }
+        let gold_per_tile = misc_value(kwd, MiscType::MaxGoldPerTreasuryTile) as i32;
+        let Some(room) = self.rooms.get(room_index as usize).cloned() else {
+            return;
+        };
+        let treasury = Treasury::new(room.coordinates.len(), gold_per_tile);
+        if let Some(gold) = self.treasuries.gold.get_mut(&room.owner_id) {
+            gold.set_gold_max(gold.gold_max() + treasury.max_capacity());
+        }
+        self.treasuries.rooms.insert(room_index, treasury);
+    }
+
     /// `GameWorldController.initPlayerMoney`: стартовое золото хранителя
     /// кладётся в Сердце Подземелья, остаток — по Сокровищницам. Заодно
     /// заполняется `Keeper.dungeonHeartLocation` (порт

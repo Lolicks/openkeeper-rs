@@ -809,8 +809,15 @@ impl World {
             .map(|(index, _)| index as u32)
             .collect();
         for room_index in casino_rooms {
+            self.construct_casino_room(kwd, room_index);
+        }
+    }
+
+    /// Объекты одного Казино (также для свежепостроенных комнат ИИ).
+    pub(super) fn construct_casino_room(&mut self, kwd: &KwdFile, room_index: u32) {
+        {
             let Some(room) = self.rooms.get(room_index as usize).cloned() else {
-                continue;
+                return;
             };
             let Some(def) = kwd
                 .rooms_by_terrain_id
@@ -818,7 +825,7 @@ impl World {
                 .and_then(|rooms| rooms.get(&room.terrain_id))
                 .cloned()
             else {
-                continue;
+                return;
             };
             let floor_ids: Vec<u8> =
                 def.objects[0..3].iter().copied().filter(|&id| id != 0).collect();
@@ -1335,11 +1342,12 @@ mod tests {
         let winner = world.creatures[id.0].casino_big_winner.expect("winner");
         assert_eq!(winner.winnings, 1000);
         // Объявление: празднование.
-        world.tick_casino(&kwd, 1.0 / 30.0);
+        let mut rng = JavaRandom::new(5);
+        world.tick_casino(&kwd, 1.0 / 30.0, &mut rng);
         assert_eq!(world.creatures[id.0].ai_state, Some(AiState::Celebrating));
         // Просрочка: гнев остальных существ хранителя удваивается (100%).
         world.creatures[id.0].casino_big_winner.as_mut().expect("winner").time_left = 0.01;
-        world.tick_casino(&kwd, 0.1);
+        world.tick_casino(&kwd, 0.1, &mut rng);
         assert!(world.creatures[id.0].casino_big_winner.is_none());
         let mood = world.creatures[other.0].mood.expect("mood");
         assert_eq!(mood.get(REASON_OTHER), 2000);

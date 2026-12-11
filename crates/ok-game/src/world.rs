@@ -77,6 +77,8 @@ pub use mood::{
 mod mood_work;
 pub use mood_work::{MoodTask, MoodWork};
 mod pay;
+mod keeper_ai;
+pub use keeper_ai::{KeeperAiState, KeeperAiTask};
 mod prison;
 pub use prison::PrisonStorage;
 mod torture;
@@ -878,6 +880,12 @@ pub struct World {
     prisons: BTreeMap<u32, prison::PrisonStorage>,
     /// Порт `RoomTortureeControl`: жертвы по Пыточным.
     tortures: BTreeMap<u32, torture::TortureStorage>,
+    /// Состояния компьютерных хранителей (`KeeperAi`).
+    keeper_ai: BTreeMap<u8, keeper_ai::KeeperAiState>,
+    /// Параметры компьютерных хранителей (`AI` по игроку).
+    keeper_ai_attrs: BTreeMap<u8, ok_assets::kwd::catalog::Ai>,
+    /// Очередь просьб комнат от существ по хранителям (`RoomWanted`).
+    room_wanted: BTreeMap<u8, Vec<u8>>,
     /// Порт `KeeperInformation`: что палач знает о хранителе.
     keeper_info: BTreeMap<(u8, u8), torture::KeeperInfo>,
     /// Порт `CasinoDisco`: начало дискотеки по номеру комнаты.
@@ -1035,6 +1043,9 @@ impl World {
             casinos: BTreeMap::new(),
             prisons: BTreeMap::new(),
             tortures: BTreeMap::new(),
+            keeper_ai: BTreeMap::new(),
+            keeper_ai_attrs: BTreeMap::new(),
+            room_wanted: BTreeMap::new(),
             keeper_info: BTreeMap::new(),
             casino_discos: BTreeMap::new(),
             spinning: BTreeMap::new(),
@@ -1082,6 +1093,9 @@ impl World {
         // GameLoopManager: ManaCalculatorLogic создаётся после загрузки
         // объектов и существ и сразу видит все источники маны.
         world.init_mana(kwd);
+        // KeeperAiSystem создаётся после загрузки мира (пресеты и
+        // стартовая мана компьютерных хранителей).
+        world.init_keeper_ai(kwd);
 
         Some(world)
     }

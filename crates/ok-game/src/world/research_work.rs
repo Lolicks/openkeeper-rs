@@ -170,6 +170,9 @@ impl World {
         self.tick_battles(time);
         // GameLoopManager: SpinSystem после BattleSystem.
         self.tick_spin();
+        // GameLoopManager: KeeperAiSystem после SpellSystem/ShotSystem
+        // по списку систем; здесь — после битв и вращения.
+        self.tick_keeper_ai(kwd, rng);
         // GameLoopManager: LooseObjectSystem после ChickenAiSystem, до TaskManager
         self.tick_loose_objects(kwd);
         // GameLoopManager: HaulingSystem сразу после LooseObjectSystem.
