@@ -305,7 +305,7 @@ pub struct RoomInstance {
 
 /// Стабильная ссылка на объект внутри одного мира. Удалённые номера не переиспользуются.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WorldObjectId(usize);
+pub struct WorldObjectId(pub(crate) usize);
 
 /// Порт `Position` + `ObjectComponent`: объект карты.
 #[derive(Debug, Clone)]
