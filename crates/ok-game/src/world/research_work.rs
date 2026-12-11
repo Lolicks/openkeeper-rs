@@ -248,6 +248,7 @@ impl World {
                 || creature.gamble_work.is_some()
                 || creature.collect_work.is_some()
                 || creature.torture_work.is_some()
+                || creature.pray_work.is_some()
             {
                 self.end_research_work(id);
             }
@@ -300,6 +301,9 @@ impl World {
             *elapsed += tpf;
         }
         if let Some(work) = creature.mood_work.as_mut().filter(|work| work.started) {
+            work.duration += tpf;
+        }
+        if let Some(work) = creature.pray_work.as_mut().filter(|work| work.started) {
             work.duration += tpf;
         }
         if let Some(feet) = position_tile(creature.pose.position) {
@@ -415,6 +419,15 @@ impl World {
                 kwd,
                 id,
                 center(task.device_tile),
+                Some(task.position),
+                Some(task.face),
+                time,
+            );
+        } else if let Some(task) = creature.pray_work {
+            self.navigate_creature_to_work(
+                kwd,
+                id,
+                center(task.tile),
                 Some(task.position),
                 Some(task.face),
                 time,
@@ -569,6 +582,12 @@ impl World {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return true;
         }
+        if def.happy_jobs.iter().any(|job| job.job_type == job_type::PRAY)
+            && self.try_assign_pray(kwd, id, def, time, rng)
+        {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return true;
+        }
         // Не нашедшее работы существо гневается, если не брало работу последние 5 секунд
         if !picked_lately {
             self.add_no_work_anger(def, id);
@@ -644,17 +663,22 @@ impl World {
             self.torture_work_update(kwd, id, def, time, rng);
             return;
         }
-        // Исследование, тренировка, мастерская и азартные игры прерываются голодом,
-        // затем усталостью, затем жалованьем, в том числе по пути к
-        // месту. Новая задача заменила их, состояние остаётся WORK.
+        // Исследование, тренировка, мастерская, молитва и азартные игры
+        // прерываются голодом, затем усталостью, затем жалованьем, в том
+        // числе по пути к месту. Новая задача заменила их, состояние
+        // остаётся WORK.
         if (self.creatures[id.0].research_work.is_some()
             || self.creatures[id.0].train_work.is_some()
             || self.creatures[id.0].manufacture_work.is_some()
+            || self.creatures[id.0].pray_work.is_some()
             || self.creatures[id.0].gamble_work.is_some())
             && ((self.is_hungry(kwd, id, time) && self.go_to_eat(kwd, id, time))
                 || (self.has_lair(id) && self.is_need_for_sleep(def, id) && self.go_to_sleep(kwd, id, time))
                 || self.go_to_collect_pay(kwd, id, time, rng))
         {
+            // `setAssignedTask` снимает прежнюю задачу; назначения еды,
+            // сна и жалованья молитву сами не снимают.
+            self.creatures[id.0].pray_work = None;
             self.navigate_to_assigned_task(kwd, id, time, rng);
             return;
         }
@@ -668,6 +692,10 @@ impl World {
         }
         if self.creatures[id.0].gamble_work.is_some() {
             self.gamble_work_update(kwd, id, def, time, rng);
+            return;
+        }
+        if self.creatures[id.0].pray_work.is_some() {
+            self.pray_work_update(kwd, id, def, time, rng);
             return;
         }
         let creature = &self.creatures[id.0];
@@ -775,6 +803,7 @@ impl World {
         self.creatures[id.0].gamble_work = None;
         self.creatures[id.0].collect_work = None;
         self.creatures[id.0].torture_work = None;
+        self.creatures[id.0].pray_work = None;
         self.creatures[id.0].lair_work = None;
         self.creatures[id.0].pay_work = None;
         self.creatures[id.0].mood_work = None;

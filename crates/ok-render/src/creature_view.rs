@@ -254,6 +254,7 @@ pub(crate) struct AnimInput {
     /// Анимация `Manufacture` (`MANUFACTURING` или `MELEE_ATTACK`); 0 — задачи нет.
     pub manufacture_animation: u8,
     pub eat_work: bool,
+    pub pray_work: bool,
     pub imprisoned: bool,
     pub tortured: bool,
 }
@@ -292,6 +293,7 @@ impl AnimInput {
                 0
             },
             eat_work: creature.eat_work().is_some(),
+            pray_work: creature.pray_work().is_some(),
             imprisoned: creature.is_imprisoned(),
             tortured: creature.is_tortured(),
         }
@@ -313,6 +315,7 @@ impl AnimInput {
             training: false,
             manufacture_animation: 0,
             eat_work: false,
+            pray_work: false,
             imprisoned: false,
             tortured: false,
         }
@@ -366,6 +369,8 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
                 input.manufacture_animation
             } else if input.eat_work {
                 animation::EATING
+            } else if input.pray_work {
+                animation::PRAYING
             } else {
                 animation::STAND_STILL
             }
@@ -667,6 +672,7 @@ mod tests {
             training: false,
             manufacture_animation: 0,
             eat_work: false,
+            pray_work: false,
             imprisoned: false,
             tortured: false,
         }

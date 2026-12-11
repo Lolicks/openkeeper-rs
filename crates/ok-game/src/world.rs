@@ -85,6 +85,8 @@ mod keeper_ai_battles;
 pub use keeper_ai_battles::KeeperAiEnemyState;
 mod keeper_ai_creatures;
 mod keeper_ai_traps;
+mod pray;
+pub use pray::PrayWork;
 mod sacrifice;
 mod specials;
 mod prison;

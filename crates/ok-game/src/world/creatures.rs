@@ -299,6 +299,8 @@ pub struct WorldCreature {
     pub(super) imprisoned_health_check: Option<f64>,
     /// Задача `Torture` палача.
     pub(super) torture_work: Option<super::TortureWork>,
+    /// Задача `Pray`: молитва в Храме.
+    pub(super) pray_work: Option<super::PrayWork>,
     /// `KeeperAiDropped`: время создания/приземления для ИИ.
     pub(super) ai_dropped_at: Option<f64>,
     /// Внутреннее для метки приземления ИИ.
@@ -518,6 +520,11 @@ impl WorldCreature {
         self.torture_work.as_ref()
     }
 
+    /// Задача `Pray`, если существо молится в Храме.
+    pub fn pray_work(&self) -> Option<&super::PrayWork> {
+        self.pray_work.as_ref()
+    }
+
     /// `TaskComponent.taskStarted` задачи тренировки (опыт тренировки).
     pub fn training_started(&self) -> bool {
         self.training_started
@@ -578,6 +585,7 @@ impl WorldCreature {
         self.gamble_work = None;
         self.collect_work = None;
         self.torture_work = None;
+        self.pray_work = None;
         self.eat_work = None;
         self.lair_work = None;
         self.pay_work = None;
@@ -888,6 +896,7 @@ impl World {
                 tortured_info: None,
                 imprisoned_health_check: None,
                 torture_work: None,
+                pray_work: None,
                 ai_dropped_at: Some(self.game_time),
                 ai_was_falling: false,
                 ai_mood_seen: 0,
@@ -2049,6 +2058,7 @@ impl World {
             tortured_info: None,
             imprisoned_health_check: None,
             torture_work: None,
+            pray_work: None,
             ai_dropped_at: None,
             ai_was_falling: false,
             ai_mood_seen: 0,

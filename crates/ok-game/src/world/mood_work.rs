@@ -34,7 +34,7 @@
 //! событие `CREATURE_SULK` и анимация `ANGRY` (логики не меняют),
 //! `removeFromRoomStrorage` (существа в хранилищах
 //! комнат в Rust нет), комнатные работы тренировки, мастерской, охраны,
-//! пыток и молитвы и `DRINK` (этих комнат и Казино в Rust нет, такая работа
+//! пыток и `DRINK` (этих комнат в Rust нет, такая работа
 //! недоступна, а `ROOM_WANTED` не посылается). Удаления комнат в Rust нет,
 //! поэтому `Leave.isValid` (портал не снесён) всегда истинно.
 
@@ -227,6 +227,7 @@ impl World {
     fn assign_job(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, job: u32, rng: &mut JavaRandom) -> bool {
         match job {
             job_type::RESEARCH => self.assign_research_task(kwd, id, def, rng),
+            job_type::PRAY => self.assign_pray_task(kwd, id, def, rng),
             job_type::SULK => self.assign_sulk_task(kwd, id, def),
             job_type::LEAVE => self.assign_leave_task(kwd, id, false),
             job_type::EXPLORE => self.assign_explore_task(kwd, id, rng),
@@ -242,7 +243,7 @@ impl World {
                 self.set_mood_work(id, MoodWork::new(MoodTask::Rebel, tile));
                 true
             }
-            // Тренировки, мастерской, охраны, пыток, молитвы и Казино в Rust нет;
+            // Тренировки, мастерской, охраны, пыток и Казино в Rust нет;
             // прочие работы в оригинале недоступны
             _ => false,
         }
