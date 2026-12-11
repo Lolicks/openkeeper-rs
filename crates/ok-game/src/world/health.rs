@@ -71,13 +71,24 @@ impl WorldCreature {
     }
 
     /// `EntityController.scaleDamage`: лечение не масштабируется, урон — в
-    /// 128-х долях. Вселения, брони, заморозки, оглушения и падения в Rust
-    /// нет, поэтому множитель всегда 128.
+    /// 128-х долях: вселённое или бронированное существо берёт половину,
+    /// замороженное — на четверть больше, лежащее оглушённым/встающее —
+    /// вдвое. `FALLEN`/`GETTING_UP` в Rust — `fall_recovery`.
     fn scale_damage(&self, amount: i32) -> i32 {
         if amount <= 0 {
             return amount;
         }
-        let multiplier: i64 = 128;
+        let mut multiplier: i64 = 128;
+        if self.possessed_movement.is_some() || self.armour.is_some() {
+            multiplier -= 64;
+        }
+        let frozen = self.frozen.is_some();
+        if frozen {
+            multiplier += 32;
+        }
+        if (self.ai_state == Some(super::AiState::Stunned) && !frozen) || self.fall_recovery.is_some() {
+            multiplier += 128;
+        }
         (i64::from(amount) * multiplier / 128).min(i64::from(i32::MAX)) as i32
     }
 
@@ -125,10 +136,68 @@ impl WorldCreature {
 }
 
 impl World {
-    /// Экземплярный `EntityController.setDamage`: неуязвимость (`Invulnerable`)
-    /// не перенесена, урон проходит всегда.
+    /// Экземплярный `EntityController.setDamage`: неуязвимое существо
+    /// урон не берёт (лечение с отрицательным знаком проходит).
     pub(super) fn set_damage(&mut self, id: WorldCreatureId, amount: i32) {
+        if amount > 0 && self.creatures[id.0].invulnerable.is_some() {
+            return;
+        }
         self.creatures[id.0].add_damage(amount);
+    }
+
+    /// `CreatureController.processTick`: снятие истёкших
+    /// `Armour`/`Invulnerable`/`Invisible`; `HealthSystem.poison` идёт до
+    /// основного цикла здоровья: яд замороженного ждёт (без тиков), в
+    /// руке и без сознания урона нет, но тики тратятся.
+    fn tick_effect_expiry_and_poison(&mut self, time: f64) {
+        for index in 0..self.creatures.len() {
+            let creature = &mut self.creatures[index];
+            if creature.armour.is_some_and(|end| end <= time) {
+                creature.armour = None;
+            }
+            if creature.invulnerable.is_some_and(|end| end <= time) {
+                creature.invulnerable = None;
+            }
+            if creature.invisible.is_some_and(|end| end <= time) {
+                creature.invisible = None;
+            }
+            if let Some(poisoned) = creature.poisoned {
+                if creature.frozen.is_some() {
+                    continue;
+                }
+                if creature.health.is_some()
+                    && !creature.hand_carried
+                    && creature.condition == CreatureCondition::Mobile
+                {
+                    creature.add_damage(poisoned.damage);
+                }
+                creature.poisoned = if poisoned.ticks_left > 1 {
+                    Some(super::creatures::Poisoned {
+                        ticks_left: poisoned.ticks_left - 1,
+                        damage: poisoned.damage,
+                    })
+                } else {
+                    None
+                };
+            }
+        }
+    }
+
+    /// `FreezeSystem.processTick`: оттаивание по истечении срока;
+    /// оглушённое заморозкой существо возвращается в `IDLE`.
+    pub(super) fn tick_freeze(&mut self, time: f64) {
+        for index in 0..self.creatures.len() {
+            let creature = &mut self.creatures[index];
+            if let Some(frozen) = creature.frozen {
+                if time >= frozen.start_time + frozen.duration {
+                    creature.frozen = None;
+                    if creature.ai_state == Some(super::AiState::Stunned) {
+                        creature.ai_state = Some(super::AiState::Idle);
+                        creature.state_started_at = self.game_time;
+                    }
+                }
+            }
+        }
     }
 
     /// `HealthSystem.processTick` для существ, по возрастанию `EntityId`.
@@ -138,6 +207,7 @@ impl World {
         let time_to_death = f64::from(misc_value(kwd, MiscType::CreatureDyingStateDurationSeconds) as i32);
         // HealthSystem делит часы с остальными системами такта (`GameTimer`).
         let elapsed = self.game_time;
+        self.tick_effect_expiry_and_poison(time);
         for index in 0..self.creatures.len() {
             let id = WorldCreatureId(index);
             let creature = &mut self.creatures[index];
@@ -422,6 +492,9 @@ impl World {
         creature.falling = false;
         creature.fall = None;
         creature.fall_recovery = None;
+        // `HealthSystem.processDeath` удаляет `Poisoned` вместе с существом.
+        creature.frozen = None;
+        creature.poisoned = None;
         creature.dead_body_since = Some(self.game_time);
         creature.health = None;
         creature.mood = None;
@@ -445,6 +518,8 @@ impl World {
             creature.falling = false;
             creature.fall = None;
             creature.fall_recovery = None;
+            creature.frozen = None;
+            creature.poisoned = None;
             creature.dead_body_since = None;
             creature.health = None;
             creature.mood = None;

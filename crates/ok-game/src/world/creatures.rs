@@ -71,6 +71,22 @@ pub const REAPER_LEAVE_DURATION_SECONDS: f64 = 6.0;
 /// `SummonedReaperSystem.MANA_CHECK_INTERVAL_SECONDS`.
 const REAPER_MANA_CHECK_INTERVAL_SECONDS: f64 = 1.0;
 
+/// Порт компонента `Frozen`: существо стоит оглушённым от `start_time`
+/// на `duration` игровых секунд (`FreezeSystem`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Frozen {
+    pub(super) start_time: f64,
+    pub(super) duration: f64,
+}
+
+/// Порт компонента `Poisoned`: урон яда каждый такт, пока не вышли тики
+/// (`HealthSystem.poison`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Poisoned {
+    pub(super) ticks_left: i32,
+    pub(super) damage: i32,
+}
+
 /// Порт компонента `SummonedReaper`. Создаётся заклинанием вызова Рогатого
 /// жнеца; `None` у обычных существ.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -165,6 +181,16 @@ pub struct WorldCreature {
     pub(super) immune_to_turncoat: bool,
     /// Компонент `Turncoat`, если заклинание ещё действует.
     pub(super) turncoat: Option<Turncoat>,
+    /// Компонент `Frozen`, пока существо заморожено.
+    pub(super) frozen: Option<Frozen>,
+    /// Компонент `Poisoned`, пока яд действует.
+    pub(super) poisoned: Option<Poisoned>,
+    /// `Armour.endTime`, пока броня действует.
+    pub(super) armour: Option<f64>,
+    /// `Invulnerable.endTime`, пока неуязвимость действует.
+    pub(super) invulnerable: Option<f64>,
+    /// `Invisible.endTime`, пока невидимость действует.
+    pub(super) invisible: Option<f64>,
     /// Компонент `SummonedReaper`, если существо вызвано заклинанием.
     pub(super) summoned_reaper: Option<SummonedReaper>,
     pub level: u8,
@@ -683,6 +709,11 @@ impl World {
                 can_be_slapped: def.has_flag(creature_flag::CAN_BE_SLAPPED),
                 immune_to_turncoat: def.has_flag(creature_flag::IS_IMMUNE_TO_TURNCOAT),
                 turncoat: None,
+                frozen: None,
+                poisoned: None,
+                armour: None,
+                invulnerable: None,
+                invisible: None,
                 summoned_reaper: None,
                 level: base.level,
                 height: attrs.height,
@@ -1787,6 +1818,11 @@ impl World {
             can_be_slapped: true,
             immune_to_turncoat: false,
             turncoat: None,
+            frozen: None,
+            poisoned: None,
+            armour: None,
+            invulnerable: None,
+            invisible: None,
             summoned_reaper: None,
             level: 1,
             height: 1.0,

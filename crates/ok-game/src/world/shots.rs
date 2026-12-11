@@ -11,12 +11,12 @@
 //!
 //! Эффекты (`GameEventService.emitEffect`) не перенесены (U34). Обработка
 //! по `ShotProcessType` (`ShotsController.process`) подключена для
-//! `CREATE_CREATURE`, `CREATE_OBJECT`, `MODIFY_HEALTH`, `TURNCOAT`,
-//! `DRAIN`, `INSTANTANEOUS_HIT`, `SUMMON_REAPER`, `RAISE_DEAD`,
-//! `POSSESS_CREATURE` и пустого `FEAR`; остальные процессоры Java
-//! (`LIGHTNING`, `INFERNO`, `WIND`, `FREEZE`, `POISON_SPIT`, `ALARM`,
-//! `TREMOR`, `CHICKEN`, `SIGHT_OF_EVIL`, `MODIFY_ARMOUR`, `INVISIBLE`,
-//! `INVUNERABLE`) требуют отсутствующих в мире компонентов и систем —
+//! `CREATE_CREATURE`, `CREATE_OBJECT`, `MODIFY_HEALTH`, `MODIFY_ARMOUR`,
+//! `TURNCOAT`, `DRAIN`, `INSTANTANEOUS_HIT`, `SUMMON_REAPER`, `RAISE_DEAD`,
+//! `POSSESS_CREATURE`, `FREEZE`, `POISON_SPIT`, `INVISIBLE`,
+//! `INVUNERABLE` и пустого `FEAR`; остальные процессоры Java
+//! (`LIGHTNING`, `INFERNO`, `WIND`, `ALARM`, `TREMOR`, `CHICKEN`,
+//! `SIGHT_OF_EVIL`) требуют отсутствующих в мире сущностей и систем —
 //! пока no-op, как неописанные типы у Java (только warning в лог).
 //! Дочерние выстрелы поддерживаются, если id есть в каталоге `Shots.kwd`.
 //! Вода/лава: Java `ShotSystem` их не обрабатывает, здесь попадание
@@ -273,8 +273,81 @@ impl World {
                     if let (Some(target_health), Some(shooter_health)) = amounts {
                         let amount = (shooter_health.maximum.wrapping_mul(shot.shot_data1) / 100)
                             .min(target_health.current);
-                        self.set_damage(target, amount);
-                        self.set_damage(shooter, -amount);
+                        // Статический `setDamage` в Java: неуязвимость не спасает.
+                        self.creatures[target.0].add_damage(amount);
+                        self.creatures[shooter.0].add_damage(-amount);
+                    }
+                }
+            }
+            Some(ShotProcessType::Freeze) => {
+                // Порт `ShotsController.freeze` + `FreezeSystem` при добавлении:
+                // уже замороженного и Рогатого жнеца не берём; задача снята,
+                // существо остановлено и оглушено до оттаивания.
+                if let Some(target) = target {
+                    let horny = self.creature(target).is_some_and(|creature| {
+                        kwd.creatures
+                            .as_ref()
+                            .and_then(|defs| defs.get(&creature.creature_id))
+                            .is_some_and(|def| def.has_flag(creature_flag::IS_HORNY))
+                    });
+                    let valid = !horny
+                        && self.creature(target).is_some_and(|creature| {
+                            !creature.removed && creature.frozen.is_none()
+                        });
+                    if valid {
+                        self.gold_work.remove(&target);
+                        let creature = &mut self.creatures[target.0];
+                        creature.frozen = Some(super::creatures::Frozen {
+                            start_time: self.game_time,
+                            duration: f64::from(shot.shot_data1),
+                        });
+                        creature.exit_state();
+                        creature.clear_tasks();
+                        creature.stop_navigation();
+                        creature.ai_state = Some(super::AiState::Stunned);
+                        creature.state_started_at = self.game_time;
+                    }
+                }
+            }
+            Some(ShotProcessType::PoisonSpit) => {
+                // Порт `ShotsController.poison`: умирающее (без сознания)
+                // существо не отравляется, новое отравление начинает заново.
+                if let Some(target) = target {
+                    let valid = self.creature(target).is_some_and(|creature| {
+                        !creature.removed && creature.condition == super::CreatureCondition::Mobile
+                    });
+                    if valid {
+                        self.creatures[target.0].poisoned = Some(super::creatures::Poisoned {
+                            ticks_left: shot.shot_data1,
+                            damage: shot.shot_data2,
+                        });
+                    }
+                }
+            }
+            Some(ShotProcessType::ModifyArmour) => {
+                // `Armour(gameTime + shotData1 / ticksPerSec)` — data1 в игровых тиках.
+                if let Some(target) = target {
+                    if self.creature(target).is_some() {
+                        let ticks_per_second =
+                            f64::from(kwd.level.as_ref().map_or(0, |level| level.ticks_per_sec));
+                        self.creatures[target.0].armour =
+                            Some(self.game_time + f64::from(shot.shot_data1) / ticks_per_second);
+                    }
+                }
+            }
+            Some(ShotProcessType::Invisible) => {
+                if let Some(target) = target {
+                    if self.creature(target).is_some() {
+                        self.creatures[target.0].invisible =
+                            Some(self.game_time + f64::from(shot.shot_data1));
+                    }
+                }
+            }
+            Some(ShotProcessType::Invunerable) => {
+                if let Some(target) = target {
+                    if self.creature(target).is_some() {
+                        self.creatures[target.0].invulnerable =
+                            Some(self.game_time + f64::from(shot.shot_data1));
                     }
                 }
             }
@@ -1218,6 +1291,90 @@ mod tests {
         let turncoat = world.creature(enemy).unwrap().turncoat().expect("turncoat");
         assert_eq!(turncoat.player_id, PLAYER);
         assert_eq!(turncoat.end_time, 30.0);
+    }
+
+    fn process_shot(process_type: ShotProcessType) -> Shot {
+        let mut shot = shot_definition(
+            1,
+            0,
+            0,
+            5,
+            ShotDamageType::None,
+            ShotCollideType::AllCreatures,
+        );
+        shot.process_type = process_type.value();
+        shot
+    }
+
+    /// `FREEZE`: цель оглушена до оттаивания (`FreezeSystem`).
+    #[test]
+    fn freeze_process_stuns_and_thaws() {
+        let (kwd, mut world) = world_with(5, vec![1; 5], vec![process_shot(ShotProcessType::Freeze)]);
+        let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+
+        assert!(world.create_shot(&kwd, 1, 5, 0, PLAYER, [0.0, 1.0, 0.0], Some(enemy), None));
+        let creature = world.creature(enemy).unwrap();
+        assert!(creature.frozen.is_some());
+        assert_eq!(creature.ai_state, Some(crate::world::AiState::Stunned));
+
+        world.tick_freeze(4.9);
+        assert!(world.creature(enemy).unwrap().frozen.is_some());
+        world.tick_freeze(5.0);
+        let creature = world.creature(enemy).unwrap();
+        assert!(creature.frozen.is_none());
+        assert_eq!(creature.ai_state, Some(crate::world::AiState::Idle));
+    }
+
+    /// `POISON_SPIT`: яд наносит урон каждый такт `shotData1` раз.
+    #[test]
+    fn poison_process_ticks_damage() {
+        let (kwd, mut world) = world_with(
+            5,
+            vec![1; 5],
+            vec![process_shot(ShotProcessType::PoisonSpit)],
+        );
+        let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+
+        assert!(world.create_shot(&kwd, 1, 3, 7, PLAYER, [0.0, 1.0, 0.0], Some(enemy), None));
+        for _ in 0..3 {
+            world.tick_health(&kwd, 0.0, 0.0);
+        }
+        let creature = world.creature(enemy).unwrap();
+        assert_eq!(creature.health.unwrap().current, 79);
+        assert!(creature.poisoned.is_none());
+    }
+
+    /// `MODIFY_ARMOUR`: урон вдвое на срок `shotData1` тиков.
+    #[test]
+    fn armour_process_halves_damage_until_expiry() {
+        let (kwd, mut world) = world_with(
+            5,
+            vec![1; 5],
+            vec![process_shot(ShotProcessType::ModifyArmour)],
+        );
+        let friend = world.push_test_creature([2.0, 0.0], PLAYER, false, false);
+
+        assert!(world.create_shot(&kwd, 1, 60, 0, PLAYER, [0.0, 1.0, 0.0], Some(friend), None));
+        world.set_damage(friend, 100);
+        assert_eq!(world.creature(friend).unwrap().damage(), Some(50));
+
+        world.tick_health(&kwd, 3.0, 0.0);
+        let creature = world.creature(friend).unwrap();
+        assert!(creature.armour.is_none());
+        assert_eq!(creature.health.unwrap().current, 50);
+    }
+
+    /// `INVUNERABLE`: положительный урон не проходит, лечение — проходит.
+    #[test]
+    fn invulnerable_blocks_damage_but_not_healing() {
+        let (_kwd, mut world) = world_with(5, vec![1; 5], vec![]);
+        let friend = world.push_test_creature([2.0, 0.0], PLAYER, false, false);
+        world.creatures[friend.0].invulnerable = Some(100.0);
+
+        world.set_damage(friend, 50);
+        assert_eq!(world.creature(friend).unwrap().damage(), None);
+        world.set_damage(friend, -20);
+        assert_eq!(world.creature(friend).unwrap().damage(), Some(-20));
     }
 
     /// U28: стена останавливает выстрел; `DIE_WHEN_HIT_SOLID` удаляет его.

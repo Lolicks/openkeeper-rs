@@ -41,6 +41,8 @@ pub enum AiState {
     TellingOff,
     /// `CALL_TO_ARMS`: существо идёт к знамени Призыва к оружию.
     CallToArms,
+    /// `STUNNED`: заморожено (`FreezeSystem`) — стоит до оттаивания.
+    Stunned,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -146,8 +148,10 @@ impl World {
         // GameLoopManager: LooseObjectSystem после ChickenAiSystem, до TaskManager
         self.tick_loose_objects(kwd);
         self.assign_diggers(kwd, unemployed, time, rng);
-        // GameLoopManager: TrapSystem и ShotSystem после TaskManager.
+        // GameLoopManager: TrapSystem и ShotSystem после TaskManager;
+        // FreezeSystem — между ними.
         self.tick_traps(kwd, time);
+        self.tick_freeze(time);
         self.tick_shots(kwd, tpf);
         // Порт `FogOfWarController.processTick`: обновление из наблюдателей.
         self.update_fog_of_war(kwd);
@@ -220,6 +224,10 @@ impl World {
         // `startPossession` снимает `CreatureAi`: вселённое существо ИИ
         // не тикает, им управляет только намерение хранителя.
         if creature.possessed_movement.is_some() {
+            return;
+        }
+        // `FreezeSystem`: замороженное существо стоит в `STUNNED`.
+        if creature.frozen.is_some() {
             return;
         }
         // `SummonedReaperSystem.leave` удалил `CreatureAi`: уходящий Жнец
@@ -305,6 +313,8 @@ impl World {
                 self.flee(kwd, id, time, rng);
             }
             AiState::BackOff => self.start_back_off(kwd, id, time),
+            // STUNNED.enter пуст: заморозка уже сняла задачи и остановку.
+            AiState::Stunned => {}
         }
     }
 

@@ -389,6 +389,10 @@ impl World {
         if creature.possessed_movement.is_some() {
             return None;
         }
+        // `FreezeSystem`: замороженный рабочий стоит в `STUNNED`.
+        if creature.frozen.is_some() {
+            return None;
+        }
         let Some(feet) = position_tile(creature.pose.position) else { return None };
         let stopped = creature.navigation().is_none();
         let first = creature.worker_motionless.is_none();

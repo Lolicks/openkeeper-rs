@@ -592,6 +592,7 @@ impl World {
             let enemy = Sensed::Creature(target.0);
             !(self.creatures[target.0].is_incapacitated()
                 || (self.is_fleeing(target) && !horny)
+                || self.creatures[target.0].invisible.is_some()
                 || !self.is_enemy(kwd, id, enemy)
                 || self.is_unreachable(kwd, id, target))
         });
@@ -653,7 +654,9 @@ impl World {
         let mut attacker_distance = f32::MAX;
         for other in self.creatures_in_notice_range(id) {
             if !(self.is_enemy(kwd, id, Sensed::Creature(other.0))
-                && !(self.creatures[other.0].is_incapacitated() || self.is_fleeing(other))
+                && !(self.creatures[other.0].is_incapacitated()
+                    || self.is_fleeing(other)
+                    || self.creatures[other.0].invisible.is_some())
                 && self.is_noticed(kwd, id, def, other)
                 && self.has_room_for_attacker(id, other)
                 && (self.has_path_to(kwd, id, other) || self.is_within_attack_distance(id, other)))
