@@ -15,6 +15,7 @@ use ok_assets::kwd::variables::Sacrifice;
 use ok_assets::kwd::KwdFile;
 
 use crate::movement::position_tile;
+use crate::navigation::Point;
 
 use super::events::{GameEvent, GameEventType};
 use super::{World, WorldCreatureId};
@@ -137,7 +138,7 @@ impl World {
     ) {
         let room = self.rooms[room_index as usize].clone();
         let pool = room.inside_coordinates();
-        let floor: Vec<super::Point> = room
+        let floor: Vec<Point> = room
             .coordinates
             .iter()
             .copied()

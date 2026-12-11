@@ -727,10 +727,7 @@ impl World {
             }
         }
         if let Some(object) = special {
-            // Подъём спецпредмета рукой в порту не перенесён
-            // (система спецпредметов отдельным куском); здесь только
-            // выбор самого нового на своей земле, как в оригинале.
-            let _ = (object, player_id);
+            self.activate_special_object(kwd, player_id, object);
         }
     }
 

@@ -194,7 +194,7 @@ impl World {
     }
 
     /// Порт `MapInformation.isClaimable(tile, terrain, playerId)`.
-    fn is_claimable_tile_state(
+    pub(super) fn is_claimable_tile_state(
         &self,
         kwd: &KwdFile,
         tile: &TileState,

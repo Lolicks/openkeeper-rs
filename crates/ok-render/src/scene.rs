@@ -5139,6 +5139,7 @@ impl App {
     /// `GameWorldController.canPickUpEntity`).
     fn pickup_hovered(&mut self, target: HoverTarget) -> bool {
         let max = self.hand_max();
+        let kwd = self.kwd.clone();
         let Some(world) = &mut self.world else { return false };
         let picked = match target {
             HoverTarget::Creature(id) => {
@@ -5166,7 +5167,7 @@ impl App {
                 else {
                     return false;
                 };
-                let Some(object) = world.take_hand_object_at(tile) else {
+                let Some(object) = world.take_hand_object_at(&kwd, tile) else {
                     return false;
                 };
                 self.hand.push(HandItem::Object(object), max)

@@ -84,6 +84,7 @@ pub use keeper_ai_battles::KeeperAiEnemyState;
 mod keeper_ai_creatures;
 mod keeper_ai_traps;
 mod sacrifice;
+mod specials;
 mod prison;
 pub use prison::PrisonStorage;
 mod torture;
@@ -1160,19 +1161,36 @@ impl World {
 
     /// Снять с карты предмет, который может быть поднят рукой хранителя.
     /// Владелец — `Player.KEEPER1_ID`, как у локального игрока в рендере.
-    pub fn take_hand_object_at(&mut self, tile: (u16, u16)) -> Option<WorldObject> {
-        self.take_hand_object_at_for_player(tile, KEEPER1_ID as u8)
+    pub fn take_hand_object_at(
+        &mut self,
+        kwd: &KwdFile,
+        tile: (u16, u16),
+    ) -> Option<WorldObject> {
+        self.take_hand_object_at_for_player(&kwd, kwd, tile, KEEPER1_ID as u8)
     }
 
     /// Порт `GameWorldController.canPickUpEntity` для предмета.
-    pub fn take_hand_object_at_for_player(
+    /// Спецпредмет на своей земле вместо подъёма активируется
+    /// (`activateSpecialOnOwnLand`).
+    pub fn take_hand_object_at_for_player(&kwd, 
         &mut self,
+        kwd: &KwdFile,
         tile: (u16, u16),
         player_id: u8,
     ) -> Option<WorldObject> {
         // U23: то, что скрыто туманом, нельзя поднять с карты.
         if !self.is_visible_for(player_id, tile.0, tile.1) {
             return None;
+        }
+        // Спецпредмет на своей земле активируется, а не поднимается.
+        let special_at_tile = self.objects().find_map(|(id, object)| {
+            let point = crate::movement::position_tile([object.position[0], object.position[2]])?;
+            (point == tile).then_some(id)
+        });
+        if let Some(special_id) = special_at_tile {
+            if self.activate_special_object(kwd, player_id, special_id) {
+                return None;
+            }
         }
         let id = self.objects().find_map(|(id, object)| {
             let point = crate::movement::position_tile([object.position[0], object.position[2]])?;
@@ -3510,7 +3528,7 @@ mod tests {
     /// закладку в верхнем левом тайле и `ROOM_TILE_BUILT` на каждый тайл.
     #[test]
     fn room_build_events_are_published() {
-        let (_kwd, mut world) = test_world();
+        let (kwd, mut world) = test_world();
         world.take_game_events();
 
         world.notify_room_build_events(
@@ -3714,26 +3732,26 @@ mod tests {
 
     #[test]
     fn foreign_and_neutral_gold_pickup_follows_land_ownership() {
-        let (_kwd, mut world) = hand_world();
+        let (kwd, mut world) = hand_world();
 
         // Чужое золото на своей земле: владелец не тот — нельзя.
         world.push_object(hand_gold(OTHER, 0, 0, 100));
-        assert!(world.take_hand_object_at_for_player((0, 0), PLAYER).is_none());
+        assert!(world.take_hand_object_at_for_player(&kwd, (0, 0), PLAYER).is_none());
         // Даже владелец не поднимает золото с чужой земли (isValidLocation).
-        assert!(world.take_hand_object_at_for_player((0, 0), OTHER).is_none());
+        assert!(world.take_hand_object_at_for_player(&kwd, (0, 0), OTHER).is_none());
 
         // Нейтральное золото на чужой земле — нельзя.
         world.push_object(hand_gold(NEUTRAL_PLAYER_ID, 1, 0, 100));
-        assert!(world.take_hand_object_at_for_player((1, 0), PLAYER).is_none());
+        assert!(world.take_hand_object_at_for_player(&kwd, (1, 0), PLAYER).is_none());
 
         // Нейтральное золото на своей земле — можно.
         world.push_object(hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 50));
-        assert!(world.take_hand_object_at_for_player((0, 0), PLAYER).is_some());
+        assert!(world.take_hand_object_at_for_player(&kwd, (0, 0), PLAYER).is_some());
     }
 
     #[test]
     fn pickup_creature_requires_own_mobile_pickable_and_not_falling() {
-        let (_kwd, mut world) = hand_world();
+        let (kwd, mut world) = hand_world();
         // Чужое существо.
         world.push_test_creature([0.0, 0.0], OTHER, false, true);
         assert!(world.take_hand_creature_at((0, 0), PLAYER).is_none());
@@ -3773,7 +3791,7 @@ mod tests {
 
     #[test]
     fn worker_drops_on_unclaimed_land_but_fighter_does_not() {
-        let (_kwd, mut world) = hand_world();
+        let (kwd, mut world) = hand_world();
         // Рабочий: ничейная (не-OWNABLE) земля разрешена.
         let worker = world.push_test_creature([2.0, 0.0], PLAYER, true, true);
         assert_eq!(world.take_hand_creature_at((2, 0), PLAYER), Some(worker));
@@ -3788,7 +3806,7 @@ mod tests {
 
     #[test]
     fn fighter_cannot_be_dropped_in_heart_center_but_worker_can() {
-        let (_kwd, mut world) = hand_world();
+        let (kwd, mut world) = hand_world();
         // Центр 3×3 Сердца (3,3).
         let fighter = world.push_test_creature([0.0, 0.0], PLAYER, false, false);
         world.creatures[fighter.0].hand_carried = true;
@@ -3801,7 +3819,7 @@ mod tests {
 
     #[test]
     fn gold_drop_on_treasury_credits_owner() {
-        let (_kwd, mut world) = hand_world();
+        let (kwd, mut world) = hand_world();
         let before = world.keeper(PLAYER).expect("keeper").gold();
         assert!(world.drop_hand_object_at_for_player(
             hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 250),
@@ -3817,7 +3835,7 @@ mod tests {
 
     #[test]
     fn gold_drop_merges_with_existing_pile() {
-        let (_kwd, mut world) = hand_world();
+        let (kwd, mut world) = hand_world();
         assert!(world.drop_hand_object_at_for_player(
             hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 100),
             (0, 0),
@@ -3835,11 +3853,11 @@ mod tests {
     /// как `GameWorldController.putToKeeperHand`/`drop`.
     #[test]
     fn hand_object_events_carry_type_and_position() {
-        let (_kwd, mut world) = hand_world();
+        let (kwd, mut world) = hand_world();
         world.push_object(hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 50));
 
         let gold = world
-            .take_hand_object_at_for_player((0, 0), PLAYER)
+            .take_hand_object_at_for_player(&kwd, (0, 0), PLAYER)
             .expect("pick up neutral gold on own land");
         let events = world.take_game_events();
         assert_eq!(events.len(), 1);
@@ -4000,7 +4018,7 @@ mod tests {
     /// пленником: `imprisoned`, `controlId` — владелец комнаты.
     #[test]
     fn prison_drop_imprisons_enemy_creature() {
-        let (_kwd, mut world) = special_drop_world();
+        let (kwd, mut world) = special_drop_world();
         let prisoner = world.push_test_creature([0.0, 0.0], OTHER, false, true);
         world.creatures[prisoner.0].hand_carried = true;
 
@@ -4017,7 +4035,7 @@ mod tests {
     /// возвращён владельцу (`Owner(ownerId, ownerId)`).
     #[test]
     fn prison_drop_of_own_creature_releases_control() {
-        let (_kwd, mut world) = special_drop_world();
+        let (kwd, mut world) = special_drop_world();
         let prisoner = world.push_test_creature([0.0, 0.0], PLAYER, false, true);
         world.creatures[prisoner.0].hand_carried = true;
         world.creatures[prisoner.0].imprisoned = true;
@@ -4059,7 +4077,7 @@ mod tests {
     /// отклоняется и существо остаётся в руке (TODO на Java 1400-1403).
     #[test]
     fn temple_pool_drop_is_refused() {
-        let (_kwd, mut world) = special_drop_world();
+        let (kwd, mut world) = special_drop_world();
         let id = world.push_test_creature([0.0, 0.0], PLAYER, false, true);
         world.creatures[id.0].hand_carried = true;
 
@@ -4074,7 +4092,7 @@ mod tests {
     /// (устройства пыток не портированы, TODO на Java 1429-1443).
     #[test]
     fn torture_room_drop_sets_tortured_status() {
-        let (_kwd, mut world) = special_drop_world();
+        let (kwd, mut world) = special_drop_world();
         let id = world.push_test_creature([0.0, 0.0], OTHER, false, true);
         world.creatures[id.0].hand_carried = true;
 
@@ -4091,7 +4109,7 @@ mod tests {
     /// обычное (система боёв Арены пока TODO на Java 1448).
     #[test]
     fn combat_pit_drop_marks_fighter() {
-        let (_kwd, mut world) = special_drop_world();
+        let (kwd, mut world) = special_drop_world();
         let id = world.push_test_creature([0.0, 0.0], OTHER, false, true);
         world.creatures[id.0].hand_carried = true;
 
@@ -4107,7 +4125,7 @@ mod tests {
     /// владельца, без плена/пыток/арены.
     #[test]
     fn normal_land_drop_does_not_hit_special_branches() {
-        let (_kwd, mut world) = special_drop_world();
+        let (kwd, mut world) = special_drop_world();
         let id = world.push_test_creature([0.0, 0.0], PLAYER, false, true);
         world.creatures[id.0].hand_carried = true;
 
@@ -4226,13 +4244,13 @@ mod tests {
         world.push_object(fog_object([3.0, 0.0, 0.0], PLAYER));
 
         // Наблюдатель PLAYER не видит тайл — поднять нельзя.
-        assert!(world.take_hand_object_at_for_player((3, 0), PLAYER).is_none());
+        assert!(world.take_hand_object_at_for_player(&kwd, (3, 0), PLAYER).is_none());
         assert!(world.is_pick_blocked((3, 0)));
 
         // Чужой наблюдатель (другой viewer) не скрывает тайл от PLAYER.
         world.enable_fog_of_war(&kwd, OTHER);
         assert!(world
-            .take_hand_object_at_for_player((3, 0), PLAYER)
+            .take_hand_object_at_for_player(&kwd, (3, 0), PLAYER)
             .is_some());
     }
 
