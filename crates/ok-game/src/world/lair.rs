@@ -204,7 +204,7 @@ impl World {
             // Уставшее существо хранителя не в постели и не на пути к ней
             // (или к еде) каждый такт теряет (или получает) здоровье
             let up_and_about = match state {
-                AiState::Sleeping | AiState::Eating => false,
+                AiState::Sleeping | AiState::Eating | AiState::Stunned => false,
                 AiState::Work => creature.lair_work.is_none() && creature.eat_work.is_none(),
                 AiState::Idle
                 | AiState::Fight
