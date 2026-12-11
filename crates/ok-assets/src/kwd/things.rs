@@ -79,6 +79,7 @@ pub type DoorFlag = u8;
 
 /// Значения `Thing.Door.DoorFlag` (`Thing.java:1195-1210`).
 pub mod door_flag {
+    use super::DoorFlag;
     pub const NONE: DoorFlag = 0;
     pub const LOCKED: DoorFlag = 1;
     pub const BLUEPRINT: DoorFlag = 2;
