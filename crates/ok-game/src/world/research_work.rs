@@ -45,6 +45,8 @@ pub enum AiState {
     Stunned,
     /// `CHICKEN`: заклинание Chicken — клюёт землю до `chicken_end`.
     Chicken,
+    /// `CELEBRATING`: крупный победитель Казино празднует 10 секунд.
+    Celebrating,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -156,6 +158,8 @@ impl World {
                 self.tick_researcher(kwd, id, time, tpf, rng);
             }
         }
+        // GameLoopManager: CasinoSystem после CreatureAiSystem.
+        self.tick_casino(kwd, tpf);
         // GameLoopManager: ChickenAiSystem после CreatureAiSystem, до TaskManager
         self.tick_chicken_ai(kwd, time, rng);
         // GameLoopManager: TrainingDummySystem после ChickenAiSystem.
@@ -226,6 +230,8 @@ impl World {
             if creature.research_work.is_some()
                 || creature.train_work.is_some()
                 || creature.manufacture_work.is_some()
+                || creature.gamble_work.is_some()
+                || creature.collect_work.is_some()
             {
                 self.end_research_work(id);
             }
@@ -299,6 +305,7 @@ impl World {
                 self.call_to_arms_update(kwd, id, def, time, rng)
             }
             Some(AiState::Chicken) => self.chicken_update(kwd, id, def, time, rng),
+            Some(AiState::Celebrating) => self.celebrating_update(kwd, id, def, time, rng),
             _ => self.idle_update(kwd, id, def, time, rng),
         }
         // Состояние сверяется только в конце такта: смены внутри такта
@@ -343,6 +350,8 @@ impl World {
             AiState::BackOff => self.start_back_off(kwd, id, time),
             // STUNNED.enter пуст: заморозка уже сняла задачи и остановку.
             AiState::Stunned => {}
+            // CELEBRATING.enter пуст.
+            AiState::Celebrating => {}
             // CHICKEN.enter: задачи сняты и задана точка клевания.
             AiState::Chicken => {}
         }
@@ -371,6 +380,17 @@ impl World {
                 Some(task.face),
                 time,
             );
+        } else if let Some(task) = creature.gamble_work {
+            self.navigate_creature_to_work(
+                kwd,
+                id,
+                center(task.furniture_tile),
+                Some(task.position),
+                Some(task.face),
+                time,
+            );
+        } else if let Some(task) = creature.collect_work {
+            self.navigate_creature_to_work(kwd, id, center(task.tile), None, Some(task.tile), time);
         } else if let Some(work) = creature.eat_work {
             self.navigate_to_food(kwd, id, work, time);
         } else if let Some(work) = creature.lair_work {
@@ -481,6 +501,11 @@ impl World {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return true;
         }
+        // Сбор выигрыша Казино (`collectWinnings` в findStuffToDo).
+        if self.try_collect_winnings(kwd, id, time, rng) {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return true;
+        }
         // findWork: у нейтральных и героев своих работ нет
         let creature = &self.creatures[id.0];
         if i16::from(creature.owner_id) < KEEPER1_ID {
@@ -514,6 +539,12 @@ impl World {
         if !def.has_flag(creature_flag::NOT_TRAIN_WHEN_IDLE)
             && self.try_assign_train(kwd, id, time, rng)
         {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return true;
+        }
+        // Казино — запасной вариант, когда своих работ не нашлось
+        // (`goGambling` в findStuffToDo).
+        if self.go_gambling(kwd, id, def, time, rng) {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return true;
         }
@@ -563,12 +594,19 @@ impl World {
             self.mood_work_update(kwd, id, def, work, time, rng);
             return;
         }
-        // Исследование, тренировка и мастерская прерываются голодом,
+        // `CollectWinnings` не входит в прерываемые голодом/сном/
+        // жалованьем (`WORK.update` в оригинале).
+        if self.creatures[id.0].collect_work.is_some() {
+            self.collect_work_update(kwd, id, def, time, rng);
+            return;
+        }
+        // Исследование, тренировка, мастерская и азартные игры прерываются голодом,
         // затем усталостью, затем жалованьем, в том числе по пути к
         // месту. Новая задача заменила их, состояние остаётся WORK.
         if (self.creatures[id.0].research_work.is_some()
             || self.creatures[id.0].train_work.is_some()
-            || self.creatures[id.0].manufacture_work.is_some())
+            || self.creatures[id.0].manufacture_work.is_some()
+            || self.creatures[id.0].gamble_work.is_some())
             && ((self.is_hungry(kwd, id, time) && self.go_to_eat(kwd, id, time))
                 || (self.has_lair(id) && self.is_need_for_sleep(def, id) && self.go_to_sleep(kwd, id, time))
                 || self.go_to_collect_pay(kwd, id, time, rng))
@@ -582,6 +620,10 @@ impl World {
         }
         if self.creatures[id.0].manufacture_work.is_some() {
             self.manufacture_work_update(kwd, id, def, time, rng);
+            return;
+        }
+        if self.creatures[id.0].gamble_work.is_some() {
+            self.gamble_work_update(kwd, id, def, time, rng);
             return;
         }
         let creature = &self.creatures[id.0];
@@ -681,6 +723,8 @@ impl World {
         self.creatures[id.0].training_started = false;
         self.creatures[id.0].manufacture_work = None;
         self.creatures[id.0].haul_work = None;
+        self.creatures[id.0].gamble_work = None;
+        self.creatures[id.0].collect_work = None;
         self.creatures[id.0].lair_work = None;
         self.creatures[id.0].pay_work = None;
         self.creatures[id.0].mood_work = None;

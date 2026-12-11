@@ -184,11 +184,15 @@ mod tests {
                     Creature {
                         creature_id: 2,
                         lair_object_id: 21,
-                        happy_jobs: vec![JobPreference {
-                            job_type: job_type::MANUFACTURE,
-                            chance: 100,
-                            ..JobPreference::default()
-                        }],
+                        happy_jobs: [
+                            JobPreference {
+                                job_type: job_type::MANUFACTURE,
+                                chance: 100,
+                                ..JobPreference::default()
+                            },
+                            JobPreference::default(),
+                            JobPreference::default(),
+                        ],
                         attributes: CreatureAttributes {
                             width: 0.75,
                             hp: 100,
@@ -269,7 +273,7 @@ mod tests {
         world.creatures[id.0].stop_navigation();
         // 10 очков за такт: ящик на третьем такте работы (25 нужно).
         for i in 1..=3 {
-            world.tick_researcher(&kwd, id, f32::from(i) * 0.1, 1.0 / 30.0, &mut rng);
+            world.tick_researcher(&kwd, id, i as f64 * 0.1, 1.0 / 30.0, &mut rng);
             world.tick_manufacture(&kwd, 1.0 / 30.0);
         }
         let room_index = world
@@ -633,7 +637,7 @@ impl World {
 
     /// Мебель на тайле верстака: сначала пол, затем стены
     /// (`AbstractCapacityCriticalRoomTask.getFurniture`).
-    fn furniture_at(
+    pub(super) fn furniture_at(
         &self,
         kwd: &KwdFile,
         room_index: u32,
@@ -686,6 +690,8 @@ impl World {
         creature.research_work = None;
         creature.train_work = None;
         creature.haul_work = None;
+        creature.gamble_work = None;
+        creature.collect_work = None;
         creature.training_task = false;
         creature.training_started = false;
         creature.eat_work = None;

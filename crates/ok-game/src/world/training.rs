@@ -395,6 +395,8 @@ impl World {
         creature.research_work = None;
         creature.manufacture_work = None;
         creature.haul_work = None;
+        creature.gamble_work = None;
+        creature.collect_work = None;
         creature.eat_work = None;
         creature.lair_work = None;
         creature.pay_work = None;

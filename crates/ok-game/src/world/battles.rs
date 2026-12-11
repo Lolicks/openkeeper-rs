@@ -96,7 +96,7 @@ mod tests {
         let (kwd, mut world) = fixture();
         let mut targets = Vec::new();
         for i in 0..9 {
-            let pos = [2.0 + f32::from(i) * 10.0, 2.0];
+            let pos = [2.0 + i as f32 * 10.0, 2.0];
             let id = world.spawn_creature(&kwd, 2, 3, pos, 1).expect("spawn");
             world.creatures[id.0].ai_state = Some(AiState::Fight);
             targets.push(id);

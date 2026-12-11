@@ -41,6 +41,8 @@ mod hatchery;
 mod health;
 mod battles;
 pub use battles::{Battle, BattleMember};
+mod casino;
+pub use casino::{CasinoBigWinner, CollectWork, GambleWork, PayOut};
 mod creature_spawn;
 mod manufacture;
 pub use manufacture::{
@@ -866,6 +868,8 @@ pub struct World {
     workshops: BTreeMap<u32, manufacture::WorkshopStorage>,
     /// Порт `BattleSystem`: битвы (`Battle` — сущности оригинала).
     battles: Vec<battles::Battle>,
+    /// Состояния Казино по номеру комнаты (`Casino` на комнате).
+    casinos: BTreeMap<u32, casino::CasinoRoom>,
     next_battle_id: u64,
 }
 
@@ -1014,6 +1018,7 @@ impl World {
             workshops: BTreeMap::new(),
             battles: Vec::new(),
             next_battle_id: 1,
+            casinos: BTreeMap::new(),
         };
 
         // Порт loadRooms(): сначала комнаты из редактора, затем все тайлы.

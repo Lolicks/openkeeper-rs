@@ -75,7 +75,7 @@ impl World {
 
     /// `CreatureController.isHungry`. Каждые `hungerRate` секунд без еды
     /// добавляют `hungerFill` кур к потребности, и отсчёт начинается заново.
-    /// Пауза голода в Казино (`GAMBLE`) не перенесена вместе с азартными играми.
+    /// В азартной игре пауза: часы держатся на одной пропущенной еде.
     pub(super) fn is_hungry(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) -> bool {
         let creature = &self.creatures[id.0];
         let Some(hunger) = creature.hunger else { return false };
@@ -91,6 +91,16 @@ impl World {
             0
         };
         if meals_missed > 0 {
+            // В Казино (`GAMBLE` с начатой работой) голод не
+            // накапливается: часы держатся на одной пропущенной еде.
+            if creature.gamble_work.is_some_and(|work| work.started) {
+                self.creatures[id.0].hunger = Some(CreatureHunger {
+                    last_eat_time: time - f64::from(hunger_rate),
+                    amount_needed: hunger.amount_needed,
+                    last_eat_attempt_time: hunger.last_eat_attempt_time,
+                });
+                return hunger.amount_needed > 0;
+            }
             let fill = creature.hunger_fill;
             // int * float даёт float, затем double + float
             self.creatures[id.0].hunger = Some(CreatureHunger {
@@ -141,6 +151,8 @@ impl World {
         creature.train_work = None;
         creature.manufacture_work = None;
         creature.haul_work = None;
+        creature.gamble_work = None;
+        creature.collect_work = None;
         creature.training_task = false;
         creature.training_started = false;
         creature.lair_work = None;

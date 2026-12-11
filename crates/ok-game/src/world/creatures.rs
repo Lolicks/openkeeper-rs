@@ -287,6 +287,12 @@ pub struct WorldCreature {
     pub(super) battle_member: Option<super::BattleMember>,
     /// Компонент `HauledBy`: рабочий, который тащит это тело.
     pub(super) hauled_by: Option<WorldCreatureId>,
+    /// Компонент `CasinoBigWinner`: крупный выигрыш в Казино.
+    pub(super) casino_big_winner: Option<super::CasinoBigWinner>,
+    /// Задача `Gamble`: азартная игра в Казино.
+    pub(super) gamble_work: Option<super::GambleWork>,
+    /// Задача `CollectWinnings`: сбор выигрыша.
+    pub(super) collect_work: Option<super::CollectWork>,
     pub(super) research_job_picked_at: Option<f64>,
     /// Состояние автомата; `None` до `initState`.
     pub(super) ai_state: Option<super::research_work::AiState>,
@@ -476,6 +482,16 @@ impl WorldCreature {
         self.hauled_by
     }
 
+    /// Компонент `CasinoBigWinner`, если существо выиграло джекпот.
+    pub fn casino_big_winner(&self) -> Option<super::CasinoBigWinner> {
+        self.casino_big_winner
+    }
+
+    /// Задача `Gamble`, если существо играет в Казино.
+    pub fn gamble_work(&self) -> Option<&super::GambleWork> {
+        self.gamble_work.as_ref()
+    }
+
     /// `TaskComponent.taskStarted` задачи тренировки (опыт тренировки).
     pub fn training_started(&self) -> bool {
         self.training_started
@@ -533,6 +549,8 @@ impl WorldCreature {
         self.research_work = None;
         self.train_work = None;
         self.manufacture_work = None;
+        self.gamble_work = None;
+        self.collect_work = None;
         self.eat_work = None;
         self.lair_work = None;
         self.pay_work = None;
@@ -837,6 +855,9 @@ impl World {
                 manufacture_work: None,
                 battle_member: None,
                 hauled_by: None,
+                casino_big_winner: None,
+                gamble_work: None,
+                collect_work: None,
                 research_job_picked_at: None,
                 ai_state: None,
                 recorded_state: None,
@@ -1983,6 +2004,9 @@ impl World {
             manufacture_work: None,
             battle_member: None,
             hauled_by: None,
+            casino_big_winner: None,
+            gamble_work: None,
+            collect_work: None,
             research_job_picked_at: None,
             ai_state: None,
             recorded_state: None,

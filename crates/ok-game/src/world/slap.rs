@@ -159,6 +159,12 @@ impl World {
         if creature.slap_speed_until.is_none() {
             creature.slap_speed_until = Some(start + SPEED_UP_SECONDS);
         }
+        // Крупный победитель Казино: отдельный откат (`slapBigWinner`).
+        let is_big_winner = creature.casino_big_winner.is_some();
+        drop(creature);
+        if is_big_winner {
+            self.slap_big_winner(id);
+        }
 
         // `GameWorldController.notifySlap`: шлепок пришёл из руки игрока,
         // поэтому `HAND_SLAP` получает только он, а `SLAPPED` — все (место —
