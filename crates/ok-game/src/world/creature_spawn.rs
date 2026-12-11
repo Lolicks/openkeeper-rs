@@ -493,12 +493,13 @@ impl World {
                 object.position[0].round() as i32,
                 object.position[2].round() as i32,
             );
-            let Ok(tile) = (
-                u16::try_from(tile.0),
-                u16::try_from(tile.1),
-            ) else {
+            let Ok(tx) = u16::try_from(tile.0) else {
                 continue;
             };
+            let Ok(ty) = u16::try_from(tile.1) else {
+                continue;
+            };
+            let tile = (tx, ty);
             if !tiles.contains(&tile) {
                 continue;
             }
