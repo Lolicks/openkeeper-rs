@@ -129,6 +129,9 @@ impl World {
         // (GameLoopManager.java:156-158) и до остальных систем такта.
         self.tick_graveyard(kwd);
         self.tick_stored_books();
+        // GameLoopManager: PlayerManufactureSystem идёт перед
+        // CreatureSpawnSystem; заказы нужны существам в этом же такте.
+        self.tick_manufacture(kwd, tpf);
         // GameLoopManager: CreatureSpawnSystem идёт перед ChickenSpawnSystem.
         self.tick_creature_spawn(kwd, rng);
         // GameLoopManager: ChickenSpawnSystem идёт до CreatureAiSystem
@@ -216,7 +219,10 @@ impl World {
             return;
         }
         if creature.condition != CreatureCondition::Mobile {
-            if creature.research_work.is_some() || creature.train_work.is_some() {
+            if creature.research_work.is_some()
+                || creature.train_work.is_some()
+                || creature.manufacture_work.is_some()
+            {
                 self.end_research_work(id);
             }
             return;
@@ -260,6 +266,11 @@ impl World {
             0.0
         };
         if let Some(elapsed) = creature.research_work.as_mut().and_then(|w| w.elapsed.as_mut()) {
+            *elapsed += tpf;
+        }
+        if let Some(elapsed) =
+            creature.manufacture_work.as_mut().and_then(|w| w.elapsed.as_mut())
+        {
             *elapsed += tpf;
         }
         if let Some(work) = creature.mood_work.as_mut().filter(|work| work.started) {
@@ -345,6 +356,15 @@ impl World {
                 center(task.dummy_tile),
                 Some(task.position),
                 Some(task.dummy_tile),
+                time,
+            );
+        } else if let Some(task) = creature.manufacture_work {
+            self.navigate_creature_to_work(
+                kwd,
+                id,
+                center(task.bench_tile),
+                Some(task.position),
+                Some(task.face),
                 time,
             );
         } else if let Some(work) = creature.eat_work {
@@ -475,6 +495,12 @@ impl World {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return true;
         }
+        if def.happy_jobs.iter().any(|job| job.job_type == job_type::MANUFACTURE)
+            && self.try_assign_manufacture(kwd, id, def, time, rng)
+        {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return true;
+        }
         // Не нашедшее работы существо гневается, если не брало работу последние 5 секунд
         if !picked_lately {
             self.add_no_work_anger(def, id);
@@ -533,11 +559,12 @@ impl World {
             self.mood_work_update(kwd, id, def, work, time, rng);
             return;
         }
-        // Исследование и тренировка прерываются голодом, затем
-        // усталостью, затем жалованьем, в том числе по пути к месту.
-        // Новая задача заменила их, состояние остаётся WORK.
+        // Исследование, тренировка и мастерская прерываются голодом,
+        // затем усталостью, затем жалованьем, в том числе по пути к
+        // месту. Новая задача заменила их, состояние остаётся WORK.
         if (self.creatures[id.0].research_work.is_some()
-            || self.creatures[id.0].train_work.is_some())
+            || self.creatures[id.0].train_work.is_some()
+            || self.creatures[id.0].manufacture_work.is_some())
             && ((self.is_hungry(kwd, id, time) && self.go_to_eat(kwd, id, time))
                 || (self.has_lair(id) && self.is_need_for_sleep(def, id) && self.go_to_sleep(kwd, id, time))
                 || self.go_to_collect_pay(kwd, id, time, rng))
@@ -547,6 +574,10 @@ impl World {
         }
         if self.creatures[id.0].train_work.is_some() {
             self.train_work_update(kwd, id, def, time, rng);
+            return;
+        }
+        if self.creatures[id.0].manufacture_work.is_some() {
+            self.manufacture_work_update(kwd, id, def, time, rng);
             return;
         }
         let creature = &self.creatures[id.0];
@@ -641,6 +672,10 @@ impl World {
         let rounds = 7 + rng.next_int(7);
         let task = self.make_research_work(kwd, def, room, tile, rounds, rng);
         self.creatures[id.0].research_work = Some(task);
+        self.creatures[id.0].train_work = None;
+        self.creatures[id.0].training_task = false;
+        self.creatures[id.0].training_started = false;
+        self.creatures[id.0].manufacture_work = None;
         self.creatures[id.0].lair_work = None;
         self.creatures[id.0].pay_work = None;
         self.creatures[id.0].mood_work = None;

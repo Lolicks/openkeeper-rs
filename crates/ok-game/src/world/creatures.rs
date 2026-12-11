@@ -281,6 +281,8 @@ pub struct WorldCreature {
     pub(super) research_work: Option<ResearchWork>,
     /// Задача `Train`: тренировка в Тренировочной комнате.
     pub(super) train_work: Option<super::TrainWork>,
+    /// Задача `Manufacture`: производство в мастерской.
+    pub(super) manufacture_work: Option<super::ManufactureWork>,
     pub(super) research_job_picked_at: Option<f64>,
     /// Состояние автомата; `None` до `initState`.
     pub(super) ai_state: Option<super::research_work::AiState>,
@@ -452,6 +454,11 @@ impl WorldCreature {
         self.train_work.as_ref()
     }
 
+    /// Задача `Manufacture`, если существо производит в мастерской.
+    pub fn manufacture_work(&self) -> Option<&super::ManufactureWork> {
+        self.manufacture_work.as_ref()
+    }
+
     /// `TaskComponent.taskStarted` задачи тренировки (опыт тренировки).
     pub fn training_started(&self) -> bool {
         self.training_started
@@ -508,6 +515,7 @@ impl WorldCreature {
     pub(super) fn clear_tasks(&mut self) {
         self.research_work = None;
         self.train_work = None;
+        self.manufacture_work = None;
         self.eat_work = None;
         self.lair_work = None;
         self.pay_work = None;
@@ -804,6 +812,7 @@ impl World {
                 steering: None,
                 research_work: None,
                 train_work: None,
+                manufacture_work: None,
                 research_job_picked_at: None,
                 ai_state: None,
                 recorded_state: None,
@@ -1946,6 +1955,7 @@ impl World {
             steering: None,
             research_work: None,
             train_work: None,
+            manufacture_work: None,
             research_job_picked_at: None,
             ai_state: None,
             recorded_state: None,

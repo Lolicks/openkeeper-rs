@@ -40,6 +40,10 @@ mod experience;
 mod hatchery;
 mod health;
 mod creature_spawn;
+mod manufacture;
+pub use manufacture::{
+    ManufactureOrder, ManufactureWork, PlayerManufactureControl, WorkshopCrate, WorkshopStorage,
+};
 mod training;
 pub use training::TrainWork;
 mod decay;
@@ -854,6 +858,10 @@ pub struct World {
     creature_spawn: creature_spawn::CreatureSpawnState,
     /// Порт `TrainingDummySystem`: конец отката (`DummyRecoil`) по объекту.
     dummy_recoils: BTreeMap<WorldObjectId, f64>,
+    /// Порты `PlayerManufactureControl` по хранителям.
+    manufactures: BTreeMap<u8, manufacture::PlayerManufactureControl>,
+    /// Хранилища ящиков мастерских по номеру комнаты.
+    workshops: BTreeMap<u32, manufacture::WorkshopStorage>,
 }
 
 impl World {
@@ -997,6 +1005,8 @@ impl World {
             wooden_bridge_decay: BTreeMap::new(),
             creature_spawn: creature_spawn::CreatureSpawnState::default(),
             dummy_recoils: BTreeMap::new(),
+            manufactures: BTreeMap::new(),
+            workshops: BTreeMap::new(),
         };
 
         // Порт loadRooms(): сначала комнаты из редактора, затем все тайлы.

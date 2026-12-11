@@ -68,7 +68,7 @@ impl CreatureViews {
             // обновляется в `advance` по времени кадра.
             let mut recovery_elapsed = self.0.get(&id).map_or(0.0, |v| v.recovery_elapsed);
             let phase = infer_fall_phase(creature, 0.0, fallback, &mut recovery_elapsed);
-            let input = AnimInput::from_creature(creature, phase);
+            let input = AnimInput::from_creature(creature, phase, kwd);
             let animation = choose_animation(input);
             let repeat = animation_repeats(input);
             let hidden = hidden_in_world(creature);
@@ -114,7 +114,7 @@ impl CreatureViews {
             );
             if phase != view.fall_phase {
                 view.fall_phase = phase;
-                let input = AnimInput::from_creature(creature, phase);
+                let input = AnimInput::from_creature(creature, phase, kwd);
                 let animation = choose_animation(input);
                 view.repeat = animation_repeats(input);
                 if view.animation != animation {
@@ -251,13 +251,19 @@ pub(crate) struct AnimInput {
     pub research_work: bool,
     /// `Train` у манекена (`taskStarted`): взмахи (`MELEE_ATTACK`).
     pub training: bool,
+    /// Анимация `Manufacture` (`MANUFACTURING` или `MELEE_ATTACK`); 0 — задачи нет.
+    pub manufacture_animation: u8,
     pub eat_work: bool,
     pub imprisoned: bool,
     pub tortured: bool,
 }
 
 impl AnimInput {
-    fn from_creature(creature: &WorldCreature, fall: Option<FallPhase>) -> Self {
+    fn from_creature(
+        creature: &WorldCreature,
+        fall: Option<FallPhase>,
+        kwd: &ok_assets::kwd::KwdFile,
+    ) -> Self {
         Self {
             condition: creature.condition,
             hand_carried: creature.hand_carried(),
@@ -270,6 +276,21 @@ impl AnimInput {
             dig_work: creature.dig_work().is_some(),
             research_work: creature.research_work().is_some(),
             training: creature.train_work().is_some() && creature.training_started(),
+            // `CreatureViewSystem.getManufactureAnimation`.
+            manufacture_animation: if creature.manufacture_work().is_some() {
+                let has_manufacturing = kwd
+                    .creatures
+                    .as_ref()
+                    .and_then(|defs| defs.get(&creature.creature_id))
+                    .is_some_and(|def| def.animation(animation::MANUFACTURING).is_some());
+                if has_manufacturing {
+                    animation::MANUFACTURING
+                } else {
+                    animation::MELEE_ATTACK
+                }
+            } else {
+                0
+            },
             eat_work: creature.eat_work().is_some(),
             imprisoned: creature.is_imprisoned(),
             tortured: creature.is_tortured(),
@@ -290,6 +311,7 @@ impl AnimInput {
             dig_work: false,
             research_work: false,
             training: false,
+            manufacture_animation: 0,
             eat_work: false,
             imprisoned: false,
             tortured: false,
@@ -340,6 +362,8 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
                 animation::RESEARCHING
             } else if input.training {
                 animation::MELEE_ATTACK
+            } else if input.manufacture_animation != 0 {
+                input.manufacture_animation
             } else if input.eat_work {
                 animation::EATING
             } else {
@@ -639,6 +663,7 @@ mod tests {
             dig_work: false,
             research_work: false,
             training: false,
+            manufacture_animation: 0,
             eat_work: false,
             imprisoned: false,
             tortured: false,

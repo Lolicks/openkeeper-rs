@@ -293,6 +293,7 @@ impl World {
         let creature = &mut self.creatures[id.0];
         creature.research_work = None;
         creature.train_work = None;
+        creature.manufacture_work = None;
         creature.training_task = false;
         creature.training_started = false;
         creature.eat_work = None;
@@ -367,6 +368,7 @@ impl World {
                 let creature = &mut self.creatures[id.0];
                 creature.research_work = None;
                 creature.train_work = None;
+                creature.manufacture_work = None;
                 creature.training_task = false;
                 creature.training_started = false;
                 creature.eat_work = None;
