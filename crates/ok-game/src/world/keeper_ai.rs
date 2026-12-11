@@ -2576,6 +2576,7 @@ mod tests {
                     room_id: 5,
                     terrain_id: 5,
                     name: "Dungeon Heart".to_string(),
+                    tile_construction: TileConstruction::FiveByFiveRotated,
                     flags: room_flag::SPECIAL_TILES,
                     ..Room::default()
                 }]
