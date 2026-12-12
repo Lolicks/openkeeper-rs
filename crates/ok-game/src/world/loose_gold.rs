@@ -102,15 +102,6 @@ impl World {
         self.loose_gold.get(&point)?.first().copied().filter(|id| id.0 < self.gold_lookup_limit)
     }
 
-    /// Живой поиск кучи для подбора (`GameWorldController.findLooseGoldPile`
-    /// в `CreatureController.pickUpLooseGold` ищет по текущему индексу
-    /// позиций, без снимка начала такта). Снимок `gold_lookup_limit`
-    /// (`loose_pile_at`) остаётся для `loose_gold_at` (вызовы из задач
-    /// копания/eat видят кучи на начало такта).
-    fn loose_pile_at_live(&self, point: Point) -> Option<WorldObjectId> {
-        self.loose_gold.get(&point)?.first().copied()
-    }
-
     pub(super) fn loose_gold_at(&self, point: Point) -> i32 {
         self.loose_pile_at(point)
             .and_then(|id| self.object(id)?.loose_gold)
@@ -148,7 +139,7 @@ impl World {
                 return;
             }
         }
-        let Some(pile) = self.loose_pile_at_live(point) else { return };
+        let Some(pile) = self.loose_pile_at(point) else { return };
         let gold = self.objects[pile.0].as_ref().unwrap().loose_gold.unwrap();
         let taken = gold.min(free);
         self.creatures[id.0].gold += taken;
@@ -454,8 +445,9 @@ mod tests {
         assert_eq!(amounts, vec![40, 50, 100, 100]);
     }
 
-    /// L2: вселённый рабочий (`Possessed`) золото Сокровищницы не берёт и
-    /// подбирает живой поиск (куча создана после снимка начала такта).
+    /// L2: вселённый рабочий (`Possessed`) золото Сокровищницы не берёт
+    /// (как не-рабочий в Java); поиск кучи — снимок индекса позиций
+    /// начала такта (`begin_gold_lookup_tick`).
     #[test]
     fn possessed_worker_leaves_treasury_gold_alone() {
         use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
@@ -481,6 +473,7 @@ mod tests {
         world.creatures[id.0].worker = true;
         world.creatures[id.0].max_gold = 1000;
         spawn_gold(&mut world, 2, 1, 40);
+        world.begin_gold_lookup_tick();
 
         // Обычный рабочий подбирает даже в Сокровищнице.
         world.pick_up_loose_gold(&kwd, id, (2, 1));
@@ -488,6 +481,7 @@ mod tests {
 
         // Вселённый — нет: ветка не-рабочего (`Possessed` в Java).
         spawn_gold(&mut world, 2, 1, 40);
+        world.begin_gold_lookup_tick();
         world.creatures[id.0].gold = 0;
         assert!(world.set_possessed_movement(id, [0.0, 0.0], 0.0, 100.0));
         world.pick_up_loose_gold(&kwd, id, (2, 1));
