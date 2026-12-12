@@ -171,8 +171,11 @@ fn possession_direction(
 ) -> [f32; 2] {
     let facing = [yaw.sin(), yaw.cos()];
     let leftward = [facing[1], -facing[0]];
-    let fwd_axis = f32::from(forward) - f32::from(backward);
-    let side_axis = f32::from(left) - f32::from(right);
+    let axis = |positive: bool, negative: bool| {
+        (if positive { 1.0 } else { 0.0 }) - (if negative { 1.0 } else { 0.0 })
+    };
+    let fwd_axis = axis(forward, backward);
+    let side_axis = axis(left, right);
     let mut direction = [
         facing[0] * fwd_axis + leftward[0] * side_axis,
         facing[1] * fwd_axis + leftward[1] * side_axis,
