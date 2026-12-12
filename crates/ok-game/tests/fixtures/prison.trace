@@ -6,4 +6,4 @@
 # длится до такта после исполнения перевозки (см. PrisonParityTest).
 # Типы: k=v, как в PrisonParityTest. Misc: critical%,flee,dying,backoffMin,backoffMax,prisonDrain.
 # Seed 5: бросок блуждания Скелета совпадает (Java шаги Utils 3, порт шаг 2 общего генератора).
-prison-capture-rise|5|#########/#########/##JJJ####/##JJJ..##/##JJJ####/#########/#########|270|3:6,3:1;4:6,3:2:d||hp=100,flags=worker,style=NON_FIGHTER,speed=2;hp=60,speed=2,style=NON_FIGHTER;hp=80,speed=2,style=NON_FIGHTER|0,5,30,1,2,-3
+prison-capture-rise|5|#########/#########/##JJJ####/##JJJ..##/##JJJ####/#########/#########|270|3:6,3:1;4:6,3:2:d|1 @1=6,3:UNCONSCIOUS:t-:hp9:-;2 @1=6,3:UNCONSCIOUS:t-:hp8:-;15 @1=5,3:UNCONSCIOUS:t-:hp8:-;30 @1=4,3:UNCONSCIOUS:t-:hp8:-;47 @1=4,2:UNCONSCIOUS:t-:hp8:-;58 @1=3,2:UNCONSCIOUS:t-:hp8:-;82 @1=3,3:UNCONSCIOUS:t-:hp8:-;89 @1=3,3:IMPRISONED:t-:hp13:-;119 @1=3,3:IMPRISONED:t-:hp10:-;149 @1=3,3:IMPRISONED:t-:hp7:-;179 @1=3,3:IMPRISONED:t-:hp4:-;209 @1=3,3:IMPRISONED:t-:hp1:-;239 @1=3,3:IDLE:t-:hp80:~2,4;249 @1=3,2:IDLE:t-:hp80:~2,4|hp=100,flags=worker,style=NON_FIGHTER,speed=2;hp=60,speed=2,style=NON_FIGHTER;hp=80,speed=2,style=NON_FIGHTER|0,5,30,1,2,-3
