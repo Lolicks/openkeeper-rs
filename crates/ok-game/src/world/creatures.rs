@@ -2946,11 +2946,11 @@ mod tests {
         let (kwd, mut world) = door_world(true);
         let id = world.push_test_creature([0.0, 0.0], OWNER, false, false);
         world.creatures[id.0].fighter = true;
-        let (own_door, enemy_door, outsider_door) = [
+        let (own_door, enemy_door, outsider_door) = (
             world.doors_at((1, 0)).next().expect("own").0,
             world.doors_at((2, 0)).next().expect("enemy").0,
             world.doors_at((3, 0)).next().expect("outsider").0,
-        ];
+        );
 
         let agent = world.creature_agent(&kwd, world.creature(id).unwrap());
         assert!(!agent.can_break_door(&world, own_door));
