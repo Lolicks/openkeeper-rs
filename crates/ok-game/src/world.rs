@@ -879,10 +879,15 @@ pub struct World {
     /// В `WorldCreature` такого поля нет (см. `creatures.rs`), поэтому
     /// состояние живёт в мире — отклонение, видимое координатору.
     pub(crate) portal_gem_creatures: HashSet<WorldCreatureId>,
-    /// Порт `GameController.setEffectGeneratorEnabled`: генератора эффектов
-    /// в порте нет, поэтому хранится только общий флаг (действие
-    /// `TOGGLE_EFFECT_GENERATOR`); по умолчанию включён.
+    /// Общий мастер-выключатель генераторов эффектов (действие
+    /// `TOGGLE_EFFECT_GENERATOR` в порте; в Java общего флага нет, только
+    /// per-id `EffectGeneratorsController.setEnabled`). По умолчанию включён;
+    /// потребляет `tick_effect_generators` (`effects_tick.rs`).
     pub(crate) effect_generators_enabled: bool,
+    /// Реестр генераторов эффектов уровня (порт
+    /// `EffectGeneratorsController`): по одному состоянию на `id` из
+    /// KWD-вещей `EffectGenerator`, регистрируются в `World::new`.
+    pub(crate) effect_generators: Vec<effects_tick::EffectGeneratorState>,
     /// Изменённые тайлы с прошлого слива уведомлений.
     dirty_tiles: Vec<(u16, u16)>,
     /// Правила руки без `KwdFile` в сигнатурах `take_hand_*`/`drop_hand_*`.
@@ -1092,6 +1097,7 @@ impl World {
             on_enemy_breach: None,
             portal_gem_creatures: HashSet::new(),
             effect_generators_enabled: true,
+            effect_generators: Vec::new(),
             dirty_tiles: Vec::new(),
             hand_catalog: HandCatalog::from_kwd(kwd),
             events: events::GameEventBus::default(),
@@ -1155,6 +1161,9 @@ impl World {
         world.load_action_points(kwd);
         world.load_hero_parties(kwd);
         world.load_creatures(kwd);
+        // GameController:173-175: EffectGeneratorsController строится из
+        // Thing.EffectGenerator уровня рядом с остальными контроллерами.
+        world.load_effect_generators(kwd);
         // GameLoopManager: WoodenBridgeDecaySystem строит компоненты
         // WoodenBridgeDecay для существующих мостов над лавой при создании.
         world.init_wooden_bridge_decay(kwd);
