@@ -85,6 +85,13 @@ pub enum SpawnKind {
 /// которую возвращается герой-`tool` из Hero Toolbox.
 pub(super) const HERO_LAIR_TERRAIN_ID: u8 = 35;
 
+/// Порт `PlayerObjective.ObjectiveType.KILL` (`MAKE_OBJECTIVE`, targetId 1).
+pub const PLAYER_OBJECTIVE_KILL: u8 = 1;
+/// Порт `PlayerObjective.ObjectiveType.IMPRISON` (`MAKE_OBJECTIVE`, targetId 2).
+pub const PLAYER_OBJECTIVE_IMPRISON: u8 = 2;
+/// Порт `PlayerObjective.ObjectiveType.CONVERT` (`MAKE_OBJECTIVE`, targetId 3).
+pub const PLAYER_OBJECTIVE_CONVERT: u8 = 3;
+
 /// Порт компонента `Turncoat`: существо до `end_time` сражается на стороне
 /// `player_id`, оставаясь собственностью своего хранителя (жалованье,
 /// логово, задачи).
@@ -333,6 +340,12 @@ pub struct WorldCreature {
     /// В Java `Objective` хранит обе цели; `TaskManager` читает по виду
     /// задачи ровно одну, её и сохраняет это поле при загрузке.
     pub hero_objective_target: i32,
+    /// Компонент `PlayerObjective` (`CreatureTriggerControl.java:217-230`,
+    /// действие `MAKE_OBJECTIVE`): объектив игрока на это существо —
+    /// `PLAYER_OBJECTIVE_KILL`/`IMPRISON`/`CONVERT`; `None` — Off (targetId 0).
+    /// Ставит рендер-потребитель события `TriggerEvent::MakeObjective`
+    /// (`World::set_player_objective`); иконку цветка рисует `ok-render`.
+    pub player_objective: Option<u8>,
     /// Компонент `ReturnToHeroLair`: флаг `RETURN_TO_HERO_LAIR` вещи
     /// `GoodCreature` (раненый герой отступает в Логово героев,
     /// `CreatureController.withdrawToHeroLair`).
@@ -679,6 +692,12 @@ impl WorldCreature {
     /// Цель задачи героя: id action point или id игрока по виду задачи.
     pub fn hero_objective_target(&self) -> i32 {
         self.hero_objective_target
+    }
+
+    /// Компонент `PlayerObjective`: объектив игрока (`MAKE_OBJECTIVE`) —
+    /// `PLAYER_OBJECTIVE_KILL`/`IMPRISON`/`CONVERT`, `None` — выключен.
+    pub fn player_objective(&self) -> Option<u8> {
+        self.player_objective
     }
 
     /// `PossessedMovement` вселённого существа (N1); `None` — существо не
@@ -1118,6 +1137,7 @@ impl World {
                 hero_party_id,
                 hero_objective_kind,
                 hero_objective_target,
+                player_objective: None,
                 return_to_hero_lair,
                 tool,
                 possessed_movement: None,
@@ -1704,6 +1724,25 @@ impl World {
         self.creatures
             .get(id.0)
             .map_or(NEUTRAL_PLAYER_ID, WorldCreature::side_id)
+    }
+
+    /// Порт `CreatureController.setPlayerObjective` (`MAKE_OBJECTIVE`):
+    /// объектив игрока на существо (`PLAYER_OBJECTIVE_*`); `None` — Off.
+    /// Вызывает рендер-потребитель `TriggerEvent::MakeObjective`.
+    /// `false` — существа нет или оно удалено.
+    pub fn set_player_objective(
+        &mut self,
+        id: WorldCreatureId,
+        objective: Option<u8>,
+    ) -> bool {
+        let Some(creature) = self.creatures.get_mut(id.0) else {
+            return false;
+        };
+        if creature.removed {
+            return false;
+        }
+        creature.player_objective = objective;
+        true
     }
 
     /// `CreatureController.setWillFight`: `will_fight` снимает `Peaceful`,
@@ -2719,6 +2758,7 @@ impl World {
             hero_party_id: 0,
             hero_objective_kind: 0,
             hero_objective_target: 0,
+            player_objective: None,
             return_to_hero_lair: false,
             tool: false,
             possessed_movement: None,

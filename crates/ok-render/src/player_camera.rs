@@ -686,6 +686,20 @@ impl PlayerCamera {
 
     /// Порт `getLookAt()`.
     pub fn look_at_3d(&self) -> [f32; 3] {
+        // Вселение (`PossessionCameraState`): направление может быть
+        // горизонтальным или вверх — пересечение с фокусной плоскостью
+        // уходит в бесконечность/за спину. Для таких направлений точка
+        // взгляда — на фиксированной дистанции вдоль направления
+        // (`VIEW_DISTANCE_TILES = 15` у Java). Обычная GAME-камера всегда
+        // смотрит вниз (`dir.y` заметно отрицателен), поэтому её путь
+        // не меняется.
+        if self.dir[1] >= -0.01 {
+            return [
+                self.eye[0] + self.dir[0] * 15.0,
+                self.eye[1] + self.dir[1] * 15.0,
+                self.eye[2] + self.dir[2] * 15.0,
+            ];
+        }
         let l = self.look_at_point();
         [l[0], self.focus_height, l[1]]
     }
@@ -955,6 +969,22 @@ mod tests {
     fn new_for_level_panics_like_java_without_game_camera() {
         let kwd = kwd_with_cameras(&[]);
         let _ = PlayerCamera::new_for_level(&kwd, [61.0, 61.0]);
+    }
+
+    #[test]
+    fn horizontal_look_at_stays_along_direction() {
+        // Вселённая камера: dir горизонтальна — точка взгляда не улетает
+        // в бесконечность и остаётся впереди глаза.
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+        cam.eye = [10.0, 2.0, 10.0];
+        cam.dir = [0.0, 0.0, 1.0];
+        let at = cam.look_at_3d();
+        assert!((at[2] - 25.0).abs() < 1e-4, "at={at:?}");
+        assert!((at[1] - 2.0).abs() < 1e-4, "at={at:?}");
+        // Взгляд вверх: точка тоже впереди, а не за спиной.
+        cam.dir = [0.0, 0.5, 0.866];
+        let up_at = cam.look_at_3d();
+        assert!(up_at[1] > cam.eye[1] && up_at[2] > cam.eye[2], "at={up_at:?}");
     }
 
     #[test]
