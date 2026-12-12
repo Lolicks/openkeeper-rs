@@ -412,7 +412,18 @@ impl World {
         }
         let destination = self.hero_action_point_destination(kwd, id, &ap);
         let position = self.creatures[id.0].pose.position;
-        let arrived = at_walk_end_or_stopped(creature, position)
+        // Гейт прибытия: у точки с ожиданием Java исполняет задачу в
+        // такт завершения steering (компонент Navigation снят: путь
+        // без рабочей позиции кончается в точке тайла, и допуск конца
+        // пути 0.1 срабатывал бы раньше фактического прибытия);
+        // у точки без ожидания — по концу пути (`isAtWalkEnd`),
+        // как в Java для финальной точки цепочки.
+        let gate_open = if wait_seconds > 0.0 {
+            creature.navigation().is_none()
+        } else {
+            at_walk_end_or_stopped(creature, position)
+        };
+        let arrived = gate_open
             && distance_squared(position, tile_center(destination)) < ARRIVAL_DISTANCE2;
         if arrived {
             // Конец пути у точки: прибытие, и в тот же такт

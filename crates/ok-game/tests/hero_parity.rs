@@ -345,10 +345,12 @@ fn replay(fields: &[&str]) -> String {
     let kwd = fixture(fields, false);
     let mut simulation = LevelSimulation::new(&world, seed);
     // Выравнивание последовательности Utils.getRandom(): в Java между
-    // засевом (после спавна партии) и mill-броском лидера ровно один
-    // бросок (создание задачи ведомого); Rust fast_math к mill пришёл
-    // без единого расхода — пропускаем один бросок здесь, в шаблоне.
-    world.discard_fast_math_rolls(1);
+    // засевом (после спавна партии) и mill-броском лидера шесть
+    // бросков расходуют системы харнесса (задачи партии и FOLLOW
+    // ведомого); Rust fast_math к mill пришёл без единого расхода —
+    // пропускаем шесть бросков здесь, в шаблоне (mill лидера —
+    // седьмой бросок java.util.Random(21), как в Java).
+    world.discard_fast_math_rolls(6);
     let mut events = Vec::new();
     let mut descriptions: Vec<String> = Vec::new();
     // Ровно `ticks` тактов логики: конец отрезка — на такте, а не после него
