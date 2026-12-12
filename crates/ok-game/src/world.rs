@@ -37,7 +37,7 @@ pub use defeat::KeeperDefeated;
 mod result;
 pub use result::GameResult;
 mod dig_work;
-pub use dig_work::DigWork;
+pub use dig_work::{DigWork, HaulWork};
 mod disturbance;
 mod doors;
 pub use doors::{WorldDoor, WorldDoorId};
