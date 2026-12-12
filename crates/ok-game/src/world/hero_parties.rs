@@ -27,8 +27,8 @@ use ok_assets::kwd::KwdFile;
 use super::creatures::{good_creature_objective_target, SpawnKind};
 use super::pay::misc_value;
 use super::{
-    AiState, CreatureCondition, CreatureOrder, World, WorldActionPoint, WorldCreatureId,
-    WorldObjectId, OBJECT_HEART_ID,
+    AiState, CreatureCondition, CreatureOrder, World, WorldActionPoint, WorldCreature,
+    WorldCreatureId, WorldObjectId, OBJECT_HEART_ID,
 };
 use crate::keeper::GOOD_PLAYER_ID;
 use crate::movement::{distance_squared, position_tile};
@@ -38,12 +38,22 @@ use crate::navigation::{JavaRandom, PathFinder, Point};
 /// рабочей позиции (`creatures.rs`: квадрат расстояния < 0.5).
 const ARRIVAL_DISTANCE2: f32 = 0.5;
 
-/// Прибытие на рабочую позицию точки действия в Java — завершение
-/// steering-навигации в `MovementSystem` (компонент `Navigation`
-/// снимается), после чего состояние переходит в `WORK` и в тот же
-/// такт зовётся `executeTask`. Здесь тот же сигнал: навигации нет
-/// (steering завершён) и существо у точки; порог расстояния 0.5 —
-/// лишь защита от ложного прибытия при снятой навигации вдали.
+/// Конец пути (`isAtWalkEnd`, `CreatureController.java:1024-1033`):
+/// квадрат расстояния до последней точки маршрута < 0.1² — допуск
+/// прибытия steering. Гейт `WORK.update` в Java:
+/// `(isStopped() || isAtWalkEnd()) && (isNear(цель) || isAt(рабочая
+/// позиция))`, где `isStopped` — нет компонента `Navigation`.
+const WALK_END_DISTANCE2: f32 = 0.1 * 0.1;
+
+/// На конце пути или остановился (гейт `isAtAssignedTaskTarget`):
+/// навигации нет, либо позиция в пределах допуска конца маршрута.
+fn at_walk_end_or_stopped(creature: &WorldCreature, position: [f32; 2]) -> bool {
+    creature.navigation().is_none()
+        || creature
+            .navigation()
+            .and_then(|route| route.waypoints.last())
+            .is_some_and(|end| distance_squared(position, *end) < WALK_END_DISTANCE2)
+}
 
 /// Сторонние соседи, к которым `millAbout` ведёт существо на точке
 /// (`SendToActionPoint.SIDE_NEIGHBOURS`): порядок берётся с случайного
@@ -374,8 +384,8 @@ impl World {
         let wait_seconds = f64::from(ap.wait_delay)
             / f64::from(self.logic_ticks_per_second().max(1));
         if waiting {
-            if creature.navigation().is_some() {
-                // Идёт к mill-пятну: `executeTask` ещё не зовётся.
+            if !at_walk_end_or_stopped(creature, creature.pose.position) {
+                // Идёт к точке/mill-пятну: `executeTask` ещё не зовётся.
                 return;
             }
             if time - creature.state_started_at < wait_seconds {
@@ -384,28 +394,37 @@ impl World {
                 self.hero_mill_about(kwd, id, time);
                 return;
             }
-            // Цепочка: следующая точка, или конец (`WAIT`).
-            let creature = &mut self.creatures[id.0];
-            creature.hero_objective_target = i32::from(ap.next_waypoint_id);
-            if ap.next_waypoint_id == 0 {
-                creature.hero_objective_kind = objective::WAIT;
+            // Цепочка: следующая точка, или конец (`WAIT`). В Java новая
+            // задача назначается в тот же такт (`WORK.enter` зовёт
+            // `navigateToAssignedTask`) — повторяем вход сюда же.
+            let next_waypoint_id = ap.next_waypoint_id;
+            {
+                let creature = &mut self.creatures[id.0];
+                creature.hero_objective_target = i32::from(next_waypoint_id);
+                if next_waypoint_id == 0 {
+                    creature.hero_objective_kind = objective::WAIT;
+                }
+            }
+            if next_waypoint_id != 0 {
+                self.hero_send_to_action_point(kwd, id, time);
             }
             return;
         }
         let destination = self.hero_action_point_destination(kwd, id, &ap);
         let position = self.creatures[id.0].pose.position;
-        if self.creatures[id.0].navigation().is_some() {
-            // Идёт к точке: steering ещё не завершён — прибытия нет, даже
-            // если путь проходит рядом.
-            return;
-        }
-        if distance_squared(position, tile_center(destination)) < ARRIVAL_DISTANCE2 {
-            // Steering завершён у точки: прибытие, и в тот же такт
+        let arrived = at_walk_end_or_stopped(creature, position)
+            && distance_squared(position, tile_center(destination)) < ARRIVAL_DISTANCE2;
+        if arrived {
+            // Конец пути у точки: прибытие, и в тот же такт
             // `executeTask` (Java зовёт `millAbout` сразу при `WORK`).
             self.hero_arrive_action_point(id, ap_id, ap.next_waypoint_id, wait_seconds, time);
             if self.creatures[id.0].hero_objective_target < 0 {
                 self.hero_mill_about(kwd, id, time);
             }
+            return;
+        }
+        if self.creatures[id.0].navigation().is_some() {
+            // Ещё идёт к точке.
             return;
         }
         if self.navigate_creature_to_work(kwd, id, tile_center(destination), None, None, time)
@@ -418,10 +437,12 @@ impl World {
         }
     }
 
-    /// Прибытие в точку действия: навигация снята; при нулевом
-    /// `waitDelay` цепочка продвигается в тот же такт (Java:
-    /// `executionDuration < waitDelay/tps` ложно сразу), иначе фаза
-    /// ожидания с отрицательной целью и штампом `state_started_at`.
+    /// Прибытие в точку действия; при нулевом `waitDelay` цепочка
+    /// продвигается в тот же такт (Java: `executionDuration <
+    /// waitDelay/tps` ложно сразу), иначе фаза ожидания с отрицательной
+    /// целью и штампом `state_started_at`. Навигация НЕ снимается: в
+    /// Java `executeTask` её не трогает — steering доходит до конца
+    /// пути сам и `MovementSystem` снимает компонент тогда.
     fn hero_arrive_action_point(
         &mut self,
         id: WorldCreatureId,
@@ -431,7 +452,6 @@ impl World {
         time: f64,
     ) {
         let creature = &mut self.creatures[id.0];
-        creature.stop_navigation();
         if wait_seconds <= 0.0 {
             creature.hero_objective_target = i32::from(next_waypoint_id);
             if next_waypoint_id == 0 {
