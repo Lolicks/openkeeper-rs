@@ -2601,7 +2601,8 @@ mod tests {
             0,
         );
         m.base.initial_health = 50;
-        m.base.gold_held = 500;
+        // `goldHeld` — процент от `maxGold` (`Thing.java:250`).
+        m.base.gold_held = 50;
         m.base.trigger_id = 42;
         m.flags2 |= thing_creature_flag2::DIES_INSTANTLY;
         let party = HeroParty {

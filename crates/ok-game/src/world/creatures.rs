@@ -2871,10 +2871,13 @@ mod tests {
             map: Some(GameMap {
                 width: 5,
                 height: 1,
-                tiles: (0..5)
-                    .map(|_| Tile {
+                // Дверь встаёт только на земле владельца (`WorldDoor::stands`):
+                // тайлы 1/2/3 — своих дверей 3/4/5.
+                tiles: [OWNER, OWNER, 4, 5, OWNER]
+                    .into_iter()
+                    .map(|player_id| Tile {
                         terrain_id: 1,
-                        player_id: OWNER,
+                        player_id,
                         bridge: BridgeTerrainType::None,
                         unknown: 0,
                     })
