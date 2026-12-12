@@ -2304,14 +2304,14 @@ mod tests {
         {
             use crate::navigation::NavigationAgent;
             let agent = world.creature_agent(&kwd, &world.creatures[id.0]);
-            let pf = PathFinder::new(&world, &kwd, agent);
             let start = position_tile(world.creatures[id.0].pose.position);
+            let cost_a = agent.cost(&world, &kwd, (1, 1), (2, 1));
+            let cost_b = agent.cost(&world, &kwd, (2, 1), (2, 1));
+            let pf = PathFinder::new(&world, &kwd, agent);
+            let reach = pf.is_reachable((1, 1), (2, 1));
             panic!(
-                "diag: pose={:?} start={start:?} cost11_21={:?} cost21_21={:?} reach={} side={:?}",
+                "diag: pose={:?} start={start:?} cost11_21={cost_a:?} cost21_21={cost_b:?} reach={reach} side={:?}",
                 world.creatures[id.0].pose.position,
-                agent.cost(&world, &kwd, (1, 1), (2, 1)),
-                agent.cost(&world, &kwd, (2, 1), (2, 1)),
-                pf.is_reachable((1, 1), (2, 1)),
                 work.side,
             );
         }
