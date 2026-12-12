@@ -515,7 +515,7 @@ fn fixture() -> KwdFile {
             kwd.vars.availabilities.push(Availability {
                 r#type: AvailabilityType::Room as u16,
                 player_id,
-                type_id: u16::from(room_id),
+                type_id: i32::from(room_id),
                 value: AvailabilityValue::Available as i32,
             });
         }
