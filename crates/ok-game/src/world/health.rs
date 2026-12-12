@@ -192,7 +192,10 @@ impl World {
     }
 
     /// `FreezeSystem.processTick`: оттаивание по истечении срока;
-    /// оглушённое заморозкой существо возвращается в `IDLE`.
+    /// оглушённое заморозкой существо возвращается в `IDLE` сменой
+    /// состояния. В Java `changeState(IDLE)` исполняет `IDLE.enter` сразу,
+    /// здесь вход отложен флагом `landed_pending_idle` до такта ИИ
+    /// (`tick_researcher`/`tick_digger`); до него существо стоит в `STUNNED`.
     pub(super) fn tick_freeze(&mut self, time: f64) {
         for index in 0..self.creatures.len() {
             let creature = &mut self.creatures[index];
@@ -200,8 +203,7 @@ impl World {
                 if time >= frozen.start_time + frozen.duration {
                     creature.frozen = None;
                     if creature.ai_state == Some(super::AiState::Stunned) {
-                        creature.ai_state = Some(super::AiState::Idle);
-                        creature.state_started_at = self.game_time;
+                        creature.landed_pending_idle = true;
                     }
                 }
             }
@@ -753,6 +755,14 @@ impl World {
         let elapsed = self.game_time;
         let creature = &mut self.creatures[id.0];
         creature.attack_target = None;
+        creature.heart_attack_target = None;
+        // `HealthSystem.processUnconscious`: выбывший боец Ямы выходит из
+        // боя, и его контроль возвращается владельцу (`Owner(owner, owner)`)
+        // — только в ветки бывшего бойца Ямы.
+        if creature.combat_pit_fighter {
+            creature.combat_pit_fighter = false;
+            creature.control_id = creature.owner_id;
+        }
         creature.exit_state();
         if let Some(health) = creature.health.as_mut() {
             health.current = 0;

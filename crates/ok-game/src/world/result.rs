@@ -7,8 +7,14 @@
 //! В порте сетевого `endGame` нет, поэтому результат выводится из состояния
 //! хранителей: `Keeper.isDestroyed` и списка участников уровня.
 //!
-//! `Keeper.claimResult` здесь не используется: он лишь не даёт выставить
-//! результат дважды, а сам результат не хранит.
+//! Скриптовый результат (`WIN_GAME`/`LOSE_GAME` триггеров ->
+//! `PlayerTriggerControl.winGame/loseGame` -> `GameController.endGame`,
+//! `GameController.java:357-372`) хранится на хранителе
+//! (`Keeper::claim_result_with`): первый вызов выигрывает (`claimResult`),
+//! и зафиксированное значение имеет приоритет над выводом ниже — например,
+//! уровень с лимитом времени проигрывает скриптом по таймеру, а не путём
+//! уничтожения Сердца. Пути поражения `defeat.rs` зовут бессмысленный
+//! `claim_result`, поэтому у них значения нет и работает этот вывод.
 //!
 //! Оригинал: Copyright (C) 2014-2026 OpenKeeper, GPL-3.0-or-later.
 
@@ -45,6 +51,17 @@ impl World {
         let Some(keeper) = self.keeper(local_player) else {
             return GameResult::Lost;
         };
+        // Порт `GameController.endGame` (`GameController.java:357-372`):
+        // скриптовое `WIN_GAME`/`LOSE_GAME` фиксирует результат один раз
+        // (`Keeper.claimResult`), и он сильнее вывода из Сердец — уровень
+        // может проиграть/выиграть по лимиту времени или условию скрипта.
+        if let Some(win) = keeper.claimed_result() {
+            return if win {
+                GameResult::Won
+            } else {
+                GameResult::Lost
+            };
+        }
         if keeper.is_destroyed() {
             return GameResult::Lost;
         }
@@ -164,5 +181,46 @@ mod tests {
         let world = test_world(&[LOCAL, 1, 2]);
 
         assert_eq!(world.game_result(LOCAL), GameResult::Won);
+    }
+
+    fn claim(world: &mut World, player_id: u8, win: bool) {
+        world
+            .research
+            .keeper_mut(player_id)
+            .expect("keeper")
+            .claim_result_with(win);
+    }
+
+    /// Скриптовый `LOSE_GAME` фиксирует поражение, даже когда противник
+    /// позже уничтожен (вывод дал бы победу).
+    #[test]
+    fn claimed_lose_beats_last_keeper_standing() {
+        let mut world = test_world(&[LOCAL, ENEMY]);
+        claim(&mut world, LOCAL, false);
+        destroy(&mut world, ENEMY);
+
+        assert_eq!(world.game_result(LOCAL), GameResult::Lost);
+    }
+
+    /// Скриптовый `WIN_GAME` фиксирует победу при стоящем враге и переживает
+    /// последующую гибель собственного Сердца (`claimResult` — один раз).
+    #[test]
+    fn claimed_win_beats_destruction_and_standing_enemy() {
+        let mut world = test_world(&[LOCAL, ENEMY]);
+        claim(&mut world, LOCAL, true);
+        assert_eq!(world.game_result(LOCAL), GameResult::Won);
+
+        destroy(&mut world, LOCAL);
+        assert_eq!(world.game_result(LOCAL), GameResult::Won);
+    }
+
+    /// Первый claim побеждает: поздний противоположный результат игнорируется.
+    #[test]
+    fn first_claim_wins() {
+        let mut world = test_world(&[LOCAL, ENEMY]);
+        claim(&mut world, LOCAL, false);
+        claim(&mut world, LOCAL, true);
+
+        assert_eq!(world.game_result(LOCAL), GameResult::Lost);
     }
 }

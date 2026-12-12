@@ -101,7 +101,13 @@ impl World {
 
     fn set_sensed_owner(&mut self, entity: Sensed, owner: u8) {
         match entity {
-            Sensed::Creature(index) => self.creatures[index].owner_id = owner,
+            Sensed::Creature(index) => {
+                // `convertCreature` ставит Owner(player, player): и владелец,
+                // и контролёр — новый хозяин.
+                let creature = &mut self.creatures[index];
+                creature.owner_id = owner;
+                creature.control_id = owner;
+            }
             Sensed::Object(index) => {
                 if let Some(object) = self.objects[index].as_mut() {
                     object.owner_id = owner;

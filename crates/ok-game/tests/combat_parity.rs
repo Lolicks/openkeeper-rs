@@ -211,6 +211,8 @@ Some(AiState::Stunned) => "STUNNED",
         Some(AiState::Dancing) => "DANCING",
         Some(AiState::HeroRecuperating) => "HERO_RECUPERATING",
         Some(AiState::CastSpell) => "CAST_SPELL",
+        Some(AiState::Follow) => "FOLLOW",
+        Some(AiState::CombatPit) => "COMBAT_PIT",
         None => "null",
     };
     let target = c.attack_target().map_or_else(

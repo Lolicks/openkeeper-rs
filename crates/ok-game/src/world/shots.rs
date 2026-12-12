@@ -1730,7 +1730,10 @@ mod tests {
         world.tick_freeze(5.0);
         let creature = world.creature(enemy).unwrap();
         assert!(creature.frozen.is_none());
-        assert_eq!(creature.ai_state, Some(crate::world::AiState::Idle));
+        // Оттаивание ставит отложенный `IDLE.enter` (`changeState` в Java):
+        // до такта ИИ существо ещё в `STUNNED`.
+        assert_eq!(creature.ai_state, Some(crate::world::AiState::Stunned));
+        assert!(creature.landed_pending_idle);
     }
 
     /// `POISON_SPIT`: яд наносит урон каждый такт `shotData1` раз.

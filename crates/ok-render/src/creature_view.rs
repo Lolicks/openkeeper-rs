@@ -389,6 +389,8 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
             | AiState::CallToArms
             | AiState::Stunned
             | AiState::HeroRecuperating
+            | AiState::Follow
+            | AiState::CombatPit
             | AiState::Chicken,
         ) => {
             animation::STAND_STILL

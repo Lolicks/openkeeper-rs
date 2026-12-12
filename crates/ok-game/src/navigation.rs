@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use ok_assets::kwd::catalog::TileConstruction;
-use ok_assets::kwd::terrain::terrain_flag;
+use ok_assets::kwd::terrain::{terrain_flag, Terrain};
 use ok_assets::kwd::KwdFile;
 
 use crate::movement::{position_tile, PlanePoint, Route, RoutePlan, RouteRequest};
@@ -27,6 +27,25 @@ pub const DEFAULT_COST: f32 = 1.0;
 pub const WATER_COST: f32 = 1.4;
 /// Порт `INavigable`: DOOR_COST.
 pub const DOOR_COST: f32 = 8.0;
+/// Порт `Tunneller.getTunnelCost`: туннель сквозь `SOLID|DWARF_CAN_DIG_THROUGH`.
+pub const TUNNEL_DIG_COST: f32 = 5.0;
+/// Порт `Tunneller.getTunnelCost`: пробивание `SOLID|ATTACKABLE`.
+pub const TUNNEL_ATTACKABLE_COST: f32 = 6.0;
+
+/// Порт `Tunneller.getTunnelCost`: стоимость копания/пробивания тайла для
+/// агента, которому разрешено туннелирование (`None` — нельзя).
+pub fn tunnel_cost(terrain: &Terrain) -> Option<f32> {
+    if !terrain.has_flag(terrain_flag::SOLID) {
+        return None;
+    }
+    if terrain.has_flag(terrain_flag::DWARF_CAN_DIG_THROUGH) {
+        return Some(TUNNEL_DIG_COST);
+    }
+    if terrain.has_flag(terrain_flag::ATTACKABLE) {
+        return Some(TUNNEL_ATTACKABLE_COST);
+    }
+    None
+}
 
 /// Порт `INavigable` — свойства передвигающейся сущности.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -56,8 +75,39 @@ pub trait NavigationAgent: 'static {
         !self.is_party_follower() && self.movement().can_break_doors
     }
 
+    /// Порт `KillPlayer.getNavigable`/`PartyController.getCost`: агент
+    /// разрешает туннелирование сквозь сплошную породу (герой-рабочий
+    /// сам — `Tunneller`, партия — при доступных рабочих). Отдельный
+    /// признак типа агента, как класс `Tunneller` в Java: ключ кэша
+    /// достижимости обязан различать туннелирующих (`NavigableKey`).
+    fn can_tunnel(&self) -> bool {
+        false
+    }
+
+    /// Порт переопределения `INavigable.getCost` у `Tunneller` и
+    /// `PartyController`: обычная стоимость или туннельная, если пути
+    /// обычным способом нет.
+    fn tunnel_cost(&self, terrain: &Terrain) -> Option<f32> {
+        if self.can_tunnel() {
+            tunnel_cost(terrain)
+        } else {
+            None
+        }
+    }
+
     fn cost(&self, world: &World, kwd: &KwdFile, from: Point, to: Point) -> Option<f32> {
         get_cost(world, kwd, self, Some(from), to, true)
+    }
+}
+
+/// Синтетический ходок `KeeperAiSystem.getWalker(playerId)`: наземное
+/// существо игрока, умеющее только ходить (не летает, не ходит по воде
+/// и лаве, по диагонали не ходит, двери не ломает). Владелец — игрок,
+/// чьи двери для него свои.
+pub fn ground_walker_navigable(owner_id: u8) -> Navigable {
+    Navigable {
+        owner_id,
+        ..Navigable::default()
     }
 }
 
@@ -158,7 +208,11 @@ pub fn get_cost<A: NavigationAgent + ?Sized>(
     let terrain = kwd.terrain_tiles.as_ref()?.get(&tile.terrain_id)?;
 
     if terrain.has_flag(terrain_flag::SOLID) {
-        return None;
+        // `Tunneller`/`PartyController.getCost`: сплошная порода проходима
+        // только для туннелирующего агента, по туннельной стоимости.
+        // По диагонали не туннелируют: граф кандидатов не строит
+        // (`can_move_diagonally` у таких агентов выключен).
+        return agent.tunnel_cost(terrain);
     }
     let navigable = agent.movement();
 
@@ -419,12 +473,16 @@ impl<'a, A: NavigationAgent> PathFinder<'a, A> {
         if self.world.tile(start.0, start.1).is_none() || self.world.tile(end.0, end.1).is_none() {
             return false;
         }
+        // `NavigationService.NavigableKey`: тип агента (`Tunneller` против
+        // обычного) держит области достижимости порознь — туннелирующий
+        // агент иначе разделил бы кэш с обычным при равных свойствах.
         let key = (
             TypeId::of::<A>(),
             Navigable {
                 can_break_doors: false,
                 ..self.agent.movement()
             },
+            self.agent.can_tunnel(),
         );
         let cached = self
             .world
@@ -568,7 +626,7 @@ struct ReachableArea {
 
 #[derive(Default)]
 pub(crate) struct ReachabilityCache(
-    HashMap<(TypeId, Navigable), HashMap<Point, Arc<ReachableArea>>>,
+    HashMap<(TypeId, Navigable, bool), HashMap<Point, Arc<ReachableArea>>>,
 );
 
 impl World {
@@ -605,6 +663,123 @@ mod tests {
         assert_eq!(DEFAULT_COST, 1.0);
         assert_eq!(WATER_COST, 1.4);
         assert_eq!(DOOR_COST, 8.0);
+    }
+
+    #[test]
+    fn tunnel_cost_matches_tunneller() {
+        let terrain = |flags| Terrain {
+            flags,
+            ..Terrain::default()
+        };
+        assert_eq!(
+            tunnel_cost(&terrain(terrain_flag::SOLID | terrain_flag::DWARF_CAN_DIG_THROUGH)),
+            Some(5.0)
+        );
+        assert_eq!(
+            tunnel_cost(&terrain(terrain_flag::SOLID | terrain_flag::ATTACKABLE)),
+            Some(6.0)
+        );
+        // DWARF-вариант старше ATTACKABLE, как в `Tunneller.getTunnelCost`.
+        assert_eq!(
+            tunnel_cost(&terrain(
+                terrain_flag::SOLID
+                    | terrain_flag::DWARF_CAN_DIG_THROUGH
+                    | terrain_flag::ATTACKABLE
+            )),
+            Some(5.0)
+        );
+        // Не сплошная или сплошная без копаемых флагов — туннеля нет.
+        assert_eq!(tunnel_cost(&terrain(terrain_flag::ATTACKABLE)), None);
+        assert_eq!(tunnel_cost(&terrain(terrain_flag::SOLID)), None);
+        assert_eq!(tunnel_cost(&terrain(0)), None);
+    }
+
+    #[test]
+    fn ground_walker_is_all_false() {
+        let walker = ground_walker_navigable(3);
+        assert_eq!(walker.owner_id, 3);
+        assert!(!walker.can_move_diagonally);
+        assert!(!walker.can_fly);
+        assert!(!walker.can_walk_on_water);
+        assert!(!walker.can_walk_on_lava);
+        assert!(!walker.can_break_doors);
+    }
+
+    /// 3×1: земля — копаемая скала — земля. Туннелирующий агент находит
+    /// путь сквозь скалу за 5.0, обычный — пути нет.
+    #[test]
+    fn tunneller_paths_through_diggable_rock() {
+        const LAND: u8 = 1;
+        const ROCK: u8 = 2;
+        let kwd = KwdFile {
+            map: Some(GameMap {
+                width: 3,
+                height: 1,
+                tiles: [LAND, ROCK, LAND]
+                    .into_iter()
+                    .map(|terrain_id| Tile {
+                        terrain_id,
+                        player_id: 3,
+                        bridge: BridgeTerrainType::None,
+                        unknown: 0,
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [
+                    (
+                        LAND,
+                        Terrain {
+                            terrain_id: LAND,
+                            flags: terrain_flag::OWNABLE,
+                            ..Terrain::default()
+                        },
+                    ),
+                    (
+                        ROCK,
+                        Terrain {
+                            terrain_id: ROCK,
+                            flags: terrain_flag::SOLID | terrain_flag::DWARF_CAN_DIG_THROUGH,
+                            ..Terrain::default()
+                        },
+                    ),
+                ]
+                .into(),
+            ),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[3]).unwrap();
+
+        struct Tunneller(Navigable);
+        impl NavigationAgent for Tunneller {
+            fn movement(&self) -> Navigable {
+                self.0
+            }
+
+            fn can_tunnel(&self) -> bool {
+                true
+            }
+        }
+
+        let agent = Tunneller(Navigable {
+            owner_id: 3,
+            ..Navigable::default()
+        });
+        assert_eq!(
+            get_cost(&world, &kwd, &agent, Some((0, 0)), (1, 0), false),
+            Some(TUNNEL_DIG_COST)
+        );
+        let path = PathFinder::new(&world, &kwd, agent).find_path((0, 0), (2, 0));
+        assert_eq!(
+            path.map(|path| path.points),
+            Some(vec![(0, 0), (1, 0), (2, 0)])
+        );
+
+        let walker = ground_walker_navigable(3);
+        assert_eq!(get_cost(&world, &kwd, &walker, Some((0, 0)), (1, 0), false), None);
+        assert!(PathFinder::new(&world, &kwd, walker)
+            .find_path((0, 0), (2, 0))
+            .is_none());
     }
 
     /// N14: по умолчанию сущность не ведомая; партия включается только явно.

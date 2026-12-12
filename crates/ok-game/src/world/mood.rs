@@ -151,8 +151,8 @@ pub(super) fn is_held_by_call_to_arms(world: &World, creature: &WorldCreature) -
 
 /// `CreatureMoodSystem.isNeedAngerHeld` (`:211-221`): рабочий, Рогатый
 /// жнец, вселённое (`Possessed`), пленник, пытаемое, состояния боя
-/// (`FIGHT`/`MELEE_ATTACK`/`BACK_OFF` в `CreatureAi`; состояний
-/// `CAST_SPELL`/`IMPRISONED`/`TORTURED`/`ENTERING_DUNGEON` в Rust нет —
+/// (`FIGHT`/`MELEE_ATTACK`/`BACK_OFF`/`CAST_SPELL` в `CreatureAi`;
+/// состояний `IMPRISONED`/`TORTURED`/`ENTERING_DUNGEON` в Rust нет —
 /// их несут сами флаги пленника/жертвы) и добровольно пытающее себя
 /// существо (`isTorturingItself`, `:255-259`: задача `TORTURE` началась, а
 /// цели-существа нет — в Rust `torture_work` с `whip=false` и `started`).
@@ -304,7 +304,7 @@ impl World {
     pub fn angry_creature_count(&self, kwd: &KwdFile, player: u8, creature_id: i16) -> usize {
         self.creatures
             .iter()
-            .filter(|c| c.owner_id == player && c.health.is_some())
+            .filter(|c| c.owner_id == player && c.health.is_some() && !c.removed)
             .filter(|c| creature_id == 0 || c.creature_id == creature_id)
             .filter(|c| {
                 let Some(def) = kwd.creatures.as_ref().and_then(|defs| defs.get(&c.creature_id)) else {

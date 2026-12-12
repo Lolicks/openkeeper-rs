@@ -13,7 +13,7 @@ use ok_assets::kwd::KwdFile;
 
 use crate::keeper::KEEPER1_ID;
 use crate::movement::position_tile;
-use crate::navigation::{JavaRandom, PathFinder, Point};
+use crate::navigation::{ground_walker_navigable, JavaRandom, PathFinder, Point};
 use super::keeper_ai::{KeeperAiState, KeeperAiTask};
 use super::research_work::AiState;
 use super::{World, WorldCreatureId};
@@ -319,13 +319,10 @@ impl World {
                     keeper.available_researchable(crate::researchable::ResearchableType::Spell, SPELL_CALL_TO_ARMS)
                 })
                 .is_some_and(|entity| entity.is_discovered());
-            let reachable = match (heart_tile, self.ai_walker(kwd, player_id)) {
-                (Some(from), Some(walker)) => {
-                    let agent = self.creature_agent(kwd, walker);
-                    PathFinder::new(self, kwd, agent).is_reachable(from, tile)
-                }
-                _ => false,
-            };
+            let reachable = heart_tile.is_some_and(|from| {
+                PathFinder::new(self, kwd, ground_walker_navigable(player_id))
+                    .is_reachable(from, tile)
+            });
             if mana > spell_cost
                 && tick_now % (CALL_TO_ARMS_EVERY_SECONDS * tps) == 0
                 && available
@@ -348,11 +345,6 @@ impl World {
             }
         }
         false
-    }
-
-    fn ai_walker(&self, kwd: &KwdFile, player_id: u8) -> Option<&super::WorldCreature> {
-        self.ai_walker_id(kwd, player_id)
-            .map(|id| &self.creatures[id.0])
     }
 
     /// Существо, с которым ИИ спрашивает дорогу (`getWalker`).

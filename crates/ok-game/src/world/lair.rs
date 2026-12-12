@@ -179,8 +179,10 @@ impl World {
         let cannot_sleep_per_tick =
             misc_value(kwd, MiscType::CannotSleepModifyCreatureHealthPerSecond) as i32 / tps;
         for creature in &mut self.creatures {
-            // Без сознания и мёртвые не устают, падающие (`CreatureFall`) пропускаются
-            if creature.condition != super::CreatureCondition::Mobile || creature.falling {
+            // Без сознания и мёртвые не устают. Пауза — только на настоящем
+            // падении (`CreatureFall` с высотой): приземлившееся существо
+            // в `fall_recovery` такт сна не пропускает.
+            if creature.condition != super::CreatureCondition::Mobile || creature.fall.is_some() {
                 continue;
             }
             let Some(sleep) = creature.sleep.as_mut() else { continue };
@@ -208,7 +210,16 @@ impl World {
                     sleep.last_sleep_time = time;
                     sleep.sleep_need = (sleep.sleep_need - 1).max(0);
                 }
+                // `updateSleep`: защёлка не срабатывает в `EATING` и у
+                // пленника/пытаемого (состояний `IMPRISONED`/`TORTURED`
+                // в Rust нет — флаги; `UNCONSCIOUS`/`DEAD` отсечены выше).
                 AiState::Eating => {}
+                _
+                    if creature.imprisoned
+                        || creature.tortured
+                        || creature.tortured_info.is_some() =>
+                {
+                }
                 _ if time - sleep.last_sleep_time >= f64::from(def.attributes.time_awake) => {
                     sleep.last_sleep_time = time;
                     sleep.sleep_need = time_sleep * tps;
@@ -218,21 +229,33 @@ impl World {
             let sleep_need = sleep.sleep_need;
             // Уставшее существо хранителя не в постели и не на пути к ней
             // (или к еде) каждый такт теряет (или получает) здоровье
-            let up_and_about = match state {
-                AiState::Sleeping | AiState::Eating | AiState::Stunned => false,
-                AiState::Work => creature.lair_work.is_none() && creature.eat_work.is_none(),
-                AiState::Idle
-                | AiState::Fight
-                | AiState::Flee
-                | AiState::BackOff
-                | AiState::MeleeAttack
-                | AiState::TellingOff
-                | AiState::Chicken
-                | AiState::Celebrating
-                | AiState::Dancing
-                | AiState::HeroRecuperating
-                | AiState::CastSpell
-                | AiState::CallToArms => true,
+            // `isUpAndAbout`: ложно только у спящего/едока и пленника/
+            // пытаемого; `STUNNED`, `FOLLOW`, `COMBAT_PIT` — по умолчанию.
+            let up_and_about = if creature.imprisoned
+                || creature.tortured
+                || creature.tortured_info.is_some()
+            {
+                false
+            } else {
+                match state {
+                    AiState::Sleeping | AiState::Eating => false,
+                    AiState::Work => creature.lair_work.is_none() && creature.eat_work.is_none(),
+                    AiState::Idle
+                    | AiState::Fight
+                    | AiState::Flee
+                    | AiState::BackOff
+                    | AiState::MeleeAttack
+                    | AiState::TellingOff
+                    | AiState::Chicken
+                    | AiState::Celebrating
+                    | AiState::Dancing
+                    | AiState::HeroRecuperating
+                    | AiState::Follow
+                    | AiState::CombatPit
+                    | AiState::CastSpell
+                    | AiState::Stunned
+                    | AiState::CallToArms => true,
+                }
             };
             if cannot_sleep_per_tick != 0
                 && sleep_need > 0
@@ -317,6 +340,8 @@ impl World {
         creature.gamble_work = None;
         creature.collect_work = None;
         creature.torture_work = None;
+        creature.pray_work = None;
+        creature.guard_work = None;
         creature.training_task = false;
         creature.training_started = false;
         creature.eat_work = None;
@@ -405,6 +430,8 @@ impl World {
                 creature.gamble_work = None;
                 creature.collect_work = None;
                 creature.torture_work = None;
+                creature.pray_work = None;
+                creature.guard_work = None;
                 creature.training_task = false;
                 creature.training_started = false;
                 creature.eat_work = None;

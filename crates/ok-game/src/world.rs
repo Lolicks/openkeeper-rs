@@ -859,6 +859,16 @@ pub struct World {
     on_dungeon_breach: Option<Box<dyn FnMut(u8) + 'static>>,
     /// Слушатель breach'ей врага (работник).
     on_enemy_breach: Option<Box<dyn FnMut(u8) + 'static>>,
+    /// Существа с PortalGem (порт компонента `PortalGem` /
+    /// `ICreatureController.attachPortalGem`): ставит действие триггера
+    /// `ATTACH_PORTAL_GEM`, читает условие `CREATURE_PICKS_UP_PORTAL_GEM`.
+    /// В `WorldCreature` такого поля нет (см. `creatures.rs`), поэтому
+    /// состояние живёт в мире — отклонение, видимое координатору.
+    pub(crate) portal_gem_creatures: HashSet<WorldCreatureId>,
+    /// Порт `GameController.setEffectGeneratorEnabled`: генератора эффектов
+    /// в порте нет, поэтому хранится только общий флаг (действие
+    /// `TOGGLE_EFFECT_GENERATOR`); по умолчанию включён.
+    pub(crate) effect_generators_enabled: bool,
     /// Изменённые тайлы с прошлого слива уведомлений.
     dirty_tiles: Vec<(u16, u16)>,
     /// Правила руки без `KwdFile` в сигнатурах `take_hand_*`/`drop_hand_*`.
@@ -1045,6 +1055,8 @@ impl World {
                 .collect(),
             on_dungeon_breach: None,
             on_enemy_breach: None,
+            portal_gem_creatures: HashSet::new(),
+            effect_generators_enabled: true,
             dirty_tiles: Vec::new(),
             hand_catalog: HandCatalog::from_kwd(kwd),
             events: events::GameEventBus::default(),
@@ -1988,6 +2000,48 @@ impl World {
         }
         let w = self.width as usize;
         self.tiles.get_mut(y as usize * w + x as usize)
+    }
+
+    /// Изменяемое существо по стабильному id. Нужно движку триггеров
+    /// (`SET_OBJECTIVE` пишет `hero_objective_*`), который живёт в корне
+    /// крейта и поле `creatures` мира не видит.
+    pub(crate) fn creature_mut(
+        &mut self,
+        id: WorldCreatureId,
+    ) -> Option<&mut WorldCreature> {
+        self.creatures.get_mut(id.0)
+    }
+
+    /// Состояние AI существа без доступа к полю из корня крейта
+    /// (условие `CREATURE_STUNNED` только читает через `WorldCreature::ai_state`).
+    pub(crate) fn set_creature_ai_state(
+        &mut self,
+        id: WorldCreatureId,
+        state: Option<AiState>,
+    ) {
+        if let Some(creature) = self.creatures.get_mut(id.0) {
+            if !creature.removed {
+                creature.ai_state = state;
+            }
+        }
+    }
+
+    /// Регистрация breach-слушателей триггеров (`PlayerTriggerControl
+    /// .onDungeonBreached/onEnemyBreached`): вызываются из `damage_tile`
+    /// в порядке «подземелье владельцу, затем враг работнику».
+    pub fn set_breach_callbacks(
+        &mut self,
+        on_dungeon_breach: Option<Box<dyn FnMut(u8) + 'static>>,
+        on_enemy_breach: Option<Box<dyn FnMut(u8) + 'static>>,
+    ) {
+        self.on_dungeon_breach = on_dungeon_breach;
+        self.on_enemy_breach = on_enemy_breach;
+    }
+
+    /// Зарегистрированы ли breach-слушатели (повторная регистрация при
+    /// смене экземпляра `World` у того же `TriggerSystem`).
+    pub fn has_breach_callbacks(&self) -> bool {
+        self.on_dungeon_breach.is_some() || self.on_enemy_breach.is_some()
     }
 
     pub fn terrain<'a>(

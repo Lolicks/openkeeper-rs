@@ -7,10 +7,12 @@ use ok_assets::kwd::creatures::{animation_type, creature_flag, job_type, Creatur
 use ok_assets::kwd::things::objective;
 use ok_assets::kwd::KwdFile;
 
+use super::combat::java_distance;
 use super::hunger::animation_seconds;
-use super::{get_tile_random, CreatureCondition, World, WorldCreatureId};
+use super::surroundings::Sensed;
+use super::{get_tile_random, CreatureCondition, World, WorldCreatureId, NEUTRAL_PLAYER_ID};
 use crate::keeper::{GOOD_PLAYER_ID, KEEPER1_ID};
-use crate::movement::{position_tile, PlanePoint};
+use crate::movement::{distance_squared, position_tile, PlanePoint};
 use crate::movement::RouteRequest;
 use crate::navigation::{offset, room_accessible, JavaRandom, PathFinder, Point};
 
@@ -21,13 +23,30 @@ use crate::navigation::{offset, room_accessible, JavaRandom, PathFinder, Point};
 #[path = "hero_retreat.rs"]
 mod hero_retreat;
 
+// `world/guard.rs` объявлен здесь по той же причине (`world.rs`
+// принадлежит другому агенту); `GuardWork` нужен полям существа
+// в `creatures.rs`, поэтому реэкспортируется на уровне модуля.
+#[path = "guard.rs"]
+pub(super) mod guard;
+pub use guard::GuardWork;
+
 const JOB_PICK_INTERVAL: f64 = 5.0;
 const IDLE_RECHECK_INTERVAL: f32 = 5.0;
 /// `CreatureController.HERO_IDLE_TICKS`: герой пересматривает `IDLE` через
-/// 12 тактов, остальные — через 5 секунд (`COMBAT_PIT` — 4 секунды, этой
-/// арены в Rust нет).
+/// 12 тактов, остальные — через 5 секунд (`COMBAT_PIT` — 4 секунды).
 const HERO_IDLE_TICKS: f32 = 12.0;
 const WANDER_RADIUS: u16 = 10;
+/// `CreatureController.isTimeToReEvaluate` для `COMBAT_PIT`: боец Ямы
+/// пересматривает место каждые 4 неподвижных секунды.
+const COMBAT_PIT_RECHECK_INTERVAL: f32 = 4.0;
+/// `TrapAttackTarget.WORKER_REACH`: рабочий идёт к ловушке врага,
+/// только если она ближе корня из полутора тайла.
+const TRAP_WORKER_REACH: f32 = 0.707_106_8;
+/// `TrapAttackTarget.JACK_IN_THE_BOX_ID`: никогда не цель.
+const JACK_IN_THE_BOX_TRAP_ID: u8 = 16;
+/// `ATTACK_WORK_MODIFIER` из `combat.rs` (приватная там): перезарядка
+/// ближнего удара делится на 0.8 (`isAttackRecharged`).
+const ATTACK_WORK_MODIFIER: f32 = 0.8;
 
 /// Перенесённые состояния `CreatureState` существа, которое не рабочий.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +58,8 @@ pub enum AiState {
     /// Стоит сразу после `Work`, чтобы не конфликтовать с вариантами в
     /// конце перечисления у других агентов.
     HeroRecuperating,
+    /// `FOLLOW`: ведомый член партии держится рядом с лидером.
+    Follow,
     Eating,
     Sleeping,
     /// `FIGHT`.
@@ -58,6 +79,8 @@ pub enum AiState {
     Stunned,
     /// `CHICKEN`: заклинание Chicken — клюёт землю до `chicken_end`.
     Chicken,
+    /// `COMBAT_PIT`: боец Ямы ждёт соперника на месте боя.
+    CombatPit,
     /// `CELEBRATING`: крупный победитель Казино празднует 10 секунд.
     Celebrating,
     /// `DANCING`: существо танцует в диско-Казино.
@@ -119,7 +142,6 @@ impl World {
         self.tick_alarms();
         self.tick_tremors(kwd, rng);
         self.research_only = false;
-        self.begin_navigation_tick();
         self.begin_gold_lookup_tick();
         self.refresh_eat_locations();
         // GameLoopManager: CreatureExperienceSystem идёт после DecaySystem,
@@ -223,7 +245,6 @@ impl World {
     ) {
         self.advance_logic_time(tpf);
         self.research_only = true;
-        self.begin_navigation_tick();
         self.begin_gold_lookup_tick();
         self.tick_stored_books();
         // Как InstalledResearchProbe: тикают только существа хранителей,
@@ -256,6 +277,11 @@ impl World {
         if creature.worker {
             return;
         }
+        // `putToKeeperHand` removes `CreatureAi`: a creature in hand has
+        // no AI tick at all (the strip itself is in `creatures.rs`).
+        if creature.hand_carried {
+            return;
+        }
         if creature.condition != CreatureCondition::Mobile {
             if creature.research_work.is_some()
                 || creature.train_work.is_some()
@@ -264,9 +290,25 @@ impl World {
                 || creature.collect_work.is_some()
                 || creature.torture_work.is_some()
                 || creature.pray_work.is_some()
+                || creature.guard_work.is_some()
+                || creature.eat_work.is_some()
+                || creature.lair_work.is_some()
+                || creature.pay_work.is_some()
+                || creature.mood_work.is_some()
             {
                 self.end_research_work(id);
             }
+            // `processUnconscious`: `CreatureAi` пишется в состоянии на
+            // момент выбытия, иначе настроение/сон видят старый `FIGHT`.
+            let creature = &mut self.creatures[id.0];
+            creature.recorded_state = creature.ai_state;
+            return;
+        }
+        // Conscious captive: Java `IMPRISONED`/`TORTURED.update` is empty,
+        // so no state update runs — including `shouldFleeOrAttack`, the
+        // only caller of `checkSurroundings` in the original (conversion
+        // of a captive itself is the prison/torture systems' work).
+        if creature.imprisoned || creature.tortured_info.is_some() {
             return;
         }
         let Some(def) = kwd
@@ -298,10 +340,34 @@ impl World {
         {
             return;
         }
+        // Лидер партии выбыл сам (`PartyController.checkPartyLeader`
+        // при любом обращении к партии): преемник назначается здесь,
+        // а ведомые проверяют то же в `FOLLOW.update`.
+        if creature.is_leader
+            && creature.hero_party_id != 0
+            && creature.is_incapacitated()
+        {
+            let _ = self.hero_party_leader(id);
+        }
+        // Приземление: Java `CreatureFallSystem` входит в `IDLE` сменой
+        // состояния; в рулении нет rng для `IDLE.enter`, поэтому вход
+        // отложен флагом до этого такта (`creatures.rs`).
+        if self.creatures[id.0].landed_pending_idle {
+            self.creatures[id.0].landed_pending_idle = false;
+            self.change_state(kwd, id, def, AiState::Idle, time, rng);
+        }
         // Задача героя `SEND_TO_ACTION_POINT`/`WAIT` ведётся до автомата
         // (`hero_parties.rs`): маршрут к точке действия и переход в `WAIT`
         // по прибытии. У прочих существ вид `NONE` — метод выходит сразу.
-        if matches!(
+        // Ведомые партии задачу не исполняют (`FOLLOW`): цель копию
+        // получает только лидер, преемник — при смене лидера. Одиночный
+        // герой без партии задачу исполняет сам.
+        let runs_hero_objective = {
+            let creature = &self.creatures[id.0];
+            creature.hero_party_id == 0 || creature.is_leader
+        };
+        if runs_hero_objective
+            && matches!(
             self.creatures[id.0].hero_objective_kind,
             objective::SEND_TO_ACTION_POINT
                 | objective::WAIT
@@ -339,6 +405,9 @@ impl World {
         if let Some(work) = creature.pray_work.as_mut().filter(|work| work.started) {
             work.duration += tpf;
         }
+        if let Some(work) = creature.guard_work.as_mut().filter(|work| work.started) {
+            work.duration += tpf;
+        }
         if let Some(feet) = position_tile(creature.pose.position) {
             self.pick_up_loose_gold(kwd, id, feet);
         }
@@ -350,6 +419,8 @@ impl World {
             Some(AiState::HeroRecuperating) => {
                 self.hero_recuperating_update(kwd, id, def, time, rng)
             }
+            Some(AiState::Follow) => self.follow_update(kwd, id, def, time, rng),
+            Some(AiState::CombatPit) => self.combat_pit_update(kwd, id, def, time, rng),
             Some(AiState::Eating) => self.eating_update(kwd, id, def, time, rng),
             Some(AiState::Sleeping) => self.sleeping_update(kwd, id, def, time, rng),
             Some(AiState::Fight) => self.fight_update(kwd, id, def, time, rng),
@@ -395,6 +466,11 @@ impl World {
         if creature.ai_state == Some(AiState::CastSpell) && state != AiState::CastSpell {
             creature.cast_pending = None;
         }
+        // `FOLLOW.exit`: сброс цели следования и остановка.
+        if creature.ai_state == Some(AiState::Follow) && state != AiState::Follow {
+            creature.follow_target = None;
+            creature.stop_navigation();
+        }
         creature.exit_state();
         creature.ai_state = Some(state);
         match state {
@@ -403,6 +479,11 @@ impl World {
             // HERO_RECUPERATING.enter пуст: навигацию к Логову героев уже
             // создал `withdrawToHeroLair` (`hero_retreat.rs`).
             AiState::HeroRecuperating => {}
+            // FOLLOW.enter пуст (цель ставит `findStuffToDo`).
+            AiState::Follow => {}
+            // COMBAT_PIT.enter/exit пусты в порте: задача уже снята
+            // выходом прежнего состояния (`WORK.exit`/`FIGHT.enter`).
+            AiState::CombatPit => {}
             AiState::Eating | AiState::Sleeping | AiState::MeleeAttack => {}
             // TELLING_OFF.enter пуст
             AiState::TellingOff => {}
@@ -479,6 +560,8 @@ impl World {
                 Some(task.face),
                 time,
             );
+        } else if let Some(task) = creature.guard_work {
+            self.navigate_creature_to_work(kwd, id, center(task.post), None, Some(task.post), time);
         } else if let Some(work) = creature.eat_work {
             self.navigate_to_food(kwd, id, work, time);
         } else if let Some(work) = creature.lair_work {
@@ -492,7 +575,18 @@ impl World {
 
     /// `IDLE.enter`.
     fn idle_enter(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+        // `IDLE.enter`: боец Ямы уходит в `COMBAT_PIT` до всего прочего.
+        // Сюда же сворачивает `FIGHT` без цели (`combat.rs` перенаправить
+        // не может): `FIGHT.update` без цели меняет состояние на `IDLE`.
+        if self.creatures[id.0].combat_pit_fighter {
+            self.change_state(kwd, id, def, AiState::CombatPit, time, rng);
+            return;
+        }
         if self.should_flee_or_attack(kwd, id, def, time, rng) {
+            return;
+        }
+        // `IDLE.enter`: вражеская ловушка в поле зрения.
+        if self.attack_visible_trap(kwd, id, def, time) {
             return;
         }
         // `IDLE.enter`: вражеская дверь на соседнем тайле (C18).
@@ -507,9 +601,9 @@ impl World {
     }
 
     /// `isTimeToReEvaluate`: герой — `HERO_IDLE_TICKS / ticksPerSec`, остальные
-    /// — 5 секунд. У `COMBAT_PIT` в оригинале 4 секунды, но этой арены в Rust
-    /// нет. Вызывается только из `IDLE.update`, поэтому текущее состояние —
-    /// `IDLE`.
+    /// — 5 секунд (у `COMBAT_PIT` — 4 секунды, `combat_pit_update`).
+    /// Вызывается только последователями/`IDLE`, поэтому текущее
+    /// состояние — `IDLE` (для героя — особые такты).
     pub(super) fn idle_recheck_interval(&self, id: WorldCreatureId) -> f32 {
         if i16::from(self.creatures[id.0].owner_id) == GOOD_PLAYER_ID {
             HERO_IDLE_TICKS / f32::from(self.logic_ticks_per_second())
@@ -532,9 +626,293 @@ impl World {
         }
     }
 
-    /// `IDLE.update`: ловушки и двери врага сюда пока не входят.
-    fn idle_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+    /// Лидер геройской партии существа с наследованием при выбытии
+    /// (`PartyController.checkPartyLeader`): первый в порядке существ
+    /// стоящий ведомый получает задачу прежнего лидера. Флага
+    /// `FOLLOWER` вещи в Rust нет — преемник первый не-лидер партии.
+    pub(super) fn hero_party_leader(&mut self, id: WorldCreatureId) -> Option<WorldCreatureId> {
+        let party = self.creatures[id.0].hero_party_id;
+        if party == 0 {
+            return None;
+        }
+        let old = self.creatures.iter().position(|creature| {
+            creature.hero_party_id == party && creature.is_leader && !creature.removed
+        })?;
+        if !self.creatures[old].is_incapacitated() {
+            return Some(WorldCreatureId(old));
+        }
+        let candidate = self.creatures.iter().position(|creature| {
+            creature.hero_party_id == party
+                && !creature.is_leader
+                && !creature.removed
+                && !creature.is_incapacitated()
+        });
+        let Some(new) = candidate else {
+            return Some(WorldCreatureId(old));
+        };
+        let (kind, target) = (
+            self.creatures[old].hero_objective_kind,
+            self.creatures[old].hero_objective_target,
+        );
+        self.creatures[old].is_leader = false;
+        self.creatures[new].is_leader = true;
+        self.creatures[new].hero_objective_kind = kind;
+        self.creatures[new].hero_objective_target = target;
+        self.creatures[new].follow_target = None;
+        for creature in self.creatures.iter_mut() {
+            if creature.hero_party_id == party && creature.follow_target == Some(WorldCreatureId(old)) {
+                creature.follow_target = Some(WorldCreatureId(new));
+            }
+        }
+        Some(WorldCreatureId(new))
+    }
+
+    /// Лидер, за которым ведомое существо может идти сейчас: стоящий
+    /// и не само существо (преемник лидером не следует).
+    fn party_follow_leader(&mut self, id: WorldCreatureId) -> Option<WorldCreatureId> {
+        let leader = self.hero_party_leader(id)?;
+        if leader == id || self.creatures[leader.0].is_incapacitated() {
+            None
+        } else {
+            Some(leader)
+        }
+    }
+
+    /// Есть ли у существа назначенная задача любого вида.
+    fn any_work_present(&self, id: WorldCreatureId) -> bool {
+        let creature = &self.creatures[id.0];
+        creature.research_work.is_some()
+            || creature.train_work.is_some()
+            || creature.manufacture_work.is_some()
+            || creature.gamble_work.is_some()
+            || creature.collect_work.is_some()
+            || creature.torture_work.is_some()
+            || creature.pray_work.is_some()
+            || creature.guard_work.is_some()
+            || creature.eat_work.is_some()
+            || creature.lair_work.is_some()
+            || creature.pay_work.is_some()
+            || creature.mood_work.is_some()
+    }
+
+    /// `FOLLOW.update`: цель выбыла — в `IDLE`; затем бой/бегство,
+    /// затем задача лидера, иначе — рядом с лидером
+    /// (`shouldNavigateToFollowTarget`: стоим и дальше 1.5 тайла
+    /// или дальше 2.5 в движении, `navigateToRandomPointAroundTarget`
+    /// с радиусом 1).
+    fn follow_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+        let Some(leader) = self.party_follow_leader(id) else {
+            self.change_state(kwd, id, def, AiState::Idle, time, rng);
+            return;
+        };
+        self.creatures[id.0].follow_target = Some(leader);
         if self.should_flee_or_attack(kwd, id, def, time, rng) {
+            return;
+        }
+        if self.any_work_present(id) {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return;
+        }
+        let creature = &self.creatures[id.0];
+        let stopped = creature.navigation().is_none();
+        let distance2 = distance_squared(
+            creature.pose.position,
+            self.creatures[leader.0].pose.position,
+        );
+        if (stopped && distance2 > 1.5 * 1.5) || distance2 > 2.5 * 2.5 {
+            self.navigate_around_follow_target(kwd, id, leader, time, rng);
+        }
+    }
+
+    /// `navigateToRandomPointAroundTarget(target, 1)`: случайный
+    /// доступный тайл в радиусе 1 от цели навигации лидера (или от
+    /// самого лидера, если он стоит).
+    fn navigate_around_follow_target(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        leader: WorldCreatureId,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) {
+        let target_creature = &self.creatures[leader.0];
+        let destination = target_creature
+            .navigation()
+            .map(|route| route.target)
+            .or_else(|| position_tile(target_creature.pose.position));
+        let Some(destination) = destination else {
+            return;
+        };
+        let creature = &self.creatures[id.0];
+        let Some(ours) = position_tile(creature.pose.position) else {
+            return;
+        };
+        let Some(point) = PathFinder::new(self, kwd, self.creature_agent(kwd, creature))
+            .find_random_accessible_tile(destination, 1, rng)
+        else {
+            return;
+        };
+        if point == ours {
+            return;
+        }
+        self.navigate_creature(
+            kwd,
+            id,
+            RouteRequest { target: point, face: None, work_position: None },
+            time,
+        );
+    }
+
+    /// `COMBAT_PIT.update`: не боец — в `IDLE`; соперник — в `FIGHT`;
+    /// каждые 4 неподвижных секунды — случайный внутренний тайл Ямы
+    /// с гневом без работы (`navigateToRandomPointInCombatPit`).
+    fn combat_pit_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+        if !self.creatures[id.0].combat_pit_fighter {
+            self.change_state(kwd, id, def, AiState::Idle, time, rng);
+            return;
+        }
+        if self.combat_pit_opponent(kwd, id).is_some() {
+            self.change_state(kwd, id, def, AiState::Fight, time, rng);
+            return;
+        }
+        if self.creatures[id.0].motionless < COMBAT_PIT_RECHECK_INTERVAL {
+            return;
+        }
+        self.creatures[id.0].motionless = 0.0;
+        let creature = &self.creatures[id.0];
+        let Some(start) = position_tile(creature.pose.position) else {
+            return;
+        };
+        let Some(room_index) = self.tile(start.0, start.1).and_then(|tile| tile.room_id) else {
+            return;
+        };
+        let tiles: Vec<Point> = self.rooms[room_index as usize]
+            .inside_coordinates()
+            .into_iter()
+            .filter(|&tile| room_accessible(self, kwd, None, tile, room_index))
+            .collect();
+        if tiles.is_empty() {
+            return;
+        }
+        let destination = tiles[rng.next_int(tiles.len() as u32) as usize];
+        self.add_no_work_anger(def, id);
+        self.navigate_creature_to_work(kwd, id, center(destination), None, Some(destination), time);
+    }
+
+    /// Сторона-владелец ловушки — враг существа (`isEnemy` для
+    /// не-существа; в `combat.rs` эта проверка приватна).
+    fn trap_enemy_owner(&self, kwd: &KwdFile, id: WorldCreatureId, their_owner: u8) -> bool {
+        let ours = self.creature_side_id(id);
+        let allied = kwd.vars.player_alliances.iter().any(|alliance| {
+            let pair = (alliance.player_id_one, alliance.player_id_two);
+            pair == (i32::from(ours), i32::from(their_owner))
+                || pair == (i32::from(their_owner), i32::from(ours))
+        });
+        self.keeper(ours)
+            .is_some_and(|keeper| keeper.is_enemy(i16::from(their_owner)) && !allied)
+    }
+
+    /// `CreatureController.attackVisibleTrap`: ближайшая видимая
+    /// вражеская ловушка (не чертёж, не скрытая, не Jack-in-the-Box,
+    /// с здоровьем) в дальности зрения, достижимая для удара; в
+    /// досягаемости — удар как по двери, иначе — путь к ней.
+    pub(super) fn attack_visible_trap(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        time: f64,
+    ) -> bool {
+        let creature = &self.creatures[id.0];
+        if creature.peaceful || def.fight_style == 0 || creature.owner_id == NEUTRAL_PLAYER_ID {
+            return false;
+        }
+        let worker = creature.worker;
+        let see = def.attributes.distance_can_see;
+        let mut candidates: Vec<(usize, f32)> = Vec::new();
+        for entity in self.sensed_entities(kwd, id) {
+            let Sensed::Trap(index) = entity else {
+                continue;
+            };
+            let trap = &self.traps[index];
+            if trap.blueprint || trap.hidden || trap.trap_id == JACK_IN_THE_BOX_TRAP_ID || trap.health <= 0 {
+                continue;
+            }
+            let Some(point) = trap.point else {
+                continue;
+            };
+            if !self.trap_enemy_owner(kwd, id, trap.owner_id) {
+                continue;
+            }
+            let distance = java_distance(
+                creature.pose.position,
+                [f32::from(point.0), f32::from(point.1)],
+            );
+            if distance > see || (worker && distance >= TRAP_WORKER_REACH) {
+                continue;
+            }
+            candidates.push((index, distance));
+        }
+        candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let Some(start) = position_tile(creature.pose.position) else {
+            return false;
+        };
+        for (index, distance) in candidates {
+            let point = self.traps[index].point.unwrap();
+            let within = distance <= self.creatures[id.0].melee.range;
+            let reachable = within
+                || PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0]))
+                    .is_reachable(start, point);
+            if !reachable {
+                continue;
+            }
+            if within {
+                self.creatures[id.0].stop_navigation();
+                self.attack_trap_now(index, id, time);
+            } else {
+                self.navigate_creature_to_work(kwd, id, center(point), None, Some(point), time);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Удар по ловушке как `attackDoor` в `combat.rs`: перезарядка
+    /// ближнего боя, состояние `MELEE_ATTACK`, урон сразу в здоровье
+    /// ловушки (у `MeleeHit` цели-ловушки в порте нет).
+    fn attack_trap_now(&mut self, trap_index: usize, id: WorldCreatureId, time: f64) {
+        let melee = self.creatures[id.0].melee;
+        if melee
+            .started_at
+            .is_some_and(|started| started + f64::from(melee.recharge / ATTACK_WORK_MODIFIER) >= time)
+        {
+            return;
+        }
+        let mut updated = melee;
+        updated.started_at = Some(time);
+        self.creatures[id.0].melee = updated;
+        if self.creatures[id.0].ai_state != Some(AiState::MeleeAttack) {
+            self.creatures[id.0].exit_state();
+            let creature = &mut self.creatures[id.0];
+            creature.ai_state = Some(AiState::MeleeAttack);
+            creature.state_started_at = time;
+        }
+        let trap = &mut self.traps[trap_index];
+        trap.health = (trap.health - melee.damage).max(0);
+    }
+
+    /// `IDLE.update`: боец Ямы, бегство/бой, ловушка, дверь, нужды, поиск работы.
+    fn idle_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+        // `IDLE.update`: боец Ямы уходит в `COMBAT_PIT`.
+        if self.creatures[id.0].combat_pit_fighter {
+            self.change_state(kwd, id, def, AiState::CombatPit, time, rng);
+            return;
+        }
+        if self.should_flee_or_attack(kwd, id, def, time, rng) {
+            return;
+        }
+        // `IDLE.update`: вражеская ловушка в поле зрения.
+        if self.attack_visible_trap(kwd, id, def, time) {
             return;
         }
         // `IDLE.update`: вражеская дверь на соседнем тайле (C18).
@@ -567,6 +945,16 @@ impl World {
     /// идут раньше логова, золото рабочих и Казино — после жалованья; они
     /// пока не перенесены.
     fn find_stuff_to_do(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) -> bool {
+        // `findStuffToDo`: ведомый член партии прежде всего идёт за
+        // лидером (`FOLLOW`); лидер при этом должен стоять на ногах —
+        // выбывший лидер сначала сменяется преемником.
+        if self.creatures[id.0].hero_party_id != 0 && !self.creatures[id.0].is_leader {
+            if let Some(leader) = self.party_follow_leader(id) {
+                self.creatures[id.0].follow_target = Some(leader);
+                self.change_state(kwd, id, def, AiState::Follow, time, rng);
+                return true;
+            }
+        }
         // Цель KILL_PLAYER у взбунтовавшегося: задача KillPlayer к Сердцу
         // хранителя-цели
         if self.follow_objective(kwd, id) {
@@ -611,29 +999,49 @@ impl World {
         }
         let creature = &self.creatures[id.0];
         let picked_lately = creature.research_job_picked_at.is_some_and(|last| time - last < JOB_PICK_INTERVAL);
-        if def.happy_jobs.iter().any(|job| job.job_type == job_type::RESEARCH)
-            && self.try_pick_research(kwd, id, def, time, rng)
-        {
-            self.change_state(kwd, id, def, AiState::Work, time, rng);
-            return true;
-        }
-        if def.happy_jobs.iter().any(|job| job.job_type == job_type::MANUFACTURE)
-            && self.try_assign_manufacture(kwd, id, def, time, rng)
-        {
-            self.change_state(kwd, id, def, AiState::Work, time, rng);
-            return true;
-        }
-        if def.happy_jobs.iter().any(|job| job.job_type == job_type::TORTURE)
-            && self.try_assign_torture(kwd, id, def, time, rng)
-        {
-            self.change_state(kwd, id, def, AiState::Work, time, rng);
-            return true;
-        }
-        if def.happy_jobs.iter().any(|job| job.job_type == job_type::PRAY)
-            && self.try_assign_pray(kwd, id, def, time, rng)
-        {
-            self.change_state(kwd, id, def, AiState::Work, time, rng);
-            return true;
+        // `findWork`: любимые работы пробуются все без назначения
+        // (`isTaskAvailable`), из доступных взвешенно выбирается одна
+        // (`chooseOnWeight`), работа последней удачной выборки
+        // (`JobPicked`, здесь `research_job_picked_at`) закрывает весь
+        // список на 5 секунд и глушит гнев без работы. Проба исследования
+        // и мастера — выбор места как `isTaskAvailable` в Java (случайная
+        // точка, затем назначение выбирает заново); пыток и молитвы —
+        // дешёвые проверки комнаты/места здесь же, потому что их
+        // `try_assign_*` назначают сразу (`torture.rs`/`pray.rs`).
+        if !picked_lately {
+            let mut available: Vec<(u32, i32)> = Vec::new();
+            for job in def.happy_jobs.iter() {
+                let job_available = match job.job_type {
+                    job_type::RESEARCH => self.research_available(kwd, id, rng),
+                    job_type::MANUFACTURE => self.manufacture_available(kwd, id, rng),
+                    job_type::TORTURE => self.torture_available(kwd, id),
+                    job_type::PRAY => self.pray_available(kwd, id),
+                    job_type::GUARD => self.guard_available(kwd, id, rng),
+                    _ => false,
+                };
+                if job_available {
+                    available.push((job.job_type, i32::from(job.chance)));
+                }
+            }
+            if !available.is_empty() {
+                let chances: Vec<i32> = available.iter().map(|&(_, chance)| chance).collect();
+                if let Some(chosen) = self.choose_job_on_weight(&chances) {
+                    let chosen_job = available[chosen].0;
+                    let assigned = match chosen_job {
+                        job_type::RESEARCH => self.assign_picked_research(kwd, id, def, time, rng),
+                        job_type::MANUFACTURE => self.try_assign_manufacture(kwd, id, def, time, rng),
+                        job_type::TORTURE => self.try_assign_torture(kwd, id, def, time, rng),
+                        job_type::PRAY => self.try_assign_pray(kwd, id, def, time, rng),
+                        job_type::GUARD => self.try_assign_guard(kwd, id, def, time, rng),
+                        _ => false,
+                    };
+                    if assigned {
+                        self.creatures[id.0].research_job_picked_at = Some(time);
+                        self.change_state(kwd, id, def, AiState::Work, time, rng);
+                        return true;
+                    }
+                }
+            }
         }
         // Не нашедшее работы существо гневается, если не брало работу последние 5 секунд
         if !picked_lately {
@@ -718,6 +1126,7 @@ impl World {
             || self.creatures[id.0].train_work.is_some()
             || self.creatures[id.0].manufacture_work.is_some()
             || self.creatures[id.0].pray_work.is_some()
+            || self.creatures[id.0].guard_work.is_some()
             || self.creatures[id.0].gamble_work.is_some())
             && ((self.is_hungry(kwd, id, time) && self.go_to_eat(kwd, id, time))
                 || (self.has_lair(id) && self.is_need_for_sleep(def, id) && self.go_to_sleep(kwd, id, time))
@@ -726,7 +1135,24 @@ impl World {
             // `setAssignedTask` снимает прежнюю задачу; назначения еды,
             // сна и жалованья молитву сами не снимают.
             self.creatures[id.0].pray_work = None;
+            self.creatures[id.0].guard_work = None;
             self.navigate_to_assigned_task(kwd, id, time, rng);
+            return;
+        }
+        // `WORK.update`: страж без логова заодно смотрит себе дом при
+        // пересмотре (служба не кончается сама).
+        if self.creatures[id.0].guard_work.is_some() {
+            if self.needs_lair(def, id)
+                && !self.has_lair(id)
+                && self.creatures[id.0].motionless >= self.idle_recheck_interval(id)
+            {
+                self.creatures[id.0].motionless = 0.0;
+                if self.find_lair(kwd, id, rng) {
+                    self.navigate_to_assigned_task(kwd, id, time, rng);
+                    return;
+                }
+            }
+            self.guard_work_update(kwd, id, def, time, rng);
             return;
         }
         if self.creatures[id.0].train_work.is_some() {
@@ -805,7 +1231,30 @@ impl World {
         creature.stop_navigation();
     }
 
-    fn try_pick_research(
+    /// Проба `isTaskAvailable(RESEARCHER)`: ближайшая библиотека с
+    /// местом исследователя и валидной комнатой (`Research.isValid`).
+    /// Проба выбирает случайную мебель, как `assignClosestRoomTask` с
+    /// `assign=false`; комнат нет — просьба, как там же.
+    fn research_available(&mut self, kwd: &KwdFile, id: WorldCreatureId, rng: &mut JavaRandom) -> bool {
+        let creature = &self.creatures[id.0];
+        let Some((room, _)) = self.closest_research_spot(kwd, id, rng) else {
+            if self.room_type_count(creature.owner_id, 6) == 0 {
+                let owner = creature.owner_id;
+                self.publish_room_wanted(owner, super::keeper_ai::WANTED_RESEARCHER);
+            }
+            return false;
+        };
+        // Пробная задача бросает число раундов (`Research` в конструкторе
+        // задачи), назначение бросает ещё раз ниже.
+        rng.next_int(7);
+        self.valid_research_room(room, creature.owner_id)
+    }
+
+    /// Назначение выбранной взвешенным выбором работы исследования:
+    /// новый выбор места и новый бросок раундов, как `assignTask`
+    /// после `isTaskAvailable` + `chooseOnWeight` в `findWork`
+    /// (сам бросок веса теперь — в `find_stuff_to_do`).
+    fn assign_picked_research(
         &mut self,
         kwd: &KwdFile,
         id: WorldCreatureId,
@@ -813,29 +1262,6 @@ impl World {
         time: f64,
         rng: &mut JavaRandom,
     ) -> bool {
-        let creature = &self.creatures[id.0];
-        if creature
-            .research_job_picked_at
-            .is_some_and(|last| time - last < JOB_PICK_INTERVAL)
-        {
-            return false;
-        }
-        // findWork сперва вызывает isTaskAvailable (создаёт пробный Research),
-        // затем assignTask (новый выбор места и новый бросок числа раундов).
-        let Some((room, _)) = self.closest_research_spot(kwd, id, rng) else {
-            // `assignClosestRoomTask(RESEARCHER)`: комнат нет — просьба.
-            if self.room_type_count(creature.owner_id, 6) == 0 {
-                let owner = creature.owner_id;
-                self.publish_room_wanted(owner, super::keeper_ai::WANTED_RESEARCHER);
-            }
-            return false;
-        };
-        rng.next_int(7);
-        if !self.valid_research_room(room, creature.owner_id) {
-            return false;
-        }
-        // chooseOnWeight по доступным любимым работам
-        self.choose_on_weight();
         let Some((room, tile)) = self.closest_research_spot(kwd, id, rng) else {
             return false;
         };
@@ -851,11 +1277,79 @@ impl World {
         self.creatures[id.0].collect_work = None;
         self.creatures[id.0].torture_work = None;
         self.creatures[id.0].pray_work = None;
+        self.creatures[id.0].guard_work = None;
         self.creatures[id.0].lair_work = None;
         self.creatures[id.0].pay_work = None;
         self.creatures[id.0].mood_work = None;
         self.creatures[id.0].research_job_picked_at = Some(time);
         true
+    }
+
+    /// Дешёвая проба `isTaskAvailable(TORTURE)`: своя Пыточная с
+    /// устройством, до которого есть путь. Назначает по-прежнему
+    /// `try_assign_torture` (`torture.rs` — чужой файл).
+    fn torture_available(&mut self, kwd: &KwdFile, id: WorldCreatureId) -> bool {
+        let creature = &self.creatures[id.0];
+        if creature.worker || i16::from(creature.owner_id) < KEEPER1_ID {
+            return false;
+        }
+        let Some(start) = position_tile(creature.pose.position) else {
+            return false;
+        };
+        let owner = creature.owner_id;
+        let has_room = self
+            .rooms
+            .iter()
+            .any(|room| room.owner_id == owner && Self::is_torture_room(kwd, room));
+        if !has_room {
+            self.publish_room_wanted(owner, super::keeper_ai::WANTED_TORTUREE);
+            return false;
+        }
+        let pathfinder =
+            PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0]));
+        self.rooms.iter().enumerate().any(|(room_index, room)| {
+            room.owner_id == owner
+                && !room.destroyed
+                && Self::is_torture_room(kwd, room)
+                && room.coordinates.iter().any(|&tile| {
+                    self.furniture_at(kwd, room_index as u32, tile).is_some()
+                        && pathfinder.is_reachable(start, tile)
+                })
+        })
+    }
+
+    /// Дешёвая проба `isTaskAvailable(PRAY)`: свой Храм с полом (не
+    /// бассейн), до которого есть путь. Назначает `try_assign_pray`.
+    fn pray_available(&mut self, kwd: &KwdFile, id: WorldCreatureId) -> bool {
+        // Храм (id 13, `pray.rs`).
+        const TEMPLE_ROOM_ID: u8 = 13;
+        let creature = &self.creatures[id.0];
+        if creature.worker || i16::from(creature.owner_id) < KEEPER1_ID {
+            return false;
+        }
+        if self.room_type_count(creature.owner_id, TEMPLE_ROOM_ID) == 0 {
+            let owner = creature.owner_id;
+            self.publish_room_wanted(owner, super::keeper_ai::WANTED_WORSHIPPER);
+            return false;
+        }
+        let Some(start) = position_tile(creature.pose.position) else {
+            return false;
+        };
+        let owner = creature.owner_id;
+        let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
+        self.rooms.iter().enumerate().any(|(room_index, room)| {
+            room.room_id == TEMPLE_ROOM_ID
+                && room.owner_id == owner
+                && !room.destroyed
+                && {
+                    let inside = room.inside_coordinates();
+                    room.coordinates.iter().any(|&tile| {
+                        !inside.contains(&tile)
+                            && room_accessible(self, kwd, None, tile, room_index as u32)
+                            && pathfinder.is_reachable(start, tile)
+                    })
+                }
+        })
     }
 
     /// `assignTask(RESEARCH)` из работы настроения: `assignClosestRoomTask`
@@ -1051,6 +1545,194 @@ impl World {
             elapsed: None,
             rounds,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ok_assets::kwd::creatures::{CreatureAttributes, JobPreference};
+    use ok_assets::kwd::terrain::terrain_flag;
+    use ok_assets::kwd::things::{
+        objective, thing_creature_flag, CreatureThing, GoodCreature, KeeperCreature, Thing,
+    };
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    const OWNER: u8 = 3;
+    const WIDTH: u16 = 8;
+    const HEIGHT: u16 = 6;
+
+    fn base_kwd(things: Vec<Thing>) -> KwdFile {
+        KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: u32::from(WIDTH),
+                height: u32::from(HEIGHT),
+                tiles: (0..HEIGHT)
+                    .flat_map(|_| {
+                        (0..WIDTH).map(|_| Tile {
+                            terrain_id: 1,
+                            player_id: OWNER,
+                            bridge: BridgeTerrainType::None,
+                            unknown: 0,
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [(1, ok_assets::kwd::terrain::Terrain {
+                    terrain_id: 1,
+                    flags: terrain_flag::OWNABLE,
+                    ..ok_assets::kwd::terrain::Terrain::default()
+                })]
+                .into(),
+            ),
+            creatures: Some(
+                [(
+                    1,
+                    Creature {
+                        creature_id: 1,
+                        attributes: CreatureAttributes {
+                            width: 0.75,
+                            hp: 100,
+                            speed: 2.0,
+                            time_sleep: 10,
+                            distance_can_see: 5.0,
+                            distance_can_hear: 5.0,
+                            ..CreatureAttributes::default()
+                        },
+                        happy_jobs: [JobPreference::default(); 3],
+                        ..Creature::default()
+                    },
+                )]
+                .into(),
+            ),
+            things: Some(things),
+            ..KwdFile::default()
+        }
+    }
+
+    fn keeper_fixture(starts: &[(u8, u16, u16)]) -> (KwdFile, World) {
+        let kwd = base_kwd(
+            starts
+                .iter()
+                .map(|&(owner, x, z)| {
+                    Thing::KeeperCreature(KeeperCreature {
+                        player_id: owner,
+                        base: CreatureThing {
+                            creature_id: 1,
+                            pos_x: i32::from(x),
+                            pos_y: i32::from(z),
+                            level: 1,
+                            initial_health: 100,
+                            flags: thing_creature_flag::WILL_FIGHT,
+                            ..CreatureThing::default()
+                        },
+                        ..KeeperCreature::default()
+                    })
+                })
+                .collect(),
+        );
+        let world = World::new(&kwd, &[OWNER]).expect("world");
+        (kwd, world)
+    }
+
+    fn hero_party_fixture() -> (KwdFile, World) {
+        let members: Vec<GoodCreature> = [(1u16, 1u16), (2, 1), (5, 1)]
+            .iter()
+            .map(|&(x, z)| GoodCreature {
+                base: CreatureThing {
+                    creature_id: 1,
+                    pos_x: i32::from(x),
+                    pos_y: i32::from(z),
+                    level: 1,
+                    initial_health: 100,
+                    flags: thing_creature_flag::WILL_FIGHT,
+                    ..CreatureThing::default()
+                },
+                objective: objective::NONE,
+                ..GoodCreature::default()
+            })
+            .collect();
+        let kwd = base_kwd(members.into_iter().map(Thing::GoodCreature).collect());
+        let mut world = World::new(&kwd, &[OWNER]).expect("world");
+        for index in 0..world.creatures.len() {
+            world.creatures[index].hero_party_id = 7;
+        }
+        world.creatures[0].is_leader = true;
+        (kwd, world)
+    }
+
+    /// `IDLE.enter`/`IDLE.update` бойца Ямы сворачивают в `COMBAT_PIT`,
+    /// с соперником — в `FIGHT`.
+    #[test]
+    fn combat_pit_idle_redirects_and_opponent_starts_fight() {
+        let (kwd, mut world) = keeper_fixture(&[(OWNER, 2, 2), (OWNER, 3, 2)]);
+        let us = WorldCreatureId(0);
+        let enemy = WorldCreatureId(1);
+        let mut rng = JavaRandom::new(0);
+
+        // Один боец: IDLE перенаправляет в COMBAT_PIT и ждёт.
+        world.creatures[us.0].combat_pit_fighter = true;
+        world.tick_researcher(&kwd, us, 0.0, 1.0 / 30.0, &mut rng);
+        assert_eq!(world.creatures[us.0].ai_state, Some(AiState::CombatPit));
+
+        // Второй боец той же Ямы: COMBAT_PIT берёт соперника в FIGHT.
+        world.creatures[enemy.0].combat_pit_fighter = true;
+        world.tick_researcher(&kwd, us, 0.1, 1.0 / 30.0, &mut rng);
+        assert_eq!(world.creatures[us.0].ai_state, Some(AiState::Fight));
+        assert_eq!(world.creatures[us.0].attack_target, Some(enemy));
+    }
+
+    /// `FOLLOW`: ведомый идёт за лидером; выбывший лидер передаёт
+    /// задачу первому стоящему ведомому (преемник в `IDLE`).
+    #[test]
+    fn follower_follows_and_succeeds_incapacitated_leader() {
+        let (kwd, mut world) = hero_party_fixture();
+        let leader = WorldCreatureId(0);
+        let follower = WorldCreatureId(1);
+        let far = WorldCreatureId(2);
+        world.creatures[leader.0].hero_objective_kind = objective::SEND_TO_ACTION_POINT;
+        world.creatures[leader.0].hero_objective_target = 5;
+        let mut rng = JavaRandom::new(0);
+
+        world.tick_researcher(&kwd, follower, 0.0, 1.0 / 30.0, &mut rng);
+        assert_eq!(world.creatures[follower.0].ai_state, Some(AiState::Follow));
+        assert_eq!(world.creatures[follower.0].follow_target, Some(leader));
+
+        // Далеко от лидера (третий член в (5,1)): FOLLOW прокладывает
+        // путь к случайной точке в радиусе 1 от лидера.
+        world.tick_researcher(&kwd, far, 0.0, 1.0 / 30.0, &mut rng);
+        assert_eq!(world.creatures[far.0].ai_state, Some(AiState::Follow));
+        world.tick_researcher(&kwd, far, 0.1, 1.0 / 30.0, &mut rng);
+        assert!(world.creatures[far.0].navigation().is_some());
+
+        // Лидер выбыл: первый ведомый — новый лидер с его задачей.
+        world.creatures[leader.0].condition = CreatureCondition::Unconscious;
+        world.tick_researcher(&kwd, follower, 0.2, 1.0 / 30.0, &mut rng);
+        let promoted = &world.creatures[follower.0];
+        assert!(promoted.is_party_leader());
+        assert_eq!(promoted.hero_objective_kind(), objective::SEND_TO_ACTION_POINT);
+        assert_eq!(promoted.hero_objective_target(), 5);
+        assert_eq!(promoted.ai_state(), Some(AiState::Idle));
+        assert!(!world.creatures[leader.0].is_party_leader());
+    }
+
+    /// Сознательный пленник: такт ИИ пропущен целиком (Java
+    /// `IMPRISONED.update` пуст), работы нет.
+    #[test]
+    fn conscious_prisoner_does_not_work() {
+        let (kwd, mut world) = keeper_fixture(&[(OWNER, 2, 2)]);
+        let id = WorldCreatureId(0);
+        world.creatures[id.0].imprisoned = true;
+        let mut rng = JavaRandom::new(0);
+
+        world.tick_researcher(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
+
+        let creature = &world.creatures[id.0];
+        assert_eq!(creature.ai_state(), None);
+        assert!(creature.research_work().is_none());
+        assert!(creature.mood_work().is_none());
     }
 }
 

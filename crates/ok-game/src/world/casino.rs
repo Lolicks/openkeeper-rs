@@ -546,14 +546,16 @@ impl World {
                 GameEvent::new(GameEventType::CasinoJackpotAnnounced).to_player(owner),
             );
             // Празднование: дальше `CELEBRATING.update` сам ведёт
-            // собирать выигрыш. Состояние ставится здесь, как в
-            // `startDisco` (смена состояния в обход `change_state`).
-            let creature = &mut self.creatures[id.0];
-            creature.clear_tasks();
-            creature.ai_state = Some(AiState::Celebrating);
-            creature.state_started_at = self.game_time;
-            creature.recorded_state = Some(AiState::Celebrating);
-            drop(creature);
+            // собирать выигрыш. Вход — сменой состояния, как
+            // `CasinoSystem.startDisco` в Java (`changeState`): выход
+            // прежнего состояния (`WORK.exit` и т.п.) обязан отработать.
+            // Время входа запишет `recorded_state` в конце такта ИИ,
+            // как у всех переходов через `change_state`.
+            let creature_id = self.creatures[id.0].creature_id;
+            if let Some(def) = kwd.creatures.as_ref().and_then(|defs| defs.get(&creature_id)) {
+                let time = self.game_time;
+                self.change_state(kwd, id, def, AiState::Celebrating, time, rng);
+            }
             self.start_disco(kwd, id, owner, position, rng);
         }
         // Отсчёт времени на получение выигрыша.
@@ -670,11 +672,13 @@ impl World {
             .collect();
         for dancer in dancers {
             if self.go_to_disco(kwd, dancer, rng) {
-                let creature = &mut self.creatures[dancer.0];
-                creature.clear_tasks();
-                creature.ai_state = Some(AiState::Dancing);
-                creature.state_started_at = self.game_time;
-                creature.recorded_state = Some(AiState::Dancing);
+                // Как `startDisco` в Java: танец сменой состояния
+                // (выход прежнего состояния снимает задачу).
+                let creature_id = self.creatures[dancer.0].creature_id;
+                if let Some(def) = kwd.creatures.as_ref().and_then(|defs| defs.get(&creature_id)) {
+                    let time = self.game_time;
+                    self.change_state(kwd, dancer, def, AiState::Dancing, time, rng);
+                }
             }
         }
     }
@@ -698,7 +702,8 @@ impl World {
 
     /// `CreatureController.goToDisco`: рабочий/нейтральный/без анимации
     /// танца — нельзя; уже на дискотеке — танцевать на месте; иначе
-    /// случайный доступный тайл своего диско-Казино.
+    /// случайный доступный тайл первого своего диско-Казино (только оно
+    /// и пробуется, `:3233-3240`).
     pub(super) fn go_to_disco(
         &mut self,
         kwd: &KwdFile,
@@ -723,7 +728,10 @@ impl World {
             return true;
         }
         let owner = creature.owner_id;
-        let discos: Vec<u32> = self
+        // Как в Java (`CreatureController.goToDisco`): пробуется только
+        // первая дискотека владельца — недостижимость в ней означает
+        // отказ, следующая комната не пробуется.
+        let room_index = self
             .casino_discos
             .keys()
             .copied()
@@ -732,34 +740,33 @@ impl World {
                     .get(room_index as usize)
                     .is_some_and(|room| room.owner_id == owner && !room.destroyed)
             })
+            .next();
+        let Some(room_index) = room_index else {
+            return false;
+        };
+        let tiles: Vec<Point> = self.rooms[room_index as usize]
+            .coordinates
+            .iter()
+            .copied()
+            .filter(|&tile| room_accessible(self, kwd, None, tile, room_index))
             .collect();
-        for room_index in discos {
-            let tiles: Vec<Point> = self.rooms[room_index as usize]
-                .coordinates
-                .iter()
-                .copied()
-                .filter(|&tile| room_accessible(self, kwd, None, tile, room_index))
-                .collect();
-            if tiles.is_empty() {
-                continue;
-            }
-            let destination = tiles[rng.next_int(tiles.len() as u32) as usize];
-            let order = self.navigate_creature_to_work(
-                kwd,
-                id,
-                center(destination),
-                None,
-                Some(destination),
-                self.game_time,
-            );
-            if order != super::CreatureOrder::Unreachable {
-                return true;
-            }
+        if tiles.is_empty() {
+            return false;
         }
-        false
+        let destination = tiles[rng.next_int(tiles.len() as u32) as usize];
+        let order = self.navigate_creature_to_work(
+            kwd,
+            id,
+            center(destination),
+            None,
+            Some(destination),
+            self.game_time,
+        );
+        order != super::CreatureOrder::Unreachable
     }
 
-    /// `DANCING.update`: танцевать, пока дискотека не закончилась.
+    /// `DANCING.update`: сначала бой/бегство, затем танцевать, пока
+    /// дискотека не закончилась.
     pub(super) fn dancing_update(
         &mut self,
         kwd: &KwdFile,
@@ -768,6 +775,9 @@ impl World {
         time: f64,
         rng: &mut JavaRandom,
     ) {
+        if self.should_flee_or_attack(kwd, id, def, time, rng) {
+            return;
+        }
         let stopped = self.creatures[id.0].navigation().is_none();
         if stopped && !self.is_at_disco(id) {
             self.change_state(kwd, id, def, AiState::Idle, time, rng);
@@ -1084,7 +1094,8 @@ impl World {
         rng: &mut JavaRandom,
     ) {
         let creature = &self.creatures[id.0];
-        if time - creature.state_started_at < BIG_WINNER_CELEBRATION_SECONDS {
+        // `isStateTimeExceeded`: выход строго после 10 секунд (`<`).
+        if time - creature.state_started_at <= BIG_WINNER_CELEBRATION_SECONDS {
             return;
         }
         if self.try_collect_winnings(kwd, id, time, rng) {

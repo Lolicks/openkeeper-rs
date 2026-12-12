@@ -299,8 +299,13 @@ impl World {
             ));
         }
 
-        let entrance_speed = misc_value(kwd, MiscType::EntranceGenerationSpeedSeconds);
-        let free_imp_cooldown = misc_value(kwd, MiscType::TimeBeforeFreeImpGeneratedSeconds);
+        // L17: Java кастит мисковые значения в `int` при загрузке
+        // (`(int) gameSettings.get(...).getValue()`); дробная часть
+        // отбрасывается до любых расчётов циклов.
+        let entrance_speed =
+            f64::from(misc_value(kwd, MiscType::EntranceGenerationSpeedSeconds) as i32);
+        let free_imp_cooldown =
+            f64::from(misc_value(kwd, MiscType::TimeBeforeFreeImpGeneratedSeconds) as i32);
         let minimum_imps = misc_value(kwd, MiscType::MinimumImpThreshold) as i32;
         // `CreatureSpawnSystem.start`: уникальные существа — только
         // скирмиш/мультиплеер (`uniqueLayouts` в Java).
@@ -308,6 +313,11 @@ impl World {
 
         for (room_index, owner, kind, room_id, coordinate) in entrances {
             // Часы входа (`getOrCreate` + сброс при захвате).
+            // L19: Java штампует часы при конструировании входа (загрузка
+            // уровня, время 0); первый скан здесь — не загрузка, поэтому
+            // начальное время — 0.0, а не `now` первого такта. L18:
+            // `last_preparation_time` инициализируется -1.0, чтобы
+            // законная подготовка в момент 0.0 не выглядела уже отправленной.
             let state = self
                 .creature_spawn
                 .entrances
@@ -315,33 +325,33 @@ impl World {
                 .or_insert_with(|| match kind {
                     EntranceKind::Portal => EntranceState {
                         owner_id: owner,
-                        last_spawn_time: now,
+                        last_spawn_time: 0.0,
                         generated_count: 0,
-                        last_preparation_time: 0.0,
+                        last_preparation_time: -1.0,
                     },
                     EntranceKind::Heart => EntranceState {
                         owner_id: owner,
                         // `Double.MIN_VALUE` у сердца ≈ 0.
                         last_spawn_time: 0.0,
                         generated_count: 0,
-                        last_preparation_time: 0.0,
+                        last_preparation_time: -1.0,
                     },
                 });
             if state.owner_id != owner {
-                // `captured`: портал начинает новый цикл, сердце —
-                // с `Double.MIN_VALUE`.
+                // `captured`: портал начинает новый цикл от момента
+                // захвата, сердце — с `Double.MIN_VALUE`.
                 *state = match kind {
                     EntranceKind::Portal => EntranceState {
                         owner_id: owner,
                         last_spawn_time: now,
                         generated_count: 0,
-                        last_preparation_time: 0.0,
+                        last_preparation_time: -1.0,
                     },
                     EntranceKind::Heart => EntranceState {
                         owner_id: owner,
                         last_spawn_time: 0.0,
                         generated_count: 0,
-                        last_preparation_time: 0.0,
+                        last_preparation_time: -1.0,
                     },
                 };
             }
@@ -399,7 +409,8 @@ impl World {
                                     owner_id: owner,
                                     last_spawn_time: last_spawn,
                                     generated_count: generated,
-                                    last_preparation_time: 0.0,
+                                    // L18: sentinel «ещё не готовились».
+                                    last_preparation_time: -1.0,
                                 });
                             if state.last_preparation_time != preparation {
                                 state.last_preparation_time = preparation;
@@ -464,6 +475,41 @@ impl World {
         for player in self.sorted_players() {
             self.sync_portal_limit(kwd, player);
         }
+    }
+
+    /// M10: скриптовый спавн через портал (`GENERATE_CREATURE`) участвует
+    /// в каденции портала: `generatedCount` растёт (следующий цикл
+    /// длиннее — `скорость + generated²`), но часы цикла при этом
+    /// НЕ сбрасываются (в отличие от обычного спавна портала).
+    ///
+    /// Точка вызова (делает ветка триггеров): обработчик
+    /// `GENERATE_CREATURE` в `world/triggers_logic.rs` — после успешного
+    /// `spawn_creature` в центре портала, с индексом комнаты портала
+    /// (сейчас там теряется индекс — находится только центр).
+    ///
+    /// Видимость `pub(crate)`, а не `pub(super)`: `triggers_logic`
+    /// подключается в корне крейта (`lib.rs`, `#[path]`), и `pub(super)`-
+    /// метод из этого модуля ему недоступен, как у `spawn_hero_party_at`.
+    pub(crate) fn note_scripted_spawn(&mut self, room_index: u32) {
+        if let Some(state) = self.creature_spawn.entrances.get_mut(&room_index) {
+            state.generated_count += 1;
+            return;
+        }
+        // Входа ещё нет (скрипт раньше первого скана): завести часы как
+        // при первом скане — время 0 (L19), счётчик — этот спавн.
+        let Some(owner_id) = self.rooms.get(room_index as usize).map(|room| room.owner_id)
+        else {
+            return;
+        };
+        self.creature_spawn.entrances.insert(
+            room_index,
+            EntranceState {
+                owner_id,
+                last_spawn_time: 0.0,
+                generated_count: 1,
+                last_preparation_time: -1.0,
+            },
+        );
     }
 
     fn sorted_players(&self) -> Vec<u8> {
@@ -585,7 +631,10 @@ impl World {
             space += lair.max_capacity() as i32 - lair.used_capacity() as i32;
         }
         for (index, creature) in self.creatures.iter().enumerate() {
-            if creature.removed || creature.owner_id != player_id {
+            // M11: множество существ хранителя — только живые
+            // (`CreatureComponent + Health + Owner`); у мёртвых без
+            // кровати логово не нужно, место они не занимают.
+            if creature.removed || creature.health.is_none() || creature.owner_id != player_id {
                 continue;
             }
             let Some(def) = kwd
@@ -773,7 +822,9 @@ impl World {
     }
 
     /// Типы, доступные игроку (`getTypesAvailable`): `available_creatures`
-    /// хранителя, отсортированы по id.
+    /// хранителя. L21: порядок выбора Java — порядок `getTypesAvailable`,
+    /// типы в нём упорядочены `Creature.compareTo` по `orderInEditor`;
+    /// сортируем здесь, в точке выбора, а не по id.
     fn available_creature_defs<'a>(&'a self, kwd: &'a KwdFile, player_id: u8) -> Vec<&'a Creature> {
         let Some(keeper) = self.keeper(player_id) else {
             return Vec::new();
@@ -781,11 +832,13 @@ impl World {
         let Some(defs) = kwd.creatures.as_ref() else {
             return Vec::new();
         };
-        keeper
+        let mut available: Vec<&Creature> = keeper
             .available_creatures()
             .iter()
             .filter_map(|id| defs.get(id))
-            .collect()
+            .collect();
+        available.sort_by_key(|def| def.order_in_editor);
+        available
     }
 
     /// `PortalCreatureChoice.updateAttractableTypes`.
@@ -968,12 +1021,13 @@ impl World {
         None
     }
 
-    /// Типы комнат по тайлам всех живых комнат в мире (`getRoomTypes` —
-    /// комнаты всех игроков, не только этого хранителя).
+    /// Типы комнат по тайлам (`getRoomTypes` — комнаты зарегистрированных
+    /// игроков, не только этого хранителя; L20: комнаты владельцев вне
+    /// `players` в карту не входят, как контроллеров комнат у них нет).
     fn all_room_types(&self) -> BTreeMap<(u16, u16), u8> {
         let mut room_types = BTreeMap::new();
         for room in &self.rooms {
-            if room.destroyed {
+            if room.destroyed || !self.players.contains(&room.owner_id) {
                 continue;
             }
             for &coordinate in &room.coordinates {
@@ -1418,6 +1472,11 @@ mod tests {
         // комнаты не свои — хранителю OWNER никто не приходит.
         build_firefly_layout(&mut world, 9);
         assert_eq!(world.choose_unique_creature(&kwd, OWNER), None);
+        // L20: карта типов комнат строится только по зарегистрированным
+        // игрокам (`players`); игрок 9 в фикстуре не зарегистрирован,
+        // поэтому его комнаты в карту не входят и схема не находится.
+        assert_eq!(world.choose_unique_creature(&kwd, 9), None);
+        world.players.insert(9);
         assert_eq!(world.choose_unique_creature(&kwd, 9), Some(32));
     }
 
@@ -1439,6 +1498,33 @@ mod tests {
         world.game_time = 21.0;
         world.tick_creature_spawn(&kwd, &mut rng);
         assert_eq!(count(&world, 32), 1);
+        assert_eq!(count(&world, 2), 1);
+    }
+
+    /// M10: `note_scripted_spawn` растит счётчик поколений портала
+    /// (цикл длиннее на generated²), но часы не сбрасывает.
+    #[test]
+    fn scripted_spawn_notes_generation_without_resetting_clock() {
+        let (kwd, mut world) = fixture(false);
+        let portal_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == PORTAL_ROOM_ID)
+            .expect("portal room") as u32;
+        let mut rng = JavaRandom::new(1);
+        world.game_time = 5.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        // Часы портала от создания (0.0); скриптовый спавн счётчик растит.
+        world.note_scripted_spawn(portal_index);
+        let state = world.creature_spawn.entrances.get(&portal_index).expect("state");
+        assert_eq!(state.generated_count, 1);
+        assert_eq!(state.last_spawn_time, 0.0, "часы не сброшены на момент спавна");
+        // Цикл теперь 10 + 1² = 11 от 0.0: на t=10 существа нет, на t=11 есть.
+        world.game_time = 10.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert_eq!(count(&world, 2), 0);
+        world.game_time = 11.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
         assert_eq!(count(&world, 2), 1);
     }
 

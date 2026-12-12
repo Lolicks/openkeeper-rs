@@ -19,8 +19,17 @@
 //!   `PLAYER_KILLED`; `PLAYER_DOORS` и `PLAYER_TRAPS` всегда false, как в
 //!   Java (`PlayerTriggerControl.java:193-196`).
 //!
-//! Условия-события игрока: `PLAYER_CREATURE_PICKED_UP`, `PLAYER_CREATURE_DROPPED`
-//! и `PLAYER_CREATURE_SLAPPED` читают `PlayerStatsControl` (`PlayerTriggerControl.java:257-291`).
+//! Условия-события игрока: `PLAYER_CREATURE_SLAPPED` читает
+//! `PlayerStatsControl` (`PlayerTriggerControl.java:281-291`);
+//! `PLAYER_CREATURE_PICKED_UP`/`_DROPPED` в вендорном Java никогда не
+//! становятся true (карты статистики никто не пополняет) — здесь false.
+//! Breach-условия опросом всегда false; ветви запускают колбэки `World`
+//! (`onDungeonBreached`/`onEnemyBreached`, `PlayerTriggerControl.java:93-126`).
+//!
+//! Такт идёт как `GameController.processTick`: уровень, Party, Creature,
+//! Object, Door, ActionPoint, игроки. Авторский `playerId == 0` везде, где
+//! Java зовёт `getPlayer/getPlayerController`, означает KEEPER1
+//! (`TriggerControl.java:370-384`); `PLAYER_KILLED` с 0 — «кем угодно».
 //!
 //! Действия: `SET_OBJECTIVE`, `FLAG`, `INITIALIZE_TIMER`, `SET_TIME_LIMIT`,
 //! `DISPLAY_TEXT_STRING`, `PLAY_SPEECH`, `ALTER_TERRAIN_TYPE`,
@@ -28,7 +37,11 @@
 //! `SET_ALLIANCE`, `CREATE_CREATURE`, `GENERATE_CREATURE`,
 //! `CREATE_HERO_PARTY` (`world/hero_parties.rs`), `MAKE` (комнаты,
 //! существа и заклинания; двери и ловушки у Java пустые),
-//! `SET_PORTAL_STATUS`, а также пустые в
+//! `SET_PORTAL_STATUS`, `WIN_GAME`/`LOSE_GAME` (`Keeper::claim_result_with`),
+//! `ATTACH_PORTAL_GEM`, `MAKE_OBJECTIVE` (только событие), мировая часть
+//! `FLASH_ACTION_POINT`/`REVEAL_ACTION_POINT`, камерные события для рендера
+//! (`FLASH_BUTTON`, `FOLLOW_CAMERA_PATH`, `ZOOM_TO*`, `ROTATE_*`,
+//! `DISPLAY_OBJECTIVE`, `SET_WIDESCREEN_MODE`), а также пустые в
 //! Java `ALTER_SPEED`/`REMOVE_FROM_MAP`/`SET_SLAPS_LIMIT`/`COLLAPSE_HERO_GATE`.
 //! Остальные — явные TODO с точной строкой Java.
 //!
@@ -41,19 +54,19 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use ok_assets::kwd::creatures::Creature;
-use ok_assets::kwd::things::Thing;
+use ok_assets::kwd::things::{objective, Thing};
 use ok_assets::kwd::triggers::{
     action_type, comparison_type, target_type, Trigger, UserData,
 };
 use ok_assets::kwd::KwdFile;
 
 use crate::game_timer::GameTimer;
-use crate::keeper::Keeper;
+use crate::keeper::{Keeper, GOOD_PLAYER_ID, KEEPER1_ID};
 use crate::movement::position_tile;
 use crate::researchable::{ResearchableEntity, ResearchableType};
 use crate::player_stats::PlayerStatsControl;
 use crate::world::{
-    CreatureCondition, GameEvent, GameEventEntity, GameEventListener, GameEventListenerRef,
+    AiState, CreatureCondition, GameEvent, GameEventEntity, GameEventListener, GameEventListenerRef,
     GameEventType, WorldActionPoint, WorldCreatureId, WorldDoorId, WorldObjectId,
     NEUTRAL_PLAYER_ID,
 };
@@ -67,6 +80,18 @@ pub const TIME_LIMIT_TIMER_ID: u16 = 16;
 const ROOM_PORTAL_ID: u8 = 3;
 /// `TriggerGenericData.repeatTimes`: 255 = повторять всегда.
 pub const REPEAT_ALWAYS: u8 = 255;
+
+/// Порт `TriggerControl.getPlayer(short)` / `getPlayerController(short)`
+/// (`TriggerControl.java:370-384`): авторский `playerId == 0` означает
+/// текущего (KEEPER1) игрока. Не применяется к `isKilledBy(0)` (там 0 —
+/// «кем угодно») и к прямым id вроде `createAlliance`.
+fn player_id_or_keeper1(player_id: u8) -> u8 {
+    if player_id == 0 {
+        KEEPER1_ID as u8
+    } else {
+        player_id
+    }
+}
 
 /// `GameController.LevelInfo.LEVEL_FLAG_MAX_COUNT`.
 const LEVEL_FLAG_MAX_COUNT: usize = 128;
@@ -119,6 +144,77 @@ pub enum TriggerEvent {
         player_two_id: u8,
         /// `available == 0` — создать союз, иначе разорвать.
         create: bool,
+        trigger_id: u16,
+    },
+    /// `MAKE_OBJECTIVE` (`CreatureTriggerControl.java:212-230` +
+    /// `PlayerTriggerControl.java:401-408`): `target_id` 0 = Off, 1 = Kill,
+    /// 2 = Imprison, 3 = Convert (`ObjectiveType` у Java). Хранилища
+    /// объектива на существе в порте нет (`creatures.rs`), поэтому событие —
+    /// единственный носитель; цветок `setPlayerObjective` — работа рендера.
+    MakeObjective {
+        player_id: u8,
+        target_id: u16,
+        creature_id: Option<WorldCreatureId>,
+        trigger_id: u16,
+    },
+    /// `FLASH_BUTTON` (`PlayerTriggerControl.java:373-386`): мигание кнопки
+    /// GUI (`playerService.flashButton`). Рендер-потребитель.
+    FlashButton {
+        button_type: u32,
+        target_id: u16,
+        available: bool,
+        value: u32,
+        player_id: u8,
+        trigger_id: u16,
+    },
+    /// `FOLLOW_CAMERA_PATH` (`PlayerTriggerControl.java:388-397`):
+    /// `playerService.doTransition(pathId, ActionPointToVector3f(ap), playerId)`.
+    FollowCameraPath {
+        path_id: u16,
+        action_point_id: u32,
+        /// Центр AP в тайловых координатах (`WorldUtils.ActionPointToVector3f`).
+        position: [f32; 2],
+        player_id: u8,
+        trigger_id: u16,
+    },
+    /// `ZOOM_TO_ACTION_POINT` (`PlayerTriggerControl.java:430-435` -> `zoomToAP`).
+    ZoomToActionPoint {
+        action_point_id: u32,
+        position: [f32; 2],
+        player_id: u8,
+        trigger_id: u16,
+    },
+    /// `ROTATE_AROUND_ACTION_POINT` (`PlayerTriggerControl.java:437-449`).
+    RotateAroundActionPoint {
+        action_point_id: u32,
+        position: [f32; 2],
+        relative: bool,
+        angle: u32,
+        time: u32,
+        player_id: u8,
+        trigger_id: u16,
+    },
+    /// `DISPLAY_OBJECTIVE` (`PlayerTriggerControl.java:451-458`): Java только
+    /// зумится на AP (`zoomToAP`); показ текста — TODO оригинала.
+    DisplayObjective {
+        objective_id: u32,
+        action_point_id: u32,
+        /// Центр AP, если точка найдена и хранитель не вселён.
+        position: Option<[f32; 2]>,
+        player_id: u8,
+        trigger_id: u16,
+    },
+    /// `SET_WIDESCREEN_MODE` (`PlayerTriggerControl.java:473-479`).
+    SetWidescreenMode {
+        available: bool,
+        player_id: u8,
+        trigger_id: u16,
+    },
+    /// `ZOOM_TO` (`CreatureTriggerControl.java:186-193`):
+    /// `playerService.zoomViewToEntity(entityId, playerId)`.
+    ZoomToCreature {
+        creature_id: WorldCreatureId,
+        player_id: u8,
         trigger_id: u16,
     },
 }
@@ -253,24 +349,8 @@ impl PlayerSnapshot {
         self.spells.get(&spell_id).copied().unwrap_or(false)
     }
 
-    /// Порт `PlayerStatsControl.hasPickedUp()` / `hasPickedUp(Creature)`.
-    /// `creature_id == 0` — любое существо.
-    fn has_picked_up(&self, creature_id: i16) -> bool {
-        if creature_id == 0 {
-            self.stats.has_picked_up()
-        } else {
-            self.stats.has_picked_up_creature(&creature_key(creature_id))
-        }
-    }
-
-    /// Порт `PlayerStatsControl.hasDropped()` / `hasDropped(Creature)`.
-    fn has_dropped(&self, creature_id: i16) -> bool {
-        if creature_id == 0 {
-            self.stats.has_dropped()
-        } else {
-            self.stats.has_dropped_creature(&creature_key(creature_id))
-        }
-    }
+    // `hasPickedUp`/`hasDropped` здесь нет: условия всегда false (см.
+    // `is_active`), хотя события руки продолжают писаться в статистику.
 
     /// Порт `PlayerStatsControl.hasSlapped()` / `hasSlapped(Creature)`.
     fn has_slapped(&self, creature_id: i16) -> bool {
@@ -367,6 +447,22 @@ impl TriggerSnapshot {
                 );
             }
 
+            // `PlayerRoomControl.getRoomSlabsCount()` (все типы) обходит
+            // `types` — только BUILDABLE-типы, которые были доступны
+            // игроку; Сердце (не BUILDABLE) в счёт не входит. Аппроксимация
+            // по текущему списку доступных комнат хранителя; счётчик
+            // конкретного типа от этого не зависит.
+            let available_room_ids: HashSet<u8> = world
+                .keeper(player_id)
+                .map(|keeper| {
+                    keeper
+                        .available_rooms()
+                        .iter()
+                        .filter_map(|room| u8::try_from(room.id()).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+
             // `PlayerRoomControl.getTypeCount`/`getRoomSlabsCount`/
             // `getRoomFurnitureCount`.
             for room in &world.rooms {
@@ -377,7 +473,9 @@ impl TriggerSnapshot {
                 *player.rooms.entry(room.room_id).or_insert(0) += 1;
                 *player.rooms.entry(0).or_insert(0) += 1;
                 *player.slabs.entry(room.room_id).or_insert(0) += slabs;
-                *player.slabs.entry(0).or_insert(0) += slabs;
+                if available_room_ids.contains(&room.room_id) {
+                    *player.slabs.entry(0).or_insert(0) += slabs;
+                }
 
                 let room_def = kwd
                     .rooms_by_terrain_id
@@ -826,6 +924,75 @@ impl TriggerControl {
         }
     }
 
+    /// Порт `PlayerTriggerControl.onBreach/runBreachBranch`
+    /// (`PlayerTriggerControl.java:93-126`): корень контрола игрока,
+    /// ветви с типом события запускаются напрямую; авторский фильтр
+    /// игрока на самой breach-ветви игнорируется, вложенные условия —
+    /// обычным `isActive`. Опросом эти типы всегда false.
+    #[allow(clippy::too_many_arguments)]
+    fn run_breach(
+        &mut self,
+        event_type: u32,
+        state: &mut TriggerState,
+        snapshot: &TriggerSnapshot,
+        kwd: &KwdFile,
+        world: &mut World,
+        events: &mut Vec<TriggerEvent>,
+        game_time: f64,
+    ) {
+        let branches: Vec<usize> = self.nodes[self.root].children.clone();
+        for branch in branches {
+            if let NodeKind::Generic {
+                target_type: kind, ..
+            } = self.nodes[branch].kind
+            {
+                if kind == event_type {
+                    self.run_breach_branch(
+                        branch, state, snapshot, kwd, world, events, game_time,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Порт `runBreachBranch`: `subRepeatTimes`, действия (с отсоединением
+    /// при неповторяемости), вложенные активные условия рекурсивно, пустая
+    /// ветвь отсоединяется от родителя.
+    #[allow(clippy::too_many_arguments)]
+    fn run_breach_branch(
+        &mut self,
+        branch: usize,
+        state: &mut TriggerState,
+        snapshot: &TriggerSnapshot,
+        kwd: &KwdFile,
+        world: &mut World,
+        events: &mut Vec<TriggerEvent>,
+        game_time: f64,
+    ) {
+        self.nodes[branch].sub_repeat_times();
+        let children = self.nodes[branch].children.clone();
+        for child in children {
+            match self.nodes[child].kind {
+                NodeKind::Action { .. } => {
+                    self.do_action(child, state, snapshot, kwd, world, events);
+                    if !self.nodes[branch].is_repeatable() {
+                        self.detach_child(branch, child);
+                    }
+                }
+                NodeKind::Generic { .. } => {
+                    if self.is_active(child, state, snapshot, game_time, kwd, world) {
+                        self.run_breach_branch(
+                            child, state, snapshot, kwd, world, events, game_time,
+                        );
+                    }
+                }
+            }
+        }
+        if self.nodes[branch].children.is_empty() {
+            self.detach_from_parent(branch);
+        }
+    }
+
     /// Порт `TriggerControl.isActive` (`TriggerControl.java:140-200`) и
     /// `PlayerTriggerControl.isActive` (`:128-327`).
     fn is_active(
@@ -878,7 +1045,8 @@ impl TriggerControl {
                     let value = if is_value {
                         data_u32(data, "value") as i32
                     } else {
-                        let other_id = data_u16(data, "playerId") as u8;
+                        // `getCreaturesCount(otherId)` -> KEEPER1 при 0.
+                        let other_id = player_id_or_keeper1(data_u16(data, "playerId") as u8);
                         snapshot
                             .player(other_id)
                             .map_or(0, |p| p.creatures_count(creature_id))
@@ -898,7 +1066,7 @@ impl TriggerControl {
                     let value = if is_value {
                         data_u32(data, "value") as i32
                     } else {
-                        let other_id = data_u16(data, "playerId") as u8;
+                        let other_id = player_id_or_keeper1(data_u16(data, "playerId") as u8);
                         snapshot
                             .player(other_id)
                             .map_or(0, |p| p.slab_count(room_id))
@@ -912,7 +1080,7 @@ impl TriggerControl {
                     let value = if is_value {
                         data_u32(data, "value") as i32
                     } else {
-                        let other_id = data_u16(data, "playerId") as u8;
+                        let other_id = player_id_or_keeper1(data_u16(data, "playerId") as u8);
                         snapshot
                             .player(other_id)
                             .map_or(0, |p| p.room_count(room_id))
@@ -947,7 +1115,8 @@ impl TriggerControl {
                     let value = if is_value {
                         data_u32(data, "value") as i32
                     } else {
-                        let other_id = data_u16(data, "playerId") as u8;
+                        // `getPlayer(otherId)`: 0 — KEEPER1.
+                        let other_id = player_id_or_keeper1(data_u16(data, "playerId") as u8);
                         snapshot.player(other_id).map_or(0, |p| current(p))
                     };
                     return compare(target, comparison, value);
@@ -969,23 +1138,19 @@ impl TriggerControl {
                 }
                 // `PlayerTriggerControl.java:252-255`: события раздаются
                 // `onEnemyBreached`/`onDungeonBreached`, а не опросом.
-                // TODO(Java PlayerTriggerControl.java:93-126): в порте нет
-                // `GameEventType` для breach'ей и нет публичной подписки:
-                // поля `World.on_dungeon_breach`/`on_enemy_breach` приватны,
-                // сеттеров у `World` нет.
+                // Регистрация колбэков и запуск ветвей — в
+                // `TriggerSystem::register_breach_callbacks`/`run_breach`;
+                // опросом условие всегда false, как в Java.
                 target_type::PLAYER_DUNGEON_BREACHED
                 | target_type::PLAYER_ENEMY_BREACHED => return false,
-                // `PlayerTriggerControl.java:257-267`: `hasPickedUp[Creature]`
-                // из `PlayerStatsControl` (пополняется `take_hand_creature_at`).
-                target_type::PLAYER_CREATURE_PICKED_UP => {
-                    let creature_id = data_u16(data, "creatureId") as i16;
-                    return player.is_some_and(|p| p.has_picked_up(creature_id));
-                }
-                // `PlayerTriggerControl.java:269-279`: `hasDropped[Creature]`.
-                target_type::PLAYER_CREATURE_DROPPED => {
-                    let creature_id = data_u16(data, "creatureId") as i16;
-                    return player.is_some_and(|p| p.has_dropped(creature_id));
-                }
+                // `PlayerTriggerControl.java:257-279` читает `PlayerStatsControl`,
+                // но в вендорном Java `creaturePickedUp`/`creatureDropped`
+                // никто не вызывает (только `creatureSlapped` из
+                // `SlapSystem.java:196`): карты поднятий/сбросов всегда пусты,
+                // условие эффективно всегда false. Запись статистики в порте
+                // сохранена (безвредна), условие — false.
+                target_type::PLAYER_CREATURE_PICKED_UP
+                | target_type::PLAYER_CREATURE_DROPPED => return false,
                 // `PlayerTriggerControl.java:281-291`: `hasSlapped[Creature]`.
                 target_type::PLAYER_CREATURE_SLAPPED => {
                     let creature_id = data_u16(data, "creatureId") as i16;
@@ -1007,11 +1172,11 @@ impl TriggerControl {
                 target_type::PLAYER_SLAPS
                 | target_type::PLAYER_CREATURES_GROUPED
                 | target_type::PLAYER_CREATURES_DYING => return false,
-                // `PlayerTriggerControl.java:312-316`: GUI-переходов в
-                // офлайн-мире нет.
-                target_type::GUI_TRANSITION_ENDS | target_type::GUI_BUTTON_PRESSED => {
-                    return false
-                }
+                // `PlayerTriggerControl.java:312-313`: `!isInTransition()`;
+                // GUI-переходов в офлайн-мире нет, поэтому всегда true.
+                target_type::GUI_TRANSITION_ENDS => return true,
+                // `PlayerTriggerControl.java:315-316`.
+                target_type::GUI_BUTTON_PRESSED => return false,
                 _ => {}
             }
         }
@@ -1102,10 +1267,11 @@ impl TriggerControl {
                     target_type::CREATURE_TORTURED => {
                         Some(creature.is_some_and(|c| c.is_tortured()))
                     }
-                    // `:84-90`: жив и владелец не совпадает с игроком контрола.
+                    // `:84-90`: жив и `getOwnerId()` не совпадает с игроком
+                    // контрола (не `sideId` с Tempcoat).
                     target_type::CREATURE_CONVERTED => Some(creature.is_some_and(|c| {
                         c.condition != CreatureCondition::Dead
-                            && c.side_id() != player_id.unwrap_or(c.owner_id)
+                            && c.owner_id != player_id.unwrap_or(c.owner_id)
                     })),
                     // `:91-96`: `isClaimed()` — владелец не нейтральный.
                     target_type::CREATURE_CLAIMED => Some(
@@ -1116,10 +1282,10 @@ impl TriggerControl {
                     | target_type::CREATURE_AFRAID
                     | target_type::CREATURE_STEALS
                     | target_type::CREATURE_LEAVES => Some(false),
-                    // TODO(Java CreatureTriggerControl.java:107-112): STUNNED —
-                    // состояние `CreatureState.STUNNED`; в порте нет FSM,
-                    // ближайшее (`fall_recovery`) не эквивалентно.
-                    target_type::CREATURE_STUNNED => Some(false),
+                    // `:107-112`: `isStunned()` — состояние `AiState::Stunned`.
+                    target_type::CREATURE_STUNNED => {
+                        Some(creature.is_some_and(|c| c.ai_state() == Some(AiState::Stunned)))
+                    }
                     // `:113-118`: `isUnconscious()`.
                     target_type::CREATURE_DYING => Some(
                         creature.is_some_and(|c| c.condition == CreatureCondition::Unconscious),
@@ -1159,9 +1325,11 @@ impl TriggerControl {
                     target_type::CREATURE_HUNGER_SATED => Some(creature.is_some_and(|c| {
                         !Self::creature_is_hungry(c, kwd, game_time)
                     })),
-                    // TODO(Java CreatureTriggerControl.java:140-145): компонент
-                    // `PortalGem` в мире не перенесён.
-                    target_type::CREATURE_PICKS_UP_PORTAL_GEM => Some(false),
+                    // `:140-145`: `isPortalGemInPosession()` — в порте набор
+                    // `World::portal_gem_creatures` (действие `ATTACH_PORTAL_GEM`).
+                    target_type::CREATURE_PICKS_UP_PORTAL_GEM => {
+                        Some(world.portal_gem_creatures.contains(&id))
+                    }
                     // `:146-147`: `isSacked()` нет в Java.
                     target_type::CREATURE_SACKED => Some(false),
                     // `:148-153`: `isPickedUp()`.
@@ -1178,14 +1346,9 @@ impl TriggerControl {
                 })),
                 _ => None,
             },
-            // `ObjectTriggerControl.java:47-60`: Java всегда false. Данные
-            // позволяют определить «объект захвачен» — владелец не нейтральный.
-            TriggerInstance::Object(id) => match condition {
-                target_type::OBJECT_CLAIMED => Some(
-                    world
-                        .object(id)
-                        .is_some_and(|object| object.owner_id != NEUTRAL_PLAYER_ID),
-                ),
+            // `ObjectTriggerControl.java:47-60`: Java безусловно false.
+            TriggerInstance::Object(_) => match condition {
+                target_type::OBJECT_CLAIMED => Some(false),
                 _ => None,
             },
             TriggerInstance::ActionPoint(index) => {
@@ -1290,42 +1453,9 @@ impl TriggerControl {
     ) -> Option<bool> {
         let ap = world.action_point(index)?;
         match condition {
-            // `:65-91`: существа на тайлах AP. Java безусловно возвращает
-            // false; здесь сравнение реального счётчика с `value`.
-            target_type::AP_CONGREGATE_IN => {
-                let player_id = data_u16(data, "playerId") as u8;
-                let target_id = data_u16(data, "targetId") as i16;
-                let target_type = data_u16(data, "targetType") as u8;
-                match target_type {
-                    0 | 3 => {
-                        let mut count = 0i32;
-                        for (_, creature) in world.creatures() {
-                            if player_id != 0 && creature.owner_id != player_id {
-                                continue;
-                            }
-                            if target_id != 0 && creature.creature_id != target_id {
-                                continue;
-                            }
-                            let position = creature.position();
-                            let Some((x, y)) = position_tile([position[0], position[2]]) else {
-                                continue;
-                            };
-                            if ap_contains(ap, x, y) {
-                                count += 1;
-                            }
-                        }
-                        Some(compare(
-                            count,
-                            comparison,
-                            data_u32(data, "value") as i32,
-                        ))
-                    }
-                    // TODO(Java ActionPointTriggerControl.java:85-86):
-                    // targetType 6 (Object) не обрабатывается.
-                    6 => Some(false),
-                    _ => Some(false),
-                }
-            }
+            // `:65-91`: Java считает существа на тайлах AP, но безусловно
+            // возвращает false в конце ветки — паритета ради только false.
+            target_type::AP_CONGREGATE_IN => Some(false),
             // `:93-109`: Java возвращает false.
             target_type::AP_POSESSED_CREATURE_ENTERS => Some(false),
             // `:110-125`: число тайлов AP, принадлежащих игроку.
@@ -1447,32 +1577,57 @@ impl TriggerControl {
                     // Java: `logger.warning("Only level time limit supported!")`.
                 }
             }
+            // Обработчики `PlayerTriggerControl` действуют и в
+            // creature/door/object деревьях (те наследуют PlayerTriggerControl
+            // через AbstractThingTriggerControl), но не в уровневом/AP/party
+            // (`TriggerControl` default — warning/no-op). В порте это
+            // `player_id.is_some()`.
             action_type::DISPLAY_TEXT_STRING => {
                 // `PlayerTriggerControl.java:484-489`.
-                events.push(TriggerEvent::DisplayTextString {
-                    text_id: data_u32(&data, "textId"),
-                    trigger_id,
-                });
+                if self.player_id.is_some() {
+                    events.push(TriggerEvent::DisplayTextString {
+                        text_id: data_u32(&data, "textId"),
+                        trigger_id,
+                    });
+                }
             }
             action_type::PLAY_SPEECH => {
                 // `PlayerTriggerControl.java:473-482`: `showText = text == 0`.
-                events.push(TriggerEvent::PlaySpeech {
-                    speech_id: data_u32(&data, "speechId"),
-                    show_text: data_u32(&data, "text") == 0,
-                    introduction: data_u32(&data, "introduction") != 0,
-                    path_id: data_u16(&data, "pathId"),
-                    trigger_id,
-                });
+                if self.player_id.is_some() {
+                    events.push(TriggerEvent::PlaySpeech {
+                        speech_id: data_u32(&data, "speechId"),
+                        show_text: data_u32(&data, "text") == 0,
+                        introduction: data_u32(&data, "introduction") != 0,
+                        path_id: data_u16(&data, "pathId"),
+                        trigger_id,
+                    });
+                }
             }
             action_type::SET_OBJECTIVE => {
-                // `CreatureTriggerControl.java:195-208`: в каркасе нет
-                // существа-получателя, поэтому действие наблюдаемое.
-                events.push(TriggerEvent::SetObjective {
-                    player_id: data_u32(&data, "playerId") as u8,
-                    job_type: data_u32(&data, "type") as u8,
-                    action_point_id: data_u32(&data, "actionPointId"),
-                    trigger_id,
-                });
+                // `CreatureTriggerControl.java:195-208`: цель AP пишется при
+                // `apId != 0`, цель игрока — всегда; в порте одно поле
+                // `hero_objective_target` читается по виду задачи, как при
+                // загрузке (`good_creature_objective_target`).
+                if let Some(TriggerInstance::Creature(id)) = self.instance {
+                    let player_id = data_u32(&data, "playerId") as u8;
+                    let job_type = data_u32(&data, "type") as u8;
+                    let ap_id = data_u32(&data, "actionPointId");
+                    if let Some(creature) = world.creature_mut(id) {
+                        creature.hero_objective_kind = job_type;
+                        creature.hero_objective_target =
+                            if job_type == objective::SEND_TO_ACTION_POINT {
+                                ap_id as i32
+                            } else {
+                                i32::from(player_id)
+                            };
+                    }
+                    events.push(TriggerEvent::SetObjective {
+                        player_id,
+                        job_type,
+                        action_point_id: ap_id,
+                        trigger_id,
+                    });
+                }
             }
             action_type::ALTER_TERRAIN_TYPE => {
                 // `TriggerControl.java:299-305`: Java вычитает 1 из позиции
@@ -1517,7 +1672,8 @@ impl TriggerControl {
                     events.push(TriggerEvent::ShowHealthFlower {
                         creature_id: id,
                         value: data_u32(&data, "value"),
-                        player_id: self.player_id.unwrap_or(0),
+                        // `getPlayer().getId()`: 0 -> KEEPER1.
+                        player_id: player_id_or_keeper1(self.player_id.unwrap_or(0)),
                         trigger_id,
                     });
                 }
@@ -1531,13 +1687,30 @@ impl TriggerControl {
                 // `CreatureTriggerControl.java:178-179`: пустое ветвление Java.
             }
             action_type::SET_ALLIANCE => {
-                // `TriggerControl.java:288-297`: 0 = Create, !0 = Break.
-                // В `World` нет публичного доступа к `&mut Keeper`, поэтому
-                // действие остаётся наблюдаемым: `gameController.createAlliance`.
+                // `TriggerControl.java:288-297`: 0 = Create, !0 = Break ->
+                // `gameController.create/breakAlliance` (`GameController.java:405-427`):
+                // союз ставится/рвётся на обоих хранителях сразу.
+                let player_one_id = data_u32(&data, "playerOneId") as u8;
+                let player_two_id = data_u32(&data, "playerTwoId") as u8;
+                let create = data_u32(&data, "available") == 0;
+                if let Some(keeper) = world.keeper_mut(player_one_id) {
+                    if create {
+                        keeper.create_alliance(i16::from(player_two_id));
+                    } else {
+                        keeper.break_alliance(i16::from(player_two_id));
+                    }
+                }
+                if let Some(keeper) = world.keeper_mut(player_two_id) {
+                    if create {
+                        keeper.create_alliance(i16::from(player_one_id));
+                    } else {
+                        keeper.break_alliance(i16::from(player_one_id));
+                    }
+                }
                 events.push(TriggerEvent::SetAlliance {
-                    player_one_id: data_u32(&data, "playerOneId") as u8,
-                    player_two_id: data_u32(&data, "playerTwoId") as u8,
-                    create: data_u32(&data, "available") == 0,
+                    player_one_id,
+                    player_two_id,
+                    create,
                     trigger_id,
                 });
             }
@@ -1579,24 +1752,27 @@ impl TriggerControl {
                     world.spawn_creature(kwd, creature_id, player_id, [x as f32, y as f32], level);
                 }
             }
-            // `TriggerControl.java:279-286`: партия из `kwd.things` по
-            // `partyId` (значение как есть — ключ карты `heroParties` в
-            // Java), спавн в центре action point `actionPointId`
-            // (`WorldUtils.ActionPointToVector2f`). Без такой точки —
-            // позиции членов вещи (отклонение: Java без AP не спавнит).
+            // `TriggerControl.java:279-286`: без action point Java не спавнит
+            // ничего (`getActionPoint` вернул null) — запасных позиций членов
+            // нет. Центр — целочисленное `(start + end) / 2` (задание аудита;
+            // Java `WorldUtils.ActionPointToVector2f` делит float'ом, что для
+            // чётных сумм совпадает).
             action_type::CREATE_HERO_PARTY => {
                 let party_id = data_u32(&data, "partyId");
                 let action_point_id = data_u32(&data, "actionPointId");
-                let spawn_position = world
+                let Some(spawn_position) = world
                     .action_points()
                     .iter()
                     .find(|ap| u32::from(ap.id) == action_point_id)
                     .map(|ap| {
                         [
-                            (ap.start_x + ap.end_x) as f32 / 2.0,
-                            (ap.start_y + ap.end_y) as f32 / 2.0,
+                            ((ap.start_x + ap.end_x) / 2) as f32,
+                            ((ap.start_y + ap.end_y) / 2) as f32,
                         ]
-                    });
+                    })
+                else {
+                    return;
+                };
                 if let Some(party) = kwd.things.as_ref().and_then(|things| {
                     things.iter().find_map(|thing| match thing {
                         Thing::HeroParty(party) if u32::from(party.id) == party_id => {
@@ -1605,7 +1781,7 @@ impl TriggerControl {
                         _ => None,
                     })
                 }) {
-                    world.spawn_hero_party_at(kwd, party, spawn_position);
+                    world.spawn_hero_party_at(kwd, party, Some(spawn_position));
                 }
             }
             // `TriggerControl.java:217-240`: `MAKE` (`MakeType`:
@@ -1616,7 +1792,8 @@ impl TriggerControl {
                 use ok_assets::kwd::catalog::room_flag;
 
                 let available = data_u32(&data, "available") != 0;
-                let player_id = data_u32(&data, "playerId") as u8;
+                // `getPlayerController(playerId)`: 0 — KEEPER1.
+                let player_id = player_id_or_keeper1(data_u32(&data, "playerId") as u8);
                 let target_id = data_u16(&data, "targetId") as i16;
                 match data_u32(&data, "type") {
                     1 => {
@@ -1691,14 +1868,191 @@ impl TriggerControl {
             }
             // `PlayerTriggerControl.java:307-311`: ветка пуста в самом Java.
             action_type::COLLAPSE_HERO_GATE => {}
-            // TODO(Java TriggerControl.java:317-321): `TOGGLE_EFFECT_GENERATOR`
-            // (`gameController.setEffectGeneratorEnabled`) — генераторов
-            // эффектов в `World` нет.
-            action_type::TOGGLE_EFFECT_GENERATOR => {}
-            // TODO(Java CreatureTriggerControl.java:158-161):
-            // `ATTACH_PORTAL_GEM` (`instanceControl.attachPortalGem`) —
-            // компонента `PortalGem` у `WorldCreature` нет.
-            action_type::ATTACH_PORTAL_GEM => {}
+            // `TriggerControl.java:317-321`: `gameController
+            // .setEffectGeneratorEnabled(generatorId, available == 1)`.
+            // Реестра генераторов в порте нет: хранится общий флаг мира
+            // (`World::effect_generators_enabled`), `generatorId` не читается.
+            action_type::TOGGLE_EFFECT_GENERATOR => {
+                world.effect_generators_enabled = data_u32(&data, "available") == 1;
+            }
+            // `CreatureTriggerControl.java:158-161`: `attachPortalGem` на
+            // привязанном существе; в порте — набор `World::portal_gem_creatures`.
+            action_type::ATTACH_PORTAL_GEM => {
+                if let Some(TriggerInstance::Creature(id)) = self.instance {
+                    world.portal_gem_creatures.insert(id);
+                }
+            }
+            // `PlayerTriggerControl.java:339-345`: `endGame(playerId, win)` —
+            // результат фиксируется один раз (`Keeper::claim_result_with`),
+            // первый выигрывает; вывод — `World::game_result`. В Java
+            // обработчик живёт в PlayerTriggerControl и наследуется
+            // creature/door/object деревьями, но не уровнем/AP/party.
+            action_type::WIN_GAME | action_type::LOSE_GAME => {
+                if let Some(player_id) = self.player_id {
+                    if let Some(keeper) = world.keeper_mut(player_id) {
+                        keeper.claim_result_with(action == action_type::WIN_GAME);
+                    }
+                }
+            }
+            // `CreatureTriggerControl.java:212-230` (targetId: 0 = Off,
+            // 1 = Kill, 2 = Imprison, 3 = Convert) + `PlayerTriggerControl
+            // .java:401-408` (`makeObjectiveOff` — пустой TODO оригинала).
+            // Поля объектива на существе в `creatures.rs` нет, поэтому только
+            // событие; потребителю (цветок) нужен рендер-батч.
+            action_type::MAKE_OBJECTIVE => {
+                if let Some(player_id) = self.player_id {
+                    events.push(TriggerEvent::MakeObjective {
+                        player_id,
+                        target_id: data_u16(&data, "targetId"),
+                        creature_id: match self.instance {
+                            Some(TriggerInstance::Creature(id)) => Some(id),
+                            _ => None,
+                        },
+                        trigger_id,
+                    });
+                }
+            }
+            // Камера/GUI (`PlayerTriggerControl.java:373-479`): мировая часть
+            // (flash/reveal тайлов AP) выполняется сразу, остальное — события
+            // для рендер-батча. Владение (`is_possession`) подавляет камеру,
+            // как в Java (`followCameraPath`/`rotate...`/`zoomToAP`/
+            // `setWidescreenMode`/`ZOOM_TO`).
+            action_type::FLASH_BUTTON => {
+                if let Some(player_id) = self.player_id {
+                    events.push(TriggerEvent::FlashButton {
+                        button_type: data_u32(&data, "type"),
+                        target_id: data_u16(&data, "targetId"),
+                        available: data_u32(&data, "available") != 0,
+                        value: data_u32(&data, "value"),
+                        player_id,
+                        trigger_id,
+                    });
+                }
+            }
+            action_type::FLASH_ACTION_POINT => {
+                if let Some(player_id) = self.player_id {
+                    if let Some((_, points)) =
+                        action_point_context(world, data_u32(&data, "actionPointId"))
+                    {
+                        let flashing = data_u32(&data, "available") != 0;
+                        for (x, y) in points {
+                            if let Some(tile) = world.tile_mut(x, y) {
+                                tile.set_flashed(flashing, player_id);
+                            }
+                        }
+                    }
+                }
+            }
+            action_type::REVEAL_ACTION_POINT => {
+                if let Some(_player_id) = self.player_id {
+                    if let Some((_, points)) =
+                        action_point_context(world, data_u32(&data, "actionPointId"))
+                    {
+                        // `available == 0` — Reveal, иначе Conceal.
+                        let reveal = data_u32(&data, "available") == 0;
+                        if let Some(fog) = world.fog_of_war_mut() {
+                            fog.reveal_script_tiles(&points, reveal);
+                        }
+                    }
+                }
+            }
+            action_type::FOLLOW_CAMERA_PATH => {
+                if let Some(player_id) = self.player_id {
+                    if !keeper_is_possessing(world, player_id) {
+                        if let Some((position, _)) =
+                            action_point_context(world, data_u32(&data, "actionPointId"))
+                        {
+                            events.push(TriggerEvent::FollowCameraPath {
+                                path_id: data_u16(&data, "pathId"),
+                                action_point_id: data_u32(&data, "actionPointId"),
+                                position,
+                                player_id,
+                                trigger_id,
+                            });
+                        }
+                    }
+                }
+            }
+            action_type::ZOOM_TO_ACTION_POINT => {
+                if let Some(player_id) = self.player_id {
+                    if !keeper_is_possessing(world, player_id) {
+                        // Java `zoomToAP` читает `targetId`, не `actionPointId`.
+                        let action_point_id = u32::from(data_u16(&data, "targetId"));
+                        if action_point_id != 0 {
+                            if let Some((position, _)) =
+                                action_point_context(world, action_point_id)
+                            {
+                                events.push(TriggerEvent::ZoomToActionPoint {
+                                    action_point_id,
+                                    position,
+                                    player_id,
+                                    trigger_id,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            action_type::ROTATE_AROUND_ACTION_POINT => {
+                if let Some(player_id) = self.player_id {
+                    if !keeper_is_possessing(world, player_id) {
+                        if let Some((position, _)) =
+                            action_point_context(world, data_u32(&data, "actionPointId"))
+                        {
+                            events.push(TriggerEvent::RotateAroundActionPoint {
+                                action_point_id: data_u32(&data, "actionPointId"),
+                                position,
+                                relative: data_u32(&data, "available") == 0,
+                                angle: data_u32(&data, "angle"),
+                                time: data_u32(&data, "time"),
+                                player_id,
+                                trigger_id,
+                            });
+                        }
+                    }
+                }
+            }
+            action_type::DISPLAY_OBJECTIVE => {
+                if let Some(player_id) = self.player_id {
+                    let action_point_id = data_u32(&data, "actionPointId");
+                    let position = if keeper_is_possessing(world, player_id) {
+                        None
+                    } else {
+                        action_point_context(world, action_point_id)
+                            .map(|(position, _)| position)
+                    };
+                    events.push(TriggerEvent::DisplayObjective {
+                        objective_id: data_u32(&data, "objectiveId"),
+                        action_point_id,
+                        position,
+                        player_id,
+                        trigger_id,
+                    });
+                }
+            }
+            action_type::SET_WIDESCREEN_MODE => {
+                if let Some(player_id) = self.player_id {
+                    if !keeper_is_possessing(world, player_id) {
+                        events.push(TriggerEvent::SetWidescreenMode {
+                            available: data_u32(&data, "available") != 0,
+                            player_id,
+                            trigger_id,
+                        });
+                    }
+                }
+            }
+            action_type::ZOOM_TO => {
+                if let Some(TriggerInstance::Creature(id)) = self.instance {
+                    let player_id = player_id_or_keeper1(self.player_id.unwrap_or(0));
+                    if !keeper_is_possessing(world, player_id) {
+                        events.push(TriggerEvent::ZoomToCreature {
+                            creature_id: id,
+                            player_id,
+                            trigger_id,
+                        });
+                    }
+                }
+            }
             // `PlayerTriggerControl.java:340-343`: в Java пусто
             // (`value` 0 = Off), no-op — паритет.
             action_type::SET_SLAPS_LIMIT => {
@@ -1708,9 +2062,9 @@ impl TriggerControl {
                 // TODO(Java TriggerControl.java:202-354,
                 // PlayerTriggerControl.java:339-511,
                 // CreatureTriggerControl.java:152-239): прочие действия
-                // требуют API камеры/GUI (`ZOOM_TO`,
-                // `ZOOM_TO_ACTION_POINT`, `FOLLOW_CAMERA_PATH`, ...),
-                // которого в офлайн-`World` нет.
+                // (`SEND_TO_AP`, `INFORMATION`, `SET_MUSIC_LEVEL`, ...)
+                // в Java пустые или требуют подсистем, которых в офлайн-
+                // `World` нет.
                 let _ = (other, trigger_id);
             }
         }
@@ -1744,10 +2098,37 @@ fn data_u16(data: &UserData, key: &str) -> u16 {
     data_u32(data, key) as u16
 }
 
-/// Принадлежит ли тайл прямоугольнику AP (включительно, как циклы Java).
-fn ap_contains(ap: &WorldActionPoint, x: u16, y: u16) -> bool {
-    let (x, y) = (i32::from(x), i32::from(y));
-    x >= ap.start_x && x <= ap.end_x && y >= ap.start_y && y <= ap.end_y
+/// Контекст AP для камерных действий: центр (`WorldUtils
+/// .ActionPointToVector2f`, float) и тайлы на карте (как циклы Java).
+fn action_point_context(
+    world: &World,
+    action_point_id: u32,
+) -> Option<([f32; 2], Vec<(u16, u16)>)> {
+    let ap = world
+        .action_points()
+        .iter()
+        .find(|ap| u32::from(ap.id) == action_point_id)?;
+    let centre = [
+        (ap.start_x + ap.end_x) as f32 / 2.0,
+        (ap.start_y + ap.end_y) as f32 / 2.0,
+    ];
+    let mut points = Vec::new();
+    for x in ap.start_x..=ap.end_x {
+        for y in ap.start_y..=ap.end_y {
+            if let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) {
+                if world.tile(x, y).is_some() {
+                    points.push((x, y));
+                }
+            }
+        }
+    }
+    Some((centre, points))
+}
+
+/// `PlayerTriggerControl.isPossessing`: хранитель вселён в существо —
+/// камера не двигается (DKII).
+fn keeper_is_possessing(world: &World, player_id: u8) -> bool {
+    world.keeper(player_id).is_some_and(Keeper::is_possession)
 }
 
 /// Тайлы прямоугольника AP, существующие на карте.
@@ -1851,8 +2232,15 @@ impl GameEventListener for HandEventRecorder {
 #[derive(Debug, Default)]
 pub struct TriggerSystem {
     state: TriggerState,
-    /// Уровневый и игроковые `TriggerControl`.
-    controls: Vec<TriggerControl>,
+    /// Уровневый `TriggerControl` (`GameController.triggerControl`):
+    /// тикает первым, до контроллеров экземпляров и игроков.
+    level_control: Option<TriggerControl>,
+    /// Игроковые `PlayerTriggerControl` (`PlayerTriggerLogicController`):
+    /// тикают последними.
+    player_controls: Vec<TriggerControl>,
+    /// Очередь breach-событий из колбэков `World` (см.
+    /// `register_breach_callbacks`): `(target_type, player_id)`.
+    breach_queue: Arc<Mutex<Vec<(u32, u8)>>>,
     /// Контролы, привязанные к экземплярам (`Thing.*.trigger_id`).
     instance_controls: Vec<TriggerControl>,
     /// Ключ `(тип экземпляра, triggerId)` → индекс в `instance_controls`.
@@ -1892,6 +2280,11 @@ impl TriggerSystem {
             self.loaded = true;
             self.load(kwd, world);
         }
+        // Тот же `TriggerSystem` с новым экземпляром `World` (тесты,
+        // переиспользование) — колбэки перерегистрируются.
+        if !world.has_breach_callbacks() {
+            self.register_breach_callbacks(world);
+        }
         self.state.tick(tpf);
 
         // Без деревьев триггеров условия никто не читает: не строим снимок
@@ -1915,14 +2308,88 @@ impl TriggerSystem {
         }
         self.drain_hand_events(world);
 
+        // Breach-ветви, накопленные колбэками во время мировой логики,
+        // запускаются до снимка и опроса контроллеров (в Java они бегут
+        // синхронно внутри `damageTile`, посреди такта — в порте
+        // `TriggerSystem` отделен от `World`, поэтому очередь разбирается
+        // здесь; порядок dungeon->enemy сохранён FIFO).
+        self.drain_breach_events(kwd, world, game_time);
+
         let snapshot = TriggerSnapshot::capture(kwd, world, &self.hand_stats);
         let state = &mut self.state;
         let events = &mut self.events;
-        for control in &mut self.controls {
+        // Порядок `GameController.processTick` (`GameController.java:305-311`):
+        // уровень, затем Party, Creature, Object, Door, ActionPoint,
+        // игроковые контролы (`PlayerTriggerLogicController` в списке последним).
+        if let Some(level) = &mut self.level_control {
+            level.update(state, game_time, &snapshot, kwd, world, events);
+        }
+        for kind in [
+            TriggerInstanceKind::HeroParty,
+            TriggerInstanceKind::Creature,
+            TriggerInstanceKind::Object,
+            TriggerInstanceKind::Door,
+            TriggerInstanceKind::ActionPoint,
+        ] {
+            for control in &mut self.instance_controls {
+                if control.instance.is_some_and(|instance| instance.kind() == kind) {
+                    control.update(state, game_time, &snapshot, kwd, world, events);
+                }
+            }
+        }
+        for control in &mut self.player_controls {
             control.update(state, game_time, &snapshot, kwd, world, events);
         }
-        for control in &mut self.instance_controls {
-            control.update(state, game_time, &snapshot, kwd, world, events);
+    }
+
+    /// Регистрация breach-колбэков в `World` (`PlayerTriggerLogicController
+    /// .onEnemyBreached/onDungeonBreached`): колбэк кладёт событие в очередь
+    /// (`World` вызывает его из `damage_tile` с одним `player_id` — без
+    /// `World`/`KwdFile`, поэтому сами ветви запускает `drain_breach_events`).
+    fn register_breach_callbacks(&self, world: &mut World) {
+        let dungeon_queue = Arc::clone(&self.breach_queue);
+        let enemy_queue = Arc::clone(&self.breach_queue);
+        world.set_breach_callbacks(
+            Some(Box::new(move |player_id| {
+                dungeon_queue
+                    .lock()
+                    .expect("breach queue mutex poisoned")
+                    .push((target_type::PLAYER_DUNGEON_BREACHED, player_id));
+            })),
+            Some(Box::new(move |player_id| {
+                enemy_queue
+                    .lock()
+                    .expect("breach queue mutex poisoned")
+                    .push((target_type::PLAYER_ENEMY_BREACHED, player_id));
+            })),
+        );
+    }
+
+    /// Разобрать очередь breach-событий: для каждого — контрол игрока,
+    /// которому принадлежит событие (`PlayerTriggerLogicController` роутит
+    /// по `getPlayerId`), ветви запускает `TriggerControl::run_breach`.
+    fn drain_breach_events(&mut self, kwd: &KwdFile, world: &mut World, game_time: f64) {
+        let pending: Vec<(u32, u8)> = {
+            let mut queue = self
+                .breach_queue
+                .lock()
+                .expect("breach queue mutex poisoned");
+            std::mem::take(&mut *queue)
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let snapshot = TriggerSnapshot::capture(kwd, world, &self.hand_stats);
+        let state = &mut self.state;
+        let events = &mut self.events;
+        for (event_type, player_id) in pending {
+            for control in &mut self.player_controls {
+                if control.player_id == Some(player_id) && control.instance.is_none() {
+                    control.run_breach(
+                        event_type, state, &snapshot, kwd, world, events, game_time,
+                    );
+                }
+            }
         }
     }
 
@@ -1956,16 +2423,15 @@ impl TriggerSystem {
         }
     }
 
-    fn load(&mut self, kwd: &KwdFile, world: &World) {
+    fn load(&mut self, kwd: &KwdFile, world: &mut World) {
         let Some(triggers) = kwd.triggers.as_ref() else {
             return;
         };
         self.has_triggers = !triggers.is_empty();
         // Уровневый `TriggerControl` создаётся первым (`GameController.java:179-182`).
         if let Some(level) = kwd.level.as_ref() {
-            if let Some(control) = TriggerControl::load(triggers, level.trigger_id, None) {
-                self.controls.push(control);
-            }
+            self.level_control =
+                TriggerControl::load(triggers, level.trigger_id, None);
         }
         // `PlayerTriggerLogicController`: по `Player.triggerId` участников.
         let mut ids: Vec<u8> = world.players.iter().copied().collect();
@@ -1977,10 +2443,11 @@ impl TriggerSystem {
                 .and_then(|players| players.get(&id))
                 .map_or(0, |player| player.trigger_id);
             if let Some(control) = TriggerControl::load(triggers, trigger_id, Some(id)) {
-                self.controls.push(control);
+                self.player_controls.push(control);
             }
         }
         self.load_instance_controls(triggers, world, false);
+        self.register_breach_callbacks(world);
     }
 
     /// Создать контролы для всех экземпляров, загруженных из `Thing.*`.
@@ -1991,22 +2458,50 @@ impl TriggerSystem {
         world: &World,
         only_new: bool,
     ) {
-        // `CreatureTriggerLogicController`: `Thing.*Creature.trigger_id`.
-        for (id, creature) in world.creatures() {
-            let Some(trigger_id) = creature.trigger_id else {
-                continue;
-            };
-            let instance = TriggerInstance::Creature(id);
-            if only_new && self.bound_instances.contains(&instance) {
-                continue;
+        // `CreatureTriggerLogicController.initTriggers`
+        // (`CreatureTriggerLogicController.java:52-81`): контролы создаются
+        // по категориям Good -> Keeper -> Neutral -> члены HeroParty, и
+        // `put` на тот же `triggerId` перезаписывает предыдущий — финальная
+        // привязка контрола (игрок и экземпляр) считается последней категорией.
+        // Порядок загрузки существ мира при этом не меняется: категории лишь
+        // переупорядочивают регистрацию.
+        let creatures: Vec<(WorldCreatureId, u8, i32, Option<u16>)> = world
+            .creatures()
+            .map(|(id, creature)| {
+                (
+                    id,
+                    creature.owner_id,
+                    creature.hero_party_id(),
+                    creature.trigger_id,
+                )
+            })
+            .collect();
+        let categories: [fn(u8, i32) -> bool; 4] = [
+            |owner, party| owner == GOOD_PLAYER_ID as u8 && party == 0,
+            |owner, party| owner >= KEEPER1_ID as u8 && party == 0,
+            |owner, party| owner == NEUTRAL_PLAYER_ID && party == 0,
+            |_, party| party != 0,
+        ];
+        for in_category in categories {
+            for &(id, owner_id, party_id, trigger_id) in &creatures {
+                if !in_category(owner_id, party_id) {
+                    continue;
+                }
+                let Some(trigger_id) = trigger_id else {
+                    continue;
+                };
+                let instance = TriggerInstance::Creature(id);
+                if only_new && self.bound_instances.contains(&instance) {
+                    continue;
+                }
+                self.add_instance_control(
+                    triggers,
+                    trigger_id,
+                    Some(owner_id),
+                    instance,
+                    true,
+                );
             }
-            self.add_instance_control(
-                triggers,
-                trigger_id,
-                Some(creature.owner_id),
-                instance,
-                true,
-            );
         }
         // `ObjectTriggerLogicController`: `Thing.Object.trigger_id`.
         for (id, trigger_id) in world.object_trigger_ids() {
@@ -2126,7 +2621,7 @@ impl TriggerSystem {
     }
 
     pub fn controls_len(&self) -> usize {
-        self.controls.len()
+        usize::from(self.level_control.is_some()) + self.player_controls.len()
     }
 }
 
@@ -2243,8 +2738,28 @@ mod tests {
         )
     }
 
-    fn run(system: &mut TriggerSystem, kwd: &KwdFile, ticks: usize) {
-        let mut world = build_world(kwd, &[]);
+    /// Дерево игрока 3 вместо уровневого: `DISPLAY_TEXT_STRING` и прочие
+    /// обработчики `PlayerTriggerControl` в уровневом дереве — no-op.
+    fn player_tree_kwd(triggers: Vec<Trigger>, trigger_id: u16) -> KwdFile {
+        use ok_assets::kwd::catalog::Player;
+
+        let mut kwd = level_kwd(triggers, 0);
+        kwd.players = Some(
+            [(
+                3,
+                Player {
+                    player_id: 3,
+                    trigger_id,
+                    ..Player::default()
+                },
+            )]
+            .into(),
+        );
+        kwd
+    }
+
+    fn run_player(system: &mut TriggerSystem, kwd: &KwdFile, ticks: usize) {
+        let mut world = build_world(kwd, &[3]);
         for _ in 0..ticks {
             system.tick(kwd, &mut world, 0.0, 1.0);
         }
@@ -2255,7 +2770,7 @@ mod tests {
     #[test]
     fn repeat_times_255_is_forever_and_exhausted_actions_are_removed() {
         for (repeat_times, expected) in [(REPEAT_ALWAYS, 2), (1, 1), (2, 2)] {
-            let kwd = level_kwd(
+            let kwd = player_tree_kwd(
                 vec![
                     always_active(1, repeat_times, 0, 2),
                     text_action(2, 0, 42),
@@ -2263,7 +2778,7 @@ mod tests {
                 1,
             );
             let mut system = TriggerSystem::new();
-            run(&mut system, &kwd, 6);
+            run_player(&mut system, &kwd, 6);
             assert_eq!(
                 system.events().len(),
                 expected,
@@ -2276,7 +2791,7 @@ mod tests {
     /// после него проверяются следующие соседи (`TriggerControl.java:100-137`).
     #[test]
     fn last_trigger_walks_to_the_next_sibling_branch() {
-        let kwd = level_kwd(
+        let kwd = player_tree_kwd(
             vec![
                 always_active(1, REPEAT_ALWAYS, 3, 2),
                 text_action(2, 0, 10),
@@ -2286,7 +2801,7 @@ mod tests {
             1,
         );
         let mut system = TriggerSystem::new();
-        run(&mut system, &kwd, 4);
+        run_player(&mut system, &kwd, 4);
         assert_eq!(
             system.events(),
             &[
@@ -2306,7 +2821,7 @@ mod tests {
     #[test]
     fn flag_condition_gates_action_and_flag_action_writes_state() {
         // Действие FLAG: флаг 3 = 7 (EQUAL == 0x8).
-        let setter = level_kwd(
+        let setter = player_tree_kwd(
             vec![
                 always_active(1, 1, 0, 2),
                 action(
@@ -2323,11 +2838,11 @@ mod tests {
             1,
         );
         let mut system = TriggerSystem::new();
-        run(&mut system, &setter, 2);
+        run_player(&mut system, &setter, 2);
         assert_eq!(system.state().flag(3), 7);
 
         // Условие FLAG: flag[3] == 7.
-        let conditional = level_kwd(
+        let conditional = player_tree_kwd(
             vec![
                 generic(
                     1,
@@ -2343,11 +2858,11 @@ mod tests {
             1,
         );
         let mut system = TriggerSystem::new();
-        run(&mut system, &conditional, 4);
+        run_player(&mut system, &conditional, 4);
         assert!(system.events().is_empty(), "флаг ещё не установлен");
 
         system.state_mut().set_flag(3, 7);
-        run(&mut system, &conditional, 2);
+        run_player(&mut system, &conditional, 2);
         assert_eq!(
             system.events(),
             &[TriggerEvent::DisplayTextString {
@@ -2362,7 +2877,7 @@ mod tests {
     #[test]
     fn timer_action_starts_timer_and_timer_condition_reads_it() {
         // INITIALIZE_TIMER timerId=5.
-        let starter = level_kwd(
+        let starter = player_tree_kwd(
             vec![
                 always_active(1, 1, 0, 2),
                 action(
@@ -2375,13 +2890,13 @@ mod tests {
             1,
         );
         let mut system = TriggerSystem::new();
-        run(&mut system, &starter, 2);
+        run_player(&mut system, &starter, 2);
         assert!(system.state().timer_active(5));
-        run(&mut system, &starter, 2);
+        run_player(&mut system, &starter, 2);
         assert_eq!(system.state().timer_time(5), 2.0);
 
         // TIMER targetId=5 >= 2.
-        let conditional = level_kwd(
+        let conditional = player_tree_kwd(
             vec![
                 generic(
                     1,
@@ -2398,7 +2913,7 @@ mod tests {
         );
         let mut system = TriggerSystem::new();
         system.state_mut().initialize_timer(5);
-        run(&mut system, &conditional, 3);
+        run_player(&mut system, &conditional, 3);
         assert_eq!(
             system.events(),
             &[TriggerEvent::DisplayTextString {
@@ -3279,7 +3794,18 @@ mod tests {
                     8,
                     &[("playerId", 3)],
                 ),
-                text_action(8, 0, 55),
+                // AP-дерево — `TriggerControl`: DISPLAY_TEXT_STRING там no-op,
+                // срабатывание проверяем действием FLAG.
+                action(
+                    8,
+                    action_type::FLAG,
+                    0,
+                    &[
+                        ("flagId", 9),
+                        ("flag", flag_action_type::EQUAL),
+                        ("value", 55),
+                    ],
+                ),
             ],
             vec![Thing::ActionPoint(ActionPoint {
                 start_x: 0,
@@ -3296,13 +3822,8 @@ mod tests {
         for _ in 0..3 {
             system.tick(&kwd, &mut world, 0.0, 1.0);
         }
-        assert_eq!(
-            system.take_events(),
-            vec![TriggerEvent::DisplayTextString {
-                text_id: 55,
-                trigger_id: 8
-            }]
-        );
+        assert_eq!(system.state().flag(9), 55);
+        assert!(system.take_events().is_empty());
     }
 
     // ---- Действия существ и союзов (U25) -----------------------------------
@@ -3695,10 +4216,11 @@ mod tests {
         assert!(system.events().is_empty());
     }
 
-    /// `TriggerControl.java:288-297`: `SET_ALLIANCE` — 0 = Create,
-    /// !0 = Break; в порте это наблюдаемое событие `gameController`.
+    /// `TriggerControl.java:288-297` + `GameController.create/breakAlliance`:
+    /// `SET_ALLIANCE` — 0 = Create, !0 = Break; союз ставится/рвётся сразу
+    /// на обоих хранителях, событие сохраняется для наблюдателей.
     #[test]
-    fn set_alliance_action_emits_controller_event() {
+    fn set_alliance_action_applies_both_ways_and_emits_event() {
         for (available, create) in [(0, true), (1, false)] {
             let kwd = level_kwd(
                 vec![
@@ -3731,6 +4253,17 @@ mod tests {
                 }],
                 "available={available}"
             );
+            // Начального союза нет: Create — союз в обе стороны, Break — пусто.
+            assert_eq!(
+                world.keeper(3).expect("keeper 3").is_ally(4),
+                create,
+                "available={available}"
+            );
+            assert_eq!(
+                world.keeper(4).expect("keeper 4").is_ally(3),
+                create,
+                "available={available}"
+            );
         }
     }
 
@@ -3747,89 +4280,36 @@ mod tests {
         )
     }
 
-    /// `PlayerTriggerControl.java:257-267`: `PLAYER_CREATURE_PICKED_UP` —
-    /// `hasPickedUp()` для `creatureId == 0`, иначе `hasPickedUp(Creature)`.
+    /// `PlayerTriggerControl.java:257-279` читает `PlayerStatsControl`, но
+    /// в вендорном Java `creaturePickedUp`/`creatureDropped` никто не
+    /// вызывает: карты пусты, условия всегда false — даже если порт
+    /// статистику записывает.
     #[test]
-    fn player_creature_picked_up_condition_reads_stats() {
+    fn player_creature_picked_up_and_dropped_are_always_false_like_java() {
         let mut stats = PlayerStatsControl::new();
         stats.creature_picked_up_id(1);
-        let snapshot = stats_snapshot(stats);
-
-        assert!(player_condition(
-            target_type::PLAYER_CREATURE_PICKED_UP,
-            None,
-            3,
-            &[],
-            &snapshot
-        ));
-        assert!(player_condition(
-            target_type::PLAYER_CREATURE_PICKED_UP,
-            None,
-            3,
-            &[("creatureId", 1)],
-            &snapshot
-        ));
-        assert!(!player_condition(
-            target_type::PLAYER_CREATURE_PICKED_UP,
-            None,
-            3,
-            &[("creatureId", 2)],
-            &snapshot
-        ));
-        assert!(
-            !player_condition(
-                target_type::PLAYER_CREATURE_PICKED_UP,
-                None,
-                4,
-                &[],
-                &snapshot
-            ),
-            "статистика другого игрока"
-        );
-        assert!(!player_condition(
-            target_type::PLAYER_CREATURE_PICKED_UP,
-            None,
-            3,
-            &[],
-            &TriggerSnapshot::default()
-        ));
-    }
-
-    /// `PlayerTriggerControl.java:269-279`: `PLAYER_CREATURE_DROPPED`.
-    #[test]
-    fn player_creature_dropped_condition_reads_stats() {
-        let mut stats = PlayerStatsControl::new();
         stats.creature_dropped_id(1);
         let snapshot = stats_snapshot(stats);
 
-        assert!(player_condition(
+        for target in [
+            target_type::PLAYER_CREATURE_PICKED_UP,
             target_type::PLAYER_CREATURE_DROPPED,
-            None,
-            3,
-            &[],
-            &snapshot
-        ));
-        assert!(player_condition(
-            target_type::PLAYER_CREATURE_DROPPED,
-            None,
-            3,
-            &[("creatureId", 1)],
-            &snapshot
-        ));
-        assert!(!player_condition(
-            target_type::PLAYER_CREATURE_DROPPED,
-            None,
-            3,
-            &[("creatureId", 2)],
-            &snapshot
-        ));
-        assert!(!player_condition(
-            target_type::PLAYER_CREATURE_DROPPED,
-            None,
-            4,
-            &[],
-            &snapshot
-        ));
+        ] {
+            for data in [&[][..], &[("creatureId", 1)][..], &[("creatureId", 2)][..]] {
+                assert!(
+                    !player_condition(target, None, 3, data, &snapshot),
+                    "target={target}, data={data:?}"
+                );
+            }
+            assert!(!player_condition(target, None, 4, &[], &snapshot));
+            assert!(!player_condition(
+                target,
+                None,
+                3,
+                &[],
+                &TriggerSnapshot::default()
+            ));
+        }
     }
 
     /// `PlayerTriggerControl.java:281-291`: `PLAYER_CREATURE_SLAPPED`.
@@ -3889,10 +4369,11 @@ mod tests {
     }
 
     /// Шина `U34`: `take_hand_creature_at` публикует `PICKED_UP`, слушатель
-    /// `TriggerSystem` превращает его в `PlayerStatsControl`, и условие
-    /// `PLAYER_CREATURE_PICKED_UP` открывает ветку игрока.
+    /// `TriggerSystem` превращает его в `PlayerStatsControl`, но условие
+    /// `PLAYER_CREATURE_PICKED_UP` в Java всегда false (см. тест выше):
+    /// ветка игрока не открывается, хотя статистика записана.
     #[test]
-    fn picked_up_event_feeds_player_trigger_condition() {
+    fn picked_up_event_still_never_opens_player_branch_like_java() {
         use ok_assets::kwd::catalog::Player;
         use ok_assets::kwd::creatures::creature_flag;
 
@@ -3942,12 +4423,966 @@ mod tests {
         for _ in 0..2 {
             system.tick(&kwd, &mut world, 0.0, 1.0);
         }
+        assert!(
+            system.take_events().is_empty(),
+            "Java: карты поднятий пусты, условие всегда false"
+        );
+    }
+
+    // ---- Аудит триггеров: claim результата, breach, союзы, слэбы -----------
+
+    use crate::world::GameResult;
+
+    /// Дерево игрока 3 с одним действием под `always_active`.
+    fn one_action_kwd(action_type: u32, data: &[(&str, u32)]) -> KwdFile {
+        player_tree_kwd(
+            vec![always_active(1, 1, 0, 2), action(2, action_type, 0, data)],
+            1,
+        )
+    }
+
+    /// `PlayerTriggerControl.java:339-345` + `GameController.endGame`:
+    /// `WIN_GAME`/`LOSE_GAME` фиксируют результат один раз; первый выигрывает.
+    #[test]
+    fn win_and_lose_game_claim_result_once() {
+        // WIN первым: победа при стоящем враге и после гибели своего Сердца.
+        let mut kwd = one_action_kwd(action_type::WIN_GAME, &[]);
+        kwd.players = Some(
+            [
+                (
+                    3,
+                    ok_assets::kwd::catalog::Player {
+                        player_id: 3,
+                        trigger_id: 1,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    4,
+                    ok_assets::kwd::catalog::Player {
+                        player_id: 4,
+                        trigger_id: 0,
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into(),
+        );
+        let mut world = build_world(&kwd, &[3, 4]);
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(world.game_result(3), GameResult::Won);
+        world
+            .keeper_mut(3)
+            .expect("keeper 3")
+            .set_destroyed(0);
+        assert_eq!(world.game_result(3), GameResult::Won, "первый claim");
+
+        // LOSE первым: поражение, даже когда враг уничтожен позже.
+        let kwd = one_action_kwd(action_type::LOSE_GAME, &[]);
+        let mut world = build_world(&kwd, &[3]);
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(world.game_result(3), GameResult::Lost);
+        assert!(world.keeper(3).expect("keeper 3").result_claimed());
+    }
+
+    /// В уровневом дереве `WIN_GAME` — no-op (`TriggerControl` default):
+    /// результат не фиксируется.
+    #[test]
+    fn level_tree_win_game_is_no_op() {
+        let kwd = level_kwd(
+            vec![
+                always_active(1, 1, 0, 2),
+                action(2, action_type::WIN_GAME, 0, &[]),
+            ],
+            1,
+        );
+        let mut world = build_world(&kwd, &[3, 4]);
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert!(!world.keeper(3).expect("keeper 3").result_claimed());
+        assert_eq!(world.game_result(3), GameResult::None);
+    }
+
+    /// `GameController.setupPlayers` (`GameController.java:213-218`): союзы
+    /// из `kwd.vars.player_alliances` посеяны в обе стороны при создании мира.
+    #[test]
+    fn alliances_from_kwd_vars_are_seeded_both_ways() {
+        use ok_assets::kwd::variables::PlayerAlliance;
+
+        let mut kwd = level_kwd(Vec::new(), 0);
+        kwd.vars.player_alliances.push(PlayerAlliance {
+            player_id_one: 3,
+            player_id_two: 4,
+            unknown1: 0,
+        });
+        kwd.vars.player_alliances.push(PlayerAlliance {
+            player_id_one: 3,
+            player_id_two: 9,
+            unknown1: 0,
+        });
+        let world = build_world(&kwd, &[3, 4]);
+
+        assert!(world.keeper(3).expect("keeper 3").is_ally(4));
+        assert!(world.keeper(4).expect("keeper 4").is_ally(3));
+        assert!(!world.keeper(3).expect("keeper 3").is_ally(5));
+    }
+
+    /// `PLAYER_ROOM_SLABS` с `roomId == 0`: `PlayerRoomControl
+    /// .getRoomSlabsCount()` идёт по типам из `types` (только BUILDABLE,
+    /// которые были доступны) — Сердце в общий счёт не входит; конкретный
+    /// тип считается как раньше.
+    #[test]
+    fn room_slabs_zero_excludes_unavailable_room_types() {
+        let kwd = level_kwd(Vec::new(), 0);
+        let mut world = build_world(&kwd, &[3]);
+        world.rooms.push(room_instance(1, &[(0, 0), (1, 0)]));
+        world.rooms.push(room_instance(5, &[(0, 0), (1, 0), (2, 0)]));
+        world
+            .keeper_mut(3)
+            .expect("keeper 3")
+            .add_available_researchable(ResearchableEntity::new(
+                1,
+                ResearchableType::Room,
+            ));
+
+        let snapshot = TriggerSnapshot::capture(&kwd, &world, &BTreeMap::new());
+        let player = snapshot.player(3).expect("player");
+        assert_eq!(player.slab_count(0), 2, "только доступный тип 1");
+        assert_eq!(player.slab_count(1), 2);
+        assert_eq!(player.slab_count(5), 3, "конкретный тип без изменений");
+    }
+
+    /// `TriggerControl.getPlayer(0)` -> KEEPER1: авторский `playerId == 0`
+    /// в сравнении с другим игроком читает счётчик игрока 3.
+    #[test]
+    fn other_player_zero_maps_to_keeper1() {
+        let mut snapshot = with_player(3, PlayerSnapshot::default());
+        snapshot.players.get_mut(&3).expect("player 3").gold = 100;
+        snapshot.players.insert(4, PlayerSnapshot::default());
+        snapshot.players.get_mut(&4).expect("player 4").gold = 7;
+
+        assert!(player_condition(
+            target_type::PLAYER_GOLD,
+            Some(comparison_type::NOT_EQUAL_TO),
+            4,
+            &[("flag", 0), ("playerId", 0)],
+            &snapshot
+        ));
+        assert!(!player_condition(
+            target_type::PLAYER_GOLD,
+            Some(comparison_type::EQUAL_TO),
+            4,
+            &[("flag", 0), ("playerId", 0)],
+            &snapshot
+        ));
+        assert!(player_condition(
+            target_type::PLAYER_GOLD,
+            Some(comparison_type::EQUAL_TO),
+            4,
+            &[("flag", 0), ("playerId", 4)],
+            &snapshot
+        ));
+    }
+
+    /// `MAKE` с `playerId == 0` применяется к хранителю 3.
+    #[test]
+    fn make_with_player_zero_applies_to_keeper1() {
+        use ok_assets::kwd::catalog::{room_flag, Room};
+
+        let mut kwd = level_kwd(
+            vec![
+                always_active(1, 1, 0, 2),
+                action(
+                    2,
+                    action_type::MAKE,
+                    0,
+                    &[
+                        ("type", 1),
+                        ("available", 1),
+                        ("playerId", 0),
+                        ("targetId", 7),
+                    ],
+                ),
+            ],
+            1,
+        );
+        kwd.rooms = Some(
+            [(
+                7,
+                Room {
+                    room_id: 7,
+                    flags: room_flag::BUILDABLE,
+                    ..Room::default()
+                },
+            )]
+            .into(),
+        );
+        let mut world = build_world(&kwd, &[3, 4]);
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert!(world
+            .keeper(3)
+            .expect("keeper 3")
+            .available_rooms()
+            .iter()
+            .any(|room| room.id() == 7));
+        assert!(world
+            .keeper(4)
+            .expect("keeper 4")
+            .available_rooms()
+            .is_empty());
+    }
+
+    /// `GUI_TRANSITION_ENDS`: `!isInTransition()`, переходов нет — true.
+    #[test]
+    fn gui_transition_ends_is_true() {
+        let snapshot = with_player(3, PlayerSnapshot::default());
+        assert!(player_condition(
+            target_type::GUI_TRANSITION_ENDS,
+            None,
+            3,
+            &[],
+            &snapshot
+        ));
+        assert!(!player_condition(
+            target_type::GUI_BUTTON_PRESSED,
+            None,
+            3,
+            &[("targetType", 0), ("targetId", 0), ("value", 0)],
+            &snapshot
+        ));
+    }
+
+    /// `CreatureTriggerControl.java:107-112`: `CREATURE_STUNNED` по
+    /// `AiState::Stunned`.
+    #[test]
+    fn creature_stunned_condition_reads_ai_state() {
+        let kwd = creature_instance_kwd(
+            vec![
+                generic(
+                    1,
+                    target_type::CREATURE_STUNNED,
+                    None,
+                    REPEAT_ALWAYS,
+                    0,
+                    2,
+                    &[],
+                ),
+                text_action(2, 0, 31),
+            ],
+            1,
+            0,
+        );
+        let mut world = build_world(&kwd, &[3]);
+        let id = world.creatures().next().expect("creature").0;
+        let mut system = TriggerSystem::new();
+        for _ in 0..3 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert!(system.events().is_empty(), "исходно не оглушено");
+
+        world.set_creature_ai_state(id, Some(AiState::Stunned));
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
         assert_eq!(
             system.take_events(),
             vec![TriggerEvent::DisplayTextString {
-                text_id: 99,
+                text_id: 31,
                 trigger_id: 2
             }]
+        );
+    }
+
+    /// `CreatureTriggerControl.java:84-90`: конверсия по `owner_id`, не по
+    /// стороне (Tempcoat).
+    #[test]
+    fn creature_converted_compares_owner_id() {
+        let kwd = creature_instance_kwd(
+            vec![
+                generic(
+                    1,
+                    target_type::CREATURE_CONVERTED,
+                    None,
+                    REPEAT_ALWAYS,
+                    0,
+                    2,
+                    &[],
+                ),
+                text_action(2, 0, 32),
+            ],
+            1,
+            0,
+        );
+        let mut world = build_world(&kwd, &[3, 4]);
+        let id = world.creatures().next().expect("creature").0;
+        let mut system = TriggerSystem::new();
+        for _ in 0..3 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert!(system.events().is_empty(), "владелец совпадает с контролом");
+
+        // Смена владельца (контрол остаётся привязан к игроку 3).
+        world.creature_mut(id).expect("creature").owner_id = 4;
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(
+            system.take_events(),
+            vec![TriggerEvent::DisplayTextString {
+                text_id: 32,
+                trigger_id: 2
+            }]
+        );
+    }
+
+    /// `ATTACH_PORTAL_GEM` / `CREATURE_PICKS_UP_PORTAL_GEM`: набор в мире.
+    #[test]
+    fn attach_portal_gem_sets_world_set_and_condition() {
+        let kwd = creature_instance_kwd(
+            vec![
+                always_active(1, 1, 3, 2),
+                action(2, action_type::ATTACH_PORTAL_GEM, 0, &[]),
+                generic(
+                    3,
+                    target_type::CREATURE_PICKS_UP_PORTAL_GEM,
+                    None,
+                    REPEAT_ALWAYS,
+                    0,
+                    4,
+                    &[],
+                ),
+                action(
+                    4,
+                    action_type::FLAG,
+                    0,
+                    &[
+                        ("flagId", 8),
+                        ("flag", flag_action_type::EQUAL),
+                        ("value", 1),
+                    ],
+                ),
+            ],
+            1,
+            0,
+        );
+        let mut world = build_world(&kwd, &[3]);
+        let id = world.creatures().next().expect("creature").0;
+        let mut system = TriggerSystem::new();
+        for _ in 0..4 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert!(world.portal_gem_creatures.contains(&id));
+        assert_eq!(system.state().flag(8), 1);
+    }
+
+    /// `TOGGLE_EFFECT_GENERATOR` ставит общий флаг мира (`available == 1`).
+    #[test]
+    fn toggle_effect_generator_flips_world_flag() {
+        let kwd = level_kwd(
+            vec![
+                always_active(1, 1, 0, 2),
+                action(
+                    2,
+                    action_type::TOGGLE_EFFECT_GENERATOR,
+                    0,
+                    &[("generatorId", 1), ("available", 0)],
+                ),
+            ],
+            1,
+        );
+        let mut world = build_world(&kwd, &[]);
+        assert!(world.effect_generators_enabled);
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert!(!world.effect_generators_enabled);
+    }
+
+    /// `SET_OBJECTIVE` (`CreatureTriggerControl.java:195-208`) пишет
+    /// `hero_objective_kind/target` привязанного существа.
+    #[test]
+    fn set_objective_writes_creature_objective_fields() {
+        let kwd = creature_instance_kwd(
+            vec![
+                always_active(1, 1, 0, 2),
+                action(
+                    2,
+                    action_type::SET_OBJECTIVE,
+                    0,
+                    &[
+                        ("playerId", 4),
+                        ("type", u32::from(objective::SEND_TO_ACTION_POINT)),
+                        ("actionPointId", 7),
+                    ],
+                ),
+            ],
+            1,
+            0,
+        );
+        let mut world = build_world(&kwd, &[3, 4]);
+        let id = world.creatures().next().expect("creature").0;
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        let creature = world.creature(id).expect("creature");
+        assert_eq!(
+            creature.hero_objective_kind(),
+            objective::SEND_TO_ACTION_POINT
+        );
+        assert_eq!(creature.hero_objective_target(), 7);
+        assert!(system.events().iter().any(|event| matches!(
+            event,
+            TriggerEvent::SetObjective {
+                player_id: 4,
+                job_type,
+                action_point_id: 7,
+                ..
+            } if *job_type == objective::SEND_TO_ACTION_POINT
+        )));
+    }
+
+    /// `MAKE_OBJECTIVE` в дереве существа emit-ит событие с целью
+    /// (хранилища объектива на существе нет — см. `TriggerEvent::MakeObjective`).
+    #[test]
+    fn make_objective_emits_event_for_creature_tree() {
+        let kwd = creature_instance_kwd(
+            vec![
+                always_active(1, 1, 0, 2),
+                action(2, action_type::MAKE_OBJECTIVE, 0, &[("targetId", 2)]),
+            ],
+            1,
+            0,
+        );
+        let mut world = build_world(&kwd, &[3]);
+        let id = world.creatures().next().expect("creature").0;
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(
+            system.take_events(),
+            vec![TriggerEvent::MakeObjective {
+                player_id: 3,
+                target_id: 2,
+                creature_id: Some(id),
+                trigger_id: 2,
+            }]
+        );
+    }
+
+    /// `FLASH_ACTION_POINT`/`REVEAL_ACTION_POINT`: мировая часть по тайлам AP.
+    #[test]
+    fn flash_and_reveal_action_point_touch_world_state() {
+        use ok_assets::kwd::things::{ActionPoint, Thing};
+
+        let ap = Thing::ActionPoint(ActionPoint {
+            start_x: 0,
+            start_y: 0,
+            end_x: 1,
+            end_y: 0,
+            trigger_id: 0,
+            id: 5,
+            ..ActionPoint::default()
+        });
+        let mut kwd = player_tree_kwd(
+            vec![
+                always_active(1, 1, 3, 2),
+                action(
+                    2,
+                    action_type::FLASH_ACTION_POINT,
+                    0,
+                    &[("actionPointId", 5), ("available", 1)],
+                ),
+                always_active(3, 1, 0, 4),
+                action(
+                    4,
+                    action_type::REVEAL_ACTION_POINT,
+                    0,
+                    &[("actionPointId", 5), ("available", 0)],
+                ),
+            ],
+            1,
+        );
+        kwd.things = Some(vec![ap]);
+        let mut world = build_world(&kwd, &[3]);
+        world.enable_fog_of_war(&kwd, 3);
+        let mut system = TriggerSystem::new();
+        // Ветви одноразовые: FLASH на 2-м такте, REVEAL — позже.
+        for _ in 0..5 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert!(world.tile(0, 0).expect("tile").is_flashed(3));
+        let fog = world.fog_of_war().expect("fog");
+        assert!(fog.is_explored((0, 0)), "скриптовое раскрытие AP");
+    }
+
+    /// `CREATE_HERO_PARTY` без action point не спавнит ничего.
+    #[test]
+    fn create_hero_party_without_action_point_spawns_nothing() {
+        use ok_assets::kwd::things::{GoodCreature, HeroParty, Thing};
+
+        let mut kwd = level_kwd(
+            vec![
+                always_active(1, 1, 0, 2),
+                action(
+                    2,
+                    action_type::CREATE_HERO_PARTY,
+                    0,
+                    &[("partyId", 3), ("type", 0), ("actionPointId", 99)],
+                ),
+            ],
+            1,
+        );
+        kwd.creatures = Some(
+            [(
+                1,
+                ok_assets::kwd::creatures::Creature {
+                    creature_id: 1,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        );
+        kwd.things = Some(vec![Thing::HeroParty(HeroParty {
+            trigger_id: 0,
+            id: 3,
+            name: "party".to_owned(),
+            hero_party_members: vec![GoodCreature {
+                objective: objective::NONE,
+                ..Default::default()
+            }],
+            ..HeroParty::default()
+        })]);
+        let mut world = build_world(&kwd, &[3]);
+        let before = world.creatures().count();
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(world.creatures().count(), before);
+    }
+
+    /// `AP_CONGREGATE_IN` и `OBJECT_CLAIMED` в Java — безусловный false.
+    #[test]
+    fn ap_congregate_and_object_claimed_are_false_like_java() {
+        use ok_assets::kwd::things::{ActionPoint, ObjectThing, Thing};
+
+        // AP_CONGREGATE_IN: существо игрока на тайлах AP, условие всё равно false.
+        let kwd = instance_kwd(
+            vec![
+                generic(
+                    7,
+                    target_type::AP_CONGREGATE_IN,
+                    Some(comparison_type::GREATER_OR_EQUAL_TO),
+                    REPEAT_ALWAYS,
+                    0,
+                    8,
+                    &[("playerId", 3), ("targetId", 0), ("targetType", 3), ("value", 0)],
+                ),
+                action(
+                    8,
+                    action_type::FLAG,
+                    0,
+                    &[
+                        ("flagId", 11),
+                        ("flag", flag_action_type::EQUAL),
+                        ("value", 1),
+                    ],
+                ),
+            ],
+            vec![Thing::ActionPoint(ActionPoint {
+                start_x: 0,
+                start_y: 0,
+                end_x: 1,
+                end_y: 0,
+                trigger_id: 7,
+                id: 1,
+                ..ActionPoint::default()
+            })],
+        );
+        let mut world = build_world(&kwd, &[3]);
+        let mut system = TriggerSystem::new();
+        for _ in 0..3 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(system.state().flag(11), 0, "Java возвращает false");
+
+        // OBJECT_CLAIMED: объект игрока, условие всё равно false.
+        let kwd = instance_kwd(
+            vec![
+                generic(
+                    6,
+                    target_type::OBJECT_CLAIMED,
+                    None,
+                    REPEAT_ALWAYS,
+                    0,
+                    8,
+                    &[],
+                ),
+                action(
+                    8,
+                    action_type::FLAG,
+                    0,
+                    &[
+                        ("flagId", 12),
+                        ("flag", flag_action_type::EQUAL),
+                        ("value", 1),
+                    ],
+                ),
+            ],
+            vec![Thing::Object(ObjectThing {
+                pos_x: 1,
+                pos_y: 0,
+                trigger_id: 6,
+                object_id: 1,
+                player_id: 3,
+                ..ObjectThing::default()
+            })],
+        );
+        let mut world = build_world(&kwd, &[3]);
+        let mut system = TriggerSystem::new();
+        for _ in 0..3 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(system.state().flag(12), 0, "Java возвращает false");
+    }
+
+    /// Порядок такта (`GameController.java:305-311`): уровень, экземпляры
+    /// (Party, Creature, Object, Door, AP), игроки. Наблюдается по событиям
+    /// `SET_ALLIANCE` с разными `playerOneId` в одном такте.
+    #[test]
+    fn tick_order_is_level_instances_then_players() {
+        use ok_assets::kwd::catalog::Player;
+
+        let alliance = |id: u16, one: u32| {
+            action(
+                id,
+                action_type::SET_ALLIANCE,
+                0,
+                &[
+                    ("playerOneId", one),
+                    ("playerTwoId", 4),
+                    ("available", 1),
+                ],
+            )
+        };
+        let mut kwd = creature_instance_kwd(
+            vec![
+                // Уровень (trigger 10).
+                always_active(10, REPEAT_ALWAYS, 0, 11),
+                alliance(11, 30),
+                // Дерево существа (trigger 1): ветка 1 -> 2.
+                always_active(1, REPEAT_ALWAYS, 0, 2),
+                alliance(2, 31),
+                // Дерево игрока 3 (trigger 20).
+                always_active(20, REPEAT_ALWAYS, 0, 21),
+                alliance(21, 32),
+            ],
+            1,
+            0,
+        );
+        kwd.level = Some(LevelInfo {
+            trigger_id: 10,
+            ticks_per_sec: 30,
+            ..LevelInfo::default()
+        });
+        kwd.players = Some(
+            [(
+                3,
+                Player {
+                    player_id: 3,
+                    trigger_id: 20,
+                    ..Player::default()
+                },
+            )]
+            .into(),
+        );
+        let mut world = build_world(&kwd, &[3, 4]);
+        let mut system = TriggerSystem::new();
+        // 1-й такт входит в ветви, 2-й исполняет действия во всех трёх деревьях.
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        let ones: Vec<u8> = system
+            .take_events()
+            .iter()
+            .filter_map(|event| match event {
+                TriggerEvent::SetAlliance { player_one_id, .. } => Some(*player_one_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ones, vec![30, 31, 32], "уровень -> существо -> игрок");
+    }
+
+    /// Breach: колбэки `World` запускают корневые ветви игрока-получателя
+    /// (dungeon, `roomId`-фильтр игнорируется) и игрока-работника (enemy) —
+    /// даже though опросом условия всегда false.
+    #[test]
+    fn breach_callbacks_run_matching_root_branches() {
+        use ok_assets::kwd::catalog::Player;
+        use ok_assets::kwd::variables::{MiscType, MiscVariable};
+
+        // Тайл стены игрока 4 (terrain 1: SOLID|OWNABLE, в 2), скала — 2.
+        let wall = Terrain {
+            terrain_id: 1,
+            flags: terrain_flag::SOLID | terrain_flag::OWNABLE | terrain_flag::ATTACKABLE,
+            starting_health: 100,
+            max_health: 100,
+            destroyed_type_terrain_id: 2,
+            ..Terrain::default()
+        };
+        let rock = Terrain {
+            terrain_id: 2,
+            flags: terrain_flag::SOLID,
+            starting_health: 100,
+            max_health: 100,
+            destroyed_type_terrain_id: 2,
+            ..Terrain::default()
+        };
+        let flag_action = |id: u16, flag_id: u32| {
+            action(
+                id,
+                action_type::FLAG,
+                0,
+                &[
+                    ("flagId", flag_id),
+                    ("flag", flag_action_type::EQUAL),
+                    ("value", 1),
+                ],
+            )
+        };
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                trigger_id: 0,
+                ticks_per_sec: 30,
+                ..LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: 1,
+                height: 1,
+                tiles: vec![Tile {
+                    terrain_id: 1,
+                    player_id: 4,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                }],
+            }),
+            terrain_tiles: Some([(1, wall), (2, rock)].into()),
+            triggers: Some(vec![
+                // Игрок 3: враг пробил стену сам.
+                generic(
+                    1,
+                    target_type::PLAYER_ENEMY_BREACHED,
+                    None,
+                    REPEAT_ALWAYS,
+                    0,
+                    2,
+                    &[("playerId", 99)],
+                ),
+                flag_action(2, 5),
+                // Игрок 4: его стену пробили (авторский playerId игнорируется).
+                generic(
+                    3,
+                    target_type::PLAYER_DUNGEON_BREACHED,
+                    None,
+                    REPEAT_ALWAYS,
+                    0,
+                    4,
+                    &[("playerId", 99)],
+                ),
+                flag_action(4, 6),
+            ]),
+            players: Some(
+                [
+                    (
+                        3,
+                        Player {
+                            player_id: 3,
+                            trigger_id: 1,
+                            ..Player::default()
+                        },
+                    ),
+                    (
+                        4,
+                        Player {
+                            player_id: 4,
+                            trigger_id: 3,
+                            ..Player::default()
+                        },
+                    ),
+                ]
+                .into(),
+            ),
+            ..KwdFile::default()
+        };
+        // Урон за удар: 300/с при 30 Гц = 10; здоровье тайла ставим в 10.
+        kwd.vars.variables.insert(
+            MiscType::DigEnemyWallHealth.value(),
+            MiscVariable {
+                variable_id: MiscType::DigEnemyWallHealth.value(),
+                value: 300.0,
+                ..Default::default()
+            },
+        );
+        let mut world = build_world(&kwd, &[3, 4]);
+        world.tile_mut(0, 0).expect("tile").health = 10;
+
+        let mut system = TriggerSystem::new();
+        system.tick(&kwd, &mut world, 0.0, 1.0);
+        assert_eq!(system.state().flag(5), 0);
+        assert_eq!(system.state().flag(6), 0, "опросом breach не срабатывает");
+
+        world.damage_tile(&kwd, 0, 0, 3);
+        system.tick(&kwd, &mut world, 0.0, 1.0);
+        assert_eq!(system.state().flag(6), 1, "dungeon breach владельцу 4");
+        assert_eq!(system.state().flag(5), 1, "enemy breach работнику 3");
+    }
+
+    /// `CreatureTriggerLogicController.initTriggers`: при общем `triggerId`
+    /// последняя категория put побеждает — Keeper после Good.
+    #[test]
+    fn shared_creature_trigger_binds_last_category() {
+        use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
+        use ok_assets::kwd::things::{CreatureThing, GoodCreature, KeeperCreature, Thing};
+
+        let def = |creature_id: i16| {
+            (
+                creature_id,
+                Creature {
+                    creature_id,
+                    attributes: CreatureAttributes {
+                        width: 0.75,
+                        height: 0.75,
+                        hp: 100,
+                        speed: 2.0,
+                        run_speed: 3.0,
+                        ..CreatureAttributes::default()
+                    },
+                    ..Creature::default()
+                },
+            )
+        };
+        let kwd = KwdFile {
+            level: Some(LevelInfo {
+                trigger_id: 0,
+                ticks_per_sec: 30,
+                ..LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: 2,
+                height: 1,
+                tiles: (0..2)
+                    .map(|_| Tile {
+                        terrain_id: 1,
+                        player_id: 3,
+                        bridge: BridgeTerrainType::None,
+                        unknown: 0,
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some([(1, terrain(1))].into()),
+            creatures: Some([def(1), def(2)].into()),
+            things: Some(vec![
+                Thing::GoodCreature(GoodCreature {
+                    base: CreatureThing {
+                        creature_id: 1,
+                        pos_x: 0,
+                        pos_y: 0,
+                        level: 1,
+                        initial_health: 100,
+                        trigger_id: 1,
+                        ..CreatureThing::default()
+                    },
+                    ..GoodCreature::default()
+                }),
+                Thing::KeeperCreature(KeeperCreature {
+                    player_id: 3,
+                    base: CreatureThing {
+                        creature_id: 2,
+                        pos_x: 1,
+                        pos_y: 0,
+                        level: 1,
+                        initial_health: 100,
+                        trigger_id: 1,
+                        ..CreatureThing::default()
+                    },
+                    ..KeeperCreature::default()
+                }),
+            ]),
+            triggers: Some(vec![
+                always_active(1, REPEAT_ALWAYS, 0, 2),
+                action(2, action_type::SHOW_HEALTH_FLOWER, 0, &[("value", 3)]),
+            ]),
+            ..KwdFile::default()
+        };
+        let mut world = build_world(&kwd, &[3]);
+        let keeper_creature = world
+            .creatures()
+            .find(|(_, creature)| creature.creature_id == 2)
+            .expect("keeper creature")
+            .0;
+        let mut system = TriggerSystem::new();
+        for _ in 0..2 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(
+            system.take_events(),
+            vec![TriggerEvent::ShowHealthFlower {
+                creature_id: keeper_creature,
+                value: 3,
+                player_id: 3,
+                trigger_id: 2,
+            }],
+            "Keeper-категория перебила Good при общем triggerId"
+        );
+    }
+
+    /// `setTypeAvailable` для существ: начальный список сортируется по
+    /// `Creature.compareTo` (`orderInEditor`), не по числовому id.
+    #[test]
+    fn available_creatures_seeded_in_editor_order() {
+        use ok_assets::kwd::variables::{Availability, AvailabilityType, AvailabilityValue};
+
+        let def = |creature_id: i16, order_in_editor: u8| {
+            (
+                creature_id,
+                Creature {
+                    creature_id,
+                    order_in_editor,
+                    ..Creature::default()
+                },
+            )
+        };
+        let mut kwd = level_kwd(Vec::new(), 0);
+        kwd.creatures = Some([def(5, 10), def(7, 30), def(9, 2)].into());
+        kwd.vars.availabilities = [5, 7, 9]
+            .into_iter()
+            .map(|type_id| Availability {
+                r#type: AvailabilityType::Creature as u16,
+                player_id: 3,
+                type_id,
+                value: AvailabilityValue::Available as i32,
+            })
+            .collect();
+        let world = build_world(&kwd, &[3]);
+
+        assert_eq!(
+            world.keeper(3).expect("keeper 3").available_creatures(),
+            &[9, 5, 7],
+            "порядок редактора: 9 (2), 5 (10), 7 (30)"
         );
     }
 }

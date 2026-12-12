@@ -697,6 +697,8 @@ impl World {
         creature.gamble_work = None;
         creature.collect_work = None;
         creature.torture_work = None;
+        creature.pray_work = None;
+        creature.guard_work = None;
         creature.training_task = false;
         creature.training_started = false;
         creature.eat_work = None;
@@ -705,6 +707,52 @@ impl World {
         creature.mood_work = None;
         creature.manufacture_work = Some(task);
         creature.research_job_picked_at = Some(time);
+        true
+    }
+
+    /// Проба `isTaskAvailable(MANUFACTURE)`: заказ есть и верстак
+    /// достижим; производство как таковое доступно существу.
+    pub(super) fn manufacture_available(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        rng: &mut JavaRandom,
+    ) -> bool {
+        if self.creatures[id.0].manufacture_per_tick <= 0 {
+            return false;
+        }
+        if self.closest_manufacture_spot(kwd, id, rng).is_some() {
+            return true;
+        }
+        // `assignClosestRoomTask` с `assign=false` просит комнату так же.
+        let owner = self.creatures[id.0].owner_id;
+        if self.room_type_count(owner, WORKSHOP_ROOM_ID) == 0 {
+            self.publish_room_wanted(owner, super::keeper_ai::WANTED_MANUFACTURER);
+        }
+        false
+    }
+
+    /// `assignTask(MANUFACTURE)` из работы настроения: тот же выбор
+    /// верстака, но без гейта `JobPicked` и без просьбы о комнате
+    /// (как `assign_research_task`).
+    pub(super) fn assign_manufacture_task(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        rng: &mut JavaRandom,
+    ) -> bool {
+        if self.creatures[id.0].manufacture_per_tick <= 0 {
+            return false;
+        }
+        let Some((room, tile)) = self.closest_manufacture_spot(kwd, id, rng) else {
+            return false;
+        };
+        let rounds = 6 + rng.next_int(7);
+        let task = self.make_manufacture_work(kwd, def, room, tile, rounds);
+        let creature = &mut self.creatures[id.0];
+        creature.clear_tasks();
+        creature.manufacture_work = Some(task);
         true
     }
 

@@ -27,7 +27,6 @@ use ok_assets::kwd::variables::{creature_stat_type, MiscType};
 use ok_assets::kwd::KwdFile;
 
 use super::super::combat::java_distance;
-use super::super::research_work::AiState;
 use super::super::ThingFlag;
 use super::{CreatureAgent, GameEvent, GameEventType, World, WorldCreatureId};
 use crate::movement::PlanePoint;
@@ -163,8 +162,9 @@ impl World {
 
     /// Порт `CreatureController.endPossession` (через `setPossession(false)`):
     /// вернуть поток маны, снять вселение с задачами и маршрутизацией и
-    /// вернуть существо в `IDLE`, как `FreezeSystem` возвращает замороженное
-    /// (`ai_state` + время входа в состояние). Флаг вселения хранителя
+    /// вернуть существо в `IDLE` (здесь — отложенный вход по
+    /// `landed_pending_idle` в такте ИИ, как у оттаивания `FreezeSystem`).
+    /// Флаг вселения хранителя
     /// (`GameController.setPossession(null, owner)`) гасится здесь;
     /// взводится на старте вселения (выстрел `PossessCreature` в
     /// `shots.rs`). `false` — существа нет или вселения не было.
@@ -182,8 +182,10 @@ impl World {
             creature.clear_tasks();
             creature.dig_work = None;
             creature.haul_work = None;
-            creature.ai_state = Some(AiState::Idle);
-            creature.state_started_at = self.game_time;
+            // Java пишет `CreatureAi(IDLE)` напрямую; здесь вход в `IDLE`
+            // отложен флагом до такта ИИ (как оттаивание заморозки), иначе
+            // `IDLE.enter` такта ИИ не исполнится.
+            creature.landed_pending_idle = true;
             owner_id
         };
         self.end_possession_mana(id);
@@ -942,7 +944,10 @@ mod tests {
         // Целая секунда: маны на содержание нет — конец вселения.
         world.tick_possessed_logic(&kwd, 0.5);
         assert!(world.possessed_movement(id).is_none());
-        assert_eq!(world.creatures[id.0].ai_state, Some(AiState::Idle));
+        // Конец вселения ставит отложенный `IDLE.enter` в такте ИИ; автомат
+        // на месте ещё прежний (`Work`, выставленный выше).
+        assert!(world.creatures[id.0].landed_pending_idle);
+        assert_eq!(world.creatures[id.0].ai_state, Some(AiState::Work));
         assert!(!world.keeper(OWNER).expect("keeper").is_possession());
         // Поток маны возвращён ровно один раз.
         assert_eq!(world.creatures[id.0].mana_generation, 0);

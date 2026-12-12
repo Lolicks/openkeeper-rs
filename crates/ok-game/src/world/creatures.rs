@@ -17,8 +17,8 @@ use super::{
 };
 use crate::keeper::{GOOD_PLAYER_ID, KEEPER1_ID};
 use crate::movement::{
-    distance_squared, max_speed, position_tile, Ground, Health, PathRetry, PlanePoint, Pose, Route,
-    RoutePlan, RouteRequest, Steering,
+    distance_squared, max_speed, position_tile, push_back_from_blocking_door, Ground, Health,
+    PathRetry, PlanePoint, Pose, Route, RoutePlan, RouteRequest, Steering,
 };
 use crate::navigation::{Navigable, NavigationAgent, PathFinder, Point};
 
@@ -280,6 +280,9 @@ pub struct WorldCreature {
     pub mana_generation: i32,
     /// `FollowTarget` на знамя Призыва к оружию.
     pub(super) call_to_arms: Option<super::WorldBannerId>,
+    /// `FollowTarget` на лидера партии (`FOLLOW`): ведомое существо
+    /// держится рядом с ним.
+    pub(super) follow_target: Option<WorldCreatureId>,
     /// `CreatureComponent.manufacturePerTick`.
     pub manufacture_per_tick: i32,
     /// `CreatureComponent.decomposeValue`.
@@ -323,6 +326,9 @@ pub struct WorldCreature {
     pub(super) navigation: Option<Route>,
     pub(super) retry: Option<PathRetry>,
     steering: Option<Steering>,
+    /// `PositionSystem.mapTilesByEntities`: тайл, где руление оставило
+    /// существо в прошлом такте; откат из блокирующей двери идёт в его центр.
+    pub(super) last_tile: Option<Point>,
     pub(super) research_work: Option<ResearchWork>,
     /// Задача `Train`: тренировка в Тренировочной комнате.
     pub(super) train_work: Option<super::TrainWork>,
@@ -346,6 +352,8 @@ pub struct WorldCreature {
     pub(super) torture_work: Option<super::TortureWork>,
     /// Задача `Pray`: молитва в Храме.
     pub(super) pray_work: Option<super::PrayWork>,
+    /// Задача `Guard`: служба в Сторожевой в комнате.
+    pub(super) guard_work: Option<super::research_work::GuardWork>,
     /// `KeeperAiDropped`: время создания/приземления для ИИ.
     pub(super) ai_dropped_at: Option<f64>,
     /// Внутреннее для метки приземления ИИ.
@@ -408,6 +416,10 @@ pub struct WorldCreature {
     pub(super) fall: Option<CreatureFall>,
     /// Остаток `FALLEN` + `GETTING_UP` после приземления (секунды).
     pub(super) fall_recovery: Option<f32>,
+    /// Приземление завершено: следующий такт ИИ обязан войти в `IDLE`
+    /// через `changeState` (Java `CreatureFallSystem` меняет состояние
+    /// сразу, но в рулении нет ни def, ни rng для `IDLE.enter`).
+    pub(super) landed_pending_idle: bool,
     /// `CreatureComponent.stunDuration` (не масштабируется уровнем).
     pub(super) stun_duration: f32,
     /// `Objective(KILL_PLAYER, игрок)` взбунтовавшегося существа.
@@ -584,6 +596,17 @@ impl WorldCreature {
         self.pray_work.as_ref()
     }
 
+    /// Задача `Guard`, если существо сторожит пост в Сторожевой.
+    pub fn guard_work(&self) -> Option<&super::research_work::GuardWork> {
+        self.guard_work.as_ref()
+    }
+
+    /// `FollowTarget`: лидер партии, за которым ведомое существо идёт
+    /// в состоянии `FOLLOW`.
+    pub fn follow_target(&self) -> Option<WorldCreatureId> {
+        self.follow_target
+    }
+
     /// `TaskComponent.taskStarted` задачи тренировки (опыт тренировки).
     pub fn training_started(&self) -> bool {
         self.training_started
@@ -660,10 +683,13 @@ impl WorldCreature {
         self.collect_work = None;
         self.torture_work = None;
         self.pray_work = None;
+        self.guard_work = None;
         self.eat_work = None;
         self.lair_work = None;
         self.pay_work = None;
         self.mood_work = None;
+        self.dig_work = None;
+        self.haul_work = None;
         self.training_task = false;
         self.training_started = false;
     }
@@ -733,6 +759,9 @@ pub(super) struct CreatureAgent {
     enemy_owners: Vec<u8>,
     /// Ведомый в партии идёт за лидером и двери не ломает (N14).
     party_follower: bool,
+    /// Туннелирование (`Tunneller`/`PartyController`): герой-рабочий
+    /// в одиночку или партия с доступными рабочими.
+    tunnel: bool,
 }
 
 impl NavigationAgent for CreatureAgent {
@@ -742,6 +771,10 @@ impl NavigationAgent for CreatureAgent {
 
     fn is_party_follower(&self) -> bool {
         self.party_follower
+    }
+
+    fn can_tunnel(&self) -> bool {
+        self.tunnel
     }
 
     fn can_break_door(&self, world: &World, id: WorldDoorId) -> bool {
@@ -1005,6 +1038,7 @@ impl World {
                     0
                 },
                 call_to_arms: None,
+                follow_target: None,
                 manufacture_per_tick: attrs.manufacture_per_tick,
                 decompose_value: attrs.decompose_value,
                 torture_time_to_convert: attrs.torture_time_to_convert,
@@ -1034,6 +1068,7 @@ impl World {
                 navigation: None,
                 retry: None,
                 steering: None,
+                last_tile: position_tile([f32::from(base.pos_x), f32::from(base.pos_y)]),
                 research_work: None,
                 train_work: None,
                 manufacture_work: None,
@@ -1046,6 +1081,7 @@ impl World {
                 imprisoned_health_check: None,
                 torture_work: None,
                 pray_work: None,
+                guard_work: None,
                 ai_dropped_at: Some(self.game_time),
                 ai_was_falling: false,
                 ai_mood_seen: 0,
@@ -1081,6 +1117,7 @@ impl World {
                 falling: false,
                 fall: None,
                 fall_recovery: None,
+                landed_pending_idle: false,
                 stun_duration: def.attributes.stun_duration,
                 kill_player: None,
                 senses: (condition != CreatureCondition::Dead).then(|| super::combat::Senses {
@@ -1203,7 +1240,30 @@ impl World {
         let creature = &mut self.creatures[id.0];
         creature.hand_carried = true;
         creature.pending_sacrifice = false;
-        creature.navigation = None;
+        // Порт `GameWorldController.putToKeeperHand`: автомат и всё, что
+        // он вёл (задачу снимает ИИ при виде пропавшего `CreatureAi`, в
+        // Rust — здесь, чтобы резервы комнат не зависали), цель и боец
+        // снимаются; плен/пытка в руке не держатся (повторный статус
+        // ставит только сброс в тюрьму/Пыточную).
+        creature.clear_tasks();
+        creature.stop_navigation();
+        creature.ai_state = None;
+        creature.recorded_state = None;
+        creature.attack_target = None;
+        creature.heart_attack_target = None;
+        creature.attack_door = None;
+        creature.back_off = None;
+        creature.cast_pending = None;
+        creature.melee_hit = None;
+        creature.melee.started_at = None;
+        creature.combat_pit_fighter = false;
+        creature.recuperating = None;
+        creature.imprisoned = false;
+        creature.tortured = false;
+        creature.tortured_info = None;
+        creature.hauled_by = None;
+        creature.follow_target = None;
+        creature.call_to_arms = None;
         // `GameWorldController.pickUpEntity`: `PICKED_UP` о существе.
         self.emit_game_event(
             GameEvent::new(GameEventType::PickedUp).about_creature(id, creature_id, position),
@@ -1643,26 +1703,65 @@ impl World {
             movement.can_walk_on_water |= Self::has_flag(kwd, tile.terrain_id, terrain_flag::WATER);
             movement.can_walk_on_lava |= Self::has_flag(kwd, tile.terrain_id, terrain_flag::LAVA);
         }
+        // `CreatureController.isEnemy(door)`/`DoorAttackTarget.canBreak`:
+        // сторона существа — с учётом `Turncoat` (`side_id`), а не владелец;
+        // враг — по рантайм-`Keeper.isEnemy` этой стороны (союзники
+        // хранителя сеет триггерный батч). Кандидаты — все владельцы,
+        // включая отсутствующих в `players`: дверь чужого владельца,
+        // которого нет в списке игроков, ломают так же. Без хранителя
+        // стороны врагов нет, как `levelInfo.getPlayer(side) == null`.
+        // Пока `vars.player_alliances` не посеяны в `Keeper`, союз уровня
+        // дополнительно исключает врага — тот же запасной путь, что у
+        // `combat::is_enemy_owner`.
+        let side_id = creature.side_id();
         let mut enemy_owners = Vec::new();
-        if creature.fighter
-            && creature.owner_id != NEUTRAL_PLAYER_ID
-            && self.players.contains(&creature.owner_id)
-        {
-            let owner = i32::from(creature.owner_id);
-            enemy_owners.extend(self.players.iter().copied().filter(|&other| {
-                let enemy = i32::from(other);
-                other != creature.owner_id
-                    && other != NEUTRAL_PLAYER_ID
-                    && !kwd.vars.player_alliances.iter().any(|a| {
-                        let pair = (a.player_id_one, a.player_id_two);
-                        pair == (owner, enemy) || pair == (enemy, owner)
-                    })
-            }));
+        if creature.fighter {
+            if let Some(keeper) = self.keeper(side_id) {
+                let side = i32::from(side_id);
+                enemy_owners.extend((0..=u8::MAX).filter(|&other| {
+                    let enemy = i32::from(other);
+                    keeper.is_enemy(i16::from(other))
+                        && !kwd.vars.player_alliances.iter().any(|a| {
+                            let pair = (a.player_id_one, a.player_id_two);
+                            pair == (side, enemy) || pair == (enemy, side)
+                        })
+                }));
+            }
+        }
+        // Туннелирование: `KillPlayer.getNavigable` — рабочий герой
+        // в одиночку (`Tunneller`, по диагонали не копает), партия —
+        // при доступном рабочем (`PartyController.isWorkersAvailable`:
+        // живой, недееспособность не в счёт помехой). Гейт одиночного
+        // рабочего ограничен геройской стороной/партией: в Java
+        // `Tunneller` применяется только в планировании `KillPlayer`,
+        // а агент здесь ведёт и обычное руление (бес имперца сквозь
+        // скалу в Java не прокладывается). По диагонали в туннельном
+        // режиме не ходит никто (`PartyController.canMoveDiagonally`).
+        let hero_worker = creature.worker
+            && (i16::from(creature.owner_id) == GOOD_PLAYER_ID
+                || creature.hero_party_id != 0
+                || creature.party_id.is_some());
+        let party_has_worker = (creature.hero_party_id != 0
+            && self.creatures.iter().any(|member| {
+                member.hero_party_id == creature.hero_party_id
+                    && member.worker
+                    && !member.is_incapacitated()
+            }))
+            || (creature.party_id.is_some()
+                && self.creatures.iter().any(|member| {
+                    member.party_id == creature.party_id
+                        && member.worker
+                        && !member.is_incapacitated()
+                }));
+        let tunnel = hero_worker || party_has_worker;
+        if tunnel {
+            movement.can_move_diagonally = false;
         }
         CreatureAgent {
             movement,
             enemy_owners,
             party_follower: creature.party_id.is_some() && !creature.is_leader,
+            tunnel,
         }
     }
 
@@ -1737,7 +1836,13 @@ impl World {
 
         // FALLEN / GETTING_UP. Пока идёт отсчёт, `falling` не пускает ИИ:
         // так потерянное время совпадает с ожиданием анимаций.
+        // Приземлившимся в этом же такте отсчёт не тратим: `FALLEN`
+        // начинается в момент касания пола (`CreatureAi` пишется при
+        // смене состояния), а не на `tpf` раньше.
         for index in 0..self.creatures.len() {
+            if landed.iter().any(|&(landed_id, _)| landed_id.0 == index) {
+                continue;
+            }
             let Some(remaining) = self.creatures[index].fall_recovery else {
                 continue;
             };
@@ -1746,12 +1851,23 @@ impl World {
                 let creature = &mut self.creatures[index];
                 creature.fall_recovery = None;
                 creature.falling = false;
-                creature.ai_state = Some(AiState::Idle);
-                creature.state_started_at = self.game_time;
+                // `GETTING_UP.update` — `changeState(IDLE)`: в рулении нет
+                // rng для `IDLE.enter`, вход выполнит такт ИИ по флагу.
+                creature.landed_pending_idle = true;
             } else {
                 self.creatures[index].fall_recovery = Some(left);
             }
         }
+    }
+
+    /// Длительность `FALLEN` + `GETTING_UP` (`isStateTimeExceeded`):
+    /// FALLEN держится `max(stunDuration, FALLBACK)`, затем GETTING_UP —
+    /// длину анимации GET_UP. Общая для приземления и `knockDown`.
+    fn fall_recovery_seconds(&self, kwd: &KwdFile, index: usize) -> f32 {
+        let stun = self.creatures[index].stun_duration;
+        let fallback = self.fall_animation_seconds(kwd, index, animation_type::FALLBACK);
+        let get_up = self.fall_animation_seconds(kwd, index, animation_type::GET_UP);
+        stun.max(fallback) + get_up
     }
 
     /// Приземление (`CreatureFallSystem`): `DROPPED` со `stunDuration` > 0 —
@@ -1760,22 +1876,23 @@ impl World {
         let index = id.0;
         let stun = self.creatures[index].stun_duration;
         if fall_type == FallType::Dropped && stun > 0.0 {
-            // `isStateTimeExceeded`: FALLEN держится max(stunDuration, FALLBACK),
-            // затем GETTING_UP — длину анимации GET_UP.
-            let fallback = self.fall_animation_seconds(kwd, index, animation_type::FALLBACK);
-            let get_up = self.fall_animation_seconds(kwd, index, animation_type::GET_UP);
-            self.creatures[index].fall_recovery = Some(stun.max(fallback) + get_up);
+            self.creatures[index].fall_recovery = Some(self.fall_recovery_seconds(kwd, index));
             return;
         }
         let creature = &mut self.creatures[index];
         creature.falling = false;
-        creature.ai_state = Some(AiState::Idle);
-        creature.state_started_at = self.game_time;
+        // `CreatureFallSystem`: `changeState(IDLE)` — отложено до такта
+        // ИИ (см. `landed_pending_idle`).
+        creature.landed_pending_idle = true;
     }
 
     /// Порт `CreatureController.knockDown`: сбить с ног в `FALLEN` до
     /// подъёма (`GETTING_UP`); повторный удар перезапускает оглушение.
-    /// Без `CreatureAi` (в руке, падает, вселён) и недееспособных — no-op.
+    /// Без `CreatureAi` (в руке, падает, вселён) и недееспособных — no-op:
+    /// `isIncapacitated` (без здоровья/сознания, в воздухе `CreatureFall`,
+    /// в руке `InHand`) и `CreatureRecuperating` — спящего в логове не
+    /// сбивают. `falling`-флаг Java-компонента не заменяет: лежащее
+    /// существо (`fall_recovery`) сбивается повторно, как в оригинале.
     pub(super) fn knock_down(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
         let index = id.0;
         {
@@ -1786,6 +1903,8 @@ impl World {
                 || creature.hand_carried
                 || creature.health.is_none()
                 || creature.condition != CreatureCondition::Mobile
+                || creature.recuperating.is_some()
+                || creature.ai_state == Some(AiState::Sleeping)
             {
                 return;
             }
@@ -1793,11 +1912,10 @@ impl World {
         self.creatures[index].exit_state();
         self.creatures[index].clear_tasks();
         self.gold_work.remove(&id);
-        let fallback = self.fall_animation_seconds(kwd, index, animation_type::FALLBACK);
-        let get_up = self.fall_animation_seconds(kwd, index, animation_type::GET_UP);
+        let recovery = self.fall_recovery_seconds(kwd, index);
         let creature = &mut self.creatures[index];
         creature.stop_navigation();
-        creature.fall_recovery = Some(fallback + get_up);
+        creature.fall_recovery = Some(recovery);
         creature.falling = true;
     }
 
@@ -1864,68 +1982,119 @@ impl World {
 
     /// Цикл руления: отдельный от логики/ИИ и от частоты кадров рендера.
     /// `CreatureFallSystem` тикает отдельно (`tick_creature_fall`).
+    ///
+    /// После шага руления — порт `PositionSystem.processChangedEntities`:
+    /// смена тайла на блокирующую дверь (`Navigation` + `Owner` есть)
+    /// откатывает существо в центр предыдущего тайла и снимает маршрут
+    /// (`push_back_from_blocking_door`). Предыдущий тайл — `last_tile`
+    /// прошлого такта, как `mapTilesByEntities` у оригинала.
     pub fn tick_creature_steering(&mut self, kwd: &KwdFile, tpf: f32) {
-        for creature in &mut self.creatures {
+        for index in 0..self.creatures.len() {
+            let (hand_carried, falling, possessed, has_navigation, owner_id, previous_tile) = {
+                let creature = &self.creatures[index];
+                (
+                    creature.hand_carried,
+                    creature.falling,
+                    creature.possessed_movement.is_some(),
+                    creature.navigation.is_some(),
+                    creature.owner_id,
+                    creature.last_tile,
+                )
+            };
             // Существо в руке или в воздухе не рулит: позицией управляют
             // рука хранителя и `CreatureFallSystem`.
-            if creature.hand_carried || creature.falling {
+            if hand_carried || falling {
+                let creature = &mut self.creatures[index];
                 creature.steering = None;
+                creature.last_tile = position_tile(creature.pose.position);
                 continue;
             }
             // `MovementSystem` не рулит вселёнными существами: их движением
             // занимается `PossessedMovementSystem` (N1).
-            if creature.possessed_movement.is_some() {
+            if possessed {
+                let creature = &mut self.creatures[index];
                 creature.steering = None;
+                creature.last_tile = position_tile(creature.pose.position);
                 continue;
             }
-            let Some(route) = creature.navigation.as_ref() else {
+            if !has_navigation {
+                let creature = &mut self.creatures[index];
                 creature.steering = None;
+                creature.last_tile = position_tile(creature.pose.position);
                 continue;
+            }
+            // Руление и откат из двери — двумя заимствованиями: помощник
+            // откатывает по `&World`, а поза/маршрут живут в существе.
+            let still_navigating = {
+                let creature = &mut self.creatures[index];
+                let route = creature.navigation.as_ref().expect("navigation checked");
+                // MovementSystem пересоздаёт руление только при смене тайла цели.
+                if creature
+                    .steering
+                    .as_ref()
+                    .is_none_or(|s| s.target() != route.target)
+                {
+                    creature.steering = Steering::new(route, creature.effective_speed());
+                }
+                // Скорость Java считает по позиции агента, а не по `Position`.
+                let agent_position = creature
+                    .steering
+                    .as_ref()
+                    .and_then(Steering::agent_position)
+                    .unwrap_or(creature.pose.position);
+                let ground = position_tile(agent_position)
+                    .filter(|&(x, z)| x < self.width && z < self.height)
+                    .and_then(|(x, z)| {
+                        self.tiles
+                            .get(usize::from(z) * usize::from(self.width) + usize::from(x))
+                    })
+                    .map_or(Ground::Land, |tile| {
+                        if Self::has_flag(kwd, tile.terrain_id, terrain_flag::WATER) {
+                            Ground::Water
+                        } else if Self::has_flag(kwd, tile.terrain_id, terrain_flag::LAVA) {
+                            Ground::Lava
+                        } else {
+                            Ground::Land
+                        }
+                    });
+                let speed = max_speed(
+                    creature.effective_speed(),
+                    creature.health,
+                    creature.worker,
+                    creature.movement.can_fly,
+                    ground,
+                );
+                let stepped = creature
+                    .steering
+                    .as_mut()
+                    .is_some_and(|s| s.step(&mut creature.pose, speed, tpf));
+                if !stepped {
+                    creature.navigation = None;
+                    creature.steering = None;
+                }
+                stepped
             };
-            // MovementSystem пересоздаёт руление только при смене тайла цели.
-            if creature
-                .steering
-                .as_ref()
-                .is_none_or(|s| s.target() != route.target)
-            {
-                creature.steering = Steering::new(route, creature.effective_speed());
+            if still_navigating {
+                let (mut pose, mut navigation) = {
+                    let creature = &mut self.creatures[index];
+                    (creature.pose, creature.navigation.take())
+                };
+                let pushed_back = push_back_from_blocking_door(
+                    self,
+                    owner_id,
+                    &mut pose,
+                    &mut navigation,
+                    previous_tile,
+                );
+                let creature = &mut self.creatures[index];
+                creature.pose = pose;
+                creature.navigation = navigation;
+                if pushed_back {
+                    creature.steering = None;
+                }
             }
-            // Скорость Java считает по позиции агента, а не по `Position`.
-            let agent_position = creature
-                .steering
-                .as_ref()
-                .and_then(Steering::agent_position)
-                .unwrap_or(creature.pose.position);
-            let ground = position_tile(agent_position)
-                .filter(|&(x, z)| x < self.width && z < self.height)
-                .and_then(|(x, z)| {
-                    self.tiles
-                        .get(usize::from(z) * usize::from(self.width) + usize::from(x))
-                })
-                .map_or(Ground::Land, |tile| {
-                    if Self::has_flag(kwd, tile.terrain_id, terrain_flag::WATER) {
-                        Ground::Water
-                    } else if Self::has_flag(kwd, tile.terrain_id, terrain_flag::LAVA) {
-                        Ground::Lava
-                    } else {
-                        Ground::Land
-                    }
-                });
-            let speed = max_speed(
-                creature.effective_speed(),
-                creature.health,
-                creature.worker,
-                creature.movement.can_fly,
-                ground,
-            );
-            if !creature
-                .steering
-                .as_mut()
-                .is_some_and(|s| s.step(&mut creature.pose, speed, tpf))
-            {
-                creature.navigation = None;
-                creature.steering = None;
-            }
+            let creature = &mut self.creatures[index];
+            creature.last_tile = position_tile(creature.pose.position);
         }
     }
 
@@ -2187,6 +2356,7 @@ impl World {
             mana_gen_prayer: 0,
             mana_generation: 0,
             call_to_arms: None,
+            follow_target: None,
             manufacture_per_tick: 0,
             decompose_value: 0,
             torture_time_to_convert: 0.0,
@@ -2216,6 +2386,7 @@ impl World {
             navigation: None,
             retry: None,
             steering: None,
+            last_tile: position_tile(position),
             research_work: None,
             train_work: None,
             manufacture_work: None,
@@ -2228,6 +2399,7 @@ impl World {
             imprisoned_health_check: None,
             torture_work: None,
             pray_work: None,
+            guard_work: None,
             ai_dropped_at: None,
             ai_was_falling: false,
             ai_mood_seen: 0,
@@ -2260,6 +2432,7 @@ impl World {
             falling: false,
             fall: None,
             fall_recovery: None,
+            landed_pending_idle: false,
             stun_duration: 0.0,
             kill_player: None,
             senses: None,
@@ -2409,7 +2582,47 @@ mod tests {
         assert!(!creature.is_falling());
         assert!(creature.fall.is_none());
         assert_eq!(creature.position()[1], FLOOR_HEIGHT);
-        assert_eq!(creature.ai_state(), Some(AiState::Idle));
+        // `IDLE.enter` выполняет такт ИИ по `landed_pending_idle`
+        // (в рулении нет rng для входа в состояние).
+        assert!(creature.landed_pending_idle);
+        assert_eq!(creature.ai_state(), None);
+    }
+
+    /// `putToKeeperHand`: подъём в руку снимает автомат, задачу, цель,
+    /// бойца Ямы и плен/пытки; в руке ИИ не тикает.
+    #[test]
+    fn hand_pickup_strips_ai_state_and_tasks() {
+        let (kwd, mut world) = fixture();
+        let id = world.push_test_creature([2.0, 2.0], OWNER, false, true);
+        let other = world.push_test_creature([3.0, 2.0], OWNER, false, true);
+        {
+            let creature = &mut world.creatures[id.0];
+            creature.ai_state = Some(AiState::Work);
+            creature.recorded_state = Some(AiState::Work);
+            creature.research_work = Some(crate::world::research_work::test_research_work(true));
+            creature.attack_target = Some(other);
+            creature.combat_pit_fighter = true;
+            creature.imprisoned = true;
+            creature.follow_target = Some(other);
+        }
+
+        assert_eq!(world.take_hand_creature_at((2, 2), OWNER), Some(id));
+
+        let creature = world.creature(id).expect("creature");
+        assert!(creature.hand_carried());
+        assert_eq!(creature.ai_state(), None);
+        assert!(creature.recorded_state.is_none());
+        assert!(creature.research_work().is_none());
+        assert_eq!(creature.attack_target, None);
+        assert!(!creature.is_combat_pit_fighter());
+        assert!(!creature.is_imprisoned());
+        assert_eq!(creature.follow_target(), None);
+        assert!(creature.navigation().is_none());
+
+        // В руке такт ИИ полностью пропущен: состояние не появляется.
+        let mut rng = crate::navigation::JavaRandom::new(0);
+        world.tick_researcher(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
+        assert_eq!(world.creature(id).expect("creature").ai_state(), None);
     }
 
     /// `CreatureFallSystem.processTick`: касание пола публикует
@@ -2635,5 +2848,279 @@ mod tests {
         world.creatures[slapped.0].slap_started_at = Some(6.0);
         world.tick_summoned_reapers(&kwd, 6.0);
         assert!(world.summoned_reaper(slapped).unwrap().is_leaving());
+    }
+
+    /// Мир 5×1 со своей дверью на (1, 0); дверь на (2, 0) — игрока 4,
+    /// на (3, 0) — игрока 5.
+    fn door_world(locked: bool) -> (KwdFile, World) {
+        use ok_assets::kwd::catalog2::Door;
+        use ok_assets::kwd::terrain::Terrain;
+        use ok_assets::kwd::things::{DoorThing, Thing};
+
+        let door = |x, player_id| {
+            Thing::Door(DoorThing {
+                pos_x: x,
+                pos_y: 0,
+                door_id: 1,
+                player_id,
+                flag: u8::from(locked),
+                ..DoorThing::default()
+            })
+        };
+        let kwd = KwdFile {
+            map: Some(GameMap {
+                width: 5,
+                height: 1,
+                tiles: (0..5)
+                    .map(|_| Tile {
+                        terrain_id: 1,
+                        player_id: OWNER,
+                        bridge: BridgeTerrainType::None,
+                        unknown: 0,
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [(
+                    1,
+                    Terrain {
+                        terrain_id: 1,
+                        flags: terrain_flag::OWNABLE,
+                        ..Terrain::default()
+                    },
+                )]
+                .into(),
+            ),
+            doors: Some(
+                [(
+                    1,
+                    Door {
+                        flags: 0x0040,
+                        health: 100,
+                        door_id: 1,
+                        ..Door::default()
+                    },
+                )]
+                .into(),
+            ),
+            things: Some(vec![door(1, OWNER), door(2, 4), door(3, 5)]),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[OWNER, 4, 5]).expect("world");
+        (kwd, world)
+    }
+
+    /// Порт `PositionSystem.pushBack`: маршрут проложен сквозь дверь,
+    /// дверь заперлась на пути — существо откатывается в центр
+    /// предыдущего тайла, маршрут снят.
+    #[test]
+    fn steering_pushes_back_out_of_door_locked_mid_route() {
+        let (kwd, mut world) = door_world(false);
+        let id = world.push_test_creature([0.0, 0.0], OWNER, false, true);
+        world.creatures[id.0].navigation = Some(Route {
+            target: (4, 0),
+            face: None,
+            waypoints: vec![[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0], [4.0, 0.0]],
+        });
+        // Дверь запирается, когда существо уже в пути.
+        let door = world.doors_at((1, 0)).next().expect("door").0;
+        assert!(world.toggle_door_lock(door, OWNER));
+
+        for _ in 0..1200 {
+            world.tick_creature_steering(&kwd, STEERING_TICK);
+            if world.creatures[id.0].navigation.is_none() {
+                break;
+            }
+        }
+
+        let creature = world.creature(id).expect("creature");
+        assert!(creature.navigation().is_none());
+        assert_eq!(creature.pose.position, [0.0, 0.0]);
+    }
+
+    /// `CreatureController.canBreakDoor`: сторона с `Turncoat` ломает
+    /// двери того, с кем воюет её хранитель, — включая владельца вне
+    /// списка игроков; свои двери не ломает никогда.
+    #[test]
+    fn turncoat_side_breaks_correct_doors() {
+        let (kwd, mut world) = door_world(true);
+        let id = world.push_test_creature([0.0, 0.0], OWNER, false, false);
+        world.creatures[id.0].fighter = true;
+        let (own_door, enemy_door, outsider_door) = [
+            world.doors_at((1, 0)).next().expect("own").0,
+            world.doors_at((2, 0)).next().expect("enemy").0,
+            world.doors_at((3, 0)).next().expect("outsider").0,
+        ];
+
+        let agent = world.creature_agent(&kwd, world.creature(id).unwrap());
+        assert!(!agent.can_break_door(&world, own_door));
+        assert!(agent.can_break_door(&world, enemy_door));
+        assert!(agent.can_break_door(&world, outsider_door));
+        // Кандидаты не ограничены списком игроков: владелец 6 в мире
+        // отсутствует, но враг он по `Keeper.isEnemy` точно так же.
+        assert!(agent.enemy_owners.contains(&6));
+        assert!(!agent.enemy_owners.contains(&NEUTRAL_PLAYER_ID));
+
+        // Turncoat на сторону 4: враги теперь у хранителя 4.
+        assert!(world.turncoat_creature(id, 4, 100.0));
+        let agent = world.creature_agent(&kwd, world.creature(id).unwrap());
+        assert!(agent.can_break_door(&world, own_door));
+        assert!(!agent.can_break_door(&world, enemy_door));
+        assert!(agent.can_break_door(&world, outsider_door));
+
+        // Союз хранителей в рантайме снимает врага целиком.
+        world.turncoat_creature(id, OWNER, 100.0);
+        world.keeper_mut(OWNER).unwrap().create_alliance(4);
+        let agent = world.creature_agent(&kwd, world.creature(id).unwrap());
+        assert!(!agent.can_break_door(&world, own_door));
+        assert!(!agent.can_break_door(&world, enemy_door));
+        assert!(agent.can_break_door(&world, outsider_door));
+    }
+
+    /// `Tunneller`/`PartyController`: герой-рабочий и партия с рабочим
+    /// прокладывают путь сквозь копаемую (5.0) и пробиваемую (6.0)
+    /// породу, по диагонали в туннельном режиме не ходят.
+    #[test]
+    fn worker_and_party_worker_agents_tunnel_without_diagonal() {
+        use crate::navigation::get_cost;
+        use ok_assets::kwd::terrain::Terrain;
+
+        const LAND: u8 = 1;
+        const DIG_ROCK: u8 = 2;
+        const WALL: u8 = 3;
+        let kwd = KwdFile {
+            map: Some(GameMap {
+                width: 4,
+                height: 1,
+                tiles: [LAND, DIG_ROCK, WALL, LAND]
+                    .into_iter()
+                    .map(|terrain_id| Tile {
+                        terrain_id,
+                        player_id: 1,
+                        bridge: BridgeTerrainType::None,
+                        unknown: 0,
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [
+                    (
+                        LAND,
+                        Terrain {
+                            terrain_id: LAND,
+                            flags: terrain_flag::OWNABLE,
+                            ..Terrain::default()
+                        },
+                    ),
+                    (
+                        DIG_ROCK,
+                        Terrain {
+                            terrain_id: DIG_ROCK,
+                            flags: terrain_flag::SOLID | terrain_flag::DWARF_CAN_DIG_THROUGH,
+                            ..Terrain::default()
+                        },
+                    ),
+                    (
+                        WALL,
+                        Terrain {
+                            terrain_id: WALL,
+                            flags: terrain_flag::SOLID | terrain_flag::ATTACKABLE,
+                            ..Terrain::default()
+                        },
+                    ),
+                ]
+                .into(),
+            ),
+            ..KwdFile::default()
+        };
+        let mut world = World::new(&kwd, &[1, OWNER]).expect("world");
+        // Герой-гном (рабочий стороны Добра) в одиночку — `Tunneller`.
+        let dwarf = world.push_test_creature([0.0, 0.0], 1, true, false);
+        // Боец той же геройской партии с гномом.
+        let knight = world.push_test_creature([0.0, 0.0], 1, false, false);
+        world.creatures[dwarf.0].hero_party_id = 7;
+        world.creatures[knight.0].hero_party_id = 7;
+
+        for (id, label) in [(dwarf, "dwarf"), (knight, "party knight")] {
+            let agent = world.creature_agent(&kwd, world.creature(id).unwrap());
+            assert!(agent.can_tunnel(), "{label} должен туннелировать");
+            assert!(!agent.movement().can_move_diagonally, "{label}: без диагонали");
+            let path = PathFinder::new(&world, &kwd, agent)
+                .find_path((0, 0), (3, 0))
+                .unwrap_or_else(|| panic!("{label}: путь сквозь породу"));
+            assert_eq!(path.points, vec![(0, 0), (1, 0), (2, 0), (3, 0)], "{label}");
+            let agent = world.creature_agent(&kwd, world.creature(id).unwrap());
+            assert_eq!(
+                get_cost(&world, &kwd, &agent, Some((0, 0)), (1, 0), false),
+                Some(5.0),
+                "{label}: рытьё"
+            );
+            assert_eq!(
+                get_cost(&world, &kwd, &agent, Some((1, 0)), (2, 0), false),
+                Some(6.0),
+                "{label}: пробивание"
+            );
+        }
+
+        // Обычный герой без рабочих в партии путь сквозь породу не находит.
+        let loner = world.push_test_creature([0.0, 0.0], 1, false, false);
+        let agent = world.creature_agent(&kwd, world.creature(loner).unwrap());
+        assert!(!agent.can_tunnel());
+        assert!(agent.movement().can_move_diagonally);
+        assert!(PathFinder::new(&world, &kwd, agent)
+            .find_path((0, 0), (3, 0))
+            .is_none());
+    }
+
+    /// `CreatureController.knockDown`: длительность —
+    /// `max(stunDuration, FALLBACK) + GET_UP`; спящего в логове
+    /// (`CreatureRecuperating`) не сбивают.
+    #[test]
+    fn knock_down_uses_max_stun_and_spares_sleeping() {
+        let (kwd, mut world) = fixture();
+        let id = world.push_test_creature([2.0, 2.0], OWNER, false, false);
+        // Каталога у тестового существа нет: анимации FALLBACK/GET_UP — 0.
+        world.creatures[id.0].stun_duration = 2.5;
+        world.knock_down(&kwd, id);
+        let creature = world.creature(id).expect("creature");
+        assert_eq!(creature.fall_recovery, Some(2.5));
+        assert!(creature.falling);
+
+        let sleeper = world.push_test_creature([3.0, 3.0], OWNER, false, false);
+        world.creatures[sleeper.0].stun_duration = 2.5;
+        world.creatures[sleeper.0].recuperating = Some(crate::world::CreatureRecuperating {
+            start_time: 0.0,
+            health_check_time: 0.0,
+            mood_check_time: 0.0,
+        });
+        world.knock_down(&kwd, sleeper);
+        let creature = world.creature(sleeper).expect("creature");
+        assert_eq!(creature.fall_recovery, None);
+        assert!(!creature.falling);
+    }
+
+    /// Приземление в такте касания пола отсчёт `FALLEN` не тратит:
+    /// `fall_recovery` полон в такт приземления.
+    #[test]
+    fn landing_tick_does_not_spend_fall_recovery() {
+        let (kwd, mut world) = fixture();
+        let id = world.push_test_creature([2.0, 2.0], OWNER, false, true);
+        world.creatures[id.0].stun_duration = 1.0;
+        world.creatures[id.0].hand_carried = true;
+        assert!(world.drop_hand_creature_at_for_player(id, (2, 2), OWNER));
+
+        for _ in 0..600 {
+            world.tick_creature_fall(&kwd, STEERING_TICK);
+            if world.creature(id).expect("creature").fall_recovery.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            world.creature(id).expect("creature").fall_recovery,
+            Some(1.0)
+        );
+        world.tick_creature_fall(&kwd, STEERING_TICK);
+        let left = world.creature(id).expect("creature").fall_recovery.expect("recovery");
+        assert!(left < 1.0 && left > 1.0 - 2.0 * STEERING_TICK, "left={left}");
     }
 }

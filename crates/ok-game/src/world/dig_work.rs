@@ -426,7 +426,14 @@ impl World {
         rng: &mut JavaRandom,
     ) -> Option<WorkRequest> {
         let creature = &mut self.creatures[id.0];
-        if creature.owner_id < KEEPER1_ID as u8 {
+        // В руке рабочий не тикает (`putToKeeperHand` снял `CreatureAi`).
+        if creature.hand_carried {
+            return None;
+        }
+        // Рабочий геройской партии (владелец GOOD) тикает здесь же:
+        // боевые состояния и задачу лидера ведёт этот такт, а не
+        // `tick_researcher`, которого у рабочих нет.
+        if creature.owner_id < KEEPER1_ID as u8 && creature.hero_party_id == 0 {
             return None;
         }
         if creature.condition != CreatureCondition::Mobile {
@@ -435,6 +442,11 @@ impl World {
             }
             creature.haul_work = None;
             self.gold_work.remove(&id);
+            return None;
+        }
+        // Сознательный пленник/пытаемый: `IMPRISONED`/`TORTURED.update`
+        // в Java пуст и у рабочего.
+        if creature.imprisoned || creature.tortured_info.is_some() {
             return None;
         }
         // `startPossession` снимает `CreatureAi`: вселённый рабочий не
@@ -456,6 +468,13 @@ impl World {
                 }
                 _ => return None,
             }
+        }
+        // Приземление рабочего: `IDLE` без `IDLE.enter` не-рабочего —
+        // входом рабочего автомата служит очередь безработных ниже.
+        if creature.landed_pending_idle {
+            creature.landed_pending_idle = false;
+            creature.ai_state = Some(super::AiState::Idle);
+            creature.state_started_at = time;
         }
         let Some(feet) = position_tile(creature.pose.position) else { return None };
         let stopped = creature.navigation().is_none();
@@ -509,6 +528,12 @@ impl World {
             self.creatures[id.0].haul_work = None;
             self.gold_work.remove(&id);
             return Some(WorkRequest::Enter);
+        }
+
+        // Герой-рабочий партии: задачу исполняет лидер здесь (ведомые
+        // партию не ведут; `FOLLOW` у рабочих в порту не заведён).
+        if self.creatures[id.0].hero_party_id != 0 && self.creatures[id.0].is_leader {
+            self.hero_objective_update(kwd, id, time);
         }
 
         // `CarryGoldToTreasuryTask`: рабочий идёт к выданной Сокровищнице и
@@ -2248,5 +2273,42 @@ mod tests {
         let work = world.creatures[id.0].dig_work.expect("digging continues");
         assert_eq!(work.tile, (1, 0));
         assert!(work.elapsed.is_some());
+    }
+
+    /// Рабочий-лидер геройской партии: владелец GOOD не отсекает такт,
+    /// задача `SEND_TO_ACTION_POINT` ведёт его к точке действия
+    /// из `tick_digger`.
+    #[test]
+    fn hero_party_worker_leader_takes_objective_in_tick_digger() {
+        use ok_assets::kwd::things::{objective, ActionPoint};
+
+        let mut kwd = fixture();
+        kwd.things.as_mut().expect("things").push(Thing::ActionPoint(ActionPoint {
+            start_x: 3,
+            start_y: 2,
+            end_x: 3,
+            end_y: 2,
+            id: 9,
+            ..ActionPoint::default()
+        }));
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let id = WorldCreatureId(0);
+        {
+            let creature = &mut world.creatures[id.0];
+            assert!(creature.worker);
+            creature.owner_id = crate::keeper::GOOD_PLAYER_ID as u8;
+            creature.hero_party_id = 7;
+            creature.is_leader = true;
+            creature.hero_objective_kind = objective::SEND_TO_ACTION_POINT;
+            creature.hero_objective_target = 9;
+        }
+        let mut rng = JavaRandom::new(0);
+
+        let _ = world.tick_digger(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
+
+        assert!(
+            world.creatures[id.0].navigation.is_some(),
+            "hero worker leader navigates to the action point"
+        );
     }
 }

@@ -25,7 +25,7 @@ use ok_assets::kwd::KwdFile;
 
 use crate::keeper::{Keeper, KEEPER1_ID};
 use crate::movement::position_tile;
-use crate::navigation::{offset, JavaRandom, PathFinder, Point, CARDINAL};
+use crate::navigation::{ground_walker_navigable, offset, JavaRandom, PathFinder, Point, CARDINAL};
 use crate::researchable::ResearchableType;
 
 use super::pay::misc_value;
@@ -79,8 +79,9 @@ pub(super) const WANTED_GAMBLER: u8 = 9;
 
 /// Комната, которую просят существа, по типу хранилища (`ROOMS_WANTED`):
 /// золото, логово, еда, исследователь, тренирующийся, производитель,
-/// пленник, жертва пыток, молящийся, игрок.
-const ROOMS_WANTED: [(u8, u8); 10] = [
+/// пленник, жертва пыток, молящийся, игрок, страж (`WANTED_GUARD` из
+/// `guard.rs`; комната 9 — `ROOM_GUARD_ROOM` в Java).
+const ROOMS_WANTED: [(u8, u8); 11] = [
     (0, 1),
     (1, 2),
     (2, 4),
@@ -91,6 +92,7 @@ const ROOMS_WANTED: [(u8, u8); 10] = [
     (7, 12),
     (8, 13),
     (9, 15),
+    (10, 9),
 ];
 /// Длительность просьбы комнаты в минутах игры (`ROOM_ASK_MINUTES`).
 fn room_ask_minutes(room_id: u8) -> i32 {
@@ -1735,15 +1737,9 @@ impl World {
     }
 
     fn ai_walk_reachable(&self, kwd: &KwdFile, player_id: u8, from: Point, to: Point) -> bool {
-        let Some(creature) = self
-            .creatures
-            .iter()
-            .find(|c| c.owner_id == player_id && !c.removed && c.health.is_some())
-        else {
-            return false;
-        };
-        let agent = self.creature_agent(kwd, creature);
-        PathFinder::new(self, kwd, agent).is_reachable(from, to)
+        // `KeeperAiSystem.getWalker(playerId)`: синтетический ходок игрока,
+        // а не любое его существо с его же способностями.
+        PathFinder::new(self, kwd, ground_walker_navigable(player_id)).is_reachable(from, to)
     }
 
     fn ai_get_bridge(&self, kwd: &KwdFile, player_id: u8, water: bool) -> Option<u8> {

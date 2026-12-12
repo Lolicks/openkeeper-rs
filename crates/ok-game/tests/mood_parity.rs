@@ -355,6 +355,8 @@ Some(AiState::Stunned) => "STUNNED".into(),
         Some(AiState::Dancing) => "DANCING".into(),
         Some(AiState::HeroRecuperating) => "HERO_RECUPERATING".into(),
         Some(AiState::CastSpell) => "CAST_SPELL".into(),
+        Some(AiState::Follow) => "FOLLOW".into(),
+        Some(AiState::CombatPit) => "COMBAT_PIT".into(),
         None => "-".into(),
     };
     let need = c.sleep().map_or_else(|| "-".into(), |sleep| sleep.sleep_need.to_string());

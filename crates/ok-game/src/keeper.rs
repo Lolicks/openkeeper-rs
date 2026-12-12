@@ -61,6 +61,14 @@ pub struct Keeper {
     killer_id: i16,
     /// Java `transient boolean resultSet` — не сохраняется.
     result_set: bool,
+    /// Результат, зафиксированный скриптом уровня (`WIN_GAME`/`LOSE_GAME`
+    /// -> `GameController.endGame(playerId, win)`): `Some(true)` — победа,
+    /// `Some(false)` — поражение. В Java сам `win` хранит только глобальный
+    /// `GameResult` контроллера; здесь значение держит хранитель, чтобы
+    /// `World::game_result` мог отдать ему приоритет над выводом из
+    /// уничтожения Сердец. `claim_result` без значения (пути поражения в
+    /// `defeat.rs`) оставляет поле пустым — тогда работает вывод.
+    claimed_win: Option<bool>,
     allies: HashSet<i16>,
 }
 
@@ -100,6 +108,7 @@ impl Default for Keeper {
             destroyed: false,
             killer_id: 0,
             result_set: false,
+            claimed_win: None,
             allies: HashSet::with_capacity(4),
         }
     }
@@ -193,6 +202,30 @@ impl Keeper {
         let first = !self.result_set;
         self.result_set = true;
         first
+    }
+
+    /// Порт `GameController.endGame(playerId, win)` (`GameController.java:357-372`):
+    /// первый результат побеждает (`claimResult`), повторные вызовы его не
+    /// меняют. Возвращает `true`, только если результат зафиксирован сейчас.
+    pub fn claim_result_with(&mut self, win: bool) -> bool {
+        if self.result_set {
+            return false;
+        }
+        self.result_set = true;
+        self.claimed_win = Some(win);
+        true
+    }
+
+    /// Зафиксированный скриптом результат (`win == true` — победа), если его
+    /// выставлял `claim_result_with`.
+    pub fn claimed_result(&self) -> Option<bool> {
+        self.claimed_win
+    }
+
+    /// Выставлялся ли результат вообще (`resultSet`), включая бессмысленный
+    /// `claim_result` путей поражения.
+    pub fn result_claimed(&self) -> bool {
+        self.result_set
     }
 
     pub fn ai_type(&self) -> AiType {
@@ -548,6 +581,27 @@ mod tests {
         // Результат выставляется только один раз.
         assert!(keeper.claim_result());
         assert!(!keeper.claim_result());
+    }
+
+    #[test]
+    fn claim_result_with_keeps_first_value() {
+        let mut keeper = Keeper::with_ai(false, KEEPER1_ID);
+        assert_eq!(keeper.claimed_result(), None);
+        assert!(!keeper.result_claimed());
+
+        assert!(keeper.claim_result_with(true));
+        assert_eq!(keeper.claimed_result(), Some(true));
+        assert!(keeper.result_claimed());
+        // Второй результат не применяется (Java `endGame` выходит рано).
+        assert!(!keeper.claim_result_with(false));
+        assert_eq!(keeper.claimed_result(), Some(true));
+        assert!(!keeper.claim_result());
+
+        // Бессмысленный `claim_result` блокирует последующий скриптовый.
+        let mut keeper = Keeper::with_ai(false, KEEPER1_ID);
+        assert!(keeper.claim_result());
+        assert!(!keeper.claim_result_with(true));
+        assert_eq!(keeper.claimed_result(), None);
     }
 
     #[test]

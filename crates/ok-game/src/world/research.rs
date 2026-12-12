@@ -95,11 +95,24 @@ impl WorldResearch {
                     let creatures = player.keeper.available_creatures_mut();
                     let creature_id = record.type_id as i16;
                     if creature_available {
-                        if let Err(index) = creatures.binary_search(&creature_id) {
+                        if !creatures.contains(&creature_id) {
+                            // `setTypeAvailable`: список сортируется по
+                            // `Creature.compareTo` (`orderInEditor`), не по id.
+                            let editor_order = |id: i16| {
+                                kwd.creatures
+                                    .as_ref()
+                                    .and_then(|defs| defs.get(&id))
+                                    .map_or(u8::MAX, |def| def.order_in_editor)
+                            };
+                            let new_order = editor_order(creature_id);
+                            let index = creatures
+                                .iter()
+                                .position(|&existing| editor_order(existing) > new_order)
+                                .unwrap_or(creatures.len());
                             creatures.insert(index, creature_id);
                         }
-                    } else if let Ok(index) = creatures.binary_search(&creature_id) {
-                        creatures.remove(index);
+                    } else {
+                        creatures.retain(|&existing| existing != creature_id);
                     }
                     continue;
                 }
@@ -165,6 +178,23 @@ impl WorldResearch {
                 control.initialize(&mut player.keeper, &order);
             }
             players.insert(id, player);
+        }
+        // `GameController.setupPlayers` (`GameController.java:213-218`):
+        // союзы из переменных уровня выставляются в обе стороны
+        // (`createAlliance` проверяет наличие каждого хранителя).
+        for alliance in &kwd.vars.player_alliances {
+            let (Ok(one), Ok(two)) = (
+                u8::try_from(alliance.player_id_one),
+                u8::try_from(alliance.player_id_two),
+            ) else {
+                continue;
+            };
+            if let Some(player) = players.get_mut(&one) {
+                player.keeper.create_alliance(i16::from(two));
+            }
+            if let Some(player) = players.get_mut(&two) {
+                player.keeper.create_alliance(i16::from(one));
+            }
         }
         Self {
             order,

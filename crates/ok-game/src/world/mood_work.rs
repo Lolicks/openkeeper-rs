@@ -29,13 +29,18 @@
 //!   ничейный, не твёрдый и достижимый. Дойдя, существо снимает задачу и в
 //!   следующий такт уходит в `IDLE`.
 //!
+//! Комнатные работы настроения `TRAIN`/`MANUFACTURE`/`GUARD`/`TORTURE`
+//! перенесены прямыми назначениями (`assign_job`); `DRINK` — задача
+//! `Gamble` с гейтом золота, как в Java. Для `MANUFACTURE`/`GUARD`
+//! настроение использует варианты без гейта `JobPicked` и без
+//! `ROOM_WANTED` (как `assign_research_task`); для пыток —
+//! `try_assign_torture` с её просьбой о Пыточной.
+//!
 //! Не перенесены: `CreatureFallSystem` (падение и уход из подземелья —
 //! существо в портале так и стоит, `CreatureFall` с него не снимается),
 //! событие `CREATURE_SULK` и анимация `ANGRY` (логики не меняют),
 //! `removeFromRoomStrorage` (существа в хранилищах
-//! комнат в Rust нет), комнатные работы тренировки, мастерской, охраны,
-//! пыток и `DRINK` (этих комнат в Rust нет, такая работа
-//! недоступна, а `ROOM_WANTED` не посылается). Удаления комнат в Rust нет,
+//! комнат в Rust нет). Удаления комнат в Rust нет,
 //! поэтому `Leave.isValid` (портал не снесён) всегда истинно.
 
 use ok_assets::kwd::catalog::TileConstruction;
@@ -44,7 +49,7 @@ use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
-use super::mood::{is_need_anger_held, CreatureMood, REASON_OTHER};
+use super::mood::{is_held_by_call_to_arms, is_need_anger_held, CreatureMood, REASON_OTHER};
 use super::pay::misc_value;
 use super::research_work::AiState;
 use super::{GameEvent, GameEventType, World, WorldCreatureId, NEUTRAL_PLAYER_ID};
@@ -166,11 +171,24 @@ impl World {
         self.fast_math = JavaRandom::new(seed);
     }
 
-    /// `chooseOnWeight` из `findWork`: бросок `nextDouble` по весам любимых
-    /// работ. Из них перенесено только исследование, поэтому выбор всегда
-    /// падает на него, но бросок, как в Java, тратится.
-    pub(super) fn choose_on_weight(&mut self) {
-        self.fast_math.next_double();
+    /// `chooseOnWeight` из `findWork`: бросок `nextDouble` по весам
+    /// доступных любимых работ; возвращается индекс выбранной работы.
+    /// Как в Java, бросок тратится всегда, когда список непуст.
+    pub(super) fn choose_job_on_weight(&mut self, chances: &[i32]) -> Option<usize> {
+        if chances.is_empty() {
+            return None;
+        }
+        let complete: i32 = chances.iter().sum();
+        let roll = self.fast_math.next_double() * f64::from(complete);
+        let mut count = 0.0;
+        for (index, &chance) in chances.iter().enumerate() {
+            count += f64::from(chance);
+            if count >= roll {
+                return Some(index);
+            }
+        }
+        // Java здесь вернул бы null;float-округление выбора не меняет.
+        Some(chances.len() - 1)
     }
 
     /// `CreatureController.findMoodJob`.
@@ -185,15 +203,18 @@ impl World {
         let creature = &self.creatures[id.0];
         let threshold = CreatureMood::runtime_threshold(i32::from(def.attributes.unhappy_threshold));
         let state = creature.mood.map_or(0, |mood| mood.state(threshold));
-        if state == 0 || is_need_anger_held(def, creature) {
+        // `findMoodJob`: ни гнев нужд (`isNeedAngerHeld`), ни Призыв к
+        // оружию (`isHeldByCallToArms` в `CreatureMoodSystem`) работы
+        // настроения не дают.
+        if state == 0 || is_need_anger_held(def, creature) || is_held_by_call_to_arms(self, creature) {
             return false;
         }
         let (unhappy, angry) = creature.mood_job;
-        if state == 2 && time - angry >= MOOD_JOB_INTERVAL && self.assign_mood_job(kwd, id, def, &def.angry_jobs, rng) {
+        if state == 2 && time - angry >= MOOD_JOB_INTERVAL && self.assign_mood_job(kwd, id, def, &def.angry_jobs, time, rng) {
             self.creatures[id.0].mood_job = (unhappy, time);
             return true;
         }
-        if time - unhappy >= MOOD_JOB_INTERVAL && self.assign_mood_job(kwd, id, def, &def.unhappy_jobs, rng) {
+        if time - unhappy >= MOOD_JOB_INTERVAL && self.assign_mood_job(kwd, id, def, &def.unhappy_jobs, time, rng) {
             self.creatures[id.0].mood_job = (time, angry);
             return true;
         }
@@ -208,6 +229,7 @@ impl World {
         id: WorldCreatureId,
         def: &Creature,
         jobs: &[JobPreference],
+        time: f64,
         rng: &mut JavaRandom,
     ) -> bool {
         let mut order: Vec<u32> = jobs.iter().map(|job| job.job_type).collect();
@@ -220,14 +242,21 @@ impl World {
                 break;
             }
         }
-        order.into_iter().any(|job| self.assign_job(kwd, id, def, job, rng))
+        order.into_iter().any(|job| self.assign_job(kwd, id, def, job, time, rng))
     }
 
     /// `TaskManager.assignTask` для работ настроения.
-    fn assign_job(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, job: u32, rng: &mut JavaRandom) -> bool {
+    fn assign_job(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, job: u32, time: f64, rng: &mut JavaRandom) -> bool {
         match job {
             job_type::RESEARCH => self.assign_research_task(kwd, id, def, rng),
+            job_type::MANUFACTURE => self.assign_manufacture_task(kwd, id, def, rng),
+            job_type::GUARD => self.assign_guard_task(kwd, id, rng),
+            job_type::TORTURE => self.try_assign_torture(kwd, id, def, time, rng),
             job_type::PRAY => self.assign_pray_task(kwd, id, def, rng),
+            job_type::TRAIN => self.try_assign_train(kwd, id, time, rng),
+            // `DRINK` в Java — та же задача `Gamble` с гейтом золота
+            // (`TaskManager.java:1262-1268`), отдельной задачи питья нет.
+            job_type::DRINK => self.go_gambling(kwd, id, def, time, rng),
             job_type::SULK => self.assign_sulk_task(kwd, id, def),
             job_type::LEAVE => self.assign_leave_task(kwd, id, false),
             job_type::EXPLORE => self.assign_explore_task(kwd, id, rng),
@@ -243,8 +272,7 @@ impl World {
                 self.set_mood_work(id, MoodWork::new(MoodTask::Rebel, tile));
                 true
             }
-            // Тренировки, мастерской, охраны, пыток и Казино в Rust нет;
-            // прочие работы в оригинале недоступны
+            // Прочие работы в оригинале недоступны
             _ => false,
         }
     }
@@ -467,8 +495,9 @@ impl World {
         let keeper = self.creatures[id.0].owner_id;
         self.remove_lair(id);
         let creature = &mut self.creatures[id.0];
-        // Как и convertCreature, меняется только Owner (не владелец в Navigable)
+        // `new Owner(GOOD, GOOD)`: обе части владельца.
         creature.owner_id = GOOD_PLAYER_ID as u8;
+        creature.control_id = GOOD_PLAYER_ID as u8;
         creature.kill_player = Some(keeper);
         // `CreatureController.rebel`: событие видит только прежний хранитель.
         self.emit_game_event(GameEvent::new(GameEventType::CreatureRebelled).to_player(keeper));
@@ -726,5 +755,55 @@ mod tests {
         world.creatures[id.0].hand_carried = false;
         world.tick_mood(&kwd, 23.0, 0.5);
         assert_eq!(other(&world), 2 * (40 / 4));
+    }
+
+    /// `findMoodJob`: под поднятым знаменем Призыва к оружию работа
+    /// настроения не даётся, без знамени — даётся.
+    #[test]
+    fn mood_job_held_by_call_to_arms_banner() {
+        use crate::world::WorldBanner;
+        use ok_assets::kwd::creatures::JobPreference;
+
+        let (mut kwd, mut world) = fixture(&[(OWNER, 2, 2)]);
+        let id = WorldCreatureId(0);
+        let def = kwd.creatures.as_mut().expect("creatures").get_mut(&1).expect("def");
+        def.unhappy_jobs = [
+            JobPreference { job_type: job_type::EXPLORE, chance: 100, ..JobPreference::default() },
+            JobPreference::default(),
+        ];
+        world.creatures[id.0].mood.as_mut().expect("mood").counters = [0, 0, 0, 0, 0, 30_000];
+        // `EXPLORE` ищет ничейный достижимый тайл: карта фикстуры своя.
+        for tile in &mut world.tiles {
+            tile.owner_id = NEUTRAL_PLAYER_ID;
+        }
+        let def = definition(&kwd).clone();
+        let mut rng = JavaRandom::new(0);
+
+        world.banners.push(Some(WorldBanner {
+            owner_id: OWNER,
+            position: (2, 2),
+            wave_time: 0.0,
+            upkeep_time: 0.0,
+            call_time: 0.0,
+            calls: 0,
+            remove_time: -1.0,
+            mana_generation: 0,
+        }));
+        assert!(!world.find_mood_job(&kwd, id, &def, 10.0, &mut rng), "banner holds mood job");
+
+        world.banners.clear();
+        assert!(world.find_mood_job(&kwd, id, &def, 10.0, &mut rng), "no banner: mood job given");
+        assert!(world.creatures[id.0].mood_work.is_some());
+    }
+
+    /// `chooseOnWeight`: одна работа выбирается всегда; из двух
+    /// равновероятных — одна из них (бросок тратится в обоих случаях).
+    #[test]
+    fn choose_job_on_weight_picks_available() {
+        let (_kwd, mut world) = fixture(&[(OWNER, 2, 2)]);
+        assert_eq!(world.choose_job_on_weight(&[100]), Some(0));
+        let picked = world.choose_job_on_weight(&[50, 50]);
+        assert!(matches!(picked, Some(0) | Some(1)));
+        assert_eq!(world.choose_job_on_weight(&[]), None);
     }
 }

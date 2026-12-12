@@ -15,7 +15,7 @@
 //!   Ямы получают `combat_pit_opponent` вместо обычного выбора цели.
 
 use ok_assets::kwd::creatures::Creature;
-use ok_assets::kwd::things::{action_point_flag, thing_creature_flag};
+use ok_assets::kwd::things::action_point_flag;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
@@ -32,17 +32,6 @@ const OWN_LAND_WANDER_DISTANCE: i32 = 10;
 const DEFAULT_COMBAT_PIT_MAX_LEVEL: i32 = 8;
 /// Значение `MODIFY_ANGER_OF_COMBAT_PIT_VICTOR` по умолчанию (`Variable.java:418`).
 const DEFAULT_COMBAT_PIT_VICTOR_ANGER: i32 = -16400;
-
-/// Маркер в `hero_objective_kind` отступающего героя.
-///
-/// В Java такого `Objective` нет: `RETURN_TO_HERO_LAIR` — флаг вещи
-/// (`Thing.CreatureFlag(0x010)`), а `Thing.HeroParty.Objective` его не
-/// содержит; оригинал ставит только `Navigation` к точке и состояние
-/// `HERO_RECUPERATING`. Значение флага (0x10) в enum задач не занято
-/// (`NONE` 0, `DESTROY_ROOMS` 11, …, `JAIL_BREAK` 27), поэтому оно же
-/// служит Rust-стороне меткой текущей цели героя; `hero_parties` эту
-/// метку не обрабатывает и не сбрасывает.
-const HERO_OBJECTIVE_RETURN_TO_HERO_LAIR: u8 = thing_creature_flag::RETURN_TO_HERO_LAIR;
 
 /// Переменная уровня или java-значение по умолчанию, когда её нет в KWD.
 fn misc_value_or(kwd: &KwdFile, kind: MiscType, default: i32) -> i32 {
@@ -102,14 +91,16 @@ impl World {
                 Some((point.id, (x, y)))
             })
             .collect();
-        for (point_id, target) in candidates {
+        for (_point_id, target) in candidates {
             let request = RouteRequest { target, face: None, work_position: None };
             let order = self.navigate_creature(kwd, id, request, self.game_time);
             if matches!(order, CreatureOrder::Moving | CreatureOrder::AttackDoor(_)) {
                 let creature = &mut self.creatures[id.0];
                 creature.exit_state();
-                creature.hero_objective_kind = HERO_OBJECTIVE_RETURN_TO_HERO_LAIR;
-                creature.hero_objective_target = i32::from(point_id);
+                // В Java задача героя здесь не трогается: только навигация
+                // к точке и состояние; после выздоровления (`IDLE` из
+                // `HERO_RECUPERATING`) прежняя задача продолжается через
+                // `findStuffToDo`.
                 creature.ai_state = Some(AiState::HeroRecuperating);
                 return true;
             }
@@ -484,14 +475,18 @@ mod tests {
             .unwrap()
             .clone();
         world.creatures[id.0].ai_state = Some(AiState::Fight);
+        // Задача героя отступлением не трогается (в Java — только навигация
+        // и состояние; продолжится через `findStuffToDo` после выздоровления).
+        world.creatures[id.0].hero_objective_kind = 7;
+        world.creatures[id.0].hero_objective_target = 99;
         hurt(&mut world, id);
 
         assert!(world.withdraw_to_hero_lair(&kwd, id, &def));
 
         let creature = world.creature(id).expect("hero");
         assert_eq!(creature.ai_state(), Some(AiState::HeroRecuperating));
-        assert_eq!(creature.hero_objective_kind(), HERO_OBJECTIVE_RETURN_TO_HERO_LAIR);
-        assert_eq!(creature.hero_objective_target(), i32::from(LAIR_ID));
+        assert_eq!(creature.hero_objective_kind(), 7);
+        assert_eq!(creature.hero_objective_target(), 99);
         assert_eq!(creature.navigation().expect("path").target, LAIR_TILE);
     }
 

@@ -142,6 +142,9 @@ impl LevelSimulation {
                 let hz = f64::from(self.clock.logic_hz);
                 let time = tick as f64 / hz;
                 let tpf = (1.0 / hz) as f32;
+                // `NavigationService.processTick`: области достижимости
+                // живут один логический такт.
+                world.begin_navigation_tick();
                 if self.research_only {
                     world.tick_research_logic(kwd, time, tpf, &mut self.room_rng);
                 } else {
@@ -299,9 +302,19 @@ mod tests {
                 id_next: 0,
                 id_child: 0,
                 repeat_times: 255,
-                data: [("textId".to_owned(), 42)].into_iter().collect(),
+                // Уровневое дерево — `TriggerControl`: DISPLAY_TEXT_STRING
+                // там no-op (`PlayerTriggerControl` только в деревьях
+                // игроков), срабатывание проверяем действием FLAG:
+                // флаг 5 = 42 (`flag` 0x8 — EQUAL).
+                data: [
+                    ("flagId".to_owned(), 5),
+                    ("flag".to_owned(), 0x8),
+                    ("value".to_owned(), 42),
+                ]
+                .into_iter()
+                .collect(),
             },
-            action_type: action_type::DISPLAY_TEXT_STRING,
+            action_type: action_type::FLAG,
         });
         let kwd = KwdFile {
             level: Some(LevelInfo {
@@ -341,13 +354,8 @@ mod tests {
             Duration::from_nanos(100_000_000),
             |_, _| {},
         );
-        assert_eq!(
-            simulation.take_trigger_events(),
-            vec![TriggerEvent::DisplayTextString {
-                text_id: 42,
-                trigger_id: 2
-            }]
-        );
+        assert_eq!(simulation.trigger_state().flag(5), 42);
+        assert!(simulation.take_trigger_events().is_empty());
     }
 
     /// Ровная карта 4x3 из земли игрока 3 для проверки фазы `Steering`.
