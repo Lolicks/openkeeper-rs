@@ -113,13 +113,13 @@ pub(super) struct GoldWork {
 
 /// Чертёж, куда несут ящик (`ArmTrapTask` — ловушка, `BuildDoorTask` — дверь).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum BlueprintRef {
+pub enum BlueprintRef {
     Trap(usize),
     Door(super::WorldDoorId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HaulPhase {
+pub enum HaulPhase {
     Fetch,
     Deliver,
 }
@@ -129,7 +129,7 @@ pub(super) enum HaulPhase {
 /// Приоритет очереди задач — 100 (`AbstractTask`), как у остальных
 /// задач, кроме копания (10) и захвата стены (176).
 #[derive(Debug, Clone, Copy)]
-pub(super) enum HaulWork {
+pub enum HaulWork {
     Crate {
         object: WorldObjectId,
         blueprint: BlueprintRef,
