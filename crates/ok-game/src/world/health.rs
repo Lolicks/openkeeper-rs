@@ -25,8 +25,7 @@
 //! Замороженное существо при смерти раскалывается и не оставляет трупа
 //! (`processDeath` → `shatter` → `remove`).
 //! Не перенесены: вынос раненого (`HauledBy` останавливает отсчёт), яд,
-//! `HealthGain` ловушек, задержка атак заклинаний тяжело
-//! раненного, продление оглушения (`extendStun`), неуязвимость
+//! `HealthGain` ловушек, продление оглушения (`extendStun`), неуязвимость
 //! (`Invulnerable`) и множители урона вселения, брони, заморозки и оглушения
 //! (их состояний в Rust нет). Событие `CREATURE_HURT` публикуется из
 //! `calculateHealthChange`.
@@ -98,17 +97,27 @@ impl WorldCreature {
     }
 
     /// `HealthSystem.delayAttacksWhenBadlyHurt`: у не-рабочего со здоровьем
-    /// ниже 20 % начало последнего удара каждый такт сдвигается на полтакта.
-    /// Как в оригинале, копия `CreatureMeleeAttack` с новым временем теряет
+    /// ниже 20 % начало последнего удара и каждого заклинания каждый такт
+    /// сдвигается на полтакта (в DK II — на такт через такт). Как в
+    /// оригинале, копия `CreatureMeleeAttack` с новым временем теряет
     /// `swipe` (конструктор его не переносит), и идущий замах дальше
-    /// считается по анимации `MELEE_ATTACK`. Заклинаний в Rust нет.
+    /// считается по анимации `MELEE_ATTACK`. В Rust момент готовности
+    /// заклинания предвычислен (`recharge_until = start + recharge / 0.8`),
+    /// поэтому сдвиг старта на полтакта — тот же сдвиг `recharge_until`;
+    /// свежее заклинание (`-inf`, в Java `null` start) не трогается.
     fn delay_attacks_when_badly_hurt(&mut self, health: crate::movement::Health, tpf: f32) {
         if self.worker || health.current >= health.maximum.wrapping_mul(20) / 100 {
             return;
         }
+        let delay = f64::from(tpf) / 2.0;
         if let Some(started_at) = self.melee.started_at {
-            self.melee.started_at = Some(started_at + f64::from(tpf) / 2.0);
+            self.melee.started_at = Some(started_at + delay);
             self.melee.swipe = false;
+        }
+        for slot in &mut self.spellbook {
+            if slot.recharge_until.is_finite() {
+                slot.recharge_until += delay;
+            }
         }
     }
 
@@ -150,16 +159,16 @@ impl World {
         self.creatures[id.0].add_damage(amount);
     }
 
-    /// `CreatureController.processTick`: снятие истёкших
-    /// `Armour`/`Invulnerable`/`Invisible`; `HealthSystem.poison` идёт до
-    /// основного цикла здоровья: яд замороженного ждёт (без тиков), в
-    /// руке и без сознания урона нет, но тики тратятся.
+    /// Снятие истёкших `Invulnerable`/`Invisible`/`OnFire`;
+    /// `HealthSystem.poison` идёт до основного цикла здоровья: яд
+    /// замороженного ждёт (без тиков), в руке и без сознания урона нет,
+    /// но тики тратятся. `Armour` здесь не снимается: в Java снятие брони
+    /// — часть `CreatureController.processTick` (такт ИИ существ, уже
+    /// после `HealthSystem` и `InfernoSystem`), поэтому оно живёт в
+    /// `tick_researcher`/`tick_digger` (`research_work.rs`/`dig_work.rs`).
     fn tick_effect_expiry_and_poison(&mut self, time: f64) {
         for index in 0..self.creatures.len() {
             let creature = &mut self.creatures[index];
-            if creature.armour.is_some_and(|end| end <= time) {
-                creature.armour = None;
-            }
             if creature.invulnerable.is_some_and(|end| end <= time) {
                 creature.invulnerable = None;
             }
@@ -222,7 +231,12 @@ impl World {
             let id = WorldCreatureId(index);
             let creature = &mut self.creatures[index];
             let Some(health) = creature.health else { continue };
-            if let Some(since) = creature.unconscious_since {
+            // Пленник не идёт в ветку бессознательной смерти: его ведёт
+            // тюремная ветка `calculateHealthChange` (HealthSystem:195-218
+            // в Java снимает `Unconscious` при `imprison`, а сброшенный
+            // рукой пленник остаётся с обоими компонентами — обратный
+            // отсчёт до смерти для него не крутится).
+            if let Some(since) = creature.unconscious_since.filter(|_| !creature.imprisoned) {
                 // Без сознания ничто не ранит и не лечит, и идёт отсчёт до
                 // смерти. Пока существо тащат (`HauledBy`), отсчёт стоит
                 // (DKII.EXE 0x4599D0).
@@ -614,6 +628,7 @@ impl World {
         creature.attack_door = None;
         creature.back_off = None;
         creature.melee_hit = None;
+        creature.cast_pending = None;
         creature.battle_member = None;
         creature.ai_state = None;
         creature.recorded_state = None;
@@ -621,6 +636,9 @@ impl World {
             creature.mood = Some(super::mood::CreatureMood::default());
         }
         creature.stop_navigation();
+        // Вид существа сменился: книга заклинаний перестраивается под
+        // Скелета (чужие заклинания пленника не достаются ему).
+        self.set_spells(kwd, id);
         self.emit_game_event(
             GameEvent::new(GameEventType::PrisonSkeletonRisen).to_player(keeper_id),
         );
@@ -639,6 +657,10 @@ impl World {
                 .about_creature(id, creature.creature_id, creature.pose.position);
             self.emit_game_event(event);
         }
+        // Место в Тюрьме освобождается сразу при смерти; пытаемое же
+        // существо сохраняет `tortured_info` ради разового рассказа
+        // о хранителе в такте пыток (там устройство и освобождается).
+        self.remove_prisoner_storage(id);
         // Замороженное существо раскалывается (`shatter`): без трупа,
         // `remove` уносит золото/логово и саму сущность.
         if self.creatures[id.0].frozen.is_some() {
@@ -730,16 +752,33 @@ impl World {
         }
     }
 
-    /// `CreatureController.wakeUp`: проснуться с оставшимся здоровьем
-    /// (в Rust `health.current` у без сознания — оставшиеся такты
-    /// умирания, как `START_AS_DYING` в оригинале).
+    /// `CreatureController.wakeUp`: проснуться с оставшимся здоровьем.
+    /// В Java остаток считается от часов напрямую с усечением:
+    /// `(int)((duration - (now - startTime)) * ticksPerSec)`, а не из
+    /// поддерживаемого в `HealthSystem` округлённого вверх счётчика
+    /// (у обычного нокаута тот вообще 0). Сигнатура без `kwd` (вызывающие
+    /// в `dig_work.rs`): срок умирания берётся из снимка переменных уровня
+    /// при создании мира (`level_variable`, каст в `i32` как в
+    /// `tick_health`). Без срока/начала остаётся прежний зажим
+    /// поддерживаемого здоровья в `[1, max]`.
     pub(super) fn wake_up_creature(&mut self, id: WorldCreatureId) {
+        let duration = self.level_variable(MiscType::CreatureDyingStateDurationSeconds.value());
+        let tps = f64::from(self.logic_ticks_per_second().max(1));
+        let now = self.game_time;
         let creature = &mut self.creatures[id.0];
         if creature.condition != CreatureCondition::Unconscious {
             return;
         }
+        let since = creature.unconscious_since;
         if let Some(health) = creature.health.as_mut() {
-            health.current = health.current.clamp(1, health.maximum.max(1));
+            let computed = match (duration > 0).then_some(since).flatten() {
+                Some(since) => {
+                    let time_left = f64::from(duration) - (now - since);
+                    (time_left * tps) as i32
+                }
+                None => health.current,
+            };
+            health.current = computed.clamp(1, health.maximum.max(1));
         }
         creature.unconscious_since = None;
         creature.condition = CreatureCondition::Mobile;
@@ -818,7 +857,7 @@ mod tests {
     /// Карта 8×6 из пола; `starts` — (creature_id, x, z). Вид 1 оставляет
     /// труп, вид 2 исчезает без `GENERATE_DEAD_BODY`.
     fn fixture(starts: &[(i16, u16, u16)]) -> (KwdFile, World) {
-        let kwd = KwdFile {
+        let mut kwd = KwdFile {
             level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
             map: Some(GameMap {
                 width: u32::from(WIDTH),
@@ -868,6 +907,17 @@ mod tests {
             ),
             ..KwdFile::default()
         };
+        // Срок умирания 3 секунды: при 30 tps остаток в тактах влезает под
+        // максимум здоровья фикстуры (100) в тесте пробуждения.
+        let dying = ok_assets::kwd::variables::MiscType::CreatureDyingStateDurationSeconds;
+        kwd.vars.variables.insert(
+            dying.value(),
+            ok_assets::kwd::variables::MiscVariable {
+                variable_id: dying.value(),
+                value: 3.0,
+                ..ok_assets::kwd::variables::MiscVariable::default()
+            },
+        );
         let world = World::new(&kwd, &[OWNER]).expect("world");
         (kwd, world)
     }
@@ -1199,5 +1249,78 @@ mod tests {
         let events = world.take_game_events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, GameEventType::CreatureDie);
+    }
+
+    /// `delayAttacksWhenBadlyHurt`: ниже 20 % здоровья начало удара и
+    /// готовность заклинаний сдвигаются на полтакта за такт; свежее
+    /// заклинание (`-inf`) и порог 20 % не трогаются.
+    #[test]
+    fn badly_hurt_delays_spell_recharge_by_half_tick() {
+        use super::super::creatures::CreatureSpellSlot;
+
+        let (_kwd, mut world) = fixture(&[(1, 2, 2)]);
+        let id = WorldCreatureId(0);
+        world.creatures[id.0].melee.started_at = Some(5.0);
+        world.creatures[id.0].melee.swipe = true;
+        world.creatures[id.0].spellbook.push(CreatureSpellSlot {
+            spell_id: 10,
+            recharge_until: 20.0,
+        });
+        world.creatures[id.0].spellbook.push(CreatureSpellSlot {
+            spell_id: 11,
+            recharge_until: f64::NEG_INFINITY,
+        });
+
+        let health = crate::movement::Health { current: 10, maximum: 100 };
+        world.creatures[id.0].delay_attacks_when_badly_hurt(health, 0.5);
+
+        let creature = &world.creatures[id.0];
+        assert_eq!(creature.melee.started_at, Some(5.25));
+        assert!(!creature.melee.swipe);
+        assert_eq!(creature.spellbook[0].recharge_until, 20.25);
+        assert!(creature.spellbook[1].recharge_until.is_infinite());
+
+        // Ровно 20 % — уже не «ниже пятой части»: повторного сдвига нет.
+        let health = crate::movement::Health { current: 20, maximum: 100 };
+        world.creatures[id.0].delay_attacks_when_badly_hurt(health, 0.5);
+        assert_eq!(world.creatures[id.0].spellbook[0].recharge_until, 20.25);
+    }
+
+    /// `CreatureController.wakeUp`: здоровье при пробуждении — усечённый
+    /// остаток срока умирания в тактах: (3 − 0.25) × 30 = 82.5 → 82, не 83.
+    #[test]
+    fn wake_up_truncates_remaining_dying_ticks() {
+        let (kwd, mut world) = fixture(&[(1, 2, 2)]);
+        let id = WorldCreatureId(0);
+
+        world.process_unconscious(&kwd, id);
+        world.advance_logic_time(0.25);
+        world.wake_up_creature(id);
+
+        let creature = &world.creatures[id.0];
+        assert_eq!(creature.health.map(|health| health.current), Some(82));
+        assert_eq!(creature.condition, CreatureCondition::Mobile);
+        assert!(creature.unconscious_since.is_none());
+    }
+
+    /// Подъём Скелета перестраивает книгу заклинаний под новый вид:
+    /// чужие заклинания пленника и отложенный каст не достаются ему.
+    #[test]
+    fn skeleton_spellbook_is_rebuilt_without_foreign_spells() {
+        use super::super::creatures::CreatureSpellSlot;
+
+        let (kwd, mut world, id) = prison_fixture();
+        world.creatures[id.0].spellbook.push(CreatureSpellSlot {
+            spell_id: 99,
+            recharge_until: 123.0,
+        });
+        world.creatures[id.0].cast_pending = Some((99, id));
+
+        world.health_depleted(&kwd, id, false);
+
+        let creature = &world.creatures[id.0];
+        assert_eq!(creature.creature_id, SKELETON_ID);
+        assert!(creature.spellbook().is_empty());
+        assert_eq!(creature.cast_pending, None);
     }
 }

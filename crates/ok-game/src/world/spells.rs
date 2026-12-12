@@ -261,6 +261,8 @@ impl World {
     /// [`World::cast_call_to_arms`] (он сам проверяет правила, списывает ману
     /// и запускает перезарядку). Для остальных заклинаний проверки, оплата и
     /// `SHOT_LAUNCH` выполняются здесь, а создание выстрела/эффекта — TODO.
+    /// Origin выстрела — угол тайла каста на полу; дробную позицию курсора
+    /// принимает [`World::cast_keeper_spell_at_position`].
     pub fn cast_keeper_spell(
         &mut self,
         kwd: &KwdFile,
@@ -270,29 +272,75 @@ impl World {
         target: KeeperSpellTarget,
         now: f64,
     ) -> Option<KeeperSpellCastOutcome> {
+        self.cast_keeper_spell_at(
+            kwd,
+            player_id,
+            spell_id,
+            tile,
+            [f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)],
+            target,
+            now,
+        )
+    }
+
+    /// `GameWorldController.castKeeperSpell` с дробной позицией каста
+    /// (`Vector2f` курсора клиента в Java): `position` — плоские `[x, z]`
+    /// в тайловых единицах, выстрел стартует с `[x, FLOOR_HEIGHT, z]`.
+    /// Тайл правил выводится округлением позиции. `false`, если каст
+    /// отклонён (правила/мана/перезарядка/неизвестный выстрел).
+    pub fn cast_keeper_spell_at_position(
+        &mut self,
+        kwd: &KwdFile,
+        player_id: u8,
+        spell_id: i16,
+        target: KeeperSpellTarget,
+        position: [f32; 2],
+        now: f64,
+    ) -> bool {
+        let Some(tile) = position_tile(position) else {
+            return false;
+        };
+        self.cast_keeper_spell_at(
+            kwd,
+            player_id,
+            spell_id,
+            tile,
+            [position[0], FLOOR_HEIGHT, position[1]],
+            target,
+            now,
+        )
+        .is_some()
+    }
+
+    fn cast_keeper_spell_at(
+        &mut self,
+        kwd: &KwdFile,
+        player_id: u8,
+        spell_id: i16,
+        tile: Point,
+        origin: [f32; 3],
+        target: KeeperSpellTarget,
+        now: f64,
+    ) -> Option<KeeperSpellCastOutcome> {
         let spell = Self::keeper_spell(kwd, spell_id)?;
 
-        // Минимум уже перенесён: `call_to_arms.rs` сам валидирует, платит и
-        // записывает `KeeperSpellCast`. Не дублируем списание и перезарядку.
-        if Self::call_to_arms_spell(kwd)
-            .is_some_and(|known| i16::from(known.keeper_spell_id) == spell_id)
-        {
+        // Призыв к оружию — заклинание хранителя с id 3 (как
+        // `SPELL_CALL_TO_ARMS` у ИИ): `SHOT_LAUNCH` эмитится после общей
+        // проверки, но до создания знамени — как в Java
+        // (`castKeeperSpell` сначала платит и эмитит, `createShot` —
+        // потом). `cast_call_to_arms` сам повторяет общую проверку
+        // (цена/перезарядка с id 3), платит и записывает `KeeperSpellCast`.
+        if spell_id == 3 {
+            self.validate_keeper_spell_cast(kwd, player_id, spell_id, tile, target, Some(now))
+                .ok()?;
+            self.emit_keeper_spell_launch(spell, origin);
             let banner = self.cast_call_to_arms(kwd, player_id, tile, now)?;
-            self.emit_keeper_spell_launch(spell, tile);
             return Some(KeeperSpellCastOutcome::CallToArms(banner));
         }
 
         let check = self
             .validate_keeper_spell_cast(kwd, player_id, spell_id, tile, target, Some(now))
             .ok()?;
-
-        // `PlayerManaControl.addMana(-manaCost)`.
-        self.add_keeper_mana(player_id, -check.mana_cost);
-        // `entityData.setComponent(lastCast, new KeeperSpellCast(...))`.
-        self.mana.record_spell_cast(player_id, spell_id, now);
-
-        // `gameEventService.emit(SHOT_LAUNCH, KEEPER_SPELL, ...)`.
-        self.emit_keeper_spell_launch(spell, tile);
 
         let shot_type_id = if check.upgraded
             && kwd
@@ -304,10 +352,27 @@ impl World {
         } else {
             spell.shot_type_id
         };
+        // Выстрел обязан существовать до списания: иначе каст оплачен,
+        // а `ShotCreated` не будет (неизвестный shot id в каталоге).
+        if !kwd
+            .shots
+            .as_ref()
+            .is_some_and(|shots| shots.contains_key(&shot_type_id))
+        {
+            return None;
+        }
+
+        // `PlayerManaControl.addMana(-manaCost)`.
+        self.add_keeper_mana(player_id, -check.mana_cost);
+        // `entityData.setComponent(lastCast, new KeeperSpellCast(...))`.
+        self.mana.record_spell_cast(player_id, spell_id, now);
+
+        // `gameEventService.emit(SHOT_LAUNCH, KEEPER_SPELL, ...)`.
+        self.emit_keeper_spell_launch(spell, origin);
 
         // `ShotsController.createShot(shotTypeId, shotData1, shotData2,
         // playerId, position, target, null)`: данные — бонусные при
-        // улучшенной книге, позиция — тайл каста на полу.
+        // улучшенной книге, позиция — точка каста на полу.
         let (shot_data1, shot_data2) = if check.upgraded {
             (spell.bonus_shot_data1, spell.bonus_shot_data2)
         } else {
@@ -319,7 +384,7 @@ impl World {
             shot_data1,
             shot_data2,
             player_id,
-            [f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)],
+            origin,
             target.creature_id,
             None,
         );
@@ -363,9 +428,10 @@ impl World {
             .ok_or(KeeperSpellCastFailure::UnknownKeeper)?;
         // `castKeeperSpell`: при наличии цели `mapTile` берётся из позиции
         // цели (`entityPositionLookup.getEntityLocation(target)`), а не из
-        // переданного тайла каста.
+        // переданного тайла каста; цели без тайла каст отменяет целиком
+        // (`mapTile == null` — ранний выход до оплаты).
         let rule_tile = if target.creature {
-            target.tile.unwrap_or(tile)
+            target.tile.ok_or(KeeperSpellCastFailure::UnknownTile)?
         } else {
             tile
         };
@@ -414,11 +480,11 @@ impl World {
         })
     }
 
-    fn emit_keeper_spell_launch(&mut self, spell: &KeeperSpell, tile: Point) {
+    fn emit_keeper_spell_launch(&mut self, spell: &KeeperSpell, origin: [f32; 3]) {
         let mut event = GameEvent::new(GameEventType::ShotLaunch);
         event.subject_kind = Some(ThingFlag::KeeperSpell);
         event.subject_id = i32::from(spell.keeper_spell_id);
-        event = event.at_position([f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)]);
+        event = event.at_position(origin);
         self.emit_game_event(event);
     }
 }
@@ -447,7 +513,9 @@ fn check_cast_rule(
         }
         Some(KeeperSpellCastRule::EnemyLand) => !solid && keeper.is_enemy(i16::from(owner)),
         Some(KeeperSpellCastRule::AnyLand) => !solid,
-        Some(KeeperSpellCastRule::Anywhere) | None => true,
+        Some(KeeperSpellCastRule::Anywhere) => true,
+        // Неизвестное сырое значение правила каст не пропускает.
+        None => false,
     }
 }
 
@@ -475,9 +543,8 @@ fn check_target_rule(spell: &KeeperSpell, keeper: &Keeper, target: KeeperSpellTa
                 && !target.chicken
                 && !target.horny
         }
-        // Как и существующий порт `call_to_arms`, неизвестное значение
-        // правила не отклоняет каст.
-        None => true,
+        // Неизвестное сырое значение правила каст не пропускает.
+        None => false,
     }
 }
 
@@ -551,9 +618,9 @@ mod tests {
 
         let mut spells = BTreeMap::new();
         spells.insert(
-            1,
+            3,
             KeeperSpell {
-                keeper_spell_id: 1,
+                keeper_spell_id: 3,
                 shot_data1: i32::from(OBJECT_CALL_TO_ARMS_ID),
                 shot_type_id: 1,
                 mana_cost: 100,
@@ -597,7 +664,7 @@ mod tests {
         let mut world = World::new(&kwd, &[3]).expect("world");
         let keeper = world.research.keeper_mut(3).expect("keeper");
         keeper.set_mana(1000);
-        keeper.add_available_researchable(ResearchableEntity::player_spell(1, true));
+        keeper.add_available_researchable(ResearchableEntity::player_spell(3, true));
         keeper.add_available_researchable(ResearchableEntity::player_spell(2, true));
         (world, kwd)
     }
@@ -699,7 +766,8 @@ mod tests {
             KeeperSpellCastFailure::TargetRule
         );
 
-        // `OWN_CREATURES` требует своё существо.
+        // `OWN_CREATURES` требует своё существо (с тайлом: цель без тайла
+        // каст отменяет до правил — `UnknownTile`).
         kwd.keeper_spells
             .as_mut()
             .unwrap()
@@ -709,12 +777,26 @@ mod tests {
         assert!(world
             .check_keeper_spell_cast(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE, 0.0)
             .is_err());
+        let own = KeeperSpellTarget {
+            tile: Some((2, 2)),
+            ..KeeperSpellTarget::creature(3)
+        };
         assert!(world
-            .check_keeper_spell_cast(&kwd, 3, 2, (2, 2), KeeperSpellTarget::creature(3), 0.0)
+            .check_keeper_spell_cast(&kwd, 3, 2, (2, 2), own, 0.0)
             .is_ok());
+        let enemy = KeeperSpellTarget {
+            tile: Some((2, 2)),
+            ..KeeperSpellTarget::creature(4)
+        };
         assert!(world
-            .check_keeper_spell_cast(&kwd, 3, 2, (2, 2), KeeperSpellTarget::creature(4), 0.0)
+            .check_keeper_spell_cast(&kwd, 3, 2, (2, 2), enemy, 0.0)
             .is_err());
+        assert_eq!(
+            world
+                .check_keeper_spell_cast(&kwd, 3, 2, (2, 2), KeeperSpellTarget::creature(3), 0.0)
+                .unwrap_err(),
+            KeeperSpellCastFailure::UnknownTile
+        );
     }
 
     /// `GameWorldController.castKeeperSpell`: при цели-существе `checkCastRule`
@@ -775,18 +857,40 @@ mod tests {
     #[test]
     fn call_to_arms_cast_uses_existing_effect_once() {
         let (mut world, kwd) = world_with_spells();
+        // Призыв к оружию — заклинание id 3: цена и перезарядка — общие,
+        // `SHOT_LAUNCH` один и до создания знамени.
         let outcome = world
-            .cast_keeper_spell(&kwd, 3, 1, (2, 2), KeeperSpellTarget::NONE, 0.0)
+            .cast_keeper_spell(&kwd, 3, 3, (2, 2), KeeperSpellTarget::NONE, 0.0)
             .expect("call to arms");
         let banner = outcome.banner_id().expect("banner");
         assert!(world.banner(banner).unwrap().is_up());
         assert_eq!(world.keeper(3).unwrap().mana(), 900);
-        assert_eq!(world.mana.spell_cast_time(3, 1), Some(0.0));
+        assert_eq!(world.mana.spell_cast_time(3, 3), Some(0.0));
 
         let events = world.take_game_events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, GameEventType::ShotLaunch);
-        assert_eq!(events[0].subject_id, 1);
+        assert_eq!(events[0].subject_id, 3);
+    }
+
+    /// Дробная позиция каста: тайл правил — округление, событие запуска —
+    /// в дробной точке на полу.
+    #[test]
+    fn cast_at_fractional_position_launches_there() {
+        let (mut world, kwd) = world_with_spells();
+        assert!(world.cast_keeper_spell_at_position(
+            &kwd,
+            3,
+            2,
+            KeeperSpellTarget::NONE,
+            [2.4, 2.6],
+            0.0,
+        ));
+        assert_eq!(world.keeper(3).unwrap().mana(), 950);
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].position, Some([2.4, FLOOR_HEIGHT, 2.6]));
+        assert_eq!(events[0].tile, Some((2, 3)));
     }
 
     #[test]

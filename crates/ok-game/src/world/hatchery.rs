@@ -69,6 +69,12 @@ pub struct Hatchery {
     pub owner_id: u8,
     /// `RoomFoodControl.getCurrentCapacity`.
     pub used_capacity: i32,
+    /// Вместимость на момент регистрации (`Storage.maxCapacity` в Java
+    /// считается конструктором контроллера и не пересчитывается каждый
+    /// такт): число тайлов комнаты при постройке. Ставится
+    /// `init_hatcheries`/`register_hatchery_room`; 0 — ещё не замёрзла
+    /// (запись создана мебелью свежепостроенной комнаты в `keeper_ai.rs`).
+    pub max_capacity: i32,
     /// Курятники (мебель пола с `ChickenGenerator`) в порядке создания.
     pub coops: Vec<WorldObjectId>,
 }
@@ -139,9 +145,69 @@ impl World {
                     spawned: false,
                     owner_id: room.owner_id,
                     used_capacity: 0,
+                    max_capacity: room.coordinates.len() as i32,
                     coops: coops.get(&index).cloned().unwrap_or_default(),
                 },
             );
+        }
+    }
+
+    /// Регистрация свежепостроенной (или перестроенной после частичного
+    /// разрушения, `loadRoom` в Java) комнаты-инкубатора: запись
+    /// `ChickenGenerator(gameTime)` создаётся, даже если мебель пола ещё
+    /// не построена, а у уже существующей сбрасывается таймер и
+    /// замораживается вместимость по текущим тайлам комнаты.
+    /// Курятники не трогает: их добавляет построение мебели.
+    pub(super) fn register_hatchery_room(&mut self, room_index: u32) {
+        let Some(room) = self.rooms.get(room_index as usize).cloned() else {
+            return;
+        };
+        if room.room_id != HATCHERY_ROOM_ID {
+            return;
+        }
+        let now = self.game_time;
+        let owner_id = room.owner_id;
+        let hatchery = self.hatcheries.entry(room_index).or_insert_with(|| Hatchery {
+            last_spawn_time: now,
+            spawned: false,
+            owner_id,
+            used_capacity: 0,
+            max_capacity: 0,
+            coops: Vec::new(),
+        });
+        hatchery.last_spawn_time = now;
+        hatchery.spawned = false;
+        hatchery.owner_id = room.owner_id;
+        hatchery.max_capacity = room.coordinates.len() as i32;
+    }
+
+    /// `RoomFoodControl.destroy`: хранимые куры выпускаются — `Stored`
+    /// снимается, и если у объекта есть флаг DIE_OVER_TIME_IF_NOT_IN_ROOM
+    /// (`AbstractRoomObjectControl.addNoRoomDecay`), ставится распад от
+    /// текущего времени игры. Сама запись хранилища снимает вызывающий.
+    pub(super) fn free_hatchery_chickens(&mut self, kwd: &KwdFile, room_index: u32) {
+        let now = self.game_time;
+        let freed: Vec<WorldObjectId> = self
+            .chickens
+            .iter()
+            .filter(|(_, chicken)| chicken.stored_in == Some(room_index))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in freed {
+            let dies_over_time = self.object(id).is_some_and(|object| {
+                kwd.objects
+                    .as_ref()
+                    .and_then(|objects| objects.get(&object.object_id))
+                    .is_some_and(|def| {
+                        def.flags & ok_assets::kwd::catalog::object_flag::DIE_OVER_TIME_IF_NOT_IN_ROOM != 0
+                    })
+            });
+            if let Some(chicken) = self.chickens.get_mut(&id) {
+                chicken.stored_in = None;
+                if dies_over_time {
+                    chicken.decay_start = Some(now);
+                }
+            }
         }
     }
 
@@ -192,7 +258,13 @@ impl World {
             if elapsed - hatchery.last_spawn_time < f64::from(cooldown) {
                 continue;
             }
-            let max_capacity = room.coordinates.len() as i32;
+            // `Storage.maxCapacity` контроллера: заморожена при регистрации
+            // (`init_hatcheries`/`register_hatchery_room`), не по тайлам сейчас.
+            let max_capacity = if hatchery.max_capacity > 0 {
+                hatchery.max_capacity
+            } else {
+                room.coordinates.len() as i32
+            };
             if hatchery.used_capacity < max_capacity {
                 // getEntranceCoordinate: Utils.getRandomItem(List)
                 let coordinates = &room.coordinates;
@@ -665,5 +737,78 @@ mod tests {
         assert!(!hatchery.spawned);
         // `captured` ставит `lastSpawnTime = gameTime`; часы спавна на старте 0.
         assert_eq!(hatchery.last_spawn_time, world.chicken_spawn_time);
+    }
+
+    /// M5: регистрация создаёт запись инкубатора даже без курятников и
+    /// замораживает вместимость по числу тайлов комнаты.
+    #[test]
+    fn register_hatchery_room_creates_entry_and_freezes_capacity() {
+        let (_kwd, mut world) = hatchery_world();
+        let room = world.tile(2, 2).unwrap().room_id.expect("инкубатор");
+        world.hatcheries.remove(&room);
+        world.game_time = 12.5;
+
+        world.register_hatchery_room(room);
+
+        let hatchery = world.hatchery(room).expect("запись создана");
+        assert_eq!(hatchery.last_spawn_time, 12.5);
+        assert_eq!(hatchery.max_capacity, 9);
+        assert!(hatchery.coops.is_empty());
+        assert!(!hatchery.spawned);
+    }
+
+    /// M5: продажа инкубатора выпускает хранимых кур (`RoomFoodControl.destroy`):
+    /// `Stored` снят, распад идёт от времени продажи.
+    #[test]
+    fn selling_hatchery_frees_stored_chickens_with_decay() {
+        use ok_assets::kwd::catalog::{object_flag, GameObject};
+
+        let (mut kwd, mut world) = hatchery_world();
+        kwd.objects = Some(
+            [(
+                OBJECT_EGG_ID,
+                GameObject {
+                    object_id: OBJECT_EGG_ID,
+                    flags: object_flag::DIE_OVER_TIME_IF_NOT_IN_ROOM,
+                    ..GameObject::default()
+                },
+            )]
+            .into(),
+        );
+        let room = world.tile(2, 2).unwrap().room_id.expect("инкубатор");
+        let egg = world.push_object(WorldObject {
+            object_id: OBJECT_EGG_ID,
+            owner_id: PLAYER,
+            position: [2.0, 0.0, 2.0],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+            decay: None,
+        });
+        world.chickens.insert(
+            egg,
+            Chicken {
+                state: ChickenState::HatchingStart,
+                state_start: 0.0,
+                stored_in: Some(room),
+                decay_start: None,
+                navigation: None,
+                started: false,
+                steering: None,
+            },
+        );
+        world.game_time = 30.0;
+
+        assert!(world.sell_room(&kwd, room, PLAYER).is_some());
+
+        assert!(world.hatchery(room).is_none());
+        let chicken = &world.chickens[&egg];
+        assert_eq!(chicken.stored_in, None);
+        assert_eq!(chicken.decay_start, Some(30.0));
     }
 }

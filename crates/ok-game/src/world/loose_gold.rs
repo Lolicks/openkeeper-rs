@@ -102,6 +102,15 @@ impl World {
         self.loose_gold.get(&point)?.first().copied().filter(|id| id.0 < self.gold_lookup_limit)
     }
 
+    /// Живой поиск кучи для подбора (`GameWorldController.findLooseGoldPile`
+    /// в `CreatureController.pickUpLooseGold` ищет по текущему индексу
+    /// позиций, без снимка начала такта). Снимок `gold_lookup_limit`
+    /// (`loose_pile_at`) остаётся для `loose_gold_at` (вызовы из задач
+    /// копания/eat видят кучи на начало такта).
+    fn loose_pile_at_live(&self, point: Point) -> Option<WorldObjectId> {
+        self.loose_gold.get(&point)?.first().copied()
+    }
+
     pub(super) fn loose_gold_at(&self, point: Point) -> i32 {
         self.loose_pile_at(point)
             .and_then(|id| self.object(id)?.loose_gold)
@@ -116,8 +125,9 @@ impl World {
 
     /// `CreatureController.pickUpLooseGold`, каждый такт до `stateMachine.update`.
     /// Рабочий хранителя берёт золото везде, пока не «полон» (запас
-    /// `WORKER_FULL_GOLD_MARGIN`). Остальные не трогают золото в сокровищнице
-    /// и казино. Вселение и `CasinoBigWinner` пока не перенесены.
+    /// `WORKER_FULL_GOLD_MARGIN`). Остальные — и вселённый рабочий
+    /// (`Possessed` в Java) — не трогают золото в сокровищнице и казино,
+    /// а `CasinoBigWinner` не трогает золото вовсе.
     pub(super) fn pick_up_loose_gold(&mut self, kwd: &KwdFile, id: WorldCreatureId, point: Point) {
         let creature = &self.creatures[id.0];
         let free = creature.max_gold - creature.gold;
@@ -125,8 +135,11 @@ impl World {
             return;
         }
         // Ручной подбор (Java остаётся в CreatureController.pickUpLooseGold).
-        if !creature.worker || i16::from(creature.owner_id) < KEEPER1_ID {
-            if self.keeps_gold(kwd, point) {
+        if !creature.worker
+            || i16::from(creature.owner_id) < KEEPER1_ID
+            || creature.possessed_movement.is_some()
+        {
+            if creature.casino_big_winner.is_some() || self.keeps_gold(kwd, point) {
                 return;
             }
         } else {
@@ -135,7 +148,7 @@ impl World {
                 return;
             }
         }
-        let Some(pile) = self.loose_pile_at(point) else { return };
+        let Some(pile) = self.loose_pile_at_live(point) else { return };
         let gold = self.objects[pile.0].as_ref().unwrap().loose_gold.unwrap();
         let taken = gold.min(free);
         self.creatures[id.0].gold += taken;
@@ -420,5 +433,65 @@ mod tests {
         assert_eq!(loose_piles(&world), vec![((2, 3), 30)]);
         assert_eq!(world.treasury(room).unwrap().used_capacity(), 0);
         assert_eq!(world.keeper(OWNER).unwrap().gold(), 0);
+    }
+
+    /// M8: `addLooseGold(x, y, gold, maxGold)` не сливается с лежащей кучей:
+    /// сумма режется на новые кучи по `max_gold`.
+    #[test]
+    fn new_piles_split_by_max_without_merging() {
+        let kwd = fixture();
+        let mut world = world(&kwd);
+        spawn_gold(&mut world, 2, 3, 40);
+
+        world.add_loose_gold_pile_new((2, 3), 250, 100);
+
+        let mut amounts: Vec<i32> = loose_piles(&world)
+            .into_iter()
+            .filter(|&(point, _)| point == (2, 3))
+            .map(|(_, amount)| amount)
+            .collect();
+        amounts.sort_unstable();
+        assert_eq!(amounts, vec![40, 50, 100, 100]);
+    }
+
+    /// L2: вселённый рабочий (`Possessed`) золото Сокровищницы не берёт и
+    /// подбирает живой поиск (куча создана после снимка начала такта).
+    #[test]
+    fn possessed_worker_leaves_treasury_gold_alone() {
+        use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
+
+        let mut kwd = fixture();
+        kwd.creatures = Some(
+            [(
+                1,
+                Creature {
+                    creature_id: 1,
+                    attributes: CreatureAttributes {
+                        width: 0.75,
+                        hp: 100,
+                        ..CreatureAttributes::default()
+                    },
+                    ..Creature::default()
+                },
+            )]
+            .into(),
+        );
+        let mut world = world(&kwd);
+        let id = world.spawn_creature(&kwd, 1, OWNER, [2.0, 1.0], 1).expect("spawn");
+        world.creatures[id.0].worker = true;
+        world.creatures[id.0].max_gold = 1000;
+        spawn_gold(&mut world, 2, 1, 40);
+
+        // Обычный рабочий подбирает даже в Сокровищнице.
+        world.pick_up_loose_gold(&kwd, id, (2, 1));
+        assert_eq!(world.creatures[id.0].gold, 40);
+
+        // Вселённый — нет: ветка не-рабочего (`Possessed` в Java).
+        spawn_gold(&mut world, 2, 1, 40);
+        world.creatures[id.0].gold = 0;
+        assert!(world.set_possessed_movement(id, [0.0, 0.0], 0.0, 100.0));
+        world.pick_up_loose_gold(&kwd, id, (2, 1));
+        assert_eq!(world.creatures[id.0].gold, 0);
+        assert_eq!(loose_piles(&world), vec![((2, 1), 40)]);
     }
 }

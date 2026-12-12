@@ -1559,6 +1559,50 @@ impl World {
             return;
         }
         self.change_terrain(kwd, tile.0, tile.1, room.terrain_id);
+        // Однотипное слияние (`loadRoom` в Java перестраивает контроллер
+        // объединённой комнаты): соседние инстансы того же террейна
+        // снимают мебель и хранилища до перезагрузки, иначе старая
+        // мебель и хранилища остались бы под прежним индексом, а
+        // `ai_finish_built_room` построил бы их заново для объединённого.
+        // Для Сокровищницы `detach_gold_room` снимает старую вместимость,
+        // и регистрация объединённой комнаты начисляет её один раз.
+        let mut old_instances: Vec<u32> = Vec::new();
+        for (dx, dy) in [(0i32, -1i32), (1, 0), (0, 1), (-1, 0)] {
+            let (Ok(nx), Ok(ny)) = (
+                u16::try_from(i32::from(tile.0) + dx),
+                u16::try_from(i32::from(tile.1) + dy),
+            ) else {
+                continue;
+            };
+            let Some(neighbour) = self.tile(nx, ny) else {
+                continue;
+            };
+            if neighbour.terrain_id != room.terrain_id {
+                continue;
+            }
+            if let Some(old) = neighbour.room_id {
+                if !old_instances.contains(&old) {
+                    old_instances.push(old);
+                }
+            }
+        }
+        for old in old_instances {
+            let old_room_id = self.rooms.get(old as usize).map(|room| room.room_id);
+            self.remove_room_furniture_objects(kwd, old);
+            if old_room_id == Some(super::library::LIBRARY_ROOM_ID) {
+                self.destroy_library_storage(old);
+            }
+            if old_room_id == Some(super::hatchery::HATCHERY_ROOM_ID) {
+                self.free_hatchery_chickens(kwd, old);
+                self.hatcheries.remove(&old);
+            }
+            if old_room_id == Some(super::manufacture::WORKSHOP_ROOM_ID) {
+                self.workshops.remove(&old);
+            }
+            if old_room_id == Some(1) {
+                self.detach_gold_room(kwd, old, false);
+            }
+        }
         self.load_room(kwd, tile.0, tile.1, None);
     }
 
@@ -2069,6 +2113,7 @@ impl World {
                                     spawned: false,
                                     owner_id: room.owner_id,
                                     used_capacity: 0,
+                                    max_capacity: room.coordinates.len() as i32,
                                     coops: Vec::new(),
                                 })
                                 .coops
@@ -2097,15 +2142,32 @@ impl World {
                 let choice =
                     super::get_tile_random((p.0 as i32, p.1 as i32), wall_objects.len() as i32);
                 let object_id = wall_objects[choice as usize];
+                // Копия `TortureChamberController.constructWallObject`
+                // из общего пути мира (см. `world.rs`).
+                let is_torture_room =
+                    room_def.name.eq_ignore_ascii_case("Torture Chamber");
+                let (distance, height_above_floor) = if is_torture_room
+                    && object_id == super::OBJECT_TORTURE_WHEEL_ID
+                {
+                    (super::WALL_WHEEL_DISTANCE, super::WALL_WHEEL_HEIGHT)
+                } else if is_torture_room
+                    && (object_id == super::OBJECT_TORTURE_COALS_ID
+                        || object_id == super::OBJECT_TORTURE_WATER_ID)
+                {
+                    (super::TROUGH_DISTANCE, 0.0)
+                } else {
+                    (super::WALL_OBJECT_DISTANCE, 0.0)
+                };
+                let rotation = direction.angle() + std::f32::consts::PI;
                 let furniture_id = self.push_object(super::WorldObject {
                     object_id,
                     owner_id: 0,
                     position: [
-                        p.0 as f32 + (wall_x - p.0 as i32) as f32 * super::WALL_OBJECT_DISTANCE,
-                        super::object_position_y(object_id),
-                        p.1 as f32 + (wall_y - p.1 as i32) as f32 * super::WALL_OBJECT_DISTANCE,
+                        p.0 as f32 + (wall_x - p.0 as i32) as f32 * distance,
+                        super::object_position_y(object_id) + height_above_floor,
+                        p.1 as f32 + (wall_y - p.1 as i32) as f32 * distance,
                     ],
-                    rotation: direction.angle() + std::f32::consts::PI,
+                    rotation,
                     additional_mesh: None,
                     library_item: None,
                     loose_gold: None,
@@ -2117,6 +2179,35 @@ impl World {
                 });
                 if let Some(storage) = &mut library {
                     storage.add_wall_furniture(p, furniture_id);
+                }
+                if is_torture_room
+                    && (object_id == super::OBJECT_TORTURE_COALS_ID
+                        || object_id == super::OBJECT_TORTURE_WATER_ID)
+                {
+                    self.push_object(super::WorldObject {
+                        object_id: super::OBJECT_TORTURE_WHEEL_ID,
+                        owner_id: 0,
+                        position: [
+                            p.0 as f32
+                                + (wall_x - p.0 as i32) as f32 * super::WALL_WHEEL_DISTANCE,
+                            super::object_position_y(super::OBJECT_TORTURE_WHEEL_ID)
+                                + super::WALL_WHEEL_HEIGHT,
+                            p.1 as f32
+                                + (wall_y - p.1 as i32) as f32 * super::WALL_WHEEL_DISTANCE,
+                        ],
+                        rotation,
+                        additional_mesh: None,
+                        library_item: None,
+                        loose_gold: None,
+                        health: super::object_health(kwd, super::OBJECT_TORTURE_WHEEL_ID),
+                        damage: 0,
+                        regeneration: super::object_regeneration(
+                            kwd,
+                            super::OBJECT_TORTURE_WHEEL_ID,
+                        ),
+                        regeneration_time: None,
+                        decay: None,
+                    });
                 }
             }
         }
@@ -2151,6 +2242,11 @@ impl World {
         if room.room_id == CASINO_ROOM_ID_CONST {
             self.construct_casino_room(kwd, room_index);
         }
+        // Свежепостроенное Кладбище сразу получает склепы, как при
+        // загрузке мира (`GraveyardController.constructObjects`).
+        if super::graveyard::is_graveyard_room(kwd, &room) {
+            self.construct_one_graveyard_crypts(kwd, room_index);
+        }
     }
 
     /// Регистрация хранилищ свежепостроенной комнаты.
@@ -2164,6 +2260,11 @@ impl World {
         if room.room_id == 1 {
             self.register_treasury_room(kwd, room_index);
         }
+        if room.room_id == super::hatchery::HATCHERY_ROOM_ID {
+            self.register_hatchery_room(room_index);
+        }
+        self.register_library_room(room_index);
+        self.register_workshop_room(kwd, room_index);
     }
 }
 
@@ -2721,5 +2822,95 @@ mod tests {
         assert_eq!(events[0].event_type, GameEventType::RoomWanted);
         assert_eq!(events[0].player, Some(4));
         assert_eq!(events[0].subject_id, 0, "вид просьбы вне ROOMS_WANTED не картируется");
+    }
+
+    /// Свежепостроенное ИИ Кладбище сразу получает склепы от
+    /// `construct_single_room_furniture` (M7): убираем склепы
+    /// загрузки мира и строим мебель заново прямым вызовом.
+    #[test]
+    fn built_graveyard_gets_crypts_from_single_room_construction() {
+        let kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: 12,
+                height: 8,
+                tiles: (0..8)
+                    .flat_map(|y| {
+                        (0..12).map(move |x| Tile {
+                            terrain_id: if (7..=11).contains(&x) && (1..=5).contains(&y) {
+                                14
+                            } else {
+                                1
+                            },
+                            player_id: 4,
+                            bridge: BridgeTerrainType::None,
+                            unknown: 0,
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [
+                    (1, terrain_flag::OWNABLE),
+                    (14, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                ]
+                .into_iter()
+                .map(|(id, flags)| {
+                    (
+                        id,
+                        Terrain { terrain_id: id, flags, ..Terrain::default() },
+                    )
+                })
+                .collect(),
+            ),
+            rooms_by_terrain_id: Some(
+                [Room {
+                    room_id: 14,
+                    terrain_id: 14,
+                    name: "Graveyard".to_string(),
+                    tile_construction: TileConstruction::Normal,
+                    flags: room_flag::SPECIAL_TILES,
+                    objects: [66, 0, 0, 0, 0, 0, 0, 0],
+                    ..Room::default()
+                }]
+                .into_iter()
+                .map(|room| (room.terrain_id, room))
+                .collect(),
+            ),
+            ..KwdFile::default()
+        };
+        let mut world = World::new(&kwd, &[4]).expect("world");
+        let room_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == 14)
+            .expect("graveyard") as u32;
+        // Склепы загрузки мира долой: дальше только прямой путь ИИ.
+        let loaded_crypts: Vec<WorldObjectId> = world
+            .objects()
+            .filter(|(_, object)| object.object_id == 75)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(loaded_crypts.len(), 2, "25 тайлов — 2 склепа");
+        for id in loaded_crypts {
+            world.objects[id.0] = None;
+        }
+
+        world.construct_single_room_furniture(&kwd, room_index);
+
+        let crypt_tiles: Vec<(u16, u16)> = world
+            .objects()
+            .filter(|(_, object)| object.object_id == 75)
+            .filter_map(|(_, object)| {
+                position_tile([object.position[0], object.position[2]])
+            })
+            .collect();
+        assert_eq!(crypt_tiles.len(), 2, "склепы построены прямым вызовом");
+        let floor_on_crypt = world.objects().any(|(_, object)| {
+            object.object_id == 66
+                && position_tile([object.position[0], object.position[2]])
+                    .is_some_and(|tile| crypt_tiles.contains(&tile))
+        });
+        assert!(!floor_on_crypt, "мебель пола на тайлах склепов убрана");
     }
 }

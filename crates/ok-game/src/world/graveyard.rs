@@ -162,34 +162,60 @@ impl World {
         }
     }
 
-    /// Порт `GraveyardSystem.processAddedCorpses`: трупы, лежащие на тайлах
-    /// Кладбища. Порядок — по возрастанию `EntityId`.
+    /// Тайл занят склепом этой Кладбища (`OBJECT_CRYPT_ID` на тайле
+    /// комнаты). Тела на склепах Кладбище не держит.
+    pub(super) fn is_crypt_tile(&self, room: &RoomInstance, tile: (u16, u16)) -> bool {
+        self.crypt_tiles(room).contains(&tile)
+    }
+
+    /// Порт `GraveyardSystem.processAddedCorpses` поверх
+    /// `RoomCorpseControl.getCoordinates`: тело регистрируется только на
+    /// внутреннем тайле Кладбища, не на склепе, не на уже занятом
+    /// зарегистрированным телом тайле и лишь пока вместимость комнаты
+    /// не исчерпана. Порядок — по возрастанию `EntityId`; лишние тела
+    /// первыми не регистрируются повторно.
     fn graveyard_corpses(&self, kwd: &KwdFile) -> HashMap<WorldCreatureId, StoredCorpse> {
-        self.creatures
-            .iter()
-            .enumerate()
-            .filter_map(|(index, creature)| {
-                if creature.removed
-                    || creature.condition != CreatureCondition::Dead
-                    || creature.dead_body_since.is_none()
-                {
-                    return None;
-                }
-                let tile = position_tile(creature.pose.position)?;
-                let room_index = self.tile(tile.0, tile.1)?.room_id?;
-                let room = self.rooms.get(room_index as usize)?;
-                if !is_graveyard_room(kwd, room) {
-                    return None;
-                }
-                Some((
-                    WorldCreatureId(index),
-                    StoredCorpse {
-                        room_index,
-                        decompose_value: creature.decompose_value.max(0),
-                    },
-                ))
-            })
-            .collect()
+        let mut registered: HashMap<WorldCreatureId, StoredCorpse> = HashMap::new();
+        let mut occupied: HashSet<(u32, (u16, u16))> = HashSet::new();
+        let mut counts: HashMap<u32, i32> = HashMap::new();
+        for (index, creature) in self.creatures.iter().enumerate() {
+            if creature.removed
+                || creature.condition != CreatureCondition::Dead
+                || creature.dead_body_since.is_none()
+            {
+                continue;
+            }
+            let Some(tile) = position_tile(creature.pose.position) else {
+                continue;
+            };
+            let Some(room_index) = self.tile(tile.0, tile.1).and_then(|t| t.room_id) else {
+                continue;
+            };
+            let Some(room) = self.rooms.get(room_index as usize) else {
+                continue;
+            };
+            if !is_graveyard_room(kwd, room)
+                || !room.inside_coordinates().contains(&tile)
+                || self.is_crypt_tile(room, tile)
+                || occupied.contains(&(room_index, tile))
+            {
+                continue;
+            }
+            let count = counts.entry(room_index).or_insert(0);
+            if *count >= self.corpse_capacity_for_room(room) {
+                continue;
+            }
+            *count += 1;
+            occupied.insert((room_index, tile));
+            registered.insert(
+                WorldCreatureId(index),
+                StoredCorpse {
+                    room_index,
+                    decompose_value: creature.decompose_value.max(0),
+                },
+            );
+        }
+        registered
     }
 
     /// Порт `GraveyardSystem.corpseDecomposed`.
@@ -293,11 +319,31 @@ impl World {
         }
         let seed = (i64::from(matrix.start_x) << 16) ^ i64::from(matrix.start_y);
         let mut rng = JavaRandom::new(seed);
+        let floor_ids: Vec<u8> = kwd
+            .rooms_by_terrain_id
+            .as_ref()
+            .and_then(|rooms| rooms.get(&room.terrain_id))
+            .map_or_else(Vec::new, |def| {
+                def.objects[0..3].iter().copied().filter(|&id| id != 0).collect()
+            });
         for (mx, my) in choose_crypt_tiles(&matrix, count, &mut rng) {
             let tile = (
                 (matrix.start_x + mx) as u16,
                 (matrix.start_y + my) as u16,
             );
+            // `GraveyardController.removeFloorFurniture`: мебель пола,
+            // стоящая на выбранном тайле, уступается склепу.
+            if !floor_ids.is_empty() {
+                for slot in self.objects.iter_mut() {
+                    let remove = slot.as_ref().is_some_and(|object| {
+                        floor_ids.contains(&object.object_id)
+                            && position_tile([object.position[0], object.position[2]]) == Some(tile)
+                    });
+                    if remove {
+                        *slot = None;
+                    }
+                }
+            }
             self.push_object(WorldObject {
                 object_id: OBJECT_CRYPT_ID,
                 owner_id: room.owner_id,
@@ -675,13 +721,27 @@ mod tests {
         );
     }
 
-    /// Пока лимит вампиров достигнут, Кладбище копит дальше и событие не
-    /// публикует (комната без внутренних тайлов — вместимость 0).
+    /// Пока лимит вампиров достигнут (3×3 кладбище: один внутренний
+    /// тайл — один вампир, и он уже жив), Кладбище копит дальше и
+    /// событие не публикует.
     #[test]
     fn vampire_limit_keeps_gathering() {
-        let (kwd, mut world) = fixture(1, 1, &[(0, 0)], vec![dead_body(0, 0)], 5.0);
+        let grave: Vec<(u16, u16)> = (0..3).flat_map(|y| (0..3).map(move |x| (x, y))).collect();
+        let (kwd, mut world) = fixture(
+            3,
+            3,
+            &grave,
+            vec![dead_body(1, 1), living_vampire(0, 0)],
+            5.0,
+        );
+        let corpse = world
+            .creatures()
+            .find(|(_, creature)| creature.condition == CreatureCondition::Dead)
+            .map(|(id, _)| id)
+            .expect("corpse");
         world.tick_graveyard(&kwd);
-        world.creatures[0].removed = true;
+        assert!(world.stored_corpses.contains_key(&corpse));
+        world.creatures[corpse.0].removed = true;
         world.tick_graveyard(&kwd);
 
         assert_eq!(world.graveyard_decompose(0), DECOMPOSE_VALUE as i32);
@@ -697,7 +757,7 @@ mod tests {
             3,
             3,
             &grave,
-            vec![dead_body(0, 0), living_vampire(1, 0)],
+            vec![dead_body(1, 1), living_vampire(1, 0)],
             5.0,
         );
         // Существа загружаются группами: сначала KeeperCreature, затем DeadBody.
@@ -841,5 +901,103 @@ mod tests {
             crypt_tiles.contains(&tile),
             "вампир на склепе {tile:?}, склепы: {crypt_tiles:?}"
         );
+    }
+
+    /// Регистрация тел: только внутренний тайл, не склеп, не занятый
+    /// уже зарегистрированным телом (H4).
+    #[test]
+    fn registration_requires_eligible_free_inside_tile() {
+        let grave: Vec<(u16, u16)> =
+            (0..6).flat_map(|y| (0..6).map(move |x| (x, y))).collect();
+        let (kwd, mut world) = fixture(
+            6,
+            6,
+            &grave,
+            vec![
+                dead_body(2, 2),
+                dead_body(2, 2),
+                dead_body(0, 0),
+                dead_body(5, 5),
+            ],
+            5.0,
+        );
+        world.construct_one_graveyard_crypts(&kwd, 0);
+        let crypts = crypt_tiles_in_world(&world);
+        assert!(!crypts.is_empty());
+        let ids: Vec<WorldCreatureId> = world
+            .creatures()
+            .filter(|(_, creature)| creature.condition == CreatureCondition::Dead)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids.len(), 4);
+        // Третье тело — на склепе, четвёртое остаётся на углу карты.
+        world.creatures[ids[2].0].pose.position =
+            [f32::from(crypts[0].0), f32::from(crypts[0].1)];
+
+        world.tick_graveyard(&kwd);
+
+        assert!(world.stored_corpses.contains_key(&ids[0]), "первое тело на (2,2)");
+        assert!(!world.stored_corpses.contains_key(&ids[1]), "тайл (2,2) уже занят");
+        assert!(!world.stored_corpses.contains_key(&ids[2]), "тело на склепе");
+        assert!(!world.stored_corpses.contains_key(&ids[3]), "тело не на внутреннем тайле");
+    }
+
+    /// Ёмкость ограничивает регистрацию: четвёртое тело на свободном
+    /// внутреннем тайле Кладбища 4×4 (оценка вместимости 4 − 16/10 = 3)
+    /// не регистрируется.
+    #[test]
+    fn registration_stops_at_capacity() {
+        let grave: Vec<(u16, u16)> =
+            (0..4).flat_map(|y| (0..4).map(move |x| (x, y))).collect();
+        let (kwd, mut world) = fixture(
+            4,
+            4,
+            &grave,
+            vec![
+                dead_body(1, 1),
+                dead_body(2, 1),
+                dead_body(1, 2),
+                dead_body(2, 2),
+            ],
+            5.0,
+        );
+        world.tick_graveyard(&kwd);
+        assert_eq!(world.stored_corpses.len(), 3);
+        assert!(!world.stored_corpses.contains_key(&WorldCreatureId(3)));
+    }
+
+    /// Мебель пола на выбранном тайле склепа убирается перед
+    /// установкой склепа (M7, `removeFloorFurniture`).
+    #[test]
+    fn crypt_construction_removes_floor_furniture_on_tile() {
+        let grave: Vec<(u16, u16)> =
+            (0..5).flat_map(|y| (0..5).map(move |x| (x, y))).collect();
+        let (mut kwd, mut world) = fixture(5, 5, &grave, vec![], 5.0);
+        kwd.rooms_by_terrain_id
+            .as_mut()
+            .expect("rooms")
+            .get_mut(&GRAVE)
+            .expect("graveyard")
+            .objects[0] = 66;
+        // Один из будущих склепов 5×5 (детерминированный сид) — (2,3).
+        let floor = world.push_object(super::super::WorldObject {
+            object_id: 66,
+            owner_id: 0,
+            position: [2.0, super::super::object_position_y(66), 3.0],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+            decay: None,
+        });
+
+        world.construct_one_graveyard_crypts(&kwd, 0);
+
+        assert!(world.object(floor).is_none(), "мебель на тайле склепа убрана");
+        assert_eq!(crypt_tiles_in_world(&world), vec![(2, 3), (3, 1)]);
     }
 }

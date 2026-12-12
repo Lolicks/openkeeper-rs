@@ -203,13 +203,69 @@ impl World {
             return;
         }
 
+        // Владельцы и типы уничтоженных инстансов — для пересчёта
+        // доступности комнат после перезагрузки (`notifyOnSold` в Java).
+        let destroyed_rooms: Vec<(u8, u8)> = destroyed_instances
+            .iter()
+            .filter_map(|&index| {
+                self.rooms
+                    .get(index as usize)
+                    .map(|room| (room.owner_id, room.room_id))
+            })
+            .collect();
         let room_coordinates =
             self.remove_destroyed_room_instances(kwd, &destroyed_instances, &mut updatable_tiles);
         // `mapController.updateRooms(updatableTiles)`: loadRoom по каждому тайлу.
         for &(x, y) in &updatable_tiles {
             self.load_room(kwd, x, y, None);
         }
+        // Новые инстансы на прежних координатах (уцелевшие части комнат).
+        let mut new_instances: Vec<u32> = Vec::new();
+        for &(x, y) in &room_coordinates {
+            if let Some(instance) = self.tile(x, y).and_then(|tile| tile.room_id) {
+                if !new_instances.contains(&instance) {
+                    new_instances.push(instance);
+                }
+            }
+        }
         self.restore_gold_capacity(kwd, room_coordinates);
+        // Java `loadRoom` сразу строит контроллер комнаты (`construct`:
+        // мебель и хранилища-`Storage`); в порте `load_room` строит только
+        // инстанс, поэтому мебель и хранилища уцелевших комнат
+        // перестраиваются здесь. После `restore_gold_capacity`:
+        // регистрация Сокровищницы в `register_built_room` видит готовое
+        // хранилище и не начисляет вместимость золота второй раз.
+        self.reconstruct_destroyed_rooms(kwd, &new_instances);
+        // Доступность типа комнаты снимается, только если комнат этого
+        // типа у хранителя не осталось (ни разрушенных, ни перезагруженных).
+        let mut checked: Vec<(u8, u8)> = Vec::new();
+        for (owner, room_id) in destroyed_rooms {
+            if checked.contains(&(owner, room_id)) {
+                continue;
+            }
+            checked.push((owner, room_id));
+            let remains = self
+                .rooms
+                .iter()
+                .any(|room| room.room_id == room_id && room.owner_id == owner && !room.destroyed);
+            if !remains {
+                self.research.set_room_owned(owner, room_id, false);
+            }
+        }
+    }
+
+    /// Перестройка мебели и хранилищ перезагруженных комнат:
+    /// `AbstractRoomController.construct` для одного инстанса
+    /// (`construct_single_room_furniture` в `keeper_ai.rs`) плюс
+    /// регистрации хранилищ по типам комнат.
+    fn reconstruct_destroyed_rooms(&mut self, kwd: &KwdFile, new_instances: &[u32]) {
+        for &room_index in new_instances {
+            self.construct_single_room_furniture(kwd, room_index);
+            self.register_built_room(kwd, room_index);
+            self.register_library_room(room_index);
+            self.register_hatchery_room(room_index);
+            self.register_workshop_room(kwd, room_index);
+        }
     }
 
     /// Порт `GameWorldController.destroyRoomTile` (Java GameWorldController.java:
@@ -265,8 +321,8 @@ impl World {
 
     /// Порт `GameWorldController.removeBridge` (Java GameWorldController.java:
     /// 827-833): мост отдаётся воде или лаве под ним, мана тайла становится
-    /// маной жидкости.
-    fn remove_bridge(&mut self, kwd: &KwdFile, (x, y): (u16, u16)) {
+    /// маной жидкости. `pub(super)` — ветка моста при продаже в `treasury.rs`.
+    pub(super) fn remove_bridge(&mut self, kwd: &KwdFile, (x, y): (u16, u16)) {
         let Some(tile) = self.tile(x, y).cloned() else {
             return;
         };
@@ -335,6 +391,18 @@ impl World {
         // `AbstractRoomController.remove` (мебель пола/стен) +
         // `RoomLairControl.destroy` (кровати логова).
         self.remove_room_furniture_objects(kwd, room_index);
+        // `AbstractLibraryStorageControl.destroy`: книги выпускаются на
+        // пол, иначе запись библиотеки осталась бы сиротой под старым
+        // индексом и книги считались бы хранимыми.
+        self.destroy_library_storage(room_index);
+        // `RoomFoodControl.destroy`: куры инкубатора выпускаются с
+        // распадом; `RoomCrateControl.destroy`: ящики мастерской
+        // остаются в мире, запись хранилища снимается.
+        self.free_hatchery_chickens(kwd, room_index);
+        self.hatcheries.remove(&room_index);
+        self.workshops.remove(&room_index);
+        self.sacrifice_histories.remove(&room_index);
+        self.graveyard_decompose.remove(&room_index);
         // `removeRoomInstances` снимает `roomId` с тайлов и сигналит комнате.
         self.detach_gold_room(kwd, room_index, true);
     }
@@ -657,5 +725,32 @@ mod tests {
         assert!(!world.has_lair(id));
         assert_eq!(world.creatures[id.0].sleep.as_ref().expect("sleep").lair, None);
         assert_eq!(world.creatures[id.0].lair_work, None);
+    }
+
+    /// H1: частичное разрушение перезагружает уцелевшую часть комнаты
+    /// новым инстансом, и хранилища перестраиваются под ним; полное
+    /// разрушение не оставляет сиротских записей.
+    #[test]
+    fn partial_destroy_reconstructs_surviving_room_storage() {
+        let (kwd, mut world) = fixture();
+        let old = world.tile(3, 2).and_then(|tile| tile.room_id).expect("lair room");
+        assert!(world.lair(old).is_some());
+
+        world.destroy_room_tiles(&kwd, &[(3, 2)]);
+
+        let new = world.tile(2, 2).and_then(|tile| tile.room_id).expect("surviving room");
+        assert_ne!(new, old);
+        assert_eq!(world.rooms[new as usize].coordinates.len(), 5);
+        assert!(world.rooms[old as usize].destroyed);
+        assert!(world.lair(old).is_none(), "старое хранилище снято");
+        let lair = world.lair(new).expect("хранилище перестроено");
+        assert_eq!(lair.max_capacity(), 5);
+
+        // Полное разрушение: ни инстанса, ни хранилища не остаётся.
+        let (kwd, mut world) = fixture();
+        let all: Vec<(u16, u16)> = (2..=4).flat_map(|x| (2..=3).map(move |y| (x, y))).collect();
+        world.destroy_room_tiles(&kwd, &all);
+        assert!(world.tile(2, 2).unwrap().room_id.is_none());
+        assert!(world.lairs.is_empty(), "сиротских хранилищ логова нет");
     }
 }

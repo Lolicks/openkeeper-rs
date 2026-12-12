@@ -9,6 +9,8 @@
 //!
 //! Оригинал: Copyright (C) 2014-2026 OpenKeeper, GPL-3.0-or-later.
 
+use std::collections::BTreeMap;
+
 use super::{World, WorldObject, WorldObjectId, FLOOR_HEIGHT};
 use crate::navigation::Point;
 use crate::researchable::ResearchableType;
@@ -26,32 +28,39 @@ pub enum LibraryItem {
     Special,
 }
 
-#[derive(Debug)]
-struct Shelf {
-    tile: (u16, u16),
-    furniture: WorldObjectId,
-    items: Vec<WorldObjectId>,
-}
-
-/// Книги и артефакты занимают одни и те же два места на напольном шкафу.
+/// Книги и артефакты занимают одни и те же два места на тайле напольной
+/// мебели (`AbstractLibraryStorageControl.objectsByCoordinate`: хранилище
+/// по точке, `getObjectsPerTile() == 2`, вместимость — по числу тайлов
+/// напольной мебели, `LibraryController.construct`).
 #[derive(Debug, Default)]
 pub struct LibraryStorage {
-    shelves: Vec<Shelf>,
+    /// Напольная мебель по тайлу в порядке создания (`getFloorFurniture`).
+    furniture: Vec<(Point, WorldObjectId)>,
+    /// Хранимые предметы по тайлу напольной мебели (не более
+    /// `ITEMS_PER_SHELF` на тайл, книги и артефакты вместе).
+    slots: BTreeMap<Point, Vec<WorldObjectId>>,
     wall_furniture: Vec<(Point, WorldObjectId)>,
+    /// Замороженная при регистрации (`register_library_room`) вместимость
+    /// исследователей: `Storage.maxCapacity` контроллера в Java считается
+    /// в конструкторе. 0 — ещё не заморожена, считается живой.
+    max_researchers: usize,
 }
 
 impl LibraryStorage {
     pub fn max_capacity(&self) -> usize {
-        self.shelves.len() * ITEMS_PER_SHELF
+        self.furniture.len() * ITEMS_PER_SHELF
     }
 
     pub fn used_capacity(&self) -> usize {
-        self.shelves.iter().map(|shelf| shelf.items.len()).sum()
+        self.slots.values().map(|items| items.len()).sum()
     }
 
     /// В Java учитывается и настенная мебель, но только при подсчёте рабочих мест.
     pub fn researcher_capacity(&self) -> usize {
-        let furniture = self.shelves.len() + self.wall_furniture.len();
+        if self.max_researchers > 0 {
+            return self.max_researchers;
+        }
+        let furniture = self.furniture.len() + self.wall_furniture.len();
         if furniture == 0 {
             0
         } else {
@@ -60,15 +69,11 @@ impl LibraryStorage {
     }
 
     pub fn shelf_tiles(&self) -> impl Iterator<Item = (u16, u16)> + '_ {
-        self.shelves.iter().map(|shelf| shelf.tile)
+        self.furniture.iter().map(|&(tile, _)| tile)
     }
 
     pub(super) fn add_shelf(&mut self, tile: (u16, u16), furniture: WorldObjectId) {
-        self.shelves.push(Shelf {
-            tile,
-            furniture,
-            items: Vec::new(),
-        });
+        self.furniture.push((tile, furniture));
     }
 
     pub(super) fn add_wall_furniture(&mut self, tile: Point, furniture: WorldObjectId) {
@@ -79,9 +84,9 @@ impl LibraryStorage {
     pub(super) fn research_furniture(
         &self,
     ) -> impl Iterator<Item = (Point, WorldObjectId, bool)> + '_ {
-        self.shelves
+        self.furniture
             .iter()
-            .map(|shelf| (shelf.tile, shelf.furniture, false))
+            .map(|&(tile, furniture)| (tile, furniture, false))
             .chain(
                 self.wall_furniture
                     .iter()
@@ -90,35 +95,44 @@ impl LibraryStorage {
     }
 
     pub fn stored_objects(&self) -> impl Iterator<Item = WorldObjectId> + '_ {
-        self.shelves
-            .iter()
-            .flat_map(|shelf| shelf.items.iter().copied())
+        self.slots.values().flat_map(|items| items.iter().copied())
     }
 
+    /// Индекс напольной мебели (порядок создания) со свободным местом —
+    /// API для `research.rs`; сам предмет хранится по тайлу в `slots`.
     pub(super) fn find_shelf(
         &self,
         position: [f32; 3],
         preferred: Option<(u16, u16)>,
     ) -> Option<usize> {
-        let available = self
-            .shelves
-            .iter()
-            .enumerate()
-            .filter(|(_, shelf)| shelf.items.len() < ITEMS_PER_SHELF);
+        let available = |index: usize, tile: &Point| {
+            self.slots.get(tile).map_or(0, |items| items.len()) < ITEMS_PER_SHELF
+                && self.furniture.get(index).is_some()
+        };
         if let Some(tile) = preferred {
-            if let Some((index, _)) = available.clone().find(|(_, shelf)| shelf.tile == tile) {
+            if let Some(index) = self
+                .furniture
+                .iter()
+                .position(|&(t, _)| t == tile)
+                .filter(|&index| available(index, &tile))
+            {
                 return Some(index);
             }
         }
-        let distance = |shelf: &Shelf| {
-            let dx = f32::from(shelf.tile.0) - position[0];
-            let dz = f32::from(shelf.tile.1) - position[2];
+        let distance = |tile: &Point| {
+            let dx = f32::from(tile.0) - position[0];
+            let dz = f32::from(tile.1) - position[2];
             dx * dx + dz * dz
         };
         // При равном расстоянии Rust сохраняет порядок создания шкафов;
         // Java берёт первый из обхода HashSet мебели.
-        available
-            .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
+        self.furniture
+            .iter()
+            .enumerate()
+            .filter(|(index, (tile, _))| available(*index, tile))
+            .min_by(|(_, &(tile_a, _)), (_, &(tile_b, _))| {
+                distance(&tile_a).total_cmp(&distance(&tile_b))
+            })
             .map(|(index, _)| index)
     }
 
@@ -129,20 +143,21 @@ impl LibraryStorage {
         owner_id: u8,
         objects: &mut [Option<WorldObject>],
     ) {
-        let shelf = &mut self.shelves[shelf_index];
-        debug_assert!(shelf.items.len() < ITEMS_PER_SHELF);
-        shelf.items.push(id);
+        let tile = self.furniture[shelf_index].0;
+        let items = self.slots.entry(tile).or_default();
+        debug_assert!(items.len() < ITEMS_PER_SHELF);
+        items.push(id);
         objects[id.0].as_mut().expect("object to store").owner_id = owner_id;
-        for (index, &item) in shelf.items.iter().enumerate() {
-            let offset = match (shelf.items.len(), index) {
+        for (index, &item) in items.iter().enumerate() {
+            let offset = match (items.len(), index) {
                 (ITEMS_PER_SHELF, 0) => PAIR_OFFSET,
                 (ITEMS_PER_SHELF, _) => -PAIR_OFFSET,
                 _ => 0.0,
             };
             objects[item.0].as_mut().expect("stored object").position = [
-                f32::from(shelf.tile.0) + offset,
+                f32::from(tile.0) + offset,
                 STORED_HEIGHT,
-                f32::from(shelf.tile.1) + offset,
+                f32::from(tile.1) + offset,
             ];
         }
     }
@@ -195,9 +210,9 @@ impl World {
         let Some(storage) = self.libraries.get_mut(&room_index) else {
             return false;
         };
-        for shelf in &mut storage.shelves {
-            if let Some(index) = shelf.items.iter().position(|&item| item == id) {
-                shelf.items.remove(index);
+        for items in storage.slots.values_mut() {
+            if let Some(index) = items.iter().position(|&item| item == id) {
+                items.remove(index);
                 self.lower_library_item(id);
                 return true;
             }
@@ -211,15 +226,35 @@ impl World {
         let Some(storage) = self.libraries.get_mut(&room_index) else {
             return false;
         };
-        let Some(index) = storage.shelves.iter().position(|shelf| shelf.tile == tile) else {
+        let Some(index) = storage.furniture.iter().position(|&(t, _)| t == tile) else {
             return false;
         };
-        let shelf = storage.shelves.remove(index);
-        self.objects[shelf.furniture.0] = None;
-        for id in shelf.items {
+        let (_, furniture) = storage.furniture.remove(index);
+        let items = storage.slots.remove(&tile).unwrap_or_default();
+        self.objects[furniture.0] = None;
+        for id in items {
             self.lower_library_item(id);
         }
         true
+    }
+
+    /// Замораживает вместимость исследователей библиотеки по мебели на
+    /// момент регистрации (`RoomResearcherControl` в Java).
+    pub(super) fn register_library_room(&mut self, room_index: u32) {
+        if let Some(storage) = self.libraries.get_mut(&room_index) {
+            let furniture = storage.furniture.len() + storage.wall_furniture.len();
+            storage.max_researchers = if furniture == 0 { 0 } else { furniture + 1 };
+        }
+    }
+
+    /// `AbstractLibraryStorageControl.destroy`: хранимые предметы
+    /// выпускаются на пол, запись хранилища снимается.
+    pub(super) fn destroy_library_storage(&mut self, room_index: u32) {
+        if let Some(storage) = self.libraries.remove(&room_index) {
+            for id in storage.stored_objects() {
+                self.lower_library_item(id);
+            }
+        }
     }
 
     fn lower_library_item(&mut self, id: WorldObjectId) {
@@ -428,5 +463,37 @@ mod tests {
                 .unwrap()
                 .is_discovered()
         );
+    }
+
+    /// L7/M6: два места на тайл общие для книг; вместимость исследователей
+    /// замораживается регистрацией и не падает при уборке шкафа.
+    #[test]
+    fn slots_are_per_tile_and_researcher_capacity_freezes_at_register() {
+        let (_kwd, mut world) = library_world();
+        let room = world.tile(3, 3).unwrap().room_id.expect("библиотека");
+        let books: Vec<WorldObjectId> = (0..3)
+            .map(|_| spawn_book(&mut world, 2, 2, ResearchableType::Spell, 1))
+            .collect();
+        for &book in &books {
+            assert!(world.store_library_item(room, book, Some((2, 2))));
+        }
+        {
+            let storage = world.library(room).unwrap();
+            // Третья книга не влезла в две места тайла (2,2) — ушла на соседний.
+            assert_eq!(storage.slots[&(2, 2)].len(), ITEMS_PER_SHELF);
+            assert_eq!(storage.used_capacity(), 3);
+        }
+        world.register_library_room(room);
+        let frozen = world.library(room).unwrap().researcher_capacity();
+        assert_eq!(frozen, 10);
+
+        assert!(world.remove_library_shelf(room, (2, 2)));
+
+        let storage = world.library(room).unwrap();
+        assert_eq!(storage.researcher_capacity(), frozen, "снимок не пересчитывается");
+        assert_eq!(storage.used_capacity(), 1);
+        for &book in &books[..2] {
+            assert_eq!(world.object(book).unwrap().position[1], FLOOR_HEIGHT);
+        }
     }
 }

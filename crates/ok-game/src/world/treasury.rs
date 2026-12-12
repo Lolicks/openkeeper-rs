@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 
-use ok_assets::kwd::catalog::TileConstruction;
+use ok_assets::kwd::catalog::{room_flag, TileConstruction};
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
@@ -490,10 +490,12 @@ impl World {
                 gold.sub_gold(keeper, treasury.used_capacity());
                 gold.set_gold_max(gold.gold_max() - treasury.max_capacity());
             });
-            // `RoomGoldControl.destroy`: старое золото удалено, вместо него — кучи.
+            // `RoomGoldControl.destroy`: старое золото удалено, вместо него —
+            // новые кучи по `getGoldPerObject()` каждая, без слияния.
+            let gold_per_tile = treasury.gold_per_tile;
             let piles: Vec<(Point, i32)> = treasury.piles().collect();
             for (tile, amount) in piles {
-                self.drop_loose_gold_at(tile, amount);
+                self.add_loose_gold_pile_new(tile, amount, gold_per_tile);
             }
         }
         if let Some(room) = self.rooms.get_mut(room_index as usize) {
@@ -567,10 +569,18 @@ impl World {
                     .and_then(|rooms| rooms.get(&room.room_id))
             })
             .map_or(0, |definition| i32::from(definition.cost));
-        let percentage = misc_value(kwd, MiscType::RoomSellValuePercentageOfCost) as i32;
-        let revenue_per_tile = cost * percentage / 100;
+        // `sellTile`: `(int) (cost * (percentage / 100))` — цена процента
+        // плавающая, произведение округляется к нулю при приведении.
+        let percentage = misc_value(kwd, MiscType::RoomSellValuePercentageOfCost);
+        let revenue_per_tile = (f64::from(cost) * (percentage / 100.0)) as i32;
+        let placeable_on_land = kwd
+            .rooms_by_terrain_id
+            .as_ref()
+            .and_then(|rooms| rooms.get(&room.terrain_id))
+            .is_some_and(|def| def.flags & room_flag::PLACEABLE_ON_LAND != 0);
 
-        // `sellTile`: местность проданного тайла превращается в destroyed-тип.
+        // `sellTile`: местность проданного тайла превращается в destroyed-тип
+        // (комнаты на суше), мостовые тайлы возвращаются жидкости под ними.
         for &(x, y) in &room.coordinates {
             // `GameWorldController.sellTile`: `ROOM_SOLD` на каждый тайл.
             self.emit_game_event(GameEvent::new(GameEventType::RoomSold).about_room(
@@ -578,16 +588,22 @@ impl World {
                 room.room_id,
                 Some((x, y)),
             ));
-            let destroyed = self
-                .tile(x, y)
-                .and_then(|tile| self.terrain(kwd, tile))
-                .map(|terrain| terrain.destroyed_type_terrain_id);
-            if let Some(destroyed) = destroyed.filter(|&id| {
-                kwd.terrain_tiles
-                    .as_ref()
-                    .is_some_and(|terrains| terrains.contains_key(&id))
-            }) {
-                self.change_terrain(kwd, x, y, destroyed);
+            // `entityData.removeComponent(tile.getEntityId(), WoodenBridgeDecay.class)`.
+            self.remove_wooden_bridge_decay(x, y);
+            if placeable_on_land {
+                let destroyed = self
+                    .tile(x, y)
+                    .and_then(|tile| self.terrain(kwd, tile))
+                    .map(|terrain| terrain.destroyed_type_terrain_id);
+                if let Some(destroyed) = destroyed.filter(|&id| {
+                    kwd.terrain_tiles
+                        .as_ref()
+                        .is_some_and(|terrains| terrains.contains_key(&id))
+                }) {
+                    self.change_terrain(kwd, x, y, destroyed);
+                }
+            } else {
+                self.remove_bridge(kwd, (x, y));
             }
             self.mark_dirty(kwd, x, y);
         }
@@ -604,24 +620,45 @@ impl World {
         // проданных тайлах; здесь продаётся вся комната, поэтому мебель и
         // кровати удаляются сразу, а существа теряют ссылку на кровать и
         // задачи этого логова (`removeLair`).
+        //
+        // Отклонение M4 (осознанное): Java `removeLair` на случай
+        // «кровать первого существа» оставляет висячий id у остальных
+        // претендентов; `hasLair` по отсутствующей кровати и так ложно,
+        // поэтому поведение эквивалентно полному сбросу ссылок здесь.
+        // Частичная продажа логова (с перевешиванием кроватей на
+        // оставшиеся тайлы) не переносится: продаётся вся комната.
         self.remove_room_furniture_objects(kwd, room_index);
         // `removeSoldRoomInstances` → `removeRoomInstance` и
         // `RoomGoldControl.destroy` (золото комнаты).
         self.detach_gold_room(kwd, room_index, true);
+        // `RoomFoodControl.destroy`: куры инкубатора выпускаются перед
+        // снятием записи; `RoomCrateControl.destroy`: ящики мастерской
+        // остаются в мире, запись хранилища снимается.
+        self.free_hatchery_chickens(kwd, room_index);
         // Комната больше не существует в реестрах комнат.
         self.lairs.remove(&room_index);
-        self.libraries.remove(&room_index);
+        self.destroy_library_storage(room_index);
         self.hatcheries.remove(&room_index);
-        self.research
-            .set_room_owned(player_id, room.room_id, false);
+        self.workshops.remove(&room_index);
+        // Доступность для исследований снимается только если комнат этого
+        // типа у хранителя не осталось (`PlayerRoomControl.onSold`).
+        if !self
+            .rooms
+            .iter()
+            .any(|other| other.room_id == room.room_id && other.owner_id == player_id && !other.destroyed)
+        {
+            self.research
+                .set_room_owned(player_id, room.room_id, false);
+        }
 
         // `returnSaleRevenue`: на каждый проданный тайл — в Сокровищницы,
-        // остаток — кучей на этом же тайле.
+        // остаток — новыми кучами по `MAX_GOLD_PILE_OUTSIDE_TREASURY` на этом же тайле.
+        let max_pile = misc_value(kwd, MiscType::MaxGoldPileOutsideTreasury) as i32;
         let mut revenue = 0;
         for &(x, y) in &room.coordinates {
             let left = self.add_gold(kwd, player_id, None, revenue_per_tile);
             if left > 0 {
-                self.drop_loose_gold_at((x, y), left);
+                self.add_loose_gold_pile_new((x, y), left, max_pile);
             }
             revenue += revenue_per_tile;
         }
@@ -1052,6 +1089,39 @@ mod tests {
         assert_eq!(world.tile(3, 2).unwrap().owner_id, NEUTRAL);
         // Повторная продажа уже разрушенной комнаты невозможна.
         assert_eq!(world.sell_room(&kwd, room, PLAYER), None);
+    }
+
+    /// M7: выручка — `(int)(cost * (pct / 100))` в плавающей арифметике:
+    /// cost 3 при 33.4% даёт 1 за тайл (целочисленная формула дала бы 0).
+    #[test]
+    fn sell_revenue_uses_float_percentage() {
+        let layout = |x: u16, y: u16| {
+            if x == 0 || y == 0 || x == 6 || y == 4 {
+                (ROCK, NEUTRAL)
+            } else if (x == 2 || x == 3) && y == 2 {
+                (TREASURY, PLAYER)
+            } else {
+                (FLOOR, PLAYER)
+            }
+        };
+        let mut def = treasury_def(TREASURY, 1);
+        def.cost = 3;
+        let (kwd, mut world) = build_world(
+            7,
+            5,
+            layout,
+            vec![def],
+            vec![player(PLAYER, 0)],
+            &[
+                (MiscType::MaxGoldPerTreasuryTile, GOLD_PER_TILE as f32),
+                (MiscType::RoomSellValuePercentageOfCost, 33.4),
+            ],
+        );
+        let room = world.tile(2, 2).unwrap().room_id.expect("treasury");
+
+        assert_eq!(world.sell_room(&kwd, room, PLAYER), Some(2));
+        let loose: i32 = world.objects().filter_map(|(_, object)| object.loose_gold).sum();
+        assert_eq!(loose, 2);
     }
 
     /// E22: `ruinHeartRoom` помечает комнату Сердца разрушенной, снимает её

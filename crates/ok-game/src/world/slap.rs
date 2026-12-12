@@ -2,16 +2,20 @@
 //!
 //! Шлепок даёт разовый гнев, урон, +10 к эффективности на 100 тактов,
 //! ускоряет существо на 50 % на 100 секунд и сокращает долг сна спящего на
-//! четверть. Удар по объектам (`Interaction.dieWhenSlapped`) и казино пока
-//! не перенесены — в Rust ещё нет соответствующих компонентов.
+//! четверть. Шлёпок по объекту (`GameWorldController.interact` +
+//! `SlapSystem.handleObjectSlap`): события `HAND_SLAP`/`SLAPPED`,
+//! индикатор уровня поворачивается вниз, объект с `dieWhenSlapped`
+//! получает смертельный урон и удаляется. Гнева соседям шлёпок по
+//! объекту не даёт (в Java его нет).
 
+use ok_assets::kwd::catalog::object_flag;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
 use super::pay::misc_value;
 use super::{
     AiState, CreatureCondition, CreatureMood, GameEvent, GameEventType, World, WorldCreatureId,
-    REASON_OTHER,
+    WorldObjectId, REASON_OTHER,
 };
 
 const EFFICIENCY_BONUS: i32 = 10;
@@ -73,6 +77,50 @@ impl World {
             return false;
         };
         self.slap_creature_by(id, control_id)
+    }
+
+    /// Шлёпок по объекту от имени игрока: порт
+    /// `GameWorldController.interact` для объектов (`canInteract`:
+    /// владелец и `Interaction`) и ветки `interaction.slappable`.
+    /// В Java дальше `SlapSystem.handleObjectSlap` наносит объекту с
+    /// `dieWhenSlapped` урон `i32::MAX`, который ближайший
+    /// `HealthSystem` превращает в удаление; здесь объект удаляется
+    /// тем же `remove_object` сразу (у объекта без `Health` урон бы
+    /// просто повис). Отдельного события уничтожения у Java для
+    /// объектов нет — только `HAND_SLAP` шлёпнувшему и `SLAPPED` всем
+    /// (`notifySlap`). Индикатор уровня шлёпком поворачивается вниз.
+    pub fn slap_object(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldObjectId,
+        player_id: u8,
+    ) -> bool {
+        let Some(object) = self.objects.get(id.0).and_then(Option::as_ref) else {
+            return false;
+        };
+        if object.owner_id != player_id {
+            return false;
+        }
+        let Some(flags) = self.hand_catalog.object_flags(object.object_id) else {
+            return false;
+        };
+        if flags & object_flag::CAN_BE_SLAPPED == 0 {
+            return false;
+        }
+        let (object_id, position) = (object.object_id, object.position);
+
+        self.emit_game_event(GameEvent::new(GameEventType::HandSlap).to_player(player_id));
+        self.emit_game_event(
+            GameEvent::new(GameEventType::Slapped).about_object(id, object_id, position),
+        );
+
+        if self.is_level_indicator_object(kwd, object_id) {
+            self.turn_level_indicator(kwd, id, -1);
+        }
+        if flags & object_flag::DIE_WHEN_SLAPPED != 0 {
+            self.remove_object(kwd, id);
+        }
+        true
     }
 
     /// `SlapSystem.handleCreatureSlap` + начисление бонуса эффективности.
@@ -233,7 +281,10 @@ impl World {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+    use ok_assets::kwd::catalog::GameObject;
     use ok_assets::kwd::creatures::{creature_flag, Creature, CreatureAttributes};
     use ok_assets::kwd::terrain::terrain_flag;
     use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
@@ -291,6 +342,26 @@ mod tests {
                 )]
                 .into(),
             ),
+            objects: Some(BTreeMap::from([
+                (
+                    9,
+                    GameObject {
+                        object_id: 9,
+                        flags: object_flag::CAN_BE_SLAPPED | object_flag::DIE_WHEN_SLAPPED,
+                        hp: 10,
+                        ..GameObject::default()
+                    },
+                ),
+                (
+                    55,
+                    GameObject {
+                        object_id: 55,
+                        flags: object_flag::CAN_BE_SLAPPED,
+                        start_state: 51,
+                        ..GameObject::default()
+                    },
+                ),
+            ])),
             things: Some(vec![Thing::KeeperCreature(KeeperCreature {
                 base: CreatureThing {
                     pos_x: 1,
@@ -624,5 +695,62 @@ mod tests {
 
         assert!(world.creatures[id.0].turncoat().is_none());
         assert_eq!(world.creature_side_id(id), PLAYER);
+    }
+
+    fn slappable_object(world: &mut World, object_id: u8, owner: u8) -> WorldObjectId {
+        world.push_object(crate::world::WorldObject {
+            object_id,
+            owner_id: owner,
+            position: [1.0, crate::world::FLOOR_HEIGHT, 1.0],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            health: Some(crate::movement::Health {
+                current: 10,
+                maximum: 10,
+            }),
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+            decay: None,
+        })
+    }
+
+    /// `SlapSystem.handleObjectSlap`: объект с `dieWhenSlapped`
+    /// удаляется, события — `HAND_SLAP`+`SLAPPED`; чужой объект не шлёпается.
+    #[test]
+    fn slap_object_removes_die_when_slapped_and_emits_events() {
+        let (kwd, mut world) = world();
+        let id = slappable_object(&mut world, 9, PLAYER);
+        world.take_game_events();
+
+        assert!(!world.slap_object(&kwd, id, 4));
+        assert!(world.object(id).is_some());
+
+        assert!(world.slap_object(&kwd, id, PLAYER));
+        assert!(world.object(id).is_none(), "dieWhenSlapped-объект удалён");
+        let events = world.take_game_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event_type, GameEventType::HandSlap);
+        assert_eq!(events[0].player, Some(PLAYER));
+        assert_eq!(events[1].event_type, GameEventType::Slapped);
+        assert_eq!(
+            events[1].entity,
+            Some(super::super::GameEventEntity::Object(id))
+        );
+    }
+
+    /// `GameWorldController.interact`: шлёпок по индикатору уровня
+    /// поворачивает его вниз (уровень 1 -> 10), объект остаётся.
+    #[test]
+    fn slap_object_turns_level_indicator_down() {
+        let (kwd, mut world) = world();
+        let id = slappable_object(&mut world, 55, PLAYER);
+
+        assert!(world.slap_object(&kwd, id, PLAYER));
+        let object = world.object(id).expect("индикатор остался на карте");
+        assert_eq!(object.additional_mesh, Some(9), "уровень 10 после поворота вниз");
+        assert!(object.rotation < 0.0, "поворот вниз — отрицательный шаг");
     }
 }

@@ -1,6 +1,7 @@
 //! Заклинания существ: порт `CreaturesController.setSpells`,
 //! `CreatureController.executeAttack` (ветка заклинания),
-//! `castSupportSpell`, `releaseCastShot` и состояния `CAST_SPELL`
+//! `castSupportSpell`, `castCorpseSpell`, `releaseCastShot` и состояния
+//! `CAST_SPELL`
 //! (`CreatureState.CAST_SPELL`, OpenKeeper, GPL-3.0-or-later).
 //!
 //! Модуль объявлен в `creatures.rs` (`#[path]`, как `possessed`), потому
@@ -16,7 +17,7 @@
 //! `is_within_attack_distance_with_spells`, иначе `executeAttack` на
 //! заклинательной дистанции недостижим (подробно — в отчёте агента).
 
-use ok_assets::kwd::catalog2::{creature_spell_flag, CreatureSpell as CatalogSpell};
+use ok_assets::kwd::catalog2::{creature_spell_flag, CreatureSpell as CatalogSpell, ShotCollideType};
 use ok_assets::kwd::creatures::{animation_type, Creature};
 use ok_assets::kwd::KwdFile;
 
@@ -24,7 +25,7 @@ use super::super::combat::java_distance;
 use super::super::hunger::animation_seconds;
 use super::super::research_work::AiState;
 use super::super::surroundings::Sensed;
-use super::{CreatureSpellSlot, World, WorldCreature, WorldCreatureId};
+use super::{CreatureCondition, CreatureSpellSlot, World, WorldCreature, WorldCreatureId};
 use crate::movement::position_tile;
 use crate::navigation::JavaRandom;
 
@@ -52,10 +53,11 @@ fn spell_is_ready(recharge_until: f64, time: f64) -> bool {
     recharge_until < time
 }
 
-/// `CreatureController.isFighting`: состояние боя по `CreatureAi`.
+/// `CreatureController.isFighting`: состояние боя по `CreatureAi`
+/// (в Rust — `recorded_state`, состояние на конец прошлого такта).
 fn is_fighting(creature: &WorldCreature) -> bool {
     matches!(
-        creature.ai_state,
+        creature.recorded_state,
         Some(AiState::Fight | AiState::MeleeAttack | AiState::CastSpell)
     )
 }
@@ -136,7 +138,7 @@ impl World {
         let creature = &self.creatures[id.0];
         let other = &self.creatures[target.0];
         range >= java_distance(creature.pose.position, other.pose.position)
-            || (creature.stopped_or_at_walk_end()
+            || (creature.navigation().is_none()
                 && position_tile(creature.pose.position)
                     .is_some_and(|tile| Some(tile) == position_tile(other.pose.position)))
     }
@@ -219,6 +221,77 @@ impl World {
             return false;
         };
         self.begin_cast(kwd, id, def, time, rng, spell_id, target, recharge_time)
+    }
+
+    /// Порт `CreatureController.castCorpseSpell`: первое готовое
+    /// оборонительное (`IS_DEFENSIVE`) заклинание, чей выстрел сталкивается
+    /// с трупами (`DEAD_BODIES`, как Raise Dead), кастится на ближайший
+    /// ощущаемый труп в дальности заклинания. Труп — обычное существо
+    /// (`condition == Dead`, без `removed`), поэтому цель кладётся в тот же
+    /// `cast_pending`, что и у атакующих заклинаний. Видимость `pub(crate)`,
+    /// как у соседних кастов: модуль объявлен под `creatures`, и
+    /// `pub(super)` здесь не достал бы до `combat.rs`.
+    pub(crate) fn creature_cast_corpse_spell(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) -> bool {
+        let mut chosen: Option<(u8, WorldCreatureId, f64)> = None;
+        for slot in &self.creatures[id.0].spellbook {
+            if !spell_is_ready(slot.recharge_until, time) {
+                continue;
+            }
+            let Some(catalog) = Self::catalog_spell(kwd, slot.spell_id) else {
+                continue;
+            };
+            if catalog.flags & creature_spell_flag::IS_DEFENSIVE == 0 {
+                continue;
+            }
+            let Some(shot) = kwd
+                .shots
+                .as_ref()
+                .and_then(|shots| shots.get(&catalog.shot_type_id))
+            else {
+                continue;
+            };
+            if shot.parsed_collide_type() != Some(ShotCollideType::DeadBodies) {
+                continue;
+            }
+            let Some(corpse) = self.nearest_dead_body(kwd, id, catalog.range) else {
+                continue;
+            };
+            chosen = Some((slot.spell_id, corpse, f64::from(catalog.recharge_time)));
+            break;
+        }
+        let Some((spell_id, corpse, recharge_time)) = chosen else {
+            return false;
+        };
+        self.begin_cast(kwd, id, def, time, rng, spell_id, corpse, recharge_time)
+    }
+
+    /// `getNearestDeadBody`: ближайший ощущаемый труп не дальше `range`
+    /// (граница включительно, как `<= nearestDistance` в Java).
+    fn nearest_dead_body(&self, kwd: &KwdFile, id: WorldCreatureId, range: f32) -> Option<WorldCreatureId> {
+        let mut nearest = None;
+        let mut nearest_distance = range;
+        for entity in self.sensed_entities(kwd, id) {
+            let Sensed::Creature(index) = entity else {
+                continue;
+            };
+            let creature = &self.creatures[index];
+            if creature.removed || creature.condition != CreatureCondition::Dead {
+                continue;
+            }
+            let distance = java_distance(self.creatures[id.0].pose.position, creature.pose.position);
+            if distance <= nearest_distance {
+                nearest_distance = distance;
+                nearest = Some(WorldCreatureId(index));
+            }
+        }
+        nearest
     }
 
     /// Порт `CreatureController.castSupportSpell`: последнее готовое
@@ -768,8 +841,9 @@ mod tests {
         let ally = WorldCreatureId(1);
         world.begin_gold_lookup_tick();
         world.creatures[ally.0].health.as_mut().unwrap().current = 20;
-        world.creatures[ally.0].ai_state = Some(AiState::Fight);
-        world.creatures[caster.0].ai_state = Some(AiState::Fight);
+        // `isFighting` в Java смотрит `CreatureAi` — в Rust это `recorded_state`.
+        world.creatures[ally.0].recorded_state = Some(AiState::Fight);
+        world.creatures[caster.0].recorded_state = Some(AiState::Fight);
         let def = kwd.creatures.as_ref().unwrap().get(&1).unwrap().clone();
         let mut rng = JavaRandom::new(0);
 
@@ -784,5 +858,66 @@ mod tests {
         assert_eq!(world.creatures[caster.0].ai_state, Some(AiState::Fight));
         world.tick_health(&kwd, 10.1, 0.0);
         assert_eq!(world.creature(ally).unwrap().health.unwrap().current, 50);
+    }
+
+    /// `castCorpseSpell`: готовое оборонительное заклинание с выстрелом
+    /// `DEAD_BODIES` кастится на ближайший труп в дальности; вне дальности
+    /// и живому существу каст не начинается, перезарядка не тратится.
+    #[test]
+    fn corpse_spell_casts_raise_dead_on_corpse_in_range() {
+        const CORPSE_SPELL: u8 = 30;
+
+        let (mut kwd, mut world) = fixture(&[(3, 1, 1), (4, 3, 1)]);
+        let caster = WorldCreatureId(0);
+        let corpse = WorldCreatureId(1);
+        kwd.creature_spells.as_mut().unwrap().insert(
+            CORPSE_SPELL,
+            CatalogSpell {
+                creature_spell_id: CORPSE_SPELL,
+                range: 5.0,
+                flags: creature_spell_flag::IS_DEFENSIVE,
+                recharge_time: 8.0,
+                shot_type_id: 3,
+                ..CatalogSpell::default()
+            },
+        );
+        kwd.shots.as_mut().unwrap().insert(
+            3,
+            Shot {
+                shot_id: 3,
+                collide_type: ShotCollideType::DeadBodies.value(),
+                ..Shot::default()
+            },
+        );
+        world.creatures[caster.0].spellbook.push(CreatureSpellSlot {
+            spell_id: CORPSE_SPELL,
+            recharge_until: f64::NEG_INFINITY,
+        });
+        let def = kwd.creatures.as_ref().unwrap().get(&1).unwrap().clone();
+        let mut rng = JavaRandom::new(0);
+        world.begin_gold_lookup_tick();
+
+        // Живой «труп» на месте ещё не труп.
+        assert!(!world.creature_cast_corpse_spell(&kwd, caster, &def, 10.0, &mut rng));
+
+        // Труп дальше дальности заклинания (6 > 5).
+        world.creatures[corpse.0].condition = CreatureCondition::Dead;
+        world.creatures[corpse.0].health = None;
+        world.creatures[corpse.0].dead_body_since = Some(0.0);
+        world.creatures[corpse.0].pose.position = [7.0, 1.0];
+        assert!(!world.creature_cast_corpse_spell(&kwd, caster, &def, 10.0, &mut rng));
+        assert_eq!(world.creatures[caster.0].cast_pending, None);
+
+        // Труп в дальности: каст с целью-трупом и перезарядкой слота.
+        world.creatures[corpse.0].pose.position = [3.0, 1.0];
+        assert!(world.creature_cast_corpse_spell(&kwd, caster, &def, 10.0, &mut rng));
+        assert_eq!(world.creatures[caster.0].ai_state, Some(AiState::CastSpell));
+        assert_eq!(world.creatures[caster.0].cast_pending, Some((CORPSE_SPELL, corpse)));
+        let slot = world.creatures[caster.0]
+            .spellbook()
+            .iter()
+            .find(|slot| slot.spell_id == CORPSE_SPELL)
+            .expect("corpse spell");
+        assert_eq!(slot.recharge_until, 10.0 + 8.0 / ATTACK_WORK_MODIFIER);
     }
 }

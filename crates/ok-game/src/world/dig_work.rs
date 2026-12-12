@@ -56,6 +56,38 @@ pub struct DigWork {
     kind: WorkKind,
 }
 
+/// Вид работы для рендера (`CreatureViewSystem.getAnimation` по
+/// `TaskType`): публичная проекция приватного [`WorkKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DigWorkKind {
+    /// `DIG_TILE`.
+    Dig,
+    /// `CLAIM_TILE`.
+    ClaimTile,
+    /// `CLAIM_ROOM`.
+    ClaimRoom,
+    /// `REPAIR_WALL`.
+    RepairWall,
+    /// `CLAIM_WALL`.
+    ClaimWall,
+}
+
+impl DigWork {
+    /// Код вида работы для внешних потребителей (рендер): 0 — Dig,
+    /// 1 — ClaimTile, 2 — ClaimRoom, 3 — RepairWall, 4 — ClaimWall.
+    /// Отдельный `u8`, потому что `DigWorkKind` виден только модулю
+    /// `world`, а `creature_view` живёт в другом крейте.
+    pub fn kind_code(&self) -> u8 {
+        match self.kind {
+            WorkKind::Dig => 0,
+            WorkKind::Claim => 1,
+            WorkKind::ClaimRoom => 2,
+            WorkKind::RepairWall => 3,
+            WorkKind::ClaimWall => 4,
+        }
+    }
+}
+
 /// Вид работы в очереди `TaskManager.taskQueues`: на одном тайле у игрока
 /// не бывает двух задач (`AbstractTileTask.equals` — тайл и игрок).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +263,22 @@ fn swing_end(creature: Option<&Creature>, time: f32, first: bool, last: bool) ->
 }
 
 impl World {
+    /// Вид текущей работы по тайлам существа (`TaskType` у его задачи),
+    /// если работа по тайлам назначена. Внешний потребитель (рендер в
+    /// другом крейте) идёт через `DigWork.kind_code`.
+    #[allow(dead_code)]
+    pub(super) fn dig_work_kind(&self, id: WorldCreatureId) -> Option<DigWorkKind> {
+        self.creatures.get(id.0).and_then(|creature| creature.dig_work).map(|work| {
+            match work.kind {
+                WorkKind::Dig => DigWorkKind::Dig,
+                WorkKind::Claim => DigWorkKind::ClaimTile,
+                WorkKind::ClaimWall => DigWorkKind::ClaimWall,
+                WorkKind::RepairWall => DigWorkKind::RepairWall,
+                WorkKind::ClaimRoom => DigWorkKind::ClaimRoom,
+            }
+        })
+    }
+
     /// Тайл Сокровищницы, к которому рабочий несёт золото, если задача выдана.
     pub fn gold_work_target(&self, id: WorldCreatureId) -> Option<Point> {
         self.gold_work.get(&id).map(|work| work.tile)
@@ -425,6 +473,15 @@ impl World {
         tpf: f32,
         rng: &mut JavaRandom,
     ) -> Option<WorkRequest> {
+        // `CreatureController.processTick`: снятие истёкшего `Armour`
+        // (после `HealthSystem` и `InfernoSystem` такта, как у не-рабочих
+        // в `tick_researcher`).
+        if self.creatures[id.0]
+            .armour
+            .is_some_and(|end| end <= time)
+        {
+            self.creatures[id.0].armour = None;
+        }
         let creature = &mut self.creatures[id.0];
         // В руке рабочий не тикает (`putToKeeperHand` снял `CreatureAi`).
         if creature.hand_carried {
@@ -461,7 +518,7 @@ impl World {
         // `CHICKEN`: рабочий клюёт землю до конца срока заклинания.
         if creature.ai_state == Some(super::AiState::Chicken) {
             match creature.chicken_end {
-                Some(end) if time >= end => {
+                Some(end) if time > end => {
                     creature.chicken_end = None;
                     creature.ai_state = Some(super::AiState::Idle);
                     creature.state_started_at = time;
@@ -868,29 +925,22 @@ impl World {
     /// перевозчиком; без задачи перевозчика (`TaskComponent` снят)
     /// перевозка прекращается на месте.
     pub(super) fn tick_hauling(&mut self) {
+        // Ящик в пути уже снят из хранилища мастерской при подборе
+        // (`RoomCrateControl.removeItem`): перевозимый следует за
+        // носильщиком по его задаче, а не по записи хранилища. Без
+        // задачи носителя ящик остаётся там, где его отпустили.
         let mut crate_moves: Vec<(WorldObjectId, PlanePoint)> = Vec::new();
-        let mut crate_drops: Vec<(u32, usize)> = Vec::new();
-        for (&room_index, storage) in &self.workshops {
-            for (slot, krate) in storage.crates.iter().enumerate() {
-                let Some(hauler) = krate.hauled_by else { continue };
-                let valid = self.creatures.get(hauler.0).is_some_and(|creature| {
-                    !creature.removed
-                        && matches!(creature.haul_work, Some(HaulWork::Crate { object, .. }) if object == krate.object)
-                });
-                if valid {
-                    crate_moves.push((krate.object, self.creatures[hauler.0].pose.position));
-                } else {
-                    crate_drops.push((room_index, slot));
-                }
+        for creature in &self.creatures {
+            if creature.removed {
+                continue;
             }
-        }
-        for (room_index, slot) in crate_drops {
-            if let Some(krate) = self
-                .workshops
-                .get_mut(&room_index)
-                .and_then(|storage| storage.crates.get_mut(slot))
+            if let Some(HaulWork::Crate {
+                object,
+                phase: HaulPhase::Deliver,
+                ..
+            }) = creature.haul_work
             {
-                krate.hauled_by = None;
+                crate_moves.push((object, creature.pose.position));
             }
         }
         for (object, position) in crate_moves {
@@ -985,9 +1035,6 @@ impl World {
         phase: HaulPhase,
         time: f64,
     ) -> bool {
-        let Some((room_index, slot)) = self.find_crate(object) else {
-            return true;
-        };
         if !self.blueprint_is_blueprint(blueprint) {
             return true;
         }
@@ -995,6 +1042,9 @@ impl World {
         let Some(blueprint_tile) = blueprint_tile else { return true };
         match phase {
             HaulPhase::Fetch => {
+                let Some((room_index, slot)) = self.find_crate(object) else {
+                    return true;
+                };
                 let hauled_by = self.workshops[&room_index].crates[slot].hauled_by;
                 if hauled_by.is_some_and(|hauler| hauler != id) {
                     return true;
@@ -1010,14 +1060,14 @@ impl World {
                 let at_target = creature.stopped_or_at_walk_end()
                     && distance_squared(creature.pose.position, center(crate_object)) < 0.5;
                 if at_target {
-                    // `ArmTrapTask.executeTask`: из хранилища, `setHaulable`,
-                    // дальше — доставка к чертежу.
-                    if let Some(krate) = self
-                        .workshops
-                        .get_mut(&room_index)
-                        .and_then(|storage| storage.crates.get_mut(slot))
-                    {
-                        krate.hauled_by = Some(id);
+                    // `ArmTrapTask.executeTask`: ящик снимается из хранилища
+                    // мастерской (`removeItem` освобождает вместимость),
+                    // дальше — доставка к чертежу; в пути ящик ведёт сама
+                    // задача носильщика (`HaulingSystem` по `HauledBy`).
+                    if let Some(storage) = self.workshops.get_mut(&room_index) {
+                        if slot < storage.crates.len() && storage.crates[slot].object == object {
+                            storage.crates.remove(slot);
+                        }
                     }
                     self.creatures[id.0].haul_work = Some(HaulWork::Crate {
                         object,
@@ -1050,8 +1100,12 @@ impl World {
                 false
             }
             HaulPhase::Deliver => {
-                let hauled_by = self.workshops[&room_index].crates[slot].hauled_by;
-                if hauled_by != Some(id) {
+                // Ящик уже вне хранилища: несёт его задача этого рабочего.
+                let carried = matches!(
+                    self.creatures[id.0].haul_work,
+                    Some(HaulWork::Crate { object: carried, phase: HaulPhase::Deliver, .. }) if carried == object
+                );
+                if !carried {
                     return true;
                 }
                 let creature = &self.creatures[id.0];
@@ -1072,12 +1126,8 @@ impl World {
                     return false;
                 }
                 // `DeliverTrapCrateTask.executeTask`: отпустить ящик,
-                // вооружить ловушку/дверь, ящик исчезает.
-                if let Some(storage) = self.workshops.get_mut(&room_index) {
-                    if slot < storage.crates.len() {
-                        storage.crates.remove(slot);
-                    }
-                }
+                // вооружить ловушку/дверь, ящик исчезает. Записи в
+                // хранилище уже нет — она снята при подборе.
                 if object.0 < self.objects.len() {
                     self.objects[object.0] = None;
                 }
@@ -1165,11 +1215,36 @@ impl World {
                 }
                 let Some(spot) = spot else { return true };
                 let spot_room = self.tile(spot.0, spot.1).and_then(|tile| tile.room_id);
+                // Перепроверка места перед самой доставкой: комната могла
+                // измениться, место — занять или переполниться (M5).
                 let spot_valid = spot_room.is_some_and(|room_index| {
-                    self.rooms.get(room_index as usize).is_some_and(|room| {
-                        room.owner_id == owner
-                            && !room.destroyed
-                            && super::graveyard::is_graveyard_room(kwd, room)
+                    let Some(room) = self.rooms.get(room_index as usize) else {
+                        return false;
+                    };
+                    if room.owner_id != owner
+                        || room.destroyed
+                        || !super::graveyard::is_graveyard_room(kwd, room)
+                        || !room.inside_coordinates().contains(&spot)
+                        || self.is_crypt_tile(room, spot)
+                    {
+                        return false;
+                    }
+                    let stored = self
+                        .stored_corpses
+                        .values()
+                        .filter(|stored| stored.room_index == room_index)
+                        .count() as i32;
+                    if stored >= self.corpse_capacity_for_room(room) {
+                        return false;
+                    }
+                    !self.stored_corpses.iter().any(|(other, other_stored)| {
+                        *other != corpse
+                            && other_stored.room_index == room_index
+                            && self
+                                .creatures
+                                .get(other.0)
+                                .and_then(|creature| position_tile(creature.pose.position))
+                                == Some(spot)
                     })
                 });
                 if !spot_valid {
@@ -1277,11 +1352,25 @@ impl World {
                     return true;
                 }
                 let Some((room_index, spot)) = spot else { return true };
+                // Перепроверка тюрьмы перед вселением (M5): пока рабочий
+                // нёс врага, тюрьму могли закрыть или заполнить. Тогда
+                // враг отпускается на месте (без сознания, как был) и
+                // задача прерывается тем же путём, что и невалидная.
+                let prison_valid = self.rooms.get(room_index as usize).is_some_and(|room| {
+                    room.owner_id == owner
+                        && !room.destroyed
+                        && Self::is_prison_room(kwd, room)
+                }) && self.prison_open(room_index)
+                    && !self.prison_is_full(room_index);
+                if !prison_valid {
+                    self.creatures[target.0].hauled_by = None;
+                    return true;
+                }
                 let creature = &self.creatures[id.0];
                 let at_target = creature.stopped_or_at_walk_end()
                     && distance_squared(creature.pose.position, center(spot)) < 0.5;
                 if at_target {
-                    self.store_prisoner(kwd, room_index, target, spot);
+                    self.store_prisoner_worker_capture(kwd, room_index, target, spot);
                     return true;
                 }
                 if creature.stopped_or_at_walk_end() {
@@ -1468,7 +1557,11 @@ impl World {
             let spots: Vec<Point> = room
                 .inside_coordinates()
                 .into_iter()
-                .filter(|tile| !occupied.contains(tile) && pathfinder.is_reachable(start, *tile))
+                .filter(|tile| {
+                    !occupied.contains(tile)
+                        && !self.is_crypt_tile(room, *tile)
+                        && pathfinder.is_reachable(start, *tile)
+                })
                 .collect();
             if spots.is_empty() {
                 continue;
@@ -2094,19 +2187,20 @@ mod tests {
         let work = world.creatures[worker.0].haul_work.expect("haul assigned");
         assert!(matches!(work, HaulWork::Crate { phase: HaulPhase::Fetch, .. }));
         // Рабочий у ящика: подбор и фаза доставки.
-        world.creatures[worker.0].pose.position = [2.0, 2.0];
-        world.creatures[worker.0].stop_navigation();
-        let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
         let room_index = world
             .rooms
             .iter()
             .position(|room| room.room_id == 14)
             .expect("room") as u32;
-        assert_eq!(world.workshops[&room_index].crates[0].hauled_by, Some(worker));
+        let crate_object = world.workshops[&room_index].crates[0].object;
+        world.creatures[worker.0].pose.position = [2.0, 2.0];
+        world.creatures[worker.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
+        // Подбор освобождает хранилище мастерской.
+        assert!(world.workshops[&room_index].crates.is_empty(), "ящик снят при подборе");
         // Перевозка следует за рабочим.
         world.creatures[worker.0].pose.position = [5.0, 5.0];
         world.tick_hauling();
-        let crate_object = world.workshops[&room_index].crates[0].object;
         assert_eq!(
             world.object(crate_object).expect("crate").position,
             [5.0, 1.0, 5.0]
@@ -2148,6 +2242,40 @@ mod tests {
         assert_eq!(world.creatures[corpse.0].hauled_by, None);
         world.tick_graveyard(&kwd);
         assert!(world.stored_corpses.contains_key(&corpse));
+    }
+
+    /// Перепроверка доставки тела (M5): Кладбище заполнено, пока
+    /// рабочий нёс тело, — тело отпускается, задача прерывается.
+    #[test]
+    fn corpse_delivery_aborts_when_graveyard_filled() {
+        let (kwd, mut world, worker) = haul_fixture();
+        world.traps.clear();
+        let mut rng = JavaRandom::new(9);
+        world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+        let corpse = WorldCreatureId(1);
+        world.creatures[worker.0].pose.position = [8.0, 6.0];
+        world.creatures[worker.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
+        assert_eq!(world.creatures[corpse.0].hauled_by, Some(worker));
+        // Вместимость 3×3 Кладбища — одно тело, и оно уже занято.
+        let room_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == 14)
+            .expect("graveyard") as u32;
+        world.stored_corpses.insert(
+            worker,
+            super::super::graveyard::StoredCorpse {
+                room_index,
+                decompose_value: 0,
+            },
+        );
+        world.creatures[worker.0].pose.position = [2.0, 2.0];
+        world.creatures[worker.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
+        assert!(world.creatures[worker.0].haul_work.is_none());
+        assert_eq!(world.creatures[corpse.0].hauled_by, None);
+        assert!(!world.stored_corpses.contains_key(&corpse));
     }
 
     /// Фикстура боевого такта: рабочий (1,1) и враг игрока 4 на (2,1),

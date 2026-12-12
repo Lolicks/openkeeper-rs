@@ -127,10 +127,20 @@ mod tests {
                 .into(),
             ),
             vars: Variables {
-                variables: [(
-                    MiscType::OvercrowdingJailBreakPercentagePerExtraCreature.value(),
-                    MiscVariable { variable_id: 151, value: 100.0, unknown1: 0, unknown2: 0 },
-                )]
+                variables: [
+                    (
+                        MiscType::OvercrowdingJailBreakPercentagePerExtraCreature.value(),
+                        MiscVariable { variable_id: 151, value: 100.0, unknown1: 0, unknown2: 0 },
+                    ),
+                    (
+                        MiscType::CreatureDyingStateDurationSeconds.value(),
+                        MiscVariable { variable_id: 152, value: 30.0, unknown1: 0, unknown2: 0 },
+                    ),
+                    (
+                        MiscType::PrisonModifyCreatureHealthPerSecond.value(),
+                        MiscVariable { variable_id: 153, value: -5.0, unknown1: 0, unknown2: 0 },
+                    ),
+                ]
                 .into_iter()
                 .collect(),
                 ..Variables::default()
@@ -208,6 +218,10 @@ mod tests {
         let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
         assert_eq!(world.creatures[enemy.0].hauled_by, Some(worker));
         // У места в тюрьме (единственный внутренний тайл (2,2)): вселение.
+        // Конверсия захвата рабочим: бессознателен с 0 при длительности
+        // умирания 30 с, игровое время вселения 29 с — остаётся 1 с =
+        // 30 тактов здоровья плюс десятая часть максимума (10) = 40.
+        world.game_time = 29.0;
         world.creatures[worker.0].pose.position = [2.0, 2.0];
         world.creatures[worker.0].stop_navigation();
         let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
@@ -217,6 +231,28 @@ mod tests {
         assert_eq!(enemy_creature.control_id, OWNER);
         assert_eq!(enemy_creature.owner_id, ENEMY);
         assert_eq!(enemy_creature.pose.position, [2.0, 2.0]);
+        assert_eq!(
+            enemy_creature.health.map(|health| (health.current, health.maximum)),
+            Some((40, 100)),
+            "healthLeft=(30-(29-0))*30=30, +max/10=40"
+        );
+        assert!(enemy_creature.unconscious_since.is_none(), "бессознательность снята");
+        assert_eq!(
+            enemy_creature.condition,
+            super::super::CreatureCondition::Mobile
+        );
+        // Дальше работает тюремное изменение здоровья (-5/с), а не
+        // обратный отсчёт бессознательной смерти.
+        world.game_time = 30.0;
+        world.tick_health(&kwd, 30.0, 1.0 / 30.0);
+        assert_eq!(
+            world.creatures[enemy.0].health.map(|health| health.current),
+            Some(35)
+        );
+        assert_ne!(
+            world.creatures[enemy.0].condition,
+            super::super::CreatureCondition::Dead
+        );
         let room_index = world
             .rooms
             .iter()
@@ -242,13 +278,96 @@ mod tests {
         world.store_prisoner(&kwd, room_index, a, (2, 2));
         world.store_prisoner(&kwd, room_index, b, (2, 2));
         assert_eq!(world.prison_prisoner_count(room_index), 2);
-        // Третий сверх вместимости при 100%: побег всех.
+        // Третий сверх вместимости при 100%: при вселении ничего не
+        // происходит (L3) — бросок отложен до такта переполнения.
         let c = world.spawn_creature(&kwd, 2, ENEMY, [8.0, 6.0], 1).expect("spawn");
         knock_out(&mut world, c);
         world.store_prisoner(&kwd, room_index, c, (2, 2));
+        assert_eq!(world.prison_prisoner_count(room_index), 3, "бросок не при вселении");
+        assert!(world.creatures[a.0].imprisoned);
+        // Такт системы переполнения: побег всех.
+        world.tick_prisons(&kwd);
         assert_eq!(world.prison_prisoner_count(room_index), 0);
         assert!(!world.creatures[a.0].imprisoned);
         assert_eq!(world.creatures[a.0].control_id, ENEMY);
+    }
+
+    /// Смерть пленника освобождает место в хранилище сразу
+    /// (`processDeath`), а не на следующем такте синхронизации.
+    #[test]
+    fn death_frees_prison_storage() {
+        let (kwd, mut world) = fixture();
+        let room_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == 11)
+            .expect("prison") as u32;
+        let prisoner = WorldCreatureId(1);
+        knock_out(&mut world, prisoner);
+        world.store_prisoner(&kwd, room_index, prisoner, (2, 2));
+        assert_eq!(world.prison_prisoner_count(room_index), 1);
+
+        world.process_death(&kwd, prisoner);
+
+        assert_eq!(world.prison_prisoner_count(room_index), 0);
+        assert!(world.prisons[&room_index].prisoners.is_empty());
+        assert!(world.prisons[&room_index].pending_overcrowding.is_empty());
+    }
+
+    /// Пленный сбросом руки (без конверсии рабочего): бессознательный
+    /// таймер не убивает его в тюрьме — работает тюремное изменение.
+    #[test]
+    fn imprisoned_unconscious_skips_dying_countdown() {
+        let (kwd, mut world) = fixture();
+        let room_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == 11)
+            .expect("prison") as u32;
+        let prisoner = WorldCreatureId(1);
+        knock_out(&mut world, prisoner);
+        world.game_time = 100.0;
+        world.store_prisoner(&kwd, room_index, prisoner, (2, 2));
+        // Далеко за длительностью умирания (30 с): смерти нет, здоровье
+        // только уменьшилось на тюремные -5 за истёкшую секунду.
+        world.game_time = 101.0;
+        world.tick_health(&kwd, 101.0, 1.0 / 30.0);
+        let creature = &world.creatures[prisoner.0];
+        assert_ne!(creature.condition, super::super::CreatureCondition::Dead);
+        assert_eq!(creature.health.map(|health| health.current), Some(45));
+    }
+
+    /// Перепроверка доставки: тюрьму закрыли, пока рабочий нёс врага —
+    /// задача прервана, враг отпущен и остался без сознания.
+    #[test]
+    fn capture_delivery_aborts_when_prison_closed() {
+        let (kwd, mut world) = fixture();
+        let worker = WorldCreatureId(0);
+        let enemy = WorldCreatureId(1);
+        knock_out(&mut world, enemy);
+        let mut rng = JavaRandom::new(7);
+        world.assign_diggers(&kwd, vec![(worker, super::super::dig_work::WorkRequest::Enter)], 0.0, &mut rng);
+        world.creatures[worker.0].pose.position = [8.0, 6.0];
+        world.creatures[worker.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
+        assert_eq!(world.creatures[enemy.0].hauled_by, Some(worker));
+        let room_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == 11)
+            .expect("prison") as u32;
+        world.set_prison_open(room_index, false);
+        world.creatures[worker.0].pose.position = [2.0, 2.0];
+        world.creatures[worker.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
+        assert!(world.creatures[worker.0].haul_work.is_none());
+        assert_eq!(world.creatures[enemy.0].hauled_by, None);
+        assert!(!world.creatures[enemy.0].imprisoned);
+        assert_eq!(
+            world.creatures[enemy.0].condition,
+            super::super::CreatureCondition::Unconscious
+        );
+        assert_eq!(world.prison_prisoner_count(room_index), 0);
     }
 
     #[test]
@@ -312,11 +431,16 @@ pub struct PrisonStorage {
     pub prisoners: Vec<(WorldCreatureId, Point)>,
     /// `PrisonStatus.open`: новая тюрьма открыта.
     pub open: bool,
+    /// Пленники, вселённые с прошлого такта `PrisonOvercrowdingSystem`:
+    /// каждый по одному разу бросает на побег в ближайшем такте системы
+    /// с итоговым числом лишних (как `getAddedEntities` в Java), а не в
+    /// момент вселения.
+    pub pending_overcrowding: Vec<WorldCreatureId>,
 }
 
 impl Default for PrisonStorage {
     fn default() -> Self {
-        Self { prisoners: Vec::new(), open: true }
+        Self { prisoners: Vec::new(), open: true, pending_overcrowding: Vec::new() }
     }
 }
 
@@ -383,9 +507,21 @@ impl World {
     }
 
     pub fn prison_prisoner_count(&self, room_index: u32) -> i32 {
+        // Мёртвые (без здоровья) и удалённые место не занимают, даже если
+        // запись хранилища по какой-то причине ещё не снята.
         self.prisons
             .get(&room_index)
-            .map_or(0, |storage| storage.prisoners.len() as i32)
+            .map_or(0, |storage| {
+                storage
+                    .prisoners
+                    .iter()
+                    .filter(|(id, _)| {
+                        self.creatures
+                            .get(id.0)
+                            .is_some_and(|creature| !creature.removed && creature.health.is_some())
+                    })
+                    .count() as i32
+            })
     }
 
     /// `isFullCapacity`: закрытая тюрьма полна всегда.
@@ -455,9 +591,13 @@ impl World {
         None
     }
 
-    /// Вселение пленника (`addItem` + бросок переполнения
-    /// `PrisonOvercrowdingSystem`): владелец не меняется, контроль —
-    /// владелец тюрьмы, существо на тайле хранения.
+    /// Вселение пленника (`addItem`): владелец не меняется, контроль —
+    /// владелец тюрьмы, существо на тайле хранения. Бросок переполнения
+    /// здесь не делается — его отложенно выполняет
+    /// `tick_prison_overcrowding` (L3, как отдельный такт в Java).
+    /// Это путь сброшенного рукой пленника: конверсии здоровья из
+    /// бессознательного состояния, как в `CreatureController.imprison`,
+    /// здесь нет.
     pub(super) fn store_prisoner(
         &mut self,
         kwd: &KwdFile,
@@ -465,9 +605,64 @@ impl World {
         prisoner: WorldCreatureId,
         spot: Point,
     ) {
+        self.store_prisoner_inner(kwd, room_index, prisoner, spot, false);
+    }
+
+    /// Вселение захваченного рабочим врага (`CreatureController.imprison`
+    /// из `CarryEnemyCreatureToPrison.executeTask`): здоровье
+    /// бессознательного — оставшееся время умирания в тактах плюс десятая
+    /// часть максимального, обрезанное в `[1, max]`; бессознательность
+    /// снята, состояние — мобильное (в порту пленник).
+    pub(super) fn store_prisoner_worker_capture(
+        &mut self,
+        kwd: &KwdFile,
+        room_index: u32,
+        prisoner: WorldCreatureId,
+        spot: Point,
+    ) {
+        self.store_prisoner_inner(kwd, room_index, prisoner, spot, true);
+    }
+
+    fn store_prisoner_inner(
+        &mut self,
+        kwd: &KwdFile,
+        room_index: u32,
+        prisoner: WorldCreatureId,
+        spot: Point,
+        worker_capture: bool,
+    ) {
         let owner = self.rooms[room_index as usize].owner_id;
+        // Конверсия `imprison`: только для захвата рабочим и только при
+        // имеющемся здоровье (Java выходит без здоровья молча).
+        let converted_health = if worker_capture {
+            let creature = &self.creatures[prisoner.0];
+            creature.health.map(|health| {
+                let health_left = match creature.unconscious_since {
+                    Some(since) => {
+                        let duration =
+                            misc_value(kwd, MiscType::CreatureDyingStateDurationSeconds);
+                        let time_left = duration - (self.game_time - since);
+                        (time_left * f64::from(i32::from(self.logic_ticks_per_second()))) as i32
+                    }
+                    None => health.current,
+                };
+                crate::movement::Health {
+                    current: (health_left + health.maximum / 10).clamp(1, health.maximum.max(1)),
+                    maximum: health.maximum,
+                }
+            })
+        } else {
+            None
+        };
         {
             let creature = &mut self.creatures[prisoner.0];
+            if worker_capture {
+                if let Some(health) = converted_health {
+                    creature.health = Some(health);
+                }
+                creature.unconscious_since = None;
+                creature.condition = super::CreatureCondition::Mobile;
+            }
             creature.imprisoned = true;
             creature.imprisoned_health_check = Some(self.game_time);
             creature.control_id = owner;
@@ -478,15 +673,7 @@ impl World {
         let storage = self.prisons.entry(room_index).or_default();
         if !storage.prisoners.iter().any(|(id, _)| *id == prisoner) {
             storage.prisoners.push((prisoner, spot));
-        }
-        // Бросок на побег: сверх вместимости каждый лишний добавляет
-        // `OVERCROWDING_JAIL_BREAK_PERCENTAGE_PER_EXTRA_CREATURE` %.
-        let extra = self.prison_prisoner_count(room_index) - self.prison_capacity(room_index);
-        if extra > 0 {
-            let pct = misc_value(kwd, MiscType::OvercrowdingJailBreakPercentagePerExtraCreature) as i32;
-            if (self.fast_math.next_int(100) as i32) < extra * pct {
-                self.release_prisoners(room_index);
-            }
+            storage.pending_overcrowding.push(prisoner);
         }
     }
 
@@ -497,6 +684,7 @@ impl World {
             return;
         };
         let prisoners = std::mem::take(&mut storage.prisoners);
+        storage.pending_overcrowding.clear();
         for (prisoner, _) in prisoners {
             let Some(creature) = self.creatures.get_mut(prisoner.0) else {
                 continue;
@@ -511,21 +699,71 @@ impl World {
         }
     }
 
+    /// Снятие пленника с хранения (`HealthSystem.processDeath` в Java
+    /// удаляет `Stored` вместе с удалением сущности из комнаты):
+    /// запись из списка пленников и отложенных бросков переполнения
+    /// убирается во всех тюрьмах. Флаг `imprisoned` на трупе не трогаем.
+    pub(super) fn remove_prisoner_storage(&mut self, prisoner: WorldCreatureId) {
+        for storage in self.prisons.values_mut() {
+            storage.prisoners.retain(|(id, _)| *id != prisoner);
+            storage.pending_overcrowding.retain(|id| *id != prisoner);
+        }
+    }
+
+    /// Порт `PrisonOvercrowdingSystem.processTick`: пленники, добавленные
+    /// с прошлого такта, по одному бросают на побег с итоговым числом
+    /// лишних на момент броска; успех освобождает всю тюрьму.
+    pub(super) fn tick_prison_overcrowding(&mut self, kwd: &KwdFile) {
+        let pct =
+            misc_value(kwd, MiscType::OvercrowdingJailBreakPercentagePerExtraCreature) as i32;
+        let room_indices: Vec<u32> = self.prisons.keys().copied().collect();
+        for room_index in room_indices {
+            let pending = self
+                .prisons
+                .get_mut(&room_index)
+                .map_or_else(Vec::new, |storage| std::mem::take(&mut storage.pending_overcrowding));
+            for prisoner in pending {
+                let stored = self
+                    .prisons
+                    .get(&room_index)
+                    .is_some_and(|storage| storage.prisoners.iter().any(|(id, _)| *id == prisoner));
+                if !stored {
+                    continue;
+                }
+                let extra =
+                    self.prison_prisoner_count(room_index) - self.prison_capacity(room_index);
+                if extra > 0 && (self.fast_math.next_int(100) as i32) < extra * pct {
+                    self.release_prisoners(room_index);
+                    break;
+                }
+            }
+        }
+    }
+
     /// Синхронизация хранилищ: пленники, брошенные рукой в тюрьму
     /// (`tortureOrImprisonment`), регистрируются на своём тайле;
-    /// мёртвые/удалённые из хранилища убираются.
+    /// мёртвые/удалённые из хранилища убираются; затем — отложенный
+    /// такт переполнения.
     pub(super) fn tick_prisons(&mut self, kwd: &KwdFile) {
         for storage in self.prisons.values_mut() {
-            storage
-                .prisoners
-                .retain(|(id, _)| self.creatures.get(id.0).is_some_and(|c| !c.removed));
+            storage.prisoners.retain(|(id, _)| {
+                self.creatures.get(id.0).is_some_and(|c| !c.removed && c.health.is_some())
+            });
+            storage.pending_overcrowding.retain(|id| {
+                self.creatures
+                    .get(id.0)
+                    .is_some_and(|c| !c.removed && c.health.is_some())
+            });
         }
         let dropped: Vec<(WorldCreatureId, u32, Point)> = self
             .creatures
             .iter()
             .enumerate()
             .filter(|(_, creature)| {
-                !creature.removed && creature.imprisoned && creature.hauled_by.is_none()
+                !creature.removed
+                    && creature.health.is_some()
+                    && creature.imprisoned
+                    && creature.hauled_by.is_none()
             })
             .filter_map(|(index, creature)| {
                 let tile = position_tile(creature.pose.position)?;
@@ -544,6 +782,7 @@ impl World {
                 self.store_prisoner(kwd, room_index, prisoner, tile);
             }
         }
+        self.tick_prison_overcrowding(kwd);
     }
 
     /// Снятие тюрьмы (`RoomPrisonerControl.destroy`/`captured` и

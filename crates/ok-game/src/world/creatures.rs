@@ -60,6 +60,10 @@ pub struct CreatureFall {
     pub height: f32,
 }
 
+/// `CreaturesController.HERO_LAIR_TERRAIN_ID`: земля Логова героев, на
+/// которую возвращается герой-`tool` из Hero Toolbox.
+pub(super) const HERO_LAIR_TERRAIN_ID: u8 = 35;
+
 /// Порт компонента `Turncoat`: существо до `end_time` сражается на стороне
 /// `player_id`, оставаясь собственностью своего хранителя (жалованье,
 /// логово, задачи).
@@ -517,6 +521,13 @@ impl WorldCreature {
         self.return_to_hero_lair
     }
 
+    /// `CreatureComponent.tool`: герой из Hero Toolbox (`I_AM_A_TOOL`),
+    /// которого любой хранитель может поднять и вернуть на Hero Lair
+    /// (`EntityPickupValidator.isValidOwner(..., tool)`).
+    pub fn is_tool(&self) -> bool {
+        self.tool
+    }
+
     /// `Interaction.slappable`.
     pub fn is_slappable(&self) -> bool {
         self.can_be_slapped
@@ -579,6 +590,18 @@ impl WorldCreature {
     /// Задача `Gamble`, если существо играет в Казино.
     pub fn gamble_work(&self) -> Option<&super::GambleWork> {
         self.gamble_work.as_ref()
+    }
+
+    /// Секунды исполнения задачи `Gamble` у стола (`GambleWork.elapsed`);
+    /// поля задачи в `casino.rs` видны только модулю `world`, рендеру
+    /// нужно значение для цикла анимаций `CreatureViewSystem`.
+    pub fn gamble_elapsed(&self) -> Option<f32> {
+        self.gamble_work.map(|work| work.elapsed)
+    }
+
+    /// Целые секунды азартной игры (`GambleWork.seconds_gambled`).
+    pub fn gamble_seconds(&self) -> Option<i32> {
+        self.gamble_work.map(|work| work.seconds_gambled)
     }
 
     /// Компонент `CreatureTortured`, если существо — жертва пыток.
@@ -664,9 +687,35 @@ impl WorldCreature {
         self.mood_work.as_ref()
     }
 
+    /// Задача настроения — `Sulk` (`CreatureViewSystem`: сердитая
+    /// анимация на каждый возглас при sulk-задаче).
+    pub fn is_sulking(&self) -> bool {
+        self.mood_work
+            .is_some_and(|work| work.task == super::MoodTask::Sulk)
+    }
+
+    /// `CreatureAi.stateStartedAt`: игровое время входа в текущее
+    /// состояние автомата (рендеру — фаза празднования/пыток).
+    pub fn state_started_at(&self) -> f64 {
+        self.state_started_at
+    }
+
     /// `CreatureFall`: существо в воздухе (или ещё не встало после падения).
     pub fn is_falling(&self) -> bool {
         self.falling
+    }
+
+    /// `CreatureFall(FallType.CONJURED)`: вызванное существо падает
+    /// стоя (`IDLE_1` в `CreatureViewSystem`), не кувырком.
+    pub fn is_conjured_falling(&self) -> bool {
+        self.fall
+            .is_some_and(|fall| fall.fall_type == FallType::Conjured)
+    }
+
+    /// Остаток восстановления после приземления (`FALLEN` +
+    /// `GETTING_UP`, секунды); `None` — восстановления нет.
+    pub fn fall_recovery_remaining(&self) -> Option<f32> {
+        self.fall_recovery
     }
 
     /// Игрок, которого взбунтовавшееся существо идёт убить (`KILL_PLAYER`).
@@ -1215,23 +1264,61 @@ impl World {
         Some(id)
     }
 
-    /// Поднять принадлежащее игроку живое существо рукой.
-    /// Порт `GameWorldController.canPickUpEntity`: своё (`controlId` = `owner_id`),
-    /// `Interaction.pickUppable` (`CAN_BE_PICKED_UP`), не в руке, не падает
-    /// и не недееспособно.
+    /// Порт `GameWorldController.canPickUpEntity` +
+    /// `EntityPickupValidator.isValidOwner` для существа: поднять может
+    /// контролёр (`controlId` — у пленника это держатель, не владелец;
+    /// нейтрального исключения у существ нет — оно только для объектов).
+    /// Герой-`tool` из Hero Toolbox — любой хранитель
+    /// (`player_id >= KEEPER1`). Активный `Turncoat` не поднимается
+    /// никем. Тайл под туманом для этого игрока недоступен.
+    fn creature_pickable_for_player(
+        creature: &WorldCreature,
+        player_id: u8,
+        tile_visible: bool,
+    ) -> bool {
+        if !tile_visible {
+            return false;
+        }
+        let owner_ok = creature.control_id == player_id
+            || (creature.tool && player_id >= KEEPER1_ID as u8);
+        owner_ok
+            && creature.turncoat.is_none()
+            && creature.can_be_picked_up
+            && creature.condition == CreatureCondition::Mobile
+            && creature.health.is_some()
+            && !creature.hand_carried
+            && !creature.falling
+            && !creature.removed
+    }
+
+    /// Поднять живое существо рукой по тайлу (первое подходящее на
+    /// тайле, как раньше); ядро — [`Self::take_hand_creature_by_id`].
+    /// Сигнатура сохранена для ИИ-вызывающих (`ai_carry` и др.).
     pub fn take_hand_creature_at(&mut self, tile: (u16, u16), player_id: u8) -> Option<WorldCreatureId> {
+        let tile_visible = self.is_visible_for(player_id, tile.0, tile.1);
         let id = self.creatures.iter().enumerate().find_map(|(index, creature)| {
             let point = position_tile(creature.pose.position)?;
             (point == tile
-                && creature.owner_id == player_id
-                && creature.can_be_picked_up
-                && creature.condition == CreatureCondition::Mobile
-                && creature.health.is_some()
-                && !creature.hand_carried
-                && !creature.falling
-                && !creature.removed)
+                && Self::creature_pickable_for_player(creature, player_id, tile_visible))
                 .then_some(WorldCreatureId(index))
         })?;
+        self.take_hand_creature_by_id(player_id, id)
+    }
+
+    /// Поднять существо рукой по его id (порт той же проверки
+    /// `GameWorldController.canPickUpEntity`, что и у тайловой версии;
+    /// `KwdFile` не нужен — туман и флаги берутся из состояния мира).
+    pub fn take_hand_creature_by_id(
+        &mut self,
+        player_id: u8,
+        id: WorldCreatureId,
+    ) -> Option<WorldCreatureId> {
+        let creature = self.creatures.get(id.0)?;
+        let tile = position_tile(creature.pose.position)?;
+        let tile_visible = self.is_visible_for(player_id, tile.0, tile.1);
+        if !Self::creature_pickable_for_player(creature, player_id, tile_visible) {
+            return None;
+        }
         let creature_id = self.creatures[id.0].creature_id;
         let position = self.creatures[id.0].pose.position;
         // Порт `CreatureController.pickUpCreature`: статистика поднятий.
@@ -1273,7 +1360,14 @@ impl World {
 
     /// Порт `DropValidator.canDrop` для существа: не SOLID, своя `OWNABLE`-земля;
     /// рабочий — ещё ничейная/нейтральная земля без воды и лавы.
-    fn creature_can_be_dropped(&self, tile: (u16, u16), worker: bool, player_id: u8) -> bool {
+    /// Герой-`tool` дополнительно возвращается на Hero Lair (terrain 35).
+    fn creature_can_be_dropped(
+        &self,
+        tile: (u16, u16),
+        worker: bool,
+        player_id: u8,
+        tool: bool,
+    ) -> bool {
         let Some(state) = self.tile(tile.0, tile.1) else {
             return false;
         };
@@ -1286,7 +1380,10 @@ impl World {
         if flags & terrain_flag::SOLID != 0 {
             return false;
         }
-        // Возврат `tool` (Hero Toolbox) на Hero Lair при сбросе не реализован.
+        // `DropValidator.canDrop`: `tool && terrain == HERO_LAIR_TERRAIN_ID`.
+        if tool && state.terrain_id == HERO_LAIR_TERRAIN_ID {
+            return true;
+        }
         if state.owner_id == player_id && flags & terrain_flag::OWNABLE != 0 {
             return true;
         }
@@ -1399,7 +1496,8 @@ impl World {
             return false;
         }
         let worker = creature.worker;
-        if !self.creature_can_be_dropped(tile, worker, player_id) {
+        let tool = creature.tool;
+        if !self.creature_can_be_dropped(tile, worker, player_id, tool) {
             return false;
         }
         // Не-рабочего нельзя ставить в центральные 3×3 Сердца; дверь —
@@ -2212,8 +2310,213 @@ impl World {
             }
             if self.reaper_is_dismissed(id, reaper, time) {
                 self.leave_reaper(id, time);
+                continue;
+            }
+            // `SummonedReaperSystem`: решение — только с `CreatureAi`
+            // (на ногах, не в полёте/руке); без цели для боя и Сердца
+            // (`ReaperAi.think == false`) Жнец уходит.
+            let has_ai = {
+                let creature = &self.creatures[index];
+                creature.ai_state.is_some()
+                    && !creature.falling
+                    && creature.fall.is_none()
+                    && !creature.hand_carried
+            };
+            if has_ai && !self.reaper_think(kwd, id, time) {
+                self.leave_reaper(id, time);
             }
         }
+    }
+
+    /// Порт `ReaperAi.think`: занят — ничего не решает; иначе в одном
+    /// случае из трёх бродит, иначе идёт к ближайшему достижимому врагу,
+    /// иначе — к ближайшему вражескому Сердцу; некуда — `false` (уход).
+    fn reaper_think(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) -> bool {
+        let owner_id = self.creatures[id.0].owner_id;
+        // Хранителя нет — в Java `think` сразу `true` (остаётся).
+        if self.keeper(owner_id).is_none() {
+            return true;
+        }
+        if self.reaper_is_busy(id) {
+            return true;
+        }
+
+        // У такта нет общего rng: локальный, засеян номером такта и
+        // индексом существа (Java — `new Random()` на систему).
+        let mut rng = crate::navigation::JavaRandom::new(
+            (self.logic_tick as i64) ^ ((id.0 as i64 + 1).wrapping_mul(31)),
+        );
+        if rng.next_int(3) == 0 {
+            self.wander(kwd, id, time, &mut rng);
+            return true;
+        }
+
+        if let Some(target) = self.reaper_nearest_enemy(kwd, id) {
+            let creature = &mut self.creatures[id.0];
+            creature.attack_target = Some(target);
+            creature.heart_attack_target = None;
+            // Как `hero_kill_creatures`: прямая установка `FIGHT`;
+            // `change_state` здесь не вызывается (нет def для входа).
+            creature.ai_state = Some(AiState::Fight);
+            return true;
+        }
+
+        self.reaper_go_to_enemy_heart(kwd, id, time, &mut rng)
+    }
+
+    /// `ReaperAi.isBusy`. В порте нет состояния `WANDER` (брожение живёт
+    /// внутри `IDLE` с навигацией), поэтому `IDLE` в пути — занят, как
+    /// Java `WANDER` до остановки.
+    fn reaper_is_busy(&self, id: WorldCreatureId) -> bool {
+        let creature = &self.creatures[id.0];
+        match creature.ai_state {
+            None => true,
+            Some(AiState::Idle) => {
+                creature.navigation().is_some() && !creature.stopped_or_at_walk_end()
+            }
+            Some(
+                AiState::Work
+                | AiState::Follow
+                | AiState::Flee
+                | AiState::Sleeping
+                | AiState::HeroRecuperating
+                | AiState::Eating,
+            ) => false,
+            Some(AiState::Fight) => creature
+                .attack_target
+                .is_some_and(|target| self.reaper_is_enemy_to_attack(id, target)),
+            Some(_) => true,
+        }
+    }
+
+    /// `ReaperAi.isEnemyToAttack`: живой, на ногах, не выведенный из боя.
+    fn reaper_is_enemy_to_attack(&self, reaper_id: WorldCreatureId, candidate: WorldCreatureId) -> bool {
+        if candidate == reaper_id {
+            return false;
+        }
+        let Some(creature) = self.creatures.get(candidate.0) else {
+            return false;
+        };
+        let owner_id = self.creatures[reaper_id.0].owner_id;
+        let enemy = self
+            .keeper(owner_id)
+            .is_some_and(|keeper| keeper.is_enemy(i16::from(creature.owner_id)));
+        enemy
+            && !creature.removed
+            && creature.health.is_some_and(|health| health.current > 0)
+            && creature.condition == CreatureCondition::Mobile
+            && !creature.hand_carried
+            && !creature.imprisoned
+            && !creature.tortured
+            && creature.tortured_info.is_none()
+            && position_tile(creature.pose.position).is_some()
+            && !creature
+                .summoned_reaper
+                .is_some_and(|reaper| reaper.is_leaving())
+    }
+
+    /// `ReaperAi.findNearestEnemy`: ближайший по квадрату расстояния
+    /// достижимый враг (сортировка кандидатов до проверки пути).
+    fn reaper_nearest_enemy(&self, kwd: &KwdFile, id: WorldCreatureId) -> Option<WorldCreatureId> {
+        let position = self.creatures[id.0].pose.position;
+        let mut enemies: Vec<WorldCreatureId> = self
+            .creatures
+            .iter()
+            .enumerate()
+            .map(|(index, _)| WorldCreatureId(index))
+            .filter(|&candidate| self.reaper_is_enemy_to_attack(id, candidate))
+            .collect();
+        enemies.sort_by(|&a, &b| {
+            distance_squared(self.creatures[a.0].pose.position, position)
+                .total_cmp(&distance_squared(self.creatures[b.0].pose.position, position))
+        });
+        let from = position_tile(position)?;
+        let creature = &self.creatures[id.0];
+        let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
+        enemies.iter().copied().find(|&candidate| {
+            position_tile(self.creatures[candidate.0].pose.position)
+                .is_some_and(|to| pathfinder.is_reachable(from, to))
+        })
+    }
+
+    /// `ReaperAi.goToNearestEnemyHeart`: Сердца врагов сортируются по
+    /// `dx*dx + 2*dy` без знака; ход — к Сердцу, иначе к случайному
+    /// доступному тайлу в радиусе 2 от него. На Сердце — оставаться.
+    fn reaper_go_to_enemy_heart(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        time: f64,
+        rng: &mut crate::navigation::JavaRandom,
+    ) -> bool {
+        let owner_id = self.creatures[id.0].owner_id;
+        let Some(from) = position_tile(self.creatures[id.0].pose.position) else {
+            return false;
+        };
+        let mut hearts: Vec<Point> = Vec::new();
+        for (_, object) in self.objects() {
+            if object.object_id != super::OBJECT_HEART_ID
+                || !object.health.is_some_and(|health| health.current > 0)
+            {
+                continue;
+            }
+            let enemy = self
+                .keeper(owner_id)
+                .is_some_and(|keeper| keeper.is_enemy(i16::from(object.owner_id)));
+            let destroyed = self
+                .keeper(object.owner_id)
+                .is_some_and(|keeper| keeper.is_destroyed());
+            if !enemy || destroyed {
+                continue;
+            }
+            if let Some(tile) = position_tile([object.position[0], object.position[2]]) {
+                hearts.push(tile);
+            }
+        }
+        hearts.sort_by_key(|&heart| {
+            let dx = i32::from(heart.0) - i32::from(from.0);
+            let dy = i32::from(heart.1) - i32::from(from.1);
+            (dx * dx + 2 * dy) as u32
+        });
+
+        for heart in hearts {
+            if from == heart {
+                return true;
+            }
+            let order = self.navigate_creature_to_work(
+                kwd,
+                id,
+                [f32::from(heart.0), f32::from(heart.1)],
+                None,
+                None,
+                time,
+            );
+            if matches!(order, CreatureOrder::Moving | CreatureOrder::AtWorkPosition) {
+                // Java ставит `WANDER`+`Navigation` на Сердце; в порте
+                // ход живёт в `IDLE` (занятость — по навигации).
+                self.creatures[id.0].ai_state = Some(AiState::Idle);
+                return true;
+            }
+            let destination = {
+                let agent = self.creature_agent(kwd, &self.creatures[id.0]);
+                PathFinder::new(self, kwd, agent).find_random_accessible_tile(heart, 2, rng)
+            };
+            if let Some(destination) = destination {
+                let order = self.navigate_creature_to_work(
+                    kwd,
+                    id,
+                    [f32::from(destination.0), f32::from(destination.1)],
+                    None,
+                    None,
+                    time,
+                );
+                if matches!(order, CreatureOrder::Moving | CreatureOrder::AtWorkPosition) {
+                    self.creatures[id.0].ai_state = Some(AiState::Idle);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// `SummonedReaperSystem.isDismissed`.
@@ -2625,6 +2928,63 @@ mod tests {
         assert_eq!(world.creature(id).expect("creature").ai_state(), None);
     }
 
+    /// `EntityPickupValidator.isValidOwner`: существо поднимает его
+    /// контролёр (`controlId`) — пленника берёт держатель, а не владелец;
+    /// при подъёме плен/пытка снимаются (ветка `putToKeeperHand` выше).
+    #[test]
+    fn prisoner_is_picked_up_by_control_holder_only() {
+        let (_kwd, mut world) = fixture();
+        let enemy_owner = 4;
+        let id = world.push_test_creature([2.0, 2.0], enemy_owner, false, true);
+        {
+            let creature = &mut world.creatures[id.0];
+            creature.control_id = OWNER;
+            creature.imprisoned = true;
+            creature.tortured = true;
+        }
+        // Владелец больше не поднимает своего пленника.
+        assert_eq!(world.take_hand_creature_by_id(enemy_owner, id), None);
+        // Держатель поднимает по id; плен и пытка сняты.
+        assert_eq!(world.take_hand_creature_by_id(OWNER, id), Some(id));
+        let creature = world.creature(id).expect("creature");
+        assert!(creature.hand_carried());
+        assert!(!creature.is_imprisoned());
+        assert!(!creature.is_tortured());
+    }
+
+    /// `GameWorldController.canPickUpEntity`: активный `Turncoat`
+    /// не поднимается ни контролёром, ни стороной заклинания.
+    #[test]
+    fn turncoat_creature_cannot_be_picked_up() {
+        let (_kwd, mut world) = fixture();
+        let id = world.push_test_creature([2.0, 2.0], OWNER, false, true);
+        world.creatures[id.0].turncoat = Some(Turncoat {
+            player_id: 4,
+            end_time: 100.0,
+        });
+        assert_eq!(world.take_hand_creature_at((2, 2), OWNER), None);
+        assert_eq!(world.take_hand_creature_by_id(4, id), None);
+        assert!(!world.creature(id).expect("creature").hand_carried());
+    }
+
+    /// `EntityPickupValidator.isValidOwner(..., tool)`: герой-`tool`
+    /// поднимается любым хранителем, а на Hero Lair (terrain 35) его
+    /// можно сбросить даже не на свою землю (`DropValidator.canDrop`).
+    #[test]
+    fn tool_creature_pickable_by_any_keeper_and_droppable_on_hero_lair() {
+        let (_kwd, mut world) = fixture();
+        let good = GOOD_PLAYER_ID as u8;
+        let id = world.push_test_creature([2.0, 2.0], good, false, true);
+        world.creatures[id.0].tool = true;
+        // Не-хранитель (ниже KEEPER1 и не контролёр) — нельзя.
+        assert_eq!(world.take_hand_creature_by_id(2, id), None);
+        // Любой хранитель — можно.
+        assert_eq!(world.take_hand_creature_by_id(OWNER, id), Some(id));
+
+        world.tile_mut(5, 5).unwrap().terrain_id = HERO_LAIR_TERRAIN_ID;
+        assert!(world.drop_hand_creature_at_for_player(id, (5, 5), OWNER));
+    }
+
     /// `CreatureFallSystem.processTick`: касание пола публикует
     /// `CREATURE_LAND` о существе в точке приземления.
     #[test]
@@ -2848,6 +3208,39 @@ mod tests {
         world.creatures[slapped.0].slap_started_at = Some(6.0);
         world.tick_summoned_reapers(&kwd, 6.0);
         assert!(world.summoned_reaper(slapped).unwrap().is_leaving());
+    }
+
+    /// `ReaperAi.think`: свободный Жнец без врагов и Сердец уходит
+    /// (`think == false` -> `leave`), а с врагом — ставит `FIGHT` на
+    /// ближайшую цель. Локальный rng такта засеян `logic_tick ^ (index+1)*31`:
+    /// у первого существа `logic_tick = 1` даёт `nextInt(3) != 0` (не wander).
+    #[test]
+    fn summoned_reaper_fights_nearest_enemy_or_leaves() {
+        let (kwd, mut world) = fixture();
+        let reaper = world.push_test_creature([1.0, 2.0], OWNER, false, false);
+        world.creatures[reaper.0].ai_state = Some(AiState::Idle);
+        assert!(world.summon_reaper(reaper, 0.0, 0.0, 0));
+        world.logic_tick = 1;
+
+        // Врагов и Сердец нет — Жнец уходит.
+        world.tick_summoned_reapers(&kwd, 1.0);
+        assert!(world.summoned_reaper(reaper).unwrap().is_leaving());
+
+        // Снова свободный Жнец, рядом два врага: цель — ближайший.
+        let (kwd, mut world) = fixture();
+        let reaper = world.push_test_creature([1.0, 2.0], OWNER, false, false);
+        world.creatures[reaper.0].ai_state = Some(AiState::Idle);
+        assert!(world.summon_reaper(reaper, 0.0, 0.0, 0));
+        let far = world.push_test_creature([5.0, 2.0], 4, false, false);
+        let near = world.push_test_creature([3.0, 2.0], 4, false, false);
+        world.logic_tick = 1;
+
+        world.tick_summoned_reapers(&kwd, 1.0);
+        let creature = world.creature(reaper).unwrap();
+        assert_eq!(creature.attack_target, Some(near));
+        assert_ne!(creature.attack_target, Some(far));
+        assert_eq!(creature.ai_state, Some(AiState::Fight));
+        assert!(!world.summoned_reaper(reaper).unwrap().is_leaving());
     }
 
     /// Мир 5×1 со своей дверью на (1, 0); дверь на (2, 0) — игрока 4,

@@ -347,12 +347,22 @@ impl SelectionDrag {
 }
 
 impl World {
+    /// Порт `FogOfWarController.isHighlightable` (её же использует
+    /// `PlayerInteractionState.isTaggable`): неисследованный тайл можно
+    /// выделить (pending-метка), исследованный — только с флагом
+    /// террейна `TAGGABLE`. Семантика «выделяемости» под курсором,
+    /// а не чистый серверный `MapController.selectTiles`.
     pub fn is_taggable(&self, kwd: &KwdFile, point: TileIndex) -> bool {
         let (Ok(x), Ok(y)) = (u16::try_from(point.0), u16::try_from(point.1)) else {
             return false;
         };
-        self.tile(x, y)
-            .and_then(|tile| self.terrain(kwd, tile))
+        let Some(tile) = self.tile(x, y) else {
+            return false;
+        };
+        if !self.is_explored(x, y) {
+            return true;
+        }
+        self.terrain(kwd, tile)
             .is_some_and(|terrain| terrain.has_flag(terrain_flag::TAGGABLE))
     }
 
@@ -723,6 +733,25 @@ mod tests {
         assert!(!world.tile(0, 0).unwrap().is_flashed(3));
         // Невалидный игрок ничего не меняет.
         assert!(world.flash_tile(16, true, [(1, 0)]).is_empty());
+    }
+
+    #[test]
+    fn is_taggable_is_highlightable_unexplored_or_taggable_terrain() {
+        let kwd = test_kwd();
+        let mut world = test_world();
+        // Без тумана всё исследовано: только флаг TAGGABLE.
+        assert!(world.is_taggable(&kwd, (0, 0)));
+        assert!(!world.is_taggable(&kwd, (1, 0)));
+        assert!(!world.is_taggable(&kwd, (3, 0)));
+        assert!(!world.is_taggable(&kwd, (-1, 0)));
+
+        // Туман: неисследованный тайл выделяем даже без TAGGABLE
+        // (pending-метка), исследованный — по флагу террейна.
+        world.enable_fog_of_war(&kwd, 3);
+        world.fog_of_war_mut().expect("fog").clear();
+        assert!(world.is_taggable(&kwd, (1, 0)), "неисследованный — выделяем");
+        world.fog_of_war_mut().expect("fog").explore(1, 0);
+        assert!(!world.is_taggable(&kwd, (1, 0)), "исследованный без TAGGABLE — нет");
     }
 
     #[test]

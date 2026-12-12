@@ -64,11 +64,15 @@ impl CreatureViews {
         self.0.retain(|id, _| world.creature(*id).is_some());
         for (id, creature) in world.creatures() {
             let fallback = animation_seconds(kwd, creature.creature_id, animation::FALLBACK);
+            let get_up = animation_seconds(kwd, creature.creature_id, animation::GET_UP);
             // Новая запись стартует с нулём; у существующей фаза уже
             // обновляется в `advance` по времени кадра.
             let mut recovery_elapsed = self.0.get(&id).map_or(0.0, |v| v.recovery_elapsed);
-            let phase = infer_fall_phase(creature, 0.0, fallback, &mut recovery_elapsed);
-            let input = AnimInput::from_creature(creature, phase, kwd);
+            let phase = infer_fall_phase(creature, 0.0, fallback, get_up, &mut recovery_elapsed);
+            // Текущая анимация нужна ветке «нет AI» (`CreatureViewSystem`
+            // оставляет `state.state` без изменений).
+            let current = self.0.get(&id).map_or(0, |view| view.animation);
+            let input = AnimInput::from_creature(world, creature, phase, kwd, current);
             let animation = choose_animation(input);
             let repeat = animation_repeats(input);
             let hidden = hidden_in_world(creature);
@@ -97,6 +101,7 @@ impl CreatureViews {
             return;
         };
         for (id, creature) in world.creatures() {
+            let current = self.0.get(&id).map_or(0, |view| view.animation);
             let Some(view) = self.0.get_mut(&id) else {
                 continue;
             };
@@ -106,15 +111,17 @@ impl CreatureViews {
             // `CreatureFallSystem`: FALLEN/GETTING_UP отсчитываются по кадрам,
             // а `CreatureViewSystem` в это время показывает FALLBACK/GET_UP.
             let fallback = animation_seconds(kwd, creature.creature_id, animation::FALLBACK);
+            let get_up = animation_seconds(kwd, creature.creature_id, animation::GET_UP);
             let phase = infer_fall_phase(
                 creature,
                 dt,
                 fallback,
+                get_up,
                 &mut view.recovery_elapsed,
             );
             if phase != view.fall_phase {
                 view.fall_phase = phase;
-                let input = AnimInput::from_creature(creature, phase, kwd);
+                let input = AnimInput::from_creature(world, creature, phase, kwd, current);
                 let animation = choose_animation(input);
                 view.repeat = animation_repeats(input);
                 if view.animation != animation {
@@ -238,6 +245,29 @@ impl CreatureViews {
 
 /// Вход выбора анимации — перенос `CreatureViewSystem.processTick` на
 /// доступные рендеру поля `WorldCreature`.
+/// Вид работы по тайлам для анимации (`TaskType` в Java): зеркало
+/// `DigWorkKind` из ok-game (код приходит через `DigWork.kind_code`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DigKindView {
+    Dig,
+    ClaimTile,
+    ClaimRoom,
+    RepairWall,
+    ClaimWall,
+}
+
+impl DigKindView {
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::ClaimTile,
+            2 => Self::ClaimRoom,
+            3 => Self::RepairWall,
+            4 => Self::ClaimWall,
+            _ => Self::Dig,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AnimInput {
     pub condition: CreatureCondition,
@@ -247,44 +277,154 @@ pub(crate) struct AnimInput {
     pub run: bool,
     pub fall: Option<FallPhase>,
     pub ai_state: Option<AiState>,
-    pub dig_work: bool,
+    /// Текущий вид работы по тайлам; `None` — такой работы нет.
+    pub dig_kind: Option<DigKindView>,
     pub research_work: bool,
-    /// `Train` у манекена (`taskStarted`): взмахи (`MELEE_ATTACK`).
+    /// Задача `Train` назначена (гейта `taskStarted` у Java нет).
     pub training: bool,
     /// Анимация `Manufacture` (`MANUFACTURING` или `MELEE_ATTACK`); 0 — задачи нет.
     pub manufacture_animation: u8,
     pub eat_work: bool,
+    /// `EatWork.started`: существо у еды, а не в пути к ней.
+    pub eat_started: bool,
     pub pray_work: bool,
     pub imprisoned: bool,
     pub tortured: bool,
+    /// Задача `Gamble`: есть работа, она начата (`taskStarted`) и
+    /// сколько секунд идёт игра у стола.
+    pub gamble_present: bool,
+    pub gamble_started: bool,
+    pub gamble_elapsed: f32,
+    /// Есть ли у вида анимации `HAPPY` / `RESEARCHING` (ресурс не `None`).
+    pub gamble_has_happy: bool,
+    pub gamble_has_researching: bool,
+    /// Длительность опорной анимации цикла азартной игры (секунды).
+    pub gamble_cycle_len: f32,
+    /// Задача `Torture` палача бьёт жертву на устройстве (хлыст).
+    pub torture_whip: bool,
+    /// Устройство добровольца-палача (object id), если он сам на устройстве.
+    pub torture_device: Option<u8>,
+    /// Устройство жертвы (object id), если существо — жертва пыток.
+    pub tortured_device: Option<u8>,
+    /// Электростул сейчас в фазе шока (скелет), а не сидения (стул).
+    pub device_chair_skeleton: bool,
+    /// Задача настроения `Sulk` и время её исполнения.
+    pub sulking: bool,
+    pub sulk_elapsed: f32,
+    /// Длительность анимации `ANGRY` (секунды, 0 — нет данных).
+    pub sulk_angry_len: f32,
+    /// Вселённое существо: есть ли движение и активен ли взмах атаки
+    /// (половина перезарядки после взмаха, как в Java).
+    pub possessed: bool,
+    pub possessed_moving: bool,
+    pub possessed_attack: bool,
+    /// `CreatureMeleeAttack.swipe`: текущий взмах — `SWIPE`.
+    pub swipe: bool,
+    /// Секунды с входа в `CELEBRATING`; длина `DANCE` (0 — танца нет).
+    pub celebrating_elapsed: Option<f32>,
+    pub dance_len: f32,
+    /// Анимация, которую вид уже играет; 0 — неизвестна (новое существо).
+    /// Ветка «нет AI» в Java оставляет её без изменений.
+    pub current_animation: u8,
 }
 
 impl AnimInput {
+    #[allow(clippy::too_many_arguments)]
     fn from_creature(
+        world: &World,
         creature: &WorldCreature,
         fall: Option<FallPhase>,
         kwd: &ok_assets::kwd::KwdFile,
+        current_animation: u8,
     ) -> Self {
+        let now = world.game_time();
+        let creature_id = creature.creature_id;
+
+        // Задача `Gamble` (`casino.rs`): поля `elapsed`/`seconds_gambled`
+        // видны только модулю `world`, наружу отданы аксессоры существа.
+        let gamble_work = creature.gamble_work();
+        let gamble_cycle_len = if has_animation(kwd, creature_id, animation::RESEARCHING) {
+            animation_seconds(kwd, creature_id, animation::RESEARCHING)
+        } else if has_animation(kwd, creature_id, animation::HAPPY) {
+            animation_seconds(kwd, creature_id, animation::HAPPY)
+        } else {
+            animation_seconds(kwd, creature_id, animation::IDLE_1)
+        };
+
+        // Пытки: палач с хлыстом или доброволец на устройстве; жертва —
+        // устройство и фаза электростула. У жертвы время посадки
+        // восстанавливается из `torture_check_time - time_tortured *
+        // интервал` (`next_shock_time` в `torture.rs` приватно): шок
+        // идёт первые 3 с каждого 6-секундного цикла от посадки.
+        let (torture_whip, torture_device) = match creature.torture_work() {
+            Some(work) if work.whip => (true, None),
+            Some(work) => (
+                false,
+                world.object(work.device).map(|object| object.object_id),
+            ),
+            None => (false, None),
+        };
+        let tortured_device = creature
+            .tortured_info()
+            .and_then(|info| world.object(info.device))
+            .map(|object| object.object_id);
+        let device_chair_skeleton = if tortured_device == Some(ELECTRIC_CHAIR_OBJECT_ID) {
+            let tps = f64::from(world.logic_ticks_per_second().max(1));
+            let interval = (tps + 1.0) / tps;
+            creature.tortured_info().is_some_and(|info| {
+                let seated_at = info.torture_check_time - info.time_tortured * interval;
+                (now - seated_at).rem_euclid(2.0 * ELECTROCUTION_SECONDS) < ELECTROCUTION_SECONDS
+            })
+        } else if torture_device == Some(ELECTRIC_CHAIR_OBJECT_ID) {
+            // Доброволец: времени посадки в задаче нет, фаза — от входа
+            // в состояние WORK (приближение, см. отчёт).
+            (now - creature.state_started_at())
+                .rem_euclid(2.0 * ELECTROCUTION_SECONDS)
+                < ELECTROCUTION_SECONDS
+        } else {
+            false
+        };
+
+        // Вселение: взмах виден половину перезарядки после старта
+        // взмаха (`getPossessedAnimation`); без старта — по намерению.
+        let possessed_movement = creature.possessed_movement();
+        let possessed_attack = possessed_movement.is_some_and(|movement| {
+            let melee = creature.melee();
+            match melee.started_at {
+                Some(started) if melee.recharge > 0.0 => {
+                    now >= started && now < started + f64::from(melee.recharge) / 2.0
+                }
+                _ => movement.is_attack_pending(),
+            }
+        });
+
+        let has_dance = has_animation(kwd, creature_id, animation::DANCE);
+        let dance_len = if has_dance {
+            let seconds = animation_seconds(kwd, creature_id, animation::DANCE);
+            if seconds > 0.0 { seconds } else { 1.0 }
+        } else {
+            0.0
+        };
+
         Self {
             condition: creature.condition,
             hand_carried: creature.hand_carried(),
             navigation: creature.navigation().is_some(),
             // `PossessedMovement.SPEED_RUN` не перенесён (N1), поэтому RUN
-            // выбирается только когда флаг явно выставлен вызывающим.
+            // выбирается только когда флаг явно выставлен вызывающим;
+            // вселённое существо ведёт отдельная ветка ниже.
             run: false,
             fall,
             ai_state: creature.ai_state(),
-            dig_work: creature.dig_work().is_some(),
+            dig_kind: creature
+                .dig_work()
+                .map(|work| DigKindView::from_code(work.kind_code())),
             research_work: creature.research_work().is_some(),
-            training: creature.train_work().is_some() && creature.training_started(),
-            // `CreatureViewSystem.getManufactureAnimation`.
+            training: creature.train_work().is_some(),
+            // `CreatureViewSystem.getManufactureAnimation`: только
+            // настоящий ресурс (не `ArtResourceData::None`).
             manufacture_animation: if creature.manufacture_work().is_some() {
-                let has_manufacturing = kwd
-                    .creatures
-                    .as_ref()
-                    .and_then(|defs| defs.get(&creature.creature_id))
-                    .is_some_and(|def| def.animation(animation::MANUFACTURING).is_some());
-                if has_manufacturing {
+                if has_animation(kwd, creature_id, animation::MANUFACTURING) {
                     animation::MANUFACTURING
                 } else {
                     animation::MELEE_ATTACK
@@ -293,9 +433,32 @@ impl AnimInput {
                 0
             },
             eat_work: creature.eat_work().is_some(),
+            eat_started: creature.eat_work().is_some_and(|work| work.started),
             pray_work: creature.pray_work().is_some(),
             imprisoned: creature.is_imprisoned(),
             tortured: creature.is_tortured(),
+            gamble_present: gamble_work.is_some(),
+            gamble_started: gamble_work.is_some_and(|work| work.started),
+            gamble_elapsed: creature.gamble_elapsed().unwrap_or(0.0),
+            gamble_has_happy: has_animation(kwd, creature_id, animation::HAPPY),
+            gamble_has_researching: has_animation(kwd, creature_id, animation::RESEARCHING),
+            gamble_cycle_len,
+            torture_whip,
+            torture_device,
+            tortured_device,
+            device_chair_skeleton,
+            sulking: creature.is_sulking(),
+            sulk_elapsed: creature.mood_work().map_or(0.0, |work| work.duration),
+            sulk_angry_len: animation_seconds(kwd, creature.creature_id, animation::ANGRY),
+            possessed: possessed_movement.is_some(),
+            possessed_moving: possessed_movement
+                .is_some_and(|movement| movement.direction != [0.0, 0.0]),
+            possessed_attack,
+            swipe: creature.melee().swipe,
+            celebrating_elapsed: (creature.ai_state() == Some(AiState::Celebrating))
+                .then(|| (now - creature.state_started_at()).max(0.0) as f32),
+            dance_len,
+            current_animation,
         }
     }
 
@@ -310,15 +473,98 @@ impl AnimInput {
             run: false,
             fall: None,
             ai_state: None,
-            dig_work: false,
+            dig_kind: None,
             research_work: false,
             training: false,
             manufacture_animation: 0,
             eat_work: false,
+            eat_started: false,
             pray_work: false,
             imprisoned: false,
             tortured: false,
+            gamble_present: false,
+            gamble_started: false,
+            gamble_elapsed: 0.0,
+            gamble_has_happy: false,
+            gamble_has_researching: false,
+            gamble_cycle_len: 0.0,
+            torture_whip: false,
+            torture_device: None,
+            tortured_device: None,
+            device_chair_skeleton: false,
+            sulking: false,
+            sulk_elapsed: 0.0,
+            sulk_angry_len: 0.0,
+            possessed: false,
+            possessed_moving: false,
+            possessed_attack: false,
+            swipe: false,
+            celebrating_elapsed: None,
+            dance_len: 0.0,
+            current_animation: 0,
         }
+    }
+}
+
+/// `CreatureViewSystem.ELECTRIC_CHAIR_OBJECT_ID`.
+const ELECTRIC_CHAIR_OBJECT_ID: u8 = 61;
+/// `CreatureViewSystem.ELECTROCUTION_TIME`: 3 с шока, 3 с сидения.
+const ELECTROCUTION_SECONDS: f64 = 3.0;
+/// `Sulk.SOUND_INTERVAL`: возглас каждые 4 с стояния.
+const SULK_SOUND_INTERVAL: f32 = 4.0;
+
+/// Есть ли настоящая анимация: ресурс есть и его тип не `None`
+/// (`hasAnimation` в Java; в порте тип `None` — это `ArtResourceData::None`).
+fn has_animation(kwd: &KwdFile, creature_id: i16, kind: u8) -> bool {
+    kwd.creatures
+        .as_ref()
+        .and_then(|defs| defs.get(&creature_id))
+        .and_then(|def| def.animation(kind))
+        .is_some_and(|resource| !matches!(resource.data, ArtResourceData::None))
+}
+
+/// Анимация жертвы/добровольца на устройстве: электростул — скелет
+/// во время шока и стул между шоками, всё остальное — колесо
+/// (`getTortureAnimation`; отдельных анимаций углей/воды в Java нет,
+/// подставки с углями и водой устройствами не считаются).
+fn torture_device_animation(device: Option<u8>, chair_skeleton: bool) -> u8 {
+    if device == Some(ELECTRIC_CHAIR_OBJECT_ID) {
+        if chair_skeleton {
+            animation::TORTURED_CHAIR_SKELETON
+        } else {
+            animation::TORTURED_CHAIR
+        }
+    } else {
+        animation::TORTURED_WHEEL
+    }
+}
+
+/// Анимация азартной игры (`getGambleAnimation`): в Java бросок
+/// `rand(100)` каждые три проигрывания анимации — `<50` research
+/// (только если есть и happy, и researching), `<75` happy, иначе
+/// idle; без happy всегда idle. Без состояния это аппроксимируется
+/// детерминированным циклом: номер трёхкратного блока из времени
+/// игры даёт «бросок» `(cycle*37+11)%100` — распределение по блокам
+/// то же (50/25/25), последовательность псевдослучайна.
+fn gamble_animation(
+    has_happy: bool,
+    has_researching: bool,
+    started: bool,
+    elapsed: f32,
+    cycle_len: f32,
+) -> u8 {
+    if !started || !has_happy {
+        return animation::IDLE_1;
+    }
+    let len = if cycle_len > 0.0 { cycle_len } else { 1.0 };
+    let cycle = (elapsed.max(0.0) / (3.0 * len)).floor() as u64;
+    let roll = (cycle * 37 + 11) % 100;
+    if roll < 50 && has_researching {
+        animation::RESEARCHING
+    } else if roll < 75 {
+        animation::HAPPY
+    } else {
+        animation::IDLE_1
     }
 }
 
@@ -350,25 +596,85 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
         CreatureCondition::Unconscious => return animation::DIE,
         CreatureCondition::Mobile => {}
     }
+    // `getPossessedAnimation`: взмах — половину перезарядки после
+    // старта, иначе ходьба при движении и стояние без него.
+    if input.possessed {
+        return if input.possessed_attack {
+            animation::MELEE_ATTACK
+        } else if input.possessed_moving {
+            animation::WALK
+        } else {
+            animation::STAND_STILL
+        };
+    }
     if input.imprisoned {
         return animation::ANGRY;
     }
+    // Палач с жертвой на устройстве хлещет её (`SPECIAL_1`).
+    if input.torture_whip {
+        return animation::SPECIAL_1;
+    }
+    // `Sulk`: возглас каждые 4 с — `ANGRY` на одно проигрывание,
+    // иначе стояние (Java держит состояние по `isPlaying(state, 1)`;
+    // время задачи — `duration` с начала стояния).
+    if input.sulking {
+        let angry_len = if input.sulk_angry_len > 0.0 {
+            input.sulk_angry_len
+        } else {
+            1.0
+        };
+        return if input.sulk_elapsed.rem_euclid(SULK_SOUND_INTERVAL) < angry_len {
+            animation::ANGRY
+        } else {
+            animation::STAND_STILL
+        };
+    }
     if input.tortured {
-        return animation::TORTURED_WHEEL;
+        return torture_device_animation(input.tortured_device, input.device_chair_skeleton);
     }
     match input.ai_state {
-        Some(AiState::Idle) | None => animation::IDLE_1,
+        // Без `CreatureAi` Java оставляет текущую анимацию вида.
+        None => {
+            if input.current_animation != 0 {
+                input.current_animation
+            } else {
+                animation::IDLE_1
+            }
+        }
+        Some(AiState::Idle) => animation::IDLE_1,
         Some(AiState::Work) => {
-            if input.dig_work {
-                animation::DIG
+            if input.gamble_present {
+                gamble_animation(
+                    input.gamble_has_happy,
+                    input.gamble_has_researching,
+                    input.gamble_started,
+                    input.gamble_elapsed,
+                    input.gamble_cycle_len,
+                )
+            } else if input.torture_device.is_some() {
+                // Палач-доброволец сам терпит пытку на устройстве.
+                torture_device_animation(input.torture_device, input.device_chair_skeleton)
+            } else if input.training {
+                // `Train` по манекену; цель-стена в порту не представлена.
+                animation::MELEE_ATTACK
+            } else if let Some(kind) = input.dig_kind {
+                // `getAnimation(TaskComponent)`: DIG_TILE -> DIG,
+                // CLAIM_* -> EATING, REPAIR/CLAIM_WALL -> SLEEPING.
+                match kind {
+                    DigKindView::Dig => animation::DIG,
+                    DigKindView::ClaimTile | DigKindView::ClaimRoom => animation::EATING,
+                    DigKindView::RepairWall | DigKindView::ClaimWall => animation::SLEEPING,
+                }
             } else if input.research_work {
                 animation::RESEARCHING
-            } else if input.training {
-                animation::MELEE_ATTACK
             } else if input.manufacture_animation != 0 {
                 input.manufacture_animation
             } else if input.eat_work {
-                animation::EATING
+                if input.eat_started {
+                    animation::EATING
+                } else {
+                    animation::STAND_STILL
+                }
             } else if input.pray_work {
                 animation::PRAYING
             } else {
@@ -377,17 +683,35 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
         }
         Some(AiState::Eating) => animation::EATING,
         Some(AiState::Sleeping) => animation::SLEEPING,
-        Some(AiState::MeleeAttack | AiState::TellingOff) => animation::MELEE_ATTACK,
-        Some(AiState::Celebrating) => animation::HAPPY,
+        Some(AiState::MeleeAttack) => {
+            if input.swipe {
+                animation::SWIPE
+            } else {
+                animation::MELEE_ATTACK
+            }
+        }
+        Some(AiState::TellingOff) => animation::MELEE_ATTACK,
+        // Победитель Казино: один танец (если есть), затем `HAPPY`.
+        Some(AiState::Celebrating) => {
+            let dancing = input.dance_len > 0.0
+                && input
+                    .celebrating_elapsed
+                    .is_some_and(|elapsed| elapsed < input.dance_len);
+            if dancing {
+                animation::DANCE
+            } else {
+                animation::HAPPY
+            }
+        }
         Some(AiState::Dancing) => animation::DANCE,
         Some(AiState::CastSpell) => animation::CAST_SPELL,
+        Some(AiState::Stunned) => animation::STUNNED,
         // Java `getAnimation` для этих состояний отдаёт `STAND_STILL`.
         Some(
             AiState::Fight
             | AiState::Flee
             | AiState::BackOff
             | AiState::CallToArms
-            | AiState::Stunned
             | AiState::HeroRecuperating
             | AiState::Follow
             | AiState::CombatPit
@@ -408,7 +732,12 @@ pub(crate) fn animation_repeats(input: AnimInput) -> bool {
     }
     match choose_animation(input) {
         animation::WALK | animation::RUN | animation::IN_HAND => true,
-        _ => matches!(input.ai_state, Some(AiState::Work | AiState::Sleeping)),
+        _ => match input.ai_state {
+            Some(AiState::Work | AiState::Dancing | AiState::Sleeping) => true,
+            // Танец празднования играет один раз, `HAPPY` — циклично.
+            Some(AiState::Celebrating) => choose_animation(input) == animation::HAPPY,
+            _ => false,
+        },
     }
 }
 
@@ -479,13 +808,27 @@ fn animation_seconds(kwd: &KwdFile, creature_id: i16, kind: u8) -> f32 {
 }
 
 /// Высота над полом → фаза падения (без учёта `Leave`, который виден по
-/// `MoodWork::Leave`). `FALLEN`/`GETTING_UP` — после приземления.
-fn fall_phase_at_height(height: f32, elapsed: f32, fallback: f32) -> Option<FallPhase> {
+/// `MoodWork::Leave`). `FALLEN`/`GETTING_UP` — после приземления:
+/// когда остаток восстановления <= длины `GET_UP`, уже подъём.
+fn fall_phase_at_height(
+    height: f32,
+    elapsed: f32,
+    fallback: f32,
+    recovery_remaining: Option<f32>,
+    get_up: f32,
+) -> Option<FallPhase> {
     if height < FLOOR_HEIGHT - FLOOR_EPSILON {
         return Some(FallPhase::PortalDrop);
     }
     if height > FLOOR_HEIGHT + FLOOR_EPSILON {
         return Some(FallPhase::Dropped);
+    }
+    if let Some(remaining) = recovery_remaining {
+        return Some(if remaining <= get_up.max(0.0) {
+            FallPhase::GettingUp
+        } else {
+            FallPhase::Fallen
+        });
     }
     if elapsed < fallback.max(0.0) {
         Some(FallPhase::Fallen)
@@ -498,6 +841,7 @@ fn infer_fall_phase(
     creature: &WorldCreature,
     dt: f32,
     fallback: f32,
+    get_up: f32,
     recovery_elapsed: &mut f32,
 ) -> Option<FallPhase> {
     if !creature.is_falling() {
@@ -512,8 +856,18 @@ fn infer_fall_phase(
     ) {
         return Some(FallPhase::PortalDrop);
     }
+    // `CONJURED`: вызванное существо спускается стоя (`IDLE_1`).
+    if creature.is_conjured_falling() {
+        return Some(FallPhase::Conjured);
+    }
     *recovery_elapsed += dt.max(0.0);
-    fall_phase_at_height(creature.position()[1], *recovery_elapsed, fallback)
+    fall_phase_at_height(
+        creature.position()[1],
+        *recovery_elapsed,
+        fallback,
+        creature.fall_recovery_remaining(),
+        get_up,
+    )
 }
 
 /// `AssetUtils.assignAnimatingTextures`: `fps` из данных ресурса, иначе 30.
@@ -671,14 +1025,35 @@ mod tests {
             run: false,
             fall: None,
             ai_state: Some(AiState::Idle),
-            dig_work: false,
+            dig_kind: None,
             research_work: false,
             training: false,
             manufacture_animation: 0,
             eat_work: false,
+            eat_started: false,
             pray_work: false,
             imprisoned: false,
             tortured: false,
+            gamble_present: false,
+            gamble_started: false,
+            gamble_elapsed: 0.0,
+            gamble_has_happy: false,
+            gamble_has_researching: false,
+            gamble_cycle_len: 0.0,
+            torture_whip: false,
+            torture_device: None,
+            tortured_device: None,
+            device_chair_skeleton: false,
+            sulking: false,
+            sulk_elapsed: 0.0,
+            sulk_angry_len: 0.0,
+            possessed: false,
+            possessed_moving: false,
+            possessed_attack: false,
+            swipe: false,
+            celebrating_elapsed: None,
+            dance_len: 0.0,
+            current_animation: 0,
         }
     }
 
@@ -787,15 +1162,19 @@ mod tests {
 
         let mut i = input();
         i.ai_state = Some(AiState::Work);
-        i.dig_work = true;
+        i.dig_kind = Some(DigKindView::Dig);
         assert_eq!(choose_animation(i), animation::DIG);
-        i.dig_work = false;
+        i.dig_kind = None;
         i.research_work = true;
         assert_eq!(choose_animation(i), animation::RESEARCHING);
         i.research_work = false;
         i.eat_work = true;
+        // Еда на месте (`started`) — EATING, в пути к ней — стояние.
+        assert_eq!(choose_animation(i), animation::STAND_STILL);
+        i.eat_started = true;
         assert_eq!(choose_animation(i), animation::EATING);
         i.eat_work = false;
+        i.eat_started = false;
         assert_eq!(choose_animation(i), animation::STAND_STILL);
 
         i.ai_state = Some(AiState::Eating);
@@ -812,6 +1191,181 @@ mod tests {
         assert_eq!(choose_animation(i), animation::IDLE_1);
         i.ai_state = None;
         assert_eq!(choose_animation(i), animation::IDLE_1);
+    }
+
+    #[test]
+    fn dig_kinds_map_like_java_task_animation() {
+        let mut i = input();
+        i.ai_state = Some(AiState::Work);
+        for (kind, expected) in [
+            (DigKindView::Dig, animation::DIG),
+            (DigKindView::ClaimTile, animation::EATING),
+            (DigKindView::ClaimRoom, animation::EATING),
+            (DigKindView::RepairWall, animation::SLEEPING),
+            (DigKindView::ClaimWall, animation::SLEEPING),
+        ] {
+            i.dig_kind = Some(kind);
+            assert_eq!(choose_animation(i), expected, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn gamble_animation_cycles_by_three_play_blocks() {
+        // Блоки по 3 проигрывания (len=2 с => блок 6 с); «бросок»
+        // (cycle*37+11)%100: 11, 48 — research, 59 — happy, 85 — idle.
+        let at = |elapsed: f32| gamble_animation(true, true, true, elapsed, 2.0);
+        assert_eq!(at(0.0), animation::RESEARCHING);
+        assert_eq!(at(5.9), animation::RESEARCHING, "тот же блок");
+        assert_eq!(at(6.0), animation::RESEARCHING, "блок 1: roll 48");
+        assert_eq!(at(12.0), animation::IDLE_1, "блок 2: roll 85");
+        assert_eq!(at(24.0), animation::HAPPY, "блок 4: roll 59");
+        // Без happy — всегда idle; без researching research не выпадает.
+        assert_eq!(gamble_animation(false, true, true, 0.0, 2.0), animation::IDLE_1);
+        assert_eq!(gamble_animation(true, false, true, 0.0, 2.0), animation::HAPPY);
+        // Не начата — idle.
+        assert_eq!(gamble_animation(true, true, false, 0.0, 2.0), animation::IDLE_1);
+
+        // Ветка Work выбирает азартную анимацию.
+        let mut i = input();
+        i.ai_state = Some(AiState::Work);
+        i.gamble_present = true;
+        i.gamble_started = true;
+        i.gamble_has_happy = true;
+        i.gamble_has_researching = true;
+        i.gamble_cycle_len = 2.0;
+        assert_eq!(choose_animation(i), animation::RESEARCHING);
+    }
+
+    #[test]
+    fn torture_whip_device_and_chair_cycle() {
+        // Палач с жертвой хлещет (`SPECIAL_1`) — важнее состояния.
+        let mut i = input();
+        i.ai_state = Some(AiState::Work);
+        i.torture_whip = true;
+        assert_eq!(choose_animation(i), animation::SPECIAL_1);
+
+        // Доброволец на колесе.
+        let mut i = input();
+        i.ai_state = Some(AiState::Work);
+        i.torture_device = Some(60);
+        assert_eq!(choose_animation(i), animation::TORTURED_WHEEL);
+
+        // Жертва на электростуле: шок — скелет, пауза — стул.
+        let mut i = input();
+        i.tortured = true;
+        i.tortured_device = Some(ELECTRIC_CHAIR_OBJECT_ID);
+        i.device_chair_skeleton = true;
+        assert_eq!(choose_animation(i), animation::TORTURED_CHAIR_SKELETON);
+        i.device_chair_skeleton = false;
+        assert_eq!(choose_animation(i), animation::TORTURED_CHAIR);
+    }
+
+    #[test]
+    fn stunned_swipe_possessed_and_sulk_branches() {
+        let mut i = input();
+        i.ai_state = Some(AiState::Stunned);
+        assert_eq!(choose_animation(i), animation::STUNNED);
+
+        let mut i = input();
+        i.ai_state = Some(AiState::MeleeAttack);
+        i.swipe = true;
+        assert_eq!(choose_animation(i), animation::SWIPE);
+        i.swipe = false;
+        assert_eq!(choose_animation(i), animation::MELEE_ATTACK);
+
+        // Вселение: взмах > ходьба > стояние.
+        let mut i = input();
+        i.possessed = true;
+        assert_eq!(choose_animation(i), animation::STAND_STILL);
+        i.possessed_moving = true;
+        assert_eq!(choose_animation(i), animation::WALK);
+        i.possessed_attack = true;
+        assert_eq!(choose_animation(i), animation::MELEE_ATTACK);
+
+        // Sulk: ANGRY в первую секунду после возгласа (каждые 4 с).
+        let mut i = input();
+        i.sulking = true;
+        i.sulk_angry_len = 1.0;
+        i.sulk_elapsed = 0.5;
+        assert_eq!(choose_animation(i), animation::ANGRY);
+        i.sulk_elapsed = 2.0;
+        assert_eq!(choose_animation(i), animation::STAND_STILL);
+        i.sulk_elapsed = 4.5;
+        assert_eq!(choose_animation(i), animation::ANGRY);
+    }
+
+    #[test]
+    fn celebrating_dances_once_then_happy_and_no_ai_keeps_animation() {
+        let mut i = input();
+        i.ai_state = Some(AiState::Celebrating);
+        i.dance_len = 2.0;
+        i.celebrating_elapsed = Some(1.0);
+        assert_eq!(choose_animation(i), animation::DANCE);
+        assert!(!animation_repeats(i), "танец празднования — один раз");
+        i.celebrating_elapsed = Some(3.0);
+        assert_eq!(choose_animation(i), animation::HAPPY);
+        assert!(animation_repeats(i), "HAPPY в праздновании повторяется");
+
+        let mut i = input();
+        i.ai_state = None;
+        i.current_animation = animation::PRAYING;
+        assert_eq!(choose_animation(i), animation::PRAYING, "без AI — текущая");
+        i.current_animation = 0;
+        assert_eq!(choose_animation(i), animation::IDLE_1, "новая запись — IDLE_1");
+
+        let mut i = input();
+        i.ai_state = Some(AiState::Dancing);
+        assert!(animation_repeats(i), "DANCING повторяется");
+    }
+
+    #[test]
+    fn manufacture_none_resource_falls_back_to_melee() {
+        use std::collections::HashMap;
+
+        use ok_assets::kwd::creatures::Creature;
+
+        let resource = |data| ArtResource {
+            name: "test".into(),
+            flags: 0,
+            type_raw: 0,
+            r#type: None,
+            sometimes_one: 0,
+            start_af: None,
+            end_af: None,
+            unknown_n: None,
+            data,
+        };
+        let kwd_with = |data| KwdFile {
+            creatures: Some(
+                [(
+                    7,
+                    Creature {
+                        creature_id: 7,
+                        animations: HashMap::from([(
+                            animation::MANUFACTURING,
+                            Some(resource(data)),
+                        )]),
+                        ..Creature::default()
+                    },
+                )]
+                .into(),
+            ),
+            ..KwdFile::default()
+        };
+        assert!(!has_animation(
+            &kwd_with(ArtResourceData::None),
+            7,
+            animation::MANUFACTURING
+        ));
+        assert!(has_animation(
+            &kwd_with(ArtResourceData::Mesh {
+                scale: 1.0,
+                frames: 1,
+                unknown: 0,
+            }),
+            7,
+            animation::MANUFACTURING
+        ));
     }
 
     #[test]
@@ -868,19 +1422,29 @@ mod tests {
     #[test]
     fn fall_phase_uses_height_and_recovery_timer() {
         assert_eq!(
-            fall_phase_at_height(FLOOR_HEIGHT + 0.5, 0.0, 1.0),
+            fall_phase_at_height(FLOOR_HEIGHT + 0.5, 0.0, 1.0, None, 0.5),
             Some(FallPhase::Dropped)
         );
         assert_eq!(
-            fall_phase_at_height(FLOOR_HEIGHT - 0.5, 0.0, 1.0),
+            fall_phase_at_height(FLOOR_HEIGHT - 0.5, 0.0, 1.0, None, 0.5),
             Some(FallPhase::PortalDrop)
         );
         assert_eq!(
-            fall_phase_at_height(FLOOR_HEIGHT, 0.2, 1.0),
+            fall_phase_at_height(FLOOR_HEIGHT, 0.2, 1.0, None, 0.5),
             Some(FallPhase::Fallen)
         );
         assert_eq!(
-            fall_phase_at_height(FLOOR_HEIGHT, 1.2, 1.0),
+            fall_phase_at_height(FLOOR_HEIGHT, 1.2, 1.0, None, 0.5),
+            Some(FallPhase::GettingUp)
+        );
+        // Живой остаток восстановления важнее локального таймера:
+        // подъём начинается, когда осталось не больше GET_UP.
+        assert_eq!(
+            fall_phase_at_height(FLOOR_HEIGHT, 9.0, 1.0, Some(2.0), 0.5),
+            Some(FallPhase::Fallen)
+        );
+        assert_eq!(
+            fall_phase_at_height(FLOOR_HEIGHT, 9.0, 1.0, Some(0.5), 0.5),
             Some(FallPhase::GettingUp)
         );
     }

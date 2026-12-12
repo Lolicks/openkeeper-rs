@@ -18,9 +18,9 @@
 //! `CHICKEN`, `SIGHT_OF_EVIL` и пустого `FEAR` — все процессоры Java
 //! подключены; неописанные типы остаются no-op, как у Java (warning в лог).
 //! Дочерние выстрелы поддерживаются, если id есть в каталоге `Shots.kwd`.
-//! Вода/лава: Java `ShotSystem` их не обрабатывает, здесь попадание
-//! включается флагами `HIT_WATER`/`HIT_LAVA` и оставляет
-//! `hit_water_shot_id`/`hit_lava_shot_id`.
+//! Вода/лава: Java `ShotSystem` их в логике не обрабатывает — флаги
+//! `HIT_WATER`/`HIT_LAVA` только для вида (`ShotFlightControl`), выстрел
+//! летит над водой/лавой дальше и не умирает на таком тайле.
 
 use ok_assets::kwd::catalog::object_flag;
 use ok_assets::kwd::catalog2::{
@@ -119,6 +119,18 @@ const TREMOR_AROUND: [(i32, i32); 9] = [
 /// `WindShotProcessor.SPIN`: оборот существа в центре ветра за ход.
 const WIND_SPIN: f32 = core::f32::consts::TAU * 0.75;
 
+/// `ShotsController.RAISE_DEAD_EFFECT_ID`: эффект «Prisoner to Skel Effect».
+const RAISE_DEAD_EFFECT_ID: u16 = 324;
+
+/// Вещь, которую выстрел коснулся в полёте (`ShotSystem.findThingHit`):
+/// существо или ловушка врага. Объекты и двери `isHit` в Java не берёт:
+/// не-существо без `TrapViewState` отбрасывается в `isTrapHit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShotHitThing {
+    Creature(WorldCreatureId),
+    Trap(usize),
+}
+
 /// Точка попадания площадного урона (`EntityId` в Java).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AreaTarget {
@@ -147,8 +159,12 @@ impl World {
     }
 
     /// Порт `ShotsController.fireShot`: летящий выстрел к цели. `false`, если
-    /// выстрел не летает (`MOVE_TOWARDS_TARGET` и скорость > 0) или у цели
-    /// нет позиции — тогда вызывающий делает мгновенный выстрел.
+    /// выстрел не летает или у цели нет позиции — тогда вызывающий делает
+    /// мгновенный выстрел. Условие полёта зависит от стрелка (Java
+    /// `fireShot` + `ShotFlightRules.isFlying`): выстрел существа летит при
+    /// скорости > 0 или процессе `INSTANTANEOUS_HIT` (без требования
+    /// `MOVE_TOWARDS_TARGET`); выстрел ловушки/прочего — только с
+    /// `MOVE_TOWARDS_TARGET` и скоростью > 0.
     pub fn fire_shot(
         &mut self,
         kwd: &KwdFile,
@@ -165,8 +181,16 @@ impl World {
             return false;
         };
         let target_position = self.shot_aim_point(target);
-        let flying = definition.flags & shot_flag::MOVE_TOWARDS_TARGET != 0
-            && definition.speed > 0.0;
+        // `creatureShot`: стрелок — живое существо мира (`CreatureComponent`
+        // на сущности стрелка в Java).
+        let creature_shooter = matches!(shooter, Some(ShotSource::Creature(id))
+            if self.creature(id).is_some_and(|creature| !creature.removed));
+        let flying = if creature_shooter {
+            definition.speed > 0.0
+                || definition.parsed_process_type() == Some(ShotProcessType::InstantaneousHit)
+        } else {
+            definition.flags & shot_flag::MOVE_TOWARDS_TARGET != 0 && definition.speed > 0.0
+        };
         if !flying || target_position.is_none() {
             return false;
         }
@@ -230,7 +254,7 @@ impl World {
         if let Some(target) = target {
             self.notify_shot_hit(kwd, shot_id, target);
         }
-        self.shot_hit_thing_damage(kwd, definition, &shot, target, false);
+        self.shot_hit_thing_damage(kwd, definition, &shot, target.map(ShotHitThing::Creature), false);
         self.shot_damage_area(kwd, definition, &shot);
         // `ShotsController.createShot`: `damage` затем `process`.
         self.shot_process(kwd, &shot, target);
@@ -276,13 +300,24 @@ impl World {
                     .as_ref()
                     .is_some_and(|objects| objects.contains_key(&object_id))
                 {
+                    // Java `CREATE_OBJECT` золото: `vectorToPoint(позиция)`
+                    // (`Math.round`) — куча ставится на целые координаты
+                    // тайла, а не на дробную точку выстрела.
+                    let (object_x, object_z) = if gold {
+                        position_tile([shot.position[0], shot.position[2]]).map_or(
+                            (shot.position[0], shot.position[2]),
+                            |(x, z)| (f32::from(x), f32::from(z)),
+                        )
+                    } else {
+                        (shot.position[0], shot.position[2])
+                    };
                     self.push_object(super::WorldObject {
                         object_id,
                         owner_id: shot.owner_id,
                         position: [
-                            shot.position[0],
+                            object_x,
                             super::object_position_y(object_id),
-                            shot.position[2],
+                            object_z,
                         ],
                         rotation: 0.0,
                         additional_mesh: None,
@@ -334,9 +369,14 @@ impl World {
                             .and_then(|defs| defs.get(&creature.creature_id))
                             .is_some_and(|def| def.has_flag(creature_flag::IS_HORNY))
                     });
+                    // Вселённое и падающее существо заморозка не берёт:
+                    // у него нет обычного автомата, который можно оглушить.
                     let valid = !horny
                         && self.creature(target).is_some_and(|creature| {
-                            !creature.removed && creature.frozen.is_none()
+                            !creature.removed
+                                && creature.frozen.is_none()
+                                && creature.possessed_movement.is_none()
+                                && creature.fall.is_none()
                         });
                     if valid {
                         self.gold_work.remove(&target);
@@ -460,8 +500,11 @@ impl World {
             }
             Some(ShotProcessType::RaiseDead) => {
                 // Порт `raiseDead` + `turnCreatureIntoAnother`: трупы на
-                // тайле цели заменяются новым существом у того же места
-                // (эффект 324 не эмитится — `emitEffect` не перенесён).
+                // тайле цели заменяются новым существом у того же места,
+                // эффект 324 эмитится у каждого тела, а триггер прежнего
+                // существа копируется на новое (полей имени/крови в порте
+                // нет — `CreatureComponent.name`/`bloodType` Java остаются
+                // за кадром).
                 if let Some(target) = target {
                     if let Some(tile) =
                         self.creature(target).and_then(|creature| position_tile(creature.pose.position))
@@ -475,10 +518,19 @@ impl World {
                             .map(|(id, _)| id)
                             .collect();
                         for id in bodies {
-                            let (position, rotation) = {
+                            let (position, rotation, trigger_id) = {
                                 let creature = &self.creatures[id.0];
-                                (creature.pose.position, creature.pose.rotation)
+                                (
+                                    creature.pose.position,
+                                    creature.pose.rotation,
+                                    creature.trigger_id,
+                                )
                             };
+                            // `emitEffect(RAISE_DEAD_EFFECT_ID, позиция тела, 0)`.
+                            self.emit_shot_effect(
+                                RAISE_DEAD_EFFECT_ID,
+                                [position[0], super::FLOOR_HEIGHT, position[1]],
+                            );
                             self.end_possession_mana(id);
                             let old = &mut self.creatures[id.0];
                             old.removed = true;
@@ -493,7 +545,9 @@ impl World {
                                 position,
                                 1,
                             ) {
-                                self.creatures[new_id.0].pose.rotation = rotation;
+                                let created = &mut self.creatures[new_id.0];
+                                created.pose.rotation = rotation;
+                                created.trigger_id = trigger_id;
                             }
                         }
                     }
@@ -528,6 +582,10 @@ impl World {
                             creature.lair_work = None;
                             creature.mood_work = None;
                             creature.pay_work = None;
+                            // Молитва и ответ на Призыв к оружию вселением
+                            // снимаются, как и остальные задачи/цели.
+                            creature.pray_work = None;
+                            creature.call_to_arms = None;
                             creature.dig_work = None;
                             creature.ai_state = None;
                             creature.possessed_movement = Some(
@@ -576,6 +634,9 @@ impl World {
                     burns: 0,
                     expires_at: self.game_time + f64::from(definition.health) / ticks_per_second,
                 });
+                // Видимая сущность `ShotEntityFactory` в порте — эмит её
+                // эффектов создания в точке выстрела.
+                self.emit_shot_visual_effects(definition, shot.position);
             }
             Some(ShotProcessType::Wind) => {
                 // Порт `WindShotProcessor`: крутит существ в радиусе
@@ -638,8 +699,8 @@ impl World {
             Some(ShotProcessType::Lightning) => {
                 // Порт `LightningShotProcessor`: урон как есть (вдвое на
                 // воде), иммунных не трогает, сбивает с ног не вселённых,
-                // не пленников и не Рогатого жнеца. Болт для вида (U34)
-                // не создаётся.
+                // не пленников и не Рогатого жнеца. Болт для вида — эмит
+                // эффектов сущности `ShotEntityFactory` у цели.
                 if let Some(target) = target {
                     let strike = self.creature(target).map(|creature| {
                         let def = kwd
@@ -672,11 +733,21 @@ impl World {
                             }
                         }
                     }
+                    // Видимая сущность `ShotEntityFactory` в порте — эмит её
+                    // эффектов в точке, где стоит цель.
+                    if let Some(position) = self.creature(target).map(|creature| creature.position()) {
+                        self.emit_shot_visual_effects(definition, position);
+                    }
                 }
             }
             Some(ShotProcessType::Chicken) => {
                 // Порт `CreatureController.turnIntoChicken(shotData1)`:
                 // иммунных и занятых непрерываемыми состояниями не трогает.
+                // Прерываемые состояния — `CHICKEN_INTERRUPTIBLE_STATES`
+                // Java: IDLE, WANDER (в порте — `Idle` с навигацией), WORK,
+                // FIGHT, FOLLOW, FLEE, SLEEPING, MELEE_ATTACK, CAST_SPELL,
+                // EATING, CHICKEN; `None` порта — доинициализированный
+                // автомат, как IDLE после спавна.
                 if let Some(target) = target {
                     let turn = self.creature(target).is_some_and(|creature| {
                         !creature.removed
@@ -693,8 +764,10 @@ impl World {
                                         | super::AiState::Eating
                                         | super::AiState::Sleeping
                                         | super::AiState::Fight
+                                        | super::AiState::Follow
                                         | super::AiState::Flee
                                         | super::AiState::MeleeAttack
+                                        | super::AiState::CastSpell
                                         | super::AiState::Chicken
                                 )
                             )
@@ -703,6 +776,10 @@ impl World {
                         self.gold_work.remove(&target);
                         let creature = &mut self.creatures[target.0];
                         creature.exit_state();
+                        // Ветка `CAST_SPELL.exit` в `health.rs` не чистит
+                        // отложенный каст: курица его отменяет здесь, иначе
+                        // устаревшее ожидание выстрелит уже из курицы.
+                        creature.cast_pending = None;
                         creature.clear_tasks();
                         creature.stop_navigation();
                         creature.ai_state = Some(super::AiState::Chicken);
@@ -886,10 +963,29 @@ impl World {
         self.emit_game_event(event);
     }
 
-    /// `ShotsController.getAimPoint`: середина существа по высоте.
+    /// `ShotSystem.triggerEffect` / `emitEffect`: эффект в очередь мира,
+    /// если id не нулевой (0 — эффекта нет).
+    fn emit_shot_effect(&mut self, effect_id: u16, position: [f32; 3]) {
+        if effect_id != 0 {
+            self.emit_generated_effect(effect_id, position, 0.0);
+        }
+    }
+
+    /// Порт `PlayerEntityViewState.playShotEffects` для видимых сущностей
+    /// `ShotEntityFactory` (Lightning/Inferno): эффект создания всегда,
+    /// `hitThing`-эффект — при флаге `AT_START` (выстрел бьёт в месте старта).
+    fn emit_shot_visual_effects(&mut self, definition: &Shot, position: [f32; 3]) {
+        self.emit_shot_effect(definition.creation_effect_id, position);
+        if definition.shot_process_flags & shot_process_flag::AT_START != 0 {
+            self.emit_shot_effect(definition.hit_thing_effect_id, position);
+        }
+    }
+
+    /// `ShotsController.getAimPoint`: середина существа по высоте. Удалённое
+    /// существо (`Position` в Java снята) цели не даёт — выстрел отменяется.
     fn shot_aim_point(&self, target: Option<WorldCreatureId>) -> Option<[f32; 3]> {
         let target = target?;
-        let creature = self.creature(target)?;
+        let creature = self.creature(target).filter(|creature| !creature.removed)?;
         let position = creature.position();
         Some([
             position[0],
@@ -913,13 +1009,20 @@ impl World {
             self.shot_process(kwd, &shot, None);
         }
 
+        // `ShotSystem.processShot`: локальная позиция хода. Мгновенный
+        // выстрел встаёт на цель локально, но `Position` сущности выстрела
+        // не двигается до конца хода: `hit`-процессор и `damageArea`
+        // (`ShotsController.hit`/`damageArea`) видят старую позицию
+        // выстрела, а эффект/дочерний выстрел попадания и сам ход идут
+        // от цели. Поэтому `shot.position` здесь не трогаем.
+        let mut hit_position = shot.position;
         let mut thing = None;
         if definition.parsed_process_type() == Some(ShotProcessType::InstantaneousHit) {
             if let Some(target) = shot.target {
                 if let Some(creature) = self.creature(target).filter(|creature| !creature.removed)
                 {
-                    shot.position = creature.position();
-                    thing = Some(target);
+                    hit_position = creature.position();
+                    thing = Some(ShotHitThing::Creature(target));
                 } else {
                     health = 0;
                 }
@@ -928,50 +1031,57 @@ impl World {
             }
         }
         if thing.is_none() {
-            thing = self.find_thing_hit(kwd, definition, &shot, shot.position);
+            thing = self.find_thing_hit(kwd, definition, &shot, hit_position);
         }
-        if let Some(target) = thing {
-            self.create_child_shot(kwd, &shot, definition.hit_thing_shot_id, shot.position);
-            self.shot_hit_thing_damage(kwd, definition, &shot, Some(target), true);
+        if let Some(hit) = thing {
+            self.emit_shot_effect(definition.hit_thing_effect_id, hit_position);
+            self.create_child_shot(kwd, &shot, definition.hit_thing_shot_id, hit_position);
+            self.shot_hit_thing_damage(kwd, definition, &shot, Some(hit), true);
             // `ShotsController.hit`: `process` только с флагом
-            // `HIT_COLLIDE_THING` у выстрела.
+            // `HIT_COLLIDE_THING` у выстрела; у ловушки-цели процессоры
+            // существам не достаются (цель — никто, как безцельный fly).
             if definition.shot_process_flags & shot_process_flag::HIT_COLLIDE_THING != 0 {
-                self.shot_process(kwd, &shot, Some(target));
+                let process_target = match hit {
+                    ShotHitThing::Creature(target) => Some(target),
+                    ShotHitThing::Trap(_) => None,
+                };
+                self.shot_process(kwd, &shot, process_target);
             }
             if definition.flags & shot_flag::DIE_WHEN_HIT_THING != 0 {
                 health = 0;
             }
         }
+        // Центр площади — позиция сущности выстрела (для мгновенного
+        // выстрела — до-телепортная), как `damageArea` в Java.
         self.shot_damage_area(kwd, definition, &shot);
 
         let mut velocity = shot.velocity;
         if thing.is_none() {
             let halfway = [
-                shot.position[0] + velocity[0] * 0.5,
-                shot.position[1] + velocity[1] * 0.5,
-                shot.position[2] + velocity[2] * 0.5,
+                hit_position[0] + velocity[0] * 0.5,
+                hit_position[1] + velocity[1] * 0.5,
+                hit_position[2] + velocity[2] * 0.5,
             ];
             if self.find_thing_hit(kwd, definition, &shot, halfway).is_some() {
                 velocity = [velocity[0] * 0.5, velocity[1] * 0.5, velocity[2] * 0.5];
             }
         }
-        let (move_position, hit_wall) = self.shot_move(kwd, shot.position, velocity);
+        let (move_position, hit_wall) = self.shot_move(kwd, hit_position, velocity);
         if hit_wall {
+            self.emit_shot_effect(definition.hit_solid_effect_id, move_position);
             self.create_child_shot(kwd, &shot, definition.hit_solid_shot_id, move_position);
             if definition.flags & shot_flag::DIE_WHEN_HIT_SOLID != 0 {
                 return None;
             }
-        } else if let Some(child_id) =
-            self.shot_terrain_hit(kwd, definition, &shot, move_position)
-        {
-            self.create_child_shot(kwd, &shot, child_id, move_position);
-            return None;
         }
+        // Вода/лава в Java-логике выстрел не останавливают и не убивают
+        // (`HIT_WATER`/`HIT_LAVA` — только эффекты вида).
 
         if definition.flags & shot_flag::DIE_OVER_TIME != 0 {
             health -= 1;
         }
         if health < 1 {
+            self.emit_shot_effect(definition.death_effect_id, move_position);
             self.create_child_shot(kwd, &shot, definition.death_shot_id, move_position);
             return None;
         }
@@ -1007,14 +1117,19 @@ impl World {
         });
     }
 
-    /// `ShotSystem.findThingHit`: первое существо, которого касается выстрел.
+    /// `ShotSystem.findThingHit`: первая вещь, которую касается выстрел.
+    /// Префильтр Java: тайлы в рамке `position ± radius` (`vectorToPoint`:
+    /// `Math.round`), обход x — внешний, y — внутренний; на каждом тайле —
+    /// сущности по порядку lookup (в порте: существа тайла по индексу,
+    /// затем ловушки тайла по индексу; объекты/двери `isHit` не берёт —
+    /// не-существо без `TrapViewState` отсекается в `isTrapHit`).
     fn find_thing_hit(
         &self,
         kwd: &KwdFile,
         shot: &Shot,
         flight: &WorldShot,
         position: [f32; 3],
-    ) -> Option<WorldCreatureId> {
+    ) -> Option<ShotHitThing> {
         let Some(collide) = shot.parsed_collide_type() else {
             return None;
         };
@@ -1027,16 +1142,81 @@ impl World {
             (flight.shooter, flight.target),
             (Some(ShotSource::Creature(shooter)), Some(target)) if shooter == target
         );
-        for (id, creature) in self.creatures() {
-            let is_shooter = flight.shooter == Some(ShotSource::Creature(id));
-            if is_shooter != cast_on_shooter {
-                continue;
-            }
-            if self.shot_is_hit(kwd, shot, flight, position, creature) {
-                return Some(id);
+        let radius = shot.radius;
+        let min_x = shot_tile_round(position[0] - radius);
+        let max_x = shot_tile_round(position[0] + radius);
+        let min_y = shot_tile_round(position[2] - radius);
+        let max_y = shot_tile_round(position[2] + radius);
+        for x in min_x..=max_x {
+            for y in min_y..=max_y {
+                let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) else {
+                    continue;
+                };
+                let point = (x, y);
+                for (id, creature) in self.creatures() {
+                    if position_tile(creature.pose.position) != Some(point) {
+                        continue;
+                    }
+                    let is_shooter = flight.shooter == Some(ShotSource::Creature(id));
+                    if is_shooter != cast_on_shooter {
+                        continue;
+                    }
+                    if self.shot_is_hit(kwd, shot, flight, position, creature) {
+                        return Some(ShotHitThing::Creature(id));
+                    }
+                }
+                for (index, trap) in self.traps.iter().enumerate() {
+                    if trap.point != Some(point) {
+                        continue;
+                    }
+                    // Ловушка-стрелок сама себя не ловит, как существо-стрелок.
+                    let is_shooter = flight.shooter == Some(ShotSource::Trap(index));
+                    if is_shooter != cast_on_shooter {
+                        continue;
+                    }
+                    if self.shot_trap_is_hit(shot, collide, flight, position, trap) {
+                        return Some(ShotHitThing::Trap(index));
+                    }
+                }
             }
         }
         None
+    }
+
+    /// `ShotSystem.isTrapHit`: вооружённая (не blueprint) невидимая-не-
+    /// скрытая ловушка врага под выстрелами по врагам/всем; касание —
+    /// коробка без размеров (`Trap` без ширины и высоты в Java).
+    fn shot_trap_is_hit(
+        &self,
+        shot: &Shot,
+        collide: ShotCollideType,
+        flight: &WorldShot,
+        position: [f32; 3],
+        trap: &super::WorldTrap,
+    ) -> bool {
+        let hits_enemies = matches!(
+            collide,
+            ShotCollideType::EnemyCreatures | ShotCollideType::AllCreatures
+        );
+        if !trap.armed
+            || trap.blueprint
+            || trap.hidden
+            || trap.health <= 0
+            || !hits_enemies
+            || !self.shot_is_enemy(flight.owner_id, trap.owner_id)
+        {
+            return false;
+        }
+        let Some(point) = trap.point else {
+            return false;
+        };
+        shot_touches(
+            position,
+            shot.radius,
+            [f32::from(point.0), super::FLOOR_HEIGHT, f32::from(point.1)],
+            0.0,
+            0.0,
+        )
     }
 
     fn shot_is_hit(
@@ -1138,61 +1318,42 @@ impl World {
         })
     }
 
-    /// Попадание в воду/лаву по флагам `HIT_WATER`/`HIT_LAVA`; возвращает id
-    /// дочернего выстрела (0 — без него), если выстрел вошёл в такой тайл.
-    fn shot_terrain_hit(
-        &self,
-        kwd: &KwdFile,
-        shot: &Shot,
-        flight: &WorldShot,
-        position: [f32; 3],
-    ) -> Option<u8> {
-        let from = position_tile([flight.position[0], flight.position[2]]);
-        let to = position_tile([position[0], position[2]]);
-        if from == to {
-            return None;
-        }
-        let point = to?;
-        let tile = self.tile(point.0, point.1)?;
-        let flags = self.terrain(kwd, tile).map_or(0, |terrain| terrain.flags);
-        if flags & terrain_flag::WATER != 0
-            && shot.shot_process_flags & shot_process_flag::HIT_WATER != 0
-        {
-            return Some(shot.hit_water_shot_id);
-        }
-        if flags & terrain_flag::LAVA != 0
-            && shot.shot_process_flags & shot_process_flag::HIT_LAVA != 0
-        {
-            return Some(shot.hit_lava_shot_id);
-        }
-        None
-    }
-
     /// `ShotsController.hit` / `damage` (`HIT_THING`): урон `shot_data1`
     /// цели статическим `setDamage` (неуязвимость не спасает от
     /// мгновенного выстрела). Летящий выстрел неуязвимого не ранит и не
-    /// поджигает (`hit`), мгновенный — ранит всегда (`damage`).
+    /// поджигает (`hit`, урон только при `shot_data1 > 0`), мгновенный
+    /// (`damage`) применяет `setDamage` как есть — в том числе
+    /// неположительный, т.е. лечение. Ловушка-цель получает урон в свой
+    /// `health`, как площадной путь.
     fn shot_hit_thing_damage(
         &mut self,
         kwd: &KwdFile,
         shot: &Shot,
         flight: &WorldShot,
-        target: Option<WorldCreatureId>,
+        target: Option<ShotHitThing>,
         flying: bool,
     ) {
-        if shot.parsed_damage_type() != Some(ShotDamageType::HitThing)
-            || flight.shot_data1 <= 0
-        {
+        if shot.parsed_damage_type() != Some(ShotDamageType::HitThing) {
             return;
         }
-        if let Some(target) = target {
-            if flying {
-                if self.creatures[target.0].invulnerable.is_some() {
-                    return;
+        if flying && flight.shot_data1 <= 0 {
+            return;
+        }
+        match target {
+            Some(ShotHitThing::Creature(target)) => {
+                if flying {
+                    if self.creatures[target.0].invulnerable.is_some() {
+                        return;
+                    }
+                    self.shot_set_alight(kwd, shot, target);
                 }
-                self.shot_set_alight(kwd, shot, target);
+                self.creatures[target.0].add_damage(flight.shot_data1);
             }
-            self.creatures[target.0].add_damage(flight.shot_data1);
+            Some(ShotHitThing::Trap(index)) => {
+                let trap = &mut self.traps[index];
+                trap.health = (trap.health - flight.shot_data1).max(0);
+            }
+            None => {}
         }
     }
 
@@ -1268,6 +1429,10 @@ impl World {
 
     /// `damageFromOrigin`: урон убывает по мере расстояния от выстрела,
     /// обходя тайлы построчно; объекты/двери/ловушки тоже, кроме газов.
+    /// Порядок тайлов — Java `damageFromOrigin` (y внешний, x внутренний);
+    /// внутри тайла Java идёт одним lookup-списком, в порте коллекции
+    /// раздельные, поэтому порядок внутри тайла — creatures→objects→
+    /// doors→traps (суммарный порядок тайлов и затухание урона — точь-в-точь).
     fn shot_damage_from_origin(&mut self, kwd: &KwdFile, shot: &Shot, flight: &WorldShot) {
         let Some(tile) = position_tile([flight.position[0], flight.position[2]]) else {
             return;
@@ -1366,6 +1531,13 @@ impl World {
         }
         targets
     }
+}
+
+/// `WorldUtils.vectorToPoint` по одной координате: `Math.round`
+/// (половины — к `+∞`), как `movement::position_tile`, но знаковый
+/// результат для рамки `findThingHit` за пределами карты.
+fn shot_tile_round(value: f32) -> i32 {
+    (f64::from(value) + 0.5).floor() as i32
 }
 
 /// `ShotFlightRules.getSteps`: `min(16, (int)(length / 0.25) + 1)`, минимум 1.
@@ -1771,8 +1943,14 @@ mod tests {
 
         world.tick_health(&kwd, 3.0, 0.0);
         let creature = world.creature(friend).unwrap();
-        assert!(creature.armour.is_none());
+        // Снятие брони — `CreatureController.processTick` (такт ИИ, после
+        // `HealthSystem`/`InfernoSystem`): в самом `tick_health` броня
+        // ещё на месте, а урон уже прошёл вдвое.
+        assert!(creature.armour.is_some());
         assert_eq!(creature.health.unwrap().current, 50);
+        let mut rng = crate::navigation::JavaRandom::new(0);
+        world.tick_researcher(&kwd, friend, 3.0, 1.0 / 30.0, &mut rng);
+        assert!(world.creature(friend).unwrap().armour.is_none());
     }
 
     /// `INVUNERABLE`: положительный урон не проходит, лечение — проходит.
@@ -1945,7 +2123,13 @@ mod tests {
             world.creature(enemy).unwrap().ai_state,
             Some(crate::world::AiState::Chicken)
         );
+        // Ровно в срок курица ещё стоит: истечение строго после конца.
         world.tick_researcher(&kwd, enemy, 5.0, 0.25, &mut rng);
+        assert_eq!(
+            world.creature(enemy).unwrap().ai_state,
+            Some(crate::world::AiState::Chicken)
+        );
+        world.tick_researcher(&kwd, enemy, 5.25, 0.25, &mut rng);
         assert_eq!(
             world.creature(enemy).unwrap().ai_state,
             Some(crate::world::AiState::Idle)
@@ -1987,10 +2171,10 @@ mod tests {
         assert!(world.shots().is_empty());
     }
 
-    /// U28: вода и лава по флагам `HIT_WATER`/`HIT_LAVA` оставляют дочерний
-    /// выстрел и снимают летящий.
+    /// Вода и лава выстрел не убивают: `HIT_WATER`/`HIT_LAVA` в Java —
+    /// только эффекты вида, летящий выстрел пересекает такой тайл дальше.
     #[test]
-    fn shot_hits_water_and_lava_by_flags() {
+    fn shot_survives_water_and_lava_crossing() {
         let mut water = shot_definition(
             1,
             0,
@@ -2016,9 +2200,14 @@ mod tests {
             ],
         );
         world.add_shot(shot_at([0.1, 1.0, 0.0], [1.0, 0.0, 0.0], 5));
+        // Ход на тайл воды (террейн 3): выстрел жив и тот же.
         world.tick_shots(&kwd, 1.0 / 30.0);
         assert_eq!(world.shots().len(), 1);
-        assert_eq!(world.shots()[0].shot_id, 3);
+        assert_eq!(world.shots()[0].shot_id, 1);
+        assert_eq!(world.shots()[0].health, 5);
+        // И дальше, за воду.
+        world.tick_shots(&kwd, 1.0 / 30.0);
+        assert_eq!(world.shots()[0].shot_id, 1);
 
         let mut lava = shot_definition(
             1,
@@ -2047,7 +2236,194 @@ mod tests {
         world.add_shot(shot_at([0.1, 1.0, 0.0], [1.0, 0.0, 0.0], 5));
         world.tick_shots(&kwd, 1.0 / 30.0);
         assert_eq!(world.shots().len(), 1);
-        assert_eq!(world.shots()[0].shot_id, 4);
+        assert_eq!(world.shots()[0].shot_id, 1);
+    }
+
+    /// `fireShot`: выстрел существа летит при скорости > 0 без
+    /// `MOVE_TOWARDS_TARGET`, а выстрел ловушки тем же выстрелом — нет.
+    #[test]
+    fn creature_shot_flies_without_move_towards_target() {
+        let (kwd, mut world) = world_with(
+            5,
+            vec![1; 5],
+            vec![shot_definition(
+                1,
+                0,
+                0,
+                5,
+                ShotDamageType::HitThing,
+                ShotCollideType::EnemyCreatures,
+            )],
+        );
+        let shooter = world.push_test_creature([0.0, 0.0], PLAYER, false, false);
+        let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+        assert!(world.fire_shot(
+            &kwd,
+            1,
+            10,
+            0,
+            PLAYER,
+            [0.0, 1.0, 0.0],
+            Some(enemy),
+            Some(ShotSource::Creature(shooter)),
+            0.0,
+        ));
+        assert_eq!(world.shots().len(), 1);
+
+        // Тот же выстрел от ловушки без MOVE_TOWARDS_TARGET не летит.
+        let (kwd, mut world) = world_with(
+            5,
+            vec![1; 5],
+            vec![shot_definition(
+                1,
+                0,
+                0,
+                5,
+                ShotDamageType::HitThing,
+                ShotCollideType::EnemyCreatures,
+            )],
+        );
+        let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+        assert!(!world.fire_shot(
+            &kwd,
+            1,
+            10,
+            0,
+            PLAYER,
+            [0.0, 1.0, 0.0],
+            Some(enemy),
+            Some(ShotSource::Trap(0)),
+            0.0,
+        ));
+        assert!(world.shots().is_empty());
+    }
+
+    /// `ShotSystem.isTrapHit`: летящий выстрел по врагам бьёт вооружённую
+    /// не-blueprint не-скрытую ловушку врага и эмитит `hitThing`-эффект.
+    #[test]
+    fn flying_shot_hits_armed_enemy_trap() {
+        let mut shot = shot_definition(
+            1,
+            shot_flag::DIE_WHEN_HIT_THING,
+            0,
+            5,
+            ShotDamageType::HitThing,
+            ShotCollideType::EnemyCreatures,
+        );
+        shot.hit_thing_effect_id = 42;
+        let (kwd, mut world) = world_with(5, vec![1; 5], vec![shot]);
+        world.traps.push(crate::world::WorldTrap {
+            trap_id: 1,
+            owner_id: ENEMY,
+            armed: true,
+            mana_generation: 0,
+            point: Some((2, 0)),
+            blueprint: false,
+            hidden: false,
+            health: 50,
+            max_health: 50,
+            health_gain: 0,
+            health_gain_time: None,
+            recharged_time: 0.0,
+            charge_start_time: None,
+            threat: 0,
+            threat_end_time: 0.0,
+        });
+
+        world.add_shot(shot_at([0.0, 1.0, 0.0], [0.5, 0.0, 0.0], 5));
+        for _ in 0..12 {
+            world.tick_shots(&kwd, 1.0 / 30.0);
+        }
+
+        assert_eq!(world.traps()[0].health, 40);
+        assert!(world.shots().is_empty());
+        let effects = world.take_generated_effects();
+        assert!(effects.iter().any(|effect| effect.effect_id == 42));
+    }
+
+    /// `CHICKEN` прерывает `CAST_SPELL` (и снимает отложенный каст):
+    /// курица не должна выстрелить уже превращённой.
+    #[test]
+    fn chicken_interrupts_caster_and_clears_pending_cast() {
+        let (kwd, mut world) = world_with(
+            5,
+            vec![1; 5],
+            vec![process_shot(ShotProcessType::Chicken)],
+        );
+        let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+        world.creatures[enemy.0].ai_state = Some(crate::world::AiState::CastSpell);
+        world.creatures[enemy.0].cast_pending = Some((9, enemy));
+
+        assert!(world.create_shot(&kwd, 1, 5, 0, PLAYER, [0.0, 1.0, 0.0], Some(enemy), None));
+        let creature = world.creature(enemy).unwrap();
+        assert_eq!(creature.ai_state, Some(crate::world::AiState::Chicken));
+        assert_eq!(creature.cast_pending, None);
+    }
+
+    /// `FREEZE` вселённое существо не берёт.
+    #[test]
+    fn freeze_skips_possessed_creature() {
+        let (kwd, mut world) = world_with(5, vec![1; 5], vec![process_shot(ShotProcessType::Freeze)]);
+        let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+        world.creatures[enemy.0].possessed_movement =
+            Some(super::super::creatures::PossessedMovement::new([0.0, 0.0], 0.0, 0.0));
+
+        assert!(world.create_shot(&kwd, 1, 5, 0, PLAYER, [0.0, 1.0, 0.0], Some(enemy), None));
+        assert!(world.creature(enemy).unwrap().frozen.is_none());
+    }
+
+    /// Мгновенный `HIT_THING` с неположительным уроном применяет
+    /// `setDamage` как есть — лечение проходит (летящий путь — нет).
+    #[test]
+    fn instant_negative_damage_heals_target() {
+        let (kwd, mut world) = world_with(
+            5,
+            vec![1; 5],
+            vec![shot_definition(
+                1,
+                0,
+                0,
+                5,
+                ShotDamageType::HitThing,
+                ShotCollideType::AllCreatures,
+            )],
+        );
+        let friend = world.push_test_creature([2.0, 0.0], PLAYER, false, false);
+        world.creatures[friend.0].health.as_mut().unwrap().current = 50;
+
+        assert!(world.create_shot(
+            &kwd,
+            1,
+            -20,
+            0,
+            PLAYER,
+            [0.0, 1.0, 0.0],
+            Some(friend),
+            None,
+        ));
+        world.tick_health(&kwd, 0.0, 0.0);
+        assert_eq!(world.creature(friend).unwrap().health.unwrap().current, 70);
+    }
+
+    /// `RAISE_DEAD`: новое существо наследует триггер прежнего тела.
+    #[test]
+    fn raise_dead_preserves_trigger_id() {
+        let (kwd, mut world) = world_with(
+            5,
+            vec![1; 5],
+            vec![process_shot(ShotProcessType::RaiseDead)],
+        );
+        let body = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+        world.creatures[body.0].condition = crate::world::CreatureCondition::Dead;
+        world.creatures[body.0].trigger_id = Some(7);
+
+        assert!(world.create_shot(&kwd, 1, 1, 0, PLAYER, [0.0, 1.0, 0.0], Some(body), None));
+        let raised: Vec<_> = world
+            .creatures()
+            .filter(|&(id, _)| id != body)
+            .collect();
+        assert_eq!(raised.len(), 1);
+        assert_eq!(raised[0].1.trigger_id, Some(7));
     }
 
     /// U28: `DIE_OVER_TIME` — истечение по тактам; на смерти остаётся

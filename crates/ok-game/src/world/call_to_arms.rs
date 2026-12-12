@@ -8,8 +8,8 @@
 //! существо получает `call_to_arms` и состояние `AiState::CallToArms`.
 //!
 //! Перенесено:
-//! - поиск заклинания по `shot_data1 == OBJECT_CALL_TO_ARMS_ID` и
-//!   `Shot.ProcessType.CREATE_OBJECT`;
+//! - заклинание Призыва к оружию по id 3, проверки каста — общие
+//!   (`check_keeper_spell_cast` в `spells.rs`);
 //! - подъём/замена знамени, время до содержания
 //!   (`mana_cost / mana_drain`), время взмаха по кадрам/фпс ресурса;
 //! - списание стоимости заклинания при сотворении;
@@ -33,19 +33,13 @@
 //! (`CALL_TO_ARMS_UNREACHABLE` публикуется из `call_to_arms_update`).
 
 use ok_assets::kwd::art::{ArtResource, ArtResourceData};
-use ok_assets::kwd::catalog2::{
-    KeeperSpell, KeeperSpellCastRule, KeeperSpellTargetRule,
-};
-use ok_assets::kwd::terrain::terrain_flag;
+use ok_assets::kwd::catalog2::KeeperSpell;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
 use super::combat::java_distance;
 use super::pay::misc_value;
-use super::{
-    AiState, CreatureCondition, GameEvent, GameEventType, World, WorldCreatureId,
-    NEUTRAL_PLAYER_ID,
-};
+use super::{AiState, CreatureCondition, GameEvent, GameEventType, World, WorldCreatureId};
 use crate::navigation::{room_accessible, JavaRandom, PathFinder, Point};
 
 /// `ObjectsController.OBJECT_CALL_TO_ARMS_ID`.
@@ -106,16 +100,11 @@ impl World {
         self.banners.get(id.0)?.as_ref()
     }
 
-    /// Порт `KeeperSpellCastValidator`: заклинание Призыва к оружию найдено
-    /// по `shot_data1` и процессу выстрела `CREATE_OBJECT`.
+    /// Заклинание Призыва к оружию — хранительское заклинание с id 3
+    /// (`SPELL_CALL_TO_ARMS` у ИИ хранителей; в данных уровня это то же
+    /// заклинание, чей выстрел создаёт объект знамени).
     pub fn call_to_arms_spell(kwd: &KwdFile) -> Option<&KeeperSpell> {
-        let shots = kwd.shots.as_ref()?;
-        kwd.keeper_spells.as_ref()?.values().find(|spell| {
-            spell.shot_data1 == i32::from(OBJECT_CALL_TO_ARMS_ID)
-                && shots
-                    .get(&spell.shot_type_id)
-                    .is_some_and(|shot| shot.process_type == 2)
-        })
+        kwd.keeper_spells.as_ref()?.get(&3)
     }
 
     /// Сотворение Призыва к оружию: проверка доступности заклинания, правил
@@ -133,37 +122,19 @@ impl World {
     ) -> Option<WorldBannerId> {
         let spell = Self::call_to_arms_spell(kwd)?;
         let spell_id = i16::from(spell.keeper_spell_id);
-        let tile = self.tile(position.0, position.1)?;
-        let keeper = self.keeper(owner_id)?;
 
-        // `PlayerSpellControl.getTypes().get(keeperSpell)` + `isDiscovered`.
-        let known = keeper
-            .available_spells()
-            .iter()
-            .find(|known| known.id() == spell_id)?;
-        if !known.is_discovered() {
-            return None;
-        }
-
-        // `KeeperSpellCost.getManaCost`: Призыв к оружию не CREATE_WORKER,
-        // поэтому цена — базовая `manaCost` (Create Imp — E13).
-        let cost = spell.mana_cost.max(0);
-        if !check_player_mana(keeper, cost)
-            || !check_cast_rule(kwd, tile, spell, keeper)
-            || !check_target_rule(spell)
-        {
-            return None;
-        }
-
-        // `KeeperSpellCastValidator.isRecharged` до списания маны.
-        let recharge_time = f64::from(spell.recharge_time);
-        let recharged = self
-            .mana
-            .spell_cast_time(owner_id, spell_id)
-            .is_none_or(|cast_time| now - cast_time >= recharge_time);
-        if !recharged {
-            return None;
-        }
+        // Общая проверка `castKeeperSpell` для заклинания id 3: открыто,
+        // мана (`KeeperSpellCost` без дополнительного зажима), правила
+        // каста/цели и перезарядка — одним путём со всеми заклинаниями.
+        let check = self.check_keeper_spell_cast(
+            kwd,
+            owner_id,
+            spell_id,
+            position,
+            super::spells::KeeperSpellTarget::NONE,
+            now,
+        ).ok()?;
+        let cost = check.mana_cost;
 
         // `PlayerManaControl.addMana(-manaCost)`.
         self.add_keeper_mana(owner_id, -cost);
@@ -515,49 +486,8 @@ impl World {
     }
 }
 
-/// `KeeperSpellCastValidator.checkPlayerMana`: `manaCost <= mana - mana_loose`.
-fn check_player_mana(keeper: &crate::keeper::Keeper, mana_cost: i32) -> bool {
-    mana_cost <= keeper.mana().wrapping_sub(keeper.mana_loose())
-}
-
-/// `KeeperSpellCastValidator.checkCastRule` (Java-строки 163+). Оригинал
-/// намеренно повторён вместе с ошибкой `OWN_AND_NEUTRAL_LAND`: там условие
-/// требует, чтобы владелец был одновременно и игроком, и нейтралом.
-fn check_cast_rule(
-    kwd: &KwdFile,
-    tile: &super::TileState,
-    spell: &KeeperSpell,
-    keeper: &crate::keeper::Keeper,
-) -> bool {
-    let solid = World::has_flag(kwd, tile.terrain_id, terrain_flag::SOLID);
-    let owner = tile.owner_id;
-    match spell.parsed_cast_rule() {
-        Some(KeeperSpellCastRule::None) => false,
-        Some(KeeperSpellCastRule::OwnLand) => !solid && i16::from(owner) == keeper.id(),
-        Some(KeeperSpellCastRule::OwnAndNeutralLand) => {
-            !solid && i16::from(owner) == keeper.id() && owner == NEUTRAL_PLAYER_ID
-        }
-        Some(KeeperSpellCastRule::EnemyLand) => !solid && keeper.is_enemy(i16::from(owner)),
-        Some(KeeperSpellCastRule::AnyLand) => !solid,
-        Some(KeeperSpellCastRule::Anywhere) | None => true,
-    }
-}
-
-/// `KeeperSpellCastValidator.checkTargetRule` без цели-существа: Призыв к
-/// оружию бросается на тайл, поэтому подходят только `ALL` и `LAND`.
-fn check_target_rule(spell: &KeeperSpell) -> bool {
-    match spell.parsed_target_rule() {
-        Some(KeeperSpellTargetRule::None) => false,
-        Some(KeeperSpellTargetRule::Land | KeeperSpellTargetRule::All) => true,
-        Some(
-            KeeperSpellTargetRule::OwnCreatures
-            | KeeperSpellTargetRule::EnemyCreatures
-            | KeeperSpellTargetRule::AllCreatures
-            | KeeperSpellTargetRule::Posession,
-        ) => false,
-        None => true,
-    }
-}
+// Проверки каста Призыва к оружию — общие `World::check_keeper_spell_cast`
+// из `spells.rs` (id заклинания 3); дублей правил здесь больше нет.
 
 fn resource_seconds(resource: Option<&ArtResource>) -> f64 {    match resource.map(|resource| &resource.data) {
         Some(ArtResourceData::AnimatingMesh { frames, fps, .. }) if *fps > 0 => {
@@ -642,9 +572,9 @@ mod tests {
 
         let mut spells = BTreeMap::new();
         spells.insert(
-            1,
+            3,
             KeeperSpell {
-                keeper_spell_id: 1,
+                keeper_spell_id: 3,
                 shot_data1: i32::from(OBJECT_CALL_TO_ARMS_ID),
                 shot_type_id: 1,
                 mana_cost: 100,
@@ -708,7 +638,7 @@ mod tests {
         let mut world = World::new(&kwd, &[3]).expect("world");
         if let Some(keeper) = world.research.keeper_mut(3) {
             keeper.set_mana(1000);
-            keeper.add_available_researchable(ResearchableEntity::player_spell(1, true));
+            keeper.add_available_researchable(ResearchableEntity::player_spell(3, true));
         }
         (world, kwd)
     }
@@ -776,8 +706,8 @@ mod tests {
         let (mut world, kwd) = world_with_banner_data();
         {
             let keeper = world.research.keeper_mut(3).expect("keeper");
-            assert!(keeper.remove_available_researchable(ResearchableType::Spell, 1));
-            let mut spell = ResearchableEntity::player_spell(1, true);
+            assert!(keeper.remove_available_researchable(ResearchableType::Spell, 3));
+            let mut spell = ResearchableEntity::player_spell(3, true);
             spell.set_upgraded(true);
             assert!(keeper.add_available_researchable(spell));
         }
@@ -887,8 +817,8 @@ mod tests {
         let (mut world, kwd) = world_with_banner_data();
         {
             let keeper = world.research.keeper_mut(3).expect("keeper");
-            assert!(keeper.remove_available_researchable(ResearchableType::Spell, 1));
-            assert!(keeper.add_available_researchable(ResearchableEntity::player_spell(1, false)));
+            assert!(keeper.remove_available_researchable(ResearchableType::Spell, 3));
+            assert!(keeper.add_available_researchable(ResearchableEntity::player_spell(3, false)));
         }
         assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_none());
         assert_eq!(world.keeper(3).unwrap().mana(), 1000);
@@ -917,7 +847,7 @@ mod tests {
     fn cast_rule_restricts_where_call_to_arms_can_be_cast() {
         let (mut world, mut kwd) = world_with_banner_data();
         let spells = kwd.keeper_spells.as_mut().expect("spells");
-        spells.get_mut(&1).unwrap().cast_rule = 1; // `OWN_LAND`
+        spells.get_mut(&3).unwrap().cast_rule = 1; // `OWN_LAND`
         world.tile_mut(2, 2).unwrap().owner_id = 4;
         assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_none());
         world.tile_mut(2, 2).unwrap().owner_id = 3;
@@ -925,7 +855,7 @@ mod tests {
 
         let (mut world, mut kwd) = world_with_banner_data();
         let spells = kwd.keeper_spells.as_mut().expect("spells");
-        spells.get_mut(&1).unwrap().cast_rule = 3; // `ENEMY_LAND`
+        spells.get_mut(&3).unwrap().cast_rule = 3; // `ENEMY_LAND`
         world.tile_mut(2, 2).unwrap().owner_id = 3;
         assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_none());
         world.tile_mut(2, 2).unwrap().owner_id = 4;
@@ -933,18 +863,18 @@ mod tests {
 
         let (mut world, mut kwd) = world_with_banner_data();
         let spells = kwd.keeper_spells.as_mut().expect("spells");
-        spells.get_mut(&1).unwrap().cast_rule = 4; // `ANY_LAND`
+        spells.get_mut(&3).unwrap().cast_rule = 4; // `ANY_LAND`
         kwd.terrain_tiles
             .as_mut()
             .unwrap()
-            .get_mut(&1)
+            .get_mut(&3)
             .unwrap()
             .flags |= ok_assets::kwd::terrain::terrain_flag::SOLID;
         assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_none());
 
         let (mut world, mut kwd) = world_with_banner_data();
         let spells = kwd.keeper_spells.as_mut().expect("spells");
-        spells.get_mut(&1).unwrap().cast_rule = 0; // `NONE`
+        spells.get_mut(&3).unwrap().cast_rule = 0; // `NONE`
         assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_none());
     }
 
@@ -955,7 +885,7 @@ mod tests {
         kwd.keeper_spells
             .as_mut()
             .unwrap()
-            .get_mut(&1)
+            .get_mut(&3)
             .unwrap()
             .target_rule = 0;
         assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_none());

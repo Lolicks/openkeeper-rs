@@ -118,6 +118,18 @@ fn distance(a: Point, b: Point) -> u32 {
     u32::from(a.0.abs_diff(b.0)) + u32::from(a.1.abs_diff(b.1))
 }
 
+/// Сколько золота существо оставляет себе из собранного жалованья
+/// (`CollectPay.executeTask`: половина, не больше `maxGold`). Нулевая
+/// вместимость у синтетических существ Java не ограничивает переносимое.
+fn clamp_kept_gold(current: i32, kept: i32, max_gold: i32) -> i32 {
+    let total = current + kept;
+    if max_gold > 0 {
+        total.min(max_gold)
+    } else {
+        total
+    }
+}
+
 /// Переменная уровня как `float` (`MiscVariable.getValue`), 0 без неё.
 pub(super) fn misc_value(kwd: &KwdFile, kind: MiscType) -> f64 {
     kwd.vars.variables.get(&kind.value()).map_or(0.0, |v| f64::from(v.value))
@@ -391,6 +403,9 @@ impl World {
                 (index, nearest.unwrap_or(i32::MAX as u32))
             })
             .collect();
+        // Порядок при равной дистанции: устойчивая сортировка сохраняет
+        // порядок реестра комнат (BTreeMap) — расхождение с HashMap в Java
+        // осознанно оставлено (L5, на суммы не влияет).
         rooms.sort_by_key(|&(_, nearest)| nearest);
         for (room, _) in rooms {
             let tiles: Vec<Point> = self.rooms[room as usize]
@@ -467,7 +482,9 @@ impl World {
         self.navigate_creature_to_work(kwd, id, center(work.tile), Some(position), Some(work.tile), time);
     }
 
-    /// `CollectPay.isValid`: полная сокровищница годится, как и любая.
+    /// `CollectPay.isValid`: полная сокровищница годится, как и любая;
+    /// `!room.isRemoved()` в порте — `!destroyed` (снятие инстанса ставит
+    /// флаг в `detach_gold_room`).
     fn pay_work_valid(&self, work: PayWork) -> bool {
         let room = &self.rooms[work.room as usize];
         !work.executed && room.owner_id == work.player && !room.destroyed
@@ -525,7 +542,7 @@ impl World {
                 skip_next_pay_day: false,
             });
             if collected > 1 {
-                creature.gold = (creature.gold + collected / 2).min(creature.max_gold);
+                creature.gold = clamp_kept_gold(creature.gold, collected / 2, creature.max_gold);
             }
         }
         if let Some(work) = self.creatures[id.0].pay_work.as_mut() {
@@ -828,6 +845,15 @@ mod tests {
         world.creatures[prisoner.0].creature_pay =
             Some(CreaturePay { unpaid: 0, attempts: 0, next_attempt_time: 0.0, skip_next_pay_day: true });
         assert_eq!(world.pay_day_cost(OWNER), 0);
+    }
+
+    /// L5: при нулевой вместимости собранное не обрезается в ноль.
+    #[test]
+    fn kept_gold_is_not_clamped_to_zero_capacity() {
+        assert_eq!(clamp_kept_gold(0, 25, 0), 25);
+        assert_eq!(clamp_kept_gold(10, 25, 0), 35);
+        assert_eq!(clamp_kept_gold(10, 25, 30), 30);
+        assert_eq!(clamp_kept_gold(10, 5, 30), 15);
     }
 
     /// `payDayNow`: выплата на следующем такте, дальше — по частоте;

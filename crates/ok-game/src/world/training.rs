@@ -11,9 +11,13 @@
 //! (`TrainingDummySystem`): удар раз в перезарядку ближнего боя,
 //! откат — первый дополнительный ресурс объекта на время его анимации.
 //!
-//! Не перенесено: тренировка по настенным целям (`getTrainingSpot` при
-//! готовой дальнобойной атаке — выстрелы существ по объектам), ветка
-//! TRAIN в любимых работах (выбирается только RESEARCH).
+//! Настенные цели (`TaskManager.getTrainingSpot`/`getShootingTile`, задача
+//! `Train` с `wallTarget`): готовое дальнобойное заклинание с вероятностью
+//! 1/2 выбирает настенную мишень вместо манекена, боец без заклинания —
+//! только если манекенов нет. Выстрел по мишени — минимальный: откат
+//! мишени и перезарядка заклинания (`castTrainingShot` без снаряда, см.
+//! `cast_training_shot_minimal`). Не перенесена ветка TRAIN в любимых
+//! работах (выбирается только RESEARCH).
 
 use std::collections::BTreeMap;
 
@@ -25,9 +29,11 @@ use ok_assets::kwd::KwdFile;
 use crate::movement::{position_tile, PlanePoint};
 use crate::navigation::{room_accessible, JavaRandom, PathFinder, Point};
 
+use ok_assets::kwd::catalog2::creature_spell_flag;
+
 use super::pay::misc_value;
 use super::research_work::AiState;
-use super::{World, WorldCreatureId};
+use super::{World, WorldCreatureId, WorldObjectId};
 
 #[cfg(test)]
 mod tests {
@@ -225,6 +231,136 @@ mod tests {
         world.tick_researcher(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
         assert!(world.creatures[id.0].train_work.is_none());
     }
+
+    /// H2: готовый дальнобойный боец (монета сида 42 — настенная мишень
+    /// первой) получает задачу на настенную цель и кастует в неё: откат
+    /// мишени срабатывает в первый такт исполнения.
+    #[test]
+    fn ranged_trainee_picks_wall_target_and_recoils_it() {
+        use ok_assets::kwd::catalog2::{creature_spell_flag, CreatureSpell as CatalogSpell};
+
+        use super::super::{CreatureSpellSlot, WorldObject};
+
+        let (mut kwd, mut world, id) = fixture();
+        kwd.creature_spells = Some(
+            [(
+                1,
+                CatalogSpell {
+                    creature_spell_id: 1,
+                    flags: creature_spell_flag::IS_ATTACKING,
+                    recharge_time: 2.0,
+                    ..CatalogSpell::default()
+                },
+            )]
+            .into(),
+        );
+        kwd.rooms_by_terrain_id
+            .as_mut()
+            .expect("rooms")
+            .get_mut(&7)
+            .expect("training def")
+            .objects[3] = 31;
+        kwd.objects.as_mut().expect("objects").insert(
+            31,
+            GameObject {
+                additional_resources: vec![ArtResource {
+                    name: "wall-recoil".to_string(),
+                    flags: 0,
+                    type_raw: 6,
+                    r#type: Some(ArtResourceType::AnimatingMesh),
+                    sometimes_one: 0,
+                    start_af: None,
+                    end_af: None,
+                    unknown_n: None,
+                    data: ArtResourceData::AnimatingMesh {
+                        frames: 10,
+                        fps: 10,
+                        start_dist: 0,
+                        end_dist: 0,
+                    },
+                }],
+                ..GameObject::default()
+            },
+        );
+        let wall = world.push_object(WorldObject {
+            object_id: 31,
+            owner_id: 0,
+            position: [2.0, 0.0, 1.0],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+            decay: None,
+        });
+        world.creatures[id.0].spellbook = vec![CreatureSpellSlot {
+            spell_id: 1,
+            recharge_until: f64::NEG_INFINITY,
+        }];
+
+        let mut rng = JavaRandom::new(42);
+        assert!(world.try_assign_train(&kwd, id, 0.0, &mut rng));
+        let task = world.creatures[id.0].train_work.expect("train assigned");
+        assert_eq!(task.wall_target, Some(wall));
+        assert_eq!(task.dummy_tile, (2, 1));
+
+        world.creatures[id.0].pose.position = task.position;
+        world.creatures[id.0].stop_navigation();
+        world.creatures[id.0].ai_state = Some(AiState::Work);
+        world.tick_researcher(&kwd, id, 0.5, 1.0 / 30.0, &mut rng);
+        assert!(world.creatures[id.0].training_started);
+        assert_eq!(world.object(wall).expect("wall").additional_mesh, Some(0));
+    }
+
+    /// H3: точка делится, пока комната не полна задачами и начавшими;
+    /// полная комната третьего не принимает.
+    #[test]
+    fn trainees_share_dummy_until_room_fills() {
+        let (kwd, mut world, id) = fixture();
+        let mut rng = JavaRandom::new(42);
+        assert!(world.try_assign_train(&kwd, id, 0.0, &mut rng));
+        let second = world.spawn_creature(&kwd, 2, OWNER, [6.0, 5.0], 1).expect("spawn");
+        // Вместимость 2 (манекен + 1), задач 1, начавших 0 — общий манекен.
+        assert!(world.try_assign_train(&kwd, second, 0.0, &mut rng));
+        assert_eq!(world.creatures[second.0].train_work.expect("train").dummy_tile, (2, 2));
+
+        world.creatures[id.0].training_started = true;
+        world.creatures[second.0].training_started = true;
+        let third = world.spawn_creature(&kwd, 2, OWNER, [6.0, 5.0], 1).expect("spawn");
+        assert!(!world.try_assign_train(&kwd, third, 0.0, &mut rng));
+        assert!(world.creatures[third.0].train_work.is_none());
+    }
+
+    /// H3: не начавший тренировку в заполненной комнате невалиден.
+    #[test]
+    fn unstarted_trainee_is_invalid_in_full_room() {
+        let (kwd, mut world, id) = fixture();
+        let mut rng = JavaRandom::new(42);
+        assert!(world.try_assign_train(&kwd, id, 0.0, &mut rng));
+        let first = world.creatures[id.0].train_work.expect("train");
+        let second = world.spawn_creature(&kwd, 2, OWNER, [6.0, 5.0], 1).expect("spawn");
+        assert!(world.try_assign_train(&kwd, second, 0.0, &mut rng));
+        world.creatures[id.0].training_started = true;
+        world.creatures[second.0].training_started = true;
+
+        let third = world.spawn_creature(&kwd, 2, OWNER, [6.0, 5.0], 1).expect("spawn");
+        let task = TrainWork {
+            room_index: first.room_index,
+            dummy_tile: (2, 2),
+            wall_target: None,
+            capacity: first.capacity,
+            position: first.position,
+            elapsed: 0.0,
+            last_step: 0.0,
+            last_time: 0.0,
+            next_blow: None,
+        };
+        assert_eq!(task.capacity, 2);
+        assert!(!world.train_task_valid(&kwd, third, &task));
+    }
 }
 
 /// `CreatureDisturbanceSystem.TRAINING_ROOM_ID`.
@@ -235,9 +371,15 @@ const DISTANCE_FROM_DUMMY: f32 = 0x7FF as f32 / 4096.0;
 #[derive(Debug, Clone, Copy)]
 pub struct TrainWork {
     pub room_index: u32,
-    /// Тайл манекена (цель задачи).
+    /// Тайл манекена или настенной мишени (цель задачи).
     pub dummy_tile: Point,
-    /// Рабочая позиция у манекена (выбирается один раз при назначении).
+    /// Настенная мишень (`Train.wallTarget`), `None` у манекена пола.
+    pub wall_target: Option<WorldObjectId>,
+    /// Вместимость комнаты на момент назначения (`Storage.maxCapacity`
+    /// контроллера TRAINEE в Java заморожена конструктором).
+    pub capacity: i32,
+    /// Рабочая позиция у манекена (выбирается один раз при назначении);
+    /// у настенной мишени — тайл стрельбы (`Train.shootingTile`).
     pub position: PlanePoint,
     /// Непрерывное время исполнения у манекена (`executionDuration`).
     elapsed: f32,
@@ -275,8 +417,27 @@ impl World {
             .is_some_and(|r| r.room_id == TRAINING_ROOM_ID && r.owner_id == owner && !r.destroyed)
     }
 
+    /// `CreatureController.hasRangedAttackReady`: есть атакующее
+    /// заклинание, чья перезарядка истекла (`rechargeUntil < time`).
+    fn ranged_attack_ready(&self, kwd: &KwdFile, id: WorldCreatureId, time: f64) -> bool {
+        let Some(creature) = self.creatures.get(id.0) else {
+            return false;
+        };
+        creature.spellbook.iter().any(|slot| {
+            slot.recharge_until < time
+                && kwd
+                    .creature_spells
+                    .as_ref()
+                    .and_then(|spells| spells.get(&slot.spell_id))
+                    .is_some_and(|def| def.flags & creature_spell_flag::IS_ATTACKING != 0)
+        })
+    }
+
     /// `Train.isValid`: золото хранителя хватает на шаг, уровень ниже
-    /// потолка комнаты, комната цела.
+    /// потолка комнаты, комната цела; у настенной мишени — готовая
+    /// дальнобойная атака (после первого шага работы); комната,
+    /// заполнившаяся до прихода (`AbstractRoomTask.isValid` +
+    /// `isFullCapacity`), не начавшего тренировку не пускает.
     fn train_task_valid(&self, kwd: &KwdFile, id: WorldCreatureId, task: &TrainWork) -> bool {
         let creature = &self.creatures[id.0];
         if !self.valid_train_room(task.room_index, creature.owner_id) {
@@ -289,33 +450,99 @@ impl World {
         {
             return false;
         }
+        if task.wall_target.is_some()
+            && task.elapsed >= 1.0
+            && !self.ranged_attack_ready(kwd, id, self.game_time)
+        {
+            return false;
+        }
+        if !creature.training_started {
+            let capacity = if task.capacity > 0 {
+                task.capacity
+            } else {
+                self.training_spots(kwd, task.room_index).2
+            };
+            let started = self
+                .creatures
+                .iter()
+                .filter(|c| {
+                    c.training_started
+                        && c.train_work.is_some_and(|w| w.room_index == task.room_index)
+                })
+                .count() as i32;
+            if capacity > 0 && started >= capacity {
+                return false;
+            }
+        }
         let gold_ok = self
             .keeper(creature.owner_id)
             .map_or(false, |keeper| keeper.gold() >= training_cost(kwd));
         gold_ok && i32::from(creature.level) < training_max_level(kwd)
     }
 
-    /// Манекены комнаты (`RoomTraineeControl.getCoordinates` — только
-    /// мебель пола) и её вместимость (`furniture + 1`, если мебель есть).
-    fn training_spots(&self, kwd: &KwdFile, room_index: u32) -> (Vec<Point>, i32) {
+    /// Мебель комнаты (`RoomTraineeControl.getCoordinates` — пол и стены)
+    /// по отдельности и вместимость (`furniture + 1`, если мебель есть).
+    fn training_spots(&self, kwd: &KwdFile, room_index: u32) -> (Vec<Point>, Vec<Point>, i32) {
         let Some(room) = self.rooms.get(room_index as usize) else {
-            return (Vec::new(), 0);
+            return (Vec::new(), Vec::new(), 0);
         };
         let (floor, wall) = self.room_furniture_tiles(kwd, room);
         let furniture = floor.len() + wall.len();
         let capacity = if furniture > 0 { furniture as i32 + 1 } else { 0 };
-        (floor, capacity)
+        (floor, wall, capacity)
+    }
+
+    /// Настенная мебель на тайле комнаты (мишень — объект из `objects[3..6]`).
+    fn wall_furniture_at(&self, kwd: &KwdFile, room_index: u32, tile: Point) -> Option<WorldObjectId> {
+        let room = self.rooms.get(room_index as usize)?;
+        let def = kwd
+            .rooms_by_terrain_id
+            .as_ref()
+            .and_then(|rooms| rooms.get(&room.terrain_id))?;
+        let wall_ids: Vec<u8> = def.objects[3..6].iter().copied().filter(|&id| id != 0).collect();
+        self.objects()
+            .find(|(_, object)| {
+                wall_ids.contains(&object.object_id)
+                    && object.position[0].round() as i32 == i32::from(tile.0)
+                    && object.position[2].round() as i32 == i32::from(tile.1)
+            })
+            .map(|(id, _)| id)
+    }
+
+    /// `TaskManager.getShootingTile`: ближайший к существу тайл комнаты
+    /// без мебели, доступный с него. Проверка прямой видимости
+    /// (`hasLineOfSight` — приватный помощник `combat.rs`) не перенесена.
+    fn training_shooting_tile(
+        &self,
+        kwd: &KwdFile,
+        room_index: u32,
+        start: Point,
+    ) -> Option<Point> {
+        let room = self.rooms.get(room_index as usize)?;
+        let (floor, wall, _) = self.training_spots(kwd, room_index);
+        let mut furniture: Vec<Point> = floor;
+        furniture.extend(wall);
+        room.coordinates
+            .iter()
+            .copied()
+            .filter(|tile| {
+                !furniture.contains(tile) && room_accessible(self, kwd, None, *tile, room_index)
+            })
+            .min_by_key(|&tile| manhattan(start, tile))
     }
 
     /// Ближайший свободный (или общий) манекен ближайшей комнаты, как
-    /// `assignClosestRoomTask`: комнаты по возрастанию дистанции (при
-    /// равной — поздняя заменяет в `TreeMap`), пробуется один манекен.
+    /// `assignClosestRoomTask` + `getTrainingSpot`: комнаты по возрастанию
+    /// дистанции (при равной — поздняя заменяет в `TreeMap`), пробуется
+    /// один манекен. Возвращает комнату, тайл цели, настенную мишень
+    /// (`Some` у настенной цели) и тайл стрельбы для неё.
     fn closest_train_spot(
         &self,
         kwd: &KwdFile,
         id: WorldCreatureId,
-        _rng: &mut JavaRandom,
-    ) -> Option<(u32, Point)> {
+        time: f64,
+        rng: &mut JavaRandom,
+    ) -> Option<(u32, Point, Option<WorldObjectId>, Option<Point>)> {
         let creature = self.creature(id)?;
         let start = position_tile(creature.pose.position)?;
         let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
@@ -327,7 +554,7 @@ impl World {
             {
                 continue;
             }
-            let (_, capacity) = self.training_spots(kwd, index as u32);
+            let (_, _, capacity) = self.training_spots(kwd, index as u32);
             if capacity == 0 {
                 continue;
             }
@@ -335,32 +562,43 @@ impl World {
                 rooms.insert(nearest, index as u32);
             }
         }
+        // Готовность дальнобойной атаки нужна `getTrainingSpot` ниже.
+        let ranged = self.ranged_attack_ready(kwd, id, time);
         for index in rooms.into_values() {
-            let (dummies, capacity) = self.training_spots(kwd, index);
-            let spots: Vec<Point> = dummies
+            let (floor, wall, capacity) = self.training_spots(kwd, index);
+            let wall_set: std::collections::HashSet<Point> = wall.iter().copied().collect();
+            let mut spots = floor;
+            spots.extend(wall);
+            let spots: Vec<Point> = spots
                 .into_iter()
                 .filter(|&tile| room_accessible(self, kwd, None, tile, index))
                 .collect();
             if spots.is_empty() {
                 continue;
             }
+            // `taskPoints` в Java: все выданные задачи тренировки комнаты.
             let reserved: Vec<Point> = self
                 .creatures
                 .iter()
                 .filter_map(|c| c.train_work.filter(|w| w.room_index == index).map(|w| w.dummy_tile))
                 .collect();
+            // `getCurrentCapacity` контроллера: только начавшие (`addOccupant`
+            // в `executeTask` при первом исполнении у манекена).
             let occupants = self
                 .creatures
                 .iter()
-                .filter(|c| c.train_work.is_some_and(|w| w.room_index == index))
+                .filter(|c| {
+                    c.training_started
+                        && c.train_work.is_some_and(|w| w.room_index == index)
+                })
                 .count() as i32;
             let free: Vec<Point> = spots
                 .iter()
                 .copied()
                 .filter(|tile| !reserved.contains(tile))
                 .collect();
-            // Точка не делится, когда комната полна (занятые + занятые
-            // точками задачи), иначе выбирается из всех.
+            // Точка не делится, когда комната полна (задачи + начавшие),
+            // иначе выбирается из всех.
             let candidates = if !free.is_empty()
                 || reserved.len() as i32 + occupants >= capacity
             {
@@ -368,17 +606,40 @@ impl World {
             } else {
                 spots
             };
-            // `getTrainingSpot` без настенных целей: ближайший манекен.
-            let chosen = candidates.into_iter().min_by_key(|&tile| manhattan(start, tile))?;
-            if pathfinder.is_reachable(start, chosen) {
-                return Some((index, chosen));
+            // `getTrainingSpot`: дальнобойный готовый с вероятностью 1/2
+            // сначала смотрит настенные мишени, иначе — манекены пола;
+            // без подходящей при готовности — любая ближайшая.
+            let wall_first = ranged && rng.next_boolean();
+            let mut chosen = candidates
+                .iter()
+                .copied()
+                .filter(|tile| wall_set.contains(tile) == wall_first)
+                .min_by_key(|&tile| manhattan(start, tile));
+            if chosen.is_none() && ranged {
+                chosen = candidates.iter().copied().min_by_key(|&tile| manhattan(start, tile));
+            }
+            let Some(chosen) = chosen else {
+                continue;
+            };
+            if wall_set.contains(&chosen) {
+                let Some(wall_target) = self.wall_furniture_at(kwd, index, chosen) else {
+                    continue;
+                };
+                let Some(shooting) = self.training_shooting_tile(kwd, index, start) else {
+                    continue;
+                };
+                if pathfinder.is_reachable(start, chosen) {
+                    return Some((index, chosen, Some(wall_target), Some(shooting)));
+                }
+            } else if pathfinder.is_reachable(start, chosen) {
+                return Some((index, chosen, None, None));
             }
         }
         None
     }
 
     /// `assignTask(TRAIN)` из `findWork`: после любимых работ и гнева
-    /// без работы. Настенные цели не выбираются (см. шапку файла).
+    /// без работы; настенные цели выбирает `getTrainingSpot`.
     pub(super) fn try_assign_train(
         &mut self,
         kwd: &KwdFile,
@@ -394,19 +655,27 @@ impl World {
         if !gold_ok || i32::from(creature.level) >= training_max_level(kwd) {
             return false;
         }
-        let Some((room_index, dummy_tile)) = self.closest_train_spot(kwd, id, rng) else {
+        let Some((room_index, dummy_tile, wall_target, shooting_tile)) =
+            self.closest_train_spot(kwd, id, time, rng)
+        else {
             if self.room_type_count(owner, 7) == 0 {
                 self.publish_room_wanted(owner, super::keeper_ai::WANTED_TRAINEE);
             }
             return false;
         };
-        // `Train.getWorkPosition`: случайный угол, один раз на задачу.
-        let angle = rng.next_float() * std::f32::consts::TAU;
-        let origin = center(dummy_tile);
-        let position = [
-            origin[0] + angle.cos() * DISTANCE_FROM_DUMMY,
-            origin[1] + angle.sin() * DISTANCE_FROM_DUMMY,
-        ];
+        // `Train.getWorkPosition`: у настенной мишени — тайл стрельбы;
+        // у манекена — случайный угол, один раз на задачу.
+        let position = if let Some(shooting) = shooting_tile {
+            center(shooting)
+        } else {
+            let angle = rng.next_float() * std::f32::consts::TAU;
+            let origin = center(dummy_tile);
+            [
+                origin[0] + angle.cos() * DISTANCE_FROM_DUMMY,
+                origin[1] + angle.sin() * DISTANCE_FROM_DUMMY,
+            ]
+        };
+        let capacity = self.training_spots(kwd, room_index).2;
         let creature = &mut self.creatures[id.0];
         creature.research_work = None;
         creature.manufacture_work = None;
@@ -423,6 +692,8 @@ impl World {
         creature.train_work = Some(TrainWork {
             room_index,
             dummy_tile,
+            wall_target,
+            capacity,
             position,
             elapsed: 0.0,
             last_step: 0.0,
@@ -458,6 +729,10 @@ impl World {
         if at_target {
             task.elapsed += dt;
             self.creatures[id.0].training_started = true;
+            // `Train.executeTask` с настенной мишенью: каст при готовности.
+            if let Some(wall_target) = task.wall_target {
+                self.cast_training_shot_minimal(kwd, id, wall_target, time);
+            }
             if task.elapsed - task.last_step >= 1.0 {
                 task.last_step += 1.0;
                 let owner = self.creatures[id.0].owner_id;
@@ -481,17 +756,99 @@ impl World {
         }
     }
 
+    /// Минимальный `CreatureController.castTrainingShot`: первое готовое
+    /// атакующее заклинание уходит в перезарядку (`recharge/0.8`), мишень
+    /// получает откат. Снаряд не создаётся: выстрел существа в порте
+    /// целится только в существо (`creature_cast_attack_spell`), урона
+    /// настенной мебели выстрелы тренировки не наносят.
+    fn cast_training_shot_minimal(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        wall_target: WorldObjectId,
+        time: f64,
+    ) {
+        let ready = self.creatures[id.0].spellbook.iter().position(|slot| {
+            slot.recharge_until < time
+                && kwd
+                    .creature_spells
+                    .as_ref()
+                    .and_then(|spells| spells.get(&slot.spell_id))
+                    .is_some_and(|def| def.flags & creature_spell_flag::IS_ATTACKING != 0)
+        });
+        let Some(slot_index) = ready else {
+            return;
+        };
+        let spell_id = self.creatures[id.0].spellbook[slot_index].spell_id;
+        let recharge = kwd
+            .creature_spells
+            .as_ref()
+            .and_then(|spells| spells.get(&spell_id))
+            .map_or(0.0, |def| f64::from(def.recharge_time));
+        self.creatures[id.0].spellbook[slot_index].recharge_until = time + recharge / 0.8;
+        self.trigger_dummy_recoil(kwd, wall_target, time);
+    }
+
+    /// Откат объекта (`TrainingDummySystem.hitDummy`): только если у
+    /// объекта есть откат — первый дополнительный ресурс-анимация.
+    fn trigger_dummy_recoil(&mut self, kwd: &KwdFile, object_id: WorldObjectId, time: f64) {
+        let Some(object) = self.object(object_id) else {
+            return;
+        };
+        let duration = kwd
+            .objects
+            .as_ref()
+            .and_then(|objects| objects.get(&object.object_id))
+            .and_then(|object_def| object_def.additional_resources.first())
+            .and_then(|recoil| match &recoil.data {
+                ArtResourceData::AnimatingMesh { frames, fps, .. }
+                    if recoil.r#type == Some(ArtResourceType::AnimatingMesh) && *fps > 0 =>
+                {
+                    Some(f64::from(*frames) / f64::from(*fps))
+                }
+                _ => None,
+            });
+        let Some(duration) = duration else {
+            return;
+        };
+        if let Some(object) = self.objects.get_mut(object_id.0).and_then(Option::as_mut) {
+            object.additional_mesh = Some(0);
+        }
+        self.dummy_recoils.insert(object_id, time + duration);
+    }
+
     /// Порт `TrainingDummySystem.processTick`: удары по манекену раз в
     /// перезарядку и откат-feedback (`additional_mesh = 0` на время
     /// анимации первого дополнительного ресурса).
     pub(super) fn tick_training_dummy(&mut self, kwd: &KwdFile, time: f64) {
-        // Замахи тренирующихся.
+        // Замахи тренирующихся. Java `swing` идёт только при виде
+        // MELEE_ATTACK; в порте вида нет — его эквивалент для задачи
+        // TRAIN — `training_started` в состоянии WORK (рендер выбирает
+        // MELEE_ATTACK по нему же). Прерванный замах сбрасывает
+        // `next_blow`, как снятие `TrainingBlow` в Java.
         let mut hits: Vec<Point> = Vec::new();
         for index in 0..self.creatures.len() {
             let creature = &self.creatures[index];
-            let Some(mut task) = creature.train_work.filter(|_| creature.training_started) else {
+            let Some(mut task) = creature.train_work else {
                 continue;
             };
+            let swinging = creature.training_started
+                && matches!(
+                    creature.ai_state,
+                    Some(AiState::Work | AiState::MeleeAttack)
+                );
+            if !swinging {
+                if task.next_blow.is_some() {
+                    task.next_blow = None;
+                    self.creatures[index].train_work = Some(task);
+                }
+                continue;
+            }
+            // По настенной мишени тренировка — каст, а не замах (Java
+            // `hitDummy` смотрит только мебель пола на тайле цели).
+            if task.wall_target.is_some() {
+                continue;
+            }
             let Some(def) = kwd
                 .creatures
                 .as_ref()
@@ -567,25 +924,9 @@ impl World {
             .map(|(id, _)| id)
             .collect();
         for object_id in targets {
-            let Some(object) = self.objects.get_mut(object_id.0).and_then(Option::as_mut) else {
-                continue;
-            };
-            let duration = kwd
-                .objects
-                .as_ref()
-                .and_then(|objects| objects.get(&object.object_id))
-                .and_then(|object_def| object_def.additional_resources.first())
-                .and_then(|recoil| match &recoil.data {
-                    ArtResourceData::AnimatingMesh { frames, fps, .. }
-                        if recoil.r#type == Some(ArtResourceType::AnimatingMesh) && *fps > 0 =>
-                    {
-                        Some(f64::from(*frames) / f64::from(*fps))
-                    }
-                    _ => None,
-                })
-                .unwrap_or(0.0);
-            object.additional_mesh = Some(0);
-            self.dummy_recoils.insert(object_id, time + duration);
+            // Без анимации отката `additional_mesh` не ставится (Java:
+            // `getRecoil(...) == null` — мебель пропускается).
+            self.trigger_dummy_recoil(kwd, object_id, time);
         }
     }
 }

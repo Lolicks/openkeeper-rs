@@ -52,9 +52,9 @@ use ok_game::tile_selection::{
     FLASH_OVERLAY, TAG_TINT,
 };
 use ok_game::world::{
-    has_room_walls, CreatureCondition, GameResult, WallDirection, WorldCreatureId, WorldDoorId,
-    WorldObject, WorldObjectId, FLOOR_HEIGHT, OBJECT_PLUG_ID, OBJECT_PRISON_DOORBAR_ID,
-    OBJECT_PRISON_DOOR_ID, TOP_HEIGHT,
+    has_room_walls, CreatureCondition, GameResult, ObjectInteractOutcome, WallDirection,
+    WorldCreatureId, WorldDoorId, WorldObject, WorldObjectId, FLOOR_HEIGHT, OBJECT_PLUG_ID,
+    OBJECT_PRISON_DOORBAR_ID, OBJECT_PRISON_DOOR_ID, TOP_HEIGHT,
 };
 use ok_audio::{AudioEngine, Position, Volumes};
 
@@ -94,6 +94,19 @@ pub(crate) const TAG_BLUE: u32 = 0xff3f40ff;
 /// допустимости сброса на тайл (RED — невалидно).
 fn selection_valid(has_hand_item: bool, target_ok: bool) -> bool {
     !has_hand_item || target_ok
+}
+
+/// Значение по умолчанию `MAX_NUMBER_OF_THINGS_IN_HAND`
+/// (`Variable.java:412`, `// value=64`): уровень без этой переменной
+/// (или с нулём) всё равно даёт руку на 64 предмета.
+const DEFAULT_MAX_THINGS_IN_HAND: usize = 64;
+
+/// Максимум руки по переменной уровня: ноль/минус — дефолт Java.
+fn hand_max_from_level_var(level_var: i32) -> usize {
+    usize::try_from(level_var)
+        .ok()
+        .filter(|&max| max > 0)
+        .unwrap_or(DEFAULT_MAX_THINGS_IN_HAND)
 }
 
 /// Порт конструктора `TerrainDeformer`: поле собирается из terrain тайлов и
@@ -5018,13 +5031,21 @@ impl App {
         };
         match target {
             HoverTarget::Creature(id) => world.creature(id).is_some_and(|creature| {
-                self.kwd
-                    .creatures
-                    .as_ref()
-                    .and_then(|creatures| creatures.get(&creature.creature_id))
-                    .is_some_and(|definition| {
-                        definition.flags & creature_flag::CAN_BE_PICKED_UP != 0
-                    })
+                // `EntityPickupValidator.isValidOwner`: контролёр
+                // (`controlId`, у пленника — держатель) или герой-tool
+                // для любого хранителя; `Turncoat` не поднимается.
+                let owner_ok = creature.control_id() == LOCAL_PLAYER
+                    || (creature.is_tool() && LOCAL_PLAYER >= KEEPER1_ID as u8);
+                owner_ok
+                    && creature.turncoat().is_none()
+                    && self
+                        .kwd
+                        .creatures
+                        .as_ref()
+                        .and_then(|creatures| creatures.get(&creature.creature_id))
+                        .is_some_and(|definition| {
+                            definition.flags & creature_flag::CAN_BE_PICKED_UP != 0
+                        })
             }),
             HoverTarget::Object(id) => world.object(id).is_some_and(|object| {
                 let definition = self
@@ -5088,7 +5109,10 @@ impl App {
         }
     }
 
-    /// ЛКМ: поднять наведённую сущность, иначе шлепок/`interact` (U12).
+    /// ЛКМ: поднять наведённую сущность. Шлёпок по существу — только
+    /// ПКМ (`PlayerInteractionState`: ЛКМ-`interact` у существа —
+    /// view-операция без серверного шлёпка), поэтому ветка
+    /// `isInteractable` для ЛКМ здесь — no-op.
     fn pickup_or_interact_hovered(&mut self, target: HoverTarget) -> bool {
         if self.target_is_pickable(target) {
             if self.hand_is_full() {
@@ -5101,41 +5125,24 @@ impl App {
             let _ = self.pickup_hovered(target);
             return true;
         }
-        if self.target_is_interactable(target) {
-            // Минимальный U12: шлепок по наведённому существу. Полный
-            // `IEntityViewControl.interact` (двери/ловушки/объекты) — TODO.
-            if let HoverTarget::Creature(id) = target {
-                if self
-                    .world
-                    .as_mut()
-                    .is_some_and(|world| world.slap_creature_by(id, LOCAL_PLAYER))
-                {
-                    self.reaction = Some((CursorKind::Slap, Instant::now()));
-                    return true;
-                }
-            }
-            return false;
-        }
         false
     }
 
     /// Максимум руки: `PlayerHandControl(maxQueueSize)`, где размер —
     /// `MiscType.MAX_NUMBER_OF_THINGS_IN_HAND` уровня.
     fn hand_max(&self) -> usize {
-        self.world
-            .as_ref()
-            .map(|world| {
-                usize::try_from(world.level_variable(MiscType::MaxNumberOfThingsInHand.value()))
-                    .unwrap_or(0)
-            })
-            .unwrap_or(0)
+        let level_var = self.world.as_ref().map_or(0, |world| {
+            world.level_variable(MiscType::MaxNumberOfThingsInHand.value())
+        });
+        hand_max_from_level_var(level_var)
     }
 
     fn hand_is_full(&self) -> bool {
         self.hand.is_full(self.hand_max())
     }
 
-    /// Поднять наведённый предмет/существо в руку (мир проверяет
+    /// Поднять наведённый предмет/существо в руку — ровно наведённую
+    /// сущность по id (мир проверяет
     /// `GameWorldController.canPickUpEntity`).
     fn pickup_hovered(&mut self, target: HoverTarget) -> bool {
         let max = self.hand_max();
@@ -5143,31 +5150,20 @@ impl App {
         let Some(world) = &mut self.world else { return false };
         let picked = match target {
             HoverTarget::Creature(id) => {
-                let Some(creature) = world.creature(id) else {
+                let Some(taken) = world.take_hand_creature_by_id(LOCAL_PLAYER, id) else {
                     return false;
                 };
-                let Some(tile) = ok_game::movement::position_tile(creature.pose.position) else {
-                    return false;
-                };
-                let Some(taken) = world.take_hand_creature_at(tile, LOCAL_PLAYER) else {
-                    return false;
-                };
-                // Мир ищет первое подходящее существо на тайле; под курсором
-                // оно и должно быть. Вернуть чужое нельзя — оно уже помечено
-                // ручным, поэтому оставляем взятое.
-                let _ = taken != id;
                 self.hand.push(HandItem::Creature(taken), max)
             }
             HoverTarget::Object(id) => {
-                let Some(object) = world.object(id) else {
+                // Перехват клика (спецпредмет/мебель/индикатор) —
+                // объект в руку не уходит.
+                if world.interact_object_by_id(&kwd, LOCAL_PLAYER, id)
+                    != ObjectInteractOutcome::None
+                {
                     return false;
-                };
-                let Some(tile) =
-                    ok_game::movement::position_tile([object.position[0], object.position[2]])
-                else {
-                    return false;
-                };
-                let Some(object) = world.take_hand_object_at(&kwd, tile) else {
+                }
+                let Some(object) = world.take_hand_object_by_id(LOCAL_PLAYER, id) else {
                     return false;
                 };
                 self.hand.push(HandItem::Object(object), max)
@@ -5194,18 +5190,18 @@ impl App {
         if map_point(world, point).is_none() {
             return PointedCursorState::default();
         }
-        // `PlayerInteractionState:561-569`: `isTaggable` для исследованной
-        // земли — флаг `Terrain.TAGGABLE` (`isHighlightable` в
-        // `FogOfWarController:573-581`).
+        // `PlayerInteractionState:561-569`: `isTaggable` — порт
+        // `FogOfWarController.isHighlightable`: неисследованный тайл
+        // выделяем, исследованный — только с флагом `Terrain.TAGGABLE`.
         let taggable = world.is_taggable(&self.kwd, point);
-        // `PlayerInteractionState:429-431`: POINTER, если наведённая
-        // сущность `isPickable` или `isInteractable` (у последней ещё
-        // `controlId == player`). `isTaggable` сбрасывает interactiveControl
-        // (`:399-402`), поэтому при taggable указатель не нужен.
+        // `PlayerInteractionState:399-402,429-431`: при taggable (или
+        // неисследованном тайле) `interactiveControl` сброшен — указатель
+        // не нужен; иначе POINTER по `isPickable`/`isInteractable`.
         let hovered = self.hovered_entity();
-        let own_interactive = hovered.is_some_and(|target| {
-            self.target_is_pickable(target) || self.target_is_interactable(target)
-        });
+        let own_interactive = !taggable
+            && hovered.is_some_and(|target| {
+                self.target_is_pickable(target) || self.target_is_interactable(target)
+            });
         PointedCursorState {
             taggable,
             own_interactive,
@@ -5279,19 +5275,45 @@ impl App {
             return;
         }
 
-        // Java: `interactiveControl != null && interactiveControl.isSlappable`.
-        // При `isTaggable` `interactiveControl` уже сброшен (`:399-402`).
+        // Java: `interactiveControl != null && interactiveControl.isSlappable`,
+        // иначе `isInteractable` -> `interact`. При `isTaggable`
+        // (включая неисследованный тайл) `interactiveControl` сброшен
+        // (`:399-402`).
         if !self.taggable_at_pointer() {
-            if let Some(HoverTarget::Creature(id)) = self.hovered_entity() {
-                if self
-                    .world
-                    .as_mut()
-                    .is_some_and(|world| world.slap_creature_by(id, LOCAL_PLAYER))
-                {
-                    // Одноразовая анимация Slap.png (15 кадров).
-                    self.reaction = Some((CursorKind::Slap, Instant::now()));
-                    return;
+            match self.hovered_entity() {
+                Some(HoverTarget::Creature(id)) => {
+                    if self
+                        .world
+                        .as_mut()
+                        .is_some_and(|world| world.slap_creature_by(id, LOCAL_PLAYER))
+                    {
+                        // Одноразовая анимация Slap.png (15 кадров).
+                        self.reaction = Some((CursorKind::Slap, Instant::now()));
+                        return;
+                    }
                 }
+                Some(HoverTarget::Object(id)) => {
+                    let kwd = self.kwd.clone();
+                    if self.world.as_mut().is_some_and(|world| {
+                        world.slap_object(&kwd, id, LOCAL_PLAYER)
+                    }) {
+                        self.reaction = Some((CursorKind::Slap, Instant::now()));
+                        return;
+                    }
+                }
+                Some(HoverTarget::Door(id)) => {
+                    // Пустая рука + дверь: `interact` переключает замок
+                    // (`toggle_door_lock` сам проверяет владельца и
+                    // чертёж); курсор не меняем.
+                    if self
+                        .world
+                        .as_mut()
+                        .is_some_and(|world| world.toggle_door_lock(id, LOCAL_PLAYER))
+                    {
+                        return;
+                    }
+                }
+                _ => {}
             }
         }
         self.tag_drag.cancel();
@@ -6143,6 +6165,14 @@ mod tests {
         let mut zero: HandStack<u32> = HandStack::default();
         assert!(zero.is_full(0));
         assert!(!zero.push(1, 0));
+    }
+
+    #[test]
+    fn hand_max_falls_back_to_java_default() {
+        // `Variable.MAX_NUMBER_OF_THINGS_IN_HAND` // value=64.
+        assert_eq!(hand_max_from_level_var(0), 64);
+        assert_eq!(hand_max_from_level_var(-3), 64);
+        assert_eq!(hand_max_from_level_var(7), 7);
     }
 
     #[test]

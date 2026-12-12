@@ -173,6 +173,12 @@ impl World {
         // GameLoopManager: PlayerManufactureSystem идёт перед
         // CreatureSpawnSystem; заказы нужны существам в этом же такте.
         self.tick_manufacture(kwd, tpf);
+        // GameLoopManager: KeeperAiSystem идёт после GameController и
+        // перед CreatureSpawnSystem (строки 163-170 списка), до
+        // ManaCalculatorLogic и такта существ. Визуальные эффекты такта
+        // (`tick_on_fire`/`tick_special_idle` внутри `tick_keeper_ai`)
+        // едут вместе с вызовом — у них нет своего слота здесь.
+        self.tick_keeper_ai(kwd, rng);
         // GameLoopManager: CreatureSpawnSystem идёт перед ChickenSpawnSystem.
         self.tick_creature_spawn(kwd, rng);
         // GameLoopManager: ChickenSpawnSystem идёт до CreatureAiSystem
@@ -207,9 +213,6 @@ impl World {
         self.tick_battles(time);
         // GameLoopManager: SpinSystem после BattleSystem.
         self.tick_spin();
-        // GameLoopManager: KeeperAiSystem после SpellSystem/ShotSystem
-        // по списку систем; здесь — после битв и вращения.
-        self.tick_keeper_ai(kwd, rng);
         // GameLoopManager: LooseObjectSystem после ChickenAiSystem, до TaskManager
         self.tick_loose_objects(kwd);
         // GameLoopManager: HaulingSystem сразу после LooseObjectSystem.
@@ -273,6 +276,16 @@ impl World {
         tpf: f32,
         rng: &mut JavaRandom,
     ) {
+        // `CreatureController.processTick`: снятие истёкшего `Armour`.
+        // В такте это после `HealthSystem` и `InfernoSystem` (цикл
+        // существ в `tick_level_logic` идёт позже них), поэтому броня
+        // ещё действует против урона и адского огня этого такта.
+        if self.creatures[id.0]
+            .armour
+            .is_some_and(|end| end <= time)
+        {
+            self.creatures[id.0].armour = None;
+        }
         let creature = &self.creatures[id.0];
         if creature.worker {
             return;
@@ -615,7 +628,7 @@ impl World {
     /// `CHICKEN.update`: по истечении срока — обратно в себя (`IDLE`);
     /// пока стоит — клюёт землю (случайная точка поблизости).
     fn chicken_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
-        let expired = self.creatures[id.0].chicken_end.is_some_and(|end| time >= end);
+        let expired = self.creatures[id.0].chicken_end.is_some_and(|end| time > end);
         if expired {
             self.creatures[id.0].chicken_end = None;
             self.change_state(kwd, id, def, AiState::Idle, time, rng);

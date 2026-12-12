@@ -9,13 +9,15 @@
 //! GPL-3.0-or-later). Цель-Сердце — `getTargetWhileAttackingHeart` и
 //! `DungeonHeartTarget` (атака вражеского Сердца с тайлов его комнаты).
 //!
-//! Не перенесены: заклинания и выстрелы существ
-//! (`castCorpseSpell`, `castSupportSpell`, `CAST_SPELL`, дальние атакующие в
-//! `hasRoomForAttacker`), невидимость, пленники (тюрьма, пытки,
-//! Арена, в том числе её поправки урона), курица из заклинания, Призыв к
-//! оружию (без флага существо всегда «рядом» с ним), отступление героя в
-//! Логово героев, бегство рабочих, удар вселённым существом и неуязвимость
-//! (`Invulnerable`). Событие `MELEE_HIT` публикуется в `releaseMeleeHit`.
+//! Заклинания по трупам (`castCorpseSpell`) и поддержке — в
+//! `creature_spells.rs`, дальние атакующие учтены в `hasRoomForAttacker`.
+//! Пленники, пытаемые, бойцы Арены и курицы-заклинания угрозой не считаются
+//! (`isThreat`/`isCaptive`/`isChicken`), а поправки урона Арены применяются
+//! в `releaseMeleeHit` (`getCombatPitDamage`). Не перенесены: невидимость,
+//! Призыв к оружию (без флага существо всегда «рядом» с ним), отступление
+//! героя в Логово героев, бегство рабочих, удар вселённым существом и
+//! неуязвимость (`Invulnerable`). Событие `MELEE_HIT` публикуется в
+//! `releaseMeleeHit`.
 //!
 //! Набор `getSensedEntities` в Java — `HashSet` по `EntityId`; здесь
 //! сущности идут по порядку индекса `PositionSystem` (существа по номеру,
@@ -25,6 +27,7 @@
 //! меняются.
 
 use ok_assets::kwd::art::{art_resource_flag, ArtResourceData};
+use ok_assets::kwd::catalog2::creature_spell_flag;
 use ok_assets::kwd::creatures::{animation_type, creature_flag, Creature};
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
@@ -41,6 +44,14 @@ use crate::navigation::{JavaRandom, PathFinder, Point};
 
 /// `CombatRules.MAX_MELEE_ATTACKERS`.
 const MAX_MELEE_ATTACKERS: i32 = 8;
+/// `CombatRules.MAX_RANGED_ATTACKERS`.
+const MAX_RANGED_ATTACKERS: i32 = 8;
+/// Значение по умолчанию `COMBAT_PIT_MELEE_DAMAGE_MODIFIER_PERCENTAGE`
+/// (`Variable.java:503`): обычный урон бойца Арены.
+const DEFAULT_COMBAT_PIT_MELEE_DAMAGE_PERCENTAGE: i32 = 100;
+/// Значение по умолчанию `PIT_PERCENTAGE_DAMAGE_TAKEN_OF_NORMAL_COMBAT`
+/// (`Variable.java:516`): боец Арены берёт лишь эту долю урона.
+const DEFAULT_PIT_PERCENTAGE_DAMAGE_TAKEN: i32 = 20;
 /// `SCARED_OVER_THREAT_CHECKS`.
 const SCARED_OVER_THREAT_CHECKS: i32 = 3;
 /// `BACK_OFF_RANGE`.
@@ -151,6 +162,22 @@ fn can_be_hurt_by(attacker: &Creature, target: &Creature) -> bool {
         return false;
     }
     !target.has_flag(creature_flag::ONLY_ATTACKABLE_BY_HORNY) || attacker.has_flag(creature_flag::IS_HORNY)
+}
+
+/// `isCaptive`: в тюрьме, на пытках или боец Арены («своего рода плен»).
+fn is_captive_creature(creature: &WorldCreature) -> bool {
+    creature.imprisoned || creature.tortured_info.is_some() || creature.combat_pit_fighter
+}
+
+/// Курица-заклинание: срок `chicken_end` ещё не истёк.
+fn is_chicken_creature(creature: &WorldCreature, time: f64) -> bool {
+    creature.chicken_end.is_some_and(|end| time < end)
+}
+
+/// Переменная уровня в целых процентах или значение по умолчанию, когда её
+/// нет в KWD (`pay::misc_value` для отсутствующей переменной даёт 0).
+fn misc_percentage(kwd: &KwdFile, kind: MiscType, default: i32) -> i32 {
+    kwd.vars.variables.get(&kind.value()).map_or(default, |variable| variable.value as i32)
 }
 
 /// `FastMath.acos` для `float`.
@@ -419,9 +446,19 @@ impl World {
         }
     }
 
-    /// `isThreat`: пленников и кур-заклинаний в Rust нет.
+    /// `isThreat`: не недееспособна, не пленник/боец Арены и не курица.
+    /// У не-существа `isCaptive`/`isChicken` в Java всегда ложны.
     fn is_threat(&self, kwd: &KwdFile, entity: Sensed) -> bool {
-        !self.is_entity_incapacitated(kwd, entity)
+        if self.is_entity_incapacitated(kwd, entity) {
+            return false;
+        }
+        match entity {
+            Sensed::Creature(index) => {
+                let creature = &self.creatures[index];
+                !is_captive_creature(creature) && !is_chicken_creature(creature, self.game_time)
+            }
+            _ => true,
+        }
     }
 
     /// `getThreat`: компонент `Threat` у существ и ловушек. У ловушки он
@@ -540,8 +577,8 @@ impl World {
         dx * dx + dz * dz < NEAR_OWN_HEART_DISTANCE_SQUARED
     }
 
-    /// `shouldFleeOrAttack` без Арены, Призыва к оружию и заклинания
-    /// по трупам. Обращение нейтральной сущности (`checkSurroundings`)
+    /// `shouldFleeOrAttack` без Призыва к оружию. Обращение нейтральной
+    /// сущности (`checkSurroundings`)
     /// сбрасывает автомат самого существа в `IDLE`, но решение о бое и
     /// бегстве всё равно принимается.
     pub(super) fn should_flee_or_attack(
@@ -557,7 +594,10 @@ impl World {
         }
         let fighter = self.creatures[id.0].fighter;
         let mut in_heart = false;
-        if !self.creatures[id.0].fearless && self.is_threat_too_high(kwd, id, def) {
+        if !self.creatures[id.0].fearless
+            && !self.creatures[id.0].combat_pit_fighter
+            && self.is_threat_too_high(kwd, id, def)
+        {
             // Боец не бежит со своего целого Сердца; не-боец стоит на месте
             // у своего Сердца (`isNearOwnHeart`, радиус 13² тайлов).
             let near_heart = if fighter {
@@ -593,7 +633,8 @@ impl World {
                 return true;
             }
         }
-        false
+        // С бояться некого: заклинание по ближайшему трупу в дальности.
+        self.creature_cast_corpse_spell(kwd, id, def, time, rng)
     }
 
     /// `getDistanceToCreature`.
@@ -660,6 +701,7 @@ impl World {
             let enemy = Sensed::Creature(target.0);
             !(self.creatures[target.0].is_incapacitated()
                 || (self.is_fleeing(target) && !horny)
+                || is_captive_creature(&self.creatures[target.0])
                 || self.creatures[target.0].invisible.is_some()
                 || !self.is_enemy(kwd, id, enemy)
                 || self.is_unreachable(kwd, id, def, target))
@@ -867,10 +909,11 @@ impl World {
             if !(self.is_enemy(kwd, id, Sensed::Creature(other.0))
                 && !(self.creatures[other.0].is_incapacitated()
                     || self.is_fleeing(other)
+                    || is_captive_creature(&self.creatures[other.0])
                     || self.creatures[other.0].invisible.is_some()
                     || (fighters_only && self.creatures[other.0].worker))
                 && self.is_noticed(kwd, id, def, other)
-                && self.has_room_for_attacker(id, other)
+                && self.has_room_for_attacker(kwd, id, other)
                 && (self.has_path_to(kwd, id, other) || self.is_within_attack_distance(kwd, id, def, other, self.game_time)))
             {
                 continue;
@@ -974,11 +1017,24 @@ impl World {
         true
     }
 
-    /// `hasRoomForAttacker`: у цели место для восьми атакующих в ближнем бою.
-    /// Дальних атакующих без заклинаний нет. Удалённые (`removed`) трупы
-    /// больше не существуют и не занимают слот, как после `removeEntity`.
-    fn has_room_for_attacker(&self, id: WorldCreatureId, target: WorldCreatureId) -> bool {
-        let mut melee = 0;
+    /// `hasAttackSpell`: в книге существа есть атакующее заклинание
+    /// (готовность не важна, смотрим только каталог по id слота).
+    fn creature_has_attack_spell(&self, kwd: &KwdFile, creature: WorldCreatureId) -> bool {
+        let Some(catalog) = kwd.creature_spells.as_ref() else { return false };
+        self.creatures[creature.0].spellbook().iter().any(|slot| {
+            catalog
+                .get(&slot.spell_id)
+                .is_some_and(|spell| spell.flags & creature_spell_flag::IS_ATTACKING != 0)
+        })
+    }
+
+    /// `hasRoomForAttacker`: у цели по восемь мест ближним и дальним
+    /// атакующим; дальние сверх восьми занимают места ближних, а маг без
+    /// места среди дальних может биться в ближнем бою. Удалённые (`removed`)
+    /// существа слотов не занимают, как после `removeEntity`.
+    fn has_room_for_attacker(&self, kwd: &KwdFile, id: WorldCreatureId, target: WorldCreatureId) -> bool {
+        let mut melee_attackers = 0;
+        let mut ranged_attackers = 0;
         for (index, attacker) in self.creatures.iter().enumerate() {
             if attacker.removed || attacker.attack_target != Some(target) {
                 continue;
@@ -986,9 +1042,15 @@ impl World {
             if index == id.0 {
                 return true;
             }
-            melee += 1;
+            if self.creature_has_attack_spell(kwd, WorldCreatureId(index)) {
+                ranged_attackers += 1;
+            } else {
+                melee_attackers += 1;
+            }
         }
-        melee < MAX_MELEE_ATTACKERS
+        melee_attackers += (ranged_attackers - MAX_RANGED_ATTACKERS).max(0);
+        melee_attackers < MAX_MELEE_ATTACKERS
+            || (ranged_attackers < MAX_RANGED_ATTACKERS && self.creature_has_attack_spell(kwd, id))
     }
 
     /// `isScared`: три проверки подряд с угрозой в бою выше страха.
@@ -996,7 +1058,7 @@ impl World {
         let creature = &self.creatures[id.0];
         let back_off = creature.back_off;
         let mut checks = 0;
-        if !creature.fearless && self.fight_threat(kwd, id) > creature.fear {
+        if !creature.fearless && !creature.combat_pit_fighter && self.fight_threat(kwd, id) > creature.fear {
             checks = back_off.map_or(1, |b| b.over_threat_checks + 1).min(SCARED_OVER_THREAT_CHECKS);
         }
         if back_off.is_none_or(|b| b.over_threat_checks != checks) {
@@ -1009,8 +1071,10 @@ impl World {
     /// `getFightThreat`: враг делит свою угрозу поровну между своей целью и
     /// теми, кто атакует его. Рядом со своим Сердцем угроза умножается на
     /// `min(chebyshev_to_heart, 10)/10` (DK II 0x45E4F0).
-    /// Удалённые (`removed`) существа угрозы не создают и в счёт соперников
-    /// не входят.
+    /// Удалённые (`removed`) существа угрозы не создают. Соперник же
+    /// засчитывается, если у врага есть `AttackTarget` — в Rust это либо
+    /// существо, либо Сердце, — даже когда цель уже удалена: поле атаки
+    /// при удалении цели не сбрасывается, как в Java.
     fn fight_threat(&self, kwd: &KwdFile, id: WorldCreatureId) -> i32 {
         // Цель-Сердце здесь не участвует: у объекта нет `Threat`, и в Java
         // его вклад в `getFightThreat` — ноль (`heart_attack_target` отдельно).
@@ -1038,7 +1102,9 @@ impl World {
                     .iter()
                     .filter(|c| !c.removed && c.attack_target == Some(enemy))
                     .count() as i32
-                    + i32::from(enemy_target.is_some_and(|target| !self.creatures[target.0].removed));
+                    + i32::from(
+                        enemy_target.is_some() || self.creatures[enemy.0].heart_attack_target.is_some(),
+                    );
                 threat += shares * (self.creatures[enemy.0].threat / opponents);
             }
         }
@@ -1376,7 +1442,9 @@ impl World {
         if !is_attack_recharged(&melee, time) {
             return;
         }
-        self.creatures[id.0].melee = MeleeAttack { started_at: Some(time), ..melee };
+        // Новый `CreatureMeleeAttack` в Java замах не переносит (`swipe` —
+        // поле свежего компонента), поэтому удар по двери всегда обычным замахом.
+        self.creatures[id.0].melee = MeleeAttack { started_at: Some(time), swipe: false, ..melee };
         // `stateMachine.changeState(MELEE_ATTACK)`: enter пуст, но `exit`
         // прежнего состояния нужен. Как `DefaultStateMachine`, повторный вход
         // в то же состояние — no-op. Время входа ставим сразу, иначе
@@ -1418,13 +1486,13 @@ impl World {
         self.attack_door_now(id, door_id, time);
     }
 
-    /// `executeAttack` без заклинаний: в дальности ближнего боя (для
-    /// Сердца — в досягаемости Столба) и с готовым ударом существо
-    /// замахивается (`MELEE_ATTACK`), половина замахов при флаге
-    /// `RANDOM_SWIPE` и анимации `SWIPE` — по `FastMath.rand`. Удар
-    /// (`MeleeHit`) достигает цели через задержку выстрела, округлённую
-    /// вниз до целых тактов. Вне дальности оригинал выбирает заклинание;
-    /// их нет, и существо ничего не делает.
+    /// `executeAttack`: в дальности ближнего боя (для Сердца — в
+    /// досягаемости Столба) и с готовым ударом существо замахивается
+    /// (`MELEE_ATTACK`), половина замахов при флаге `RANDOM_SWIPE` и
+    /// анимации `SWIPE` — по `FastMath.rand`. Удар (`MeleeHit`) достигает
+    /// цели через задержку выстрела, округлённую вниз до целых тактов.
+    /// Вне дальности оригинал выбирает атакующее заклинание
+    /// (`creature_spells.rs`).
     fn execute_attack(
         &mut self,
         kwd: &KwdFile,
@@ -1502,8 +1570,27 @@ impl World {
             return;
         }
         let Some(target) = hit.target else { return };
-        // Арены нет: getCombatPitDamage ничего не меняет
-        let damage = self.melee_damage_taken(kwd, id, target, melee_damage);
+        // `getCombatPitDamage`: сначала поправка атакующего-бойца Арены,
+        // затем — получающего удар; каждая применяется в целых процентах
+        // последовательно (как в Java `damage * pct / 100`), до бонуса за спину.
+        let mut pit_damage = melee_damage;
+        if self.creatures[id.0].combat_pit_fighter {
+            let percentage = misc_percentage(
+                kwd,
+                MiscType::CombatPitMeleeDamageModifierPercentage,
+                DEFAULT_COMBAT_PIT_MELEE_DAMAGE_PERCENTAGE,
+            );
+            pit_damage = pit_damage.wrapping_mul(percentage) / 100;
+        }
+        if self.creatures[target.0].combat_pit_fighter {
+            let percentage = misc_percentage(
+                kwd,
+                MiscType::PitPercentageDamageTakenOfNormalCombat,
+                DEFAULT_PIT_PERCENTAGE_DAMAGE_TAKEN,
+            );
+            pit_damage = pit_damage.wrapping_mul(percentage) / 100;
+        }
+        let damage = self.melee_damage_taken(kwd, id, target, pit_damage);
         // `dealMeleeDamage`: урон цели и `MELEE_HIT` об атакующем.
         if damage > 0 {
             self.set_damage(target, damage);
@@ -1800,14 +1887,14 @@ mod tests {
             starts.push((4, 3 + i, 3));
         }
         starts.push((3, 1, 1));
-        let (_kwd, mut world) = fixture(&starts);
+        let (kwd, mut world) = fixture(&starts);
         for index in 1..=8 {
             world.creatures[index].attack_target = Some(WorldCreatureId(0));
         }
 
-        assert!(!world.has_room_for_attacker(WorldCreatureId(9), WorldCreatureId(0)));
+        assert!(!world.has_room_for_attacker(&kwd, WorldCreatureId(9), WorldCreatureId(0)));
         world.creatures[1].removed = true;
-        assert!(world.has_room_for_attacker(WorldCreatureId(9), WorldCreatureId(0)));
+        assert!(world.has_room_for_attacker(&kwd, WorldCreatureId(9), WorldCreatureId(0)));
     }
 
     /// C4: удалённый враг не создаёт угрозы в `fightThreat`.
@@ -2262,5 +2349,198 @@ mod tests {
         let navigation = world.creatures[id.0].navigation().expect("route to heart");
         assert_eq!(navigation.target, (8, 4));
         assert_eq!(navigation.face, Some((7, 3)));
+    }
+
+    /// Боец Арены не бежит и не отходит (`isCombatPitFighter` в
+    /// `shouldFleeOrAttack`/`isScared`), хотя без флага угроза выше страха
+    /// гонит его в `FLEE` и даёт страх после трёх проверок.
+    #[test]
+    fn pit_fighter_never_flees_or_backs_off() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
+        let us = WorldCreatureId(0);
+        let enemy = WorldCreatureId(1);
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+        world.creatures[us.0].fighter = true;
+        world.creatures[us.0].fear = 1;
+        world.creatures[enemy.0].threat = 100;
+        world.creatures[enemy.0].attack_target = Some(us);
+        let mut rng = JavaRandom::new(0);
+
+        assert!(world.should_flee_or_attack(&kwd, us, def, 1.0, &mut rng));
+        assert_eq!(world.creatures[us.0].ai_state, Some(AiState::Flee));
+        for _ in 0..3 {
+            world.is_scared(&kwd, us);
+        }
+        assert!(world.is_scared(&kwd, us));
+
+        world.creatures[us.0].ai_state = None;
+        world.creatures[us.0].back_off = None;
+        world.creatures[us.0].combat_pit_fighter = true;
+        assert!(!world.should_flee_or_attack(&kwd, us, def, 2.0, &mut rng));
+        assert_ne!(world.creatures[us.0].ai_state, Some(AiState::Flee));
+        for _ in 0..3 {
+            assert!(!world.is_scared(&kwd, us));
+        }
+        assert_eq!(world.creatures[us.0].back_off.map(|b| b.over_threat_checks), Some(0));
+    }
+
+    /// `getCombatPitDamage`: без переменных уровня получающий берёт 20 %
+    /// урона, атакующий-modified — 100 %; заданные проценты применяются
+    /// последовательно. Цель повёрнута к атакующему: бонуса за спину нет.
+    #[test]
+    fn pit_damage_uses_default_and_level_percentages() {
+        use ok_assets::kwd::variables::MiscVariable;
+
+        // Только получающий в Арене: 100 * 20 / 100 = 20 (значение по умолчанию).
+        let (kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
+        let attacker = WorldCreatureId(0);
+        let target = WorldCreatureId(1);
+        world.creatures[target.0].combat_pit_fighter = true;
+        world.creatures[target.0].pose.rotation = -std::f32::consts::FRAC_PI_2;
+        world.creatures[attacker.0].melee.damage = 100;
+        world.creatures[attacker.0].melee_hit = Some(MeleeHit::creature(target, 0.0));
+        world.release_melee_hit(&kwd, attacker, 1.0);
+        assert_eq!(world.creatures[target.0].damage, Some(20));
+
+        // Оба в Арене с заданными процентами: 100 * 50 / 100 * 20 / 100 = 10.
+        let (mut kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
+        for kind in [
+            MiscType::CombatPitMeleeDamageModifierPercentage,
+            MiscType::PitPercentageDamageTakenOfNormalCombat,
+        ] {
+            let value = if kind == MiscType::CombatPitMeleeDamageModifierPercentage { 50.0 } else { 20.0 };
+            kwd.vars.variables.insert(
+                kind.value(),
+                MiscVariable { variable_id: kind.value(), value, ..MiscVariable::default() },
+            );
+        }
+        world.creatures[attacker.0].combat_pit_fighter = true;
+        world.creatures[target.0].combat_pit_fighter = true;
+        world.creatures[target.0].pose.rotation = -std::f32::consts::FRAC_PI_2;
+        world.creatures[attacker.0].melee.damage = 100;
+        world.creatures[attacker.0].melee_hit = Some(MeleeHit::creature(target, 0.0));
+        world.release_melee_hit(&kwd, attacker, 1.0);
+        assert_eq!(world.creatures[target.0].damage, Some(10));
+
+        // Никто в Арене: полный урон.
+        let (kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
+        world.creatures[target.0].pose.rotation = -std::f32::consts::FRAC_PI_2;
+        world.creatures[attacker.0].melee.damage = 100;
+        world.creatures[attacker.0].melee_hit = Some(MeleeHit::creature(target, 0.0));
+        world.release_melee_hit(&kwd, attacker, 1.0);
+        assert_eq!(world.creatures[target.0].damage, Some(100));
+    }
+
+    /// Пленник и боец Арены (`isCaptive`) не угроза и не цель; курица
+    /// (`chicken_end` в будущем) не угроза, по истечении срока — снова угроза.
+    #[test]
+    fn captive_and_chicken_are_excluded_from_threat_and_targets() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
+        let us = WorldCreatureId(0);
+        let enemy = WorldCreatureId(1);
+        let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&1)).unwrap();
+        world.creatures[us.0].fighter = true;
+        assert_eq!(world.nearest_enemy(&kwd, us, def, false), Some(enemy));
+
+        world.creatures[enemy.0].imprisoned = true;
+        assert!(!world.is_threat(&kwd, Sensed::Creature(enemy.0)));
+        assert_eq!(world.nearest_enemy(&kwd, us, def, false), None);
+        world.creatures[us.0].attack_target = Some(enemy);
+        assert_eq!(world.get_attack_target(&kwd, us, def), None);
+        assert_eq!(world.creatures[us.0].attack_target, None);
+
+        world.creatures[enemy.0].imprisoned = false;
+        world.creatures[enemy.0].chicken_end = Some(world.game_time() + 10.0);
+        assert!(!world.is_threat(&kwd, Sensed::Creature(enemy.0)));
+        world.creatures[enemy.0].chicken_end = Some(world.game_time() - 1.0);
+        assert!(world.is_threat(&kwd, Sensed::Creature(enemy.0)));
+
+        world.creatures[enemy.0].chicken_end = None;
+        world.creatures[enemy.0].combat_pit_fighter = true;
+        assert!(!world.is_threat(&kwd, Sensed::Creature(enemy.0)));
+        assert_eq!(world.nearest_enemy(&kwd, us, def, false), None);
+    }
+
+    /// `hasRoomForAttacker`: кастер с атакующим заклинанием получает место
+    /// среди дальних, даже когда ближних уже восемь; восемь дальних не
+    /// закрывают место ближнему (spillover в обе стороны по Java).
+    #[test]
+    fn ranged_attacker_gets_room_with_eight_melee_attackers() {
+        use ok_assets::kwd::catalog2::{creature_spell_flag, CreatureSpell as CatalogSpell};
+        use ok_assets::kwd::creatures::CreatureSpellSlot as DefSpellSlot;
+
+        let mut starts = vec![(4u8, 2u16, 2u16)];
+        for i in 0..8u16 {
+            starts.push((3, 3 + i, 3));
+        }
+        starts.push((3, 1, 1));
+        starts.push((3, 1, 2));
+        let (mut kwd, mut world) = fixture(&starts);
+        kwd.creature_spells = Some(
+            [(
+                10,
+                CatalogSpell {
+                    creature_spell_id: 10,
+                    flags: creature_spell_flag::IS_ATTACKING,
+                    ..CatalogSpell::default()
+                },
+            )]
+            .into(),
+        );
+        kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap().spells =
+            vec![DefSpellSlot { creature_spell_id: 10, level_available: 1, ..DefSpellSlot::default() }];
+        let target = WorldCreatureId(0);
+        let caster = WorldCreatureId(9);
+        let melee_candidate = WorldCreatureId(10);
+        for index in 1..=8 {
+            world.creatures[index].attack_target = Some(target);
+        }
+
+        assert!(!world.has_room_for_attacker(&kwd, melee_candidate, target));
+        world.set_spells(&kwd, caster);
+        assert!(world.has_room_for_attacker(&kwd, caster, target));
+
+        for index in 1..=8 {
+            let attacker = WorldCreatureId(index);
+            world.set_spells(&kwd, attacker);
+        }
+        assert!(world.has_room_for_attacker(&kwd, melee_candidate, target));
+    }
+
+    /// `getFightThreat`: враг в свой `AttackTarget` (цель-существо, в том
+    /// числе уже удалённое, и цель-Сердце) считается соперником.
+    #[test]
+    fn fight_threat_counts_heart_and_removed_targets_as_opponents() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2), (4, 4, 2)]);
+        let us = WorldCreatureId(0);
+        let enemy = WorldCreatureId(1);
+        let removed_target = WorldCreatureId(2);
+        world.creatures[us.0].attack_target = Some(enemy);
+        world.creatures[enemy.0].threat = 100;
+        world.creatures[enemy.0].attack_target = Some(us);
+        assert_eq!(world.fight_threat(&kwd, us), 100);
+
+        world.creatures[enemy.0].attack_target = Some(removed_target);
+        world.creatures[removed_target.0].removed = true;
+        assert_eq!(world.fight_threat(&kwd, us), 50);
+
+        let heart = add_heart_object(&mut world, 4, (6, 2), 100);
+        world.creatures[enemy.0].attack_target = None;
+        world.creatures[enemy.0].heart_attack_target = Some(heart);
+        assert_eq!(world.fight_threat(&kwd, us), 50);
+    }
+
+    /// Удар по двери — свежий `CreatureMeleeAttack`: замах (`swipe`) не переносится.
+    #[test]
+    fn attack_door_resets_swipe() {
+        let (kwd, mut world) = fixture_with_door(&[(3, 2, 2)], Some((5, 5)));
+        let id = WorldCreatureId(0);
+        let door = world.doors_at((5, 5)).next().expect("door").0;
+        world.creatures[id.0].melee.swipe = true;
+
+        world.attack_door_now(id, door, 1.0);
+
+        assert!(!world.creatures[id.0].melee.swipe);
+        assert_eq!(world.creatures[id.0].melee.started_at, Some(1.0));
     }
 }

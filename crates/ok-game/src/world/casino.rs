@@ -145,9 +145,32 @@ impl World {
             .map_or(PayOut::Smiles, |room| room.pay_out)
     }
 
-    /// Установка режима выплат (`CasinoController.setPayOut`).
+    /// Установка режима выплат (`CasinoController.setPayOut` +
+    /// `showPayOut`): индикатор переключателя показывает первый
+    /// аддишнл-ресурс в улыбках и второй в деньгах всегда, а не
+    /// только по клику (меши 0/1 — та же семантика, что у клика).
     pub fn set_casino_pay_out(&mut self, room_index: u32, pay_out: PayOut) {
         self.casinos.entry(room_index).or_default().pay_out = pay_out;
+        let mesh = match pay_out {
+            PayOut::Smiles => 0,
+            PayOut::Money => 1,
+        };
+        let adjusters: Vec<WorldObjectId> = self
+            .objects()
+            .filter(|(_, object)| object.object_id == PAY_OUT_ADJUSTER_OBJECT_ID)
+            .filter(|(_, object)| {
+                position_tile([object.position[0], object.position[2]])
+                    .and_then(|(x, y)| self.tile(x, y))
+                    .and_then(|tile| tile.room_id)
+                    == Some(room_index)
+            })
+            .map(|(id, _)| id)
+            .collect();
+        for id in adjusters {
+            if let Some(object) = self.objects.get_mut(id.0).and_then(Option::as_mut) {
+                object.additional_mesh = Some(mesh);
+            }
+        }
     }
 
     fn valid_casino_room(&self, room: u32, owner: u8) -> bool {
@@ -157,12 +180,13 @@ impl World {
     }
 
     /// `Gamble.isValid`: может покрыть ставку, не крупный победитель,
-    /// комната цела (дискотеки в порту пока нет).
+    /// комната цела и не в дискотеке (`CasinoDisco` на комнате).
     fn gamble_task_valid(&self, kwd: &KwdFile, id: WorldCreatureId, task: &GambleWork) -> bool {
         let creature = &self.creatures[id.0];
         let settings = gamble_settings(kwd);
         creature.gold > settings.money_gold.abs()
             && creature.casino_big_winner.is_none()
+            && !self.casino_discos.contains_key(&task.room_index)
             && self.valid_casino_room(task.room_index, creature.owner_id)
             && self
                 .tile(task.furniture_tile.0, task.furniture_tile.1)
@@ -197,7 +221,11 @@ impl World {
         let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
         let mut rooms: BTreeMap<u32, u32> = BTreeMap::new();
         for (index, room) in self.rooms.iter().enumerate() {
-            if room.room_id != CASINO_ROOM_ID || room.owner_id != owner || room.destroyed {
+            if room.room_id != CASINO_ROOM_ID
+                || room.owner_id != owner
+                || room.destroyed
+                || self.casino_discos.contains_key(&(index as u32))
+            {
                 continue;
             }
             if let Some(nearest) = room.coordinates.iter().map(|&t| manhattan(start, t)).min() {
@@ -323,6 +351,9 @@ impl World {
             }
             return false;
         };
+        if self.casino_discos.contains_key(&room_index) {
+            return false;
+        }
         let task = self.make_gamble_work(kwd, def, room_index, tile, time, rng);
         let creature = &mut self.creatures[id.0];
         creature.clear_tasks();
@@ -380,6 +411,9 @@ impl World {
                 (task.room_index, task.seconds_gambled, task.elapsed)
             };
             if seconds + 1 > elapsed as i32 {
+                return;
+            }
+            if self.casino_discos.contains_key(&room_index) {
                 return;
             }
             let settings = gamble_settings(kwd);
@@ -451,34 +485,22 @@ impl World {
         }
     }
 
-    /// `ObjectsController.addLooseGold`: одна куча со случайным
-    /// сдвигом в пределах тайла.
+    /// `ObjectsController.addLooseGold`: новые кучи не больше
+    /// `MAX_GOLD_PILE_OUTSIDE_TREASURY` (потолок кучи из `Gamble`)
+    /// через общий спавн `add_loose_gold_pile_new` (`world.rs`).
     pub(super) fn add_loose_gold_pile(
         &mut self,
         kwd: &KwdFile,
         tile: (i32, i32),
         amount: i32,
-        rng: &mut JavaRandom,
+        _rng: &mut JavaRandom,
     ) {
-        if amount <= 0 {
-            return;
-        }
-        let dx = rng.next_float() - 0.5;
-        let dz = rng.next_float() - 0.5;
-        self.push_object(super::WorldObject {
-            object_id: super::OBJECT_GOLD_ID,
-            owner_id: super::NEUTRAL_PLAYER_ID,
-            position: [tile.0 as f32 + dx, super::FLOOR_HEIGHT, tile.1 as f32 + dz],
-            rotation: 0.0,
-            additional_mesh: None,
-            library_item: None,
-            loose_gold: Some(amount),
-            health: super::object_health(kwd, super::OBJECT_GOLD_ID),
-            damage: 0,
-            regeneration: super::object_regeneration(kwd, super::OBJECT_GOLD_ID),
-            regeneration_time: None,
-            decay: None,
-        });
+        let cap = gamble_settings(kwd).max_gold_pile;
+        let tile = (
+            u16::try_from(tile.0).unwrap_or(0),
+            u16::try_from(tile.1).unwrap_or(0),
+        );
+        self.add_loose_gold_pile_new(tile, amount, cap);
     }
 
     /// `Gamble.hitJackpot`: один крупный победитель на хранителя,
@@ -762,7 +784,14 @@ impl World {
             Some(destination),
             self.game_time,
         );
-        order != super::CreatureOrder::Unreachable
+        // Успех — созданный приказ (`!createNavigation` в Java: путь
+        // найден, в том числе приказ ломать дверь); ожидание повтора,
+        // недоступность и неуказанность — отказ, но только для этой
+        // первой комнаты: следующая дискотека не пробуется.
+        matches!(
+            order,
+            super::CreatureOrder::Moving | super::CreatureOrder::AttackDoor(_)
+        )
     }
 
     /// `DANCING.update`: сначала бой/бегство, затем танцевать, пока
@@ -1448,6 +1477,12 @@ mod tests {
             .expect("pay-out adjuster");
         // Фикстура ставит Money.
         assert_eq!(world.casino_pay_out(casino), PayOut::Money);
+        // L5: индикатор следует режиму сразу от `set_casino_pay_out`,
+        // без клика (Money — второй аддишнл, меш 1).
+        assert_eq!(
+            world.object(adjuster).and_then(|object| object.additional_mesh),
+            Some(1)
+        );
         // Чужой клик режим не переключает.
         assert!(world.take_hand_object_at_for_player(&kwd, tile, ENEMY).is_none());
         assert_eq!(world.casino_pay_out(casino), PayOut::Money);
@@ -1460,6 +1495,62 @@ mod tests {
         assert!(world.take_hand_object_at_for_player(&kwd, tile, OWNER).is_none());
         assert_eq!(world.casino_pay_out(casino), PayOut::Money);
         assert_eq!(world.object(adjuster).and_then(|object| object.additional_mesh), Some(1));
+    }
+
+    /// Дискотека останавливает азартные игры везде: задача
+    /// невалидна, исполнение молчит, новая не назначается (H2).
+    #[test]
+    fn disco_blocks_gambling() {
+        let (kwd, mut world, id) = fixture();
+        let casino = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == CASINO_ROOM_ID)
+            .expect("casino") as u32;
+        let mut rng = JavaRandom::new(5);
+        world.tick_researcher(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
+        let task = world.creatures[id.0].gamble_work.expect("gamble assigned");
+        assert!(world.gamble_task_valid(&kwd, id, &task));
+
+        world.casino_discos.insert(casino, world.game_time);
+        assert!(!world.gamble_task_valid(&kwd, id, &task), "дискотека: задача невалидна");
+        world.creatures[id.0].gamble_work.as_mut().expect("task").elapsed = 10.0;
+        let gold_before = world.creatures[id.0].gold;
+        world.gamble_execute(&kwd, id, &mut rng);
+        assert_eq!(world.creatures[id.0].gold, gold_before, "исполнения в дискотеке нет");
+        assert_eq!(
+            world.creatures[id.0].gamble_work.expect("task").seconds_gambled,
+            0
+        );
+
+        let other = WorldCreatureId(1);
+        world.creatures[other.0].gold = 1000;
+        world.creatures[other.0].max_gold = 100000;
+        let def = &kwd.creatures.as_ref().expect("defs")[&2];
+        assert!(!world.go_gambling(&kwd, other, def, 0.0, &mut rng));
+        assert!(world.creatures[other.0].gamble_work.is_none());
+    }
+
+    /// Доля казино режется кучами не больше
+    /// `MAX_GOLD_PILE_OUTSIDE_TREASURY` (L6; в фикстуре потолок 5000).
+    #[test]
+    fn loose_gold_pile_splits_at_cap() {
+        use std::collections::HashSet;
+        let (kwd, mut world, _) = fixture();
+        let before: HashSet<WorldObjectId> = world
+            .objects()
+            .filter(|(_, object)| object.loose_gold.is_some())
+            .map(|(id, _)| id)
+            .collect();
+        let mut rng = JavaRandom::new(5);
+        world.add_loose_gold_pile(&kwd, (2, 2), 12_000, &mut rng);
+        let mut chunks: Vec<i32> = world
+            .objects()
+            .filter(|(id, object)| object.loose_gold.is_some() && !before.contains(id))
+            .filter_map(|(_, object)| object.loose_gold)
+            .collect();
+        chunks.sort_unstable();
+        assert_eq!(chunks, vec![2_000, 5_000, 5_000]);
     }
 }
 
