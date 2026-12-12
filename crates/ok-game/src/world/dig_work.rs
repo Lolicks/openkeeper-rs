@@ -2294,7 +2294,10 @@ mod tests {
         assert!(world.creatures[id.0].dig_work.is_none());
 
         // Очередь выдаёт `ClaimTileTask`; по Java рабочий встаёт на сам
-        // тайл земли, а не рядом с ним.
+        // тайл земли, а не рядом с ним. Кэш достижимости, посчитанный
+        // до раскопки (тайл был скалой), сбрасываем, как в начале
+        // каждого живого такта (`begin_navigation_tick`).
+        world.begin_navigation_tick();
         world.assign_diggers(&kwd, vec![(id, WorkRequest::Enter)], 3.0, &mut rng);
         let work = world.creatures[id.0].dig_work.expect("claim work");
         assert_eq!(work.kind, WorkKind::Claim);
