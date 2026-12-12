@@ -433,7 +433,7 @@ impl World {
                 }
             }
         }
-        let mut rng = JavaRandom::new(i64::from(id.0) * 31 + i64::from(ap.id));
+        let mut rng = JavaRandom::new(id.0 as i64 * 31 + i64::from(ap.id));
         for i in (1..tiles.len()).rev() {
             let j = rng.next_int((i + 1) as u32) as usize;
             tiles.swap(i, j);

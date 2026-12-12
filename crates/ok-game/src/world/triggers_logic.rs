@@ -109,7 +109,7 @@ mod flag_action_type {
 
 /// Наблюдаемое действие триггера. В Java это вызовы `PlayerService` /
 /// контроллеров; в каркасе они складываются в очередь событий.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TriggerEvent {
     /// `SET_OBJECTIVE` (`CreatureTriggerControl.java:195-208`).
     SetObjective {

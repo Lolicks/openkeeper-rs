@@ -89,7 +89,7 @@ impl World {
             .filter(|(index, room)| {
                 room.owner_id == owner
                     && !room.destroyed
-                    && self.is_guard_room(kwd, index as u32)
+                    && self.is_guard_room(kwd, *index as u32)
             })
             .count()
     }

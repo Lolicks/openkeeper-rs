@@ -1068,7 +1068,7 @@ impl World {
                 navigation: None,
                 retry: None,
                 steering: None,
-                last_tile: position_tile([f32::from(base.pos_x), f32::from(base.pos_y)]),
+                last_tile: position_tile([base.pos_x as f32, base.pos_y as f32]),
                 research_work: None,
                 train_work: None,
                 manufacture_work: None,
@@ -1806,7 +1806,7 @@ impl World {
             }
         }
 
-        for (id, fall_type) in landed {
+        for &(id, fall_type) in &landed {
             // `CreatureFallSystem.processTick`: `CREATURE_LAND` на касании
             // пола, до ухода через портал и смены состояния.
             let floor = if fall_type == FallType::PortalDrop {
