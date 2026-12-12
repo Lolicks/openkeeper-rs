@@ -5553,13 +5553,18 @@ impl ApplicationHandler for App {
                             self.camera.rotate_around(dx * angle);
                         }
                         if !ctrl {
-                            // Порт `MOUSE_INVERT`: знак наклона меняется.
+                            // Порт `CAMERA_MOUSE_PITCH_*` (`PlayerCameraState:556-564`):
+                            // движение мыши вниз — `PITCH_DOWN`, т.е.
+                            // `pitchAround(+angle)` (смотрит ниже), вверх —
+                            // `PITCH_UP`, `pitchAround(-angle)`; `MOUSE_INVERT`
+                            // меняет знак `angle` до маппинга. В winit `dy`
+                            // положителен вниз, поэтому знак — как в Java.
                             let pitch_angle = if self.camera_settings.mouse_invert {
                                 -angle
                             } else {
                                 angle
                             };
-                            self.camera.pitch_around(-dy * pitch_angle);
+                            self.camera.pitch_around(dy * pitch_angle);
                         }
                     }
                 }

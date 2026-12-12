@@ -627,6 +627,18 @@ impl PlayerCamera {
         self.eye = add(look, pos);
     }
 
+    /// Порт `resetYawToNorth()` (`PlayerCamera.java:292-295`): поворот вокруг
+    /// точки взгляда до yaw 0 в `MinimapCoordinates.cameraYawRadians`
+    /// (`atan2(dir.x, dir.z) + PI`, `MinimapCoordinates.java:64-67`).
+    /// Наклон и точка взгляда сохраняются (`rotateAround` их не меняет).
+    /// В Java вызывается при закрытии полноэкранной карты
+    /// (`FullscreenMapState.close`).
+    pub fn reset_yaw_to_north(&mut self) {
+        // Rotating by +a about Y adds a to the yaw (см. `current_yaw`).
+        let yaw = self.dir[0].atan2(self.dir[2]) + std::f32::consts::PI;
+        self.rotate_around(-yaw);
+    }
+
     /// Порт `pitch(value)`: поворот вокруг левой оси, если режим не запрещает.
     pub fn pitch(&mut self, value: f32) {
         if !self.presets.has_flag(camera_flag::DISABLE_PITCH) {
@@ -992,5 +1004,145 @@ mod tests {
         let kwd = kwd_with_cameras(&[camera_thing(camera_mode::GAME, 1.0)]);
         let cam = PlayerCamera::new_for_level(&kwd, [61.0, 61.0]);
         assert_eq!(cam.focus_height, 1.0);
+    }
+
+    /// Пресет из записи `Thing.Camera` с произвольными (как в
+    /// `PlayerCameraTest` у Java) значениями режима.
+    fn mode_preset(
+        pitch: u16,
+        zoom: f32,
+        zoom_min: f32,
+        zoom_max: f32,
+        lens: f32,
+        focus: f32,
+    ) -> CameraPreset {
+        CameraPreset::from_thing(&CameraThing {
+            position: [0.0, 0.0, focus],
+            zoom_value: zoom,
+            zoom_value_min: zoom_min,
+            zoom_value_max: zoom_max,
+            lens_value: lens,
+            angle_pitch: pitch,
+            ..CameraThing::default()
+        })
+    }
+
+    #[test]
+    fn game_preset_matches_java_standard_record() {
+        // Java `PlayerCameraTest.mode(220, 10, 4, 13, 2, 1)` — стандартный
+        // режим GAME; `tiltOf` = `PI * pitch / 1024` (`PlayerCamera.java:78-81`),
+        // фокус — `position.z` (`:73-76`), старт — `initialize()` (`:185-195`).
+        let preset = mode_preset(220, 10.0, 4.0, 13.0, 2.0, 1.0);
+        assert!((preset.tilt - std::f32::consts::PI * 220.0 / 1024.0).abs() < 1e-6);
+        assert_eq!(preset.focus_height, 1.0);
+        assert_eq!(preset.height, 10.0);
+        assert_eq!((preset.zoom_min, preset.zoom_max, preset.lens), (4.0, 13.0, 2.0));
+
+        let cam = PlayerCamera::new(preset, [61.0, 61.0]);
+        // Наклон от вертикали вниз при старте равен наклону пресета.
+        assert!((cam.current_tilt() - std::f32::consts::PI * 220.0 / 1024.0).abs() < 1e-3);
+        assert!((cam.eye[1] - 10.0).abs() < 1e-5);
+        assert!((cam.fov() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn switching_to_far_and_overhead_follows_records() {
+        // Порт `PlayerCameraTest.switchingModeKeepsLookAtAndRotationAndFollowsTheRecord`:
+        // GAME(220,10,4,13,lens2) -> FAR(240,29,4,52,lens10) -> OVERHEAD(0,6,4,13,lens2).
+        let mut cam = PlayerCamera::new(mode_preset(220, 10.0, 4.0, 13.0, 2.0, 1.0), [61.0, 61.0]);
+        cam.set_look_at([20.5, 30.5]);
+        cam.rotate_around(1.234);
+        let yaw = cam.dir[0].atan2(cam.dir[2]) + std::f32::consts::PI;
+        let height = cam.eye[1];
+
+        cam.switch_to(mode_preset(240, 29.0, 4.0, 52.0, 10.0, 1.0), 0.0);
+        let look = cam.look_at_point();
+        assert!((look[0] - 20.5).abs() < 1e-3 && (look[1] - 30.5).abs() < 1e-3, "look={look:?}");
+        let yaw_after = cam.dir[0].atan2(cam.dir[2]) + std::f32::consts::PI;
+        assert!((yaw_after - yaw).abs() < 1e-3, "yaw {yaw} -> {yaw_after}");
+        assert!(
+            (cam.current_tilt() - std::f32::consts::PI * 240.0 / 1024.0).abs() < 1e-3,
+            "tilt={}",
+            cam.current_tilt()
+        );
+        // Высота масштабируется с линзой 2 -> 10, в пределах [4, 52].
+        assert!((cam.eye[1] - height * 5.0).abs() < 1e-2, "eye.y={}", cam.eye[1]);
+
+        cam.switch_to(mode_preset(0, 6.0, 4.0, 13.0, 2.0, 0.0), 0.0);
+        assert!((cam.dir[1] + 1.0).abs() < 1e-3, "dir={:?}", cam.dir);
+        assert_eq!(cam.focus_height, 0.0);
+        // 50 * 2 / 10 = 10, в пределах [4, 13] — исходная высота.
+        assert!((cam.eye[1] - height).abs() < 1e-2, "eye.y={}", cam.eye[1]);
+    }
+
+    #[test]
+    fn zoom_clamps_at_preset_min_and_max_height() {
+        // `zoom` (`PlayerCamera.java:197-225`): дистанция до точки взгляда
+        // упирается в `(zoomMin/Max - focus) / cos(tilt)` пресета.
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]); // min 3, max 29, focus 1
+        cam.set_look_at([12.0, 34.0]);
+        let look = cam.look_at_point();
+
+        cam.zoom(1000.0);
+        assert!((cam.eye[1] - 3.0).abs() < 1e-3, "zoom-in eye.y={}", cam.eye[1]);
+        let at_min = cam.eye;
+        cam.zoom(1.0);
+        assert_eq!(cam.eye, at_min);
+
+        cam.zoom(-1000.0);
+        assert!((cam.eye[1] - 29.0).abs() < 1e-3, "zoom-out eye.y={}", cam.eye[1]);
+        let at_max = cam.eye;
+        cam.zoom(-1.0);
+        assert_eq!(cam.eye, at_max);
+
+        // Точка взгляда при зумe не двигается.
+        let after = cam.look_at_point();
+        assert!((after[0] - look[0]).abs() < 1e-3 && (after[1] - look[1]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pitch_around_positive_looks_further_down() {
+        // `PlayerCamera.java:311`: «positive looks further down».
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+        cam.place([0.0, 0.0], 0.0, 0.6, 10.0);
+        let before = cam.current_tilt();
+        cam.pitch_around(0.1);
+        // Ниже — значит ближе к вертикали вниз: tilt от прямого вниз меньше.
+        assert!(cam.current_tilt() < before - 0.09, "tilt {} -> {}", before, cam.current_tilt());
+        cam.pitch_around(-0.1);
+        assert!((cam.current_tilt() - before).abs() < 1e-5);
+    }
+
+    #[test]
+    fn reset_yaw_to_north_faces_north_keeping_pitch_and_look_at() {
+        // Порт `PlayerCameraTest.resetYawToNorthFacesNorthKeepingPitchAndLookAt`.
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+        cam.set_look_at([20.5, 30.5]);
+        cam.rotate_around(1.234);
+        let pitch_y = cam.dir[1];
+        let look = cam.look_at_point();
+
+        cam.reset_yaw_to_north();
+
+        let yaw = cam.dir[0].atan2(cam.dir[2]) + std::f32::consts::PI;
+        assert!(yaw.sin().abs() < 1e-4, "sin(yaw)={}", yaw.sin());
+        assert!((yaw.cos() - 1.0).abs() < 1e-4, "cos(yaw)={}", yaw.cos());
+        assert!((cam.dir[1] - pitch_y).abs() < 1e-4);
+        let after = cam.look_at_point();
+        assert!((after[0] - look[0]).abs() < 1e-3 && (after[1] - look[1]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn reset_yaw_to_north_works_from_every_direction() {
+        // Порт `PlayerCameraTest.resetYawToNorthWorksFromEveryDirection`.
+        for angle in [-3.0f32, -1.7, -0.4, 0.9, 2.2, 3.0] {
+            let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+            cam.set_look_at([20.5, 30.5]);
+            cam.rotate_around(angle);
+            cam.reset_yaw_to_north();
+            let yaw = cam.dir[0].atan2(cam.dir[2]) + std::f32::consts::PI;
+            assert!((yaw.cos() - 1.0).abs() < 1e-4, "angle={angle} yaw={yaw}");
+            assert!(yaw.sin().abs() < 1e-4, "angle={angle} yaw={yaw}");
+        }
     }
 }
