@@ -38,6 +38,10 @@ struct CreatureView {
     fall_phase: Option<FallPhase>,
     /// Время в `FALLEN`/`GETTING_UP` после приземления (секунды).
     recovery_elapsed: f32,
+    /// Растущий счётчик входов в `TORTURED_CHAIR_SKELETON`: выбор
+    /// `ElectrocuteN`, когда у вида нет своего ресурса скелета
+    /// (`CreatureViewControl.getAnimationData`, случайный выбор на шок).
+    skeleton_pick: u8,
 }
 
 /// `CreatureFall.FallType` в объёме, который виден рендеру, плюс две фазы
@@ -84,6 +88,7 @@ impl CreatureViews {
                 hidden_in_world: hidden,
                 fall_phase: phase,
                 recovery_elapsed,
+                skeleton_pick: 0,
             });
             view.fall_phase = phase;
             view.recovery_elapsed = recovery_elapsed;
@@ -91,6 +96,9 @@ impl CreatureViews {
             if view.animation != animation {
                 view.animation = animation;
                 view.clip_time = 0.0;
+                if animation == TORTURED_CHAIR_SKELETON_ANIM {
+                    view.skeleton_pick = view.skeleton_pick.wrapping_add(1);
+                }
             }
             view.repeat = repeat;
         }
@@ -127,6 +135,9 @@ impl CreatureViews {
                 if view.animation != animation {
                     view.animation = animation;
                     view.clip_time = 0.0;
+                    if animation == TORTURED_CHAIR_SKELETON_ANIM {
+                        view.skeleton_pick = view.skeleton_pick.wrapping_add(1);
+                    }
                 }
             }
             let position = creature.pose.position;
@@ -177,11 +188,23 @@ impl CreatureViews {
         meshes: &mut MeshCache,
     ) -> Option<MeshData> {
         let view = self.0.get(&id)?;
-        let resource = kwd
-            .creatures
-            .as_ref()?
-            .get(&creature.creature_id)?
-            .animation(view.animation)?;
+        let def = kwd.creatures.as_ref()?.get(&creature.creature_id)?;
+        let resource = animation_resource(def, view.animation);
+        // `CreatureViewControl.getAnimationData`: у существа без ресурса
+        // `TORTURED_CHAIR_SKELETON` (нет записи или тип NONE) Java играет
+        // случайный `ElectrocuteN`; без fallback существо на электростуле
+        // было бы невидимо.
+        if view.animation == animation::TORTURED_CHAIR_SKELETON
+            && resource
+                .is_none_or(|r| matches!(r.data, ArtResourceData::None) || r.name.is_empty())
+        {
+            let name = electrocute_pick(view.skeleton_pick, creature.creature_id);
+            let main = meshes.animation_info(name)?;
+            let mode = loop_mode(main.cycle, view.repeat);
+            let (_, frame) = clip_pose(view.clip_time, 0, main, 0, mode);
+            return meshes.get_frame(name, frame as f32);
+        }
+        let resource = resource?;
         let Some(main) = meshes.animation_info(&resource.name) else {
             return meshes.get(&resource.name).cloned();
         };
@@ -224,11 +247,8 @@ impl CreatureViews {
         kwd: &KwdFile,
     ) -> Option<u32> {
         let view = self.0.get(&id)?;
-        let resource = kwd
-            .creatures
-            .as_ref()?
-            .get(&creature.creature_id)?
-            .animation(view.animation)?;
+        let def = kwd.creatures.as_ref()?.get(&creature.creature_id)?;
+        let resource = animation_resource(def, view.animation)?;
         animated_texture_fps(resource)
     }
 
@@ -282,6 +302,15 @@ pub(crate) struct AnimInput {
     pub research_work: bool,
     /// Задача `Train` назначена (гейта `taskStarted` у Java нет).
     pub training: bool,
+    /// `Train` по настенной мишени (`wallTarget`/`targetEntity != null`):
+    /// в Java это `CAST_SPELL`, по манекену — `MELEE_ATTACK`.
+    pub training_wall_target: bool,
+    /// Задача из «default»-ветки Java `getAnimation(TaskComponent)`
+    /// (`STAND_STILL`): перевозка (`FETCH_*`/`CARRY_*`/`DELIVER_*`:
+    /// ящики, тела, пленные, золото), `GUARD`, `COLLECT_PAY`, задачи логова
+    /// (`CLAIM_LAIR`/`GO_TO_SLEEP`) и настроения, кроме `Sulk`/`Leave`.
+    /// В Java наличие задачи бьёт ветку состояния уже без задачи.
+    pub default_task_work: bool,
     /// Анимация `Manufacture` (`MANUFACTURING` или `MELEE_ATTACK`); 0 — задачи нет.
     pub manufacture_animation: u8,
     pub eat_work: bool,
@@ -421,6 +450,19 @@ impl AnimInput {
                 .map(|work| DigKindView::from_code(work.kind_code())),
             research_work: creature.research_work().is_some(),
             training: creature.train_work().is_some(),
+            training_wall_target: creature
+                .train_work()
+                .is_some_and(|work| work.wall_target.is_some()),
+            // `HaulWork`/`GuardWork`/`PayWork`/`LairWork` и настроение,
+            // кроме `Sulk` (выше) и `Leave` (падение в портал выше):
+            // все — `default`-ветка Java, `STAND_STILL` на месте.
+            default_task_work: creature.haul_work().is_some()
+                || creature.guard_work().is_some()
+                || creature.pay_work().is_some()
+                || creature.lair_work().is_some()
+                || creature.mood_work().is_some_and(|work| {
+                    !matches!(work.task, MoodTask::Sulk | MoodTask::Leave { .. })
+                }),
             // `CreatureViewSystem.getManufactureAnimation`: только
             // настоящий ресурс (не `ArtResourceData::None`).
             manufacture_animation: if creature.manufacture_work().is_some() {
@@ -476,6 +518,8 @@ impl AnimInput {
             dig_kind: None,
             research_work: false,
             training: false,
+            training_wall_target: false,
+            default_task_work: false,
             manufacture_animation: 0,
             eat_work: false,
             eat_started: false,
@@ -508,10 +552,56 @@ impl AnimInput {
 
 /// `CreatureViewSystem.ELECTRIC_CHAIR_OBJECT_ID`.
 const ELECTRIC_CHAIR_OBJECT_ID: u8 = 61;
+/// Отдельная константа: в `observe`/`advance` имя `animation` занято
+/// локальной переменной выбранной анимации.
+const TORTURED_CHAIR_SKELETON_ANIM: u8 = animation::TORTURED_CHAIR_SKELETON;
+/// `CreatureViewControl.ELECTROCUTE_SKELETONS`: скелеты электростула для
+/// существ без собственного ресурса `TORTURED_CHAIR_SKELETON`.
+const ELECTROCUTE_SKELETONS: [&str; 6] = [
+    "Electrocute1",
+    "Electrocute2",
+    "Electrocute3",
+    "Electrocute4",
+    "Electrocute5",
+    "Electrocute6",
+];
 /// `CreatureViewSystem.ELECTROCUTION_TIME`: 3 с шока, 3 с сидения.
 const ELECTROCUTION_SECONDS: f64 = 3.0;
 /// `Sulk.SOUND_INTERVAL`: возглас каждые 4 с стояния.
 const SULK_SOUND_INTERVAL: f32 = 4.0;
+
+/// Ресурс анимации вида с fallback-ами выбора имени меша.
+///
+/// Общий случай — как в Java `Creature.getAnimation`: запись как есть
+/// (отсутствующая анимация — невидимое существо, общего fallback нет).
+/// Исключение — `DIG`: тайминг взмаха копания в логике Java
+/// (`DigTileTask.getSwingEnd`) берётся из `MELEE_ATTACK` («the imp's is
+/// called Imp_Dig», «Swings are the creatures' melee animations in the
+/// shipped data»), а пустой/NONE-слот `DIG` в поставленных данных виду
+/// нечего показать. Поэтому при отсутствующем или NONE `DIG` играется
+/// ресурс взмаха `MELEE_ATTACK`; при настоящем `DIG` поведение не меняется.
+fn animation_resource<'a>(
+    def: &'a ok_assets::kwd::creatures::Creature,
+    kind: u8,
+) -> Option<&'a ArtResource> {
+    let usable = |resource: Option<&ArtResource>| {
+        resource.filter(|r| !matches!(r.data, ArtResourceData::None) && !r.name.is_empty())
+    };
+    if kind == animation::DIG && usable(def.animation(kind)).is_none() {
+        if let Some(melee) = usable(def.animation(animation::MELEE_ATTACK)) {
+            return Some(melee);
+        }
+    }
+    def.animation(kind)
+}
+
+/// Выбор скелета электростула (`CreatureViewControl.ELECTROCUTE_SKELETONS`):
+/// в Java — случайный на каждый шок; здесь детерминированно от вида и
+/// счётчика шоков этого существа (стабилен внутри одного шока).
+fn electrocute_pick(pick: u8, creature_id: i16) -> &'static str {
+    let index = (usize::from(pick) + creature_id.rem_euclid(6) as usize) % 6;
+    ELECTROCUTE_SKELETONS[index]
+}
 
 /// Есть ли настоящая анимация: ресурс есть и его тип не `None`
 /// (`hasAnimation` в Java; в порте тип `None` — это `ArtResourceData::None`).
@@ -607,12 +697,20 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
             animation::STAND_STILL
         };
     }
-    if input.imprisoned {
-        return animation::ANGRY;
-    }
+    // Ветка задачи (`TaskComponent`) в Java идёт до ветки состояния AI:
+    // наличие задачи бьёт и `IMPRISONED`/`CELEBRATING`/`TORTURED`.
     // Палач с жертвой на устройстве хлещет её (`SPECIAL_1`).
     if input.torture_whip {
         return animation::SPECIAL_1;
+    }
+    if input.gamble_present {
+        return gamble_animation(
+            input.gamble_has_happy,
+            input.gamble_has_researching,
+            input.gamble_started,
+            input.gamble_elapsed,
+            input.gamble_cycle_len,
+        );
     }
     // `Sulk`: возглас каждые 4 с — `ANGRY` на одно проигрывание,
     // иначе стояние (Java держит состояние по `isPlaying(state, 1)`;
@@ -629,8 +727,58 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
             animation::STAND_STILL
         };
     }
+    if input.torture_device.is_some() {
+        // Палач-доброволец сам терпит пытку на устройстве.
+        return torture_device_animation(input.torture_device, input.device_chair_skeleton);
+    }
+    if input.training {
+        // `Train`: настенная мишень (`targetEntity != null`) — каст,
+        // манекен — удар ближнего боя.
+        return if input.training_wall_target {
+            animation::CAST_SPELL
+        } else {
+            animation::MELEE_ATTACK
+        };
+    }
+    if let Some(kind) = input.dig_kind {
+        // `getAnimation(TaskComponent)`: DIG_TILE -> DIG,
+        // CLAIM_* -> EATING, REPAIR/CLAIM_WALL -> SLEEPING.
+        return match kind {
+            DigKindView::Dig => animation::DIG,
+            DigKindView::ClaimTile | DigKindView::ClaimRoom => animation::EATING,
+            DigKindView::RepairWall | DigKindView::ClaimWall => animation::SLEEPING,
+        };
+    }
+    if input.research_work {
+        return animation::RESEARCHING;
+    }
+    if input.manufacture_animation != 0 {
+        return input.manufacture_animation;
+    }
+    if input.eat_work {
+        // Java `GO_TO_EAT` — default `STAND_STILL`, а по прибытии
+        // контроллер переходит в `EATING`; `started` — тот же момент.
+        return if input.eat_started {
+            animation::EATING
+        } else {
+            animation::STAND_STILL
+        };
+    }
+    if input.pray_work {
+        return animation::PRAYING;
+    }
+    if input.default_task_work {
+        // `default` Java: перевозка/охрана/жалованье/логово/настроение.
+        // В движении выше уже выиграла ходьба.
+        return animation::STAND_STILL;
+    }
     if input.tortured {
         return torture_device_animation(input.tortured_device, input.device_chair_skeleton);
+    }
+    // Java `IMPRISONED` — внутри `getAnimation(CreatureState)`, после
+    // специальных веток `CELEBRATING`/`TORTURED` и ветки задач.
+    if input.imprisoned && input.ai_state != Some(AiState::Celebrating) {
+        return animation::ANGRY;
     }
     match input.ai_state {
         // Без `CreatureAi` Java оставляет текущую анимацию вида.
@@ -642,45 +790,9 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
             }
         }
         Some(AiState::Idle) => animation::IDLE_1,
-        Some(AiState::Work) => {
-            if input.gamble_present {
-                gamble_animation(
-                    input.gamble_has_happy,
-                    input.gamble_has_researching,
-                    input.gamble_started,
-                    input.gamble_elapsed,
-                    input.gamble_cycle_len,
-                )
-            } else if input.torture_device.is_some() {
-                // Палач-доброволец сам терпит пытку на устройстве.
-                torture_device_animation(input.torture_device, input.device_chair_skeleton)
-            } else if input.training {
-                // `Train` по манекену; цель-стена в порту не представлена.
-                animation::MELEE_ATTACK
-            } else if let Some(kind) = input.dig_kind {
-                // `getAnimation(TaskComponent)`: DIG_TILE -> DIG,
-                // CLAIM_* -> EATING, REPAIR/CLAIM_WALL -> SLEEPING.
-                match kind {
-                    DigKindView::Dig => animation::DIG,
-                    DigKindView::ClaimTile | DigKindView::ClaimRoom => animation::EATING,
-                    DigKindView::RepairWall | DigKindView::ClaimWall => animation::SLEEPING,
-                }
-            } else if input.research_work {
-                animation::RESEARCHING
-            } else if input.manufacture_animation != 0 {
-                input.manufacture_animation
-            } else if input.eat_work {
-                if input.eat_started {
-                    animation::EATING
-                } else {
-                    animation::STAND_STILL
-                }
-            } else if input.pray_work {
-                animation::PRAYING
-            } else {
-                animation::STAND_STILL
-            }
-        }
+        // Задачи обработаны веткой выше; `WORK` без задачи у Java —
+        // `default` в `getAnimation(CreatureState)`.
+        Some(AiState::Work) => animation::STAND_STILL,
         Some(AiState::Eating) => animation::EATING,
         Some(AiState::Sleeping) => animation::SLEEPING,
         Some(AiState::MeleeAttack) => {
@@ -724,23 +836,24 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
     }
 }
 
-/// Порт `CreatureViewControl.isStopAnimation` / `isWorkAnimation`:
-/// ходьба и рука повторяются, работа и сон — тоже; остальные анимации
-/// проигрываются один раз (и `AnimationLoader` их останавливает).
+/// Порт `CreatureViewControl.isStopAnimation` / `isWorkAnimation`.
+///
+/// Java: `isStop = (target != current) || (current != WALK && current !=
+/// IN_HAND && !isWork)`, где `isWork` — состояния `WORK`, `DANCING`,
+/// `CELEBRATING`, `SLEEPING`, `RECUPERATING`. В порту цель `choose`
+/// каждый такт равна текущей анимации вида, поэтому остаётся:
+/// повторяется `WALK`/`IN_HAND` либо любая анимация в рабочем состоянии
+/// (для падения — тоже: `FALLBACK`/`IDLE_1` при рабочем AI). `RUN` в
+/// always-repeat набор Java не входит (и видом не выбирается вовсе).
+/// `RECUPERATING` в Rust слит с `Sleeping`.
 pub(crate) fn animation_repeats(input: AnimInput) -> bool {
-    if let Some(fall) = input.fall {
-        // `PORTAL_DROP` показывает IN_HAND, который не останавливается.
-        return fall == FallPhase::PortalDrop;
-    }
-    match choose_animation(input) {
-        animation::WALK | animation::RUN | animation::IN_HAND => true,
-        _ => match input.ai_state {
-            Some(AiState::Work | AiState::Dancing | AiState::Sleeping) => true,
-            // Танец празднования играет один раз, `HAPPY` — циклично.
-            Some(AiState::Celebrating) => choose_animation(input) == animation::HAPPY,
-            _ => false,
-        },
-    }
+    matches!(choose_animation(input), animation::WALK | animation::IN_HAND)
+        || matches!(
+            input.ai_state,
+            Some(
+                AiState::Work | AiState::Dancing | AiState::Celebrating | AiState::Sleeping
+            )
+        )
 }
 
 /// Порт `InHandLoaderCreatureModelContainer`: модель в руке всегда играет
@@ -1030,6 +1143,8 @@ mod tests {
             dig_kind: None,
             research_work: false,
             training: false,
+            training_wall_target: false,
+            default_task_work: false,
             manufacture_animation: 0,
             eat_work: false,
             eat_started: false,
@@ -1214,6 +1329,185 @@ mod tests {
     }
 
     #[test]
+    fn train_dummy_melees_wall_target_casts() {
+        // Java `getAnimation(Task TRAIN)`: `targetEntity == null` —
+        // MELEE_ATTACK, у настенной мишени — CAST_SPELL.
+        let mut i = input();
+        i.ai_state = Some(AiState::Work);
+        i.training = true;
+        assert_eq!(choose_animation(i), animation::MELEE_ATTACK, "манекен");
+        i.training_wall_target = true;
+        assert_eq!(choose_animation(i), animation::CAST_SPELL, "стенная мишень");
+
+        // Задача в Java бьёт ветку состояния без задачи.
+        i.ai_state = Some(AiState::Idle);
+        assert_eq!(choose_animation(i), animation::CAST_SPELL, "задача важнее AI");
+    }
+
+    #[test]
+    fn default_tasks_stand_still_over_ai_states() {
+        // Java `getAnimation(TaskComponent)` default: перевозка
+        // (FETCH/CARRY/DELIVER), GUARD, COLLECT_PAY, логово, настроение —
+        // STAND_STILL на месте (в движении выше выигрывает WALK).
+        for ai in [AiState::Idle, AiState::Eating, AiState::Work] {
+            let mut i = input();
+            i.ai_state = Some(ai);
+            i.default_task_work = true;
+            assert_eq!(choose_animation(i), animation::STAND_STILL, "{ai:?}");
+        }
+        // Задача важнее и пленника: IMPRISONED в Java — ветка AI.
+        let mut i = input();
+        i.ai_state = Some(AiState::Idle);
+        i.default_task_work = true;
+        i.imprisoned = true;
+        assert_eq!(choose_animation(i), animation::STAND_STILL);
+    }
+
+    #[test]
+    fn task_branch_beats_celebrating_and_imprisoned_ai() {
+        // GAMBLE-задача в Java проверяется до CELEBRATING-AI.
+        let mut i = input();
+        i.ai_state = Some(AiState::Celebrating);
+        i.celebrating_elapsed = Some(0.0);
+        i.dance_len = 10.0;
+        i.gamble_present = true;
+        i.gamble_started = true;
+        i.gamble_has_happy = true;
+        i.gamble_has_researching = true;
+        i.gamble_cycle_len = 2.0;
+        assert_eq!(choose_animation(i), animation::RESEARCHING);
+
+        // Пленник с задачей копания: задача важнее IMPRISONED-AI.
+        let mut i = input();
+        i.ai_state = Some(AiState::Work);
+        i.imprisoned = true;
+        i.dig_kind = Some(DigKindView::Dig);
+        assert_eq!(choose_animation(i), animation::DIG);
+
+        // Жертва пыток: специальная ветка TORTURED идёт до IMPRISONED.
+        let mut i = input();
+        i.imprisoned = true;
+        i.tortured = true;
+        assert_eq!(choose_animation(i), animation::TORTURED_WHEEL);
+    }
+
+    #[test]
+    fn repeat_set_matches_java_is_stop_animation_full_list() {
+        // RUN не входит в always-repeat Java (только WALK и IN_HAND).
+        let mut i = input();
+        i.navigation = true;
+        i.run = true;
+        assert_eq!(choose_animation(i), animation::RUN);
+        assert!(!animation_repeats(i), "RUN без рабочего AI останавливается");
+        i.run = false;
+        assert!(animation_repeats(i), "WALK повторяется");
+
+        // Падение: FALLBACK/IDLE_1 повторяются только в рабочем состоянии.
+        let mut i = input();
+        i.fall = Some(FallPhase::Conjured);
+        i.ai_state = Some(AiState::Work);
+        assert!(animation_repeats(i), "IDLE_1 при WORK — isWorkAnimation");
+        i.ai_state = Some(AiState::Idle);
+        assert!(!animation_repeats(i), "IDLE_1 при IDLE останавливается");
+    }
+
+    #[test]
+    fn electrocute_pick_cycles_all_skeletons_deterministically() {
+        let picks: Vec<&str> = (0..6).map(|pick| electrocute_pick(pick, 1)).collect();
+        let mut sorted = picks.clone();
+        sorted.sort_unstable();
+        let mut expected: Vec<&str> = ELECTROCUTE_SKELETONS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(sorted, expected);
+        assert_eq!(electrocute_pick(3, 7), electrocute_pick(3, 7));
+    }
+
+    #[test]
+    fn dig_resource_falls_back_to_melee_swing_when_slot_empty() {
+        use std::collections::HashMap;
+
+        use ok_assets::kwd::creatures::Creature;
+
+        let resource = |name: &str, data| ArtResource {
+            name: name.into(),
+            flags: 0,
+            type_raw: 0,
+            r#type: None,
+            sometimes_one: 0,
+            start_af: None,
+            end_af: None,
+            unknown_n: None,
+            data,
+        };
+        let melee = resource(
+            "melee-swing",
+            ArtResourceData::AnimatingMesh {
+                frames: 15,
+                fps: 20,
+                start_dist: 0,
+                end_dist: 0,
+            },
+        );
+        let def_with = |animations: HashMap<u8, Option<ArtResource>>| Creature {
+            creature_id: 1,
+            animations,
+            ..Creature::default()
+        };
+
+        // DIG — NONE-запись: показывается взмах MELEE_ATTACK (Imp_Dig).
+        let def = def_with(HashMap::from([
+            (animation::DIG, Some(resource("dig-slot", ArtResourceData::None))),
+            (animation::MELEE_ATTACK, Some(melee.clone())),
+        ]));
+        assert_eq!(
+            animation_resource(&def, animation::DIG).map(|r| r.name.as_str()),
+            Some("melee-swing")
+        );
+
+        // DIG отсутствует вовсе — тот же fallback.
+        let def = def_with(HashMap::from([(
+            animation::MELEE_ATTACK,
+            Some(melee.clone()),
+        )]));
+        assert_eq!(
+            animation_resource(&def, animation::DIG).map(|r| r.name.as_str()),
+            Some("melee-swing")
+        );
+
+        // Настоящий DIG важнее MELEE.
+        let def = def_with(HashMap::from([
+            (
+                animation::DIG,
+                Some(resource(
+                    "dig-slot",
+                    ArtResourceData::AnimatingMesh {
+                        frames: 9,
+                        fps: 9,
+                        start_dist: 0,
+                        end_dist: 0,
+                    },
+                )),
+            ),
+            (animation::MELEE_ATTACK, Some(melee)),
+        ]));
+        assert_eq!(
+            animation_resource(&def, animation::DIG).map(|r| r.name.as_str()),
+            Some("dig-slot")
+        );
+
+        // Общего fallback у других анимаций нет (как в Java).
+        let def = def_with(HashMap::from([(
+            animation::WALK,
+            Some(resource("walk-slot", ArtResourceData::None)),
+        )]));
+        assert_eq!(
+            animation_resource(&def, animation::WALK).map(|r| r.name.as_str()),
+            Some("walk-slot")
+        );
+        assert!(animation_resource(&def, animation::RUN).is_none());
+    }
+
+    #[test]
     fn gamble_animation_cycles_by_three_play_blocks() {
         // Блоки по 3 проигрывания (len=2 с => блок 6 с); «бросок»
         // (cycle*37+11)%100: 11, 48 — research, 59 — happy, 85 — idle.
@@ -1305,7 +1599,10 @@ mod tests {
         i.dance_len = 2.0;
         i.celebrating_elapsed = Some(1.0);
         assert_eq!(choose_animation(i), animation::DANCE);
-        assert!(!animation_repeats(i), "танец празднования — один раз");
+        // Java `isWorkAnimation` включает CELEBRATING целиком: танец
+        // повторяется загрузчиком, но вид переключает его на HAPPY после
+        // одной длины по KWD (`choose_animation` выше).
+        assert!(animation_repeats(i), "CELEBRATING — рабочее состояние Java");
         i.celebrating_elapsed = Some(3.0);
         assert_eq!(choose_animation(i), animation::HAPPY);
         assert!(animation_repeats(i), "HAPPY в праздновании повторяется");
