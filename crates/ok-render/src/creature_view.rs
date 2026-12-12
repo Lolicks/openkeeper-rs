@@ -76,7 +76,7 @@ impl CreatureViews {
             // Текущая анимация нужна ветке «нет AI» (`CreatureViewSystem`
             // оставляет `state.state` без изменений).
             let current = self.0.get(&id).map_or(0, |view| view.animation);
-            let input = AnimInput::from_creature(world, creature, phase, kwd, current);
+            let input = AnimInput::from_creature(world, id, creature, phase, kwd, current);
             let animation = choose_animation(input);
             let repeat = animation_repeats(input);
             let hidden = hidden_in_world(creature);
@@ -129,7 +129,7 @@ impl CreatureViews {
             );
             if phase != view.fall_phase {
                 view.fall_phase = phase;
-                let input = AnimInput::from_creature(world, creature, phase, kwd, current);
+                let input = AnimInput::from_creature(world, id, creature, phase, kwd, current);
                 let animation = choose_animation(input);
                 view.repeat = animation_repeats(input);
                 if view.animation != animation {
@@ -361,6 +361,7 @@ impl AnimInput {
     #[allow(clippy::too_many_arguments)]
     fn from_creature(
         world: &World,
+        id: WorldCreatureId,
         creature: &WorldCreature,
         fall: Option<FallPhase>,
         kwd: &ok_assets::kwd::KwdFile,
@@ -457,6 +458,8 @@ impl AnimInput {
             // кроме `Sulk` (выше) и `Leave` (падение в портал выше):
             // все — `default`-ветка Java, `STAND_STILL` на месте.
             default_task_work: creature.haul_work().is_some()
+                || creature.collect_work().is_some()
+                || world.gold_work_target(id).is_some()
                 || creature.guard_work().is_some()
                 || creature.pay_work().is_some()
                 || creature.lair_work().is_some()
@@ -584,9 +587,9 @@ fn animation_resource<'a>(
     def: &'a ok_assets::kwd::creatures::Creature,
     kind: u8,
 ) -> Option<&'a ArtResource> {
-    let usable = |resource: Option<&ArtResource>| {
+    fn usable<'a>(resource: Option<&'a ArtResource>) -> Option<&'a ArtResource> {
         resource.filter(|r| !matches!(r.data, ArtResourceData::None) && !r.name.is_empty())
-    };
+    }
     if kind == animation::DIG && usable(def.animation(kind)).is_none() {
         if let Some(melee) = usable(def.animation(animation::MELEE_ATTACK)) {
             return Some(melee);

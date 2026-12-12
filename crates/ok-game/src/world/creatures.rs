@@ -812,6 +812,11 @@ impl WorldCreature {
         self.haul_work.as_ref()
     }
 
+    /// Задача сбора выигрыша казино (`CollectWinningsTask`), если назначена.
+    pub fn collect_work(&self) -> Option<&super::CollectWork> {
+        self.collect_work.as_ref()
+    }
+
     pub(super) fn stopped_or_at_walk_end(&self) -> bool {
         self.navigation.as_ref().is_none_or(|nav| {
             nav.waypoints

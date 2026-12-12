@@ -631,14 +631,27 @@ fn auto_size(node: &UiNode, base: f32) -> f32 {
 }
 
 /// Высота содержимого панели с учётом padding, margin и вложенных детей.
+/// Зависит от `childLayout`: вертикальный ряд суммирует детей, а
+/// горизонтальный ряд и overlay/center — берут максимум (дети в ряд не
+/// складываются по высоте). Суммирование для всех направлений раздувало
+/// высоту панелей HUD (сердце/золото/миникарта уезжали вниз).
 fn content_height(node: &UiNode, base: f32) -> f32 {
     let padding = sides(node, "padding");
-    let mut total = padding[1] + padding[3];
+    let vertical = !matches!(
+        node.attrs.get("childLayout").map(|s| s.trim()),
+        Some("horizontal" | "center" | "overlay")
+    );
+    let mut inner = 0.0f32;
     for child in &node.children {
         let margin = sides(child, "margin");
-        total += margin[1] + margin[3] + main_size(child, true, base).unwrap_or(0.0);
+        let h = margin[1] + margin[3] + main_size(child, true, base).unwrap_or(0.0);
+        if vertical {
+            inner += h;
+        } else {
+            inner = inner.max(h);
+        }
     }
-    total
+    padding[1] + padding[3] + inner
 }
 
 fn auto_height(node: &UiNode) -> f32 {
