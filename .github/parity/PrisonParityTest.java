@@ -29,6 +29,7 @@ import toniarts.openkeeper.game.controller.IMapController;
 import toniarts.openkeeper.game.controller.ObjectsController;
 import toniarts.openkeeper.game.controller.creature.CreatureController;
 import toniarts.openkeeper.game.controller.IPlayerController;
+import toniarts.openkeeper.game.controller.player.PlayerCreatureControl;
 import toniarts.openkeeper.game.data.Keeper;
 import toniarts.openkeeper.game.controller.room.AbstractRoomController.ObjectType;
 import toniarts.openkeeper.game.controller.room.IRoomController;
@@ -178,7 +179,19 @@ class PrisonParityTest {
         });
         var players = new ArrayList<IPlayerController>();
         for (short owner : OWNERS) {
-            var player = LibraryResearchParityTest.keeper(owner, kwd, spell, owner == 3 ? prisonRoom : lair);
+            var base = LibraryResearchParityTest.keeper(owner, kwd, spell, owner == 3 ? prisonRoom : lair);
+            // HealthSystem.canRiseAsSkeleton asks the controlling keeper for its creature control (skeleton
+            // count); LibraryResearchParityTest.keeper does not serve it, so wrap it here with a real
+            // PlayerCreatureControl over the synthetic catalog (no creatures ever register, count stays 0).
+            var creatureControl = new PlayerCreatureControl(base.getKeeper(), types.get((short) 1), types.values());
+            var player = proxy(IPlayerController.class, (p, m, a) -> switch (m.getName()) {
+                case "getKeeper" -> base.getKeeper();
+                case "getSpellControl" -> base.getSpellControl();
+                case "getRoomControl" -> base.getRoomControl();
+                case "getResearchControl" -> base.getResearchControl();
+                case "getCreatureControl" -> creatureControl;
+                default -> throw new AssertionError(m.getName());
+            });
             player.getRoomControl().init(List.of());
             players.add(player);
         }
@@ -520,7 +533,14 @@ class PrisonParityTest {
                 yield rows[at.y].charAt(at.x) == '#';
             }
             case "getRoomController" -> prison.getEntityId().equals(a[0]) ? prison : null;
-            case "getRoomsByFunction" -> a[0] == ObjectType.PRISONER && (short) a[1] == 3 ? List.of(prison) : List.of();
+            // Mutable, as MapController's own list: callers sort it in place.
+            case "getRoomsByFunction" -> {
+                var rooms = new ArrayList<IRoomController>();
+                if (a[0] == ObjectType.PRISONER && (short) a[1] == 3) {
+                    rooms.add(prison);
+                }
+                yield rooms;
+            }
             case "getPlayerSkeletonCapacity" -> skeletonCapacity;
             case "isWater", "isLava", "isSelected", "isClaimableWall", "isClaimableTile", "isRepairableWall", "isClaimableRoom" -> false;
             case "addListener" -> null;

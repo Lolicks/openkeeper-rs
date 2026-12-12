@@ -7,4 +7,4 @@
 # smilesChance,moneyChance,jackpotAmount,payLimit,missedAnger%. Seed 847: первый бросок джекпота
 # (FastMath шаг 3 в Java, общий генератор шаг 2 в порту) равен 42 в обеих сценах.
 # Игрок стоит на скамье с начала (см. комментарий в CasinoParityTest про такт прибытия).
-casino-jackpot|847|##########/#........#/#..CCCC..#/#..CCCC..#/#..CCCC..#/#..CCCC..#/##########|380|3:5,4:1||hp=100,width=0,drink=100,dance=25,maxgold=1000,goldheld=100,see=8,hear=8,speed=2|0,5,1000,1,2,0,-8,0,0,43,20000,1000,240,100
+casino-jackpot|847|##########/#........#/#..CCCC..#/#..CCCC..#/#..CCCC..#/#..CCCC..#/##########|380|3:5,4:1|1 @0=5,4:WORK:t-:hp100:-;31 @0=5,4:CELEBRATING:t-:hp100:-|hp=100,width=0,drink=100,dance=25,maxgold=1000,goldheld=100,see=8,hear=8,speed=2|0,5,1000,1,2,0,-8,0,0,43,20000,1000,240,100

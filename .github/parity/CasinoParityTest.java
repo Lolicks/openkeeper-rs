@@ -490,7 +490,14 @@ class CasinoParityTest {
                 yield rows[at.y].charAt(at.x) == '#';
             }
             case "getRoomController" -> casino.getEntityId().equals(a[0]) ? casino : null;
-            case "getRoomsByFunction" -> a[0] == ObjectType.GAMBLER && (short) a[1] == 3 ? List.of(casino) : List.of();
+            // Mutable, as MapController's own list: assignCollectWinningsTask sorts it in place.
+            case "getRoomsByFunction" -> {
+                var rooms = new ArrayList<IRoomController>();
+                if (a[0] == ObjectType.GAMBLER && (short) a[1] == 3) {
+                    rooms.add(casino);
+                }
+                yield rooms;
+            }
             case "isWater", "isLava", "isSelected", "isClaimableWall", "isClaimableTile", "isRepairableWall", "isClaimableRoom" -> false;
             case "addListener" -> null;
             default -> throw new AssertionError(m.getName());
