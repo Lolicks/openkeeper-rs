@@ -239,7 +239,8 @@ mod tests {
     fn ranged_trainee_picks_wall_target_and_recoils_it() {
         use ok_assets::kwd::catalog2::{creature_spell_flag, CreatureSpell as CatalogSpell};
 
-        use super::super::{CreatureSpellSlot, WorldObject};
+        use super::super::WorldObject;
+        use super::super::creatures::CreatureSpellSlot;
 
         let (mut kwd, mut world, id) = fixture();
         kwd.creature_spells = Some(

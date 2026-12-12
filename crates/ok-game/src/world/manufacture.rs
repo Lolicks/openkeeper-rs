@@ -318,10 +318,11 @@ mod tests {
         let capacity = world.crate_capacity_live(&kwd, room_index);
         assert!(capacity > 0);
         {
+            let any_object = world.objects().next().expect("object").0;
             let storage = world.workshops.entry(room_index).or_default();
             for _ in 0..capacity {
                 storage.crates.push(WorkshopCrate {
-                    object: world.objects().next().expect("object").0,
+                    object: any_object,
                     kind: ResearchableType::Trap,
                     type_id: 1,
                     hauled_by: None,
