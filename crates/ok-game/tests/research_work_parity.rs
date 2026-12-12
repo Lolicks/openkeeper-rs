@@ -366,6 +366,7 @@ Some(AiState::Stunned) => "STUNNED",
                     Some(AiState::CastSpell) => "CAST_SPELL",
                     Some(AiState::Follow) => "FOLLOW",
                     Some(AiState::CombatPit) => "COMBAT_PIT",
+        Some(AiState::EnteringDungeon) => "ENTERING_DUNGEON",
                     None => "-",
                 })
                 .collect();

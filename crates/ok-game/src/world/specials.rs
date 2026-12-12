@@ -18,7 +18,7 @@ use super::events::{GameEvent, GameEventType};
 use super::mood::CreatureMood;
 use super::pay::misc_value;
 use super::research_work::AiState;
-use super::{World, WorldCreatureId, WorldObjectId};
+use super::{SpawnKind, World, WorldCreatureId, WorldObjectId};
 
 /// `ObjectsController.OBJECT_SPECIAL_*_ID`.
 const SPECIAL_INCREASE_LEVEL: u8 = 117;
@@ -119,12 +119,15 @@ impl World {
                 if let Some(imp) = kwd.imp() {
                     let imp_id = imp.creature_id;
                     for _ in 0..amount.max(0) {
+                        // `GameWorldController.receiveImps`:
+                        // `SpawnType.CONJURE` — бесы падают вызванными.
                         self.spawn_creature(
                             kwd,
                             imp_id,
                             player_id,
                             [position[0], position[2]],
                             RECEIVE_IMPS_LEVEL,
+                            SpawnKind::Conjure,
                         );
                     }
                 }

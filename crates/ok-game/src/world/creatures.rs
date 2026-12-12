@@ -60,6 +60,27 @@ pub struct CreatureFall {
     pub height: f32,
 }
 
+/// Порт `ICreaturesController.SpawnType` (порядок Java): чем существо
+/// появляется в мире (`CreaturesController.setCreatureStateAndPosition`,
+/// :446-469). Только `ENTRANCE` входит в подземелье (`ENTERING_DUNGEON`
+/// до сдвига на `PORTAL_ENTRANCE`); `CONJURE` падает вызванным без
+/// автомата; `PLACE` и `DROP` в порту спавна автомата не получают
+/// (`PLACE` — `IDLE` со следующего такта, `DROP` — состоянием по месту,
+/// которое здесь пока не используется: его несут сброс рукой и метка
+/// `ACT_AS_DROPPED` партии героев).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnKind {
+    /// `PLACE`: существо поставлено на место.
+    Place,
+    /// `DROP`: «брошено» (редактор/тюрьма/пыточная) — для будущего
+    /// использования спавном, сейчас вызовов с ним нет.
+    Drop,
+    /// `ENTRANCE`: вход через портал в подземелье.
+    Entrance,
+    /// `CONJURE`: вызвано (бесы спецпредмета, `CreateCreature`, Жнец).
+    Conjure,
+}
+
 /// `CreaturesController.HERO_LAIR_TERRAIN_ID`: земля Логова героев, на
 /// которую возвращается герой-`tool` из Hero Toolbox.
 pub(super) const HERO_LAIR_TERRAIN_ID: u8 = 35;
@@ -1209,10 +1230,14 @@ impl World {
     }
 
     /// Порт `CreaturesController.spawnCreature(short, short, int, Vector2f,
-    /// SpawnType.PLACE)`: внутренний спавн существа по определению из KWD.
+    /// SpawnType)`: внутренний спавн существа по определению из KWD.
     /// `None`, если вида нет в каталоге (`kwdFile.getCreature` вернул бы
     /// `null`). Как и Java, создаёт здоровое существо нужного уровня без
-    /// золота и триггера; `SpawnType.PLACE` — стоя на полу.
+    /// золота и триггера; начальное состояние и поза — по `kind`
+    /// (`setCreatureStateAndPosition`, :446-469): `ENTRANCE` —
+    /// `ENTERING_DUNGEON` на месте спавна, `CONJURE` — падение
+    /// `CONJURED` с `DROP_HEIGHT` без автомата, `PLACE`/`DROP` —
+    /// автомата нет до первого такта.
     ///
     /// Склепы и точная вместимость Кладбища по-прежнему TODO: в Rust нет
     /// `GraveyardController.constructObjects`, см. `world/graveyard.rs`.
@@ -1223,6 +1248,7 @@ impl World {
         owner_id: u8,
         position: [f32; 2],
         level: u8,
+        kind: SpawnKind,
     ) -> Option<WorldCreatureId> {
         let def = kwd.creatures.as_ref()?.get(&creature_id)?;
         let base = CreatureThing {
@@ -1261,6 +1287,30 @@ impl World {
             false,
         );
         self.creatures[id.0].pose.position = position;
+        // `setCreatureStateAndPosition`: `ENTRANCE` — `CreatureAi` в
+        // `ENTERING_DUNGEON` с момента спавна (центр портала — позиция
+        // спавна; сдвиг на `PORTAL_ENTRANCE` применит завершение входа),
+        // `CONJURE` — без `CreatureAi` и с `CreatureFall(CONJURED)` на
+        // высоте `DROP_HEIGHT` (`Position` в :395), `PLACE`/`DROP` авто-
+        // мат здесь не получают (`PLACE` = `IDLE` в Java; `DROP` =
+        // состояние по месту, в порту его спавну не несёт).
+        match kind {
+            SpawnKind::Entrance => {
+                let creature = &mut self.creatures[id.0];
+                creature.ai_state = Some(AiState::EnteringDungeon);
+                creature.recorded_state = Some(AiState::EnteringDungeon);
+                creature.state_started_at = self.game_time;
+            }
+            SpawnKind::Conjure => {
+                let creature = &mut self.creatures[id.0];
+                creature.fall = Some(CreatureFall {
+                    fall_type: FallType::Conjured,
+                    height: DROP_HEIGHT,
+                });
+                creature.falling = true;
+            }
+            SpawnKind::Place | SpawnKind::Drop => {}
+        }
         Some(id)
     }
 

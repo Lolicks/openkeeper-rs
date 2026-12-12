@@ -495,7 +495,7 @@ mod tests {
         assert_eq!(work.device, victim_device);
 
         let second = world
-            .spawn_creature(&kwd, 3, OWNER, [5.0, 4.0], 1)
+            .spawn_creature(&kwd, 3, OWNER, [5.0, 4.0], 1, crate::world::SpawnKind::Place)
             .expect("second torturer");
         assert!(world.try_assign_torture(&kwd, second, def, 0.0, &mut rng));
         let work = world.creatures[second.0].torture_work.expect("assigned");

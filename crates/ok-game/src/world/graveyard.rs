@@ -411,7 +411,7 @@ impl World {
         };
 
         if self
-            .spawn_creature(kwd, creature_id, owner_id, location, 1)
+            .spawn_creature(kwd, creature_id, owner_id, location, 1, crate::world::SpawnKind::Place)
             .is_some()
         {
             self.emit_game_event(
@@ -668,7 +668,7 @@ mod tests {
             .created_creature_id = 99;
         assert!(
             world
-                .spawn_creature(&kwd, 99, OWNER, [1.0, 1.0], 1)
+                .spawn_creature(&kwd, 99, OWNER, [1.0, 1.0], 1, crate::world::SpawnKind::Place)
                 .is_none(),
             "неизвестный вид не спавнится"
         );
@@ -688,7 +688,7 @@ mod tests {
     fn spawn_creature_places_living_creature() {
         let (kwd, mut world) = fixture(6, 6, &[(0, 0)], vec![], 5.0);
         let id = world
-            .spawn_creature(&kwd, VAMPIRE_CREATURE, OWNER, [4.0, 3.0], 1)
+            .spawn_creature(&kwd, VAMPIRE_CREATURE, OWNER, [4.0, 3.0], 1, crate::world::SpawnKind::Place)
             .expect("vampire spawned");
         let creature = world.creature(id).expect("creature");
         assert_eq!(creature.creature_id, VAMPIRE_CREATURE);

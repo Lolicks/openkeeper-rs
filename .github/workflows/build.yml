@@ -62,6 +62,8 @@ jobs:
           OPENKEEPER_MOOD_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/mood.trace
           OPENKEEPER_COMBAT_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/combat.trace
           OPENKEEPER_SPELL_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/spell.trace
+          OPENKEEPER_PIT_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/pit.trace
+          OPENKEEPER_HEART_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/heart.trace
           OPENKEEPER_EXPERIENCE_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/experience.trace
           OPENKEEPER_DISTURBANCE_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/disturbance.trace
           OPENKEEPER_MANA_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/mana.trace

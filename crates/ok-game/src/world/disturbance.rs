@@ -344,6 +344,7 @@ mod tests {
             "IDLE" => Some(AiState::Idle),
             "WORK" => Some(AiState::Work),
             "TELLING_OFF" => Some(AiState::TellingOff),
+            "ENTERING_DUNGEON" => Some(AiState::EnteringDungeon),
             "DEAD" => None,
             other => panic!("неизвестное состояние {other}"),
         }
@@ -357,6 +358,7 @@ mod tests {
             Some(AiState::Idle) => "IDLE",
             Some(AiState::Work) => "WORK",
             Some(AiState::TellingOff) => "TELLING_OFF",
+            Some(AiState::EnteringDungeon) => "ENTERING_DUNGEON",
             other => panic!("неизвестное состояние {other:?}"),
         }
     }

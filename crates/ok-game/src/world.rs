@@ -22,7 +22,9 @@ use crate::researchable::ResearchableType;
 
 mod creatures;
 mod hero_parties;
-pub use creatures::{CreatureCondition, CreatureOrder, Turncoat, WorldCreature, WorldCreatureId};
+pub use creatures::{
+    CreatureCondition, CreatureOrder, SpawnKind, Turncoat, WorldCreature, WorldCreatureId,
+};
 mod effects_tick;
 mod events;
 pub use events::{

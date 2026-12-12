@@ -746,6 +746,7 @@ mod tests {
             "WORK" => AiState::Work,
             "FIGHT" => AiState::Fight,
             "MELEE_ATTACK" => AiState::MeleeAttack,
+            "ENTERING_DUNGEON" => AiState::EnteringDungeon,
             "UNCONSCIOUS" => AiState::Idle,
             other => panic!("неизвестное состояние {other}"),
         }

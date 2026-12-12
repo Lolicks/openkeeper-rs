@@ -278,6 +278,7 @@ impl World {
                         shot.owner_id,
                         [shot.position[0], shot.position[2]],
                         1,
+                        super::creatures::SpawnKind::Conjure,
                     ) {
                         let creature = &mut self.creatures[id.0];
                         creature.fall = Some(super::creatures::CreatureFall {
@@ -481,6 +482,7 @@ impl World {
                         shot.owner_id,
                         [shot.position[0], shot.position[2]],
                         level,
+                        super::creatures::SpawnKind::Conjure,
                     ) {
                         let creature = &mut self.creatures[id.0];
                         creature.fall = Some(super::creatures::CreatureFall {
@@ -544,6 +546,7 @@ impl World {
                                 shot.owner_id,
                                 position,
                                 1,
+                                super::creatures::SpawnKind::Place,
                             ) {
                                 let created = &mut self.creatures[new_id.0];
                                 created.pose.rotation = rotation;

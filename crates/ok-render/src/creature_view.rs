@@ -706,6 +706,8 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
         Some(AiState::Dancing) => animation::DANCE,
         Some(AiState::CastSpell) => animation::CAST_SPELL,
         Some(AiState::Stunned) => animation::STUNNED,
+        // `CreatureViewSystem.getAnimation(ENTERING_DUNGEON)`: ENTRANCE.
+        Some(AiState::EnteringDungeon) => animation::ENTRANCE,
         // Java `getAnimation` для этих состояний отдаёт `STAND_STILL`.
         Some(
             AiState::Fight
@@ -1187,6 +1189,8 @@ mod tests {
         assert_eq!(choose_animation(i), animation::MELEE_ATTACK);
         i.ai_state = Some(AiState::Fight);
         assert_eq!(choose_animation(i), animation::STAND_STILL);
+        i.ai_state = Some(AiState::EnteringDungeon);
+        assert_eq!(choose_animation(i), animation::ENTRANCE);
         i.ai_state = Some(AiState::Idle);
         assert_eq!(choose_animation(i), animation::IDLE_1);
         i.ai_state = None;

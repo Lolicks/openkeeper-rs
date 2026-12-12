@@ -23,7 +23,7 @@ use ok_assets::kwd::{lev_flag, KwdFile};
 
 use crate::navigation::JavaRandom;
 
-use super::creatures::CreatureCondition;
+use super::creatures::{CreatureCondition, SpawnKind};
 use super::events::{GameEvent, GameEventType};
 use super::pay::misc_value;
 use super::World;
@@ -373,8 +373,9 @@ impl World {
                     {
                         let imp_id = imp_id.expect("checked above");
                         let position = [coordinate.0 as f32, coordinate.1 as f32];
+                        // `spawnFreeImp`: `SpawnType.PLACE` — без входа.
                         if self
-                            .spawn_creature(kwd, imp_id, owner, position, 1)
+                            .spawn_creature(kwd, imp_id, owner, position, 1, SpawnKind::Place)
                             .is_some()
                         {
                             // `emit(IMPS_CREATED, vector2fToVector3(spot))`:
@@ -454,7 +455,11 @@ impl World {
                         continue;
                     };
                     let position = [coordinate.0 as f32, coordinate.1 as f32];
-                    if let Some(id) = self.spawn_creature(kwd, creature_id, owner, position, 1)
+                    // `CreatureSpawnSystem.evaluatePortalSpawn`:
+                    // `SpawnType.ENTRANCE` — существо входит в подземелье
+                    // на центре портала.
+                    if let Some(id) = self
+                        .spawn_creature(kwd, creature_id, owner, position, 1, SpawnKind::Entrance)
                     {
                         // `new PortalAttracted()` + `onSpawn`.
                         if let Some(creature) = self.creatures.get_mut(id.0) {
@@ -1092,7 +1097,9 @@ fn is_unique_layout_at(
 mod tests {
     use super::*;
     use ok_assets::kwd::catalog::Room;
-    use ok_assets::kwd::creatures::{Attraction, CreatureAttributes};
+    use crate::world::AiState;
+    use ok_assets::kwd::art::{ArtResource, ArtResourceData, ArtResourceType};
+    use ok_assets::kwd::creatures::{animation_type, offset_type, Attraction, CreatureAttributes};
     use ok_assets::kwd::terrain::{terrain_flag, Terrain};
     use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
     use ok_assets::kwd::variables::{Availability, CreaturePool, MiscVariable, Variables};
@@ -1287,6 +1294,8 @@ mod tests {
             .last()
             .expect("imp");
         assert_eq!(imp.pose.position, [1.0, 1.0]);
+        // `spawnFreeImp` — `SpawnType.PLACE`: бес Сердца не входит.
+        assert_eq!(imp.ai_state, None, "бес Сердца — PLACE, без входа");
     }
 
     #[test]
@@ -1310,6 +1319,115 @@ mod tests {
         world.game_time = 21.0;
         world.tick_creature_spawn(&kwd, &mut rng);
         assert_eq!(count(&world, 2), 2);
+    }
+
+    #[test]
+    fn portal_spawn_enters_dungeon() {
+        let (kwd, mut world) = fixture(false);
+        let mut rng = JavaRandom::new(1);
+        world.game_time = 0.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        world.game_time = 10.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert_eq!(count(&world, 2), 1);
+        let spawned = world
+            .creatures
+            .iter()
+            .filter(|c| c.creature_id == 2)
+            .last()
+            .expect("портальник");
+        // `evaluatePortalSpawn` — `SpawnType.ENTRANCE`: `ENTERING_DUNGEON`
+        // (автомат и запись) в центре портала (8, 2) с момента спавна.
+        assert_eq!(spawned.ai_state, Some(AiState::EnteringDungeon));
+        assert_eq!(spawned.recorded_state, Some(AiState::EnteringDungeon));
+        assert_eq!(spawned.state_started_at, 10.0);
+        assert_eq!(spawned.pose.position, [8.0, 2.0]);
+        assert!(spawned.portal_attracted);
+    }
+
+    #[test]
+    fn entrance_completes_with_portal_offset_then_idle() {
+        let (mut kwd, mut world) = fixture(false);
+        // `ENTRANCE`: 30 кадров / 10 fps = 3 с; сдвиг портала (0.5, -0.25).
+        {
+            let def = kwd
+                .creatures
+                .as_mut()
+                .expect("creatures")
+                .get_mut(&2)
+                .expect("creature 2");
+            def.animations.insert(
+                animation_type::ENTRANCE,
+                Some(ArtResource {
+                    name: "entrance-fixture".into(),
+                    flags: 0,
+                    type_raw: 0,
+                    r#type: Some(ArtResourceType::AnimatingMesh),
+                    sometimes_one: 0,
+                    start_af: None,
+                    end_af: None,
+                    unknown_n: None,
+                    data: ArtResourceData::AnimatingMesh {
+                        frames: 30,
+                        fps: 10,
+                        start_dist: 0,
+                        end_dist: 0,
+                    },
+                }),
+            );
+            def.animation_offsets[offset_type::PORTAL_ENTRANCE as usize] = [0.5, -0.25, 0.0];
+        }
+        world.game_time = 5.0;
+        let id = world
+            .spawn_creature(&kwd, 2, OWNER, [8.0, 2.0], 1, SpawnKind::Entrance)
+            .expect("spawn");
+        assert_eq!(world.creatures[id.0].ai_state, Some(AiState::EnteringDungeon));
+        let mut rng = JavaRandom::new(1);
+        // Ровно 3 с: `isStateTimeExceeded` — строго меньше прошедшего.
+        world.tick_researcher(&kwd, id, 8.0, 1.0 / 30.0, &mut rng);
+        assert_eq!(world.creatures[id.0].ai_state, Some(AiState::EnteringDungeon));
+        assert_eq!(world.creatures[id.0].pose.position, [8.0, 2.0]);
+        // Срок истёк: сдвиг на `PORTAL_ENTRANCE` применён, состояние ушло.
+        world.tick_researcher(&kwd, id, 8.5, 1.0 / 30.0, &mut rng);
+        let creature = &world.creatures[id.0];
+        assert_ne!(creature.ai_state, Some(AiState::EnteringDungeon));
+        assert_eq!(creature.recorded_state, creature.ai_state);
+        assert_eq!(creature.pose.position, [8.5, 1.75]);
+    }
+
+    #[test]
+    fn place_spawn_has_no_ai_and_conjure_falls() {
+        let (kwd, mut world) = fixture(false);
+        world.game_time = 0.0;
+        let placed = world
+            .spawn_creature(&kwd, 2, OWNER, [4.0, 4.0], 1, SpawnKind::Place)
+            .expect("spawn");
+        assert_eq!(world.creatures[placed.0].ai_state, None);
+        assert!(!world.creatures[placed.0].falling);
+        let mut rng = JavaRandom::new(1);
+        world.tick_researcher(&kwd, placed, 0.0, 1.0 / 30.0, &mut rng);
+        assert_ne!(
+            world.creatures[placed.0].ai_state,
+            Some(AiState::EnteringDungeon),
+            "`PLACE` не входит (`IDLE` со следующего такта)"
+        );
+
+        // `CONJURE` (`receiveImps`/`CreateCreature`): в Java нет
+        // `CreatureAi` — падение `CONJURED` с `DROP_HEIGHT`, не вход.
+        let conjured = world
+            .spawn_creature(&kwd, 1, OWNER, [4.0, 4.0], 1, SpawnKind::Conjure)
+            .expect("spawn");
+        let imp = &world.creatures[conjured.0];
+        assert_eq!(imp.ai_state, None);
+        assert!(imp.falling);
+        assert_eq!(
+            imp.fall.map(|fall| fall.fall_type),
+            Some(super::super::creatures::FallType::Conjured)
+        );
+        assert_eq!(
+            imp.fall.map(|fall| fall.height),
+            Some(super::super::creatures::DROP_HEIGHT)
+        );
     }
 
     #[test]

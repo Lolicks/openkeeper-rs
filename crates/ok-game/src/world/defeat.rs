@@ -128,6 +128,7 @@ impl World {
                 || creature.tortured
                 || creature.condition != CreatureCondition::Mobile
                 || creature.falling
+                || creature.ai_state == Some(AiState::EnteringDungeon)
                 || creature.ai_state == Some(AiState::MeleeAttack)
                 || creature.ai_state == Some(AiState::CastSpell)
                 || creature

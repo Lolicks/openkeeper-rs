@@ -67,7 +67,7 @@ use crate::researchable::{ResearchableEntity, ResearchableType};
 use crate::player_stats::PlayerStatsControl;
 use crate::world::{
     AiState, CreatureCondition, GameEvent, GameEventEntity, GameEventListener, GameEventListenerRef,
-    GameEventType, WorldActionPoint, WorldCreatureId, WorldDoorId, WorldObjectId,
+    GameEventType, SpawnKind, WorldActionPoint, WorldCreatureId, WorldDoorId, WorldObjectId,
     NEUTRAL_PLAYER_ID,
 };
 use crate::World;
@@ -1731,7 +1731,7 @@ impl TriggerControl {
                     data_u32(&data, "posX") as f32,
                     data_u32(&data, "posY") as f32,
                 ];
-                world.spawn_creature(kwd, creature_id, player_id, position, level);
+                world.spawn_creature(kwd, creature_id, player_id, position, level, SpawnKind::Place);
             }
             // `PlayerTriggerControl.java:347-363`: первое найденное
             // `ICreatureEntrance`-помещение-портал игрока, спавн в центре
@@ -1749,7 +1749,15 @@ impl TriggerControl {
                     })
                     .find_map(|room| room.center());
                 if let Some((x, y)) = entrance {
-                    world.spawn_creature(kwd, creature_id, player_id, [x as f32, y as f32], level);
+                    // `PlayerTriggerControl.java:358`: `SpawnType.ENTRANCE`.
+                    world.spawn_creature(
+                        kwd,
+                        creature_id,
+                        player_id,
+                        [x as f32, y as f32],
+                        level,
+                        SpawnKind::Entrance,
+                    );
                 }
             }
             // `TriggerControl.java:279-286`: без action point Java не спавнит

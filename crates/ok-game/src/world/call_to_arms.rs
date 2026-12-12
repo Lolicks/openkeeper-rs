@@ -49,6 +49,7 @@ const UP: f64 = -1.0;
 /// `CallToArmsSystem.BUSY_STATES` в доступных Rust состояниях.
 const BUSY_STATES: &[AiState] = &[
     AiState::CallToArms,
+    AiState::EnteringDungeon,
     AiState::Fight,
     AiState::MeleeAttack,
     AiState::Flee,

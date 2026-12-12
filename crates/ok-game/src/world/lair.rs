@@ -250,6 +250,7 @@ impl World {
                     | AiState::Celebrating
                     | AiState::Dancing
                     | AiState::HeroRecuperating
+                    | AiState::EnteringDungeon
                     | AiState::Follow
                     | AiState::CombatPit
                     | AiState::CastSpell

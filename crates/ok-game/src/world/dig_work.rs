@@ -526,6 +526,22 @@ impl World {
                 _ => return None,
             }
         }
+        // `ENTERING_DUNGEON.update` пуст, кроме завершения входа: по
+        // истечении анимации `ENTRANCE` сдвиг на `PORTAL_ENTRANCE` и
+        // `IDLE` (дальше такт идёт как у `CHICKEN` выше).
+        if creature.ai_state == Some(super::AiState::EnteringDungeon) {
+            let completed = kwd
+                .creatures
+                .as_ref()
+                .and_then(|defs| defs.get(&creature.creature_id))
+                .is_some_and(|def| creature.try_complete_dungeon_entrance(def, time));
+            if !completed {
+                return None;
+            }
+            creature.ai_state = Some(super::AiState::Idle);
+            creature.recorded_state = Some(super::AiState::Idle);
+            creature.state_started_at = time;
+        }
         // Приземление рабочего: `IDLE` без `IDLE.enter` не-рабочего —
         // входом рабочего автомата служит очередь безработных ниже.
         if creature.landed_pending_idle {

@@ -1184,7 +1184,7 @@ mod tests {
     fn imprisoned_dies_when_skeleton_capacity_exhausted() {
         let (kwd, mut world, id) = prison_fixture();
         for position in [[5.0, 5.0], [6.0, 5.0]] {
-            world.spawn_creature(&kwd, SKELETON_ID, OWNER, position, 1).expect("skeleton");
+            world.spawn_creature(&kwd, SKELETON_ID, OWNER, position, 1, crate::world::SpawnKind::Place).expect("skeleton");
         }
         world.take_game_events();
 

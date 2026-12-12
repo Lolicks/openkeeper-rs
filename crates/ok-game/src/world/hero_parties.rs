@@ -24,7 +24,7 @@ use ok_assets::kwd::things::{objective, thing_creature_flag, thing_creature_flag
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
-use super::creatures::good_creature_objective_target;
+use super::creatures::{good_creature_objective_target, SpawnKind};
 use super::pay::misc_value;
 use super::{
     AiState, CreatureCondition, CreatureOrder, World, WorldActionPoint, WorldCreatureId,
@@ -122,12 +122,16 @@ impl World {
         let mut spawned = Vec::new();
         for (index, member) in party_thing.hero_party_members.iter().enumerate() {
             let position = position.unwrap_or([member.base.pos_x as f32, member.base.pos_y as f32]);
+            // `spawnCreature(GoodCreature)` — `PLACE` (без `ACT_AS_DROPPED`
+            // метку ставит пост-спавн ниже); входом через портал партия
+            // не появляется.
             let Some(id) = self.spawn_creature(
                 kwd,
                 member.base.creature_id,
                 GOOD_PLAYER_ID as u8,
                 position,
                 member.base.level,
+                SpawnKind::Place,
             ) else {
                 continue;
             };

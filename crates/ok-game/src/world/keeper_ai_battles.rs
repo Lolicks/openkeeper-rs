@@ -244,6 +244,7 @@ impl World {
             || c.falling
             || c.fall_recovery.is_some()
             || c.combat_pit_fighter
+            || c.ai_state == Some(AiState::EnteringDungeon)
             || c.ai_state == Some(AiState::Stunned)
             || c.recuperating.is_some()
     }

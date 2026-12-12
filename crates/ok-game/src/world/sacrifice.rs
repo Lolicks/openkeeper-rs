@@ -18,7 +18,7 @@ use crate::movement::position_tile;
 use crate::navigation::Point;
 
 use super::events::{GameEvent, GameEventType};
-use super::{World, WorldCreatureId};
+use super::{SpawnKind, World, WorldCreatureId};
 
 /// `SacrificeType.CREATURE`.
 const SACRIFICE_CREATURE: u8 = 1;
@@ -152,12 +152,14 @@ impl World {
         let Some(tile) = tile else { return };
         match recipe.reward_type {
             REWARD_CREATURE => {
+                // `SacrificeController.reward`: `SpawnType.PLACE`.
                 self.spawn_creature(
                     kwd,
                     recipe.reward_value as i16,
                     owner,
                     [f32::from(tile.0), f32::from(tile.1)],
                     match_level.clamp(1, 255) as u8,
+                    SpawnKind::Place,
                 );
             }
             REWARD_OBJECT => {
@@ -320,7 +322,7 @@ mod tests {
     fn drop_into_pool_sacrifices_and_rewards_gold() {
         let (kwd, mut world) = fixture();
         let victim = world
-            .spawn_creature(&kwd, 2, OWNER, [0.0, 0.0], 3)
+            .spawn_creature(&kwd, 2, OWNER, [0.0, 0.0], 3, SpawnKind::Place)
             .expect("spawn");
         world.creatures[victim.0].hand_carried = true;
         let gold_before = world.keeper(OWNER).expect("keeper").gold();
@@ -344,7 +346,7 @@ mod tests {
             .any(|e| e.event_type == GameEventType::SacrificeSpeech && e.subject_id == 7));
         // Неподходящая жертва: речь 1, награды нет.
         let other = world
-            .spawn_creature(&kwd, 3, OWNER, [0.0, 0.0], 1)
+            .spawn_creature(&kwd, 3, OWNER, [0.0, 0.0], 1, SpawnKind::Place)
             .expect("spawn other");
         world.creatures[other.0].hand_carried = true;
         assert!(world.drop_hand_creature_at_for_player(other, (3, 3), OWNER));

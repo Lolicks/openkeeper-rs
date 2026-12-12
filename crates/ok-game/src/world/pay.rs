@@ -790,7 +790,7 @@ mod tests {
         world.tick_pay_day(&kwd, 0.0);
         assert_eq!(world.creatures[veteran.0].creature_pay, None);
 
-        let recruit = world.spawn_creature(&kwd, 1, OWNER, [4.0, 4.0], 1).expect("spawn");
+        let recruit = world.spawn_creature(&kwd, 1, OWNER, [4.0, 4.0], 1, crate::world::SpawnKind::Place).expect("spawn");
         world.tick_pay_day(&kwd, 97.0);
         assert_eq!(
             world.creatures[recruit.0].creature_pay,
@@ -816,7 +816,7 @@ mod tests {
     fn spawned_at_cut_off_boundary_is_paid() {
         let (kwd, mut world) = clock_fixture();
         world.tick_pay_day(&kwd, 0.0);
-        let recruit = world.spawn_creature(&kwd, 1, OWNER, [4.0, 4.0], 1).expect("spawn");
+        let recruit = world.spawn_creature(&kwd, 1, OWNER, [4.0, 4.0], 1, crate::world::SpawnKind::Place).expect("spawn");
 
         world.tick_pay_day(&kwd, 96.0);
         assert_eq!(world.creatures[recruit.0].creature_pay, None);

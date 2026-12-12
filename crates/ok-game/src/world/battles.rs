@@ -63,7 +63,7 @@ mod tests {
     }
 
     fn fighter(world: &mut World, kwd: &KwdFile, owner: u8, pos: [f32; 2], target: WorldCreatureId) -> WorldCreatureId {
-        let id = world.spawn_creature(kwd, 2, owner, pos, 1).expect("spawn");
+        let id = world.spawn_creature(kwd, 2, owner, pos, 1, crate::world::SpawnKind::Place).expect("spawn");
         world.creatures[id.0].ai_state = Some(AiState::Fight);
         world.creatures[id.0].attack_target = Some(target);
         id
@@ -97,7 +97,7 @@ mod tests {
         let mut targets = Vec::new();
         for i in 0..9 {
             let pos = [2.0 + i as f32 * 10.0, 2.0];
-            let id = world.spawn_creature(&kwd, 2, 3, pos, 1).expect("spawn");
+            let id = world.spawn_creature(&kwd, 2, 3, pos, 1, crate::world::SpawnKind::Place).expect("spawn");
             world.creatures[id.0].ai_state = Some(AiState::Fight);
             targets.push(id);
         }

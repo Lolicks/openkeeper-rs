@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(world.prison_prisoner_count(room_index), 2);
         // Третий сверх вместимости при 100%: при вселении ничего не
         // происходит (L3) — бросок отложен до такта переполнения.
-        let c = world.spawn_creature(&kwd, 2, ENEMY, [8.0, 6.0], 1).expect("spawn");
+        let c = world.spawn_creature(&kwd, 2, ENEMY, [8.0, 6.0], 1, crate::world::SpawnKind::Place).expect("spawn");
         knock_out(&mut world, c);
         world.store_prisoner(&kwd, room_index, c, (2, 2));
         assert_eq!(world.prison_prisoner_count(room_index), 3, "бросок не при вселении");
@@ -375,7 +375,7 @@ mod tests {
         let (kwd, mut world) = fixture();
         let worker = WorldCreatureId(0);
         let own_worker = world
-            .spawn_creature(&kwd, 1, OWNER, [9.0, 6.0], 1)
+            .spawn_creature(&kwd, 1, OWNER, [9.0, 6.0], 1, crate::world::SpawnKind::Place)
             .expect("spawn own worker");
         knock_out(&mut world, own_worker);
         let mut rng = JavaRandom::new(7);

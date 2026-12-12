@@ -469,7 +469,7 @@ mod tests {
             .into(),
         );
         let mut world = world(&kwd);
-        let id = world.spawn_creature(&kwd, 1, OWNER, [2.0, 1.0], 1).expect("spawn");
+        let id = world.spawn_creature(&kwd, 1, OWNER, [2.0, 1.0], 1, crate::world::SpawnKind::Place).expect("spawn");
         world.creatures[id.0].worker = true;
         world.creatures[id.0].max_gold = 1000;
         spawn_gold(&mut world, 2, 1, 40);

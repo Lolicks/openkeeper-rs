@@ -3,14 +3,16 @@
 
 use std::collections::BTreeMap;
 
-use ok_assets::kwd::creatures::{animation_type, creature_flag, job_type, Creature};
+use ok_assets::kwd::creatures::{animation_type, creature_flag, job_type, offset_type, Creature};
 use ok_assets::kwd::things::objective;
 use ok_assets::kwd::KwdFile;
 
 use super::combat::java_distance;
 use super::hunger::animation_seconds;
 use super::surroundings::Sensed;
-use super::{get_tile_random, CreatureCondition, World, WorldCreatureId, NEUTRAL_PLAYER_ID};
+use super::{
+    get_tile_random, CreatureCondition, World, WorldCreature, WorldCreatureId, NEUTRAL_PLAYER_ID,
+};
 use crate::keeper::{GOOD_PLAYER_ID, KEEPER1_ID};
 use crate::movement::{distance_squared, position_tile, PlanePoint};
 use crate::movement::RouteRequest;
@@ -58,6 +60,9 @@ pub enum AiState {
     /// Стоит сразу после `Work`, чтобы не конфликтовать с вариантами в
     /// конце перечисления у других агентов.
     HeroRecuperating,
+    /// `ENTERING_DUNGEON`: анимация входа у портала до сдвига на
+    /// `PORTAL_ENTRANCE` (`completeDungeonEntrance`).
+    EnteringDungeon,
     /// `FOLLOW`: ведомый член партии держится рядом с лидером.
     Follow,
     Eating,
@@ -112,6 +117,24 @@ fn distance(a: Point, b: Point) -> u32 {
 
 fn research_round_seconds(creature: &Creature) -> f64 {
     animation_seconds(creature, animation_type::RESEARCHING)
+}
+
+impl WorldCreature {
+    /// `CreatureController.isStateTimeExceeded` для `ENTERING_DUNGEON`
+    /// (`getAnimationTime(ENTRANCE)`, строго меньше прошедшего) и
+    /// `completeDungeonEntrance` (`CreatureController.java:287-298`):
+    /// позиция += смещение `PORTAL_ENTRANCE` (x — `offset.x`, z —
+    /// `offset.y`). Возвращает `true`, если вход завершён; сдвиг
+    /// применяется ровно один раз — до смены состояния вызывающим.
+    pub(super) fn try_complete_dungeon_entrance(&mut self, def: &Creature, time: f64) -> bool {
+        if !(animation_seconds(def, animation_type::ENTRANCE) < time - self.state_started_at) {
+            return false;
+        }
+        let offset = def.animation_offsets[offset_type::PORTAL_ENTRANCE as usize];
+        self.pose.position[0] += offset[0];
+        self.pose.position[1] += offset[1];
+        true
+    }
 }
 
 impl World {
@@ -265,6 +288,28 @@ impl World {
         }
     }
 
+    /// `CreatureState.ENTERING_DUNGEON.update`: по истечении анимации
+    /// `ENTRANCE` — `completeDungeonEntrance` и `changeState(IDLE)`;
+    /// запись `CreatureAi` — как в конце такта `tick_researcher`.
+    fn entering_dungeon_update(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) {
+        if !self.creatures[id.0].try_complete_dungeon_entrance(def, time) {
+            return;
+        }
+        self.change_state(kwd, id, def, AiState::Idle, time, rng);
+        let creature = &mut self.creatures[id.0];
+        if creature.recorded_state != creature.ai_state {
+            creature.recorded_state = creature.ai_state;
+            creature.state_started_at = time;
+        }
+    }
+
     /// `CreatureController.processTick` для существа, которое не рабочий:
     /// `initState`, таймер неподвижности, таймер задачи, `stateMachine.update`
     /// и запись `CreatureAi` с временем входа в новое состояние.
@@ -368,6 +413,13 @@ impl World {
         if self.creatures[id.0].landed_pending_idle {
             self.creatures[id.0].landed_pending_idle = false;
             self.change_state(kwd, id, def, AiState::Idle, time, rng);
+        }
+        // `ENTERING_DUNGEON.update` пуст, кроме завершения входа: ни
+        // работы, ни боя, ни окружения — только срок анимации `ENTRANCE`
+        // и переход в `IDLE` (`entering_dungeon_update`).
+        if self.creatures[id.0].ai_state == Some(AiState::EnteringDungeon) {
+            self.entering_dungeon_update(kwd, id, def, time, rng);
+            return;
         }
         // Задача героя `SEND_TO_ACTION_POINT`/`WAIT` ведётся до автомата
         // (`hero_parties.rs`): маршрут к точке действия и переход в `WAIT`
@@ -492,6 +544,9 @@ impl World {
             // HERO_RECUPERATING.enter пуст: навигацию к Логову героев уже
             // создал `withdrawToHeroLair` (`hero_retreat.rs`).
             AiState::HeroRecuperating => {}
+            // ENTERING_DUNGEON.enter пуст: состояние ставит спавн
+            // портала, позицию двигает завершение входа.
+            AiState::EnteringDungeon => {}
             // FOLLOW.enter пуст (цель ставит `findStuffToDo`).
             AiState::Follow => {}
             // COMBAT_PIT.enter/exit пусты в порте: задача уже снята

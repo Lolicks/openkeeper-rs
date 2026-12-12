@@ -150,10 +150,10 @@ pub(super) fn is_held_by_call_to_arms(world: &World, creature: &WorldCreature) -
 }
 
 /// `CreatureMoodSystem.isNeedAngerHeld` (`:211-221`): рабочий, Рогатый
-/// жнец, вселённое (`Possessed`), пленник, пытаемое, состояния боя
-/// (`FIGHT`/`MELEE_ATTACK`/`BACK_OFF`/`CAST_SPELL` в `CreatureAi`;
-/// состояний `IMPRISONED`/`TORTURED`/`ENTERING_DUNGEON` в Rust нет —
-/// их несут сами флаги пленника/жертвы) и добровольно пытающее себя
+/// жнец, вселённое (`Possessed`), пленник, пытаемое, состояния боя и
+/// входа (`FIGHT`/`MELEE_ATTACK`/`BACK_OFF`/`CAST_SPELL`/
+/// `ENTERING_DUNGEON` в `CreatureAi`; состояний `IMPRISONED`/`TORTURED`
+/// в Rust нет — их несут сами флаги пленника/жертвы) и добровольно пытающее себя
 /// существо (`isTorturingItself`, `:255-259`: задача `TORTURE` началась, а
 /// цели-существа нет — в Rust `torture_work` с `whip=false` и `started`).
 /// Призыв к оружию проверяется отдельно (`is_held_by_call_to_arms`), как в
@@ -165,7 +165,7 @@ pub(super) fn is_need_anger_held(def: &Creature, creature: &WorldCreature) -> bo
         || creature.imprisoned
         || creature.tortured
         || creature.tortured_info.is_some()
-        || matches!(creature.recorded_state, Some(AiState::Fight | AiState::MeleeAttack | AiState::BackOff | AiState::CastSpell))
+        || matches!(creature.recorded_state, Some(AiState::Fight | AiState::MeleeAttack | AiState::BackOff | AiState::CastSpell | AiState::EnteringDungeon))
         || creature
             .torture_work
             .as_ref()

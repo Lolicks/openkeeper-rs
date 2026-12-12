@@ -323,14 +323,14 @@ mod tests {
         let (kwd, mut world, id) = fixture();
         let mut rng = JavaRandom::new(42);
         assert!(world.try_assign_train(&kwd, id, 0.0, &mut rng));
-        let second = world.spawn_creature(&kwd, 2, OWNER, [6.0, 5.0], 1).expect("spawn");
+        let second = world.spawn_creature(&kwd, 2, OWNER, [6.0, 5.0], 1, crate::world::SpawnKind::Place).expect("spawn");
         // Вместимость 2 (манекен + 1), задач 1, начавших 0 — общий манекен.
         assert!(world.try_assign_train(&kwd, second, 0.0, &mut rng));
         assert_eq!(world.creatures[second.0].train_work.expect("train").dummy_tile, (2, 2));
 
         world.creatures[id.0].training_started = true;
         world.creatures[second.0].training_started = true;
-        let third = world.spawn_creature(&kwd, 2, OWNER, [6.0, 5.0], 1).expect("spawn");
+        let third = world.spawn_creature(&kwd, 2, OWNER, [6.0, 5.0], 1, crate::world::SpawnKind::Place).expect("spawn");
         assert!(!world.try_assign_train(&kwd, third, 0.0, &mut rng));
         assert!(world.creatures[third.0].train_work.is_none());
     }
@@ -342,12 +342,12 @@ mod tests {
         let mut rng = JavaRandom::new(42);
         assert!(world.try_assign_train(&kwd, id, 0.0, &mut rng));
         let first = world.creatures[id.0].train_work.expect("train");
-        let second = world.spawn_creature(&kwd, 2, OWNER, [6.0, 5.0], 1).expect("spawn");
+        let second = world.spawn_creature(&kwd, 2, OWNER, [6.0, 5.0], 1, crate::world::SpawnKind::Place).expect("spawn");
         assert!(world.try_assign_train(&kwd, second, 0.0, &mut rng));
         world.creatures[id.0].training_started = true;
         world.creatures[second.0].training_started = true;
 
-        let third = world.spawn_creature(&kwd, 2, OWNER, [6.0, 5.0], 1).expect("spawn");
+        let third = world.spawn_creature(&kwd, 2, OWNER, [6.0, 5.0], 1, crate::world::SpawnKind::Place).expect("spawn");
         let task = TrainWork {
             room_index: first.room_index,
             dummy_tile: (2, 2),
