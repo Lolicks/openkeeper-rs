@@ -106,7 +106,7 @@ fn definition(creature_id: i16, spec: &str) -> Creature {
             // цикл опыта при нулевом пороге качает их до лимита Ямы (8)
             // аккурат к первому обмену — огромный порог держит уровень 1,
             // как в эталоне.
-            exp_for_next_level: 1_000_000,
+            exp_for_next_level: 60_000,
             ..CreatureAttributes::default()
         },
         ..Creature::default()
