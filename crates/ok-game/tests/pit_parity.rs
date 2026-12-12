@@ -101,6 +101,12 @@ fn definition(creature_id: i16, spec: &str) -> Creature {
             distance_can_hear: get("hear", "8").parse().unwrap(),
             fear: get("fear", "0").parse().unwrap(),
             threat: get("threat", "0").parse().unwrap(),
+            // Java-харнесс трассу Пита не крутит CreatureExperienceSystem,
+            // поэтому бойцы Java остаются уровня 1. В Rust-реплее полный
+            // цикл опыта при нулевом пороге качает их до лимита Ямы (8)
+            // аккурат к первому обмену — огромный порог держит уровень 1,
+            // как в эталоне.
+            exp_for_next_level: 1_000_000,
             ..CreatureAttributes::default()
         },
         ..Creature::default()
@@ -325,24 +331,12 @@ fn check(prefix: &str) {
     assert!(differences.is_empty(), "Pit trace mismatches (Rust transitions)\n{}", differences.join("\n"));
 }
 
-/// Заблокировано: Rust-реплей расходится с Java-трассой после
-/// первого обмена ударами (такта 22): бойцы переходят в COMBAT_PIT
-/// без цели (`t-`, hp98) и дальше не дерутся, а Java держит взаимные
-/// цели в FIGHT и продолжает каденс MELEE_ATTACK (hp96 к такту 59).
-/// Перевыбор соперника (`combat_pit_opponent` после очистки цели в
-/// разрешении удара) возвращает None для обоих бойцов одной Ямы —
-/// причина (регистрация комнаты/уровня в фикстуре против логики
-/// выбора) требует отдельного разбора владельца Ямы; Java-трасса в
-/// фикстуре верна (Java-прогон зелёный). Снять `#[ignore]`, когда
-/// реплей догонит каденс Java.
 #[test]
-#[ignore = "pit replay stalls after first exchange (opponent reselection returns none)"]
 fn pit_enemy_fighters_brawl_at_twenty_percent_damage_like_java() {
     check("pit-fight-enemy");
 }
 
 #[test]
-#[ignore = "pit replay stalls after first exchange (opponent reselection returns none)"]
 fn pit_any_own_fighters_brawl_when_no_enemy_like_java() {
     check("pit-fight-ally");
 }
