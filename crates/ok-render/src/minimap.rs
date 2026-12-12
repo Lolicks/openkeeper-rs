@@ -1248,6 +1248,51 @@ pub fn resolve_tile(
     Some((tile_x, tile_y))
 }
 
+/// Точка экрана (top-left origin, физические пиксели окна — как курсор
+/// winit и `DrawCommand.rect` ok-ui) внутри панели миникарты
+/// `rect = [x, y, w, h]`. Границы включительно, как `toPanelLocal` в Java
+/// (`localX/localY` в `0..=1`).
+pub fn screen_point_in_panel(rect: [f32; 4], x: f32, y: f32) -> bool {
+    rect[2] > 0.0
+        && rect[3] > 0.0
+        && x >= rect[0]
+        && y >= rect[1]
+        && x <= rect[0] + rect[2]
+        && y <= rect[1] + rect[3]
+}
+
+/// Экранная точка панели -> пиксель растра 128×128.
+///
+/// Прямая (без yaw) ветка Java `panelLocalToRasterPixel`: Rust рисует
+/// растр осевым квадом без поворота диска (`hud_assets`, yaw-поворот UV —
+/// follow-up), строка 0 растра — сверху экрана, поэтому клик инвертирует
+/// именно эту отрисовку. Если поворот диска добавят в отрисовку, сюда
+/// нужно будет разворот `+yaw`, как в Java.
+pub fn screen_point_to_raster_pixel(rect: [f32; 4], x: f32, y: f32) -> Option<(f32, f32)> {
+    if !screen_point_in_panel(rect, x, y) {
+        return None;
+    }
+    let size = RASTER_SIZE as f32;
+    Some((
+        (x - rect[0]) / rect[2] * size,
+        (y - rect[1]) / rect[3] * size,
+    ))
+}
+
+/// Экранная точка панели -> тайл мира через проекцию растра
+/// (порт цепочки `jumpCameraToClickedTile`/`resolveClickedTile`).
+pub fn screen_point_to_tile(
+    rect: [f32; 4],
+    x: f32,
+    y: f32,
+    projection: MarkerProjection,
+    map_width: i32,
+    map_height: i32,
+) -> Option<(i32, i32)> {
+    let (pixel_x, pixel_y) = screen_point_to_raster_pixel(rect, x, y)?;
+    resolve_tile(projection, pixel_x, pixel_y, map_width, map_height)
+}
+
 /// Порт `MinimapFrustum.clipToCircle`: режет контур многоугольника по
 /// окружности. Возвращает quadruplets `x1,y1,x2,y2`.
 pub fn clip_to_circle(xy: &[f32], cx: f32, cy: f32, radius: f32) -> Vec<f32> {
@@ -1444,6 +1489,25 @@ impl LiveMinimap {
             heart_radius_tiles,
             guard_radius_tiles,
         })
+    }
+
+    /// Тайл под экранной точкой панели миникарты в текущем режиме зума
+    /// (`resolveClickedTile`): fit — по геометрии карты, zoomed — вокруг
+    /// камеры `camera_tile`.
+    pub fn tile_at_screen_point(
+        &self,
+        rect: [f32; 4],
+        x: f32,
+        y: f32,
+        camera_tile: (f32, f32),
+    ) -> Option<(i32, i32)> {
+        let (width, height) = (self.grid.width() as i32, self.grid.height() as i32);
+        let projection = if self.zoom == MIN_ZOOM {
+            MarkerProjection::fit(width, height)
+        } else {
+            MarkerProjection::zoomed(camera_tile.0, camera_tile.1, self.zoom)
+        };
+        screen_point_to_tile(rect, x, y, projection, width, height)
     }
 
     pub fn zoom_in(&mut self) {
@@ -1871,6 +1935,138 @@ mod tests {
             Some((1, 0))
         );
         assert_eq!(resolve_tile(fit, 0.0, 0.0, 2, 2), None);
+    }
+
+    /// Экранная точка -> пиксель растра не зависит от физического размера
+    /// панели (тот же дробный клик на разных backbuffer-размерах), а вне
+    /// панели точки нет.
+    #[test]
+    fn screen_point_to_raster_pixel_is_size_independent() {
+        for rect in [
+            [100.0, 50.0, 180.0, 180.0],
+            [200.0, 100.0, 360.0, 360.0],
+            [0.0, 0.0, 90.0, 90.0],
+        ] {
+            let (cx, cy) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+            assert!(screen_point_in_panel(rect, cx, cy), "{rect}");
+            assert_eq!(screen_point_to_raster_pixel(rect, cx, cy), Some((64.0, 64.0)));
+            // Углы панели включительно: левый верхний — пиксель (0,0).
+            assert_eq!(screen_point_to_raster_pixel(rect, rect[0], rect[1]), Some((0.0, 0.0)));
+            assert!(!screen_point_in_panel(rect, rect[0] - 1.0, cy));
+            assert!(!screen_point_in_panel(rect, cx, rect[1] + rect[3] + 1.0));
+            assert_eq!(screen_point_to_raster_pixel(rect, rect[0] - 1.0, cy), None);
+        }
+        // Нулевая/вырожденная панель не кликабельна.
+        assert!(!screen_point_in_panel([0.0, 0.0, 0.0, 10.0], 0.0, 0.0));
+    }
+
+    /// Полный круг screen -> tile в fit-режиме на панелях разных
+    /// backbuffer-размеров (180px @720p, 270px @1080p, 360px @1440p):
+    /// тайл в центре своего пикселя обязан разрешиться обратно в тот же
+    /// тайл (аналог Java `resolveTileInvertsFitGeometryPixelMapping`).
+    #[test]
+    fn screen_point_to_tile_fit_roundtrip_at_backbuffer_sizes() {
+        let fit = MarkerProjection::fit(85, 85);
+        let geom = FitGeometry::new(85, 85);
+        for rect in [
+            [30.0, 40.0, 180.0, 180.0],
+            [45.0, 60.0, 270.0, 270.0],
+            [60.0, 80.0, 360.0, 360.0],
+        ] {
+            for ty in (0..85).step_by(7) {
+                for tx in (0..85).step_by(7) {
+                    let (px, py) = (
+                        geom.pixel_x(tx as f32 + 0.5),
+                        geom.pixel_y(ty as f32 + 0.5),
+                    );
+                    let sx = rect[0] + px / RASTER_SIZE as f32 * rect[2];
+                    let sy = rect[1] + py / RASTER_SIZE as f32 * rect[3];
+                    assert_eq!(
+                        screen_point_to_tile(rect, sx, sy, fit, 85, 85),
+                        Some((tx, ty)),
+                        "тайл ({tx},{ty}) rect {rect}"
+                    );
+                }
+            }
+            // Левый верхний угол панели — каменистая рамка fit-режима:
+            // на панели, но тайла нет (Java на этом тоже возвращает
+            // `true` из `jumpCameraToClickedTile`, просто без прыжка).
+            assert!(screen_point_in_panel(rect, rect[0], rect[1]));
+            assert_eq!(screen_point_to_tile(rect, rect[0], rect[1], fit, 85, 85), None);
+        }
+    }
+
+    /// Zoomed-режим: центр панели — тайл камеры, смещение считается в
+    /// пикселях растра на тайл текущего зума.
+    #[test]
+    fn screen_point_to_tile_zoomed_centres_on_camera() {
+        let rect = [30.0, 40.0, 256.0, 256.0];
+        let projection = MarkerProjection::zoomed(20.0, 15.0, 2); // 4 px/тайл
+        assert_eq!(
+            screen_point_to_tile(rect, 30.0 + 128.0, 40.0 + 128.0, projection, 64, 64),
+            Some((20, 15))
+        );
+        for ty in (5..25).step_by(3) {
+            for tx in (10..30).step_by(3) {
+                let px = zoomed_pixel_x(tx as f32 + 0.5, 20.0, 4);
+                let py = zoomed_pixel_y(ty as f32 + 0.5, 15.0, 4);
+                let sx = rect[0] + px / RASTER_SIZE as f32 * rect[2];
+                let sy = rect[1] + py / RASTER_SIZE as f32 * rect[3];
+                assert_eq!(
+                    screen_point_to_tile(rect, sx, sy, projection, 64, 64),
+                    Some((tx, ty)),
+                    "тайл ({tx},{ty})"
+                );
+            }
+        }
+        assert_eq!(
+            screen_point_to_tile(rect, 29.0, 168.0, projection, 64, 64),
+            None,
+            "вне панели"
+        );
+    }
+
+    fn live_minimap_for_click(zoom: i32) -> LiveMinimap {
+        LiveMinimap {
+            grid: ColourGrid::new(64, 64),
+            palette: Palette::default(),
+            rock_rgba: rock_buffer(),
+            raster: rock_buffer(),
+            pixels: vec![0; RASTER_SIZE * RASTER_SIZE],
+            zoom,
+            cadence: RebuildCadence::default(),
+            rotation_phase: 0,
+            dirty: true,
+            revision: 0,
+            viewer: 1,
+            neutral_player_number: NEUTRAL_PLAYER_ID,
+            heart_radius_tiles: 0.0,
+            guard_radius_tiles: 0.0,
+        }
+    }
+
+    /// Маршрут сцены: `LiveMinimap::tile_at_screen_point` выбирает fit-
+    /// или zoomed-проекцию по текущему зуму панели.
+    #[test]
+    fn live_minimap_tile_at_screen_point_uses_current_zoom() {
+        let rect = [10.0, 20.0, 180.0, 180.0];
+        let centre = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        let fit = live_minimap_for_click(MIN_ZOOM);
+        // Центр растра fit 64x64: пиксель (64,64) -> тайл (32,32)
+        // (origin 20, 90px на 64 тайла: (64-20)/1.40625 = 31.28).
+        assert_eq!(
+            fit.tile_at_screen_point(rect, centre.0, centre.1, (0.0, 0.0)),
+            Some((31, 31))
+        );
+        let zoomed = live_minimap_for_click(2);
+        assert_eq!(
+            zoomed.tile_at_screen_point(rect, centre.0, centre.1, (20.0, 15.0)),
+            Some((20, 15))
+        );
+        assert_eq!(
+            zoomed.tile_at_screen_point(rect, rect[0] - 1.0, centre.1, (20.0, 15.0)),
+            None
+        );
     }
 
     #[test]

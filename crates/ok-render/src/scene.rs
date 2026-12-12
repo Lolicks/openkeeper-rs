@@ -577,6 +577,9 @@ struct App {
     minimap: Option<crate::minimap::LiveMinimap>,
     /// `MapColours.png`/`Map-BG.png` недоступны — не пытаться снова.
     minimap_failed: bool,
+    /// ЛКМ зажата на панели миникарты: drag-scroll камеры курсором
+    /// (порт `MinimapPanelState.leftButtonDown`).
+    minimap_drag: bool,
     meshes: Option<MeshCache>,
     renderer: Option<d3d9::Renderer>,
     window: Option<Window>,
@@ -4491,6 +4494,50 @@ impl App {
         }
     }
 
+    /// Клик/drag по панели миникарты: порт
+    /// `MinimapPanelState.jumpCameraToClickedTile`. Точка взгляда камеры
+    /// ставится на тайл под курсором (`setCameraLookAt(Point)`:
+    /// `pointToVector3f` без `+0.5`, `TILE_WIDTH = 1`). Возвращает `true`,
+    /// если курсор на панели: клик поглощён даже по каменистой рамке,
+    /// где тайла нет (Java так же держит drag). Угловые кнопки HUD
+    /// проверяются раньше (`hud_click`) и свою зону не отдают панели.
+    fn minimap_jump_at_cursor(&mut self) -> bool {
+        let Some(cursor) = self.cursor else {
+            return false;
+        };
+        let (x, y) = (cursor.x as f32, cursor.y as f32);
+        let Some(rect) = self
+            .hud_assets
+            .as_ref()
+            .and_then(|assets| assets.minimap_rect())
+        else {
+            return false;
+        };
+        if !crate::minimap::screen_point_in_panel(rect, x, y) {
+            return false;
+        }
+        let tile = {
+            let Some(minimap) = self.minimap.as_ref() else {
+                return true;
+            };
+            // Точка на полу — как в `update_live_minimap`.
+            let ground = if self.camera.dir[1].abs() > 1e-3 {
+                self.camera.look_at_point()
+            } else {
+                [self.camera.eye[0], self.camera.eye[2]]
+            };
+            let camera_tile = crate::minimap::world_to_tile(ground[0], ground[1]);
+            minimap.tile_at_screen_point(rect, x, y, camera_tile)
+        };
+        if let Some((tx, ty)) = tile {
+            self.camera.set_look_at([
+                tx as f32 * crate::minimap::TILE_WIDTH,
+                ty as f32 * crate::minimap::TILE_WIDTH,
+            ]);
+        }
+        true
+    }
+
     /// ЛКМ по оригинальному HUD: порт `onClick`/`onTabChange` в Nifty.
     /// Возвращает `true`, если клик поглощён HUD (игровые панели — TODO).
     fn hud_click(&mut self) -> bool {
@@ -5517,6 +5564,11 @@ impl ApplicationHandler for App {
                     }
                 }
                 self.cursor = Some(position);
+                // Drag-scroll миникарты (`onMouseMotionEvent` при
+                // `leftButtonDown`): каждый шаг курсора — новый прыжок.
+                if self.minimap_drag {
+                    self.minimap_jump_at_cursor();
+                }
             }
             WindowEvent::MouseInput {
                 button: MouseButton::Middle,
@@ -5527,6 +5579,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(focused) => {
                 if !focused {
                     self.tag_drag.cancel();
+                    self.minimap_drag = false;
                     self.pressed.clear();
                     // Потеря фокуса с зажатой атакой вселения: отпустить её,
                     // иначе существо продолжит махать без кнопки.
@@ -6066,6 +6119,13 @@ impl App {
 
     /// ЛКМ: порт `onLeftMouseButtonEvent`/`onLeftMouseButtonPressed`.
     fn hand_mouse_button(&mut self, state: ElementState) {
+        // Отпускание ЛКМ после drag'а миникарты поглощается здесь
+        // (`leftButtonDown = false` в Java), а не завершает выделение
+        // тайлов в мире.
+        if state == ElementState::Released && self.minimap_drag {
+            self.minimap_drag = false;
+            return;
+        }
         // Вселение: ЛКМ — атака (`PossessionInteractionState.useAttack`),
         // рука и HUD кликами не управляются.
         if let Some(id) = self
@@ -6082,6 +6142,12 @@ impl App {
             ElementState::Pressed => {
                 // Оригинальный HUD рисуется поверх мира: сначала Nifty-клик.
                 if self.hud_click() {
+                    return;
+                }
+                // Панель миникарты — тоже HUD: клик по ней двигает камеру,
+                // а не уходит в пикинг/выделение мира под панелью.
+                if self.minimap_jump_at_cursor() {
+                    self.minimap_drag = true;
                     return;
                 }
                 // `PlayerInteractionState:768-775`: при `Type.NONE` и
@@ -7674,6 +7740,7 @@ pub fn run(
         hud_state: HudUiState::default(),
         minimap: None,
         minimap_failed: false,
+        minimap_drag: false,
         meshes: None,
         shot,
         look,
