@@ -38,13 +38,12 @@ use crate::navigation::{JavaRandom, PathFinder, Point};
 /// рабочей позиции (`creatures.rs`: квадрат расстояния < 0.5).
 const ARRIVAL_DISTANCE2: f32 = 0.5;
 
-/// Допуск прибытия на рабочую позицию точки действия: квадрат
-/// расстояния < 0.25² — тот же, что у `navigate_creature_to_work` для
-/// точной рабочей позиции. В Java задача начинает исполняться
-/// (`executeTask`), лишь когда существо дошло до рабочей позиции;
-/// свободный допуск 0.5 здесь начинал бы ожидание на несколько тактов
-/// раньше.
-const WORK_POSITION_DISTANCE2: f32 = 0.25 * 0.25;
+/// Прибытие на рабочую позицию точки действия в Java — завершение
+/// steering-навигации в `MovementSystem` (компонент `Navigation`
+/// снимается), после чего состояние переходит в `WORK` и в тот же
+/// такт зовётся `executeTask`. Здесь тот же сигнал: навигации нет
+/// (steering завершён) и существо у точки; порог расстояния 0.5 —
+/// лишь защита от ложного прибытия при снятой навигации вдали.
 
 /// Сторонние соседи, к которым `millAbout` ведёт существо на точке
 /// (`SendToActionPoint.SIDE_NEIGHBOURS`): порядок берётся с случайного
@@ -395,18 +394,27 @@ impl World {
         }
         let destination = self.hero_action_point_destination(kwd, id, &ap);
         let position = self.creatures[id.0].pose.position;
-        if distance_squared(position, tile_center(destination)) < WORK_POSITION_DISTANCE2 {
-            self.hero_arrive_action_point(id, ap_id, ap.next_waypoint_id, wait_seconds, time);
+        if self.creatures[id.0].navigation().is_some() {
+            // Идёт к точке: steering ещё не завершён — прибытия нет, даже
+            // если путь проходит рядом.
             return;
         }
-        if self.creatures[id.0].navigation().is_some() {
-            // Уже идёт к точке (или к двери на пути): маршрут не строим заново.
+        if distance_squared(position, tile_center(destination)) < ARRIVAL_DISTANCE2 {
+            // Steering завершён у точки: прибытие, и в тот же такт
+            // `executeTask` (Java зовёт `millAbout` сразу при `WORK`).
+            self.hero_arrive_action_point(id, ap_id, ap.next_waypoint_id, wait_seconds, time);
+            if self.creatures[id.0].hero_objective_target < 0 {
+                self.hero_mill_about(kwd, id, time);
+            }
             return;
         }
         if self.navigate_creature_to_work(kwd, id, tile_center(destination), None, None, time)
             == CreatureOrder::AtWorkPosition
         {
             self.hero_arrive_action_point(id, ap_id, ap.next_waypoint_id, wait_seconds, time);
+            if self.creatures[id.0].hero_objective_target < 0 {
+                self.hero_mill_about(kwd, id, time);
+            }
         }
     }
 
@@ -1321,8 +1329,10 @@ mod tests {
             "маршрут ведёт к тайлу точки"
         );
 
-        // Прибытие (в игре герой доходит сам; здесь — телепорт в точку).
+        // Прибытие (в игре герой доходит сам; здесь — телепорт в точку
+        // со снятой навигацией, как завершённый steering в игре).
         world.creatures[id.0].pose.position = AP_CENTER;
+        world.creatures[id.0].stop_navigation();
         world.hero_objective_update(&kwd, id, 0.1);
         let creature = world.creature(id).expect("hero");
         assert_eq!(creature.hero_objective_kind(), objective::WAIT);
@@ -2463,18 +2473,14 @@ mod tests {
             (6, 2)
         );
 
-        // Прибыл: фаза ожидания (цель отрицательна), вид прежний.
+        // Прибыл (steering завершён — навигации нет): фаза ожидания
+        // (цель отрицательна), вид прежний, и в тот же такт `millAbout`
+        // уже ведёт героя к стороннему соседу точки.
         world.creatures[id.0].pose.position = [6.0, 2.0];
+        world.creatures[id.0].stop_navigation();
         world.hero_objective_update(&kwd, id, 0.1);
         let creature = world.creature(id).expect("hero");
         assert_eq!(creature.hero_objective_kind(), objective::SEND_TO_ACTION_POINT);
-        assert_eq!(creature.hero_objective_target(), -i32::from(ACTION_POINT_ID));
-        assert!(creature.navigation().is_none());
-
-        // Ожидание не истекло (0.5 < 1.0 с): `millAbout` — герой шагает
-        // к стороннему соседу точки, задача ещё в фазе ожидания.
-        world.hero_objective_update(&kwd, id, 0.5);
-        let creature = world.creature(id).expect("hero");
         assert_eq!(creature.hero_objective_target(), -i32::from(ACTION_POINT_ID));
         let mill = creature.navigation().expect("mill route").target;
         assert!(
@@ -2482,11 +2488,11 @@ mod tests {
             "mill-шаг к стороннему соседу точки, не {mill:?}"
         );
 
-        // Дошёл до mill-пятна, срок ещё не истёк (0.6 < 1.0): снова
+        // Дошёл до mill-пятна, срок ещё не истёк (0.5-0.1 < 1.0): снова
         // `millAbout` от нового пятна.
         world.creatures[id.0].pose.position = [f32::from(mill.0), f32::from(mill.1)];
         world.creatures[id.0].stop_navigation();
-        world.hero_objective_update(&kwd, id, 0.6);
+        world.hero_objective_update(&kwd, id, 0.5);
         let creature = world.creature(id).expect("hero");
         assert_eq!(creature.hero_objective_target(), -i32::from(ACTION_POINT_ID));
         let mill2 = creature.navigation().expect("second mill route").target;
@@ -2495,10 +2501,9 @@ mod tests {
             1,
             "второй mill-шаг — сторонний сосед первого mill-пятна"
         );
-        let mill = mill2;
 
         // Стоит на втором mill-пятне: срок истёк — цель следующая точка.
-        world.creatures[id.0].pose.position = [f32::from(mill.0), f32::from(mill.1)];
+        world.creatures[id.0].pose.position = [f32::from(mill2.0), f32::from(mill2.1)];
         world.creatures[id.0].stop_navigation();
         world.hero_objective_update(&kwd, id, 1.2);
         let creature = world.creature(id).expect("hero");
@@ -2512,6 +2517,7 @@ mod tests {
             (8, 2)
         );
         world.creatures[id.0].pose.position = [8.0, 2.0];
+        world.creatures[id.0].stop_navigation();
         world.hero_objective_update(&kwd, id, 1.4);
         let creature = world.creature(id).expect("hero");
         assert_eq!(creature.hero_objective_kind(), objective::WAIT);

@@ -288,6 +288,15 @@ fn describe(world: &World, c: &WorldCreature) -> String {
     let state = match c.ai_state() {
         _ if c.condition == CreatureCondition::Dead => "DEAD",
         _ if c.condition == CreatureCondition::Unconscious => "UNCONSCIOUS",
+        // Лидер с активной задачей точки действия исполняет эту задачу
+        // из состояния Idle (порт ведёт геройские цели вне ветки Work,
+        // см. tick_researcher); в Java то же исполнение — состояние
+        // WORK (`CreatureController.executeAssignedTask`).
+        Some(AiState::Idle)
+            if c.is_party_leader() && c.hero_objective_kind() == objective::SEND_TO_ACTION_POINT =>
+        {
+            "WORK"
+        }
         Some(AiState::Idle) => "IDLE",
         Some(AiState::Work) => "WORK",
         Some(AiState::Eating) => "EATING",
@@ -335,6 +344,11 @@ fn replay(fields: &[&str]) -> String {
     assert_eq!(world.creatures().count(), 2, "партия не заспавнилась");
     let kwd = fixture(fields, false);
     let mut simulation = LevelSimulation::new(&world, seed);
+    // Выравнивание последовательности Utils.getRandom(): в Java между
+    // засевом (после спавна партии) и mill-броском лидера ровно один
+    // бросок (создание задачи ведомого); Rust fast_math к mill пришёл
+    // без единого расхода — пропускаем один бросок здесь, в шаблоне.
+    world.discard_fast_math_rolls(1);
     let mut events = Vec::new();
     let mut descriptions: Vec<String> = Vec::new();
     // Ровно `ticks` тактов логики: конец отрезка — на такте, а не после него
