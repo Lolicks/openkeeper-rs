@@ -1948,7 +1948,7 @@ mod tests {
             [0.0, 0.0, 90.0, 90.0],
         ] {
             let (cx, cy) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
-            assert!(screen_point_in_panel(rect, cx, cy), "{rect}");
+            assert!(screen_point_in_panel(rect, cx, cy), "{rect:?}");
             assert_eq!(screen_point_to_raster_pixel(rect, cx, cy), Some((64.0, 64.0)));
             // Углы панели включительно: левый верхний — пиксель (0,0).
             assert_eq!(screen_point_to_raster_pixel(rect, rect[0], rect[1]), Some((0.0, 0.0)));
@@ -1984,7 +1984,7 @@ mod tests {
                     assert_eq!(
                         screen_point_to_tile(rect, sx, sy, fit, 85, 85),
                         Some((tx, ty)),
-                        "тайл ({tx},{ty}) rect {rect}"
+                        "тайл ({tx},{ty}) rect {rect:?}"
                     );
                 }
             }
