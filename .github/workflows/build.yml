@@ -22,7 +22,10 @@ jobs:
       - name: Build release
         run: cargo build --release --locked --workspace
       - name: Tests
-        run: cargo test --release --locked --workspace
+        # SCRATCH verification only (branch ci/casino-prison-check, not for merge): the shared
+        # branch's windows job stops at two unrelated effects_tick lib failures before any
+        # integration binary runs; run just the casino/prison replays here.
+        run: cargo test --release --locked -p ok-game --test casino_parity --test prison_parity
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
