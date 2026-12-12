@@ -839,6 +839,7 @@ impl SfGeneratorKind {
             52 => SfGeneratorKind::FineTune,
             53 => SfGeneratorKind::SampleId,
             54 => SfGeneratorKind::SampleModes,
+            55 => SfGeneratorKind::Reserved3,
             56 => SfGeneratorKind::ScaleTuning,
             57 => SfGeneratorKind::ExclusiveClass,
             58 => SfGeneratorKind::OverridingRootKey,
@@ -1528,6 +1529,16 @@ mod tests {
     #[test]
     fn sdt_empty_file_is_error() {
         assert!(matches!(SdtFile::parse(&[]), Err(SoundError::Eof { .. })));
+    }
+
+    /// `SFChunk.Generators`: 55 — это `reserved3`, а не «прочее».
+    #[test]
+    fn sf_generator_55_is_reserved3() {
+        assert_eq!(SfGeneratorKind::from_value(55), SfGeneratorKind::Reserved3);
+        assert_eq!(SfGeneratorKind::from_value(54), SfGeneratorKind::SampleModes);
+        assert_eq!(SfGeneratorKind::from_value(56), SfGeneratorKind::ScaleTuning);
+        // Неизвестный номер остаётся в Other.
+        assert_eq!(SfGeneratorKind::from_value(99), SfGeneratorKind::Other(99));
     }
 
     #[test]

@@ -81,6 +81,8 @@ const KEY_GAME_SPEED: &str = "GameSpeed";
 const KEY_SCROLL_SPEED: &str = "ScrollSpeed";
 const KEY_MOUSE_SENSITIVITY: &str = "MouseSensitivity";
 const KEY_MOUSE_INVERT: &str = "MouseInvert";
+/// `Settings.Setting.USE_CURSORS`: рисовать ли собственный курсор DK2.
+const KEY_USE_CURSORS: &str = "UseCursors";
 /// ID локального игрока (`Player.KEEPER1_ID`) — стартовая камера.
 const KEEPER1_ID: u8 = 3;
 /// Текст Java `showBriefing` при отсутствии бандла уровня.
@@ -277,6 +279,8 @@ struct MenuSettings {
     scroll_speed: f32,
     mouse_sensitivity: f32,
     mouse_invert: bool,
+    /// `USE_CURSORS`: собственный курсор DK2 вместо системного.
+    use_cursors: bool,
 }
 
 impl Default for MenuSettings {
@@ -293,6 +297,7 @@ impl Default for MenuSettings {
             scroll_speed: 1.0,
             mouse_sensitivity: 1.0,
             mouse_invert: false,
+            use_cursors: true,
         }
     }
 }
@@ -328,6 +333,7 @@ impl MenuSettings {
             scroll_speed: float(KEY_SCROLL_SPEED, defaults.scroll_speed),
             mouse_sensitivity: float(KEY_MOUSE_SENSITIVITY, defaults.mouse_sensitivity),
             mouse_invert: boolean(KEY_MOUSE_INVERT, defaults.mouse_invert),
+            use_cursors: boolean(KEY_USE_CURSORS, defaults.use_cursors),
         }
     }
 
@@ -345,6 +351,7 @@ impl MenuSettings {
         put(KEY_SCROLL_SPEED, self.scroll_speed.to_string());
         put(KEY_MOUSE_SENSITIVITY, self.mouse_sensitivity.to_string());
         put(KEY_MOUSE_INVERT, self.mouse_invert.to_string());
+        put(KEY_USE_CURSORS, self.use_cursors.to_string());
     }
 
     /// Громкости для [`AudioEngine::set_volumes`].
@@ -1666,11 +1673,14 @@ impl MenuApp {
         };
         // Катсцена идёт без курсора (Java скрывает указатель).
         let in_cutscene = self.cutscene.is_some();
-        let cursor_image = if in_cutscene {
+        let use_cursors = self.settings.use_cursors;
+        let cursor_image = if in_cutscene || !use_cursors {
             None
         } else {
             self.cursor.and_then(|position| {
-                let image = self.cursors.load_with_fallback(CursorKind::Idle)?;
+                // `MainMenuState`: `CursorType.POINTER` (статический Idle.png),
+                // а не анимированная рука `IDLE` (Point.png).
+                let image = self.cursors.load_with_fallback(CursorKind::Pointer)?;
                 Some(CursorDraw {
                     image,
                     screen: [position.x as f32, position.y as f32],
@@ -1678,7 +1688,7 @@ impl MenuApp {
                 })
             })
         };
-        let cursor_position = if in_cutscene {
+        let cursor_position = if in_cutscene || !use_cursors {
             None
         } else {
             self.cursor.map(|position| [position.x, position.y])
@@ -1716,11 +1726,16 @@ impl ApplicationHandler for MenuApp {
             .with_inner_size(winit::dpi::LogicalSize::new(1024.0, 768.0));
         match event_loop.create_window(attrs) {
             Ok(window) => {
-                window.set_cursor_visible(false);
+                // `MainMenuState`: системный курсор виден всегда; при
+                // `USE_CURSORS` поверх рисуется курсор DK2.
+                let use_cursors = self.settings.use_cursors;
+                window.set_cursor_visible(!use_cursors);
                 #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::UI::WindowsAndMessaging::ShowCursor;
-                    while ShowCursor(false) >= 0 {}
+                if use_cursors {
+                    unsafe {
+                        use windows::Win32::UI::WindowsAndMessaging::ShowCursor;
+                        while ShowCursor(false) >= 0 {}
+                    }
                 }
                 let size = window.inner_size();
                 self.cursor = Some(PhysicalPosition::new(
@@ -2711,6 +2726,7 @@ mod tests {
             scroll_speed: 0.5,
             mouse_sensitivity: 1.5,
             mouse_invert: true,
+            use_cursors: false,
         };
         settings.save(&mut progress);
         progress.save().expect("save properties");

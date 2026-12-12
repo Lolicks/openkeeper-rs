@@ -360,7 +360,9 @@ impl GameLoopManager {
 }
 
 /// Порядок систем логики оригинала (для документации и контрольного теста):
+/// `GameLoopManager.java:127-200`, первым идёт `MapController`.
 pub const LOGIC_SYSTEM_ORDER: &[&str] = &[
+    "MapController",
     "DecaySystem",
     "WoodenBridgeDecaySystem",
     "TremorSystem",
@@ -433,9 +435,11 @@ mod tests {
 
     #[test]
     fn system_order_matches_original() {
-        assert_eq!(LOGIC_SYSTEM_ORDER.first().unwrap(), &"DecaySystem");
+        // Java: GameLoopManager.java:127-200, первый в списке — MapController.
+        assert_eq!(LOGIC_SYSTEM_ORDER.first().unwrap(), &"MapController");
+        assert_eq!(LOGIC_SYSTEM_ORDER.get(1).unwrap(), &"DecaySystem");
         assert_eq!(LOGIC_SYSTEM_ORDER.last().unwrap(), &"TaskManager");
-        assert_eq!(LOGIC_SYSTEM_ORDER.len(), 44);
+        assert_eq!(LOGIC_SYSTEM_ORDER.len(), 45);
     }
 
     struct Recorder {

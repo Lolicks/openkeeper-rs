@@ -302,10 +302,14 @@ impl CampaignProgress {
     /// Статус уровня (`Settings.getLevelStatus`, по умолчанию
     /// `NOT_COMPLETED`). У секретных уровней своего `LevelStatus` нет
     /// (Java возвращает `null`), поэтому для них — `NOT_COMPLETED`.
+    ///
+    /// Для MPD Java при чтении добавляет вариацию к ключу
+    /// (`Settings.java:447`), а при записи — нет (`Settings.java:487`):
+    /// повторяем эту асимметрию, как в оригинале.
     pub fn level_status(&self, level: &CampaignLevel) -> LevelStatus {
         let key = match level.kind {
             LevelType::Level => format!("LEVEL_STATUS{}", level.setting_suffix()),
-            LevelType::MPD => format!("MPD_LEVEL_STATUS{}", level.level),
+            LevelType::MPD => format!("MPD_LEVEL_STATUS{}{}", level.level, level.variation()),
             LevelType::Secret => return LevelStatus::NotCompleted,
         };
         self.get(&key)
@@ -328,6 +332,8 @@ impl CampaignProgress {
                 self.set(format!("LEVEL_STATUS{}", level.setting_suffix()), status.as_str());
             }
             LevelType::MPD => {
+                // Java пишет ключ без вариации (`Settings.java:487`) —
+                // асимметрично чтению, см. `level_status`.
                 self.set(format!("MPD_LEVEL_STATUS{}", level.level), status.as_str());
             }
             LevelType::Secret => {}
@@ -711,6 +717,29 @@ mod tests {
         assert_eq!(loaded.level_attempts(&plain_level(1)), 0);
         assert_eq!(loaded.level_status(&plain_level(1)), LevelStatus::InProgress);
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Java читает MPD-ключ с вариацией, а пишет без неё
+    /// (`Settings.java:447,487`) — асимметрия воспроизведена.
+    #[test]
+    fn mpd_status_reads_with_variation_but_writes_without() {
+        let path = temp_path("mpd-variation");
+        let mut progress = CampaignProgress::new(&path);
+        let mpd = CampaignLevel::with_variation(LevelType::MPD, 1, "a");
+
+        progress.set_level_status(&mpd, LevelStatus::Completed);
+        assert_eq!(progress.get("MPD_LEVEL_STATUS1"), Some("COMPLETED"));
+        assert_eq!(progress.get("MPD_LEVEL_STATUS1a"), None);
+        // Чтение ищет ключ с вариацией и не находит записанный статус.
+        assert_eq!(progress.level_status(&mpd), LevelStatus::NotCompleted);
+
+        // Ключ без вариации читается для уровня без вариации.
+        let plain = CampaignLevel::new(LevelType::MPD, 1);
+        assert_eq!(progress.level_status(&plain), LevelStatus::Completed);
+
+        // Если в properties лежит ключ с вариацией, он читается.
+        progress.set("MPD_LEVEL_STATUS1a", "IN_PROGRESS");
+        assert_eq!(progress.level_status(&mpd), LevelStatus::InProgress);
     }
 
     #[test]
