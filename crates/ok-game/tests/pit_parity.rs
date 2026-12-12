@@ -293,17 +293,6 @@ fn replay(fields: &[&str]) -> String {
             return;
         }
         for (i, (_, c)) in world.creatures().enumerate() {
-            if (21..=23).contains(&tick) {
-                let tile = position_tile(c.pose.position);
-                let room = tile.and_then(|(x, y)| world.tile(x, y)).and_then(|t| t.room_id);
-                events.push(format!(
-                    "DEBUG{tick} @{i} pit={} incap={} fall={} tile={tile:?} room={room:?} pos={:?}",
-                    c.is_combat_pit_fighter(),
-                    c.is_incapacitated(),
-                    c.is_falling(),
-                    c.pose.position,
-                ));
-            }
             let description = describe(world, c);
             if descriptions.get(i) != Some(&description) {
                 events.push(format!("{tick} @{i}={description}"));
