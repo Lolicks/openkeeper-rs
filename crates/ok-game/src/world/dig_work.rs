@@ -2301,20 +2301,7 @@ mod tests {
         world.assign_diggers(&kwd, vec![(id, WorkRequest::Enter)], 3.0, &mut rng);
         let work = world.creatures[id.0].dig_work.expect("claim work");
         assert_eq!(work.kind, WorkKind::Claim);
-        {
-            use crate::navigation::NavigationAgent;
-            let agent = world.creature_agent(&kwd, &world.creatures[id.0]);
-            let start = position_tile(world.creatures[id.0].pose.position);
-            let cost_a = agent.cost(&world, &kwd, (1, 1), (2, 1));
-            let cost_b = agent.cost(&world, &kwd, (2, 1), (2, 1));
-            let pf = PathFinder::new(&world, &kwd, agent);
-            let reach = pf.is_reachable((1, 1), (2, 1));
-            panic!(
-                "diag: pose={:?} start={start:?} cost11_21={cost_a:?} cost21_21={cost_b:?} reach={reach} side={:?}",
-                world.creatures[id.0].pose.position,
-                work.side,
-            );
-        }
+        assert_eq!(work.side, (2, 1));
         world.creatures[id.0].pose.position = [2.0, 1.0];
         world.creatures[id.0].stop_navigation();
 
