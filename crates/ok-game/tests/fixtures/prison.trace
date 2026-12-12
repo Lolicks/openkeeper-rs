@@ -1,0 +1,9 @@
+# Сверка Тюрьмы (PrisonParityTest/prison_parity): name|seed|map|ticks|creatures|expected|types|misc.
+# Карта: # скала, . земля игрока 3, , земля игрока 4, J Тюрьма игрока 3 (внутри (3,3), дверь (3,2);
+# createdCreatureId комнаты = 3, Скелет). Место 0 — рабочий, место 1 — пленник (START_AS_DYING, :d);
+# трасса следует только за местом 1 (после подъёма — Скелет в том же слоте): состояние рабочего
+# в порту на перевозке не записывается и очередь обрабатывается в тот же такт, а в Java WORK
+# длится до такта после исполнения перевозки (см. PrisonParityTest).
+# Типы: k=v, как в PrisonParityTest. Misc: critical%,flee,dying,backoffMin,backoffMax,prisonDrain.
+# Seed 5: бросок блуждания Скелета совпадает (Java шаги Utils 3, порт шаг 2 общего генератора).
+prison-capture-rise|5|#########/#########/##JJJ####/##JJJ..##/##JJJ####/#########/#########|270|3:6,3:1;4:6,3:2:d||hp=100,flags=worker,style=NON_FIGHTER,speed=2;hp=60,speed=2,style=NON_FIGHTER;hp=80,speed=2,style=NON_FIGHTER|0,5,30,1,2,-3

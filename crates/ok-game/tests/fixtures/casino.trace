@@ -1,0 +1,10 @@
+# Сверка Казино (CasinoParityTest/casino_parity): name|seed|map|ticks|creatures|expected|types|misc.
+# Карта: # скала, . земля игрока 3, , земля игрока 4, C Казино игрока 3 (предмет 32; переключатель
+# выплат 95 заменяет первую деталь по диагональной раскладке, остаётся скамья (5,4)).
+# Существа: owner:x,y:type[:health%][:p|:d]. Типы: k=v, как в CasinoParityTest (width, maxgold,
+# goldheld%, drink — любимая DRINK, dance — кадры DANCE, flags ...+worker).
+# Misc: critical%,flee,dying,backoffMin,backoffMax,smilesGold,moneyGold,smilesAnger,moneyAnger,
+# smilesChance,moneyChance,jackpotAmount,payLimit,missedAnger%. Seed 847: первый бросок джекпота
+# (FastMath шаг 3 в Java, общий генератор шаг 2 в порту) равен 42 в обеих сценах.
+# Игрок стоит на скамье с начала (см. комментарий в CasinoParityTest про такт прибытия).
+casino-jackpot|847|##########/#........#/#..CCCC..#/#..CCCC..#/#..CCCC..#/#..CCCC..#/##########|380|3:5,4:1||hp=100,width=0,drink=100,dance=25,maxgold=1000,goldheld=100,see=8,hear=8,speed=2|0,5,1000,1,2,0,-8,0,0,43,20000,1000,240,100
