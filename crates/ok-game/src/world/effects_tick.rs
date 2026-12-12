@@ -88,10 +88,11 @@ impl World {
     /// Порт `EffectGeneratorsController.setEnabled` (через
     /// `GameController.setEffectGeneratorEnabled`): переключает генератор
     /// по сохранённому `id` напрямую, отсутствующий `id` игнорируется,
-    /// срок следующего испускания не сдвигается. Координатору: из ветки
-    /// `TOGGLE_EFFECT_GENERATOR` в `triggers_logic.rs` вызывать это вместо
-    /// записи только в общий `effect_generators_enabled`.
-    pub(super) fn set_effect_generator_enabled(&mut self, id: i32, enabled: bool) {
+    /// срок следующего испускания не сдвигается. Из ветки
+    /// `TOGGLE_EFFECT_GENERATOR` в `triggers_logic.rs` вызывается именно
+    /// этот метод (видимость `pub(crate)`: `triggers_logic` — модуль
+    /// корня крейта через `#[path]`, `pub(super)` туда не достаёт).
+    pub(crate) fn set_effect_generator_enabled(&mut self, id: i32, enabled: bool) {
         if let Some(generator) = self
             .effect_generators
             .iter_mut()
@@ -99,6 +100,15 @@ impl World {
         {
             generator.enabled = enabled;
         }
+    }
+
+    /// Текущий per-generator флаг по сохранённому `id` (`None` — генератора
+    /// с таким `id` нет); чтение для триггерных тестов и диагностики.
+    pub(crate) fn effect_generator_enabled(&self, id: i32) -> Option<bool> {
+        self.effect_generators
+            .iter()
+            .find(|generator| generator.id == id)
+            .map(|generator| generator.enabled)
     }
 
     /// Порт `EffectGeneratorsController.processTick`.
@@ -490,17 +500,21 @@ mod tests {
         assert_eq!(world.effect_generators[1].position, [3.0, FLOOR_HEIGHT, 4.0]);
     }
 
-    /// Каденция Java: до срока — тишина, ровно в срок — ещё тишина
-    /// (`now <= nextEmission`), после — одно испускание и срок
-    /// `now + frequency`; долгая задержка пачки не даёт. Здесь такт идёт
-    /// через `tick_on_fire` — хук, на который повешен вызов в порте.
+    /// Каденция Java (`EffectGeneratorsController.java:65-88`):
+    /// `nextEmission` стартует с нуля (поле `double` без инициализатора),
+    /// условие пропуска — `now <= nextEmission`; после успешного
+    /// испускания срок — `now + frequency`. Поэтому при `frequency=2`
+    /// первое испускание уже на `t=1` (срок станет 3), ровно в срок
+    /// (`t=3`) — тишина, следующее на `t=5` (срок 7); долгая задержка
+    /// пачки не даёт. Здесь такт идёт через `tick_on_fire` — хук, на
+    /// который повешен вызов в порте.
     #[test]
     fn generator_emits_at_cadence_via_tick_on_fire_hook() {
         let (kwd, mut world) =
             generator_world(vec![generator_thing(7, 2, 1, 0, 0, 0, [100, 100, 100, 100])]);
         let mut rng = JavaRandom::new(7);
 
-        for (time, expected) in [(0.0, 0), (1.0, 0), (3.0, 1), (3.0, 0), (5.0, 0), (5.01, 1)] {
+        for (time, expected) in [(0.0, 0), (1.0, 1), (3.0, 0), (5.0, 1), (5.01, 0)] {
             world.game_time = time;
             world.tick_on_fire(&kwd, &mut rng);
             let effects = world.take_generated_effects();
@@ -510,7 +524,7 @@ mod tests {
                 assert_eq!(effect.position, [1.0, FLOOR_HEIGHT, 0.0]);
             }
         }
-        assert!((world.effect_generators[0].next_time - 7.01).abs() < 1e-9);
+        assert!((world.effect_generators[0].next_time - 7.0).abs() < 1e-9);
 
         // Задержанный такт: не более одного испускания на генератор.
         world.game_time = 100.0;
@@ -628,7 +642,11 @@ mod tests {
         world.set_effect_generator_enabled(7, false);
         assert_eq!(tick(&mut world, &kwd, 10.0), 0);
         world.set_effect_generator_enabled(7, true);
-        assert_eq!(tick(&mut world, &kwd, 10.1), 1);
+        // Срок (11.1) переключением не сдвинут: до него и в него — тишина,
+        // сразу после — испускание (`now <= nextEmission` — пропуск).
+        assert_eq!(tick(&mut world, &kwd, 10.1), 0);
+        assert_eq!(tick(&mut world, &kwd, 11.1), 0);
+        assert_eq!(tick(&mut world, &kwd, 11.2), 1);
     }
 
     /// `id` берётся как сохранён в вещи, включая ноль; отсутствующий

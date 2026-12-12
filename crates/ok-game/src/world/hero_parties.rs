@@ -38,6 +38,19 @@ use crate::navigation::{JavaRandom, PathFinder, Point};
 /// рабочей позиции (`creatures.rs`: квадрат расстояния < 0.5).
 const ARRIVAL_DISTANCE2: f32 = 0.5;
 
+/// Допуск прибытия на рабочую позицию точки действия: квадрат
+/// расстояния < 0.25² — тот же, что у `navigate_creature_to_work` для
+/// точной рабочей позиции. В Java задача начинает исполняться
+/// (`executeTask`), лишь когда существо дошло до рабочей позиции;
+/// свободный допуск 0.5 здесь начинал бы ожидание на несколько тактов
+/// раньше.
+const WORK_POSITION_DISTANCE2: f32 = 0.25 * 0.25;
+
+/// Сторонние соседи, к которым `millAbout` ведёт существо на точке
+/// (`SendToActionPoint.SIDE_NEIGHBOURS`): порядок берётся с случайного
+/// старта, проходимые проверяются по кругу.
+const SIDE_NEIGHBOURS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+
 /// Центр тайла в плоскостных координатах существа.
 fn tile_center(tile: Point) -> [f32; 2] {
     [f32::from(tile.0), f32::from(tile.1)]
@@ -332,12 +345,15 @@ impl World {
     /// поля существа в порте нет). `nextWaypointId == 0` — конец
     /// цепочки: задача завершается `WAIT`.
     ///
-    /// Отклонение от Java: `millAbout` (шаги к случайным соседним тайлам
-    /// во время ожидания) не моделируется — герой стоит на месте
-    /// прибытия. `state_started_at` дополнительно пишет автомат
-    /// (`tick_researcher` при смене состояния), поэтому смена состояния
-    /// в фазе ожидания может перезапустить отсчёт; в `Idle` такт за
-    /// такт это не происходит.
+    /// Во время ожидания герой не стоит: `executeTask` при
+    /// `executionDuration < waitDelay/tps` зовёт `millAbout` — шаг к
+    /// случайному стороннему соседу текущего пятна (см.
+    /// `hero_mill_about`); `executionDuration` в Java — время с первого
+    /// исполнения задачи на рабочей позиции, здесь та же роль у
+    /// `state_started_at` (штамп прибытия на рабочую позицию точки;
+    /// автомат дополнительно пишет его при смене состояния, но герой
+    /// в `Work` состояние не меняет). Пока герой идёт к mill-пятну,
+    /// навигация есть и `executeTask` не зовётся — как в Java.
     fn hero_send_to_action_point(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
         let creature = &self.creatures[id.0];
         let target = creature.hero_objective_target;
@@ -359,8 +375,14 @@ impl World {
         let wait_seconds = f64::from(ap.wait_delay)
             / f64::from(self.logic_ticks_per_second().max(1));
         if waiting {
+            if creature.navigation().is_some() {
+                // Идёт к mill-пятну: `executeTask` ещё не зовётся.
+                return;
+            }
             if time - creature.state_started_at < wait_seconds {
-                // Стоит на точке (`millAbout` в Java; здесь без движения).
+                // На рабочей позиции (точка или mill-пятно) и срок не
+                // истёк: `millAbout` — шаг к стороннему соседу.
+                self.hero_mill_about(kwd, id, time);
                 return;
             }
             // Цепочка: следующая точка, или конец (`WAIT`).
@@ -373,7 +395,7 @@ impl World {
         }
         let destination = self.hero_action_point_destination(kwd, id, &ap);
         let position = self.creatures[id.0].pose.position;
-        if distance_squared(position, tile_center(destination)) < ARRIVAL_DISTANCE2 {
+        if distance_squared(position, tile_center(destination)) < WORK_POSITION_DISTANCE2 {
             self.hero_arrive_action_point(id, ap_id, ap.next_waypoint_id, wait_seconds, time);
             return;
         }
@@ -411,6 +433,54 @@ impl World {
             creature.hero_objective_target = -ap_id;
             creature.state_started_at = time;
         }
+    }
+
+    /// `millAbout` (`SendToActionPoint.java:140-153`): герой на рабочей
+    /// позиции шагает к одному из четырёх сторонних соседей текущего
+    /// пятна — кандидаты пробуются по кругу со случайного старта
+    /// (`Utils.getRandom().nextInt(4)`), берётся первый существующий,
+    /// не сплошной и достижимый от пятна; встаёт в одну из девяти
+    /// точек тайла: смещения `(nextInt(3)-1)/3` по обеим осям от угла
+    /// тайла. Случайность — `fast_math` мира (в Java общий
+    /// `Utils.getRandom()`): порядок бросков сохранён — старт, затем
+    /// два смещения принятого соседа. Если соседа нет — герой
+    /// остаётся на месте (Java так же; следующий такт пробует снова).
+    fn hero_mill_about(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
+        let creature = &self.creatures[id.0];
+        let Some(spot) = position_tile(creature.pose.position) else {
+            return;
+        };
+        let start = self.fast_math.next_int(4) as usize;
+        let neighbour = {
+            let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
+            (0..SIDE_NEIGHBOURS.len()).find_map(|i| {
+                let [dx, dy] = SIDE_NEIGHBOURS[(start + i) % SIDE_NEIGHBOURS.len()];
+                let x = i32::from(spot.0) + dx;
+                let y = i32::from(spot.1) + dy;
+                let Ok(x) = u16::try_from(x) else {
+                    return None;
+                };
+                let Ok(y) = u16::try_from(y) else {
+                    return None;
+                };
+                let neighbour = (x, y);
+                let solid = self
+                    .tile(x, y)
+                    .and_then(|tile| self.terrain(kwd, tile))
+                    .is_some_and(|terrain| terrain.has_flag(terrain_flag::SOLID));
+                (self.tile(x, y).is_some() && !solid && pathfinder.is_reachable(spot, neighbour))
+                    .then_some(neighbour)
+            })
+        };
+        let Some(neighbour) = neighbour else {
+            return;
+        };
+        let offset = |rng: &mut JavaRandom| (rng.next_int(3) as i32 - 1) as f32 / 3.0;
+        let spot_position = [
+            f32::from(neighbour.0) + offset(&mut self.fast_math),
+            f32::from(neighbour.1) + offset(&mut self.fast_math),
+        ];
+        self.navigate_creature_to_work(kwd, id, tile_center(neighbour), Some(spot_position), None, time);
     }
 
     /// Место назначения `SendToActionPoint`: тайлы точки перемешаны,
@@ -2401,12 +2471,35 @@ mod tests {
         assert_eq!(creature.hero_objective_target(), -i32::from(ACTION_POINT_ID));
         assert!(creature.navigation().is_none());
 
-        // Ожидание не истекло (0.5 < 1.0 с): стоит.
+        // Ожидание не истекло (0.5 < 1.0 с): `millAbout` — герой шагает
+        // к стороннему соседу точки, задача ещё в фазе ожидания.
         world.hero_objective_update(&kwd, id, 0.5);
         let creature = world.creature(id).expect("hero");
         assert_eq!(creature.hero_objective_target(), -i32::from(ACTION_POINT_ID));
+        let mill = creature.navigation().expect("mill route").target;
+        assert!(
+            [(6, 1), (7, 2), (6, 3), (5, 2)].contains(&mill),
+            "mill-шаг к стороннему соседу точки, не {mill:?}"
+        );
 
-        // Истекло: цель — следующая точка цепочки.
+        // Дошёл до mill-пятна, срок ещё не истёк (0.6 < 1.0): снова
+        // `millAbout` от нового пятна.
+        world.creatures[id.0].pose.position = [f32::from(mill.0), f32::from(mill.1)];
+        world.creatures[id.0].stop_navigation();
+        world.hero_objective_update(&kwd, id, 0.6);
+        let creature = world.creature(id).expect("hero");
+        assert_eq!(creature.hero_objective_target(), -i32::from(ACTION_POINT_ID));
+        let mill2 = creature.navigation().expect("second mill route").target;
+        assert_eq!(
+            (i32::from(mill2.0) - i32::from(mill.0)).abs() + (i32::from(mill2.1) - i32::from(mill.1)).abs(),
+            1,
+            "второй mill-шаг — сторонний сосед первого mill-пятна"
+        );
+        let mill = mill2;
+
+        // Стоит на втором mill-пятне: срок истёк — цель следующая точка.
+        world.creatures[id.0].pose.position = [f32::from(mill.0), f32::from(mill.1)];
+        world.creatures[id.0].stop_navigation();
         world.hero_objective_update(&kwd, id, 1.2);
         let creature = world.creature(id).expect("hero");
         assert_eq!(creature.hero_objective_target(), 8);

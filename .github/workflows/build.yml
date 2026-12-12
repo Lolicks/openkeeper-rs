@@ -68,6 +68,10 @@ jobs:
           OPENKEEPER_DISTURBANCE_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/disturbance.trace
           OPENKEEPER_MANA_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/mana.trace
           OPENKEEPER_SLAP_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/slap.trace
+          OPENKEEPER_PRAY_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/pray.trace
+          OPENKEEPER_HERO_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/hero.trace
+          OPENKEEPER_CASINO_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/casino.trace
+          OPENKEEPER_PRISON_TRACE: ${{ github.workspace }}/crates/ok-game/tests/fixtures/prison.trace
         run: |
           test_dir=java-reference/src/test/java/toniarts/openkeeper/tools/convert/map
           mkdir -p "$test_dir"

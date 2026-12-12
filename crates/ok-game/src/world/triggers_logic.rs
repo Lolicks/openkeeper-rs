@@ -1877,11 +1877,13 @@ impl TriggerControl {
             // `PlayerTriggerControl.java:307-311`: ветка пуста в самом Java.
             action_type::COLLAPSE_HERO_GATE => {}
             // `TriggerControl.java:317-321`: `gameController
-            // .setEffectGeneratorEnabled(generatorId, available == 1)`.
-            // Реестра генераторов в порте нет: хранится общий флаг мира
-            // (`World::effect_generators_enabled`), `generatorId` не читается.
+            // .setEffectGeneratorEnabled(generatorId, available == 1)` —
+            // per-generator переключение по сохранённому `id`
+            // (`EffectGeneratorsController.setEnabled`; общий флаг мира
+            // триггер больше не трогает).
             action_type::TOGGLE_EFFECT_GENERATOR => {
-                world.effect_generators_enabled = data_u32(&data, "available") == 1;
+                let generator_id = data_u32(&data, "generatorId") as i32;
+                world.set_effect_generator_enabled(generator_id, data_u32(&data, "available") == 1);
             }
             // `CreatureTriggerControl.java:158-161`: `attachPortalGem` на
             // привязанном существе; в порте — набор `World::portal_gem_creatures`.
@@ -4794,10 +4796,21 @@ mod tests {
         assert_eq!(system.state().flag(8), 1);
     }
 
-    /// `TOGGLE_EFFECT_GENERATOR` ставит общий флаг мира (`available == 1`).
+    /// `TOGGLE_EFFECT_GENERATOR` переключает только генератор с
+    /// `generatorId` (`available == 1` — включить); остальные генераторы
+    /// и общий флаг мира не трогаются (`TriggerControl.java:317-321` →
+    /// `EffectGeneratorsController.setEnabled`).
     #[test]
-    fn toggle_effect_generator_flips_world_flag() {
-        let kwd = level_kwd(
+    fn toggle_effect_generator_flips_only_addressed_generator() {
+        use ok_assets::kwd::things::EffectGenerator as EffectGeneratorThing;
+
+        let generator = |id: u8| {
+            Thing::EffectGenerator(EffectGeneratorThing {
+                id,
+                ..Default::default()
+            })
+        };
+        let mut kwd = level_kwd(
             vec![
                 always_active(1, 1, 0, 2),
                 action(
@@ -4809,13 +4822,17 @@ mod tests {
             ],
             1,
         );
+        kwd.things = Some(vec![generator(1), generator(2)]);
         let mut world = build_world(&kwd, &[]);
-        assert!(world.effect_generators_enabled);
+        assert_eq!(world.effect_generator_enabled(1), Some(true));
+        assert_eq!(world.effect_generator_enabled(2), Some(true));
         let mut system = TriggerSystem::new();
         for _ in 0..2 {
             system.tick(&kwd, &mut world, 0.0, 1.0);
         }
-        assert!(!world.effect_generators_enabled);
+        assert_eq!(world.effect_generator_enabled(1), Some(false));
+        assert_eq!(world.effect_generator_enabled(2), Some(true));
+        assert!(world.effect_generators_enabled, "общий флаг триггер больше не пишет");
     }
 
     /// `SET_OBJECTIVE` (`CreatureTriggerControl.java:195-208`) пишет
