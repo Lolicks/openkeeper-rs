@@ -454,7 +454,7 @@ impl World {
         let neighbour = {
             let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
             (0..SIDE_NEIGHBOURS.len()).find_map(|i| {
-                let [dx, dy] = SIDE_NEIGHBOURS[(start + i) % SIDE_NEIGHBOURS.len()];
+                let (dx, dy) = SIDE_NEIGHBOURS[(start + i) % SIDE_NEIGHBOURS.len()];
                 let x = i32::from(spot.0) + dx;
                 let y = i32::from(spot.1) + dy;
                 let Ok(x) = u16::try_from(x) else {
