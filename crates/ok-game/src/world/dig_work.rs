@@ -306,19 +306,22 @@ impl World {
     /// .isFullCapacity`), задача не выдаётся — Java просит построить
     /// Сокровищницу (`ROOM_WANTED`).
     fn assign_gold_to_treasury(&mut self, kwd: &KwdFile, id: WorldCreatureId) -> bool {
-        let creature = &self.creatures[id.0];
-        let owner = creature.owner_id;
+        let owner = self.creatures[id.0].owner_id;
+        // Java `TaskManager.assignGoldToTreasuryTask`: `isFullCapacity`
+        // игрока (золото не меньше `goldMax`, включая пустой запас при нулевой
+        // вместимости) — задача не выдаётся, а GOLD публикуется в `ROOM_WANTED`.
         if self
             .keeper(owner)
-            .is_none_or(|keeper| keeper.gold() >= self.gold_max(owner))
+            .is_some_and(|keeper| keeper.gold() >= self.gold_max(owner))
         {
+            self.publish_room_wanted(owner, super::keeper_ai::WANTED_GOLD);
             return false;
         }
-        let Some(start) = position_tile(creature.pose.position) else {
+        let Some(start) = position_tile(self.creatures[id.0].pose.position) else {
             return false;
         };
 
-        let mut best: Option<(u32, Point)> = None;
+        let mut candidates: Vec<(u32, Point)> = Vec::new();
         for (room_index, treasury) in self.treasuries.iter() {
             let room = &self.rooms[room_index as usize];
             if room.owner_id != owner || room.destroyed {
@@ -331,17 +334,26 @@ impl World {
                 if !room_accessible(self, kwd, None, tile, room_index) {
                     continue;
                 }
-                let distance = distance(start, tile);
-                if best.is_none_or(|(best_distance, _)| distance < best_distance) {
-                    best = Some((distance, tile));
-                }
+                candidates.push((distance(start, tile), tile));
             }
         }
 
-        let Some((_, tile)) = best else {
+        if candidates.is_empty() {
             // `assignGoldToTreasuryTask`: полная или отсутствующая
             // Сокровищница — просьба GOLD компьютерному игроку.
             self.publish_room_wanted(owner, super::keeper_ai::WANTED_GOLD);
+            return false;
+        }
+        // Java `assignClosestRoomTask`: комнаты перебираются от ближайшей, и
+        // задача выдаётся только при `navigationService.isReachable(...)`.
+        // Без этой проверки ближайший недоступный тайл вечно переназначался.
+        candidates.sort_by_key(|&(dist, _)| dist);
+        let pathfinder =
+            PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0]));
+        let Some((_, tile)) = candidates
+            .into_iter()
+            .find(|&(_, tile)| pathfinder.is_reachable(start, tile))
+        else {
             return false;
         };
         self.gold_work.insert(id, GoldWork { tile });
@@ -2051,6 +2063,103 @@ mod tests {
         assert_eq!(world.keeper(PLAYER).unwrap().gold(), carried);
         let room = world.tile(2, 2).unwrap().room_id.expect("treasury");
         assert_eq!(world.treasury(room).unwrap().used_capacity(), carried);
+    }
+
+    /// Java `TaskManager.assignGoldToTreasuryTask`: при полной вместимости
+    /// игрока задача не выдаётся, рабочий золото держит при себе и заново
+    /// берётся за работу, а хранитель получает `RoomWanted(GOLD)`
+    /// (субъект — тип комнаты Сокровищницы, 1).
+    #[test]
+    fn full_treasury_holds_gold_and_publishes_room_wanted() {
+        use crate::world::GameEventType;
+
+        let kwd = fixture();
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let id = WorldCreatureId(0);
+        // Сокровищница 2×1 по 1000: заполнена целиком — `keeper.gold() ==
+        // gold_max`, как `PlayerGoldControl.isFullCapacity` в Java.
+        assert_eq!(world.add_gold(&kwd, PLAYER, None, 2 * GOLD_PER_TILE), 0);
+        world.creatures[id.0].gold = GOLD_PER_TILE - WORKER_FULL_GOLD_MARGIN + 10;
+        let carried = world.creatures[id.0].gold;
+        world.take_game_events();
+        let mut rng = JavaRandom::new(0);
+
+        let _ = world.tick_digger(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
+
+        assert!(world.gold_work_target(id).is_none());
+        assert_eq!(world.creatures[id.0].gold, carried);
+        let events = world.take_game_events();
+        assert!(
+            events.iter().any(|event| {
+                event.event_type == GameEventType::RoomWanted && event.subject_id == 1
+            }),
+            "expected RoomWanted(GOLD) event, got {events:?}"
+        );
+    }
+
+    /// Java `assignClosestRoomTask` пропускает комнаты, до которых
+    /// `navigationService.isReachable` ложно: недостижимый ближайший тайл
+    /// Сокровищницы не назначается, и полный рабочий не застревает на
+    /// вечной переназначении недостижимой задачи.
+    #[test]
+    fn unreachable_treasury_is_not_assigned() {
+        let mut kwd = fixture();
+        // Сокровищница (2,2)-(3,2) обнесена скалой со всех сторон.
+        for &(x, y) in &[(1, 2), (4, 2), (2, 1), (3, 1), (2, 3), (3, 3)] {
+            kwd.map.as_mut().unwrap().tiles[y * 7 + x].terrain_id = ROCK;
+        }
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let id = WorldCreatureId(0);
+        world.creatures[id.0].gold = GOLD_PER_TILE - WORKER_FULL_GOLD_MARGIN + 10;
+        let carried = world.creatures[id.0].gold;
+        let mut rng = JavaRandom::new(0);
+
+        let _ = world.tick_digger(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
+
+        assert!(world.gold_work_target(id).is_none());
+        assert_eq!(world.creatures[id.0].gold, carried);
+    }
+
+    /// Добыча золотой жилы (`DigTileTask.executeTask` →
+    /// `creature.addGold(damageTile(...))`): удар освобождает золото
+    /// пропорционально здоровью жилы, рабочий уносит до `max_gold`, а
+    /// излишек падает кучей у ног (`give_mined_gold`).
+    #[test]
+    fn mining_gold_seam_carries_to_max_and_drops_excess_pile() {
+        const GOLD_ROCK: u8 = 4;
+        let mut kwd = fixture();
+        let mut gold_rock = terrain(GOLD_ROCK, terrain_flag::SOLID);
+        gold_rock.gold_value = 1000;
+        gold_rock.destroyed_type_terrain_id = ROCK;
+        kwd.terrain_tiles.as_mut().unwrap().insert(GOLD_ROCK, gold_rock);
+        kwd.map.as_mut().unwrap().tiles[7 + 2].terrain_id = GOLD_ROCK;
+        // 2400/30 = 80 здоровья за удар при полной эффективности.
+        set_var(&mut kwd, MiscType::MineGoldHealth, -2400);
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let id = WorldCreatureId(0);
+        world.creatures[id.0].gold = 900;
+        let mut rng = JavaRandom::new(0);
+
+        let released = world.damage_tile(&kwd, 2, 1, PLAYER);
+        assert_eq!(released, 800);
+        assert_eq!(world.tile(2, 1).unwrap().gold, 200);
+        world.give_mined_gold(&kwd, id, released, &mut rng);
+
+        // Унесено 100 до предела 1000, излишек 700 — куча на тайле рабочего.
+        assert_eq!(world.creatures[id.0].gold, 1000);
+        let piles: Vec<i32> = world
+            .objects()
+            .filter_map(|(_, object)| object.loose_gold)
+            .collect();
+        assert_eq!(piles, vec![700]);
+        let pile_point = world
+            .objects()
+            .filter_map(|(_, object)| {
+                object.loose_gold?;
+                crate::movement::position_tile([object.position[0], object.position[2]])
+            })
+            .next();
+        assert_eq!(pile_point, Some((1, 1)));
     }
 
     /// Захват ничейного «пола»: `TaskManager.createTerrainTask` даёт

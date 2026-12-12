@@ -488,4 +488,53 @@ mod tests {
         assert_eq!(world.creatures[id.0].gold, 0);
         assert_eq!(loose_piles(&world), vec![((2, 1), 40)]);
     }
+
+    /// Java `pickUpLooseGold`: рабочий хранителя, уже считающийся полным
+    /// (`gold >= maxGold - WORKER_FULL_GOLD_MARGIN`), золото больше не
+    /// берёт; не достигший границы — добирает до `maxGold`, остаток кучи
+    /// остаётся лежать (`giveObject`).
+    #[test]
+    fn worker_picks_up_loose_gold_only_until_full_margin() {
+        use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
+
+        let mut kwd = fixture();
+        let margin_id = MiscType::WorkerFullGoldMargin.value();
+        kwd.vars.variables.insert(
+            margin_id,
+            MiscVariable { variable_id: margin_id, value: 340.0, ..MiscVariable::default() },
+        );
+        kwd.creatures = Some(
+            [(
+                1,
+                Creature {
+                    creature_id: 1,
+                    attributes: CreatureAttributes {
+                        width: 0.75,
+                        hp: 100,
+                        ..CreatureAttributes::default()
+                    },
+                    ..Creature::default()
+                },
+            )]
+            .into(),
+        );
+        let mut world = world(&kwd);
+        let id = world.spawn_creature(&kwd, 1, OWNER, [2.0, 1.0], 1, crate::world::SpawnKind::Place).expect("spawn");
+        world.creatures[id.0].worker = true;
+        world.creatures[id.0].max_gold = 1000;
+        spawn_gold(&mut world, 2, 1, 500);
+        world.begin_gold_lookup_tick();
+
+        // Свободного места 300 ≤ запаса 340: рабочий «полон» — не берёт.
+        world.creatures[id.0].gold = 700;
+        world.pick_up_loose_gold(&kwd, id, (2, 1));
+        assert_eq!(world.creatures[id.0].gold, 700);
+        assert_eq!(loose_piles(&world), vec![((2, 1), 500)]);
+
+        // Свободного места 400 > 340: добирает до предела, остаток в куче.
+        world.creatures[id.0].gold = 600;
+        world.pick_up_loose_gold(&kwd, id, (2, 1));
+        assert_eq!(world.creatures[id.0].gold, 1000);
+        assert_eq!(loose_piles(&world), vec![((2, 1), 100)]);
+    }
 }
