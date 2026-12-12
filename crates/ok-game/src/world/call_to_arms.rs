@@ -867,7 +867,7 @@ mod tests {
         kwd.terrain_tiles
             .as_mut()
             .unwrap()
-            .get_mut(&3)
+            .get_mut(&1)
             .unwrap()
             .flags |= ok_assets::kwd::terrain::terrain_flag::SOLID;
         assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_none());

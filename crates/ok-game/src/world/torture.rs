@@ -346,11 +346,19 @@ mod tests {
     /// смерти, рассказано один раз, обращения нет (M1).
     #[test]
     fn dead_victim_reveals_once_frees_device_never_converts() {
-        let (kwd, mut world) = fixture();
+        let (mut kwd, mut world) = fixture();
         let victim = WorldCreatureId(0);
         drop_flag(&mut world, victim);
         world.tick_torturing(&kwd, 1.0 / 30.0);
         let info = world.creatures[victim.0].tortured_info.expect("stored");
+        // Труп остаётся только у вида с `GENERATE_DEAD_BODY`: без флага
+        // существо удаляется сразу, и рассказа некому рассказывать.
+        kwd.creatures
+            .as_mut()
+            .expect("creatures")
+            .get_mut(&2)
+            .expect("victim def")
+            .flags |= ok_assets::kwd::creatures::creature_flag::GENERATE_DEAD_BODY;
         let room_index = world
             .rooms
             .iter()

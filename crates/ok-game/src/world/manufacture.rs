@@ -366,11 +366,23 @@ mod tests {
         world.tick_manufacture(&kwd, 1.0 / 30.0);
         assert!(world.manufactures[&OWNER].order().is_none());
         let mut rng = JavaRandom::new(3);
-        // M3: назначение в Java не проверяет `isValid` — задача выдаётся,
-        // а первый же такт исполнения (`Manufacture.isValid`: нет заказа)
-        // снимает её в IDLE.
-        world.tick_researcher(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
+        // M3: само назначение в Java не проверяет `isValid` — задача
+        // выдаётся (путь настроения `assign_manufacture_task` =
+        // `assignTask(assign=true)`), а первый же такт исполнения
+        // (`Manufacture.isValid`: нет заказа) снимает её в IDLE.
+        // Проба счастливых работ (`isTaskAvailable` =
+        // `assignTask(assign=false)`) заказ требует уже там, поэтому
+        // через `findWork` без заказа задача и не выдаётся.
+        let def = kwd
+            .creatures
+            .as_ref()
+            .expect("creatures")
+            .get(&2)
+            .expect("def")
+            .clone();
+        assert!(world.assign_manufacture_task(&kwd, id, &def, &mut rng));
         let task = world.creatures[id.0].manufacture_work.expect("assigned regardless of order");
+        world.creatures[id.0].ai_state = Some(crate::world::AiState::Work);
         world.creatures[id.0].pose.position = task.position;
         world.creatures[id.0].stop_navigation();
         world.tick_researcher(&kwd, id, 0.1, 1.0 / 30.0, &mut rng);

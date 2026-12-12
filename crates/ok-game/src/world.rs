@@ -4751,12 +4751,12 @@ mod tests {
         assert_eq!(object.additional_mesh, Some(0), "уровень 1 после поворота вниз");
         assert!(object.rotation.abs() < 1e-6);
 
-        // Ещё десять кликов: 2..10, 1 и снова 2 — итог после цикла ниже.
+        // Ещё десять кликов: полный цикл 1→2→…→10→1.
         for _ in 0..10 {
             assert!(world.take_hand_object_at_for_player(&kwd, (0, 0), PLAYER).is_none());
         }
         let object = world.object(indicator).expect("индикатор остался на карте");
-        assert_eq!(object.additional_mesh, Some(1), "после полного цикла снова уровень 2");
+        assert_eq!(object.additional_mesh, Some(0), "после полного цикла снова уровень 1");
         assert!((object.rotation - std::f32::consts::TAU).abs() < 1e-5);
     }
 

@@ -641,7 +641,9 @@ mod tests {
             name: "Hatchery".into(),
             terrain_id: HATCH,
             tile_construction: TileConstruction::Normal,
-            flags: room_flag::PLACEABLE_ON_LAND | room_flag::SPECIAL_TILES,
+            flags: room_flag::PLACEABLE_ON_LAND
+                | room_flag::SPECIAL_TILES
+                | room_flag::BUILDABLE,
             objects: [COOP, 0, 0, 0, 0, 0, 0, 0],
             ..Default::default()
         };
