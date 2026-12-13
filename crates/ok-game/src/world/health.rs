@@ -24,13 +24,13 @@
 //! (`PRISON_SKELETON_RISEN` ему), иначе умирает (`processHealthDepleted`).
 //! Замороженное существо при смерти раскалывается и не оставляет трупа
 //! (`processDeath` → `shatter` → `remove`).
-//! Не перенесены: вынос раненого (`HauledBy` останавливает отсчёт), яд,
-//! `HealthGain` ловушек, продление оглушения (`extendStun`), неуязвимость
-//! (`Invulnerable`) и множители урона вселения, брони, заморозки и оглушения
-//! (их состояний в Rust нет). Событие `CREATURE_HURT` публикуется из
-//! `calculateHealthChange`.
+//! Не перенесены: вынос раненого останавливает отсчёт (`HauledBy`); множители
+//! урона вселения, брони, заморозки и оглушения. Яд, `HealthGain` ловушек,
+//! неуязвимость (`Invulnerable`), продление оглушения ударом (`extendStun`,
+//! для лежащего существа) и событие `CREATURE_HURT` перенесены (яд и
+//! `Invulnerable` видны ниже, `HealthGain` ловушек — в `traps.rs`).
 
-use ok_assets::kwd::creatures::creature_flag;
+use ok_assets::kwd::creatures::{animation_type, creature_flag};
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
@@ -464,8 +464,9 @@ impl World {
             }
         }
         if hurt {
-            // `HealthSystem.calculateHealthChange`: `CREATURE_HURT`
-            // (`extendStun` в Rust нет — оглушения не моделируются).
+            // `HealthSystem.calculateHealthChange`: `CREATURE_HURT` и
+            // продление оглушения ударом (`extendStun`).
+            self.extend_stun(kwd, id);
             if let Some(creature) = self.creatures.get(id.0) {
                 let event = GameEvent::new(GameEventType::CreatureHurt)
                     .about_creature(id, creature.creature_id, creature.pose.position);
@@ -473,6 +474,51 @@ impl World {
             }
         }
         delta
+    }
+
+    /// `HealthSystem.extendStun`: лежащее (`FALLEN`) существо, которое бьёт
+    /// не бес, остаётся лежать дольше: срок продлевается на
+    /// `min(остаток оглушения * процент, сколько уже пролежало)`, но не
+    /// дольше полного оглушения. В Rust `FALLEN`/`GETTING_UP` считаются
+    /// остатком `fall_recovery`, а сколько пролежало, восстанавливается из
+    /// полной длительности (как сдвинутый `stateStartTime` в Java: после
+    /// продления отсчёт идёт от сдвинутого начала).
+    fn extend_stun(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+        let index = id.0;
+        let creature = &self.creatures[index];
+        let Some(remaining) = creature.fall_recovery else { return };
+        if !creature.falling {
+            return;
+        }
+        let Some(def) = kwd
+            .creatures
+            .as_ref()
+            .and_then(|defs| defs.get(&creature.creature_id))
+        else {
+            return;
+        };
+        let fallback = super::hunger::animation_seconds(def, animation_type::FALLBACK) as f32;
+        let get_up = super::hunger::animation_seconds(def, animation_type::GET_UP) as f32;
+        let stun = creature.stun_duration;
+        let initial = stun.max(fallback) + get_up;
+        let time_stunned = f64::from(initial - remaining);
+        let stun_left = f64::from(stun) - time_stunned;
+        if stun_left <= 0.0 || !self.fought_by_non_imp(kwd, id) {
+            return;
+        }
+        let percent = misc_value(kwd, MiscType::StunTimePercentageIncreaseWhenHit) as i32;
+        let extension = (stun_left * f64::from(percent) / 100.0).min(time_stunned);
+        if extension > 0.0 {
+            self.creatures[index].fall_recovery = Some(remaining + extension as f32);
+        }
+    }
+
+    /// `HealthSystem.isFoughtByNonImp`: кто-то метит в существо, и это не бес.
+    fn fought_by_non_imp(&self, kwd: &KwdFile, id: WorldCreatureId) -> bool {
+        let imp = kwd.imp_id;
+        self.creatures
+            .iter()
+            .any(|attacker| attacker.attack_target == Some(id) && Some(attacker.creature_id) != imp)
     }
 
     /// `getHeroLairHealing`: герой на Логове героев.
@@ -1322,5 +1368,40 @@ mod tests {
         assert_eq!(creature.creature_id, SKELETON_ID);
         assert!(creature.spellbook().is_empty());
         assert_eq!(creature.cast_pending, None);
+    }
+
+    /// `extendStun`: лежащего бьёт не бес — остаток продлевается на
+    /// `min(остаток оглушения * процент, сколько уже пролежал)`; удар беса
+    /// ничего не продлевает.
+    #[test]
+    fn extend_stun_only_from_non_imp_attacker() {
+        let (mut kwd, mut world) = fixture(&[(1, 2, 2), (1, 3, 2)]);
+        kwd.imp_id = Some(1);
+        let percent = MiscType::StunTimePercentageIncreaseWhenHit;
+        kwd.vars.variables.insert(
+            percent.value(),
+            ok_assets::kwd::variables::MiscVariable {
+                variable_id: percent.value(),
+                value: 50.0,
+                ..ok_assets::kwd::variables::MiscVariable::default()
+            },
+        );
+        let victim = WorldCreatureId(0);
+        let attacker = WorldCreatureId(1);
+        world.creatures[victim.0].stun_duration = 4.0;
+        world.knock_down(&kwd, victim);
+        // Анимаций у фикстуры нет: полный срок `FALLEN`+`GETTING_UP` = 4.
+        world.creatures[victim.0].fall_recovery = Some(2.0);
+        // Фикстура даёт всем вид 1, а бес тоже 1: атакующий сначала не бес.
+        world.creatures[attacker.0].creature_id = 2;
+        world.creatures[attacker.0].attack_target = Some(victim);
+
+        world.extend_stun(&kwd, victim);
+        // Пролежал 2 с, остаток 2, продление min(2 * 50%, 2) = 1.
+        assert_eq!(world.creatures[victim.0].fall_recovery, Some(3.0));
+
+        world.creatures[attacker.0].creature_id = kwd.imp_id.expect("imp id из фикстуры");
+        world.extend_stun(&kwd, victim);
+        assert_eq!(world.creatures[victim.0].fall_recovery, Some(3.0));
     }
 }
