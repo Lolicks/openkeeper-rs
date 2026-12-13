@@ -20,7 +20,9 @@ use winit::window::{Window, WindowId};
 use crate::ceiling;
 use crate::creature_view::{self, CreatureViews};
 use crate::cursor::{self, CursorKind, CursorManager, InteractionKind};
+#[cfg(windows)]
 use crate::d3d9;
+#[cfg(windows)]
 use crate::d3d9::CursorDraw;
 use crate::deform::{self, DeformPins, Deformer, TileShape};
 use crate::effects::{EffectCatalog, EffectSystem, NEUTRAL_PLAYER_ID};
@@ -566,6 +568,7 @@ enum HoverTarget {
 }
 
 /// Приложение мира.
+#[cfg(windows)]
 struct App {
     kwd: Arc<KwdFile>,
     dk2_root: std::path::PathBuf,
@@ -4374,6 +4377,7 @@ pub(crate) fn append_frontend_models(
     push_scene_groups(scene, groups);
 }
 
+#[cfg(windows)]
 impl App {
     /// Загрузить оригинальный HUD или оставить старый `hud_vertices`.
     ///
@@ -5580,6 +5584,7 @@ impl App {
     }
 }
 
+#[cfg(windows)]
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -5989,6 +5994,7 @@ fn write_game_result(result: GameResult) {
     }
 }
 
+#[cfg(windows)]
 impl App {
     /// Порт `MapViewController.setCeilingVisible` (541-547) /
     /// `PlayerMapViewState.setCeilingVisible`: показать или скрыть потолок.
@@ -8062,6 +8068,7 @@ mod tests {
 }
 
 /// Запуск сцены мира.
+#[cfg(windows)]
 pub fn run(
     kwd: Arc<KwdFile>,
     dk2_root: std::path::PathBuf,

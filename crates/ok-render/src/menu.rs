@@ -33,6 +33,7 @@ use crate::campaign::{
 };
 use crate::cursor::{CursorKind, CursorManager};
 use crate::cutscene::{self, CutsceneDef, CutscenePlayer, Phase};
+#[cfg(windows)]
 use crate::d3d9::{self, CursorDraw};
 use crate::frontend::Frontend;
 use crate::menu_assets::MenuAssets;
@@ -113,6 +114,7 @@ const AMBIENT_BED_2: u32 = 0x2EB;
 /// дочерним процессом из самого event loop (см. [`MenuApp::spawn_level`]),
 /// а после его выхода меню просто показывает дебрифинг / `start`, не
 /// закрывая и не пересоздавая окно.
+#[cfg(windows)]
 pub fn run(dk2_root: PathBuf) {
     let assets = match MenuAssets::load(&dk2_root) {
         Ok(assets) => assets,
@@ -427,6 +429,7 @@ fn cutscene_viewable(def: &CutsceneDef, progress: &CampaignProgress) -> bool {
     }
 }
 
+#[cfg(windows)]
 struct MenuApp {
     window: Option<Window>,
     renderer: Option<d3d9::Renderer>,
@@ -496,6 +499,7 @@ struct PendingGame {
     result_path: PathBuf,
 }
 
+#[cfg(windows)]
 impl MenuApp {
     /// Собрать меню: разметка, ассеты и прогресс. `None` — ошибка разметки.
     fn new(dk2_root: PathBuf, assets: MenuAssets) -> Option<MenuApp> {
@@ -1711,6 +1715,7 @@ impl MenuApp {
     }
 }
 
+#[cfg(windows)]
 impl ApplicationHandler for MenuApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {

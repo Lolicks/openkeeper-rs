@@ -61,6 +61,7 @@ fn main() -> ExitCode {
 
     match rest.first().map(String::as_str) {
         None => default_report(&config),
+        #[cfg(windows)]
         Some("render") => {
             // render <map> [--shot <png> <задержка>] [--look <x> <z>]
             let pos = rest.iter().position(|a| a == "--shot");
@@ -243,6 +244,12 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        #[cfg(not(windows))]
+        Some("menu" | "render") => {
+            eprintln!("Оконный режим Direct3D 9 доступен только в Windows.");
+            ExitCode::FAILURE
+        },
+        #[cfg(windows)]
         Some("menu") => {
             println!("Главное меню: {}", config.dk2_path.display());
             ok_render::menu::run(config.dk2_path.clone());
@@ -1576,6 +1583,7 @@ fn cmd_spr(path: &Path, out_dir: &Path) -> ExitCode {
 }
 
 /// Запуск рендера карты: `render <уровень.kwd> [--shot <png> <задержка>] [--look <x> <z>] [--zoom <высота>]`.
+#[cfg(windows)]
 fn cmd_render(
     kwd_path: &Path,
     config: &Config,

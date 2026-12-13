@@ -44,6 +44,7 @@ pub use ui_draw::{BatchTexture, DrawCommand, DrawKind, UiBatch, UiVertex};
 pub mod d3d9;
 
 /// Запуск мира: окно + рендер + ввод (порт Main.startup, этап 1).
+#[cfg(windows)]
 pub fn run_world(
     kwd: std::sync::Arc<ok_assets::kwd::KwdFile>,
     dk2_root: std::path::PathBuf,
