@@ -433,6 +433,29 @@ impl TextTable {
     pub fn value(self) -> u8 {
         self.0
     }
+
+    /// Порт `TextTable.getLevelDictFile`: имя STR-бандла уровня
+    /// (`Interface/Texts/<имя>.str`), `None` для `NONE` и DEMO-уровней.
+    ///
+    /// В оригинале это поле перечисления; таблица повторяет его значения
+    /// (у MPD-уровней все 25+ делят бандл `MYPETDUNGEON`, у мультиплеера —
+    /// `MULTIPLAYER`).
+    pub fn level_dict_file(self) -> Option<&'static str> {
+        const LEVELS: [&str; 24] = [
+            "LEVEL1", "LEVEL2", "LEVEL3", "LEVEL4", "LEVEL5", "LEVEL6A", "LEVEL6B", "LEVEL7",
+            "LEVEL8", "LEVEL9", "LEVEL10", "LEVEL11A", "LEVEL11B", "LEVEL11C", "LEVEL12", "LEVEL13",
+            "LEVEL14", "LEVEL15A", "LEVEL15B", "LEVEL16", "LEVEL17", "LEVEL18", "LEVEL19", "LEVEL20",
+        ];
+        const SECRETS: [&str; 5] = ["SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5"];
+        match self.0 {
+            0 | 32..=34 => None, // NONE и DEMO_1..3
+            1..=24 => LEVELS.get(usize::from(self.0) - 1).copied(),
+            25 | 41..=59 => Some("MULTIPLAYER"),
+            26 | 35..=40 => Some("MYPETDUNGEON"),
+            27..=31 => SECRETS.get(usize::from(self.0) - 27).copied(),
+            _ => None,
+        }
+    }
 }
 
 /// `GameLevel.LevelReward` — известные значения Java-перечисления.
@@ -1385,6 +1408,24 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(level.text_table(), Some(TextTable(24)));
+    }
+
+    /// Порт `TextTable.getLevelDictFile`: имена бандлов по значениям
+    /// оригинала (1 -> LEVEL1, 24 -> LEVEL20, 25 -> MULTIPLAYER, 26 -> MYPETDUNGEON,
+    /// 27 -> SECRET1, 32..=34 DEMO -> нет файла, 0 NONE -> нет файла).
+    #[test]
+    fn text_table_dict_file_names() {
+        assert_eq!(TextTable(0).level_dict_file(), None);
+        assert_eq!(TextTable(1).level_dict_file(), Some("LEVEL1"));
+        assert_eq!(TextTable(24).level_dict_file(), Some("LEVEL20"));
+        assert_eq!(TextTable(25).level_dict_file(), Some("MULTIPLAYER"));
+        assert_eq!(TextTable(26).level_dict_file(), Some("MYPETDUNGEON"));
+        assert_eq!(TextTable(27).level_dict_file(), Some("SECRET1"));
+        assert_eq!(TextTable(32).level_dict_file(), None);
+        assert_eq!(TextTable(34).level_dict_file(), None);
+        assert_eq!(TextTable(35).level_dict_file(), Some("MYPETDUNGEON"));
+        assert_eq!(TextTable(41).level_dict_file(), Some("MULTIPLAYER"));
+        assert_eq!(TextTable(59).level_dict_file(), Some("MULTIPLAYER"));
     }
 
     #[test]

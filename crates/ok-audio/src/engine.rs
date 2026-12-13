@@ -36,6 +36,8 @@ enum Command {
     },
     Speech {
         id: u32,
+        /// Категория речи; `None` — ментор (`SPEECH_MENTOR`).
+        category: Option<Arc<str>>,
         reply: SyncSender<SoundHandle>,
     },
     Music {
@@ -109,7 +111,21 @@ impl AudioEngine {
 
     /// Играет речь по id события (`SPEECH`-категория).
     pub fn play_speech(&self, id: u32) -> SoundHandle {
-        self.request(|reply| Command::Speech { id, reply })
+        self.request(|reply| Command::Speech {
+            id,
+            category: None,
+            reply,
+        })
+    }
+
+    /// Речь из категории уровня/персонажа (`SoundState.attachSpeech`):
+    /// `category` — имя категории, например `speech_level1`.
+    pub fn play_speech_in(&self, category: &str, id: u32) -> SoundHandle {
+        self.request(|reply| Command::Speech {
+            id,
+            category: Some(Arc::from(category)),
+            reply,
+        })
     }
 
     /// Запускает сегмент музыки; `intensity` 0..100 выбирает ссылку.
@@ -322,18 +338,28 @@ impl EngineState {
                     }
                 }
             }
-            Command::Speech { id, reply } => {
+            Command::Speech {
+                id,
+                category,
+                reply,
+            } => {
                 let clip = if self.paused {
                     None
                 } else {
-                    self.bank.resolve_speech(id)
+                    match &category {
+                        Some(category) => self.bank.resolve(category, id, -1),
+                        None => self.bank.resolve_speech(id),
+                    }
                 };
                 match clip {
                     Some(mut clip) => {
                         clip.looping = false;
                         clip.category = MixCategory::Voice;
-                        let _ =
-                            self.start_clip(Arc::from(archive::SPEECH_PREFIX), clip, None, reply);
+                        let name: Arc<str> = match &category {
+                            Some(category) => category.clone(),
+                            None => Arc::from(archive::SPEECH_PREFIX),
+                        };
+                        let _ = self.start_clip(name, clip, None, reply);
                     }
                     None => {
                         let _ = reply.send(SoundHandle::NONE);

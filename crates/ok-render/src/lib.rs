@@ -24,6 +24,7 @@ pub mod game_sound;
 pub mod menu;
 pub mod menu_assets;
 pub mod mesh_cache;
+pub mod messages;
 pub mod minimap;
 pub mod player_camera;
 pub mod room_floor;

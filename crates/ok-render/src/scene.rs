@@ -28,6 +28,7 @@ use crate::game_sound::GameSoundPlayer;
 use crate::hud::HudValues;
 use crate::hud_assets::{HudAction, HudAssets, HudUiState};
 use crate::mesh_cache::{MeshCache, MeshData, MeshGroup};
+use crate::messages::{LevelTexts, MessageBox, MessageType, SystemMessage, MESSAGE_LIFETIME_MS};
 use crate::player_camera::{camera_mode, CameraPreset, CameraSettings, PlayerCamera};
 use crate::room_floor;
 use crate::room_wall;
@@ -680,6 +681,14 @@ struct App {
     possession_target: Option<WorldCreatureId>,
     /// Последняя позиция вселённого существа (точка возврата камеры).
     possession_last_position: [f32; 2],
+    /// Словарь уровня `${level.N}` (`Interface/Texts/<LEVELn>.str`).
+    level_texts: LevelTexts,
+    /// Очередь иконок сообщений (`#systemMessages`).
+    system_messages: Vec<SystemMessage>,
+    /// Открытое окно сообщения (`messageBox`); `None` — скрыто.
+    message_box: Option<MessageBox>,
+    /// Текст субтитра cinematic-экрана (`speechText`).
+    cinematic_text: String,
 }
 
 /// Вершина: XYZ + цвет + UV (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1).
@@ -4538,10 +4547,82 @@ impl App {
         true
     }
 
+    /// Прямоугольники иконок очереди сообщений: панель `systemMessages`
+    /// живёт в верхней полосе `bottomPanel` (220 px, у нижнего края) после
+    /// `toggleButton` (64 px) и objective (32 px), с `paddingLeft` 280 px
+    /// (`GameHUD.xml:209,289-312`); иконка 32x64.
+    fn system_message_icons(&self) -> Vec<[f32; 4]> {
+        let Some(window) = &self.window else {
+            return Vec::new();
+        };
+        let height = window.inner_size().height.max(1) as f32;
+        let start_x = 280.0 + 64.0 + 32.0;
+        let y = (height - 220.0).max(0.0);
+        self.system_messages
+            .iter()
+            .enumerate()
+            .map(|(index, _)| [start_x + index as f32 * 32.0, y, 32.0, 64.0])
+            .collect()
+    }
+
+    /// ЛКМ по иконке сообщения: открыть окно (`showMessage`).
+    fn open_message_under_cursor(&mut self) -> bool {
+        let Some(cursor) = self.cursor else {
+            return false;
+        };
+        let (x, y) = (cursor.x as f32, cursor.y as f32);
+        let rects = self.system_message_icons();
+        for (index, [rx, ry, rw, rh]) in rects.into_iter().enumerate() {
+            if x >= rx && x <= rx + rw && y >= ry && y <= ry + rh {
+                let Some(message) = self.system_messages.get_mut(index) else {
+                    return false;
+                };
+                message.unread = false;
+                let text = message.text.clone();
+                self.message_box = Some(MessageBox {
+                    text,
+                    source: Some(index),
+                });
+                self.hud_state.message_box_visible = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// ПКМ по иконке сообщения: убрать (`dismissMessage`).
+    fn dismiss_message_under_cursor(&mut self) -> bool {
+        let Some(cursor) = self.cursor else {
+            return false;
+        };
+        let (x, y) = (cursor.x as f32, cursor.y as f32);
+        let rects = self.system_message_icons();
+        for (index, [rx, ry, rw, rh]) in rects.into_iter().enumerate() {
+            if x >= rx && x <= rx + rw && y >= ry && y <= ry + rh {
+                if index < self.system_messages.len() {
+                    self.system_messages.remove(index);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     /// ЛКМ по оригинальному HUD: порт `onClick`/`onTabChange` в Nifty.
     /// Возвращает `true`, если клик поглощён HUD (игровые панели — TODO).
     fn hud_click(&mut self) -> bool {
-        let Some(cursor) = self.cursor else { return false };
+        // Окно сообщения рисуется поверх HUD (`messageBox`): его кнопка
+        // Close перехватывает клик первой.
+        if self.message_box_click() {
+            return true;
+        }
+        // Иконки очереди сообщений (`onPrimaryClick` у `systemMessage`).
+        if self.open_message_under_cursor() {
+            return true;
+        }
+        let Some(cursor) = self.cursor else {
+            return false;
+        };
         let Some(action) = self
             .hud_assets
             .as_ref()
@@ -4902,11 +4983,131 @@ impl App {
                         }
                     }
                 }
-                // Остальное (тексты, речь, союз, цветок здоровья) — мировая
-                // часть уже выполнена, рендер-действий у этих событий нет.
+                TriggerEvent::DisplayTextString { text_id, .. } => {
+                    // `PlayerState.showMessage`: шаблон `${level.N}` в очередь
+                    // сообщений (`SystemMessageState.addMessageIfAttached`);
+                    // Nifty раскрывает ключ при показе текста.
+                    let text = self.level_texts.resolve(&format!("${{level.{text_id}}}"));
+                    self.push_system_message(MessageType::Info, text);
+                }
+                TriggerEvent::PlaySpeech {
+                    speech_id,
+                    show_text,
+                    introduction,
+                    path_id,
+                    ..
+                } => {
+                    // `GameClientState.onPlaySpeech`: речь категории уровня,
+                    // затем сообщение `${level.<id-1>}`; субтитр при showText.
+                    let category = self
+                        .kwd
+                        .level
+                        .as_ref()
+                        .map(|level| level.sound_category.clone())
+                        .unwrap_or_default();
+                    if let Some(audio) = &self.audio {
+                        if !category.trim().is_empty() {
+                            if audio.play_speech_in(&category, speech_id).is_none() {
+                                log::warn!("речь: событие {speech_id} не найдено в {category}");
+                            }
+                        } else {
+                            audio.play_speech(speech_id);
+                        }
+                    }
+                    let level_id = speech_id.saturating_sub(1);
+                    let text = self.level_texts.resolve(&format!("${{level.{level_id}}}"));
+                    self.push_system_message(MessageType::Info, text.clone());
+                    if show_text {
+                        // `PlayerState.setText` -> `setCinematicText`
+                        // (`introduction`/`pathId` у Java не влияют на текст).
+                        let _ = (introduction, path_id);
+                        self.cinematic_text = text;
+                    }
+                }
+                // Остальное (союз, цветок здоровья) — мировая часть уже
+                // выполнена, рендер-действий у этих событий нет.
                 _ => {}
             }
         }
+    }
+
+    /// `SystemMessageState.addMessageIcon`: сообщение в очередь HUD.
+    fn push_system_message(&mut self, kind: MessageType, text: String) {
+        let created_ms = self.start.elapsed().as_millis() as u64;
+        log::info!("сообщение: {kind:?}: {text}");
+        self.system_messages.push(SystemMessage {
+            kind,
+            text,
+            created_ms,
+            unread: true,
+        });
+    }
+
+    /// `SystemMessageState.update`: снять сообщения старше 60 секунд.
+    fn expire_system_messages(&mut self) {
+        let now_ms = self.start.elapsed().as_millis() as u64;
+        self.system_messages
+            .retain(|message| now_ms.saturating_sub(message.created_ms) <= MESSAGE_LIFETIME_MS);
+    }
+
+    /// Прямоугольник окна сообщения: `messageBox` 450x250, x 45%, y 50%,
+    /// снизу справа, отступы 20px (`GameHUD.xml:206`). `ok-ui` не переносит
+    /// абсолютные x/y атрибуты, поэтому раскладка считается здесь.
+    fn message_box_rect(&self) -> Option<[f32; 4]> {
+        let size = self.window.as_ref()?.inner_size();
+        let (w, h) = (size.width.max(1) as f32, size.height.max(1) as f32);
+        let box_w = 450.0f32.min(w - 40.0).max(0.0);
+        let box_h = 250.0f32.min(h - 40.0).max(0.0);
+        let x = (w - box_w - 20.0).max(0.0);
+        let y = (h - box_h - 20.0).max(0.0);
+        Some([x, y, box_w, box_h])
+    }
+
+    /// Кнопка Close окна сообщения (`#buttonPanel`, 32px, внизу справа).
+    fn message_box_close_rect(&self) -> Option<[f32; 4]> {
+        let [x, y, w, h] = self.message_box_rect()?;
+        Some([x + w - 50.0, y + h - 45.0, 32.0, 32.0])
+    }
+
+    /// Кнопка TICK окна сообщения: просто закрыть окно, оставив иконку
+    /// (`closeMessage`, левее EXIT).
+    fn message_box_tick_rect(&self) -> Option<[f32; 4]> {
+        let [x, y, w, h] = self.message_box_rect()?;
+        Some([x + w - 90.0, y + h - 45.0, 32.0, 32.0])
+    }
+
+    /// Клик по кнопкам окна сообщения: EXIT удаляет иконку-источник, TICK
+    /// только закрывает окно (`MessageBoxControl.dismissMessage`/`closeMessage`).
+    fn message_box_click(&mut self) -> bool {
+        let Some(cursor) = self.cursor else {
+            return false;
+        };
+        if self.message_box.is_none() {
+            return false;
+        }
+        let (x, y) = (cursor.x as f32, cursor.y as f32);
+        let inside =
+            |[rx, ry, rw, rh]: [f32; 4]| x >= rx && x <= rx + rw && y >= ry && y <= ry + rh;
+        if self.message_box_close_rect().is_some_and(inside) {
+            let source = self
+                .message_box
+                .as_ref()
+                .and_then(|message_box| message_box.source);
+            if let Some(source) = source {
+                if source < self.system_messages.len() {
+                    self.system_messages.remove(source);
+                }
+            }
+            self.message_box = None;
+            self.hud_state.message_box_visible = false;
+            return true;
+        }
+        if self.message_box_tick_rect().is_some_and(inside) {
+            self.message_box = None;
+            self.hud_state.message_box_visible = false;
+            return true;
+        }
+        false
     }
 
     /// Линейный переход точки взгляда (`PlayerCameraControl`, zoom-to).
@@ -5122,6 +5323,115 @@ impl App {
                 }
             }
         }
+        self.push_message_commands(commands);
+    }
+
+    /// Очередь сообщений (`#systemMessages`), окно `messageBox` и субтитр
+    /// `speechText` cinematic-экрана.
+    fn push_message_commands(&mut self, commands: &mut Vec<ok_ui::DrawCommand>) {
+        // Иконки: не прочитанные мигают кадром 02 (`onActive`), иначе 00.
+        let hovered = self.cursor.map(|cursor| [cursor.x as f32, cursor.y as f32]);
+        let blink = ((self.flash_blink_time * 2.0) as u64).is_multiple_of(2);
+        let icons = self.system_message_icons();
+        for (index, message) in self.system_messages.iter().enumerate() {
+            let Some(rect) = icons.get(index).copied() else {
+                break;
+            };
+            let over = hovered.is_some_and(|[x, y]| {
+                x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
+            });
+            let frame = if over {
+                1
+            } else if message.unread && blink {
+                2
+            } else {
+                0
+            };
+            commands.push(ok_ui::DrawCommand {
+                rect,
+                kind: ok_ui::DrawKind::Image {
+                    texture: message.kind.texture(frame),
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: 0xFFFF_FFFF,
+                },
+            });
+        }
+        if self.hud_state.message_box_visible {
+            let box_text = self
+                .message_box
+                .as_ref()
+                .map(|message_box| message_box.text.clone());
+            if let (Some(text), Some([x, y, w, h]), Some(close), Some(tick)) = (
+                box_text,
+                self.message_box_rect(),
+                self.message_box_close_rect(),
+                self.message_box_tick_rect(),
+            ) {
+                // Фон `text_box-m.png` (тёмный прямоугольник) и текст.
+                commands.push(ok_ui::DrawCommand {
+                    rect: [x, y, w, h],
+                    kind: ok_ui::DrawKind::Solid { color: 0xC000_0000 },
+                });
+                commands.push(ok_ui::DrawCommand {
+                    rect: [x + 16.0, y + 16.0, w - 32.0, h - 64.0],
+                    kind: ok_ui::DrawKind::Text {
+                        text,
+                        font: "Ingame18".to_string(),
+                        size: 18,
+                        color: 0xFFBB_BCBB,
+                        halign: ok_ui::HAlign::Left,
+                        valign: ok_ui::VAlign::Top,
+                    },
+                });
+                // Кнопки `#buttonPanel`: TICK (закрыть) и EXIT (удалить).
+                let over = |rect: [f32; 4]| {
+                    hovered.is_some_and(|[cx, cy]| {
+                        cx >= rect[0]
+                            && cx <= rect[0] + rect[2]
+                            && cy >= rect[1]
+                            && cy <= rect[1] + rect[3]
+                    })
+                };
+                for (rect, label) in [(tick, "OK"), (close, "X")] {
+                    commands.push(ok_ui::DrawCommand {
+                        rect,
+                        kind: ok_ui::DrawKind::Solid {
+                            color: if over(rect) { 0xFF55_5555 } else { 0xFF33_3333 },
+                        },
+                    });
+                    commands.push(ok_ui::DrawCommand {
+                        rect,
+                        kind: ok_ui::DrawKind::Text {
+                            text: label.to_string(),
+                            font: "Ingame28".to_string(),
+                            size: 28,
+                            color: 0xFFEE_EEEE,
+                            halign: ok_ui::HAlign::Center,
+                            valign: ok_ui::VAlign::Center,
+                        },
+                    });
+                }
+            }
+        }
+        // Субтитр (`speechText`): нижняя 12%-полоса cinematic-экрана.
+        if !self.cinematic_text.is_empty() && self.widescreen {
+            if let Some(window) = &self.window {
+                let size = window.inner_size();
+                let (w, h) = (size.width.max(1) as f32, size.height.max(1) as f32);
+                let band = h * 0.12;
+                commands.push(ok_ui::DrawCommand {
+                    rect: [w * 0.05, h - band, w * 0.9, band - 8.0],
+                    kind: ok_ui::DrawKind::Text {
+                        text: self.cinematic_text.clone(),
+                        font: "Ingame18".to_string(),
+                        size: 18,
+                        color: 0xFFBB_BCBB,
+                        halign: ok_ui::HAlign::Center,
+                        valign: ok_ui::VAlign::Center,
+                    },
+                });
+            }
+        }
     }
 
     /// Вселение: вход/выход, подача движения в мир, камера в голове
@@ -5319,6 +5629,16 @@ impl ApplicationHandler for App {
                 }
                 // Оригинальный HUD из GameHUD.xml (или старый hud_vertices).
                 self.init_hud_assets();
+                // Порт `TextTable.getLevelDictFile` + STR-бандл уровня: тексты
+                // сообщений и субтитров `${level.N}`.
+                self.level_texts = LevelTexts::load(
+                    &self.dk2_root,
+                    self.kwd
+                        .level
+                        .as_ref()
+                        .and_then(|level| level.text_table())
+                        .and_then(|table| table.level_dict_file()),
+                );
                 match MeshCache::open(&self.dk2_root.join("Data").join("Meshes.WAD")) {
                     Ok(m) => self.meshes = Some(m),
                     Err(e) => log::warn!("MeshCache недоступен: {e}"),
@@ -6180,6 +6500,11 @@ impl App {
     /// ПКМ: сбросить верхний предмет из руки (`PlayerInteractionState:835-892`).
     /// Если рука пуста — шлепнуть наведённое существо (`isSlappable`).
     fn right_mouse_button(&mut self) {
+        // ПКМ по иконке сообщения убирает её (`onSecondaryRelease`
+        // `dismissMessage`), как у Java до мировых действий.
+        if self.dismiss_message_under_cursor() {
+            return;
+        }
         // Вселение: отпускание ПКМ завершает вселение
         // (`PossessionInteractionState.onMouseButtonEvent`, BUTTON_RIGHT).
         if let Some(id) = self
@@ -6642,6 +6967,8 @@ impl App {
         // Триггерные события этого кадра (`PlayerService` у Java):
         // камера, мигание кнопок, widescreen, объектив на существе.
         self.drain_trigger_events();
+        // `SystemMessageState.update`: срок жизни иконок сообщений.
+        self.expire_system_messages();
 
         // Эффекты, порождённые тактом логики выше (`emitEffect`):
         // пламя `OnFire` и искры спецпредметов, с проверкой тумана.
@@ -7802,6 +8129,10 @@ pub fn run(
         possession_view: None,
         possession_target: None,
         possession_last_position: [0.0, 0.0],
+        level_texts: LevelTexts::default(),
+        system_messages: Vec::new(),
+        message_box: None,
+        cinematic_text: String::new(),
     };
     event_loop.run_app(&mut app).expect("run_app");
 }
