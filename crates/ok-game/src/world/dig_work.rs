@@ -1414,15 +1414,10 @@ impl World {
                         spot: Some(spot),
                         phase: HaulPhase::Deliver,
                     });
-                    let order = self.navigate_creature_to_work(
-                        kwd,
-                        id,
-                        center(spot.1),
-                        None,
-                        Some(spot.1),
-                        time,
-                    );
-                    return order == CreatureOrder::Unreachable;
+                    // CaptureEnemyCreatureTask.executeTask только назначает перенос.
+                    // Новый путь строит WORK.update следующего такта, после
+                    // проверки, что тюрьма всё ещё открыта.
+                    return false;
                 }
                 if creature.stopped_or_at_walk_end() {
                     let order = self.navigate_creature_to_work(
@@ -1430,7 +1425,7 @@ impl World {
                         id,
                         center(target_tile),
                         None,
-                        Some(target_tile),
+                        None,
                         time,
                     );
                     return order == CreatureOrder::Unreachable;
@@ -1469,7 +1464,7 @@ impl World {
                         id,
                         center(spot),
                         None,
-                        Some(spot),
+                        None, // CarryEnemyCreatureToPrison не поворачивается к тайлу
                         time,
                     );
                     return order == CreatureOrder::Unreachable;

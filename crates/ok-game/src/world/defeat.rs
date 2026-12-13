@@ -13,9 +13,8 @@
 //! последнего выжившего (`checkLastKeeperStanding`), иначе последнее Сердце
 //! оставляет Portal Gem (object 28).
 //!
-//! Не перенесено: `gameController.endGame` (Java KeeperDefeatSystem.java:
-//! 191-193, 332-334) — API результата игры отсутствует, вместо него
-//! вызывается `Keeper::claim_result`; сам вынос существа через портал
+//! Итог хранителя фиксируется через `Keeper::claim_result_with`.
+//! Не перенесён сам вынос существа через портал
 //! (`CreatureFall(PORTAL_DROP)`/удаление, C6).
 
 use ok_assets::kwd::lev_flag;
@@ -54,8 +53,7 @@ impl World {
 
     /// Порт параметра `lastKeeperWins` конструктора `KeeperDefeatSystem`.
     /// `GameLoopManager` передаёт `true`, когда игра идёт из лобби; в порте
-    /// значение по умолчанию берётся из флагов уровня и может быть задано
-    /// явно (сеть/скирмиш).
+    /// значение по умолчанию — false. Лобби задаёт его явно.
     pub fn last_keeper_wins(&self) -> bool {
         self.last_keeper_wins
     }
@@ -181,11 +179,8 @@ impl World {
         let killer_id = if killer_id == owner_id { 0 } else { killer_id };
         if let Some(keeper) = self.research.keeper_mut(owner_id) {
             keeper.set_destroyed(i16::from(killer_id));
-            // Java `GameController.endGame` -> `Keeper.claimResult`:
-            // результат игры выставляется только один раз. API `endGame`
-            // отсутствует, поэтому результат забирается здесь (E23).
             if !keeper_is_ai {
-                keeper.claim_result();
+                keeper.claim_result_with(false);
             }
         }
         // `entityData.setComponent(..., KeeperDefeated(playerId, time, false))`.
@@ -202,9 +197,6 @@ impl World {
         // Java: `ruinHeartRoom`, затем `abandonLand`.
         self.ruin_heart_room(kwd, owner_id);
         self.abandon_land(kwd, owner_id);
-        // TODO(E23): `gameController.endGame(keeper.getId(), false)` для
-        // не-AI хранителя — Java KeeperDefeatSystem.java:191-193. В порте
-        // API завершения игры нет; `claim_result` выше — замена.
         if self.last_keeper_wins {
             self.check_last_keeper_standing();
         } else {
@@ -244,12 +236,9 @@ impl World {
                 }
             }
         }
-        // Java: `gameController.endGame(keeper.getId(), true)` каждому
-        // выжившему. API отсутствует — фиксируем результат `claimResult`.
-        // TODO(E23): Java KeeperDefeatSystem.java:332-334.
         for keeper_id in standing {
             if let Some(keeper) = self.research.keeper_mut(keeper_id) {
-                keeper.claim_result();
+                keeper.claim_result_with(true);
             }
         }
     }
@@ -765,12 +754,32 @@ mod tests {
 
         assert!(world.player_is_destroyed(PLAYER));
         assert!(!world.keeper(KILLER).unwrap().is_destroyed());
+        assert_eq!(world.game_result(KILLER), crate::world::GameResult::Won);
+        assert_eq!(world.keeper(PLAYER).unwrap().claimed_result(), Some(false));
         // `endGame(keeperId, true)` -> `claimResult` уже вызван победителю.
         assert!(!world
             .research
             .keeper_mut(KILLER)
             .expect("winner")
             .claim_result());
+    }
+
+    #[test]
+    fn skirmish_rewards_every_survivor_only_for_a_mutual_alliance() {
+        use crate::world::GameResult;
+        for mutual in [false, true] {
+            let kwd = land_kwd();
+            let mut world = World::new(&kwd, &[PLAYER, KILLER, 5]).unwrap();
+            world.set_last_keeper_wins(true);
+            world.keeper_mut(KILLER).unwrap().create_alliance(5);
+            if mutual {
+                world.keeper_mut(5).unwrap().create_alliance(i16::from(KILLER));
+            }
+            world.heart_destroyed(&kwd, PLAYER, KILLER);
+            let expected = if mutual { GameResult::Won } else { GameResult::None };
+            assert_eq!(world.game_result(KILLER), expected);
+            assert_eq!(world.game_result(5), expected);
+        }
     }
 
     /// E24: захват комнаты Сердца заполняет `dungeon_heart_location` нового

@@ -6,7 +6,7 @@
 //! разделяемого, разделяется он лишь пока комната не полна
 //! (`reserved + started < capacity`, где capacity — число тайлов пола).
 //! Комнат нет — хранитель получает просьбу `WORSHIPPER` (молящийся).
-//! Молящийся стоит в центре тайла лицом к тайлу; с первого такта у
+//! Молящийся стоит в центре тайла без доворачивания; с первого такта у
 //! цели он числится в комнате (`taskStarted`), дальше раз в секунду
 //! работы (`Pray.executeTask`) каждый вид гнева меняется на
 //! `MODIFY_CREATURE_ANGER_WHILE_PRAYING_PER_SECOND`, здоровье — на
@@ -42,7 +42,7 @@ pub struct PrayWork {
     pub tile: Point,
     /// `getWorkPosition`: центр `tile`.
     pub position: PlanePoint,
-    /// `getFaceLocation`: сам тайл.
+    /// `getFaceLocation`: сам тайл. Не задаёт поворот: `isFaceTarget` у Pray ложен.
     pub face: Point,
     /// `TaskComponent.taskStarted`: существо уже числится в Храме.
     pub started: bool,
@@ -202,7 +202,11 @@ impl World {
             if spots.is_empty() {
                 continue;
             }
-            let chosen = spots[rng.next_int(spots.len() as u32) as usize];
+            // Utils.getRandomItem(List) не расходует бросок при одном варианте.
+            let chosen = match spots.as_slice() {
+                [only] => *only,
+                _ => spots[rng.next_int(spots.len() as u32) as usize],
+            };
             if pathfinder.is_reachable(start, chosen) {
                 return Some((room_index, chosen));
             }
@@ -266,7 +270,7 @@ impl World {
                 id,
                 center(task.tile),
                 Some(task.position),
-                Some(task.face),
+                None, // Pray наследует AbstractTask.isFaceTarget() == false
                 time,
             );
         } else {

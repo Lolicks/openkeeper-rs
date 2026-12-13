@@ -249,14 +249,7 @@ impl World {
     /// Порт `PossessedSystem.processTick`: проверка маны раз в секунду
     /// игрового времени и взмахи вселённых существ.
     ///
-    /// В Java система сидит в логическом `GameLogicManager` сразу после
-    /// `ManaCalculatorLogic`; здесь вызов стоит в `LevelSimulation` рядом
-    /// с рулением вселённых, поэтому секунда проверки считается
-    /// собственным счётчиком на существе (`mana_check_elapsed`, шаг —
-    /// переданный `tpf`), а перезарядка удара берёт общее игровое время
-    /// (`game_time`), как `gameTimer` в оригинале. Видимость — `pub(crate)`
-    /// (модуль `possessed` вложен в `creatures`, `pub(super)` не дотянулся
-    /// бы до `level_simulation`), как у `tick_level_logic`.
+    /// Вызывается сразу после `ManaCalculatorLogic`, независимо от частоты руления.
     pub(crate) fn tick_possessed_logic(&mut self, kwd: &KwdFile, tpf: f32) {
         // Проверка маны: `timeElapsed - manaCheckTime >= 1`. Успешная
         // проверка ставит `manaCheckTime = timeElapsed` — остаток секунды

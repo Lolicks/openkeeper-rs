@@ -154,7 +154,14 @@ impl World {
         self.game_time
     }
 
-    pub(crate) fn tick_level_logic(&mut self, kwd: &KwdFile, time: f64, tpf: f32, rng: &mut JavaRandom) {
+    pub(crate) fn tick_level_logic(
+        &mut self,
+        kwd: &KwdFile,
+        time: f64,
+        tpf: f32,
+        rng: &mut JavaRandom,
+        triggers: &mut crate::TriggerSystem,
+    ) {
         self.advance_logic_time(tpf);
         // GameLoopManager: DecaySystem — первая система такта, за ней
         // WoodenBridgeDecaySystem (GameLoopManager.java:129-132).
@@ -185,7 +192,9 @@ impl World {
         self.tick_health(kwd, time, tpf);
         // GameLoopManager: InfernoSystem сразу после HealthSystem.
         self.tick_infernos(kwd);
-        // GameLoopManager: KeeperDefeatSystem после HealthSystem и до DeathSystem.
+        // GameLoopManager:150–156 — до KeeperDefeatSystem и DeathSystem.
+        self.tick_torturing(kwd, tpf);
+        self.tick_prisons(kwd);
         self.tick_defeat(kwd, time);
         // GameLoopManager: DeathSystem после HealthSystem.
         self.tick_death(kwd, tpf);
@@ -196,6 +205,8 @@ impl World {
         // GameLoopManager: PlayerManufactureSystem идёт перед
         // CreatureSpawnSystem; заказы нужны существам в этом же такте.
         self.tick_manufacture(kwd, tpf);
+        // GameController: условия видят состояние до ИИ, спавна и начисления маны.
+        triggers.tick(kwd, self, time, tpf);
         // GameLoopManager: KeeperAiSystem идёт после GameController и
         // перед CreatureSpawnSystem (строки 163-170 списка), до
         // ManaCalculatorLogic и такта существ. Визуальные эффекты такта
@@ -209,6 +220,7 @@ impl World {
         // GameLoopManager: ManaCalculatorLogic между ChickenSpawnSystem и
         // PossessedSystem/CreatureAiSystem
         self.tick_mana(kwd, tpf);
+        self.tick_possessed_logic(kwd, tpf);
         // GameLoopManager: SummonedReaperSystem после PossessedSystem и перед
         // CreatureAiSystem; мана Жнеца уже учтена на этом такте (C17).
         self.tick_summoned_reapers(kwd, time);
@@ -240,12 +252,6 @@ impl World {
         self.tick_loose_objects(kwd);
         // GameLoopManager: HaulingSystem сразу после LooseObjectSystem.
         self.tick_hauling();
-        // PrisonOvercrowdingSystem и регистрация брошенных пленников:
-        // в оригинале — отдельный такт после HaulingSystem по списку
-        // систем (бросок делается при вселении в `store_prisoner`).
-        self.tick_prisons(kwd);
-        // GameLoopManager: CreatureTorturingSystem после PrisonOvercrowdingSystem.
-        self.tick_torturing(kwd, tpf);
         // SacrificeController: жертвы, брошенные в бассейн Храма.
         self.tick_sacrifice(kwd);
         self.assign_diggers(kwd, unemployed, time, rng);
@@ -625,7 +631,7 @@ impl World {
                 id,
                 center(task.tile),
                 Some(task.position),
-                Some(task.face),
+                None, // Pray наследует AbstractTask.isFaceTarget() == false
                 time,
             );
         } else if let Some(task) = creature.guard_work {

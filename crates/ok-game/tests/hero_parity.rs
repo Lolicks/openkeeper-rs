@@ -394,20 +394,7 @@ fn check(prefix: &str) {
     assert!(differences.is_empty(), "Hero trace mismatches (Rust transitions)\n{}", differences.join("\n"));
 }
 
-/// Заблокировано: реализация `millAbout`
-/// повторяет Java (гейты `isStopped`/`isAtWalkEnd`, случайный старт
-/// по соседям, срок от первого исполнения), но Rust-реплей не
-/// сходится с Java-трассой `hero.trace` по тактам прибытия:
-/// Java mill — такт 93 (запад (3,4)), завершение ожидания — 124;
-/// ближайшие конфигурации порта давали mill на 87..93 и завершение
-/// на 122..130 (субтайловое время завершения steering-пути в шаблоне
-/// отличается от Java на несколько тактов; подбором допуска гейта и
-/// выравнивания бросков Utils следующего mill-шага/завершения не
-/// добиться без правки самого шаблона движения). Трасса в фикстуре —
-/// фактический Java-actual (Java-прогон зелёный), тест выключен до
-/// выравнивания движения; снять `#[ignore]`, когда реплей сойдётся.
 #[test]
-#[ignore = "hero replay diverges from Java trace by a few steering-settle ticks (see comment)"]
 fn hero_party_chains_action_points_like_java() {
     check("hero-chain");
 }

@@ -713,7 +713,7 @@ mod tests {
             .expect("corpse");
         let mut rng = crate::navigation::JavaRandom::new(0);
 
-        world.tick_level_logic(&kwd, 0.0, 1.0 / 30.0, &mut rng);
+        world.tick_level_logic(&kwd, 0.0, 1.0 / 30.0, &mut rng, &mut crate::TriggerSystem::new());
 
         assert!(
             world.stored_corpses.contains_key(&corpse),

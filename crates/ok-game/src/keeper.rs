@@ -61,13 +61,7 @@ pub struct Keeper {
     killer_id: i16,
     /// Java `transient boolean resultSet` — не сохраняется.
     result_set: bool,
-    /// Результат, зафиксированный скриптом уровня (`WIN_GAME`/`LOSE_GAME`
-    /// -> `GameController.endGame(playerId, win)`): `Some(true)` — победа,
-    /// `Some(false)` — поражение. В Java сам `win` хранит только глобальный
-    /// `GameResult` контроллера; здесь значение держит хранитель, чтобы
-    /// `World::game_result` мог отдать ему приоритет над выводом из
-    /// уничтожения Сердец. `claim_result` без значения (пути поражения в
-    /// `defeat.rs`) оставляет поле пустым — тогда работает вывод.
+    /// Итог сценария или поражения хранителя (`GameController.endGame`).
     claimed_win: Option<bool>,
     allies: HashSet<i16>,
 }
@@ -216,14 +210,14 @@ impl Keeper {
         true
     }
 
-    /// Зафиксированный скриптом результат (`win == true` — победа), если его
+    /// Зафиксированный результат (`win == true` — победа), если его
     /// выставлял `claim_result_with`.
     pub fn claimed_result(&self) -> Option<bool> {
         self.claimed_win
     }
 
-    /// Выставлялся ли результат вообще (`resultSet`), включая бессмысленный
-    /// `claim_result` путей поражения.
+    /// Выставлялся ли результат вообще (`resultSet`), включая вызов
+    /// `claim_result` без значения.
     pub fn result_claimed(&self) -> bool {
         self.result_set
     }

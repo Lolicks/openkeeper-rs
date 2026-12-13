@@ -340,6 +340,8 @@ pub struct WorldCreature {
     /// В Java `Objective` хранит обе цели; `TaskManager` читает по виду
     /// задачи ровно одну, её и сохраняет это поле при загрузке.
     pub hero_objective_target: i32,
+    /// Следующий шаг WORK: смена точки либо движение к выбранному пятну.
+    pub(crate) waypoint_step: Option<super::hero_parties::WaypointStep>,
     /// Компонент `PlayerObjective` (`CreatureTriggerControl.java:217-230`,
     /// действие `MAKE_OBJECTIVE`): объектив игрока на это существо —
     /// `PLAYER_OBJECTIVE_KILL`/`IMPRISON`/`CONVERT`; `None` — Off (targetId 0).
@@ -1142,6 +1144,7 @@ impl World {
                 hero_party_id,
                 hero_objective_kind,
                 hero_objective_target,
+                waypoint_step: None,
                 player_objective: None,
                 return_to_hero_lair,
                 tool,
@@ -2763,6 +2766,7 @@ impl World {
             hero_party_id: 0,
             hero_objective_kind: 0,
             hero_objective_target: 0,
+            waypoint_step: None,
             player_objective: None,
             return_to_hero_lair: false,
             tool: false,

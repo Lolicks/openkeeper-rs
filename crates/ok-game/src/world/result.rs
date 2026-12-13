@@ -1,30 +1,17 @@
 //! Результат игры для локального хранителя.
 //!
-//! Порт `GameController.endGame` и итога `KeeperDefeatSystem`:
-//! `heartDestroyed` завершает игру побеждённому с `win = false`
-//! (Java KeeperDefeatSystem.java:191-193), а `checkLastKeeperStanding`
-//! отдаёт победу последнему выжившему (Java KeeperDefeatSystem.java:332-334).
-//! В порте сетевого `endGame` нет, поэтому результат выводится из состояния
-//! хранителей: `Keeper.isDestroyed` и списка участников уровня.
-//!
-//! Скриптовый результат (`WIN_GAME`/`LOSE_GAME` триггеров ->
-//! `PlayerTriggerControl.winGame/loseGame` -> `GameController.endGame`,
-//! `GameController.java:357-372`) хранится на хранителе
-//! (`Keeper::claim_result_with`): первый вызов выигрывает (`claimResult`),
-//! и зафиксированное значение имеет приоритет над выводом ниже — например,
-//! уровень с лимитом времени проигрывает скриптом по таймеру, а не путём
-//! уничтожения Сердца. Пути поражения `defeat.rs` зовут бессмысленный
-//! `claim_result`, поэтому у них значения нет и работает этот вывод.
+//! `GameController.endGame`: победа приходит от сценария или от
+//! `check_last_keeper_standing` после поражения в режиме с автопобедой.
+//! Один только состав участников не определяет результат кампании.
 //!
 //! Оригинал: Copyright (C) 2014-2026 OpenKeeper, GPL-3.0-or-later.
 
 use super::World;
-use crate::keeper::KEEPER1_ID;
 
 /// Итог игры с точки зрения одного игрока.
 ///
-/// `None` — игра ещё идёт; `Won` — локальный хранитель остался последним;
-/// `Lost` — его Сердце уничтожено (или его нет в уровне).
+/// `None` — игра ещё идёт; `Won` — зафиксирована победа;
+/// `Lost` — поражение по сценарию, гибель Сердца или игрок отсутствует.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameResult {
     None,
@@ -35,16 +22,7 @@ pub enum GameResult {
 impl World {
     /// Результат игры для `local_player`.
     ///
-    /// Как `endGame` в Java:
-    /// - `Lost`, если локального хранителя нет (`LevelInfo.getPlayer`
-    ///   вернул `null`) или он помечен `destroyed` после гибели Сердца;
-    /// - `Won`, если все прочие не-нейтральные хранители уничтожены или
-    ///   отсутствуют в уровне — последний выживший, как
-    ///   `checkLastKeeperStanding` (Java KeeperDefeatSystem.java:306-336);
-    /// - `None` иначе.
-    ///
-    /// Нейтральный (id 2) и герой (id 1) хранителями не считаются; их
-    /// победа или поражение на результат не влияют.
+    /// Первый зафиксированный результат важнее последующих изменений мира.
     pub fn game_result(&self, local_player: u8) -> GameResult {
         // Java: `keeper == null` — игрока нет; `keeper.isDestroyed()` —
         // побеждён `heartDestroyed`/`setDestroyed`.
@@ -66,22 +44,7 @@ impl World {
             return GameResult::Lost;
         }
 
-        // Порт `getKeepersStanding`: хранители с id >= KEEPER1_ID, чьи
-        // Сердца целы. Отсутствующий хранитель (`keeper(...)` == None)
-        // также не может стоять.
-        let opponent_standing = self.players.iter().copied().any(|player_id| {
-            player_id != local_player
-                && i16::from(player_id) >= KEEPER1_ID
-                && self
-                    .keeper(player_id)
-                    .is_some_and(|other| !other.is_destroyed())
-        });
-
-        if opponent_standing {
-            GameResult::None
-        } else {
-            GameResult::Won
-        }
+        GameResult::None
     }
 }
 
@@ -151,18 +114,18 @@ mod tests {
         destroy(&mut world, LOCAL);
 
         assert_eq!(world.game_result(LOCAL), GameResult::Lost);
-        // Для выжившего противника это последний враг — победа.
-        assert_eq!(world.game_result(ENEMY), GameResult::Won);
+        // В кампании для победы требуется явное событие.
+        assert_eq!(world.game_result(ENEMY), GameResult::None);
     }
 
-    /// Последний выживший хранитель получает победу.
     #[test]
-    fn won_when_all_other_keepers_destroyed() {
+    fn campaign_waits_for_objective_after_enemy_destruction() {
         let mut world = test_world(&[LOCAL, ENEMY]);
         destroy(&mut world, ENEMY);
-
-        assert_eq!(world.game_result(LOCAL), GameResult::Won);
+        assert_eq!(world.game_result(LOCAL), GameResult::None);
         assert_eq!(world.game_result(ENEMY), GameResult::Lost);
+        claim(&mut world, LOCAL, true);
+        assert_eq!(world.game_result(LOCAL), GameResult::Won);
     }
 
     /// Отсутствующего в уровне игрока считать побеждённым (Java `null`).
@@ -171,16 +134,13 @@ mod tests {
         let world = test_world(&[LOCAL]);
 
         assert_eq!(world.game_result(ENEMY), GameResult::Lost);
-        // Прочих хранителей нет — локальный остался последним.
-        assert_eq!(world.game_result(LOCAL), GameResult::Won);
+        assert_eq!(world.game_result(LOCAL), GameResult::None);
     }
 
-    /// Герой и нейтрал не являются хранителями и не мешают победе.
     #[test]
-    fn neutral_and_good_players_are_not_opponents() {
+    fn campaign_with_heroes_does_not_auto_win() {
         let world = test_world(&[LOCAL, 1, 2]);
-
-        assert_eq!(world.game_result(LOCAL), GameResult::Won);
+        assert_eq!(world.game_result(LOCAL), GameResult::None);
     }
 
     fn claim(world: &mut World, player_id: u8, win: bool) {
@@ -192,7 +152,7 @@ mod tests {
     }
 
     /// Скриптовый `LOSE_GAME` фиксирует поражение, даже когда противник
-    /// позже уничтожен (вывод дал бы победу).
+    /// позже уничтожен.
     #[test]
     fn claimed_lose_beats_last_keeper_standing() {
         let mut world = test_world(&[LOCAL, ENEMY]);

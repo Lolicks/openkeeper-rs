@@ -351,7 +351,7 @@ struct CameraPathPoint {
 /// Анимация камеры от триггеров (`PlayerCameraState` + его контролы).
 enum TriggerCameraAnim {
     /// Порт `PlayerCameraControl`: линейный переход точки взгляда.
-    Pan { from: [f32; 2], to: [f32; 2], tick: f32 },
+    Pan { from: [f32; 2], to: [f32; 2], tick: f32, transition: bool },
     /// Порт `PlayerCameraRotateControl`: полный угол (радианы) равномерно
     /// за `duration` секунд вокруг текущей точки взгляда. Java-контрол
     /// крутит `angle * tpf` каждый кадр, пока `time > 0`, — при int-времени
@@ -4929,7 +4929,7 @@ impl App {
                     ..
                 } => {
                     if player_id == LOCAL_PLAYER && !possessing {
-                        self.start_pan(position);
+                        self.start_pan(position, false);
                     }
                 }
                 TriggerEvent::RotateAroundActionPoint {
@@ -4955,7 +4955,7 @@ impl App {
                 } => {
                     // Java `DISPLAY_OBJECTIVE` — только zoom на AP.
                     if player_id == LOCAL_PLAYER && !possessing {
-                        self.start_pan(position);
+                        self.start_pan(position, false);
                     }
                 }
                 TriggerEvent::SetWidescreenMode {
@@ -4979,7 +4979,7 @@ impl App {
                             .and_then(|world| world.creature(creature_id))
                             .map(|creature| creature.pose.position);
                         if let Some(position) = target {
-                            self.start_pan(position);
+                            self.start_pan(position, false);
                         }
                     }
                 }
@@ -5111,7 +5111,7 @@ impl App {
     }
 
     /// Линейный переход точки взгляда (`PlayerCameraControl`, zoom-to).
-    fn start_pan(&mut self, to: [f32; 2]) {
+    fn start_pan(&mut self, to: [f32; 2], transition: bool) {
         if let Some(TriggerCameraAnim::Path { stored, .. }) = self.trigger_camera.take() {
             self.camera = stored;
             self.widescreen = false;
@@ -5119,6 +5119,7 @@ impl App {
         self.trigger_camera = Some(TriggerCameraAnim::Pan {
             from: self.camera.look_at_point(),
             to,
+            transition,
             tick: 0.0,
         });
     }
@@ -5136,7 +5137,7 @@ impl App {
             self.widescreen = true;
         } else {
             log::warn!("триггер: свип EnginePath{path_id} недоступен — pan на AP");
-            self.start_pan(position);
+            self.start_pan(position, true);
         }
     }
 
@@ -5201,7 +5202,7 @@ impl App {
             if len > 0.0 { [v[0] / len, v[1] / len, v[2] / len] } else { v }
         };
         match anim {
-            TriggerCameraAnim::Pan { from, to, mut tick } => {
+            TriggerCameraAnim::Pan { from, to, mut tick, transition } => {
                 tick += dt * TRIGGER_ZOOM_SPEED;
                 let t = tick.min(1.0);
                 self.camera.set_look_at([
@@ -5209,7 +5210,7 @@ impl App {
                     from[1] + (to[1] - from[1]) * t,
                 ]);
                 if tick < 1.0 {
-                    self.trigger_camera = Some(TriggerCameraAnim::Pan { from, to, tick });
+                    self.trigger_camera = Some(TriggerCameraAnim::Pan { from, to, tick, transition });
                 }
             }
             TriggerCameraAnim::Rotate {
@@ -5658,9 +5659,10 @@ impl ApplicationHandler for App {
                 }
 
                 if let Some(world) = &self.world {
-                    self.simulation = Some(LevelSimulation::new(
+                    self.simulation = Some(LevelSimulation::local_session(
                         world,
                         RandomState::new().hash_one(()) as i64,
+                        LOCAL_PLAYER,
                     ));
                     self.creature_views.observe(world, &self.kwd);
                     // Порт `DungeonHeartConstruction(...)`: задержка берётся из
@@ -6952,6 +6954,12 @@ impl App {
         let mut logic_advanced = false;
         let mut tiles_changed = false;
         if let (Some(world), Some(simulation)) = (&mut self.world, &mut self.simulation) {
+            // До следующего пакета тактов снимаем ожидание завершённого,
+            // пропущенного или вытесненного пути. Обычный zoom не блокирует GUI.
+            if !matches!(self.trigger_camera, Some(TriggerCameraAnim::Path { .. })
+                | Some(TriggerCameraAnim::Pan { transition: true, .. })) {
+                simulation.transition_end();
+            }
             simulation.set_paused(paused, elapsed);
             let views = &mut self.creature_views;
             simulation.advance_to(world, &self.kwd, elapsed, |_, world| {

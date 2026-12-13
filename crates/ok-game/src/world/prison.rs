@@ -222,6 +222,8 @@ mod tests {
         // умирания 30 с, игровое время вселения 29 с — остаётся 1 с =
         // 30 тактов здоровья плюс десятая часть максимума (10) = 40.
         world.game_time = 29.0;
+        world.creatures[worker.0].pose.position = [1.94, 2.07];
+        world.tick_hauling();
         world.creatures[worker.0].pose.position = [2.0, 2.0];
         world.creatures[worker.0].stop_navigation();
         let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
@@ -230,7 +232,7 @@ mod tests {
         assert!(enemy_creature.imprisoned);
         assert_eq!(enemy_creature.control_id, OWNER);
         assert_eq!(enemy_creature.owner_id, ENEMY);
-        assert_eq!(enemy_creature.pose.position, [2.0, 2.0]);
+        assert_eq!(enemy_creature.pose.position, [1.94, 2.07]);
         assert_eq!(
             enemy_creature.health.map(|health| (health.current, health.maximum)),
             Some((40, 100)),
@@ -583,7 +585,11 @@ impl World {
             if spots.is_empty() {
                 continue;
             }
-            let chosen = spots[rng.next_int(spots.len() as u32) as usize];
+            // Utils.getRandomItem(List) не расходует бросок при одном варианте.
+            let chosen = match spots.as_slice() {
+                [only] => *only,
+                _ => spots[rng.next_int(spots.len() as u32) as usize],
+            };
             if pathfinder.is_reachable(start, chosen) {
                 return Some((index, chosen));
             }
@@ -666,7 +672,11 @@ impl World {
             creature.imprisoned = true;
             creature.imprisoned_health_check = Some(self.game_time);
             creature.control_id = owner;
-            creature.pose.position = [f32::from(spot.0), f32::from(spot.1)];
+            // RoomPrisonerControl.addItem запоминает слот, не меняя Position.
+            // При доставке сохраняется последняя позиция от HaulingSystem.
+            if !worker_capture {
+                creature.pose.position = [f32::from(spot.0), f32::from(spot.1)];
+            }
             creature.hauled_by = None;
             creature.stop_navigation();
         }

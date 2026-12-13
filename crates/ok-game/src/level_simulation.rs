@@ -18,13 +18,31 @@ pub enum LevelPhase {
 }
 
 struct Clock {
+    // У живой сессии первый шаг после полного периода. Эталонные
+    // офлайн-трассы задают первый шаг в нуле и используют полуинтервал.
+    live: bool,
     logic_hz: u16,
     logic: u64,
     steering: u64,
 }
 
 impl Clock {
+    // GameLoopManager: период логики усечён до нс; INTERVAL_FPS_60 округлён.
+    fn deadlines(&self) -> (u128, u128) {
+        let logic_ns = 1_000_000_000 / u128::from(self.logic_hz);
+        ((u128::from(self.logic) + 1) * logic_ns,
+         (u128::from(self.steering) + 1) * 16_666_667)
+    }
+
     fn next(&self) -> LevelPhase {
+        if self.live {
+            let (logic, steering) = self.deadlines();
+            return if logic <= steering {
+                LevelPhase::Logic(self.logic + 1)
+            } else {
+                LevelPhase::Steering
+            };
+        }
         // Тики начинаются с t=0. На общей границе логика видит состояние
         // от предыдущего шага руления и ставит задания для следующего.
         if u128::from(self.logic) * u128::from(STEERING_HZ)
@@ -37,6 +55,10 @@ impl Clock {
     }
 
     fn due(&self, elapsed: Duration) -> bool {
+        if self.live {
+            let (logic, steering) = self.deadlines();
+            return logic.min(steering) <= elapsed.as_nanos();
+        }
         let (completed, rate) = match self.next() {
             LevelPhase::Logic(_) => (self.logic, self.logic_hz),
             LevelPhase::Steering => (self.steering, STEERING_HZ),
@@ -75,9 +97,24 @@ pub struct LevelSimulation {
 }
 
 impl LevelSimulation {
+    /// Живая локальная сессия: адресат GUI и подтверждение камеры от клиента.
+    pub fn local_session(world: &World, room_seed: i64, player: u8) -> Self {
+        let mut simulation = Self::new(world, room_seed);
+        simulation.clock.live = true;
+        simulation.triggers.state_mut().attach_local_player(player);
+        simulation
+    }
+
+    /// Клиент завершил или отменил переход. Повторный вызов безопасен.
+    pub fn transition_end(&mut self) {
+        self.triggers.state_mut().transition_end();
+    }
+
+    /// Офлайн-прогон без GUI и подтверждений от рендера.
     pub fn new(world: &World, room_seed: i64) -> Self {
         Self {
             clock: Clock {
+                live: false,
                 logic_hz: world.logic_ticks_per_second(),
                 logic: 0,
                 steering: 0,
@@ -147,12 +184,10 @@ impl LevelSimulation {
                 world.begin_navigation_tick();
                 if self.research_only {
                     world.tick_research_logic(kwd, time, tpf, &mut self.room_rng);
+                    self.triggers.tick(kwd, world, time, tpf);
                 } else {
-                    world.tick_level_logic(kwd, time, tpf, &mut self.room_rng);
+                    world.tick_level_logic(kwd, time, tpf, &mut self.room_rng, &mut self.triggers);
                 }
-                // `GameController.processTick`: после мировой логики идут
-                // лимит времени, таймеры и `TriggerControl.update(tpf)`.
-                self.triggers.tick(kwd, world, time, tpf);
             }
             LevelPhase::Steering => {
                 let tpf = 1.0 / f32::from(STEERING_HZ);
@@ -165,13 +200,6 @@ impl LevelSimulation {
                 // сразу после обычного руления, в том же такте.
                 world.tick_creature_steering(kwd, tpf);
                 world.tick_possessed(kwd, tpf);
-                // Порт `PossessedSystem`: проверка маны вселения и взмахи
-                // вселённых существ. В Java система идёт в логическом списке
-                // после `ManaCalculatorLogic`, но здесь логика вселённых
-                // тикает рядом с их рулением (`tick_possessed_logic` сама
-                // считает секунду проверки маны по `tpf`, а перезарядку —
-                // по общему игровому времени).
-                world.tick_possessed_logic(kwd, tpf);
                 world.tick_chicken_steering(kwd, tpf);
             }
         }
@@ -227,6 +255,7 @@ mod tests {
     #[test]
     fn logic_precedes_steering_at_shared_boundary() {
         let mut clock = Clock {
+            live: false,
             logic_hz: 25,
             logic: 0,
             steering: 0,
@@ -251,6 +280,7 @@ mod tests {
     fn rates_are_independent_of_frame_times() {
         for logic_hz in [20, 25, 30, 60, 120] {
             let mut clock = Clock {
+                live: false,
                 logic_hz,
                 logic: 0,
                 steering: 0,
@@ -268,10 +298,10 @@ mod tests {
         }
     }
 
-    /// Движок триггеров подключён после мирового такта: условие
-    /// `LEVEL_TIME == 0` срабатывает на первом такте, действие — на втором.
+    /// Движок триггеров подключён к логическому такту: условие
+    /// `FLAG == 0` срабатывает на первом такте, действие — на втором.
     #[test]
-    fn trigger_engine_runs_after_world_logic_tick() {
+    fn trigger_engine_runs_once_per_logic_tick() {
         use ok_assets::kwd::terrain::Terrain;
         use ok_assets::kwd::triggers::{
             action_type, comparison_type, target_type, Trigger, TriggerAction, TriggerCommon,

@@ -414,7 +414,7 @@ impl World {
         self.invalidate_reachability();
     }
 
-    /// `HealthSystem.calculateHealthChange` без тюрьмы, пыток и `HealthGain`.
+    /// `HealthSystem.calculateHealthChange`.
     fn health_change(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, tps: i32, in_lair: i32) -> i32 {
         let horny = self.creature_def(kwd, id).is_some_and(|def| def.has_flag(creature_flag::IS_HORNY));
         let torture_change = self
@@ -436,8 +436,10 @@ impl World {
         let hero_lair = if health.current != health.maximum { hero_lair } else { 0 };
         // Тюрьма: раз в секунду лечение, прочие изменения не идут.
         if creature.imprisoned {
-            let check = creature.imprisoned_health_check.get_or_insert(time);
-            if time - *check >= 1.0 {
+            // imprison() ставит метку по накопленной сумме tpf. Читаем те же
+            // часы: tick / hz может отставать от них на границе секунды.
+            let check = creature.imprisoned_health_check.get_or_insert(self.game_time);
+            if self.game_time - *check >= 1.0 {
                 *check += 1.0;
                 delta += misc_value(kwd, MiscType::PrisonModifyCreatureHealthPerSecond) as i32;
                 return delta;

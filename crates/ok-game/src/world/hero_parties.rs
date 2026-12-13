@@ -55,6 +55,13 @@ fn at_walk_end_or_stopped(creature: &WorldCreature, position: [f32; 2]) -> bool 
             .is_some_and(|end| distance_squared(position, *end) < WALK_END_DISTANCE2)
 }
 
+/// `executeTask` меняет цель, но не переназначает Navigation внутри WORK.update.
+#[derive(Debug, Copy, Clone)]
+pub(crate) enum WaypointStep {
+    Mill { id: i32, tile: Point, position: [f32; 2] },
+    Next { id: i32 },
+}
+
 /// Сторонние соседи, к которым `millAbout` ведёт существо на точке
 /// (`SendToActionPoint.SIDE_NEIGHBOURS`): порядок берётся с случайного
 /// старта, проходимые проверяются по кругу.
@@ -383,68 +390,66 @@ impl World {
         };
         let wait_seconds = f64::from(ap.wait_delay)
             / f64::from(self.logic_ticks_per_second().max(1));
+        let pending = self.creatures[id.0].waypoint_step.take();
+        let creature = &self.creatures[id.0];
+        if let Some(WaypointStep::Next { id: old }) = pending {
+            if old == target {
+                // На следующем такте WORK видит невалидную задачу и заново
+                // входит в состояние с новой точкой, даже если ещё тормозит.
+                let next = i32::from(ap.next_waypoint_id);
+                self.creatures[id.0].hero_objective_target = next;
+                if next == 0 {
+                    self.creatures[id.0].hero_objective_kind = objective::WAIT;
+                } else if let Some(ap) = self.action_points.iter().find(|p| i32::from(p.id) == next) {
+                    let destination = self.hero_action_point_destination(kwd, id, ap);
+                    self.navigate_creature_to_work(kwd, id, tile_center(destination), None, None, time);
+                }
+                return;
+            }
+        }
         if waiting {
+            if let Some(WaypointStep::Mill { id: old, tile, position }) = pending {
+                if old == target {
+                    // До остановки остаётся навигация к старой точке. Место
+                    // уже выбрано — не перемешиваем соседей повторно.
+                    if creature.navigation().is_some() {
+                        self.creatures[id.0].waypoint_step = pending;
+                    } else {
+                        self.navigate_creature_to_work(kwd, id, tile_center(tile), Some(position), None, time);
+                    }
+                    return;
+                }
+            }
             if !at_walk_end_or_stopped(creature, creature.pose.position) {
-                // Идёт к точке/mill-пятну: `executeTask` ещё не зовётся.
                 return;
             }
             if time - creature.state_started_at < wait_seconds {
-                // На рабочей позиции (точка или mill-пятно) и срок не
-                // истёк: `millAbout` — шаг к стороннему соседу.
                 self.hero_mill_about(kwd, id, time);
                 return;
             }
-            // Цепочка: следующая точка, или конец (`WAIT`). В Java новая
-            // задача назначается в тот же такт (`WORK.enter` зовёт
-            // `navigateToAssignedTask`) — повторяем вход сюда же.
-            let next_waypoint_id = ap.next_waypoint_id;
-            {
-                let creature = &mut self.creatures[id.0];
-                creature.hero_objective_target = i32::from(next_waypoint_id);
-                if next_waypoint_id == 0 {
-                    creature.hero_objective_kind = objective::WAIT;
-                }
-            }
-            if next_waypoint_id != 0 {
-                self.hero_send_to_action_point(kwd, id, time);
-            }
-            return;
-        }
-        let destination = self.hero_action_point_destination(kwd, id, &ap);
-        let position = self.creatures[id.0].pose.position;
-        // Гейт прибытия: у точки с ожиданием Java исполняет задачу в
-        // такт завершения steering (компонент Navigation снят: путь
-        // без рабочей позиции кончается в точке тайла, и допуск конца
-        // пути 0.1 срабатывал бы раньше фактического прибытия);
-        // у точки без ожидания — по концу пути (`isAtWalkEnd`),
-        // как в Java для финальной точки цепочки.
-        let gate_open = if wait_seconds > 0.0 {
-            creature.navigation().is_none()
         } else {
-            at_walk_end_or_stopped(creature, position)
-        };
-        let arrived = gate_open
-            && distance_squared(position, tile_center(destination)) < ARRIVAL_DISTANCE2;
-        if arrived {
-            // Конец пути у точки: прибытие, и в тот же такт
-            // `executeTask` (Java зовёт `millAbout` сразу при `WORK`).
-            self.hero_arrive_action_point(id, ap_id, ap.next_waypoint_id, wait_seconds, time);
-            if self.creatures[id.0].hero_objective_target < 0 {
-                self.hero_mill_about(kwd, id, time);
+            let destination = self.hero_action_point_destination(kwd, id, &ap);
+            if !at_walk_end_or_stopped(creature, creature.pose.position) {
+                return;
             }
-            return;
+            if distance_squared(creature.pose.position, tile_center(destination)) >= ARRIVAL_DISTANCE2 {
+                if creature.navigation().is_none() {
+                    self.navigate_creature_to_work(kwd, id, tile_center(destination), None, None, time);
+                }
+                return;
+            }
+            // TaskComponent.taskStarted включается при isAtWalkEnd, а не
+            // после полного снятия Navigation в MovementSystem.
+            if wait_seconds > 0.0 {
+                self.hero_arrive_action_point(id, ap_id, ap.next_waypoint_id, wait_seconds, time);
+                self.hero_mill_about(kwd, id, time);
+                return;
+            }
         }
         if self.creatures[id.0].navigation().is_some() {
-            // Ещё идёт к точке.
-            return;
-        }
-        if self.navigate_creature_to_work(kwd, id, tile_center(destination), None, None, time)
-            == CreatureOrder::AtWorkPosition
-        {
-            self.hero_arrive_action_point(id, ap_id, ap.next_waypoint_id, wait_seconds, time);
-            if self.creatures[id.0].hero_objective_target < 0 {
-                self.hero_mill_about(kwd, id, time);
-            }
+            self.creatures[id.0].waypoint_step = Some(WaypointStep::Next { id: target });
+        } else {
+            self.hero_arrive_action_point(id, ap_id, ap.next_waypoint_id, 0.0, time);
         }
     }
 
@@ -519,7 +524,14 @@ impl World {
             f32::from(neighbour.0) + offset(&mut self.fast_math),
             f32::from(neighbour.1) + offset(&mut self.fast_math),
         ];
-        self.navigate_creature_to_work(kwd, id, tile_center(neighbour), Some(spot_position), None, time);
+        if self.creatures[id.0].navigation().is_some() {
+            let target = self.creatures[id.0].hero_objective_target;
+            self.creatures[id.0].waypoint_step = Some(WaypointStep::Mill {
+                id: target, tile: neighbour, position: spot_position,
+            });
+        } else {
+            self.navigate_creature_to_work(kwd, id, tile_center(neighbour), Some(spot_position), None, time);
+        }
     }
 
     /// Место назначения `SendToActionPoint`: тайлы точки перемешаны,

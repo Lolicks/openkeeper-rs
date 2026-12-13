@@ -119,9 +119,10 @@ pub enum TriggerEvent {
         trigger_id: u16,
     },
     /// `DISPLAY_TEXT_STRING` (`PlayerTriggerControl.java:484-489`).
-    DisplayTextString { text_id: u32, trigger_id: u16 },
+    DisplayTextString { player_id: u8, text_id: u32, trigger_id: u16 },
     /// `PLAY_SPEECH` (`PlayerTriggerControl.java:473-482`).
     PlaySpeech {
+        player_id: u8,
         speech_id: u32,
         show_text: bool,
         introduction: bool,
@@ -222,6 +223,9 @@ pub enum TriggerEvent {
 /// Порт `GameController.LevelInfo`: флаги, таймеры, лимит и счёт уровня.
 #[derive(Debug, Clone)]
 pub struct TriggerState {
+    // None: офлайн-прогон, все адресаты, нет клиента для подтверждения камеры.
+    local_player: Option<u8>,
+    in_transition: bool,
     flags: Vec<i32>,
     timers: Vec<GameTimer>,
     /// `LevelInfo.timeLimit`: `None` — лимит не задан. Миллисекунды? Нет —
@@ -234,6 +238,8 @@ pub struct TriggerState {
 impl Default for TriggerState {
     fn default() -> Self {
         Self {
+            local_player: None,
+            in_transition: false,
             flags: vec![0; LEVEL_FLAG_MAX_COUNT],
             timers: (0..LEVEL_TIMER_MAX_COUNT).map(|_| GameTimer::new()).collect(),
             time_limit: None,
@@ -243,6 +249,18 @@ impl Default for TriggerState {
 }
 
 impl TriggerState {
+    pub(crate) fn attach_local_player(&mut self, id: u8) {
+        self.local_player = Some(id);
+    }
+
+    pub(crate) fn transition_end(&mut self) {
+        self.in_transition = false;
+    }
+
+    fn accepts(&self, player: u8) -> bool {
+        self.local_player.is_none_or(|local| local == player)
+    }
+
     /// Порт `levelInfo.getFlag(id)`.
     pub fn flag(&self, id: u16) -> i32 {
         self.flags.get(id as usize).copied().unwrap_or(0)
@@ -1172,9 +1190,8 @@ impl TriggerControl {
                 target_type::PLAYER_SLAPS
                 | target_type::PLAYER_CREATURES_GROUPED
                 | target_type::PLAYER_CREATURES_DYING => return false,
-                // `PlayerTriggerControl.java:312-313`: `!isInTransition()`;
-                // GUI-переходов в офлайн-мире нет, поэтому всегда true.
-                target_type::GUI_TRANSITION_ENDS => return true,
+                // LocalGameSession.isInTransition() — один флаг на всю сессию.
+                target_type::GUI_TRANSITION_ENDS => return !state.in_transition,
                 // `PlayerTriggerControl.java:315-316`.
                 target_type::GUI_BUTTON_PRESSED => return false,
                 _ => {}
@@ -1584,8 +1601,9 @@ impl TriggerControl {
             // `player_id.is_some()`.
             action_type::DISPLAY_TEXT_STRING => {
                 // `PlayerTriggerControl.java:484-489`.
-                if self.player_id.is_some() {
+                if let Some(player_id) = self.player_id.filter(|&id| state.accepts(id)) {
                     events.push(TriggerEvent::DisplayTextString {
+                        player_id,
                         text_id: data_u32(&data, "textId"),
                         trigger_id,
                     });
@@ -1593,8 +1611,9 @@ impl TriggerControl {
             }
             action_type::PLAY_SPEECH => {
                 // `PlayerTriggerControl.java:473-482`: `showText = text == 0`.
-                if self.player_id.is_some() {
+                if let Some(player_id) = self.player_id.filter(|&id| state.accepts(id)) {
                     events.push(TriggerEvent::PlaySpeech {
+                        player_id,
                         speech_id: data_u32(&data, "speechId"),
                         show_text: data_u32(&data, "text") == 0,
                         introduction: data_u32(&data, "introduction") != 0,
@@ -1614,6 +1633,7 @@ impl TriggerControl {
                     let ap_id = data_u32(&data, "actionPointId");
                     if let Some(creature) = world.creature_mut(id) {
                         creature.hero_objective_kind = job_type;
+                        creature.waypoint_step = None;
                         creature.hero_objective_target =
                             if job_type == objective::SEND_TO_ACTION_POINT {
                                 ap_id as i32
@@ -1967,11 +1987,14 @@ impl TriggerControl {
                 }
             }
             action_type::FOLLOW_CAMERA_PATH => {
-                if let Some(player_id) = self.player_id {
+                if let Some(player_id) = self.player_id.filter(|&id| state.accepts(id)) {
                     if !keeper_is_possessing(world, player_id) {
                         if let Some((position, _)) =
                             action_point_context(world, data_u32(&data, "actionPointId"))
                         {
+                            // Ставим флаг до обхода соседних условий и до следующего такта,
+                            // даже если рендер заберёт события только через несколько тактов.
+                            state.in_transition = state.local_player.is_some();
                             events.push(TriggerEvent::FollowCameraPath {
                                 path_id: data_u16(&data, "pathId"),
                                 action_point_id: data_u32(&data, "actionPointId"),
@@ -2276,7 +2299,7 @@ impl TriggerSystem {
         Self::default()
     }
 
-    /// Такт после мировой логики: как `GameController.processTick`
+    /// Такт контроллера игры: как `GameController.processTick`
     /// (`GameController.java:299-309`) — сперва лимит и таймеры, затем
     /// деревья триггеров. Все данные для условий читаются из `world`.
     pub fn tick(
@@ -2816,10 +2839,12 @@ mod tests {
             system.events(),
             &[
                 TriggerEvent::DisplayTextString {
+                    player_id: 3,
                     text_id: 10,
                     trigger_id: 2
                 },
                 TriggerEvent::DisplayTextString {
+                    player_id: 3,
                     text_id: 20,
                     trigger_id: 4
                 },
@@ -2876,6 +2901,7 @@ mod tests {
         assert_eq!(
             system.events(),
             &[TriggerEvent::DisplayTextString {
+                player_id: 3,
                 text_id: 77,
                 trigger_id: 2
             }]
@@ -2927,6 +2953,7 @@ mod tests {
         assert_eq!(
             system.events(),
             &[TriggerEvent::DisplayTextString {
+                player_id: 3,
                 text_id: 9,
                 trigger_id: 2
             }]
@@ -3782,6 +3809,7 @@ mod tests {
         assert_eq!(
             system.take_events(),
             vec![TriggerEvent::DisplayTextString {
+                player_id: 3,
                 text_id: 42,
                 trigger_id: 6
             }]
@@ -4708,6 +4736,7 @@ mod tests {
         assert_eq!(
             system.take_events(),
             vec![TriggerEvent::DisplayTextString {
+                player_id: 3,
                 text_id: 31,
                 trigger_id: 2
             }]
@@ -4750,6 +4779,7 @@ mod tests {
         assert_eq!(
             system.take_events(),
             vec![TriggerEvent::DisplayTextString {
+                player_id: 3,
                 text_id: 32,
                 trigger_id: 2
             }]
