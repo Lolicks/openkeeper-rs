@@ -513,7 +513,6 @@ impl MenuApp {
         // Попап подтверждения не собирается `UiDocument` (это `<popup>`),
         // поэтому добавляем его синтетическим экраном с оригинальными текстами.
         doc.screens.push(confirm_screen());
-        enable_load_game(&mut doc);
         apply_texts(&mut doc, &assets.texts);
         prepare_extra_screens(&mut doc);
 
@@ -1061,10 +1060,6 @@ impl MenuApp {
             }
             "startSkirmish()" => {
                 self.start_skirmish();
-                return;
-            }
-            "loadGame()" => {
-                log::warn!("меню: loadGame not implemented");
                 return;
             }
             "startLevel(campaign)" => {
@@ -1969,15 +1964,6 @@ fn confirm_screen() -> Screen {
         ..UiNode::default()
     };
     Screen::new("confirmNewCampaign", root)
-}
-
-/// Сделать `loadGame` кликабельным: в XML у него нет `<interact>`.
-fn enable_load_game(doc: &mut UiDocument) {
-    if let Some(screen) = doc.screen_mut("singlePlayer") {
-        if let Some(node) = find_node_mut(&mut screen.root, "loadGame") {
-            node.interact = Some(("onClick".to_string(), "loadGame()".to_string()));
-        }
-    }
 }
 
 fn find_node_mut<'a>(node: &'a mut UiNode, id: &str) -> Option<&'a mut UiNode> {

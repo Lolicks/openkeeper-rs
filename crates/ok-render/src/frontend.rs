@@ -109,9 +109,12 @@ fn is_playable(level: &CampaignLevel, next: u8) -> bool {
 }
 
 /// Секретный уровень виден, если он найден или проходится
-/// (`HeroGateFrontEndConstructor`: `DISCOVERED`/`IN_PROGRESS`). Secret 5
-/// обрабатывается отдельно — без FullMoon API он не строится.
+/// (`HeroGateFrontEndConstructor.java:166-177`: `DISCOVERED`/`IN_PROGRESS`).
+/// Секретный 5 не требует статуса, но показывается только в полнолуние.
 fn secret_visible(level: &CampaignLevel, progress: &CampaignProgress) -> bool {
+    if level.level == 5 {
+        return crate::full_moon::is_full_moon_now();
+    }
     matches!(
         progress.secret_level_status(level),
         SecretLevelStatus::Discovered | SecretLevelStatus::InProgress
@@ -484,8 +487,8 @@ impl Frontend {
     }
 }
 
-/// Создать споты 1..=20 (вариации 6/11/15), секретные 1..=4 (5 скрыт:
-/// нет FullMoon API) и меши стрелок текущего уровня.
+/// Создать споты 1..=20 (вариации 6/11/15), секретные 1..=5 и меши стрелок
+/// текущего уровня.
 fn build_spots(meshes: &mut MeshCache, translation: [f32; 3]) -> Vec<Spot> {
     let mut spots = Vec::new();
     for level in 1..=20u8 {
@@ -506,7 +509,7 @@ fn build_spots(meshes: &mut MeshCache, translation: [f32; 3]) -> Vec<Spot> {
             add_spot(meshes, &mut spots, campaign, mesh, Some(arrow), translation);
         }
     }
-    for level in 1..=4u8 {
+    for level in 1..=5u8 {
         add_spot(
             meshes,
             &mut spots,
@@ -516,7 +519,6 @@ fn build_spots(meshes: &mut MeshCache, translation: [f32; 3]) -> Vec<Spot> {
             translation,
         );
     }
-    log::warn!("фронтенд: Secret 5 скрыт — в порте нет FullMoon API");
     spots
 }
 
@@ -676,6 +678,17 @@ mod tests {
         assert!(secret_visible(&secret, &progress));
         progress.set_secret_level_status(&secret, SecretLevelStatus::NotDiscovered);
         assert!(!secret_visible(&secret, &progress));
+    }
+
+    /// Secret 5 не требует статуса: виден ровно в полнолуние.
+    #[test]
+    fn secret_five_follows_full_moon_only() {
+        let progress = CampaignProgress::new("test.properties");
+        let secret5 = CampaignLevel::new(LevelType::Secret, 5);
+        assert_eq!(
+            secret_visible(&secret5, &progress),
+            crate::full_moon::is_full_moon_now()
+        );
     }
 
     #[test]
