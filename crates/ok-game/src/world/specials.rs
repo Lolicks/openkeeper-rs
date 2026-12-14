@@ -37,6 +37,17 @@ const RECEIVE_IMPS_LEVEL: u8 = 5;
 const MAX_CREATURE_LEVEL: u8 = 10;
 
 impl World {
+    /// Является ли объект спецпредметом (`ObjectFlag.OBJECT_TYPE_SPECIAL`).
+    pub(super) fn object_is_activatable_special(&self, id: WorldObjectId) -> bool {
+        let Some(object) = self.object(id) else {
+            return false;
+        };
+        self.hand_catalog
+            .object_flags
+            .get(&object.object_id)
+            .is_some_and(|flags| flags & object_flag::OBJECT_TYPE_SPECIAL != 0)
+    }
+
     /// Порт `GameWorldController.activateSpecialOnOwnLand`: эффект и
     /// расход при активации на своей земле.
     pub(super) fn activate_special_object(
@@ -59,6 +70,7 @@ impl World {
         let Some(tile) = position_tile([def.position[0], def.position[2]]) else {
             return false;
         };
+        // Порядок Java: сначала своя земля, потом эффект по типу.
         if self.tile(tile.0, tile.1).is_none_or(|t| t.owner_id != player_id) {
             return false;
         }

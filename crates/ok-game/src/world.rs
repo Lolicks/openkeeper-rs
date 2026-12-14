@@ -1274,6 +1274,12 @@ impl World {
             })
             .collect();
         for id in &at_tile {
+            // Спецпредмет на своей земле обрабатывает слой активации
+            // (`activateSpecialOnOwnLand` в pickUp), а не interact;
+            // switchFurniture/индикатор уровня перехватывает клик и здесь.
+            if self.object_is_activatable_special(id) && self.activate_special_object(kwd, player_id, *id) {
+                return None;
+            }
             if self.interact_object_by_id(kwd, player_id, *id) != ObjectInteractOutcome::None {
                 return None;
             }
