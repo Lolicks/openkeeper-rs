@@ -10,12 +10,32 @@
       зелёные на `main` @ `d4aa008`.
 - [x] Порт разбирает реальные файлы установки DK2: `Level6a.kwd` (+ KLD/WAD
       каталоги), `EngineTextures`, рендер кадра `Level6a` (скриншот).
-- [x] Clippy-ошибки `-D warnings` в CI исправлены в исходниках:
-      `TRAP_WORKER_REACH` = `FRAC_1_SQRT_2` (`TrapAttackTarget.WORKER_REACH`),
-      лишний `body.clone()` (`[u8]` не клонируется), `i64::from(t.wYear) * 0`.
-- [ ] Остаётся: ~160 предупреждений clippy `-D warnings` (CI lint красный).
+- [x] Clippy `-D warnings` чисто на Windows и Linux-таргете; lint-джоба CI
+      зелёная (`main` @ `867a25c`, прогон с фильмами).
+- [x] `Text.str`: Java-оригинал и порт прочитали одинаковые 3086 записей
+      (собрал пробу на JDK 25 из `vendor/OpenKeeper`).
+- [x] `Meshes.WAD`: Java и порт дают 2015 записей с одинаковыми именами
+      (сравнение множеств имён).
+- [x] `EnginePath251.KCS` из `Paths.WAD` разобран портом (60 записей).
 
-## Расхождения с оригиналом, найденные вручную
+## Закрыто в этой сессии
+
+- [x] `TRAP_WORKER_REACH` = `(float) Math.sqrt(0.5)` как в
+      `TrapAttackTarget.WORKER_REACH`.
+- [x] Пленник при выходе из Тюрьмы получает `IDLE` с текущим временем игры
+      (`new CreatureAi(gameTime, IDLE, ...)`), а не пустое состояние.
+- [x] `AbstractRoomObjectControl.captured`: книги/спецпредметы библиотеки и
+      ящики мастерской меняют владельца вместе с комнатой.
+- [x] `FogOfWarRules.isVisible` без Sight of Evil внутри правила; окно
+      Sight of Evil проверяется в слое контроллера, как в Java.
+- [x] Библиотека: спецпредметы на общих полках считаются отдельно от книг
+      (`RoomSpecialControl` против `RoomSpellBookControl`).
+- [x] Поиск файла роликов без учёта регистра (`PathUtils.getRealFileName`).
+- [x] Перенесены `TextParameter` (все 90) и `TextUtils.parseText`, а также
+      `MapTileTextParser`/`RoomTextParser`/`CreatureTextParser` (тексты
+      подсказок) в `ok-game::world::text_parser`.
+
+## Открытые расхождения и пробелы
 
 - [ ] `DoorViewSystem` вызывается из `tick_doors` (внутри HealthSystem-слота),
       а не на своём слоте после `TrainingDummySystem`/`CreatureViewSystem`.
@@ -28,19 +48,23 @@
 - [ ] `CarryObjectToStorageTask` (книги/спецпредметы/ящики в комнаты) и
       `FetchObjectTask` не перенесены.
 - [ ] Полноэкранная карта (`FullscreenMap*`) не перенесена.
-      Текстовые парсеры (`view/text/*`) и живые подсказки карты не перенесены.
-- [ ] Финальные боссовые объекты: склепы/точная вместимость Кладбища.
-- [ ] Сеть/мультиплеер (`game/network`) не перенесены (одна игра без сети).
+- [ ] Подсказки под курсором не показаны в окне (парсеры перенесены,
+      наведение/`MapHoverHint` нет).
+- [ ] Склепы/точная вместимость Кладбища.
+- [ ] Сеть/мультиплеер (`game/network`) не перенесены (одиночная игра).
 
-## Аудиты подагентов (полные отчёты в их результатах)
+## Аудиты подагентов (выводы, не отчёты)
 
 - view/gui/setup: 33 файла view-подпакетов полностью, много частично;
-  не перенесены `FullscreenMap*`, `view/text/*`, `CharredOverlay`,
+  не перенесены `FullscreenMap*`, `view/text/*` (в окне), `CharredOverlay`,
   `DiscoViewState`, `PossessionWalkCycle`, `WorkshopCameraCycler`,
   большинство кастомных Nifty-контролов.
-- audio/convert: `video/tgq` полностью; звук и MP2-дублеры частично
+- audio/convert: `video/tgq` полностью; звук и MP2-декодеры частично
   (через symphonia); `game/network` не перенесён; конвертеры данных времени
   выполнения полностью, редакторские конвейеры конверсии — нет.
 - tasks/state/logic/trigger: все 58 систем `game/logic` имеют порт;
   `TaskManager` как единый класс отсутствует (задачи встроены по доменам);
   `CreatureState` FSM перенесён не целиком (19 состояний против 31).
+- controllers: все основные контроллеры имеют порт, но `GameWorldController`
+  без потока стройки/продажи игроком и `RoomActionQueue`, `MapController`
+  без `FlashTileControl` и reveal/conceal, `CheatController` не перенесён.
