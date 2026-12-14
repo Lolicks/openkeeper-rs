@@ -7257,6 +7257,44 @@ impl App {
         }
     }
 
+    /// Порт `RoomActionEffects` через `PlayerMapViewState.newEvent`:
+    /// постройка тайла комнаты играет эффект 81, продажа — цифры выручки.
+    /// Как и Java, эффект не играет в тумане войны.
+    fn spawn_room_action_effects(&mut self, events: &[ok_game::world::GameEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        let Some(world) = self.world.as_ref() else { return };
+        let mut spawns = Vec::new();
+        for event in events {
+            let Some(request) = crate::room_action_effects::resolve(event, &self.kwd) else {
+                continue;
+            };
+            let Some(position) = event.position else { continue };
+            let visible = match event.tile {
+                Some((x, y)) => world.is_visible(x, y),
+                None => ok_game::movement::position_tile([position[0], position[2]])
+                    .is_some_and(|(x, y)| world.is_visible(x, y)),
+            };
+            spawns.push((request, position, visible));
+        }
+        // `camera.getLeft().negate()`: мировой «вправо» камеры.
+        let camera_right = [
+            -self.camera.left[0],
+            -self.camera.left[1],
+            -self.camera.left[2],
+        ];
+        for (request, position, visible) in spawns {
+            crate::room_action_effects::spawn_request(
+                &mut self.effects,
+                &request,
+                position,
+                visible,
+                camera_right,
+            );
+        }
+    }
+
     /// Порт `showGeneratedEffect` для эффектов такта логики
     /// (`OnFireSystem`, `SpecialIdleEffectSystem`): очередь мира
     /// забирается после `advance_to`, туман войны проверяет
@@ -7342,11 +7380,14 @@ impl App {
 
         // Порт `GameEventSoundPlayer`: события этого такта (после
         // `advance_to`) и разница состояний дверей. Без звукового движка
-        // очередь всё равно вычерпывается.
+        // очередь всё равно вычерпывается. Те же события уходят
+        // подписчикам эффектов (`PlayerMapViewState.newEvent`).
+        let mut frame_events = Vec::new();
         if let Some(world) = self.world.as_mut() {
             self.game_sounds
-                .update(world, &self.kwd, self.audio.as_ref(), now);
+                .update(world, &self.kwd, self.audio.as_ref(), now, &mut frame_events);
         }
+        self.spawn_room_action_effects(&frame_events);
 
         // Порт `GameController.endGame`: раз в кадр проверяем итог игры.
         // Записываем его один раз и продолжаем работу до закрытия окна.

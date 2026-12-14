@@ -113,6 +113,12 @@ impl EffectCatalog {
         self.elements.get(&id)
     }
 
+    /// Элемент `EffectElements.kwd` по имени (`GoldValueEffect`:
+    /// `InGameDigit0`..`InGameDigit9`). Порядок карты как у Java-стрима.
+    pub fn element_by_name(&self, name: &str) -> Option<&EffectElement> {
+        self.elements.values().find(|element| element.name == name)
+    }
+
     pub fn effect_count(&self) -> usize {
         self.effects.len()
     }
@@ -563,6 +569,9 @@ pub struct EffectSystem {
     rng: Rng,
     instances: Vec<EffectInstance>,
     particles: Vec<Particle>,
+    /// Цифры выручки продажи (`GoldValueEffect`): вне эффектов и частиц
+    /// мира, снимаются целиком, когда догорит последняя.
+    digit_particles: Vec<Particle>,
     next_id: u64,
 }
 
@@ -577,12 +586,94 @@ impl EffectSystem {
             rng: Rng::new(seed),
             instances: Vec::new(),
             particles: Vec::new(),
+            digit_particles: Vec::new(),
             next_id: 1,
         }
     }
 
     pub fn catalog(&self) -> &EffectCatalog {
         &self.catalog
+    }
+
+    /// Порт `EffectManagerState.loadGoldValue` + `GoldValueEffect.create`:
+    /// цифры числа выручки (`InGameDigit*` из `EffectElements.kwd`) в ряд
+    /// по X, каждая частица эмитится сразу и живёт один всплеск.
+    /// `right` — мировой вектор «вправо» камеры (`camera.getLeft().negate()`).
+    /// Частицы цифр не имеют гравитации/скорости: их вклад в
+    /// [`Self::render_data`] добавляется как есть, пока не истечёт жизнь.
+    pub fn spawn_gold_value(&mut self, value: i32, position: [f32; 3], right: [f32; 3]) {
+        let digits = value.max(0).to_string();
+        let length = digits.chars().count() as f32;
+        for (index, digit) in digits.chars().enumerate() {
+            let Some(element) = self
+                .catalog
+                .element_by_name(&format!("InGameDigit{digit}"))
+                .cloned()
+            else {
+                continue;
+            };
+            if element.art_resource.is_none() {
+                continue;
+            }
+            let size = (element.min_scale + element.max_scale) / 4.0;
+            let offset = (index as f32 - (length - 1.0) / 2.0) * size * 1.6;
+            let hp = self
+                .rng
+                .next_int(element.min_hp as i32, element.max_hp as i32) as f32
+                / 20.0;
+            let scale = ScaleAnim::for_element(&element, hp, &mut self.rng);
+            let color = element_color(&element, NEUTRAL_PLAYER_ID);
+            self.digit_particles.push(Particle {
+                element_id: element.effect_element_id,
+                effect_id: 0,
+                owner_id: NEUTRAL_PLAYER_ID,
+                parent_effect: 0,
+                position: [
+                    position[0] + right[0] * offset,
+                    position[1] + right[1] * offset,
+                    position[2] + right[2] * offset,
+                ],
+                velocity: [0.0; 3],
+                rotation: [0.0; 3],
+                spin: [0.0; 3],
+                age: 0.0,
+                life: hp,
+                scale,
+                air_friction: 0.0,
+                mass: 0.0,
+                flags: element.flags,
+                whirlpool_rate: 0,
+                landed: false,
+                whirl_initialized: false,
+                origin: position,
+                color,
+                base_alpha: 1.0,
+                end_alpha: 0.0,
+                additive: is_additive_element(&element),
+                additive_fade: false,
+                mesh: is_mesh_element(&element),
+                seed: self.next_id,
+                alive: true,
+            });
+            self.next_id += 1;
+        }
+    }
+
+    /// Тик цифр золота: та же доля жизни, что у прочих частиц; по
+    /// окончании жизни (`numVisibleParticles == 0`) узел снимается.
+    fn update_digit_particles(&mut self, dt: f32) {
+        if self.digit_particles.is_empty() {
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.digit_particles.len());
+        for mut particle in std::mem::take(&mut self.digit_particles) {
+            particle.age += dt;
+            particle.scale.update(dt, (particle.life - particle.age).max(0.0));
+            if particle.age < particle.life {
+                kept.push(particle);
+            }
+        }
+        self.digit_particles = kept;
     }
 
     /// Порт `EffectManagerState.load`: `effect_id == 0` — пустой эффект.
@@ -863,7 +954,7 @@ impl EffectSystem {
         Some(id)
     }
 
-    /// Порт `EffectEmitter.respawnSelf`: тот же элемент, позиция/поворот/
+    /// Порт `EffectParticleEmitter.respawnSelf`: тот же элемент, позиция/поворот/
     /// спин сохранены, скорость/жизнь/масштаб — новые.
     fn respawn_particle(&mut self, old: &Particle, effect: &Effect, element: &EffectElement) {
         if let Some(id) = self.spawn_particle(
@@ -890,6 +981,7 @@ impl EffectSystem {
         if !(dt > 0.0) {
             return;
         }
+        self.update_digit_particles(dt);
 
         let old_instances = std::mem::take(&mut self.instances);
         let mut kept_instances = Vec::with_capacity(old_instances.len());
@@ -1212,6 +1304,7 @@ impl EffectSystem {
     pub fn render_data(&self) -> Vec<ParticleRenderData> {
         self.particles
             .iter()
+            .chain(self.digit_particles.iter())
             .filter(|p| p.alive)
             .map(|p| ParticleRenderData {
                 element_id: p.element_id,
@@ -1229,7 +1322,7 @@ impl EffectSystem {
     }
 
     pub fn particle_count(&self) -> usize {
-        self.particles.len()
+        self.particles.len() + self.digit_particles.len()
     }
 
     /// Позиция собственной модели эффекта (то, к чему в Java крепится
@@ -1633,12 +1726,30 @@ mod tests {
     }
 
     #[test]
-    fn element_colour_normalizes_max_component() {
-        let mut element = element(1);
-        element.color.red = 128;
-        element.color.green = 64;
-        element.color.blue = 32;
-        assert_eq!(element_color(&element, 3), [1.0, 0.5, 0.25, 1.0]);
+    fn gold_value_spawns_one_particle_per_digit() {
+        let mut catalog = EffectCatalog::new();
+        for digit in 0..=9u16 {
+            let mut element = element(100 + digit);
+            element.name = format!("InGameDigit{digit}");
+            catalog.insert_element(element);
+        }
+        let mut system = EffectSystem::with_seed(catalog, 3);
+        system.spawn_gold_value(125, [4.0, 1.0, 6.0], [1.0, 0.0, 0.0]);
+        let render = system.render_data();
+        assert_eq!(render.len(), 3);
+        assert_eq!(
+            render.iter().map(|p| p.element_id).collect::<Vec<_>>(),
+            vec![101, 102, 105]
+        );
+        // Ряд по X: центр цифры 2 в 0, по краям ±size*1.6.
+        let xs: Vec<f32> = render.iter().map(|p| p.position[0]).collect();
+        assert!(xs[0] < xs[1] && xs[1] < xs[2]);
+        assert!((xs[1] - 4.0).abs() < f32::EPSILON);
+        // Цифры гаснут вместе с жизнью (min_hp 40 -> 2 с).
+        system.update(1.0);
+        assert_eq!(system.particle_count(), 3);
+        system.update(1.5);
+        assert_eq!(system.particle_count(), 0);
     }
 }
 

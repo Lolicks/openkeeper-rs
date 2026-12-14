@@ -101,12 +101,16 @@ pub struct GameSoundPlayer {
 impl GameSoundPlayer {
     /// Раз за кадр после `simulation.advance_to`: вычерпывает события и
     /// сравнивает состояния дверей. Без звука очередь всё равно очищается.
+    /// `events_out` получает те же события для других подписчиков кадра
+    /// (порт рассылки `GameEventService` всем слушателям), чтобы никто не
+    /// вычерпывал очередь дважды.
     pub fn update(
         &mut self,
         world: &mut World,
         kwd: &KwdFile,
         audio: Option<&AudioEngine>,
         now: Instant,
+        events_out: &mut Vec<GameEvent>,
     ) {
         self.seen.clear();
         let now_ms = match self.throttle_origin {
@@ -125,6 +129,7 @@ impl GameSoundPlayer {
         for event in &events {
             self.play_event(world, kwd, audio, event);
         }
+        events_out.extend(events);
         self.sync_doors(world, kwd, audio);
     }
 
