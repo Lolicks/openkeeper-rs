@@ -1339,6 +1339,7 @@ impl HudValues {
             call_to_arms_raised: world
                 .banners()
                 .any(|(_, banner)| banner.owner_id == player_id && banner.is_up()),
+            tooltip_text: None,
         })
     }
 
@@ -1365,6 +1366,7 @@ impl HudValues {
             call_to_arms_raised: world
                 .banners()
                 .any(|(_, banner)| banner.owner_id == player_id && banner.is_up()),
+            tooltip_text: None,
         })
     }
 }
