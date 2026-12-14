@@ -463,10 +463,27 @@ impl World {
     /// 904-915): существо, чья кровать (`CreatureSleep.lairObjectId`) удалена,
     /// теряет ссылку на неё, а задачи `ClaimLair`/`GoToSleep` этой комнаты
     /// снимаются; без кровати `has_lair` ложно, и спящий просыпается в
-    /// `sleeping_update`. Вызывается также из продажи комнаты (`sell_room` в
-    /// `treasury.rs`), где Java сначала отделяет кровати (`detachLairs`),
-    /// а затем удаляет те, что не перевесились на оставшиеся тайлы логова.
+    /// `sleeping_update`.
+    ///
+    /// `reattach` — как `sellRoomTiles` в Java: кровати сначала отделяются
+    /// (`detachLairs`), а после перезагрузки комнат `reattachLairs`
+    /// возвращает их в уцелевшее логово или удаляет. Перевес возможен,
+    /// только если логово уцелело: если хоть один тайл комнаты остался
+    /// комнатой Логова того же владельца, кровати перевешиваются на её
+    /// свободные тайлы; иначе все кровати удаляются, как и в Java.
     pub(super) fn remove_room_furniture_objects(&mut self, kwd: &KwdFile, room_index: u32) {
+        self.remove_room_furniture_objects_with(room_index, kwd, false);
+    }
+
+    pub(super) fn remove_room_furniture_objects_with(
+        &mut self,
+        room_index: u32,
+        kwd: &KwdFile,
+        reattach: bool,
+    ) {
+        // `reattachLairs` ищет логово под позицией кровати после
+        // перезагрузки комнат, поэтому кровати откладываются до этого.
+        let mut detached_beds: Vec<WorldObjectId> = Vec::new();
         let Some(room) = self.rooms.get(room_index as usize).cloned() else {
             return;
         };
@@ -509,8 +526,13 @@ impl World {
                 }
             }
         }
-        // Существа теряют кровать и задачи этого логова.
+        // `reattachLairs` решает судьбу кровати по логову под её тайлом, а
+        // не по комнате, которая продаётся: у существ ссылка сохраняется до
+        // этого решения.
         for creature in &mut self.creatures {
+            if reattach {
+                continue;
+            }
             let bed_removed = creature.sleep.is_some_and(|sleep| {
                 sleep.lair.is_some_and(|bed| beds.contains(&bed))
             });
@@ -519,16 +541,24 @@ impl World {
                     sleep.lair = None;
                 }
             }
+        }
+        for creature in &mut self.creatures {
+            let own_bed_removed = creature.sleep.is_some_and(|sleep| {
+                sleep.lair.is_some_and(|bed| beds.contains(&bed) && !reattach)
+            });
             let work_removed = match creature.lair_work {
                 Some(super::LairWork::Claim { room: claimed, .. }) => claimed == room_index,
                 Some(super::LairWork::Sleep { tile, .. }) => {
-                    bed_removed || room.coordinates.contains(&tile)
+                    own_bed_removed || room.coordinates.contains(&tile)
                 }
                 None => false,
             };
             if work_removed {
                 creature.lair_work = None;
             }
+        }
+        if reattach {
+            detached_beds = beds.clone();
         }
         self.lairs.remove(&room_index);
         let targets: Vec<WorldObjectId> = self
@@ -537,7 +567,7 @@ impl World {
                 if object.loose_gold.is_some() || object.library_item.is_some() {
                     return false;
                 }
-                beds.contains(&id)
+                (beds.contains(&id) && !detached_beds.contains(&id))
                     || (furniture_ids.contains(&object.object_id)
                         && object_tile(object)
                             .is_some_and(|tile| room.coordinates.contains(&tile)))
@@ -549,6 +579,64 @@ impl World {
             self.dummy_recoils.remove(&id);
             self.remove_object(kwd, id);
         }
+        if !detached_beds.is_empty() {
+            self.reattach_lairs(&detached_beds, kwd);
+        }
+    }
+
+    /// `GameWorldController.reattachLairs`: кровать возвращается в логово под
+    /// её тайлом; если там нет `LAIR`-хранилища, кровать удаляется
+    /// (`removeLair`). Кровати продаются только с комнатой, поэтому ищется
+    /// комната на тайле кровати, а не на прежних координатах.
+    fn reattach_lairs(&mut self, beds: &[WorldObjectId], kwd: &KwdFile) {
+        for &bed in beds {
+            let Some(object) = self.object(bed).cloned() else { continue };
+            let (Ok(x), Ok(y)) = (
+                u16::try_from(object.position[0].round() as i32),
+                u16::try_from(object.position[2].round() as i32),
+            ) else {
+                self.remove_lair_object(kwd, bed);
+                continue;
+            };
+            let room = self.tile(x, y).and_then(|tile| tile.room_id);
+            let room = room.filter(|&room| self.lairs.contains_key(&room));
+            match room {
+                Some(room) => {
+                    let owner = self.rooms[room as usize].owner_id;
+                    if let Some(object) = self.objects.get_mut(bed.0).and_then(Option::as_mut) {
+                        object.owner_id = owner;
+                    }
+                    if let Some(lair) = self.lairs.get_mut(&room) {
+                        if let Some(tile) =
+                            lair.beds.iter().find_map(|(&tile, &b)| (b == bed).then_some(tile))
+                        {
+                            lair.beds.remove(&tile);
+                            lair.used_capacity = lair.used_capacity.saturating_sub(1);
+                        }
+                        lair.beds.insert((x, y), bed);
+                        lair.used_capacity += 1;
+                    }
+                }
+                None => self.remove_lair_object(kwd, bed),
+            }
+        }
+    }
+
+    /// `GameWorldController.removeLair`: кровать удаляется из мира, а
+    /// существо, спавшее на ней, теряет `lairObjectId` (Java выходит из
+    /// цикла после первой найденной ссылки).
+    fn remove_lair_object(&mut self, kwd: &KwdFile, bed: WorldObjectId) {
+        for creature in &mut self.creatures {
+            if creature.sleep.is_some_and(|sleep| sleep.lair == Some(bed)) {
+                if let Some(sleep) = creature.sleep.as_mut() {
+                    sleep.lair = None;
+                }
+                break;
+            }
+        }
+        self.spinning.remove(&bed);
+        self.dummy_recoils.remove(&bed);
+        self.remove_object(kwd, bed);
     }
 
     /// Порт `GameWorldController.restoreGoldCapacity` (Java

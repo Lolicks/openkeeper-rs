@@ -5016,14 +5016,24 @@ mod tests {
             tile.set_flashed(true, 3);
         }
         // 2 секунды при 30 тактах в секунду: 60 тактов, гашение на 61-м.
-        for _ in 0..59 {
-            world.tick_decay(&kwd);
-            assert!(world.tile(0, 0).expect("tile").is_flashed(3));
+        let mut simulation = crate::LevelSimulation::new(&world, 1);
+        let mut inspection = Vec::new();
+        for tick in 0..65u64 {
+            simulation.advance_to(
+                &mut world,
+                &kwd,
+                std::time::Duration::from_nanos((tick + 1) * 1_000_000_000 / 30),
+                |_, world| inspection.push(world.tile(0, 0).expect("tile").is_flashed(3)),
+            );
         }
-        for _ in 0..5 {
-            world.tick_decay(&kwd);
+        for (tick, flashed) in inspection.iter().enumerate() {
+            if tick < 60 {
+                assert!(flashed, "такт {tick}: мигание ещё идёт");
+            }
+            if tick > 61 {
+                assert!(!flashed, "такт {tick}: таймер истёк");
+            }
         }
-        assert!(!world.tile(0, 0).expect("tile").is_flashed(3));
     }
 
     /// `CREATE_HERO_PARTY` без action point не спавнит ничего.

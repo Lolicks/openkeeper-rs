@@ -615,19 +615,12 @@ impl World {
         // `RoomTortureeControl.destroy`: жертвы Пыточной на свободе.
         self.remove_torture_chamber(room_index);
         // `AbstractRoomController.remove`/`removeObjects` и кровати логова:
-        // в оригинале `removeSoldRoomInstances` сначала отделяет кровати
-        // (`detachLairs`), а `reattachLairs` удаляет те, что остались на
-        // проданных тайлах; здесь продаётся вся комната, поэтому мебель и
-        // кровати удаляются сразу, а существа теряют ссылку на кровать и
-        // задачи этого логова (`removeLair`).
-        //
-        // Отклонение M4 (осознанное): Java `removeLair` на случай
-        // «кровать первого существа» оставляет висячий id у остальных
-        // претендентов; `hasLair` по отсутствующей кровати и так ложно,
-        // поэтому поведение эквивалентно полному сбросу ссылок здесь.
-        // Частичная продажа логова (с перевешиванием кроватей на
-        // оставшиеся тайлы) не переносится: продаётся вся комната.
-        self.remove_room_furniture_objects(kwd, room_index);
+        // как `removeSoldRoomInstances` в Java, кровати сначала отделяются
+        // (`detachLairs`), а `reattach_lairs` после перезагрузки комнат
+        // возвращает их в уцелевшее логово или удаляет. Комната продаётся
+        // целиком, но её логово могло занимать часть уцелевшей комнаты
+        // Логова: кровати тогда перевешиваются на свободные тайлы.
+        self.remove_room_furniture_objects_with(room_index, kwd, true);
         // `removeSoldRoomInstances` → `removeRoomInstance` и
         // `RoomGoldControl.destroy` (золото комнаты).
         self.detach_gold_room(kwd, room_index, true);
@@ -1395,5 +1388,112 @@ mod tests {
         // переводит его в IDLE; дальше `idle_enter` может сразу дать работу).
         world.sleeping_update(&kwd, id, &def, 11.0, &mut rng);
         assert_ne!(world.creatures[id.0].ai_state, Some(AiState::Sleeping));
+    }
+
+    /// Кровать проданной комнаты перевешивается в уцелевшую часть того же
+    /// логова (`detachLairs` + `reattachLairs`): у существ ссылка на кровать
+    /// сохраняется.
+    #[test]
+    fn selling_part_of_lair_reattaches_bed_to_surviving_room() {
+        const ROOMS_X: u16 = 5;
+        const ROOMS_Y: u16 = 1;
+        const ROOMS_W: u16 = 2;
+        const ROOMS_H: u16 = 2;
+        // Две комнаты Логова рядом: продаётся левая, правая уцелевает.
+        let layout = |x: u16, y: u16| {
+            if x == 0 || y == 0 || x == 9 || y == 5 {
+                (ROCK, NEUTRAL)
+            } else if (ROOMS_X..ROOMS_X + ROOMS_W).contains(&x)
+                && (ROOMS_Y..ROOMS_Y + ROOMS_H).contains(&y)
+                && x <= ROOMS_X
+            {
+                (LAIR_TERRAIN, PLAYER)
+            } else if (ROOMS_X + 1..ROOMS_X + ROOMS_W).contains(&x)
+                && (ROOMS_Y..ROOMS_Y + ROOMS_H).contains(&y)
+            {
+                // Правая половина — отдельная комната того же Логова.
+                (LAIR_TERRAIN + 1, PLAYER)
+            } else {
+                (FLOOR, PLAYER)
+            }
+        };
+        let lair = Room {
+            room_id: 2,
+            name: "Lair".into(),
+            terrain_id: LAIR_TERRAIN,
+            tile_construction: TileConstruction::Normal,
+            flags: room_flag::PLACEABLE_ON_LAND | room_flag::BUILDABLE,
+            ..Room::default()
+        };
+        let mut kwd = {
+            let (kwd, _) = build_world(
+                10,
+                6,
+                layout,
+                vec![lair],
+                vec![player(PLAYER, 0)],
+                &[],
+            );
+            kwd
+        };
+        // Второй террейн Логова (правая комната): тот же room id.
+        if let Some(terrains) = kwd.terrain_tiles.as_mut() {
+            let mut terrain = terrains.get(&LAIR_TERRAIN).cloned().expect("lair terrain");
+            terrain.terrain_id = LAIR_TERRAIN + 1;
+            terrains.insert(LAIR_TERRAIN + 1, terrain);
+        }
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let bed = world.push_object(crate::world::WorldObject {
+            object_id: BED,
+            owner_id: PLAYER,
+            position: [f32::from(ROOMS_X), 0.0, f32::from(ROOMS_Y)],
+            ..crate::world::WorldObject::default()
+        });
+        let sold = world.tile(ROOMS_X, ROOMS_Y).unwrap().room_id.expect("left lair");
+        let surviving = world
+            .tile(ROOMS_X + 1, ROOMS_Y)
+            .unwrap()
+            .room_id
+            .expect("right lair");
+        assert_ne!(sold, surviving);
+        // Кровать стоит на тайле продаваемой комнаты и зарегистрирована там.
+        if let Some(lair) = world.lairs.get_mut(&sold) {
+            lair.beds.insert((ROOMS_X, ROOMS_Y), bed);
+            lair.used_capacity += 1;
+        }
+        let id = WorldCreatureId(0);
+        let mut creature = world.creatures[id.0].clone();
+        creature.sleep = Some(crate::world::CreatureSleep {
+            lair: Some(bed),
+            ..creature.sleep.expect("sleep из Thing")
+        });
+        world.creatures[id.0] = creature;
+
+        assert!(world.sell_room(&kwd, sold, PLAYER).is_some());
+
+        assert!(world.object(bed).is_some(), "кровать перевешена, не удалена");
+        assert_eq!(world.creatures[id.0].sleep.expect("sleep").lair, Some(bed));
+        let surviving_beds: Vec<(u16, u16)> = world
+            .lair(surviving)
+            .map(|lair| lair.beds().map(|(tile, _)| tile).collect())
+            .unwrap_or_default();
+        assert_eq!(surviving_beds, vec![(ROOMS_X, ROOMS_Y)]);
+    }
+
+    fn layout_bed(kwd: &mut KwdFile) -> WorldObjectId {
+        use crate::world::WorldObject;
+        let mut world = World::new(kwd, &[PLAYER]).expect("world for bed");
+        let bed = world.push_object(WorldObject {
+            object_id: BED,
+            owner_id: PLAYER,
+            position: [f32::from(ROOMS_X), 0.0, f32::from(ROOMS_Y)],
+            ..WorldObject::default()
+        });
+        // Перенести id в основной мир нельзя; вместо этого кровать
+        // создаётся заново в основном мире, а этот временный нужен только
+        // для проверки формы объекта.
+        drop(world);
+        let _ = kwd;
+        bed
     }
 }

@@ -251,7 +251,9 @@ impl World {
     }
 
     /// Продажа тайлов волны: снимает комнату целиком при первом проданном
-    /// тайле (в порте `sell_room` продаёт всю комнату).
+    /// тайле (в порте `sell_room` продаёт всю комнату, как и Java, где
+    /// `removeSoldRoomInstances` удаляет инстанс целиком). Тайл комнаты,
+    /// не продаваемый игроком (`isSellable`), не попадает и в `sellTiles`.
     fn apply_sell_wave(&mut self, kwd: &KwdFile, wave: &[(i32, i32)]) {
         let player_id = self.local_player();
         let mut sold_rooms = Vec::new();
@@ -259,6 +261,9 @@ impl World {
             let (Ok(tx), Ok(ty)) = (u16::try_from(x), u16::try_from(y)) else {
                 continue;
             };
+            if !self.is_sellable(kwd, tx, ty, player_id) {
+                continue;
+            }
             let Some(room_index) = self.tile(tx, ty).and_then(|tile| tile.room_id) else {
                 continue;
             };
