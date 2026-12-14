@@ -25,7 +25,7 @@ pub const BUILD_EFFECT: u16 = 81;
 pub const GOLD_VALUE_EFFECT: u16 = 22;
 
 /// `RoomActionEffects.Request`: эффект, высота и число для цифр золота.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoomActionEffect {
     pub effect_id: u16,
     pub height: f32,
@@ -92,8 +92,7 @@ mod tests {
         let mut event = GameEvent::new(event_type);
         event.subject_kind = Some(ThingFlag::Room);
         event.subject_id = 1;
-        event.at_tile((3, 4));
-        event
+        event.at_tile((3, 4))
     }
 
     #[test]
