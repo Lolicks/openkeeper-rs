@@ -27,7 +27,7 @@ use crate::navigation::{Navigable, NavigationAgent, PathFinder, Point};
 // `mod possessed;` отсюда, оставив `pub use possessed::{PossessedMovement, TILE_WIDTH};`.
 #[path = "possessed.rs"]
 mod possessed;
-pub use possessed::PossessedMovement;
+pub use possessed::{PossessedMovement, TILE_WIDTH};
 
 // Аналогично `possessed` выше: `world/creature_spells.rs` объявлен здесь,
 // потому что `world.rs` принадлежит другому агенту. При переносе
