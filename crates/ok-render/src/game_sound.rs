@@ -243,9 +243,11 @@ impl GameSoundPlayer {
         let category = terrain_category(world, kwd, x, y)
             .or_else(|| category(kwd, event.subject_kind, event.subject_id));
         if let Some(category) = category {
+            let in_water = world.is_water(kwd, x, y);
             audio.play_footstep(
                 &category,
                 Footstep::A,
+                in_water,
                 Some(Position::new(f32::from(x), f32::from(y))),
             );
         }

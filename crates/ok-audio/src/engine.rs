@@ -52,10 +52,12 @@ enum Command {
         path: PathBuf,
         reply: SyncSender<SoundHandle>,
     },
-    /// Шаг существа: событие 0x314/0x315 категории `category`.
+    /// Шаг существа: событие 0x314/0x315 (в воде 0x337/0x338) категории
+    /// `category`.
     Footstep {
         category: Arc<str>,
         step: Footstep,
+        in_water: bool,
         pos: Option<Position>,
         reply: SyncSender<SoundHandle>,
     },
@@ -162,6 +164,7 @@ impl AudioEngine {
         &self,
         category: &str,
         step: Footstep,
+        in_water: bool,
         pos: Option<Position>,
     ) -> SoundHandle {
         let now_ms = self.footstep_clock.elapsed().as_millis() as u64;
@@ -176,6 +179,7 @@ impl AudioEngine {
         self.request(|reply| Command::Footstep {
             category: Arc::from(category),
             step,
+            in_water,
             pos,
             reply,
         })
@@ -435,13 +439,14 @@ impl EngineState {
             Command::Footstep {
                 category,
                 step,
+                in_water,
                 pos,
                 reply,
             } => {
                 if self.paused {
                     let _ = reply.send(SoundHandle::NONE);
                 } else {
-                    match self.bank.resolve(&category, step.event(), -1) {
+                    match self.bank.resolve(&category, step.event_in_water(in_water), -1) {
                         Some(clip) => {
                             let _ = self.start_clip(category, clip, pos, reply);
                         }

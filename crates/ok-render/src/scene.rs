@@ -7368,6 +7368,38 @@ impl App {
             });
             if !paused {
                 views.advance(world, &self.kwd, dt);
+                // `CreatureViewControl.playFootsteps`: шаг на отметке анимации
+                // ходьбы/бега, общий бюджет в `AudioEngine::play_footstep`.
+                if let Some(audio) = &self.audio {
+                    let steps: Vec<(WorldCreatureId, ok_audio::Footstep, [f32; 2])> = world
+                        .creatures()
+                        .filter_map(|(id, creature)| {
+                            let step = views.footstep(id, creature, &self.kwd)?;
+                            Some((id, step, creature.pose.position))
+                        })
+                        .collect();
+                    for (id, step, position) in steps {
+                        let in_water = ok_game::movement::position_tile([position[0], position[1]])
+                            .is_some_and(|(x, y)| world.is_water(&self.kwd, x, y));
+                        let category = world
+                            .creature(id)
+                            .and_then(|creature| {
+                                self.kwd.creatures.as_ref()?.get(&creature.creature_id)
+                            })
+                            .map(|definition| definition.sound_category.clone())
+                            .unwrap_or_default();
+                        if category.is_empty() {
+                            continue;
+                        }
+                        // В воде звучит всплеск вместо шага (`getEvent`).
+                        audio.play_footstep(
+                            &category,
+                            step,
+                            in_water,
+                            Some(ok_audio::Position::new(position[0], position[1])),
+                        );
+                    }
+                }
             }
             tiles_changed = !world.drain_dirty_tiles().is_empty();
         }

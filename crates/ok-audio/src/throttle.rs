@@ -162,7 +162,8 @@ impl FootstepThrottle {
     }
 }
 
-/// Какой шаг (`FootstepSounds.STEP_A`/`STEP_B`) играть.
+/// Какой шаг (`FootstepSounds.STEP_A`/`STEP_B`) играть; в воде шаг
+/// заменяется всплеском (`WADING_A`/`WADING_B`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Footstep {
     A,
@@ -174,11 +175,27 @@ impl Footstep {
     pub const STEP_A: u32 = 0x314;
     /// `FootstepSounds.STEP_B`.
     pub const STEP_B: u32 = 0x315;
+    /// `FootstepSounds.WADING_A`.
+    pub const WADING_A: u32 = 0x337;
+    /// `FootstepSounds.WADING_B`.
+    pub const WADING_B: u32 = 0x338;
 
     pub fn event(self) -> u32 {
         match self {
             Footstep::A => Self::STEP_A,
             Footstep::B => Self::STEP_B,
+        }
+    }
+
+    /// `FootstepSounds.getEvent(step, inWater)`: событие шага, в воде —
+    /// всплеск.
+    pub fn event_in_water(self, in_water: bool) -> u32 {
+        if !in_water {
+            return self.event();
+        }
+        match self {
+            Footstep::A => Self::WADING_A,
+            Footstep::B => Self::WADING_B,
         }
     }
 }

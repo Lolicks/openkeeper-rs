@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 
 use ok_assets::kwd::art::{art_resource_flag, ArtResource, ArtResourceData};
+use ok_audio::Footstep;
 use ok_assets::kwd::creatures::animation_type as animation;
 use ok_assets::kwd::KwdFile;
 use ok_game::world::{
@@ -29,6 +30,9 @@ pub(crate) struct CreatureViews(HashMap<WorldCreatureId, CreatureView>);
 struct CreatureView {
     animation: u8,
     clip_time: f64,
+    /// Время клипа в прошлом кадре (кадры клипа): шаги ищут пересечённые
+    /// отметки между двумя значениями (`FootstepSounds.getStep`).
+    previous_clip_time: f64,
     last_position: [f32; 2],
     /// `CreatureViewControl.isStopAnimation`: работа/ходьба/рука повторяются.
     repeat: bool,
@@ -83,6 +87,7 @@ impl CreatureViews {
             let view = self.0.entry(id).or_insert(CreatureView {
                 animation,
                 clip_time: 0.0,
+                previous_clip_time: -1.0,
                 last_position: creature.pose.position,
                 repeat,
                 hidden_in_world: hidden,
@@ -158,8 +163,68 @@ impl CreatureViews {
                 1.0
             };
             view.last_position = position;
+            view.previous_clip_time = view.clip_time;
             view.clip_time += f64::from(dt * speed);
         }
+    }
+
+    /// Шаг анимации этого кадра (`FootstepSounds.getStep`): какие отметки
+    /// (кадры) анимации пересеклись между прошлым и текущим временем клипа.
+    /// `Footstep::A`/`B`, `None` без шага. Только для анимаций с отметками
+    /// (`getMarkSlot`: WALK/RUN/RECOIL_FORWARDS/ANGRY/BACK_OFF), пока
+    /// существо видно и не в руке.
+    pub(crate) fn footstep(&self, id: WorldCreatureId, creature: &WorldCreature, kwd: &KwdFile) -> Option<Footstep> {
+        let view = self.0.get(&id)?;
+        if hidden_in_world(creature) {
+            return None;
+        }
+        let def = kwd.creatures.as_ref()?.get(&creature.creature_id)?;
+        let slot = match view.animation {
+            animation::WALK => 1,
+            animation::RUN => 2,
+            animation::RECOIL_FORWARDS => 4,
+            animation::ANGRY => 9,
+            animation::BACK_OFF => 38,
+            _ => return None,
+        };
+        let frames = def.footstep_frames.get(slot)?;
+        if frames.left == 0 && frames.right == 0 {
+            return None;
+        }
+        let marks = [frames.left, if frames.right != 0 { frames.right } else { frames.left }];
+        let previous = view.previous_clip_time;
+        if previous < 0.0 {
+            return None;
+        }
+        let current = view.clip_time;
+        let length = animation_seconds(kwd, creature.creature_id, view.animation) * CLIP_FPS;
+        if length <= 0.0 || current == previous {
+            return None;
+        }
+        let delta = current - previous;
+        let crossed = |from: f64, to: f64| {
+            marks.iter().any(|&mark| {
+                let time = f64::from(mark);
+                time > from && time <= to
+            })
+        };
+        const FRAME_DURATION: f64 = 1.0 / 30.0;
+        if (delta as f32).abs() < length / 2.0 {
+            // Обычное движение, вперёд и назад.
+            return crossed(previous.min(current), previous.max(current)).then_some(Footstep::A);
+        }
+        if delta < 0.0 {
+            // Цикл перемотался вперёд.
+            if crossed(previous, f64::from(length)) {
+                return Some(Footstep::A);
+            }
+            return crossed(-FRAME_DURATION, current).then_some(Footstep::B);
+        }
+        // Цикл перемотался назад.
+        if crossed(-FRAME_DURATION, previous) {
+            return Some(Footstep::A);
+        }
+        crossed(current, f64::from(length)).then_some(Footstep::B)
     }
 
     pub(crate) fn mesh(
