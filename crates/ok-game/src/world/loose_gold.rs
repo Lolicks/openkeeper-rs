@@ -8,6 +8,7 @@ use super::{World, WorldCreatureId, WorldObject, WorldObjectId, FLOOR_HEIGHT, NE
 use crate::keeper::KEEPER1_ID;
 use crate::movement::position_tile;
 use crate::navigation::{JavaRandom, Point};
+use crate::world::library::LibraryItem;
 
 const OBJECT_GOLD_ID: u8 = 1;
 
@@ -61,15 +62,15 @@ impl World {
 
         // `LooseObjectSystem`: книги/артефакты без `Stored` кладутся в
         // `RoomSpellBookControl`/`RoomSpecialControl` библиотеки под ними.
-        let library_items: Vec<(WorldObjectId, Point)> = self
+        let library_items: Vec<(WorldObjectId, Point, bool)> = self
             .objects()
             .filter_map(|(id, object)| {
-                object.library_item?;
+                let item = object.library_item?;
                 let point = position_tile([object.position[0], object.position[2]])?;
-                Some((id, point))
+                Some((id, point, item == LibraryItem::Special))
             })
             .collect();
-        for (id, point) in library_items {
+        for (id, point, object_is_special) in library_items {
             // Java LooseObjectSystem.java:104-110: на земле GOOD/NEUTRAL
             // не-золотые предметы не подбираются.
             let Some(tile) = self.tile(point.0, point.1) else { continue };
@@ -79,7 +80,15 @@ impl World {
             let Some(room) = tile.room_id else { continue };
             // `hasObjectControl(SPELL_BOOK/SPECIAL) && !isFullCapacity()`.
             let Some(storage) = self.libraries.get(&room) else { continue };
-            if storage.used_capacity() >= storage.max_capacity() {
+            // `hasObjectControl(SPELL_BOOK/SPECIAL) && !isFullCapacity()`:
+            // у книг и спецпредметов свои счётчики на общих полках.
+            let is_special = object_is_special;
+            let used = if is_special {
+                storage.used_special_capacity()
+            } else {
+                storage.used_capacity()
+            };
+            if used >= storage.max_capacity() {
                 continue;
             }
             self.store_library_item(room, id, Some(point));

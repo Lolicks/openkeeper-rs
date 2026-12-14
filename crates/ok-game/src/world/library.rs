@@ -9,7 +9,7 @@
 //!
 //! Оригинал: Copyright (C) 2014-2026 OpenKeeper, GPL-3.0-or-later.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{World, WorldObject, WorldObjectId, FLOOR_HEIGHT};
 use crate::navigation::Point;
@@ -39,6 +39,9 @@ pub struct LibraryStorage {
     /// Хранимые предметы по тайлу напольной мебели (не более
     /// `ITEMS_PER_SHELF` на тайл, книги и артефакты вместе).
     slots: BTreeMap<Point, Vec<WorldObjectId>>,
+    /// Спецпредметы среди хранимых (`RoomSpecialControl`): в Java у них
+    /// отдельный счётчик вместимости, но те же полки.
+    special_objects: BTreeSet<WorldObjectId>,
     wall_furniture: Vec<(Point, WorldObjectId)>,
     /// Замороженная при регистрации (`register_library_room`) вместимость
     /// исследователей: `Storage.maxCapacity` контроллера в Java считается
@@ -47,12 +50,22 @@ pub struct LibraryStorage {
 }
 
 impl LibraryStorage {
+    /// `AbstractLibraryStorageControl.getMaxCapacity`: по два места на тайл
+    /// мебели у книг и у спецпредметов; библиотека показывает место на
+    /// полках (`hasShelves` -> `SPELL_BOOK`), поэтому эта вместимость.
     pub fn max_capacity(&self) -> usize {
         self.furniture.len() * ITEMS_PER_SHELF
     }
 
+    /// `AbstractLibraryStorageControl.getCurrentCapacity`: книги и
+    /// спецпредметы на общих полках.
     pub fn used_capacity(&self) -> usize {
         self.slots.values().map(|items| items.len()).sum()
+    }
+
+    /// `RoomSpecialControl.getCurrentCapacity`: столько же спецпредметов.
+    pub fn used_special_capacity(&self) -> usize {
+        self.special_objects.len()
     }
 
     /// В Java учитывается и настенная мебель, но только при подсчёте рабочих мест.
@@ -96,6 +109,11 @@ impl LibraryStorage {
 
     pub fn stored_objects(&self) -> impl Iterator<Item = WorldObjectId> + '_ {
         self.slots.values().flat_map(|items| items.iter().copied())
+    }
+
+    /// Спецпредметы стоят на тех же полках, у них отдельный счётчик.
+    pub fn special_objects(&self) -> impl Iterator<Item = WorldObjectId> + '_ {
+        self.special_objects.iter().copied()
     }
 
     /// Индекс напольной мебели (порядок создания) со свободным местом —
@@ -147,6 +165,12 @@ impl LibraryStorage {
         let items = self.slots.entry(tile).or_default();
         debug_assert!(items.len() < ITEMS_PER_SHELF);
         items.push(id);
+        if objects[id.0]
+            .as_ref()
+            .is_some_and(|object| object.library_item == Some(LibraryItem::Special))
+        {
+            self.special_objects.insert(id);
+        }
         objects[id.0].as_mut().expect("object to store").owner_id = owner_id;
         for (index, &item) in items.iter().enumerate() {
             let offset = match (items.len(), index) {
@@ -213,6 +237,7 @@ impl World {
         for items in storage.slots.values_mut() {
             if let Some(index) = items.iter().position(|&item| item == id) {
                 items.remove(index);
+                storage.special_objects.remove(&id);
                 self.lower_library_item(id);
                 return true;
             }
@@ -231,6 +256,9 @@ impl World {
         };
         let (_, furniture) = storage.furniture.remove(index);
         let items = storage.slots.remove(&tile).unwrap_or_default();
+        for id in &items {
+            storage.special_objects.remove(id);
+        }
         self.objects[furniture.0] = None;
         for id in items {
             self.lower_library_item(id);
