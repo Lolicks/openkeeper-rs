@@ -5,6 +5,11 @@
 //! предусмотрен трейт-бэкенд (см. `renderer`).
 //!
 //! Порт: `toniarts.openkeeper.view.*` (этап 1 — карта тайлами).
+//!
+//! Окно, ввод и D3D9 живут только на Windows. На других платформах
+//! проверяются платформо-независимые части (логика вида, HUD, меню), а
+//! неиспользуемые Windows-функции не считаются мёртвым кодом.
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
 pub mod ceiling;
 pub mod campaign;
