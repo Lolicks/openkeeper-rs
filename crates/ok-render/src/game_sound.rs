@@ -454,7 +454,10 @@ fn weapon_category(attack_type: u8) -> Option<&'static str> {
 /// `CombatSounds.getMeleeImpactEvent`: импакт по материалу жертвы, -1 без
 /// звука.
 fn melee_impact(material: Option<Material>) -> i32 {
-    match material? {
+    let Some(material) = material else {
+        return -1;
+    };
+    match material {
         Material::Flesh => 0x114,
         Material::Rock => 0x1BC,
         Material::Wood => 0x113,
