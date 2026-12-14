@@ -71,6 +71,10 @@ const MENTOR_CASIN001: u32 = 366;
 const MENTOR_TEMPL001: u32 = 400;
 /// `MentorType.MISC075`: жертва без рецепта.
 const MENTOR_MISC075: u32 = 1344;
+/// `MentorType.MISC054`: знамя призыва недостижимо.
+const MENTOR_MISC054: u32 = 1323;
+/// `MentorType.MISC077`: сработала тревога (Alarm Trap).
+const MENTOR_MISC077: u32 = 1346;
 
 // `GlobalCategory`
 const HAND: &str = "HAND";
@@ -426,6 +430,26 @@ fn sounds_for(event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
         }
         GameEventType::ShotLaunch => {
             add(&mut sounds, subject, SHOT_LAUNCH, position);
+        }
+        // Бесы из портала/заклинания: звук выстрела категории создания беса.
+        GameEventType::ImpsCreated => {
+            let category = kwd.keeper_spells.as_ref().and_then(|spells| {
+                spells
+                    .values()
+                    .find(|spell| {
+                        spell.flags & ok_assets::kwd::catalog2::keeper_spell_flag::CREATE_WORKER
+                            != 0
+                    })
+                    .map(|spell| spell.sound_category.clone())
+            });
+            add(&mut sounds, category, SHOT_LAUNCH, position);
+        }
+        // Слова ментора: знамя недостижимо и тревога ловушки.
+        GameEventType::CallToArmsUnreachable => {
+            sounds.push(EventSound::Speech(MENTOR_MISC054));
+        }
+        GameEventType::AlarmRaised => {
+            sounds.push(EventSound::Speech(MENTOR_MISC077));
         }
         // Потайловые события комнат: укладка и постройка тайла.
         GameEventType::RoomTilesLaid => {
