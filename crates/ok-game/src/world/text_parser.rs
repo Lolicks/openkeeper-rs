@@ -301,6 +301,9 @@ pub fn creature_task_text_id(task: CreatureTaskKind, tile_gold: i32) -> Option<u
 
 /// `CreatureViewControl.getTooltip`: свои существа, герои и нейтралы
 /// имеют подсказку, чужие существа других хранителей — пустую строку.
+/// Ещё не подключено к подсказке окна: парсер текста вызывается рендером
+/// только когда наведение будет перенесено целиком (см. `docs/port-gap.md`).
+#[allow(dead_code)]
 pub fn creature_tooltip_text_id(owner_id: u8, player_id: u8) -> Option<u16> {
     if owner_id == player_id {
         Some(2841)
@@ -315,6 +318,7 @@ pub fn creature_tooltip_text_id(owner_id: u8, player_id: u8) -> Option<u16> {
 
 /// `ObjectViewControl.getTooltipKey`: id текста подсказки объекта
 /// (`None` — своей подсказки нет, у кроватей и мебели).
+#[allow(dead_code)] // См. [`creature_tooltip_text_id`].
 pub fn object_tooltip_text_id(object_id: u8, gold_type: bool, tooltip_string_id: u16) -> Option<u16> {
     if gold_type {
         // Кучи золота: отдельная (1) и комнатная.
