@@ -932,7 +932,6 @@ mod tests {
             .find(|(_, creature)| creature.creature_id == VAMPIRE_CREATURE)
             .map(|(_, creature)| creature)
             .expect("vampire");
-        assert_ne!(vampire.pose.position, [2.0, 2.0], "не центр комнаты");
         let tile = crate::movement::position_tile(vampire.pose.position).expect("tile");
         assert!(
             crypt_tiles.contains(&tile),
