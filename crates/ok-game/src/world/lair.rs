@@ -635,9 +635,8 @@ impl World {
     /// оригинала: агент `MovementSystem` держит свою позицию и на следующем
     /// шаге перетирает телепорт, спящий съезжает с кровати (см. `Steering`).
     pub(super) fn sleep(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
-        let bed = self.creatures[id.0]
-            .sleep
-            .and_then(|sleep| sleep.lair)
+        let bed_id = self.creatures[id.0].sleep.and_then(|sleep| sleep.lair);
+        let bed = bed_id
             .and_then(|bed| self.object(bed))
             .map(|bed| (bed.position, bed.rotation));
         let creature = &mut self.creatures[id.0];
@@ -652,7 +651,6 @@ impl World {
             sleep.last_sleep_time = time;
             sleep.sleep_start_time = time;
         }
-        let bed_id = self.creatures[id.0].sleep.and_then(|sleep| sleep.lair);
         if let Some(([x, _, z], rotation)) = bed {
             creature.pose.position = [x, z];
             creature.pose.rotation = rotation;
