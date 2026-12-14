@@ -6692,6 +6692,36 @@ impl App {
             }
             return;
         }
+        // Режимы руки (`InteractionState.type`): заклинание творится кликом,
+        // дверь и ловушка ставятся по валидному тайлу
+        // (`onLeftMouseButtonPressed` в PlayerInteractionState).
+        if state == ElementState::Pressed {
+            match self.interaction_kind {
+                InteractionKind::Spell => {
+                    self.cast_selected_keeper_spell();
+                    return;
+                }
+                InteractionKind::Door => {
+                    let door_id = u8::try_from(self.interaction_item).unwrap_or(0);
+                    if let Some(point) = self.to_world_point_at_cursor() {
+                        if let Some(world) = &mut self.world {
+                            world.place_door(&self.kwd, door_id, point, LOCAL_PLAYER);
+                        }
+                    }
+                    return;
+                }
+                InteractionKind::Trap => {
+                    let trap_id = u8::try_from(self.interaction_item).unwrap_or(0);
+                    if let Some(point) = self.to_world_point_at_cursor() {
+                        if let Some(world) = &mut self.world {
+                            world.place_trap(&self.kwd, trap_id, point, LOCAL_PLAYER);
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         match state {
             ElementState::Pressed => {
                 // Оригинальный HUD рисуется поверх мира: сначала Nifty-клик.
@@ -6889,6 +6919,58 @@ impl App {
         self.static_scene = None;
         self.scene = None;
         true
+    }
+
+    /// Тайл мира под курсором (для установки дверей и ловушек).
+    fn to_world_point_at_cursor(&self) -> Option<(i32, i32)> {
+        let point = self.pointed_tile()?;
+        let world = self.world.as_ref()?;
+        let (x, y) = map_point(world, point)?;
+        Some((i32::from(x), i32::from(y)))
+    }
+
+    /// Порт `castSpell` с проверкой `canCastSpell`: наведённое существо как
+    /// цель, позиция курсора как точка выстрела.
+    fn cast_selected_keeper_spell(&mut self) {
+        let spell_id = i16::try_from(self.interaction_item).unwrap_or(0);
+        let Some(pick) = self.pointed_pick() else { return };
+        let target = match self.hovered_entity() {
+            Some(HoverTarget::Creature(id)) => {
+                let Some(world) = self.world.as_ref() else { return };
+                let Some(creature) = world.creature(id) else { return };
+                let def = self
+                    .kwd
+                    .creatures
+                    .as_ref()
+                    .and_then(|defs| defs.get(&creature.creature_id));
+                ok_game::world::KeeperSpellTarget {
+                    creature: true,
+                    owner_id: Some(i16::from(creature.control_id())),
+                    chicken: creature.ai_state == Some(ok_game::world::AiState::Chicken),
+                    horny: def.is_some_and(|def| {
+                        def.has_flag(ok_assets::kwd::creatures::creature_flag::IS_HORNY)
+                    }),
+                    tile: ok_game::movement::position_tile(creature.pose.position),
+                    creature_id: Some(id),
+                }
+            }
+            _ => ok_game::world::KeeperSpellTarget::default(),
+        };
+        let position = [pick.position[0], pick.position[2]];
+        let now = self
+            .world
+            .as_ref()
+            .map_or(0.0, |world| world.game_time());
+        if let Some(world) = &mut self.world {
+            world.cast_keeper_spell_at_position(
+                &self.kwd,
+                LOCAL_PLAYER,
+                spell_id,
+                target,
+                position,
+                now,
+            );
+        }
     }
 
     /// Порт `PlayerInteractionState.onLeftMouseButtonReleased` по текущему
