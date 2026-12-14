@@ -1489,7 +1489,6 @@ impl World {
                     // Построено (или больше не строится здесь).
                     if state.current == Some(current) {
                         if !self.ai_advance_build_tile(state) {
-                            self.ai_finish_built_room(kwd, current);
                             self.set_task(state, KeeperAiTask::Finish);
                             return 0;
                         }
@@ -1517,7 +1516,6 @@ impl World {
                     self.ai_tag(kwd, player_id, state, current, current, tps);
                 }
             } else if !self.ai_advance_build_tile(state) {
-                self.ai_finish_built_room(kwd, current);
                 self.set_task(state, KeeperAiTask::Finish);
                 return 0;
             }
@@ -1599,6 +1597,10 @@ impl World {
             }
         }
         self.load_room(kwd, tile.0, tile.1, None);
+        // `loadRoom` строит контроллер и `construct` сразу (`mergeRoomInstances`
+        // в Java перестраивает объединённую комнату), поэтому мебель и
+        // хранилища регистрируются здесь же, а не отдельной фазой.
+        self.ai_finish_built_room(kwd, tile);
     }
 
     /// Мебель и хранилища свежепостроенной комнаты.

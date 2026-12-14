@@ -239,11 +239,13 @@ impl World {
             tile.owner_id = player_id;
         }
         self.change_terrain(kwd, x, y, room.terrain_id);
-        // `mapController.updateRooms`: loadRoom на построенных тайлах.
+        // `mapController.updateRooms`: loadRoom на построенных тайлах;
+        // новый инстанс сразу получает мебель и хранилища (`construct`) и
+        // регистрацию золота (`addGoldCapacityToPlayer` уже внутри).
         self.load_room(kwd, x, y, None);
-        // `addGoldCapacityToPlayer` для новой комнаты.
         if let Some(room_index) = self.tile(x, y).and_then(|tile| tile.room_id) {
-            self.add_gold_capacity_to_player(kwd, room_index);
+            self.construct_single_room_furniture(kwd, room_index);
+            self.register_built_room(kwd, room_index);
         }
         self.mark_dirty(kwd, x, y);
     }
