@@ -545,8 +545,16 @@ impl World {
             creature.follow_target = None;
             creature.stop_navigation();
         }
+        // `SLEEPING.exit`: `stopRecuperating` возвращает кровать на вид
+        // (`setLairVisible(true)`).
+        let bed = (creature.ai_state == Some(AiState::Sleeping))
+            .then(|| creature.sleep.and_then(|sleep| sleep.lair))
+            .flatten();
         creature.exit_state();
-        creature.ai_state = Some(state);
+        self.creatures[id.0].ai_state = Some(state);
+        if let Some(bed) = bed {
+            self.set_object_visible(bed, true);
+        }
         match state {
             AiState::Idle => self.idle_enter(kwd, id, def, time, rng),
             AiState::Work => self.navigate_to_assigned_task(kwd, id, time, rng),

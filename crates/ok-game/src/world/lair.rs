@@ -652,11 +652,15 @@ impl World {
             sleep.last_sleep_time = time;
             sleep.sleep_start_time = time;
         }
+        let bed_id = self.creatures[id.0].sleep.and_then(|sleep| sleep.lair);
         if let Some(([x, _, z], rotation)) = bed {
             creature.pose.position = [x, z];
             creature.pose.rotation = rotation;
         }
-        // Скрытие кровати (setLairVisible) логики не меняет
+        // Анимация сна содержит кровать: `setLairVisible(false)`.
+        if let Some(bed) = bed_id {
+            self.set_object_visible(bed, false);
+        }
         self.change_state(kwd, id, def, AiState::Sleeping, time, rng);
     }
 

@@ -396,6 +396,7 @@ impl World {
         let Some(object) = self.objects.get_mut(id.0).and_then(Option::take) else {
             return;
         };
+        self.hidden_objects.remove(&id);
         if let Some(point) = position_tile([object.position[0], object.position[2]]) {
             if object.loose_gold.is_some() {
                 if let Some(piles) = self.loose_gold.get_mut(&point) {

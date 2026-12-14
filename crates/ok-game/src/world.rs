@@ -826,6 +826,10 @@ pub struct World {
     /// Комнаты по id инстанса.
     pub rooms: Vec<RoomInstance>,
     objects: Vec<Option<WorldObject>>,
+    /// Порт `ObjectViewState.visible == false`: объект есть в мире, но не
+    /// рисуется (кровать скрыта, пока на ней спит её существо,
+    /// `CreatureController.setLairVisible`).
+    hidden_objects: std::collections::HashSet<WorldObjectId>,
     loose_gold: BTreeMap<crate::navigation::Point, Vec<WorldObjectId>>,
     gold_lookup_limit: usize,
     libraries: BTreeMap<u32, LibraryStorage>,
@@ -1081,6 +1085,7 @@ impl World {
             object_attackers: BTreeMap::new(),
             rooms: Vec::new(),
             objects: Vec::new(),
+            hidden_objects: std::collections::HashSet::new(),
             loose_gold: BTreeMap::new(),
             gold_lookup_limit: 0,
             libraries: BTreeMap::new(),
@@ -3476,13 +3481,35 @@ impl World {
     }
 
     /// Объекты на видимых тайлах — для рендер-запросов. Без тумана — все.
+    /// Скрытые (`hidden_objects`) не рисуются.
     pub fn visible_objects(&self) -> impl Iterator<Item = (WorldObjectId, &WorldObject)> + '_ {
-        self.objects().filter(|(_, object)| {
-            match crate::movement::position_tile([object.position[0], object.position[2]]) {
-                Some((x, y)) => self.is_visible(x, y),
-                None => self.fog.is_none(),
-            }
-        })
+        self.objects()
+            .filter(|(id, _)| !self.hidden_objects.contains(id))
+            .filter(|(_, object)| {
+                match crate::movement::position_tile([object.position[0], object.position[2]]) {
+                    Some((x, y)) => self.is_visible(x, y),
+                    None => self.fog.is_none(),
+                }
+            })
+    }
+
+    /// `ObjectViewState.visible` объекта (`setLairVisible`).
+    pub fn object_visible(&self, id: WorldObjectId) -> bool {
+        !self.hidden_objects.contains(&id)
+    }
+
+    /// `CreatureController.setLairVisible`: спрятать/показать кровать.
+    /// Кровать героев (`OBJECT_HERO_BED_ID`) не скрывается никогда.
+    pub fn set_object_visible(&mut self, id: WorldObjectId, visible: bool) {
+        const OBJECT_HERO_BED_ID: u8 = 6;
+        if self.object(id).is_none_or(|object| object.object_id == OBJECT_HERO_BED_ID) {
+            return;
+        }
+        if visible {
+            self.hidden_objects.remove(&id);
+        } else {
+            self.hidden_objects.insert(id);
+        }
     }
 
     /// Существа на видимых тайлах; убранные и несомые рукой не рисуются.
