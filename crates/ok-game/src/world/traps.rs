@@ -240,7 +240,14 @@ impl World {
         if definition.shot_type_id == 0 {
             return;
         }
-        let target = self.trap_find_target(kwd, &trap, definition);
+        // `isTriggeredByTriggerTrap`: не-TRIGGER ловушка рядом с чужой
+        // взведённой TRIGGER-ловушкой своего владельца не ищет цель сама,
+        // её взводит волна триггера.
+        let target = if self.is_triggered_by_trigger_trap(kwd, &trap, definition) {
+            None
+        } else {
+            self.trap_find_target(kwd, &trap, definition)
+        };
         let Some(target) = target else {
             // Потеря жертвы начинает заряд заново.
             if self.traps[index].charge_start_time.is_some() {
@@ -333,6 +340,29 @@ impl World {
 
     /// `TrapSystem.findTarget` по `TriggerType`. Волны Trigger-ловушек и
     /// захват триггера соседней Trigger-ловушкой не перенесены.
+    /// `isTriggeredByTriggerTrap`: соседний тайл (4 стороны) занят
+    /// взведённой ловушкой типа TRIGGER того же владельца.
+    fn is_triggered_by_trigger_trap(&self, kwd: &KwdFile, trap: &WorldTrap, definition: &Trap) -> bool {
+        if definition.parsed_trigger_type() == Some(TrapTriggerType::Trigger) {
+            return false;
+        }
+        let Some(point) = trap.point else { return false };
+        [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)].into_iter().any(|(dx, dy)| {
+            let (Ok(x), Ok(y)) = (
+                u16::try_from(i32::from(point.0) + dx),
+                u16::try_from(i32::from(point.1) + dy),
+            ) else {
+                return false;
+            };
+            self.traps.iter().any(|other| {
+                other.point == Some((x, y))
+                    && other.owner_id == trap.owner_id
+                    && !other.blueprint
+                    && kwd.traps.as_ref().and_then(|traps| traps.get(&other.trap_id)).is_some_and(|def| def.parsed_trigger_type() == Some(TrapTriggerType::Trigger))
+            })
+        })
+    }
+
     fn trap_find_target(
         &self,
         kwd: &KwdFile,
