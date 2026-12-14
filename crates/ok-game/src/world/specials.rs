@@ -276,6 +276,9 @@ impl World {
                     tile.health = i32::from(new_terrain.starting_health);
                 }
             }
+            // `alterTerrain` -> `changeTerrain` -> `updateRoomWalls`: смена
+            // террейна пересчитывает стены комнат рядом.
+            self.mark_dirty(kwd, x, y);
         }
     }
 
