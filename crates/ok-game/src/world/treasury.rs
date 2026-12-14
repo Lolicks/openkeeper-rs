@@ -904,6 +904,7 @@ mod tests {
             additional_mesh: None,
             library_item: None,
             loose_gold: Some(amount),
+            loose_gold_max: None,
             health: None,
             damage: 0,
             regeneration: 0,

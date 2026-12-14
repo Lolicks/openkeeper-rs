@@ -418,6 +418,7 @@ mod tests {
             additional_mesh: None,
             library_item: Some(LibraryItem::SpellBook { kind, id }),
             loose_gold: None,
+            loose_gold_max: None,
             health: None,
             damage: 0,
             regeneration: 0,

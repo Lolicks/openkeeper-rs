@@ -369,6 +369,7 @@ impl World {
             rotation: 0.0,
             additional_mesh: None,
             loose_gold: None,
+            loose_gold_max: None,
             // Каталога под рукой нет; у книги заклинаний `hp` в оригинале 0.
             health: None,
             damage: 0,

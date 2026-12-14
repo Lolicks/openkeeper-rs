@@ -1821,6 +1821,7 @@ mod tests {
             additional_mesh: None,
             library_item: None,
             loose_gold: None,
+            loose_gold_max: None,
             health: Some(crate::movement::Health { current: health, maximum: health }),
             damage: 0,
             regeneration: 0,

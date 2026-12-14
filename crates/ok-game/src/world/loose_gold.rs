@@ -202,6 +202,7 @@ impl World {
                 additional_mesh: None,
                 library_item: None,
                 loose_gold: Some(each),
+                loose_gold_max: None,
                 health: super::object_health(kwd, OBJECT_GOLD_ID),
                 damage: 0,
                 regeneration: super::object_regeneration(kwd, OBJECT_GOLD_ID),
@@ -233,18 +234,26 @@ impl World {
             let gold = self.objects[pile.0].as_mut().unwrap().loose_gold.as_mut().unwrap();
             *gold += loose;
         } else {
+            // `ObjectsController.addLooseGold`: смещение в тайле от
+            // `Utils.getRandom().nextFloat(TILE_WIDTH) - TILE_WIDTH / 2`.
+            // У Java здесь общий незасеянный `java.util.Random`, поэтому
+            // смещение эстетическое; в порте его даёт RNG вызывающего.
+            let max_gold = self.level_variable(MiscType::MaxGoldPileOutsideTreasury.value());
             self.push_object(WorldObject {
                 object_id: OBJECT_GOLD_ID,
                 owner_id: NEUTRAL_PLAYER_ID,
                 position: [
-                    f32::from(point.0) + rng.next_float() - 0.5,
+                    f32::from(point.0) + rng.next_float() * TILE_WIDTH - TILE_WIDTH / 2.0,
                     FLOOR_HEIGHT,
-                    f32::from(point.1) + rng.next_float() - 0.5,
+                    f32::from(point.1) + rng.next_float() * TILE_WIDTH - TILE_WIDTH / 2.0,
                 ],
                 rotation: 0.0,
                 additional_mesh: None,
                 library_item: None,
                 loose_gold: Some(loose),
+                loose_gold_max: None,
+                // `Gold(money, maxMoney)`: предел кучи вне Сокровищницы.
+                loose_gold_max: Some(max_gold),
                 health: super::object_health(kwd, OBJECT_GOLD_ID),
                 damage: 0,
                 regeneration: super::object_regeneration(kwd, OBJECT_GOLD_ID),
@@ -348,6 +357,7 @@ mod tests {
             additional_mesh: None,
             library_item: None,
             loose_gold: Some(amount),
+            loose_gold_max: None,
             health: None,
             damage: 0,
             regeneration: 0,

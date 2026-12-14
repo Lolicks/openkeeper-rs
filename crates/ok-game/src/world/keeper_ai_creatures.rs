@@ -245,6 +245,7 @@ impl World {
                     additional_mesh: None,
                     library_item: None,
                     loose_gold: Some(paid),
+                    loose_gold_max: None,
                     health: super::object_health(kwd, super::OBJECT_GOLD_ID),
                     damage: 0,
                     regeneration: super::object_regeneration(

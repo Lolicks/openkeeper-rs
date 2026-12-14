@@ -742,6 +742,7 @@ impl World {
                 additional_mesh: None,
                 library_item: None,
                 loose_gold: None,
+                loose_gold_max: None,
                 health: super::object_health(kwd, order.crate_object_id),
                 damage: 0,
                 regeneration: super::object_regeneration(kwd, order.crate_object_id),

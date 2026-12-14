@@ -1804,6 +1804,7 @@ mod tests {
             additional_mesh: None,
             library_item: None,
             loose_gold: None,
+            loose_gold_max: None,
             health: Some(crate::movement::Health {
                 current: 100,
                 maximum: 100,
@@ -2084,6 +2085,7 @@ mod tests {
                 id: 1,
             }),
             loose_gold: None,
+            loose_gold_max: None,
             health: None,
             damage: 0,
             regeneration: 0,
@@ -2132,6 +2134,7 @@ mod tests {
             additional_mesh: None,
             library_item: None,
             loose_gold: None,
+            loose_gold_max: None,
             health: None,
             damage: 0,
             regeneration: 0,
@@ -2255,6 +2258,7 @@ mod tests {
             additional_mesh: None,
             library_item: None,
             loose_gold: None,
+            loose_gold_max: None,
             health: Some(crate::movement::Health {
                 current: 100,
                 maximum: 100,
@@ -2612,6 +2616,7 @@ mod tests {
             additional_mesh: None,
             library_item: None,
             loose_gold: None,
+            loose_gold_max: None,
             health: Some(crate::movement::Health {
                 current: 100,
                 maximum: 100,

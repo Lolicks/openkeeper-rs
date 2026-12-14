@@ -303,6 +303,7 @@ impl World {
             additional_mesh: None,
             library_item: None,
             loose_gold: None,
+            loose_gold_max: None,
             health: super::object_health(kwd, OBJECT_PORTAL_GEM_ID),
             damage: 0,
             regeneration: super::object_regeneration(kwd, OBJECT_PORTAL_GEM_ID),

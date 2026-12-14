@@ -328,6 +328,7 @@ impl World {
                         // инертна; Rust-библиотечной сущности не создаём.
                         library_item: None,
                         loose_gold: gold.then_some(shot.shot_data2),
+                        loose_gold_max: None,
                         health: super::object_health(kwd, object_id),
                         damage: 0,
                         regeneration: super::object_regeneration(kwd, object_id),
