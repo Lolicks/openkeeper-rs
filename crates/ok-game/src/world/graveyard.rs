@@ -418,7 +418,9 @@ impl World {
         let center = room.center();
         let crypts = self.crypt_positions(room);
         let location = if crypts.is_empty() {
-            let (x, y) = center?;
+            let Some((x, y)) = center else {
+                return;
+            };
             [x as f32, y as f32]
         } else if crypts.len() == 1 {
             crypts[0]
