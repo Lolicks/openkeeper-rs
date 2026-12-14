@@ -20,7 +20,7 @@ use ok_assets::kwd::creatures::creature_flag;
 use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::KwdFile;
 
-use super::{World, WorldCreatureId, NEUTRAL_PLAYER_ID};
+use super::{World, WorldCreatureId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
 use crate::movement::position_tile;
 use crate::navigation::Point;
 
@@ -412,7 +412,8 @@ impl World {
                 return false;
             };
             self.traps.iter().any(|other| {
-                other.point == Some((x, y))
+                !other.removed
+                    && other.point == Some((x, y))
                     && other.owner_id == trap.owner_id
                     && !other.blueprint
                     && kwd.traps.as_ref().and_then(|traps| traps.get(&other.trap_id)).is_some_and(|def| def.parsed_trigger_type() == Some(TrapTriggerType::Trigger))
