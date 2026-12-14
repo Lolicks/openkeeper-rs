@@ -372,6 +372,7 @@ mod tests {
             height: 1,
             wave: 0,
             prepared: false,
+            changed: Vec::new(),
         };
         assert_eq!(RoomActionQueue::next_wave(&mut request), vec![(2, 1)]);
         assert_eq!(RoomActionQueue::next_wave(&mut request), vec![(2, 0), (1, 1)]);
@@ -389,6 +390,7 @@ mod tests {
             height: 0,
             wave: 0,
             prepared: false,
+            changed: Vec::new(),
         };
         assert_eq!(RoomActionQueue::next_wave(&mut request), vec![(3, 3)]);
         assert!(request.wave > request.width + request.height);
