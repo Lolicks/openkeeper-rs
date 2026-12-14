@@ -704,7 +704,10 @@ impl World {
             }
             creature.imprisoned = false;
             creature.control_id = creature.owner_id;
-            creature.ai_state = None;
+            // Java `new CreatureAi(gameTime, IDLE, ...)`: состояние сбрасывается
+            // в IDLE, время состояния — текущее игровое.
+            creature.ai_state = Some(crate::world::research_work::AiState::Idle);
+            creature.state_started_at = self.game_time;
             creature.stop_navigation();
         }
     }

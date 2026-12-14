@@ -3088,6 +3088,21 @@ impl World {
                 object.owner_id = player_id;
             }
         }
+        // `AbstractRoomObjectControl.captured` для книг и спецпредметов
+        // библиотеки и ящиков мастерской: новый владелец комнаты получает и
+        // их (`changeEntityOwner(obj, playerId, true)`).
+        let mut stored: Vec<WorldObjectId> = Vec::new();
+        if let Some(storage) = self.libraries.get(&room_index) {
+            stored.extend(storage.stored_objects());
+        }
+        if let Some(storage) = self.workshops.get(&room_index) {
+            stored.extend(storage.crates.iter().map(|krate| krate.object));
+        }
+        for id in stored {
+            if let Some(object) = self.objects.get_mut(id.0).and_then(Option::as_mut) {
+                object.owner_id = player_id;
+            }
+        }
     }
 
     // ---- Туман войны (R3/N9/U23) ----
