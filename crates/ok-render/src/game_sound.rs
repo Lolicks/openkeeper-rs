@@ -54,6 +54,23 @@ const MANUFACTURED: u32 = 0x10F;
 const CREATURE_CLAIM: u32 = 0x10A;
 const CREATURE_REINFORCE: u32 = 0x33D;
 const CREATURE_SULK: u32 = 0xDE;
+const ROOM_LAY_TILE: u32 = 0x2F8;
+const OBJECT_CREATE: u32 = 0xF1;
+const DESTROYED: u32 = 0xF4;
+const ELECTRIC_CHAIR_ZAP: u32 = 0xFB;
+const CREATURE_ELECTROCUTED: u32 = 0x156;
+const CREATURE_TORTURED: u32 = 0xCF;
+const CREATURE_SACRIFICE: u32 = 0xE2;
+const ROOM_CASINO_DISCO_MUSIC: u32 = 0x316;
+const ROOM_CASINO_DISCO_OVER: u32 = 0x33E;
+const FIREWORKS: u32 = 0x344;
+const MENTOR_TORTC004: u32 = 381;
+const MENTOR_TORTC006: u32 = 383;
+const MENTOR_CASIN001: u32 = 366;
+/// `MentorType.TEMPL001`: первая речь рецептов Храма.
+const MENTOR_TEMPL001: u32 = 400;
+/// `MentorType.MISC075`: жертва без рецепта.
+const MENTOR_MISC075: u32 = 1344;
 
 // `GlobalCategory`
 const HAND: &str = "HAND";
@@ -410,6 +427,56 @@ fn sounds_for(event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
         GameEventType::ShotLaunch => {
             add(&mut sounds, subject, SHOT_LAUNCH, position);
         }
+        // Потайловые события комнат: укладка и постройка тайла.
+        GameEventType::RoomTilesLaid => {
+            add(&mut sounds, subject.clone(), ROOM_LAY_TILE, position);
+        }
+        GameEventType::RoomTileBuilt => {
+            add(&mut sounds, subject.clone(), OBJECT_CREATE, position);
+        }
+        GameEventType::TerrainDestroyed => {
+            add(&mut sounds, subject.clone(), DESTROYED, position);
+        }
+        // Пыточная: разряд кресла и крик жертвы, скрип колеса, речи ментора
+        // о переходе на службу.
+        GameEventType::TortureElectrocuted => {
+            add(&mut sounds, subject.clone(), ELECTRIC_CHAIR_ZAP, position);
+            add(
+                &mut sounds,
+                category(kwd, event.target_kind, event.target_id),
+                CREATURE_ELECTROCUTED,
+                position,
+            );
+        }
+        GameEventType::TortureWheel => {
+            add(&mut sounds, subject.clone(), CREATURE_TORTURED, position);
+        }
+        GameEventType::TortureConverted => {
+            sounds.push(EventSound::Speech(MENTOR_TORTC004));
+        }
+        GameEventType::TortureConvertedByEnemy => {
+            sounds.push(EventSound::Speech(MENTOR_TORTC006));
+        }
+        // Храм: существо принесено в жертву, речь ментора о результате.
+        GameEventType::CreatureSacrificed => {
+            add(&mut sounds, subject.clone(), CREATURE_SACRIFICE, position);
+        }
+        GameEventType::SacrificeSpeech => {
+            add_sacrifice_speech(&mut sounds, event.subject_id);
+        }
+        // Казино: джекпот (объявление ментора), диско и фейерверк.
+        GameEventType::CasinoJackpotAnnounced => {
+            sounds.push(EventSound::Speech(MENTOR_CASIN001));
+        }
+        GameEventType::CasinoDiscoEnd => {
+            add(&mut sounds, subject.clone(), ROOM_CASINO_DISCO_OVER, position);
+        }
+        GameEventType::CasinoDiscoStart => {
+            add(&mut sounds, subject.clone(), ROOM_CASINO_DISCO_MUSIC, None);
+        }
+        GameEventType::CasinoFireworks => {
+            add(&mut sounds, Some("EFFECTS".to_string()), FIREWORKS, position);
+        }
         // `addCreatureLeftSpeech`: ментор называет тип ушедшего существа
         // (третья речь настроения, после недовольной и яростной). Гнездовой
         // девы она не касается, как и существа без речи.
@@ -482,6 +549,16 @@ fn special_activation_event(object_id: u8) -> Option<u32> {
         129 => 0x8F,  // LOCATE_HIDDEN_LAND
         _ => return None,
     })
+}
+
+/// `GameEventSounds.addSacrificeSpeech`: 1 — жертва без рецепта, 2..46 —
+/// речи рецептов Храма по порядку.
+fn add_sacrifice_speech(sounds: &mut Vec<EventSound>, speech_id: i32) {
+    if speech_id == 1 {
+        sounds.push(EventSound::Speech(MENTOR_MISC075));
+    } else if (2..=46).contains(&speech_id) {
+        sounds.push(EventSound::Speech(MENTOR_TEMPL001 + speech_id as u32 - 2));
+    }
 }
 
 /// `CombatSounds.getWeaponCategory`: глобальная категория оружия по типу
