@@ -47,9 +47,16 @@
       игрок не может строить/продавать/ставить двери и ловушки в окне игры.
 - [ ] `CarryObjectToStorageTask` (книги/спецпредметы/ящики в комнаты) и
       `FetchObjectTask` не перенесены.
-- [ ] Полноэкранная карта (`FullscreenMap*`) не перенесена.
+- [x] Полноэкранная карта: `MapLayout`/`FullscreenMapState` в
+      `ok-game::fullscreen_map`, открытие по ПКМ на миникарте, закрытие по
+      M/Esc, клик по карте в `scene.rs`.
 - [ ] Подсказки под курсором не показаны в окне (парсеры перенесены,
       наведение/`MapHoverHint` нет).
+- [x] `FlashTileControl`: мигание тайлов AP с временем гаснет по таймеру
+      (`World::add_flash_control`, такт распада).
+- [x] Эффекты постройки/продажи комнат (`RoomActionEffects`): эффект 81 на
+      `ROOM_TILE_BUILT` и цифры выручки на `ROOM_SOLD` (`ok-render::
+      room_action_effects`, `EffectSystem::spawn_gold_value`).
 - [ ] Склепы/точная вместимость Кладбища.
 - [ ] Сеть/мультиплеер (`game/network`) не перенесены (одиночная игра).
 
