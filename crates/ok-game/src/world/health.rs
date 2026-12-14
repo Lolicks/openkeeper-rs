@@ -274,7 +274,7 @@ impl World {
             }
         }
         // HealthSystem обрабатывает и двери: урон из `Damage` и `Regeneration`.
-        self.tick_door_health(elapsed);
+        self.tick_door_health(kwd, elapsed);
         // ...и объекты карты (`ObjectComponent` + `Health`).
         self.tick_object_health(kwd, elapsed);
         // ...и ловушки: уничтоженная удаляется с эффектом смерти.
@@ -725,6 +725,7 @@ impl World {
             // `PlayerEntityViewState`: при переходе в `DEATH_POSE` эффект
             // смерти типа (0 — по умолчанию лужа крови 129).
             const DEFAULT_DEATH_EFFECT_ID: u16 = 129;
+            let [x, z] = creature.pose.position;
             let effect = kwd
                 .creatures
                 .as_ref()
@@ -732,7 +733,6 @@ impl World {
                 .map(|definition| definition.death_effect_id)
                 .unwrap_or(0);
             let effect = if effect == 0 { DEFAULT_DEATH_EFFECT_ID } else { effect };
-            let [x, z] = creature.pose.position;
             self.emit_generated_effect(effect, [x, super::FLOOR_HEIGHT, z], 0.0);
         }
         // Место в Тюрьме освобождается сразу при смерти; пытаемое же

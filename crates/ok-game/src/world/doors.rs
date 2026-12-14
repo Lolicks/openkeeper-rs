@@ -458,7 +458,7 @@ impl World {
     /// `HealthSystem.calculateHealthChange` для двери: урон из `Damage`,
     /// затем `Regeneration` раз в секунду на своей земле (у существа — каждый
     /// такт, у двери — раз в секунду). Счётчик сбрасывается на чужой земле.
-    pub(super) fn tick_door_health(&mut self, elapsed: f64) {
+    pub(super) fn tick_door_health(&mut self, kwd: &KwdFile, elapsed: f64) {
         let mut destroyed: Vec<WorldDoorId> = Vec::new();
         for index in 0..self.doors.entries.len() {
             let Some(door) = self.doors.entries[index].as_ref() else {
@@ -700,9 +700,9 @@ mod tests {
     }
 
     /// Логический такт дверей: `HealthSystem` + хук `DoorViewSystem`.
-    fn advance_doors(world: &mut World, elapsed: f64) {
+    fn advance_doors(world: &mut World, kwd: &KwdFile, elapsed: f64) {
         world.game_time = elapsed;
-        world.tick_door_health(elapsed);
+        world.tick_door_health(&kwd, elapsed);
     }
 
     #[test]
@@ -813,7 +813,7 @@ mod tests {
             })
         );
 
-        advance_doors(&mut world, 1.5);
+        advance_doors(&mut world, &kwd, 1.5);
         let view = world.door_view(id).expect("view");
         assert!(view.open);
         assert!(!view.locked);
@@ -824,7 +824,7 @@ mod tests {
 
         // Существо ушло с тайла (позицию двигает руление).
         world.creatures[0].pose.position = [3.0, 1.0];
-        advance_doors(&mut world, 2.5);
+        advance_doors(&mut world, &kwd, 2.5);
         assert!(!world.door(id).unwrap().open);
         assert_eq!(world.door(id).unwrap().animation_started_at, Some(2.5));
     }
@@ -832,7 +832,7 @@ mod tests {
     #[test]
     fn door_stays_closed_for_foreign_creature() {
         let (_kwd, mut world, id) = door_world_with_creature(4, (2, 1));
-        advance_doors(&mut world, 1.0);
+        advance_doors(&mut world, &kwd, 1.0);
         let door = world.door(id).unwrap();
         assert!(!door.open);
         assert_eq!(door.animation_started_at, None);
@@ -842,14 +842,14 @@ mod tests {
     fn auto_open_skips_locked_and_blueprint_doors() {
         let (_kwd, mut world, id) = door_world_with_creature(PLAYER, (2, 1));
         assert!(world.toggle_door_lock(id, PLAYER));
-        advance_doors(&mut world, 1.0);
+        advance_doors(&mut world, &kwd, 1.0);
         assert!(!world.door(id).unwrap().open);
 
         let (kwd, mut world) = door_world(0, &[(2, 0), (2, 2)]);
         let blueprint = world
             .insert_door(&kwd, (2, 1), DOOR_ID, PLAYER, false, true)
             .expect("blueprint");
-        advance_doors(&mut world, 1.0);
+        advance_doors(&mut world, &kwd, 1.0);
         assert!(!world.door(blueprint).unwrap().open);
     }
 
@@ -858,7 +858,7 @@ mod tests {
     #[test]
     fn lock_closes_open_door_and_unlock_waits_for_owner() {
         let (_kwd, mut world, id) = door_world_with_creature(PLAYER, (2, 1));
-        advance_doors(&mut world, 1.0);
+        advance_doors(&mut world, &kwd, 1.0);
         assert!(world.door(id).unwrap().open);
 
         assert!(world.toggle_door_lock(id, PLAYER));
@@ -868,14 +868,14 @@ mod tests {
         assert_eq!(door.animation_started_at, Some(1.0));
 
         // Запертая дверь не наблюдается `DoorViewSystem` и остаётся закрытой.
-        advance_doors(&mut world, 2.0);
+        advance_doors(&mut world, &kwd, 2.0);
         assert!(!world.door(id).unwrap().open);
 
         // `!locked ? false : open`: отпирание не открывает дверь само.
         assert!(world.toggle_door_lock(id, PLAYER));
         assert!(!world.door(id).unwrap().locked);
         assert!(!world.door(id).unwrap().open);
-        advance_doors(&mut world, 3.0);
+        advance_doors(&mut world, &kwd, 3.0);
         assert!(world.door(id).unwrap().open);
         assert_eq!(world.door(id).unwrap().animation_started_at, Some(3.0));
     }
@@ -933,7 +933,7 @@ mod tests {
         );
         assert!(!PathFinder::new(&world, &kwd, walker).is_reachable((1, 1), (2, 1)));
 
-        advance_doors(&mut world, 1.0);
+        advance_doors(&mut world, &kwd, 1.0);
         assert!(world.door(id).unwrap().open);
         // Открытая чужая дверь блокирует: open — только представление.
         assert_eq!(world.blocking_door((2, 1), 4), Some(id));
@@ -991,7 +991,7 @@ mod tests {
             .insert_door(&kwd, (2, 1), DOOR_ID, PLAYER, false, false)
             .expect("door");
         if open {
-            advance_doors(&mut world, 1.0);
+            advance_doors(&mut world, &kwd, 1.0);
             assert!(world.doors_at((2, 1)).next().unwrap().1.open);
         }
         (kwd, world)
