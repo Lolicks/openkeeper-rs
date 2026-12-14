@@ -49,6 +49,7 @@ use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 use ok_game::dungeon_heart::{DungeonHeartConstruction, HeartPlug};
 use ok_game::keeper::KEEPER1_ID;
+use ok_game::fullscreen_map::{FullscreenMapInput, MapLayout};
 use ok_game::level_simulation::LevelSimulation;
 use ok_game::TriggerEvent;
 use ok_game::tile_selection::{
@@ -603,6 +604,8 @@ struct App {
     camera_settings: CameraSettings,
     pressed: HashSet<PhysicalKey>,
     cursor: Option<PhysicalPosition<f64>>,
+    /// Полноэкранная карта (`FullscreenMapState`): открыта ли и куда закрылась.
+    fullscreen_map: ok_game::fullscreen_map::FullscreenMapState,
     /// Рука-курсор из `Data/Sprite.WAD` (ленивая загрузка PNG).
     cursors: CursorManager,
     tag_drag: TagDrag,
@@ -4708,6 +4711,120 @@ impl App {
         true
     }
 
+    /// Команды открытой полной карты: растр и оверлей из мира.
+    fn fullscreen_map_commands(&self) -> Vec<ok_ui::DrawCommand> {
+        let Some(assets) = self.hud_assets.as_ref() else {
+            return Vec::new();
+        };
+        let Some(world) = self.world.as_ref() else {
+            return Vec::new();
+        };
+        let layout = self.fullscreen_map_layout();
+        let hover = self.cursor.and_then(|cursor| {
+            layout
+                .screen_to_tile(
+                    cursor.x as f32,
+                    cursor.y as f32,
+                    world.width as i32,
+                    world.height as i32,
+                )
+        });
+        // Иконка комнаты под курсором: GUI-иконка из каталога.
+        let room_icon = hover
+            .and_then(|(x, y)| {
+                let tile = world.tile(x as u16, y as u16)?;
+                let room = tile.room_id?;
+                let room = world.rooms.get(room as usize)?;
+                if room.destroyed {
+                    return None;
+                }
+                let def = self.kwd.rooms.as_ref()?.get(&room.room_id)?;
+                def.gui_icon
+                    .as_ref()
+                    .map(|icon| format!("Textures/{}.png", icon.name.replace('\', "/")))
+            });
+        let dots: Vec<(f32, f32, u32)> = Vec::new();
+        assets.fullscreen_map_commands(
+            &layout,
+            world.width as i32,
+            world.height as i32,
+            hover,
+            room_icon.as_deref(),
+            &dots,
+        )
+    }
+
+    /// ПКМ по панели миникарты (`MinimapPanelState.onMouseButtonEvent`):
+    /// отмена инструмента и открытие полной карты. `true` — клик поглощён.
+    fn open_fullscreen_map_from_minimap(&mut self) -> bool {
+        let Some(cursor) = self.cursor else {
+            return false;
+        };
+        let Some(rect) = self
+            .hud_assets
+            .as_ref()
+            .and_then(|assets| assets.minimap_rect())
+        else {
+            return false;
+        };
+        if !crate::minimap::screen_point_in_panel(rect, cursor.x as f32, cursor.y as f32) {
+            return false;
+        }
+        // `cancelToolAndRecompute`: режим руки сбрасывается в NONE.
+        self.interaction_kind = InteractionKind::None;
+        self.interaction_item = 0;
+        let can_open = self.can_open_fullscreen_map();
+        self.fullscreen_map.open(can_open)
+    }
+
+    /// `FullscreenMapState.canOpen`: HUD-экран, не пауза, не катсцена,
+    /// не вселение.
+    fn can_open_fullscreen_map(&self) -> bool {
+        let paused = self.hud_state.options_visible;
+        let in_cinematic = matches!(self.trigger_camera, Some(TriggerCameraAnim::Path { .. }));
+        let possessing = self.world.as_ref().is_some_and(|world| possessed_creature(world).is_some());
+        self.fullscreen_map
+            .can_open(paused, in_cinematic, possessing, true)
+    }
+
+    /// Раскладка полной карты под текущее окно.
+    fn fullscreen_map_layout(&self) -> MapLayout {
+        let size = self.window.as_ref().map(|window| window.inner_size());
+        MapLayout::new(
+            size.map_or(640, |size| size.width as i32),
+            size.map_or(480, |size| size.height as i32),
+        )
+    }
+
+    /// Клик по открытой полной карте: `onMouseButtonEvent`. ЛКМ по тайлу
+    /// закрывает карту и наводит камеру, ПКМ просто закрывает.
+    fn fullscreen_map_click(&mut self, left: bool) {
+        let Some(cursor) = self.cursor else { return };
+        let layout = self.fullscreen_map_layout();
+        let (width, height) = self
+            .world
+            .as_ref()
+            .map_or((1, 1), |world| (world.width as i32, world.height as i32));
+        // winit: начало сверху; `MapLayout` тоже сверху (в отличие от jME).
+        match self.fullscreen_map.mouse_released(
+            left,
+            &layout,
+            cursor.x as f32,
+            cursor.y as f32,
+            width,
+            height,
+        ) {
+            FullscreenMapInput::CloseTo { x, y } => {
+                self.camera.set_look_at([x as f32 + 0.5, y as f32 + 0.5]);
+                self.camera.reset_yaw_to_north();
+            }
+            FullscreenMapInput::Close => {
+                self.camera.reset_yaw_to_north();
+            }
+            FullscreenMapInput::None => {}
+        }
+    }
+
     /// Пересобрать иконки активной вкладки из мира (`populateRoomTab` и др.).
     fn refresh_hud_items(&mut self) {
         let Some(world) = self.world.as_ref() else { return };
@@ -5820,6 +5937,19 @@ impl ApplicationHandler for App {
                             }
                         }
                     }
+                    // `FullscreenMapState.onKeyEvent`: клавиша карты или Esc
+                    // закрывает открытую карту раньше прочих обработчиков.
+                    if self.fullscreen_map.is_open() && !event.repeat {
+                        let escape = event.physical_key == PhysicalKey::Code(KeyCode::Escape);
+                        // `Setting.MAP` по умолчанию M (`Settings.java`).
+                        let map_key = event.physical_key == PhysicalKey::Code(KeyCode::KeyM);
+                        if !matches!(
+                            self.fullscreen_map.map_key(map_key, escape),
+                            FullscreenMapInput::None
+                        ) {
+                            return;
+                        }
+                    }
                     // При вселении и на свипе режимы камеры не переключаются:
                     // камерой владеют `PossessionCameraState`/`Cinematic`.
                     #[allow(clippy::collapsible_match)]
@@ -5984,13 +6114,25 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
+                if self.fullscreen_map.is_open() {
+                    if state == ElementState::Released {
+                        self.fullscreen_map_click(true);
+                    }
+                    return;
+                }
                 self.hand_mouse_button(state);
             }
             WindowEvent::MouseInput {
                 button: MouseButton::Right,
                 state: ElementState::Released,
                 ..
-            } => self.right_mouse_button(),
+            } => {
+                // `MinimapPanelState.onMouseButtonEvent`: ПКМ по панели
+                // миникарты отменяет инструмент и открывает полную карту.
+                if !self.open_fullscreen_map_from_minimap() {
+                    self.right_mouse_button();
+                }
+            }
             WindowEvent::Resized(size) => {
                 // Порт обработки Resized в jME: пересоздать backbuffer и
                 // пересчитать аспект. `cursor_ray` берёт размер из Renderer,
@@ -7034,6 +7176,8 @@ impl App {
         self.spawn_heart_construction_effects();
         // R26: симуляция эффектов (тик 20 Гц внутри).
         self.effects.update(dt);
+        // `FullscreenMapState.update`: сброс флага одного кадра.
+        self.fullscreen_map.frame_start();
 
         self.camera.update(dt);
         self.update_trigger_camera(dt);
@@ -7225,6 +7369,10 @@ impl App {
             }
             // U22: контур по деформированному рельефу. Когда оригинальный
             // HUD загружен, его команды рисуются поверх мира и до курсора.
+            // Открытая полная карта заменяет HUD (Java: экран EMPTY).
+            if self.fullscreen_map.is_open() {
+                ui_hud = Some(self.fullscreen_map_commands());
+            }
             let rendered = if let (Some(commands), Some(ui_textures), Some(assets)) =
                 (ui_hud.as_ref(), self.textures.as_ref(), self.hud_assets.as_ref())
             {
@@ -7481,6 +7629,7 @@ pub fn run(
         camera_settings: CameraSettings::default(),
         pressed: HashSet::new(),
         cursor: None,
+        fullscreen_map: ok_game::fullscreen_map::FullscreenMapState::default(),
         cursors,
         tag_drag: TagDrag::default(),
         tagging: false,

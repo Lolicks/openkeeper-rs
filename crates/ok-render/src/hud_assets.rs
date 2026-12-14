@@ -398,6 +398,58 @@ impl HudAssets {
         self.document.screen("hud")?.rect("minimapImage")
     }
 
+    /// Команды полноэкранной карты (`FullscreenMapView` + `FullscreenMapOverlay`):
+    /// фон, растр 128x128 на прямоугольнике карты, точки существ и иконка
+    /// комнаты под курсором.
+    pub fn fullscreen_map_commands(
+        &self,
+        layout: &ok_game::fullscreen_map::MapLayout,
+        map_width: i32,
+        map_height: i32,
+        hover_tile: Option<(f32, f32)>,
+        room_icon: Option<&str>,
+        dots: &[(f32, f32, u32)],
+    ) -> Vec<DrawCommand> {
+        let mut commands = Vec::new();
+        // Фон `MapBack.PNG`: в порте тёмная заливка всего экрана.
+        let backdrop = layout.backdrop;
+        commands.push(DrawCommand {
+            rect: [backdrop.x, backdrop.y, backdrop.w, backdrop.h],
+            kind: DrawKind::Solid { color: 0xFF10_1010 },
+        });
+        // Растр карты: камень по краям уже в нём (`rebuildFitMode` с rock).
+        commands.push(DrawCommand {
+            rect: [layout.map.x, layout.map.y, layout.map.w, layout.map.h],
+            kind: DrawKind::Image {
+                texture: crate::minimap::LIVE_TEXTURE_NAME.to_string(),
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: 0xFFFF_FFFF,
+            },
+        });
+        // Точки существ (`updateDots`): крошечные квады цвета владельца.
+        for &(x, y, argb) in dots {
+            commands.push(DrawCommand {
+                rect: [x - 1.5, y - 1.5, 3.0, 3.0],
+                kind: DrawKind::Solid { color: argb },
+            });
+        }
+        // Иконка комнаты под курсором в её центре (`updateRoomIcon`).
+        if let (Some((tx, ty)), Some(texture)) = (hover_tile, room_icon) {
+            let (sx, sy) =
+                layout.tile_to_screen(tx.floor() + 0.5, ty.floor() + 0.5, map_width, map_height);
+            let size = 32.0 * layout.scale();
+            commands.push(DrawCommand {
+                rect: [sx - size / 2.0, sy - size / 2.0, size, size],
+                kind: DrawKind::Image {
+                    texture: texture.to_string(),
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: 0xFFFF_FFFF,
+                },
+            });
+        }
+        commands
+    }
+
     /// Действие HUD под точкой экрана (после последней раскладки в
     /// [`HudAssets::commands`]); `None` — не HUD или fallback на старый HUD.
     pub fn hit(&self, x: f32, y: f32) -> Option<HudAction> {
