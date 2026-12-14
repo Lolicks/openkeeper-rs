@@ -4743,7 +4743,38 @@ impl App {
                     .as_ref()
                     .map(|icon| format!("Textures/{}.png", icon.name.replace('\\', "/")))
             });
-        let dots: Vec<(f32, f32, u32)> = Vec::new();
+        // `FullscreenMapOverlay.updateDots`: точки существ цвета владельца,
+        // только видимые туманом и не в руке; нейтральные мигают.
+        let dots: Vec<(f32, f32, u32)> = match self.minimap.as_ref() {
+            Some(minimap) => {
+                let palette = minimap.palette();
+                let phase = minimap.rotation_phase();
+                world
+                    .creatures()
+                    .filter(|(_, creature)| !creature.hand_carried() && !creature.removed)
+                    .filter_map(|(_, creature)| {
+                        let [x, z] = [creature.position()[0], creature.position()[2]];
+                        let (Ok(tx), Ok(ty)) = (u16::try_from(x as i32), u16::try_from(z as i32)) else {
+                            return None;
+                        };
+                        if !world.is_explored(tx, ty) {
+                            return None;
+                        }
+                        let (sx, sy) = layout.tile_to_screen(x, z, world.width as i32, world.height as i32);
+                        let argb = if creature.owner_id == ok_game::world::NEUTRAL_PLAYER_ID {
+                            crate::minimap::neutral_rotation_colour(phase)
+                        } else {
+                            palette.argb(
+                                crate::minimap::colour_class::OWNED_SOLID_BASE as usize
+                                    + creature.owner_id as usize,
+                            )
+                        };
+                        Some((sx, layout.screen_height() as f32 - sy, argb))
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
         assets.fullscreen_map_commands(
             &layout,
             world.width as i32,

@@ -1606,6 +1606,16 @@ impl LiveMinimap {
         &self.pixels
     }
 
+    /// Палитра `MapColours.png` для оверлея полной карты.
+    pub fn palette(&self) -> &Palette {
+        &self.palette
+    }
+
+    /// Фаза мигания нейтральных цветов (растёт при каждой пересборке).
+    pub fn rotation_phase(&self) -> i32 {
+        self.rotation_phase
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
