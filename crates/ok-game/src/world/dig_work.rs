@@ -154,6 +154,14 @@ pub enum HaulWork {
         spot: Option<Point>,
         phase: HaulPhase,
     },
+    /// `FetchObjectTask` + `CarryObjectToStorageTask`: подобрать предмет
+    /// (книгу, спецпредмет, ящик) и отнести в хранилище своей комнаты.
+    FetchObject {
+        object: WorldObjectId,
+        /// Комната-хранилище, назначенная после подбора; `None` до него.
+        storage: Option<(u32, Point)>,
+        phase: HaulPhase,
+    },
 }
 
 /// Заглушка для сценариев сверки, где важен только факт назначенной работы.
@@ -1034,6 +1042,20 @@ impl World {
                 crate_moves.push((object, creature.pose.position));
             }
         }
+        // `FetchObjectTask` в доставке: предмет следует за носильщиком.
+        for creature in &self.creatures {
+            if creature.removed {
+                continue;
+            }
+            if let Some(HaulWork::FetchObject {
+                object,
+                phase: HaulPhase::Deliver,
+                ..
+            }) = creature.haul_work
+            {
+                crate_moves.push((object, creature.pose.position));
+            }
+        }
         for (object, position) in crate_moves {
             if let Some(object) = self.objects.get_mut(object.0).and_then(Option::as_mut) {
                 object.position[0] = position[0];
@@ -1109,6 +1131,9 @@ impl World {
             }
             HaulWork::Capture { target, spot, phase } => {
                 self.haul_capture_update(kwd, id, target, spot, phase, time, rng)
+            }
+            HaulWork::FetchObject { object, storage, phase } => {
+                self.haul_fetch_object_update(kwd, id, object, storage, phase, time)
             }
             HaulWork::Rescue { target, spot, phase } => {
                 self.haul_rescue_update(kwd, id, target, spot, phase, time, rng)
@@ -1233,6 +1258,205 @@ impl World {
                 true
             }
         }
+    }
+
+    /// `FetchObjectTask`: ближайший подходящий предмет на своей земле.
+    /// Предметы в хранилище комнат и золото не перевозятся этой задачей
+    /// (золото берёт `CarryGoldToTreasuryTask`).
+    fn assign_fetch_object_task(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        start: Point,
+        time: f64,
+    ) -> bool {
+        let owner = self.creatures[id.0].owner_id;
+        let mut best: Option<(u32, WorldObjectId, Point)> = None;
+        for (object_id, object) in self.objects() {
+            if object.loose_gold.is_some() || object.library_item.is_none() {
+                // Только книги/спецпредметы/ящики с хранилищем: золото и
+                // прочие предметы имеют свои задачи.
+                continue;
+            }
+            if self.object_is_stored_in_room(object_id) || object.owner_id != owner {
+                continue;
+            }
+            let Some(tile) = position_tile([object.position[0], object.position[2]]) else {
+                continue;
+            };
+            if self.tile(tile.0, tile.1).is_none_or(|t| t.owner_id != owner) {
+                continue;
+            }
+            if !self.has_storage_for_object(object) {
+                continue;
+            }
+            let score = distance(start, tile);
+            if best.is_none_or(|(best_score, ..)| score < best_score) {
+                best = Some((score, object_id, tile));
+            }
+        }
+        let Some((_, object, tile)) = best else {
+            return false;
+        };
+        self.creatures[id.0].haul_work = Some(HaulWork::FetchObject {
+            object,
+            storage: None,
+            phase: HaulPhase::Fetch,
+        });
+        let _ = self.navigate_creature_to_work(kwd, id, center(tile), None, Some(tile), time);
+        true
+    }
+
+    /// Есть ли у хранителя предмета комнатное хранилище этого типа с местом.
+    fn has_storage_for_object(&self, object: &WorldObject) -> bool {
+        if let Some(item) = object.library_item {
+            return self.libraries.values().any(|storage| {
+                let used = match item {
+                    super::library::LibraryItem::Special => storage.used_special_capacity(),
+                    super::library::LibraryItem::SpellBook { .. } => storage.used_capacity(),
+                };
+                used < storage.max_capacity()
+            });
+        }
+        false
+    }
+
+    /// Предмет уже принят хранилищем комнаты (`Stored` в Java).
+    fn object_is_stored_in_room(&self, object: WorldObjectId) -> bool {
+        self.libraries
+            .values()
+            .any(|storage| storage.stored_objects().any(|stored| stored == object))
+    }
+
+    /// `FetchObjectTask.executeTask` (`creaturePicksUp`) и
+    /// `CarryObjectToStorageTask.executeTask` (`Room*Control.addItem`):
+    /// подобрать предмет и положить его в хранилище своей комнаты.
+    fn haul_fetch_object_update(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        object: WorldObjectId,
+        storage: Option<(u32, Point)>,
+        phase: HaulPhase,
+        time: f64,
+    ) -> bool {
+        let Some(definition) = self.object(object).cloned() else {
+            return true;
+        };
+        let owner = self.creatures[id.0].owner_id;
+        match phase {
+            HaulPhase::Fetch => {
+                if self.object_is_stored_in_room(object) {
+                    return true;
+                }
+                let Some(tile) = position_tile([definition.position[0], definition.position[2]])
+                else {
+                    return true;
+                };
+                let creature = &self.creatures[id.0];
+                let at_target = creature.stopped_or_at_walk_end()
+                    && distance_squared(creature.pose.position, center(tile)) < 0.5;
+                if at_target {
+                    // `CarryObjectToStorageTask.isValid`: у библиотеки есть
+                    // свободное место на тайле под предмет.
+                    let Some((room_index, spot)) = self.storage_spot_for(&definition, owner)
+                    else {
+                        return true;
+                    };
+                    self.creatures[id.0].haul_work = Some(HaulWork::FetchObject {
+                        object,
+                        storage: Some((room_index, spot)),
+                        phase: HaulPhase::Deliver,
+                    });
+                    let order = self.navigate_creature_to_work(
+                        kwd,
+                        id,
+                        center(spot),
+                        None,
+                        Some(spot),
+                        time,
+                    );
+                    return order == CreatureOrder::Unreachable;
+                }
+                if creature.stopped_or_at_walk_end() {
+                    let order =
+                        self.navigate_creature_to_work(kwd, id, center(tile), None, Some(tile), time);
+                    return order == CreatureOrder::Unreachable;
+                }
+                false
+            }
+            HaulPhase::Deliver => {
+                let carried = matches!(
+                    self.creatures[id.0].haul_work,
+                    Some(HaulWork::FetchObject { object: carried, phase: HaulPhase::Deliver, .. })
+                        if carried == object
+                );
+                if !carried {
+                    return true;
+                }
+                let Some((room_index, spot)) = storage else {
+                    return true;
+                };
+                let creature = &self.creatures[id.0];
+                let at_target = creature.stopped_or_at_walk_end()
+                    && distance_squared(creature.pose.position, center(spot)) < 0.5;
+                if !at_target {
+                    if creature.stopped_or_at_walk_end() {
+                        let order = self.navigate_creature_to_work(
+                            kwd, id, center(spot), None, Some(spot), time,
+                        );
+                        return order == CreatureOrder::Unreachable;
+                    }
+                    return false;
+                }
+                self.store_library_item(room_index, object, Some(spot));
+                true
+            }
+        }
+    }
+
+    /// `assignClosestRoomTask(SPECIAL/SPELL_BOOK)`: ближайшая к предмету
+    /// комната хранителя с местом на полке.
+    fn storage_spot_for(&self, object: &WorldObject, owner: u8) -> Option<(u32, Point)> {
+        let item = object.library_item?;
+        let mut best: Option<(u32, u32, Point)> = None;
+        let source = position_tile([object.position[0], object.position[2]]);
+        for (&room_index, storage) in &self.libraries {
+            let room = &self.rooms[room_index as usize];
+            if room.owner_id != owner || room.destroyed {
+                continue;
+            }
+            let used = match item {
+                super::library::LibraryItem::Special => storage.used_special_capacity(),
+                super::library::LibraryItem::SpellBook { .. } => storage.used_capacity(),
+            };
+            if used >= storage.max_capacity() {
+                continue;
+            }
+            let Some(shelf) = storage.find_shelf(object.position, None) else {
+                continue;
+            };
+            let Some(spot) = storage.shelf_tile(shelf) else {
+                continue;
+            };
+            // `getShortestDistance` до координат комнаты, комната берётся
+            // по возрастанию номера при равной дистанции (TreeMap).
+            let score = source
+                .map(|source| {
+                    room.coordinates
+                        .iter()
+                        .map(|&tile| distance(source, tile))
+                        .min()
+                        .unwrap_or(u32::MAX)
+                })
+                .unwrap_or(u32::MAX);
+            if best.is_none_or(|(best_score, best_room, _)| {
+                (score, room_index) < (best_score, best_room)
+            }) {
+                best = Some((score, room_index, spot));
+            }
+        }
+        best.map(|(_, room_index, spot)| (room_index, spot))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1679,16 +1903,16 @@ impl World {
             if has_work || self.gold_work.contains_key(&id) {
                 continue;
             }
-            // `TaskManager.processUnemployedWorkers`: свободный рабочий
-            // сперва получает `FetchObjectTask` предмета на своей земле
-            // (приоритет типа объекта выше копания и перевозки), затем
-            // очередь копания/перевозки.
-            if self.assign_fetch_object_task(kwd, id, start, time) {
-                continue;
-            }
             let Some(start) = position_tile(self.creatures[id.0].pose.position) else {
                 continue;
             };
+            // `TaskManager.processUnemployedWorkers`: свободный рабочий
+            // среди задач копания и перевозки берёт и `FetchObjectTask`
+            // предмета на своей земле (приоритет типа объекта выше
+            // копания и перевозки).
+            if self.assign_fetch_object_task(kwd, id, start, time) {
+                continue;
+            }
             let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0]));
             // Кандидаты: (очки = дистанция + приоритет 100, работа).
             let mut best: Option<(u32, HaulWork, Point)> = None;

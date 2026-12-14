@@ -85,6 +85,11 @@ impl LibraryStorage {
         self.furniture.iter().map(|&(tile, _)| tile)
     }
 
+    /// Тайл напольной мебели с данным индексом (`getFloorFurniture`).
+    pub fn shelf_tile(&self, index: usize) -> Option<Point> {
+        self.furniture.get(index).map(|&(tile, _)| tile)
+    }
+
     pub(super) fn add_shelf(&mut self, tile: (u16, u16), furniture: WorldObjectId) {
         self.furniture.push((tile, furniture));
     }
