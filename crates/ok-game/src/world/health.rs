@@ -714,8 +714,8 @@ impl World {
         if self.creatures[id.0].frozen.is_some() {
             // `shatter`: эффект Frozen Body Explode (260) на позиции.
             const FROZEN_BODY_EXPLODE_EFFECT_ID: u16 = 260;
-            let position = self.creatures[id.0].pose.position;
-            self.emit_generated_effect(FROZEN_BODY_EXPLODE_EFFECT_ID, position, 0.0);
+            let [x, z] = self.creatures[id.0].pose.position;
+            self.emit_generated_effect(FROZEN_BODY_EXPLODE_EFFECT_ID, [x, super::FLOOR_HEIGHT, z], 0.0);
             self.remove_creature(kwd, id);
             return;
         }
