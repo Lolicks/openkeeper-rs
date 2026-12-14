@@ -470,11 +470,12 @@ impl FogOfWarRules {
         }
     }
 
-    /// Правило видимости рендера: исследованное видно всегда,
-    /// воспринятое — только если террейн `REVEAL_THROUGH_FOG_OF_WAR`,
-    /// подсвеченное Sight of Evil — пока окно активно.
+    /// Правило видимости рендера (`FogOfWarRules.isVisible`):
+    /// исследованное видно всегда, воспринятое — только если террейн
+    /// `REVEAL_THROUGH_FOG_OF_WAR`. Sight of Evil в Java проверяется в
+    /// `FogOfWarController.isVisible` до этого правила, а не внутри него.
     pub fn is_visible(state: &FogState, x: i32, y: i32, reveal_through_fog: bool) -> bool {
-        if state.is_explored(x, y) || state.is_sight_revealed(x, y) {
+        if state.is_explored(x, y) {
             return true;
         }
         reveal_through_fog && state.is_perceived(x, y)
@@ -618,6 +619,9 @@ impl FogOfWar {
 
     pub fn is_visible(&self, point: Point, reveal_through_fog: bool) -> bool {
         if self.script_revealed.contains(&point) {
+            return true;
+        }
+        if self.state.is_sight_revealed(i32::from(point.0), i32::from(point.1)) {
             return true;
         }
         FogOfWarRules::is_visible(
