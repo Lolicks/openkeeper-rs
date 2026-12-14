@@ -7340,7 +7340,13 @@ impl App {
         self.update_live_minimap(dt, tiles_changed);
         // Оригинальный HUD собираем до заимствования `cursors`/`deformer`:
         // `hud_commands` берёт &mut self.
-        let mut ui_hud = self.hud_commands();
+        // Открытая полная карта заменяет HUD (Java: экран EMPTY); строится до
+        // заимствования `cursors` ниже.
+        let mut ui_hud = if self.fullscreen_map.is_open() {
+            Some(self.fullscreen_map_commands())
+        } else {
+            self.hud_commands()
+        };
         self.apply_trigger_hud_overlays(&mut ui_hud);
         let cursor_draw = render_cursor_position.and_then(|position| {
             let image = self.cursors.load_with_fallback(kind)?;
@@ -7369,10 +7375,6 @@ impl App {
             }
             // U22: контур по деформированному рельефу. Когда оригинальный
             // HUD загружен, его команды рисуются поверх мира и до курсора.
-            // Открытая полная карта заменяет HUD (Java: экран EMPTY).
-            if self.fullscreen_map.is_open() {
-                ui_hud = Some(self.fullscreen_map_commands());
-            }
             let rendered = if let (Some(commands), Some(ui_textures), Some(assets)) =
                 (ui_hud.as_ref(), self.textures.as_ref(), self.hud_assets.as_ref())
             {
