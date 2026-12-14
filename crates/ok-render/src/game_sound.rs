@@ -363,7 +363,7 @@ fn sounds_for(event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
                     .ok()
                     .and_then(special_activation_event)
                 {
-                    add(&mut sounds, subject, u32::from(sound), position);
+                    add(&mut sounds, subject, sound, position);
                 }
             }
         }
@@ -451,7 +451,7 @@ fn sounds_for(event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
 
 /// `ThingSounds.getSpecialActivationEvent`: звук активации спецпредмета по
 /// его типу (`ObjectsController.OBJECT_SPECIAL_*_ID`); `None` — без звука.
-fn special_activation_event(object_id: u8) -> Option<u8> {
+fn special_activation_event(object_id: u8) -> Option<u32> {
     Some(match object_id {
         117 => 0x80,  // INCREASE_LEVEL
         118 => 0x84,  // REVEAL_MAP

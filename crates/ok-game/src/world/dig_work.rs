@@ -9,7 +9,8 @@ use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
 use super::{
-    tile_work, CreatureCondition, CreatureOrder, World, WorldCreatureId, WorldObjectId,
+    tile_work, CreatureCondition, CreatureOrder, World, WorldCreatureId, WorldObject,
+    WorldObjectId,
 };
 use crate::keeper::KEEPER1_ID;
 use crate::movement::{distance_squared, position_tile, PlanePoint};
@@ -1676,6 +1677,13 @@ impl World {
                 )
             };
             if has_work || self.gold_work.contains_key(&id) {
+                continue;
+            }
+            // `TaskManager.processUnemployedWorkers`: свободный рабочий
+            // сперва получает `FetchObjectTask` предмета на своей земле
+            // (приоритет типа объекта выше копания и перевозки), затем
+            // очередь копания/перевозки.
+            if self.assign_fetch_object_task(kwd, id, start, time) {
                 continue;
             }
             let Some(start) = position_tile(self.creatures[id.0].pose.position) else {
