@@ -67,7 +67,7 @@ impl MbToUniFile {
         // Java: ByteBuffer.asCharBuffer() на буфере, который ResourceChunkReader
         // создаёт как LITTLE_ENDIAN, поэтому char-ы читаются как UTF-16LE.
         let mut chars = Vec::with_capacity(rest.len() / 2);
-        for pair in rest.chunks_exact(2) {
+        for pair in rest.as_chunks::<2>().0 {
             chars.push(u16::from_le_bytes([pair[0], pair[1]]));
         }
 
@@ -227,7 +227,7 @@ fn decode_entry(codepage: &MbToUniFile, data: &[u8]) -> Option<String> {
 
         // Позиция должна быть кратна 4
         let pos = r.position();
-        if pos % 4 != 0 {
+        if !pos.is_multiple_of(4) {
             r.skip(4 - pos % 4).ok()?;
         }
 

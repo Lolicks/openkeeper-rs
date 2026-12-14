@@ -104,6 +104,7 @@ impl World {
 
     /// Текущий per-generator флаг по сохранённому `id` (`None` — генератора
     /// с таким `id` нет); чтение для триггерных тестов и диагностики.
+    #[cfg(test)]
     pub(crate) fn effect_generator_enabled(&self, id: i32) -> Option<bool> {
         self.effect_generators
             .iter()

@@ -149,7 +149,7 @@ fn alcatraz_terrain_owner_rules() {
         } else {
             // Владеемый террейн — только существующий игрок, нейтрал или 0.
             assert!(
-                player_ids.iter().any(|&id| id == owner)
+                player_ids.contains(&owner)
                     || owner == NEUTRAL_PLAYER_ID
                     || owner == 0,
                 "unexpected owner {} at {:?}",

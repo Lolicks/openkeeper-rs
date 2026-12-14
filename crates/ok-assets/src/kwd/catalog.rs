@@ -2,6 +2,7 @@
 //!
 //! Оригинал: `toniarts.openkeeper.tools.convert.map`, Copyright (C) 2014-2015
 //! OpenKeeper, GPL-3.0-or-later.
+#![allow(clippy::field_reassign_with_default)]
 
 use super::art::{read_art_resource, read_color, read_light, ArtResource, Light};
 use super::{check_offset, KwdError, KwdHeader};
@@ -165,8 +166,8 @@ pub fn read_rooms(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Room>, K
         room.general_description_string_id = reader.read_u16()?;
         room.strength_string_id = reader.read_u16()?;
         room.torch_height = reader.read_i16_as_float()?;
-        for x in 0..8 {
-            room.effects[x] = reader.read_u16()?;
+        for slot in &mut room.effects {
+            *slot = reader.read_u16()?;
         }
         room.room_id = reader.read_u8()?;
         room.return_percentage = reader.read_u8()?;
@@ -175,8 +176,8 @@ pub fn read_rooms(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Room>, K
         room.created_creature_id = i16::from(reader.read_u8()?);
         // Редактор хранит цвет без флага (см. Room.RoomFlag.TORCH_COLOR_*)
         room.torch_color = read_color(&mut reader)?;
-        for x in 0..8 {
-            room.objects[x] = reader.read_u8()?;
+        for slot in &mut room.objects {
+            *slot = reader.read_u8()?;
         }
         room.sound_category = java_trim(&reader.read_string(32)?).to_string();
         room.order_in_editor = reader.read_u8()?;
@@ -194,7 +195,9 @@ pub fn read_rooms(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Room>, K
 
 /// Порт `Material` (0..7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub enum Material {
+    #[default]
     None,
     Flesh,
     Rock,
@@ -212,11 +215,6 @@ impl Default for TileConstruction {
     }
 }
 
-impl Default for Material {
-    fn default() -> Self {
-        Self::None
-    }
-}
 
 impl Material {
     #[allow(dead_code)]
@@ -362,8 +360,8 @@ pub fn read_objects(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<GameOb
         object.speed = reader.read_i32_as_float()?;
         object.air_friction = reader.read_i32_as_double()? as f32;
         object.material = Material::from_raw(reader.read_u8()?);
-        for x in 0..3 {
-            object.unknown3[x] = reader.read_u8()?;
+        for slot in &mut object.unknown3 {
+            *slot = reader.read_u8()?;
         }
         object.flags = reader.read_u32()? & object_flag::MASK;
         object.hp = reader.read_u16()?;
@@ -603,8 +601,8 @@ pub fn read_players(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Player
         ai.openness = reader.read_u8()?;
         ai.remove_call_to_arms_if_total_creatures_less_than = reader.read_u8()?;
         ai.build_lost_room_after_seconds = reader.read_u8()?;
-        for x in 0..3 {
-            ai.unknown1[x] = reader.read_u8()?;
+        for slot in &mut ai.unknown1 {
+            *slot = reader.read_u8()?;
         }
         ai.create_empty_areas_when_idle = reader.read_i32()? == 1;
         ai.build_bigger_lair_after_claiming_portal = reader.read_i32()? == 1;
@@ -616,8 +614,8 @@ pub fn read_players(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Player
         ai.corridor_style = reader.read_u8()?;
         ai.when_more_space_in_room_required = reader.read_u8()?;
         ai.dig_to_neutral_rooms_within_tiles_of_heart = reader.read_u8()?;
-        for x in 0..15 {
-            ai.build_order[x] = reader.read_u8()?;
+        for slot in &mut ai.build_order {
+            *slot = reader.read_u8()?;
         }
         ai.flexibility = reader.read_u8()?;
         ai.dig_to_neutral_rooms_within_tiles_of_claimed_area = reader.read_u8()?;
@@ -666,8 +664,8 @@ pub fn read_players(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Player
         ai.use_spells_in_battle = reader.read_u8()?;
         ai.spells_power_preference = reader.read_u8()?;
         ai.use_call_to_arms = reader.read_u8()?;
-        for x in 0..2 {
-            ai.unknown2[x] = reader.read_u8()?;
+        for slot in &mut ai.unknown2 {
+            *slot = reader.read_u8()?;
         }
         ai.mine_gold_until_gold_held_is_greater_than = reader.read_u16()?;
         ai.wait_seconds_after_previous_attack_before_attacking_again = reader.read_u8()?;

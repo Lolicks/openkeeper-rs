@@ -170,7 +170,7 @@ pub fn spec(kind: CursorKind) -> &'static CursorSpec {
 
 /// Дополнить до кратности 16 (Java: `x % 16 == 0 ? x : x - x % 16 + 16`).
 fn pad16(value: u32) -> u32 {
-    if value % 16 == 0 {
+    if value.is_multiple_of(16) {
         value
     } else {
         value - value % 16 + 16
@@ -310,13 +310,15 @@ fn decode_png(bytes: &[u8], file: &str) -> Result<(u32, u32, Vec<u32>), String> 
     let data = &buffer[..info.buffer_size()];
     let pixels = match color {
         png::ColorType::Rgba => data
-            .chunks_exact(4)
+            .as_chunks::<4>().0
+            .iter()
             .map(|p| (u32::from(p[3]) << 24) | (u32::from(p[0]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[2]))
             .collect(),
         png::ColorType::Rgb => data
-            .chunks_exact(3)
+            .as_chunks::<3>().0
+            .iter()
             .map(|p| {
-                if p == [0, 255, 0] {
+                if *p == [0, 255, 0] {
                     0
                 } else {
                     0xFF00_0000 | (u32::from(p[0]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[2])
@@ -328,7 +330,8 @@ fn decode_png(bytes: &[u8], file: &str) -> Result<(u32, u32, Vec<u32>), String> 
             .map(|&v| 0xFF00_0000 | (u32::from(v) << 16) | (u32::from(v) << 8) | u32::from(v))
             .collect(),
         png::ColorType::GrayscaleAlpha => data
-            .chunks_exact(2)
+            .as_chunks::<2>().0
+            .iter()
             .map(|p| {
                 let (v, a) = (u32::from(p[0]), u32::from(p[1]));
                 (a << 24) | (v << 16) | (v << 8) | v

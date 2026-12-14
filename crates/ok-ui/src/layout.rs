@@ -417,7 +417,7 @@ fn draw_control(node: &UiNode, rect: Rect, screen: &Screen, out: &mut Vec<DrawCo
 fn draw_slider(node: &UiNode, rect: Rect, screen: &Screen, out: &mut Vec<DrawCommand>) {
     let Some(id) = &node.id else { return };
     let fraction = screen.slider_value(id).unwrap_or(0.0);
-    let track_h = rect[3].min(6.0).max(2.0);
+    let track_h = rect[3].clamp(2.0, 6.0);
     let track_y = rect[1] + (rect[3] - track_h) * 0.5;
     out.push(DrawCommand {
         rect: [rect[0], track_y, rect[2], track_h],
@@ -442,7 +442,7 @@ fn draw_slider(node: &UiNode, rect: Rect, screen: &Screen, out: &mut Vec<DrawCom
 /// Чекбокс: квадрат с рамкой и отметкой внутри.
 fn draw_checkbox(node: &UiNode, rect: Rect, screen: &Screen, out: &mut Vec<DrawCommand>) {
     let Some(id) = &node.id else { return };
-    let side = rect[2].min(rect[3]).min(20.0).max(2.0);
+    let side = rect[2].min(rect[3]).clamp(2.0, 20.0);
     let x = rect[0] + (rect[2] - side) * 0.5;
     let y = rect[1] + (rect[3] - side) * 0.5;
     out.push(DrawCommand {
@@ -548,7 +548,7 @@ fn size_of(font: &str, node: &UiNode) -> u32 {
     if let Some(size) = node.attrs.get("size").and_then(|s| s.trim().parse().ok()) {
         return size;
     }
-    let file = font.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(font);
+    let file = font.rsplit(['/', '\\']).next().unwrap_or(font);
     let stem = file.strip_suffix(".fnt").unwrap_or(file);
     let digits: String = stem
         .chars()
@@ -721,9 +721,9 @@ fn sides(node: &UiNode, prefix: &str) -> [f32; 4] {
 
 fn parse_sides(value: &str) -> [f32; 4] {
     let vals: Vec<f32> = value
-        .split(|c| c == ',' || c == ' ')
+        .split([',', ' '])
         .filter(|t| !t.trim().is_empty())
-        .filter_map(|t| parse_px(t))
+        .filter_map(parse_px)
         .collect();
     match vals.as_slice() {
         [] => [0.0; 4],
@@ -758,6 +758,7 @@ fn parse_color(value: &str) -> Option<u32> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_children(
     parent: &UiNode,
     rect: Rect,
@@ -801,6 +802,7 @@ fn layout_children(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn axis(
     children: &[&UiNode],
     inner: Rect,
@@ -908,6 +910,7 @@ fn overlay(
 }
 
 /// childLayout="absolute"/"absolute-inside": координаты x/y из атрибутов.
+#[allow(clippy::too_many_arguments)]
 fn absolute(
     base: Rect,
     inner: Rect,
@@ -952,7 +955,7 @@ fn absolute(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    
     use crate::UiDocument;
 
     fn hud_screen() -> crate::Screen {

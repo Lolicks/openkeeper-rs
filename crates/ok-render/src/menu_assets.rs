@@ -88,6 +88,9 @@ impl std::error::Error for MenuAssetsError {
     }
 }
 
+/// Изображение меню: ширина, высота и пиксели ARGB.
+type MenuImage = (u32, u32, Vec<u32>);
+
 /// Загруженные ассеты главного меню.
 #[derive(Debug, Clone)]
 pub struct MenuAssets {
@@ -102,7 +105,7 @@ pub struct MenuAssets {
     /// `Data/FrontEnd.WAD` — картинки целей брифинга.
     frontend_wad: PathBuf,
     /// Кеш изображений FrontEnd.WAD по запрошенному имени записи.
-    images: RefCell<HashMap<String, Option<(u32, u32, Vec<u32>)>>>,
+    images: RefCell<HashMap<String, Option<MenuImage>>>,
 }
 
 impl MenuAssets {
@@ -331,7 +334,8 @@ fn decode_png_rgba(
     let data = &buffer[..info.buffer_size()];
     let pixels: Vec<u32> = match color {
         png::ColorType::Rgba => data
-            .chunks_exact(4)
+            .as_chunks::<4>().0
+            .iter()
             .map(|p| {
                 (u32::from(p[0]) << 24)
                     | (u32::from(p[1]) << 16)
@@ -340,7 +344,8 @@ fn decode_png_rgba(
             })
             .collect(),
         png::ColorType::Rgb => data
-            .chunks_exact(3)
+            .as_chunks::<3>().0
+            .iter()
             .map(|p| {
                 (u32::from(p[0]) << 24)
                     | (u32::from(p[1]) << 16)
@@ -356,7 +361,8 @@ fn decode_png_rgba(
             })
             .collect(),
         png::ColorType::GrayscaleAlpha => data
-            .chunks_exact(2)
+            .as_chunks::<2>().0
+            .iter()
             .map(|p| {
                 let (v, a) = (u32::from(p[0]), u32::from(p[1]));
                 (v << 24) | (v << 16) | (v << 8) | a

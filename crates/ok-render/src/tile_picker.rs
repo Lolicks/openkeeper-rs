@@ -72,7 +72,7 @@ pub(crate) type TagDrag = SelectionDrag;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ok_game::tile_selection::{TileRect, TileSelection};
+    use ok_game::tile_selection::TileRect;
 
     #[test]
     fn agrees_with_java_tile_picker() {

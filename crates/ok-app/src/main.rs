@@ -7,7 +7,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use ok_assets::kwd::{MapDataType, KwdFile as KwdLevel};
+use ok_assets::kwd::KwdFile as KwdLevel;
 use ok_assets::sound::{BankMapFile, SdtFile, SfChunk, SfData, SfFile};
 use ok_assets::wad::WadFile;
 use ok_core::Config;
@@ -723,8 +723,7 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
     if let Some(creatures) = &kwd.creatures {
         use ok_assets::kwd::creatures::{creature_flag, animation_type};
         println!("Существа ({}):", creatures.len());
-        let mut shown = 0;
-        for creature in creatures.values() {
+        for (shown, creature) in creatures.values().enumerate() {
             if shown >= 6 {
                 println!("  … и ещё {}", creatures.len() - shown);
                 break;
@@ -747,7 +746,6 @@ fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
                 if creature.has_flag(creature_flag::IS_EVIL) { "evil " } else { "" },
                 if creature.has_flag(creature_flag::AVAILABLE_VIA_PORTAL) { "portal" } else { "" },
             );
-            shown += 1;
         }
         // Порт логики imp/dwarf из readCreatures
         let imp = creatures.values().find(|c| {
@@ -1054,8 +1052,8 @@ fn cmd_kmf(wad_path: &Path) -> ExitCode {
                 }
                 total_tris += tris;
                 total_verts += verts;
-                if example.is_none() && kmf.mesh.is_some() {
-                    let mesh = kmf.mesh.as_ref().unwrap();
+                if example.is_none() {
+                    if let Some(mesh) = kmf.mesh.as_ref() {
                     let first_geom = mesh.geoms.first().map(|g| format!("({:.3},{:.3},{:.3})", g[0], g[1], g[2])).unwrap_or("-".into());
                     example = Some(format!(
                         "{name}: материалов={} геометрий={} спрайтов={} трис={verts} scale={:.3} pos=({:.2},{:.2},{:.2}) geom0={first_geom}",
@@ -1065,6 +1063,7 @@ fn cmd_kmf(wad_path: &Path) -> ExitCode {
                         mesh.scale,
                         mesh.pos[0], mesh.pos[1], mesh.pos[2],
                     ));
+                    }
                 }
             }
             Err(e) => {
@@ -1518,7 +1517,7 @@ fn cmd_bf4(path: &Path, out_dir: &Path) -> ExitCode {
         let ox = col * cell_w + 2;
         for y in 0..e.height as usize {
             for x in 0..e.width as usize {
-                let idx = y * ((e.width as usize + 1) / 2) + x / 2;
+                let idx = y * (e.width as usize).div_ceil(2) + x / 2;
                 let nib = if x % 2 == 0 {
                     e.image.get(idx).map(|b| b >> 4).unwrap_or(0)
                 } else {
@@ -1571,7 +1570,7 @@ fn cmd_spr(path: &Path, out_dir: &Path) -> ExitCode {
         let path = out_dir.join(format!("{stem}#{i}.png"));
         // RGBA-байты -> упакованные u32 (write_png ждёт R в битах 16-23)
         let mut packed = Vec::with_capacity(frame.pixels.len() / 4);
-        for px in frame.pixels.chunks_exact(4) {
+        for px in frame.pixels.as_chunks::<4>().0 {
             packed.push(((px[0] as u32) << 16) | ((px[1] as u32) << 8) | px[2] as u32 | ((px[3] as u32) << 24));
         }
         if write_png(&path, frame.width as u32, frame.height as u32, &packed).is_ok() {

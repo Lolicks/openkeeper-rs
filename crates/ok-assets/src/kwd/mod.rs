@@ -485,7 +485,7 @@ fn read_level(header: &KwdHeader, r: &mut ByteReader) -> Result<LevelInfo, KwdEr
         // Java: UTF_16LE. Суррогатная пара должна дать один символ, поэтому
         // декодируем как последовательность code unit, а не по одному.
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         Ok(String::from_utf16_lossy(&units))
@@ -801,14 +801,14 @@ impl KwdFile {
         // Сначала данные карты (нужны для setWater/setLava при чтении terrain)
         for path in &paths {
             if path.id == MapDataType::MAP {
-                self.load_file(&base_path.join(&path.path))?;
+                self.load_file(base_path.join(&path.path))?;
                 break;
             }
         }
         // Затем все остальные каталоги по порядку
         for path in &paths {
             if path.id != MapDataType::MAP {
-                self.load_file(&base_path.join(&path.path))?;
+                self.load_file(base_path.join(&path.path))?;
             }
         }
         Ok(())
@@ -1201,7 +1201,7 @@ mod tests {
         assert_eq!(MapDataType::from_value(0), Some(MapDataType::GLOBALS));
         assert_eq!(MapDataType::from_value(270), Some(MapDataType::EFFECTS));
         assert_eq!(MapDataType::from_value(999), None);
-        assert!(MapDataType(999).is_known() == false);
+        assert!(!MapDataType(999).is_known());
         assert!(MapDataType::MAP.is_known());
     }
 
@@ -1434,7 +1434,7 @@ mod tests {
 
         // Явно проверяем и «все биты», и известный бит.
         assert_eq!(
-            u32::MAX & terrain::terrain_flag::MASK,
+            terrain::terrain_flag::MASK,
             terrain::terrain_flag::MASK
         );
         assert_eq!(0x0040_0000 & terrain::terrain_flag::MASK, 0); // не объявлен
@@ -1444,52 +1444,52 @@ mod tests {
         );
 
         assert_eq!(
-            u32::MAX & catalog::room_flag::MASK,
+            catalog::room_flag::MASK,
             catalog::room_flag::MASK
         );
         assert_eq!(0x4000 & catalog::room_flag::MASK, 0);
         assert_eq!(
-            u32::MAX & catalog::object_flag::MASK,
+            catalog::object_flag::MASK,
             catalog::object_flag::MASK
         );
         assert_eq!(0x0800 & catalog::object_flag::MASK, 0);
 
         assert_eq!(
-            u32::MAX & creatures::creature_flag::MASK,
+            creatures::creature_flag::MASK,
             creatures::creature_flag::MASK
         );
-        assert_eq!(u32::MAX & creatures::creature_flag2::MASK, 0xF);
-        assert_eq!(u32::MAX & creatures::creature_flag3::MASK, 0xF);
+        assert_eq!(creatures::creature_flag2::MASK, 0xF);
+        assert_eq!(creatures::creature_flag3::MASK, 0xF);
 
-        assert_eq!(u32::MAX & catalog2::door_flag::MASK, 0xE0);
+        assert_eq!(catalog2::door_flag::MASK, 0xE0);
         assert_eq!(
-            u32::MAX & catalog2::trap_flag::MASK,
+            catalog2::trap_flag::MASK,
             catalog2::trap_flag::MASK
         );
         assert_eq!(0x4 & catalog2::trap_flag::MASK, 0);
-        assert_eq!(u32::MAX & catalog2::shot_flag::MASK, 0x1FF);
-        assert_eq!(u32::MAX & catalog2::shot_process_flag::MASK, 0x1FF);
-        assert_eq!(u32::MAX & catalog2::creature_spell_flag::MASK, 0x1EF);
-        assert_eq!(u32::MAX & catalog2::keeper_spell_flag::MASK, 0x1E);
+        assert_eq!(catalog2::shot_flag::MASK, 0x1FF);
+        assert_eq!(catalog2::shot_process_flag::MASK, 0x1FF);
+        assert_eq!(catalog2::creature_spell_flag::MASK, 0x1EF);
+        assert_eq!(catalog2::keeper_spell_flag::MASK, 0x1E);
         assert_eq!(
-            u32::MAX & catalog2::effect_flag::MASK,
+            catalog2::effect_flag::MASK,
             catalog2::effect_flag::MASK
         );
         assert_eq!(
-            u32::MAX & catalog2::effect_element_flag::MASK,
+            catalog2::effect_element_flag::MASK,
             catalog2::effect_element_flag::MASK
         );
 
         assert_eq!(
-            u32::MAX & art::art_resource_flag::MASK,
+            art::art_resource_flag::MASK,
             art::art_resource_flag::MASK
         );
-        assert_eq!(u32::MAX & art::light_flag::MASK, 0x3887);
+        assert_eq!(art::light_flag::MASK, 0x3887);
 
-        assert_eq!(0xFFu8 & things::thing_creature_flag::MASK, 0xFF);
-        assert_eq!(0xFFu8 & things::thing_creature_flag2::MASK, 0x0F);
-        assert_eq!(0xFFFFu16 & things::action_point_flag::MASK, 0x7D);
-        assert_eq!(u32::MAX & things::camera_flag::MASK, 0xFF);
+        assert_eq!(things::thing_creature_flag::MASK, 0xFF);
+        assert_eq!(things::thing_creature_flag2::MASK, 0x0F);
+        assert_eq!(things::action_point_flag::MASK, 0x7D);
+        assert_eq!(things::camera_flag::MASK, 0xFF);
     }
 
     // --- Слияние повторных секций (override) ------------------------------

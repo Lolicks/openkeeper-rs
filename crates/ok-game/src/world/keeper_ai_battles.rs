@@ -254,11 +254,8 @@ impl World {
         if c.ai_state == Some(AiState::Sleeping) {
             return true;
         }
-        if let Some(work) = c.lair_work {
-            match work {
-                super::LairWork::Claim { .. } | super::LairWork::Sleep { .. } => return true,
-                _ => {}
-            }
+        if let Some(super::LairWork::Claim { .. } | super::LairWork::Sleep { .. }) = c.lair_work {
+            return true;
         }
         c.eat_work.is_some() || c.pay_work.is_some()
     }
@@ -282,7 +279,7 @@ impl World {
         else {
             return false;
         };
-        let spell_cost = i32::from(spell.mana_cost);
+        let spell_cost = spell.mana_cost;
         for fighter in self.ai_creatures(player_id) {
             if !self.ai_is_fighting_creature(fighter) {
                 continue;
@@ -337,7 +334,7 @@ impl World {
                     super::spells::KeeperSpellTarget::NONE,
                     self.game_time,
                 );
-                if self.keeper(player_id).map_or(false, |keeper| keeper.mana() < mana) {
+                if self.keeper(player_id).is_some_and(|keeper| keeper.mana() < mana) {
                     state.call_to_arms = true;
                     state.call_to_arms_tile = Some(tile);
                     state.call_to_arms_ticks = i32::from(ai.remove_call_to_arms_after_seconds);
@@ -427,7 +424,7 @@ impl World {
                 spell_target.unwrap_or_default(),
                 self.game_time,
             );
-            if self.keeper(player_id).map_or(false, |keeper| keeper.mana() < mana) {
+            if self.keeper(player_id).is_some_and(|keeper| keeper.mana() < mana) {
                 return true;
             }
             return false;
@@ -443,9 +440,7 @@ impl World {
         defensive: bool,
         rng: &mut JavaRandom,
     ) -> Option<ok_assets::kwd::catalog2::KeeperSpell> {
-        let Some(spells) = kwd.keeper_spells.as_ref() else {
-            return None;
-        };
+        let spells = kwd.keeper_spells.as_ref()?;
         let mut sorted: Vec<&ok_assets::kwd::catalog2::KeeperSpell> = spells.values().collect();
         sorted.sort_by_key(|spell| spell.keeper_spell_id);
         let mut last: Option<ok_assets::kwd::catalog2::KeeperSpell> = None;
@@ -469,7 +464,7 @@ impl World {
                 && discovered
             {
                 last = Some(spell.clone());
-                let bound = (i32::from(spell.mana_cost) / BATTLE_SPELL_MANA_STEP
+                let bound = (spell.mana_cost / BATTLE_SPELL_MANA_STEP
                     + if defensive { 1 } else { 2 })
                 .max(1);
                 if BATTLE_SPELL_ROLL as i32 - i32::from(ai.spells_power_preference)
@@ -494,10 +489,10 @@ impl World {
         if !state.call_to_arms {
             return;
         }
-        let mut reason = state.call_to_arms_ticks == 0;
+        let reason = state.call_to_arms_ticks == 0;
+        let mut lift = reason;
         if !reason {
             let Some(flag) = state.call_to_arms_tile else {
-                reason = true;
                 return;
             };
             let centre = [f32::from(flag.0), f32::from(flag.1)];
@@ -527,7 +522,7 @@ impl World {
                 }
             }
             if enemies < i32::from(ai.remove_call_to_arms_if_less_than_enemy_creatures) {
-                reason = true;
+                lift = true;
             }
         }
         if !reason {
@@ -537,10 +532,10 @@ impl World {
                 .filter(|&id| !self.creatures[id.0].worker)
                 .count() as i32;
             if fighters < i32::from(ai.remove_call_to_arms_if_total_creatures_less_than) {
-                reason = true;
+                lift = true;
             }
         }
-        if reason {
+        if lift {
             self.cancel_call_to_arms(kwd, player_id, self.game_time);
             state.call_to_arms = false;
             state.call_to_arms_ticks = 0;
@@ -568,11 +563,7 @@ impl World {
             let reason = if creature.combat_pit_fighter {
                 if health.current < health.maximum * PIT_FIGHTER_RETREAT_HEALTH_PERCENTAGE / 100 {
                     true
-                } else if creature_level > 0 && i32::from(creature.level) >= creature_level {
-                    true
-                } else {
-                    false
-                }
+                } else { creature_level > 0 && i32::from(creature.level) >= creature_level }
             } else if health.current < retreat_health * health.maximum / 100
                 && !self.ai_is_helpless(creature_id)
             {
@@ -781,7 +772,7 @@ impl World {
         } else {
             let mut tile = state.attack_tiles[attack];
             let lost_land = tile.is_some_and(|tile| {
-                self.tile(tile.0, tile.1).map_or(true, |t| t.owner_id != player_id)
+                self.tile(tile.0, tile.1).is_none_or(|t| t.owner_id != player_id)
             });
             if lost_land {
                 if let Some(current) = tile {
@@ -1253,9 +1244,7 @@ impl World {
         let creatures = self.ai_creatures(player_id);
         let walker_id = self.ai_walker_id(kwd, player_id)?;
         let walker_position = self.creatures[walker_id.0].pose.position;
-        let Some(walker_tile) = position_tile(walker_position) else {
-            return None;
-        };
+        let walker_tile = position_tile(walker_position)?;
         let enemies: Vec<u8> = self
             .keeper_ai_enemies
             .iter()
@@ -1395,7 +1384,7 @@ impl World {
             super::spells::KeeperSpellTarget::NONE,
             self.game_time,
         );
-        if self.keeper(player_id).map_or(false, |keeper| keeper.mana() >= mana) {
+        if self.keeper(player_id).is_some_and(|keeper| keeper.mana() >= mana) {
             return true;
         }
         state.call_to_arms = true;

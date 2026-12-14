@@ -62,7 +62,7 @@ fn texture_number(name: &str) -> Option<u32> {
 }
 
 /// Компаратор `TextureSorter`: числовой суффикс, затем регистронезависимо.
-pub(crate) fn texture_sorter(a: &String, b: &String) -> std::cmp::Ordering {
+pub(crate) fn texture_sorter(a: &str, b: &str) -> std::cmp::Ordering {
     match (texture_number(a), texture_number(b)) {
         (Some(x), Some(y)) if x != y => x.cmp(&y),
         _ => a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
@@ -73,7 +73,7 @@ pub(crate) fn texture_sorter(a: &String, b: &String) -> std::cmp::Ordering {
 /// отсортированный `TextureSorter`.
 fn alternative_texture_names(textures: &[String]) -> Vec<String> {
     let mut names = textures.to_vec();
-    names.sort_by(texture_sorter);
+    names.sort_by(|a, b| texture_sorter(a, b));
     names
 }
 
@@ -366,8 +366,8 @@ fn push_sprite(
 
     let mut indices = Vec::with_capacity(triangles.len() * 3);
     for tri in triangles {
-        for i in 0..3 {
-            let vi = tri.indices[i] as usize;
+        for &index in &tri.indices {
+            let vi = index as usize;
             if vi < positions.len() {
                 indices.push(vi as u32);
             }

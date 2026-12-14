@@ -276,8 +276,9 @@ pub struct HudValues {
 }
 
 /// Тип элемента во вкладке.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HudItemKind {
+    #[default]
     Room,
     Spell,
     Creature,
@@ -294,12 +295,6 @@ impl HudItemKind {
             Self::Door => "door",
             Self::Trap => "trap",
         }
-    }
-}
-
-impl Default for HudItemKind {
-    fn default() -> Self {
-        Self::Room
     }
 }
 
@@ -375,18 +370,13 @@ impl Default for HudTabContent {
 }
 
 /// Порт `CustomTabGroupControl` из `GameHUD.xml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HudTab {
+    #[default]
     Creatures,
     Rooms,
     Spells,
     Workshop,
-}
-
-impl Default for HudTab {
-    fn default() -> Self {
-        Self::Creatures
-    }
 }
 
 impl HudTab {
@@ -1817,13 +1807,11 @@ impl HudModel {
     pub fn elements(&self) -> Vec<HudElement> {
         let l = &self.layout;
         let v = &self.values;
-        let mut out = Vec::new();
-
         // Верхняя панель: фон, мана, золото, день выплаты, подсказка.
-        out.push(
+        let mut out = vec![
             HudElement::new("top_panel", l.top_panel, HudElementKind::Panel)
                 .with_color(COLOR_TOP_PANEL),
-        );
+        ];
         out.push(
             HudElement::new("top_bar", l.top_bar, HudElementKind::Image).with_texture(TEX_BAR),
         );

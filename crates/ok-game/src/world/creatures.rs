@@ -86,10 +86,13 @@ pub enum SpawnKind {
 pub(super) const HERO_LAIR_TERRAIN_ID: u8 = 35;
 
 /// Порт `PlayerObjective.ObjectiveType.KILL` (`MAKE_OBJECTIVE`, targetId 1).
+#[allow(dead_code)] // Цели `MAKE_OBJECTIVE` создаются задачами героев.
 pub const PLAYER_OBJECTIVE_KILL: u8 = 1;
 /// Порт `PlayerObjective.ObjectiveType.IMPRISON` (`MAKE_OBJECTIVE`, targetId 2).
+#[allow(dead_code)]
 pub const PLAYER_OBJECTIVE_IMPRISON: u8 = 2;
 /// Порт `PlayerObjective.ObjectiveType.CONVERT` (`MAKE_OBJECTIVE`, targetId 3).
+#[allow(dead_code)]
 pub const PLAYER_OBJECTIVE_CONVERT: u8 = 3;
 
 /// Порт компонента `Turncoat`: существо до `end_time` сражается на стороне
@@ -133,13 +136,13 @@ pub(super) struct Poisoned {
 /// Дистанция и перезарядка берутся из каталога по id при касте, как
 /// `range`/`rechargeTime` runtime-компонента при создании в Java.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct CreatureSpellSlot {
+pub(crate) struct CreatureSpellSlot {
     /// `CreatureSpell.creatureSpellId`: ключ каталога
     /// `KwdFile.creature_spells`.
-    pub(super) spell_id: u8,
+    pub(crate) spell_id: u8,
     /// Момент, когда заклинание снова готово (`start + recharge / 0.8`);
     /// `-inf` у свежего заклинания — готово всегда.
-    pub(super) recharge_until: f64,
+    pub(crate) recharge_until: f64,
 }
 
 /// Порт компонента `SummonedReaper`. Создаётся заклинанием вызова Рогатого
@@ -1218,7 +1221,7 @@ impl World {
                 landed_pending_idle: false,
                 stun_duration: def.attributes.stun_duration,
                 kill_player: None,
-                senses: (condition != CreatureCondition::Dead).then(|| super::combat::Senses {
+                senses: (condition != CreatureCondition::Dead).then_some(super::combat::Senses {
                     hear: attrs.distance_can_hear,
                     see: def.attributes.distance_can_see,
                 }),

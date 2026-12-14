@@ -535,7 +535,7 @@ impl World {
         }
         let (heart_x, heart_y) = self.keeper(keeper)?.dungeon_heart_location()?;
         let location = (u16::try_from(heart_x).ok()?, u16::try_from(heart_y).ok()?);
-        let Some(start) = position_tile(self.creatures[id.0].pose.position) else { return None };
+        let start = position_tile(self.creatures[id.0].pose.position)?;
         let target = self
             .rooms
             .iter()

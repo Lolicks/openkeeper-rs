@@ -177,7 +177,7 @@ fn three_by_three(instance: &RoomInstance, name: &str) -> Vec<FloorPiece> {
 }
 
 /// Порт `FiveByFiveRotatedConstructor.constructFloor`.
-fn five_by_five(instance: &RoomInstance, room: &Room, name: &str) -> Vec<FloorPiece> {
+fn five_by_five(instance: &RoomInstance, _room: &Room, name: &str) -> Vec<FloorPiece> {
     let Some(matrix) = RoomMatrix::from_room(instance) else {
         return Vec::new();
     };
@@ -821,11 +821,9 @@ fn normal_floor(instance: &RoomInstance, name: &str, workshop: bool) -> Vec<Floo
             let [n, ne, e, se, s, sw, w, nw] = matrix.neighbours(x, y);
             let all_neighbours = n && ne && e && se && s && sw && w && nw;
             let use_big = all_neighbours
-                && big_tiles
-                    .as_mut()
-                    .map_or(true, |state| {
-                        workshop_use_big(state, matrix.width, matrix.height, x, y)
-                    });
+                && big_tiles.as_mut().is_none_or(|state| {
+                    workshop_use_big(state, matrix.width, matrix.height, x, y)
+                });
             if use_big {
                 pieces.push(FloorPiece {
                     model: format!("{name}9"),
@@ -1006,7 +1004,7 @@ mod tests {
     #[test]
     fn temple_pools_cover_fully_inside_tiles() {
         // R9: у 5x5 полностью внутренние — 3x3 = 9 тайлов, один водоём.
-        let temple = room("Temple", TileConstruction::DoubleQuad);
+        let _temple = room("Temple", TileConstruction::DoubleQuad);
         let pools = build_temple_pools(&instance(&rect(5, 5), None));
         assert_eq!(pools.len(), 1);
         assert_eq!(pools[0].coordinates.len(), 9);

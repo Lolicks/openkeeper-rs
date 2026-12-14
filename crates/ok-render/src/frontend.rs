@@ -173,7 +173,7 @@ fn pick_in(
         else {
             continue;
         };
-        if best.map_or(true, |(best_t, _)| t < best_t) {
+        if best.is_none_or(|(best_t, _)| t < best_t) {
             best = Some((t, &spot.level));
         }
     }

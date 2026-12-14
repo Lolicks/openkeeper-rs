@@ -165,6 +165,7 @@ impl World {
     /// скорости > 0 или процессе `INSTANTANEOUS_HIT` (без требования
     /// `MOVE_TOWARDS_TARGET`); выстрел ловушки/прочего — только с
     /// `MOVE_TOWARDS_TARGET` и скоростью > 0.
+    #[allow(clippy::too_many_arguments)]
     pub fn fire_shot(
         &mut self,
         kwd: &KwdFile,
@@ -215,6 +216,7 @@ impl World {
     /// Порт `ShotsController.createShot`: мгновенный выстрел (`Pressure`/
     /// `Trigger` ловушки, заклинания хранителя) — урон и `process` сразу,
     /// без летящей сущности.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_shot(
         &mut self,
         kwd: &KwdFile,
@@ -998,10 +1000,7 @@ impl World {
     }
 
     fn process_shot(&mut self, kwd: &KwdFile, mut shot: WorldShot) -> Option<WorldShot> {
-        let Some(definition) = kwd.shots.as_ref().and_then(|shots| shots.get(&shot.shot_id))
-        else {
-            return None;
-        };
+        let definition = kwd.shots.as_ref().and_then(|shots| shots.get(&shot.shot_id))?;
         let mut health = shot.health;
         if shot_is_out_of_range(shot.start, shot.position, shot.max_range) {
             health = 0;
@@ -1133,9 +1132,7 @@ impl World {
         flight: &WorldShot,
         position: [f32; 3],
     ) -> Option<ShotHitThing> {
-        let Some(collide) = shot.parsed_collide_type() else {
-            return None;
-        };
+        let collide = shot.parsed_collide_type()?;
         if collide == ShotCollideType::None {
             return None;
         }
@@ -2076,7 +2073,7 @@ mod tests {
         use ok_assets::kwd::terrain::terrain_flag as tf;
         use ok_assets::kwd::variables::MiscVariable;
 
-        let (mut kwd, mut world) = world_with(
+        let (mut kwd, _) = world_with(
             5,
             vec![1, 2, 1, 1, 1],
             vec![process_shot(ShotProcessType::Tremor)],
@@ -2093,7 +2090,7 @@ mod tests {
             tremor_var,
             MiscVariable::with_raw(tremor_var, 20, 0, 0),
         );
-        world = World::new(&kwd, &[PLAYER]).unwrap();
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
         world.tile_mut(1, 0).unwrap().owner_id = PLAYER;
         assert!(world.create_shot(&kwd, 1, 30, 2, PLAYER, [2.0, 1.0, 0.0], None, None));
         let mut rng = crate::navigation::JavaRandom::new(0);

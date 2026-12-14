@@ -563,6 +563,7 @@ mod tests {
 
     /// 5×3: тайл двери (2, 1) — своя земля; `walls` — SOLID-скалы.
     fn door_kwd(door_flags: u32, walls: &[(u16, u16)]) -> KwdFile {
+        #[allow(clippy::let_and_return)] // Конструкция KwdFile читается по полям.
         let width = 5u16;
         let height = 3u16;
         let mut tiles = Vec::with_capacity(usize::from(width * height));
@@ -583,7 +584,8 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let kwd = KwdFile {
+        
+        KwdFile {
             map: Some(GameMap {
                 width: u32::from(width),
                 height: u32::from(height),
@@ -615,8 +617,7 @@ mod tests {
                 .collect(),
             ),
             ..KwdFile::default()
-        };
-        kwd
+        }
     }
 
     fn door_world(door_flags: u32, walls: &[(u16, u16)]) -> (KwdFile, World) {

@@ -2,6 +2,7 @@
 //! карте — 12 типов, каждый со своим тегом (194..205).
 //!
 //! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
+#![allow(clippy::field_reassign_with_default)]
 
 use super::{KwdError, KwdHeader};
 use crate::bytes::{java_trim, ByteReader};
@@ -406,8 +407,8 @@ pub fn read_things(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Thing>,
                 let mut t = ObjectThing::default();
                 t.pos_x = reader.read_i32()?;
                 t.pos_y = reader.read_i32()?;
-                for x in 0..4 {
-                    t.unknown1[x] = reader.read_u8()?;
+                for slot in &mut t.unknown1 {
+                    *slot = reader.read_u8()?;
                 }
                 t.keeper_spell_id = reader.read_i32()?;
                 t.money_amount = reader.read_i32()?;
@@ -436,8 +437,8 @@ pub fn read_things(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Thing>,
                 t.door_id = reader.read_u8()?;
                 t.player_id = reader.read_u8()?;
                 t.flag = reader.read_u8()?; // readByteAsEnum
-                for x in 0..3 {
-                    t.unknown2[x] = reader.read_u8()?;
+                for slot in &mut t.unknown2 {
+                    *slot = reader.read_u8()?;
                 }
                 Thing::Door(t)
             }
@@ -514,13 +515,13 @@ pub fn read_things(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Thing>,
                 t.x0c = reader.read_i32()?;
                 t.width = reader.read_u16()?;
                 t.height = reader.read_u16()?;
-                for x in 0..4 {
-                    t.effect_ids[x] = reader.read_u16()?;
+                for slot in &mut t.effect_ids {
+                    *slot = reader.read_u16()?;
                 }
                 t.frequency = reader.read_u8()?;
                 t.id = reader.read_u8()?;
-                for x in 0..6 {
-                    t.pad[x] = reader.read_u8()?;
+                for slot in &mut t.pad {
+                    *slot = reader.read_u8()?;
                 }
                 Thing::EffectGenerator(t)
             }
@@ -618,8 +619,8 @@ fn read_good_creature(reader: &mut ByteReader, t: &mut GoodCreature) -> Result<(
     t.objective_target_player_id = reader.read_u8()?;
     t.objective = reader.read_u8()?;
     t.base.creature_id = i16::from(reader.read_u8()?);
-    for x in 0..2 {
-        t.unknown1[x] = reader.read_u8()?;
+    for slot in &mut t.unknown1 {
+        *slot = reader.read_u8()?;
     }
     t.flags2 = reader.read_u8()? & thing_creature_flag2::MASK;
     Ok(())

@@ -389,7 +389,8 @@ impl CutscenePlayer {
 
 /// RGBA8 от `TgqFrame::to_rgba` → упакованные `0xAARRGGBB` для кеша текстур.
 fn rgba_to_argb(rgba: &[u8]) -> Vec<u32> {
-    rgba.chunks_exact(4)
+    rgba.as_chunks::<4>().0
+        .iter()
         .map(|p| {
             ((p[3] as u32) << 24)
                 | ((p[0] as u32) << 16)

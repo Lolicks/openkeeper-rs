@@ -56,8 +56,8 @@ const VERTICAL: [TorchDirection; 2] = [TorchDirection::West, TorchDirection::Eas
 
 /// Порт `TorchPlacement.getTorchDirections(x, y)`.
 fn base_directions(x: u16, y: u16) -> Vec<TorchDirection> {
-    let horizontal = x % 2 != 0;
-    let vertical = y % 2 == 0;
+    let horizontal = !x.is_multiple_of(2);
+    let vertical = y.is_multiple_of(2);
     match (horizontal, vertical) {
         (true, true) => ALL.to_vec(),
         (true, false) => HORIZONTAL.to_vec(),
@@ -231,13 +231,10 @@ fn add_torch(
     let (angle, offset) = direction.placement();
 
     if tile_terrain.has_flag(terrain_flag::ROOM) {
-        let Some(room_def) = kwd
+        let room_def = kwd
             .rooms_by_terrain_id
             .as_ref()
-            .and_then(|rooms| rooms.get(&tile_terrain.terrain_id))
-        else {
-            return None;
-        };
+            .and_then(|rooms| rooms.get(&tile_terrain.terrain_id))?;
         // Java: `name = null`, если у комнаты нет ресурса факела, но свет
         // добавляется всё равно. Пустая строка = модель отсутствует.
         model = room_def

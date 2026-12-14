@@ -11,7 +11,7 @@
 //! устройство при этом занято и жертву на него не кладут.
 //!
 //! Событие шока электростула (`CreatureTorturingSystem.playTortureSounds`
-//! + `CreatureViewSystem.isShockDue`): первый шок при посадке, затем каждые
+//! и `CreatureViewSystem.isShockDue`): первый шок при посадке, затем каждые
 //! 6 с (3 с электрошока + 3 с сидения), без кадров анимации скелета.
 //!
 //! Перестройка комнаты (`refreshDevices`) перенесена лениво: в такте
@@ -26,12 +26,12 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use ok_assets::kwd::creatures::{animation_type, creature_flag2, Creature};
+use ok_assets::kwd::creatures::{creature_flag2, Creature};
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
 use crate::movement::{position_tile, PlanePoint};
-use crate::navigation::{offset, room_accessible, JavaRandom, PathFinder, Point};
+use crate::navigation::{offset, JavaRandom, PathFinder, Point};
 
 use super::events::{GameEvent, GameEventType, ThingFlag};
 use super::mood::REASON_OTHER;
@@ -1255,18 +1255,20 @@ impl World {
             return;
         }
         let revealed = entry.rooms_revealed.clone();
-        for (index, room) in self.rooms.iter().enumerate() {
-            if room.owner_id == victim_owner
+        let next_room = self.rooms.iter().enumerate().find_map(|(index, room)| {
+            (room.owner_id == victim_owner
                 && !room.destroyed
-                && !revealed.contains(&(index as u32))
-            {
-                entry.rooms_revealed.insert(index as u32);
-                let tiles = room.coordinates.clone();
-                drop(entry);
-                if let Some(fog) = self.fog_of_war_mut() {
-                    fog.reveal_script_tiles(&tiles, true);
-                }
-                return;
+                && !revealed.contains(&(index as u32)))
+            .then(|| (index as u32, room.coordinates.clone()))
+        });
+        if let Some((index, tiles)) = next_room {
+            self.keeper_info
+                .entry((player, victim_owner))
+                .or_default()
+                .rooms_revealed
+                .insert(index);
+            if let Some(fog) = self.fog_of_war_mut() {
+                fog.reveal_script_tiles(&tiles, true);
             }
         }
     }

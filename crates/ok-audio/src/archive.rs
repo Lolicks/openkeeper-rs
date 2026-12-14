@@ -427,14 +427,17 @@ fn find_sdt_file(sfx_root: &Path, archive_name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Разобранная категория или архив звука по требованию.
+type LazySound<T> = Option<Arc<T>>;
+
 /// Корень звуковых данных и кэш разобранных категорий/архивов.
 #[derive(Debug)]
 pub struct SoundBank {
     sfx_root: PathBuf,
     /// Ключ — (useGlobal, имя категории в верхнем регистре).
-    categories: RefCell<HashMap<(bool, String), Option<Arc<SoundCategory>>>>,
+    categories: RefCell<HashMap<(bool, String), LazySound<SoundCategory>>>,
     /// Ключ — имя архива из `BANK.map` в нижнем регистре.
-    archives: RefCell<HashMap<String, Option<Arc<SoundArchive>>>>,
+    archives: RefCell<HashMap<String, LazySound<SoundArchive>>>,
     rng: Cell<u64>,
 }
 

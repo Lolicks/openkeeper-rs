@@ -167,11 +167,11 @@ fn room_offset(direction: WallDirection) -> [f32; 3] {
     }
 }
 
-fn find_section<'a>(
-    instance: &'a RoomInstance,
+fn find_section(
+    instance: &RoomInstance,
     p: (u16, u16),
     direction: WallDirection,
-) -> Option<(&'a WallSection, usize)> {
+) -> Option<(&WallSection, usize)> {
     for section in &instance.wall_sections {
         if section.direction != direction {
             continue;

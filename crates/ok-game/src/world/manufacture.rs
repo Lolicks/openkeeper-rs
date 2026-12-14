@@ -129,266 +129,7 @@ pub struct ManufactureWork {
     rounds: u32,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ok_assets::kwd::catalog::{room_flag, Room};
-    use ok_assets::kwd::catalog2::Trap;
-    use ok_assets::kwd::creatures::{job_type, CreatureAttributes, JobPreference};
-    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
-    use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing, TrapThing};
-    use ok_assets::kwd::variables::{MiscVariable, Variables};
-    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
 
-    const OWNER: u8 = 3;
-
-    fn fixture() -> (KwdFile, World, WorldCreatureId) {
-        let misc = |id: i32, value: f32| {
-            (id, MiscVariable { variable_id: id, value, unknown1: 0, unknown2: 0 })
-        };
-        let kwd = KwdFile {
-            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
-            map: Some(GameMap {
-                width: 10,
-                height: 8,
-                tiles: (0..8)
-                    .flat_map(|y| {
-                        (0..10).map(move |x| Tile {
-                            terrain_id: if (1..=3).contains(&x) && (1..=3).contains(&y) {
-                                10
-                            } else {
-                                1
-                            },
-                            player_id: OWNER,
-                            bridge: BridgeTerrainType::None,
-                            unknown: 0,
-                        })
-                    })
-                    .collect(),
-            }),
-            terrain_tiles: Some(
-                [
-                    (1, terrain_flag::OWNABLE),
-                    (10, terrain_flag::ROOM | terrain_flag::OWNABLE),
-                ]
-                .into_iter()
-                .map(|(id, flags)| (id, Terrain { terrain_id: id, flags, ..Terrain::default() }))
-                .collect(),
-            ),
-            rooms_by_terrain_id: Some(
-                [Room {
-                    room_id: 10,
-                    terrain_id: 10,
-                    flags: room_flag::SPECIAL_TILES,
-                    objects: [31, 0, 0, 0, 0, 0, 0, 0],
-                    ..Room::default()
-                }]
-                .into_iter()
-                .map(|room| (room.terrain_id, room))
-                .collect(),
-            ),
-            creatures: Some(
-                [(
-                    2,
-                    Creature {
-                        creature_id: 2,
-                        lair_object_id: 21,
-                        happy_jobs: [
-                            JobPreference {
-                                job_type: job_type::MANUFACTURE,
-                                chance: 100,
-                                ..JobPreference::default()
-                            },
-                            JobPreference::default(),
-                            JobPreference::default(),
-                        ],
-                        attributes: CreatureAttributes {
-                            width: 0.75,
-                            hp: 100,
-                            speed: 2.0,
-                            ..CreatureAttributes::default()
-                        },
-                        ..Creature::default()
-                    },
-                )]
-                .into(),
-            ),
-            traps: Some(
-                [(
-                    1,
-                    Trap {
-                        trap_id: 1,
-                        manuf_to_build: 25,
-                        manuf_crate_object_id: 40,
-                        ..Trap::default()
-                    },
-                )]
-                .into(),
-            ),
-            vars: Variables {
-                variables: [misc(
-                    MiscType::ManufacturePointLossWhileNoWorkersPerSecond.value(),
-                    100.0,
-                )]
-                .into_iter()
-                .collect(),
-                ..Variables::default()
-            },
-            things: Some(vec![
-                Thing::KeeperCreature(KeeperCreature {
-                    player_id: OWNER,
-                    base: CreatureThing {
-                        creature_id: 2,
-                        pos_x: 6,
-                        pos_y: 5,
-                        level: 1,
-                        initial_health: 100,
-                        flags: thing_creature_flag::WILL_FIGHT,
-                        ..CreatureThing::default()
-                    },
-                    ..KeeperCreature::default()
-                }),
-                Thing::Trap(TrapThing {
-                    pos_x: 6,
-                    pos_y: 6,
-                    number_of_shots: 0,
-                    trap_id: 1,
-                    player_id: OWNER,
-                    ..TrapThing::default()
-                }),
-            ]),
-            ..KwdFile::default()
-        };
-        let mut world = World::new(&kwd, &[OWNER]).expect("world");
-        world.creatures[0].manufacture_per_tick = 10;
-        (kwd, world, WorldCreatureId(0))
-    }
-
-    #[test]
-    fn order_from_blueprint_and_crate_completion() {
-        let (kwd, mut world, id) = fixture();
-        world.tick_manufacture(&kwd, 1.0 / 30.0);
-        let order = world.manufactures[&OWNER].order().expect("order");
-        assert_eq!(order.kind, ResearchableType::Trap);
-        assert_eq!(order.type_id, 1);
-        assert_eq!(order.manuf_to_build, 25);
-        assert_eq!(order.crate_object_id, 40);
-
-        let mut rng = JavaRandom::new(3);
-        world.tick_researcher(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
-        let task = world.creatures[id.0].manufacture_work.expect("manufacture assigned");
-        assert_eq!(task.bench_tile, (2, 2));
-        world.creatures[id.0].pose.position = task.position;
-        world.creatures[id.0].stop_navigation();
-        // 10 очков за такт: ящик на третьем такте работы (25 нужно).
-        for i in 1..=3 {
-            world.tick_researcher(&kwd, id, i as f64 * 0.1, 1.0 / 30.0, &mut rng);
-            world.tick_manufacture(&kwd, 1.0 / 30.0);
-        }
-        let room_index = world
-            .rooms
-            .iter()
-            .position(|room| room.room_id == WORKSHOP_ROOM_ID)
-            .expect("workshop") as u32;
-        let crates = &world.workshops[&room_index].crates;
-        assert_eq!(crates.len(), 1);
-        assert_eq!(crates[0].kind, ResearchableType::Trap);
-        assert_eq!(crates[0].type_id, 1);
-        let object = world.object(crates[0].object).expect("crate object");
-        assert_eq!(object.object_id, 40);
-        // Мастерская приняла ящик в хранилище — владелец мастерской.
-        assert_eq!(object.owner_id, OWNER);
-        // Первый штабель — первый свободный тайл комнаты (1,1), ящик один — в центре.
-        assert_eq!(object.position, [1.0, super::super::FLOOR_HEIGHT, 1.0]);
-        // Чертёж закрыт ящиком: следующего заказа нет.
-        assert!(world.manufactures[&OWNER].order().is_none());
-    }
-
-    /// H4: при полной мастерской готовый ящик остаётся лежать у верстака
-    /// нейтральным и в хранилище не попадает.
-    #[test]
-    fn crate_stays_loose_when_workshop_is_full() {
-        let (kwd, mut world, id) = fixture();
-        world.tick_manufacture(&kwd, 1.0 / 30.0);
-        let mut rng = JavaRandom::new(3);
-        world.tick_researcher(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
-        let task = world.creatures[id.0].manufacture_work.expect("manufacture assigned");
-        let room_index = task.room_index;
-        // Заполняем хранилище до живой вместимости записями-пустышками.
-        let capacity = world.crate_capacity_live(&kwd, room_index);
-        assert!(capacity > 0);
-        {
-            let any_object = world.objects().next().expect("object").0;
-            let storage = world.workshops.entry(room_index).or_default();
-            for _ in 0..capacity {
-                storage.crates.push(WorkshopCrate {
-                    object: any_object,
-                    kind: ResearchableType::Trap,
-                    type_id: 1,
-                    hauled_by: None,
-                });
-            }
-        }
-        // Три вызова исполнения добивают заказ (25 очков при 10/такт).
-        for _ in 0..3 {
-            world.manufacture_execute(&kwd, id);
-        }
-        let storage = &world.workshops[&room_index];
-        assert_eq!(storage.crates.len() as i32, capacity, "ящик не принят в хранилище");
-        // Новый объект ящика лежит у верстака нейтральным.
-        let loose = world
-            .objects()
-            .filter(|(_, object)| object.object_id == 40)
-            .last()
-            .expect("crate object");
-        assert_eq!(loose.1.owner_id, super::super::NEUTRAL_PLAYER_ID);
-        assert_eq!(
-            (loose.1.position[0], loose.1.position[2]),
-            (f32::from(task.bench_tile.0), f32::from(task.bench_tile.1))
-        );
-    }
-
-    #[test]
-    fn points_lost_without_workers() {
-        let (kwd, mut world, _id) = fixture();
-        world.manufactures.entry(OWNER).or_default().lose_points(0);
-        world.manufactures.get_mut(&OWNER).expect("control").progress = 50;
-        world.game_time = 1.1;
-        world.tick_manufacture(&kwd, 0.2);
-        assert_eq!(world.manufactures[&OWNER].progress(), 0);
-    }
-
-    #[test]
-    fn no_order_assignment_is_immediately_invalid() {
-        let (kwd, mut world, id) = fixture();
-        // Снимаем чертёж: без заказа работать нечего.
-        world.traps.clear();
-        world.tick_manufacture(&kwd, 1.0 / 30.0);
-        assert!(world.manufactures[&OWNER].order().is_none());
-        let mut rng = JavaRandom::new(3);
-        // M3: само назначение в Java не проверяет `isValid` — задача
-        // выдаётся (путь настроения `assign_manufacture_task` =
-        // `assignTask(assign=true)`), а первый же такт исполнения
-        // (`Manufacture.isValid`: нет заказа) снимает её в IDLE.
-        // Проба счастливых работ (`isTaskAvailable` =
-        // `assignTask(assign=false)`) заказ требует уже там, поэтому
-        // через `findWork` без заказа задача и не выдаётся.
-        let def = kwd
-            .creatures
-            .as_ref()
-            .expect("creatures")
-            .get(&2)
-            .expect("def")
-            .clone();
-        assert!(world.assign_manufacture_task(&kwd, id, &def, &mut rng));
-        let task = world.creatures[id.0].manufacture_work.expect("assigned regardless of order");
-        world.creatures[id.0].ai_state = Some(crate::world::AiState::Work);
-        world.creatures[id.0].pose.position = task.position;
-        world.creatures[id.0].stop_navigation();
-        world.tick_researcher(&kwd, id, 0.1, 1.0 / 30.0, &mut rng);
-        assert!(world.creatures[id.0].manufacture_work.is_none());
-    }
-}
 
 fn center(tile: Point) -> PlanePoint {
     [f32::from(tile.0), f32::from(tile.1)]
@@ -984,7 +725,7 @@ impl World {
         let finished = self
             .manufactures
             .get_mut(&owner)
-            .map_or(false, |control| control.manufacture(points, order.manuf_to_build));
+            .is_some_and(|control| control.manufacture(points, order.manuf_to_build));
         if !finished {
             return;
         }
@@ -1137,5 +878,266 @@ impl World {
             }
             object.position = [x, y, z];
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ok_assets::kwd::catalog::{room_flag, Room};
+    use ok_assets::kwd::catalog2::Trap;
+    use ok_assets::kwd::creatures::{job_type, CreatureAttributes, JobPreference};
+    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+    use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing, TrapThing};
+    use ok_assets::kwd::variables::{MiscVariable, Variables};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
+    const OWNER: u8 = 3;
+
+    fn fixture() -> (KwdFile, World, WorldCreatureId) {
+        let misc = |id: i32, value: f32| {
+            (id, MiscVariable { variable_id: id, value, unknown1: 0, unknown2: 0 })
+        };
+        let kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: 10,
+                height: 8,
+                tiles: (0..8)
+                    .flat_map(|y| {
+                        (0..10).map(move |x| Tile {
+                            terrain_id: if (1..=3).contains(&x) && (1..=3).contains(&y) {
+                                10
+                            } else {
+                                1
+                            },
+                            player_id: OWNER,
+                            bridge: BridgeTerrainType::None,
+                            unknown: 0,
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [
+                    (1, terrain_flag::OWNABLE),
+                    (10, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                ]
+                .into_iter()
+                .map(|(id, flags)| (id, Terrain { terrain_id: id, flags, ..Terrain::default() }))
+                .collect(),
+            ),
+            rooms_by_terrain_id: Some(
+                [Room {
+                    room_id: 10,
+                    terrain_id: 10,
+                    flags: room_flag::SPECIAL_TILES,
+                    objects: [31, 0, 0, 0, 0, 0, 0, 0],
+                    ..Room::default()
+                }]
+                .into_iter()
+                .map(|room| (room.terrain_id, room))
+                .collect(),
+            ),
+            creatures: Some(
+                [(
+                    2,
+                    Creature {
+                        creature_id: 2,
+                        lair_object_id: 21,
+                        happy_jobs: [
+                            JobPreference {
+                                job_type: job_type::MANUFACTURE,
+                                chance: 100,
+                                ..JobPreference::default()
+                            },
+                            JobPreference::default(),
+                            JobPreference::default(),
+                        ],
+                        attributes: CreatureAttributes {
+                            width: 0.75,
+                            hp: 100,
+                            speed: 2.0,
+                            ..CreatureAttributes::default()
+                        },
+                        ..Creature::default()
+                    },
+                )]
+                .into(),
+            ),
+            traps: Some(
+                [(
+                    1,
+                    Trap {
+                        trap_id: 1,
+                        manuf_to_build: 25,
+                        manuf_crate_object_id: 40,
+                        ..Trap::default()
+                    },
+                )]
+                .into(),
+            ),
+            vars: Variables {
+                variables: [misc(
+                    MiscType::ManufacturePointLossWhileNoWorkersPerSecond.value(),
+                    100.0,
+                )]
+                .into_iter()
+                .collect(),
+                ..Variables::default()
+            },
+            things: Some(vec![
+                Thing::KeeperCreature(KeeperCreature {
+                    player_id: OWNER,
+                    base: CreatureThing {
+                        creature_id: 2,
+                        pos_x: 6,
+                        pos_y: 5,
+                        level: 1,
+                        initial_health: 100,
+                        flags: thing_creature_flag::WILL_FIGHT,
+                        ..CreatureThing::default()
+                    },
+                    ..KeeperCreature::default()
+                }),
+                Thing::Trap(TrapThing {
+                    pos_x: 6,
+                    pos_y: 6,
+                    number_of_shots: 0,
+                    trap_id: 1,
+                    player_id: OWNER,
+                    ..TrapThing::default()
+                }),
+            ]),
+            ..KwdFile::default()
+        };
+        let mut world = World::new(&kwd, &[OWNER]).expect("world");
+        world.creatures[0].manufacture_per_tick = 10;
+        (kwd, world, WorldCreatureId(0))
+    }
+
+    #[test]
+    fn order_from_blueprint_and_crate_completion() {
+        let (kwd, mut world, id) = fixture();
+        world.tick_manufacture(&kwd, 1.0 / 30.0);
+        let order = world.manufactures[&OWNER].order().expect("order");
+        assert_eq!(order.kind, ResearchableType::Trap);
+        assert_eq!(order.type_id, 1);
+        assert_eq!(order.manuf_to_build, 25);
+        assert_eq!(order.crate_object_id, 40);
+
+        let mut rng = JavaRandom::new(3);
+        world.tick_researcher(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
+        let task = world.creatures[id.0].manufacture_work.expect("manufacture assigned");
+        assert_eq!(task.bench_tile, (2, 2));
+        world.creatures[id.0].pose.position = task.position;
+        world.creatures[id.0].stop_navigation();
+        // 10 очков за такт: ящик на третьем такте работы (25 нужно).
+        for i in 1..=3 {
+            world.tick_researcher(&kwd, id, i as f64 * 0.1, 1.0 / 30.0, &mut rng);
+            world.tick_manufacture(&kwd, 1.0 / 30.0);
+        }
+        let room_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == WORKSHOP_ROOM_ID)
+            .expect("workshop") as u32;
+        let crates = &world.workshops[&room_index].crates;
+        assert_eq!(crates.len(), 1);
+        assert_eq!(crates[0].kind, ResearchableType::Trap);
+        assert_eq!(crates[0].type_id, 1);
+        let object = world.object(crates[0].object).expect("crate object");
+        assert_eq!(object.object_id, 40);
+        // Мастерская приняла ящик в хранилище — владелец мастерской.
+        assert_eq!(object.owner_id, OWNER);
+        // Первый штабель — первый свободный тайл комнаты (1,1), ящик один — в центре.
+        assert_eq!(object.position, [1.0, super::super::FLOOR_HEIGHT, 1.0]);
+        // Чертёж закрыт ящиком: следующего заказа нет.
+        assert!(world.manufactures[&OWNER].order().is_none());
+    }
+
+    /// H4: при полной мастерской готовый ящик остаётся лежать у верстака
+    /// нейтральным и в хранилище не попадает.
+    #[test]
+    fn crate_stays_loose_when_workshop_is_full() {
+        let (kwd, mut world, id) = fixture();
+        world.tick_manufacture(&kwd, 1.0 / 30.0);
+        let mut rng = JavaRandom::new(3);
+        world.tick_researcher(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
+        let task = world.creatures[id.0].manufacture_work.expect("manufacture assigned");
+        let room_index = task.room_index;
+        // Заполняем хранилище до живой вместимости записями-пустышками.
+        let capacity = world.crate_capacity_live(&kwd, room_index);
+        assert!(capacity > 0);
+        {
+            let any_object = world.objects().next().expect("object").0;
+            let storage = world.workshops.entry(room_index).or_default();
+            for _ in 0..capacity {
+                storage.crates.push(WorkshopCrate {
+                    object: any_object,
+                    kind: ResearchableType::Trap,
+                    type_id: 1,
+                    hauled_by: None,
+                });
+            }
+        }
+        // Три вызова исполнения добивают заказ (25 очков при 10/такт).
+        for _ in 0..3 {
+            world.manufacture_execute(&kwd, id);
+        }
+        let storage = &world.workshops[&room_index];
+        assert_eq!(storage.crates.len() as i32, capacity, "ящик не принят в хранилище");
+        // Новый объект ящика лежит у верстака нейтральным.
+        let loose = world
+            .objects()
+            .filter(|(_, object)| object.object_id == 40)
+            .last()
+            .expect("crate object");
+        assert_eq!(loose.1.owner_id, super::super::NEUTRAL_PLAYER_ID);
+        assert_eq!(
+            (loose.1.position[0], loose.1.position[2]),
+            (f32::from(task.bench_tile.0), f32::from(task.bench_tile.1))
+        );
+    }
+
+    #[test]
+    fn points_lost_without_workers() {
+        let (kwd, mut world, _id) = fixture();
+        world.manufactures.entry(OWNER).or_default().lose_points(0);
+        world.manufactures.get_mut(&OWNER).expect("control").progress = 50;
+        world.game_time = 1.1;
+        world.tick_manufacture(&kwd, 0.2);
+        assert_eq!(world.manufactures[&OWNER].progress(), 0);
+    }
+
+    #[test]
+    fn no_order_assignment_is_immediately_invalid() {
+        let (kwd, mut world, id) = fixture();
+        // Снимаем чертёж: без заказа работать нечего.
+        world.traps.clear();
+        world.tick_manufacture(&kwd, 1.0 / 30.0);
+        assert!(world.manufactures[&OWNER].order().is_none());
+        let mut rng = JavaRandom::new(3);
+        // M3: само назначение в Java не проверяет `isValid` — задача
+        // выдаётся (путь настроения `assign_manufacture_task` =
+        // `assignTask(assign=true)`), а первый же такт исполнения
+        // (`Manufacture.isValid`: нет заказа) снимает её в IDLE.
+        // Проба счастливых работ (`isTaskAvailable` =
+        // `assignTask(assign=false)`) заказ требует уже там, поэтому
+        // через `findWork` без заказа задача и не выдаётся.
+        let def = kwd
+            .creatures
+            .as_ref()
+            .expect("creatures")
+            .get(&2)
+            .expect("def")
+            .clone();
+        assert!(world.assign_manufacture_task(&kwd, id, &def, &mut rng));
+        let task = world.creatures[id.0].manufacture_work.expect("assigned regardless of order");
+        world.creatures[id.0].ai_state = Some(crate::world::AiState::Work);
+        world.creatures[id.0].pose.position = task.position;
+        world.creatures[id.0].stop_navigation();
+        world.tick_researcher(&kwd, id, 0.1, 1.0 / 30.0, &mut rng);
+        assert!(world.creatures[id.0].manufacture_work.is_none());
     }
 }

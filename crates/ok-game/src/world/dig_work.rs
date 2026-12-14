@@ -408,7 +408,7 @@ impl World {
             // Ничейная укреплённая стена становится работой только ниже
             // половины здоровья (DKII.EXE 0x453E90).
             if !terrain.has_flag(terrain_flag::OWNABLE)
-                || i32::from(tile.health) < i32::from(tile.max_health) / 2
+                || tile.health < tile.max_health / 2
             {
                 return Some(WorkKind::ClaimWall);
             }
@@ -596,7 +596,7 @@ impl World {
             creature.ai_state = Some(super::AiState::Idle);
             creature.state_started_at = time;
         }
-        let Some(feet) = position_tile(creature.pose.position) else { return None };
+        let feet = position_tile(creature.pose.position)?;
         let stopped = creature.navigation().is_none();
         let first = creature.worker_motionless.is_none();
         let idle = if stopped { creature.worker_motionless.unwrap_or(0.0) + tpf } else { 0.0 };
@@ -1396,7 +1396,7 @@ impl World {
             return true;
         }
         // Цель должна лежать на земле рабочего.
-        if self.tile(target_tile.0, target_tile.1).map_or(true, |t| t.owner_id != owner) {
+        if self.tile(target_tile.0, target_tile.1).is_none_or(|t| t.owner_id != owner) {
             return true;
         }
         match phase {
@@ -1503,7 +1503,7 @@ impl World {
         let Some((hauled_by, target_worker, Some(target_tile))) = target_state else {
             return true;
         };
-        if self.tile(target_tile.0, target_tile.1).map_or(true, |t| t.owner_id != owner) {
+        if self.tile(target_tile.0, target_tile.1).is_none_or(|t| t.owner_id != owner) {
             return true;
         }
         match phase {
@@ -1665,7 +1665,7 @@ impl World {
         kwd: &KwdFile,
         waiting: &[WorldCreatureId],
         time: f64,
-        rng: &mut JavaRandom,
+        _rng: &mut JavaRandom,
     ) {
         for &id in waiting {
             let (owner, has_work) = {
@@ -1701,7 +1701,7 @@ impl World {
                 {
                     return;
                 }
-                if best.as_ref().map_or(true, |(best_score, _, _)| score < *best_score) {
+                if best.as_ref().is_none_or(|(best_score, _, _)| score < *best_score) {
                     *best = Some((score, work, tile));
                 }
             };
@@ -1811,7 +1811,7 @@ impl World {
                     continue;
                 }
                 let Some(tile) = position_tile(creature.pose.position) else { continue };
-                if self.tile(tile.0, tile.1).map_or(true, |t| t.owner_id != owner) {
+                if self.tile(tile.0, tile.1).is_none_or(|t| t.owner_id != owner) {
                     continue;
                 }
                 if !pathfinder.is_reachable(start, tile) {
@@ -1842,7 +1842,7 @@ impl World {
                     continue;
                 }
                 let Some(tile) = position_tile(creature.pose.position) else { continue };
-                if self.tile(tile.0, tile.1).map_or(true, |t| t.owner_id != owner) {
+                if self.tile(tile.0, tile.1).is_none_or(|t| t.owner_id != owner) {
                     continue;
                 }
                 if !pathfinder.is_reachable(start, tile) {

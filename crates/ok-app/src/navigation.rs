@@ -52,7 +52,7 @@ fn diagnose(args: &[String], config: &Config) -> Result<(), String> {
         owner_id,
         ..Navigable::default()
     };
-    for p in coordinates.chunks_exact(4) {
+    for p in coordinates.as_chunks::<4>().0 {
         let (start, end) = ((p[0], p[1]), (p[2], p[3]));
         if world.tile(start.0, start.1).is_none() || world.tile(end.0, end.1).is_none() {
             return Err(format!("Координата вне карты: {start:?} -> {end:?}"));

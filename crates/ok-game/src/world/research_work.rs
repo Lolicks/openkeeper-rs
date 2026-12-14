@@ -42,8 +42,8 @@ const WANDER_RADIUS: u16 = 10;
 /// пересматривает место каждые 4 неподвижных секунды.
 const COMBAT_PIT_RECHECK_INTERVAL: f32 = 4.0;
 /// `TrapAttackTarget.WORKER_REACH`: рабочий идёт к ловушке врага,
-/// только если она ближе корня из полутора тайла.
-const TRAP_WORKER_REACH: f32 = 0.707_106_8;
+/// только если она ближе корня из половины тайла: `(float) Math.sqrt(0.5)`.
+const TRAP_WORKER_REACH: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// `TrapAttackTarget.JACK_IN_THE_BOX_ID`: никогда не цель.
 const JACK_IN_THE_BOX_TRAP_ID: u8 = 16;
 /// `ATTACK_WORK_MODIFIER` из `combat.rs` (приватная там): перезарядка
@@ -127,7 +127,7 @@ impl WorldCreature {
     /// `offset.y`). Возвращает `true`, если вход завершён; сдвиг
     /// применяется ровно один раз — до смены состояния вызывающим.
     pub(super) fn try_complete_dungeon_entrance(&mut self, def: &Creature, time: f64) -> bool {
-        if !(animation_seconds(def, animation_type::ENTRANCE) < time - self.state_started_at) {
+        if animation_seconds(def, animation_type::ENTRANCE) >= time - self.state_started_at {
             return false;
         }
         let offset = def.animation_offsets[offset_type::PORTAL_ENTRANCE as usize];
@@ -1622,6 +1622,23 @@ impl World {
     }
 }
 
+
+
+/// Задача `RESEARCH` для сценарных тестов: `started` соответствует
+/// `TaskComponent.taskStarted` (`Some` после первого такта исполнения).
+#[cfg(test)]
+pub(crate) fn test_research_work(started: bool) -> ResearchWork {
+    ResearchWork {
+        room_index: 0,
+        furniture_tile: (0, 0),
+        destination: (0, 0),
+        position: [0.0, 0.0],
+        face: (0, 0),
+        elapsed: started.then_some(0.0),
+        rounds: 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1807,20 +1824,5 @@ mod tests {
         assert_eq!(creature.ai_state(), None);
         assert!(creature.research_work().is_none());
         assert!(creature.mood_work().is_none());
-    }
-}
-
-/// Задача `RESEARCH` для сценарных тестов: `started` соответствует
-/// `TaskComponent.taskStarted` (`Some` после первого такта исполнения).
-#[cfg(test)]
-pub(crate) fn test_research_work(started: bool) -> ResearchWork {
-    ResearchWork {
-        room_index: 0,
-        furniture_tile: (0, 0),
-        destination: (0, 0),
-        position: [0.0, 0.0],
-        face: (0, 0),
-        elapsed: started.then_some(0.0),
-        rounds: 1,
     }
 }

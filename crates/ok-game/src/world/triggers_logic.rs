@@ -100,6 +100,7 @@ const LEVEL_TIMER_MAX_COUNT: usize = 16;
 
 /// `TriggerAction.FlagTargetValueActionType`: биты поля `flag`.
 mod flag_action_type {
+    #[allow(dead_code)] // `VALUE` читается только описанием операции в Java.
     pub const VALUE: u32 = 0x002;
     pub const TARGET: u32 = 0x004;
     pub const EQUAL: u32 = 0x008;
@@ -1129,13 +1130,13 @@ impl TriggerControl {
                         target_type::PLAYER_GOLD_MINED => p.gold_mined,
                         _ => p.mana,
                     };
-                    let target = player.map_or(0, |p| current(p));
+                    let target = player.map_or(0, &current);
                     let value = if is_value {
                         data_u32(data, "value") as i32
                     } else {
                         // `getPlayer(otherId)`: 0 — KEEPER1.
                         let other_id = player_id_or_keeper1(data_u16(data, "playerId") as u8);
-                        snapshot.player(other_id).map_or(0, |p| current(p))
+                        snapshot.player(other_id).map_or(0, current)
                     };
                     return compare(target, comparison, value);
                 }
@@ -2133,10 +2134,12 @@ fn data_u16(data: &UserData, key: &str) -> u16 {
 
 /// Контекст AP для камерных действий: центр (`WorldUtils
 /// .ActionPointToVector2f`, float) и тайлы на карте (как циклы Java).
+type ActionPointContext = ([f32; 2], Vec<(u16, u16)>);
+
 fn action_point_context(
     world: &World,
     action_point_id: u32,
-) -> Option<([f32; 2], Vec<(u16, u16)>)> {
+) -> Option<ActionPointContext> {
     let ap = world
         .action_points()
         .iter()

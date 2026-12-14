@@ -571,6 +571,7 @@ fn touches_any(tiles: &HashSet<(u16, u16)>, px: f32, py: f32) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_vertex(
     vertices: &mut Vec<CeilingVertex>,
     samples: &mut ClearanceFieldSamples<'_>,
@@ -645,7 +646,7 @@ pub fn source_brightness(
         dk_falloff(n)
     };
     let k = (r2 - d2) * f * (1.0 / r2) * lam;
-    k.min(1.0).max(0.0)
+    k.clamp(0.0, 1.0)
 }
 
 /// Меш одного материального батча: 3×3 вершин на тайл, 2×2 квада,
@@ -871,7 +872,8 @@ where
     }
 
     // Батчи по `CeilingBatchKey(terrainId, ceilingResourceName)`.
-    let mut batch_tiles: BTreeMap<(u8, Option<String>), Vec<(u16, u16)>> = BTreeMap::new();
+    type CeilingBatchKey = (u8, Option<String>);
+    let mut batch_tiles: BTreeMap<CeilingBatchKey, Vec<(u16, u16)>> = BTreeMap::new();
     let mut ceiling_tile_count = 0usize;
     for tile in &world.tiles {
         // Java `refreshCeilingSurface` (443-449) берёт `getTerrain(tile)`:
@@ -1043,7 +1045,7 @@ mod tests {
         assert_eq!(field.clearance_at(2.0, 1.0), MAX_CLEARANCE);
 
         let mut solid = vec![false; 15];
-        solid[1 * 5 + 2] = true;
+        solid[7] = true; // (1, 2) в ряду ширины 5
         let field = ClearanceField::new(5, 3, solid);
         assert_eq!(field.solid_count(), 1);
         assert_eq!(field.clearance_at(2.0, 1.0), 0.0);
@@ -1052,7 +1054,7 @@ mod tests {
     #[test]
     fn clearance_grows_four_times_distance_to_a_wall_face() {
         let mut solid = vec![false; 16];
-        solid[1 * 4 + 1] = true; // тайл (1, 1)
+        solid[5] = true; // тайл (1, 1) в ряду ширины 4
         let field = ClearanceField::new(4, 4, solid);
 
         // Над самим твёрдым тайлом — ноль.
@@ -1068,7 +1070,7 @@ mod tests {
     #[test]
     fn clearance_saturates_beyond_four_tiles() {
         let mut solid = vec![false; 64];
-        solid[1 * 8 + 1] = true;
+        solid[9] = true; // (1, 1) в ряду ширины 8
         let field = ClearanceField::new(8, 8, solid);
         // Дальше четырёх тайлов от единственной стены — насыщение.
         assert_eq!(field.clearance_at(7.5, 7.5), MAX_CLEARANCE);

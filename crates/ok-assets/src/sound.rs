@@ -174,7 +174,7 @@ pub struct SdtFile {
 
 impl SdtFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SoundError> {
-        Ok(Self::parse(&fs::read(path)?)?)
+        Self::parse(&fs::read(path)?)
     }
 
     /// Порт `SdtFile(Path)`.
@@ -348,7 +348,7 @@ const BANK_MAP_HEADER_ID: [u32; 4] = [0xE9612C01, 0x11D231D0, 0xA00009B4, 0x03F2
 
 impl BankMapFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SoundError> {
-        Ok(Self::parse(&fs::read(path)?)?)
+        Self::parse(&fs::read(path)?)
     }
 
     /// Порт `BankMapFile(Path)`.
@@ -467,7 +467,7 @@ const SFX_MAP_HEADER_ID: [u32; 4] = [0xE9612C00, 0x11D231D0, 0xB00009B4, 0x03F29
 
 impl SfxMapFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SoundError> {
-        Ok(Self::parse(&fs::read(path)?)?)
+        Self::parse(&fs::read(path)?)
     }
 
     /// Порт `SfxMapFile(Path)`.
@@ -716,7 +716,9 @@ impl SfSampleLink {
 
 /// Порт `SFChunk.Generators`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub enum SfGeneratorKind {
+    #[default]
     StartAddrsOffset,
     EndAddrsOffset,
     StartloopAddrsOffset,
@@ -852,7 +854,9 @@ impl SfGeneratorKind {
 
 /// Порт `SFChunk.Modulators`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub enum SfModulatorKind {
+    #[default]
     NoController,
     NoteOnVelocity,
     NoteOnKeyNumber,
@@ -882,7 +886,9 @@ impl SfModulatorKind {
 
 /// Порт `SFChunk.ModulatorTypes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub enum SfModulatorType {
+    #[default]
     Linear,
     Concave,
     Convex,
@@ -904,7 +910,9 @@ impl SfModulatorType {
 
 /// Порт `SFChunk.Transforms`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub enum SfTransformKind {
+    #[default]
     Linear,
     Absolute,
     Other(u16),
@@ -986,17 +994,7 @@ pub struct SfModulator {
     pub mod_type: SfModulatorType,
 }
 
-impl Default for SfModulatorKind {
-    fn default() -> Self {
-        SfModulatorKind::NoController
-    }
-}
 
-impl Default for SfModulatorType {
-    fn default() -> Self {
-        SfModulatorType::Linear
-    }
-}
 
 /// Порт `SFGenerator`. `b_type` — 6-битное значение без преобразования в enum.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1008,11 +1006,6 @@ pub struct SfGenerator {
     pub b_type: u8,
 }
 
-impl Default for SfGeneratorKind {
-    fn default() -> Self {
-        SfGeneratorKind::StartAddrsOffset
-    }
-}
 
 /// Порт `SFTransform`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1024,11 +1017,6 @@ pub struct SfTransform {
     pub b_type: u8,
 }
 
-impl Default for SfTransformKind {
-    fn default() -> Self {
-        SfTransformKind::Linear
-    }
-}
 
 /// Порт `sfModList` (`<pmod-rec>`), 10 байт.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1071,7 +1059,9 @@ pub struct SfSample {
 /// Содержимое листового чанка. Аналог `List<Object> data` из Java, но с
 /// типизированными вариантами по подтипу.
 #[derive(Debug, Clone, PartialEq)]
+#[derive(Default)]
 pub enum SfData {
+    #[default]
     None,
     Strings(Vec<String>),
     Shorts(Vec<i16>),
@@ -1087,11 +1077,6 @@ pub enum SfData {
     Samples(Vec<SfSample>),
 }
 
-impl Default for SfData {
-    fn default() -> Self {
-        SfData::None
-    }
-}
 
 /// Порт `SFChunk`.
 #[derive(Debug, Clone, Default)]
@@ -1114,7 +1099,7 @@ pub struct SfFile {
 
 impl SfFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SoundError> {
-        Ok(Self::parse(&fs::read(path)?)?)
+        Self::parse(&fs::read(path)?)
     }
 
     /// Порт `SFFile(Path)`.

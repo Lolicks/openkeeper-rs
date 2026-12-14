@@ -42,7 +42,7 @@ const ALT_INVISIBLE: u8 = 5;
 
 impl WorldCreature {
     /// `CreatureSpells`: доступные по уровню заклинания существа.
-    pub fn spellbook(&self) -> &[CreatureSpellSlot] {
+    pub(crate) fn spellbook(&self) -> &[CreatureSpellSlot] {
         &self.spellbook
     }
 }
@@ -128,7 +128,7 @@ impl World {
     }
 
     /// Запись каталога `CreatureSpell` по id заклинания.
-    fn catalog_spell<'a>(kwd: &'a KwdFile, spell_id: u8) -> Option<&'a CatalogSpell> {
+    fn catalog_spell(kwd: &KwdFile, spell_id: u8) -> Option<&CatalogSpell> {
         kwd.creature_spells.as_ref()?.get(&spell_id)
     }
 
@@ -145,6 +145,7 @@ impl World {
 
     /// Начать каст выбранного заклинания: запустить перезарядку слота,
     /// запомнить отложенный выстрел (`CastShot`) и перейти в `CAST_SPELL`.
+    #[allow(clippy::too_many_arguments)]
     fn begin_cast(
         &mut self,
         kwd: &KwdFile,
@@ -216,7 +217,7 @@ impl World {
         }
         // Сортировка по убыванию боевых очков устойчива: при равенстве
         // побеждает заклинание раньше в книге, как в потоке Java.
-        candidates.sort_by(|a, b| b.1.cmp(&a.1));
+        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.1));
         let Some(&(spell_id, _, recharge_time)) = candidates.first() else {
             return false;
         };

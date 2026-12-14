@@ -244,6 +244,13 @@ enum EntranceKind {
     Heart,
 }
 
+/// Мебель пола и стен комнаты (тайлы в порядке создания объектов).
+type FurnitureTiles = (Vec<(u16, u16)>, Vec<(u16, u16)>);
+
+/// Снапшот входа на такт спавна: индекс комнаты, владелец, вид входа,
+/// id существа из KWD и центр комнаты.
+type EntranceSnapshot = (u32, u8, EntranceKind, u8, (i32, i32));
+
 impl World {
     /// Порт `CreatureSpawnSystem.processTick`: после спавнов обновить
     /// числа порталов, если множество притянутых изменилось.
@@ -263,7 +270,7 @@ impl World {
         }
         // Снапшот входов: комнаты-контроллеры в порту — просто комнаты
         // с конструкцией 3x3 (порталы) и 5x5 rotated (сердца).
-        let mut entrances: Vec<(u32, u8, EntranceKind, u8, (i32, i32))> = Vec::new();
+        let mut entrances: Vec<EntranceSnapshot> = Vec::new();
         for (index, room) in self.rooms.iter().enumerate() {
             if room.destroyed {
                 continue;
@@ -364,7 +371,7 @@ impl World {
                     let imp_id = kwd.imp().map(|imp| imp.creature_id);
                     let keeper_destroyed = self
                         .keeper(owner)
-                        .map_or(true, |keeper| keeper.is_destroyed());
+                        .is_none_or(|keeper| keeper.is_destroyed());
                     if time_since >= free_imp_cooldown
                         && !keeper_destroyed
                         && imp_id.is_some_and(|imp| {
@@ -438,7 +445,7 @@ impl World {
                     if let Some(state) = self.creature_spawn.entrances.get_mut(&room_index) {
                         state.last_spawn_time = now;
                     }
-                    let portals_open = self.keeper(owner).map_or(false, |k| k.portals_open());
+                    let portals_open = self.keeper(owner).is_some_and(|k| k.portals_open());
                     if !portals_open || self.portal_limit_reached(owner) {
                         continue;
                     }
@@ -495,6 +502,7 @@ impl World {
     /// Видимость `pub(crate)`, а не `pub(super)`: `triggers_logic`
     /// подключается в корне крейта (`lib.rs`, `#[path]`), и `pub(super)`-
     /// метод из этого модуля ему недоступен, как у `spawn_hero_party_at`.
+    #[cfg(test)]
     pub(crate) fn note_scripted_spawn(&mut self, room_index: u32) {
         if let Some(state) = self.creature_spawn.entrances.get_mut(&room_index) {
             state.generated_count += 1;
@@ -617,7 +625,7 @@ impl World {
 
     /// `CreatureSpawnSystem.isCreatureLimitReached`.
     fn portal_limit_reached(&self, player_id: u8) -> bool {
-        self.keeper(player_id).map_or(true, |keeper| {
+        self.keeper(player_id).is_none_or(|keeper| {
             keeper.attracted_creatures() >= keeper.portal_creature_capacity()
         })
     }
@@ -745,7 +753,7 @@ impl World {
         &self,
         kwd: &KwdFile,
         room: &super::RoomInstance,
-    ) -> (Vec<(u16, u16)>, Vec<(u16, u16)>) {
+    ) -> FurnitureTiles {
         let Some(def) = kwd
             .rooms_by_terrain_id
             .as_ref()
@@ -1093,6 +1101,19 @@ fn is_unique_layout_at(
     true
 }
 
+
+
+/// `PortalCreatureChoice.isAvailableVia`.
+fn is_available_via(def: &Creature, entrance_room_id: u8) -> bool {
+    match entrance_room_id {
+        PORTAL_ROOM_ID => def.has_flag(creature_flag::AVAILABLE_VIA_PORTAL),
+        HERO_PORTAL_ROOM_ID => def
+            .flags2
+            .is_some_and(|flags| flags & creature_flag2::AVAILABLE_VIA_HERO_PORTAL != 0),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1290,8 +1311,7 @@ mod tests {
         let imp = world
             .creatures
             .iter()
-            .filter(|c| !c.removed && c.creature_id == 1)
-            .last()
+            .rfind(|c| !c.removed && c.creature_id == 1)
             .expect("imp");
         assert_eq!(imp.pose.position, [1.0, 1.0]);
         // `spawnFreeImp` — `SpawnType.PLACE`: бес Сердца не входит.
@@ -1333,8 +1353,7 @@ mod tests {
         let spawned = world
             .creatures
             .iter()
-            .filter(|c| c.creature_id == 2)
-            .last()
+            .rfind(|c| c.creature_id == 2)
             .expect("портальник");
         // `evaluatePortalSpawn` — `SpawnType.ENTRANCE`: `ENTERING_DUNGEON`
         // (автомат и запись) в центре портала (8, 2) с момента спавна.
@@ -1661,16 +1680,5 @@ mod tests {
         world.tick_creature_spawn(&kwd, &mut rng);
         assert!(world.free_lair_space(&kwd, OWNER) < 0);
         assert_eq!(world.choose_creature(&kwd, OWNER, PORTAL_ROOM_ID, &mut rng), None);
-    }
-}
-
-/// `PortalCreatureChoice.isAvailableVia`.
-fn is_available_via(def: &Creature, entrance_room_id: u8) -> bool {
-    match entrance_room_id {
-        PORTAL_ROOM_ID => def.has_flag(creature_flag::AVAILABLE_VIA_PORTAL),
-        HERO_PORTAL_ROOM_ID => def
-            .flags2
-            .map_or(false, |flags| flags & creature_flag2::AVAILABLE_VIA_HERO_PORTAL != 0),
-        _ => false,
     }
 }

@@ -512,6 +512,7 @@ mod tests {
     use ok_assets::kwd::{BridgeTerrainType, GameMap, LevelInfo, Tile};
     use std::collections::BTreeMap;
 
+    #[allow(clippy::field_reassign_with_default)] // Как в читателях KWD: поля по одному.
     fn world_with_banner_data() -> (World, KwdFile) {
         let mut kwd = KwdFile::default();
         kwd.map = Some(GameMap {

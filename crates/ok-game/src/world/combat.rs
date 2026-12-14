@@ -839,15 +839,9 @@ impl World {
             )
         };
         ring.sort_by(|&a, &b| distance(a).partial_cmp(&distance(b)).unwrap_or(std::cmp::Ordering::Equal));
-        for tile in ring {
-            if tile == our_tile
+        ring.into_iter().find(|&tile| tile == our_tile
                 || (self.is_walkable(kwd, tile)
-                    && PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0])).is_reachable(our_tile, tile))
-            {
-                return Some(tile);
-            }
-        }
-        None
+                    && PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0])).is_reachable(our_tile, tile)))
     }
 
     /// `isWalkable`: тайл есть на карте и местность не сплошная.
@@ -1888,8 +1882,8 @@ mod tests {
         }
         starts.push((3, 1, 1));
         let (kwd, mut world) = fixture(&starts);
-        for index in 1..=8 {
-            world.creatures[index].attack_target = Some(WorldCreatureId(0));
+        for creature in &mut world.creatures[1..=8] {
+            creature.attack_target = Some(WorldCreatureId(0));
         }
 
         assert!(!world.has_room_for_attacker(&kwd, WorldCreatureId(9), WorldCreatureId(0)));
@@ -2492,8 +2486,8 @@ mod tests {
         let target = WorldCreatureId(0);
         let caster = WorldCreatureId(9);
         let melee_candidate = WorldCreatureId(10);
-        for index in 1..=8 {
-            world.creatures[index].attack_target = Some(target);
+        for creature in &mut world.creatures[1..=8] {
+            creature.attack_target = Some(target);
         }
 
         assert!(!world.has_room_for_attacker(&kwd, melee_candidate, target));
@@ -2533,7 +2527,7 @@ mod tests {
     /// Удар по двери — свежий `CreatureMeleeAttack`: замах (`swipe`) не переносится.
     #[test]
     fn attack_door_resets_swipe() {
-        let (kwd, mut world) = fixture_with_door(&[(3, 2, 2)], Some((5, 5)));
+        let (_kwd, mut world) = fixture_with_door(&[(3, 2, 2)], Some((5, 5)));
         let id = WorldCreatureId(0);
         let door = world.doors_at((5, 5)).next().expect("door").0;
         world.creatures[id.0].melee.swipe = true;

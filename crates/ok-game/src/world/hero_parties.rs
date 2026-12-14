@@ -98,6 +98,7 @@ const HEART_ROOM_ID: u8 = 5;
 impl World {
     /// Порт `CreaturesController.spawnHeroParty(partyId, NONE, position)`:
     /// спавн партии из вещи KWD в позициях её членов.
+    #[cfg(test)]
     pub(super) fn spawn_hero_party(
         &mut self,
         kwd: &KwdFile,

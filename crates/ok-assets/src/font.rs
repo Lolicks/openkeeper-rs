@@ -211,7 +211,7 @@ fn draw_glyph(dst: &mut [u32], size: u32, entry: &crate::bf4::Bf4Entry, x: u32, 
     if width == 0 || height == 0 || size == 0 {
         return;
     }
-    let stride = (width + 1) / 2;
+    let stride = width.div_ceil(2);
     for py in 0..height {
         for px in 0..width {
             let Some(&byte) = entry.image.get(py * stride + px / 2) else {

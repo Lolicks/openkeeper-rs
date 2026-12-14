@@ -477,7 +477,7 @@ impl World {
         }
         let gold_ok = self
             .keeper(creature.owner_id)
-            .map_or(false, |keeper| keeper.gold() >= training_cost(kwd));
+            .is_some_and(|keeper| keeper.gold() >= training_cost(kwd));
         gold_ok && i32::from(creature.level) < training_max_level(kwd)
     }
 
@@ -652,7 +652,7 @@ impl World {
         let owner = creature.owner_id;
         let gold_ok = self
             .keeper(owner)
-            .map_or(false, |keeper| keeper.gold() >= training_cost(kwd));
+            .is_some_and(|keeper| keeper.gold() >= training_cost(kwd));
         if !gold_ok || i32::from(creature.level) >= training_max_level(kwd) {
             return false;
         }

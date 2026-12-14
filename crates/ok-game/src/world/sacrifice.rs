@@ -211,6 +211,7 @@ mod tests {
 
     const OWNER: u8 = 3;
 
+    #[allow(clippy::field_reassign_with_default)] // Как в читателях KWD: поля по одному.
     fn fixture() -> (KwdFile, World) {
         let mut vars = Variables::default();
         vars.sacrifices = vec![Sacrifice {

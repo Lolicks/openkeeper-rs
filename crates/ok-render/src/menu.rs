@@ -1770,16 +1770,17 @@ impl ApplicationHandler for MenuApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 // Катсцену пропускают Esc/Space/Enter (до обработки экранов).
-                if event.state == ElementState::Pressed && self.cutscene.is_some() {
-                    if matches!(
+                if event.state == ElementState::Pressed
+                    && self.cutscene.is_some()
+                    && matches!(
                         event.physical_key,
                         PhysicalKey::Code(
                             KeyCode::Escape | KeyCode::Space | KeyCode::Enter
                         )
-                    ) {
-                        self.skip_cutscene();
-                        return;
-                    }
+                    )
+                {
+                    self.skip_cutscene();
+                    return;
                 }
                 if event.state == ElementState::Pressed
                     && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
@@ -2174,6 +2175,7 @@ fn hide_briefing_panel(screen: &mut Screen, id: &str) {
 /// Дать кнопкам брифинга видимый размер и подпись: Nifty-шаблоны
 /// `okButton`/`cancelButton` в порте не описаны, а без размера у control
 /// нулевая высота и он не попадает в hit-тест.
+#[allow(clippy::field_reassign_with_default)]
 fn prepare_briefing_buttons(screen: &mut Screen) {
     for (name, label, click) in [
         ("okButton", "OK", "startLevel(campaign)"),
@@ -2206,6 +2208,7 @@ fn prepare_briefing_buttons(screen: &mut Screen) {
 }
 
 /// Сделать кнопку Cancel на 3D-карте видимой и кликабельной (как в брифинге).
+#[allow(clippy::field_reassign_with_default)]
 fn prepare_map_buttons(doc: &mut UiDocument) {
     let Some(screen) = doc.screen_mut(SELECT_SCREEN) else {
         return;
@@ -2317,6 +2320,7 @@ fn prepare_screen_buttons(
 }
 
 /// Кнопка с видимым размером и подписью (шаблоны Nifty не подключены).
+#[allow(clippy::field_reassign_with_default)]
 fn prepare_button(button: &mut UiNode, label: &str) {
     button.attrs.insert("width".to_string(), "140px".to_string());
     button.attrs.insert("height".to_string(), "36px".to_string());
@@ -2480,7 +2484,7 @@ fn fill_hiscores(doc: &mut UiDocument, dk2_root: &Path, texts: &HashMap<u32, Str
             Vec::new()
         }
     };
-    entries.sort_by(|a, b| b.score.cmp(&a.score));
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.score));
     entries.truncate(10);
     for (index, entry) in entries.iter().enumerate() {
         let rank = (index + 1).to_string();

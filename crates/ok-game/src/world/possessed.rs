@@ -909,7 +909,7 @@ mod tests {
                 ..MiscVariable::default()
             },
         );
-        let mut world = World::new(&kwd, &[OWNER]).expect("world");
+        let world = World::new(&kwd, &[OWNER]).expect("world");
         let id = world.creatures().next().expect("creature").0;
         (kwd, world, id)
     }

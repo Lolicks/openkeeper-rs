@@ -347,7 +347,7 @@ mod tests {
         assert!(pcm.loopable);
         // 4 кадра при 22050 Гц -> 8 кадров при 44100 Гц, моно дублируется.
         assert_eq!(pcm.frames(), 8);
-        for frame in pcm.samples.chunks_exact(2) {
+        for frame in pcm.samples.as_chunks::<2>().0 {
             assert_eq!(frame[0], frame[1]);
         }
         assert_eq!(pcm.samples[0], 100);

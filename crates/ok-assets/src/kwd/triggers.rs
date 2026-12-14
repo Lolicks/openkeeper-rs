@@ -279,9 +279,9 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                 // лежат после 8 байтов данных (общий хвост). Короткая запись:
                 // недостающие параметры нули, id берётся со сдвигом на число
                 // недостающих байт (порт терпимее Java, см. тест).
-                let mut d = ByteReader::new(&body);
+                let mut d = ByteReader::new(body);
                 // check_null в Java читает и падает на короткой записи; здесь терпимо.
-                let short_body = body.clone();
+                let short_body = body;
                 let mut comparison = None;
                 let t = trigger_type as u32;
                 match t {
@@ -296,7 +296,7 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                         comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "playerId")?;
                         d_u8(&mut d, &mut common.data, "terrainId")?;
-                        check_null(&mut d, &short_body, 1)?;
+                        check_null(&mut d, short_body, 1)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::AP_TAG_PART_OF
@@ -305,28 +305,28 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | target_type::AP_CLAIM_ALL_OF => {
                         comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "playerId")?;
-                        check_null(&mut d, &short_body, 2)?;
+                        check_null(&mut d, short_body, 2)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PLAYER_DUNGEON_BREACHED | target_type::PLAYER_ENEMY_BREACHED => {
                         d_u8(&mut d, &mut common.data, "playerId")?; // 0 = Any
-                        check_null(&mut d, &short_body, 7)?;
+                        check_null(&mut d, short_body, 7)?;
                     }
                     target_type::PLAYER_KILLED => {
                         d_u8(&mut d, &mut common.data, "playerId")?; // 0 = Any
-                        check_null(&mut d, &short_body, 3)?;
+                        check_null(&mut d, short_body, 3)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PLAYER_CREATURE_PICKED_UP
                     | target_type::PLAYER_CREATURE_SLAPPED
                     | target_type::PLAYER_CREATURE_SACKED => {
                         d_u8(&mut d, &mut common.data, "creatureId")?; // 0 = Any
-                        check_null(&mut d, &short_body, 7)?;
+                        check_null(&mut d, short_body, 7)?;
                     }
                     target_type::PLAYER_CREATURE_DROPPED => {
                         d_u8(&mut d, &mut common.data, "creatureId")?; // 0 = Any
                         d_u8(&mut d, &mut common.data, "roomId")?; // 0 = Any
-                        check_null(&mut d, &short_body, 6)?;
+                        check_null(&mut d, short_body, 6)?;
                     }
                     target_type::PLAYER_CREATURES | target_type::PLAYER_HAPPY_CREATURES => {
                         comparison = parse_comparison(d.read_u8().unwrap_or(0));
@@ -338,7 +338,7 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     target_type::PLAYER_ANGRY_CREATURES => {
                         comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "creatureId")?; // 0 = Any
-                        check_null(&mut d, &short_body, 2)?; // Фиксированный порог гнева
+                        check_null(&mut d, short_body, 2)?; // Фиксированный порог гнева
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PLAYER_CREATURES_KILLED | target_type::PLAYER_KILLS_CREATURES => {
@@ -381,7 +381,7 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | target_type::PLAYER_CREATURES_GROUPED
                     | target_type::PLAYER_CREATURES_DYING => {
                         comparison = parse_comparison(d.read_u8().unwrap_or(0));
-                        check_null(&mut d, &short_body, 1)?;
+                        check_null(&mut d, short_body, 1)?;
                         d_u8(&mut d, &mut common.data, "flag")?;
                         d_u8(&mut d, &mut common.data, "playerId")?;
                         d_u32(&mut d, &mut common.data, "value")?;
@@ -394,7 +394,7 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::CREATURE_CREATED => {
-                        check_null(&mut d, &short_body, 4)?;
+                        check_null(&mut d, short_body, 4)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::LEVEL_PLAYED
@@ -405,21 +405,21 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | target_type::LEVEL_TIME
                     | target_type::LEVEL_CREATURES => {
                         comparison = parse_comparison(d.read_u8().unwrap_or(0));
-                        check_null(&mut d, &short_body, 3)?;
+                        check_null(&mut d, short_body, 3)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::PARTY_MEMBERS_KILLED
                     | target_type::PARTY_MEMBERS_INCAPACITATED => {
                         comparison = parse_comparison(d.read_u8().unwrap_or(0));
                         d_u8(&mut d, &mut common.data, "unknown")?;
-                        check_null(&mut d, &short_body, 2)?;
+                        check_null(&mut d, short_body, 2)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::GUI_BUTTON_PRESSED => {
                         // Misc Button = 0, Room = 1, Creature = 2, Door = 3, Trap = 4, Keeper Spell = 5
                         d_u8(&mut d, &mut common.data, "targetType")?;
                         d_u8(&mut d, &mut common.data, "targetId")?;
-                        check_null(&mut d, &short_body, 2)?;
+                        check_null(&mut d, short_body, 2)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     target_type::FLAG => {
@@ -457,10 +457,10 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | target_type::CREATURE_PICKS_UP_PORTAL_GEM
                     | target_type::CREATURE_HUNGER_SATED
                     | target_type::PARTY_CREATED => {
-                        check_null(&mut d, &short_body, 8)?;
+                        check_null(&mut d, short_body, 8)?;
                     }
                     _ => {
-                        check_null(&mut d, &short_body, 8)?;
+                        check_null(&mut d, short_body, 8)?;
                         log::warn!("Unsupported Type of TriggerGeneric");
                     }
                 }
@@ -494,9 +494,9 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                 };
                 // Как и у Generic: id/idNext/idChild после 8 байтов данных,
                 // короткая запись в Java упала бы; здесь осознанно 0.
-                common.id = le_u16_at(&body, 8);
-                common.id_next = le_u16_at(&body, 10);
-                common.id_child = le_u16_at(&body, 12);
+                common.id = le_u16_at(body, 8);
+                common.id_next = le_u16_at(body, 10);
+                common.id_child = le_u16_at(body, 12);
 
                 let mut d = ByteReader::new(&body[..body.len().min(8)]);
                 let t = action_type;
@@ -504,24 +504,24 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     action_type::ALTER_TERRAIN_TYPE => {
                         d_u8(&mut d, &mut common.data, "terrainId")?;
                         d_u8(&mut d, &mut common.data, "playerId")?;
-                        check_null(&mut d, &body, 2)?;
+                        check_null(&mut d, body, 2)?;
                         d_pos(&mut d, &mut common.data)?;
                     }
                     action_type::COLLAPSE_HERO_GATE => {
-                        check_null(&mut d, &body, 4)?;
+                        check_null(&mut d, body, 4)?;
                         d_pos(&mut d, &mut common.data)?;
                     }
                     action_type::CHANGE_ROOM_OWNER => {
-                        check_null(&mut d, &body, 1)?;
+                        check_null(&mut d, body, 1)?;
                         d_u8(&mut d, &mut common.data, "playerId")?;
-                        check_null(&mut d, &body, 2)?;
+                        check_null(&mut d, body, 2)?;
                         d_pos(&mut d, &mut common.data)?;
                     }
                     action_type::SET_ALLIANCE => {
                         d_u8(&mut d, &mut common.data, "playerOneId")?;
                         d_u8(&mut d, &mut common.data, "playerTwoId")?;
                         d_u8(&mut d, &mut common.data, "available")?; // 0 = Create, !0 = Break
-                        check_null(&mut d, &body, 5)?;
+                        check_null(&mut d, body, 5)?;
                     }
                     action_type::SET_CREATURE_MOODS
                     | action_type::SET_SYSTEM_MESSAGES
@@ -532,21 +532,21 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | action_type::SET_PORTAL_STATUS => {
                         // 0 = Closed, !0 = Open
                         d_u8(&mut d, &mut common.data, "available")?;
-                        check_null(&mut d, &body, 7)?;
+                        check_null(&mut d, body, 7)?;
                     }
                     action_type::SET_SLAPS_LIMIT => {
-                        check_null(&mut d, &body, 4)?;
+                        check_null(&mut d, body, 4)?;
                         d_u32(&mut d, &mut common.data, "value")?; // 0 = Off
                     }
                     action_type::INITIALIZE_TIMER => {
                         d_u8(&mut d, &mut common.data, "timerId")?; // timerId + 1, 16 - Time Limit
-                        check_null(&mut d, &body, 3)?;
+                        check_null(&mut d, body, 3)?;
                         d_u32(&mut d, &mut common.data, "value")?; // Time limit (max 100 s)
                     }
                     action_type::FLAG => {
                         d_u8(&mut d, &mut common.data, "flagId")?; // flagId + 1, 128 - level score
                         d_u8(&mut d, &mut common.data, "flag")?; // Equal = 12 | Plus = 20 | Minus = 36
-                        check_null(&mut d, &body, 2)?;
+                        check_null(&mut d, body, 2)?;
                         d_u32(&mut d, &mut common.data, "value")?;
                     }
                     action_type::MAKE => {
@@ -554,22 +554,22 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                         d_u8(&mut d, &mut common.data, "type")?; // MakeType
                         d_u8(&mut d, &mut common.data, "targetId")?;
                         d_u8(&mut d, &mut common.data, "available")?; // 0 = Unavailable
-                        check_null(&mut d, &body, 4)?;
+                        check_null(&mut d, body, 4)?;
                     }
                     action_type::DISPLAY_SLAB_OWNER => {
                         d_u8(&mut d, &mut common.data, "available")?;
-                        check_null(&mut d, &body, 7)?;
+                        check_null(&mut d, body, 7)?;
                     }
                     action_type::DISPLAY_NEXT_ROOM_TYPE
                     | action_type::MAKE_OBJECTIVE // 0 = Off, 1 = Kill, 2 = Imprison, 3 = Convert
                     | action_type::ZOOM_TO_ACTION_POINT => {
                         d_u8(&mut d, &mut common.data, "targetId")?;
-                        check_null(&mut d, &body, 7)?;
+                        check_null(&mut d, body, 7)?;
                     }
                     action_type::DISPLAY_OBJECTIVE => {
                         d_u32(&mut d, &mut common.data, "objectiveId")?;
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
-                        check_null(&mut d, &body, 3)?;
+                        check_null(&mut d, body, 3)?;
                     }
                     action_type::PLAY_SPEECH => {
                         d_u32(&mut d, &mut common.data, "speechId")?;
@@ -579,7 +579,7 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     }
                     action_type::DISPLAY_TEXT_STRING => {
                         d_u32(&mut d, &mut common.data, "textId")?;
-                        check_null(&mut d, &body, 4)?;
+                        check_null(&mut d, body, 4)?;
                     }
                     action_type::ATTACH_PORTAL_GEM
                     | action_type::MAKE_HUNGRY
@@ -590,40 +590,40 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     | action_type::FORCE_FIRST_PERSON
                     | action_type::LOSE_SUBOBJECTIVE
                     | action_type::WIN_SUBOBJECTIVE => {
-                        check_null(&mut d, &body, 8)?;
+                        check_null(&mut d, body, 8)?;
                     }
                     action_type::SET_MUSIC_LEVEL | action_type::SHOW_HEALTH_FLOWER => {
                         d_u32(&mut d, &mut common.data, "value")?;
-                        check_null(&mut d, &body, 4)?;
+                        check_null(&mut d, body, 4)?;
                     }
                     action_type::SET_TIME_LIMIT => {
                         d_u8(&mut d, &mut common.data, "timerId")?; // timerId + 1, 16 - Time Limit
-                        check_null(&mut d, &body, 3)?;
+                        check_null(&mut d, body, 3)?;
                         d_u32(&mut d, &mut common.data, "value")?; // Секунды
                     }
                     action_type::FOLLOW_CAMERA_PATH => {
                         d_u8(&mut d, &mut common.data, "pathId")?;
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
                         d_u8(&mut d, &mut common.data, "available")?; // 0 = Show Ceiling, !0 = Hide
-                        check_null(&mut d, &body, 5)?;
+                        check_null(&mut d, body, 5)?;
                     }
                     action_type::FLASH_BUTTON => {
                         d_u8(&mut d, &mut common.data, "type")?; // MakeType
                         d_u8(&mut d, &mut common.data, "targetId")?;
                         d_u8(&mut d, &mut common.data, "available")?;
-                        check_null(&mut d, &body, 1)?;
+                        check_null(&mut d, body, 1)?;
                         d_u32(&mut d, &mut common.data, "value")?; // Секунды
                     }
                     action_type::FLASH_ACTION_POINT => {
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
                         d_u8(&mut d, &mut common.data, "available")?;
-                        check_null(&mut d, &body, 2)?;
+                        check_null(&mut d, body, 2)?;
                         d_u32(&mut d, &mut common.data, "value")?; // Секунды
                     }
                     action_type::REVEAL_ACTION_POINT => {
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
                         d_u8(&mut d, &mut common.data, "available")?; // 0 = Reveal, !0 = Conceal
-                        check_null(&mut d, &body, 6)?;
+                        check_null(&mut d, body, 6)?;
                     }
                     action_type::ROTATE_AROUND_ACTION_POINT => {
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
@@ -641,45 +641,45 @@ pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigg
                     action_type::SET_OBJECTIVE => {
                         d_u8(&mut d, &mut common.data, "playerId")?;
                         d_u8(&mut d, &mut common.data, "type")?; // Creature.JobType
-                        check_null(&mut d, &body, 2)?;
+                        check_null(&mut d, body, 2)?;
                         d_u32(&mut d, &mut common.data, "actionPointId")?;
                     }
                     action_type::CREATE_HERO_PARTY => {
                         d_u8(&mut d, &mut common.data, "partyId")?; // partyId + 1
                         d_u8(&mut d, &mut common.data, "type")?; // 0 = None, 1 = IP, 2 = IP Random
-                        check_null(&mut d, &body, 2)?;
+                        check_null(&mut d, body, 2)?;
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
-                        check_null(&mut d, &body, 3)?;
+                        check_null(&mut d, body, 3)?;
                     }
                     action_type::TOGGLE_EFFECT_GENERATOR => {
                         d_u8(&mut d, &mut common.data, "generatorId")?; // generatorId + 1
                         d_u8(&mut d, &mut common.data, "available")?;
-                        check_null(&mut d, &body, 6)?;
+                        check_null(&mut d, body, 6)?;
                     }
                     action_type::GENERATE_CREATURE => {
                         d_u8(&mut d, &mut common.data, "creatureId")?; // creatureId + 1
                         d_u8(&mut d, &mut common.data, "level")?;
-                        check_null(&mut d, &body, 6)?;
+                        check_null(&mut d, body, 6)?;
                     }
                     action_type::INFORMATION => {
                         d_u32(&mut d, &mut common.data, "informationId")?;
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
-                        check_null(&mut d, &body, 3)?;
+                        check_null(&mut d, body, 3)?;
                     }
                     action_type::SEND_TO_AP => {
-                        check_null(&mut d, &body, 4)?;
+                        check_null(&mut d, body, 4)?;
                         d_u8(&mut d, &mut common.data, "actionPointId")?;
-                        check_null(&mut d, &body, 3)?;
+                        check_null(&mut d, body, 3)?;
                     }
                     action_type::CREATE_PORTAL_GEM => {
                         d_u8(&mut d, &mut common.data, "objectId")?;
                         d_u8(&mut d, &mut common.data, "playerId")?;
-                        check_null(&mut d, &body, 2)?;
+                        check_null(&mut d, body, 2)?;
                         // posX + 1, posY + 1
                         d_pos(&mut d, &mut common.data)?;
                     }
                     _ => {
-                        check_null(&mut d, &body, 8)?;
+                        check_null(&mut d, body, 8)?;
                         log::warn!("Unsupported Type of TriggerAction");
                     }
                 }

@@ -117,16 +117,16 @@ const JUMP_TABLE: [u16; 256] = [
 
 /// Порт констант декодера.
 const NORM_7AF038: i64 = 0x5A82_799A;
-const FLOAT_7AF03C: f32 = 5.411_961_1e-1;
+const FLOAT_7AF03C: f32 = 5.411_961e-1;
 const FLOAT_7AF040: f32 = 1.306_563;
 const FLOAT_7AF044: f32 = 3.826_834_3e-1;
 const FLOAT_7AF000: f32 = 1.048_576e6;
 const FLOAT_7AF004: f32 = 8.388_608e6;
 const FLOAT_7AF008: f32 = 1.169;
-const FLOAT_7AF00C: f32 = -8.130_000_2e-1;
+const FLOAT_7AF00C: f32 = -8.13e-1;
 const FLOAT_7AF010: f32 = -3.91e-1;
 const FLOAT_7AF014: f32 = 1.602;
-const FLOAT_7AF018: f32 = 2.025_000_1;
+const FLOAT_7AF018: f32 = 2.025;
 const DOUBLE_7AF048: f64 = 6.755_399_441_088_52e15;
 
 /// `magic_output_table` — вычисляется из `magic_input_table` (static init).
@@ -225,15 +225,15 @@ impl Dk2TextureDecoder {
         }
 
         let mut b = get(5).wrapping_sub(get(3));
-        let mut c = get(1).wrapping_sub(get(7));
-        let mut i = get(3).wrapping_add(get(5));
+        let c = get(1).wrapping_sub(get(7));
+        let i = get(3).wrapping_add(get(5));
         let mut a = get(7).wrapping_add(get(1));
         // Java: `double xf = b;` — дальнейшие вычисления в double,
         // float-константы продвигаются без потерь. f32 здесь давал редкие
         // off-by-one в пикселях.
         let xf = f64::from(b);
         let xg = f64::from(c);
-        let mut p = i.wrapping_add(a);
+        let p = i.wrapping_add(a);
         a = a.wrapping_sub(i);
 
         let rxs = xg + xf;
@@ -260,7 +260,7 @@ impl Dk2TextureDecoder {
         let si = (i as u32) as i64;
         c = get(0);
         d = get(4);
-        let mut s = b.wrapping_add(a);
+        let s = b.wrapping_add(a);
         a = a.wrapping_sub(b);
         b = d.wrapping_add(c);
         c = c.wrapping_sub(d);
@@ -280,7 +280,7 @@ impl Dk2TextureDecoder {
         out[out_start + 36] = b
             .wrapping_sub(s.wrapping_add(d))
             .wrapping_sub(ra);
-        out[out_start + 0] = s
+        out[out_start] = s
             .wrapping_add(d)
             .wrapping_add(b)
             .wrapping_add(si as i32);
@@ -300,15 +300,15 @@ impl Dk2TextureDecoder {
         let get = |i: usize| -> i32 { inp[inp_start + i] };
 
         let mut b = get(5).wrapping_sub(get(3));
-        let mut c = get(1).wrapping_sub(get(7));
-        let mut i = get(3).wrapping_add(get(5));
+        let c = get(1).wrapping_sub(get(7));
+        let i = get(3).wrapping_add(get(5));
         let mut a = get(7).wrapping_add(get(1));
         // Java: `double xf = b;` — дальнейшие вычисления в double,
         // float-константы продвигаются без потерь. f32 здесь давал редкие
         // off-by-one в пикселях.
         let xf = f64::from(b);
         let xg = f64::from(c);
-        let mut p = i.wrapping_add(a);
+        let p = i.wrapping_add(a);
         a = a.wrapping_sub(i);
 
         let rxs = xg + xf;
@@ -345,7 +345,7 @@ impl Dk2TextureDecoder {
         let mut d = (rx >> 32) as i32;
         d = d.wrapping_add(d);
 
-        let mut p = sc as i32;
+        let p = sc as i32;
         s = s.wrapping_add(d);
         a = d.wrapping_add(c);
         c = c.wrapping_sub(d);
@@ -366,7 +366,7 @@ impl Dk2TextureDecoder {
         a = a.wrapping_sub(s);
         c = d.wrapping_add(p);
         d = d.wrapping_sub(p);
-        out[out_start + 0] = c;
+        out[out_start] = c;
         out[out_start + 1] = b;
         out[out_start + 6] = a;
         out[out_start + 7] = d;
@@ -426,7 +426,7 @@ impl Dk2TextureDecoder {
                     let mut unk14 = self.bs_read(pos, 14)? as i32;
                     pos += 14;
                     magic_index = ((magic_index as i16)
-                        .wrapping_sub((((unk14 & 0xff00) >> 8) as i16)))
+                        .wrapping_sub(((unk14 & 0xff00) >> 8) as i16))
                         as i32;
                     unk14 &= 0xff;
                     if unk14 != 0 {
@@ -876,6 +876,12 @@ impl Dk2TextureDecoder {
             alpha_flag,
             pixels: out,
         })
+    }
+}
+
+impl Default for Dk2TextureDecoder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

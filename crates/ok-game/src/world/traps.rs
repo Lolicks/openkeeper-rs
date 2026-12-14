@@ -249,13 +249,11 @@ impl World {
             return;
         };
         let charge_start = trap.charge_start_time.unwrap_or(time);
-        if time - charge_start < f64::from(definition.charge_time)
-            || !self.trap_fire(kwd, index, target, time)
-        {
-            if self.traps[index].charge_start_time != Some(charge_start) {
+        if (time - charge_start < f64::from(definition.charge_time)
+            || !self.trap_fire(kwd, index, target, time))
+            && self.traps[index].charge_start_time != Some(charge_start) {
                 self.traps[index].charge_start_time = Some(charge_start);
             }
-        }
     }
 
     /// `TrapSystem.fire`: оплата, выстрел (летящий или мгновенный), раскрытие

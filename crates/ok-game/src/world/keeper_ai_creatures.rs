@@ -12,7 +12,7 @@
 //! `SacrificeController` в порту).
 
 use ok_assets::kwd::catalog::Ai;
-use ok_assets::kwd::creatures::{job_type, Creature};
+use ok_assets::kwd::creatures::job_type;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
@@ -667,5 +667,6 @@ impl World {
     }
 
     /// Состояние для совместимости сигнатур вызывающих мест K1.
+    #[allow(dead_code)]
     pub(super) fn ai_state_unused(&self, _state: &KeeperAiState) {}
 }

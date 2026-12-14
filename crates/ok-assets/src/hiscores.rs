@@ -42,7 +42,7 @@ pub struct HiScoresFile {
 fn read_varying_utf16(r: &mut ByteReader, length: usize) -> Result<String, crate::bytes::UnexpectedEof> {
     let bytes = r.read_bytes(length * 2)?;
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|p| u16::from_le_bytes([p[0], p[1]]))
         .take_while(|u| *u != 0)
         .collect();
@@ -51,7 +51,7 @@ fn read_varying_utf16(r: &mut ByteReader, length: usize) -> Result<String, crate
 
 impl HiScoresFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, HiScoresError> {
-        Ok(Self::parse(&std::fs::read(path)?)?)
+        Self::parse(&std::fs::read(path)?)
     }
 
     /// `HiScoresFile(Path)` — читает записи, пока есть данные.

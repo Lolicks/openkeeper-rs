@@ -242,8 +242,8 @@ fn decode_block(
     dequantization_table: &[i32; 64],
 ) -> Result<[[i32; 64]; 6], TgqFrameError> {
     let mut block = [[0i32; 64]; 6];
-    for n in 0..6 {
-        mpeg1_decode_block(reader, &mut block[n], n, last_dc, dequantization_table)?;
+    for (n, plane) in block.iter_mut().enumerate() {
+        mpeg1_decode_block(reader, plane, n, last_dc, dequantization_table)?;
     }
     Ok(block)
 }
@@ -407,8 +407,8 @@ impl TgqFrame {
         let mut reader = BitReader::new(&data[8..]);
         let mut last_dc = [0i32; 3];
 
-        let mb_rows = (self.height as usize + 15) / 16;
-        let mb_cols = (self.width as usize + 15) / 16;
+        let mb_rows = (self.height as usize).div_ceil(16);
+        let mb_cols = (self.width as usize).div_ceil(16);
         for y in 0..mb_rows {
             for x in 0..mb_cols {
                 let mut block =

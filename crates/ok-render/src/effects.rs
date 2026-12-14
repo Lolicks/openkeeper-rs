@@ -568,7 +568,7 @@ pub struct EffectSystem {
 
 impl EffectSystem {
     pub fn new(catalog: EffectCatalog) -> Self {
-        Self::with_seed(catalog, 0x5EED_0F_EFFE_C75E)
+        Self::with_seed(catalog, 0x005E_ED0F_EFFE_C75E)
     }
 
     pub fn with_seed(catalog: EffectCatalog, seed: u64) -> Self {
@@ -737,6 +737,7 @@ impl EffectSystem {
     /// Порт `VisualEffect.addEffectElement` + `emitAllParticles`.
     /// Возвращает `true`, если элемент отправлен в пожизненную эмиссию
     /// (тогда всплеска сейчас нет, как у `lifetimeEmitters`).
+    #[allow(clippy::too_many_arguments)]
     fn emit_element_burst(
         &mut self,
         effect: &Effect,
@@ -782,6 +783,7 @@ impl EffectSystem {
     }
 
     /// Порт `loadElement` + `spawnOne`/`emitAllParticles`.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_particle(
         &mut self,
         effect: &Effect,
@@ -883,6 +885,8 @@ impl EffectSystem {
 
     /// Порт `EffectManagerState.update`: обновить все эффекты и частицы.
     pub fn update(&mut self, dt: f32) {
+        // Отрицание, а не `<=`: NaN тоже пропускается, как в Java.
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(dt > 0.0) {
             return;
         }
@@ -1303,6 +1307,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::field_reassign_with_default)]
     fn element(id: u16) -> EffectElement {
         let mut element = EffectElement::default();
         element.effect_element_id = id;
@@ -1315,6 +1320,7 @@ mod tests {
         element
     }
 
+    #[allow(clippy::field_reassign_with_default)]
     fn effect(id: u16, generate_ids: &[u16], per_turn: u8) -> Effect {
         let mut effect = Effect::default();
         effect.effect_id = id;
@@ -1350,7 +1356,7 @@ mod tests {
         let render = system.render_data();
         assert_eq!(render.len(), 3);
         assert!(render.iter().all(|p| p.element_id == 1));
-        assert!(render.iter().all(|p| p.mesh == false));
+        assert!(render.iter().all(|p| !p.mesh));
     }
 
     #[test]
@@ -1591,6 +1597,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn random_origin_offset_stays_in_annulus_and_height_band() {
         let mut effect = Effect::default();
         effect.inner_origin_range = 0;

@@ -82,6 +82,7 @@ pub enum DoorPlacementFailure {
 /// полном здоровье превращается в другой террейн (Dirt Path, Mana Vault).
 /// Это не `MapInformation.isClaimable` — здесь нет проверки соседства и
 /// принадлежности игроку.
+#[allow(dead_code)] // Классификатор миникарты складов ещё не перенесён.
 pub fn is_claimable_floor(terrain: &Terrain) -> bool {
     !terrain.has_flag(terrain_flag::OWNABLE)
         && terrain.starting_health < terrain.max_health
@@ -380,7 +381,7 @@ impl World {
                     .hand_catalog
                     .object_flags
                     .get(&object.object_id)
-                    .map_or(true, |flags| flags & object_flag::OBSTACLE != 0)
+                    .is_none_or(|flags| flags & object_flag::OBSTACLE != 0)
         })
     }
 

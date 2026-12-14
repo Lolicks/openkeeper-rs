@@ -3,6 +3,7 @@
 //!
 //! Запись: 5536 байт (стандарт) или 5624 (расширенный формат).
 //! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
+#![allow(clippy::field_reassign_with_default)]
 
 use std::collections::HashMap;
 
@@ -215,7 +216,9 @@ pub mod creature_flag2 {
 
 /// Порт `Creature.AttractionType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub enum AttractionType {
+    #[default]
     None,
     Room,
     Gold,
@@ -224,11 +227,6 @@ pub enum AttractionType {
     Unknown(u8),
 }
 
-impl Default for AttractionType {
-    fn default() -> Self {
-        Self::None
-    }
-}
 
 impl AttractionType {
     #[allow(dead_code)]
@@ -752,12 +750,12 @@ pub fn read_creatures(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Crea
         c.spell_swipe = reader.read_u8()?;
         c.first_person_special_ability1 = reader.read_u8()?;
         c.first_person_special_ability2 = reader.read_u8()?;
-        for x in 0..3 {
-            c.unkf48[x] = reader.read_u8()?;
+        for slot in &mut c.unkf48 {
+            *slot = reader.read_u8()?;
         }
         c.creature_id = i16::from(reader.read_u8()?);
-        for x in 0..2 {
-            c.unk3ea[x] = reader.read_u8()?;
+        for slot in &mut c.unk3ea {
+            *slot = reader.read_u8()?;
         }
         c.attributes.hunger_fill = reader.read_u8()?;
         c.attributes.unhappy_threshold = reader.read_u8()?;
@@ -827,8 +825,8 @@ pub fn read_creatures(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Crea
         c.animations
             .insert(animation_type::DEATH_POSE, read_art_resource(&mut reader)?);
         c.unique_name_text_id = reader.read_u16()?;
-        for x in 0..2 {
-            c.x14e1[x] = reader.read_u32()?;
+        for slot in &mut c.x14e1 {
+            *slot = reader.read_u32()?;
         }
         c.first_person_special_ability1_count = reader.read_u32()?;
         c.first_person_special_ability2_count = reader.read_u32()?;

@@ -482,7 +482,7 @@ impl Deformer {
                 let dv = if b == 0 { -1.0 } else { 1.0 };
                 for c in 0..2 {
                     let level = k0 + c;
-                    if level < 1 || level > LEVELS {
+                    if !(1..=LEVELS).contains(&level) {
                         continue; // Уровни-якоря не двигаются.
                     }
                     let lw = if c == 0 { 1.0 - fw } else { fw };
@@ -704,11 +704,11 @@ mod tests {
         );
         close(
             deformer.deform([1.0, 2.0, 1.0]),
-            [1.0060545, 2.079956, 1.0849900],
+            [1.006054, 2.079956, 1.08499],
         );
         close(
             deformer.deform([1.5, 1.0, 1.0]),
-            [1.4638940, 0.98530847, 0.9393814],
+            [1.463894, 0.9853085, 0.9393814],
         );
         // Значение детерминировано между вызовами.
         assert_eq!(
@@ -758,7 +758,7 @@ mod tests {
         close(deformer.deform([0.5, 1.5, 0.5]), [0.5, 1.5, 0.5]);
         close(deformer.deform([1.0, 1.0, 1.0]), [1.0, 1.0, 1.0]);
         // Наверху остаётся только общая волна swell.
-        close(deformer.deform([0.5, 2.0, 0.5]), [0.5, 2.2636622, 0.5]);
+        close(deformer.deform([0.5, 2.0, 0.5]), [0.5, 2.263662, 0.5]);
     }
 
     #[test]
@@ -811,7 +811,7 @@ mod tests {
     fn deform_vertices_applies_to_tile_wall_and_water_meshes() {
         let deformer = solid_wibble();
         let expected_floor = [1.0446821, 0.91640854, 0.9771529];
-        let expected_edge = [1.4638940, 0.98530847, 0.9393814];
+        let expected_edge = [1.463894, 0.9853085, 0.9393814];
 
         let mut positions = [[1.0, 1.0, 1.0], [1.5, 1.0, 1.0]];
         deform_vertices(&deformer, &mut positions);
@@ -872,7 +872,10 @@ mod tests {
 
     #[test]
     fn off_map_shape_is_solid_with_default_wibble_and_no_lean() {
-        assert!(TileShape::OFF_MAP.solid);
+        // `solid` у OFF_MAP задан константой формы: фиксируем значение,
+        // а не ловим регрессию.
+        let solid: bool = TileShape::OFF_MAP.solid;
+        assert!(solid, "край карты считается твёрдым");
         assert_eq!(TileShape::OFF_MAP.wibble_h, 0.1875);
         assert_eq!(TileShape::OFF_MAP.wibble_v, 0.094);
         assert_eq!(TileShape::OFF_MAP.lean_h, [0.0; 3]);

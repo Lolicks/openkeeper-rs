@@ -3,6 +3,7 @@
 //!
 //! Оригинал: `toniarts.openkeeper.tools.convert.map`, Copyright (C) 2014-2015
 //! OpenKeeper, GPL-3.0-or-later.
+#![allow(clippy::field_reassign_with_default)]
 
 use super::art::{read_art_resource, read_color, read_light, ArtResource, Color, Light};
 use super::catalog::Material;
@@ -413,8 +414,8 @@ pub fn read_doors(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Door>, K
         door.flags = reader.read_u32()? & door_flag::MASK;
         door.health = reader.read_u16()?;
         door.gold_cost = reader.read_u16()?;
-        for x in 0..2 {
-            door.unknown3[x] = reader.read_u8()?;
+        for slot in &mut door.unknown3 {
+            *slot = reader.read_u8()?;
         }
         door.death_effect_id = reader.read_u16()?;
         door.manuf_to_build = reader.read_u32()?;
@@ -561,8 +562,8 @@ pub fn read_traps(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trap>, K
         trap.strength_string_id = reader.read_u16()?;
         trap.weakness_string_id = reader.read_u16()?;
         trap.mana_usage = reader.read_u16()?;
-        for x in 0..2 {
-            trap.unknown4[x] = reader.read_u8()?;
+        for slot in &mut trap.unknown4 {
+            *slot = reader.read_u8()?;
         }
         trap.tooltip_string_id = reader.read_u16()?;
         trap.name_string_id = reader.read_u16()?;
@@ -647,8 +648,8 @@ pub fn read_creature_spells(
         spell.alternative_room_id = reader.read_u8()?;
         spell.recharge_time = reader.read_i32_as_float()?;
         spell.alternative_shot = reader.read_u8()?;
-        for x in 0..27 {
-            spell.unused[x] = reader.read_u8()?;
+        for slot in &mut spell.unused {
+            *slot = reader.read_u8()?;
         }
 
         check_offset(header, &mut reader, offset)?;

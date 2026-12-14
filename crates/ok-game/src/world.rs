@@ -167,7 +167,7 @@ pub mod tile_work {
 
     /// Порт `TileWork.perTick(ratePerTick, efficiency)`.
     pub fn per_tick(rate_per_tick: i32, efficiency_percentage: i32) -> i32 {
-        rate_per_tick.abs() * (efficiency_percentage * 4096 / 100) >> 12
+        (rate_per_tick.abs() * (efficiency_percentage * 4096 / 100)) >> 12
     }
 
     /// Порт `TileWork.goldReleased(totalGold, maxHealth, health)`.
@@ -2199,6 +2199,7 @@ impl World {
 
     /// Состояние AI существа без доступа к полю из корня крейта
     /// (условие `CREATURE_STUNNED` только читает через `WorldCreature::ai_state`).
+    #[cfg(test)]
     pub(crate) fn set_creature_ai_state(
         &mut self,
         id: WorldCreatureId,
@@ -2406,7 +2407,7 @@ impl World {
         already_walled: &mut HashMap<(u16, u16), HashSet<WallDirection>>,
     ) {
         let known = already_walled.get(&p);
-        if known.map_or(true, |set| !set.contains(&direction)) {
+        if known.is_none_or(|set| !set.contains(&direction)) {
             let section = self.get_room_walls(kwd, coords, p, direction);
             if !section.is_empty() {
                 for &section_point in &section {
@@ -3885,7 +3886,7 @@ mod tests {
     /// закладку в верхнем левом тайле и `ROOM_TILE_BUILT` на каждый тайл.
     #[test]
     fn room_build_events_are_published() {
-        let (kwd, mut world) = test_world();
+        let (_kwd, mut world) = test_world();
         world.take_game_events();
 
         world.notify_room_build_events(
@@ -4124,7 +4125,7 @@ mod tests {
 
     #[test]
     fn pickup_creature_requires_own_mobile_pickable_and_not_falling() {
-        let (kwd, mut world) = hand_world();
+        let (_kwd, mut world) = hand_world();
         // Чужое существо.
         world.push_test_creature([0.0, 0.0], OTHER, false, true);
         assert!(world.take_hand_creature_at((0, 0), PLAYER).is_none());
@@ -4164,7 +4165,7 @@ mod tests {
 
     #[test]
     fn worker_drops_on_unclaimed_land_but_fighter_does_not() {
-        let (kwd, mut world) = hand_world();
+        let (_kwd, mut world) = hand_world();
         // Рабочий: ничейная (не-OWNABLE) земля разрешена.
         let worker = world.push_test_creature([2.0, 0.0], PLAYER, true, true);
         assert_eq!(world.take_hand_creature_at((2, 0), PLAYER), Some(worker));
@@ -4179,7 +4180,7 @@ mod tests {
 
     #[test]
     fn fighter_cannot_be_dropped_in_heart_center_but_worker_can() {
-        let (kwd, mut world) = hand_world();
+        let (_kwd, mut world) = hand_world();
         // Центр 3×3 Сердца (3,3).
         let fighter = world.push_test_creature([0.0, 0.0], PLAYER, false, false);
         world.creatures[fighter.0].hand_carried = true;
@@ -4192,7 +4193,7 @@ mod tests {
 
     #[test]
     fn gold_drop_on_treasury_credits_owner() {
-        let (kwd, mut world) = hand_world();
+        let (_kwd, mut world) = hand_world();
         let before = world.keeper(PLAYER).expect("keeper").gold();
         assert!(world.drop_hand_object_at_for_player(
             hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 250),
@@ -4208,7 +4209,7 @@ mod tests {
 
     #[test]
     fn gold_drop_merges_with_existing_pile() {
-        let (kwd, mut world) = hand_world();
+        let (_kwd, mut world) = hand_world();
         assert!(world.drop_hand_object_at_for_player(
             hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 100),
             (0, 0),
@@ -4426,7 +4427,7 @@ mod tests {
     /// пленником: `imprisoned`, `controlId` — владелец комнаты.
     #[test]
     fn prison_drop_imprisons_enemy_creature() {
-        let (kwd, mut world) = special_drop_world();
+        let (_kwd, mut world) = special_drop_world();
         let prisoner = world.push_test_creature([0.0, 0.0], OTHER, false, true);
         world.creatures[prisoner.0].hand_carried = true;
 
@@ -4443,7 +4444,7 @@ mod tests {
     /// возвращён владельцу (`Owner(ownerId, ownerId)`).
     #[test]
     fn prison_drop_of_own_creature_releases_control() {
-        let (kwd, mut world) = special_drop_world();
+        let (_kwd, mut world) = special_drop_world();
         let prisoner = world.push_test_creature([0.0, 0.0], PLAYER, false, true);
         world.creatures[prisoner.0].hand_carried = true;
         world.creatures[prisoner.0].imprisoned = true;
@@ -4485,7 +4486,7 @@ mod tests {
     /// жертвой (`pending_sacrifice`, исполняется `tick_sacrifice`).
     #[test]
     fn temple_pool_drop_sacrifices_creature() {
-        let (kwd, mut world) = special_drop_world();
+        let (_kwd, mut world) = special_drop_world();
         let id = world.push_test_creature([0.0, 0.0], PLAYER, false, true);
         world.creatures[id.0].hand_carried = true;
 
@@ -4501,7 +4502,7 @@ mod tests {
     /// (устройства пыток не портированы, TODO на Java 1429-1443).
     #[test]
     fn torture_room_drop_sets_tortured_status() {
-        let (kwd, mut world) = special_drop_world();
+        let (_kwd, mut world) = special_drop_world();
         let id = world.push_test_creature([0.0, 0.0], OTHER, false, true);
         world.creatures[id.0].hand_carried = true;
 
@@ -4518,7 +4519,7 @@ mod tests {
     /// обычное (система боёв Арены пока TODO на Java 1448).
     #[test]
     fn combat_pit_drop_marks_fighter() {
-        let (kwd, mut world) = special_drop_world();
+        let (_kwd, mut world) = special_drop_world();
         let id = world.push_test_creature([0.0, 0.0], OTHER, false, true);
         world.creatures[id.0].hand_carried = true;
 
@@ -4534,7 +4535,7 @@ mod tests {
     /// владельца, без плена/пыток/арены.
     #[test]
     fn normal_land_drop_does_not_hit_special_branches() {
-        let (kwd, mut world) = special_drop_world();
+        let (_kwd, mut world) = special_drop_world();
         let id = world.push_test_creature([0.0, 0.0], PLAYER, false, true);
         world.creatures[id.0].hand_carried = true;
 
@@ -4578,8 +4579,10 @@ mod tests {
         distance_can_see: f32,
         perception_range: f32,
     ) -> ok_assets::kwd::creatures::Creature {
-        let mut creature = ok_assets::kwd::creatures::Creature::default();
-        creature.creature_id = 1;
+        let mut creature = ok_assets::kwd::creatures::Creature {
+            creature_id: 1,
+            ..ok_assets::kwd::creatures::Creature::default()
+        };
         creature.attributes.distance_can_see = distance_can_see;
         creature.attributes.perception_range = perception_range;
         creature

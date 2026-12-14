@@ -16,21 +16,18 @@
 //! (наблюдаемость по аудиту): в Java это внутреннее событие шины
 //! `EventBus` только для ИИ, варианта `GameEventType` для него нет.
 
-use std::collections::BTreeMap;
 
 use ok_assets::kwd::catalog::{room_flag, Ai, Room};
-use ok_assets::kwd::creatures::Creature;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
-use crate::keeper::{Keeper, KEEPER1_ID};
 use crate::movement::position_tile;
-use crate::navigation::{ground_walker_navigable, offset, JavaRandom, PathFinder, Point, CARDINAL};
+use crate::navigation::{ground_walker_navigable, JavaRandom, PathFinder, Point, CARDINAL};
 use crate::researchable::ResearchableType;
 
 use super::pay::misc_value;
 use super::tile_work;
-use super::{GameEvent, GameEventType, ThingFlag, World, WorldCreatureId, WorldObjectId};
+use super::{GameEvent, GameEventType, ThingFlag, World, WorldObjectId};
 
 /// `KeeperAiSystem.TASK_TIME_OUT_SECONDS` (тайм-аут задачи в тактах — ниже).
 const TASK_TIME_OUT_SECONDS: i32 = 420;
@@ -56,6 +53,7 @@ const GOLD_TILES_TO_TAG: usize = 49;
 const WALL_TILES_TO_DIG: i32 = 24;
 /// HEADINGS: N, E, S, W.
 const HEADINGS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+#[allow(dead_code)] // Журнал решений Keeper AI ещё не перенесён.
 const DIRECTIONS: [&str; 4] = ["north", "west", "south", "east"];
 const LAST_ROOM: u8 = 26;
 const ROOM_NOT_RESEARCHED: u8 = 229;
@@ -263,6 +261,7 @@ fn move_point(p: Point, heading: usize) -> (i32, i32) {
 }
 
 /// Пресеты компьютерных типов (`AiPresets.create` + `getTypeOnMap`).
+#[allow(clippy::field_reassign_with_default)] // Поля заполняются по порядку AiPresets.create.
 pub(super) fn ai_preset(kwd: &KwdFile, type_raw: u8, map_name: &str) -> Ai {
     let (becomes, types): (u8, &[u8]) = match map_name {
         "Spiral" | "Pass" => (1, &[0, 3, 4]),
@@ -420,7 +419,7 @@ impl World {
                 .and_then(|players| players.values().find(|p| p.player_id == player_id));
             let is_ai_type = keeper.is_ai();
             let level_ai = from_level.map(|p| p.ai);
-            if !is_ai_type && level_ai.map_or(false, |is_ai| !is_ai) {
+            if !is_ai_type && level_ai.is_some_and(|is_ai| !is_ai) {
                 continue;
             }
             if !is_ai_type && from_level.is_none() {
@@ -706,7 +705,7 @@ impl World {
         };
         let mana_before = keeper.map_or(0, |keeper| keeper.mana());
         self.cast_keeper_spell(kwd, player_id, spell_id, (x, y), super::spells::KeeperSpellTarget::NONE, self.game_time);
-        self.keeper(player_id).map_or(false, |keeper| keeper.mana() < mana_before)
+        self.keeper(player_id).is_some_and(|keeper| keeper.mana() < mana_before)
     }
 
     fn ai_owned_tiles(&self, player_id: u8) -> i32 {
@@ -747,7 +746,7 @@ impl World {
         }
         let mana_before = self.keeper(player_id).map_or(0, |keeper| keeper.mana());
         self.cast_keeper_spell(kwd, player_id, SPELL_SIGHT_OF_EVIL, tile, super::spells::KeeperSpellTarget::NONE, self.game_time);
-        self.keeper(player_id).map_or(false, |keeper| keeper.mana() < mana_before)
+        self.keeper(player_id).is_some_and(|keeper| keeper.mana() < mana_before)
     }
 
     /// `KeeperAiSystem.useSpecial`: последний по id спецпредмет на
@@ -766,11 +765,10 @@ impl World {
             if !is_special || !SPECIALS_USED.contains(&object.object_id) {
                 continue;
             }
-            if self.tile(tile.0, tile.1).map_or(false, |t| t.owner_id == player_id) {
-                if special.is_none_or(|current| id.0 > current.0) {
+            if self.tile(tile.0, tile.1).is_some_and(|t| t.owner_id == player_id)
+                && special.is_none_or(|current| id.0 > current.0) {
                     special = Some(id);
                 }
-            }
         }
         if let Some(object) = special {
             self.activate_special_object(kwd, player_id, object);
@@ -829,7 +827,7 @@ impl World {
             .rooms
             .as_ref()
             .and_then(|rooms| rooms.get(&room_id))
-            .and_then(|room| {
+            .and_then(|_room| {
                 self.keeper(player_id)
                     .and_then(|keeper| keeper.available_researchable(ResearchableType::Room, i16::from(room_id)))
             })
@@ -899,7 +897,7 @@ impl World {
     }
 
     /// Вместимость комнаты по её типу (`isFullCapacity`).
-    fn room_is_full_capacity(&self, kwd: &KwdFile, room: &super::RoomInstance) -> bool {
+    fn room_is_full_capacity(&self, _kwd: &KwdFile, room: &super::RoomInstance) -> bool {
         let room_index = self
             .rooms
             .iter()
@@ -924,11 +922,10 @@ impl World {
         for room_id in base..=LAST_ROOM {
             room_ids.push(room_id);
         }
-        if !researched {
-            if !room_ids.is_empty() {
+        if !researched
+            && !room_ids.is_empty() {
                 room_ids.remove(0);
             }
-        }
         for room_id in room_ids {
             if ROOMS_NOT_BUILT.contains(&room_id) {
                 continue;
@@ -1161,7 +1158,7 @@ impl World {
                             && room.owner_id == player_id
                             && !room.destroyed
                     })
-                    .filter_map(|room| centre_point(room))
+                    .filter_map(centre_point)
                     .collect();
                 if !neighbours.is_empty() {
                     state.current =
@@ -1334,12 +1331,10 @@ impl World {
             return false;
         }
         let mut gold: Option<Point> = None;
-        for deposit in state.gold_deposits {
-            if let Some(deposit) = deposit {
-                if !self.ai_is_waiting_after_failed(state, deposit) {
-                    gold = Some(deposit);
-                    break;
-                }
+        for deposit in state.gold_deposits.into_iter().flatten() {
+            if !self.ai_is_waiting_after_failed(state, deposit) {
+                gold = Some(deposit);
+                break;
             }
         }
         state.gold_deposits = self.ai_find_gold(kwd, player_id, state);
@@ -1362,7 +1357,7 @@ impl World {
             let tile = spiral_tile(centre, i as i32);
             if let (Ok(x), Ok(y)) = (u16::try_from(tile.0), u16::try_from(tile.1)) {
                 if self.ai_has_gold(kwd, (x, y)) {
-                    work += self.tile(x, y).map_or(0, |t| i32::from(t.health));
+                    work += self.tile(x, y).map_or(0, |t| t.health);
                 }
             }
         }
@@ -1514,7 +1509,7 @@ impl World {
             let solid = tile
                 .and_then(|t| self.terrain(kwd, t))
                 .is_some_and(|terrain| terrain.has_flag(ok_assets::kwd::terrain::terrain_flag::SOLID));
-            let not_ours = tile.map_or(true, |t| t.owner_id != player_id);
+            let not_ours = tile.is_none_or(|t| t.owner_id != player_id);
             if solid || not_ours {
                 if !self.is_selected(current.0, current.1, player_id)
                     && self.is_taggable_tile(kwd, current.0, current.1)
@@ -1690,6 +1685,7 @@ impl World {
     }
 
     /// `KeeperAiSystem.digPath`.
+    #[allow(clippy::too_many_arguments)]
     fn ai_dig_path(
         &mut self,
         kwd: &KwdFile,
@@ -1786,7 +1782,7 @@ impl World {
         PathFinder::new(self, kwd, ground_walker_navigable(player_id)).is_reachable(from, to)
     }
 
-    fn ai_get_bridge(&self, kwd: &KwdFile, player_id: u8, water: bool) -> Option<u8> {
+    fn ai_get_bridge(&self, _kwd: &KwdFile, player_id: u8, water: bool) -> Option<u8> {
         for room_id in [8u8, 17u8] {
             if room_id == 8 && !water {
                 continue;
@@ -2399,7 +2395,7 @@ impl<'a> RoomSiteFinder<'a> {
         let converts = self
             .world
             .terrain(self.kwd, tile)
-            .is_some_and(|terrain| tile_work::converts_at_full_health(terrain));
+            .is_some_and(tile_work::converts_at_full_health);
         taggable || converts || (tile.owner_id == self.player_id && tile.room_id.is_none())
     }
 
@@ -2517,6 +2513,7 @@ impl<'a> RoomSiteFinder<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn can_grow(
         &self,
         mut x: i32,

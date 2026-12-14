@@ -14,7 +14,7 @@ use ok_assets::kwd::KwdFile;
 
 use super::pay::misc_value;
 use super::{
-    AiState, CreatureCondition, CreatureMood, GameEvent, GameEventType, World, WorldCreatureId,
+    AiState, CreatureCondition, GameEvent, GameEventType, World, WorldCreatureId,
     WorldObjectId, REASON_OTHER,
 };
 
@@ -209,7 +209,7 @@ impl World {
         }
         // Крупный победитель Казино: отдельный откат (`slapBigWinner`).
         let is_big_winner = creature.casino_big_winner.is_some();
-        drop(creature);
+
         if is_big_winner {
             self.slap_big_winner(id);
         }
@@ -284,6 +284,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::world::CreatureMood;
     use ok_assets::kwd::catalog::GameObject;
     use ok_assets::kwd::creatures::{creature_flag, Creature, CreatureAttributes};
     use ok_assets::kwd::terrain::terrain_flag;

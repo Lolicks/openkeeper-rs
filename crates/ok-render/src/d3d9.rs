@@ -507,6 +507,7 @@ impl Renderer {
     }
 
     /// Создание устройства (порт этапа инициализации).
+    #[allow(clippy::field_reassign_with_default)]
     pub fn new(hwnd: HWND, width: u32, height: u32) -> Result<Renderer, String> {
         unsafe {
             let d3d = Direct3DCreate9(D3D_SDK_VERSION).ok_or("Direct3DCreate9 failed")?;
@@ -580,6 +581,7 @@ impl Renderer {
         self.hud_enabled = enabled;
     }
 
+    #[allow(clippy::field_reassign_with_default)]
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
         let width = width.max(1);
         let height = height.max(1);
@@ -754,6 +756,7 @@ impl Renderer {
     /// Кадр: очистка, матрицы, батчи по текстурам, Present.
     ///
     /// Совместимая обёртка: рамка всегда синяя (`TAG_OVERLAY`).
+    #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
         &mut self,
         camera: &crate::player_camera::PlayerCamera,
@@ -779,6 +782,7 @@ impl Renderer {
 
     /// Кадр с цветом рамки (`SelectionHandler.ColorIndicator`): RED —
     /// невалидное действие (sell/room/door/trap), BLUE — валидное (U17/R28).
+    #[allow(clippy::too_many_arguments)]
     pub fn render_frame_with_outline(
         &mut self,
         camera: &crate::player_camera::PlayerCamera,
@@ -805,6 +809,7 @@ impl Renderer {
     /// Кадр с деформацией контура по рельефу (U22). `deform` — порт
     /// `TerrainDeformer.deform`; пока `scene.rs` не передаёт деформер,
     /// используется плоский контур.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_frame_deformed(
         &mut self,
         camera: &crate::player_camera::PlayerCamera,
@@ -834,6 +839,7 @@ impl Renderer {
     /// UI рисуется после HUD и до курсора, между `BeginScene`/`EndScene`.
     /// `ui_textures` — оригинальные EngineTextures, `ui_fonts` — шрифты,
     /// сгенерированные из BF4 (`FontAsset`).
+    #[allow(clippy::too_many_arguments)]
     pub fn render_frame_with_ui(
         &mut self,
         camera: &crate::player_camera::PlayerCamera,
@@ -902,6 +908,7 @@ impl Renderer {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_frame_impl(
         &mut self,
         camera: &crate::player_camera::PlayerCamera,
@@ -969,19 +976,19 @@ impl Renderer {
                 .SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE.0 as u32)
                 .ok();
             device
-                .SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE as u32)
+                .SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE)
                 .ok();
             device
-                .SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE as u32)
+                .SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE)
                 .ok();
             device
                 .SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE.0 as u32)
                 .ok();
             device
-                .SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE as u32)
+                .SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE)
                 .ok();
             device
-                .SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE as u32)
+                .SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE)
                 .ok();
             // Порт `SetSamplerState` bilinear (`TorchControl.createTexture`,
             // jME default): MIN/MAG/MIP = LINEAR. Общий stage 0 — линейная
@@ -1127,17 +1134,17 @@ impl Renderer {
                             .SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE.0 as u32)
                             .ok();
                         device
-                            .SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE as u32)
+                            .SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE)
                             .ok();
                         if batch.tagged {
                             device
                                 .SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_ADD.0 as u32)
                                 .ok();
                             device
-                                .SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT as u32)
+                                .SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT)
                                 .ok();
                             device
-                                .SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_TFACTOR as u32)
+                                .SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_TFACTOR)
                                 .ok();
                             device
                                 .SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE.0 as u32)
@@ -1209,13 +1216,13 @@ impl Renderer {
                         .SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1.0 as u32)
                         .ok();
                     device
-                        .SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE as u32)
+                        .SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE)
                         .ok();
                     device
                         .SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32)
                         .ok();
                     device
-                        .SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE as u32)
+                        .SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE)
                         .ok();
                     device
                         .SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE)
@@ -1263,9 +1270,9 @@ impl Renderer {
                 };
                 if !vertices.is_empty() {
                     device.SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1.0 as u32).ok();
-                    device.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE as u32).ok();
+                    device.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE).ok();
                     device.SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32).ok();
-                    device.SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE as u32).ok();
+                    device.SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE).ok();
                     device.SetRenderState(D3DRS_ALPHATESTENABLE, FALSE.0 as u32).ok();
                     device.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE)
                         .map_err(|e| format!("SetFVF outline: {e}"))?;
@@ -1297,9 +1304,9 @@ impl Renderer {
                 device.SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA.0 as u32).ok();
                 device.SetRenderState(D3DRS_ALPHATESTENABLE, FALSE.0 as u32).ok();
                 device.SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1.0 as u32).ok();
-                device.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE as u32).ok();
+                device.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE).ok();
                 device.SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32).ok();
-                device.SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE as u32).ok();
+                device.SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE).ok();
                 device.SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE)
                     .map_err(|e| format!("SetFVF HUD: {e}"))?;
                 device.DrawPrimitiveUP(
@@ -1382,19 +1389,19 @@ impl Renderer {
                 .SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE.0 as u32)
                 .ok();
             device
-                .SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE as u32)
+                .SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE)
                 .ok();
             device
-                .SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE as u32)
+                .SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE)
                 .ok();
             device
                 .SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE.0 as u32)
                 .ok();
             device
-                .SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE as u32)
+                .SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE)
                 .ok();
             device
-                .SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE as u32)
+                .SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE)
                 .ok();
             device
                 .SetFVF(crate::ui_draw::FVF)
@@ -1501,9 +1508,9 @@ impl Renderer {
             device.SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA.0 as u32).ok();
             device.SetRenderState(D3DRS_ALPHATESTENABLE, FALSE.0 as u32).ok();
             device.SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1.0 as u32).ok();
-            device.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE as u32).ok();
+            device.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE).ok();
             device.SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32).ok();
-            device.SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE as u32).ok();
+            device.SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE).ok();
             device.SetFVF(FVF_CURSOR).map_err(|e| format!("SetFVF курсор: {e}"))?;
             device
                 .DrawPrimitiveUP(
@@ -1635,7 +1642,7 @@ pub fn adapter_info() -> String {
         let name = String::from_utf8_lossy(&name_bytes)
             .trim_end_matches(char::from(0))
             .to_string();
-        format!("{name}")
+        name.to_owned()
     }
 }
 

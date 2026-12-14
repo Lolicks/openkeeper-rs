@@ -261,7 +261,7 @@ fn decode_font_image(
     // Размер растрового буфера Java (`MultiPixelPackedSampleModel`, 4 bpp,
     // TYPE_BYTE): scanlineStride = ceil(width / 2), поэтому для нечётной
     // ширины в каждой строке есть паддинг-полубайт.
-    let data_len = ((width + 1) / 2) * height;
+    let data_len = width.div_ceil(2) * height;
     let mut decoded = vec![0u8; data_len.max(bytes.len())];
     let copy_len = bytes.len().min(decoded.len());
     decoded[..copy_len].copy_from_slice(&bytes[..copy_len]);
@@ -272,7 +272,7 @@ fn decode_font_image(
         _ => {}
     }
 
-    if width % 2 != 0 {
+    if !width.is_multiple_of(2) {
         // Наши изображения без паддинга в конце строки: перекладываем построчно.
         let src = decoded.clone();
         let mut result = vec![0u8; data_len];

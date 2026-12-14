@@ -41,7 +41,7 @@ pub struct KcsFile {
 
 impl KcsFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, KcsError> {
-        Ok(Self::parse(&std::fs::read(path)?)?)
+        Self::parse(&std::fs::read(path)?)
     }
 
     /// Разбор из памяти (порт `KcsFile(byte[])`).

@@ -390,7 +390,7 @@ fn player_slot(owner_id: i16) -> u16 {
 /// Пересчитать сетку классов из мира: туман, комнаты, владельцы и флаги
 /// террейна (`MapColourClassifier` + `MapColourGrid.recomputeRect`).
 pub fn recompute_grid_from_world(world: &World, kwd: &KwdFile, grid: &mut ColourGrid) {
-    let neutral = NEUTRAL_PLAYER_ID as i16;
+    let neutral = NEUTRAL_PLAYER_ID;
     for y in 0..grid.height() {
         for x in 0..grid.width() {
             let class = classify_world_tile(world, kwd, x, y, neutral);
@@ -642,6 +642,7 @@ pub fn rebuild_fit_mode(
 }
 
 /// Порт `MinimapRasteriser.rebuildZoomedMode`.
+#[allow(clippy::too_many_arguments)]
 pub fn rebuild_zoomed_mode(
     grid: &ColourGrid,
     palette: &Palette,
@@ -741,6 +742,7 @@ pub fn rebuild_zoomed_mode(
 
 /// Порт `MinimapRasteriser.fillRock`: клип к растру, затем попиксельно
 /// `rock[((y+texY) & 127)][((x+texX) & 127)]`.
+#[allow(clippy::too_many_arguments)]
 fn fill_rock(
     out: &mut [u8],
     rock: &[u8],
@@ -851,6 +853,7 @@ pub fn line(out: &mut [u8], x0: i32, y0: i32, x1: i32, y1: i32, argb: Argb) {
 }
 
 /// Порт `MinimapMarkers.dottedLine` — пунктир с «марширующей» фазой.
+#[allow(clippy::too_many_arguments)]
 pub fn dotted_line(
     out: &mut [u8],
     x0: i32,
@@ -1485,7 +1488,7 @@ impl LiveMinimap {
             dirty: true,
             revision: 0,
             viewer,
-            neutral_player_number: NEUTRAL_PLAYER_ID as i16,
+            neutral_player_number: NEUTRAL_PLAYER_ID,
             heart_radius_tiles,
             guard_radius_tiles,
         })
@@ -1630,7 +1633,7 @@ fn resize_rock_rgba(width: u32, height: u32, pixels: &[u32]) -> Result<Vec<u8>, 
 
 /// RGBA-байты -> `0xAARRGGBB` для `TextureCache::put`.
 fn rgba_to_argb_pixels(rgba: &[u8], out: &mut [u32]) {
-    for (pixel, chunk) in out.iter_mut().zip(rgba.chunks_exact(4)) {
+    for (pixel, chunk) in out.iter_mut().zip(rgba.as_chunks::<4>().0) {
         *pixel = (u32::from(chunk[3]) << 24)
             | (u32::from(chunk[0]) << 16)
             | (u32::from(chunk[1]) << 8)
@@ -1646,7 +1649,7 @@ mod tests {
 
     fn rock_buffer() -> Vec<u8> {
         let mut rock = vec![0u8; RGBA_BYTES];
-        for px in rock.chunks_exact_mut(4) {
+        for px in rock.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&ROCK);
         }
         rock
@@ -1656,10 +1659,8 @@ mod tests {
         let mut palette = Palette::default();
         for class in 0..=0x2Au16 {
             // R = класс, G = 2*класс, B = 3*класс, A = 255.
-            let argb = 0xFF00_0000
-                | ((class as u32 & 0xFF) << 16)
-                | ((class as u32 * 2 & 0xFF) << 8)
-                | (class as u32 * 3 & 0xFF);
+            let class = u32::from(class);
+            let argb = 0xFF00_0000 | ((class & 0xFF) << 16) | (((class * 2) & 0xFF) << 8) | ((class * 3) & 0xFF);
             palette.set_argb(class as usize, argb);
         }
         palette
@@ -2076,7 +2077,7 @@ mod tests {
         let square = [-8.0, -8.0, 8.0, -8.0, 8.0, 8.0, -8.0, 8.0];
         let clipped = clip_to_circle(&square, 0.0, 0.0, 10.0);
         assert!(!clipped.is_empty());
-        for pair in clipped.chunks_exact(2) {
+        for pair in clipped.as_chunks::<2>().0 {
             let dx = pair[0];
             let dy = pair[1];
             assert!((dx * dx + dy * dy - 100.0).abs() < 1e-3);
@@ -2102,7 +2103,7 @@ mod tests {
             perceived_through_fog: false,
             room_owner: None,
             is_dungeon_heart: false,
-            owner_id: NEUTRAL_PLAYER_ID as i16,
+            owner_id: NEUTRAL_PLAYER_ID,
             solid: false,
             impenetrable: false,
             gold_value: 0,
@@ -2115,25 +2116,25 @@ mod tests {
     #[test]
     fn classify_fog_hides_until_explored_or_revealed() {
         assert_eq!(
-            classify_tile(&tile(false), NEUTRAL_PLAYER_ID as i16),
+            classify_tile(&tile(false), NEUTRAL_PLAYER_ID),
             cc::UNEXPLORED_OR_IMPENETRABLE
         );
         assert_eq!(
-            classify_tile(&tile(true), NEUTRAL_PLAYER_ID as i16),
+            classify_tile(&tile(true), NEUTRAL_PLAYER_ID),
             cc::CLAIMABLE_FLOOR
         );
         // `isPerceived && REVEAL_THROUGH_FOG_OF_WAR` виден даже без explored.
         let mut revealed = tile(false);
         revealed.perceived_through_fog = true;
         assert_eq!(
-            classify_tile(&revealed, NEUTRAL_PLAYER_ID as i16),
+            classify_tile(&revealed, NEUTRAL_PLAYER_ID),
             cc::CLAIMABLE_FLOOR
         );
     }
 
     #[test]
     fn classify_owner_heart_and_terrain_flags() {
-        let neutral = NEUTRAL_PLAYER_ID as i16;
+        let neutral = NEUTRAL_PLAYER_ID;
         // Владелец: пол и стена — разные базы.
         let mut owned = tile(true);
         owned.owner_id = 3;
@@ -2185,11 +2186,11 @@ mod tests {
         let palette = palette_with_class_colours();
         let mut grid = ColourGrid::new(2, 1);
         let mut fog = tile(false);
-        grid.set(0, 0, classify_tile(&fog, NEUTRAL_PLAYER_ID as i16));
+        grid.set(0, 0, classify_tile(&fog, NEUTRAL_PLAYER_ID));
         fog = tile(true);
         fog.owner_id = 3;
         fog.solid = true;
-        grid.set(1, 0, classify_tile(&fog, NEUTRAL_PLAYER_ID as i16));
+        grid.set(1, 0, classify_tile(&fog, NEUTRAL_PLAYER_ID));
         let rock = rock_buffer();
         let mut out = vec![0u8; RGBA_BYTES];
         rebuild_fit_mode(&grid, &palette, &rock, NEUTRAL_PLAYER_ID, 0, &mut out);

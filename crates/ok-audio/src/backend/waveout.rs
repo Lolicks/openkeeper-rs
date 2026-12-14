@@ -144,9 +144,12 @@ mod platform {
         fn waveOutClose(handle: *mut c_void) -> u32;
     }
 
+    /// Буферы и заголовки waveOut держатся живыми вместе с устройством.
     struct Device {
         handle: *mut c_void,
         buffers: Vec<Box<[i16]>>,
+        // Боксинг держит адреса заголовков стабильными: waveOut хранит указатели.
+        #[allow(clippy::vec_box)]
         headers: Vec<Box<WaveHdr>>,
     }
 

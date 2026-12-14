@@ -253,7 +253,7 @@ fn read_audio_header_tag_data(
     while cursor.remaining() > 0 {
         let tag = cursor.read_u8()?;
         match tag {
-            0xFC | 0xFE | 0xFD => {
+            0xFC..=0xFE => {
                 if read_audio_header_sub_stream(cursor, header)? {
                     return Ok(());
                 }
@@ -431,7 +431,7 @@ mod tests {
         let rgba = file.video_frames[0].to_rgba();
 
         assert_eq!(rgba.len(), 16 * 16 * 4);
-        assert!(rgba.chunks_exact(4).all(|p| p[3] == 0xFF));
+        assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0xFF));
         assert_eq!(file.rgba_frames().len(), 1);
     }
 

@@ -59,7 +59,7 @@ impl World {
         let Some(tile) = position_tile([def.position[0], def.position[2]]) else {
             return false;
         };
-        if self.tile(tile.0, tile.1).map_or(true, |t| t.owner_id != player_id) {
+        if self.tile(tile.0, tile.1).is_none_or(|t| t.owner_id != player_id) {
             return false;
         }
         if !self.activate_special_effect(kwd, player_id, def.object_id, def.position) {

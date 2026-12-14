@@ -146,7 +146,7 @@ impl World {
         };
         self.traps.iter().any(|trap| {
             trap.owner_id == player_id
-                && trap.point.is_some_and(|point| near(point))
+                && trap.point.is_some_and(&near)
         })
             || self
                 .doors()
@@ -211,9 +211,7 @@ impl World {
         } else {
             0
         };
-        let Some(doors) = kwd.doors.as_ref() else {
-            return None;
-        };
+        let doors = kwd.doors.as_ref()?;
         let mut sorted: Vec<&ok_assets::kwd::catalog2::Door> = doors.values().collect();
         sorted.sort_by_key(|door| door.door_id);
         let mut chosen: Option<u8> = None;
@@ -249,9 +247,7 @@ impl World {
         tile: (i32, i32),
         rng: &mut JavaRandom,
     ) -> Option<u8> {
-        let Some(traps) = kwd.traps.as_ref() else {
-            return None;
-        };
+        let traps = kwd.traps.as_ref()?;
         let mut sorted: Vec<&ok_assets::kwd::catalog2::Trap> = traps.values().collect();
         sorted.sort_by_key(|trap| trap.trap_id);
         let mut chosen: Option<u8> = None;

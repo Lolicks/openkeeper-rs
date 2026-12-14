@@ -185,7 +185,7 @@ pub struct KeeperSpellCursorInfo {
 
 impl World {
     /// `KwdFile.getKeeperSpellById(short)`.
-    pub fn keeper_spell<'a>(kwd: &'a KwdFile, spell_id: i16) -> Option<&'a KeeperSpell> {
+    pub fn keeper_spell(kwd: &KwdFile, spell_id: i16) -> Option<&KeeperSpell> {
         let id = u8::try_from(spell_id).ok()?;
         kwd.keeper_spells.as_ref()?.get(&id)
     }
@@ -312,6 +312,7 @@ impl World {
         .is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cast_keeper_spell_at(
         &mut self,
         kwd: &KwdFile,
@@ -578,6 +579,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::field_reassign_with_default)] // Как в читателях KWD: поля по одному.
     fn world_with_spells() -> (World, KwdFile) {
         let mut kwd = KwdFile::default();
         kwd.map = Some(GameMap {

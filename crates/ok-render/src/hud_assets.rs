@@ -325,7 +325,7 @@ impl HudAssets {
         let sell_rect = screen.rect("tab-sell-content");
         let menu_rect = screen.rect("menuButton");
         let zoom_rect = screen.rect("zoomButton");
-        let mut push_button = |commands: &mut Vec<DrawCommand>,
+        let push_button = |commands: &mut Vec<DrawCommand>,
                                rect: [f32; 4],
                                action: HudAction,
                                base: &str,
@@ -450,7 +450,7 @@ mod tests {
         }
     }
 
-    fn image_texture<'a>(commands: &'a [DrawCommand], texture: &str) -> bool {
+    fn image_texture(commands: &[DrawCommand], texture: &str) -> bool {
         commands.iter().any(|command| {
             matches!(
                 &command.kind,

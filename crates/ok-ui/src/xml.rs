@@ -183,8 +183,7 @@ impl<'a> Parser<'a> {
             }
             if r.starts_with("<!--") { self.skip_comment()?; continue; }
             if r.starts_with("<?") { self.skip_pi()?; continue; }
-            if r.starts_with("<![CDATA[") {
-                let inner = &r[9..];
+            if let Some(inner) = r.strip_prefix("<![CDATA[") {
                 let i = match inner.find("]]>") {
                     Some(i) => i,
                     None => return Err(err("незакрытая CDATA")),

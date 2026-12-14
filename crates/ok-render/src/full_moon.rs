@@ -55,8 +55,7 @@ fn local_utc_offset_seconds() -> i32 {
         }
         // Разница локального и UTC времени в секундах.
         let to_secs = |t: &SYSTEMTIME| {
-            i64::from(t.wYear) * 0
-                + ((i64::from(t.wDay) * 24 + i64::from(t.wHour)) * 60 + i64::from(t.wMinute)) * 60
+            ((i64::from(t.wDay) * 24 + i64::from(t.wHour)) * 60 + i64::from(t.wMinute)) * 60
                 + i64::from(t.wSecond)
         };
         let delta = to_secs(&local) - to_secs(&utc);
@@ -127,6 +126,7 @@ fn get_sun_position(j: f64) -> f64 {
     let mut n = 360.0 / 365.2422 * j;
     let i = (n / 360.0) as i32;
     n -= f64::from(i) * 360.0;
+    let _ = n; // Как в Java: значение дальше не используется.
     let mut x = n - 3.762_863;
     if x < 0.0 {
         x += 360.0;
@@ -163,9 +163,9 @@ fn get_moon_position(j: f64, ls: f64) -> f64 {
     let mut mm = l - 0.111_404_1 * j - 349.383_063;
     let i = (mm / 360.0) as i32;
     mm -= f64::from(i) * 360.0;
-    let mut n = 151.950_429 - 0.052_953_9 * j;
-    let i = (n / 360.0) as i32;
-    n -= f64::from(i) * 360.0;
+    // `n` в Java считается и нормализуется, но дальше не используется.
+    let i = ((151.950_429 - 0.052_953_9 * j) / 360.0) as i32;
+    let _n = 151.950_429 - 0.052_953_9 * j - f64::from(i) * 360.0;
     let ev = 1.273_9 * ((2.0 * (l - ls) - mm) * DEG_TO_RAD).sin();
     let sms = (ms * DEG_TO_RAD).sin();
     let ae = 0.185_8 * sms;

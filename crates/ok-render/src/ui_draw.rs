@@ -196,6 +196,7 @@ fn push_quad(batches: &mut Vec<UiBatch>, texture: BatchTexture, vertices: [UiVer
 
 /// `[x0,y0] → [x1,y0] → [x0,y1]` и второй треугольник, по часовой в экранных
 /// координатах (Y вниз); cull при отрисовке UI отключён.
+#[allow(clippy::too_many_arguments)]
 fn quad(
     x0: f32,
     y0: f32,

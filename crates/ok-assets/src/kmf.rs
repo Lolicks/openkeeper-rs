@@ -4,6 +4,7 @@
 //! `KMSH` → `HEAD` → `MATL` (`MAT2`) → `MESH` | `ANIM` | `GROP`.
 //!
 //! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
+#![allow(clippy::field_reassign_with_default)]
 
 use thiserror::Error;
 
@@ -681,8 +682,7 @@ mod tests {
         geom.push(0); // frameBase
         section(&mut anim, b"GEOM", &geom);
 
-        let mut vgeo = Vec::new();
-        vgeo.push(0); // indexCount * frameCount
+        let vgeo = vec![0u8]; // indexCount * frameCount
         section(&mut anim, b"VGEO", &vgeo);
         section(&mut out, b"ANIM", &anim);
 
@@ -725,7 +725,7 @@ mod tests {
         // geomCount + 1: последняя геометрия продублирована для интерполяции.
         assert_eq!(anim.geometries.len(), 2);
         let g = anim.geometries[0].geometry;
-        let expected = ((-1 >> 20) % 1024 - 512) as f32 / 511.0;
+        let expected = ((-1 >> 20) - 512) as f32 / 511.0;
         assert_eq!(g, [expected, expected, expected]);
         assert_eq!(anim.geometries[0].geometry, anim.geometries[1].geometry);
     }

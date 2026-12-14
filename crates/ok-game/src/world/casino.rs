@@ -27,7 +27,7 @@ use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
 use crate::keeper::KEEPER1_ID;
-use crate::movement::{distance_squared, position_tile, PlanePoint};
+use crate::movement::{position_tile, PlanePoint};
 use crate::navigation::{offset, room_accessible, JavaRandom, PathFinder, Point};
 
 use super::events::{GameEvent, GameEventType};
@@ -756,13 +756,11 @@ impl World {
         let room_index = self
             .casino_discos
             .keys()
-            .copied()
-            .filter(|&room_index| {
+            .copied().find(|&room_index| {
                 self.rooms
                     .get(room_index as usize)
                     .is_some_and(|room| room.owner_id == owner && !room.destroyed)
-            })
-            .next();
+            });
         let Some(room_index) = room_index else {
             return false;
         };
@@ -1016,7 +1014,7 @@ impl World {
         &mut self,
         kwd: &KwdFile,
         id: WorldCreatureId,
-        time: f64,
+        _time: f64,
         rng: &mut JavaRandom,
     ) -> bool {
         if self.creatures[id.0].casino_big_winner.is_none() {

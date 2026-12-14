@@ -8,12 +8,15 @@ use std::path::Path;
 
 use ok_assets::textures::{Dk2TextureDecoder, EngineTexturesFile};
 
+/// Декодированная текстура: ширина, высота и пиксели ARGB.
+type DecodedTexture = (u32, u32, Vec<u32>);
+
 /// Кеш декодированных текстур (внутренняя мутабельность — get(&self)).
 pub struct TextureCache {
     file: EngineTexturesFile,
     dat: Vec<u8>,
     decoder: RefCell<Dk2TextureDecoder>,
-    decoded: RefCell<HashMap<String, (u32, u32, Vec<u32>)>>,
+    decoded: RefCell<HashMap<String, DecodedTexture>>,
     /// Имя записи → индекс (точное и нижний регистр) — без линейного поиска.
     by_name: HashMap<String, usize>,
     by_name_lower: HashMap<String, usize>,

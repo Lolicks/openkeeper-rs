@@ -462,7 +462,7 @@ impl World {
     /// `PrisonStatus.open` комнаты (нет записи — открыта, как при
     /// постройке в оригинале).
     pub fn prison_open(&self, room_index: u32) -> bool {
-        self.prisons.get(&room_index).map_or(true, |storage| storage.open)
+        self.prisons.get(&room_index).is_none_or(|storage| storage.open)
     }
 
     /// `PrisonController.setOpen`.

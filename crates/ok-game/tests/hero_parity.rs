@@ -226,7 +226,7 @@ fn fixture(fields: &[&str], with_triggers: bool) -> KwdFile {
     });
     let mut kwd = KwdFile {
         level: Some(LevelInfo {
-            trigger_id: with_triggers.then_some(1).unwrap_or(0),
+            trigger_id: if with_triggers { 1 } else { 0 },
             ticks_per_sec: 30,
             ..LevelInfo::default()
         }),

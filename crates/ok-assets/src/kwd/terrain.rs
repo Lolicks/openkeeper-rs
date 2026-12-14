@@ -2,6 +2,7 @@
 //! каталог Terrain.kwd + `TerrainFlag`.
 //!
 //! Оригинал: Copyright (C) 2014-2015 OpenKeeper, GPL-3.0-or-later.
+#![allow(clippy::field_reassign_with_default)]
 
 use super::art::{read_art_resource, read_color, ArtResource, Color, Light};
 use super::{check_offset, KwdError, KwdHeader};
@@ -155,16 +156,16 @@ pub fn read_terrain(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Terrai
         terrain.general_description_string_id = reader.read_u16()?;
         terrain.strength_string_id = reader.read_u16()?;
         terrain.weakness_string_id = reader.read_u16()?;
-        for x in 0..16 {
-            terrain.unk1ae[x] = reader.read_u16()?;
+        for slot in &mut terrain.unk1ae {
+            *slot = reader.read_u16()?;
         }
         terrain.wibble_h = reader.read_u8()?;
-        for x in 0..3 {
-            terrain.lean_h[x] = reader.read_u8()?;
+        for slot in &mut terrain.lean_h {
+            *slot = reader.read_u8()?;
         }
         terrain.wibble_v = reader.read_u8()?;
-        for x in 0..3 {
-            terrain.lean_v[x] = reader.read_u8()?;
+        for slot in &mut terrain.lean_v {
+            *slot = reader.read_u8()?;
         }
         terrain.terrain_id = reader.read_u8()?;
         terrain.starting_health = reader.read_u16()?;

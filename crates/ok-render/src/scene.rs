@@ -332,7 +332,7 @@ fn flash_overlay_rect(
     let images = [tab.button_image(), tab.active_image()];
     commands.iter().find_map(|command| match &command.kind {
         ok_ui::DrawKind::Image { texture, .. }
-            if images.iter().any(|image| *image == texture.as_str()) =>
+            if images.contains(&texture.as_str()) =>
         {
             Some(command.rect)
         }
@@ -345,7 +345,6 @@ fn flash_overlay_rect(
 struct CameraPathPoint {
     eye: [f32; 3],
     left: [f32; 3],
-    up: [f32; 3],
     dir: [f32; 3],
     lens: f32,
 }
@@ -499,10 +498,12 @@ impl<T> Default for HandStack<T> {
 type Hand = HandStack<HandItem>;
 
 impl<T> HandStack<T> {
+    #[allow(dead_code)] // Часть контракта стека, как у коллекции.
     fn len(&self) -> usize {
         self.items.len()
     }
 
+    #[allow(dead_code)] // Часть контракта стека, как у коллекции.
     fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -854,6 +855,7 @@ struct SceneGroup {
 }
 
 /// Обычная группа сцены.
+#[allow(clippy::too_many_arguments)]
 fn scene_group(
     texture: Option<String>,
     alpha_blend: bool,
@@ -2021,11 +2023,13 @@ fn apply_lighting(
             }
             bounds.push((start, count));
             // Раскладываем тройки срезов по границам.
-            let mut buckets: Vec<(
-                Vec<&mut [Vertex]>,
-                Vec<&mut [[f32; 3]]>,
-                Vec<&mut [[f32; 3]]>,
-            )> = Vec::new();
+            // Раскладка срезов по границам: (вершины, суммы, позиции).
+            type Buckets<'a> = (
+                Vec<&'a mut [Vertex]>,
+                Vec<&'a mut [[f32; 3]]>,
+                Vec<&'a mut [[f32; 3]]>,
+            );
+            let mut buckets: Vec<Buckets> = Vec::new();
             let mut position_slices = position_slices.into_iter().peekable();
             let mut sum_slices = sum_slices.into_iter().peekable();
             let mut vertex_slices = vertex_slices.into_iter();
@@ -2211,9 +2215,9 @@ fn apply_lighting_slice(
 /// не зависеть от источников. `TAG_OVERLAY` добавляет D3D9-стадия TFACTOR.
 fn add_tag_base(vertices: &mut [Vertex], batches: &[SceneBatch]) {
     let base = TAG_TINT.base;
-    let base_r = ((base >> 16) & 0xff) as u32;
-    let base_g = ((base >> 8) & 0xff) as u32;
-    let base_b = (base & 0xff) as u32;
+    let base_r = (base >> 16) & 0xff;
+    let base_g = (base >> 8) & 0xff;
+    let base_b = base & 0xff;
     for batch in batches {
         if !batch.tagged || batch.count == 0 {
             continue;
@@ -2222,9 +2226,9 @@ fn add_tag_base(vertices: &mut [Vertex], batches: &[SceneBatch]) {
         let end = (batch.start + batch.count).min(vertices.len());
         for vertex in &mut vertices[start..end] {
             let alpha = vertex.color & 0xff00_0000;
-            let red = (((vertex.color >> 16) & 0xff) as u32).saturating_add(base_r).min(255);
-            let green = (((vertex.color >> 8) & 0xff) as u32).saturating_add(base_g).min(255);
-            let blue = ((vertex.color & 0xff) as u32).saturating_add(base_b).min(255);
+            let red = ((vertex.color >> 16) & 0xff).saturating_add(base_r).min(255);
+            let green = ((vertex.color >> 8) & 0xff).saturating_add(base_g).min(255);
+            let blue = (vertex.color & 0xff).saturating_add(base_b).min(255);
             vertex.color = alpha | (red << 16) | (green << 8) | blue;
         }
     }
@@ -2371,6 +2375,7 @@ fn group_texture(
 ///
 /// Порт `Spatial.rotate(0, angle, 0)` + `AssetUtils.translateToTile`
 /// (или `moveSpatial` + `translateToTile(root, start)`).
+#[allow(clippy::too_many_arguments)]
 fn append_mesh(
     groups: &mut Vec<SceneGroup>,
     index_by_key: &mut HashMap<BatchKey, usize>,
@@ -2663,8 +2668,8 @@ fn compose_unit_flower(
             let segment = if arc >= angle { 1.0 } else { 0.0 };
             let covered = if arc >= 1.0 { 1.0 } else { segment };
             if circle * covered == 1.0 {
-                for channel in 0..3 {
-                    final_color[channel] -= 0.2;
+                for channel in &mut final_color[..3] {
+                    *channel -= 0.2;
                 }
             }
             let to_byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
@@ -2681,6 +2686,7 @@ fn compose_unit_flower(
 /// R22: цветок над существом — порт `CreatureFlowerControl`/`UnitFlowerControl`:
 /// билборд с оригинальными текстурами `H-0N` и `SL-XX`, тонированный цветом
 /// владельца.
+#[allow(clippy::too_many_arguments)]
 fn append_flower(
     groups: &mut Vec<SceneGroup>,
     index_by_key: &mut HashMap<BatchKey, usize>,
@@ -2967,6 +2973,7 @@ fn water_surface_material(
 
 /// Построение сцены: меши terrain с UV, батчи по текстуре
 /// (`complete_resource`/`top_resource`/`side_resource`, как `handleTop`/`handleSide`).
+#[allow(clippy::too_many_arguments)]
 fn build_scene(
     world: &ok_game::World,
     kwd: &KwdFile,
@@ -3015,7 +3022,7 @@ fn build_scene(
     // (верх/пол, боковая стена).
     let mut resolved: HashMap<u8, (Option<MeshData>, Option<MeshData>)> = HashMap::new();
     if build_static {
-    if let Some(meshes) = meshes.as_deref_mut() {
+    if let Some(meshes) = meshes.as_mut() {
         for tile in &world.tiles {
             // Невидимые туманом тайлы рисуются placeholder-terrain
             // (`MapViewController.getTerrain` -> `World::render_terrain_id`).
@@ -3039,7 +3046,7 @@ fn build_scene(
                         .side_resource
                         .as_ref()
                         .and_then(|res| meshes.get(&res.name))
-                        .map(|m| m.clone())
+                        .cloned()
                 } else {
                     None
                 };
@@ -3052,19 +3059,19 @@ fn build_scene(
                     .top_resource
                     .as_ref()
                     .and_then(|res| meshes.get(&res.name))
-                    .map(|m| m.clone());
+                    .cloned();
                 let side = terrain
                     .side_resource
                     .as_ref()
                     .and_then(|res| meshes.get(&res.name))
-                    .map(|m| m.clone());
+                    .cloned();
                 resolved.insert(tid, (top, side));
             } else {
                 let floor = terrain
                     .complete_resource
                     .as_ref()
                     .and_then(|res| meshes.get(&res.name))
-                    .map(|m| m.clone());
+                    .cloned();
                 resolved.insert(tid, (floor, None));
             }
         }
@@ -3144,7 +3151,7 @@ fn build_scene(
                 Some(tint) => tag_color_with(bed_base, tint.overlay),
                 None => bed_base,
             };
-            if let Some(meshes) = meshes.as_deref_mut() {
+            if let Some(meshes) = meshes.as_mut() {
                 for piece in water::build_bed_for_tile(world, kwd, tile) {
                     let Some(mesh) = meshes.get(&piece.model) else {
                         if missing_special_models.insert(piece.model.clone()) {
@@ -3387,7 +3394,7 @@ fn build_scene(
     // Пол строится один раз на инстанс комнаты, а не на тайл.
     let mut missing_floor_models: HashSet<String> = HashSet::new();
     if build_static {
-    if let Some(meshes) = meshes.as_deref_mut() {
+    if let Some(meshes) = meshes.as_mut() {
         if let Some(rooms) = &kwd.rooms_by_terrain_id {
             for (_, room) in world.visible_rooms() {
                 let Some(room_def) = rooms.get(&room.terrain_id) else {
@@ -3577,7 +3584,7 @@ fn build_scene(
 
     prof_stage!("water");
     let mut missing_object_models: HashSet<String> = HashSet::new();
-    if let Some(meshes) = meshes.as_deref_mut() {
+    if let Some(meshes) = meshes.as_mut() {
         if let Some(objects) = &kwd.objects {
             for (_, object) in world.visible_objects() {
                 // Порт `DungeonHeartConstruction`: плаг убирается через 6 с,
@@ -3686,7 +3693,7 @@ fn build_scene(
     // hidden (`TrapViewState.isShownTo`).
     let mut missing_door_models: HashSet<String> = HashSet::new();
     let mut missing_trap_models: HashSet<String> = HashSet::new();
-    if let Some(meshes) = meshes.as_deref_mut() {
+    if let Some(meshes) = meshes.as_mut() {
         if let Some(doors) = &kwd.doors {
             // Двери — динамика: `DoorViewState.open` и кадры анимации
             // открытия/закрытия меняются от логики (`DoorViewControl`).
@@ -3923,7 +3930,7 @@ fn build_scene(
         None
     };
     let mut torch_count = 0usize;
-    if let Some(meshes) = meshes.as_deref_mut() {
+    if let Some(meshes) = meshes.as_mut() {
         for mut torch in torch::build(world, kwd) {
             // Java `attachTorchModel`: модель двигается через поле целиком
             // (`deformer.deform(worldPosition)`), вершины не деформируются.
@@ -4084,6 +4091,7 @@ fn build_scene(
     // вершины (аддитивный `Tint` шейдера), поэтому только после освещения.
     add_tag_base(&mut vertices, &batches);
     prof_stage!("lighting");
+    let _ = prof_mark; // Последняя отметка не читается.
     let static_vertex_count = static_prefix_len(part, vertices.len());
     Scene {
         vertices,
@@ -4445,7 +4453,7 @@ impl App {
     /// Обновить живую миникарту (`MinimapPanelState.update`): ленивая
     /// загрузка палитры/камня, throttle 0.15 с и заливка `TextureCache::put`
     /// под стабильным [`crate::minimap::LIVE_TEXTURE_NAME`].
-    fn update_live_minimap(&mut self, dt: f32, dirty: bool) {
+    fn update_live_minimap(&mut self, dt: f32, _dirty: bool) {
         if self.hud_assets.is_none() || self.minimap_failed {
             return;
         }
@@ -5181,7 +5189,6 @@ impl App {
                 CameraPathPoint {
                     eye: scratch.eye,
                     left: scratch.left,
-                    up: scratch.up,
                     dir: scratch.dir,
                     lens: scratch.lens,
                 }
@@ -5304,7 +5311,7 @@ impl App {
         let Some(commands) = commands else {
             return;
         };
-        let bright = (self.flash_blink_time / FLASH_BLINK_TIME) as u64 % 2 == 0;
+        let bright = ((self.flash_blink_time / FLASH_BLINK_TIME) as u64).is_multiple_of(2);
         if bright && !self.flashing_buttons.is_empty() {
             let keys: Vec<String> = self.flashing_buttons.keys().cloned().collect();
             for key in &keys {
@@ -5445,7 +5452,7 @@ impl App {
         let current = self
             .world
             .as_ref()
-            .and_then(|world| possessed_creature(world));
+            .and_then(possessed_creature);
         let Some(id) = current else {
             if self.possession_target.is_some() {
                 // Выход: Java `PossessionInteractionState.setEnabled(false)`
@@ -5580,7 +5587,7 @@ impl App {
                 log::error!("D3D9 init: {e}");
             }
         }
-        let _ = window.request_redraw();
+        window.request_redraw();
     }
 }
 
@@ -5763,13 +5770,16 @@ impl ApplicationHandler for App {
                         if let Some(id) = self
                             .world
                             .as_ref()
-                            .and_then(|world| possessed_creature(world))
+                            .and_then(possessed_creature)
                         {
                             if let Some(world) = &mut self.world {
                                 world.set_possessed_attack(id, true);
                             }
                         }
                     }
+                    // При вселении и на свипе режимы камеры не переключаются:
+                    // камерой владеют `PossessionCameraState`/`Cinematic`.
+                    #[allow(clippy::collapsible_match)]
                     match event.physical_key {
                         // Java по умолчанию: Esc = PAUSE_OR_OPTIONS
                         // (`Settings.java:122`), открывает меню паузы и
@@ -5784,21 +5794,21 @@ impl ApplicationHandler for App {
                             if self.possession_view.is_none()
                                 && !matches!(self.trigger_camera, Some(TriggerCameraAnim::Path { .. }))
                             {
-                                self.switch_camera_mode(camera_mode::GAME)
+                                self.switch_camera_mode(camera_mode::GAME);
                             }
                         }
                         PhysicalKey::Code(KeyCode::F2) => {
                             if self.possession_view.is_none()
                                 && !matches!(self.trigger_camera, Some(TriggerCameraAnim::Path { .. }))
                             {
-                                self.switch_camera_mode(camera_mode::OVERHEAD)
+                                self.switch_camera_mode(camera_mode::OVERHEAD);
                             }
                         }
                         PhysicalKey::Code(KeyCode::F3) => {
                             if self.possession_view.is_none()
                                 && !matches!(self.trigger_camera, Some(TriggerCameraAnim::Path { .. }))
                             {
-                                self.switch_camera_mode(camera_mode::FAR)
+                                self.switch_camera_mode(camera_mode::FAR);
                             }
                         }
                         _ => {}
@@ -5809,7 +5819,7 @@ impl ApplicationHandler for App {
                         if let Some(id) = self
                             .world
                             .as_ref()
-                            .and_then(|world| possessed_creature(world))
+                            .and_then(possessed_creature)
                         {
                             if let Some(world) = &mut self.world {
                                 world.set_possessed_attack(id, false);
@@ -5918,7 +5928,7 @@ impl ApplicationHandler for App {
                     if let Some(id) = self
                         .world
                         .as_ref()
-                        .and_then(|world| possessed_creature(world))
+                        .and_then(possessed_creature)
                     {
                         if let Some(world) = &mut self.world {
                             world.set_possessed_attack(id, false);
@@ -6061,13 +6071,8 @@ impl App {
             None
         } else {
             tile_picker::pick(origin, direction, |point| world.is_block(point))
-        };
-        let Some(pick) = pick else {
-            return None;
-        };
-        let Some((x, y)) = map_point(world, pick.tile) else {
-            return None;
-        };
+        }?;
+        let (x, y) = map_point(world, pick.tile)?;
         // `visible = isOnMap && !isOnGui && type != ROOM`
         // (`PlayerInteractionState.java:602`; `isOnMap` уже включает
         // `!isOnGui`). Скрытый свет в кадр не попадает:
@@ -6464,7 +6469,7 @@ impl App {
         if let Some(id) = self
             .world
             .as_ref()
-            .and_then(|world| possessed_creature(world))
+            .and_then(possessed_creature)
         {
             if let Some(world) = &mut self.world {
                 world.set_possessed_attack(id, state == ElementState::Pressed);
@@ -6518,7 +6523,7 @@ impl App {
         if let Some(id) = self
             .world
             .as_ref()
-            .and_then(|world| possessed_creature(world))
+            .and_then(possessed_creature)
         {
             if let Some(world) = &mut self.world {
                 world.end_possession(id);
@@ -7350,6 +7355,93 @@ pub fn save_png(
     Ok(())
 }
 
+
+
+/// Запуск сцены мира.
+#[cfg(windows)]
+pub fn run(
+    kwd: Arc<KwdFile>,
+    dk2_root: std::path::PathBuf,
+    shot: Option<(String, f32)>,
+    look: Option<[f32; 2]>,
+    zoom: Option<f32>,
+) {
+    let event_loop = EventLoop::new().expect("event loop");
+    let cursors = CursorManager::new(&dk2_root);
+    let effects = EffectSystem::new(EffectCatalog::from_kwd(&kwd));
+    let mut app = App {
+        kwd,
+        dk2_root,
+        textures: None,
+        hud_assets: None,
+        hud_state: HudUiState::default(),
+        minimap: None,
+        minimap_failed: false,
+        minimap_drag: false,
+        meshes: None,
+        shot,
+        look,
+        zoom,
+        renderer: None,
+        window: None,
+        audio: None,
+        scene: None,
+        static_scene: None,
+        static_phase: (false, false),
+        camera: PlayerCamera::new(CameraPreset::default(), [1.0, 1.0]),
+        camera_settings: CameraSettings::default(),
+        pressed: HashSet::new(),
+        cursor: None,
+        cursors,
+        tag_drag: TagDrag::default(),
+        tagging: false,
+        pending_tagged: PendingTaggedTiles::default(),
+        hand: Hand::default(),
+        middle_drag: false,
+        reaction: None,
+        start: Instant::now(),
+        shot_taken: false,
+        last_frame: Instant::now(),
+        profile: std::env::var_os("OK_PROFILE").is_some(),
+        prof_frames: 0,
+        prof_rebuild: 0.0,
+        prof_static: 0.0,
+        prof_dynamic: 0.0,
+        prof_static_verts: 0,
+        prof_dynamic_verts: 0,
+        prof_render: 0.0,
+        prof_last: Instant::now(),
+        world: None,
+        simulation: None,
+        creature_views: CreatureViews::default(),
+        ambient: AmbientGrid::default(),
+        static_lights: LightField::default(),
+        baked_lights: LightField::default(),
+        anim_time: 0.0,
+        heart_construction: DungeonHeartConstruction::new(0.0, 30, 0, Vec::new()),
+        effects,
+        deformer: None,
+        light_cache: StaticLightCache::default(),
+        // `PlayerMapViewState:191`: потолок скрыт до вселения.
+        ceiling_visible: false,
+        interaction_kind: InteractionKind::None,
+        result_reported: false,
+        game_sounds: GameSoundPlayer::default(),
+        trigger_camera: None,
+        widescreen: false,
+        flashing_buttons: HashMap::new(),
+        flash_blink_time: 0.0,
+        possession_view: None,
+        possession_target: None,
+        possession_last_position: [0.0, 0.0],
+        level_texts: LevelTexts::default(),
+        system_messages: Vec::new(),
+        message_box: None,
+        cinematic_text: String::new(),
+    };
+    event_loop.run_app(&mut app).expect("run_app");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7587,6 +7679,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn ambient_light_requires_flag() {
         use ok_assets::kwd::art::Color;
         use ok_assets::kwd::terrain::Terrain;
@@ -8048,7 +8141,7 @@ mod tests {
             "T_Gold_Top3".to_string(),
             "T_Gold_Top2".to_string(),
         ];
-        names.sort_by(crate::mesh_cache::texture_sorter);
+        names.sort_by(|a, b| crate::mesh_cache::texture_sorter(a, b));
         // Как в Java: нечисловые сравниваются регистронезависимо, а среди
         // двух числовых — по числу (`T_Rock_top2` раньше `T_Gold_Top3`).
         assert_eq!(
@@ -8062,92 +8155,7 @@ mod tests {
         );
         // «top10» идёт после «top2» (числовое сравнение, не строковое).
         let mut numeric = vec!["top2".to_string(), "top10".to_string()];
-        numeric.sort_by(crate::mesh_cache::texture_sorter);
+        numeric.sort_by(|a, b| crate::mesh_cache::texture_sorter(a, b));
         assert_eq!(numeric, vec!["top2".to_string(), "top10".to_string()]);
     }
-}
-
-/// Запуск сцены мира.
-#[cfg(windows)]
-pub fn run(
-    kwd: Arc<KwdFile>,
-    dk2_root: std::path::PathBuf,
-    shot: Option<(String, f32)>,
-    look: Option<[f32; 2]>,
-    zoom: Option<f32>,
-) {
-    let event_loop = EventLoop::new().expect("event loop");
-    let cursors = CursorManager::new(&dk2_root);
-    let effects = EffectSystem::new(EffectCatalog::from_kwd(&kwd));
-    let mut app = App {
-        kwd,
-        dk2_root,
-        textures: None,
-        hud_assets: None,
-        hud_state: HudUiState::default(),
-        minimap: None,
-        minimap_failed: false,
-        minimap_drag: false,
-        meshes: None,
-        shot,
-        look,
-        zoom,
-        renderer: None,
-        window: None,
-        audio: None,
-        scene: None,
-        static_scene: None,
-        static_phase: (false, false),
-        camera: PlayerCamera::new(CameraPreset::default(), [1.0, 1.0]),
-        camera_settings: CameraSettings::default(),
-        pressed: HashSet::new(),
-        cursor: None,
-        cursors,
-        tag_drag: TagDrag::default(),
-        tagging: false,
-        pending_tagged: PendingTaggedTiles::default(),
-        hand: Hand::default(),
-        middle_drag: false,
-        reaction: None,
-        start: Instant::now(),
-        shot_taken: false,
-        last_frame: Instant::now(),
-        profile: std::env::var_os("OK_PROFILE").is_some(),
-        prof_frames: 0,
-        prof_rebuild: 0.0,
-        prof_static: 0.0,
-        prof_dynamic: 0.0,
-        prof_static_verts: 0,
-        prof_dynamic_verts: 0,
-        prof_render: 0.0,
-        prof_last: Instant::now(),
-        world: None,
-        simulation: None,
-        creature_views: CreatureViews::default(),
-        ambient: AmbientGrid::default(),
-        static_lights: LightField::default(),
-        baked_lights: LightField::default(),
-        anim_time: 0.0,
-        heart_construction: DungeonHeartConstruction::new(0.0, 30, 0, Vec::new()),
-        effects,
-        deformer: None,
-        light_cache: StaticLightCache::default(),
-        // `PlayerMapViewState:191`: потолок скрыт до вселения.
-        ceiling_visible: false,
-        interaction_kind: InteractionKind::None,
-        result_reported: false,
-        game_sounds: GameSoundPlayer::default(),
-        trigger_camera: None,
-        widescreen: false,
-        flashing_buttons: HashMap::new(),
-        flash_blink_time: 0.0,
-        possession_view: None,
-        possession_target: None,
-        possession_last_position: [0.0, 0.0],
-        level_texts: LevelTexts::default(),
-        system_messages: Vec::new(),
-        message_box: None,
-        cinematic_text: String::new(),
-    };
-    event_loop.run_app(&mut app).expect("run_app");
 }

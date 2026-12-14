@@ -583,11 +583,11 @@ const SULK_SOUND_INTERVAL: f32 = 4.0;
 /// shipped data»), а пустой/NONE-слот `DIG` в поставленных данных виду
 /// нечего показать. Поэтому при отсутствующем или NONE `DIG` играется
 /// ресурс взмаха `MELEE_ATTACK`; при настоящем `DIG` поведение не меняется.
-fn animation_resource<'a>(
-    def: &'a ok_assets::kwd::creatures::Creature,
+fn animation_resource(
+    def: &ok_assets::kwd::creatures::Creature,
     kind: u8,
-) -> Option<&'a ArtResource> {
-    fn usable<'a>(resource: Option<&'a ArtResource>) -> Option<&'a ArtResource> {
+) -> Option<&ArtResource> {
+    fn usable(resource: Option<&ArtResource>) -> Option<&ArtResource> {
         resource.filter(|r| !matches!(r.data, ArtResourceData::None) && !r.name.is_empty())
     }
     if kind == animation::DIG && usable(def.animation(kind)).is_none() {
@@ -1033,6 +1033,7 @@ pub(crate) fn flower_visible(selected: bool, damaged: bool, impaired: bool) -> b
 }
 
 /// Уровень показывается не длиннее десяти делений.
+#[allow(dead_code)] // Цветок уровня рисуется рендером позже.
 pub(crate) fn flower_level_pips(level: u8) -> u8 {
     level.min(10)
 }
