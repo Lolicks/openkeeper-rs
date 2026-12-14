@@ -415,35 +415,25 @@ impl World {
             return;
         }
         let owner_id = room.owner_id;
-        let room_id = room.room_id;
         let center = room.center();
         let crypts = self.crypt_positions(room);
-        let tile = center
-            .and_then(|(x, y)| Some((u16::try_from(x).ok()?, u16::try_from(y).ok()?)))
-            .or_else(|| room.coordinates.first().copied());
-        let crypt_location = if crypts.is_empty() {
-            None
-        } else if crypts.len() == 1 {
-            Some(crypts[0])
-        } else {
-            Some(crypts[self.fast_math.next_int(crypts.len() as u32) as usize])
-        };
-        let location = crypt_location.or_else(|| {
+        let location = if crypts.is_empty() {
             let (x, y) = center?;
-            Some([x as f32, y as f32])
-        });
-        let Some(location) = location else {
-            return;
+            [x as f32, y as f32]
+        } else if crypts.len() == 1 {
+            crypts[0]
+        } else {
+            crypts[self.fast_math.next_int(crypts.len() as u32) as usize]
         };
 
         if self
             .spawn_creature(kwd, creature_id, owner_id, location, 1, crate::world::SpawnKind::Place)
             .is_some()
         {
+            // `emitToPlayer(GRAVEYARD_VAMPIRE_RISEN, ownerId)`: событие без
+            // предмета и места.
             self.emit_game_event(
-                GameEvent::new(GameEventType::GraveyardVampireRisen)
-                    .about_room(room_index, room_id, tile)
-                    .to_player(owner_id),
+                GameEvent::new(GameEventType::GraveyardVampireRisen).to_player(owner_id),
             );
         }
     }
@@ -664,7 +654,8 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, GameEventType::GraveyardVampireRisen);
         assert_eq!(events[0].player, Some(OWNER));
-        assert_eq!(events[0].entity, Some(super::super::GameEventEntity::Room(0)));
+        // `emitToPlayer`: событие без предмета и места.
+        assert_eq!(events[0].entity, None);
         // Java создаёт существо через `spawnCreature(SpawnType.PLACE)`.
         assert_eq!(world.creatures().count(), 1, "вампир поднят");
         let vampire = world
