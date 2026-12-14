@@ -92,7 +92,8 @@ mod tests {
         let mut event = GameEvent::new(event_type);
         event.subject_kind = Some(ThingFlag::Room);
         event.subject_id = 1;
-        event.at_tile((3, 4))
+        // `GameEvent.position` (Java): событие с местом, не только тайл.
+        event.at_position([3.0, ok_game::world::FLOOR_HEIGHT, 4.0])
     }
 
     #[test]
