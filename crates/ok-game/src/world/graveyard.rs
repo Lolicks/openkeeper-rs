@@ -282,16 +282,29 @@ impl World {
     /// Фактическая вместимость под тела: порт
     /// `AbstractRoomObjectControl.calculateMaxCapacity` для
     /// `RoomCorpseControl` из `GraveyardController.construct` — тайлы,
-    /// окружённые Кладбищем, минус тайлы размещённых склепов. Пока склепы
-    /// не расставлены, запасной вариант — оценка `corpse_capacity`.
+    /// окружённые Кладбищем, минус тайлы размещённых склепов. Комната без
+    /// матрицы вместимости не имеет.
     pub(super) fn corpse_capacity_for_room(&self, room: &RoomInstance) -> i32 {
-        let crypts = self.crypt_tiles(room);
-        if crypts.is_empty() {
-            return corpse_capacity(room);
+        let Some(matrix) = room.matrix() else {
+            return 0;
+        };
+        // `RoomCorpseControl.getCoordinates` в GraveyardController: тела
+        // лежат только на тайлах, окружённых Кладбищем со всех восьми
+        // сторон и не занятых склепом.
+        let crypts = self.crypt_positions(room);
+        let mut capacity = 0;
+        for x in 0..matrix.width() {
+            for y in 0..matrix.height() {
+                let (x, y) = (x as i32, y as i32);
+                if matrix.at(x, y)
+                    && !crypts.contains(&(matrix.start_x + x, matrix.start_y + y))
+                    && is_crypt_tile(&matrix, &[], x, y)
+                {
+                    capacity += 1;
+                }
+            }
         }
-        let inside = room.inside_coordinates();
-        let excluded = crypts.iter().filter(|tile| inside.contains(tile)).count() as i32;
-        (inside.len() as i32).saturating_sub(excluded).max(0)
+        capacity
     }
 
     /// Порт `GraveyardController.constructObjects` для одной комнаты:
@@ -850,7 +863,11 @@ mod tests {
         let (kwd, mut world) = fixture(5, 5, &grave, vec![], 5.0);
         let room = world.rooms[0].clone();
         assert_eq!(corpse_capacity(&room), 7, "оценка: 9 окружённых - 25/10");
-        assert_eq!(world.corpse_capacity_for_room(&room), 7, "запасной вариант без склепов");
+        assert_eq!(
+            world.corpse_capacity_for_room(&room),
+            9,
+            "факт без склепов: RoomCorpseControl считает окружённые тайлы"
+        );
 
         world.push_object(super::super::WorldObject {
             object_id: OBJECT_CRYPT_ID,
