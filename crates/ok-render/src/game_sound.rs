@@ -57,6 +57,10 @@ const HAND: &str = "HAND";
 
 /// `GameEventSounds.MAIDEN_OF_THE_NEST_ID`: уходит без слов ментора.
 const MAIDEN_OF_THE_NEST_ID: u16 = 45;
+// `MentorType` для речей без места.
+const MENTOR_MOODS004: u32 = 507;
+const MENTOR_GRAVE001: u32 = 374;
+const MENTOR_PRISN004: u32 = 388;
 
 /// `RoomCaptureSpeech`: ROOMA080..ROOMA095 (MentorType id 141..156).
 const ROOM_CAPTURE_BASE: u32 = 141;
@@ -316,6 +320,17 @@ fn sounds_for(event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
     let position = event_tile(event).map(|(x, y)| Position::new(f32::from(x), f32::from(y)));
 
     match event.event_type {
+        // Речи ментора без места: бунт существа, вампир из Кладбища, скелет
+        // из тюрьмы (id `MentorType`).
+        GameEventType::CreatureRebelled => {
+            sounds.push(EventSound::Speech(MENTOR_MOODS004));
+        }
+        GameEventType::GraveyardVampireRisen => {
+            sounds.push(EventSound::Speech(MENTOR_GRAVE001));
+        }
+        GameEventType::PrisonSkeletonRisen => {
+            sounds.push(EventSound::Speech(MENTOR_PRISN004));
+        }
         // `addMeleeHit`: грант атакующего (без impact-слоёв).
         GameEventType::MeleeHit | GameEventType::CreatureHurt => {
             add(&mut sounds, subject, CREATURE_HIT, position);
