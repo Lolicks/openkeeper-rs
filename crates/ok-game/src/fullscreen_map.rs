@@ -226,14 +226,24 @@ impl FullscreenMapState {
         self.changed_this_frame = false;
     }
 
-    /// Клавиша карты или Esc: `onKeyEvent`.
-    pub fn map_key(&mut self, map_key: bool, escape: bool) -> FullscreenMapInput {
+    /// Клавиша карты или Esc: `onKeyEvent`. Открытую карту закрывают обе
+    /// клавиши; закрытую открывает только клавиша карты (если можно).
+    pub fn map_key(
+        &mut self,
+        map_key: bool,
+        escape: bool,
+        can_open: bool,
+    ) -> FullscreenMapInput {
         if self.changed_this_frame {
             return FullscreenMapInput::None;
         }
-        if self.open && (map_key || escape) {
-            self.close();
-            return FullscreenMapInput::Close;
+        if self.open {
+            if map_key || escape {
+                self.close();
+                return FullscreenMapInput::Close;
+            }
+        } else if map_key {
+            self.open(can_open);
         }
         FullscreenMapInput::None
     }

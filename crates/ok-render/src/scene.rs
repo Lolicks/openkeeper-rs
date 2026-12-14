@@ -5969,16 +5969,20 @@ impl ApplicationHandler for App {
                         }
                     }
                     // `FullscreenMapState.onKeyEvent`: клавиша карты или Esc
-                    // закрывает открытую карту раньше прочих обработчиков.
-                    if self.fullscreen_map.is_open() && !event.repeat {
+                    // закрывает открытую карту, клавиша карты открывает
+                    // закрытую — раньше прочих обработчиков.
+                    if !event.repeat {
                         let escape = event.physical_key == PhysicalKey::Code(KeyCode::Escape);
                         // `Setting.MAP` по умолчанию M (`Settings.java`).
                         let map_key = event.physical_key == PhysicalKey::Code(KeyCode::KeyM);
-                        if !matches!(
-                            self.fullscreen_map.map_key(map_key, escape),
-                            FullscreenMapInput::None
-                        ) {
-                            return;
+                        if map_key || (escape && self.fullscreen_map.is_open()) {
+                            let can_open = self.can_open_fullscreen_map();
+                            if !matches!(
+                                self.fullscreen_map.map_key(map_key, escape, can_open),
+                                FullscreenMapInput::None
+                            ) {
+                                return;
+                            }
                         }
                     }
                     // При вселении и на свипе режимы камеры не переключаются:
