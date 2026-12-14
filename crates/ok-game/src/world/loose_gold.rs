@@ -231,15 +231,9 @@ impl World {
             return;
         }
         let Some(point) = position_tile(creature.pose.position) else { return };
-        // `findLooseGoldPile`: только кучи с `Gold` без `Stored`; слитая
-        // куча получает владельца NEUTRAL, как `addLooseGold` в Java.
         if let Some(pile) = self.loose_pile_at(point) {
-            if let Some(object) = self.objects[pile.0].as_mut() {
-                if let Some(gold) = object.loose_gold.as_mut() {
-                    *gold += loose;
-                    object.owner_id = NEUTRAL_PLAYER_ID;
-                }
-            }
+            let gold = self.objects[pile.0].as_mut().unwrap().loose_gold.as_mut().unwrap();
+            *gold += loose;
         } else {
             // `ObjectsController.addLooseGold`: смещение в тайле от
             // `Utils.getRandom().nextFloat(TILE_WIDTH) - TILE_WIDTH / 2`.
