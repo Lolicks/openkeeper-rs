@@ -21,7 +21,8 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use ok_assets::kwd::catalog2::door_flag;
+use ok_assets::kwd::catalog::Material;
+use ok_assets::kwd::catalog2::{door_flag, shot_flag};
 use ok_assets::kwd::KwdFile;
 use ok_audio::{AudioEngine, Footstep, Position, SoundHandle, SoundThrottle};
 use ok_game::movement::position_tile;
@@ -42,6 +43,9 @@ const TAG: u32 = 0xEC;
 const CREATURE_LEVEL_UP: u32 = 0x349;
 const ROOM_SELL: u32 = 0xF5;
 const SHOT_LAUNCH: u32 = 0xEF;
+// `CombatSounds`: импакт выстрела по существу, по материалу жертвы.
+const IMPACT_FLESH: u32 = 0x114;
+const IMPACT_METAL1: u32 = 0x1BB;
 const DOOR_OPEN: u32 = 0xE7;
 const DOOR_CLOSE: u32 = 0xE8;
 const DOOR_LOCK: u32 = 0xE9;
@@ -355,6 +359,29 @@ fn sounds_for(event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
         }
         GameEventType::ShotLaunch => {
             add(&mut sounds, subject, SHOT_LAUNCH, position);
+        }
+        // `addShotHit`: отдача выстрела, попавшего в существо, играет импакт
+        // по материалу жертвы (плоть или всё остальное).
+        GameEventType::ShotHit => {
+            let recoil = event
+                .subject_kind
+                .filter(|&kind| kind == ThingFlag::Shot)
+                .and_then(|_| u8::try_from(event.subject_id).ok())
+                .and_then(|id| kwd.shots.as_ref()?.get(&id))
+                .is_some_and(|shot| shot.flags & shot_flag::RECOIL != 0);
+            if recoil && event.target_kind == Some(ThingFlag::Creature) {
+                let impact = if event.target_material == Some(Material::Flesh) {
+                    IMPACT_FLESH
+                } else {
+                    IMPACT_METAL1
+                };
+                add(
+                    &mut sounds,
+                    category(kwd, event.target_kind, event.target_id),
+                    impact,
+                    position,
+                );
+            }
         }
         _ => {}
     }
