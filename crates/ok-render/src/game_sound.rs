@@ -356,6 +356,17 @@ fn sounds_for(event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
         GameEventType::CreatureDie => {
             add(&mut sounds, subject, CREATURE_DIE, position);
         }
+        // `ThingSounds.getSpecialActivationEvent`: звук по типу спецпредмета.
+        GameEventType::SpecialActivated => {
+            if event.subject_kind == Some(ThingFlag::Object) {
+                if let Some(sound) = u8::try_from(event.subject_id)
+                    .ok()
+                    .and_then(special_activation_event)
+                {
+                    add(&mut sounds, subject, u32::from(sound), position);
+                }
+            }
+        }
         GameEventType::PickedUp => {
             add(&mut sounds, subject, PICK_UP, position);
         }
@@ -436,6 +447,27 @@ fn sounds_for(event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
         _ => {}
     }
     sounds
+}
+
+/// `ThingSounds.getSpecialActivationEvent`: звук активации спецпредмета по
+/// его типу (`ObjectsController.OBJECT_SPECIAL_*_ID`); `None` — без звука.
+fn special_activation_event(object_id: u8) -> Option<u8> {
+    Some(match object_id {
+        117 => 0x80,  // INCREASE_LEVEL
+        118 => 0x84,  // REVEAL_MAP
+        119 => 0x85,  // MAKE_SAFE
+        120 => 0x86,  // DESTROY_WALLS
+        121 => 0x88,  // INCREASE_GOLD
+        122 => 0x89,  // MANA_BOOST
+        123 => 0x8A,  // STUN_IMPS
+        124 => 0x8B,  // RECEIVE_IMPS
+        125 => 0x8C,  // MAKE_HAPPY
+        126 => 0x8D,  // MAKE_UNHAPPY
+        127 => 0x8E,  // KILL_CREATURES
+        128 => 0x310, // HEAL_ALL
+        129 => 0x8F,  // LOCATE_HIDDEN_LAND
+        _ => return None,
+    })
 }
 
 /// `CombatSounds.getWeaponCategory`: глобальная категория оружия по типу
