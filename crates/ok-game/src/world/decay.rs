@@ -322,10 +322,10 @@ impl World {
     fn reconstruct_destroyed_rooms(&mut self, kwd: &KwdFile, new_instances: &[u32]) {
         for &room_index in new_instances {
             self.construct_single_room_furniture(kwd, room_index);
-            self.register_built_room(kwd, room_index);
-            self.register_library_room(room_index);
-            self.register_hatchery_room(room_index);
-            self.register_workshop_room(kwd, room_index);
+            // Хранилища золота создаёт `restore_gold_capacity`
+            // (`restoreGoldCapacity` в Java идёт после `updateRooms`), здесь
+            // они не регистрируются повторно.
+            self.register_built_room_with(kwd, room_index, false);
         }
     }
 

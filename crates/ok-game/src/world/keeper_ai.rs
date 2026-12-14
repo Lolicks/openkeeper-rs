@@ -2253,6 +2253,17 @@ impl World {
 
     /// Регистрация хранилищ свежепостроенной комнаты.
     pub(super) fn register_built_room(&mut self, kwd: &KwdFile, room_index: u32) {
+        self.register_built_room_with(kwd, room_index, true);
+    }
+
+    /// `add_gold_capacity` ложно при перезагрузке комнаты после продажи/
+    /// разрушения: там вместимость золота возвращает `restoreGoldCapacity`.
+    pub(super) fn register_built_room_with(
+        &mut self,
+        kwd: &KwdFile,
+        room_index: u32,
+        add_gold_capacity: bool,
+    ) {
         let Some(room) = self.rooms.get(room_index as usize).cloned() else {
             return;
         };
@@ -2260,7 +2271,7 @@ impl World {
             self.register_lair_room(room_index);
         }
         if room.room_id == 1 {
-            self.register_treasury_room(kwd, room_index);
+            self.register_treasury_room(kwd, room_index, add_gold_capacity);
         }
         if room.room_id == super::hatchery::HATCHERY_ROOM_ID {
             self.register_hatchery_room(room_index);

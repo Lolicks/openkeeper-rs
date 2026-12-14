@@ -277,8 +277,11 @@ impl World {
     }
 
     /// Регистрация хранилища свежепостроенной Сокровищницы
-    /// (`TreasuryController.construct` для одного инстанса).
-    pub(super) fn register_treasury_room(&mut self, kwd: &KwdFile, room_index: u32) {
+    /// (`TreasuryController.construct` для одного инстанса). `add_capacity`
+    /// ложно для перезагрузки после продажи/разрушения: там вместимость
+    /// возвращает `restoreGoldCapacity` по уцелевшим координатам, а не
+    /// регистрация комнаты (иначе она начислилась бы дважды).
+    pub(super) fn register_treasury_room(&mut self, kwd: &KwdFile, room_index: u32, add_capacity: bool) {
         if self.treasuries.rooms.contains_key(&room_index) {
             return;
         }
@@ -287,8 +290,10 @@ impl World {
             return;
         };
         let treasury = Treasury::new(room.coordinates.len(), gold_per_tile);
-        if let Some(gold) = self.treasuries.gold.get_mut(&room.owner_id) {
-            gold.set_gold_max(gold.gold_max() + treasury.max_capacity());
+        if add_capacity {
+            if let Some(gold) = self.treasuries.gold.get_mut(&room.owner_id) {
+                gold.set_gold_max(gold.gold_max() + treasury.max_capacity());
+            }
         }
         self.treasuries.rooms.insert(room_index, treasury);
     }
