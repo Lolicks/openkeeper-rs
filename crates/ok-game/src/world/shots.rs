@@ -1451,13 +1451,17 @@ impl World {
         }
         let mut damage = flight.shot_data1;
         for (target, position) in hits {
+            // Java: `float distance = FastMath.sqrt(sqr(dx) + sqr(dz))`
+            // сравнивается с `radius` (int) и идёт в целочисленное
+            // `damage = damage * (radius - distance) / radius`.
             let dx = position[0] - flight.position[0];
             let dz = position[2] - flight.position[2];
             let distance = (dx * dx + dz * dz).sqrt();
             if distance >= radius as f32 {
                 continue;
             }
-            damage = (damage as f32 * (radius as f32 - distance) / radius as f32) as i32;
+            // `(int)`-арифметика: приведение float к int в Java усекает.
+            damage = ((damage as f32) * (radius as f32 - distance) / radius as f32) as i32;
             if damage == 0 {
                 return;
             }

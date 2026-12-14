@@ -4741,7 +4741,7 @@ impl App {
                 let def = self.kwd.rooms.as_ref()?.get(&room.room_id)?;
                 def.gui_icon
                     .as_ref()
-                    .map(|icon| format!("Textures/{}.png", icon.name.replace('\', "/")))
+                    .map(|icon| format!("Textures/{}.png", icon.name.replace('\\', "/")))
             });
         let dots: Vec<(f32, f32, u32)> = Vec::new();
         assets.fullscreen_map_commands(
