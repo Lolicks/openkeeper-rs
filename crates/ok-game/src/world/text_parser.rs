@@ -11,6 +11,8 @@
 use ok_assets::kwd::terrain::Terrain;
 
 use super::research_work::AiState;
+use super::NEUTRAL_PLAYER_ID;
+use crate::keeper::GOOD_PLAYER_ID;
 use crate::text_parameters::{parse_text, unsupported_parameter_message, TextParameter, TextReplacer};
 
 /// `MapTileTextParser`: terrains, for which DK II picks its own tooltip.
@@ -295,6 +297,31 @@ pub fn creature_task_text_id(task: CreatureTaskKind, tile_gold: i32) -> Option<u
         CreatureTaskKind::Rebel => 2599,
         CreatureTaskKind::None => return None,
     })
+}
+
+/// `CreatureViewControl.getTooltip`: свои существа, герои и нейтралы
+/// имеют подсказку, чужие существа других хранителей — пустую строку.
+pub fn creature_tooltip_text_id(owner_id: u8, player_id: u8) -> Option<u16> {
+    if owner_id == player_id {
+        Some(2841)
+    } else if i16::from(owner_id) == GOOD_PLAYER_ID {
+        Some(2412)
+    } else if owner_id == NEUTRAL_PLAYER_ID {
+        Some(2415)
+    } else {
+        None
+    }
+}
+
+/// `ObjectViewControl.getTooltipKey`: id текста подсказки объекта
+/// (`None` — своей подсказки нет, у кроватей и мебели).
+pub fn object_tooltip_text_id(object_id: u8, gold_type: bool, tooltip_string_id: u16) -> Option<u16> {
+    if gold_type {
+        // Кучи золота: отдельная (1) и комнатная.
+        return Some(if object_id == 1 { 2544 } else { 2543 });
+    }
+    // Text 0 is "Jelly", the objects that have it have no tooltip.
+    (tooltip_string_id != 0).then_some(tooltip_string_id)
 }
 
 #[cfg(test)]
