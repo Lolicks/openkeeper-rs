@@ -174,8 +174,9 @@ impl TextReplacer for RoomText<'_> {
             TextParameter::PrisonStatus => (if capacities.prison_open { 2454 } else { 2455 }).to_string(),
             // The pay-out lever can't be pulled yet, so the Casino is a generous one
             TextParameter::CasinoPayout => 2508.to_string(),
-            // Счётчика патрульных маршрутов в порте нет: у Java он по умолчанию 0.
-            TextParameter::PatrolRouteCount => 0.to_string(),
+            // `GuardPostCounter`: посты охраны игрока (ловушки с флагом
+            // `GUARD_POST`), как в Java.
+            TextParameter::PatrolRouteCount => self.world.guard_post_count(self.owner_id).to_string(),
             TextParameter::DungeonHeartMana => keeper.map_or(0, |k| k.mana()).to_string(),
             TextParameter::DungeonHeartMaxMana => keeper.map_or(0, |k| k.max_mana()).to_string(),
             TextParameter::AttractedCreatureCount => {

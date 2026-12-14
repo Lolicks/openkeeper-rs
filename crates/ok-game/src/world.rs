@@ -761,6 +761,9 @@ struct HandCatalog {
     /// `Creature.creatureId` беса (`kwdFile.getImp()`), нужен правилам
     /// сброса в Портал/Пытки без `KwdFile` в сигнатуре.
     imp_creature_id: Option<i16>,
+    /// Флаги определений ловушек (`Trap.getFlags()`): нужны счётчику постов
+    /// охраны (`GuardPostCounter`).
+    trap_flags: BTreeMap<u8, u32>,
 }
 
 impl HandCatalog {
@@ -780,6 +783,11 @@ impl HandCatalog {
             gold_health: object_health(kwd, OBJECT_GOLD_ID),
             gold_regeneration: object_regeneration(kwd, OBJECT_GOLD_ID),
             imp_creature_id: kwd.imp().map(|imp| imp.creature_id),
+            trap_flags: kwd
+                .traps
+                .as_ref()
+                .map(|traps| traps.iter().map(|(&id, trap)| (id, trap.flags)).collect())
+                .unwrap_or_default(),
         }
     }
 

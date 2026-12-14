@@ -63,6 +63,22 @@ pub struct WorldTrap {
 }
 
 impl World {
+    /// Порт `GuardPostCounter.getAsInt`: число взведённых (и чертёжных)
+    /// ловушек-постов охраны игрока. Java считает все ловушки с флагом
+    /// `TrapFlag.GUARD_POST` у владельца.
+    pub fn guard_post_count(&self, player_id: u8) -> i32 {
+        self.traps
+            .iter()
+            .filter(|trap| trap.owner_id == player_id)
+            .filter(|trap| {
+                self.hand_catalog
+                    .trap_flags
+                    .get(&trap.trap_id)
+                    .is_some_and(|flags| flags & trap_flag::GUARD_POST != 0)
+            })
+            .count() as i32
+    }
+
     /// Порт `TrapsController.loadTraps`/`loadTrap`/`setArmed` в части маны.
     pub(super) fn load_traps(&mut self, kwd: &KwdFile) {
         let Some(things) = &kwd.things else {
