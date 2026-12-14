@@ -24,7 +24,7 @@ use crate::navigation::{Navigable, NavigationAgent, PathFinder, Point};
 
 // N1: `world/possessed.rs` объявлен здесь, потому что `world.rs` принадлежит
 // другому агенту. При переносе объявления в `world.rs` удалить `#[path]` и
-// `mod possessed;` отсюда, оставив `pub use possessed::PossessedMovement;`.
+// `mod possessed;` отсюда, оставив `pub use possessed::{PossessedMovement, TILE_WIDTH};`.
 #[path = "possessed.rs"]
 mod possessed;
 pub use possessed::PossessedMovement;
