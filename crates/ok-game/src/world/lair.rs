@@ -94,6 +94,14 @@ impl Lair {
     pub fn beds(&self) -> impl Iterator<Item = (Point, WorldObjectId)> + '_ {
         self.beds.iter().map(|(&tile, &bed)| (tile, bed))
     }
+
+    /// `RoomLairControl.addExistingItem` без перевешивания по координате:
+    /// кровать занимает уже известный тайл (тесты и reattach).
+    pub(super) fn add_existing_bed(&mut self, tile: Point, bed: WorldObjectId) {
+        if self.beds.insert(tile, bed).is_none() {
+            self.used_capacity += 1;
+        }
+    }
 }
 
 /// Перенесённые задачи логова и сна.
@@ -540,7 +548,7 @@ impl World {
 
     /// `RoomLairControl.addItem`: кровать на тайле, если её ещё нет, с
     /// случайным поворотом из общего генератора.
-    fn add_bed(
+    pub(super) fn add_bed(
         &mut self,
         kwd: &KwdFile,
         id: WorldCreatureId,

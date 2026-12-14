@@ -5016,7 +5016,7 @@ mod tests {
             tile.set_flashed(true, 3);
         }
         // 2 секунды при 30 тактах в секунду: 60 тактов, гашение на 61-м.
-        let mut simulation = crate::LevelSimulation::new(&world, 1);
+        let mut simulation = crate::level_simulation::LevelSimulation::new(&world, 1);
         let mut inspection = Vec::new();
         for tick in 0..65u64 {
             simulation.advance_to(
