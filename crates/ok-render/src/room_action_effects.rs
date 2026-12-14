@@ -98,9 +98,11 @@ mod tests {
     #[test]
     fn build_and_sell_events_resolve() {
         let mut kwd = KwdFile::default();
-        let mut room = ok_assets::kwd::catalog::Room::default();
-        room.room_id = 1;
-        room.cost = 250;
+        let room = ok_assets::kwd::catalog::Room {
+            room_id: 1,
+            cost: 250,
+            ..Default::default()
+        };
         kwd.rooms = Some(std::collections::BTreeMap::from([(1u8, room)]));
         let variable_id = MiscType::RoomSellValuePercentageOfCost.value();
         kwd.vars.variables.insert(
