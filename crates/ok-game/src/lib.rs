@@ -18,6 +18,7 @@ pub mod player_mana;
 pub mod player_research;
 pub mod player_stats;
 pub mod researchable;
+pub mod text_parameters;
 pub mod room;
 pub mod tile_selection;
 pub mod tile_work;
