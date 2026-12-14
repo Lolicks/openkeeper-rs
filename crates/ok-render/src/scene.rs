@@ -6946,15 +6946,15 @@ impl App {
                 ok_game::world::KeeperSpellTarget {
                     creature: true,
                     owner_id: Some(i16::from(creature.control_id())),
-                    chicken: creature.ai_state == Some(ok_game::world::AiState::Chicken),
+                    chicken: creature.ai_state() == Some(ok_game::world::AiState::Chicken),
                     horny: def.is_some_and(|def| {
                         def.has_flag(ok_assets::kwd::creatures::creature_flag::IS_HORNY)
                     }),
-                    tile: ok_game::movement::position_tile(creature.pose.position),
+                    tile: ok_game::movement::position_tile([creature.position()[0], creature.position()[2]]),
                     creature_id: Some(id),
                 }
             }
-            _ => ok_game::world::KeeperSpellTarget::default(),
+            _ => ok_game::world::KeeperSpellTarget::NONE,
         };
         let position = [pick.position[0], pick.position[2]];
         let now = self

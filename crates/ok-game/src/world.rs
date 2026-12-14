@@ -75,6 +75,7 @@ mod lair;
 pub use lair::{CreatureSleep, Lair, LairWork, LAIR_ROOM_ID};
 pub mod fog;
 mod spells;
+pub use spells::{KeeperSpellCastFailure, KeeperSpellTarget};
 mod loose_gold;
 mod mana;
 mod map_info;
