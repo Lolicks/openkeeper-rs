@@ -6956,7 +6956,8 @@ impl App {
             }
             _ => ok_game::world::KeeperSpellTarget::NONE,
         };
-        let position = [pick.position[0], pick.position[2]];
+        // `SelectionHandler.getActualPointedPosition`: плоские [x, z].
+        let position = pick.position;
         let now = self
             .world
             .as_ref()

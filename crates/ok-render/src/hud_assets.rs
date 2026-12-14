@@ -532,8 +532,7 @@ impl HudAssets {
     }
 }
 
-/// Размер иконки вкладки в XML (`guiIcon`: 64px) и отступ `CustomScroll`.
-const TAB_ICON_SIZE: f32 = 64.0;
+/// Отступ иконки вкладки в `CustomScroll` (`ICON_MARGIN`).
 const TAB_ICON_MARGIN: f32 = 4.0;
 /// Высота иконки, растянутой на ряд: `content.getHeight() / rows.size()`.
 fn tab_row_height(area: [f32; 4]) -> f32 {
