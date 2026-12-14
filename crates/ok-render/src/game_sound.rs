@@ -55,6 +55,9 @@ const MANUFACTURED: u32 = 0x10F;
 // `GlobalCategory`
 const HAND: &str = "HAND";
 
+/// `GameEventSounds.MAIDEN_OF_THE_NEST_ID`: уходит без слов ментора.
+const MAIDEN_OF_THE_NEST_ID: u16 = 45;
+
 /// `RoomCaptureSpeech`: ROOMA080..ROOMA095 (MentorType id 141..156).
 const ROOM_CAPTURE_BASE: u32 = 141;
 const ROOM_CAPTURE_DEFAULT: u32 = 156;
@@ -359,6 +362,20 @@ fn sounds_for(event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
         }
         GameEventType::ShotLaunch => {
             add(&mut sounds, subject, SHOT_LAUNCH, position);
+        }
+        // `addCreatureLeftSpeech`: ментор называет тип ушедшего существа
+        // (третья речь настроения, после недовольной и яростной). Гнездовой
+        // девы она не касается, как и существа без речи.
+        GameEventType::CreatureLeft => {
+            let speech = u16::try_from(event.subject_id)
+                .ok()
+                .filter(|&id| id != MAIDEN_OF_THE_NEST_ID)
+                .and_then(|id| kwd.creatures.as_ref()?.get(&i16::try_from(id).ok()?))
+                .map(|creature| creature.anger_string_id_pay)
+                .filter(|&speech| speech != 0);
+            if let Some(speech) = speech {
+                sounds.push(EventSound::Speech(u32::from(speech) + 1));
+            }
         }
         // `addShotHit`: отдача выстрела, попавшего в существо, играет импакт
         // по материалу жертвы (плоть или всё остальное).
