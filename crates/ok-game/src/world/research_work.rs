@@ -163,6 +163,9 @@ impl World {
         triggers: &mut crate::TriggerSystem,
     ) {
         self.advance_logic_time(tpf);
+        // GameWorldController.processRoomActions: заявки стройки/продажи
+        // игрока разбираются волнами раньше систем такта.
+        self.process_room_actions(kwd);
         // GameLoopManager: DecaySystem — первая система такта, за ней
         // WoodenBridgeDecaySystem (GameLoopManager.java:129-132).
         self.tick_decay(kwd);

@@ -27,6 +27,7 @@ pub use creatures::{
 };
 mod effects_tick;
 mod events;
+mod room_build;
 mod text_parser;
 pub use text_parser::{
     creature_activity_text_id, creature_task_text_id, map_tile_tooltip_text_id,
@@ -818,6 +819,8 @@ pub struct World {
     doors: doors::WorldDoors,
     creatures: Vec<WorldCreature>,
     dig_tasks: dig_work::DigTasks,
+    /// Очередь заявок стройки/продажи игрока (`RoomActionQueue`).
+    room_actions: room_build::RoomActionQueue,
     /// Инкубаторы по номеру комнаты.
     hatcheries: BTreeMap<u32, hatchery::Hatchery>,
     /// Яйца и куры с `ChickenAi`.
@@ -1068,6 +1071,7 @@ impl World {
             doors: doors::WorldDoors::default(),
             creatures: Vec::new(),
             dig_tasks: dig_work::DigTasks::default(),
+            room_actions: room_build::RoomActionQueue::default(),
             hatcheries: BTreeMap::new(),
             chickens: BTreeMap::new(),
             chicken_spawn_time: 0.0,

@@ -1,0 +1,302 @@
+//! Порт `RoomActionQueue` и серверной части `GameWorldController.build`/
+//! `sell`: заявки игрока раскладываются на волны диагоналей, каждая волна
+//! строит или продаёт свои тайлы в том же такте логики.
+//!
+//! Оригинал: Copyright (C) 2014-2026 OpenKeeper, GPL-3.0-or-later.
+
+use ok_assets::kwd::KwdFile;
+
+use super::{GameEvent, GameEventType, World};
+
+/// Заявка выбора тайлов: рамка и вид действия.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoomSelection {
+    pub start: (i32, i32),
+    pub end: (i32, i32),
+    pub kind: RoomSelectionKind,
+}
+
+/// Что делает заявка: строит комнату или продаёт.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomSelectionKind {
+    Build { room_id: u8 },
+    Sell,
+}
+
+impl RoomSelection {
+    pub fn build(start: (i32, i32), end: (i32, i32), room_id: u8) -> Self {
+        Self {
+            start,
+            end,
+            kind: RoomSelectionKind::Build { room_id },
+        }
+    }
+
+    pub fn sell(start: (i32, i32), end: (i32, i32)) -> Self {
+        Self {
+            start,
+            end,
+            kind: RoomSelectionKind::Sell,
+        }
+    }
+}
+
+/// Активная заявка с подготовленным замыканием волны.
+struct ActiveSelection {
+    selection: RoomSelection,
+    width: i32,
+    height: i32,
+    wave: i32,
+    /// Прямоугольник уже проверен (`prepare`) и помечен (для стройки).
+    prepared: bool,
+}
+
+/// Порт `RoomActionQueue`: входящие заявки и активные выборы.
+///
+/// В Java подготовка (`prepareRoomBuild`) возвращает `Consumer` или
+/// `null`; здесь подготовка делается один раз на первой волне, а состояние
+/// (выбранные тайлы для стройки) лежит в `World`.
+#[derive(Default)]
+pub(super) struct RoomActionQueue {
+    incoming: Vec<RoomSelection>,
+    active: Vec<ActiveSelection>,
+}
+
+impl RoomActionQueue {
+    pub fn add(&mut self, selection: RoomSelection) {
+        self.incoming.push(selection);
+    }
+
+
+    /// `RoomActionQueue.clear`: очередь сбрасывается при конце игры.
+    #[allow(dead_code)] // Вызывается, когда игра закончится (ещё не подключено).
+    pub fn clear(&mut self) {
+        self.incoming.clear();
+        self.active.clear();
+    }
+
+    fn take_incoming(&mut self) {
+        // Java: сначала забрать все входящие, затем обходить активные.
+        for selection in std::mem::take(&mut self.incoming) {
+            self.active.push(ActiveSelection {
+                width: (selection.start.0 - selection.end.0).abs(),
+                height: (selection.start.1 - selection.end.1).abs(),
+                selection,
+                wave: 0,
+                prepared: false,
+            });
+        }
+    }
+
+    /// `Selection.nextWave`: тайлы диагонали `wave` от `end` к `start`.
+    fn next_wave(request: &mut ActiveSelection) -> Vec<(i32, i32)> {
+        let mut tiles = Vec::new();
+        let (start, end) = (request.selection.start, request.selection.end);
+        let dx = start.0.cmp(&end.0) as i32;
+        let dy = start.1.cmp(&end.1) as i32;
+        let (width, height, wave) = (request.width, request.height, request.wave);
+        let mut x_distance = 0.max(wave - height);
+        while x_distance <= width.min(wave) {
+            tiles.push((end.0 + dx * x_distance, end.1 + dy * (wave - x_distance)));
+            x_distance += 1;
+        }
+        request.wave += 1;
+        tiles
+    }
+}
+
+impl World {
+    /// Порт `GameWorldController.build`: заявка на стройку комнаты.
+    pub fn queue_room_build(&mut self, start: (i32, i32), end: (i32, i32), room_id: u8) {
+        self.room_actions.add(RoomSelection::build(start, end, room_id));
+    }
+
+    /// Порт `GameWorldController.sell`: заявка на продажу рамки.
+    pub fn queue_room_sell(&mut self, start: (i32, i32), end: (i32, i32)) {
+        self.room_actions.add(RoomSelection::sell(start, end));
+    }
+
+    /// Порт `GameWorldController.processRoomActions` (каждый такт логики).
+    pub(super) fn process_room_actions(&mut self, kwd: &KwdFile) {
+        self.room_actions.take_incoming();
+        let mut completed = Vec::new();
+        let mut index = 0;
+        while index < self.room_actions.active.len() {
+            let mut request = self.room_actions.active.remove(index);
+            let done = self.process_room_action_wave(kwd, &mut request);
+            if done {
+                completed.push(request.selection);
+            } else {
+                self.room_actions.active.insert(index, request);
+                index += 1;
+            }
+        }
+        for selection in completed {
+            // `notifyOnRoomSelectionComplete`: пустой список построенного
+            // в Java не уведомляет, здесь уведомления уже разосланы по тайлам.
+            let _ = selection;
+        }
+    }
+
+    /// Одна волна заявки. `true` — выбор закончен.
+    fn process_room_action_wave(&mut self, kwd: &KwdFile, request: &mut ActiveSelection) -> bool {
+        if !request.prepared {
+            let valid = match request.selection.kind {
+                RoomSelectionKind::Build { room_id } => {
+                    let placement = self.validate_room_placement(
+                        kwd,
+                        (request.selection.start.0 as f32, request.selection.start.1 as f32),
+                        (request.selection.end.0 as f32, request.selection.end.1 as f32),
+                        self.local_player(),
+                        room_id,
+                        self.keeper(self.local_player()).map_or(0, |keeper| keeper.gold()),
+                    );
+                    placement.is_valid()
+                }
+                RoomSelectionKind::Sell => true,
+            };
+            if !valid {
+                return true;
+            }
+            request.prepared = true;
+        }
+        let wave = RoomActionQueue::next_wave(request);
+        match request.selection.kind {
+            RoomSelectionKind::Build { room_id } => {
+                self.apply_build_wave(kwd, room_id, &wave);
+            }
+            RoomSelectionKind::Sell => {
+                self.apply_sell_wave(kwd, &wave);
+            }
+        }
+        request.wave > request.width + request.height
+    }
+
+    /// Игрок заявок: в одиночной игре первый хранитель уровня.
+    fn local_player(&self) -> u8 {
+        self.players.iter().copied().min().unwrap_or(0)
+    }
+
+    /// Порт тела `Consumer.accept` из `prepareRoomBuild`: строит тайлы
+    /// волны, которые всё ещё подходят, и оплачивает каждый.
+    fn apply_build_wave(&mut self, kwd: &KwdFile, room_id: u8, wave: &[(i32, i32)]) {
+        let player_id = self.local_player();
+        let Some(room) = kwd.rooms.as_ref().and_then(|rooms| rooms.get(&room_id)).cloned() else {
+            return;
+        };
+        let mut built = Vec::new();
+        for &(x, y) in wave {
+            let (Ok(tx), Ok(ty)) = (u16::try_from(x), u16::try_from(y)) else {
+                continue;
+            };
+            if !self.is_buildable(kwd, tx, ty, player_id, room_id) {
+                continue;
+            }
+            if !self.pay_for_room(&room, 1, player_id) {
+                continue;
+            }
+            let was_room = self.tile(tx, ty).and_then(|tile| tile.room_id).is_some();
+            self.build_room_tile(kwd, tx, ty, &room, player_id);
+            if !was_room {
+                built.push((tx, ty));
+            }
+        }
+        if built.is_empty() {
+            return;
+        }
+        for &(x, y) in &built {
+            self.emit_game_event(
+                GameEvent::new(GameEventType::RoomTileBuilt)
+                    .about_room(u32::MAX, room_id, Some((x, y))),
+            );
+        }
+        // Одно объявление на всю постановку (`notifyBuildEvents`).
+        if let Some(&(x, y)) = built.first() {
+            self.emit_game_event(
+                GameEvent::new(GameEventType::RoomTilesLaid)
+                    .about_room(u32::MAX, room_id, Some((x, y))),
+            );
+        }
+    }
+
+    /// Один тайл стройки: смена владельца и террейна, затем регистрация
+    /// инстанса (загрузка комнаты, если тайл уже в комнате).
+    fn build_room_tile(
+        &mut self,
+        kwd: &KwdFile,
+        x: u16,
+        y: u16,
+        room: &ok_assets::kwd::catalog::Room,
+        player_id: u8,
+    ) {
+        if let Some(tile) = self.tile_mut(x, y) {
+            // `buildRoomTiles`: владелец и террейн комнаты.
+            tile.owner_id = player_id;
+        }
+        self.change_terrain(kwd, x, y, room.terrain_id);
+        // `mapController.updateRooms`: loadRoom на построенных тайлах.
+        self.load_room(kwd, x, y, None);
+        // `addGoldCapacityToPlayer` для новой комнаты.
+        if let Some(room_index) = self.tile(x, y).and_then(|tile| tile.room_id) {
+            self.add_gold_capacity_to_player(kwd, room_index);
+        }
+        self.mark_dirty(kwd, x, y);
+    }
+
+    /// Продажа тайлов волны: снимает комнату целиком при первом проданном
+    /// тайле (в порте `sell_room` продаёт всю комнату).
+    fn apply_sell_wave(&mut self, kwd: &KwdFile, wave: &[(i32, i32)]) {
+        let player_id = self.local_player();
+        let mut sold_rooms = Vec::new();
+        for &(x, y) in wave {
+            let (Ok(tx), Ok(ty)) = (u16::try_from(x), u16::try_from(y)) else {
+                continue;
+            };
+            let Some(room_index) = self.tile(tx, ty).and_then(|tile| tile.room_id) else {
+                continue;
+            };
+            if sold_rooms.contains(&room_index) {
+                continue;
+            }
+            if self.sell_room(kwd, room_index, player_id).is_some() {
+                sold_rooms.push(room_index);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waves_sweep_diagonals_from_end() {
+        // start (0, 0), end (2, 1): width 2, height 1.
+        let mut request = ActiveSelection {
+            selection: RoomSelection::sell((0, 0), (2, 1)),
+            width: 2,
+            height: 1,
+            wave: 0,
+            prepared: false,
+        };
+        assert_eq!(RoomActionQueue::next_wave(&mut request), vec![(2, 1)]);
+        assert_eq!(RoomActionQueue::next_wave(&mut request), vec![(2, 0), (1, 1)]);
+        assert_eq!(RoomActionQueue::next_wave(&mut request), vec![(1, 0), (0, 1)]);
+        assert_eq!(RoomActionQueue::next_wave(&mut request), vec![(0, 0)]);
+        // Заканчивается после wave > width + height.
+        assert!(request.wave > request.width + request.height);
+    }
+
+    #[test]
+    fn single_tile_is_one_wave() {
+        let mut request = ActiveSelection {
+            selection: RoomSelection::sell((3, 3), (3, 3)),
+            width: 0,
+            height: 0,
+            wave: 0,
+            prepared: false,
+        };
+        assert_eq!(RoomActionQueue::next_wave(&mut request), vec![(3, 3)]);
+        assert!(request.wave > request.width + request.height);
+    }
+}
