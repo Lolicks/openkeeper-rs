@@ -4751,7 +4751,7 @@ impl App {
                 let phase = minimap.rotation_phase();
                 world
                     .creatures()
-                    .filter(|(_, creature)| !creature.hand_carried() && !creature.removed)
+                    .filter(|(_, creature)| !creature.hand_carried())
                     .filter_map(|(_, creature)| {
                         let [x, z] = [creature.position()[0], creature.position()[2]];
                         let (Ok(tx), Ok(ty)) = (u16::try_from(x as i32), u16::try_from(z as i32)) else {
