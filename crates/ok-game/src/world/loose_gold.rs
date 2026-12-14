@@ -9,6 +9,7 @@ use crate::keeper::KEEPER1_ID;
 use crate::movement::position_tile;
 use crate::navigation::{JavaRandom, Point};
 use crate::world::library::LibraryItem;
+use crate::world::possessed::TILE_WIDTH;
 
 const OBJECT_GOLD_ID: u8 = 1;
 
@@ -251,7 +252,6 @@ impl World {
                 additional_mesh: None,
                 library_item: None,
                 loose_gold: Some(loose),
-                loose_gold_max: None,
                 // `Gold(money, maxMoney)`: предел кучи вне Сокровищницы.
                 loose_gold_max: Some(max_gold),
                 health: super::object_health(kwd, OBJECT_GOLD_ID),
