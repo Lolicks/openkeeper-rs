@@ -273,6 +273,8 @@ pub struct HudValues {
     pub battles: usize,
     /// Порт `CallToArms.isUp` для знамени игрока.
     pub call_to_arms_raised: bool,
+    /// Текст общей панели `tooltip` (подсказка под курсором).
+    pub tooltip_text: Option<String>,
 }
 
 /// Тип элемента во вкладке.

@@ -237,6 +237,10 @@ impl HudAssets {
         screen.set_text("mana", &values.mana.to_string());
         screen.set_text("manaGet", &values.mana_gain.to_string());
         screen.set_text("manaLose", &values.mana_loose.to_string());
+        // Общая панель `tooltip`: текст подсказки под курсором, если есть.
+        if let Some(text) = &values.tooltip_text {
+            screen.set_text("tooltip", text);
+        }
 
         screen.set_visible("objective", state.objective_visible);
         screen.set_visible("statistics", state.statistics_visible);
