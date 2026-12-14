@@ -2148,13 +2148,13 @@ fn action_point_context(
         (ap.start_x + ap.end_x) as f32 / 2.0,
         (ap.start_y + ap.end_y) as f32 / 2.0,
     ];
+    // Java `ActionPoint.getPoints`: прямоугольник как есть, без отсева
+    // по границам карты (тайл за картой отбрасывает потребитель).
     let mut points = Vec::new();
     for x in ap.start_x..=ap.end_x {
         for y in ap.start_y..=ap.end_y {
             if let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) {
-                if world.tile(x, y).is_some() {
-                    points.push((x, y));
-                }
+                points.push((x, y));
             }
         }
     }
