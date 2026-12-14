@@ -176,8 +176,6 @@ impl World {
     /// первыми не регистрируются повторно.
     fn graveyard_corpses(&self, kwd: &KwdFile) -> HashMap<WorldCreatureId, StoredCorpse> {
         let mut registered: HashMap<WorldCreatureId, StoredCorpse> = HashMap::new();
-        let mut occupied: HashSet<(u32, (u16, u16))> = HashSet::new();
-        let mut counts: HashMap<u32, i32> = HashMap::new();
         for (index, creature) in self.creatures.iter().enumerate() {
             if creature.removed
                 || creature.condition != CreatureCondition::Dead
@@ -194,19 +192,9 @@ impl World {
             let Some(room) = self.rooms.get(room_index as usize) else {
                 continue;
             };
-            if !is_graveyard_room(kwd, room)
-                || !room.inside_coordinates().contains(&tile)
-                || self.is_crypt_tile(room, tile)
-                || occupied.contains(&(room_index, tile))
-            {
+            if !is_graveyard_room(kwd, room) || !self.is_graveyard_spot(room, tile) {
                 continue;
             }
-            let count = counts.entry(room_index).or_insert(0);
-            if *count >= self.corpse_capacity_for_room(room) {
-                continue;
-            }
-            *count += 1;
-            occupied.insert((room_index, tile));
             registered.insert(
                 WorldCreatureId(index),
                 StoredCorpse {
@@ -216,6 +204,22 @@ impl World {
             );
         }
         registered
+    }
+
+    /// `RoomCorpseControl.addItem`: тело принимается на тайл из
+    /// `getCoordinates` (в матрице, не склеп, окружён Кладбищем); свободность
+    /// тайла и вместимость проверяет вызывающий.
+    fn is_graveyard_spot(&self, room: &RoomInstance, tile: (u16, u16)) -> bool {
+        let Some(matrix) = room.matrix() else {
+            return false;
+        };
+        let (mx, my) = (
+            i32::from(tile.0) - matrix.start_x,
+            i32::from(tile.1) - matrix.start_y,
+        );
+        matrix.at(mx, my)
+            && !self.is_crypt_tile(room, tile)
+            && is_crypt_tile(&matrix, &[], mx, my)
     }
 
     /// Порт `GraveyardSystem.corpseDecomposed`.
@@ -288,9 +292,11 @@ impl World {
         let Some(matrix) = room.matrix() else {
             return 0;
         };
-        // `RoomCorpseControl.getCoordinates` в GraveyardController: тела
-        // лежат только на тайлах, окружённых Кладбищем со всех восьми
-        // сторон и не занятых склепом.
+        // `RoomCorpseControl.getCoordinates` в GraveyardController:
+        // `AbstractRoomObjectControl.getCoordinates` (доступные тайлы
+        // комнаты; у обычной комнаты Кладбища доступны все) без тайлов
+        // склепов и без тайлов, не окружённых Кладбищем со всех восьми
+        // сторон.
         // `cryptTiles` хранит тайлы мира; матрица склепов — те же точки в её
         // координатах.
         let crypts: Vec<(i32, i32)> = self
