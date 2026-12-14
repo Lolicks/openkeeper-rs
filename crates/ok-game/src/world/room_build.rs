@@ -6,7 +6,8 @@
 
 use ok_assets::kwd::KwdFile;
 
-use super::{GameEvent, GameEventType, World};
+use super::{AiState, GameEvent, GameEventType, World};
+use crate::navigation::Point;
 
 /// Заявка выбора тайлов: рамка и вид действия.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
