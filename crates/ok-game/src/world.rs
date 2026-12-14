@@ -2808,8 +2808,8 @@ impl World {
                         terrain_flag::SOLID,
                     );
                 if diagonal_ok {
-                    // Java: reinforceCorner(diagonal-сосед по x, открытый по y)
-                    // и наоборот. `open` должен существовать и быть не-SOLID.
+                    // Java: reinforceCorner(getTile(point.x + dx, point.y),
+                    // getTile(point.x, point.y + dy)) и наоборот.
                     self.reinforce_corner(kwd, (x, ny), (nx, y), player_id);
                     self.reinforce_corner(kwd, (nx, y), (x, ny), player_id);
                 }
