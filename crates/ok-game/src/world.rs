@@ -928,6 +928,9 @@ pub struct World {
     fog: Option<fog::FogOfWar>,
     /// Порт `WoodenBridgeDecaySystem.decayingTiles`: конец срока моста по тайлу.
     wooden_bridge_decay: BTreeMap<(u16, u16), f64>,
+    /// Порт контролов `FlashTileControl` карты: тайлы, игрок и остаток
+    /// времени мигания. По истечении тайлы гаснут (`unFlashTiles`).
+    flash_controls: Vec<(Vec<(u16, u16)>, u8, f32)>,
     /// Состояние `CreatureSpawnSystem` и выбора порталов
     /// (`PortalCreatureChoice`): часы входов, благоволение и штрафы типов.
     creature_spawn: creature_spawn::CreatureSpawnState,
@@ -1129,6 +1132,7 @@ impl World {
             graveyard_decompose: BTreeMap::new(),
             fog: None,
             wooden_bridge_decay: BTreeMap::new(),
+            flash_controls: Vec::new(),
             creature_spawn: creature_spawn::CreatureSpawnState::default(),
             dummy_recoils: BTreeMap::new(),
             manufactures: BTreeMap::new(),

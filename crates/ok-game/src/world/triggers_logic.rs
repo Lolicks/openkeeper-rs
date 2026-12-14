@@ -1965,10 +1965,29 @@ impl TriggerControl {
                     if let Some((_, points)) =
                         action_point_context(world, data_u32(&data, "actionPointId"))
                     {
-                        let flashing = data_u32(&data, "available") != 0;
-                        for (x, y) in points {
-                            if let Some(tile) = world.tile_mut(x, y) {
-                                tile.set_flashed(flashing, player_id);
+                        let available = data_u32(&data, "available") != 0;
+                        let time = data_u32(&data, "value");
+                        if available {
+                            // `MapController.flashTiles(points, playerId, time)`:
+                            // мигание с таймером, по истечении тайлы гаснут.
+                            for &(x, y) in &points {
+                                if let Some(tile) = world.tile_mut(x, y) {
+                                    if !tile.is_flashed(player_id) {
+                                        tile.set_flashed(true, player_id);
+                                    }
+                                }
+                            }
+                            if time > 0 {
+                                world.add_flash_control(points, player_id, time as f32);
+                            }
+                        } else {
+                            // `unFlashTiles`: без таймера, только ещё мигающие.
+                            for &(x, y) in &points {
+                                if let Some(tile) = world.tile_mut(x, y) {
+                                    if tile.is_flashed(player_id) {
+                                        tile.set_flashed(false, player_id);
+                                    }
+                                }
                             }
                         }
                     }
@@ -4985,6 +5004,26 @@ mod tests {
         assert!(world.tile(0, 0).expect("tile").is_flashed(3));
         let fog = world.fog_of_war().expect("fog");
         assert!(fog.is_explored((0, 0)), "скриптовое раскрытие AP");
+    }
+
+    /// `FlashTileControl`: мигание с временем гаснет по таймеру.
+    #[test]
+    fn timed_flash_expires_after_value_seconds() {
+        let kwd = level_kwd(Vec::new(), 1);
+        let mut world = build_world(&kwd, &[3]);
+        world.add_flash_control(vec![(0, 0)], 3, 2.0);
+        if let Some(tile) = world.tile_mut(0, 0) {
+            tile.set_flashed(true, 3);
+        }
+        // 2 секунды при 30 тактах в секунду: 60 тактов, гашение на 61-м.
+        for _ in 0..59 {
+            world.tick_decay(&kwd);
+            assert!(world.tile(0, 0).expect("tile").is_flashed(3));
+        }
+        for _ in 0..5 {
+            world.tick_decay(&kwd);
+        }
+        assert!(!world.tile(0, 0).expect("tile").is_flashed(3));
     }
 
     /// `CREATE_HERO_PARTY` без action point не спавнит ничего.

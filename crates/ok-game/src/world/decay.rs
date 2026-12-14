@@ -65,6 +65,10 @@ impl World {
     /// применяется в этом же такте.
     pub(super) fn tick_decay(&mut self, kwd: &KwdFile) {
         let now = self.game_time;
+        // `FlashTileControl.updateControl`: таймер мигания тайлов идёт вместе
+        // с контролами карты в каждом такте (`MapController` наследует
+        // `Node` с контролами, jME обновляет их до логики сцены).
+        self.tick_flash_controls();
         // `decayEntities.applyChanges()` + обход в порядке EntityId: сроки
         // снимаются всем истёкшим до вызова decay() (Java снимает компонент
         // внутри цикла, но EntitySet не меняется до applyChanges).
@@ -176,6 +180,44 @@ impl World {
     /// Есть ли у тайла компонент `WoodenBridgeDecay`.
     pub fn has_wooden_bridge_decay(&self, x: u16, y: u16) -> bool {
         self.wooden_bridge_decay.contains_key(&(x, y))
+    }
+
+    /// Порт `MapController.addControl(new FlashTileControl(points, playerId,
+    /// time))`: мигание тайлов с таймером в секундах.
+    pub fn add_flash_control(&mut self, points: Vec<(u16, u16)>, player_id: u8, time: f32) {
+        self.flash_controls.push((points, player_id, time));
+    }
+
+    /// Порт `FlashTileControl.updateControl`: `time < 0` — снять мигание
+    /// (`unFlashTiles`) и убрать контроль; иначе вычесть `tpf`.
+    /// Отдельный `tpf` не нужен: такт логики уже прошёл
+    /// (`advance_logic_time`), шаг такта — 1 / `logic_ticks_per_second`.
+    fn tick_flash_controls(&mut self) {
+        if self.flash_controls.is_empty() {
+            return;
+        }
+        let tpf = 1.0 / f32::from(self.logic_ticks_per_second().max(1));
+        let mut expired = Vec::new();
+        self.flash_controls.retain_mut(|(points, player_id, time)| {
+            if *time < 0.0 {
+                expired.push((std::mem::take(points), *player_id));
+                return false;
+            }
+            *time -= tpf;
+            true
+        });
+        // `unFlashTiles`: гасит только ещё мигающие тайлы; тайла за картой
+        // нет (`getMapData().getTile(point)` вернул бы null) — пропуск.
+        for (points, player_id) in expired {
+            for (x, y) in points {
+                let Some(tile) = self.tile_mut(x, y) else {
+                    continue;
+                };
+                if tile.is_flashed(player_id) {
+                    tile.set_flashed(false, player_id);
+                }
+            }
+        }
     }
 }
 
