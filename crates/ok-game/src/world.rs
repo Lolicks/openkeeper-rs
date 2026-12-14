@@ -63,7 +63,7 @@ pub use manufacture::{
 mod training;
 pub use training::TrainWork;
 mod decay;
-pub use decay::OBJECT_TIME_TO_LIVE;
+pub use decay::{FlashControl, OBJECT_TIME_TO_LIVE};
 mod slap;
 pub use health::CreatureRecuperating;
 pub use hatchery::{Chicken, ChickenState, Hatchery};
@@ -930,7 +930,7 @@ pub struct World {
     wooden_bridge_decay: BTreeMap<(u16, u16), f64>,
     /// Порт контролов `FlashTileControl` карты: тайлы, игрок и остаток
     /// времени мигания. По истечении тайлы гаснут (`unFlashTiles`).
-    flash_controls: Vec<(Vec<(u16, u16)>, u8, f32)>,
+    flash_controls: Vec<FlashControl>,
     /// Состояние `CreatureSpawnSystem` и выбора порталов
     /// (`PortalCreatureChoice`): часы входов, благоволение и штрафы типов.
     creature_spawn: creature_spawn::CreatureSpawnState,

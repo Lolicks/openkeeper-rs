@@ -37,6 +37,15 @@ use super::{World, WorldObjectId};
 /// .addNoRoomDecay`).
 pub const OBJECT_TIME_TO_LIVE: f64 = 60.0;
 
+/// Порт контрола `FlashTileControl`: тайлы, игрок и остаток времени
+/// мигания в секундах.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlashControl {
+    pub points: Vec<(u16, u16)>,
+    pub player_id: u8,
+    pub time: f32,
+}
+
 impl World {
     /// Порт `entityData.setComponent(entity, new Decay(...))`: срок распада
     /// объекта мира. Повторный вызов заменяет прежний срок (как `setComponent`).
@@ -185,7 +194,11 @@ impl World {
     /// Порт `MapController.addControl(new FlashTileControl(points, playerId,
     /// time))`: мигание тайлов с таймером в секундах.
     pub fn add_flash_control(&mut self, points: Vec<(u16, u16)>, player_id: u8, time: f32) {
-        self.flash_controls.push((points, player_id, time));
+        self.flash_controls.push(FlashControl {
+            points,
+            player_id,
+            time,
+        });
     }
 
     /// Порт `FlashTileControl.updateControl`: `time < 0` — снять мигание
@@ -198,12 +211,15 @@ impl World {
         }
         let tpf = 1.0 / f32::from(self.logic_ticks_per_second().max(1));
         let mut expired = Vec::new();
-        self.flash_controls.retain_mut(|(points, player_id, time)| {
-            if *time < 0.0 {
-                expired.push((std::mem::take(points), *player_id));
+        self.flash_controls.retain_mut(|control| {
+            if control.time < 0.0 {
+                expired.push((
+                    std::mem::take(&mut control.points),
+                    control.player_id,
+                ));
                 return false;
             }
-            *time -= tpf;
+            control.time -= tpf;
             true
         });
         // `unFlashTiles`: гасит только ещё мигающие тайлы; тайла за картой
