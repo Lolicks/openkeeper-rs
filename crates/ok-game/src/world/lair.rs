@@ -681,6 +681,7 @@ impl World {
                 lair.beds.remove(&tile);
                 lair.used_capacity -= 1;
                 self.objects[bed.0] = None;
+                self.hidden_objects.remove(&bed);
                 return;
             }
         }
