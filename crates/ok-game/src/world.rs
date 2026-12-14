@@ -817,7 +817,6 @@ pub struct World {
     pub rooms: Vec<RoomInstance>,
     objects: Vec<Option<WorldObject>>,
     loose_gold: BTreeMap<crate::navigation::Point, Vec<WorldObjectId>>,
-    loose_gold_max: None,
     gold_lookup_limit: usize,
     libraries: BTreeMap<u32, LibraryStorage>,
     doors: doors::WorldDoors,

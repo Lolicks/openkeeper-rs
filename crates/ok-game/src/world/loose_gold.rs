@@ -9,7 +9,7 @@ use crate::keeper::KEEPER1_ID;
 use crate::movement::position_tile;
 use crate::navigation::{JavaRandom, Point};
 use crate::world::library::LibraryItem;
-use crate::world::possessed::TILE_WIDTH;
+use super::possessed::TILE_WIDTH;
 
 const OBJECT_GOLD_ID: u8 = 1;
 
