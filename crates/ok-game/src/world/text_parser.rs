@@ -328,6 +328,46 @@ pub fn object_tooltip_text_id(object_id: u8, gold_type: bool, tooltip_string_id:
     (tooltip_string_id != 0).then_some(tooltip_string_id)
 }
 
+/// Результат `DoorViewControl`/`TrapViewControl.getTooltip`: id текста или
+/// строка с параметром имени (`"%" + ENTITY_NAME.getId()`, id 68), которую
+/// подставляет парсер двери/ловушки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TooltipText {
+    Id(u16),
+    EntityName,
+}
+
+/// `DoorViewControl.getTooltip`: чертёж (2512), чужая дверь (имя),
+/// баррикада (2536) или обычная дверь (2532).
+#[allow(dead_code)] // См. [`creature_tooltip_text_id`].
+pub fn door_tooltip_text(blueprint: bool, is_owner: bool, is_barricade: bool) -> TooltipText {
+    TooltipText::Id(if blueprint {
+        2512
+    } else if !is_owner {
+        // `%68`: имя сущности подставляет `DoorTextParser`.
+        return TooltipText::EntityName;
+    } else if is_barricade {
+        2536
+    } else {
+        2532
+    })
+}
+
+/// `TrapViewControl.getTooltip`: чертёж (2512), чужая ловушка (имя), пост
+/// охраны (2538) или обычная ловушка (2527).
+#[allow(dead_code)] // См. [`creature_tooltip_text_id`].
+pub fn trap_tooltip_text(blueprint: bool, is_owner: bool, is_guard_post: bool) -> TooltipText {
+    TooltipText::Id(if blueprint {
+        2512
+    } else if !is_owner {
+        return TooltipText::EntityName;
+    } else if is_guard_post {
+        2538
+    } else {
+        2527
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

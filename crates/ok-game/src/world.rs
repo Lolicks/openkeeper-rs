@@ -31,8 +31,9 @@ mod room_build;
 pub use room_build::{RoomSelection, RoomSelectionKind};
 mod text_parser;
 pub use text_parser::{
-    creature_activity_text_id, creature_task_text_id, map_tile_tooltip_text_id,
-    parse_map_tile_text, parse_room_text, CreatureTaskKind, RoomCapacities, RoomText,
+    creature_activity_text_id, creature_task_text_id, door_tooltip_text,
+    map_tile_tooltip_text_id, parse_map_tile_text, parse_room_text, trap_tooltip_text,
+    CreatureTaskKind, RoomCapacities, RoomText, TooltipText,
 };
 pub use events::{
     GameEvent, GameEventEntity, GameEventType, GameEventListener, GameEventListenerRef,
