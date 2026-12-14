@@ -1397,7 +1397,7 @@ mod tests {
     fn selling_part_of_lair_reattaches_bed_to_surviving_room() {
         const LAIR_TERRAIN_2: u8 = LAIR_TERRAIN + 1;
         const SOLD_TILE: (u16, u16) = (2, 2);
-        const SURVIVING_TILE: (u16, 3);
+        const SURVIVING_TILE: (u16, u16) = (3, 2);
         // Левая колонка Логова продаётся, правая остаётся: два инстанса
         // одного типа комнаты рядом.
         let layout = |x: u16, y: u16| {

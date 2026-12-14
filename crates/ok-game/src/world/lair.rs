@@ -102,6 +102,18 @@ impl Lair {
             self.used_capacity += 1;
         }
     }
+
+    /// `reattachLairs`: кровать снимается со старого тайла и вешается на
+    /// новый (уже проверено, что он свободен).
+    pub(super) fn move_bed(&mut self, bed: WorldObjectId, to: Point) {
+        if let Some(tile) = self.beds.iter().find_map(|(&tile, &b)| (b == bed).then_some(tile)) {
+            self.beds.remove(&tile);
+            self.used_capacity = self.used_capacity.saturating_sub(1);
+        }
+        if self.beds.insert(to, bed).is_none() {
+            self.used_capacity += 1;
+        }
+    }
 }
 
 /// Перенесённые задачи логова и сна.

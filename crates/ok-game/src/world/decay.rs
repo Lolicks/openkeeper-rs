@@ -607,14 +607,7 @@ impl World {
                         object.owner_id = owner;
                     }
                     if let Some(lair) = self.lairs.get_mut(&room) {
-                        if let Some(tile) =
-                            lair.beds.iter().find_map(|(&tile, &b)| (b == bed).then_some(tile))
-                        {
-                            lair.beds.remove(&tile);
-                            lair.used_capacity = lair.used_capacity.saturating_sub(1);
-                        }
-                        lair.beds.insert((x, y), bed);
-                        lair.used_capacity += 1;
+                        lair.move_bed(bed, (x, y));
                     }
                 }
                 None => self.remove_lair_object(kwd, bed),
