@@ -2575,6 +2575,8 @@ impl World {
                 hearts.push(tile);
             }
         }
+        // `heartDistance` сравнивается беззнаково (`compareUnsigned`),
+        // поэтому Сердце с меньшим y может считаться дальним.
         hearts.sort_by_key(|&heart| {
             let dx = i32::from(heart.0) - i32::from(from.0);
             let dy = i32::from(heart.1) - i32::from(from.1);
