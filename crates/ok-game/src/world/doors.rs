@@ -801,7 +801,7 @@ mod tests {
     /// locked и время начала open/close-анимации.
     #[test]
     fn door_opens_for_owner_creature_and_closes_when_it_leaves() {
-        let (_kwd, mut world, id) = door_world_with_creature(PLAYER, (2, 1));
+        let (kwd, mut world, id) = door_world_with_creature(PLAYER, (2, 1));
         assert_eq!(
             world.door_view(id),
             Some(DoorViewState {
@@ -831,7 +831,7 @@ mod tests {
 
     #[test]
     fn door_stays_closed_for_foreign_creature() {
-        let (_kwd, mut world, id) = door_world_with_creature(4, (2, 1));
+        let (kwd, mut world, id) = door_world_with_creature(4, (2, 1));
         advance_doors(&mut world, &kwd, 1.0);
         let door = world.door(id).unwrap();
         assert!(!door.open);
@@ -840,7 +840,7 @@ mod tests {
 
     #[test]
     fn auto_open_skips_locked_and_blueprint_doors() {
-        let (_kwd, mut world, id) = door_world_with_creature(PLAYER, (2, 1));
+        let (kwd, mut world, id) = door_world_with_creature(PLAYER, (2, 1));
         assert!(world.toggle_door_lock(id, PLAYER));
         advance_doors(&mut world, &kwd, 1.0);
         assert!(!world.door(id).unwrap().open);
@@ -857,7 +857,7 @@ mod tests {
     /// отпирание сохраняет open; следующая проверка вида снова открывает.
     #[test]
     fn lock_closes_open_door_and_unlock_waits_for_owner() {
-        let (_kwd, mut world, id) = door_world_with_creature(PLAYER, (2, 1));
+        let (kwd, mut world, id) = door_world_with_creature(PLAYER, (2, 1));
         advance_doors(&mut world, &kwd, 1.0);
         assert!(world.door(id).unwrap().open);
 
@@ -884,7 +884,7 @@ mod tests {
     /// (`interactable`) и не недееспособная дверь (`Health` есть).
     #[test]
     fn toggle_lock_checks_owner_interaction_and_health() {
-        let (_kwd, mut world, id) = door_world_with_creature(PLAYER, (0, 0));
+        let (kwd, mut world, id) = door_world_with_creature(PLAYER, (0, 0));
         assert!(!world.toggle_door_lock(id, 4), "чужая дверь");
         assert!(!world.door(id).unwrap().locked);
 

@@ -721,7 +721,6 @@ impl World {
         if let Some(creature) = self.creatures.get(id.0) {
             let event = GameEvent::new(GameEventType::CreatureDie)
                 .about_creature(id, creature.creature_id, creature.pose.position);
-            self.emit_game_event(event);
             // `PlayerEntityViewState`: при переходе в `DEATH_POSE` эффект
             // смерти типа (0 — по умолчанию лужа крови 129).
             const DEFAULT_DEATH_EFFECT_ID: u16 = 129;
@@ -733,6 +732,7 @@ impl World {
                 .map(|definition| definition.death_effect_id)
                 .unwrap_or(0);
             let effect = if effect == 0 { DEFAULT_DEATH_EFFECT_ID } else { effect };
+            self.emit_game_event(event);
             self.emit_generated_effect(effect, [x, super::FLOOR_HEIGHT, z], 0.0);
         }
         // Место в Тюрьме освобождается сразу при смерти; пытаемое же
