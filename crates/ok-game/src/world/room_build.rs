@@ -188,9 +188,16 @@ impl World {
     }
 
     /// `TaskManager.resetCreatures(playerId)` по завершении выбора комнаты:
-    /// существ игрока без сознания задач сбрасывают в `IDLE`, если они
-    /// стоят (`IDLE`: не рабочий или не стоит) или это не рабочий в `WORK`,
-    /// идущий к комнате задачи (`isWalkingToJobRoom`).
+    /// существа игрока сбрасывают задачи в `IDLE`, если они стоят в `IDLE`
+    /// (не рабочий или без пути) или это не рабочий в `WORK`, идущий к
+    /// комнате задачи (`isWalkingToJobRoom`). Существа в бою, еде, сне и
+    /// прочих состояниях не трогаются.
+    ///
+    /// `stopCreature` в Java снимает только `Navigation`. В порте
+    /// безработный рабочий получает новую задачу из очереди только по
+    /// `worker_lost_task` (так `IDLE` замечает снятую задачу), а `exit_state`
+    /// для `WORK` очищает задачи; поэтому флаг ставится, если у существа
+    /// была задача.
     fn reset_creatures(&mut self, player_id: u8) {
         let time = self.game_time;
         for index in 0..self.creatures.len() {
@@ -207,8 +214,15 @@ impl World {
                     && Self::walks_to_job_room(self, index)
             };
             if reset {
+                // `changeState(IDLE)`: `exit` прежнего состояния (у WORK
+                // снимает задачи), `enter` нового в порте отложен до такта
+                // безработных; флаг заставляет его искать работу.
+                let had_work = self.creatures[index].ai_state == Some(AiState::Work);
                 self.creatures[index].stop_navigation();
                 self.creatures[index].exit_state();
+                if had_work {
+                    self.creatures[index].worker_lost_task = true;
+                }
                 self.creatures[index].ai_state = Some(AiState::Idle);
                 self.creatures[index].state_started_at = time;
             }
