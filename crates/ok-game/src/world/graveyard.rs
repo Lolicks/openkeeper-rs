@@ -176,6 +176,8 @@ impl World {
     /// первыми не регистрируются повторно.
     fn graveyard_corpses(&self, kwd: &KwdFile) -> HashMap<WorldCreatureId, StoredCorpse> {
         let mut registered: HashMap<WorldCreatureId, StoredCorpse> = HashMap::new();
+        let mut occupied: HashSet<(u32, (u16, u16))> = HashSet::new();
+        let mut counts: HashMap<u32, i32> = HashMap::new();
         for (index, creature) in self.creatures.iter().enumerate() {
             if creature.removed
                 || creature.condition != CreatureCondition::Dead
@@ -192,9 +194,20 @@ impl World {
             let Some(room) = self.rooms.get(room_index as usize) else {
                 continue;
             };
-            if !is_graveyard_room(kwd, room) || !self.is_graveyard_spot(room, tile) {
+            // `RoomCorpseControl.addItem`: тайл из `getCoordinates`, свободный
+            // (одно тело на тайл) и вместимость не исчерпана.
+            if !is_graveyard_room(kwd, room)
+                || !self.is_graveyard_spot(room, tile)
+                || occupied.contains(&(room_index, tile))
+            {
                 continue;
             }
+            let count = counts.entry(room_index).or_insert(0);
+            if *count >= self.corpse_capacity_for_room(room) {
+                continue;
+            }
+            *count += 1;
+            occupied.insert((room_index, tile));
             registered.insert(
                 WorldCreatureId(index),
                 StoredCorpse {
@@ -966,9 +979,9 @@ mod tests {
         assert!(!world.stored_corpses.contains_key(&ids[3]), "тело не на внутреннем тайле");
     }
 
-    /// Ёмкость ограничивает регистрацию: четвёртое тело на свободном
-    /// внутреннем тайле Кладбища 4×4 (оценка вместимости 4 − 16/10 = 3)
-    /// не регистрируется.
+    /// Ёмкость ограничивает регистрацию: Кладбище 4×4 после расстановки
+    /// склепов хранит 4 окружённых тайла − 1 склеп = 3 тела; четвёртое
+    /// (на склепе) не регистрируется.
     #[test]
     fn registration_stops_at_capacity() {
         let grave: Vec<(u16, u16)> =
@@ -985,9 +998,19 @@ mod tests {
             ],
             5.0,
         );
+        world.construct_one_graveyard_crypts(&kwd, 0);
+        let crypts = crypt_tiles_in_world(&world);
+        assert_eq!(crypts.len(), 1, "16 / 10 склепов");
         world.tick_graveyard(&kwd);
-        assert_eq!(world.stored_corpses.len(), 3);
-        assert!(!world.stored_corpses.contains_key(&WorldCreatureId(3)));
+        assert_eq!(world.stored_corpses.len(), 3, "вместимость 4 − 1 склеп");
+        let on_crypt = world
+            .creatures()
+            .find(|(_, creature)| {
+                crate::movement::position_tile(creature.pose.position) == Some(crypts[0])
+            })
+            .map(|(id, _)| id)
+            .expect("тело на тайле склепа");
+        assert!(!world.stored_corpses.contains_key(&on_crypt), "тело на склепе");
     }
 
     /// Мебель пола на выбранном тайле склепа убирается перед
