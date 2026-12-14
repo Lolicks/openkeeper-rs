@@ -1507,6 +1507,8 @@ impl World {
             return DropRoomEffect::None;
         };
         // Порт `roomController instanceof TempleController && isSacrificePool`.
+        // `TempleController.isSacrificePool` — именно `insideCoordinates`
+        // (окружённые со всех сторон тайлы), а не вся комната.
         if definition.name.eq_ignore_ascii_case("Temple")
             && room.inside_coordinates().contains(&tile)
         {
