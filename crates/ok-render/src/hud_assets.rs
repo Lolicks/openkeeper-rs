@@ -500,7 +500,7 @@ fn tab_item_index_at(area: [f32; 4], count: usize, x: f32, y: f32) -> Option<usi
     let rows = 2usize.min(count.div_ceil(per_row).max(1));
     let row_height = tab_row_height(area);
     let row = (((y - area[1]) / row_height) as usize).min(rows - 1);
-    let column = (((x - area[0]) / (tab_row_height(area) + TAB_ICON_MARGIN)) as usize);
+    let column = ((x - area[0]) / (tab_row_height(area) + TAB_ICON_MARGIN)) as usize;
     let index = row * per_row + column;
     (index < count).then_some(index)
 }
