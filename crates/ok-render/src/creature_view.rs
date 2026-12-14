@@ -21,6 +21,8 @@ use ok_game::World;
 use crate::mesh_cache::{AnimationInfo, MeshCache, MeshData};
 
 const CLIP_FPS: f32 = 30.0;
+/// `FootstepSounds.FRAME_DURATION`: отметки шагов заданы в кадрах по 30 fps.
+const FRAME_DURATION: f64 = 1.0 / 30.0;
 /// Допуск «существо ещё в воздухе» (мировые единицы; тайл = 1).
 const FLOOR_EPSILON: f32 = 0.01;
 
@@ -197,18 +199,20 @@ impl CreatureViews {
             return None;
         }
         let current = view.clip_time;
-        let length = animation_seconds(kwd, creature.creature_id, view.animation) * CLIP_FPS;
+        // Длина анимации в секундах (`action.getLength()` в Java).
+        let length = animation_seconds(kwd, creature.creature_id, view.animation);
         if length <= 0.0 || current == previous {
             return None;
         }
         let delta = current - previous;
+        // Отметки заданы в кадрах, время клипа — в секундах: кадр длины
+        // анимации (`FRAME_DURATION` в `FootstepSounds`).
         let crossed = |from: f64, to: f64| {
             marks.iter().any(|&mark| {
-                let time = f64::from(mark);
+                let time = f64::from(mark) * FRAME_DURATION;
                 time > from && time <= to
             })
         };
-        const FRAME_DURATION: f64 = 1.0 / 30.0;
         if (delta as f32).abs() < length / 2.0 {
             // Обычное движение, вперёд и назад.
             return crossed(previous.min(current), previous.max(current)).then_some(Footstep::A);
