@@ -66,17 +66,6 @@ fn crypt_count(tile_count: usize) -> usize {
     tile_count / TILES_PER_CRYPT
 }
 
-/// Оценка вместимости до расстановки склепов (комнаты, загруженные до
-/// вызова `construct_one_graveyard_crypts`): окружённые тайлы минус
-/// оценка `tileCount / TILES_PER_CRYPT`. После расстановки фактическую
-/// вместимость считает `World::corpse_capacity_for_room`; этот запасной
-/// вариант также использует назначение тел в `dig_work`.
-pub(super) fn corpse_capacity(room: &RoomInstance) -> i32 {
-    let accessible = room.inside_coordinates().len() as i32;
-    let crypts = crypt_count(room.coordinates.len()) as i32;
-    accessible.saturating_sub(crypts).max(0)
-}
-
 /// Порт `GraveyardController.isCryptTile`: сам тайл и все восемь соседей —
 /// тайлы комнаты, и ни один из них не занят уже выбранным склепом.
 fn is_crypt_tile(matrix: &RoomMatrix, crypts: &[(i32, i32)], x: i32, y: i32) -> bool {
@@ -880,7 +869,6 @@ mod tests {
             (0..5).flat_map(|y| (0..5).map(move |x| (x, y))).collect();
         let (kwd, mut world) = fixture(5, 5, &grave, vec![], 5.0);
         let room = world.rooms[0].clone();
-        assert_eq!(corpse_capacity(&room), 7, "оценка: 9 окружённых - 25/10");
         assert_eq!(
             world.corpse_capacity_for_room(&room),
             9,
