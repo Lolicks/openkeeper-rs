@@ -331,8 +331,26 @@ fn sounds_for(event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
         GameEventType::PrisonSkeletonRisen => {
             sounds.push(EventSound::Speech(MENTOR_PRISN004));
         }
-        // `addMeleeHit`: грант атакующего (без impact-слоёв).
-        GameEventType::MeleeHit | GameEventType::CreatureHurt => {
+        // `addMeleeHit`: импакт оружия по материалу жертвы (если у типа атаки
+        // есть категория оружия) и всегда грант атакующего.
+        GameEventType::MeleeHit => {
+            let attacker = event
+                .subject_kind
+                .filter(|&kind| kind == ThingFlag::Creature)
+                .and_then(|_| i16::try_from(event.subject_id).ok())
+                .and_then(|id| kwd.creatures.as_ref()?.get(&id));
+            if let Some(attacker) = attacker {
+                let weapon = weapon_category(attacker.melee_attack_type);
+                if let Some(weapon) = weapon {
+                    let impact = melee_impact(event.target_material);
+                    if impact >= 0 {
+                        add(&mut sounds, Some(weapon.to_string()), impact as u32, position);
+                    }
+                    add(&mut sounds, Some(attacker.sound_category.clone()), CREATURE_HIT, position);
+                }
+            }
+        }
+        GameEventType::CreatureHurt => {
             add(&mut sounds, subject, CREATURE_HIT, position);
         }
         GameEventType::CreatureDie => {
@@ -418,6 +436,33 @@ fn sounds_for(event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
         _ => {}
     }
     sounds
+}
+
+/// `CombatSounds.getWeaponCategory`: глобальная категория оружия по типу
+/// ближней атаки; `None` у атак без оружия (файербол волшебника).
+fn weapon_category(attack_type: u8) -> Option<&'static str> {
+    match attack_type {
+        // MELEE_BLADE, MELEE_BLUNT, MELEE_BODY, MELEE_SCYTHE.
+        1 => Some("WEAPON_METAL"),
+        2 => Some("WEAPON_WOOD"),
+        3 => Some("WEAPON_FLESH"),
+        15 => Some("WEAPON_SCYTHE"),
+        _ => None,
+    }
+}
+
+/// `CombatSounds.getMeleeImpactEvent`: импакт по материалу жертвы, -1 без
+/// звука.
+fn melee_impact(material: Option<Material>) -> i32 {
+    match material? {
+        Material::Flesh => 0x114,
+        Material::Rock => 0x1BC,
+        Material::Wood => 0x113,
+        Material::Metal1 => 0x1BB,
+        Material::Metal2 | Material::Glass => 0x112,
+        Material::Magic => 0x1BD,
+        _ => -1,
+    }
 }
 
 /// `GameEventSounds.add`: пустая/отсутствующая категория — звука нет.
