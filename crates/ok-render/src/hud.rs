@@ -1640,6 +1640,28 @@ fn room_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
     items
 }
 
+/// Иконки вкладки существ (для `refresh_hud_items`).
+pub fn creature_items_for(creatures: &HudCreatures) -> Vec<HudTabItem> {
+    creature_items(creatures)
+}
+
+/// Иконки вкладки комнат (для `refresh_hud_items`).
+pub fn room_items_for(kwd: &KwdFile, world: &World, player_id: u8) -> Vec<HudTabItem> {
+    world.keeper(player_id).map_or_else(Vec::new, |keeper| room_items(kwd, keeper))
+}
+
+/// Иконки вкладки заклинаний.
+pub fn spell_items_for(world: &World, kwd: &KwdFile, player_id: u8) -> Vec<HudTabItem> {
+    world
+        .keeper(player_id)
+        .map_or_else(Vec::new, |keeper| spell_items(world, kwd, keeper, player_id))
+}
+
+/// Иконки вкладки мастерской (двери и ловушки).
+pub fn workshop_items_for(kwd: &KwdFile, world: &World, player_id: u8) -> Vec<HudTabItem> {
+    world.keeper(player_id).map_or_else(Vec::new, |keeper| workshop_items(kwd, keeper))
+}
+
 /// Порт `populateSpellTab` + `createSpellIcon`.
 fn spell_items(world: &World, kwd: &KwdFile, keeper: &Keeper, player_id: u8) -> Vec<HudTabItem> {
     let mut items = Vec::new();

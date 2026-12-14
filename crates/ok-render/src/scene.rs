@@ -27,7 +27,7 @@ use crate::d3d9::CursorDraw;
 use crate::deform::{self, DeformPins, Deformer, TileShape};
 use crate::effects::{EffectCatalog, EffectSystem, NEUTRAL_PLAYER_ID};
 use crate::game_sound::GameSoundPlayer;
-use crate::hud::HudValues;
+use crate::hud::{HudTab, HudValues};
 use crate::hud_assets::{HudAction, HudAssets, HudUiState};
 use crate::mesh_cache::{MeshCache, MeshData, MeshGroup};
 use crate::messages::{LevelTexts, MessageBox, MessageType, SystemMessage, MESSAGE_LIFETIME_MS};
@@ -4640,11 +4640,11 @@ impl App {
         let Some(cursor) = self.cursor else {
             return false;
         };
-        let Some(action) = self
-            .hud_assets
-            .as_ref()
-            .and_then(|assets| assets.hit(cursor.x as f32, cursor.y as f32))
-        else {
+        let items = self.hud_state.active_items.clone();
+        let active_tab = self.hud_state.active_tab;
+        let Some(action) = self.hud_assets.as_ref().and_then(|assets| {
+            assets.hit_with_items(cursor.x as f32, cursor.y as f32, items.as_deref(), active_tab)
+        }) else {
             return false;
         };
         match action {
@@ -4680,8 +4680,45 @@ impl App {
             HudAction::Query => {
                 log::debug!("HUD: Query (полноэкранная карта не перенесена)");
             }
+            // `select(type, id)` из `PlayerScreenController`: режим руки.
+            HudAction::Item(tab, id) => {
+                let kind = match tab {
+                    HudTab::Rooms => InteractionKind::Room,
+                    HudTab::Spells => InteractionKind::Spell,
+                    HudTab::Workshop => {
+                        // Мастерская: двери и ловушки различаются по id.
+                        if self
+                            .kwd
+                            .doors
+                            .as_ref()
+                            .is_some_and(|doors| doors.contains_key(&(id as u8)))
+                        {
+                            InteractionKind::Door
+                        } else {
+                            InteractionKind::Trap
+                        }
+                    }
+                    HudTab::Creatures => InteractionKind::None,
+                };
+                self.interaction_kind = kind;
+                self.interaction_item = i32::from(id);
+                self.hud_state.selected = Some(action);
+            }
         }
         true
+    }
+
+    /// Пересобрать иконки активной вкладки из мира (`populateRoomTab` и др.).
+    fn refresh_hud_items(&mut self) {
+        let Some(world) = self.world.as_ref() else { return };
+        if let Some(values) = crate::hud::HudValues::from_world(world, &self.kwd, LOCAL_PLAYER) {
+            self.hud_state.active_items = Some(match self.hud_state.active_tab {
+                HudTab::Creatures => crate::hud::creature_items_for(&values.creatures),
+                HudTab::Rooms => crate::hud::room_items_for(&self.kwd, world, LOCAL_PLAYER),
+                HudTab::Spells => crate::hud::spell_items_for(world, &self.kwd, LOCAL_PLAYER),
+                HudTab::Workshop => crate::hud::workshop_items_for(&self.kwd, world, LOCAL_PLAYER),
+            });
+        }
     }
 
     /// Порт `PlayerCameraState`: слушатель — позиция камеры, а при взгляде
@@ -4746,6 +4783,7 @@ impl App {
     }
 
     fn rebuild_scene(&mut self) {
+        self.refresh_hud_items();
         if let Some(world) = &self.world {
             let phase = self.heart_construction.visibility_phase();
             // Статика строится один раз (и при смене фазы сердца), динамика —

@@ -79,7 +79,7 @@ fn collect_raw_texture_names(node: &ok_ui::xml::XmlNode, out: &mut Vec<String>) 
 }
 
 /// Видимость подвижных частей HUD (порт правил `PlayerScreenController`).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct HudUiState {
     /// Порт `toggleObjective`: панель скрыта, пока её не открыли.
     pub objective_visible: bool,
@@ -103,6 +103,10 @@ pub struct HudUiState {
     pub minimap_live: bool,
     /// Миникарта не в fit-режиме — кнопка `mapbf-03` в selected-кадре.
     pub minimap_zoomed: bool,
+    /// Иконки активной вкладки (`populateRoomTab`/`populateSpellTab`/...).
+    pub active_items: Option<Vec<crate::hud::HudTabItem>>,
+    /// Иконка вкладки под курсором (кадр `selected-*`).
+    pub hovered_item: Option<i16>,
 }
 
 /// Действие HUD, которое вернул `Screen::hit` (строки `interact`/id из
@@ -122,6 +126,9 @@ pub enum HudAction {
     TogglePanel,
     /// `mt-objective`; `toggleObjective()`.
     Objective,
+    /// Иконка вкладки (`select(type, id)`): комната, заклинание, существо,
+    /// дверь или ловушка.
+    Item(HudTab, i16),
 }
 
 impl HudAction {
@@ -312,6 +319,21 @@ impl HudAssets {
             }
         }
 
+        // Иконки вкладки (`createIcon`: комната, заклинание, существо,
+        // дверь, ловушка) в сетке `CustomTabGroupControl`. Клик по иконке
+        // в Java вызывает `select(type, id)`.
+        if let Some(items) = state.active_items.as_ref() {
+            let content_id = match state.active_tab {
+                HudTab::Creatures => "tab-creature-content",
+                HudTab::Rooms => "tab-room-content",
+                HudTab::Spells => "tab-spell-content",
+                HudTab::Workshop => "tab-workshop-content",
+            };
+            if let Some(area) = screen.rect(content_id) {
+                draw_tab_items(&mut commands, area, items, &self.available, state.hovered_item);
+            }
+        }
+
         // Кнопки по углам карты (`mapbf-*`): hit-действия остаются в
         // `HudAssets::hit`, это только визуальные кадры (`onHover`/`select`
         // в XML — `selected-*`). В Nifty базовый кадр не рисуется вовсе: в
@@ -379,6 +401,18 @@ impl HudAssets {
     /// Действие HUD под точкой экрана (после последней раскладки в
     /// [`HudAssets::commands`]); `None` — не HUD или fallback на старый HUD.
     pub fn hit(&self, x: f32, y: f32) -> Option<HudAction> {
+        self.hit_with_items(x, y, None, HudTab::Creatures)
+    }
+
+    /// Как [`HudAssets::hit`], но с иконками активной вкладки: клик по иконке
+    /// даёт [`HudAction::Item`].
+    pub fn hit_with_items(
+        &self,
+        x: f32,
+        y: f32,
+        state_items: Option<&[crate::hud::HudTabItem]>,
+        active_tab: HudTab,
+    ) -> Option<HudAction> {
         let screen = self.document.screen("hud")?;
         if let Some(hit) = screen.hit(x, y) {
             if let Some(action) = HudAction::from_hit(&hit) {
@@ -395,6 +429,20 @@ impl HudAssets {
                     && y <= rect[1] + rect[3];
                 if contains {
                     return Some(HudAction::Tab(tab));
+                }
+            }
+        }
+        // Иконки вкладки: прямоугольник контента и сетка потока.
+        if let Some(items) = state_items {
+            let content_id = match active_tab {
+                HudTab::Creatures => "tab-creature-content",
+                HudTab::Rooms => "tab-room-content",
+                HudTab::Spells => "tab-spell-content",
+                HudTab::Workshop => "tab-workshop-content",
+            };
+            if let Some(area) = screen.rect(content_id) {
+                if let Some(index) = tab_item_index_at(area, items.len(), x, y) {
+                    return Some(HudAction::Item(active_tab, items[index].id));
                 }
             }
         }
@@ -425,6 +473,91 @@ impl HudAssets {
             && x <= sell[0] + sell[2]
             && y <= sell[1] + sell[3];
         contains.then_some(HudAction::Sell)
+    }
+}
+
+/// Размер иконки вкладки в XML (`guiIcon`: 64px) и отступ `CustomScroll`.
+const TAB_ICON_SIZE: f32 = 64.0;
+const TAB_ICON_MARGIN: f32 = 4.0;
+/// Высота иконки, растянутой на ряд: `content.getHeight() / rows.size()`.
+fn tab_row_height(area: [f32; 4]) -> f32 {
+    area[3] / 2.0
+}
+/// Сколько иконок помещается в ряд при растяжении по высоте ряда.
+fn tab_icons_per_row(area: [f32; 4]) -> usize {
+    let height = tab_row_height(area);
+    let width = height; // квадратная иконка 64x64, пропорции сохранены
+    ((area[2] / (width + TAB_ICON_MARGIN)).floor() as usize).max(1)
+}
+
+/// Индекс иконки под точкой: ряды заполняются по `CustomScroll` (не больше
+/// двух рядов, потом второй ряд).
+fn tab_item_index_at(area: [f32; 4], count: usize, x: f32, y: f32) -> Option<usize> {
+    if x < area[0] || y < area[1] || x > area[0] + area[2] || y > area[1] + area[3] {
+        return None;
+    }
+    let per_row = tab_icons_per_row(area);
+    let rows = 2usize.min(count.div_ceil(per_row).max(1));
+    let row_height = tab_row_height(area);
+    let row = (((y - area[1]) / row_height) as usize).min(rows - 1);
+    let column = (((x - area[0]) / (tab_row_height(area) + TAB_ICON_MARGIN)) as usize);
+    let index = row * per_row + column;
+    (index < count).then_some(index)
+}
+
+/// Иконки вкладки: `GuiIconControl` (64px картинка `room_<id>.png`,
+/// Путь к заглушке иконки неизученной комнаты и к самой иконке.
+fn draw_tab_items(
+    commands: &mut Vec<DrawCommand>,
+    area: [f32; 4],
+    items: &[crate::hud::HudTabItem],
+    available: &std::collections::HashSet<String>,
+    hovered: Option<i16>,
+) {
+    let per_row = tab_icons_per_row(area);
+    let height = tab_row_height(area);
+    for (index, item) in items.iter().enumerate() {
+        let row = index / per_row;
+        if row >= 2 {
+            break;
+        }
+        let column = index % per_row;
+        let x = area[0] + column as f32 * (height + TAB_ICON_MARGIN);
+        let y = area[1] + row as f32 * height;
+        let texture = item.icon.as_deref().unwrap_or(r"gui
+ooms	ba");
+        let texture = texture.replace('\\', "/");
+        if !available.contains(&texture) {
+            continue;
+        }
+        commands.push(DrawCommand {
+            rect: [x, y, height, height],
+            kind: DrawKind::Image {
+                texture,
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: 0xFFFF_FFFF,
+            },
+        });
+        // Наведение/выбор: выделенный кадр `selected-<type>.png` поверх.
+        if hovered == Some(item.id) {
+            let selected = format!("Textures/GUI/Icons/selected-{}.png", match item.kind {
+                crate::hud::HudItemKind::Room => "room",
+                crate::hud::HudItemKind::Spell => "spell",
+                crate::hud::HudItemKind::Creature => "creature",
+                crate::hud::HudItemKind::Door => "door",
+                crate::hud::HudItemKind::Trap => "trap",
+            });
+            if available.contains(&selected) {
+                commands.push(DrawCommand {
+                    rect: [x, y, height, height],
+                    kind: DrawKind::Image {
+                        texture: selected,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: 0xFFFF_FFFF,
+                    },
+                });
+            }
+        }
     }
 }
 
