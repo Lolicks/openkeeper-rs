@@ -12,7 +12,7 @@
 //! декодируется только при его смене (25 fps), поэтому `update` и отрисовка
 //! не тратят время на повторный `TgqFrame::to_rgba`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ok_assets::tgq::TgqFile;
@@ -401,10 +401,31 @@ fn rgba_to_argb(rgba: &[u8]) -> Vec<u32> {
 }
 
 /// Чтение и разбор TGQ; `None` — ролика нет или он повреждён.
+/// Найти файл ролика без учёта регистра (`PathUtils.getRealFileName`
+/// игнорирует регистр файловой системы): сначала точное имя, затем
+/// регистронезависимый обход каталога.
+fn find_movie(dk2_root: &Path, click: &str) -> Option<PathBuf> {
+    let dir = dk2_root.join(MOVIES_DIR);
+    let exact = dir.join(format!("{click}.TGQ"));
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let wanted = format!("{click}.TGQ").to_ascii_lowercase();
+    let entries = std::fs::read_dir(&dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().to_ascii_lowercase() == wanted {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
 fn load_movie(dk2_root: &Path, click: &str) -> Option<TgqFile> {
-    let path = dk2_root
-        .join(MOVIES_DIR)
-        .join(format!("{click}.TGQ"));
+    let Some(path) = find_movie(dk2_root, click) else {
+        log::warn!("cutscene {click}: ролик не найден в {}", dk2_root.join(MOVIES_DIR).display());
+        return None;
+    };
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => {
