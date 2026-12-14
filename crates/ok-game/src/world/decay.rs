@@ -31,6 +31,7 @@ use ok_assets::kwd::KwdFile;
 
 use super::pay::misc_value;
 use super::{World, WorldObjectId};
+use crate::movement::position_tile;
 
 /// `ObjectsController.OBJECT_TIME_TO_LIVE`: срок жизни вольной курицы и
 /// предметов, выпавших из комнаты (`AbstractRoomObjectControl
