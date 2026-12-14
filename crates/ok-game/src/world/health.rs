@@ -1139,6 +1139,11 @@ mod tests {
             Some(super::super::GameEventEntity::Creature(id))
         );
         assert_eq!(events[0].tile, Some((2, 3)));
+        // Эффект смерти: у типа без `deathEffectId` — лужа крови 129.
+        let effects = world.take_generated_effects();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].effect_id, 129);
+        assert_eq!(effects[0].position, [2.0, super::super::FLOOR_HEIGHT, 3.0]);
     }
 
     const ENEMY: u8 = 4;
