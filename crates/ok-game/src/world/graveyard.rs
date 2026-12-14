@@ -291,15 +291,21 @@ impl World {
         // `RoomCorpseControl.getCoordinates` в GraveyardController: тела
         // лежат только на тайлах, окружённых Кладбищем со всех восьми
         // сторон и не занятых склепом.
-        let crypts = self.crypt_positions(room);
+        // `cryptTiles` хранит тайлы мира; матрица склепов — те же точки в её
+        // координатах.
+        let crypts: Vec<(i32, i32)> = self
+            .crypt_positions(room)
+            .iter()
+            .filter_map(|&[x, z]| {
+                let tile = position_tile([x, z])?;
+                Some((i32::from(tile.0) - matrix.start_x, i32::from(tile.1) - matrix.start_y))
+            })
+            .collect();
         let mut capacity = 0;
         for x in 0..matrix.width() {
             for y in 0..matrix.height() {
                 let (x, y) = (x as i32, y as i32);
-                if matrix.at(x, y)
-                    && !crypts.contains(&(matrix.start_x + x, matrix.start_y + y))
-                    && is_crypt_tile(&matrix, &[], x, y)
-                {
+                if matrix.at(x, y) && !crypts.contains(&(x, y)) && is_crypt_tile(&matrix, &[], x, y) {
                     capacity += 1;
                 }
             }
