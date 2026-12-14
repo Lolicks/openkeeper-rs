@@ -277,6 +277,8 @@ impl World {
         self.tick_door_health(elapsed);
         // ...и объекты карты (`ObjectComponent` + `Health`).
         self.tick_object_health(kwd, elapsed);
+        // ...и ловушки: уничтоженная удаляется с эффектом смерти.
+        self.tick_trap_health(kwd);
     }
 
     /// `EntityController.setDamage` для объекта карты: урон копится в

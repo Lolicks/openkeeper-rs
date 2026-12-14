@@ -725,6 +725,7 @@ impl World {
             charge_start_time: None,
             threat: 0,
             threat_end_time: 0.0,
+            removed: false,
         });
         TrapPlacementFailure::None
     }

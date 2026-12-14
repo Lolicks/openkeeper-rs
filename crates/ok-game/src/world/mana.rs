@@ -393,7 +393,7 @@ impl World {
         // `TrapsController.loadTrap`/`setArmed`: `Mana` есть только у
         // взведённой ловушки с расходом.
         for (index, trap) in self.traps.iter().enumerate() {
-            if trap.mana_generation != 0 {
+            if !trap.removed && trap.mana_generation != 0 {
                 sources.insert(
                     ManaSourceId::trap(index),
                     ManaSource {

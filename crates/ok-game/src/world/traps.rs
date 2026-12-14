@@ -60,16 +60,56 @@ pub struct WorldTrap {
     /// `TrapFiring.threatEndTime`: до этого времени `Threat` висит, затем
     /// `processTrap` его снимает. 0 — таймер не запущен.
     pub threat_end_time: f64,
+    /// Ловушка уничтожена (`Health <= 0`): `HealthSystem` в Java удаляет
+    /// сущность вместе с эффектом смерти. Слот остаётся, чтобы индексы
+    /// `Sensed::Trap`/задач не съезжали; удалённая ловушка нигде не видна.
+    pub removed: bool,
 }
 
 impl World {
+    /// `HealthSystem.processHealthDepleted` для ловушек: уничтоженная
+    /// ловушка удаляется из мира (`entityPositionLookup.getEntityController
+    /// (entityId).remove()`), а `triggerDestroyedEffect` играет эффект
+    /// смерти её типа. Слот помечается удалённым, чтобы индексы не съезжали.
+    pub(super) fn tick_trap_health(&mut self, kwd: &KwdFile) {
+        let mut removed = Vec::new();
+        for (index, trap) in self.traps.iter_mut().enumerate() {
+            // У чертежа нет `Health` в Java (`setArmed` не вызывается), его
+            // нулевое здоровье не смерть.
+            if trap.removed || trap.blueprint || trap.health > 0 {
+                continue;
+            }
+            trap.removed = true;
+            trap.mana_generation = 0;
+            trap.threat = 0;
+            removed.push(index);
+        }
+        for index in removed {
+            let trap_id = self.traps[index].trap_id;
+            let point = self.traps[index].point;
+            let effect = kwd
+                .traps
+                .as_ref()
+                .and_then(|traps| traps.get(&trap_id))
+                .map(|definition| definition.death_effect_id)
+                .unwrap_or(0);
+            if let (Some(point), true) = (point, effect != 0) {
+                self.emit_generated_effect(
+                    effect,
+                    [f32::from(point.0), FLOOR_HEIGHT, f32::from(point.1)],
+                    0.0,
+                );
+            }
+        }
+    }
+
     /// Порт `GuardPostCounter.getAsInt`: число взведённых (и чертёжных)
     /// ловушек-постов охраны игрока. Java считает все ловушки с флагом
     /// `TrapFlag.GUARD_POST` у владельца.
     pub fn guard_post_count(&self, player_id: u8) -> i32 {
         self.traps
             .iter()
-            .filter(|trap| trap.owner_id == player_id)
+            .filter(|trap| !trap.removed && trap.owner_id == player_id)
             .filter(|trap| {
                 self.hand_catalog
                     .trap_flags
@@ -131,6 +171,7 @@ impl World {
                 charge_start_time: None,
                 threat: 0,
                 threat_end_time: 0.0,
+                removed: false,
             });
         }
     }
@@ -208,7 +249,7 @@ impl World {
     pub fn tick_traps(&mut self, kwd: &KwdFile, time: f64) {
         self.reveal_hidden_traps(kwd);
         for index in 0..self.traps.len() {
-            if self.traps[index].blueprint {
+            if self.traps[index].blueprint || self.traps[index].removed {
                 continue;
             }
             self.tick_trap_health_gain(index, time);
@@ -504,7 +545,7 @@ impl World {
     fn reveal_hidden_traps(&mut self, kwd: &KwdFile) {
         for index in 0..self.traps.len() {
             let trap = self.traps[index];
-            if !trap.hidden || trap.blueprint {
+            if !trap.hidden || trap.blueprint || trap.removed {
                 continue;
             }
             let Some(point) = trap.point else {

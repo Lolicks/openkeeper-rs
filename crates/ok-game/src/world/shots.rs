@@ -1167,7 +1167,7 @@ impl World {
                     }
                 }
                 for (index, trap) in self.traps.iter().enumerate() {
-                    if trap.point != Some(point) {
+                    if trap.removed || trap.point != Some(point) {
                         continue;
                     }
                     // Ловушка-стрелок сама себя не ловит, как существо-стрелок.
@@ -1526,7 +1526,11 @@ impl World {
                 }
             }
             for (index, trap) in self.traps.iter().enumerate() {
-                if trap.point == Some(point) && trap.owner_id != owner_id && trap.health > 0 {
+                if !trap.removed
+                    && trap.point == Some(point)
+                    && trap.owner_id != owner_id
+                    && trap.health > 0
+                {
                     targets.push((
                         AreaTarget::Trap(index),
                         [f32::from(point.0), super::FLOOR_HEIGHT, f32::from(point.1)],
@@ -2333,6 +2337,7 @@ mod tests {
             charge_start_time: None,
             threat: 0,
             threat_end_time: 0.0,
+            removed: false,
         });
 
         world.add_shot(shot_at([0.0, 1.0, 0.0], [0.5, 0.0, 0.0], 5));

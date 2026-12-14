@@ -84,6 +84,9 @@ impl World {
         // `TrapSystem.fire` кладёт `Threat` на ловушку с `Position`, поэтому
         // `PositionSystem` замечает её наравне с прочими сущностями.
         let traps = self.traps.iter().enumerate().filter_map(|(index, trap)| {
+            if trap.removed {
+                return None;
+            }
             let tile = trap.point?;
             tiles.contains(&tile).then_some(Sensed::Trap(index))
         });

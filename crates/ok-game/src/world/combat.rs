@@ -2154,6 +2154,7 @@ mod tests {
             charge_start_time: None,
             threat,
             threat_end_time: end_time,
+            removed: false,
         });
     }
 
