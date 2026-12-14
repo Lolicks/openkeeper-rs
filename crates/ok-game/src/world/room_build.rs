@@ -49,6 +49,9 @@ struct ActiveSelection {
     wave: i32,
     /// Прямоугольник уже проверен (`prepare`) и помечен (для стройки).
     prepared: bool,
+    /// `changedTiles` Java: построенные волнами тайлы, по которым в конце
+    /// рассылается `onRoomSelectionComplete` (сброс задач существ).
+    changed: Vec<Point>,
 }
 
 /// Порт `RoomActionQueue`: входящие заявки и активные выборы.
@@ -84,6 +87,7 @@ impl RoomActionQueue {
                 selection,
                 wave: 0,
                 prepared: false,
+                changed: Vec::new(),
             });
         }
     }
@@ -130,16 +134,20 @@ impl World {
             let mut request = self.room_actions.active.remove(index);
             let done = self.process_room_action_wave(kwd, &mut request);
             if done {
-                completed.push(request.selection);
+                completed.push(request);
             } else {
                 self.room_actions.active.insert(index, request);
                 index += 1;
             }
         }
-        for selection in completed {
-            // `notifyOnRoomSelectionComplete`: пустой список построенного
-            // в Java не уведомляет, здесь уведомления уже разосланы по тайлам.
-            let _ = selection;
+        // `notifyOnRoomSelectionComplete` → `TaskManager.resetCreatures`
+        // игрока, чья заявка завершилась (в порте заявки принимает только
+        // локальный игрок). Пустой список изменённых тайлов не уведомляет.
+        let player_id = self.local_player();
+        for request in completed {
+            if !request.changed.is_empty() {
+                self.reset_creatures(player_id);
+            }
         }
     }
 
@@ -166,14 +174,11 @@ impl World {
             request.prepared = true;
         }
         let wave = RoomActionQueue::next_wave(request);
-        match request.selection.kind {
-            RoomSelectionKind::Build { room_id } => {
-                self.apply_build_wave(kwd, room_id, &wave);
-            }
-            RoomSelectionKind::Sell => {
-                self.apply_sell_wave(kwd, &wave);
-            }
-        }
+        let changed = match request.selection.kind {
+            RoomSelectionKind::Build { room_id } => self.apply_build_wave(kwd, room_id, &wave),
+            RoomSelectionKind::Sell => self.apply_sell_wave(kwd, &wave),
+        };
+        request.changed.extend(changed);
         request.wave > request.width + request.height
     }
 
@@ -182,12 +187,70 @@ impl World {
         self.players.iter().copied().min().unwrap_or(0)
     }
 
+    /// `TaskManager.resetCreatures(playerId)` по завершении выбора комнаты:
+    /// существ игрока без сознания задач сбрасывают в `IDLE`, если они
+    /// стоят (`IDLE`: не рабочий или не стоит) или это не рабочий в `WORK`,
+    /// идущий к комнате задачи (`isWalkingToJobRoom`).
+    fn reset_creatures(&mut self, player_id: u8) {
+        let time = self.game_time;
+        for index in 0..self.creatures.len() {
+            let creature = &self.creatures[index];
+            if creature.owner_id != player_id || creature.removed {
+                continue;
+            }
+            let in_idle = creature.ai_state.is_none_or(|state| state == AiState::Idle);
+            let reset = if in_idle {
+                !creature.worker || creature.navigation().is_none()
+            } else {
+                !creature.worker
+                    && creature.ai_state == Some(AiState::Work)
+                    && Self::walks_to_job_room(self, index)
+            };
+            if reset {
+                self.creatures[index].stop_navigation();
+                self.creatures[index].exit_state();
+                self.creatures[index].ai_state = Some(AiState::Idle);
+                self.creatures[index].state_started_at = time;
+            }
+        }
+    }
+
+    /// `TaskManager.isWalkingToJobRoom`: задача не `CLAIM_LAIR`, цель не
+    /// достигнута, и существо ещё не в комнате цели (внутри комнаты ходьба
+    /// часть работы). Цель задачи (`TaskComponent.targetLocation`):
+    /// логово, еда, жалованье, тренировка и т.п. — тайл их задачи.
+    fn walks_to_job_room(&self, index: usize) -> bool {
+        let creature = &self.creatures[index];
+        if matches!(creature.lair_work, Some(super::LairWork::Claim { .. })) {
+            return false;
+        }
+        let target = creature.lair_work.map(|work| work.tile()).or_else(|| {
+            creature.pay_work.map(|work| work.tile)
+        });
+        let Some(target) = target else {
+            return false;
+        };
+        if creature.is_at_work_target(
+            [f32::from(target.0), f32::from(target.1)],
+            [f32::from(target.0), f32::from(target.1)],
+        ) {
+            return false;
+        }
+        let Some(creature_tile) = crate::movement::position_tile(creature.pose.position) else {
+            return false;
+        };
+        let room_of = |tile: Point| self.tile(tile.0, tile.1).and_then(|tile| tile.room_id);
+        let target_room = room_of(target);
+        target_room.is_none() || target_room != room_of(creature_tile)
+    }
+
     /// Порт тела `Consumer.accept` из `prepareRoomBuild`: строит тайлы
-    /// волны, которые всё ещё подходят, и оплачивает каждый.
-    fn apply_build_wave(&mut self, kwd: &KwdFile, room_id: u8, wave: &[(i32, i32)]) {
+    /// волны, которые всё ещё подходят, и оплачивает каждый. Возвращает
+    /// построенные тайлы (`changedTiles` в Java).
+    fn apply_build_wave(&mut self, kwd: &KwdFile, room_id: u8, wave: &[(i32, i32)]) -> Vec<Point> {
         let player_id = self.local_player();
         let Some(room) = kwd.rooms.as_ref().and_then(|rooms| rooms.get(&room_id)).cloned() else {
-            return;
+            return Vec::new();
         };
         let mut built = Vec::new();
         for &(x, y) in wave {
@@ -207,7 +270,7 @@ impl World {
             }
         }
         if built.is_empty() {
-            return;
+            return built;
         }
         for &(x, y) in &built {
             self.emit_game_event(
@@ -222,6 +285,7 @@ impl World {
                     .about_room(u32::MAX, room_id, Some((x, y))),
             );
         }
+        built
     }
 
     /// Один тайл стройки: смена владельца и террейна, затем регистрация
@@ -254,9 +318,10 @@ impl World {
     /// тайле (в порте `sell_room` продаёт всю комнату, как и Java, где
     /// `removeSoldRoomInstances` удаляет инстанс целиком). Тайл комнаты,
     /// не продаваемый игроком (`isSellable`), не попадает и в `sellTiles`.
-    fn apply_sell_wave(&mut self, kwd: &KwdFile, wave: &[(i32, i32)]) {
+    fn apply_sell_wave(&mut self, kwd: &KwdFile, wave: &[(i32, i32)]) -> Vec<Point> {
         let player_id = self.local_player();
         let mut sold_rooms = Vec::new();
+        let mut changed = Vec::new();
         for &(x, y) in wave {
             let (Ok(tx), Ok(ty)) = (u16::try_from(x), u16::try_from(y)) else {
                 continue;
@@ -272,8 +337,10 @@ impl World {
             }
             if self.sell_room(kwd, room_index, player_id).is_some() {
                 sold_rooms.push(room_index);
+                changed.push((tx, ty));
             }
         }
+        changed
     }
 }
 
