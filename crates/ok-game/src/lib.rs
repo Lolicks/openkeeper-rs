@@ -8,6 +8,7 @@ pub mod game_loop;
 pub mod dungeon_heart;
 pub mod game_time;
 pub mod game_timer;
+pub mod fullscreen_map;
 pub mod keeper;
 pub mod level_simulation;
 pub mod map_data;
