@@ -166,14 +166,23 @@ impl World {
             let (Ok(x), Ok(y)) = (u16::try_from(door.pos_x), u16::try_from(door.pos_y)) else {
                 continue;
             };
-            self.insert_door(
+            // `loadDoors`: сначала игрок уровня проверяется и в loadDoor
+            // (insert_door), затем дверь, которая не стоит, падает сразу.
+            let Some(id) = self.insert_door(
                 kwd,
                 (x, y),
                 door.door_id,
                 door.player_id,
                 door.flag == LOCKED,
                 door.flag == BLUEPRINT,
-            );
+            ) else {
+                continue;
+            };
+            // `DoorsController.isStanding`: тайл принадлежит владельцу, а у
+            // не-баррикады есть стены с двух сторон (`WorldDoor::stands`).
+            if !self.door(id).is_some_and(|door| door.stands(self, kwd)) {
+                self.remove_door(id);
+            }
         }
     }
 
