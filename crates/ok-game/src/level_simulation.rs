@@ -6,6 +6,7 @@ use ok_assets::kwd::KwdFile;
 
 use crate::{
     navigation::JavaRandom, tile_selection::TileSelection,
+    world::RoomSelection,
     triggers_logic::{TriggerEvent, TriggerState, TriggerSystem}, GameEvent, GameEventType, World,
 };
 
@@ -80,6 +81,8 @@ pub struct LevelSimulation {
     clock: Clock,
     room_rng: JavaRandom,
     tile_orders: Vec<TileSelection>,
+    /// Заявки стройки/продажи от клиента, применяются перед логикой такта.
+    room_selections: Vec<RoomSelection>,
     research_only: bool,
     /// Тикать ли `CreatureFallSystem`. Java-прогоны, записавшие эталонные
     /// трассы без этой системы (например, `MoodParityTest`), отключают её,
@@ -121,6 +124,7 @@ impl LevelSimulation {
             },
             room_rng: JavaRandom::new(room_seed),
             tile_orders: Vec::new(),
+            room_selections: Vec::new(),
             research_only: false,
             falls: true,
             triggers: TriggerSystem::new(),
@@ -145,6 +149,18 @@ impl LevelSimulation {
         self.tile_orders.push(order);
     }
 
+    /// Как `GameServerState.onBuild`: заявка на стройку комнаты.
+    pub fn queue_room_build(&mut self, start: (i32, i32), end: (i32, i32), room_id: u8) {
+        self.room_selections
+            .push(RoomSelection::build(start, end, room_id));
+    }
+
+    /// Как `GameServerState.onSell`: заявка на продажу рамки.
+    pub fn queue_room_sell(&mut self, start: (i32, i32), end: (i32, i32)) {
+        self.room_selections
+            .push(RoomSelection::sell(start, end));
+    }
+
     /// Состояние триггеров уровня: флаги, таймеры, лимит, счёт.
     pub fn trigger_state(&self) -> &TriggerState {
         self.triggers.state()
@@ -165,6 +181,9 @@ impl LevelSimulation {
         let phase = self.clock.step();
         match phase {
             LevelPhase::Logic(tick) => {
+                for selection in self.room_selections.drain(..) {
+                    world.queue_room_selection(selection);
+                }
                 for order in self.tile_orders.drain(..) {
                     // `MapController.selectTiles`: `true`, если был хотя бы
                     // один taggable тайл — Java шлёт `TILES_TAGGED` игроку.

@@ -341,6 +341,11 @@ impl SelectionDrag {
         })
     }
 
+    /// Рамка от старта драга до точки (для проверок до отпускания).
+    pub fn rect_to(&self, point: TileIndex) -> Option<TileRect> {
+        self.start.map(|start| TileRect::between(start, point))
+    }
+
     pub fn cancel(&mut self) {
         self.start = None;
     }

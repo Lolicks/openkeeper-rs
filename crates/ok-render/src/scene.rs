@@ -52,9 +52,10 @@ use ok_game::keeper::KEEPER1_ID;
 use ok_game::level_simulation::LevelSimulation;
 use ok_game::TriggerEvent;
 use ok_game::tile_selection::{
-    PendingTaggedTiles, SelectionColor, SelectionOutline, TileIndex, TileRect, TileTint,
-    FLASH_OVERLAY, TAG_TINT,
+    PendingTaggedTiles, SelectionColor, SelectionOutline, TileIndex, TileRect, TileSelection,
+    TileTint, FLASH_OVERLAY, TAG_TINT,
 };
+use crate::interaction_modes::Price;
 use ok_game::world::{
     has_room_walls, CreatureCondition, GameResult, ObjectInteractOutcome, WallDirection,
     WorldCreatureId, WorldDoorId, WorldObject, WorldObjectId, FLOOR_HEIGHT, OBJECT_PLUG_ID,
@@ -662,9 +663,13 @@ struct App {
     /// вселении существа (`PlayerState:215`).
     ceiling_visible: bool,
     /// Порт `InteractionState.type` (`PlayerInteractionState`): в режиме
-    /// ROOM курсорный свет скрыт (`updateCursorLight`). Режимы в порте пока
-    /// не переключаются, поле хранит `None`.
+    /// ROOM курсорный свет скрыт (`updateCursorLight`).
     interaction_kind: InteractionKind,
+    /// Порт `InteractionState.itemId`: комната/дверь/ловушка/заклинание.
+    interaction_item: i32,
+    /// Порт `CursorIcon.Price`: цена выбора рядом с рукой (не рисуется).
+    #[allow(dead_code)] // Значок и цена курсора ещё не нарисованы.
+    interaction_price: Option<Price>,
     /// Итог игры уже записан в `OPENKEEPER_RESULT_FILE` (пишем один раз).
     result_reported: bool,
     /// Порт `GameEventSoundPlayer`: звуки событий и дверей (R...).
@@ -6675,6 +6680,49 @@ impl App {
         true
     }
 
+    /// Порт `PlayerInteractionState.onLeftMouseButtonReleased` по текущему
+    /// режиму (`InteractionState.type`): ROOM строит, SELL продаёт,
+    /// остальные режимы пока только выделяют тайлы.
+    fn apply_interaction_on_release(&mut self, order: TileSelection) {
+        let Some(simulation) = &mut self.simulation else {
+            return;
+        };
+        let start = (order.tiles.min.0 as f32, order.tiles.min.1 as f32);
+        let end = (order.tiles.max.0 as f32, order.tiles.max.1 as f32);
+        match self.interaction_kind {
+            InteractionKind::Room => {
+                let room_id = u8::try_from(self.interaction_item).unwrap_or(0);
+                let valid = match (self.world.as_ref(), room_id) {
+                    (Some(world), id) if id != 0 => world
+                        .validate_room_placement(
+                            &self.kwd,
+                            start,
+                            end,
+                            LOCAL_PLAYER,
+                            id,
+                            world.keeper(LOCAL_PLAYER).map_or(0, |keeper| keeper.gold()),
+                        )
+                        .is_valid(),
+                    _ => false,
+                };
+                if valid {
+                    simulation.queue_room_build(
+                        (order.tiles.min.0, order.tiles.min.1),
+                        (order.tiles.max.0, order.tiles.max.1),
+                        room_id,
+                    );
+                }
+            }
+            InteractionKind::Sell => {
+                simulation.queue_room_sell(
+                    (order.tiles.min.0, order.tiles.min.1),
+                    (order.tiles.max.0, order.tiles.max.1),
+                );
+            }
+            _ => simulation.queue_tile_selection(order),
+        }
+    }
+
     fn tag_mouse_button(&mut self, state: ElementState) {
         let Some(point) = self.pointed_tile() else {
             if state == ElementState::Released && self.cursor.is_none() {
@@ -6698,29 +6746,32 @@ impl App {
                 self.tagging = false;
                 // Java `onLeftMouseButtonReleased`: select/deselect по
                 // реальному старту, pending-метка тумана — тоже tagged.
-                let pending_tagged = &self.pending_tagged;
+                let start_selected = map_point(world, point)
+                    .and_then(|(x, y)| world.tile(x, y))
+                    .is_some_and(|tile| tile.is_selected(LOCAL_PLAYER));
+                let start_pending =
+                    self.pending_tagged.is_pending_tagged(point, |p| world.is_visible_at(p));
+                let visibility: Vec<(TileIndex, bool)> = self
+                    .tag_drag
+                    .rect_to(point)
+                    .map(|rect| rect.points().map(|p| (p, world.is_visible_at(p))).collect())
+                    .unwrap_or_default();
                 if let Some(order) = self.tag_drag.release(
                     point,
                     LOCAL_PLAYER,
-                    |start| {
-                        map_point(world, start)
-                            .and_then(|(x, y)| world.tile(x, y))
-                            .is_some_and(|tile| tile.is_selected(LOCAL_PLAYER))
-                    },
-                    |start| {
-                        pending_tagged.is_pending_tagged(start, |p| world.is_visible_at(p))
-                    },
+                    |_| start_selected,
+                    |_| start_pending,
                 ) {
                     let select = order.select;
                     let points: Vec<TileIndex> = order.tiles.points().collect();
-                    if let Some(simulation) = &mut self.simulation {
-                        simulation.queue_tile_selection(order);
-                    }
+                    self.apply_interaction_on_release(order);
                     // Java `markPendingTaggedTiles(getRectPoints(selectionArea), select)`:
                     // неисследованные тайлы драга локально выглядят tagged.
-                    let changed =
-                        self.pending_tagged
-                            .mark(points, select, |p| world.is_visible_at(p));
+                    let visible: std::collections::HashMap<TileIndex, bool> =
+                        visibility.into_iter().collect();
+                    let changed = self.pending_tagged.mark(points, select, |p| {
+                        visible.get(&p).copied().unwrap_or(false)
+                    });
                     if !changed.is_empty() {
                         self.static_scene = None;
                         self.scene = None;
@@ -7425,6 +7476,8 @@ pub fn run(
         // `PlayerMapViewState:191`: потолок скрыт до вселения.
         ceiling_visible: false,
         interaction_kind: InteractionKind::None,
+        interaction_item: 0,
+        interaction_price: None,
         result_reported: false,
         game_sounds: GameSoundPlayer::default(),
         trigger_camera: None,

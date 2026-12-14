@@ -106,6 +106,11 @@ impl RoomActionQueue {
 }
 
 impl World {
+    /// Принять готовую заявку (клиентская часть собирает её в `LevelSimulation`).
+    pub fn queue_room_selection(&mut self, selection: RoomSelection) {
+        self.room_actions.add(selection);
+    }
+
     /// Порт `GameWorldController.build`: заявка на стройку комнаты.
     pub fn queue_room_build(&mut self, start: (i32, i32), end: (i32, i32), room_id: u8) {
         self.room_actions.add(RoomSelection::build(start, end, room_id));
