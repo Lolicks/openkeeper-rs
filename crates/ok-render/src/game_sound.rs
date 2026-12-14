@@ -51,6 +51,9 @@ const DOOR_CLOSE: u32 = 0xE8;
 const DOOR_LOCK: u32 = 0xE9;
 const DOOR_UNLOCK: u32 = 0xEA;
 const MANUFACTURED: u32 = 0x10F;
+const CREATURE_CLAIM: u32 = 0x10A;
+const CREATURE_REINFORCE: u32 = 0x33D;
+const CREATURE_SULK: u32 = 0xDE;
 
 // `GlobalCategory`
 const HAND: &str = "HAND";
@@ -410,6 +413,17 @@ fn sounds_for(event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
         // `addCreatureLeftSpeech`: ментор называет тип ушедшего существа
         // (третья речь настроения, после недовольной и яростной). Гнездовой
         // девы она не касается, как и существа без речи.
+        // Захват тайла, укрепление стены и бунт-тоска звучат из категории
+        // существа.
+        GameEventType::CreatureClaimTile => {
+            add(&mut sounds, subject, CREATURE_CLAIM, position);
+        }
+        GameEventType::CreatureReinforceWall => {
+            add(&mut sounds, subject, CREATURE_REINFORCE, position);
+        }
+        GameEventType::CreatureSulk => {
+            add(&mut sounds, subject, CREATURE_SULK, position);
+        }
         GameEventType::CreatureLeft => {
             let speech = u16::try_from(event.subject_id)
                 .ok()
