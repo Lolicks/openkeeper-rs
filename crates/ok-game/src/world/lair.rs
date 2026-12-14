@@ -164,6 +164,20 @@ impl World {
         self.lairs.get(&room_index)
     }
 
+    /// `RoomLairControl.detachAllItems`: кровати логова отделяются, но не
+    /// удаляются; вместимость освобождается. Реестр логова остаётся (Java
+    /// чистит только `objectsByCoordinate`), поэтому после вызова
+    /// `reattach_lairs` кладёт кровати обратно или удаляет их.
+    pub(super) fn detach_lair_items(&mut self, room_index: u32) -> Vec<WorldObjectId> {
+        let Some(lair) = self.lairs.get_mut(&room_index) else {
+            return Vec::new();
+        };
+        let beds: Vec<WorldObjectId> = lair.beds.values().copied().collect();
+        lair.beds.clear();
+        lair.used_capacity = 0;
+        beds
+    }
+
     /// Регистрация хранилища свежепостроенного Логова.
     pub(super) fn register_lair_room(&mut self, room_index: u32) {
         if let Some(room) = self.rooms.get(room_index as usize) {

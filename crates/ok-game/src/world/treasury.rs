@@ -625,7 +625,11 @@ impl World {
         // возвращает их в уцелевшее логово или удаляет. Комната продаётся
         // целиком, но её логово могло занимать часть уцелевшей комнаты
         // Логова: кровати тогда перевешиваются на свободные тайлы.
-        self.remove_room_furniture_objects_with(room_index, kwd, true);
+        let detached_beds = self.detach_lair_items(room_index);
+        self.remove_room_furniture_objects_keeping(room_index, kwd, &detached_beds);
+        if !detached_beds.is_empty() {
+            self.reattach_lairs(&detached_beds, kwd);
+        }
         // `removeSoldRoomInstances` → `removeRoomInstance` и
         // `RoomGoldControl.destroy` (золото комнаты).
         self.detach_gold_room(kwd, room_index, true);

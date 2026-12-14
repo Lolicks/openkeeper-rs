@@ -1579,9 +1579,18 @@ impl World {
                 }
             }
         }
+        // `mergeRoomInstances`: кровати соседних логов отделяются
+        // (`detachLairs`), остальная мебель удаляется вместе с инстансом.
+        let mut detached_beds: Vec<WorldObjectId> = Vec::new();
         for old in old_instances {
             let old_room_id = self.rooms.get(old as usize).map(|room| room.room_id);
-            self.remove_room_furniture_objects(kwd, old);
+            let lair_beds = if old_room_id == Some(super::lair::LAIR_ROOM_ID) {
+                self.detach_lair_items(old)
+            } else {
+                Vec::new()
+            };
+            detached_beds.extend(lair_beds);
+            self.remove_room_furniture_objects_keeping(old, kwd, &detached_beds);
             if old_room_id == Some(super::library::LIBRARY_ROOM_ID) {
                 self.destroy_library_storage(old);
             }
@@ -1601,6 +1610,11 @@ impl World {
         // в Java перестраивает объединённую комнату), поэтому мебель и
         // хранилища регистрируются здесь же, а не отдельной фазой.
         self.ai_finish_built_room(kwd, tile);
+        // Кровати возвращаются в объединённое логово (`transferLairs`):
+        // после перезагрузки комнаты реестр логова существует.
+        if !detached_beds.is_empty() {
+            self.reattach_lairs(&detached_beds, kwd);
+        }
     }
 
     /// Мебель и хранилища свежепостроенной комнаты.
