@@ -375,6 +375,21 @@ impl World {
             }
         }
         for id in destroyed {
+            // `triggerDestroyedEffect`: эффект смерти объекта из каталога
+            // (`getDestroyedEffectId`), до удаления сущности.
+            let effect = self
+                .object(id)
+                .and_then(|object| {
+                    Some((
+                        object.position,
+                        kwd.objects.as_ref()?.get(&object.object_id)?.death_effect_id,
+                    ))
+                });
+            if let Some((position, effect)) = effect {
+                if effect != 0 {
+                    self.emit_generated_effect(effect, position, 0.0);
+                }
+            }
             self.remove_object(kwd, id);
         }
     }

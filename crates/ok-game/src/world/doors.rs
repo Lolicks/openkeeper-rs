@@ -509,6 +509,27 @@ impl World {
             }
         }
         for id in destroyed {
+            // `triggerDestroyedEffect`: эффект смерти двери из каталога
+            // (`getDestroyedEffectId`), до удаления сущности.
+            let effect = self.door(id).and_then(|door| {
+                Some((
+                    door.point,
+                    kwd.doors.as_ref()?.get(&door.door_id)?.death_effect_id,
+                ))
+            });
+            if let Some((point, effect)) = effect {
+                if effect != 0 {
+                    self.emit_generated_effect(
+                        effect,
+                        [
+                            f32::from(point.0),
+                            super::FLOOR_HEIGHT,
+                            f32::from(point.1),
+                        ],
+                        0.0,
+                    );
+                }
+            }
             // Кэш достижимости сбросит `World::begin_navigation_tick`
             // в начале следующего такта (N15).
             self.remove_door(id);
