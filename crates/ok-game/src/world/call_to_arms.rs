@@ -235,6 +235,16 @@ impl World {
                     banner.calls = calls;
                     banner.call_time = now + 1.0;
                 }
+                // `calls % 3 == 0`: событие призыва (эффект знамени у
+                // подписчиков). Java шлёт его о сущности знамени всем; в порте
+                // у события сразу позиция знамени, владелец ищется по ней.
+                if calls % 3 == 0 {
+                    self.emit_game_event(GameEvent::new(GameEventType::CallToArms).at_position([
+                        f32::from(banner.position.0),
+                        super::FLOOR_HEIGHT,
+                        f32::from(banner.position.1),
+                    ]));
+                }
                 self.call_creatures(kwd, index, banner.owner_id, now, rng);
             }
         }
@@ -676,6 +686,15 @@ mod tests {
         world.tick_call_to_arms(&kwd, 60.0, &mut JavaRandom::new(0));
         world.tick_call_to_arms(&kwd, 90.0, &mut JavaRandom::new(0));
         assert_eq!(world.banner(id).unwrap().calls, 4);
+
+        // `calls % 3 == 0`: событие призыва на третьем и (пока) только нём.
+        let events: Vec<_> = world
+            .take_game_events()
+            .into_iter()
+            .filter(|event| event.event_type == GameEventType::CallToArms)
+            .collect();
+        assert_eq!(events.len(), 1, "один призыв из четырёх вызовов");
+        assert_eq!(events[0].position, Some([2.0, super::super::FLOOR_HEIGHT, 2.0]));
     }
 
     #[test]
