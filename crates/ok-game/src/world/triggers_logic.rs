@@ -1970,11 +1970,19 @@ impl TriggerControl {
                         if available {
                             // `MapController.flashTiles(points, playerId, time)`:
                             // мигание с таймером, по истечении тайлы гаснут.
+                            // Смена мигания уходит рендеру как изменение тайла
+                            // (`onTileFlash` в Java).
                             for &(x, y) in &points {
-                                if let Some(tile) = world.tile_mut(x, y) {
-                                    if !tile.is_flashed(player_id) {
+                                let changed = world.tile_mut(x, y).is_some_and(|tile| {
+                                    if tile.is_flashed(player_id) {
+                                        false
+                                    } else {
                                         tile.set_flashed(true, player_id);
+                                        true
                                     }
+                                });
+                                if changed {
+                                    world.mark_tag_changed((x, y));
                                 }
                             }
                             if time > 0 {
@@ -1983,10 +1991,16 @@ impl TriggerControl {
                         } else {
                             // `unFlashTiles`: без таймера, только ещё мигающие.
                             for &(x, y) in &points {
-                                if let Some(tile) = world.tile_mut(x, y) {
+                                let changed = world.tile_mut(x, y).is_some_and(|tile| {
                                     if tile.is_flashed(player_id) {
                                         tile.set_flashed(false, player_id);
+                                        true
+                                    } else {
+                                        false
                                     }
+                                });
+                                if changed {
+                                    world.mark_tag_changed((x, y));
                                 }
                             }
                         }

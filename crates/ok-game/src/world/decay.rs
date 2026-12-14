@@ -208,6 +208,8 @@ impl World {
         });
         // `unFlashTiles`: гасит только ещё мигающие тайлы; тайла за картой
         // нет (`getMapData().getTile(point)` вернул бы null) — пропуск.
+        // Погасшие тайлы меняются — рендер получает их через
+        // `onTileFlash`-эквивалент (dirty-тайлы).
         for (points, player_id) in expired {
             for (x, y) in points {
                 let Some(tile) = self.tile_mut(x, y) else {
@@ -215,6 +217,7 @@ impl World {
                 };
                 if tile.is_flashed(player_id) {
                     tile.set_flashed(false, player_id);
+                    self.mark_tag_changed((x, y));
                 }
             }
         }
