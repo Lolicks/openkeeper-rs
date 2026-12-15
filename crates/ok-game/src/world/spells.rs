@@ -957,12 +957,34 @@ mod tests {
             .expect("cursor info");
         assert!(info.castable);
 
+        // Неоткрытое заклинание курсор НЕ блокирует: Java `canCastSpell`
+        // зовёт только `isValidCast` (мана, правило местности, правило
+        // цели), без проверки `isDiscovered` — её делает настоящий каст.
         spell_available(&mut world, 2, false);
         let info = world
             .keeper_spell_cursor(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE)
             .expect("cursor info");
+        assert!(info.castable);
+        assert_eq!(info.failure, None);
+        assert!(matches!(
+            world.validate_keeper_spell_cast(
+                &kwd,
+                3,
+                2,
+                (2, 2),
+                KeeperSpellTarget::NONE,
+                Some(1.0)
+            ),
+            Err(KeeperSpellCastFailure::Undiscovered)
+        ));
+
+        // Нет маны на заклинание (10 < 50) — No-Go.
+        world.keeper_mut(3).unwrap().set_mana(10);
+        let info = world
+            .keeper_spell_cursor(&kwd, 3, 2, (2, 2), KeeperSpellTarget::NONE)
+            .expect("cursor info");
         assert!(!info.castable);
-        assert_eq!(info.failure, Some(KeeperSpellCastFailure::Undiscovered));
+        assert_eq!(info.failure, Some(KeeperSpellCastFailure::NotEnoughMana));
 
         assert!(world
             .keeper_spell_cursor(&kwd, 3, 99, (2, 2), KeeperSpellTarget::NONE)
