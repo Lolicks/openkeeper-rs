@@ -39,8 +39,8 @@
 
 - [x] `DoorViewSystem` на своём слоте после `TrainingDummySystem`
       (`tick_door_views` в такте уровня перед `BattleSystem`).
-- [ ] `TurncoatSystem` вложен в `tick_slap`, а не отдельная система после
-      `SlapSystem` (порядок эффектов совпадает, но слот невидим).
+- [x] `TurncoatSystem` отдельной системой после `SlapSystem`
+      (`tick_turncoat` в такте уровня).
 - [ ] `OnFireSystem`/`SpecialIdleEffectSystem` тикают внутри `KeeperAiSystem`,
       а не на своих слотах после `ShotSystem`.
 - [ ] Режимы руки и стройки (`InteractionModes`) не подключены в `scene.rs`:
