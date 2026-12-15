@@ -751,6 +751,8 @@ struct App {
     disco_view: DiscoView,
     /// Мерцание факелов и пульсация порталов (`LightModulators`).
     light_state: LightState,
+    /// Уровень музыки уровня (`MusicLevel` + `MusicLevelState`).
+    music_level: ok_audio::music::MusicLevel,
     /// Время прошлого кадра (нужно пересборке сцены без аргумента `dt`).
     last_dt: f32,
     /// Навигация камеры по своим дверям/ловушкам Мастерской.
@@ -6048,6 +6050,43 @@ impl App {
         audio.set_listener(position);
     }
 
+    /// Порт `MusicLevelState.update` + `SoundState.update` для музыки:
+    /// бой поднимает уровень, суммарная угроза врагов — выше, Рогатый жнец
+    /// сразу до четвёртого; затем уровень публикуется как интенсивность и
+    /// откатывается к первому. Интенсивность уходит в звуковой движок.
+    fn update_music_level(&mut self) {
+        let (Some(audio), Some(world)) = (self.audio.as_ref(), self.world.as_ref()) else {
+            return;
+        };
+        let Some(keeper) = world.keeper(LOCAL_PLAYER) else {
+            return;
+        };
+        // `getVariable(type, default)` в Java: отсутствующая переменная
+        // (значение 0) даёт значение по умолчанию.
+        let threshold = |kind: ok_assets::kwd::variables::MiscType, default: i32| {
+            match world.level_variable(kind.value()) {
+                0 => default,
+                value => value,
+            }
+        };
+        let state = ok_audio::music::MusicLevelState::new(
+            [
+                threshold(ok_assets::kwd::variables::MiscType::MusicLevelTwoThreatThreshold, 100),
+                threshold(ok_assets::kwd::variables::MiscType::MusicLevelThreeThreatThreshold, 500),
+                threshold(ok_assets::kwd::variables::MiscType::MusicLevelFourThreatThreshold, 1500),
+            ],
+        );
+        let creatures = world.music_creatures(&self.kwd);
+        state.update(
+            &mut self.music_level,
+            &creatures,
+            |player| keeper.is_ally(player),
+            |player| keeper.is_enemy(player),
+        );
+        self.music_level.update();
+        audio.set_music_intensity(self.music_level.intensity());
+    }
+
     /// Порт `SoundState.startLevelBackground` и `AmbienceDriver`: фон уровня
     /// (`AMBIENCE` 0x155) и трек уровня из `MUSIC_TRACKS`, если он есть.
     fn start_level_audio(&mut self) {
@@ -8786,6 +8825,8 @@ impl App {
         }
         // Слушатель следует за камерой (позиционные голоса — позже).
         self.update_audio_listener();
+        // `SoundState.update` каждый кадр пересчитывает уровень музыки.
+        self.update_music_level();
 
         let mut logic_advanced = false;
         let mut tiles_changed = false;
@@ -9399,6 +9440,7 @@ pub fn run(
         hovered_hint: false,
         disco_view: DiscoView::new(),
         light_state: LightState::default(),
+        music_level: ok_audio::music::MusicLevel::new(),
         last_dt: 0.0,
         workshop_cycler: WorkshopCameraCycler::default(),
         pause_menu: PauseMenu::default(),

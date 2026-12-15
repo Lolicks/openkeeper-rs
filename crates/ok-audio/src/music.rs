@@ -71,6 +71,90 @@ impl MusicLevel {
     }
 }
 
+/// Порт `MusicLevelState.update`: уровень музыки от того, что происходит в
+/// игре. Бой с участием игрока (или его союзников) поднимает уровень один,
+/// суммарная угроза врагов, которые сражаются с игроком или отбиваются от
+/// него, — уровни два–четыре по порогам; Рогатый жнец сразу поднимает до
+/// четвёртого.
+pub struct MusicLevelState {
+    thresholds: [i32; 3],
+}
+
+impl MusicLevelState {
+    /// `thresholds` из `MUSIC_LEVEL_TWO/THREE/FOUR_THREAT_THRESHOLD`
+    /// (по умолчанию 100/500/1500).
+    pub fn new(thresholds: [i32; 3]) -> Self {
+        Self { thresholds }
+    }
+
+    /// `MusicLevelState.update`, без аргументов: `is_ally`/`is_enemy` хранителя
+    /// и таблица существ передаются снаружи.
+    /// `creatures` — в порядке номеров существ; `attack_target` хранит номер
+    /// цели (индекса в этом списке), `is_ally`/`is_enemy` — отношения
+    /// хранителя-наблюдателя с игроком существа.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &self,
+        level: &mut MusicLevel,
+        creatures: &[(
+            i16,          // ownerId
+            i32,          // threat
+            bool,         // CreatureAi.getCreatureState() == FIGHT
+            Option<usize>, // AttackTarget.entityId как номер существа
+            bool,         // флаг IS_HORNY
+        )],
+        is_ally: impl Fn(i16) -> bool,
+        is_enemy: impl Fn(i16) -> bool,
+    ) {
+        let mut fighting = false;
+        let mut enemies: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for (index, &(owner, _, state_fighting, target, horny)) in creatures.iter().enumerate() {
+            if horny {
+                level.raise(LEVEL_FOUR);
+            }
+            if !state_fighting {
+                continue;
+            }
+            let Some(target_index) = target else {
+                continue;
+            };
+            let Some(&(target_owner, _, target_fighting, _, _)) = creatures.get(target_index) else {
+                continue;
+            };
+            if is_ally(owner) && is_enemy(target_owner) {
+                fighting = true;
+                // Как в DK II: к угрозе идут только враги, что отбиваются.
+                if target_fighting {
+                    enemies.insert(target_index);
+                }
+            } else if is_enemy(owner) && is_ally(target_owner) {
+                fighting = true;
+                enemies.insert(index);
+            }
+        }
+        if fighting {
+            level.raise(LEVEL_ONE + self.threat_level(&enemies, creatures));
+        }
+    }
+
+    fn threat_level(
+        &self,
+        enemies: &std::collections::HashSet<usize>,
+        creatures: &[(i16, i32, bool, Option<usize>, bool)],
+    ) -> i32 {
+        let threat: i32 = enemies
+            .iter()
+            .filter_map(|&index| creatures.get(index))
+            .map(|creature| creature.1)
+            .sum();
+        let mut level = 0;
+        while level < self.thresholds.len() && threat >= self.thresholds[level] {
+            level += 1;
+        }
+        level as i32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

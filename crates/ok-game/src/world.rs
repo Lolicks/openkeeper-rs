@@ -3818,6 +3818,40 @@ impl World {
         })
     }
 
+    /// Существа для уровня музыки (`MusicLevelState`): `CreatureAi + Owner +
+    /// Threat` и `AttackTarget`, без фильтра видимости. Кортеж —
+    /// (ownerId, threat, бой, позиция цели в этом списке, IS_HORNY). Цель в
+    /// Java — `AttackTarget.entityId`; здесь убранные существа не попадают в
+    /// список, поэтому номер цели переводится в позицию.
+    pub fn music_creatures(&self, kwd: &KwdFile) -> Vec<(i16, i32, bool, Option<usize>, bool)> {
+        // Номер в мире -> позиция в списке живых (убранные пропущены).
+        let mut slot_of: BTreeMap<usize, usize> = BTreeMap::new();
+        for (slot, (id, _)) in self.creatures().enumerate() {
+            slot_of.insert(id.0, slot);
+        }
+        self.creatures()
+            .map(|(_, creature)| {
+                let horny = creature.health.is_some()
+                    && kwd
+                        .creatures
+                        .as_ref()
+                        .and_then(|defs| defs.get(&creature.creature_id))
+                        .is_some_and(|def| {
+                            def.has_flag(ok_assets::kwd::creatures::creature_flag::IS_HORNY)
+                        });
+                (
+                    i16::from(creature.owner_id),
+                    creature.threat,
+                    creature.ai_state == Some(AiState::Fight),
+                    creature
+                        .attack_target
+                        .and_then(|target| slot_of.get(&target.0).copied()),
+                    horny,
+                )
+            })
+            .collect()
+    }
+
     /// Комната рисуется, если хотя бы один её тайл виден.
     pub fn room_visible(&self, room: &RoomInstance) -> bool {
         if self.fog.is_none() {
