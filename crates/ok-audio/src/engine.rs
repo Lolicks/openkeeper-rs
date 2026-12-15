@@ -278,7 +278,7 @@ impl AudioEngine {
         {
             return None;
         }
-        reply_rx.recv_timeout(REPLY_TIMEOUT).flatten()
+        reply_rx.recv_timeout(REPLY_TIMEOUT).ok().flatten()
     }
 
     /// Длительность клипа события в мс (`0` — неизвестна): для планирования

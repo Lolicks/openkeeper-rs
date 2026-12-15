@@ -12,6 +12,7 @@
 //! в центроиде своих тайлов, но не ближе мёртвой зоны в два тайла.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::archive::SoundCategory;
 use crate::category::SfxEvent;
@@ -119,7 +120,7 @@ pub struct AmbienceLayer {
 
 impl AmbienceLayer {
     pub fn new(
-        category: SoundCategory,
+        category: Arc<SoundCategory>,
         event_id: u32,
         position: Option<Position>,
         property: i32,

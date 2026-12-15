@@ -196,6 +196,18 @@ impl Mixer {
         }
     }
 
+    /// Громкость группы голоса по шкале 0..100
+    /// (`SoundVoice.getGroup().getVolumeMax`), пока голос жив.
+    pub fn voice_group_volume_max(&self, handle: SoundHandle) -> Option<u32> {
+        let slot = self
+            .slots
+            .get(handle.0 as usize)
+            .filter(|slot| slot.generation == handle.1)?;
+        slot.voice
+            .as_ref()
+            .map(|voice| (voice.gain.clamp(0.0, 1.0) * 100.0).round() as u32)
+    }
+
     /// Останавливает голос, если поколение handle совпадает.
     pub fn stop(&mut self, handle: SoundHandle) -> bool {
         match self.slot_mut(handle) {
