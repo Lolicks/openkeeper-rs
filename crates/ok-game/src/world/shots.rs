@@ -1449,7 +1449,10 @@ impl World {
                 hits.extend(self.shot_area_targets_at(kwd, (x, y), flight.owner_id, gas));
             }
         }
-        let mut damage = flight.shot_data1;
+        // `damage` в Java объявлен один раз на вызов и НЕ переписывается:
+        // каждая цель получает полный shotData1, затухающий только от её
+        // собственного расстояния.
+        let damage = flight.shot_data1;
         for (target, position) in hits {
             // Java: `float distance = FastMath.sqrt(sqr(dx) + sqr(dz))`
             // сравнивается с `radius` (int) и идёт в целочисленное
@@ -1461,7 +1464,7 @@ impl World {
                 continue;
             }
             // `(int)`-арифметика: приведение float к int в Java усекает.
-            damage = ((damage as f32) * (radius as f32 - distance) / radius as f32) as i32;
+            let damage = ((damage as f32) * (radius as f32 - distance) / radius as f32) as i32;
             if damage == 0 {
                 return;
             }
