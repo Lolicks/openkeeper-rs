@@ -23,6 +23,40 @@ use crate::mesh_cache::{AnimationInfo, MeshCache, MeshData};
 const CLIP_FPS: f32 = 30.0;
 /// `FootstepSounds.FRAME_DURATION`: отметки шагов заданы в кадрах по 30 fps.
 const FRAME_DURATION: f64 = 1.0 / 30.0;
+
+/// Порт `FootstepSounds.getStep`: прошло ли время клипа между двумя кадрами
+/// через отметку (кадр) анимации. `marks` — кадры шагов, `previous`/
+/// `current` — время клипа в секундах, `length` — длина анимации в секундах.
+fn footstep_step(marks: &[u16], previous: f64, current: f64, length: f64) -> Option<Footstep> {
+    if length <= 0.0 || current == previous {
+        return None;
+    }
+    let delta = current - previous;
+    // Отметки заданы в кадрах, время клипа — в секундах: кадр длины
+    // анимации (`FRAME_DURATION` в `FootstepSounds`).
+    let crossed = |from: f64, to: f64| {
+        marks.iter().any(|&mark| {
+            let time = f64::from(mark) * FRAME_DURATION;
+            time > from && time <= to
+        })
+    };
+    if (delta as f32).abs() < length as f32 / 2.0 {
+        // Обычное движение, вперёд и назад.
+        return crossed(previous.min(current), previous.max(current)).then_some(Footstep::A);
+    }
+    if delta < 0.0 {
+        // Цикл перемотался вперёд.
+        if crossed(previous, length) {
+            return Some(Footstep::A);
+        }
+        return crossed(-FRAME_DURATION, current).then_some(Footstep::B);
+    }
+    // Цикл перемотался назад.
+    if crossed(-FRAME_DURATION, previous) {
+        return Some(Footstep::A);
+    }
+    crossed(current, length).then_some(Footstep::B)
+}
 /// Допуск «существо ещё в воздухе» (мировые единицы; тайл = 1).
 const FLOOR_EPSILON: f32 = 0.01;
 
@@ -198,37 +232,9 @@ impl CreatureViews {
         if previous < 0.0 {
             return None;
         }
-        let current = view.clip_time;
         // Длина анимации в секундах (`action.getLength()` в Java).
-        let length = animation_seconds(kwd, creature.creature_id, view.animation);
-        if length <= 0.0 || current == previous {
-            return None;
-        }
-        let delta = current - previous;
-        // Отметки заданы в кадрах, время клипа — в секундах: кадр длины
-        // анимации (`FRAME_DURATION` в `FootstepSounds`).
-        let crossed = |from: f64, to: f64| {
-            marks.iter().any(|&mark| {
-                let time = f64::from(mark) * FRAME_DURATION;
-                time > from && time <= to
-            })
-        };
-        if (delta as f32).abs() < length / 2.0 {
-            // Обычное движение, вперёд и назад.
-            return crossed(previous.min(current), previous.max(current)).then_some(Footstep::A);
-        }
-        if delta < 0.0 {
-            // Цикл перемотался вперёд.
-            if crossed(previous, f64::from(length)) {
-                return Some(Footstep::A);
-            }
-            return crossed(-FRAME_DURATION, current).then_some(Footstep::B);
-        }
-        // Цикл перемотался назад.
-        if crossed(-FRAME_DURATION, previous) {
-            return Some(Footstep::A);
-        }
-        crossed(current, f64::from(length)).then_some(Footstep::B)
+        let length = f64::from(animation_seconds(kwd, creature.creature_id, view.animation));
+        footstep_step(&marks, previous, view.clip_time, length)
     }
 
     pub(crate) fn mesh(
@@ -1695,55 +1701,23 @@ mod tests {
     /// Шаг ищется по пересечению отметки кадра между прошлым и текущим
     /// временем клипа (`FootstepSounds.getStep`): отметка 12 кадров =
     /// 0.4 с; шаг в момент её пересечения, без повторения в тихом кадре.
+    /// Шаг ищется по пересечению отметки кадра между прошлым и текущим
+    /// временем клипа (`FootstepSounds.getStep`): отметка 12 кадров =
+    /// 0.4 с; шаг в момент её пересечения, без повторения в тихом кадре.
     #[test]
     fn footstep_crosses_mark_between_frames() {
-        use ok_assets::kwd::creatures::{Creature, Footstep as StepFrames};
-        let kwd = KwdFile {
-            creatures: Some(
-                [(
-                    7,
-                    Creature {
-                        creature_id: 7,
-                        footstep_frames: vec![
-                            StepFrames { left: 0, right: 0 },
-                            StepFrames { left: 12, right: 12 },
-                        ],
-                        ..Creature::default()
-                    },
-                )]
-                .into(),
-            ),
-            ..KwdFile::default()
-        };
-        let mut views = CreatureViews::default();
-        views.0.insert(
-            WorldCreatureId(0),
-            CreatureView {
-                animation: animation::WALK,
-                clip_time: 0.3,
-                previous_clip_time: 0.2,
-                last_position: [0.0, 0.0],
-                repeat: true,
-                hidden_in_world: false,
-                fall_phase: None,
-                recovery_elapsed: 0.0,
-                skeleton_pick: 0,
-            },
-        );
-        // Существо нужно только для id типа и видимости: пустой мир без
-        // тумана, существо без отметки «в руке»/скрытости.
-        let mut world = ok_game::World::new(&KwdFile::default(), &[3]).expect("world");
-        let creature_id = world.push_test_creature([0.0, 0.0], 3, false, false);
-        world.creatures[creature_id.0].creature_id = 7;
-        let creature = world.creature(creature_id).expect("creature").clone();
-        assert_eq!(views.footstep(WorldCreatureId(0), &creature, &kwd), None, "отметка ещё не пересечена");
-        views.0.get_mut(&WorldCreatureId(0)).unwrap().previous_clip_time = 0.3;
-        views.0.get_mut(&WorldCreatureId(0)).unwrap().clip_time = 0.5;
-        assert_eq!(
-            views.footstep(WorldCreatureId(0), &creature, &kwd),
-            Some(Footstep::A),
-            "0.4 с внутри (0.3, 0.5]"
-        );
+        let marks = [12u16, 12];
+        // Отметка 0.4 с ещё не пересечена.
+        assert_eq!(footstep_step(&marks, 0.2, 0.3, 2.0), None);
+        // Пересечена между 0.3 и 0.5.
+        assert_eq!(footstep_step(&marks, 0.3, 0.5, 2.0), Some(Footstep::A));
+        // Уже позади — тихо.
+        assert_eq!(footstep_step(&marks, 0.5, 0.6, 2.0), None);
+        // Без отметок и без длины анимации шага нет.
+        assert_eq!(footstep_step(&[0, 0], 0.3, 0.5, 2.0), None);
+        assert_eq!(footstep_step(&marks, 0.3, 0.5, 0.0), None);
+        // Цикл перемотался вперёд: пересечена отметка до конца и после начала.
+        assert_eq!(footstep_step(&marks, 1.9, 0.1, 2.0), Some(Footstep::A));
     }
 
     #[test]
