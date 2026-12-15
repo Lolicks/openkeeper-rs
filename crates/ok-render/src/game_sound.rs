@@ -14,9 +14,10 @@
 //! `CreatureLand` играет шаг по материалу тайла (`AudioEngine::play_footstep`).
 //!
 //! Не подключено (нет `scene`/`AmbienceDriver` в разрешённых файлах): ambient
-//! beds `AMBIENCE`/`ONE_SHOT_ATMOS` (0x155/0x2EA), `SoundEventFlag.DEFERRED`
-//! (очередь отложенных голосов) и анимационные шаги ходьбы
-//! (`CreatureViewControl.playFootsteps`); API шага уже есть.
+//! beds `AMBIENCE`/`ONE_SHOT_ATMOS` (0x155/0x2EA) и `SoundEventFlag.DEFERRED`
+//! (очередь отложенных голосов). Шаги ходьбы
+//! (`CreatureViewControl.playFootsteps`) запускает окно игры
+//! (`scene.rs`), а не этот модуль.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;

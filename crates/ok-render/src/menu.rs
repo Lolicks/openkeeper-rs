@@ -141,7 +141,7 @@ pub fn run(dk2_root: PathBuf) {
 }
 
 /// Прогресс кампании из `~/.OpenKeeper/openkeeper.properties`.
-fn load_progress() -> CampaignProgress {
+pub(crate) fn load_progress() -> CampaignProgress {
     let Some(path) = CampaignProgress::default_path() else {
         log::warn!("меню: нет HOME/USERPROFILE — прогресс не сохранится");
         return CampaignProgress::new("openkeeper.properties");
@@ -269,7 +269,7 @@ enum LevelOutcome {
 /// Настройки меню, сохраняемые в `openkeeper.properties` теми же ключами,
 /// что и Java `Settings.Setting` (`MasterVolume`, `GameSpeed`, ...).
 #[derive(Clone, Debug, PartialEq)]
-struct MenuSettings {
+pub(crate) struct MenuSettings {
     master_volume: f32,
     music_volume: f32,
     voice_volume: f32,
@@ -306,7 +306,7 @@ impl Default for MenuSettings {
 
 impl MenuSettings {
     /// Прочитать настройки из Properties; отсутствующие ключи — умолчания.
-    fn load(progress: &CampaignProgress) -> Self {
+    pub(crate) fn load(progress: &CampaignProgress) -> Self {
         let defaults = Self::default();
         let float = |key: &str, fallback: f32| {
             progress
@@ -357,7 +357,7 @@ impl MenuSettings {
     }
 
     /// Громкости для [`AudioEngine::set_volumes`].
-    fn volumes(&self) -> Volumes {
+    pub(crate) fn volumes(&self) -> Volumes {
         Volumes::new(
             self.master_volume,
             if self.music_enabled { self.music_volume } else { 0.0 },

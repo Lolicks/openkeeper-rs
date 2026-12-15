@@ -753,6 +753,8 @@ struct App {
     light_state: LightState,
     /// Уровень музыки уровня (`MusicLevel` + `MusicLevelState`).
     music_level: ok_audio::music::MusicLevel,
+    /// Громкости каналов из настроек пользователя (`Main.applySoundSettings`).
+    settings_volumes: Volumes,
     /// Время прошлого кадра (нужно пересборке сцены без аргумента `dt`).
     last_dt: f32,
     /// Навигация камеры по своим дверям/ловушкам Мастерской.
@@ -6092,7 +6094,7 @@ impl App {
     fn start_level_audio(&mut self) {
         let Some(audio) = &self.audio else { return };
         // `Main.applySoundSettings`: громкости настроек игры (дефолты Java).
-        audio.set_volumes(Volumes::default());
+        audio.set_volumes(self.settings_volumes);
         self.update_audio_listener();
         audio.play("AMBIENCE", AMBIENCE_EVENT, None);
         // `SoundState.startLevelBackground`: MusicLevel начинается с SILENT,
@@ -9368,6 +9370,9 @@ pub fn run(
     let event_loop = EventLoop::new().expect("event loop");
     let cursors = CursorManager::new(&dk2_root);
     let effects = EffectSystem::new(EffectCatalog::from_kwd(&kwd));
+    // Настройки пользователя из `~/.OpenKeeper/openkeeper.properties`:
+    // в Java `Settings` читается в каждом обработчике ввода и при звуке.
+    let settings = crate::menu::MenuSettings::load(&crate::menu::load_progress());
     let mut app = App {
         kwd,
         dk2_root,
@@ -9388,7 +9393,12 @@ pub fn run(
         static_scene: None,
         static_phase: (false, false),
         camera: PlayerCamera::new(CameraPreset::default(), [1.0, 1.0]),
-        camera_settings: CameraSettings::default(),
+        camera_settings: CameraSettings {
+            mouse_sensitivity: settings.mouse_sensitivity,
+            mouse_invert: settings.mouse_invert,
+            scroll_speed: settings.scroll_speed,
+        },
+        settings_volumes: settings.volumes(),
         pressed: HashSet::new(),
         cursor: None,
         fullscreen_map: ok_game::fullscreen_map::FullscreenMapState::default(),
