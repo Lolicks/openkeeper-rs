@@ -388,7 +388,8 @@ impl World {
             .and_then(|shots| shots.get(&shot_type_id))
             .is_some_and(|shot| shot.parsed_process_type() == Some(ShotProcessType::SightOfEvil))
         {
-            let radius = i32::from(shot_data1 as i16);
+            // Java передаёт int-значение shotData1 как радиус.
+            let radius = shot_data1 as i32;
             if radius > 0 {
                 let duration = kwd
                     .shots
