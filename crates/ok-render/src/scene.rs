@@ -3093,6 +3093,9 @@ fn build_scene(
     light_cache: Option<&mut StaticLightCache>,
     // Потолок кадра (тоггл `ceilingVisible`, см. `CeilingConfig`).
     ceiling_config: CeilingConfig,
+    // Наведённая сущность (`interactiveControl`): её группы получают
+    // `tagged`-подсветку `setModelHighlight(COLOR_FLASH)`.
+    hovered: Option<HoverTarget>,
 ) -> Scene {
     let build_static = part != ScenePart::Dynamic;
     let build_dynamic = part != ScenePart::Static;
@@ -3678,7 +3681,7 @@ fn build_scene(
     let mut missing_object_models: HashSet<String> = HashSet::new();
     if let Some(meshes) = meshes.as_mut() {
         if let Some(objects) = &kwd.objects {
-            for (_, object) in world.visible_objects() {
+            for (object_id, object) in world.visible_objects() {
                 // Порт `DungeonHeartConstruction`: плаг убирается через 6 с,
                 // шаги и арки скрыты до конца строительства (11 с).
                 if !heart_construction.object_visible(object.object_id) {
@@ -3758,6 +3761,8 @@ fn build_scene(
                     },
                 };
                 let owner = player_color(object.owner_id);
+                // `onHoverStart`: подсветка наведённого объекта.
+                let highlighted = hovered == Some(HoverTarget::Object(object_id));
                 append_mesh(
                     &mut groups,
                     &mut index_by_key,
@@ -3766,7 +3771,7 @@ fn build_scene(
                     object.position,
                     argb(owner[0], owner[1], owner[2], 255),
                     textures,
-                    false,
+                    highlighted,
                     DeformKind::None,
                     TextureVariant::Default,
                     texture_animation,
@@ -3952,6 +3957,9 @@ fn build_scene(
                             fps,
                             time: anim_time,
                         });
+                    // `onHoverStart`: подсветка наведённого существа
+                    // (`setModelHighlight(COLOR_FLASH)`).
+                    let highlighted = hovered == Some(HoverTarget::Creature(id));
                     append_mesh(
                         &mut groups,
                         &mut index_by_key,
@@ -3960,7 +3968,7 @@ fn build_scene(
                         creature.position(),
                         argb(255, 255, 255, 255),
                         textures,
-                        false,
+                        highlighted,
                         DeformKind::None,
                         TextureVariant::Default,
                         texture_animation,
@@ -4327,6 +4335,8 @@ pub(crate) fn build_frontend_scene(
             enabled: false,
             visible: false,
         },
+        // Меню без наведения: подсветки нет.
+        None,
     );
     // Extras добавляются после упаковки/освещения обычной сцены.
     let mut groups = Vec::new();
@@ -5839,6 +5849,9 @@ impl App {
                         enabled: true,
                         visible: self.ceiling_visible,
                     },
+                    // Подсветка наведения — только в динамике: статика
+                    // кешируется и не должна знать о курсоре.
+                    None,
                 );
                 self.prof_static += static_started.elapsed().as_secs_f64();
                 self.prof_static_verts = static_scene.vertices.len();
@@ -5851,6 +5864,8 @@ impl App {
             dynamic_sources.extend(self.update_cursor_light());
             let dynamic_lights = LightField::new(dynamic_sources);
             let dynamic_started = Instant::now();
+            // `interactiveControl` этого кадра: наведение (подсветка модели).
+            let hovered = self.hovered_entity();
             let dynamic = build_scene(
                 world,
                 &self.kwd,
@@ -5874,6 +5889,7 @@ impl App {
                     enabled: true,
                     visible: self.ceiling_visible,
                 },
+                hovered,
             );
             self.prof_dynamic += dynamic_started.elapsed().as_secs_f64();
             self.prof_dynamic_verts = dynamic.vertices.len();
