@@ -1762,6 +1762,9 @@ impl TriggerControl {
                 let creature_id = data_u16(&data, "creatureId") as i16;
                 let level = data_u32(&data, "level").min(255) as u8;
                 let player_id = self.player_id.unwrap_or(0);
+                // `ICreatureEntrance.getEntranceCoordinate`: у Портала
+                // (`ThreeByThreeController`) это `roomInstance.getCenter()`
+                // (только у Сердца FiveByFiveRotated берёт матричный старт).
                 let entrance = world
                     .rooms
                     .iter()
@@ -1783,9 +1786,9 @@ impl TriggerControl {
             }
             // `TriggerControl.java:279-286`: без action point Java не спавнит
             // ничего (`getActionPoint` вернул null) — запасных позиций членов
-            // нет. Центр — целочисленное `(start + end) / 2` (задание аудита;
-            // Java `WorldUtils.ActionPointToVector2f` делит float'ом, что для
-            // чётных сумм совпадает).
+            // нет. Центр — `WorldUtils.ActionPointToVector2f`: деление
+            // float'ом, `(start + end) / 2.0f * TILE_WIDTH` (TILE_WIDTH = 1),
+            // то есть для нечётной суммы получается половина тайла.
             action_type::CREATE_HERO_PARTY => {
                 let party_id = data_u32(&data, "partyId");
                 let action_point_id = data_u32(&data, "actionPointId");
@@ -1795,8 +1798,8 @@ impl TriggerControl {
                     .find(|ap| u32::from(ap.id) == action_point_id)
                     .map(|ap| {
                         [
-                            ((ap.start_x + ap.end_x) / 2) as f32,
-                            ((ap.start_y + ap.end_y) / 2) as f32,
+                            f32::from(ap.start_x + ap.end_x) / 2.0,
+                            f32::from(ap.start_y + ap.end_y) / 2.0,
                         ]
                     })
                 else {
