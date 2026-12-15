@@ -3610,7 +3610,13 @@ impl World {
         fog.update_observers(&observers, |point| self.fog_blocks_sight(kwd, point));
         // `updateSightOfEvil`: окно заклинания тикает игровыми тактами.
         fog.tick_sight(f64::from(tpf) * f64::from(self.logic_ticks_per_second()));
+        // `FogOfWarController.update` -> `fireTilesDirty`: каждый изменившийся
+        // тайл перерисовывается (террейн, факелы, сущности на нём).
+        let dirty = fog.drain_dirty_tiles();
         self.fog = Some(fog);
+        for (x, y) in dirty {
+            Self::mark_fog_changed(&mut self.dirty_tiles, x, y);
+        }
     }
 
     /// Порт `FogOfWarController.blocksSight`: за картой и в SOLID смотреть
