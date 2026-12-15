@@ -2332,7 +2332,7 @@ impl World {
     /// Сокровищница/Сердце — золото, Библиотека — полки и исследователи,
     /// Тюрьма — пленники; остальные типы в порте без контроллера вместимости
     /// (0, как `getMaxCapacity` без object control).
-    pub fn room_text_capacities(&self, room_index: u32) -> RoomCapacities {
+    pub fn room_text_capacities(&self, kwd: &KwdFile, room_index: u32) -> RoomCapacities {
         let mut capacities = RoomCapacities {
             health_percent: self.room_health_percent(room_index),
             ..RoomCapacities::default()

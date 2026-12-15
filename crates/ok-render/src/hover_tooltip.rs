@@ -192,7 +192,7 @@ fn room_tooltip(
     let mut replacer = RoomText {
         world,
         owner_id: tile.owner_id,
-        capacities: room_capacities(world, room_index),
+        capacities: room_capacities(world, kwd, room_index),
     };
     let is_dungeon_heart =
         definition.tile_construction == TileConstruction::FiveByFiveRotated;
@@ -205,8 +205,8 @@ fn room_tooltip(
 }
 
 /// Вместимости комнаты для `RoomTextParser` (`IRoomInformation`).
-fn room_capacities(world: &World, room_index: u32) -> RoomCapacities {
-    world.room_text_capacities(room_index)
+fn room_capacities(world: &World, kwd: &KwdFile, room_index: u32) -> RoomCapacities {
+    world.room_text_capacities(kwd, room_index)
 }
 
 /// `MapTileInformation.getHealthPercent`: `Math.round(health / maxHealth * 100)`.
