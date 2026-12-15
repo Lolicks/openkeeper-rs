@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::archive::{self, ClipFormat, ClipRequest, SoundBank};
+use crate::archive::{self, ClipFormat, ClipRequest, SoundBank, SoundCategory};
 use crate::backend::AudioBackend;
 use crate::decoder;
 use crate::mixer::{self, MixCategory, Mixer, Voice, BUFFER_FRAMES};
@@ -102,16 +102,18 @@ pub struct AudioEngine {
     footstep_clock: Instant,
     /// Каталог звуков: нужен клиенту (`AmbienceDriver`), чтобы узнать,
     /// какие события есть у категории, прежде чем её запускать.
-    bank: Arc<SoundBank>,
+    bank: SoundBank,
 }
 
 impl AudioEngine {
     /// Открывает `dk2_root`, звуковой архив и устройство 44100 Гц, стерео.
     pub fn new(dk2_root: impl AsRef<Path>) -> Result<Self, AudioError> {
-        let bank = Arc::new(SoundBank::open(dk2_root)?);
+        // SoundBank (RefCell внутри) не Send: у каталога свой экземпляр для
+        // клиентских запросов и свой у звукового потока.
+        let bank = SoundBank::open(dk2_root.as_ref())?;
+        let thread_bank = SoundBank::open(dk2_root)?;
         let backend = AudioBackend::start()?;
         let (tx, rx) = mpsc::channel();
-        let thread_bank = Arc::clone(&bank);
         let thread = thread::Builder::new()
             .name("ok-audio".to_string())
             .spawn(move || EngineState::new(thread_bank, backend).run(rx))?;
@@ -379,7 +381,7 @@ struct MusicPlayback {
 }
 
 struct EngineState {
-    bank: Arc<SoundBank>,
+    bank: SoundBank,
     mixer: Mixer,
     backend: AudioBackend,
     /// Активные голоса и их категория (для `stop_all`).
@@ -434,7 +436,7 @@ pub(crate) fn sound_rng_next_int(bound: u32) -> u32 {
 }
 
 impl EngineState {
-    fn new(bank: Arc<SoundBank>, backend: AudioBackend) -> Self {
+    fn new(bank: SoundBank, backend: AudioBackend) -> Self {
         Self {
             bank,
             mixer: Mixer::new(Volumes::default()),

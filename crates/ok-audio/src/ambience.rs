@@ -11,7 +11,7 @@
 //! (шатром от слушателя), две самые «тяжёлые» категории получают по кровати
 //! в центроиде своих тайлов, но не ближе мёртвой зоны в два тайла.
 
-use std::collections::{HashMap, LinkedHashMap};
+use std::collections::HashMap;
 
 use crate::archive::SoundCategory;
 use crate::category::SfxEvent;
@@ -370,14 +370,14 @@ impl Bed {
 /// Порт `AmbienceBeds`: кровати комнат и местности вокруг слушателя.
 pub struct AmbienceBeds {
     categories: HashMap<String, Option<SoundCategory>>,
-    beds: LinkedHashMap<String, Bed>,
+    beds: Vec<(String, Bed)>,
 }
 
 impl AmbienceBeds {
     pub fn new() -> Self {
         Self {
             categories: HashMap::new(),
-            beds: LinkedHashMap::new(),
+            beds: Vec::new(),
         }
     }
 
@@ -393,7 +393,7 @@ impl AmbienceBeds {
         let regions = self.collect_regions(engine, cells);
         let winners = select_winners(regions);
 
-        self.beds.retain(|name, bed| {
+        self.beds.retain_mut(|(name, bed)| {
             let keep = winners.iter().any(|(winner, _)| winner == name);
             if !keep {
                 bed.stop(engine);
@@ -403,10 +403,10 @@ impl AmbienceBeds {
 
         for (name, region) in winners {
             let position = Position::new(
-                listener.x() + dead_zone(region.centroid_x() - GRID_CENTER as f64),
-                listener.y() + dead_zone(region.centroid_y() - GRID_CENTER as f64),
+                listener.x + dead_zone(region.centroid_x() - GRID_CENTER as f64),
+                listener.y + dead_zone(region.centroid_y() - GRID_CENTER as f64),
             );
-            if let Some(bed) = self.beds.get_mut(&name) {
+            if let Some((_, bed)) = self.beds.iter_mut().find(|(key, _)| *key == name) {
                 bed.update(engine, now, position);
             } else {
                 let Some(category) = self.categories.get(&name).cloned().flatten() else {
@@ -419,14 +419,14 @@ impl AmbienceBeds {
                     position,
                 };
                 bed.update(engine, now, position);
-                self.beds.insert(name, bed);
+                self.beds.push((name, bed));
             }
         }
     }
 
     /// `stop`: всё гаснет.
     pub fn stop(&mut self, engine: &AudioEngine) {
-        for bed in self.beds.values_mut() {
+        for (_, bed) in self.beds.iter_mut() {
             bed.stop(engine);
         }
         self.beds.clear();
@@ -437,15 +437,18 @@ impl AmbienceBeds {
     }
 
     pub fn bed_position(&self, category: &str) -> Option<Position> {
-        self.beds.get(category).map(|bed| bed.position)
+        self.beds
+            .iter()
+            .find(|(name, _)| name == category)
+            .map(|(_, bed)| bed.position)
     }
 
     fn collect_regions(
         &mut self,
         engine: &AudioEngine,
         cells: Option<&[Option<String>]>,
-    ) -> LinkedHashMap<String, Region> {
-        let mut regions: LinkedHashMap<String, Region> = LinkedHashMap::new();
+    ) -> Vec<(String, Region)> {
+        let mut regions: Vec<(String, Region)> = Vec::new();
         let Some(cells) = cells else {
             return regions;
         };
@@ -458,7 +461,14 @@ impl AmbienceBeds {
                 continue;
             }
             let (x, y) = (i % GRID_SIZE, i / GRID_SIZE);
-            regions.entry(name.clone()).or_default().add(x, y);
+            match regions.iter_mut().find(|(key, _)| key == name) {
+                Some((_, region)) => region.add(x, y),
+                None => {
+                    let mut region = Region::default();
+                    region.add(x, y);
+                    regions.push((name.clone(), region));
+                }
+            }
         }
         regions
     }
@@ -477,8 +487,8 @@ impl AmbienceBeds {
 
 /// `selectWinners`: сортировка по весу (стабильная, при равенстве побеждает
 /// встреченная раньше), не больше `MAX_BEDS`.
-fn select_winners(regions: LinkedHashMap<String, Region>) -> Vec<(String, Region)> {
-    let mut sorted: Vec<(String, Region)> = regions.into_iter().collect();
+fn select_winners(regions: Vec<(String, Region)>) -> Vec<(String, Region)> {
+    let mut sorted = regions;
     sorted.sort_by(|a, b| b.1.weight.cmp(&a.1.weight));
     sorted.truncate(MAX_BEDS);
     sorted
@@ -569,8 +579,8 @@ impl AmbienceDriver {
     ) {
         let mut scale = 0.0f32;
         if let Some(torch) = nearest_torch {
-            let dx = f64::from(listener.x() - torch.x());
-            let dy = f64::from(listener.y() - torch.y());
+            let dx = f64::from(listener.x - torch.x);
+            let dy = f64::from(listener.y - torch.y);
             let distance = (dx * dx + dy * dy).sqrt();
             scale = (1.0 - 0.25 * distance * distance).max(0.0) as f32;
         }
