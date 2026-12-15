@@ -389,7 +389,7 @@ impl World {
             .is_some_and(|shot| shot.parsed_process_type() == Some(ShotProcessType::SightOfEvil))
         {
             // Java передаёт int-значение shotData1 как радиус.
-            let radius = shot_data1 as i32;
+            let radius = shot_data1;
             if radius > 0 {
                 let duration = kwd
                     .shots
