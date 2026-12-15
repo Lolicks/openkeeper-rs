@@ -18,6 +18,18 @@ const IS_BARRICADE: u32 = 0x0040;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WorldDoorId(usize);
 
+impl WorldDoorId {
+    /// Внутренний индекс слота (порядок создания).
+    pub fn index(self) -> usize {
+        self.0
+    }
+
+    /// Ссылка по индексу слота — обратная к [`WorldDoorId::index`].
+    pub fn from_index(index: usize) -> Self {
+        Self(index)
+    }
+}
+
 /// Порт компонента `DoorViewState`: визуальное состояние двери
 /// (`DoorsController.loadDoor`, `DoorViewSystem`, `DoorViewControl`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -257,6 +269,12 @@ impl World {
     /// Все живые двери в порядке создания (для рендера).
     pub fn doors(&self) -> impl Iterator<Item = &WorldDoor> {
         self.doors.entries.iter().filter_map(Option::as_ref)
+    }
+
+    /// Живые двери со стабильными id в порядке создания (порт
+    /// `DoorViewState`-набора `WorkshopCameraCycler`).
+    pub fn doors_with_ids(&self) -> impl Iterator<Item = (WorldDoorId, &WorldDoor)> {
+        self.door_entries()
     }
 
     /// Живые двери со стабильными id в порядке создания.

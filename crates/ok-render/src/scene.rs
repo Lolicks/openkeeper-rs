@@ -42,6 +42,7 @@ use crate::tile_picker::{self, TagDrag};
 use crate::torch;
 use crate::torch_flame;
 use crate::water;
+use crate::workshop_camera_cycler::WorkshopCameraCycler;
 use ok_assets::kwd::art::{art_resource_flag, light_flag, ArtResourceData, Light};
 use ok_assets::kwd::catalog::{object_flag, room_flag};
 use ok_assets::kwd::catalog2::door_flag;
@@ -740,6 +741,8 @@ struct App {
     hovered_hint: bool,
     /// Музыка дискотек Казино (`DiscoViewState`).
     disco_view: DiscoView,
+    /// Навигация камеры по своим дверям/ловушкам Мастерской.
+    workshop_cycler: WorkshopCameraCycler,
     /// Применённый множитель громкости музыки уровня (чтобы не слать
     /// `set_volumes` каждый кадр).
     applied_music_factor: f32,
@@ -4648,6 +4651,47 @@ impl App {
         })
     }
 
+    /// ПКМ по иконке Мастерской: камера к следующему экземпляру двери/ловушки
+    /// этого типа (`WorkshopCameraCycler` через `cycleDoor`/`cycleTrap`).
+    /// Возвращает `true`, если клик поглощён.
+    fn hud_right_click(&mut self) -> bool {
+        let Some(cursor) = self.cursor else {
+            return false;
+        };
+        let items = self.hud_state.active_items.clone();
+        let active_tab = self.hud_state.active_tab;
+        let Some(HudAction::Item(tab, id)) = self.hud_assets.as_ref().and_then(|assets| {
+            assets.hit_with_items(cursor.x as f32, cursor.y as f32, items.as_deref(), active_tab)
+        }) else {
+            return false;
+        };
+        if tab != HudTab::Workshop {
+            return false;
+        }
+        let item_id = u8::try_from(id).unwrap_or(0);
+        let is_door = self
+            .kwd
+            .doors
+            .as_ref()
+            .is_some_and(|doors| doors.contains_key(&item_id));
+        let target = match self.world.as_ref() {
+            Some(world) => {
+                if is_door {
+                    self.workshop_cycler.next_door(world, LOCAL_PLAYER, item_id)
+                } else {
+                    self.workshop_cycler.next_trap(world, LOCAL_PLAYER, item_id)
+                }
+            }
+            None => None,
+        };
+        let Some(position) = target else {
+            // Клик по иконке всё равно поглощён HUD.
+            return true;
+        };
+        self.start_pan([position[0], position[2]], true);
+        true
+    }
+
     /// Команды экрана `hud` на текущий кадр (значения мира + видимость).
     fn hud_commands(&mut self) -> Option<Vec<ok_ui::DrawCommand>> {
         let size = self.window.as_ref()?.inner_size();
@@ -6449,9 +6493,11 @@ impl ApplicationHandler for App {
                 state: ElementState::Released,
                 ..
             } => {
-                // `MinimapPanelState.onMouseButtonEvent`: ПКМ по панели
-                // миникарты отменяет инструмент и открывает полную карту.
-                if !self.open_fullscreen_map_from_minimap() {
+                // Nifty поглощает ПКМ над HUD (иконка Мастерской, панель
+                // миникарты); иначе — мировое действие руки.
+                if !self.hud_right_click()
+                    && !self.open_fullscreen_map_from_minimap()
+                {
                     self.right_mouse_button();
                 }
             }
@@ -8259,6 +8305,7 @@ pub fn run(
         main_texts: MainTexts::new(HashMap::new()),
         hovered_hint: false,
         disco_view: DiscoView::new(),
+        workshop_cycler: WorkshopCameraCycler::default(),
         applied_music_factor: 1.0,
         system_messages: Vec::new(),
         message_box: None,
