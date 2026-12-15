@@ -455,9 +455,10 @@ pub struct RoomIconText<'a> {
 }
 
 impl RoomIconText<'_> {
-    /// Все параметры, что поддерживает парсер (для заменителя окна).
+    /// Замена параметра без `&mut` (для заменителя окна).
     pub fn replacement(&self, parameter: TextParameter) -> String {
-        self.get_replacement(parameter)
+        let mut clone = RoomIconText { room: self.room };
+        clone.get_replacement(parameter)
     }
 }
 
