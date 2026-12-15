@@ -137,6 +137,9 @@ impl World {
             if !generator.enabled || now <= generator.next_time {
                 continue;
             }
+            // `slot < getEffectIds().size() ? get(slot) : 0`: в порте
+            // `effect_ids` всегда длины 4 (KWD даёт ровно четыре), поэтому
+            // слот 0..3 всегда валиден.
             let effect_id = generator.effect_ids[self.fast_math.next_int(4) as usize];
             if effect_id == 0 {
                 continue;
