@@ -4520,10 +4520,7 @@ impl App {
             return Vec::new();
         };
         let visible = self.world.is_some() && !self.cursor_on_gui() && !self.fullscreen_map.is_open();
-        let Some(icon) = (visible
-            .then(|| self.interaction_kind.icon())
-            .flatten())
-        else {
+        let Some(icon) = self.interaction_kind.icon().filter(|_| visible) else {
             return Vec::new();
         };
         let feedback = self
@@ -7199,13 +7196,14 @@ impl App {
                 let room_id = u8::try_from(self.interaction_item).unwrap_or(0);
                 if room_id != 0
                     && self.placement_valid(InteractionTarget::Rect(order.tiles))
-                    && let Some(simulation) = &mut self.simulation
                 {
-                    simulation.queue_room_build(
-                        (order.tiles.min.0, order.tiles.min.1),
-                        (order.tiles.max.0, order.tiles.max.1),
-                        room_id,
-                    );
+                    if let Some(simulation) = &mut self.simulation {
+                        simulation.queue_room_build(
+                            (order.tiles.min.0, order.tiles.min.1),
+                            (order.tiles.max.0, order.tiles.max.1),
+                            room_id,
+                        );
+                    }
                 }
             }
             InteractionKind::Sell => {
