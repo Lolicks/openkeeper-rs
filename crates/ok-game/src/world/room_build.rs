@@ -325,6 +325,10 @@ impl World {
         if let Some(room_index) = self.tile(x, y).and_then(|tile| tile.room_id) {
             self.construct_single_room_furniture(kwd, room_index);
             self.register_built_room(kwd, room_index);
+            // `MapController.notifyTileChange` -> `onTileOwnerChanged` и
+            // `PlayerRoomControl.onBuild` -> `onRoomBuilt`.
+            self.on_tile_owner_changed(&[(x, y)]);
+            self.on_room_built(player_id, room_index);
         }
         self.mark_dirty(kwd, x, y);
     }

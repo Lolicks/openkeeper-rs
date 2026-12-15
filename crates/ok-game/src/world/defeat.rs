@@ -330,6 +330,9 @@ impl World {
         }
         self.change_terrain(kwd, x, y, terrain_id);
         self.mark_dirty(kwd, x, y);
+        // `MapController.notifyTileChange` -> `FogOfWarController
+        // .onTileOwnerChanged`.
+        self.on_tile_owner_changed(&[(x, y)]);
     }
 
     /// Порт `KeeperDefeatSystem.abandonLand` (Java KeeperDefeatSystem.java:238-260).

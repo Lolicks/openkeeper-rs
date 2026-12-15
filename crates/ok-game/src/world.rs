@@ -3239,6 +3239,10 @@ impl World {
         // `PlayerRoomControl.onCaptured` -> `onBuild`: у нового владельца
         // появляется комната, а с ней и местоположение Сердца (E24).
         self.on_room_built(room_index);
+        // `FogOfWarController.onTileOwnerChanged`: захваченные тайлы нового
+        // владельца раскрываются, особая комната — целиком.
+        self.on_tile_owner_changed(&room.coordinates);
+        self.on_room_built(player_id, room_index);
     }
 
     /// Порт `PlayerRoomControl.onBuild` в части `Keeper.dungeonHeartLocation`
@@ -3410,6 +3414,52 @@ impl World {
         }
 
         self.fog = Some(fog);
+    }
+
+    /// Порт `FogOfWarController.onTileOwnerChanged`: тайл, перешедший во
+    /// владение наблюдателя, становится исследованным. Вызывается после
+    /// смены владельца (захват комнаты, alterTerrain).
+    pub fn on_tile_owner_changed(&mut self, points: &[crate::navigation::Point]) {
+        let Some(fog) = self.fog.as_mut() else {
+            return;
+        };
+        let viewer_id = fog.viewer_id();
+        for &(x, y) in points {
+            if self
+                .tile(x, y)
+                .is_some_and(|tile| tile.owner_id == viewer_id)
+            {
+                fog.explore(i32::from(x), i32::from(y));
+            }
+        }
+    }
+
+    /// Порт `FogOfWarController.onRoomBuilt`: особые комнаты (`_3_BY_3`,
+    /// `_3_BY_3_ROTATED`, `_5_BY_5_ROTATED`) наблюдателя раскрываются
+    /// целиком сразу.
+    pub fn on_room_built(&mut self, owner_id: u8, room_index: u32) {
+        let Some(fog) = self.fog.as_mut() else {
+            return;
+        };
+        if fog.viewer_id() != owner_id {
+            return;
+        }
+        let Some(room) = self.rooms.get(room_index as usize) else {
+            return;
+        };
+        let Some(definition) = self.rooms_by_terrain_id.as_ref().and_then(|rooms| rooms.get(&room.terrain_id)) else {
+            return;
+        };
+        if matches!(
+            definition.tile_construction,
+            ok_assets::kwd::catalog::TileConstruction::ThreeByThree
+                | ok_assets::kwd::catalog::TileConstruction::ThreeByThreeRotated
+                | ok_assets::kwd::catalog::TileConstruction::FiveByFiveRotated
+        ) {
+            for &(x, y) in &room.coordinates {
+                fog.explore(i32::from(x), i32::from(y));
+            }
+        }
     }
 
     /// Порт `FogOfWarController.startSightOfEvil` для локального
