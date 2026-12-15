@@ -5201,6 +5201,25 @@ impl App {
                 }
                 true
             }
+            crate::hud::TooltipTarget::CallToArms => {
+                // `zoomToCallToArms()`: камера к поднятому знамени.
+                // `getRaisedBanner` в Java требует ещё и анимацию ресурса 1;
+                // такого состояния знамени в порте нет, берётся поднятое.
+                let position = self.world.as_ref().and_then(|world| {
+                    world
+                        .banners()
+                        .find(|(_, banner)| {
+                            banner.owner_id == LOCAL_PLAYER && banner.is_up()
+                        })
+                        .map(|(_, banner)| {
+                            [f32::from(banner.position.0), f32::from(banner.position.1)]
+                        })
+                });
+                if let Some(position) = position {
+                    self.start_pan(position, false);
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -5809,6 +5828,14 @@ impl App {
             // `togglePanel` двигает bottomPanel; здесь — видимость сообщений.
             HudAction::TogglePanel => {
                 self.hud_state.message_box_visible = !self.hud_state.message_box_visible
+            }
+            // `cancelCallToArms()`: знамя опускается, если оно поднято и
+            // волна уже началась (`ObjectsController.cancelCallToArms`).
+            HudAction::CallToArms => {
+                let now = self.world.as_ref().map_or(0.0, |world| world.game_time());
+                if let Some(world) = &mut self.world {
+                    world.cancel_call_to_arms(&self.kwd, LOCAL_PLAYER, now);
+                }
             }
             // `mapbf-03` (`resizeMap()`): левый клик — зум внутрь; растровый
             // throttle пересоберёт кадр на следующем `update`.

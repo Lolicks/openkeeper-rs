@@ -140,6 +140,9 @@ pub enum HudAction {
     /// `#back`/`#forward` прокрутки вкладки (`CustomScroll.back/forward`).
     TabScrollBack,
     TabScrollForward,
+    /// Знамя Call to Arms поднято: левый клик снимает его
+    /// (`cancelCallToArms()`), правый зумит (`zoomToCallToArms()`).
+    CallToArms,
 }
 
 impl HudAction {
@@ -599,6 +602,7 @@ impl HudAssets {
             HudAction::Tab(HudTab::Rooms) => TooltipTarget::TabRoom,
             HudAction::Tab(HudTab::Spells) => TooltipTarget::TabSpell,
             HudAction::Tab(HudTab::Workshop) => TooltipTarget::TabWorkshop,
+            HudAction::CallToArms => TooltipTarget::CallToArms,
             // Иконки вкладок и прочее без `onHover`-подсказки в панели.
             HudAction::Item(..) | HudAction::TabScrollBack | HudAction::TabScrollForward => {
                 return None
@@ -664,7 +668,6 @@ impl HudAssets {
                 }
             }
         }
-        // Кнопки миникарты тоже могут перекрываться внутренними узлами.
         let contains = |id: &str| {
             screen.rect(id).is_some_and(|rect| {
                 x >= rect[0]
@@ -673,6 +676,11 @@ impl HudAssets {
                     && y <= rect[1] + rect[3]
             })
         };
+        // Индикатор поднятого знамени (`callToArms`).
+        if contains("callToArms") {
+            return Some(HudAction::CallToArms);
+        }
+        // Кнопки миникарты тоже могут перекрываться внутренними узлами.
         if contains("menuButton") {
             return Some(HudAction::PauseMenu);
         }
