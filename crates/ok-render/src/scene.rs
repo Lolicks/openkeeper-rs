@@ -749,6 +749,10 @@ struct App {
     hovered_hint: bool,
     /// Музыка дискотек Казино (`DiscoViewState`).
     disco_view: DiscoView,
+    /// Мерцание факелов и пульсация порталов (`LightModulators`).
+    light_state: LightState,
+    /// Время прошлого кадра (нужно пересборке сцены без аргумента `dt`).
+    last_dt: f32,
     /// Навигация камеры по своим дверям/ловушкам Мастерской.
     workshop_cycler: WorkshopCameraCycler,
     /// Страница меню паузы (`pauseMenuNavigate`).
@@ -1095,11 +1099,11 @@ fn terrain_ambient(
 // цвет каналов /255 с over-bright бонусами, player-coloured и флаги
 // (torch edge tint, yields-to-torches) как в шейдере.
 //
-// TODO(R1): пульсация/мерцание (flicker/pulse) источников — модель
-// перенесена (`light_modulator::{Modulator, Flicker}`), но статика
-// запекается один раз, а её источники не читают модулятор; чтобы мерцали
-// факелы и PULSE-источники, их надо убрать из статической запечки и
-// добавлять каждый кадр в dynamic-набор с `getEffectiveIntensity`.
+// Мерцание факелов и таймерная пульсация порталов перенесены
+// (`light_modulator::{Modulator, Flicker}`, `LightState`): их источники
+// каждый кадр идут в dynamic-набор с `getEffectiveIntensity`/
+// `updatePresentation`. PULSE-флаги thing-света (существа, объекты) пока
+// не читают модулятор.
 // Движущиеся источники (существа/объекты и курсорный свет,
 // `App::update_cursor_light`) освещают только dynamic-вершины, а не
 // закэшированный террейн; claim scan (цвет по воспринятому тайлу),
@@ -1148,6 +1152,20 @@ const DEFAULT_TORCH_HEIGHT_FALLBACK: f32 = 1.5;
 const PORTAL_LIGHT_RADIUS_TILES: f32 = 1.4;
 const PORTAL_LIGHT_INTENSITY: f32 = 2.0;
 const PORTAL_LIGHT_RGB: [u32; 3] = [255, 33, 26];
+/// `LightConstants.PORTAL_LIGHT_PULSE_SECONDS`/`PORTAL_LIGHT_DIP_SECONDS`/
+/// `PORTAL_LIGHT_MIN_BRIGHTNESS`: таймер пульсации света портала.
+const PORTAL_LIGHT_PULSE_SECONDS: f32 = 2.5;
+const PORTAL_LIGHT_DIP_SECONDS: f32 = 1.0;
+const PORTAL_LIGHT_MIN_BRIGHTNESS: f32 = 0.5;
+
+/// Базовый цвет света портала в целых каналах 0..256 (`LightSource.baseColour`).
+fn portal_light_base() -> [i32; 3] {
+    [
+        PORTAL_LIGHT_RGB[0] as i32,
+        PORTAL_LIGHT_RGB[1] as i32,
+        PORTAL_LIGHT_RGB[2] as i32,
+    ]
+}
 /// `LightConstants.CURSOR_LIGHT_*`.
 const CURSOR_LIGHT_RADIUS_TILES: f32 = 1.5;
 const CURSOR_LIGHT_INTENSITY: f32 = 255.0 / 128.0;
@@ -1172,6 +1190,105 @@ struct LightSource {
     intensity: f32,
     radius: f32,
     flags: u16,
+}
+
+/// Живые модуляторы мерцающих источников (`LightModulators`): мерцание
+/// факелов и пульсация света порталов пересчитываются каждый кадр, поэтому
+/// эти источники идут в динамический набор, а не в статическую запечку.
+struct LightState {
+    /// Мерцание факелов в порядке `torch::build`.
+    torches: Vec<crate::light_modulator::Flicker>,
+    /// Пульсация света порталов по номеру комнаты.
+    portals: HashMap<u32, crate::light_modulator::Modulator>,
+    /// Общий поток случайности мерцания (`LightModulators.random`) —
+    /// никогда не пересекается с потоком симуляции.
+    flicker_random: ok_game::navigation::JavaRandom,
+    /// Дешёвое освещение (`Setting.CHEAP_LIGHTING`) выключает мерцание.
+    cheap_lighting: bool,
+    /// Накопленное время кадра для двух часов модуляторов.
+    tick_accumulator: f32,
+    flicker_accumulator: f32,
+}
+
+impl Default for LightState {
+    fn default() -> Self {
+        Self {
+            torches: Vec::new(),
+            portals: HashMap::new(),
+            flicker_random: ok_game::navigation::JavaRandom::new(0),
+            cheap_lighting: false,
+            tick_accumulator: 0.0,
+            flicker_accumulator: 0.0,
+        }
+    }
+}
+
+impl LightState {
+    /// `LightModulators.update(tpf)`: такты симуляции для пульсации и
+    /// 10 Гц шагов мерцания, затем представление пульсации по времени кадра.
+    fn update(&mut self, dt: f32) {
+        let base = portal_light_base();
+        self.tick_accumulator += dt;
+        let tick_interval = 1.0 / crate::light_modulator::SIMULATION_TICKS_PER_SECOND;
+        while self.tick_accumulator >= tick_interval {
+            self.tick_accumulator -= tick_interval;
+            for modulator in self.portals.values_mut() {
+                let mut out = base;
+                modulator.apply(base, &mut out);
+            }
+        }
+        self.flicker_accumulator += dt;
+        let flicker_interval = 1.0 / crate::light_modulator::FLICKER_HZ;
+        while self.flicker_accumulator >= flicker_interval {
+            self.flicker_accumulator -= flicker_interval;
+            let Self {
+                torches,
+                flicker_random,
+                ..
+            } = self;
+            for flicker in torches {
+                flicker.step(flicker_random);
+            }
+        }
+        // `LightSource.updatePresentation(tpf)`: пульсация по времени кадра.
+        for modulator in self.portals.values_mut() {
+            let mut out = base;
+            modulator.update_presentation(dt, base, &mut out);
+        }
+    }
+
+    /// Синхронизировать пульсирующие света порталов с комнатами индексов
+    /// `rooms`: недостающие создаются (`addPortalLight`), лишние снимаются
+    /// (`removeRoomLight`).
+    fn sync_portals(&mut self, rooms: impl Iterator<Item = u32>) {
+        let rooms: std::collections::HashSet<u32> = rooms.collect();
+        self.portals.retain(|index, _| rooms.contains(index));
+        for index in rooms {
+            self.portals.entry(index).or_insert_with(|| {
+                let mut modulator = crate::light_modulator::Modulator::new();
+                let period = (PORTAL_LIGHT_PULSE_SECONDS
+                    * crate::light_modulator::SIMULATION_TICKS_PER_SECOND)
+                    .round() as i32;
+                let dip = (PORTAL_LIGHT_DIP_SECONDS
+                    * crate::light_modulator::SIMULATION_TICKS_PER_SECOND)
+                    .round() as i32;
+                modulator.pulse_timed(period, dip, PORTAL_LIGHT_MIN_BRIGHTNESS);
+                modulator
+            });
+        }
+    }
+
+    /// Синхронизировать число мерцаний с факелами и включить/выключить их
+    /// по настройке дешёвого освещения.
+    fn sync(&mut self, torch_count: usize, cheap_lighting: bool) {
+        self.torches
+            .resize_with(torch_count, || crate::light_modulator::Flicker::new(true));
+        self.torches.truncate(torch_count);
+        self.cheap_lighting = cheap_lighting;
+        for flicker in &mut self.torches {
+            flicker.apply_cheap_lighting(cheap_lighting);
+        }
+    }
 }
 
 /// Порт `DkFalloff.glsllib` `dkFalloff`.
@@ -1908,9 +2025,23 @@ fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
         });
     }
 
+    sources
+}
+
+/// Мерцающие источники: факелы (`addTorchLight`, мерцание) и свет порталов
+/// (`addPortalLight`, пульсация). Они пересчитываются каждый кадр
+/// (`LightState`), поэтому не входят в статическую запечку.
+fn collect_modulated_lights(
+    world: &ok_game::World,
+    kwd: &KwdFile,
+    state: &LightState,
+    torches: &[torch::TorchPlacement],
+) -> Vec<LightSource> {
+    let mut sources = Vec::new();
+
     // addTorch: те же позиции моделей, что строит torch::build (он уже
     // пропускает неисследованные тайлы, `handleTorch` в Java).
-    for placement in torch::build(world, kwd) {
+    for (index, placement) in torches.iter().enumerate() {
         let Some((x, y, direction)) = torch_tile_from_position(placement.position) else {
             continue;
         };
@@ -1918,17 +2049,19 @@ fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
         else {
             continue;
         };
+        // `getEffectiveIntensity`: интенсивность на текущий шаг мерцания.
+        let scale = state.torches.get(index).map_or(1.0, |flicker| flicker.scale());
         sources.push(LightSource {
             position: torch_light_position(x, y, direction, height),
             color,
-            intensity,
+            intensity: intensity * scale,
             radius,
             flags: LIGHT_FLAG_TORCH,
         });
     }
 
     // Portal light комнат 3 (Portal) и 25 (Hero Portal).
-    for room in &world.rooms {
+    for (room_index, room) in world.rooms.iter().enumerate() {
         if room.room_id != 3 && room.room_id != 25 || room.coordinates.is_empty() {
             continue;
         }
@@ -1947,13 +2080,21 @@ fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
             })
             .copied();
         let Some((x, y)) = nearest else { continue };
-        sources.push(LightSource {
-            position: [x as f32, 0.49, y as f32],
-            color: [
+        // `LightSource.updatePresentation` уже отработал в
+        // `LightModulators.update` (см. `LightState::update`), здесь только
+        // текущий цвет источника; до первого такта он базовый.
+        let color = state
+            .portals
+            .get(&(room_index as u32))
+            .and_then(|modulator| modulator.presented_color())
+            .unwrap_or([
                 unit_channel(PORTAL_LIGHT_RGB[0]),
                 unit_channel(PORTAL_LIGHT_RGB[1]),
                 unit_channel(PORTAL_LIGHT_RGB[2]),
-            ],
+            ]);
+        sources.push(LightSource {
+            position: [x as f32, 0.49, y as f32],
+            color,
             intensity: PORTAL_LIGHT_INTENSITY,
             radius: PORTAL_LIGHT_RADIUS_TILES,
             flags: 0,
@@ -5819,6 +5960,20 @@ impl App {
     fn rebuild_scene(&mut self) {
         self.refresh_hud_items();
         if let Some(world) = &self.world {
+            // `LightModulators.update`: часы мерцания/пульсации.
+            let torches = torch::build(world, &self.kwd);
+            self.light_state.sync(torches.len(), false);
+            self.light_state.update(self.last_dt);
+            // Свет порталов пульсирует по комнатам; `addPortalLight` заменяет
+            // свет комнаты, `removeRoomLight` снимает свет снятой.
+            self.light_state.sync_portals(
+                world
+                    .rooms
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, room)| room.room_id == 3 || room.room_id == 25)
+                    .map(|(index, _)| index as u32),
+            );
             let phase = self.heart_construction.visibility_phase();
             // Статика строится один раз (и при смене фазы сердца), динамика —
             // каждый кадр: сердце анимировано, пламя — billboard.
@@ -5871,6 +6026,14 @@ impl App {
             // Текущие источники сущностей (двигаются каждый кадр) плюс
             // курсорный свет (`updateCursorLight` вызывается каждый кадр).
             let mut dynamic_sources = collect_entity_lights(world, &self.kwd);
+            // Мерцающие факелы и пульсирующие порталы пересчитываются каждый
+            // кадр, поэтому живут в динамике, а не в статической запечке.
+            dynamic_sources.extend(collect_modulated_lights(
+                world,
+                &self.kwd,
+                &self.light_state,
+                &torches,
+            ));
             dynamic_sources.extend(self.update_cursor_light());
             let dynamic_lights = LightField::new(dynamic_sources);
             let dynamic_started = Instant::now();
@@ -8441,6 +8604,7 @@ impl App {
         // Порт jME `tpf`: реальное время кадра, без обрезки (как в Java).
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
+        self.last_dt = dt;
         self.anim_time += dt;
         // Пауза оригинала (`GameLoopManager.pause`): логика, руление и
         // анимационные системы стоят, рендер и камера продолжают.
@@ -9083,6 +9247,8 @@ pub fn run(
         main_texts: MainTexts::new(HashMap::new()),
         hovered_hint: false,
         disco_view: DiscoView::new(),
+        light_state: LightState::default(),
+        last_dt: 0.0,
         workshop_cycler: WorkshopCameraCycler::default(),
         pause_menu: PauseMenu::default(),
         quit_requested: false,

@@ -7,7 +7,9 @@
 use ok_game::navigation::JavaRandom;
 
 /// `LightConstants.MAX_COLOUR`.
-pub const MAX_COLOUR: i32 = 256;
+pub const MAX_COLOUR: i32 = 511;
+/// `LightConstants.COLOUR_SCALE`: делитель целых каналов при выводе цвета.
+pub const COLOUR_SCALE: f32 = 255.0;
 /// `LightConstants.SIMULATION_TICKS_PER_SECOND`.
 pub const SIMULATION_TICKS_PER_SECOND: f32 = 30.0;
 /// `LightConstants.FLICKER_HZ`.
@@ -46,6 +48,9 @@ pub struct Modulator {
     pulse_elapsed_seconds: f32,
     pulse_dip_ticks: i32,
     pulse_minimum_scale: i32,
+    /// Текущий цвет источника после `updatePresentation`
+    /// (`LightSource.colour`); `None` пока пульсация не считалась.
+    presented: Option<[i32; 3]>,
 }
 
 impl Modulator {
@@ -61,6 +66,7 @@ impl Modulator {
             pulse_elapsed_seconds: 0.0,
             pulse_dip_ticks: 0,
             pulse_minimum_scale: 0,
+            presented: None,
         }
     }
 
@@ -132,6 +138,19 @@ impl Modulator {
         for (i, value) in out.iter_mut().enumerate() {
             *value = (base[i] as f32 * scale).round() as i32;
         }
+        self.presented = Some(*out);
+    }
+
+    /// Текущий цвет источника, посчитанный последним `updatePresentation`;
+    /// `None`, пока пульсация ещё не считалась.
+    pub fn presented_color(&self) -> Option<[f32; 3]> {
+        self.presented.map(|[r, g, b]| {
+            [
+                r as f32 / COLOUR_SCALE,
+                g as f32 / COLOUR_SCALE,
+                b as f32 / COLOUR_SCALE,
+            ]
+        })
     }
 
     fn apply_pulse(&mut self, base: [i32; 3], out: &mut [i32; 3]) {
@@ -195,21 +214,11 @@ impl Modulator {
 
 /// Мерцание источника (`LightSource.flickerScale`): случайное блуждание
 /// множителя интенсивности на часах `FLICKER_HZ`.
+#[derive(Debug)]
 pub struct Flicker {
     capable: bool,
     flickers: bool,
     scale: f32,
-    rng: JavaRandom,
-}
-
-impl std::fmt::Debug for Flicker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Flicker")
-            .field("capable", &self.capable)
-            .field("flickers", &self.flickers)
-            .field("scale", &self.scale)
-            .finish_non_exhaustive()
-    }
 }
 
 impl Flicker {
@@ -218,8 +227,6 @@ impl Flicker {
             capable,
             flickers: capable,
             scale: 1.0,
-            // Свой поток случайности, не общий с симуляцией.
-            rng: JavaRandom::new(0),
         }
     }
 
@@ -237,12 +244,14 @@ impl Flicker {
         self.scale
     }
 
-    /// `flickerStep(random)`: один шаг случайного блуждания.
-    pub fn step(&mut self) {
+    /// `flickerStep(random)`: один шаг случайного блуждания. Поток
+    /// случайности общий для всех источников (`LightModulators.random`),
+    /// поэтому он передаётся снаружи.
+    pub fn step(&mut self, random: &mut JavaRandom) {
         if !self.flickers {
             return;
         }
-        self.scale += (self.rng.next_float() * 2.0 - 1.0) * FLICKER_STEP;
+        self.scale += (random.next_float() * 2.0 - 1.0) * FLICKER_STEP;
         self.scale = self.scale.clamp(FLICKER_MIN, FLICKER_MAX);
     }
 }
@@ -273,6 +282,27 @@ mod tests {
         assert_eq!(modulator.phase, before + PULSE_STEP);
     }
 
+    /// Таймерная пульсация держит полный цвет и в конце периода кратко
+    /// затемняется; посчитанный цвет запоминается для чтения источником.
+    #[test]
+    fn timed_pulse_dims_at_the_end_of_the_period() {
+        let mut modulator = Modulator::new();
+        // Период 30 тактов = 1 с, затухание 6 тактов = 0.2 с, минимум 0.5.
+        modulator.pulse_timed(30, 6, 0.5);
+        let base = [200, 100, 50];
+        let mut out = [0; 3];
+        // Середина периода: полная яркость.
+        modulator.update_presentation(0.4, base, &mut out);
+        assert_eq!(out, base);
+        // Половина затухания: ровно половина яркости.
+        modulator.update_presentation(0.5, base, &mut out);
+        assert_eq!(out, [100, 50, 25]);
+        assert_eq!(modulator.presented_color(), Some([100.0 / 255.0, 50.0 / 255.0, 25.0 / 255.0]));
+        // Конец затухания: снова полная яркость.
+        modulator.update_presentation(0.1, base, &mut out);
+        assert_eq!(out, base);
+    }
+
     /// Затухание идёт от полного цвета к нулю и снимается; после снятия
     /// цвет снова базовый.
     #[test]
@@ -294,16 +324,17 @@ mod tests {
     /// Мерцание ограничено пределами, дешёвое освещение его гасит.
     #[test]
     fn flicker_is_bounded_and_cheap_lighting_stops_it() {
+        let mut random = JavaRandom::new(0);
         let mut flicker = Flicker::new(true);
         assert!(flicker.is_flickering());
         for _ in 0..1000 {
-            flicker.step();
+            flicker.step(&mut random);
             assert!((FLICKER_MIN..=FLICKER_MAX).contains(&flicker.scale()));
         }
         flicker.apply_cheap_lighting(true);
         assert!(!flicker.is_flickering());
         let frozen = flicker.scale();
-        flicker.step();
+        flicker.step(&mut random);
         assert_eq!(flicker.scale(), frozen);
     }
 }

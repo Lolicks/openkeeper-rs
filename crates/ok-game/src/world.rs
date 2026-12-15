@@ -2676,6 +2676,14 @@ impl World {
         self.dirty_tiles.push(point);
     }
 
+    /// Туман изменился: тайл нужно перерисовать (факелы, свет и террейн
+    /// зависят от исследованности).
+    fn mark_fog_changed(&mut self, x: i32, y: i32) {
+        if let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) {
+            self.dirty_tiles.push((x, y));
+        }
+    }
+
     /// Слить накопленные изменения тайлов (для рендера).
     pub fn drain_dirty_tiles(&mut self) -> Vec<(u16, u16)> {
         std::mem::take(&mut self.dirty_tiles)
@@ -3441,7 +3449,9 @@ impl World {
             return;
         };
         for (x, y) in owned {
-            fog.explore(i32::from(x), i32::from(y));
+            if fog.explore(i32::from(x), i32::from(y)) {
+                self.mark_fog_changed(i32::from(x), i32::from(y));
+            }
         }
     }
 
@@ -3472,7 +3482,9 @@ impl World {
                 | ok_assets::kwd::catalog::TileConstruction::FiveByFiveRotated
         ) {
             for &(x, y) in &room.coordinates {
-                fog.explore(i32::from(x), i32::from(y));
+                if fog.explore(i32::from(x), i32::from(y)) {
+                    self.mark_fog_changed(i32::from(x), i32::from(y));
+                }
             }
         }
     }
@@ -4948,10 +4960,13 @@ mod tests {
         // Владелец тайла не наблюдатель — остаётся скрытым.
         world.on_tile_owner_changed(&[(3, 0)]);
         assert!(!world.is_explored(3, 0));
-        // Тайл стал своим — раскрыт.
+        // Тайл стал своим — раскрыт, и тайл попал в перерисовку: от
+        // исследованности зависят факелы, свет и террейн.
+        world.drain_dirty_tiles();
         world.tile_mut(3, 0).unwrap().owner_id = PLAYER;
         world.on_tile_owner_changed(&[(3, 0)]);
         assert!(world.is_explored(3, 0));
+        assert_eq!(world.drain_dirty_tiles(), vec![(3, 0)]);
     }
 
     /// §6.1: особая комната наблюдателя раскрывается целиком при постройке.
@@ -4968,7 +4983,11 @@ mod tests {
         // Чужой владелец не раскрывает.
         world.on_room_built_fog(if owner == PLAYER { OTHER } else { PLAYER }, room_index);
         assert!(!world.is_explored(tile.0, tile.1));
+        world.drain_dirty_tiles();
         world.on_room_built_fog(owner, room_index);
+        // Раскрытые тайлы перерисовываются.
+        let revealed = world.is_explored(tile.0, tile.1);
+        assert_eq!(world.drain_dirty_tiles().contains(&tile), revealed);
         // Только особые раскладки раскрываются целиком; тестовый мир
         // строит комнату обычной раскладки, поэтому проверяем её целиком
         // на комнате с `FiveByFiveRotated`-террейном не здесь, а через
