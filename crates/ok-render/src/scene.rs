@@ -4917,6 +4917,44 @@ impl App {
         }]
     }
 
+    /// ПКМ по иконкам верхней панели: `zoomToDungeon()` у сердца
+    /// (`heart-bg` -> `onSecondaryClick`), зум миникарты у `mapbf-03`
+    /// (`resizeMapDown()`). Возвращает `true`, если клик поглощён HUD.
+    fn hud_secondary_click(&mut self) -> bool {
+        let Some(cursor) = self.cursor else {
+            return false;
+        };
+        let (x, y) = (cursor.x as f32, cursor.y as f32);
+        let Some(target) = self
+            .hud_assets
+            .as_ref()
+            .and_then(|assets| assets.tooltip_target_at(x, y))
+        else {
+            return false;
+        };
+        match target {
+            crate::hud::TooltipTarget::Heart => {
+                // `zoomToDungeon`: мгновенный `setCameraLookAt` на Сердце.
+                if let Some((hx, hy)) = self
+                    .world
+                    .as_ref()
+                    .and_then(|world| world.keeper(LOCAL_PLAYER))
+                    .and_then(|keeper| keeper.dungeon_heart_location())
+                {
+                    self.start_pan([hx as f32, hy as f32], false);
+                }
+                true
+            }
+            crate::hud::TooltipTarget::Zoom => {
+                if let Some(minimap) = self.minimap.as_mut() {
+                    minimap.zoom_out();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// `pauseMenu()` при открытии: пауза и главная страница меню.
     fn open_pause_menu(&mut self) {
         self.hud_state.options_visible = true;
@@ -7117,9 +7155,10 @@ impl ApplicationHandler for App {
                 state: ElementState::Released,
                 ..
             } => {
-                // Nifty поглощает ПКМ над HUD (иконка Мастерской, панель
-                // миникарты); иначе — мировое действие руки.
+                // Nifty поглощает ПКМ над HUD (иконки Мастерской, сердца и
+                // зума, панель миникарты); иначе — мировое действие руки.
                 if !self.hud_right_click()
+                    && !self.hud_secondary_click()
                     && !self.open_fullscreen_map_from_minimap()
                 {
                     self.right_mouse_button();
