@@ -593,6 +593,10 @@ impl World {
         let Some(prison) = self.ai_room_index(player_id, ROOM_PRISON) else {
             return actions;
         };
+        // `prison.getRoomInstance().hasCoordinate(tile)` проверяет набор
+        // координат комнаты, а не `room_id` тайла.
+        let prison_tiles: std::collections::HashSet<Point> =
+            self.rooms[prison as usize].coordinates.iter().copied().collect();
         let mut prisoner: Option<WorldCreatureId> = None;
         let mut enemy = false;
         for id in self.ai_prisoners(player_id) {
@@ -603,7 +607,7 @@ impl World {
             let Some(tile) = position_tile(creature.pose.position) else {
                 continue;
             };
-            if self.tile(tile.0, tile.1).and_then(|t| t.room_id) != Some(prison) {
+            if !prison_tiles.contains(&tile) {
                 continue;
             }
             enemy = self
