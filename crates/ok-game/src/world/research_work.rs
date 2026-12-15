@@ -242,6 +242,11 @@ impl World {
                 self.tick_researcher(kwd, id, time, tpf, rng);
             }
         }
+        // CreatureAiSystem заканчивается `taskManager.processUnemployedWorkerQueue()`
+        // (CreatureAiSystem.java:81-82): рабочий получает задачу до
+        // CasinoSystem, ChickenAiSystem, BattleSystem и HaulingSystem этого
+        // же такта, а не после них.
+        self.assign_diggers(kwd, unemployed, time, rng);
         // GameLoopManager: CasinoSystem после CreatureAiSystem.
         self.tick_casino(kwd, tpf, rng);
         // GameLoopManager: ChickenAiSystem после CreatureAiSystem, до TaskManager
@@ -266,7 +271,6 @@ impl World {
         // GameLoopManager: SpecialIdleEffectSystem идёт после HaulingSystem
         // и до TrapSystem (GameLoopManager.java:192-193).
         self.tick_special_idle(kwd);
-        self.assign_diggers(kwd, unemployed, time, rng);
         // GameLoopManager: TrapSystem и ShotSystem после TaskManager;
         // FreezeSystem — между ними.
         self.tick_traps(kwd, time);

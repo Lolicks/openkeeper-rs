@@ -199,7 +199,7 @@ impl World {
     /// `worker_lost_task` (так `IDLE` замечает снятую задачу), а `exit_state`
     /// для `WORK` очищает задачи; поэтому флаг ставится, если у существа
     /// была задача.
-    fn reset_creatures(&mut self, player_id: u8) {
+    pub(super) fn reset_creatures(&mut self, player_id: u8) {
         let time = self.game_time;
         for index in 0..self.creatures.len() {
             let creature = &self.creatures[index];

@@ -727,6 +727,9 @@ impl World {
             threat_end_time: 0.0,
             removed: false,
         });
+        // `TaskManager.processTick`: появление чертежа ловушки будит существ
+        // владельца (идти на работу, а бездельникам — выбирать заново).
+        self.reset_creatures(player_id);
         TrapPlacementFailure::None
     }
 
@@ -843,6 +846,8 @@ impl World {
         {
             return DoorPlacementFailure::InvalidTerrain;
         }
+        // `TaskManager.processTick`: чертеж двери будит существ владельца.
+        self.reset_creatures(player_id);
         DoorPlacementFailure::None
     }
 
