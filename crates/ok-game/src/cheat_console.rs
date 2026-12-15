@@ -11,6 +11,7 @@
 use ok_assets::kwd::KwdFile;
 
 use crate::keeper::KEEPER1_ID;
+use crate::researchable::{ResearchableEntity, ResearchableType};
 use crate::world::{SpawnKind, World, WorldCreatureId};
 
 /// Меньше 1 существа не спавнится (`GameConsole.spawnCreature`).
@@ -495,17 +496,63 @@ pub fn execute_cheat_amount(world: &mut World, kwd: &KwdFile, cheat: CheatType, 
                 keeper.claim_result_with(true);
             }
         }
-        CheatType::UnlockRooms
-        | CheatType::UnlockSpells
-        | CheatType::UnlockDoorsTraps
-        | CheatType::LooseLevel
-        | CheatType::Jackpot => {
-            // В порте пока не исполняются (открытие комнат/заклинаний,
-            // поражение, джекпот): Java пишет «Cheat not implemented!»
-            // только для неизвестных, но эти ветки требуют
-            // PlayerRoomControl/PlayerSpellControl.
-            log::info!("чит {cheat:?} ещё не исполняется портом");
+        // `UNLOCK_ROOMS`: все комнаты каталога доступны.
+        CheatType::UnlockRooms => {
+            let ids: Vec<i16> = kwd.rooms.as_ref().map_or(Vec::new(), |rooms| {
+                rooms.keys().map(|&id| i16::from(id)).collect()
+            });
+            unlock_researchables(world, ResearchableType::Room, &ids);
         }
+        // `UNLOCK_DOORS_TRAPS`: все двери и ловушки доступны.
+        CheatType::UnlockDoorsTraps => {
+            let doors: Vec<i16> = kwd.doors.as_ref().map_or(Vec::new(), |doors| {
+                doors.keys().map(|&id| i16::from(id)).collect()
+            });
+            let traps: Vec<i16> = kwd.traps.as_ref().map_or(Vec::new(), |traps| {
+                traps.keys().map(|&id| i16::from(id)).collect()
+            });
+            unlock_researchables(world, ResearchableType::Door, &doors);
+            unlock_researchables(world, ResearchableType::Trap, &traps);
+        }
+        // `UNLOCK_SPELLS`: все заклинания доступны и открыты.
+        CheatType::UnlockSpells => {
+            let ids: Vec<i16> = kwd.keeper_spells.as_ref().map_or(Vec::new(), |spells| {
+                spells.keys().map(|&id| i16::from(id)).collect()
+            });
+            unlock_researchables(world, ResearchableType::Spell, &ids);
+        }
+        // `LOOSE_LEVEL`: поражение игрока (`endGame(playerId, false)`).
+        CheatType::LooseLevel => {
+            if let Some(keeper) = world.keeper_mut(LOCAL_PLAYER) {
+                keeper.claim_result_with(false);
+            }
+        }
+        // `JACKPOT`: удача в Казино зависит от задач игроков; в порте
+        // выигрыш выдаёт сама система Казино, подтолкнуть её читом нельзя.
+        CheatType::Jackpot => {
+            log::info!("чит JACKPOT ещё не исполняется портом");
+        }
+    }
+}
+
+/// `PlayerRoomControl.setTypeAvailable`/`PlayerSpellControl.setTypeAvailable`
+/// (+ `setSpellDiscovered`): запись появляется в списке доступного и
+/// помечается открытой.
+fn unlock_researchables(world: &mut World, kind: ResearchableType, ids: &[i16]) {
+    let Some(keeper) = world.keeper_mut(LOCAL_PLAYER) else {
+        return;
+    };
+    for &id in ids {
+        if let Some(entry) = keeper.available_researchable_mut(kind, id) {
+            entry.set_discovered(true);
+            continue;
+        }
+        let entry = if kind == ResearchableType::Spell {
+            ResearchableEntity::player_spell(id, true)
+        } else {
+            ResearchableEntity::with_discovered(id, true, kind)
+        };
+        keeper.add_available_researchable(entry);
     }
 }
 
