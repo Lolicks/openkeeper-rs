@@ -2677,11 +2677,10 @@ impl World {
     }
 
     /// Туман изменился: тайл нужно перерисовать (факелы, свет и террейн
-    /// зависят от исследованности).
-    fn mark_fog_changed(&mut self, x: i32, y: i32) {
-        if let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) {
-            self.dirty_tiles.push((x, y));
-        }
+    /// зависят от исследованности). Свободная функция: в местах вызова
+    /// `self.fog` уже взят заимствованием, а поле `dirty_tiles` — нет.
+    fn mark_fog_changed(dirty_tiles: &mut Vec<(u16, u16)>, x: u16, y: u16) {
+        dirty_tiles.push((x, y));
     }
 
     /// Слить накопленные изменения тайлов (для рендера).
@@ -3450,7 +3449,7 @@ impl World {
         };
         for (x, y) in owned {
             if fog.explore(i32::from(x), i32::from(y)) {
-                self.mark_fog_changed(i32::from(x), i32::from(y));
+                Self::mark_fog_changed(&mut self.dirty_tiles, x, y);
             }
         }
     }
@@ -3483,7 +3482,7 @@ impl World {
         ) {
             for &(x, y) in &room.coordinates {
                 if fog.explore(i32::from(x), i32::from(y)) {
-                    self.mark_fog_changed(i32::from(x), i32::from(y));
+                    Self::mark_fog_changed(&mut self.dirty_tiles, x, y);
                 }
             }
         }
