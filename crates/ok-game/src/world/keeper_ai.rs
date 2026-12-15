@@ -234,9 +234,10 @@ impl Default for KeeperAiState {
 }
 
 /// Центр комнаты как тайл (`RoomInstance.center` даёт `(i32, i32)`).
+/// Тайл комнаты для ИИ: `RoomInstance.getReferenceTile()` (не геометрический
+/// центр — у Порталов, Сердца и ворот героев он другой).
 fn centre_point(room: &super::RoomInstance) -> Option<Point> {
-    room.center()
-        .and_then(|(x, y)| u16::try_from(x).ok().zip(u16::try_from(y).ok()))
+    room.reference_tile()
 }
 
 fn point_distance_sq(a: Point, b: Point) -> i32 {

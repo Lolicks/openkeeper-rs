@@ -540,6 +540,53 @@ impl RoomInstance {
         Some(((min_x + max_x) / 2, (min_y + max_y) / 2))
     }
 
+    /// Порт `RoomInstance.getReferenceTile`: тайл, которым DK2 меряет
+    /// комнату. Порталы — на диагональ от первого тайла, Сердце — на три,
+    /// ворота героев — первый тайл; остальные комнаты берут среднее
+    /// координат, а если его нет среди тайлов — первый тайл по спирали:
+    /// восток, юг, запад, север, каждая вторая сторона на тайл длиннее.
+    /// Первый тайл — верхний левый (координаты отсортированы по y, затем x).
+    pub fn reference_tile(&self) -> Option<(u16, u16)> {
+        // Java держит координаты в `TreeSet` с порядком (y, x): первый тайл
+        // и проверка наличия не зависят от порядка добавления.
+        let first = *self.coordinates.iter().min_by_key(|&&(x, y)| (y, x))?;
+        match self.room_id {
+            3 | 25 => {
+                return Some((first.0.checked_add(1)?, first.1.checked_add(1)?));
+            }
+            5 => {
+                return Some((first.0.checked_add(3)?, first.1.checked_add(3)?));
+            }
+            18..=24 => return Some(first),
+            _ => {}
+        }
+        let count = self.coordinates.len() as i64;
+        let sum_x: i64 = self.coordinates.iter().map(|c| i64::from(c.0)).sum();
+        let sum_y: i64 = self.coordinates.iter().map(|c| i64::from(c.1)).sum();
+        let (mut x, mut y) = ((sum_x / count) as i32, (sum_y / count) as i32);
+        let has = |x: i32, y: i32| {
+            u16::try_from(x)
+                .ok()
+                .zip(u16::try_from(y).ok())
+                .is_some_and(|p| self.coordinates.contains(&p))
+        };
+        let (mut dx, mut dy) = (1, 0);
+        let (mut side, mut step) = (2, 1);
+        while !has(x, y) {
+            x += dx;
+            y += dy;
+            if step == side / 2 {
+                step = 0;
+                side += 1;
+                let turn = dx;
+                dx = -dy;
+                dy = turn;
+            }
+            step += 1;
+        }
+        Some((x as u16, y as u16))
+    }
+
     /// Порт `EntityInstance.getCoordinatesAsMatrix()`.
     pub fn matrix(&self) -> Option<RoomMatrix> {
         let (min_x, max_x, min_y, max_y) = self.bounds()?;
@@ -2518,10 +2565,7 @@ impl World {
         }
 
         self.find_room(kwd, x, y, &mut instance);
-        // Порт `EntityInstance.PointComparator`: Java хранит координаты в
-        // `TreeSet`, порядок — сначала y, затем x. Этот порядок важен для
-        // `WallSection.findWallSections` (обход «вправо» от стены).
-        instance.coordinates.sort_unstable_by_key(|&(x, y)| (y, x));
+        Self::finish_room(&mut instance);
         // Порт `MapController.loadRoom`: `WallSection.findWallSections`
         // вызывается для каждой комнаты (`hasRoomWalls` — только оптимизация
         // вида; она отсекает комнаты, у которых стен быть не может).
@@ -2536,6 +2580,15 @@ impl World {
             }
         }
         self.rooms.push(instance);
+    }
+
+    /// Привести координаты комнаты к порядку `EntityInstance.PointComparator`
+    /// (сначала y, затем x): Java хранит их в `TreeSet`. Этот порядок важен
+    /// для `WallSection.findWallSections` (обход «вправо» от стены) и
+    /// `getReferenceTile` (первый тайл). Вызывается после каждого изменения
+    /// набора координат.
+    pub(crate) fn finish_room(room: &mut RoomInstance) {
+        room.coordinates.sort_unstable_by_key(|&(x, y)| (y, x));
     }
 
     /// Порт `findRoom`: рекурсивный flood-fill по 4 сторонам.
@@ -3940,6 +3993,45 @@ mod tests {
 
         let world = World::new(&kwd, &[PLAYER, OTHER]).expect("world");
         (kwd, world)
+    }
+
+    /// `RoomInstance.getReferenceTile`: у Портала и Сердца тайл смещён от
+    /// первого, у ворот героев это первый тайл, у прочих комнат — среднее,
+    /// а если его нет среди тайлов, ближайший по спирали.
+    #[test]
+    fn reference_tile_matches_java() {
+        let mut room = RoomInstance {
+            room_id: 3,
+            terrain_id: 0,
+            has_thing: false,
+            direction: None,
+            initial_health: 100,
+            coordinates: vec![(4, 5), (5, 5), (4, 6), (5, 6)],
+            owner_id: 0,
+            health: 0,
+            max_health: 0,
+            destroyed: false,
+            wall_sections: Vec::new(),
+        };
+        assert_eq!(room.reference_tile(), Some((5, 6)));
+        room.room_id = 25;
+        assert_eq!(room.reference_tile(), Some((5, 6)));
+        room.room_id = 5;
+        assert_eq!(room.reference_tile(), Some((7, 8)));
+        room.room_id = 18;
+        assert_eq!(room.reference_tile(), Some((4, 5)));
+        room.room_id = 24;
+        assert_eq!(room.reference_tile(), Some((4, 5)));
+        // Среднее (4, 5) есть среди тайлов.
+        room.room_id = 1;
+        assert_eq!(room.reference_tile(), Some((4, 5)));
+        // Среднее (11, 11) отсутствует: спираль идёт восток -> (12, 11),
+        // поворот на юг -> (12, 12) есть.
+        room.coordinates = vec![(10, 10), (12, 12)];
+        assert_eq!(room.reference_tile(), Some((12, 12)));
+        // Пустая комната.
+        room.coordinates.clear();
+        assert_eq!(room.reference_tile(), None);
     }
 
     #[test]

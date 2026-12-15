@@ -81,9 +81,10 @@ impl Default for KeeperAiEnemyState {
 }
 
 /// Центр комнаты как тайл (`RoomInstance.center` даёт `(i32, i32)`).
+/// Тайл комнаты для ИИ: `RoomInstance.getReferenceTile()` (не геометрический
+/// центр — у Порталов, Сердца и ворот героев он другой).
 fn centre_point(room: &super::RoomInstance) -> Option<Point> {
-    room.center()
-        .and_then(|(x, y)| u16::try_from(x).ok().zip(u16::try_from(y).ok()))
+    room.reference_tile()
 }
 
 fn is_within(position: [f32; 2], centre: [f32; 2], tiles: f32) -> bool {

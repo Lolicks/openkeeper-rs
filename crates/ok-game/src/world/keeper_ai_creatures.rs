@@ -69,9 +69,10 @@ fn job_room(job: u32) -> Option<u8> {
     })
 }
 
+/// Тайл комнаты для ИИ: `RoomInstance.getReferenceTile()` (не геометрический
+/// центр — у Порталов, Сердца и ворот героев он другой).
 fn centre_point(room: &super::RoomInstance) -> Option<Point> {
-    room.center()
-        .and_then(|(x, y)| u16::try_from(x).ok().zip(u16::try_from(y).ok()))
+    room.reference_tile()
 }
 
 impl World {
