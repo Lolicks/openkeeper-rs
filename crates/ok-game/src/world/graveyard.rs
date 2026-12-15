@@ -353,6 +353,10 @@ impl World {
             .map_or_else(Vec::new, |def| {
                 def.objects[0..3].iter().copied().filter(|&id| id != 0).collect()
             });
+        // Склепы становятся мебелью комнаты (`floorFurniture.add`), поэтому
+        // тела и другие хранилища их тайлы видят занятыми; в порте мебель
+        // определяется по объектам мира, и объект 75 на тайле считается
+        // склепом (`crypt_positions`). Отдельного списка мебели нет.
         for (mx, my) in choose_crypt_tiles(&matrix, count, &mut rng) {
             let tile = (
                 (matrix.start_x + mx) as u16,
