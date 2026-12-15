@@ -22,8 +22,9 @@ pub const DELAY_MS: u32 = 30;
 
 /// `PlayerInteractionState.InteractionState.Type` (состав 1:1 с Java).
 ///
-/// В порте пока нет режимов постройки/продажи (U16), но тип нужен, чтобы
-/// выбрать значок и цену у курсора (`CursorIcon`, U18).
+/// Режим руки выбирается кнопками HUD (`select(type, id)`); по нему
+/// проверяются клики, красится рамка и рисуется значок с ценой у курсора
+/// (`CursorIcon`, `interaction_modes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum InteractionKind {
     #[default]

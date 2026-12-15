@@ -66,9 +66,7 @@ use ok_game::tile_selection::{
     PendingTaggedTiles, SelectionColor, SelectionOutline, TileIndex, TileRect, TileSelection,
     TileTint, FLASH_OVERLAY, TAG_TINT,
 };
-use crate::interaction_modes::{
-    InteractionModes, InteractionState, InteractionTarget, Price,
-};
+use crate::interaction_modes::{InteractionModes, InteractionState, InteractionTarget};
 use ok_game::world::{
     has_room_walls, CreatureCondition, GameResult, ObjectInteractOutcome, WallDirection,
     WorldCreatureId, WorldDoorId, WorldObject, WorldObjectId, FLOOR_HEIGHT, OBJECT_PLUG_ID,
@@ -720,9 +718,6 @@ struct App {
     interaction_kind: InteractionKind,
     /// Порт `InteractionState.itemId`: комната/дверь/ловушка/заклинание.
     interaction_item: i32,
-    /// Порт `CursorIcon.Price`: цена выбора рядом с рукой (не рисуется).
-    #[allow(dead_code)] // Значок и цена курсора ещё не нарисованы.
-    interaction_price: Option<Price>,
     /// Итог игры уже записан в `OPENKEEPER_RESULT_FILE` (пишем один раз).
     result_reported: bool,
     /// Порт `GameEventSoundPlayer`: звуки событий и дверей (R...).
@@ -8948,7 +8943,6 @@ pub fn run(
         ceiling_visible: false,
         interaction_kind: InteractionKind::None,
         interaction_item: 0,
-        interaction_price: None,
         result_reported: false,
         game_sounds: GameSoundPlayer::default(),
         trigger_camera: None,
