@@ -19,7 +19,7 @@ use winit::window::{Window, WindowId};
 
 use crate::ceiling;
 use crate::creature_view::{self, CreatureViews};
-use crate::cursor::{self, CursorKind, CursorManager, InteractionKind};
+use crate::cursor::{self, CursorIconKind, CursorKind, CursorManager, InteractionKind};
 #[cfg(windows)]
 use crate::d3d9;
 #[cfg(windows)]
@@ -57,7 +57,9 @@ use ok_game::tile_selection::{
     PendingTaggedTiles, SelectionColor, SelectionOutline, TileIndex, TileRect, TileSelection,
     TileTint, FLASH_OVERLAY, TAG_TINT,
 };
-use crate::interaction_modes::Price;
+use crate::interaction_modes::{
+    InteractionModes, InteractionState, InteractionTarget, Price,
+};
 use ok_game::world::{
     has_room_walls, CreatureCondition, GameResult, ObjectInteractOutcome, WallDirection,
     WorldCreatureId, WorldDoorId, WorldObject, WorldObjectId, FLOOR_HEIGHT, OBJECT_PLUG_ID,
@@ -95,6 +97,32 @@ const CAMERA_MODE_BLEND_TIME: f32 = 0.5;
 pub(crate) const LOCAL_PLAYER: u8 = KEEPER1_ID as u8;
 /// `MapViewController.TAG_OVERLAY`.
 pub(crate) const TAG_BLUE: u32 = 0xff3f40ff;
+
+/// `CursorIcon`: размер значка (32), смещение от точки клика руки
+/// (`OFFSET_X`/`OFFSET_Y`) и сдвиг при невозможном действии (`NO_GO_SHIFT`).
+const CURSOR_ICON_SIZE: f32 = 32.0;
+const CURSOR_ICON_OFFSET_X: f32 = 82.0;
+const CURSOR_ICON_OFFSET_Y: f32 = 10.0;
+const CURSOR_ICON_NO_GO_SHIFT: f32 = 40.0;
+/// `CursorIcon.PRICE_OFFSET_X`/`PRICE_OFFSET_Y`.
+const CURSOR_PRICE_OFFSET_X: f32 = 30.0;
+const CURSOR_PRICE_OFFSET_Y: f32 = 10.0;
+/// `CursorIcon.DIGIT_WIDTH`/`DIGIT_HEIGHT` и разрешение GUI, от которого
+/// они масштабируются (`CGuiManager::scaleSize`).
+const CURSOR_DIGIT_WIDTH: f32 = 48.0;
+const CURSOR_DIGIT_HEIGHT: f32 = 40.0;
+const CURSOR_GUI_WIDTH: f32 = 2560.0;
+const CURSOR_GUI_HEIGHT: f32 = 1920.0;
+
+/// `CursorIcon.Icon.texture` для значка режима.
+fn cursor_icon_texture(icon: CursorIconKind) -> &'static str {
+    match icon {
+        CursorIconKind::PlaceRoom => "I-Place_Room",
+        CursorIconKind::PlaceDoor => "I-Place_Door",
+        CursorIconKind::PlaceTrap => "I-Place_Trap",
+        CursorIconKind::Sell => "I-Sell",
+    }
+}
 
 /// Порт `InteractionSelectionHandler.getColorIndicator`: без предмета в руке
 /// Java для `Type.NONE` всегда отдаёт BLUE; с предметом цвет зависит от
@@ -4480,6 +4508,97 @@ impl App {
         hover_tooltip::tile_tooltip(world, &self.kwd, &self.main_texts, point, LOCAL_PLAYER)
     }
 
+    /// `CursorIcon.update`: значок режима рядом с рукой и цена.
+    ///
+    /// Значок (32x32) ставится правее и выше курсора: `x + OFFSET_X`,
+    /// `y - OFFSET_Y - SIZE`; при невозможном действии сдвигается влево на
+    /// `NO_GO_SHIFT` и поверх рисуется `I-No_Go`. Цифры цены идут от
+    /// `PRICE_OFFSET_X` значок-относительно, шаг и кегль масштабируются от
+    /// разрешения GUI оригинала (2560x1920, `getDigitSize`/`getDigitStep`).
+    fn cursor_icon_commands(&self, size: winit::dpi::PhysicalSize<u32>) -> Vec<ok_ui::DrawCommand> {
+        let Some(cursor) = self.pointer_position() else {
+            return Vec::new();
+        };
+        let visible = self.world.is_some() && !self.cursor_on_gui() && !self.fullscreen_map.is_open();
+        let Some(icon) = (visible
+            .then(|| self.interaction_kind.icon())
+            .flatten())
+        else {
+            return Vec::new();
+        };
+        let feedback = self
+            .world
+            .as_ref()
+            .and_then(|world| self.to_world_point_at_cursor().map(|point| {
+                let modes = InteractionModes::with_state(InteractionState::new(
+                    self.interaction_kind,
+                    self.interaction_item,
+                ));
+                modes.validate(world, &self.kwd, LOCAL_PLAYER, InteractionTarget::Point(point))
+            }));
+        let possible = feedback.is_none_or(|feedback| feedback.possible());
+        let price = feedback.and_then(|feedback| feedback.price);
+        let (cursor_x, cursor_y) = (cursor.x as f32, cursor.y as f32);
+        let mut commands = Vec::new();
+        let mut x = cursor_x + CURSOR_ICON_OFFSET_X;
+        let y = cursor_y - CURSOR_ICON_OFFSET_Y - CURSOR_ICON_SIZE;
+        if !possible {
+            x -= CURSOR_ICON_NO_GO_SHIFT;
+        }
+        commands.push(ok_ui::DrawCommand {
+            rect: [x, y, CURSOR_ICON_SIZE, CURSOR_ICON_SIZE],
+            kind: ok_ui::DrawKind::Image {
+                texture: format!("Textures/GUI/Cursors/{}.png", cursor_icon_texture(icon)),
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: 0xFFFF_FFFF,
+            },
+        });
+        if !possible {
+            commands.push(ok_ui::DrawCommand {
+                rect: [x, y, CURSOR_ICON_SIZE, CURSOR_ICON_SIZE],
+                kind: ok_ui::DrawKind::Image {
+                    texture: "Textures/GUI/Cursors/I-No_Go.png".to_string(),
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: 0xFFFF_FFFF,
+                },
+            });
+        }
+        if let Some(price) = price {
+            let width = size.width.max(1) as f32;
+            let height = size.height.max(1) as f32;
+            let digit_size = CURSOR_DIGIT_WIDTH * width / CURSOR_GUI_WIDTH;
+            let digit_step = CURSOR_DIGIT_HEIGHT * height / CURSOR_GUI_HEIGHT;
+            let text = price.amount.to_string();
+            let color = match price.kind {
+                crate::cursor::PriceKind::Affordable => 0xFFFF_8080,
+                crate::cursor::PriceKind::TooExpensive => 0xFFFF_0000,
+                crate::cursor::PriceKind::Sale => 0x80FF_FFFF,
+            };
+            for (index, digit) in text.chars().enumerate() {
+                let x = x + CURSOR_PRICE_OFFSET_X + index as f32 * digit_step;
+                let y = y + CURSOR_ICON_SIZE - CURSOR_PRICE_OFFSET_Y - digit_size;
+                commands.push(ok_ui::DrawCommand {
+                    rect: [x, y, digit_size, digit_size],
+                    kind: ok_ui::DrawKind::Image {
+                        texture: format!("Textures/InGameDigit{digit}.png"),
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color,
+                    },
+                });
+            }
+        }
+        commands
+    }
+
+    /// `isCursorOnGUI`: курсор над элементом HUD.
+    fn cursor_on_gui(&self) -> bool {
+        self.cursor.is_some_and(|cursor| {
+            self.hud_assets
+                .as_ref()
+                .is_some_and(|assets| assets.hit(cursor.x as f32, cursor.y as f32).is_some())
+        })
+    }
+
     /// Команды экрана `hud` на текущий кадр (значения мира + видимость).
     fn hud_commands(&mut self) -> Option<Vec<ok_ui::DrawCommand>> {
         let size = self.window.as_ref()?.inner_size();
@@ -4726,13 +4845,18 @@ impl App {
                 }
                 log::debug!("HUD: миникарта zoom-in");
             }
-            // `mapbf-01` (`select(sell,0)`): выделенный кадр кнопки.
+            // `mapbf-01` (`select(sell,0)`): выделенный кадр кнопки и
+            // режим продажи (`InteractionState.setType(SELL, 0)`).
             HudAction::Sell => {
-                self.hud_state.selected = if self.hud_state.selected == Some(HudAction::Sell) {
-                    None
+                if self.hud_state.selected == Some(HudAction::Sell) {
+                    self.hud_state.selected = None;
+                    self.interaction_kind = InteractionKind::None;
+                    self.interaction_item = 0;
                 } else {
-                    Some(HudAction::Sell)
-                };
+                    self.hud_state.selected = Some(HudAction::Sell);
+                    self.interaction_kind = InteractionKind::Sell;
+                    self.interaction_item = 0;
+                }
             }
             // `mapbf-00`: полноэкранная карта не портирована.
             HudAction::Query => {
@@ -6766,8 +6890,10 @@ impl App {
                 InteractionKind::Door => {
                     let door_id = u8::try_from(self.interaction_item).unwrap_or(0);
                     if let Some(point) = self.to_world_point_at_cursor() {
-                        if let Some(world) = &mut self.world {
-                            world.place_door(&self.kwd, door_id, point, LOCAL_PLAYER);
+                        if self.placement_valid(InteractionTarget::Point(point)) {
+                            if let Some(world) = &mut self.world {
+                                world.place_door(&self.kwd, door_id, point, LOCAL_PLAYER);
+                            }
                         }
                     }
                     return;
@@ -6775,8 +6901,10 @@ impl App {
                 InteractionKind::Trap => {
                     let trap_id = u8::try_from(self.interaction_item).unwrap_or(0);
                     if let Some(point) = self.to_world_point_at_cursor() {
-                        if let Some(world) = &mut self.world {
-                            world.place_trap(&self.kwd, trap_id, point, LOCAL_PLAYER);
+                        if self.placement_valid(InteractionTarget::Point(point)) {
+                            if let Some(world) = &mut self.world {
+                                world.place_trap(&self.kwd, trap_id, point, LOCAL_PLAYER);
+                            }
                         }
                     }
                     return;
@@ -6983,6 +7111,21 @@ impl App {
         true
     }
 
+    /// Проверка размещения для текущего режима (`RoomPlacementValidator`/
+    /// `DoorPlacementValidator`/`TrapPlacementValidator` через
+    /// `interaction_modes`): синяя рамка/курсор означает, что клик сработает.
+    /// Нехватка золота тоже отказ (`Failure.NONE` строго).
+    fn placement_valid(&self, target: InteractionTarget) -> bool {
+        let Some(world) = self.world.as_ref() else {
+            return false;
+        };
+        let modes = InteractionModes::with_state(InteractionState::new(
+            self.interaction_kind,
+            self.interaction_item,
+        ));
+        modes.validate(world, &self.kwd, LOCAL_PLAYER, target).valid()
+    }
+
     /// Тайл мира под курсором (для установки дверей и ловушек).
     fn to_world_point_at_cursor(&self) -> Option<(i32, i32)> {
         let point = self.pointed_tile()?;
@@ -7040,28 +7183,24 @@ impl App {
     /// режиму (`InteractionState.type`): ROOM строит, SELL продаёт,
     /// остальные режимы пока только выделяют тайлы.
     fn apply_interaction_on_release(&mut self, order: TileSelection) {
-        let Some(simulation) = &mut self.simulation else {
-            return;
-        };
-        let start = (order.tiles.min.0 as f32, order.tiles.min.1 as f32);
-        let end = (order.tiles.max.0 as f32, order.tiles.max.1 as f32);
         match self.interaction_kind {
             InteractionKind::Room => {
+                // `PlayerInteractionState:795-798`: в режиме ROOM драг по
+                // неисследованному стартовому тайлу ещё выделяет, а не строит.
+                let highlightable = self.world.as_ref().is_some_and(|world| {
+                    world.is_highlightable(order.tiles.min.0 as u16, order.tiles.min.1 as u16)
+                });
+                if highlightable {
+                    if let Some(simulation) = &mut self.simulation {
+                        simulation.queue_tile_selection(order);
+                    }
+                    return;
+                }
                 let room_id = u8::try_from(self.interaction_item).unwrap_or(0);
-                let valid = match (self.world.as_ref(), room_id) {
-                    (Some(world), id) if id != 0 => world
-                        .validate_room_placement(
-                            &self.kwd,
-                            start,
-                            end,
-                            LOCAL_PLAYER,
-                            id,
-                            world.keeper(LOCAL_PLAYER).map_or(0, |keeper| keeper.gold()),
-                        )
-                        .is_valid(),
-                    _ => false,
-                };
-                if valid {
+                if room_id != 0
+                    && self.placement_valid(InteractionTarget::Rect(order.tiles))
+                    && let Some(simulation) = &mut self.simulation
+                {
                     simulation.queue_room_build(
                         (order.tiles.min.0, order.tiles.min.1),
                         (order.tiles.max.0, order.tiles.max.1),
@@ -7070,12 +7209,23 @@ impl App {
                 }
             }
             InteractionKind::Sell => {
-                simulation.queue_room_sell(
-                    (order.tiles.min.0, order.tiles.min.1),
-                    (order.tiles.max.0, order.tiles.max.1),
-                );
+                if let Some(simulation) = &mut self.simulation {
+                    simulation.queue_room_sell(
+                        (order.tiles.min.0, order.tiles.min.1),
+                        (order.tiles.max.0, order.tiles.max.1),
+                    );
+                }
             }
-            _ => simulation.queue_tile_selection(order),
+            // `Type.NONE`: обычное выделение тайлов.
+            InteractionKind::None => {
+                if let Some(simulation) = &mut self.simulation {
+                    simulation.queue_tile_selection(order);
+                }
+            }
+            // Java на отпускании в прочих режимах (заклинание, дверь,
+            // ловушка, предмет в руке) ничего не делает: рамка только
+            // рисуется.
+            _ => {}
         }
     }
 
@@ -7138,10 +7288,30 @@ impl App {
     }
 
     /// Цвет рамки (`SelectionColor::from_valid`): BLUE — действие возможно,
-    /// RED — нет. Порт `InteractionSelectionHandler.getColorIndicator`.
+    /// RED — нет. Порт `InteractionSelectionHandler.getColorIndicator`:
+    /// предмет в руке при `Type.NONE` проверяется по сбросу, остальные
+    /// режимы — по `interaction_modes`.
     fn selection_color(&self, point: Option<TileIndex>) -> SelectionColor {
-        let target_ok = point.is_some_and(|point| self.drop_target_valid(point));
-        SelectionColor::from_valid(selection_valid(self.hand.top().is_some(), target_ok))
+        if matches!(self.interaction_kind, InteractionKind::None)
+            && self.hand.top().is_some()
+        {
+            let target_ok = point.is_some_and(|point| self.drop_target_valid(point));
+            return SelectionColor::from_valid(target_ok);
+        }
+        let target = match (point, self.tag_drag.start()) {
+            (Some(end), Some(start)) => InteractionTarget::drag(start, end),
+            (Some(point), None) => InteractionTarget::Point(point),
+            _ => return SelectionColor::from_valid(false),
+        };
+        let Some(world) = self.world.as_ref() else {
+            return SelectionColor::from_valid(false);
+        };
+        let modes = InteractionModes::with_state(InteractionState::new(
+            self.interaction_kind,
+            self.interaction_item,
+        ));
+        let feedback = modes.validate(world, &self.kwd, LOCAL_PLAYER, target);
+        feedback.selection_color()
     }
 
     /// Тайл пригоден для сброса из руки: в пределах карты и не твёрдый.
@@ -7596,6 +7766,11 @@ impl App {
         } else {
             self.hud_commands()
         };
+        // `CursorIcon` рисуется поверх HUD, рядом с рукой.
+        if let (Some(commands), Some(window)) = (&mut ui_hud, &self.window) {
+            let size = window.inner_size();
+            commands.extend(self.cursor_icon_commands(size));
+        }
         self.apply_trigger_hud_overlays(&mut ui_hud);
         let cursor_draw = render_cursor_position.and_then(|position| {
             let image = self.cursors.load_with_fallback(kind)?;
