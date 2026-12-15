@@ -93,15 +93,11 @@ pub fn behaviour(flags: u16) -> Behaviour {
 /// Порт `SoundEngine.chainsItself`: движок сам проигрывает клипы события
 /// подряд (репитеры и сегментированные циклы никогда не кончаются сами).
 pub fn chains_itself(flags: u16) -> bool {
-    if flags & crate::category::event_flag::REPEATING == 0
-        || flags & crate::category::event_flag::PROPERTY_LINKS != 0
-        || flags & crate::category::event_flag::LOOP_EACH != 0
-        || flags & crate::category::event_flag::LINEAR_SEQUENCE != 0
-        || flags & crate::category::event_flag::BACKEND_EVENT != 0
-    {
-        return false;
-    }
-    true
+    flags & crate::category::event_flag::REPEATING != 0
+        && flags & crate::category::event_flag::PROPERTY_LINKS == 0
+        && flags & crate::category::event_flag::LOOP_EACH == 0
+        && flags & crate::category::event_flag::LINEAR_SEQUENCE == 0
+        && flags & crate::category::event_flag::BACKEND_EVENT == 0
 }
 
 /// Порт `AmbienceLayer`: один слой звука (набор поющих голосов события).
@@ -249,7 +245,7 @@ impl AmbienceLayer {
             }
             _ => {
                 let duration = engine.clip_duration_ms(&self.category.name, self.event_id);
-                if duration <= 0 {
+                if duration == 0 {
                     self.scheduled = false;
                     self.next_at = now;
                     return;
@@ -374,6 +370,12 @@ pub struct AmbienceBeds {
     beds: Vec<(String, Bed)>,
 }
 
+impl Default for AmbienceBeds {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AmbienceBeds {
     pub fn new() -> Self {
         Self {
@@ -490,7 +492,7 @@ impl AmbienceBeds {
 /// встреченная раньше), не больше `MAX_BEDS`.
 fn select_winners(regions: Vec<(String, Region)>) -> Vec<(String, Region)> {
     let mut sorted = regions;
-    sorted.sort_by(|a, b| b.1.weight.cmp(&a.1.weight));
+    sorted.sort_by_key(|(_, region)| std::cmp::Reverse(region.weight));
     sorted.truncate(MAX_BEDS);
     sorted
 }
