@@ -681,7 +681,7 @@ mod tests {
     /// возвращается к владельцу.
     #[test]
     fn turncoat_resets_on_unconscious() {
-        let (kwd, mut world) = world();
+        let (_, mut world) = world();
         let id = WorldCreatureId(0);
         assert!(world.turncoat_creature(id, 4, 100.0));
         assert_eq!(world.creature_side_id(id), 4);

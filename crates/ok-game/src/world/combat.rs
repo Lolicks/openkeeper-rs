@@ -2047,7 +2047,7 @@ mod tests {
     /// C16: потеря сознания снимает `Turncoat` (как `TurncoatSystem`).
     #[test]
     fn turncoat_removed_on_unconscious() {
-        let (kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
+        let (_, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
         let us = WorldCreatureId(0);
         assert!(world.turncoat_creature(us, 4, 100.0));
 
