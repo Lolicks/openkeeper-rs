@@ -270,19 +270,19 @@ enum LevelOutcome {
 /// что и Java `Settings.Setting` (`MasterVolume`, `GameSpeed`, ...).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MenuSettings {
-    master_volume: f32,
-    music_volume: f32,
-    voice_volume: f32,
-    sfx_volume: f32,
-    music_enabled: bool,
-    voice_enabled: bool,
-    sfx_enabled: bool,
-    game_speed: f32,
-    scroll_speed: f32,
-    mouse_sensitivity: f32,
-    mouse_invert: bool,
+    pub(crate) master_volume: f32,
+    pub(crate) music_volume: f32,
+    pub(crate) voice_volume: f32,
+    pub(crate) sfx_volume: f32,
+    pub(crate) music_enabled: bool,
+    pub(crate) voice_enabled: bool,
+    pub(crate) sfx_enabled: bool,
+    pub(crate) game_speed: f32,
+    pub(crate) scroll_speed: f32,
+    pub(crate) mouse_sensitivity: f32,
+    pub(crate) mouse_invert: bool,
     /// `USE_CURSORS`: собственный курсор DK2 вместо системного.
-    use_cursors: bool,
+    pub(crate) use_cursors: bool,
 }
 
 impl Default for MenuSettings {
