@@ -647,6 +647,64 @@ mod tests {
         assert_eq!(status(2), None);
     }
 
+    /// Параметры иконок вкладок: имя/цена/размер комнаты, мана и уровень
+    /// заклинания, мана двери из её ловушки.
+    #[test]
+    fn icon_text_parsers() {
+        let mut room_text = RoomIconText {
+            room: &ok_assets::kwd::catalog::Room {
+                name_string_id: 12,
+                cost: 34,
+                recommended_size_x: 3,
+                recommended_size_y: 3,
+                ..ok_assets::kwd::catalog::Room::default()
+            },
+        };
+        assert_eq!(room_text.replacement(TextParameter::Name), "12");
+        assert_eq!(room_text.replacement(TextParameter::Cost), "34");
+        assert_eq!(room_text.replacement(TextParameter::RoomSizeHint), "2200");
+        assert_eq!(
+            room_text.get_replacement(TextParameter::RoomSizeHint),
+            "2200"
+        );
+
+        let mut spell_text = SpellIconText {
+            spell: &ok_assets::kwd::catalog2::KeeperSpell {
+                name_string_id: 56,
+                ..ok_assets::kwd::catalog2::KeeperSpell::default()
+            },
+            mana_cost: 789,
+            upgraded: true,
+        };
+        assert_eq!(spell_text.get_replacement(TextParameter::Name), "56");
+        assert_eq!(spell_text.get_replacement(TextParameter::Cost), "789");
+        assert_eq!(spell_text.get_replacement(TextParameter::SpellLevel), "2");
+
+        let trap = ok_assets::kwd::catalog2::Trap {
+            name_string_id: 90,
+            gold_cost: 100,
+            mana_usage: 5,
+            mana_cost_to_fire: 7,
+            ..ok_assets::kwd::catalog2::Trap::default()
+        };
+        let mut trap_text = TrapIconText { trap: &trap };
+        assert_eq!(trap_text.get_replacement(TextParameter::Cost), "100");
+        assert_eq!(trap_text.get_replacement(TextParameter::ManaUsage), "5");
+        let door = ok_assets::kwd::catalog2::Door {
+            name_string_id: 91,
+            gold_cost: 200,
+            ..ok_assets::kwd::catalog2::Door::default()
+        };
+        let mut door_text = DoorIconText {
+            door: &door,
+            trap: Some(&trap),
+        };
+        assert_eq!(door_text.get_replacement(TextParameter::Name), "91");
+        assert_eq!(door_text.get_replacement(TextParameter::Cost), "200");
+        assert_eq!(door_text.get_replacement(TextParameter::ManaUsage), "5");
+        assert_eq!(door_text.get_replacement(TextParameter::ManaCostToFire), "7");
+    }
+
     #[test]
     fn tooltip_text_ids() {
         // Локальный хранитель KEEPER1 (3), герои (1), нейтралы (2).
