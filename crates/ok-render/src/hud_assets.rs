@@ -107,6 +107,9 @@ pub struct HudUiState {
     pub active_items: Option<Vec<crate::hud::HudTabItem>>,
     /// Иконка вкладки под курсором (кадр `selected-*`).
     pub hovered_item: Option<i16>,
+    /// Прокрутка вкладки в шагах иконки (`CustomScroll` `#content` X):
+    /// стрелки `#back`/`#forward` двигают её на одну колонку.
+    pub tab_scroll: i32,
     /// Открыта консоль читов (`ConsoleState`, F11).
     pub console_visible: bool,
     /// Режим карточек существ (`WorkerAmountControl.State`, кадр
@@ -134,6 +137,9 @@ pub enum HudAction {
     /// Иконка вкладки (`select(type, id)`): комната, заклинание, существо,
     /// дверь или ловушка.
     Item(HudTab, i16),
+    /// `#back`/`#forward` прокрутки вкладки (`CustomScroll.back/forward`).
+    TabScrollBack,
+    TabScrollForward,
 }
 
 impl HudAction {
@@ -339,7 +345,14 @@ impl HudAssets {
                 HudTab::Workshop => "tab-workshop-content",
             };
             if let Some(area) = screen.rect(content_id) {
-                draw_tab_items(&mut commands, area, items, &self.available, state.hovered_item);
+                draw_tab_items(
+                    &mut commands,
+                    area,
+                    items,
+                    &self.available,
+                    state.hovered_item,
+                    state.tab_scroll,
+                );
             }
         }
         // `workerEqual` вкладки существ (`WorkerEqualControl`): значок
@@ -360,6 +373,42 @@ impl HudAssets {
                         },
                     });
                 }
+            }
+        }
+
+        // Стрелки прокрутки вкладки (`tabScroll` `#forward`/`#back`):
+        // `PagingButtons` рисует их всегда, неактивные затемнены до 100/255.
+        if let Some(rect) = screen.rect("tab-scroll") {
+            let can_scroll = state.active_items.as_ref().is_some_and(|items| {
+                screen
+                    .rect(match state.active_tab {
+                        HudTab::Creatures => "tab-creature-content",
+                        HudTab::Rooms => "tab-room-content",
+                        HudTab::Spells => "tab-spell-content",
+                        HudTab::Workshop => "tab-workshop-content",
+                    })
+                    .is_some_and(|area| tab_max_scroll(area, items.len()) > 0)
+            });
+            let color = if can_scroll { 0xFFFF_FFFF } else { 0xFF64_6464 };
+            let half = rect[3] / 2.0;
+            for (index, texture) in [
+                "Textures/GUI/Pages/page_forward.png",
+                "Textures/GUI/Pages/page_back.png",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if !self.available.contains(texture) {
+                    continue;
+                }
+                commands.push(DrawCommand {
+                    rect: [rect[0], rect[1] + index as f32 * half, rect[2], half],
+                    kind: DrawKind::Image {
+                        texture: texture.to_string(),
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color,
+                    },
+                });
             }
         }
 
@@ -427,6 +476,17 @@ impl HudAssets {
         self.document.screen("hud")?.rect("minimapImage")
     }
 
+    /// Прямоугольник иконок вкладки (`tab-<tab>-content`) после раскладки.
+    pub fn tab_content_rect(&self, tab: HudTab) -> Option<[f32; 4]> {
+        let content_id = match tab {
+            HudTab::Creatures => "tab-creature-content",
+            HudTab::Rooms => "tab-room-content",
+            HudTab::Spells => "tab-spell-content",
+            HudTab::Workshop => "tab-workshop-content",
+        };
+        self.document.screen("hud")?.rect(content_id)
+    }
+
     /// Команды полноэкранной карты (`FullscreenMapView` + `FullscreenMapOverlay`):
     /// фон, растр 128x128 на прямоугольнике карты, точки существ и иконка
     /// комнаты под курсором.
@@ -482,7 +542,7 @@ impl HudAssets {
     /// Действие HUD под точкой экрана (после последней раскладки в
     /// [`HudAssets::commands`]); `None` — не HUD или fallback на старый HUD.
     pub fn hit(&self, x: f32, y: f32) -> Option<HudAction> {
-        self.hit_with_items(x, y, None, HudTab::Creatures)
+        self.hit_with_items(x, y, None, HudTab::Creatures, 0)
     }
 
     /// Секция `workerEqual` под точкой (вкладка существ): режим карточек
@@ -540,7 +600,9 @@ impl HudAssets {
             HudAction::Tab(HudTab::Spells) => TooltipTarget::TabSpell,
             HudAction::Tab(HudTab::Workshop) => TooltipTarget::TabWorkshop,
             // Иконки вкладок и прочее без `onHover`-подсказки в панели.
-            HudAction::Item(..) => return None,
+            HudAction::Item(..) | HudAction::TabScrollBack | HudAction::TabScrollForward => {
+                return None
+            }
         })
     }
 
@@ -552,6 +614,7 @@ impl HudAssets {
         y: f32,
         state_items: Option<&[crate::hud::HudTabItem]>,
         active_tab: HudTab,
+        scroll: i32,
     ) -> Option<HudAction> {
         let screen = self.document.screen("hud")?;
         if let Some(hit) = screen.hit(x, y) {
@@ -572,6 +635,21 @@ impl HudAssets {
                 }
             }
         }
+        // Стрелки прокрутки вкладки (`#forward`/`#back` в `tabScroll`,
+        // вертикальная полоса 32px слева от контента).
+        if let Some(rect) = screen.rect("tab-scroll") {
+            let arrow = |top: bool| {
+                let half = rect[3] / 2.0;
+                let y0 = if top { rect[1] } else { rect[1] + half };
+                x >= rect[0] && x <= rect[0] + rect[2] && y >= y0 && y <= y0 + half
+            };
+            if arrow(true) {
+                return Some(HudAction::TabScrollForward);
+            }
+            if arrow(false) {
+                return Some(HudAction::TabScrollBack);
+            }
+        }
         // Иконки вкладки: прямоугольник контента и сетка потока.
         if let Some(items) = state_items {
             let content_id = match active_tab {
@@ -581,7 +659,7 @@ impl HudAssets {
                 HudTab::Workshop => "tab-workshop-content",
             };
             if let Some(area) = screen.rect(content_id) {
-                if let Some(index) = tab_item_index_at(area, items.len(), x, y) {
+                if let Some(index) = tab_item_index_at(area, items.len(), scroll, x, y) {
                     return Some(HudAction::Item(active_tab, items[index].id));
                 }
             }
@@ -618,8 +696,6 @@ impl HudAssets {
 
 /// Отступ иконки вкладки в `CustomScroll` (`ICON_MARGIN`).
 const TAB_ICON_MARGIN: f32 = 4.0;
-/// Ширина иконки вкладки при пропорциях 64x64 до растяжения.
-const TAB_ICON_WIDTH: f32 = 64.0;
 
 /// Сколько рядов займут иконки (`CustomScroll.refreshLayout`): если все
 /// иконки в один ряд по полной высоте не влезают по ширине, рядов два
@@ -628,8 +704,7 @@ fn tab_rows(area: [f32; 4], count: usize) -> usize {
     if count == 0 {
         return 1;
     }
-    // `oneRowWidth`: ширина иконки (64) * высота контента / высота иконки (64)
-    // плюс отступ на каждую.
+    // `oneRowWidth`: ширина иконки (квадрат высотой area[3]) плюс отступ.
     let one_row_width = count as f32 * (area[3] + TAB_ICON_MARGIN);
     if one_row_width > area[2] {
         2
@@ -642,29 +717,59 @@ fn tab_rows(area: [f32; 4], count: usize) -> usize {
 fn tab_row_height(area: [f32; 4], count: usize) -> f32 {
     area[3] / tab_rows(area, count) as f32
 }
-/// Сколько иконок помещается в ряд при растяжении по высоте ряда.
-fn tab_icons_per_row(area: [f32; 4], count: usize) -> usize {
-    let height = tab_row_height(area, count);
-    let width = height; // квадратная иконка 64x64, пропорции сохранены
-    ((area[2] / (width + TAB_ICON_MARGIN)).floor() as usize).max(1)
+
+/// Сколько колонок можно прокрутить (`scroll(0)`: предел по переполнению
+/// самого широкого ряда).
+pub fn tab_max_scroll(area: [f32; 4], count: usize) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+    let rows = tab_rows(area, count);
+    // Ширина ряда = число иконок в самом широком ряду * шаг.
+    let widest = rows_icon_counts(count, rows)
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+    let step = tab_row_height(area, count) + TAB_ICON_MARGIN;
+    let overflow = (widest as f32 * step - area[2]).max(0.0);
+    (overflow / step).ceil() as i32
 }
 
-/// Индекс иконки под точкой: ряды заполняются по `CustomScroll` (не больше
-/// двух рядов).
-fn tab_item_index_at(area: [f32; 4], count: usize, x: f32, y: f32) -> Option<usize> {
+/// Число иконок в каждом ряду при заполнении по кругу (`getCurrentRow`:
+/// 1, 2, 1, 2, ...). Ёмкость ряда не ограничивает: лишние иконки и есть
+/// переполнение, которое прокручивается.
+fn rows_icon_counts(count: usize, rows: usize) -> Vec<usize> {
+    let mut counts = vec![0usize; rows];
+    for index in 0..count {
+        // Индекс иконки i лежит в ряду i % rows, колонка i / rows.
+        counts[index % rows] += 1;
+    }
+    counts
+}
+
+/// Индекс иконки под точкой: ряды заполняются по кругу (`CustomScroll`
+/// `getCurrentRow`), контент сдвинут прокруткой на `scroll` колонок.
+fn tab_item_index_at(
+    area: [f32; 4],
+    count: usize,
+    scroll: i32,
+    x: f32,
+    y: f32,
+) -> Option<usize> {
     if x < area[0] || y < area[1] || x > area[0] + area[2] || y > area[1] + area[3] {
         return None;
     }
-    let per_row = tab_icons_per_row(area, count);
     let rows = tab_rows(area, count);
     let row_height = tab_row_height(area, count);
+    let step = row_height + TAB_ICON_MARGIN;
     let row = (((y - area[1]) / row_height) as usize).min(rows - 1);
-    let column = ((x - area[0]) / (row_height + TAB_ICON_MARGIN)) as usize;
-    let index = row * per_row + column;
+    let column = (((x - area[0]) / step) as usize) + scroll.max(0) as usize;
+    // Иконка i в ряду row имеет колонку i / rows.
+    let index = column * rows + row;
     (index < count).then_some(index)
 }
 
-/// Иконки вкладки: `GuiIconControl` (64px картинка `room_<id>.png`,
+/// Иконки вкладки: `GuiIconControl` (64px картинка `room_<id>.png`).
 /// Путь к заглушке иконки неизученной комнаты и к самой иконке.
 fn draw_tab_items(
     commands: &mut Vec<DrawCommand>,
@@ -672,16 +777,18 @@ fn draw_tab_items(
     items: &[crate::hud::HudTabItem],
     available: &std::collections::HashSet<String>,
     hovered: Option<i16>,
+    scroll: i32,
 ) {
-    let per_row = tab_icons_per_row(area, items.len());
+    let rows = tab_rows(area, items.len());
     let height = tab_row_height(area, items.len());
+    let step = height + TAB_ICON_MARGIN;
     for (index, item) in items.iter().enumerate() {
-        let row = index / per_row;
-        if row >= tab_rows(area, items.len()) {
-            break;
+        let row = index % rows;
+        let column = index / rows;
+        let x = area[0] + column as f32 * step - scroll.max(0) as f32 * step;
+        if x + height <= area[0] || x >= area[0] + area[2] {
+            continue;
         }
-        let column = index % per_row;
-        let x = area[0] + column as f32 * (height + TAB_ICON_MARGIN);
         let y = area[1] + row as f32 * height;
         let texture = item.icon.as_deref().unwrap_or(r"gui
 ooms	ba");
@@ -838,6 +945,27 @@ mod tests {
             HudAction::from_hit("playButtonSound(GUI_BUTTON_INFO)"),
             Some(HudAction::Query)
         );
+    }
+
+    /// `CustomScroll`: иконки идут по кругу (ряд 1, ряд 2, ряд 1, ...),
+    /// а прокрутка сдвигает контент на колонку; hit следует за ней.
+    #[test]
+    fn tab_icons_fill_rows_round_robin_and_scroll() {
+        let area = [100.0, 100.0, 200.0, 128.0];
+        // Одна колонка: две иконки по 132 px не влезают в 200 -> два ряда.
+        assert_eq!(tab_rows(area, 2), 2);
+        // Первая иконка в первом ряду, вторая во втором.
+        assert_eq!(tab_item_index_at(area, 2, 0, 110.0, 110.0), Some(0));
+        assert_eq!(tab_item_index_at(area, 2, 0, 110.0, 180.0), Some(1));
+        // С прокруткой на колонку первый ряд показывает третью иконку.
+        assert_eq!(tab_item_index_at(area, 3, 1, 110.0, 110.0), Some(2));
+        // Предел прокрутки: 3 иконки, 2 ряда, ряд шириной 2 * 68 = 136 < 200?
+        // Нет: ширина ряда 2 * 68 = 136, area 200 -> переполнения нет.
+        assert_eq!(tab_max_scroll(area, 3), 0);
+        // Узкая область: 4 иконки, 2 ряда по 2, ширина ряда 2 * 68 = 136
+        // больше 100 (область 100 шириной) -> прокрутка на 1 колонку.
+        let narrow = [100.0, 100.0, 100.0, 128.0];
+        assert_eq!(tab_max_scroll(narrow, 4), 1);
     }
 
     /// Живой растр вставляется перед рамкой `map.png` (под кнопками).

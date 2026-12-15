@@ -5002,6 +5002,7 @@ impl App {
             cursor.y as f32,
             Some(&items),
             self.hud_state.active_tab,
+            self.hud_state.tab_scroll,
         )?
         else {
             return None;
@@ -5477,8 +5478,15 @@ impl App {
         };
         let items = self.hud_state.active_items.clone();
         let active_tab = self.hud_state.active_tab;
+        let scroll = self.hud_state.tab_scroll;
         let Some(HudAction::Item(tab, id)) = self.hud_assets.as_ref().and_then(|assets| {
-            assets.hit_with_items(cursor.x as f32, cursor.y as f32, items.as_deref(), active_tab)
+            assets.hit_with_items(
+                cursor.x as f32,
+                cursor.y as f32,
+                items.as_deref(),
+                active_tab,
+                scroll,
+            )
         }) else {
             return false;
         };
@@ -5766,13 +5774,27 @@ impl App {
         }
         let items = self.hud_state.active_items.clone();
         let active_tab = self.hud_state.active_tab;
+        let scroll = self.hud_state.tab_scroll;
         let Some(action) = self.hud_assets.as_ref().and_then(|assets| {
-            assets.hit_with_items(cursor.x as f32, cursor.y as f32, items.as_deref(), active_tab)
+            assets.hit_with_items(
+                cursor.x as f32,
+                cursor.y as f32,
+                items.as_deref(),
+                active_tab,
+                scroll,
+            )
         }) else {
             return false;
         };
         match action {
-            HudAction::Tab(tab) => self.hud_state.active_tab = tab,
+            HudAction::Tab(tab) => {
+                if self.hud_state.active_tab != tab {
+                    // У каждой вкладки свой `CustomScroll`: смещение не
+                    // переносится между ними.
+                    self.hud_state.tab_scroll = 0;
+                }
+                self.hud_state.active_tab = tab;
+            }
             // `pauseMenu()`/`onPaused`: optionsMenu виден, пока пауза.
             HudAction::PauseMenu => {
                 self.hud_state.options_visible = !self.hud_state.options_visible
@@ -5832,6 +5854,24 @@ impl App {
                 self.interaction_kind = kind;
                 self.interaction_item = i32::from(id);
                 self.hud_state.selected = Some(action);
+            }
+            // `CustomScroll.back/forward`: сдвиг на колонку, зажат в
+            // 0..maxScroll (пустая вкладка не листается: `setEnable(false)`).
+            HudAction::TabScrollBack | HudAction::TabScrollForward => {
+                let count = self
+                    .hud_state
+                    .active_items
+                    .as_ref()
+                    .map_or(0, Vec::len);
+                let area = self
+                    .hud_assets
+                    .as_ref()
+                    .and_then(|assets| assets.tab_content_rect(self.hud_state.active_tab));
+                let max = area
+                    .map(|area| crate::hud_assets::tab_max_scroll(area, count))
+                    .unwrap_or(0);
+                let delta = if action == HudAction::TabScrollForward { 1 } else { -1 };
+                self.hud_state.tab_scroll = (self.hud_state.tab_scroll + delta).clamp(0, max);
             }
         }
         true
