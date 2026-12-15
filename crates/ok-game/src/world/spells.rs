@@ -379,6 +379,24 @@ impl World {
         } else {
             (spell.shot_data1, spell.shot_data2)
         };
+        // `SIGHT_OF_EVIL` (`ShotsController`): радиус — shot data 1, срок —
+        // здоровье выстрела в игровых тактах.
+        if kwd
+            .shots
+            .as_ref()
+            .and_then(|shots| shots.get(&shot_type_id))
+            .is_some_and(|shot| shot.parsed_process_type() == Some(ShotProcessType::SightOfEvil))
+        {
+            let radius = i32::from(shot_data1 as i16);
+            if radius > 0 {
+                let duration = kwd
+                    .shots
+                    .as_ref()
+                    .and_then(|shots| shots.get(&shot_type_id))
+                    .map_or(0, |shot| i32::from(shot.health));
+                self.reveal_sight_of_evil(tile, radius, duration, player_id);
+            }
+        }
         self.create_shot(
             kwd,
             shot_type_id,
