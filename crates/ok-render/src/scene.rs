@@ -34,6 +34,10 @@ use crate::hud_assets::{HudAction, HudAssets, HudUiState};
 use crate::mesh_cache::{MeshCache, MeshData, MeshGroup};
 use crate::messages::{LevelTexts, MessageBox, MessageType, SystemMessage, MESSAGE_LIFETIME_MS};
 use crate::player_camera::{camera_mode, CameraPreset, CameraSettings, PlayerCamera};
+use crate::pause_menu::{
+    ConfirmMethod, LabelStyle, PauseColumn, PauseMenu, PauseMenuAction, PauseMenuItem,
+    PauseMenuPage,
+};
 use crate::possession_walk_cycle::PossessionWalkCycle;
 use crate::room_floor;
 use crate::room_wall;
@@ -743,6 +747,10 @@ struct App {
     disco_view: DiscoView,
     /// Навигация камеры по своим дверям/ловушкам Мастерской.
     workshop_cycler: WorkshopCameraCycler,
+    /// Страница меню паузы (`pauseMenuNavigate`).
+    pause_menu: PauseMenu,
+    /// Меню паузы попросило закрыть окно (выход из игры).
+    quit_requested: bool,
     /// Консоль читов (F11, `ConsoleState`).
     console: ok_game::cheat_console::ConsoleState,
     /// Набор чита фразами (`CheatState`).
@@ -4663,6 +4671,204 @@ impl App {
         })
     }
 
+    /// `pauseMenu()` при открытии: пауза и главная страница меню.
+    fn open_pause_menu(&mut self) {
+        self.hud_state.options_visible = true;
+        self.pause_menu = PauseMenu::main();
+    }
+
+    /// `pauseMenu()` при закрытии: меню скрыто, игра продолжается.
+    fn resume_from_pause_menu(&mut self) {
+        self.hud_state.options_visible = false;
+    }
+
+    /// `pauseMenuNavigate` для пункта меню: страницы, подтверждения,
+    /// выход. `true` — меню осталось открытым (перерисовка нужна).
+    fn activate_pause_menu_item(&mut self, action: PauseMenuAction) {
+        match action {
+            PauseMenuAction::Resume => self.resume_from_pause_menu(),
+            PauseMenuAction::Navigate(page) => {
+                self.pause_menu = match page {
+                    PauseMenuPage::Main => PauseMenu::main(),
+                    PauseMenuPage::Objective => PauseMenu::objective(),
+                    PauseMenuPage::Game => PauseMenu::game(),
+                    PauseMenuPage::Load => PauseMenu::load(),
+                    PauseMenuPage::Save => PauseMenu::save(),
+                    PauseMenuPage::Graphics => PauseMenu::graphics(),
+                    PauseMenuPage::Sound => PauseMenu::sound(),
+                    PauseMenuPage::Controls => PauseMenu::controls(),
+                    PauseMenuPage::Cameras => PauseMenu::cameras(),
+                    PauseMenuPage::Quit => PauseMenu::quit(
+                        self.world
+                            .as_ref()
+                            .is_some_and(|world| world.game_result(LOCAL_PLAYER).is_some()),
+                        cfg!(windows),
+                    ),
+                    // CAMERA_EDIT и CONFIRMATION открываются только с данными.
+                    PauseMenuPage::CameraEdit => PauseMenu::camera_edit(1486),
+                    PauseMenuPage::Confirmation => PauseMenu::confirmation(
+                        PauseMenuPage::Main,
+                        15,
+                        ConfirmMethod::QuitToMainMenu,
+                    ),
+                };
+            }
+            PauseMenuAction::Confirm {
+                back,
+                title,
+                method,
+            } => {
+                if self.pause_menu.page == PauseMenuPage::Confirmation {
+                    // На странице подтверждения та же кнопка исполняет метод.
+                    self.confirm_pause_menu_action(method);
+                } else {
+                    // Иначе открываем страницу с вопросом и кнопкой-действием.
+                    self.pause_menu = PauseMenu::confirmation(back, title, method);
+                }
+            }
+            PauseMenuAction::ApplyGraphics | PauseMenuAction::ApplySound => {
+                // Настройки окна пока не редактируются (PauseMenuSettings).
+                log::info!("меню паузы: применение настроек ещё не перенесено");
+            }
+        }
+    }
+
+    /// Клик по подтверждению: исполняет метод (`quitToMainMenu()` и т.п.).
+    fn confirm_pause_menu_action(&mut self, method: ConfirmMethod) {
+        match method {
+            ConfirmMethod::QuitToMainMenu | ConfirmMethod::QuitToOS => {
+                // Окно закрывается: возврата в главное меню в этой сборке нет.
+                self.quit_requested = true;
+            }
+            ConfirmMethod::QuitToDebriefing => {
+                // Экран итогов не перенесён: закрываем окно.
+                self.quit_requested = true;
+            }
+        }
+    }
+
+    /// Прямоугольники пунктов меню паузы: (пункт, прямоугольник).
+    fn pause_menu_layout(&self, width: f32, height: f32) -> Vec<(PauseMenuItem, [f32; 4])> {
+        const ITEM_HEIGHT: f32 = 36.0;
+        let mut layout = Vec::new();
+        let mut column_one = 0usize;
+        let mut column_two = 0usize;
+        let top = 110.0;
+        for item in &self.pause_menu.items {
+            let (x, y) = match item.column {
+                PauseColumn::One => {
+                    let y = top + column_one as f32 * ITEM_HEIGHT;
+                    column_one += 1;
+                    (20.0, y)
+                }
+                PauseColumn::Two => {
+                    let y = top + column_two as f32 * ITEM_HEIGHT;
+                    column_two += 1;
+                    (width / 2.0, y)
+                }
+                PauseColumn::NavigationOne => (20.0, height - 80.0),
+                PauseColumn::NavigationTwo => (width / 2.0, height - 80.0),
+            };
+            layout.push((item.clone(), [x, y, width / 2.0 - 30.0, ITEM_HEIGHT]));
+        }
+        layout
+    }
+
+    /// Меню паузы поверх HUD (`optionsMenu` в `GameHUD.xml`): затемнение,
+    /// заголовок, метки и пункты с иконками.
+    fn pause_menu_commands(&self, width: f32, height: f32) -> Vec<ok_ui::DrawCommand> {
+        if !self.hud_state.options_visible {
+            return Vec::new();
+        }
+        let mut commands = vec![ok_ui::DrawCommand {
+            rect: [0.0, 0.0, width, height],
+            kind: ok_ui::DrawKind::Solid {
+                color: 0x8800_0000,
+            },
+        }];
+        let title = self
+            .main_texts
+            .get(self.pause_menu.title)
+            .unwrap_or_default()
+            .to_string();
+        commands.push(ok_ui::DrawCommand {
+            rect: [20.0, 40.0, width - 40.0, 40.0],
+            kind: ok_ui::DrawKind::Text {
+                text: title,
+                font: "Ingame28".to_string(),
+                size: 28,
+                color: 0xFFFF_FFFF,
+                halign: ok_ui::HAlign::Left,
+                valign: ok_ui::VAlign::Top,
+            },
+        });
+        let mut label_y = 70.0;
+        for label in &self.pause_menu.labels {
+            let text = self.main_texts.get(label.text).unwrap_or_default().to_string();
+            commands.push(ok_ui::DrawCommand {
+                rect: [20.0, label_y, width / 2.0 - 30.0, 18.0],
+                kind: ok_ui::DrawKind::Text {
+                    text,
+                    font: "Ingame16".to_string(),
+                    size: 16,
+                    color: match label.style {
+                        LabelStyle::Gold => 0xFFD3_B000,
+                        LabelStyle::Text | LabelStyle::Normal => 0xFFBB_BBBB,
+                    },
+                    halign: ok_ui::HAlign::Left,
+                    valign: ok_ui::VAlign::Top,
+                },
+            });
+            label_y += 20.0;
+        }
+        for (item, rect) in self.pause_menu_layout(width, height) {
+            let icon_texture = format!("Textures/GUI/Options/{}.png", item.icon);
+            if self.textures.as_ref().is_some_and(|textures| textures.has(&icon_texture)) {
+                commands.push(ok_ui::DrawCommand {
+                    rect: [rect[0], rect[1], 32.0, 32.0],
+                    kind: ok_ui::DrawKind::Image {
+                        texture: icon_texture,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: 0xFFFF_FFFF,
+                    },
+                });
+            }
+            let text = self.main_texts.get(item.text).unwrap_or_default().to_string();
+            commands.push(ok_ui::DrawCommand {
+                rect: [rect[0] + 40.0, rect[1] + 6.0, rect[2] - 40.0, 22.0],
+                kind: ok_ui::DrawKind::Text {
+                    text,
+                    font: "Ingame16".to_string(),
+                    size: 16,
+                    color: 0xFFFF_FFFF,
+                    halign: ok_ui::HAlign::Left,
+                    valign: ok_ui::VAlign::Top,
+                },
+            });
+        }
+        commands
+    }
+
+    /// ЛКМ по меню паузы: пункт под курсором.
+    fn pause_menu_click(&mut self) -> bool {
+        let (Some(cursor), Some(window)) = (self.cursor, &self.window) else {
+            return false;
+        };
+        let size = window.inner_size();
+        let (x, y) = (cursor.x as f32, cursor.y as f32);
+        let hit = self
+            .pause_menu_layout(size.width.max(1) as f32, size.height.max(1) as f32)
+            .into_iter()
+            .find(|(_, rect)| {
+                x >= rect[0] && y >= rect[1] && x <= rect[0] + rect[2] && y <= rect[1] + rect[3]
+            });
+        let Some((item, _)) = hit else {
+            return false;
+        };
+        self.activate_pause_menu_item(item.action);
+        true
+    }
+
     /// Побочные действия результата команды консоли: закрытие и показ
     /// сообщений. Мир уже изменён `ConsoleState::submit`.
     fn apply_console_outcome(&mut self, outcome: ok_game::cheat_console::CheatOutcome) {
@@ -6453,8 +6659,14 @@ impl ApplicationHandler for App {
                         // Java по умолчанию: Esc = PAUSE_OR_OPTIONS
                         // (`Settings.java:122`), открывает меню паузы и
                         // не закрывает приложение (`Main.java:428`).
+                        // Меню паузы открыто/закрыто той же клавишей
+                        // (`PlayerState.onPauseKey` -> `screen.pauseMenu()`).
                         PhysicalKey::Code(KeyCode::Escape) => {
-                            self.hud_state.options_visible = !self.hud_state.options_visible
+                            if self.hud_state.options_visible {
+                                self.resume_from_pause_menu();
+                            } else {
+                                self.open_pause_menu();
+                            }
                         }
                         // Порт PlayerCameraState.onAction: F1/F2/F3.
                         // При вселении и на свипе режимы не переключаются:
@@ -6658,7 +6870,12 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Меню паузы попросило выйти (`quitToMainMenu`/`quitToOS`).
+        if self.quit_requested {
+            event_loop.exit();
+            return;
+        }
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -7207,6 +7424,11 @@ impl App {
         }
         match state {
             ElementState::Pressed => {
+                // Меню паузы поверх HUD: клик по нему не уходит в мир.
+                if self.hud_state.options_visible {
+                    self.pause_menu_click();
+                    return;
+                }
                 // Оригинальный HUD рисуется поверх мира: сначала Nifty-клик.
                 if self.hud_click() {
                     return;
@@ -8107,13 +8329,14 @@ impl App {
             commands.extend(self.cursor_icon_commands(size));
         }
         self.apply_trigger_hud_overlays(&mut ui_hud);
-        // Консоль читов поверх HUD (Nifty-консоль в Java).
+        // Меню паузы (`optionsMenu`) и консоль читов поверх HUD
+        // (Nifty-экраны в Java).
         if let Some(commands) = &mut ui_hud {
             let size = self.window.as_ref().map(|window| window.inner_size());
             if let Some(size) = size {
-                commands.extend(
-                    self.console_commands(size.width.max(1) as f32, size.height.max(1) as f32),
-                );
+                let (width, height) = (size.width.max(1) as f32, size.height.max(1) as f32);
+                commands.extend(self.pause_menu_commands(width, height));
+                commands.extend(self.console_commands(width, height));
             }
         }
         let cursor_draw = render_cursor_position.and_then(|position| {
@@ -8449,6 +8672,8 @@ pub fn run(
         hovered_hint: false,
         disco_view: DiscoView::new(),
         workshop_cycler: WorkshopCameraCycler::default(),
+        pause_menu: PauseMenu::default(),
+        quit_requested: false,
         console: ok_game::cheat_console::ConsoleState::default(),
         cheat_typing: ok_game::cheat_console::CheatTyping::default(),
         cheat_mode: false,

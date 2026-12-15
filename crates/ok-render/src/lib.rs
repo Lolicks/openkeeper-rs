@@ -20,6 +20,7 @@ pub mod hud;
 pub mod hud_assets;
 pub mod palette;
 pub mod interaction_modes;
+pub mod pause_menu;
 pub mod hand_view;
 mod creature_view;
 pub mod cursor;
