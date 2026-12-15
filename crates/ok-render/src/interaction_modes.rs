@@ -11,12 +11,12 @@
 //!
 //! Цена и значок — данные для `CursorIcon.update`: значение `Price` и
 //! [`CursorIconKind`] отдаются вместе с [`InteractionFeedback`], чтобы рендер
-//! не повторял правила. `CursorIcon` в порте ещё не нарисован.
+//! не повторял правила.
 //!
-//! TODO(U16): интеграция в `scene.rs` — завести `InteractionModes` в
-//! `Scene`/`PlayerInteractionState`, вызывать [`InteractionModes::select`] из
-//! клавиш/палитры и `validate`/`observe_price` из обработчика курсора,
-//! затем рисовать значок и цену (`CursorIcon.update`).
+//! В `scene.rs` это подключено: выбор режима идёт с кнопок HUD
+//! (`select(type, id)`), `validate` проверяет клики постройки/двери/ловушки и
+//! цвет рамки, а `App::cursor_icon_commands` рисует значок режима,
+//! `I-No_Go` и цифры цены у руки (`CursorIcon.update`).
 
 use ok_assets::kwd::catalog::room_flag;
 use ok_assets::kwd::catalog2::door_flag;

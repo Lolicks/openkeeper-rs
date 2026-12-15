@@ -1910,8 +1910,8 @@ impl World {
     /// `CONJURED` с `DROP_HEIGHT` без автомата, `PLACE`/`DROP` —
     /// автомата нет до первого такта.
     ///
-    /// Склепы и точная вместимость Кладбища по-прежнему TODO: в Rust нет
-    /// `GraveyardController.constructObjects`, см. `world/graveyard.rs`.
+    /// Склепы и вместимость Кладбища — `world/graveyard.rs`
+    /// (`construct_one_graveyard_crypts`, `corpse_capacity_for_room`).
     pub(crate) fn spawn_creature(
         &mut self,
         kwd: &KwdFile,
