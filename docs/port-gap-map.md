@@ -41,8 +41,8 @@
       (`tick_door_views` в такте уровня перед `BattleSystem`).
 - [x] `TurncoatSystem` отдельной системой после `SlapSystem`
       (`tick_turncoat` в такте уровня).
-- [ ] `OnFireSystem`/`SpecialIdleEffectSystem` тикают внутри `KeeperAiSystem`,
-      а не на своих слотах после `ShotSystem`.
+- [x] `OnFireSystem`/`SpecialIdleEffectSystem` на своих слотах: Idle после
+      Hauling до Trap, OnFire после ShotSystem.
 - [ ] Режимы руки и стройки (`InteractionModes`) не подключены в `scene.rs`:
       игрок не может строить/продавать/ставить двери и ловушки в окне игры.
 - [x] `FetchObjectTask`/`CarryObjectToStorageTask` для книг и спецпредметов:
