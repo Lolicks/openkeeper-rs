@@ -384,7 +384,9 @@ impl ScaleAnim {
                 current: min,
                 min,
                 max,
-                ratio: (max - min) * 2.0 / hp,
+                // Java: scaleRatio = (max - min) / hp; удвоение шага только
+                // при применении (update), не в самом ratio.
+                ratio: (max - min) / hp,
                 mode: ScaleMode::ExpandThenShrink,
                 hp_total: hp,
             }
@@ -501,6 +503,9 @@ struct Particle {
     end_alpha: f32,
     additive: bool,
     additive_fade: bool,
+    /// `AdditiveParticleColor.State`: текущие целые каналы и шаг затухания.
+    additive_step: i32,
+    additive_channels: [i32; 3],
     mesh: bool,
     /// Стабильный идентификатор для sine-sway без `IdentityHashMap`.
     seed: u64,
@@ -524,12 +529,11 @@ impl Particle {
         let fraction = self.life_fraction();
         let mut color = self.color;
         if self.additive {
-            if self.additive_fade {
-                let factor = 1.0 - fraction;
-                color[0] *= factor;
-                color[1] *= factor;
-                color[2] *= factor;
-            }
+            // `AdditiveParticleColor.update` уже отработал в update_particle:
+            // здесь только текущие каналы.
+            color[0] = self.additive_channels[0] as f32 / 255.0;
+            color[1] = self.additive_channels[1] as f32 / 255.0;
+            color[2] = self.additive_channels[2] as f32 / 255.0;
             color[3] = 1.0;
         } else {
             color[3] = self.base_alpha + (self.end_alpha - self.base_alpha) * fraction;
@@ -652,6 +656,15 @@ impl EffectSystem {
                 end_alpha: 0.0,
                 additive: is_additive_element(&element),
                 additive_fade: false,
+                additive_step: 0,
+                additive_channels: {
+                    let rgb = element_color(&element, 0);
+                    [
+                        (rgb[0] * 255.0).round() as i32,
+                        (rgb[1] * 255.0).round() as i32,
+                        (rgb[2] * 255.0).round() as i32,
+                    ]
+                },
                 mesh: is_mesh_element(&element),
                 seed: self.next_id,
                 alive: true,
@@ -948,6 +961,15 @@ impl EffectSystem {
             end_alpha,
             additive: is_additive_element(element),
             additive_fade,
+            additive_step: 0,
+            additive_channels: {
+                let rgb = element_color(element, owner_id);
+                [
+                    (rgb[0] * 255.0).round() as i32,
+                    (rgb[1] * 255.0).round() as i32,
+                    (rgb[2] * 255.0).round() as i32,
+                ]
+            },
             mesh: is_mesh_element(element),
             seed: id,
             alive: true,
@@ -1276,6 +1298,28 @@ impl EffectSystem {
         }
 
         particle.age += dt;
+        // `AdditiveParticleColor.update(particle, justSpawned)`: нативные
+        // генераторы обновляются на границах 50 мс; запоздавший апдейт
+        // уменьшает жизнь на все прошедшие шаги, а RGB — только один раз.
+        if particle.additive {
+            // `(startlife - life) * 20`: возраст в шагах 50 мс.
+            let step = (particle.age * 20.0 + 0.0001).floor() as i32;
+            if step > particle.additive_step {
+                let remaining = (particle.life * 20.0).round() as i32 - step;
+                if particle.additive_fade
+                    && remaining > 0
+                    && particle.additive_channels[0]
+                        .max(particle.additive_channels[1])
+                        .max(particle.additive_channels[2])
+                        >= remaining
+                {
+                    for channel in &mut particle.additive_channels {
+                        *channel = *channel * (remaining - 1) / remaining;
+                    }
+                }
+                particle.additive_step = step;
+            }
+        }
         if particle.age >= particle.life {
             if element.death_element_id != 0 {
                 if element.death_element_id == element.effect_element_id {
