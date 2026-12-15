@@ -23,6 +23,7 @@ pub mod hand_view;
 mod creature_view;
 pub mod cursor;
 pub mod cutscene;
+pub mod disco_view;
 pub mod effects;
 pub mod frontend;
 pub mod full_moon;

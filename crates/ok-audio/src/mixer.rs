@@ -144,6 +144,20 @@ impl Mixer {
         }
     }
 
+    /// Громкость клипа голоса 0..1 (`SoundVoice.setVolume`).
+    pub fn set_voice_gain(&mut self, handle: SoundHandle, gain: f32) -> bool {
+        match self.slot_mut(handle) {
+            Some(slot) => match slot.voice.as_mut() {
+                Some(voice) => {
+                    voice.gain = gain.clamp(0.0, 1.0);
+                    true
+                }
+                None => false,
+            },
+            None => false,
+        }
+    }
+
     /// Останавливает голос, если поколение handle совпадает.
     pub fn stop(&mut self, handle: SoundHandle) -> bool {
         match self.slot_mut(handle) {

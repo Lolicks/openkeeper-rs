@@ -25,6 +25,7 @@ use crate::d3d9;
 #[cfg(windows)]
 use crate::d3d9::CursorDraw;
 use crate::deform::{self, DeformPins, Deformer, TileShape};
+use crate::disco_view::DiscoView;
 use crate::effects::{EffectCatalog, EffectSystem, NEUTRAL_PLAYER_ID};
 use crate::game_sound::GameSoundPlayer;
 use crate::hover_tooltip::{self, MainTexts};
@@ -737,6 +738,11 @@ struct App {
     /// Кнопка HUD с `simpleHintEx`, над которой курсор был в прошлом кадре:
     /// `onEndHover` очищает панель `tooltip` при уходе с неё.
     hovered_hint: Option<u32>,
+    /// Музыка дискотек Казино (`DiscoViewState`).
+    disco_view: DiscoView,
+    /// Применённый множитель громкости музыки уровня (чтобы не слать
+    /// `set_volumes` каждый кадр).
+    applied_music_factor: f32,
     /// Очередь иконок сообщений (`#systemMessages`).
     system_messages: Vec<SystemMessage>,
     /// Открытое окно сообщения (`messageBox`); `None` — скрыто.
@@ -7752,6 +7758,42 @@ impl App {
                 .update(world, &self.kwd, self.audio.as_ref(), now, &mut frame_events);
         }
         self.spawn_room_action_effects(&frame_events);
+        // `DiscoViewState`: музыка дискотек Казино и приглушение музыки
+        // уровня по близости к ним.
+        for event in &frame_events {
+            self.disco_view
+                .handle_event(&self.kwd, self.audio.as_ref(), event);
+        }
+        // `SoundEngine.getListener`: тайл камеры (точка взгляда на полу,
+        // если камера смотрит вниз), округление `WorldUtils.vectorToPoint`.
+        let listener_point = if self.camera.dir[1] < -0.01 {
+            let [x, y] = self.camera.look_at_point();
+            [x, y]
+        } else {
+            [self.camera.eye[0], self.camera.eye[2]]
+        };
+        let listener = ok_game::movement::position_tile(listener_point)
+            .map(|(x, y)| (i32::from(x), i32::from(y)));
+        if let (Some(world), Some(audio)) = (self.world.as_ref(), self.audio.as_ref()) {
+            let explored = |x: i32, y: i32| match (u16::try_from(x), u16::try_from(y)) {
+                (Ok(x), Ok(y)) => world.is_explored(x, y),
+                _ => false,
+            };
+            self.disco_view.update(Some(audio), listener, explored);
+            // `SoundState.setMusicVolumeFactor`: музыка уровня тише ровно на
+            // громкость самой слышной дискотеки.
+            let factor = self.disco_view.music_volume_factor();
+            if factor != self.applied_music_factor {
+                self.applied_music_factor = factor;
+                let defaults = Volumes::default();
+                audio.set_volumes(Volumes::new(
+                    defaults.master,
+                    defaults.music * factor,
+                    defaults.voice,
+                    defaults.sfx,
+                ));
+            }
+        }
 
         // Порт `GameController.endGame`: раз в кадр проверяем итог игры.
         // Записываем его один раз и продолжаем работу до закрытия окна.
@@ -8208,6 +8250,8 @@ pub fn run(
         level_texts: LevelTexts::default(),
         main_texts: MainTexts::new(HashMap::new()),
         hovered_hint: None,
+        disco_view: DiscoView::new(),
+        applied_music_factor: 1.0,
         system_messages: Vec::new(),
         message_box: None,
         cinematic_text: String::new(),

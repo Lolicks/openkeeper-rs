@@ -63,6 +63,8 @@ enum Command {
     },
     Stop(SoundHandle),
     StopAll(Arc<str>),
+    /// Громкость одного голоса 0..100 (`SoundVoice.setVolume`).
+    SetVoiceVolume { handle: SoundHandle, volume: i32 },
     /// Запрос «голос ещё звучит» (порт `SoundManager.isPlaying`).
     IsPlaying {
         handle: SoundHandle,
@@ -188,6 +190,14 @@ impl AudioEngine {
     /// Останавливает голос; устаревший handle игнорируется.
     pub fn stop(&self, handle: SoundHandle) {
         let _ = self.tx.send(Command::Stop(handle));
+    }
+
+    /// `SoundVoice.setVolume(0..100)`: громкость одного звучащего голоса.
+    pub fn set_voice_volume(&self, handle: SoundHandle, volume: i32) {
+        let _ = self.tx.send(Command::SetVoiceVolume {
+            handle,
+            volume: volume.clamp(0, 100),
+        });
     }
 
     /// Останавливает все голоса категории `category`.
@@ -477,6 +487,9 @@ impl EngineState {
                 if music {
                     self.music = None;
                 }
+            }
+            Command::SetVoiceVolume { handle, volume } => {
+                self.mixer.set_voice_gain(handle, volume as f32 / 100.0);
             }
             Command::IsPlaying { handle, reply } => {
                 let _ = reply.send(self.mixer.is_active(handle));
