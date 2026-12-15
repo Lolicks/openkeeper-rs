@@ -195,12 +195,21 @@ impl Modulator {
 
 /// Мерцание источника (`LightSource.flickerScale`): случайное блуждание
 /// множителя интенсивности на часах `FLICKER_HZ`.
-#[derive(Debug, Clone)]
 pub struct Flicker {
     capable: bool,
     flickers: bool,
     scale: f32,
     rng: JavaRandom,
+}
+
+impl std::fmt::Debug for Flicker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Flicker")
+            .field("capable", &self.capable)
+            .field("flickers", &self.flickers)
+            .field("scale", &self.scale)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Flicker {
