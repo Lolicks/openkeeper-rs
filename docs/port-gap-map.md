@@ -78,9 +78,9 @@
 ## Аудиты подагентов (выводы, не отчёты)
 
 - view/gui/setup: 33 файла view-подпакетов полностью, много частично;
-  не перенесены `FullscreenMap*`, `view/text/*` (в окне), `CharredOverlay`,
-  `DiscoViewState`, `PossessionWalkCycle`, `WorkshopCameraCycler`,
-  большинство кастомных Nifty-контролов.
+  `FullscreenMap*`, `view/text/*` (подсказки в окне), `CharredOverlay`,
+  `DiscoViewState`, `PossessionWalkCycle` и `WorkshopCameraCycler`
+  перенесены; не перенесены большинство кастомных Nifty-контролов.
 - audio/convert: `video/tgq` полностью; звук и MP2-декодеры частично
   (через symphonia); `game/network` не перенесён; конвертеры данных времени
   выполнения полностью, редакторские конвейеры конверсии — нет.

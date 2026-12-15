@@ -743,6 +743,12 @@ struct App {
     disco_view: DiscoView,
     /// Навигация камеры по своим дверям/ловушкам Мастерской.
     workshop_cycler: WorkshopCameraCycler,
+    /// Консоль читов (F11, `ConsoleState`).
+    console: ok_game::cheat_console::ConsoleState,
+    /// Набор чита фразами (`CheatState`).
+    cheat_typing: ok_game::cheat_console::CheatTyping,
+    /// Режим набора чита открыт (Ctrl+Alt+C).
+    cheat_mode: bool,
     /// Применённый множитель громкости музыки уровня (чтобы не слать
     /// `set_volumes` каждый кадр).
     applied_music_factor: f32,
@@ -4657,6 +4663,71 @@ impl App {
         })
     }
 
+    /// Побочные действия результата команды консоли: закрытие и показ
+    /// сообщений. Мир уже изменён `ConsoleState::submit`.
+    fn apply_console_outcome(&mut self, outcome: ok_game::cheat_console::CheatOutcome) {
+        use ok_game::cheat_console::CheatOutcome;
+        match outcome {
+            CheatOutcome::Closed => self.hud_state.console_visible = false,
+            CheatOutcome::Executed(cheat) => {
+                log::info!("чит {cheat:?} исполнен");
+            }
+            CheatOutcome::Cleared
+            | CheatOutcome::Help
+            | CheatOutcome::SpawnedCreature { .. }
+            | CheatOutcome::Error(_) => {}
+        }
+    }
+
+    /// Консоль поверх HUD: фон, строки вывода и строка ввода.
+    /// Порт Nifty-консоли `GameHUD.xml` (шрифт `Ingame10`).
+    fn console_commands(&self, width: f32, height: f32) -> Vec<ok_ui::DrawCommand> {
+        if !self.console.is_open() {
+            return Vec::new();
+        }
+        let mut commands = vec![ok_ui::DrawCommand {
+            rect: [0.0, height * 0.25, width, height * 0.5],
+            kind: ok_ui::DrawKind::Solid {
+                color: 0xC000_0000,
+            },
+        }];
+        let line_height = 14.0;
+        // Вывод снизу вверх, последние строки у строки ввода.
+        let output = self.console.output();
+        let visible = ((height * 0.5) / line_height) as usize - 2;
+        let start = output.len().saturating_sub(visible);
+        for (index, line) in output[start..].iter().enumerate() {
+            commands.push(ok_ui::DrawCommand {
+                rect: [10.0, height * 0.25 + 8.0 + index as f32 * line_height, width - 20.0, line_height],
+                kind: ok_ui::DrawKind::Text {
+                    text: line.clone(),
+                    font: "Ingame10".to_string(),
+                    size: 10,
+                    color: 0xFFBB_BBBB,
+                    halign: ok_ui::HAlign::Left,
+                    valign: ok_ui::VAlign::Top,
+                },
+            });
+        }
+        commands.push(ok_ui::DrawCommand {
+            rect: [
+                10.0,
+                height * 0.75 - line_height - 8.0,
+                width - 20.0,
+                line_height,
+            ],
+            kind: ok_ui::DrawKind::Text {
+                text: format!("> {}", self.console.input()),
+                font: "Ingame10".to_string(),
+                size: 10,
+                color: 0xFFFF_FFFF,
+                halign: ok_ui::HAlign::Left,
+                valign: ok_ui::VAlign::Top,
+            },
+        });
+        commands
+    }
+
     /// ПКМ по иконке Мастерской: камера к следующему экземпляру двери/ловушки
     /// этого типа (`WorkshopCameraCycler` через `cycleDoor`/`cycleTrap`).
     /// Возвращает `true`, если клик поглощён.
@@ -6283,7 +6354,65 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. } => {
+                // Консоль (F11): открытая перехватывает ввод, как Nifty-
+                // консоль в Java (`ConsoleState` выключает взаимодействие).
                 if event.state == ElementState::Pressed {
+                    if event.physical_key == PhysicalKey::Code(KeyCode::F11) && !event.repeat {
+                        let open = self.console.toggle();
+                        self.hud_state.console_visible = open;
+                        return;
+                    }
+                    if self.console.is_open() {
+                        match event.physical_key {
+                            PhysicalKey::Code(KeyCode::Enter) => {
+                                if let Some(world) = &mut self.world {
+                                    let outcome = self.console.submit(world, &self.kwd);
+                                    self.apply_console_outcome(outcome);
+                                }
+                            }
+                            PhysicalKey::Code(KeyCode::Backspace) => self.console.backspace(),
+                            PhysicalKey::Code(KeyCode::Escape) => {
+                                self.console.toggle();
+                                self.hud_state.console_visible = false;
+                            }
+                            _ => {
+                                if let Some(text) = &event.text {
+                                    for c in text.chars() {
+                                        self.console.push_char(c);
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    // Читы фразами (`CheatState`): режим включается
+                    // Ctrl+Alt+C, дальше символы копятся до точной фразы.
+                    let ctrl = self.pressed.contains(&PhysicalKey::Code(KeyCode::ControlLeft))
+                        || self.pressed.contains(&PhysicalKey::Code(KeyCode::ControlRight));
+                    let alt = self.pressed.contains(&PhysicalKey::Code(KeyCode::AltLeft))
+                        || self.pressed.contains(&PhysicalKey::Code(KeyCode::AltRight));
+                    if event.physical_key == PhysicalKey::Code(KeyCode::KeyC) && ctrl && alt {
+                        self.cheat_mode = true;
+                    } else if self.cheat_mode {
+                        if let Some(text) = &event.text {
+                            for c in text.chars() {
+                                if let Some(cheat) = self.cheat_typing.press(c) {
+                                    if let Some(world) = &mut self.world {
+                                        ok_game::cheat_console::execute_cheat(
+                                            world,
+                                            &self.kwd,
+                                            cheat,
+                                        );
+                                    }
+                                    self.cheat_mode = false;
+                                } else if self.cheat_typing.entered().is_empty() {
+                                    // Неверная строка: режим закрывается.
+                                    self.cheat_mode = false;
+                                }
+                            }
+                        }
+                        return;
+                    }
                     self.pressed.insert(event.physical_key);
                     // Вселение: Space — та же атака, что ЛКМ
                     // (`PossessionInteractionState.useAttack`, USE_ATTACK);
@@ -7979,6 +8108,15 @@ impl App {
             commands.extend(self.cursor_icon_commands(size));
         }
         self.apply_trigger_hud_overlays(&mut ui_hud);
+        // Консоль читов поверх HUD (Nifty-консоль в Java).
+        if let Some(commands) = &mut ui_hud {
+            let size = self.window.as_ref().map(|window| window.inner_size());
+            if let Some(size) = size {
+                commands.extend(
+                    self.console_commands(size.width.max(1) as f32, size.height.max(1) as f32),
+                );
+            }
+        }
         let cursor_draw = render_cursor_position.and_then(|position| {
             let image = self.cursors.load_with_fallback(kind)?;
             Some(CursorDraw {
@@ -8312,6 +8450,9 @@ pub fn run(
         hovered_hint: false,
         disco_view: DiscoView::new(),
         workshop_cycler: WorkshopCameraCycler::default(),
+        console: ok_game::cheat_console::ConsoleState::default(),
+        cheat_typing: ok_game::cheat_console::CheatTyping::default(),
+        cheat_mode: false,
         applied_music_factor: 1.0,
         system_messages: Vec::new(),
         message_box: None,

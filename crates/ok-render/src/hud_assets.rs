@@ -107,6 +107,8 @@ pub struct HudUiState {
     pub active_items: Option<Vec<crate::hud::HudTabItem>>,
     /// Иконка вкладки под курсором (кадр `selected-*`).
     pub hovered_item: Option<i16>,
+    /// Открыта консоль читов (`ConsoleState`, F11).
+    pub console_visible: bool,
 }
 
 /// Действие HUD, которое вернул `Screen::hit` (строки `interact`/id из

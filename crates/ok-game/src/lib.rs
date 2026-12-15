@@ -5,6 +5,7 @@
 #[path = "loop.rs"]
 pub mod game_loop;
 
+pub mod cheat_console;
 pub mod dungeon_heart;
 pub mod game_time;
 pub mod game_timer;
