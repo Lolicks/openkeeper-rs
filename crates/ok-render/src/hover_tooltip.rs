@@ -32,22 +32,27 @@ use ok_game::world::{
 /// Заменитель параметров подсказки: поддерживаемые значения по параметру,
 /// остальные дают сообщение `TextUtils.getUnsupportedParameterMessage`
 /// (как парсеры Java для неподхваченных параметров).
-struct TooltipReplacer<'a> {
+pub(crate) struct TooltipReplacer<'a> {
     parser: &'a str,
     values: Vec<(TextParameter, String)>,
 }
 
 impl<'a> TooltipReplacer<'a> {
-    fn new(parser: &'a str) -> Self {
+    pub(crate) fn new(parser: &'a str) -> Self {
         TooltipReplacer {
             parser,
             values: Vec::new(),
         }
     }
 
-    fn with(mut self, parameter: TextParameter, value: impl Into<String>) -> Self {
+    pub(crate) fn with(mut self, parameter: TextParameter, value: impl Into<String>) -> Self {
         self.values.push((parameter, value.into()));
         self
+    }
+
+    /// Запустить `parse_text` с накопленными значениями.
+    pub(crate) fn parse(&mut self, text: &str) -> String {
+        parse_text(text, self)
     }
 }
 

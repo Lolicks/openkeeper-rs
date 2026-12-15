@@ -39,6 +39,7 @@ use crate::pause_menu::{
     ConfirmMethod, LabelStyle, PauseColumn, PauseMenu, PauseMenuAction, PauseMenuItem,
     PauseMenuPage,
 };
+use ok_game::text_parameters::TextParameter;
 use crate::possession_walk_cycle::PossessionWalkCycle;
 use crate::room_floor;
 use crate::room_wall;
@@ -4760,7 +4761,7 @@ impl App {
         let item = items.iter().find(|item| item.id == id)?;
         let text_id = item.tooltip_string_id.or(item.description_string_id)?;
         let template = self.main_texts.get(u32::from(text_id))?.to_string();
-        let mut replacer = TooltipReplacer::new("IconTextParser");
+        let mut replacer = hover_tooltip::TooltipReplacer::new("IconTextParser");
         let id = u8::try_from(item.id).unwrap_or(0);
         match tab {
             HudTab::Rooms => {
@@ -4797,11 +4798,19 @@ impl App {
                         .as_ref()
                         .and_then(|traps| traps.get(&door.trap_type_id));
                     let mut door_text = ok_game::world::DoorIconText { door, trap };
-                    for parameter in
-                        [TextParameter::Name, TextParameter::Cost, TextParameter::ManaUsage, TextParameter::ManaCostToFire]
-                    {
-                        replacer =
-                            replacer.with(parameter, TextReplacer::get_replacement(&mut door_text, parameter));
+                    for parameter in [
+                        TextParameter::Name,
+                        TextParameter::Cost,
+                        TextParameter::ManaUsage,
+                        TextParameter::ManaCostToFire,
+                    ] {
+                        replacer = replacer.with(
+                            parameter,
+                            ok_game::text_parameters::TextReplacer::get_replacement(
+                                &mut door_text,
+                                parameter,
+                            ),
+                        );
                     }
                 } else {
                     let trap = self.kwd.traps.as_ref()?.get(&id)?;
@@ -4813,14 +4822,19 @@ impl App {
                         TextParameter::ManaUsage,
                         TextParameter::ManaCostToFire,
                     ] {
-                        replacer =
-                            replacer.with(parameter, TextReplacer::get_replacement(&mut trap_text, parameter));
+                        replacer = replacer.with(
+                            parameter,
+                            ok_game::text_parameters::TextReplacer::get_replacement(
+                                &mut trap_text,
+                                parameter,
+                            ),
+                        );
                     }
                 }
             }
             HudTab::Creatures => {}
         }
-        Some(parse_text(&template, &mut replacer))
+        Some(replacer.parse(&template))
     }
 
     /// `simpleHintEx` элемента HUD под курсором: готовый текст панели
