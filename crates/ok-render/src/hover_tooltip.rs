@@ -17,7 +17,6 @@
 
 use std::collections::HashMap;
 
-use ok_assets::kwd::catalog::TileConstruction;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::KwdFile;
 use ok_game::text_parameters::{
@@ -64,6 +63,10 @@ impl TextReplacer for TooltipReplacer<'_> {
         unsupported_parameter_message(parameter, self.parser)
     }
 }
+
+/// `KwdFile.ROOM_DUNGEON_HEART_ID`/`ROOM_PORTAL_ID`.
+const ROOM_DUNGEON_HEART_ID: u8 = 5;
+const ROOM_PORTAL_ID: u8 = 3;
 
 /// Текст основного бандла `Text.str` по id (`Utils.getMainTextResourceBundle`).
 pub struct MainTexts {
@@ -188,9 +191,12 @@ fn room_tooltip(
     let definition = kwd.rooms.as_ref()?.get(&room.room_id)?;
     let mut bundle_key = room_status_text_id(definition.room_id)
         .unwrap_or(definition.tooltip_string_id);
-    if definition.tile_construction == TileConstruction::FiveByFiveRotated {
+    // `kwdFile.getDungeonHeart() == room` / `getPortal() == room` по id:
+    // DK II игнорирует хранимые подсказки этих комнат.
+    let is_dungeon_heart = room.room_id == ROOM_DUNGEON_HEART_ID;
+    if is_dungeon_heart {
         bundle_key = 2579;
-    } else if definition.name.eq_ignore_ascii_case("Portal") {
+    } else if room.room_id == ROOM_PORTAL_ID {
         bundle_key = 2790;
     }
     let template = texts.get(u32::from(bundle_key))?.to_string();
@@ -201,8 +207,6 @@ fn room_tooltip(
         capacities: room_capacities(world, kwd, room_index),
         localize: Some(&localize),
     };
-    let is_dungeon_heart =
-        definition.tile_construction == TileConstruction::FiveByFiveRotated;
     Some(parse_room_text(
         &template,
         is_dungeon_heart,
