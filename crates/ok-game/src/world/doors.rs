@@ -702,7 +702,7 @@ mod tests {
     /// Логический такт дверей: `HealthSystem` + хук `DoorViewSystem`.
     fn advance_doors(world: &mut World, kwd: &KwdFile, elapsed: f64) {
         world.game_time = elapsed;
-        world.tick_door_health(&kwd, elapsed);
+        world.tick_door_health(kwd, elapsed);
     }
 
     #[test]
