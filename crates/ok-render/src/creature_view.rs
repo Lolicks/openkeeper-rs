@@ -1692,6 +1692,60 @@ mod tests {
         assert!(animation_repeats(i), "DANCING повторяется");
     }
 
+    /// Шаг ищется по пересечению отметки кадра между прошлым и текущим
+    /// временем клипа (`FootstepSounds.getStep`): отметка 12 кадров =
+    /// 0.4 с; шаг в момент её пересечения, без повторения в тихом кадре.
+    #[test]
+    fn footstep_crosses_mark_between_frames() {
+        use ok_assets::kwd::creatures::{Creature, Footstep as StepFrames};
+        let kwd = KwdFile {
+            creatures: Some(
+                [(
+                    7,
+                    Creature {
+                        creature_id: 7,
+                        footstep_frames: vec![
+                            StepFrames { left: 0, right: 0 },
+                            StepFrames { left: 12, right: 12 },
+                        ],
+                        ..Creature::default()
+                    },
+                )]
+                .into(),
+            ),
+            ..KwdFile::default()
+        };
+        let mut views = CreatureViews::default();
+        views.0.insert(
+            WorldCreatureId(0),
+            CreatureView {
+                animation: animation::WALK,
+                clip_time: 0.3,
+                previous_clip_time: 0.2,
+                last_position: [0.0, 0.0],
+                repeat: true,
+                hidden_in_world: false,
+                fall_phase: None,
+                recovery_elapsed: 0.0,
+                skeleton_pick: 0,
+            },
+        );
+        // Существо нужно только для id типа и видимости: пустой мир без
+        // тумана, существо без отметки «в руке»/скрытости.
+        let mut world = ok_game::World::new(&KwdFile::default(), &[3]).expect("world");
+        let creature_id = world.push_test_creature([0.0, 0.0], 3, false, false);
+        world.creatures[creature_id.0].creature_id = 7;
+        let creature = world.creature(creature_id).expect("creature").clone();
+        assert_eq!(views.footstep(WorldCreatureId(0), &creature, &kwd), None, "отметка ещё не пересечена");
+        views.0.get_mut(&WorldCreatureId(0)).unwrap().previous_clip_time = 0.3;
+        views.0.get_mut(&WorldCreatureId(0)).unwrap().clip_time = 0.5;
+        assert_eq!(
+            views.footstep(WorldCreatureId(0), &creature, &kwd),
+            Some(Footstep::A),
+            "0.4 с внутри (0.3, 0.5]"
+        );
+    }
+
     #[test]
     fn manufacture_none_resource_falls_back_to_melee() {
         use std::collections::HashMap;
