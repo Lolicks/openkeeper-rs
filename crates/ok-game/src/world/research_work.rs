@@ -191,6 +191,9 @@ impl World {
         self.tick_pay_day(kwd, time);
         // SlapSystem: после PayDaySystem и до HealthSystem.
         self.tick_slap(kwd, tpf);
+        // TurncoatSystem идёт сразу после SlapSystem и до HealthSystem
+        // (GameLoopManager.java:143-146).
+        self.tick_turncoat();
         // HealthSystem идёт после PayDaySystem и до PlayerSpellbookSystem
         self.tick_health(kwd, time, tpf);
         // GameLoopManager: InfernoSystem сразу после HealthSystem.

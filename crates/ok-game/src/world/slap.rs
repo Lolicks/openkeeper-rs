@@ -269,9 +269,6 @@ impl World {
                 creature.slap_speed_until = None;
             }
         }
-
-        // `TurncoatSystem` идёт сразу после `SlapSystem` и до `HealthSystem`.
-        self.tick_turncoat();
     }
 
     fn slap_work_faster_seconds(ticks_per_second: u16) -> f64 {
