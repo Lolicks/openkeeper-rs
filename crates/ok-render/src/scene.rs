@@ -4653,28 +4653,12 @@ impl App {
             return Vec::new();
         };
         let spell_id = i16::try_from(self.interaction_item).unwrap_or(0);
-        let tile = self
-            .to_world_point_at_cursor()
-            .and_then(|(x, y)| u16::try_from(x).ok().zip(u16::try_from(y).ok()));
-        let target = match self.hovered_entity() {
-            Some(HoverTarget::Creature(id)) => world
-                .creature(id)
-                .map(|creature| ok_game::world::KeeperSpellTarget {
-                    creature: true,
-                    owner_id: Some(i16::from(creature.control_id())),
-                    chicken: creature.ai_state() == Some(ok_game::world::AiState::Chicken),
-                    horny: self.kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id)).is_some_and(|def| {
-                        def.has_flag(ok_assets::kwd::creatures::creature_flag::IS_HORNY)
-                    }),
-                    tile: ok_game::movement::position_tile([creature.position()[0], creature.position()[2]]),
-                    creature_id: Some(id),
-                })
-                .unwrap_or(ok_game::world::KeeperSpellTarget::NONE),
-            _ => ok_game::world::KeeperSpellTarget::NONE,
-        };
-        let Some(info) = tile.and_then(|tile| {
-            world.keeper_spell_cursor(&self.kwd, LOCAL_PLAYER, spell_id, tile, target)
-        }) else {
+        let Some(info) = self
+            .spell_cursor_target()
+            .and_then(|(tile, target)| {
+                world.keeper_spell_cursor(&self.kwd, LOCAL_PLAYER, spell_id, tile, target)
+            })
+        else {
             return Vec::new();
         };
         // Текстура иконки: GuiIcon — запись EngineTextures.
@@ -7746,6 +7730,40 @@ impl App {
         let world = self.world.as_ref()?;
         let (x, y) = map_point(world, point)?;
         Some((i32::from(x), i32::from(y)))
+    }
+
+    /// Наведённое существо как цель заклинания и тайл под курсором
+    /// (`canCastSpell`): `(tile, target)`, если курсор над картой.
+    fn spell_cursor_target(&self) -> Option<((u16, u16), ok_game::world::KeeperSpellTarget)> {
+        let tile = self
+            .to_world_point_at_cursor()
+            .and_then(|(x, y)| u16::try_from(x).ok().zip(u16::try_from(y).ok()))?;
+        let world = self.world.as_ref()?;
+        let target = match self.hovered_entity() {
+            Some(HoverTarget::Creature(id)) => world
+                .creature(id)
+                .map(|creature| ok_game::world::KeeperSpellTarget {
+                    creature: true,
+                    owner_id: Some(i16::from(creature.control_id())),
+                    chicken: creature.ai_state() == Some(ok_game::world::AiState::Chicken),
+                    horny: self
+                        .kwd
+                        .creatures
+                        .as_ref()
+                        .and_then(|defs| defs.get(&creature.creature_id))
+                        .is_some_and(|def| {
+                            def.has_flag(ok_assets::kwd::creatures::creature_flag::IS_HORNY)
+                        }),
+                    tile: ok_game::movement::position_tile([
+                        creature.position()[0],
+                        creature.position()[2],
+                    ]),
+                    creature_id: Some(id),
+                })
+                .unwrap_or(ok_game::world::KeeperSpellTarget::NONE),
+            _ => ok_game::world::KeeperSpellTarget::NONE,
+        };
+        Some((tile, target))
     }
 
     /// Порт `castSpell` с проверкой `canCastSpell`: наведённое существо как
