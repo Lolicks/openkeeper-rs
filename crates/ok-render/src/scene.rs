@@ -4694,7 +4694,7 @@ impl App {
         let line_height = 14.0;
         // Вывод снизу вверх, последние строки у строки ввода.
         let output = self.console.output();
-        let visible = ((height * 0.5) / line_height) as usize - 2;
+        let visible = (((height * 0.5) / line_height) as usize).saturating_sub(2);
         let start = output.len().saturating_sub(visible);
         for (index, line) in output[start..].iter().enumerate() {
             commands.push(ok_ui::DrawCommand {

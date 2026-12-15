@@ -459,7 +459,12 @@ fn spawn_creatures(world: &mut World, kwd: &KwdFile, creature_id: i16, level: i3
 
 /// `CheatController.onCheat` для читов, которые уже есть в мире.
 pub fn execute_cheat(world: &mut World, kwd: &KwdFile, cheat: CheatType) {
-    execute_cheat_amount(world, kwd, cheat, 0);
+    let amount = match cheat {
+        CheatType::Money => CHEAT_MONEY_AMOUNT,
+        CheatType::Mana => CHEAT_MANA_AMOUNT,
+        _ => 0,
+    };
+    execute_cheat_amount(world, kwd, cheat, amount);
 }
 
 /// Как [`execute_cheat`], но читы `MONEY`/`MANA` берут заданную сумму
@@ -467,11 +472,9 @@ pub fn execute_cheat(world: &mut World, kwd: &KwdFile, cheat: CheatType) {
 pub fn execute_cheat_amount(world: &mut World, kwd: &KwdFile, cheat: CheatType, amount: i32) {
     match cheat {
         CheatType::Money => {
-            let amount = if amount != 0 { amount } else { CHEAT_MONEY_AMOUNT };
             world.add_gold(kwd, LOCAL_PLAYER, None, amount);
         }
         CheatType::Mana => {
-            let amount = if amount != 0 { amount } else { CHEAT_MANA_AMOUNT };
             world.add_keeper_mana(LOCAL_PLAYER, amount);
         }
         CheatType::LevelMax => {
