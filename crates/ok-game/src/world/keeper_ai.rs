@@ -460,7 +460,7 @@ impl World {
 
     /// Порт `KeeperAiSystem.processTick` (без Battles/Invasions/
     /// Creatures/Traps — отдельными кусками).
-    pub(super) fn tick_keeper_ai(&mut self, kwd: &KwdFile, _rng: &mut JavaRandom) {
+    pub(super) fn tick_keeper_ai(&mut self, kwd: &KwdFile, rng: &mut JavaRandom) {
         self.ai_apply_changes();
         let tps = self.logic_ticks_per_second();
         let player_ids: Vec<u8> = self.keeper_ai.keys().copied().collect();
