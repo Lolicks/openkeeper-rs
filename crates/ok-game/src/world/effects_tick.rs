@@ -179,9 +179,9 @@ impl World {
     /// атрибутов существа каталога, у отсутствующего определения 0 как в
     /// Java), `y + rand * height` (`CreatureComponent.height`).
     pub(super) fn tick_on_fire(&mut self, kwd: &KwdFile, rng: &mut JavaRandom) {
-        // Отклонение: такт генераторов эффектов едет на существующем хуке
-        // `tick_on_fire` из `tick_keeper_ai` (keeper_ai.rs не трогаем);
-        // в Java у контроллера свой `processTick` в общем списке апдейтов.
+        // Такт генераторов эффектов едет вместе с `tick_on_fire` (слот
+        // OnFireSystem); в Java у `EffectGeneratorsController` свой
+        // `processTick` раньше PositionSystem, порядок эффектов тот же.
         self.tick_effect_generators(kwd);
         let time = self.game_time;
         // Сначала собираем в локальный список: `emit_generated_effect`
