@@ -37,8 +37,10 @@
       существ/дверей/ловушек/объектов и вывод подсказки в панель HUD —
       `ok-render::hover_tooltip`.
 - [x] Имена существ (`Utils.generateCreatureName`/`generateBloodType`):
-      таблицы оригинала в `ok-game::world::creatures`, выбор индекса — rng по
-      виду и владельцу (в Java `new Random()` на каждый вызов).
+      таблицы оригинала в `ok-game::world::creatures`, имя и тип крови
+      хранятся у существа (`CreatureComponent.name`/`bloodType`).
+- [x] Подсказки кнопок HUD в панели `tooltip` (`simpleHintEx`/
+      `onEndHover`): наведение на кнопку пишет её `menu.N`, уход очищает.
 
 ## Открытые расхождения и пробелы
 
@@ -48,8 +50,10 @@
       (`tick_turncoat` в такте уровня).
 - [x] `OnFireSystem`/`SpecialIdleEffectSystem` на своих слотах: Idle после
       Hauling до Trap, OnFire после ShotSystem.
-- [ ] Режимы руки и стройки (`InteractionModes`) не подключены в `scene.rs`:
-      игрок не может строить/продавать/ставить двери и ловушки в окне игры.
+- [x] Режимы руки и стройки (`InteractionModes`) в `scene.rs`: клик
+      строит/продаёт/ставит двери и ловушки только при валидном размещении,
+      рамка красится по `getColorIndicator`, кнопка Sell включает режим,
+      значок режима и цена рисуются у руки (`CursorIcon.update`).
 - [x] `FetchObjectTask`/`CarryObjectToStorageTask` для книг и спецпредметов:
       рабочий несёт их в библиотеку (`HaulWork::FetchObject`). Ящики в
       мастерскую и прочие предметы — ещё нет.
