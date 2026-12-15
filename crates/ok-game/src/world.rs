@@ -3548,12 +3548,12 @@ impl World {
         centre: crate::navigation::Point,
         radius: i32,
         duration_ticks: i32,
-        player_id: u8,
+        _caster_id: u8,
     ) {
+        // `PlayerMapViewState.onSightOfEvil` не смотрит на keeperId: окно
+        // открывается в тумане локального клиента, чей бы каст ни был.
         if let Some(fog) = &mut self.fog {
-            if fog.viewer_id() == player_id {
-                fog.start_sight_of_evil(centre, radius, duration_ticks);
-            }
+            fog.start_sight_of_evil(centre, radius, duration_ticks);
         }
     }
 
