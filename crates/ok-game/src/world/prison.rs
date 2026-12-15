@@ -499,6 +499,11 @@ impl World {
         true
     }
 
+    /// У комнаты есть хранилище пленников (`PrisonController`).
+    pub fn has_prison_storage(&self, room_index: u32) -> bool {
+        self.prisons.contains_key(&room_index)
+    }
+
     /// `RoomPrisonerControl.getMaxCapacity`: внутренние тайлы плюс один.
     pub fn prison_capacity(&self, room_index: u32) -> i32 {
         let Some(room) = self.rooms.get(room_index as usize) else {

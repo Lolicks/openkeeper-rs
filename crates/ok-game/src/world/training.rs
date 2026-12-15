@@ -482,6 +482,12 @@ impl World {
         gold_ok && i32::from(creature.level) < training_max_level(kwd)
     }
 
+    /// `RoomTraineeControl.getMaxCapacity` тренировочной комнаты: один
+    /// ученик на манекен/мишень плюс один.
+    pub(super) fn training_capacity(&self, kwd: &KwdFile, room_index: u32) -> i32 {
+        self.training_spots(kwd, room_index).2
+    }
+
     /// Мебель комнаты (`RoomTraineeControl.getCoordinates` — пол и стены)
     /// по отдельности и вместимость (`furniture + 1`, если мебель есть).
     fn training_spots(&self, kwd: &KwdFile, room_index: u32) -> (Vec<Point>, Vec<Point>, i32) {

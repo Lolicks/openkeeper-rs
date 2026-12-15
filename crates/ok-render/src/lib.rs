@@ -14,6 +14,7 @@
 pub mod ceiling;
 pub mod campaign;
 pub mod deform;
+pub mod hover_tooltip;
 pub mod hud;
 pub mod hud_assets;
 pub mod palette;

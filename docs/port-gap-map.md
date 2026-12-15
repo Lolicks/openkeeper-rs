@@ -33,7 +33,12 @@
 - [x] Поиск файла роликов без учёта регистра (`PathUtils.getRealFileName`).
 - [x] Перенесены `TextParameter` (все 90) и `TextUtils.parseText`, а также
       `MapTileTextParser`/`RoomTextParser`/`CreatureTextParser` (тексты
-      подсказок) в `ok-game::world::text_parser`.
+      подсказок) в `ok-game::world::text_parser`; заменители параметров
+      существ/дверей/ловушек/объектов и вывод подсказки в панель HUD —
+      `ok-render::hover_tooltip`.
+- [x] Имена существ (`Utils.generateCreatureName`/`generateBloodType`):
+      таблицы оригинала в `ok-game::world::creatures`, выбор индекса — rng по
+      виду и владельцу (в Java `new Random()` на каждый вызов).
 
 ## Открытые расхождения и пробелы
 
@@ -51,8 +56,10 @@
 - [x] Полноэкранная карта: `MapLayout`/`FullscreenMapState` в
       `ok-game::fullscreen_map`, открытие по ПКМ на миникарте, закрытие по
       M/Esc, клик по карте в `scene.rs`.
-- [ ] Подсказки под курсором не показаны в окне (парсеры перенесены,
-      наведение/`MapHoverHint` нет).
+- [x] Подсказки под курсором: контрол под лучом (существо/объект/дверь/
+      ловушка) и тайл карты пишут текст в панель HUD `tooltip`
+      (`ok-render::hover_tooltip`, вызов в `App::hud_commands`). Полная карта
+      в Java заменяет HUD, поэтому её подсказку не обновляем.
 - [x] `FlashTileControl`: мигание тайлов AP с временем гаснет по таймеру
       (`World::add_flash_control`, такт распада).
 - [x] Эффекты постройки/продажи комнат (`RoomActionEffects`): эффект 81 на

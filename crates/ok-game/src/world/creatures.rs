@@ -12,8 +12,8 @@ use ok_assets::kwd::KwdFile;
 use super::pay::misc_value;
 use super::research_work::AiState;
 use super::{
-    DigWork, GameEvent, GameEventType, ResearchWork, World, WorldDoorId, FLOOR_HEIGHT,
-    NEUTRAL_PLAYER_ID,
+    CreatureTaskKind, DigWork, GameEvent, GameEventType, ResearchWork, TaskTooltip, World,
+    WorldDoorId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID,
 };
 use crate::keeper::{GOOD_PLAYER_ID, KEEPER1_ID};
 use crate::movement::{
@@ -38,6 +38,527 @@ mod creature_spells;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WorldCreatureId(pub(super) usize);
+
+/// `Utils.BLOOD_TYPES` оригинала.
+pub const BLOOD_TYPES: [&str; 7] = ["IkI", "BO", "PoE", "BA", "MoO", "O", "ARh"];
+
+/// `Utils.CREATURE_NAMES` оригинала (порядок важен: выбор по индексу).
+pub const CREATURE_NAMES: [&str; 499] = [
+    "Telos",
+    "Murmyr",
+    "Petripher",
+    "Thanos",
+    "Poge",
+    "Drotte",
+    "Ghast",
+    "Snitch",
+    "Samsar",
+    "Botulic",
+    "Agaric",
+    "Mordechai",
+    "Aorta",
+    "Slay",
+    "Carotida",
+    "Flint",
+    "Madloc",
+    "Saad",
+    "Gristle",
+    "Callus",
+    "Ako",
+    "Kraken",
+    "Stendhal",
+    "Phung",
+    "Scurvide",
+    "Caries",
+    "Carnivos",
+    "Schismus",
+    "Baphet",
+    "Lector",
+    "Prole",
+    "Cataractus",
+    "Chthon",
+    "Pawnch",
+    "Kragen",
+    "Ithaque",
+    "Polidori",
+    "Cyclop",
+    "Gregor",
+    "Monculus",
+    "Fugue",
+    "Penumbra",
+    "Rorty",
+    "Phlebol",
+    "Bhutt",
+    "Tussoc",
+    "Umbra",
+    "Jugula",
+    "Prowl",
+    "Gigos",
+    "Philtre",
+    "Magister",
+    "Thanatar",
+    "Animus",
+    "Shelag",
+    "Deodand",
+    "Armandaz",
+    "Shadrach",
+    "Nefarius",
+    "Hurse",
+    "Goad",
+    "Medael",
+    "Masoch",
+    "Ozymandias",
+    "Frood",
+    "Tungue",
+    "Abrax",
+    "Pestilus",
+    "Cromlech",
+    "Cacus",
+    "Lazuli",
+    "Letharge",
+    "Furor",
+    "Pallor",
+    "Crom",
+    "Tenticol",
+    "Gnatspur",
+    "Turnspit",
+    "Skullsunder",
+    "Grelchfork",
+    "Flybore",
+    "Meatnik",
+    "Stingpin",
+    "Ratsack",
+    "Catlash",
+    "Ratfretter",
+    "Haglash",
+    "Flymeat",
+    "Myrkin",
+    "Gougewheal",
+    "Gallscrape",
+    "Wormish",
+    "Uddergripe",
+    "Flynchknot",
+    "Stonegore",
+    "Wyrmcast",
+    "Molespit",
+    "Cacodemus",
+    "Nicodemus",
+    "Grume",
+    "Cruor",
+    "Ichor",
+    "Sorrow",
+    "Strafe",
+    "Jubal",
+    "Gnoll",
+    "Cruach",
+    "Keppel",
+    "Sequestor",
+    "Toxicor",
+    "Nadrattle",
+    "Fordor",
+    "Gnaw",
+    "Pynch",
+    "Maelstrom",
+    "Rage",
+    "Khir",
+    "Uhlan",
+    "Whumpus",
+    "Rumpus",
+    "Scrum",
+    "Bez",
+    "Saltus",
+    "Funes",
+    "Perfidius",
+    "Pulchre",
+    "Barrow",
+    "Spay",
+    "Khanal",
+    "Slugg",
+    "Braze",
+    "Nebulus",
+    "Autarc",
+    "Odir",
+    "Shroud",
+    "Lictor",
+    "Fleck",
+    "Sorku",
+    "Pyre",
+    "Dolmen",
+    "Zelus",
+    "Turjan",
+    "Fervor",
+    "Acanthus",
+    "Avernus",
+    "Ultan",
+    "Pecksniff",
+    "Cant",
+    "Palter",
+    "Bert",
+    "Carnek",
+    "Mantus",
+    "Swill",
+    "Drow",
+    "Bospha",
+    "Kevin",
+    "Sloph",
+    "Vulgor",
+    "Rankle",
+    "Bonemeal",
+    "Leon",
+    "Marune",
+    "Geddon",
+    "Veigle",
+    "Corax",
+    "Locus",
+    "Caliban",
+    "Krite",
+    "Miro",
+    "Micturus",
+    "Vurne",
+    "Typhon",
+    "Coleric",
+    "Kronos",
+    "Mesmyr",
+    "Thabala",
+    "Corvus",
+    "Tartarus",
+    "Glyph",
+    "Zoa",
+    "Brudegrim",
+    "Mignon",
+    "Sephir",
+    "Arkum",
+    "Melchior",
+    "Gurloes",
+    "Balphegor",
+    "Belloc",
+    "Grimoire",
+    "Ultare",
+    "Squatch",
+    "Dourif",
+    "Garlech",
+    "Hermann",
+    "Cloot",
+    "Glaucus",
+    "Garm",
+    "Phleg",
+    "Gorgo",
+    "Belisar",
+    "Sulcus",
+    "Valdegrin",
+    "Tyram",
+    "Spawn",
+    "Myrmid",
+    "Sapir",
+    "Whorl",
+    "Spoor",
+    "Clave",
+    "Nubble",
+    "Stego",
+    "Vlek",
+    "Gatcheman",
+    "Shintaro",
+    "Kreep",
+    "Gorge",
+    "Dorfen",
+    "Phegg",
+    "Gizzard",
+    "Quell",
+    "Thwart",
+    "Flog",
+    "Mote",
+    "Flay",
+    "Quiver",
+    "Curdel",
+    "Gangren",
+    "Saleph",
+    "Gudgeon",
+    "Primus",
+    "Blain",
+    "Eblis",
+    "Grule",
+    "Chaldis",
+    "Grailbait",
+    "Cardolan",
+    "Nidus",
+    "Sputum",
+    "Scutum",
+    "Phage",
+    "Prestiger",
+    "Khalech",
+    "Scrote",
+    "Hellot",
+    "Thrall",
+    "Grote",
+    "Bob",
+    "Maff",
+    "Orghul",
+    "Hakim",
+    "Tritoch",
+    "Ominus",
+    "Mopik",
+    "Bogus",
+    "Obol",
+    "Magog",
+    "Malrubius",
+    "Cheop",
+    "Torc",
+    "Jorg",
+    "Clench",
+    "Vilish",
+    "Phog",
+    "Azrael",
+    "Gort",
+    "Gorse",
+    "Boderik",
+    "Roach",
+    "Hellion",
+    "Shadrac",
+    "Leech",
+    "Glock",
+    "Bubo",
+    "Pumice",
+    "Droog",
+    "Gibbus",
+    "Scullion",
+    "Nute",
+    "Sturge",
+    "Throtter",
+    "Orphyr",
+    "Goitre",
+    "Coops",
+    "Dirge",
+    "Alizarin",
+    "Madderose",
+    "Ghule",
+    "Vulpus",
+    "Lupus",
+    "Morg",
+    "Ossifer",
+    "Kade",
+    "Swelter",
+    "Carmine",
+    "Fuskus",
+    "Vespertine",
+    "Udo",
+    "Vlad",
+    "Gorkimir",
+    "Phistuler",
+    "Mephit",
+    "Cotter",
+    "Thorgen",
+    "Goloch",
+    "Pulsipher",
+    "Azarin",
+    "Nenuphar",
+    "Wrake",
+    "Kord",
+    "Yaphet",
+    "Jael",
+    "Noctivagant",
+    "Caligin",
+    "Tumulus",
+    "Spume",
+    "Niph",
+    "Vermilion",
+    "Kardec",
+    "Alzabo",
+    "Pelerin",
+    "Vegan",
+    "Naga",
+    "Skuld",
+    "Mutager",
+    "Talos",
+    "Fidus",
+    "Vulcan",
+    "Gantor",
+    "Nimrod",
+    "Megistus",
+    "Ermite",
+    "Rumen",
+    "Swellpit",
+    "Crank",
+    "Molder",
+    "Munch",
+    "Rench",
+    "Thule",
+    "Fagor",
+    "Vogus",
+    "Ochre",
+    "Prolix",
+    "Botch",
+    "Noctur",
+    "Megalo",
+    "Quirkus",
+    "Bron",
+    "Sulis",
+    "Bede",
+    "Mike",
+    "Mawl",
+    "Grombold",
+    "Klammer",
+    "Mantric",
+    "Smeeg",
+    "Quebus",
+    "Corlac",
+    "Mane",
+    "Purge",
+    "Fengor",
+    "Scrofule",
+    "Trego",
+    "Krabbs",
+    "Rickets",
+    "DeGrue",
+    "Verdemis",
+    "Nenuphrin",
+    "Palaemon",
+    "Ankus",
+    "Mordicant",
+    "Phirus",
+    "Boremite",
+    "Fuligin",
+    "Weevil",
+    "Syrinx",
+    "Vidor",
+    "Moraine",
+    "Quagmire",
+    "Tallow",
+    "Dragan",
+    "Blyte",
+    "DeGrise",
+    "Malefric",
+    "Scrawn",
+    "Fust",
+    "Putre",
+    "Mudlust",
+    "Snipe",
+    "Drudge",
+    "Tartaric",
+    "Oolon",
+    "Grinder",
+    "Sapper",
+    "Mithras",
+    "Magmas",
+    "Ferral",
+    "Cloy",
+    "Andante",
+    "Myrk",
+    "Tycho",
+    "Bludgeon",
+    "Lardsac",
+    "Nodos",
+    "Edema",
+    "Polyp",
+    "Lothar",
+    "Kurt",
+    "Whelt",
+    "Croak",
+    "Rasmus",
+    "Mirk",
+    "Oriander",
+    "Urmeric",
+    "Pock",
+    "Furis",
+    "Cerebus",
+    "Ikari",
+    "Cranioch",
+    "Julian",
+    "Tolchok",
+    "Shade",
+    "Skimpy",
+    "Pinion",
+    "Merle",
+    "Occator",
+    "Notch",
+    "Wort",
+    "Molok",
+    "Thoog",
+    "Kane",
+    "Quilk",
+    "Gibbet",
+    "Rancor",
+    "Verrucus",
+    "Boon",
+    "Susan",
+    "Caro",
+    "Dave",
+    "Dural",
+    "Pogrom",
+    "Mungo",
+    "Osric",
+    "Igor",
+    "Brand",
+    "Orcus",
+    "Gill",
+    "Fengus",
+    "Bugpus",
+    "Casca",
+    "Pugh",
+    "Gaspar",
+    "Ingro",
+    "Scabmeat",
+    "Flaire",
+    "Vellum",
+    "Nihil",
+    "Bolus",
+    "Fickel",
+    "Berk",
+    "Torus",
+    "Osmo",
+    "Kasper",
+    "Beedle",
+    "Mook",
+    "Spudd",
+    "Caleb",
+    "Seath",
+    "Brian",
+    "Boris",
+    "Ralpartha",
+    "Bel",
+    "Kludo",
+    "Mantissa",
+    "Sotto",
+    "Ludo",
+    "Mysticor",
+    "Priap",
+    "Whipp",
+    "Grelch",
+    "Mulch",
+    "Mucor",
+    "Loam",
+    "Prang",
+    "Bane",
+    "Odo",
+    "Smirch",
+    "Orzac",
+    "Tome",
+    "Phestre",
+    "Scurge",
+    "Rictus",
+    "Hatchett",
+    "Gewgog",
+    "Slake",
+    "Ratchett",
+    "Threck",
+    "Galen",
+    "Mortis",
+    "Delver",
+];
+
+/// `Utils.generateCreatureName`: имя из таблицы. В Java `new Random()` на
+/// каждый вызов; здесь rng засеян индексом создаваемого существа, чтобы имя
+/// было своё у каждого и стабильно в пределах запуска.
+pub fn creature_name(creature_index: usize) -> String {
+    let mut rng = crate::navigation::JavaRandom::new(creature_index as i64);
+    CREATURE_NAMES[rng.next_int(CREATURE_NAMES.len() as u32) as usize].to_string()
+}
+
+/// `Utils.generateBloodType`: тип крови из таблицы (тот же rng-приём, что
+/// у имени, но с другим сдвигом).
+pub fn blood_type(creature_index: usize) -> &'static str {
+    let mut rng = crate::navigation::JavaRandom::new((creature_index as i64).wrapping_mul(7919));
+    BLOOD_TYPES[rng.next_int(BLOOD_TYPES.len() as u32) as usize]
+}
 
 /// Порт `CreatureFall.FallType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,6 +745,10 @@ pub enum CreatureCondition {
 pub struct WorldCreature {
     /// `CreatureComponent.creatureId` (`short` в Java).
     pub creature_id: i16,
+    /// `CreatureComponent.name` (`Utils.generateCreatureName`).
+    name: String,
+    /// `CreatureComponent.bloodType` (`Utils.generateBloodType`).
+    blood_type: String,
     pub owner_id: u8,
     /// `Owner.controlId`: хранитель, управляющий существом. У свободного
     /// существа совпадает с `owner_id`, у пленника — держатель.
@@ -750,6 +1275,119 @@ impl WorldCreature {
         self.falling
     }
 
+    /// `CreatureRecuperating`: существо отдыхает в логове.
+    pub fn is_recuperating(&self) -> bool {
+        self.recuperating.is_some()
+    }
+
+    /// `CreatureComponent.name`: имя, выданное при создании.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// `CreatureComponent.bloodType`.
+    pub fn blood_type(&self) -> &str {
+        &self.blood_type
+    }
+
+    /// Подсказка текущей задачи (`TaskComponent.taskType` в
+    /// `CreatureTextParser`). `gold` золота тайла цели нужен только копанию.
+    pub fn task_tooltip(&self, gold: i32) -> TaskTooltip {
+        if self.ai_state != Some(AiState::Work) {
+            return TaskTooltip::None;
+        }
+        match self.current_task_kind() {
+            // `TaskComponent` есть, но тип в `getTaskTooltip` без текста.
+            CreatureTaskKind::None => TaskTooltip::NoText,
+            kind => match super::creature_task_text_id(kind, gold) {
+                Some(id) => TaskTooltip::Text(id),
+                None => TaskTooltip::NoText,
+            },
+        }
+    }
+
+    /// `TaskComponent.taskType` по назначенной работе.
+    fn current_task_kind(&self) -> CreatureTaskKind {
+        if self.research_work.is_some() {
+            return CreatureTaskKind::Research;
+        }
+        if self.manufacture_work.is_some() {
+            return CreatureTaskKind::Manufacture;
+        }
+        if self.train_work.is_some() {
+            return CreatureTaskKind::Train;
+        }
+        if self.guard_work.is_some() {
+            return CreatureTaskKind::None;
+        }
+        if self.pray_work.is_some() {
+            return CreatureTaskKind::Pray;
+        }
+        if self.torture_work.is_some() {
+            return CreatureTaskKind::None;
+        }
+        if self.gamble_work.is_some() {
+            return CreatureTaskKind::None;
+        }
+        if self.eat_work.is_some() {
+            return CreatureTaskKind::GoToEat;
+        }
+        if let Some(lair) = self.lair_work {
+            return match lair {
+                super::LairWork::Claim { .. } => CreatureTaskKind::ClaimLair,
+                super::LairWork::Sleep { .. } => CreatureTaskKind::GoToSleep,
+            };
+        }
+        if self.dig_work.is_some() {
+            return match self.dig_work.map(|work| work.kind_code()) {
+                Some(0) => CreatureTaskKind::DigTile,
+                Some(1) => CreatureTaskKind::ClaimTile,
+                Some(2) => CreatureTaskKind::ClaimRoom,
+                Some(3) => CreatureTaskKind::RepairWall,
+                Some(4) => CreatureTaskKind::ClaimWall,
+                _ => CreatureTaskKind::None,
+            };
+        }
+        if let Some(haul) = self.haul_work {
+            use super::dig_work::{BlueprintRef, HaulPhase, HaulWork};
+            return match haul {
+                HaulWork::Crate {
+                    blueprint, phase, ..
+                } => match (blueprint, phase) {
+                    (BlueprintRef::Trap(_), HaulPhase::Fetch) => CreatureTaskKind::FetchTrapCrate,
+                    (BlueprintRef::Trap(_), HaulPhase::Deliver) => CreatureTaskKind::DeliverTrapCrate,
+                    (BlueprintRef::Door(_), HaulPhase::Fetch) => CreatureTaskKind::FetchDoorCrate,
+                    (BlueprintRef::Door(_), HaulPhase::Deliver) => CreatureTaskKind::DeliverDoorCrate,
+                },
+                HaulWork::Corpse { phase, .. } => match phase {
+                    HaulPhase::Fetch => CreatureTaskKind::FetchCorpse,
+                    HaulPhase::Deliver => CreatureTaskKind::CarryCorpseToGraveyard,
+                },
+                HaulWork::Capture { .. } => CreatureTaskKind::CaptureEnemyCreature,
+                HaulWork::Rescue { .. } => CreatureTaskKind::RescueCreature,
+                HaulWork::FetchObject { storage, .. } => match storage {
+                    // Предмет уже подобран: несут в хранилище
+                    // (`CarryObjectToStorageTask`).
+                    Some(_) => CreatureTaskKind::CarryObjectToStorage,
+                    None => CreatureTaskKind::FetchObject,
+                },
+            };
+        }
+        if let Some(mood) = self.mood_work {
+            return match mood.task {
+                super::MoodTask::Sulk => CreatureTaskKind::Sulk,
+                super::MoodTask::Leave { .. } => CreatureTaskKind::Leave,
+                super::MoodTask::Rebel => CreatureTaskKind::Rebel,
+                super::MoodTask::KillPlayer { .. } => CreatureTaskKind::KillPlayer,
+                super::MoodTask::Explore => CreatureTaskKind::None,
+            };
+        }
+        if self.pay_work.is_some() {
+            return CreatureTaskKind::None;
+        }
+        CreatureTaskKind::None
+    }
+
     /// `CreatureFall(FallType.CONJURED)`: вызванное существо падает
     /// стоя (`IDLE_1` в `CreatureViewSystem`), не кувырком.
     pub fn is_conjured_falling(&self) -> bool {
@@ -1079,6 +1717,8 @@ impl World {
         let id = WorldCreatureId(self.creatures.len());
         self.creatures.push(WorldCreature {
                 creature_id: base.creature_id,
+                name: creature_name(id.0),
+                blood_type: blood_type(id.0).to_string(),
                 owner_id: owner,
                 // `CreaturesController`: `Owner(ownerId, ownerId)`; пленника
                 // переводит под контроль держателя (`CreatureImprisoned`).
@@ -2720,6 +3360,8 @@ impl World {
         let id = WorldCreatureId(self.creatures.len());
         self.creatures.push(WorldCreature {
             creature_id: 1,
+            name: creature_name(id.0),
+            blood_type: blood_type(id.0).to_string(),
             owner_id,
             control_id: owner_id,
             imprisoned: false,

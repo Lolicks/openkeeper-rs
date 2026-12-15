@@ -31,9 +31,10 @@ mod room_build;
 pub use room_build::{RoomSelection, RoomSelectionKind};
 mod text_parser;
 pub use text_parser::{
-    creature_activity_text_id, creature_task_text_id, door_tooltip_text,
-    map_tile_tooltip_text_id, parse_map_tile_text, parse_room_text, trap_tooltip_text,
-    CreatureTaskKind, RoomCapacities, RoomText, TooltipText,
+    creature_activity_text_id, creature_activity_text_id_for_fields, creature_task_text_id,
+    creature_tooltip_text_id, door_tooltip_text, map_tile_tooltip_text_id, object_tooltip_text_id,
+    parse_map_tile_text, parse_room_text, trap_tooltip_text, CreatureTaskKind, RoomCapacities,
+    RoomText, TaskTooltip, TooltipText,
 };
 pub use events::{
     GameEvent, GameEventEntity, GameEventType, GameEventListener, GameEventListenerRef,
@@ -332,6 +333,42 @@ impl TileState {
     pub fn is_at_full_health(&self) -> bool {
         self.max_health <= 0 || self.health >= self.max_health
     }
+}
+
+impl RoomInstance {
+    /// `IRoomInformation.getHealthPercent`: `Math.round(health / maxHealth * 100)`.
+    pub fn health_percent(&self) -> i32 {
+        if self.max_health <= 0 {
+            return 0;
+        }
+        (self.health as f32 / self.max_health as f32 * 100.0).round() as i32
+    }
+}
+
+/// Вид поста работы для занятости комнаты в подсказке.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskRoom {
+    Guard,
+    Pray,
+    Manufacture,
+    Train,
+}
+
+/// `PlayerInteractionState.ROOM_STATUS_TEXT_IDS`: статусные тексты DK II
+/// для этих типов комнат вместо подсказки из данных комнаты (по room id).
+pub fn room_status_text_id(room_id: u8) -> Option<u16> {
+    Some(match room_id {
+        1 => 2581,  // Treasury
+        4 => 2580,  // Hatchery
+        6 => 2582,  // Library
+        7 => 2583,  // Training Room
+        9 => 2585,  // Guard Room
+        10 => 2584, // Workshop
+        11 => 2586, // Prison
+        14 => 2587, // Graveyard
+        15 => 2781, // Casino
+        _ => return None,
+    })
 }
 
 /// Порт `RoomInstance`.
@@ -2281,6 +2318,124 @@ impl World {
         tile: &TileState,
     ) -> Option<&'a ok_assets::kwd::terrain::Terrain> {
         kwd.terrain_tiles.as_ref()?.get(&tile.terrain_id)
+    }
+
+    /// `AbstractRoomInformation.getHealthPercent` для комнаты.
+    pub fn room_health_percent(&self, room_index: u32) -> i32 {
+        self.rooms
+            .get(room_index as usize)
+            .map_or(0, RoomInstance::health_percent)
+    }
+
+    /// `RoomTextParser` для комнаты: все значения, которые подсказка берёт
+    /// из мира. Хранилища читаются из контроллеров комнаты (`IRoomInformation`):
+    /// Сокровищница/Сердце — золото, Библиотека — полки и исследователи,
+    /// Тюрьма — пленники; остальные типы в порте без контроллера вместимости
+    /// (0, как `getMaxCapacity` без object control).
+    pub fn room_text_capacities(&self, room_index: u32) -> RoomCapacities {
+        let mut capacities = RoomCapacities {
+            health_percent: self.room_health_percent(room_index),
+            ..RoomCapacities::default()
+        };
+        if let Some(treasury) = self.treasury(room_index) {
+            capacities.used_gold = treasury.used_capacity();
+            capacities.max_gold = treasury.max_capacity();
+            capacities.used = treasury.used_capacity();
+            capacities.max = treasury.max_capacity();
+        }
+        if let Some(hatchery) = self.hatchery(room_index) {
+            capacities.used = hatchery.used_capacity;
+            capacities.max = hatchery.max_capacity;
+        }
+        if let Some(lair) = self.lair(room_index) {
+            capacities.used = lair.used_capacity() as i32;
+            capacities.max = lair.max_capacity() as i32;
+        }
+        if let Some(library) = self.library(room_index) {
+            // Хранилище по умолчанию — исследователи; полки отдельно
+            // (`hasShelves` в подсказке).
+            capacities.used = self.library_researcher_count(room_index);
+            capacities.max = library.researcher_capacity() as i32;
+            capacities.used_spell_book = library.used_capacity() as i32;
+            capacities.max_spell_book = library.max_capacity() as i32;
+            capacities.used_researcher = capacities.used;
+            capacities.max_researcher = capacities.max;
+        }
+        if self.has_prison_storage(room_index) {
+            capacities.used = self.prison_prisoner_count(room_index);
+            capacities.max = self.prison_capacity(room_index);
+            capacities.prison_open = self.prison_open(room_index);
+        }
+        // Посты работы: в Java у каждой комнаты свой `Room*Control` со
+        // `Storage.maxCapacity = objectsPerTile * accessibleTiles`. Для
+        // Сторожевой и Храма вместимость считается по тайлам (1 занятый
+        // на тайл), занятость — существа с задачей комнаты.
+        if let Some(room) = self.rooms.get(room_index as usize) {
+            match room.room_id {
+                // Guard Room: 1 страж на тайл.
+                9 => {
+                    capacities.used = self.creatures_on_task(room_index, TaskRoom::Guard);
+                    capacities.max = room.coordinates.len() as i32;
+                }
+                // Temple: тайлы вне бассейна жертвоприношений.
+                13 => {
+                    capacities.used = self.creatures_on_task(room_index, TaskRoom::Pray);
+                    capacities.max = room.coordinates.len() as i32
+                        - room.inside_coordinates().len() as i32;
+                }
+                // Workshop: верстаки (`RoomManufacturerControl`).
+                10 => {
+                    capacities.used = self.creatures_on_task(room_index, TaskRoom::Manufacture);
+                    capacities.max = self
+                        .workshops
+                        .get(&room_index)
+                        .map_or(0, |storage| storage.bench_capacity);
+                }
+                // Training Room: манекены/мишени плюс один.
+                7 => {
+                    capacities.used = self.creatures_on_task(room_index, TaskRoom::Train);
+                    capacities.max = self.training_capacity(kwd, room_index);
+                }
+                _ => {}
+            }
+        }
+        capacities
+    }
+
+    /// Существа с задачей комнаты (`RoomObjectControl`-хранилища).
+    fn creatures_on_task(&self, room_index: u32, task: TaskRoom) -> i32 {
+        self.creatures
+            .iter()
+            .filter(|creature| !creature.removed)
+            .filter(|creature| match task {
+                TaskRoom::Guard => creature
+                    .guard_work
+                    .is_some_and(|work| work.room_index == room_index),
+                TaskRoom::Pray => creature
+                    .pray_work
+                    .is_some_and(|work| work.room_index == room_index),
+                TaskRoom::Manufacture => creature
+                    .manufacture_work
+                    .is_some_and(|work| work.room_index == room_index),
+                TaskRoom::Train => creature
+                    .train_work
+                    .is_some_and(|work| work.room_index == room_index),
+            })
+            .count() as i32
+    }
+
+    /// `RoomResearcherControl.getCurrentCapacity`: исследователи,
+    /// занятые работой в библиотеке (зарезервированные места).
+    fn library_researcher_count(&self, room_index: u32) -> i32 {
+        self.creatures
+            .iter()
+            .filter(|creature| !creature.removed)
+            .filter(|creature| {
+                creature
+                    .research_work
+                    .is_some_and(|work| work.room_index == room_index)
+            })
+            .count() as i32
     }
 
     /// Порт `gameController.getLevelVariable` — значение переменной уровня

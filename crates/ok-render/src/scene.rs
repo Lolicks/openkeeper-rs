@@ -27,6 +27,7 @@ use crate::d3d9::CursorDraw;
 use crate::deform::{self, DeformPins, Deformer, TileShape};
 use crate::effects::{EffectCatalog, EffectSystem, NEUTRAL_PLAYER_ID};
 use crate::game_sound::GameSoundPlayer;
+use crate::hover_tooltip::{self, MainTexts};
 use crate::hud::{HudTab, HudValues};
 use crate::hud_assets::{HudAction, HudAssets, HudUiState};
 use crate::mesh_cache::{MeshCache, MeshData, MeshGroup};
@@ -695,6 +696,8 @@ struct App {
     possession_last_position: [f32; 2],
     /// Словарь уровня `${level.N}` (`Interface/Texts/<LEVELn>.str`).
     level_texts: LevelTexts,
+    /// Основной бандл `Interface/Texts/Text.str` для подсказок под курсором.
+    main_texts: MainTexts,
     /// Очередь иконок сообщений (`#systemMessages`).
     system_messages: Vec<SystemMessage>,
     /// Открытое окно сообщения (`messageBox`); `None` — скрыто.
@@ -4427,11 +4430,63 @@ impl App {
         }
     }
 
+    /// `PlayerInteractionState.isInteractable`: текст подсказки верхней
+    /// панели `tooltip`.
+    ///
+    /// На GUI (курсор над HUD) и вне карты подсказки нет. Иначе контрол под
+    /// лучом (существо/объект/дверь/ловушка) даёт свою подсказку, а без него
+    /// (или если у контрола её нет, как у кроватей) — подсказку тайла под
+    /// указателем. Полная карта в Java заменяет HUD своим экраном, панель
+    /// подсказки там не обновляется.
+    fn hover_tooltip_text(&self) -> Option<String> {
+        let world = self.world.as_ref()?;
+        if self.fullscreen_map.is_open() {
+            return None;
+        }
+        let cursor = self.pointer_position()?;
+        // `isOnGui`: курсор над кнопкой HUD (`isCursorOnGUI`).
+        let on_gui = self
+            .hud_assets
+            .as_ref()
+            .is_some_and(|assets| assets.hit(cursor.x as f32, cursor.y as f32).is_some());
+        if on_gui {
+            return None;
+        }
+        // `isOnMap`: луч попал в тайл карты.
+        let point = map_point(world, self.pointed_tile()?)?;
+        // `isPointedTileUnexplored`: под туманом контрол не наводится,
+        // остаётся подсказка тайла (348).
+        let hovered = if world.is_explored(point.0, point.1) {
+            self.hovered_entity().map(|target| match target {
+                HoverTarget::Creature(id) => hover_tooltip::Hovered::Creature(id),
+                HoverTarget::Object(id) => hover_tooltip::Hovered::Object(id),
+                HoverTarget::Door(id) => hover_tooltip::Hovered::Door(id),
+                HoverTarget::Trap(index) => hover_tooltip::Hovered::Trap(index),
+            })
+        } else {
+            None
+        };
+        if let Some(hovered) = hovered {
+            // У контрола с пустой подсказкой (чужое существо) Java
+            // оставляет пустую строку, а не подсказку тайла.
+            return hover_tooltip::control_tooltip(
+                world,
+                &self.kwd,
+                &self.main_texts,
+                hovered,
+                LOCAL_PLAYER,
+            );
+        }
+        hover_tooltip::tile_tooltip(world, &self.kwd, &self.main_texts, point, LOCAL_PLAYER)
+    }
+
     /// Команды экрана `hud` на текущий кадр (значения мира + видимость).
     fn hud_commands(&mut self) -> Option<Vec<ok_ui::DrawCommand>> {
         let size = self.window.as_ref()?.inner_size();
         let world = self.world.as_ref()?;
-        let values = HudValues::panel_from_world(world, LOCAL_PLAYER).unwrap_or_default();
+        let mut values = HudValues::panel_from_world(world, LOCAL_PLAYER).unwrap_or_default();
+        // `isInteractable`: подсказка контрола под курсором или тайла карты.
+        values.tooltip_text = self.hover_tooltip_text();
         self.hud_state.battle_visible = values.battles > 0;
         self.hud_state.call_to_arms_visible = values.call_to_arms_raised;
         // `onHover`: selected-кадр кнопки миникарты/вкладки под курсором.
@@ -5843,6 +5898,9 @@ impl ApplicationHandler for App {
                         .and_then(|level| level.text_table())
                         .and_then(|table| table.level_dict_file()),
                 );
+                // `Utils.getMainTextResourceBundle`: основной бандл
+                // `Interface/Texts/Text.str` (подсказки, имена комнат).
+                self.main_texts = MainTexts::load(&self.dk2_root);
                 match MeshCache::open(&self.dk2_root.join("Data").join("Meshes.WAD")) {
                     Ok(m) => self.meshes = Some(m),
                     Err(e) => log::warn!("MeshCache недоступен: {e}"),
@@ -7868,6 +7926,7 @@ pub fn run(
         possession_target: None,
         possession_last_position: [0.0, 0.0],
         level_texts: LevelTexts::default(),
+        main_texts: MainTexts::new(HashMap::new()),
         system_messages: Vec::new(),
         message_box: None,
         cinematic_text: String::new(),

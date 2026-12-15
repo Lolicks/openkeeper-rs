@@ -200,8 +200,22 @@ pub fn parse_room_text(text: &str, is_dungeon_heart: bool, destroyed: bool, repl
     parse_text(text, replacer)
 }
 
+/// Подсказка задачи для `WORK` (`TaskComponent` + `getTaskTooltip`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskTooltip {
+    /// `TaskComponent` нет: Java проваливается из `WORK` в `WANDER`.
+    None,
+    /// Задача есть, но её тип в `getTaskTooltip` отдаёт пустую строку.
+    NoText,
+    /// Id текста задачи.
+    Text(u16),
+}
+
 /// `CreatureTextParser.getStatusText`: id текста активности по состоянию
 /// (`WORK` отдаёт подсказку задачи отдельно).
+///
+/// Часть состояний Java в порте живёт полями существа, а не `AiState`:
+/// у них отдельные входы — [`creature_activity_text_id_for_fields`].
 pub fn creature_activity_text_id(ai_state: Option<AiState>) -> Option<u16> {
     Some(match ai_state? {
         AiState::Idle => 2599,
@@ -214,11 +228,71 @@ pub fn creature_activity_text_id(ai_state: Option<AiState>) -> Option<u16> {
         AiState::Sleeping => 2672,
         AiState::HeroRecuperating => 2667,
         AiState::Eating => 2630,
-        // DEAD, UNCONSCIOUS/DRAGGED, IMPRISONED, TORTURED, RECUPERATING,
-        // WANDER-блуждание и прочие состояния Java живут в порте полями
-        // существа, а не отдельным AiState.
         _ => return None,
     })
+}
+
+/// `getStatusText` для состояний, которые в порте не отдельный `AiState`:
+/// мёртв (2598), без сознания/тащат (2655), пленник (2674), жертва пыток
+/// (2635), отдыхает (2667), блуждает (2628).
+///
+/// `task_text` — подсказка текущей задачи для `WORK` (её считает
+/// [`creature_task_text_id`] по задаче существа). Как и в Java, `WORK`
+/// без задачи проваливается в ветку `WANDER` и даёт 2628.
+///
+/// Порядок как в Java-`switch`: состояние автомата важнее флагов, но
+/// названные состояния там и есть флаги (`DRAGGED`/`UNCONSCIOUS` идут по
+/// `CreatureFall`/здоровью, `IMPRISONED`/`TORTURED` — компонентам).
+#[allow(clippy::too_many_arguments)] // Порт одного switch с флагами компонентов.
+pub fn creature_activity_text_id_for_fields(
+    ai_state: Option<AiState>,
+    task_text: TaskTooltip,
+    dead: bool,
+    unconscious: bool,
+    dragged: bool,
+    imprisoned: bool,
+    tortured: bool,
+    recuperating: bool,
+    wandering: bool,
+) -> Option<u16> {
+    // Состояния `CreatureState`, которых в порте нет отдельным `AiState`:
+    // смерть, нокаут/переноска, плен, пытки.
+    if dead {
+        return Some(2598);
+    }
+    if dragged || unconscious {
+        return Some(2655);
+    }
+    if imprisoned {
+        return Some(2674);
+    }
+    if tortured {
+        return Some(2635);
+    }
+    match ai_state {
+        Some(AiState::Work) => {
+            // `case WORK`: подсказка задачи, иначе fallthrough в WANDER.
+            return match task_text {
+                TaskTooltip::Text(id) => Some(id),
+                // `getTaskTooltip` вернул пустую строку.
+                TaskTooltip::NoText => None,
+                TaskTooltip::None => Some(2628),
+            };
+        }
+        Some(state) => {
+            if let Some(id) = creature_activity_text_id(Some(state)) {
+                return Some(id);
+            }
+        }
+        None => {}
+    }
+    if wandering {
+        return Some(2628);
+    }
+    if recuperating {
+        return Some(2667);
+    }
+    None
 }
 
 /// `TaskType` оригинала в объёме `getTaskTooltip`.
@@ -301,9 +375,6 @@ pub fn creature_task_text_id(task: CreatureTaskKind, tile_gold: i32) -> Option<u
 
 /// `CreatureViewControl.getTooltip`: свои существа, герои и нейтралы
 /// имеют подсказку, чужие существа других хранителей — пустую строку.
-/// Ещё не подключено к подсказке окна: парсер текста вызывается рендером
-/// только когда наведение будет перенесено целиком (см. `docs/port-gap.md`).
-#[allow(dead_code)]
 pub fn creature_tooltip_text_id(owner_id: u8, player_id: u8) -> Option<u16> {
     if owner_id == player_id {
         Some(2841)
@@ -318,7 +389,6 @@ pub fn creature_tooltip_text_id(owner_id: u8, player_id: u8) -> Option<u16> {
 
 /// `ObjectViewControl.getTooltipKey`: id текста подсказки объекта
 /// (`None` — своей подсказки нет, у кроватей и мебели).
-#[allow(dead_code)] // См. [`creature_tooltip_text_id`].
 pub fn object_tooltip_text_id(object_id: u8, gold_type: bool, tooltip_string_id: u16) -> Option<u16> {
     if gold_type {
         // Кучи золота: отдельная (1) и комнатная.
@@ -339,7 +409,6 @@ pub enum TooltipText {
 
 /// `DoorViewControl.getTooltip`: чертёж (2512), чужая дверь (имя),
 /// баррикада (2536) или обычная дверь (2532).
-#[allow(dead_code)] // См. [`creature_tooltip_text_id`].
 pub fn door_tooltip_text(blueprint: bool, is_owner: bool, is_barricade: bool) -> TooltipText {
     TooltipText::Id(if blueprint {
         2512
@@ -355,7 +424,6 @@ pub fn door_tooltip_text(blueprint: bool, is_owner: bool, is_barricade: bool) ->
 
 /// `TrapViewControl.getTooltip`: чертёж (2512), чужая ловушка (имя), пост
 /// охраны (2538) или обычная ловушка (2527).
-#[allow(dead_code)] // См. [`creature_tooltip_text_id`].
 pub fn trap_tooltip_text(blueprint: bool, is_owner: bool, is_guard_post: bool) -> TooltipText {
     TooltipText::Id(if blueprint {
         2512
@@ -416,5 +484,78 @@ mod tests {
         assert_eq!(creature_task_text_id(CreatureTaskKind::DigTile, 10), Some(2605));
         assert_eq!(creature_task_text_id(CreatureTaskKind::DigTile, 0), Some(2600));
         assert_eq!(creature_task_text_id(CreatureTaskKind::None, 0), None);
+    }
+
+    /// `WORK` без задачи проваливается в `WANDER` (2628), мёртвый и
+    /// без сознания имеют свои тексты раньше состояния.
+    #[test]
+    fn creature_activity_for_fields() {
+        let none = TaskTooltip::None;
+        let idle = creature_activity_text_id_for_fields(
+            Some(AiState::Idle), none, false, false, false, false, false, false, false,
+        );
+        assert_eq!(idle, Some(2599));
+        let work = creature_activity_text_id_for_fields(
+            Some(AiState::Work), none, false, false, false, false, false, false, false,
+        );
+        assert_eq!(work, Some(2628));
+        let work_task = creature_activity_text_id_for_fields(
+            Some(AiState::Work), TaskTooltip::Text(2625), false, false, false, false, false,
+            false, false,
+        );
+        assert_eq!(work_task, Some(2625));
+        // Задача без текста: пусто, без провала в WANDER.
+        let work_no_text = creature_activity_text_id_for_fields(
+            Some(AiState::Work), TaskTooltip::NoText, false, false, false, false, false,
+            false, false,
+        );
+        assert_eq!(work_no_text, None);
+        let dead = creature_activity_text_id_for_fields(
+            Some(AiState::Idle), none, true, false, false, false, false, false, false,
+        );
+        assert_eq!(dead, Some(2598));
+        let knocked_out = creature_activity_text_id_for_fields(
+            None, none, false, true, false, false, false, false, false,
+        );
+        assert_eq!(knocked_out, Some(2655));
+        let wandering = creature_activity_text_id_for_fields(
+            None, none, false, false, false, false, false, false, true,
+        );
+        assert_eq!(wandering, Some(2628));
+        let recuperating = creature_activity_text_id_for_fields(
+            None, none, false, false, false, false, false, true, false,
+        );
+        assert_eq!(recuperating, Some(2667));
+    }
+
+    /// Владелец комнаты получает статусный текст DK II, Сердце и Портал
+    /// перекрывают его своими, чужая комната — 2471.
+    #[test]
+    fn room_status_texts() {
+        let status = crate::world::room_status_text_id;
+        assert_eq!(status(1), Some(2581));
+        assert_eq!(status(15), Some(2781));
+        assert_eq!(status(2), None);
+    }
+
+    #[test]
+    fn tooltip_text_ids() {
+        // Локальный хранитель KEEPER1 (3), герои (1), нейтралы (2).
+        assert_eq!(creature_tooltip_text_id(3, 3), Some(2841));
+        assert_eq!(creature_tooltip_text_id(1, 3), Some(2412));
+        assert_eq!(creature_tooltip_text_id(2, 3), Some(2415));
+        assert_eq!(creature_tooltip_text_id(4, 3), None);
+        assert_eq!(object_tooltip_text_id(1, true, 0), Some(2544));
+        assert_eq!(object_tooltip_text_id(9, true, 0), Some(2543));
+        assert_eq!(object_tooltip_text_id(9, false, 0), None);
+        assert_eq!(object_tooltip_text_id(9, false, 77), Some(77));
+        assert_eq!(door_tooltip_text(true, true, false), TooltipText::Id(2512));
+        assert_eq!(door_tooltip_text(false, false, false), TooltipText::EntityName);
+        assert_eq!(door_tooltip_text(false, true, true), TooltipText::Id(2536));
+        assert_eq!(door_tooltip_text(false, true, false), TooltipText::Id(2532));
+        assert_eq!(trap_tooltip_text(true, true, false), TooltipText::Id(2512));
+        assert_eq!(trap_tooltip_text(false, false, false), TooltipText::EntityName);
+        assert_eq!(trap_tooltip_text(false, true, true), TooltipText::Id(2538));
+        assert_eq!(trap_tooltip_text(false, true, false), TooltipText::Id(2527));
     }
 }
