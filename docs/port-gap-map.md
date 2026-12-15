@@ -37,8 +37,8 @@
 
 ## Открытые расхождения и пробелы
 
-- [ ] `DoorViewSystem` вызывается из `tick_doors` (внутри HealthSystem-слота),
-      а не на своём слоте после `TrainingDummySystem`/`CreatureViewSystem`.
+- [x] `DoorViewSystem` на своём слоте после `TrainingDummySystem`
+      (`tick_door_views` в такте уровня перед `BattleSystem`).
 - [ ] `TurncoatSystem` вложен в `tick_slap`, а не отдельная система после
       `SlapSystem` (порядок эффектов совпадает, но слот невидим).
 - [ ] `OnFireSystem`/`SpecialIdleEffectSystem` тикают внутри `KeeperAiSystem`,
