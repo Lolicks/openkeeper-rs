@@ -4705,11 +4705,13 @@ impl App {
     /// `DELAY` 1.5 с у курсора показывается текст 348; уход сбрасывает счёт.
     /// Возвращает команду текста, если подсказка уже видна.
     fn fog_hint_commands(&mut self, dt: f32) -> Vec<ok_ui::DrawCommand> {
-        let unexplored = self.pointed_tile().is_some_and(|point| {
-            self.world
-                .as_ref()
-                .is_some_and(|world| map_point(world, point).is_some_and(|(x, y)| !world.is_explored(x, y)))
-        });
+        // `isPointedTileUnexplored`: на GUI и вне карты подсказки нет.
+        let unexplored = !self.cursor_on_gui()
+            && self.pointed_tile().is_some_and(|point| {
+                self.world.as_ref().is_some_and(|world| {
+                    map_point(world, point).is_some_and(|(x, y)| !world.is_explored(x, y))
+                })
+            });
         if !unexplored {
             self.fog_hint_elapsed = 0.0;
             return Vec::new();
