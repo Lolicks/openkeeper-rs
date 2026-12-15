@@ -534,10 +534,6 @@ impl World {
             // в начале следующего такта (N15).
             self.remove_door(id);
         }
-        // `DoorViewSystem` идёт в GameLoopManager позже, но позиции существ
-        // в логическом такте не меняются (руление отдельно), поэтому
-        // состояние вида можно обновить здесь же после HealthSystem.
-        self.tick_door_views(elapsed);
     }
 
     /// Слушатель `DoorFallListener`: проверяет изменённую клетку и её соседей.
@@ -703,6 +699,8 @@ mod tests {
     fn advance_doors(world: &mut World, kwd: &KwdFile, elapsed: f64) {
         world.game_time = elapsed;
         world.tick_door_health(kwd, elapsed);
+        // Слот `DoorViewSystem` в GameLoopManager (после TrainingDummy).
+        world.tick_door_views(elapsed);
     }
 
     #[test]

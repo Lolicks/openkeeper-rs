@@ -247,6 +247,11 @@ impl World {
         self.tick_chicken_ai(kwd, time, rng);
         // GameLoopManager: TrainingDummySystem после ChickenAiSystem.
         self.tick_training_dummy(kwd, time);
+        // GameLoopManager: CreatureViewSystem и DoorViewSystem между
+        // TrainingDummySystem и BattleSystem (GameLoopManager.java:184-188).
+        // Вид существ обновляет рендер, а двери открываются, пока на их
+        // тайле стоит существо владельца, — это логическое состояние.
+        self.tick_door_views(time);
         // GameLoopManager: BattleSystem после DoorViewSystem.
         self.tick_battles(time);
         // GameLoopManager: SpinSystem после BattleSystem.
