@@ -726,6 +726,9 @@ struct App {
     level_texts: LevelTexts,
     /// Основной бандл `Interface/Texts/Text.str` для подсказок под курсором.
     main_texts: MainTexts,
+    /// Кнопка HUD с `simpleHintEx`, над которой курсор был в прошлом кадре:
+    /// `onEndHover` очищает панель `tooltip` при уходе с неё.
+    hovered_hint: Option<u32>,
     /// Очередь иконок сообщений (`#systemMessages`).
     system_messages: Vec<SystemMessage>,
     /// Открытое окно сообщения (`messageBox`); `None` — скрыто.
@@ -4519,7 +4522,10 @@ impl App {
         let Some(cursor) = self.pointer_position() else {
             return Vec::new();
         };
-        let visible = self.world.is_some() && !self.cursor_on_gui() && !self.fullscreen_map.is_open();
+        // `visible = isOnMap && !isOnGui`: карта под лучом и курсор не на HUD.
+        let visible = self.pointed_tile().is_some()
+            && !self.cursor_on_gui()
+            && !self.fullscreen_map.is_open();
         let Some(icon) = self.interaction_kind.icon().filter(|_| visible) else {
             return Vec::new();
         };
@@ -4596,13 +4602,47 @@ impl App {
         })
     }
 
+    /// `simpleHintEx` кнопки HUD под курсором: id текста `menu.N` из
+    /// `onHover hintText="${menu.N}"` в `GameHUD.xml`.
+    fn hud_hint_id(&self) -> Option<u32> {
+        let cursor = self.cursor?;
+        let action = self
+            .hud_assets
+            .as_ref()?
+            .hit(cursor.x as f32, cursor.y as f32)?;
+        Some(match action {
+            HudAction::PauseMenu => 1802,
+            HudAction::Sell => 1806,
+            HudAction::Query => 1804,
+            HudAction::Zoom => 1800,
+            HudAction::TogglePanel => 2162,
+            HudAction::Objective => 2164,
+            HudAction::Tab(HudTab::Creatures) => 2154,
+            HudAction::Tab(HudTab::Rooms) => 2156,
+            HudAction::Tab(HudTab::Spells) => 2158,
+            HudAction::Tab(HudTab::Workshop) => 2160,
+            // Иконки вкладок и прочее без `simpleHintEx`.
+            HudAction::Item(..) => return None,
+        })
+    }
+
     /// Команды экрана `hud` на текущий кадр (значения мира + видимость).
     fn hud_commands(&mut self) -> Option<Vec<ok_ui::DrawCommand>> {
         let size = self.window.as_ref()?.inner_size();
         let world = self.world.as_ref()?;
         let mut values = HudValues::panel_from_world(world, LOCAL_PLAYER).unwrap_or_default();
-        // `isInteractable`: подсказка контрола под курсором или тайла карты.
-        values.tooltip_text = self.hover_tooltip_text();
+        // Панель `tooltip`: наведение на кнопку HUD (`simpleHintEx`) важнее
+        // подсказки карты. Уход с кнопки (`onEndHover`) очищает текст, а
+        // без кнопки под курсором панель показывает подсказку карты.
+        let hint_id = self.hud_hint_id();
+        let left_hint = hint_id.is_none() && self.hovered_hint.is_some();
+        self.hovered_hint = hint_id;
+        values.tooltip_text = match hint_id {
+            Some(id) => self.main_texts.get(id).map(str::to_string),
+            None if left_hint => Some(String::new()),
+            // `isInteractable`: подсказка контрола под курсором или тайла карты.
+            None => self.hover_tooltip_text(),
+        };
         self.hud_state.battle_visible = values.battles > 0;
         self.hud_state.call_to_arms_visible = values.call_to_arms_raised;
         // `onHover`: selected-кадр кнопки миникарты/вкладки под курсором.
@@ -8100,6 +8140,7 @@ pub fn run(
         possession_last_position: [0.0, 0.0],
         level_texts: LevelTexts::default(),
         main_texts: MainTexts::new(HashMap::new()),
+        hovered_hint: None,
         system_messages: Vec::new(),
         message_box: None,
         cinematic_text: String::new(),
