@@ -13,6 +13,7 @@
 
 pub mod ceiling;
 pub mod campaign;
+pub mod charred;
 pub mod deform;
 pub mod hover_tooltip;
 pub mod hud;

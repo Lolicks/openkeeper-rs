@@ -3906,6 +3906,12 @@ fn build_scene(
                 // Существо в руке тоже рисуется: его позицию каждый кадр
                 // переставляет cursor, поэтому перенос виден в мире.
                 if let Some(mesh) = creature_views.mesh(id, creature, kwd, meshes) {
+                    // Мёртвые тела обожжены (`CharredOverlay.apply`).
+                    let mesh = if creature.condition == CreatureCondition::Dead {
+                        crate::charred::charred_mesh(&mesh, textures)
+                    } else {
+                        mesh
+                    };
                     // R30: анимированная текстура текущей анимации существа.
                     let texture_animation = creature_views
                         .texture_animation_fps(id, creature, kwd)
