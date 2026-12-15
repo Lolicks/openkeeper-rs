@@ -86,7 +86,9 @@
   выполнения полностью, редакторские конвейеры конверсии — нет.
 - tasks/state/logic/trigger: все 58 систем `game/logic` имеют порт;
   `TaskManager` как единый класс отсутствует (задачи встроены по доменам);
-  `CreatureState` FSM перенесён не целиком (19 состояний против 31).
-- controllers: все основные контроллеры имеют порт, но `GameWorldController`
-  без потока стройки/продажи игроком и `RoomActionQueue`, `MapController`
-  без `FlashTileControl` и reveal/conceal, `CheatController` не перенесён.
+  `CreatureState` FSM не целиком: часть состояний живёт полями (мёртв,
+  нокаут, плен, пытки, отдых), а не отдельным `AiState`.
+- controllers: все основные контроллеры имеют порт; `GameWorldController`
+  строит и продаёт по заявкам игрока (`RoomActionQueue`), `MapController`
+  мигает тайлами и раскрывает/прячет их по AP, `CheatController` перенесён
+  (`ok-game::cheat_console`).
