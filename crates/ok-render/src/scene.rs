@@ -4699,9 +4699,9 @@ impl App {
                     PauseMenuPage::Controls => PauseMenu::controls(),
                     PauseMenuPage::Cameras => PauseMenu::cameras(),
                     PauseMenuPage::Quit => PauseMenu::quit(
-                        self.world
-                            .as_ref()
-                            .is_some_and(|world| world.game_result(LOCAL_PLAYER).is_some()),
+                        self.world.as_ref().is_some_and(|world| {
+                            !matches!(world.game_result(LOCAL_PLAYER), ok_game::world::GameResult::None)
+                        }),
                         cfg!(windows),
                     ),
                     // CAMERA_EDIT и CONFIRMATION открываются только с данными.
@@ -7376,6 +7376,11 @@ impl App {
             self.minimap_drag = false;
             return;
         }
+        // Меню паузы поверх HUD: клик по нему не уходит в мир.
+        if state == ElementState::Pressed && self.hud_state.options_visible {
+            self.pause_menu_click();
+            return;
+        }
         // Вселение: ЛКМ — атака (`PossessionInteractionState.useAttack`),
         // рука и HUD кликами не управляются.
         if let Some(id) = self
@@ -7424,11 +7429,6 @@ impl App {
         }
         match state {
             ElementState::Pressed => {
-                // Меню паузы поверх HUD: клик по нему не уходит в мир.
-                if self.hud_state.options_visible {
-                    self.pause_menu_click();
-                    return;
-                }
                 // Оригинальный HUD рисуется поверх мира: сначала Nifty-клик.
                 if self.hud_click() {
                     return;
