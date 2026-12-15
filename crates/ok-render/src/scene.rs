@@ -4716,7 +4716,7 @@ impl App {
         if self.fog_hint_elapsed < FOG_HINT_DELAY {
             return Vec::new();
         }
-        let Some(cursor) = self.cursor else {
+        let Some(cursor) = self.pointer_position() else {
             return Vec::new();
         };
         let text = self.main_texts.get(348).unwrap_or_default().to_string();
