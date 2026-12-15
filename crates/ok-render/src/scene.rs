@@ -6233,6 +6233,13 @@ impl App {
         };
         match anim {
             TriggerCameraAnim::Pan { from, to, mut tick, transition } => {
+                // `zoomToPosition(position, animate)`: с анимацией —
+                // линейный переход `PlayerCameraControl` (скорость 1.5),
+                // без неё `setCameraLookAt` сразу ставит точку взгляда.
+                if !transition {
+                    self.camera.set_look_at(to);
+                    return;
+                }
                 tick += dt * TRIGGER_ZOOM_SPEED;
                 let t = tick.min(1.0);
                 self.camera.set_look_at([
