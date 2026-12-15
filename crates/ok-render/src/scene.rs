@@ -6411,7 +6411,6 @@ impl ApplicationHandler for App {
                                 }
                             }
                         }
-                        return;
                     }
                     self.pressed.insert(event.physical_key);
                     // Вселение: Space — та же атака, что ЛКМ
