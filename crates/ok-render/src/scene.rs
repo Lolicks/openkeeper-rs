@@ -6081,11 +6081,12 @@ impl App {
                 let static_sources = collect_static_lights(world, &self.kwd);
                 self.static_lights = LightField::new(static_sources.clone());
                 let mut baked_sources = static_sources;
+                let cheap_lighting = self.light_state.cheap_lighting;
                 baked_sources.extend(collect_entity_lights(
                     world,
                     &self.kwd,
                     &mut self.light_state,
-                    self.light_state.cheap_lighting,
+                    cheap_lighting,
                 ));
                 self.baked_lights = LightField::new(baked_sources);
                 // U22/R27: поле деформации пересобирается вместе со статикой.
@@ -6124,11 +6125,12 @@ impl App {
             }
             // Текущие источники сущностей (двигаются каждый кадр) плюс
             // курсорный свет (`updateCursorLight` вызывается каждый кадр).
+            let cheap_lighting = self.light_state.cheap_lighting;
             let mut dynamic_sources = collect_entity_lights(
                 world,
                 &self.kwd,
                 &mut self.light_state,
-                self.light_state.cheap_lighting,
+                cheap_lighting,
             );
             // Мерцающие факелы и пульсирующие порталы пересчитываются каждый
             // кадр, поэтому живут в динамике, а не в статической запечке.
