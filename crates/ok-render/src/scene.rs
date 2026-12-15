@@ -125,6 +125,8 @@ const SPELL_ICON_OFFSET_X: f32 = 90.0;
 const SPELL_ICON_OFFSET_Y: f32 = 32.0;
 /// `MapHoverHint.DELAY`: подсказка тумана появляется через 1.5 с.
 const FOG_HINT_DELAY: f32 = 1.5;
+/// `hintDelay` эффекта `hint` в `GameHUD.xml`: 200 мс.
+const HINT_DELAY: f32 = 0.2;
 
 /// `CursorIcon.Icon.texture` для значка режима.
 fn cursor_icon_texture(icon: CursorIconKind) -> &'static str {
@@ -756,6 +758,10 @@ struct App {
     /// `MapHoverHint` тумана: сколько секунд курсор на неисследованном тайле
     /// (через 1.5 с рядом с рукой появляется текст 348).
     fog_hint_elapsed: f32,
+    /// `hint`-эффект Nifty: элемент HUD под курсором и время наведения
+    /// (текст показывается через `hintDelay` 200 мс).
+    hint_target: Option<crate::hud::TooltipTarget>,
+    hint_elapsed: f32,
     /// `MapTileEffectTracker`: переходы тайлов для одноразовых эффектов.
     tile_effects: Option<MapTileEffectTracker>,
     /// Отладочный режим (`Main.isDebug`, `OK_DEBUG`): консоль F11.
@@ -4832,36 +4838,81 @@ impl App {
         Some(replacer.parse(&template))
     }
 
-    /// `simpleHintEx` элемента HUD под курсором: готовый текст панели
-    /// `tooltip` (`HudTooltips::resolve_body` с подстановками сердца и дня
-    /// выплаты). `None` — курсор не над подсказываемым элементом.
-    fn hud_hint_text(&self) -> Option<String> {
+    /// Элемент HUD с подсказкой под курсором (`onHover`).
+    fn hud_hint_target(&self) -> Option<crate::hud::TooltipTarget> {
         let cursor = self.cursor?;
-        let target = self
-            .hud_assets
+        self.hud_assets
             .as_ref()?
-            .tooltip_target_at(cursor.x as f32, cursor.y as f32)?;
+            .tooltip_target_at(cursor.x as f32, cursor.y as f32)
+    }
+
+    /// `HudTooltips` с живыми значениями сердца и дня выплаты.
+    fn hud_tooltips(&self) -> crate::hud::HudTooltips {
         let values = self
             .world
             .as_ref()
             .and_then(|world| HudValues::from_world(world, &self.kwd, LOCAL_PLAYER))
             .unwrap_or_default();
-        let tooltips = crate::hud::HudTooltips::new(
-            values.heart_health_percent,
-            values.pay_day_cost,
-        );
-        tooltips.resolve_body(target, |key| {
-            // Ключи бандла: `menu.N` или голый `N` (у подсказок сердца и
-            // дня выплаты в XML стоит `${menu.2140}`-стиль без префикса).
-            let id = key
-                .strip_prefix("menu.")
-                .unwrap_or(key)
-                .parse::<u32>()
-                .ok();
-            id.and_then(|id| self.main_texts.get(id))
-                .unwrap_or(key)
-                .to_string()
-        })
+        crate::hud::HudTooltips::new(values.heart_health_percent, values.pay_day_cost)
+    }
+
+    /// Локализация ключа бандла: `menu.N` или голый `N` (у подсказок сердца
+    /// и дня выплаты в XML стоит стиль `${menu.2140}` без префикса).
+    fn localize_text_key(&self, key: &str) -> String {
+        let id = key
+            .strip_prefix("menu.")
+            .unwrap_or(key)
+            .parse::<u32>()
+            .ok();
+        id.and_then(|id| self.main_texts.get(id))
+            .unwrap_or(key)
+            .to_string()
+    }
+
+    /// `simpleHintEx` элемента HUD под курсором: готовый текст панели
+    /// `tooltip` (`HudTooltips::resolve_body` с подстановками сердца и дня
+    /// выплаты). `None` — курсор не над подсказываемым элементом.
+    fn hud_hint_text(&self) -> Option<String> {
+        let target = self.hud_hint_target()?;
+        self.hud_tooltips()
+            .resolve_body(target, |key| self.localize_text_key(key))
+    }
+
+    /// `hint`-эффект Nifty: короткая подсказка у курсора через `hintDelay`.
+    /// Счётчик сбрасывается при уходе с элемента; текст рисуется у руки.
+    fn hint_commands(&mut self, dt: f32) -> Vec<ok_ui::DrawCommand> {
+        let target = self.hud_hint_target();
+        if target != self.hint_target {
+            self.hint_target = target;
+            self.hint_elapsed = 0.0;
+        }
+        let Some(target) = target else {
+            return Vec::new();
+        };
+        self.hint_elapsed += dt;
+        if self.hint_elapsed < HINT_DELAY {
+            return Vec::new();
+        }
+        let Some(hint) = self
+            .hud_tooltips()
+            .resolve_hint(target, |key| self.localize_text_key(key))
+        else {
+            return Vec::new();
+        };
+        let Some(cursor) = self.pointer_position() else {
+            return Vec::new();
+        };
+        vec![ok_ui::DrawCommand {
+            rect: [cursor.x as f32 + 20.0, cursor.y as f32 - 20.0, 300.0, 18.0],
+            kind: ok_ui::DrawKind::Text {
+                text: hint,
+                font: "Ingame10".to_string(),
+                size: 10,
+                color: 0xFFFF_FFFF,
+                halign: ok_ui::HAlign::Left,
+                valign: ok_ui::VAlign::Top,
+            },
+        }]
     }
 
     /// `pauseMenu()` при открытии: пауза и главная страница меню.
@@ -8606,13 +8657,15 @@ impl App {
             self.hud_commands()
         };
         // `CursorIcon` рисуется поверх HUD, рядом с рукой.
-        // `MapHoverHint` тумана: счётчик времени и текст у курсора.
+        // `MapHoverHint` тумана и короткая подсказка `hint` у курсора.
         let fog_hint = self.fog_hint_commands(dt);
+        let hint = self.hint_commands(dt);
         if let (Some(commands), Some(window)) = (&mut ui_hud, &self.window) {
             let size = window.inner_size();
             commands.extend(self.cursor_icon_commands(size));
             commands.extend(self.spell_icon_commands());
             commands.extend(fog_hint);
+            commands.extend(hint);
         }
         self.apply_trigger_hud_overlays(&mut ui_hud);
         // Меню паузы (`optionsMenu`) и консоль читов поверх HUD
@@ -8960,6 +9013,8 @@ pub fn run(
         pause_menu: PauseMenu::default(),
         quit_requested: false,
         fog_hint_elapsed: 0.0,
+        hint_target: None,
+        hint_elapsed: 0.0,
         tile_effects: None,
         debug: std::env::var_os("OK_DEBUG").is_some(),
         console: ok_game::cheat_console::ConsoleState::default(),
