@@ -267,7 +267,15 @@ impl World {
         if ai.disposal_method == DISPOSAL_SACRIFICE {
             if let Some(temple) = self.ai_room_index(player_id, ROOM_TEMPLE) {
                 let room = &self.rooms[temple as usize];
-                let pool: Vec<Point> = room.inside_coordinates().into_iter().collect();
+                // `TempleController.isSacrificePool` = `insideCoordinates`,
+                // в порядке координат (y, x) как в Java-списке.
+                let mut pool: Vec<Point> = room
+                    .coordinates
+                    .iter()
+                    .copied()
+                    .filter(|p| room.inside_coordinates().contains(p))
+                    .collect();
+                pool.sort_unstable_by_key(|&(x, y)| (y, x));
                 if !pool.is_empty() {
                     let tile = pool[self.fast_math.next_int(pool.len() as u32) as usize];
                     if self.ai_carry(player_id, id, tile) {
@@ -276,11 +284,11 @@ impl World {
                 }
             }
         }
+        // Первая найденная комната (Храм, иначе Портал, иначе Портал героев)
+        // даёт reference tile; неудачный перенос больше не пробует следующую.
         for room_id in [ROOM_TEMPLE, ROOM_PORTAL, ROOM_HERO_PORTAL] {
             if let Some(room_index) = self.ai_room_index(player_id, room_id) {
-                if let Some(tile) = centre_point(&self.rooms[room_index as usize])
-                    .or_else(|| self.rooms[room_index as usize].coordinates.first().copied())
-                {
+                if let Some(tile) = self.rooms[room_index as usize].reference_tile() {
                     self.ai_carry(player_id, id, tile);
                     return;
                 }
@@ -321,10 +329,11 @@ impl World {
                 continue;
             }
             let level = i32::from(creature.level);
-            let near_next = creature.experience_to_next_level > 0
-                && creature.experience
-                    > creature.experience_to_next_level * PIT_SHARE_NUMERATOR
-                        / PIT_SHARE_DENOMINATOR;
+            // Как в Java: без проверки на нулевой порог (`experienceToNextLevel`
+            // уровня всегда положителен у настоящего существа).
+            let near_next = creature.experience
+                > creature.experience_to_next_level * PIT_SHARE_NUMERATOR
+                    / PIT_SHARE_DENOMINATOR;
             if near_next || (level >= training_max && level < creature_level) {
                 let Some(health) = creature.health else { continue };
                 if pit_room.is_none()
@@ -640,8 +649,10 @@ impl World {
             return;
         };
         let room = &self.rooms[room_index as usize];
-        let mut tile = centre_point(room).or_else(|| room.coordinates.first().copied());
+        let mut tile = room.reference_tile();
         if free_tile {
+            // `getFreeTile`: случайный тайл комнаты, где никто не пытаем
+            // (`Utils.getRandomItem` по списку, пустой список — null).
             let tortured_tiles: Vec<Point> = self
                 .creatures
                 .iter()
@@ -660,8 +671,14 @@ impl World {
                 Some(free[self.fast_math.next_int(free.len() as u32) as usize])
             };
         } else if room_id == ROOM_TEMPLE {
-            let inside = room.inside_coordinates();
-            if let Some(&pool) = inside.iter().next() {
+            // `TempleController.isSacrificePool` = `insideCoordinates`;
+            // обход координат по порядку (y, x), первый подходящий.
+            let mut coordinates = room.coordinates.clone();
+            coordinates.sort_unstable_by_key(|&(x, y)| (y, x));
+            if let Some(pool) = coordinates
+                .into_iter()
+                .find(|p| room.inside_coordinates().contains(p))
+            {
                 tile = Some(pool);
             }
         }
