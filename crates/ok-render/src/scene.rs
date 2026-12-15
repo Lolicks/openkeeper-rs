@@ -8355,8 +8355,8 @@ impl App {
             // фейерверка (320) на позиции события (джекпот на полу,
             // фейерверк на высоте тайла).
             let (effect, height) = match event.event_type {
-                GameEventType::CasinoJackpot => (91, FLOOR_HEIGHT),
-                GameEventType::CasinoFireworks => (320, 1.0),
+                ok_game::world::GameEventType::CasinoJackpot => (91, FLOOR_HEIGHT),
+                ok_game::world::GameEventType::CasinoFireworks => (320, 1.0),
                 _ => continue,
             };
             if let Some(position) = event.position {

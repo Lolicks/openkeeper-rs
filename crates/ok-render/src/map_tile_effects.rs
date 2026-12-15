@@ -137,8 +137,8 @@ mod tests {
                 width: 2,
                 height: 1,
                 tiles: vec![
-                    ok_assets::kwd::Tile { terrain_id: 1, player_id: 3, bridge: Default::default(), unknown: 0 },
-                    ok_assets::kwd::Tile { terrain_id: 1, player_id: 3, bridge: Default::default(), unknown: 0 },
+                    ok_assets::kwd::Tile { terrain_id: 1, player_id: 3, bridge: ok_assets::kwd::BridgeTerrainType::None, unknown: 0 },
+                    ok_assets::kwd::Tile { terrain_id: 1, player_id: 3, bridge: ok_assets::kwd::BridgeTerrainType::None, unknown: 0 },
                 ],
             }),
             terrain_tiles: Some(
