@@ -105,7 +105,7 @@ pub fn chains_itself(flags: u16) -> bool {
 
 /// Порт `AmbienceLayer`: один слой звука (набор поющих голосов события).
 pub struct AmbienceLayer {
-    category: SoundCategory,
+    category: Arc<SoundCategory>,
     event_id: u32,
     position: Option<Position>,
     property: i32,
@@ -331,7 +331,7 @@ impl Region {
 struct Bed {
     first: AmbienceLayer,
     second: Option<AmbienceLayer>,
-    category: SoundCategory,
+    category: Arc<SoundCategory>,
     position: Position,
 }
 
@@ -369,7 +369,7 @@ impl Bed {
 
 /// Порт `AmbienceBeds`: кровати комнат и местности вокруг слушателя.
 pub struct AmbienceBeds {
-    categories: HashMap<String, Option<SoundCategory>>,
+    categories: HashMap<String, Option<Arc<SoundCategory>>>,
     beds: Vec<(String, Bed)>,
 }
 
@@ -403,8 +403,8 @@ impl AmbienceBeds {
 
         for (name, region) in winners {
             let position = Position::new(
-                listener.x + dead_zone(region.centroid_x() - GRID_CENTER as f64),
-                listener.y + dead_zone(region.centroid_y() - GRID_CENTER as f64),
+                listener.x + dead_zone(region.centroid_x() - GRID_CENTER as f64) as f32,
+                listener.y + dead_zone(region.centroid_y() - GRID_CENTER as f64) as f32,
             );
             if let Some((_, bed)) = self.beds.iter_mut().find(|(key, _)| *key == name) {
                 bed.update(engine, now, position);
