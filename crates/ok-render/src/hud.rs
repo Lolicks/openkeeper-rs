@@ -190,6 +190,19 @@ pub enum WorkerView {
     Moods,
 }
 
+impl WorkerView {
+    /// `State.toString().toLowerCase()`: имя кадра `t-cp-<state>.png`
+    /// (`WorkerEqualControl.initState`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Total => "total",
+            Self::Jobs => "jobs",
+            Self::Fights => "fights",
+            Self::Moods => "moods",
+        }
+    }
+}
+
 /// Одна карточка существа (`CreatureCardControl`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CreatureCard {

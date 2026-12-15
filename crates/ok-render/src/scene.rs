@@ -5514,6 +5514,16 @@ impl App {
         let Some(cursor) = self.cursor else {
             return false;
         };
+        // `workerEqual` вкладки существ: клик по секции меняет режим
+        // карточек (`workersAmount(uiState)`), а не выбирает предмет.
+        if self.hud_state.active_tab == HudTab::Creatures {
+            if let Some(view) = self.hud_assets.as_ref().and_then(|assets| {
+                assets.worker_view_at(cursor.x as f32, cursor.y as f32)
+            }) {
+                self.hud_state.worker_view = view;
+                return true;
+            }
+        }
         let items = self.hud_state.active_items.clone();
         let active_tab = self.hud_state.active_tab;
         let Some(action) = self.hud_assets.as_ref().and_then(|assets| {

@@ -109,6 +109,9 @@ pub struct HudUiState {
     pub hovered_item: Option<i16>,
     /// Открыта консоль читов (`ConsoleState`, F11).
     pub console_visible: bool,
+    /// Режим карточек существ (`WorkerAmountControl.State`, кадр
+    /// `t-cp-<state>.png` у `workerEqual`).
+    pub worker_view: crate::hud::WorkerView,
 }
 
 /// Действие HUD, которое вернул `Screen::hit` (строки `interact`/id из
@@ -339,6 +342,26 @@ impl HudAssets {
                 draw_tab_items(&mut commands, area, items, &self.available, state.hovered_item);
             }
         }
+        // `workerEqual` вкладки существ (`WorkerEqualControl`): значок
+        // режима карточек `t-cp-<state>.png` поверх `#equal`.
+        if state.active_tab == HudTab::Creatures {
+            if let Some(rect) = screen.rect("tab-workers-equal") {
+                let texture = format!(
+                    "Textures/GUI/Tabs/t-cp-{}.png",
+                    state.worker_view.name()
+                );
+                if self.available.contains(&texture) {
+                    commands.push(DrawCommand {
+                        rect,
+                        kind: DrawKind::Image {
+                            texture,
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: 0xFFFF_FFFF,
+                        },
+                    });
+                }
+            }
+        }
 
         // Кнопки по углам карты (`mapbf-*`): hit-действия остаются в
         // `HudAssets::hit`, это только визуальные кадры (`onHover`/`select`
@@ -460,6 +483,24 @@ impl HudAssets {
     /// [`HudAssets::commands`]); `None` — не HUD или fallback на старый HUD.
     pub fn hit(&self, x: f32, y: f32) -> Option<HudAction> {
         self.hit_with_items(x, y, None, HudTab::Creatures)
+    }
+
+    /// Секция `workerEqual` под точкой (вкладка существ): режим карточек
+    /// `workersAmount(<state>)` из `MyControls.xml`.
+    pub fn worker_view_at(&self, x: f32, y: f32) -> Option<crate::hud::WorkerView> {
+        let screen = self.document.screen("hud")?;
+        let rect = screen.rect("tab-workers-equal")?;
+        if x < rect[0] || y < rect[1] || x > rect[0] + rect[2] || y > rect[1] + rect[3] {
+            return None;
+        }
+        // Четыре секции панели сверху вниз: total, jobs, combat, moods.
+        let fraction = (y - rect[1]) / rect[3].max(1.0);
+        Some(match (fraction * 4.0) as u32 {
+            0 => crate::hud::WorkerView::Total,
+            1 => crate::hud::WorkerView::Jobs,
+            2 => crate::hud::WorkerView::Fights,
+            _ => crate::hud::WorkerView::Moods,
+        })
     }
 
     /// Цель подсказки под точкой (`onHover` в `GameHUD.xml`): кнопки
