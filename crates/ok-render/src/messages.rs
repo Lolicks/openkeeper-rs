@@ -112,6 +112,18 @@ impl LevelTexts {
         }
     }
 
+    /// Строка бандла по числовому индексу (`ResourceBundle.getString`).
+    pub fn get(&self, index: u32) -> Option<&str> {
+        self.entries.get(&index).map(String::as_str)
+    }
+
+    /// Строка бандла с `${level.N}` подстановками (`TextParserService`
+    /// получает уже локализованный текст).
+    pub fn text(&self, index: u32) -> Option<String> {
+        let raw = self.get(index)?;
+        Some(self.resolve(raw))
+    }
+
     /// Подставить `${level.<id>}` в строку. Неизвестные ключи остаются как
     /// есть (Nifty не раскрывает их без ресурса).
     pub fn resolve(&self, text: &str) -> String {
