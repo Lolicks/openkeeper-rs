@@ -179,7 +179,7 @@ impl AmbienceLayer {
             return;
         }
         self.live.retain(|&handle| engine.is_playing(handle));
-        let Some(event) = self.category.events.get(&self.event_id) else {
+        let Some(event) = self.category.events.get(&self.event_id).cloned() else {
             self.ended = true;
             return;
         };
@@ -191,7 +191,7 @@ impl AmbienceLayer {
             self.live.is_empty() && now >= self.next_at
         };
         if due {
-            self.spawn(engine, now, event);
+            self.spawn(engine, now, &event);
         }
         self.apply_volume(engine);
     }
@@ -298,7 +298,7 @@ fn has_matching_link(event: &SoundEvent, property: i32) -> bool {
         group
             .links
             .iter()
-            .any(|link| link.matches_property(property))
+            .any(|link| link.matches(property))
     })
 }
 
