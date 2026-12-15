@@ -751,6 +751,8 @@ struct App {
     pause_menu: PauseMenu,
     /// Меню паузы попросило закрыть окно (выход из игры).
     quit_requested: bool,
+    /// Отладочный режим (`Main.isDebug`, `OK_DEBUG`): консоль F11.
+    debug: bool,
     /// Консоль читов (F11, `ConsoleState`).
     console: ok_game::cheat_console::ConsoleState,
     /// Набор чита фразами (`CheatState`).
@@ -4986,12 +4988,29 @@ impl App {
         let hint = self.hud_hint_text();
         let left_hint = hint.is_none() && self.hovered_hint;
         self.hovered_hint = hint.is_some();
-        values.tooltip_text = match hint {
+        let mut text = match hint {
             Some(text) => Some(text),
             None if left_hint => Some(String::new()),
             // `isInteractable`: подсказка контрола под курсором или тайла карты.
             None => self.hover_tooltip_text(),
         };
+        // В отладочном режиме в подсказку добавляются координаты тайла
+        // (`getDebugTooltip`, координаты 1-based).
+        if self.debug {
+            if let Some(point) = self.pointed_tile().and_then(|point| {
+                self.world
+                    .as_ref()
+                    .and_then(|world| map_point(world, point))
+            }) {
+                text = Some(format!(
+                    "({}, {}): {}",
+                    point.0 + 1,
+                    point.1 + 1,
+                    text.unwrap_or_default()
+                ));
+            }
+        }
+        values.tooltip_text = text;
         self.hud_state.battle_visible = values.battles > 0;
         self.hud_state.call_to_arms_visible = values.call_to_arms_raised;
         // `onHover`: selected-кадр кнопки миникарты/вкладки под курсором.
@@ -6563,7 +6582,12 @@ impl ApplicationHandler for App {
                 // Консоль (F11): открытая перехватывает ввод, как Nifty-
                 // консоль в Java (`ConsoleState` выключает взаимодействие).
                 if event.state == ElementState::Pressed {
-                    if event.physical_key == PhysicalKey::Code(KeyCode::F11) && !event.repeat {
+                    // Консоль доступна только в отладочном режиме
+                    // (`Main.isDebug`, аргумент `--debug` -> `OK_DEBUG`).
+                    if event.physical_key == PhysicalKey::Code(KeyCode::F11)
+                        && !event.repeat
+                        && self.debug
+                    {
                         let open = self.console.toggle();
                         self.hud_state.console_visible = open;
                         return;
@@ -8674,6 +8698,7 @@ pub fn run(
         workshop_cycler: WorkshopCameraCycler::default(),
         pause_menu: PauseMenu::default(),
         quit_requested: false,
+        debug: std::env::var_os("OK_DEBUG").is_some(),
         console: ok_game::cheat_console::ConsoleState::default(),
         cheat_typing: ok_game::cheat_console::CheatTyping::default(),
         cheat_mode: false,
