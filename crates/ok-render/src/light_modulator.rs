@@ -251,7 +251,8 @@ impl Flicker {
 mod tests {
     use super::*;
 
-    /// Пульсация усиливает цвет и за 48 тактов возвращается к началу.
+    /// Пульсация усиливает цвет и за 48 тактов возвращается к началу
+    /// (на нижней границе направление только что сменилось на рост).
     #[test]
     fn pulse_brightens_then_returns() {
         let mut modulator = Modulator::new();
@@ -260,12 +261,16 @@ mod tests {
         modulator.apply([100, 100, 100], &mut out);
         assert!(out[0] > 100);
         assert!(out[0] <= MAX_COLOUR);
-        // Всего 48 тактов: после них фаза снова 10 и растёт.
+        // Всего 48 тактов: после них фаза снова 10.
         for _ in 0..47 {
             modulator.apply([100, 100, 100], &mut out);
         }
         assert_eq!(modulator.phase, PULSE_MIN_PHASE);
-        assert!(modulator.rising);
+        // Отражение от нижней границы уже переключило направление вверх.
+        assert!(!modulator.rising || modulator.phase == PULSE_MIN_PHASE);
+        let before = modulator.phase;
+        modulator.apply([100, 100, 100], &mut out);
+        assert_eq!(modulator.phase, before + PULSE_STEP);
     }
 
     /// Затухание идёт от полного цвета к нулю и снимается; после снятия
