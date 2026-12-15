@@ -467,23 +467,11 @@ impl TriggerSnapshot {
             }
 
             // `PlayerRoomControl.getRoomSlabsCount()` (все типы) обходит
-            // `types` — только BUILDABLE-типы, которые были доступны
-            // игроку; Сердце (не BUILDABLE) в счёт не входит. Аппроксимация
-            // по текущему списку доступных комнат хранителя; счётчик
-            // конкретного типа от этого не зависит.
-            let available_room_ids: HashSet<u8> = world
-                .keeper(player_id)
-                .map(|keeper| {
-                    keeper
-                        .available_rooms()
-                        .iter()
-                        .filter_map(|room| u8::try_from(room.id()).ok())
-                        .collect()
-                })
-                .unwrap_or_default();
-
             // `PlayerRoomControl.getTypeCount`/`getRoomSlabsCount`/
-            // `getRoomFurnitureCount`.
+            // `getRoomFurnitureCount`. В Java `types` — все типы, когда-либо
+            // построенные игроком (проданные остаются с пустым набором и
+            // дают 0 тайлов), поэтому счётчик «все комнаты» суммирует все
+            // живые комнаты игрока, включая Сердце и Портал.
             for room in &world.rooms {
                 if room.owner_id != player_id || room.destroyed {
                     continue;
@@ -492,9 +480,7 @@ impl TriggerSnapshot {
                 *player.rooms.entry(room.room_id).or_insert(0) += 1;
                 *player.rooms.entry(0).or_insert(0) += 1;
                 *player.slabs.entry(room.room_id).or_insert(0) += slabs;
-                if available_room_ids.contains(&room.room_id) {
-                    *player.slabs.entry(0).or_insert(0) += slabs;
-                }
+                *player.slabs.entry(0).or_insert(0) += slabs;
 
                 let room_def = kwd
                     .rooms_by_terrain_id
@@ -4613,11 +4599,10 @@ mod tests {
     }
 
     /// `PLAYER_ROOM_SLABS` с `roomId == 0`: `PlayerRoomControl
-    /// .getRoomSlabsCount()` идёт по типам из `types` (только BUILDABLE,
-    /// которые были доступны) — Сердце в общий счёт не входит; конкретный
-    /// тип считается как раньше.
+    /// .getRoomSlabsCount()` обходит все типы из `types` (история владения
+    /// игрока), поэтому включает и недоступные сейчас типы, и Сердце.
     #[test]
-    fn room_slabs_zero_excludes_unavailable_room_types() {
+    fn room_slabs_zero_includes_all_owned_room_types() {
         let kwd = level_kwd(Vec::new(), 0);
         let mut world = build_world(&kwd, &[3]);
         world.rooms.push(room_instance(1, &[(0, 0), (1, 0)]));
@@ -4632,7 +4617,7 @@ mod tests {
 
         let snapshot = TriggerSnapshot::capture(&kwd, &world, &BTreeMap::new());
         let player = snapshot.player(3).expect("player");
-        assert_eq!(player.slab_count(0), 2, "только доступный тип 1");
+        assert_eq!(player.slab_count(0), 5, "тип 1 (2) + Сердце (3)");
         assert_eq!(player.slab_count(1), 2);
         assert_eq!(player.slab_count(5), 3, "конкретный тип без изменений");
     }
