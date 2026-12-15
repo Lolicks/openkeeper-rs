@@ -328,7 +328,7 @@ impl World {
             // `MapController.notifyTileChange` -> `onTileOwnerChanged` и
             // `PlayerRoomControl.onBuild` -> `onRoomBuilt`.
             self.on_tile_owner_changed(&[(x, y)]);
-            self.on_room_built(player_id, room_index);
+            self.on_room_built_fog(player_id, room_index);
         }
         self.mark_dirty(kwd, x, y);
     }

@@ -3242,7 +3242,7 @@ impl World {
         // `FogOfWarController.onTileOwnerChanged`: захваченные тайлы нового
         // владельца раскрываются, особая комната — целиком.
         self.on_tile_owner_changed(&room.coordinates);
-        self.on_room_built(player_id, room_index);
+        self.on_room_built_fog(player_id, room_index);
     }
 
     /// Порт `PlayerRoomControl.onBuild` в части `Keeper.dungeonHeartLocation`
@@ -3420,24 +3420,31 @@ impl World {
     /// владение наблюдателя, становится исследованным. Вызывается после
     /// смены владельца (захват комнаты, alterTerrain).
     pub fn on_tile_owner_changed(&mut self, points: &[crate::navigation::Point]) {
+        let Some(viewer_id) = self.fog.as_ref().map(fog::FogOfWar::viewer_id) else {
+            return;
+        };
+        // Владение снимается до `fog.as_mut()`: иначе чтение тайлов
+        // конфликтует с заимствованием `self.fog`.
+        let owned: Vec<(u16, u16)> = points
+            .iter()
+            .copied()
+            .filter(|&(x, y)| {
+                self.tile(x, y)
+                    .is_some_and(|tile| tile.owner_id == viewer_id)
+            })
+            .collect();
         let Some(fog) = self.fog.as_mut() else {
             return;
         };
-        let viewer_id = fog.viewer_id();
-        for &(x, y) in points {
-            if self
-                .tile(x, y)
-                .is_some_and(|tile| tile.owner_id == viewer_id)
-            {
-                fog.explore(i32::from(x), i32::from(y));
-            }
+        for (x, y) in owned {
+            fog.explore(i32::from(x), i32::from(y));
         }
     }
 
     /// Порт `FogOfWarController.onRoomBuilt`: особые комнаты (`_3_BY_3`,
     /// `_3_BY_3_ROTATED`, `_5_BY_5_ROTATED`) наблюдателя раскрываются
     /// целиком сразу.
-    pub fn on_room_built(&mut self, owner_id: u8, room_index: u32) {
+    pub fn on_room_built_fog(&mut self, owner_id: u8, room_index: u32) {
         let Some(fog) = self.fog.as_mut() else {
             return;
         };
@@ -3447,7 +3454,11 @@ impl World {
         let Some(room) = self.rooms.get(room_index as usize) else {
             return;
         };
-        let Some(definition) = self.rooms_by_terrain_id.as_ref().and_then(|rooms| rooms.get(&room.terrain_id)) else {
+        let Some(definition) = self
+            .hand_catalog
+            .room_defs_by_terrain
+            .get(&room.terrain_id)
+        else {
             return;
         };
         if matches!(
