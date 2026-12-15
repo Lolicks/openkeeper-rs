@@ -265,12 +265,18 @@ impl World {
         self.tick_hauling();
         // SacrificeController: жертвы, брошенные в бассейн Храма.
         self.tick_sacrifice(kwd);
+        // GameLoopManager: SpecialIdleEffectSystem идёт после HaulingSystem
+        // и до TrapSystem (GameLoopManager.java:192-193).
+        self.tick_special_idle(kwd);
         self.assign_diggers(kwd, unemployed, time, rng);
         // GameLoopManager: TrapSystem и ShotSystem после TaskManager;
         // FreezeSystem — между ними.
         self.tick_traps(kwd, time);
         self.tick_freeze(time);
         self.tick_shots(kwd, tpf);
+        // GameLoopManager: OnFireSystem после ShotSystem и перед TaskManager
+        // (GameLoopManager.java:197-199).
+        self.tick_on_fire(kwd, rng);
         // Порт `FogOfWarController.processTick`: обновление из наблюдателей.
         self.update_fog_of_war(kwd, tpf);
     }
