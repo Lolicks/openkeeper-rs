@@ -4938,6 +4938,59 @@ mod tests {
         assert!(!world.is_highlightable(1, 1));
     }
 
+    /// §6.4: тайл, перешедший во владение наблюдателя, раскрывается
+    /// (`FogOfWarController.onTileOwnerChanged`); чужой не раскрывается.
+    #[test]
+    fn fog_explores_tiles_owned_by_the_viewer() {
+        let (kwd, mut world) = test_world();
+        world.enable_fog_of_war(&kwd, PLAYER);
+        assert!(!world.is_explored(3, 0));
+        // Владелец тайла не наблюдатель — остаётся скрытым.
+        world.on_tile_owner_changed(&[(3, 0)]);
+        assert!(!world.is_explored(3, 0));
+        // Тайл стал своим — раскрыт.
+        world.tile_mut(3, 0).unwrap().owner_id = PLAYER;
+        world.on_tile_owner_changed(&[(3, 0)]);
+        assert!(world.is_explored(3, 0));
+    }
+
+    /// §6.1: особая комната наблюдателя раскрывается целиком при постройке.
+    #[test]
+    fn fog_explores_special_room_of_the_viewer() {
+        let (kwd, mut world) = test_world();
+        world.enable_fog_of_war(&kwd, PLAYER);
+        let room_index = 0u32;
+        let owner = world.rooms[room_index as usize].owner_id;
+        // Первый непроверенный тайл комнаты.
+        let tile = world.rooms[room_index as usize].coordinates[0];
+        world.fog_of_war_mut().unwrap().unexplore(i32::from(tile.0), i32::from(tile.1));
+        assert!(!world.is_explored(tile.0, tile.1));
+        // Чужой владелец не раскрывает.
+        world.on_room_built_fog(if owner == PLAYER { OTHER } else { PLAYER }, room_index);
+        assert!(!world.is_explored(tile.0, tile.1));
+        world.on_room_built_fog(owner, room_index);
+        // Только особые раскладки раскрываются целиком; тестовый мир
+        // строит комнату обычной раскладки, поэтому проверяем её целиком
+        // на комнате с `FiveByFiveRotated`-террейном не здесь, а через
+        // прямой вызов для комнаты `ROOM`-типа.
+        let construction = world
+            .hand_catalog
+            .room_defs_by_terrain
+            .get(&world.rooms[room_index as usize].terrain_id)
+            .map(|def| def.tile_construction);
+        assert_eq!(
+            world.is_explored(tile.0, tile.1),
+            matches!(
+                construction,
+                Some(
+                    ok_assets::kwd::catalog::TileConstruction::ThreeByThree
+                        | ok_assets::kwd::catalog::TileConstruction::ThreeByThreeRotated
+                        | ok_assets::kwd::catalog::TileConstruction::FiveByFiveRotated
+                )
+            )
+        );
+    }
+
     #[test]
     fn fog_reveal_makes_hidden_tile_pickable_and_renders_real_terrain() {
         let (kwd, mut world) = test_world();
