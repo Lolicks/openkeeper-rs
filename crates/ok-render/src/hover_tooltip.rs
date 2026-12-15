@@ -285,7 +285,7 @@ fn creature_tooltip(
         .with(TextParameter::CreatureEfficiency, creature.efficiency.to_string());
     // `EntityTextParser` (родитель `CreatureTextParser`): здоровье и золото.
     if let Some(health) = creature.health {
-        replacer = replacer.with(TextParameter::HealthPercentage, health_percent(health));
+        replacer = replacer.with(TextParameter::HealthPercentage, health_percent(health).to_string());
     }
     replacer = replacer.with(TextParameter::EntityGold, creature.gold.to_string());
     Some(parse_text(&template, &mut replacer))
@@ -356,7 +356,7 @@ fn door_tooltip(
             texts.get(if door.locked { 2516 } else { 2515 }).unwrap_or(""),
         );
     if let Some(health) = door.health {
-        replacer = replacer.with(TextParameter::HealthPercentage, health_percent(health));
+        replacer = replacer.with(TextParameter::HealthPercentage, health_percent(health).to_string());
     }
     Some(parse_text(&template, &mut replacer))
 }
@@ -412,7 +412,8 @@ fn trap_tooltip(
             health_percent(ok_game::movement::Health {
                 current: trap.health,
                 maximum: trap.max_health,
-            }),
+            })
+            .to_string(),
         );
     }
     Some(parse_text(&template, &mut replacer))
