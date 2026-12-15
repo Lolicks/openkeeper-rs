@@ -48,9 +48,6 @@ pub struct Modulator {
     pulse_elapsed_seconds: f32,
     pulse_dip_ticks: i32,
     pulse_minimum_scale: i32,
-    /// Текущий цвет источника после `updatePresentation`
-    /// (`LightSource.colour`); `None` пока пульсация не считалась.
-    presented: Option<[i32; 3]>,
 }
 
 impl Modulator {
@@ -66,7 +63,6 @@ impl Modulator {
             pulse_elapsed_seconds: 0.0,
             pulse_dip_ticks: 0,
             pulse_minimum_scale: 0,
-            presented: None,
         }
     }
 
@@ -138,19 +134,6 @@ impl Modulator {
         for (i, value) in out.iter_mut().enumerate() {
             *value = (base[i] as f32 * scale).round() as i32;
         }
-        self.presented = Some(*out);
-    }
-
-    /// Текущий цвет источника, посчитанный последним `updatePresentation`;
-    /// `None`, пока пульсация ещё не считалась.
-    pub fn presented_color(&self) -> Option<[f32; 3]> {
-        self.presented.map(|[r, g, b]| {
-            [
-                r as f32 / COLOUR_SCALE,
-                g as f32 / COLOUR_SCALE,
-                b as f32 / COLOUR_SCALE,
-            ]
-        })
     }
 
     fn apply_pulse(&mut self, base: [i32; 3], out: &mut [i32; 3]) {
@@ -212,6 +195,80 @@ impl Modulator {
     }
 }
 
+/// Живое состояние источника (`LightSource` в Java): базовый и текущий цвет,
+/// модулятор и мерцание. Цвет хранится здесь, а не в `Modulator`, как в
+/// оригинале: `LightSource.colour` обновляют и `tick()`, и
+/// `updatePresentation(tpf)`.
+#[derive(Debug, Default)]
+pub struct LightSourceState {
+    base_colour: [i32; 3],
+    colour: [i32; 3],
+    modulator: Modulator,
+    flicker: Flicker,
+}
+
+impl LightSourceState {
+    /// Источник с базовым цветом `base` (целые каналы) и возможностью
+    /// мерцать.
+    pub fn new(base: [i32; 3], flicker_capable: bool) -> Self {
+        Self {
+            base_colour: base,
+            colour: base,
+            modulator: Modulator::new(),
+            flicker: Flicker::new(flicker_capable),
+        }
+    }
+
+    /// `setBaseColour`: переписать базовый цвет; без активного модулятора
+    /// текущий цвет меняется сразу.
+    pub fn set_base_colour(&mut self, base: [i32; 3]) {
+        self.base_colour = base;
+        if self.modulator.kind() == ModulatorType::None {
+            self.colour = base;
+        }
+    }
+
+    pub fn modulator_mut(&mut self) -> &mut Modulator {
+        &mut self.modulator
+    }
+
+    /// `applyCheapLighting`.
+    pub fn apply_cheap_lighting(&mut self, cheap: bool) {
+        self.flicker.apply_cheap_lighting(cheap);
+    }
+
+    /// `getEffectiveIntensity`: множитель мерцания (1.0, если не мерцает).
+    pub fn flicker_scale(&self) -> f32 {
+        self.flicker.scale()
+    }
+
+    /// `flickerStep(random)`.
+    pub fn flicker_step(&mut self, random: &mut JavaRandom) {
+        self.flicker.step(random);
+    }
+
+    /// `tick()`: один такт симуляции, `modulator.apply(baseColour, colour)`.
+    pub fn tick(&mut self) {
+        self.modulator.apply(self.base_colour, &mut self.colour);
+    }
+
+    /// `updatePresentation(tpf)`: пульсация по времени кадра.
+    pub fn update_presentation(&mut self, tpf: f32) {
+        self.modulator
+            .update_presentation(tpf, self.base_colour, &mut self.colour);
+    }
+
+    /// Текущий цвет в единицах 0..1 (`getRed()/getGreen()/getBlue()`, делённые
+    /// на `COLOUR_SCALE`).
+    pub fn colour(&self) -> [f32; 3] {
+        [
+            self.colour[0] as f32 / COLOUR_SCALE,
+            self.colour[1] as f32 / COLOUR_SCALE,
+            self.colour[2] as f32 / COLOUR_SCALE,
+        ]
+    }
+}
+
 /// Мерцание источника (`LightSource.flickerScale`): случайное блуждание
 /// множителя интенсивности на часах `FLICKER_HZ`.
 #[derive(Debug)]
@@ -219,6 +276,16 @@ pub struct Flicker {
     capable: bool,
     flickers: bool,
     scale: f32,
+}
+
+impl Default for Flicker {
+    fn default() -> Self {
+        Self {
+            capable: false,
+            flickers: false,
+            scale: 1.0,
+        }
+    }
 }
 
 impl Flicker {
@@ -283,24 +350,21 @@ mod tests {
     }
 
     /// Таймерная пульсация держит полный цвет и в конце периода кратко
-    /// затемняется; посчитанный цвет запоминается для чтения источником.
+    /// затемняется; текущий цвет источника читается из `LightSourceState`.
     #[test]
     fn timed_pulse_dims_at_the_end_of_the_period() {
-        let mut modulator = Modulator::new();
+        let mut source = LightSourceState::new([200, 100, 50], false);
         // Период 30 тактов = 1 с, затухание 6 тактов = 0.2 с, минимум 0.5.
-        modulator.pulse_timed(30, 6, 0.5);
-        let base = [200, 100, 50];
-        let mut out = [0; 3];
+        source.modulator_mut().pulse_timed(30, 6, 0.5);
         // Середина периода: полная яркость.
-        modulator.update_presentation(0.4, base, &mut out);
-        assert_eq!(out, base);
+        source.update_presentation(0.4);
+        assert_eq!(source.colour(), [200.0 / 255.0, 100.0 / 255.0, 50.0 / 255.0]);
         // Половина затухания: ровно половина яркости.
-        modulator.update_presentation(0.5, base, &mut out);
-        assert_eq!(out, [100, 50, 25]);
-        assert_eq!(modulator.presented_color(), Some([100.0 / 255.0, 50.0 / 255.0, 25.0 / 255.0]));
+        source.update_presentation(0.5);
+        assert_eq!(source.colour(), [100.0 / 255.0, 50.0 / 255.0, 25.0 / 255.0]);
         // Конец затухания: снова полная яркость.
-        modulator.update_presentation(0.1, base, &mut out);
-        assert_eq!(out, base);
+        source.update_presentation(0.1);
+        assert_eq!(source.colour(), [200.0 / 255.0, 100.0 / 255.0, 50.0 / 255.0]);
     }
 
     /// Затухание идёт от полного цвета к нулю и снимается; после снятия

@@ -1152,6 +1152,9 @@ const DEFAULT_TORCH_HEIGHT_FALLBACK: f32 = 1.5;
 const PORTAL_LIGHT_RADIUS_TILES: f32 = 1.4;
 const PORTAL_LIGHT_INTENSITY: f32 = 2.0;
 const PORTAL_LIGHT_RGB: [u32; 3] = [255, 33, 26];
+/// `LightConstants.OBJECT_LIGHTS_PULSE`: чтит ли объектный свет
+/// PULSE/FLICKER (у Сердца Подземелья свечение постоянное).
+const OBJECT_LIGHTS_PULSE: bool = true;
 /// `LightConstants.PORTAL_LIGHT_PULSE_SECONDS`/`PORTAL_LIGHT_DIP_SECONDS`/
 /// `PORTAL_LIGHT_MIN_BRIGHTNESS`: таймер пульсации света портала.
 const PORTAL_LIGHT_PULSE_SECONDS: f32 = 2.5;
@@ -1199,7 +1202,11 @@ struct LightState {
     /// Мерцание факелов в порядке `torch::build`.
     torches: Vec<crate::light_modulator::Flicker>,
     /// Пульсация света порталов по номеру комнаты.
-    portals: HashMap<u32, crate::light_modulator::Modulator>,
+    portals: HashMap<u32, crate::light_modulator::LightSourceState>,
+    /// Свет существ (`THING`): цвет, PULSE-модулятор и мерцание.
+    creatures: HashMap<ok_game::world::WorldCreatureId, crate::light_modulator::LightSourceState>,
+    /// Свет объектов (`THING`), по объекту.
+    objects: HashMap<ok_game::world::WorldObjectId, crate::light_modulator::LightSourceState>,
     /// Общий поток случайности мерцания (`LightModulators.random`) —
     /// никогда не пересекается с потоком симуляции.
     flicker_random: ok_game::navigation::JavaRandom,
@@ -1215,6 +1222,8 @@ impl Default for LightState {
         Self {
             torches: Vec::new(),
             portals: HashMap::new(),
+            creatures: HashMap::new(),
+            objects: HashMap::new(),
             flicker_random: ok_game::navigation::JavaRandom::new(0),
             cheap_lighting: false,
             tick_accumulator: 0.0,
@@ -1224,17 +1233,24 @@ impl Default for LightState {
 }
 
 impl LightState {
+    /// Все живые источники разом: порталы, существа и объекты (`tick()`
+    /// и `updatePresentation(tpf)` в Java применяются к каждому источнику).
+    fn thing_sources(&mut self) -> impl Iterator<Item = &mut crate::light_modulator::LightSourceState> {
+        self.portals
+            .values_mut()
+            .chain(self.creatures.values_mut())
+            .chain(self.objects.values_mut())
+    }
+
     /// `LightModulators.update(tpf)`: такты симуляции для пульсации и
     /// 10 Гц шагов мерцания, затем представление пульсации по времени кадра.
     fn update(&mut self, dt: f32) {
-        let base = portal_light_base();
         self.tick_accumulator += dt;
         let tick_interval = 1.0 / crate::light_modulator::SIMULATION_TICKS_PER_SECOND;
         while self.tick_accumulator >= tick_interval {
             self.tick_accumulator -= tick_interval;
-            for modulator in self.portals.values_mut() {
-                let mut out = base;
-                modulator.apply(base, &mut out);
+            for source in self.thing_sources() {
+                source.tick();
             }
         }
         self.flicker_accumulator += dt;
@@ -1243,43 +1259,56 @@ impl LightState {
             self.flicker_accumulator -= flicker_interval;
             let Self {
                 torches,
+                portals,
+                creatures,
+                objects,
                 flicker_random,
                 ..
             } = self;
             for flicker in torches {
                 flicker.step(flicker_random);
             }
+            for source in portals
+                .values_mut()
+                .chain(creatures.values_mut())
+                .chain(objects.values_mut())
+            {
+                source.flicker_step(flicker_random);
+            }
         }
         // `LightSource.updatePresentation(tpf)`: пульсация по времени кадра.
-        for modulator in self.portals.values_mut() {
-            let mut out = base;
-            modulator.update_presentation(dt, base, &mut out);
+        for source in self.thing_sources() {
+            source.update_presentation(dt);
         }
     }
 
-    /// Синхронизировать пульсирующие света порталов с комнатами индексов
-    /// `rooms`: недостающие создаются (`addPortalLight`), лишние снимаются
+    /// Синхронизировать свет порталов с комнатами индексов `rooms`:
+    /// недостающие создаются (`addPortalLight`), лишние снимаются
     /// (`removeRoomLight`).
     fn sync_portals(&mut self, rooms: impl Iterator<Item = u32>) {
         let rooms: std::collections::HashSet<u32> = rooms.collect();
         self.portals.retain(|index, _| rooms.contains(index));
         for index in rooms {
             self.portals.entry(index).or_insert_with(|| {
-                let mut modulator = crate::light_modulator::Modulator::new();
+                let mut source = crate::light_modulator::LightSourceState::new(
+                    portal_light_base(),
+                    false,
+                );
                 let period = (PORTAL_LIGHT_PULSE_SECONDS
                     * crate::light_modulator::SIMULATION_TICKS_PER_SECOND)
                     .round() as i32;
                 let dip = (PORTAL_LIGHT_DIP_SECONDS
                     * crate::light_modulator::SIMULATION_TICKS_PER_SECOND)
                     .round() as i32;
-                modulator.pulse_timed(period, dip, PORTAL_LIGHT_MIN_BRIGHTNESS);
-                modulator
+                source
+                    .modulator_mut()
+                    .pulse_timed(period, dip, PORTAL_LIGHT_MIN_BRIGHTNESS);
+                source
             });
         }
     }
 
-    /// Синхронизировать число мерцаний с факелами и включить/выключить их
-    /// по настройке дешёвого освещения.
+    /// Синхронизировать мерцание факелов.
     fn sync(&mut self, torch_count: usize, cheap_lighting: bool) {
         self.torches
             .resize_with(torch_count, || crate::light_modulator::Flicker::new(true));
@@ -1692,9 +1721,9 @@ fn light_player_color(player_id: u8) -> [u32; 3] {
     COLORS.get(player_id as usize).copied().unwrap_or(COLORS[1])
 }
 
-/// Цвет thing-light: over-bright биты + `PLAYER_COLOURED`.
+/// Цвет thing-light в целых каналах: over-bright биты + `PLAYER_COLOURED`.
 /// `None` — света нет (`LightConstants.isLightEnabled`: цвет нулевой).
-fn thing_light_color(light: &Light, owner_id: u8, apply_player_colour: bool) -> Option<[f32; 3]> {
+fn thing_light_channels(light: &Light, owner_id: u8, apply_player_colour: bool) -> Option<[i32; 3]> {
     let color = light.color;
     if color.red == 0 && color.green == 0 && color.blue == 0 {
         return None;
@@ -1723,11 +1752,14 @@ fn thing_light_color(light: &Light, owner_id: u8, apply_player_colour: bool) -> 
             *channel = PLAYER_COLOURED_MIN.max(*channel * player_channel / 255);
         }
     }
-    Some([
-        unit_channel(rgb[0]),
-        unit_channel(rgb[1]),
-        unit_channel(rgb[2]),
-    ])
+    Some([rgb[0] as i32, rgb[1] as i32, rgb[2] as i32])
+}
+
+/// Цвет thing-light: over-bright биты + `PLAYER_COLOURED`.
+/// `None` — света нет (`LightConstants.isLightEnabled`: цвет нулевой).
+fn thing_light_color(light: &Light, owner_id: u8, apply_player_colour: bool) -> Option<[f32; 3]> {
+    thing_light_channels(light, owner_id, apply_player_colour)
+        .map(|rgb| [unit_channel(rgb[0] as u32), unit_channel(rgb[1] as u32), unit_channel(rgb[2] as u32)])
 }
 
 /// Радиус thing-light: `fileRadius * 2/3`, не больше `MAX_LIGHT_RADIUS_TILES`;
@@ -2086,12 +2118,14 @@ fn collect_modulated_lights(
         let color = state
             .portals
             .get(&(room_index as u32))
-            .and_then(|modulator| modulator.presented_color())
-            .unwrap_or([
-                unit_channel(PORTAL_LIGHT_RGB[0]),
-                unit_channel(PORTAL_LIGHT_RGB[1]),
-                unit_channel(PORTAL_LIGHT_RGB[2]),
-            ]);
+            .map_or(
+                [
+                    unit_channel(PORTAL_LIGHT_RGB[0]),
+                    unit_channel(PORTAL_LIGHT_RGB[1]),
+                    unit_channel(PORTAL_LIGHT_RGB[2]),
+                ],
+                |source| source.colour(),
+            );
         sources.push(LightSource {
             position: [x as f32, 0.49, y as f32],
             color,
@@ -2105,18 +2139,48 @@ fn collect_modulated_lights(
 }
 
 /// Источники от сущностей: объекты и существа (порт `applyThingLight`).
-fn collect_entity_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSource> {
+/// `state` хранит их цвет, PULSE-модуляторы и мерцание; `cheap_lighting`
+/// (настройка `CHEAP_LIGHTING`) гасит мерцание.
+fn collect_entity_lights(
+    world: &ok_game::World,
+    kwd: &KwdFile,
+    state: &mut LightState,
+    cheap_lighting: bool,
+) -> Vec<LightSource> {
     let mut sources = Vec::new();
 
+    // Живые источники существуют ровно у видимых сущностей с ненулевым
+    // светом (`thingLights.put/remove` в `applyThingLight`).
+    let mut live_objects = std::collections::HashSet::new();
+    let mut live_creatures = std::collections::HashSet::new();
+
     if let Some(objects) = &kwd.objects {
-        for (_, object) in world.visible_objects() {
+        for (id, object) in world.visible_objects() {
             let Some(definition) = objects.get(&object.object_id) else {
                 continue;
             };
             let light = definition.light;
-            let Some(color) = thing_light_color(&light, object.owner_id, true) else {
+            let Some(base) = thing_light_channels(&light, object.owner_id, true) else {
                 continue;
             };
+            live_objects.insert(id);
+            // Объектный свет чтит PULSE/FLICKER только при
+            // `LightConstants.OBJECT_LIGHTS_PULSE`.
+            let entry = state.objects.entry(id).or_insert_with(|| {
+                let mut source = crate::light_modulator::LightSourceState::new(
+                    base,
+                    OBJECT_LIGHTS_PULSE && light.flags & light_flag::FLICKER != 0,
+                );
+                if OBJECT_LIGHTS_PULSE && light.flags & light_flag::PULSE != 0 {
+                    source.modulator_mut().pulse();
+                }
+                source.apply_cheap_lighting(cheap_lighting);
+                source
+            });
+            entry.set_base_colour(base);
+            entry.apply_cheap_lighting(cheap_lighting);
+            let colour = entry.colour();
+            let scale = entry.flicker_scale();
             let player_coloured = is_player_coloured(&light, true);
             let offset = to_jme_offset(light.pos);
             sources.push(LightSource {
@@ -2125,8 +2189,8 @@ fn collect_entity_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
                     object.position[1] + offset[1],
                     object.position[2] + offset[2],
                 ],
-                color,
-                intensity: OBJECT_LIGHT_INTENSITY,
+                color: colour,
+                intensity: OBJECT_LIGHT_INTENSITY * scale,
                 radius: thing_light_radius(&light, player_coloured),
                 flags: 0,
             });
@@ -2134,14 +2198,30 @@ fn collect_entity_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
     }
 
     if let Some(creatures) = &kwd.creatures {
-        for (_, creature) in world.visible_creatures() {
+        for (id, creature) in world.visible_creatures() {
             let Some(definition) = creatures.get(&creature.creature_id) else {
                 continue;
             };
             let light = definition.light;
-            let Some(color) = thing_light_color(&light, creature.owner_id, true) else {
+            let Some(base) = thing_light_channels(&light, creature.owner_id, true) else {
                 continue;
             };
+            live_creatures.insert(id);
+            let entry = state.creatures.entry(id).or_insert_with(|| {
+                let mut source = crate::light_modulator::LightSourceState::new(
+                    base,
+                    light.flags & light_flag::FLICKER != 0,
+                );
+                if light.flags & light_flag::PULSE != 0 {
+                    source.modulator_mut().pulse();
+                }
+                source.apply_cheap_lighting(cheap_lighting);
+                source
+            });
+            entry.set_base_colour(base);
+            entry.apply_cheap_lighting(cheap_lighting);
+            let colour = entry.colour();
+            let scale = entry.flicker_scale();
             let player_coloured = is_player_coloured(&light, true);
             let offset = to_jme_offset(light.pos);
             let position = creature.position();
@@ -2151,13 +2231,16 @@ fn collect_entity_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
                     position[1] + offset[1],
                     position[2] + offset[2],
                 ],
-                color,
-                intensity: CREATURE_LIGHT_INTENSITY,
+                color: colour,
+                intensity: CREATURE_LIGHT_INTENSITY * scale,
                 radius: thing_light_radius(&light, player_coloured),
                 flags: 0,
             });
         }
     }
+
+    state.objects.retain(|id, _| live_objects.contains(id));
+    state.creatures.retain(|id, _| live_creatures.contains(id));
 
     sources
 }
@@ -4443,9 +4526,20 @@ pub(crate) fn build_frontend_scene(
     let static_sources = collect_static_lights(world, kwd);
     let static_lights = LightField::new(static_sources.clone());
     let mut baked_sources = static_sources;
-    baked_sources.extend(collect_entity_lights(world, kwd));
+    let mut light_state = LightState::default();
+    baked_sources.extend(collect_entity_lights(
+        world,
+        kwd,
+        &mut light_state,
+        false,
+    ));
     let baked_lights = LightField::new(baked_sources);
-    let dynamic_lights = LightField::new(collect_entity_lights(world, kwd));
+    let dynamic_lights = LightField::new(collect_entity_lights(
+        world,
+        kwd,
+        &mut light_state,
+        false,
+    ));
     let deformer = build_deformer(world, kwd);
     let creature_views = CreatureViews::default();
     let effects = EffectSystem::new(EffectCatalog::from_kwd(kwd));
@@ -5987,7 +6081,12 @@ impl App {
                 let static_sources = collect_static_lights(world, &self.kwd);
                 self.static_lights = LightField::new(static_sources.clone());
                 let mut baked_sources = static_sources;
-                baked_sources.extend(collect_entity_lights(world, &self.kwd));
+                baked_sources.extend(collect_entity_lights(
+                    world,
+                    &self.kwd,
+                    &mut self.light_state,
+                    self.light_state.cheap_lighting,
+                ));
                 self.baked_lights = LightField::new(baked_sources);
                 // U22/R27: поле деформации пересобирается вместе со статикой.
                 self.deformer = Some(build_deformer(world, &self.kwd));
@@ -6025,7 +6124,12 @@ impl App {
             }
             // Текущие источники сущностей (двигаются каждый кадр) плюс
             // курсорный свет (`updateCursorLight` вызывается каждый кадр).
-            let mut dynamic_sources = collect_entity_lights(world, &self.kwd);
+            let mut dynamic_sources = collect_entity_lights(
+                world,
+                &self.kwd,
+                &mut self.light_state,
+                self.light_state.cheap_lighting,
+            );
             // Мерцающие факелы и пульсирующие порталы пересчитываются каждый
             // кадр, поэтому живут в динамике, а не в статической запечке.
             dynamic_sources.extend(collect_modulated_lights(
