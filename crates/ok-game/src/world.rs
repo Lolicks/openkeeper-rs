@@ -2975,6 +2975,8 @@ impl World {
                 }
             }
             self.mark_dirty(kwd, x, y);
+            // `MapController.notifyTileChange` -> `onTileOwnerChanged`.
+            self.on_tile_owner_changed(&[(x, y)]);
         }
     }
 
@@ -3045,6 +3047,8 @@ impl World {
         }
         self.tile_mut(x, y).unwrap().owner_id = player_id;
         self.mark_dirty(kwd, x, y);
+        // `MapController.notifyTileChange` -> `onTileOwnerChanged`.
+        self.on_tile_owner_changed(&[(x, y)]);
     }
 
     /// Порт `damageRoom`: урон делится по всем тайлам комнаты.
