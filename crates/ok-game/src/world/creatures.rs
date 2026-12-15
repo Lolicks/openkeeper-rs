@@ -2077,6 +2077,14 @@ impl World {
         let stun = self.creatures[index].stun_duration;
         if fall_type == FallType::Dropped && stun > 0.0 {
             self.creatures[index].fall_recovery = Some(self.fall_recovery_seconds(kwd, index));
+            // `updateDazedEffect`: звёзды над головой оглушённого при
+            // приземлении (эффект 101), один раз на приземление.
+            let position = self.creatures[index].pose.position;
+            self.emit_generated_effect(
+                101,
+                [position[0], FLOOR_HEIGHT, position[1]],
+                0.0,
+            );
             return;
         }
         let creature = &mut self.creatures[index];
