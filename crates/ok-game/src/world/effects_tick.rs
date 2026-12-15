@@ -394,10 +394,10 @@ mod tests {
         assert!(world.take_generated_effects().is_empty());
     }
 
-    /// Подключение в `tick_keeper_ai`: даже без компьютерных хранителей
-    /// такт эффектов отрабатывает (система вызывается безусловно).
+    /// Слоты OnFireSystem и SpecialIdleEffectSystem: такт эффектов
+    /// отрабатывает без компьютерных хранителей (вызывается безусловно).
     #[test]
-    fn keeper_ai_tick_also_ticks_fire_and_special_effects() {
+    fn fire_and_special_effects_tick_on_their_slots() {
         let (kwd, mut world) = effects_world(3, vec![1, 1, 4]);
         let creature = world.push_test_creature([0.0, 0.0], PLAYER, false, false);
         world.creatures[creature.0].on_fire = Some(10.0);
@@ -409,7 +409,8 @@ mod tests {
         world.logic_tick = 0;
 
         let mut rng = JavaRandom::new(7);
-        world.tick_keeper_ai(&kwd, &mut rng);
+        world.tick_on_fire(&kwd, &mut rng);
+        world.tick_special_idle(&kwd);
         let effects = world.take_generated_effects();
 
         assert_eq!(

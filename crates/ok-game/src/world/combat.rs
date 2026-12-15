@@ -2039,7 +2039,7 @@ mod tests {
 
         // Через 10 секунд заклинание кончается (время такта растёт до систем).
         world.advance_logic_time(10.0);
-        world.tick_slap(&kwd, 10.0);
+        world.tick_turncoat();
         assert!(world.creature(us).unwrap().turncoat().is_none());
         assert!(world.is_enemy(&kwd, us, sensed));
     }
@@ -2052,7 +2052,7 @@ mod tests {
         assert!(world.turncoat_creature(us, 4, 100.0));
 
         world.creatures[us.0].condition = crate::world::CreatureCondition::Unconscious;
-        world.tick_slap(&kwd, 1.0 / 30.0);
+        world.tick_turncoat();
 
         assert!(world.creature(us).unwrap().turncoat().is_none());
         assert_eq!(world.creature_side_id(us), 3);

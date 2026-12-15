@@ -689,7 +689,7 @@ mod tests {
         // Нокаут: `HealthSystem` ставит `Unconscious` уже после
         // `TurncoatSystem`, поэтому сброс произойдёт на следующем такте.
         world.creatures[id.0].condition = CreatureCondition::Unconscious;
-        world.tick_slap(&kwd, 1.0 / f32::from(TICKS_PER_SEC));
+        world.tick_turncoat();
 
         assert!(world.creatures[id.0].turncoat().is_none());
         assert_eq!(world.creature_side_id(id), PLAYER);
