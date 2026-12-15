@@ -26,6 +26,7 @@ use crate::d3d9;
 use crate::d3d9::CursorDraw;
 use crate::deform::{self, DeformPins, Deformer, TileShape};
 use crate::disco_view::DiscoView;
+use crate::map_tile_effects::MapTileEffectTracker;
 use crate::effects::{EffectCatalog, EffectSystem, NEUTRAL_PLAYER_ID};
 use crate::game_sound::GameSoundPlayer;
 use crate::hover_tooltip::{self, MainTexts};
@@ -759,6 +760,8 @@ struct App {
     /// `MapHoverHint` тумана: сколько секунд курсор на неисследованном тайле
     /// (через 1.5 с рядом с рукой появляется текст 348).
     fog_hint_elapsed: f32,
+    /// `MapTileEffectTracker`: переходы тайлов для одноразовых эффектов.
+    tile_effects: Option<MapTileEffectTracker>,
     /// Отладочный режим (`Main.isDebug`, `OK_DEBUG`): консоль F11.
     debug: bool,
     /// Консоль читов (F11, `ConsoleState`).
@@ -6586,6 +6589,9 @@ impl ApplicationHandler for App {
                 // игрока с начальным раскрытием уровня.
                 if let Some(world) = &mut self.world {
                     world.enable_fog_of_war(&self.kwd, LOCAL_PLAYER);
+                    // Снимок тайлов: загрузка не повторяет захваты комнат
+                    // (`MapTileEffectTracker`).
+                    self.tile_effects = Some(MapTileEffectTracker::new(world));
                 }
 
                 if let Some(world) = &self.world {
@@ -8253,6 +8259,7 @@ impl App {
 
         let mut logic_advanced = false;
         let mut tiles_changed = false;
+        let mut dirty_tiles: Vec<(u16, u16)> = Vec::new();
         if let (Some(world), Some(simulation)) = (&mut self.world, &mut self.simulation) {
             // До следующего пакета тактов снимаем ожидание завершённого,
             // пропущенного или вытесненного пути. Обычный zoom не блокирует GUI.
@@ -8301,7 +8308,22 @@ impl App {
                     }
                 }
             }
-            tiles_changed = !world.drain_dirty_tiles().is_empty();
+            dirty_tiles = world.drain_dirty_tiles();
+            tiles_changed = !dirty_tiles.is_empty();
+        }
+
+        // `MapTileEffectTracker.update`: одноразовые эффекты переходов
+        // тайлов (постройка, разрушение, захват комнаты).
+        if let (Some(tracker), Some(world)) = (self.tile_effects.as_mut(), self.world.as_ref()) {
+            let effects = tracker.update(world, &self.kwd, &dirty_tiles);
+            for effect in effects {
+                self.effects.spawn(
+                    effect.effect_id,
+                    [f32::from(effect.x), FLOOR_HEIGHT, f32::from(effect.y)],
+                    i16::from(effect.owner_id),
+                    false,
+                );
+            }
         }
 
         // Триггерные события этого кадра (`PlayerService` у Java):
@@ -8849,6 +8871,7 @@ pub fn run(
         pause_menu: PauseMenu::default(),
         quit_requested: false,
         fog_hint_elapsed: 0.0,
+        tile_effects: None,
         debug: std::env::var_os("OK_DEBUG").is_some(),
         console: ok_game::cheat_console::ConsoleState::default(),
         cheat_typing: ok_game::cheat_console::CheatTyping::default(),
