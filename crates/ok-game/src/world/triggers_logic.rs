@@ -1798,8 +1798,8 @@ impl TriggerControl {
                     .find(|ap| u32::from(ap.id) == action_point_id)
                     .map(|ap| {
                         [
-                            f32::from(ap.start_x + ap.end_x) / 2.0,
-                            f32::from(ap.start_y + ap.end_y) / 2.0,
+                            (ap.start_x + ap.end_x) as f32 / 2.0,
+                            (ap.start_y + ap.end_y) as f32 / 2.0,
                         ]
                     })
                 else {
