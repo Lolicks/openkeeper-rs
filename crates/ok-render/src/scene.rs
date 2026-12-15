@@ -6644,6 +6644,11 @@ impl App {
 
         for door in world.doors() {
             let (x, y) = door.point;
+            // В тумане сущность не наводится: её spatial не попадает в
+            // вид игрока (`PlayerEntityViewState`).
+            if !world.is_visible(x, y) {
+                continue;
+            }
             let Some(id) = world
                 .doors_at(door.point)
                 .find_map(|(id, candidate)| std::ptr::eq(candidate, door).then_some(id))
@@ -6659,6 +6664,9 @@ impl App {
 
         for (index, trap) in world.traps().iter().enumerate() {
             let Some((x, y)) = trap.point else { continue };
+            if trap.removed || !world.is_visible(x, y) {
+                continue;
+            }
             let center = [f32::from(x), FLOOR_HEIGHT + 0.15, f32::from(y)];
             let half = [0.5, 0.15, 0.5];
             let min = [center[0] - half[0], center[1] - half[1], center[2] - half[2]];
