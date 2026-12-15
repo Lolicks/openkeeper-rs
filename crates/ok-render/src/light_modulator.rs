@@ -1,0 +1,292 @@
+//! Порт `Modulator` и мерцания `LightSource`/`LightModulators`: временная
+//! поправка цвета источника света (пульсация портала, затухание/вспышка,
+//! случайное мерцание факелов).
+//!
+//! Оригинал: Copyright (C) 2014-2026 OpenKeeper, GPL-3.0-or-later.
+
+use ok_game::navigation::JavaRandom;
+
+/// `LightConstants.MAX_COLOUR`.
+pub const MAX_COLOUR: i32 = 256;
+/// `LightConstants.SIMULATION_TICKS_PER_SECOND`.
+pub const SIMULATION_TICKS_PER_SECOND: f32 = 30.0;
+/// `LightConstants.FLICKER_HZ`.
+pub const FLICKER_HZ: f32 = 10.0;
+/// `LightConstants.FLICKER_STEP`.
+pub const FLICKER_STEP: f32 = 0.15;
+/// `LightConstants.FLICKER_MIN`/`FLICKER_MAX`.
+pub const FLICKER_MIN: f32 = 0.75;
+pub const FLICKER_MAX: f32 = 1.25;
+
+const PULSE_STEP: i32 = 10;
+const PULSE_MIN_PHASE: i32 = 10;
+const PULSE_MAX_PHASE: i32 = 250;
+const PULSE_PHASE_RANGE: i32 = 256;
+
+/// `Modulator.Type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModulatorType {
+    #[default]
+    None,
+    Pulse,
+    FadeIn,
+    FadeOut,
+    Flash,
+}
+
+/// Порт `Modulator`: множитель/замена цвета источника.
+#[derive(Debug, Clone, Default)]
+pub struct Modulator {
+    kind: ModulatorType,
+    duration: i32,
+    counter: i32,
+    phase: i32,
+    rising: bool,
+    pulse_period_ticks: i32,
+    pulse_elapsed_seconds: f32,
+    pulse_dip_ticks: i32,
+    pulse_minimum_scale: i32,
+}
+
+impl Modulator {
+    /// Новый модулятор без эффекта (`phase = PULSE_MIN_PHASE`).
+    pub fn new() -> Self {
+        Self {
+            kind: ModulatorType::None,
+            duration: 0,
+            counter: 0,
+            phase: PULSE_MIN_PHASE,
+            rising: true,
+            pulse_period_ticks: 0,
+            pulse_elapsed_seconds: 0.0,
+            pulse_dip_ticks: 0,
+            pulse_minimum_scale: 0,
+        }
+    }
+
+    pub fn kind(&self) -> ModulatorType {
+        self.kind
+    }
+
+    /// `pulse()`: бесконечная пульсация яркости.
+    pub fn pulse(&mut self) {
+        self.kind = ModulatorType::Pulse;
+        self.pulse_period_ticks = 0;
+        self.phase = PULSE_MIN_PHASE;
+        self.rising = true;
+    }
+
+    /// `pulse(periodTicks, dipTicks, minimumBrightness)`: ровный свет, затем
+    /// короткое затухание и восстановление в конце периода.
+    pub fn pulse_timed(&mut self, period_ticks: i32, dip_ticks: i32, minimum_brightness: f32) {
+        self.kind = ModulatorType::Pulse;
+        self.pulse_period_ticks = period_ticks.max(2);
+        self.pulse_elapsed_seconds = 0.0;
+        self.pulse_dip_ticks = dip_ticks.clamp(2, self.pulse_period_ticks);
+        self.pulse_minimum_scale =
+            (minimum_brightness.clamp(0.0, 1.0) * PULSE_PHASE_RANGE as f32).round() as i32;
+    }
+
+    pub fn fade_in(&mut self, ticks: i32) {
+        self.kind = ModulatorType::FadeIn;
+        self.duration = ticks.max(0);
+        self.counter = 0;
+    }
+
+    pub fn fade_out(&mut self, ticks: i32) {
+        self.kind = ModulatorType::FadeOut;
+        self.duration = ticks.max(0);
+        self.counter = self.duration;
+    }
+
+    /// `flash(ticks)`: в течение `ticks / 2` вверх, затем вниз.
+    pub fn flash(&mut self, ticks: i32) {
+        self.kind = ModulatorType::Flash;
+        self.duration = (ticks / 2).max(0);
+        self.counter = 0;
+    }
+
+    /// `apply(base, out)`: один такт симуляции, цвет `[r, g, b]`.
+    pub fn apply(&mut self, base: [i32; 3], out: &mut [i32; 3]) {
+        match self.kind {
+            ModulatorType::Pulse => self.apply_pulse(base, out),
+            ModulatorType::FadeIn | ModulatorType::Flash => self.apply_fade_in(base, out),
+            ModulatorType::FadeOut => self.apply_fade_out(base, out),
+            ModulatorType::None => *out = base,
+        }
+    }
+
+    /// `updatePresentation(tpf)`: пульсация с заданным периодом идёт по
+    /// времени кадра, независимо от тактов.
+    pub fn update_presentation(&mut self, tpf: f32, base: [i32; 3], out: &mut [i32; 3]) {
+        if self.kind != ModulatorType::Pulse || self.pulse_period_ticks <= 0 {
+            return;
+        }
+        let period = self.pulse_period_ticks as f32 / SIMULATION_TICKS_PER_SECOND;
+        let dip = self.pulse_dip_ticks as f32 / SIMULATION_TICKS_PER_SECOND;
+        self.pulse_elapsed_seconds = (self.pulse_elapsed_seconds + tpf) % period;
+        let progress = (self.pulse_elapsed_seconds - (period - dip)).max(0.0) / dip;
+        let amount = (1.0 - (2.0 * std::f32::consts::PI * progress).cos()) * 0.5;
+        let scale =
+            1.0 - (1.0 - self.pulse_minimum_scale as f32 / PULSE_PHASE_RANGE as f32) * amount;
+        for (i, value) in out.iter_mut().enumerate() {
+            *value = (base[i] as f32 * scale).round() as i32;
+        }
+    }
+
+    fn apply_pulse(&mut self, base: [i32; 3], out: &mut [i32; 3]) {
+        if self.pulse_period_ticks > 0 {
+            return;
+        }
+        // Пульсация только усиливает базовый цвет (до ~двух раз).
+        let scale = PULSE_PHASE_RANGE + self.phase;
+        for (i, value) in out.iter_mut().enumerate() {
+            *value = (base[i] * scale / PULSE_PHASE_RANGE).min(MAX_COLOUR);
+        }
+        // Отражение от границ вместо зажима: ровный 48-тактовый период.
+        let mut raw = self.phase + if self.rising { PULSE_STEP } else { -PULSE_STEP };
+        if raw > PULSE_MAX_PHASE {
+            raw = PULSE_MAX_PHASE - (raw - PULSE_MAX_PHASE);
+            self.rising = false;
+        } else if raw < PULSE_MIN_PHASE {
+            raw = PULSE_MIN_PHASE + (PULSE_MIN_PHASE - raw);
+            self.rising = true;
+        }
+        self.phase = raw;
+    }
+
+    fn apply_fade_in(&mut self, base: [i32; 3], out: &mut [i32; 3]) {
+        if self.duration <= 0 {
+            *out = base;
+            self.kind = ModulatorType::None;
+            return;
+        }
+        self.scale_colour(base, out);
+        if self.counter < self.duration {
+            self.counter += 1;
+        } else if self.kind == ModulatorType::Flash {
+            self.kind = ModulatorType::FadeOut;
+            self.counter = self.duration;
+        } else {
+            self.kind = ModulatorType::None;
+        }
+    }
+
+    fn apply_fade_out(&mut self, base: [i32; 3], out: &mut [i32; 3]) {
+        if self.duration <= 0 {
+            *out = [0; 3];
+            self.kind = ModulatorType::None;
+            return;
+        }
+        self.scale_colour(base, out);
+        if self.counter > 0 {
+            self.counter -= 1;
+        } else {
+            self.kind = ModulatorType::None;
+        }
+    }
+
+    fn scale_colour(&self, base: [i32; 3], out: &mut [i32; 3]) {
+        for (i, value) in out.iter_mut().enumerate() {
+            *value = base[i] * self.counter / self.duration;
+        }
+    }
+}
+
+/// Мерцание источника (`LightSource.flickerScale`): случайное блуждание
+/// множителя интенсивности на часах `FLICKER_HZ`.
+#[derive(Debug, Clone)]
+pub struct Flicker {
+    capable: bool,
+    flickers: bool,
+    scale: f32,
+    rng: JavaRandom,
+}
+
+impl Flicker {
+    pub fn new(capable: bool) -> Self {
+        Self {
+            capable,
+            flickers: capable,
+            scale: 1.0,
+            // Свой поток случайности, не общий с симуляцией.
+            rng: JavaRandom::new(0),
+        }
+    }
+
+    /// `applyCheapLighting`: дешёвое освещение выключает мерцание.
+    pub fn apply_cheap_lighting(&mut self, cheap: bool) {
+        self.flickers = self.capable && !cheap;
+    }
+
+    pub fn is_flickering(&self) -> bool {
+        self.flickers
+    }
+
+    /// Множитель интенсивности (`getEffectiveIntensity`).
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// `flickerStep(random)`: один шаг случайного блуждания.
+    pub fn step(&mut self) {
+        if !self.flickers {
+            return;
+        }
+        self.scale += (self.rng.next_float() * 2.0 - 1.0) * FLICKER_STEP;
+        self.scale = self.scale.clamp(FLICKER_MIN, FLICKER_MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Пульсация усиливает цвет и ходит в диапазоне фаз.
+    #[test]
+    fn pulse_brightens_then_returns() {
+        let mut modulator = Modulator::new();
+        modulator.pulse();
+        let mut out = [0; 3];
+        modulator.apply([100, 100, 100], &mut out);
+        assert!(out[0] > 100);
+        assert!(out[0] <= MAX_COLOUR);
+        // За 48 тактов фаза возвращается к началу.
+        for _ in 0..48 {
+            modulator.apply([100, 100, 100], &mut out);
+        }
+        assert_eq!(modulator.phase, PULSE_MIN_PHASE);
+        assert!(modulator.rising);
+    }
+
+    /// Затухание идёт от полного цвета к нулю и снимается.
+    #[test]
+    fn fade_out_ends_at_zero() {
+        let mut modulator = Modulator::new();
+        modulator.fade_out(4);
+        let mut out = [0; 3];
+        modulator.apply([100, 100, 100], &mut out);
+        assert_eq!(out, [100, 100, 100]);
+        for _ in 0..5 {
+            modulator.apply([100, 100, 100], &mut out);
+        }
+        assert_eq!(out, [0, 0, 0]);
+        assert_eq!(modulator.kind(), ModulatorType::None);
+    }
+
+    /// Мерцание ограничено пределами, дешёвое освещение его гасит.
+    #[test]
+    fn flicker_is_bounded_and_cheap_lighting_stops_it() {
+        let mut flicker = Flicker::new(true);
+        assert!(flicker.is_flickering());
+        for _ in 0..1000 {
+            flicker.step();
+            assert!((FLICKER_MIN..=FLICKER_MAX).contains(&flicker.scale()));
+        }
+        flicker.apply_cheap_lighting(true);
+        assert!(!flicker.is_flickering());
+        let frozen = flicker.scale();
+        flicker.step();
+        assert_eq!(flicker.scale(), frozen);
+    }
+}
