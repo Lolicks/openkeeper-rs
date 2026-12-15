@@ -8329,6 +8329,20 @@ impl App {
         for event in &frame_events {
             self.disco_view
                 .handle_event(&self.kwd, self.audio.as_ref(), event);
+            // `PlayerMapViewState.onCasinoEvent`: эффекты джекпота (91) и
+            // фейерверка (320) на позиции события (джекпот на полу,
+            // фейерверк на высоте тайла).
+            let (effect, height) = match event.event_type {
+                GameEventType::CasinoJackpot => (91, FLOOR_HEIGHT),
+                GameEventType::CasinoFireworks => (320, 1.0),
+                _ => continue,
+            };
+            if let Some(position) = event.position {
+                // `effectManager.load(worldNode, ...)` без проверки тумана:
+                // эффект ставится в мир как есть.
+                self.effects
+                    .spawn(effect, [position[0], height, position[2]], 0, false);
+            }
         }
         // `SoundEngine.getListener`: тайл камеры (точка взгляда на полу,
         // если камера смотрит вниз), округление `WorldUtils.vectorToPoint`.
