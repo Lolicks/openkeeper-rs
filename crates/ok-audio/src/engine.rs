@@ -24,14 +24,16 @@ const REPLY_TIMEOUT: Duration = Duration::from_millis(500);
 /// Ссылка на максимальную слышимость группы для позиционного звука.
 const QMIXER_MIN_MAX: f32 = 2.1;
 /// `AudioSpec`: refDistance = 1, rolloffFactor = 0.5.
-const REF_DISTANCE: f32 = 1.0;
-const ROLLOFF: f32 = 0.5;
+pub(crate) const REF_DISTANCE: f32 = 1.0;
+pub(crate) const ROLLOFF: f32 = 0.5;
 
 enum Command {
     Play {
         category: Arc<str>,
         event: u32,
         pos: Option<Position>,
+        /// Свойство для выбора группы по property-ссылкам (-1 — не задано).
+        property: i32,
         reply: SyncSender<SoundHandle>,
     },
     Speech {
@@ -62,6 +64,11 @@ enum Command {
         reply: SyncSender<SoundHandle>,
     },
     Stop(SoundHandle),
+    /// Переместить звучащий голос (`SoundVoice.setPosition`).
+    Move {
+        handle: SoundHandle,
+        pos: Position,
+    },
     StopAll(Arc<str>),
     /// Громкость одного голоса 0..100 (`SoundVoice.setVolume`).
     SetVoiceVolume { handle: SoundHandle, volume: i32 },
@@ -69,6 +76,15 @@ enum Command {
     IsPlaying {
         handle: SoundHandle,
         reply: SyncSender<bool>,
+    },
+    /// Есть ли свободный голос сверх одного.
+    CanTakeExtraVoice {
+        reply: SyncSender<bool>,
+    },
+    /// Громкость группы голоса.
+    GroupVolumeMax {
+        handle: SoundHandle,
+        reply: SyncSender<Option<u32>>,
     },
     SetListener(Position),
     SetVolumes(Volumes),
@@ -84,22 +100,27 @@ pub struct AudioEngine {
     /// Общий бюджет шагов (3 за 200 мс) на всех существ.
     footsteps: Mutex<FootstepThrottle>,
     footstep_clock: Instant,
+    /// Каталог звуков: нужен клиенту (`AmbienceDriver`), чтобы узнать,
+    /// какие события есть у категории, прежде чем её запускать.
+    bank: Arc<SoundBank>,
 }
 
 impl AudioEngine {
     /// Открывает `dk2_root`, звуковой архив и устройство 44100 Гц, стерео.
     pub fn new(dk2_root: impl AsRef<Path>) -> Result<Self, AudioError> {
-        let bank = SoundBank::open(dk2_root)?;
+        let bank = Arc::new(SoundBank::open(dk2_root)?);
         let backend = AudioBackend::start()?;
         let (tx, rx) = mpsc::channel();
+        let thread_bank = Arc::clone(&bank);
         let thread = thread::Builder::new()
             .name("ok-audio".to_string())
-            .spawn(move || EngineState::new(bank, backend).run(rx))?;
+            .spawn(move || EngineState::new(thread_bank, backend).run(rx))?;
         Ok(Self {
             tx,
             thread: Some(thread),
             footsteps: Mutex::new(FootstepThrottle::default()),
             footstep_clock: Instant::now(),
+            bank,
         })
     }
 
@@ -109,8 +130,32 @@ impl AudioEngine {
             category: Arc::from(category),
             event,
             pos,
+            property: -1,
             reply,
         })
+    }
+
+    /// Играет событие с выбором группы по property-ссылкам (`SoundEngine.play`
+    /// с ненулевым свойством): ambience подстраивается под интенсивность музыки.
+    pub fn play_with_property(
+        &self,
+        category: &str,
+        event: u32,
+        pos: Option<Position>,
+        property: i32,
+    ) -> SoundHandle {
+        self.request(|reply| Command::Play {
+            category: Arc::from(category),
+            event,
+            pos,
+            property,
+            reply,
+        })
+    }
+
+    /// Двигает звучащий голос (`SoundVoice.setPosition`).
+    pub fn move_voice(&self, handle: SoundHandle, pos: Position) {
+        let _ = self.tx.send(Command::Move { handle, pos });
     }
 
     /// Играет речь по id события (`SPEECH`-категория).
@@ -200,6 +245,56 @@ impl AudioEngine {
         });
     }
 
+    /// Есть ли свободный голос сверх одного (`AmbienceBeds.Bed`: второй
+    /// слой кровати — роскошь, `MAX_VOICES - active > 1`).
+    pub fn can_take_extra_voice(&self) -> bool {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(Command::CanTakeExtraVoice { reply: reply_tx })
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx.recv_timeout(REPLY_TIMEOUT).unwrap_or(false)
+    }
+
+    /// Громкость группы звучащего голоса по шкале 0..100 (`SoundVoice
+    /// .getGroup().getVolumeMax`), пока голос жив.
+    pub fn voice_group_volume_max(&self, handle: SoundHandle) -> Option<u32> {
+        if handle.is_none() {
+            return None;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(Command::GroupVolumeMax {
+                handle,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        reply_rx.recv_timeout(REPLY_TIMEOUT).flatten()
+    }
+
+    /// Длительность клипа события в мс (`0` — неизвестна): для планирования
+    /// следующего клипа слоя.
+    pub fn clip_duration_ms(&self, category: &str, event: u32) -> u64 {
+        let Some(clip) = self.bank.resolve(category, event, -1) else {
+            return 0;
+        };
+        let Ok(pcm) = decoder::decode_clip(&clip.to_sdt_clip()) else {
+            return 0;
+        };
+        if pcm.rate == 0 {
+            return 0;
+        }
+        // Стерео: два сэмпла на кадр, 1000 мс в секунде.
+        (pcm.frames() as u64 * 1000) / u64::from(pcm.rate)
+    }
+
     /// Останавливает все голоса категории `category`.
     pub fn stop_all(&self, category: &str) {
         let _ = self.tx.send(Command::StopAll(Arc::from(category)));
@@ -247,6 +342,12 @@ impl AudioEngine {
         let _ = self.tx.send(Command::SetPaused(paused));
     }
 
+    /// Категория звуков по имени (`SoundManager.loadCategory`), если она
+    /// есть в каталоге установки.
+    pub fn category(&self, name: &str) -> Option<Arc<SoundCategory>> {
+        self.bank.category(name)
+    }
+
     fn request(&self, command: impl FnOnce(SyncSender<SoundHandle>) -> Command) -> SoundHandle {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if self.tx.send(command(reply_tx)).is_err() {
@@ -278,7 +379,7 @@ struct MusicPlayback {
 }
 
 struct EngineState {
-    bank: SoundBank,
+    bank: Arc<SoundBank>,
     mixer: Mixer,
     backend: AudioBackend,
     /// Активные голоса и их категория (для `stop_all`).
@@ -289,8 +390,51 @@ struct EngineState {
     music_intensity: i32,
 }
 
+thread_local! {
+    /// `SoundRng.random`: в Java это статический `java.util.Random` на весь
+    /// процесс, поэтому один поток на поток.
+    static SOUND_RNG: std::cell::RefCell<JavaRandom> =
+        std::cell::RefCell::new(JavaRandom::new(0));
+}
+
+/// `java.util.Random` (48-битный LCG): нужен для общего потока `SoundRng`.
+struct JavaRandom(u64);
+
+impl JavaRandom {
+    const MULTIPLIER: u64 = 0x5DEECE66D;
+    const MASK: u64 = (1 << 48) - 1;
+
+    fn new(seed: i64) -> Self {
+        Self((seed as u64 ^ Self::MULTIPLIER) & Self::MASK)
+    }
+
+    fn next(&mut self, bits: u32) -> u32 {
+        self.0 = self.0.wrapping_mul(Self::MULTIPLIER).wrapping_add(11) & Self::MASK;
+        (self.0 >> (48 - bits)) as u32
+    }
+
+    fn next_int(&mut self, bound: u32) -> u32 {
+        assert!(bound > 0);
+        if bound.is_power_of_two() {
+            return ((u64::from(bound) * u64::from(self.next(31))) >> 31) as u32;
+        }
+        loop {
+            let bits = self.next(31);
+            let value = bits % bound;
+            if bits - value + (bound - 1) <= i32::MAX as u32 {
+                return value;
+            }
+        }
+    }
+}
+
+/// `SoundRng.nextInt(bound)` на общем потоке звука.
+pub(crate) fn sound_rng_next_int(bound: u32) -> u32 {
+    SOUND_RNG.with(|rng| rng.borrow_mut().next_int(bound))
+}
+
 impl EngineState {
-    fn new(bank: SoundBank, backend: AudioBackend) -> Self {
+    fn new(bank: Arc<SoundBank>, backend: AudioBackend) -> Self {
         Self {
             bank,
             mixer: Mixer::new(Volumes::default()),
@@ -337,12 +481,13 @@ impl EngineState {
                 category,
                 event,
                 pos,
+                property,
                 reply,
             } => {
                 if self.paused {
                     let _ = reply.send(SoundHandle::NONE);
                 } else {
-                    match self.bank.resolve(&category, event, -1) {
+                    match self.bank.resolve(&category, event, property) {
                         Some(clip) => {
                             self.start_clip(category, clip, pos, reply);
                         }
@@ -466,6 +611,9 @@ impl EngineState {
                     }
                 }
             }
+            Command::Move { handle, pos } => {
+                let _ = self.mixer.set_voice_position(handle, pos, self.listener);
+            }
             Command::Stop(handle) => {
                 self.mixer.stop(handle);
                 self.active.retain(|(active, _)| *active != handle);
@@ -487,6 +635,14 @@ impl EngineState {
                 if music {
                     self.music = None;
                 }
+            }
+            Command::CanTakeExtraVoice { reply } => {
+                // `SoundEngine.MAX_VOICES - engine.getActiveVoiceCount() > 1`.
+                let free = crate::mixer::MAX_VOICES.saturating_sub(self.mixer.active_voices());
+                let _ = reply.send(free > 1);
+            }
+            Command::GroupVolumeMax { handle, reply } => {
+                let _ = reply.send(self.mixer.voice_group_volume_max(handle));
             }
             Command::SetVoiceVolume { handle, volume } => {
                 self.mixer.set_voice_gain(handle, volume as f32 / 100.0);
@@ -557,6 +713,8 @@ impl EngineState {
             pan,
             looped: clip.looping,
             category: clip.category,
+            position: pos.filter(|_| clip.max_distance > 0.0),
+            max_distance: qmixer_maximum_in_tiles(clip.max_distance),
         })
     }
 

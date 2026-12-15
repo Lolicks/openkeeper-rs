@@ -753,6 +753,17 @@ struct App {
     light_state: LightState,
     /// Уровень музыки уровня (`MusicLevel` + `MusicLevelState`).
     music_level: ok_audio::music::MusicLevel,
+    /// Атмосфера уровня (`AmbienceDriver`): кровати комнат/местности,
+    /// one-shot atmos, треск факела.
+    ambience: Option<ok_audio::ambience::AmbienceDriver>,
+    /// Кэш скана 11x11 вокруг слушателя (`AmbienceState.scan`):
+    /// (тайл, время скана мс, категории тайлов, ближайший факел).
+    ambience_scan: Option<(
+        (i32, i32),
+        u64,
+        Vec<Option<String>>,
+        Option<Position>,
+    )>,
     /// Громкости каналов из настроек пользователя (`Main.applySoundSettings`).
     settings_volumes: Volumes,
     /// Время прошлого кадра (нужно пересборке сцены без аргумента `dt`).
@@ -6116,6 +6127,83 @@ impl App {
         audio.set_music_intensity(self.music_level.intensity());
     }
 
+    /// Порт `AmbienceState.update` + `AmbienceDriver`: сканирует 11x11 вокруг
+    /// слушателя не чаще раза в 250 мс (или после переезда), затем ведёт
+    /// атмосферные слои. Скан берёт только исследованные тайлы (`getExploredTerrain`).
+    fn update_ambience(&mut self, now_ms: u64, possessing: bool) {
+        let Some(audio) = self.audio.as_ref() else { return };
+        let Some(world) = self.world.as_ref() else { return };
+        let listener = if self.camera.dir[1] < -0.01 {
+            let [x, y] = self.camera.look_at_point();
+            Position::new(x, y)
+        } else {
+            Position::new(self.camera.eye[0], self.camera.eye[2])
+        };
+        let listener_tile = (listener.x.round() as i32, listener.y.round() as i32);
+        let stale = match &self.ambience_scan {
+            Some((tile, at, _, _)) => {
+                *tile != listener_tile || now_ms.wrapping_sub(*at) >= ok_audio::ambience::SCAN_INTERVAL_MS
+            }
+            None => true,
+        };
+        if stale {
+            let mut cells = Vec::with_capacity(ok_audio::ambience::GRID_SIZE * ok_audio::ambience::GRID_SIZE);
+            for dy in -ok_audio::ambience::GRID_RADIUS..=ok_audio::ambience::GRID_RADIUS {
+                for dx in -ok_audio::ambience::GRID_RADIUS..=ok_audio::ambience::GRID_RADIUS {
+                    let (x, y) = (listener_tile.0 + dx, listener_tile.1 + dy);
+                    let explored = u16::try_from(x)
+                        .ok()
+                        .zip(u16::try_from(y).ok())
+                        .is_some_and(|(x, y)| world.is_explored(x, y));
+                    let category = if !explored {
+                        None
+                    } else {
+                        world
+                            .render_terrain(&self.kwd, x as u16, y as u16)
+                            .map(|terrain| {
+                                let first_person = possessing
+                                    && !terrain.sound_category_first_person.is_empty();
+                                if first_person {
+                                    terrain.sound_category_first_person.clone()
+                                } else {
+                                    terrain.sound_category.clone()
+                                }
+                            })
+                    };
+                    cells.push(category);
+                }
+            }
+            // `findNearestTorch`: факелы в стенах, ищутся через пол под ними,
+            // в квадрате радиуса 1 вокруг слушателя.
+            let mut nearest: Option<Position> = None;
+            let mut nearest_distance = f32::MAX;
+            for dy in -ok_audio::ambience::TORCH_RADIUS..=ok_audio::ambience::TORCH_RADIUS {
+                for dx in -ok_audio::ambience::TORCH_RADIUS..=ok_audio::ambience::TORCH_RADIUS {
+                    let p = (listener_tile.0 + dx, listener_tile.1 + dy);
+                    let distance = ((dx * dx + dy * dy) as f32).sqrt();
+                    if distance < nearest_distance && torch::has_torch(world, &self.kwd, p) {
+                        nearest = Some(Position::new(p.0 as f32, p.1 as f32));
+                        nearest_distance = distance;
+                    }
+                }
+            }
+            self.ambience_scan = Some((listener_tile, now_ms, cells, nearest));
+        }
+        let Some((_, _, cells, nearest_torch)) = &self.ambience_scan else { return };
+        let nearest_torch = *nearest_torch;
+        let driver = self
+            .ambience
+            .get_or_insert_with(ok_audio::ambience::AmbienceDriver::new);
+        driver.update(
+            audio,
+            now_ms,
+            Some(cells.as_slice()),
+            listener,
+            nearest_torch,
+            self.music_level.intensity(),
+        );
+    }
+
     /// Порт `SoundState.startLevelBackground` и `AmbienceDriver`: фон уровня
     /// (`AMBIENCE` 0x155) и трек уровня из `MUSIC_TRACKS`, если он есть.
     fn start_level_audio(&mut self) {
@@ -8858,6 +8946,13 @@ impl App {
         self.update_audio_listener();
         // `SoundState.update` каждый кадр пересчитывает уровень музыки.
         self.update_music_level();
+        // `AmbienceState.update` каждый кадр после музыки: скан раз в 250 мс.
+        // `AmbienceState.isPauseable` — на паузе оригинальный AppState не
+        // обновляется.
+        if !paused {
+            let now_ms = (elapsed.as_secs_f64() * 1000.0) as u64;
+            self.update_ambience(now_ms, possessing);
+        }
 
         let mut logic_advanced = false;
         let mut tiles_changed = false;
@@ -9480,6 +9575,8 @@ pub fn run(
         disco_view: DiscoView::new(),
         light_state: LightState::default(),
         music_level: ok_audio::music::MusicLevel::new(),
+        ambience: None,
+        ambience_scan: None,
         last_dt: 0.0,
         workshop_cycler: WorkshopCameraCycler::default(),
         pause_menu: PauseMenu::default(),

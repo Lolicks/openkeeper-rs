@@ -8,8 +8,9 @@
 
 use std::sync::Arc;
 
+use crate::engine::{REF_DISTANCE, ROLLOFF};
 use crate::settings::Volumes;
-use crate::SoundHandle;
+use crate::{Position, SoundHandle};
 
 /// Частота выходного устройства.
 pub const SAMPLE_RATE: u32 = 44_100;
@@ -48,6 +49,11 @@ pub struct Voice {
     pub looped: bool,
     /// Канал громкости.
     pub category: MixCategory,
+    /// Позиция источника на карте (`None` — 2D-голос): нужна, чтобы
+    /// двигать голос вместе со слоем ambience.
+    pub position: Option<Position>,
+    /// Максимальная дистанция слышимости клипа в тайлах (для панорамы).
+    pub max_distance: f32,
 }
 
 impl Voice {
@@ -59,6 +65,8 @@ impl Voice {
             gain: 1.0,
             pan: 0.0,
             looped: false,
+            position: None,
+            max_distance: 1.0,
             category,
         }
     }
@@ -141,6 +149,36 @@ impl Mixer {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Двигает голос на карте (`SoundVoice.setPosition`): громкость и
+    /// панорама пересчитываются от нового расстояния, как при запуске.
+    pub fn set_voice_position(
+        &mut self,
+        handle: SoundHandle,
+        position: Position,
+        listener: Position,
+    ) -> bool {
+        match self.slot_mut(handle) {
+            Some(slot) => match slot.voice.as_mut() {
+                Some(voice) => {
+                    voice.position = Some(position);
+                    let distance = listener.distance(position);
+                    voice.gain = (REF_DISTANCE
+                        / (REF_DISTANCE
+                            + ROLLOFF * (distance.max(REF_DISTANCE) - REF_DISTANCE)))
+                        .clamp(0.0, 1.0);
+                    voice.pan = if voice.max_distance > 0.0 {
+                        ((position.x - listener.x) / voice.max_distance).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    true
+                }
+                None => false,
+            },
+            None => false,
         }
     }
 

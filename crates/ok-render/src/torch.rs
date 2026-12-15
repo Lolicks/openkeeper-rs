@@ -169,6 +169,43 @@ impl TorchPlacement {
     }
 }
 
+/// Порт `AmbienceState.hasTorch`: на полу `p` (не сплошном) есть стена-сосед с
+/// флагом `TORCH`; у комнаты должен быть свой ресурс факела.
+pub fn has_torch(world: &ok_game::World, kwd: &KwdFile, p: (i32, i32)) -> bool {
+    let (Ok(px), Ok(py)) = (u16::try_from(p.0), u16::try_from(p.1)) else {
+        return false;
+    };
+    let Some(floor) = world.render_terrain(kwd, px, py) else {
+        return false;
+    };
+    if floor.has_flag(terrain_flag::SOLID) {
+        return false;
+    }
+    let room = world
+        .tile(px, py)
+        .and_then(|tile| tile.room_id)
+        .and_then(|index| world.rooms.get(index as usize));
+    for direction in torch_directions(px, py, room, kwd) {
+        let (dx, dy) = direction.neighbour();
+        let Some(wall) = torch_terrain(kwd, world, i32::from(px) + dx, i32::from(py) + dy) else {
+            continue;
+        };
+        if !wall.has_flag(terrain_flag::TORCH) {
+            continue;
+        }
+        // У комнаты может не быть факелов.
+        if floor.has_flag(terrain_flag::ROOM) {
+            let room = kwd
+                .rooms_by_terrain_id
+                .as_ref()
+                .and_then(|rooms| rooms.get(&floor.terrain_id));
+            return room.is_some_and(|room| room.torch.is_some());
+        }
+        return true;
+    }
+    false
+}
+
 /// Порт `handleTorch`/`addTorch` для всех тайлов карты.
 pub fn build(world: &ok_game::World, kwd: &KwdFile) -> Vec<TorchPlacement> {
     // Тайл → инстанс комнаты (порт `roomCoordinates`).

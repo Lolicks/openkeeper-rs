@@ -17,6 +17,7 @@
 //! # }
 //! ```
 
+pub mod ambience;
 pub mod archive;
 pub mod backend;
 pub mod category;
