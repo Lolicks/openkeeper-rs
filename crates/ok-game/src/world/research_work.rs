@@ -215,9 +215,7 @@ impl World {
         triggers.tick(kwd, self, time, tpf);
         // GameLoopManager: KeeperAiSystem идёт после GameController и
         // перед CreatureSpawnSystem (строки 163-170 списка), до
-        // ManaCalculatorLogic и такта существ. Визуальные эффекты такта
-        // (`tick_on_fire`/`tick_special_idle` внутри `tick_keeper_ai`)
-        // едут вместе с вызовом — у них нет своего слота здесь.
+        // ManaCalculatorLogic и такта существ.
         self.tick_keeper_ai(kwd, rng);
         // GameLoopManager: CreatureSpawnSystem идёт перед ChickenSpawnSystem.
         self.tick_creature_spawn(kwd, rng);
