@@ -246,7 +246,13 @@ impl World {
         // EntityController.remove: removeFromRoomStrorage, затем removeEntity
         self.remove_chicken(food);
         self.objects[food.0] = None;
-        if matches!(self.creatures[id.0].ai_state, Some(AiState::Idle | AiState::Work)) {
+        // `EAT_INTERRUPTIBLE_STATES` Java: IDLE, WANDER, WORK, DANCING.
+        // Блуждание в порте — не отдельное состояние (пустое у `IDLE`),
+        // поэтому хватает IDLE/WORK/Dancing.
+        if matches!(
+            self.creatures[id.0].ai_state,
+            Some(AiState::Idle | AiState::Work | AiState::Dancing)
+        ) {
             self.change_state(kwd, id, def, AiState::Eating, time, rng);
         } else if !self.creatures[id.0].is_incapacitated() {
             self.sate(kwd, id, time);
