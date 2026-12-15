@@ -33,6 +33,7 @@ pub mod mesh_cache;
 pub mod messages;
 pub mod minimap;
 pub mod player_camera;
+pub mod possession_walk_cycle;
 pub mod room_action_effects;
 pub mod room_floor;
 pub mod room_wall;

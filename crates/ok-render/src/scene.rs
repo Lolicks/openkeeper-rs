@@ -33,6 +33,7 @@ use crate::hud_assets::{HudAction, HudAssets, HudUiState};
 use crate::mesh_cache::{MeshCache, MeshData, MeshGroup};
 use crate::messages::{LevelTexts, MessageBox, MessageType, SystemMessage, MESSAGE_LIFETIME_MS};
 use crate::player_camera::{camera_mode, CameraPreset, CameraSettings, PlayerCamera};
+use crate::possession_walk_cycle::PossessionWalkCycle;
 use crate::room_floor;
 use crate::room_wall;
 use crate::tex_cache::TextureCache;
@@ -190,6 +191,9 @@ const POSSESSION_MAX_DIR_Y: f32 = 0.8;
 /// среднему драгу камеры (`2 * 0.005`, см. `CursorMoved`); у Java
 /// `PossessionCamera.rotate` умножает значение оси на `ROTATION_SPEED = 5`.
 const POSSESSION_MOUSE_SCALE: f32 = 0.01;
+/// `PossessionCameraState.TURN_ROLL_DEGREES_PER_ANALOG`: крен камеры на
+/// единицу поворота при вселении.
+const POSSESSION_TURN_ROLL_DEGREES: f32 = 60.0;
 
 /// Направление движения вселённого существа на плоскости карты (x, z) —
 /// порт `PossessionCameraState.computeMovementDirection` через yaw:
@@ -405,6 +409,10 @@ enum TriggerCameraAnim {
 struct PossessionView {
     yaw: f32,
     pitch: f32,
+    /// Покачивание головы и крен (`PossessionWalkCycle`).
+    walk_cycle: PossessionWalkCycle,
+    /// Применённый к осям крен камеры в радианах (`appliedRoll`).
+    applied_roll: f32,
 }
 
 /// Вселённое существо локального хранителя: компонент движения есть, и
@@ -5855,7 +5863,7 @@ impl App {
 
     /// Вселение: вход/выход, подача движения в мир, камера в голове
     /// существа. Возвращает `true`, пока локальный хранитель вселился.
-    fn update_possession(&mut self) -> bool {
+    fn update_possession(&mut self, dt: f32) -> bool {
         let current = self
             .world
             .as_ref()
@@ -5876,12 +5884,33 @@ impl App {
             // Вход (Java сначала летит в существо `PossessionCameraControl`;
             // здесь вход мгновенный). Yaw — от текущего поворота существа.
             self.possession_target = Some(id);
-            let yaw = self
-                .world
-                .as_ref()
-                .and_then(|world| world.creature(id))
-                .map_or(0.0, |creature| creature.pose.rotation);
-            self.possession_view = Some(PossessionView { yaw, pitch: 0.0 });
+            let creature = self.world.as_ref().and_then(|world| world.creature(id));
+            let yaw = creature.map_or(0.0, |creature| creature.pose.rotation);
+            let walk_cycle = creature
+                .and_then(|creature| {
+                    self.kwd
+                        .creatures
+                        .as_ref()
+                        .and_then(|defs| defs.get(&creature.creature_id))
+                })
+                .map_or_else(
+                    || PossessionWalkCycle::new(1.0, 1.0, 1.0, false, false),
+                    |def| {
+                        PossessionWalkCycle::new(
+                            f32::from(def.first_person_walk_cycle_scale),
+                            def.first_person_waddle_scale,
+                            def.first_person_oscillate_scale,
+                            def.has_flag(creature_flag::CAN_FLY),
+                            def.has_flag(creature_flag::CAMERA_ROLLS_WHEN_TURNING),
+                        )
+                    },
+                );
+            self.possession_view = Some(PossessionView {
+                yaw,
+                pitch: 0.0,
+                walk_cycle,
+                applied_roll: 0.0,
+            });
             self.trigger_camera = None;
             self.widescreen = false;
             self.set_ceiling_visible(true);
@@ -5938,14 +5967,35 @@ impl App {
         if let Some(world) = &mut self.world {
             world.set_possessed_movement(id, direction, view.yaw, speed);
         }
+        // `PossessionCameraState.update`: часы походки идут при движении
+        // (или у летающих всегда), покачивание головы и крен камеры.
+        if let Some(view) = self.possession_view.as_mut() {
+            let moving = direction != [0.0, 0.0];
+            view.walk_cycle.update(dt, moving);
+        }
+        let Some(view) = self.possession_view else {
+            return true;
+        };
         // Камера в голове существа (`PossessionCameraState
-        // .updateCameraLocation`): глаз на высоте глаз, FOV 45°.
+        // .updateCameraLocation`): глаз на высоте глаз + покачивание, FOV 45°.
+        let moving_backward = key(KeyCode::KeyS) && !key(KeyCode::KeyW);
+        let bob = view.walk_cycle.bob_height(moving_backward);
         self.possession_last_position = [position[0], position[2]];
         let (left, up, dir) = possession_axes(view.yaw, view.pitch);
-        self.camera.eye = [position[0], position[1] + eye_height, position[2]];
+        self.camera.eye = [position[0], position[1] + eye_height + bob, position[2]];
+        // `PossessionCamera.setRoll`: крен ставится абсолютно, к осям
+        // применяется только разница с прошлым креном.
+        let roll = view.walk_cycle.roll_degrees().to_radians();
+        let delta = roll - view.applied_roll;
         self.camera.left = left;
         self.camera.up = up;
         self.camera.dir = dir;
+        if delta != 0.0 {
+            if let Some(view) = self.possession_view.as_mut() {
+                view.applied_roll = roll;
+            }
+            self.camera.roll_free(delta);
+        }
         self.camera.lens =
             (0.25f32.tan() * 2.0) / (45.0f32.to_radians() * 0.5).tan();
         true
@@ -6288,6 +6338,10 @@ impl ApplicationHandler for App {
                         let scale = POSSESSION_MOUSE_SCALE
                             * self.camera_settings.mouse_sensitivity;
                         view.yaw -= dx * scale;
+                        // `onAnalog CAMERA_VIEW_*`: крен при повороте,
+                        // `TURN_ROLL_DEGREES_PER_ANALOG` на единицу.
+                        view.walk_cycle
+                            .add_turn_roll(-dx * scale * POSSESSION_TURN_ROLL_DEGREES);
                         let pitch_delta = if self.camera_settings.mouse_invert {
                             dy * scale
                         } else {
@@ -7615,7 +7669,7 @@ impl App {
         // Вселение целиком заменяет камеру (`PossessionCameraState`), а
         // свип свипит сам (`Cinematic` отключает взаимодействие): пока
         // они активны, пользовательская камера молчит.
-        let possessing = self.update_possession();
+        let possessing = self.update_possession(dt);
         let cinematic = matches!(self.trigger_camera, Some(TriggerCameraAnim::Path { .. }));
         if !possessing && !cinematic {
             self.update_camera_input(dt);
