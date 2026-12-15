@@ -714,13 +714,8 @@ impl World {
         if policy == 0 {
             return false;
         }
-        let available = self
-            .keeper(player_id)
-            .and_then(|keeper| keeper.available_researchable(ResearchableType::Spell, SPELL_SIGHT_OF_EVIL))
-            .is_some_and(|entity| entity.is_discovered());
-        if !available {
-            return false;
-        }
+        // Как в Java: сначала бросаются тайл (x, y) и 100-бросок, затем
+        // проверки (порядок бросков важен для общего потока случайности).
         let tile = (
             rng.next_int(self.width as u32) as u16,
             rng.next_int(self.height as u32) as u16,
@@ -731,10 +726,19 @@ impl World {
             roll < SIGHT_OF_EVIL_RANDOM_PERCENTAGE
         } else {
             roll < SIGHT_OF_EVIL_ENEMY_LAND_PERCENTAGE
-                && i16::from(owner) >= 0
+                // `ownerId < Player.GOOD_PLAYER_ID` (0) отсекается: у
+                // нейтрального/неприсвоенного тайла владелец 0.
+                && i16::from(owner) >= crate::keeper::GOOD_PLAYER_ID
                 && self.keeper(player_id).is_some_and(|keeper| keeper.is_enemy(i16::from(owner)))
         };
         if !proceed {
+            return false;
+        }
+        let available = self
+            .keeper(player_id)
+            .and_then(|keeper| keeper.available_researchable(ResearchableType::Spell, SPELL_SIGHT_OF_EVIL))
+            .is_some_and(|entity| entity.is_discovered());
+        if !available {
             return false;
         }
         let mana_before = self.keeper(player_id).map_or(0, |keeper| keeper.mana());

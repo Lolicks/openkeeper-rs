@@ -8094,7 +8094,9 @@ impl App {
         // Режимы руки (`InteractionState.type`): заклинание творится кликом,
         // дверь и ловушка ставятся по валидному тайлу
         // (`onLeftMouseButtonPressed` в PlayerInteractionState).
-        if state == ElementState::Pressed {
+        // Java `onMouseButtonEvent` сначала выходит при курсоре над GUI или
+        // вне карты (731-735), и только потом разбирает режим руки.
+        if state == ElementState::Pressed && !self.cursor_on_gui() {
             match self.interaction_kind {
                 InteractionKind::Spell => {
                     self.cast_selected_keeper_spell();

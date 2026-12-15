@@ -32,10 +32,14 @@ use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::KwdFile;
 
 use super::events::{GameEvent, GameEventType, ThingFlag};
-use super::{World, WorldBannerId, WorldCreatureId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
+use super::{World, WorldBannerId, WorldCreatureId, NEUTRAL_PLAYER_ID};
 use crate::keeper::Keeper;
 use crate::movement::position_tile;
 use crate::navigation::Point;
+
+/// Высота точки каста: `WorldUtils.vector2fToVector3` кладёт её на
+/// `TILE_HEIGHT / 2` (тайл = 1), а не на пол.
+pub const SPELL_CAST_HEIGHT: f32 = 0.5;
 
 /// Почему `KeeperSpellCastValidator.isValidCast`/`isRecharged` отклонили каст.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,17 +245,32 @@ impl World {
         target: KeeperSpellTarget,
     ) -> Option<KeeperSpellCursorInfo> {
         let spell = Self::keeper_spell(kwd, spell_id)?;
-        let validation =
-            self.validate_keeper_spell_cast(kwd, player_id, spell_id, tile, target, None);
-        let mana_cost = match &validation {
-            Ok(check) => check.mana_cost,
-            Err(_) => self.keeper_spell_cost(kwd, player_id, spell),
+        let mana_cost = self.keeper_spell_cost(kwd, player_id, spell);
+        // `KeeperSpellCastValidator.isValidCast` = мана + правило местности +
+        // правило цели. Открытость заклинания НЕ проверяется (в отличие от
+        // настоящего каста), как и перезарядка.
+        let failure = if self
+            .keeper(player_id)
+            .is_none_or(|keeper| !check_player_mana(keeper, mana_cost))
+        {
+            Some(KeeperSpellCastFailure::NotEnoughMana)
+        } else if let Some(tile_state) = self.tile(tile.0, tile.1) {
+            let keeper = self.keeper(player_id)?;
+            if !check_cast_rule(kwd, tile_state, spell, keeper) {
+                Some(KeeperSpellCastFailure::CastRule)
+            } else if !check_target_rule(spell, keeper, target) {
+                Some(KeeperSpellCastFailure::TargetRule)
+            } else {
+                None
+            }
+        } else {
+            Some(KeeperSpellCastFailure::UnknownTile)
         };
         Some(KeeperSpellCursorInfo {
             icon: spell.gui_icon.clone().filter(|icon| !icon.is_null()),
-            castable: validation.is_ok(),
+            castable: failure.is_none(),
             mana_cost,
-            failure: validation.err(),
+            failure,
         })
     }
 
@@ -278,7 +297,7 @@ impl World {
             player_id,
             spell_id,
             tile,
-            [f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)],
+            [f32::from(tile.0), SPELL_CAST_HEIGHT, f32::from(tile.1)],
             target,
             now,
         )
@@ -286,7 +305,7 @@ impl World {
 
     /// `GameWorldController.castKeeperSpell` с дробной позицией каста
     /// (`Vector2f` курсора клиента в Java): `position` — плоские `[x, z]`
-    /// в тайловых единицах, выстрел стартует с `[x, FLOOR_HEIGHT, z]`.
+    /// в тайловых единицах, выстрел стартует с `[x, SPELL_CAST_HEIGHT, z]`.
     /// Тайл правил выводится округлением позиции. `false`, если каст
     /// отклонён (правила/мана/перезарядка/неизвестный выстрел).
     pub fn cast_keeper_spell_at_position(
@@ -306,7 +325,7 @@ impl World {
             player_id,
             spell_id,
             tile,
-            [position[0], FLOOR_HEIGHT, position[1]],
+            [position[0], SPELL_CAST_HEIGHT, position[1]],
             target,
             now,
         )
@@ -911,7 +930,7 @@ mod tests {
         assert_eq!(world.keeper(3).unwrap().mana(), 950);
         let events = world.take_game_events();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].position, Some([2.4, FLOOR_HEIGHT, 2.6]));
+        assert_eq!(events[0].position, Some([2.4, SPELL_CAST_HEIGHT, 2.6]));
         assert_eq!(events[0].tile, Some((2, 3)));
     }
 
