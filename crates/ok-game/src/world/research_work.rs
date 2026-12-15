@@ -162,10 +162,12 @@ impl World {
         rng: &mut JavaRandom,
         triggers: &mut crate::TriggerSystem,
     ) {
+        // Часы такта: `GameTimeController` тикает внутри `GameController`
+        // (позже большинства систем), но каждая система-наследник
+        // `GameTimeCounter` двигает свои часы в начале собственного такта, а
+        // эталонные трассы (.github/parity) подают системам время нового
+        // такта. Порядок здесь сверен с трассами и не меняется.
         self.advance_logic_time(tpf);
-        // GameWorldController.processRoomActions: заявки стройки/продажи
-        // игрока разбираются волнами раньше систем такта.
-        self.process_room_actions(kwd);
         // GameLoopManager: DecaySystem — первая система такта, за ней
         // WoodenBridgeDecaySystem (GameLoopManager.java:129-132).
         self.tick_decay(kwd);
@@ -211,6 +213,10 @@ impl World {
         // GameLoopManager: PlayerManufactureSystem идёт перед
         // CreatureSpawnSystem; заказы нужны существам в этом же такте.
         self.tick_manufacture(kwd, tpf);
+        // GameController.processTick: заявки стройки/продажи игрока
+        // разбираются волнами в слоте GameController, после
+        // PlayerManufactureSystem и до KeeperAiSystem.
+        self.process_room_actions(kwd);
         // GameController: условия видят состояние до ИИ, спавна и начисления маны.
         triggers.tick(kwd, self, time, tpf);
         // GameLoopManager: KeeperAiSystem идёт после GameController и
