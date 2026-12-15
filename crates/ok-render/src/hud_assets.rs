@@ -618,28 +618,48 @@ impl HudAssets {
 
 /// Отступ иконки вкладки в `CustomScroll` (`ICON_MARGIN`).
 const TAB_ICON_MARGIN: f32 = 4.0;
+/// Ширина иконки вкладки при пропорциях 64x64 до растяжения.
+const TAB_ICON_WIDTH: f32 = 64.0;
+
+/// Сколько рядов займут иконки (`CustomScroll.refreshLayout`): если все
+/// иконки в один ряд по полной высоте не влезают по ширине, рядов два
+/// (`maxRows`), иначе один.
+fn tab_rows(area: [f32; 4], count: usize) -> usize {
+    if count == 0 {
+        return 1;
+    }
+    // `oneRowWidth`: ширина иконки (64) * высота контента / высота иконки (64)
+    // плюс отступ на каждую.
+    let one_row_width = count as f32 * (area[3] + TAB_ICON_MARGIN);
+    if one_row_width > area[2] {
+        2
+    } else {
+        1
+    }
+}
+
 /// Высота иконки, растянутой на ряд: `content.getHeight() / rows.size()`.
-fn tab_row_height(area: [f32; 4]) -> f32 {
-    area[3] / 2.0
+fn tab_row_height(area: [f32; 4], count: usize) -> f32 {
+    area[3] / tab_rows(area, count) as f32
 }
 /// Сколько иконок помещается в ряд при растяжении по высоте ряда.
-fn tab_icons_per_row(area: [f32; 4]) -> usize {
-    let height = tab_row_height(area);
+fn tab_icons_per_row(area: [f32; 4], count: usize) -> usize {
+    let height = tab_row_height(area, count);
     let width = height; // квадратная иконка 64x64, пропорции сохранены
     ((area[2] / (width + TAB_ICON_MARGIN)).floor() as usize).max(1)
 }
 
 /// Индекс иконки под точкой: ряды заполняются по `CustomScroll` (не больше
-/// двух рядов, потом второй ряд).
+/// двух рядов).
 fn tab_item_index_at(area: [f32; 4], count: usize, x: f32, y: f32) -> Option<usize> {
     if x < area[0] || y < area[1] || x > area[0] + area[2] || y > area[1] + area[3] {
         return None;
     }
-    let per_row = tab_icons_per_row(area);
-    let rows = 2usize.min(count.div_ceil(per_row).max(1));
-    let row_height = tab_row_height(area);
+    let per_row = tab_icons_per_row(area, count);
+    let rows = tab_rows(area, count);
+    let row_height = tab_row_height(area, count);
     let row = (((y - area[1]) / row_height) as usize).min(rows - 1);
-    let column = ((x - area[0]) / (tab_row_height(area) + TAB_ICON_MARGIN)) as usize;
+    let column = ((x - area[0]) / (row_height + TAB_ICON_MARGIN)) as usize;
     let index = row * per_row + column;
     (index < count).then_some(index)
 }
@@ -653,11 +673,11 @@ fn draw_tab_items(
     available: &std::collections::HashSet<String>,
     hovered: Option<i16>,
 ) {
-    let per_row = tab_icons_per_row(area);
-    let height = tab_row_height(area);
+    let per_row = tab_icons_per_row(area, items.len());
+    let height = tab_row_height(area, items.len());
     for (index, item) in items.iter().enumerate() {
         let row = index / per_row;
-        if row >= 2 {
+        if row >= tab_rows(area, items.len()) {
             break;
         }
         let column = index % per_row;
