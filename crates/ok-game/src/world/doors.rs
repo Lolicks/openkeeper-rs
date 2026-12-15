@@ -884,7 +884,7 @@ mod tests {
     /// (`interactable`) и не недееспособная дверь (`Health` есть).
     #[test]
     fn toggle_lock_checks_owner_interaction_and_health() {
-        let (kwd, mut world, id) = door_world_with_creature(PLAYER, (0, 0));
+        let (_kwd, mut world, id) = door_world_with_creature(PLAYER, (0, 0));
         assert!(!world.toggle_door_lock(id, 4), "чужая дверь");
         assert!(!world.door(id).unwrap().locked);
 
