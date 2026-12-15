@@ -145,9 +145,11 @@ mod tests {
                 [
                     (
                         1,
+                        // Настоящие комнаты OWNABLE: иначе `World::new`
+                        // делает тайлы нейтральными.
                         terrain(
                             1,
-                            terrain_flag::ROOM,
+                            terrain_flag::ROOM | terrain_flag::OWNABLE,
                             2,
                             50,
                             3,
