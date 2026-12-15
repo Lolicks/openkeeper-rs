@@ -7774,11 +7774,16 @@ impl App {
             self.reaction = None;
         }
         let pointed = self.pointed_cursor_state();
-        let base_kind = cursor_kind(
-            self.hand.top().map(HandItem::in_hand_cursor),
-            pointed,
-            self.tagging,
-        );
+        // `isOnGui` в Java тоже даёт POINTER (`updateCursor:657-658`).
+        let base_kind = if self.cursor_on_gui() {
+            CursorKind::Pointer
+        } else {
+            cursor_kind(
+                self.hand.top().map(HandItem::in_hand_cursor),
+                pointed,
+                self.tagging,
+            )
+        };
         let kind = reaction.map_or(base_kind, |(kind, _)| kind);
         let cursor_time = reaction.map_or(t, |(_, started)| started.elapsed().as_secs_f32());
         // Автоскриншот без событий мыши: `pointer_position` ставит указатель
