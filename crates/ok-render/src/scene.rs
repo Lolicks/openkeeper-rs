@@ -120,6 +120,9 @@ const CURSOR_DIGIT_WIDTH: f32 = 48.0;
 const CURSOR_DIGIT_HEIGHT: f32 = 40.0;
 const CURSOR_GUI_WIDTH: f32 = 2560.0;
 const CURSOR_GUI_HEIGHT: f32 = 1920.0;
+/// `KeeperHandState.spellIconNode` в (90, -32) от курсора.
+const SPELL_ICON_OFFSET_X: f32 = 90.0;
+const SPELL_ICON_OFFSET_Y: f32 = 32.0;
 
 /// `CursorIcon.Icon.texture` для значка режима.
 fn cursor_icon_texture(icon: CursorIconKind) -> &'static str {
@@ -4636,6 +4639,74 @@ impl App {
         commands
     }
 
+    /// `KeeperHandState.setSpellIcon`: иконка выбранного заклинания рядом с
+    /// рукой (`spellIconNode` в (90, -32) от курсора) и `I-No_Go` поверх,
+    /// если каст невозможен.
+    fn spell_icon_commands(&self) -> Vec<ok_ui::DrawCommand> {
+        if self.interaction_kind != InteractionKind::Spell {
+            return Vec::new();
+        }
+        let Some(cursor) = self.pointer_position() else {
+            return Vec::new();
+        };
+        let Some(world) = self.world.as_ref() else {
+            return Vec::new();
+        };
+        let spell_id = i16::try_from(self.interaction_item).unwrap_or(0);
+        let tile = self
+            .to_world_point_at_cursor()
+            .and_then(|(x, y)| u16::try_from(x).ok().zip(u16::try_from(y).ok()));
+        let target = match self.hovered_entity() {
+            Some(HoverTarget::Creature(id)) => world
+                .creature(id)
+                .map(|creature| ok_game::world::KeeperSpellTarget {
+                    creature: true,
+                    owner_id: Some(i16::from(creature.control_id())),
+                    chicken: creature.ai_state() == Some(ok_game::world::AiState::Chicken),
+                    horny: self.kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id)).is_some_and(|def| {
+                        def.has_flag(ok_assets::kwd::creatures::creature_flag::IS_HORNY)
+                    }),
+                    tile: ok_game::movement::position_tile([creature.position()[0], creature.position()[2]]),
+                    creature_id: Some(id),
+                })
+                .unwrap_or(ok_game::world::KeeperSpellTarget::NONE),
+            _ => ok_game::world::KeeperSpellTarget::NONE,
+        };
+        let Some(info) = tile.and_then(|tile| {
+            world.keeper_spell_cursor(&self.kwd, LOCAL_PLAYER, spell_id, tile, target)
+        }) else {
+            return Vec::new();
+        };
+        // Текстура иконки: GuiIcon — запись EngineTextures.
+        let Some(icon) = &info.icon else {
+            return Vec::new();
+        };
+        let texture = format!("Textures/{}.png", icon.name.replace('\\', "/"));
+        let (x, y) = (
+            cursor.x as f32 + SPELL_ICON_OFFSET_X,
+            cursor.y as f32 - SPELL_ICON_OFFSET_Y - CURSOR_ICON_SIZE,
+        );
+        let mut commands = vec![ok_ui::DrawCommand {
+            rect: [x, y, CURSOR_ICON_SIZE, CURSOR_ICON_SIZE],
+            kind: ok_ui::DrawKind::Image {
+                texture,
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: 0xFFFF_FFFF,
+            },
+        }];
+        if !info.castable {
+            commands.push(ok_ui::DrawCommand {
+                rect: [x, y, CURSOR_ICON_SIZE, CURSOR_ICON_SIZE],
+                kind: ok_ui::DrawKind::Image {
+                    texture: "Textures/GUI/Cursors/I-No_Go.png".to_string(),
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: 0xFFFF_FFFF,
+                },
+            });
+        }
+        commands
+    }
+
     /// `isCursorOnGUI`: курсор над элементом HUD.
     fn cursor_on_gui(&self) -> bool {
         self.cursor.is_some_and(|cursor| {
@@ -8355,6 +8426,7 @@ impl App {
         if let (Some(commands), Some(window)) = (&mut ui_hud, &self.window) {
             let size = window.inner_size();
             commands.extend(self.cursor_icon_commands(size));
+            commands.extend(self.spell_icon_commands());
         }
         self.apply_trigger_hud_overlays(&mut ui_hud);
         // Меню паузы (`optionsMenu`) и консоль читов поверх HUD
