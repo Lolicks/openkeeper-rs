@@ -5333,7 +5333,12 @@ impl App {
         });
         let mut label_y = 70.0;
         for label in &self.pause_menu.labels {
-            let text = self.main_texts.get(label.text).unwrap_or_default().to_string();
+            let text = match label.text {
+                crate::pause_menu::LabelText::Id(id) => {
+                    self.main_texts.get(id).unwrap_or_default().to_string()
+                }
+                crate::pause_menu::LabelText::Literal(literal) => literal.to_string(),
+            };
             commands.push(ok_ui::DrawCommand {
                 rect: [20.0, label_y, width / 2.0 - 30.0, 18.0],
                 kind: ok_ui::DrawKind::Text {

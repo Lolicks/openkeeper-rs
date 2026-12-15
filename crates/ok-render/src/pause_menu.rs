@@ -96,14 +96,27 @@ pub struct PauseMenu {
     pub items: Vec<PauseMenuItem>,
     /// Текстовые метки (`buildTextLabel`): id строки и стиль.
     pub labels: Vec<PauseMenuLabel>,
+    /// Поле ввода имени сохранения (`TextFieldBuilder("saveGameName", "")`).
+    pub save_name: Option<String>,
+}
+
+/// Текст метки: строка бандла или буквальная строка (`NOT_IMPLEMENTED_TEXT`
+/// в Java не локализуется).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelText {
+    Id(u32),
+    Literal(&'static str),
 }
 
 /// Текстовая метка страницы.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PauseMenuLabel {
-    pub text: u32,
+    pub text: LabelText,
     pub style: LabelStyle,
 }
+
+/// `NOT_IMPLEMENTED_TEXT`: буквальная строка, не ключ бандла.
+pub const NOT_IMPLEMENTED_TEXT: &str = "Currently not implemented";
 
 /// Стили меток Java (`textGold`, `text`, `textNormal`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +133,7 @@ impl Default for PauseMenu {
             title: 94,
             items: Vec::new(),
             labels: Vec::new(),
+            save_name: None,
         }
     }
 }
@@ -180,19 +194,20 @@ impl PauseMenu {
             .continue_and_back(PauseMenuPage::Main)
     }
 
-    /// `buildLoadPage`/`buildSavePage`: списка сохранений пока нет
-    /// (`NOT_IMPLEMENTED_TEXT`).
+    /// `buildLoadPage`: списка сохранений пока нет (`NOT_IMPLEMENTED_TEXT`).
     pub fn load() -> Self {
         Self::page(PauseMenuPage::Load)
-            .label(1393, LabelStyle::Normal)
+            .literal_label(NOT_IMPLEMENTED_TEXT, LabelStyle::Normal)
             .continue_and_back(PauseMenuPage::Main)
     }
 
-    /// `buildSavePage`.
+    /// `buildSavePage`: метка, поле имени и «не реализовано».
     pub fn save() -> Self {
-        Self::page(PauseMenuPage::Save)
+        let mut menu = Self::page(PauseMenuPage::Save)
             .label(1393, LabelStyle::Normal)
-            .continue_and_back(PauseMenuPage::Main)
+            .literal_label(NOT_IMPLEMENTED_TEXT, LabelStyle::Normal);
+        menu.save_name = Some(String::new());
+        menu.continue_and_back(PauseMenuPage::Main)
     }
 
     /// `buildGraphicsPage`.
@@ -275,7 +290,7 @@ impl PauseMenu {
         let mut menu = Self::page(PauseMenuPage::Confirmation);
         menu.title = title;
         menu.labels.push(PauseMenuLabel {
-            text: 15,
+            text: LabelText::Id(15),
             style: LabelStyle::Normal,
         });
         menu = menu
@@ -286,7 +301,18 @@ impl PauseMenu {
     }
 
     fn label(mut self, text: u32, style: LabelStyle) -> Self {
-        self.labels.push(PauseMenuLabel { text, style });
+        self.labels.push(PauseMenuLabel {
+            text: LabelText::Id(text),
+            style,
+        });
+        self
+    }
+
+    fn literal_label(mut self, text: &'static str, style: LabelStyle) -> Self {
+        self.labels.push(PauseMenuLabel {
+            text: LabelText::Literal(text),
+            style,
+        });
         self
     }
 }
@@ -331,6 +357,6 @@ mod tests {
                 method: ConfirmMethod::QuitToMainMenu
             }
         );
-        assert_eq!(menu.labels[0].text, 15);
+        assert_eq!(menu.labels[0].text, LabelText::Id(15));
     }
 }
