@@ -397,7 +397,9 @@ impl World {
         let Some(weakest) = weakest else { return };
         let Some(portal) = portal else { return };
         if researchers >= RESEARCHERS_WANTED
-            || (self.ai_creatures(player_id).len() as i32) < self.ai_portal_capacity(player_id, kwd)
+            // `PlayerCreatureControl.getTypeCount()`: все живые существа
+            // хранителя, кроме бесов (не набор боя: оплата и прочее не важны).
+            || self.keeper_creature_count(kwd, player_id) < self.ai_portal_capacity(player_id, kwd)
             || self.ai_is_left_alone(weakest)
             || self.ai_is_helpless(weakest)
         {
