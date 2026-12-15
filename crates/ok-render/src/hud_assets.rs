@@ -17,9 +17,9 @@ use ok_assets::font::FontAsset;
 use ok_ui::{DrawCommand, DrawKind, UiDocument};
 
 use crate::hud::{
-    HudTab, HudValues, MAP_BUTTON_SIZE, TEX_MAP, TEX_MAP_QUERY, TEX_MAP_QUERY_SELECTED,
-    TEX_MENU, TEX_MENU_SELECTED, TEX_PAY_DAY, TEX_SELL, TEX_SELL_SELECTED, TEX_ZOOM,
-    TEX_ZOOM_SELECTED,
+    HudTab, HudValues, TooltipTarget, MAP_BUTTON_SIZE, TEX_MAP, TEX_MAP_QUERY,
+    TEX_MAP_QUERY_SELECTED, TEX_MENU, TEX_MENU_SELECTED, TEX_PAY_DAY, TEX_SELL, TEX_SELL_SELECTED,
+    TEX_ZOOM, TEX_ZOOM_SELECTED,
 };
 use crate::minimap::LIVE_TEXTURE_NAME;
 use crate::tex_cache::TextureCache;
@@ -458,6 +458,47 @@ impl HudAssets {
     /// [`HudAssets::commands`]); `None` — не HUD или fallback на старый HUD.
     pub fn hit(&self, x: f32, y: f32) -> Option<HudAction> {
         self.hit_with_items(x, y, None, HudTab::Creatures)
+    }
+
+    /// Цель подсказки под точкой (`onHover` в `GameHUD.xml`): кнопки
+    /// ресурсов верхней панели (у них нет `HudAction`, только эффекты) и
+    /// элементы с действием.
+    pub fn tooltip_target_at(&self, x: f32, y: f32) -> Option<TooltipTarget> {
+        let screen = self.document.screen("hud")?;
+        let contains = |id: &str| {
+            screen.rect(id).is_some_and(|rect| {
+                x >= rect[0]
+                    && y >= rect[1]
+                    && x <= rect[0] + rect[2]
+                    && y <= rect[1] + rect[3]
+            })
+        };
+        if contains("manaButton") {
+            return Some(TooltipTarget::Mana);
+        }
+        if contains("heartHint") {
+            return Some(TooltipTarget::Heart);
+        }
+        if contains("goldButton") {
+            return Some(TooltipTarget::Gold);
+        }
+        if contains("payDayHint") {
+            return Some(TooltipTarget::PayDay);
+        }
+        Some(match self.hit(x, y)? {
+            HudAction::PauseMenu => TooltipTarget::PauseMenu,
+            HudAction::Query => TooltipTarget::MapQuery,
+            HudAction::Sell => TooltipTarget::Sell,
+            HudAction::Zoom => TooltipTarget::Zoom,
+            HudAction::TogglePanel => TooltipTarget::TogglePanel,
+            HudAction::Objective => TooltipTarget::Objective,
+            HudAction::Tab(HudTab::Creatures) => TooltipTarget::TabCreature,
+            HudAction::Tab(HudTab::Rooms) => TooltipTarget::TabRoom,
+            HudAction::Tab(HudTab::Spells) => TooltipTarget::TabSpell,
+            HudAction::Tab(HudTab::Workshop) => TooltipTarget::TabWorkshop,
+            // Иконки вкладок и прочее без `onHover`-подсказки в панели.
+            HudAction::Item(..) => return None,
+        })
     }
 
     /// Как [`HudAssets::hit`], но с иконками активной вкладки: клик по иконке

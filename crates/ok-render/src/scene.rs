@@ -735,9 +735,9 @@ struct App {
     level_texts: LevelTexts,
     /// Основной бандл `Interface/Texts/Text.str` для подсказок под курсором.
     main_texts: MainTexts,
-    /// Кнопка HUD с `simpleHintEx`, над которой курсор был в прошлом кадре:
-    /// `onEndHover` очищает панель `tooltip` при уходе с неё.
-    hovered_hint: Option<u32>,
+    /// Элемент HUD с подсказкой, над которым курсор был в прошлом кадре:
+    /// `onEndHover` очищает панель `tooltip` при уходе с него.
+    hovered_hint: bool,
     /// Музыка дискотек Казино (`DiscoViewState`).
     disco_view: DiscoView,
     /// Применённый множитель громкости музыки уровня (чтобы не слать
@@ -4616,27 +4616,35 @@ impl App {
         })
     }
 
-    /// `simpleHintEx` кнопки HUD под курсором: id текста `menu.N` из
-    /// `onHover hintText="${menu.N}"` в `GameHUD.xml`.
-    fn hud_hint_id(&self) -> Option<u32> {
+    /// `simpleHintEx` элемента HUD под курсором: готовый текст панели
+    /// `tooltip` (`HudTooltips::resolve_body` с подстановками сердца и дня
+    /// выплаты). `None` — курсор не над подсказываемым элементом.
+    fn hud_hint_text(&self) -> Option<String> {
         let cursor = self.cursor?;
-        let action = self
+        let target = self
             .hud_assets
             .as_ref()?
-            .hit(cursor.x as f32, cursor.y as f32)?;
-        Some(match action {
-            HudAction::PauseMenu => 1802,
-            HudAction::Sell => 1806,
-            HudAction::Query => 1804,
-            HudAction::Zoom => 1800,
-            HudAction::TogglePanel => 2162,
-            HudAction::Objective => 2164,
-            HudAction::Tab(HudTab::Creatures) => 2154,
-            HudAction::Tab(HudTab::Rooms) => 2156,
-            HudAction::Tab(HudTab::Spells) => 2158,
-            HudAction::Tab(HudTab::Workshop) => 2160,
-            // Иконки вкладок и прочее без `simpleHintEx`.
-            HudAction::Item(..) => return None,
+            .tooltip_target_at(cursor.x as f32, cursor.y as f32)?;
+        let values = self
+            .world
+            .as_ref()
+            .and_then(|world| HudValues::from_world(world, &self.kwd, LOCAL_PLAYER))
+            .unwrap_or_default();
+        let tooltips = crate::hud::HudTooltips::new(
+            values.heart_health_percent,
+            values.pay_day_cost,
+        );
+        tooltips.resolve_body(target, |key| {
+            // Ключи бандла: `menu.N` или голый `N` (у подсказок сердца и
+            // дня выплаты в XML стоит `${menu.2140}`-стиль без префикса).
+            let id = key
+                .strip_prefix("menu.")
+                .unwrap_or(key)
+                .parse::<u32>()
+                .ok();
+            id.and_then(|id| self.main_texts.get(id))
+                .unwrap_or(key)
+                .to_string()
         })
     }
 
@@ -4648,11 +4656,11 @@ impl App {
         // Панель `tooltip`: наведение на кнопку HUD (`simpleHintEx`) важнее
         // подсказки карты. Уход с кнопки (`onEndHover`) очищает текст, а
         // без кнопки под курсором панель показывает подсказку карты.
-        let hint_id = self.hud_hint_id();
-        let left_hint = hint_id.is_none() && self.hovered_hint.is_some();
-        self.hovered_hint = hint_id;
-        values.tooltip_text = match hint_id {
-            Some(id) => self.main_texts.get(id).map(str::to_string),
+        let hint = self.hud_hint_text();
+        let left_hint = hint.is_none() && self.hovered_hint;
+        self.hovered_hint = hint.is_some();
+        values.tooltip_text = match hint {
+            Some(text) => Some(text),
             None if left_hint => Some(String::new()),
             // `isInteractable`: подсказка контрола под курсором или тайла карты.
             None => self.hover_tooltip_text(),
@@ -8249,7 +8257,7 @@ pub fn run(
         possession_last_position: [0.0, 0.0],
         level_texts: LevelTexts::default(),
         main_texts: MainTexts::new(HashMap::new()),
-        hovered_hint: None,
+        hovered_hint: false,
         disco_view: DiscoView::new(),
         applied_music_factor: 1.0,
         system_messages: Vec::new(),

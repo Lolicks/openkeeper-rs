@@ -23,12 +23,17 @@ fn event_tile(position: [f32; 3]) -> (i32, i32) {
 }
 
 /// Музыка дискотек по центру Казино (порт `discoMusic`).
-#[derive(Default)]
 pub struct DiscoView {
     /// Центр Казино -> голос музыки.
     music: BTreeMap<(i32, i32), SoundHandle>,
     /// Множитель громкости музыки уровня (`SoundState.setMusicVolumeFactor`).
     music_volume_factor: f32,
+}
+
+impl Default for DiscoView {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DiscoView {
