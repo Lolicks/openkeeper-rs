@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::archive::SoundCategory;
-use crate::category::SfxEvent;
+use crate::archive::SoundEvent;
 use crate::engine::AudioEngine;
 use crate::{Position, SoundHandle};
 
@@ -196,7 +196,7 @@ impl AmbienceLayer {
         self.apply_volume(engine);
     }
 
-    fn spawn(&mut self, engine: &AudioEngine, now: u64, event: &SfxEvent) {
+    fn spawn(&mut self, engine: &AudioEngine, now: u64, event: &SoundEvent) {
         if self.live.len() >= MAX_LIVE_VOICES {
             self.retry_later(now);
             return;
@@ -293,7 +293,7 @@ fn delay(min: u16, max: u16) -> u32 {
 
 /// `AmbienceLayer.hasMatchingLink`: у события есть группа со ссылкой,
 /// подходящей под свойство.
-fn has_matching_link(event: &SfxEvent, property: i32) -> bool {
+fn has_matching_link(event: &SoundEvent, property: i32) -> bool {
     event.groups.iter().any(|group| {
         group
             .links
