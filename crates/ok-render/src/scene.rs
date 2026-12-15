@@ -4742,6 +4742,87 @@ impl App {
         })
     }
 
+    /// Подсказка иконки вкладки под курсором (`IconTextParser` вкладок):
+    /// имя/цена/мана/уровень из `kwd` через `RoomIconText` и соседей.
+    fn hud_item_hint_text(&self) -> Option<String> {
+        let cursor = self.cursor?;
+        let items = self.hud_state.active_items.clone()?;
+        let assets = self.hud_assets.as_ref()?;
+        let HudAction::Item(tab, id) = assets.hit_with_items(
+            cursor.x as f32,
+            cursor.y as f32,
+            Some(&items),
+            self.hud_state.active_tab,
+        )?
+        else {
+            return None;
+        };
+        let item = items.iter().find(|item| item.id == id)?;
+        let text_id = item.tooltip_string_id.or(item.description_string_id)?;
+        let template = self.main_texts.get(u32::from(text_id))?.to_string();
+        let mut replacer = TooltipReplacer::new("IconTextParser");
+        let id = u8::try_from(item.id).unwrap_or(0);
+        match tab {
+            HudTab::Rooms => {
+                let room = self.kwd.rooms.as_ref()?.get(&id)?;
+                replacer = replacer
+                    .with(TextParameter::Name, room.name_string_id.to_string())
+                    .with(TextParameter::Cost, room.cost.to_string())
+                    .with(TextParameter::RoomCost, room.cost.to_string())
+                    .with(
+                        TextParameter::RoomSizeHint,
+                        ok_game::world::RoomIconText { room }
+                            .replacement(TextParameter::RoomSizeHint),
+                    );
+            }
+            HudTab::Spells => {
+                let spell = self.kwd.keeper_spells.as_ref()?.get(&id)?;
+                let mana_cost = self.world.as_ref().map_or(
+                    i32::from(spell.mana_cost),
+                    |world| world.keeper_spell_cost(&self.kwd, LOCAL_PLAYER, spell),
+                );
+                replacer = replacer
+                    .with(TextParameter::Name, spell.name_string_id.to_string())
+                    .with(TextParameter::Cost, mana_cost.to_string())
+                    .with(
+                        TextParameter::SpellLevel,
+                        if item.upgraded { "2" } else { "1" },
+                    );
+            }
+            HudTab::Workshop => {
+                if let Some(door) = self.kwd.doors.as_ref().and_then(|doors| doors.get(&id)) {
+                    let trap = self
+                        .kwd
+                        .traps
+                        .as_ref()
+                        .and_then(|traps| traps.get(&door.trap_type_id));
+                    let mut door_text = ok_game::world::DoorIconText { door, trap };
+                    for parameter in
+                        [TextParameter::Name, TextParameter::Cost, TextParameter::ManaUsage, TextParameter::ManaCostToFire]
+                    {
+                        replacer =
+                            replacer.with(parameter, TextReplacer::get_replacement(&mut door_text, parameter));
+                    }
+                } else {
+                    let trap = self.kwd.traps.as_ref()?.get(&id)?;
+                    let mut trap_text = ok_game::world::TrapIconText { trap };
+                    for parameter in [
+                        TextParameter::Name,
+                        TextParameter::Cost,
+                        TextParameter::TrapOrDoorCost,
+                        TextParameter::ManaUsage,
+                        TextParameter::ManaCostToFire,
+                    ] {
+                        replacer =
+                            replacer.with(parameter, TextReplacer::get_replacement(&mut trap_text, parameter));
+                    }
+                }
+            }
+            HudTab::Creatures => {}
+        }
+        Some(parse_text(&template, &mut replacer))
+    }
+
     /// `simpleHintEx` элемента HUD под курсором: готовый текст панели
     /// `tooltip` (`HudTooltips::resolve_body` с подстановками сердца и дня
     /// выплаты). `None` — курсор не над подсказываемым элементом.
@@ -5086,7 +5167,7 @@ impl App {
         // Панель `tooltip`: наведение на кнопку HUD (`simpleHintEx`) важнее
         // подсказки карты. Уход с кнопки (`onEndHover`) очищает текст, а
         // без кнопки под курсором панель показывает подсказку карты.
-        let hint = self.hud_hint_text();
+        let hint = self.hud_hint_text().or_else(|| self.hud_item_hint_text());
         let left_hint = hint.is_none() && self.hovered_hint;
         self.hovered_hint = hint.is_some();
         let mut text = match hint {

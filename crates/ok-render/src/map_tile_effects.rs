@@ -156,6 +156,10 @@ mod tests {
                             60,
                         ),
                     ),
+                    // Целевой террейн тоже ownable: смена типа сохраняет
+                    // владельца тайла.
+                    (2, terrain(2, terrain_flag::OWNABLE, 0, 0, 0, 0)),
+                    (3, terrain(3, terrain_flag::OWNABLE, 0, 0, 0, 0)),
                 ]
                 .into_iter()
                 .collect(),

@@ -134,6 +134,19 @@ pub struct RoomText<'a> {
     /// Владелец комнаты: счётчики и мана его хранителя.
     pub owner_id: u8,
     pub capacities: RoomCapacities,
+    /// Локализация id строки бандла `Text.str` (параметры, чьё значение в
+    /// Java — сама строка бандла). Без неё остаётся числовой id.
+    pub localize: Option<&'a dyn Fn(u16) -> String>,
+}
+
+impl RoomText<'_> {
+    /// Строка бандла по id, если локализатор передан.
+    fn localized(&self, id: u16) -> String {
+        match self.localize {
+            Some(localize) => localize(id),
+            None => id.to_string(),
+        }
+    }
 }
 
 impl TextReplacer for RoomText<'_> {
@@ -173,9 +186,9 @@ impl TextReplacer for RoomText<'_> {
             | TextParameter::GraveyardMaxVampireCount
             | TextParameter::WorkshopMaxCapacity => capacities.max.to_string(),
             // Open. / Closed.
-            TextParameter::PrisonStatus => (if capacities.prison_open { 2454 } else { 2455 }).to_string(),
+            TextParameter::PrisonStatus => self.localized(if capacities.prison_open { 2454 } else { 2455 }),
             // The pay-out lever can't be pulled yet, so the Casino is a generous one
-            TextParameter::CasinoPayout => 2508.to_string(),
+            TextParameter::CasinoPayout => self.localized(2508),
             // `GuardPostCounter`: посты охраны игрока (ловушки с флагом
             // `GUARD_POST`), как в Java.
             TextParameter::PatrolRouteCount => self.world.guard_post_count(self.owner_id).to_string(),
@@ -434,6 +447,101 @@ pub fn trap_tooltip_text(blueprint: bool, is_owner: bool, is_guard_post: bool) -
     } else {
         2527
     })
+}
+
+/// `RoomIconTextParser`: параметры подсказки иконки комнаты.
+pub struct RoomIconText<'a> {
+    pub room: &'a ok_assets::kwd::catalog::Room,
+}
+
+impl RoomIconText<'_> {
+    /// Все параметры, что поддерживает парсер (для заменителя окна).
+    pub fn replacement(&self, parameter: TextParameter) -> String {
+        self.get_replacement(parameter)
+    }
+}
+
+impl TextReplacer for RoomIconText<'_> {
+    fn get_replacement(&mut self, parameter: TextParameter) -> String {
+        match parameter {
+            TextParameter::Name => self.room.name_string_id.to_string(),
+            TextParameter::Cost | TextParameter::RoomCost => self.room.cost.to_string(),
+            TextParameter::RoomSizeHint => {
+                // Размер подсказки: 1x1, 3x3 и 5x5 имеют свои тексты.
+                match (
+                    self.room.recommended_size_x,
+                    self.room.recommended_size_y,
+                ) {
+                    (1, 1) => "2199".to_string(),
+                    (3, 3) => "2200".to_string(),
+                    (5, 5) => "2201".to_string(),
+                    (x, y) => format!("No size hint for {x} x {y}"),
+                }
+            }
+            other => unsupported_parameter_message(other, "RoomIconTextParser"),
+        }
+    }
+}
+
+/// `SpellIconTextParser`: имя, цена маны и уровень заклинания.
+pub struct SpellIconText<'a> {
+    pub spell: &'a ok_assets::kwd::catalog2::KeeperSpell,
+    /// `manaCost` заклинания в текущем состоянии игры (у Create Imp зависит
+    /// от числа бесов).
+    pub mana_cost: i32,
+    pub upgraded: bool,
+}
+
+impl TextReplacer for SpellIconText<'_> {
+    fn get_replacement(&mut self, parameter: TextParameter) -> String {
+        match parameter {
+            TextParameter::Name => self.spell.name_string_id.to_string(),
+            TextParameter::Cost => self.mana_cost.to_string(),
+            TextParameter::SpellLevel => (if self.upgraded { "2" } else { "1" }).to_string(),
+            other => unsupported_parameter_message(other, "SpellIconTextParser"),
+        }
+    }
+}
+
+/// `TrapIconTextParser`: имя, цена, мана.
+pub struct TrapIconText<'a> {
+    pub trap: &'a ok_assets::kwd::catalog2::Trap,
+}
+
+impl TextReplacer for TrapIconText<'_> {
+    fn get_replacement(&mut self, parameter: TextParameter) -> String {
+        match parameter {
+            TextParameter::Name => self.trap.name_string_id.to_string(),
+            TextParameter::Cost | TextParameter::TrapOrDoorCost => {
+                self.trap.gold_cost.to_string()
+            }
+            TextParameter::ManaUsage => self.trap.mana_usage.to_string(),
+            TextParameter::ManaCostToFire => self.trap.mana_cost_to_fire.to_string(),
+            other => unsupported_parameter_message(other, "TrapIconTextParser"),
+        }
+    }
+}
+
+/// `DoorIconTextParser`: имя и цена двери, мана её ловушки-«тrap type».
+pub struct DoorIconText<'a> {
+    pub door: &'a ok_assets::kwd::catalog2::Door,
+    pub trap: Option<&'a ok_assets::kwd::catalog2::Trap>,
+}
+
+impl TextReplacer for DoorIconText<'_> {
+    fn get_replacement(&mut self, parameter: TextParameter) -> String {
+        match parameter {
+            TextParameter::Name => self.door.name_string_id.to_string(),
+            TextParameter::Cost => self.door.gold_cost.to_string(),
+            TextParameter::ManaUsage => {
+                self.trap.map_or(0, |trap| trap.mana_usage).to_string()
+            }
+            TextParameter::ManaCostToFire => {
+                self.trap.map_or(0, |trap| trap.mana_cost_to_fire).to_string()
+            }
+            other => unsupported_parameter_message(other, "DoorIconTextParser"),
+        }
+    }
 }
 
 #[cfg(test)]

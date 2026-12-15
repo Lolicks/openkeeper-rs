@@ -33,8 +33,8 @@ mod text_parser;
 pub use text_parser::{
     creature_activity_text_id, creature_activity_text_id_for_fields, creature_task_text_id,
     creature_tooltip_text_id, door_tooltip_text, map_tile_tooltip_text_id, object_tooltip_text_id,
-    parse_map_tile_text, parse_room_text, trap_tooltip_text, CreatureTaskKind, RoomCapacities,
-    RoomText, TaskTooltip, TooltipText,
+    parse_map_tile_text, parse_room_text, trap_tooltip_text, CreatureTaskKind, DoorIconText,
+    RoomCapacities, RoomIconText, RoomText, SpellIconText, TaskTooltip, TooltipText, TrapIconText,
 };
 pub use events::{
     GameEvent, GameEventEntity, GameEventType, GameEventListener, GameEventListenerRef,

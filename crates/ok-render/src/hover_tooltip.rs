@@ -189,10 +189,12 @@ fn room_tooltip(
         bundle_key = 2790;
     }
     let template = texts.get(u32::from(bundle_key))?.to_string();
+    let localize = |id: u16| texts.get(u32::from(id)).unwrap_or_default().to_string();
     let mut replacer = RoomText {
         world,
         owner_id: tile.owner_id,
         capacities: room_capacities(world, kwd, room_index),
+        localize: Some(&localize),
     };
     let is_dungeon_heart =
         definition.tile_construction == TileConstruction::FiveByFiveRotated;
