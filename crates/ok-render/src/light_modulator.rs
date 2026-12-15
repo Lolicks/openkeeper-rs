@@ -251,7 +251,7 @@ impl Flicker {
 mod tests {
     use super::*;
 
-    /// Пульсация усиливает цвет и ходит в диапазоне фаз.
+    /// Пульсация усиливает цвет и за 48 тактов возвращается к началу.
     #[test]
     fn pulse_brightens_then_returns() {
         let mut modulator = Modulator::new();
@@ -260,15 +260,16 @@ mod tests {
         modulator.apply([100, 100, 100], &mut out);
         assert!(out[0] > 100);
         assert!(out[0] <= MAX_COLOUR);
-        // За 48 тактов фаза возвращается к началу.
-        for _ in 0..48 {
+        // Всего 48 тактов: после них фаза снова 10 и растёт.
+        for _ in 0..47 {
             modulator.apply([100, 100, 100], &mut out);
         }
         assert_eq!(modulator.phase, PULSE_MIN_PHASE);
         assert!(modulator.rising);
     }
 
-    /// Затухание идёт от полного цвета к нулю и снимается.
+    /// Затухание идёт от полного цвета к нулю и снимается; после снятия
+    /// цвет снова базовый.
     #[test]
     fn fade_out_ends_at_zero() {
         let mut modulator = Modulator::new();
@@ -276,11 +277,13 @@ mod tests {
         let mut out = [0; 3];
         modulator.apply([100, 100, 100], &mut out);
         assert_eq!(out, [100, 100, 100]);
-        for _ in 0..5 {
+        for _ in 0..4 {
             modulator.apply([100, 100, 100], &mut out);
         }
         assert_eq!(out, [0, 0, 0]);
+        modulator.apply([100, 100, 100], &mut out);
         assert_eq!(modulator.kind(), ModulatorType::None);
+        assert_eq!(out, [100, 100, 100]);
     }
 
     /// Мерцание ограничено пределами, дешёвое освещение его гасит.

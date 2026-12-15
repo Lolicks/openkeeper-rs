@@ -123,6 +123,8 @@ const CURSOR_GUI_HEIGHT: f32 = 1920.0;
 /// `KeeperHandState.spellIconNode` в (90, -32) от курсора.
 const SPELL_ICON_OFFSET_X: f32 = 90.0;
 const SPELL_ICON_OFFSET_Y: f32 = 32.0;
+/// `MapHoverHint.DELAY`: подсказка тумана появляется через 1.5 с.
+const FOG_HINT_DELAY: f32 = 1.5;
 
 /// `CursorIcon.Icon.texture` для значка режима.
 fn cursor_icon_texture(icon: CursorIconKind) -> &'static str {
@@ -754,6 +756,9 @@ struct App {
     pause_menu: PauseMenu,
     /// Меню паузы попросило закрыть окно (выход из игры).
     quit_requested: bool,
+    /// `MapHoverHint` тумана: сколько секунд курсор на неисследованном тайле
+    /// (через 1.5 с рядом с рукой появляется текст 348).
+    fog_hint_elapsed: f32,
     /// Отладочный режим (`Main.isDebug`, `OK_DEBUG`): консоль F11.
     debug: bool,
     /// Консоль читов (F11, `ConsoleState`).
@@ -4691,6 +4696,40 @@ impl App {
         commands
     }
 
+    /// `MapHoverHint` тумана (`fogHint`): на неисследованном тайле через
+    /// `DELAY` 1.5 с у курсора показывается текст 348; уход сбрасывает счёт.
+    /// Возвращает команду текста, если подсказка уже видна.
+    fn fog_hint_commands(&mut self, dt: f32) -> Vec<ok_ui::DrawCommand> {
+        let unexplored = self.pointed_tile().is_some_and(|point| {
+            self.world
+                .as_ref()
+                .is_some_and(|world| map_point(world, point).is_some_and(|(x, y)| !world.is_explored(x, y)))
+        });
+        if !unexplored {
+            self.fog_hint_elapsed = 0.0;
+            return Vec::new();
+        }
+        self.fog_hint_elapsed = (self.fog_hint_elapsed + dt).min(FOG_HINT_DELAY);
+        if self.fog_hint_elapsed < FOG_HINT_DELAY {
+            return Vec::new();
+        }
+        let Some(cursor) = self.cursor else {
+            return Vec::new();
+        };
+        let text = self.main_texts.get(348).unwrap_or_default().to_string();
+        vec![ok_ui::DrawCommand {
+            rect: [cursor.x as f32 + 20.0, cursor.y as f32 + 10.0, 250.0, 18.0],
+            kind: ok_ui::DrawKind::Text {
+                text,
+                font: "Ingame10".to_string(),
+                size: 10,
+                color: 0xFFBB_BBBB,
+                halign: ok_ui::HAlign::Left,
+                valign: ok_ui::VAlign::Top,
+            },
+        }]
+    }
+
     /// `isCursorOnGUI`: курсор над элементом HUD.
     fn cursor_on_gui(&self) -> bool {
         self.cursor.is_some_and(|cursor| {
@@ -8441,10 +8480,13 @@ impl App {
             self.hud_commands()
         };
         // `CursorIcon` рисуется поверх HUD, рядом с рукой.
+        // `MapHoverHint` тумана: счётчик времени и текст у курсора.
+        let fog_hint = self.fog_hint_commands(dt);
         if let (Some(commands), Some(window)) = (&mut ui_hud, &self.window) {
             let size = window.inner_size();
             commands.extend(self.cursor_icon_commands(size));
             commands.extend(self.spell_icon_commands());
+            commands.extend(fog_hint);
         }
         self.apply_trigger_hud_overlays(&mut ui_hud);
         // Меню паузы (`optionsMenu`) и консоль читов поверх HUD
@@ -8792,6 +8834,7 @@ pub fn run(
         workshop_cycler: WorkshopCameraCycler::default(),
         pause_menu: PauseMenu::default(),
         quit_requested: false,
+        fog_hint_elapsed: 0.0,
         debug: std::env::var_os("OK_DEBUG").is_some(),
         console: ok_game::cheat_console::ConsoleState::default(),
         cheat_typing: ok_game::cheat_console::CheatTyping::default(),
