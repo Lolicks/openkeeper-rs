@@ -319,7 +319,7 @@ impl World {
 
     /// `CreaturesController.levelUpCreature`: пересчитать характеристики по
     /// уровню, сохранив долю текущего здоровья и золото в руках.
-    pub(super) fn level_up_creature(
+    pub fn level_up_creature(
         &mut self,
         kwd: &KwdFile,
         id: WorldCreatureId,

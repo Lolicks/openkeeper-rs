@@ -475,7 +475,7 @@ pub fn execute_cheat_amount(world: &mut World, kwd: &KwdFile, cheat: CheatType, 
             world.add_keeper_mana(LOCAL_PLAYER, amount);
         }
         CheatType::LevelMax => {
-            let ids: Vec<ok_game::world::WorldCreatureId> = world
+            let ids: Vec<WorldCreatureId> = world
                 .creatures()
                 .filter(|(_, creature)| creature.owner_id == LOCAL_PLAYER)
                 .map(|(id, _)| id)

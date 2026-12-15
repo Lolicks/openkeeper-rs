@@ -451,7 +451,7 @@ impl World {
     /// `PlayerManaControl.addMana`: списание/начисление по правилам
     /// хранителя. Без контроллера (синтетический KWD) остаётся прямое
     /// изменение, чтобы не терять ману при отсутствии переменных уровня.
-    pub(super) fn add_keeper_mana(&mut self, player_id: u8, value: i32) {
+    pub fn add_keeper_mana(&mut self, player_id: u8, value: i32) {
         let World { mana, research, .. } = self;
         if let Some(control) = mana.controls.get(&player_id) {
             if let Some(keeper) = research.keeper_mut(player_id) {
