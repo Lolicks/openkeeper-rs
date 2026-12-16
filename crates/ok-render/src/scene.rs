@@ -2689,11 +2689,15 @@ impl AnimatedTexture {
 ///
 /// Выбранная альтернатива должна быть в кеше EngineTextures; иначе остаётся
 /// текстура материала (Java при ошибке загрузки материала оставляет старую).
+///
+/// `unique_variants` — порт `CreatureVariantTextures.apply` (существа и
+/// объекты): DiffuseMap подменяется на `Unique_<имя>`, если вариант есть.
 fn group_texture(
     group: &MeshGroup,
     variant: TextureVariant,
     textures: Option<&TextureCache>,
     animation: Option<AnimatedTexture>,
+    unique_variants: bool,
 ) -> Option<String> {
     let cached = |name: &str| textures.map(|cache| cache.has(name)).unwrap_or(false);
     // R30: `AssetUtils.assignAnimatingTextures` — кадр выбирает
@@ -2709,6 +2713,18 @@ fn group_texture(
                     return Some(name.clone());
                 }
             }
+        }
+    }
+    // `CreatureVariantTextures.apply`: вариант `Unique_<имя>` замещает
+    // DiffuseMap целиком (только базовая текстура материала, у Java —
+    // подмена при загрузке модели существа/объекта).
+    if unique_variants && matches!(variant, TextureVariant::Default) {
+        if let Some(unique) = group
+            .texture
+            .as_ref()
+            .and_then(|base| crate::mesh_cache::unique_texture_variant(base, |name| cached(name)))
+        {
+            return Some(unique);
         }
     }
     if let Some(name) = chosen_texture_name(group, variant) {
@@ -2740,11 +2756,12 @@ fn append_mesh(
     deform: DeformKind,
     variant: TextureVariant,
     animation: Option<AnimatedTexture>,
+    unique_variants: bool,
 ) {
     let (sin_a, cos_a) = rotation.sin_cos();
     for group in &mesh.groups {
         // Текстура группы должна быть в кеше EngineTextures.
-        let tex_name = group_texture(group, variant, textures, animation);
+        let tex_name = group_texture(group, variant, textures, animation, unique_variants);
         // Текстурные тайлы: белый diffuse (MODULATE затемнил бы текстуру);
         // освещение и tag-тинт считаются позже в apply_lighting/add_tag_base.
         let color = if tex_name.is_some() {
@@ -3095,8 +3112,9 @@ fn compose_unit_flower(
 }
 
 /// R22: цветок над существом — порт `CreatureFlowerControl`/`UnitFlowerControl`:
-/// билборд с оригинальными текстурами `H-0N` и `SL-XX`, тонированный цветом
-/// владельца.
+/// билборд с оригинальными текстурами `H-0N` и центральной иконкой, тонированный
+/// цветом владельца. `center_icon` — центральная иконка: уровень существа
+/// (`SL-XX`) у существ, `getFlowerIcon()` у дверей/ловушек (R4-10).
 #[allow(clippy::too_many_arguments)]
 fn append_flower(
     groups: &mut Vec<SceneGroup>,
@@ -3106,15 +3124,14 @@ fn append_flower(
     camera_eye: [f32; 3],
     owner: [u8; 3],
     health_index: u8,
-    level: u8,
+    center_icon: Option<&str>,
     experience: f32,
     objective_icon: Option<&str>,
 ) {
-    let icon = format!("GUI/moods/SL-{level:02}");
     let Some(texture) = compose_unit_flower(
         textures,
         health_index,
-        Some(&icon),
+        center_icon,
         objective_icon,
         owner,
         experience,
@@ -3250,6 +3267,7 @@ fn append_creature_flowers(
             Some(1) => Some("GUI/moods/Objective-2"),
             _ => None,
         };
+        let level_icon = format!("GUI/moods/SL-{:02}", creature.level);
         append_flower(
             groups,
             index_by_key,
@@ -3258,11 +3276,63 @@ fn append_creature_flowers(
             camera_eye,
             player_color(creature.owner_id),
             creature_view::flower_health_index(health.current, health.maximum),
-            creature.level,
+            Some(&level_icon),
             experience,
             objective_icon,
         );
     }
+}
+
+/// `UnitFlowerControl`: цветок показан, пока здоровье неполное
+/// (`showUnitFlower` при уроне; HealthGain лечит и прячет снова).
+fn unit_flower_visible(current: i32, maximum: i32) -> bool {
+    maximum > 0 && current < maximum
+}
+
+/// `DoorFlowerControl.getHeight`: центр квада на высоте двери.
+fn door_flower_center(point: (u16, u16), height: f32) -> [f32; 3] {
+    [
+        f32::from(point.0),
+        FLOOR_HEIGHT + height,
+        f32::from(point.1),
+    ]
+}
+
+/// R4-10: `DoorFlowerControl`/`TrapFlowerControl` — цветок здоровья с
+/// центральной иконкой `getFlowerIcon()` у повреждённой двери/ловушки.
+#[allow(clippy::too_many_arguments)]
+fn append_structural_flower(
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
+    textures: &TextureCache,
+    camera_eye: [f32; 3],
+    owner: [u8; 3],
+    point: ok_game::navigation::Point,
+    height: f32,
+    current: i32,
+    maximum: i32,
+    flower_icon: Option<&ok_assets::kwd::art::ArtResource>,
+) {
+    if !unit_flower_visible(current, maximum) {
+        return;
+    }
+    // `DoorFlowerControl.getCenterIcon`: `Textures/<имя>.png`; у ловушки без
+    // иконки (FIXME Jack In The Box в Java) цветок — только кольцо здоровья.
+    let icon = flower_icon
+        .filter(|icon| !icon.name.is_empty())
+        .map(|icon| format!("Textures/{}.png", icon.name));
+    append_flower(
+        groups,
+        index_by_key,
+        textures,
+        door_flower_center(point, height),
+        camera_eye,
+        owner,
+        creature_view::flower_health_index(current, maximum),
+        icon.as_deref(),
+        0.0,
+        None,
+    );
 }
 
 /// R26: частицы эффектов (`EffectParticleEmitter` в Java).
@@ -3401,7 +3471,7 @@ fn append_effect_mesh(
         channel(color[3]),
     );
     for group in &mesh.groups {
-        let tex_name = group_texture(group, TextureVariant::Default, textures, None);
+        let tex_name = group_texture(group, TextureVariant::Default, textures, None, false);
         let key = (
             tex_name.clone().unwrap_or_default(),
             group.alpha_blend,
@@ -3724,6 +3794,7 @@ fn build_scene(
                         DeformKind::Full,
                         texture_variant,
                         None,
+                        false,
                     );
                 }
             }
@@ -3765,6 +3836,7 @@ fn build_scene(
                     DeformKind::Full,
                     texture_variant,
                     None,
+                    false,
                 );
             }
             continue;
@@ -3793,6 +3865,7 @@ fn build_scene(
                     DeformKind::Full,
                     texture_variant,
                     None,
+                    false,
                 );
             }
             // НЕ продолжаем: у твёрдых quad-тайлов (укреплённая стена)
@@ -3901,6 +3974,7 @@ fn build_scene(
                                         DeformKind::Full,
                                         TextureVariant::Default,
                                         None,
+                                        false,
                                     );
                                 }
                             }
@@ -3930,6 +4004,7 @@ fn build_scene(
                 DeformKind::Full,
                 texture_variant,
                 None,
+                false,
             );
         }
 
@@ -3984,6 +4059,7 @@ fn build_scene(
                         DeformKind::Full,
                         TextureVariant::Default,
                         None,
+                        false,
                     );
                 }
             }
@@ -4246,6 +4322,7 @@ fn build_scene(
                     DeformKind::None,
                     TextureVariant::Default,
                     texture_animation,
+                    true,
                 );
             }
         }
@@ -4346,7 +4423,26 @@ fn build_scene(
                     DeformKind::None,
                     TextureVariant::Default,
                     texture_animation,
+                    false,
                 );
+                // R4-10: `DoorFlowerControl` — цветок здоровья у повреждённой
+                // двери с иконкой `Door.getFlowerIcon()`.
+                if let Some(textures) = textures {
+                    if let Some(health) = door.health.as_ref() {
+                        append_structural_flower(
+                            &mut groups,
+                            &mut index_by_key,
+                            textures,
+                            camera_eye,
+                            owner,
+                            door.point,
+                            definition.height,
+                            health.current,
+                            health.maximum,
+                            definition.flower_icon.as_ref(),
+                        );
+                    }
+                }
                 if animated {
                     has_animations = true;
                 }
@@ -4392,7 +4488,29 @@ fn build_scene(
                     DeformKind::None,
                     TextureVariant::Default,
                     texture_animation,
+                    false,
                 );
+                // R4-10: `TrapFlowerControl` — цветок здоровья у повреждённой
+                // ловушки; у ловушки без иконки — только кольцо здоровья.
+                // Цветок меняется со здоровьем — только динамика.
+                if build_dynamic {
+                    if let Some(textures) = textures {
+                        append_structural_flower(
+                            &mut groups,
+                            &mut index_by_key,
+                            textures,
+                            camera_eye,
+                            owner,
+                            (x, y),
+                            traps.get(&trap.trap_id).map(|d| d.height).unwrap_or(0.0),
+                            trap.health,
+                            trap.max_health,
+                            traps
+                                .get(&trap.trap_id)
+                                .and_then(|d| d.flower_icon.as_ref()),
+                        );
+                    }
+                }
                 if animated {
                     has_animations = true;
                 }
@@ -4436,6 +4554,7 @@ fn build_scene(
                             DeformKind::None,
                             TextureVariant::Default,
                             None,
+                            false,
                         );
                     }
                     // Спрайт — картинка к камере, размер из записи.
@@ -4506,6 +4625,7 @@ fn build_scene(
                         DeformKind::None,
                         TextureVariant::Default,
                         texture_animation,
+                        true,
                     );
                 }
             }
@@ -4604,6 +4724,7 @@ fn build_scene(
                     DeformKind::None,
                     TextureVariant::Default,
                     None,
+                    false,
                 );
             }
             if build_dynamic {
@@ -4771,7 +4892,7 @@ fn append_frontend_mesh(
         let tex_name = model
             .texture
             .clone()
-            .or_else(|| group_texture(group, TextureVariant::Default, textures, None));
+            .or_else(|| group_texture(group, TextureVariant::Default, textures, None, false));
         // Unlit-модели помечаются tagged: фронтенд-рендер пропускает для них
         // освещение (обычные меши — tagged=false).
         let tagged = model.unlit;
@@ -10457,6 +10578,23 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn damaged_door_and_trap_grow_health_flowers_like_unit_flower_control() {
+        // R4-10 `DoorFlowerControl`/`TrapFlowerControl`: цветок виден, пока
+        // здоровье неполное; у целого или неуязвимого (max=0, blueprint) — нет.
+        assert!(unit_flower_visible(50, 100));
+        assert!(!unit_flower_visible(100, 100));
+        // Blueprint ловушки: Health(0, 0) — цветка нет.
+        assert!(!unit_flower_visible(0, 0));
+    }
+
+    #[test]
+    fn door_flower_centers_on_door_height_above_floor() {
+        // `DoorFlowerControl.getHeight`: квад центрирован на высоте двери.
+        let center = door_flower_center((12, 8), 2.5);
+        assert_eq!(center, [12.0, FLOOR_HEIGHT + 2.5, 8.0]);
+    }
+
     use super::*;
 
     /// Файл этапов загрузки: перезапись новым процентом; без пути

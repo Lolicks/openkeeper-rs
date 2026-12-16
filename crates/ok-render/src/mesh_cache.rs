@@ -77,6 +77,30 @@ fn alternative_texture_names(textures: &[String]) -> Vec<String> {
     names
 }
 
+/// Префикс вариантных текстур (`CreatureVariantTextures.UNIQUE_PREFIX`).
+const UNIQUE_PREFIX: &str = "Unique_";
+
+/// Порт `CreatureVariantTextures.apply`: подмена DiffuseMap на
+/// `Unique_<имя>` в той же папке, если вариант существует в ассетах.
+///
+/// Java проверяет базовое имя (после последнего `/`) на префикс
+/// регистр-чувствительно и строит `getCanonicalAssetKey`; существование
+/// здесь — проверка кеша текстур, как `assetManager.locateAsset`.
+pub(crate) fn unique_texture_variant(
+    name: &str,
+    exists: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let (dir, base) = match name.rfind('/') {
+        Some(i) => (&name[..=i], &name[i + 1..]),
+        None => ("", name),
+    };
+    if base.starts_with(UNIQUE_PREFIX) {
+        return None;
+    }
+    let unique = format!("{dir}{UNIQUE_PREFIX}{base}");
+    exists(&unique).then_some(unique)
+}
+
 /// Кеш мешей.
 pub struct MeshCache {
     wad: WadFile,
@@ -405,3 +429,37 @@ fn push_sprite(
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::unique_texture_variant;
+
+    #[test]
+    fn unique_texture_variant_substitutes_like_creature_variant_textures() {
+        // `CreatureVariantTextures.apply`: DiffuseMap меняется на
+        // `Unique_<имя>` в той же папке, только если ассет существует.
+        let exists = |name: &str| name == "GUI/Creatures/Unique_Imp";
+        assert_eq!(
+            unique_texture_variant("GUI/Creatures/Imp", exists),
+            Some("GUI/Creatures/Unique_Imp".to_string())
+        );
+        // Варианта нет — материал не меняется.
+        assert_eq!(unique_texture_variant("GUI/Creatures/Warrior", exists), None);
+    }
+
+    #[test]
+    fn unique_texture_variant_skips_already_unique_and_root_names() {
+        let everything = |_: &str| true;
+        // Имя уже `Unique_…` — второй префикс не наращивается.
+        assert_eq!(
+            unique_texture_variant("GUI/Creatures/Unique_Imp", everything),
+            None
+        );
+        // Без папки — подмена в корне, как `name.substring(0, slash + 1)`.
+        assert_eq!(
+            unique_texture_variant("Imp", everything),
+            Some("Unique_Imp".to_string())
+        );
+    }
+}
+
