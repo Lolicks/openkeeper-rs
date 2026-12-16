@@ -8067,6 +8067,12 @@ impl ApplicationHandler for App {
                 state: ElementState::Released,
                 ..
             } => {
+                // Открытая полная карта забирает ПКМ (`FullscreenMapState.
+                // onMouseButtonEvent`: правый клик закрывает её).
+                if self.fullscreen_map.is_open() {
+                    self.fullscreen_map_click(false);
+                    return;
+                }
                 // Nifty поглощает ПКМ над HUD (иконки Мастерской, сердца и
                 // зума, панель миникарты); иначе — мировое действие руки.
                 if !self.hud_right_click()
