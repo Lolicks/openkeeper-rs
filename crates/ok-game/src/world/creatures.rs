@@ -875,6 +875,12 @@ pub struct WorldCreature {
     /// В Java `Objective` хранит обе цели; `TaskManager` читает по виду
     /// задачи ровно одну, её и сохраняет это поле при загрузке.
     pub hero_objective_target: i32,
+    /// Компонент `StolenGold` (`StealGold.getExit`, `StealGold.java:87-89`):
+    /// тайл, где вор был при назначении задачи кражи, — точка выхода
+    /// с золотом. В Java она пишется в компонент в момент кражи
+    /// (`StealGold.java:170`) и не меняется: повторный побег ведёт
+    /// в ту же точку.
+    pub(super) stolen_gold_exit: Option<Point>,
     /// Следующий шаг WORK: смена точки либо движение к выбранному пятну.
     pub(crate) waypoint_step: Option<super::hero_parties::WaypointStep>,
     /// Компонент `PlayerObjective` (`CreatureTriggerControl.java:217-230`,
@@ -1871,6 +1877,7 @@ impl World {
                 hero_follower: false,
                 hero_objective_kind,
                 hero_objective_target,
+                stolen_gold_exit: None,
                 waypoint_step: None,
                 player_objective: None,
                 return_to_hero_lair,
@@ -2623,6 +2630,21 @@ impl World {
                 CreatureOrder::Moving
             }
         }
+    }
+
+    /// Агент существа без туннелирования — проверка доступности шага
+    /// пути в `KillPlayer.createSubTasks` (`NavigationService.isAccessible(
+    /// lastPoint, tile, creature)`): план ищется туннелирующим агентом
+    /// (`getNavigable`), а шаги пути проверяет сам герой — сплошные тайлы
+    /// для него непроходимы, даже если план через них проведён.
+    pub(super) fn creature_agent_no_tunnel(&self, kwd: &KwdFile, creature: &WorldCreature) -> CreatureAgent {
+        let mut agent = self.creature_agent(kwd, creature);
+        agent.tunnel = false;
+        // У героя-рабочего туннельный план запрещает диагонали
+        // (`PartyController.canMoveDiagonally`), но сам герой ходит
+        // по диагонали, как обычно.
+        agent.movement.can_move_diagonally = true;
+        agent
     }
 
     pub(super) fn creature_agent(&self, kwd: &KwdFile, creature: &WorldCreature) -> CreatureAgent {
@@ -3516,6 +3538,7 @@ impl World {
             hero_follower: false,
             hero_objective_kind: 0,
             hero_objective_target: 0,
+            stolen_gold_exit: None,
             waypoint_step: None,
             player_objective: None,
             return_to_hero_lair: false,

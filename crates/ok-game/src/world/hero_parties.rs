@@ -32,7 +32,7 @@ use super::{
 };
 use crate::keeper::GOOD_PLAYER_ID;
 use crate::movement::{distance_squared, position_tile};
-use crate::navigation::{JavaRandom, PathFinder, Point};
+use crate::navigation::{JavaRandom, PathFinder, Point, get_cost};
 
 /// Прибытие в точку: тот же допуск, что `navigateToAssignedTask` без
 /// рабочей позиции (`creatures.rs`: квадрат расстояния < 0.5).
@@ -67,6 +67,30 @@ pub(crate) enum WaypointStep {
 /// старта, проходимые проверяются по кругу.
 const SIDE_NEIGHBOURS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 
+/// Подзадача плана `KILL_PLAYER` (`KillPlayer.createSubTasks`).
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum KillPlayerSubtask {
+    /// `GoToTask`: маршрут к последней доступной точке пути либо
+    /// на только что прокопанный тайл.
+    GoTo(Point),
+    /// `ObjectiveDigTileTask`: сплошной тайл преграды на пути.
+    Dig(Point),
+}
+
+/// Результат скана `KillPlayer.createSubTasks` по одному Сердцу.
+#[derive(Debug)]
+enum KillPlayerPlan {
+    /// Очередь пуста, путь до Сердца целиком доступен — герой идёт
+    /// к Сердцу и бьёт его (установленное поведение порта, H3).
+    FightHeart,
+    /// Очередь подзадач до первой непроходимой преграды.
+    Subtasks(Vec<KillPlayerSubtask>),
+    /// Задачи нет (`getCurrentTask() == null`): пути нет вообще либо
+    /// план оборвался на первой же преграде (шаг 1, `i != 1` не даёт
+    /// даже `GoToTask`).
+    NoTask,
+}
+
 /// Центр тайла в плоскостных координатах существа.
 fn tile_center(tile: Point) -> [f32; 2] {
     [f32::from(tile.0), f32::from(tile.1)]
@@ -82,15 +106,15 @@ fn tile_distance2(a: Point, b: Point) -> i64 {
 
 /// Sentinel фазы побега `STEAL_GOLD` в `hero_objective_target`: кража
 /// совершена, игрок-цель больше не нужен (Java `StolenGold`-метка,
-/// `StealGold.java:80-87,170`). Выход (тайл входа) в Java хранится в
-/// компоненте `StolenGold.exit`; в порте отдельного поля существа нет,
-/// поэтому тайл выхода пересчитывается каждый такт как ближайший
-/// достижимый тайл портала стороны героев (см. `hero_escape_gold`).
+/// `StealGold.java:80-87,170`). Тайл выхода (`StolenGold.exit`) хранится
+/// на существе (`stolen_gold_exit`) и фиксируется при назначении задачи
+/// кражи — координаты вора, как `getExit` в конструкторе `StealGold`;
+/// повторный побег ведёт в ту же точку (см. `hero_escape_gold`).
 const STEAL_GOLD_ESCAPE_TARGET: i32 = -1;
 
-/// Комната портала (`PortalCreatureChoice.PORTAL_ROOM_ID`).
-const PORTAL_ROOM_ID: u8 = 3;
-/// Геройский портал (`CreatureSpawnSystem.HERO_PORTAL_ROOM_ID`).
+/// Геройский портал — только в тестах модуля
+/// (`creature_spawn.rs` держит свою копию для боевого кода).
+#[cfg(test)]
 const HERO_PORTAL_ROOM_ID: u8 = 25;
 /// Комната Сердца Подземелья (`Room.DUNGEON_HEART` по id каталога).
 const HEART_ROOM_ID: u8 = 5;
@@ -261,8 +285,8 @@ impl World {
     /// Минимальный исполнитель геройских задач — ровно ветки
     /// `assignObjectiveTask` Java (`TaskManager.java:1139-1188`):
     /// `SEND_TO_ACTION_POINT`, `STEAL_GOLD`, `KILL_CREATURES` и
-    /// `KILL_PLAYER` (с подзадачами копания — упрощённо, см.
-    /// `hero_attack_player_heart`). Остальные виды (`DESTROY_ROOMS`,
+    /// `KILL_PLAYER` (с подзадачами копания — `createSubTasks`,
+    /// см. `hero_attack_player_heart`). Остальные виды (`DESTROY_ROOMS`,
     /// `DESTROY_WALLS`, `STEAL_SPELLS`, `STEAL_MAFUFACTURE_CRATES`,
     /// `JAIL_BREAK`, `WAIT`, `NONE`) отдельной задачи в Java не
     /// получают (`default`: «The other objectives don't give the
@@ -610,14 +634,13 @@ impl World {
     /// после кражи цель-игрок больше не нужна, как в Java
     /// (`hasStolenGold || target == ...` в `isValid`).
     ///
-    /// Отклонение от Java: точка входа (`StolenGold.exit`, тайл, где вор
-    /// вошёл в уровень) не хранится — поля существа здесь не добавить.
-    /// Выход пересчитывается каждый такт: ближайший достижимый тайл
-    /// геройского портала (`HERO_PORTAL_ROOM_ID`, любой владелец) или
-    /// собственного портала стороны героя (`PORTAL_ROOM_ID` владельца
-    /// вора). Если красть нечего или цель — сам вор, задача не
-    /// назначается, как `getCurrentTask() == null` в Java, и герой
-    /// попробует снова позже.
+    /// Точка выхода (`StolenGold.exit`) фиксируется при назначении задачи:
+    /// без метки кражи это координаты вора на момент создания задачи
+    /// (`getExit` в конструкторе `StealGold`); в момент кражи она пишется
+    /// в метку (`StealGold.java:170`) и больше не меняется — повторный
+    /// побег (в загруженной игре тоже) ведёт в ту же точку. Если красть
+    /// нечего или цель — сам вор, задача не назначается, как
+    /// `getCurrentTask() == null` в Java, и герой попробует снова позже.
     fn hero_steal_gold(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
         let (owner, target_raw, position) = {
             let creature = &self.creatures[id.0];
@@ -682,6 +705,14 @@ impl World {
         let Some(tile) = chosen else {
             return;
         };
+        // Конструктор `StealGold` (`getExit`): без метки кражи выход —
+        // тайл вора на момент назначения задачи; точка фиксируется на
+        // всё время задачи и метки `StolenGold` после кражи
+        // (`StealGold.java:170` пишет в метку `getTaskLocation()`).
+        let creature = &mut self.creatures[id.0];
+        if creature.stolen_gold_exit.is_none() {
+            creature.stolen_gold_exit = Some(hero_tile);
+        }
         if distance_squared(position, tile_center(tile)) < ARRIVAL_DISTANCE2 {
             self.hero_steal_gold_at(id, target, tile);
             return;
@@ -695,49 +726,25 @@ impl World {
         }
     }
 
-    /// Фаза побега вора с золотом: ближайший достижимый тайл выхода
-    /// (геройский портал или собственный портал стороны вора —
-    /// см. отклонение в `hero_steal_gold`); по прибытии всё золото
-    /// снимается с вора и он удаляется из уровня, как
-    /// `StealGold.executeTask` + `removeEscapedThieves`. Золото обнуляется
-    /// до удаления, иначе `remove_creature` выбросил бы его кучами.
+    /// Фаза побега вора с золотом: к фиксированной точке выхода
+    /// (`StolenGold.exit`, `StealGold.getExit` — вор бежит «обратно туда,
+    /// откуда пришёл»); по прибытии всё золото снимается с вора и он
+    /// удаляется из уровня, как `StealGold.executeTask` +
+    /// `removeEscapedThieves`. Золото обнуляется до удаления, иначе
+    /// `remove_creature` выбросил бы его кучами.
     fn hero_escape_gold(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
-        let (owner, position) = {
-            let creature = &self.creatures[id.0];
-            (creature.owner_id, creature.pose.position)
-        };
-        let mut tiles: Vec<Point> = Vec::new();
-        for room in &self.rooms {
-            if room.destroyed {
-                continue;
-            }
-            let is_hero_portal = room.room_id == HERO_PORTAL_ROOM_ID;
-            let is_own_portal = room.room_id == PORTAL_ROOM_ID && room.owner_id == owner;
-            if is_hero_portal || is_own_portal {
-                tiles.extend(room.coordinates.iter().copied());
-            }
-        }
-        if tiles.is_empty() {
-            return;
-        }
-        let Some(hero_tile) = position_tile(position) else {
+        // Точка выхода записана при назначении задачи кражи и не меняется:
+        // повторный побег (и в загруженной игре — метка `StolenGold`
+        // восстанавливается с тем же `exit`) ведёт в ту же точку.
+        let Some(exit) = self.creatures[id.0].stolen_gold_exit else {
+            // Инвариант: фаза побега наступает только после кражи, а кража
+            // всегда фиксирует точку. Без точки вор ждёт следующей проверки.
             return;
         };
-        tiles.sort_by_key(|&tile| tile_distance2(hero_tile, tile));
-        let chosen = {
-            let creature = &self.creatures[id.0];
-            let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
-            tiles
-                .iter()
-                .copied()
-                .find(|&tile| pathfinder.is_reachable(hero_tile, tile))
-        };
-        let Some(tile) = chosen else {
-            return;
-        };
-        let arrived = distance_squared(position, tile_center(tile)) < ARRIVAL_DISTANCE2
+        let position = self.creatures[id.0].pose.position;
+        let arrived = distance_squared(position, tile_center(exit)) < ARRIVAL_DISTANCE2
             || (self.creatures[id.0].navigation().is_none()
-                && self.hero_go_to_tile(kwd, id, tile, None, time));
+                && self.hero_go_to_tile(kwd, id, exit, None, time));
         if arrived {
             self.creatures[id.0].gold = 0;
             self.remove_creature(kwd, id);
@@ -944,7 +951,6 @@ impl World {
     fn hero_kill_player(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
         self.hero_attack_player_heart(kwd, id, time);
     }
-
     /// Цель «убить игрока»: Сердце игрока-цели и путь к нему.
     ///
     /// Назначение в Java гейтится только тем, что хранитель-цель есть,
@@ -955,20 +961,19 @@ impl World {
     ///
     /// Кандидаты пути — тайлы комнаты Сердца (`KillPlayer.getTarget`:
     /// ближайший по `Point.distance` тайл комнаты сердца), не
-    /// центр±1: ближайший достижимый тайл комнаты выбирает Сердце
-    /// целью боя. Планирование — `creature_agent`: у героя-рабочего и
-    /// у партии с доступными рабочими агент туннелирующий
-    /// (`can_tunnel`, `KillPlayer.getNavigable`), достижимость тогда
-    /// включает туннельные стоимости копаемых тайлов.
-    ///
-    /// Если пути нет даже с туннельными стоимостями, упрощённая
-    /// версия `createSubTasks`/`ObjectiveDigTileTask` (H4): герой
-    /// пробует идти к ближайшему тайлу комнаты Сердца напрямую
-    /// (`wayFound == true` семантика: «идёт прямо к Сердцу»), а
-    /// соседний в сторону цели копаемый сплошной тайл бьёт сам
-    /// (`hero_dig_toward`), когда копать может (рабочий он сам или в
-    /// партии есть стоячий рабочий — условие Java). Вид задачи при
-    /// неудаче сохраняется для повтора, а не завершается `WAIT`.
+    /// центр±1. Планирование — `createSubTasks` (F4): путь к
+    /// ближайшему тайлу комнаты ищется туннелирующим агентом
+    /// (`creature_agent`, `KillPlayer.getNavigable`), а доступность
+    /// шагов пути проверяет сам герой (`isAccessible(…, creature)`):
+    /// сплошные тайлы на пути становятся очередью подзадач
+    /// `GoToTask`/`ObjectiveDigTileTask` (`kill_player_plan`), и герой
+    /// прокапывает преграды по пути, как Java (`kill_player_execute`).
+    /// Когда копать не может никто (не рабочий и в партии нет
+    /// доступного рабочего — условие Java) или преграда не копается,
+    /// план обрывается: герой идёт к последней доступной точке
+    /// (`GoToTask`) и там останавливается. Пути нет вовсе — задачи нет
+    /// (`wayFound == false`), герой ждёт следующей проверки работы.
+    /// Вид задачи при неудаче сохраняется, а не завершается `WAIT`.
     fn hero_attack_player_heart(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
         let Some((owner, target)) = self.hero_enemy_player(id) else {
             return;
@@ -1011,41 +1016,207 @@ impl World {
         }
         hearts.sort_by_key(|&(_, tile)| tile_distance2(hero_tile, tile));
 
-        // Ближайшее Сердце, до ближайшего достижимого тайла его
-        // комнаты есть путь (с туннельными стоимостями агента).
-        let mut nearest_room_tile: Option<Point> = None;
+        // План `KillPlayer.createSubTasks` по ближайшему Сердцу (в Java
+        // одна задача — на Сердце хранителя-цели).
         for &(heart, heart_tile) in &hearts {
             let mut tiles = self.hero_heart_room_tiles(target, heart_tile);
             tiles.sort_by_key(|&tile| tile_distance2(hero_tile, tile));
-            if nearest_room_tile.is_none() {
-                nearest_room_tile = tiles.first().copied();
-            }
-            let any_reachable = {
+            // `KillPlayer.getTarget`: ближайший тайл комнаты Сердца.
+            let path = {
                 let creature = &self.creatures[id.0];
                 let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
-                tiles
-                    .iter()
-                    .any(|&tile| pathfinder.is_reachable(hero_tile, tile))
+                pathfinder.find_path(hero_tile, tiles[0])
             };
-            if any_reachable {
-                let creature = &mut self.creatures[id.0];
-                creature.attack_target = None;
-                creature.heart_attack_target = Some(heart);
-                // Прямую установку поля, как в `hero_kill_creatures`:
-                // `change_state` здесь недоступен (нет rng).
-                creature.ai_state = Some(AiState::Fight);
-                return;
+            let Some(path) = path else {
+                // `wayFound == false`: пути нет даже по породе —
+                // у этого Сердца задачи нет.
+                continue;
+            };
+            match self.kill_player_plan(kwd, id, &path.points) {
+                KillPlayerPlan::FightHeart => {
+                    let creature = &mut self.creatures[id.0];
+                    creature.attack_target = None;
+                    creature.heart_attack_target = Some(heart);
+                    // Прямую установку поля, как в `hero_kill_creatures`:
+                    // `change_state` здесь недоступен (нет rng).
+                    creature.ai_state = Some(AiState::Fight);
+                }
+                KillPlayerPlan::Subtasks(subtasks) => {
+                    self.kill_player_execute(kwd, id, owner, &subtasks, time);
+                }
+                KillPlayerPlan::NoTask => {
+                    let creature = &mut self.creatures[id.0];
+                    creature.attack_target = None;
+                    creature.heart_attack_target = None;
+                }
             }
+            return;
         }
+        // Ни к одному Сердцу пути нет (`getCurrentTask() == null`):
+        // задачи нет, герой ждёт следующей проверки работы.
+        let creature = &mut self.creatures[id.0];
+        creature.attack_target = None;
+        creature.heart_attack_target = None;
+    }
 
-        // Пути нет: прямая попытка к ближайшему тайлу комнаты Сердца
-        // + копание соседнего копаемого тайла (упрощённый H4).
-        if let Some(tile) = nearest_room_tile {
-            if self.creatures[id.0].navigation().is_none() {
-                let _ = self.hero_go_to_tile(kwd, id, tile, None, time);
+    /// Скан `KillPlayer.createSubTasks` по готовому пути (F4): сплошные
+    /// тайлы пути, непроходимые для героя, становятся подзадачами.
+    /// Доступность шага — `NavigationService.isAccessible(lastPoint,
+    /// tile, creature)`: стоимость шага агентом самого героя (без
+    /// туннеля), `None` — непроходим. Подзадачи копания — ровно порода
+    /// на пути; план обрывается на первой некопаемой преграде («Hmm,
+    /// this is it…»), герой идёт к последней доступной точке.
+    fn kill_player_plan(
+        &self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        path: &[Point],
+    ) -> KillPlayerPlan {
+        let creature = &self.creatures[id.0];
+        let agent = self.creature_agent_no_tunnel(kwd, creature);
+        let can_dig = self.kill_player_can_dig(creature);
+        let mut subtasks: Vec<KillPlayerSubtask> = Vec::new();
+        // `first` — первый шаг непроходимого участка: `GoToTask` к
+        // последней доступной точке ставится один раз на участок;
+        // `i != 1` — преграда не вплотную к герою, надо дойти до неё.
+        let mut first = true;
+        for (i, &tile) in path.iter().enumerate().skip(1) {
+            let last_point = path[i - 1];
+            let accessible = get_cost(self, kwd, &agent, Some(last_point), tile, true).is_some();
+            if accessible {
+                first = true;
+                continue;
             }
-            self.hero_dig_toward(kwd, id, owner, tile, time);
+            if i != 1 && first {
+                subtasks.push(KillPlayerSubtask::GoTo(last_point));
+                first = false;
+            }
+            let diggable = self
+                .tile(tile.0, tile.1)
+                .and_then(|tile| self.terrain(kwd, tile))
+                .is_some_and(|terrain| {
+                    terrain.has_flag(terrain_flag::SOLID)
+                        && (terrain.has_flag(terrain_flag::DWARF_CAN_DIG_THROUGH)
+                            || terrain.has_flag(terrain_flag::ATTACKABLE))
+                });
+            if !can_dig || !diggable {
+                return if subtasks.is_empty() {
+                    KillPlayerPlan::NoTask
+                } else {
+                    KillPlayerPlan::Subtasks(subtasks)
+                };
+            }
+            subtasks.push(KillPlayerSubtask::Dig(tile));
+            subtasks.push(KillPlayerSubtask::GoTo(tile));
         }
+        if subtasks.is_empty() {
+            KillPlayerPlan::FightHeart
+        } else {
+            KillPlayerPlan::Subtasks(subtasks)
+        }
+    }
+
+    /// Исполнение плана `KILL_PLAYER` — первый невыполненный шаг
+    /// очереди подзадач `createSubTasks`: `GoToTask` (маршрут к точке;
+    /// идущий герой не переназначается) или `ObjectiveDigTileTask`
+    /// (удар по сплошному тайлу; прокопанные пропускаются, как
+    /// исполненные шаги очереди).
+    fn kill_player_execute(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        owner: u8,
+        subtasks: &[KillPlayerSubtask],
+        time: f64,
+    ) {
+        let Some(hero_tile) = position_tile(self.creatures[id.0].pose.position) else {
+            return;
+        };
+        for &subtask in subtasks {
+            match subtask {
+                KillPlayerSubtask::GoTo(tile) => {
+                    if tile == hero_tile {
+                        continue; // шаг выполнен — герой на точке
+                    }
+                    if self.creatures[id.0].navigation().is_some() {
+                        return; // уже идёт к точке этого плана
+                    }
+                    self.hero_go_to_tile(kwd, id, tile, None, time);
+                    return;
+                }
+                KillPlayerSubtask::Dig(tile) => {
+                    let still_solid = self
+                        .tile(tile.0, tile.1)
+                        .and_then(|tile| self.terrain(kwd, tile))
+                        .is_some_and(|terrain| terrain.has_flag(terrain_flag::SOLID));
+                    if !still_solid {
+                        continue; // тайл прокопан — шаг выполнен
+                    }
+                    // Перед `Dig` очередь ставит `GoTo` на соседний тайл —
+                    // герой у преграды; расхождение планов лечится
+                    // пересборкой на следующем такте.
+                    if hero_tile.0.abs_diff(tile.0) + hero_tile.1.abs_diff(tile.1) == 1 {
+                        self.hero_hit_tile(kwd, id, owner, tile, time);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Гейт копания Java (`KillPlayer.createSubTasks`): рабочий копает
+    /// сам, партия — когда в ней есть доступные рабочие
+    /// (`PartyController.isWorkersAvailable`: живой, недееспособность
+    /// не помеха).
+    fn kill_player_can_dig(&self, creature: &WorldCreature) -> bool {
+        creature.worker
+            || (creature.hero_party_id != 0
+                && self.creatures.iter().any(|member| {
+                    member.hero_party_id == creature.hero_party_id
+                        && member.worker
+                        && !member.is_incapacitated()
+                }))
+            || (creature.party_id.is_some()
+                && self.creatures.iter().any(|member| {
+                    member.party_id == creature.party_id
+                        && member.worker
+                        && !member.is_incapacitated()
+                }))
+    }
+
+    /// Удар по сплошному тайлу (`ObjectiveDigTileTask.executeTask`,
+    /// копают только рабочие): `damage_tile` по гейту перезарядки
+    /// ближнего боя; `true` — удар нанесён.
+    ///
+    /// Замах: хелпер `is_attack_recharged` приватна в `combat.rs`;
+    /// гейт повторён на публичных полях `melee` (`started_at` +
+    /// `recharge / 0.8`, константа `ATTACK_WORK_MODIFIER`), удар
+    /// штампует `started_at`, чтобы боевой автомат видел перезарядку.
+    /// Назначить `DigWork` отсюда нельзя: поля `DigWork` приватны
+    /// модулю `dig_work`, а `assign_diggers` работает только с очередью
+    /// отмеченных тайлов хранителей (`owner >= KEEPER1_ID`) — герои
+    /// в неё не попадают.
+    fn hero_hit_tile(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        owner: u8,
+        tile: Point,
+        time: f64,
+    ) -> bool {
+        const ATTACK_WORK_MODIFIER: f32 = 0.8;
+        let recharged = {
+            let melee = &self.creatures[id.0].melee;
+            melee.started_at.is_none_or(|started| {
+                started + f64::from(melee.recharge / ATTACK_WORK_MODIFIER) < time
+            })
+        };
+        if !recharged {
+            return false;
+        }
+        let _ = self.damage_tile(kwd, tile.0, tile.1, owner);
+        self.creatures[id.0].melee.started_at = Some(time);
+        true
     }
 
     /// Тайлы комнаты Сердца: комната тайла Сердца, иначе все комнаты
@@ -1072,87 +1243,6 @@ impl World {
             tiles.push(heart_tile);
         }
         tiles
-    }
-
-    /// Упрощённая подзадача копания `KillPlayer.createSubTasks` (H4):
-    /// соседний ортогональный сплошной копаемый тайл (`SOLID` +
-    /// `DWARF_CAN_DIG_THROUGH`|`ATTACKABLE`), ближайший к цели, герой
-    /// бьёт `damage_tile` — но только когда копать может по Java
-    /// (сам рабочий или в партии есть не недееспособный рабочий) и
-    /// только по перезарядке ближнего боя.
-    ///
-    /// Замах: хелпер `is_attack_recharged` приватна в `combat.rs`;
-    /// гейт повторён на публичных полях `melee` (`started_at` +
-    /// `recharge / 0.8`, константа `ATTACK_WORK_MODIFIER`), удар
-    /// штампует `started_at`, чтобы боевой автомат видел перезарядку.
-    /// Назначить `DigWork` отсюда нельзя: поля `DigWork` приватны
-    /// модулю `dig_work`, а `assign_diggers` работает только с очередью
-    /// отмеченных тайлов хранителей (`owner >= KEEPER1_ID`) — герои
-    /// в неё не попадают.
-    fn hero_dig_toward(
-        &mut self,
-        kwd: &KwdFile,
-        id: WorldCreatureId,
-        owner: u8,
-        goal: Point,
-        time: f64,
-    ) {
-        let (position, worker, party_id) = {
-            let creature = &self.creatures[id.0];
-            (
-                creature.pose.position,
-                creature.worker,
-                creature.party_id,
-            )
-        };
-        let party_workers = party_id.is_some_and(|party| {
-            self.creatures.iter().any(|other| {
-                other.party_id == Some(party) && other.worker && !other.is_incapacitated()
-            })
-        });
-        if !worker && !party_workers {
-            return;
-        }
-        let Some(hero_tile) = position_tile(position) else {
-            return;
-        };
-        let mut diggable: Vec<Point> = Vec::new();
-        for (dx, dy) in [(0i32, -1i32), (1, 0), (0, 1), (-1, 0)] {
-            let (Ok(x), Ok(y)) = (
-                u16::try_from(i32::from(hero_tile.0) + dx),
-                u16::try_from(i32::from(hero_tile.1) + dy),
-            ) else {
-                continue;
-            };
-            let Some(tile) = self.tile(x, y) else {
-                continue;
-            };
-            let solid_diggable = self.terrain(kwd, tile).is_some_and(|terrain| {
-                terrain.has_flag(terrain_flag::SOLID)
-                    && (terrain.has_flag(terrain_flag::DWARF_CAN_DIG_THROUGH)
-                        || terrain.has_flag(terrain_flag::ATTACKABLE))
-            });
-            if solid_diggable {
-                diggable.push((x, y));
-            }
-        }
-        diggable.sort_by_key(|&tile| tile_distance2(tile, goal));
-        let Some(tile) = diggable.first().copied() else {
-            return;
-        };
-        // Гейт перезарядки ближнего боя (см. выше).
-        const ATTACK_WORK_MODIFIER: f32 = 0.8;
-        let recharged = {
-            let melee = &self.creatures[id.0].melee;
-            melee.started_at.is_none_or(|started| {
-                started + f64::from(melee.recharge / ATTACK_WORK_MODIFIER) < time
-            })
-        };
-        if !recharged {
-            return;
-        }
-        let _ = self.damage_tile(kwd, tile.0, tile.1, owner);
-        self.creatures[id.0].melee.started_at = Some(time);
     }
 }
 
@@ -1656,9 +1746,10 @@ mod tests {
         assert!(!world.creatures[id.0].removed);
     }
 
-    /// `STEAL_GOLD` побег: у портала вор теряет всё золото и удаляется
-    /// из уровня (`executeTask` + `removeEscapedThieves`), куча на месте
-    /// не выпадает.
+    /// `STEAL_GOLD` побег: точка выхода фиксируется при назначении задачи
+    /// (`getExit` — координаты вора); там вор теряет всё золото и
+    /// удаляется из уровня (`executeTask` + `removeEscapedThieves`),
+    /// куча на месте не выпадает.
     #[test]
     fn steal_gold_escape_removes_thief_at_portal() {
         let (kwd, mut world) = steal_fixture();
@@ -1681,16 +1772,22 @@ mod tests {
         world.creatures[id.0].max_gold = 1000;
         assert_eq!(world.add_gold(&kwd, TARGET_PLAYER, Some((6, 2)), 500), 0);
 
-        world.creatures[id.0].pose.position = [6.0, 2.0];
+        // Назначение задачи: точка выхода — координаты вора (1, 1)
+        // (`getExit` в конструкторе `StealGold`).
         world.hero_objective_update(&kwd, id, 0.0);
+
+        // Кража на месте кучи.
+        world.creatures[id.0].pose.position = [6.0, 2.0];
+        world.hero_objective_update(&kwd, id, 0.1);
         assert_eq!(world.creatures[id.0].gold, 250);
         assert_eq!(
             world.creatures[id.0].hero_objective_target,
             STEAL_GOLD_ESCAPE_TARGET
         );
 
-        // Маршрут к порталу; по прибытии — удаление без выпавшего золота.
-        world.hero_objective_update(&kwd, id, 0.1);
+        // Маршрут к зафиксированной точке выхода; по прибытии —
+        // удаление без выпавшего золота.
+        world.hero_objective_update(&kwd, id, 0.2);
         assert_eq!(
             world.creature(id).expect("thief").navigation().expect("route").target,
             (1, 1),
@@ -1698,7 +1795,7 @@ mod tests {
         );
         let objects_before = world.objects().count();
         world.creatures[id.0].pose.position = [1.0, 1.0];
-        world.hero_objective_update(&kwd, id, 0.2);
+        world.hero_objective_update(&kwd, id, 0.3);
         assert!(world.creatures[id.0].removed, "вор ушёл из уровня");
         assert_eq!(world.creatures[id.0].gold, 0, "золото унесено, не выброшено");
         assert_eq!(
@@ -2654,6 +2751,325 @@ mod tests {
             "Сердце берётся целью по достижимому тайлу его комнаты"
         );
         assert_eq!(creature.ai_state(), Some(AiState::Fight));
+    }
+
+    /// Копаемая порода и непроходимая скала для `KILL_PLAYER`.
+    const DIG_ROCK: u8 = 3;
+    const IMPASSABLE: u8 = 4;
+
+    /// `KILL_PLAYER`: герой-лидер на (1, 2), цель — игрок 3. Колонна
+    /// x=5..8 — порода; при `crossing` — копаемая на строке y=2
+    /// (единственный проход к Сердцу), иначе непроходимая везде.
+    /// `decoy` — копаемый карман (2, 2) у героя, никуда не ведущий.
+    fn dig_fixture(crossing: bool, decoy: bool) -> (KwdFile, World) {
+        let party = HeroParty {
+            trigger_id: PARTY_TRIGGER_ID,
+            id: PARTY_ID,
+            hero_party_members: vec![member(
+                1,
+                1,
+                2,
+                thing_creature_flag::WILL_FIGHT | thing_creature_flag::LEADER,
+                objective::KILL_PLAYER,
+                0,
+                TARGET_PLAYER,
+            )],
+            ..HeroParty::default()
+        };
+        let mut tiles: Vec<Tile> = (0..HEIGHT)
+            .flat_map(|y| {
+                (0..WIDTH).map(move |x| Tile {
+                    terrain_id: if (5..9).contains(&x) {
+                        if y == 2 && crossing {
+                            DIG_ROCK
+                        } else {
+                            IMPASSABLE
+                        }
+                    } else {
+                        1
+                    },
+                    player_id: TARGET_PLAYER,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                })
+            })
+            .collect();
+        if decoy {
+            // Копаемый карман (2, 2) — сосед героя, никуда не ведущий.
+            tiles[2 * usize::from(WIDTH) + 2].terrain_id = DIG_ROCK;
+        }
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                trigger_id: 1,
+                ticks_per_sec: 30,
+                ..LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: u32::from(WIDTH),
+                height: u32::from(HEIGHT),
+                tiles,
+            }),
+            terrain_tiles: Some(
+                [
+                    (
+                        1,
+                        Terrain {
+                            terrain_id: 1,
+                            flags: terrain_flag::OWNABLE,
+                            ..Terrain::default()
+                        },
+                    ),
+                    (
+                        DIG_ROCK,
+                        Terrain {
+                            terrain_id: DIG_ROCK,
+                            flags: terrain_flag::SOLID | terrain_flag::DWARF_CAN_DIG_THROUGH,
+                            starting_health: 100,
+                            max_health: 100,
+                            destroyed_type_terrain_id: 1,
+                            ..Terrain::default()
+                        },
+                    ),
+                    (
+                        IMPASSABLE,
+                        Terrain {
+                            terrain_id: IMPASSABLE,
+                            flags: terrain_flag::SOLID,
+                            starting_health: 100,
+                            max_health: 100,
+                            ..Terrain::default()
+                        },
+                    ),
+                ]
+                .into(),
+            ),
+            creatures: Some([(1, creature_def(1, 2.0))].into_iter().collect()),
+            players: Some(
+                [(
+                    TARGET_PLAYER,
+                    Player {
+                        player_id: TARGET_PLAYER,
+                        ..Player::default()
+                    },
+                )]
+                .into(),
+            ),
+            things: Some(vec![Thing::HeroParty(party)]),
+            ..KwdFile::default()
+        };
+        let variable_id = MiscType::DigRockHealth.value();
+        kwd.vars.variables.insert(
+            variable_id,
+            MiscVariable {
+                variable_id,
+                value: -300_000.0,
+                ..Default::default()
+            },
+        );
+        let world = World::new(&kwd, &[TARGET_PLAYER]).expect("world");
+        (kwd, world)
+    }
+
+    /// Сердце игрока-цели на (9, 2) с комнатой из одного тайла.
+    fn push_dig_heart(world: &mut World) -> crate::world::WorldObjectId {
+        world.rooms.push(crate::world::RoomInstance {
+            room_id: HEART_ROOM_ID,
+            terrain_id: 0,
+            has_thing: false,
+            direction: None,
+            initial_health: 100,
+            coordinates: vec![(9, 2)],
+            owner_id: TARGET_PLAYER,
+            health: 100,
+            max_health: 100,
+            destroyed: false,
+            wall_sections: Vec::new(),
+        });
+        world.push_object(crate::world::WorldObject {
+            object_id: OBJECT_HEART_ID,
+            owner_id: TARGET_PLAYER,
+            position: [9.0, crate::world::FLOOR_HEIGHT, 2.0],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            loose_gold_max: None,
+            health: Some(crate::movement::Health {
+                current: 100,
+                maximum: 100,
+            }),
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+            decay: None,
+        })
+    }
+
+    /// `KILL_PLAYER` (F4): герой прокапывает породу по пути, как
+    /// `KillPlayer.createSubTasks` — первый шаг плана `GoToTask` к
+    /// последней доступной точке, затем `ObjectiveDigTileTask` барьеров
+    /// пути по одному; после прохода Сердце берётся целью боя.
+    #[test]
+    fn kill_player_digs_along_path_and_fights_heart() {
+        let (kwd, mut world) = dig_fixture(true, false);
+        let heart = push_dig_heart(&mut world);
+        let ids = world.spawn_hero_party(&kwd, party_thing(&kwd));
+        let id = ids[0];
+        world.creatures[id.0].worker = true;
+
+        // Первый шаг плана — маршрут к последней доступной точке (4, 2).
+        world.hero_objective_update(&kwd, id, 0.0);
+        assert_eq!(
+            world.creature(id).expect("hero")
+                .navigation()
+                .expect("route")
+                .target,
+            (4, 2),
+            "маршрут — к последней доступной точке перед породой"
+        );
+        assert_eq!(world.creature(id).expect("hero").heart_attack_target(), None);
+
+        // Прокапывает барьеры пути по одному; на каждом такте — маршрут
+        // к следующей точке или удар по ближайшему барьеру.
+        let mut time = 0.1;
+        for _ in 0..24 {
+            let route = world.creature(id).expect("hero").navigation().map(|route| route.target);
+            if let Some((x, y)) = route {
+                world.creatures[id.0].pose.position = [f32::from(x), f32::from(y)];
+                world.creatures[id.0].stop_navigation();
+            }
+            world.hero_objective_update(&kwd, id, time);
+            time += 0.1;
+            if world.creature(id).expect("hero").heart_attack_target().is_some() {
+                break;
+            }
+        }
+
+        let creature = world.creature(id).expect("hero");
+        assert_eq!(
+            creature.heart_attack_target(),
+            Some(heart),
+            "после прохода Сердце — цель боя"
+        );
+        assert_eq!(creature.ai_state(), Some(AiState::Fight));
+        assert_eq!(
+            creature.hero_objective_kind(),
+            objective::KILL_PLAYER,
+            "бой ведёт боевой автомат, задача остаётся"
+        );
+        for x in 5..9u16 {
+            assert_eq!(
+                world.tile(x, 2).expect("tile").terrain_id,
+                1,
+                "порода на ({x}, 2) прокопана"
+            );
+        }
+        // Непроходимая скала мимо пути не копается.
+        for y in [0u16, 1, 3, 4, 5] {
+            assert_eq!(
+                world.tile(6, y).expect("tile").terrain_id,
+                IMPASSABLE,
+                "скала мимо пути (6, {y}) не тронута"
+            );
+        }
+    }
+
+    /// `KILL_PLAYER` (F4): непроходимый хвост — пути к Сердцу нет даже
+    /// по породе (`wayFound == false`, `getCurrentTask() == null`):
+    /// задачи нет, герой не копает и не идёт, вид задачи сохраняется
+    /// для повтора.
+    #[test]
+    fn kill_player_impassable_tail_gives_no_task() {
+        let (kwd, mut world) = dig_fixture(false, true);
+        let _heart = push_dig_heart(&mut world);
+        let ids = world.spawn_hero_party(&kwd, party_thing(&kwd));
+        let id = ids[0];
+        world.creatures[id.0].worker = true;
+
+        for step in 0..3 {
+            world.hero_objective_update(&kwd, id, f64::from(step) * 0.1);
+            let creature = world.creature(id).expect("hero");
+            assert_eq!(
+                creature.hero_objective_kind(),
+                objective::KILL_PLAYER,
+                "вид задачи сохранён для повтора"
+            );
+            assert!(
+                creature.navigation().is_none(),
+                "маршрута нет: пути к Сердцу нет вовсе"
+            );
+            assert_eq!(creature.heart_attack_target(), None);
+            assert_eq!(
+                world.tile(2, 2).expect("tile").terrain_id,
+                DIG_ROCK,
+                "копаемый карман у героя не бьётся без пути к Сердцу"
+            );
+        }
+    }
+
+    /// `STEAL_GOLD` (F4): точка выхода фиксируется при назначении задачи
+    /// (`StolenGold.exit`, `StealGold.java:170`) — повторный побег ведёт
+    /// в ту же точку, даже если ближайший портал другой.
+    #[test]
+    fn steal_gold_escape_repeats_the_same_exit() {
+        let (kwd, mut world) = steal_fixture();
+        // Геройский портал у самой кучи — ближайший; зафиксированная
+        // точка выхода — стартовый тайл вора (1, 1).
+        world.rooms.push(crate::world::RoomInstance {
+            room_id: HERO_PORTAL_ROOM_ID,
+            terrain_id: 0,
+            has_thing: false,
+            direction: None,
+            initial_health: 100,
+            coordinates: vec![(6, 1)],
+            owner_id: crate::world::NEUTRAL_PLAYER_ID,
+            health: 100,
+            max_health: 100,
+            destroyed: false,
+            wall_sections: Vec::new(),
+        });
+        let ids = world.spawn_hero_party(&kwd, party_thing(&kwd));
+        let id = ids[0];
+        world.creatures[id.0].max_gold = 1000;
+        assert_eq!(world.add_gold(&kwd, TARGET_PLAYER, Some((6, 2)), 500), 0);
+
+        // Назначение задачи: выход — координаты вора (1, 1).
+        world.hero_objective_update(&kwd, id, 0.0);
+
+        // Кража.
+        world.creatures[id.0].pose.position = [6.0, 2.0];
+        world.hero_objective_update(&kwd, id, 0.1);
+        assert_eq!(world.creatures[id.0].gold, 250);
+
+        // Побег: маршрут к зафиксированной точке, не к ближайшему порталу.
+        world.hero_objective_update(&kwd, id, 0.2);
+        assert_eq!(
+            world.creature(id).expect("thief")
+                .navigation()
+                .expect("route")
+                .target,
+            (1, 1),
+            "выход — зафиксированная точка входа вора"
+        );
+
+        // Повторный побег из другой точки — в ту же зафиксированную точку.
+        world.creatures[id.0].pose.position = [4.0, 2.0];
+        world.creatures[id.0].stop_navigation();
+        world.hero_objective_update(&kwd, id, 0.3);
+        assert_eq!(
+            world.creature(id).expect("thief")
+                .navigation()
+                .expect("route")
+                .target,
+            (1, 1),
+            "повторный побег ведёт в ту же точку"
+        );
+
+        // По прибытии вор уходит с золотом.
+        world.creatures[id.0].pose.position = [1.0, 1.0];
+        world.hero_objective_update(&kwd, id, 0.4);
+        assert!(world.creatures[id.0].removed, "вор ушёл из уровня");
+        assert_eq!(world.creatures[id.0].gold, 0, "золото унесено");
     }
 
     /// H7: лидер недееспособен — первый стоящий ведомый получает его
