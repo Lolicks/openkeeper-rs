@@ -27,7 +27,7 @@ use ok_assets::kwd::catalog2::trap_flag;
 use ok_assets::kwd::creatures::{creature_flag, Creature};
 use ok_assets::kwd::KwdFile;
 use ok_game::keeper::Keeper;
-use ok_game::world::{AiState, CreatureCondition, CreatureMood, WorldCreature, OBJECT_HEART_ID};
+use ok_game::world::{CreatureCondition, CreatureMood, WorldCreature, OBJECT_HEART_ID};
 use ok_game::World;
 
 /// Цвет 0xAARRGGBB — как `D3DCOLOR` и Java `int[] argb`.
@@ -178,6 +178,41 @@ impl CreatureUiState {
         Self::Unhappy,
         Self::Angry,
     ];
+
+    /// Порт `CreatureUIState.matches`: IDLE, FIGHT и BUSY исключают друг
+    /// друга, WORK — занятое существо с задачей; настроения по
+    /// `moodState`; DEFENCE не соответствует никому.
+    pub fn matches(self, creature: &WorldCreature, mood_state: u8) -> bool {
+        match self {
+            Self::Idle => creature.is_idle(),
+            Self::Fight => creature.is_fighting(),
+            Self::Busy => creature.is_busy(),
+            Self::Work => creature.is_working(),
+            Self::Defence => false,
+            Self::Happy => mood_state == 0,
+            Self::Unhappy => mood_state == 1,
+            Self::Angry => mood_state == 2,
+        }
+    }
+
+    /// Ярлык подписи `#tab-*` карточки, по которому кликают.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Busy => "busy",
+            Self::Fight => "fight",
+            Self::Work => "work",
+            Self::Defence => "defence",
+            Self::Happy => "happy",
+            Self::Unhappy => "unhappy",
+            Self::Angry => "angry",
+        }
+    }
+
+    /// Состояние по ярлыку подписи; `total` (и неизвестное) — без фильтра.
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|state| state.label() == label)
+    }
 }
 
 /// Порт `WorkerAmountControl.State`.
@@ -215,6 +250,7 @@ pub struct CreatureCard {
     pub busy: i32,
     pub work: i32,
     pub fight: i32,
+    pub defence: i32,
     pub happy: i32,
     pub unhappy: i32,
     pub angry: i32,
@@ -227,11 +263,29 @@ impl CreatureCard {
             CreatureUiState::Busy => self.busy,
             CreatureUiState::Fight => self.fight,
             CreatureUiState::Work => self.work,
-            CreatureUiState::Defence => 0,
+            CreatureUiState::Defence => self.defence,
             CreatureUiState::Happy => self.happy,
             CreatureUiState::Unhappy => self.unhappy,
             CreatureUiState::Angry => self.angry,
         }
+    }
+
+    /// Значения ярлыков `#tab-*` карточки (`CreatureCardControl`).
+    pub fn label_counts(&self) -> std::collections::BTreeMap<String, i32> {
+        [
+            ("total", self.total),
+            ("idle", self.idle),
+            ("busy", self.busy),
+            ("work", self.work),
+            ("fight", self.fight),
+            ("defence", self.defence),
+            ("happy", self.happy),
+            ("unhappy", self.unhappy),
+            ("angry", self.angry),
+        ]
+        .into_iter()
+        .map(|(label, value)| (label.to_string(), value))
+        .collect()
     }
 }
 
@@ -282,6 +336,9 @@ pub struct HudValues {
     /// Порт компонента `PayDayClock` из `World::pay_day_clock`.
     pub pay_day_clock: Option<PayDayClock>,
     pub creatures: HudCreatures,
+    /// Перезарядка заклинаний хранителя (`spellRechargeLeft`):
+    /// (id заклинания, оставшаяся доля 0..1).
+    pub spell_recharge: Vec<(i16, f32)>,
     /// Сколько битв существ игрока видно (`Battle` в порт ещё не перенесён).
     pub battles: usize,
     /// Порт `CallToArms.isUp` для знамени игрока.
@@ -333,6 +390,10 @@ pub struct HudTabItem {
     pub is_worker: bool,
     pub count: Option<i32>,
     pub research: Option<i32>,
+    /// Цифры карточки существа по ярлыкам `#tab-<режим>`
+    /// (`CreatureCardControl`): total/idle/busy/work/fight/defence/
+    /// happy/unhappy/angry. У иконок не-существ пусто.
+    pub card_counts: Option<std::collections::BTreeMap<String, i32>>,
 }
 
 impl Default for HudTabItem {
@@ -354,6 +415,7 @@ impl Default for HudTabItem {
             is_worker: false,
             count: None,
             research: None,
+            card_counts: None,
         }
     }
 }
@@ -1348,6 +1410,7 @@ impl HudValues {
             pay_day_cost,
             pay_day_clock,
             creatures: HudCreatures::from_world(world, kwd, player_id),
+            spell_recharge: spell_recharge_from_world(world, kwd, player_id),
             battles: world.player_battles(player_id).len(),
             call_to_arms_raised: world
                 .banners()
@@ -1375,6 +1438,7 @@ impl HudValues {
             pay_day_cost,
             pay_day_clock,
             creatures: HudCreatures::default(),
+            spell_recharge: spell_recharge_from_world(world, &KwdFile::default(), player_id),
             battles: world.player_battles(player_id).len(),
             call_to_arms_raised: world
                 .banners()
@@ -1413,11 +1477,15 @@ impl HudCreatures {
                 }
                 let worker = workers.as_mut().expect("worker just created");
                 if creature.condition != CreatureCondition::Dead {
+                    // `updateWorkerStatistics`: чужая логика — idle, затем
+                    // fight по AttackTarget, иначе busy.
                     worker.total += 1;
-                    match creature_ui_state(creature) {
-                        CreatureUiState::Idle => worker.idle += 1,
-                        CreatureUiState::Fight => worker.fight += 1,
-                        _ => worker.busy += 1,
+                    if creature.is_idle() {
+                        worker.idle += 1;
+                    } else if creature.attack_target().is_some() {
+                        worker.fight += 1;
+                    } else {
+                        worker.busy += 1;
                     }
                 }
                 continue;
@@ -1437,23 +1505,23 @@ impl HudCreatures {
                 ..CreatureCard::default()
             });
             card.total += 1;
-            match creature_ui_state(creature) {
-                CreatureUiState::Idle => card.idle += 1,
-                CreatureUiState::Fight => card.fight += 1,
-                CreatureUiState::Work => {
-                    card.busy += 1;
-                    card.work += 1;
+            // Каждый ярлык считается своим `matches`, как `updateCreatureCardCounts`:
+            // WORK входит и в BUSY (занятое существо), IDLE/FIGHT/BUSY
+            // исключают друг друга, настроения считаются отдельно.
+            let mood_state = creature_mood_state(creature, kwd);
+            for state in CreatureUiState::ALL {
+                if state.matches(creature, mood_state) {
+                    match state {
+                        CreatureUiState::Idle => card.idle += 1,
+                        CreatureUiState::Busy => card.busy += 1,
+                        CreatureUiState::Fight => card.fight += 1,
+                        CreatureUiState::Work => card.work += 1,
+                        CreatureUiState::Defence => card.defence += 1,
+                        CreatureUiState::Happy => card.happy += 1,
+                        CreatureUiState::Unhappy => card.unhappy += 1,
+                        CreatureUiState::Angry => card.angry += 1,
+                    }
                 }
-                _ => card.busy += 1,
-            }
-            // Настроение считается отдельно от вида деятельности
-            // (`CreatureUIState.matches`: HAPPY/UNHAPPY/ANGRY по
-            // `mood.getState(порог)`), одна и та же сущность попадает и в
-            // карточку активности, и в карточку настроения.
-            match creature_mood_state(creature, kwd) {
-                0 => card.happy += 1,
-                1 => card.unhappy += 1,
-                _ => card.angry += 1,
             }
         }
 
@@ -1512,7 +1580,32 @@ fn heart_health_percent(world: &World, player_id: u8) -> i32 {
         .unwrap_or(0)
 }
 
-fn card_type_id(kwd: &KwdFile, creature_id: i16) -> i16 {
+/// `PlayerScreenController.updateSpellRecharge`: у каждого сотворённого
+/// заклинания с `KeeperSpellCast` остаток перезарядки от момента каста
+/// (доля 0..1 от `rechargeTime`; пауза время не двигает, а клиентское
+/// время мира в порте уже стоит на паузе).
+pub fn spell_recharge_from_world(
+    world: &World,
+    kwd: &KwdFile,
+    player_id: u8,
+) -> Vec<(i16, f32)> {
+    let now = world.game_time();
+    world
+        .spell_casts
+        .iter()
+        .filter(|((player, _), _)| *player == player_id)
+        .filter_map(|(&(_, spell_id), &cast_time)| {
+            let recharge = World::keeper_spell(kwd, spell_id)?.recharge_time;
+            if recharge <= 0.0 {
+                return None;
+            }
+            let left = (f64::from(recharge) - (now - cast_time)).max(0.0);
+            (left > 0.0).then(|| (spell_id, (left / f64::from(recharge)) as f32))
+        })
+        .collect()
+}
+
+pub fn card_type_id(kwd: &KwdFile, creature_id: i16) -> i16 {
     kwd.creatures
         .as_ref()
         .and_then(|creatures| creatures.get(&creature_id))
@@ -1524,13 +1617,11 @@ fn creature_definition(kwd: &KwdFile, card_id: i16) -> Option<&Creature> {
     kwd.creatures.as_ref()?.get(&card_id)
 }
 
-/// Порт `CreatureUIState.matches`: IDLE, FIGHT и BUSY исключают друг друга;
-/// WORK — занятое существо с задачей. Защита, как в Java, никому не
-/// соответствует (ничто не отличает оборону от атаки).
 /// `CreatureUIState.matches` для HAPPY/UNHAPPY/ANGRY: `mood.getState(
 /// toRuntimeThreshold(Creature.Attributes.unhappyThreshold))`, у существа
-/// без настроения — 0.
-fn creature_mood_state(creature: &WorldCreature, kwd: &KwdFile) -> u8 {
+/// без настроения — 0. Состояния активности (`matches`) живут у
+/// `CreatureUiState` и `WorldCreature` (`is_idle`/`is_fighting`/...).
+pub fn creature_mood_state(creature: &WorldCreature, kwd: &KwdFile) -> u8 {
     let Some(mood) = creature.mood() else {
         return 0;
     };
@@ -1544,31 +1635,6 @@ fn creature_mood_state(creature: &WorldCreature, kwd: &KwdFile) -> u8 {
             ))
         });
     mood.state(threshold)
-}
-
-fn creature_ui_state(creature: &WorldCreature) -> CreatureUiState {
-    let state = creature.ai_state();
-    let idle = state == Some(AiState::Idle);
-    if idle {
-        return CreatureUiState::Idle;
-    }
-    if matches!(
-        state,
-        Some(AiState::Fight) | Some(AiState::MeleeAttack) | Some(AiState::BackOff)
-    ) {
-        return CreatureUiState::Fight;
-    }
-    if matches!(
-        state,
-        Some(AiState::Work)
-            | Some(AiState::Eating)
-            | Some(AiState::Sleeping)
-            | Some(AiState::TellingOff)
-            | Some(AiState::CallToArms)
-    ) {
-        return CreatureUiState::Work;
-    }
-    CreatureUiState::Busy
 }
 
 fn creature_items(creatures: &HudCreatures) -> Vec<HudTabItem> {
@@ -1596,6 +1662,7 @@ fn creature_items(creatures: &HudCreatures) -> Vec<HudTabItem> {
             count: Some(card.total),
             discovered: true,
             enabled: true,
+            card_counts: Some(card.label_counts()),
             ..HudTabItem::default()
         });
     }
@@ -2326,6 +2393,30 @@ mod tests {
         let elements = model.elements();
         assert!(elements.iter().any(|element| element.id == "creature_1"));
         assert!(elements.iter().any(|element| element.id == "creature_5"));
+    }
+
+    #[test]
+    fn card_label_counts_and_state_labels() {
+        let card = CreatureCard {
+            total: 4,
+            idle: 1,
+            busy: 2,
+            work: 1,
+            fight: 1,
+            defence: 0,
+            happy: 2,
+            unhappy: 1,
+            angry: 1,
+            ..CreatureCard::default()
+        };
+        let counts = card.label_counts();
+        assert_eq!(counts["total"], 4);
+        assert_eq!(counts["work"], 1);
+        assert_eq!(counts["angry"], 1);
+        // `tabs` ярлыков: по ярлыку клик находит фильтр, `total` — без.
+        assert_eq!(CreatureUiState::from_label("idle"), Some(CreatureUiState::Idle));
+        assert_eq!(CreatureUiState::from_label("moods"), None);
+        assert_eq!(CreatureUiState::from_label("total"), None);
     }
 
     #[test]

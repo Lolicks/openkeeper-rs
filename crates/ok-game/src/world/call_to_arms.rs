@@ -141,6 +141,7 @@ impl World {
         self.add_keeper_mana(owner_id, -cost);
         // `entityData.setComponent(lastCast, new KeeperSpellCast(...))`.
         self.mana.record_spell_cast(owner_id, spell_id, now);
+        self.spell_casts.insert((owner_id, spell_id), now);
 
         // Старое знамя того же хранителя опускается, а время содержания
         // нового не сдвигается: перемещение знамени не покупает время.

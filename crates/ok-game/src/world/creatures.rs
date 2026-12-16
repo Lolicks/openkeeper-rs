@@ -1460,6 +1460,40 @@ impl WorldCreature {
         self.collect_work.as_ref()
     }
 
+    /// `TaskComponent` есть: у работы есть тип или она из тех, что в порте
+    /// не имеют текстового типа (охрана, пытки, азартные игры, жалованье,
+    /// разведка настроения).
+    pub fn has_task(&self) -> bool {
+        self.current_task_kind() != CreatureTaskKind::None
+            || self.guard_work.is_some()
+            || self.torture_work.is_some()
+            || self.gamble_work.is_some()
+            || self.pay_work.is_some()
+            || self
+                .mood_work
+                .is_some_and(|mood| mood.task == super::MoodTask::Explore)
+    }
+
+    /// `CreatureUIState.matches` для IDLE: автомат `CreatureState` простаивает.
+    pub fn is_idle(&self) -> bool {
+        self.ai_state == Some(AiState::Idle)
+    }
+
+    /// `CreatureUIState.matches` для FIGHT: не простаивает и есть цель атаки.
+    pub fn is_fighting(&self) -> bool {
+        self.ai_state != Some(AiState::Idle) && self.attack_target.is_some()
+    }
+
+    /// `CreatureUIState.matches` для BUSY: не простаивает и не дерётся.
+    pub fn is_busy(&self) -> bool {
+        self.ai_state != Some(AiState::Idle) && self.attack_target.is_none()
+    }
+
+    /// `CreatureUIState.matches` для WORK: занятое существо с задачей.
+    pub fn is_working(&self) -> bool {
+        self.is_busy() && self.has_task()
+    }
+
     pub(super) fn stopped_or_at_walk_end(&self) -> bool {
         self.navigation.as_ref().is_none_or(|nav| {
             nav.waypoints

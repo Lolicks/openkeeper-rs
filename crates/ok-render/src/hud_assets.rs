@@ -358,10 +358,23 @@ impl HudAssets {
                     state.hovered_item,
                     state.tab_scroll,
                 );
+                // `setSpellRecharge`: полупрозрачный белый «пирог» поверх
+                // иконки заклинания, сжимается по мере перезарядки
+                // (`ResearchEffectControl.setResearch`).
+                if state.active_tab == HudTab::Spells {
+                    draw_spell_recharge(
+                        &mut commands,
+                        area,
+                        items,
+                        &values.spell_recharge,
+                        state.tab_scroll,
+                    );
+                }
             }
         }
         // `workerEqual` вкладки существ (`WorkerEqualControl`): значок
-        // режима карточек `t-cp-<state>.png` поверх `#equal`.
+        // режима карточек `t-cp-<state>.png` поверх `#equal`, цифры карточек
+        // под ним (текст `#tab-*` контрола `creature`, стиль `text`).
         if state.active_tab == HudTab::Creatures {
             if let Some(rect) = screen.rect("tab-workers-equal") {
                 let texture = format!(
@@ -377,6 +390,17 @@ impl HudAssets {
                             color: 0xFFFF_FFFF,
                         },
                     });
+                }
+            }
+            if let Some(items) = state.active_items.as_ref() {
+                if let Some(area) = screen.rect("tab-creature-content") {
+                    draw_tab_item_texts(
+                        &mut commands,
+                        area,
+                        items,
+                        state.worker_view,
+                        state.tab_scroll,
+                    );
                 }
             }
         }
@@ -548,6 +572,40 @@ impl HudAssets {
     /// [`HudAssets::commands`]); `None` — не HUD или fallback на старый HUD.
     pub fn hit(&self, x: f32, y: f32) -> Option<HudAction> {
         self.hit_with_items(x, y, None, HudTab::Creatures, 0)
+    }
+
+    /// Ярлык карточки существа под точкой (`#tab-<режим>` в
+    /// `MyControls.xml`): по нему клик фильтрует существ (`zoomTo(idle)` и
+    /// т.п.). `None` для `total` и вне карточек.
+    pub fn card_state_at(
+        &self,
+        x: f32,
+        y: f32,
+        items: &[crate::hud::HudTabItem],
+        view: crate::hud::WorkerView,
+        scroll: i32,
+    ) -> Option<crate::hud::CreatureUiState> {
+        let screen = self.document.screen("hud")?;
+        let area = screen.rect("tab-creature-content")?;
+        let (_, labels) = CARD_SECTIONS.iter().find(|(mode, _)| *mode == view)?;
+        let index = tab_item_index_at(area, items.len(), scroll, x, y)?;
+        let rows = tab_rows(area, items.len());
+        let height = tab_row_height(area, items.len());
+        let step = height + TAB_ICON_MARGIN;
+        let column = index / rows;
+        let row = index % rows;
+        let icon_x = area[0] + column as f32 * step - scroll.max(0) as f32 * step;
+        let icon_y = area[1] + row as f32 * height;
+        let padding = 6.0;
+        let inner = (height - padding * 2.0).max(0.0);
+        let line_h = inner / labels.len() as f32;
+        if x < icon_x + padding || x > icon_x + height - padding {
+            return None;
+        }
+        let line = ((y - icon_y - padding) / line_h.max(1.0)).floor() as usize;
+        labels
+            .get(line)
+            .and_then(|label| crate::hud::CreatureUiState::from_label(label))
     }
 
     /// Секция `workerEqual` под точкой (вкладка существ): режим карточек
@@ -839,6 +897,154 @@ ooms	ba");
                     },
                 });
             }
+        }
+    }
+}
+
+/// Области подписей карточки (`#tab-total`, `#tab-jobs`, `#tab-fights`,
+/// `#tab-moods` в `MyControls.xml`): панель во всю карточку с отступом 6px,
+/// строки поровну. Для вкладки режима — список (id подписи, доля).
+const CARD_SECTIONS: [(crate::hud::WorkerView, &[&str]); 4] = [
+    (crate::hud::WorkerView::Total, &["total"]),
+    (crate::hud::WorkerView::Jobs, &["idle", "work", "fight", "busy"]),
+    (crate::hud::WorkerView::Fights, &["fight", "defence", "busy"]),
+    (crate::hud::WorkerView::Moods, &["happy", "unhappy", "angry"]),
+];
+
+/// Цифры карточек существ: у каждой иконки вкладки подпись `#tab-<режим>`
+/// (одна строка для TOTAL, по строке на ярлык для остальных режимов),
+/// центр по ширине иконки, шрифт `Ingame18` стиля `text`.
+fn draw_tab_item_texts(
+    commands: &mut Vec<DrawCommand>,
+    area: [f32; 4],
+    items: &[crate::hud::HudTabItem],
+    view: crate::hud::WorkerView,
+    scroll: i32,
+) {
+    let Some((_, labels)) = CARD_SECTIONS.iter().find(|(mode, _)| *mode == view) else {
+        return;
+    };
+    let rows = tab_rows(area, items.len());
+    let height = tab_row_height(area, items.len());
+    let step = height + TAB_ICON_MARGIN;
+    let padding = 6.0;
+    let inner_h = (height - padding * 2.0).max(0.0);
+    let line_h = inner_h / labels.len() as f32;
+    for (index, item) in items.iter().enumerate() {
+        let row = index % rows;
+        let column = index / rows;
+        let x = area[0] + column as f32 * step - scroll.max(0) as f32 * step;
+        if x + height <= area[0] || x >= area[0] + area[2] {
+            continue;
+        }
+        let y = area[1] + row as f32 * height;
+        for (line, label) in labels.iter().enumerate() {
+            let text = item
+                .card_counts
+                .as_ref()
+                .and_then(|counts| counts.get(*label))
+                .copied()
+                .unwrap_or(0);
+            commands.push(DrawCommand {
+                rect: [
+                    x + padding,
+                    y + padding + line as f32 * line_h,
+                    (height - padding * 2.0).max(0.0),
+                    line_h,
+                ],
+                kind: DrawKind::Text {
+                    text: text.to_string(),
+                    font: "Ingame18".to_string(),
+                    size: 18,
+                    color: 0xFFFF_FFFF,
+                    halign: ok_ui::HAlign::Center,
+                    valign: ok_ui::VAlign::Center,
+                },
+            });
+        }
+    }
+}
+
+/// Пирог перезарядки заклинания поверх иконки: сектор сверху по часовой
+/// стрелке на долю `left` (1 — только что сотворено, 0 — заряжено).
+/// `DrawCommand` умеет только прямоугольники (`ok_ui::DrawKind`), поэтому
+/// сектор приближается горизонтальными полосами: в каждой строке
+/// высоты 2px рисуется отрезок от левого до правого края круга.
+fn draw_spell_recharge(
+    commands: &mut Vec<DrawCommand>,
+    area: [f32; 4],
+    items: &[crate::hud::HudTabItem],
+    recharge: &[(i16, f32)],
+    scroll: i32,
+) {
+    if recharge.is_empty() {
+        return;
+    }
+    let rows = tab_rows(area, items.len());
+    let height = tab_row_height(area, items.len());
+    let step = height + TAB_ICON_MARGIN;
+    let radius = height * 0.5;
+    let band = 2.0;
+    for (index, item) in items.iter().enumerate() {
+        let Some((_, left)) = recharge.iter().find(|(id, _)| *id == item.id) else {
+            continue;
+        };
+        let left = left.clamp(0.0, 1.0);
+        if left <= 0.0 {
+            continue;
+        }
+        let row = index % rows;
+        let column = index / rows;
+        let x = area[0] + column as f32 * step - scroll.max(0) as f32 * step;
+        let y = area[1] + row as f32 * height;
+        if x + height <= area[0] || x >= area[0] + area[2] {
+            continue;
+        }
+        let centre = [x + radius, y + radius];
+        // Сектор от верхнего направления по часовой стрелке.
+        let covered = |dx: f32, dy: f32| -> bool {
+            // Угол от «12 часов» по часовой стрелке, доля полного круга.
+            let angle = dx.atan2(-dy) / std::f32::consts::TAU;
+            let angle = angle.rem_euclid(1.0);
+            angle <= left
+        };
+        let mut row_y = y;
+        while row_y < y + height {
+            let dy = row_y + band * 0.5 - centre[1];
+            let half = (radius * radius - dy * dy).max(0.0).sqrt();
+            let mut segment: Option<(f32, f32)> = None;
+            // Горизонтальные сэмплы строки: собираем непрерывные отрезки
+            // сектора внутри круга.
+            let sample = 2.0;
+            let mut sx = centre[0] - half;
+            while sx <= centre[0] + half {
+                let inside = covered(sx - centre[0], dy);
+                match (&mut segment, inside) {
+                    (None, true) => segment = Some((sx, sx + sample)),
+                    (Some((_, end)), true) => *end = sx + sample,
+                    (Some(span), false) => {
+                        commands.push(DrawCommand {
+                            rect: [
+                                span.0,
+                                row_y,
+                                (span.1 - span.0).min(centre[0] + half - span.0),
+                                band,
+                            ],
+                            kind: DrawKind::Solid { color: 0x80FF_FFFF },
+                        });
+                        segment = None;
+                    }
+                    (None, false) => {}
+                }
+                sx += sample;
+            }
+            if let Some((start, end)) = segment {
+                commands.push(DrawCommand {
+                    rect: [start, row_y, end - start, band],
+                    kind: DrawKind::Solid { color: 0x80FF_FFFF },
+                });
+            }
+            row_y += band;
         }
     }
 }

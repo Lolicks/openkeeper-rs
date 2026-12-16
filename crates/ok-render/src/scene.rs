@@ -5758,9 +5758,11 @@ impl App {
         }) else {
             return false;
         };
-        // Карточка существа: правый клик зумит к следующему существу типа.
+        // Карточка существа: правый клик зумит к следующему существу типа
+        // (с фильтром ярлыка под курсором: `zoomTo(idle)` и т.п.).
         if tab == HudTab::Creatures {
-            self.card_creature_action(id, true);
+            let state = self.card_state_under_cursor(&items);
+            self.card_creature_action(id, state, true);
             return true;
         }
         if tab != HudTab::Workshop {
@@ -6121,7 +6123,8 @@ impl App {
                 // Карточка существа: левый клик поднимает следующее существо
                 // типа в руку, правый (ниже, в hud_right_click) зумит.
                 if tab == HudTab::Creatures {
-                    self.card_creature_action(id, false);
+                    let state = self.card_state_under_cursor(&items);
+                    self.card_creature_action(id, state, false);
                     return true;
                 }
                 let kind = match tab {
@@ -6168,17 +6171,47 @@ impl App {
         true
     }
 
+    /// Ярлык карточки существа под курсором: фильтр `zoomTo`/`pickUp`
+    /// (`getNextCreature(creatureId, state)`).
+    fn card_state_under_cursor(
+        &self,
+        items: &Option<Vec<crate::hud::HudTabItem>>,
+    ) -> Option<crate::hud::CreatureUiState> {
+        let cursor = self.cursor?;
+        let items = items.as_deref()?;
+        self.hud_assets.as_ref()?.card_state_at(
+            cursor.x as f32,
+            cursor.y as f32,
+            items,
+            self.hud_state.worker_view,
+            self.hud_state.tab_scroll,
+        )
+    }
+
     /// Клик по карточке существа (`CreatureCardManager.EventListener`):
     /// берёт следующее существо этого типа из мира, продвигая выбор
     /// (`selectionIndices`), и либо зумит к нему (`zoomTo`), либо поднимает
-    /// его в руку (`pickUp`). Фильтр по состоянию карточки (idle/fight и
-    /// т.п.) не передаётся: карточка показывает только цифры.
-    fn card_creature_action(&mut self, creature_type: i16, zoom: bool) {
+    /// его в руку (`pickUp`). `state` — фильтр ярлыка карточки (idle/fight
+    /// и т.п., `CreatureUIState.matches`); `None` у `total`.
+    fn card_creature_action(
+        &mut self,
+        creature_type: i16,
+        state: Option<crate::hud::CreatureUiState>,
+        zoom: bool,
+    ) {
         let Some(world) = self.world.as_ref() else { return };
         let creatures: Vec<ok_game::world::WorldCreatureId> = world
             .creatures()
             .filter(|(_, creature)| {
-                creature.owner_id == LOCAL_PLAYER && creature.creature_id == creature_type
+                creature.owner_id == LOCAL_PLAYER
+                    && crate::hud::card_type_id(&self.kwd, creature.creature_id) == creature_type
+            })
+            .filter(|(_, creature)| match state {
+                Some(state) => state.matches(
+                    creature,
+                    crate::hud::creature_mood_state(creature, &self.kwd),
+                ),
+                None => true,
             })
             .map(|(id, _)| id)
             .collect();

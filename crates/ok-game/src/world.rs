@@ -966,6 +966,9 @@ pub struct World {
     banners: Vec<Option<call_to_arms::WorldBanner>>,
     /// `ManaCalculatorLogic` и контроллеры маны хранителей.
     mana: mana::WorldMana,
+    /// Игровое время последнего сотворения заклинания `KeeperSpellCast`
+    /// (для перезарядки, `PlayerScreenController.spellRechargeLeft`).
+    pub spell_casts: std::collections::BTreeMap<(u8, i16), f64>,
     /// Такт только исследователей (`tick_research_logic`): как у
     /// InstalledResearchProbe, задач логова и сна нет.
     research_only: bool,
@@ -1198,6 +1201,7 @@ impl World {
             infernos: Vec::new(),
             banners: Vec::new(),
             mana: mana::WorldMana::default(),
+            spell_casts: std::collections::BTreeMap::new(),
             research_only: false,
             fast_math: crate::navigation::JavaRandom::new(0),
             flee_random: crate::navigation::JavaRandom::new(0),

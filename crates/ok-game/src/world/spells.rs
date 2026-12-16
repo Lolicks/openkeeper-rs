@@ -387,6 +387,9 @@ impl World {
         self.add_keeper_mana(player_id, -check.mana_cost);
         // `entityData.setComponent(lastCast, new KeeperSpellCast(...))`.
         self.mana.record_spell_cast(player_id, spell_id, now);
+        // `entityData.setComponent(lastCast, new KeeperSpellCast(...))`:
+        // слушатель HUD отсчитывает от этого момента перезарядку.
+        self.spell_casts.insert((player_id, spell_id), now);
 
         // `gameEventService.emit(SHOT_LAUNCH, KEEPER_SPELL, ...)`.
         self.emit_keeper_spell_launch(spell, origin);
