@@ -6264,6 +6264,10 @@ impl App {
             // `CustomScroll.back/forward`: сдвиг на колонку, зажат в
             // 0..maxScroll (пустая вкладка не листается: `setEnable(false)`).
             HudAction::TabScrollBack | HudAction::TabScrollForward => {
+                // `playClickSound` стрелок прокрутки (`GUI_BUTTON_CKICK`).
+                if let Some(audio) = &self.audio {
+                    audio.play("GUI_BUTTON_DEFAULT", 260, None);
+                }
                 let count = self
                     .hud_state
                     .active_items
