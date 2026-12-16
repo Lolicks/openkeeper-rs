@@ -34,6 +34,10 @@ pub enum KwdError {
     Eof(usize),
     #[error("Level reader is corrupted (checkThree = {0}, expected 222)")]
     LevelCorrupted(u32),
+    #[error(
+        "Creature spells file is corrupted (checkOne = {check_one}, checkTwo = {check_two}, expected 161/162)"
+    )]
+    CreatureSpellsCorrupted { check_one: u32, check_two: u32 },
     #[error("{0}")]
     Other(String),
 }
@@ -1046,6 +1050,16 @@ impl KwdFile {
                     }
                 }
                 MapDataType::CREATURE_SPELLS => {
+                    // Порт KwdFile.java:423-426 — единственная активная
+                    // проверка контрольных значений секции (остальные в Java
+                    // закомментированы). Чужой/битый CreatureSpells.kwd
+                    // отвергается так же, как у эталона.
+                    if header.check_one != 161 || header.check_two != 162 {
+                        return Err(KwdError::CreatureSpellsCorrupted {
+                            check_one: header.check_one,
+                            check_two: header.check_two,
+                        });
+                    }
                     if self.creature_spells.is_some() {
                         warn!("Overrides creature spells!");
                     }
@@ -1242,12 +1256,22 @@ mod tests {
     /// Собирает секцию так же, как `read_kwd_header`: id, индикатор размера 4,
     /// `size`, checkOne, headerEnd, payload, data.
     fn push_section(out: &mut Vec<u8>, id: u32, payload: &[u8], data: &[u8]) {
+        push_section_checked(out, id, 0, payload, data)
+    }
+
+    fn push_section_checked(
+        out: &mut Vec<u8>,
+        id: u32,
+        check_one: u32,
+        payload: &[u8],
+        data: &[u8],
+    ) {
         out.extend_from_slice(&id.to_le_bytes());
         out.extend_from_slice(&4u32.to_le_bytes());
         let header_size = 28 + payload.len() as u32 - 8;
         let size = header_size + data.len() as u32;
         out.extend_from_slice(&size.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // checkOne
+        out.extend_from_slice(&check_one.to_le_bytes()); // checkOne
         let header_end = payload.len() as u32 - 8;
         out.extend_from_slice(&header_end.to_le_bytes());
         out.extend_from_slice(payload);
@@ -1257,11 +1281,15 @@ mod tests {
     /// Payload обычной секции: itemCount, unknown, две пустые отметки времени,
     /// checkTwo, dataSize (36 байтов, headerEnd = 28).
     fn default_payload(item_count: u32, data_size: u32) -> Vec<u8> {
+        default_payload_checked(item_count, 0, data_size)
+    }
+
+    fn default_payload_checked(item_count: u32, check_two: u32, data_size: u32) -> Vec<u8> {
         let mut p = Vec::new();
         p.extend_from_slice(&item_count.to_le_bytes());
         p.extend_from_slice(&0u32.to_le_bytes()); // unknown
         p.extend_from_slice(&[0u8; 20]); // dateCreated + dateModified
-        p.extend_from_slice(&0u32.to_le_bytes()); // checkTwo
+        p.extend_from_slice(&check_two.to_le_bytes()); // checkTwo
         p.extend_from_slice(&data_size.to_le_bytes());
         p
     }
@@ -1510,15 +1538,24 @@ mod tests {
     /// размера. `push_section`/`default_payload` дают корректные заголовок и
     /// itemSize.
     fn catalog_section(id: MapDataType, records: &[Vec<u8>]) -> Vec<u8> {
+        catalog_section_checked(id, 0, 0, records)
+    }
+
+    fn catalog_section_checked(
+        id: MapDataType,
+        check_one: u32,
+        check_two: u32,
+        records: &[Vec<u8>],
+    ) -> Vec<u8> {
         let record_size = records.first().map_or(0, Vec::len);
         let mut data = Vec::with_capacity(record_size * records.len());
         for record in records {
             assert_eq!(record.len(), record_size, "records must share a size");
             data.extend_from_slice(record);
         }
-        let payload = default_payload(records.len() as u32, data.len() as u32);
+        let payload = default_payload_checked(records.len() as u32, check_two, data.len() as u32);
         let mut out = Vec::new();
-        push_section(&mut out, id.0, &payload, &data);
+        push_section_checked(&mut out, id.0, check_one, &payload, &data);
         out
     }
 
@@ -1573,12 +1610,17 @@ mod tests {
 
     #[test]
     fn repeated_creature_spells_merge_by_id() {
-        let mut bytes = catalog_section(
+        // Порт KwdFile.java:423-426: секция валидна только с check 161/162.
+        let mut bytes = catalog_section_checked(
             MapDataType::CREATURE_SPELLS,
+            161,
+            162,
             &[creature_spell_record(1, 10), creature_spell_record(2, 20)],
         );
-        bytes.extend(catalog_section(
+        bytes.extend(catalog_section_checked(
             MapDataType::CREATURE_SPELLS,
+            161,
+            162,
             &[creature_spell_record(2, 99)],
         ));
 
@@ -1587,6 +1629,42 @@ mod tests {
         assert_eq!(spells.len(), 2, "базовые записи не должны теряться");
         assert_eq!(spells.get(&1).expect("id 1").shot_data1, 10);
         assert_eq!(spells.get(&2).expect("id 2").shot_data1, 99, "override");
+    }
+
+    #[test]
+    fn creature_spells_section_validates_check_bytes() {
+        let bytes = catalog_section_checked(
+            MapDataType::CREATURE_SPELLS,
+            161,
+            162,
+            &[creature_spell_record(1, 10)],
+        );
+        assert!(parse(&bytes).creature_spells.is_some());
+
+        // Чужой checkTwo: Java бросает RuntimeException
+        // ("Creature spells file is corrupted"), KwdFile.java:423-426.
+        let bytes = catalog_section_checked(
+            MapDataType::CREATURE_SPELLS,
+            161,
+            163,
+            &[creature_spell_record(1, 10)],
+        );
+        assert!(matches!(
+            KwdFile::default().read_file_contents(&mut ByteReader::new(&bytes)),
+            Err(KwdError::CreatureSpellsCorrupted { check_two: 163, .. })
+        ));
+
+        // Чужой checkOne — та же проверка.
+        let bytes = catalog_section_checked(
+            MapDataType::CREATURE_SPELLS,
+            160,
+            162,
+            &[creature_spell_record(1, 10)],
+        );
+        assert!(matches!(
+            KwdFile::default().read_file_contents(&mut ByteReader::new(&bytes)),
+            Err(KwdError::CreatureSpellsCorrupted { check_one: 160, .. })
+        ));
     }
 
     #[test]
