@@ -1071,10 +1071,23 @@ impl MenuApp {
                 return;
             }
             "cancelLevelSelect()" => {
-                // Отмена брифинга — возврат в главное меню.
-                log::warn!("меню: брифинг закрыт — start");
-                self.pending = None;
-                self.show_screen("start");
+                // `MainMenuScreenController.cancelLevelSelect`: выбранный
+                // уровень есть (кампания) -> назад на 3D-карту, иначе (после
+                // дебрifинга сирмиша) -> экран одиночной игры.
+                if self.pending.is_some() {
+                    log::warn!("меню: брифинг закрыт — карта кампании");
+                    self.pending = None;
+                    self.ensure_frontend();
+                    if self.frontend.is_some() {
+                        self.apply_camera_sweep("EnginePath251", false);
+                        self.show_screen(SELECT_SCREEN);
+                    } else {
+                        self.show_screen("singlePlayer");
+                    }
+                } else {
+                    log::warn!("меню: отмена без уровня — singlePlayer");
+                    self.show_screen("singlePlayer");
+                }
                 return;
             }
             "applySoundSettings()" => {
@@ -1379,6 +1392,18 @@ impl MenuApp {
             return;
         };
         log::warn!("меню: старт {}", level.file_name());
+        // `SpecialListenerImpl.onSpecialActivated` (Locate Hidden Land)
+        // сохраняет открытый секрет в прогрессе кампании сразу. Событие
+        // спецпредмета дочерней игры сюда не доставляется, поэтому
+        // проверка идёт по уровню: специальный на уровнях 5/7/10/13
+        // открывает секреты 1..4 (`SecretLevels.discover`).
+        if self.progress.discover_secret_level(&level) {
+            if let Err(error) = self.progress.save() {
+                log::error!("меню: сохранить найденный секрет: {error}");
+            } else {
+                log::warn!("меню: {} открыл секретный уровень", level.file_name());
+            }
+        }
         self.spawn_level(level);
     }
 
@@ -1789,8 +1814,19 @@ impl ApplicationHandler for MenuApp {
                     match escape_target(&self.screen) {
                         Some(target) => self.show_screen(target),
                         None if self.screen == "briefing" => {
-                            self.pending = None;
-                            self.show_screen("start");
+                            // Esc на брифинге = Cancel (`cancelLevelSelect`).
+                            if self.pending.is_some() {
+                                self.pending = None;
+                                self.ensure_frontend();
+                                if self.frontend.is_some() {
+                                    self.apply_camera_sweep("EnginePath251", false);
+                                    self.show_screen(SELECT_SCREEN);
+                                } else {
+                                    self.show_screen("singlePlayer");
+                                }
+                            } else {
+                                self.show_screen("singlePlayer");
+                            }
                         }
                         None => event_loop.exit(),
                     }
@@ -2090,13 +2126,25 @@ fn fill_briefing(
     }
 }
 
-/// Имя уровня из KWD (`GameLevel.getName`), иначе имя файла карты.
+/// База бандла брифинга: `GameLevel.getResourceBundle` берёт
+/// `TextTable.getLevelBriefingDictFile` (Level6a -> LEVEL6A_BRIEFING, секрет 1
+/// -> LEVELS1_BRIEFING), а без text table — `getName() + "_BRIEFING"`.
 fn briefing_base_name(level: &CampaignLevel, dk2_root: &Path) -> String {
     match KwdFile::load(level.resolve_path(dk2_root)) {
-        Ok(kwd) => match kwd.level {
-            Some(info) if !info.name.is_empty() => info.name,
-            _ => level.file_name(),
-        },
+        Ok(kwd) => {
+            if let Some(dict) = kwd
+                .level
+                .as_ref()
+                .and_then(|info| info.text_table())
+                .and_then(|table| table.level_dict_file())
+            {
+                return dict.to_string();
+            }
+            match kwd.level {
+                Some(info) if !info.name.is_empty() => info.name,
+                _ => level.file_name(),
+            }
+        }
         Err(error) => {
             log::debug!("меню: KWD {}: {error}", level.file_name());
             level.file_name()

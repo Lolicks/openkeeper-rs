@@ -370,6 +370,33 @@ impl CampaignProgress {
         }
     }
 
+    /// Секретный уровень, который прячет данный уровень кампании
+    /// (`SecretLevels.LOCATED_SECRET_LEVELS`: специальные на уровнях 5, 7,
+    /// 10 и 13 открывают секреты 1..4).
+    pub fn located_secret_level(level: &CampaignLevel) -> Option<CampaignLevel> {
+        let secret = match level.level {
+            5 => 1,
+            7 => 2,
+            10 => 3,
+            13 => 4,
+            _ => return None,
+        };
+        Some(CampaignLevel::new(LevelType::Secret, secret))
+    }
+
+    /// `SecretLevels.discover`: открыть секрет уровня, если он ещё не
+    /// открыт и не в процессе; `true` — статус изменился.
+    pub fn discover_secret_level(&mut self, level: &CampaignLevel) -> bool {
+        let Some(secret) = Self::located_secret_level(level) else {
+            return false;
+        };
+        if self.secret_level_status(&secret) != SecretLevelStatus::NotDiscovered {
+            return false;
+        }
+        self.set_secret_level_status(&secret, SecretLevelStatus::Discovered);
+        true
+    }
+
     /// Задать число попыток.
     pub fn set_attempts(&mut self, level: &CampaignLevel, attempts: u32) {
         self.set(Self::attempts_key(level), attempts.to_string());
