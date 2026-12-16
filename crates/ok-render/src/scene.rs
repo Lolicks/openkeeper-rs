@@ -9158,6 +9158,35 @@ impl App {
             // `PlayerMapViewState.onCasinoEvent`: эффекты джекпота (91) и
             // фейерверка (320) на позиции события (джекпот на полу,
             // фейерверк на высоте тайла).
+            // `PortalEffectState`: подготовка Портала играет третий эффект
+            // комнаты (index 2) на позиции события, если комнату ещё не
+            // разрушили и id совпадает.
+            if event.event_type == ok_game::world::GameEventType::PortalPreparing {
+                // `roomId` события сверяется с id живой (не разрушенной) комнаты.
+                let room_id = event.subject_id;
+                let effect = self
+                    .world
+                    .as_ref()
+                    .and_then(|world| {
+                        world.rooms.iter().find(|room| {
+                            !room.destroyed && i32::from(room.room_id) == room_id
+                        })
+                    })
+                    .and_then(|room| {
+                        self.kwd
+                            .rooms
+                            .as_ref()
+                            .and_then(|rooms| rooms.get(&room.room_id))
+                    })
+                    .and_then(|definition| definition.effects.get(2).copied())
+                    .filter(|effect| *effect != 0);
+                if let (Some(effect), Some(position)) = (effect, event.position) {
+                    if let Some(id) = self.effects.spawn(effect, position, 0, false) {
+                        self.effects.generate_throughout_lifetime(id);
+                    }
+                }
+                continue;
+            }
             let (effect, height) = match event.event_type {
                 ok_game::world::GameEventType::CasinoJackpot => (91, FLOOR_HEIGHT),
                 ok_game::world::GameEventType::CasinoFireworks => (320, 1.0),
