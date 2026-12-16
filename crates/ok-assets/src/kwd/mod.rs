@@ -436,11 +436,11 @@ impl TextTable {
     }
 
     /// Порт `TextTable.getLevelDictFile`: имя STR-бандла уровня
-    /// (`Interface/Texts/<имя>.str`), `None` для `NONE` и DEMO-уровней.
+    /// (`Interface/Texts/<имя>.str`), `None` для `NONE`.
     ///
     /// В оригинале это поле перечисления; таблица повторяет его значения
     /// (у MPD-уровней все 25+ делят бандл `MYPETDUNGEON`, у мультиплеера —
-    /// `MULTIPLAYER`).
+    /// `MULTIPLAYER`, у DEMO_1..3 — `DEMO1`..`DEMO3`, GameLevel.java:136-138).
     pub fn level_dict_file(self) -> Option<&'static str> {
         const LEVELS: [&str; 24] = [
             "LEVEL1", "LEVEL2", "LEVEL3", "LEVEL4", "LEVEL5", "LEVEL6A", "LEVEL6B", "LEVEL7",
@@ -449,11 +449,16 @@ impl TextTable {
         ];
         const SECRETS: [&str; 5] = ["SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5"];
         match self.0 {
-            0 | 32..=34 => None, // NONE и DEMO_1..3
+            0 => None, // NONE
             1..=24 => LEVELS.get(usize::from(self.0) - 1).copied(),
             25 | 41..=59 => Some("MULTIPLAYER"),
             26 | 35..=40 => Some("MYPETDUNGEON"),
             27..=31 => SECRETS.get(usize::from(self.0) - 27).copied(),
+            // GameLevel.java:136-138 — бандлы есть, null там только в
+            // levelBriefingDictFile.
+            32 => Some("DEMO1"),
+            33 => Some("DEMO2"),
+            34 => Some("DEMO3"),
             _ => None,
         }
     }
@@ -1427,8 +1432,9 @@ mod tests {
         assert_eq!(TextTable(25).level_dict_file(), Some("MULTIPLAYER"));
         assert_eq!(TextTable(26).level_dict_file(), Some("MYPETDUNGEON"));
         assert_eq!(TextTable(27).level_dict_file(), Some("SECRET1"));
-        assert_eq!(TextTable(32).level_dict_file(), None);
-        assert_eq!(TextTable(34).level_dict_file(), None);
+        assert_eq!(TextTable(32).level_dict_file(), Some("DEMO1"));
+        assert_eq!(TextTable(33).level_dict_file(), Some("DEMO2"));
+        assert_eq!(TextTable(34).level_dict_file(), Some("DEMO3"));
         assert_eq!(TextTable(35).level_dict_file(), Some("MYPETDUNGEON"));
         assert_eq!(TextTable(41).level_dict_file(), Some("MULTIPLAYER"));
         assert_eq!(TextTable(59).level_dict_file(), Some("MULTIPLAYER"));
