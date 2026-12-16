@@ -6,8 +6,9 @@
 //! исходном порядке, совпал рецепт — награда на случайном полу
 //! храма (существо среднего уровня, объект, золото или мана),
 //! наставник говорит владельцу речь рецепта либо что ничего не
-//! вышло. В порту жертва исполняется следующим тактом после сброса
-//! (флаг `pending_sacrifice` на существе).
+//! вышло. Жертва исполняется в момент сброса — проверки тайла Храма
+//! (`GameWorldController.dropCreature`: ранний выход сразу после
+//! `SacrificeController.sacrificeCreature`), не следующим тактом.
 
 use std::collections::BTreeMap;
 
@@ -31,34 +32,21 @@ const REWARD_MANA: u8 = 4;
 const MAX_ITEMS: usize = 3;
 
 impl World {
-    /// Исполнение отложенных жертв (сбросы рукой в бассейн Храма).
-    pub(super) fn tick_sacrifice(&mut self, kwd: &KwdFile) {
-        let victims: Vec<WorldCreatureId> = self
-            .creatures
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.pending_sacrifice && !c.removed)
-            .map(|(index, _)| WorldCreatureId(index))
-            .collect();
-        for id in victims {
-            self.sacrifice_one(kwd, id);
-        }
-    }
-
-    fn sacrifice_one(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+    /// Порт `SacrificeController.sacrificeCreature`: исполнение жертвы
+    /// в момент сброса существа в бассейн Храма (вызывается из
+    /// `drop_hand_creature_at_for_player`).
+    pub(super) fn sacrifice_one(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
         let creature = &self.creatures[id.0];
         let tile = position_tile(creature.pose.position);
         let room_index = tile
             .and_then(|tile| self.tile(tile.0, tile.1))
             .and_then(|t| t.room_id);
         let Some(room_index) = room_index else {
-            self.creatures[id.0].pending_sacrifice = false;
             return;
         };
         let room = &self.rooms[room_index as usize];
         let in_pool = tile.is_some_and(|tile| room.inside_coordinates().contains(&tile));
         if !in_pool {
-            self.creatures[id.0].pending_sacrifice = false;
             return;
         }
         let owner = room.owner_id;
@@ -328,9 +316,8 @@ mod tests {
             .expect("spawn");
         world.creatures[victim.0].hand_carried = true;
         let gold_before = world.keeper(OWNER).expect("keeper").gold();
-        assert!(world.drop_hand_creature_at_for_player(victim, (3, 3), OWNER));
-        assert!(world.creatures[victim.0].pending_sacrifice);
-        world.tick_sacrifice(&kwd);
+        assert!(world.drop_hand_creature_at_for_player(&kwd, victim, (3, 3), OWNER));
+        // Жертва исполняется в момент сброса — без такта ожидания.
         assert!(world.creatures[victim.0].removed);
         // Рецепт выполнен: +500 золота хранителю, история очищена.
         assert_eq!(world.keeper(OWNER).expect("keeper").gold(), gold_before + 500);
@@ -351,8 +338,8 @@ mod tests {
             .spawn_creature(&kwd, 3, OWNER, [0.0, 0.0], 1, SpawnKind::Place)
             .expect("spawn other");
         world.creatures[other.0].hand_carried = true;
-        assert!(world.drop_hand_creature_at_for_player(other, (3, 3), OWNER));
-        world.tick_sacrifice(&kwd);
+        assert!(world.drop_hand_creature_at_for_player(&kwd, other, (3, 3), OWNER));
+        assert!(world.creatures[other.0].removed);
         assert_eq!(world.keeper(OWNER).expect("keeper").gold(), gold_before + 500);
         let events = world.take_game_events();
         assert!(events

@@ -9105,7 +9105,7 @@ impl App {
         let Some(world) = &mut self.world else {
             return false;
         };
-        if !world.drop_hand_creature_at(id, point) {
+        if !world.drop_hand_creature_at(&self.kwd, id, point) {
             return false;
         }
         log::debug!(

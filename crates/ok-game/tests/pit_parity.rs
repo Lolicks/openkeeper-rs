@@ -281,7 +281,7 @@ fn replay(fields: &[&str]) -> String {
         let owner = world.creature(id).unwrap().owner_id;
         assert!(world.take_hand_creature_by_id(owner, id).is_some(), "боец Ямы не поднимается: {start}");
         let pit_owner = world.tile(tile.0, tile.1).unwrap().owner_id;
-        assert!(world.drop_hand_creature_at_for_player(id, tile, pit_owner), "боец Ямы не сбрасывается: {start}");
+        assert!(world.drop_hand_creature_at_for_player(&kwd, id, tile, pit_owner), "боец Ямы не сбрасывается: {start}");
     }
     for _ in 0..1000 {
         if world.creatures().all(|(id, _)| !world.creature(id).unwrap().is_falling()) {

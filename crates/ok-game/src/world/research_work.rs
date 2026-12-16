@@ -276,8 +276,6 @@ impl World {
         self.tick_loose_objects(kwd);
         // GameLoopManager: HaulingSystem сразу после LooseObjectSystem.
         self.tick_hauling();
-        // SacrificeController: жертвы, брошенные в бассейн Храма.
-        self.tick_sacrifice(kwd);
         // GameLoopManager: SpecialIdleEffectSystem идёт после HaulingSystem
         // и до TrapSystem (GameLoopManager.java:192-193).
         self.tick_special_idle(kwd);

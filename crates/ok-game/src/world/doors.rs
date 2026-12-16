@@ -80,6 +80,9 @@ pub struct WorldDoor {
     pub point: Point,
     pub door_id: u8,
     pub owner_id: u8,
+    /// Порядок создания в мире — порт `EntityId` (сортировка чертежей,
+    /// `PlayerManufactureSystem.getBlueprints`).
+    pub created_seq: u64,
     pub locked: bool,
     pub blueprint: bool,
     /// Порт `DoorViewState.open`: дверь открыта, пока на её тайле стоит
@@ -233,6 +236,9 @@ impl World {
             point,
             door_id,
             owner_id,
+            // Порядок создания в мире — порт `EntityId` (сортировка
+            // чертежей, `PlayerManufactureSystem.getBlueprints`).
+            created_seq: self.next_entity_seq(),
             locked,
             blueprint,
             // `DoorsController.loadDoor`: `DoorViewState(doorId, locked,
