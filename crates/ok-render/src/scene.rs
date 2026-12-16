@@ -6225,12 +6225,20 @@ impl App {
     }
 
     /// Ярлык карточки существа под курсором: фильтр `zoomTo`/`pickUp`
-    /// (`getNextCreature(creatureId, state)`).
+    /// (`getNextCreature(creatureId, state)`). У панели бесов фильтр есть
+    /// только у idle/busy/fight (total — без фильтра).
     fn card_state_under_cursor(
         &self,
         items: &Option<Vec<crate::hud::HudTabItem>>,
     ) -> Option<crate::hud::CreatureUiState> {
         let cursor = self.cursor?;
+        if let Some(state) = self
+            .hud_assets
+            .as_ref()?
+            .worker_state_at(cursor.x as f32, cursor.y as f32)
+        {
+            return state;
+        }
         let items = items.as_deref()?;
         self.hud_assets.as_ref()?.card_state_at(
             cursor.x as f32,

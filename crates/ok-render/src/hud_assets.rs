@@ -406,38 +406,37 @@ impl HudAssets {
                 }
             }
             // Панель бесов (`workerAmount`, в Java строится в рантайме
-            // перед `tab-creature-scroll`): 32px полоса `t-cp-imp.png` с
-            // кадром режима `t-creature_panel-<state>.png` и четырьмя
-            // цифрами total/idle/busy/fight.
-            if let Some(anchor) = screen.rect("tab-creature-scroll") {
-                let panel = [anchor[0] - 35.0, anchor[1], 32.0, 128.0];
+            // первым ребёнком `tab-creature-container`, перед стрелками
+            // прокрутки): 32px полоса `t-cp-imp.png`, 32px панель режима
+            // `t-creature_panel-<state>.png` и подписи total/idle/busy/fight.
+            if let Some(container) = screen.rect("tab-creature-container") {
+                let panel = worker_panel_rect(container);
                 let height = panel[3];
-                if self.available.contains("Textures/GUI/Tabs/t-cp-imp.png") {
-                    commands.push(DrawCommand {
-                        rect: panel,
-                        kind: DrawKind::Image {
-                            texture: "Textures/GUI/Tabs/t-cp-imp.png".to_string(),
-                            uv: [0.0, 0.0, 1.0, 1.0],
-                            color: 0xFFFF_FFFF,
-                        },
-                    });
-                }
-                let frame = format!(
-                    "Textures/GUI/Tabs/t-creature_panel-{}.png",
-                    state.worker_view as u32
-                );
-                if self.available.contains(&frame) {
-                    commands.push(DrawCommand {
-                        rect: panel,
-                        kind: DrawKind::Image {
-                            texture: frame,
-                            uv: [0.0, 0.0, 1.0, 1.0],
-                            color: 0xFFFF_FFFF,
-                        },
-                    });
+                for (offset, texture) in [
+                    (0.0, "Textures/GUI/Tabs/t-cp-imp.png".to_string()),
+                    (
+                        32.0,
+                        format!(
+                            "Textures/GUI/Tabs/t-creature_panel-{}.png",
+                            state.worker_view as u32
+                        ),
+                    ),
+                ] {
+                    if self.available.contains(&texture) {
+                        commands.push(DrawCommand {
+                            rect: [panel[0] + offset, panel[1], 32.0, height],
+                            kind: DrawKind::Image {
+                                texture,
+                                uv: [0.0, 0.0, 1.0, 1.0],
+                                color: 0xFFFF_FFFF,
+                            },
+                        });
+                    }
                 }
                 // Подписи `#workerTotal/#workerIdle/#workerBusy/#workerFight`
-                // в правой 64px колонке `imp-bg`, сверху вниз по 25%.
+                // в 64px колонке `imp-bg`, сверху вниз по 25%. Картинка шире
+                // своей 32px панели, поэтому центрируется и выступает на
+                // 16px в обе стороны (`childLayout="center"`).
                 let worker = values.creatures.workers.as_ref();
                 let counts = [
                     worker.map_or(0, |worker| worker.total),
@@ -447,7 +446,7 @@ impl HudAssets {
                 ];
                 for (line, count) in counts.into_iter().enumerate() {
                     commands.push(DrawCommand {
-                        rect: [panel[0] + 32.0, panel[1] + height * 0.25 * line as f32, 64.0, height * 0.25],
+                        rect: worker_label_rect(panel, line),
                         kind: DrawKind::Text {
                             text: count.to_string(),
                             font: "Ingame18".to_string(),
@@ -664,21 +663,47 @@ impl HudAssets {
             .and_then(|label| crate::hud::CreatureUiState::from_label(label))
     }
 
-    /// Секция `workerEqual` под точкой (вкладка существ): режим карточек
-    /// `workersAmount(<state>)` из `MyControls.xml`.
+    /// Секция панели режима бесов под точкой (вкладка существ): режим
+    /// карточек `workersAmount(<state>)` из `MyControls.xml` (четыре панели
+    /// `#total/#jobs/#combat/#moods` в `#t-creature_panel`).
     pub fn worker_view_at(&self, x: f32, y: f32) -> Option<crate::hud::WorkerView> {
         let screen = self.document.screen("hud")?;
-        let rect = screen.rect("tab-workers-equal")?;
-        if x < rect[0] || y < rect[1] || x > rect[0] + rect[2] || y > rect[1] + rect[3] {
+        let panel = worker_panel_rect(screen.rect("tab-creature-container")?);
+        let column = [panel[0] + 32.0, panel[1], 32.0, panel[3]];
+        if x < column[0] || y < column[1] || x > column[0] + column[2] || y > column[1] + column[3]
+        {
             return None;
         }
         // Четыре секции панели сверху вниз: total, jobs, combat, moods.
-        let fraction = (y - rect[1]) / rect[3].max(1.0);
+        let fraction = (y - column[1]) / column[3].max(1.0);
         Some(match (fraction * 4.0) as u32 {
             0 => crate::hud::WorkerView::Total,
             1 => crate::hud::WorkerView::Jobs,
             2 => crate::hud::WorkerView::Fights,
             _ => crate::hud::WorkerView::Moods,
+        })
+    }
+
+    /// Подпись бесов под точкой (`#workerTotal/#workerIdle/#workerBusy/
+    /// #workerFight`): `Some(None)` у total (фильтра нет), `Some(Some(state))`
+    /// у idle/busy/fight (`zoomTo(idle)` и т.п.), `None` вне подписей.
+    pub fn worker_state_at(&self, x: f32, y: f32) -> Option<Option<crate::hud::CreatureUiState>> {
+        let screen = self.document.screen("hud")?;
+        let panel = worker_panel_rect(screen.rect("tab-creature-container")?);
+        let label = worker_label_rect(panel, 0);
+        let inside = x >= label[0]
+            && x <= label[0] + label[2]
+            && y >= panel[1]
+            && y <= panel[1] + panel[3];
+        if !inside {
+            return None;
+        }
+        let line = ((y - panel[1]) / (panel[3] / 4.0).max(1.0)) as usize;
+        Some(match line {
+            0 => None,
+            1 => Some(crate::hud::CreatureUiState::Idle),
+            2 => Some(crate::hud::CreatureUiState::Busy),
+            _ => Some(crate::hud::CreatureUiState::Fight),
         })
     }
 
@@ -913,6 +938,19 @@ fn tab_item_index_at(
     // Иконка i в ряду row имеет колонку i / rows.
     let index = column * rows + row;
     (index < count).then_some(index)
+}
+
+/// Полоса `workerAmount` (128px высотой) в начале `tab-creature-container`:
+/// x контейнера, y прокрутки, 32px ширины (картинка выступает за панель).
+fn worker_panel_rect(container: [f32; 4]) -> [f32; 4] {
+    [container[0], container[1], 32.0, 128.0]
+}
+
+/// Подпись бесов `line` (0..4) в 64px колонке после панели режима:
+/// ширина 64px от `panel[0] + 64`, высота панели на четверть.
+fn worker_label_rect(panel: [f32; 4], line: usize) -> [f32; 4] {
+    let quarter = panel[3] / 4.0;
+    [panel[0] + 64.0, panel[1] + quarter * line as f32, 64.0, quarter]
 }
 
 /// Сектор `ProgressIndicator.frag` из прямоугольника `rect` (обычно
