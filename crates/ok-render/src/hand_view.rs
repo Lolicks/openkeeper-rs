@@ -68,6 +68,42 @@ pub struct HandViewModel {
 }
 
 impl HandViewModel {
+    /// Модель руки для поднятого объекта — `KeeperHandState.java:216-229`:
+    /// `InHand.type == OBJECT` создаёт `ObjectViewControl`, и `updateHand`
+    /// переключает модель на выделенный in-hand меш (`ObjectViewControl
+    /// .getInHandMesh` → `GameObject.getInHandMeshResource`).
+    ///
+    /// `None`, если in-hand меша нет: Java тогда не создаёт `itemNode` и
+    /// предмет видно только иконкой очереди (`getInHandMesh() == null`).
+    pub fn from_object(
+        kwd: &KwdFile,
+        object_id: u8,
+        cursor: [f32; 2],
+        player_id: u8,
+        index: i32,
+    ) -> Option<Self> {
+        let model = kwd
+            .objects
+            .as_ref()?
+            .get(&object_id)?
+            .in_hand_mesh_resource
+            .clone()?;
+        Some(Self {
+            creature: None,
+            model,
+            // `AnimationLoader.playAnimation(itemNode, getInHandMesh())`:
+            // меш объекта сам является анимацией; флаг повтора — тот же
+            // `isStopAnimation` контракт, что у существ (`IN_HAND`).
+            animation: creature_view::hand_view_animation(),
+            repeat: creature_view::hand_view_repeats(),
+            cursor,
+            scale: HAND_MODEL_SCALE,
+            rotation: hand_model_rotation(),
+            index,
+            player_id,
+        })
+    }
+
     /// Модель руки по `creature_id`.
     ///
     /// `None`, если у существа нет `animation_type::IN_HAND`: Java в этом
@@ -215,6 +251,46 @@ mod tests {
         assert!(HandViewModel::from_creature(&kwd, 7, [0.0, 0.0], 1, 0).is_none());
         // Нет и самого существа в KWD.
         assert!(HandViewModel::from_creature(&kwd, 99, [0.0, 0.0], 1, 0).is_none());
+    }
+
+    #[test]
+    fn object_model_uses_in_hand_mesh_and_keeper_hand_transform() {
+        // R4-11 `KeeperHandState.updateHand` (Java 216-229): поднятый объект
+        // показывается моделью `GameObject.getInHandMeshResource()`.
+        let object = ok_assets::kwd::catalog::GameObject {
+            in_hand_mesh_resource: Some(art_resource("Crate-Hand")),
+            ..Default::default()
+        };
+        let kwd = KwdFile {
+            objects: Some([(5u8, object)].into_iter().collect()),
+            ..KwdFile::default()
+        };
+        let model = HandViewModel::from_object(&kwd, 5, [320.0, 240.0], 1, 0)
+            .expect("in-hand mesh");
+
+        assert_eq!(model.model.name, "Crate-Hand");
+        assert_eq!(model.animation, creature_view::hand_view_animation());
+        assert!(model.repeat);
+        assert_eq!(model.cursor, [320.0, 240.0]);
+        assert_eq!(model.scale, HAND_MODEL_SCALE);
+        assert_eq!(model.rotation, hand_model_rotation());
+        assert_eq!(model.index, 0);
+        assert_eq!(model.player_id, 1);
+        assert_eq!(model.creature, None);
+    }
+
+    #[test]
+    fn object_without_in_hand_mesh_has_no_hand_model() {
+        // `getInHandMesh() == null`: в руке только иконки очереди.
+        let kwd = KwdFile {
+            objects: Some([(5u8, ok_assets::kwd::catalog::GameObject::default())]
+                .into_iter()
+                .collect()),
+            ..KwdFile::default()
+        };
+        assert!(HandViewModel::from_object(&kwd, 5, [0.0, 0.0], 1, 0).is_none());
+        // Нет и самого объекта в KWD.
+        assert!(HandViewModel::from_object(&kwd, 99, [0.0, 0.0], 1, 0).is_none());
     }
 
     #[test]

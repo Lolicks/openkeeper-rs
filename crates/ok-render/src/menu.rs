@@ -63,6 +63,100 @@ const SKIRMISH_LOBBY_SCREEN: &str = "skirmishLobby";
 const SKIRMISH_MAP_SCREEN: &str = "skirmishMapSelect";
 /// Корень настроек и дополнительные экраны `MainMenu.xml`.
 const OPTIONS_MAIN: &str = "optionsMain";
+/// Язык системы — порт `Locale.getDefault()`: ISO3-код выбирает папку
+/// загрузочных экранов (`LoadingState.getISO3Language`), английское
+/// название — тайтл-экран (`TitleScreenState.getDisplayLanguage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SystemLanguage {
+    /// Код ISO 639-1 в нижнем регистре (как в `LANG`).
+    code: &'static str,
+    /// `Locale.getISO3Language()`.
+    iso3: &'static str,
+    /// `Locale.getDisplayLanguage(Locale.ENGLISH)`.
+    english: &'static str,
+    /// Первичный Windows-LANGID (`GetUserDefaultUILanguage` & 0x3FF).
+    windows_primary: u8,
+}
+
+/// Стандартные ISO-коды и Windows primary LANGID распространённых языков.
+const LANGUAGES: &[SystemLanguage] = &[
+    SystemLanguage { code: "cs", iso3: "ces", english: "Czech", windows_primary: 0x05 },
+    SystemLanguage { code: "da", iso3: "dan", english: "Danish", windows_primary: 0x06 },
+    SystemLanguage { code: "de", iso3: "deu", english: "German", windows_primary: 0x07 },
+    SystemLanguage { code: "en", iso3: "eng", english: "English", windows_primary: 0x09 },
+    SystemLanguage { code: "es", iso3: "spa", english: "Spanish", windows_primary: 0x0a },
+    SystemLanguage { code: "fi", iso3: "fin", english: "Finnish", windows_primary: 0x0b },
+    SystemLanguage { code: "fr", iso3: "fra", english: "French", windows_primary: 0x0c },
+    SystemLanguage { code: "hu", iso3: "hun", english: "Hungarian", windows_primary: 0x0e },
+    SystemLanguage { code: "it", iso3: "ita", english: "Italian", windows_primary: 0x10 },
+    SystemLanguage { code: "ja", iso3: "jpn", english: "Japanese", windows_primary: 0x11 },
+    SystemLanguage { code: "ko", iso3: "kor", english: "Korean", windows_primary: 0x12 },
+    SystemLanguage { code: "nl", iso3: "nld", english: "Dutch", windows_primary: 0x13 },
+    SystemLanguage { code: "no", iso3: "nor", english: "Norwegian", windows_primary: 0x14 },
+    SystemLanguage { code: "pl", iso3: "pol", english: "Polish", windows_primary: 0x15 },
+    SystemLanguage { code: "pt", iso3: "por", english: "Portuguese", windows_primary: 0x16 },
+    SystemLanguage { code: "ru", iso3: "rus", english: "Russian", windows_primary: 0x19 },
+    SystemLanguage { code: "sv", iso3: "swe", english: "Swedish", windows_primary: 0x1d },
+    SystemLanguage { code: "zh", iso3: "zho", english: "Chinese", windows_primary: 0x04 },
+];
+
+/// Язык системы. Windows — `GetUserDefaultUILanguage`; остальные — `LC_ALL`/
+/// `LC_MESSAGES`/`LANG`. `None` — язык не определить (дефолтные экраны, как
+/// у Java вне перечисленных локалей).
+#[cfg(windows)]
+fn system_language() -> Option<SystemLanguage> {
+    use windows::Win32::Globalization::GetUserDefaultUILanguage;
+    let primary = (unsafe { GetUserDefaultUILanguage() } & 0x3ff) as u8;
+    LANGUAGES
+        .iter()
+        .find(|language| language.windows_primary == primary)
+        .copied()
+}
+
+/// Язык системы на Unix-платформах — из переменных окружения локали.
+#[cfg(not(windows))]
+fn system_language() -> Option<SystemLanguage> {
+    let value = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))?;
+    let code = value.split(['_', '.', '@']).next()?;
+    LANGUAGES.iter().find(|l| l.code == code).copied()
+}
+
+/// Порт `LoadingState.getLocalizedLoadingScreenTextureFolder` (93-99):
+/// японская локаль читает загрузочные экраны из `LoadingScreen-Japanese`.
+fn loading_screen_folder(language: Option<SystemLanguage>) -> &'static str {
+    match language {
+        Some(language) if language.iso3 == "jpn" => "Textures/LoadingScreen-Japanese/",
+        _ => "Textures/LoadingScreen/",
+    }
+}
+
+/// Порт `SingleBarLoadingState`: папка локали + `LoadingScreen<W>x<H>.png`.
+fn loading_screen_texture_name(w: u32, h: u32, language: Option<SystemLanguage>) -> String {
+    format!("{}LoadingScreen{w}x{h}.png", loading_screen_folder(language))
+}
+
+/// Порт `TitleScreenState.getLoadingScreenTexture` (34-42): локализованный
+/// `Titlescreen-<язык>.png`, если ассет существует (`locateAsset`), иначе
+/// `Titlescreen.png`.
+///
+/// У порта пока нет boot-экрана тайтла (`TitleScreenState`); хелпер ждёт
+/// своего потребителя вместе с этим экраном.
+#[allow(dead_code)]
+fn title_screen_texture_name(
+    language: Option<SystemLanguage>,
+    exists: impl Fn(&str) -> bool,
+) -> String {
+    if let Some(language) = language {
+        let localized = format!("Textures/TitleScreen/Titlescreen-{}.png", language.english);
+        if exists(&localized) {
+            return localized;
+        }
+    }
+    "Textures/TitleScreen/Titlescreen.png".to_string()
+}
+
 const OPTIONS_SOUND: &str = "optionsSound";
 const OPTIONS_CONTROL: &str = "optionsControl";
 const OPTIONS_GRAPHICS: &str = "optionsGraphics";
@@ -1375,7 +1469,18 @@ impl MenuApp {
             .iter()
             .min_by_key(|&&(w, _)| (w as i64 - width as i64).abs())
             .unwrap_or(&(1024, 768));
-        let name = format!("Textures/LoadingScreen/LoadingScreen{w}x{h}.png");
+        // Java строит путь из локали (`getLocalizedLoadingScreenTextureFolder`);
+        // у стоковой установки японской папки может не быть — фолбэк на
+        // стандартные экраны.
+        let language = system_language();
+        let localized = loading_screen_texture_name(w, h, language);
+        let name = if loading_screen_folder(language).contains("Japanese/")
+            && self.assets.frontend_image(&localized).is_none()
+        {
+            loading_screen_texture_name(w, h, None)
+        } else {
+            localized
+        };
         if let Some((iw, ih, pixels)) = self.assets.frontend_image(&name) {
             self.textures.put(&name, iw, ih, logo_argb(&pixels));
             screen.set_image("loadingImage", &name, [0.0, 0.0, 1.0, 1.0]);
@@ -3226,6 +3331,55 @@ mod tests {
     #[test]
     fn credits_cycle_is_70_seconds() {
         assert!((CREDITS_LENGTH / CREDITS_SCROLL_SPEED - 70.0).abs() < 1e-4);
+    }
+
+    /// R4-13 `LoadingState.getLocalizedLoadingScreenTextureFolder`:
+    /// японская локаль — папка `LoadingScreen-Japanese`, остальные — дефолт.
+    #[test]
+    fn loading_screen_folder_follows_java_locale_rules() {
+        let japanese = LANGUAGES.iter().find(|l| l.code == "ja").copied();
+        let russian = LANGUAGES.iter().find(|l| l.code == "ru").copied();
+        assert_eq!(
+            loading_screen_folder(japanese),
+            "Textures/LoadingScreen-Japanese/"
+        );
+        assert_eq!(
+            loading_screen_folder(russian),
+            "Textures/LoadingScreen/"
+        );
+        assert_eq!(loading_screen_folder(None), "Textures/LoadingScreen/");
+        // Порт `SingleBarLoadingState`: папка + `LoadingScreen<W>x<H>.png`.
+        assert_eq!(
+            loading_screen_texture_name(800, 600, japanese),
+            "Textures/LoadingScreen-Japanese/LoadingScreen800x600.png"
+        );
+        assert_eq!(
+            loading_screen_texture_name(800, 600, None),
+            "Textures/LoadingScreen/LoadingScreen800x600.png"
+        );
+    }
+
+    /// R4-13 `TitleScreenState.getLoadingScreenTexture`: локализованный
+    /// `Titlescreen-<язык>.png`, если ассет существует, иначе фолбэк.
+    #[test]
+    fn title_screen_texture_falls_back_when_localized_missing() {
+        let japanese = LANGUAGES.iter().find(|l| l.code == "ja").copied();
+        let localized = "Textures/TitleScreen/Titlescreen-Japanese.png";
+        // Локализованный ассет есть — он и выбирается.
+        assert_eq!(
+            title_screen_texture_name(japanese, |name| name == localized),
+            localized
+        );
+        // Локализованного нет (`locateAsset == null`) — дефолтный тайтл.
+        assert_eq!(
+            title_screen_texture_name(japanese, |_| false),
+            "Textures/TitleScreen/Titlescreen.png"
+        );
+        // Локаль не определить — сразу дефолтный тайтл.
+        assert_eq!(
+            title_screen_texture_name(None, |_| true),
+            "Textures/TitleScreen/Titlescreen.png"
+        );
     }
 
     #[test]
