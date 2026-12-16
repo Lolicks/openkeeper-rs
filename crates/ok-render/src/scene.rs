@@ -8962,7 +8962,7 @@ impl App {
             .catalog()
             .effect(effect_id)
             .is_some_and(|definition| definition.generation_type == 4);
-        let Some(world) = self.world.as_ref() else { return };
+        let world = self.world.as_ref()?;
         let id = self
             .effects
             .spawn_in(world, effect_id, position, NEUTRAL_PLAYER_ID, false)?;
