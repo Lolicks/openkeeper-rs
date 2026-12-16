@@ -7859,8 +7859,9 @@ impl ApplicationHandler for App {
                     }
                     // `FullscreenMapState.onKeyEvent`: клавиша карты или Esc
                     // закрывает открытую карту, клавиша карты открывает
-                    // закрытую — раньше прочих обработчиков.
-                    if !event.repeat {
+                    // закрытую — раньше прочих обработчиков. `isTyping`:
+                    // «m» в консоли читов карту не открывает.
+                    if !event.repeat && !self.console.is_open() {
                         let escape = event.physical_key == PhysicalKey::Code(KeyCode::Escape);
                         // `Setting.MAP` по умолчанию M (`Settings.java`).
                         let map_key = event.physical_key == PhysicalKey::Code(KeyCode::KeyM);
