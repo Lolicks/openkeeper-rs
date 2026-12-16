@@ -763,6 +763,13 @@ pub struct KwdFile {
     pub creatures: Option<BTreeMap<i16, creatures::Creature>>,
     /// Первый злой рабочий в порядке чтения каталога (`KwdFile.getImp`).
     pub imp_id: Option<i16>,
+    /// Первый добрый рабочий в порядке чтения каталога (`KwdFile.getDwarf`,
+    /// KwdFile.java:1587-1591: рабочий без `IS_EVIL`).
+    pub dwarf_id: Option<i16>,
+    /// Первый объект с флагом `OBJECT_TYPE_LEVEL_GEM` в порядке чтения
+    /// каталога (`KwdFile.getLevelGem`, KwdFile.java:1715-1721); хранится id
+    /// из `objects`.
+    pub level_gem_id: Option<u8>,
     /// Порт `KwdFile.thingsByType`: все вещи карты в порядке следования.
     pub things: Option<Vec<things::Thing>>,
     /// Порт `KwdFile.triggers`: триггеры уровня (условия и действия).
@@ -843,6 +850,27 @@ impl KwdFile {
                 def.has_flag(creatures::creature_flag::IS_WORKER)
                     && def.has_flag(creatures::creature_flag::IS_EVIL)
             })
+        })
+    }
+
+    /// Порт `KwdFile.getDwarf` (KwdFile.java:3260-3263).
+    pub fn dwarf(&self) -> Option<&creatures::Creature> {
+        let definitions = self.creatures.as_ref()?;
+        self.dwarf_id.and_then(|id| definitions.get(&id)).or_else(|| {
+            definitions.values().find(|def| {
+                def.has_flag(creatures::creature_flag::IS_WORKER)
+                    && !def.has_flag(creatures::creature_flag::IS_EVIL)
+            })
+        })
+    }
+
+    /// Порт `KwdFile.getLevelGem` (KwdFile.java:3274-3277).
+    pub fn level_gem(&self) -> Option<&catalog::GameObject> {
+        let objects = self.objects.as_ref()?;
+        self.level_gem_id.and_then(|id| objects.get(&id)).or_else(|| {
+            objects
+                .values()
+                .find(|object| object.has_flag(catalog::object_flag::OBJECT_TYPE_LEVEL_GEM))
         })
     }
 
@@ -975,6 +1003,13 @@ impl KwdFile {
                     let objects = catalog::read_objects(&header, r)?;
                     let map = self.objects.get_or_insert_with(BTreeMap::new);
                     for object in objects {
+                        // Порт KwdFile.java:1715-1721: первый level gem
+                        // в порядке чтения каталога.
+                        if self.level_gem_id.is_none()
+                            && object.has_flag(catalog::object_flag::OBJECT_TYPE_LEVEL_GEM)
+                        {
+                            self.level_gem_id = Some(object.object_id);
+                        }
                         map.insert(object.object_id, object);
                     }
                 }
@@ -1000,6 +1035,14 @@ impl KwdFile {
                             && creature.has_flag(creatures::creature_flag::IS_EVIL)
                         {
                             self.imp_id = Some(creature.creature_id);
+                        }
+                        // Порт KwdFile.java:1587-1591: dwarf — первый рабочий
+                        // без флага IS_EVIL.
+                        if self.dwarf_id.is_none()
+                            && creature.has_flag(creatures::creature_flag::IS_WORKER)
+                            && !creature.has_flag(creatures::creature_flag::IS_EVIL)
+                        {
+                            self.dwarf_id = Some(creature.creature_id);
                         }
                         map.insert(creature.creature_id, creature);
                     }
@@ -1906,5 +1949,126 @@ mod tests {
         assert!(matches!(err, KwdError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound));
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // --- L8: порт KwdFile.getDwarf — первый рабочий без IS_EVIL ----------
+
+    /// Запись CREATURES (стандартные 5536 байта) с заданными флагами и id.
+    /// Смещения сняты зондом на чекауте: flags @ 3836 (u32 LE),
+    /// creatureId @ 3915 (u8).
+    fn creature_record(flags: u32, creature_id: u8) -> Vec<u8> {
+        let mut record = vec![0u8; 5536];
+        record[3836..3840].copy_from_slice(&flags.to_le_bytes());
+        record[3915] = creature_id;
+        record
+    }
+
+    #[test]
+    fn dwarf_tracks_first_good_worker_like_java() {
+        // KwdFile.java:1587-1591: dwarf — первый IS_WORKER без IS_EVIL;
+        // imp — первый IS_WORKER с IS_EVIL (KwdFile.java:1582-1586).
+        let mut bytes = catalog_section(
+            MapDataType::CREATURES,
+            &[
+                creature_record(creatures::creature_flag::IS_WORKER, 5),
+                creature_record(
+                    creatures::creature_flag::IS_WORKER
+                        | creatures::creature_flag::IS_EVIL,
+                    7,
+                ),
+            ],
+        );
+        bytes.extend(catalog_section(
+            MapDataType::CREATURES,
+            &[creature_record(creatures::creature_flag::IS_WORKER, 9)],
+        ));
+
+        let kwd = parse(&bytes);
+        assert_eq!(kwd.imp_id, Some(7), "imp — первый злой рабочий");
+        assert_eq!(kwd.dwarf_id, Some(5), "dwarf — первый добрый рабочий");
+        assert_eq!(kwd.imp().expect("imp").creature_id, 7);
+        assert_eq!(kwd.dwarf().expect("dwarf").creature_id, 5);
+    }
+
+    #[test]
+    fn dwarf_and_imp_independent_of_reading_order() {
+        // Злой рабочий идёт первым: imp всё равно первый злой,
+        // dwarf — первый добрый (не «второй в файле»).
+        let bytes = catalog_section(
+            MapDataType::CREATURES,
+            &[
+                creature_record(
+                    creatures::creature_flag::IS_WORKER
+                        | creatures::creature_flag::IS_EVIL,
+                    7,
+                ),
+                creature_record(creatures::creature_flag::IS_WORKER, 5),
+            ],
+        );
+
+        let kwd = parse(&bytes);
+        assert_eq!(kwd.imp_id, Some(7));
+        assert_eq!(kwd.dwarf_id, Some(5));
+    }
+
+    #[test]
+    fn dwarf_is_none_without_good_worker() {
+        // Только злой рабочий: dwarf отсутствует, как getDwarf() → null.
+        let bytes = catalog_section(
+            MapDataType::CREATURES,
+            &[creature_record(
+                creatures::creature_flag::IS_WORKER
+                    | creatures::creature_flag::IS_EVIL,
+                7,
+            )],
+        );
+
+        let kwd = parse(&bytes);
+        assert_eq!(kwd.imp_id, Some(7));
+        assert_eq!(kwd.dwarf_id, None);
+        assert!(kwd.dwarf().is_none());
+    }
+
+    // --- L9: порт KwdFile.getLevelGem — первый объект с флагом -----------
+
+    /// Запись OBJECTS (894 байта): flags @ 836 (u32 LE), objectId @ 858,
+    /// pickUpPriority @ 861 (как в существующем тесте object_flags_are_masked).
+    fn object_record(flags: u32, object_id: u8) -> Vec<u8> {
+        let mut record = vec![0u8; 894];
+        record[836..840].copy_from_slice(&flags.to_le_bytes());
+        record[858] = object_id;
+        record
+    }
+
+    #[test]
+    fn level_gem_tracks_first_flagged_object_like_java() {
+        // KwdFile.java:1715-1721: первый объект с OBJECT_TYPE_LEVEL_GEM
+        // в порядке чтения каталога.
+        let bytes = catalog_section(
+            MapDataType::OBJECTS,
+            &[
+                object_record(0, 10),
+                object_record(catalog::object_flag::OBJECT_TYPE_LEVEL_GEM, 20),
+                object_record(catalog::object_flag::OBJECT_TYPE_LEVEL_GEM, 30),
+            ],
+        );
+
+        let kwd = parse(&bytes);
+        assert_eq!(kwd.level_gem_id, Some(20));
+        let gem = kwd.level_gem().expect("level gem");
+        assert_eq!(gem.object_id, 20);
+        assert!(gem.has_flag(catalog::object_flag::OBJECT_TYPE_LEVEL_GEM));
+    }
+
+    #[test]
+    fn level_gem_is_none_without_flagged_object() {
+        let bytes = catalog_section(
+            MapDataType::OBJECTS,
+            &[object_record(0, 10), object_record(0, 20)],
+        );
+
+        let kwd = parse(&bytes);
+        assert_eq!(kwd.level_gem_id, None);
+        assert!(kwd.level_gem().is_none());
     }
 }

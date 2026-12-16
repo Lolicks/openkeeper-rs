@@ -898,6 +898,21 @@ pub struct EngineTextureEntry {
     pub alpha_flag: bool,
 }
 
+/// Порт `EngineTexturesFile` (EngineTexturesFile.java:69): путь к .dir —
+/// `substring(0, len - 3) + "dir"`, т.е. обрезка ровно трёх последних
+/// символов, а не замена расширения. Совпадает с `with_extension("dir")`
+/// только для путей с ровно 3-символьным расширением. Обрезка по-символьно
+/// (Java режет по UTF-16 и не паникует); для пути короче 3 символов Java
+/// бросил бы `StringIndexOutOfBoundsException` — здесь осознанно пустая
+/// база ("dir").
+fn java_dir_path(dat: &std::path::Path) -> std::path::PathBuf {
+    let as_str = dat.to_string_lossy();
+    let stem_len = as_str.chars().count().saturating_sub(3);
+    let mut dir = as_str.chars().take(stem_len).collect::<String>();
+    dir.push_str("dir");
+    std::path::PathBuf::from(dir)
+}
+
 /// Порт `EngineTexturesFile`: контейнер EngineTextures.dat + .dir ("TCHC").
 pub struct EngineTexturesFile {
     pub entries: Vec<EngineTextureEntry>,
@@ -909,7 +924,7 @@ impl EngineTexturesFile {
         use std::fs;
 
         let dat = dat_path.as_ref();
-        let dir_path = dat.with_extension("dir");
+        let dir_path = java_dir_path(dat);
         let dir_data = fs::read(&dir_path)?;
         let dat_data = fs::read(dat)?;
 
@@ -1210,5 +1225,45 @@ mod tests {
 
         std::fs::remove_file(&dir_path).ok();
         std::fs::remove_file(&dat_path).ok();
+    }
+
+    // --- N1: путь .dir — обрезка трёх символов, как Java -----------------
+
+    #[test]
+    fn dir_path_cuts_exactly_three_characters_like_java() {
+        // EngineTexturesFile.java:69: substring(0, len - 3) + "dir".
+        // Для 3-символьного расширения точка остаётся — совпадает с
+        // with_extension("dir").
+        assert_eq!(
+            java_dir_path(std::path::Path::new("Data/EngineTextures.dat")),
+            std::path::PathBuf::from("Data/EngineTextures.dir")
+        );
+        // Без расширения: Java даёт "EngineTextudir" (14 символов − 3) —
+        // with_extension дал бы "EngineTextures.dir" (ничего бы не заменил).
+        assert_eq!(
+            java_dir_path(std::path::Path::new("EngineTextures")),
+            std::path::PathBuf::from("EngineTextudir")
+        );
+        // 4-символьное расширение: обрезается ровно 3 символа, «p» остаётся.
+        assert_eq!(
+            java_dir_path(std::path::Path::new("a.webp")),
+            std::path::PathBuf::from("a.wdir")
+        );
+    }
+
+    #[test]
+    fn dir_path_cuts_by_characters_not_bytes() {
+        // Двухбайтовые символы: обрезка по-символьно не паникует и не режет
+        // середину символа (Java substring по UTF-16).
+        assert_eq!(
+            java_dir_path(std::path::Path::new("имя.dat")),
+            std::path::PathBuf::from("имя.dir")
+        );
+        // Путь короче 3 символов: Java упал бы с
+        // StringIndexOutOfBoundsException; здесь — пустая база.
+        assert_eq!(
+            java_dir_path(std::path::Path::new("ab")),
+            std::path::PathBuf::from("dir")
+        );
     }
 }

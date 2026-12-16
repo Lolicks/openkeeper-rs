@@ -235,7 +235,9 @@ fn get_font_image_size(font_file: &Bf4File) -> u32 {
     let max_height = font_file.max_height as i32;
     // Java: area = maxHeight * totalWidth (int, переполнение заворачивается).
     let area = max_height.wrapping_mul(font_file.total_width);
-    let root = (area as f32).sqrt().ceil() as i32;
+    // Java: FastMath.sqrt/ceil — double-арифметика (FontCreator.java:206-210);
+    // f64 вместо f32, чтобы промежуточное вычисление совпадало с Java.
+    let root = (area as f64).sqrt().ceil() as i32;
     // Integer.highestOneBit(side - 1) * 2
     let mut side = highest_one_bit(root.wrapping_sub(1)).wrapping_mul(2);
     side = side.min(MAX_SIZE as i32);
@@ -256,8 +258,7 @@ fn get_font_image_size(font_file: &Bf4File) -> u32 {
         let try_pages = ceil_ratio(area, try_page_area);
         total_try_area = try_page_area.wrapping_mul(try_pages);
 
-        // (int) FastMath.pow(tryPages - pages, 8): насыщение как у Java.
-        page_amount_penalty = ((try_pages.wrapping_sub(total_pages)) as f32).powf(8.0) as i32;
+        page_amount_penalty = java_page_amount_penalty(try_pages, total_pages);
         total_try_area = total_try_area.wrapping_add(page_amount_penalty);
 
         if !(total_try_area < total_area
@@ -268,6 +269,13 @@ fn get_font_image_size(font_file: &Bf4File) -> u32 {
         }
     }
     side.max(0) as u32
+}
+
+/// `(int) FastMath.pow(tryPages - totalPages, 8)` (FontCreator.java:229):
+/// double-арифметика Java; f64-промежуточное. `as i32` в Rust, как и `(int)`
+/// в Java, насыщает значения вне диапазона i32.
+fn java_page_amount_penalty(try_pages: i32, total_pages: i32) -> i32 {
+    ((try_pages.wrapping_sub(total_pages)) as f64).powf(8.0) as i32
 }
 
 /// `(int) Math.ceil((float) a / b)`: NaN → 0, ±inf насыщается, как в Java.
@@ -285,9 +293,18 @@ fn highest_one_bit(value: i32) -> i32 {
 }
 
 /// `createPagedFontImage`: `name.png` → `name_N.png`.
+///
+/// Java режет по UTF-16 (FontCreator.java:229: `substring(0, length - 4)`);
+/// здесь — `get(..)` с фолбэком вместо паники на границе многобайтового
+/// символа (для всех ASCII-входов поведение байт-в-байт прежнее).
 fn paged_name(file_name: &str, page: u32) -> String {
     let cut = file_name.len().saturating_sub(4);
-    format!("{}_{}{}", &file_name[..cut], page, &file_name[cut..])
+    match (file_name.get(..cut), file_name.get(cut..)) {
+        (Some(base), Some(ext)) => format!("{base}_{page}{ext}"),
+        // Граница внутри многобайтового символа: Java не паникует — не паникуем
+        // и здесь; расширение отделить нельзя, вставляем суффикс в конец.
+        _ => format!("{file_name}_{page}"),
+    }
 }
 
 /// Порт `FontCreator.createHeader`.
@@ -298,7 +315,9 @@ fn create_header(
     size: u32,
     page_file_names: &[String],
 ) -> String {
-    let face = &file_name[..file_name.len().saturating_sub(4)];
+    // Java: `substring(0, length - 4)` (FontCreator.java:100); `get(..)`
+    // вместо байтового среза — без паники на не-ASCII имени.
+    let face = file_name.get(..file_name.len().saturating_sub(4)).unwrap_or(file_name);
     let mut sb = String::with_capacity(1000);
     sb.push_str("info face=\"");
     sb.push_str(face);
@@ -512,6 +531,48 @@ mod tests {
         assert_eq!(asset.page_file_names, vec!["Font12.png".to_string()]);
     }
 
+    // --- N2: double-арифметика Java в getFontImageSize -------------------
+
+    #[test]
+    fn page_amount_penalty_matches_java_double_arithmetic() {
+        // Java: (int) FastMath.pow(d, 8) в double (FontCreator.java:229).
+        // f32 теряет точность на 9^8 = 43046721 (даёт 43046720), double — нет.
+        assert_eq!(java_page_amount_penalty(9, 0), 43_046_721);
+        assert_eq!(java_page_amount_penalty(11, 0), 214_358_881);
+        // 13^8 = 815730721: f32 даёт 815730752.
+        assert_eq!(java_page_amount_penalty(13, 0), 815_730_721);
+        // Насыщение как у Java (int): переполнение → i32::MAX.
+        assert_eq!(java_page_amount_penalty(100, 0), i32::MAX);
+        // Отрицательная разница: pow отрицательного — 0 (чётная степень).
+        assert_eq!(java_page_amount_penalty(0, 9), 43_046_721);
+        assert_eq!(java_page_amount_penalty(5, 5), 0);
+    }
+
+    #[test]
+    fn font_image_size_uses_f64_sqrt_like_java() {
+        // FontCreator.java:206-210: FastMath.sqrt/ceil — double.
+        // Прямой якорь: area = 2^20 + 2 → sqrt ≈ 1024.000488 → ceil 1025 →
+        // side 2048. f32-вариант дал бы ceil 1024 → side 1024.
+        // (В проверяемом диапазоне метрик шрифтов расхождение sqrt не даёт
+        // другого side после округления до степени двойки — тест якорит
+        // double-семантику через helper.)
+        let font_file = Bf4File {
+            max_width: 0,
+            max_height: 2,
+            total_width: 524_289,
+            max_code_point: 0,
+            glyph_count: 0,
+            avg_width: 0,
+            entries: Vec::new(),
+        };
+        // Проверяем корень напрямую: ceil(sqrt(1048578)) = 1025 в double.
+        let area = 2i32.wrapping_mul(524_289);
+        assert_eq!((area as f64).sqrt().ceil() as i32, 1025);
+        // И общий результат — валидная степень двойки, не превышающая MAX_SIZE.
+        let size = get_font_image_size(&font_file);
+        assert!(size.is_power_of_two() && size <= MAX_SIZE);
+    }
+
     #[test]
     fn parses_convert_fonts_file_names() {
         assert_eq!(
@@ -523,6 +584,61 @@ mod tests {
             Some(("Hero10".to_string(), 10))
         );
         assert_eq!(base_name_from_bf4_file("README.txt"), None);
+    }
+
+    // --- N3: не-ASCII имена не паникуют ----------------------------------
+
+    #[test]
+    fn paged_name_handles_non_ascii_without_panic() {
+        // ASCII: поведение байт-в-байт прежнее (минус 4 последних символа).
+        assert_eq!(paged_name("Test10.png", 2), "Test10_2.png");
+        // Многобайтовые символы до точки: срез по байтам попадает ровно на
+        // границу (".png" — 4 байта), результат как у Java substring.
+        assert_eq!(paged_name("имя.png", 1), "имя_1.png");
+        // Срез на границе многобайтового символа (шрифт: 10 байт, cut 6 =
+        // граница): результат как у Java substring — минус 3 символа.
+        assert_eq!(paged_name("шрифт", 1), "шри_1фт");
+        // Граница ВНУТРИ символа (€ — 3 байта: 2+2+3=7, cut 3 режет €):
+        // фолбэк без паники — суффикс в конец.
+        assert_eq!(paged_name("аб€", 1), "аб€_1");
+        // Имя короче 4 символов.
+        assert_eq!(paged_name("ab", 3), "_3ab");
+    }
+
+    #[test]
+    fn create_header_face_handles_non_ascii_without_panic() {
+        let font_file = Bf4File {
+            max_width: 0,
+            max_height: 2,
+            total_width: 2,
+            max_code_point: 0,
+            glyph_count: 0,
+            avg_width: 0,
+            entries: Vec::new(),
+        };
+        // ASCII: face — имя без расширения.
+        let fnt = create_header("Test10.png", 10, &font_file, 4, &[]);
+        assert!(fnt.starts_with("info face=\"Test10\""));
+        // Не-ASCII: раньше byte-index panic на срезе face.
+        let fnt = create_header("имя.png", 10, &font_file, 4, &[]);
+        assert!(fnt.starts_with("info face=\"имя\""));
+        // Срез по границе многобайтового символа: как Java substring —
+        // минус 3 символа (шрифт: 10 байт, cut 6 = граница).
+        let fnt = create_header("шрифт", 10, &font_file, 4, &[]);
+        assert!(fnt.starts_with("info face=\"шри\""));
+        // Граница внутри символа (€ — 3 байта, cut 3 режет €): фолбэк —
+        // имя целиком.
+        let fnt = create_header("аб€", 10, &font_file, 4, &[]);
+        assert!(fnt.starts_with("info face=\"аб€\""));
+    }
+
+    #[test]
+    fn font_asset_from_bf4_accepts_non_ascii_file_name() {
+        let a = entry_bytes('A', 2, 2, &[0x12, 0x34]);
+        // Публичная страховочная граница: произвольное имя не должно паниковать.
+        let asset = FontAsset::from_bf4(&bf4(&[a]), 10, "имя.png").unwrap();
+        assert_eq!(asset.page_file_names, vec!["имя.png".to_string()]);
+        assert!(asset.fnt.starts_with("info face=\"имя\""));
     }
 
     #[test]

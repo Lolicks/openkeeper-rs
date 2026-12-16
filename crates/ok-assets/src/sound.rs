@@ -230,6 +230,69 @@ impl SdtFile {
     pub fn iter_entries(&self) -> impl Iterator<Item = &SdtFileEntry> {
         self.entries.iter().flatten()
     }
+
+    /// Порт `SdtFile.getFileData` (SdtFile.java:160-179): срез данных записи
+    /// из сырого SDT-файла. Слой паритета конвертеров — игровой путь
+    /// воспроизведения (ok-audio) не зависит от этого метода.
+    pub fn file_data<'a>(
+        &self,
+        data: &'a [u8],
+        entry: &SdtFileEntry,
+    ) -> Result<&'a [u8], SoundError> {
+        let start = entry.data_offset as usize;
+        let requested = entry.data_size as usize;
+        let remaining = data.len().saturating_sub(start);
+        let end = start
+            .checked_add(requested)
+            .ok_or(SoundError::Eof {
+                offset: start,
+                requested,
+                remaining,
+            })?;
+        data.get(start..end).ok_or(SoundError::Eof {
+            offset: start,
+            requested,
+            remaining,
+        })
+    }
+
+    /// Порт `SdtFile.getFileHeader` (SdtFile.java:214-260): для WAV-типов
+    /// синтезирует RIFF/WAVE-заголовок, для остальных — пустой (MP2 идёт без
+    /// заголовка).
+    pub fn file_header(entry: &SdtFileEntry) -> Vec<u8> {
+        let num_channels: u16 = match entry.sound_type {
+            Some(SoundType::WavMono) => 1,
+            Some(SoundType::WavStereo) => 2,
+            // no need header
+            _ => return Vec::new(),
+        };
+        let audio_format: u16 = 1; // 1 = PCM
+        let chunk_size: u32 = 44 - 8 + entry.data_size;
+        let subchunk_fmt_size: u32 = 16; // subchunk1Size. For format PCM
+        let bits_per_sample = u32::from(entry.bits_per_sample);
+        let sample_rate = u32::from(entry.sample_rate);
+
+        let mut out = Vec::with_capacity(44);
+        out.extend_from_slice(b"RIFF"); // chunkId
+        out.extend_from_slice(&chunk_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE"); // format
+        out.extend_from_slice(b"fmt "); // subchunk1Id
+        out.extend_from_slice(&subchunk_fmt_size.to_le_bytes());
+        out.extend_from_slice(&audio_format.to_le_bytes());
+        out.extend_from_slice(&num_channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        // byteRate = sampleRate * numChannels * bitsPerSample / 8
+        out.extend_from_slice(
+            &(sample_rate * u32::from(num_channels) * bits_per_sample / 8).to_le_bytes(),
+        );
+        // blockAlign = numChannels * bitsPerSample / 8 (getBytes(.., 2))
+        out.extend_from_slice(&((u32::from(num_channels) * bits_per_sample / 8) as u16).to_le_bytes());
+        // Java: getBytes(entry.getBitsPerSample(), 2) — два байта.
+        out.extend_from_slice(&u16::from(entry.bits_per_sample).to_le_bytes());
+        out.extend_from_slice(b"data"); // subchunk2Id
+        out.extend_from_slice(&entry.data_size.to_le_bytes());
+        out
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1856,5 +1919,111 @@ mod tests {
         // если перед точкой нет не-пробельного символа.
         let entry = sdt_entry_for(".wav", Some(SoundType::WavMono));
         assert_eq!(entry.fixed_file_name().unwrap(), ".wav");
+    }
+
+    // --- L10: порт SdtFile.getFileData/getFileHeader ---------------------
+
+    #[test]
+    fn sdt_file_data_slices_entry_bytes_like_java() {
+        // Порт SdtFile.java:160-179: seek(dataOffset), read(dataSize).
+        let count = 1u32;
+        let entry_offset = 4 + 4; // заголовок + таблица смещений
+        let mut data = Vec::new();
+        push_u32(&mut data, count);
+        push_u32(&mut data, entry_offset);
+        data.extend(sdt_entry(40, 3, "Clip", 22050, 16, 2, 0, 0, 0));
+        data.extend([0xAA, 0xBB, 0xCC]);
+        data.extend([0xFF; 5]); // хвост за пределами записи
+
+        let sdt = SdtFile::parse(&data).unwrap();
+        let entry = sdt.entries[0].as_ref().unwrap();
+        let clip = sdt.file_data(&data, entry).unwrap();
+        assert_eq!(clip, &[0xAA, 0xBB, 0xCC]);
+    }
+
+    #[test]
+    fn sdt_file_data_reports_eof_on_truncated_clip() {
+        let count = 1u32;
+        let entry_offset = 4 + 4;
+        let mut data = Vec::new();
+        push_u32(&mut data, count);
+        push_u32(&mut data, entry_offset);
+        data.extend(sdt_entry(40, 10, "Clip", 22050, 16, 2, 0, 0, 0));
+        data.extend([0xAA, 0xBB]); // только 2 из 10 байтов
+
+        let sdt = SdtFile::parse(&data).unwrap();
+        let entry = sdt.entries[0].as_ref().unwrap();
+        assert!(matches!(
+            sdt.file_data(&data, entry),
+            Err(SoundError::Eof { .. })
+        ));
+    }
+
+    #[test]
+    fn sdt_file_header_synthesizes_riff_for_wav_like_java() {
+        // Порт SdtFile.java:214-260 для WAV_MONO: 44-байтовый RIFF/WAVE.
+        let entry = SdtFileEntry {
+            header_size: 40,
+            data_size: 1000,
+            name: "Clip".to_string(),
+            sample_rate: 22050,
+            bits_per_sample: 16,
+            sound_type: Some(SoundType::WavMono),
+            unknown3: 0,
+            n_samples: 0,
+            unknown4: 0,
+            data_offset: 0,
+        };
+        let header = SdtFile::file_header(&entry);
+        assert_eq!(header.len(), 44);
+        assert_eq!(&header[..4], b"RIFF");
+        // chunkSize = 44 - 8 + dataSize
+        assert_eq!(&header[4..8], &1036u32.to_le_bytes());
+        assert_eq!(&header[8..12], b"WAVE");
+        assert_eq!(&header[12..16], b"fmt ");
+        assert_eq!(&header[16..20], &16u32.to_le_bytes());
+        assert_eq!(&header[20..22], &1u16.to_le_bytes()); // PCM
+        assert_eq!(&header[22..24], &1u16.to_le_bytes()); // mono
+        assert_eq!(&header[24..28], &22050u32.to_le_bytes());
+        // byteRate = 22050 * 1 * 16 / 8
+        assert_eq!(&header[28..32], &44100u32.to_le_bytes());
+        // blockAlign = 1 * 16 / 8
+        assert_eq!(&header[32..34], &2u16.to_le_bytes());
+        assert_eq!(&header[34..36], &16u16.to_le_bytes());
+        assert_eq!(&header[36..40], b"data");
+        assert_eq!(&header[40..44], &1000u32.to_le_bytes());
+
+        // WAV_STEREO: 2 канала, byteRate = 22050 * 2 * 16 / 8.
+        let mut stereo = entry.clone();
+        stereo.sound_type = Some(SoundType::WavStereo);
+        let header = SdtFile::file_header(&stereo);
+        assert_eq!(&header[22..24], &2u16.to_le_bytes());
+        assert_eq!(&header[28..32], &88200u32.to_le_bytes());
+        assert_eq!(&header[32..34], &4u16.to_le_bytes());
+    }
+
+    #[test]
+    fn sdt_file_header_is_empty_for_non_wav_like_java() {
+        // MP2 и неизвестный тип идут без заголовка (SdtFile.java:224-227).
+        for sound_type in [
+            None,
+            Some(SoundType::Mp2Mono),
+            Some(SoundType::Mp2Stereo),
+            Some(SoundType::None),
+        ] {
+            let entry = SdtFileEntry {
+                header_size: 40,
+                data_size: 100,
+                name: "Clip".to_string(),
+                sample_rate: 22050,
+                bits_per_sample: 16,
+                sound_type,
+                unknown3: 0,
+                n_samples: 0,
+                unknown4: 0,
+                data_offset: 0,
+            };
+            assert!(SdtFile::file_header(&entry).is_empty());
+        }
     }
 }
