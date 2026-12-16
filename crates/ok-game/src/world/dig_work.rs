@@ -32,6 +32,71 @@ fn task_priority(kind: WorkKind) -> u32 {
         WorkKind::Claim | WorkKind::RepairWall | WorkKind::ClaimRoom => 100,
     }
 }
+/// Кандидат назначения: порт `TaskManager.TaskWorkerPriority` — задача,
+/// рабочий и очки. Очки считаются на каждого рабочего заново
+/// (`TaskManager.java:1540`).
+struct TaskCandidate {
+    /// `points = WorldUtils.calculateDistance + Task.getPriority()`.
+    points: u32,
+    /// Дата добавления (`Task.getTaskCreated`) — серийный номер задачи
+    /// очереди террейна. Перевозочные задачи Java создаёт один раз при
+    /// появлении предмета и хранит в очереди; Rust выводит их заново
+    /// каждый такт, даты нет — при равных очках решает порядок
+    /// обнаружения (стабильная сортировка).
+    created: Option<u64>,
+    creature: WorldCreatureId,
+    /// Откуда рабочий рассматривал задачу.
+    start: Point,
+    /// Тайл задачи (`getTaskLocation`).
+    tile: Point,
+    work: CandidateWork,
+}
+
+/// Источник кандидата: очередь террейна или задача перевозки.
+#[derive(Debug, Clone, Copy)]
+enum CandidateWork {
+    /// `DIG_TILE`, `CLAIM_TILE`, `CLAIM_WALL`, `REPAIR_WALL`, `CLAIM_ROOM`.
+    Queue(WorkKind),
+    /// Перевозка (`FETCH_TRAP_CRATE`, `FETCH_CORPSE`, …).
+    Haul(HaulWork),
+}
+
+impl CandidateWork {
+    /// `TaskWorkerPriorityComparator.isArmingTrap`: `FETCH_TRAP_CRATE`/
+    /// `DELIVER_TRAP_CRATE`. В Rust это одна перевозка `Crate` до чертежа
+    /// ловушки — обе фазы Java считаются взведением ловушки.
+    fn is_arming_trap(&self) -> bool {
+        matches!(
+            self,
+            CandidateWork::Haul(HaulWork::Crate {
+                blueprint: BlueprintRef::Trap(_),
+                ..
+            })
+        )
+    }
+
+    /// `TaskWorkerPriorityComparator.isClaimWall`.
+    fn is_claim_wall(&self) -> bool {
+        matches!(self, CandidateWork::Queue(WorkKind::ClaimWall))
+    }
+}
+
+/// Порт `TaskWorkerPriorityComparator.compare`
+/// (`TaskWorkerPriorityComparator.java:25-60`): (1) задачи взведения
+/// ловушки всегда раньше любых других — булев класс до очков; (2)
+/// `CLAIM_WALL` всегда позже всех не-стен — тоже до очков; (3) очки;
+/// (4) дата добавления. Полное равенство в Java разбирает стабильность
+/// `Collections.sort` по порядку `HashMap` контроллеров; здесь номер
+/// существа, как и прежде.
+fn compare_task_candidates(a: &TaskCandidate, b: &TaskCandidate) -> std::cmp::Ordering {
+    b.work
+        .is_arming_trap()
+        .cmp(&a.work.is_arming_trap())
+        .then_with(|| a.work.is_claim_wall().cmp(&b.work.is_claim_wall()))
+        .then_with(|| a.points.cmp(&b.points))
+        .then_with(|| a.created.cmp(&b.created))
+        .then_with(|| a.creature.0.cmp(&b.creature.0))
+}
 
 /// `AbstractTask.isRemovable` для задачи в очереди: `!isValid(null)`.
 fn task_is_valid(world: &World, kwd: &KwdFile, point: Point, owner: u8, kind: WorkKind) -> bool {
@@ -947,9 +1012,43 @@ impl World {
         rng: &mut JavaRandom,
     ) {
         waiting.sort_by_key(|&(id, _)| self.creatures[id.0].owner_id);
-        self.assign_dig_tasks(kwd, waiting.iter().map(|&(id, _)| id).collect(), time);
-        let waiting_ids: Vec<WorldCreatureId> = waiting.iter().map(|&(id, _)| id).collect();
-        self.assign_haul_tasks(kwd, &waiting_ids, time, rng);
+        // Единый пул: задачи копания и перевозки соревнуются в одном списке
+        // (`TaskManager.processUnemployedWorkers`, `TaskManager.java:1516`),
+        // а не двумя фазами «сначала копание, потом перевозки».
+        let (mut candidates, prisoner_requests) = self.task_candidates(kwd, &waiting);
+        candidates.sort_by(compare_task_candidates);
+        // Абстрактные задачи разрешают одного исполнителя
+        // (`getMaxAllowedNumberOfAsignees`), копание даёт три места на сторону.
+        let mut counts = BTreeMap::<_, usize>::new();
+        for work in self.creatures.iter().filter_map(|creature| creature.dig_work) {
+            *counts.entry(work.serial).or_default() += 1;
+        }
+        // Назначение в отсортированном порядке: валидность и вместимость
+        // перепроверяются в момент назначения (`task.isFull`/`canAssign`,
+        // `TaskManager.java:1552-1556`) — прежние назначения их меняют.
+        let mut assigned: Vec<(WorldCreatureId, CandidateWork)> = Vec::new();
+        for candidate in &candidates {
+            if let Some(work) = self.assign_candidate(kwd, candidate, &mut counts, time) {
+                assigned.push((candidate.creature, work));
+            }
+        }
+        // `assignClosestRoomTask(PRISONER)`: Тюрем нет — просьба. Прежде
+        // публиковали рабочие, дошедшие до обзора перевозок, — без задачи
+        // очереди и без подбираемого предмета; здесь то же самое.
+        for (id, owner, requests) in prisoner_requests {
+            let reached_hauls = !assigned.iter().any(|&(worker, work)| {
+                worker == id
+                    && matches!(
+                        work,
+                        CandidateWork::Queue(_) | CandidateWork::Haul(HaulWork::FetchObject { .. })
+                    )
+            });
+            if reached_hauls {
+                for _ in 0..requests {
+                    self.publish_room_wanted(owner, super::keeper_ai::WANTED_PRISONER);
+                }
+            }
+        }
         for (id, request) in waiting {
             let creature = &self.creatures[id.0];
             if creature.dig_work.is_none()
@@ -961,62 +1060,198 @@ impl World {
         }
     }
 
-    fn assign_dig_tasks(&mut self, kwd: &KwdFile, waiting: Vec<WorldCreatureId>, time: f64) {
-        if waiting.is_empty() || self.dig_tasks.queue.is_empty() {
-            return;
-        }
+    /// Кандидаты всех безработных: задачи очереди террейна и перевозки в
+    /// одном списке; очки по `TaskManager.java:1540` — дистанция +
+    /// `Task.getPriority()` (`task_priority`). Попутно собирает просьбы
+    /// `WANTED_PRISONER` из обзора захватов.
+    fn task_candidates(
+        &self,
+        kwd: &KwdFile,
+        waiting: &[(WorldCreatureId, WorkRequest)],
+    ) -> (Vec<TaskCandidate>, Vec<(WorldCreatureId, u8, u32)>) {
         let mut candidates = Vec::new();
-        for id in waiting {
-            let creature = &self.creatures[id.0];
-            let Some(start) = position_tile(creature.pose.position) else { continue };
-            let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
-            for (&(owner, tile), work) in &self.dig_tasks.queue {
-                if owner == creature.owner_id && around(tile).any(|p| pathfinder.is_reachable(start, p)) {
-                    candidates.push((
-                        distance(start, tile) + task_priority(work.kind),
-                        work.serial,
-                        id,
-                        start,
-                        tile,
-                    ));
+        let mut prisoner_requests = Vec::new();
+        for &(id, _) in waiting {
+            let owner = self.creatures[id.0].owner_id;
+            let Some(start) = position_tile(self.creatures[id.0].pose.position) else {
+                continue;
+            };
+            let pathfinder =
+                PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0]));
+            for (&(task_owner, tile), work) in &self.dig_tasks.queue {
+                if task_owner != owner
+                    || !around(tile).any(|p| pathfinder.is_reachable(start, p))
+                {
+                    continue;
                 }
+                candidates.push(TaskCandidate {
+                    points: distance(start, tile) + task_priority(work.kind),
+                    created: Some(work.serial),
+                    creature: id,
+                    start,
+                    tile,
+                    work: CandidateWork::Queue(work.kind),
+                });
             }
-        }
-        // Порт `TaskWorkerPriorityComparator`: сначала `points`
-        // (расстояние + приоритет задачи), при равенстве — дата добавления.
-        // При полном равенстве Java обходит HashMap контроллеров, здесь
-        // сохраняем порядок существ.
-        candidates.sort_by_key(|&(score, serial, id, ..)| (score, serial, id.0));
-        // Абстрактные задачи разрешают одного исполнителя
-        // (`getMaxAllowedNumberOfAsignees`), копание даёт три места на сторону.
-        let mut counts = BTreeMap::<_, usize>::new();
-        for work in self.creatures.iter().filter_map(|creature| creature.dig_work) {
-            *counts.entry(work.serial).or_default() += 1;
-        }
-        for (_, serial, id, start, tile) in candidates {
-            let (owner, has_work) = {
-                let creature = &self.creatures[id.0];
-                (creature.owner_id, creature.dig_work.is_some())
-            };
-            let kind = self.dig_tasks.queue.get(&(owner, tile)).map(|work| work.kind).unwrap_or(WorkKind::Dig);
-            let max = if kind == WorkKind::Dig {
-                SPOTS_PER_SIDE * self.open_dig_sides(kwd, tile).count()
-            } else {
-                1
-            };
-            if has_work
-                || counts.get(&serial).copied().unwrap_or(0) >= max
-                || !task_is_valid(self, kwd, tile, owner, kind)
-            {
+            // Перевозки не даются рабочему с ожидающей доставкой золота.
+            if self.gold_work.contains_key(&id) {
                 continue;
             }
-            if let Some(side) = self.work_target(kwd, id, start, tile, kind) {
-                self.creatures[id.0].dig_work = Some(DigWork {
-                    tile, side, elapsed: None, serial, swing_end: 0.0, kind,
+            let (hauls, prisoners) = self.haul_candidates(kwd, id, start);
+            for (points, work, tile) in hauls {
+                candidates.push(TaskCandidate {
+                    points,
+                    created: None,
+                    creature: id,
+                    start,
+                    tile,
+                    work: CandidateWork::Haul(work),
                 });
-                *counts.entry(serial).or_default() += 1;
-                self.navigate_creature_to_work(kwd, id, center(side), None, Some(tile), time);
             }
+            if prisoners > 0 {
+                prisoner_requests.push((id, owner, prisoners));
+            }
+        }
+        (candidates, prisoner_requests)
+    }
+
+    /// Назначение одного кандидата; `Some` — что назначено.
+    fn assign_candidate(
+        &mut self,
+        kwd: &KwdFile,
+        candidate: &TaskCandidate,
+        counts: &mut BTreeMap<u64, usize>,
+        time: f64,
+    ) -> Option<CandidateWork> {
+        let creature = &self.creatures[candidate.creature.0];
+        if creature.dig_work.is_some() || creature.haul_work.is_some() {
+            return None;
+        }
+        let assigned = match &candidate.work {
+            CandidateWork::Queue(kind) => {
+                self.assign_queue_task(kwd, candidate, *kind, counts, time)
+            }
+            CandidateWork::Haul(work) => self.assign_haul_task(kwd, candidate, *work, time),
+        };
+        assigned.then_some(candidate.work)
+    }
+
+    /// Задача очереди террейна: серийный номер подтверждает, что на тайле
+    /// всё ещё та же работа; вместимость и валидность — как раньше.
+    fn assign_queue_task(
+        &mut self,
+        kwd: &KwdFile,
+        candidate: &TaskCandidate,
+        kind: WorkKind,
+        counts: &mut BTreeMap<u64, usize>,
+        time: f64,
+    ) -> bool {
+        let id = candidate.creature;
+        let owner = self.creatures[id.0].owner_id;
+        let serial = {
+            let Some(entry) = self.dig_tasks.queue.get(&(owner, candidate.tile)) else {
+                return false;
+            };
+            if Some(entry.serial) != candidate.created {
+                return false;
+            }
+            entry.serial
+        };
+        let max = if kind == WorkKind::Dig {
+            SPOTS_PER_SIDE * self.open_dig_sides(kwd, candidate.tile).count()
+        } else {
+            1
+        };
+        if counts.get(&serial).copied().unwrap_or(0) >= max
+            || !task_is_valid(self, kwd, candidate.tile, owner, kind)
+        {
+            return false;
+        }
+        let Some(side) = self.work_target(kwd, id, candidate.start, candidate.tile, kind) else {
+            return false;
+        };
+        self.creatures[id.0].dig_work = Some(DigWork {
+            tile: candidate.tile,
+            side,
+            elapsed: None,
+            serial,
+            swing_end: 0.0,
+            kind,
+        });
+        *counts.entry(serial).or_default() += 1;
+        self.navigate_creature_to_work(kwd, id, center(side), None, Some(candidate.tile), time);
+        true
+    }
+
+    /// Задача перевозки: ящик, труп или цель мог забрать предыдущий
+    /// кандидат этого такта (`under_way`/`hauledBy`).
+    fn assign_haul_task(
+        &mut self,
+        kwd: &KwdFile,
+        candidate: &TaskCandidate,
+        work: HaulWork,
+        time: f64,
+    ) -> bool {
+        let id = candidate.creature;
+        if self.gold_work.contains_key(&id) || !self.haul_available(work) {
+            return false;
+        }
+        self.creatures[id.0].haul_work = Some(work);
+        let _ = self.navigate_creature_to_work(
+            kwd,
+            id,
+            center(candidate.tile),
+            None,
+            Some(candidate.tile),
+            time,
+        );
+        true
+    }
+
+    /// Перепроверка перевозки в момент назначения: цель не занята
+    /// назначениями этого такта.
+    fn haul_available(&self, work: HaulWork) -> bool {
+        match work {
+            HaulWork::Crate { object, blueprint, .. } => {
+                self.find_crate(object)
+                    .is_some_and(|(room_index, index)| {
+                        self.workshops.get(&room_index).is_some_and(|storage| {
+                            storage
+                                .crates
+                                .get(index)
+                                .is_some_and(|krate| krate.hauled_by.is_none())
+                        })
+                    })
+                    && !self.creatures.iter().any(|creature| {
+                        !creature.removed
+                            && matches!(
+                                &creature.haul_work,
+                                Some(HaulWork::Crate {
+                                    object: hauled_object,
+                                    blueprint: hauled_blueprint,
+                                    ..
+                                }) if *hauled_object == object
+                                    || *hauled_blueprint == blueprint
+                            )
+                    })
+            }
+            HaulWork::Corpse { corpse, .. } => {
+                let creature = &self.creatures[corpse.0];
+                !creature.removed
+                    && creature.condition == CreatureCondition::Dead
+                    && creature.dead_body_since.is_some()
+                    && creature.hauled_by.is_none()
+                    && !self.stored_corpses.contains_key(&corpse)
+            }
+            HaulWork::Capture { target, .. } | HaulWork::Rescue { target, .. } => {
+                let creature = &self.creatures[target.0];
+                !creature.removed
+                    && creature.condition == CreatureCondition::Unconscious
+                    && creature.hauled_by.is_none()
+            }
+            // Предметы не резервируются (`FetchObjectTask` без пометки
+            // занятости) — прежнее поведение подбора.
+            HaulWork::FetchObject { .. } => true,
         }
     }
 
@@ -1262,15 +1497,17 @@ impl World {
 
     /// `FetchObjectTask`: ближайший подходящий предмет на своей земле.
     /// Предметы в хранилище комнат и золото не перевозятся этой задачей
-    /// (золото берёт `CarryGoldToTreasuryTask`).
-    fn assign_fetch_object_task(
-        &mut self,
-        kwd: &KwdFile,
-        id: WorldCreatureId,
+    /// (золото берёт `CarryGoldToTreasuryTask`). Очки — дистанция + 100:
+    /// приоритет задачи в Java читает приоритет подбора предмета из
+    /// данных KWD (`FetchObjectTask.getPriority` →
+    /// `GameObject.pickUpPriority`), данные не разобраны.
+    /// Достижимость не проверяется, предметы не резервируются —
+    /// прежнее поведение подбора.
+    fn fetch_object_candidate(
+        &self,
         start: Point,
-        time: f64,
-    ) -> bool {
-        let owner = self.creatures[id.0].owner_id;
+        owner: u8,
+    ) -> Option<(u32, WorldObjectId, Point)> {
         let mut best: Option<(u32, WorldObjectId, Point)> = None;
         for (object_id, object) in self.objects() {
             if object.loose_gold.is_some() || object.library_item.is_none() {
@@ -1290,21 +1527,12 @@ impl World {
             if !self.has_storage_for_object(object) {
                 continue;
             }
-            let score = distance(start, tile);
+            let score = distance(start, tile) + 100;
             if best.is_none_or(|(best_score, ..)| score < best_score) {
                 best = Some((score, object_id, tile));
             }
         }
-        let Some((_, object, tile)) = best else {
-            return false;
-        };
-        self.creatures[id.0].haul_work = Some(HaulWork::FetchObject {
-            object,
-            storage: None,
-            phase: HaulPhase::Fetch,
-        });
-        let _ = self.navigate_creature_to_work(kwd, id, center(tile), None, Some(tile), time);
-        true
+        best
     }
 
     /// Есть ли у хранителя предмета комнатное хранилище этого типа с местом.
@@ -1882,251 +2110,212 @@ impl World {
         None
     }
 
-    /// Назначение перевозочных задач безработным рабочим после
-    /// копания: `updateCrateDeliveryTasks` и задачи `FetchCorpseTask`
-    /// в одной очереди с приоритетом 100.
-    fn assign_haul_tasks(
-        &mut self,
+    /// Перевозки, доступные безработному рабочему: `updateCrateDeliveryTasks`
+    /// и задачи `FetchCorpseTask`/`CaptureEnemyCreatureTask`/
+    /// `RescueCreatureTask`/`FetchObjectTask` — все с приоритетом 100
+    /// (`AbstractTask`). Кандидаты попадают в общий пул с копанием
+    /// (`task_candidates`), где порядок решает
+    /// `TaskWorkerPriorityComparator`. Возвращает кандидатов
+    /// (очки, задача, тайл) и число просьб `WANTED_PRISONER`.
+    fn haul_candidates(
+        &self,
         kwd: &KwdFile,
-        waiting: &[WorldCreatureId],
-        time: f64,
-        _rng: &mut JavaRandom,
-    ) {
-        for &id in waiting {
-            let (owner, has_work) = {
-                let creature = &self.creatures[id.0];
-                (
-                    creature.owner_id,
-                    creature.dig_work.is_some() || creature.haul_work.is_some(),
-                )
-            };
-            if has_work || self.gold_work.contains_key(&id) {
-                continue;
-            }
-            let Some(start) = position_tile(self.creatures[id.0].pose.position) else {
-                continue;
-            };
-            // `TaskManager.processUnemployedWorkers`: свободный рабочий
-            // среди задач копания и перевозки берёт и `FetchObjectTask`
-            // предмета на своей земле (приоритет типа объекта выше
-            // копания и перевозки).
-            if self.assign_fetch_object_task(kwd, id, start, time) {
-                continue;
-            }
-            let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0]));
-            // Кандидаты: (очки = дистанция + приоритет 100, работа).
-            let mut best: Option<(u32, HaulWork, Point)> = None;
-            let consider = |best: &mut Option<(u32, HaulWork, Point)>, score: u32, work: HaulWork, tile: Point| {
-                // `TaskWorkerPriorityComparator`: ящик ловушки уносится
-                // к чертежу раньше остальных задач, независимо от очков.
-                let is_trap_crate = |work: &HaulWork| {
-                    matches!(
-                        work,
-                        HaulWork::Crate {
-                            blueprint: BlueprintRef::Trap(_),
-                            ..
-                        }
-                    )
-                };
-                if best.as_ref().is_some_and(|(_, best_work, _)| is_trap_crate(best_work))
-                    && !is_trap_crate(&work)
-                {
-                    return;
-                }
-                if best.as_ref().is_none_or(|(best_score, _, _)| score < *best_score) {
-                    *best = Some((score, work, tile));
-                }
-            };
-            // Ящики к чертежам (`TrapDeliveries.next` по видам).
-            let under_way_objects: Vec<WorldObjectId> = self
-                .creatures
-                .iter()
-                .filter_map(|creature| match creature.haul_work {
-                    Some(HaulWork::Crate { object, .. }) => Some(object),
-                    _ => None,
-                })
-                .collect();
-            let under_way_blueprints: Vec<BlueprintRef> = self
-                .creatures
-                .iter()
-                .filter_map(|creature| match creature.haul_work {
-                    Some(HaulWork::Crate { blueprint, .. }) => Some(blueprint),
-                    _ => None,
-                })
-                .collect();
-            let mut promised: Vec<WorldObjectId> = Vec::new();
-            let mut deliver = |blueprints: &[(BlueprintRef, i16)],
-                               crates: &[(WorldObjectId, i16, Point)],
-                               best: &mut Option<(u32, HaulWork, Point)>| {
-                for &(blueprint, type_id) in blueprints {
-                    if under_way_blueprints.contains(&blueprint) {
-                        continue;
-                    }
-                    for &(object, crate_type, crate_tile) in crates {
-                        if crate_type == type_id
-                            && !promised.contains(&object)
-                            && !under_way_objects.contains(&object)
-                        {
-                            promised.push(object);
-                            if pathfinder.is_reachable(start, crate_tile) {
-                                consider(
-                                    best,
-                                    distance(start, crate_tile) + 100,
-                                    HaulWork::Crate {
-                                        object,
-                                        blueprint,
-                                        phase: HaulPhase::Fetch,
-                                    },
-                                    crate_tile,
-                                );
-                            }
-                            break;
-                        }
-                    }
-                }
-            };
-            let trap_blueprints: Vec<(BlueprintRef, i16)> = self
-                .traps
-                .iter()
-                .enumerate()
-                .filter(|(_, trap)| trap.blueprint && trap.owner_id == owner)
-                .map(|(index, trap)| (BlueprintRef::Trap(index), i16::from(trap.trap_id)))
-                .collect();
-            let door_blueprints: Vec<(BlueprintRef, i16)> = self
-                .door_entries()
-                .filter(|(_, door)| door.blueprint && door.owner_id == owner)
-                .map(|(door_id, door)| (BlueprintRef::Door(door_id), i16::from(door.door_id)))
-                .collect();
-            let mut trap_crates: Vec<(WorldObjectId, i16, Point)> = Vec::new();
-            let mut door_crates: Vec<(WorldObjectId, i16, Point)> = Vec::new();
-            for (&room_index, storage) in &self.workshops {
-                let Some(room) = self.rooms.get(room_index as usize) else { continue };
-                if room.owner_id != owner || room.destroyed {
+        id: WorldCreatureId,
+        start: Point,
+    ) -> (Vec<(u32, HaulWork, Point)>, u32) {
+        let owner = self.creatures[id.0].owner_id;
+        let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0]));
+        let mut candidates: Vec<(u32, HaulWork, Point)> = Vec::new();
+        // `TaskManager.processUnemployedWorkers`: свободный рабочий среди
+        // задач копания и перевозки берёт и `FetchObjectTask` предмета на
+        // своей земле. Приоритет задачи — приоритет подбора предмета из
+        // данных KWD (`FetchObjectTask.getPriority` →
+        // `GameObject.pickUpPriority`); данные не разобраны, задача
+        // считается обычной (100).
+        if let Some((points, object, tile)) = self.fetch_object_candidate(start, owner) {
+            candidates.push((
+                points,
+                HaulWork::FetchObject { object, storage: None, phase: HaulPhase::Fetch },
+                tile,
+            ));
+        }
+        // Ящики к чертежам (`TrapDeliveries.next` по видам).
+        let under_way_objects: Vec<WorldObjectId> = self
+            .creatures
+            .iter()
+            .filter_map(|creature| match creature.haul_work {
+                Some(HaulWork::Crate { object, .. }) => Some(object),
+                _ => None,
+            })
+            .collect();
+        let under_way_blueprints: Vec<BlueprintRef> = self
+            .creatures
+            .iter()
+            .filter_map(|creature| match creature.haul_work {
+                Some(HaulWork::Crate { blueprint, .. }) => Some(blueprint),
+                _ => None,
+            })
+            .collect();
+        let mut promised: Vec<WorldObjectId> = Vec::new();
+        let mut deliver = |blueprints: &[(BlueprintRef, i16)],
+                           crates: &[(WorldObjectId, i16, Point)],
+                           candidates: &mut Vec<(u32, HaulWork, Point)>| {
+            for &(blueprint, type_id) in blueprints {
+                if under_way_blueprints.contains(&blueprint) {
                     continue;
                 }
-                for krate in &storage.crates {
-                    if krate.hauled_by.is_some() {
-                        continue;
-                    }
-                    let Some(object) = self.object(krate.object) else { continue };
-                    let Some(tile) = position_tile([object.position[0], object.position[2]]) else {
-                        continue;
-                    };
-                    match krate.kind {
-                        ResearchableType::Trap => trap_crates.push((krate.object, krate.type_id, tile)),
-                        ResearchableType::Door => door_crates.push((krate.object, krate.type_id, tile)),
-                        _ => {}
-                    }
-                }
-            }
-            deliver(&trap_blueprints, &trap_crates, &mut best);
-            deliver(&door_blueprints, &door_crates, &mut best);
-
-            // Трупы в Кладбище (`FetchCorpseTask`).
-            for (index, creature) in self.creatures.iter().enumerate() {
-                if creature.removed
-                    || creature.condition != CreatureCondition::Dead
-                    || creature.dead_body_since.is_none()
-                    || creature.hauled_by.is_some()
-                    || self.stored_corpses.contains_key(&WorldCreatureId(index))
-                {
-                    continue;
-                }
-                let Some(def) = kwd
-                    .creatures
-                    .as_ref()
-                    .and_then(|defs| defs.get(&creature.creature_id))
-                else {
-                    continue;
-                };
-                if !def.has_flag(ok_assets::kwd::creatures::creature_flag::GENERATE_DEAD_BODY) {
-                    continue;
-                }
-                let Some(tile) = position_tile(creature.pose.position) else { continue };
-                if self.tile(tile.0, tile.1).is_none_or(|t| t.owner_id != owner) {
-                    continue;
-                }
-                if !pathfinder.is_reachable(start, tile) {
-                    continue;
-                }
-                consider(
-                    &mut best,
-                    distance(start, tile) + 100,
-                    HaulWork::Corpse {
-                        corpse: WorldCreatureId(index),
-                        spot: None,
-                        phase: HaulPhase::Fetch,
-                    },
-                    tile,
-                );
-            }
-
-            // Захват врагов и спасение своих (`CaptureEnemyCreatureTask` /
-            // `RescueCreatureTask`, приоритет очереди 100).
-            // Просьбы PRISONER публикуем после обхода: итератор держит
-            // `&self.creatures`, `publish_room_wanted` требует `&mut self`.
-            let mut prisoner_requests = 0u32;
-            for (index, creature) in self.creatures.iter().enumerate() {
-                if creature.removed
-                    || creature.condition != CreatureCondition::Unconscious
-                    || creature.hauled_by.is_some()
-                {
-                    continue;
-                }
-                let Some(tile) = position_tile(creature.pose.position) else { continue };
-                if self.tile(tile.0, tile.1).is_none_or(|t| t.owner_id != owner) {
-                    continue;
-                }
-                if !pathfinder.is_reachable(start, tile) {
-                    continue;
-                }
-                let target = WorldCreatureId(index);
-                if creature.owner_id == owner {
-                    if creature.recuperating.is_some()
-                        || self.rescue_lair_spot(kwd, target).is_none()
+                for &(object, crate_type, crate_tile) in crates {
+                    if crate_type == type_id
+                        && !promised.contains(&object)
+                        && !under_way_objects.contains(&object)
                     {
-                        continue;
+                        promised.push(object);
+                        if pathfinder.is_reachable(start, crate_tile) {
+                            candidates.push((
+                                distance(start, crate_tile) + 100,
+                                HaulWork::Crate {
+                                    object,
+                                    blueprint,
+                                    phase: HaulPhase::Fetch,
+                                },
+                                crate_tile,
+                            ));
+                        }
+                        break;
                     }
-                    consider(
-                        &mut best,
-                        distance(start, tile) + 100,
-                        HaulWork::Rescue { target, spot: None, phase: HaulPhase::Fetch },
-                        tile,
-                    );
-                } else if self
-                    .keeper(owner)
-                    .is_some_and(|keeper| keeper.is_enemy(i16::from(creature.owner_id)))
-                    && self.room_type_count(owner, 11) == 0
-                {
-                    // `assignClosestRoomTask(PRISONER)`: Тюрем нет — просьба.
-                    prisoner_requests += 1;
-                } else if self
-                    .keeper(owner)
-                    .is_some_and(|keeper| keeper.is_enemy(i16::from(creature.owner_id)))
-                    && self.any_prison_has_room(kwd, owner)
-                    && !(self.keeper_ai_attrs.contains_key(&owner)
-                        && creature.no_prisoner_mask
-                            & super::keeper_ai_battles::no_prisoner_bit(owner)
-                            != 0)
-                {
-                    consider(
-                        &mut best,
-                        distance(start, tile) + 100,
-                        HaulWork::Capture { target, spot: None, phase: HaulPhase::Fetch },
-                        tile,
-                    );
                 }
             }
-
-            for _ in 0..prisoner_requests {
-                self.publish_room_wanted(owner, super::keeper_ai::WANTED_PRISONER);
+        };
+        let trap_blueprints: Vec<(BlueprintRef, i16)> = self
+            .traps
+            .iter()
+            .enumerate()
+            .filter(|(_, trap)| trap.blueprint && trap.owner_id == owner)
+            .map(|(index, trap)| (BlueprintRef::Trap(index), i16::from(trap.trap_id)))
+            .collect();
+        let door_blueprints: Vec<(BlueprintRef, i16)> = self
+            .door_entries()
+            .filter(|(_, door)| door.blueprint && door.owner_id == owner)
+            .map(|(door_id, door)| (BlueprintRef::Door(door_id), i16::from(door.door_id)))
+            .collect();
+        let mut trap_crates: Vec<(WorldObjectId, i16, Point)> = Vec::new();
+        let mut door_crates: Vec<(WorldObjectId, i16, Point)> = Vec::new();
+        for (&room_index, storage) in &self.workshops {
+            let Some(room) = self.rooms.get(room_index as usize) else { continue };
+            if room.owner_id != owner || room.destroyed {
+                continue;
             }
-
-            if let Some((_, work, tile)) = best {
-                self.creatures[id.0].haul_work = Some(work);
-                let _ = self.navigate_creature_to_work(kwd, id, center(tile), None, Some(tile), time);
+            for krate in &storage.crates {
+                if krate.hauled_by.is_some() {
+                    continue;
+                }
+                let Some(object) = self.object(krate.object) else { continue };
+                let Some(tile) = position_tile([object.position[0], object.position[2]]) else {
+                    continue;
+                };
+                match krate.kind {
+                    ResearchableType::Trap => trap_crates.push((krate.object, krate.type_id, tile)),
+                    ResearchableType::Door => door_crates.push((krate.object, krate.type_id, tile)),
+                    _ => {}
+                }
             }
         }
+        deliver(&trap_blueprints, &trap_crates, &mut candidates);
+        deliver(&door_blueprints, &door_crates, &mut candidates);
+
+        // Трупы в Кладбище (`FetchCorpseTask`).
+        for (index, creature) in self.creatures.iter().enumerate() {
+            if creature.removed
+                || creature.condition != CreatureCondition::Dead
+                || creature.dead_body_since.is_none()
+                || creature.hauled_by.is_some()
+                || self.stored_corpses.contains_key(&WorldCreatureId(index))
+            {
+                continue;
+            }
+            let Some(def) = kwd
+                .creatures
+                .as_ref()
+                .and_then(|defs| defs.get(&creature.creature_id))
+            else {
+                continue;
+            };
+            if !def.has_flag(ok_assets::kwd::creatures::creature_flag::GENERATE_DEAD_BODY) {
+                continue;
+            }
+            let Some(tile) = position_tile(creature.pose.position) else { continue };
+            if self.tile(tile.0, tile.1).is_none_or(|t| t.owner_id != owner) {
+                continue;
+            }
+            if !pathfinder.is_reachable(start, tile) {
+                continue;
+            }
+            candidates.push((
+                distance(start, tile) + 100,
+                HaulWork::Corpse {
+                    corpse: WorldCreatureId(index),
+                    spot: None,
+                    phase: HaulPhase::Fetch,
+                },
+                tile,
+            ));
+        }
+
+        // Захват врагов и спасение своих (`CaptureEnemyCreatureTask` /
+        // `RescueCreatureTask`, приоритет очереди 100).
+        // Просьбы PRISONER возвращает вызывающему: итератор держит
+        // `&self.creatures`, `publish_room_wanted` требует `&mut self`.
+        let mut prisoner_requests = 0u32;
+        for (index, creature) in self.creatures.iter().enumerate() {
+            if creature.removed
+                || creature.condition != CreatureCondition::Unconscious
+                || creature.hauled_by.is_some()
+            {
+                continue;
+            }
+            let Some(tile) = position_tile(creature.pose.position) else { continue };
+            if self.tile(tile.0, tile.1).is_none_or(|t| t.owner_id != owner) {
+                continue;
+            }
+            if !pathfinder.is_reachable(start, tile) {
+                continue;
+            }
+            let target = WorldCreatureId(index);
+            if creature.owner_id == owner {
+                if creature.recuperating.is_some()
+                    || self.rescue_lair_spot(kwd, target).is_none()
+                {
+                    continue;
+                }
+                candidates.push((
+                    distance(start, tile) + 100,
+                    HaulWork::Rescue { target, spot: None, phase: HaulPhase::Fetch },
+                    tile,
+                ));
+            } else if self
+                .keeper(owner)
+                .is_some_and(|keeper| keeper.is_enemy(i16::from(creature.owner_id)))
+                && self.room_type_count(owner, 11) == 0
+            {
+                // `assignClosestRoomTask(PRISONER)`: Тюрем нет — просьба.
+                prisoner_requests += 1;
+            } else if self
+                .keeper(owner)
+                .is_some_and(|keeper| keeper.is_enemy(i16::from(creature.owner_id)))
+                && self.any_prison_has_room(kwd, owner)
+                && !(self.keeper_ai_attrs.contains_key(&owner)
+                    && creature.no_prisoner_mask
+                        & super::keeper_ai_battles::no_prisoner_bit(owner)
+                        != 0)
+            {
+                candidates.push((
+                    distance(start, tile) + 100,
+                    HaulWork::Capture { target, spot: None, phase: HaulPhase::Fetch },
+                    tile,
+                ));
+            }
+        }
+        (candidates, prisoner_requests)
     }
 }
 
@@ -2631,12 +2820,12 @@ mod tests {
         assert!(tile.is_at_full_health());
     }
 
-    fn haul_fixture() -> (KwdFile, World, WorldCreatureId) {
+    fn haul_kwd() -> KwdFile {
         use ok_assets::kwd::catalog::{room_flag, Room};
         use ok_assets::kwd::catalog2::Trap;
         use ok_assets::kwd::creatures::creature_flag;
         use ok_assets::kwd::things::{thing_creature_flag, TrapThing};
-        let kwd = KwdFile {
+        KwdFile {
             level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
             map: Some(GameMap {
                 width: 12,
@@ -2753,8 +2942,11 @@ mod tests {
                 }),
             ]),
             ..KwdFile::default()
-        };
-        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        }
+    }
+
+    fn haul_world(kwd: &KwdFile) -> (World, WorldCreatureId) {
+        let mut world = World::new(kwd, &[PLAYER]).expect("world");
         // Ящик ловушки в мастерской (2,2): объект + запись хранилища.
         let room_index = world
             .rooms
@@ -2787,7 +2979,13 @@ mod tests {
         world.creatures[corpse.0].condition = crate::world::CreatureCondition::Dead;
         world.creatures[corpse.0].dead_body_since = Some(0.0);
         world.creatures[corpse.0].health = None;
-        (kwd, world, WorldCreatureId(0))
+        (world, WorldCreatureId(0))
+    }
+
+    fn haul_fixture() -> (KwdFile, World, WorldCreatureId) {
+        let kwd = haul_kwd();
+        let (world, worker) = haul_world(&kwd);
+        (kwd, world, worker)
     }
 
     #[test]
@@ -2824,6 +3022,119 @@ mod tests {
         assert!(world.traps.iter().any(|trap| trap.armed && !trap.blueprint));
         assert!(world.object(crate_object).is_none());
         assert!(world.workshops[&room_index].crates.is_empty());
+    }
+
+    /// `TaskWorkerPriorityComparator` на кандидатах: ящик ловушки обгоняет
+    /// любые очки, стена не обгоняет пол никогда, внутри класса — очки и
+    /// дата добавления.
+    mod comparator {
+        use std::cmp::Ordering;
+
+        use super::*;
+
+        fn queue_candidate(kind: WorkKind, points: u32, serial: u64) -> TaskCandidate {
+            TaskCandidate {
+                points,
+                created: Some(serial),
+                creature: WorldCreatureId(0),
+                start: (0, 0),
+                tile: (1, 1),
+                work: CandidateWork::Queue(kind),
+            }
+        }
+
+        fn crate_candidate(points: u32) -> TaskCandidate {
+            TaskCandidate {
+                points,
+                created: None,
+                creature: WorldCreatureId(0),
+                start: (0, 0),
+                tile: (1, 1),
+                work: CandidateWork::Haul(HaulWork::Crate {
+                    object: WorldObjectId(0),
+                    blueprint: BlueprintRef::Trap(0),
+                    phase: HaulPhase::Fetch,
+                }),
+            }
+        }
+
+        #[test]
+        fn trap_crate_beats_any_points() {
+            // FETCH_TRAP_CRATE/DELIVER_TRAP_CRATE раньше любых других задач:
+            // `TaskWorkerPriorityComparator.java:31-34`, булев класс до очков.
+            let far_crate = crate_candidate(10_000);
+            let near_dig = queue_candidate(WorkKind::Dig, 0, 0);
+            assert_eq!(compare_task_candidates(&far_crate, &near_dig), Ordering::Less);
+            assert_eq!(compare_task_candidates(&near_dig, &far_crate), Ordering::Greater);
+        }
+
+        #[test]
+        fn claim_wall_loses_to_floor_even_76_tiles_closer() {
+            // CLAIM_WALL всегда позже всех не-стен
+            // (`TaskWorkerPriorityComparator.java:36-43`). Стена в тайле от
+            // рабочего (очки 1 + 176) против пола в 81 тайле (81 + 100):
+            // прежняя очковая модель давала стене перевес 176 − 100.
+            let wall = queue_candidate(WorkKind::ClaimWall, 177, 0);
+            let floor = queue_candidate(WorkKind::Claim, 181, 1);
+            assert_eq!(compare_task_candidates(&floor, &wall), Ordering::Less);
+            assert_eq!(compare_task_candidates(&wall, &floor), Ordering::Greater);
+            // Между собой стены сравниваются очками (176 у всех стен).
+            let far_wall = queue_candidate(WorkKind::ClaimWall, 377, 5);
+            assert_eq!(compare_task_candidates(&wall, &far_wall), Ordering::Less);
+        }
+
+        #[test]
+        fn points_then_date_added() {
+            let near = queue_candidate(WorkKind::Dig, 10, 5);
+            let far = queue_candidate(WorkKind::Dig, 20, 0);
+            assert_eq!(compare_task_candidates(&near, &far), Ordering::Less);
+            // Равные очки — раньше добавленная задача
+            // (`TaskWorkerPriorityComparator.java:54`).
+            let older = queue_candidate(WorkKind::Dig, 20, 3);
+            let newer = queue_candidate(WorkKind::Dig, 20, 9);
+            assert_eq!(compare_task_candidates(&older, &newer), Ordering::Less);
+        }
+    }
+
+    /// Ящик ловушки обгоняет копание: раньше фазы шли по очереди — сначала
+    /// всем рабочим задачи копания, потом перевозки; рабочий брал копание,
+    /// даже когда висел невзведённый ящик ловушки. В Java один пул
+    /// (`processUnemployedWorkers`) и ящик ловушки — булев класс до очков.
+    #[test]
+    fn worker_takes_trap_crate_while_dig_pending() {
+        const DIGGABLE: u8 = 20;
+        let mut kwd = haul_kwd();
+        // Дигаемая скала в одном тайле от рабочего: очки 1 + 10;
+        // ящик ловушки в мастерской (2,2): очки 7 + 100.
+        let mut rock = terrain(DIGGABLE, terrain_flag::SOLID | terrain_flag::TAGGABLE);
+        rock.starting_health = 10;
+        rock.max_health = 10;
+        rock.destroyed_type_terrain_id = FLOOR;
+        rock.max_health_type_terrain_id = DIGGABLE;
+        if let Some(terrains) = kwd.terrain_tiles.as_mut() {
+            terrains.insert(DIGGABLE, rock);
+        }
+        let tile = &mut kwd.map.as_mut().unwrap().tiles[4 * 12 + 6];
+        tile.terrain_id = DIGGABLE;
+        tile.player_id = NEUTRAL;
+        let (mut world, worker) = haul_world(&kwd);
+        world
+            .tile_mut(6, 4)
+            .expect("dig tile")
+            .set_selected(true, PLAYER);
+        world.sync_dig_tasks(&kwd, &[(6, 4)]);
+        let mut rng = JavaRandom::new(9);
+        world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+        let work = world.creatures[worker.0].haul_work.expect("crate haul");
+        assert!(matches!(
+            work,
+            HaulWork::Crate {
+                blueprint: BlueprintRef::Trap(_),
+                phase: HaulPhase::Fetch,
+                ..
+            }
+        ));
+        assert!(world.creatures[worker.0].dig_work.is_none());
     }
 
     #[test]

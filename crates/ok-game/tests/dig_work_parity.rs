@@ -191,3 +191,91 @@ fn matches_dig_work() {
     }
     assert!(differences.is_empty(), "Dig work trace mismatches (Rust transitions):\n{}", differences.join("\n"));
 }
+
+/// Стена не обгоняет пол: `CLAIM_WALL` всегда позже всех не-стен —
+/// булев класс до очков (`TaskWorkerPriorityComparator.java:36-43`).
+/// Стена в одном тайле от рабочего (очки 1 + 176) против захвата пола в
+/// 81 тайле (81 + 100): прежде очки сравнивались раньше класса, и стена
+/// на 76+ тайлов ближе обгоняла пол.
+///
+/// Строка в `fixtures/dig_work.trace` требует прогона Java-пробы
+/// (`DigWorkParityTest`, Java 25 + jME); в этой среде Java нет, поэтому
+/// сценарий закреплён детерминированным тестом. Ожидаемое поведение —
+/// из портированного компаратора и Java-координат, эталонную трассу
+/// добавит финальный паритетный прогон (Deliverable G).
+#[test]
+fn claim_wall_never_overtakes_floor_claim() {
+    let open = ".".repeat(82);
+    let map = [
+        "#".repeat(84),
+        format!("#{open}#"),
+        format!("#{open}#"),
+        format!("#{open}#"),
+        "#".repeat(84),
+    ]
+    .join("/");
+    let mut kwd = fixture(&map, "1,1,0");
+    // Соседи-тайлы владельца (OWNABLE, не скала): опора для стены (2,1)
+    // и захвата (82,1) — `has_adjacent_owned_path` смотрит только на
+    // собственные не-скальные OWNABLE-тайлы.
+    for &(x, y) in [(1u16, 1u16), (81, 1)].as_slice() {
+        let tile = &mut kwd.map.as_mut().unwrap().tiles[(y as usize) * 84 + x as usize];
+        tile.player_id = OWNER;
+        tile.terrain_id = 9;
+    }
+    // Укрепляемая скала в тайле от рабочего: нейтральная, не до полного
+    // здоровья, укрепляется в terrain 7 (как в Java `isClaimableWall`).
+    // Земля захвата в 81 тайле: нейтральный пол, конверсия в terrain 9.
+    let terrains = kwd.terrain_tiles.as_mut().unwrap();
+    for (id, flags, health, max_health_type) in [
+        (6u8, terrain_flag::SOLID | terrain_flag::TAGGABLE, 25u16, 7u8),
+        (7, terrain_flag::SOLID | terrain_flag::OWNABLE, 100, 7),
+        (8, terrain_flag::TAGGABLE, 50, 9),
+        (9, terrain_flag::OWNABLE, 50, 9),
+    ] {
+        terrains.insert(
+            id,
+            Terrain {
+                terrain_id: id,
+                flags,
+                starting_health: health,
+                max_health: health,
+                destroyed_type_terrain_id: 2,
+                max_health_type_terrain_id: max_health_type,
+                ..Default::default()
+            },
+        );
+    }
+    kwd.map.as_mut().unwrap().tiles[84 + 2].terrain_id = 6;
+    kwd.map.as_mut().unwrap().tiles[84 + 82].terrain_id = 8;
+
+    let mut world = World::new(&kwd, &[OWNER]).unwrap();
+    let mut simulation = LevelSimulation::new(&world, 14);
+    // Задачи создаются событием смены тайла (`onTilesChange`): снятие
+    // метки с немеченого taggable-тайла даёт обновление без новых меток.
+    for tile in ["2,1", "82,1"] {
+        let (x, y) = parse_point(tile);
+        simulation.queue_tile_selection(TileSelection {
+            tiles: TileRect::between((i32::from(x), i32::from(y)), (i32::from(x), i32::from(y))),
+            select: false,
+            player_id: OWNER,
+        });
+    }
+    let mut chosen = None;
+    let mut wall_seen = false;
+    for expected_tick in 1..=4 {
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(expected_tick * 250), |_, world| {
+            for (_, creature) in world.creatures() {
+                if let Some(work) = creature.dig_work() {
+                    if work.tile == parse_point("2,1") {
+                        wall_seen = true;
+                    }
+                    chosen.get_or_insert(work.tile);
+                }
+            }
+        });
+    }
+    assert_eq!(chosen, Some(parse_point("82,1")));
+    assert!(!wall_seen, "worker took the claim wall task");
+}
+
