@@ -204,9 +204,11 @@ impl Bf4File {
 fn read_font_entry(r: &mut ByteReader) -> Result<Bf4Entry, Bf4Error> {
     // character: UTF16, 1 символ (2 байта)
     let ch_bytes = r.read_bytes(2)?;
-    // Java: `new String(bytes, UTF_16LE).charAt(0)`. Одиночная суррогатная
-    // единица у Java-декодера заменяется на U+FFFD, а `char::from_u32` для неё
-    // возвращает None — раньше здесь получался '\0'.
+    // Java: `new String(bytes, UTF_16LE).charAt(0)` (Bf4File.java:129). Это
+    // декодирующий путь: одиночная суррогатная единица — malformed input,
+    // декодер замещает её на U+FFFD (в отличие от «сырого» CharBuffer
+    // MbToUniFile, где суррогат хранится как есть). Поэтому Bf4Entry::character
+    // осознанно остаётся `char` — так совпадают и сортировка, и maxCodePoint.
     let character =
         char::from_u32(u16::from_le_bytes([ch_bytes[0], ch_bytes[1]]) as u32).unwrap_or('\u{FFFD}');
     let unknown1 = r.read_u16()?;

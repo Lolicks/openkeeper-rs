@@ -86,32 +86,34 @@ impl MbToUniFile {
         self.threshold
     }
 
-    /// Порт `getCharacter(int index)`.
-    pub fn character(&self, index: usize) -> char {
+    /// Порт `getCharacter(int index)` — сырой UTF-16 code unit.
+    ///
+    /// Java `char` — это именно code unit: `charBuffer` — «сырое» представление
+    /// ByteBuffer (`asCharBuffer`, MbToUniFile.java:79), одиночный суррогат
+    /// (0xD800–0xDFFF) хранится и сравнивается как есть, без декодирования.
+    pub fn character(&self, index: usize) -> u16 {
         if index < self.count {
-            if let Some(c) = self.chars.get(index) {
-                return char::from_u32(*c as u32).unwrap_or('\0');
+            if let Some(&c) = self.chars.get(index) {
+                return c;
             }
         }
-        '\0'
+        0
     }
 
     /// `getCharacter` с индексом как в Java (`int`, может быть отрицательным).
-    ///
-    /// Java: `index < count ? charBuffer.charAt(index) : 0`. Отрицательный
-    /// индекс (и индекс в пределах `count`, но за реальным `charBuffer`)
-    /// бросает `IndexOutOfBoundsException`, поэтому здесь это `None`.
-    fn character_at(&self, index: i64) -> Option<char> {
+    /// Возвращает сырой code unit: Java `char` хранит одиночный суррогат
+    /// как есть (MbToUniFile.java:92-94). Отрицательный индекс (и индекс в
+    /// пределах `count`, но за реальным `charBuffer`) бросает
+    /// `IndexOutOfBoundsException`, поэтому здесь это `None`.
+    fn character_at(&self, index: i64) -> Option<u16> {
         if index < 0 {
             return None;
         }
         if index as usize >= self.count {
-            // Java возвращает '\0' для index >= count.
-            return Some('\0');
+            // Java возвращает 0 для index >= count.
+            return Some(0);
         }
-        self.chars
-            .get(index as usize)
-            .map(|&c| char::from_u32(c as u32).unwrap_or('\0'))
+        self.chars.get(index as usize).copied()
     }
 }
 
@@ -239,6 +241,13 @@ fn decode_entry(codepage: &MbToUniFile, data: &[u8]) -> Option<String> {
     Some(buffer)
 }
 
+/// Потеряная граница code unit → `char`: одиночный суррогат (0xD800–0xDFFF)
+/// не представим в Rust `char`/`String`, а Java хранит его в String как есть
+/// (`StringBuilder.append(char)`). Ближайший эквивалент — U+FFFD.
+fn code_unit_to_char(unit: u16) -> char {
+    char::from_u32(unit as u32).unwrap_or('\u{FFFD}')
+}
+
 /// Порт `decodeChunk`: байты → символы через кодовую страницу, экранирование.
 ///
 /// Многобайтовый символ занимает ДВА байта: второй читается внутри той же
@@ -264,21 +273,27 @@ fn decode_chunk(codepage: &MbToUniFile, chunk: &[u8]) -> Option<String> {
         }
 
         // Java бросает IndexOutOfBoundsException на отрицательном индексе или
-        // на индексе за реальным charBuffer.
+        // на индексе за реальным charBuffer. Сравнения — по code unit, как
+        // в Java: суррогат с экранирующими символами не совпадает.
         let mut character = codepage.character_at(code_page_index)?;
 
         // Экранирование
-        if character == '%' {
+        if character == b'%' as u16 {
             buffer.push('%');
-        } else if character == '\\' || character == '\n' || character == '\t' {
+        } else if character == b'\\' as u16
+            || character == b'\n' as u16
+            || character == b'\t' as u16
+        {
             buffer.push('\\');
-            if character == '\n' {
-                character = 'n';
-            } else if character == '\t' {
-                character = 't';
+            if character == b'\n' as u16 {
+                character = b'n' as u16;
+            } else if character == b'\t' as u16 {
+                character = b't' as u16;
             }
         }
-        buffer.push(character);
+        // Граница в String: сырой суррогат не представим в Rust — потеряная
+        // замена U+FFFD (см. `code_unit_to_char`).
+        buffer.push(code_unit_to_char(character));
     }
     Some(buffer)
 }
@@ -336,8 +351,30 @@ mod tests {
     fn mb_to_uni_threshold_count_and_chars() {
         let cp = codepage();
         assert_eq!(cp.threshold(), 5);
-        assert_eq!(cp.character(0), 'A');
-        assert_eq!(cp.character(5), 'Я');
+        assert_eq!(cp.character(0), b'A' as u16);
+        assert_eq!(cp.character(5), 0x042F); // Я
+    }
+
+    /// Кодовая страница с одиночным суррогатом: Java `char`/`charAt`
+    /// сохраняет сырой code unit (MbToUniFile.java:92-94); в String он
+    /// попадает только потеряно (U+FFFD) — Rust `char` суррогат не представим.
+    #[test]
+    fn surrogate_code_unit_is_kept_and_replaced_lossily_in_strings() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"BFMU");
+        data.push(254); // singleCount → threshold = 1
+        data.push(0);
+        data.push(1);
+        data.push(0);
+        for c in [0xD800u16, b'A' as u16] {
+            data.extend_from_slice(&c.to_le_bytes());
+        }
+        let cp = MbToUniFile::parse(&data).unwrap();
+
+        // Сырой code unit сохранён, как у Java charAt.
+        assert_eq!(cp.character_at(0), Some(0xD800));
+        // Экранирование суррогат не задевает; в String — потеряная U+FFFD.
+        assert_eq!(decode_chunk(&cp, &[1]).as_deref(), Some("\u{FFFD}"));
     }
 
     #[test]
