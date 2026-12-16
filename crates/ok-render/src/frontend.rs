@@ -275,7 +275,7 @@ impl Frontend {
             };
             let tile = (creature.base.pos_x, creature.base.pos_y);
             if room_tiles.contains(&tile) {
-                return Some([f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)]);
+                return Some([tile.0 as f32, FLOOR_HEIGHT, tile.1 as f32]);
             }
         }
         None
