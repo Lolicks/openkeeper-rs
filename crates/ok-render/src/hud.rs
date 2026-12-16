@@ -27,7 +27,7 @@ use ok_assets::kwd::catalog2::trap_flag;
 use ok_assets::kwd::creatures::{creature_flag, Creature};
 use ok_assets::kwd::KwdFile;
 use ok_game::keeper::Keeper;
-use ok_game::world::{AiState, CreatureCondition, WorldCreature, OBJECT_HEART_ID};
+use ok_game::world::{AiState, CreatureCondition, CreatureMood, WorldCreature, OBJECT_HEART_ID};
 use ok_game::World;
 
 /// Цвет 0xAARRGGBB — как `D3DCOLOR` и Java `int[] argb`.
@@ -1386,9 +1386,9 @@ impl HudValues {
 
 impl HudCreatures {
     /// Порт `CreatureCardManager`: бесы отдельно, остальные существа — по
-    /// типу карточки. Настроение (`happy/unhappy/angry`) в `WorldCreature`
-    /// не открыто, поэтому эти счётчики остаются нулевыми; остальные
-    /// состояния считаются по `AiState`, как `CreatureUIState.matches`.
+    /// типу карточки. Настроение (`happy/unhappy/angry`) считается по
+    /// `CreatureMood::state` с порогом вида, как `CreatureUIState.matches`;
+    /// остальные состояния — по `AiState`.
     pub fn from_world(world: &World, kwd: &KwdFile, player_id: u8) -> Self {
         let imp_id = kwd.imp_id;
         let mut workers: Option<WorkerAmount> = None;
@@ -1445,6 +1445,15 @@ impl HudCreatures {
                     card.work += 1;
                 }
                 _ => card.busy += 1,
+            }
+            // Настроение считается отдельно от вида деятельности
+            // (`CreatureUIState.matches`: HAPPY/UNHAPPY/ANGRY по
+            // `mood.getState(порог)`), одна и та же сущность попадает и в
+            // карточку активности, и в карточку настроения.
+            match creature_mood_state(creature, kwd) {
+                0 => card.happy += 1,
+                1 => card.unhappy += 1,
+                _ => card.angry += 1,
             }
         }
 
@@ -1518,6 +1527,25 @@ fn creature_definition(kwd: &KwdFile, card_id: i16) -> Option<&Creature> {
 /// Порт `CreatureUIState.matches`: IDLE, FIGHT и BUSY исключают друг друга;
 /// WORK — занятое существо с задачей. Защита, как в Java, никому не
 /// соответствует (ничто не отличает оборону от атаки).
+/// `CreatureUIState.matches` для HAPPY/UNHAPPY/ANGRY: `mood.getState(
+/// toRuntimeThreshold(Creature.Attributes.unhappyThreshold))`, у существа
+/// без настроения — 0.
+fn creature_mood_state(creature: &WorldCreature, kwd: &KwdFile) -> u8 {
+    let Some(mood) = creature.mood.as_ref() else {
+        return 0;
+    };
+    let threshold = kwd
+        .creatures
+        .as_ref()
+        .and_then(|defs| defs.get(&creature.creature_id))
+        .map_or(0, |def| {
+            CreatureMood::runtime_threshold(i32::from(
+                def.attributes.unhappy_threshold,
+            ))
+        });
+    mood.state(threshold)
+}
+
 fn creature_ui_state(creature: &WorldCreature) -> CreatureUiState {
     let state = creature.ai_state();
     let idle = state == Some(AiState::Idle);

@@ -87,7 +87,8 @@ mod shots;
 pub use shots::{ShotSource, WorldShot};
 mod mood;
 pub use mood::{
-    CreatureMood, REASON_GENERAL, REASON_NO_FOOD, REASON_NO_LAIR, REASON_NO_PAY, REASON_NO_WORK, REASON_OTHER,
+    CreatureMood, REASON_GENERAL, REASON_NO_FOOD, REASON_NO_LAIR, REASON_NO_PAY, REASON_NO_WORK,
+    REASON_OTHER,
 };
 mod mood_work;
 pub use mood_work::{MoodTask, MoodWork};
