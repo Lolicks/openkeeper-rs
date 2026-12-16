@@ -93,7 +93,13 @@ jobs:
           cp .github/parity/*ParityTest.java "$test_dir/"
           cp .github/parity/Installed*Probe.java "$test_dir/"
           cd java-reference
-          ./gradlew --no-daemon -I ../.github/parity/navigation-probe.gradle test --tests 'toniarts.openkeeper.tools.convert.map.*ParityTest'
+          # Maven Central иногда отвечает 429/таймаутом: короткие повторы
+          # на загрузке зависимостей, а не перезапуск всей сборки.
+          for attempt in 1 2 3 4; do
+            ./gradlew --no-daemon -I ../.github/parity/navigation-probe.gradle test --tests 'toniarts.openkeeper.tools.convert.map.*ParityTest' && break
+            echo "Gradle попытка $attempt не удалась, повтор через $((attempt * 15)) с" >&2
+            sleep $((attempt * 15))
+          done
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

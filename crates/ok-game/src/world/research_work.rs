@@ -219,6 +219,10 @@ impl World {
         self.process_room_actions(kwd);
         // GameController: условия видят состояние до ИИ, спавна и начисления маны.
         triggers.tick(kwd, self, time, tpf);
+        // GameController: `EffectGeneratorsController` тикает в слоте
+        // GameController, после триггеров и до PositionSystem
+        // (GameController.java:175-176).
+        self.tick_effect_generators(kwd);
         // GameLoopManager: KeeperAiSystem идёт после GameController и
         // перед CreatureSpawnSystem (строки 163-170 списка), до
         // ManaCalculatorLogic и такта существ.

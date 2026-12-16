@@ -182,10 +182,6 @@ impl World {
     /// атрибутов существа каталога, у отсутствующего определения 0 как в
     /// Java), `y + rand * height` (`CreatureComponent.height`).
     pub(super) fn tick_on_fire(&mut self, kwd: &KwdFile, rng: &mut JavaRandom) {
-        // Такт генераторов эффектов едет вместе с `tick_on_fire` (слот
-        // OnFireSystem); в Java у `EffectGeneratorsController` свой
-        // `processTick` раньше PositionSystem, порядок эффектов тот же.
-        self.tick_effect_generators(kwd);
         let time = self.game_time;
         // Сначала собираем в локальный список: `emit_generated_effect`
         // берёт `&mut self` целиком и с итерацией по `self.creatures`
