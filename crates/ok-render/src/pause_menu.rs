@@ -243,11 +243,13 @@ impl PauseMenu {
         menu.continue_and_back(PauseMenuPage::Game)
     }
 
-    /// `buildCameraEditPage`: редактирование камеры не перенесено.
+    /// `buildCameraEditPage`: редактирование камеры не перенесено, Java
+    /// тоже пишет только «Currently not implemented».
     pub fn camera_edit(title: u32) -> Self {
         let mut menu = Self::page(PauseMenuPage::CameraEdit);
         menu.title = title;
         menu.label(1686, LabelStyle::Normal)
+            .literal_label(NOT_IMPLEMENTED_TEXT, LabelStyle::Normal)
             .item("i-accept", 1489, PauseMenuAction::Navigate(PauseMenuPage::Cameras), PauseColumn::One)
             .continue_and_back(PauseMenuPage::Cameras)
     }
