@@ -474,6 +474,9 @@ struct MenuApp {
     /// Ход загрузки уровня 0..1 (`LoadingState.progress`) и что грузится.
     loading_progress: f32,
     loading_level: Option<CampaignLevel>,
+    /// Выбор следующего существа по типу для кликов по карточкам
+    /// (`CreatureCardManager.EventListener.selectionIndices`).
+    hud_creature_selection: std::collections::HashMap<i16, usize>,
     /// Сыграный уровень для экрана дебрифинга (порт состояния Java
     /// `debriefingCampaignLevel`): заголовок, картинки и речь ментора.
     debrief_level: Option<CampaignLevel>,
@@ -591,6 +594,7 @@ impl MenuApp {
             pending: None,
             loading_progress: 0.0,
             loading_level: None,
+            hud_creature_selection: std::collections::HashMap::new(),
             game: None,
             audio,
             ambient: Vec::new(),
@@ -1425,6 +1429,8 @@ impl MenuApp {
             &level,
         );
         self.pending = Some(level);
+        // Новая «карточка менеджера» в Java: выбор существ по типам с нуля.
+        self.hud_creature_selection.clear();
         self.show_screen(BRIEFING_SCREEN);
     }
 
@@ -1510,6 +1516,23 @@ impl MenuApp {
                 let _ = std::fs::remove_file(&result_path);
                 self.show_screen("start");
             }
+        }
+    }
+
+    /// Кадр экрана загрузки: полоса наполняется, пока идёт запуск игры
+    /// (`LoadingState.setProgress` из потока загрузки уровня).
+    fn update_loading(&mut self) {
+        if self.screen != LOADING_SCREEN || self.game.is_none() {
+            return;
+        }
+        // Прогресс приблизительный: реальные этапы грузятся в дочернем
+        // процессе, здесь виден только факт запуска.
+        self.loading_progress = (self.loading_progress + 0.08).min(0.95);
+        if let Some(screen) = self.doc.screen_mut(LOADING_SCREEN) {
+            screen.set_slider_value("loadingBar", self.loading_progress);
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
         }
     }
 
@@ -1929,6 +1952,7 @@ impl ApplicationHandler for MenuApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_game();
+        self.update_loading();
         if self.game.is_some() {
             // Игра в дочернем процессе: без периодического пробуждения
             // event loop не узнает о её выходе (своих оконных событий нет).
