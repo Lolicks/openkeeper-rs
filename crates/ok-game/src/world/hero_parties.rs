@@ -177,6 +177,12 @@ impl World {
             creature.hero_objective_target = good_creature_objective_target(member);
             // `Party(partyController.getId())`: экземпляр этого спавна.
             creature.party_id = Some(party_instance_id);
+            // `addMemberInstance` хранит член по вещи в `SequencedMap` —
+            // порядок обхода членов = порядок вставки (`members`).
+            creature.hero_party_member_index = index as u8;
+            // `checkPartyLeader`: преемник — только член с флагом вещи
+            // `FOLLOWER` (`PartyController.java:163`).
+            creature.hero_follower = member.base.flags & thing_creature_flag::FOLLOWER != 0;
             creature.is_leader = leader_index == Some(index);
             // `spawnCreature(GoodCreature)`: без `WILL_FIGHT` — `Peaceful`.
             creature.peaceful = member.base.flags & thing_creature_flag::WILL_FIGHT == 0;
@@ -199,9 +205,9 @@ impl World {
                 member.flags2 & thing_creature_flag2::DIES_INSTANTLY != 0;
             // `ACT_AS_DROPPED` без `START_AS_DYING` — `SpawnType.DROP`
             // (`KeeperAiDropped`); `PLACE` метку не ставит.
-            creature.ai_dropped_at =
-                (!starts_dying && member.base.flags & thing_creature_flag::ACT_AS_DROPPED != 0)
-                    .then_some(now);
+            let spawned_dropped =
+                !starts_dying && member.base.flags & thing_creature_flag::ACT_AS_DROPPED != 0;
+            creature.ai_dropped_at = spawned_dropped.then_some(now);
             // `startDying` (`CreaturesController.java:280-304`): здоровье
             // становится оставшимися тактами умирания (`min(health,
             // max/6)`); `diesInstantly` или ноль — мёртвое тело без
@@ -227,6 +233,11 @@ impl World {
                 }
             }
             spawned.push(id);
+            if spawned_dropped {
+                // `SpawnType.DROP`: чужая Тюрьма/Пыточная по месту спавна
+                // (`getCreatureStateByMapLocation`).
+                self.apply_creature_drop_state(kwd, id);
+            }
         }
         if let Some(slowest) = spawned
             .iter()
@@ -302,15 +313,14 @@ impl World {
 
     /// Преемственность лидера партии (`PartyController.checkPartyLeader`,
     /// `PartyController.java:152-168`): лидер недееспособен (или удалён из
-    /// мира) — первый в порядке партии стоящий ведомый берёт его задачу
-    /// (вид и цель) и флаг лидера; прежний лидер флаг теряет. Без такого
-    /// ведомого партия остаётся без лидера, как в Java.
+    /// мира) — первый в порядке членов партии (`SequencedMap`, порядок
+    /// вставки вещи) стоящий ведомый с флагом вещи `FOLLOWER` берёт его
+    /// задачу (вид и цель) и флаг лидера; прежний лидер флаг теряет. Без
+    /// такого ведомого партия остаётся без лидера, как в Java.
     ///
-    /// Отклонение: флаг `FOLLOWER` вещи в порте на существе не хранится
-    /// (`creatures.rs` — только чтение), поэтому «ведомый» здесь —
-    /// не-лидер того же экземпляра партии (`party_id`); порядок —
-    /// порядок существ (порядок спавна = порядок членов вещи).
-    /// Группа — экземпляр партии (`party_id`, M14), не id вещи.
+    /// Группа — экземпляр партии (`party_id`, M14), не id вещи; порядок
+    /// членов и флаг `FOLLOWER` хранит существо с момента спавна
+    /// (`hero_party_member_index`, `hero_follower`).
     pub(super) fn check_parties_for_leader_succession(&mut self) {
         // (экземпляр партии, лидер, его вид задачи, его цель)
         let mut fallen_leaders: Vec<(u32, WorldCreatureId, u8, i32)> = Vec::new();
@@ -327,17 +337,20 @@ impl World {
             }
         }
         for (party, leader, kind, target) in fallen_leaders {
+            // Первый в порядке членов партии стоящий ведомый с
+            // `FOLLOWER` (`checkPartyLeader`: обход `members.entrySet()`).
             let Some(candidate) = self
                 .creatures
                 .iter()
                 .enumerate()
-                .find_map(|(index, creature)| {
-                    (creature.party_id == Some(party)
+                .filter(|(_, creature)| {
+                    creature.party_id == Some(party)
                         && !creature.is_leader
                         && !creature.is_incapacitated()
-                        && WorldCreatureId(index) != leader)
-                    .then_some(WorldCreatureId(index))
+                        && creature.hero_follower
                 })
+                .min_by_key(|(_, creature)| creature.hero_party_member_index)
+                .map(|(index, _)| WorldCreatureId(index))
             else {
                 continue;
             };

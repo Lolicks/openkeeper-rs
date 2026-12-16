@@ -20,6 +20,7 @@ pub mod catalog;
 pub mod catalog2;
 pub mod creatures;
 mod misc_type;
+mod paths;
 pub mod terrain;
 pub mod things;
 pub mod triggers;
@@ -33,6 +34,10 @@ pub enum KwdError {
     Eof(usize),
     #[error("Level reader is corrupted (checkThree = {0}, expected 222)")]
     LevelCorrupted(u32),
+    #[error(
+        "Creature spells file is corrupted (checkOne = {check_one}, checkTwo = {check_two}, expected 161/162)"
+    )]
+    CreatureSpellsCorrupted { check_one: u32, check_two: u32 },
     #[error("{0}")]
     Other(String),
 }
@@ -435,11 +440,11 @@ impl TextTable {
     }
 
     /// Порт `TextTable.getLevelDictFile`: имя STR-бандла уровня
-    /// (`Interface/Texts/<имя>.str`), `None` для `NONE` и DEMO-уровней.
+    /// (`Interface/Texts/<имя>.str`), `None` для `NONE`.
     ///
     /// В оригинале это поле перечисления; таблица повторяет его значения
     /// (у MPD-уровней все 25+ делят бандл `MYPETDUNGEON`, у мультиплеера —
-    /// `MULTIPLAYER`).
+    /// `MULTIPLAYER`, у DEMO_1..3 — `DEMO1`..`DEMO3`, GameLevel.java:136-138).
     pub fn level_dict_file(self) -> Option<&'static str> {
         const LEVELS: [&str; 24] = [
             "LEVEL1", "LEVEL2", "LEVEL3", "LEVEL4", "LEVEL5", "LEVEL6A", "LEVEL6B", "LEVEL7",
@@ -448,11 +453,16 @@ impl TextTable {
         ];
         const SECRETS: [&str; 5] = ["SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5"];
         match self.0 {
-            0 | 32..=34 => None, // NONE и DEMO_1..3
+            0 => None, // NONE
             1..=24 => LEVELS.get(usize::from(self.0) - 1).copied(),
             25 | 41..=59 => Some("MULTIPLAYER"),
             26 | 35..=40 => Some("MYPETDUNGEON"),
             27..=31 => SECRETS.get(usize::from(self.0) - 27).copied(),
+            // GameLevel.java:136-138 — бандлы есть, null там только в
+            // levelBriefingDictFile.
+            32 => Some("DEMO1"),
+            33 => Some("DEMO2"),
+            34 => Some("DEMO3"),
             _ => None,
         }
     }
@@ -798,17 +808,22 @@ impl KwdFile {
             .paths
             .clone();
 
-        // Сначала данные карты (нужны для setWater/setLava при чтении terrain)
+        // Сначала данные карты (нужны для setWater/setLava при чтении terrain).
+        // Порт PathUtils.getRealFileName (PathUtils.java:205-228): пути
+        // разрешаются регистронезависимо с кэшем — Java делает это перед
+        // открытием каждого файла каталога (аудит H2).
         for path in &paths {
             if path.id == MapDataType::MAP {
-                self.load_file(base_path.join(&path.path))?;
+                let resolved = paths::resolve_real_file_name(base_path, Path::new(&path.path))?;
+                self.load_file(resolved)?;
                 break;
             }
         }
         // Затем все остальные каталоги по порядку
         for path in &paths {
             if path.id != MapDataType::MAP {
-                self.load_file(base_path.join(&path.path))?;
+                let resolved = paths::resolve_real_file_name(base_path, Path::new(&path.path))?;
+                self.load_file(resolved)?;
             }
         }
         Ok(())
@@ -1035,6 +1050,16 @@ impl KwdFile {
                     }
                 }
                 MapDataType::CREATURE_SPELLS => {
+                    // Порт KwdFile.java:423-426 — единственная активная
+                    // проверка контрольных значений секции (остальные в Java
+                    // закомментированы). Чужой/битый CreatureSpells.kwd
+                    // отвергается так же, как у эталона.
+                    if header.check_one != 161 || header.check_two != 162 {
+                        return Err(KwdError::CreatureSpellsCorrupted {
+                            check_one: header.check_one,
+                            check_two: header.check_two,
+                        });
+                    }
                     if self.creature_spells.is_some() {
                         warn!("Overrides creature spells!");
                     }
@@ -1231,12 +1256,22 @@ mod tests {
     /// Собирает секцию так же, как `read_kwd_header`: id, индикатор размера 4,
     /// `size`, checkOne, headerEnd, payload, data.
     fn push_section(out: &mut Vec<u8>, id: u32, payload: &[u8], data: &[u8]) {
+        push_section_checked(out, id, 0, payload, data)
+    }
+
+    fn push_section_checked(
+        out: &mut Vec<u8>,
+        id: u32,
+        check_one: u32,
+        payload: &[u8],
+        data: &[u8],
+    ) {
         out.extend_from_slice(&id.to_le_bytes());
         out.extend_from_slice(&4u32.to_le_bytes());
         let header_size = 28 + payload.len() as u32 - 8;
         let size = header_size + data.len() as u32;
         out.extend_from_slice(&size.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // checkOne
+        out.extend_from_slice(&check_one.to_le_bytes()); // checkOne
         let header_end = payload.len() as u32 - 8;
         out.extend_from_slice(&header_end.to_le_bytes());
         out.extend_from_slice(payload);
@@ -1246,11 +1281,15 @@ mod tests {
     /// Payload обычной секции: itemCount, unknown, две пустые отметки времени,
     /// checkTwo, dataSize (36 байтов, headerEnd = 28).
     fn default_payload(item_count: u32, data_size: u32) -> Vec<u8> {
+        default_payload_checked(item_count, 0, data_size)
+    }
+
+    fn default_payload_checked(item_count: u32, check_two: u32, data_size: u32) -> Vec<u8> {
         let mut p = Vec::new();
         p.extend_from_slice(&item_count.to_le_bytes());
         p.extend_from_slice(&0u32.to_le_bytes()); // unknown
         p.extend_from_slice(&[0u8; 20]); // dateCreated + dateModified
-        p.extend_from_slice(&0u32.to_le_bytes()); // checkTwo
+        p.extend_from_slice(&check_two.to_le_bytes()); // checkTwo
         p.extend_from_slice(&data_size.to_le_bytes());
         p
     }
@@ -1421,8 +1460,9 @@ mod tests {
         assert_eq!(TextTable(25).level_dict_file(), Some("MULTIPLAYER"));
         assert_eq!(TextTable(26).level_dict_file(), Some("MYPETDUNGEON"));
         assert_eq!(TextTable(27).level_dict_file(), Some("SECRET1"));
-        assert_eq!(TextTable(32).level_dict_file(), None);
-        assert_eq!(TextTable(34).level_dict_file(), None);
+        assert_eq!(TextTable(32).level_dict_file(), Some("DEMO1"));
+        assert_eq!(TextTable(33).level_dict_file(), Some("DEMO2"));
+        assert_eq!(TextTable(34).level_dict_file(), Some("DEMO3"));
         assert_eq!(TextTable(35).level_dict_file(), Some("MYPETDUNGEON"));
         assert_eq!(TextTable(41).level_dict_file(), Some("MULTIPLAYER"));
         assert_eq!(TextTable(59).level_dict_file(), Some("MULTIPLAYER"));
@@ -1498,15 +1538,24 @@ mod tests {
     /// размера. `push_section`/`default_payload` дают корректные заголовок и
     /// itemSize.
     fn catalog_section(id: MapDataType, records: &[Vec<u8>]) -> Vec<u8> {
+        catalog_section_checked(id, 0, 0, records)
+    }
+
+    fn catalog_section_checked(
+        id: MapDataType,
+        check_one: u32,
+        check_two: u32,
+        records: &[Vec<u8>],
+    ) -> Vec<u8> {
         let record_size = records.first().map_or(0, Vec::len);
         let mut data = Vec::with_capacity(record_size * records.len());
         for record in records {
             assert_eq!(record.len(), record_size, "records must share a size");
             data.extend_from_slice(record);
         }
-        let payload = default_payload(records.len() as u32, data.len() as u32);
+        let payload = default_payload_checked(records.len() as u32, check_two, data.len() as u32);
         let mut out = Vec::new();
-        push_section(&mut out, id.0, &payload, &data);
+        push_section_checked(&mut out, id.0, check_one, &payload, &data);
         out
     }
 
@@ -1561,12 +1610,17 @@ mod tests {
 
     #[test]
     fn repeated_creature_spells_merge_by_id() {
-        let mut bytes = catalog_section(
+        // Порт KwdFile.java:423-426: секция валидна только с check 161/162.
+        let mut bytes = catalog_section_checked(
             MapDataType::CREATURE_SPELLS,
+            161,
+            162,
             &[creature_spell_record(1, 10), creature_spell_record(2, 20)],
         );
-        bytes.extend(catalog_section(
+        bytes.extend(catalog_section_checked(
             MapDataType::CREATURE_SPELLS,
+            161,
+            162,
             &[creature_spell_record(2, 99)],
         ));
 
@@ -1575,6 +1629,42 @@ mod tests {
         assert_eq!(spells.len(), 2, "базовые записи не должны теряться");
         assert_eq!(spells.get(&1).expect("id 1").shot_data1, 10);
         assert_eq!(spells.get(&2).expect("id 2").shot_data1, 99, "override");
+    }
+
+    #[test]
+    fn creature_spells_section_validates_check_bytes() {
+        let bytes = catalog_section_checked(
+            MapDataType::CREATURE_SPELLS,
+            161,
+            162,
+            &[creature_spell_record(1, 10)],
+        );
+        assert!(parse(&bytes).creature_spells.is_some());
+
+        // Чужой checkTwo: Java бросает RuntimeException
+        // ("Creature spells file is corrupted"), KwdFile.java:423-426.
+        let bytes = catalog_section_checked(
+            MapDataType::CREATURE_SPELLS,
+            161,
+            163,
+            &[creature_spell_record(1, 10)],
+        );
+        assert!(matches!(
+            KwdFile::default().read_file_contents(&mut ByteReader::new(&bytes)),
+            Err(KwdError::CreatureSpellsCorrupted { check_two: 163, .. })
+        ));
+
+        // Чужой checkOne — та же проверка.
+        let bytes = catalog_section_checked(
+            MapDataType::CREATURE_SPELLS,
+            160,
+            162,
+            &[creature_spell_record(1, 10)],
+        );
+        assert!(matches!(
+            KwdFile::default().read_file_contents(&mut ByteReader::new(&bytes)),
+            Err(KwdError::CreatureSpellsCorrupted { check_one: 160, .. })
+        ));
     }
 
     #[test]
@@ -1748,5 +1838,73 @@ mod tests {
         assert!(kwd.get_traps().is_empty());
         assert!(kwd.get_keeper_spells().is_empty());
         assert!(kwd.get_shots().is_empty());
+    }
+
+    #[test]
+    fn load_level_set_resolves_paths_case_insensitively() {
+        // Каталог в регистре `data/editor/…`, путь из LEVEL — `Data/Editor/…`:
+        // Java (PathUtils.getRealFileName) такой набор читает, порт без
+        // регистронезависимого разрешения падал бы с KwdError::Io на
+        // case-sensitive ФС (аудит H2).
+        let root = std::env::temp_dir().join(format!(
+            "ok-assets-kwd-level-set-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("data/editor")).unwrap();
+        std::fs::write(
+            root.join("data/editor/ThingsMap.kld"),
+            map_section(2, 2, &[7, 8, 1, 0, 7, 8, 1, 0, 7, 8, 1, 0, 7, 8, 1, 0]),
+        )
+        .unwrap();
+
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                paths: vec![FilePath {
+                    id: MapDataType::MAP,
+                    unknown2: 0,
+                    path: "Data/Editor/ThingsMap.kld".to_string(),
+                }],
+                ..Default::default()
+            }),
+            ..KwdFile::default()
+        };
+
+        kwd.load_level_set(&root).expect("case-insensitive load");
+        let map = kwd.map.expect("map loaded");
+        assert_eq!(map.tiles[0].terrain_id, 7);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn load_level_set_reports_missing_catalog_as_not_found() {
+        let root = std::env::temp_dir().join(format!(
+            "ok-assets-kwd-level-set-missing-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("Data")).unwrap();
+
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                paths: vec![FilePath {
+                    id: MapDataType::MAP,
+                    unknown2: 0,
+                    path: "Data/Nope.kld".to_string(),
+                }],
+                ..Default::default()
+            }),
+            ..KwdFile::default()
+        };
+
+        let err = kwd.load_level_set(&root).unwrap_err();
+        assert!(matches!(err, KwdError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -226,7 +226,7 @@ impl World {
         // GameLoopManager: KeeperAiSystem идёт после GameController и
         // перед CreatureSpawnSystem (строки 163-170 списка), до
         // ManaCalculatorLogic и такта существ.
-        self.tick_keeper_ai(kwd, rng);
+        self.tick_keeper_ai(kwd);
         // GameLoopManager: CreatureSpawnSystem идёт перед ChickenSpawnSystem.
         self.tick_creature_spawn(kwd, rng);
         // GameLoopManager: ChickenSpawnSystem идёт до CreatureAiSystem
@@ -738,9 +738,9 @@ impl World {
     }
 
     /// Лидер геройской партии существа с наследованием при выбытии
-    /// (`PartyController.checkPartyLeader`): первый в порядке существ
-    /// стоящий ведомый получает задачу прежнего лидера. Флага
-    /// `FOLLOWER` вещи в Rust нет — преемник первый не-лидер партии.
+    /// (`PartyController.checkPartyLeader`): первый в порядке членов
+    /// партии стоящий ведомый с флагом вещи `FOLLOWER` получает задачу
+    /// прежнего лидера (порядок и флаг хранит существо с момента спавна).
     pub(super) fn hero_party_leader(&mut self, id: WorldCreatureId) -> Option<WorldCreatureId> {
         let party = self.creatures[id.0].hero_party_id;
         if party == 0 {
@@ -752,12 +752,19 @@ impl World {
         if !self.creatures[old].is_incapacitated() {
             return Some(WorldCreatureId(old));
         }
-        let candidate = self.creatures.iter().position(|creature| {
-            creature.hero_party_id == party
-                && !creature.is_leader
-                && !creature.removed
-                && !creature.is_incapacitated()
-        });
+        let candidate = self
+            .creatures
+            .iter()
+            .enumerate()
+            .filter(|(_, creature)| {
+                creature.hero_party_id == party
+                    && !creature.is_leader
+                    && !creature.removed
+                    && !creature.is_incapacitated()
+                    && creature.hero_follower
+            })
+            .min_by_key(|(_, creature)| creature.hero_party_member_index)
+            .map(|(index, _)| index);
         let Some(new) = candidate else {
             return Some(WorldCreatureId(old));
         };
@@ -1786,6 +1793,10 @@ mod tests {
         let mut world = World::new(&kwd, &[OWNER]).expect("world");
         for index in 0..world.creatures.len() {
             world.creatures[index].hero_party_id = 7;
+            // Как у заспавненной партии: член 0 — лидер, остальные —
+            // ведомые с флагом вещи FOLLOWER (см. spawn_hero_party_at).
+            world.creatures[index].hero_party_member_index = index as u8;
+            world.creatures[index].hero_follower = index > 0;
         }
         world.creatures[0].is_leader = true;
         (kwd, world)
@@ -1844,6 +1855,37 @@ mod tests {
         assert_eq!(promoted.hero_objective_target(), 5);
         assert_eq!(promoted.ai_state(), Some(AiState::Idle));
         assert!(!world.creatures[leader.0].is_party_leader());
+    }
+
+    /// Преемник — только член партии с флагом вещи `FOLLOWER`
+    /// (`PartyController.java:163`): член без флага не наследует,
+    /// даже если стоит в партии раньше (аудит п.2).
+    #[test]
+    fn succession_skips_member_without_follower_flag() {
+        let (kwd, mut world) = hero_party_fixture();
+        let leader = WorldCreatureId(0);
+        let no_flag = WorldCreatureId(1);
+        let follower = WorldCreatureId(2);
+        // Второй член — без FOLLOWER, но по порядку раньше третьего.
+        world.creatures[no_flag.0].hero_follower = false;
+        world.creatures[leader.0].hero_objective_kind = objective::SEND_TO_ACTION_POINT;
+        world.creatures[leader.0].hero_objective_target = 5;
+        let mut rng = JavaRandom::new(0);
+
+        world.creatures[leader.0].condition = CreatureCondition::Unconscious;
+        world.tick_researcher(&kwd, no_flag, 0.2, 1.0 / 30.0, &mut rng);
+
+        assert!(!world.creatures[no_flag.0].is_party_leader());
+        // Задача лидера ушла фолловеру, а не члену без флага.
+        assert_ne!(
+            world.creatures[no_flag.0].hero_objective_kind(),
+            objective::SEND_TO_ACTION_POINT
+        );
+        assert!(world.creatures[follower.0].is_party_leader());
+        assert_eq!(
+            world.creatures[follower.0].hero_objective_kind(),
+            objective::SEND_TO_ACTION_POINT
+        );
     }
 
     /// Сознательный пленник: такт ИИ пропущен целиком (Java

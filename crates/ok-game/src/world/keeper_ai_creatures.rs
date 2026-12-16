@@ -118,7 +118,13 @@ impl World {
     }
 
     /// `KeeperAiCreatures.answerMoods`.
-    pub(super) fn ai_answer_moods(&mut self, kwd: &KwdFile, player_id: u8, ai: &Ai) {
+    pub(super) fn ai_answer_moods(
+        &mut self,
+        kwd: &KwdFile,
+        player_id: u8,
+        ai: &Ai,
+        rng: &mut JavaRandom,
+    ) {
         for id in self.ai_creatures(player_id) {
             if self.creatures[id.0].mood.is_none() {
                 continue;
@@ -133,7 +139,7 @@ impl World {
                 continue;
             }
             if state == 2 && ai.dispose_of_angry_creatures {
-                self.ai_dispose_of(kwd, player_id, ai, id);
+                self.ai_dispose_of(kwd, player_id, ai, id, rng);
             } else if state == 2 {
                 if ai.try_to_make_angry_ones_happy {
                     let reason = self.creatures[id.0]
@@ -262,7 +268,14 @@ impl World {
     }
 
     /// `KeeperAiCreatures.disposeOf`.
-    fn ai_dispose_of(&mut self, kwd: &KwdFile, player_id: u8, ai: &Ai, id: WorldCreatureId) {
+    fn ai_dispose_of(
+        &mut self,
+        kwd: &KwdFile,
+        player_id: u8,
+        ai: &Ai,
+        id: WorldCreatureId,
+        rng: &mut JavaRandom,
+    ) {
         let _ = kwd;
         if ai.disposal_method == DISPOSAL_SACRIFICE {
             if let Some(temple) = self.ai_room_index(player_id, ROOM_TEMPLE) {
@@ -277,7 +290,8 @@ impl World {
                     .collect();
                 pool.sort_unstable_by_key(|&(x, y)| (y, x));
                 if !pool.is_empty() {
-                    let tile = pool[self.fast_math.next_int(pool.len() as u32) as usize];
+                    // `Utils.getRandomItem(pool)` — общий статический.
+                    let tile = pool[rng.next_int(pool.len() as u32) as usize];
                     if self.ai_carry(player_id, id, tile) {
                         return;
                     }
@@ -624,13 +638,13 @@ impl World {
         actions -= 1;
         let fate = ai.fate_of_imprisoned_creatures;
         if !enemy {
-            self.ai_carry_prisoner(kwd, player_id, prisoner, ROOM_LAIR, false);
+            self.ai_carry_prisoner(kwd, player_id, prisoner, ROOM_LAIR, false, rng);
         } else if fate == FATE_TORTURE {
-            self.ai_carry_prisoner(kwd, player_id, prisoner, ROOM_TORTURE_CHAMBER, true);
+            self.ai_carry_prisoner(kwd, player_id, prisoner, ROOM_TORTURE_CHAMBER, true, rng);
         } else if fate == FATE_PLACE_IN_PIT {
-            self.ai_carry_prisoner(kwd, player_id, prisoner, ROOM_COMBAT_PIT, false);
+            self.ai_carry_prisoner(kwd, player_id, prisoner, ROOM_COMBAT_PIT, false, rng);
         } else if fate == FATE_SACRIFICE {
-            self.ai_carry_prisoner(kwd, player_id, prisoner, ROOM_TEMPLE, false);
+            self.ai_carry_prisoner(kwd, player_id, prisoner, ROOM_TEMPLE, false, rng);
         }
         actions
     }
@@ -642,6 +656,7 @@ impl World {
         prisoner: WorldCreatureId,
         room_id: u8,
         free_tile: bool,
+        rng: &mut JavaRandom,
     ) {
         let _ = kwd;
         if self.ai_is_left_alone(prisoner)
@@ -672,7 +687,8 @@ impl World {
             tile = if free.is_empty() {
                 None
             } else {
-                Some(free[self.fast_math.next_int(free.len() as u32) as usize])
+                // `Utils.getRandomItem(free)` — общий статический.
+                Some(free[rng.next_int(free.len() as u32) as usize])
             };
         } else if room_id == ROOM_TEMPLE {
             // `TempleController.isSacrificePool` = `insideCoordinates`;

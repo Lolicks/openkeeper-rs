@@ -76,7 +76,9 @@ const HISCORES_FILE: &str = "Data/Settings/HiScores.dat";
 /// Шаг прокрутки титров, px/с.
 const CREDITS_SCROLL_SPEED: f32 = 36.0;
 /// Высота ленты титров: после неё прокрутка начинается заново.
-const CREDITS_LENGTH: f32 = 1400.0;
+/// Java (`CreditsControl.xml`: autoScroll length=70000, end=-8500) прокручивает
+/// цикл ровно за 70 с; инвариант длительности — CREDITS_LENGTH / SPEED == 70.0.
+const CREDITS_LENGTH: f32 = CREDITS_SCROLL_SPEED * 70.0;
 /// Ключи Java `Settings.Setting.getKey()` для `openkeeper.properties`.
 const KEY_MASTER_VOLUME: &str = "MasterVolume";
 const KEY_MUSIC_VOLUME: &str = "MusicVolume";
@@ -3114,6 +3116,13 @@ mod tests {
             "openkeeper-menu-{}-{tag}.properties",
             std::process::id()
         ))
+    }
+
+    /// Java `CreditsControl.xml`: autoScroll length=70000 мс на 8500 nifty-px —
+    /// цикл титров длится ровно 70 с.
+    #[test]
+    fn credits_cycle_is_70_seconds() {
+        assert!((CREDITS_LENGTH / CREDITS_SCROLL_SPEED - 70.0).abs() < 1e-4);
     }
 
     #[test]

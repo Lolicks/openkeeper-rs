@@ -239,6 +239,14 @@ fn check_null(d: &mut ByteReader, body: &[u8], len: usize) -> Result<(), KwdErro
 }
 
 /// Порт `KwdFile.readTriggers(KwdHeader, IResourceReader)`.
+///
+/// Порядок обхода. Java хранит триггеры в `HashMap<Integer, Trigger>`
+/// (KwdFile.java:2874), порядок итерации которой не специфицирован и зависит
+/// от хеш-таблицы: последовательность триггеров, которую видит инициализация
+/// скрипта уровня, у эталона недетерминирована. Порт осознанно сохраняет
+/// файловый порядок первого вхождения (см. `insert_trigger`): дедупликация
+/// по id совпадает с Java (побеждает последняя запись), а обход детерминирован.
+/// Двойная секция TRIGGERS продолжает нумерацию через `mod::merge_triggers_by_id`.
 pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigger>, KwdError> {
     // Оригинал: readChunk(size - headerSize) — не dataSize!
     // Осознанное отличие от Java: при size < headerSize Java бросил бы
@@ -746,6 +754,10 @@ fn trigger_id(trigger: &Trigger) -> u16 {
 /// Запись с тем же id заменяется на месте (порядок первого вхождения
 /// сохраняется), новая добавляется в конец. Повторная секция TRIGGERS
 /// использует эту же функцию через `mod::merge_triggers_by_id`.
+///
+/// Осознанное отличие от Java: эталон итерирует `HashMap` в неспецифицированном
+/// порядке, порт — в файловом (детерминизм как осознанное улучшение;
+/// семантика дедупликации по id не меняется). См. `read_triggers`.
 pub(crate) fn insert_trigger(list: &mut Vec<Trigger>, trigger: Trigger) {
     let id = trigger_id(&trigger);
     if let Some(existing) = list.iter_mut().find(|item| trigger_id(item) == id) {

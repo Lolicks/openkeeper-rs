@@ -78,10 +78,6 @@ impl<'a> Cursor<'a> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
-
-    fn skip(&mut self, n: usize) -> Result<(), TgqError> {
-        self.take(n).map(|_| ())
-    }
 }
 
 /// Parsed TGQ movie.
@@ -119,6 +115,9 @@ impl TgqFile {
         };
 
         let mut cursor = Cursor::new(bytes);
+        // Java stops the parse cleanly on an unknown tag (readFrame returns
+        // false), so a leftover tail after that stop is not an error.
+        let mut stopped_at_unknown_tag = false;
         while cursor.remaining() >= 8 {
             let tag_bytes = cursor.take(4)?;
             let tag: [u8; 4] = [tag_bytes[0], tag_bytes[1], tag_bytes[2], tag_bytes[3]];
@@ -134,8 +133,13 @@ impl TgqFile {
                     file.audio_header = Some(parse_audio_header(payload)?);
                 }
                 [b'S', b'C', b'C', b'l'] | [b'S', b'C', b'E', b'N'] => {
-                    // Java reads exactly four bytes regardless of frameSize;
-                    // consume the rest to keep the stream aligned.
+                    // Java reads exactly four bytes (file.readChunk(4)) and
+                    // does NOT consume the declared frameSize tail
+                    // (TgqFile.java:144-148): the next tag is then read from
+                    // inside this chunk. On canonical files (SCCl == 12
+                    // bytes) this is a no-op; on padded files the reference
+                    // hits a garbage tag and stops the parse — mirrored by
+                    // the unknown-tag branch below.
                     if payload_size < 4 {
                         return Err(TgqError::Truncated {
                             offset: cursor.pos,
@@ -144,7 +148,6 @@ impl TgqFile {
                         });
                     }
                     file.audio_chunk_count = cursor.read_u32()? as usize;
-                    cursor.skip(payload_size - 4)?;
                 }
                 [b'S', b'D', b'E', b'N'] | [b'S', b'C', b'D', b'l'] => {
                     let payload = cursor.take(payload_size)?;
@@ -160,8 +163,10 @@ impl TgqFile {
                     file.audio_frames.push(frame);
                 }
                 [b'S', b'E', b'E', b'N'] | [b'S', b'C', b'E', b'l'] => {
-                    // End of the audio stream; Java reads no payload.
-                    cursor.skip(payload_size)?;
+                    // End of the audio stream; Java reads no payload and
+                    // leaves the declared frameSize tail in the stream
+                    // (TgqFile.java:151-154), so a padded SEEN/SCEl also
+                    // desynchronizes the tag stream like the reference.
                 }
                 [b'p', b'I', b'Q', b'T'] => {
                     let payload = cursor.take(payload_size)?;
@@ -174,9 +179,23 @@ impl TgqFile {
                 _ => {
                     // Java leaves gotFrame false for unknown tags, which stops
                     // the read loop; mirror that by ending the parse.
+                    stopped_at_unknown_tag = true;
                     break;
                 }
             }
+        }
+
+        // Java reads the next tag with readChunk(8): an exact EOF stops the
+        // loop cleanly, while a 1..7-byte tail yields a short buffer and the
+        // following read throws BufferUnderflowException (TgqFile.java:121-127,
+        // wrapped in RuntimeException by the caller). Mirror the reference
+        // error instead of silently accepting a truncated container.
+        if !stopped_at_unknown_tag && cursor.remaining() > 0 {
+            return Err(TgqError::Truncated {
+                offset: cursor.pos,
+                requested: 8,
+                remaining: cursor.remaining(),
+            });
         }
 
         Ok(file)
@@ -465,6 +484,50 @@ mod tests {
         assert!(matches!(
             TgqFile::parse(&bytes),
             Err(TgqError::BadFrameSize { .. })
+        ));
+    }
+
+    /// Java не потребляет хвост SCCl/SCEN: следующий тег читается изнутри
+    /// чанка (TgqFile.java:144-148), паддинг ломает разбор как в эталоне.
+    #[test]
+    fn scc_l_tail_desynchronizes_the_tag_stream_like_java() {
+        let mut payload = 1u32.to_le_bytes().to_vec();
+        payload.extend_from_slice(b"PAD!"); // хвост, который Java не читает
+        let mut file = Vec::new();
+        push_tag(&mut file, b"SCHl", &audio_header_payload());
+        push_tag(&mut file, b"SCCl", &payload);
+        push_tag(&mut file, b"pIQT", &video_payload());
+
+        let parsed = TgqFile::parse(&file).unwrap();
+        // "PAD!" читается как тег → неизвестный → Java-остановка разбора:
+        // до pIQT дело не доходит (у эталона — warning и конец readFrame).
+        assert!(parsed.video_frames.is_empty());
+        assert_eq!(parsed.audio_chunk_count, 1);
+    }
+
+    /// SEEN/SCEl: Java не читает payload вообще (TgqFile.java:151-154).
+    #[test]
+    fn seen_tail_desynchronizes_the_tag_stream_like_java() {
+        let mut file = Vec::new();
+        push_tag(&mut file, b"SCHl", &audio_header_payload());
+        push_tag(&mut file, b"SEEN", b"PAD!");
+        push_tag(&mut file, b"pIQT", &video_payload());
+
+        let parsed = TgqFile::parse(&file).unwrap();
+        assert!(parsed.video_frames.is_empty());
+        assert!(parsed.audio_frames.is_empty());
+    }
+
+    /// Хвост 1..7 байтов: readChunk(8) эталона возвращает короткий буфер,
+    /// следующее чтение бросает BufferUnderflowException
+    /// (TgqFile.java:121-127); порт возвращает Truncated.
+    #[test]
+    fn short_tail_is_an_error_like_java_underflow() {
+        let mut file = synthetic_movie();
+        file.extend_from_slice(&[0xDE, 0xAD, 0xBE]);
+        assert!(matches!(
+            TgqFile::parse(&file),
+            Err(TgqError::Truncated { requested: 8, .. })
         ));
     }
 }

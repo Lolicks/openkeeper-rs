@@ -187,8 +187,11 @@ pub struct KmfAnim {
     pub sprites: Vec<AnimSprite>,
     /// ITAB: чанки по 128 кадров × indexCount.
     pub itab: Vec<Vec<u32>>,
-    /// Геометрия анимации (+1 для интерполяции, как в оригинале).
-    pub geometries: Vec<AnimGeom>,
+    /// Анимационная геометрия. Java добавляет последний элемент безусловно
+    /// (`geometries.add(geom)`), поэтому размер списка всегда `geomCount + 1`;
+    /// при `geom_count == 0` список содержит единственный `None` — порт
+    /// null-элемента Java (см. парсинг GEOM).
+    pub geometries: Vec<Option<AnimGeom>>,
     /// VGEO: indexCount × frameCount смещений.
     pub offsets: Vec<Vec<u8>>,
 }
@@ -520,15 +523,17 @@ fn parse_anim(r: &mut ByteReader) -> Result<KmfAnim, KmfError> {
         let y = (((coordinates >> 10) % 1024) as f32 - 512.0) / 511.0;
         let z = ((coordinates % 1024) as f32 - 512.0) / 511.0;
         let frame_base = r.read_u8()?;
-        a.geometries.push(AnimGeom {
+        a.geometries.push(Some(AnimGeom {
             geometry: [x * a.scale, y * a.scale, z * a.scale],
             frame_base,
-        });
+        }));
     }
-    // Для интерполяции последний добавляется ещё раз
-    if let Some(last) = a.geometries.last().copied() {
-        a.geometries.push(last);
-    }
+    // Для интерполяции последний добавляется ещё раз; Java добавляет
+    // переменную цикла безусловно (KmfFile.java:439-461), поэтому при
+    // geomCount == 0 в списке оказывается null — здесь `None`, а размер
+    // списка всегда geomCount + 1.
+    let last = a.geometries.last().copied().flatten();
+    a.geometries.push(last);
 
     // VGEO
     check_header(r, "VGEO")?;
@@ -646,6 +651,10 @@ mod tests {
     }
 
     fn anim_kmf(frame_factor: u32, coordinates: i32) -> Vec<u8> {
+        anim_kmf_geom(1, frame_factor, coordinates)
+    }
+
+    fn anim_kmf_geom(geom_count: u32, frame_factor: u32, coordinates: i32) -> Vec<u8> {
         let mut out = Vec::new();
         kmf_header(&mut out, 2); // ANIM
         let mut matl = Vec::new();
@@ -658,7 +667,7 @@ mod tests {
         u32(&mut head, 0); // sprsCount
         u32(&mut head, 1); // frameCount
         u32(&mut head, 1); // indexCount
-        u32(&mut head, 1); // geomCount
+        u32(&mut head, geom_count); // geomCount
         u32(&mut head, frame_factor);
         f32v(&mut head, 1.0);
         f32v(&mut head, 2.0);
@@ -678,8 +687,10 @@ mod tests {
         section(&mut anim, b"ITAB", &itab);
 
         let mut geom = Vec::new();
-        u32(&mut geom, coordinates as u32);
-        geom.push(0); // frameBase
+        for _ in 0..geom_count {
+            u32(&mut geom, coordinates as u32);
+            geom.push(0); // frameBase
+        }
         section(&mut anim, b"GEOM", &geom);
 
         let vgeo = vec![0u8]; // indexCount * frameCount
@@ -724,10 +735,22 @@ mod tests {
         assert_eq!(anim.indexes, 1);
         // geomCount + 1: последняя геометрия продублирована для интерполяции.
         assert_eq!(anim.geometries.len(), 2);
-        let g = anim.geometries[0].geometry;
+        let g = anim.geometries[0].unwrap().geometry;
         let expected = ((-1 >> 20) - 512) as f32 / 511.0;
         assert_eq!(g, [expected, expected, expected]);
-        assert_eq!(anim.geometries[0].geometry, anim.geometries[1].geometry);
+        let first = anim.geometries[0].unwrap().geometry;
+        let duplicate = anim.geometries[1].unwrap().geometry;
+        assert_eq!(first, duplicate);
+    }
+
+    #[test]
+    fn anim_with_zero_geoms_keeps_java_null_entry() {
+        // Java добавляет geom после цикла безусловно (KmfFile.java:439-461):
+        // при geomCount == 0 в списке оказывается null, размер списка — 1.
+        let kmf = KmfFile::parse(&anim_kmf_geom(0, 0, 0)).unwrap();
+        let anim = kmf.anim.as_ref().unwrap();
+        assert_eq!(anim.geometries.len(), 1);
+        assert!(anim.geometries[0].is_none());
     }
 
     #[test]
