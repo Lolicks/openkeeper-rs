@@ -3188,26 +3188,40 @@ fn append_creature_flowers(
         }
         // `CreatureFlowerControl.getHeight`: центр квада на высоте существа
         // (меш `createMesh` центрирован по y на `getHeight()`).
-        let center = [
+        let mut center = [
             creature.pose.position[0],
             creature.position()[1] + creature.height,
             creature.pose.position[1],
         ];
-        // Жертва на настенном колесе висит перед колесом
-        // (`TortureWheelSpinControl.WALL_WHEEL_VICTIM_DISTANCE`), а её
-        // модель поворачивается в плоскость колеса вместе с ним.
-        let wall_wheel = creature.is_tortured().then(|| {
-            let tile = ok_game::movement::position_tile(creature.pose.position)?;
-            world.objects().find_map(|(_, object)| {
-                (object.object_id == ok_game::world::OBJECT_TORTURE_WHEEL_ID
-                    && object.position[1] > ok_game::world::FLOOR_HEIGHT
-                    && ok_game::movement::position_tile([
-                        object.position[0],
-                        object.position[2],
-                    ]) == Some(tile))
-                .then_some(tile)
-            })
-        }).flatten();
+        // Жертва на настенном колесе висит перед колесом, в сторону комнаты:
+        // `TortureWheelSpinControl` сдвигает её модель на
+        // `WALL_WHEEL_VICTIM_DISTANCE` от колеса по направлению от его
+        // позиции к центру тайла. Цветок следует за сдвинутой моделью.
+        if creature.is_tortured() {
+            if let Some(tile) = ok_game::movement::position_tile(creature.pose.position) {
+                let wheel = world.objects().find_map(|(_, object)| {
+                    (object.object_id == ok_game::world::OBJECT_TORTURE_WHEEL_ID
+                        && object.position[1] > ok_game::world::FLOOR_HEIGHT
+                        && ok_game::movement::position_tile([
+                            object.position[0],
+                            object.position[2],
+                        ]) == Some(tile))
+                    .then_some(object.position)
+                });
+                if let Some(wheel) = wheel {
+                    let towards = [
+                        f32::from(tile.0) - wheel[0],
+                        f32::from(tile.1) - wheel[2],
+                    ];
+                    let length = towards[0].hypot(towards[1]);
+                    if length > 0.0 {
+                        const WALL_WHEEL_VICTIM_DISTANCE: f32 = 0x1C2 as f32 / 4096.0;
+                        center[0] += towards[0] / length * WALL_WHEEL_VICTIM_DISTANCE;
+                        center[2] += towards[1] / length * WALL_WHEEL_VICTIM_DISTANCE;
+                    }
+                }
+            }
+        }
         let experience = if creature.experience_to_next_level > 0 {
             (creature.experience as f32 / creature.experience_to_next_level as f32)
                 .clamp(0.0, 1.0)
@@ -3223,7 +3237,6 @@ fn append_creature_flowers(
             Some(1) => Some("GUI/moods/Objective-2"),
             _ => None,
         };
-        let _ = wall_wheel;
         append_flower(
             groups,
             index_by_key,
