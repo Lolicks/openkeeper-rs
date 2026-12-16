@@ -13,6 +13,13 @@
 //! `CREATURE_HURT`/`TORTURE_WHEEL`, пока звучит предыдущий голос;
 //! `CreatureLand` играет шаг по материалу тайла (`AudioEngine::play_footstep`).
 //!
+//! Циклные звуки — тоже здесь: [`GameSoundPlayer::sync_rooms`] — порт
+//! `RoomSoundState` (пар и поток воздуха Мастерской раз в 8..24 c, один
+//! клип за раз; биение Сердца раз в 2 c, слышно из центра комнаты),
+//! [`GameSoundPlayer::sync_hauling`] — порт `HaulingSoundState` (голос
+//! `CREATURE_DRAG` у тащащей твари, новый запрос не чаще `1 / ticksPerSec`).
+//! HRTF-свёртка режима наушников — осознанное отступление (спека OD-3 §4).
+//!
 //! Не подключено (нет `scene`/`AmbienceDriver` в разрешённых файлах): ambient
 //! beds `AMBIENCE`/`ONE_SHOT_ATMOS` (0x155/0x2EA) и `SoundEventFlag.DEFERRED`
 //! (очередь отложенных голосов). Шаги ходьбы
@@ -28,9 +35,11 @@ use ok_assets::kwd::KwdFile;
 use ok_audio::{AudioEngine, Footstep, Position, SoundHandle, SoundThrottle};
 use ok_game::movement::position_tile;
 use ok_game::world::{
-    GameEvent, GameEventEntity, GameEventType, ThingFlag, World, WorldDoorId,
+    CreatureCondition, GameEvent, GameEventEntity, GameEventType, ThingFlag, World,
+    WorldCreatureId, WorldDoorId,
 };
 
+use crate::effects::Rng;
 use crate::scene::LOCAL_PLAYER;
 
 // `ThingSounds`
@@ -81,6 +90,20 @@ const MENTOR_MISC054: u32 = 1323;
 /// `MentorType.MISC077`: сработала тревога (Alarm Trap).
 const MENTOR_MISC077: u32 = 1346;
 
+// `ThingSounds`: циклные звуки комнат.
+const ROOM_WORKSHOP_AIR: u32 = 0x2E8;
+const ROOM_WORKSHOP_STEAM: u32 = 0x2E9;
+const ROOM_HEART_BEAT: u32 = 0x150;
+/// `GlobalType.CREATURE_DRAG`: голос тащащей твари.
+const CREATURE_DRAG: u32 = 269;
+/// `ThingSounds.CATEGORY_WORKSHOP`/`CATEGORY_DUNGEON_HEART`.
+const CATEGORY_WORKSHOP: &str = "ROOM_WORKSHOP";
+const CATEGORY_DUNGEON_HEART: &str = "ROOM_DUNGEON_HEART";
+/// `RoomSoundState`: Мастерская шумит раз в 8..24 c, Сердце бьётся раз в 2 c.
+const WORKSHOP_MIN_INTERVAL: f64 = 8.0;
+const WORKSHOP_INTERVAL_RANGE: f64 = 16.0;
+const HEART_BEAT_INTERVAL: f64 = 2.0;
+
 // `GlobalCategory`
 const HAND: &str = "HAND";
 
@@ -123,8 +146,23 @@ struct DoorState {
     blueprint: bool,
 }
 
-/// Порт `GameEventSoundPlayer`: играет звуки событий и дверей.
-#[derive(Default)]
+/// Порт `RoomSoundState.RoomTimers`: срок следующего клипа комнаты и
+/// звучащий голос (нужен Мастерской — «один клип за раз»).
+#[derive(Debug, Clone, Copy)]
+struct RoomTimers {
+    next_sound: f64,
+    handle: SoundHandle,
+}
+
+/// Порт `HaulingSoundState.Hauler`: звучащий голос тащащей твари и срок
+/// следующего запроса.
+#[derive(Debug, Clone, Copy)]
+struct HaulerSound {
+    handle: SoundHandle,
+    next_request: f64,
+}
+
+/// Порт `GameEventSoundPlayer`: играет звуки событий, дверей и комнат.
 pub struct GameSoundPlayer {
     /// Уже увиденные в этом кадре события.
     seen: HashSet<FrameKey>,
@@ -136,20 +174,59 @@ pub struct GameSoundPlayer {
     throttle_origin: Option<Instant>,
     /// Снимок состояний дверей с прошлого кадра.
     doors: HashMap<WorldDoorId, DoorState>,
+    /// Порт `RoomSoundState`: таймеры циклных звуков комнат по индексу
+    /// `World.rooms`.
+    room_timers: HashMap<usize, RoomTimers>,
+    /// Время комнат: стоит на паузе (`AbstractPauseAwareState`).
+    room_time: f64,
+    /// Порт `HaulingSoundState`: голоса тащащих тварей по id тащащей.
+    haulers: HashMap<WorldCreatureId, HaulerSound>,
+    /// Время тащащих тварей: течёт всегда (состояние не pause-aware).
+    haul_time: f64,
+    /// `RoomSoundState.random`: интервалы Мастерской.
+    rng: Rng,
+    /// Прошлый кадр для дельты времени; первый кадр даёт 0.
+    last_update: Option<Instant>,
+}
+
+impl Default for GameSoundPlayer {
+    /// Как derive, но `Rng` засеян временем: интервалы Мастерской в Java
+    /// берёт из незакреплённого `Random`.
+    fn default() -> Self {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos() as u64)
+            .unwrap_or(0);
+        Self {
+            seen: HashSet::new(),
+            exclusive: HashMap::new(),
+            throttle: SoundThrottle::default(),
+            throttle_origin: None,
+            doors: HashMap::new(),
+            room_timers: HashMap::new(),
+            room_time: 0.0,
+            haulers: HashMap::new(),
+            haul_time: 0.0,
+            rng: Rng::new(seed),
+            last_update: None,
+        }
+    }
 }
 
 impl GameSoundPlayer {
     /// Раз за кадр после `simulation.advance_to`: вычерпывает события и
-    /// сравнивает состояния дверей. Без звука очередь всё равно очищается.
-    /// `events_out` получает те же события для других подписчиков кадра
-    /// (порт рассылки `GameEventService` всем слушателям), чтобы никто не
-    /// вычерпывал очередь дважды.
+    /// сравнивает состояния дверей и комнат. Без звука очередь всё равно
+    /// очищается. `events_out` получает те же события для других подписчиков
+    /// кадра (порт рассылки `GameEventService` всем слушателям), чтобы никто
+    /// не вычерпывал очередь дважды. `paused` — пауза окна: время комнат
+    /// стоит (`RoomSoundState.isPauseable`), время тащащих тварей течёт.
     pub fn update(
         &mut self,
         world: &mut World,
         kwd: &KwdFile,
         audio: Option<&AudioEngine>,
         now: Instant,
+        paused: bool,
         events_out: &mut Vec<GameEvent>,
     ) {
         self.seen.clear();
@@ -171,6 +248,18 @@ impl GameSoundPlayer {
         }
         events_out.extend(events);
         self.sync_doors(world, kwd, audio);
+        // Дельта кадра; первый кадр даёт 0.
+        let dt = match self.last_update {
+            Some(origin) => now.saturating_duration_since(origin).as_secs_f64(),
+            None => 0.0,
+        };
+        self.last_update = Some(now);
+        self.haul_time += dt;
+        if !paused {
+            self.room_time += dt;
+        }
+        self.sync_rooms(world, kwd, audio);
+        self.sync_hauling(world, kwd, audio);
     }
 
     fn play_event(
@@ -308,6 +397,195 @@ impl GameSoundPlayer {
         }
         self.doors = current;
     }
+
+    /// Порт `RoomSoundState`: циклные звуки комнат — пар Мастерской и
+    /// биение Сердца, слышные из центра комнаты. Без звукового движка
+    /// время замерзает (как `!SoundManager.isInitialized()` в Java).
+    fn sync_rooms(&mut self, world: &World, kwd: &KwdFile, audio: Option<&AudioEngine>) {
+        let Some(audio) = audio else { return };
+        // `timers.keySet().retainAll(roomEntities)`.
+        self.room_timers
+            .retain(|index, _| world.rooms.get(*index).is_some());
+        for (index, room) in world.rooms.iter().enumerate() {
+            if room.destroyed {
+                continue;
+            }
+            // `RoomComponent.location`: центр комнаты (`RoomInstance.getCenter`).
+            let Some((x, y)) = room.center().and_then(|(x, y)| {
+                Some((u16::try_from(x).ok()?, u16::try_from(y).ok()?))
+            }) else {
+                continue;
+            };
+            let category = kwd
+                .rooms
+                .as_ref()
+                .and_then(|rooms| rooms.get(&room.room_id))
+                .map(|room| room.sound_category.clone())
+                .unwrap_or_default();
+            if category.eq_ignore_ascii_case(CATEGORY_WORKSHOP) {
+                self.tick_workshop(index, &category, x, y, audio);
+            } else if category.eq_ignore_ascii_case(CATEGORY_DUNGEON_HEART) {
+                self.tick_heart(index, &category, x, y, audio);
+            }
+        }
+    }
+
+    /// Тик Мастерской (`RoomSoundState.tickWorkshop`): раз в случайный
+    /// интервал пар или поток воздуха, один клип за раз.
+    fn tick_workshop(
+        &mut self,
+        index: usize,
+        category: &str,
+        x: u16,
+        y: u16,
+        audio: &AudioEngine,
+    ) {
+        if !self.room_timers.contains_key(&index) {
+            // Первый тик ставит первый интервал, но звук сразу не играет.
+            let interval = next_workshop_interval(&mut self.rng);
+            self.room_timers.insert(
+                index,
+                RoomTimers {
+                    next_sound: self.room_time + interval,
+                    handle: SoundHandle::NONE,
+                },
+            );
+        }
+        let Some(timers) = self.room_timers.get_mut(&index) else {
+            return;
+        };
+        let playing = !timers.handle.is_none() && audio.is_playing(timers.handle);
+        let Some(clip) = workshop_tick(timers, self.room_time, &mut self.rng, playing) else {
+            return;
+        };
+        timers.handle = audio.play(
+            category,
+            clip,
+            Some(Position::new(f32::from(x), f32::from(y))),
+        );
+    }
+
+    /// Тик Сердца (`RoomSoundState.tickHeart`): `ROOM_HEART_BEAT` раз в
+    /// `HEART_BEAT_INTERVAL`. Голос не запоминается: Java играет без
+    /// проверки «один клип за раз».
+    fn tick_heart(&mut self, index: usize, category: &str, x: u16, y: u16, audio: &AudioEngine) {
+        if !self.room_timers.contains_key(&index) {
+            // `RoomTimers(timeElapsed)`: первое биение сразу.
+            self.room_timers.insert(
+                index,
+                RoomTimers {
+                    next_sound: self.room_time,
+                    handle: SoundHandle::NONE,
+                },
+            );
+        }
+        let Some(timers) = self.room_timers.get_mut(&index) else {
+            return;
+        };
+        if !heart_tick(timers, self.room_time) {
+            return;
+        }
+        audio.play(
+            category,
+            ROOM_HEART_BEAT,
+            Some(Position::new(f32::from(x), f32::from(y))),
+        );
+    }
+
+    /// Порт `HaulingSoundState`: голос `CREATURE_DRAG` (0x10D) у каждой
+    /// тащащей твари. Тела с `HauledBy` ссылаются на рабочего; звучащий
+    /// голос переезжает на новую позицию, а не наслаивается, новый запрос —
+    /// не чаще `1 / ticksPerSec`. Без голоса, в руке, без сознания, мёртв
+    /// или невидим — тишина.
+    fn sync_hauling(&mut self, world: &World, kwd: &KwdFile, audio: Option<&AudioEngine>) {
+        let Some(audio) = audio else { return };
+        let interval = 1.0 / f64::from(world.logic_ticks_per_second());
+        let mut active: HashSet<WorldCreatureId> = HashSet::new();
+        for (_, load) in world.creatures() {
+            let Some(hauler_id) = load.hauled_by() else {
+                continue;
+            };
+            // Один голос на тащащую тварь (`carrying.add(id)` в Java).
+            if !active.insert(hauler_id) {
+                continue;
+            }
+            self.update_hauler(world, kwd, audio, hauler_id, interval);
+        }
+        // Тащащие без груза: голос остановлен, состояние снято.
+        self.haulers.retain(|&hauler, state| {
+            if active.contains(&hauler) {
+                return true;
+            }
+            if !state.handle.is_none() {
+                audio.stop(state.handle);
+            }
+            false
+        });
+    }
+
+    /// `HaulingSoundState.Hauler.update` для одной тащащей твари.
+    fn update_hauler(
+        &mut self,
+        world: &World,
+        kwd: &KwdFile,
+        audio: &AudioEngine,
+        hauler_id: WorldCreatureId,
+        interval: f64,
+    ) {
+        let stop = |haulers: &mut HashMap<WorldCreatureId, HaulerSound>| {
+            if let Some(state) = haulers.remove(&hauler_id) {
+                if !state.handle.is_none() {
+                    audio.stop(state.handle);
+                }
+            }
+        };
+        let Some(creature) = world.creature(hauler_id) else {
+            // Тащащая тварь исчезла: голос остановлен, состояние снято.
+            stop(&mut self.haulers);
+            return;
+        };
+        // `WorldCreature.position()` — [x, высота, z]: руление даёт тайл.
+        let Some((x, y)) = position_tile([creature.position()[0], creature.position()[2]]) else {
+            stop(&mut self.haulers);
+            return;
+        };
+        // `stop()` в Java: в руке, мёртв, без сознания или невидим.
+        if creature.hand_carried()
+            || creature.condition != CreatureCondition::Mobile
+            || !world.is_visible(x, y)
+        {
+            stop(&mut self.haulers);
+            return;
+        }
+        let state = self.haulers.entry(hauler_id).or_insert(HaulerSound {
+            handle: SoundHandle::NONE,
+            next_request: 0.0,
+        });
+        // Звучащий голос переезжает на новую позицию (`engine.move`),
+        // слои не наслаиваются.
+        if !state.handle.is_none() {
+            audio.move_voice(state.handle, Position::new(f32::from(x), f32::from(y)));
+            if audio.is_playing(state.handle) {
+                return;
+            }
+            state.handle = SoundHandle::NONE;
+        }
+        let category = kwd
+            .creatures
+            .as_ref()
+            .and_then(|creatures| creatures.get(&creature.creature_id))
+            .map(|definition| definition.sound_category.clone())
+            .unwrap_or_default();
+        // Запрос не чаще `1 / ticksPerSec`; без категории тишина
+        // (`sounds != null` в Java), счётчик всё же тикает.
+        if hauler_request(state, self.haul_time, interval) && !category.is_empty() {
+            state.handle = audio.play(
+                &category,
+                CREATURE_DRAG,
+                Some(Position::new(f32::from(x), f32::from(y))),
+            );
+        }
+    }
 }
 
 /// `GameEventSounds.isExclusive`: не перезапускать, пока звучит предыдущее.
@@ -316,6 +594,56 @@ fn is_exclusive(event_type: GameEventType) -> bool {
         event_type,
         GameEventType::CreatureHurt | GameEventType::TortureWheel
     )
+}
+
+/// `RoomSoundState.nextWorkshopTime`: 8..24 c.
+fn next_workshop_interval(rng: &mut Rng) -> f64 {
+    WORKSHOP_MIN_INTERVAL + f64::from(rng.next_f32()) * WORKSHOP_INTERVAL_RANGE
+}
+
+/// `RoomSoundState.tickWorkshop`, чистое решение тика Мастерской: пора ли
+/// играть и какой клип; `None` — тишина. Следующий интервал назначается до
+/// проверки «один клип за раз», как в Java (`roomTimers.nextSound =
+/// nextWorkshopTime()` до проверки `isPlaying`).
+fn workshop_tick(
+    timers: &mut RoomTimers,
+    time: f64,
+    rng: &mut Rng,
+    previous_playing: bool,
+) -> Option<u32> {
+    if time < timers.next_sound {
+        return None;
+    }
+    timers.next_sound = time + next_workshop_interval(rng);
+    if previous_playing {
+        return None;
+    }
+    Some(if rng.next_f32() < 0.5 {
+        ROOM_WORKSHOP_AIR
+    } else {
+        ROOM_WORKSHOP_STEAM
+    })
+}
+
+/// `RoomSoundState.tickHeart`, чистое решение тика Сердца: пора ли биение.
+/// В Java `RoomTimers(timeElapsed)` — первое биение сразу.
+fn heart_tick(timers: &mut RoomTimers, time: f64) -> bool {
+    if time < timers.next_sound {
+        return false;
+    }
+    timers.next_sound = time + HEART_BEAT_INTERVAL;
+    true
+}
+
+/// `HaulingSoundState.Hauler.update`, чистое решение: пора ли запрашивать
+/// новый голос тащащей твари — не чаще `requestInterval` (`1 /
+/// ticksPerSec`); звучащий голос не перезапрашивается.
+fn hauler_request(state: &mut HaulerSound, time: f64, interval: f64) -> bool {
+    if time < state.next_request {
+        return false;
+    }
+    state.next_request = time + interval;
+    true
 }
 
 /// Тайл события: явный `tile` или `position_tile` от мировой позиции.
@@ -787,5 +1115,76 @@ mod tests {
         for _ in 0..50 {
             assert!(throttle.allow(CREATURE_HIT));
         }
+    }
+
+    /// `RoomSoundState.tickWorkshop`: до срока тишина; на сроке новый клип
+    /// играется, только если предыдущий доиграл («один клип за раз»).
+    /// Интервал назначается даже для отброшенного клипа.
+    #[test]
+    fn workshop_plays_one_clip_at_a_time_and_reschedules_while_busy() {
+        let mut rng = Rng::new(7);
+        let mut timers = RoomTimers {
+            next_sound: 10.0,
+            handle: SoundHandle::NONE,
+        };
+        assert_eq!(workshop_tick(&mut timers, 9.999, &mut rng, false), None);
+        // Предыдущий ещё звучит: клип отброшен, но интервал назначен заново.
+        let first = workshop_tick(&mut timers, 10.0, &mut rng, true);
+        assert_eq!(first, None);
+        // `next_sound` — абсолютное время: 10 c срока плюс 8..24 c интервала.
+        let scheduled = timers.next_sound;
+        assert!(
+            (10.0 + WORKSHOP_MIN_INTERVAL
+                ..=10.0 + WORKSHOP_MIN_INTERVAL + WORKSHOP_INTERVAL_RANGE)
+                .contains(&scheduled)
+        );
+        // Предыдущий доиграл: на новом сроке играется пар или воздух.
+        let clip = workshop_tick(&mut timers, scheduled, &mut rng, false)
+            .expect("клип играется, когда предыдущий закончился");
+        assert!(clip == ROOM_WORKSHOP_AIR || clip == ROOM_WORKSHOP_STEAM);
+    }
+
+    /// Интервал Мастерской в диапазоне Java `nextWorkshopTime`: 8..24 c.
+    #[test]
+    fn workshop_interval_stays_in_the_java_range() {
+        let mut rng = Rng::new(1);
+        for _ in 0..1000 {
+            let interval = next_workshop_interval(&mut rng);
+            assert!(
+                (WORKSHOP_MIN_INTERVAL
+                    ..WORKSHOP_MIN_INTERVAL + WORKSHOP_INTERVAL_RANGE)
+                    .contains(&interval)
+            );
+        }
+    }
+
+    /// `RoomSoundState.tickHeart`: первое биение сразу, дальше раз в
+    /// `HEART_BEAT_INTERVAL` (2 c).
+    #[test]
+    fn heart_beats_immediately_then_every_interval() {
+        let mut timers = RoomTimers {
+            next_sound: 0.0,
+            handle: SoundHandle::NONE,
+        };
+        assert!(heart_tick(&mut timers, 0.0));
+        assert_eq!(timers.next_sound, HEART_BEAT_INTERVAL);
+        assert!(!heart_tick(&mut timers, HEART_BEAT_INTERVAL - 0.1));
+        assert!(heart_tick(&mut timers, HEART_BEAT_INTERVAL));
+        assert_eq!(timers.next_sound, 2.0 * HEART_BEAT_INTERVAL);
+    }
+
+    /// `HaulingSoundState`: новый запрос не чаще `1 / ticksPerSec`; пока
+    /// звучит предыдущий голос, перезапроса нет.
+    #[test]
+    fn hauling_request_waits_for_interval_and_silent_voice() {
+        let mut state = HaulerSound {
+            handle: SoundHandle::NONE,
+            next_request: 0.0,
+        };
+        let interval = 1.0 / 30.0;
+        assert!(hauler_request(&mut state, 0.0, interval));
+        assert_eq!(state.next_request, interval);
+        assert!(!hauler_request(&mut state, interval * 0.9, interval));
+        assert!(hauler_request(&mut state, interval, interval));
     }
 }
