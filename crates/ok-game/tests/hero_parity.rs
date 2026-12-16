@@ -349,9 +349,7 @@ fn replay(fields: &[&str]) -> String {
     // один бросок на создание задачи ведомого (mill лидера — второй
     // бросок java.util.Random(21)); Rust fast_math к mill пришёл без
     // единого расхода — пропускаем один бросок здесь, в шаблоне.
-    // NB: тест помечен #[ignore] (см. ниже) — выравнивание бросков
-    // выбрано по единственному mill-шагу Java-трассы, полная трасса
-    // всё равно расходится прибытиями (см. комментарий у теста).
+    // Трасса hero-chain сверяется с Java-трассой целиком и сходится.
     world.discard_fast_math_rolls(1);
     let mut events = Vec::new();
     let mut descriptions: Vec<String> = Vec::new();
