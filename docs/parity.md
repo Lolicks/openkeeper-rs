@@ -63,6 +63,48 @@
 - **Финальная волна: трассы pit/heart/pray/casino/prison/hero.** Эталонные трассы Java-прогона лежат в [fixtures](../crates/ok-game/tests/fixtures) (`pit.trace`, `heart.trace`, `pray.trace`, `casino.trace`, `prison.trace`, `hero.trace`); все env `OPENKEEPER_*_TRACE` заведены в workflow `build.yml`. Java-реплеи всех трасс зелёные в CI; Rust-реплеи heart/casino зелёные, pit — после фикса фикстуры (порог опыта бойцов: в Rust-реплее нулевой порог качал бойцов до лимита Ямы-8 к первому обмену, отчего соперник не выбирался; с огромным порогом бойцы остаются уровня 1, как в Java-харнессе без системы опыта, тесты `pit-fight-*` активны); pray расходится с Java ровно в одном такте снятия навигации у места молитвы (Rust 61, Java 48; каденс лечения совпадает полностью) — тест `creature_prays_in_temple_and_heals_like_java` помечен `#[ignore]` по той же причине субтайлового времени завершения steering; prison — логика захвата/дренажа/подъёма совпадает с Java по тактам, расходятся только перенос тела на один такт и случайный тайл блуждания поднявшегося скелета (тест помечен `#[ignore]` до выравнивания шаблона). По hero Java-трасса снята полностью (лидер: точка 7, mill-шаг на запад (3,4) в такте 93, точка 8), но Rust-реплей расходится с ней на 2–6 тактов в прибытиях и mill-завершении (субтайловое время завершения steering-пути в шаблоне не совпадает с Java), поэтому `hero_party_chains_action_points_like_java` помечен `#[ignore]` до выравнивания шаблона движения; последовательность Utils в шаблоне выровнена пропуском бросков (`discard_fast_math_rolls`).
 - `openkeeper-rs research <уровень.kwd>` показывает шкафы, вместимость и начальные цели уровня. Добавьте `<x> <y> <очки>...` (одна величина на такт), чтобы увидеть состояние до и после фазы книг. Это диагностика, а не запуск ИИ. Перестройка комнаты и распад предметов не входят в проверку; при равной удалённости шкафов Rust и Java могут выбрать разные равноценные места из-за разного порядка обхода.
 - Сценарии `Alcatraz` требуют установленной Dungeon Keeper 2. Если ассетов нет, они не подтверждают паритет, даже если вывод `cargo test` зелёный.
+- **Финальный прогон OD-1 (аудит 2026-12-16).** Все 5 High и 14 Medium
+  сводного аудита закрыты в `fix/od1-audit-divergences` семьёй PR (#2–#8,
+  голова `2faa1fe`); подробности и осознанные отступления — в
+  `docs/port-gap-map.md`, раздел «Аудит OD-1». Прогон
+  `cargo test --workspace` на `2faa1fe`: 42 набора, 1247 тестов прошло,
+  0 упало, 1 пропущен (`ok-audio` `decodes_a_real_mp2_when_configured`,
+  ждёт реальный MP2-клип в `OK_AUDIO_MP2_TEST`); `cargo clippy --workspace
+  --all-targets -- -D warnings` — чисто (единственное предупреждение —
+  остаточная зависимость `ok-render` → `ok-core`, возникла до аудита).
+  Новые сценарии волны фиксов покрыты Rust-тестами, сверенными
+  с координатами Java-оригинала: продажа одного тайла Сокровищницы и до
+  нуля, выручка за ловушку/дверь (`treasury.rs`: `selling_one_treasury_tile_
+  keeps_the_rest_of_the_room`, `selling_a_trap_returns_its_percentage_
+  and_frees_the_tile`, `selling_a_blueprint_trap_returns_the_same_as_
+  armed`, `selling_a_door_returns_the_room_percentage_share`); единый
+  компаратор задач рабочих — ящик ловушки раньше всего, стена на 76+
+  тайлов ближе не обгоняет пол (`dig_work_parity.rs`:
+  `claim_wall_never_overtakes_floor_claim`; `dig_work.rs`:
+  `trap_crate_beats_any_points`, `points_then_date_added`,
+  `worker_takes_trap_crate_while_dig_pending`); повторная проверка
+  блокировки тайла волны стройки и якорь `ROOM_TILES_LAID` в
+  `(minX, minY)` закладки, float-сравнение триггеров дальше 2²⁴
+  (`room_build.rs`: `build_wave_skips_tile_blocked_after_validation`,
+  `room_tiles_laid_anchors_at_placement_top_left`; `triggers_logic.rs`:
+  `int_conditions_widen_to_float_like_java`,
+  `room_furniture_compares_via_integer_compare_exactly`); преемник партии
+  по флагу `FOLLOWER` (`hero_parties.rs`:
+  `leader_succession_promotes_follower_with_objective`); раздельные RNG-потоки
+  (`conversion_death_rolls_utils_random_stream`,
+  `torture_death_reveal_rolls_system_stream`,
+  `drop_spawn_on_foreign_chamber_becomes_victim`); бит-в-бит упаковка TGQ вне гаммы и регистронезависимые
+  пути KWD с кэшем (тесты `ok-assets` и `ok-render`).
+  **Статус Java-трасс новых сценариев:** записи трасс с оригиналом для
+  ящика ловушки против пола/стены и волны стройки не снимались — для них
+  нужен новый Java-пробный харнесс (как `DigWorkParityTest`); статус
+  зафиксирован как «покрыто Rust-тестами против координат Java, Java-проба
+  не снята». **RNG-разнос (F2) эталонные трассы не сдвинул:** ни одна
+  фикстура `crates/ok-game/tests/fixtures` в диапазоне `e1e5300..2faa1fe`
+  не менялась (проверено `git diff`), перегенерация не потребовалась —
+  раздельные `JavaRandom`-потоки сидированы нулём и потребляются только
+  новыми путями кода (смерть при конверсии пыток, броски ИИ хранителей,
+  выдача тайн пыточной), которые эталонные трассы не касаются.
 
 ## Проверка на установленной DK2 (Windows)
 
