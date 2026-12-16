@@ -87,6 +87,17 @@ pub struct Frontend {
     arrows_visible: Cell<bool>,
 }
 
+/// Герои My Pet Dungeon по уровням 1..6 (`HeroGateFrontEndConstructor
+/// .showMpdProgress`): показывается существо последнего пройденного.
+const MPD_CREATURES: [&str; 6] = [
+    "Dwarf",
+    "Guard",
+    "Knight",
+    "Lord Of The Land",
+    "Prince Balder",
+    "King Reginald",
+];
+
 /// Уровни, подсвечиваемые `_E` при активном номере
 /// (`HeroGateFrontEndConstructor.HIGHLIGHT_BY_ACTIVE_LEVEL`).
 fn highlighted_levels(active: u8) -> &'static [u8] {
@@ -239,6 +250,37 @@ fn spot_textures(mesh: &MeshData) -> SpotTextures {
 }
 
 impl Frontend {
+    /// Тайл существа My Pet Dungeon: `Thing.Creature` уровня на тайле комнаты
+    /// HeroGateFrontEnd (в Java `showMpdProgress` берёт тайл `p` и ставит
+    /// модель на `FLOOR_HEIGHT`).
+    fn mpd_creature_tile(&self) -> Option<[f32; 3]> {
+        let room_tiles: std::collections::HashSet<(u16, u16)> = self
+            .world
+            .rooms
+            .iter()
+            .filter(|room| {
+                self.kwd
+                    .rooms_by_terrain_id
+                    .as_ref()
+                    .and_then(|rooms| rooms.get(&room.terrain_id))
+                    .map(|def| def.tile_construction == TileConstruction::HeroGateFrontEnd)
+                    .unwrap_or(false)
+            })
+            .flat_map(|room| room.coordinates.iter().copied())
+            .collect();
+        let things = self.kwd.things.as_ref()?;
+        for thing in things {
+            let ok_assets::kwd::things::Thing::KeeperCreature(creature) = thing else {
+                continue;
+            };
+            let tile = (creature.base.pos_x, creature.base.pos_y);
+            if room_tiles.contains(&tile) {
+                return Some([f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)]);
+            }
+        }
+        None
+    }
+
     /// Загрузить `FrontEnd3DLevel.kwd`, каталоги уровня и мир, построить
     /// базовую сцену и список уровней кампании.
     ///
@@ -387,6 +429,43 @@ impl Frontend {
             }
         }
         self.playable_mask.set(mask);
+
+        // `showMpdProgress`: герой My Pet Dungeon у стола, по последнему
+        // пройденному уровню MPD (6 -> 1, первый пройденный побеждает).
+        let mut mpd_creature = "";
+        for i in (1..=6u8).rev() {
+            let mpd_level = CampaignLevel::new(LevelType::MPD, i);
+            if progress.level_status(&mpd_level) != LevelStatus::Completed {
+                continue;
+            }
+            mpd_creature = MPD_CREATURES[usize::from(i) - 1];
+            break;
+        }
+        if !mpd_creature.is_empty() {
+            // Существо стоит на тайле (p) комнаты HeroGateFrontEnd, повёрнутое
+            // на 90 градусов, на высоте пола (масштаб 0.8 в модели не
+            // выражается отдельным полем).
+            if let Some(resource) = self
+                .kwd
+                .creatures
+                .as_ref()
+                .and_then(|defs| defs.values().find(|def| def.name == mpd_creature))
+                .and_then(|def| {
+                    def.animation(ok_assets::kwd::creatures::animation_type::IDLE_1)
+                })
+            {
+                if let Some(translation) = self.mpd_creature_tile() {
+                    extras.push(crate::scene::FrontendModel {
+                        name: resource.name.clone(),
+                        rotation: std::f32::consts::FRAC_PI_2,
+                        translation,
+                        texture: None,
+                        tint: None,
+                        unlit: false,
+                    });
+                }
+            }
+        }
 
         // Основание карты (`3dmap_level21`).
         extras.push(crate::scene::FrontendModel {
