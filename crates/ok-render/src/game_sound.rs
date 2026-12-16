@@ -205,7 +205,7 @@ impl GameSoundPlayer {
                 return; // ещё звучит
             }
         }
-        for sound in sounds_for(event, kwd) {
+        for sound in sounds_for(world, event, kwd) {
             match sound {
                 EventSound::Speech(id) => {
                     audio.play_speech(id);
@@ -345,7 +345,7 @@ fn frame_key(event: &GameEvent) -> FrameKey {
 
 /// Какие звуки делает событие, в порядке проигрывания. Только события из
 /// порта `GameEventSounds`; остальные молчат.
-fn sounds_for(event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
+fn sounds_for(world: &World, event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
     let mut sounds = Vec::with_capacity(2);
     let subject = category(kwd, event.subject_kind, event.subject_id);
     let position = event_tile(event).map(|(x, y)| Position::new(f32::from(x), f32::from(y)));
