@@ -405,6 +405,60 @@ impl HudAssets {
                     );
                 }
             }
+            // Панель бесов (`workerAmount`, в Java строится в рантайме
+            // перед `tab-creature-scroll`): 32px полоса `t-cp-imp.png` с
+            // кадром режима `t-creature_panel-<state>.png` и четырьмя
+            // цифрами total/idle/busy/fight.
+            if let Some(anchor) = screen.rect("tab-creature-scroll") {
+                let panel = [anchor[0] - 35.0, anchor[1], 32.0, 128.0];
+                let height = panel[3];
+                if self.available.contains("Textures/GUI/Tabs/t-cp-imp.png") {
+                    commands.push(DrawCommand {
+                        rect: panel,
+                        kind: DrawKind::Image {
+                            texture: "Textures/GUI/Tabs/t-cp-imp.png".to_string(),
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: 0xFFFF_FFFF,
+                        },
+                    });
+                }
+                let frame = format!(
+                    "Textures/GUI/Tabs/t-creature_panel-{}.png",
+                    state.worker_view as u32
+                );
+                if self.available.contains(&frame) {
+                    commands.push(DrawCommand {
+                        rect: panel,
+                        kind: DrawKind::Image {
+                            texture: frame,
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: 0xFFFF_FFFF,
+                        },
+                    });
+                }
+                // Подписи `#workerTotal/#workerIdle/#workerBusy/#workerFight`
+                // в правой 64px колонке `imp-bg`, сверху вниз по 25%.
+                let worker = values.creatures.workers.as_ref();
+                let counts = [
+                    worker.map_or(0, |worker| worker.total),
+                    worker.map_or(0, |worker| worker.idle),
+                    worker.map_or(0, |worker| worker.busy),
+                    worker.map_or(0, |worker| worker.fight),
+                ];
+                for (line, count) in counts.into_iter().enumerate() {
+                    commands.push(DrawCommand {
+                        rect: [panel[0] + 32.0, panel[1] + height * 0.25 * line as f32, 64.0, height * 0.25],
+                        kind: DrawKind::Text {
+                            text: count.to_string(),
+                            font: "Ingame18".to_string(),
+                            size: 18,
+                            color: 0xFFFF_FFFF,
+                            halign: ok_ui::HAlign::Center,
+                            valign: ok_ui::VAlign::Center,
+                        },
+                    });
+                }
+            }
         }
 
         // Стрелки прокрутки вкладки (`tabScroll` `#forward`/`#back`):
