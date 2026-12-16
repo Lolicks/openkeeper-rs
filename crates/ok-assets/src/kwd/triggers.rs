@@ -247,6 +247,10 @@ fn check_null(d: &mut ByteReader, body: &[u8], len: usize) -> Result<(), KwdErro
 /// файловый порядок первого вхождения (см. `insert_trigger`): дедупликация
 /// по id совпадает с Java (побеждает последняя запись), а обход детерминирован.
 /// Двойная секция TRIGGERS продолжает нумерацию через `mod::merge_triggers_by_id`.
+///
+/// Порядок в этом списке — только порядок хранения; обход контролов в такте
+/// воспроизводит итерацию Java `HashMap` по `triggerId`
+/// (`ok-game/triggers_logic.rs`, `java_hashmap_iteration_order`).
 pub fn read_triggers(header: &KwdHeader, r: &mut ByteReader) -> Result<Vec<Trigger>, KwdError> {
     // Оригинал: readChunk(size - headerSize) — не dataSize!
     // Осознанное отличие от Java: при size < headerSize Java бросил бы

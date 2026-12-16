@@ -494,15 +494,14 @@ impl World {
     /// длиннее — `скорость + generated²`), но часы цикла при этом
     /// НЕ сбрасываются (в отличие от обычного спавна портала).
     ///
-    /// Точка вызова (делает ветка триггеров): обработчик
-    /// `GENERATE_CREATURE` в `world/triggers_logic.rs` — после успешного
-    /// `spawn_creature` в центре портала, с индексом комнаты портала
-    /// (сейчас там теряется индекс — находится только центр).
+    /// Точка вызова: обработчик `GENERATE_CREATURE` в
+    /// `world/triggers_logic.rs` — после успешного `spawn_creature` в
+    /// центре портала, с индексом комнаты портала
+    /// (`PlayerTriggerControl.java:359-361`: `room.onSpawn`).
     ///
     /// Видимость `pub(crate)`, а не `pub(super)`: `triggers_logic`
     /// подключается в корне крейта (`lib.rs`, `#[path]`), и `pub(super)`-
     /// метод из этого модуля ему недоступен, как у `spawn_hero_party_at`.
-    #[cfg(test)]
     pub(crate) fn note_scripted_spawn(&mut self, room_index: u32) {
         if let Some(state) = self.creature_spawn.entrances.get_mut(&room_index) {
             state.generated_count += 1;
@@ -1663,6 +1662,75 @@ mod tests {
         world.game_time = 11.0;
         world.tick_creature_spawn(&kwd, &mut rng);
         assert_eq!(count(&world, 2), 1);
+    }
+
+    /// R2 #8: спавн `GENERATE_CREATURE` проходит через `note_scripted_spawn`
+    /// (`PlayerTriggerControl.java:359-361`, `ThreeByThreeController.onSpawn`:
+    /// «Scripted arrivals count toward the cadence without restarting the
+    /// generation clock») — счётчик растёт, часы не сбрасываются.
+    /// Сравнение интервалов: следующий цикл портала — 10 + generated² = 11,
+    /// а не базовые 10.
+    #[test]
+    fn generate_creature_trigger_feeds_portal_cadence_without_resetting_clock() {
+        use crate::TriggerSystem;
+        use ok_assets::kwd::catalog::Player;
+        use ok_assets::kwd::triggers::{action_type, comparison_type, target_type, Trigger, TriggerAction, TriggerCommon, TriggerGeneric};
+
+        let common = |id: u16, repeat_times: u8, id_next: u16, id_child: u16, data: &[(&str, u32)]| TriggerCommon {
+            id,
+            id_next,
+            id_child,
+            repeat_times,
+            data: data.iter().map(|(key, value)| ((*key).to_owned(), *value)).collect(),
+        };
+        let (kwd, mut world) = fixture(false);
+        // Игроковый триггер 3: LEVEL_TIME == 0 → GENERATE_CREATURE (существо 2).
+        let mut kwd = kwd;
+        kwd.triggers = Some(vec![
+            Trigger::Generic(TriggerGeneric {
+                common: common(1, 1, 0, 2, &[("value", 0)]),
+                trigger_type: target_type::LEVEL_TIME,
+                comparison: Some(comparison_type::EQUAL_TO),
+            }),
+            Trigger::Action(TriggerAction {
+                common: common(2, 1, 0, 0, &[("creatureId", 2), ("level", 1)]),
+                action_type: action_type::GENERATE_CREATURE,
+            }),
+        ]);
+        kwd.players = Some(
+            [(3, Player { player_id: 3, trigger_id: 1, ..Player::default() })]
+                .into(),
+        );
+
+        let mut system = TriggerSystem::new();
+        // Дерево спускается на узел за такт: условие активируется на
+        // первом такте, действие исполняется на втором.
+        for _ in 0..4 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        let portal_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == PORTAL_ROOM_ID)
+            .expect("portal room") as u32;
+        let state = world
+            .creature_spawn
+            .entrances
+            .get(&portal_index)
+            .expect("entrance state");
+        assert_eq!(state.generated_count, 1, "скриптовый спавн растит счётчик");
+        assert_eq!(state.last_spawn_time, 0.0, "часы не сброшены");
+        assert_eq!(count(&world, 2), 1, "скриптовый спавн через портал создал существо");
+
+        // Следующий цикл портала — 10 + generated² = 11 от часов 0.0:
+        // на базовом t=10 спавна нет, на t=11 — есть.
+        let mut rng = JavaRandom::new(1);
+        world.game_time = 10.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert_eq!(count(&world, 2), 1, "часы не сброшены: на t=10 портал молчит");
+        world.game_time = 11.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert_eq!(count(&world, 2), 2, "следующий цикл портала — 10 + generated² = 11");
     }
 
     #[test]
