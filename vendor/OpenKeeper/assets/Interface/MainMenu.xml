@@ -175,6 +175,18 @@
     </screen>
 
     <!-- +++++++++++++++++++++++++++++++++++++++ -->
+    <!-- Level loading (LoadingState / SingleBarLoadingState) -->
+    <!-- Картинка загрузки на весь экран, полоса прогресса и имя грузимого. -->
+    <!-- +++++++++++++++++++++++++++++++++++++++ -->
+    <screen id="loading">
+        <layer childLayout="absolute" childClip="true">
+            <image id="loadingImage" filename="" x="0" y="0" width="100%" height="100%" />
+            <control id="loadingBar" name="horizontalSlider" x="4%" y="93%" width="25%" height="2%" />
+            <text id="loadingText" style="menuText" x="4%" y="96%" text="" />
+        </layer>
+    </screen>
+
+    <!-- +++++++++++++++++++++++++++++++++++++++ -->
     <!-- Campaign level briefing -->
     <!-- +++++++++++++++++++++++++++++++++++++++ -->
     <screen id="briefing" controller="toniarts.openkeeper.game.state.MainMenuScreenController">

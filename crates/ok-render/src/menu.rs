@@ -50,6 +50,8 @@ const LOGO_TEXTURE: &str = "Textures/Logo.png";
 const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// Экран брифинга перед запуском кампанейного уровня.
 const BRIEFING_SCREEN: &str = "briefing";
+/// Экран загрузки уровня (`LoadingState`, `SingleBarLoadingState`).
+const LOADING_SCREEN: &str = "loading";
 /// Чёрный экран катсцены: название ролика, затем сам ролик.
 const CUTSCENE_SCREEN: &str = "cutscene";
 /// Экран 3D-карты кампании (выбор уровня).
@@ -469,6 +471,9 @@ struct MenuApp {
     cutscene_return: Option<String>,
     /// Уровень, чей брифинг сейчас показан (стартует по `startLevel(campaign)`).
     pending: Option<CampaignLevel>,
+    /// Ход загрузки уровня 0..1 (`LoadingState.progress`) и что грузится.
+    loading_progress: f32,
+    loading_level: Option<CampaignLevel>,
     /// Сыграный уровень для экрана дебрифинга (порт состояния Java
     /// `debriefingCampaignLevel`): заголовок, картинки и речь ментора.
     debrief_level: Option<CampaignLevel>,
@@ -584,6 +589,8 @@ impl MenuApp {
             credits_last: Instant::now(),
             cutscene_return: None,
             pending: None,
+            loading_progress: 0.0,
+            loading_level: None,
             game: None,
             audio,
             ambient: Vec::new(),
@@ -1155,6 +1162,45 @@ impl MenuApp {
         log::warn!("меню: неизвестное действие {action} (игнорируется)");
     }
 
+    /// `LoadingState` меню: картинка загрузки (`LoadingScreen<W>x<H>.png` из
+    /// `FrontEnd.WAD`), полоса прогресса и имена загружаемого из бандла
+    /// уровня, подставляемые в шаблон `loading` как `progress`/`text`.
+    fn prepare_loading_screen(&mut self, level: &CampaignLevel) {
+        let Some(screen) = self.doc.screen_mut(LOADING_SCREEN) else {
+            return;
+        };
+        // Разрешение ближе всего к окну (`SingleBarLoadingState`:
+        // двоичный поиск по доступным ширинам).
+        let (width, height) = self
+            .window
+            .as_ref()
+            .map(|window| {
+                let size = window.inner_size();
+                (size.width.max(1), size.height.max(1))
+            })
+            .unwrap_or((1024, 768));
+        let screens = [
+            (400u32, 300u32),
+            (512, 384),
+            (640, 480),
+            (800, 600),
+            (1024, 768),
+            (1280, 1024),
+            (1600, 1200),
+        ];
+        let &(w, h) = screens
+            .iter()
+            .min_by_key(|&&(w, _)| (w as i64 - width as i64).abs())
+            .unwrap_or(&(1024, 768));
+        let name = format!("Textures/LoadingScreen/LoadingScreen{w}x{h}.png");
+        if let Some((iw, ih, pixels)) = self.assets.frontend_image(&name) {
+            self.textures.put(&name, iw, ih, logo_argb(&pixels));
+            screen.set_image("loadingImage", &name, [0.0, 0.0, 1.0, 1.0]);
+        }
+        screen.set_text("loadingText", &level.file_name());
+        screen.set_slider_value("loadingBar", self.loading_progress);
+    }
+
     fn show_screen(&mut self, screen: &str) {
         let was_map = self.screen == SELECT_SCREEN;
         let is_map = screen == SELECT_SCREEN;
@@ -1404,6 +1450,12 @@ impl MenuApp {
                 log::warn!("меню: {} открыл секретный уровень", level.file_name());
             }
         }
+        // `LoadingState`: экран загрузки с картинкой, полосой и именами
+        // загружаемого; уровень стартует сразу, прогресс приблизительный.
+        self.loading_level = Some(level.clone());
+        self.loading_progress = 0.0;
+        self.prepare_loading_screen(&level);
+        self.show_screen(LOADING_SCREEN);
         self.spawn_level(level);
     }
 
@@ -1445,6 +1497,8 @@ impl MenuApp {
                 if let Some(window) = &self.window {
                     window.set_visible(false);
                 }
+                // Игра уже запущена: экран загрузки завершён.
+                self.loading_progress = 1.0;
                 // На время игры фон меню молчит (Java setEnabled(false)).
                 self.stop_ambient();
                 log::warn!("меню: игра запущена, pid {}", child.id());
