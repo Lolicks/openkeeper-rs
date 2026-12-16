@@ -257,8 +257,10 @@ mod tests {
     fn object_model_uses_in_hand_mesh_and_keeper_hand_transform() {
         // R4-11 `KeeperHandState.updateHand` (Java 216-229): поднятый объект
         // показывается моделью `GameObject.getInHandMeshResource()`.
-        let mut object = ok_assets::kwd::catalog::GameObject::default();
-        object.in_hand_mesh_resource = Some(art_resource("Crate-Hand"));
+        let object = ok_assets::kwd::catalog::GameObject {
+            in_hand_mesh_resource: Some(art_resource("Crate-Hand")),
+            ..Default::default()
+        };
         let kwd = KwdFile {
             objects: Some([(5u8, object)].into_iter().collect()),
             ..KwdFile::default()
