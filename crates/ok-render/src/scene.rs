@@ -6140,7 +6140,19 @@ impl App {
         };
         match action {
             HudAction::Tab(tab) => {
+                // Звук вкладки (`GlobalCategory.GUI_BUTTON_TAB_*`,
+                // `GUI_BUTTON_CKICK`) при смене вкладки.
                 if self.hud_state.active_tab != tab {
+                    let category = match tab {
+                        HudTab::Creatures => "GUI_BUTTON_TAB_CREATURE",
+                        HudTab::Rooms => "GUI_BUTTON_TAB_ROOMS",
+                        HudTab::Spells => "GUI_BUTTON_TAB_SPELLS",
+                        HudTab::Workshop => "GUI_BUTTON_TAB_WORKSHOP",
+                    };
+                    if let Some(audio) = &self.audio {
+                        // `GlobalType.GUI_BUTTON_CKICK` = 260.
+                        audio.play(category, 260, None);
+                    }
                     // У каждой вкладки свой `CustomScroll`: смещение не
                     // переносится между ними.
                     self.hud_state.tab_scroll = 0;
@@ -6184,6 +6196,10 @@ impl App {
             // `mapbf-01` (`select(sell,0)`): выделенный кадр кнопки и
             // режим продажи (`InteractionState.setType(SELL, 0)`).
             HudAction::Sell => {
+                // `select(sell,0)`: звук `GUI_SELL` (`GUI_BUTTON_CKICK`).
+                if let Some(audio) = &self.audio {
+                    audio.play("GUI_SELL", 260, None);
+                }
                 if self.hud_state.selected == Some(HudAction::Sell) {
                     self.hud_state.selected = None;
                     self.interaction_kind = InteractionKind::None;
@@ -6225,6 +6241,17 @@ impl App {
                     }
                     HudTab::Creatures => InteractionKind::None,
                 };
+                // Звук выбора иконки (`select(type, id)`): комната,
+                // заклинание, Мастерская (`GUI_BUTTON_CKICK`).
+                let category = match tab {
+                    HudTab::Rooms => Some("GUI_BUTTON_TAB_ROOMS"),
+                    HudTab::Spells => Some("GUI_BUTTON_TAB_SPELLS"),
+                    HudTab::Workshop => Some("GUI_BUTTON_TAB_WORKSHOP"),
+                    HudTab::Creatures => None,
+                };
+                if let (Some(category), Some(audio)) = (category, &self.audio) {
+                    audio.play(category, 260, None);
+                }
                 self.interaction_kind = kind;
                 self.interaction_item = i32::from(id);
                 self.hud_state.selected = Some(action);
