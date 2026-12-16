@@ -1257,6 +1257,11 @@ impl WorldCreature {
         self.mood_work.as_ref()
     }
 
+    /// Текущее настроение (`CreatureMood`), если существо ещё живо.
+    pub fn mood(&self) -> Option<&super::CreatureMood> {
+        self.mood.as_ref()
+    }
+
     /// Задача настроения — `Sulk` (`CreatureViewSystem`: сердитая
     /// анимация на каждый возглас при sulk-задаче).
     pub fn is_sulking(&self) -> bool {

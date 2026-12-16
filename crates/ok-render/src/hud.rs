@@ -1531,7 +1531,7 @@ fn creature_definition(kwd: &KwdFile, card_id: i16) -> Option<&Creature> {
 /// toRuntimeThreshold(Creature.Attributes.unhappyThreshold))`, у существа
 /// без настроения — 0.
 fn creature_mood_state(creature: &WorldCreature, kwd: &KwdFile) -> u8 {
-    let Some(mood) = creature.mood.as_ref() else {
+    let Some(mood) = creature.mood() else {
         return 0;
     };
     let threshold = kwd
