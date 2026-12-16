@@ -508,17 +508,16 @@ mod tests {
     /// испускания срок — `now + frequency`. Поэтому при `frequency=2`
     /// первое испускание уже на `t=1` (срок станет 3), ровно в срок
     /// (`t=3`) — тишина, следующее на `t=5` (срок 7); долгая задержка
-    /// пачки не даёт. Здесь такт идёт через `tick_on_fire` — хук, на
-    /// который повешен вызов в порте.
+    /// пачки не даёт. Генераторы тикают в слоте GameController
+    /// (`tick_effect_generators`).
     #[test]
-    fn generator_emits_at_cadence_via_tick_on_fire_hook() {
+    fn generator_emits_at_cadence() {
         let (kwd, mut world) =
             generator_world(vec![generator_thing(7, 2, 1, 0, 0, 0, [100, 100, 100, 100])]);
-        let mut rng = JavaRandom::new(7);
 
         for (time, expected) in [(0.0, 0), (1.0, 1), (3.0, 0), (5.0, 1), (5.01, 0)] {
             world.game_time = time;
-            world.tick_on_fire(&kwd, &mut rng);
+            world.tick_effect_generators(&kwd);
             let effects = world.take_generated_effects();
             assert_eq!(effects.len(), expected, "time={time}");
             for effect in &effects {
@@ -530,9 +529,9 @@ mod tests {
 
         // Задержанный такт: не более одного испускания на генератор.
         world.game_time = 100.0;
-        world.tick_on_fire(&kwd, &mut rng);
+        world.tick_effect_generators(&kwd);
         assert_eq!(world.take_generated_effects().len(), 1);
-        world.tick_on_fire(&kwd, &mut rng);
+        world.tick_effect_generators(&kwd);
         assert!(world.take_generated_effects().is_empty());
     }
 
