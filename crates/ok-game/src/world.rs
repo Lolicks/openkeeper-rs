@@ -1005,6 +1005,15 @@ pub struct World {
     /// броски работ настроения, `Sulk`). В Java он засеян временем; здесь —
     /// нулём, засев задаёт `set_fast_math_seed`.
     fast_math: crate::navigation::JavaRandom,
+    /// Порт статического `Utils.RANDOM` (`Utils.java:47`): общий статический
+    /// генератор систем без собственного поля — смерть при конверсии пыток
+    /// (`CreatureTorturingSystem.java:155`), броски ИИ хранителей
+    /// (`KeeperAiSystem`/`KeeperAiCreatures`). В Java засеян временем;
+    /// здесь — нулём, засев задаёт `set_utils_random_seed`.
+    utils_random: crate::navigation::JavaRandom,
+    /// Порт собственного `Random random` `CreatureTorturingSystem`
+    /// (`CreatureTorturingSystem.java:87`): выбор выдаваемой тайны (:309).
+    torture_random: crate::navigation::JavaRandom,
     /// Замена незасеянного `ThreadLocalRandom` из `FleeDestinationFinder`:
     /// отдельный генератор, чтобы бегство не сдвигало общие.
     flee_random: crate::navigation::JavaRandom,
@@ -1233,6 +1242,8 @@ impl World {
             spell_casts: std::collections::BTreeMap::new(),
             research_only: false,
             fast_math: crate::navigation::JavaRandom::new(0),
+            utils_random: crate::navigation::JavaRandom::new(0),
+            torture_random: crate::navigation::JavaRandom::new(0),
             flee_random: crate::navigation::JavaRandom::new(0),
             reachability: RefCell::default(),
             research: WorldResearch::new(kwd, player_ids),
