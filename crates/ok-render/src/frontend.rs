@@ -273,9 +273,14 @@ impl Frontend {
             let ok_assets::kwd::things::Thing::KeeperCreature(creature) = thing else {
                 continue;
             };
-            let tile = (creature.base.pos_x, creature.base.pos_y);
+            // Thing-координаты беззнаковые на карте; отрицательные
+            // отсекаются (за картой).
+            let tile = (
+                u16::try_from(creature.base.pos_x).ok()?,
+                u16::try_from(creature.base.pos_y).ok()?,
+            );
             if room_tiles.contains(&tile) {
-                return Some([tile.0 as f32, FLOOR_HEIGHT, tile.1 as f32]);
+                return Some([f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)]);
             }
         }
         None
