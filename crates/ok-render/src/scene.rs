@@ -753,6 +753,9 @@ struct App {
     light_state: LightState,
     /// Уровень музыки уровня (`MusicLevel` + `MusicLevelState`).
     music_level: ok_audio::music::MusicLevel,
+    /// Выбор следующего существа по типу для кликов по карточкам
+    /// (`CreatureCardManager.EventListener.selectionIndices`).
+    hud_creature_selection: std::collections::HashMap<i16, usize>,
     /// Атмосфера уровня (`AmbienceDriver`): кровати комнат/местности,
     /// one-shot atmos, треск факела.
     ambience: Option<ok_audio::ambience::AmbienceDriver>,
@@ -5755,6 +5758,11 @@ impl App {
         }) else {
             return false;
         };
+        // Карточка существа: правый клик зумит к следующему существу типа.
+        if tab == HudTab::Creatures {
+            self.card_creature_action(id, true);
+            return true;
+        }
         if tab != HudTab::Workshop {
             return false;
         }
@@ -6110,6 +6118,12 @@ impl App {
             }
             // `select(type, id)` из `PlayerScreenController`: режим руки.
             HudAction::Item(tab, id) => {
+                // Карточка существа: левый клик поднимает следующее существо
+                // типа в руку, правый (ниже, в hud_right_click) зумит.
+                if tab == HudTab::Creatures {
+                    self.card_creature_action(id, false);
+                    return true;
+                }
                 let kind = match tab {
                     HudTab::Rooms => InteractionKind::Room,
                     HudTab::Spells => InteractionKind::Spell,
@@ -6152,6 +6166,38 @@ impl App {
             }
         }
         true
+    }
+
+    /// Клик по карточке существа (`CreatureCardManager.EventListener`):
+    /// берёт следующее существо этого типа из мира, продвигая выбор
+    /// (`selectionIndices`), и либо зумит к нему (`zoomTo`), либо поднимает
+    /// его в руку (`pickUp`). Фильтр по состоянию карточки (idle/fight и
+    /// т.п.) не передаётся: карточка показывает только цифры.
+    fn card_creature_action(&mut self, creature_type: i16, zoom: bool) {
+        let Some(world) = self.world.as_ref() else { return };
+        let creatures: Vec<ok_game::world::WorldCreatureId> = world
+            .creatures()
+            .filter(|(_, creature)| {
+                creature.owner_id == LOCAL_PLAYER && creature.creature_id == creature_type
+            })
+            .map(|(id, _)| id)
+            .collect();
+        if creatures.is_empty() {
+            return;
+        }
+        let index = self.hud_creature_selection.entry(creature_type).or_insert(0);
+        if *index >= creatures.len() {
+            *index = 0;
+        }
+        let creature = creatures[*index];
+        *index += 1;
+        if zoom {
+            if let Some(position) = world.creature(creature).map(|c| c.pose.position) {
+                self.start_pan(position, false);
+            }
+        } else {
+            self.pickup_hovered(HoverTarget::Creature(creature));
+        }
     }
 
     /// `PlayerScreenController.grabGold` -> `PlayerState.grabGold(100)` ->
@@ -9884,6 +9930,7 @@ pub fn run(
         disco_view: DiscoView::new(),
         light_state: LightState::default(),
         music_level: ok_audio::music::MusicLevel::new(),
+        hud_creature_selection: std::collections::HashMap::new(),
         ambience: None,
         ambience_scan: None,
         last_dt: 0.0,
