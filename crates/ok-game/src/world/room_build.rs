@@ -720,7 +720,7 @@ mod tests {
         assert_eq!(laid.len(), 1);
         assert_eq!(laid[0].tile, Some((1, 1)));
         assert_eq!(laid[0].subject_kind, Some(ThingFlag::Room));
-        assert_eq!(laid[0].subject_id, i32::from(1));
+        assert_eq!(laid[0].subject_id, 1);
 
         // Последующие волны не повторяют объявление.
         for _ in 0..3 {
