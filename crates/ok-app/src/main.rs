@@ -930,8 +930,9 @@ fn cmd_kmf(wad_path: &Path) -> ExitCode {
                                     let Some(offsets) = anim.offsets.get(vertex.itab_index as usize) else { continue; };
                                     let Some(&geom_offset) = offsets.get(base) else { continue; };
                                     let geom_index = geom_base as usize + geom_offset as usize;
-                                    let Some(g0) = anim.geometries.get(geom_index) else { continue; };
-                                    let g1 = anim.geometries.get(geom_index + 1).copied().unwrap_or(*g0);
+                                    let Some(g0) = anim.geometries.get(geom_index).copied().flatten() else { continue; };
+                                    // None — порт null-элемента Java (NPE у эталона).
+                                    let g1 = anim.geometries.get(geom_index + 1).copied().flatten().unwrap_or(g0);
                                     let span = g1.frame_base as f32 - g0.frame_base as f32;
                                     let factor = if span > 0.0 { ((local - g0.frame_base as f32) / span).clamp(0.0, 1.0) } else { 0.0 };
                                     let c = [0, 1, 2].map(|i| g0.geometry[i] + (g1.geometry[i] - g0.geometry[i]) * factor);
