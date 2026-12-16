@@ -464,10 +464,20 @@ impl TgqFrame {
                     - 0.71414 * (v_pix - 128) as f64) as i32;
                 let b = (y_pix as f64 + 1.772 * (u_pix - 128) as f64) as i32;
 
+                // Перенесённый баг оригинала, решение пользователя 2026-12-16:
+                // Java (TgqFrame.java:447-466) собирает пиксель как
+                // `int color = (r << 16) | (g << 8) | b` без clamp — при
+                // каналах вне 0..255 знаковое расширение при сдвиге
+                // «протекает» в соседние каналы (например, g = -43 даёт
+                // 0xFFFFFB00, и красный канал становится 0xFF). Каналы
+                // результата разбираются из младших 24 бит цветовой масками —
+                // так же, как BufferedImage TYPE_INT_RGB отдаёт setRGB.
+                let color = ((r << 16) | (g << 8) | b) as u32;
+
                 let o = (y * width + x) * 4;
-                out[o] = (r & 0xFF) as u8;
-                out[o + 1] = (g & 0xFF) as u8;
-                out[o + 2] = (b & 0xFF) as u8;
+                out[o] = ((color >> 16) & 0xFF) as u8;
+                out[o + 1] = ((color >> 8) & 0xFF) as u8;
+                out[o + 2] = (color & 0xFF) as u8;
                 out[o + 3] = 0xFF;
             }
         }
@@ -522,3 +532,105 @@ fn calculate_dequantization_table(quantizer: i32, table: &mut [i32; 64]) {
             >> 14;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Конструирует кадр с заданными плоскостями (минуя декодер), чтобы
+    /// прогнать to_rgba на известных значениях YCbCr.
+    fn frame(luma: &[u8], cb: &[u8], cr: &[u8], width: u32, height: u32) -> TgqFrame {
+        assert_eq!(luma.len(), (width * height) as usize);
+        assert_eq!(cb.len(), (width / 2 * height / 2) as usize);
+        TgqFrame {
+            width,
+            height,
+            frame_index: 0,
+            coded_width: width as usize,
+            coded_height: height as usize,
+            linesize: [width as usize, (width / 2) as usize, (width / 2) as usize],
+            luma: luma.to_vec(),
+            cb: cb.to_vec(),
+            cr: cr.to_vec(),
+        }
+    }
+
+    /// Вычисляет ожидаемый пиксель ровно по Java-выражению
+    /// TgqFrame.java:447-466: упаковка в wrapping-i32 без clamp.
+    /// Используется только для проверки границ упаковки; fixture-тест ниже
+    /// сверяется с захардкоженными байтами, вычисленными по этой же формуле
+    /// заранее (эталон Java без запуска JVM).
+    fn java_pack(r: i32, g: i32, b: i32) -> u32 {
+        ((r << 16) | (g << 8) | b) as u32
+    }
+
+    #[test]
+    fn packing_matches_java_on_gamut_boundaries() {
+        // В гамме упаковка совпадает с обычной маской каналов.
+        for &(r, g, b) in &[(0, 0, 0), (128, 128, 128), (255, 255, 255), (200, 150, 100)] {
+            let color = java_pack(r, g, b);
+            assert_eq!(((color >> 16) & 0xFF) as u8, r as u8);
+            assert_eq!(((color >> 8) & 0xFF) as u8, g as u8);
+            assert_eq!((color & 0xFF) as u8, b as u8);
+        }
+    }
+
+    #[test]
+    fn packing_bleeds_sign_extension_like_java() {
+        // Вне гаммы знак «протекает» между каналами — как в Java.
+        // Пример из аудита: g = -43 делает красный канал 0xFF независимо
+        // от r; b = 300 даёт +1 в зелёный канал.
+        let color = java_pack(0, -43, 300);
+        assert_eq!(color, 0xFFFF_D52C);
+        assert_eq!(
+            (((color >> 16) & 0xFF), ((color >> 8) & 0xFF), (color & 0xFF)),
+            (0xFF, 0xD5, 0x2C)
+        );
+
+        // r = -1 без g-протечки тоже даёт красный 0xFF.
+        assert_eq!(java_pack(-1, -43, 300), 0xFFFF_D52C);
+
+        // Пределы JPEG-формулы на байтовых плоскостях: r в -181..433.
+        assert_eq!(java_pack(433, -181, 433), 0xFFFF_4BB1);
+        // Протечка в обратную сторону: красный -181 красит зелёный в 0xFF.
+        assert_eq!(java_pack(-181, 433, -181), 0xFF_FF_FF_4B);
+    }
+
+    #[test]
+    fn to_rgba_matches_java_reference_bytes() {
+        // Синтетический кадр 4x4 (хрома 2x2) с значениями, выводящими
+        // YCbCr→RGB вне гаммы. Ожидаемые байты вычислены по Java-формуле
+        // TgqFrame.java:447-466 (упаковка wrapping-i32, разбор каналов
+        // масками из младших 24 бит) и захардкожены как эталон.
+        let luma = [
+            255, 200, 0, 128, // строка 0
+            100, 255, 30, 220, // строка 1
+            0, 255, 128, 64, // строка 2
+            255, 10, 200, 0, // строка 3
+        ];
+        let cb = [0, 255, 128, 37];
+        let cr = [255, 0, 200, 220];
+
+        let expected: [u8; 64] = [
+            0xB1, 0xD0, 0x1C, 0xFF, 0xFF, 0xFF, 0xE6, 0xFF, 0x4D, 0x2F, 0xE1, 0xFF, 0xCD, 0xAF,
+            0x61, 0xFF, //
+            0xFF, 0xFF, 0x82, 0xFF, 0xB1, 0xD0, 0x1C, 0xFF, 0x6B, 0x4D, 0xFF, 0xFF, 0x29, 0x0B,
+            0xBD, 0xFF, //
+            0xFF, 0xCD, 0x00, 0xFF, 0x63, 0xCB, 0xFF, 0xFF, 0xFF, 0xFF, 0xDF, 0xFF, 0xFF, 0xFF,
+            0x9F, 0xFF, //
+            0x63, 0xCB, 0xFF, 0xFF, 0xFF, 0xD7, 0x0A, 0xFF, 0x48, 0xA5, 0x26, 0xFF, 0xFF, 0xFF,
+            0x5F, 0xFF,
+        ];
+
+        let got = frame(&luma, &cb, &cr, 4, 4).to_rgba();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn to_rgba_in_gamut_pixels_are_unchanged() {
+        // Нейтральный кадр (y=u=v=128) — серый, упаковка не меняет результат.
+        let got = frame(&[128; 16], &[128; 4], &[128; 4], 4, 4).to_rgba();
+        assert!(got.chunks(4).all(|px| px == [128, 128, 128, 255]));
+    }
+}
+
