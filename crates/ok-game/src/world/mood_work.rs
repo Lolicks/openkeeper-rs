@@ -171,6 +171,19 @@ impl World {
         self.fast_math = JavaRandom::new(seed);
     }
 
+    /// Засев `Utils.getRandom()` (в Java — статический `Utils.RANDOM`,
+    /// засеянный временем).
+    pub fn set_utils_random_seed(&mut self, seed: i64) {
+        self.utils_random = JavaRandom::new(seed);
+    }
+
+    /// Засев собственного `Random` `CreatureTorturingSystem` (в Java
+    /// пакетный конструктор принимает генератор — им паритетный шаблон
+    /// и выравнивает последовательность).
+    pub fn set_torture_random_seed(&mut self, seed: i64) {
+        self.torture_random = JavaRandom::new(seed);
+    }
+
     /// Пропустить `count` бросков `nextInt(4)` генератора мира. Только
     /// для parity-шаблонов: в Java `Utils.getRandom()` и
     /// `FastMath.rand` — РАЗНЫЕ генераторы, засеваемые харнессом в

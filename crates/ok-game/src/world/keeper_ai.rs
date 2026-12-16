@@ -461,7 +461,13 @@ impl World {
 
     /// Порт `KeeperAiSystem.processTick` (без Battles/Invasions/
     /// Creatures/Traps — отдельными кусками).
-    pub(super) fn tick_keeper_ai(&mut self, kwd: &KwdFile, rng: &mut JavaRandom) {
+    pub(super) fn tick_keeper_ai(&mut self, kwd: &KwdFile) {
+        // Броски ИИ хранителей в Java идут через статический
+        // `Utils.getRandom()` (`KeeperAiSystem.java:415-1365`,
+        // `KeeperAiCreatures.java:480-565`) — отдельный поток `utils_random`,
+        // не `FastMath.rand` и не `room_rng` такта. Генератор вынимается
+        // из мира на время такта, чтобы не занимать заём `self`.
+        let mut rng = std::mem::replace(&mut self.utils_random, JavaRandom::new(0));
         self.ai_apply_changes();
         let tps = self.logic_ticks_per_second();
         let player_ids: Vec<u8> = self.keeper_ai.keys().copied().collect();
@@ -477,9 +483,10 @@ impl World {
                 continue;
             };
             let ai = self.keeper_ai_attrs[&player_id].clone();
-            self.process_keeper(kwd, player_id, &ai, &mut state, tps, rng);
+            self.process_keeper(kwd, player_id, &ai, &mut state, tps, &mut rng);
             self.keeper_ai.insert(player_id, state);
         }
+        self.utils_random = rng;
     }
 
     fn process_keeper(
@@ -521,7 +528,7 @@ impl World {
             }
         }
         self.ask_for_rooms(kwd, player_id, state, tps_i);
-        self.ai_answer_moods(kwd, player_id, ai);
+        self.ai_answer_moods(kwd, player_id, ai, rng);
 
         // Взгляд на атаку занимает весь ход при ответе.
         if state.attack_look_ticks > 0 {
@@ -2804,12 +2811,10 @@ mod tests {
     #[test]
     fn ai_tags_and_digs_path_toward_site() {
         let (kwd, mut world) = fixture();
-        let mut rng = JavaRandom::new(11);
-        for tick in 0..40 {
-            world.tick_keeper_ai(&kwd, &mut rng);
-            let _ = tick;
-            let tagged = (6..14u16).any(|x| world.is_selected(x, 3, 4));
-            let _ = tagged;
+        // Броски ИИ теперь из `utils_random`; этот тест настраивает его посевом.
+        world.set_utils_random_seed(11);
+        for _tick in 0..40 {
+            world.tick_keeper_ai(&kwd);
         }
         let state = &world.keeper_ai[&4];
         // ИИ выбрал комнату из порядка строительства и работает над ней:

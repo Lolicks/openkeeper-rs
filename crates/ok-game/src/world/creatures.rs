@@ -861,6 +861,13 @@ pub struct WorldCreature {
     /// своих существ. Поля — `pub`, как соседние `party_id`/`is_leader`:
     /// `triggers_logic` живёт в корне крейта и читает их напрямую.
     pub hero_party_id: i32,
+    /// Индекс члена в `hero_party_members` вещи партии (порядок вставки
+    /// `SequencedMap`, `PartyController.java:48,57-60`): им определяется
+    /// порядок преемственности лидера. `0` у существ не из вещи партии.
+    pub(super) hero_party_member_index: u8,
+    /// Флаг `FOLLOWER` вещи члена партии: без него существо не наследует
+    /// лидерство (`PartyController.java:163`), как бы близко ни стоял.
+    pub(super) hero_follower: bool,
     /// `Thing.HeroParty.Objective` существа (сырое значение; `0` — `NONE`).
     pub hero_objective_kind: u8,
     /// Цель задачи героя: id action point для `SEND_TO_ACTION_POINT`,
@@ -1581,6 +1588,10 @@ struct Placed {
     /// `ReturnToHeroLair` из флага `RETURN_TO_HERO_LAIR` вещи `GoodCreature`;
     /// у прочих типов вещи — `false`.
     return_to_hero_lair: bool,
+    /// `SpawnType.DROP` вещи (`ACT_AS_DROPPED` без `START_AS_DYING`,
+    /// `CreaturesController.java:259`): у прочих типов и у павших —
+    /// `PLACE`.
+    dropped: bool,
     /// `CreatureComponent.tool` из флага `I_AM_A_TOOL` вещи `GoodCreature`
     /// (`flags2` вещи); у прочих типов вещи — `false`.
     tool: bool,
@@ -1600,6 +1611,7 @@ impl World {
                 owner,
                 corpse,
                 dies_instantly,
+                dropped,
                 hero_party_id,
                 hero_objective_kind,
                 hero_objective_target,
@@ -1612,6 +1624,10 @@ impl World {
                     GOOD_PLAYER_ID as u8,
                     false,
                     t.flags2 & thing_creature_flag2::DIES_INSTANTLY != 0,
+                    // `spawnType`: `ACT_AS_DROPPED` без `START_AS_DYING`
+                    // — `DROP` (`CreaturesController.java:259`).
+                    t.base.flags & thing_creature_flag::ACT_AS_DROPPED != 0
+                        && t.base.flags & thing_creature_flag::START_AS_DYING == 0,
                     // Одиночный герой из Things к партии не принадлежит;
                     // вид и цель задачи сохраняются (`Objective` в Java).
                     0,
@@ -1624,12 +1640,35 @@ impl World {
                     // `I_AM_A_TOOL` становится Hero Toolbox существом.
                     t.flags2 & thing_creature_flag2::I_AM_A_TOOL != 0,
                 ),
-                Thing::NeutralCreature(t) => {
-                    (1, *t, NEUTRAL_PLAYER_ID, false, false, 0, 0, 0, false, false)
-                }
-                Thing::KeeperCreature(t) if self.players.contains(&t.player_id) => {
-                    (2, t.base, t.player_id, false, false, 0, 0, 0, false, false)
-                }
+                Thing::NeutralCreature(t) => (
+                    1,
+                    *t,
+                    NEUTRAL_PLAYER_ID,
+                    false,
+                    false,
+                    // Тот же расчёт `spawnType` (у NeutralCreature он есть).
+                    t.flags & thing_creature_flag::ACT_AS_DROPPED != 0
+                        && t.flags & thing_creature_flag::START_AS_DYING == 0,
+                    0,
+                    0,
+                    0,
+                    false,
+                    false,
+                ),
+                Thing::KeeperCreature(t) if self.players.contains(&t.player_id) => (
+                    2,
+                    t.base,
+                    t.player_id,
+                    false,
+                    false,
+                    t.base.flags & thing_creature_flag::ACT_AS_DROPPED != 0
+                        && t.base.flags & thing_creature_flag::START_AS_DYING == 0,
+                    0,
+                    0,
+                    0,
+                    false,
+                    false,
+                ),
                 Thing::DeadBody(t) if self.players.contains(&t.player_id) => (
                     3,
                     CreatureThing {
@@ -1642,6 +1681,8 @@ impl World {
                     },
                     t.player_id,
                     true,
+                    false,
+                    // Труп без флагов — всегда `PLACE`.
                     false,
                     0,
                     0,
@@ -1656,6 +1697,7 @@ impl World {
                 owner,
                 corpse,
                 dies_instantly,
+                dropped,
                 hero_party_id,
                 hero_objective_kind,
                 hero_objective_target,
@@ -1668,6 +1710,7 @@ impl World {
             owner,
             corpse,
             dies_instantly,
+            dropped,
             hero_party_id,
             hero_objective_kind,
             hero_objective_target,
@@ -1702,7 +1745,7 @@ impl World {
             // `Peaceful` получают только расставленные в редакторе существа
             // без `WILL_FIGHT`; спавн из Graveyard его не добавляет.
             let peaceful = !corpse && base.flags & thing_creature_flag::WILL_FIGHT == 0;
-            self.push_creature(
+            let id = self.push_creature(
                 kwd,
                 def,
                 &base,
@@ -1721,6 +1764,11 @@ impl World {
                 return_to_hero_lair,
                 tool,
             );
+            if dropped {
+                // `SpawnType.DROP`: чужая Тюрьма/Пыточная по месту вещи
+                // (`getCreatureStateByMapLocation`).
+                self.apply_creature_drop_state(kwd, id);
+            }
         }
     }
 
@@ -1819,6 +1867,8 @@ impl World {
                 party_id: None,
                 is_leader: false,
                 hero_party_id,
+                hero_party_member_index: 0,
+                hero_follower: false,
                 hero_objective_kind,
                 hero_objective_target,
                 waypoint_step: None,
@@ -1997,8 +2047,9 @@ impl World {
         // спавна; сдвиг на `PORTAL_ENTRANCE` применит завершение входа),
         // `CONJURE` — без `CreatureAi` и с `CreatureFall(CONJURED)` на
         // высоте `DROP_HEIGHT` (`Position` в :395), `PLACE`/`DROP` авто-
-        // мат здесь не получают (`PLACE` = `IDLE` в Java; `DROP` =
-        // состояние по месту, в порту его спавну не несёт).
+        // мат здесь не получают (`PLACE` = `IDLE` в Java; `DROP` —
+        // состояние по месту: чужая Тюрьма/Пыточная, порт —
+        // `apply_creature_drop_state`).
         match kind {
             SpawnKind::Entrance => {
                 let creature = &mut self.creatures[id.0];
@@ -2014,7 +2065,13 @@ impl World {
                 });
                 creature.falling = true;
             }
-            SpawnKind::Place | SpawnKind::Drop => {}
+            SpawnKind::Place => {}
+            SpawnKind::Drop => {
+                // `getCreatureStateByMapLocation` (:524-553): чужая
+                // Тюрьма (клетка) или Пыточная (свободное устройство)
+                // помечает по месту спавна.
+                self.apply_creature_drop_state(kwd, id);
+            }
         }
         Some(id)
     }
@@ -3455,6 +3512,8 @@ impl World {
             party_id: None,
             is_leader: false,
             hero_party_id: 0,
+            hero_party_member_index: 0,
+            hero_follower: false,
             hero_objective_kind: 0,
             hero_objective_target: 0,
             waypoint_step: None,

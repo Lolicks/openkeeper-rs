@@ -21,8 +21,7 @@
 //! этому в Java нет: враг, просто вошедший в Пыточную, не становится
 //! жертвой — жертвой его делает сброс рукой (`tortureOrImprisonment`,
 //! флаг `tortured` из пути сброса) либо спавн с `SpawnType.DROP`
-//! (`getCreatureStateByMapLocation`); последнего в порту нет (см.
-//! `store_hand_dropped_victim`).
+//! (`getCreatureStateByMapLocation`, порт — `apply_creature_drop_state`).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -43,7 +42,7 @@ use super::{World, WorldCreatureId, WorldObjectId};
 mod tests {
     use super::*;
     use ok_assets::kwd::catalog::{room_flag, Room};
-    use ok_assets::kwd::creatures::{job_type, CreatureAttributes, JobPreference};
+    use ok_assets::kwd::creatures::{creature_flag, job_type, CreatureAttributes, JobPreference};
     use ok_assets::kwd::terrain::{terrain_flag, Terrain};
     use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
     use ok_assets::kwd::variables::{MiscVariable, Variables};
@@ -229,6 +228,152 @@ mod tests {
         assert_eq!(world.creatures[victim.0].owner_id, OWNER);
         assert!(!world.creatures[victim.0].tortured);
         assert!(world.creatures[victim.0].tortured_info.is_none());
+    }
+
+    /// Спавн `SpawnType.DROP` на чужой Пыточной (`getCreatureStateByMapLocation`)
+    /// становится жертвой сразу — флаг, устройство, контроль; обращение —
+    /// как у сброшенной рукой (аудит п.4).
+    #[test]
+    fn drop_spawn_on_foreign_chamber_becomes_victim() {
+        let (kwd, mut world) = fixture();
+        let victim = world
+            .spawn_creature(&kwd, 2, ENEMY, [2.0, 2.0], 1, crate::world::SpawnKind::Drop)
+            .expect("spawn");
+        assert!(world.creatures[victim.0].tortured);
+        assert!(world.creatures[victim.0].tortured_info.is_some());
+        assert_eq!(world.creatures[victim.0].control_id, OWNER);
+
+        // Обращение как у сброшенной рукой: 1, 2 — ещё враг; 3 — свой.
+        world.tick_torturing(&kwd, 1.0 / 30.0);
+        assert_eq!(world.creatures[victim.0].owner_id, ENEMY);
+        world.game_time = 1.1;
+        world.tick_torturing(&kwd, 1.0 / 30.0);
+        world.game_time = 2.2;
+        world.tick_torturing(&kwd, 1.0 / 30.0);
+        world.game_time = 3.3;
+        world.tick_torturing(&kwd, 1.0 / 30.0);
+        assert_eq!(world.creatures[victim.0].owner_id, OWNER);
+        assert!(!world.creatures[victim.0].tortured);
+    }
+
+    /// Спавн `DROP` на своей земле ничего не помечает (`getOwnerId() ==
+    /// ownerId` в Java) — жертвой делает только чужая Пыточная.
+    #[test]
+    fn drop_spawn_on_own_chamber_stays_idle() {
+        let (kwd, mut world) = fixture();
+        let id = world
+            .spawn_creature(&kwd, 3, OWNER, [2.0, 2.0], 1, crate::world::SpawnKind::Drop)
+            .expect("spawn");
+        assert!(!world.creatures[id.0].tortured);
+        assert!(world.creatures[id.0].tortured_info.is_none());
+    }
+
+    /// Загрузка вещи с `ACT_AS_DROPPED` (без `START_AS_DYING`) — `DROP`:
+    /// существо на чужой Пыточной уже жертвой при загрузке уровня;
+    /// с `START_AS_DYING` — `PLACE` (умирающее), метки нет.
+    #[test]
+    fn dropped_thing_marks_at_load() {
+        let (mut kwd, _) = fixture_with(8, false, 3.0);
+        let Thing::KeeperCreature(t) = &mut kwd.things.as_mut().expect("things")[0] else {
+            panic!("первая вещь — KeeperCreature");
+        };
+        t.base.flags |= thing_creature_flag::ACT_AS_DROPPED;
+        let world = World::new(&kwd, &[OWNER, ENEMY]).expect("world");
+        assert!(world.creatures[0].tortured);
+        assert!(world.creatures[0].tortured_info.is_some());
+        assert_eq!(world.creatures[0].control_id, OWNER);
+
+        // `START_AS_DYING` — `PLACE`: умирающее, метки жертвы нет.
+        let Thing::KeeperCreature(t) = &mut kwd.things.as_mut().expect("things")[0] else {
+            panic!("первая вещь — KeeperCreature");
+        };
+        t.base.flags |= thing_creature_flag::START_AS_DYING;
+        let world = World::new(&kwd, &[OWNER, ENEMY]).expect("world");
+        assert_eq!(
+            world.creatures[0].condition,
+            super::super::CreatureCondition::Unconscious
+        );
+        assert!(!world.creatures[0].tortured);
+        assert!(world.creatures[0].tortured_info.is_none());
+    }
+
+    /// Смерть при конверсии — бросок статического `Utils.getRandom()`
+    /// (`CreatureTorturingSystem.java:155`) — свой поток мира, не
+    /// `FastMath.rand`. Шанс 61: сид 1 даёт 85 ≥ 61 — обращение; если
+    /// бы бросок шёл из fast_math (сид 0, первый бросок 60 < 61),
+    /// жертва умерла бы. После такта в потоке ровно один расход
+    /// (второй бросок `Random(1)` — 88), fast_math не тронут (60).
+    #[test]
+    fn conversion_death_rolls_utils_random_stream() {
+        let (mut kwd, mut world) = fixture_with(8, false, 3.0);
+        kwd.vars
+            .variables
+            .get_mut(&MiscType::TortureChanceOfDyingWhenConverted.value())
+            .expect("chance variable")
+            .value = 61.0;
+        let victim = WorldCreatureId(0);
+        drop_flag(&mut world, victim);
+        world.set_utils_random_seed(1);
+        // Секунды пыток: 1, 2 — ещё враг; 3 — бросок смерти.
+        world.tick_torturing(&kwd, 1.0 / 30.0);
+        world.game_time = 1.1;
+        world.tick_torturing(&kwd, 1.0 / 30.0);
+        world.game_time = 2.2;
+        world.tick_torturing(&kwd, 1.0 / 30.0);
+        world.game_time = 3.3;
+        world.tick_torturing(&kwd, 1.0 / 30.0);
+        assert_eq!(world.creatures[victim.0].owner_id, OWNER);
+        assert_eq!(world.utils_random.next_int(100), 88);
+        assert_eq!(world.fast_math.next_int(100), 60);
+    }
+
+    /// Смерть по броску utils_random (сид 2: 8 < 61) и рассказ тайны —
+    /// поток `Random` системы (сид 0, `nextInt(4) = 2` → не ROOM);
+    /// fast_math после смерти не тронут (первый бросок 60). Порядок
+    /// потребления — эталонная последовательность выборов (аудит п.3).
+    #[test]
+    fn torture_death_reveal_rolls_system_stream() {
+        let (mut kwd, _) = fixture_with(8, false, 3.0);
+        // Труп остаётся (`GENERATE_DEAD_BODY`): без него жертву удаляют
+        // целиком — в Java `CreatureComponent == null`, рассказа нет.
+        kwd.creatures
+            .as_mut()
+            .and_then(|defs| defs.get_mut(&2i16))
+            .expect("creature 2")
+            .flags |= creature_flag::GENERATE_DEAD_BODY;
+        kwd.vars
+            .variables
+            .get_mut(&MiscType::TortureChanceOfDyingWhenConverted.value())
+            .expect("chance variable")
+            .value = 61.0;
+        let mut world = World::new(&kwd, &[OWNER, ENEMY]).expect("world");
+        let victim = WorldCreatureId(0);
+        drop_flag(&mut world, victim);
+        world.set_utils_random_seed(2);
+        world.set_torture_random_seed(0);
+        world.tick_torturing(&kwd, 1.0 / 30.0); // посадка
+        world.game_time = 1.1;
+        world.tick_torturing(&kwd, 1.0 / 30.0); // секунда 1
+        world.game_time = 2.2;
+        world.tick_torturing(&kwd, 1.0 / 30.0); // секунда 2
+        world.game_time = 3.3;
+        world.tick_torturing(&kwd, 1.0 / 30.0); // 8 < 61 — урон вместо обращения
+        assert_eq!(world.creatures[victim.0].damage(), Some(100));
+        // Урон убивает — такт здоровья ставит Dead.
+        world.tick_health(&kwd, 3.3, 1.0 / 30.0);
+        assert_eq!(
+            world.creatures[victim.0].condition,
+            super::super::CreatureCondition::Dead
+        );
+        // Рассказ тайны мёртвой жертвы — из потока системы.
+        world.tick_torturing(&kwd, 1.0 / 30.0);
+        let told = &world.keeper_info[&(OWNER, ENEMY)].told;
+        assert!(told.contains(&INFO_ANY));
+        assert!(!told.contains(&INFO_ROOM));
+        // Ровно один расход: второй бросок Random(0) по (4) — 3.
+        assert_eq!(world.torture_random.next_int(4), 3);
+        // fast_math не расходован: первый бросок Random(0) — 60.
+        assert_eq!(world.fast_math.next_int(100), 60);
     }
 
     /// Шок электростула (`isShockDue`): первый при посадке, затем каждые
@@ -1037,6 +1182,51 @@ impl World {
         true
     }
 
+    /// Порт `CreaturesController.getCreatureStateByMapLocation`
+    /// (`CreaturesController.java:524-553`) для спавна `SpawnType.DROP`
+    /// (вещь с `ACT_AS_DROPPED` без `START_AS_DYING`, `:259`): появившееся
+    /// на тайле чужой комнаты существо Тюрьма (на клетке) заключает,
+    /// Пыточная (со свободным устройством) садит жертвой; на своей земле
+    /// и без контроля комнаты — обычный `IDLE` (аудит п.4): жертвой
+    /// существо делает сам факт нахождения на тайле Пыточной при
+    /// спавне, без сброса рукой.
+    pub(super) fn apply_creature_drop_state(&mut self, kwd: &KwdFile, dropped: WorldCreatureId) {
+        let owner_id = self.creatures[dropped.0].owner_id;
+        let Some(tile) = position_tile(self.creatures[dropped.0].pose.position) else {
+            return;
+        };
+        let Some(room_index) = self
+            .tile(tile.0, tile.1)
+            .and_then(|map_tile| map_tile.room_id)
+        else {
+            return;
+        };
+        let Some(room) = self.rooms.get(room_index as usize) else {
+            return;
+        };
+        // Чужая комната (`room.getOwnerId() != ownerId`); разрушенная —
+        // устройств и клеток уже нет.
+        let foreign = !room.destroyed && room.owner_id != owner_id;
+        // Порядок Java: сначала Тюрьма — только тайлы клеток
+        // (`isCageTile` = `insideCoordinates`).
+        let prison_cage = foreign
+            && Self::is_prison_room(kwd, room)
+            && room.inside_coordinates().contains(&tile);
+        let torture = foreign && Self::is_torture_room(kwd, room);
+        if !foreign {
+            return;
+        }
+        if prison_cage {
+            self.store_prisoner(kwd, room_index, dropped, tile);
+        } else if torture {
+            // Без свободного устройства `store_victim` возвращает `None`
+            // и флаг не ставит — существо остаётся `IDLE`, как в Java
+            // при `addItem == null` (`CreatureTortured`-компонент
+            // не создаётся).
+            self.store_victim(kwd, room_index, dropped, tile);
+        }
+    }
+
     /// Порт `CreatureTorturingSystem.processTick`.
     pub(super) fn tick_torturing(&mut self, kwd: &KwdFile, _tpf: f32) {
         let interval = torture_interval(i32::from(self.logic_ticks_per_second()));
@@ -1047,11 +1237,8 @@ impl World {
         // Новые жертвы — только сброшенные рукой (`tortureOrImprisonment`:
         // путь сброса ставит флаг `tortured`), свои и чужие, кроме
         // своего беса. Враг, просто вошедший в Пыточную, жертвой не
-        // становится. БЛОКЕР: спавн `SpawnType.DROP` на чужой Пыточной
-        // (`getCreatureStateByMapLocation`) в порту не помечается —
-        // `spawn_creature` в `creatures.rs` чужой файл, флаг там не
-        // поставить; такие жертвы появятся, когда спавн начнёт его
-        // ставить (или появится поле времени спавна).
+        // становится. Спавн `SpawnType.DROP` (вещь с `ACT_AS_DROPPED`)
+        // помечается сразу при появлении — `apply_creature_drop_state`.
         let newcomers: Vec<(WorldCreatureId, u32, Point)> = self
             .creatures
             .iter()
@@ -1175,7 +1362,10 @@ impl World {
             let time_to_convert =
                 f64::from(self.creatures[victim.0].torture_time_to_convert);
             if !own && info.time_tortured + 1.0 >= time_to_convert {
-                if (self.fast_math.next_int(100) as i32) < chance_dying {
+                // Смерть вместо обращения — статический `Utils.getRandom()`
+                // (`CreatureTorturingSystem.java:155`), не `FastMath.rand` и
+                // не собственный `Random` системы.
+                if (self.utils_random.next_int(100) as i32) < chance_dying {
                     // Смерть вместо обращения; пытка начинается заново.
                     if let Some(health) = self.creatures[victim.0].health {
                         self.set_damage(victim, health.current);
@@ -1251,7 +1441,9 @@ impl World {
         let entry = self.keeper_info.entry((player, victim_owner)).or_default();
         let mut info: Vec<i32> = base.iter().copied().filter(|item| !entry.told.contains(item)).collect();
         info.push(INFO_ROOM);
-        let item = info[self.fast_math.next_int(info.len() as u32) as usize];
+        // Выбор тайны — собственный `Random random` системы
+        // (`CreatureTorturingSystem.java:309`), не общий статический.
+        let item = info[self.torture_random.next_int(info.len() as u32) as usize];
         if item != INFO_ROOM {
             entry.told.insert(item);
             return;
