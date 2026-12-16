@@ -26,7 +26,11 @@
 //! (`onDungeonBreached`/`onEnemyBreached`, `PlayerTriggerControl.java:93-126`).
 //!
 //! Такт идёт как `GameController.processTick`: уровень, Party, Creature,
-//! Object, Door, ActionPoint, игроки. Авторский `playerId == 0` везде, где
+//! Object, Door, ActionPoint, игроки. У Party/AP/игроковых контролов порядок
+//! — регистрация (Java `SafeArrayList`), у Creature/Object/Door — итерация
+//! Java `HashMap` по `triggerId` (`AbstractThingTriggerLogicController`
+//! через `thingTriggers.values()`; воспроизводится
+//! `java_hashmap_iteration_order`). Авторский `playerId == 0` везде, где
 //! Java зовёт `getPlayer/getPlayerController`, означает KEEPER1
 //! (`TriggerControl.java:370-384`); `PLAYER_KILLED` с 0 — «кем угодно».
 //!
@@ -42,7 +46,9 @@
 //! (`FLASH_BUTTON`, `FOLLOW_CAMERA_PATH`, `ZOOM_TO*`, `ROTATE_*`,
 //! `DISPLAY_OBJECTIVE`, `SET_WIDESCREEN_MODE`), а также пустые в
 //! Java `ALTER_SPEED`/`REMOVE_FROM_MAP`/`SET_SLAPS_LIMIT`/`COLLAPSE_HERO_GATE`.
-//! Остальные — явные TODO с точной строкой Java.
+//! Действия-заглушки Java (`SET_MUSIC_LEVEL`, `SET_CREATURE_MOODS`,
+//! `SET_SYSTEM_MESSAGES`, `SET_TIMER_SPEECH`) молчат; остальной catch-all —
+//! WARNING Java (`TriggerControl.java:351-354`).
 //!
 //! Состояние мира читается в `TriggerSnapshot` один раз за такт, поэтому
 //! движок не держит ссылку на мир во время выполнения действий.
@@ -758,6 +764,8 @@ pub struct TriggerControl {
     root: usize,
     /// Порт `TriggerControl.trigger`.
     trigger: usize,
+    /// `triggerId`, из которого построено дерево (`TriggerLoader.load`).
+    root_trigger_id: u16,
     /// `None` для уровня, `Some(id)` для `PlayerTriggerControl`.
     player_id: Option<u8>,
     /// `AbstractThingTriggerControl.instanceControl`; `None` — уровень/игрок.
@@ -778,6 +786,7 @@ impl TriggerControl {
             nodes: vec![Node::root()],
             root: 0,
             trigger: 0,
+            root_trigger_id: trigger_id,
             player_id,
             instance: None,
         };
@@ -1793,23 +1802,43 @@ impl TriggerControl {
                 // `ICreatureEntrance.getEntranceCoordinate`: у Портала
                 // (`ThreeByThreeController`) это `roomInstance.getCenter()`
                 // (только у Сердца FiveByFiveRotated берёт матричный старт).
+                // Индекс комнаты сохраняется: он нужен `room.onSpawn`
+                // (`note_scripted_spawn`), а не только центр.
                 let entrance = world
                     .rooms
                     .iter()
-                    .filter(|room| {
-                        !room.destroyed && room.owner_id == player_id && room.room_id == ROOM_PORTAL_ID
+                    .enumerate()
+                    .filter(|(_, room)| {
+                        !room.destroyed && room.owner_id == player_id
+                            && room.room_id == ROOM_PORTAL_ID
                     })
-                    .find_map(|room| room.center());
-                if let Some((x, y)) = entrance {
-                    // `PlayerTriggerControl.java:358`: `SpawnType.ENTRANCE`.
-                    world.spawn_creature(
+                    .find_map(|(index, room)| {
+                        room.center().map(|center| (index as u32, center))
+                    });
+                let Some((room_index, (x, y))) = entrance else {
+                    // `PlayerTriggerControl.java:352-354`: комнат-порталов
+                    // у игрока нет — WARNING и выход.
+                    log::warn!("Generate creature triggered but no entrances found!");
+                    return;
+                };
+                // `PlayerTriggerControl.java:358`: `SpawnType.ENTRANCE`.
+                if world
+                    .spawn_creature(
                         kwd,
                         creature_id,
                         player_id,
                         [x as f32, y as f32],
                         level,
                         SpawnKind::Entrance,
-                    );
+                    )
+                    .is_some()
+                {
+                    // `PlayerTriggerControl.java:359-361` +
+                    // `ThreeByThreeController.onSpawn` (:80-84):
+                    // «Scripted arrivals count toward the cadence without
+                    // restarting the generation clock» — счётчик растёт,
+                    // часы портала не сбрасываются.
+                    world.note_scripted_spawn(room_index);
                 }
             }
             // `TriggerControl.java:279-286`: без action point Java не спавнит
@@ -2156,17 +2185,48 @@ impl TriggerControl {
             action_type::SET_SLAPS_LIMIT => {
                 let _ = data_u32(&data, "value");
             }
+            // `TriggerControl.java:313-315`: `SET_MUSIC_LEVEL` пуст
+            // («Not implemented in the reference DKII executable either»).
+            action_type::SET_MUSIC_LEVEL => {}
+            // `TriggerControl.java:323-335, 344-349`: TODO-ветки читают
+            // `available` без эффекта — паритет.
+            action_type::SET_CREATURE_MOODS
+            | action_type::SET_SYSTEM_MESSAGES
+            | action_type::SET_TIMER_SPEECH => {
+                let _ = data_u32(&data, "available");
+            }
+            // `TriggerControl.java:351-354`: прочие действия (`CREATE_PORTAL_GEM`,
+            // `SEND_TO_AP`, `INFORMATION`, `WIN_SUBOBJECTIVE`,
+            // `LOSE_SUBOBJECTIVE`, `FORCE_FIRST_PERSON`) попадают в `default`
+            // с WARNING — здесь тот же журнал.
             other => {
-                // TODO(Java TriggerControl.java:202-354,
-                // PlayerTriggerControl.java:339-511,
-                // CreatureTriggerControl.java:152-239): прочие действия
-                // (`SEND_TO_AP`, `INFORMATION`, `SET_MUSIC_LEVEL`, ...)
-                // в Java пустые или требуют подсистем, которых в офлайн-
-                // `World` нет.
+                log::warn!("Trigger Action not supported!");
                 let _ = (other, trigger_id);
             }
         }
     }
+}
+
+/// Порядок итерации `java.util.HashMap<Integer, _>` (OpenJDK) по ключам в
+/// порядке вставки. Ключи — `triggerId`: хэш `Integer` — само значение
+/// (`key ^ (key >>> 16)` — для id < 65536 это тот же ключ), бакет —
+/// `hash & (tableLen - 1)`; ёмкость таблицы — степень двойки от 16
+/// (`DEFAULT_INITIAL_CAPACITY`), растёт при `size > capacity * 3 / 4`;
+/// внутри бакета — порядок вставки (списки при resize порядок сохраняют).
+/// Возвращает индексы входного среза в порядке итерации.
+///
+/// Treeify (≥8 ключей в одном бакете при таблице ≥64) не воспроизводится:
+/// бакеты такого размера на реальных KWD-триггерах не встречаются.
+fn java_hashmap_iteration_order(keys: &[u16]) -> Vec<usize> {
+    let mut table_len = 16usize;
+    while keys.len() > table_len * 3 / 4 {
+        table_len *= 2;
+    }
+    let mask = (table_len - 1) as u32;
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    // Устойчивая сортировка сохраняет порядок вставки внутри бакета.
+    order.sort_by_key(|&position| (u32::from(keys[position]) & mask, position));
+    order
 }
 
 /// `setTypeAvailable(type, available)` у Java-контроллеров доступности:
@@ -2422,10 +2482,44 @@ impl TriggerSystem {
             TriggerInstanceKind::Door,
             TriggerInstanceKind::ActionPoint,
         ] {
-            for control in &mut self.instance_controls {
-                if control.instance.is_some_and(|instance| instance.kind() == kind) {
-                    control.update(state, game_time, &snapshot, kwd, world, events);
-                }
+            // У Party/AP/игроковых контролов Java итерирует `SafeArrayList`
+            // в порядке регистрации; у Creature/Object/Door —
+            // `thingTriggers.values()` (`AbstractThingTriggerLogicController`),
+            // то есть итерацию `HashMap` по `triggerId` — её порядок здесь
+            // воспроизводится (`java_hashmap_iteration_order`).
+            let mut kind_controls: Vec<usize> = self
+                .instance_controls
+                .iter()
+                .enumerate()
+                .filter(|(_, control)| {
+                    control.instance.is_some_and(|instance| instance.kind() == kind)
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if matches!(
+                kind,
+                TriggerInstanceKind::Creature
+                    | TriggerInstanceKind::Object
+                    | TriggerInstanceKind::Door
+            ) {
+                let trigger_ids: Vec<u16> = kind_controls
+                    .iter()
+                    .map(|&index| self.instance_controls[index].root_trigger_id)
+                    .collect();
+                kind_controls = java_hashmap_iteration_order(&trigger_ids)
+                    .into_iter()
+                    .map(|position| kind_controls[position])
+                    .collect();
+            }
+            for &index in &kind_controls {
+                self.instance_controls[index].update(
+                    state,
+                    game_time,
+                    &snapshot,
+                    kwd,
+                    world,
+                    events,
+                );
             }
         }
         for control in &mut self.player_controls {
@@ -2719,6 +2813,8 @@ impl TriggerSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::OnceLock;
+
     use ok_assets::kwd::terrain::{terrain_flag, Terrain};
     use ok_assets::kwd::triggers::{TriggerAction, TriggerCommon, TriggerGeneric};
     use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
@@ -5604,5 +5700,186 @@ mod tests {
             &[("roomId", 0), ("value", 16_777_216)],
             &snapshot,
         ));
+    }
+
+    // --- OD-3 PR-3: порядок обхода, скриптовый спавн и WARNING неперенесённых действий ---
+
+    /// Порядок итерации `HashMap` OpenJDK для `Integer`-ключей
+    /// (`java_hashmap_iteration_order`).
+    #[test]
+    fn java_hashmap_order_matches_openjdk_buckets() {
+        // n = 16 (3 ≤ 12), бакет = id & 15: 3 → 3, 5 → 5, 10 → 10.
+        assert_eq!(java_hashmap_iteration_order(&[5, 3, 10]), vec![1, 0, 2]);
+        // Коллизия сохраняет порядок вставки: 2, 18, 34 → бакет 2.
+        assert_eq!(java_hashmap_iteration_order(&[2, 18, 34]), vec![0, 1, 2]);
+        // 13-й ключ вызывает resize до 32 (порог 12): бакет = id & 31.
+        let keys: Vec<u16> = (1..=13).collect();
+        let expected: Vec<usize> = (0..13).collect();
+        assert_eq!(java_hashmap_iteration_order(&keys), expected);
+        // Сценарий F6: 21 попадает в бакет 5 (21 & 15 == 5).
+        assert_eq!(java_hashmap_iteration_order(&[9, 5, 21]), vec![1, 2, 0]);
+    }
+
+    /// F6: триггеры существ (`Thing.KeeperCreature`) идут в такте в порядке
+    /// итерации Java `HashMap` по `triggerId` (`AbstractThingTriggerLogicController`
+    /// через `thingTriggers.values()`), а не в файловом порядке регистрации.
+    #[test]
+    fn creature_triggers_tick_in_java_hashmap_order() {
+        use ok_assets::kwd::creatures::{CreatureAttributes, Creature};
+        use ok_assets::kwd::things::{CreatureThing, KeeperCreature, Thing};
+
+        let def = Creature {
+            creature_id: 1,
+            attributes: CreatureAttributes {
+                width: 0.75,
+                hp: 100,
+                speed: 2.0,
+                ..CreatureAttributes::default()
+            },
+            ..Creature::default()
+        };
+        let thing = |trigger_id: u16| {
+            Thing::KeeperCreature(KeeperCreature {
+                base: CreatureThing {
+                    creature_id: 1,
+                    pos_x: 0,
+                    pos_y: 0,
+                    level: 1,
+                    initial_health: 100,
+                    trigger_id,
+                    ..CreatureThing::default()
+                },
+                player_id: 3,
+                ..KeeperCreature::default()
+            })
+        };
+        // Регистрация (порядок вещей в файле): triggerId 9, 5, 21.
+        let mut kwd = level_kwd(
+            vec![
+                always_active(9, 1, 0, 10),
+                text_action(10, 0, 91),
+                always_active(5, 1, 0, 6),
+                text_action(6, 0, 55),
+                always_active(21, 1, 0, 22),
+                text_action(22, 0, 211),
+            ],
+            0,
+        );
+        kwd.creatures = Some([(1, def)].into_iter().collect());
+        kwd.things = Some(vec![thing(9), thing(5), thing(21)]);
+
+        let mut system = TriggerSystem::new();
+        run_player(&mut system, &kwd, 2);
+        let texts: Vec<u32> = system
+            .events()
+            .iter()
+            .filter_map(|event| match event {
+                TriggerEvent::DisplayTextString { text_id, .. } => Some(*text_id),
+                _ => None,
+            })
+            .collect();
+        // Java: бакеты `HashMap` (id & 15) — 5 и 21 в одном бакете (порядок
+        // вставки), затем 9: [55, 211, 91]. Файловый порядок дал бы
+        // [91, 55, 211], сортировка по id — [55, 91, 211].
+        assert_eq!(texts, vec![55, 211, 91]);
+    }
+
+
+    struct WarningCapture;
+
+    impl log::Log for WarningCapture {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+        fn log(&self, record: &log::Record) {
+            WARNINGS
+                .get()
+                .expect("capture installed")
+                .lock()
+                .expect("capture mutex poisoned")
+                .push(record.args().to_string());
+        }
+        fn flush(&self) {}
+    }
+
+    static WARNINGS: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
+
+    /// Юнит-структура: состояние живёт в `WARNINGS`, сам логгер — `Sync`.
+    static CAPTURE: WarningCapture = WarningCapture;
+
+    fn warnings() -> &'static Arc<Mutex<Vec<String>>> {
+        WARNINGS.get_or_init(|| {
+            let _ = log::set_logger(&CAPTURE);
+            log::set_max_level(log::LevelFilter::Warn);
+            Arc::new(Mutex::new(Vec::new()))
+        })
+    }
+
+    fn count_warning(warnings: &Mutex<Vec<String>>, message: &str) -> usize {
+        warnings.lock().expect("capture mutex poisoned").iter().filter(|m| *m == message).count()
+    }
+
+    /// F7: неподдерживаемые действия Java логируют WARNING
+    /// (`TriggerControl.java:351-354`, `default`), а ветки-заглушки Java —
+    /// молча (`SET_MUSIC_LEVEL`:313-315).
+    #[test]
+    fn unported_action_logs_java_warning_and_silent_arm_does_not() {
+        let warnings = warnings();
+        // INFORMATION (5) — в Java `default` → «Trigger Action not supported!».
+        let kwd = player_tree_kwd(
+            vec![
+                always_active(1, 1, 0, 2),
+                action(2, action_type::INFORMATION, 0, &[]),
+            ],
+            1,
+        );
+        let mut system = TriggerSystem::new();
+        run_player(&mut system, &kwd, 2);
+        assert_eq!(
+            count_warning(warnings, "Trigger Action not supported!"),
+            1,
+            "INFORMATION логирует WARNING Java"
+        );
+
+        // SET_MUSIC_LEVEL (34) — пустая ветка Java (:313-315), без журнала.
+        let kwd = player_tree_kwd(
+            vec![
+                always_active(3, 1, 0, 4),
+                action(4, action_type::SET_MUSIC_LEVEL, 0, &[("value", 5)]),
+            ],
+            3,
+        );
+        let mut system = TriggerSystem::new();
+        run_player(&mut system, &kwd, 2);
+        assert_eq!(
+            count_warning(warnings, "Trigger Action not supported!"),
+            1,
+            "SET_MUSIC_LEVEL молчит"
+        );
+    }
+
+    /// R2 #8, хвост Java `generateCreature` (`PlayerTriggerControl.java:352-354`):
+    /// без комнат-порталов — WARNING и спава нет.
+    #[test]
+    fn generate_creature_without_portal_warns_and_spawns_nothing() {
+        let warnings = warnings();
+        let kwd = player_tree_kwd(
+            vec![
+                always_active(1, 1, 0, 2),
+                action(
+                    2,
+                    action_type::GENERATE_CREATURE,
+                    0,
+                    &[("creatureId", 2), ("level", 1)],
+                ),
+            ],
+            1,
+        );
+        let mut system = TriggerSystem::new();
+        run_player(&mut system, &kwd, 2);
+        assert_eq!(
+            count_warning(warnings, "Generate creature triggered but no entrances found!"),
+            1
+        );
     }
 }
