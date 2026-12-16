@@ -368,8 +368,23 @@ impl PlayerSnapshot {
         self.spells.get(&spell_id).copied().unwrap_or(false)
     }
 
-    // `hasPickedUp`/`hasDropped` здесь нет: условия всегда false (см.
-    // `is_active`), хотя события руки продолжают писаться в статистику.
+    /// Порт `PlayerStatsControl.hasPickedUp()` / `hasPickedUp(Creature)`.
+    fn has_picked_up(&self) -> bool {
+        self.stats.has_picked_up()
+    }
+
+    fn has_picked_up_creature(&self, creature_id: i16) -> bool {
+        self.stats.has_picked_up_creature(&creature_key(creature_id))
+    }
+
+    /// Порт `PlayerStatsControl.hasDropped()` / `hasDropped(Creature)`.
+    fn has_dropped(&self) -> bool {
+        self.stats.has_dropped()
+    }
+
+    fn has_dropped_creature(&self, creature_id: i16) -> bool {
+        self.stats.has_dropped_creature(&creature_key(creature_id))
+    }
 
     /// Порт `PlayerStatsControl.hasSlapped()` / `hasSlapped(Creature)`.
     fn has_slapped(&self, creature_id: i16) -> bool {
@@ -379,6 +394,11 @@ impl PlayerSnapshot {
             self.stats.has_slapped_creature(&creature_key(creature_id))
         }
     }
+}
+
+/// Условие `PLAYER_CREATURE_PICKED_UP` (а не `_DROPPED`).
+fn target_type_is_picked_up(condition: u32) -> bool {
+    condition == target_type::PLAYER_CREATURE_PICKED_UP
 }
 
 /// `PlayerStatsControl` хранит `Creature` по `creatureId` (`Creature.equals`
@@ -1148,14 +1168,26 @@ impl TriggerControl {
                 // опросом условие всегда false, как в Java.
                 target_type::PLAYER_DUNGEON_BREACHED
                 | target_type::PLAYER_ENEMY_BREACHED => return false,
-                // `PlayerTriggerControl.java:257-279` читает `PlayerStatsControl`,
-                // но в вендорном Java `creaturePickedUp`/`creatureDropped`
-                // никто не вызывает (только `creatureSlapped` из
-                // `SlapSystem.java:196`): карты поднятий/сбросов всегда пусты,
-                // условие эффективно всегда false. Запись статистики в порте
-                // сохранена (безвредна), условие — false.
+                // `PlayerTriggerControl.java:257-279`: `hasPickedUp`/
+                // `hasDropped`, `creatureId` 0 — любое существо, иначе тип.
                 target_type::PLAYER_CREATURE_PICKED_UP
-                | target_type::PLAYER_CREATURE_DROPPED => return false,
+                | target_type::PLAYER_CREATURE_DROPPED => {
+                    let creature_id = data_u16(data, "creatureId") as i16;
+                    let picked = target_type_is_picked_up(condition);
+                    return player.is_some_and(|p| {
+                        if creature_id == 0 {
+                            if picked {
+                                p.has_picked_up()
+                            } else {
+                                p.has_dropped()
+                            }
+                        } else if picked {
+                            p.has_picked_up_creature(creature_id)
+                        } else {
+                            p.has_dropped_creature(creature_id)
+                        }
+                    });
+                }
                 // `PlayerTriggerControl.java:281-291`: `hasSlapped[Creature]`.
                 target_type::PLAYER_CREATURE_SLAPPED => {
                     let creature_id = data_u16(data, "creatureId") as i16;
@@ -4343,12 +4375,12 @@ mod tests {
         )
     }
 
-    /// `PlayerTriggerControl.java:257-279` читает `PlayerStatsControl`, но
-    /// в вендорном Java `creaturePickedUp`/`creatureDropped` никто не
-    /// вызывает: карты пусты, условия всегда false — даже если порт
-    /// статистику записывает.
+    /// `PlayerTriggerControl.java:257-279`: `PLAYER_CREATURE_PICKED_UP` и
+    /// `_DROPPED` читают `PlayerStatsControl.hasPickedUp/hasDropped`:
+    /// `creatureId` 0 — любое существо, иначе конкретный тип (`Creature`
+    /// равны по id). У игрока без записей и без статистики — false.
     #[test]
-    fn player_creature_picked_up_and_dropped_are_always_false_like_java() {
+    fn player_creature_picked_up_and_dropped_read_stats() {
         let mut stats = PlayerStatsControl::new();
         stats.creature_picked_up_id(1);
         stats.creature_dropped_id(1);
@@ -4358,12 +4390,22 @@ mod tests {
             target_type::PLAYER_CREATURE_PICKED_UP,
             target_type::PLAYER_CREATURE_DROPPED,
         ] {
-            for data in [&[][..], &[("creatureId", 1)][..], &[("creatureId", 2)][..]] {
-                assert!(
-                    !player_condition(target, None, 3, data, &snapshot),
-                    "target={target}, data={data:?}"
-                );
-            }
+            assert!(
+                player_condition(target, None, 3, &[], &snapshot),
+                "любое существо, target={target}"
+            );
+            assert!(player_condition(
+                target,
+                None,
+                3,
+                &[("creatureId", 1)],
+                &snapshot
+            ));
+            assert!(
+                !player_condition(target, None, 3, &[("creatureId", 2)], &snapshot),
+                "другой тип, target={target}"
+            );
+            // Другой игрок и пустая статистика.
             assert!(!player_condition(target, None, 4, &[], &snapshot));
             assert!(!player_condition(
                 target,
@@ -4432,11 +4474,11 @@ mod tests {
     }
 
     /// Шина `U34`: `take_hand_creature_at` публикует `PICKED_UP`, слушатель
-    /// `TriggerSystem` превращает его в `PlayerStatsControl`, но условие
-    /// `PLAYER_CREATURE_PICKED_UP` в Java всегда false (см. тест выше):
-    /// ветка игрока не открывается, хотя статистика записана.
+    /// `TriggerSystem` превращает его в `PlayerStatsControl`, и условие
+    /// `PLAYER_CREATURE_PICKED_UP` (`creatureId` 0 — любое существо)
+    /// открывает ветку игрока.
     #[test]
-    fn picked_up_event_still_never_opens_player_branch_like_java() {
+    fn picked_up_event_opens_player_branch() {
         use ok_assets::kwd::catalog::Player;
         use ok_assets::kwd::creatures::creature_flag;
 
@@ -4487,8 +4529,11 @@ mod tests {
             system.tick(&kwd, &mut world, 0.0, 1.0);
         }
         assert!(
-            system.take_events().is_empty(),
-            "Java: карты поднятий пусты, условие всегда false"
+            system
+                .take_events()
+                .iter()
+                .any(|event| matches!(event, TriggerEvent::DisplayTextString { .. })),
+            "поднятие открыло ветку игрока"
         );
     }
 
