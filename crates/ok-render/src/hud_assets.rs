@@ -1064,6 +1064,14 @@ ooms	ba");
                 color: 0xFFFF_FFFF,
             },
         });
+        // Иконка недоступного (неизученного) типа затемняется и без клика:
+        // `createIcon` с `enabled=false` (`GUI_I_TAB_ELEMENT_DISABLED`).
+        if !item.enabled {
+            commands.push(DrawCommand {
+                rect: [x, y, height, height],
+                kind: DrawKind::Solid { color: 0x8000_0000 },
+            });
+        }
         // Наведение/выбор: выделенный кадр `selected-<type>.png` поверх.
         if hovered == Some(item.id) {
             let selected = format!("Textures/GUI/Icons/selected-{}.png", match item.kind {
