@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crate::archive::{self, ClipFormat, ClipRequest, SoundBank, SoundCategory};
 use crate::backend::AudioBackend;
 use crate::decoder;
-use crate::mixer::{self, MixCategory, Mixer, Voice, BUFFER_FRAMES};
+use crate::mixer::{self, MixCategory, Mixer, PcmRing, Voice, VoiceSource, BUFFER_FRAMES, DEFAULT_RING_CAPACITY};
 use crate::settings::Volumes;
 use crate::throttle::{Footstep, FootstepThrottle};
 use crate::{AudioError, Position, SoundHandle};
@@ -26,6 +26,70 @@ const QMIXER_MIN_MAX: f32 = 2.1;
 /// `AudioSpec`: refDistance = 1, rolloffFactor = 0.5.
 pub(crate) const REF_DISTANCE: f32 = 1.0;
 pub(crate) const ROLLOFF: f32 = 0.5;
+
+/// Управление потоковым PCM-голосом (`TgqPlayer` — `SourceDataLine`).
+///
+/// Дескриптор разделяет один буфер с голосом микшера: методы можно звать
+/// из любого потока. [`PcmStreamHandle::stop`] глушит голос мгновенно.
+#[derive(Debug, Clone)]
+pub struct PcmStreamHandle {
+    ring: PcmRing,
+    handle: SoundHandle,
+}
+
+impl PcmStreamHandle {
+    /// Кладёт стерео PCM (чередование L R, little-endian i16, частота
+    /// потока) в буфер. Переполнение вытесняет самый старый звук.
+    pub fn write(&self, samples: &[i16]) {
+        self.ring.write(samples);
+    }
+
+    /// Завершает подачу: буфер доигрывается, голос кончается сам.
+    pub fn finish(&self) {
+        self.ring.finish();
+    }
+
+    /// Мгновенное глушение: буфер очищен, голос остановлен (скип ролика).
+    pub fn stop(&self) {
+        self.ring.clear_and_finish();
+    }
+
+    /// Буфер полон: писателю стоит подождать (см. [`PcmRing::is_full`]).
+    pub fn is_full(&self) -> bool {
+        self.ring.is_full()
+    }
+
+    /// Запись завершена и буфер доигран (см. [`PcmRing::is_drained`]).
+    pub fn is_drained(&self) -> bool {
+        self.ring.is_drained()
+    }
+
+    /// Аудио-часы потока в секундах (порт `SourceDataLine
+    /// .getMicrosecondPosition`): кадров, вычерпанных микшером.
+    pub fn played_seconds(&self) -> f64 {
+        self.ring.played_frames() as f64 / f64::from(self.ring.rate())
+    }
+
+    /// Кольцевой буфер потока: клон делит буфер с голосом микшера, поэтому
+    /// писатель может наполнять его и читать аудио-часы независимо.
+    pub fn ring(&self) -> &PcmRing {
+        &self.ring
+    }
+
+    /// Базовый handle голоса (`SoundHandle::NONE`, если движок отказал).
+    pub fn handle(&self) -> SoundHandle {
+        self.handle
+    }
+
+    /// Поток, не подключённый к микшеру: тот же API для тестов плееров
+    /// без звукового устройства (звук из него не слышен).
+    pub fn detached(rate: u32) -> Self {
+        Self {
+            ring: PcmRing::new(rate, DEFAULT_RING_CAPACITY),
+            handle: SoundHandle::NONE,
+        }
+    }
+}
 
 enum Command {
     Play {
@@ -62,6 +126,13 @@ enum Command {
         in_water: bool,
         pos: Option<Position>,
         reply: SyncSender<SoundHandle>,
+    },
+    /// Потоковое PCM для звука TGQ-роликов: голос с кольцевым буфером,
+    /// который клиент наполняет сам (`TgqPlayer` → `SourceDataLine`).
+    PcmStream {
+        rate: u32,
+        category: MixCategory,
+        reply: SyncSender<PcmStreamHandle>,
     },
     Stop(SoundHandle),
     /// Переместить звучащий голос (`SoundVoice.setPosition`).
@@ -232,6 +303,30 @@ impl AudioEngine {
             pos,
             reply,
         })
+    }
+
+    /// Открывает потоковое PCM-сведение (порт `TgqPlayer.initAudio`):
+    /// резервирует голос с кольцевым буфером, клиент наполняет его через
+    /// [`PcmStreamHandle::write`]. `category` — канал громкости; для звука
+    /// роликов это `MixCategory::Movie`.
+    pub fn play_pcm_stream(&self, rate: u32, category: MixCategory) -> PcmStreamHandle {
+        self.request_pcm_stream(rate, category)
+            .unwrap_or_else(|| PcmStreamHandle {
+                ring: PcmRing::new(rate, DEFAULT_RING_CAPACITY),
+                handle: SoundHandle::NONE,
+            })
+    }
+
+    fn request_pcm_stream(&self, rate: u32, category: MixCategory) -> Option<PcmStreamHandle> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(Command::PcmStream {
+                rate,
+                category,
+                reply: reply_tx,
+            })
+            .ok()?;
+        reply_rx.recv_timeout(REPLY_TIMEOUT).ok()
     }
 
     /// Останавливает голос; устаревший handle игнорируется.
@@ -613,6 +708,41 @@ impl EngineState {
                     }
                 }
             }
+            Command::PcmStream { rate, category, reply } => {
+                let handle = if self.paused {
+                    None
+                } else {
+                    self.mixer.reserve()
+                };
+                let Some(slot) = handle else {
+                    let _ = reply.send(PcmStreamHandle {
+                        ring: PcmRing::new(rate, DEFAULT_RING_CAPACITY),
+                        handle: SoundHandle::NONE,
+                    });
+                    return true;
+                };
+                let ring = PcmRing::new(rate, DEFAULT_RING_CAPACITY);
+                let voice = Voice {
+                    source: VoiceSource::Stream(ring.clone()),
+                    gain: 1.0,
+                    pan: 0.0,
+                    category,
+                    position: None,
+                    max_distance: 1.0,
+                };
+                if !self.mixer.set_voice(slot, voice) {
+                    let _ = reply.send(PcmStreamHandle {
+                        ring: PcmRing::new(rate, DEFAULT_RING_CAPACITY),
+                        handle: SoundHandle::NONE,
+                    });
+                    return true;
+                }
+                self.active.push((slot, Arc::from("MOVIE_STREAM")));
+                let _ = reply.send(PcmStreamHandle {
+                    ring,
+                    handle: slot,
+                });
+            }
             Command::Move { handle, pos } => {
                 let _ = self.mixer.set_voice_position(handle, pos, self.listener);
             }
@@ -708,12 +838,14 @@ impl EngineState {
         };
         let gain = (clip.gain.clamp(0.0, 1.0) * distance_gain).clamp(0.0, 1.0);
         Some(Voice {
-            samples: Arc::from(decoded.samples),
-            rate: decoded.rate,
-            pos: 0.0,
+            source: VoiceSource::Clip {
+                samples: Arc::from(decoded.samples),
+                rate: decoded.rate,
+                pos: 0.0,
+                looped: clip.looping,
+            },
             gain,
             pan,
-            looped: clip.looping,
             category: clip.category,
             position: pos.filter(|_| clip.max_distance > 0.0),
             max_distance: qmixer_maximum_in_tiles(clip.max_distance),

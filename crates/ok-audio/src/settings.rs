@@ -71,8 +71,12 @@ impl Volumes {
     }
 
     /// Итоговый множитель категории: мастер, умноженный на канал.
+    /// Канал Movie (звук TGQ-роликов) следует только мастеру — Java
+    /// `MovieState` применяет к ролику сам `MASTER_VOLUME`
+    /// (MovieState.java:95), без музыкального канала.
     pub fn gain(&self, category: MixCategory) -> f32 {
         let channel = match category {
+            MixCategory::Movie => 1.0,
             MixCategory::Music => self.music,
             MixCategory::Voice => self.voice,
             MixCategory::Sfx => self.sfx,
@@ -83,6 +87,7 @@ impl Volumes {
     /// Громкость канала без мастера.
     pub fn channel(&self, category: MixCategory) -> f32 {
         match category {
+            MixCategory::Movie => 1.0,
             MixCategory::Music => clamp01(self.music),
             MixCategory::Voice => clamp01(self.voice),
             MixCategory::Sfx => clamp01(self.sfx),
@@ -118,5 +123,15 @@ mod tests {
         assert_eq!(v.gain(MixCategory::Music), 0.25);
         assert_eq!(v.gain(MixCategory::Voice), 0.5);
         assert_eq!(v.gain(MixCategory::Sfx), 0.125);
+    }
+
+    /// Movie (звук TGQ-роликов) следует только мастеру: Java `MovieState`
+    /// применяет к ролику `MASTER_VOLUME` без музыкального канала.
+    #[test]
+    fn movie_category_ignores_the_music_channel() {
+        let v = Volumes::new(0.5, 0.0, 1.0, 0.25);
+        assert_eq!(v.gain(MixCategory::Movie), 0.5);
+        assert_eq!(v.gain(MixCategory::Music), 0.0);
+        assert_eq!(v.channel(MixCategory::Movie), 1.0);
     }
 }
