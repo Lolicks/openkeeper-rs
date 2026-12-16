@@ -1057,6 +1057,53 @@ mod tests {
         assert_eq!(progress.next_playable_level(), 1);
     }
 
+    /// Полный цикл прогресса при победе (порт `PlayerState.endGame` и
+    /// `finish_game` в `menu.rs`): попытки +1, статус COMPLETED,
+    /// LEVEL_NUMBER = n + 1, следующий играбельный уровень сдвигается —
+    /// всё переживает сохранение и перезагрузку properties. Поражение
+    /// ничего не пишет. Отдельно — цепочка MPD: критерий разблокировки
+    /// `unlockMPDMaps` — пройден предыдущий MPD-уровень.
+    #[test]
+    fn win_full_cycle_advances_playable_number_and_unlocks_mpd() {
+        let path = temp_path("full-cycle");
+        let mut progress = CampaignProgress::new(&path);
+
+        // Поражение: ни статуса, ни попыток, ни LEVEL_NUMBER — состояние
+        // остаётся исходным (в Java-эталоне ветка потери прогресс не пишет).
+        assert_eq!(progress.level_number(), 0);
+        assert_eq!(progress.next_playable_level(), 1);
+        assert_eq!(progress.level_status(&plain_level(1)), LevelStatus::NotCompleted);
+        assert_eq!(progress.level_attempts(&plain_level(1)), 0);
+
+        // Победа над уровнем 1 — те же шаги, что в `finish_game`.
+        let level = plain_level(1);
+        let next_level = level.level.saturating_add(1);
+        progress.increase_attempts(&level);
+        progress.mark_completed(&level);
+        progress.set_level_number(next_level);
+        progress.save().unwrap();
+
+        let reloaded = CampaignProgress::load(&path).unwrap();
+        assert_eq!(reloaded.level_status(&level), LevelStatus::Completed);
+        assert_eq!(reloaded.level_attempts(&level), 1);
+        assert_eq!(reloaded.level_number(), 2);
+        assert_eq!(reloaded.next_playable_level(), 2);
+
+        // MPD: экран открывает mpdN, когда пройден MPD(N-1); сам статус
+        // MPD2 при этом ещё не COMPLETED.
+        let mpd = |n: u8| CampaignLevel::new(LevelType::MPD, n);
+        assert_ne!(reloaded.level_status(&mpd(1)), LevelStatus::Completed);
+
+        progress.mark_completed(&mpd(1));
+        progress.save().unwrap();
+        let reloaded = CampaignProgress::load(&path).unwrap();
+        assert_eq!(reloaded.level_status(&mpd(1)), LevelStatus::Completed);
+        assert_ne!(reloaded.level_status(&mpd(2)), LevelStatus::Completed);
+        // Кампания не сдвинулась: MPD-прогресс не влияет на кампанейные ключи.
+        assert_eq!(reloaded.next_playable_level(), 2);
+        assert_eq!(reloaded.level_number(), 2);
+    }
+
     #[test]
     fn properties_round_trip_and_preserve_other_settings() {
         let path = temp_path("roundtrip");

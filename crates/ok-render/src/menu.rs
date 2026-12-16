@@ -3173,6 +3173,92 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Экран `myPetDungeon` с заблокированными строками mpd2..mpd6 —
+    /// минимальный документ для `unlock_mpd_maps`.
+    fn mpd_screen_doc() -> UiDocument {
+        let mut list = UiNode {
+            id: Some("mpdList".to_string()),
+            tag: "panel".to_string(),
+            ..UiNode::default()
+        };
+        for index in 2..=6u8 {
+            let mut row = UiNode {
+                tag: "panel".to_string(),
+                ..UiNode::default()
+            };
+            row.id = Some(format!("mpd{index}"));
+            row.attrs
+                .insert("style".to_string(), "menuTextDisabled".to_string());
+            list.children.push(row);
+        }
+        let root = UiNode {
+            tag: "layer".to_string(),
+            children: vec![list],
+            ..UiNode::default()
+        };
+        UiDocument {
+            screens: vec![Screen::new("myPetDungeon", root)],
+            ..UiDocument::default()
+        }
+    }
+
+    /// `unlockMPDMaps`: mpdN открывается (стиль `menuText` + действие
+    /// `selectMPDLevel(N)`) только когда пройден предыдущий MPD-уровень;
+    /// остальные строки остаются заблокированными и без действия.
+    #[test]
+    fn unlock_mpd_maps_gates_on_previous_mpd_level() {
+        let path = temp_properties("mpd-unlock");
+        let mut progress = CampaignProgress::new(&path);
+
+        // Ни один MPD-уровень не пройден — всё остаётся заблокированным.
+        let mut doc = mpd_screen_doc();
+        unlock_mpd_maps(&mut doc, &progress);
+        for index in 2..=6u8 {
+            let root = &mut doc.screens[0].root;
+            let node = find_node_mut_in(root, &format!("mpd{index}")).unwrap();
+            assert_eq!(
+                node.attrs.get("style").map(String::as_str),
+                Some("menuTextDisabled"),
+                "mpd{index} должен оставаться заблокированным"
+            );
+            assert!(
+                !node.attrs.contains_key("click"),
+                "mpd{index} не должен иметь действия"
+            );
+        }
+
+        // Пройден MPD1 — открывается только mpd2.
+        progress.mark_completed(&CampaignLevel::new(LevelType::MPD, 1));
+        unlock_mpd_maps(&mut doc, &progress);
+        let node = find_node_mut_in(&mut doc.screens[0].root, "mpd2").unwrap();
+        assert_eq!(node.attrs.get("style").map(String::as_str), Some("menuText"));
+        assert_eq!(
+            node.attrs.get("click").map(String::as_str),
+            Some("selectMPDLevel(2)")
+        );
+        for index in 3..=6u8 {
+            let root = &mut doc.screens[0].root;
+            let node = find_node_mut_in(root, &format!("mpd{index}")).unwrap();
+            assert_eq!(
+                node.attrs.get("style").map(String::as_str),
+                Some("menuTextDisabled"),
+                "mpd{index} ещё не открыт: предыдущий MPD не пройден"
+            );
+            assert!(!node.attrs.contains_key("click"));
+        }
+
+        // Пройден ещё и MPD5 — открывается и mpd6.
+        progress.mark_completed(&CampaignLevel::new(LevelType::MPD, 5));
+        unlock_mpd_maps(&mut doc, &progress);
+        let node = find_node_mut_in(&mut doc.screens[0].root, "mpd6").unwrap();
+        assert_eq!(node.attrs.get("style").map(String::as_str), Some("menuText"));
+        assert_eq!(
+            node.attrs.get("click").map(String::as_str),
+            Some("selectMPDLevel(6)")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn movie_list_follows_campaign_progress() {
         let progress = CampaignProgress::new("unused.properties");
