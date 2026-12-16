@@ -289,16 +289,18 @@ fn anim_frame(kmf: &KmfFile, anim: &KmfAnim, frame: f32) -> Option<MeshData> {
                 break;
             }
             let geom_index = geom_index as usize;
-            let Some(geom0) = anim.geometries.get(geom_index) else {
+            let Some(geom0) = anim.geometries.get(geom_index).copied().flatten() else {
                 valid = false;
                 break;
             };
-            // Для интерполяции в конце списка продублирован последний элемент.
+            // Для интерполяции в конце списка продублирован последний элемент;
+            // None — порт null-элемента Java (потребитель с null упал бы NPE).
             let geom1 = anim
                 .geometries
                 .get(geom_index + 1)
                 .copied()
-                .unwrap_or(*geom0);
+                .flatten()
+                .unwrap_or(geom0);
             let span = geom1.frame_base as f32 - geom0.frame_base as f32;
             let factor = if span > 0.0 {
                 ((local_frame - geom0.frame_base as f32) / span).clamp(0.0, 1.0)
