@@ -199,6 +199,27 @@ fn result_file_path() -> PathBuf {
     ))
 }
 
+/// Уникальный временный файл честного прогресса загрузки уровня:
+/// дочерний процесс пишет этапы (проценты), меню читает полосой.
+fn level_progress_file_path() -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!(
+        "openkeeper-progress-{}-{nanos}.txt",
+        std::process::id()
+    ))
+}
+
+/// Процент из файла этапов загрузки: целое 0..=100.
+fn parse_loading_progress(text: &str) -> Option<u8> {
+    text.trim()
+        .parse::<u8>()
+        .ok()
+        .filter(|percent| *percent <= 100)
+}
+
 /// Прочитать итог игры; нет файла или пусто — игра не завершена.
 fn read_level_outcome(path: &Path) -> LevelOutcome {
     match std::fs::read_to_string(path) {
@@ -349,7 +370,7 @@ impl MenuSettings {
     }
 
     /// Записать настройки в Properties (файл сохраняет вызывающий).
-    fn save(&self, progress: &mut CampaignProgress) {
+    pub(crate) fn save(&self, progress: &mut CampaignProgress) {
         let mut put = |key: &str, value: String| progress.set(key, value);
         put(KEY_MASTER_VOLUME, self.master_volume.to_string());
         put(KEY_MUSIC_VOLUME, self.music_volume.to_string());
@@ -518,6 +539,9 @@ struct PendingGame {
     child: std::process::Child,
     level: CampaignLevel,
     result_path: PathBuf,
+    /// Файл этапов загрузки (`OPENKEEPER_PROGRESS_FILE`): дочерний
+    /// процесс пишет честный процент, меню двигает полосу.
+    progress_path: PathBuf,
 }
 
 #[cfg(windows)]
@@ -1635,6 +1659,8 @@ impl MenuApp {
         };
         let result_path = result_file_path();
         let _ = std::fs::remove_file(&result_path);
+        let progress_path = level_progress_file_path();
+        let _ = std::fs::remove_file(&progress_path);
         // Как Java PlayerState.endGame: попытка засчитывается только при
         // победе (см. finish_game), а не при запуске уровня.
         log::warn!("меню: игра {} ({})", level.file_name(), path.display());
@@ -1644,45 +1670,57 @@ impl MenuApp {
             .arg("render")
             .arg(&path)
             .env("OPENKEEPER_RESULT_FILE", &result_path)
+            .env("OPENKEEPER_PROGRESS_FILE", &progress_path)
             .spawn()
         {
             Ok(child) => {
-                if let Some(window) = &self.window {
-                    window.set_visible(false);
-                }
-                // Игра уже запущена: экран загрузки завершён.
-                self.loading_progress = 1.0;
-                // На время игры фон меню молчит (Java setEnabled(false)).
+                // Окно меню остаётся видимым с полосой загрузки: честный
+                // процент приходит из дочернего процесса, и меню прячется
+                // только когда тот сообщает о готовности (100).
                 self.stop_ambient();
                 log::warn!("меню: игра запущена, pid {}", child.id());
                 self.game = Some(PendingGame {
                     child,
                     level,
                     result_path,
+                    progress_path,
                 });
             }
             Err(error) => {
                 log::error!("меню: {} не запущен: {error}", level.file_name());
                 let _ = std::fs::remove_file(&result_path);
+                let _ = std::fs::remove_file(&progress_path);
                 self.show_screen("start");
             }
         }
     }
 
-    /// Кадр экрана загрузки: полоса наполняется, пока идёт запуск игры
-    /// (`LoadingState.setProgress` из потока загрузки уровня).
+    /// Кадр экрана загрузки: полоса движется по этапам дочернего процесса
+    /// (порт `LoadingState.setProgress` из потока загрузки уровня; этапы
+    /// пишет `write_load_progress` в `scene.rs` через
+    /// `OPENKEEPER_PROGRESS_FILE`). 100 — готовность: окно меню
+    /// прячется, дальше игрока ведёт окно уровня.
     fn update_loading(&mut self) {
         if self.screen != LOADING_SCREEN || self.game.is_none() {
             return;
         }
-        // Прогресс приблизительный: реальные этапы грузятся в дочернем
-        // процессе, здесь виден только факт запуска.
-        self.loading_progress = (self.loading_progress + 0.08).min(0.95);
+        if let Some(game) = &self.game {
+            if let Some(percent) = std::fs::read_to_string(&game.progress_path)
+                .ok()
+                .and_then(|text| parse_loading_progress(&text))
+            {
+                self.loading_progress = f32::from(percent) / 100.0;
+            }
+        }
         if let Some(screen) = self.doc.screen_mut(LOADING_SCREEN) {
             screen.set_slider_value("loadingBar", self.loading_progress);
         }
         if let Some(window) = &self.window {
-            window.request_redraw();
+            if self.loading_progress >= 1.0 {
+                window.set_visible(false);
+            } else {
+                window.request_redraw();
+            }
         }
     }
 
@@ -1702,6 +1740,7 @@ impl MenuApp {
                     let _ = game.child.kill();
                     let _ = game.child.wait();
                     let _ = std::fs::remove_file(&game.result_path);
+                    let _ = std::fs::remove_file(&game.progress_path);
                 }
                 self.show_screen("start");
                 self.start_ambient();
@@ -1719,6 +1758,7 @@ impl MenuApp {
         }
         let outcome = read_level_outcome(&game.result_path);
         let _ = std::fs::remove_file(&game.result_path);
+        let _ = std::fs::remove_file(&game.progress_path);
         match outcome {
             LevelOutcome::Won => {
                 self.debrief_level = Some(game.level.clone());
@@ -3116,6 +3156,17 @@ mod tests {
             "openkeeper-menu-{}-{tag}.properties",
             std::process::id()
         ))
+    }
+
+    /// Файл этапов загрузки: целое 0..=100, остальное игнорируется.
+    #[test]
+    fn parse_loading_progress_reads_percent() {
+        assert_eq!(parse_loading_progress(""), None);
+        assert_eq!(parse_loading_progress("40"), Some(40));
+        assert_eq!(parse_loading_progress("  70  "), Some(70));
+        assert_eq!(parse_loading_progress("100"), Some(100));
+        assert_eq!(parse_loading_progress("101"), None);
+        assert_eq!(parse_loading_progress("abc"), None);
     }
 
     /// Java `CreditsControl.xml`: autoScroll length=70000 мс на 8500 nifty-px —

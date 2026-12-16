@@ -88,7 +88,7 @@ pub enum PauseColumn {
 }
 
 /// Собранная страница: заголовок, пункты и текстовые метки колонки 1.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PauseMenu {
     pub page: PauseMenuPage,
     /// Заголовок (у CAMERA_EDIT/CONFIRMATION — из вызова).
@@ -98,6 +98,26 @@ pub struct PauseMenu {
     pub labels: Vec<PauseMenuLabel>,
     /// Поле ввода имени сохранения (`TextFieldBuilder("saveGameName", "")`).
     pub save_name: Option<String>,
+    /// Строки настроек со слайдерами (`addSlider`): страницы звука.
+    pub slider_rows: Vec<PauseSliderRow>,
+}
+
+/// Слайдер страницы настроек (`SliderBuilder`): id контрола, подпись и
+/// значение 0..=1 (`masterVolume` и другие — Java-ключи настроек).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PauseSliderRow {
+    pub id: &'static str,
+    pub text: u32,
+    pub value: f32,
+    /// Чекбокс включённости справа от слайдера (`checkBoxId` в Java).
+    pub checkbox: Option<PauseCheckbox>,
+}
+
+/// Чекбокс включённости канала (`voiceEnabled` и другие).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PauseCheckbox {
+    pub id: &'static str,
+    pub checked: bool,
 }
 
 /// Текст метки: строка бандла или буквальная строка (`NOT_IMPLEMENTED_TEXT`
@@ -134,6 +154,7 @@ impl Default for PauseMenu {
             items: Vec::new(),
             labels: Vec::new(),
             save_name: None,
+            slider_rows: Vec::new(),
         }
     }
 }
@@ -217,10 +238,49 @@ impl PauseMenu {
             .continue_and_back(PauseMenuPage::Game)
     }
 
-    /// `buildSoundPage`.
-    pub fn sound() -> Self {
-        Self::page(PauseMenuPage::Sound)
-            .item("i-accept", 201, PauseMenuAction::ApplySound, PauseColumn::Two)
+    /// `buildSoundPage`: громкости каналов и чекбоксы включённости —
+    /// порядок и подписи Java `PauseMenuSettings.buildSound`; начальные
+    /// значения — настройки пользователя. Выпадающий список
+    /// `audioOutputMode` в порте не переносился: режим вывода звука
+    /// не выбирается.
+    pub(crate) fn sound(settings: &crate::menu::MenuSettings) -> Self {
+        let mut menu = Self::page(PauseMenuPage::Sound);
+        menu.slider_rows = vec![
+            PauseSliderRow {
+                id: "masterVolume",
+                text: 1460,
+                value: settings.master_volume,
+                checkbox: None,
+            },
+            PauseSliderRow {
+                id: "voiceVolume",
+                text: 1457,
+                value: settings.voice_volume,
+                checkbox: Some(PauseCheckbox {
+                    id: "voiceEnabled",
+                    checked: settings.voice_enabled,
+                }),
+            },
+            PauseSliderRow {
+                id: "musicVolume",
+                text: 1459,
+                value: settings.music_volume,
+                checkbox: Some(PauseCheckbox {
+                    id: "musicEnabled",
+                    checked: settings.music_enabled,
+                }),
+            },
+            PauseSliderRow {
+                id: "sfxVolume",
+                text: 1458,
+                value: settings.sfx_volume,
+                checkbox: Some(PauseCheckbox {
+                    id: "sfxEnabled",
+                    checked: settings.sfx_enabled,
+                }),
+            },
+        ];
+        menu.item("i-accept", 201, PauseMenuAction::ApplySound, PauseColumn::Two)
             .continue_and_back(PauseMenuPage::Game)
     }
 
@@ -319,6 +379,29 @@ impl PauseMenu {
     }
 }
 
+/// `PauseMenuSettings.applySound`: значения страницы звука — в настройки
+/// пользователя; сохранение в properties-файл и применение к микшеру
+/// делает вызывающий (`scene.rs`).
+pub(crate) fn apply_sound_page(menu: &PauseMenu, settings: &mut crate::menu::MenuSettings) {
+    for row in &menu.slider_rows {
+        match row.id {
+            "masterVolume" => settings.master_volume = row.value,
+            "voiceVolume" => settings.voice_volume = row.value,
+            "musicVolume" => settings.music_volume = row.value,
+            "sfxVolume" => settings.sfx_volume = row.value,
+            _ => {}
+        }
+        if let Some(checkbox) = row.checkbox {
+            match checkbox.id {
+                "voiceEnabled" => settings.voice_enabled = checkbox.checked,
+                "musicEnabled" => settings.music_enabled = checkbox.checked,
+                "sfxEnabled" => settings.sfx_enabled = checkbox.checked,
+                _ => {}
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,5 +443,39 @@ mod tests {
             }
         );
         assert_eq!(menu.labels[0].text, LabelText::Id(15));
+    }
+
+    /// Страница звука: слайдеры и чекбоксы в порядке Java `buildSound`,
+    /// начальные значения — из настроек; применение пишет значения
+    /// страницы в настройки (`applySound`).
+    #[test]
+    fn sound_page_carries_settings_and_applies_back() {
+        let settings = crate::menu::MenuSettings {
+            master_volume: 0.9,
+            music_volume: 0.4,
+            voice_volume: 0.8,
+            sfx_volume: 0.3,
+            music_enabled: false,
+            voice_enabled: true,
+            sfx_enabled: false,
+            ..Default::default()
+        };
+        let menu = PauseMenu::sound(&settings);
+        let ids: Vec<&str> = menu.slider_rows.iter().map(|row| row.id).collect();
+        assert_eq!(ids, ["masterVolume", "voiceVolume", "musicVolume", "sfxVolume"]);
+        assert_eq!(menu.slider_rows[0].value, 0.9);
+        assert_eq!(menu.slider_rows[0].checkbox, None);
+        assert_eq!(menu.slider_rows[1].checkbox.map(|c| c.checked), Some(true));
+        assert_eq!(menu.slider_rows[2].checkbox.map(|c| c.checked), Some(false));
+        assert_eq!(menu.slider_rows[3].checkbox.map(|c| c.checked), Some(false));
+        let mut applied = crate::menu::MenuSettings::default();
+        apply_sound_page(&menu, &mut applied);
+        assert_eq!(applied.master_volume, 0.9);
+        assert_eq!(applied.voice_volume, 0.8);
+        assert_eq!(applied.music_volume, 0.4);
+        assert_eq!(applied.sfx_volume, 0.3);
+        assert!(applied.voice_enabled);
+        assert!(!applied.music_enabled);
+        assert!(!applied.sfx_enabled);
     }
 }

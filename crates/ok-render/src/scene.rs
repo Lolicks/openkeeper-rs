@@ -777,6 +777,9 @@ struct App {
     settings_volumes: Volumes,
     /// `Setting.USE_CURSORS`: свои курсоры DK2 из WAD или системный.
     settings_use_cursors: bool,
+    /// Настройки пользователя: страница звука меню паузы читает их и
+    /// пишет через `applySound` (`PauseMenuSettings`).
+    menu_settings: crate::menu::MenuSettings,
     /// `Setting.MAP`: клавиша полной карты (по умолчанию M).
     settings_map_key: KeyCode,
     /// Время прошлого кадра (нужно пересборке сцены без аргумента `dt`).
@@ -785,6 +788,8 @@ struct App {
     workshop_cycler: WorkshopCameraCycler,
     /// Страница меню паузы (`pauseMenuNavigate`).
     pause_menu: PauseMenu,
+    /// Тянемый слайдер меню паузы: индекс строки или `None`.
+    pause_slider_drag: Option<usize>,
     /// Меню паузы попросило закрыть окно (выход из игры).
     quit_requested: bool,
     /// `MapHoverHint` тумана: сколько секунд курсор на неисследованном тайле
@@ -5566,7 +5571,7 @@ impl App {
                     PauseMenuPage::Load => PauseMenu::load(),
                     PauseMenuPage::Save => PauseMenu::save(),
                     PauseMenuPage::Graphics => PauseMenu::graphics(),
-                    PauseMenuPage::Sound => PauseMenu::sound(),
+                    PauseMenuPage::Sound => PauseMenu::sound(&self.menu_settings),
                     PauseMenuPage::Controls => PauseMenu::controls(),
                     PauseMenuPage::Cameras => PauseMenu::cameras(),
                     PauseMenuPage::Quit => PauseMenu::quit(
@@ -5597,10 +5602,30 @@ impl App {
                     self.pause_menu = PauseMenu::confirmation(back, title, method);
                 }
             }
-            PauseMenuAction::ApplyGraphics | PauseMenuAction::ApplySound => {
-                // Настройки окна пока не редактируются (PauseMenuSettings).
-                log::info!("меню паузы: применение настроек ещё не перенесено");
+            PauseMenuAction::ApplySound => self.apply_pause_sound_settings(),
+            PauseMenuAction::ApplyGraphics => {
+                // `PauseMenuSettings.applyGraphics` Java пишет настройки
+                // окна (разрешение, сглаживание), которые в порте не
+                // редактируются; Java тоже предупреждает, что смена
+                // режима дисплея действует после перезапуска.
+                log::info!("меню паузы: настройки графики не редактируются");
             }
+        }
+    }
+
+    /// `PauseMenuSettings.applySound`: значения страницы звука — в
+    /// настройки пользователя, properties-файл и микшер сразу: громкость
+    /// слышна без выхода из меню и переживает перезапуск уровня.
+    fn apply_pause_sound_settings(&mut self) {
+        crate::pause_menu::apply_sound_page(&self.pause_menu, &mut self.menu_settings);
+        let mut progress = crate::menu::load_progress();
+        self.menu_settings.save(&mut progress);
+        if let Err(error) = progress.save() {
+            log::error!("меню паузы: сохранить настройки: {error}");
+        }
+        self.settings_volumes = self.menu_settings.volumes();
+        if let Some(audio) = &self.audio {
+            audio.set_volumes(self.settings_volumes);
         }
     }
 
@@ -5697,6 +5722,69 @@ impl App {
             });
             label_y += 20.0;
         }
+        // Строки настроек (`PauseMenuSettings.addSlider`): подпись,
+        // дорожка с заполнением и бегунок, справа чекбокс включённости.
+        for layout in self.pause_menu_slider_layout(width) {
+            let row = &self.pause_menu.slider_rows[layout.index];
+            let text = self.main_texts.get(row.text).unwrap_or_default().to_string();
+            commands.push(ok_ui::DrawCommand {
+                rect: layout.label,
+                kind: ok_ui::DrawKind::Text {
+                    text,
+                    font: "Ingame16".to_string(),
+                    size: 16,
+                    color: 0xFFFF_FFFF,
+                    halign: ok_ui::HAlign::Left,
+                    valign: ok_ui::VAlign::Top,
+                },
+            });
+            commands.push(ok_ui::DrawCommand {
+                rect: layout.track,
+                kind: ok_ui::DrawKind::Solid {
+                    color: 0xFF44_4444,
+                },
+            });
+            let mut fill = layout.track;
+            fill[2] *= row.value.clamp(0.0, 1.0);
+            commands.push(ok_ui::DrawCommand {
+                rect: fill,
+                kind: ok_ui::DrawKind::Solid {
+                    color: 0xFFD3_B000,
+                },
+            });
+            let mut thumb = layout.track;
+            thumb[0] += fill[2] - 4.0;
+            thumb[2] = 8.0;
+            thumb[1] -= 4.0;
+            thumb[3] = 14.0;
+            commands.push(ok_ui::DrawCommand {
+                rect: thumb,
+                kind: ok_ui::DrawKind::Solid {
+                    color: 0xFFFF_FFFF,
+                },
+            });
+            if let Some(box_rect) = layout.checkbox {
+                commands.push(ok_ui::DrawCommand {
+                    rect: box_rect,
+                    kind: ok_ui::DrawKind::Solid {
+                        color: 0xFF22_2222,
+                    },
+                });
+                if row.checkbox.is_some_and(|checkbox| checkbox.checked) {
+                    let mut mark = box_rect;
+                    mark[0] += 3.0;
+                    mark[1] += 3.0;
+                    mark[2] = 8.0;
+                    mark[3] = 8.0;
+                    commands.push(ok_ui::DrawCommand {
+                        rect: mark,
+                        kind: ok_ui::DrawKind::Solid {
+                            color: 0xFFD3_B000,
+                        },
+                    });
+                }
+            }
+        }
         for (item, rect) in self.pause_menu_layout(width, height) {
             let icon_texture = format!("Textures/GUI/Options/{}.png", item.icon);
             if self.textures.as_ref().is_some_and(|textures| textures.has(&icon_texture)) {
@@ -5732,6 +5820,36 @@ impl App {
         };
         let size = window.inner_size();
         let (x, y) = (cursor.x as f32, cursor.y as f32);
+        // Строки слайдеров раньше пунктов: клик по дорожке задаёт
+        // значение (и начинает драг), по чекбоксу — переключает
+        // включённость (Java: drag слайдера, клик чекбокса).
+        for layout in self.pause_menu_slider_layout(size.width.max(1) as f32) {
+            if let Some(box_rect) = layout.checkbox {
+                if x >= box_rect[0]
+                    && y >= box_rect[1]
+                    && x <= box_rect[0] + box_rect[2]
+                    && y <= box_rect[1] + box_rect[3]
+                {
+                    if let Some(checkbox) =
+                        self.pause_menu.slider_rows[layout.index].checkbox.as_mut()
+                    {
+                        checkbox.checked = !checkbox.checked;
+                    }
+                    return true;
+                }
+            }
+            let track = layout.track;
+            if x >= track[0]
+                && y >= track[1] - 6.0
+                && x <= track[0] + track[2]
+                && y <= track[1] + track[3] + 6.0
+            {
+                self.pause_menu.slider_rows[layout.index].value =
+                    ((x - track[0]) / track[2]).clamp(0.0, 1.0);
+                self.pause_slider_drag = Some(layout.index);
+                return true;
+            }
+        }
         let hit = self
             .pause_menu_layout(size.width.max(1) as f32, size.height.max(1) as f32)
             .into_iter()
@@ -5743,6 +5861,51 @@ impl App {
         };
         self.activate_pause_menu_item(item.action);
         true
+    }
+
+    /// Прямоугольники строк слайдеров меню паузы: колонка 1 после
+    /// меток, каждый контрол на своей строке (`addSlider` в Java).
+    fn pause_menu_slider_layout(&self, width: f32) -> Vec<PauseSliderLayout> {
+        const TOP: f32 = 110.0;
+        const ROW: f32 = 36.0;
+        let x = 20.0;
+        let track_width = (width / 2.0 - 30.0 - 50.0).max(80.0);
+        self.pause_menu
+            .slider_rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let top = TOP + index as f32 * ROW;
+                PauseSliderLayout {
+                    index,
+                    label: [x, top, width / 2.0 - 30.0, 16.0],
+                    track: [x, top + 20.0, track_width, 6.0],
+                    checkbox: row
+                        .checkbox
+                        .map(|_| [x + track_width + 10.0, top + 14.0, 14.0, 14.0]),
+                }
+            })
+            .collect()
+    }
+
+    /// Драг слайдера меню паузы: значение по горизонтали дорожки.
+    fn pause_menu_drag_slider(&mut self, x: f32) {
+        let Some(index) = self.pause_slider_drag else {
+            return;
+        };
+        let Some(window) = &self.window else {
+            return;
+        };
+        let width = window.inner_size().width.max(1) as f32;
+        let layout = self
+            .pause_menu_slider_layout(width)
+            .into_iter()
+            .find(|layout| layout.index == index);
+        let Some(layout) = layout else {
+            return;
+        };
+        self.pause_menu.slider_rows[index].value =
+            ((x - layout.track[0]) / layout.track[2]).clamp(0.0, 1.0);
     }
 
     /// Побочные действия результата команды консоли: закрытие и показ
@@ -7654,6 +7817,14 @@ impl App {
     }
 }
 
+/// Прямоугольники строки слайдера меню паузы (`pause_menu_slider_layout`).
+struct PauseSliderLayout {
+    index: usize,
+    label: [f32; 4],
+    track: [f32; 4],
+    checkbox: Option<[f32; 4]>,
+}
+
 #[cfg(windows)]
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -7695,6 +7866,9 @@ impl ApplicationHandler for App {
                     size.height as f64 / 2.0,
                 ));
                 self.window = Some(window);
+                // Этапы честного прогресса загрузки для меню (см. выше).
+                let progress_path = load_progress_path();
+                write_load_progress(progress_path.as_deref(), 10);
                 // Текстурный кеш (runtime-версия AssetsConverter.TEXTURES)
                 match TextureCache::open(&self.dk2_root) {
                     Ok(t) => {
@@ -7703,6 +7877,7 @@ impl ApplicationHandler for App {
                     }
                     Err(e) => log::warn!("TextureCache недоступен: {e}"),
                 }
+                write_load_progress(progress_path.as_deref(), 25);
                 // Оригинальный HUD из GameHUD.xml (или старый hud_vertices).
                 self.init_hud_assets();
                 // Порт `TextTable.getLevelDictFile` + STR-бандл уровня: тексты
@@ -7722,6 +7897,7 @@ impl ApplicationHandler for App {
                     Ok(m) => self.meshes = Some(m),
                     Err(e) => log::warn!("MeshCache недоступен: {e}"),
                 }
+                write_load_progress(progress_path.as_deref(), 40);
                 // Мир из kwd (порт new MapData + loadRooms)
                 let player_ids: Vec<u8> = self
                     .kwd
@@ -7798,6 +7974,7 @@ impl ApplicationHandler for App {
                     camera.set_look_at(start);
                     self.camera = camera;
                 }
+                write_load_progress(progress_path.as_deref(), 65);
                 // Вход в уровень: фон, музыка и громкости (если звук есть).
                 if self.world.is_some() {
                     self.start_level_audio();
@@ -7808,9 +7985,12 @@ impl ApplicationHandler for App {
                     self.window = Some(w);
                 }
                 self.sync_renderer_flash_tiles();
+                write_load_progress(progress_path.as_deref(), 90);
                 // Время загрузки карты, WAD и устройства не является игровым.
                 self.start = Instant::now();
                 self.last_frame = self.start;
+                // Уровень готов: меню закрывает экран загрузки (100).
+                write_load_progress(progress_path.as_deref(), 100);
             }
             Err(e) => {
                 log::error!("create_window: {e}");
@@ -8081,6 +8261,10 @@ impl ApplicationHandler for App {
                 if self.minimap_drag {
                     self.minimap_jump_at_cursor();
                 }
+                // Драг слайдера меню паузы (в Java слайдер тянется мышью).
+                if self.pause_slider_drag.is_some() && self.hud_state.options_visible {
+                    self.pause_menu_drag_slider(position.x as f32);
+                }
             }
             WindowEvent::MouseInput {
                 button: MouseButton::Middle,
@@ -8231,6 +8415,26 @@ fn write_game_result(result: GameResult) {
         Ok(()) => log::warn!("результат игры: {text} -> {}", path.display()),
         Err(error) => log::error!("результат игры: {}: {error}", path.display()),
     }
+}
+
+/// Сообщить меню процент загрузки уровня через `OPENKEEPER_PROGRESS_FILE`
+/// (второй временный файл по образцу `OPENKEEPER_RESULT_FILE`): пока
+/// дочерний процесс грузит уровень, меню двигает по нему полосу экрана
+/// загрузки вместо фиктивного таймера. Ошибки не критичны — полоса
+/// просто стоит на месте; без переменной окружения (запуск вне меню)
+/// функция ничего не пишет.
+fn write_load_progress(path: Option<&std::path::Path>, percent: u8) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Err(error) = std::fs::write(path, percent.to_string()) {
+        log::warn!("прогресс загрузки: {error}");
+    }
+}
+
+/// Путь файла этапов загрузки из окружения (`OPENKEEPER_PROGRESS_FILE`).
+fn load_progress_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("OPENKEEPER_PROGRESS_FILE").map(std::path::PathBuf::from)
 }
 
 #[cfg(windows)]
@@ -8699,6 +8903,12 @@ impl App {
         // тайлов в мире.
         if state == ElementState::Released && self.minimap_drag {
             self.minimap_drag = false;
+            return;
+        }
+        // Отпускание в меню паузы: драг слайдера закончен, в мир
+        // клик не уходит (нажатие уже поглотило меню).
+        if state == ElementState::Released && self.hud_state.options_visible {
+            self.pause_slider_drag = None;
             return;
         }
         // Меню паузы поверх HUD: клик по нему не уходит в мир.
@@ -9669,12 +9879,15 @@ impl App {
             let factor = self.disco_view.music_volume_factor();
             if factor != self.applied_music_factor {
                 self.applied_music_factor = factor;
-                let defaults = Volumes::default();
+                // Громкости пользователя с поправкой на дискотеку, а не
+                // умолчания: иначе применение настроек в паузе
+                // перетирается следующим изменением фактора.
+                let base = self.settings_volumes;
                 audio.set_volumes(Volumes::new(
-                    defaults.master,
-                    defaults.music * factor,
-                    defaults.voice,
-                    defaults.sfx,
+                    base.master,
+                    base.music * factor,
+                    base.voice,
+                    base.sfx,
                 ));
             }
         }
@@ -10161,6 +10374,7 @@ pub fn run(
         },
         settings_volumes: settings.volumes(),
         settings_use_cursors: settings.use_cursors,
+        menu_settings: settings,
         settings_map_key: KeyCode::KeyM,
         pressed: HashSet::new(),
         cursor: None,
@@ -10222,6 +10436,7 @@ pub fn run(
         last_dt: 0.0,
         workshop_cycler: WorkshopCameraCycler::default(),
         pause_menu: PauseMenu::default(),
+        pause_slider_drag: None,
         quit_requested: false,
         fog_hint_elapsed: 0.0,
         last_trough_splash: f64::NEG_INFINITY,
@@ -10243,6 +10458,23 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Файл этапов загрузки: перезапись новым процентом; без пути
+    /// (запуск вне меню) — ничего не пишет и не падает.
+    #[test]
+    fn load_progress_writes_percent_to_file() {
+        let path = std::env::temp_dir().join(format!(
+            "openkeeper-scene-load-progress-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        write_load_progress(None, 40);
+        write_load_progress(Some(&path), 40);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "40");
+        write_load_progress(Some(&path), 90);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "90");
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn edge_scroll_axes_are_independent_and_java_signed() {

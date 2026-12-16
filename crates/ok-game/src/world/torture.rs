@@ -14,10 +14,12 @@
 //! и `CreatureViewSystem.isShockDue`): первый шок при посадке, затем каждые
 //! 6 с (3 с электрошока + 3 с сидения), без кадров анимации скелета.
 //!
-//! Перестройка комнаты (`refreshDevices`) перенесена лениво: в такте
-//! пыток жертва, чьё устройство исчезло из текущих устройств её
-//! Пыточной, переназначается на устройство своего тайла или ближайщее
-//! свободное, а без свободного — освобождается. Автоподбора вопреки
+//! Перестройка комнаты (`refreshDevices`): в `TortureChamberController.construct`
+//! после стройки мебель новая — жертвы с исчезнувшим устройством
+//! укладываются заново немедленно (`refresh_devices`, зовётся из
+//! `construct_single_room_furniture`). Ленивый путь в такте пыток
+//! остаётся для жертв, перенесённых в другую Пыточную, и как сетка
+//! безопасности. Автоподбора вопреки
 //! этому в Java нет: враг, просто вошедший в Пыточную, не становится
 //! жертвой — жертвой его делает сброс рукой (`tortureOrImprisonment`,
 //! флаг `tortured` из пути сброса) либо спавн с `SpawnType.DROP`
@@ -577,6 +579,36 @@ mod tests {
         assert!(creature.tortured_info.is_none(), "устройств нет — жертва свободна");
         assert!(!creature.tortured);
         assert_eq!(creature.control_id, ENEMY);
+    }
+
+    /// Немедленный `refreshDevices`: после перестройки Пыточной
+    /// (`construct_single_room_furniture` — порт `TortureChamberController.construct`)
+    /// мебель строится заново, и жертва с исчезнувшим устройством
+    /// уложена на новое устройство сразу, без такта пыток.
+    #[test]
+    fn room_reconstruction_relays_victim_immediately() {
+        let (kwd, mut world) = fixture();
+        let victim = WorldCreatureId(0);
+        drop_flag(&mut world, victim);
+        world.tick_torturing(&kwd, 1.0 / 30.0);
+        let original = world.creatures[victim.0].tortured_info.expect("stored").device;
+        if let Some(info) = world.creatures[victim.0].tortured_info.as_mut() {
+            info.time_tortured = 2.0;
+        }
+        // Перестройка: старая мебель снесена, комната строится заново.
+        world.objects[original.0] = None;
+        let room_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == 12)
+            .expect("torture room") as u32;
+        world.construct_single_room_furniture(&kwd, room_index);
+        // Жертва уже на новом устройстве — такт пыток не понадобился.
+        let creature = &world.creatures[victim.0];
+        let info = creature.tortured_info.expect("re-laid immediately");
+        assert_ne!(info.device, original, "устройство новое");
+        assert!(creature.tortured, "жертва осталась на пытках");
+        assert_eq!(info.time_tortured, 2.0, "время пыток сохранено");
     }
 
     /// Пыточная определяется тайлом жертвы (L4): вынесенная из
@@ -1180,6 +1212,35 @@ impl World {
             stored.device = device;
         }
         true
+    }
+
+    /// Немедленный `RoomTortureeControl.refreshDevices`, как в
+    /// `TortureChamberController.construct`: после (пере)стройки Пыточной
+    /// мебель новая, поэтому жертвы с исчезнувшим устройством укладываются
+    /// на устройство своего тайла или ближайшее свободное сразу, а без
+    /// свободного — освобождаются. Вызывается из
+    /// `construct_single_room_furniture`; идемпотентно: жертвы, чьё
+    /// устройство уцелело, не трогаются.
+    pub(super) fn refresh_devices(&mut self, kwd: &KwdFile) {
+        let victims: Vec<WorldCreatureId> = self
+            .tortures
+            .values()
+            .flat_map(|storage| storage.victims.iter().map(|(id, _)| *id))
+            .collect();
+        for victim in victims {
+            let Some(info) = self.creatures[victim.0].tortured_info else {
+                continue;
+            };
+            // Устройство на месте: перестройка его не тронула, такт
+            // пыток справится и сам (пустой `refresh_victim_device`).
+            if self.object(info.device).is_some() {
+                continue;
+            }
+            let Some(room_index) = self.torture_room_of(kwd, victim) else {
+                continue;
+            };
+            self.refresh_victim_device(kwd, victim, room_index, &info);
+        }
     }
 
     /// Порт `CreaturesController.getCreatureStateByMapLocation`
