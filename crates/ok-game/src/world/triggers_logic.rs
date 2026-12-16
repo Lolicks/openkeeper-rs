@@ -1436,10 +1436,20 @@ impl TriggerControl {
                         return Some(false);
                     }
                     let party_id = i32::from(party.party_id);
+                    // `getActualMembers` — существа экземпляра партии,
+                    // созданного спавном (не все с тем же id вещи).
+                    let instance = world
+                        .creatures()
+                        .find(|(_, creature)| creature.hero_party_id() == party_id)
+                        .and_then(|(_, creature)| creature.party_id());
                     let incapacitated = world
                         .creatures()
                         .filter(|(_, creature)| {
-                            creature.hero_party_id() == party_id && creature.is_incapacitated()
+                            creature.hero_party_id() == party_id
+                                && instance.is_none_or(|instance| {
+                                    creature.party_id() == Some(instance)
+                                })
+                                && creature.is_incapacitated()
                         })
                         .count() as i32;
                     Some(compare(
