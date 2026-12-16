@@ -29,7 +29,8 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::campaign::{
-    CampaignLevel, CampaignProgress, LevelStatus, LevelType, SecretLevelStatus, LAST_LEVEL,
+    CampaignLevel, CampaignProgress, LevelStatus, LevelType, LocalLobby, MapEntry,
+    SecretLevelStatus, LAST_LEVEL,
 };
 use crate::cursor::{CursorKind, CursorManager};
 use crate::cutscene::{self, CutsceneDef, CutscenePlayer, Phase};
@@ -56,6 +57,10 @@ const LOADING_SCREEN: &str = "loading";
 const CUTSCENE_SCREEN: &str = "cutscene";
 /// Экран 3D-карты кампании (выбор уровня).
 const SELECT_SCREEN: &str = "selectCampaignLevel";
+/// Экран локального лобби (`doTransition(271,skirmishLobby,273)`).
+const SKIRMISH_LOBBY_SCREEN: &str = "skirmishLobby";
+/// Экран выбора карты лобби (`doTransition(272,skirmishMapSelect,274)`).
+const SKIRMISH_MAP_SCREEN: &str = "skirmishMapSelect";
 /// Корень настроек и дополнительные экраны `MainMenu.xml`.
 const OPTIONS_MAIN: &str = "optionsMain";
 const OPTIONS_SOUND: &str = "optionsSound";
@@ -498,6 +503,12 @@ struct MenuApp {
     cutscene_frame_size: Option<(u32, u32)>,
     /// Очередь следующих роликов intro (`BullfrogIntro.tgq` -> `INTRO.TGQ`).
     cutscene_queue: Vec<CutsceneDef>,
+    /// Локальное лобби (`LobbyState` + `LocalLobby`): участники, карта,
+    /// готовность. Создаётся при `startSkirmish`, живёт до запуска уровня.
+    lobby: Option<LocalLobby>,
+    /// Выбранная строка таблиц лобби (`playersTable`, `mapsTable`).
+    lobby_selection: usize,
+    map_selection: usize,
 }
 
 /// Дочерний процесс уровня: итог читается после его выхода.
@@ -604,6 +615,9 @@ impl MenuApp {
             cutscene_frame: None,
             cutscene_frame_size: None,
             cutscene_queue: Vec::new(),
+            lobby: None,
+            lobby_selection: 0,
+            map_selection: 0,
             debrief_level: None,
         })
     }
@@ -1118,7 +1132,86 @@ impl MenuApp {
                 self.restart_credits();
                 return;
             }
+            // Лобби: готовность, добавление/удаление ИИ, смена типа ИИ,
+            // случайная карта, отмена.
+            "setPlayerReady()" => {
+                self.set_player_ready();
+                return;
+            }
+            "addComputerPlayer()" => {
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.add_player(true, None);
+                }
+                self.refresh_lobby();
+                return;
+            }
+            "kickPlayer()" => {
+                if let Some(lobby) = self.lobby.as_mut() {
+                    if let Some(player) = lobby.players.get(self.lobby_selection) {
+                        // Человека лобби не выкидывает (`isAi` в Java:
+                        // только ИИ по выбранной строке).
+                        if player.ai {
+                            let id = player.client_id;
+                            lobby.remove_player(id);
+                        }
+                    }
+                }
+                self.refresh_lobby();
+                return;
+            }
+            "changeAI()" => {
+                if let Some(lobby) = self.lobby.as_mut() {
+                    if let Some(player) = lobby.players.get(self.lobby_selection) {
+                        let id = player.client_id;
+                        lobby.change_ai(id);
+                    }
+                }
+                self.refresh_lobby();
+                return;
+            }
+            "selectRandomMap()" => {
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.select_random_map();
+                }
+                self.refresh_lobby();
+                return;
+            }
+            "mapSelected()" => {
+                if let Some(lobby) = self.lobby.as_mut() {
+                    lobby.select_map(self.map_selection);
+                }
+                self.show_screen(SKIRMISH_LOBBY_SCREEN);
+                return;
+            }
+            "cancelMapSelection()" => {
+                self.show_screen(SKIRMISH_LOBBY_SCREEN);
+                return;
+            }
+            "cancelMultiplayer()" => {
+                // `cancelMultiplayer` без сети: назад в singlePlayer.
+                self.lobby = None;
+                self.show_screen("singlePlayer");
+                return;
+            }
             _ => {}
+        }
+        if let Some(index) = action
+            .strip_prefix("lobbySelectPlayer(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .and_then(|number| number.parse::<usize>().ok())
+        {
+            self.lobby_selection = index;
+            self.refresh_lobby();
+            return;
+        }
+        if let Some(index) = action
+            .strip_prefix("lobbySelectMap(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .and_then(|number| number.parse::<usize>().ok())
+        {
+            self.map_selection = index;
+            self.refresh_lobby();
+            return;
         }
         if let Some(movie) = action
             .strip_prefix("playMovie(")
@@ -1229,6 +1322,9 @@ impl MenuApp {
     /// Действия `onStartScreen`: заполнить списки и значения из настроек.
     fn on_screen_start(&mut self, screen: &str) {
         match screen {
+            SKIRMISH_LOBBY_SCREEN | SKIRMISH_MAP_SCREEN if self.lobby.is_some() => {
+                self.refresh_lobby()
+            }
             OPTIONS_SOUND => self.apply_settings_to_sound_screen(),
             OPTIONS_CONTROL => self.apply_settings_to_control_screen(),
             HISCORES_SCREEN => fill_hiscores(&mut self.doc, &self.dk2_root, &self.assets.texts),
@@ -1399,16 +1495,55 @@ impl MenuApp {
 
     /// Порт `startSkirmish`: локальное лобби и переход на экран
     /// `skirmishLobby` (Java: `createLocalLobby` +
-    /// `doTransition("271", "skirmishLobby", "273")`). Само состояние
-    /// лобби (таблица игроков, AI-слоты, выбор карты) ещё не портировано —
-    /// показывается экран как есть из разметки, без данных лобби.
+    /// `doTransition("271", "skirmishLobby", "273")`).
     fn start_skirmish(&mut self) {
-        log::warn!("меню: startSkirmish — экран skirmishLobby");
-        if self.doc.screen("skirmishLobby").is_some() {
-            self.show_screen("skirmishLobby");
-        } else {
-            log::warn!("меню: нет экрана skirmishLobby");
+        let maps = crate::campaign::list_maps(&self.dk2_root);
+        let mut lobby = LocalLobby::new(maps);
+        if let Some(map) = lobby.maps().first().cloned() {
+            lobby.set_map(map);
         }
+        self.lobby = Some(lobby);
+        self.lobby_selection = 0;
+        self.map_selection = 0;
+        self.show_screen(SKIRMISH_LOBBY_SCREEN);
+    }
+
+    /// Перезаполнить экраны лобби из состояния (`showSkirmishLobbyScreen`
+    /// и `populateMapSelection`).
+    fn refresh_lobby(&mut self) {
+        let Some(lobby) = self.lobby.clone() else {
+            return;
+        };
+        fill_lobby_screen(&mut self.doc, &lobby, &self.assets.texts, self.lobby_selection);
+        fill_map_select_screen(&mut self.doc, &lobby, &self.assets.texts, self.map_selection);
+    }
+
+    /// `setPlayerReady`: переключить готовность; когда готовы все, игра
+    /// стартует с выбранной картой (`LobbyState.startGame`).
+    fn set_player_ready(&mut self) {
+        let Some(lobby) = self.lobby.as_mut() else {
+            return;
+        };
+        lobby.toggle_ready();
+        let start = lobby.all_ready().then(|| lobby.map.clone()).flatten();
+        self.refresh_lobby();
+        if let Some(map) = start {
+            self.start_lobby_level(map);
+        }
+    }
+
+    /// Запуск уровня из лобби: карта каталога становится `CampaignLevel`
+    /// вида `Level` (брифинг и загрузка те же, что у кампании).
+    fn start_lobby_level(&mut self, map: MapEntry) {
+        log::warn!("меню: лобби стартует {}", map.name);
+        self.lobby = None;
+        // Карта лобби не уровня кампании: `CampaignLevel` без номера
+        // разрешается в тот же `Data/editor/maps/<file>.kwd`, что выбрало лобби.
+        self.select_campaign(CampaignLevel::with_variation(
+            LevelType::Level,
+            0,
+            map.file,
+        ));
     }
 
     /// Выбрать уровень и показать его брифинг (`showBriefing`), не запуская
@@ -2651,6 +2786,116 @@ fn fill_movies(doc: &mut UiDocument, progress: &CampaignProgress, texts: &HashMa
             ..UiNode::default()
         };
         list.children.push(row);
+    }
+}
+
+/// Экран лобби (`showSkirmishLobbyScreen`): таблица участников в
+/// `playersPanel`, название карты, число игроков и изображение карты.
+/// `selected` — строка таблицы участников под курсором/выбором.
+fn fill_lobby_screen(
+    doc: &mut UiDocument,
+    lobby: &LocalLobby,
+    texts: &HashMap<u32, String>,
+    selected: usize,
+) {
+    let Some(screen) = doc.screen_mut(SKIRMISH_LOBBY_SCREEN) else {
+        return;
+    };
+    // Таблица игроков строится заново в playersPanel (в Java она тоже
+    // пересоздаётся при входе на экран).
+    if let Some(panel) = find_node_mut(&mut screen.root, "playersPanel") {
+        panel.children.retain(|child| child.id.as_deref() != Some("playersTable"));
+        let mut table_attrs = HashMap::new();
+        table_attrs.insert("childLayout".to_string(), "vertical".to_string());
+        table_attrs.insert("width".to_string(), "100%".to_string());
+        let header = [
+            (texts.get(&1688).cloned().unwrap_or_default(), "34%"),
+            (String::new(), "33%"),
+            (String::new(), "11%"),
+            (String::new(), "11%"),
+            (String::new(), "11%"),
+        ];
+        let header = list_row(
+            &header
+                .iter()
+                .map(|(text, width)| (text.as_str(), *width, "left"))
+                .collect::<Vec<_>>(),
+        );
+        let mut rows = vec![header];
+        for (index, player) in lobby.players.iter().enumerate() {
+            let mut row = list_row(&[(player.display_name().as_str(), "34%", "left")]);
+            // Остальные ячейки пустые в офлайн-лобби (ping/память/готовность
+            // показываются только онлайн); готовность ИИ видна по игроку.
+            for (text, width) in [("", "33%"), ("", "11%"), ("", "11%"), ("", "11%")] {
+                let _ = text;
+                row.children.push(list_text("", width, "left"));
+            }
+            let mut attrs = row.attrs.clone();
+            attrs.insert("click".to_string(), format!("lobbySelectPlayer({index})"));
+            if index == selected {
+                attrs.insert("backgroundColor".to_string(), "#40ffffff".to_string());
+            }
+            row.attrs = attrs;
+            rows.push(row);
+        }
+        let table = UiNode {
+            id: Some("playersTable".to_string()),
+            tag: "panel".to_string(),
+            attrs: table_attrs,
+            children: rows,
+            ..UiNode::default()
+        };
+        panel.children.push(table);
+    }
+    if let Some(map) = &lobby.map {
+        screen.set_text("mapNameTitle", &map.name);
+        screen.set_text(
+            "playerCount",
+            &format!(": {}", map.player_count.unwrap_or(1)),
+        );
+    }
+    // Чат есть только в онлайн-лобби (`chatPanel` скрыт).
+    screen.set_visible("chatPanel", false);
+}
+
+/// Экран выбора карты (`populateMapSelection`): список карт в `mapsTable`
+/// и выбранная карта справа (название, игроки, размер).
+fn fill_map_select_screen(
+    doc: &mut UiDocument,
+    lobby: &LocalLobby,
+    _texts: &HashMap<u32, String>,
+    selected: usize,
+) {
+    let Some(screen) = doc.screen_mut(SKIRMISH_MAP_SCREEN) else {
+        return;
+    };
+    let maps: Vec<MapEntry> = lobby.maps().to_vec();
+    if let Some(table) = find_node_mut(&mut screen.root, "mapsTable") {
+        table.children.clear();
+        for (index, map) in maps.iter().enumerate() {
+            let players = map.player_count.unwrap_or(1).to_string();
+            let size = format!("{} x {}", map.width, map.height);
+            let mut row = list_row(&[
+                (map.name.as_str(), "50%", "left"),
+                (players.as_str(), "25%", "right"),
+                (size.as_str(), "25%", "right"),
+            ]);
+            let mut attrs = row.attrs.clone();
+            attrs.insert("click".to_string(), format!("lobbySelectMap({index})"));
+            if index == selected {
+                attrs.insert("backgroundColor".to_string(), "#40ffffff".to_string());
+            }
+            row.attrs = attrs;
+            table.children.push(row);
+        }
+    }
+    if let Some(map) = maps.get(selected) {
+        screen.set_text("mapNameTitle", &map.name);
+        screen.set_text(
+            "playerCount",
+            &format!(": {}", map.player_count.unwrap_or(1)),
+        );
+        screen.set_text("mapSize", &format!("{} x {}", map.width, map.height));
     }
 }
 

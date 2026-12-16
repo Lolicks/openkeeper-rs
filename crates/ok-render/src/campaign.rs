@@ -14,6 +14,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use ok_assets::kwd::KwdFile;
+
 /// Каталог карт внутри установки DK2 (`PathUtils.DKII_MAPS_FOLDER`).
 const MAPS_SUBDIR: &str = "Data/editor/maps";
 /// Каталог настроек в домашнем каталоге пользователя.
@@ -114,6 +116,349 @@ impl CampaignLevel {
 /// Свободная функция-обёртка над [`CampaignLevel::resolve_path`].
 pub fn resolve_path(dk2_root: impl AsRef<Path>, level: &CampaignLevel) -> PathBuf {
     level.resolve_path(dk2_root)
+}
+
+/// Одна карта каталога `Data/editor/maps` для лобби (`MapSelector`):
+/// имя файла без расширения, название уровня, число игроков и размер карты.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MapEntry {
+    pub file: String,
+    pub name: String,
+    pub player_count: Option<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl MapEntry {
+    /// Прочитать заголовок карты (`KwdFile.loadInfo` в Java): только
+    /// уровень и карта, без прочих каталогов.
+    fn load(path: &Path) -> Option<Self> {
+        let kwd = KwdFile::load(path).ok()?;
+        let level = kwd.level.as_ref()?;
+        let map = kwd.map.as_ref()?;
+        Some(Self {
+            file: path.file_stem()?.to_string_lossy().into_owned(),
+            name: if level.name.is_empty() {
+                path.file_stem()?.to_string_lossy().into_owned()
+            } else {
+                level.name.clone()
+            },
+            player_count: level.player_count,
+            width: map.width,
+            height: map.height,
+        })
+    }
+
+    /// Полный путь карты в установке.
+    pub fn resolve_path(&self, dk2_root: impl AsRef<Path>) -> PathBuf {
+        dk2_root
+            .as_ref()
+            .join(MAPS_SUBDIR)
+            .join(format!("{}.kwd", self.file))
+    }
+}
+
+/// Порт `AI.AIType`: типы ИИ хранителей лобби (id, ключ перевода).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AiType {
+    #[default]
+    MasterKeeper,
+    Conqueror,
+    Psychotic,
+    Stalwart,
+    Greyman,
+    Idiot,
+    Guardian,
+    ThickSkinned,
+    Paranoid,
+}
+
+impl AiType {
+    pub const ALL: [Self; 9] = [
+        Self::MasterKeeper,
+        Self::Conqueror,
+        Self::Psychotic,
+        Self::Stalwart,
+        Self::Greyman,
+        Self::Idiot,
+        Self::Guardian,
+        Self::ThickSkinned,
+        Self::Paranoid,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::MasterKeeper => 0,
+            Self::Conqueror => 1,
+            Self::Psychotic => 2,
+            Self::Stalwart => 3,
+            Self::Greyman => 4,
+            Self::Idiot => 5,
+            Self::Guardian => 6,
+            Self::ThickSkinned => 7,
+            Self::Paranoid => 8,
+        }
+    }
+
+    /// Следующий тип по кругу (`changeAI`: index + 1 или первый).
+    pub fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    /// `getTranslationKey()`: ключ текста имени ИИ.
+    pub const fn translation_key(self) -> &'static str {
+        match self {
+            Self::MasterKeeper => "1604",
+            Self::Conqueror => "1605",
+            Self::Psychotic => "1606",
+            Self::Stalwart => "1607",
+            Self::Greyman => "1608",
+            Self::Idiot => "1609",
+            Self::Guardian => "1610",
+            Self::ThickSkinned => "1611",
+            Self::Paranoid => "1612",
+        }
+    }
+
+    /// `AIType.toString()`: имя с заглавной буквы каждого слова.
+    pub fn display_name(self) -> String {
+        match self {
+            Self::MasterKeeper => "Master Keeper",
+            Self::Conqueror => "Conqueror",
+            Self::Psychotic => "Psychotic",
+            Self::Stalwart => "Stalwart",
+            Self::Greyman => "Greyman",
+            Self::Idiot => "Idiot",
+            Self::Guardian => "Guardian",
+            Self::ThickSkinned => "Thick Skinned",
+            Self::Paranoid => "Paranoid",
+        }
+        .to_string()
+    }
+}
+
+/// Один участник лобби (`ClientInfo`/`Keeper`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LobbyPlayer {
+    /// `ClientInfo.id` (порядок создания, не Keeper id).
+    pub client_id: u32,
+    /// `Keeper.id`: цвет/слот игрока (KEEPER1_ID = 3).
+    pub keeper_id: i16,
+    pub ai: bool,
+    pub ai_type: AiType,
+    /// Имя человека; у ИИ `None` (показывается тип ИИ).
+    pub name: Option<String>,
+    pub ready: bool,
+}
+
+impl LobbyPlayer {
+    /// Имя в таблице: тип ИИ или имя игрока.
+    pub fn display_name(&self) -> String {
+        if self.ai {
+            self.ai_type.display_name()
+        } else {
+            self.name.clone().unwrap_or_default()
+        }
+    }
+}
+
+/// Порт `LocalLobby`: локальная сессия лобби без сети. Человек один
+/// (`getPlayerId()` = 0, клиент id 0), остальные слоты занимает ИИ.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalLobby {
+    pub players: Vec<LobbyPlayer>,
+    pub map: Option<MapEntry>,
+    pub max_players: usize,
+    next_client_id: u32,
+    ready: bool,
+    maps: Vec<MapEntry>,
+}
+
+impl LocalLobby {
+    /// `KEEPER1_ID` (первый слот игрока в KWD).
+    pub const FIRST_KEEPER_ID: i16 = 3;
+
+    /// Новое лобби на каталоге карт установки: человек и один ИИ, как
+    /// `LocalLobby` (KEEPER1 и KEEPER2).
+    pub fn new(maps: Vec<MapEntry>) -> Self {
+        let mut lobby = Self {
+            players: Vec::new(),
+            map: None,
+            max_players: 0,
+            next_client_id: 0,
+            ready: false,
+            maps,
+        };
+        lobby.add_player(false, None);
+        lobby.add_player(true, None);
+        lobby
+    }
+
+    /// `getMaps()`: все карты каталога (в лобби без сети один список).
+    pub fn maps(&self) -> &[MapEntry] {
+        &self.maps
+    }
+
+    /// `getPlayerId()`: индекс человека в списке участников.
+    pub fn player_id(&self) -> u32 {
+        0
+    }
+
+    /// `LocalLobby.addPlayer`: следующий свободный Keeper, если есть место.
+    pub fn add_player(&mut self, ai: bool, name: Option<String>) {
+        if self.max_players != 0 && self.players.len() >= self.max_players {
+            return;
+        }
+        let keeper_id = Self::next_keeper_id(self.players.iter().map(|player| player.keeper_id));
+        let client_id = self.next_client_id;
+        self.next_client_id += 1;
+        self.players.push(LobbyPlayer {
+            client_id,
+            keeper_id,
+            ai,
+            ai_type: AiType::default(),
+            name,
+            ready: ai,
+        });
+    }
+
+    /// `LobbyUtils.getNextKeeper`: наименьший свободный Keeper id.
+    fn next_keeper_id(used: impl Iterator<Item = i16>) -> i16 {
+        let mut keepers: Vec<i16> = used.collect();
+        keepers.sort_unstable();
+        let mut id = Self::FIRST_KEEPER_ID;
+        while keepers.binary_search(&id).is_ok() {
+            id += 1;
+        }
+        id
+    }
+
+    /// `removePlayer(ClientInfo)`.
+    pub fn remove_player(&mut self, client_id: u32) {
+        self.players.retain(|player| player.client_id != client_id);
+    }
+
+    /// `setMap(IKwdMap)`: карта и число слотов из её заголовка; лишние
+    /// ИИ убираются (`LobbyUtils.compactPlayers`), Keeper id сжимаются.
+    pub fn set_map(&mut self, map: MapEntry) {
+        self.max_players = usize::from(map.player_count.unwrap_or(1)).max(1);
+        self.map = Some(map);
+        self.compact_players();
+    }
+
+    /// Даже случайная карта выбирается из списка (`selectRandomMap`).
+    pub fn select_random_map(&mut self) {
+        if self.maps.is_empty() {
+            self.map = None;
+            return;
+        }
+        if self.maps.len() == 1 {
+            self.map = self.maps.first().cloned();
+            return;
+        }
+        // `FastMath.nextRandomInt` в Java: любой слот, кроме текущего.
+        let start = self
+            .map
+            .as_ref()
+            .and_then(|map| self.maps.iter().position(|candidate| candidate == map))
+            .unwrap_or(0);
+        let next = (start + 1) % self.maps.len();
+        self.map = self.maps.get(next).cloned();
+    }
+
+    /// `setMap(index)` из таблицы карт (`mapSelected`).
+    pub fn select_map(&mut self, index: usize) {
+        if let Some(map) = self.maps.get(index).cloned() {
+            self.set_map(map);
+        }
+    }
+
+    /// `LobbySession.setReady(!isReady())` человека.
+    pub fn toggle_ready(&mut self) -> bool {
+        self.ready = !self.ready;
+        let player_id = self.player_id() as usize;
+        if let Some(player) = self.players.get_mut(player_id) {
+            player.ready = self.ready;
+        }
+        self.ready
+    }
+
+    /// Готовность человека (`LobbySession.isReady`).
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    /// `LobbyState` запускает игру, когда готовы все участники.
+    pub fn all_ready(&self) -> bool {
+        !self.players.is_empty() && self.players.iter().all(|player| player.ready)
+            && self.map.is_some()
+    }
+
+    /// `changeAI`: следующий тип ИИ у выбранного участника.
+    pub fn change_ai(&mut self, client_id: u32) {
+        if let Some(player) = self
+            .players
+            .iter_mut()
+            .find(|player| player.client_id == client_id && player.ai)
+        {
+            player.ai_type = player.ai_type.next();
+        }
+    }
+
+    /// `compactPlayers`: убрать лишних ИИ (с конца списка по Keeper id) и
+    /// пересжать Keeper id по порядку с `KEEPER1_ID`.
+    fn compact_players(&mut self) {
+        if self.max_players != 0 && self.players.len() > self.max_players {
+            let excess = self.players.len() - self.max_players;
+            let mut kicked = 0;
+            // Java сортирует по убыванию Keeper id и выкидывает ИИ.
+            let mut order: Vec<usize> = (0..self.players.len()).collect();
+            order.sort_by_key(|&index| std::cmp::Reverse(self.players[index].keeper_id));
+            let mut remove: Vec<usize> = Vec::new();
+            for index in order {
+                if kicked == excess {
+                    break;
+                }
+                if self.players[index].ai {
+                    remove.push(index);
+                    kicked += 1;
+                }
+            }
+            for index in remove {
+                self.players.remove(index);
+            }
+        }
+        let mut order: Vec<usize> = (0..self.players.len()).collect();
+        order.sort_by_key(|&index| self.players[index].keeper_id);
+        for (id, index) in (Self::FIRST_KEEPER_ID..).zip(order) {
+            self.players[index].keeper_id = id;
+        }
+    }
+}
+
+/// Все карты установки, отсортированные по названию (`MapSelector`
+/// читает каталог и сортирует списки). Ошибки каталога и битых карт
+/// пропускаются с логом.
+pub fn list_maps(dk2_root: impl AsRef<Path>) -> Vec<MapEntry> {
+    let directory = dk2_root.as_ref().join(MAPS_SUBDIR);
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            log::warn!("карты: {}: {error}", directory.display());
+            return Vec::new();
+        }
+    };
+    let mut maps: Vec<MapEntry> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("kwd"))
+        })
+        .filter_map(|path| MapEntry::load(&path))
+        .collect();
+    maps.sort_by(|a, b| a.name.cmp(&b.name));
+    maps
 }
 
 /// Статус прохождения уровня (`Settings.LevelStatus`).
@@ -851,5 +1196,53 @@ mod tests {
         loaded.set_secret_level_status(&regular, SecretLevelStatus::Discovered);
         assert_eq!(loaded.get("SECRET_LEVEL_STATUS1"), Some("IN_PROGRESS"));
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn test_map(name: &str, players: u8) -> MapEntry {
+        MapEntry {
+            file: name.to_string(),
+            name: name.to_string(),
+            player_count: Some(players),
+            width: 32,
+            height: 32,
+        }
+    }
+
+    /// `LocalLobby`: человек и ИИ, сжатие слотов под карту, готовность.
+    #[test]
+    fn local_lobby_slots_compact_and_ready() {
+        let mut lobby = LocalLobby::new(vec![test_map("A", 2), test_map("B", 1)]);
+        assert_eq!(lobby.players.len(), 2);
+        assert_eq!(lobby.players[0].keeper_id, 3);
+        assert!(lobby.players[0].name.is_none());
+        assert!(lobby.players[1].ai);
+
+        // Карта на одного игрока: лишний ИИ убирается, Keeper id сжаты.
+        lobby.set_map(test_map("B", 1));
+        assert_eq!(lobby.players.len(), 1);
+        assert_eq!(lobby.players[0].keeper_id, 3);
+
+        // Готовность человека переключается; ИИ готов всегда.
+        lobby.set_map(test_map("A", 2));
+        lobby.add_player(true, None);
+        assert!(!lobby.all_ready(), "человек ещё не готов");
+        assert!(lobby.toggle_ready());
+        assert!(lobby.all_ready());
+        assert!(!lobby.toggle_ready());
+        assert!(!lobby.all_ready());
+    }
+
+    /// `changeAI`: следующий тип по кругу; у человека тип не меняется.
+    #[test]
+    fn local_lobby_change_ai_cycles() {
+        let mut lobby = LocalLobby::new(vec![test_map("A", 2)]);
+        let ai_id = lobby.players[1].client_id;
+        let human_id = lobby.players[0].client_id;
+        let first = lobby.players[1].ai_type;
+        lobby.change_ai(ai_id);
+        assert_eq!(lobby.players[1].ai_type, first.next());
+        lobby.change_ai(human_id);
+        assert_eq!(lobby.players[0].ai_type, AiType::default());
+        assert_eq!(AiType::Paranoid.next(), AiType::MasterKeeper);
     }
 }
