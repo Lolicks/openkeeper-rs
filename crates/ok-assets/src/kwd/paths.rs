@@ -28,10 +28,6 @@ fn filename_cache() -> &'static Mutex<HashMap<String, PathBuf>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Счётчик чтений каталогов для проверки переиспользования кэша в тестах.
-#[cfg(test)]
-static DIR_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 /// Порт `PathUtils.getRealFileName(realPath, uncertainPath)`: точное
 /// совпадение — быстрый путь без поиска; иначе регистронезависимый поиск
 /// по сегментам `path` от `base_path`, результат кэшируется по
@@ -85,8 +81,6 @@ pub fn resolve_real_file_name(base_path: &Path, path: &Path) -> io::Result<PathB
 
 /// Ищет в `dir` запись, совпадающую с `name` без учёта регистра.
 fn case_insensitive_child(dir: &Path, name: &OsStr) -> io::Result<Option<PathBuf>> {
-    #[cfg(test)]
-    DIR_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_name().eq_ignore_ascii_case(name) {
@@ -99,7 +93,6 @@ fn case_insensitive_child(dir: &Path, name: &OsStr) -> io::Result<Option<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::Ordering;
 
     /// Уникальный временный каталог для теста.
     fn temp_root(tag: &str) -> PathBuf {
@@ -146,23 +139,33 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn cache_is_reused_between_calls() {
+        // На Windows (и других регистронезависимых ФС) сам OS разрешает регистр
+        // и срабатывает быстрый путь до поиска и кэша — этот сценарий возможен
+        // только на case-sensitive ФС.
+        //
+        // Детерминированная проверка переиспользования кэша: после первого
+        // разрешения каталог переименовывается — живой поиск больше невозможен,
+        // но повторный запрос того же пути успешен из кэша.
         let root = temp_root("cache");
-        let nested = root.join("data/Editor");
-        fs::create_dir_all(&nested).unwrap();
-        fs::write(nested.join("Terrain.kwd"), b"x").unwrap();
+        let real = root.join("data/Editor");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("Terrain.kwd"), b"x").unwrap();
 
-        let before = DIR_READS.load(Ordering::Relaxed);
-        resolve_real_file_name(&root, Path::new("Data/editor/Terrain.kwd")).unwrap();
-        let after_first = DIR_READS.load(Ordering::Relaxed);
-        resolve_real_file_name(&root, Path::new("Data/editor/Terrain.kwd")).unwrap();
-        let after_second = DIR_READS.load(Ordering::Relaxed);
+        let requested = Path::new("Data/editor/Terrain.kwd");
+        let first = resolve_real_file_name(&root, requested).unwrap();
+        assert_eq!(first, real.join("Terrain.kwd"));
 
-        assert!(after_first > before, "first miss reads directories");
-        assert_eq!(
-            after_first, after_second,
-            "second request is served from the cache without searching"
-        );
+        // Ломаем возможность живого поиска.
+        let renamed = root.join("data/Editor_moved");
+        fs::rename(&real, &renamed).unwrap();
+
+        let second = resolve_real_file_name(&root, requested)
+            .expect("second request is served from the resolved-path cache");
+        assert_eq!(second, first);
+        assert!(!second.exists(), "cache hit, not a fresh search");
+
         fs::remove_dir_all(&root).unwrap();
     }
 
