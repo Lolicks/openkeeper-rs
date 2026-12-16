@@ -6,7 +6,7 @@
 
 use ok_assets::kwd::KwdFile;
 
-use super::{AiState, GameEvent, GameEventType, World};
+use super::{AiState, World};
 use crate::navigation::Point;
 
 /// Заявка выбора тайлов: рамка и вид действия.
@@ -50,6 +50,14 @@ struct ActiveSelection {
     wave: i32,
     /// Прямоугольник уже проверен (`prepare`) и помечен (для стройки).
     prepared: bool,
+    /// Java `placement.plots()`: проверенные при подготовке тайлы стройки.
+    /// Волна строит только тайлы из этого набора и повторно проверяет каждый
+    /// на `isConstructionBlocked` («Queued tiles can have changed ownership,
+    /// terrain or occupants»).
+    plots: Vec<Point>,
+    /// Java `placementAnnounced` из `Consumer`: `ROOM_TILES_LAID` приходит
+    /// один раз на всю закладку, а не на каждую волну.
+    placement_announced: bool,
     /// `changedTiles` Java: построенные волнами тайлы, по которым в конце
     /// рассылается `onRoomSelectionComplete` (сброс задач существ).
     changed: Vec<Point>,
@@ -88,6 +96,8 @@ impl RoomActionQueue {
                 selection,
                 wave: 0,
                 prepared: false,
+                plots: Vec::new(),
+                placement_announced: false,
                 changed: Vec::new(),
             });
         }
@@ -165,6 +175,9 @@ impl World {
                         room_id,
                         self.keeper(self.local_player()).map_or(0, |keeper| keeper.gold()),
                     );
+                    // Java `selected`: проверенные plots — волна строит только
+                    // их и якорит `ROOM_TILES_LAID` в их углу.
+                    request.plots = placement.plots.clone();
                     placement.is_valid()
                 }
                 RoomSelectionKind::Sell => {
@@ -185,7 +198,15 @@ impl World {
         }
         let wave = RoomActionQueue::next_wave(request);
         let changed = match request.selection.kind {
-            RoomSelectionKind::Build { room_id } => self.apply_build_wave(kwd, room_id, &wave),
+            RoomSelectionKind::Build { room_id } => {
+                self.apply_build_wave(
+                    kwd,
+                    room_id,
+                    &wave,
+                    &request.plots,
+                    &mut request.placement_announced,
+                )
+            }
             RoomSelectionKind::Sell => self.apply_sell_wave(kwd, &wave),
         };
         request.changed.extend(changed);
@@ -271,7 +292,14 @@ impl World {
     /// Порт тела `Consumer.accept` из `prepareRoomBuild`: строит тайлы
     /// волны, которые всё ещё подходят, и оплачивает каждый. Возвращает
     /// построенные тайлы (`changedTiles` в Java).
-    fn apply_build_wave(&mut self, kwd: &KwdFile, room_id: u8, wave: &[(i32, i32)]) -> Vec<Point> {
+    fn apply_build_wave(
+        &mut self,
+        kwd: &KwdFile,
+        room_id: u8,
+        wave: &[(i32, i32)],
+        plots: &[(u16, u16)],
+        placement_announced: &mut bool,
+    ) -> Vec<Point> {
         let player_id = self.local_player();
         let Some(room) = kwd.rooms.as_ref().and_then(|rooms| rooms.get(&room_id)).cloned() else {
             return Vec::new();
@@ -281,7 +309,14 @@ impl World {
             let (Ok(tx), Ok(ty)) = (u16::try_from(x), u16::try_from(y)) else {
                 continue;
             };
-            if !self.is_buildable(kwd, tx, ty, player_id, room_id) {
+            // Java: `!selected.containsKey(tile) || isConstructionBlocked(tile)
+            // || !isBuildable(...) || !payForRoom(...)` — каждый тайл волны
+            // повторно проходит проверку блокировки («Queued tiles can have
+            // changed ownership, terrain or occupants»).
+            if !plots.contains(&(tx, ty))
+                || self.is_construction_blocked((tx, ty))
+                || !self.is_buildable(kwd, tx, ty, player_id, room_id)
+            {
                 continue;
             }
             if !self.pay_for_room(&room, 1, player_id) {
@@ -296,19 +331,12 @@ impl World {
         if built.is_empty() {
             return built;
         }
-        for &(x, y) in &built {
-            self.emit_game_event(
-                GameEvent::new(GameEventType::RoomTileBuilt)
-                    .about_room(u32::MAX, room_id, Some((x, y))),
-            );
-        }
-        // Одно объявление на всю постановку (`notifyBuildEvents`).
-        if let Some(&(x, y)) = built.first() {
-            self.emit_game_event(
-                GameEvent::new(GameEventType::RoomTilesLaid)
-                    .about_room(u32::MAX, room_id, Some((x, y))),
-            );
-        }
+        // `notifyBuildEvents`: одно `ROOM_TILES_LAID` на всю закладку
+        // (`placementAnnounced`) в её верхнем левом тайле — `(minX, minY)`
+        // всех plots, не первый построенный тайл; и `ROOM_TILE_BUILT` на
+        // каждый построенный тайл.
+        self.notify_room_build_events(room_id, plots, &built, !*placement_announced);
+        *placement_announced = true;
         built
     }
 
@@ -370,6 +398,8 @@ impl World {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+
+    use crate::world::{GameEventType, ThingFlag};
 
     use ok_assets::kwd::catalog::{room_flag, Player, Room, TileConstruction};
     use ok_assets::kwd::catalog2::{door_flag, Door, Trap};
@@ -495,6 +525,8 @@ mod tests {
             height: 1,
             wave: 0,
             prepared: false,
+            plots: Vec::new(),
+            placement_announced: false,
             changed: Vec::new(),
         };
         assert_eq!(RoomActionQueue::next_wave(&mut request), vec![(2, 1)]);
@@ -513,6 +545,8 @@ mod tests {
             height: 0,
             wave: 0,
             prepared: false,
+            plots: Vec::new(),
+            placement_announced: false,
             changed: Vec::new(),
         };
         assert_eq!(RoomActionQueue::next_wave(&mut request), vec![(3, 3)]);
@@ -596,6 +630,106 @@ mod tests {
         assert_eq!(tile.terrain_id, ROCK);
         assert_eq!(tile.owner_id, NEUTRAL);
         assert_eq!(tile.room_id, None);
+    }
+
+    /// Мир для стройки: как `sell_world(true)`, но пол сделан строимым
+    /// (без флага ROOM, `isBuildableLand`) и казне задана вместимость.
+    fn build_test_world(with: impl FnOnce(&mut KwdFile)) -> (KwdFile, World) {
+        sell_world(true, |kwd| {
+            kwd.terrain_tiles
+                .as_mut()
+                .unwrap()
+                .get_mut(&FLOOR)
+                .unwrap()
+                .flags = terrain_flag::OWNABLE;
+            let variable_id = MiscType::MaxGoldPerTreasuryTile.value();
+            kwd.vars.variables.insert(
+                variable_id,
+                ok_assets::kwd::variables::MiscVariable {
+                    variable_id,
+                    value: 1000.0,
+                    ..Default::default()
+                },
+            );
+            with(kwd);
+        })
+    }
+
+    /// OD-1 F1 (аудит п.3): тайл волны стройки повторно проходит
+    /// `isConstructionBlocked` — дверь, поставленная после валидации, но до
+    /// волны своего тайла, не перекрывается комнатой
+    /// (`GameWorldController.java:399-406`).
+    #[test]
+    fn build_wave_skips_tile_blocked_after_validation() {
+        let (kwd, mut world) = build_test_world(|kwd| {
+            kwd.doors = Some(BTreeMap::from([(
+                1,
+                Door {
+                    door_id: 1,
+                    gold_cost: 300,
+                    health: 100,
+                    flags: door_flag::IS_BARRICADE,
+                    ..Door::default()
+                },
+            )]));
+        });
+        assert_eq!(world.add_gold(&kwd, PLAYER, None, 1000), 0);
+
+        // Закладка 1×4 на (1..4, 1): волна 0 валидирует рамку и строит
+        // угол от конца — (4, 1).
+        world.queue_room_build((1, 1), (4, 1), 1);
+        world.process_room_actions(&kwd);
+        assert_eq!(world.tile(4, 1).unwrap().terrain_id, TREASURY);
+
+        // Дверь появляется после валидации, но до волны тайла (2, 1).
+        let door = world
+            .add_door_blueprint(&kwd, (2, 1), 1, PLAYER)
+            .expect("door");
+        assert!(world.build_door(door));
+
+        // Волны: (3, 1) строится, (2, 1) пропущен как заблокированный,
+        // (1, 1) строится.
+        world.process_room_actions(&kwd);
+        assert_eq!(world.tile(3, 1).unwrap().terrain_id, TREASURY);
+        world.process_room_actions(&kwd);
+        assert_eq!(world.tile(2, 1).unwrap().terrain_id, FLOOR);
+        assert_eq!(world.tile(2, 1).unwrap().room_id, None);
+        assert!(world.door(door).is_some());
+        world.process_room_actions(&kwd);
+        assert_eq!(world.tile(1, 1).unwrap().terrain_id, TREASURY);
+    }
+
+    /// OD-1 F1 (аудит п.4): `ROOM_TILES_LAID` приходит один раз на закладку
+    /// в её верхнем левом тайле — `(minX, minY)` всех plots, а не в первом
+    /// построенном тайле волны (`notifyBuildEvents`).
+    #[test]
+    fn room_tiles_laid_anchors_at_placement_top_left() {
+        let (kwd, mut world) = build_test_world(|_| {});
+        assert_eq!(world.add_gold(&kwd, PLAYER, None, 1000), 0);
+        world.take_game_events();
+
+        // Первая волна строит (4, 1), якорь — угол всей закладки (1, 1).
+        world.queue_room_build((1, 1), (4, 1), 1);
+        world.process_room_actions(&kwd);
+
+        let events = world.take_game_events();
+        let laid: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == GameEventType::RoomTilesLaid)
+            .collect();
+        assert_eq!(laid.len(), 1);
+        assert_eq!(laid[0].tile, Some((1, 1)));
+        assert_eq!(laid[0].subject_kind, Some(ThingFlag::Room));
+        assert_eq!(laid[0].subject_id, 1);
+
+        // Последующие волны не повторяют объявление.
+        for _ in 0..3 {
+            world.process_room_actions(&kwd);
+        }
+        let events = world.take_game_events();
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == GameEventType::RoomTilesLaid));
     }
 
     /// OD-1 A: волна продажи меняет только свои тайлы — рамка из двух

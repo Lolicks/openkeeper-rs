@@ -1195,14 +1195,15 @@ impl TriggerControl {
                 // `PlayerTriggerControl.java:293-294`: Java всегда false.
                 target_type::PLAYER_CREATURE_SACKED => return false,
                 // `PlayerTriggerControl.java:295-304`: DKII игнорирует
-                // flag/player и сравнивает `Integer.compare(target, value)` с
-                // нулём; для всех компараторов это эквивалентно сравнению
-                // самих чисел. `roomId == 0` — все типы комнат.
+                // flag/player и сравнивает `Integer.compare(target, value)`
+                // с нулём — точным результатом, расширенным во float
+                // (−1/0/1 точны в любом случае). `roomId == 0` — все типы
+                // комнат.
                 target_type::PLAYER_ROOM_FURNITURE => {
                     let room_id = data_u16(data, "roomId") as u8;
                     let target = player.map_or(0, |p| p.furniture_count(room_id));
                     let value = data_u32(data, "value") as i32;
-                    return compare(target, comparison, value);
+                    return compare(target.cmp(&value) as i32, comparison, 0);
                 }
                 // `PlayerTriggerControl.java:305-310`.
                 target_type::PLAYER_SLAPS
@@ -2262,28 +2263,19 @@ fn target_value(base: i32, value: i32, flags: u32) -> i32 {
     }
 }
 
-/// Порт `TriggerControl.compare`.
+/// Порт `TriggerControl.compare` (`TriggerControl.java:356-378`): Java
+/// принимает `float` — все вызовы (`PlayerTriggerControl.java:323`,
+/// `ActionPointTriggerControl.java:188`, `PartyTriggerControl.java:89`,
+/// `CreatureTriggerControl.java:146`) передают int, расширяющийся во float,
+/// поэтому на значениях выше 2²⁴ соседние величины сравниваются как равные
+/// (см. комментарий «Many Prison counters can exceed float's exact integer
+/// range» в `PlayerTriggerControl.java:300-304`).
 fn compare(target: i32, comparison: Option<u8>, value: i32) -> bool {
-    let Some(comparison) = comparison else {
-        return false;
-    };
-    match comparison {
-        comparison_type::LESS_THAN => target < value,
-        comparison_type::LESS_OR_EQUAL_TO => target <= value,
-        comparison_type::EQUAL_TO => target == value,
-        comparison_type::GREATER_THAN => target > value,
-        comparison_type::GREATER_OR_EQUAL_TO => target >= value,
-        comparison_type::NOT_EQUAL_TO => target != value,
-        comparison_type::NONE => false,
-        other => {
-            // Java: `logger.warning("Comparison Type not supported!")`.
-            let _ = other;
-            false
-        }
-    }
+    compare_f32(target as f32, comparison, value as f32)
 }
 
-/// Порт `TriggerControl.compare` (float-вариант для процентов здоровья).
+/// Порт `TriggerControl.compare` (float-вариант; Java-сигнатура
+/// `compare(float, ComparisonType, float)`).
 fn compare_f32(target: f32, comparison: Option<u8>, value: f32) -> bool {
     let Some(comparison) = comparison else {
         return false;
@@ -5547,5 +5539,70 @@ mod tests {
             &[9, 5, 7],
             "порядок редактора: 9 (2), 5 (10), 7 (30)"
         );
+    }
+
+    /// OD-1 F1 (аудит п.5): Java-`compare` принимает float — все вызовы
+    /// передают int, расширяющийся во float, и дальше 2²⁴ соседние величины
+    /// сравниваются как равные (`PlayerTriggerControl.java:300-304`).
+    #[test]
+    fn int_conditions_widen_to_float_like_java() {
+        let mut snapshot = with_player(3, PlayerSnapshot::default());
+        snapshot.players.get_mut(&3).expect("player 3").gold = 16_777_217;
+
+        // 2²⁴ и 2²⁴ + 1 во float равны: EQUAL_TO срабатывает, GREATER_THAN нет.
+        assert!(player_condition(
+            target_type::PLAYER_GOLD,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("flag", 1), ("value", 16_777_216)],
+            &snapshot,
+        ));
+        assert!(!player_condition(
+            target_type::PLAYER_GOLD,
+            Some(comparison_type::GREATER_THAN),
+            3,
+            &[("flag", 1), ("value", 16_777_216)],
+            &snapshot,
+        ));
+
+        // В точном диапазоне float сравнение остаётся строгим.
+        snapshot.players.get_mut(&3).expect("player 3").gold = 5;
+        assert!(!player_condition(
+            target_type::PLAYER_GOLD,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("flag", 1), ("value", 6)],
+            &snapshot,
+        ));
+    }
+
+    /// OD-1 F1 (аудит п.5): `PlayerTriggerControl.java:304` сравнивает
+    /// `Integer.compare(target, value)` с нулём — точный результат
+    /// (−1/0/1), расширенный во float, даже дальше 2²⁴.
+    #[test]
+    fn room_furniture_compares_via_integer_compare_exactly() {
+        let mut snapshot = with_player(3, PlayerSnapshot::default());
+        snapshot
+            .players
+            .get_mut(&3)
+            .expect("player 3")
+            .furniture
+            .insert(0, 16_777_217);
+
+        // Integer.compare(16_777_217, 16_777_216) = 1 > 0: не «равно».
+        assert!(player_condition(
+            target_type::PLAYER_ROOM_FURNITURE,
+            Some(comparison_type::GREATER_THAN),
+            3,
+            &[("roomId", 0), ("value", 16_777_216)],
+            &snapshot,
+        ));
+        assert!(!player_condition(
+            target_type::PLAYER_ROOM_FURNITURE,
+            Some(comparison_type::EQUAL_TO),
+            3,
+            &[("roomId", 0), ("value", 16_777_216)],
+            &snapshot,
+        ));
     }
 }

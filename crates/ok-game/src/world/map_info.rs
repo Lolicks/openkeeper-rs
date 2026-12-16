@@ -368,7 +368,7 @@ impl World {
     /// Порт `GameWorldController.isConstructionBlocked` (Java
     /// GameWorldController.java:505-515): на тайле стоит дверь, ловушка или
     /// блокирующий объект.
-    fn is_construction_blocked(&self, tile: Point) -> bool {
+    pub(super) fn is_construction_blocked(&self, tile: Point) -> bool {
         if self.doors_at(tile).next().is_some() {
             return true;
         }
