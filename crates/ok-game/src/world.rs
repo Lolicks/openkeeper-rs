@@ -1707,6 +1707,27 @@ impl World {
         });
     }
 
+    /// `GameWorldController.getGold`: куча золота для руки игрока, как её
+    /// создаёт `objectsController.addLooseGold(0, 0, amount, maxGold)`
+    /// (нейтральная, тайл 0,0, вместимость `maxGold`).
+    pub fn hand_gold_object(&self, amount: i32, max_gold: i32) -> WorldObject {
+        WorldObject {
+            object_id: OBJECT_GOLD_ID,
+            owner_id: NEUTRAL_PLAYER_ID,
+            position: [0.0, FLOOR_HEIGHT, 0.0],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: Some(amount),
+            loose_gold_max: Some(max_gold),
+            health: self.hand_catalog.gold_health,
+            damage: 0,
+            regeneration: self.hand_catalog.gold_regeneration,
+            regeneration_time: None,
+            decay: None,
+        }
+    }
+
     /// Порт `ObjectsController.addLooseGold(x, y, gold, maxGold)` (Java
     /// `RoomGoldControl.destroy`, `GameWorldController.returnSaleRevenue`):
     /// создать НОВЫЕ кучи по `max_gold` каждая, без слияния с уже лежащими

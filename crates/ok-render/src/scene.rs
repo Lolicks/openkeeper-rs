@@ -5949,6 +5949,10 @@ impl App {
             HudAction::TogglePanel => {
                 self.hud_state.message_box_visible = !self.hud_state.message_box_visible
             }
+            // `grabGold()`: взять до 100 золота из сокровищниц в руку.
+            HudAction::GrabGold => {
+                self.grab_gold(100);
+            }
             // `cancelCallToArms()`: знамя опускается, если оно поднято и
             // волна уже началась (`ObjectsController.cancelCallToArms`).
             HudAction::CallToArms => {
@@ -6026,6 +6030,29 @@ impl App {
             }
         }
         true
+    }
+
+    /// `PlayerScreenController.grabGold` -> `PlayerState.grabGold(100)` ->
+    /// `GameWorldController.getGold(amount, playerId)`: если рука не полна,
+    /// из сокровищниц забирается не больше `amount` и не больше
+    /// `MAX_GOLD_PILE_OUTSIDE_TREASURY`, куча кладётся в руку.
+    fn grab_gold(&mut self, amount: i32) {
+        if self.hand_is_full() {
+            return;
+        }
+        let Some(world) = self.world.as_mut() else { return };
+        let max_gold = world.level_variable(MiscType::MaxGoldPileOutsideTreasury.value());
+        let real_amount = amount.min(max_gold);
+        let left = world.substract_gold(real_amount, LOCAL_PLAYER);
+        let taken = real_amount - left;
+        if taken <= 0 {
+            return;
+        }
+        // `objectsController.addLooseGold(0, 0, realAmount, maxGold)`:
+        // куча золота на тайле (0, 0), нейтральная, затем в руку.
+        let pile = world.hand_gold_object(taken, max_gold);
+        let max = self.hand_max();
+        self.hand.push(HandItem::Object(pile), max);
     }
 
     /// Команды открытой полной карты: растр и оверлей из мира.
