@@ -1334,6 +1334,8 @@ impl MenuApp {
                 self.credits_last = Instant::now();
                 fill_credits(&mut self.doc, &self.assets.texts);
             }
+            // `unlockMPDMaps`: уровень открыт, если предыдущий MPD пройден.
+            "myPetDungeon" => unlock_mpd_maps(&mut self.doc, &self.progress),
             _ => {}
         }
     }
@@ -2787,6 +2789,53 @@ fn fill_movies(doc: &mut UiDocument, progress: &CampaignProgress, texts: &HashMa
         };
         list.children.push(row);
     }
+}
+
+/// `unlockMPDMaps`: экран `myPetDungeon` открывает `mpdN`, когда пройден
+/// `MPD(N-1)`. В разметке заблокированные строки помечены стилем
+/// `menuTextDisabled` и без действия; открытая получает стиль `menuText`
+/// и `selectMPDLevel(N)`.
+fn unlock_mpd_maps(doc: &mut UiDocument, progress: &CampaignProgress) {
+    let Some(screen) = doc.screen_mut("myPetDungeon") else {
+        return;
+    };
+    let Some(list) = find_node_mut(&mut screen.root, "mpdList") else {
+        return;
+    };
+    for index in 2..=6u8 {
+        let previous = CampaignLevel::new(LevelType::MPD, index - 1);
+        if progress.level_status(&previous) != LevelStatus::Completed {
+            continue;
+        }
+        let id = format!("mpd{index}");
+        let Some(node) = find_node_mut_in(list, &id) else {
+            continue;
+        };
+        if node
+            .attrs
+            .get("style")
+            .map(String::as_str)
+            != Some("menuTextDisabled")
+        {
+            continue;
+        }
+        node.attrs.insert("style".to_string(), "menuText".to_string());
+        node.attrs.insert(
+            "click".to_string(),
+            format!("selectMPDLevel({index})"),
+        );
+    }
+}
+
+/// Найти узел по id в поддереве (для `unlock_mpd_maps`, где список может
+/// быть вложенным).
+fn find_node_mut_in<'a>(node: &'a mut UiNode, id: &str) -> Option<&'a mut UiNode> {
+    if node.id.as_deref() == Some(id) {
+        return Some(node);
+    }
+    node.children
+        .iter_mut()
+        .find_map(|child| find_node_mut_in(child, id))
 }
 
 /// Экран лобби (`showSkirmishLobbyScreen`): таблица участников в
