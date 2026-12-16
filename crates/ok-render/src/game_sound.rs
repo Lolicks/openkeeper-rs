@@ -61,6 +61,10 @@ const DESTROYED: u32 = 0xF4;
 const ELECTRIC_CHAIR_ZAP: u32 = 0xFB;
 const CREATURE_ELECTROCUTED: u32 = 0x156;
 const CREATURE_TORTURED: u32 = 0xCF;
+// `ThingSounds.CREATURE_TORTURE_FIRE/WATER`: жертва вверх ногами на колесе
+// над углями/водой.
+const CREATURE_TORTURE_FIRE: u32 = 0x31B;
+const CREATURE_TORTURE_WATER: u32 = 0x31C;
 const CREATURE_SACRIFICE: u32 = 0xE2;
 const ROOM_CASINO_DISCO_MUSIC: u32 = 0x316;
 const ROOM_CASINO_DISCO_OVER: u32 = 0x33E;
@@ -477,6 +481,24 @@ fn sounds_for(event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
         }
         GameEventType::TortureWheel => {
             add(&mut sounds, subject.clone(), CREATURE_TORTURED, position);
+            // Жертва на настенном колесе висит вверх ногами: раз в секунду,
+            // пока она в этом положении, подставка с углями/водой брызгает,
+            // а жертва кричит своими звуками (DK II 0x499300).
+            if let Some((coals, trough_position)) = torture_trough(world, event) {
+                // Звук принадлежит категории самого существа
+                // (`creature.getSoundCategory()`), не подставки.
+                let victim_category = category(kwd, event.target_kind, event.target_id)
+                    .unwrap_or_default();
+                sounds.push(EventSound::Clip {
+                    category: victim_category,
+                    event: if coals {
+                        CREATURE_TORTURE_FIRE
+                    } else {
+                        CREATURE_TORTURE_WATER
+                    },
+                    position: Some(trough_position),
+                });
+            }
         }
         GameEventType::TortureConverted => {
             sounds.push(EventSound::Speech(MENTOR_TORTC004));
@@ -637,6 +659,29 @@ fn add(
 }
 
 /// `GameEventSounds.getCategory`: категория типа вещи по её id.
+/// Подставка с углями/водой под жертвой настенного колеса: тайл и вид
+/// (угли?). В Java `splashTrough` из `TortureWheelSpinControl` срабатывает
+/// раз в секунду, пока жертва висит вверх ногами (сектор поворота колеса
+/// 0x3A0..0x45F). Угловое положение колеса в порте не хранится (`rotation`
+/// объекта статичен), поэтому брызги идут раз в секунду, пока жертва висит
+/// на подставке.
+fn torture_trough(world: &World, event: &GameEvent) -> Option<(bool, Position)> {
+    let GameEventEntity::Creature(victim) = event.entity? else {
+        return None;
+    };
+    let creature = world.creature(victim)?;
+    let tile = position_tile(creature.pose.position)?;
+    // Подставка с углями (62) и водой (63) на тайле жертвы.
+    let (_, trough) = world.objects().find(|(_, object)| {
+        (object.object_id == 62 || object.object_id == 63)
+            && position_tile([object.position[0], object.position[2]]) == Some(tile)
+    })?;
+    Some((
+        trough.object_id == 62,
+        Position::new(trough.position[0], trough.position[2]),
+    ))
+}
+
 fn category(kwd: &KwdFile, kind: Option<ThingFlag>, id: i32) -> Option<String> {
     let kind = kind?;
     let category = match kind {
