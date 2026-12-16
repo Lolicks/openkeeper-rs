@@ -2875,6 +2875,65 @@ fn push_flower_quad(
     ]);
 }
 
+/// Квад-билборд `width x height` (в тайлах) с центром в `center`,
+/// развёрнутый к камере: так Java рисует спрайт выстрела
+/// (`ShotLoader.createSprite` + `BillboardControl`, размер из записи).
+#[allow(clippy::too_many_arguments)]
+fn append_billboard(
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
+    center: [f32; 3],
+    size: [f32; 2],
+    color: u32,
+    texture: &str,
+    additive: bool,
+    camera_eye: [f32; 3],
+) {
+    let key = (
+        texture.to_string(),
+        true,
+        additive,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        DeformKind::None,
+    );
+    let group_idx = *index_by_key.entry(key).or_insert_with(|| {
+        groups.push(scene_group(
+            Some(texture.to_string()),
+            true,
+            additive,
+            true,
+            false,
+            false,
+            false,
+            DeformKind::None,
+        ));
+        groups.len() - 1
+    });
+    let (right, up) = billboard_axes(center, camera_eye);
+    let (half_w, half_h) = (size[0] * 0.5, size[1] * 0.5);
+    let at = |sx: f32, sy: f32, u: f32, v: f32| Vertex {
+        x: center[0] + right[0] * sx * half_w + up[0] * sy * half_h,
+        y: center[1] + right[1] * sx * half_w + up[1] * sy * half_h,
+        z: center[2] + right[2] * sx * half_w + up[2] * sy * half_h,
+        color,
+        u,
+        v,
+    };
+    groups[group_idx].vertices.extend([
+        at(-1.0, -1.0, 0.0, 1.0),
+        at(1.0, -1.0, 1.0, 1.0),
+        at(1.0, 1.0, 1.0, 0.0),
+        at(-1.0, -1.0, 0.0, 1.0),
+        at(1.0, 1.0, 1.0, 0.0),
+        at(-1.0, 1.0, 0.0, 0.0),
+    ]);
+}
+
 /// Билинейный сэмпл ARGB-текстуры, как `texture2D` на GPU. Координаты в
 /// [0,1], `v` — сверху вниз (как у D3D-текстуры).
 fn flower_sample(pixels: &[u32], width: u32, height: u32, u: f32, v: f32) -> [f32; 4] {
@@ -4271,6 +4330,76 @@ fn build_scene(
                 );
                 if animated {
                     has_animations = true;
+                }
+            }
+        }
+    }
+
+    // Выстрелы (ShotLoader): летящий снаряд рисуется мешем или спрайтом
+    // на своей позиции. Только динамика: они живут такт.
+    if build_dynamic {
+        if let Some(shots) = kwd.shots.as_ref() {
+            for shot in world.shots() {
+                let Some(definition) = shots.get(&shot.shot_id) else {
+                    continue;
+                };
+                let Some(resource) = definition.mesh_resource.as_ref() else {
+                    continue;
+                };
+                if resource.name.is_empty() {
+                    continue;
+                }
+                match &resource.data {
+                    // Меши выстрела берутся из Meshes.WAD.
+                    ok_assets::kwd::art::ArtResourceData::Mesh { scale, .. }
+                    | ok_assets::kwd::art::ArtResourceData::AnimatingMesh { .. } => {
+                        let Some(meshes) = meshes.as_deref_mut() else {
+                            continue;
+                        };
+                        let Some(mesh) = meshes.get(&resource.name) else {
+                            continue;
+                        };
+                        let scale = match &resource.data {
+                            ok_assets::kwd::art::ArtResourceData::Mesh { scale, .. } => *scale,
+                            _ => 1.0,
+                        };
+                        append_mesh(
+                            &mut groups,
+                            &mut index_by_key,
+                            mesh,
+                            shot.rotation,
+                            shot.position,
+                            argb(255, 255, 255, 255),
+                            textures,
+                            false,
+                            DeformKind::None,
+                            TextureVariant::Default,
+                            None,
+                        );
+                        // Масштаб меша записи (`scale`) не несёт append_mesh;
+                        // для выстрелов он равен 1 у всех снарядов.
+                        let _ = scale;
+                    }
+                    // Спрайт — картинка к камере, размер из записи.
+                    ok_assets::kwd::art::ArtResourceData::Sprite { width, height, .. } => {
+                        let Some(tex) = textures
+                            .filter(|cache| cache.has(&resource.name))
+                            .map(|_| resource.name.clone())
+                        else {
+                            continue;
+                        };
+                        append_billboard(
+                            &mut groups,
+                            &mut index_by_key,
+                            shot.position,
+                            [*width, *height],
+                            argb(255, 255, 255, 255),
+                            &tex,
+                            false,
+                            camera_eye,
+                        );
+                    }
+                    _ => {}
                 }
             }
         }
