@@ -5833,6 +5833,10 @@ impl App {
         let size = self.window.as_ref()?.inner_size();
         let world = self.world.as_ref()?;
         let mut values = HudValues::panel_from_world(world, LOCAL_PLAYER).unwrap_or_default();
+        // `updateSpellRecharge`: остаток перезарядки заклинаний в иконках
+        // вкладки (пауза останавливает отсчёт, а игровое время в паузе уже
+        // не растёт).
+        values.spell_recharge = crate::hud::spell_recharge_from_world(world, &self.kwd, LOCAL_PLAYER);
         // Панель `tooltip`: наведение на кнопку HUD (`simpleHintEx`) важнее
         // подсказки карты. Уход с кнопки (`onEndHover`) очищает текст, а
         // без кнопки под курсором панель показывает подсказку карты.
