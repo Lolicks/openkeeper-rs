@@ -722,6 +722,9 @@ struct App {
     interaction_item: i32,
     /// Итог игры уже записан в `OPENKEEPER_RESULT_FILE` (пишем один раз).
     result_reported: bool,
+    /// Итог показан экраном `EndGameState`: мир стоит, пока игрок не
+    /// подтвердит (выход окна).
+    end_game: Option<GameResult>,
     /// Порт `GameEventSoundPlayer`: звуки событий и дверей (R...).
     game_sounds: GameSoundPlayer,
     /// Анимация камеры от триггерных событий (zoom/rotate/path).
@@ -7765,6 +7768,15 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. } => {
+                // Экран итога (`EndGameState.onKeyEvent`): после итога мир
+                // стоит, любая клавиша подтверждает и закрывает окно (итог
+                // уже записан в файл, меню покажет дебрифинг).
+                if self.end_game.is_some() {
+                    if event.state == ElementState::Pressed {
+                        event_loop.exit();
+                    }
+                    return;
+                }
                 // Консоль (F11): открытая перехватывает ввод, как Nifty-
                 // консоль в Java (`ConsoleState` выключает взаимодействие).
                 if event.state == ElementState::Pressed {
@@ -8036,6 +8048,12 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
+                if self.end_game.is_some() {
+                    if state == ElementState::Pressed {
+                        event_loop.exit();
+                    }
+                    return;
+                }
                 if self.fullscreen_map.is_open() {
                     if state == ElementState::Released {
                         self.fullscreen_map_click(true);
@@ -8102,6 +8120,33 @@ impl ApplicationHandler for App {
 ///
 /// Содержимое — `won`/`lost`; меню читает файл после выхода дочернего
 /// процесса. Без переменной окружения результат только логируется.
+/// Экран итога игры (`EndGameState`): широкий экран с текстом 2901
+/// (`setGeneralText` в субтитре `speechText`) и затемнением; `SPACE`
+/// (здесь любая клавиша/клик) закрывает окно с записанным итогом.
+fn end_game_commands(result: GameResult, text: &str, width: f32, height: f32) -> Vec<ok_ui::DrawCommand> {
+    let _ = result;
+    let mut commands = vec![ok_ui::DrawCommand {
+        rect: [0.0, 0.0, width, height],
+        kind: ok_ui::DrawKind::Solid {
+            color: 0xC000_0000,
+        },
+    }];
+    if !text.is_empty() {
+        commands.push(ok_ui::DrawCommand {
+            rect: [width * 0.05, height * 0.88, width * 0.9, height * 0.12 - 8.0],
+            kind: ok_ui::DrawKind::Text {
+                text: text.to_string(),
+                font: "Ingame18".to_string(),
+                size: 18,
+                color: 0xFFBB_BCBB,
+                halign: ok_ui::HAlign::Center,
+                valign: ok_ui::VAlign::Center,
+            },
+        });
+    }
+    commands
+}
+
 fn write_game_result(result: GameResult) {
     let text = match result {
         GameResult::Won => "won",
@@ -9566,7 +9611,9 @@ impl App {
         }
 
         // Порт `GameController.endGame`: раз в кадр проверяем итог игры.
-        // Записываем его один раз и продолжаем работу до закрытия окна.
+        // Победа/поражение один раз записывают результат и открывают экран
+        // `EndGameState` (в порте — строка итога и выход по любой клавише),
+        // как в Java: игра замирает до подтверждения.
         let game_result = self
             .world
             .as_ref()
@@ -9577,7 +9624,25 @@ impl App {
             {
                 self.result_reported = true;
                 write_game_result(result);
+                self.end_game = Some(result);
             }
+        }
+        if let Some(result) = self.end_game {
+            // Мир стоит, пока игрок не подтвердит итог (любая клавиша/клик
+            // закрывает окно, `EndGameState.onKeyEvent`). Кадр всё равно
+            // рисуется: последняя сцена и строка итога поверх неё.
+            if let Some(size) = self.window.as_ref().map(|window| window.inner_size()) {
+                let (width, height) = (size.width.max(1) as f32, size.height.max(1) as f32);
+                let mut commands = self.hud_commands().unwrap_or_default();
+                // `setGeneralText(2901)`: текст из словаря уровня.
+                let text = self.level_texts.resolve("${level.2901}");
+                commands.extend(end_game_commands(result, &text, width, height));
+                self.render_frame(Some(commands), None, None, t);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            return;
         }
 
         if tiles_changed {
@@ -9707,70 +9772,31 @@ impl App {
         }
         // `Setting.USE_CURSORS`: свои курсоры DK2 из WAD; выключено —
         // обычный указатель системы (рисуем только встроенный POINTER).
-        let cursor_draw = render_cursor_position.and_then(|position| {
-            let kind = if self.settings_use_cursors {
-                kind
-            } else {
-                CursorKind::Pointer
-            };
-            let image = self.cursors.load_with_fallback(kind)?;
-            Some(CursorDraw {
-                image,
+        let cursor_kind = if self.settings_use_cursors {
+            kind
+        } else {
+            CursorKind::Pointer
+        };
+        // Образ курсора копируется: кеш курсоров заимствован из self, а
+        // render_frame берёт self мутабельно.
+        let cursor_image = self
+            .cursors
+            .load_with_fallback(cursor_kind)
+            .cloned();
+        let cursor_draw = match (render_cursor_position, cursor_image.as_ref()) {
+            (Some(position), Some(image)) => Some(CursorDraw {
                 screen: [position[0] as f32, position[1] as f32],
                 frame: cursor::frame_index(image.layout.frames, cursor_time),
-            })
-        });
-
-        // U22: та же деформация, что и у вершин мира.
-        let deform = {
-            let deformer = self.deformer.as_ref();
-            move |point: [f32; 3]| deformer.map_or(point, |deformer| deformer.deform(point))
+                image,
+            }),
+            _ => None,
         };
-        // Follow-up: yaw-поворот диска и контур обзора (`MinimapFrustum`)
-        // требуют произвольного квада/полигона; `ok_ui::DrawCommand` их не
-        // выражает, поэтому панель остаётся north-up.
-        let render_started = Instant::now();
-        if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
-            if !r.scene_uploaded {
-                // Повторяем до успеха (старые драйверы отказывают до показа окна)
-                if let Err(e) = r.upload_scene(scene) {
-                    log::warn!("upload retry: {e}");
-                }
-            }
-            // U22: контур по деформированному рельефу. Когда оригинальный
-            // HUD загружен, его команды рисуются поверх мира и до курсора.
-            let rendered = if let (Some(commands), Some(ui_textures), Some(assets)) =
-                (ui_hud.as_ref(), self.textures.as_ref(), self.hud_assets.as_ref())
-            {
-                r.render_frame_with_ui_deformed(
-                    &self.camera,
-                    scene,
-                    self.textures.as_ref(),
-                    [0.05, 0.15, 0.05, 1.0],
-                    outline,
-                    &deform,
-                    render_cursor_position,
-                    cursor_draw,
-                    commands,
-                    &assets.fonts,
-                    ui_textures,
-                )
-            } else {
-                r.render_frame_deformed(
-                    &self.camera,
-                    scene,
-                    self.textures.as_ref(),
-                    [0.05, 0.15, 0.05, 1.0],
-                    outline,
-                    &deform,
-                    render_cursor_position,
-                    cursor_draw,
-                )
-            };
-            if let Err(e) = rendered {
-                log::error!("render_frame: {e}");
-            }
 
+        // U22: та же деформация, что и у вершин мира; сам рендер вынесен
+        // в render_frame (тот же путь у кадра итога игры).
+        let render_started = Instant::now();
+        self.render_frame(ui_hud, outline, cursor_draw, t);
+        if let Some(r) = &self.renderer {
             // Автоскриншот (автономная проверка)
             if let Some((path, delay)) = &self.shot {
                 if !self.shot_taken && t >= *delay {
@@ -9816,6 +9842,70 @@ impl App {
                 self.prof_last = nowp;
             }
         }
+    }
+
+    /// Отрисовать кадр: сцена мира, контур выделения, рука-курсор и команды
+    /// UI (`ui_hud`) поверх. Общий путь обычного кадра и кадра итога игры.
+    fn render_frame(
+        &mut self,
+        ui_hud: Option<Vec<ok_ui::DrawCommand>>,
+        outline: Option<SelectionOutline>,
+        cursor_draw: Option<CursorDraw>,
+        t: f32,
+    ) {
+        let _ = t;
+        // U22: та же деформация, что и у вершин мира.
+        let deform = {
+            let deformer = self.deformer.as_ref();
+            move |point: [f32; 3]| deformer.map_or(point, |deformer| deformer.deform(point))
+        };
+        // Follow-up: yaw-поворот диска и контур обзора (`MinimapFrustum`)
+        // требуют произвольного квада/полигона; `ok_ui::DrawCommand` их не
+        // выражает, поэтому панель остаётся north-up.
+        let render_started = Instant::now();
+        let render_cursor_position = self.pointer_position().map(|p| [p.x, p.y]);
+        if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
+            if !r.scene_uploaded {
+                // Повторяем до успеха (старые драйверы отказывают до показа окна)
+                if let Err(e) = r.upload_scene(scene) {
+                    log::warn!("upload retry: {e}");
+                }
+            }
+            // U22: контур по деформированному рельефу. Когда оригинальный
+            // HUD загружен, его команды рисуются поверх мира и до курсора.
+            let rendered = if let (Some(commands), Some(ui_textures), Some(assets)) =
+                (ui_hud.as_ref(), self.textures.as_ref(), self.hud_assets.as_ref())
+            {
+                r.render_frame_with_ui_deformed(
+                    &self.camera,
+                    scene,
+                    self.textures.as_ref(),
+                    [0.05, 0.15, 0.05, 1.0],
+                    outline,
+                    &deform,
+                    render_cursor_position,
+                    cursor_draw,
+                    commands,
+                    &assets.fonts,
+                    ui_textures,
+                )
+            } else {
+                r.render_frame_deformed(
+                    &self.camera,
+                    scene,
+                    self.textures.as_ref(),
+                    [0.05, 0.15, 0.05, 1.0],
+                    outline,
+                    &deform,
+                    render_cursor_position,
+                    cursor_draw,
+                )
+            };
+            if let Err(e) = rendered {
+                log::error!("render_frame: {e}");
+            }
+        }
+        self.prof_render += render_started.elapsed().as_secs_f64();
     }
 }
 
@@ -10040,6 +10130,7 @@ pub fn run(
         interaction_kind: InteractionKind::None,
         interaction_item: 0,
         result_reported: false,
+        end_game: None,
         game_sounds: GameSoundPlayer::default(),
         trigger_camera: None,
         widescreen: false,
