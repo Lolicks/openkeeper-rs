@@ -4351,17 +4351,13 @@ fn build_scene(
                 }
                 match &resource.data {
                     // Меши выстрела берутся из Meshes.WAD.
-                    ok_assets::kwd::art::ArtResourceData::Mesh { scale, .. }
+                    ok_assets::kwd::art::ArtResourceData::Mesh { .. }
                     | ok_assets::kwd::art::ArtResourceData::AnimatingMesh { .. } => {
                         let Some(meshes) = meshes.as_deref_mut() else {
                             continue;
                         };
                         let Some(mesh) = meshes.get(&resource.name) else {
                             continue;
-                        };
-                        let scale = match &resource.data {
-                            ok_assets::kwd::art::ArtResourceData::Mesh { scale, .. } => *scale,
-                            _ => 1.0,
                         };
                         append_mesh(
                             &mut groups,
@@ -4376,9 +4372,6 @@ fn build_scene(
                             TextureVariant::Default,
                             None,
                         );
-                        // Масштаб меша записи (`scale`) не несёт append_mesh;
-                        // для выстрелов он равен 1 у всех снарядов.
-                        let _ = scale;
                     }
                     // Спрайт — картинка к камере, размер из записи.
                     ok_assets::kwd::art::ArtResourceData::Sprite { width, height, .. } => {

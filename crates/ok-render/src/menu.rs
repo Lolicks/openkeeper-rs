@@ -1171,14 +1171,11 @@ impl MenuApp {
         };
         // Разрешение ближе всего к окну (`SingleBarLoadingState`:
         // двоичный поиск по доступным ширинам).
-        let (width, height) = self
+        let width = self
             .window
             .as_ref()
-            .map(|window| {
-                let size = window.inner_size();
-                (size.width.max(1), size.height.max(1))
-            })
-            .unwrap_or((1024, 768));
+            .map(|window| window.inner_size().width.max(1))
+            .unwrap_or(1024);
         let screens = [
             (400u32, 300u32),
             (512, 384),
