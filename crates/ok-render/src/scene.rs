@@ -777,6 +777,8 @@ struct App {
     settings_volumes: Volumes,
     /// `Setting.USE_CURSORS`: свои курсоры DK2 из WAD или системный.
     settings_use_cursors: bool,
+    /// `Setting.MAP`: клавиша полной карты (по умолчанию M).
+    settings_map_key: KeyCode,
     /// Время прошлого кадра (нужно пересборке сцены без аргумента `dt`).
     last_dt: f32,
     /// Навигация камеры по своим дверям/ловушкам Мастерской.
@@ -7886,7 +7888,9 @@ impl ApplicationHandler for App {
                     if !event.repeat && !self.console.is_open() {
                         let escape = event.physical_key == PhysicalKey::Code(KeyCode::Escape);
                         // `Setting.MAP` по умолчанию M (`Settings.java`).
-                        let map_key = event.physical_key == PhysicalKey::Code(KeyCode::KeyM);
+                        // `Main.getUserSettings().getInteger(Setting.MAP)`.
+                        let map_key = event.physical_key
+                            == PhysicalKey::Code(self.settings_map_key);
                         if map_key || (escape && self.fullscreen_map.is_open()) {
                             let can_open = self.can_open_fullscreen_map();
                             if !matches!(
@@ -10121,6 +10125,7 @@ pub fn run(
         },
         settings_volumes: settings.volumes(),
         settings_use_cursors: settings.use_cursors,
+        settings_map_key: KeyCode::KeyM,
         pressed: HashSet::new(),
         cursor: None,
         fullscreen_map: ok_game::fullscreen_map::FullscreenMapState::default(),
