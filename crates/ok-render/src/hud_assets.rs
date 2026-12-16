@@ -757,6 +757,22 @@ impl HudAssets {
                 }
             }
         }
+        // Панель бесов (`workerAmount`) слева от прокрутки: её цифры делают
+        // то же, что карточка беса (`pickUp`/`zoomTo` с состоянием).
+        if active_tab == HudTab::Creatures {
+            if let (Some(rect), Some(items)) = (screen.rect("tab-creature-scroll"), state_items) {
+                let panel = [rect[0] - 35.0, rect[1], 32.0, 128.0];
+                let inside = x >= panel[0]
+                    && y >= panel[1]
+                    && x <= panel[0] + panel[2]
+                    && y <= panel[1] + panel[3];
+                if inside {
+                    if let Some(worker) = items.iter().find(|item| item.is_worker) {
+                        return Some(HudAction::Item(active_tab, worker.id));
+                    }
+                }
+            }
+        }
         // Стрелки прокрутки вкладки (`#forward`/`#back` в `tabScroll`,
         // вертикальная полоса 32px слева от контента).
         if let Some(rect) = screen.rect("tab-scroll") {
