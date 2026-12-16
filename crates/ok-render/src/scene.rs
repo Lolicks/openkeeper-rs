@@ -6212,6 +6212,11 @@ impl App {
             }
             // `mapbf-00`: полноэкранная карта не портирована.
             HudAction::Query => {
+                // `playButtonSound(GUI_BUTTON_INFO)`: клик по кнопке запроса
+                // миникарты звучит и без открытия карты.
+                if let Some(audio) = &self.audio {
+                    audio.play("GUI_BUTTON_INFO", 260, None);
+                }
                 log::debug!("HUD: Query (полноэкранная карта не перенесена)");
             }
             // `select(type, id)` из `PlayerScreenController`: режим руки.
