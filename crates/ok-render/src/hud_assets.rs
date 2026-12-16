@@ -1072,6 +1072,15 @@ ooms	ba");
                 kind: DrawKind::Solid { color: 0x8000_0000 },
             });
         }
+        // Нехватает золота/маны: `onCustom colorBar #000000AA
+        // customKey="unaffordable"` (`updateRoomAffordability` и
+        // `updateSpellAffordability`).
+        if item.enabled && !item.affordable {
+            commands.push(DrawCommand {
+                rect: [x, y, height, height],
+                kind: DrawKind::Solid { color: 0xAA00_0000 },
+            });
+        }
         // Наведение/выбор: выделенный кадр `selected-<type>.png` поверх.
         if hovered == Some(item.id) {
             let selected = format!("Textures/GUI/Icons/selected-{}.png", match item.kind {
