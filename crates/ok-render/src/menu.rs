@@ -1193,6 +1193,17 @@ impl MenuApp {
                 self.show_screen("singlePlayer");
                 return;
             }
+            // `selectMPDLevel(N)`: брифинг MPD-уровня, как у кампании.
+            action if action.starts_with("selectMPDLevel(") => {
+                if let Some(number) = action
+                    .strip_prefix("selectMPDLevel(")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .and_then(|number| number.parse::<u8>().ok())
+                {
+                    self.select_campaign(CampaignLevel::new(LevelType::MPD, number));
+                }
+                return;
+            }
             _ => {}
         }
         if let Some(index) = action
