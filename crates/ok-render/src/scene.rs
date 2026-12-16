@@ -782,6 +782,9 @@ struct App {
     /// `MapHoverHint` тумана: сколько секунд курсор на неисследованном тайле
     /// (через 1.5 с рядом с рукой появляется текст 348).
     fog_hint_elapsed: f32,
+    /// Время последних брызг подставки колеса пыток: в Java `splashTrough`
+    /// срабатывает раз в секунду (`TortureWheelSpinControl.lastSecond`).
+    last_trough_splash: f64,
     /// `hint`-эффект Nifty: элемент HUD под курсором и время наведения
     /// (текст показывается через `hintDelay` 200 мс).
     hint_target: Option<crate::hud::TooltipTarget>,
@@ -3190,6 +3193,21 @@ fn append_creature_flowers(
             creature.position()[1] + creature.height,
             creature.pose.position[1],
         ];
+        // Жертва на настенном колесе висит перед колесом
+        // (`TortureWheelSpinControl.WALL_WHEEL_VICTIM_DISTANCE`), а её
+        // модель поворачивается в плоскость колеса вместе с ним.
+        let wall_wheel = creature.is_tortured().then(|| {
+            let tile = ok_game::movement::position_tile(creature.pose.position)?;
+            world.objects().find_map(|(_, object)| {
+                (object.object_id == ok_game::world::OBJECT_TORTURE_WHEEL_ID
+                    && object.position[1] > ok_game::world::FLOOR_HEIGHT
+                    && ok_game::movement::position_tile([
+                        object.position[0],
+                        object.position[2],
+                    ]) == Some(tile))
+                .then_some(tile)
+            })
+        }).flatten();
         let experience = if creature.experience_to_next_level > 0 {
             (creature.experience as f32 / creature.experience_to_next_level as f32)
                 .clamp(0.0, 1.0)
@@ -3205,6 +3223,7 @@ fn append_creature_flowers(
             Some(1) => Some("GUI/moods/Objective-2"),
             _ => None,
         };
+        let _ = wall_wheel;
         append_flower(
             groups,
             index_by_key,
@@ -9460,6 +9479,36 @@ impl App {
                     .spawn_in(world, effect, [position[0], height, position[2]], 0, false);
             }
         }
+        // `splashTrough`: раз в секунду, пока жертва на колесе висит вверх
+        // ногами, подставка под ней брызгает эффектом углей/воды
+        // (`TORTURE_COALS_EFFECT_ID` / `TORTURE_WATER_EFFECT_ID`). Секунда
+        // общая на все колёса (`TortureWheelSpinControl` на каждом делят
+        // игровой таймер), событие приходит каждый такт.
+        if let Some(world) = self.world.as_ref() {
+            let second = world.game_time().floor();
+            if second != self.last_trough_splash.floor() || self.last_trough_splash.is_infinite() {
+                let splashes: Vec<(u16, [f32; 3])> = frame_events
+                    .iter()
+                    .filter(|event| {
+                        event.event_type == ok_game::world::GameEventType::TortureWheel
+                    })
+                    .filter_map(|event| {
+                        let (coals, trough) = crate::game_sound::torture_trough(world, event)?;
+                        Some((
+                            if coals { 274 } else { 279 },
+                            [trough.x, FLOOR_HEIGHT, trough.y],
+                        ))
+                    })
+                    .collect();
+                if !splashes.is_empty() {
+                    self.last_trough_splash = second;
+                    for (effect, position) in splashes {
+                        self.effects
+                            .spawn_in(world, effect, position, 0, false);
+                    }
+                }
+            }
+        }
         // `SoundEngine.getListener`: тайл камеры (точка взгляда на полу,
         // если камера смотрит вниз), округление `WorldUtils.vectorToPoint`.
         let listener_point = if self.camera.dir[1] < -0.01 {
@@ -9988,6 +10037,7 @@ pub fn run(
         pause_menu: PauseMenu::default(),
         quit_requested: false,
         fog_hint_elapsed: 0.0,
+        last_trough_splash: f64::NEG_INFINITY,
         hint_target: None,
         hint_elapsed: 0.0,
         tile_effects: None,

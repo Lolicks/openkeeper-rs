@@ -662,8 +662,8 @@ fn add(
 /// (угли?). В Java `splashTrough` из `TortureWheelSpinControl` срабатывает
 /// раз в секунду, только пока жертва висит вверх ногами (сектор поворота
 /// колеса 0x3A0..0x45F). Угол колеса — та же формула, что при его отрисовке
-/// (`torture_wheel_angle`).
-fn torture_trough(world: &World, event: &GameEvent) -> Option<(bool, Position)> {
+/// (`torture_wheel_angle`). Используется и звуком, и эффектом брызг.
+pub(crate) fn torture_trough(world: &World, event: &GameEvent) -> Option<(bool, Position)> {
     let GameEventEntity::Creature(victim) = event.entity? else {
         return None;
     };
