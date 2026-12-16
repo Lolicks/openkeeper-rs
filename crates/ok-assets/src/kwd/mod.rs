@@ -20,6 +20,7 @@ pub mod catalog;
 pub mod catalog2;
 pub mod creatures;
 mod misc_type;
+mod paths;
 pub mod terrain;
 pub mod things;
 pub mod triggers;
@@ -798,17 +799,22 @@ impl KwdFile {
             .paths
             .clone();
 
-        // Сначала данные карты (нужны для setWater/setLava при чтении terrain)
+        // Сначала данные карты (нужны для setWater/setLava при чтении terrain).
+        // Порт PathUtils.getRealFileName (PathUtils.java:205-228): пути
+        // разрешаются регистронезависимо с кэшем — Java делает это перед
+        // открытием каждого файла каталога (аудит H2).
         for path in &paths {
             if path.id == MapDataType::MAP {
-                self.load_file(base_path.join(&path.path))?;
+                let resolved = paths::resolve_real_file_name(base_path, Path::new(&path.path))?;
+                self.load_file(resolved)?;
                 break;
             }
         }
         // Затем все остальные каталоги по порядку
         for path in &paths {
             if path.id != MapDataType::MAP {
-                self.load_file(base_path.join(&path.path))?;
+                let resolved = paths::resolve_real_file_name(base_path, Path::new(&path.path))?;
+                self.load_file(resolved)?;
             }
         }
         Ok(())
@@ -1748,5 +1754,73 @@ mod tests {
         assert!(kwd.get_traps().is_empty());
         assert!(kwd.get_keeper_spells().is_empty());
         assert!(kwd.get_shots().is_empty());
+    }
+
+    #[test]
+    fn load_level_set_resolves_paths_case_insensitively() {
+        // Каталог в регистре `data/editor/…`, путь из LEVEL — `Data/Editor/…`:
+        // Java (PathUtils.getRealFileName) такой набор читает, порт без
+        // регистронезависимого разрешения падал бы с KwdError::Io на
+        // case-sensitive ФС (аудит H2).
+        let root = std::env::temp_dir().join(format!(
+            "ok-assets-kwd-level-set-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("data/editor")).unwrap();
+        std::fs::write(
+            root.join("data/editor/ThingsMap.kld"),
+            map_section(2, 2, &[7, 8, 1, 0, 7, 8, 1, 0, 7, 8, 1, 0, 7, 8, 1, 0]),
+        )
+        .unwrap();
+
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                paths: vec![FilePath {
+                    id: MapDataType::MAP,
+                    unknown2: 0,
+                    path: "Data/Editor/ThingsMap.kld".to_string(),
+                }],
+                ..Default::default()
+            }),
+            ..KwdFile::default()
+        };
+
+        kwd.load_level_set(&root).expect("case-insensitive load");
+        let map = kwd.map.expect("map loaded");
+        assert_eq!(map.tiles[0].terrain_id, 7);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn load_level_set_reports_missing_catalog_as_not_found() {
+        let root = std::env::temp_dir().join(format!(
+            "ok-assets-kwd-level-set-missing-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("Data")).unwrap();
+
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                paths: vec![FilePath {
+                    id: MapDataType::MAP,
+                    unknown2: 0,
+                    path: "Data/Nope.kld".to_string(),
+                }],
+                ..Default::default()
+            }),
+            ..KwdFile::default()
+        };
+
+        let err = kwd.load_level_set(&root).unwrap_err();
+        assert!(matches!(err, KwdError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
