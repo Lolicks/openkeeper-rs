@@ -766,6 +766,8 @@ struct App {
     )>,
     /// Громкости каналов из настроек пользователя (`Main.applySoundSettings`).
     settings_volumes: Volumes,
+    /// `Setting.USE_CURSORS`: свои курсоры DK2 из WAD или системный.
+    settings_use_cursors: bool,
     /// Время прошлого кадра (нужно пересборке сцены без аргумента `dt`).
     last_dt: f32,
     /// Навигация камеры по своим дверям/ловушкам Мастерской.
@@ -9370,7 +9372,14 @@ impl App {
                 commands.extend(self.console_commands(width, height));
             }
         }
+        // `Setting.USE_CURSORS`: свои курсоры DK2 из WAD; выключено —
+        // обычный указатель системы (рисуем только встроенный POINTER).
         let cursor_draw = render_cursor_position.and_then(|position| {
+            let kind = if self.settings_use_cursors {
+                kind
+            } else {
+                CursorKind::Pointer
+            };
             let image = self.cursors.load_with_fallback(kind)?;
             Some(CursorDraw {
                 image,
@@ -9659,6 +9668,7 @@ pub fn run(
             scroll_speed: settings.scroll_speed,
         },
         settings_volumes: settings.volumes(),
+        settings_use_cursors: settings.use_cursors,
         pressed: HashSet::new(),
         cursor: None,
         fullscreen_map: ok_game::fullscreen_map::FullscreenMapState::default(),
