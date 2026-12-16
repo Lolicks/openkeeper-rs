@@ -534,6 +534,8 @@ pub enum TooltipTarget {
     TabSpell,
     TabWorkshop,
     CallToArms,
+    /// Вкладка боя (`battleButton`, `fight`): ПКМ зумит к следующей битве.
+    Battle,
 }
 
 /// Порт пары `onHover hint` + `simpleHintEx` из `GameHUD.xml`.
@@ -549,7 +551,7 @@ pub struct TooltipBinding {
 }
 
 /// Все пары подсказок HUD-экрана (без possession/cinematic).
-pub const TOOLTIP_BINDINGS: [TooltipBinding; 15] = [
+pub const TOOLTIP_BINDINGS: [TooltipBinding; 16] = [
     TooltipBinding {
         target: TooltipTarget::Mana,
         hint_key: Some("menu.2133"),
@@ -638,6 +640,12 @@ pub const TOOLTIP_BINDINGS: [TooltipBinding; 15] = [
         target: TooltipTarget::CallToArms,
         hint_key: Some("menu.2589"),
         body_key: Some("menu.2590"),
+        dynamic: false,
+    },
+    TooltipBinding {
+        target: TooltipTarget::Battle,
+        hint_key: Some("menu.2165"),
+        body_key: Some("menu.2166"),
         dynamic: false,
     },
 ];

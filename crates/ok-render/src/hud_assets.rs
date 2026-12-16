@@ -145,6 +145,8 @@ pub enum HudAction {
     CallToArms,
     /// Клик по золоту верхней панели: взять золото в руку (`grabGold()`).
     GrabGold,
+    /// Вкладка боя (`battleButton`, `fight`): ПКМ зумит к следующей битве.
+    Battle,
 }
 
 impl HudAction {
@@ -732,6 +734,11 @@ impl HudAssets {
         if contains("payDayHint") {
             return Some(TooltipTarget::PayDay);
         }
+        // Вкладка боя: у `fight`-контрола нет `HudAction`, но ПКМ по нему
+        // зумит к следующей битве (`zoomToBattle`).
+        if contains("battleButton") {
+            return Some(TooltipTarget::Battle);
+        }
         Some(match self.hit(x, y)? {
             HudAction::PauseMenu => TooltipTarget::PauseMenu,
             HudAction::Query => TooltipTarget::MapQuery,
@@ -746,6 +753,7 @@ impl HudAssets {
             HudAction::CallToArms => TooltipTarget::CallToArms,
             // У золота своя подсказка на `goldButton` (проверяется выше).
             HudAction::GrabGold => TooltipTarget::Gold,
+            HudAction::Battle => TooltipTarget::Battle,
             // Иконки вкладок и прочее без `onHover`-подсказки в панели.
             HudAction::Item(..) | HudAction::TabScrollBack | HudAction::TabScrollForward => {
                 return None

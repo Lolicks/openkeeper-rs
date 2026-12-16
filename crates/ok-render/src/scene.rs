@@ -759,6 +759,9 @@ struct App {
     /// Выбор следующего существа по типу для кликов по карточкам
     /// (`CreatureCardManager.EventListener.selectionIndices`).
     hud_creature_selection: std::collections::HashMap<i16, usize>,
+    /// Следующая битва для клика по вкладке боя (`PlayerScreenController.
+    /// battleIndex`).
+    battle_index: usize,
     /// Атмосфера уровня (`AmbienceDriver`): кровати комнат/местности,
     /// one-shot atmos, треск факела.
     ambience: Option<ok_audio::ambience::AmbienceDriver>,
@@ -5517,6 +5520,22 @@ impl App {
                 }
                 true
             }
+            crate::hud::TooltipTarget::Battle => {
+                // `zoomToBattle`: каждая ПКМ-клика к следующей битве наших
+                // существ (`battleIndex = (battleIndex + 1) % size`).
+                let next = self.world.as_ref().and_then(|world| {
+                    let battles = world.player_battles(LOCAL_PLAYER);
+                    if battles.is_empty() {
+                        return None;
+                    }
+                    self.battle_index = (self.battle_index + 1) % battles.len();
+                    battles.get(self.battle_index).map(|battle| battle.center)
+                });
+                if let Some(position) = next {
+                    self.start_pan(position, false);
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -6141,6 +6160,9 @@ impl App {
             HudAction::GrabGold => {
                 self.grab_gold(100);
             }
+            // Вкладка боя: левый клик ничего не делает (в `fight` только
+            // `onSecondaryClick="zoomToBattle()"`, см. hud_secondary_click).
+            HudAction::Battle => {}
             // `cancelCallToArms()`: знамя опускается, если оно поднято и
             // волна уже началась (`ObjectsController.cancelCallToArms`).
             HudAction::CallToArms => {
@@ -10153,6 +10175,7 @@ pub fn run(
         light_state: LightState::default(),
         music_level: ok_audio::music::MusicLevel::new(),
         hud_creature_selection: std::collections::HashMap::new(),
+        battle_index: 0,
         ambience: None,
         ambience_scan: None,
         last_dt: 0.0,
