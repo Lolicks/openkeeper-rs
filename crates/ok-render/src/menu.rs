@@ -1777,6 +1777,12 @@ impl MenuApp {
             // Заголовок (`GameLevel.getTitle`), картинки целей и речь
             // ментора — как в Java для сыгранного уровня.
             if let Some(level) = self.debrief_level.clone() {
+                // Попытки на уровне (единственная строка статистики, которая
+                // есть в прогрессе); остальные счётчики Java тоже оставляет
+                // заглушками "?" — их данные приходят от игрового сервера.
+                if let Some(screen) = self.doc.screen_mut("debriefing") {
+                    screen.set_text("attemptsAtLevel", &self.progress.level_attempts(&level).to_string());
+                }
                 let base = briefing_base_name(&level, &self.dk2_root);
                 if let Some(bundle) = load_briefing_bundle(&self.assets, &level, &base) {
                     let level_name = bundle.get(&0).cloned().unwrap_or_default();
