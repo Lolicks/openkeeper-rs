@@ -91,6 +91,7 @@ const KEY_GAME_SPEED: &str = "GameSpeed";
 const KEY_SCROLL_SPEED: &str = "ScrollSpeed";
 const KEY_MOUSE_SENSITIVITY: &str = "MouseSensitivity";
 const KEY_MOUSE_INVERT: &str = "MouseInvert";
+const KEY_AUDIO_OUTPUT_MODE: &str = "AudioOutputMode";
 /// `Settings.Setting.USE_CURSORS`: рисовать ли собственный курсор DK2.
 const KEY_USE_CURSORS: &str = "UseCursors";
 /// ID локального игрока (`Player.KEEPER1_ID`) — стартовая камера.
@@ -296,6 +297,49 @@ enum LevelOutcome {
     None,
 }
 
+/// Порт `AudioOutputMode`: предпочтение пользователя для позиционного
+/// звука. HRTF-свёртка — осознанное отступление (спека OD-3 §4): режим
+/// выбирается, хранится и применяется к настройке, как в Java.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AudioOutputMode {
+    #[default]
+    Auto,
+    Headphones,
+    Speakers,
+}
+
+impl AudioOutputMode {
+    /// Порядок Java `AudioOutputMode.values()`.
+    pub(crate) const ALL: [Self; 3] = [Self::Auto, Self::Headphones, Self::Speakers];
+
+    /// Подписи Java `toString()`.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Headphones => "Headphones (HRTF)",
+            Self::Speakers => "Speakers",
+        }
+    }
+
+    /// Имя для `openkeeper.properties` (`mode.name()` в Java).
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Headphones => "HEADPHONES",
+            Self::Speakers => "SPEAKERS",
+        }
+    }
+
+    /// `AudioOutputMode.fromSetting`: неизвестное значение — AUTO.
+    pub(crate) fn from_setting(value: &str) -> Self {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|mode| mode.name().eq_ignore_ascii_case(value.trim()))
+            .unwrap_or_default()
+    }
+}
+
 /// Настройки меню, сохраняемые в `openkeeper.properties` теми же ключами,
 /// что и Java `Settings.Setting` (`MasterVolume`, `GameSpeed`, ...).
 #[derive(Clone, Debug, PartialEq)]
@@ -313,6 +357,8 @@ pub(crate) struct MenuSettings {
     pub(crate) mouse_invert: bool,
     /// `USE_CURSORS`: собственный курсор DK2 вместо системного.
     pub(crate) use_cursors: bool,
+    /// `AUDIO_OUTPUT_MODE`: режим вывода звука (AUTO/HEADPHONES/SPEAKERS).
+    pub(crate) audio_output_mode: AudioOutputMode,
 }
 
 impl Default for MenuSettings {
@@ -330,6 +376,7 @@ impl Default for MenuSettings {
             mouse_sensitivity: 1.0,
             mouse_invert: false,
             use_cursors: true,
+            audio_output_mode: AudioOutputMode::default(),
         }
     }
 }
@@ -366,6 +413,10 @@ impl MenuSettings {
             mouse_sensitivity: float(KEY_MOUSE_SENSITIVITY, defaults.mouse_sensitivity),
             mouse_invert: boolean(KEY_MOUSE_INVERT, defaults.mouse_invert),
             use_cursors: boolean(KEY_USE_CURSORS, defaults.use_cursors),
+            audio_output_mode: progress
+                .get(KEY_AUDIO_OUTPUT_MODE)
+                .map(AudioOutputMode::from_setting)
+                .unwrap_or(defaults.audio_output_mode),
         }
     }
 
@@ -384,6 +435,7 @@ impl MenuSettings {
         put(KEY_MOUSE_SENSITIVITY, self.mouse_sensitivity.to_string());
         put(KEY_MOUSE_INVERT, self.mouse_invert.to_string());
         put(KEY_USE_CURSORS, self.use_cursors.to_string());
+        put(KEY_AUDIO_OUTPUT_MODE, self.audio_output_mode.name().to_string());
     }
 
     /// Громкости для [`AudioEngine::set_volumes`].
@@ -3216,12 +3268,23 @@ mod tests {
             mouse_sensitivity: 1.5,
             mouse_invert: true,
             use_cursors: false,
+            audio_output_mode: AudioOutputMode::Headphones,
         };
         settings.save(&mut progress);
         progress.save().expect("save properties");
         let loaded = CampaignProgress::load(&path).expect("load properties");
         assert_eq!(MenuSettings::load(&loaded), settings);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// `AudioOutputMode.fromSetting`: неизвестное или пустое значение
+    /// настроек — режим устройства по умолчанию (AUTO).
+    #[test]
+    fn audio_output_mode_falls_back_to_auto_on_unknown_value() {
+        assert_eq!(AudioOutputMode::from_setting("HEADPHONES"), AudioOutputMode::Headphones);
+        assert_eq!(AudioOutputMode::from_setting("speakers"), AudioOutputMode::Speakers);
+        assert_eq!(AudioOutputMode::from_setting("SURROUND"), AudioOutputMode::Auto);
+        assert_eq!(AudioOutputMode::from_setting(""), AudioOutputMode::Auto);
     }
 
     /// Экран `myPetDungeon` с заблокированными строками mpd2..mpd6 —

@@ -5785,6 +5785,47 @@ impl App {
                 }
             }
         }
+        // Строки-дропдауны (`PauseMenuSettings.addDropDown`): подпись и
+        // поле с текущим выбором; клик листает варианты.
+        for layout in self.pause_menu_dropdown_layout(width) {
+            let row = &self.pause_menu.dropdown_rows[layout.index];
+            commands.push(ok_ui::DrawCommand {
+                rect: layout.label,
+                kind: ok_ui::DrawKind::Text {
+                    text: row.label.to_string(),
+                    font: "Ingame16".to_string(),
+                    size: 16,
+                    color: 0xFFFF_FFFF,
+                    halign: ok_ui::HAlign::Left,
+                    valign: ok_ui::VAlign::Top,
+                },
+            });
+            commands.push(ok_ui::DrawCommand {
+                rect: layout.box_rect,
+                kind: ok_ui::DrawKind::Solid {
+                    color: 0xFF22_2222,
+                },
+            });
+            let selection = row
+                .options
+                .get(row.selected)
+                .copied()
+                .unwrap_or_default();
+            let mut text_rect = layout.box_rect;
+            text_rect[0] += 4.0;
+            text_rect[2] -= 8.0;
+            commands.push(ok_ui::DrawCommand {
+                rect: text_rect,
+                kind: ok_ui::DrawKind::Text {
+                    text: selection.to_string(),
+                    font: "Ingame16".to_string(),
+                    size: 16,
+                    color: 0xFFFF_FFFF,
+                    halign: ok_ui::HAlign::Left,
+                    valign: ok_ui::VAlign::Top,
+                },
+            });
+        }
         for (item, rect) in self.pause_menu_layout(width, height) {
             let icon_texture = format!("Textures/GUI/Options/{}.png", item.icon);
             if self.textures.as_ref().is_some_and(|textures| textures.has(&icon_texture)) {
@@ -5850,6 +5891,23 @@ impl App {
                 return true;
             }
         }
+        // Строки-дропдауны: клик листает варианты по кругу (раскрытый
+        // список Nifty не переносился).
+        for layout in self.pause_menu_dropdown_layout(size.width.max(1) as f32) {
+            let rect = layout.box_rect;
+            if x >= rect[0]
+                && y >= rect[1]
+                && x <= rect[0] + rect[2]
+                && y <= rect[1] + rect[3]
+            {
+                if let Some(row) = self.pause_menu.dropdown_rows.get_mut(layout.index) {
+                    if !row.options.is_empty() {
+                        row.selected = (row.selected + 1) % row.options.len();
+                    }
+                }
+                return true;
+            }
+        }
         let hit = self
             .pause_menu_layout(size.width.max(1) as f32, size.height.max(1) as f32)
             .into_iter()
@@ -5883,6 +5941,27 @@ impl App {
                     checkbox: row
                         .checkbox
                         .map(|_| [x + track_width + 10.0, top + 14.0, 14.0, 14.0]),
+                }
+            })
+            .collect()
+    }
+
+    /// Прямоугольники строк-дропдаунов меню паузы: колонка 1 после строк
+    /// слайдеров (`addDropDown` в Java).
+    fn pause_menu_dropdown_layout(&self, width: f32) -> Vec<PauseDropdownLayout> {
+        const TOP: f32 = 110.0;
+        const ROW: f32 = 36.0;
+        let top = TOP + self.pause_menu.slider_rows.len() as f32 * ROW;
+        self.pause_menu
+            .dropdown_rows
+            .iter()
+            .enumerate()
+            .map(|(index, _row)| {
+                let row_top = top + index as f32 * ROW;
+                PauseDropdownLayout {
+                    index,
+                    label: [20.0, row_top, width / 2.0 - 30.0, 16.0],
+                    box_rect: [20.0, row_top + 18.0, 220.0, 18.0],
                 }
             })
             .collect()
@@ -7823,6 +7902,13 @@ struct PauseSliderLayout {
     label: [f32; 4],
     track: [f32; 4],
     checkbox: Option<[f32; 4]>,
+}
+
+/// Прямоугольники строки-дропдауна меню паузы (`pause_menu_dropdown_layout`).
+struct PauseDropdownLayout {
+    index: usize,
+    label: [f32; 4],
+    box_rect: [f32; 4],
 }
 
 #[cfg(windows)]
@@ -9773,8 +9859,14 @@ impl App {
         // подписчикам эффектов (`PlayerMapViewState.newEvent`).
         let mut frame_events = Vec::new();
         if let Some(world) = self.world.as_mut() {
-            self.game_sounds
-                .update(world, &self.kwd, self.audio.as_ref(), now, &mut frame_events);
+            self.game_sounds.update(
+                world,
+                &self.kwd,
+                self.audio.as_ref(),
+                now,
+                paused,
+                &mut frame_events,
+            );
         }
         self.spawn_room_action_effects(&frame_events);
         // `DiscoViewState`: музыка дискотек Казино и приглушение музыки

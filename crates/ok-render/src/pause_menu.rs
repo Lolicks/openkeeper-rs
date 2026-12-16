@@ -100,6 +100,8 @@ pub struct PauseMenu {
     pub save_name: Option<String>,
     /// Строки настроек со слайдерами (`addSlider`): страницы звука.
     pub slider_rows: Vec<PauseSliderRow>,
+    /// Строки-дропдауны (`addDropDown` в Java): страницы звука.
+    pub dropdown_rows: Vec<PauseDropdownRow>,
 }
 
 /// Слайдер страницы настроек (`SliderBuilder`): id контрола, подпись и
@@ -118,6 +120,18 @@ pub struct PauseSliderRow {
 pub struct PauseCheckbox {
     pub id: &'static str,
     pub checked: bool,
+}
+
+/// Строка-дропдаун страницы настроек (`addDropDown` в Java): подпись и
+/// выбор из списка. Порт рисует текущий выбор; клик листает варианты
+/// (раскрытый список Nifty не переносился), применение — кнопкой страницы.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseDropdownRow {
+    pub id: &'static str,
+    /// Подпись строки: в Java буквальная строка, не ключ бандла.
+    pub label: &'static str,
+    pub options: Vec<&'static str>,
+    pub selected: usize,
 }
 
 /// Текст метки: строка бандла или буквальная строка (`NOT_IMPLEMENTED_TEXT`
@@ -155,6 +169,7 @@ impl Default for PauseMenu {
             labels: Vec::new(),
             save_name: None,
             slider_rows: Vec::new(),
+            dropdown_rows: Vec::new(),
         }
     }
 }
@@ -238,11 +253,11 @@ impl PauseMenu {
             .continue_and_back(PauseMenuPage::Game)
     }
 
-    /// `buildSoundPage`: громкости каналов и чекбоксы включённости —
-    /// порядок и подписи Java `PauseMenuSettings.buildSound`; начальные
-    /// значения — настройки пользователя. Выпадающий список
-    /// `audioOutputMode` в порте не переносился: режим вывода звука
-    /// не выбирается.
+    /// `buildSoundPage`: громкости каналов, чекбоксы включённости и
+    /// дропдаун `audioOutputMode` — порядок и подписи Java
+    /// `PauseMenuSettings.buildSound`; начальные значения — настройки
+    /// пользователя. HRTF-свёртка режима наушников — осознанное
+    /// отступление (спека OD-3 §4).
     pub(crate) fn sound(settings: &crate::menu::MenuSettings) -> Self {
         let mut menu = Self::page(PauseMenuPage::Sound);
         menu.slider_rows = vec![
@@ -280,6 +295,20 @@ impl PauseMenu {
                 }),
             },
         ];
+        // `addDropDown(parent, "Spatial audio", "audioOutputMode", "220px")`:
+        // порядок и подписи — `AudioOutputMode.values()`.
+        menu.dropdown_rows.push(PauseDropdownRow {
+            id: "audioOutputMode",
+            label: "Spatial audio",
+            options: crate::menu::AudioOutputMode::ALL
+                .iter()
+                .map(|mode| mode.label())
+                .collect(),
+            selected: crate::menu::AudioOutputMode::ALL
+                .iter()
+                .position(|mode| *mode == settings.audio_output_mode)
+                .unwrap_or(0),
+        });
         menu.item("i-accept", 201, PauseMenuAction::ApplySound, PauseColumn::Two)
             .continue_and_back(PauseMenuPage::Game)
     }
@@ -400,6 +429,15 @@ pub(crate) fn apply_sound_page(menu: &PauseMenu, settings: &mut crate::menu::Men
             }
         }
     }
+    for row in &menu.dropdown_rows {
+        // `applySound`: `setSetting(AUDIO_OUTPUT_MODE, mode.name())`.
+        if row.id == "audioOutputMode" {
+            settings.audio_output_mode = crate::menu::AudioOutputMode::ALL
+                .get(row.selected)
+                .copied()
+                .unwrap_or_default();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -477,5 +515,42 @@ mod tests {
         assert!(applied.voice_enabled);
         assert!(!applied.music_enabled);
         assert!(!applied.sfx_enabled);
+    }
+
+    /// Дропдаун `audioOutputMode`: подпись и выбор из настроек, применение
+    /// пишет выбранный режим обратно (`applySound`).
+    #[test]
+    fn sound_page_dropdown_carries_output_mode_and_applies_back() {
+        let settings = crate::menu::MenuSettings {
+            audio_output_mode: crate::menu::AudioOutputMode::Speakers,
+            ..crate::menu::MenuSettings::default()
+        };
+        let menu = PauseMenu::sound(&settings);
+        let [dropdown] = menu.dropdown_rows.as_slice() else {
+            panic!("страница звука: один дропдаун audioOutputMode");
+        };
+        assert_eq!(dropdown.id, "audioOutputMode");
+        assert_eq!(dropdown.label, "Spatial audio");
+        assert_eq!(
+            dropdown.options,
+            ["Auto", "Headphones (HRTF)", "Speakers"]
+        );
+        assert_eq!(dropdown.selected, 2);
+
+        let mut applied = crate::menu::MenuSettings::default();
+        apply_sound_page(&menu, &mut applied);
+        assert_eq!(
+            applied.audio_output_mode,
+            crate::menu::AudioOutputMode::Speakers
+        );
+
+        // Клик листает варианты по кругу; применение пишет листнутый.
+        let mut menu = menu;
+        menu.dropdown_rows[0].selected = (menu.dropdown_rows[0].selected + 1) % 3;
+        apply_sound_page(&menu, &mut applied);
+        assert_eq!(
+            applied.audio_output_mode,
+            crate::menu::AudioOutputMode::Auto
+        );
     }
 }
