@@ -2267,6 +2267,13 @@ impl World {
         if super::graveyard::is_graveyard_room(kwd, &room) {
             self.construct_one_graveyard_crypts(kwd, room_index);
         }
+        // Порт `TortureChamberController.construct`: после (пере)стройки
+        // Пыточной мебель новая — `RoomTortureeControl.refreshDevices`
+        // укладывает жертв с исчезнувшими устройствами заново сразу,
+        // а не в такт пыток.
+        if Self::is_torture_room(kwd, &room) {
+            self.refresh_devices(kwd);
+        }
     }
 
     /// Регистрация хранилищ свежепостроенной комнаты.
