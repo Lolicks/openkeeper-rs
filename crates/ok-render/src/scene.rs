@@ -8941,6 +8941,12 @@ impl App {
     /// `yaw` из `emitEffect` портал не несёт — `EffectSystem::spawn`
     /// ориентацию не принимает (как у `HeartEffect`).
     fn spawn_visible_effect(&mut self, effect_id: u16, position: [f32; 3]) {
+        self.spawn_visible_effect_id(effect_id, position);
+    }
+
+    /// Как [`App::spawn_visible_effect`], но возвращает id эффекта (для
+    /// поворота на `yaw` события).
+    fn spawn_visible_effect_id(&mut self, effect_id: u16, position: [f32; 3]) -> Option<u64> {
         let visible = match (
             &self.world,
             ok_game::movement::position_tile([position[0], position[2]]),
@@ -8949,7 +8955,7 @@ impl App {
             _ => false,
         };
         if !visible {
-            return;
+            return None;
         }
         let cube_gen = self
             .effects
@@ -8957,14 +8963,13 @@ impl App {
             .effect(effect_id)
             .is_some_and(|definition| definition.generation_type == 4);
         let Some(world) = self.world.as_ref() else { return };
-        if let Some(id) = self
+        let id = self
             .effects
-            .spawn_in(world, effect_id, position, NEUTRAL_PLAYER_ID, false)
-        {
-            if cube_gen {
-                self.effects.generate_throughout_lifetime(id);
-            }
+            .spawn_in(world, effect_id, position, NEUTRAL_PLAYER_ID, false)?;
+        if cube_gen {
+            self.effects.generate_throughout_lifetime(id);
         }
+        Some(id)
     }
 
     /// Порт `RoomActionEffects` через `PlayerMapViewState.newEvent`:
@@ -9015,7 +9020,10 @@ impl App {
             None => return,
         };
         for effect in generated {
-            self.spawn_visible_effect(effect.effect_id, effect.position);
+            // `showGeneratedEffect`: эффект поворачивается на `yaw` события.
+            if let Some(id) = self.spawn_visible_effect_id(effect.effect_id, effect.position) {
+                self.effects.set_instance_yaw(id, effect.yaw);
+            }
         }
     }
 

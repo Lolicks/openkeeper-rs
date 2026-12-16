@@ -582,6 +582,8 @@ struct EffectInstance {
     death_spawned: bool,
     /// Террейн под эффектом (флаги `LAVA`/`WATER`/`SOLID` для hit-элементов).
     terrain_flags: u32,
+    /// `effectNode.rotate(0, yaw, 0)`: поворот всего эффекта вокруг Y.
+    yaw: f32,
 }
 
 thread_local! {
@@ -838,6 +840,7 @@ impl EffectSystem {
             generation_step_remainder: 0.0,
             death_spawned: false,
             terrain_flags,
+            yaw: 0.0,
         };
         self.instances.push(instance);
 
@@ -1477,6 +1480,18 @@ impl EffectSystem {
 
     pub fn effect_count(&self) -> usize {
         self.instances.len()
+    }
+
+    /// `effectNode.rotate(0, yaw, 0)`: повернуть эффект при постановке
+    /// (сгенерированные эффекты несут `yaw` из события).
+    pub fn set_instance_yaw(&mut self, instance_id: u64, yaw: f32) -> bool {
+        match self.instances.iter_mut().find(|i| i.id == instance_id) {
+            Some(instance) => {
+                instance.yaw = yaw;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Порт `VisualEffect.generateThroughoutLifetime`: включить для уже
