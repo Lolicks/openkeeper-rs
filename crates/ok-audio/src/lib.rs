@@ -28,7 +28,7 @@ pub mod music;
 pub mod settings;
 pub mod throttle;
 
-pub use engine::AudioEngine;
+pub use engine::{AudioEngine, PcmStreamHandle};
 pub use mixer::MixCategory;
 pub use music::MusicLevel;
 pub use settings::Volumes;

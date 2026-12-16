@@ -9,8 +9,8 @@ use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
 use super::{
-    tile_work, CreatureCondition, CreatureOrder, World, WorldCreatureId, WorldObject,
-    WorldObjectId,
+    manufacture, tile_work, CreatureCondition, CreatureOrder, World, WorldCreatureId,
+    WorldObject, WorldObjectId,
 };
 use crate::keeper::KEEPER1_ID;
 use crate::movement::{distance_squared, position_tile, PlanePoint};
@@ -1510,14 +1510,22 @@ impl World {
     /// прежнее поведение подбора.
     fn fetch_object_candidate(
         &self,
+        kwd: &KwdFile,
         start: Point,
         owner: u8,
     ) -> Option<(u32, WorldObjectId, Point)> {
         let mut best: Option<(u32, WorldObjectId, Point)> = None;
         for (object_id, object) in self.objects() {
-            if object.loose_gold.is_some() || object.library_item.is_none() {
-                // Только книги/спецпредметы/ящики с хранилищем: золото и
-                // прочие предметы имеют свои задачи.
+            if object.loose_gold.is_some() {
+                // Золото имеет свою задачу (`CarryGoldToTreasuryTask`).
+                continue;
+            }
+            if object.library_item.is_none()
+                && !self.crate_components.contains_key(&object_id.0)
+            {
+                // Только книги/спецпредметы/ящики; прочие предметы
+                // (`ObjectType` = null в Java) задач не получают
+                // (`createFetchObjectTask`).
                 continue;
             }
             if self.object_is_stored_in_room(object_id) || object.owner_id != owner {
@@ -1529,7 +1537,7 @@ impl World {
             if self.tile(tile.0, tile.1).is_none_or(|t| t.owner_id != owner) {
                 continue;
             }
-            if !self.has_storage_for_object(object) {
+            if !self.has_storage_for_object(kwd, object) {
                 continue;
             }
             let score = distance(start, tile) + 100;
@@ -1540,8 +1548,10 @@ impl World {
         best
     }
 
-    /// Есть ли у хранителя предмета комнатное хранилище этого типа с местом.
-    fn has_storage_for_object(&self, object: &WorldObject) -> bool {
+    /// `FetchObjectTask.isPlayerCapacityFull`: есть ли у хранителя предмета
+    /// комнатное хранилище этого типа с местом. Нет комнаты — «полно»:
+    /// ящик без Мастерской не подбирается вовсе.
+    fn has_storage_for_object(&self, kwd: &KwdFile, object: &WorldObject) -> bool {
         if let Some(item) = object.library_item {
             return self.libraries.values().any(|storage| {
                 let used = match item {
@@ -1551,7 +1561,18 @@ impl World {
                 used < storage.max_capacity()
             });
         }
-        false
+        // Ящик: `getRoomsByFunction(CRATE, playerId)` — комнаты хранителя
+        // с `RoomCrateControl`, т.е. Мастерские; `isFullCapacity()` — по
+        // замороженной при регистрации вместимости (`crate_capacity`).
+        // Ни одной комнаты — цикл в Java пуст, `isPlayerCapacityFull`
+        // возвращает true: ящик не подбирается вовсе.
+        self.rooms.iter().enumerate().any(|(room_index, room)| {
+            room.room_id == manufacture::WORKSHOP_ROOM_ID
+                && room.owner_id == object.owner_id
+                && !room.destroyed
+                && self.workshop_crate_count(room_index as u32)
+                    < self.crate_capacity(kwd, room_index as u32)
+        })
     }
 
     /// Предмет уже принят хранилищем комнаты (`Stored` в Java).
@@ -1590,9 +1611,10 @@ impl World {
                 let at_target = creature.stopped_or_at_walk_end()
                     && distance_squared(creature.pose.position, center(tile)) < 0.5;
                 if at_target {
-                    // `CarryObjectToStorageTask.isValid`: у библиотеки есть
+                    // `CarryObjectToStorageTask.isValid`: у комнаты есть
                     // свободное место на тайле под предмет.
-                    let Some((room_index, spot)) = self.storage_spot_for(&definition, owner)
+                    let Some((room_index, spot)) =
+                        self.storage_spot_for(kwd, &definition, owner)
                     else {
                         return true;
                     };
@@ -1642,15 +1664,81 @@ impl World {
                     }
                     return false;
                 }
-                self.store_library_item(room_index, object, Some(spot));
+                self.store_hauled_object(kwd, room_index, object, Some(spot));
                 true
             }
         }
     }
 
+    /// `CarryObjectToStorageTask.executeTask` (`Room*Control.addItem`):
+    /// книга/спецпредмет — на полку Библиотеки, ящик — в штабель
+    /// Мастерской (`RoomCrateControl.addItem`).
+    fn store_hauled_object(
+        &mut self,
+        kwd: &KwdFile,
+        room_index: u32,
+        object: WorldObjectId,
+        spot: Option<Point>,
+    ) {
+        let Some(definition) = self.object(object) else {
+            return;
+        };
+        if definition.library_item.is_some() {
+            self.store_library_item(room_index, object, spot);
+            return;
+        }
+        let Some(component) = self.crate_components.get(&object.0).copied() else {
+            return;
+        };
+        self.store_workshop_crate(kwd, room_index, object, component.kind, component.type_id);
+    }
+
     /// `assignClosestRoomTask(SPECIAL/SPELL_BOOK)`: ближайшая к предмету
     /// комната хранителя с местом на полке.
-    fn storage_spot_for(&self, object: &WorldObject, owner: u8) -> Option<(u32, Point)> {
+    fn storage_spot_for(
+        &self,
+        kwd: &KwdFile,
+        object: &WorldObject,
+        owner: u8,
+    ) -> Option<(u32, Point)> {
+        if object.library_item.is_none() {
+            // `assignClosestRoomTask(CRATE)`: комнаты по возрастанию
+            // дистанции (TreeMap), точка — случайный доступный тайл
+            // (`getRandomItem`); в порте — первый доступный тайл
+            // ближайшей комнаты, как у штабелей при производстве.
+            // `isFullCapacity()` отсекает полные комнаты ещё в `spots`.
+            let source = position_tile([object.position[0], object.position[2]]);
+            let mut rooms: BTreeMap<u32, u32> = BTreeMap::new();
+            for (room_index, room) in self.rooms.iter().enumerate() {
+                let room_index = room_index as u32;
+                if room.room_id != manufacture::WORKSHOP_ROOM_ID
+                    || room.owner_id != owner
+                    || room.destroyed
+                {
+                    continue;
+                }
+                if self.workshop_crate_count(room_index) >= self.crate_capacity(kwd, room_index) {
+                    continue;
+                }
+                let score = source
+                    .map(|source| {
+                        room.coordinates
+                            .iter()
+                            .map(|&tile| distance(source, tile))
+                            .min()
+                            .unwrap_or(u32::MAX)
+                    })
+                    .unwrap_or(u32::MAX);
+                rooms.insert(score, room_index);
+            }
+            for (_, room_index) in rooms {
+                let Some(spot) = self.free_crate_spot(kwd, room_index) else {
+                    continue;
+                };
+                return Some((room_index, spot));
+            }
+            return None;
+        }
         let item = object.library_item?;
         let mut best: Option<(u32, u32, Point)> = None;
         let source = position_tile([object.position[0], object.position[2]]);
@@ -2137,7 +2225,7 @@ impl World {
         // данных KWD (`FetchObjectTask.getPriority` →
         // `GameObject.pickUpPriority`); данные не разобраны, задача
         // считается обычной (100).
-        if let Some((points, object, tile)) = self.fetch_object_candidate(start, owner) {
+        if let Some((points, object, tile)) = self.fetch_object_candidate(kwd, start, owner) {
             candidates.push((
                 points,
                 HaulWork::FetchObject { object, storage: None, phase: HaulPhase::Fetch },
@@ -3203,6 +3291,225 @@ mod tests {
         assert!(world.creatures[worker.0].haul_work.is_none());
         assert_eq!(world.creatures[corpse.0].hauled_by, None);
         assert!(!world.stored_corpses.contains_key(&corpse));
+    }
+
+    /// Фикстура подбора ящика: Мастерская 3×3 (1..=3, 1..=3) игрока
+    /// (верстак в центре, (2,2)), рабочий на (6,5); чертежей, трупов
+    /// и копания нет — единственная работа — подбор предметов.
+    fn crate_fetch_kwd() -> KwdFile {
+        KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: 12,
+                height: 8,
+                tiles: (0..8)
+                    .flat_map(|y| {
+                        (0..12).map(move |x| Tile {
+                            terrain_id: if (1..=3).contains(&x) && (1..=3).contains(&y) {
+                                10
+                            } else {
+                                1
+                            },
+                            player_id: PLAYER,
+                            bridge: BridgeTerrainType::None,
+                            unknown: 0,
+                        })
+                    })
+                    .collect(),
+            }),
+            terrain_tiles: Some(
+                [
+                    (1, terrain_flag::OWNABLE),
+                    (10, terrain_flag::ROOM | terrain_flag::OWNABLE),
+                ]
+                .into_iter()
+                .map(|(id, flags)| {
+                    (id, Terrain { terrain_id: id, flags, ..Terrain::default() })
+                })
+                .collect(),
+            ),
+            rooms_by_terrain_id: Some(
+                [Room {
+                    room_id: manufacture::WORKSHOP_ROOM_ID,
+                    terrain_id: 10,
+                    flags: room_flag::SPECIAL_TILES,
+                    objects: [31, 0, 0, 0, 0, 0, 0, 0],
+                    ..Room::default()
+                }]
+                .into_iter()
+                .map(|room| (room.terrain_id, room))
+                .collect(),
+            ),
+            creatures: Some(
+                [(
+                    1,
+                    Creature {
+                        creature_id: 1,
+                        flags: creature_flag::IS_WORKER,
+                        attributes: CreatureAttributes {
+                            width: 0.75,
+                            hp: 100,
+                            speed: 2.0,
+                            ..CreatureAttributes::default()
+                        },
+                        ..Creature::default()
+                    },
+                )]
+                .into(),
+            ),
+            things: Some(vec![Thing::KeeperCreature(KeeperCreature {
+                player_id: PLAYER,
+                base: CreatureThing {
+                    creature_id: 1,
+                    pos_x: 6,
+                    pos_y: 5,
+                    level: 1,
+                    initial_health: 100,
+                    flags: thing_creature_flag::WILL_FIGHT,
+                    ..CreatureThing::default()
+                },
+                ..KeeperCreature::default()
+            })]),
+            ..KwdFile::default()
+        }
+    }
+
+    /// Сброшенный на пол ящик: компонент `Crate` есть, в хранилище
+    /// Мастерской записи нет (`ObjectsController.addRoomCrate` без
+    /// `addItem` — владелец виден на полу).
+    fn drop_crate(world: &mut World, x: f32, z: f32, owner: u8) -> WorldObjectId {
+        let id = world.push_object(super::super::WorldObject {
+            object_id: 40,
+            owner_id: owner,
+            position: [x, super::super::FLOOR_HEIGHT, z],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            loose_gold_max: None,
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+            decay: None,
+        });
+        world.crate_components.insert(
+            id.0,
+            super::super::CrateComponent { kind: ResearchableType::Trap, type_id: 1 },
+        );
+        id
+    }
+
+    /// Порт `FetchObjectTask` + `CarryObjectToStorageTask` +
+    /// `RoomCrateControl.addItem`: сброшенный рабочим ящик — на полу
+    /// Мастерской и вне её — подбирается и возвращается в штабель;
+    /// вместимость штабеля учитывается.
+    #[test]
+    fn dropped_crate_is_fetched_back_to_workshop_stack() {
+        // (5,5) — пол хранителя вне Мастерской, (1,3) — пол Мастерской.
+        for (x, z) in [(5.0, 5.0), (1.0, 3.0)] {
+            let kwd = crate_fetch_kwd();
+            let (mut world, worker) = {
+                let world = World::new(&kwd, &[PLAYER]).expect("world");
+                (world, WorldCreatureId(0))
+            };
+            let room_index = world
+                .rooms
+                .iter()
+                .position(|room| room.room_id == manufacture::WORKSHOP_ROOM_ID)
+                .expect("workshop") as u32;
+            let crate_object = drop_crate(&mut world, x, z, PLAYER);
+            let mut rng = JavaRandom::new(9);
+            world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+            let work = world.creatures[worker.0].haul_work.expect("fetch assigned");
+            assert!(
+                matches!(work, HaulWork::FetchObject { phase: HaulPhase::Fetch, .. }),
+                "ящик в ({x},{z}) должен дать задачу подбора"
+            );
+            // Рабочий у ящика: подбор и переход в фазу доставки.
+            world.creatures[worker.0].pose.position = [x, z];
+            world.creatures[worker.0].stop_navigation();
+            let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
+            let Some(HaulWork::FetchObject { storage: Some(_), phase: HaulPhase::Deliver, .. }) =
+                world.creatures[worker.0].haul_work
+            else {
+                panic!("после подбора должна начаться доставка в штабель");
+            };
+            // В пути ящик следует за носильщиком.
+            world.creatures[worker.0].pose.position = [5.0, 5.0];
+            world.tick_hauling();
+            assert_eq!(
+                world.object(crate_object).expect("crate").position,
+                [5.0, super::super::FLOOR_HEIGHT, 5.0]
+            );
+            // До точки штабеля: ящик принят в хранилище, владелец — мастерская.
+            world.creatures[worker.0].pose.position = [1.0, 1.0];
+            world.creatures[worker.0].stop_navigation();
+            let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
+            assert!(world.creatures[worker.0].haul_work.is_none());
+            let storage = &world.workshops[&room_index];
+            assert_eq!(storage.crates.len(), 1, "ящик в штабеле");
+            assert_eq!(storage.crates[0].object, crate_object);
+            assert_eq!(storage.crates[0].kind, ResearchableType::Trap);
+            let stored = world.object(crate_object).expect("crate");
+            assert_eq!(stored.owner_id, PLAYER);
+            assert_eq!(stored.position, [1.0, super::super::FLOOR_HEIGHT, 1.0]);
+        }
+    }
+
+    /// Паритет `isPlayerCapacityFull`: полная Мастерская — ящик не
+    /// подбирается вовсе (задачи подбора нет).
+    #[test]
+    fn crate_is_not_fetched_when_workshop_is_full() {
+        let kwd = crate_fetch_kwd();
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let room_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == manufacture::WORKSHOP_ROOM_ID)
+            .expect("workshop") as u32;
+        let crate_object = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+        // Заполняем хранилище до живой вместимости записями-пустышками.
+        let capacity = world.crate_capacity_live(&kwd, room_index);
+        assert!(capacity > 0);
+        {
+            let any_object = world.objects().next().expect("object").0;
+            let storage = world.workshops.entry(room_index).or_default();
+            for _ in 0..capacity {
+                storage.crates.push(super::super::WorkshopCrate {
+                    object: any_object,
+                    kind: ResearchableType::Trap,
+                    type_id: 1,
+                    hauled_by: None,
+                });
+            }
+        }
+        let mut rng = JavaRandom::new(9);
+        world.assign_diggers(&kwd, vec![(WorldCreatureId(0), WorkRequest::Enter)], 0.0, &mut rng);
+        assert!(
+            world.creatures[0].haul_work.is_none(),
+            "полная Мастерская — подбора нет (isPlayerCapacityFull)"
+        );
+        // Ящик остался лежать на месте.
+        assert_eq!(
+            world.object(crate_object).expect("crate").position,
+            [5.0, super::super::FLOOR_HEIGHT, 5.0]
+        );
+    }
+
+    /// Паритет `isPickableByPlayerCreature`: нейтральный ящик у верстака
+    /// не подбирается (у нейтрального объекта подбор запрещён).
+    #[test]
+    fn neutral_crate_is_not_fetched() {
+        let kwd = crate_fetch_kwd();
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        drop_crate(&mut world, 1.0, 3.0, super::super::NEUTRAL_PLAYER_ID);
+        let mut rng = JavaRandom::new(9);
+        world.assign_diggers(&kwd, vec![(WorldCreatureId(0), WorkRequest::Enter)], 0.0, &mut rng);
+        assert!(
+            world.creatures[0].haul_work.is_none(),
+            "нейтральный ящик не подбирается (isPickableByPlayerCreature)"
+        );
     }
 
     /// Фикстура боевого такта: рабочий (1,1) и враг игрока 4 на (2,1),

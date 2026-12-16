@@ -116,6 +116,17 @@ pub struct WorkshopStorage {
     pub crate_capacity: i32,
 }
 
+/// Порт компонента `Crate` (`ObjectsController.addRoomCrate` →
+/// `new Crate(researchableType, researchTypeId)`): вид и тип изделия
+/// ящика. В Java компонент живёт на сущности; в порте — карта по
+/// объекту (поле в `WorldObject` ломает все места конструкции), записи
+/// живут до конца игры — id объектов не переиспользуются.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrateComponent {
+    pub kind: ResearchableType,
+    pub type_id: i16,
+}
+
 /// Задача `Manufacture` существа.
 #[derive(Debug, Clone, Copy)]
 pub struct ManufactureWork {
@@ -282,7 +293,7 @@ impl World {
 
     /// Живой подсчёт вместимости ящиков: тайлы без напольной мебели × 3
     /// (`RoomCrateControl.getCoordinates` минус мебель пола).
-    fn crate_capacity_live(&self, kwd: &KwdFile, room_index: u32) -> i32 {
+    pub(super) fn crate_capacity_live(&self, kwd: &KwdFile, room_index: u32) -> i32 {
         let Some(room) = self.rooms.get(room_index as usize) else {
             return 0;
         };
@@ -297,7 +308,7 @@ impl World {
     }
 
     /// Вместимость ящиков мастерской: замороженная при регистрации, если есть.
-    fn crate_capacity(&self, kwd: &KwdFile, room_index: u32) -> i32 {
+    pub(super) fn crate_capacity(&self, kwd: &KwdFile, room_index: u32) -> i32 {
         if let Some(storage) = self.workshops.get(&room_index) {
             if storage.crate_capacity > 0 {
                 return storage.crate_capacity;
@@ -321,13 +332,13 @@ impl World {
         storage.crate_capacity = crate_capacity;
     }
 
-    fn workshop_crate_count(&self, room_index: u32) -> i32 {
+    pub(super) fn workshop_crate_count(&self, room_index: u32) -> i32 {
         self.workshops
             .get(&room_index)
             .map_or(0, |storage| storage.crates.len() as i32)
     }
 
-    fn valid_manufacture_room(&self, room: u32, owner: u8) -> bool {
+    pub(super) fn valid_manufacture_room(&self, room: u32, owner: u8) -> bool {
         self.rooms.get(room as usize).is_some_and(|r| {
             r.room_id == WORKSHOP_ROOM_ID && r.owner_id == owner && !r.destroyed
         })
@@ -749,7 +760,33 @@ impl World {
                 regeneration_time: None,
                 decay: None,
             });
+        // `ObjectsController.addRoomCrate`: вид и тип изделия — компонент
+        // `Crate` на сущности; переживает снятие из хранилища.
+        self.crate_components.insert(
+            object_id.0,
+            super::CrateComponent { kind: order.kind, type_id: order.type_id },
+        );
         self.store_workshop_crate(kwd, room_index, object_id, order.kind, order.type_id);
+    }
+
+    /// `RoomCrateControl.getAvailableCoordinates`: свободный тайл штабеля
+    /// ближайшей к предмету Мастерской — точка доставки задачи
+    /// `CarryObjectToStorageTask`. Java берёт случайный доступный тайл
+    /// (`getRandomItem`); в порте — первый, как в `store_workshop_crate`.
+    pub(super) fn free_crate_spot(&self, kwd: &KwdFile, room_index: u32) -> Option<Point> {
+        if self.workshop_crate_count(room_index) >= self.crate_capacity(kwd, room_index) {
+            return None;
+        }
+        let room = self.rooms.get(room_index as usize)?;
+        let (floor, _) = self.room_furniture_tiles(kwd, room);
+        let floor_set: std::collections::HashSet<Point> = floor.into_iter().collect();
+        room
+            .coordinates
+            .iter()
+            .copied()
+            .find(|tile| {
+                !floor_set.contains(tile) && room_accessible(self, kwd, None, *tile, room_index)
+            })
     }
 
     /// `RoomCrateControl.addItem(crate, null)` из `Manufacture.executeTask`:
@@ -757,7 +794,7 @@ impl World {
     /// на уже начатый штабель, `findStack`) и становится собственностью
     /// мастерской; если места нет, ящик остаётся лежать у верстака
     /// нейтральным и в хранилище не попадает.
-    fn store_workshop_crate(
+    pub(super) fn store_workshop_crate(
         &mut self,
         kwd: &KwdFile,
         room_index: u32,

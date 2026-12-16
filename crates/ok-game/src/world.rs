@@ -60,7 +60,8 @@ pub use casino::{CasinoBigWinner, CollectWork, GambleWork, PayOut};
 mod creature_spawn;
 mod manufacture;
 pub use manufacture::{
-    ManufactureOrder, ManufactureWork, PlayerManufactureControl, WorkshopCrate, WorkshopStorage,
+    CrateComponent, ManufactureOrder, ManufactureWork, PlayerManufactureControl, WorkshopCrate,
+    WorkshopStorage,
 };
 mod training;
 pub use training::TrainWork;
@@ -1071,6 +1072,10 @@ pub struct World {
     manufactures: BTreeMap<u8, manufacture::PlayerManufactureControl>,
     /// Хранилища ящиков мастерских по номеру комнаты.
     workshops: BTreeMap<u32, manufacture::WorkshopStorage>,
+    /// Порт компонента `Crate` (`ObjectsController.addRoomCrate`):
+    /// вид и тип изделия ящика по объекту. Записи живут до конца игры —
+    /// id объектов не переиспользуются.
+    crate_components: BTreeMap<usize, manufacture::CrateComponent>,
     /// Порт `BattleSystem`: битвы (`Battle` — сущности оригинала).
     battles: Vec<battles::Battle>,
     /// Состояния Казино по номеру комнаты (`Casino` на комнате).
@@ -1272,6 +1277,7 @@ impl World {
             dummy_recoils: BTreeMap::new(),
             manufactures: BTreeMap::new(),
             workshops: BTreeMap::new(),
+            crate_components: BTreeMap::new(),
             battles: Vec::new(),
             next_battle_id: 1,
             casinos: BTreeMap::new(),

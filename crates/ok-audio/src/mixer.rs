@@ -6,7 +6,9 @@
 //! диапазоном i16. Панорама — баланс, вычисленный движком из положения
 //! источника относительно слушателя.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::engine::{REF_DISTANCE, ROLLOFF};
 use crate::settings::Volumes;
@@ -30,23 +32,141 @@ pub enum MixCategory {
     Music,
     Voice,
     Sfx,
+    /// Звуковая дорожка TGQ-роликов (порт `TgqPlayer.setVolume`).
+    Movie,
+}
+
+/// Один звучащий голос.
+#[derive(Debug, Clone)]
+pub enum VoiceSource {
+    /// Готовый клип: стерео PCM, чередование L R, на частоте `rate`.
+    Clip {
+        samples: Arc<[i16]>,
+        /// Частота исходных сэмплов.
+        rate: u32,
+        /// Позиция чтения в кадрах источника, дробная (ресемплинг).
+        pos: f64,
+        /// Зациклен ли голос.
+        looped: bool,
+    },
+    /// Потоковое PCM: писатель тянет сэмплы со стороны вызывающего кода
+    /// (порт `TgqPlayer` — очередь аудиокадров в `SourceDataLine`).
+    Stream(PcmRing),
+}
+
+/// Кольцевой буфер потокового PCM, общий между голосом микшера (читатель)
+/// и подачей декодера (писатель): клон `PcmRing` разделяет один буфер.
+#[derive(Debug, Clone)]
+pub struct PcmRing {
+    /// Буфер стереосэмплов (чередование L R), читается из микшера.
+    buffer: Arc<Mutex<VecDeque<f32>>>,
+    /// Частота исходных сэмплов.
+    rate: u32,
+    /// Позиция чтения в кадрах источника, дробная (ресемплинг).
+    pos: f64,
+    /// После сигнала `finished` остаток буфера доигрывает и голос кончается.
+    finished: Arc<AtomicBool>,
+    /// Кадров источника вычерпано микшером за всё время существования
+    /// потока — аудио-часы для синхронизации видео с роликом
+    /// (порт `SourceDataLine.getMicrosecondPosition`).
+    played: Arc<AtomicU64>,
+}
+
+/// Вместимость буфера по умолчанию в стереокадрах — 0,5 с при 44100 Гц.
+pub(crate) const DEFAULT_RING_CAPACITY: usize = 22_050;
+
+impl PcmRing {
+    /// Кольцевой буфер на `capacity_frames` стереокадров, частота `rate`.
+    pub fn new(rate: u32, capacity_frames: usize) -> Self {
+        Self {
+            buffer: Arc::new(Mutex::new(VecDeque::with_capacity(
+                capacity_frames * CHANNELS,
+            ))),
+            rate: rate.max(1),
+            pos: 0.0,
+            finished: Arc::new(AtomicBool::new(false)),
+            played: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Частота исходных сэмплов.
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// Кладёт стерео PCM (чередование L R) в буфер. Переполнение вытесняет
+    /// самый старый звук: писатель всегда следует за читателем.
+    pub fn write(&self, samples: &[i16]) {
+        let Ok(mut buffer) = self.buffer.lock() else {
+            return;
+        };
+        let capacity = buffer.capacity().max(samples.len());
+        for &sample in samples {
+            while buffer.len() >= capacity {
+                buffer.pop_front();
+            }
+            buffer.push_back(f32::from(sample));
+        }
+    }
+
+    /// Завершает запись: голос доиграет остаток буфера и кончится.
+    pub fn finish(&self) {
+        self.finished.store(true, Ordering::Release);
+    }
+
+    /// Очищает буфер (мгновенное глушение) и завершает поток.
+    pub fn clear_and_finish(&self) {
+        if let Ok(mut buffer) = self.buffer.lock() {
+            buffer.clear();
+        }
+        self.finished.store(true, Ordering::Release);
+    }
+
+    /// Запись завершена и буфер доигран — поток закончился
+    /// (порт конца `AudioPlayer.run`: очередь пуста, декодер мёртв).
+    pub fn is_drained(&self) -> bool {
+        self.finished.load(Ordering::Acquire) && self.frames_available() == 0
+    }
+
+    /// Писатель заблокирован — буфер полон (декодеру пора подождать).
+    pub fn is_full(&self) -> bool {
+        self.buffer
+            .lock()
+            .map(|buffer| buffer.len() >= buffer.capacity())
+            .unwrap_or(false)
+    }
+
+    /// Сколько стереокадров доступно для чтения.
+    fn frames_available(&self) -> usize {
+        self.buffer
+            .lock()
+            .map(|buffer| buffer.len() / CHANNELS)
+            .unwrap_or(0)
+    }
+
+    /// Аудио-часы: вычерпанных микшером кадров источника
+    /// (порт `SourceDataLine.getMicrosecondPosition`).
+    pub fn played_frames(&self) -> u64 {
+        self.played.load(Ordering::Acquire)
+    }
+
+    /// Снимок буфера как стерео i16 (чередование L R) — тесты и диагностика.
+    pub fn buffered_samples(&self) -> Vec<i16> {
+        self.buffer
+            .lock()
+            .map(|buffer| buffer.iter().map(|&s| s as i16).collect())
+            .unwrap_or_default()
+    }
 }
 
 /// Один звучащий голос.
 #[derive(Debug, Clone)]
 pub struct Voice {
-    /// Стерео PCM, чередование L R, на частоте `rate`.
-    pub samples: Arc<[i16]>,
-    /// Частота исходных сэмплов.
-    pub rate: u32,
-    /// Позиция в кадрах источника, дробная (для линейного ресемплинга).
-    pub pos: f64,
+    pub source: VoiceSource,
     /// Громкость клипа 0..1.
     pub gain: f32,
     /// Панорама -1 (слева) .. 1 (справа).
     pub pan: f32,
-    /// Зациклен ли голос.
-    pub looped: bool,
     /// Канал громкости.
     pub category: MixCategory,
     /// Позиция источника на карте (`None` — 2D-голос): нужна, чтобы
@@ -59,21 +179,26 @@ pub struct Voice {
 impl Voice {
     pub fn new(samples: Arc<[i16]>, rate: u32, category: MixCategory) -> Self {
         Self {
-            samples,
-            rate: rate.max(1),
-            pos: 0.0,
+            source: VoiceSource::Clip {
+                samples,
+                rate: rate.max(1),
+                pos: 0.0,
+                looped: false,
+            },
             gain: 1.0,
             pan: 0.0,
-            looped: false,
             position: None,
             max_distance: 1.0,
             category,
         }
     }
 
-    /// Количество кадров в источнике.
-    pub fn frames(&self) -> usize {
-        self.samples.len() / CHANNELS
+    /// Количество кадров в источнике (`None` — потоковый).
+    pub fn frames(&self) -> Option<usize> {
+        match &self.source {
+            VoiceSource::Clip { samples, .. } => Some(samples.len() / CHANNELS),
+            VoiceSource::Stream(_) => None,
+        }
     }
 }
 
@@ -274,25 +399,65 @@ impl Mixer {
     }
 }
 
-/// Сводит один голос; возвращает false, если не-looping голос закончился.
+/// Сводит один голос; возвращает false, если голос закончился.
+///
+/// Источник [`VoiceSource::Clip`] кончается, когда позиция прошла все кадры
+/// (не-зацикленный клип). Источник [`VoiceSource::Stream`] кончается, когда
+/// запись завершена (`PcmRing::finish`) и буфер вычерпан; пока запись идёт,
+/// недостающие кадры отдаются тишиной, а не завершают голос.
 fn mix_voice(voice: &mut Voice, category_gain: f32, out: &mut [f32], frames: usize) -> bool {
-    let src_frames = voice.frames();
-    if src_frames == 0 || voice.samples.len() < CHANNELS {
+    match &mut voice.source {
+        VoiceSource::Clip {
+            samples,
+            rate,
+            pos,
+            looped,
+        } => mix_clip_voice(
+            samples,
+            *rate,
+            pos,
+            *looped,
+            voice.gain,
+            category_gain,
+            voice.pan,
+            out,
+            frames,
+        ),
+        VoiceSource::Stream(ring) => {
+            mix_stream_voice(ring, voice.gain, category_gain, voice.pan, out, frames)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mix_clip_voice(
+    samples: &Arc<[i16]>,
+    rate: u32,
+    read_pos: &mut f64,
+    looped: bool,
+    voice_gain: f32,
+    category_gain: f32,
+    pan: f32,
+    out: &mut [f32],
+    frames: usize,
+) -> bool {
+    let src_frames = samples.len() / CHANNELS;
+    if src_frames == 0 || samples.len() < CHANNELS {
         return false;
     }
 
-    let step = voice.rate as f64 / SAMPLE_RATE as f64;
-    let gain = voice.gain.max(0.0) * category_gain;
-    let pan = voice.pan.clamp(-1.0, 1.0);
+    let step = f64::from(rate) / f64::from(SAMPLE_RATE);
+    let gain = voice_gain.max(0.0) * category_gain;
+    let pan = pan.clamp(-1.0, 1.0);
     let left_gain = if pan > 0.0 { 1.0 - pan } else { 1.0 };
     let right_gain = if pan < 0.0 { 1.0 + pan } else { 1.0 };
     let last = src_frames - 1;
-    let mut pos = voice.pos;
+    let mut pos = *read_pos;
     let mut ended = false;
 
     for frame in 0..frames {
         if pos >= src_frames as f64 {
-            if voice.looped {
+            if looped {
                 while pos >= src_frames as f64 {
                     pos -= src_frames as f64;
                 }
@@ -305,7 +470,7 @@ fn mix_voice(voice: &mut Voice, category_gain: f32, out: &mut [f32], frames: usi
         let index = pos.floor() as usize;
         let frac = (pos - index as f64) as f32;
         let next = if index >= last {
-            if voice.looped {
+            if looped {
                 0
             } else {
                 last
@@ -314,10 +479,10 @@ fn mix_voice(voice: &mut Voice, category_gain: f32, out: &mut [f32], frames: usi
             index + 1
         };
 
-        let l0 = voice.samples[index * CHANNELS] as f32;
-        let r0 = voice.samples[index * CHANNELS + 1] as f32;
-        let l1 = voice.samples[next * CHANNELS] as f32;
-        let r1 = voice.samples[next * CHANNELS + 1] as f32;
+        let l0 = samples[index * CHANNELS] as f32;
+        let r0 = samples[index * CHANNELS + 1] as f32;
+        let l1 = samples[next * CHANNELS] as f32;
+        let r1 = samples[next * CHANNELS + 1] as f32;
 
         let offset = frame * CHANNELS;
         out[offset] += (l0 + (l1 - l0) * frac) * gain * left_gain;
@@ -326,11 +491,89 @@ fn mix_voice(voice: &mut Voice, category_gain: f32, out: &mut [f32], frames: usi
         pos += step;
     }
 
-    voice.pos = pos;
-    if !voice.looped && voice.pos >= src_frames as f64 {
+    *read_pos = pos;
+    if !looped && *read_pos >= src_frames as f64 {
         ended = true;
     }
     !ended
+}
+
+/// Сводит потоковый голос. Пока писатель не завершил поток, недостаток
+/// данных — тишина в недостающих кадрах; после завершения остаток буфера
+/// доигрывается и голос кончается. Буфер читается прямо из `VecDeque`
+/// без копирования.
+fn mix_stream_voice(
+    ring: &mut PcmRing,
+    voice_gain: f32,
+    category_gain: f32,
+    pan: f32,
+    out: &mut [f32],
+    frames: usize,
+) -> bool {
+    let Ok(buffer) = ring.buffer.lock() else {
+        return false;
+    };
+    let rate = ring.rate;
+    let step = f64::from(rate) / f64::from(SAMPLE_RATE);
+    let gain = voice_gain.max(0.0) * category_gain;
+    let pan = pan.clamp(-1.0, 1.0);
+    let left_gain = if pan > 0.0 { 1.0 - pan } else { 1.0 };
+    let right_gain = if pan < 0.0 { 1.0 + pan } else { 1.0 };
+
+    let available = buffer.len() / CHANNELS;
+    let mut pos = ring.pos;
+    let mut starved = false;
+
+    for frame in 0..frames {
+        if pos >= available as f64 {
+            if ring.finished.load(Ordering::Acquire) {
+                break;
+            }
+            // Писатель ещё не подвёл данные: тишина (уже нулевая), но голос
+            // не кончается.
+            starved = true;
+            pos += step;
+            continue;
+        }
+
+        let index = pos.floor() as usize;
+        let frac = (pos - index as f64) as f32;
+        let next = (index + 1).min(available.saturating_sub(1));
+
+        let l0 = buffer[index * CHANNELS];
+        let r0 = buffer[index * CHANNELS + 1];
+        let l1 = buffer[next * CHANNELS];
+        let r1 = buffer[next * CHANNELS + 1];
+
+        let offset = frame * CHANNELS;
+        out[offset] += (l0 + (l1 - l0) * frac) * gain * left_gain;
+        out[offset + 1] += (r0 + (r1 - r0) * frac) * gain * right_gain;
+
+        pos += step;
+    }
+
+    // Вычерпанные кадры удаляются из головы буфера: pos всегда выражен
+    // в кадрах от текущей головы, поэтому после сведения голова двигается.
+    let consumed = pos.min(available as f64).floor() as usize;
+    drop(buffer);
+    if consumed > 0 {
+        if let Ok(mut buffer) = ring.buffer.lock() {
+            buffer.drain(..consumed * CHANNELS);
+        }
+        ring.played.fetch_add(consumed as u64, Ordering::Release);
+    }
+    // При голодании шаги сквозь тишину не двигают позицию в данных писателя:
+    // подвезённые позже кадры играются сразу (недогрузка линии в Java),
+    // сохраняется только дробная часть для интерполяции.
+    ring.pos = if starved {
+        pos.fract()
+    } else {
+        pos - consumed as f64
+    };
+
+    // Голос кончился, когда запись завершена и буфер вычерпан; голодание
+    // при живом писателе голос не завершает.
+    !ring.finished.load(Ordering::Acquire) || ring.frames_available() > 0
 }
 
 #[cfg(test)]
@@ -359,7 +602,9 @@ mod tests {
     fn looped_voice_wraps_at_the_end() {
         let mut mixer = Mixer::new(full_volume());
         let mut v = voice(&[1000, 1000, -1000, -1000], SAMPLE_RATE, MixCategory::Music);
-        v.looped = true;
+        if let VoiceSource::Clip { looped, .. } = &mut v.source {
+            *looped = true;
+        }
         let _ = mixer.add(v);
         let out = mixer.mix_frames(4);
         assert_eq!(
@@ -407,5 +652,123 @@ mod tests {
         assert!(!mixer.is_active(first));
         assert!(!mixer.stop(first));
         assert!(mixer.is_active(second));
+    }
+
+    /// Писатель и голос делят один буфер: записанные кадры играются,
+    /// после `finish` и вычерпывания голос кончается.
+    #[test]
+    fn stream_voice_plays_what_the_writer_feeds() {
+        let mut mixer = Mixer::new(full_volume());
+        let ring = PcmRing::new(SAMPLE_RATE, DEFAULT_RING_CAPACITY);
+        let handle = mixer
+            .add(Voice {
+                source: VoiceSource::Stream(ring.clone()),
+                gain: 1.0,
+                pan: 0.0,
+                category: MixCategory::Movie,
+                position: None,
+                max_distance: 1.0,
+            })
+            .unwrap();
+
+        // Писателя ещё нет: тишина, но голос жив (недогрузка не убивает).
+        let out = mixer.mix_frames(BUFFER_FRAMES);
+        assert!(out.iter().all(|&s| s == 0));
+        assert!(mixer.is_active(handle));
+
+        // Писатель подвёл кадры — они играются без ресемплинга (частота
+        // устройства совпадает).
+        ring.write(&[1000, 1000, -1000, -1000]);
+        let out = mixer.mix_frames(2);
+        assert_eq!(&out[0..4], &[1000, 1000, -1000, -1000]);
+
+        // Завершение записи: буфер доигрывается и голос кончается.
+        ring.finish();
+        let out = mixer.mix_frames(2);
+        assert!(out.iter().all(|&s| s == 0));
+        assert!(!mixer.is_active(handle));
+    }
+
+    /// Скип глушит мгновенно: `clear_and_finish` стирает непроигранный
+    /// остаток буфера, следующий блок — уже тишина.
+    #[test]
+    fn stream_clear_silences_the_voice_immediately() {
+        let mut mixer = Mixer::new(full_volume());
+        let ring = PcmRing::new(SAMPLE_RATE, DEFAULT_RING_CAPACITY);
+        let handle = mixer
+            .add(Voice {
+                source: VoiceSource::Stream(ring.clone()),
+                gain: 1.0,
+                pan: 0.0,
+                category: MixCategory::Movie,
+                position: None,
+                max_distance: 1.0,
+            })
+            .unwrap();
+
+        ring.write(&[30_000_i16; 1000]);
+        ring.clear_and_finish();
+        let out = mixer.mix_frames(BUFFER_FRAMES);
+        assert!(out.iter().all(|&s| s == 0));
+        assert!(!mixer.is_active(handle));
+    }
+
+    /// Голодание при живом писателе не теряет подвезённые позже кадры:
+    /// позиция чтения не проскакивает данные.
+    #[test]
+    fn stream_starvation_does_not_skip_later_frames() {
+        let mut mixer = Mixer::new(full_volume());
+        let ring = PcmRing::new(SAMPLE_RATE, DEFAULT_RING_CAPACITY);
+        let handle = mixer
+            .add(Voice {
+                source: VoiceSource::Stream(ring.clone()),
+                gain: 1.0,
+                pan: 0.0,
+                category: MixCategory::Movie,
+                position: None,
+                max_distance: 1.0,
+            })
+            .unwrap();
+
+        // Кадров нет: несколько блоков тишины с живым писателем.
+        for _ in 0..3 {
+            let out = mixer.mix_frames(BUFFER_FRAMES);
+            assert!(out.iter().all(|&s| s == 0));
+        }
+        assert!(mixer.is_active(handle));
+
+        // Подвоз данных после голодания играется целиком.
+        ring.write(&[500, 500, 700, 700]);
+        let out = mixer.mix_frames(2);
+        assert_eq!(&out[0..4], &[500, 500, 700, 700]);
+        ring.finish();
+        let _ = mixer.mix_frames(BUFFER_FRAMES);
+        assert!(!mixer.is_active(handle));
+    }
+
+    /// Потоковый голос с частотой источника ниже частоты устройства
+    /// ресемплируется, как клип (22050 → 44100: растяжение вдвое).
+    #[test]
+    fn stream_voice_resamples_to_the_device_rate() {
+        let mut mixer = Mixer::new(full_volume());
+        let ring = PcmRing::new(22_050, DEFAULT_RING_CAPACITY);
+        let handle = mixer
+            .add(Voice {
+                source: VoiceSource::Stream(ring.clone()),
+                gain: 1.0,
+                pan: 0.0,
+                category: MixCategory::Movie,
+                position: None,
+                max_distance: 1.0,
+            })
+            .unwrap();
+
+        // Два кадра источника растягиваются в четыре кадра устройства.
+        ring.write(&[1000, 1000, 2000, 2000]);
+        let out = mixer.mix_frames(4);
+        assert_eq!(&out[0..8], &[1000, 1000, 1500, 1500, 2000, 2000, 2000, 2000]);
+        ring.finish();
+        let _ = mixer.mix_frames(BUFFER_FRAMES);
+        assert!(!mixer.is_active(handle));
     }
 }
