@@ -2327,6 +2327,7 @@ mod tests {
         world.traps.push(crate::world::WorldTrap {
             trap_id: 1,
             owner_id: ENEMY,
+            created_seq: 0,
             armed: true,
             mana_generation: 0,
             point: Some((2, 0)),

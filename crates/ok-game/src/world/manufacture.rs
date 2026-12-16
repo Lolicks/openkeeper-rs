@@ -12,11 +12,10 @@
 //! ящик остаётся лежать у верстака нейтральным. Без работающих существ
 //! очки раз в секунду сгорают.
 //!
-//! Порядок чертежей между ловушками и дверями: в Java — по глобальному
-//! `EntityId` (`PlayerManufactureSystem.getBlueprints`); в порте общего
-//! счётчика размещения нет, поэтому списки сливаются сортировкой по
-//! индексу внутри своего списка (стабильно, ловушки перед дверями при
-//! равном индексе) — приближение, см. `next_manufacture_order`.
+//! Порядок чертежей между ловушками и дверями — по глобальному
+//! `EntityId` (`PlayerManufactureSystem.getBlueprints`); в порте это
+//! монотонный счётчик создания мира (`created_seq`, см.
+//! `next_manufacture_order`).
 
 use std::collections::BTreeMap;
 
@@ -200,27 +199,24 @@ impl World {
     /// Следующий заказ хранителя (`PlayerManufactureSystem.updateOrders`).
     fn next_manufacture_order(&self, kwd: &KwdFile, player_id: u8) -> Option<ManufactureOrder> {
         // `PlayerManufactureSystem.getBlueprints`: ловушки и двери — один
-        // список по порядку размещения (в Java — сортировка по EntityId).
-        // В порте общего счётчика нет: стабильная сортировка по индексу
-        // внутри своего списка сливает списки приближённо (при равном
-        // индексе ловушка раньше двери, как порядок вставки ниже).
-        let mut blueprints: Vec<(usize, ResearchableType, i16)> = Vec::new();
-        for (index, trap) in self
+        // список, отсортированный по глобальному `EntityId` — порядку
+        // размещения; в порте это монотонный `created_seq` мира
+        // (`World::next_entity_seq`), общий для обоих видов.
+        let mut blueprints: Vec<(u64, ResearchableType, i16)> = Vec::new();
+        for trap in self
             .traps
             .iter()
-            .enumerate()
-            .filter(|(_, t)| t.blueprint && t.owner_id == player_id)
+            .filter(|t| t.blueprint && t.owner_id == player_id)
         {
-            blueprints.push((index, ResearchableType::Trap, i16::from(trap.trap_id)));
+            blueprints.push((trap.created_seq, ResearchableType::Trap, i16::from(trap.trap_id)));
         }
-        for (index, (_, door)) in self
+        for (_, door) in self
             .door_entries()
             .filter(|(_, door)| door.blueprint && door.owner_id == player_id)
-            .enumerate()
         {
-            blueprints.push((index, ResearchableType::Door, i16::from(door.door_id)));
+            blueprints.push((door.created_seq, ResearchableType::Door, i16::from(door.door_id)));
         }
-        blueprints.sort_by_key(|&(index, _, _)| index);
+        blueprints.sort_unstable_by_key(|&(seq, _, _)| seq);
         let blueprints: Vec<(ResearchableType, i16)> =
             blueprints.into_iter().map(|(_, kind, type_id)| (kind, type_id)).collect();
         let mut crates: BTreeMap<(ResearchableType, i16), i32> = BTreeMap::new();
@@ -769,24 +765,40 @@ impl World {
         self.store_workshop_crate(kwd, room_index, object_id, order.kind, order.type_id);
     }
 
-    /// `RoomCrateControl.getAvailableCoordinates`: свободный тайл штабеля
-    /// ближайшей к предмету Мастерской — точка доставки задачи
-    /// `CarryObjectToStorageTask`. Java берёт случайный доступный тайл
-    /// (`getRandomItem`); в порте — первый, как в `store_workshop_crate`.
-    pub(super) fn free_crate_spot(&self, kwd: &KwdFile, room_index: u32) -> Option<Point> {
+    /// `RoomCrateControl.getAvailableCoordinates` + точка задачи
+    /// `CarryObjectToStorageTask` (`assignClosestRoomTask`): свободный
+    /// тайл штабеля ближайшей к предмету Мастерской — точка доставки
+    /// задачи `CarryObjectToStorageTask`. Java берёт случайный доступный
+    /// тайл (`Utils.getRandomItem`, `TaskManager.java:936-941`); у
+    /// единственного тайла броска нет, иначе — один бросок
+    /// `nextInt(size)` генератора `Utils.RANDOM` (`utils_random`).
+    /// Начатый штабель (`findStack`) выбирает только
+    /// `store_workshop_crate` при приёме ящика.
+    pub(super) fn free_crate_spot(&mut self, kwd: &KwdFile, room_index: u32) -> Option<Point> {
         if self.workshop_crate_count(room_index) >= self.crate_capacity(kwd, room_index) {
             return None;
         }
-        let room = self.rooms.get(room_index as usize)?;
-        let (floor, _) = self.room_furniture_tiles(kwd, room);
+        let room = self.rooms.get(room_index as usize)?.clone();
+        let (floor, _) = self.room_furniture_tiles(kwd, &room);
         let floor_set: std::collections::HashSet<Point> = floor.into_iter().collect();
-        room
+        let available: Vec<Point> = room
             .coordinates
             .iter()
             .copied()
-            .find(|tile| {
+            .filter(|tile| {
                 !floor_set.contains(tile) && room_accessible(self, kwd, None, *tile, room_index)
             })
+            .collect();
+        if available.is_empty() {
+            return None;
+        }
+        // `Utils.getRandomItem`: у списка из одного элемента броска нет.
+        let index = if available.len() > 1 {
+            self.utils_random.next_int(available.len() as u32) as usize
+        } else {
+            0
+        };
+        available.into_iter().nth(index)
     }
 
     /// `RoomCrateControl.addItem(crate, null)` из `Manufacture.executeTask`:
@@ -1136,6 +1148,97 @@ mod tests {
             (loose.1.position[0], loose.1.position[2]),
             (f32::from(task.bench_tile.0), f32::from(task.bench_tile.1))
         );
+    }
+
+    /// F2: порядок чертежей — по глобальному порядку создания (порт
+    /// `EntityId`, `PlayerManufactureSystem.getBlueprints`): дверь,
+    /// размещённая раньше ловушки, идёт первой. Прежнее слияние по
+    /// индексам списков при равном индексе ставило ловушку впереди.
+    #[test]
+    fn blueprint_order_follows_creation_sequence() {
+        use ok_assets::kwd::catalog2::Door;
+
+        let (mut kwd, mut world, _id) = fixture();
+        // Баррикада стоит без стен (`IS_BARRICADE`).
+        kwd.doors = Some(
+            [(
+                1u8,
+                Door {
+                    name: "Barricade".to_string(),
+                    flags: 0x0040,
+                    manuf_to_build: 20,
+                    manuf_crate_object_id: 41,
+                    ..Door::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        // Ловушка фикстуры загружена первой (seq 1) — снимаем: порядок
+        // создания становится дверь (seq 2), ловушка (seq 3).
+        world.traps.clear();
+        world
+            .add_door_blueprint(&kwd, (5, 5), 1, OWNER)
+            .expect("door blueprint");
+        world.traps.push(super::super::traps::WorldTrap {
+            trap_id: 1,
+            owner_id: OWNER,
+            created_seq: 3,
+            armed: false,
+            mana_generation: 0,
+            point: Some((6, 6)),
+            blueprint: true,
+            hidden: false,
+            health: 0,
+            max_health: 0,
+            health_gain: 0,
+            health_gain_time: None,
+            recharged_time: 0.0,
+            charge_start_time: None,
+            threat: 0,
+            threat_end_time: 0.0,
+            removed: false,
+        });
+        world.tick_manufacture(&kwd, 1.0 / 30.0);
+        let order = world.manufactures[&OWNER].order().expect("order");
+        assert_eq!(order.kind, ResearchableType::Door, "дверь создана раньше — заказ с неё");
+        assert_eq!(order.type_id, 1);
+    }
+
+    /// F8: точка доставки ящика — случайный свободный тайл штабеля
+    /// (`Utils.getRandomItem`, `TaskManager.java:936-941`): один бросок
+    /// `nextInt(size)` генератора `Utils.RANDOM` (`utils_random`), у
+    /// единственного тайла броска нет.
+    #[test]
+    fn crate_delivery_spot_is_random_available_tile() {
+        let (kwd, mut world, _id) = fixture();
+        let room_index = world
+            .rooms
+            .iter()
+            .position(|room| room.room_id == WORKSHOP_ROOM_ID)
+            .expect("workshop") as u32;
+        // Доступные тайлы теми же фильтрами, что и в free_crate_spot.
+        let room = world.rooms[room_index as usize].clone();
+        let (floor, _) = world.room_furniture_tiles(&kwd, &room);
+        let floor_set: std::collections::HashSet<Point> = floor.into_iter().collect();
+        let available: Vec<Point> = room
+            .coordinates
+            .iter()
+            .copied()
+            .filter(|tile| {
+                !floor_set.contains(tile)
+                    && room_accessible(&world, &kwd, None, *tile, room_index)
+            })
+            .collect();
+        assert!(available.len() > 1, "в фикстуре несколько свободных тайлов штабеля");
+
+        for seed in [0i64, 1, 2] {
+            world.set_utils_random_seed(seed);
+            let spot = world.free_crate_spot(&kwd, room_index).expect("spot");
+            let mut rng = JavaRandom::new(seed);
+            let expected = available[rng.next_int(available.len() as u32) as usize];
+            assert_eq!(spot, expected, "сид {seed}: тайл из последовательности Utils.RANDOM");
+        }
     }
 
     #[test]

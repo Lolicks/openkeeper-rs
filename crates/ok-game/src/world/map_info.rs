@@ -718,9 +718,11 @@ impl World {
             return TrapPlacementFailure::NotEnoughGold;
         }
         let point = tile_to_point(tile).expect("validated trap tile");
+        let created_seq = self.next_entity_seq();
         self.traps.push(WorldTrap {
             trap_id,
             owner_id: player_id,
+            created_seq,
             // `TrapsController.loadTrap(..., blueprint = true)`: `setArmed`
             // не вызывается, `Mana` нет.
             armed: false,

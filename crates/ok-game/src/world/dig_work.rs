@@ -1500,12 +1500,23 @@ impl World {
         }
     }
 
+    /// `FetchObjectTask.getPriority` (`FetchObjectTask.java:61-63`):
+    /// приоритет задачи подбора — каталожный `GameObject.pickUpPriority`
+    /// предмета. Объекта нет в каталоге (на карте из KWD не бывает) —
+    /// обычная задача, `AbstractTask.getPriority` = 100.
+    fn object_pick_up_priority(kwd: &KwdFile, object_id: u8) -> u32 {
+        kwd.objects
+            .as_ref()
+            .and_then(|objects| objects.get(&object_id))
+            .map_or(100, |definition| u32::from(definition.pick_up_priority))
+    }
+
     /// `FetchObjectTask`: ближайший подходящий предмет на своей земле.
     /// Предметы в хранилище комнат и золото не перевозятся этой задачей
-    /// (золото берёт `CarryGoldToTreasuryTask`). Очки — дистанция + 100:
-    /// приоритет задачи в Java читает приоритет подбора предмета из
-    /// данных KWD (`FetchObjectTask.getPriority` →
-    /// `GameObject.pickUpPriority`), данные не разобраны.
+    /// (золото берёт `CarryGoldToTreasuryTask`). Очки — дистанция +
+    /// приоритет подбора предмета из данных KWD (`FetchObjectTask
+    /// .getPriority` → `GameObject.pickUpPriority`; сумма с дистанцией —
+    /// формула воркера, `TaskManager.java:1540`).
     /// Достижимость не проверяется, предметы не резервируются —
     /// прежнее поведение подбора.
     fn fetch_object_candidate(
@@ -1540,7 +1551,8 @@ impl World {
             if !self.has_storage_for_object(kwd, object) {
                 continue;
             }
-            let score = distance(start, tile) + 100;
+            let priority = Self::object_pick_up_priority(kwd, object.object_id);
+            let score = distance(start, tile) + priority;
             if best.is_none_or(|(best_score, ..)| score < best_score) {
                 best = Some((score, object_id, tile));
             }
@@ -1696,7 +1708,7 @@ impl World {
     /// `assignClosestRoomTask(SPECIAL/SPELL_BOOK)`: ближайшая к предмету
     /// комната хранителя с местом на полке.
     fn storage_spot_for(
-        &self,
+        &mut self,
         kwd: &KwdFile,
         object: &WorldObject,
         owner: u8,
@@ -1704,8 +1716,8 @@ impl World {
         if object.library_item.is_none() {
             // `assignClosestRoomTask(CRATE)`: комнаты по возрастанию
             // дистанции (TreeMap), точка — случайный доступный тайл
-            // (`getRandomItem`); в порте — первый доступный тайл
-            // ближайшей комнаты, как у штабелей при производстве.
+            // (`getRandomItem`, `TaskManager.java:936-941` — бросок
+            // в `free_crate_spot`).
             // `isFullCapacity()` отсекает полные комнаты ещё в `spots`.
             let source = position_tile([object.position[0], object.position[2]]);
             let mut rooms: BTreeMap<u32, u32> = BTreeMap::new();
@@ -3230,6 +3242,61 @@ mod tests {
         assert!(world.creatures[worker.0].dig_work.is_none());
     }
 
+    /// F1: приоритет задачи подбора — каталожный `pickUpPriority` предмета
+    /// (`FetchObjectTask.java:61-63`); сумма с дистанцией — формула воркера
+    /// (`TaskManager.java:1540`). Ближний ящик с высоким приоритетом
+    /// проигрывает дальнему с низким — прежняя константа 100 выбирала
+    /// ближайшего.
+    #[test]
+    fn fetch_candidate_ranks_by_kwd_pick_up_priority() {
+        for seed in [0i64, 1, 2] {
+            let mut kwd = crate_fetch_kwd();
+            let mut objects = BTreeMap::new();
+            for (id, priority) in [(50u8, 200u8), (51u8, 10u8)] {
+                let definition = ok_assets::kwd::catalog::GameObject {
+                    object_id: id,
+                    pick_up_priority: priority,
+                    ..Default::default()
+                };
+                objects.insert(id, definition);
+            }
+            kwd.objects = Some(objects);
+            let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+            // Ближний ящик с высоким приоритетом, дальний с низким:
+            // побеждает дальний (очки воркера — дистанция + приоритет).
+            let make_crate = |world: &mut World, object_id: u8, x: f32| {
+                let id = world.push_object(super::super::WorldObject {
+                    object_id,
+                    owner_id: PLAYER,
+                    position: [x, super::super::FLOOR_HEIGHT, 5.0],
+                    rotation: 0.0,
+                    additional_mesh: None,
+                    library_item: None,
+                    loose_gold: None,
+                    loose_gold_max: None,
+                    health: None,
+                    damage: 0,
+                    regeneration: 0,
+                    regeneration_time: None,
+                    decay: None,
+                });
+                world.crate_components.insert(
+                    id.0,
+                    super::super::CrateComponent { kind: ResearchableType::Trap, type_id: 1 },
+                );
+                id
+            };
+            let _near_high = make_crate(&mut world, 50, 5.0); // дистанция 1, очки 1 + 200
+            let far_low = make_crate(&mut world, 51, 8.0); // дистанция 2, очки 2 + 10
+            world.set_fast_math_seed(seed);
+            world.set_utils_random_seed(seed);
+            let (points, object, _) =
+                world.fetch_object_candidate(&kwd, (6, 5), PLAYER).expect("candidate");
+            assert_eq!(object, far_low, "побеждает приоритет, а не дистанция (сид {seed})");
+            assert_eq!(points, 2 + 10);
+        }
+    }
+
     #[test]
     fn worker_drags_corpse_to_graveyard() {
         let (kwd, mut world, worker) = haul_fixture();
@@ -3430,7 +3497,7 @@ mod tests {
             world.creatures[worker.0].pose.position = [x, z];
             world.creatures[worker.0].stop_navigation();
             let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
-            let Some(HaulWork::FetchObject { storage: Some(_), phase: HaulPhase::Deliver, .. }) =
+            let Some(HaulWork::FetchObject { storage: Some((_, spot)), phase: HaulPhase::Deliver, .. }) =
                 world.creatures[worker.0].haul_work
             else {
                 panic!("после подбора должна начаться доставка в штабель");
@@ -3442,8 +3509,9 @@ mod tests {
                 world.object(crate_object).expect("crate").position,
                 [5.0, super::super::FLOOR_HEIGHT, 5.0]
             );
-            // До точки штабеля: ящик принят в хранилище, владелец — мастерская.
-            world.creatures[worker.0].pose.position = [1.0, 1.0];
+            // До точки штабеля (случайный свободный тайл, F8): ящик принят
+            // в хранилище, владелец — мастерская.
+            world.creatures[worker.0].pose.position = [f32::from(spot.0), f32::from(spot.1)];
             world.creatures[worker.0].stop_navigation();
             let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
             assert!(world.creatures[worker.0].haul_work.is_none());

@@ -174,18 +174,24 @@ impl World {
     }
 
     /// Перенос существа рукой на тайл (`carry`): поднять и бросить.
-    pub(super) fn ai_carry(&mut self, player_id: u8, creature: WorldCreatureId, tile: Point) -> bool {
+    pub(super) fn ai_carry(
+        &mut self,
+        kwd: &KwdFile,
+        player_id: u8,
+        creature: WorldCreatureId,
+        tile: Point,
+    ) -> bool {
         let Some(from) = position_tile(self.creatures[creature.0].pose.position) else {
             return false;
         };
         let taken = self.take_hand_creature_at(from, player_id);
         if taken != Some(creature) {
             if let Some(other) = taken {
-                self.drop_hand_creature_at_for_player(other, from, player_id);
+                self.drop_hand_creature_at_for_player(kwd, other, from, player_id);
             }
             return false;
         }
-        let dropped = self.drop_hand_creature_at_for_player(creature, tile, player_id);
+        let dropped = self.drop_hand_creature_at_for_player(kwd, creature, tile, player_id);
         dropped && !self.creatures[creature.0].hand_carried
     }
 
@@ -552,7 +558,7 @@ impl World {
     /// `KeeperAiBattles.retreatInjured`.
     pub(super) fn ai_retreat_injured(
         &mut self,
-        _kwd: &KwdFile,
+        kwd: &KwdFile,
         player_id: u8,
         ai: &Ai,
         creature_level: i32,
@@ -592,7 +598,7 @@ impl World {
                 Some(tile) => tile,
                 None => continue,
             };
-            if self.ai_carry(player_id, creature_id, tile) {
+            if self.ai_carry(kwd, player_id, creature_id, tile) {
                 return true;
             }
         }
@@ -764,7 +770,7 @@ impl World {
         let threat = self.creatures[picked.0].threat;
         if retreat {
             if let Some(heart) = self.ai_heart_drop_tile(player_id) {
-                self.ai_carry(player_id, picked, heart);
+                self.ai_carry(kwd, player_id, picked, heart);
             }
             state.attack_needs[attack] += threat;
             if state.attack_needs[attack] >= 0 {
@@ -783,7 +789,7 @@ impl World {
                 }
             }
             if let Some(tile) = tile {
-                self.ai_carry(player_id, picked, tile);
+                self.ai_carry(kwd, player_id, picked, tile);
             }
             state.attack_needs[attack] -= threat;
             if state.attack_needs[attack] < 1 || tile.is_none() {

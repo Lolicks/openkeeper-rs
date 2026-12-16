@@ -32,6 +32,9 @@ const TRAP_REVEAL_RANGE: i32 = 1;
 pub struct WorldTrap {
     pub trap_id: u8,
     pub owner_id: u8,
+    /// Порядок создания в мире — порт `EntityId` (сортировка чертежей,
+    /// `PlayerManufactureSystem.getBlueprints`).
+    pub created_seq: u64,
     /// `numberOfShots != 0`: blueprint не получает `Mana`.
     pub armed: bool,
     /// `Mana(-trap.getManaUsage())`; 0 — компонента `Mana` нет.
@@ -155,9 +158,11 @@ impl World {
             // `setArmed`: `Health` и `HealthGain` только у взведённой ловушки.
             let health = if armed { i32::from(definition.health) } else { 0 };
             let health_gain = if armed { i32::from(definition.health_gain) } else { 0 };
+            let created_seq = self.next_entity_seq();
             self.traps.push(WorldTrap {
                 trap_id: trap.trap_id,
                 owner_id: trap.player_id,
+                created_seq,
                 armed,
                 mana_generation,
                 point,

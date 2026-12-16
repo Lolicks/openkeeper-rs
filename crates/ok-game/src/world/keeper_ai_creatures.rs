@@ -192,7 +192,7 @@ impl World {
                     if let Some(tile) = centre_point(&self.rooms[lair as usize])
                         .or_else(|| self.rooms[lair as usize].coordinates.first().copied())
                     {
-                        self.ai_carry(player_id, id, tile);
+                        self.ai_carry(kwd, player_id, id, tile);
                     }
                 }
             }
@@ -218,7 +218,7 @@ impl World {
                                 self.rooms[room_index as usize].coordinates.first().copied()
                             })
                         {
-                            self.ai_carry(player_id, id, tile);
+                            self.ai_carry(kwd, player_id, id, tile);
                             return;
                         }
                     }
@@ -292,7 +292,7 @@ impl World {
                 if !pool.is_empty() {
                     // `Utils.getRandomItem(pool)` — общий статический.
                     let tile = pool[rng.next_int(pool.len() as u32) as usize];
-                    if self.ai_carry(player_id, id, tile) {
+                    if self.ai_carry(kwd, player_id, id, tile) {
                         return;
                     }
                 }
@@ -303,7 +303,7 @@ impl World {
         for room_id in [ROOM_TEMPLE, ROOM_PORTAL, ROOM_HERO_PORTAL] {
             if let Some(room_index) = self.ai_room_index(player_id, room_id) {
                 if let Some(tile) = self.rooms[room_index as usize].reference_tile() {
-                    self.ai_carry(player_id, id, tile);
+                    self.ai_carry(kwd, player_id, id, tile);
                     return;
                 }
             }
@@ -363,7 +363,7 @@ impl World {
                     self.rooms[pit as usize].inside_coordinates().into_iter().collect();
                 if !tiles.is_empty() {
                     let tile = tiles[rng.next_int(tiles.len() as u32) as usize];
-                    self.ai_carry(player_id, id, tile);
+                    self.ai_carry(kwd, player_id, id, tile);
                 }
             } else if training_room.is_some() && self.creatures[id.0].train_work.is_none() {
                 actions -= 1;
@@ -371,7 +371,7 @@ impl World {
                 let tiles = &self.rooms[room as usize].coordinates;
                 if !tiles.is_empty() {
                     let tile = tiles[rng.next_int(tiles.len() as u32) as usize];
-                    self.ai_carry(player_id, id, tile);
+                    self.ai_carry(kwd, player_id, id, tile);
                 }
             }
         }
@@ -432,7 +432,7 @@ impl World {
         if let Some(tile) = centre_point(&self.rooms[portal as usize])
             .or_else(|| self.rooms[portal as usize].coordinates.first().copied())
         {
-            self.ai_carry(player_id, weakest, tile);
+            self.ai_carry(kwd, player_id, weakest, tile);
         }
     }
 
@@ -487,13 +487,13 @@ impl World {
             }
         }
         let Some(tile) = tile else { return false };
-        if self.drop_hand_creature_at_for_player(held, tile, player_id) {
+        if self.drop_hand_creature_at_for_player(kwd, held, tile, player_id) {
             return true;
         }
         if let Some(fallback) = self.ai_nearest_own_open_tile(kwd, player_id, tile, FALLBACK_DROP_TILES)
         {
             if fallback != tile {
-                return self.drop_hand_creature_at_for_player(held, fallback, player_id);
+                return self.drop_hand_creature_at_for_player(kwd, held, fallback, player_id);
             }
         }
         false
@@ -703,7 +703,7 @@ impl World {
             }
         }
         if let Some(tile) = tile {
-            self.ai_carry(player_id, prisoner, tile);
+            self.ai_carry(kwd, player_id, prisoner, tile);
         }
     }
 

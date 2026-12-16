@@ -941,8 +941,6 @@ pub struct WorldCreature {
     pub(super) ai_was_falling: bool,
     /// `KeeperAiMood`: последнее виденное ИИ настроение (0 — нет записи).
     pub(super) ai_mood_seen: u8,
-    /// Брошено рукой в бассейн Храма: жертва исполняется следующим тактом.
-    pub(super) pending_sacrifice: bool,
     /// `KeeperAiNoPrisoner`: биты хранителей, не берущих в плен (1<<id).
     pub(super) no_prisoner_mask: u32,
     pub(super) research_job_picked_at: Option<f64>,
@@ -1917,7 +1915,6 @@ impl World {
                 ai_dropped_at: Some(self.game_time),
                 ai_was_falling: false,
                 ai_mood_seen: 0,
-                pending_sacrifice: false,
                 no_prisoner_mask: 0,
                 research_job_picked_at: None,
                 ai_state: None,
@@ -2145,7 +2142,6 @@ impl World {
             .creature_picked_up_id(creature_id);
         let creature = &mut self.creatures[id.0];
         creature.hand_carried = true;
-        creature.pending_sacrifice = false;
         // Порт `GameWorldController.putToKeeperHand`: автомат и всё, что
         // он вёл (задачу снимает ИИ при виде пропавшего `CreatureAi`, в
         // Rust — здесь, чтобы резервы комнат не зависали), цель и боец
@@ -2297,14 +2293,20 @@ impl World {
     }
 
     /// Сбросить существо из руки на тайл карты. Владелец — локальный игрок.
-    pub fn drop_hand_creature_at(&mut self, id: WorldCreatureId, tile: (u16, u16)) -> bool {
-        self.drop_hand_creature_at_for_player(id, tile, KEEPER1_ID as u8)
+    pub fn drop_hand_creature_at(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        tile: (u16, u16),
+    ) -> bool {
+        self.drop_hand_creature_at_for_player(kwd, id, tile, KEEPER1_ID as u8)
     }
 
     /// Порт `GameWorldController.drop` для существа с проверками
     /// `DropValidator.canDrop`/`isBlocked`.
     pub fn drop_hand_creature_at_for_player(
         &mut self,
+        kwd: &KwdFile,
         id: WorldCreatureId,
         tile: (u16, u16),
         player_id: u8,
@@ -2337,19 +2339,20 @@ impl World {
         creature.hand_carried = false;
         creature.fall_recovery = None;
         creature.stop_navigation();
+        // `GameWorldController.dropCreature`: жертва в бассейне Храма
+        // исполняется немедленно (`SacrificeController.sacrificeCreature`)
+        // и поток сброса завершается досрочно — ни `CREATURE_LAND`, ни
+        // статистики сбросов, ни `DROPPED`.
+        if matches!(effect, DropRoomEffect::Sacrifice) {
+            self.sacrifice_one(kwd, id);
+            return true;
+        }
         // `tortureOrImprisonment`: падения нет, `CreatureFallSystem` не
         // объявит касание пола, Java шлёт `CREATURE_LAND` сразу.
         let mut no_fall_landing = false;
         match effect {
-            // Порт `SacrificeController`: жертва следующим тактом
-            // (`tick_sacrifice`), без падения, как в `tortureOrImprisonment`.
-            DropRoomEffect::Sacrifice => {
-                no_fall_landing = true;
-                creature.falling = false;
-                creature.fall = None;
-                creature.pending_sacrifice = true;
-                creature.combat_pit_fighter = false;
-            }
+            // Жертва обработана ранним выходом выше.
+            DropRoomEffect::Sacrifice => unreachable!("sacrifice returns early"),
             // Порт `tortureOrImprisonment`: без падения, на полу комнаты.
             DropRoomEffect::Captive {
                 control_id,
@@ -3578,7 +3581,6 @@ impl World {
             ai_dropped_at: None,
             ai_was_falling: false,
             ai_mood_seen: 0,
-            pending_sacrifice: false,
             no_prisoner_mask: 0,
             research_job_picked_at: None,
             ai_state: None,
@@ -3694,7 +3696,7 @@ mod tests {
         let id = world.push_test_creature([2.0, 2.0], OWNER, false, true);
         assert_eq!(world.take_hand_creature_at((2, 2), OWNER), Some(id));
 
-        assert!(world.drop_hand_creature_at_for_player(id, (2, 2), OWNER));
+        assert!(world.drop_hand_creature_at_for_player(&_kwd, id, (2, 2), OWNER));
 
         let creature = world.creature(id).expect("creature");
         assert!(creature.is_falling());
@@ -3726,7 +3728,7 @@ mod tests {
         assert_eq!(events[0].subject_id, 1);
         assert_eq!(events[0].tile, Some((2, 2)));
 
-        assert!(world.drop_hand_creature_at_for_player(id, (2, 2), OWNER));
+        assert!(world.drop_hand_creature_at_for_player(&_kwd, id, (2, 2), OWNER));
         let events = world.take_game_events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, GameEventType::Dropped);
@@ -3744,7 +3746,7 @@ mod tests {
         let (kwd, mut world) = fixture();
         let id = world.push_test_creature([2.0, 2.0], OWNER, false, true);
         world.creatures[id.0].hand_carried = true;
-        assert!(world.drop_hand_creature_at_for_player(id, (2, 2), OWNER));
+        assert!(world.drop_hand_creature_at_for_player(&kwd, id, (2, 2), OWNER));
 
         for _ in 0..600 {
             world.tick_creature_fall(&kwd, STEERING_TICK);
@@ -3854,7 +3856,7 @@ mod tests {
         assert_eq!(world.take_hand_creature_by_id(OWNER, id), Some(id));
 
         world.tile_mut(5, 5).unwrap().terrain_id = HERO_LAIR_TERRAIN_ID;
-        assert!(world.drop_hand_creature_at_for_player(id, (5, 5), OWNER));
+        assert!(world.drop_hand_creature_at_for_player(&_kwd, id, (5, 5), OWNER));
     }
 
     /// `CreatureFallSystem.processTick`: касание пола публикует
@@ -3866,7 +3868,7 @@ mod tests {
         let (kwd, mut world) = fixture();
         let id = world.push_test_creature([2.0, 2.0], OWNER, false, true);
         world.creatures[id.0].hand_carried = true;
-        assert!(world.drop_hand_creature_at_for_player(id, (2, 2), OWNER));
+        assert!(world.drop_hand_creature_at_for_player(&kwd, id, (2, 2), OWNER));
         world.take_game_events();
 
         for _ in 0..600 {
@@ -4375,7 +4377,7 @@ mod tests {
         let id = world.push_test_creature([2.0, 2.0], OWNER, false, true);
         world.creatures[id.0].stun_duration = 1.0;
         world.creatures[id.0].hand_carried = true;
-        assert!(world.drop_hand_creature_at_for_player(id, (2, 2), OWNER));
+        assert!(world.drop_hand_creature_at_for_player(&kwd, id, (2, 2), OWNER));
 
         for _ in 0..600 {
             world.tick_creature_fall(&kwd, STEERING_TICK);

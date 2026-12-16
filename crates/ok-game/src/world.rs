@@ -1018,6 +1018,10 @@ pub struct World {
     /// Замена незасеянного `ThreadLocalRandom` из `FleeDestinationFinder`:
     /// отдельный генератор, чтобы бегство не сдвигало общие.
     flee_random: crate::navigation::JavaRandom,
+    /// Общий счётчик создания ловушек и дверей — порт монотонных `EntityId`
+    /// entity-системы Java (сортировка чертежей,
+    /// `PlayerManufactureSystem.getBlueprints`).
+    next_entity_seq: u64,
     pub(crate) reachability: RefCell<ReachabilityCache>,
     research: WorldResearch,
     ticks_per_sec: u16,
@@ -1250,6 +1254,7 @@ impl World {
             utils_random: crate::navigation::JavaRandom::new(0),
             torture_random: crate::navigation::JavaRandom::new(0),
             flee_random: crate::navigation::JavaRandom::new(0),
+            next_entity_seq: 0,
             reachability: RefCell::default(),
             research: WorldResearch::new(kwd, player_ids),
             ticks_per_sec: kwd.level.as_ref().map(|l| l.ticks_per_sec).unwrap_or(30),
@@ -1858,6 +1863,15 @@ impl World {
     /// Загруженные ловушки в порядке `Thing.Trap` (`TrapsController`).
     pub fn traps(&self) -> &[WorldTrap] {
         &self.traps
+    }
+
+    /// Следующий номер создания сущности — порт монотонного `EntityId`
+    /// entity-системы Java: относительный порядок создания ловушек и
+    /// дверей (двери грузятся раньше ловушек — `GameWorldController
+    /// .java:176-179`), общий для обоих видов.
+    pub(crate) fn next_entity_seq(&mut self) -> u64 {
+        self.next_entity_seq += 1;
+        self.next_entity_seq
     }
 
     /// `Thing.Object.trigger_id` для объекта карты (0/None — триггера нет).
@@ -4687,13 +4701,13 @@ mod tests {
         // Рабочий: ничейная (не-OWNABLE) земля разрешена.
         let worker = world.push_test_creature([2.0, 0.0], PLAYER, true, true);
         assert_eq!(world.take_hand_creature_at((2, 0), PLAYER), Some(worker));
-        assert!(world.drop_hand_creature_at_for_player(worker, (2, 0), PLAYER));
+        assert!(world.drop_hand_creature_at_for_player(&_kwd, worker, (2, 0), PLAYER));
 
         // Не-рабочий: только своя земля.
         let fighter = world.push_test_creature([0.0, 0.0], PLAYER, false, false);
         world.creatures[fighter.0].hand_carried = true;
-        assert!(!world.drop_hand_creature_at_for_player(fighter, (2, 0), PLAYER));
-        assert!(world.drop_hand_creature_at_for_player(fighter, (0, 0), PLAYER));
+        assert!(!world.drop_hand_creature_at_for_player(&_kwd, fighter, (2, 0), PLAYER));
+        assert!(world.drop_hand_creature_at_for_player(&_kwd, fighter, (0, 0), PLAYER));
     }
 
     #[test]
@@ -4702,11 +4716,11 @@ mod tests {
         // Центр 3×3 Сердца (3,3).
         let fighter = world.push_test_creature([0.0, 0.0], PLAYER, false, false);
         world.creatures[fighter.0].hand_carried = true;
-        assert!(!world.drop_hand_creature_at_for_player(fighter, (3, 3), PLAYER));
+        assert!(!world.drop_hand_creature_at_for_player(&_kwd, fighter, (3, 3), PLAYER));
 
         let worker = world.push_test_creature([0.0, 0.0], PLAYER, true, false);
         world.creatures[worker.0].hand_carried = true;
-        assert!(world.drop_hand_creature_at_for_player(worker, (3, 3), PLAYER));
+        assert!(world.drop_hand_creature_at_for_player(&_kwd, worker, (3, 3), PLAYER));
     }
 
     #[test]
@@ -4949,7 +4963,7 @@ mod tests {
         let prisoner = world.push_test_creature([0.0, 0.0], OTHER, false, true);
         world.creatures[prisoner.0].hand_carried = true;
 
-        assert!(world.drop_hand_creature_at_for_player(prisoner, (6, 2), PLAYER));
+        assert!(world.drop_hand_creature_at_for_player(&_kwd, prisoner, (6, 2), PLAYER));
 
         let creature = world.creature(prisoner).expect("creature");
         assert!(creature.is_imprisoned());
@@ -4968,7 +4982,7 @@ mod tests {
         world.creatures[prisoner.0].imprisoned = true;
         world.creatures[prisoner.0].control_id = OTHER;
 
-        assert!(world.drop_hand_creature_at_for_player(prisoner, (6, 2), PLAYER));
+        assert!(world.drop_hand_creature_at_for_player(&_kwd, prisoner, (6, 2), PLAYER));
 
         let creature = world.creature(prisoner).expect("creature");
         assert!(!creature.is_imprisoned());
@@ -4983,7 +4997,7 @@ mod tests {
         let id = world.push_test_creature([0.0, 0.0], PLAYER, false, true);
         world.creatures[id.0].hand_carried = true;
 
-        assert!(world.drop_hand_creature_at_for_player(id, (1, 1), PLAYER));
+        assert!(world.drop_hand_creature_at_for_player(&kwd, id, (1, 1), PLAYER));
         let creature = world.creature(id).expect("creature");
         assert!(creature.is_falling());
         assert_eq!(
@@ -5000,20 +5014,18 @@ mod tests {
         assert!(world.creature(id).expect("creature").removed);
     }
 
-    /// Бассейн Храма: сброс принимается, существо помечается
-    /// жертвой (`pending_sacrifice`, исполняется `tick_sacrifice`).
+    /// Бассейн Храма: сброс исполняет жертву сразу — существо удалено
+    /// в момент сброса (`SacrificeController.sacrificeCreature`,
+    /// `GameWorldController.dropCreature:1400-1403`).
     #[test]
     fn temple_pool_drop_sacrifices_creature() {
-        let (_kwd, mut world) = special_drop_world();
+        let (kwd, mut world) = special_drop_world();
         let id = world.push_test_creature([0.0, 0.0], PLAYER, false, true);
         world.creatures[id.0].hand_carried = true;
 
-        assert!(world.drop_hand_creature_at_for_player(id, (12, 2), PLAYER));
-        let creature = world.creature(id).expect("creature");
-        assert!(!creature.hand_carried());
-        assert!(world.creatures[id.0].pending_sacrifice);
-        assert!(!creature.is_imprisoned());
-        assert!(!creature.is_tortured());
+        assert!(world.drop_hand_creature_at_for_player(&kwd, id, (12, 2), PLAYER));
+        assert!(world.creatures[id.0].removed);
+        assert!(!world.creature(id).expect("slot").hand_carried());
     }
 
     /// Комната Пыток: статус `tortured` и контроль владельца комнаты
@@ -5024,7 +5036,7 @@ mod tests {
         let id = world.push_test_creature([0.0, 0.0], OTHER, false, true);
         world.creatures[id.0].hand_carried = true;
 
-        assert!(world.drop_hand_creature_at_for_player(id, (1, 5), PLAYER));
+        assert!(world.drop_hand_creature_at_for_player(&_kwd, id, (1, 5), PLAYER));
 
         let creature = world.creature(id).expect("creature");
         assert!(creature.is_tortured());
@@ -5041,7 +5053,7 @@ mod tests {
         let id = world.push_test_creature([0.0, 0.0], OTHER, false, true);
         world.creatures[id.0].hand_carried = true;
 
-        assert!(world.drop_hand_creature_at_for_player(id, (6, 7), PLAYER));
+        assert!(world.drop_hand_creature_at_for_player(&_kwd, id, (6, 7), PLAYER));
 
         let creature = world.creature(id).expect("creature");
         assert!(creature.is_combat_pit_fighter());
@@ -5057,7 +5069,7 @@ mod tests {
         let id = world.push_test_creature([0.0, 0.0], PLAYER, false, true);
         world.creatures[id.0].hand_carried = true;
 
-        assert!(world.drop_hand_creature_at_for_player(id, (9, 7), PLAYER));
+        assert!(world.drop_hand_creature_at_for_player(&_kwd, id, (9, 7), PLAYER));
 
         let creature = world.creature(id).expect("creature");
         assert!(creature.is_falling());
