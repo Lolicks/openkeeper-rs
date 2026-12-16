@@ -809,7 +809,15 @@ mod tests {
         );
         world.game_time = 30.0;
 
-        assert!(world.sell_room(&kwd, room, PLAYER).is_some());
+        let sold = {
+            let tiles: Vec<(i32, i32)> = world.rooms[room as usize]
+                .coordinates
+                .iter()
+                .map(|&(x, y)| (i32::from(x), i32::from(y)))
+                .collect();
+            world.sell_tiles(&kwd, &tiles, PLAYER)
+        };
+        assert_eq!(sold.len(), 9, "инкубатор 3×3 продаётся целиком");
 
         assert!(world.hatchery(room).is_none());
         let chicken = &world.chickens[&egg];
