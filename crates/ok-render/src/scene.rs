@@ -8956,7 +8956,11 @@ impl App {
             .catalog()
             .effect(effect_id)
             .is_some_and(|definition| definition.generation_type == 4);
-        if let Some(id) = self.effects.spawn(effect_id, position, NEUTRAL_PLAYER_ID, false) {
+        let Some(world) = self.world.as_ref() else { return };
+        if let Some(id) = self
+            .effects
+            .spawn_in(world, effect_id, position, NEUTRAL_PLAYER_ID, false)
+        {
             if cube_gen {
                 self.effects.generate_throughout_lifetime(id);
             }
@@ -9183,8 +9187,10 @@ impl App {
                     .and_then(|definition| definition.effects.get(2).copied())
                     .filter(|effect| *effect != 0);
                 if let (Some(effect), Some(position)) = (effect, event.position) {
-                    if let Some(id) = self.effects.spawn(effect, position, 0, false) {
-                        self.effects.generate_throughout_lifetime(id);
+                    if let Some(world) = self.world.as_ref() {
+                        if let Some(id) = self.effects.spawn_in(world, effect, position, 0, false) {
+                            self.effects.generate_throughout_lifetime(id);
+                        }
                     }
                 }
                 continue;
@@ -9194,11 +9200,11 @@ impl App {
                 ok_game::world::GameEventType::CasinoFireworks => (320, 1.0),
                 _ => continue,
             };
-            if let Some(position) = event.position {
+            if let (Some(position), Some(world)) = (event.position, self.world.as_ref()) {
                 // `effectManager.load(worldNode, ...)` без проверки тумана:
                 // эффект ставится в мир как есть.
                 self.effects
-                    .spawn(effect, [position[0], height, position[2]], 0, false);
+                    .spawn_in(world, effect, [position[0], height, position[2]], 0, false);
             }
         }
         // `SoundEngine.getListener`: тайл камеры (точка взгляда на полу,

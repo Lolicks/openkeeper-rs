@@ -83,6 +83,9 @@ impl Rng {
 pub struct EffectCatalog {
     effects: BTreeMap<u16, Effect>,
     elements: BTreeMap<u16, EffectElement>,
+    /// Террейны по id: попадание частицы в тайл выбирает hit-элемент
+    /// (`VisualEffect.handleElementHit` с флагами `LAVA`/`WATER`/`SOLID`).
+    terrains: BTreeMap<u8, ok_assets::kwd::terrain::Terrain>,
 }
 
 impl EffectCatalog {
@@ -95,7 +98,19 @@ impl EffectCatalog {
         Self {
             effects: kwd.effects.clone().unwrap_or_default(),
             elements: kwd.effect_elements.clone().unwrap_or_default(),
+            terrains: kwd.terrain_tiles.clone().unwrap_or_default(),
         }
+    }
+
+    /// Террейн тайла под точкой (`WorldUtils.vectorToPoint`), если он есть.
+    fn terrain_at(
+        &self,
+        world: &ok_game::World,
+        position: [f32; 3],
+    ) -> Option<&ok_assets::kwd::terrain::Terrain> {
+        let (x, y) = (position[0].round() as i32, position[2].round() as i32);
+        let tile = world.tile(u16::try_from(x).ok()?, u16::try_from(y).ok()?)?;
+        self.terrains.get(&tile.terrain_id)
     }
 
     pub fn insert_effect(&mut self, effect: Effect) {
@@ -565,6 +580,14 @@ struct EffectInstance {
     generation_steps_remaining: i32,
     generation_step_remainder: f32,
     death_spawned: bool,
+    /// Террейн под эффектом (флаги `LAVA`/`WATER`/`SOLID` для hit-элементов).
+    terrain_flags: u32,
+}
+
+thread_local! {
+    /// Флаги террейна текущего строящегося эффекта: `emit_element_burst` из
+    /// `load` не видит инстанс, а hit-элементу нужен террейн под эффектом.
+    static CURRENT_TERRAIN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Менеджер всех эффектов и частиц мира (порт `EffectManagerState`).
@@ -701,6 +724,21 @@ impl EffectSystem {
         self.spawn_with(effect_id, position, owner_id, infinite, false)
     }
 
+    /// [`EffectSystem::spawn`] с миром: террейн под эффектом нужен
+    /// hit-элементам (`handleElementHit`).
+    pub fn spawn_in(
+        &mut self,
+        world: &ok_game::World,
+        effect_id: u16,
+        position: [f32; 3],
+        owner_id: i16,
+        infinite: bool,
+    ) -> Option<u64> {
+        let flags = self.catalog.terrain_at(world, position).map_or(0, |t| t.flags);
+        let effect = self.catalog.effect(effect_id)?.clone();
+        Some(self.create_instance_on(effect, position, owner_id, infinite, false, 0, flags))
+    }
+
     /// Порт `load(..., emitOverLifetime)`.
     pub fn spawn_with(
         &mut self,
@@ -733,6 +771,38 @@ impl EffectSystem {
         infinite: bool,
         emit_over_lifetime: bool,
         depth: u32,
+    ) -> u64 {
+        self.create_instance_on(effect, position, owner_id, infinite, emit_over_lifetime, depth, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_instance_on(
+        &mut self,
+        effect: Effect,
+        position: [f32; 3],
+        owner_id: i16,
+        infinite: bool,
+        emit_over_lifetime: bool,
+        depth: u32,
+        terrain_flags: u32,
+    ) -> u64 {
+        // Дочерние эффекты и hit-элементы этого эффекта видят тот же террейн.
+        let previous = CURRENT_TERRAIN.with(|cell| cell.replace(terrain_flags));
+        let id = self.create_instance_inner(effect, position, owner_id, infinite, emit_over_lifetime, depth, terrain_flags);
+        CURRENT_TERRAIN.with(|cell| cell.set(previous));
+        id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_instance_inner(
+        &mut self,
+        effect: Effect,
+        position: [f32; 3],
+        owner_id: i16,
+        infinite: bool,
+        emit_over_lifetime: bool,
+        depth: u32,
+        terrain_flags: u32,
     ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -767,6 +837,7 @@ impl EffectSystem {
             generation_steps_remaining: 0,
             generation_step_remainder: 0.0,
             death_spawned: false,
+            terrain_flags,
         };
         self.instances.push(instance);
 
@@ -877,6 +948,31 @@ impl EffectSystem {
                     None,
                 );
             }
+        }
+
+        // `handleElementHit`: попавший в тайл элемент заменяется hit-элементом
+        // по террейну (лава, вода, прочее с hitSolid) и эффект снимается.
+        let terrain_flags = CURRENT_TERRAIN.with(|cell| cell.get());
+        let hit = if terrain_flags & ok_assets::kwd::terrain::terrain_flag::LAVA != 0
+            && element.hit_lava_element_id != 0
+        {
+            Some(element.hit_lava_element_id)
+        } else if terrain_flags & ok_assets::kwd::terrain::terrain_flag::WATER != 0
+            && element.hit_water_element_id != 0
+        {
+            Some(element.hit_water_element_id)
+        } else if element.hit_solid_element_id != 0 {
+            if has_flag(element.flags, effect_element_flag::DIE_WHEN_HIT_SOLID) {
+                (element.death_element_id != 0).then_some(element.death_element_id)
+            } else {
+                Some(element.hit_solid_element_id)
+            }
+        } else {
+            None
+        };
+        if let Some(hit) = hit {
+            self.emit_element_burst(effect, hit, origin, cube_gen, owner_id, parent_id, false, depth + 1);
+            return false;
         }
 
         if element.next_effect_id != 0 {
