@@ -4172,11 +4172,28 @@ fn build_scene(
                 let owner = player_color(object.owner_id);
                 // `onHoverStart`: подсветка наведённого объекта.
                 let highlighted = hovered == Some(HoverTarget::Object(object_id));
+                // `TortureWheelSpinControl`: настенное колесо пыток крутится
+                // в своей плоскости (4..7 2048-х оборота за такт, направление
+                // от тайла). Лежащее на полу колесо не крутится.
+                let rotation = if object.object_id == ok_game::world::OBJECT_TORTURE_WHEEL_ID
+                    && object.position[1] > ok_game::world::FLOOR_HEIGHT
+                {
+                    ok_game::movement::position_tile([object.position[0], object.position[2]])
+                        .map_or(object.rotation, |tile| {
+                            ok_game::world::torture_wheel_angle(
+                                tile,
+                                world.logic_time(),
+                                f32::from(world.logic_ticks_per_second()),
+                            )
+                        })
+                } else {
+                    object.rotation
+                };
                 append_mesh(
                     &mut groups,
                     &mut index_by_key,
                     mesh,
-                    object.rotation,
+                    rotation,
                     object.position,
                     argb(owner[0], owner[1], owner[2], 255),
                     textures,

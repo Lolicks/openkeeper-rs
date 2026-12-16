@@ -658,13 +658,11 @@ fn add(
     }
 }
 
-/// `GameEventSounds.getCategory`: категория типа вещи по её id.
 /// Подставка с углями/водой под жертвой настенного колеса: тайл и вид
 /// (угли?). В Java `splashTrough` из `TortureWheelSpinControl` срабатывает
-/// раз в секунду, пока жертва висит вверх ногами (сектор поворота колеса
-/// 0x3A0..0x45F). Угловое положение колеса в порте не хранится (`rotation`
-/// объекта статичен), поэтому брызги идут раз в секунду, пока жертва висит
-/// на подставке.
+/// раз в секунду, только пока жертва висит вверх ногами (сектор поворота
+/// колеса 0x3A0..0x45F). Угол колеса — та же формула, что при его отрисовке
+/// (`torture_wheel_angle`).
 fn torture_trough(world: &World, event: &GameEvent) -> Option<(bool, Position)> {
     let GameEventEntity::Creature(victim) = event.entity? else {
         return None;
@@ -676,10 +674,17 @@ fn torture_trough(world: &World, event: &GameEvent) -> Option<(bool, Position)> 
         (object.object_id == 62 || object.object_id == 63)
             && position_tile([object.position[0], object.position[2]]) == Some(tile)
     })?;
-    Some((
-        trough.object_id == 62,
-        Position::new(trough.position[0], trough.position[2]),
-    ))
+    ok_game::world::torture_wheel_upside_down(
+        tile,
+        world.logic_time(),
+        f32::from(world.logic_ticks_per_second()),
+    )
+    .then(|| {
+        (
+            trough.object_id == 62,
+            Position::new(trough.position[0], trough.position[2]),
+        )
+    })
 }
 
 fn category(kwd: &KwdFile, kind: Option<ThingFlag>, id: i32) -> Option<String> {

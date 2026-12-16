@@ -148,6 +148,35 @@ pub const TROUGH_DISTANCE: f32 = 0x480 as f32 / 4096.0;
 pub const OBJECT_TORTURE_COALS_ID: u8 = 62;
 pub const OBJECT_TORTURE_WATER_ID: u8 = 63;
 
+/// Порт `TortureWheelSpinControl.getAngle`: колесо крутится на 4..7
+/// 2048-х оборота за такт в зависимости от тайла, каждое второе колесо —
+/// в обратную сторону. Угол в радианах на момент `clock_seconds`.
+pub fn torture_wheel_angle(
+    tile: crate::navigation::Point,
+    clock_seconds: f64,
+    ticks_per_second: f32,
+) -> f32 {
+    let sum = i32::from(tile.0) + i32::from(tile.1);
+    let speed = f64::from(4 + (sum & 3) as u32)
+        * if sum & 1 != 0 { 1.0 } else { -1.0 }
+        * f64::from(ticks_per_second)
+        * std::f64::consts::TAU
+        / 2048.0;
+    ((clock_seconds * speed) % std::f64::consts::TAU) as f32
+}
+
+/// Сектор колеса, в котором жертва висит вверх ногами (`turn 0x3A0..0x45F`
+/// из 0x800): подставка брызгает, жертва кричит.
+pub fn torture_wheel_upside_down(
+    tile: crate::navigation::Point,
+    clock_seconds: f64,
+    ticks_per_second: f32,
+) -> bool {
+    let angle = torture_wheel_angle(tile, clock_seconds, ticks_per_second);
+    let turn = (angle / std::f32::consts::TAU * 2048.0) as i32;
+    (0x3A0..=0x45F).contains(&turn.rem_euclid(2048))
+}
+
 /// Порт `FiveByFiveRotatedController` — объекты сердца.
 pub const OBJECT_HEART_ID: u8 = 13;
 pub const OBJECT_ARCHES_ID: u8 = 86;

@@ -284,21 +284,21 @@ impl HudAssets {
             });
         }
 
-        // Кольцо дня выплаты: доля оставшегося времени (`timeLeft/period`)
-        // по UV. Как в Java, кольцо лежит под монетой `payDay`, поэтому
-        // вставляем его прямо перед командой монеты, а не поверх HUD.
+        // Кольцо дня выплаты: доля оставшегося времени (`timeLeft/period`),
+        // как `ResearchEffectControl` с `ProgressIndicator.frag` — виден
+        // только сектор, а не UV-обрезка кольца по прямоугольнику. Как в
+        // Java, кольцо лежит под монетой `payDay`, поэтому вставляем его
+        // прямо перед командой монеты.
         if let Some(clock) = values.pay_day_clock {
             let fraction = clock.time_left_fraction();
             if fraction > 0.0 {
                 if let Some(rect) = screen.rect("payDay") {
-                    let ring = DrawCommand {
+                    let ring = progress_sector_commands(
                         rect,
-                        kind: DrawKind::Image {
-                            texture: TEX_PAYDAY_RING.to_string(),
-                            uv: [0.0, 0.0, 1.0, fraction],
-                            color: 0xFFFF_FFFF,
-                        },
-                    };
+                        fraction,
+                        TEX_PAYDAY_RING,
+                        0xFFFF_FFFF,
+                    );
                     let coin = commands.iter().position(|command| {
                         matches!(
                             &command.kind,
@@ -306,8 +306,10 @@ impl HudAssets {
                         )
                     });
                     match coin {
-                        Some(index) => commands.insert(index, ring),
-                        None => commands.push(ring),
+                        Some(index) => {
+                            commands.splice(index..index, ring);
+                        }
+                        None => commands.extend(ring),
                     }
                 }
             }
@@ -843,6 +845,74 @@ fn tab_item_index_at(
     (index < count).then_some(index)
 }
 
+/// Сектор `ProgressIndicator.frag` из прямоугольника `rect` (обычно
+/// квадрат иконки): `sweep < progress` от «12 часов» по часовой стрелке,
+/// где `sweep = (-atan(x, -y) + PI) / (2 PI)`.
+///
+/// `DrawCommand` умеет только текстурированные прямоугольники, поэтому
+/// сектор нарезается горизонтальными полосами высоты 2 px; в каждой полосе
+/// непрерывный участок сектора становится одним прямоугольником со своими
+/// UV, так что текстура остаётся на своём месте.
+fn progress_sector_commands(
+    rect: [f32; 4],
+    progress: f32,
+    texture: &str,
+    color: u32,
+) -> Vec<DrawCommand> {
+    let progress = progress.clamp(0.0, 1.0);
+    let mut commands = Vec::new();
+    if progress <= 0.0 {
+        return commands;
+    }
+    let centre = [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5];
+    let radius = rect[2].min(rect[3]) * 0.5;
+    let covered = |dx: f32, dy: f32| {
+        dx.atan2(-dy).rem_euclid(std::f32::consts::TAU)
+            < progress * std::f32::consts::TAU
+    };
+    let band = 2.0;
+    let sample = 2.0;
+    let mut row_y = centre[1] - radius;
+    while row_y < centre[1] + radius {
+        let dy = (row_y + band * 0.5 - centre[1]).min(radius);
+        let half = (radius * radius - dy * dy).max(0.0).sqrt();
+        let mut segment: Option<(f32, f32)> = None;
+        let flush = |span: (f32, f32), commands: &mut Vec<DrawCommand>| {
+            let u0 = ((span.0 - rect[0]) / rect[2].max(1.0)).clamp(0.0, 1.0);
+            let u1 = ((span.1 - rect[0]) / rect[2].max(1.0)).clamp(0.0, 1.0);
+            let v0 = ((row_y - rect[1]) / rect[3].max(1.0)).clamp(0.0, 1.0);
+            let v1 = ((row_y + band - rect[1]) / rect[3].max(1.0)).clamp(0.0, 1.0);
+            commands.push(DrawCommand {
+                rect: [span.0, row_y, span.1 - span.0, band],
+                kind: DrawKind::Image {
+                    texture: texture.to_string(),
+                    uv: [u0, v0, u1, v1],
+                    color,
+                },
+            });
+        };
+        let mut sx = centre[0] - half;
+        while sx <= centre[0] + half {
+            let inside = covered(sx - centre[0], dy);
+            match (&mut segment, inside) {
+                (None, true) => segment = Some((sx, sx + sample)),
+                (Some((_, end)), true) => *end = sx + sample,
+                (Some(span), false) => {
+                    flush((span.0, span.1.min(centre[0] + half)), &mut commands);
+                    segment = None;
+                }
+                (None, false) => {}
+            }
+            sx += sample;
+        }
+        if let Some((start, end)) = segment {
+            flush((start, end.min(centre[0] + half)), &mut commands);
+        }
+        row_y += band;
+    }
+    commands
+}
+
 /// Иконки вкладки: `GuiIconControl` (64px картинка `room_<id>.png`).
 /// Путь к заглушке иконки неизученной комнаты и к самой иконке.
 fn draw_tab_items(
@@ -1107,9 +1177,10 @@ mod tests {
         );
     }
 
-    /// Кольцо дня выплаты: UV по `timeLeft/period`, и оно лежит под монетой.
+    /// Кольцо дня выплаты: сектор на долю `timeLeft/period` лежит под
+    /// монетой; при доле 0.25 заполнена верхняя правая четверть.
     #[test]
-    fn payday_ring_fraction_is_below_coin() {
+    fn payday_ring_is_a_sector_under_the_coin() {
         let mut assets = assets();
         let values = HudValues {
             pay_day_clock: Some(PayDayClock {
@@ -1120,22 +1191,44 @@ mod tests {
             ..HudValues::default()
         };
         let commands = assets.commands(1280.0, 720.0, &values, &HudUiState::default());
-        let ring = commands
-            .iter()
-            .position(|command| {
-                matches!(&command.kind, DrawKind::Image { texture, .. } if texture == TEX_PAYDAY_RING)
-            })
-            .expect("ring");
         let coin = commands
             .iter()
             .position(|command| {
                 matches!(&command.kind, DrawKind::Image { texture, .. } if texture == TEX_PAY_DAY)
             })
             .expect("coin");
-        assert!(ring < coin, "ring {ring} must be under coin {coin}");
-        match &commands[ring].kind {
-            DrawKind::Image { uv, .. } => assert_eq!(*uv, [0.0, 0.0, 1.0, 0.25]),
-            _ => unreachable!(),
+        let ring: Vec<_> = commands[..coin]
+            .iter()
+            .filter(|command| {
+                matches!(&command.kind, DrawKind::Image { texture, .. } if texture == TEX_PAYDAY_RING)
+            })
+            .collect();
+        assert!(!ring.is_empty(), "ring is drawn under the coin");
+        let rect = assets
+            .document
+            .screen("hud")
+            .expect("hud")
+            .rect("payDay")
+            .expect("payDay");
+        let (origin, size) = ([rect[0], rect[1]], rect[2]);
+        // Доля 0.25: сектор от «12 часов» по часовой стрелке, поэтому все
+        // куски выше центра, и у каждого правый край правее центра.
+        for command in &ring {
+            assert!(
+                command.rect[1] < origin[1] + size * 0.5,
+                "нижняя половина вне сектора: {:?}",
+                command.rect
+            );
+            assert!(
+                command.rect[0] + command.rect[2] > origin[0] + size * 0.5,
+                "строка должна доходить до правой половины: {:?}",
+                command.rect
+            );
+        }
+        // UV куска совпадают с его местом в иконке (текстура не съезжает).
+        if let DrawKind::Image { uv, .. } = &ring[0].kind {
+            let expected = (ring[0].rect[0] - origin[0]) / size;
+            assert!((uv[0] - expected).abs() < 0.001);
         }
     }
 
@@ -1242,3 +1335,4 @@ mod tests {
         assert!(image_texture(&commands, TEX_ZOOM_SELECTED));
     }
 }
+
