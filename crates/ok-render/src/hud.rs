@@ -69,7 +69,8 @@ pub const COLOR_TEXT: Argb = 0xFFFF_FFFF;
 pub const COLOR_TEXT_SMALL: Argb = 0xFFBBBCBB;
 pub const COLOR_MANA: Argb = 0xFF27D067;
 pub const COLOR_MANA_LOSE: Argb = 0xFFEC0000;
-pub const COLOR_GOLD: Argb = 0xFFFFDD33;
+// GameHUD.xml:110 — <control id="gold" color="#D3B000">
+pub const COLOR_GOLD: Argb = 0xFFD3B000;
 pub const COLOR_UNAFFORDABLE: Argb = 0x80FF_FFFF;
 
 // Пути GameHUD.xml; сами файлы здесь не открываются.
@@ -2209,6 +2210,12 @@ impl HudModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Java `GameHUD.xml:110`: <control id="gold" color="#D3B000">.
+    #[test]
+    fn gold_color_matches_java_hud_xml() {
+        assert_eq!(COLOR_GOLD, 0xFFD3B000);
+    }
 
     fn item(id: i16, kind: HudItemKind, name: &str) -> HudTabItem {
         HudTabItem {
