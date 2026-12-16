@@ -3156,19 +3156,49 @@ fn append_creature_flowers(
     }
 }
 
-/// R26: частицы эффектов как билборды (`EffectParticleEmitter` в Java).
-/// Позиция/размер/цвет берутся из `EffectSystem::render_data`; текстура —
-/// `ArtResource` элемента. Меш-частицы пока не рисуются — для них нужен
-/// `MeshCache`, масштаб и полный поворот (TODO(R26)).
+/// R26: частицы эффектов (`EffectParticleEmitter` в Java).
+///
+/// Билборд-частицы (спрайты) идут квадом к камере; меш-частицы рисуются
+/// мешем `ArtResource` в мировом ориентире: поворот по X/Y/Z из
+/// `EffectMesh`-углов частицы, масштаб `size`, перенос в позицию. Позиция,
+/// размер и цвет берутся из `EffectSystem::render_data`; текстура группы
+/// меша — `ArtResource` элемента.
 fn append_effect_particles(
     groups: &mut Vec<SceneGroup>,
     index_by_key: &mut HashMap<BatchKey, usize>,
     effects: &EffectSystem,
     textures: Option<&TextureCache>,
+    mut meshes: Option<&mut MeshCache>,
     camera_eye: [f32; 3],
 ) {
     for particle in effects.render_data() {
-        if particle.mesh || particle.size <= 0.0 {
+        if particle.size <= 0.0 {
+            continue;
+        }
+        // Меш-частица: геометрия из Meshes.WAD, а не квад.
+        if particle.mesh {
+            let Some(element) = effects.catalog().element(particle.element_id) else {
+                continue;
+            };
+            let Some(resource) = element.art_resource.as_ref() else {
+                continue;
+            };
+            if resource.name.is_empty() {
+                continue;
+            }
+            let Some(mesh) = meshes.as_deref_mut().and_then(|cache| cache.get(&resource.name)) else {
+                continue;
+            };
+            append_effect_mesh(
+                groups,
+                index_by_key,
+                mesh,
+                particle.position,
+                particle.rotation,
+                particle.size,
+                particle.color,
+                textures,
+            );
             continue;
         }
         let Some(element) = effects.catalog().element(particle.element_id) else {
@@ -3234,6 +3264,82 @@ fn append_effect_particles(
             corner(1.0, 1.0),
             corner(-1.0, 1.0),
         ]);
+    }
+}
+
+/// Меш-частица эффекта: вершины меша поворачиваются по X, Y и Z
+/// (`EffectMesh`-углы частицы) и масштабируются `size`, затем переносятся в
+/// позицию. Цвет частицы идёт в вершины, как у билборда.
+#[allow(clippy::too_many_arguments)]
+fn append_effect_mesh(
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
+    mesh: &MeshData,
+    position: [f32; 3],
+    rotation: [f32; 3],
+    size: f32,
+    color: [f32; 4],
+    textures: Option<&TextureCache>,
+) {
+    let (sin_x, cos_x) = rotation[0].sin_cos();
+    let (sin_y, cos_y) = rotation[1].sin_cos();
+    let (sin_z, cos_z) = rotation[2].sin_cos();
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0) as u8;
+    let argb_color = argb(
+        channel(color[0]),
+        channel(color[1]),
+        channel(color[2]),
+        channel(color[3]),
+    );
+    for group in &mesh.groups {
+        let tex_name = group_texture(group, TextureVariant::Default, textures, None);
+        let key = (
+            tex_name.clone().unwrap_or_default(),
+            group.alpha_blend,
+            group.alpha_additive,
+            group.double_sided,
+            false,
+            false,
+            false,
+            false,
+            false,
+            DeformKind::None,
+        );
+        let group_idx = *index_by_key.entry(key).or_insert_with(|| {
+            groups.push(scene_group(
+                tex_name,
+                group.alpha_blend,
+                group.alpha_additive,
+                group.double_sided,
+                false,
+                false,
+                false,
+                DeformKind::None,
+            ));
+            groups.len() - 1
+        });
+        for idx in &group.indices {
+            let Some(p) = group.positions.get(*idx as usize) else {
+                continue;
+            };
+            let uv = group.uvs.get(*idx as usize).copied().unwrap_or([0.0, 0.0]);
+            // Масштаб.
+            let (x, y, z) = (p[0] * size, p[1] * size, p[2] * size);
+            // Поворот вокруг X.
+            let (y, z) = (y * cos_x - z * sin_x, y * sin_x + z * cos_x);
+            // Поворот вокруг Y.
+            let (x, z) = (x * cos_y + z * sin_y, -x * sin_y + z * cos_y);
+            // Поворот вокруг Z.
+            let (x, y) = (x * cos_z - y * sin_z, x * sin_z + y * cos_z);
+            groups[group_idx].vertices.push(Vertex {
+                x: x + position[0],
+                y: y + position[1],
+                z: z + position[2],
+                color: argb_color,
+                u: uv[0],
+                v: uv[1],
+            });
+        }
     }
 }
 
@@ -4226,12 +4332,13 @@ fn build_scene(
                 camera_eye,
             );
         }
-        // R26: частицы эффектов — билборды с вершинным цветом.
+        // R26: частицы эффектов — билборды и меши с вершинным цветом.
         append_effect_particles(
             &mut groups,
             &mut index_by_key,
             effects,
             textures,
+            meshes.as_deref_mut(),
             camera_eye,
         );
     }
