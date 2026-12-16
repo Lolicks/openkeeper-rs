@@ -319,8 +319,9 @@ impl World {
     /// Перестройка мебели и хранилищ перезагруженных комнат:
     /// `AbstractRoomController.construct` для одного инстанса
     /// (`construct_single_room_furniture` в `keeper_ai.rs`) плюс
-    /// регистрации хранилищ по типам комнат.
-    fn reconstruct_destroyed_rooms(&mut self, kwd: &KwdFile, new_instances: &[u32]) {
+    /// регистрации хранилищ по типам комнат. `pub(super)` — вызывается
+    /// и портом продажи (`sellRoomTiles`).
+    pub(super) fn reconstruct_destroyed_rooms(&mut self, kwd: &KwdFile, new_instances: &[u32]) {
         for &room_index in new_instances {
             self.construct_single_room_furniture(kwd, room_index);
             // Хранилища золота создаёт `restore_gold_capacity`
@@ -432,7 +433,7 @@ impl World {
                 }
             }
             room_coordinates.extend(room.coordinates.iter().copied());
-            self.remove_room_instance(kwd, room_index);
+            self.remove_room_instance(kwd, room_index, &[]);
         }
         room_coordinates
     }
@@ -443,7 +444,17 @@ impl World {
     /// золото комнаты, тайлы больше на неё не ссылаются, а золото рассыпается
     /// кучами; мебель и кровати комнаты удаляются вместе с ней
     /// (`AbstractRoomController.removeObjects` и `RoomLairControl.destroy`).
-    fn remove_room_instance(&mut self, kwd: &KwdFile, room_index: u32) {
+    ///
+    /// `kept_beds` — порт `detachLairs` при продаже (`removeSoldRoomInstances`
+    /// отделяет кровати до удаления инстанса): эти кровати не удаляются,
+    /// вызывающий вернёт их `reattach_lairs`. Путь разрушения (распад) кровати
+    /// не отделяет и передаёт пустой список.
+    pub(super) fn remove_room_instance(
+        &mut self,
+        kwd: &KwdFile,
+        room_index: u32,
+        kept_beds: &[WorldObjectId],
+    ) {
         // `CasinoController.remove`: переключатель и колёса рулетки.
         self.remove_casino_objects(room_index);
         // `RoomPrisonerControl.destroy`: пленники тюрьмы на свободе.
@@ -451,8 +462,9 @@ impl World {
         // `RoomTortureeControl.destroy`: жертвы Пыточной на свободе.
         self.remove_torture_chamber(room_index);
         // `AbstractRoomController.remove` (мебель пола/стен) +
-        // `RoomLairControl.destroy` (кровати логова).
-        self.remove_room_furniture_objects(kwd, room_index);
+        // `RoomLairControl.destroy` (кровати логова). Отделённые кровати
+        // (`kept_beds`) живут до решения вызывающего.
+        self.remove_room_furniture_objects_keeping(room_index, kwd, kept_beds);
         // `AbstractLibraryStorageControl.destroy`: книги выпускаются на
         // пол, иначе запись библиотеки осталась бы сиротой под старым
         // индексом и книги считались бы хранимыми.
@@ -485,13 +497,6 @@ impl World {
     /// снимаются; без кровати `has_lair` ложно, и спящий просыпается в
     /// `sleeping_update`.
     ///
-    /// `kept_beds` — как `detachLairs` в Java: эти кровати не удаляются и не
-    /// теряют ссылку у существ; вызывающий сам вернёт их
-    /// (`reattach_lairs`) или удалит после перезагрузки комнат.
-    pub(super) fn remove_room_furniture_objects(&mut self, kwd: &KwdFile, room_index: u32) {
-        self.remove_room_furniture_objects_keeping(room_index, kwd, &[]);
-    }
-
     /// Кровати комнаты: реестр логова (`objectsByCoordinate`) и кровати, на
     /// которые ссылаются существа и которые стоят на её тайлах. Это набор
     /// `detachAllItems` в Java (реестр) вместе с кроватями существ.
@@ -654,8 +659,9 @@ impl World {
 
     /// Порт `GameWorldController.restoreGoldCapacity` (Java
     /// GameWorldController.java:744-752): каждой новой комнате на прежних
-    /// координатах возвращается вместимость золота.
-    fn restore_gold_capacity(&mut self, kwd: &KwdFile, room_coordinates: Vec<(u16, u16)>) {
+    /// координатах возвращается вместимость золота. `pub(super)` — вызывается
+    /// и портом продажи (`sellRoomTiles`).
+    pub(super) fn restore_gold_capacity(&mut self, kwd: &KwdFile, room_coordinates: Vec<(u16, u16)>) {
         let mut new_instances: Vec<u32> = Vec::new();
         for (x, y) in room_coordinates {
             let Some(instance) = self.tile(x, y).and_then(|tile| tile.room_id) else {

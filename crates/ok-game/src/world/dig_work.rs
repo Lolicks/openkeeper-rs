@@ -1341,7 +1341,12 @@ impl World {
     fn blueprint_is_blueprint(&self, blueprint: BlueprintRef) -> bool {
         match blueprint {
             BlueprintRef::Trap(index) => {
-                self.traps.get(index).is_some_and(|trap| trap.blueprint)
+                // Снятая ловушка (продана или уничтожена) — не чертёж:
+                // в Java сущность удалена, задача доставки становится
+                // невалидной.
+                self.traps
+                    .get(index)
+                    .is_some_and(|trap| trap.blueprint && !trap.removed)
             }
             BlueprintRef::Door(id) => self.door(id).is_some_and(|door| door.blueprint),
         }

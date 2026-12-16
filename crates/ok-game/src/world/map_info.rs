@@ -372,7 +372,13 @@ impl World {
         if self.doors_at(tile).next().is_some() {
             return true;
         }
-        if self.traps.iter().any(|trap| trap.point == Some(tile)) {
+        // Ловушки на тайле: в Java сущности берутся из lookup позиций,
+        // снятые (`removed`) там отсутствуют и не блокируют стройку.
+        if self
+            .traps
+            .iter()
+            .any(|trap| !trap.removed && trap.point == Some(tile))
+        {
             return true;
         }
         self.objects().any(|(_, object)| {
@@ -624,9 +630,15 @@ impl World {
 
     /// Порт `GameWorldController.getTrapBlockingTiles`: тайл занят, если на
     /// нём уже стоит ловушка или дверь (включая чертежи).
+    /// Проверка места ловушки/двери: двери по индексу, ловушки по точке.
+    /// Снятые ловушки (`removed` — продана или уничтожена) не занимают
+    /// тайл: в Java сущность удалена из lookup позиций.
     fn trap_or_door_at(&self, tile: Point) -> bool {
         self.doors_at(tile).next().is_some()
-            || self.traps.iter().any(|trap| trap.point == Some(tile))
+            || self
+                .traps
+                .iter()
+                .any(|trap| !trap.removed && trap.point == Some(tile))
     }
 
     /// Порт `TrapPlacementValidator.validate` (Java

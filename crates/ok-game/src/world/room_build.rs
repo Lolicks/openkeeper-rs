@@ -167,7 +167,16 @@ impl World {
                     );
                     placement.is_valid()
                 }
-                RoomSelectionKind::Sell => true,
+                RoomSelectionKind::Sell => {
+                    // Java `sell`: только одиночный тайл сначала продаёт
+                    // ловушку или дверь — они никогда не продаются вместе
+                    // с комнатами (`startTile.equals(endTile)`).
+                    let single = request.selection.start == request.selection.end;
+                    if single && self.sell_trap_or_door(kwd, request.selection.start) {
+                        return true;
+                    }
+                    true
+                }
             };
             if !valid {
                 return true;
@@ -333,39 +342,149 @@ impl World {
         self.mark_dirty(kwd, x, y);
     }
 
-    /// Продажа тайлов волны: снимает комнату целиком при первом проданном
-    /// тайле (в порте `sell_room` продаёт всю комнату, как и Java, где
-    /// `removeSoldRoomInstances` удаляет инстанс целиком). Тайл комнаты,
-    /// не продаваемый игроком (`isSellable`), не попадает и в `sellTiles`.
+    /// Порт `GameWorldController.sell` для одиночного тайла (Java
+    /// GameWorldController.java:609-616): сначала своя ловушка (`sellTrap`),
+    /// затем своя дверь (`sellDoor`); `true` — тайл продан как ловушка или
+    /// дверь, комнаты на нём нет. `getMapData().getTile(tile) == null` даёт
+    /// ложь — тайл вне карты не продаётся.
+    fn sell_trap_or_door(&mut self, kwd: &KwdFile, tile: (i32, i32)) -> bool {
+        let (Ok(x), Ok(y)) = (u16::try_from(tile.0), u16::try_from(tile.1)) else {
+            return false;
+        };
+        if !self.tile(x, y).is_some() {
+            return false;
+        }
+        let player_id = self.local_player();
+        self.sell_trap(kwd, (x, y), player_id) || self.sell_door(kwd, (x, y), player_id)
+    }
+
+    /// Продажа тайлов волны: порт `sellRoomTiles` — каждый sellable-тайл
+    /// меняется по одному (`sell_tiles`), уцелевшие комнатные тайлы
+    /// пересобираются в новые инстансы.
     fn apply_sell_wave(&mut self, kwd: &KwdFile, wave: &[(i32, i32)]) -> Vec<Point> {
         let player_id = self.local_player();
-        let mut sold_rooms = Vec::new();
-        let mut changed = Vec::new();
-        for &(x, y) in wave {
-            let (Ok(tx), Ok(ty)) = (u16::try_from(x), u16::try_from(y)) else {
-                continue;
-            };
-            if !self.is_sellable(kwd, tx, ty, player_id) {
-                continue;
-            }
-            let Some(room_index) = self.tile(tx, ty).and_then(|tile| tile.room_id) else {
-                continue;
-            };
-            if sold_rooms.contains(&room_index) {
-                continue;
-            }
-            if self.sell_room(kwd, room_index, player_id).is_some() {
-                sold_rooms.push(room_index);
-                changed.push((tx, ty));
-            }
-        }
-        changed
+        self.sell_tiles(kwd, wave, player_id)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use ok_assets::kwd::catalog::{room_flag, Player, Room, TileConstruction};
+    use ok_assets::kwd::catalog2::{door_flag, Door, Trap};
+    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+    use ok_assets::kwd::things::{Thing, TrapThing};
+    use ok_assets::kwd::variables::MiscType;
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+
     use super::*;
+
+    const ROCK: u8 = 1;
+    const FLOOR: u8 = 2;
+    const TREASURY: u8 = 4;
+    const NEUTRAL: u8 = 2;
+    const PLAYER: u8 = 3;
+
+    /// Мир 6×5: пол хранителя внутри скалы; `with_treasury` кладёт тайл
+    /// казны на (2, 2) (комната собирается при загрузке мира, как в
+    /// treasury-тестах — заявка стройки требует полных проверок исследования).
+    fn sell_world(with_treasury: bool, with: impl FnOnce(&mut KwdFile)) -> (KwdFile, World) {
+        let mut tiles = Vec::new();
+        for y in 0..5 {
+            for x in 0..6 {
+                let (terrain_id, player_id) = if x == 0 || y == 0 || x == 5 || y == 4 {
+                    (ROCK, NEUTRAL)
+                } else if with_treasury && x == 2 && y == 2 {
+                    (TREASURY, PLAYER)
+                } else {
+                    (FLOOR, PLAYER)
+                };
+                tiles.push(Tile {
+                    terrain_id,
+                    player_id,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                });
+            }
+        }
+        let room = Room {
+            room_id: 1,
+            name: "Treasury".into(),
+            terrain_id: TREASURY,
+            tile_construction: TileConstruction::Normal,
+            flags: room_flag::PLACEABLE_ON_LAND | room_flag::BUILDABLE,
+            cost: 100,
+            ..Room::default()
+        };
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo {
+                ticks_per_sec: 30,
+                ..LevelInfo::default()
+            }),
+            map: Some(GameMap {
+                width: 6,
+                height: 5,
+                tiles,
+            }),
+            terrain_tiles: Some(BTreeMap::from([
+                (
+                    ROCK,
+                    Terrain {
+                        terrain_id: ROCK,
+                        flags: terrain_flag::SOLID,
+                        ..Terrain::default()
+                    },
+                ),
+                (
+                    FLOOR,
+                    Terrain {
+                        terrain_id: FLOOR,
+                        flags: terrain_flag::ROOM | terrain_flag::OWNABLE,
+                        // Проданная земля становится скалой.
+                        destroyed_type_terrain_id: ROCK,
+                        ..Terrain::default()
+                    },
+                ),
+                (
+                    TREASURY,
+                    Terrain {
+                        terrain_id: TREASURY,
+                        flags: terrain_flag::ROOM | terrain_flag::OWNABLE,
+                        destroyed_type_terrain_id: ROCK,
+                        ..Terrain::default()
+                    },
+                ),
+            ])),
+            rooms: Some(BTreeMap::from([(1, room.clone())])),
+            rooms_by_terrain_id: Some(BTreeMap::from([(TREASURY, room)])),
+            players: Some(BTreeMap::from([(
+                PLAYER,
+                Player {
+                    player_id: PLAYER,
+                    ..Player::default()
+                },
+            )])),
+            ..KwdFile::default()
+        };
+        for (kind, value) in [
+            (MiscType::RoomSellValuePercentageOfCost, 50.0),
+            (MiscType::TrapSellValuePercentageOfCost, 50.0),
+        ] {
+            let variable_id = kind.value();
+            kwd.vars.variables.insert(
+                variable_id,
+                ok_assets::kwd::variables::MiscVariable {
+                    variable_id,
+                    value,
+                    ..Default::default()
+                },
+            );
+        }
+        with(&mut kwd);
+        let world = World::new(&kwd, &[PLAYER]).expect("world");
+        (kwd, world)
+    }
 
     #[test]
     fn waves_sweep_diagonals_from_end() {
@@ -398,5 +517,116 @@ mod tests {
         };
         assert_eq!(RoomActionQueue::next_wave(&mut request), vec![(3, 3)]);
         assert!(request.wave > request.width + request.height);
+    }
+
+    /// OD-1 B: одиночная продажа сначала продаёт ловушку — `sellTrap`,
+    /// до комнаты; выручка по `TrapSellRules`, тайл не меняется.
+    #[test]
+    fn single_tile_sell_prefers_trap_over_room() {
+        let (kwd, world) = sell_world(false, |kwd| {
+            kwd.traps = Some(BTreeMap::from([(
+                1,
+                Trap {
+                    gold_cost: 200,
+                    ..Trap::default()
+                },
+            )]));
+            kwd.things = Some(vec![Thing::Trap(TrapThing {
+                pos_x: 2,
+                pos_y: 2,
+                trap_id: 1,
+                player_id: PLAYER,
+                number_of_shots: 0,
+                ..TrapThing::default()
+            })]);
+        });
+        let mut world = world;
+
+        world.queue_room_sell((2, 2), (2, 2));
+        world.process_room_actions(&kwd);
+
+        assert!(world.traps()[0].removed, "ловушка продана");
+        assert_eq!(world.tile(2, 2).unwrap().terrain_id, FLOOR);
+        let loose: i32 = world.objects().filter_map(|(_, object)| object.loose_gold).sum();
+        assert_eq!(loose, 100);
+    }
+
+    /// OD-1 B: на тайле без ловушки одиночная продажа снимает дверь —
+    /// `sellDoor` с целочисленной выручкой.
+    #[test]
+    fn single_tile_sell_removes_door() {
+        let (kwd, mut world) = sell_world(false, |kwd| {
+            kwd.doors = Some(BTreeMap::from([(
+                1,
+                Door {
+                    door_id: 1,
+                    gold_cost: 300,
+                    flags: door_flag::IS_BARRICADE,
+                    ..Door::default()
+                },
+            )]));
+        });
+        let id = world
+            .add_door_blueprint(&kwd, (2, 2), 1, PLAYER)
+            .expect("door");
+        assert!(world.build_door(id));
+
+        world.queue_room_sell((2, 2), (2, 2));
+        world.process_room_actions(&kwd);
+
+        assert!(world.door(id).is_none(), "дверь продана");
+        let loose: i32 = world.objects().filter_map(|(_, object)| object.loose_gold).sum();
+        assert_eq!(loose, 150);
+    }
+
+    /// OD-1 B: одиночная продажа тайла комнаты без ловушки и двери продаёт
+    /// тайл комнаты (`sellRoomTiles`).
+    #[test]
+    fn single_tile_sell_sells_room_tile() {
+        // Комната из одного тайла собирается загрузкой мира.
+        let (kwd, mut world) = sell_world(true, |_| {});
+        assert_eq!(world.tile(2, 2).unwrap().terrain_id, TREASURY);
+        assert!(world.tile(2, 2).unwrap().room_id.is_some(), "казна собрана");
+        world.take_game_events();
+
+        world.queue_room_sell((2, 2), (2, 2));
+        world.process_room_actions(&kwd);
+
+        let tile = world.tile(2, 2).unwrap();
+        assert_eq!(tile.terrain_id, ROCK);
+        assert_eq!(tile.owner_id, NEUTRAL);
+        assert_eq!(tile.room_id, None);
+    }
+
+    /// OD-1 A: волна продажи меняет только свои тайлы — рамка из двух
+    /// тайлов продаёт их за два такта (волна на такт).
+    #[test]
+    fn rect_sell_skips_doors() {
+        let (kwd, mut world) = sell_world(true, |kwd| {
+            kwd.doors = Some(BTreeMap::from([(
+                1,
+                Door {
+                    door_id: 1,
+                    gold_cost: 300,
+                    flags: door_flag::IS_BARRICADE,
+                    ..Door::default()
+                },
+            )]));
+        });
+        let id = world
+            .add_door_blueprint(&kwd, (3, 2), 1, PLAYER)
+            .expect("door");
+        assert!(world.build_door(id));
+        assert!(world.tile(2, 2).unwrap().room_id.is_some(), "казна собрана");
+        world.take_game_events();
+
+        world.queue_room_sell((2, 2), (3, 2));
+        // Волна на такт: (3, 2) — дверь, (2, 2) — тайл комнаты.
+        world.process_room_actions(&kwd);
+        world.process_room_actions(&kwd);
+
+        assert_eq!(world.tile(2, 2).unwrap().terrain_id, ROCK, "тайл комнаты продан");
+        assert!(world.door(id).is_some(), "дверь рамкой не продаётся");
+        assert_eq!(world.tile(3, 2).unwrap().terrain_id, FLOOR);
     }
 }
