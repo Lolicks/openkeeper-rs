@@ -19,10 +19,9 @@
 //!   `PLAYER_KILLED`; `PLAYER_DOORS` и `PLAYER_TRAPS` всегда false, как в
 //!   Java (`PlayerTriggerControl.java:193-196`).
 //!
-//! Условия-события игрока: `PLAYER_CREATURE_SLAPPED` читает
-//! `PlayerStatsControl` (`PlayerTriggerControl.java:281-291`);
-//! `PLAYER_CREATURE_PICKED_UP`/`_DROPPED` в вендорном Java никогда не
-//! становятся true (карты статистики никто не пополняет) — здесь false.
+//! Условия-события игрока: `PLAYER_CREATURE_SLAPPED`, `PLAYER_CREATURE_PICKED_UP`
+//! и `PLAYER_CREATURE_DROPPED` читают `PlayerStatsControl`
+//! (`PlayerTriggerControl.java:257-291`), который пополняют события руки.
 //! Breach-условия опросом всегда false; ветви запускают колбэки `World`
 //! (`onDungeonBreached`/`onEnemyBreached`, `PlayerTriggerControl.java:93-126`).
 //!
