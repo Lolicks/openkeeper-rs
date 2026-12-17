@@ -2723,18 +2723,12 @@ impl World {
             && (i16::from(creature.owner_id) == GOOD_PLAYER_ID
                 || creature.hero_party_id != 0
                 || creature.party_id.is_some());
-        let party_has_worker = (creature.hero_party_id != 0
-            && self.creatures.iter().any(|member| {
-                member.hero_party_id == creature.hero_party_id
-                    && member.worker
-                    && !member.is_incapacitated()
-            }))
-            || (creature.party_id.is_some()
-                && self.creatures.iter().any(|member| {
-                    member.party_id == creature.party_id
-                        && member.worker
-                        && !member.is_incapacitated()
-                }));
+        // Only this spawn's Party component identifies the actual members.
+        let party_has_worker = creature.party_id.is_some_and(|party| {
+            self.creatures.iter().any(|member| {
+                member.party_id == Some(party) && member.worker && !member.is_incapacitated()
+            })
+        });
         let tunnel = hero_worker || party_has_worker;
         if tunnel {
             movement.can_move_diagonally = false;
@@ -4388,18 +4382,13 @@ mod tests {
         assert!(agent.can_break_door(&world, outsider_door));
     }
 
-    /// `Tunneller`/`PartyController`: герой-рабочий и партия с рабочим
-    /// прокладывают путь сквозь копаемую (5.0) и пробиваемую (6.0)
-    /// породу, по диагонали в туннельном режиме не ходят.
-    #[test]
-    fn worker_and_party_worker_agents_tunnel_without_diagonal() {
-        use crate::navigation::get_cost;
+    fn tunnel_test_kwd() -> KwdFile {
         use ok_assets::kwd::terrain::Terrain;
 
         const LAND: u8 = 1;
         const DIG_ROCK: u8 = 2;
         const WALL: u8 = 3;
-        let kwd = KwdFile {
+        KwdFile {
             map: Some(GameMap {
                 width: 4,
                 height: 1,
@@ -4443,16 +4432,33 @@ mod tests {
                 .into(),
             ),
             ..KwdFile::default()
-        };
+        }
+    }
+
+    /// `Tunneller`/`PartyController`: герой-рабочий и партия с рабочим
+    /// прокладывают путь сквозь копаемую (5.0) и пробиваемую (6.0)
+    /// породу, по диагонали в туннельном режиме не ходят.
+    #[test]
+    fn worker_and_party_worker_agents_tunnel_without_diagonal() {
+        use crate::navigation::get_cost;
+
+        let kwd = tunnel_test_kwd();
         let mut world = World::new(&kwd, &[1, OWNER]).expect("world");
         // Герой-гном (рабочий стороны Добра) в одиночку — `Tunneller`.
+        let solo_dwarf = world.push_test_creature([0.0, 0.0], 1, true, false);
+        // Рабочий и боец одной партии: оба имеют Java Party instance ID.
         let dwarf = world.push_test_creature([0.0, 0.0], 1, true, false);
-        // Боец той же геройской партии с гномом.
         let knight = world.push_test_creature([0.0, 0.0], 1, false, false);
-        world.creatures[dwarf.0].hero_party_id = 7;
-        world.creatures[knight.0].hero_party_id = 7;
+        for id in [dwarf, knight] {
+            world.creatures[id.0].hero_party_id = 7;
+            world.creatures[id.0].party_id = Some(1);
+        }
 
-        for (id, label) in [(dwarf, "dwarf"), (knight, "party knight")] {
+        for (id, label) in [
+            (solo_dwarf, "solo dwarf"),
+            (dwarf, "party dwarf"),
+            (knight, "party knight"),
+        ] {
             let agent = world.creature_agent(&kwd, world.creature(id).unwrap());
             assert!(agent.can_tunnel(), "{label} должен туннелировать");
             assert!(!agent.movement().can_move_diagonally, "{label}: без диагонали");
@@ -4481,6 +4487,104 @@ mod tests {
         assert!(PathFinder::new(&world, &kwd, agent)
             .find_path((0, 0), (3, 0))
             .is_none());
+    }
+
+    #[test]
+    fn repeated_party_cannot_borrow_another_instances_tunnel_worker() {
+        use crate::navigation::get_cost;
+        use ok_assets::kwd::{creatures::CreatureAttributes, things::HeroParty};
+
+        let mut kwd = tunnel_test_kwd();
+        kwd.creatures = Some(
+            [(1, 0), (2, creature_flag::IS_WORKER)]
+                .into_iter()
+                .map(|(creature_id, flags)| {
+                    (
+                        creature_id,
+                        Creature {
+                            creature_id,
+                            flags,
+                            attributes: CreatureAttributes {
+                                hp: 100,
+                                speed: 1.0,
+                                ..CreatureAttributes::default()
+                            },
+                            ..Creature::default()
+                        },
+                    )
+                })
+                .collect(),
+        );
+        let party = HeroParty {
+            id: 7,
+            hero_party_members: [
+                (1, thing_creature_flag::LEADER),
+                (2, thing_creature_flag::FOLLOWER),
+            ]
+            .into_iter()
+            .map(|(creature_id, flags)| GoodCreature {
+                base: CreatureThing {
+                    creature_id,
+                    flags,
+                    initial_health: 100,
+                    level: 1,
+                    ..CreatureThing::default()
+                },
+                ..GoodCreature::default()
+            })
+            .collect(),
+            ..HeroParty::default()
+        };
+        let mut world = World::new(&kwd, &[GOOD_PLAYER_ID as u8, OWNER]).unwrap();
+        let [leader_a, worker_a]: [WorldCreatureId; 2] =
+            world.spawn_hero_party(&kwd, &party).try_into().unwrap();
+        let [leader_b, worker_b]: [WorldCreatureId; 2] =
+            world.spawn_hero_party(&kwd, &party).try_into().unwrap();
+        assert_eq!(
+            world.creatures[leader_a.0].hero_party_id,
+            world.creatures[leader_b.0].hero_party_id
+        );
+        for (leader, worker) in [(leader_a, worker_a), (leader_b, worker_b)] {
+            let leader = &world.creatures[leader.0];
+            let worker = &world.creatures[worker.0];
+            assert!(!leader.worker && leader.is_leader);
+            assert!(worker.worker && !worker.is_incapacitated());
+            assert!(leader.party_id.is_some() && leader.party_id == worker.party_id);
+        }
+        assert_ne!(
+            world.creatures[leader_a.0].party_id,
+            world.creatures[leader_b.0].party_id
+        );
+
+        let passage = |world: &World, id: WorldCreatureId| {
+            let agent = world.creature_agent(&kwd, &world.creatures[id.0]);
+            let dig_cost = get_cost(world, &kwd, &agent, Some((0, 0)), (1, 0), false);
+            let bash_cost = get_cost(world, &kwd, &agent, Some((1, 0)), (2, 0), false);
+            let path = PathFinder::new(world, &kwd, agent)
+                .find_path((0, 0), (3, 0))
+                .map(|path| path.points);
+            (dig_cost, bash_cost, path)
+        };
+        let open = (
+            Some(5.0),
+            Some(6.0),
+            Some(vec![(0, 0), (1, 0), (2, 0), (3, 0)]),
+        );
+        assert_eq!(passage(&world, leader_b), open, "own worker opens the tunnel");
+
+        // Model the availability boundary, not the health/AI event sequence.
+        world.creatures[worker_b.0].condition = CreatureCondition::Unconscious;
+        assert!(world.creatures[worker_b.0].is_incapacitated());
+        assert_eq!(
+            passage(&world, leader_a),
+            open,
+            "the other instance still has its worker"
+        );
+        assert_eq!(
+            passage(&world, leader_b),
+            (None, None, None),
+            "an available worker from the same KWD thing but another instance cannot open the tunnel"
+        );
     }
 
     /// `CreatureController.knockDown`: длительность —
