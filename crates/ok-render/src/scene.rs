@@ -424,8 +424,25 @@ struct PossessionView {
     pitch: f32,
     /// Покачивание головы и крен (`PossessionWalkCycle`).
     walk_cycle: PossessionWalkCycle,
-    /// Применённый к осям крен камеры в радианах (`appliedRoll`).
-    applied_roll: f32,
+}
+
+impl PossessionView {
+    fn new(yaw: f32, walk_cycle: PossessionWalkCycle) -> Self {
+        Self { yaw, pitch: 0.0, walk_cycle }
+    }
+
+    fn apply_camera_axes(&self, camera: &mut PlayerCamera) {
+        let (left, up, dir) = possession_axes(self.yaw, self.pitch);
+        camera.left = left;
+        camera.up = up;
+        camera.dir = dir;
+        // This basis is rebuilt unrolled each update. Java applies a delta
+        // only because PossessionCamera retains its already rolled quaternion.
+        let roll = self.walk_cycle.roll_degrees().to_radians();
+        if roll != 0.0 {
+            camera.roll_free(roll);
+        }
+    }
 }
 
 /// Вселённое существо локального хранителя: компонент движения есть, и
@@ -7774,12 +7791,7 @@ impl App {
                         )
                     },
                 );
-            self.possession_view = Some(PossessionView {
-                yaw,
-                pitch: 0.0,
-                walk_cycle,
-                applied_roll: 0.0,
-            });
+            self.possession_view = Some(PossessionView::new(yaw, walk_cycle));
             self.trigger_camera = None;
             self.widescreen = false;
             self.set_ceiling_visible(true);
@@ -7842,7 +7854,7 @@ impl App {
             let moving = direction != [0.0, 0.0];
             view.walk_cycle.update(dt, moving);
         }
-        let Some(view) = self.possession_view else {
+        let Some(view) = self.possession_view.as_ref() else {
             return true;
         };
         // Камера в голове существа (`PossessionCameraState
@@ -7850,21 +7862,8 @@ impl App {
         let moving_backward = key(KeyCode::KeyS) && !key(KeyCode::KeyW);
         let bob = view.walk_cycle.bob_height(moving_backward);
         self.possession_last_position = [position[0], position[2]];
-        let (left, up, dir) = possession_axes(view.yaw, view.pitch);
         self.camera.eye = [position[0], position[1] + eye_height + bob, position[2]];
-        // `PossessionCamera.setRoll`: крен ставится абсолютно, к осям
-        // применяется только разница с прошлым креном.
-        let roll = view.walk_cycle.roll_degrees().to_radians();
-        let delta = roll - view.applied_roll;
-        self.camera.left = left;
-        self.camera.up = up;
-        self.camera.dir = dir;
-        if delta != 0.0 {
-            if let Some(view) = self.possession_view.as_mut() {
-                view.applied_roll = roll;
-            }
-            self.camera.roll_free(delta);
-        }
+        view.apply_camera_axes(&mut self.camera);
         self.camera.lens =
             (0.25f32.tan() * 2.0) / (45.0f32.to_radians() * 0.5).tan();
         true
@@ -10557,6 +10556,63 @@ mod tests {
             assert!(dir[1].abs() <= POSSESSION_MAX_DIR_Y + 1e-6);
         }
     }
+
+    #[test]
+    fn possession_roll_matches_pinned_java_persistent_axes() {
+        let trace = include_str!("../tests/fixtures/possession_camera_roll.trace");
+        let mut camera = PlayerCamera::new(CameraPreset::default(), [16.0, 16.0]);
+        camera.eye = [3.0, 5.0, 7.0]; // an orientation update must not translate
+        let eye = camera.eye;
+        let mut view = None;
+        let mut errors = Vec::new();
+        let mut rows = 0;
+        let mut maximum_component_error = 0.0_f32;
+        for row in trace.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
+            let fields: Vec<_> = row.split('|').collect();
+            assert_eq!(fields.len(), 20, "{row}");
+            let number = |i: usize| fields[i].parse::<f32>().expect("float in Java trace");
+            let flag = |i: usize| fields[i].parse::<bool>().expect("boolean in Java trace");
+            let label = format!("{}#{}", fields[0], fields[1]);
+            if fields[1] == "0" {
+                // Re-enter with a fresh walk cycle, but reuse the camera
+                // that was tilted by earlier frames.
+                let mut entering = PossessionView::new(
+                    number(2),
+                    PossessionWalkCycle::new(1.0, 1.0, 1.0, flag(4), flag(5)),
+                );
+                entering.pitch = number(3);
+                view = Some(entering);
+            }
+            let view = view.as_mut().expect("scenario starts on frame zero");
+            // Apply the angle of Java's yaw-only analog rotation to the
+            // same pose, independent of the platform's mouse mapping.
+            view.yaw += 5.0 * number(6);
+            view.walk_cycle.add_turn_roll(number(7));
+            view.walk_cycle.update(number(8), flag(9));
+            assert!((view.walk_cycle.roll_degrees() - number(10)).abs() < 1e-5, "{label}: upstream walk/roll signal");
+            view.apply_camera_axes(&mut camera);
+            assert_eq!(camera.eye, eye, "{label}: rotation must not translate");
+            for (name, actual, offset) in [
+                ("left", camera.left, 11),
+                ("up", camera.up, 14),
+                ("forward", camera.dir, 17),
+            ] {
+                let expected = [number(offset), number(offset + 1), number(offset + 2)];
+                let maximum = (0..3)
+                    .map(|i| (actual[i] - expected[i]).abs())
+                    .fold(0.0_f32, f32::max);
+                maximum_component_error = maximum_component_error.max(maximum);
+                if !actual.into_iter().all(f32::is_finite) || maximum > 3e-5 {
+                    errors.push(format!("{label} {name}: expected {expected:?}, got {actual:?}"));
+                }
+            }
+            rows += 1;
+        }
+        assert_eq!(rows, 24);
+        println!("compared {rows} camera bases; largest component error {maximum_component_error}");
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
 
     #[test]
     fn camera_path_point_interpolates_by_entries_per_second() {
