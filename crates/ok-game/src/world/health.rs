@@ -421,6 +421,12 @@ impl World {
     /// Java KeeperDefeatSystem.java:176-193): ставится `Keeper.isDestroyed`
     /// и земля уходит нейтралу.
     pub(super) fn remove_object(&mut self, kwd: &KwdFile, id: WorldObjectId) {
+        // EntityController.remove releases Stored before deleting Position.
+        if self.crate_components.contains_key(&id.0) {
+            if let Some((room_index, slot)) = self.find_crate(id) {
+                self.release_workshop_crate(kwd, room_index, slot);
+            }
+        }
         let Some(object) = self.objects.get_mut(id.0).and_then(Option::take) else {
             return;
         };

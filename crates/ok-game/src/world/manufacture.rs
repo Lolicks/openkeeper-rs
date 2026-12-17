@@ -831,22 +831,7 @@ impl World {
             return;
         };
         // Существующие ящики этого штабеля в порядке хранилища + новый.
-        let mut stack: Vec<WorldObjectId> = self
-            .workshops
-            .get(&room_index)
-            .map(|storage| {
-                storage
-                    .crates
-                    .iter()
-                    .filter(|krate| {
-                        self.object(krate.object).is_some_and(|object| {
-                            position_tile([object.position[0], object.position[2]]) == Some(stack_tile)
-                        })
-                    })
-                    .map(|krate| krate.object)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut stack = self.workshop_stack(room_index, stack_tile);
         stack.push(object_id);
 
         // Вместимости замораживаются при первой записи в хранилище.
@@ -870,6 +855,42 @@ impl World {
             object.owner_id = room.owner_id;
         }
         self.restack_crates(kwd, stack_tile, &stack);
+    }
+
+    fn workshop_stack(&self, room_index: u32, tile: Point) -> Vec<WorldObjectId> {
+        self
+            .workshops
+            .get(&room_index)
+            .map(|storage| {
+                storage
+                    .crates
+                    .iter()
+                    .filter(|krate| {
+                        self.object(krate.object).is_some_and(|object| {
+                            position_tile([object.position[0], object.position[2]]) == Some(tile)
+                        })
+                    })
+                    .map(|krate| krate.object)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `RoomCrateControl.removeItem`: free this storage entry and settle
+    /// its former tile, without releasing the crate object from the world.
+    pub(super) fn release_workshop_crate(&mut self, kwd: &KwdFile, room_index: u32, slot: usize) {
+        let Some(storage) = self.workshops.get_mut(&room_index) else { return };
+        if slot >= storage.crates.len() {
+            return;
+        }
+        let object = storage.crates.remove(slot).object;
+        let Some(tile) = self.object(object)
+            .and_then(|object| position_tile([object.position[0], object.position[2]]))
+        else {
+            return;
+        };
+        let stack = self.workshop_stack(room_index, tile);
+        self.restack_crates(kwd, tile, &stack);
     }
 
     /// `RoomCrateControl.stack`/`getStackPosition`: один ящик — в центре

@@ -1383,7 +1383,7 @@ impl World {
         }
     }
 
-    fn find_crate(&self, object: WorldObjectId) -> Option<(u32, usize)> {
+    pub(super) fn find_crate(&self, object: WorldObjectId) -> Option<(u32, usize)> {
         for (&room_index, storage) in &self.workshops {
             if let Some(slot) = storage.crates.iter().position(|krate| krate.object == object) {
                 return Some((room_index, slot));
@@ -1481,11 +1481,7 @@ impl World {
                     // мастерской (`removeItem` освобождает вместимость),
                     // дальше — доставка к чертежу; в пути ящик ведёт сама
                     // задача носильщика (`HaulingSystem` по `HauledBy`).
-                    if let Some(storage) = self.workshops.get_mut(&room_index) {
-                        if slot < storage.crates.len() && storage.crates[slot].object == object {
-                            storage.crates.remove(slot);
-                        }
-                    }
+                    self.release_workshop_crate(kwd, room_index, slot);
                     self.creatures[id.0].haul_work = Some(HaulWork::Crate {
                         object,
                         blueprint,
@@ -4161,6 +4157,118 @@ mod tests {
             world.creatures[0].stop_navigation();
             let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
             assert_eq!(world.find_crate(object).map(|(room, _)| room), Some(expected.0));
+        }
+    }
+
+    fn workshop_restack_fixture() -> (KwdFile, World, u32, [WorldObjectId; 4]) {
+        use ok_assets::kwd::catalog::GameObject;
+
+        let mut kwd = crate_fetch_kwd();
+        let trap = haul_kwd().things.unwrap().into_iter()
+            .find(|thing| matches!(thing, Thing::Trap(_))).unwrap();
+        kwd.things.as_mut().unwrap().push(trap);
+        kwd.traps = haul_kwd().traps;
+        // Distinct, exactly representable widths prove that restacking uses
+        // the first surviving crate's width, not the one that was picked up.
+        kwd.objects = Some([(40, 0.25), (41, 0.375), (42, 0.5), (43, 0.25)]
+            .into_iter().map(|(id, width)| (id, GameObject {
+                object_id: id, width, hp: 10, ..GameObject::default()
+            })).collect());
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let room = world.rooms.iter().position(|room| room.room_id == manufacture::WORKSHOP_ROOM_ID).unwrap() as u32;
+        let (other_x, other_z) = (2, 1);
+        let ids = std::array::from_fn(|index| {
+            let kind = 40 + index as u8;
+            let id = drop_crate_with_object_id(&mut world, 5.0, 5.0, PLAYER, kind);
+            let object = world.objects[id.0].as_mut().unwrap();
+            object.health = crate::world::object_health(&kwd, kind);
+            object.rotation = index as f32 * 0.25;
+            world.store_workshop_crate(&kwd, room, id, ResearchableType::Trap, 1,
+                (index == 3).then_some((other_x, other_z)));
+            id
+        });
+        let floor = crate::world::FLOOR_HEIGHT;
+        let layout = [[1.0-0.135, floor, 1.0], [1.0+0.135, floor, 1.0],
+            [1.0, floor+0.25, 1.0], [2.0, floor, 1.0]];
+        for (id, position) in ids.into_iter().zip(layout) {
+            assert_eq!(world.object(id).unwrap().position, position);
+        }
+        assert_eq!(world.workshop_crate_count(room), 4);
+        assert_eq!(world.free_crate_spot(&kwd, room), Some((other_x, other_z)));
+        (kwd, world, room, ids)
+    }
+
+    fn assert_workshop_restack(
+        kwd: &KwdFile, world: &World, room: u32, ids: [WorldObjectId; 4], removed_index: usize,
+    ) {
+        let expected: Vec<_> = ids.into_iter().enumerate()
+            .filter(|&(index, _)| index != removed_index)
+            .collect();
+        let survivors: Vec<_> = world.workshops[&room].crates.iter().map(|entry| entry.object).collect();
+        assert_eq!(survivors, expected.iter().map(|&(_, id)| id).collect::<Vec<_>>());
+        assert_eq!(world.workshop_crate_count(room), 3);
+        assert_eq!(world.free_crate_spot(kwd, room), Some((1, 1)));
+        let floor = crate::world::FLOOR_HEIGHT;
+        let width = if removed_index == 0 { 0.375_f32 } else { 0.25_f32 };
+        let offset = (width + 0.02) / 2.0;
+        let layout = [[1.0-offset, floor, 1.0], [1.0+offset, floor, 1.0], [2.0, floor, 1.0]];
+        for ((index, id), position) in expected.into_iter().zip(layout) {
+            let obj = world.object(id).unwrap();
+            assert_eq!(obj.position, position, "removed index {removed_index}, survivor {index}");
+            assert_eq!(obj.owner_id, PLAYER);
+            assert_eq!(obj.object_id, 40 + index as u8);
+            assert_eq!(obj.rotation, index as f32 * 0.25);
+            assert_eq!(obj.health.unwrap().current, 10);
+            let component = world.crate_components.get(&id.0).unwrap();
+            assert_eq!((component.kind, component.type_id), (ResearchableType::Trap, 1));
+        }
+    }
+
+    #[test]
+    fn workshop_restack_on_specialized_pickup() {
+        for removed in 0..3 {
+            let (kwd, mut world, room, ids) = workshop_restack_fixture();
+            let worker = WorldCreatureId(0);
+            let selected = ids[removed];
+            let blueprint = BlueprintRef::Trap(0);
+            let capacity = world.crate_capacity(&kwd, room);
+            world.creatures[0].haul_work = Some(HaulWork::Crate {
+                object: selected, blueprint, phase: HaulPhase::Fetch,
+            });
+            world.creatures[0].pose.position = center((1, 1));
+            let mut rng = JavaRandom::new(9);
+            let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
+            assert!(matches!(world.creatures[0].haul_work,
+                Some(HaulWork::Crate { object, phase: HaulPhase::Deliver, .. }) if object == selected));
+            assert!(world.find_crate(selected).is_none());
+            assert!(world.object(selected).is_some());
+            assert!(world.crate_components.contains_key(&selected.0));
+            assert_eq!(world.crate_capacity(&kwd, room), capacity);
+            assert_workshop_restack(&kwd, &world, room, ids, removed);
+        }
+    }
+
+    #[test]
+    fn workshop_restack_on_stored_crate_destruction() {
+        for removed in 0..3 {
+            let (kwd, mut world, room, ids) = workshop_restack_fixture();
+            let capacity = world.crate_capacity(&kwd, room);
+            // Run the real damage path, not a manual storage vector mutation.
+            assert!(world.damage_object(ids[removed], 10));
+            world.tick_health(&kwd, 0.1, 1.0 / 30.0);
+            assert!(world.object(ids[removed]).is_none());
+            assert!(world.find_crate(ids[removed]).is_none());
+            assert_eq!(world.crate_capacity(&kwd, room), capacity);
+            assert_workshop_restack(&kwd, &world, room, ids, removed);
+
+            let survivors: Vec<_> = ids[..3].iter().enumerate()
+                .filter_map(|(i, &id)| (i != removed).then_some(id)).collect();
+            assert!(world.damage_object(survivors[0], 10));
+            world.tick_health(&kwd, 0.2, 1.0 / 30.0);
+            assert_eq!(world.object(survivors[1]).unwrap().position,
+                [1.0, crate::world::FLOOR_HEIGHT, 1.0]);
+            assert_eq!(world.object(ids[3]).unwrap().position,
+                [2.0, crate::world::FLOOR_HEIGHT, 1.0]);
         }
     }
 
