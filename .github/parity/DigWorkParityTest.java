@@ -26,6 +26,7 @@ import toniarts.openkeeper.game.controller.IPlayerController;
 import toniarts.openkeeper.game.controller.MapController;
 import toniarts.openkeeper.game.controller.ObjectsController;
 import toniarts.openkeeper.game.controller.creature.CreatureController;
+import toniarts.openkeeper.game.controller.object.ObjectController;
 import toniarts.openkeeper.game.controller.player.PlayerGoldControl;
 import toniarts.openkeeper.game.data.Keeper;
 import toniarts.openkeeper.game.event.GameEventService;
@@ -34,6 +35,7 @@ import toniarts.openkeeper.game.logic.PositionSystem;
 import toniarts.openkeeper.game.navigation.NavigationService;
 import toniarts.openkeeper.game.task.TaskManager;
 import toniarts.openkeeper.game.task.TaskType;
+import toniarts.openkeeper.game.task.worker.FetchObjectTask;
 import toniarts.openkeeper.tools.convert.map.Terrain.TerrainFlag;
 import toniarts.openkeeper.tools.convert.map.Variable.MiscVariable;
 import toniarts.openkeeper.tools.convert.map.Variable.MiscVariable.MiscType;
@@ -60,6 +62,52 @@ class DigWorkParityTest {
             if (!fields[6].equals(actual)) differences.add(fields[0] + " | " + actual);
         }
         assertEquals(List.of(), differences, "Dig work trace mismatches (Java transitions)");
+    }
+
+    @Test
+    void matchesFetchObjectPickupPriority() throws Exception {
+        var pairClass = Class.forName("toniarts.openkeeper.game.task.TaskManager$TaskWorkerPriority");
+        var pairConstructor = pairClass.getDeclaredConstructor(
+                toniarts.openkeeper.game.task.Task.class,
+                toniarts.openkeeper.game.controller.creature.ICreatureController.class,
+                int.class, java.util.function.Consumer.class);
+        pairConstructor.setAccessible(true);
+        var comparatorClass = Class.forName("toniarts.openkeeper.game.task.TaskWorkerPriorityComparator");
+        var comparatorConstructor = comparatorClass.getDeclaredConstructor();
+        comparatorConstructor.setAccessible(true);
+        var comparator = comparatorConstructor.newInstance();
+        var compare = comparatorClass.getDeclaredMethod("compare", pairClass, pairClass);
+        compare.setAccessible(true);
+
+        int cases = 0;
+        var start = new Point(6, 5);
+        for (String line : Files.readAllLines(Path.of(System.getenv("OPENKEEPER_DIG_WORK_TRACE")))) {
+            if (!line.startsWith("# pickup|")) continue;
+            cases++;
+            var fields = line.substring("# pickup|".length()).split("\\|");
+            assertEquals(6, fields.length, line);
+            var data = new DefaultEntityData();
+            var near = fetchObject(data, new Point(5, 5), Short.parseShort(fields[1]));
+            var far = fetchObject(data, new Point(3, 5), Short.parseShort(fields[2]));
+            int nearPoints = WorldUtils.calculateDistance(start, near.getTaskLocation()) + near.getPriority();
+            int farPoints = WorldUtils.calculateDistance(start, far.getTaskLocation()) + far.getPriority();
+            assertEquals(Integer.parseInt(fields[3]), nearPoints, fields[0]);
+            assertEquals(Integer.parseInt(fields[4]), farPoints, fields[0]);
+            var nearPair = pairConstructor.newInstance(near, null, nearPoints, null);
+            var farPair = pairConstructor.newInstance(far, null, farPoints, null);
+            int order = (int) compare.invoke(comparator, nearPair, farPair);
+            assertEquals(fields[5], order < 0 ? "near" : order > 0 ? "far" : "tie", fields[0]);
+        }
+        assertEquals(4, cases, "shared pickup priority scenarios");
+    }
+
+    private static FetchObjectTask fetchObject(DefaultEntityData data, Point tile, short priority) {
+        var entity = data.createEntity();
+        data.setComponent(entity, new Position(0, WorldUtils.pointToVector3f(tile)));
+        var definition = new GameObject();
+        definition.setPickUpPriority(priority);
+        var object = new ObjectController(entity, data, definition, null, null, null, HZ);
+        return new FetchObjectTask(null, null, null, object, OWNER);
     }
 
     private static String replay(String[] fields) throws Exception {
