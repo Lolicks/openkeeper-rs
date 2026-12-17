@@ -296,6 +296,22 @@ fn read_level_outcome(path: &Path) -> LevelOutcome {
     }
 }
 
+/// Called only after the level process exits: its pause menu may have saved
+/// preferences since this menu loaded its progress snapshot.
+#[cfg(any(windows, test))]
+fn save_victory_progress(
+    progress: &mut CampaignProgress,
+    level: &CampaignLevel,
+) -> std::io::Result<u32> {
+    let mut latest = CampaignProgress::load(progress.path())?;
+    let attempts = latest.increase_attempts(level);
+    latest.mark_completed(level);
+    latest.set_level_number(level.level.saturating_add(1));
+    latest.save()?;
+    *progress = latest;
+    Ok(attempts)
+}
+
 /// Уровень для номера: для ветвлений 6/11/15 берём существующую вариацию.
 fn choose_level(dk2_root: &Path, number: u8) -> CampaignLevel {
     for variation in variations(number) {
@@ -1737,7 +1753,7 @@ impl MenuApp {
 
     /// Игра завершилась: показать окно меню и экран итога.
     fn finish_game(&mut self, mut game: PendingGame) {
-        let _ = game.child.wait();
+        let child_exit = game.child.wait();
         if let Some(window) = &self.window {
             window.set_visible(true);
             window.focus_window();
@@ -1752,20 +1768,22 @@ impl MenuApp {
                 // Java PlayerState.endGame (только победа): увеличить
                 // попытки, отметить COMPLETED, LEVEL_NUMBER = level + 1 и
                 // сохранить настройки. Поражение прогресс не меняет.
-                let next_level = game.level.level.saturating_add(1);
-                let attempts = self.progress.increase_attempts(&game.level);
-                self.progress.mark_completed(&game.level);
-                self.progress.set_level_number(next_level);
-                if let Err(error) = self.progress.save() {
-                    log::error!(
+                match child_exit.and_then(|_| save_victory_progress(&mut self.progress, &game.level)) {
+                    Ok(attempts) => {
+                        self.settings = MenuSettings::load(&self.progress);
+                        if let Some(audio) = &self.audio {
+                            audio.set_volumes(self.settings.volumes());
+                        }
+                        log::warn!(
+                            "меню: {} пройден (попытка {attempts}), LevelNumber={}",
+                            game.level.file_name(),
+                            self.progress.level_number(),
+                        );
+                    }
+                    Err(error) => log::error!(
                         "меню: сохранить прохождение {}: {error}",
                         game.level.file_name()
-                    );
-                } else {
-                    log::warn!(
-                        "меню: {} пройден (попытка {attempts}), LevelNumber={next_level}",
-                        game.level.file_name()
-                    );
+                    ),
                 }
                 // Порт `pendingCutsceneLevel`: катсцена победы только у
                 // кампанейного уровня типа Level, затем дебрифинг.
@@ -3297,6 +3315,144 @@ mod tests {
         let loaded = CampaignProgress::load(&path).expect("load properties");
         assert_eq!(MenuSettings::load(&loaded), settings);
         let _ = std::fs::remove_file(&path);
+    }
+
+    mod victory_after_child {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const PROFILE_ENV: &str = "OPENKEEPER_SYNTHETIC_VICTORY_PROFILE_ROOT";
+        const FIXTURE_MARK: &str = "VictoryFixtureMarker";
+        const PREFIX: &str = "openkeeper-victory-after-child-";
+
+        struct ProfileFixture(PathBuf);
+
+        impl ProfileFixture {
+            fn new() -> Self {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                loop {
+                    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                    let root = std::env::temp_dir().join(format!("{PREFIX}{}-{n}", std::process::id()));
+                    match std::fs::create_dir(&root) {
+                        Ok(()) => return Self(root),
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(error) => panic!("cannot make a synthetic victory profile: {error}"),
+                    }
+                }
+            }
+
+            fn path(&self) -> PathBuf {
+                self.0.join("openkeeper.properties")
+            }
+        }
+
+        impl Drop for ProfileFixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        #[ignore = "spawned explicitly by the after-child test with a disposable profile"]
+        fn pause_apply_test_child() {
+            let Some(root) = std::env::var_os(PROFILE_ENV) else { return };
+            let root = PathBuf::from(root).canonicalize().unwrap();
+            assert_eq!(root.parent(), Some(std::env::temp_dir().canonicalize().unwrap().as_path()));
+            assert!(root.file_name().unwrap().to_string_lossy().starts_with(PREFIX));
+            let profile = root.join("openkeeper.properties").canonicalize().unwrap();
+            assert_eq!(profile.parent(), Some(root.as_path()));
+            let mut editor = CampaignProgress::load(&profile).unwrap();
+            assert_eq!(editor.get(FIXTURE_MARK), Some("synthetic"));
+
+            // An unrelated late key, absent from the menu's launch snapshot.
+            editor.set("ExternalPreference(string)", "created-after-launch");
+            editor.save().unwrap();
+
+            let mut settings = MenuSettings::load(&CampaignProgress::load(&profile).unwrap());
+            let mut page = crate::pause_menu::PauseMenu::sound(&settings);
+            let row = page.slider_rows.iter_mut().find(|row| row.id == "masterVolume").unwrap();
+            row.value = 0.75;
+            assert_eq!(CampaignProgress::load(&profile).unwrap().get(KEY_MASTER_VOLUME), Some("0.25"));
+
+            // The persistence portion of Scene::apply_pause_sound_settings,
+            // with real Pause Menu settings but no audio device or GUI.
+            crate::pause_menu::apply_sound_page(&page, &mut settings);
+            let mut latest = CampaignProgress::load(&profile).unwrap();
+            settings.save(&mut latest);
+            latest.save().unwrap();
+            assert_eq!(CampaignProgress::load(&profile).unwrap().get(KEY_MASTER_VOLUME), Some("0.75"));
+        }
+
+        #[test]
+        fn victory_after_wait_keeps_child_applied_sound_and_unrelated_keys() {
+            let fixture = ProfileFixture::new();
+            let path = fixture.path();
+            std::fs::write(&path, concat!(
+                "VictoryFixtureMarker=synthetic\n",
+                "MasterVolume=0.25\n",
+                "LEVEL_STATUS7=IN_PROGRESS\n",
+                "LEVEL_ATTEMPTS7=2\n",
+                "SECRET_LEVEL_STATUS1(string)=IN_PROGRESS\n",
+                "UserFlag=keep\n",
+            )).unwrap();
+            let mut parent = CampaignProgress::load(&path).unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "menu::tests::victory_after_child::pause_apply_test_child", "--ignored", "--nocapture"])
+                .env(PROFILE_ENV, &fixture.0)
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "child test: {}\n{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+            assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+            let mut expected = CampaignProgress::load(&path).unwrap();
+            assert_eq!(expected.get(KEY_MASTER_VOLUME), Some("0.75"));
+            assert_eq!(expected.get("ExternalPreference(string)"), Some("created-after-launch"));
+            assert_eq!(parent.get(KEY_MASTER_VOLUME), Some("0.25"));
+            assert_eq!(parent.get("ExternalPreference(string)"), None);
+
+            let level = CampaignLevel::new(LevelType::Level, 7);
+            assert_eq!(save_victory_progress(&mut parent, &level).unwrap(), 3);
+            let saved = CampaignProgress::load(&path).unwrap();
+            assert_eq!(saved.get(KEY_MASTER_VOLUME), Some("0.75"), "confirmed child Apply must survive victory");
+            assert_eq!(saved.get("ExternalPreference(string)"), Some("created-after-launch"));
+            assert_eq!(saved.get("UserFlag"), Some("keep"));
+            assert_eq!(saved.get("SECRET_LEVEL_STATUS1(string)"), Some("IN_PROGRESS"));
+            expected.set("LEVEL_STATUS7", "COMPLETED");
+            expected.set("LEVEL_ATTEMPTS7", "3");
+            expected.set("LevelNumber", "8");
+            assert_eq!(saved.to_properties(), expected.to_properties());
+            assert_eq!(parent.to_properties(), expected.to_properties());
+            assert_eq!(MenuSettings::load(&parent).master_volume, 0.75);
+        }
+
+        #[test]
+        fn victory_read_error_leaves_cached_progress_unchanged() {
+            let fixture = ProfileFixture::new();
+            let path = fixture.path();
+            std::fs::write(&path, "MasterVolume=0.25\nLEVEL_ATTEMPTS7=2\n").unwrap();
+            let mut parent = CampaignProgress::load(&path).unwrap();
+            let before = parent.to_properties();
+            // Existing but unreadable as a regular file even in privileged tests.
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let guarded = path.join("sentinel");
+            std::fs::write(&guarded, "retain").unwrap();
+            assert!(save_victory_progress(&mut parent, &CampaignLevel::new(LevelType::Level, 7)).is_err());
+            assert_eq!(parent.to_properties(), before);
+            assert_eq!(std::fs::read_to_string(guarded).unwrap(), "retain");
+        }
+
+        #[test]
+        fn victory_with_missing_profile_creates_only_victory_fields() {
+            let fixture = ProfileFixture::new();
+            let path = fixture.path();
+            let mut parent = CampaignProgress::new(&path);
+            parent.set(KEY_MASTER_VOLUME, "0.25");
+            assert!(!path.exists());
+            assert_eq!(save_victory_progress(&mut parent, &CampaignLevel::new(LevelType::Level, 7)).unwrap(), 1);
+            let persisted = "LEVEL_ATTEMPTS7=1\nLEVEL_STATUS7=COMPLETED\nLevelNumber=8\n";
+            assert_eq!(std::fs::read_to_string(path).unwrap(), persisted);
+            assert_eq!(parent.to_properties(), persisted);
+        }
     }
 
     /// Экран `myPetDungeon` с заблокированными строками mpd2..mpd6 —
