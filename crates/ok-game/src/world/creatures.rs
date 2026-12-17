@@ -1917,11 +1917,13 @@ impl World {
                 recorded_state: None,
                 state_started_at: 0.0,
                 // CreaturesController: голод только при hungerFill > 0, отсчёт с момента появления
-                hunger: (def.attributes.hunger_fill > 0).then(|| super::CreatureHunger::new(0.0, 0)),
+                hunger: (def.attributes.hunger_fill > 0)
+                    .then(|| super::CreatureHunger::new(self.game_time, 0)),
                 hunger_fill: attrs.hunger_fill,
                 eat_work: None,
-                // CreaturesController: сон только при timeSleep > 0, без кровати
-                sleep: (def.attributes.time_sleep > 0).then(|| super::CreatureSleep::new(0.0)),
+                // CreaturesController: бодрствование отсчитывается с момента появления.
+                sleep: (def.attributes.time_sleep > 0)
+                    .then(|| super::CreatureSleep::new(self.game_time)),
                 lair_work: None,
                 pay: attrs.pay,
                 creature_pay: None,
@@ -3661,6 +3663,121 @@ mod tests {
         };
         let world = World::new(&kwd, &[OWNER]).expect("world");
         (kwd, world)
+    }
+
+    /// Общая с SpawnClockParityTest трасса: для каждого случая создаём новое существо.
+    #[test]
+    fn hunger_clock_starts_at_spawn() {
+        use ok_assets::kwd::creatures::CreatureAttributes;
+
+        let trace = include_str!("../../tests/fixtures/spawn_clock.trace");
+        let mut cases = 0;
+        let mut before_boundary = false;
+        let mut at_boundary = false;
+        for line in trace.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
+            cases += 1;
+            let fields: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(fields.len(), 5, "{line}");
+            let spawn: f64 = fields[0].parse().unwrap();
+            let fill: u8 = fields[1].parse().unwrap();
+            let now: f64 = fields[2].parse().unwrap();
+            let needed: i32 = fields[4].parse().unwrap();
+            // Keep both sides of the first meal boundary for the same fractional spawn.
+            if spawn == 30.25 && fill == 2 {
+                before_boundary |= now == 40.125 && needed == 0;
+                at_boundary |= now == 40.25 && needed == 2;
+            }
+            for kind in [SpawnKind::Place, SpawnKind::Entrance, SpawnKind::Conjure, SpawnKind::Drop] {
+                let (mut kwd, mut world) = fixture();
+                let def = Creature {
+                    creature_id: 1,
+                    attributes: CreatureAttributes {
+                        hp: 100,
+                        hunger_fill: fill,
+                        hunger_rate: 10.0,
+                        ..CreatureAttributes::default()
+                    },
+                    ..Creature::default()
+                };
+                kwd.creatures = Some([(1, def)].into());
+                world.game_time = spawn;
+                let id = world.spawn_creature(&kwd, 1, OWNER, [2.0, 2.0], 1, kind).unwrap();
+                assert_eq!(world.game_time, spawn, "{kind:?}: {line}");
+                world.game_time = now;
+                assert_eq!(world.is_hungry(&kwd, id, world.game_time), needed > 0, "{kind:?}: {line}");
+                let hunger = world.creature(id).unwrap().hunger;
+                if fields[3] == "-" {
+                    assert!(hunger.is_none(), "{kind:?}: {line}");
+                } else {
+                    let hunger = hunger.expect("CreatureHunger");
+                    let last: f64 = fields[3].parse().unwrap();
+                    assert_eq!(hunger.last_eat_time, last, "{kind:?}: {line}");
+                    assert_eq!(hunger.amount_needed, needed, "{kind:?}: {line}");
+                    assert_eq!(hunger.last_eat_attempt_time, f64::NEG_INFINITY);
+                }
+            }
+        }
+        assert_eq!(cases, 7, "spawn_clock.trace must contain seven scenarios");
+        assert!(before_boundary && at_boundary, "missing late-spawn hunger boundary cases");
+    }
+
+    /// Общая со SpawnSleepParityTest трасса: только появление и один такт сна.
+    #[test]
+    fn sleep_clock_starts_at_spawn() {
+        use ok_assets::kwd::creatures::CreatureAttributes;
+
+        let trace = include_str!("../../tests/fixtures/spawn_sleep.trace");
+        let mut cases = 0;
+        let mut before_boundary = false;
+        let mut at_boundary = false;
+        for line in trace.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
+            cases += 1;
+            let fields: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(fields.len(), 6, "{line}");
+            let spawn: f64 = fields[0].parse().unwrap();
+            let awake: u32 = fields[1].parse().unwrap();
+            let duration: u32 = fields[2].parse().unwrap();
+            let now: f64 = fields[3].parse().unwrap();
+            let debt: i32 = fields[5].parse().unwrap();
+            if spawn == 30.25 && awake == 10 && duration == 2 {
+                before_boundary |= now == 40.125 && debt == 0;
+                at_boundary |= now == 40.25 && debt == 60;
+            }
+            for kind in [SpawnKind::Place, SpawnKind::Entrance, SpawnKind::Conjure, SpawnKind::Drop] {
+                let (mut kwd, mut world) = fixture();
+                let def = Creature {
+                    creature_id: 1,
+                    attributes: CreatureAttributes {
+                        hp: 100,
+                        time_awake: awake,
+                        time_sleep: duration,
+                        ..CreatureAttributes::default()
+                    },
+                    ..Creature::default()
+                };
+                kwd.creatures = Some([(1, def)].into());
+                world.game_time = spawn;
+                let id = world.spawn_creature(&kwd, 1, OWNER, [2.0, 2.0], 1, kind).unwrap();
+                world.game_time = now;
+                world.tick_sleep(&kwd, now);
+                let sleep = world.creature(id).unwrap().sleep;
+                if fields[4] == "-" {
+                    assert!(sleep.is_none(), "{kind:?}: {line}");
+                } else {
+                    let sleep = sleep.expect("CreatureSleep");
+                    // При CONJURE до приземления такт сна пропускается.
+                    let falling = kind == SpawnKind::Conjure;
+                    let last: f64 = fields[4].parse().unwrap();
+                    assert_eq!(sleep.sleep_need, if falling { 0 } else { debt }, "{kind:?}: {line}");
+                    assert_eq!(sleep.last_sleep_time, if falling { spawn } else { last }, "{kind:?}: {line}");
+                    assert_eq!(sleep.sleep_start_time, 0.0, "{kind:?}: {line}");
+                    assert_eq!(sleep.last_sleep_attempt_time, f64::NEG_INFINITY);
+                    assert!(sleep.lair.is_none(), "{kind:?}: {line}");
+                }
+            }
+        }
+        assert_eq!(cases, 8, "spawn_sleep.trace must contain eight scenarios");
+        assert!(before_boundary && at_boundary, "missing late-spawn fatigue boundary cases");
     }
 
     /// C15: сброс из руки начинает `CreatureFall(DROPPED)` с высоты

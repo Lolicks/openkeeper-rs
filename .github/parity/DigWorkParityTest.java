@@ -14,6 +14,8 @@ import org.junit.jupiter.api.Test;
 import toniarts.openkeeper.game.component.CreatureComponent;
 import toniarts.openkeeper.game.component.Gold;
 import toniarts.openkeeper.game.component.Navigation;
+import toniarts.openkeeper.game.component.ObjectComponent;
+import toniarts.openkeeper.game.component.Placeable;
 import toniarts.openkeeper.game.component.Position;
 import toniarts.openkeeper.game.component.TaskComponent;
 import toniarts.openkeeper.game.controller.CreaturesController;
@@ -22,11 +24,16 @@ import toniarts.openkeeper.game.controller.IGameController;
 import toniarts.openkeeper.game.controller.IGameTimer;
 import toniarts.openkeeper.game.controller.IGameWorldController;
 import toniarts.openkeeper.game.controller.ILevelInfo;
+import toniarts.openkeeper.game.controller.IMapController;
 import toniarts.openkeeper.game.controller.IPlayerController;
 import toniarts.openkeeper.game.controller.MapController;
 import toniarts.openkeeper.game.controller.ObjectsController;
 import toniarts.openkeeper.game.controller.creature.CreatureController;
+import toniarts.openkeeper.game.controller.object.ObjectController;
 import toniarts.openkeeper.game.controller.player.PlayerGoldControl;
+import toniarts.openkeeper.game.controller.room.AbstractRoomController.ObjectType;
+import toniarts.openkeeper.game.controller.room.IRoomController;
+import toniarts.openkeeper.game.controller.room.storage.IRoomObjectControl;
 import toniarts.openkeeper.game.data.Keeper;
 import toniarts.openkeeper.game.event.GameEventService;
 import toniarts.openkeeper.game.logic.MovementSystem;
@@ -34,6 +41,7 @@ import toniarts.openkeeper.game.logic.PositionSystem;
 import toniarts.openkeeper.game.navigation.NavigationService;
 import toniarts.openkeeper.game.task.TaskManager;
 import toniarts.openkeeper.game.task.TaskType;
+import toniarts.openkeeper.game.task.worker.FetchObjectTask;
 import toniarts.openkeeper.tools.convert.map.Terrain.TerrainFlag;
 import toniarts.openkeeper.tools.convert.map.Variable.MiscVariable;
 import toniarts.openkeeper.tools.convert.map.Variable.MiscVariable.MiscType;
@@ -62,8 +70,116 @@ class DigWorkParityTest {
         assertEquals(List.of(), differences, "Dig work trace mismatches (Java transitions)");
     }
 
-    private static String replay(String[] fields) throws Exception {
-        var gameMap = map(fields[1]);
+    @Test
+    void matchesFetchObjectPickupPriority() throws Exception {
+        var pairClass = Class.forName("toniarts.openkeeper.game.task.TaskManager$TaskWorkerPriority");
+        var pairConstructor = pairClass.getDeclaredConstructor(
+                toniarts.openkeeper.game.task.Task.class,
+                toniarts.openkeeper.game.controller.creature.ICreatureController.class,
+                int.class, java.util.function.Consumer.class);
+        pairConstructor.setAccessible(true);
+        var comparatorClass = Class.forName("toniarts.openkeeper.game.task.TaskWorkerPriorityComparator");
+        var comparatorConstructor = comparatorClass.getDeclaredConstructor();
+        comparatorConstructor.setAccessible(true);
+        var comparator = comparatorConstructor.newInstance();
+        var compare = comparatorClass.getDeclaredMethod("compare", pairClass, pairClass);
+        compare.setAccessible(true);
+
+        int cases = 0;
+        var start = new Point(6, 5);
+        for (String line : Files.readAllLines(Path.of(System.getenv("OPENKEEPER_DIG_WORK_TRACE")))) {
+            if (!line.startsWith("# pickup|")) continue;
+            cases++;
+            var fields = line.substring("# pickup|".length()).split("\\|");
+            assertEquals(6, fields.length, line);
+            var data = new DefaultEntityData();
+            var near = fetchObject(data, new Point(5, 5), Short.parseShort(fields[1]));
+            var far = fetchObject(data, new Point(3, 5), Short.parseShort(fields[2]));
+            int nearPoints = WorldUtils.calculateDistance(start, near.getTaskLocation()) + near.getPriority();
+            int farPoints = WorldUtils.calculateDistance(start, far.getTaskLocation()) + far.getPriority();
+            assertEquals(Integer.parseInt(fields[3]), nearPoints, fields[0]);
+            assertEquals(Integer.parseInt(fields[4]), farPoints, fields[0]);
+            var nearPair = pairConstructor.newInstance(near, null, nearPoints, null);
+            var farPair = pairConstructor.newInstance(far, null, farPoints, null);
+            int order = (int) compare.invoke(comparator, nearPair, farPair);
+            assertEquals(fields[5], order < 0 ? "near" : order > 0 ? "far" : "tie", fields[0]);
+        }
+        assertEquals(4, cases, "shared pickup priority scenarios");
+    }
+
+    private static FetchObjectTask fetchObject(DefaultEntityData data, Point tile, short priority) {
+        var entity = data.createEntity();
+        data.setComponent(entity, new Position(0, WorldUtils.pointToVector3f(tile)));
+        var definition = new GameObject();
+        definition.setPickUpPriority(priority);
+        var object = new ObjectController(entity, data, definition, null, null, null, HZ);
+        return new FetchObjectTask(null, null, null, object, OWNER);
+    }
+
+    @Test
+    void matchesFetchObjectReachability() throws Exception {
+        int cases = 0;
+        for (String line : Files.readAllLines(Path.of(System.getenv("OPENKEEPER_DIG_WORK_TRACE")))) {
+            if (!line.startsWith("# fetch-path|")) continue;
+            cases++;
+            var fields = line.substring("# fetch-path|".length()).split("\\|");
+            assertEquals(5, fields.length, line);
+            int wall = Integer.parseInt(fields[1]);
+            String row = ".".repeat(wall) + "#" + ".".repeat(11 - wall);
+            var scene = scene(String.join("/", java.util.Collections.nCopies(8, row)), "6,5,0");
+            try {
+                var worker = scene.imps.getFirst();
+                assertEquals(new Point(6, 5), worker.getCreatureCoordinates(), line);
+                for (int i = 2; i <= 3; i++) {
+                    var crate = looseCrate(scene, new Point(Integer.parseInt(fields[i]), 5));
+                    assertEquals(true, crate.isValid(worker), line);
+                    scene.tasks.addTask(OWNER, crate);
+                }
+                var feedback = new ArrayList<Boolean>();
+                scene.tasks.addToUnemployedWorkerQueue(worker, feedback::add);
+                scene.tasks.processUnemployedWorkerQueue();
+                var assigned = worker.getAssignedTask();
+                assertEquals(List.of(!fields[4].equals("-")), feedback, line);
+                if (assigned != null) assertEquals(TaskType.FETCH_OBJECT, assigned.getTaskType(), line);
+                assertEquals(fields[4], assigned == null ? "-" : Integer.toString(assigned.getTaskLocation().x), line);
+            } finally {
+                scene.tasks.stop();
+                scene.positions.stop();
+            }
+        }
+        assertEquals(7, cases, "shared fetch path scenarios");
+    }
+
+    // A free storage slot is a precondition. Navigation and assignment run in the Java engine.
+    private static FetchObjectTask looseCrate(Scene scene, Point tile) {
+        scene.map.getMapData().getTile(tile).setOwnerId(OWNER);
+        var capacity = proxy(IRoomObjectControl.class, (p, m, a) -> switch (m.getName()) {
+            case "isFullCapacity" -> false;
+            default -> throw new AssertionError(m.getName());
+        });
+        var room = proxy(IRoomController.class, (p, m, a) -> switch (m.getName()) {
+            case "getObjectControl" -> capacity;
+            default -> throw new AssertionError(m.getName());
+        });
+        var map = proxy(IMapController.class, (p, m, a) -> switch (m.getName()) {
+            case "getMapData" -> scene.map.getMapData();
+            case "getRoomsByFunction" -> List.of(room);
+            default -> throw new AssertionError(m.getName());
+        });
+        var entity = scene.data.createEntity();
+        scene.data.setComponents(entity, new Position(0, WorldUtils.pointToVector3f(tile)),
+                new ObjectComponent((short) 40, ObjectType.CRATE), new Placeable());
+        var definition = new GameObject();
+        definition.setPickUpPriority((short) 25);
+        var object = new ObjectController(entity, scene.data, definition, null, map, null, HZ);
+        return new FetchObjectTask(scene.tasks, scene.navigation, map, object, OWNER);
+    }
+
+    private record Scene(MapController map, DefaultEntityData data, PositionSystem positions,
+            NavigationService navigation, TaskManager tasks, List<CreatureController> imps, double[] time) {}
+
+    private static Scene scene(String layout, String workers) throws Exception {
+        var gameMap = map(layout);
         var terrains = Map.of(
                 (short) 1, terrain(1, 20, 0, TerrainFlag.SOLID, TerrainFlag.IMPENETRABLE),
                 (short) 2, terrain(2, 20, 0),
@@ -72,7 +188,7 @@ class DigWorkParityTest {
                 (short) 5, terrain(5, 10, 1, TerrainFlag.SOLID, TerrainFlag.TAGGABLE, TerrainFlag.IMPENETRABLE));
         var definition = imp();
         var placements = new ArrayList<Thing.KeeperCreature>();
-        for (var spec : fields[2].split(";")) {
+        for (var spec : workers.split(";")) {
             var start = spec.split(",");
             var placement = new Thing.KeeperCreature();
             placement.setPosX(Integer.parseInt(start[0]));
@@ -150,6 +266,18 @@ class DigWorkParityTest {
                 new CreatureController(id, data, definition, navigation, tasks, timer, settings,
                         creatures, positions, map, level, objects, null, events)).toList();
         assertEquals(placements.size(), imps.size());
+        return new Scene(map, data, positions, navigation, tasks, imps, time);
+    }
+
+    private static String replay(String[] fields) throws Exception {
+        var scene = scene(fields[1], fields[2]);
+        var map = scene.map;
+        var data = scene.data;
+        var positions = scene.positions;
+        var navigation = scene.navigation;
+        var tasks = scene.tasks;
+        var imps = scene.imps;
+        var time = scene.time;
 
         ((Random) Utils.getRandom()).setSeed(14L);
         var movement = new MovementSystem(data, map);

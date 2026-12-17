@@ -1,0 +1,17 @@
+# Synthetic little-endian KWD fixtures. Each row gives: block, byte offset,
+# then decimal octets. Unspecified bytes are zero. No installed data.
+# LEVEL (56 + 25603 + 8 + 3*72): old layout, checkThree=222, three paths.
+level 0 220 0 0 0 4 0 0 0 27 101 0 0 221 0 0 0 28 0 0 0 3
+level 48 223 0 0 0 3 100
+level 25659 222 0 0 0 216
+# MAP "map.kld", empty GLOBALS "base.kwd" (no implicit effects), THINGS "doors.kld".
+level 25667 100 0 0 0 0 0 0 0 109 97 112 46 107 108 100
+level 25739 0 0 0 0 0 0 0 0 98 97 115 101 46 107 119 100
+level 25811 190 0 0 0 0 0 0 0 100 111 111 114 115 46 107 108 100
+# MAP (36 + 4): one tile.
+map 0 100 0 0 0 4 0 0 0 40 0 0 0 101 0 0 0 8 0 0 0 1 0 0 0 1
+map 28 102 0 0 0 4 0 0 0 7 8 1 0
+# THINGS (56 + 8 + 20): one blueprint door. Write this section twice.
+door 0 190 0 0 0 4 0 0 0 84 0 0 0 191 0 0 0 28 0 0 0 1
+door 48 192 0 0 0 28 0 0 0 196 0 0 0 20
+door 76 3 0 4 5 2

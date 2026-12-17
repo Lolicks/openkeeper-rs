@@ -116,7 +116,7 @@ const FRONT_END_BACK: u32 = 0x30E;
 const AMBIENT_BED: u32 = 0x2EA;
 const AMBIENT_BED_2: u32 = 0x2EB;
 
-/// Запуск главного меню. Ошибки загрузки логируются, окно не открывается.
+/// Запуск главного меню. При ошибке запуска возвращаем причину вызывающему коду.
 ///
 /// `EventLoop` и окно создаются ровно один раз: winit на Windows не даёт
 /// пересоздать event loop в том же процессе. Выбранный уровень запускается
@@ -124,28 +124,41 @@ const AMBIENT_BED_2: u32 = 0x2EB;
 /// а после его выхода меню просто показывает дебрифинг / `start`, не
 /// закрывая и не пересоздавая окно.
 #[cfg(windows)]
-pub fn run(dk2_root: PathBuf) {
-    let assets = match MenuAssets::load(&dk2_root) {
-        Ok(assets) => assets,
-        Err(error) => {
-            log::error!("меню: ассеты не загружены: {error}");
-            eprintln!("Не удалось загрузить ассеты меню: {error}");
-            return;
-        }
-    };
-    let Some(mut app) = MenuApp::new(dk2_root, assets) else {
-        return;
-    };
+pub fn run(dk2_root: PathBuf) -> Result<(), String> {
+    let assets = MenuAssets::load(&dk2_root)
+        .map_err(|error| format!("Не удалось загрузить ассеты меню: {error}"))?;
+    let mut app = MenuApp::new(dk2_root, assets)?;
+    let event_loop = EventLoop::new().map_err(|error| format!("event loop: {error}"))?;
+    let result = event_loop.run_app(&mut app);
+    // Запрос выхода из resumed сам по себе не является ошибкой winit.
+    app.startup_result.and(result.map_err(|error| format!("run_app: {error}")))
+}
 
-    let event_loop = match EventLoop::new() {
-        Ok(event_loop) => event_loop,
-        Err(error) => {
-            log::error!("меню: event loop: {error}");
-            return;
+/// До готовности рендера не скрывать системный курсор и не запускать звук
+/// или вступительные ролики. Окно, созданное до отказа D3D9, здесь же отпускается.
+#[cfg(any(windows, test))]
+trait MenuStartup {
+    type Window;
+
+    fn init_renderer(&mut self, window: &Self::Window) -> Result<(), String>;
+    fn activate_window(&mut self, window: Self::Window);
+    fn start_media(&mut self);
+
+    fn resume_menu(
+        &mut self,
+        window: Result<Self::Window, String>,
+        exit: impl FnOnce(),
+    ) -> Result<(), String> {
+        let result = window.and_then(|window| {
+            self.init_renderer(&window)?;
+            self.activate_window(window);
+            self.start_media();
+            Ok(())
+        });
+        if result.is_err() {
+            exit();
         }
-    };
-    if let Err(error) = event_loop.run_app(&mut app) {
-        log::error!("меню: run_app: {error}");
+        result
     }
 }
 
@@ -461,6 +474,7 @@ fn cutscene_viewable(def: &CutsceneDef, progress: &CampaignProgress) -> bool {
 
 #[cfg(windows)]
 struct MenuApp {
+    startup_result: Result<(), String>,
     window: Option<Window>,
     renderer: Option<d3d9::Renderer>,
     doc: UiDocument,
@@ -546,18 +560,12 @@ struct PendingGame {
 
 #[cfg(windows)]
 impl MenuApp {
-    /// Собрать меню: разметка, ассеты и прогресс. `None` — ошибка разметки.
-    fn new(dk2_root: PathBuf, assets: MenuAssets) -> Option<MenuApp> {
-        let mut doc = match UiDocument::parse(MAIN_MENU_XML) {
-            Ok(doc) => doc,
-            Err(error) => {
-                log::error!("меню: MainMenu.xml: {error}");
-                return None;
-            }
-        };
+    /// Собрать меню: разметка, ассеты и прогресс.
+    fn new(dk2_root: PathBuf, assets: MenuAssets) -> Result<MenuApp, String> {
+        let mut doc = UiDocument::parse(MAIN_MENU_XML)
+            .map_err(|error| format!("MainMenu.xml: {error}"))?;
         if doc.screen("start").is_none() {
-            log::error!("меню: в MainMenu.xml нет экрана start");
-            return None;
+            return Err("в MainMenu.xml нет экрана start".into());
         }
         // Попап подтверждения не собирается `UiDocument` (это `<popup>`),
         // поэтому добавляем его синтетическим экраном с оригинальными текстами.
@@ -584,22 +592,10 @@ impl MenuApp {
             .map(|(_, font)| font.clone())
             .collect();
 
-        // Звук меню не критичен: без движка окно и ввод работают как раньше.
         let progress = load_progress();
         let settings = MenuSettings::load(&progress);
-        let audio = match AudioEngine::new(&dk2_root) {
-            Ok(audio) => {
-                // Громкости из openkeeper.properties (умолчания как в игре).
-                audio.set_volumes(settings.volumes());
-                Some(audio)
-            }
-            Err(error) => {
-                log::warn!("меню: звук недоступен: {error}");
-                None
-            }
-        };
-
-        Some(MenuApp {
+        Ok(MenuApp {
+            startup_result: Ok(()),
             window: None,
             renderer: None,
             doc,
@@ -633,7 +629,7 @@ impl MenuApp {
             loading_level: None,
             hud_creature_selection: std::collections::HashMap::new(),
             game: None,
-            audio,
+            audio: None,
             ambient: Vec::new(),
             cutscene: None,
             cutscene_last: Instant::now(),
@@ -646,37 +642,6 @@ impl MenuApp {
             map_selection: 0,
             debrief_level: None,
         })
-    }
-
-    fn init_renderer(&mut self) {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let Some(window) = &self.window else { return };
-        let size = window.inner_size();
-        let handle = match window.window_handle() {
-            Ok(handle) => handle,
-            Err(error) => {
-                log::error!("меню: нет дескриптора окна: {error}");
-                return;
-            }
-        };
-        let hwnd = match handle.as_raw() {
-            RawWindowHandle::Win32(w) => windows::Win32::Foundation::HWND(
-                w.hwnd.get() as *mut core::ffi::c_void,
-            ),
-            _ => {
-                log::error!("меню: платформа окна не Win32");
-                return;
-            }
-        };
-        match d3d9::Renderer::new(hwnd, size.width.max(1), size.height.max(1)) {
-            Ok(mut renderer) => {
-                renderer.set_hud_enabled(false);
-                log::warn!("D3D9 адаптер: {}", d3d9::adapter_info());
-                self.renderer = Some(renderer);
-            }
-            Err(error) => log::error!("меню: D3D9 init: {error}"),
-        }
-        window.request_redraw();
     }
 
     /// Голос FRONT_END на новый кликабельный пункт (`onStartHover`).
@@ -2011,44 +1976,72 @@ impl MenuApp {
 }
 
 #[cfg(windows)]
+impl MenuStartup for MenuApp {
+    type Window = Window;
+
+    fn init_renderer(&mut self, window: &Window) -> Result<(), String> {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let size = window.inner_size();
+        let handle = window
+            .window_handle()
+            .map_err(|error| format!("нет дескриптора окна: {error}"))?;
+        let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+            return Err("платформа окна не Win32".into());
+        };
+        let hwnd = windows::Win32::Foundation::HWND(raw.hwnd.get() as *mut core::ffi::c_void);
+        let mut renderer = d3d9::Renderer::new(hwnd, size.width.max(1), size.height.max(1))
+            .map_err(|error| format!("D3D9 init ({}x{}): {error}", size.width, size.height))?;
+        renderer.set_hud_enabled(false);
+        log::warn!("D3D9 адаптер: {}", d3d9::adapter_info());
+        self.renderer = Some(renderer);
+        Ok(())
+    }
+
+    fn activate_window(&mut self, window: Window) {
+        let use_cursors = self.settings.use_cursors;
+        window.set_cursor_visible(!use_cursors);
+        if use_cursors {
+            unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::ShowCursor;
+                while ShowCursor(false) >= 0 {}
+            }
+        }
+        let size = window.inner_size();
+        self.cursor = Some(PhysicalPosition::new(
+            size.width as f64 / 2.0,
+            size.height as f64 / 2.0,
+        ));
+        window.request_redraw();
+        self.window = Some(window);
+    }
+
+    fn start_media(&mut self) {
+        // Звук меню не критичен: без движка окно и ввод работают как раньше.
+        match AudioEngine::new(&self.dk2_root) {
+            Ok(audio) => {
+                audio.set_volumes(self.settings.volumes());
+                self.audio = Some(audio);
+            }
+            Err(error) => log::warn!("меню: звук недоступен: {error}"),
+        }
+        self.start_ambient();
+        self.start_intro();
+    }
+}
+
+#[cfg(windows)]
 impl ApplicationHandler for MenuApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if self.window.is_some() || self.startup_result.is_err() {
             return;
         }
         let attrs = Window::default_attributes()
             .with_title("OpenKeeper-rs — меню")
             .with_inner_size(winit::dpi::LogicalSize::new(1024.0, 768.0));
-        match event_loop.create_window(attrs) {
-            Ok(window) => {
-                // `MainMenuState`: системный курсор виден всегда; при
-                // `USE_CURSORS` поверх рисуется курсор DK2.
-                let use_cursors = self.settings.use_cursors;
-                window.set_cursor_visible(!use_cursors);
-                #[cfg(windows)]
-                if use_cursors {
-                    unsafe {
-                        use windows::Win32::UI::WindowsAndMessaging::ShowCursor;
-                        while ShowCursor(false) >= 0 {}
-                    }
-                }
-                let size = window.inner_size();
-                self.cursor = Some(PhysicalPosition::new(
-                    size.width as f64 / 2.0,
-                    size.height as f64 / 2.0,
-                ));
-                self.window = Some(window);
-                self.init_renderer();
-                // Старт меню: фон фронтенда включает `FrontEndSounds.start`.
-                self.start_ambient();
-                // Порт `playIntro`: ролики идут до появления экрана start.
-                self.start_intro();
-            }
-            Err(error) => {
-                log::error!("меню: create_window: {error}");
-                event_loop.exit();
-            }
-        }
+        let window = event_loop
+            .create_window(attrs)
+            .map_err(|error| format!("create_window: {error}"));
+        self.startup_result = self.resume_menu(window, || event_loop.exit());
     }
 
     fn window_event(
@@ -2057,6 +2050,9 @@ impl ApplicationHandler for MenuApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self.startup_result.is_err() {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => {
                 // Если игра ещё идёт — сначала убить дочерний процесс.
@@ -2147,6 +2143,9 @@ impl ApplicationHandler for MenuApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.startup_result.is_err() {
+            return;
+        }
         self.poll_game();
         self.update_loading();
         if self.game.is_some() {
@@ -3150,6 +3149,60 @@ fn highlight(commands: &mut [DrawCommand], label: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct StartupProbe {
+        events: Vec<&'static str>,
+        renderer_error: Option<String>,
+    }
+
+    impl MenuStartup for StartupProbe {
+        type Window = ();
+
+        fn init_renderer(&mut self, _: &()) -> Result<(), String> {
+            self.events.push("renderer");
+            self.renderer_error.take().map_or(Ok(()), Err)
+        }
+
+        fn activate_window(&mut self, _: ()) {
+            self.events.push("cursor");
+        }
+
+        fn start_media(&mut self) {
+            self.events.push("media");
+        }
+    }
+
+    #[test]
+    fn startup_renderer_failure_exits_before_cursor_or_media() {
+        let error = "D3D9 init: CreateDevice SW VP: 0x8876086A";
+        let mut app = StartupProbe {
+            renderer_error: Some(error.into()),
+            ..Default::default()
+        };
+        let mut exited = false;
+        let result = app.resume_menu(Ok(()), || exited = true);
+        assert_eq!(app.events, ["renderer"]);
+        assert!(exited);
+        assert_eq!(result.unwrap_err(), error);
+    }
+
+    #[test]
+    fn startup_window_failure_skips_renderer() {
+        let mut app = StartupProbe::default();
+        let mut exited = false;
+        let result = app.resume_menu(Err("create_window".into()), || exited = true);
+        assert!(app.events.is_empty());
+        assert!(exited);
+        assert_eq!(result.unwrap_err(), "create_window");
+    }
+
+    #[test]
+    fn startup_renderer_precedes_cursor_and_media() {
+        let mut app = StartupProbe::default();
+        app.resume_menu(Ok(()), || panic!("unexpected exit")).unwrap();
+        assert_eq!(app.events, ["renderer", "cursor", "media"]);
+    }
 
     fn temp_properties(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(

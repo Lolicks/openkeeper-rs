@@ -1,0 +1,32 @@
+# Synthetic little-endian KWD blocks: block, byte offset, decimal octets.
+# Unspecified bytes are zero. LEVEL (2 paths) -> map.kld and base.kwd.
+level 0 220 0 0 0 4 0 0 0 211 100 0 0 221 0 0 0 28 0 0 0 2
+level 48 223 0 0 0 3 100
+level 25659 222 0 0 0 144
+level 25667 100 0 0 0 0 0 0 0 109 97 112 46 107 108 100
+level 25739 0 0 0 0 0 0 0 0 98 97 115 101 46 107 119 100
+# MAP: one tile of bridge terrain 8.
+map 0 100 0 0 0 4 0 0 0 40 0 0 0 101 0 0 0 8 0 0 0 1 0 0 0 1
+map 28 102 0 0 0 4 0 0 0 8 1 1 0
+# TERRAIN 1: four 552-byte records. Flags, damage and id at +400, +404, +470.
+# ID 7: first WATER (damage 11), then first LAVA (22) under the same id.
+base 0 110 0 0 0 4 0 0 0 216 8 0 0 111 0 0 0 28 0 0 0 4
+base 48 112 0 0 0 160 8
+base 456 128 0 0 0 11
+base 526 7
+base 1008 0 1 0 0 22
+base 1078 7
+# ID 2: both flags but later in file order. ID 8: ROOM.
+base 1560 128 1 0 0 33
+base 1630 2
+base 2112 16
+base 2182 8
+# TERRAIN 2: latest ID 7 is SOLID (44); neither liquid should change.
+base 2264 110 0 0 0 4 0 0 0 96 2 0 0 111 0 0 0 28 0 0 0 1
+base 2312 112 0 0 0 40 2
+base 2720 1 0 0 0 44
+base 2790 7
+# ROOMS: room 1 on terrain 8, no PLACEABLE_ON_LAND flag.
+base 2872 120 0 0 0 4 0 0 0 87 4 0 0 121 0 0 0 28 0 0 0 1
+base 2920 122 0 0 0 31 4
+base 3842 1 0 8 1

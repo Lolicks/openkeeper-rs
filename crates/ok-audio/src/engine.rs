@@ -91,6 +91,26 @@ impl PcmStreamHandle {
     }
 }
 
+/// Элемент очереди ещё не принадлежит писателю: при гонке с тайм-аутом
+/// отправка в буферизованный канал может успеть до удаления получателя.
+struct PendingPcmStream(Option<PcmStreamHandle>);
+
+impl PendingPcmStream {
+    fn claim(mut self) -> Option<PcmStreamHandle> {
+        self.0.take()
+    }
+}
+
+impl Drop for PendingPcmStream {
+    fn drop(&mut self) {
+        if let Some(stream) = &self.0 {
+            // У брошенного ответа нет писателя; микшер освободит пустой
+            // голос на следующем блоке, как после обычного finish().
+            stream.finish();
+        }
+    }
+}
+
 enum Command {
     Play {
         category: Arc<str>,
@@ -132,7 +152,7 @@ enum Command {
     PcmStream {
         rate: u32,
         category: MixCategory,
-        reply: SyncSender<PcmStreamHandle>,
+        reply: SyncSender<PendingPcmStream>,
     },
     Stop(SoundHandle),
     /// Переместить звучащий голос (`SoundVoice.setPosition`).
@@ -310,23 +330,36 @@ impl AudioEngine {
     /// [`PcmStreamHandle::write`]. `category` — канал громкости; для звука
     /// роликов это `MixCategory::Movie`.
     pub fn play_pcm_stream(&self, rate: u32, category: MixCategory) -> PcmStreamHandle {
-        self.request_pcm_stream(rate, category)
-            .unwrap_or_else(|| PcmStreamHandle {
-                ring: PcmRing::new(rate, DEFAULT_RING_CAPACITY),
-                handle: SoundHandle::NONE,
-            })
+        self.prepare_pcm_stream(rate, category)()
     }
 
-    fn request_pcm_stream(&self, rate: u32, category: MixCategory) -> Option<PcmStreamHandle> {
+    /// Подготавливает однократный запрос без резервирования голоса. Микшер
+    /// проверит свободные слоты только в момент вызова возвращённой функции.
+    pub fn prepare_pcm_stream(
+        &self,
+        rate: u32,
+        category: MixCategory,
+    ) -> impl FnOnce() -> PcmStreamHandle + Send + Sync + 'static {
+        let tx = self.tx.clone();
+        move || {
+            Self::request_pcm_stream(&tx, rate, category)
+                .unwrap_or_else(|| PcmStreamHandle::detached(rate))
+        }
+    }
+
+    fn request_pcm_stream(
+        tx: &mpsc::Sender<Command>,
+        rate: u32,
+        category: MixCategory,
+    ) -> Option<PcmStreamHandle> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(Command::PcmStream {
-                rate,
-                category,
-                reply: reply_tx,
-            })
-            .ok()?;
-        reply_rx.recv_timeout(REPLY_TIMEOUT).ok()
+        tx.send(Command::PcmStream {
+            rate,
+            category,
+            reply: reply_tx,
+        })
+        .ok()?;
+        reply_rx.recv_timeout(REPLY_TIMEOUT).ok()?.claim()
     }
 
     /// Останавливает голос; устаревший handle игнорируется.
@@ -715,10 +748,7 @@ impl EngineState {
                     self.mixer.reserve()
                 };
                 let Some(slot) = handle else {
-                    let _ = reply.send(PcmStreamHandle {
-                        ring: PcmRing::new(rate, DEFAULT_RING_CAPACITY),
-                        handle: SoundHandle::NONE,
-                    });
+                    let _ = reply.send(PendingPcmStream(None));
                     return true;
                 };
                 let ring = PcmRing::new(rate, DEFAULT_RING_CAPACITY);
@@ -731,17 +761,16 @@ impl EngineState {
                     max_distance: 1.0,
                 };
                 if !self.mixer.set_voice(slot, voice) {
-                    let _ = reply.send(PcmStreamHandle {
-                        ring: PcmRing::new(rate, DEFAULT_RING_CAPACITY),
-                        handle: SoundHandle::NONE,
-                    });
+                    let _ = reply.send(PendingPcmStream(None));
                     return true;
                 }
-                self.active.push((slot, Arc::from("MOVIE_STREAM")));
-                let _ = reply.send(PcmStreamHandle {
-                    ring,
-                    handle: slot,
-                });
+                let stream = PcmStreamHandle { ring, handle: slot };
+                if reply.send(PendingPcmStream(Some(stream))).is_ok() {
+                    self.active.push((slot, Arc::from("MOVIE_STREAM")));
+                } else {
+                    // Запрос уже отменён: вернём слот до следующей команды.
+                    self.mixer.stop(slot);
+                }
             }
             Command::Move { handle, pos } => {
                 let _ = self.mixer.set_voice_position(handle, pos, self.listener);
@@ -957,4 +986,96 @@ fn qmixer_maximum_in_tiles(group_maximum: f32) -> f32 {
         QMIXER_MIN_MAX
     };
     maximum / 2.0
+}
+
+#[cfg(test)]
+mod pcm_handoff_tests {
+    use super::*;
+
+    fn state() -> EngineState {
+        EngineState::new(SoundBank::open(".").unwrap(), AudioBackend::disconnected())
+    }
+
+    #[test]
+    fn timed_out_pcm_request_returns_the_slot_before_the_next_command() {
+        let mut state = state();
+        for _ in 0..mixer::MAX_VOICES {
+            let (reply, rx) = mpsc::sync_channel(1);
+            assert!(matches!(
+                rx.recv_timeout(Duration::ZERO),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            drop(rx);
+            state.handle(Command::PcmStream {
+                rate: mixer::SAMPLE_RATE,
+                category: MixCategory::Movie,
+                reply,
+            });
+        }
+        assert_eq!(state.mixer.active_voices(), 0);
+        assert!(state.active.is_empty());
+        assert!(state.mixer.reserve().is_some());
+    }
+
+    #[test]
+    fn unclaimed_pcm_reply_releases_the_voice_after_mixing() {
+        let mut state = state();
+        let (reply, rx) = mpsc::sync_channel(1);
+        assert!(matches!(
+            rx.recv_timeout(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        // Между возвратом Timeout и drop(rx) отправка ещё может пройти.
+        state.handle(Command::PcmStream {
+            rate: mixer::SAMPLE_RATE,
+            category: MixCategory::Movie,
+            reply,
+        });
+        let slot = state.active[0].0;
+        assert!(state.mixer.is_active(slot));
+        drop(rx);
+        state.mixer.mix_frames(1);
+        state.prune_active();
+        assert!(!state.mixer.is_active(slot));
+        assert!(state.active.is_empty());
+        let next = state.mixer.reserve().unwrap();
+        assert_eq!(next.0, slot.0);
+        assert_ne!(next.1, slot.1);
+        assert!(!state.mixer.stop(slot));
+    }
+
+    #[test]
+    fn claimed_pcm_stream_survives_starvation_and_refusal_of_another_request() {
+        let mut state = state();
+        let mut request = || {
+            let (reply, rx) = mpsc::sync_channel(1);
+            state.handle(Command::PcmStream {
+                rate: mixer::SAMPLE_RATE,
+                category: MixCategory::Movie,
+                reply,
+            });
+            rx.try_recv().unwrap().claim()
+        };
+        let mut streams: Vec<_> = (0..mixer::MAX_VOICES)
+            .map(|_| request().unwrap())
+            .collect();
+        assert!(request().is_none());
+        assert_eq!(state.active.len(), mixer::MAX_VOICES);
+        assert_eq!(state.mixer.mix_frames(1), [0, 0]);
+        assert_eq!(state.mixer.active_voices(), mixer::MAX_VOICES);
+        let writer = streams[0].clone();
+        streams.remove(0);
+        writer.write(&[123, -456]);
+        writer.finish();
+        assert_eq!(state.mixer.mix_frames(1), [123, -456]);
+        state.prune_active();
+        assert!(!state.mixer.is_active(writer.handle()));
+        assert_eq!(state.active.len(), mixer::MAX_VOICES - 1);
+        for stream in streams {
+            stream.finish();
+        }
+        state.mixer.mix_frames(1);
+        state.prune_active();
+        assert!(state.active.is_empty());
+    }
 }

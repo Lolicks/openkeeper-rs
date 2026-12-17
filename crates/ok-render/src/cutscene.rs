@@ -162,6 +162,10 @@ pub struct CutscenePlayer {
     def: CutsceneDef,
     phase: Phase,
     movie: Option<TgqFile>,
+    /// До фазы фильма держим только команду открытия, не голос микшера.
+    movie_stream_opener: Option<Box<dyn FnOnce() -> PcmStreamHandle + Send + Sync>>,
+    /// Микшер отказал в запуске; по окончании заставки фильм завершается.
+    movie_stream_failed: bool,
     /// Речь реально запущена через [`AudioEngine::play_speech`].
     speech_started: bool,
     /// Внешний сигнал «речь закончилась».
@@ -178,6 +182,8 @@ pub struct CutscenePlayer {
     movie_stream: Option<PcmStreamHandle>,
     /// Индекс следующего аудиокадра TGQ, который ещё не в микшере.
     movie_stream_frame: usize,
+    /// Смещение в сэмплах L/R внутри частично записанного аудиокадра.
+    movie_stream_sample: usize,
 }
 
 impl CutscenePlayer {
@@ -196,6 +202,8 @@ impl CutscenePlayer {
             def,
             phase,
             movie: None,
+            movie_stream_opener: None,
+            movie_stream_failed: false,
             speech_started: false,
             speech_done: false,
             speech_elapsed: 0.0,
@@ -206,6 +214,7 @@ impl CutscenePlayer {
             frame_cache: None,
             movie_stream: None,
             movie_stream_frame: 0,
+            movie_stream_sample: 0,
         }
     }
 
@@ -227,7 +236,7 @@ impl CutscenePlayer {
         player
     }
 
-    /// Открывает аудиопоток ролика (`TgqPlayer.initAudio`): декодированные
+    /// Готовит открытие потока ролика (`TgqPlayer.initAudio`): декодированные
     /// аудиокадры TGQ подаются в микшер из [`Self::update`]. Частота потока —
     /// из заголовка дорожки (22050 Гц в DK2), категория — `Movie`. Без
     /// звукового движка ролик немой, как до этого порта.
@@ -245,7 +254,23 @@ impl CutscenePlayer {
         if rate == 0 {
             return;
         }
-        self.movie_stream = Some(audio.play_pcm_stream(rate, MixCategory::Movie));
+        self.schedule_movie_stream(audio.prepare_pcm_stream(rate, MixCategory::Movie));
+    }
+
+    fn schedule_movie_stream(
+        &mut self,
+        open: impl FnOnce() -> PcmStreamHandle + Send + Sync + 'static,
+    ) {
+        self.movie_stream_opener = Some(Box::new(open));
+    }
+
+    fn accept_movie_stream(&mut self, stream: PcmStreamHandle) {
+        if stream.handle().is_none() {
+            log::warn!("cutscene {}: не удалось открыть аудиопоток", self.def.click);
+            self.movie_stream_failed = true;
+        } else {
+            self.movie_stream = Some(stream);
+        }
     }
 
     /// Подводит аудиодорожку ролика к позиции воспроизведения: кладёт
@@ -261,8 +286,15 @@ impl CutscenePlayer {
             return;
         };
         while self.movie_stream_frame < movie.audio_frames.len() && !stream.is_full() {
-            let frame = &movie.audio_frames[self.movie_stream_frame];
-            stream.write(&frame.pcm_i16());
+            let pcm = movie.audio_frames[self.movie_stream_frame].pcm_i16();
+            let remaining = &pcm[self.movie_stream_sample..];
+            let written = stream.ring().write_available(remaining);
+            if written < remaining.len() {
+                // TgqPlayer.AudioPlayer.run: позиция растёт лишь на line.write().
+                self.movie_stream_sample += written;
+                return;
+            }
+            self.movie_stream_sample = 0;
             self.movie_stream_frame += 1;
         }
         if self.movie_stream_frame == movie.audio_frames.len() {
@@ -414,6 +446,15 @@ impl CutscenePlayer {
         self.frame_cache = None;
         if self.movie_duration() <= 0.0 {
             self.finish();
+            return;
+        }
+        // CutsceneState.playMovie запускает TgqPlayer только после речи.
+        if let Some(open) = self.movie_stream_opener.take() {
+            self.accept_movie_stream(open());
+        }
+        // TgqPlayer завершает MovieState, если не смог открыть аудиолинию.
+        if self.movie_stream_failed {
+            self.finish();
         } else {
             self.phase = Phase::Movie;
         }
@@ -422,6 +463,7 @@ impl CutscenePlayer {
     /// Конец катсцены: глушит аудиопоток ролика мгновенно (порт
     /// `TgqPlayer.stop`: `line.stop()` + `line.flush()`).
     fn finish(&mut self) {
+        self.movie_stream_opener = None;
         if let Some(stream) = &self.movie_stream {
             stream.stop();
         }
@@ -757,6 +799,83 @@ mod tests {
         file
     }
 
+    #[test]
+    fn tgq_opens_pcm_only_after_speech_and_reading_delay() {
+        use std::sync::mpsc::{channel, TryRecvError};
+        let mut player = CutscenePlayer::new(def(1, Some(149)));
+        player.movie = Some(TgqFile::parse(&synthetic_movie_bytes()).unwrap());
+        player.speech_started = true;
+        let (started, calls) = channel();
+        player.schedule_movie_stream(move || {
+            started.send(()).unwrap();
+            PcmStreamHandle::detached(22_050)
+        });
+        player.update(10.0);
+        assert_eq!(player.phase(), Phase::Speech);
+        assert_eq!(calls.try_recv(), Err(TryRecvError::Empty));
+
+        player.finish_speech();
+        player.update(READING_DELAY_SECONDS / 2.0);
+        assert_eq!(player.phase(), Phase::ReadingDelay);
+        assert_eq!(calls.try_recv(), Err(TryRecvError::Empty));
+        player.update(READING_DELAY_SECONDS / 2.0);
+        assert_eq!(calls.try_recv(), Ok(()));
+        // Подключение отклонено при старте фильма, а не до речи.
+        assert!(player.is_done());
+        assert_eq!(calls.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn tgq_skipped_or_missing_movie_does_not_reserve_pcm() {
+        for skip in [true, false] {
+            let mut player = CutscenePlayer::new(def(1, None));
+            if skip {
+                player.movie = Some(TgqFile::parse(&synthetic_movie_bytes()).unwrap());
+            }
+            player.schedule_movie_stream(|| panic!("unexpected PCM request"));
+            if skip {
+                player.skip();
+            }
+            player.update(READING_DELAY_SECONDS);
+            assert!(player.is_done());
+        }
+    }
+
+    #[test]
+    fn tgq_rejected_audio_voice_completes_after_reading_delay() {
+        let mut player = CutscenePlayer::new(def(1, None));
+        player.movie = Some(TgqFile::parse(&synthetic_movie_bytes()).unwrap());
+        assert!(player.movie_duration() > 0.0);
+        assert!(!player.movie.as_ref().unwrap().audio_frames.is_empty());
+
+        // AudioEngine возвращает такой же неподключённый поток при отказе
+        // микшера выделить голос; часы такого потока не могут идти.
+        let refused = PcmStreamHandle::detached(22_050);
+        assert!(refused.handle().is_none());
+        player.accept_movie_stream(refused.clone());
+
+        player.update(READING_DELAY_SECONDS / 2.0);
+        assert_eq!(player.phase(), Phase::ReadingDelay);
+        player.update(READING_DELAY_SECONDS / 2.0);
+        assert_eq!(player.phase(), Phase::Done);
+        player.update(1.0);
+        assert_eq!(player.phase(), Phase::Done);
+        assert!(refused.ring().buffered_samples().is_empty());
+    }
+
+    #[test]
+    fn tgq_without_audio_engine_still_uses_silent_video_fallback() {
+        let mut player = CutscenePlayer::new(def(1, None));
+        player.movie = Some(TgqFile::parse(&synthetic_movie_bytes()).unwrap());
+        player.open_movie_stream(None);
+
+        player.update(READING_DELAY_SECONDS);
+        assert_eq!(player.phase(), Phase::Movie);
+        assert_eq!(player.current_frame_index(), Some(0));
+        player.update(1.0);
+        assert!(player.is_done());
+    }
+
     /// Декодированные аудиокадры TGQ → ожидаемый PCM: кадр декодера ADPCM
     /// попадает в поток микшера байт в байт (порт `AudioPlayer.run`:
     /// `line.write(audioFrame.getPcm())`).
@@ -780,6 +899,54 @@ mod tests {
         assert!(stream.played_seconds() < 0.001);
         player.skip();
         assert!(stream.ring().buffered_samples().is_empty());
+    }
+
+    /// TgqPlayer.java:265–275: min(line.available(), buf.remaining()).
+    /// Из 788 × 28 стереопар 22 050 помещаются сразу, ещё 14 ждут чтения.
+    #[test]
+    fn tgq_partial_write_preserves_playback_order_and_clock() {
+        use ok_audio::mixer::{Mixer, Voice, VoiceSource, SAMPLE_RATE};
+
+        let mut movie = TgqFile::parse(&synthetic_movie_bytes()).unwrap();
+        let silence = movie.audio_frames[0].clone();
+        movie.audio_frames.resize(788, silence);
+        let tail: Vec<i16> = (1_i16..=28).flat_map(|n| [n, -n]).collect();
+        movie.audio_frames.last_mut().unwrap().pcm =
+            tail.iter().flat_map(|n| n.to_le_bytes()).collect();
+
+        // Частота устройства для сравнения без интерполяции.
+        let stream = PcmStreamHandle::detached(SAMPLE_RATE);
+        let mut mixer = Mixer::new(ok_audio::Volumes::new(1.0, 1.0, 1.0, 1.0));
+        let handle = mixer
+            .add(Voice {
+                source: VoiceSource::Stream(stream.ring().clone()),
+                gain: 1.0,
+                pan: 0.0,
+                category: MixCategory::Movie,
+                position: None,
+                max_distance: 1.0,
+            })
+            .unwrap();
+        let mut player = CutscenePlayer::new(def(1, None));
+        player.movie = Some(movie);
+        player.movie_stream = Some(stream.clone());
+        player.update(READING_DELAY_SECONDS);
+        player.update(0.0);
+        assert!(stream.is_full());
+        player.update(0.0); // повторная подача в полный буфер ничего не меняет
+
+        let first = mixer.mix_frames(22_050);
+        assert!(first[..787 * 56].iter().all(|&sample| sample == 0));
+        assert_eq!(&first[787 * 56..], &tail[..28]);
+        assert!(mixer.is_active(handle));
+        assert!(!stream.is_drained());
+
+        player.update(0.0);
+        assert_eq!(&mixer.mix_frames(14)[..], &tail[28..]);
+        assert_eq!(stream.ring().played_frames(), 788 * 28);
+        assert!(stream.is_drained());
+        player.update(0.0);
+        assert!(player.is_done());
     }
 
     /// Скип и завершение глушат поток мгновенно: буфер очищен, аудио-часы

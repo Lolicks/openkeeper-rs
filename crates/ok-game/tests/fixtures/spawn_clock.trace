@@ -1,0 +1,9 @@
+# Independent spawns; hungerRate = 10 seconds. Each case runs for all four spawn kinds.
+# spawnTime hungerFill observedTime lastEatTime(-=no component) amountNeeded
+0       2 0       0     0
+0       2 10      10    2
+30.25   2 30.25   30.25 0
+30.25   2 40.125  30.25 0
+30.25   2 40.25   40.25 2
+30.25   2 61.25   60.25 6
+30.25   0 61.25   -     0

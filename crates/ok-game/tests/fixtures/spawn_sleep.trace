@@ -1,0 +1,12 @@
+# One spawn and a single sleep-system update, 30 ticks/sec. No AI/physics updates.
+# spawn  timeAwake timeSleep now     lastSleepTime sleepNeed
+# Last two columns are for PLACE, ENTRANCE and ordinary-tile DROP.
+# CONJURE stays in flight without AI: if present, its clock stays at spawn, debt zero.
+0         10       2        0       0      0
+0         10       2        10      10     60
+30.25     10       2        30.25   30.25  0
+30.25     10       2        40.125  30.25  0
+30.25     10       2        40.25   40.25  60
+30.25     10       2        61.25   61.25  60
+30.25     10       0        61.25   -      0
+30.25     0        1        30.25   30.25  30

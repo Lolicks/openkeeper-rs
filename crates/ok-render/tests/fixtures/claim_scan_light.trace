@@ -1,0 +1,17 @@
+# Synthetic 1x1 tile. Real RGB 11/22/33, height 1.5; terrain 38 height 2.5.
+# Level CLAIM_SCAN_LIGHT_RED/GREEN/BLUE = 121/102/108. A missing source is "-".
+# name id flags-hex gold scan explored perceived gamma red green blue height yields
+hidden 7 10000000 0 lit 0 0 1 -
+explored 7 10000000 0 lit 1 1 1 11 22 33 1.5 0
+unlit-real 7 00000000 0 lit 0 1 1 121 41 43 2.5 0
+hidden-room 7 10000010 0 lit 0 1 1 121 41 43 2.5 0
+hidden-lava 7 10000100 0 lit 0 1 1 121 41 43 2.5 0
+no-placeholder 7 10000000 0 absent 0 1 1 -
+unlit-placeholder 7 10000000 0 dark 0 1 1 -
+visible-water 7 11000080 0 absent 0 1 1 121 41 43 1.5 1
+visible-lava 7 11000100 0 lit 0 1 0 121 102 108 1.5 1
+visible-unlit 7 01000000 0 lit 0 1 1 -
+visible-gold 7 11000000 7 lit 0 1 1 11 22 33 1.5 0
+hidden-gold 7 10000000 7 lit 0 1 1 121 41 43 2.5 0
+explored-id38 38 10000000 7 absent 1 0 1 121 41 43 1.5 0
+explored-unlit 7 00000000 0 lit 1 0 1 -

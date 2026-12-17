@@ -2007,28 +2007,79 @@ fn tile_light_visible(world: &ok_game::World, x: u16, y: u16) -> bool {
     world.is_explored(x, y) || world.is_perceived(x, y)
 }
 
+/// LightConstants.CLAIM_SCAN_LIGHT_INTENSITY: also scales G/B before
+/// normalization, independently of the final light intensity.
+const CLAIM_SCAN_LIGHT_INTENSITY: f32 = 0.4;
+
+/// MapViewController.getClaimScanLightColour. Java casts each level
+/// variable to int before scaling; Math.round breaks ties toward +∞.
+fn claim_scan_light_color(kwd: &KwdFile, gamma: bool) -> [f32; 3] {
+    let scale = if gamma { CLAIM_SCAN_LIGHT_INTENSITY } else { 1.0 };
+    let channel = |kind| misc_value(kwd, kind) as i32 as f32;
+    let scaled = |kind| (f64::from(channel(kind) * scale) + 0.5).floor() as f32 / 255.0;
+    [
+        channel(MiscType::ClaimScanLightRed) / 255.0,
+        scaled(MiscType::ClaimScanLightGreen),
+        scaled(MiscType::ClaimScanLightBlue),
+    ]
+}
+
+#[cfg(test)]
+mod claim_scan_tests;
+
 /// Источники, не зависящие от сущностей: terrain/slab/torch/portal.
 fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSource> {
+    // As for ROOM_AMBIENT_SCALE, the current renderer uses Java's gamma-on default.
+    collect_static_lights_with_gamma(world, kwd, true)
+}
+
+fn collect_static_lights_with_gamma(
+    world: &ok_game::World,
+    kwd: &KwdFile,
+    gamma: bool,
+) -> Vec<LightSource> {
+    use ok_game::world::fog::CLAIM_SCAN_TERRAIN_ID;
+
+    let Some(terrains) = kwd.terrain_tiles.as_ref() else {
+        return Vec::new();
+    };
     let mut sources = Vec::new();
     let room_by_coord = room_coordinate_index(world);
+    let scan_color = claim_scan_light_color(kwd, gamma);
+    let scan_terrain = terrains.get(&CLAIM_SCAN_TERRAIN_ID);
 
-    // handleTerrainLight: TERRAIN_LIGHT у обычных тайлов и у интерьера
-    // комнат (кроме Сердца Подземелья). Тайловые источники неисследованного
-    // и невоспринятого тайла не подставляются вовсе (`SceneLights.hiddenByFog`,
-    // 251-256). Claim scan (цвет по воспринятому тайлу) и ambient-карта
-    // тумана в fixed-function пути пока не перенесены (TODO).
+    // MapViewController.handleTerrainLight: classify rooms by the mesh,
+    // not by the real terrain hidden behind it. A perceived tile can be
+    // visible through fog without ever having been explored.
     for tile in &world.tiles {
-        let Some(terrain) = kwd
-            .terrain_tiles
-            .as_ref()
-            .and_then(|tiles| tiles.get(&tile.terrain_id))
-        else {
-            continue;
-        };
-        if !tile_light_visible(world, tile.x, tile.y) {
+        let explored = world.is_explored(tile.x, tile.y);
+        if !explored && !world.is_perceived(tile.x, tile.y) {
             continue;
         }
-        let is_room = terrain.has_flag(terrain_flag::ROOM);
+        let mesh = if explored {
+            terrains.get(&tile.terrain_id)
+        } else {
+            world.render_terrain(kwd, tile.x, tile.y)
+        };
+        let Some(mesh) = mesh else {
+            continue;
+        };
+        let is_room = mesh.has_flag(terrain_flag::ROOM);
+        let perceived_unexplored = !is_room && !explored;
+        let terrain = if perceived_unexplored {
+            let Some(real) = terrains.get(&tile.terrain_id) else {
+                continue;
+            };
+            if real.has_flag(terrain_flag::REVEAL_THROUGH_FOG_OF_WAR) {
+                real
+            } else if let Some(scan) = scan_terrain {
+                scan
+            } else {
+                continue;
+            }
+        } else {
+            mesh
+        };
         let mut intensity = TERRAIN_LIGHT_INTENSITY;
         if is_room {
             if !ROOM_LIGHTING_ENABLED {
@@ -2050,31 +2101,36 @@ fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
         if !terrain.has_flag(terrain_flag::TERRAIN_LIGHT) {
             continue;
         }
+        let claim_scan = terrain.terrain_id == CLAIM_SCAN_TERRAIN_ID
+            || (perceived_unexplored && terrain.gold_value == 0);
+        let color = if claim_scan {
+            intensity = CLAIM_SCAN_LIGHT_INTENSITY;
+            scan_color
+        } else {
+            terrain_light_color(terrain)
+        };
         let mut flags = 0;
         if terrain.has_flag(terrain_flag::WATER) || terrain.has_flag(terrain_flag::LAVA) {
             flags |= LIGHT_FLAG_YIELDS_TO_TORCHES;
         }
         sources.push(LightSource {
             position: [tile.x as f32, terrain.light_height, tile.y as f32],
-            color: terrain_light_color(terrain),
+            color,
             intensity,
             radius: TERRAIN_LIGHT_RADIUS_TILES,
             flags,
         });
     }
 
-    // handleSlabLight: собственный Light-блок террейна.
+    // MapViewController.handleTile: slab light follows the rendered mesh,
+    // not the actual terrain behind fog or the terrain-light override.
     for tile in &world.tiles {
-        let Some(terrain) = kwd
-            .terrain_tiles
-            .as_ref()
-            .and_then(|tiles| tiles.get(&tile.terrain_id))
-        else {
-            continue;
-        };
         if !tile_light_visible(world, tile.x, tile.y) {
             continue;
         }
+        let Some(terrain) = world.render_terrain(kwd, tile.x, tile.y) else {
+            continue;
+        };
         let light = terrain.slab_light;
         let Some(color) = thing_light_color(&light, tile.owner_id, true) else {
             continue;

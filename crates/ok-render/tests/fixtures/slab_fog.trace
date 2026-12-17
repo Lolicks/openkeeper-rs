@@ -1,0 +1,10 @@
+# Synthetic slab colours: real = 71/0/0, rock = 0/0/103, lit scan = 0/89/0.
+# name id flags-hex gold scan explored perceived owner red green blue (or -)
+hidden 7 00000004 0 lit 0 0 4 -
+neutral-rock 7 00000000 0 lit 0 1 2 0 0 103
+owned-scan 7 00000004 0 lit 0 1 4 0 89 0
+room-scan 7 00000010 0 lit 0 1 2 0 89 0
+dark-scan 7 00000004 0 dark 0 1 4 -
+missing-scan 7 00000004 0 absent 0 1 4 0 0 103
+visible 7 01000004 0 lit 0 1 4 71 0 0
+explored 7 00000004 0 lit 1 0 4 71 0 0
