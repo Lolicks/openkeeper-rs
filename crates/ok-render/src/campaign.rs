@@ -923,7 +923,7 @@ fn unescape_property(value: &str) -> String {
                 let hex: String = chars.by_ref().take(4).collect();
                 match u32::from_str_radix(&hex, 16)
                     .ok()
-                    .and_then(char::from_u32)
+                    .and_then(|unit| decode_property_code_unit(unit, &mut chars))
                 {
                     Some(decoded) => out.push(decoded),
                     None => {
@@ -936,6 +936,28 @@ fn unescape_property(value: &str) -> String {
         }
     }
     out
+}
+
+fn decode_property_code_unit(unit: u32, chars: &mut std::str::Chars<'_>) -> Option<char> {
+    if !(0xd800..=0xdbff).contains(&unit) {
+        return char::from_u32(unit);
+    }
+
+    // Java Properties writes supplementary scalar values as two UTF-16
+    // escapes. Consume the next escape only if it completes this pair.
+    let mut rest = chars.clone();
+    if rest.next() != Some('\\') || rest.next() != Some('u') {
+        return None;
+    }
+    let low = (0..4).try_fold(0, |unit, _| {
+        rest.next()?.to_digit(16).map(|digit| unit * 16 + digit)
+    })?;
+    if !(0xdc00..=0xdfff).contains(&low) {
+        return None;
+    }
+    let decoded = char::decode_utf16([unit as u16, low as u16]).next()?.ok()?;
+    *chars = rest;
+    Some(decoded)
 }
 
 /// Экранировать значение для Java Properties; не-ASCII — как `\uXXXX`.
@@ -1169,6 +1191,107 @@ mod tests {
         // Если в properties лежит ключ с вариацией, он читается.
         progress.set("MPD_LEVEL_STATUS1a", "IN_PROGRESS");
         assert_eq!(progress.level_status(&mpd), LevelStatus::InProgress);
+    }
+
+    // ASCII physical bytes exactly shared with the pinned Java reader probe.
+    const ESCAPED_SURROGATE_FIXTURE: &str = r"Label\:\=\uD83D\uDE80(string)=prefix\uD83D\uDE80-tail
+Casing(string)=\ud83d\udE80
+Bounds(string)=\uD800\uDC00+\uDBFF\uDFFF
+Two(string)=\uD83D\uDE80\uD834\uDD1E\u0041
+Continue(string)=\uD83D\
+    \uDE80
+Literal(string)=\\uD83D\\uDE80
+Dup\uD83D\uDE80(string)=old
+Dup\ud83d\ude80(string)=last
+B\u0041se(string)=old
+BAse(string)=new
+Calm\:\=Key(string)=\u00E9\=done\:
+";
+
+    #[test]
+    fn reads_well_formed_java_escaped_surrogate_pairs() {
+        let expected = [
+            ("Label:=🚀(string)", "prefix🚀-tail"),
+            ("Casing(string)", "🚀"),
+            ("Bounds(string)", "\u{10000}+\u{10ffff}"),
+            ("Two(string)", "🚀𝄞A"),
+            ("Continue(string)", "🚀"),
+            ("Literal(string)", r"\uD83D\uDE80"),
+            ("Dup🚀(string)", "last"),
+            ("BAse(string)", "new"),
+            ("Calm:=Key(string)", "é=done:"),
+        ];
+        let mut defects = Vec::new();
+        for (name, bytes) in [
+            ("surrogate-lf", ESCAPED_SURROGATE_FIXTURE.to_owned()),
+            ("surrogate-crlf", ESCAPED_SURROGATE_FIXTURE.replace('\n', "\r\n")),
+        ] {
+            let path = temp_path(name);
+            fs::write(&path, &bytes).unwrap();
+            let loaded = CampaignProgress::load(&path).unwrap();
+            for (key, value) in expected {
+                if loaded.get(key) != Some(value) {
+                    defects.push(format!("{name}: for {key:?}, expected {value:?}, found {:?}", loaded.get(key)));
+                }
+            }
+            if loaded.values.len() != expected.len() {
+                defects.push(format!("{name}: expected {} decoded entries, got {}", expected.len(), loaded.values.len()));
+            }
+            assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes(), "{name}: read is non-mutating");
+        }
+        assert!(defects.is_empty(), "{}", defects.join("\n"));
+    }
+
+    #[test]
+    fn broken_or_literal_surrogates_keep_existing_read_behavior() {
+        for (encoded, expected) in [
+            (r"\uD83D", r"\uD83D"),
+            (r"\uDE80", r"\uDE80"),
+            (r"\uDE80\uD83D", r"\uDE80\uD83D"),
+            (r"\uD83D\u0041", r"\uD83DA"),
+            (r"\uD83D\uDeZX", r"\uD83D\uDeZX"),
+            (r"\uD83D\\uDE80", r"\uD83D\uDE80"),
+            (r"\\uD83D\\uDE80", r"\uD83D\uDE80"),
+            (r"\uD83D-x\uDE80", r"\uD83D-x\uDE80"),
+        ] {
+            assert_eq!(unescape_property(encoded), expected, "{encoded}");
+        }
+    }
+
+
+    #[test]
+    fn rust_utf8_and_escaped_spelling_share_a_key_without_mixing_typed_and_bare() {
+        let bare = "Owner🚀=bare\n";
+        let raw = "Owner🚀(string)=raw\n";
+        let escaped = r"Owner\uD83D\uDE80(string)=escaped";
+        let mut defects = Vec::new();
+        for (name, input, expected) in [
+            ("escaped-last", format!("{bare}{raw}{escaped}\n"), "escaped"),
+            ("raw-last", format!("{bare}{escaped}\n{raw}"), "raw"),
+        ] {
+            // Rust deliberately reads raw UTF-8. The shared Java byte
+            // fixture is ASCII, not a claim that Java InputStream uses UTF-8.
+            let path = temp_path(name);
+            fs::write(&path, input).unwrap();
+            let loaded = CampaignProgress::load(&path).unwrap();
+            assert_eq!(loaded.get("Owner🚀"), Some("bare"));
+            let actual = loaded.get("Owner🚀(string)");
+            if actual != Some(expected) || loaded.values.len() != 2 {
+                defects.push(format!("{name}: expected {expected:?} and two keys, got {actual:?} in {:?}", loaded.values));
+            }
+        }
+
+        let path = temp_path("surrogate-existing-writer");
+        let mut written = CampaignProgress::new(&path);
+        written.set("Owner🚀(string)", "Ghost👻");
+        let unchanged_encoder = written.to_properties();
+        assert_eq!(unchanged_encoder, "Owner\\uD83D\\uDE80(string)=Ghost\\uD83D\\uDC7B\n");
+        fs::write(&path, &unchanged_encoder).unwrap();
+        let reloaded = CampaignProgress::load(&path).unwrap();
+        if reloaded.get("Owner🚀(string)") != Some("Ghost👻") {
+            defects.push(format!("existing writer emitted legal escapes but reader found {:?}", reloaded.values));
+        }
+        assert!(defects.is_empty(), "{}", defects.join("\n"));
     }
 
     #[test]
