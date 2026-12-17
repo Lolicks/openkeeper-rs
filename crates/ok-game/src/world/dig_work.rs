@@ -1605,6 +1605,7 @@ impl World {
         self.libraries
             .values()
             .any(|storage| storage.stored_objects().any(|stored| stored == object))
+            || (self.crate_components.contains_key(&object.0) && self.find_crate(object).is_some())
     }
 
     /// `FetchObjectTask.executeTask` (`creaturePicksUp`) и
@@ -3819,6 +3820,82 @@ mod tests {
             assert_eq!(stored.position, [1.0, super::super::FLOOR_HEIGHT, 1.0]);
         }
     }
+
+    #[test]
+    fn workshop_crate_leaves_generic_fetch_queue_after_delivery() {
+        use ok_assets::kwd::catalog::{object_flag, GameObject};
+
+        let mut kwd = crate_fetch_kwd();
+        kwd.objects = Some(
+            [(
+                40,
+                GameObject {
+                    object_id: 40,
+                    flags: object_flag::PLACEABLE,
+                    pick_up_priority: 10,
+                    ..GameObject::default()
+                },
+            )]
+            .into(),
+        );
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let worker = WorldCreatureId(0);
+        let dropped_tile = (5, 5);
+        let drop_position = center(dropped_tile);
+        let object = drop_crate(&mut world, drop_position[0], drop_position[1], PLAYER);
+        let mut rng = JavaRandom::new(9);
+
+        world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+        assert!(matches!(
+            world.creatures[worker.0].haul_work,
+            Some(HaulWork::FetchObject { object: assigned, phase: HaulPhase::Fetch, .. })
+                if assigned == object
+        ), "loose placeable crate starts a generic fetch");
+
+        world.creatures[worker.0].pose.position = drop_position;
+        world.creatures[worker.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
+        let Some(HaulWork::FetchObject {
+            object: carried,
+            storage: Some((room, stack_tile)),
+            phase: HaulPhase::Deliver,
+        }) = world.creatures[worker.0].haul_work else {
+            panic!("generic fetch should become delivery to an available workshop");
+        };
+        assert_eq!(carried, object);
+        assert!(world.crate_capacity(&kwd, room) > 1, "fixture leaves storage capacity after delivery");
+        world.creatures[worker.0].pose.position = center(stack_tile);
+        world.creatures[worker.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
+        assert!(world.creatures[worker.0].haul_work.is_none());
+        assert_eq!(
+            world.workshops[&room].crates.iter().map(|krate| krate.object).collect::<Vec<_>>(),
+            vec![object],
+        );
+
+        // Another idle pass may not pick up an item already accepted by its
+        // workshop, even though that workshop is not full.
+        world.creatures[worker.0].pose.position = center((6, 5));
+        world.creatures[worker.0].stop_navigation();
+        world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.3, &mut rng);
+        let reassignment = &world.creatures[worker.0].haul_work;
+        assert!(
+            reassignment.is_none(),
+            "stored Workshop crate {object:?} was requeued as a generic fetch: {reassignment:?}",
+        );
+
+        // Another loose crate on precisely the same floor tile is eligible.
+        // Storage belongs to the object ID, not the tile or the room.
+        let stack = center(stack_tile);
+        let released = drop_crate(&mut world, stack[0], stack[1], PLAYER);
+        world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.4, &mut rng);
+        assert!(matches!(
+            world.creatures[worker.0].haul_work,
+            Some(HaulWork::FetchObject { object, phase: HaulPhase::Fetch, .. })
+                if object == released
+        ), "a different loose crate on the stored crate's tile remains eligible");
+    }
+
 
     /// Паритет `isPlayerCapacityFull`: полная Мастерская — ящик не
     /// подбирается вовсе (задачи подбора нет).
