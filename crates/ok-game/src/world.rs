@@ -3267,7 +3267,7 @@ impl World {
             };
             if Self::apply_damage(rt, damage_per_tile + extra) {
                 // Комната захвачена
-                self.capture_room(kwd, room_index, player_id);
+                self.capture_room(kwd, room_index, player_id, self.game_time);
                 return;
             }
             current_health += rt.health;
@@ -3279,6 +3279,18 @@ impl World {
 
     /// Порт `changeRoomOwner`.
     pub fn change_room_owner(&mut self, kwd: &KwdFile, x: u16, y: u16, player_id: u8) {
+        self.change_room_owner_at(kwd, x, y, player_id, self.game_time);
+    }
+
+    /// The normal trigger pass acts before Java advances its shared timer.
+    pub(crate) fn change_room_owner_at(
+        &mut self,
+        kwd: &KwdFile,
+        x: u16,
+        y: u16,
+        player_id: u8,
+        captured_at: f64,
+    ) {
         let room_index = self.tile(x, y).and_then(|t| t.room_id);
         let Some(room_index) = room_index else {
             return;
@@ -3286,11 +3298,17 @@ impl World {
         if self.tile(x, y).map(|t| t.owner_id) == Some(player_id) {
             return;
         }
-        self.capture_room(kwd, room_index, player_id);
+        self.capture_room(kwd, room_index, player_id, captured_at);
     }
 
     /// Порт `captureRoom`.
-    fn capture_room(&mut self, kwd: &KwdFile, room_index: u32, player_id: u8) {
+    fn capture_room(
+        &mut self,
+        kwd: &KwdFile,
+        room_index: u32,
+        player_id: u8,
+        captured_at: f64,
+    ) {
         let Some(room) = self.rooms.get(room_index as usize).cloned() else {
             return;
         };
@@ -3307,6 +3325,7 @@ impl World {
             room.owner_id = player_id;
             room.health = room.max_health;
         }
+        self.restart_portal_after_capture(kwd, room_index, captured_at);
         self.notify_room_captured(room_index, player_id, owner);
         // `MapController.captureRoom`: `ROOM_CAPTURED` только новому
         // владельцу и только если это не прежний владелец/нейтрал.

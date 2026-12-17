@@ -765,12 +765,12 @@ pub struct TriggerControl {
 }
 
 /// Clocks for the ordinary trigger pass. Keep unrelated predicate semantics
-/// while aligning the two independently verified shared-clock consumers.
+/// while supplying the pre-controller phase to the verified consumers.
 #[derive(Clone, Copy)]
 struct TriggerPassClocks {
     legacy_observation: f64,
     level_time: f64,
-    create_creature_at: f64,
+    action_phase_time: f64,
 }
 
 impl TriggerControl {
@@ -931,7 +931,7 @@ impl TriggerControl {
                 NodeKind::Action { .. } => {
                     // Действие выполняется при обходе, независимо от условий.
                     self.do_action(
-                        child, state, snapshot, kwd, world, events, clocks.create_creature_at,
+                        child, state, snapshot, kwd, world, events, clocks.action_phase_time,
                     );
                     if self.nodes[self.trigger].is_repeatable() {
                         i += 1;
@@ -1718,11 +1718,12 @@ impl TriggerControl {
                 let x = i64::from(data_u32(&data, "posX")) - 1;
                 let y = i64::from(data_u32(&data, "posY")) - 1;
                 if let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) {
-                    world.change_room_owner(
+                    world.change_room_owner_at(
                         kwd,
                         x,
                         y,
                         data_u32(&data, "playerId") as u8,
+                        game_time,
                     );
                 }
             }
@@ -2390,13 +2391,13 @@ impl TriggerSystem {
         let clocks = TriggerPassClocks {
             legacy_observation: game_time,
             level_time: game_time,
-            create_creature_at: world.game_time(),
+            action_phase_time: world.game_time(),
         };
         self.tick_with_clocks(kwd, world, clocks, tpf);
     }
 
-    /// Give LEVEL_TIME and CREATE_CREATURE the shared pre-controller clock
-    /// only in the runtime scheduler. Named timers still advance independently.
+    /// Give LEVEL_TIME, CREATE_CREATURE, and capture actions the shared
+    /// pre-controller clock in the runtime scheduler. Named timers stay independent.
     pub(crate) fn tick_with_phase_time(
         &mut self,
         kwd: &KwdFile,
@@ -2408,7 +2409,7 @@ impl TriggerSystem {
         let clocks = TriggerPassClocks {
             legacy_observation,
             level_time: pre_controller_time,
-            create_creature_at: pre_controller_time,
+            action_phase_time: pre_controller_time,
         };
         self.tick_with_clocks(kwd, world, clocks, tpf);
     }
@@ -2460,13 +2461,11 @@ impl TriggerSystem {
         self.drain_breach_events(kwd, world, game_time.legacy_observation);
 
         let snapshot = TriggerSnapshot::capture(kwd, world, &self.hand_stats);
-        let state = &mut self.state;
-        let events = &mut self.events;
         // Порядок `GameController.processTick` (`GameController.java:305-311`):
         // уровень, затем Party, Creature, Object, Door, ActionPoint,
         // игроковые контролы (`PlayerTriggerLogicController` в списке последним).
         if let Some(level) = &mut self.level_control {
-            level.update(state, game_time, &snapshot, kwd, world, events);
+            level.update(&mut self.state, game_time, &snapshot, kwd, world, &mut self.events);
         }
         for kind in [
             TriggerInstanceKind::HeroParty,
@@ -2475,14 +2474,21 @@ impl TriggerSystem {
             TriggerInstanceKind::Door,
             TriggerInstanceKind::ActionPoint,
         ] {
+            if kind == TriggerInstanceKind::Creature {
+                // This phase sees additions from the Level and Party passes.
+                // Use the existing registration categories for tagged heroes.
+                if let Some(triggers) = kwd.triggers.as_ref() {
+                    self.load_creature_instance_controls(triggers, world, true, true);
+                }
+            }
             for control in &mut self.instance_controls {
                 if control.instance.is_some_and(|instance| instance.kind() == kind) {
-                    control.update(state, game_time, &snapshot, kwd, world, events);
+                    control.update(&mut self.state, game_time, &snapshot, kwd, world, &mut self.events);
                 }
             }
         }
         for control in &mut self.player_controls {
-            control.update(state, game_time, &snapshot, kwd, world, events);
+            control.update(&mut self.state, game_time, &snapshot, kwd, world, &mut self.events);
         }
     }
 
@@ -2594,13 +2600,12 @@ impl TriggerSystem {
         self.register_breach_callbacks(world);
     }
 
-    /// Создать контролы для всех экземпляров, загруженных из `Thing.*`.
-    /// `only_new` — пропускать уже привязанные экземпляры (динамический синк).
-    fn load_instance_controls(
+    fn load_creature_instance_controls(
         &mut self,
         triggers: &[Trigger],
         world: &World,
         only_new: bool,
+        actual_party_only: bool,
     ) {
         // `CreatureTriggerLogicController.initTriggers`
         // (`CreatureTriggerLogicController.java:52-81`): контролы создаются
@@ -2611,6 +2616,7 @@ impl TriggerSystem {
         // переупорядочивают регистрацию.
         let creatures: Vec<(WorldCreatureId, u8, i32, Option<u16>)> = world
             .creatures()
+            .filter(|(_, creature)| !actual_party_only || creature.party_id().is_some())
             .map(|(id, creature)| {
                 (
                     id,
@@ -2647,6 +2653,17 @@ impl TriggerSystem {
                 );
             }
         }
+    }
+
+    /// Создать контролы для всех экземпляров, загруженных из `Thing.*`.
+    /// `only_new` — пропускать уже привязанные экземпляры (динамический синк).
+    fn load_instance_controls(
+        &mut self,
+        triggers: &[Trigger],
+        world: &World,
+        only_new: bool,
+    ) {
+        self.load_creature_instance_controls(triggers, world, only_new, false);
         // `ObjectTriggerLogicController`: `Thing.Object.trigger_id`.
         for (id, trigger_id) in world.object_trigger_ids() {
             let instance = TriggerInstance::Object(id);
@@ -5386,6 +5403,351 @@ mod tests {
             system.tick(&kwd, &mut world, 0.0, 1.0);
         }
         assert_eq!(world.creatures().count(), before);
+    }
+
+    fn tagged_hero_thing(
+        trigger_id: u16,
+        initial_health: i32,
+        flags: u8,
+    ) -> ok_assets::kwd::things::GoodCreature {
+        use ok_assets::kwd::things::{CreatureThing, GoodCreature};
+
+        GoodCreature {
+            base: CreatureThing {
+                creature_id: 1,
+                level: 1,
+                initial_health,
+                trigger_id,
+                flags,
+                ..CreatureThing::default()
+            },
+            objective: objective::WAIT,
+            ..GoodCreature::default()
+        }
+    }
+
+    fn hero_trigger_birth_fixture(
+        triggers: Vec<Trigger>,
+        [level_trigger, party_trigger, ap_trigger]: [u16; 3],
+        member_trigger: u16,
+        member_health: i32,
+    ) -> KwdFile {
+        use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
+        use ok_assets::kwd::things::{thing_creature_flag, ActionPoint, HeroParty};
+
+        let mut kwd = level_kwd(triggers, level_trigger);
+        kwd.creatures = Some(
+            [(
+                1,
+                Creature {
+                    creature_id: 1,
+                    attributes: CreatureAttributes {
+                        hp: 100,
+                        speed: 1.0,
+                        ..CreatureAttributes::default()
+                    },
+                    ..Creature::default()
+                },
+            )]
+            .into(),
+        );
+        kwd.things = Some(vec![
+            Thing::ActionPoint(ActionPoint {
+                id: 2,
+                trigger_id: ap_trigger,
+                ..ActionPoint::default()
+            }),
+            Thing::HeroParty(HeroParty {
+                id: 3,
+                trigger_id: party_trigger,
+                hero_party_members: vec![tagged_hero_thing(
+                    member_trigger,
+                    member_health,
+                    thing_creature_flag::LEADER,
+                )],
+                ..HeroParty::default()
+            }),
+        ]);
+        kwd
+    }
+
+    fn spawn_test_hero_party_action(id: u16, next: u16) -> Trigger {
+        action(
+            id,
+            action_type::CREATE_HERO_PARTY,
+            next,
+            &[("partyId", 3), ("type", 0), ("actionPointId", 2)],
+        )
+    }
+
+    fn creature_created_flag(tag: u16, child: u16) -> [Trigger; 2] {
+        [
+            generic(tag, target_type::CREATURE_CREATED, None, 1, 0, child, &[]),
+            action(
+                child,
+                action_type::FLAG,
+                0,
+                &[("flagId", 32), ("flag", flag_action_type::EQUAL), ("value", 1)],
+            ),
+        ]
+    }
+
+    #[test]
+    fn tagged_hero_birth_waits_for_its_creature_phase_not_for_the_next_tick() {
+        for (source, slots, expected) in [
+            ("level", [1, 0, 0], [(true, 0), (true, 1), (true, 1)]),
+            ("party", [0, 1, 0], [(true, 0), (true, 1), (true, 1)]),
+            ("action point", [0, 0, 1], [(false, 0), (true, 0), (true, 1)]),
+        ] {
+            let mut triggers = vec![spawn_test_hero_party_action(1, 0)];
+            triggers.extend(creature_created_flag(7, 8));
+            let kwd = hero_trigger_birth_fixture(triggers, slots, 7, 100);
+            let mut world = build_world(&kwd, &[GOOD_PLAYER_ID as u8, 3]);
+            assert_eq!(world.creatures().count(), 0);
+            let mut system = TriggerSystem::new();
+            let mut trace = Vec::new();
+            for tick in 1..=3 {
+                system.tick(&kwd, &mut world, f64::from(tick) / 30.0, 1.0 / 30.0);
+                let (hero, creature) = world.creatures().next().expect("hero born on first tick");
+                assert!(creature.party_id().is_some());
+                assert_eq!(creature.trigger_id, Some(7));
+                assert_eq!(world.creatures().count(), 1);
+                let bound = system
+                    .instance_keys
+                    .get(&(TriggerInstanceKind::Creature, 7))
+                    .is_some_and(|&index| {
+                        system.instance_controls[index].instance == Some(TriggerInstance::Creature(hero))
+                    });
+                trace.push((bound, system.state().flag(32)));
+            }
+            assert_eq!(trace, expected, "{source} spawn relative to the Creature pass");
+        }
+    }
+
+    #[test]
+    fn tagged_hero_birth_rebinds_existing_control_without_replaying_its_root_action() {
+        let mut kwd = hero_trigger_birth_fixture(
+            vec![
+                generic(
+                    1,
+                    target_type::FLAG,
+                    Some(comparison_type::EQUAL_TO),
+                    1,
+                    0,
+                    2,
+                    &[("targetId", 40), ("flag", 1), ("value", 1)],
+                ),
+                spawn_test_hero_party_action(2, 0),
+                action(
+                    7,
+                    action_type::FLAG,
+                    8,
+                    &[("flagId", 31), ("flag", flag_action_type::PLUS), ("value", 1)],
+                ),
+                generic(
+                    8,
+                    target_type::CREATURE_HEALTH,
+                    Some(comparison_type::LESS_OR_EQUAL_TO),
+                    1,
+                    0,
+                    9,
+                    &[("value", 50)],
+                ),
+                action(
+                    9,
+                    action_type::FLAG,
+                    0,
+                    &[("flagId", 32), ("flag", flag_action_type::EQUAL), ("value", 1)],
+                ),
+            ],
+            [1, 0, 0],
+            7,
+            40,
+        );
+        kwd.things.as_mut().unwrap().insert(
+            0,
+            Thing::GoodCreature(tagged_hero_thing(7, 100, 0)),
+        );
+        let mut world = build_world(&kwd, &[GOOD_PLAYER_ID as u8, 3]);
+        let (old, placed) = world.creatures().next().expect("placed hero");
+        assert!(placed.party_id().is_none());
+        assert_eq!(world.creatures().count(), 1);
+        let mut system = TriggerSystem::new();
+        let key = (TriggerInstanceKind::Creature, 7);
+
+        system.tick(&kwd, &mut world, 1.0 / 30.0, 1.0 / 30.0);
+        let index = system.instance_keys[&key];
+        assert_eq!(
+            system.instance_controls[index].instance,
+            Some(TriggerInstance::Creature(old))
+        );
+        assert_eq!((system.state().flag(31), system.state().flag(32)), (1, 0));
+
+        // Only the external request changes. Tick two selects the Level
+        // branch; tick three executes its birth action.
+        system.state_mut().set_flag(40, 1);
+        system.tick(&kwd, &mut world, 2.0 / 30.0, 1.0 / 30.0);
+        assert_eq!(world.creatures().count(), 1);
+        system.tick(&kwd, &mut world, 3.0 / 30.0, 1.0 / 30.0);
+        let (new, spawned) = world
+            .creatures()
+            .find(|(_, creature)| creature.party_id().is_some())
+            .expect("new same-tag party hero");
+        assert_eq!(spawned.trigger_id, Some(7));
+        assert_eq!(spawned.health.expect("health").current, 40);
+        assert_ne!(old, new);
+        assert_eq!(system.instance_keys[&key], index);
+        assert_eq!(system.instance_controls.len(), 1);
+        assert_eq!(
+            system.instance_controls[index].instance,
+            Some(TriggerInstance::Creature(new))
+        );
+        assert_eq!((system.state().flag(31), system.state().flag(32)), (1, 0));
+
+        for tick in 4..=6 {
+            system.tick(&kwd, &mut world, f64::from(tick) / 30.0, 1.0 / 30.0);
+            assert_eq!((system.state().flag(31), system.state().flag(32)), (1, 1));
+            assert_eq!(
+                system.instance_controls[index].instance,
+                Some(TriggerInstance::Creature(new))
+            );
+        }
+    }
+
+    #[test]
+    fn untagged_party_and_plain_scripted_creatures_do_not_rebind_a_placed_hero() {
+        let mut triggers = vec![
+            spawn_test_hero_party_action(1, 2),
+            action(
+                2,
+                action_type::CREATE_CREATURE,
+                0,
+                &[
+                    ("creatureId", 1),
+                    ("playerId", GOOD_PLAYER_ID as u32),
+                    ("level", 1),
+                    ("posX", 0),
+                    ("posY", 0),
+                ],
+            ),
+        ];
+        triggers.extend(creature_created_flag(7, 8));
+        let mut kwd = hero_trigger_birth_fixture(triggers, [1, 0, 0], 0, 100);
+        kwd.things.as_mut().unwrap().insert(
+            0,
+            Thing::GoodCreature(tagged_hero_thing(7, 100, 0)),
+        );
+        let mut world = build_world(&kwd, &[GOOD_PLAYER_ID as u8, 3]);
+        let (old, _) = world.creatures().next().expect("placed hero");
+        let mut system = TriggerSystem::new();
+        for (tick, expected) in [(1, 0), (2, 1), (3, 1)] {
+            system.tick(&kwd, &mut world, f64::from(tick) / 30.0, 1.0 / 30.0);
+            let other: Vec<_> = world.creatures().filter(|(id, _)| *id != old).collect();
+            assert_eq!(other.len(), 2);
+            assert_eq!(
+                other.iter().filter(|(_, creature)| creature.party_id().is_some()).count(),
+                1
+            );
+            assert!(other.iter().all(|(_, creature)| {
+                creature.trigger_id.is_none() && creature.owner_id == GOOD_PLAYER_ID as u8
+            }));
+            assert_eq!(system.instance_controls.len(), 1);
+            assert_eq!(
+                system.instance_controls[0].instance,
+                Some(TriggerInstance::Creature(old))
+            );
+            assert_eq!(system.state().flag(32), expected);
+        }
+    }
+
+    // Guard the existing Rust category traversal, not Java HashMap or
+    // AddedEntities iteration. KWD raw ID 0 takes the existing standalone
+    // GOOD category even when the actor has a real Party instance.
+    #[test]
+    fn same_phase_party_births_keep_creature_registration_categories() {
+        use ok_assets::kwd::things::{thing_creature_flag, HeroParty};
+
+        for shared_tag in [false, true] {
+            let tag_for_party3 = if shared_tag { 7 } else { 9 };
+            let mut triggers = vec![
+                spawn_test_hero_party_action(1, 2),
+                action(
+                    2,
+                    action_type::CREATE_HERO_PARTY,
+                    0,
+                    &[("partyId", 0), ("type", 0), ("actionPointId", 2)],
+                ),
+            ];
+            let observed: &[(u16, u16)] = if shared_tag {
+                &[(7, 8)]
+            } else {
+                &[(7, 8), (9, 10)]
+            };
+            for &(tag, child) in observed {
+                triggers.push(if shared_tag {
+                    generic(
+                        tag,
+                        target_type::CREATURE_HEALTH,
+                        Some(comparison_type::LESS_OR_EQUAL_TO),
+                        1,
+                        0,
+                        child,
+                        &[("value", 50)],
+                    )
+                } else {
+                    generic(tag, target_type::CREATURE_CREATED, None, 1, 0, child, &[])
+                });
+                triggers.push(action(
+                    child,
+                    action_type::FLAG,
+                    0,
+                    &[("flagId", 32), ("flag", flag_action_type::EQUAL), ("value", u32::from(tag))],
+                ));
+            }
+            let mut kwd = hero_trigger_birth_fixture(triggers, [1, 0, 0], tag_for_party3, 40);
+            kwd.things.as_mut().unwrap().push(Thing::HeroParty(HeroParty {
+                id: 0,
+                hero_party_members: vec![tagged_hero_thing(7, 100, thing_creature_flag::LEADER)],
+                ..HeroParty::default()
+            }));
+
+            let mut world = build_world(&kwd, &[GOOD_PLAYER_ID as u8, 3]);
+            assert_eq!(world.creatures().count(), 0);
+            let mut system = TriggerSystem::new();
+            system.tick(&kwd, &mut world, 1.0 / 30.0, 1.0 / 30.0);
+            let [(party3, first), (party0, second)]: [_; 2] =
+                world.creatures().collect::<Vec<_>>().try_into().unwrap();
+            assert_eq!((first.hero_party_id(), second.hero_party_id()), (3, 0));
+            assert!(first.party_id().is_some() && second.party_id().is_some());
+            assert_ne!(first.party_id(), second.party_id());
+
+            let first_control = system.instance_keys[&(TriggerInstanceKind::Creature, 7)];
+            if shared_tag {
+                // The shared control follows party 3, which is registered
+                // last; raw party 0 was born last but registered first.
+                assert_eq!(
+                    system.instance_controls[first_control].instance,
+                    Some(TriggerInstance::Creature(party3))
+                );
+                assert_eq!(system.instance_controls.len(), 1);
+            } else {
+                let last_control = system.instance_keys[&(TriggerInstanceKind::Creature, 9)];
+                assert!(first_control < last_control);
+                assert_eq!(
+                    system.instance_controls[first_control].instance,
+                    Some(TriggerInstance::Creature(party0))
+                );
+                assert_eq!(
+                    system.instance_controls[last_control].instance,
+                    Some(TriggerInstance::Creature(party3))
+                );
+                assert_eq!(system.instance_controls.len(), 2);
+            }
+            assert_eq!(system.state().flag(32), 0);
+
+            system.tick(&kwd, &mut world, 2.0 / 30.0, 1.0 / 30.0);
+            assert_eq!(system.state().flag(32), i32::from(tag_for_party3));
+        }
     }
 
     /// `AP_CONGREGATE_IN` и `OBJECT_CLAIMED` в Java — безусловный false.
