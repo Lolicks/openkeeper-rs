@@ -178,6 +178,8 @@ pub struct CutscenePlayer {
     movie_stream: Option<PcmStreamHandle>,
     /// Индекс следующего аудиокадра TGQ, который ещё не в микшере.
     movie_stream_frame: usize,
+    /// Смещение в сэмплах L/R внутри частично записанного аудиокадра.
+    movie_stream_sample: usize,
 }
 
 impl CutscenePlayer {
@@ -206,6 +208,7 @@ impl CutscenePlayer {
             frame_cache: None,
             movie_stream: None,
             movie_stream_frame: 0,
+            movie_stream_sample: 0,
         }
     }
 
@@ -261,8 +264,15 @@ impl CutscenePlayer {
             return;
         };
         while self.movie_stream_frame < movie.audio_frames.len() && !stream.is_full() {
-            let frame = &movie.audio_frames[self.movie_stream_frame];
-            stream.write(&frame.pcm_i16());
+            let pcm = movie.audio_frames[self.movie_stream_frame].pcm_i16();
+            let remaining = &pcm[self.movie_stream_sample..];
+            let written = stream.ring().write_available(remaining);
+            if written < remaining.len() {
+                // TgqPlayer.AudioPlayer.run: позиция растёт лишь на line.write().
+                self.movie_stream_sample += written;
+                return;
+            }
+            self.movie_stream_sample = 0;
             self.movie_stream_frame += 1;
         }
         if self.movie_stream_frame == movie.audio_frames.len() {
@@ -780,6 +790,54 @@ mod tests {
         assert!(stream.played_seconds() < 0.001);
         player.skip();
         assert!(stream.ring().buffered_samples().is_empty());
+    }
+
+    /// TgqPlayer.java:265–275: min(line.available(), buf.remaining()).
+    /// Из 788 × 28 стереопар 22 050 помещаются сразу, ещё 14 ждут чтения.
+    #[test]
+    fn tgq_partial_write_preserves_playback_order_and_clock() {
+        use ok_audio::mixer::{Mixer, Voice, VoiceSource, SAMPLE_RATE};
+
+        let mut movie = TgqFile::parse(&synthetic_movie_bytes()).unwrap();
+        let silence = movie.audio_frames[0].clone();
+        movie.audio_frames.resize(788, silence);
+        let tail: Vec<i16> = (1_i16..=28).flat_map(|n| [n, -n]).collect();
+        movie.audio_frames.last_mut().unwrap().pcm =
+            tail.iter().flat_map(|n| n.to_le_bytes()).collect();
+
+        // Частота устройства для сравнения без интерполяции.
+        let stream = PcmStreamHandle::detached(SAMPLE_RATE);
+        let mut mixer = Mixer::new(ok_audio::Volumes::new(1.0, 1.0, 1.0, 1.0));
+        let handle = mixer
+            .add(Voice {
+                source: VoiceSource::Stream(stream.ring().clone()),
+                gain: 1.0,
+                pan: 0.0,
+                category: MixCategory::Movie,
+                position: None,
+                max_distance: 1.0,
+            })
+            .unwrap();
+        let mut player = CutscenePlayer::new(def(1, None));
+        player.movie = Some(movie);
+        player.movie_stream = Some(stream.clone());
+        player.update(READING_DELAY_SECONDS);
+        player.update(0.0);
+        assert!(stream.is_full());
+        player.update(0.0); // повторная подача в полный буфер ничего не меняет
+
+        let first = mixer.mix_frames(22_050);
+        assert!(first[..787 * 56].iter().all(|&sample| sample == 0));
+        assert_eq!(&first[787 * 56..], &tail[..28]);
+        assert!(mixer.is_active(handle));
+        assert!(!stream.is_drained());
+
+        player.update(0.0);
+        assert_eq!(&mixer.mix_frames(14)[..], &tail[28..]);
+        assert_eq!(stream.ring().played_frames(), 788 * 28);
+        assert!(stream.is_drained());
+        player.update(0.0);
+        assert!(player.is_done());
     }
 
     /// Скип и завершение глушат поток мгновенно: буфер очищен, аудио-часы
