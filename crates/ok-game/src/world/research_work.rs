@@ -374,7 +374,9 @@ impl World {
         if creature.hand_carried {
             return;
         }
-        if creature.condition != CreatureCondition::Mobile {
+        // An actor already put to bed runs SLEEPING even while Unconscious
+        // is still present for the health and view systems (Java ECS).
+        if creature.condition != CreatureCondition::Mobile && !creature.is_rescued_into_bed() {
             if creature.research_work.is_some()
                 || creature.train_work.is_some()
                 || creature.manufacture_work.is_some()

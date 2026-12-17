@@ -2147,8 +2147,8 @@ impl World {
                 // логовом — спать на кровати, без — проснуться здесь.
                 let has_lair = self.lair_location(target).is_some();
                 if has_lair {
-                    self.creatures[target.0].condition = CreatureCondition::Mobile;
-                    self.creatures[target.0].unconscious_since = None;
+                    // CarryCreatureToLairTask starts recuperation while the
+                    // creature still has Unconscious. Health removes it.
                     if let Some(def) = kwd
                         .creatures
                         .as_ref()
