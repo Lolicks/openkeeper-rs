@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use ok_assets::kwd::art::{art_resource_flag, ArtResourceData};
+use ok_assets::kwd::catalog::object_flag;
 use ok_assets::kwd::creatures::{animation_type, Creature};
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::variables::MiscType;
@@ -692,6 +693,14 @@ impl World {
         // как `WORK.exit`/`FIGHT.enter`/`FLEE.enter` (`unassingCurrentTask`);
         // отпущенный груз подберёт `tick_hauling`.
         if let Some(def) = kwd.creatures.as_ref().and_then(|defs| defs.get(&def_id)) {
+            // EATING checks for combat only after its animation has finished.
+            if self.creatures[id.0].ai_state == Some(super::AiState::Eating) {
+                self.eating_update(kwd, id, def, time, rng);
+                self.sync_worker_ai_state(id, time);
+                if !self.creatures[id.0].is_idle() {
+                    return None;
+                }
+            }
             match self.creatures[id.0].ai_state {
                 Some(
                     super::AiState::Fight
@@ -710,12 +719,57 @@ impl World {
                         return None;
                     }
                     if converted {
+                        if self.creatures[id.0].eat_work.is_some() {
+                            self.creatures[id.0].exit_state();
+                            self.creatures[id.0].ai_state = Some(super::AiState::Idle);
+                            self.sync_worker_ai_state(id, time);
+                        }
                         self.creatures[id.0].dig_work = None;
                         self.creatures[id.0].haul_work = None;
                         self.gold_work.remove(&id);
                         return Some(WorkRequest::Enter);
                     }
                 }
+            }
+
+            if self.tick_worker_party_follow(kwd, id, def, first, time, rng) {
+                return None;
+            }
+
+            if let Some(meal) = self.creatures[id.0].eat_work {
+                self.eat_work_update(kwd, id, def, meal, time, rng);
+                self.sync_worker_ai_state(id, time);
+                if !self.creatures[id.0].is_idle() {
+                    return None;
+                }
+            }
+
+            // IDLE checks hunger every tick, before waiting for work. Worker
+            // tasks live outside ai_state; none of dig/haul/deposit can be
+            // interrupted by hunger (CreatureState.WORK.update).
+            let c = &self.creatures[id.0];
+            let entering = first && c.ai_state.is_none();
+            if c.hunger.is_some()
+                && (c.ai_state.is_none() || c.is_idle())
+                && !c.is_incapacitated()
+                && c.hero_party_id == 0
+                && !c.combat_pit_fighter
+                && !c.has_task()
+                && !self.gold_work.contains_key(&id)
+                && self.is_hungry(kwd, id, time)
+                && self.go_to_eat(kwd, id, time)
+            {
+                self.creatures[id.0].worker_lost_task = false;
+                self.change_state(kwd, id, def, super::AiState::Work, time, rng);
+                // processTick runs update after initState. Only an initial
+                // IDLE.enter assignment can execute on the same tick.
+                if entering {
+                    if let Some(meal) = self.creatures[id.0].eat_work {
+                        self.eat_work_update(kwd, id, def, meal, time, rng);
+                    }
+                }
+                self.sync_worker_ai_state(id, time);
+                return None;
             }
         } else if self.check_surroundings(kwd, id) {
             self.creatures[id.0].dig_work = None;
@@ -724,8 +778,7 @@ impl World {
             return Some(WorkRequest::Enter);
         }
 
-        // Герой-рабочий партии: задачу исполняет лидер здесь (ведомые
-        // партию не ведут; `FOLLOW` у рабочих в порту не заведён).
+        // Герой-рабочий партии: задачу исполняет лидер здесь, без `FOLLOW`.
         if self.creatures[id.0].hero_party_id != 0 && self.creatures[id.0].is_leader {
             self.hero_objective_update(kwd, id, time);
         }
@@ -934,6 +987,64 @@ impl World {
         }
         self.creatures[id.0].dig_work = Some(work);
         None
+    }
+
+    /// Initial IDLE.enter and steady FOLLOW for a hero worker under a live
+    /// leader. Keep succession and explicit leader-issued jobs separate.
+    fn tick_worker_party_follow(
+        &mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, first: bool, time: f64, rng: &mut JavaRandom,
+    ) -> bool {
+        use super::AiState;
+
+        let creature = &self.creatures[id.0];
+        let following = creature.ai_state == Some(AiState::Follow);
+        if !following && (!first || creature.ai_state.is_some()) {
+            return false;
+        }
+        let party = creature.party_id.filter(|_| {
+            creature.hero_party_id != 0
+                && i16::from(creature.owner_id) == crate::keeper::GOOD_PLAYER_ID
+                && !creature.is_leader
+                && !creature.is_incapacitated()
+                && !creature.combat_pit_fighter
+                && !creature.has_task()
+                && !self.gold_work.contains_key(&id)
+        });
+        let leader = party.and_then(|party| {
+            if following {
+                // Java stores the target in FollowTarget, not a fresh election.
+                creature.follow_target
+            } else {
+                self.creatures.iter().position(|c| c.party_id == Some(party) && c.is_leader)
+                    .map(WorldCreatureId)
+            }.filter(|&leader| {
+                leader != id && self.creatures.get(leader.0)
+                    .is_some_and(|c| c.party_id == Some(party) && !c.is_incapacitated())
+            })
+        });
+        if let Some(leader) = leader {
+            // IDLE.enter checks visible traps before selecting FOLLOW.
+            // FOLLOW.update does not repeat this scan.
+            if !following && self.attack_visible_trap(kwd, id, def, time) {
+                self.sync_worker_ai_state(id, time);
+                return true;
+            }
+            self.creatures[id.0].follow_target = Some(leader);
+            self.creatures[id.0].ai_state = Some(AiState::Follow);
+            self.follow_target_navigation(kwd, id, leader, time, rng);
+            self.sync_worker_ai_state(id, time);
+            return true;
+        }
+        if following {
+            // Leave a stale FOLLOW without routing workers through the
+            // non-worker job picker or changing party leadership here.
+            let creature = &mut self.creatures[id.0];
+            creature.follow_target = None;
+            creature.stop_navigation();
+            creature.ai_state = Some(AiState::Idle);
+            self.sync_worker_ai_state(id, time);
+        }
+        false
     }
 
     /// Запись `CreatureAi` в конце такта — хвост `tick_researcher`:
@@ -1249,9 +1360,20 @@ impl World {
                     && creature.condition == CreatureCondition::Unconscious
                     && creature.hauled_by.is_none()
             }
-            // Предметы не резервируются (`FetchObjectTask` без пометки
-            // занятости) — прежнее поведение подбора.
-            HaulWork::FetchObject { .. } => true,
+            // AbstractTask.canAssign: одна задача на предмет. В доставке
+            // груз уже HauledBy; держим его занятым до снятия haul_work.
+            HaulWork::FetchObject { object, .. } => {
+                self.object(object).is_some() && !self.creatures.iter().any(|creature| {
+                    !creature.removed
+                        && matches!(
+                            creature.haul_work,
+                            Some(
+                                HaulWork::FetchObject { object: claimed, .. }
+                                | HaulWork::Crate { object: claimed, phase: HaulPhase::Deliver, .. }
+                            ) if claimed == object
+                        )
+                })
+            }
         }
     }
 
@@ -1322,7 +1444,7 @@ impl World {
         }
     }
 
-    fn find_crate(&self, object: WorldObjectId) -> Option<(u32, usize)> {
+    pub(super) fn find_crate(&self, object: WorldObjectId) -> Option<(u32, usize)> {
         for (&room_index, storage) in &self.workshops {
             if let Some(slot) = storage.crates.iter().position(|krate| krate.object == object) {
                 return Some((room_index, slot));
@@ -1420,11 +1542,7 @@ impl World {
                     // мастерской (`removeItem` освобождает вместимость),
                     // дальше — доставка к чертежу; в пути ящик ведёт сама
                     // задача носильщика (`HaulingSystem` по `HauledBy`).
-                    if let Some(storage) = self.workshops.get_mut(&room_index) {
-                        if slot < storage.crates.len() && storage.crates[slot].object == object {
-                            storage.crates.remove(slot);
-                        }
-                    }
+                    self.release_workshop_crate(kwd, room_index, slot);
                     self.creatures[id.0].haul_work = Some(HaulWork::Crate {
                         object,
                         blueprint,
@@ -1500,21 +1618,23 @@ impl World {
         }
     }
 
-    /// `FetchObjectTask`: ближайший подходящий предмет на своей земле.
+    /// `FetchObjectTask`: предмет с минимальной оценкой на своей земле.
     /// Предметы в хранилище комнат и золото не перевозятся этой задачей
-    /// (золото берёт `CarryGoldToTreasuryTask`). Очки — дистанция + 100:
-    /// приоритет задачи в Java читает приоритет подбора предмета из
-    /// данных KWD (`FetchObjectTask.getPriority` →
-    /// `GameObject.pickUpPriority`), данные не разобраны.
-    /// Достижимость не проверяется, предметы не резервируются —
-    /// прежнее поведение подбора.
-    fn fetch_object_candidate(
+    /// (золото берёт `CarryGoldToTreasuryTask`). Очки — дистанция плюс
+    /// `GameObject.pickUpPriority` из каталога KWD, как в Java.
+    /// С определением требуем PLACEABLE и проверяем владельца земли, а не
+    /// предмета. Без определения сохраняем защитный случай Rust: только
+    /// свой предмет и оценка с 100. У Java здесь нет аналога.
+    /// Нужен путь на сам тайл предмета. Сохраняем все доступные варианты:
+    /// пока сортируется очередь, лучший может достаться другому рабочему.
+    fn fetch_object_candidates(
         &self,
         kwd: &KwdFile,
         start: Point,
         owner: u8,
-    ) -> Option<(u32, WorldObjectId, Point)> {
-        let mut best: Option<(u32, WorldObjectId, Point)> = None;
+        pathfinder: &PathFinder<'_, impl NavigationAgent>,
+    ) -> Vec<(u32, WorldObjectId, Point)> {
+        let mut candidates = Vec::new();
         for (object_id, object) in self.objects() {
             if object.loose_gold.is_some() {
                 // Золото имеет свою задачу (`CarryGoldToTreasuryTask`).
@@ -1528,7 +1648,7 @@ impl World {
                 // (`createFetchObjectTask`).
                 continue;
             }
-            if self.object_is_stored_in_room(object_id) || object.owner_id != owner {
+            if self.object_is_stored_in_room(object_id) {
                 continue;
             }
             let Some(tile) = position_tile([object.position[0], object.position[2]]) else {
@@ -1537,21 +1657,35 @@ impl World {
             if self.tile(tile.0, tile.1).is_none_or(|t| t.owner_id != owner) {
                 continue;
             }
-            if !self.has_storage_for_object(kwd, object) {
+            let definition = kwd.objects.as_ref().and_then(|objects| objects.get(&object.object_id));
+            let priority = match definition {
+                Some(definition) if definition.has_flag(object_flag::PLACEABLE) => {
+                    u32::from(definition.pick_up_priority)
+                }
+                None if object.owner_id == owner => 100,
+                _ => continue,
+            };
+            if !self.has_storage_for_object(kwd, object, owner) {
                 continue;
             }
-            let score = distance(start, tile) + 100;
-            if best.is_none_or(|(best_score, ..)| score < best_score) {
-                best = Some((score, object_id, tile));
+            let score = distance(start, tile) + priority;
+            // FetchObjectTask.getTarget + AbstractTask.isReachable: проверяем
+            // вход и саму цель до сортировки. Даже если рабочий уже на
+            // цели, область достижимости включает старт без проверки входа.
+            let enterable = around(tile)
+                .filter(|&(x, y)| self.tile(x, y).is_some())
+                .any(|from| pathfinder.is_accessible(from, tile));
+            if enterable && pathfinder.is_reachable(start, tile) {
+                candidates.push((score, object_id, tile));
             }
         }
-        best
+        candidates
     }
 
     /// `FetchObjectTask.isPlayerCapacityFull`: есть ли у хранителя предмета
     /// комнатное хранилище этого типа с местом. Нет комнаты — «полно»:
     /// ящик без Мастерской не подбирается вовсе.
-    fn has_storage_for_object(&self, kwd: &KwdFile, object: &WorldObject) -> bool {
+    fn has_storage_for_object(&self, kwd: &KwdFile, object: &WorldObject, owner: u8) -> bool {
         if let Some(item) = object.library_item {
             return self.libraries.values().any(|storage| {
                 let used = match item {
@@ -1568,7 +1702,7 @@ impl World {
         // возвращает true: ящик не подбирается вовсе.
         self.rooms.iter().enumerate().any(|(room_index, room)| {
             room.room_id == manufacture::WORKSHOP_ROOM_ID
-                && room.owner_id == object.owner_id
+                && room.owner_id == owner
                 && !room.destroyed
                 && self.workshop_crate_count(room_index as u32)
                     < self.crate_capacity(kwd, room_index as u32)
@@ -1580,6 +1714,7 @@ impl World {
         self.libraries
             .values()
             .any(|storage| storage.stored_objects().any(|stored| stored == object))
+            || (self.crate_components.contains_key(&object.0) && self.find_crate(object).is_some())
     }
 
     /// `FetchObjectTask.executeTask` (`creaturePicksUp`) и
@@ -1690,7 +1825,7 @@ impl World {
         let Some(component) = self.crate_components.get(&object.0).copied() else {
             return;
         };
-        self.store_workshop_crate(kwd, room_index, object, component.kind, component.type_id);
+        self.store_workshop_crate(kwd, room_index, object, component.kind, component.type_id, spot);
     }
 
     /// `assignClosestRoomTask(SPECIAL/SPELL_BOOK)`: ближайшая к предмету
@@ -1706,9 +1841,10 @@ impl World {
             // дистанции (TreeMap), точка — случайный доступный тайл
             // (`getRandomItem`); в порте — первый доступный тайл
             // ближайшей комнаты, как у штабелей при производстве.
-            // `isFullCapacity()` отсекает полные комнаты ещё в `spots`.
+            // `spots`: комната без доступного тайла не участвует в
+            // сортировке, даже если её сохранённая вместимость не исчерпана.
             let source = position_tile([object.position[0], object.position[2]]);
-            let mut rooms: BTreeMap<u32, u32> = BTreeMap::new();
+            let mut rooms: BTreeMap<u32, (u32, Point)> = BTreeMap::new();
             for (room_index, room) in self.rooms.iter().enumerate() {
                 let room_index = room_index as u32;
                 if room.room_id != manufacture::WORKSHOP_ROOM_ID
@@ -1717,9 +1853,9 @@ impl World {
                 {
                     continue;
                 }
-                if self.workshop_crate_count(room_index) >= self.crate_capacity(kwd, room_index) {
+                let Some(spot) = self.free_crate_spot(kwd, room_index) else {
                     continue;
-                }
+                };
                 let score = source
                     .map(|source| {
                         room.coordinates
@@ -1729,15 +1865,9 @@ impl World {
                             .unwrap_or(u32::MAX)
                     })
                     .unwrap_or(u32::MAX);
-                rooms.insert(score, room_index);
+                rooms.insert(score, (room_index, spot));
             }
-            for (_, room_index) in rooms {
-                let Some(spot) = self.free_crate_spot(kwd, room_index) else {
-                    continue;
-                };
-                return Some((room_index, spot));
-            }
-            return None;
+            return rooms.into_values().next();
         }
         let item = object.library_item?;
         let mut best: Option<(u32, u32, Point)> = None;
@@ -2122,8 +2252,8 @@ impl World {
                 // логовом — спать на кровати, без — проснуться здесь.
                 let has_lair = self.lair_location(target).is_some();
                 if has_lair {
-                    self.creatures[target.0].condition = CreatureCondition::Mobile;
-                    self.creatures[target.0].unconscious_since = None;
+                    // CarryCreatureToLairTask starts recuperation while the
+                    // creature still has Unconscious. Health removes it.
                     if let Some(def) = kwd
                         .creatures
                         .as_ref()
@@ -2205,8 +2335,8 @@ impl World {
 
     /// Перевозки, доступные безработному рабочему: `updateCrateDeliveryTasks`
     /// и задачи `FetchCorpseTask`/`CaptureEnemyCreatureTask`/
-    /// `RescueCreatureTask`/`FetchObjectTask` — все с приоритетом 100
-    /// (`AbstractTask`). Кандидаты попадают в общий пул с копанием
+    /// `RescueCreatureTask` (обычный приоритет 100) и
+    /// `FetchObjectTask` (приоритет из KWD). Кандидаты попадают в общий пул с копанием
     /// (`task_candidates`), где порядок решает
     /// `TaskWorkerPriorityComparator`. Возвращает кандидатов
     /// (очки, задача, тайл) и число просьб `WANTED_PRISONER`.
@@ -2223,9 +2353,9 @@ impl World {
         // задач копания и перевозки берёт и `FetchObjectTask` предмета на
         // своей земле. Приоритет задачи — приоритет подбора предмета из
         // данных KWD (`FetchObjectTask.getPriority` →
-        // `GameObject.pickUpPriority`); данные не разобраны, задача
-        // считается обычной (100).
-        if let Some((points, object, tile)) = self.fetch_object_candidate(kwd, start, owner) {
+        // `GameObject.pickUpPriority`).
+        for (points, object, tile) in self.fetch_object_candidates(kwd, start, owner, &pathfinder)
+        {
             candidates.push((
                 points,
                 HaulWork::FetchObject { object, storage: None, phase: HaulPhase::Fetch },
@@ -2541,6 +2671,176 @@ mod tests {
             WORKER_FULL_GOLD_MARGIN,
         );
         kwd
+    }
+
+    mod worker_food {
+        use super::*;
+        use crate::level_simulation::LevelSimulation;
+        use crate::world::AiState;
+        use ok_assets::kwd::art::{ArtResource, ArtResourceType};
+        use ok_assets::kwd::catalog::GameObject;
+        use ok_assets::kwd::things::ObjectThing;
+        use std::time::Duration;
+
+        // IS_WORKER does not imply hungerFill == 0. The isolated floor tiles keep
+        // wandering out of the trace and let us check unreachable food as well.
+        fn scenario(fill: u8, food_x: &[i32]) -> (KwdFile, World, LevelSimulation) {
+            let mut kwd = fixture();
+            kwd.level.as_mut().unwrap().ticks_per_sec = 4;
+            let worker = kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap();
+            worker.attributes.hunger_fill = fill;
+            worker.attributes.hunger_rate = 2.0;
+            worker.animations.insert(animation_type::EATING, Some(ArtResource {
+                name: "meal".into(), flags: 0, type_raw: 0,
+                r#type: Some(ArtResourceType::AnimatingMesh), sometimes_one: 0,
+                start_af: None, end_af: None, unknown_n: None,
+                data: ArtResourceData::AnimatingMesh {
+                    frames: 10, fps: 20, start_dist: 0, end_dist: 0,
+                },
+            }));
+            for (i, tile) in kwd.map.as_mut().unwrap().tiles.iter_mut().enumerate() {
+                if i != 8 && i != 10 {
+                    tile.terrain_id = ROCK;
+                    tile.player_id = NEUTRAL;
+                }
+            }
+            kwd.objects = Some([(9, GameObject {
+                object_id: 9, flags: object_flag::OBJECT_TYPE_FOOD, hp: 10,
+                ..GameObject::default()
+            })].into());
+            for &pos_x in food_x {
+                kwd.things.as_mut().unwrap().push(Thing::Object(ObjectThing {
+                    object_id: 9, player_id: PLAYER, pos_x, pos_y: 1,
+                    ..ObjectThing::default()
+                }));
+            }
+            let world = World::new(&kwd, &[PLAYER]).unwrap();
+            assert!(world.creatures[0].worker);
+            assert_eq!(world.creatures[0].gold, 0);
+            assert_eq!(world.objects().count(), food_x.len());
+            let sim = LevelSimulation::new(&world, 14);
+            (kwd, world, sim)
+        }
+
+        #[test]
+        fn idle_checks_hunger_before_worker_recheck_and_finishes_meals() {
+            for fill in [1, 2] {
+                let (kwd, mut world, mut sim) = scenario(fill, &[1, 1][..usize::from(fill)]);
+                // Java CreatureState.IDLE.update at 4 Hz: first hungry tick is 8.
+                // At tick 11 elapsed == animation duration, not yet exceeded.
+                let mut ticks = 0;
+                let end = 8 + 4 * u64::from(fill);
+                sim.advance_to(&mut world, &kwd, Duration::from_millis(end * 250), |tick, w| {
+                    ticks = tick;
+                    let c = &w.creatures[0];
+                    let h = c.hunger.unwrap();
+                    if tick < 8 {
+                        assert!(c.eat_work.is_none());
+                        assert_eq!(h.amount_needed, 0);
+                        assert_eq!(w.objects().count(), fill as usize);
+                        return;
+                    }
+                    let remaining = (end - tick).div_ceil(4);
+                    let state = if tick == end {
+                        AiState::Idle
+                    } else if tick % 4 == 0 {
+                        AiState::Work
+                    } else {
+                        AiState::Eating
+                    };
+                    assert_eq!(c.ai_state, Some(state), "fill={fill} tick={tick}");
+                    assert_eq!(c.recorded_state, Some(state));
+                    assert_eq!(h.amount_needed, remaining as i32);
+                    assert_eq!(w.objects().count(), ((end - tick) / 4) as usize);
+                    assert_eq!(c.eat_work.is_some(), state == AiState::Work);
+                    assert!(c.dig_work.is_none() && c.haul_work.is_none());
+                });
+                assert_eq!(ticks, end);
+                let h = world.creatures[0].hunger.unwrap();
+                assert_eq!(h.last_eat_time, end as f64 / 4.0);
+                assert_eq!(h.last_eat_attempt_time, f64::NEG_INFINITY);
+            }
+        }
+
+        #[test]
+        fn unavailable_food_retries_in_four_ticks_and_zero_fill_never_eats() {
+            for (fill, food) in [(1, &[][..]), (1, &[3][..]), (0, &[1][..])] {
+                let (kwd, mut world, mut sim) = scenario(fill, food);
+                sim.advance_to(&mut world, &kwd, Duration::from_secs(3), |tick, w| {
+                    let c = &w.creatures[0];
+                    assert!(c.eat_work.is_none());
+                    assert_eq!(w.objects().count(), food.len());
+                    if fill == 0 {
+                        assert!(c.hunger.is_none());
+                    } else if tick >= 8 {
+                        let h = c.hunger.unwrap();
+                        assert_eq!(h.amount_needed, 1);
+                        assert_eq!(h.last_eat_attempt_time, if tick < 12 { 2.0 } else { 3.0 });
+                    }
+                });
+            }
+        }
+
+        #[test]
+        fn first_enter_executes_immediately() {
+            let (kwd, mut world, mut sim) = scenario(1, &[1]);
+            world.make_creature_hungry(WorldCreatureId(0));
+            sim.advance_to(&mut world, &kwd, Duration::from_millis(250), |_, w| {
+                assert_eq!(w.creatures[0].ai_state, Some(AiState::Eating));
+                assert_eq!(w.objects().count(), 0);
+            });
+
+        }
+
+        #[test]
+        fn digging_is_not_interruptible() {
+            let (kwd, mut world, mut sim) = scenario(1, &[1]);
+            let id = digging_imp(&mut world);
+            world.make_creature_hungry(id);
+            sim.advance_to(&mut world, &kwd, Duration::from_millis(250), |_, w| {
+                let c = &w.creatures[id.0];
+                assert!(c.dig_work.unwrap().elapsed.is_some());
+                assert!(c.eat_work.is_none());
+                assert_eq!(c.hunger.unwrap().last_eat_attempt_time, f64::NEG_INFINITY);
+                assert_eq!(w.objects().count(), 1);
+            });
+        }
+
+        #[test]
+        fn vanished_food_releases_worker_without_sating() {
+            let (kwd, mut world, mut sim) = scenario(1, &[1]);
+            sim.advance_to(&mut world, &kwd, Duration::from_secs(2), |_, _| {});
+            let meal = world.creatures[0].eat_work.unwrap();
+            world.objects[meal.food.0] = None;
+            sim.advance_to(&mut world, &kwd, Duration::from_millis(2250), |_, w| {
+                let c = &w.creatures[0];
+                assert_eq!(c.ai_state, Some(AiState::Idle));
+                assert!(c.eat_work.is_none() && !c.worker_lost_task);
+                assert_eq!(c.hunger.unwrap().amount_needed, 1);
+                assert_eq!(c.hunger.unwrap().last_eat_attempt_time, 2.0);
+            });
+        }
+
+        #[test]
+        fn already_carrying_gold_or_crate_does_not_attempt_food() {
+            let id = WorldCreatureId(0);
+            let kwd = fixture();
+            let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+            world.creatures[0].gold = GOLD_PER_TILE;
+            assert!(world.assign_gold_to_treasury(&kwd, id));
+            let target = world.gold_work_target(id).unwrap();
+            world.creatures[0].hunger = Some(crate::world::CreatureHunger::new(0.0, 1));
+            let _ = world.tick_digger(&kwd, id, 0.25, 0.25, &mut JavaRandom::new(14));
+            assert_eq!(world.gold_work_target(id), Some(target));
+            assert_eq!(world.creatures[0].hunger.unwrap().last_eat_attempt_time, f64::NEG_INFINITY);
+
+            let (kwd, mut world, object, mut rng) = specialized_workshop_delivery();
+            world.creatures[0].hunger = Some(crate::world::CreatureHunger::new(0.0, 1));
+            let _ = world.tick_digger(&kwd, id, 0.25, 0.25, &mut rng);
+            assert_eq!(world.creatures[0].hunger.unwrap().last_eat_attempt_time, f64::NEG_INFINITY);
+            assert!(matches!(world.creatures[0].haul_work,
+                Some(HaulWork::Crate { object: carried, phase: HaulPhase::Deliver, .. }) if carried == object));
+        }
     }
 
     /// E5: рабочий с избытком золота получает задачу доставки в ближайшую
@@ -3378,8 +3678,14 @@ mod tests {
     /// Мастерской записи нет (`ObjectsController.addRoomCrate` без
     /// `addItem` — владелец виден на полу).
     fn drop_crate(world: &mut World, x: f32, z: f32, owner: u8) -> WorldObjectId {
+        drop_crate_with_object_id(world, x, z, owner, 40)
+    }
+
+    fn drop_crate_with_object_id(
+        world: &mut World, x: f32, z: f32, owner: u8, object_id: u8,
+    ) -> WorldObjectId {
         let id = world.push_object(super::super::WorldObject {
-            object_id: 40,
+            object_id,
             owner_id: owner,
             position: [x, super::super::FLOOR_HEIGHT, z],
             rotation: 0.0,
@@ -3398,6 +3704,338 @@ mod tests {
             super::super::CrateComponent { kind: ResearchableType::Trap, type_id: 1 },
         );
         id
+    }
+
+    #[test]
+    fn fetch_object_skips_unreachable_targets() {
+        use ok_assets::kwd::catalog::{object_flag, GameObject};
+
+        let mut cases = 0;
+        for line in include_str!("../../tests/fixtures/dig_work.trace").lines() {
+            let Some(trace) = line.strip_prefix("# fetch-path|") else {
+                continue;
+            };
+            cases += 1;
+            let fields: Vec<_> = trace.split('|').collect();
+            assert_eq!(fields.len(), 5, "{line}");
+            let wall: usize = fields[1].parse().unwrap();
+            let first: u16 = fields[2].parse().unwrap();
+            let second: u16 = fields[3].parse().unwrap();
+            let mut kwd = crate_fetch_kwd();
+            kwd.terrain_tiles.as_mut().unwrap().insert(
+                11,
+                terrain(11, terrain_flag::SOLID | terrain_flag::IMPENETRABLE),
+            );
+            let map = kwd.map.as_mut().unwrap();
+            for row in map.tiles.chunks_mut(map.width as usize) {
+                row[wall].terrain_id = 11;
+            }
+            let definition = GameObject {
+                object_id: 40,
+                flags: object_flag::OBJECT_TYPE_CRATE | object_flag::PLACEABLE,
+                pick_up_priority: 25,
+                ..GameObject::default()
+            };
+            kwd.objects = Some([(40, definition)].into());
+            let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+            // World::new делает скалу нейтральной. Как и в Java looseCrate,
+            // исключаем отказ по владельцу даже при ящике на самой стене.
+            for x in [first, second] {
+                world.tile_mut(x, 5).unwrap().owner_id = PLAYER;
+                assert_eq!(world.tile(x, 5).unwrap().owner_id, PLAYER, "{line}");
+            }
+            assert_eq!(position_tile(world.creatures[0].pose.position), Some((6, 5)), "{line}");
+            let a = drop_crate(&mut world, f32::from(first), 5.0, PLAYER);
+            let b = drop_crate(&mut world, f32::from(second), 5.0, PLAYER);
+            let worker = WorldCreatureId(0);
+            let mut rng = JavaRandom::new(9);
+            world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+            let creature = &world.creatures[worker.0];
+            let actual = match creature.haul_work {
+                Some(HaulWork::FetchObject { object, phase: HaulPhase::Fetch, .. }) => {
+                    assert!(object == a || object == b, "{line}");
+                    Some(if object == a { first } else { second })
+                }
+                None => None,
+                work => panic!("{line}: unexpected assignment {work:?}"),
+            };
+            let expected = (fields[4] != "-").then(|| fields[4].parse::<u16>().unwrap());
+            assert_eq!(actual, expected, "{line}");
+            if let Some(x) = actual {
+                let target = creature.navigation().map(|route| route.target);
+                assert_eq!(target, (x != 6).then_some((x, 5)), "{line}");
+            }
+        }
+        assert_eq!(cases, 7, "shared fetch path scenarios");
+    }
+
+    fn two_pickup_workers(first_x: u16, second_x: u16) -> KwdFile {
+        use ok_assets::kwd::catalog::{object_flag, GameObject};
+
+        let mut kwd = crate_fetch_kwd();
+        let things = kwd.things.as_mut().unwrap();
+        let Thing::KeeperCreature(first) = &mut things[0] else {
+            panic!("expected worker placement");
+        };
+        first.base.pos_x = i32::from(first_x);
+        let mut second = first.clone();
+        second.base.pos_x = i32::from(second_x);
+        things.push(Thing::KeeperCreature(second));
+        let definition = GameObject {
+            object_id: 40,
+            flags: object_flag::OBJECT_TYPE_CRATE | object_flag::PLACEABLE,
+            pick_up_priority: 25,
+            ..GameObject::default()
+        };
+        kwd.objects = Some([(40, definition)].into());
+        kwd
+    }
+
+    fn claimed_pickup(world: &World, id: WorldCreatureId) -> Option<(WorldObjectId, HaulPhase)> {
+        match world.creatures[id.0].haul_work {
+            Some(HaulWork::FetchObject { object, phase, .. }) => Some((object, phase)),
+            None => None,
+            other => panic!("unexpected work: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fetch_object_claims_once_and_uses_alternative() {
+        let mut cases = 0;
+        for line in include_str!("../../tests/fixtures/dig_work.trace").lines() {
+            let Some(trace) = line.strip_prefix("# fetch-claim|") else { continue };
+            cases += 1;
+            let fields: Vec<_> = trace.split('|').collect();
+            assert_eq!(fields.len(), 8, "{line}");
+            let kwd = two_pickup_workers(fields[1].parse().unwrap(), fields[2].parse().unwrap());
+            let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+            let near = drop_crate(&mut world, fields[3].parse().unwrap(), 5.0, PLAYER);
+            let far = (fields[4] != "-")
+                .then(|| drop_crate(&mut world, fields[4].parse().unwrap(), 5.0, PLAYER));
+            let expected = |field| {
+                if field == "-" {
+                    None
+                } else if field == fields[3] {
+                    Some(near)
+                } else if field == fields[4] {
+                    far
+                } else {
+                    panic!("invalid expected crate: {field}")
+                }
+            };
+            let (a, b) = (WorldCreatureId(0), WorldCreatureId(1));
+            let mut rng = JavaRandom::new(9);
+            world.assign_diggers(
+                &kwd, vec![(a, WorkRequest::Enter), (b, WorkRequest::Enter)], 0.0, &mut rng,
+            );
+            for (worker, expected_field) in [(a, fields[5]), (b, fields[6])] {
+                assert_eq!(
+                    claimed_pickup(&world, worker),
+                    expected(expected_field).map(|id| (id, HaulPhase::Fetch)),
+                    "{line}: worker {}", worker.0,
+                );
+            }
+            if fields[7] != ">" {
+                // Live reservation also blocks an independent, later request.
+                world.assign_diggers(&kwd, vec![(b, WorkRequest::Enter)], 0.1, &mut rng);
+                assert!(claimed_pickup(&world, b).is_none(), "{line}: assigned while occupied");
+                world.creatures[a.0].clear_tasks();
+                world.creatures[a.0].stop_navigation();
+                world.assign_diggers(&kwd, vec![(b, WorkRequest::Enter)], 0.2, &mut rng);
+                assert_eq!(
+                    claimed_pickup(&world, b),
+                    expected(fields[7]).map(|id| (id, HaulPhase::Fetch)),
+                    "{line}: released claim",
+                );
+            }
+        }
+        assert_eq!(cases, 3, "shared fetch claim scenarios");
+    }
+
+    #[test]
+    fn fetch_object_reserved_while_carried_and_released_when_carrier_is_removed() {
+        let kwd = two_pickup_workers(6, 7);
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let object = drop_crate(&mut world, 6.0, 5.0, PLAYER);
+        let (carrier, waiting) = (WorldCreatureId(0), WorldCreatureId(1));
+        let mut rng = JavaRandom::new(9);
+        world.assign_diggers(&kwd, vec![(carrier, WorkRequest::Enter)], 0.0, &mut rng);
+        assert_eq!(claimed_pickup(&world, carrier), Some((object, HaulPhase::Fetch)));
+        assert!(world.tick_digger(&kwd, carrier, 0.1, 1.0 / 30.0, &mut rng).is_none());
+        assert_eq!(claimed_pickup(&world, carrier), Some((object, HaulPhase::Deliver)));
+        world.tick_hauling();
+        world.assign_diggers(&kwd, vec![(waiting, WorkRequest::Enter)], 0.2, &mut rng);
+        assert!(claimed_pickup(&world, waiting).is_none(), "carried object is unavailable");
+        let stale_work = world.creatures[carrier.0].haul_work;
+        world.remove_creature(&kwd, carrier);
+        assert!(world.creatures[carrier.0].removed);
+        assert!(world.creatures[carrier.0].haul_work.is_none());
+        assert!(world.object(object).is_some(), "cancelled delivery leaves the object");
+        // Defensive check: an old task on a removed slot must not retain a claim.
+        world.creatures[carrier.0].haul_work = stale_work;
+        world.assign_diggers(&kwd, vec![(waiting, WorkRequest::Enter)], 0.3, &mut rng);
+        assert_eq!(claimed_pickup(&world, waiting), Some((object, HaulPhase::Fetch)));
+    }
+
+    #[test]
+    fn fetch_object_requires_placeable_and_uses_tile_owner() {
+        use ok_assets::kwd::catalog::object_flag;
+
+        let mut count = 0;
+        let mut differences = Vec::new();
+        for line in include_str!("../../tests/fixtures/dig_work.trace").lines() {
+            let Some(trace) = line.strip_prefix("# fetch-eligible|") else { continue };
+            count += 1;
+            let fields: Vec<_> = trace.split('|').collect();
+            assert_eq!(fields.len(), 6, "{line}");
+            let owner = fields[1].parse::<u8>().unwrap();
+            let tile_owner = fields[2].parse::<u8>().unwrap();
+            let mut kwd = two_pickup_workers(6, 7);
+            let Some(Thing::KeeperCreature(second)) =
+                kwd.things.as_mut().and_then(|things| things.get_mut(1)) else {
+                    panic!("second worker placement");
+                };
+            second.player_id = 4;
+            // A separate free workshop for player 4. Occupancy remains zero.
+            let map = kwd.map.as_mut().unwrap();
+            let width = map.width as usize;
+            for y in 1..=3 {
+                for x in 8..=10 {
+                    let tile = &mut map.tiles[width * y + x];
+                    tile.terrain_id = 10;
+                    tile.player_id = 4;
+                }
+            }
+            let definition = kwd.objects.as_mut().unwrap().get_mut(&40).unwrap();
+            definition.flags = object_flag::OBJECT_TYPE_CRATE;
+            if fields[3] == "1" {
+                definition.flags |= object_flag::PLACEABLE;
+            }
+            if fields[4] == "1" {
+                definition.flags |= object_flag::CAN_BE_PICKED_UP;
+            }
+            let mut world = World::new(&kwd, &[PLAYER, 4]).unwrap_or_else(|| panic!("{line}: world"));
+            // Set current ownership after loading, as Java does. Loading a floor
+            // encoded for a nonparticipant can replace its terrain entirely.
+            world.tile_mut(5, 5).unwrap().owner_id = tile_owner;
+            let candidate = drop_crate(&mut world, 5.0, 5.0, owner);
+            assert_eq!(world.object(candidate).unwrap().owner_id, owner, "{line}");
+            assert_eq!(world.tile(5, 5).unwrap().owner_id, tile_owner, "{line}");
+            for player in [PLAYER, 4] {
+                assert!(world.rooms.iter().enumerate().any(|(index, room)| {
+                    room.owner_id == player && room.room_id == manufacture::WORKSHOP_ROOM_ID
+                        && world.crate_capacity(&kwd, index as u32) > 0
+                        && world.workshop_crate_count(index as u32) == 0
+                }), "{line}: player {player} has empty crate capacity");
+            }
+            let (first, second) = (WorldCreatureId(0), WorldCreatureId(1));
+            assert_eq!(world.creatures[first.0].owner_id, PLAYER, "{line}");
+            assert_eq!(world.creatures[second.0].owner_id, 4, "{line}");
+            let mut rng = JavaRandom::new(9);
+            world.assign_diggers(
+                &kwd, vec![(first, WorkRequest::Enter), (second, WorkRequest::Enter)], 0.0, &mut rng,
+            );
+            let assignments: Vec<_> = [first, second].into_iter().filter_map(|id| {
+                claimed_pickup(&world, id).map(|(object, phase)| {
+                    assert_eq!((object, phase), (candidate, HaulPhase::Fetch), "{line}");
+                    world.creatures[id.0].owner_id
+                })
+            }).collect();
+            let expected: Vec<_> = if fields[5] == "-" { Vec::new() }
+                else { vec![fields[5].parse::<u8>().unwrap()] };
+            if assignments != expected {
+                differences.push(format!("{line}: {assignments:?} != {expected:?}"));
+            }
+        }
+        assert_eq!(count, 8, "shared fetch eligibility scenarios");
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    #[test]
+    fn fetch_object_without_definition_keeps_fallback() {
+        let mut kwd = crate_fetch_kwd();
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let id = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+        for objects in [None, Some(std::collections::BTreeMap::new())] {
+            kwd.objects = objects;
+            let pathfinder =
+                PathFinder::new(&world, &kwd, world.creature_agent(&kwd, &world.creatures[0]));
+            assert_eq!(
+                world
+                    .fetch_object_candidates(&kwd, (6, 5), PLAYER, &pathfinder)
+                    .into_iter()
+                    .min_by_key(|candidate| candidate.0),
+                Some((101, id, (5, 5)))
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_object_uses_shared_pickup_priority() {
+        use ok_assets::kwd::catalog::GameObject;
+
+        let mut cases = 0;
+        for line in include_str!("../../tests/fixtures/dig_work.trace").lines() {
+            let Some(trace) = line.strip_prefix("# pickup|") else {
+                continue;
+            };
+            cases += 1;
+            let fields: Vec<_> = trace.split('|').collect();
+            assert_eq!(fields.len(), 6, "{line}");
+            let name = fields[0];
+            let near_priority = fields[1].parse::<u8>().expect("near priority");
+            let far_priority = fields[2].parse::<u8>().expect("far priority");
+            let mut kwd = crate_fetch_kwd();
+            kwd.objects = Some(
+                [(40, near_priority), (41, far_priority)]
+                    .into_iter()
+                    .map(|(object_id, pick_up_priority)| {
+                        let definition = GameObject {
+                            object_id,
+                            flags: object_flag::OBJECT_TYPE_CRATE | object_flag::PLACEABLE,
+                            pick_up_priority,
+                            ..GameObject::default()
+                        };
+                        (object_id, definition)
+                    })
+                    .collect(),
+            );
+            let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+            let worker = WorldCreatureId(0);
+            let near = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+            let pathfinder =
+                PathFinder::new(&world, &kwd, world.creature_agent(&kwd, &world.creatures[worker.0]));
+            assert_eq!(
+                world
+                    .fetch_object_candidates(&kwd, (6, 5), PLAYER, &pathfinder)
+                    .into_iter()
+                    .min_by_key(|candidate| candidate.0),
+                Some((fields[3].parse().expect("near score"), near, (5, 5))),
+                "{name}"
+            );
+            let far = drop_crate_with_object_id(&mut world, 3.0, 5.0, PLAYER, 41);
+            let (expected_id, expected_points) = match fields[5] {
+                "near" => (near, fields[3]),
+                "far" => (far, fields[4]),
+                other => panic!("invalid winner: {other}"),
+            };
+            let pathfinder =
+                PathFinder::new(&world, &kwd, world.creature_agent(&kwd, &world.creatures[worker.0]));
+            let (points, object_id, _) = world
+                .fetch_object_candidates(&kwd, (6, 5), PLAYER, &pathfinder)
+                .into_iter()
+                .min_by_key(|candidate| candidate.0)
+                .expect("fetch candidate");
+            assert_eq!(points, expected_points.parse::<u32>().unwrap(), "{name}");
+            assert_eq!(object_id, expected_id, "{name}");
+            let mut rng = JavaRandom::new(9);
+            world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+            assert!(matches!(
+                world.creatures[worker.0].haul_work,
+                Some(HaulWork::FetchObject { object, .. }) if object == expected_id
+            ), "{name}");
+        }
+        assert_eq!(cases, 4, "shared pickup priority scenarios");
     }
 
     /// Порт `FetchObjectTask` + `CarryObjectToStorageTask` +
@@ -3457,6 +4095,423 @@ mod tests {
         }
     }
 
+    #[test]
+    fn workshop_crate_stack_delivery_honors_the_selected_tile() {
+        for fills_in_transit in [false, true] {
+            let kwd = crate_fetch_kwd();
+            let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+            let room_index = world.rooms.iter().position(|room|
+                room.room_id == manufacture::WORKSHOP_ROOM_ID).unwrap() as u32;
+            let worker = WorldCreatureId(0);
+            let mut rng = JavaRandom::new(9);
+            let object = drop_crate(&mut world, 6.0, 5.0, PLAYER);
+            world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+            assert_eq!(claimed_pickup(&world, worker), Some((object, HaulPhase::Fetch)));
+            let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
+            let Some(HaulWork::FetchObject {
+                storage: Some((room, selected)), phase: HaulPhase::Deliver, ..
+            }) = world.creatures[0].haul_work else { panic!("delivery not assigned") };
+            assert_eq!(room, room_index);
+            let alternate = world.rooms[room_index as usize].coordinates.iter().copied().find(|&p|
+                p != selected && p != (2, 2) && room_accessible(&world, &kwd, None, p, room_index)
+            ).unwrap();
+            let seed = drop_crate(&mut world, 6.0, 5.0, PLAYER);
+            world.store_workshop_crate(&kwd, room_index, seed, ResearchableType::Trap, 1, None);
+            // Simulate a different delivery's valid stacking tile, without
+            // touching task reservations or the carrier's existing waypoint.
+            let p = world.objects[seed.0].as_mut().unwrap();
+            p.position[0] = f32::from(alternate.0);
+            p.position[2] = f32::from(alternate.1);
+            if fills_in_transit {
+                // Set up a complete third-party stack on the reserved tile.
+                // The seed already on the other tile must remain available.
+                for _ in 0..3 {
+                    let id = drop_crate(&mut world, 6.0, 5.0, PLAYER);
+                    world.store_workshop_crate(&kwd, room_index, id, ResearchableType::Trap, 1, None);
+                    let p = world.objects[id.0].as_mut().unwrap();
+                    p.position[0] = f32::from(selected.0);
+                    p.position[2] = f32::from(selected.1);
+                }
+            }
+            assert_eq!(claimed_pickup(&world, worker), Some((object, HaulPhase::Deliver)));
+            world.creatures[0].pose.position = center(selected);
+            world.creatures[0].stop_navigation();
+            let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
+            assert!(world.find_crate(object).is_some());
+            let stored = world.object(object).unwrap();
+            let expected = if fills_in_transit { alternate } else { selected };
+            assert_eq!(position_tile([stored.position[0], stored.position[2]]), Some(expected),
+                "fills_in_transit={fills_in_transit}");
+        }
+    }
+
+    #[test]
+    fn workshop_crate_stack_skips_saturated_room_in_distance_tie() {
+        for saturated in [false, true] {
+            let mut kwd = crate_fetch_kwd();
+            let map = kwd.map.as_mut().unwrap();
+            for y in 1..=3 {
+                for x in 7..=9 {
+                    map.tiles[y * map.width as usize + x].terrain_id = 10;
+                }
+            }
+            let Thing::KeeperCreature(worker) = &mut kwd.things.as_mut().unwrap()[0] else {
+                panic!("expected worker placement");
+            };
+            worker.base.pos_x = 5;
+            worker.base.pos_y = 2;
+            let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+            let room_ids: Vec<_> = world.rooms.iter().enumerate()
+                .filter(|(_, room)| room.room_id == manufacture::WORKSHOP_ROOM_ID)
+                .map(|(index, _)| index as u32)
+                .collect();
+            let [first, second] = room_ids[..] else { panic!("two workshops required") };
+            let source = (5, 2);
+            let score = |id: u32| world.rooms[id as usize].coordinates.iter()
+                .map(|&p| distance(source, p)).min().unwrap();
+            assert_eq!((score(first), score(second)), (2, 2));
+            let first_spot = world.free_crate_spot(&kwd, first).expect("viable first room");
+            let room = &world.rooms[second as usize];
+            let (floor, _) = world.room_furniture_tiles(&kwd, room);
+            let legal: Vec<_> = room.coordinates.iter().copied()
+                .filter(|p| !floor.contains(p) && room_accessible(&world, &kwd, None, *p, second))
+                .collect();
+            let furniture = world.objects().find(|(_, o)| o.object_id == 31).unwrap().1.clone();
+            for &(x, z) in &legal[3..] {
+                world.push_object(WorldObject {
+                    position: [f32::from(x), furniture.position[1], f32::from(z)],
+                    ..furniture.clone()
+                });
+            }
+            world.register_workshop_room(&kwd, second);
+            assert_eq!(world.crate_capacity(&kwd, second), 9);
+            let second_spot = world.free_crate_spot(&kwd, second).expect("viable second room");
+            if saturated {
+                let (x, z) = legal[2];
+                world.push_object(WorldObject {
+                    position: [f32::from(x), furniture.position[1], f32::from(z)],
+                    ..furniture
+                });
+                for _ in 0..6 {
+                    let object = drop_crate(&mut world, 5.0, 2.0, PLAYER);
+                    world.store_workshop_crate(&kwd, second, object, ResearchableType::Trap, 1, None);
+                }
+                assert_eq!(world.workshop_crate_count(second), 6);
+                assert_eq!(world.crate_capacity(&kwd, second), 9);
+                assert_eq!(world.free_crate_spot(&kwd, second), None);
+            }
+
+            let object = drop_crate(&mut world, 5.0, 2.0, PLAYER);
+            let worker = WorldCreatureId(0);
+            let mut rng = JavaRandom::new(9);
+            world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+            assert_eq!(claimed_pickup(&world, worker), Some((object, HaulPhase::Fetch)));
+            let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
+            let expected = if saturated { (first, first_spot) } else { (second, second_spot) };
+            assert!(matches!(
+                world.creatures[0].haul_work,
+                Some(HaulWork::FetchObject {
+                    object: picked, storage: Some(target), phase: HaulPhase::Deliver,
+                }) if picked == object && target == expected
+            ), "saturated={saturated}: expected {expected:?}, got {:?}", world.creatures[0].haul_work);
+            world.creatures[0].pose.position = center(expected.1);
+            world.creatures[0].stop_navigation();
+            let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
+            assert_eq!(world.find_crate(object).map(|(room, _)| room), Some(expected.0));
+        }
+    }
+
+    fn workshop_restack_fixture() -> (KwdFile, World, u32, [WorldObjectId; 4]) {
+        use ok_assets::kwd::catalog::GameObject;
+
+        let mut kwd = crate_fetch_kwd();
+        let trap = haul_kwd().things.unwrap().into_iter()
+            .find(|thing| matches!(thing, Thing::Trap(_))).unwrap();
+        kwd.things.as_mut().unwrap().push(trap);
+        kwd.traps = haul_kwd().traps;
+        // Distinct, exactly representable widths prove that restacking uses
+        // the first surviving crate's width, not the one that was picked up.
+        kwd.objects = Some([(40, 0.25), (41, 0.375), (42, 0.5), (43, 0.25)]
+            .into_iter().map(|(id, width)| (id, GameObject {
+                object_id: id, width, hp: 10, ..GameObject::default()
+            })).collect());
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let room = world.rooms.iter().position(|room| room.room_id == manufacture::WORKSHOP_ROOM_ID).unwrap() as u32;
+        let (other_x, other_z) = (2, 1);
+        let ids = std::array::from_fn(|index| {
+            let kind = 40 + index as u8;
+            let id = drop_crate_with_object_id(&mut world, 5.0, 5.0, PLAYER, kind);
+            let object = world.objects[id.0].as_mut().unwrap();
+            object.health = crate::world::object_health(&kwd, kind);
+            object.rotation = index as f32 * 0.25;
+            world.store_workshop_crate(&kwd, room, id, ResearchableType::Trap, 1,
+                (index == 3).then_some((other_x, other_z)));
+            id
+        });
+        let floor = crate::world::FLOOR_HEIGHT;
+        let layout = [[1.0-0.135, floor, 1.0], [1.0+0.135, floor, 1.0],
+            [1.0, floor+0.25, 1.0], [2.0, floor, 1.0]];
+        for (id, position) in ids.into_iter().zip(layout) {
+            assert_eq!(world.object(id).unwrap().position, position);
+        }
+        assert_eq!(world.workshop_crate_count(room), 4);
+        assert_eq!(world.free_crate_spot(&kwd, room), Some((other_x, other_z)));
+        (kwd, world, room, ids)
+    }
+
+    fn assert_workshop_restack(
+        kwd: &KwdFile, world: &World, room: u32, ids: [WorldObjectId; 4], removed_index: usize,
+    ) {
+        let expected: Vec<_> = ids.into_iter().enumerate()
+            .filter(|&(index, _)| index != removed_index)
+            .collect();
+        let survivors: Vec<_> = world.workshops[&room].crates.iter().map(|entry| entry.object).collect();
+        assert_eq!(survivors, expected.iter().map(|&(_, id)| id).collect::<Vec<_>>());
+        assert_eq!(world.workshop_crate_count(room), 3);
+        assert_eq!(world.free_crate_spot(kwd, room), Some((1, 1)));
+        let floor = crate::world::FLOOR_HEIGHT;
+        let width = if removed_index == 0 { 0.375_f32 } else { 0.25_f32 };
+        let offset = (width + 0.02) / 2.0;
+        let layout = [[1.0-offset, floor, 1.0], [1.0+offset, floor, 1.0], [2.0, floor, 1.0]];
+        for ((index, id), position) in expected.into_iter().zip(layout) {
+            let obj = world.object(id).unwrap();
+            assert_eq!(obj.position, position, "removed index {removed_index}, survivor {index}");
+            assert_eq!(obj.owner_id, PLAYER);
+            assert_eq!(obj.object_id, 40 + index as u8);
+            assert_eq!(obj.rotation, index as f32 * 0.25);
+            assert_eq!(obj.health.unwrap().current, 10);
+            let component = world.crate_components.get(&id.0).unwrap();
+            assert_eq!((component.kind, component.type_id), (ResearchableType::Trap, 1));
+        }
+    }
+
+    #[test]
+    fn workshop_restack_on_specialized_pickup() {
+        for removed in 0..3 {
+            let (kwd, mut world, room, ids) = workshop_restack_fixture();
+            let worker = WorldCreatureId(0);
+            let selected = ids[removed];
+            let blueprint = BlueprintRef::Trap(0);
+            let capacity = world.crate_capacity(&kwd, room);
+            world.creatures[0].haul_work = Some(HaulWork::Crate {
+                object: selected, blueprint, phase: HaulPhase::Fetch,
+            });
+            world.creatures[0].pose.position = center((1, 1));
+            let mut rng = JavaRandom::new(9);
+            let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
+            assert!(matches!(world.creatures[0].haul_work,
+                Some(HaulWork::Crate { object, phase: HaulPhase::Deliver, .. }) if object == selected));
+            assert!(world.find_crate(selected).is_none());
+            assert!(world.object(selected).is_some());
+            assert!(world.crate_components.contains_key(&selected.0));
+            assert_eq!(world.crate_capacity(&kwd, room), capacity);
+            assert_workshop_restack(&kwd, &world, room, ids, removed);
+        }
+    }
+
+    #[test]
+    fn workshop_restack_on_stored_crate_destruction() {
+        for removed in 0..3 {
+            let (kwd, mut world, room, ids) = workshop_restack_fixture();
+            let capacity = world.crate_capacity(&kwd, room);
+            // Run the real damage path, not a manual storage vector mutation.
+            assert!(world.damage_object(ids[removed], 10));
+            world.tick_health(&kwd, 0.1, 1.0 / 30.0);
+            assert!(world.object(ids[removed]).is_none());
+            assert!(world.find_crate(ids[removed]).is_none());
+            assert_eq!(world.crate_capacity(&kwd, room), capacity);
+            assert_workshop_restack(&kwd, &world, room, ids, removed);
+
+            let survivors: Vec<_> = ids[..3].iter().enumerate()
+                .filter_map(|(i, &id)| (i != removed).then_some(id)).collect();
+            assert!(world.damage_object(survivors[0], 10));
+            world.tick_health(&kwd, 0.2, 1.0 / 30.0);
+            assert_eq!(world.object(survivors[1]).unwrap().position,
+                [1.0, crate::world::FLOOR_HEIGHT, 1.0]);
+            assert_eq!(world.object(ids[3]).unwrap().position,
+                [2.0, crate::world::FLOOR_HEIGHT, 1.0]);
+        }
+    }
+
+    /// A real workshop contains a placeable trap crate. Put two workers and
+    /// a trap blueprint on its land, without forcing any task or Stored state.
+    fn specialized_workshop_delivery() -> (KwdFile, World, WorldObjectId, JavaRandom) {
+        let mut kwd = two_pickup_workers(6, 7);
+        let mut trap_source = haul_kwd();
+        kwd.traps = trap_source.traps.take();
+        let trap = trap_source.things.take().unwrap().into_iter()
+            .find(|thing| matches!(thing, Thing::Trap(_)))
+            .expect("trap blueprint fixture");
+        kwd.things.as_mut().unwrap().push(trap);
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let object = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+        let room = world.rooms.iter().position(|room| {
+            room.room_id == manufacture::WORKSHOP_ROOM_ID
+        }).expect("workshop") as u32;
+        world.store_workshop_crate(&kwd, room, object, ResearchableType::Trap, 1, None);
+        assert!(world.find_crate(object).is_some());
+        let (first, second) = (WorldCreatureId(0), WorldCreatureId(1));
+        let mut rng = JavaRandom::new(9);
+        world.assign_diggers(&kwd, vec![(first, WorkRequest::Enter)], 0.0, &mut rng);
+        assert!(matches!(
+            world.creatures[first.0].haul_work,
+            Some(HaulWork::Crate { object: reserved, phase: HaulPhase::Fetch, .. })
+                if reserved == object
+        ), "first worker reserved specialized delivery without leaving storage");
+
+        world.assign_diggers(&kwd, vec![(second, WorkRequest::Enter)], 0.02, &mut rng);
+        assert!(world.creatures[second.0].haul_work.is_none());
+        assert!(world.find_crate(object).is_some(), "reservation is not yet pickup");
+
+        let [x, _, z] = world.object(object).expect("stored crate").position;
+        world.creatures[first.0].pose.position = [x, z];
+        world.creatures[first.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, first, 0.1, 1.0 / 30.0, &mut rng);
+        assert!(world.find_crate(object).is_none(), "actual specialized pickup frees workshop slot");
+        assert!(matches!(
+            world.creatures[first.0].haul_work,
+            Some(HaulWork::Crate { object: carried, phase: HaulPhase::Deliver, .. })
+                if carried == object
+        ));
+        world.creatures[first.0].pose.position = [5.0, 5.0];
+        world.tick_hauling();
+        assert_eq!(world.object(object).expect("carried crate").position, [5.0, super::super::FLOOR_HEIGHT, 5.0]);
+        (kwd, world, object, rng)
+    }
+
+    #[test]
+    fn live_specialized_carrier_excludes_generic_pickup_of_the_same_crate() {
+        let (kwd, mut world, object, mut rng) = specialized_workshop_delivery();
+        let second = WorldCreatureId(1);
+        world.assign_diggers(&kwd, vec![(second, WorkRequest::Enter)], 0.2, &mut rng);
+        if let Some((picked, phase)) = claimed_pickup(&world, second) {
+            assert_eq!((picked, phase), (object, HaulPhase::Fetch));
+            let [x, _, z] = world.object(object).expect("still carried").position;
+            world.creatures[second.0].pose.position = [x, z];
+            world.creatures[second.0].stop_navigation();
+            let _ = world.tick_digger(&kwd, second, 0.23, 1.0 / 30.0, &mut rng);
+            assert_eq!(
+                claimed_pickup(&world, second), None,
+                "second worker reached the moving specialized crate and entered generic pickup/delivery while first carried it",
+            );
+            panic!("second worker was assigned a generic pickup for the active specialized crate");
+        }
+        // The restriction is for one exact object, not the carrier's tile,
+        // room capacity or crate kind.
+        let other = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+        world.assign_diggers(&kwd, vec![(second, WorkRequest::Enter)], 0.26, &mut rng);
+        assert_eq!(claimed_pickup(&world, second), Some((other, HaulPhase::Fetch)));
+        assert!(matches!(
+            world.creatures[0].haul_work,
+            Some(HaulWork::Crate { object: carried, phase: HaulPhase::Deliver, .. })
+                if carried == object
+        ));
+    }
+
+    #[test]
+    fn selling_blueprint_and_letting_the_carrier_cancel_releases_the_crate() {
+        let (kwd, mut world, object, mut rng) = specialized_workshop_delivery();
+        assert!(world.sell_trap(&kwd, (9, 6), PLAYER));
+        let first = WorldCreatureId(0);
+        let _ = world.tick_digger(&kwd, first, 0.2, 1.0 / 30.0, &mut rng);
+        assert!(world.creatures[first.0].haul_work.is_none(), "invalid blueprint cancelled by actual worker tick");
+        assert!(world.object(object).is_some());
+        assert!(world.find_crate(object).is_none());
+        let second = WorldCreatureId(1);
+        world.assign_diggers(&kwd, vec![(second, WorkRequest::Enter)], 0.23, &mut rng);
+        assert_eq!(claimed_pickup(&world, second), Some((object, HaulPhase::Fetch)));
+    }
+
+    #[test]
+    fn death_releases_a_specialized_carried_crate_without_restoring_storage() {
+        let (kwd, mut world, object, mut rng) = specialized_workshop_delivery();
+        let first = WorldCreatureId(0);
+        world.process_death(&kwd, first);
+        assert_eq!(world.creatures[first.0].condition, CreatureCondition::Dead);
+        assert!(world.creatures[first.0].haul_work.is_none());
+        assert!(world.object(object).is_some());
+        assert!(world.find_crate(object).is_none());
+        let second = WorldCreatureId(1);
+        world.assign_diggers(&kwd, vec![(second, WorkRequest::Enter)], 0.2, &mut rng);
+        assert_eq!(claimed_pickup(&world, second), Some((object, HaulPhase::Fetch)));
+    }
+
+    #[test]
+    fn workshop_crate_leaves_generic_fetch_queue_after_delivery() {
+        use ok_assets::kwd::catalog::{object_flag, GameObject};
+
+        let mut kwd = crate_fetch_kwd();
+        kwd.objects = Some(
+            [(
+                40,
+                GameObject {
+                    object_id: 40,
+                    flags: object_flag::PLACEABLE,
+                    pick_up_priority: 10,
+                    ..GameObject::default()
+                },
+            )]
+            .into(),
+        );
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let worker = WorldCreatureId(0);
+        let dropped_tile = (5, 5);
+        let drop_position = center(dropped_tile);
+        let object = drop_crate(&mut world, drop_position[0], drop_position[1], PLAYER);
+        let mut rng = JavaRandom::new(9);
+
+        world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+        assert!(matches!(
+            world.creatures[worker.0].haul_work,
+            Some(HaulWork::FetchObject { object: assigned, phase: HaulPhase::Fetch, .. })
+                if assigned == object
+        ), "loose placeable crate starts a generic fetch");
+
+        world.creatures[worker.0].pose.position = drop_position;
+        world.creatures[worker.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
+        let Some(HaulWork::FetchObject {
+            object: carried,
+            storage: Some((room, stack_tile)),
+            phase: HaulPhase::Deliver,
+        }) = world.creatures[worker.0].haul_work else {
+            panic!("generic fetch should become delivery to an available workshop");
+        };
+        assert_eq!(carried, object);
+        assert!(world.crate_capacity(&kwd, room) > 1, "fixture leaves storage capacity after delivery");
+        world.creatures[worker.0].pose.position = center(stack_tile);
+        world.creatures[worker.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
+        assert!(world.creatures[worker.0].haul_work.is_none());
+        assert_eq!(
+            world.workshops[&room].crates.iter().map(|krate| krate.object).collect::<Vec<_>>(),
+            vec![object],
+        );
+
+        // Another idle pass may not pick up an item already accepted by its
+        // workshop, even though that workshop is not full.
+        world.creatures[worker.0].pose.position = center((6, 5));
+        world.creatures[worker.0].stop_navigation();
+        world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.3, &mut rng);
+        let reassignment = &world.creatures[worker.0].haul_work;
+        assert!(
+            reassignment.is_none(),
+            "stored Workshop crate {object:?} was requeued as a generic fetch: {reassignment:?}",
+        );
+
+        // Another loose crate on precisely the same floor tile is eligible.
+        // Storage belongs to the object ID, not the tile or the room.
+        let stack = center(stack_tile);
+        let released = drop_crate(&mut world, stack[0], stack[1], PLAYER);
+        world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.4, &mut rng);
+        assert!(matches!(
+            world.creatures[worker.0].haul_work,
+            Some(HaulWork::FetchObject { object, phase: HaulPhase::Fetch, .. })
+                if object == released
+        ), "a different loose crate on the stored crate's tile remains eligible");
+    }
+
+
     /// Паритет `isPlayerCapacityFull`: полная Мастерская — ящик не
     /// подбирается вовсе (задачи подбора нет).
     #[test]
@@ -3497,18 +4552,19 @@ mod tests {
         );
     }
 
-    /// Паритет `isPickableByPlayerCreature`: нейтральный ящик у верстака
-    /// не подбирается (у нейтрального объекта подбор запрещён).
+    /// Без каталога сохраняется прежний консервативный допуск Rust.
+    /// При известном PLACEABLE нейтральный объект на своей земле доступен.
     #[test]
-    fn neutral_crate_is_not_fetched() {
+    fn neutral_crate_without_definition_keeps_ownership_fallback() {
         let kwd = crate_fetch_kwd();
+        assert!(kwd.objects.is_none());
         let mut world = World::new(&kwd, &[PLAYER]).expect("world");
         drop_crate(&mut world, 1.0, 3.0, super::super::NEUTRAL_PLAYER_ID);
         let mut rng = JavaRandom::new(9);
         world.assign_diggers(&kwd, vec![(WorldCreatureId(0), WorkRequest::Enter)], 0.0, &mut rng);
         assert!(
             world.creatures[0].haul_work.is_none(),
-            "нейтральный ящик не подбирается (isPickableByPlayerCreature)"
+            "без определения нейтральный ящик не подбирается"
         );
     }
 
@@ -3635,6 +4691,112 @@ mod tests {
         let work = world.creatures[id.0].dig_work.expect("digging continues");
         assert_eq!(work.tile, (1, 0));
         assert!(work.elapsed.is_some());
+    }
+
+    fn worker_party_follow_fixture(fighter: bool, hostile_trap: bool) -> (KwdFile, World, [WorldCreatureId; 3]) {
+        use ok_assets::kwd::things::{objective, GoodCreature, HeroParty};
+        let (mut kwd, good) = (fixture(), crate::keeper::GOOD_PLAYER_ID as u8);
+        kwd.things.as_mut().unwrap().clear();
+        if fighter {
+            let def = kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap();
+            def.fight_style = 1;
+            def.melee_damage = 10;
+            def.melee_range = 1.0;
+            def.attributes.distance_can_see = 4.0;
+        }
+        if hostile_trap {
+            use ok_assets::kwd::catalog2::Trap;
+            use ok_assets::kwd::things::TrapThing;
+            kwd.traps = Some([(1, Trap { trap_id: 1, health: 100, ..Trap::default() })].into());
+            kwd.things.as_mut().unwrap().push(Thing::Trap(TrapThing {
+                trap_id: 1, pos_x: 2, pos_y: 1, number_of_shots: 1, player_id: PLAYER,
+                ..TrapThing::default()
+            }));
+        }
+        let mut world = World::new(&kwd, &[PLAYER, good]).unwrap();
+        let party = HeroParty {
+            id: 7,
+            hero_party_members: [
+                (1, thing_creature_flag::LEADER, objective::WAIT),
+                (2, thing_creature_flag::FOLLOWER, objective::NONE),
+                (5, thing_creature_flag::FOLLOWER, objective::NONE),
+            ].into_iter().map(|(x, flag, objective)| GoodCreature {
+                base: CreatureThing {
+                    pos_x: x, pos_y: 1, creature_id: 1, level: 1,
+                    initial_health: 100, flags: flag | if fighter { thing_creature_flag::WILL_FIGHT } else { 0 },
+                    ..CreatureThing::default()
+                },
+                objective,
+                ..GoodCreature::default()
+            }).collect(),
+            ..HeroParty::default()
+        };
+        let ids: [WorldCreatureId; 3] = world.spawn_hero_party(&kwd, &party).try_into().unwrap();
+        assert!(ids.iter().all(|id| world.creatures[id.0].worker && world.creatures[id.0].owner_id == good));
+        assert!(world.creatures[ids[0].0].is_leader);
+        assert!(world.creatures[ids[0].0].party_id.is_some());
+        (kwd, world, ids)
+    }
+
+    #[test]
+    fn worker_party_follow_prefers_living_leader_and_only_navigates_when_far() {
+        use crate::level_simulation::LevelSimulation;
+        use crate::world::AiState;
+        use std::time::Duration;
+        let (kwd, mut world, [leader, near, far]) = worker_party_follow_fixture(false, false);
+        let mut simulation = LevelSimulation::new(&world, 21);
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(35), |tick, world| {
+            let lead = &world.creatures[leader.0];
+            assert!(lead.is_leader);
+            assert_ne!(lead.ai_state, Some(AiState::Follow));
+            assert!(lead.follow_target.is_none());
+            for id in [near, far] {
+                let follower = &world.creatures[id.0];
+                assert_eq!(follower.follow_target, Some(leader), "tick {tick} id={id:?}");
+                assert_eq!(follower.ai_state, Some(AiState::Follow));
+                assert_eq!(follower.recorded_state, Some(AiState::Follow));
+                assert_eq!(follower.hero_objective_kind, ok_assets::kwd::things::objective::NONE);
+                assert!(!follower.has_task());
+                assert!(world.gold_work_target(id).is_none());
+            }
+            assert!(world.creatures[near.0].navigation().is_none());
+            let route = world.creatures[far.0].navigation().expect("distant follower has a route");
+            assert!(route.target.0.abs_diff(1) <= 1 && route.target.1.abs_diff(1) <= 1);
+        });
+    }
+
+    #[test]
+    fn worker_party_follow_yields_to_initial_visible_hostile_trap_for_fighter() {
+        use crate::level_simulation::LevelSimulation;
+        use crate::world::AiState;
+        use std::time::Duration;
+        for hostile_trap in [false, true] {
+            let (kwd, mut world, [leader, worker, _]) = worker_party_follow_fixture(true, hostile_trap);
+            assert!(world.creatures[worker.0].fighter && !world.creatures[worker.0].peaceful);
+            assert_eq!(world.traps.len(), usize::from(hostile_trap));
+            let mut sim = LevelSimulation::new(&world, 21);
+            sim.advance_to(&mut world, &kwd, Duration::from_millis(1), |_, world| {
+                let actor = &world.creatures[worker.0];
+                if hostile_trap {
+                    assert_eq!(actor.ai_state, Some(AiState::MeleeAttack));
+                    assert!(actor.follow_target.is_none());
+                    assert!(world.traps[0].health < 100);
+                } else {
+                    assert_eq!(actor.ai_state, Some(AiState::Follow));
+                    assert_eq!(actor.follow_target, Some(leader));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn worker_party_follow_does_not_take_keeper_worker_out_of_worker_queue() {
+        let kwd = fixture();
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let id = WorldCreatureId(0);
+        let request = world.tick_digger(&kwd, id, 1.0 / 30.0, 1.0 / 30.0, &mut JavaRandom::new(21));
+        assert_eq!(request, Some(WorkRequest::Enter));
+        assert!(world.creatures[0].follow_target.is_none());
     }
 
     /// Рабочий-лидер геройской партии: владелец GOOD не отсекает такт,

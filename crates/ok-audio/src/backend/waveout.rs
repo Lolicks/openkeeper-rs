@@ -40,6 +40,16 @@ pub struct AudioBackend {
 }
 
 impl AudioBackend {
+    /// Для проверок команд микшера без потока и системного устройства.
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self {
+            buffers: mpsc::sync_channel(BUFFER_COUNT).0,
+            control: mpsc::channel().0,
+            thread: None,
+        }
+    }
+
     /// Открывает устройство 44100 Гц, стерео, i16 и запускает поток вывода.
     pub fn start() -> Result<Self, BackendError> {
         let (buffer_tx, buffer_rx) = mpsc::sync_channel(BUFFER_COUNT);

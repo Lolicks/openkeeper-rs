@@ -8,3 +8,37 @@ three_per_open_side|####/#.d#/####|1,1,0;1,1,0;1,1,0;1,1,0|1+2,1|12|2,1|1 -:0/2,
 finite_gold|#####/#.g.#/#####|1,1,0|1+2,1|16|2,1|1 2,1:0 4:10:21:1 -;2 2,1*:8 4:6:13:1 -;6 2,1*:12 4:2:5:1 1,1:4;7 2,1:12 4:2:5:1 1,1:4;8 2,1*:12 2:20:0:0 1,1:9;14 ->3,1:12 2:20:0:0 1,1:9
 gems_overflow|#####/#.G##/#####|1,1,100;1,1,100|1+2,1|12|2,1|1 2,1:12/2,1:12 5:10:1:1 -;2 2,1*:12/2,1*:12 5:10:1:1 1,1:9/1,1:9;3 2,1*:12/2,1:12 5:10:1:1 1,1:9/1,1:9;4 -:12/2,1*:12 5:10:1:1 1,1:18/1,1:9;5 -:12/-:12 5:10:1:1 1,1:18/1,1:9
 pickup_next_tick|#####/#.G##/#####|1,1,100;1,1,0|1+2,1|12|2,1|1 2,1:0/2,1:12 5:10:1:1 -;2 2,1*:12/2,1*:9 5:10:1:1 1,1:9;3 2,1*:12/2,1:12 5:10:1:1 1,1:6;4 -:12/2,1*:12 5:10:1:1 1,1:15;5 -:12/-:12 5:10:1:1 1,1:15
+
+# Columns: pickup|case|near priority (distance 1)|far priority (distance 3)|near score|far score|winner
+# pickup|far-zero-beats-near-255|255|0|256|3|far
+# pickup|near-zero-beats-far-255|0|255|1|258|near
+# pickup|equal-priority-nearest|37|37|38|40|near
+# pickup|distance-overcomes-priority|2|1|3|4|near
+
+# Fetch-path: worker (6,5), two loose crates at y=5, priority 25, free storage.
+# Full-height solid wall. Fields: case|wall x|first x|second x|assigned x (- = none).
+# fetch-path|island-fallback|5|4|10|10
+# fetch-path|adjacent-but-solid|5|5|10|10
+# fetch-path|neither-reachable|5|5|3|-
+# fetch-path|already-there|5|6|10|6
+# fetch-path|blocked-start|6|6|10|10
+# fetch-path|reachable-nearer|9|5|3|5
+# fetch-path|unreachable-discovered-last|5|10|4|10
+
+# Fetch claim: same floor and storage, all y=5 and priority=25.
+# Fields: case|worker A x|worker B x|crate x|second crate x|A claim x|B claim x|after A cancels, reserve x for B.
+# - means absent. > means no retry for B because it already has work.
+# fetch-claim|single|6|7|5|-|5|-|5
+# fetch-claim|fallback|6|7|5|3|5|3|>
+# fetch-claim|closer-later-worker|8|6|5|1|1|5|>
+
+# Fetch eligibility on an open map: two workers (owners 3,4), one reachable loose crate (5,5), available storage for both.
+# Fields: case|object owner|tile owner|PLACEABLE|CAN_BE_PICKED_UP|assigned player's ID or -.
+# fetch-eligible|own-placeable|3|3|1|0|3
+# fetch-eligible|neutral-placeable-on-own-land|2|3|1|0|3
+# fetch-eligible|foreign-placeable-on-own-land|4|3|1|0|3
+# fetch-eligible|own-placeable-on-foreign-land|3|4|1|0|4
+# fetch-eligible|own-placeable-on-neutral-land|3|2|1|0|-
+# fetch-eligible|keeper-pickup-is-not-placeable|3|3|0|1|-
+# fetch-eligible|neither-flag|3|3|0|0|-
+# fetch-eligible|both-flags-in-foreign-territory|3|4|1|1|4

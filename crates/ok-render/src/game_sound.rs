@@ -566,12 +566,8 @@ fn sounds_for(world: &World, event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound
                 } else {
                     IMPACT_METAL1
                 };
-                add(
-                    &mut sounds,
-                    category(kwd, event.target_kind, event.target_id),
-                    impact,
-                    position,
-                );
+                // Java addShotHit: категория выстрела, материал цели.
+                add(&mut sounds, subject, impact, position);
             }
         }
         _ => {}
@@ -745,6 +741,66 @@ mod tests {
 
     fn event(event_type: GameEventType) -> GameEvent {
         GameEvent::new(event_type)
+    }
+
+    // Same synthetic cases as ShotImpactCategoryParityTest on the pinned Java engine.
+    #[test]
+    fn recoil_impact_uses_shot_bank_and_victim_material() {
+        use ok_assets::kwd::catalog2::Shot;
+        use ok_assets::kwd::creatures::Creature;
+        use ok_assets::kwd::terrain::Terrain;
+        use ok_assets::kwd::{BridgeTerrainType, GameMap, Tile};
+
+        let shot = |name: &str, flags| Shot {
+            sound_category: name.to_owned(), flags, ..Shot::default()
+        };
+        let victim = |material| Creature {
+            sound_category: "VICTIM_BANK".to_owned(), material, ..Creature::default()
+        };
+        let kwd = KwdFile {
+            shots: Some([
+                (1, shot("SHOT_BANK", shot_flag::RECOIL)),
+                (2, shot("", shot_flag::RECOIL)),
+                (3, shot("SHOT_BANK", 0)),
+            ].into()),
+            creatures: Some([(4, victim(Material::Flesh)), (5, victim(Material::Rock))].into()),
+            map: Some(GameMap {
+                width: 1, height: 1,
+                tiles: vec![Tile {
+                    terrain_id: 1, player_id: 0, bridge: BridgeTerrainType::None, unknown: 0,
+                }],
+            }),
+            terrain_tiles: Some([(1, Terrain { terrain_id: 1, ..Terrain::default() })].into()),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[]).expect("synthetic world");
+        for (shot_id, kind, target_id, expected) in [
+            (1, ThingFlag::Creature, 4, Some(0x114)),
+            (1, ThingFlag::Creature, 5, Some(0x1BB)),
+            (1, ThingFlag::Creature, 9, Some(0x1BB)), // missing target definition
+            (2, ThingFlag::Creature, 4, None),        // no fallback to victim bank
+            (3, ThingFlag::Creature, 4, None),        // no recoil
+            (1, ThingFlag::Object, 4, None),
+        ] {
+            let mut hit = GameEvent::new(GameEventType::ShotHit).at_tile((0, 0));
+            hit.subject_kind = Some(ThingFlag::Shot);
+            hit.subject_id = shot_id;
+            hit.target_kind = Some(kind);
+            hit.target_id = target_id;
+            // Production notify_shot_hit takes this field from the victim definition.
+            hit.target_material = kwd.creatures.as_ref().unwrap().get(&(target_id as i16))
+                .map(|def| def.material);
+            let actual: Vec<_> = sounds_for(&world, &hit, &kwd).into_iter().map(|cue| {
+                let EventSound::Clip { category, event, position } = cue else {
+                    panic!("unexpected speech for shot impact");
+                };
+                (category, event, position)
+            }).collect();
+            let expected: Vec<_> = expected.into_iter()
+                .map(|id| ("SHOT_BANK".to_owned(), id, Some(Position::new(0.0, 0.0))))
+                .collect();
+            assert_eq!(actual, expected, "shot {shot_id}, target {kind:?} {target_id}");
+        }
     }
 
     #[test]

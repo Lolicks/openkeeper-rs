@@ -1,0 +1,15 @@
+# Synthetic TCHC archive: block, decimal offset, hex octets.
+# Exact separator aliases surround a case variant and unrelated entry.
+# DIR names: A\TileMM0, A/tileMM0, Island, A/TileMM0, Tail.
+dir 0 54 43 48 43 3e 00 00 00 01 00 00 00 05 00 00 00
+dir 16 41 5c 54 69 6c 65 4d 4d 30 00 00 00 00 00
+dir 30 41 2f 74 69 6c 65 4d 4d 30 00 1c 00 00 00
+dir 44 49 73 6c 61 6e 64 00 38 00 00 00
+dir 55 41 2f 54 69 6c 65 4d 4d 30 00 54 00 00 00
+dir 69 54 61 69 6c 00 70 00 00 00
+# DAT rows: 20-byte headers and two DC-only texture words.
+dat 0 08 00 00 00 08 00 00 00 10 00 00 00 01 00 02 00 00 00 00 00 22 22 22 22 22 22 22 22
+dat 28 10 00 00 00 08 00 00 00 10 00 00 00 03 00 04 00 00 00 00 00 22 22 22 22 22 22 22 22
+dat 56 08 00 00 00 08 00 00 00 10 00 00 00 05 00 06 00 00 00 00 00 22 22 22 22 22 22 22 22
+dat 84 18 00 00 00 08 00 00 00 10 00 00 00 07 00 08 00 80 00 00 00 22 22 22 22 22 22 22 22
+dat 112 08 00 00 00 08 00 00 00 10 00 00 00 09 00 0a 00 00 00 00 00 22 22 22 22 22 22 22 22

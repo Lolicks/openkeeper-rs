@@ -1,5 +1,87 @@
 gradle.projectsEvaluated {
     def root = gradle.rootProject
+    root.tasks.named('test', Test).configure { task ->
+        // JUnit reads these files outside Gradle. Key each fixture separately:
+        // even two paths exchanged between tests must invalidate the old result.
+        def staged = { name ->
+            root.file("src/test/java/toniarts/openkeeper/tools/convert/map/${name}ParityTest.java").isFile()
+        }
+        def traces = [:]
+        def blanks = new LinkedHashSet<String>()
+        def env = { String key ->
+            def value = root.providers.environmentVariable(key).orNull
+            if (value != null && value.isBlank()) {
+                blanks.add(key)
+                return null
+            }
+            return value
+        }
+        def direct = [
+            PlayerResearch: 'RESEARCH', LibraryResearch: 'LIBRARY', Navigation: 'NAVIGATION',
+            Movement: 'MOVEMENT', ResearchWork: 'RESEARCH_WORK', TilePicker: 'TILE_PICKER',
+            TileSelection: 'TILE_SELECTION', DigWork: 'DIG_WORK', Hatchery: 'HATCHERY',
+            Lair: 'LAIR', Pay: 'PAY', Mood: 'MOOD', Combat: 'COMBAT', Spell: 'SPELL',
+            Pit: 'PIT', Heart: 'HEART', Experience: 'EXPERIENCE', Disturbance: 'DISTURBANCE',
+            Mana: 'MANA', Slap: 'SLAP', Pray: 'PRAY', Hero: 'HERO', Casino: 'CASINO', Prison: 'PRISON'
+        ]
+        direct.each { name, suffix ->
+            if (!staged(name)) return
+            def key = "OPENKEEPER_${suffix}_TRACE".toString()
+            def value = env(key)
+            if (value != null) {
+                traces[key] = root.file(value)
+            } else if (name in ['Hero', 'Pray', 'Casino', 'Prison']) {
+                // Mirror tracePath() when an individual test runs without CI env.
+                for (def dir = root.projectDir; dir != null; dir = dir.parentFile) {
+                    def file = new File(dir, "crates/ok-game/tests/fixtures/${name.toLowerCase(Locale.ROOT)}.trace")
+                    if (file.exists()) {
+                        traces[key] = file
+                        break
+                    }
+                    if (dir != root.projectDir && name in ['Casino', 'Prison']) break
+                }
+            }
+        }
+        // Some tests use resolveSibling() rather than reading the anchor itself.
+        def sibling = { name, suffix, filename ->
+            if (!staged(name)) return
+            def anchor = env("OPENKEEPER_${suffix}_TRACE")
+            if (anchor) {
+                def file = new File(root.file(anchor).parentFile, filename)
+                // The older ClaimScanLight test does not have a slab case.
+                if (file.exists()) traces[filename] = file
+            }
+        }
+        sibling('SpawnClock', 'HATCHERY', 'spawn_clock.trace')
+        sibling('SpawnSleep', 'LAIR', 'spawn_sleep.trace')
+        sibling('SleepClockOrder', 'LAIR', 'sleep_clock_order.trace')
+        sibling('TriggerClockPhase', 'LAIR', 'trigger_clock_phase.trace')
+        sibling('SetTimeLimitSigned', 'LAIR', 'set_time_limit_signed.trace')
+        sibling('TriggerSpawnClock', 'LAIR', 'trigger_spawn_clock.trace')
+        sibling('ClaimScanLight', 'TILE_PICKER', 'claim_scan_light.trace')
+        sibling('ClaimScanLight', 'TILE_PICKER', 'slab_fog.trace')
+        [LevelSetReload: 'level_set_reload.trace', LiquidTerrain: 'liquid_terrain.trace',
+         EngineTextureEntries: 'engine_texture_entries.trace',
+         ContainerPayloads: 'container_payloads.trace'].each { name, filename ->
+            if (!staged(name)) return
+            def workspace = env('GITHUB_WORKSPACE')
+            if (workspace) {
+                traces[filename] = new File(root.file(workspace), "crates/ok-assets/tests/fixtures/${filename}")
+            }
+        }
+        task.inputs.property('blankTraceBindings', blanks)
+        traces.each { key, file ->
+            task.inputs.file(file).withPropertyName(key).withPathSensitivity(PathSensitivity.NONE)
+        }
+        task.doFirst {
+            if (blanks) throw new GradleException("Blank parity trace binding: ${blanks}")
+            traces.each { key, file ->
+                if (!file.readLines('UTF-8').any { !it.isBlank() && !it.stripLeading().startsWith('#') }) {
+                    throw new GradleException("No data rows in ${key}: ${file}")
+                }
+            }
+        }
+    }
     root.tasks.withType(Test).configureEach {
         testLogging {
             exceptionFormat = 'full'

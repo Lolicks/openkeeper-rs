@@ -208,7 +208,11 @@ impl World {
             // Без сознания и мёртвые не устают. Пауза — только на настоящем
             // падении (`CreatureFall` с высотой): приземлившееся существо
             // в `fall_recovery` такт сна не пропускает.
-            if creature.condition != super::CreatureCondition::Mobile || creature.fall.is_some() {
+            // CreatureSleepSystem sees CreatureAi from the prior actor update.
+            // A new rescue can still have Unconscious, but it consumes debt
+            // if the target's AI already recorded SLEEPING after delivery.
+            let rescued_sleep = creature.is_rescued_into_bed() && creature.recorded_state == Some(AiState::Sleeping);
+            if (creature.condition != super::CreatureCondition::Mobile && !rescued_sleep) || creature.fall.is_some() {
                 continue;
             }
             let Some(sleep) = creature.sleep.as_mut() else { continue };
@@ -872,5 +876,158 @@ mod tests {
         let sleep = world.creatures[id.0].sleep.expect("sleep");
         assert_eq!(sleep.sleep_need, 10 * 30);
         assert_eq!(sleep.last_sleep_time, 100.0);
+    }
+
+    /// Java CarryCreatureToLairTask and HealthSystem split bed delivery from
+    /// the transition out of Unconscious. Exercise the delivering actor's real
+    /// tick, the target actor on either side of it, and the real Health pass.
+    #[test]
+    fn rescue_to_lair_clears_unconscious_in_health_pass() {
+        use crate::world::dig_work::{HaulPhase, HaulWork};
+        use ok_assets::kwd::variables::MiscVariable;
+
+        let mut wrong_timestamps = Vec::new();
+        let mut cases = Vec::new();
+        for hz in [8_u16, 30] {
+            for has_bed in [false, true] {
+                for delivery_first in [false, true] {
+                    cases.push((hz, has_bed, delivery_first, false));
+                }
+            }
+        }
+        // One paired positive control: without poison the next whole
+        // recovery second heals 10; with 4 poison it heals 6.
+        cases.push((8, true, true, true));
+        for (hz, has_bed, delivery_first, poisoned) in cases {
+            let (mut kwd, _) = fixture();
+            let things = kwd.things.as_mut().unwrap();
+            things.push(things[0].clone());
+            kwd.level.as_mut().unwrap().ticks_per_sec = hz;
+            for (kind, value) in [
+                (MiscType::CreatureDyingStateDurationSeconds, 5.0),
+                (MiscType::ModifyHealthOfCreatureInLairPerSecond, 10.0),
+            ] {
+                let key = kind.value();
+                kwd.vars.variables.insert(key, MiscVariable {
+                    variable_id: key, value, ..Default::default()
+                });
+            }
+            let mut world = World::new(&kwd, &[OWNER]).unwrap();
+            let worker = WorldCreatureId(0);
+            let target = WorldCreatureId(1);
+            let mut rng = JavaRandom::new(41);
+            let location = (3, 2);
+            let room = world.tile(3, 2).unwrap().room_id.unwrap();
+            if has_bed {
+                let def = kwd.creatures.as_ref().unwrap().get(&1).unwrap();
+                let bed = world.add_bed(&kwd, target, def, room, location, &mut rng).unwrap();
+                world.creatures[target.0].sleep.as_mut().unwrap().lair = Some(bed);
+            }
+
+            let dt = 1.0 / f32::from(hz);
+            for _ in 0..2 * hz {
+                world.advance_logic_time(dt);
+            }
+            // C10 checks which actor tick publishes SLEEPING. Give
+            // both engines the same stepped clock to keep this
+            // assertion separate from the C4 nominal-clock issue.
+            let entered_at = world.game_time();
+            let old_stamp = 0.5;
+            let subject = &mut world.creatures[target.0];
+            subject.condition = CreatureCondition::Unconscious;
+            // Bed branch: a countdown already due must not kill a
+            // delivered creature on the first Health pass.
+            subject.unconscious_since = Some(if has_bed { -4.0 } else { 0.0 });
+            subject.health.as_mut().unwrap().current = 0;
+            subject.hauled_by = Some(worker);
+            subject.ai_state = None;
+            subject.recorded_state = None;
+            subject.state_started_at = old_stamp;
+            subject.sleep.as_mut().unwrap().sleep_need = 3;
+            world.creatures[worker.0].worker = true;
+            world.creatures[worker.0].haul_work = Some(HaulWork::Rescue {
+                target, spot: Some(location), phase: HaulPhase::Deliver,
+            });
+
+            if !delivery_first {
+                world.tick_researcher(&kwd, target, entered_at, dt, &mut rng);
+            }
+            let _ = world.tick_digger(&kwd, worker, entered_at, dt, &mut rng);
+            if delivery_first {
+                world.tick_researcher(&kwd, target, entered_at, dt, &mut rng);
+            }
+            world.tick_hauling();
+            let subject = &world.creatures[target.0];
+            assert!(subject.hauled_by.is_none());
+            assert!(world.creatures[worker.0].haul_work.is_none());
+            if !has_bed {
+                let expected_hp = if hz == 8 { 24 } else { 89 };
+                assert_eq!(subject.condition, CreatureCondition::Mobile);
+                assert!(subject.unconscious_since.is_none());
+                assert!(subject.recuperating.is_none());
+                assert_eq!(subject.health.unwrap().current, expected_hp);
+                for _ in 0..2 {
+                    world.tick_health(&kwd, 2.0, dt);
+                }
+                assert_eq!(world.creatures[target.0].health.unwrap().current, expected_hp);
+                continue;
+            }
+
+            assert_eq!(subject.condition, CreatureCondition::Unconscious, "before Health");
+            assert_eq!(subject.unconscious_since, Some(-4.0));
+            assert_eq!(subject.ai_state, Some(AiState::Sleeping));
+            assert!(subject.recuperating.is_some());
+            assert_eq!(subject.recorded_state, delivery_first.then_some(AiState::Sleeping));
+            let expected_stamp = if delivery_first { entered_at } else { old_stamp };
+            let phase0 = subject.state_started_at();
+            if phase0 != expected_stamp {
+                wrong_timestamps.push(format!("{hz}Hz delivery_first={delivery_first} before Health: {phase0} != {expected_stamp}"));
+            }
+
+            // Sleep runs before Health: it counts rest only if the
+            // target actor already published its new SLEEPING state.
+            world.tick_sleep(&kwd, 2.0);
+            let need = if delivery_first { 2 } else { 3 };
+            assert_eq!(world.creatures[target.0].sleep().unwrap().sleep_need, need);
+            if poisoned {
+                world.creatures[target.0].poisoned = Some(crate::world::creatures::Poisoned {
+                    ticks_left: 2, damage: 4,
+                });
+            }
+            world.tick_health(&kwd, 2.0, dt);
+            let subject = &world.creatures[target.0];
+            if poisoned {
+                assert_eq!(subject.condition, CreatureCondition::Mobile,
+                    "poison before releasing Unconscious must consume one charge without damage");
+                assert_eq!(subject.poisoned.map(|poison| poison.ticks_left), Some(1));
+            }
+            assert_eq!(subject.condition, CreatureCondition::Mobile, "after Health");
+            assert!(subject.unconscious_since.is_none());
+            assert!(subject.recuperating.is_some());
+            assert_eq!(subject.health.unwrap().current, 0, "no floor wake-up or early healing");
+
+            // Both actors have now had a normal tick after Health.
+            world.advance_logic_time(dt);
+            let next_tick = world.game_time();
+            world.tick_researcher(&kwd, target, next_tick, dt, &mut rng);
+            let phase1 = world.creatures[target.0].state_started_at();
+            let expected_stamp = if delivery_first { entered_at } else { next_tick };
+            if phase1 != expected_stamp {
+                wrong_timestamps.push(format!("{hz}Hz delivery_first={delivery_first} after Health/AI: {phase1} != {expected_stamp}"));
+            }
+            eprintln!("{hz}Hz delivery_first={delivery_first} AI stamp before={:016x} after={:016x}",
+                phase0.to_bits(), phase1.to_bits());
+            world.tick_health(&kwd, 3.0, dt);
+            world.tick_health(&kwd, 3.0, dt);
+            let subject = &world.creatures[target.0];
+            assert_eq!(subject.condition, CreatureCondition::Mobile);
+            assert_eq!(subject.ai_state, Some(AiState::Sleeping));
+            assert_eq!(subject.health.unwrap().current, if poisoned { 6 } else { 10 },
+                "one recovery and, if still poisoned, one damage charge at the boundary");
+            if poisoned {
+                assert!(subject.poisoned.is_none());
+            }
+        }
+        assert!(wrong_timestamps.is_empty(), "publication after bed rescue:\n{}", wrong_timestamps.join("\n"));
     }
 }

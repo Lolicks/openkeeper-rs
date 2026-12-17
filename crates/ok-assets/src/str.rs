@@ -189,7 +189,9 @@ impl StrFile {
 /// Порт `decodeEntry`: чанки [word: тип+длина], выравнивание на 4.
 fn decode_entry(codepage: &MbToUniFile, data: &[u8]) -> Option<String> {
     let mut r = ByteReader::new(data);
-    let mut buffer = String::new();
+    // Java's StringBuilder concatenates UTF-16 code units, including across
+    // adjacent STRING chunks. Decode only once the whole entry is complete.
+    let mut units = Vec::new();
     let mut chunk_type;
 
     loop {
@@ -205,13 +207,13 @@ fn decode_entry(codepage: &MbToUniFile, data: &[u8]) -> Option<String> {
                 }
             }
             CHUNK_TYPE_PARAM => {
-                buffer.push('%');
+                units.push(u16::from(b'%'));
                 let val = (chunk_length + 1) / 10;
                 if val > 0 {
-                    buffer.push_str(&val.to_string());
+                    units.extend(val.to_string().encode_utf16());
                 }
                 let val = (chunk_length + 1) % 10;
-                buffer.push_str(&val.to_string());
+                units.extend(val.to_string().encode_utf16());
             }
             CHUNK_TYPE_STRING => {
                 if chunk_length > r.remaining() {
@@ -219,7 +221,7 @@ fn decode_entry(codepage: &MbToUniFile, data: &[u8]) -> Option<String> {
                     return None;
                 }
                 let chunk = r.read_bytes(chunk_length).ok()?;
-                buffer.push_str(&decode_chunk(codepage, chunk)?);
+                append_string_chunk(codepage, chunk, &mut units)?;
             }
             _ => {
                 log::error!("Invalid chunk type!");
@@ -238,22 +240,15 @@ fn decode_entry(codepage: &MbToUniFile, data: &[u8]) -> Option<String> {
         }
     }
 
-    Some(buffer)
-}
-
-/// Потеряная граница code unit → `char`: одиночный суррогат (0xD800–0xDFFF)
-/// не представим в Rust `char`/`String`, а Java хранит его в String как есть
-/// (`StringBuilder.append(char)`). Ближайший эквивалент — U+FFFD.
-fn code_unit_to_char(unit: u16) -> char {
-    char::from_u32(unit as u32).unwrap_or('\u{FFFD}')
+    // Only genuinely unpaired surrogates require a replacement in Rust.
+    Some(String::from_utf16_lossy(&units))
 }
 
 /// Порт `decodeChunk`: байты → символы через кодовую страницу, экранирование.
 ///
 /// Многобайтовый символ занимает ДВА байта: второй читается внутри той же
 /// итерации (Java `chunk.get()`), а не на следующем шаге.
-fn decode_chunk(codepage: &MbToUniFile, chunk: &[u8]) -> Option<String> {
-    let mut buffer = String::with_capacity(chunk.len());
+fn append_string_chunk(codepage: &MbToUniFile, chunk: &[u8], units: &mut Vec<u16>) -> Option<()> {
     let threshold = codepage.threshold() as i64;
     let mut i = 0usize;
     while i < chunk.len() {
@@ -279,28 +274,34 @@ fn decode_chunk(codepage: &MbToUniFile, chunk: &[u8]) -> Option<String> {
 
         // Экранирование
         if character == b'%' as u16 {
-            buffer.push('%');
+            units.push(u16::from(b'%'));
         } else if character == b'\\' as u16
             || character == b'\n' as u16
             || character == b'\t' as u16
         {
-            buffer.push('\\');
+            units.push(u16::from(b'\\'));
             if character == b'\n' as u16 {
                 character = b'n' as u16;
             } else if character == b'\t' as u16 {
                 character = b't' as u16;
             }
         }
-        // Граница в String: сырой суррогат не представим в Rust — потеряная
-        // замена U+FFFD (см. `code_unit_to_char`).
-        buffer.push(code_unit_to_char(character));
+        units.push(character);
     }
-    Some(buffer)
+    Some(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Existing single-chunk cases exercise the same decoder with one complete
+    // output boundary.
+    fn decode_chunk(cp: &MbToUniFile, chunk: &[u8]) -> Option<String> {
+        let mut units = Vec::new();
+        append_string_chunk(cp, chunk, &mut units)?;
+        Some(String::from_utf16_lossy(&units))
+    }
 
     /// Кодовая страница с threshold = 5 (single_count = 250): индексы 0..4
     /// однобайтовые, начиная с 5 — двухбайтовые.
@@ -413,6 +414,34 @@ mod tests {
         data.extend_from_slice(&string_chunk(&[6, 1])); // "Я"
         data.extend_from_slice(&0u32.to_le_bytes()); // END
         assert_eq!(decode_entry(&cp, &data).unwrap(), "A%%%10Я");
+    }
+
+    #[test]
+    fn str_file_preserves_supplementary_characters_across_string_chunks() {
+        // Synthetic BFMU indices 0/1 = UTF-16 D83D DC09 (U+1F409).
+        // Same file bytes are passed to the pinned Java reader in
+        // .github/parity/StrSurrogatesParityTest.java.
+        let cp = MbToUniFile::parse(b"BFMU\xfc\0\x01\0\x3d\xd8\x09\xdc").unwrap();
+        let entry = |chunks: &[Vec<u8>]| {
+            let mut file = b"BFST\0\0\0\0\x01\0\0\0\x04\0\0\0".to_vec();
+            for chunk in chunks {
+                file.extend_from_slice(chunk);
+            }
+            file.extend_from_slice(&0u32.to_le_bytes());
+            StrFile::parse(&cp, &file).unwrap().entries.remove(&0).unwrap()
+        };
+
+        assert_eq!(entry(&[string_chunk(&[1, 2])]), "\u{1f409}");
+        assert_eq!(
+            entry(&[string_chunk(&[1]), string_chunk(&[]), string_chunk(&[2])]),
+            "\u{1f409}"
+        );
+        // The parameter breaks the pair. Unlike Java's raw String, Rust's
+        // public UTF-8 String must represent each lone surrogate as U+FFFD.
+        assert_eq!(
+            entry(&[string_chunk(&[1]), param_chunk(0), string_chunk(&[2])]),
+            "\u{fffd}%1\u{fffd}"
+        );
     }
 
     #[test]

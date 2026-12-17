@@ -136,6 +136,12 @@ impl WorldCreature {
         }
     }
 
+    /// Delivery into an owned bed overlaps Unconscious and CreatureRecuperating
+    /// until HealthSystem discovers the newly recuperating creature.
+    pub(super) fn is_rescued_into_bed(&self) -> bool {
+        self.condition == CreatureCondition::Unconscious && self.recuperating.is_some()
+    }
+
     /// `CreatureController.isIncapacitated`: без здоровья, без сознания, спит
     /// в логове, падает (`CreatureFall`), удерживается рукой (`InHand`) или
     /// уже удалён из мира (`EntityController.isRemoved`).
@@ -231,6 +237,13 @@ impl World {
             let id = WorldCreatureId(index);
             let creature = &mut self.creatures[index];
             let Some(health) = creature.health else { continue };
+            // HealthSystem applies poison before discovering recuperating
+            // entities, but removes Unconscious before unconscious countdown
+            // and normal health changes. Do not run the floor wake-up formula.
+            if creature.is_rescued_into_bed() {
+                creature.condition = CreatureCondition::Mobile;
+                creature.unconscious_since = None;
+            }
             // Пленник не идёт в ветку бессознательной смерти: его ведёт
             // тюремная ветка `calculateHealthChange` (HealthSystem:195-218
             // в Java снимает `Unconscious` при `imprison`, а сброшенный
@@ -408,6 +421,12 @@ impl World {
     /// Java KeeperDefeatSystem.java:176-193): ставится `Keeper.isDestroyed`
     /// и земля уходит нейтралу.
     pub(super) fn remove_object(&mut self, kwd: &KwdFile, id: WorldObjectId) {
+        // EntityController.remove releases Stored before deleting Position.
+        if self.crate_components.contains_key(&id.0) {
+            if let Some((room_index, slot)) = self.find_crate(id) {
+                self.release_workshop_crate(kwd, room_index, slot);
+            }
+        }
         let Some(object) = self.objects.get_mut(id.0).and_then(Option::take) else {
             return;
         };

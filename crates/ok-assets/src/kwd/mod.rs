@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use log::warn;
 use thiserror::Error;
@@ -737,6 +737,27 @@ fn merge_triggers_by_id(
     }
 }
 
+/// Отметка успешной загрузки каталогов для конкретного корня и списка файлов.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct LoadedLevelSet {
+    base_path: PathBuf,
+    paths: Vec<FilePath>,
+}
+
+impl LoadedLevelSet {
+    fn matches(&self, base_path: &Path, paths: &[FilePath]) -> bool {
+        self.base_path.as_path() == base_path
+            && self.paths.len() == paths.len()
+            && self
+                .paths
+                .iter()
+                .zip(paths)
+                // FilePath::eq сравнивает только тип каталога, а не имя файла.
+                .all(|(old, new)| old.id == new.id && old.path == new.path)
+    }
+}
+
 /// Порт `KwdFile` (этап 2): уровень, карта, каталог terrain.
 ///
 /// Остальные каталоги (rooms, creatures, …) добавляются в следующих этапах.
@@ -751,6 +772,12 @@ pub struct KwdFile {
     pub water_terrain_id: Option<u8>,
     /// Порт `GameMap.lava`, аналогично.
     pub lava_terrain_id: Option<u8>,
+    /// Объекты GameMap, вытесненные из каталога повторным terrain id.
+    /// В обычном случае оба поля пусты, объект берётся из terrain_tiles.
+    #[doc(hidden)]
+    pub displaced_water: Option<std::sync::Arc<terrain::Terrain>>,
+    #[doc(hidden)]
+    pub displaced_lava: Option<std::sync::Arc<terrain::Terrain>>,
     /// Порт `KwdFile.rooms` по room id.
     pub rooms: Option<BTreeMap<u8, catalog::Room>>,
     /// Порт `KwdFile.roomsByTerrainId`: те же комнаты по terrain id.
@@ -783,6 +810,9 @@ pub struct KwdFile {
     pub keeper_spells: Option<BTreeMap<u8, catalog2::KeeperSpell>>,
     /// Порт переменных (GlobalVariables + файл карты сливаются).
     pub vars: variables::Variables,
+    // Публичное поле сохраняет возможность внешнего ..KwdFile::default().
+    #[doc(hidden)]
+    pub loaded_level_set: Option<LoadedLevelSet>,
 }
 
 impl KwdFile {
@@ -799,14 +829,23 @@ impl KwdFile {
     /// Порт `KwdFile.load()`: читает все каталоги по путям из LEVEL
     /// (сначала MAP, затем остальные в порядке следования путей).
     ///
+    /// Повторный вызов с тем же корнем и списком каталогов не читает файлы.
     /// `base_path` — корень установки DK2 (порт `basePath`).
     pub fn load_level_set(&mut self, base_path: &Path) -> Result<(), KwdError> {
-        let paths: Vec<FilePath> = self
+        let paths = &self
             .level
             .as_ref()
             .ok_or_else(|| KwdError::Other("No LEVEL section loaded".into()))?
-            .paths
-            .clone();
+            .paths;
+        if self
+            .loaded_level_set
+            .as_ref()
+            .is_some_and(|loaded| loaded.matches(base_path, paths))
+        {
+            return Ok(());
+        }
+        let paths = paths.to_vec();
+        self.loaded_level_set = None;
 
         // Сначала данные карты (нужны для setWater/setLava при чтении terrain).
         // Порт PathUtils.getRealFileName (PathUtils.java:205-228): пути
@@ -826,6 +865,10 @@ impl KwdFile {
                 self.load_file(resolved)?;
             }
         }
+        self.loaded_level_set = Some(LoadedLevelSet {
+            base_path: base_path.to_path_buf(),
+            paths,
+        });
         Ok(())
     }
 
@@ -921,6 +964,7 @@ impl KwdFile {
                         warn!("Overrides level!");
                     }
                     self.level = Some(read_level(&header, r)?);
+                    self.loaded_level_set = None;
                 }
                 MapDataType::MAP => {
                     // Java: `if (map == null) map = new GameMap(header.width, header.height);`
@@ -941,18 +985,32 @@ impl KwdFile {
                     let map = self.terrain_tiles.get_or_insert_with(BTreeMap::new);
                     // Порт: вторая секция переопределяет отдельные id
                     for t in terrains {
-                        // Порт `readTerrain`: `GameMap.water/lava` — первый
-                        // встреченный terrain с флагом, в порядке файла.
-                        if self.water_terrain_id.is_none()
-                            && t.has_flag(terrain::terrain_flag::WATER)
-                        {
-                            self.water_terrain_id = Some(t.terrain_id);
+                        let id = t.terrain_id;
+                        let water = t.has_flag(terrain::terrain_flag::WATER);
+                        let lava = t.has_flag(terrain::terrain_flag::LAVA);
+                        // Java сохраняет объект, а не ссылку по id. До привязки
+                        // новой записи удерживаем только вытесненные жидкости.
+                        if let Some(old) = map.insert(id, t) {
+                            let keep_water = self.water_terrain_id == Some(id)
+                                && self.displaced_water.is_none();
+                            let keep_lava = self.lava_terrain_id == Some(id)
+                                && self.displaced_lava.is_none();
+                            if keep_water || keep_lava {
+                                let old = std::sync::Arc::new(old);
+                                if keep_water {
+                                    self.displaced_water = Some(old.clone());
+                                }
+                                if keep_lava {
+                                    self.displaced_lava = Some(old);
+                                }
+                            }
                         }
-                        if self.lava_terrain_id.is_none() && t.has_flag(terrain::terrain_flag::LAVA)
-                        {
-                            self.lava_terrain_id = Some(t.terrain_id);
+                        if water {
+                            self.water_terrain_id.get_or_insert(id);
                         }
-                        map.insert(t.terrain_id, t);
+                        if lava {
+                            self.lava_terrain_id.get_or_insert(id);
+                        }
                     }
                 }
                 MapDataType::ROOMS => {
@@ -1123,13 +1181,19 @@ impl KwdFile {
     /// (`KwdFile.readTerrain` заполняет его при чтении каталога).
     pub fn water_terrain(&self) -> Option<&terrain::Terrain> {
         let id = self.water_terrain_id?;
-        self.terrain_tiles.as_ref()?.get(&id)
+        self.displaced_water
+            .as_deref()
+            .filter(|t| t.terrain_id == id)
+            .or_else(|| self.terrain_tiles.as_ref()?.get(&id))
     }
 
     /// Порт `GameMap.getLava`: первый встреченный в файле terrain с флагом `LAVA`.
     pub fn lava_terrain(&self) -> Option<&terrain::Terrain> {
         let id = self.lava_terrain_id?;
-        self.terrain_tiles.as_ref()?.get(&id)
+        self.displaced_lava
+            .as_deref()
+            .filter(|t| t.terrain_id == id)
+            .or_else(|| self.terrain_tiles.as_ref()?.get(&id))
     }
 
     /// Порт `KwdFile.getTerrainBridge(Tile.BridgeTerrainType, Terrain)`.

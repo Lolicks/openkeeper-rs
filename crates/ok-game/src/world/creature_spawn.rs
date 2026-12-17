@@ -252,6 +252,38 @@ type FurnitureTiles = (Vec<(u16, u16)>, Vec<(u16, u16)>);
 type EntranceSnapshot = (u32, u8, EntranceKind, u8, (i32, i32));
 
 impl World {
+    /// ThreeByThreeController.captured replaces the room's generator during
+    /// capture, even while attraction is closed or the owner has no pool.
+    pub(super) fn restart_portal_after_capture(
+        &mut self,
+        kwd: &KwdFile,
+        room_index: u32,
+        captured_at: f64,
+    ) {
+        let Some(room) = self.rooms.get(room_index as usize) else {
+            return;
+        };
+        if room.destroyed
+            || kwd
+                .rooms_by_terrain_id
+                .as_ref()
+                .and_then(|rooms| rooms.get(&room.terrain_id))
+                .is_none_or(|def| def.tile_construction != TileConstruction::ThreeByThree)
+            || room.center().is_none()
+        {
+            return;
+        }
+        self.creature_spawn.entrances.insert(
+            room_index,
+            EntranceState {
+                owner_id: room.owner_id,
+                last_spawn_time: captured_at,
+                generated_count: 0,
+                last_preparation_time: -1.0,
+            },
+        );
+    }
+
     /// Порт `CreatureSpawnSystem.processTick`: после спавнов обновить
     /// числа порталов, если множество притянутых изменилось.
     pub(super) fn tick_creature_spawn(&mut self, kwd: &KwdFile, rng: &mut JavaRandom) {
@@ -1663,6 +1695,276 @@ mod tests {
         world.game_time = 11.0;
         world.tick_creature_spawn(&kwd, &mut rng);
         assert_eq!(count(&world, 2), 1);
+    }
+
+    const SECOND_OWNER: u8 = 4;
+    const PORTAL_TICK: f32 = 0.25;
+    const PORTAL_CENTER: (u16, u16) = (8, 2);
+
+    fn capture_fixture(owners: &[u8]) -> (KwdFile, World, u32) {
+        use ok_assets::kwd::triggers::{
+            action_type, comparison_type, target_type, Trigger, TriggerAction, TriggerCommon,
+            TriggerGeneric,
+        };
+
+        let (mut kwd, _) = fixture(false);
+        let level = kwd.level.as_mut().unwrap();
+        level.ticks_per_sec = 4;
+        level.trigger_id = if owners.is_empty() { 0 } else { 1 };
+        kwd.things = None;
+        // Give the incoming keeper an independent lair and the same single
+        // ordinary candidate. Disable free imps in this cadence-only fixture.
+        let map = kwd.map.as_mut().unwrap();
+        for y in 6..=8 {
+            for x in 1..=3 {
+                let tile = &mut map.tiles[y * 12 + x];
+                tile.terrain_id = 2;
+                tile.player_id = SECOND_OWNER;
+            }
+        }
+        let portal_terrain = kwd.terrain_tiles.as_mut().unwrap().get_mut(&3).unwrap();
+        portal_terrain.starting_health = 100;
+        portal_terrain.max_health = 100;
+        for (kind, value) in [
+            (MiscType::MinimumImpThreshold, 0.0),
+            (MiscType::ConvertRoomHealth, 10_000.0),
+        ] {
+            let id = kind.value();
+            kwd.vars.variables.insert(id, MiscVariable {
+                variable_id: id, value, unknown1: 0, unknown2: 0,
+            });
+        }
+        let mut pool = kwd.vars.creature_pools[&i32::from(OWNER)].clone();
+        for entry in pool.values_mut() {
+            entry.player_id = i32::from(SECOND_OWNER);
+        }
+        kwd.vars.creature_pools.insert(i32::from(SECOND_OWNER), pool);
+        kwd.vars.availabilities.push(Availability {
+            r#type: 2, player_id: u16::from(SECOND_OWNER), type_id: 2, value: 3,
+        });
+
+        if !owners.is_empty() {
+            let mut nodes = vec![Trigger::Generic(TriggerGeneric {
+                common: TriggerCommon {
+                    id: 1, id_next: 0, id_child: 2, repeat_times: 1,
+                    data: [("value".to_owned(), 20)].into(),
+                },
+                trigger_type: target_type::LEVEL_TIME,
+                comparison: Some(comparison_type::GREATER_OR_EQUAL_TO),
+            })];
+            nodes.extend(owners.iter().enumerate().map(|(i, &owner)| {
+                let id = i as u16 + 2;
+                // Capture an edge tile to distinguish it from the entrance.
+                Trigger::Action(TriggerAction {
+                    common: TriggerCommon {
+                        id, id_next: id + 1,
+                        id_child: 0, repeat_times: 255,
+                        data: [
+                            ("posX".to_owned(), 8),
+                            ("posY".to_owned(), 2),
+                            ("playerId".to_owned(), u32::from(owner)),
+                        ].into(),
+                    },
+                    action_type: action_type::CHANGE_ROOM_OWNER,
+                })
+            }));
+            // The same-owner branch emits no capture event. A sibling flag
+            // proves it still ran, rather than merely never entering the branch.
+            nodes.push(Trigger::Action(TriggerAction {
+                common: TriggerCommon {
+                    id: owners.len() as u16 + 2,
+                    id_next: 0,
+                    id_child: 0,
+                    repeat_times: 255,
+                    data: [
+                        ("flagId".to_owned(), 9),
+                        ("flag".to_owned(), 0x008), // raw FLAG EQUAL
+                        ("value".to_owned(), 1),
+                    ].into(),
+                },
+                action_type: action_type::FLAG,
+            }));
+            kwd.triggers = Some(nodes);
+        }
+        let world = World::new(&kwd, &[OWNER, SECOND_OWNER]).unwrap();
+        let portal = world.tile(PORTAL_CENTER.0, PORTAL_CENTER.1).unwrap().room_id.unwrap();
+        assert_eq!(world.rooms[portal as usize].center(), Some((8, 2)));
+        (kwd, world, portal)
+    }
+
+    #[derive(Default)]
+    struct CaptureTrace {
+        captures: Vec<(f64, u8)>,
+        preparations: Vec<(f64, (u16, u16))>,
+        arrivals: Vec<(f64, u8, [f32; 2])>,
+    }
+
+    fn step_portal_capture(
+        kwd: &KwdFile,
+        world: &mut World,
+        portal: u32,
+        rng: &mut JavaRandom,
+        triggers: &mut crate::TriggerSystem,
+        trace: &mut CaptureTrace,
+    ) {
+        use super::super::events::GameEventEntity;
+
+        let pre = world.game_time();
+        let first_new = world.creatures.len();
+        // 4 Hz LevelSimulation passes tick/hz (post), separate from the pre clock.
+        world.begin_navigation_tick();
+        world.tick_level_logic(kwd, pre + f64::from(PORTAL_TICK), PORTAL_TICK, rng, triggers);
+        let post = world.game_time();
+        for event in world.take_game_events() {
+            if event.entity != Some(GameEventEntity::Room(portal)) {
+                continue;
+            }
+            match event.event_type {
+                GameEventType::RoomCaptured => trace.captures.push((pre, event.player.unwrap())),
+                GameEventType::PortalPreparing => {
+                    assert_eq!(event.position, Some([8.0, 0.0, 2.0]));
+                    trace.preparations.push((post, event.tile.unwrap()));
+                }
+                _ => {}
+            }
+        }
+        trace.arrivals.extend(world.creatures[first_new..].iter()
+            .filter(|c| c.portal_attracted && c.creature_id == 2)
+            .map(|c| {
+                let pos = c.position();
+                (post, c.owner_id, [pos[0], pos[2]])
+            }));
+    }
+
+    fn portal_stamp(world: &World, portal: u32) -> (u8, f64, i32, f64) {
+        let state = world.creature_spawn.entrances.get(&portal).unwrap();
+        (state.owner_id, state.last_spawn_time, state.generated_count, state.last_preparation_time)
+    }
+
+    #[test]
+    fn portal_capture_actions_reset_the_clock_even_when_final_owner_matches() {
+        let (kwd, mut world, portal) = capture_fixture(&[SECOND_OWNER, OWNER]);
+        let mut trace = CaptureTrace::default();
+        let mut triggers = crate::TriggerSystem::new();
+        let mut rng = JavaRandom::new(1);
+        let with_center = |at, owner| (at, owner, [8.0, 2.0]);
+        let mut old_stamp = None;
+        let mut capture_stamp = None;
+        while world.game_time() < 31.0 {
+            let captures = trace.captures.len();
+            if captures == 0 {
+                old_stamp = world.creature_spawn.entrances.get(&portal)
+                    .map(|_| portal_stamp(&world, portal));
+            }
+            step_portal_capture(&kwd, &mut world, portal, &mut rng, &mut triggers, &mut trace);
+            if captures == 0 && !trace.captures.is_empty() {
+                capture_stamp = Some(portal_stamp(&world, portal));
+            }
+        }
+        let tau = trace.captures.first().expect("actual capture event").0;
+        eprintln!("capture pre={tau:?}; captures={:?}; arrivals={:?}; preps={:?}; stamps={old_stamp:?}/{capture_stamp:?}",
+            trace.captures, trace.arrivals, trace.preparations);
+        assert_eq!(tau, 20.25, "one-shot child executes after the selector at pre=20");
+        assert_eq!(trace.captures, [(tau, SECOND_OWNER), (tau, OWNER)]);
+        // Assert the observable stale t=21 arrival before checking counters.
+        assert_eq!(trace.arrivals, [with_center(10.0, OWNER), with_center(tau + 10.0, OWNER)]);
+        assert_eq!(trace.preparations, [(7.0, PORTAL_CENTER), (18.0, PORTAL_CENTER), (tau + 7.0, PORTAL_CENTER)]);
+        assert_eq!(old_stamp, Some((OWNER, 10.0, 1, 18.0)));
+        assert_eq!(capture_stamp, Some((OWNER, tau, 0, -1.0)));
+        assert_eq!(portal_stamp(&world, portal), (OWNER, tau + 10.0, 1, tau + 7.0));
+    }
+
+    #[test]
+    fn portal_capture_same_owner_is_not_a_reset() {
+        let (kwd, mut world, portal) = capture_fixture(&[OWNER]);
+        let mut trace = CaptureTrace::default();
+        let mut triggers = crate::TriggerSystem::new();
+        let mut rng = JavaRandom::new(1);
+        while world.game_time() < 21.0 {
+            step_portal_capture(&kwd, &mut world, portal, &mut rng, &mut triggers, &mut trace);
+        }
+        assert_eq!(triggers.state().flag(9), 1, "the no-op action branch was visited");
+        assert!(trace.captures.is_empty());
+        assert_eq!(trace.arrivals, [(10.0, OWNER, [8.0, 2.0]), (21.0, OWNER, [8.0, 2.0])]);
+        assert_eq!(trace.preparations, [(7.0, PORTAL_CENTER), (18.0, PORTAL_CENTER)]);
+        assert_eq!(portal_stamp(&world, portal), (OWNER, 21.0, 2, 18.0));
+    }
+
+    #[test]
+    fn portal_capture_restarts_cycle_even_if_closed_or_pool_empty() {
+        for closed in [true, false] {
+            let (mut kwd, mut world, portal) = capture_fixture(&[SECOND_OWNER]);
+            // Keep a valid keeper pool mapping; the Java evaluator assumes
+            // the map is non-null even when no creature can be attracted.
+            let eligible_count = if closed {
+                world.keeper_mut(SECOND_OWNER).unwrap().set_portals_open(false);
+                None
+            } else {
+                let value = &mut kwd.vars.creature_pools.get_mut(&i32::from(SECOND_OWNER))
+                    .unwrap().get_mut(&2).unwrap().value;
+                Some(std::mem::replace(value, 0))
+            };
+            let mut trace = CaptureTrace::default();
+            let mut triggers = crate::TriggerSystem::new();
+            let mut rng = JavaRandom::new(1);
+            let mut capture_stamp = None;
+            let mut due_stamp = None;
+            while world.game_time() < 41.0 {
+                let captures = trace.captures.len();
+                step_portal_capture(&kwd, &mut world, portal, &mut rng, &mut triggers, &mut trace);
+                if captures == 0 && !trace.captures.is_empty() {
+                    capture_stamp = Some(portal_stamp(&world, portal));
+                }
+                if trace.captures.first().is_some_and(|(tau, _)| world.game_time() == tau + 10.0) {
+                    due_stamp = Some(portal_stamp(&world, portal));
+                    if closed {
+                        world.keeper_mut(SECOND_OWNER).unwrap().set_portals_open(true);
+                    } else {
+                        kwd.vars.creature_pools.get_mut(&i32::from(SECOND_OWNER))
+                            .unwrap().get_mut(&2).unwrap().value = eligible_count.unwrap();
+                    }
+                }
+            }
+            let tau = trace.captures.first().unwrap().0;
+            assert_eq!(trace.arrivals, [(10.0, OWNER, [8.0, 2.0]), (tau + 20.0, SECOND_OWNER, [8.0, 2.0])], "closed={closed}");
+            assert_eq!(trace.captures, [(tau, SECOND_OWNER)]);
+            assert_eq!(capture_stamp, Some((SECOND_OWNER, tau, 0, -1.0)));
+            assert_eq!(due_stamp, Some((SECOND_OWNER, tau + 10.0, 0, if closed { tau + 7.0 } else { -1.0 })));
+        }
+    }
+
+    #[test]
+    fn portal_capture_worker_uses_the_post_scan_time_and_emits_normal_events() {
+        let (kwd, mut world, portal) = capture_fixture(&[]);
+        let mut trace = CaptureTrace::default();
+        let mut triggers = crate::TriggerSystem::new();
+        let mut rng = JavaRandom::new(1);
+        while world.game_time() < 20.0 {
+            step_portal_capture(&kwd, &mut world, portal, &mut rng, &mut triggers, &mut trace);
+        }
+        let worker = world.spawn_creature(&kwd, 1, SECOND_OWNER, [6.0, 1.0], 1, SpawnKind::Place).unwrap();
+        assert!(world.creature(worker).unwrap().worker);
+        assert_eq!(portal_stamp(&world, portal), (OWNER, 10.0, 1, 18.0));
+        // This is the terminal claim swing used by the worker AI after the
+        // spawn scan. Verify its observable events before entering the next tick.
+        world.apply_claim_tile_with_worker(&kwd, 7, 1, SECOND_OWNER, Some(worker));
+        let captured = portal_stamp(&world, portal);
+        let capture_events = world.take_game_events().into_iter().filter(|e| {
+            matches!(e.event_type, GameEventType::RoomCaptured | GameEventType::CreatureClaimTile)
+        }).map(|e| (e.event_type, e.position.map(|pos| (pos[0], pos[2])), e.player)).collect::<Vec<_>>();
+        assert_eq!(capture_events, [
+            (GameEventType::RoomCaptured, None, Some(SECOND_OWNER)),
+            (GameEventType::CreatureClaimTile, Some((7.0, 1.0)), None),
+        ]);
+        assert!(world.rooms[portal as usize].coordinates.iter().all(|&(x,y)| {
+            world.tile(x,y).unwrap().owner_id == SECOND_OWNER
+        }));
+        while world.game_time() < 31.0 {
+            step_portal_capture(&kwd, &mut world, portal, &mut rng, &mut triggers, &mut trace);
+        }
+        assert_eq!(trace.arrivals, [(10.0, OWNER, [8.0, 2.0]), (30.0, SECOND_OWNER, [8.0, 2.0])]);
+        assert_eq!(trace.preparations, [(7.0, PORTAL_CENTER), (18.0, PORTAL_CENTER), (27.0, PORTAL_CENTER)]);
+        assert_eq!(captured, (SECOND_OWNER, 20.0, 0, -1.0));
     }
 
     #[test]

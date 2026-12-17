@@ -766,34 +766,47 @@ impl World {
             object_id.0,
             super::CrateComponent { kind: order.kind, type_id: order.type_id },
         );
-        self.store_workshop_crate(kwd, room_index, object_id, order.kind, order.type_id);
+        self.store_workshop_crate(kwd, room_index, object_id, order.kind, order.type_id, None);
     }
 
-    /// `RoomCrateControl.getAvailableCoordinates`: свободный тайл штабеля
-    /// ближайшей к предмету Мастерской — точка доставки задачи
-    /// `CarryObjectToStorageTask`. Java берёт случайный доступный тайл
-    /// (`getRandomItem`); в порте — первый, как в `store_workshop_crate`.
+    /// Legal workshop tiles with fewer than three stored crates, in room order.
+    fn available_crate_stacks(&self, kwd: &KwdFile, room_index: u32) -> Vec<(Point, i32)> {
+        let Some(room) = self.rooms.get(room_index as usize) else {
+            return Vec::new();
+        };
+        let (floor, _) = self.room_furniture_tiles(kwd, room);
+        let floor_set: std::collections::HashSet<Point> = floor.into_iter().collect();
+        let mut counts = BTreeMap::new();
+        if let Some(storage) = self.workshops.get(&room_index) {
+            for krate in &storage.crates {
+                if let Some(tile) = self.object(krate.object)
+                    .and_then(|object| position_tile([object.position[0], object.position[2]]))
+                {
+                    *counts.entry(tile).or_insert(0) += 1;
+                }
+            }
+        }
+        room.coordinates.iter().copied().filter_map(|tile| {
+            let count = counts.get(&tile).copied().unwrap_or(0);
+            (count < CRATES_PER_STACK
+                && !floor_set.contains(&tile)
+                && room_accessible(self, kwd, None, tile, room_index))
+                .then_some((tile, count))
+        }).collect()
+    }
+
+    /// `RoomCrateControl.getAvailableCoordinates`: первый тайл с местом.
+    /// Случайный выбор Java и порядок маршрутов здесь не меняются.
     pub(super) fn free_crate_spot(&self, kwd: &KwdFile, room_index: u32) -> Option<Point> {
         if self.workshop_crate_count(room_index) >= self.crate_capacity(kwd, room_index) {
             return None;
         }
-        let room = self.rooms.get(room_index as usize)?;
-        let (floor, _) = self.room_furniture_tiles(kwd, room);
-        let floor_set: std::collections::HashSet<Point> = floor.into_iter().collect();
-        room
-            .coordinates
-            .iter()
-            .copied()
-            .find(|tile| {
-                !floor_set.contains(tile) && room_accessible(self, kwd, None, *tile, room_index)
-            })
+        self.available_crate_stacks(kwd, room_index).first().map(|&(tile, _)| tile)
     }
 
-    /// `RoomCrateControl.addItem(crate, null)` из `Manufacture.executeTask`:
-    /// ящик кладётся в штабель на свободный тайл мастерской (сначала —
-    /// на уже начатый штабель, `findStack`) и становится собственностью
-    /// мастерской; если места нет, ящик остаётся лежать у верстака
-    /// нейтральным и в хранилище не попадает.
+    /// `RoomCrateControl.addItem`: доставка сохраняет свой тайл, пока там
+    /// есть место. Производство или занятый тайл доставки используют
+    /// `findStack`: начатый штабель, затем первый пустой тайл, или отказ.
     pub(super) fn store_workshop_crate(
         &mut self,
         kwd: &KwdFile,
@@ -801,6 +814,7 @@ impl World {
         object_id: WorldObjectId,
         kind: ResearchableType,
         type_id: i16,
+        preferred: Option<Point>,
     ) {
         if self.workshop_crate_count(room_index) >= self.crate_capacity(kwd, room_index) {
             return;
@@ -808,59 +822,16 @@ impl World {
         let Some(room) = self.rooms.get(room_index as usize).cloned() else {
             return;
         };
-        let (floor, _) = self.room_furniture_tiles(kwd, &room);
-        let floor_set: std::collections::HashSet<Point> = floor.into_iter().collect();
-        let available: Vec<Point> = room
-            .coordinates
-            .iter()
-            .copied()
-            .filter(|tile| {
-                !floor_set.contains(tile) && room_accessible(self, kwd, None, *tile, room_index)
-            })
-            .collect();
-        if available.is_empty() {
-            return;
-        }
-        // Тайлы уже начатых штабелей (по позициям хранимых ящиков).
-        let stacked: Vec<Point> = self
-            .workshops
-            .get(&room_index)
-            .map(|storage| {
-                storage
-                    .crates
-                    .iter()
-                    .filter_map(|krate| {
-                        self.object(krate.object)
-                            .and_then(|object| position_tile([object.position[0], object.position[2]]))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let stack_tile = available
-            .iter()
-            .copied()
-            .find(|tile| stacked.contains(tile))
-            .or_else(|| available.first().copied());
+        let available = self.available_crate_stacks(kwd, room_index);
+        let stack_tile = preferred
+            .filter(|point| available.iter().any(|&(tile, _)| tile == *point))
+            .or_else(|| available.iter().find(|&&(_, count)| count > 0).map(|&(tile, _)| tile))
+            .or_else(|| available.first().map(|&(tile, _)| tile));
         let Some(stack_tile) = stack_tile else {
             return;
         };
         // Существующие ящики этого штабеля в порядке хранилища + новый.
-        let mut stack: Vec<WorldObjectId> = self
-            .workshops
-            .get(&room_index)
-            .map(|storage| {
-                storage
-                    .crates
-                    .iter()
-                    .filter(|krate| {
-                        self.object(krate.object).is_some_and(|object| {
-                            position_tile([object.position[0], object.position[2]]) == Some(stack_tile)
-                        })
-                    })
-                    .map(|krate| krate.object)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut stack = self.workshop_stack(room_index, stack_tile);
         stack.push(object_id);
 
         // Вместимости замораживаются при первой записи в хранилище.
@@ -884,6 +855,42 @@ impl World {
             object.owner_id = room.owner_id;
         }
         self.restack_crates(kwd, stack_tile, &stack);
+    }
+
+    fn workshop_stack(&self, room_index: u32, tile: Point) -> Vec<WorldObjectId> {
+        self
+            .workshops
+            .get(&room_index)
+            .map(|storage| {
+                storage
+                    .crates
+                    .iter()
+                    .filter(|krate| {
+                        self.object(krate.object).is_some_and(|object| {
+                            position_tile([object.position[0], object.position[2]]) == Some(tile)
+                        })
+                    })
+                    .map(|krate| krate.object)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `RoomCrateControl.removeItem`: free this storage entry and settle
+    /// its former tile, without releasing the crate object from the world.
+    pub(super) fn release_workshop_crate(&mut self, kwd: &KwdFile, room_index: u32, slot: usize) {
+        let Some(storage) = self.workshops.get_mut(&room_index) else { return };
+        if slot >= storage.crates.len() {
+            return;
+        }
+        let object = storage.crates.remove(slot).object;
+        let Some(tile) = self.object(object)
+            .and_then(|object| position_tile([object.position[0], object.position[2]]))
+        else {
+            return;
+        };
+        let stack = self.workshop_stack(room_index, tile);
+        self.restack_crates(kwd, tile, &stack);
     }
 
     /// `RoomCrateControl.stack`/`getStackPosition`: один ящик — в центре
@@ -1092,6 +1099,55 @@ mod tests {
         assert_eq!(object.position, [1.0, super::super::FLOOR_HEIGHT, 1.0]);
         // Чертёж закрыт ящиком: следующего заказа нет.
         assert!(world.manufactures[&OWNER].order().is_none());
+    }
+
+    #[test]
+    fn workshop_crate_stack_production_uses_two_tiles_not_a_fourth_slot() {
+        let (kwd, mut world, id) = fixture();
+        world.tick_manufacture(&kwd, 1.0 / 30.0);
+        let mut rng = JavaRandom::new(3);
+        world.tick_researcher(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
+        let task = world.creatures[0].manufacture_work.expect("workshop assigned");
+        world.register_workshop_room(&kwd, task.room_index);
+        let room = &world.rooms[task.room_index as usize];
+        let (floor, _) = world.room_furniture_tiles(&kwd, room);
+        let legal: Vec<_> = room.coordinates.iter().copied()
+            .filter(|p| !floor.contains(p) && room_accessible(&world, &kwd, None, *p, task.room_index))
+            .collect();
+        let furniture = world.objects()
+            .find(|(_, obj)| obj.object_id == 31).expect("bench").1.clone();
+        // Synthetic blocked-floor fixture: room's previously registered
+        // capacity is unchanged, but now only two live storage tiles remain.
+        for &(x, z) in &legal[2..] {
+            world.push_object(crate::world::WorldObject {
+                position: [f32::from(x), furniture.position[1], f32::from(z)],
+                ..furniture.clone()
+            });
+        }
+        let capacity = world.crate_capacity(&kwd, task.room_index);
+        assert!(capacity > 6);
+        let order = world.manufactures[&OWNER].order().unwrap();
+        for _ in 0..7 {
+            // Isolate the completion action; feed it seven orders, each of
+            // which finishes on the third execution at ten points per tick.
+            world.manufactures.get_mut(&OWNER).unwrap().order = Some(order);
+            for _ in 0..3 {
+                world.manufacture_execute(&kwd, id);
+            }
+        }
+        let crates = &world.workshops[&task.room_index].crates;
+        let spots: Vec<_> = crates.iter().map(|entry| {
+            let obj = world.object(entry.object).unwrap();
+            assert_eq!(obj.owner_id, OWNER);
+            position_tile([obj.position[0], obj.position[2]]).unwrap()
+        }).collect();
+        assert_eq!(&spots[..4], &[legal[0], legal[0], legal[0], legal[1]]);
+        assert_eq!(&spots[4..], &[legal[1], legal[1]]);
+        assert_eq!(world.crate_capacity(&kwd, task.room_index), capacity);
+        assert_eq!(world.free_crate_spot(&kwd, task.room_index), None);
+        let loose = world.objects().filter(|(_, o)| o.object_id == 40).last().unwrap().1;
+        assert_eq!(loose.owner_id, crate::world::NEUTRAL_PLAYER_ID);
+        assert_eq!(position_tile([loose.position[0], loose.position[2]]), Some(task.bench_tile));
     }
 
     /// H4: при полной мастерской готовый ящик остаётся лежать у верстака

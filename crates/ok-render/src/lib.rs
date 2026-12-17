@@ -13,6 +13,8 @@
 
 pub mod ceiling;
 pub mod campaign;
+#[cfg(any(windows, test))]
+mod campaign_session;
 pub mod charred;
 pub mod deform;
 pub mod hover_tooltip;

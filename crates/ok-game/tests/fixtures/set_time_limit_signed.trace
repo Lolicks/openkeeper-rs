@@ -1,0 +1,6 @@
+# raw u32 LE payload (as hex word) | immediate Java float bits | after one 0.25s tick
+00000000 00000000 00000000
+0000004d 429a0000 42998000
+7fffffff 4f000000 4f000000
+80000000 cf000000 00000000
+ffffffff bf800000 00000000

@@ -370,6 +370,11 @@ impl<'a, A: NavigationAgent> PathFinder<'a, A> {
         self.agent.cost(self.world, self.kwd, from, to)
     }
 
+    /// Один переход по правилам этого агента (NavigationService.isAccessible).
+    pub(crate) fn is_accessible(&self, from: Point, to: Point) -> bool {
+        self.cost(from, to).is_some()
+    }
+
     fn connections(&self, p: Point, out: &mut Vec<(Point, f32)>) {
         out.clear();
         let w = self.world.width;

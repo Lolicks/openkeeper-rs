@@ -1763,6 +1763,7 @@ impl World {
                 hero_objective_target,
                 return_to_hero_lair,
                 tool,
+                self.game_time,
             );
             if dropped {
                 // `SpawnType.DROP`: чужая Тюрьма/Пыточная по месту вещи
@@ -1795,6 +1796,7 @@ impl World {
         hero_objective_target: i32,
         return_to_hero_lair: bool,
         tool: bool,
+        spawned_at: f64,
     ) -> WorldCreatureId {
         let id = WorldCreatureId(self.creatures.len());
         self.creatures.push(WorldCreature {
@@ -1917,11 +1919,13 @@ impl World {
                 recorded_state: None,
                 state_started_at: 0.0,
                 // CreaturesController: голод только при hungerFill > 0, отсчёт с момента появления
-                hunger: (def.attributes.hunger_fill > 0).then(|| super::CreatureHunger::new(0.0, 0)),
+                hunger: (def.attributes.hunger_fill > 0)
+                    .then(|| super::CreatureHunger::new(spawned_at, 0)),
                 hunger_fill: attrs.hunger_fill,
                 eat_work: None,
-                // CreaturesController: сон только при timeSleep > 0, без кровати
-                sleep: (def.attributes.time_sleep > 0).then(|| super::CreatureSleep::new(0.0)),
+                // CreaturesController: бодрствование отсчитывается с момента появления.
+                sleep: (def.attributes.time_sleep > 0)
+                    .then(|| super::CreatureSleep::new(spawned_at)),
                 lair_work: None,
                 pay: attrs.pay,
                 creature_pay: None,
@@ -2005,6 +2009,33 @@ impl World {
         level: u8,
         kind: SpawnKind,
     ) -> Option<WorldCreatureId> {
+        self.spawn_creature_at(kwd, creature_id, owner_id, position, level, kind, self.game_time)
+    }
+
+    /// Scripted CREATE_CREATURE is PLACE, before Java advances the shared timer.
+    pub(crate) fn spawn_trigger_creature(
+        &mut self,
+        kwd: &KwdFile,
+        creature_id: i16,
+        owner_id: u8,
+        position: [f32; 2],
+        level: u8,
+        spawned_at: f64,
+    ) -> Option<WorldCreatureId> {
+        self.spawn_creature_at(kwd, creature_id, owner_id, position, level, SpawnKind::Place, spawned_at)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_creature_at(
+        &mut self,
+        kwd: &KwdFile,
+        creature_id: i16,
+        owner_id: u8,
+        position: [f32; 2],
+        level: u8,
+        kind: SpawnKind,
+        spawned_at: f64,
+    ) -> Option<WorldCreatureId> {
         let def = kwd.creatures.as_ref()?.get(&creature_id)?;
         let base = CreatureThing {
             creature_id,
@@ -2040,6 +2071,7 @@ impl World {
             0,
             false,
             false,
+            spawned_at,
         );
         self.creatures[id.0].pose.position = position;
         // `setCreatureStateAndPosition`: `ENTRANCE` — `CreatureAi` в
@@ -2302,7 +2334,23 @@ impl World {
         tile: (u16, u16),
         player_id: u8,
     ) -> bool {
-        if tile.0 >= self.width || tile.1 >= self.height {
+        self.drop_hand_creature_at_hit_for_player(
+            id,
+            tile,
+            [f32::from(tile.0), f32::from(tile.1)],
+            player_id,
+        )
+    }
+
+    /// Drop at the exact picked X/Z when no special room effect applies.
+    pub fn drop_hand_creature_at_hit_for_player(
+        &mut self,
+        id: WorldCreatureId,
+        tile: (u16, u16),
+        xz: [f32; 2],
+        player_id: u8,
+    ) -> bool {
+        if !self.valid_hand_drop_hit(tile, xz) {
             return false;
         }
         let Some(creature) = self.creatures.get(id.0) else { return false };
@@ -2325,8 +2373,13 @@ impl World {
         // Портал, Тюрьма/Пытки, Арена.
         let effect = self.drop_room_effect(tile, owner_id, creature_id, worker);
 
+        let position = if effect == DropRoomEffect::None {
+            xz
+        } else {
+            [f32::from(tile.0), f32::from(tile.1)]
+        };
         let creature = &mut self.creatures[id.0];
-        creature.pose.position = [f32::from(tile.0), f32::from(tile.1)];
+        creature.pose.position = position;
         creature.hand_carried = false;
         creature.fall_recovery = None;
         creature.stop_navigation();
@@ -2422,11 +2475,9 @@ impl World {
             .creature_dropped_id(creature_id);
         // `GameWorldController.drop`: `DROPPED` о существе на месте сброса.
         self.emit_game_event(
-            GameEvent::new(GameEventType::Dropped).about_creature(
-                id,
-                creature_id,
-                [f32::from(tile.0), f32::from(tile.1)],
-            ),
+            GameEvent::new(GameEventType::Dropped)
+                .about_creature(id, creature_id, position)
+                .at_tile(tile),
         );
         true
     }
@@ -2672,18 +2723,12 @@ impl World {
             && (i16::from(creature.owner_id) == GOOD_PLAYER_ID
                 || creature.hero_party_id != 0
                 || creature.party_id.is_some());
-        let party_has_worker = (creature.hero_party_id != 0
-            && self.creatures.iter().any(|member| {
-                member.hero_party_id == creature.hero_party_id
-                    && member.worker
-                    && !member.is_incapacitated()
-            }))
-            || (creature.party_id.is_some()
-                && self.creatures.iter().any(|member| {
-                    member.party_id == creature.party_id
-                        && member.worker
-                        && !member.is_incapacitated()
-                }));
+        // Only this spawn's Party component identifies the actual members.
+        let party_has_worker = creature.party_id.is_some_and(|party| {
+            self.creatures.iter().any(|member| {
+                member.party_id == Some(party) && member.worker && !member.is_incapacitated()
+            })
+        });
         let tunnel = hero_worker || party_has_worker;
         if tunnel {
             movement.can_move_diagonally = false;
@@ -3294,32 +3339,27 @@ impl World {
         let Some(from) = position_tile(self.creatures[id.0].pose.position) else {
             return false;
         };
-        let mut hearts: Vec<Point> = Vec::new();
-        for (_, object) in self.objects() {
-            if object.object_id != super::OBJECT_HEART_ID
-                || !object.health.is_some_and(|health| health.current > 0)
-            {
-                continue;
-            }
-            let enemy = self
-                .keeper(owner_id)
-                .is_some_and(|keeper| keeper.is_enemy(i16::from(object.owner_id)));
-            let destroyed = self
-                .keeper(object.owner_id)
-                .is_some_and(|keeper| keeper.is_destroyed());
-            if !enemy || destroyed {
-                continue;
-            }
-            if let Some(tile) = position_tile([object.position[0], object.position[2]]) {
-                hearts.push(tile);
-            }
-        }
-        // `heartDistance` сравнивается беззнаково (`compareUnsigned`),
-        // поэтому Сердце с меньшим y может считаться дальним.
+        let Some(keeper) = self.keeper(owner_id) else {
+            return false;
+        };
+        // ReaperAi routes to keeper records, not the attackable heart object.
+        let mut players: Vec<_> = self.players.iter().copied().collect();
+        players.sort_unstable();
+        let mut hearts: Vec<Point> = players
+            .into_iter()
+            .filter_map(|player| self.keeper(player))
+            .filter(|other| !other.is_destroyed() && keeper.is_enemy(other.id()))
+            .filter_map(|other| {
+                let (x, y) = other.dungeon_heart_location()?;
+                Some((x.try_into().ok()?, y.try_into().ok()?))
+            })
+            .collect();
+        // Keep the stable, unsigned distance comparison. The ordering of
+        // equal-distance keepers in Java is not verified.
         hearts.sort_by_key(|&heart| {
             let dx = i32::from(heart.0) - i32::from(from.0);
             let dy = i32::from(heart.1) - i32::from(from.1);
-            (dx * dx + 2 * dy) as u32
+            dx.wrapping_mul(dx).wrapping_add(2 * dy) as u32
         });
 
         for heart in hearts {
@@ -3661,6 +3701,121 @@ mod tests {
         };
         let world = World::new(&kwd, &[OWNER]).expect("world");
         (kwd, world)
+    }
+
+    /// Общая с SpawnClockParityTest трасса: для каждого случая создаём новое существо.
+    #[test]
+    fn hunger_clock_starts_at_spawn() {
+        use ok_assets::kwd::creatures::CreatureAttributes;
+
+        let trace = include_str!("../../tests/fixtures/spawn_clock.trace");
+        let mut cases = 0;
+        let mut before_boundary = false;
+        let mut at_boundary = false;
+        for line in trace.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
+            cases += 1;
+            let fields: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(fields.len(), 5, "{line}");
+            let spawn: f64 = fields[0].parse().unwrap();
+            let fill: u8 = fields[1].parse().unwrap();
+            let now: f64 = fields[2].parse().unwrap();
+            let needed: i32 = fields[4].parse().unwrap();
+            // Keep both sides of the first meal boundary for the same fractional spawn.
+            if spawn == 30.25 && fill == 2 {
+                before_boundary |= now == 40.125 && needed == 0;
+                at_boundary |= now == 40.25 && needed == 2;
+            }
+            for kind in [SpawnKind::Place, SpawnKind::Entrance, SpawnKind::Conjure, SpawnKind::Drop] {
+                let (mut kwd, mut world) = fixture();
+                let def = Creature {
+                    creature_id: 1,
+                    attributes: CreatureAttributes {
+                        hp: 100,
+                        hunger_fill: fill,
+                        hunger_rate: 10.0,
+                        ..CreatureAttributes::default()
+                    },
+                    ..Creature::default()
+                };
+                kwd.creatures = Some([(1, def)].into());
+                world.game_time = spawn;
+                let id = world.spawn_creature(&kwd, 1, OWNER, [2.0, 2.0], 1, kind).unwrap();
+                assert_eq!(world.game_time, spawn, "{kind:?}: {line}");
+                world.game_time = now;
+                assert_eq!(world.is_hungry(&kwd, id, world.game_time), needed > 0, "{kind:?}: {line}");
+                let hunger = world.creature(id).unwrap().hunger;
+                if fields[3] == "-" {
+                    assert!(hunger.is_none(), "{kind:?}: {line}");
+                } else {
+                    let hunger = hunger.expect("CreatureHunger");
+                    let last: f64 = fields[3].parse().unwrap();
+                    assert_eq!(hunger.last_eat_time, last, "{kind:?}: {line}");
+                    assert_eq!(hunger.amount_needed, needed, "{kind:?}: {line}");
+                    assert_eq!(hunger.last_eat_attempt_time, f64::NEG_INFINITY);
+                }
+            }
+        }
+        assert_eq!(cases, 7, "spawn_clock.trace must contain seven scenarios");
+        assert!(before_boundary && at_boundary, "missing late-spawn hunger boundary cases");
+    }
+
+    /// Общая со SpawnSleepParityTest трасса: только появление и один такт сна.
+    #[test]
+    fn sleep_clock_starts_at_spawn() {
+        use ok_assets::kwd::creatures::CreatureAttributes;
+
+        let trace = include_str!("../../tests/fixtures/spawn_sleep.trace");
+        let mut cases = 0;
+        let mut before_boundary = false;
+        let mut at_boundary = false;
+        for line in trace.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
+            cases += 1;
+            let fields: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(fields.len(), 6, "{line}");
+            let spawn: f64 = fields[0].parse().unwrap();
+            let awake: u32 = fields[1].parse().unwrap();
+            let duration: u32 = fields[2].parse().unwrap();
+            let now: f64 = fields[3].parse().unwrap();
+            let debt: i32 = fields[5].parse().unwrap();
+            if spawn == 30.25 && awake == 10 && duration == 2 {
+                before_boundary |= now == 40.125 && debt == 0;
+                at_boundary |= now == 40.25 && debt == 60;
+            }
+            for kind in [SpawnKind::Place, SpawnKind::Entrance, SpawnKind::Conjure, SpawnKind::Drop] {
+                let (mut kwd, mut world) = fixture();
+                let def = Creature {
+                    creature_id: 1,
+                    attributes: CreatureAttributes {
+                        hp: 100,
+                        time_awake: awake,
+                        time_sleep: duration,
+                        ..CreatureAttributes::default()
+                    },
+                    ..Creature::default()
+                };
+                kwd.creatures = Some([(1, def)].into());
+                world.game_time = spawn;
+                let id = world.spawn_creature(&kwd, 1, OWNER, [2.0, 2.0], 1, kind).unwrap();
+                world.game_time = now;
+                world.tick_sleep(&kwd, now);
+                let sleep = world.creature(id).unwrap().sleep;
+                if fields[4] == "-" {
+                    assert!(sleep.is_none(), "{kind:?}: {line}");
+                } else {
+                    let sleep = sleep.expect("CreatureSleep");
+                    // При CONJURE до приземления такт сна пропускается.
+                    let falling = kind == SpawnKind::Conjure;
+                    let last: f64 = fields[4].parse().unwrap();
+                    assert_eq!(sleep.sleep_need, if falling { 0 } else { debt }, "{kind:?}: {line}");
+                    assert_eq!(sleep.last_sleep_time, if falling { spawn } else { last }, "{kind:?}: {line}");
+                    assert_eq!(sleep.sleep_start_time, 0.0, "{kind:?}: {line}");
+                    assert_eq!(sleep.last_sleep_attempt_time, f64::NEG_INFINITY);
+                    assert!(sleep.lair.is_none(), "{kind:?}: {line}");
+                }
+            }
+        }
+        assert_eq!(cases, 8, "spawn_sleep.trace must contain eight scenarios");
+        assert!(before_boundary && at_boundary, "missing late-spawn fatigue boundary cases");
     }
 
     /// C15: сброс из руки начинает `CreatureFall(DROPPED)` с высоты
@@ -4092,6 +4247,35 @@ mod tests {
         assert!(!world.summoned_reaper(reaper).unwrap().is_leaving());
     }
 
+    // ReaperAiTest.goesForTheEnemyDungeonHeartWhenThereAreNoEnemyCreatures:
+    // the Java fixture sets keeper coordinates but never spawns a heart object.
+    #[test]
+    fn reaper_routes_to_the_living_enemy_keepers_recorded_heart() {
+        let (kwd, _) = fixture();
+        let mut world = World::new(&kwd, &[OWNER, 4, 5, 6]).expect("world");
+        let reaper = world.push_test_creature([1.0, 2.0], OWNER, false, false);
+        world.creatures[reaper.0].ai_state = Some(AiState::Idle);
+        assert!(world.summon_reaper(reaper, 0.0, 0.0, 0));
+        world.logic_tick = 1; // non-wandering roll, as in the neighboring test
+        world.keeper_mut(OWNER).unwrap().create_alliance(5);
+        for (owner, point) in [(4, (6, 2)), (5, (2, 2)), (6, (3, 2))] {
+            world
+                .keeper_mut(owner)
+                .unwrap()
+                .set_dungeon_heart_location(Some(point));
+        }
+        world.keeper_mut(6).unwrap().set_destroyed(i16::from(OWNER));
+        assert!(!world
+            .objects()
+            .any(|(_, o)| o.object_id == crate::world::OBJECT_HEART_ID));
+
+        world.tick_summoned_reapers(&kwd, 1.0);
+
+        assert!(!world.summoned_reaper(reaper).unwrap().is_leaving());
+        let target = world.creature(reaper).unwrap().navigation().map(|r| r.target);
+        assert_eq!(target, Some((6, 2)));
+    }
+
     /// Мир 5×1 со своей дверью на (1, 0); дверь на (2, 0) — игрока 4,
     /// на (3, 0) — игрока 5.
     fn door_world(locked: bool) -> (KwdFile, World) {
@@ -4222,18 +4406,13 @@ mod tests {
         assert!(agent.can_break_door(&world, outsider_door));
     }
 
-    /// `Tunneller`/`PartyController`: герой-рабочий и партия с рабочим
-    /// прокладывают путь сквозь копаемую (5.0) и пробиваемую (6.0)
-    /// породу, по диагонали в туннельном режиме не ходят.
-    #[test]
-    fn worker_and_party_worker_agents_tunnel_without_diagonal() {
-        use crate::navigation::get_cost;
+    fn tunnel_test_kwd() -> KwdFile {
         use ok_assets::kwd::terrain::Terrain;
 
         const LAND: u8 = 1;
         const DIG_ROCK: u8 = 2;
         const WALL: u8 = 3;
-        let kwd = KwdFile {
+        KwdFile {
             map: Some(GameMap {
                 width: 4,
                 height: 1,
@@ -4277,16 +4456,33 @@ mod tests {
                 .into(),
             ),
             ..KwdFile::default()
-        };
+        }
+    }
+
+    /// `Tunneller`/`PartyController`: герой-рабочий и партия с рабочим
+    /// прокладывают путь сквозь копаемую (5.0) и пробиваемую (6.0)
+    /// породу, по диагонали в туннельном режиме не ходят.
+    #[test]
+    fn worker_and_party_worker_agents_tunnel_without_diagonal() {
+        use crate::navigation::get_cost;
+
+        let kwd = tunnel_test_kwd();
         let mut world = World::new(&kwd, &[1, OWNER]).expect("world");
         // Герой-гном (рабочий стороны Добра) в одиночку — `Tunneller`.
+        let solo_dwarf = world.push_test_creature([0.0, 0.0], 1, true, false);
+        // Рабочий и боец одной партии: оба имеют Java Party instance ID.
         let dwarf = world.push_test_creature([0.0, 0.0], 1, true, false);
-        // Боец той же геройской партии с гномом.
         let knight = world.push_test_creature([0.0, 0.0], 1, false, false);
-        world.creatures[dwarf.0].hero_party_id = 7;
-        world.creatures[knight.0].hero_party_id = 7;
+        for id in [dwarf, knight] {
+            world.creatures[id.0].hero_party_id = 7;
+            world.creatures[id.0].party_id = Some(1);
+        }
 
-        for (id, label) in [(dwarf, "dwarf"), (knight, "party knight")] {
+        for (id, label) in [
+            (solo_dwarf, "solo dwarf"),
+            (dwarf, "party dwarf"),
+            (knight, "party knight"),
+        ] {
             let agent = world.creature_agent(&kwd, world.creature(id).unwrap());
             assert!(agent.can_tunnel(), "{label} должен туннелировать");
             assert!(!agent.movement().can_move_diagonally, "{label}: без диагонали");
@@ -4315,6 +4511,104 @@ mod tests {
         assert!(PathFinder::new(&world, &kwd, agent)
             .find_path((0, 0), (3, 0))
             .is_none());
+    }
+
+    #[test]
+    fn repeated_party_cannot_borrow_another_instances_tunnel_worker() {
+        use crate::navigation::get_cost;
+        use ok_assets::kwd::{creatures::CreatureAttributes, things::HeroParty};
+
+        let mut kwd = tunnel_test_kwd();
+        kwd.creatures = Some(
+            [(1, 0), (2, creature_flag::IS_WORKER)]
+                .into_iter()
+                .map(|(creature_id, flags)| {
+                    (
+                        creature_id,
+                        Creature {
+                            creature_id,
+                            flags,
+                            attributes: CreatureAttributes {
+                                hp: 100,
+                                speed: 1.0,
+                                ..CreatureAttributes::default()
+                            },
+                            ..Creature::default()
+                        },
+                    )
+                })
+                .collect(),
+        );
+        let party = HeroParty {
+            id: 7,
+            hero_party_members: [
+                (1, thing_creature_flag::LEADER),
+                (2, thing_creature_flag::FOLLOWER),
+            ]
+            .into_iter()
+            .map(|(creature_id, flags)| GoodCreature {
+                base: CreatureThing {
+                    creature_id,
+                    flags,
+                    initial_health: 100,
+                    level: 1,
+                    ..CreatureThing::default()
+                },
+                ..GoodCreature::default()
+            })
+            .collect(),
+            ..HeroParty::default()
+        };
+        let mut world = World::new(&kwd, &[GOOD_PLAYER_ID as u8, OWNER]).unwrap();
+        let [leader_a, worker_a]: [WorldCreatureId; 2] =
+            world.spawn_hero_party(&kwd, &party).try_into().unwrap();
+        let [leader_b, worker_b]: [WorldCreatureId; 2] =
+            world.spawn_hero_party(&kwd, &party).try_into().unwrap();
+        assert_eq!(
+            world.creatures[leader_a.0].hero_party_id,
+            world.creatures[leader_b.0].hero_party_id
+        );
+        for (leader, worker) in [(leader_a, worker_a), (leader_b, worker_b)] {
+            let leader = &world.creatures[leader.0];
+            let worker = &world.creatures[worker.0];
+            assert!(!leader.worker && leader.is_leader);
+            assert!(worker.worker && !worker.is_incapacitated());
+            assert!(leader.party_id.is_some() && leader.party_id == worker.party_id);
+        }
+        assert_ne!(
+            world.creatures[leader_a.0].party_id,
+            world.creatures[leader_b.0].party_id
+        );
+
+        let passage = |world: &World, id: WorldCreatureId| {
+            let agent = world.creature_agent(&kwd, &world.creatures[id.0]);
+            let dig_cost = get_cost(world, &kwd, &agent, Some((0, 0)), (1, 0), false);
+            let bash_cost = get_cost(world, &kwd, &agent, Some((1, 0)), (2, 0), false);
+            let path = PathFinder::new(world, &kwd, agent)
+                .find_path((0, 0), (3, 0))
+                .map(|path| path.points);
+            (dig_cost, bash_cost, path)
+        };
+        let open = (
+            Some(5.0),
+            Some(6.0),
+            Some(vec![(0, 0), (1, 0), (2, 0), (3, 0)]),
+        );
+        assert_eq!(passage(&world, leader_b), open, "own worker opens the tunnel");
+
+        // Model the availability boundary, not the health/AI event sequence.
+        world.creatures[worker_b.0].condition = CreatureCondition::Unconscious;
+        assert!(world.creatures[worker_b.0].is_incapacitated());
+        assert_eq!(
+            passage(&world, leader_a),
+            open,
+            "the other instance still has its worker"
+        );
+        assert_eq!(
+            passage(&world, leader_b),
+            (None, None, None),
+            "an available worker from the same KWD thing but another instance cannot open the tunnel"
+        );
     }
 
     /// `CreatureController.knockDown`: длительность —

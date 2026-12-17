@@ -252,8 +252,13 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         Some("menu") => {
             println!("Главное меню: {}", config.dk2_path.display());
-            ok_render::menu::run(config.dk2_path.clone());
-            ExitCode::SUCCESS
+            match ok_render::menu::run(config.dk2_path.clone()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Не удалось запустить меню: {error}");
+                    ExitCode::FAILURE
+                }
+            }
         },
         Some(other) => {
             eprintln!("Неизвестная команда: {other}");

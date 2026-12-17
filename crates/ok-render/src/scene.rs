@@ -424,8 +424,25 @@ struct PossessionView {
     pitch: f32,
     /// Покачивание головы и крен (`PossessionWalkCycle`).
     walk_cycle: PossessionWalkCycle,
-    /// Применённый к осям крен камеры в радианах (`appliedRoll`).
-    applied_roll: f32,
+}
+
+impl PossessionView {
+    fn new(yaw: f32, walk_cycle: PossessionWalkCycle) -> Self {
+        Self { yaw, pitch: 0.0, walk_cycle }
+    }
+
+    fn apply_camera_axes(&self, camera: &mut PlayerCamera) {
+        let (left, up, dir) = possession_axes(self.yaw, self.pitch);
+        camera.left = left;
+        camera.up = up;
+        camera.dir = dir;
+        // This basis is rebuilt unrolled each update. Java applies a delta
+        // only because PossessionCamera retains its already rolled quaternion.
+        let roll = self.walk_cycle.roll_degrees().to_radians();
+        if roll != 0.0 {
+            camera.roll_free(roll);
+        }
+    }
 }
 
 /// Вселённое существо локального хранителя: компонент движения есть, и
@@ -492,7 +509,6 @@ fn edge_scroll_delta(
 
 /// D1: `world.drop` забирает предмет из руки. Если мир вернул `false`,
 /// предмет не принят и должен вернуться в руку (Java его не теряет).
-#[allow(dead_code)] // Проверяется тестом D1; в сбросе используется `restore_top`.
 fn hand_after_drop<T>(object: T, dropped: bool) -> Option<T> {
     if dropped {
         None
@@ -609,6 +625,51 @@ impl HandStack<HandItem> {
         });
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandDrop {
+    Ordinary,
+    Gold,
+}
+
+/// Preserve both parts of TilePicker.Pick. The world validates the selected
+/// tile; a failed or absent pick leaves the hand stack unchanged.
+fn drop_pointed_hand_item(
+    world: &mut ok_game::World,
+    hand: &mut Hand,
+    pick: Option<tile_picker::Pick>,
+    player_id: u8,
+) -> Option<HandDrop> {
+    let pick = pick?;
+    let tile = map_point(world, pick.tile)?;
+    let item = hand.take_top()?;
+    let (dropped, result) = match &item {
+        HandItem::Creature(id) => (
+            world.drop_hand_creature_at_hit_for_player(*id, tile, pick.position, player_id),
+            HandDrop::Ordinary,
+        ),
+        HandItem::Object(object) => (
+            world.drop_hand_object_at_hit_for_player(object.clone(), tile, pick.position, player_id),
+            if object.loose_gold.is_some() {
+                HandDrop::Gold
+            } else {
+                HandDrop::Ordinary
+            },
+        ),
+    };
+    if let Some(item) = hand_after_drop(item, dropped) {
+        hand.restore_top(item);
+        return None;
+    }
+    log::debug!(
+        "drop {result:?} at tile {tile:?}, actual position {:?}",
+        pick.position,
+    );
+    Some(result)
+}
+
+#[cfg(test)]
+mod hand_drop_tests;
 
 /// Сущность под курсором — порт `interactiveControl` из
 /// `PlayerInteractionState.updateInteractiveObjectOnCursor`.
@@ -780,6 +841,8 @@ struct App {
     /// Настройки пользователя: страница звука меню паузы читает их и
     /// пишет через `applySound` (`PauseMenuSettings`).
     menu_settings: crate::menu::MenuSettings,
+    /// Supplied only by the owning menu process; stand-alone renders use defaults.
+    level_profile: Option<crate::campaign_session::LevelProfile>,
     /// `Setting.MAP`: клавиша полной карты (по умолчанию M).
     settings_map_key: KeyCode,
     /// Время прошлого кадра (нужно пересборке сцены без аргумента `dt`).
@@ -2007,28 +2070,79 @@ fn tile_light_visible(world: &ok_game::World, x: u16, y: u16) -> bool {
     world.is_explored(x, y) || world.is_perceived(x, y)
 }
 
+/// LightConstants.CLAIM_SCAN_LIGHT_INTENSITY: also scales G/B before
+/// normalization, independently of the final light intensity.
+const CLAIM_SCAN_LIGHT_INTENSITY: f32 = 0.4;
+
+/// MapViewController.getClaimScanLightColour. Java casts each level
+/// variable to int before scaling; Math.round breaks ties toward +∞.
+fn claim_scan_light_color(kwd: &KwdFile, gamma: bool) -> [f32; 3] {
+    let scale = if gamma { CLAIM_SCAN_LIGHT_INTENSITY } else { 1.0 };
+    let channel = |kind| misc_value(kwd, kind) as i32 as f32;
+    let scaled = |kind| (f64::from(channel(kind) * scale) + 0.5).floor() as f32 / 255.0;
+    [
+        channel(MiscType::ClaimScanLightRed) / 255.0,
+        scaled(MiscType::ClaimScanLightGreen),
+        scaled(MiscType::ClaimScanLightBlue),
+    ]
+}
+
+#[cfg(test)]
+mod claim_scan_tests;
+
 /// Источники, не зависящие от сущностей: terrain/slab/torch/portal.
 fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSource> {
+    // As for ROOM_AMBIENT_SCALE, the current renderer uses Java's gamma-on default.
+    collect_static_lights_with_gamma(world, kwd, true)
+}
+
+fn collect_static_lights_with_gamma(
+    world: &ok_game::World,
+    kwd: &KwdFile,
+    gamma: bool,
+) -> Vec<LightSource> {
+    use ok_game::world::fog::CLAIM_SCAN_TERRAIN_ID;
+
+    let Some(terrains) = kwd.terrain_tiles.as_ref() else {
+        return Vec::new();
+    };
     let mut sources = Vec::new();
     let room_by_coord = room_coordinate_index(world);
+    let scan_color = claim_scan_light_color(kwd, gamma);
+    let scan_terrain = terrains.get(&CLAIM_SCAN_TERRAIN_ID);
 
-    // handleTerrainLight: TERRAIN_LIGHT у обычных тайлов и у интерьера
-    // комнат (кроме Сердца Подземелья). Тайловые источники неисследованного
-    // и невоспринятого тайла не подставляются вовсе (`SceneLights.hiddenByFog`,
-    // 251-256). Claim scan (цвет по воспринятому тайлу) и ambient-карта
-    // тумана в fixed-function пути пока не перенесены (TODO).
+    // MapViewController.handleTerrainLight: classify rooms by the mesh,
+    // not by the real terrain hidden behind it. A perceived tile can be
+    // visible through fog without ever having been explored.
     for tile in &world.tiles {
-        let Some(terrain) = kwd
-            .terrain_tiles
-            .as_ref()
-            .and_then(|tiles| tiles.get(&tile.terrain_id))
-        else {
-            continue;
-        };
-        if !tile_light_visible(world, tile.x, tile.y) {
+        let explored = world.is_explored(tile.x, tile.y);
+        if !explored && !world.is_perceived(tile.x, tile.y) {
             continue;
         }
-        let is_room = terrain.has_flag(terrain_flag::ROOM);
+        let mesh = if explored {
+            terrains.get(&tile.terrain_id)
+        } else {
+            world.render_terrain(kwd, tile.x, tile.y)
+        };
+        let Some(mesh) = mesh else {
+            continue;
+        };
+        let is_room = mesh.has_flag(terrain_flag::ROOM);
+        let perceived_unexplored = !is_room && !explored;
+        let terrain = if perceived_unexplored {
+            let Some(real) = terrains.get(&tile.terrain_id) else {
+                continue;
+            };
+            if real.has_flag(terrain_flag::REVEAL_THROUGH_FOG_OF_WAR) {
+                real
+            } else if let Some(scan) = scan_terrain {
+                scan
+            } else {
+                continue;
+            }
+        } else {
+            mesh
+        };
         let mut intensity = TERRAIN_LIGHT_INTENSITY;
         if is_room {
             if !ROOM_LIGHTING_ENABLED {
@@ -2050,31 +2164,36 @@ fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
         if !terrain.has_flag(terrain_flag::TERRAIN_LIGHT) {
             continue;
         }
+        let claim_scan = terrain.terrain_id == CLAIM_SCAN_TERRAIN_ID
+            || (perceived_unexplored && terrain.gold_value == 0);
+        let color = if claim_scan {
+            intensity = CLAIM_SCAN_LIGHT_INTENSITY;
+            scan_color
+        } else {
+            terrain_light_color(terrain)
+        };
         let mut flags = 0;
         if terrain.has_flag(terrain_flag::WATER) || terrain.has_flag(terrain_flag::LAVA) {
             flags |= LIGHT_FLAG_YIELDS_TO_TORCHES;
         }
         sources.push(LightSource {
             position: [tile.x as f32, terrain.light_height, tile.y as f32],
-            color: terrain_light_color(terrain),
+            color,
             intensity,
             radius: TERRAIN_LIGHT_RADIUS_TILES,
             flags,
         });
     }
 
-    // handleSlabLight: собственный Light-блок террейна.
+    // MapViewController.handleTile: slab light follows the rendered mesh,
+    // not the actual terrain behind fog or the terrain-light override.
     for tile in &world.tiles {
-        let Some(terrain) = kwd
-            .terrain_tiles
-            .as_ref()
-            .and_then(|tiles| tiles.get(&tile.terrain_id))
-        else {
-            continue;
-        };
         if !tile_light_visible(world, tile.x, tile.y) {
             continue;
         }
+        let Some(terrain) = world.render_terrain(kwd, tile.x, tile.y) else {
+            continue;
+        };
         let light = terrain.slab_light;
         let Some(color) = thing_light_color(&light, tile.owner_id, true) else {
             continue;
@@ -5618,9 +5737,14 @@ impl App {
     /// слышна без выхода из меню и переживает перезапуск уровня.
     fn apply_pause_sound_settings(&mut self) {
         crate::pause_menu::apply_sound_page(&self.pause_menu, &mut self.menu_settings);
-        let mut progress = crate::menu::load_progress();
-        self.menu_settings.save(&mut progress);
-        if let Err(error) = progress.save() {
+        let saved = if let Some(profile) = &self.level_profile {
+            profile.save_sound_settings(&self.menu_settings)
+        } else {
+            let mut progress = crate::menu::load_progress();
+            self.menu_settings.save(&mut progress);
+            progress.save()
+        };
+        if let Err(error) = saved {
             log::error!("меню паузы: сохранить настройки: {error}");
         }
         self.settings_volumes = self.menu_settings.volumes();
@@ -7674,12 +7798,7 @@ impl App {
                         )
                     },
                 );
-            self.possession_view = Some(PossessionView {
-                yaw,
-                pitch: 0.0,
-                walk_cycle,
-                applied_roll: 0.0,
-            });
+            self.possession_view = Some(PossessionView::new(yaw, walk_cycle));
             self.trigger_camera = None;
             self.widescreen = false;
             self.set_ceiling_visible(true);
@@ -7742,7 +7861,7 @@ impl App {
             let moving = direction != [0.0, 0.0];
             view.walk_cycle.update(dt, moving);
         }
-        let Some(view) = self.possession_view else {
+        let Some(view) = self.possession_view.as_ref() else {
             return true;
         };
         // Камера в голове существа (`PossessionCameraState
@@ -7750,21 +7869,8 @@ impl App {
         let moving_backward = key(KeyCode::KeyS) && !key(KeyCode::KeyW);
         let bob = view.walk_cycle.bob_height(moving_backward);
         self.possession_last_position = [position[0], position[2]];
-        let (left, up, dir) = possession_axes(view.yaw, view.pitch);
         self.camera.eye = [position[0], position[1] + eye_height + bob, position[2]];
-        // `PossessionCamera.setRoll`: крен ставится абсолютно, к осям
-        // применяется только разница с прошлым креном.
-        let roll = view.walk_cycle.roll_degrees().to_radians();
-        let delta = roll - view.applied_roll;
-        self.camera.left = left;
-        self.camera.up = up;
-        self.camera.dir = dir;
-        if delta != 0.0 {
-            if let Some(view) = self.possession_view.as_mut() {
-                view.applied_roll = roll;
-            }
-            self.camera.roll_free(delta);
-        }
+        view.apply_camera_axes(&mut self.camera);
         self.camera.lens =
             (0.25f32.tan() * 2.0) / (45.0f32.to_radians() * 0.5).tan();
         true
@@ -7906,6 +8012,13 @@ impl ApplicationHandler for App {
                     .map(|p| p.keys().copied().collect())
                     .unwrap_or_default();
                 self.world = ok_game::World::new(&self.kwd, &player_ids);
+                if let Some(world) = &mut self.world {
+                    if let Some(listener) = self.level_profile.as_ref()
+                        .and_then(crate::campaign_session::LevelProfile::discovery_listener)
+                    {
+                        world.add_game_event_listener(listener);
+                    }
+                }
                 // Порт `GameClientState`: туман войны включён для локального
                 // игрока с начальным раскрытием уровня.
                 if let Some(world) = &mut self.world {
@@ -9018,25 +9131,17 @@ impl App {
             }
             return;
         }
-        if let Some(item) = self.hand.take_top() {
-            let restored = match item {
-                HandItem::Creature(id) => {
-                    if self.drop_hand_creature(id) {
-                        None
-                    } else {
-                        Some(HandItem::Creature(id))
-                    }
+        if self.hand.top().is_some() {
+            let pick = self.pointed_pick();
+            if let Some(dropped) = self.world.as_mut().and_then(|world| {
+                drop_pointed_hand_item(world, &mut self.hand, pick, LOCAL_PLAYER)
+            }) {
+                // Java ObjectViewControl.getDropCursor only reacts for gold.
+                if dropped == HandDrop::Gold {
+                    self.reaction = Some((CursorKind::DropGold, Instant::now()));
                 }
-                HandItem::Object(object) => {
-                    if self.drop_hand_object(&object) {
-                        None
-                    } else {
-                        Some(HandItem::Object(object))
-                    }
-                }
-            };
-            if let Some(item) = restored {
-                self.hand.restore_top(item);
+                self.static_scene = None;
+                self.scene = None;
             }
             return;
         }
@@ -9084,83 +9189,6 @@ impl App {
         }
         self.tag_drag.cancel();
         self.tagging = false;
-    }
-
-    /// Сброс существа. Возвращает `false`, если мир его не принял.
-    fn drop_hand_creature(&mut self, id: WorldCreatureId) -> bool {
-        // U8: Java передаёт точную `selectionHandler.getActualPointedPosition()`;
-        // мировая API `drop_hand_creature_at_for_player` принимает только тайл
-        // и ставит существо в центр. Точка нужна для позиции в руке и
-        // логируется здесь, пока мировая API не примет её (TODO).
-        let Some(pick) = self.pointed_pick() else {
-            return false;
-        };
-        let Some(point) = self
-            .world
-            .as_ref()
-            .and_then(|world| map_point(world, pick.tile))
-        else {
-            return false;
-        };
-        let Some(world) = &mut self.world else {
-            return false;
-        };
-        if !world.drop_hand_creature_at(id, point) {
-            return false;
-        }
-        log::debug!(
-            "drop creature {:?} at tile {:?}, actual position {:?}",
-            id,
-            point,
-            pick.position
-        );
-        self.static_scene = None;
-        self.scene = None;
-        true
-    }
-
-    /// Сброс предмета. Возвращает `false`, если мир его не принял.
-    fn drop_hand_object(&mut self, object: &WorldObject) -> bool {
-        // U8: точная точка попадания (см. `drop_hand_creature`).
-        let Some(pick) = self.pointed_pick() else {
-            return false;
-        };
-        let Some(point) = self
-            .world
-            .as_ref()
-            .and_then(|world| map_point(world, pick.tile))
-        else {
-            return false;
-        };
-        // Java `PlayerInteractionState:848-851`: реакция сброса запускается
-        // только если `entityViewControl.getDropCursor() != null`.
-        // `ObjectViewControl:247-252` возвращает `DROP_GOLD` только для
-        // `OBJECT_TYPE_GOLD`, для остальных — `super.getDropCursor()`, а
-        // `EntityViewControl:157-159` возвращает null. Поэтому для не-золота
-        // `DROP_THING` не проигрываем.
-        let is_gold = object.loose_gold.is_some();
-        let Some(world) = &mut self.world else {
-            return false;
-        };
-        // D1: `drop` забирает предмет; на `false` мир его не принял.
-        // Клонируем, чтобы исходный предмет можно было вернуть в руку.
-        let dropped = world.drop_hand_object_at_for_player(object.clone(), point, LOCAL_PLAYER);
-        if !dropped {
-            return false;
-        }
-        log::debug!(
-            "drop object {} at tile {:?}, actual position {:?}",
-            object.object_id,
-            point,
-            pick.position
-        );
-        // Java играет реакцию после успешного `drop` (848-851).
-        if is_gold {
-            self.reaction = Some((CursorKind::DropGold, Instant::now()));
-        }
-        self.static_scene = None;
-        self.scene = None;
-        true
     }
 
     /// Проверка размещения для текущего режима (`RoomPlacementValidator`/
@@ -10341,12 +10369,20 @@ pub fn run(
     look: Option<[f32; 2]>,
     zoom: Option<f32>,
 ) {
+    let level_profile = match crate::campaign_session::LevelProfile::from_environment() {
+        Ok(profile) => profile,
+        Err(error) => {
+            log::error!("уровень: неверный профиль от меню: {error}");
+            return;
+        }
+    };
+    let settings = match &level_profile {
+        Some(profile) => profile.startup_settings(),
+        None => crate::menu::MenuSettings::load(&crate::menu::load_progress()),
+    };
     let event_loop = EventLoop::new().expect("event loop");
     let cursors = CursorManager::new(&dk2_root);
     let effects = EffectSystem::new(EffectCatalog::from_kwd(&kwd));
-    // Настройки пользователя из `~/.OpenKeeper/openkeeper.properties`:
-    // в Java `Settings` читается в каждом обработчике ввода и при звуке.
-    let settings = crate::menu::MenuSettings::load(&crate::menu::load_progress());
     let mut app = App {
         kwd,
         dk2_root,
@@ -10375,6 +10411,7 @@ pub fn run(
         settings_volumes: settings.volumes(),
         settings_use_cursors: settings.use_cursors,
         menu_settings: settings,
+        level_profile,
         settings_map_key: KeyCode::KeyM,
         pressed: HashSet::new(),
         cursor: None,
@@ -10542,6 +10579,63 @@ mod tests {
             assert!(dir[1].abs() <= POSSESSION_MAX_DIR_Y + 1e-6);
         }
     }
+
+    #[test]
+    fn possession_roll_matches_pinned_java_persistent_axes() {
+        let trace = include_str!("../tests/fixtures/possession_camera_roll.trace");
+        let mut camera = PlayerCamera::new(CameraPreset::default(), [16.0, 16.0]);
+        camera.eye = [3.0, 5.0, 7.0]; // an orientation update must not translate
+        let eye = camera.eye;
+        let mut view = None;
+        let mut errors = Vec::new();
+        let mut rows = 0;
+        let mut maximum_component_error = 0.0_f32;
+        for row in trace.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
+            let fields: Vec<_> = row.split('|').collect();
+            assert_eq!(fields.len(), 20, "{row}");
+            let number = |i: usize| fields[i].parse::<f32>().expect("float in Java trace");
+            let flag = |i: usize| fields[i].parse::<bool>().expect("boolean in Java trace");
+            let label = format!("{}#{}", fields[0], fields[1]);
+            if fields[1] == "0" {
+                // Re-enter with a fresh walk cycle, but reuse the camera
+                // that was tilted by earlier frames.
+                let mut entering = PossessionView::new(
+                    number(2),
+                    PossessionWalkCycle::new(1.0, 1.0, 1.0, flag(4), flag(5)),
+                );
+                entering.pitch = number(3);
+                view = Some(entering);
+            }
+            let view = view.as_mut().expect("scenario starts on frame zero");
+            // Apply the angle of Java's yaw-only analog rotation to the
+            // same pose, independent of the platform's mouse mapping.
+            view.yaw += 5.0 * number(6);
+            view.walk_cycle.add_turn_roll(number(7));
+            view.walk_cycle.update(number(8), flag(9));
+            assert!((view.walk_cycle.roll_degrees() - number(10)).abs() < 1e-5, "{label}: upstream walk/roll signal");
+            view.apply_camera_axes(&mut camera);
+            assert_eq!(camera.eye, eye, "{label}: rotation must not translate");
+            for (name, actual, offset) in [
+                ("left", camera.left, 11),
+                ("up", camera.up, 14),
+                ("forward", camera.dir, 17),
+            ] {
+                let expected = [number(offset), number(offset + 1), number(offset + 2)];
+                let maximum = (0..3)
+                    .map(|i| (actual[i] - expected[i]).abs())
+                    .fold(0.0_f32, f32::max);
+                maximum_component_error = maximum_component_error.max(maximum);
+                if !actual.into_iter().all(f32::is_finite) || maximum > 3e-5 {
+                    errors.push(format!("{label} {name}: expected {expected:?}, got {actual:?}"));
+                }
+            }
+            rows += 1;
+        }
+        assert_eq!(rows, 24);
+        println!("compared {rows} camera bases; largest component error {maximum_component_error}");
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
 
     #[test]
     fn camera_path_point_interpolates_by_entries_per_second() {
