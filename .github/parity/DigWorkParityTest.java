@@ -150,6 +150,59 @@ class DigWorkParityTest {
         assertEquals(7, cases, "shared fetch path scenarios");
     }
 
+    @Test
+    void matchesFetchObjectClaimExclusivity() throws Exception {
+        int cases = 0;
+        for (String line : Files.readAllLines(Path.of(System.getenv("OPENKEEPER_DIG_WORK_TRACE")))) {
+            if (!line.startsWith("# fetch-claim|")) continue;
+            cases++;
+            var fields = line.substring("# fetch-claim|".length()).split("\\|");
+            assertEquals(8, fields.length, line);
+            String row = ".".repeat(12);
+            var scene = scene(String.join("/", java.util.Collections.nCopies(8, row)),
+                    fields[1] + ",5,0;" + fields[2] + ",5,0");
+            try {
+                for (int i = 3; i <= 4; i++) {
+                    if (fields[i].equals("-")) continue;
+                    var crate = looseCrate(scene, new Point(Integer.parseInt(fields[i]), 5));
+                    scene.tasks.addTask(OWNER, crate);
+                }
+                var a = scene.imps.get(0);
+                var b = scene.imps.get(1);
+                var aFeedback = new ArrayList<Boolean>();
+                var bFeedback = new ArrayList<Boolean>();
+                scene.tasks.addToUnemployedWorkerQueue(a, aFeedback::add);
+                scene.tasks.addToUnemployedWorkerQueue(b, bFeedback::add);
+                scene.tasks.processUnemployedWorkerQueue();
+                assertEquals(fields[5], pickupX(a), line);
+                assertEquals(fields[6], pickupX(b), line);
+                assertEquals(List.of(!fields[5].equals("-")), aFeedback, line);
+                assertEquals(List.of(!fields[6].equals("-")), bFeedback, line);
+                if (!fields[7].equals(">")) {
+                    scene.tasks.addToUnemployedWorkerQueue(b, bFeedback::add);
+                    scene.tasks.processUnemployedWorkerQueue();
+                    assertEquals("-", pickupX(b), line);
+                    a.unassingCurrentTask();
+                    scene.tasks.addToUnemployedWorkerQueue(b, bFeedback::add);
+                    scene.tasks.processUnemployedWorkerQueue();
+                    assertEquals(fields[7], pickupX(b), line);
+                    assertEquals(List.of(false, false, true), bFeedback, line);
+                }
+            } finally {
+                scene.tasks.stop();
+                scene.positions.stop();
+            }
+        }
+        assertEquals(3, cases, "shared fetch claim scenarios");
+    }
+
+    private static String pickupX(CreatureController creature) {
+        var task = creature.getAssignedTask();
+        if (task == null) return "-";
+        assertEquals(TaskType.FETCH_OBJECT, task.getTaskType());
+        return Integer.toString(task.getTaskLocation().x);
+    }
+
     // A free storage slot is a precondition. Navigation and assignment run in the Java engine.
     private static FetchObjectTask looseCrate(Scene scene, Point tile) {
         scene.map.getMapData().getTile(tile).setOwnerId(OWNER);

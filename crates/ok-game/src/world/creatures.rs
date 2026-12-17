@@ -1763,6 +1763,7 @@ impl World {
                 hero_objective_target,
                 return_to_hero_lair,
                 tool,
+                self.game_time,
             );
             if dropped {
                 // `SpawnType.DROP`: чужая Тюрьма/Пыточная по месту вещи
@@ -1795,6 +1796,7 @@ impl World {
         hero_objective_target: i32,
         return_to_hero_lair: bool,
         tool: bool,
+        spawned_at: f64,
     ) -> WorldCreatureId {
         let id = WorldCreatureId(self.creatures.len());
         self.creatures.push(WorldCreature {
@@ -1918,12 +1920,12 @@ impl World {
                 state_started_at: 0.0,
                 // CreaturesController: голод только при hungerFill > 0, отсчёт с момента появления
                 hunger: (def.attributes.hunger_fill > 0)
-                    .then(|| super::CreatureHunger::new(self.game_time, 0)),
+                    .then(|| super::CreatureHunger::new(spawned_at, 0)),
                 hunger_fill: attrs.hunger_fill,
                 eat_work: None,
                 // CreaturesController: бодрствование отсчитывается с момента появления.
                 sleep: (def.attributes.time_sleep > 0)
-                    .then(|| super::CreatureSleep::new(self.game_time)),
+                    .then(|| super::CreatureSleep::new(spawned_at)),
                 lair_work: None,
                 pay: attrs.pay,
                 creature_pay: None,
@@ -2007,6 +2009,33 @@ impl World {
         level: u8,
         kind: SpawnKind,
     ) -> Option<WorldCreatureId> {
+        self.spawn_creature_at(kwd, creature_id, owner_id, position, level, kind, self.game_time)
+    }
+
+    /// Scripted CREATE_CREATURE is PLACE, before Java advances the shared timer.
+    pub(crate) fn spawn_trigger_creature(
+        &mut self,
+        kwd: &KwdFile,
+        creature_id: i16,
+        owner_id: u8,
+        position: [f32; 2],
+        level: u8,
+        spawned_at: f64,
+    ) -> Option<WorldCreatureId> {
+        self.spawn_creature_at(kwd, creature_id, owner_id, position, level, SpawnKind::Place, spawned_at)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_creature_at(
+        &mut self,
+        kwd: &KwdFile,
+        creature_id: i16,
+        owner_id: u8,
+        position: [f32; 2],
+        level: u8,
+        kind: SpawnKind,
+        spawned_at: f64,
+    ) -> Option<WorldCreatureId> {
         let def = kwd.creatures.as_ref()?.get(&creature_id)?;
         let base = CreatureThing {
             creature_id,
@@ -2042,6 +2071,7 @@ impl World {
             0,
             false,
             false,
+            spawned_at,
         );
         self.creatures[id.0].pose.position = position;
         // `setCreatureStateAndPosition`: `ENTRANCE` — `CreatureAi` в

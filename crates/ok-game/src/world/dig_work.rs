@@ -1249,9 +1249,17 @@ impl World {
                     && creature.condition == CreatureCondition::Unconscious
                     && creature.hauled_by.is_none()
             }
-            // Предметы не резервируются (`FetchObjectTask` без пометки
-            // занятости) — прежнее поведение подбора.
-            HaulWork::FetchObject { .. } => true,
+            // AbstractTask.canAssign: одна задача на предмет. В доставке
+            // груз уже HauledBy; держим его занятым до снятия haul_work.
+            HaulWork::FetchObject { object, .. } => {
+                self.object(object).is_some() && !self.creatures.iter().any(|creature| {
+                    !creature.removed
+                        && matches!(
+                            creature.haul_work,
+                            Some(HaulWork::FetchObject { object: claimed, .. }) if claimed == object
+                        )
+                })
+            }
         }
     }
 
@@ -1506,16 +1514,16 @@ impl World {
     /// `GameObject.pickUpPriority` из каталога KWD, как в Java.
     /// Для объекта без определения сохраняется прежняя оценка с 100:
     /// это защитный случай Rust, а не семантика Java для приоритета 0.
-    /// Нужен путь на сам тайл предмета, а не на соседний. Резервирование
-    /// между несколькими рабочими здесь не учитывается.
-    fn fetch_object_candidate(
+    /// Нужен путь на сам тайл предмета. Сохраняем все доступные варианты:
+    /// пока сортируется очередь, лучший может достаться другому рабочему.
+    fn fetch_object_candidates(
         &self,
         kwd: &KwdFile,
         start: Point,
         owner: u8,
         pathfinder: &PathFinder<'_, impl NavigationAgent>,
-    ) -> Option<(u32, WorldObjectId, Point)> {
-        let mut best: Option<(u32, WorldObjectId, Point)> = None;
+    ) -> Vec<(u32, WorldObjectId, Point)> {
+        let mut candidates = Vec::new();
         for (object_id, object) in self.objects() {
             if object.loose_gold.is_some() {
                 // Золото имеет свою задачу (`CarryGoldToTreasuryTask`).
@@ -1547,20 +1555,17 @@ impl World {
                 .and_then(|objects| objects.get(&object.object_id))
                 .map_or(100, |definition| u32::from(definition.pick_up_priority));
             let score = distance(start, tile) + priority;
-            if best.is_some_and(|(best_score, ..)| score >= best_score) {
-                continue;
-            }
             // FetchObjectTask.getTarget + AbstractTask.isReachable: проверяем
-            // вход и саму цель до выбора победителя. Даже если рабочий уже на
+            // вход и саму цель до сортировки. Даже если рабочий уже на
             // цели, область достижимости включает старт без проверки входа.
             let enterable = around(tile)
                 .filter(|&(x, y)| self.tile(x, y).is_some())
                 .any(|from| pathfinder.is_accessible(from, tile));
             if enterable && pathfinder.is_reachable(start, tile) {
-                best = Some((score, object_id, tile));
+                candidates.push((score, object_id, tile));
             }
         }
-        best
+        candidates
     }
 
     /// `FetchObjectTask.isPlayerCapacityFull`: есть ли у хранителя предмета
@@ -2239,8 +2244,7 @@ impl World {
         // своей земле. Приоритет задачи — приоритет подбора предмета из
         // данных KWD (`FetchObjectTask.getPriority` →
         // `GameObject.pickUpPriority`).
-        if let Some((points, object, tile)) =
-            self.fetch_object_candidate(kwd, start, owner, &pathfinder)
+        for (points, object, tile) in self.fetch_object_candidates(kwd, start, owner, &pathfinder)
         {
             candidates.push((
                 points,
@@ -3485,6 +3489,114 @@ mod tests {
         assert_eq!(cases, 7, "shared fetch path scenarios");
     }
 
+    fn two_pickup_workers(first_x: u16, second_x: u16) -> KwdFile {
+        use ok_assets::kwd::catalog::{object_flag, GameObject};
+
+        let mut kwd = crate_fetch_kwd();
+        let things = kwd.things.as_mut().unwrap();
+        let Thing::KeeperCreature(first) = &mut things[0] else {
+            panic!("expected worker placement");
+        };
+        first.base.pos_x = i32::from(first_x);
+        let mut second = first.clone();
+        second.base.pos_x = i32::from(second_x);
+        things.push(Thing::KeeperCreature(second));
+        let definition = GameObject {
+            object_id: 40,
+            flags: object_flag::OBJECT_TYPE_CRATE | object_flag::PLACEABLE,
+            pick_up_priority: 25,
+            ..GameObject::default()
+        };
+        kwd.objects = Some([(40, definition)].into());
+        kwd
+    }
+
+    fn claimed_pickup(world: &World, id: WorldCreatureId) -> Option<(WorldObjectId, HaulPhase)> {
+        match world.creatures[id.0].haul_work {
+            Some(HaulWork::FetchObject { object, phase, .. }) => Some((object, phase)),
+            None => None,
+            other => panic!("unexpected work: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fetch_object_claims_once_and_uses_alternative() {
+        let mut cases = 0;
+        for line in include_str!("../../tests/fixtures/dig_work.trace").lines() {
+            let Some(trace) = line.strip_prefix("# fetch-claim|") else { continue };
+            cases += 1;
+            let fields: Vec<_> = trace.split('|').collect();
+            assert_eq!(fields.len(), 8, "{line}");
+            let kwd = two_pickup_workers(fields[1].parse().unwrap(), fields[2].parse().unwrap());
+            let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+            let near = drop_crate(&mut world, fields[3].parse().unwrap(), 5.0, PLAYER);
+            let far = (fields[4] != "-")
+                .then(|| drop_crate(&mut world, fields[4].parse().unwrap(), 5.0, PLAYER));
+            let expected = |field| {
+                if field == "-" {
+                    None
+                } else if field == fields[3] {
+                    Some(near)
+                } else if field == fields[4] {
+                    far
+                } else {
+                    panic!("invalid expected crate: {field}")
+                }
+            };
+            let (a, b) = (WorldCreatureId(0), WorldCreatureId(1));
+            let mut rng = JavaRandom::new(9);
+            world.assign_diggers(
+                &kwd, vec![(a, WorkRequest::Enter), (b, WorkRequest::Enter)], 0.0, &mut rng,
+            );
+            for (worker, expected_field) in [(a, fields[5]), (b, fields[6])] {
+                assert_eq!(
+                    claimed_pickup(&world, worker),
+                    expected(expected_field).map(|id| (id, HaulPhase::Fetch)),
+                    "{line}: worker {}", worker.0,
+                );
+            }
+            if fields[7] != ">" {
+                // Live reservation also blocks an independent, later request.
+                world.assign_diggers(&kwd, vec![(b, WorkRequest::Enter)], 0.1, &mut rng);
+                assert!(claimed_pickup(&world, b).is_none(), "{line}: assigned while occupied");
+                world.creatures[a.0].clear_tasks();
+                world.creatures[a.0].stop_navigation();
+                world.assign_diggers(&kwd, vec![(b, WorkRequest::Enter)], 0.2, &mut rng);
+                assert_eq!(
+                    claimed_pickup(&world, b),
+                    expected(fields[7]).map(|id| (id, HaulPhase::Fetch)),
+                    "{line}: released claim",
+                );
+            }
+        }
+        assert_eq!(cases, 3, "shared fetch claim scenarios");
+    }
+
+    #[test]
+    fn fetch_object_reserved_while_carried_and_released_when_carrier_is_removed() {
+        let kwd = two_pickup_workers(6, 7);
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let object = drop_crate(&mut world, 6.0, 5.0, PLAYER);
+        let (carrier, waiting) = (WorldCreatureId(0), WorldCreatureId(1));
+        let mut rng = JavaRandom::new(9);
+        world.assign_diggers(&kwd, vec![(carrier, WorkRequest::Enter)], 0.0, &mut rng);
+        assert_eq!(claimed_pickup(&world, carrier), Some((object, HaulPhase::Fetch)));
+        assert!(world.tick_digger(&kwd, carrier, 0.1, 1.0 / 30.0, &mut rng).is_none());
+        assert_eq!(claimed_pickup(&world, carrier), Some((object, HaulPhase::Deliver)));
+        world.tick_hauling();
+        world.assign_diggers(&kwd, vec![(waiting, WorkRequest::Enter)], 0.2, &mut rng);
+        assert!(claimed_pickup(&world, waiting).is_none(), "carried object is unavailable");
+        let stale_work = world.creatures[carrier.0].haul_work;
+        world.remove_creature(&kwd, carrier);
+        assert!(world.creatures[carrier.0].removed);
+        assert!(world.creatures[carrier.0].haul_work.is_none());
+        assert!(world.object(object).is_some(), "cancelled delivery leaves the object");
+        // Defensive check: an old task on a removed slot must not retain a claim.
+        world.creatures[carrier.0].haul_work = stale_work;
+        world.assign_diggers(&kwd, vec![(waiting, WorkRequest::Enter)], 0.3, &mut rng);
+        assert_eq!(claimed_pickup(&world, waiting), Some((object, HaulPhase::Fetch)));
+    }
+
     #[test]
     fn fetch_object_without_definition_keeps_fallback() {
         let mut kwd = crate_fetch_kwd();
@@ -3495,7 +3607,10 @@ mod tests {
             let pathfinder =
                 PathFinder::new(&world, &kwd, world.creature_agent(&kwd, &world.creatures[0]));
             assert_eq!(
-                world.fetch_object_candidate(&kwd, (6, 5), PLAYER, &pathfinder),
+                world
+                    .fetch_object_candidates(&kwd, (6, 5), PLAYER, &pathfinder)
+                    .into_iter()
+                    .min_by_key(|candidate| candidate.0),
                 Some((101, id, (5, 5)))
             );
         }
@@ -3536,7 +3651,10 @@ mod tests {
             let pathfinder =
                 PathFinder::new(&world, &kwd, world.creature_agent(&kwd, &world.creatures[worker.0]));
             assert_eq!(
-                world.fetch_object_candidate(&kwd, (6, 5), PLAYER, &pathfinder),
+                world
+                    .fetch_object_candidates(&kwd, (6, 5), PLAYER, &pathfinder)
+                    .into_iter()
+                    .min_by_key(|candidate| candidate.0),
                 Some((fields[3].parse().expect("near score"), near, (5, 5))),
                 "{name}"
             );
@@ -3549,7 +3667,9 @@ mod tests {
             let pathfinder =
                 PathFinder::new(&world, &kwd, world.creature_agent(&kwd, &world.creatures[worker.0]));
             let (points, object_id, _) = world
-                .fetch_object_candidate(&kwd, (6, 5), PLAYER, &pathfinder)
+                .fetch_object_candidates(&kwd, (6, 5), PLAYER, &pathfinder)
+                .into_iter()
+                .min_by_key(|candidate| candidate.0)
                 .expect("fetch candidate");
             assert_eq!(points, expected_points.parse::<u32>().unwrap(), "{name}");
             assert_eq!(object_id, expected_id, "{name}");

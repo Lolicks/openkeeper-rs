@@ -906,6 +906,7 @@ pub struct EngineTexturesFile {
 impl EngineTexturesFile {
     /// `dat_path` — путь к EngineTextures.dat (рядом ищется .dir).
     pub fn open(dat_path: impl AsRef<std::path::Path>) -> Result<Self, TextureError> {
+        use std::collections::HashSet;
         use std::fs;
 
         let dat = dat_path.as_ref();
@@ -965,6 +966,17 @@ impl EngineTexturesFile {
             entry.data_start_location = (offset + 20) as u64;
             entries.push(entry);
         }
+
+        // Java кладёт записи в map по точному нормализованному имени:
+        // последняя побеждает. Разбираем и проверяем даже вытесненные
+        // заголовки, оставляя у победителей порядок чтения из .dir.
+        let mut seen = HashSet::with_capacity(entries.len());
+        let mut keep: Vec<_> = entries
+            .iter()
+            .rev()
+            .map(|entry| seen.insert(entry.name.as_str()))
+            .collect();
+        entries.retain(|_| keep.pop().expect("one decision per parsed texture"));
 
         Ok(EngineTexturesFile { entries })
     }

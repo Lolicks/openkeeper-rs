@@ -764,6 +764,15 @@ pub struct TriggerControl {
     instance: Option<TriggerInstance>,
 }
 
+/// Clocks for the ordinary trigger pass. Keep unrelated predicate semantics
+/// while aligning the two independently verified shared-clock consumers.
+#[derive(Clone, Copy)]
+struct TriggerPassClocks {
+    legacy_observation: f64,
+    level_time: f64,
+    create_creature_at: f64,
+}
+
 impl TriggerControl {
     /// `TriggerLoader.load(triggerId)` + `TriggerControl` конструктор.
     /// Возвращает `None` для `triggerId == 0` (в Java конструктор бросает
@@ -887,7 +896,7 @@ impl TriggerControl {
     fn update(
         &mut self,
         state: &mut TriggerState,
-        game_time: f64,
+        clocks: TriggerPassClocks,
         snapshot: &TriggerSnapshot,
         kwd: &KwdFile,
         world: &mut World,
@@ -904,10 +913,15 @@ impl TriggerControl {
             }
             let child = self.nodes[self.trigger].children[i];
             match self.nodes[child].kind {
-                NodeKind::Generic { .. } => {
+                NodeKind::Generic { target_type: target, .. } => {
                     // Первое активное условие после lastTrigger становится next.
+                    let observation = if target == target_type::LEVEL_TIME {
+                        clocks.level_time
+                    } else {
+                        clocks.legacy_observation
+                    };
                     if next.is_none()
-                        && self.is_active(child, state, snapshot, game_time, kwd, world)
+                        && self.is_active(child, state, snapshot, observation, kwd, world)
                     {
                         self.nodes[self.trigger].set_last_trigger(Some(child));
                         next = Some(child);
@@ -916,7 +930,9 @@ impl TriggerControl {
                 }
                 NodeKind::Action { .. } => {
                     // Действие выполняется при обходе, независимо от условий.
-                    self.do_action(child, state, snapshot, kwd, world, events);
+                    self.do_action(
+                        child, state, snapshot, kwd, world, events, clocks.create_creature_at,
+                    );
                     if self.nodes[self.trigger].is_repeatable() {
                         i += 1;
                     } else {
@@ -998,7 +1014,9 @@ impl TriggerControl {
         for child in children {
             match self.nodes[child].kind {
                 NodeKind::Action { .. } => {
-                    self.do_action(child, state, snapshot, kwd, world, events);
+                    // Java breach actions are synchronous. Until the queue retains
+                    // the event's instant, preserve its existing spawn clock.
+                    self.do_action(child, state, snapshot, kwd, world, events, world.game_time());
                     if !self.nodes[branch].is_repeatable() {
                         self.detach_child(branch, child);
                     }
@@ -1566,6 +1584,7 @@ impl TriggerControl {
 
     /// Порт `TriggerControl.doAction` (`TriggerControl.java:202-354`) и
     /// действий `PlayerTriggerControl.java:339-511`.
+    #[allow(clippy::too_many_arguments)]
     fn do_action(
         &mut self,
         node: usize,
@@ -1574,6 +1593,7 @@ impl TriggerControl {
         kwd: &KwdFile,
         world: &mut World,
         events: &mut Vec<TriggerEvent>,
+        game_time: f64,
     ) {
         let NodeKind::Action {
             action_type: action,
@@ -1780,7 +1800,7 @@ impl TriggerControl {
                     data_u32(&data, "posX") as f32,
                     data_u32(&data, "posY") as f32,
                 ];
-                world.spawn_creature(kwd, creature_id, player_id, position, level, SpawnKind::Place);
+                world.spawn_trigger_creature(kwd, creature_id, player_id, position, level, game_time);
             }
             // `PlayerTriggerControl.java:347-363`: первое найденное
             // `ICreatureEntrance`-помещение-портал игрока, спавн в центре
@@ -2367,6 +2387,39 @@ impl TriggerSystem {
         game_time: f64,
         tpf: f32,
     ) {
+        let clocks = TriggerPassClocks {
+            legacy_observation: game_time,
+            level_time: game_time,
+            create_creature_at: world.game_time(),
+        };
+        self.tick_with_clocks(kwd, world, clocks, tpf);
+    }
+
+    /// Give LEVEL_TIME and CREATE_CREATURE the shared pre-controller clock
+    /// only in the runtime scheduler. Named timers still advance independently.
+    pub(crate) fn tick_with_phase_time(
+        &mut self,
+        kwd: &KwdFile,
+        world: &mut World,
+        legacy_observation: f64,
+        pre_controller_time: f64,
+        tpf: f32,
+    ) {
+        let clocks = TriggerPassClocks {
+            legacy_observation,
+            level_time: pre_controller_time,
+            create_creature_at: pre_controller_time,
+        };
+        self.tick_with_clocks(kwd, world, clocks, tpf);
+    }
+
+    fn tick_with_clocks(
+        &mut self,
+        kwd: &KwdFile,
+        world: &mut World,
+        game_time: TriggerPassClocks,
+        tpf: f32,
+    ) {
         if !self.loaded {
             self.loaded = true;
             self.load(kwd, world);
@@ -2404,7 +2457,7 @@ impl TriggerSystem {
         // синхронно внутри `damageTile`, посреди такта — в порте
         // `TriggerSystem` отделен от `World`, поэтому очередь разбирается
         // здесь; порядок dungeon->enemy сохранён FIFO).
-        self.drain_breach_events(kwd, world, game_time);
+        self.drain_breach_events(kwd, world, game_time.legacy_observation);
 
         let snapshot = TriggerSnapshot::capture(kwd, world, &self.hand_stats);
         let state = &mut self.state;
@@ -4014,6 +4067,116 @@ mod tests {
             4
         );
         assert!(system.events().is_empty());
+    }
+
+    /// Compare spawn stamps before any sleep or hunger boundary is crossed.
+    #[test]
+    fn scripted_spawn_uses_pre_controller_time() {
+        use crate::level_simulation::LevelSimulation;
+        use ok_assets::kwd::creatures::{Creature, CreatureAttributes};
+        use std::time::Duration;
+
+        let trace = include_str!("../../tests/fixtures/trigger_spawn_clock.trace");
+        let mut failures = Vec::new();
+        let mut rows = 0;
+        for line in trace.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
+            let f: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(f.len(), 4, "{line}");
+            let n = |i: usize| f[i].parse::<u64>().unwrap();
+            let (hz, mode, spawn_tick) = (n(0), f[1], n(2));
+            let dt = f64::from(1.0_f32 / hz as f32);
+            assert!(matches!(mode, "initial" | "trigger" | "post"));
+            rows += 1;
+            for (live, research_only) in [(false, false), (true, false), (false, true)] {
+                if research_only && mode != "trigger" {
+                    continue;
+                }
+                let mut kwd = if mode == "trigger" {
+                    level_kwd(
+                        vec![
+                            always_active(1, 1, 0, 2),
+                            action(
+                                2,
+                                action_type::CREATE_CREATURE,
+                                0,
+                                &[("creatureId", 1), ("playerId", 3), ("level", 1),
+                                  ("posX", 0), ("posY", 0), ("flag", 0)],
+                            ),
+                        ],
+                        1,
+                    )
+                } else {
+                    level_kwd(Vec::new(), 0)
+                };
+                kwd.level.as_mut().unwrap().ticks_per_sec = hz as u16;
+                let def = Creature {
+                    creature_id: 1,
+                    attributes: CreatureAttributes {
+                        hp: 100,
+                        time_awake: 10,
+                        hunger_rate: 10.0,
+                        hunger_fill: 2,
+                        time_sleep: 2,
+                        ..CreatureAttributes::default()
+                    },
+                    ..Creature::default()
+                };
+                kwd.creatures = Some([(1, def)].into());
+                let mut world = build_world(&kwd, &[3]);
+                let mut simulation = if research_only {
+                    LevelSimulation::research_only(&world, 123)
+                } else if live {
+                    LevelSimulation::local_session(&world, 123, 3)
+                } else {
+                    LevelSimulation::new(&world, 123)
+                };
+                let mut first_mismatch = None;
+                for tick in 0..=4 {
+                    if tick != 0 {
+                        // Both deadlines end immediately after the requested logic step.
+                        let nanos = if live {
+                            tick * (1_000_000_000 / hz)
+                        } else {
+                            (tick - 1) * 1_000_000_000 / hz + 1
+                        };
+                        let mut seen = Vec::new();
+                        simulation.advance_to(&mut world, &kwd, Duration::from_nanos(nanos),
+                            |step, _| seen.push(step));
+                        assert_eq!(seen, [tick], "{line} live={live}");
+                    }
+                    if tick == spawn_tick && mode != "trigger" {
+                        world.spawn_creature(&kwd, 1, 3, [0.0, 0.0], 1, SpawnKind::Place).unwrap();
+                    }
+                    assert_eq!(world.game_time(), tick as f64 * dt, "{line} tick={tick}");
+                    let mut creatures = world.creatures();
+                    let observed = creatures.next().map(|(_, c)| {
+                        let s = c.sleep().expect("CreatureSleep");
+                        let h = c.hunger().expect("CreatureHunger");
+                        (s.last_sleep_time, s.sleep_need, h.last_eat_time, h.amount_needed)
+                    });
+                    assert!(creatures.next().is_none(), "duplicate spawn: {line}");
+                    let expected = if tick < spawn_tick {
+                        None
+                    } else {
+                        // The reduced research step intentionally bypasses the runtime
+                        // phase split. Preserve its previous accumulated spawn clock.
+                        let stamp_tick = if research_only { spawn_tick } else { n(3) };
+                        let stamp = stamp_tick as f64 * dt;
+                        Some((stamp, 0, stamp, 0))
+                    };
+                    if observed != expected && first_mismatch.is_none() {
+                        first_mismatch = Some((tick, observed, expected));
+                    }
+                }
+                if let Some((tick, actual, expected)) = first_mismatch {
+                    failures.push(format!(
+                        "{hz} Hz {mode} live={live} research_only={research_only} first mismatch tick {tick}: actual {actual:?}, expected {expected:?}"
+                    ));
+                }
+            }
+        }
+        assert_eq!(rows, 6);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// `TriggerControl.java:206-215`: `CREATE_CREATURE` спавнит существо

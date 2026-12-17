@@ -317,6 +317,120 @@ mod tests {
         }
     }
 
+    /// At exact 8 Hz a named TIMER updates before LEVEL_TIME observes the
+    /// pre-controller clock. Both trees take another tick to execute the action.
+    #[test]
+    fn trigger_level_time_and_named_timer_keep_distinct_phases() {
+        use ok_assets::kwd::terrain::Terrain;
+        use ok_assets::kwd::triggers::{
+            action_type, comparison_type, target_type, Trigger, TriggerAction, TriggerCommon,
+            TriggerGeneric,
+        };
+        use ok_assets::kwd::{BridgeTerrainType, GameMap, LevelInfo, Tile};
+
+        let condition = |kind, keys: &[(&str, u32)]| {
+            Trigger::Generic(TriggerGeneric {
+                common: TriggerCommon {
+                    id: 1,
+                    id_next: 0,
+                    id_child: 2,
+                    repeat_times: 1,
+                    data: keys.iter().map(|&(k, v)| (k.to_owned(), v)).collect(),
+                },
+                trigger_type: kind,
+                comparison: Some(comparison_type::EQUAL_TO),
+            })
+        };
+        let flag = Trigger::Action(TriggerAction {
+            common: TriggerCommon {
+                id: 2,
+                id_next: 0,
+                id_child: 0,
+                repeat_times: 255,
+                data: [
+                    ("flagId".to_owned(), 5),
+                    ("flag".to_owned(), 0x8),
+                    ("value".to_owned(), 42),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            action_type: action_type::FLAG,
+        });
+        let mut cases = 0;
+        for line in include_str!("../tests/fixtures/trigger_clock_phase.trace")
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        {
+            let (mode, expected) = line.split_once(' ').unwrap();
+            let expected: u64 = expected.trim().parse().unwrap();
+            let predicate = match mode {
+                "level" => condition(target_type::LEVEL_TIME, &[("value", 1)]),
+                "timer" => condition(target_type::TIMER, &[("targetId", 5), ("flag", 1), ("value", 1)]),
+                _ => panic!("unknown comparison: {mode}"),
+            };
+            cases += 1;
+            for live in [false, true] {
+                for chunked in [false, true] {
+                    let kwd = KwdFile {
+                        level: Some(LevelInfo {
+                            trigger_id: 1, ticks_per_sec: 8, ..LevelInfo::default()
+                        }),
+                        map: Some(GameMap {
+                            width: 1, height: 1,
+                            tiles: vec![Tile {
+                                terrain_id: 1, player_id: 0,
+                                bridge: BridgeTerrainType::None, unknown: 0,
+                            }],
+                        }),
+                        terrain_tiles: Some([(1, Terrain { terrain_id: 1, ..Default::default() })].into()),
+                        triggers: Some(vec![predicate.clone(), flag.clone()]),
+                        ..KwdFile::default()
+                    };
+                    let mut world = World::new(&kwd, &[]).expect("world");
+                    let mut sim = if live {
+                        LevelSimulation::local_session(&world, 0, 3)
+                    } else {
+                        LevelSimulation::new(&world, 0)
+                    };
+                    sim.triggers.state_mut().initialize_timer(5);
+                    let mut records = Vec::new();
+                    let mut observe = |tick: u64, world: &World| {
+                        records.push((tick, world.game_time()));
+                    };
+                    let until = |tick: u64| Duration::from_nanos(
+                        if live { tick * 125_000_000 } else { (tick - 1) * 125_000_000 + 1 }
+                    );
+                    let paused_at = until(7);
+                    if chunked {
+                        sim.advance_to(&mut world, &kwd, paused_at, &mut observe);
+                    } else {
+                        for tick in 1..=7 {
+                            sim.advance_to(&mut world, &kwd, until(tick), &mut observe);
+                        }
+                    }
+                    sim.set_paused(true, paused_at);
+                    let paused_for = Duration::from_secs(2);
+                    sim.advance_to(&mut world, &kwd, paused_at + paused_for, &mut observe);
+                    assert_eq!(sim.trigger_state().flag(5), 0, "paused; {line}");
+                    assert_eq!(sim.trigger_state().timer_time(5), 7.0 / 8.0, "paused; {line}");
+                    sim.set_paused(false, paused_at + paused_for);
+                    for tick in 8..=11 {
+                        sim.advance_to(&mut world, &kwd, until(tick) + paused_for, &mut observe);
+                        assert_eq!(sim.trigger_state().timer_time(5), tick as f32 / 8.0, "{line}");
+                        let flag = sim.trigger_state().flag(5);
+                        assert_eq!(flag, if tick < expected { 0 } else { 42 },
+                            "{line}, tick={tick}, live={live}, chunked={chunked}");
+                    }
+                    let expected_times: Vec<_> = (1..=11).map(|t| (t, t as f64 / 8.0)).collect();
+                    assert_eq!(records, expected_times, "after-step observer: {line}");
+                }
+            }
+        }
+        assert_eq!(cases, 2);
+    }
+
     /// Движок триггеров подключён к логическому такту: условие
     /// `FLAG == 0` срабатывает на первом такте, действие — на втором.
     #[test]

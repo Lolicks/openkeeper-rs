@@ -33,7 +33,7 @@ use crate::campaign::{
     SecretLevelStatus, LAST_LEVEL,
 };
 use crate::cursor::{CursorKind, CursorManager};
-use crate::cutscene::{self, CutsceneDef, CutscenePlayer, Phase};
+use crate::cutscene::{self, CutsceneDef, CutscenePlayer};
 #[cfg(windows)]
 use crate::d3d9::{self, CursorDraw};
 use crate::frontend::Frontend;
@@ -775,19 +775,10 @@ impl MenuApp {
                 .saturating_duration_since(self.cutscene_last)
                 .as_secs_f32();
             self.cutscene_last = now;
-            // Порт `SoundManager.isPlaying(speechHandle)`: без звукового
-            // движка или при его отсутствии речь считается законченной.
-            if player.phase() == Phase::Speech {
-                let handle = player.speech_handle();
-                let playing = match &self.audio {
-                    Some(audio) if !handle.is_none() => audio.is_playing(handle),
-                    _ => false,
-                };
-                if !playing {
-                    player.finish_speech();
-                }
-            }
-            player.update(dt);
+            let audio = self.audio.as_ref();
+            player.update_from_menu(dt, |handle| {
+                audio.is_some_and(|audio| audio.is_playing(handle))
+            });
             player.is_done()
         };
         if done {

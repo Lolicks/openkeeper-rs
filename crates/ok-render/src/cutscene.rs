@@ -173,7 +173,8 @@ pub struct CutscenePlayer {
     speech_elapsed: f32,
     speech_duration: Option<f32>,
     speech_handle: SoundHandle,
-    reading_elapsed: f32,
+    /// None — движок отклонил запрос речи; таймер чтения не нужен.
+    reading_elapsed: Option<f32>,
     movie_elapsed: f32,
     frame_cache: Option<CachedFrame>,
     /// Звуковой поток ролика: декодированные аудиокадры TGQ подаются в
@@ -209,7 +210,7 @@ impl CutscenePlayer {
             speech_elapsed: 0.0,
             speech_duration: None,
             speech_handle: SoundHandle::NONE,
-            reading_elapsed: 0.0,
+            reading_elapsed: Some(0.0),
             movie_elapsed: 0.0,
             frame_cache: None,
             movie_stream: None,
@@ -350,6 +351,21 @@ impl CutscenePlayer {
         self.finish();
     }
 
+    /// Один кадр меню. В CutsceneState.update кадр, обнаруживший конец
+    /// запущенной речи, не входит в задержку на чтение названия.
+    pub(crate) fn update_from_menu(&mut self, dt: f32, is_playing: impl FnOnce(SoundHandle) -> bool) {
+        if self.phase == Phase::Speech {
+            let handle = self.speech_handle();
+            if handle.is_none() || !is_playing(handle) {
+                self.finish_speech();
+                if !handle.is_none() {
+                    return;
+                }
+            }
+        }
+        self.update(dt);
+    }
+
     /// Продвигает таймлайн на `dt` секунд.
     pub fn update(&mut self, dt: f32) {
         let dt = dt.max(0.0);
@@ -368,10 +384,13 @@ impl CutscenePlayer {
                 }
             }
             Phase::ReadingDelay => {
-                self.reading_elapsed += dt;
-                if self.reading_elapsed >= READING_DELAY_SECONDS {
-                    self.begin_movie();
+                if let Some(elapsed) = &mut self.reading_elapsed {
+                    *elapsed += dt;
+                    if *elapsed < READING_DELAY_SECONDS {
+                        return;
+                    }
                 }
+                self.begin_movie();
             }
             Phase::Movie => {
                 // Порт `AudioPlayer.run`: декодер кладёт кадры в линию, пока
@@ -426,9 +445,15 @@ impl CutscenePlayer {
             self.begin_reading();
             return;
         };
-        let handle = audio.play_speech(event_id as u32);
+        self.accept_speech_handle(audio.play_speech(u32::from(event_id)));
+    }
+
+    fn accept_speech_handle(&mut self, handle: SoundHandle) {
         if handle.is_none() {
-            self.begin_reading();
+            // CutsceneState.update: отказ NO_HANDLE запускает фильм
+            // на первом update, не дожидаясь задержки после реплики.
+            self.phase = Phase::ReadingDelay;
+            self.reading_elapsed = None;
         } else {
             self.speech_handle = handle;
             self.speech_started = true;
@@ -438,7 +463,7 @@ impl CutscenePlayer {
 
     fn begin_reading(&mut self) {
         self.phase = Phase::ReadingDelay;
-        self.reading_elapsed = 0.0;
+        self.reading_elapsed = Some(0.0);
     }
 
     fn begin_movie(&mut self) {
@@ -797,6 +822,93 @@ mod tests {
         push_tag(&mut file, b"SEEN", b"");
         push_tag(&mut file, b"pIQT", &video_payload());
         file
+    }
+
+    #[test]
+    fn menu_counts_reading_time_only_after_the_speech_completion_tick() {
+        for dt in [0.0, 0.016, 2.0, 30.0] {
+            let mut player = CutscenePlayer::new(def(1, Some(149)));
+            player.movie = Some(TgqFile::parse(&synthetic_movie_bytes()).unwrap());
+            let voice = SoundHandle(3, 1);
+            player.accept_speech_handle(voice);
+            player.update_from_menu(30.0, |handle| {
+                assert_eq!(handle, voice);
+                true
+            });
+            assert_eq!(player.phase(), Phase::Speech);
+            player.update_from_menu(dt, |handle| {
+                assert_eq!(handle, voice);
+                false
+            });
+            assert_eq!(player.phase(), Phase::ReadingDelay, "dt={dt}");
+            assert_eq!(player.reading_elapsed, Some(0.0), "dt={dt}");
+            for (step, phase) in [
+                (0.0, Phase::ReadingDelay),
+                (1.0, Phase::ReadingDelay),
+                (1.0, Phase::Movie),
+            ] {
+                player.update_from_menu(step, |_| panic!("speech polled after completion"));
+                assert_eq!(player.phase(), phase, "dt={dt}");
+            }
+        }
+    }
+
+    #[test]
+    fn menu_keeps_refused_and_unrequested_speech_distinct() {
+        let mut refused = CutscenePlayer::new(def(1, Some(149)));
+        refused.movie = Some(TgqFile::parse(&synthetic_movie_bytes()).unwrap());
+        refused.accept_speech_handle(SoundHandle::NONE);
+        refused.update_from_menu(0.0, |_| panic!("invalid speech handle"));
+        assert_eq!(refused.phase(), Phase::Movie);
+
+        for speech_id in [None, Some(149)] {
+            let mut silent = CutscenePlayer::new(def(1, speech_id));
+            silent.movie = Some(TgqFile::parse(&synthetic_movie_bytes()).unwrap());
+            silent.start_speech(None);
+            silent.update_from_menu(0.0, |_| panic!("unrequested speech"));
+            assert_eq!(silent.phase(), Phase::ReadingDelay);
+            silent.update_from_menu(READING_DELAY_SECONDS, |_| panic!("unrequested speech"));
+            assert_eq!(silent.phase(), Phase::Movie);
+        }
+    }
+
+    #[test]
+    fn refused_speech_starts_the_movie_on_the_first_update() {
+        let mut player = CutscenePlayer::new(def(1, Some(149)));
+        player.movie = Some(TgqFile::parse(&synthetic_movie_bytes()).unwrap());
+        player.accept_speech_handle(SoundHandle::NONE);
+        assert_eq!(player.phase(), Phase::ReadingDelay);
+        player.update(0.0);
+        assert_eq!(player.phase(), Phase::Movie);
+    }
+
+    #[test]
+    fn successful_speech_still_waits_for_the_end_and_two_seconds() {
+        let mut player = CutscenePlayer::new(def(1, Some(149)));
+        player.movie = Some(TgqFile::parse(&synthetic_movie_bytes()).unwrap());
+        let handle = SoundHandle(3, 1);
+        player.accept_speech_handle(handle);
+        player.update(10.0);
+        assert_eq!(player.phase(), Phase::Speech);
+        assert_eq!(player.speech_handle(), handle);
+        player.finish_speech();
+        player.update(1.0);
+        assert_eq!(player.phase(), Phase::ReadingDelay);
+        player.update(1.0);
+        assert_eq!(player.phase(), Phase::Movie);
+    }
+
+    #[test]
+    fn no_speech_request_keeps_the_silent_timeline() {
+        for speech_id in [Some(149), None] {
+            let mut player = CutscenePlayer::new(def(1, speech_id));
+            player.movie = Some(TgqFile::parse(&synthetic_movie_bytes()).unwrap());
+            player.start_speech(None);
+            player.update(0.0);
+            assert_eq!(player.phase(), Phase::ReadingDelay);
+            player.update(READING_DELAY_SECONDS);
+            assert_eq!(player.phase(), Phase::Movie);
+        }
     }
 
     #[test]

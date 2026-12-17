@@ -55,9 +55,12 @@ gradle.projectsEvaluated {
         sibling('SpawnClock', 'HATCHERY', 'spawn_clock.trace')
         sibling('SpawnSleep', 'LAIR', 'spawn_sleep.trace')
         sibling('SleepClockOrder', 'LAIR', 'sleep_clock_order.trace')
+        sibling('TriggerClockPhase', 'LAIR', 'trigger_clock_phase.trace')
+        sibling('TriggerSpawnClock', 'LAIR', 'trigger_spawn_clock.trace')
         sibling('ClaimScanLight', 'TILE_PICKER', 'claim_scan_light.trace')
         sibling('ClaimScanLight', 'TILE_PICKER', 'slab_fog.trace')
-        [LevelSetReload: 'level_set_reload.trace', LiquidTerrain: 'liquid_terrain.trace'].each { name, filename ->
+        [LevelSetReload: 'level_set_reload.trace', LiquidTerrain: 'liquid_terrain.trace',
+         EngineTextureEntries: 'engine_texture_entries.trace'].each { name, filename ->
             if (!staged(name)) return
             def workspace = env('GITHUB_WORKSPACE')
             if (workspace) {

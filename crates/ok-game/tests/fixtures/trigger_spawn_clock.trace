@@ -1,0 +1,10 @@
+# Fixed tpf = f32(1/hz), widened into a f64 accumulator.
+# PLACE with 10 sec awake/hunger intervals. Under observation for at most four ticks.
+# initial = before logic; trigger = level CREATE_CREATURE before timer; post = direct after step 3.
+# hz  path     spawnTick sleepAndHungerStampInTicks
+30    initial  0         0
+30    trigger  2         1
+30    post     3         3
+8     initial  0         0
+8     trigger  2         1
+8     post     3         3

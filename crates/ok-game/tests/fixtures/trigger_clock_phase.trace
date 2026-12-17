@@ -1,0 +1,4 @@
+# exact 8 Hz, timer initialized before first step; compare == 1; flag set following step.
+# predicate first flag tick
+level 10
+timer 9

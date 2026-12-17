@@ -24,3 +24,10 @@ pickup_next_tick|#####/#.G##/#####|1,1,100;1,1,0|1+2,1|12|2,1|1 2,1:0/2,1:12 5:1
 # fetch-path|blocked-start|6|6|10|10
 # fetch-path|reachable-nearer|9|5|3|5
 # fetch-path|unreachable-discovered-last|5|10|4|10
+
+# Fetch claim: same floor and storage, all y=5 and priority=25.
+# Fields: case|worker A x|worker B x|crate x|second crate x|A claim x|B claim x|after A cancels, reserve x for B.
+# - means absent. > means no retry for B because it already has work.
+# fetch-claim|single|6|7|5|-|5|-|5
+# fetch-claim|fallback|6|7|5|3|5|3|>
+# fetch-claim|closer-later-worker|8|6|5|1|1|5|>

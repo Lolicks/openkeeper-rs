@@ -162,11 +162,10 @@ impl World {
         rng: &mut JavaRandom,
         triggers: &mut crate::TriggerSystem,
     ) {
-        // Часы такта: `GameTimeController` тикает внутри `GameController`
-        // (позже большинства систем), но каждая система-наследник
-        // `GameTimeCounter` двигает свои часы в начале собственного такта, а
-        // эталонные трассы (.github/parity) подают системам время нового
-        // такта. Порядок здесь сверен с трассами и не меняется.
+        // In Java the shared timer advances after sleep and ordinary triggers.
+        // Leave the end-of-step clock in place; pass the prior snapshot only
+        // to verified consumers rather than moving unrelated systems.
+        let pre_controller_time = self.game_time;
         self.advance_logic_time(tpf);
         // GameLoopManager: DecaySystem — первая система такта, за ней
         // WoodenBridgeDecaySystem (GameLoopManager.java:129-132).
@@ -218,7 +217,7 @@ impl World {
         // PlayerManufactureSystem и до KeeperAiSystem.
         self.process_room_actions(kwd);
         // GameController: условия видят состояние до ИИ, спавна и начисления маны.
-        triggers.tick(kwd, self, time, tpf);
+        triggers.tick_with_phase_time(kwd, self, time, pre_controller_time, tpf);
         // GameController: `EffectGeneratorsController` тикает в слоте
         // GameController, после триггеров и до PositionSystem
         // (GameController.java:175-176).
