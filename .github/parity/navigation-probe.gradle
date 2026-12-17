@@ -60,7 +60,8 @@ gradle.projectsEvaluated {
         sibling('ClaimScanLight', 'TILE_PICKER', 'claim_scan_light.trace')
         sibling('ClaimScanLight', 'TILE_PICKER', 'slab_fog.trace')
         [LevelSetReload: 'level_set_reload.trace', LiquidTerrain: 'liquid_terrain.trace',
-         EngineTextureEntries: 'engine_texture_entries.trace'].each { name, filename ->
+         EngineTextureEntries: 'engine_texture_entries.trace',
+         ContainerPayloads: 'container_payloads.trace'].each { name, filename ->
             if (!staged(name)) return
             def workspace = env('GITHUB_WORKSPACE')
             if (workspace) {

@@ -31,3 +31,14 @@ pickup_next_tick|#####/#.G##/#####|1,1,100;1,1,0|1+2,1|12|2,1|1 2,1:0/2,1:12 5:1
 # fetch-claim|single|6|7|5|-|5|-|5
 # fetch-claim|fallback|6|7|5|3|5|3|>
 # fetch-claim|closer-later-worker|8|6|5|1|1|5|>
+
+# Fetch eligibility on an open map: two workers (owners 3,4), one reachable loose crate (5,5), available storage for both.
+# Fields: case|object owner|tile owner|PLACEABLE|CAN_BE_PICKED_UP|assigned player's ID or -.
+# fetch-eligible|own-placeable|3|3|1|0|3
+# fetch-eligible|neutral-placeable-on-own-land|2|3|1|0|3
+# fetch-eligible|foreign-placeable-on-own-land|4|3|1|0|3
+# fetch-eligible|own-placeable-on-foreign-land|3|4|1|0|4
+# fetch-eligible|own-placeable-on-neutral-land|3|2|1|0|-
+# fetch-eligible|keeper-pickup-is-not-placeable|3|3|0|1|-
+# fetch-eligible|neither-flag|3|3|0|0|-
+# fetch-eligible|both-flags-in-foreign-territory|3|4|1|1|4

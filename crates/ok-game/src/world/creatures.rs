@@ -2334,7 +2334,23 @@ impl World {
         tile: (u16, u16),
         player_id: u8,
     ) -> bool {
-        if tile.0 >= self.width || tile.1 >= self.height {
+        self.drop_hand_creature_at_hit_for_player(
+            id,
+            tile,
+            [f32::from(tile.0), f32::from(tile.1)],
+            player_id,
+        )
+    }
+
+    /// Drop at the exact picked X/Z when no special room effect applies.
+    pub fn drop_hand_creature_at_hit_for_player(
+        &mut self,
+        id: WorldCreatureId,
+        tile: (u16, u16),
+        xz: [f32; 2],
+        player_id: u8,
+    ) -> bool {
+        if !self.valid_hand_drop_hit(tile, xz) {
             return false;
         }
         let Some(creature) = self.creatures.get(id.0) else { return false };
@@ -2357,8 +2373,13 @@ impl World {
         // Портал, Тюрьма/Пытки, Арена.
         let effect = self.drop_room_effect(tile, owner_id, creature_id, worker);
 
+        let position = if effect == DropRoomEffect::None {
+            xz
+        } else {
+            [f32::from(tile.0), f32::from(tile.1)]
+        };
         let creature = &mut self.creatures[id.0];
-        creature.pose.position = [f32::from(tile.0), f32::from(tile.1)];
+        creature.pose.position = position;
         creature.hand_carried = false;
         creature.fall_recovery = None;
         creature.stop_navigation();
@@ -2454,11 +2475,9 @@ impl World {
             .creature_dropped_id(creature_id);
         // `GameWorldController.drop`: `DROPPED` о существе на месте сброса.
         self.emit_game_event(
-            GameEvent::new(GameEventType::Dropped).about_creature(
-                id,
-                creature_id,
-                [f32::from(tile.0), f32::from(tile.1)],
-            ),
+            GameEvent::new(GameEventType::Dropped)
+                .about_creature(id, creature_id, position)
+                .at_tile(tile),
         );
         true
     }

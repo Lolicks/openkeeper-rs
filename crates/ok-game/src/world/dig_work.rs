@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use ok_assets::kwd::art::{art_resource_flag, ArtResourceData};
+use ok_assets::kwd::catalog::object_flag;
 use ok_assets::kwd::creatures::{animation_type, Creature};
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::variables::MiscType;
@@ -1512,8 +1513,9 @@ impl World {
     /// Предметы в хранилище комнат и золото не перевозятся этой задачей
     /// (золото берёт `CarryGoldToTreasuryTask`). Очки — дистанция плюс
     /// `GameObject.pickUpPriority` из каталога KWD, как в Java.
-    /// Для объекта без определения сохраняется прежняя оценка с 100:
-    /// это защитный случай Rust, а не семантика Java для приоритета 0.
+    /// С определением требуем PLACEABLE и проверяем владельца земли, а не
+    /// предмета. Без определения сохраняем защитный случай Rust: только
+    /// свой предмет и оценка с 100. У Java здесь нет аналога.
     /// Нужен путь на сам тайл предмета. Сохраняем все доступные варианты:
     /// пока сортируется очередь, лучший может достаться другому рабочему.
     fn fetch_object_candidates(
@@ -1537,7 +1539,7 @@ impl World {
                 // (`createFetchObjectTask`).
                 continue;
             }
-            if self.object_is_stored_in_room(object_id) || object.owner_id != owner {
+            if self.object_is_stored_in_room(object_id) {
                 continue;
             }
             let Some(tile) = position_tile([object.position[0], object.position[2]]) else {
@@ -1546,14 +1548,17 @@ impl World {
             if self.tile(tile.0, tile.1).is_none_or(|t| t.owner_id != owner) {
                 continue;
             }
-            if !self.has_storage_for_object(kwd, object) {
+            let definition = kwd.objects.as_ref().and_then(|objects| objects.get(&object.object_id));
+            let priority = match definition {
+                Some(definition) if definition.has_flag(object_flag::PLACEABLE) => {
+                    u32::from(definition.pick_up_priority)
+                }
+                None if object.owner_id == owner => 100,
+                _ => continue,
+            };
+            if !self.has_storage_for_object(kwd, object, owner) {
                 continue;
             }
-            let priority = kwd
-                .objects
-                .as_ref()
-                .and_then(|objects| objects.get(&object.object_id))
-                .map_or(100, |definition| u32::from(definition.pick_up_priority));
             let score = distance(start, tile) + priority;
             // FetchObjectTask.getTarget + AbstractTask.isReachable: проверяем
             // вход и саму цель до сортировки. Даже если рабочий уже на
@@ -1571,7 +1576,7 @@ impl World {
     /// `FetchObjectTask.isPlayerCapacityFull`: есть ли у хранителя предмета
     /// комнатное хранилище этого типа с местом. Нет комнаты — «полно»:
     /// ящик без Мастерской не подбирается вовсе.
-    fn has_storage_for_object(&self, kwd: &KwdFile, object: &WorldObject) -> bool {
+    fn has_storage_for_object(&self, kwd: &KwdFile, object: &WorldObject, owner: u8) -> bool {
         if let Some(item) = object.library_item {
             return self.libraries.values().any(|storage| {
                 let used = match item {
@@ -1588,7 +1593,7 @@ impl World {
         // возвращает true: ящик не подбирается вовсе.
         self.rooms.iter().enumerate().any(|(room_index, room)| {
             room.room_id == manufacture::WORKSHOP_ROOM_ID
-                && room.owner_id == object.owner_id
+                && room.owner_id == owner
                 && !room.destroyed
                 && self.workshop_crate_count(room_index as u32)
                     < self.crate_capacity(kwd, room_index as u32)
@@ -3598,6 +3603,80 @@ mod tests {
     }
 
     #[test]
+    fn fetch_object_requires_placeable_and_uses_tile_owner() {
+        use ok_assets::kwd::catalog::object_flag;
+
+        let mut count = 0;
+        let mut differences = Vec::new();
+        for line in include_str!("../../tests/fixtures/dig_work.trace").lines() {
+            let Some(trace) = line.strip_prefix("# fetch-eligible|") else { continue };
+            count += 1;
+            let fields: Vec<_> = trace.split('|').collect();
+            assert_eq!(fields.len(), 6, "{line}");
+            let owner = fields[1].parse::<u8>().unwrap();
+            let tile_owner = fields[2].parse::<u8>().unwrap();
+            let mut kwd = two_pickup_workers(6, 7);
+            let Some(Thing::KeeperCreature(second)) =
+                kwd.things.as_mut().and_then(|things| things.get_mut(1)) else {
+                    panic!("second worker placement");
+                };
+            second.player_id = 4;
+            // A separate free workshop for player 4. Occupancy remains zero.
+            let map = kwd.map.as_mut().unwrap();
+            let width = map.width as usize;
+            for y in 1..=3 {
+                for x in 8..=10 {
+                    let tile = &mut map.tiles[width * y + x];
+                    tile.terrain_id = 10;
+                    tile.player_id = 4;
+                }
+            }
+            let definition = kwd.objects.as_mut().unwrap().get_mut(&40).unwrap();
+            definition.flags = object_flag::OBJECT_TYPE_CRATE;
+            if fields[3] == "1" {
+                definition.flags |= object_flag::PLACEABLE;
+            }
+            if fields[4] == "1" {
+                definition.flags |= object_flag::CAN_BE_PICKED_UP;
+            }
+            let mut world = World::new(&kwd, &[PLAYER, 4]).unwrap_or_else(|| panic!("{line}: world"));
+            // Set current ownership after loading, as Java does. Loading a floor
+            // encoded for a nonparticipant can replace its terrain entirely.
+            world.tile_mut(5, 5).unwrap().owner_id = tile_owner;
+            let candidate = drop_crate(&mut world, 5.0, 5.0, owner);
+            assert_eq!(world.object(candidate).unwrap().owner_id, owner, "{line}");
+            assert_eq!(world.tile(5, 5).unwrap().owner_id, tile_owner, "{line}");
+            for player in [PLAYER, 4] {
+                assert!(world.rooms.iter().enumerate().any(|(index, room)| {
+                    room.owner_id == player && room.room_id == manufacture::WORKSHOP_ROOM_ID
+                        && world.crate_capacity(&kwd, index as u32) > 0
+                        && world.workshop_crate_count(index as u32) == 0
+                }), "{line}: player {player} has empty crate capacity");
+            }
+            let (first, second) = (WorldCreatureId(0), WorldCreatureId(1));
+            assert_eq!(world.creatures[first.0].owner_id, PLAYER, "{line}");
+            assert_eq!(world.creatures[second.0].owner_id, 4, "{line}");
+            let mut rng = JavaRandom::new(9);
+            world.assign_diggers(
+                &kwd, vec![(first, WorkRequest::Enter), (second, WorkRequest::Enter)], 0.0, &mut rng,
+            );
+            let assignments: Vec<_> = [first, second].into_iter().filter_map(|id| {
+                claimed_pickup(&world, id).map(|(object, phase)| {
+                    assert_eq!((object, phase), (candidate, HaulPhase::Fetch), "{line}");
+                    world.creatures[id.0].owner_id
+                })
+            }).collect();
+            let expected: Vec<_> = if fields[5] == "-" { Vec::new() }
+                else { vec![fields[5].parse::<u8>().unwrap()] };
+            if assignments != expected {
+                differences.push(format!("{line}: {assignments:?} != {expected:?}"));
+            }
+        }
+        assert_eq!(count, 8, "shared fetch eligibility scenarios");
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    #[test]
     fn fetch_object_without_definition_keeps_fallback() {
         let mut kwd = crate_fetch_kwd();
         let mut world = World::new(&kwd, &[PLAYER]).expect("world");
@@ -3638,6 +3717,7 @@ mod tests {
                     .map(|(object_id, pick_up_priority)| {
                         let definition = GameObject {
                             object_id,
+                            flags: object_flag::OBJECT_TYPE_CRATE | object_flag::PLACEABLE,
                             pick_up_priority,
                             ..GameObject::default()
                         };
@@ -3780,18 +3860,19 @@ mod tests {
         );
     }
 
-    /// Паритет `isPickableByPlayerCreature`: нейтральный ящик у верстака
-    /// не подбирается (у нейтрального объекта подбор запрещён).
+    /// Без каталога сохраняется прежний консервативный допуск Rust.
+    /// При известном PLACEABLE нейтральный объект на своей земле доступен.
     #[test]
-    fn neutral_crate_is_not_fetched() {
+    fn neutral_crate_without_definition_keeps_ownership_fallback() {
         let kwd = crate_fetch_kwd();
+        assert!(kwd.objects.is_none());
         let mut world = World::new(&kwd, &[PLAYER]).expect("world");
         drop_crate(&mut world, 1.0, 3.0, super::super::NEUTRAL_PLAYER_ID);
         let mut rng = JavaRandom::new(9);
         world.assign_diggers(&kwd, vec![(WorldCreatureId(0), WorkRequest::Enter)], 0.0, &mut rng);
         assert!(
             world.creatures[0].haul_work.is_none(),
-            "нейтральный ящик не подбирается (isPickableByPlayerCreature)"
+            "без определения нейтральный ящик не подбирается"
         );
     }
 

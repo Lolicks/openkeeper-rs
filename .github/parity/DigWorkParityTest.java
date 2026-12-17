@@ -8,6 +8,8 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
+import java.util.function.Function;
 import java.util.Random;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
@@ -15,6 +17,7 @@ import toniarts.openkeeper.game.component.CreatureComponent;
 import toniarts.openkeeper.game.component.Gold;
 import toniarts.openkeeper.game.component.Navigation;
 import toniarts.openkeeper.game.component.ObjectComponent;
+import toniarts.openkeeper.game.component.Owner;
 import toniarts.openkeeper.game.component.Placeable;
 import toniarts.openkeeper.game.component.Position;
 import toniarts.openkeeper.game.component.TaskComponent;
@@ -35,6 +38,7 @@ import toniarts.openkeeper.game.controller.room.AbstractRoomController.ObjectTyp
 import toniarts.openkeeper.game.controller.room.IRoomController;
 import toniarts.openkeeper.game.controller.room.storage.IRoomObjectControl;
 import toniarts.openkeeper.game.data.Keeper;
+import toniarts.openkeeper.game.data.ResearchableType;
 import toniarts.openkeeper.game.event.GameEventService;
 import toniarts.openkeeper.game.logic.MovementSystem;
 import toniarts.openkeeper.game.logic.PositionSystem;
@@ -203,6 +207,79 @@ class DigWorkParityTest {
         return Integer.toString(task.getTaskLocation().x);
     }
 
+    @Test
+    void matchesFetchObjectEligibility() throws Exception {
+        int cases = 0;
+        var row = ".".repeat(12);
+        String layout = String.join("/", java.util.Collections.nCopies(8, row));
+        for (String line : Files.readAllLines(Path.of(System.getenv("OPENKEEPER_DIG_WORK_TRACE")))) {
+            if (!line.startsWith("# fetch-eligible|")) continue;
+            cases++;
+            var fields = line.substring("# fetch-eligible|".length()).split("\\|");
+            assertEquals(6, fields.length, line);
+            short objectOwner = Short.parseShort(fields[1]);
+            short tileOwner = Short.parseShort(fields[2]);
+            boolean placeable = fields[3].equals("1");
+            var crate = LibraryResearchParityTest.definition(40, GameObject.ObjectFlag.OBJECT_TYPE_CRATE);
+            if (placeable) crate.getFlags().add(GameObject.ObjectFlag.PLACEABLE);
+            if (fields[4].equals("1")) crate.getFlags().add(GameObject.ObjectFlag.CAN_BE_PICKED_UP);
+            crate.setPickUpPriority((short) 25);
+
+            // Only capacity is synthetic; both players have one room with free crate storage.
+            var roomCapacity = proxy(IRoomObjectControl.class, (p, m, a) -> switch (m.getName()) {
+                case "isFullCapacity" -> false;
+                default -> throw new AssertionError(m.getName());
+            });
+            var room = proxy(IRoomController.class, (p, m, a) -> switch (m.getName()) {
+                case "getObjectControl" -> roomCapacity;
+                default -> throw new AssertionError(m.getName());
+            });
+            var scene = scene(layout, "6,5,0,3;7,5,0,4", Map.of((short) 40, crate),
+                    map -> proxy(IMapController.class, (p, m, a) -> {
+                        if (m.getName().equals("getRoomsByFunction")) {
+                            assertEquals(ObjectType.CRATE, a[0], line);
+                            short owner = (short) a[1];
+                            return owner == 3 || owner == 4 ? List.of(room) : List.of();
+                        }
+                        return m.invoke(map, a);
+                    }));
+            try {
+                var tile = scene.map.getMapData().getTile(5, 5);
+                tile.setOwnerId(tileOwner);
+                var entity = scene.objects.addRoomCrate((short) 40, objectOwner, 5, 5,
+                        ResearchableType.TRAP, (short) 1);
+                assertEquals(objectOwner, scene.data.getComponent(entity, Owner.class).ownerId, line);
+                assertEquals(tileOwner, tile.getOwnerId(), line);
+                assertEquals(placeable, scene.data.getComponent(entity, Placeable.class) != null, line);
+                var object = scene.objects.createController(entity);
+                var accepted = new ArrayList<Short>();
+                var assigned = new ArrayList<Short>();
+                for (var worker : scene.imps) {
+                    short owner = worker.getOwnerId();
+                    assertEquals(placeable && owner == tileOwner, object.isPickableByPlayerCreature(owner), line);
+                    scene.tasks.addToUnemployedWorkerQueue(worker, found -> {
+                        if (found) accepted.add(owner);
+                    });
+                }
+                // Discover the spawned object as the real task manager does. Do not pre-add a Fetch task.
+                scene.tasks.processTick(1f / HZ);
+                scene.tasks.processUnemployedWorkerQueue();
+                for (var worker : scene.imps) {
+                    if (worker.getAssignedTask() == null) continue;
+                    assertEquals("5", pickupX(worker), line);
+                    assigned.add(worker.getOwnerId());
+                }
+                List<Short> expected = fields[5].equals("-") ? List.of() : List.of(Short.parseShort(fields[5]));
+                assertEquals(expected, assigned, line);
+                assertEquals(expected, accepted, line);
+            } finally {
+                scene.tasks.stop();
+                scene.positions.stop();
+            }
+        }
+        assertEquals(8, cases, "shared fetch eligibility scenarios");
+    }
+
     // A free storage slot is a precondition. Navigation and assignment run in the Java engine.
     private static FetchObjectTask looseCrate(Scene scene, Point tile) {
         scene.map.getMapData().getTile(tile).setOwnerId(OWNER);
@@ -229,9 +306,15 @@ class DigWorkParityTest {
     }
 
     private record Scene(MapController map, DefaultEntityData data, PositionSystem positions,
-            NavigationService navigation, TaskManager tasks, List<CreatureController> imps, double[] time) {}
+            NavigationService navigation, TaskManager tasks, List<CreatureController> imps, double[] time,
+            ObjectsController objects) {}
 
     private static Scene scene(String layout, String workers) throws Exception {
+        return scene(layout, workers, Map.of(), map -> map);
+    }
+
+    private static Scene scene(String layout, String workers, Map<Short, GameObject> definitions,
+            Function<MapController, IMapController> taskMap) throws Exception {
         var gameMap = map(layout);
         var terrains = Map.of(
                 (short) 1, terrain(1, 20, 0, TerrainFlag.SOLID, TerrainFlag.IMPENETRABLE),
@@ -248,7 +331,7 @@ class DigWorkParityTest {
             placement.setPosY(Integer.parseInt(start[1]));
             placement.setGoldHeld(Integer.parseInt(start[2]));
             placement.setCreatureId(definition.getId());
-            placement.setPlayerId(OWNER);
+            placement.setPlayerId(start.length == 4 ? Short.parseShort(start[3]) : OWNER);
             placement.setLevel((short) 1);
             placement.setInitialHealth(100);
             placement.setFlags(EnumSet.noneOf(Thing.Creature.CreatureFlag.class));
@@ -264,20 +347,25 @@ class DigWorkParityTest {
             case "getGameLevel" -> levelData;
             case "getCreature", "getImp" -> definition;
             case "getCreatureStats" -> null;
-            case "getObject" -> gold;
+            case "getObject" -> definitions.getOrDefault(((Number) a[0]).shortValue(), gold);
             default -> throw new AssertionError(m.getName());
         });
 
-        var keeper = new Keeper(false, OWNER);
-        var wallet = new PlayerGoldControl(keeper); // No rooms or spare storage.
-        var player = proxy(IPlayerController.class, (p, m, a) -> switch (m.getName()) {
-            case "getKeeper" -> keeper;
-            case "getGoldControl" -> wallet;
-            default -> throw new AssertionError(m.getName());
-        });
+        var keepers = new TreeMap<Short, Keeper>();
+        for (var placement : placements) {
+            keepers.computeIfAbsent(placement.getPlayerId(), owner -> new Keeper(false, owner));
+        }
+        var players = keepers.values().stream().map(keeper -> {
+            var wallet = new PlayerGoldControl(keeper);
+            return proxy(IPlayerController.class, (p, m, a) -> switch (m.getName()) {
+                case "getKeeper" -> keeper;
+                case "getGoldControl" -> wallet;
+                default -> throw new AssertionError(m.getName());
+            });
+        }).toList();
         var level = proxy(ILevelInfo.class, (p, m, a) -> switch (m.getName()) {
-            case "getPlayers" -> Map.of(OWNER, keeper);
-            case "getPlayer" -> (short) a[0] == OWNER ? keeper : null;
+            case "getPlayers" -> keepers;
+            case "getPlayer" -> keepers.get((short) a[0]);
             case "getLevelData" -> kwd;
             default -> throw new AssertionError(m.getName());
         });
@@ -314,12 +402,12 @@ class DigWorkParityTest {
         });
         var positions = new PositionSystem(map, data, creatures, noDoors, objects);
         var navigation = new NavigationService(map, positions);
-        var tasks = new TaskManager(data, world, map, objects, creatures, navigation, List.of(player), level, positions, settings);
+        var tasks = new TaskManager(data, world, taskMap.apply(map), objects, creatures, navigation, players, level, positions, settings);
         var imps = data.findEntities(null, CreatureComponent.class).stream().sorted().map(id ->
                 new CreatureController(id, data, definition, navigation, tasks, timer, settings,
                         creatures, positions, map, level, objects, null, events)).toList();
         assertEquals(placements.size(), imps.size());
-        return new Scene(map, data, positions, navigation, tasks, imps, time);
+        return new Scene(map, data, positions, navigation, tasks, imps, time, objects);
     }
 
     private static String replay(String[] fields) throws Exception {

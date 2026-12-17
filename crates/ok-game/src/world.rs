@@ -1628,6 +1628,19 @@ impl World {
         false
     }
 
+    // The picker returns a tile AND a position; at a wall face the latter
+    // can be exactly on the shared edge. Validate the pair in the picker's
+    // f32 grid space without rounding the hit back into a different tile.
+    fn valid_hand_drop_hit(&self, tile: (u16, u16), xz: [f32; 2]) -> bool {
+        tile.0 < self.width
+            && tile.1 < self.height
+            && xz.into_iter().zip([tile.0, tile.1]).all(|(value, tile)| {
+                let grid = value + 0.5;
+                let tile = f32::from(tile);
+                value.is_finite() && grid >= tile && grid <= tile + 1.0
+            })
+    }
+
     /// Порт `GameWorldController.isDropBlocked`: дверь запрещает сброс
     /// любому, центральные 3×3 Сердца — только не-рабочему существу.
     fn drop_is_blocked(&self, tile: (u16, u16), fighter: bool) -> bool {
@@ -1824,11 +1837,28 @@ impl World {
     /// остаётся в руке (тайл недопустим или заблокирован).
     pub fn drop_hand_object_at_for_player(
         &mut self,
-        mut object: WorldObject,
+        object: WorldObject,
         tile: (u16, u16),
         player_id: u8,
     ) -> bool {
-        if tile.0 >= self.width || tile.1 >= self.height {
+        self.drop_hand_object_at_hit_for_player(
+            object,
+            tile,
+            [f32::from(tile.0), f32::from(tile.1)],
+            player_id,
+        )
+    }
+
+    /// Drop a hand object at the picker's exact X/Z on the selected tile.
+    /// Gold keeps its separate treasury, pay and loose pile handling.
+    pub fn drop_hand_object_at_hit_for_player(
+        &mut self,
+        mut object: WorldObject,
+        tile: (u16, u16),
+        xz: [f32; 2],
+        player_id: u8,
+    ) -> bool {
+        if !self.valid_hand_drop_hit(tile, xz) {
             return false;
         }
         if !self.object_can_be_dropped(&object, tile, player_id) {
@@ -1847,9 +1877,10 @@ impl World {
             self.emit_game_event(event);
             return true;
         }
-        object.position = [f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)];
+        object.position = [xz[0], FLOOR_HEIGHT, xz[1]];
         let event = GameEvent::new(GameEventType::Dropped)
-            .about_object_type(object.object_id, object.position);
+            .about_object_type(object.object_id, object.position)
+            .at_tile(tile);
         self.push_object(object);
         self.emit_game_event(event);
         true
@@ -5047,6 +5078,62 @@ mod tests {
         assert!(creature.is_combat_pit_fighter());
         assert_eq!(creature.control_id(), PLAYER);
         assert!(creature.is_falling());
+    }
+
+    #[test]
+    fn hand_drop_exact_hit_keeps_existing_special_room_effects() {
+        for (tile, owner) in [
+            ((1, 1), PLAYER), // own portal centre
+            ((6, 2), OTHER),  // prison cage
+            ((12, 2), PLAYER), // sacrifice pool
+            ((1, 5), OTHER),  // torture room
+            ((6, 7), OTHER),  // combat pit
+        ] {
+            let (_, mut centred) = special_drop_world();
+            let (_, mut exact) = special_drop_world();
+            let a = centred.push_test_creature([0.0, 0.0], owner, false, true);
+            let b = exact.push_test_creature([0.0, 0.0], owner, false, true);
+            centred.creatures[a.0].hand_carried = true;
+            exact.creatures[b.0].hand_carried = true;
+            assert!(centred.drop_hand_creature_at_for_player(a, tile, PLAYER));
+            assert!(exact.drop_hand_creature_at_hit_for_player(
+                b,
+                tile,
+                [f32::from(tile.0) + 0.25, f32::from(tile.1) - 0.125],
+                PLAYER,
+            ));
+            let a = centred.creature(a).unwrap();
+            let b = exact.creature(b).unwrap();
+            assert_eq!(a.position(), b.position(), "{tile:?}");
+            assert_eq!(a.is_falling(), b.is_falling(), "{tile:?}");
+            assert_eq!(a.fall.map(|fall| fall.fall_type), b.fall.map(|fall| fall.fall_type));
+            assert_eq!(a.is_imprisoned(), b.is_imprisoned(), "{tile:?}");
+            assert_eq!(a.is_tortured(), b.is_tortured(), "{tile:?}");
+            assert_eq!(a.is_combat_pit_fighter(), b.is_combat_pit_fighter(), "{tile:?}");
+            assert_eq!(a.pending_sacrifice, b.pending_sacrifice, "{tile:?}");
+            assert_eq!(a.control_id(), b.control_id(), "{tile:?}");
+            let events = |world: &mut World| {
+                world.take_game_events().into_iter()
+                    .map(|event| (event.event_type, event.tile, event.position))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(events(&mut centred), events(&mut exact), "{tile:?}");
+        }
+    }
+
+    #[test]
+    fn hand_drop_exact_hit_does_not_move_or_duplicate_existing_gold_pile() {
+        let (_, mut world) = hand_world();
+        let pile = world.push_object(hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 50));
+        let original = world.object(pile).unwrap().position;
+        assert!(world.drop_hand_object_at_hit_for_player(
+            hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 11), (0, 0), [0.25, -0.125], PLAYER,
+        ));
+        let merged = world.object(pile).unwrap();
+        assert_eq!(merged.loose_gold, Some(61));
+        assert_eq!(merged.position, original);
+        assert_eq!(world.objects().filter(|(_, o)| o.loose_gold.is_some()).count(), 1);
+        assert_eq!(world.take_game_events()[0].position, Some([0.0, FLOOR_HEIGHT, 0.0]));
     }
 
     /// Обычная земля не трогает особые ветки: обычное падение, контроль

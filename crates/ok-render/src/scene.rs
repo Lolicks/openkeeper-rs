@@ -492,7 +492,6 @@ fn edge_scroll_delta(
 
 /// D1: `world.drop` забирает предмет из руки. Если мир вернул `false`,
 /// предмет не принят и должен вернуться в руку (Java его не теряет).
-#[allow(dead_code)] // Проверяется тестом D1; в сбросе используется `restore_top`.
 fn hand_after_drop<T>(object: T, dropped: bool) -> Option<T> {
     if dropped {
         None
@@ -609,6 +608,51 @@ impl HandStack<HandItem> {
         });
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandDrop {
+    Ordinary,
+    Gold,
+}
+
+/// Preserve both parts of TilePicker.Pick. The world validates the selected
+/// tile; a failed or absent pick leaves the hand stack unchanged.
+fn drop_pointed_hand_item(
+    world: &mut ok_game::World,
+    hand: &mut Hand,
+    pick: Option<tile_picker::Pick>,
+    player_id: u8,
+) -> Option<HandDrop> {
+    let pick = pick?;
+    let tile = map_point(world, pick.tile)?;
+    let item = hand.take_top()?;
+    let (dropped, result) = match &item {
+        HandItem::Creature(id) => (
+            world.drop_hand_creature_at_hit_for_player(*id, tile, pick.position, player_id),
+            HandDrop::Ordinary,
+        ),
+        HandItem::Object(object) => (
+            world.drop_hand_object_at_hit_for_player(object.clone(), tile, pick.position, player_id),
+            if object.loose_gold.is_some() {
+                HandDrop::Gold
+            } else {
+                HandDrop::Ordinary
+            },
+        ),
+    };
+    if let Some(item) = hand_after_drop(item, dropped) {
+        hand.restore_top(item);
+        return None;
+    }
+    log::debug!(
+        "drop {result:?} at tile {tile:?}, actual position {:?}",
+        pick.position,
+    );
+    Some(result)
+}
+
+#[cfg(test)]
+mod hand_drop_tests;
 
 /// Сущность под курсором — порт `interactiveControl` из
 /// `PlayerInteractionState.updateInteractiveObjectOnCursor`.
@@ -9074,25 +9118,17 @@ impl App {
             }
             return;
         }
-        if let Some(item) = self.hand.take_top() {
-            let restored = match item {
-                HandItem::Creature(id) => {
-                    if self.drop_hand_creature(id) {
-                        None
-                    } else {
-                        Some(HandItem::Creature(id))
-                    }
+        if self.hand.top().is_some() {
+            let pick = self.pointed_pick();
+            if let Some(dropped) = self.world.as_mut().and_then(|world| {
+                drop_pointed_hand_item(world, &mut self.hand, pick, LOCAL_PLAYER)
+            }) {
+                // Java ObjectViewControl.getDropCursor only reacts for gold.
+                if dropped == HandDrop::Gold {
+                    self.reaction = Some((CursorKind::DropGold, Instant::now()));
                 }
-                HandItem::Object(object) => {
-                    if self.drop_hand_object(&object) {
-                        None
-                    } else {
-                        Some(HandItem::Object(object))
-                    }
-                }
-            };
-            if let Some(item) = restored {
-                self.hand.restore_top(item);
+                self.static_scene = None;
+                self.scene = None;
             }
             return;
         }
@@ -9140,83 +9176,6 @@ impl App {
         }
         self.tag_drag.cancel();
         self.tagging = false;
-    }
-
-    /// Сброс существа. Возвращает `false`, если мир его не принял.
-    fn drop_hand_creature(&mut self, id: WorldCreatureId) -> bool {
-        // U8: Java передаёт точную `selectionHandler.getActualPointedPosition()`;
-        // мировая API `drop_hand_creature_at_for_player` принимает только тайл
-        // и ставит существо в центр. Точка нужна для позиции в руке и
-        // логируется здесь, пока мировая API не примет её (TODO).
-        let Some(pick) = self.pointed_pick() else {
-            return false;
-        };
-        let Some(point) = self
-            .world
-            .as_ref()
-            .and_then(|world| map_point(world, pick.tile))
-        else {
-            return false;
-        };
-        let Some(world) = &mut self.world else {
-            return false;
-        };
-        if !world.drop_hand_creature_at(id, point) {
-            return false;
-        }
-        log::debug!(
-            "drop creature {:?} at tile {:?}, actual position {:?}",
-            id,
-            point,
-            pick.position
-        );
-        self.static_scene = None;
-        self.scene = None;
-        true
-    }
-
-    /// Сброс предмета. Возвращает `false`, если мир его не принял.
-    fn drop_hand_object(&mut self, object: &WorldObject) -> bool {
-        // U8: точная точка попадания (см. `drop_hand_creature`).
-        let Some(pick) = self.pointed_pick() else {
-            return false;
-        };
-        let Some(point) = self
-            .world
-            .as_ref()
-            .and_then(|world| map_point(world, pick.tile))
-        else {
-            return false;
-        };
-        // Java `PlayerInteractionState:848-851`: реакция сброса запускается
-        // только если `entityViewControl.getDropCursor() != null`.
-        // `ObjectViewControl:247-252` возвращает `DROP_GOLD` только для
-        // `OBJECT_TYPE_GOLD`, для остальных — `super.getDropCursor()`, а
-        // `EntityViewControl:157-159` возвращает null. Поэтому для не-золота
-        // `DROP_THING` не проигрываем.
-        let is_gold = object.loose_gold.is_some();
-        let Some(world) = &mut self.world else {
-            return false;
-        };
-        // D1: `drop` забирает предмет; на `false` мир его не принял.
-        // Клонируем, чтобы исходный предмет можно было вернуть в руку.
-        let dropped = world.drop_hand_object_at_for_player(object.clone(), point, LOCAL_PLAYER);
-        if !dropped {
-            return false;
-        }
-        log::debug!(
-            "drop object {} at tile {:?}, actual position {:?}",
-            object.object_id,
-            point,
-            pick.position
-        );
-        // Java играет реакцию после успешного `drop` (848-851).
-        if is_gold {
-            self.reaction = Some((CursorKind::DropGold, Instant::now()));
-        }
-        self.static_scene = None;
-        self.scene = None;
-        true
     }
 
     /// Проверка размещения для текущего режима (`RoomPlacementValidator`/

@@ -692,8 +692,15 @@ impl CampaignProgress {
         if level.kind != LevelType::Secret {
             return SecretLevelStatus::NotDiscovered;
         }
-        self.get(&Self::secret_status_key(level))
+        let key = Self::secret_status_key(level);
+        // Existing Rust saves write the bare key. Fall back to the
+        // typed key that the Java reference writes via jME AppSettings.
+        self.get(&key)
             .and_then(SecretLevelStatus::parse)
+            .or_else(|| {
+                self.get(&format!("{key}(string)"))
+                    .and_then(SecretLevelStatus::parse)
+            })
             .unwrap_or_default()
     }
 
