@@ -109,6 +109,19 @@ impl PcmRing {
         }
     }
 
+    /// Записывает только свободную часть буфера, не вытесняя старый звук.
+    /// Возвращает число принятых сэмплов (только целые стереопары).
+    /// Остаток писатель передаёт повторно, как в SourceDataLine.write.
+    pub fn write_available(&self, samples: &[i16]) -> usize {
+        let Ok(mut buffer) = self.buffer.lock() else {
+            return 0;
+        };
+        let available = buffer.capacity() - buffer.len();
+        let written = samples.len().min(available) / CHANNELS * CHANNELS;
+        buffer.extend(samples[..written].iter().copied().map(f32::from));
+        written
+    }
+
     /// Завершает запись: голос доиграет остаток буфера и кончится.
     pub fn finish(&self) {
         self.finished.store(true, Ordering::Release);
