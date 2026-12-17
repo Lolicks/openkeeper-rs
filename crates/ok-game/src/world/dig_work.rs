@@ -1257,7 +1257,10 @@ impl World {
                     !creature.removed
                         && matches!(
                             creature.haul_work,
-                            Some(HaulWork::FetchObject { object: claimed, .. }) if claimed == object
+                            Some(
+                                HaulWork::FetchObject { object: claimed, .. }
+                                | HaulWork::Crate { object: claimed, phase: HaulPhase::Deliver, .. }
+                            ) if claimed == object
                         )
                 })
             }
@@ -3819,6 +3822,109 @@ mod tests {
             assert_eq!(stored.owner_id, PLAYER);
             assert_eq!(stored.position, [1.0, super::super::FLOOR_HEIGHT, 1.0]);
         }
+    }
+
+    /// A real workshop contains a placeable trap crate. Put two workers and
+    /// a trap blueprint on its land, without forcing any task or Stored state.
+    fn specialized_workshop_delivery() -> (KwdFile, World, WorldObjectId, JavaRandom) {
+        let mut kwd = two_pickup_workers(6, 7);
+        let mut trap_source = haul_kwd();
+        kwd.traps = trap_source.traps.take();
+        let trap = trap_source.things.take().unwrap().into_iter()
+            .find(|thing| matches!(thing, Thing::Trap(_)))
+            .expect("trap blueprint fixture");
+        kwd.things.as_mut().unwrap().push(trap);
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let object = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+        let room = world.rooms.iter().position(|room| {
+            room.room_id == manufacture::WORKSHOP_ROOM_ID
+        }).expect("workshop") as u32;
+        world.store_workshop_crate(&kwd, room, object, ResearchableType::Trap, 1);
+        assert!(world.find_crate(object).is_some());
+        let (first, second) = (WorldCreatureId(0), WorldCreatureId(1));
+        let mut rng = JavaRandom::new(9);
+        world.assign_diggers(&kwd, vec![(first, WorkRequest::Enter)], 0.0, &mut rng);
+        assert!(matches!(
+            world.creatures[first.0].haul_work,
+            Some(HaulWork::Crate { object: reserved, phase: HaulPhase::Fetch, .. })
+                if reserved == object
+        ), "first worker reserved specialized delivery without leaving storage");
+
+        world.assign_diggers(&kwd, vec![(second, WorkRequest::Enter)], 0.02, &mut rng);
+        assert!(world.creatures[second.0].haul_work.is_none());
+        assert!(world.find_crate(object).is_some(), "reservation is not yet pickup");
+
+        let [x, _, z] = world.object(object).expect("stored crate").position;
+        world.creatures[first.0].pose.position = [x, z];
+        world.creatures[first.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, first, 0.1, 1.0 / 30.0, &mut rng);
+        assert!(world.find_crate(object).is_none(), "actual specialized pickup frees workshop slot");
+        assert!(matches!(
+            world.creatures[first.0].haul_work,
+            Some(HaulWork::Crate { object: carried, phase: HaulPhase::Deliver, .. })
+                if carried == object
+        ));
+        world.creatures[first.0].pose.position = [5.0, 5.0];
+        world.tick_hauling();
+        assert_eq!(world.object(object).expect("carried crate").position, [5.0, super::super::FLOOR_HEIGHT, 5.0]);
+        (kwd, world, object, rng)
+    }
+
+    #[test]
+    fn live_specialized_carrier_excludes_generic_pickup_of_the_same_crate() {
+        let (kwd, mut world, object, mut rng) = specialized_workshop_delivery();
+        let second = WorldCreatureId(1);
+        world.assign_diggers(&kwd, vec![(second, WorkRequest::Enter)], 0.2, &mut rng);
+        if let Some((picked, phase)) = claimed_pickup(&world, second) {
+            assert_eq!((picked, phase), (object, HaulPhase::Fetch));
+            let [x, _, z] = world.object(object).expect("still carried").position;
+            world.creatures[second.0].pose.position = [x, z];
+            world.creatures[second.0].stop_navigation();
+            let _ = world.tick_digger(&kwd, second, 0.23, 1.0 / 30.0, &mut rng);
+            assert_eq!(
+                claimed_pickup(&world, second), None,
+                "second worker reached the moving specialized crate and entered generic pickup/delivery while first carried it",
+            );
+            panic!("second worker was assigned a generic pickup for the active specialized crate");
+        }
+        // The restriction is for one exact object, not the carrier's tile,
+        // room capacity or crate kind.
+        let other = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+        world.assign_diggers(&kwd, vec![(second, WorkRequest::Enter)], 0.26, &mut rng);
+        assert_eq!(claimed_pickup(&world, second), Some((other, HaulPhase::Fetch)));
+        assert!(matches!(
+            world.creatures[0].haul_work,
+            Some(HaulWork::Crate { object: carried, phase: HaulPhase::Deliver, .. })
+                if carried == object
+        ));
+    }
+
+    #[test]
+    fn selling_blueprint_and_letting_the_carrier_cancel_releases_the_crate() {
+        let (kwd, mut world, object, mut rng) = specialized_workshop_delivery();
+        assert!(world.sell_trap(&kwd, (9, 6), PLAYER));
+        let first = WorldCreatureId(0);
+        let _ = world.tick_digger(&kwd, first, 0.2, 1.0 / 30.0, &mut rng);
+        assert!(world.creatures[first.0].haul_work.is_none(), "invalid blueprint cancelled by actual worker tick");
+        assert!(world.object(object).is_some());
+        assert!(world.find_crate(object).is_none());
+        let second = WorldCreatureId(1);
+        world.assign_diggers(&kwd, vec![(second, WorkRequest::Enter)], 0.23, &mut rng);
+        assert_eq!(claimed_pickup(&world, second), Some((object, HaulPhase::Fetch)));
+    }
+
+    #[test]
+    fn death_releases_a_specialized_carried_crate_without_restoring_storage() {
+        let (kwd, mut world, object, mut rng) = specialized_workshop_delivery();
+        let first = WorldCreatureId(0);
+        world.process_death(&kwd, first);
+        assert_eq!(world.creatures[first.0].condition, CreatureCondition::Dead);
+        assert!(world.creatures[first.0].haul_work.is_none());
+        assert!(world.object(object).is_some());
+        assert!(world.find_crate(object).is_none());
+        let second = WorldCreatureId(1);
+        world.assign_diggers(&kwd, vec![(second, WorkRequest::Enter)], 0.2, &mut rng);
+        assert_eq!(claimed_pickup(&world, second), Some((object, HaulPhase::Fetch)));
     }
 
     #[test]
