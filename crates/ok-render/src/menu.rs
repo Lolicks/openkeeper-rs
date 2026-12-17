@@ -162,6 +162,52 @@ trait MenuStartup {
     }
 }
 
+/// When a menu action launches a movie without a mentor line, decide whether
+/// to advance it immediately or leave playback to the first menu update.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+pub(crate) enum SpeechlessMovieStart {
+    PreRoll,
+    FirstMenuUpdate,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn prepare_menu_cutscene(
+    dk2_root: &Path,
+    def: CutsceneDef,
+    audio: Option<&AudioEngine>,
+    start: SpeechlessMovieStart,
+) -> CutscenePlayer {
+    let no_speech = def.speech_id.is_none();
+    let mut player = CutscenePlayer::open(dk2_root, def, audio);
+    if no_speech {
+        match start {
+            SpeechlessMovieStart::PreRoll => player.update(cutscene::READING_DELAY_SECONDS),
+            // Java queues MovieState; it initializes on the next update.
+            SpeechlessMovieStart::FirstMenuUpdate => player.skip_reading_delay(),
+        }
+    }
+    player
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn menu_movie_entry(movie: &str) -> (CutsceneDef, &'static str, SpeechlessMovieStart) {
+    match cutscene::cutscenes().iter().find(|def| def.click == movie).cloned() {
+        Some(def) => (def, MOVIES_SCREEN, SpeechlessMovieStart::FirstMenuUpdate),
+        None => (
+            CutsceneDef {
+                level: 0,
+                image: String::new(),
+                click: movie.to_string(),
+                movie: movie.to_string(),
+                speech_id: None,
+            },
+            EXTRAS_SCREEN,
+            SpeechlessMovieStart::PreRoll,
+        ),
+    }
+}
+
 /// Прогресс кампании из `~/.OpenKeeper/openkeeper.properties`.
 pub(crate) fn load_progress() -> CampaignProgress {
     let Some(path) = CampaignProgress::default_path() else {
@@ -713,7 +759,12 @@ impl MenuApp {
     /// Чёрный экран `cutscene` получает название ролика из `Text.str`,
     /// речь ментора и TGQ-ролик играет [`CutscenePlayer`]. Звукоряд меню
     /// умолкает на время катсцены (Java отключает `FrontEndSounds`).
-    fn start_cutscene(&mut self, def: CutsceneDef, to_debriefing: bool) {
+    fn start_cutscene(
+        &mut self,
+        def: CutsceneDef,
+        to_debriefing: bool,
+        start: SpeechlessMovieStart,
+    ) {
         if self.doc.screen(CUTSCENE_SCREEN).is_none() {
             log::warn!("меню: в MainMenu.xml нет экрана cutscene");
             if to_debriefing {
@@ -728,11 +779,7 @@ impl MenuApp {
             def.click,
             def.level
         );
-        let mut player = CutscenePlayer::open(&self.dk2_root, def.clone(), self.audio.as_ref());
-        // Без речи Java запускает ролик сразу, без паузы на чтение названия.
-        if def.speech_id.is_none() {
-            player.update(cutscene::READING_DELAY_SECONDS);
-        }
+        let player = prepare_menu_cutscene(&self.dk2_root, def.clone(), self.audio.as_ref(), start);
         let movie_name = crate::menu_assets::substitute(&def.movie, &self.assets.texts);
         if let Some(screen) = self.doc.screen_mut(CUTSCENE_SCREEN) {
             screen.set_text("cutsceneMovieName", &movie_name);
@@ -761,7 +808,7 @@ impl MenuApp {
         if let Some(intro) = cutscene::cutscene(0).cloned() {
             self.cutscene_queue.push(intro);
         }
-        self.start_cutscene(bullfrog, false);
+        self.start_cutscene(bullfrog, false, SpeechlessMovieStart::PreRoll);
     }
 
     /// Продвинуть катсцену на прошедшее время и завершить по `Done`.
@@ -802,7 +849,7 @@ impl MenuApp {
         log::warn!("меню: катсцена закончена");
         if !self.cutscene_queue.is_empty() {
             let next = self.cutscene_queue.remove(0);
-            self.start_cutscene(next, false);
+            self.start_cutscene(next, false, SpeechlessMovieStart::PreRoll);
             return;
         }
         // Ролик из extras/movies возвращает в свой список (не в start).
@@ -1422,24 +1469,8 @@ impl MenuApp {
 
     /// `playMovie`: ролик из списка (или `trailer` из extras).
     fn play_movie(&mut self, movie: &str) {
-        let found = cutscene::cutscenes()
-            .iter()
-            .find(|def| def.click == movie)
-            .cloned();
-        let (def, return_screen) = match found {
-            Some(def) => (def, MOVIES_SCREEN),
-            None => (
-                CutsceneDef {
-                    level: 0,
-                    image: String::new(),
-                    click: movie.to_string(),
-                    movie: movie.to_string(),
-                    speech_id: None,
-                },
-                EXTRAS_SCREEN,
-            ),
-        };
-        self.start_cutscene(def, false);
+        let (def, return_screen, start) = menu_movie_entry(movie);
+        self.start_cutscene(def, false, start);
         if self.cutscene.is_some() {
             self.cutscene_return = Some(return_screen.to_string());
         }
@@ -1744,7 +1775,7 @@ impl MenuApp {
                     None
                 };
                 match level_cutscene {
-                    Some(def) => self.start_cutscene(def, true),
+                    Some(def) => self.start_cutscene(def, true, SpeechlessMovieStart::PreRoll),
                     None => {
                         self.start_ambient();
                         self.show_debriefing(true);

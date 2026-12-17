@@ -366,6 +366,15 @@ impl CutscenePlayer {
         self.update(dt);
     }
 
+    /// The gallery has no mentor line. Start on the next menu update,
+    /// not in the click handler, without changing how an unavailable speech
+    /// adapter or a standalone player starts.
+    #[cfg(any(windows, test))]
+    pub(crate) fn skip_reading_delay(&mut self) {
+        debug_assert!(self.def.speech_id.is_none() && self.phase == Phase::ReadingDelay);
+        self.reading_elapsed = None;
+    }
+
     /// Продвигает таймлайн на `dt` секунд.
     pub fn update(&mut self, dt: f32) {
         let dt = dt.max(0.0);
@@ -850,6 +859,161 @@ mod tests {
                 player.update_from_menu(step, |_| panic!("speech polled after completion"));
                 assert_eq!(player.phase(), phase, "dt={dt}");
             }
+        }
+    }
+
+    mod gallery_admission {
+        use super::*;
+        use crate::menu::{menu_movie_entry, prepare_menu_cutscene, SpeechlessMovieStart};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::{channel, TryRecvError};
+
+        struct MovieFixture(PathBuf);
+
+        impl MovieFixture {
+            fn new() -> Self {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                let fixture = loop {
+                    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                    let root = std::env::temp_dir().join(format!(
+                        "ok-gallery-test-{}-{id}", std::process::id()
+                    ));
+                    match std::fs::create_dir(&root) {
+                        Ok(()) => break Self(root),
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(error) => panic!("cannot create synthetic gallery directory: {error}"),
+                    }
+                };
+                let movies = fixture.0.join(MOVIES_DIR);
+                std::fs::create_dir_all(&movies).unwrap();
+                let movie = synthetic_movie_bytes();
+                for name in ["INTRO", "Outro", "CutSceneLevel1", "BullfrogIntro", "trailer"] {
+                    std::fs::write(movies.join(format!("{name}.TGQ")), &movie).unwrap();
+                }
+                fixture
+            }
+        }
+
+        impl Drop for MovieFixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        fn gallery_intro_and_outro_initialize_on_first_menu_update() {
+            // Pinned gallery path: MainMenuScreenController.playMovie -> MainMenuState.playMovie
+            // queues MovieState. AppStateManager initializes it on its next update.
+            let fixture = MovieFixture::new();
+            let mut early = Vec::new();
+            for name in ["INTRO", "Outro"] {
+                let (def, return_screen, start) = menu_movie_entry(name);
+                assert_eq!(return_screen, "movies");
+                assert_eq!(def.speech_id, None);
+                assert!(matches!(start, SpeechlessMovieStart::FirstMenuUpdate));
+                let mut player = prepare_menu_cutscene(&fixture.0, def, None, start);
+                assert!(player.movie_duration() > 0.0);
+                // Real menu shows/attaches this prepared player before the first tick.
+                if player.phase() != Phase::ReadingDelay || player.current_frame_index().is_some() {
+                    early.push((name, player.phase(), player.current_frame_index()));
+                    continue;
+                }
+
+                let (started, requests) = channel();
+                player.schedule_movie_stream(move || {
+                    started.send(()).unwrap();
+                    // Observe the first request, not a real device or a successful voice.
+                    PcmStreamHandle::detached(22_050)
+                });
+                assert_eq!(requests.try_recv(), Err(TryRecvError::Empty));
+                player.update_from_menu(0.0, |_| panic!("speechless movie polled mentor audio"));
+                assert_eq!(requests.try_recv(), Ok(()), "{name}: first update");
+                assert!(player.is_done(), "{name}: refused PCM should still end the clip");
+                player.update_from_menu(0.0, |_| panic!("speechless movie polled mentor audio"));
+                assert_eq!(requests.try_recv(), Err(TryRecvError::Disconnected));
+            }
+            assert!(early.is_empty(), "gallery attached after playback had already started: {early:?}");
+        }
+
+        #[test]
+        fn gallery_without_pcm_keeps_the_silent_movie() {
+            let fixture = MovieFixture::new();
+            for name in ["INTRO", "Outro"] {
+                let (def, _, start) = menu_movie_entry(name);
+                let mut player = prepare_menu_cutscene(&fixture.0, def, None, start);
+                assert!(player.movie_stream_opener.is_none());
+                assert_eq!(player.current_frame_index(), None);
+                player.update_from_menu(0.0, |_| panic!("no audio backend"));
+                assert_eq!(player.phase(), Phase::Movie);
+                assert_eq!(player.current_frame_index(), Some(0));
+                player.update_from_menu(1.0, |_| panic!("no audio backend"));
+                assert!(player.is_done());
+            }
+        }
+
+        #[test]
+        fn authored_gallery_speech_keeps_accepted_refused_and_missing_adapter_distinct() {
+            let fixture = MovieFixture::new();
+            let (def, _, start) = menu_movie_entry("CutSceneLevel1");
+            assert_eq!(def.speech_id, Some(149));
+            let start_player = || prepare_menu_cutscene(&fixture.0, def.clone(), None, start);
+
+            let mut refused = start_player();
+            refused.accept_speech_handle(SoundHandle::NONE);
+            refused.update_from_menu(0.0, |_| panic!("refused speech cannot be polled"));
+            assert_eq!(refused.phase(), Phase::Movie);
+
+            let mut missing_adapter = start_player();
+            missing_adapter.update_from_menu(0.0, |_| panic!("no speech was requested"));
+            assert_eq!(missing_adapter.phase(), Phase::ReadingDelay);
+            missing_adapter.update_from_menu(1.5, |_| panic!("no speech was requested"));
+            assert_eq!(missing_adapter.phase(), Phase::ReadingDelay);
+            missing_adapter.update_from_menu(0.5, |_| panic!("no speech was requested"));
+            assert_eq!(missing_adapter.phase(), Phase::Movie);
+
+            let mut speaking = start_player();
+            let handle = SoundHandle(3, 1);
+            speaking.accept_speech_handle(handle);
+            speaking.update_from_menu(2.0, |current| {
+                assert_eq!(current, handle);
+                true
+            });
+            assert_eq!(speaking.phase(), Phase::Speech);
+            speaking.update_from_menu(10.0, |current| {
+                assert_eq!(current, handle);
+                false
+            });
+            assert_eq!(speaking.phase(), Phase::ReadingDelay);
+            assert_eq!(speaking.reading_elapsed, Some(0.0));
+            speaking.update_from_menu(1.5, |_| panic!("ended speech was polled"));
+            assert_eq!(speaking.phase(), Phase::ReadingDelay);
+            speaking.update_from_menu(0.5, |_| panic!("ended speech was polled"));
+            assert_eq!(speaking.phase(), Phase::Movie);
+        }
+
+        #[test]
+        fn gallery_fix_does_not_change_startup_trailer_or_standalone() {
+            let fixture = MovieFixture::new();
+            for name in ["BullfrogIntro", "INTRO"] {
+                let mut def = cutscene(0).unwrap().clone();
+                def.click = name.to_string();
+                let player = prepare_menu_cutscene(
+                    &fixture.0, def, None, SpeechlessMovieStart::PreRoll,
+                );
+                assert_eq!(player.phase(), Phase::Movie, "{name}: startup pre-roll");
+            }
+
+            let (def, source_screen, start) = menu_movie_entry("trailer");
+            assert_eq!(source_screen, "extras");
+            assert!(matches!(start, SpeechlessMovieStart::PreRoll));
+            assert_eq!(prepare_menu_cutscene(&fixture.0, def, None, start).phase(), Phase::Movie);
+
+            // Direct API callers still get the old standalone silent timeline.
+            let mut standalone = CutscenePlayer::open(&fixture.0, cutscene(0).unwrap().clone(), None);
+            standalone.update(0.0);
+            assert_eq!(standalone.phase(), Phase::ReadingDelay);
+            standalone.update(2.0);
+            assert_eq!(standalone.phase(), Phase::Movie);
         }
     }
 
