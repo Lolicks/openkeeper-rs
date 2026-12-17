@@ -832,6 +832,13 @@ impl World {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return;
         }
+        self.follow_target_navigation(kwd, id, leader, time, rng);
+    }
+
+    /// Steady FOLLOW distance and navigation, shared by both AI dispatchers.
+    pub(super) fn follow_target_navigation(
+        &mut self, kwd: &KwdFile, id: WorldCreatureId, leader: WorldCreatureId, time: f64, rng: &mut JavaRandom,
+    ) {
         let creature = &self.creatures[id.0];
         let stopped = creature.navigation().is_none();
         let distance2 = distance_squared(

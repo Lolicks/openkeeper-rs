@@ -732,6 +732,10 @@ impl World {
                 }
             }
 
+            if self.tick_worker_party_follow(kwd, id, def, first, time, rng) {
+                return None;
+            }
+
             if let Some(meal) = self.creatures[id.0].eat_work {
                 self.eat_work_update(kwd, id, def, meal, time, rng);
                 self.sync_worker_ai_state(id, time);
@@ -774,8 +778,7 @@ impl World {
             return Some(WorkRequest::Enter);
         }
 
-        // Герой-рабочий партии: задачу исполняет лидер здесь (ведомые
-        // партию не ведут; `FOLLOW` у рабочих в порту не заведён).
+        // Герой-рабочий партии: задачу исполняет лидер здесь, без `FOLLOW`.
         if self.creatures[id.0].hero_party_id != 0 && self.creatures[id.0].is_leader {
             self.hero_objective_update(kwd, id, time);
         }
@@ -984,6 +987,64 @@ impl World {
         }
         self.creatures[id.0].dig_work = Some(work);
         None
+    }
+
+    /// Initial IDLE.enter and steady FOLLOW for a hero worker under a live
+    /// leader. Keep succession and explicit leader-issued jobs separate.
+    fn tick_worker_party_follow(
+        &mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, first: bool, time: f64, rng: &mut JavaRandom,
+    ) -> bool {
+        use super::AiState;
+
+        let creature = &self.creatures[id.0];
+        let following = creature.ai_state == Some(AiState::Follow);
+        if !following && (!first || creature.ai_state.is_some()) {
+            return false;
+        }
+        let party = creature.party_id.filter(|_| {
+            creature.hero_party_id != 0
+                && i16::from(creature.owner_id) == crate::keeper::GOOD_PLAYER_ID
+                && !creature.is_leader
+                && !creature.is_incapacitated()
+                && !creature.combat_pit_fighter
+                && !creature.has_task()
+                && !self.gold_work.contains_key(&id)
+        });
+        let leader = party.and_then(|party| {
+            if following {
+                // Java stores the target in FollowTarget, not a fresh election.
+                creature.follow_target
+            } else {
+                self.creatures.iter().position(|c| c.party_id == Some(party) && c.is_leader)
+                    .map(WorldCreatureId)
+            }.filter(|&leader| {
+                leader != id && self.creatures.get(leader.0)
+                    .is_some_and(|c| c.party_id == Some(party) && !c.is_incapacitated())
+            })
+        });
+        if let Some(leader) = leader {
+            // IDLE.enter checks visible traps before selecting FOLLOW.
+            // FOLLOW.update does not repeat this scan.
+            if !following && self.attack_visible_trap(kwd, id, def, time) {
+                self.sync_worker_ai_state(id, time);
+                return true;
+            }
+            self.creatures[id.0].follow_target = Some(leader);
+            self.creatures[id.0].ai_state = Some(AiState::Follow);
+            self.follow_target_navigation(kwd, id, leader, time, rng);
+            self.sync_worker_ai_state(id, time);
+            return true;
+        }
+        if following {
+            // Leave a stale FOLLOW without routing workers through the
+            // non-worker job picker or changing party leadership here.
+            let creature = &mut self.creatures[id.0];
+            creature.follow_target = None;
+            creature.stop_navigation();
+            creature.ai_state = Some(AiState::Idle);
+            self.sync_worker_ai_state(id, time);
+        }
+        false
     }
 
     /// Запись `CreatureAi` в конце такта — хвост `tick_researcher`:
@@ -4630,6 +4691,112 @@ mod tests {
         let work = world.creatures[id.0].dig_work.expect("digging continues");
         assert_eq!(work.tile, (1, 0));
         assert!(work.elapsed.is_some());
+    }
+
+    fn worker_party_follow_fixture(fighter: bool, hostile_trap: bool) -> (KwdFile, World, [WorldCreatureId; 3]) {
+        use ok_assets::kwd::things::{objective, GoodCreature, HeroParty};
+        let (mut kwd, good) = (fixture(), crate::keeper::GOOD_PLAYER_ID as u8);
+        kwd.things.as_mut().unwrap().clear();
+        if fighter {
+            let def = kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap();
+            def.fight_style = 1;
+            def.melee_damage = 10;
+            def.melee_range = 1.0;
+            def.attributes.distance_can_see = 4.0;
+        }
+        if hostile_trap {
+            use ok_assets::kwd::catalog2::Trap;
+            use ok_assets::kwd::things::TrapThing;
+            kwd.traps = Some([(1, Trap { trap_id: 1, health: 100, ..Trap::default() })].into());
+            kwd.things.as_mut().unwrap().push(Thing::Trap(TrapThing {
+                trap_id: 1, pos_x: 2, pos_y: 1, number_of_shots: 1, player_id: PLAYER,
+                ..TrapThing::default()
+            }));
+        }
+        let mut world = World::new(&kwd, &[PLAYER, good]).unwrap();
+        let party = HeroParty {
+            id: 7,
+            hero_party_members: [
+                (1, thing_creature_flag::LEADER, objective::WAIT),
+                (2, thing_creature_flag::FOLLOWER, objective::NONE),
+                (5, thing_creature_flag::FOLLOWER, objective::NONE),
+            ].into_iter().map(|(x, flag, objective)| GoodCreature {
+                base: CreatureThing {
+                    pos_x: x, pos_y: 1, creature_id: 1, level: 1,
+                    initial_health: 100, flags: flag | if fighter { thing_creature_flag::WILL_FIGHT } else { 0 },
+                    ..CreatureThing::default()
+                },
+                objective,
+                ..GoodCreature::default()
+            }).collect(),
+            ..HeroParty::default()
+        };
+        let ids: [WorldCreatureId; 3] = world.spawn_hero_party(&kwd, &party).try_into().unwrap();
+        assert!(ids.iter().all(|id| world.creatures[id.0].worker && world.creatures[id.0].owner_id == good));
+        assert!(world.creatures[ids[0].0].is_leader);
+        assert!(world.creatures[ids[0].0].party_id.is_some());
+        (kwd, world, ids)
+    }
+
+    #[test]
+    fn worker_party_follow_prefers_living_leader_and_only_navigates_when_far() {
+        use crate::level_simulation::LevelSimulation;
+        use crate::world::AiState;
+        use std::time::Duration;
+        let (kwd, mut world, [leader, near, far]) = worker_party_follow_fixture(false, false);
+        let mut simulation = LevelSimulation::new(&world, 21);
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(35), |tick, world| {
+            let lead = &world.creatures[leader.0];
+            assert!(lead.is_leader);
+            assert_ne!(lead.ai_state, Some(AiState::Follow));
+            assert!(lead.follow_target.is_none());
+            for id in [near, far] {
+                let follower = &world.creatures[id.0];
+                assert_eq!(follower.follow_target, Some(leader), "tick {tick} id={id:?}");
+                assert_eq!(follower.ai_state, Some(AiState::Follow));
+                assert_eq!(follower.recorded_state, Some(AiState::Follow));
+                assert_eq!(follower.hero_objective_kind, ok_assets::kwd::things::objective::NONE);
+                assert!(!follower.has_task());
+                assert!(world.gold_work_target(id).is_none());
+            }
+            assert!(world.creatures[near.0].navigation().is_none());
+            let route = world.creatures[far.0].navigation().expect("distant follower has a route");
+            assert!(route.target.0.abs_diff(1) <= 1 && route.target.1.abs_diff(1) <= 1);
+        });
+    }
+
+    #[test]
+    fn worker_party_follow_yields_to_initial_visible_hostile_trap_for_fighter() {
+        use crate::level_simulation::LevelSimulation;
+        use crate::world::AiState;
+        use std::time::Duration;
+        for hostile_trap in [false, true] {
+            let (kwd, mut world, [leader, worker, _]) = worker_party_follow_fixture(true, hostile_trap);
+            assert!(world.creatures[worker.0].fighter && !world.creatures[worker.0].peaceful);
+            assert_eq!(world.traps.len(), usize::from(hostile_trap));
+            let mut sim = LevelSimulation::new(&world, 21);
+            sim.advance_to(&mut world, &kwd, Duration::from_millis(1), |_, world| {
+                let actor = &world.creatures[worker.0];
+                if hostile_trap {
+                    assert_eq!(actor.ai_state, Some(AiState::MeleeAttack));
+                    assert!(actor.follow_target.is_none());
+                    assert!(world.traps[0].health < 100);
+                } else {
+                    assert_eq!(actor.ai_state, Some(AiState::Follow));
+                    assert_eq!(actor.follow_target, Some(leader));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn worker_party_follow_does_not_take_keeper_worker_out_of_worker_queue() {
+        let kwd = fixture();
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let id = WorldCreatureId(0);
+        let request = world.tick_digger(&kwd, id, 1.0 / 30.0, 1.0 / 30.0, &mut JavaRandom::new(21));
+        assert_eq!(request, Some(WorkRequest::Enter));
+        assert!(world.creatures[0].follow_target.is_none());
     }
 
     /// Рабочий-лидер геройской партии: владелец GOOD не отсекает такт,
