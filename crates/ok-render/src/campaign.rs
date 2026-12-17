@@ -693,15 +693,19 @@ impl CampaignProgress {
             return SecretLevelStatus::NotDiscovered;
         }
         let key = Self::secret_status_key(level);
-        // Existing Rust saves write the bare key. Fall back to the
-        // typed key that the Java reference writes via jME AppSettings.
-        self.get(&key)
-            .and_then(SecretLevelStatus::parse)
-            .or_else(|| {
-                self.get(&format!("{key}(string)"))
-                    .and_then(SecretLevelStatus::parse)
-            })
-            .unwrap_or_default()
+        // Existing profiles can contain both variants. Never let a stale
+        // alias hide a known secret or downgrade IN_PROGRESS.
+        let legacy = self.get(&key).and_then(SecretLevelStatus::parse);
+        let typed = self.get(&format!("{key}(string)")).and_then(SecretLevelStatus::parse);
+        match (legacy, typed) {
+            (Some(SecretLevelStatus::InProgress), _) | (_, Some(SecretLevelStatus::InProgress)) => {
+                SecretLevelStatus::InProgress
+            }
+            (Some(SecretLevelStatus::Discovered), _) | (_, Some(SecretLevelStatus::Discovered)) => {
+                SecretLevelStatus::Discovered
+            }
+            _ => SecretLevelStatus::NotDiscovered,
+        }
     }
 
     /// Псевдоним [`secret_level_status`](Self::secret_level_status) в стиле
@@ -718,7 +722,11 @@ impl CampaignProgress {
         status: SecretLevelStatus,
     ) {
         if level.kind == LevelType::Secret {
-            self.set(Self::secret_status_key(level), status.as_str());
+            let key = Self::secret_status_key(level);
+            // Write only the Java-typed key. Retire this key's legacy
+            // Rust alias so it cannot shadow the new status.
+            self.values.remove(&key);
+            self.set(format!("{key}(string)"), status.as_str());
         }
     }
 
@@ -1358,13 +1366,15 @@ Calm\:\=Key(string)=\u00E9\=done\:
             SecretLevelStatus::NotDiscovered
         );
 
+        progress.set("SECRET_LEVEL_STATUS1", "NOT_DISCOVED");
         progress.set_secret_level_status(&secret, SecretLevelStatus::Discovered);
-        assert_eq!(progress.get("SECRET_LEVEL_STATUS1"), Some("DISCOVERED"));
+        assert_eq!(progress.get("SECRET_LEVEL_STATUS1"), None);
+        assert_eq!(progress.get("SECRET_LEVEL_STATUS1(string)"), Some("DISCOVERED"));
         progress.set_secret_level_status(&secret, SecretLevelStatus::InProgress);
         progress.save().unwrap();
 
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("SECRET_LEVEL_STATUS1=IN_PROGRESS"));
+        assert!(text.contains("SECRET_LEVEL_STATUS1(string)=IN_PROGRESS"));
         let mut loaded = CampaignProgress::load(&path).unwrap();
         assert_eq!(
             loaded.secret_level_status(&secret),
@@ -1374,7 +1384,7 @@ Calm\:\=Key(string)=\u00E9\=done\:
         // У обычных уровней статус секретного не пишется (как в Java).
         let regular = plain_level(1);
         loaded.set_secret_level_status(&regular, SecretLevelStatus::Discovered);
-        assert_eq!(loaded.get("SECRET_LEVEL_STATUS1"), Some("IN_PROGRESS"));
+        assert_eq!(loaded.get("SECRET_LEVEL_STATUS1(string)"), Some("IN_PROGRESS"));
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

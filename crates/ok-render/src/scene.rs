@@ -841,6 +841,8 @@ struct App {
     /// Настройки пользователя: страница звука меню паузы читает их и
     /// пишет через `applySound` (`PauseMenuSettings`).
     menu_settings: crate::menu::MenuSettings,
+    /// Supplied only by the owning menu process; stand-alone renders use defaults.
+    level_profile: Option<crate::campaign_session::LevelProfile>,
     /// `Setting.MAP`: клавиша полной карты (по умолчанию M).
     settings_map_key: KeyCode,
     /// Время прошлого кадра (нужно пересборке сцены без аргумента `dt`).
@@ -5735,9 +5737,14 @@ impl App {
     /// слышна без выхода из меню и переживает перезапуск уровня.
     fn apply_pause_sound_settings(&mut self) {
         crate::pause_menu::apply_sound_page(&self.pause_menu, &mut self.menu_settings);
-        let mut progress = crate::menu::load_progress();
-        self.menu_settings.save(&mut progress);
-        if let Err(error) = progress.save() {
+        let saved = if let Some(profile) = &self.level_profile {
+            profile.save_sound_settings(&self.menu_settings)
+        } else {
+            let mut progress = crate::menu::load_progress();
+            self.menu_settings.save(&mut progress);
+            progress.save()
+        };
+        if let Err(error) = saved {
             log::error!("меню паузы: сохранить настройки: {error}");
         }
         self.settings_volumes = self.menu_settings.volumes();
@@ -8005,6 +8012,13 @@ impl ApplicationHandler for App {
                     .map(|p| p.keys().copied().collect())
                     .unwrap_or_default();
                 self.world = ok_game::World::new(&self.kwd, &player_ids);
+                if let Some(world) = &mut self.world {
+                    if let Some(listener) = self.level_profile.as_ref()
+                        .and_then(crate::campaign_session::LevelProfile::discovery_listener)
+                    {
+                        world.add_game_event_listener(listener);
+                    }
+                }
                 // Порт `GameClientState`: туман войны включён для локального
                 // игрока с начальным раскрытием уровня.
                 if let Some(world) = &mut self.world {
@@ -10355,12 +10369,20 @@ pub fn run(
     look: Option<[f32; 2]>,
     zoom: Option<f32>,
 ) {
+    let level_profile = match crate::campaign_session::LevelProfile::from_environment() {
+        Ok(profile) => profile,
+        Err(error) => {
+            log::error!("уровень: неверный профиль от меню: {error}");
+            return;
+        }
+    };
+    let settings = match &level_profile {
+        Some(profile) => profile.startup_settings(),
+        None => crate::menu::MenuSettings::load(&crate::menu::load_progress()),
+    };
     let event_loop = EventLoop::new().expect("event loop");
     let cursors = CursorManager::new(&dk2_root);
     let effects = EffectSystem::new(EffectCatalog::from_kwd(&kwd));
-    // Настройки пользователя из `~/.OpenKeeper/openkeeper.properties`:
-    // в Java `Settings` читается в каждом обработчике ввода и при звуке.
-    let settings = crate::menu::MenuSettings::load(&crate::menu::load_progress());
     let mut app = App {
         kwd,
         dk2_root,
@@ -10389,6 +10411,7 @@ pub fn run(
         settings_volumes: settings.volumes(),
         settings_use_cursors: settings.use_cursors,
         menu_settings: settings,
+        level_profile,
         settings_map_key: KeyCode::KeyM,
         pressed: HashSet::new(),
         cursor: None,

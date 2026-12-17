@@ -32,6 +32,8 @@ use crate::campaign::{
     CampaignLevel, CampaignProgress, LevelStatus, LevelType, LocalLobby, MapEntry,
     SecretLevelStatus, LAST_LEVEL,
 };
+#[cfg(windows)]
+use crate::campaign_session::{self, LevelProfile, ManagedChild};
 use crate::cursor::{CursorKind, CursorManager};
 use crate::cutscene::{self, CutsceneDef, CutscenePlayer};
 #[cfg(windows)]
@@ -294,6 +296,14 @@ fn read_level_outcome(path: &Path) -> LevelOutcome {
             LevelOutcome::None
         }
     }
+}
+
+/// Load the same profile after every proven child exit, even without a result.
+#[cfg(any(windows, test))]
+pub(crate) fn read_menu_profile(path: &Path) -> std::io::Result<(CampaignProgress, MenuSettings)> {
+    let progress = CampaignProgress::load(path)?;
+    let settings = MenuSettings::load(&progress);
+    Ok((progress, settings))
 }
 
 /// Called only after the level process exits: its pause menu may have saved
@@ -564,6 +574,8 @@ struct MenuApp {
     assets: MenuAssets,
     /// Прогресс кампании (Java Properties).
     progress: CampaignProgress,
+    /// A failed post-child read must not authorize writing the old snapshot.
+    profile_current: bool,
     /// Настройки звука/управления из тех же Properties.
     settings: MenuSettings,
     /// Ползунок, который сейчас тянут мышью.
@@ -618,6 +630,22 @@ struct PendingGame {
     /// Файл этапов загрузки (`OPENKEEPER_PROGRESS_FILE`): дочерний
     /// процесс пишет честный процент, меню двигает полосу.
     progress_path: PathBuf,
+    poll_error_logged: bool,
+}
+
+#[cfg(windows)]
+impl ManagedChild for PendingGame {
+    fn exited(&mut self) -> std::io::Result<bool> {
+        Ok(self.child.try_wait()?.is_some())
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.child.kill()
+    }
+
+    fn wait(&mut self) -> std::io::Result<()> {
+        self.child.wait().map(|_| ())
+    }
 }
 
 #[cfg(windows)]
@@ -654,8 +682,16 @@ impl MenuApp {
             .map(|(_, font)| font.clone())
             .collect();
 
-        let progress = load_progress();
-        let settings = MenuSettings::load(&progress);
+        let path = LevelProfile::menu_path().map_err(|error| format!("меню: путь профиля: {error}"))?;
+        let (progress, settings, profile_current) = match read_menu_profile(&path) {
+            Ok((progress, settings)) => (progress, settings, true),
+            Err(error) => {
+                log::warn!("меню: профиль {}: {error}", path.display());
+                let progress = CampaignProgress::new(path);
+                let settings = MenuSettings::load(&progress);
+                (progress, settings, false)
+            }
+        };
         Ok(MenuApp {
             startup_result: Ok(()),
             window: None,
@@ -681,6 +717,7 @@ impl MenuApp {
             dk2_root,
             assets,
             progress,
+            profile_current,
             settings,
             dragging_slider: None,
             credits_scroll: 0.0,
@@ -1047,6 +1084,9 @@ impl MenuApp {
     }
 
     fn click(&mut self, event_loop: &ActiveEventLoop) {
+        if self.game.is_some() {
+            return;
+        }
         let Some(position) = self.cursor else { return };
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
@@ -1113,10 +1153,14 @@ impl MenuApp {
 
     /// `goToScreen(X)` переключает экран; `quitGame`/`quitToOS` — выход.
     fn dispatch(&mut self, event_loop: &ActiveEventLoop, action: &str) {
+        if self.game.is_some() {
+            return;
+        }
         match action {
             "quitToOS()" => {
-                self.stop_game();
-                event_loop.exit();
+                if self.stop_game() {
+                    event_loop.exit();
+                }
                 return;
             }
             "newCampaign()" => {
@@ -1282,8 +1326,9 @@ impl MenuApp {
         {
             match target {
                 "quitGame" | "quitToOS" => {
-                    self.stop_game();
-                    event_loop.exit()
+                    if self.stop_game() {
+                        event_loop.exit();
+                    }
                 }
                 other if self.doc.screen(other).is_some() => {
                     log::warn!("меню: экран {other}");
@@ -1431,6 +1476,9 @@ impl MenuApp {
 
     /// `applySoundSettings`: сохранить ползунки/чекбоксы и применить звук.
     fn commit_sound_settings(&mut self) {
+        if !self.can_write_profile() {
+            return;
+        }
         let Some(screen) = self.doc.screen(OPTIONS_SOUND) else {
             return;
         };
@@ -1457,6 +1505,9 @@ impl MenuApp {
 
     /// OK экрана управления: сохранить скорости/чувствительность мыши.
     fn commit_control_settings(&mut self) {
+        if !self.can_write_profile() {
+            return;
+        }
         let Some(screen) = self.doc.screen(OPTIONS_CONTROL) else {
             return;
         };
@@ -1477,6 +1528,9 @@ impl MenuApp {
 
     /// Записать [`MenuSettings`] в `openkeeper.properties`.
     fn save_settings(&mut self) {
+        if self.game.is_some() || !self.profile_current {
+            return;
+        }
         self.settings.save(&mut self.progress);
         if let Err(error) = self.progress.save() {
             log::error!("меню: сохранить настройки: {error}");
@@ -1527,6 +1581,9 @@ impl MenuApp {
 
     /// Порт `confirmNewCampaign`: сброс прогресса и выбор уровня на карте.
     fn confirm_new_campaign(&mut self) {
+        if !self.can_write_profile() {
+            return;
+        }
         reset_campaign_progress(&mut self.progress);
         if let Err(error) = self.progress.save() {
             log::error!("меню: сохранить сброс кампании: {error}");
@@ -1613,23 +1670,14 @@ impl MenuApp {
 
     /// `startLevel(campaign)`: запустить `pending` в дочернем процессе.
     fn begin_pending_level(&mut self) {
+        if self.game.is_some() {
+            return;
+        }
         let Some(level) = self.pending.take() else {
             log::warn!("меню: нет выбранного уровня для запуска");
             return;
         };
         log::warn!("меню: старт {}", level.file_name());
-        // `SpecialListenerImpl.onSpecialActivated` (Locate Hidden Land)
-        // сохраняет открытый секрет в прогрессе кампании сразу. Событие
-        // спецпредмета дочерней игры сюда не доставляется, поэтому
-        // проверка идёт по уровню: специальный на уровнях 5/7/10/13
-        // открывает секреты 1..4 (`SecretLevels.discover`).
-        if self.progress.discover_secret_level(&level) {
-            if let Err(error) = self.progress.save() {
-                log::error!("меню: сохранить найденный секрет: {error}");
-            } else {
-                log::warn!("меню: {} открыл секретный уровень", level.file_name());
-            }
-        }
         // `LoadingState`: экран загрузки с картинкой, полосой и именами
         // загружаемого; уровень стартует сразу, прогресс приблизительный.
         self.loading_level = Some(level.clone());
@@ -1646,6 +1694,17 @@ impl MenuApp {
     /// скрывается до выхода игры, итог сообщается через
     /// `OPENKEEPER_RESULT_FILE` (см. `scene.rs`).
     fn spawn_level(&mut self, level: CampaignLevel) {
+        if self.game.is_some() {
+            return;
+        }
+        let profile = match LevelProfile::for_launch(self.progress.path(), &level) {
+            Ok(profile) => profile,
+            Err(error) => {
+                log::error!("меню: профиль дочерней игры: {error}");
+                self.show_screen("start");
+                return;
+            }
+        };
         let path = level.resolve_path(&self.dk2_root);
         if !path.is_file() {
             log::error!("меню: {}: файл уровня не найден", path.display());
@@ -1667,8 +1726,9 @@ impl MenuApp {
         // Как Java PlayerState.endGame: попытка засчитывается только при
         // победе (см. finish_game), а не при запуске уровня.
         log::warn!("меню: игра {} ({})", level.file_name(), path.display());
-        match std::process::Command::new(&exe)
-            .arg("--dk2")
+        let mut child = std::process::Command::new(&exe);
+        profile.configure(&mut child);
+        match child.arg("--dk2")
             .arg(&self.dk2_root)
             .arg("render")
             .arg(&path)
@@ -1687,6 +1747,7 @@ impl MenuApp {
                     level,
                     result_path,
                     progress_path,
+                    poll_error_logged: false,
                 });
             }
             Err(error) => {
@@ -1729,31 +1790,52 @@ impl MenuApp {
 
     /// Опрос дочерней игры; вызывается из `about_to_wait` каждый тик.
     fn poll_game(&mut self) {
-        let poll = self.game.as_mut().map(|game| game.child.try_wait());
-        match poll {
-            None | Some(Ok(None)) => {}
-            Some(Ok(Some(_status))) => {
-                if let Some(game) = self.game.take() {
-                    self.finish_game(game);
+        match campaign_session::take_exited(&mut self.game) {
+            Ok(Some(game)) => self.finish_game(game),
+            Ok(None) => {}
+            Err(error) => {
+                // A failed poll proves nothing. Keep the process handle and
+                // the child's profile ownership until a later proof of exit.
+                if let Some(game) = &mut self.game {
+                    if !game.poll_error_logged {
+                        log::warn!("меню: опрос игры: {error}");
+                        game.poll_error_logged = true;
+                    }
                 }
-            }
-            Some(Err(error)) => {
-                log::warn!("меню: опрос игры: {error}");
-                if let Some(mut game) = self.game.take() {
-                    let _ = game.child.kill();
-                    let _ = game.child.wait();
-                    let _ = std::fs::remove_file(&game.result_path);
-                    let _ = std::fs::remove_file(&game.progress_path);
-                }
-                self.show_screen("start");
-                self.start_ambient();
             }
         }
     }
 
+    fn apply_profile_settings(&mut self, settings: MenuSettings) {
+        self.settings = settings;
+        if let Some(audio) = &self.audio {
+            audio.set_volumes(self.settings.volumes());
+        }
+    }
+
+    fn reload_campaign_profile(&mut self) -> bool {
+        debug_assert!(self.game.is_none());
+        self.profile_current = match read_menu_profile(self.progress.path()) {
+            Ok((progress, settings)) => {
+                self.progress = progress;
+                self.apply_profile_settings(settings);
+                true
+            }
+            Err(error) => {
+                log::error!("меню: перечитать профиль: {error}");
+                false
+            }
+        };
+        self.profile_current
+    }
+
+    fn can_write_profile(&mut self) -> bool {
+        self.game.is_none() && (self.profile_current || self.reload_campaign_profile())
+    }
+
     /// Игра завершилась: показать окно меню и экран итога.
-    fn finish_game(&mut self, mut game: PendingGame) {
-        let child_exit = game.child.wait();
+    fn finish_game(&mut self, game: PendingGame) {
+        self.reload_campaign_profile();
         if let Some(window) = &self.window {
             window.set_visible(true);
             window.focus_window();
@@ -1768,12 +1850,10 @@ impl MenuApp {
                 // Java PlayerState.endGame (только победа): увеличить
                 // попытки, отметить COMPLETED, LEVEL_NUMBER = level + 1 и
                 // сохранить настройки. Поражение прогресс не меняет.
-                match child_exit.and_then(|_| save_victory_progress(&mut self.progress, &game.level)) {
+                match save_victory_progress(&mut self.progress, &game.level) {
                     Ok(attempts) => {
-                        self.settings = MenuSettings::load(&self.progress);
-                        if let Some(audio) = &self.audio {
-                            audio.set_volumes(self.settings.volumes());
-                        }
+                        self.profile_current = true;
+                        self.apply_profile_settings(MenuSettings::load(&self.progress));
                         log::warn!(
                             "меню: {} пройден (попытка {attempts}), LevelNumber={}",
                             game.level.file_name(),
@@ -1873,15 +1953,22 @@ impl MenuApp {
     }
 
     /// Остановить дочернюю игру (при выходе из меню) и убрать её результат.
-    fn stop_game(&mut self) {
-        let Some(mut game) = self.game.take() else {
-            return;
-        };
-        let _ = game.child.kill();
-        let _ = game.child.wait();
-        let _ = std::fs::remove_file(&game.result_path);
-        if let Some(window) = &self.window {
-            window.set_visible(true);
+    fn stop_game(&mut self) -> bool {
+        match campaign_session::stop_and_take(&mut self.game) {
+            Ok(Some(game)) => {
+                let _ = std::fs::remove_file(&game.result_path);
+                let _ = std::fs::remove_file(&game.progress_path);
+                self.reload_campaign_profile();
+                if let Some(window) = &self.window {
+                    window.set_visible(true);
+                }
+                true
+            }
+            Ok(None) => true,
+            Err(error) => {
+                log::warn!("меню: выход из дочерней игры не подтверждён: {error}");
+                false
+            }
         }
     }
 
@@ -2096,10 +2183,14 @@ impl ApplicationHandler for MenuApp {
         match event {
             WindowEvent::CloseRequested => {
                 // Если игра ещё идёт — сначала убить дочерний процесс.
-                self.stop_game();
-                event_loop.exit();
+                if self.stop_game() {
+                    event_loop.exit();
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                if self.game.is_some() {
+                    return;
+                }
                 // Катсцену пропускают Esc/Space/Enter (до обработки экранов).
                 if event.state == ElementState::Pressed
                     && self.cutscene.is_some()
@@ -2217,8 +2308,8 @@ impl ApplicationHandler for MenuApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        // Страховка для всех путей выхода: не оставлять игру-сироту.
-        self.stop_game();
+        // Best effort on forced event-loop exit; never write while the child is unconfirmed.
+        let _ = self.stop_game();
         self.shutdown_audio();
     }
 }
