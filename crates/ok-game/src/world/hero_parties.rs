@@ -2741,6 +2741,90 @@ mod tests {
         );
     }
 
+    /// Two living instances from one KWD thing are separate parties even
+    /// on the same tiles. Damaging either leader must not retarget the
+    /// other instance, or transfer the old objective across the boundary.
+    fn repeated_hero_party_follow_scenario(has_local_successor: bool) {
+        use crate::level_simulation::LevelSimulation;
+        use std::time::Duration;
+
+        let (mut kwd, mut world) = fixture();
+        for def in kwd.creatures.as_mut().unwrap().values_mut() {
+            def.flags |= ok_assets::kwd::creatures::creature_flag::GENERATE_DEAD_BODY;
+        }
+
+        // WAIT keeps the leaders stationary. Both parties spawn at the
+        // same coordinates, so target identity, not path choice, differs.
+        let mut party = party_thing(&kwd).clone();
+        party.hero_party_members[0].objective = objective::WAIT;
+        party.hero_party_members[1].objective = objective::NONE;
+        party.hero_party_members[1].objective_target_player_id = 0;
+        let [old_leader, old_follower]: [_; 2] =
+            world.spawn_hero_party(&kwd, &party).try_into().unwrap();
+        let [new_leader, new_follower]: [_; 2] =
+            world.spawn_hero_party(&kwd, &party).try_into().unwrap();
+        assert_eq!(
+            world.creatures[old_leader.0].hero_party_id(),
+            world.creatures[new_leader.0].hero_party_id()
+        );
+        assert_ne!(
+            world.creatures[old_leader.0].party_id(),
+            world.creatures[new_leader.0].party_id()
+        );
+        assert!(world.creatures.iter().all(|c| !c.worker));
+
+        let mut simulation = LevelSimulation::new(&world, 21);
+        let mut trace = Vec::new();
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(1), |_, world| {
+            let unaffected = &world.creatures[new_follower.0];
+            trace.push((
+                unaffected.ai_state(),
+                unaffected.follow_target,
+                unaffected.is_party_leader(),
+            ));
+        });
+        assert_eq!(world.creatures[old_follower.0].follow_target, Some(old_leader));
+
+        world.set_damage(old_leader, 100);
+        if !has_local_successor {
+            world.set_damage(old_follower, 100);
+        }
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(35), |_, world| {
+            let unaffected = &world.creatures[new_follower.0];
+            trace.push((
+                unaffected.ai_state(),
+                unaffected.follow_target,
+                unaffected.is_party_leader(),
+            ));
+        });
+
+        eprintln!("repeated-party local_successor={has_local_successor} trace={trace:?}");
+        assert_eq!(world.creatures[old_leader.0].condition, CreatureCondition::Unconscious);
+        assert_eq!(world.creatures[old_follower.0].is_party_leader(), has_local_successor);
+        assert!(world.creatures[new_leader.0].is_party_leader());
+        if has_local_successor {
+            assert_eq!(world.creatures[old_follower.0].hero_objective_kind(), objective::WAIT);
+        } else {
+            assert_eq!(world.creatures[old_follower.0].condition, CreatureCondition::Unconscious);
+        }
+        assert_eq!(
+            trace,
+            [(Some(AiState::Follow), Some(new_leader), false); 2],
+            "the second follower must keep its own leader across the first instance's knockout"
+        );
+        assert_eq!(world.creatures[new_follower.0].hero_objective_kind(), objective::NONE);
+    }
+
+    #[test]
+    fn repeated_hero_party_follow_stays_with_own_leader_during_other_instances_succession() {
+        repeated_hero_party_follow_scenario(true);
+    }
+
+    #[test]
+    fn repeated_hero_party_follow_does_not_replace_other_instances_leader() {
+        repeated_hero_party_follow_scenario(false);
+    }
+
     /// L16: поля вещи при спавне партии — здоровье %, золото %,
     /// триггер, `DIES_INSTANTLY`, `ACT_AS_DROPPED`.
     #[test]

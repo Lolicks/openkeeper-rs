@@ -743,12 +743,11 @@ impl World {
     /// партии стоящий ведомый с флагом вещи `FOLLOWER` получает задачу
     /// прежнего лидера (порядок и флаг хранит существо с момента спавна).
     pub(super) fn hero_party_leader(&mut self, id: WorldCreatureId) -> Option<WorldCreatureId> {
-        let party = self.creatures[id.0].hero_party_id;
-        if party == 0 {
-            return None;
-        }
+        // Java CreatureController.getParty() looks up the Party component's
+        // instance ID. Re-spawning the same KWD thing makes a separate party.
+        let party = self.creatures[id.0].party_id?;
         let old = self.creatures.iter().position(|creature| {
-            creature.hero_party_id == party && creature.is_leader && !creature.removed
+            creature.party_id == Some(party) && creature.is_leader && !creature.removed
         })?;
         if !self.creatures[old].is_incapacitated() {
             return Some(WorldCreatureId(old));
@@ -758,7 +757,7 @@ impl World {
             .iter()
             .enumerate()
             .filter(|(_, creature)| {
-                creature.hero_party_id == party
+                creature.party_id == Some(party)
                     && !creature.is_leader
                     && !creature.removed
                     && !creature.is_incapacitated()
@@ -779,7 +778,7 @@ impl World {
         self.creatures[new].hero_objective_target = target;
         self.creatures[new].follow_target = None;
         for creature in self.creatures.iter_mut() {
-            if creature.hero_party_id == party && creature.follow_target == Some(WorldCreatureId(old)) {
+            if creature.party_id == Some(party) && creature.follow_target == Some(WorldCreatureId(old)) {
                 creature.follow_target = Some(WorldCreatureId(new));
             }
         }
@@ -1801,6 +1800,7 @@ mod tests {
         let mut world = World::new(&kwd, &[OWNER]).expect("world");
         for index in 0..world.creatures.len() {
             world.creatures[index].hero_party_id = 7;
+            world.creatures[index].party_id = Some(1);
             // Как у заспавненной партии: член 0 — лидер, остальные —
             // ведомые с флагом вещи FOLLOWER (см. spawn_hero_party_at).
             world.creatures[index].hero_party_member_index = index as u8;
