@@ -776,9 +776,17 @@ impl World {
         self.creatures[new].is_leader = true;
         self.creatures[new].hero_objective_kind = kind;
         self.creatures[new].hero_objective_target = target;
-        self.creatures[new].follow_target = None;
+        // Nonworkers must still see their old stored target and leave
+        // FOLLOW via the normal state transition. Keep the worker
+        // dispatcher's existing retarget behavior until its re-entry is ported.
+        if self.creatures[new].worker {
+            self.creatures[new].follow_target = None;
+        }
         for creature in self.creatures.iter_mut() {
-            if creature.party_id == Some(party) && creature.follow_target == Some(WorldCreatureId(old)) {
+            if creature.worker
+                && creature.party_id == Some(party)
+                && creature.follow_target == Some(WorldCreatureId(old))
+            {
                 creature.follow_target = Some(WorldCreatureId(new));
             }
         }
@@ -819,11 +827,14 @@ impl World {
     /// или дальше 2.5 в движении, `navigateToRandomPointAroundTarget`
     /// с радиусом 1).
     fn follow_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
-        let Some(leader) = self.party_follow_leader(id) else {
+        let Some(leader) = self.creatures[id.0].follow_target.filter(|target| {
+            self.creatures.get(target.0).is_some_and(|leader| !leader.is_incapacitated())
+        }) else {
+            // FOLLOW.exit clears the old route. IDLE.enter handles urgent
+            // threats before it can acquire the replacement on this tick.
             self.change_state(kwd, id, def, AiState::Idle, time, rng);
             return;
         };
-        self.creatures[id.0].follow_target = Some(leader);
         if self.should_flee_or_attack(kwd, id, def, time, rng) {
             return;
         }
@@ -1894,6 +1905,262 @@ mod tests {
             world.creatures[follower.0].hero_objective_kind(),
             objective::SEND_TO_ACTION_POINT
         );
+    }
+
+    #[derive(Clone, Copy)]
+    enum FollowTrap {
+        Absent,
+        AdjacentOutsideSight,
+        OnObserver,
+    }
+
+    enum ElectionOrder {
+        Local,
+        EarlierObjective,
+    }
+
+    struct FollowKoFixture {
+        kwd: KwdFile,
+        world: World,
+        leader: WorldCreatureId,
+        successor: WorldCreatureId,
+        observer: WorldCreatureId,
+        rng: JavaRandom,
+        triggers: crate::TriggerSystem,
+    }
+
+    const OLD_FOLLOW_DESTINATION: Point = (6, 2);
+
+    impl FollowKoFixture {
+        fn new(election: ElectionOrder, far: bool, trap: FollowTrap, worker_observer: bool) -> Self {
+            use ok_assets::kwd::catalog2::Trap;
+            use ok_assets::kwd::creatures::creature_flag;
+            use ok_assets::kwd::things::{HeroParty, TrapThing};
+            use ok_assets::kwd::variables::{MiscType, MiscVariable};
+
+            let member = |x, y, creature_id, flags, objective| GoodCreature {
+                base: CreatureThing {
+                    creature_id,
+                    pos_x: x,
+                    pos_y: y,
+                    level: 1,
+                    initial_health: 100,
+                    flags,
+                    ..CreatureThing::default()
+                },
+                objective,
+                ..GoodCreature::default()
+            };
+            let mut things = Vec::new();
+            if matches!(election, ElectionOrder::EarlierObjective) {
+                // This ordinary hero ticks before the spawned party. Its
+                // WAIT objective runs the level's bulk succession check.
+                things.push(Thing::GoodCreature(member(2, 4, 1, 0, objective::WAIT)));
+            }
+            let party = HeroParty {
+                id: 7,
+                hero_party_members: vec![
+                    member(6, 1, 1, thing_creature_flag::LEADER, objective::WAIT),
+                    member(if far { 1 } else { 4 }, 1, 1, thing_creature_flag::FOLLOWER, objective::NONE),
+                    member(
+                        5,
+                        1,
+                        2,
+                        thing_creature_flag::FOLLOWER | thing_creature_flag::WILL_FIGHT,
+                        objective::NONE,
+                    ),
+                ],
+                ..HeroParty::default()
+            };
+            things.push(Thing::HeroParty(party.clone()));
+            if !matches!(trap, FollowTrap::Absent) {
+                things.push(Thing::Trap(TrapThing {
+                    trap_id: 1,
+                    pos_x: 5,
+                    pos_y: if matches!(trap, FollowTrap::OnObserver) { 1 } else { 2 },
+                    player_id: OWNER,
+                    number_of_shots: 1,
+                    ..TrapThing::default()
+                }));
+            }
+            let mut kwd = base_kwd(things);
+            let definitions = kwd.creatures.as_mut().unwrap();
+            let mut fighter = definitions[&1].clone();
+            definitions.get_mut(&1).unwrap().flags |= creature_flag::GENERATE_DEAD_BODY;
+            fighter.creature_id = 2;
+            fighter.flags = creature_flag::IS_FEARLESS
+                | if worker_observer { creature_flag::IS_WORKER } else { 0 };
+            fighter.fight_style = 1;
+            fighter.melee_range = 1.0;
+            fighter.melee_damage = 10;
+            fighter.attributes.distance_can_see =
+                if matches!(trap, FollowTrap::AdjacentOutsideSight) { 0.875 } else { 3.0 };
+            definitions.insert(2, fighter);
+            let dying = MiscType::CreatureDyingStateDurationSeconds.value();
+            kwd.vars.variables.insert(
+                dying,
+                MiscVariable {
+                    variable_id: dying,
+                    value: 10.0,
+                    ..MiscVariable::default()
+                },
+            );
+            if !matches!(trap, FollowTrap::Absent) {
+                kwd.traps = Some([(1, Trap { trap_id: 1, health: 100, ..Trap::default() })].into());
+            }
+
+            let good = GOOD_PLAYER_ID as u8;
+            let mut world = World::new(&kwd, &[OWNER, good]).unwrap();
+            let [leader, successor, observer]: [WorldCreatureId; 3] =
+                world.spawn_hero_party(&kwd, &party).try_into().unwrap();
+            assert!(world.creatures[leader.0].is_party_leader());
+            assert!(!world.creatures[leader.0].dies_instantly);
+            assert_eq!(world.creatures[observer.0].worker, worker_observer);
+            assert!(world.creatures[observer.0].fighter);
+            assert!(!world.creatures[observer.0].peaceful);
+            assert_eq!(world.traps.len(), usize::from(!matches!(trap, FollowTrap::Absent)));
+            if let Some(trap) = world.traps.first_mut() {
+                // Trap must not intercept the initial entry into FOLLOW.
+                trap.hidden = true;
+            }
+            let mut fixture = Self {
+                kwd,
+                world,
+                leader,
+                successor,
+                observer,
+                rng: JavaRandom::new(21),
+                triggers: crate::TriggerSystem::new(),
+            };
+            fixture.tick(1);
+            for id in [successor, observer] {
+                let creature = &fixture.world.creatures[id.0];
+                assert_eq!(creature.ai_state(), Some(AiState::Follow));
+                assert_eq!(creature.follow_target, Some(leader));
+            }
+            // Keep positions fixed across the critical logic tick, and
+            // insert a real path whose destination distinguishes it from B.
+            let _ = fixture.world.navigate_creature(
+                &fixture.kwd,
+                observer,
+                RouteRequest {
+                    target: OLD_FOLLOW_DESTINATION,
+                    face: None,
+                    work_position: None,
+                },
+                1.0 / 30.0,
+            );
+            assert_eq!(fixture.route(), Some(OLD_FOLLOW_DESTINATION));
+            if let Some(trap) = fixture.world.traps.first_mut() {
+                assert!(trap.health > 0, "a real live trap, not a blueprint");
+                trap.hidden = false;
+            }
+            fixture
+        }
+
+        fn tick(&mut self, tick: u32) {
+            self.world.begin_navigation_tick();
+            self.world.tick_level_logic(
+                &self.kwd,
+                f64::from(tick) / 30.0,
+                1.0 / 30.0,
+                &mut self.rng,
+                &mut self.triggers,
+            );
+        }
+
+        fn route(&self) -> Option<Point> {
+            self.world.creatures[self.observer.0].navigation().map(|route| route.target)
+        }
+
+        fn knock_out_leader(&mut self) {
+            self.world.set_damage(self.leader, 100);
+            self.tick(2);
+            let old = &self.world.creatures[self.leader.0];
+            assert!(!old.removed);
+            assert_eq!(old.condition, CreatureCondition::Unconscious);
+            assert_eq!(old.health.expect("unconscious, not dead").current, 0);
+            assert!(!old.is_party_leader());
+            let new = &self.world.creatures[self.successor.0];
+            assert!(new.is_party_leader());
+            assert_eq!(new.hero_objective_kind(), objective::WAIT);
+            assert_eq!(new.ai_state(), Some(AiState::Idle));
+        }
+
+        fn expect_reacquired_leader_without_route(&self) {
+            let observer = &self.world.creatures[self.observer.0];
+            assert_eq!(observer.ai_state(), Some(AiState::Follow));
+            assert_eq!(observer.follow_target, Some(self.successor));
+            assert!(self.route().is_none(), "invalid FOLLOW must clear the old route before reacquiring");
+        }
+
+        fn expect_trap_selected(&self) {
+            let observer = &self.world.creatures[self.observer.0];
+            assert_eq!(observer.ai_state(), Some(AiState::MeleeAttack));
+            assert_eq!(observer.follow_target, None);
+            assert!(self.route().is_none());
+        }
+    }
+
+    #[test]
+    fn nonworker_follow_ko_bulk_election_still_exits_stored_follow_before_trap() {
+        // Bulk succession does not eagerly rewrite the stored FollowTarget.
+        // Re-querying current leadership would still skip IDLE.enter.
+        let mut f = FollowKoFixture::new(ElectionOrder::EarlierObjective, false, FollowTrap::OnObserver, false);
+        f.knock_out_leader();
+        f.expect_trap_selected();
+    }
+
+    #[test]
+    fn nonworker_follow_ko_local_election_does_not_overwrite_other_stored_targets() {
+        // Local succession must not make the old FOLLOW look valid by
+        // writing the replacement target before the other follower ticks.
+        let mut f = FollowKoFixture::new(ElectionOrder::Local, false, FollowTrap::OnObserver, false);
+        f.knock_out_leader();
+        f.expect_trap_selected();
+    }
+
+    #[test]
+    fn nonworker_follow_ko_clears_old_route_before_following_near_or_far_successor() {
+        for (far, trap) in [
+            (false, FollowTrap::Absent),
+            (false, FollowTrap::AdjacentOutsideSight),
+            (true, FollowTrap::Absent),
+        ] {
+            let mut f = FollowKoFixture::new(ElectionOrder::Local, far, trap, false);
+            f.knock_out_leader();
+            f.expect_reacquired_leader_without_route();
+            if far {
+                // FOLLOW.enter does not route; its next healthy update can.
+                f.tick(3);
+                assert!(f.route().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn nonworker_follow_steady_valid_target_does_not_run_idle_trap_scan() {
+        let mut f = FollowKoFixture::new(ElectionOrder::Local, false, FollowTrap::OnObserver, false);
+        f.tick(2);
+        let observer = &f.world.creatures[f.observer.0];
+        assert_eq!(observer.ai_state(), Some(AiState::Follow));
+        assert_eq!(observer.follow_target, Some(f.leader));
+        assert_eq!(f.route(), Some(OLD_FOLLOW_DESTINATION));
+        assert_eq!(f.world.traps[0].health, 100);
+    }
+
+    #[test]
+    fn worker_follow_ko_local_election_keeps_existing_retarget_behavior() {
+        // Compatibility guard for the separate worker dispatcher, not a
+        // Java parity claim. Worker invalidation/re-entry is out of scope.
+        let mut f = FollowKoFixture::new(ElectionOrder::Local, false, FollowTrap::OnObserver, true);
+        f.knock_out_leader();
+        let observer = &f.world.creatures[f.observer.0];
+        assert!(observer.worker);
+        assert_eq!(observer.ai_state(), Some(AiState::Follow));
+        assert_eq!(observer.follow_target, Some(f.successor));
+        assert_eq!(f.route(), Some(OLD_FOLLOW_DESTINATION));
+        assert_eq!(f.world.traps[0].health, 100);
     }
 
     /// Сознательный пленник: такт ИИ пропущен целиком (Java
