@@ -104,9 +104,7 @@ impl PendingPcmStream {
 impl Drop for PendingPcmStream {
     fn drop(&mut self) {
         if let Some(stream) = &self.0 {
-            // У брошенного ответа нет писателя; микшер освободит пустой
-            // голос на следующем блоке, как после обычного finish().
-            stream.finish();
+            stream.ring.abandon_unclaimed();
         }
     }
 }
@@ -745,6 +743,11 @@ impl EngineState {
                 let handle = if self.paused {
                     None
                 } else {
+                    // Commands drain in batches before mixing, so a dropped
+                    // reply must not occupy a slot for the next PCM request.
+                    if self.mixer.reclaim_abandoned_streams() {
+                        self.prune_active();
+                    }
                     self.mixer.reserve()
                 };
                 let Some(slot) = handle else {
@@ -1042,6 +1045,59 @@ mod pcm_handoff_tests {
         assert_eq!(next.0, slot.0);
         assert_ne!(next.1, slot.1);
         assert!(!state.mixer.stop(slot));
+    }
+
+    #[test]
+    fn abandoned_queued_pcm_reply_frees_slot_for_next_movie_before_mixing() {
+        let mut state = state();
+        let (commands, command_rx) = mpsc::channel();
+        let send_pcm = || {
+            let (reply, receiver) = mpsc::sync_channel(1);
+            commands.send(Command::PcmStream {
+                rate: mixer::SAMPLE_RATE,
+                category: MixCategory::Movie,
+                reply,
+            }).unwrap();
+            receiver
+        };
+        let run_one = || command_rx.try_recv().unwrap();
+        let mut live = Vec::new();
+        for _ in 0..mixer::MAX_VOICES - 1 {
+            let receiver = send_pcm();
+            assert!(state.handle(run_one()));
+            live.push(receiver.try_recv().unwrap().claim().unwrap());
+        }
+        // Finishing a claimed stream must not discard its buffered PCM.
+        live[0].write(&[123, -456]);
+        live[0].finish();
+
+        let abandoned = send_pcm();
+        assert!(matches!(
+            abandoned.recv_timeout(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        // Pin the worker's late successful send between Timeout and receiver drop.
+        assert!(state.handle(run_one()));
+        let old = state.active.last().unwrap().0;
+        assert_eq!(state.mixer.active_voices(), mixer::MAX_VOICES);
+        // A still-buffered reply is not reclaimable until its receive end drops.
+        let when_full = send_pcm();
+        assert!(state.handle(run_one()));
+        assert!(when_full.try_recv().unwrap().claim().is_none());
+        drop(abandoned);
+
+        let replacement = send_pcm();
+        assert!(state.handle(run_one()));
+        let replacement = replacement.try_recv().unwrap().claim()
+            .expect("abandoned PCM reply must not block the next movie in the same command batch");
+        assert_eq!(replacement.handle().0, old.0);
+        assert_ne!(replacement.handle().1, old.1);
+        assert!(!state.mixer.is_active(old));
+        assert_eq!(state.active.len(), mixer::MAX_VOICES);
+        assert!(live.iter().all(|voice| state.mixer.is_active(voice.handle())));
+        assert!(state.handle(Command::Stop(old)));
+        assert!(state.mixer.is_active(replacement.handle()));
+        assert_eq!(state.mixer.mix_frames(1), [123, -456]);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! источника относительно слушателя.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::engine::{REF_DISTANCE, ROLLOFF};
@@ -54,6 +54,13 @@ pub enum VoiceSource {
     Stream(PcmRing),
 }
 
+#[repr(u8)]
+enum PcmStreamState {
+    Open,
+    Finished,
+    Abandoned,
+}
+
 /// Кольцевой буфер потокового PCM, общий между голосом микшера (читатель)
 /// и подачей декодера (писатель): клон `PcmRing` разделяет один буфер.
 #[derive(Debug, Clone)]
@@ -64,8 +71,8 @@ pub struct PcmRing {
     rate: u32,
     /// Позиция чтения в кадрах источника, дробная (ресемплинг).
     pos: f64,
-    /// После сигнала `finished` остаток буфера доигрывает и голос кончается.
-    finished: Arc<AtomicBool>,
+    /// A normal finish drains PCM; an abandoned reply never had a writer.
+    state: Arc<AtomicU8>,
     /// Кадров источника вычерпано микшером за всё время существования
     /// потока — аудио-часы для синхронизации видео с роликом
     /// (порт `SourceDataLine.getMicrosecondPosition`).
@@ -84,7 +91,7 @@ impl PcmRing {
             ))),
             rate: rate.max(1),
             pos: 0.0,
-            finished: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(AtomicU8::new(PcmStreamState::Open as u8)),
             played: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -124,7 +131,20 @@ impl PcmRing {
 
     /// Завершает запись: голос доиграет остаток буфера и кончится.
     pub fn finish(&self) {
-        self.finished.store(true, Ordering::Release);
+        self.state.store(PcmStreamState::Finished as u8, Ordering::Release);
+    }
+
+    /// Only the reply owner can abandon its stream, never a claimed writer.
+    pub(crate) fn abandon_unclaimed(&self) {
+        self.state.store(PcmStreamState::Abandoned as u8, Ordering::Release);
+    }
+
+    fn is_abandoned(&self) -> bool {
+        self.state.load(Ordering::Acquire) == PcmStreamState::Abandoned as u8
+    }
+
+    fn is_finished(&self) -> bool {
+        self.state.load(Ordering::Acquire) != PcmStreamState::Open as u8
     }
 
     /// Очищает буфер (мгновенное глушение) и завершает поток.
@@ -132,13 +152,13 @@ impl PcmRing {
         if let Ok(mut buffer) = self.buffer.lock() {
             buffer.clear();
         }
-        self.finished.store(true, Ordering::Release);
+        self.finish();
     }
 
     /// Запись завершена и буфер доигран — поток закончился
     /// (порт конца `AudioPlayer.run`: очередь пуста, декодер мёртв).
     pub fn is_drained(&self) -> bool {
-        self.finished.load(Ordering::Acquire) && self.frames_available() == 0
+        self.is_finished() && self.frames_available() == 0
     }
 
     /// Писатель заблокирован — буфер полон (декодеру пора подождать).
@@ -247,6 +267,21 @@ impl Mixer {
 
     pub fn volumes(&self) -> Volumes {
         self.volumes
+    }
+
+    /// Drop only orphaned PCM requests: claimed streams can still have audio to drain.
+    pub(crate) fn reclaim_abandoned_streams(&mut self) -> bool {
+        let mut reclaimed = false;
+        for slot in &mut self.slots {
+            if matches!(
+                slot.voice.as_ref().map(|voice| &voice.source),
+                Some(VoiceSource::Stream(ring)) if ring.is_abandoned()
+            ) {
+                slot.voice = None;
+                reclaimed = true;
+            }
+        }
+        reclaimed
     }
 
     /// Резервирует слот и возвращает handle с новым поколением.
@@ -539,7 +574,7 @@ fn mix_stream_voice(
 
     for frame in 0..frames {
         if pos >= available as f64 {
-            if ring.finished.load(Ordering::Acquire) {
+            if ring.is_finished() {
                 break;
             }
             // Писатель ещё не подвёл данные: тишина (уже нулевая), но голос
@@ -586,7 +621,7 @@ fn mix_stream_voice(
 
     // Голос кончился, когда запись завершена и буфер вычерпан; голодание
     // при живом писателе голос не завершает.
-    !ring.finished.load(Ordering::Acquire) || ring.frames_available() > 0
+    !ring.is_finished() || ring.frames_available() > 0
 }
 
 #[cfg(test)]
