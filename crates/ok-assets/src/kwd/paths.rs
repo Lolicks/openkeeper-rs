@@ -1,7 +1,7 @@
 //! Регистронезависимое разрешение путей каталогов KWD.
 //!
 //! Порт `toniarts.openkeeper.utils.PathUtils.getRealFileName`
-//! (PathUtils.java:205-228): файлы данных DK2 в дистрибутивах встречаются
+//! (PathUtils.java:205-265): файлы данных DK2 в дистрибутивах встречаются
 //! в разном регистре (`Data/editor/...` против `data/Editor/...`), и Java
 //! перед открытием каждого файла каталога прогоняет путь через
 //! регистронезависимый поиск с кэшем. Без него несовпадение регистра хотя
@@ -10,9 +10,9 @@
 //!
 //! Отличия от Java (осознанные):
 //! - поиск по сегментам пути вместо полного обхода дерева (`FileFinder` +
-//!   `Files.walkFileTree`) — для путей каталогов DK2 результат тот же;
-//! - кэшируются только успешные разрешения (Java кэширует и промахи);
-//! - сравнение сегментов ASCII-регистронезависимое (пути DK2 — ASCII).
+//!   `Files.walkFileTree`); при нескольких совпадениях важен порядок обхода;
+//! - точный путь проверяется до кэша, у Java сначала проверяется кэш;
+//! - кэшируются только успешные разрешения (Java записывает null при промахах).
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -79,11 +79,49 @@ pub fn resolve_real_file_name(base_path: &Path, path: &Path) -> io::Result<PathB
     Ok(cur)
 }
 
+/// Ключ для String.equalsIgnoreCase из PathUtils.FileFinder (строки 327, 345).
+/// Java сравнивает по одному коду Unicode: lower(upper(c)), а не строки
+/// целиком. В частности, ß не превращается в ss, а ς и σ равноправны.
+fn java_case_key(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+
+    // Новые пары Unicode 17–18, которых ещё нет в JDK 25 (build.yml).
+    // Разница Character.toLowerCase(Character.toUpperCase(cp)) и Rust
+    // проверена для всех скалярных значений при char::UNICODE_VERSION = 18.0.
+    if matches!(
+        c as u32,
+        0xa7ce | 0xa7d2 | 0xa7d4 | 0xa7dd | 0xa7e2 | 0xab6c..=0xab6d
+            | 0x16ea0..=0x16eb8 | 0x1df40..=0x1df7f
+    ) {
+        return c;
+    }
+
+    // Полные отображения Rust могут расширять символ. При расширении
+    // вверх берём нижний регистр исходного символа; у İ берём только i.
+    let mut upper = c.to_uppercase();
+    let first = upper.next().unwrap();
+    let single = if upper.next().is_none() { first } else { c };
+    single.to_lowercase().next().unwrap()
+}
+
+fn same_segment(a: &OsStr, b: &OsStr) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    let (Some(a), Some(b)) = (a.to_str(), b.to_str()) else {
+        // Не заменяем произвольные байты имени на U+FFFD.
+        return a.eq_ignore_ascii_case(b);
+    };
+    a.chars().map(java_case_key).eq(b.chars().map(java_case_key))
+}
+
 /// Ищет в `dir` запись, совпадающую с `name` без учёта регистра.
 fn case_insensitive_child(dir: &Path, name: &OsStr) -> io::Result<Option<PathBuf>> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_name().eq_ignore_ascii_case(name) {
+        if same_segment(&entry.file_name(), name) {
             return Ok(Some(entry.path()));
         }
     }
@@ -167,6 +205,68 @@ mod tests {
         assert!(!second.exists(), "cache hit, not a fresh search");
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resolves_non_ascii_directory_and_file_segments() {
+        let root = temp_root("unicode");
+        let nested = root.join("Données/Карты");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("ЁЖ.kwd"), b"map").unwrap();
+
+        let requested = Path::new(r"DONNÉES\карты\ёж.KWD");
+        let resolved = resolve_real_file_name(&root, requested).unwrap();
+        assert_eq!(fs::read(resolved).unwrap(), b"map");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn file_finder_uses_simple_java_case_pairs() {
+        for (a, b, expected) in [
+            ("Terrain", "terrAIN", true),
+            ("ÑÜ", "ñü", true),
+            ("İı", "iI", true),
+            ("Σσ", "ςΣ", true),
+            ("ᾐ", "ᾘ", true),
+            ("K", "k", true),
+            ("ẞ", "ß", true),
+            ("𐐀", "𐐨", true),
+            ("ß", "SS", false),
+            ("ﬀ", "ff", false),
+            ("İ", "i\u{307}", false),
+            ("é", "e\u{301}", false),
+            ("\u{a7ce}", "\u{a7cf}", false),
+            ("\u{16ea0}", "\u{16ebb}", false),
+        ] {
+            let (a, b) = (OsStr::new(a), OsStr::new(b));
+            assert_eq!(same_segment(a, b), expected, "{a:?} vs {b:?}");
+            assert_eq!(same_segment(b, a), expected, "{b:?} vs {a:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn exact_unicode_file_still_beats_cached_alias() {
+        let root = temp_root("unicode-alias");
+        let requested = Path::new("île.kwd");
+        fs::write(root.join("ÎLE.KWD"), b"alias").unwrap();
+        if !root.join(requested).exists() {
+            let hit = resolve_real_file_name(&root, requested).unwrap();
+            assert_eq!(fs::read(hit).unwrap(), b"alias");
+            fs::write(root.join(requested), b"exact").unwrap();
+            let exact = resolve_real_file_name(&root, requested).unwrap();
+            assert_eq!(fs::read(exact).unwrap(), b"exact");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn invalid_entry_bytes_are_not_replacement_characters() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = OsStr::from_bytes(b"\xff.KWD");
+        assert!(!same_segment(raw, OsStr::new("\u{fffd}.kwd")));
+        assert!(same_segment(raw, OsStr::from_bytes(b"\xff.kwd")));
     }
 
     #[test]
