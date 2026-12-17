@@ -1640,7 +1640,7 @@ impl TriggerControl {
                 if timer_id == TIME_LIMIT_TIMER_ID {
                     state.time_limit = Some(data_u32(&data, "value") as f32);
                 } else {
-                    // Java: `logger.warning("Only level time limit supported!")`.
+                    log::warn!("Only level time limit supported!");
                 }
             }
             // Обработчики `PlayerTriggerControl` действуют и в
@@ -3017,6 +3017,101 @@ mod tests {
                 trigger_id: 2
             }]
         );
+    }
+
+    #[test]
+    fn set_time_limit_warns_only_for_unsupported_timer_ids() {
+        use ok_assets::bytes::ByteReader;
+        use ok_assets::kwd::triggers::read_triggers;
+        use ok_assets::kwd::{KwdHeader, MapDataType};
+        use std::cell::RefCell;
+
+        type Messages = Vec<(log::Level, String)>;
+        thread_local! {
+            static MESSAGES: RefCell<Option<Messages>> = const { RefCell::new(None) };
+        }
+
+        struct CaptureWarnings;
+        impl log::Log for CaptureWarnings {
+            fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
+                meta.level() <= log::Level::Warn
+                    && module_path!().strip_suffix("::tests") == Some(meta.target())
+            }
+
+            fn log(&self, record: &log::Record<'_>) {
+                if self.enabled(record.metadata()) {
+                    MESSAGES.with(|buffer| {
+                        if let Some(messages) = buffer.borrow_mut().as_mut() {
+                            messages.push((record.level(), record.args().to_string()));
+                        }
+                    });
+                }
+            }
+
+            fn flush(&self) {}
+        }
+
+        log::set_logger(&CaptureWarnings).expect("test warning logger");
+        log::set_max_level(log::LevelFilter::Warn);
+        let mut warning_results = Vec::new();
+        for (timer_id, before, after, should_warn) in [
+            (0, None, None, true),
+            (15, Some(41.0), Some(41.0), true),
+            (16, Some(41.0), Some(77.0), false),
+        ] {
+            // Real KWD action record: tag 214, 16-byte body, raw opcode 23.
+            let record = [
+                214, 0, 0, 0, 16, 0, 0, 0, timer_id, 0, 0, 0, 77, 0, 0, 0, 2, 0, 0, 0, 0, 0, 23, 255,
+            ];
+            let header = KwdHeader {
+                id: MapDataType::TRIGGERS,
+                size: 40 + record.len() as u64,
+                header_size: 40,
+                check_one: 0,
+                item_count: 1,
+                width: 0,
+                height: 0,
+                unknown: 0,
+                date_created: None,
+                date_modified: None,
+                check_two: 0,
+                data_size: record.len() as u32,
+            };
+            let mut triggers = vec![always_active(1, 1, 0, 2)];
+            triggers.extend(read_triggers(&header, &mut ByteReader::new(&record)).unwrap());
+            let kwd = level_kwd(triggers, 1);
+            let mut world = build_world(&kwd, &[]);
+            let mut system = TriggerSystem::new();
+            let timers = |state: &TriggerState| {
+                (0..LEVEL_TIMER_MAX_COUNT as u16)
+                    .map(|id| (state.timer_active(id), state.timer_time(id)))
+                    .collect::<Vec<_>>()
+            };
+            system.state_mut().initialize_timer(0);
+            system.state_mut().initialize_timer(15);
+            system.state_mut().tick(5.0);
+            system.state_mut().time_limit = before;
+            let saved = timers(system.state());
+
+            MESSAGES.with(|buffer| buffer.replace(Some(Vec::new())));
+            // Zero tpf isolates the action from ordinary timer ticks.
+            system.tick(&kwd, &mut world, 0.0, 0.0);
+            system.tick(&kwd, &mut world, 0.0, 0.0);
+            let seen = MESSAGES.with(|buffer| buffer.replace(None).unwrap());
+
+            assert_eq!(system.state().time_limit, after, "timerId={timer_id}");
+            assert_eq!(timers(system.state()), saved, "timerId={timer_id}");
+            let want = should_warn
+                .then_some((log::Level::Warn, "Only level time limit supported!".to_owned()))
+                .into_iter()
+                .collect::<Vec<_>>();
+            let limit = after.map_or_else(|| "none".to_owned(), |seconds| seconds.to_string());
+            println!("timer_id={timer_id} limit={limit} timers_unchanged=true warnings={}", seen.len());
+            warning_results.push((timer_id, seen, want));
+        }
+        for (timer_id, seen, want) in warning_results {
+            assert_eq!(seen, want, "timerId={timer_id}");
+        }
     }
 
     /// `INITIALIZE_TIMER` запускает таймер, а условие `TIMER` оценивает его
