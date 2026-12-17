@@ -196,6 +196,19 @@ impl World {
         !work.executed && self.is_food(kwd, work.food) && self.is_hungry(kwd, id, time)
     }
 
+    // An interrupted or completed meal must return a worker to the worker
+    // queue in this tick, not to the room-job picker in idle_enter.
+    fn idle_after_meal(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
+        let creature = &mut self.creatures[id.0];
+        if creature.worker {
+            creature.exit_state();
+            creature.ai_state = Some(AiState::Idle);
+            creature.worker_lost_task = true;
+        } else {
+            self.change_state(kwd, id, def, AiState::Idle, time, rng);
+        }
+    }
+
     /// `WORK.update` с задачей `GoToEat`: её голод не прерывает, рабочий
     /// избыток золота у не-рабочего не бывает.
     pub(super) fn eat_work_update(
@@ -208,7 +221,7 @@ impl World {
         rng: &mut JavaRandom,
     ) {
         if !self.eat_work_valid(kwd, id, work, time) {
-            self.change_state(kwd, id, def, AiState::Idle, time, rng);
+            self.idle_after_meal(kwd, id, def, time, rng);
             return;
         }
         let creature = &self.creatures[id.0];
@@ -310,6 +323,6 @@ impl World {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return;
         }
-        self.change_state(kwd, id, def, AiState::Idle, time, rng);
+        self.idle_after_meal(kwd, id, def, time, rng);
     }
 }

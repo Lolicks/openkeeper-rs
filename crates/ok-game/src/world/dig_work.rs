@@ -693,6 +693,14 @@ impl World {
         // как `WORK.exit`/`FIGHT.enter`/`FLEE.enter` (`unassingCurrentTask`);
         // отпущенный груз подберёт `tick_hauling`.
         if let Some(def) = kwd.creatures.as_ref().and_then(|defs| defs.get(&def_id)) {
+            // EATING checks for combat only after its animation has finished.
+            if self.creatures[id.0].ai_state == Some(super::AiState::Eating) {
+                self.eating_update(kwd, id, def, time, rng);
+                self.sync_worker_ai_state(id, time);
+                if !self.creatures[id.0].is_idle() {
+                    return None;
+                }
+            }
             match self.creatures[id.0].ai_state {
                 Some(
                     super::AiState::Fight
@@ -711,12 +719,53 @@ impl World {
                         return None;
                     }
                     if converted {
+                        if self.creatures[id.0].eat_work.is_some() {
+                            self.creatures[id.0].exit_state();
+                            self.creatures[id.0].ai_state = Some(super::AiState::Idle);
+                            self.sync_worker_ai_state(id, time);
+                        }
                         self.creatures[id.0].dig_work = None;
                         self.creatures[id.0].haul_work = None;
                         self.gold_work.remove(&id);
                         return Some(WorkRequest::Enter);
                     }
                 }
+            }
+
+            if let Some(meal) = self.creatures[id.0].eat_work {
+                self.eat_work_update(kwd, id, def, meal, time, rng);
+                self.sync_worker_ai_state(id, time);
+                if !self.creatures[id.0].is_idle() {
+                    return None;
+                }
+            }
+
+            // IDLE checks hunger every tick, before waiting for work. Worker
+            // tasks live outside ai_state; none of dig/haul/deposit can be
+            // interrupted by hunger (CreatureState.WORK.update).
+            let c = &self.creatures[id.0];
+            let entering = first && c.ai_state.is_none();
+            if c.hunger.is_some()
+                && (c.ai_state.is_none() || c.is_idle())
+                && !c.is_incapacitated()
+                && c.hero_party_id == 0
+                && !c.combat_pit_fighter
+                && !c.has_task()
+                && !self.gold_work.contains_key(&id)
+                && self.is_hungry(kwd, id, time)
+                && self.go_to_eat(kwd, id, time)
+            {
+                self.creatures[id.0].worker_lost_task = false;
+                self.change_state(kwd, id, def, super::AiState::Work, time, rng);
+                // processTick runs update after initState. Only an initial
+                // IDLE.enter assignment can execute on the same tick.
+                if entering {
+                    if let Some(meal) = self.creatures[id.0].eat_work {
+                        self.eat_work_update(kwd, id, def, meal, time, rng);
+                    }
+                }
+                self.sync_worker_ai_state(id, time);
+                return None;
             }
         } else if self.check_surroundings(kwd, id) {
             self.creatures[id.0].dig_work = None;
@@ -2570,6 +2619,176 @@ mod tests {
             WORKER_FULL_GOLD_MARGIN,
         );
         kwd
+    }
+
+    mod worker_food {
+        use super::*;
+        use crate::level_simulation::LevelSimulation;
+        use crate::world::AiState;
+        use ok_assets::kwd::art::{ArtResource, ArtResourceType};
+        use ok_assets::kwd::catalog::GameObject;
+        use ok_assets::kwd::things::ObjectThing;
+        use std::time::Duration;
+
+        // IS_WORKER does not imply hungerFill == 0. The isolated floor tiles keep
+        // wandering out of the trace and let us check unreachable food as well.
+        fn scenario(fill: u8, food_x: &[i32]) -> (KwdFile, World, LevelSimulation) {
+            let mut kwd = fixture();
+            kwd.level.as_mut().unwrap().ticks_per_sec = 4;
+            let worker = kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap();
+            worker.attributes.hunger_fill = fill;
+            worker.attributes.hunger_rate = 2.0;
+            worker.animations.insert(animation_type::EATING, Some(ArtResource {
+                name: "meal".into(), flags: 0, type_raw: 0,
+                r#type: Some(ArtResourceType::AnimatingMesh), sometimes_one: 0,
+                start_af: None, end_af: None, unknown_n: None,
+                data: ArtResourceData::AnimatingMesh {
+                    frames: 10, fps: 20, start_dist: 0, end_dist: 0,
+                },
+            }));
+            for (i, tile) in kwd.map.as_mut().unwrap().tiles.iter_mut().enumerate() {
+                if i != 8 && i != 10 {
+                    tile.terrain_id = ROCK;
+                    tile.player_id = NEUTRAL;
+                }
+            }
+            kwd.objects = Some([(9, GameObject {
+                object_id: 9, flags: object_flag::OBJECT_TYPE_FOOD, hp: 10,
+                ..GameObject::default()
+            })].into());
+            for &pos_x in food_x {
+                kwd.things.as_mut().unwrap().push(Thing::Object(ObjectThing {
+                    object_id: 9, player_id: PLAYER, pos_x, pos_y: 1,
+                    ..ObjectThing::default()
+                }));
+            }
+            let world = World::new(&kwd, &[PLAYER]).unwrap();
+            assert!(world.creatures[0].worker);
+            assert_eq!(world.creatures[0].gold, 0);
+            assert_eq!(world.objects().count(), food_x.len());
+            let sim = LevelSimulation::new(&world, 14);
+            (kwd, world, sim)
+        }
+
+        #[test]
+        fn idle_checks_hunger_before_worker_recheck_and_finishes_meals() {
+            for fill in [1, 2] {
+                let (kwd, mut world, mut sim) = scenario(fill, &[1, 1][..usize::from(fill)]);
+                // Java CreatureState.IDLE.update at 4 Hz: first hungry tick is 8.
+                // At tick 11 elapsed == animation duration, not yet exceeded.
+                let mut ticks = 0;
+                let end = 8 + 4 * u64::from(fill);
+                sim.advance_to(&mut world, &kwd, Duration::from_millis(end * 250), |tick, w| {
+                    ticks = tick;
+                    let c = &w.creatures[0];
+                    let h = c.hunger.unwrap();
+                    if tick < 8 {
+                        assert!(c.eat_work.is_none());
+                        assert_eq!(h.amount_needed, 0);
+                        assert_eq!(w.objects().count(), fill as usize);
+                        return;
+                    }
+                    let remaining = (end - tick).div_ceil(4);
+                    let state = if tick == end {
+                        AiState::Idle
+                    } else if tick % 4 == 0 {
+                        AiState::Work
+                    } else {
+                        AiState::Eating
+                    };
+                    assert_eq!(c.ai_state, Some(state), "fill={fill} tick={tick}");
+                    assert_eq!(c.recorded_state, Some(state));
+                    assert_eq!(h.amount_needed, remaining as i32);
+                    assert_eq!(w.objects().count(), ((end - tick) / 4) as usize);
+                    assert_eq!(c.eat_work.is_some(), state == AiState::Work);
+                    assert!(c.dig_work.is_none() && c.haul_work.is_none());
+                });
+                assert_eq!(ticks, end);
+                let h = world.creatures[0].hunger.unwrap();
+                assert_eq!(h.last_eat_time, end as f64 / 4.0);
+                assert_eq!(h.last_eat_attempt_time, f64::NEG_INFINITY);
+            }
+        }
+
+        #[test]
+        fn unavailable_food_retries_in_four_ticks_and_zero_fill_never_eats() {
+            for (fill, food) in [(1, &[][..]), (1, &[3][..]), (0, &[1][..])] {
+                let (kwd, mut world, mut sim) = scenario(fill, food);
+                sim.advance_to(&mut world, &kwd, Duration::from_secs(3), |tick, w| {
+                    let c = &w.creatures[0];
+                    assert!(c.eat_work.is_none());
+                    assert_eq!(w.objects().count(), food.len());
+                    if fill == 0 {
+                        assert!(c.hunger.is_none());
+                    } else if tick >= 8 {
+                        let h = c.hunger.unwrap();
+                        assert_eq!(h.amount_needed, 1);
+                        assert_eq!(h.last_eat_attempt_time, if tick < 12 { 2.0 } else { 3.0 });
+                    }
+                });
+            }
+        }
+
+        #[test]
+        fn first_enter_executes_immediately() {
+            let (kwd, mut world, mut sim) = scenario(1, &[1]);
+            world.make_creature_hungry(WorldCreatureId(0));
+            sim.advance_to(&mut world, &kwd, Duration::from_millis(250), |_, w| {
+                assert_eq!(w.creatures[0].ai_state, Some(AiState::Eating));
+                assert_eq!(w.objects().count(), 0);
+            });
+
+        }
+
+        #[test]
+        fn digging_is_not_interruptible() {
+            let (kwd, mut world, mut sim) = scenario(1, &[1]);
+            let id = digging_imp(&mut world);
+            world.make_creature_hungry(id);
+            sim.advance_to(&mut world, &kwd, Duration::from_millis(250), |_, w| {
+                let c = &w.creatures[id.0];
+                assert!(c.dig_work.unwrap().elapsed.is_some());
+                assert!(c.eat_work.is_none());
+                assert_eq!(c.hunger.unwrap().last_eat_attempt_time, f64::NEG_INFINITY);
+                assert_eq!(w.objects().count(), 1);
+            });
+        }
+
+        #[test]
+        fn vanished_food_releases_worker_without_sating() {
+            let (kwd, mut world, mut sim) = scenario(1, &[1]);
+            sim.advance_to(&mut world, &kwd, Duration::from_secs(2), |_, _| {});
+            let meal = world.creatures[0].eat_work.unwrap();
+            world.objects[meal.food.0] = None;
+            sim.advance_to(&mut world, &kwd, Duration::from_millis(2250), |_, w| {
+                let c = &w.creatures[0];
+                assert_eq!(c.ai_state, Some(AiState::Idle));
+                assert!(c.eat_work.is_none() && !c.worker_lost_task);
+                assert_eq!(c.hunger.unwrap().amount_needed, 1);
+                assert_eq!(c.hunger.unwrap().last_eat_attempt_time, 2.0);
+            });
+        }
+
+        #[test]
+        fn already_carrying_gold_or_crate_does_not_attempt_food() {
+            let id = WorldCreatureId(0);
+            let kwd = fixture();
+            let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+            world.creatures[0].gold = GOLD_PER_TILE;
+            assert!(world.assign_gold_to_treasury(&kwd, id));
+            let target = world.gold_work_target(id).unwrap();
+            world.creatures[0].hunger = Some(crate::world::CreatureHunger::new(0.0, 1));
+            let _ = world.tick_digger(&kwd, id, 0.25, 0.25, &mut JavaRandom::new(14));
+            assert_eq!(world.gold_work_target(id), Some(target));
+            assert_eq!(world.creatures[0].hunger.unwrap().last_eat_attempt_time, f64::NEG_INFINITY);
+
+            let (kwd, mut world, object, mut rng) = specialized_workshop_delivery();
+            world.creatures[0].hunger = Some(crate::world::CreatureHunger::new(0.0, 1));
+            let _ = world.tick_digger(&kwd, id, 0.25, 0.25, &mut rng);
+            assert_eq!(world.creatures[0].hunger.unwrap().last_eat_attempt_time, f64::NEG_INFINITY);
+            assert!(matches!(world.creatures[0].haul_work,
+                Some(HaulWork::Crate { object: carried, phase: HaulPhase::Deliver, .. }) if carried == object));
+        }
     }
 
     /// E5: рабочий с избытком золота получает задачу доставки в ближайшую
