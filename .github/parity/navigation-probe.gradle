@@ -56,6 +56,7 @@ gradle.projectsEvaluated {
         sibling('SpawnSleep', 'LAIR', 'spawn_sleep.trace')
         sibling('SleepClockOrder', 'LAIR', 'sleep_clock_order.trace')
         sibling('TriggerClockPhase', 'LAIR', 'trigger_clock_phase.trace')
+        sibling('SetTimeLimitSigned', 'LAIR', 'set_time_limit_signed.trace')
         sibling('TriggerSpawnClock', 'LAIR', 'trigger_spawn_clock.trace')
         sibling('ClaimScanLight', 'TILE_PICKER', 'claim_scan_light.trace')
         sibling('ClaimScanLight', 'TILE_PICKER', 'slab_fog.trace')

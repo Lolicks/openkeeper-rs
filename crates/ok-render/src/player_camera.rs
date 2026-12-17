@@ -607,10 +607,11 @@ impl PlayerCamera {
             look[2] = 0.0;
         }
 
-        // Порт `setLookAt(Vector3f)`: сдвигаем камеру так, чтобы точка взгляда
-        // попала в новую позицию; ориентация не меняется.
+        // Java setLookAt(Vector3f) passes only X/Z to setLookAt. A rolled
+        // camera's left axis has a vertical component, but panning never zooms.
         let current = self.look_at_3d();
-        self.eye = add(self.eye, sub(look, current));
+        self.eye[0] += look[0] - current[0];
+        self.eye[2] += look[2] - current[2];
     }
 
     /// Порт `rotateAround(value)`.
@@ -873,6 +874,30 @@ mod tests {
         let look = cam.look_at_point();
         assert!(look[0] >= 0.0 && look[0] <= 61.0);
         assert!(look[1] >= 0.0 && look[1] <= 61.0);
+    }
+
+    #[test]
+    fn rolled_map_camera_strafes_without_changing_height() {
+        // Same synthetic orthonormal camera pose as CameraStrafeParityTest.
+        // At eye (10,9,4), this direction meets the focus plane at (10,1,10).
+        // The left axis has both a horizontal projection and a nonzero Y.
+        for (dx, expected) in [
+            (5.0, [14.0, 12.4]),
+            (-5.0, [6.0, 7.6]),
+            (30.0, [20.0, 20.0]),
+            (-30.0, [0.0, 0.0]),
+        ] {
+            let mut cam = PlayerCamera::new(alcatraz_preset(), [20.0, 20.0]);
+            cam.eye = [10.0, 9.0, 4.0];
+            cam.left = [0.8, 0.36, 0.48];
+            cam.up = [-0.6, 0.48, 0.64];
+            cam.dir = [0.0, -0.8, 0.6];
+            cam.r#move(dx, 0.0);
+            assert_eq!(cam.get_height(), 9.0, "dx={dx}");
+            let look = cam.look_at_point();
+            assert!((look[0] - expected[0]).abs() < 1e-4, "dx={dx}: {look:?}");
+            assert!((look[1] - expected[1]).abs() < 1e-4, "dx={dx}: {look:?}");
+        }
     }
 
     #[test]

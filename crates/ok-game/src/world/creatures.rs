@@ -3339,32 +3339,27 @@ impl World {
         let Some(from) = position_tile(self.creatures[id.0].pose.position) else {
             return false;
         };
-        let mut hearts: Vec<Point> = Vec::new();
-        for (_, object) in self.objects() {
-            if object.object_id != super::OBJECT_HEART_ID
-                || !object.health.is_some_and(|health| health.current > 0)
-            {
-                continue;
-            }
-            let enemy = self
-                .keeper(owner_id)
-                .is_some_and(|keeper| keeper.is_enemy(i16::from(object.owner_id)));
-            let destroyed = self
-                .keeper(object.owner_id)
-                .is_some_and(|keeper| keeper.is_destroyed());
-            if !enemy || destroyed {
-                continue;
-            }
-            if let Some(tile) = position_tile([object.position[0], object.position[2]]) {
-                hearts.push(tile);
-            }
-        }
-        // `heartDistance` сравнивается беззнаково (`compareUnsigned`),
-        // поэтому Сердце с меньшим y может считаться дальним.
+        let Some(keeper) = self.keeper(owner_id) else {
+            return false;
+        };
+        // ReaperAi routes to keeper records, not the attackable heart object.
+        let mut players: Vec<_> = self.players.iter().copied().collect();
+        players.sort_unstable();
+        let mut hearts: Vec<Point> = players
+            .into_iter()
+            .filter_map(|player| self.keeper(player))
+            .filter(|other| !other.is_destroyed() && keeper.is_enemy(other.id()))
+            .filter_map(|other| {
+                let (x, y) = other.dungeon_heart_location()?;
+                Some((x.try_into().ok()?, y.try_into().ok()?))
+            })
+            .collect();
+        // Keep the stable, unsigned distance comparison. The ordering of
+        // equal-distance keepers in Java is not verified.
         hearts.sort_by_key(|&heart| {
             let dx = i32::from(heart.0) - i32::from(from.0);
             let dy = i32::from(heart.1) - i32::from(from.1);
-            (dx * dx + 2 * dy) as u32
+            dx.wrapping_mul(dx).wrapping_add(2 * dy) as u32
         });
 
         for heart in hearts {
@@ -4250,6 +4245,35 @@ mod tests {
         assert_ne!(creature.attack_target, Some(far));
         assert_eq!(creature.ai_state, Some(AiState::Fight));
         assert!(!world.summoned_reaper(reaper).unwrap().is_leaving());
+    }
+
+    // ReaperAiTest.goesForTheEnemyDungeonHeartWhenThereAreNoEnemyCreatures:
+    // the Java fixture sets keeper coordinates but never spawns a heart object.
+    #[test]
+    fn reaper_routes_to_the_living_enemy_keepers_recorded_heart() {
+        let (kwd, _) = fixture();
+        let mut world = World::new(&kwd, &[OWNER, 4, 5, 6]).expect("world");
+        let reaper = world.push_test_creature([1.0, 2.0], OWNER, false, false);
+        world.creatures[reaper.0].ai_state = Some(AiState::Idle);
+        assert!(world.summon_reaper(reaper, 0.0, 0.0, 0));
+        world.logic_tick = 1; // non-wandering roll, as in the neighboring test
+        world.keeper_mut(OWNER).unwrap().create_alliance(5);
+        for (owner, point) in [(4, (6, 2)), (5, (2, 2)), (6, (3, 2))] {
+            world
+                .keeper_mut(owner)
+                .unwrap()
+                .set_dungeon_heart_location(Some(point));
+        }
+        world.keeper_mut(6).unwrap().set_destroyed(i16::from(OWNER));
+        assert!(!world
+            .objects()
+            .any(|(_, o)| o.object_id == crate::world::OBJECT_HEART_ID));
+
+        world.tick_summoned_reapers(&kwd, 1.0);
+
+        assert!(!world.summoned_reaper(reaper).unwrap().is_leaving());
+        let target = world.creature(reaper).unwrap().navigation().map(|r| r.target);
+        assert_eq!(target, Some((6, 2)));
     }
 
     /// Мир 5×1 со своей дверью на (1, 0); дверь на (2, 0) — игрока 4,

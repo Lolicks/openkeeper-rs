@@ -1638,7 +1638,8 @@ impl TriggerControl {
                 // `TriggerControl.java:269-277`.
                 let timer_id = data_u16(&data, "timerId");
                 if timer_id == TIME_LIMIT_TIMER_ID {
-                    state.time_limit = Some(data_u32(&data, "value") as f32);
+                    // Java reads the raw word into an int before widening to float.
+                    state.time_limit = Some((data_u32(&data, "value") as i32) as f32);
                 } else {
                     log::warn!("Only level time limit supported!");
                 }
@@ -3034,6 +3035,57 @@ mod tests {
                 trigger_id: 2
             }]
         );
+    }
+
+    /// Raw KWD words, observed just after SET_TIME_LIMIT and one tick later.
+    #[test]
+    fn set_time_limit_widens_the_signed_kwd_word_before_countdown() {
+        use ok_assets::bytes::ByteReader;
+        use ok_assets::kwd::triggers::read_triggers;
+        use ok_assets::kwd::{KwdHeader, MapDataType};
+
+        let mut cases = 0;
+        for row in include_str!("../../tests/fixtures/set_time_limit_signed.trace").lines() {
+            if row.is_empty() || row.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<_> = row.split_whitespace()
+                .map(|word| u32::from_str_radix(word, 16).expect("hex word"))
+                .collect();
+            let [word, written_bits, next_bits] = fields[..] else {
+                panic!("invalid timer trace row: {row}");
+            };
+            let mut record = [
+                214, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 23, 255,
+            ];
+            record[12..16].copy_from_slice(&word.to_le_bytes());
+            let header = KwdHeader {
+                id: MapDataType::TRIGGERS,
+                size: 40 + record.len() as u64,
+                header_size: 40,
+                check_one: 0,
+                item_count: 1,
+                width: 0,
+                height: 0,
+                unknown: 0,
+                date_created: None,
+                date_modified: None,
+                check_two: 0,
+                data_size: record.len() as u32,
+            };
+            let mut triggers = vec![always_active(1, 1, 0, 2)];
+            triggers.extend(read_triggers(&header, &mut ByteReader::new(&record)).unwrap());
+            let kwd = level_kwd(triggers, 1);
+            let mut world = build_world(&kwd, &[]);
+            let mut system = TriggerSystem::new();
+            system.tick(&kwd, &mut world, 0.0, 0.0);
+            system.tick(&kwd, &mut world, 0.0, 0.0);
+            assert_eq!(system.state().time_limit.map(f32::to_bits), Some(written_bits), "{row}");
+            system.tick(&kwd, &mut world, 0.25, 0.25);
+            assert_eq!(system.state().time_limit.map(f32::to_bits), Some(next_bits), "{row}");
+            cases += 1;
+        }
+        assert_eq!(cases, 5);
     }
 
     #[test]
