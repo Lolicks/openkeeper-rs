@@ -726,6 +726,9 @@ impl CampaignProgress {
     /// (`SecretLevels.LOCATED_SECRET_LEVELS`: специальные на уровнях 5, 7,
     /// 10 и 13 открывают секреты 1..4).
     pub fn located_secret_level(level: &CampaignLevel) -> Option<CampaignLevel> {
+        if level.kind != LevelType::Level || !level.variation().is_empty() {
+            return None;
+        }
         let secret = match level.level {
             5 => 1,
             7 => 2,
