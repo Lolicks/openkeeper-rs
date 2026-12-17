@@ -1768,7 +1768,7 @@ impl World {
         let Some(component) = self.crate_components.get(&object.0).copied() else {
             return;
         };
-        self.store_workshop_crate(kwd, room_index, object, component.kind, component.type_id);
+        self.store_workshop_crate(kwd, room_index, object, component.kind, component.type_id, spot);
     }
 
     /// `assignClosestRoomTask(SPECIAL/SPELL_BOOK)`: ближайшая к предмету
@@ -1784,9 +1784,10 @@ impl World {
             // дистанции (TreeMap), точка — случайный доступный тайл
             // (`getRandomItem`); в порте — первый доступный тайл
             // ближайшей комнаты, как у штабелей при производстве.
-            // `isFullCapacity()` отсекает полные комнаты ещё в `spots`.
+            // `spots`: комната без доступного тайла не участвует в
+            // сортировке, даже если её сохранённая вместимость не исчерпана.
             let source = position_tile([object.position[0], object.position[2]]);
-            let mut rooms: BTreeMap<u32, u32> = BTreeMap::new();
+            let mut rooms: BTreeMap<u32, (u32, Point)> = BTreeMap::new();
             for (room_index, room) in self.rooms.iter().enumerate() {
                 let room_index = room_index as u32;
                 if room.room_id != manufacture::WORKSHOP_ROOM_ID
@@ -1795,9 +1796,9 @@ impl World {
                 {
                     continue;
                 }
-                if self.workshop_crate_count(room_index) >= self.crate_capacity(kwd, room_index) {
+                let Some(spot) = self.free_crate_spot(kwd, room_index) else {
                     continue;
-                }
+                };
                 let score = source
                     .map(|source| {
                         room.coordinates
@@ -1807,15 +1808,9 @@ impl World {
                             .unwrap_or(u32::MAX)
                     })
                     .unwrap_or(u32::MAX);
-                rooms.insert(score, room_index);
+                rooms.insert(score, (room_index, spot));
             }
-            for (_, room_index) in rooms {
-                let Some(spot) = self.free_crate_spot(kwd, room_index) else {
-                    continue;
-                };
-                return Some((room_index, spot));
-            }
-            return None;
+            return rooms.into_values().next();
         }
         let item = object.library_item?;
         let mut best: Option<(u32, u32, Point)> = None;
@@ -4043,6 +4038,132 @@ mod tests {
         }
     }
 
+    #[test]
+    fn workshop_crate_stack_delivery_honors_the_selected_tile() {
+        for fills_in_transit in [false, true] {
+            let kwd = crate_fetch_kwd();
+            let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+            let room_index = world.rooms.iter().position(|room|
+                room.room_id == manufacture::WORKSHOP_ROOM_ID).unwrap() as u32;
+            let worker = WorldCreatureId(0);
+            let mut rng = JavaRandom::new(9);
+            let object = drop_crate(&mut world, 6.0, 5.0, PLAYER);
+            world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+            assert_eq!(claimed_pickup(&world, worker), Some((object, HaulPhase::Fetch)));
+            let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
+            let Some(HaulWork::FetchObject {
+                storage: Some((room, selected)), phase: HaulPhase::Deliver, ..
+            }) = world.creatures[0].haul_work else { panic!("delivery not assigned") };
+            assert_eq!(room, room_index);
+            let alternate = world.rooms[room_index as usize].coordinates.iter().copied().find(|&p|
+                p != selected && p != (2, 2) && room_accessible(&world, &kwd, None, p, room_index)
+            ).unwrap();
+            let seed = drop_crate(&mut world, 6.0, 5.0, PLAYER);
+            world.store_workshop_crate(&kwd, room_index, seed, ResearchableType::Trap, 1, None);
+            // Simulate a different delivery's valid stacking tile, without
+            // touching task reservations or the carrier's existing waypoint.
+            let p = world.objects[seed.0].as_mut().unwrap();
+            p.position[0] = f32::from(alternate.0);
+            p.position[2] = f32::from(alternate.1);
+            if fills_in_transit {
+                // Set up a complete third-party stack on the reserved tile.
+                // The seed already on the other tile must remain available.
+                for _ in 0..3 {
+                    let id = drop_crate(&mut world, 6.0, 5.0, PLAYER);
+                    world.store_workshop_crate(&kwd, room_index, id, ResearchableType::Trap, 1, None);
+                    let p = world.objects[id.0].as_mut().unwrap();
+                    p.position[0] = f32::from(selected.0);
+                    p.position[2] = f32::from(selected.1);
+                }
+            }
+            assert_eq!(claimed_pickup(&world, worker), Some((object, HaulPhase::Deliver)));
+            world.creatures[0].pose.position = center(selected);
+            world.creatures[0].stop_navigation();
+            let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
+            assert!(world.find_crate(object).is_some());
+            let stored = world.object(object).unwrap();
+            let expected = if fills_in_transit { alternate } else { selected };
+            assert_eq!(position_tile([stored.position[0], stored.position[2]]), Some(expected),
+                "fills_in_transit={fills_in_transit}");
+        }
+    }
+
+    #[test]
+    fn workshop_crate_stack_skips_saturated_room_in_distance_tie() {
+        for saturated in [false, true] {
+            let mut kwd = crate_fetch_kwd();
+            let map = kwd.map.as_mut().unwrap();
+            for y in 1..=3 {
+                for x in 7..=9 {
+                    map.tiles[y * map.width as usize + x].terrain_id = 10;
+                }
+            }
+            let Thing::KeeperCreature(worker) = &mut kwd.things.as_mut().unwrap()[0] else {
+                panic!("expected worker placement");
+            };
+            worker.base.pos_x = 5;
+            worker.base.pos_y = 2;
+            let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+            let room_ids: Vec<_> = world.rooms.iter().enumerate()
+                .filter(|(_, room)| room.room_id == manufacture::WORKSHOP_ROOM_ID)
+                .map(|(index, _)| index as u32)
+                .collect();
+            let [first, second] = room_ids[..] else { panic!("two workshops required") };
+            let source = (5, 2);
+            let score = |id: u32| world.rooms[id as usize].coordinates.iter()
+                .map(|&p| distance(source, p)).min().unwrap();
+            assert_eq!((score(first), score(second)), (2, 2));
+            let first_spot = world.free_crate_spot(&kwd, first).expect("viable first room");
+            let room = &world.rooms[second as usize];
+            let (floor, _) = world.room_furniture_tiles(&kwd, room);
+            let legal: Vec<_> = room.coordinates.iter().copied()
+                .filter(|p| !floor.contains(p) && room_accessible(&world, &kwd, None, *p, second))
+                .collect();
+            let furniture = world.objects().find(|(_, o)| o.object_id == 31).unwrap().1.clone();
+            for &(x, z) in &legal[3..] {
+                world.push_object(WorldObject {
+                    position: [f32::from(x), furniture.position[1], f32::from(z)],
+                    ..furniture.clone()
+                });
+            }
+            world.register_workshop_room(&kwd, second);
+            assert_eq!(world.crate_capacity(&kwd, second), 9);
+            let second_spot = world.free_crate_spot(&kwd, second).expect("viable second room");
+            if saturated {
+                let (x, z) = legal[2];
+                world.push_object(WorldObject {
+                    position: [f32::from(x), furniture.position[1], f32::from(z)],
+                    ..furniture
+                });
+                for _ in 0..6 {
+                    let object = drop_crate(&mut world, 5.0, 2.0, PLAYER);
+                    world.store_workshop_crate(&kwd, second, object, ResearchableType::Trap, 1, None);
+                }
+                assert_eq!(world.workshop_crate_count(second), 6);
+                assert_eq!(world.crate_capacity(&kwd, second), 9);
+                assert_eq!(world.free_crate_spot(&kwd, second), None);
+            }
+
+            let object = drop_crate(&mut world, 5.0, 2.0, PLAYER);
+            let worker = WorldCreatureId(0);
+            let mut rng = JavaRandom::new(9);
+            world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+            assert_eq!(claimed_pickup(&world, worker), Some((object, HaulPhase::Fetch)));
+            let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
+            let expected = if saturated { (first, first_spot) } else { (second, second_spot) };
+            assert!(matches!(
+                world.creatures[0].haul_work,
+                Some(HaulWork::FetchObject {
+                    object: picked, storage: Some(target), phase: HaulPhase::Deliver,
+                }) if picked == object && target == expected
+            ), "saturated={saturated}: expected {expected:?}, got {:?}", world.creatures[0].haul_work);
+            world.creatures[0].pose.position = center(expected.1);
+            world.creatures[0].stop_navigation();
+            let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
+            assert_eq!(world.find_crate(object).map(|(room, _)| room), Some(expected.0));
+        }
+    }
+
     /// A real workshop contains a placeable trap crate. Put two workers and
     /// a trap blueprint on its land, without forcing any task or Stored state.
     fn specialized_workshop_delivery() -> (KwdFile, World, WorldObjectId, JavaRandom) {
@@ -4058,7 +4179,7 @@ mod tests {
         let room = world.rooms.iter().position(|room| {
             room.room_id == manufacture::WORKSHOP_ROOM_ID
         }).expect("workshop") as u32;
-        world.store_workshop_crate(&kwd, room, object, ResearchableType::Trap, 1);
+        world.store_workshop_crate(&kwd, room, object, ResearchableType::Trap, 1, None);
         assert!(world.find_crate(object).is_some());
         let (first, second) = (WorldCreatureId(0), WorldCreatureId(1));
         let mut rng = JavaRandom::new(9);
