@@ -2310,7 +2310,17 @@ impl ApplicationHandler for MenuApp {
                 // Старт меню: фон фронтенда включает `FrontEndSounds.start`.
                 self.start_ambient();
                 // Порт `playIntro`: ролики идут до появления экрана start.
-                self.start_intro();
+                if self.capture.is_none() {
+                    self.start_intro();
+                } else {
+                    match std::env::var("OPENKEEPER_MENU_PAGE").as_deref() {
+                        Ok("graphics") => self.show_screen(OPTIONS_GRAPHICS),
+                        Ok("sound") => self.show_screen(OPTIONS_SOUND),
+                        Ok("skirmish") => self.start_skirmish(),
+                        Ok("campaign") => self.show_screen(SELECT_SCREEN),
+                        _ => self.show_screen("start"),
+                    }
+                }
             }
             Err(error) => {
                 log::error!("меню: create_window: {error}");

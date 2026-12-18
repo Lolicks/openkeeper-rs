@@ -1266,11 +1266,7 @@ pub fn screen_point_in_panel(rect: [f32; 4], x: f32, y: f32) -> bool {
 
 /// Экранная точка панели -> пиксель растра 128×128.
 ///
-/// Прямая (без yaw) ветка Java `panelLocalToRasterPixel`: Rust рисует
-/// растр осевым квадом без поворота диска (`hud_assets`, yaw-поворот UV —
-/// follow-up), строка 0 растра — сверху экрана, поэтому клик инвертирует
-/// именно эту отрисовку. Если поворот диска добавят в отрисовку, сюда
-/// нужно будет разворот `+yaw`, как в Java.
+/// Экранные координаты до учёта поворота диска.
 pub fn screen_point_to_raster_pixel(rect: [f32; 4], x: f32, y: f32) -> Option<(f32, f32)> {
     if !screen_point_in_panel(rect, x, y) {
         return None;
@@ -1294,6 +1290,43 @@ pub fn screen_point_to_tile(
 ) -> Option<(i32, i32)> {
     let (pixel_x, pixel_y) = screen_point_to_raster_pixel(rect, x, y)?;
     resolve_tile(projection, pixel_x, pixel_y, map_width, map_height)
+}
+
+/// Поворачиваем только небольшой растр диска, рамка меню неподвижна.
+pub(crate) fn disc_pixels(raw: &[Argb], yaw: f32, corners: &[(f32, f32)]) -> Vec<Argb> {
+    let n = RASTER_SIZE;
+    let size = n as f32;
+    let half = size * 0.5;
+    let mut out = vec![0; n * n];
+    if raw.len() != out.len() { return out; }
+    let (sin, cos) = yaw.sin_cos();
+    for (i, pixel) in out.iter_mut().enumerate() {
+        let dx = (i % n) as f32 + 0.5 - half;
+        let dy = (i / n) as f32 + 0.5 - half;
+        if dx * dx + dy * dy >= half * half { continue; }
+        let x = (half + dx * cos + dy * sin) as usize;
+        let y = (half - dx * sin + dy * cos) as usize;
+        if x < n && y < n { *pixel = raw[y * n + x]; }
+    }
+    if corners.len() == 4 {
+        let mut quad = Vec::with_capacity(8);
+        for &(x, y) in corners {
+            let (u, v) = raster_pixel_to_panel_local(x, y, yaw);
+            quad.extend([u * size, (1.0 - v) * size]);
+        }
+        for edge in clip_to_circle(&quad, half, half, half).chunks_exact(4) {
+            let dx = edge[2] - edge[0];
+            let dy = edge[3] - edge[1];
+            let steps = dx.abs().max(dy.abs()).ceil().clamp(1.0, size) as usize;
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let x = (edge[0] + dx * t) as usize;
+                let y = (edge[1] + dy * t) as usize;
+                if x < n && y < n { out[y * n + x] = 0xffff_ffff; }
+            }
+        }
+    }
+    out
 }
 
 /// Порт `MinimapFrustum.clipToCircle`: режет контур многоугольника по
@@ -1653,6 +1686,16 @@ fn rgba_to_argb_pixels(rgba: &[u8], out: &mut [u32]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn disc_rotation_agrees_with_click_and_clips_corners() {
+        let n = super::RASTER_SIZE;
+        let raw: Vec<u32> = (1..=n as u32 * n as u32).collect();
+        let yaw = std::f32::consts::FRAC_PI_2;
+        let image = super::disc_pixels(&raw, yaw, &[]);
+        let (x, y) = super::panel_local_to_raster_pixel(40.5 / n as f32, 1.0 - 62.5 / n as f32, yaw);
+        assert_eq!(image[62 * n + 40], raw[y as usize * n + x as usize]);
+        assert_eq!(image[0], 0);
+    }
     use super::*;
 
     const ROCK: [u8; 4] = [10, 20, 30, 255];

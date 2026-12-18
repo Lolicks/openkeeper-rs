@@ -632,6 +632,7 @@ struct App {
     hud_state: HudUiState,
     /// Живая миникарта (`MinimapPanelState`): растр + throttle 0.15 с.
     minimap: Option<crate::minimap::LiveMinimap>,
+    minimap_view: Option<(f32, [(f32, f32); 4])>,
     /// `MapColours.png`/`Map-BG.png` недоступны — не пытаться снова.
     minimap_failed: bool,
     /// ЛКМ зажата на панели миникарты: drag-scroll камеры курсором
@@ -6149,10 +6150,29 @@ impl App {
             return;
         };
         let changed = minimap.update(dt, world, &self.kwd, camera_tile);
-        if !changed {
-            return;
+        let yaw = crate::minimap::camera_yaw_radians(self.camera.dir[0], self.camera.dir[2]);
+        let mut corners = [(0.0, 0.0); 4];
+        let mut visible = false;
+        if minimap.zoom == crate::minimap::MIN_ZOOM {
+            if let Some(renderer) = &self.renderer {
+                let projection = crate::minimap::MarkerProjection::fit(world.width() as i32, world.height() as i32);
+                let eye = self.camera.eye;
+                visible = true;
+                for (corner, ndc) in corners.iter_mut().zip([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]]) {
+                    let ray = renderer.cursor_ray(&self.camera, ndc);
+                    if ray[1] >= -0.0001 {
+                        visible = false;
+                        break;
+                    }
+                    let t = -eye[1] / ray[1];
+                    let (x, z) = crate::minimap::world_to_tile(eye[0] + ray[0] * t, eye[2] + ray[2] * t);
+                    *corner = (projection.pixel_x(x), projection.pixel_y(z));
+                }
+            }
         }
-        let pixels = minimap.pixels().to_vec();
+        if !changed && self.minimap_view == Some((yaw, corners)) { return; }
+        self.minimap_view = Some((yaw, corners));
+        let pixels = crate::minimap::disc_pixels(minimap.pixels(), yaw, if visible { &corners } else { &[] });
         let size = crate::minimap::RASTER_SIZE as u32;
         if let Some(textures) = self.textures.as_ref() {
             textures.put(crate::minimap::LIVE_TEXTURE_NAME, size, size, pixels);
@@ -6196,7 +6216,13 @@ impl App {
                 [self.camera.eye[0], self.camera.eye[2]]
             };
             let camera_tile = crate::minimap::world_to_tile(ground[0], ground[1]);
-            minimap.tile_at_screen_point(rect, x, y, camera_tile)
+            let u = (x - rect[0]) / rect[2];
+            let v = 1.0 - (y - rect[1]) / rect[3];
+            if (u - 0.5).powi(2) + (v - 0.5).powi(2) > 0.25 { return true; }
+            let yaw = self.minimap_view.map_or(0.0, |view| view.0);
+            let (px, py) = crate::minimap::panel_local_to_raster_pixel(u, v, yaw);
+            let size = crate::minimap::RASTER_SIZE as f32;
+            minimap.tile_at_screen_point([0., 0., size, size], px, py, camera_tile)
         };
         if let Some((tx, ty)) = tile {
             self.camera.set_look_at([
@@ -10169,11 +10195,13 @@ impl App {
             let deformer = self.deformer.as_ref();
             move |point: [f32; 3]| deformer.map_or(point, |deformer| deformer.deform(point))
         };
-        // Follow-up: yaw-поворот диска и контур обзора (`MinimapFrustum`)
-        // требуют произвольного квада/полигона; `ok_ui::DrawCommand` их не
-        // выражает, поэтому панель остаётся north-up.
         let render_started = Instant::now();
-        let render_cursor_position = self.pointer_position().map(|p| [p.x, p.y]);
+        let render_cursor_position = if self.possession_view.is_some() || self.widescreen
+            || matches!(self.trigger_camera, Some(TriggerCameraAnim::Path { .. })) {
+            None
+        } else {
+            self.pointer_position().map(|p| [p.x, p.y])
+        };
         if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
             r.set_hud_enabled(self.hud_assets.is_none() && !self.widescreen);
             if !r.scene_uploaded {
@@ -10383,6 +10411,7 @@ pub fn run(
         hud_assets: None,
         hud_state: HudUiState::default(),
         minimap: None,
+        minimap_view: None,
         minimap_failed: false,
         minimap_drag: false,
         meshes: None,
