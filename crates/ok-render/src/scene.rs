@@ -6155,7 +6155,7 @@ impl App {
         let mut visible = false;
         if minimap.zoom == crate::minimap::MIN_ZOOM {
             if let Some(renderer) = &self.renderer {
-                let projection = crate::minimap::MarkerProjection::fit(world.width() as i32, world.height() as i32);
+                let projection = crate::minimap::MarkerProjection::fit(i32::from(world.width), i32::from(world.height));
                 let eye = self.camera.eye;
                 visible = true;
                 for (corner, ndc) in corners.iter_mut().zip([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]]) {
