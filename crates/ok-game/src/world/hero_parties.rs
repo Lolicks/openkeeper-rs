@@ -961,16 +961,10 @@ impl World {
     /// (`can_tunnel`, `KillPlayer.getNavigable`), достижимость тогда
     /// включает туннельные стоимости копаемых тайлов.
     ///
-    /// Если пути нет даже с туннельными стоимостями, упрощённая
-    /// версия `createSubTasks`/`ObjectiveDigTileTask` (H4): герой
-    /// пробует идти к ближайшему тайлу комнаты Сердца напрямую
-    /// (`wayFound == true` семантика: «идёт прямо к Сердцу»), а
-    /// соседний в сторону цели копаемый сплошной тайл бьёт сам
-    /// (`hero_dig_toward`), когда копать может (рабочий он сам или в
-    /// партии есть стоячий рабочий — условие Java). Вид задачи при
-    /// неудаче сохраняется для повтора, а не завершается `WAIT`.
+    /// Доступность через породу используется только для планирования.
+    /// Для продвижения до препятствия и копания нужны разные задачи.
     fn hero_attack_player_heart(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
-        let Some((owner, target)) = self.hero_enemy_player(id) else {
+        let Some((_, target)) = self.hero_enemy_player(id) else {
             return;
         };
         // `isTargetPresent`: хранитель есть и не разрушен.
@@ -1011,41 +1005,16 @@ impl World {
         }
         hearts.sort_by_key(|&(_, tile)| tile_distance2(hero_tile, tile));
 
-        // Ближайшее Сердце, до ближайшего достижимого тайла его
-        // комнаты есть путь (с туннельными стоимостями агента).
-        let mut nearest_room_tile: Option<Point> = None;
-        for &(heart, heart_tile) in &hearts {
-            let mut tiles = self.hero_heart_room_tiles(target, heart_tile);
-            tiles.sort_by_key(|&tile| tile_distance2(hero_tile, tile));
-            if nearest_room_tile.is_none() {
-                nearest_room_tile = tiles.first().copied();
-            }
-            let any_reachable = {
-                let creature = &self.creatures[id.0];
-                let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
-                tiles
-                    .iter()
-                    .any(|&tile| pathfinder.is_reachable(hero_tile, tile))
-            };
-            if any_reachable {
-                let creature = &mut self.creatures[id.0];
-                creature.attack_target = None;
-                creature.heart_attack_target = Some(heart);
-                // Прямую установку поля, как в `hero_kill_creatures`:
-                // `change_state` здесь недоступен (нет rng).
-                creature.ai_state = Some(AiState::Fight);
-                return;
-            }
+        let (heart, heart_tile) = hearts[0];
+        let Some(goal) = self.hero_heart_room_tiles(target, heart_tile)
+            .into_iter().min_by_key(|&tile| tile_distance2(hero_tile, tile)) else { return };
+        if self.hero_route_needs_work(kwd, id, hero_tile, goal, time) {
+            return;
         }
-
-        // Пути нет: прямая попытка к ближайшему тайлу комнаты Сердца
-        // + копание соседнего копаемого тайла (упрощённый H4).
-        if let Some(tile) = nearest_room_tile {
-            if self.creatures[id.0].navigation().is_none() {
-                let _ = self.hero_go_to_tile(kwd, id, tile, None, time);
-            }
-            self.hero_dig_toward(kwd, id, owner, tile, time);
-        }
+        let creature = &mut self.creatures[id.0];
+        creature.attack_target = None;
+        creature.heart_attack_target = Some(heart);
+        creature.ai_state = Some(AiState::Fight);
     }
 
     /// Тайлы комнаты Сердца: комната тайла Сердца, иначе все комнаты
@@ -1074,85 +1043,46 @@ impl World {
         tiles
     }
 
-    /// Упрощённая подзадача копания `KillPlayer.createSubTasks` (H4):
-    /// соседний ортогональный сплошной копаемый тайл (`SOLID` +
-    /// `DWARF_CAN_DIG_THROUGH`|`ATTACKABLE`), ближайший к цели, герой
-    /// бьёт `damage_tile` — но только когда копать может по Java
-    /// (сам рабочий или в партии есть не недееспособный рабочий) и
-    /// только по перезарядке ближнего боя.
-    ///
-    /// Замах: хелпер `is_attack_recharged` приватна в `combat.rs`;
-    /// гейт повторён на публичных полях `melee` (`started_at` +
-    /// `recharge / 0.8`, константа `ATTACK_WORK_MODIFIER`), удар
-    /// штампует `started_at`, чтобы боевой автомат видел перезарядку.
-    /// Назначить `DigWork` отсюда нельзя: поля `DigWork` приватны
-    /// модулю `dig_work`, а `assign_diggers` работает только с очередью
-    /// отмеченных тайлов хранителей (`owner >= KEEPER1_ID`) — герои
-    /// в неё не попадают.
-    fn hero_dig_toward(
-        &mut self,
-        kwd: &KwdFile,
-        id: WorldCreatureId,
-        owner: u8,
-        goal: Point,
-        time: f64,
-    ) {
-        let (position, worker, party_id) = {
-            let creature = &self.creatures[id.0];
-            (
-                creature.pose.position,
-                creature.worker,
-                creature.party_id,
-            )
+    /// KillPlayer.createSubTasks. Перепланирование после каждого пролома
+    /// учитывает изменения карты и потерю рабочего отрядом.
+    fn hero_route_needs_work(&mut self, kwd: &KwdFile, id: WorldCreatureId,
+        start: Point, goal: Point, time: f64) -> bool {
+        let leader = &self.creatures[id.0];
+        let party = leader.party_id;
+        let agent = self.creature_agent(kwd, leader);
+        let Some(path) = PathFinder::new(self, kwd, agent).find_path(start, goal) else {
+            // Нет пути даже для туннельщика. Задача будет проверена позже.
+            return true;
         };
-        let party_workers = party_id.is_some_and(|party| {
-            self.creatures.iter().any(|other| {
-                other.party_id == Some(party) && other.worker && !other.is_incapacitated()
-            })
+        let obstacle = path.points.windows(2).find(|step| {
+            self.tile(step[1].0, step[1].1).and_then(|tile| self.terrain(kwd, tile))
+                .and_then(crate::navigation::tunnel_cost).is_some()
         });
-        if !worker && !party_workers {
-            return;
+        let Some(step) = obstacle else { return false };
+        let (side, tile) = (step[0], step[1]);
+        if start != side {
+            if leader.navigation().is_none() {
+                self.hero_go_to_tile(kwd, id, side, Some(tile), time);
+            }
+            return true;
         }
-        let Some(hero_tile) = position_tile(position) else {
-            return;
-        };
-        let mut diggable: Vec<Point> = Vec::new();
-        for (dx, dy) in [(0i32, -1i32), (1, 0), (0, 1), (-1, 0)] {
-            let (Ok(x), Ok(y)) = (
-                u16::try_from(i32::from(hero_tile.0) + dx),
-                u16::try_from(i32::from(hero_tile.1) + dy),
-            ) else {
-                continue;
-            };
-            let Some(tile) = self.tile(x, y) else {
-                continue;
-            };
-            let solid_diggable = self.terrain(kwd, tile).is_some_and(|terrain| {
-                terrain.has_flag(terrain_flag::SOLID)
-                    && (terrain.has_flag(terrain_flag::DWARF_CAN_DIG_THROUGH)
-                        || terrain.has_flag(terrain_flag::ATTACKABLE))
-            });
-            if solid_diggable {
-                diggable.push((x, y));
+        // ObjectiveDigTileTask.executeTask выполняется только рабочими.
+        let worker = self.creatures().find_map(|(member, c)| {
+            let same_party = party.is_some() && c.party_id == party;
+            (c.worker && (member == id || same_party) && !c.is_incapacitated()
+                && !c.hand_carried() && c.possessed_movement.is_none()
+                && c.haul_work.is_none() && c.dig_work.is_none_or(|work| work.belongs_to(id)))
+                .then_some(member)
+        });
+        if let Some(worker) = worker {
+            let c = &mut self.creatures[worker.0];
+            if c.dig_work.is_none() {
+                c.stop_navigation();
+                c.dig_work = Some(super::dig_work::DigWork::objective(tile, side, id));
+                c.ai_state = Some(AiState::Work);
             }
         }
-        diggable.sort_by_key(|&tile| tile_distance2(tile, goal));
-        let Some(tile) = diggable.first().copied() else {
-            return;
-        };
-        // Гейт перезарядки ближнего боя (см. выше).
-        const ATTACK_WORK_MODIFIER: f32 = 0.8;
-        let recharged = {
-            let melee = &self.creatures[id.0].melee;
-            melee.started_at.is_none_or(|started| {
-                started + f64::from(melee.recharge / ATTACK_WORK_MODIFIER) < time
-            })
-        };
-        if !recharged {
-            return;
-        }
-        let _ = self.damage_tile(kwd, tile.0, tile.1, owner);
-        self.creatures[id.0].melee.started_at = Some(time);
+        true
     }
 }
 
@@ -1364,6 +1294,29 @@ mod tests {
         );
         assert!(!follower.is_party_leader());
         assert!(world.hero_parties()[0].created);
+    }
+
+    #[test]
+    fn kill_player_assigns_only_the_first_path_wall_to_the_party_worker() {
+        let (mut kwd, mut world) = fixture();
+        let members = world.spawn_hero_party(&kwd, party_thing(&kwd));
+        let (leader, worker) = (members[0], members[1]);
+        world.creatures[leader.0].worker = false;
+        world.creatures[leader.0].pose.position = [2.0, 1.0];
+        world.creatures[worker.0].worker = true;
+        kwd.terrain_tiles.as_mut().unwrap().insert(7, Terrain {
+            terrain_id: 7, flags: terrain_flag::SOLID | terrain_flag::DWARF_CAN_DIG_THROUGH,
+            ..Terrain::default()
+        });
+        for y in 0..HEIGHT {
+            world.tile_mut(3, y).unwrap().set_terrain_id(7);
+        }
+        assert!(world.hero_route_needs_work(&kwd, leader, (2, 1), (5, 1), 0.0));
+        assert!(world.creatures[leader.0].dig_work.is_none());
+        let work = world.creatures[worker.0].dig_work.unwrap();
+        assert_eq!((work.side, work.tile), ((2, 1), (3, 1)));
+        world.tile_mut(3, 1).unwrap().set_terrain_id(1);
+        assert!(!world.hero_route_needs_work(&kwd, leader, (2, 1), (5, 1), 1.0));
     }
 
     /// `SEND_TO_ACTION_POINT`: герой получает маршрут к точке, а по

@@ -117,6 +117,7 @@ pub struct DigWork {
     /// `None` до первого исполнения, `Some(0)` в такт первого удара.
     pub elapsed: Option<f32>,
     serial: u64,
+    objective_leader: Option<WorldCreatureId>,
     swing_end: f32,
     /// Какая задача очереди исполняется (`TaskType` в Java).
     kind: WorkKind,
@@ -139,6 +140,23 @@ pub(super) enum DigWorkKind {
 }
 
 impl DigWork {
+    pub(super) fn objective(tile: Point, side: Point, leader: WorldCreatureId) -> Self {
+        Self { tile, side, elapsed: None, serial: u64::MAX, swing_end: 0.0,
+            kind: WorkKind::Dig, objective_leader: Some(leader) }
+    }
+
+    pub(super) fn belongs_to(&self, leader: WorldCreatureId) -> bool {
+        self.objective_leader == Some(leader)
+    }
+
+    fn still_diggable(&self, world: &World, kwd: &KwdFile, owner: u8) -> bool {
+        if self.objective_leader.is_none() {
+            return world.is_tile_to_dig(kwd, self.tile, owner);
+        }
+        world.tile(self.tile.0, self.tile.1).and_then(|tile| world.terrain(kwd, tile))
+            .and_then(crate::navigation::tunnel_cost).is_some()
+    }
+
     /// Код вида работы для внешних потребителей (рендер): 0 — Dig,
     /// 1 — ClaimTile, 2 — ClaimRoom, 3 — RepairWall, 4 — ClaimWall.
     /// Отдельный `u8`, потому что `DigWorkKind` виден только модулю
@@ -237,6 +255,7 @@ pub(super) fn test_work(tile: Point) -> DigWork {
         side: tile,
         elapsed: None,
         serial: 0,
+        objective_leader: None,
         swing_end: 0.0,
         kind: WorkKind::Dig,
     }
@@ -815,7 +834,19 @@ impl World {
         // анимации сыгран); стены — `isClaimableWall/Repairable &&
         // !selected`; комната — `isClaimableRoom`.
         let has_spot = self.open_dig_sides(kwd, work.tile).any(|side| !self.full_dig_side(side));
-        let tile_to_dig = self.is_tile_to_dig(kwd, work.tile, owner);
+        if let Some(leader) = work.objective_leader {
+            let valid = self.creature(leader).is_some_and(|c| !c.is_incapacitated()
+                && c.hero_objective_kind == ok_assets::kwd::things::objective::KILL_PLAYER
+                && (leader == id || (c.is_leader && c.party_id == self.creatures[id.0].party_id))
+                && u8::try_from(c.hero_objective_target).ok().and_then(|p| self.keeper(p))
+                    .is_some_and(|k| !k.is_destroyed()));
+            if !valid {
+                self.creatures[id.0].dig_work = None;
+                self.creatures[id.0].stop_navigation();
+                return None;
+            }
+        }
+        let tile_to_dig = work.still_diggable(self, kwd, owner);
         let valid = match work.kind {
             WorkKind::Dig => (tile_to_dig || work.swing_end > 0.0) && has_spot,
             WorkKind::Claim => {
@@ -841,7 +872,12 @@ impl World {
         // `isAtAssignedTaskTarget`: остановился или у конца пути — и
         // только затем проверяется близость к точке работы (< 0.5 ниже).
         if self.creatures[id.0].stopped_or_at_walk_end() {
-            if let Some(side) = self.work_target(kwd, id, feet, work.tile, work.kind) {
+            let destination = if work.objective_leader.is_some() {
+                Some(work.side)
+            } else {
+                self.work_target(kwd, id, feet, work.tile, work.kind)
+            };
+            if let Some(side) = destination {
                 work.side = side;
                 let creature = &self.creatures[id.0];
                 if distance_squared(creature.pose.position, center(side)) < 0.5 {
@@ -871,7 +907,7 @@ impl World {
                                         def,
                                         elapsed,
                                         work.swing_end == 0.0,
-                                        !self.is_tile_to_dig(kwd, work.tile, owner),
+                                        !work.still_diggable(self, kwd, owner),
                                     );
                                 }
                             }
@@ -1175,6 +1211,7 @@ impl World {
             side,
             elapsed: None,
             serial,
+            objective_leader: None,
             swing_end: 0.0,
             kind,
         });
