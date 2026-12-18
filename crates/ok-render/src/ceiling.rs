@@ -465,11 +465,19 @@ impl CeilingBatch {
     {
         // (позиция, радиус, интенсивность, цвет), smooth, torch, yields.
         let lights: Vec<_> = lights.into_iter().collect();
+        self.compute_local_brightness(|_| lights.iter().copied());
+    }
+
+    /// Обход только источников, попавших в ячейку сетки данной вершины.
+    pub(crate) fn compute_local_brightness<L>(&mut self, nearby: impl Fn([f32; 3]) -> L)
+    where
+        L: IntoIterator<Item = (([f32; 3], f32, f32, [f32; 3]), bool, bool, bool)>,
+    {
         for vertex in &mut self.vertices {
             let mut sum = [0.0f32; 3];
             let mut yielding = [0.0f32; 3];
             let mut torch_strength = 0.0f32;
-            for &((position, radius, intensity, color), smooth, torch, yields) in &lights {
+            for ((position, radius, intensity, color), smooth, torch, yields) in nearby(vertex.position) {
                 // `dkPointLightContribution` возвращает `lightColor * min(k, 1)`:
                 // насыщение по k до умножения на цвет (в `source_brightness`
                 // уже внутри).

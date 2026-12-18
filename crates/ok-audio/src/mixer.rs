@@ -259,7 +259,7 @@ impl HeadFilter {
         let side = pan.abs().min(1.0);
         let delay = (side * SAMPLE_RATE as f32 * 0.00065).round() as usize;
         let near = usize::from(pan > 0.0);
-        for (src, dst) in stereo.chunks_exact(2).zip(acc.chunks_exact_mut(2)) {
+        for (src, dst) in stereo.as_chunks::<2>().0.iter().zip(acc.as_chunks_mut::<2>().0) {
             let sample = (src[0] + src[1]) * 0.5;
             self.history[self.cursor] = sample;
             let delayed = self.history[(self.cursor + 32 - delay) % 32];

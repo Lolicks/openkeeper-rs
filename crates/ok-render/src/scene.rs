@@ -715,6 +715,7 @@ struct App {
     /// изначально выключен (`PlayerMapViewState:191`), включается при
     /// вселении существа (`PlayerState:215`).
     ceiling_visible: bool,
+    ceiling_batches: Vec<ceiling::CeilingBatch>,
     /// Порт `InteractionState.type` (`PlayerInteractionState`): в режиме
     /// ROOM курсорный свет скрыт (`updateCursorLight`).
     interaction_kind: InteractionKind,
@@ -866,30 +867,6 @@ fn static_prefix_len(part: ScenePart, total: usize) -> usize {
     }
 }
 
-/// Настройки потолка на кадр сборки сцены (порт полей
-/// `MapViewController.ceilingEnabled`/`ceilingVisible`).
-#[derive(Clone, Copy)]
-struct CeilingConfig {
-    /// `ceilingEnabled`: потолок строится вообще (`true` в игре,
-    /// `GameClientState.java:435`).
-    enabled: bool,
-    /// `ceilingVisible`: тоггл показа уже построенного потолка
-    /// (`setCeilingVisible`), изначально `false` (`PlayerMapViewState:191`).
-    visible: bool,
-}
-
-impl CeilingConfig {
-    /// `ceilingVisible`: поверхность действительно рисуется.
-    ///
-    /// В Java `refreshCeilingSurface` строит `ceilingSurface` при
-    /// `ceilingEnabled` и лишь вешает на скрытую `CullHint.Always`
-    /// (`MapViewController.java:423,479-481`). В порте скрытый потолок не
-    /// строится вовсе: `set_ceiling_visible` сбрасывает статику, поэтому
-    /// наблюдаемо это то же самое, а работа не тратится.
-    fn shown(&self) -> bool {
-        self.enabled && self.visible
-    }
-}
 
 /// Какая часть сцены строится: статика кешируется, динамика — каждый кадр.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1218,6 +1195,7 @@ const CURSOR_LIGHT_MAX_COLOUR: f32 = 511.0;
 
 /// Флаги источника (`SceneLights.writeLight`).
 const LIGHT_FLAG_SMOOTH_FALLOFF: u16 = 1;
+const LIGHT_FLAG_OBJECT: u16 = 2;
 const LIGHT_FLAG_YIELDS_TO_TORCHES: u16 = 4;
 const LIGHT_FLAG_TORCH: u16 = 8;
 
@@ -1563,6 +1541,13 @@ impl LightField {
             grid,
             wide,
         }
+    }
+
+    fn ceiling_sources(&self, point: [f32; 3]) -> impl Iterator<Item = &LightSource> {
+        let cell = (point[0].floor() as i32, point[2].floor() as i32);
+        self.grid.get(&cell).into_iter().flatten().chain(&self.wide)
+            .map(|&index| &self.sources[index])
+            .filter(|light| light.flags & LIGHT_FLAG_OBJECT == 0)
     }
 
     /// Суммарный вклад всех источников в точку с учётом
@@ -2230,7 +2215,7 @@ fn collect_entity_lights(
                 color: colour,
                 intensity: OBJECT_LIGHT_INTENSITY * scale,
                 radius: thing_light_radius(&light, player_coloured),
-                flags: 0,
+                flags: LIGHT_FLAG_OBJECT,
             });
         }
     }
@@ -3547,8 +3532,7 @@ fn build_scene(
     deformer: Option<&Deformer>,
     // Кэш статической части освещения (только для Dynamic-части).
     light_cache: Option<&mut StaticLightCache>,
-    // Потолок кадра (тоггл `ceilingVisible`, см. `CeilingConfig`).
-    ceiling_config: CeilingConfig,
+    ceiling_batches: &mut [ceiling::CeilingBatch],
     // Наведённая сущность (`interactiveControl`): её группы получают
     // `tagged`-подсветку `setModelHighlight(COLOR_FLASH)`.
     hovered: Option<HoverTarget>,
@@ -4628,50 +4612,22 @@ fn build_scene(
     }
 
     prof_stage!("flame_end");
-    // Потолок пещеры: порт `MapViewController.refreshCeilingSurface`
-    // (строится вместе со статикой, как `ceilingSurface` в `map`).
-    // Показывается только по тогглу (`ceilingVisible`, включается при
-    // вселении, `PlayerState:215`). Геометрия потолка уже изогнута полем
-    // внутри `Ceiling.addVertex`, поэтому в общем deform-проходе её нет
-    // (`DeformKind::None`).
-    if build_static && ceiling_config.shown() {
-        let mut batches = ceiling::build_ceiling_with_visibility(
-            world,
-            kwd,
-            textures,
-            deformer,
-            |x, y| world.is_visible(x, y),
-        );
-        // Потолок освещается общим списком источников (`LightData` шейдера),
-        // вклад каждого источника считается по нормали потолка. Статический
-        // список уже отсеян по туману (`hiddenByFog`, см.
-        // `collect_static_lights`), как `SceneLights.update` (152).
-        // `IgnoreObjectLights` у материала потолка (`Ceiling.construct`)
-        // отбрасывает light-ы объектов; их в статике и нет.
-        // TODO: в Java потолок, как и террейн, каждый кадр получает ещё и
-        // движущиеся источники (существа, курсор) из общего `LightData`.
-        // В порте потолок запечён со статикой и их не видит.
-        let sources = collect_static_lights(world, kwd);
-        let lights: Vec<_> = sources
-            .iter()
-            .map(|source| {
-                (
-                    (
-                        source.position,
-                        source.radius,
-                        source.intensity,
-                        source.color,
-                    ),
-                    source.flags & LIGHT_FLAG_SMOOTH_FALLOFF != 0,
-                    source.flags & LIGHT_FLAG_TORCH != 0,
-                    source.flags & LIGHT_FLAG_YIELDS_TO_TORCHES != 0,
-                )
-            })
-            .collect();
-        for batch in &mut batches {
-            batch.compute_brightness(lights.iter().copied());
+    // Геометрия сохраняется до изменения карты. Свет обновляется вместе
+    // с динамическими моделями, включая факелы, существ и курсор.
+    if build_dynamic && !ceiling_batches.is_empty() {
+        for batch in &mut *ceiling_batches {
+            batch.compute_local_brightness(|point| {
+                static_lights.ceiling_sources(point)
+                    .chain(dynamic_lights.ceiling_sources(point))
+                    .map(|source| (
+                        (source.position, source.radius, source.intensity, source.color),
+                        source.flags & LIGHT_FLAG_SMOOTH_FALLOFF != 0,
+                        source.flags & LIGHT_FLAG_TORCH != 0,
+                        source.flags & LIGHT_FLAG_YIELDS_TO_TORCHES != 0,
+                    ))
+            });
         }
-        append_ceiling_groups(&mut groups, &mut index_by_key, &batches);
+        append_ceiling_groups(&mut groups, &mut index_by_key, ceiling_batches);
     }
 
     // U22/R27: изгиб рельефа. Java деформирует только terrain top/side,
@@ -4879,10 +4835,7 @@ pub(crate) fn build_frontend_scene(
         Some(&mut StaticLightCache::default()),
         // Главное меню строит `MapViewController` с `ceilingEnabled = false`
         // (`MainMenuState:197`), тоггла видимости у него нет.
-        CeilingConfig {
-            enabled: false,
-            visible: false,
-        },
+        &mut [],
         // Меню без наведения: подсветки нет.
         None,
     );
@@ -6973,6 +6926,12 @@ impl App {
                 self.baked_lights = LightField::new(baked_sources);
                 // U22/R27: поле деформации пересобирается вместе со статикой.
                 self.deformer = Some(build_deformer(world, &self.kwd));
+                self.ceiling_batches = if self.ceiling_visible {
+                    ceiling::build_ceiling_with_visibility(world, &self.kwd,
+                        self.textures.as_ref(), self.deformer.as_ref(), |x, y| world.is_visible(x, y))
+                } else {
+                    Vec::new()
+                };
                 let static_started = Instant::now();
                 let static_scene = build_scene(
                     world,
@@ -6992,10 +6951,7 @@ impl App {
                     &self.effects,
                     self.deformer.as_ref(),
                     None,
-                    CeilingConfig {
-                        enabled: true,
-                        visible: self.ceiling_visible,
-                    },
+                    &mut [],
                     // Подсветка наведения — только в динамике: статика
                     // кешируется и не должна знать о курсоре.
                     None,
@@ -7045,11 +7001,7 @@ impl App {
                 &self.effects,
                 self.deformer.as_ref(),
                 Some(&mut self.light_cache),
-                // Динамика потолка не строит: он часть статики.
-                CeilingConfig {
-                    enabled: true,
-                    visible: self.ceiling_visible,
-                },
+                &mut self.ceiling_batches,
                 hovered,
             );
             self.prof_dynamic += dynamic_started.elapsed().as_secs_f64();
@@ -8507,9 +8459,7 @@ impl App {
     ///
     /// Изначально выключен (`PlayerMapViewState.java:191`), включается при
     /// вселении существа (`PlayerState.java:215`) и снова гасится на выходе
-    /// (`PlayerState.java:232`). Вселение в порте ещё не перенесено; `run`
-    /// держит тоггл выключенным.
-    #[allow(dead_code)]
+    /// (`PlayerState.java:232`).
     pub fn set_ceiling_visible(&mut self, visible: bool) {
         if self.ceiling_visible == visible {
             return;
@@ -10481,6 +10431,7 @@ pub fn run(
         light_cache: StaticLightCache::default(),
         // `PlayerMapViewState:191`: потолок скрыт до вселения.
         ceiling_visible: false,
+        ceiling_batches: Vec::new(),
         interaction_kind: InteractionKind::None,
         interaction_item: 0,
         result_reported: false,
@@ -11098,6 +11049,21 @@ mod tests {
         assert_eq!(channel(0, false), 0);
         // Нулевые каналы — сигнал «взять DEFAULT_TORCH_LIGHT_*».
         assert_eq!(channel(0, false) + channel(0, false) + channel(0, false), 0);
+    }
+
+    #[test]
+    fn ceiling_sees_nearby_lights_except_object_sources() {
+        let torch = LightSource {
+            position: [2.0, 1.0, 3.0], color: [1.0; 3], intensity: 1.0,
+            radius: 4.0, flags: LIGHT_FLAG_TORCH,
+        };
+        let field = LightField::new(vec![
+            torch,
+            LightSource { flags: LIGHT_FLAG_OBJECT, ..torch },
+            LightSource { flags: LIGHT_FLAG_SMOOTH_FALLOFF, ..torch },
+        ]);
+        assert_eq!(field.ceiling_sources([2.0, 3.0, 3.0]).count(), 2);
+        assert_eq!(field.ceiling_sources([80.0, 3.0, 3.0]).count(), 0);
     }
 
     #[test]
