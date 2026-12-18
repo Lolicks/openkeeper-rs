@@ -463,7 +463,7 @@ impl Mixer {
             let Some(voice) = slot.voice.as_mut() else {
                 continue;
             };
-            let gain = volumes.gain(voice.category);
+            let gain = self.volumes.gain(voice.category);
             let playing = if self.output == OutputMode::Headphones && voice.position.is_some() {
                 scratch.resize(acc.len(), 0.0);
                 scratch.fill(0.0);

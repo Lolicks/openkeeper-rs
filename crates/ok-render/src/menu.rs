@@ -490,7 +490,8 @@ fn escape_target(screen: &str) -> Option<&'static str> {
     match screen {
         "singlePlayer" => Some("start"),
         "confirmNewCampaign" => Some("singlePlayer"),
-        SELECT_SCREEN => Some("singlePlayer"),
+        SELECT_SCREEN | SKIRMISH_LOBBY_SCREEN => Some("singlePlayer"),
+        SKIRMISH_MAP_SCREEN => Some(SKIRMISH_LOBBY_SCREEN),
         OPTIONS_MAIN => Some("start"),
         OPTIONS_GRAPHICS | OPTIONS_SOUND | OPTIONS_CONTROL => Some(OPTIONS_MAIN),
         EXTRAS_SCREEN => Some("start"),
@@ -1310,6 +1311,8 @@ impl MenuApp {
             "selectRandomMap()" => {
                 if let Some(lobby) = self.lobby.as_mut() {
                     lobby.select_random_map();
+                    self.map_selection = lobby.maps().iter().position(|m|
+                        lobby.map.as_ref().is_some_and(|selected| selected.file == m.file)).unwrap_or(0);
                 }
                 self.refresh_lobby();
                 return;
@@ -1322,6 +1325,10 @@ impl MenuApp {
                 return;
             }
             "cancelMapSelection()" => {
+                if let Some(lobby) = &self.lobby {
+                    self.map_selection = lobby.maps().iter().position(|m|
+                        lobby.map.as_ref().is_some_and(|selected| selected.file == m.file)).unwrap_or(0);
+                }
                 self.show_screen(SKIRMISH_LOBBY_SCREEN);
                 return;
             }
@@ -1681,6 +1688,7 @@ impl MenuApp {
         let Some(lobby) = self.lobby.clone() else {
             return;
         };
+        self.lobby_selection = self.lobby_selection.min(lobby.players.len().saturating_sub(1));
         fill_lobby_screen(&mut self.doc, &lobby, &self.assets.texts, self.lobby_selection);
         fill_map_select_screen(&mut self.doc, &lobby, &self.assets.texts, self.map_selection);
     }
@@ -2724,6 +2732,9 @@ fn prepare_map_buttons(doc: &mut UiDocument) {
 /// Подготовить экраны настроек/дополнений: кнопкам нужны размеры и подписи,
 /// ползункам/чекбоксам — размеры, иначе у Nifty-контролов нулевая высота.
 fn prepare_extra_screens(doc: &mut UiDocument) {
+    for screen in [SKIRMISH_LOBBY_SCREEN, SKIRMISH_MAP_SCREEN] {
+        prepare_screen_buttons(doc, screen, &[("okButton", "OK", None), ("cancelButton", "Cancel", None)]);
+    }
     prepare_screen_buttons(doc, OPTIONS_MAIN, &[("okButton", "OK", None)]);
     prepare_screen_buttons(
         doc,
@@ -3093,7 +3104,11 @@ fn fill_lobby_screen(
         );
         let mut rows = vec![header];
         for (index, player) in lobby.players.iter().enumerate() {
-            let mut row = list_row(&[(player.display_name().as_str(), "34%", "left")]);
+            let mut name = player.display_name();
+            if name.is_empty() {
+                name = format!("Keeper {}", player.keeper_id - LocalLobby::FIRST_KEEPER_ID + 1);
+            }
+            let mut row = list_row(&[(&name, "34%", "left")]);
             // Остальные ячейки пустые в офлайн-лобби (ping/память/готовность
             // показываются только онлайн); готовность ИИ видна по игроку.
             for (text, width) in [("", "33%"), ("", "11%"), ("", "11%"), ("", "11%")] {
@@ -3117,6 +3132,7 @@ fn fill_lobby_screen(
         };
         panel.children.push(table);
     }
+    screen.set_visible("ipPanel", false);
     if let Some(map) = &lobby.map {
         screen.set_text("mapNameTitle", &map.name);
         screen.set_text(
@@ -3139,10 +3155,15 @@ fn fill_map_select_screen(
     let Some(screen) = doc.screen_mut(SKIRMISH_MAP_SCREEN) else {
         return;
     };
-    let maps: Vec<MapEntry> = lobby.maps().to_vec();
+    let maps = lobby.maps();
     if let Some(table) = find_node_mut(&mut screen.root, "mapsTable") {
         table.children.clear();
-        for (index, map) in maps.iter().enumerate() {
+        table.tag = "panel".into();
+        table.attrs.insert("childLayout".into(), "vertical".into());
+        table.attrs.insert("width".into(), "100%".into());
+        let page_size = 8;
+        let start = selected / page_size * page_size;
+        for (index, map) in maps.iter().enumerate().skip(start).take(page_size) {
             let players = map.player_count.unwrap_or(1).to_string();
             let size = format!("{} x {}", map.width, map.height);
             let mut row = list_row(&[
@@ -3155,8 +3176,17 @@ fn fill_map_select_screen(
             if index == selected {
                 attrs.insert("backgroundColor".to_string(), "#40ffffff".to_string());
             }
+            row.id = Some(format!("skirmish-map-{index}"));
             row.attrs = attrs;
             table.children.push(row);
+        }
+        if maps.len() > page_size {
+            let counter = format!("{}/{}", start / page_size + 1, maps.len().div_ceil(page_size));
+            let mut pager = list_row(&[("<", "33%", "center"), (&counter, "34%", "center"), (">", "33%", "center")]);
+            for (column, next) in [(0, start.saturating_sub(page_size)), (2, (start + page_size).min(maps.len() - 1))] {
+                pager.children[column].attrs.insert("click".into(), format!("lobbySelectMap({next})"));
+            }
+            table.children.push(pager);
         }
     }
     if let Some(map) = maps.get(selected) {
@@ -3359,6 +3389,25 @@ mod tests {
         assert_eq!(escape_target(CREDITS_SCREEN), Some(EXTRAS_SCREEN));
         assert_eq!(escape_target(CUTSCENE_LOCKED_SCREEN), Some(EXTRAS_SCREEN));
         assert_eq!(escape_target("start"), None);
+    }
+
+    #[test]
+    fn lobby_map_page_has_visible_clickable_rows() {
+        let mut doc = UiDocument::parse(MAIN_MENU_XML).unwrap();
+        prepare_extra_screens(&mut doc);
+        let maps = (0..11).map(|n| MapEntry {
+            file: format!("map{n}"), name: format!("Map {n}"), player_count: Some(2),
+            width: 32, height: 32,
+        }).collect();
+        let lobby = LocalLobby::new(maps);
+        for index in [0, 7, 8, 10] {
+            fill_map_select_screen(&mut doc, &lobby, &HashMap::new(), index);
+            let screen = doc.screen(SKIRMISH_MAP_SCREEN).unwrap();
+            screen.layout(960.0, 600.0);
+            let [x,y,w,h] = screen.rect(&format!("skirmish-map-{index}")).unwrap();
+            assert!(w > 0.0 && h > 0.0 && y >= 0.0 && y+h <= 600.0);
+            assert_eq!(screen.hit(x+w/2.0, y+h/2.0), Some(format!("lobbySelectMap({index})")));
+        }
     }
 
     #[cfg(windows)]
