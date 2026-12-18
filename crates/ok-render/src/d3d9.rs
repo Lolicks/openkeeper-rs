@@ -619,6 +619,7 @@ impl Renderer {
         let height = height.max(1);
         if (width, height) == (self.width, self.height) {
             return Ok(());
+        }
         self.reset(width, height)
     }
 

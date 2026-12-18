@@ -1058,6 +1058,19 @@ impl World {
             self.tile(step[1].0, step[1].1).and_then(|tile| self.terrain(kwd, tile))
                 .and_then(crate::navigation::tunnel_cost).is_some()
         });
+        let next = obstacle.map(|step| (step[0], step[1]));
+        // При открытии обхода не оставляем рабочего у прежней стены.
+        for c in &mut self.creatures {
+            if let Some(work) = c.dig_work.filter(|work| work.belongs_to(id)) {
+                if next == Some((work.side, work.tile)) && !c.is_incapacitated()
+                    && !c.hand_carried() && c.possessed_movement.is_none()
+                {
+                    return true;
+                }
+                c.dig_work = None;
+                c.stop_navigation();
+            }
+        }
         let Some(step) = obstacle else { return false };
         let (side, tile) = (step[0], step[1]);
         if start != side {
@@ -1067,13 +1080,21 @@ impl World {
             return true;
         }
         // ObjectiveDigTileTask.executeTask выполняется только рабочими.
-        let worker = self.creatures().find_map(|(member, c)| {
+        let worker = self.creatures().filter_map(|(member, c)| {
             let same_party = party.is_some() && c.party_id == party;
-            (c.worker && (member == id || same_party) && !c.is_incapacitated()
-                && !c.hand_carried() && c.possessed_movement.is_none()
-                && c.haul_work.is_none() && c.dig_work.is_none_or(|work| work.belongs_to(id)))
-                .then_some(member)
-        });
+            if !c.worker || (member != id && !same_party) || c.is_incapacitated()
+                || c.hand_carried() || c.possessed_movement.is_some()
+                || c.haul_work.is_some() || c.dig_work.is_some()
+            {
+                return None;
+            }
+            let feet = position_tile(c.pose.position)?;
+            let steps = if feet == side { 0 } else {
+                PathFinder::new(self, kwd, self.walking_agent(kwd, c))
+                    .find_path(feet, side)?.points.len()
+            };
+            Some((steps, member))
+        }).min_by_key(|&(steps, _)| steps).map(|(_, member)| member);
         if let Some(worker) = worker {
             let c = &mut self.creatures[worker.0];
             if c.dig_work.is_none() {
@@ -1304,6 +1325,7 @@ mod tests {
         world.creatures[leader.0].worker = false;
         world.creatures[leader.0].pose.position = [2.0, 1.0];
         world.creatures[worker.0].worker = true;
+        world.creatures[worker.0].pose.position = [4.0, 1.0];
         kwd.terrain_tiles.as_mut().unwrap().insert(7, Terrain {
             terrain_id: 7, flags: terrain_flag::SOLID | terrain_flag::DWARF_CAN_DIG_THROUGH,
             ..Terrain::default()
@@ -1312,11 +1334,15 @@ mod tests {
             world.tile_mut(3, y).unwrap().set_terrain_id(7);
         }
         assert!(world.hero_route_needs_work(&kwd, leader, (2, 1), (5, 1), 0.0));
+        assert!(world.creatures[worker.0].dig_work.is_none());
+        world.creatures[worker.0].pose.position = [1.0, 1.0];
+        assert!(world.hero_route_needs_work(&kwd, leader, (2, 1), (5, 1), 0.1));
         assert!(world.creatures[leader.0].dig_work.is_none());
         let work = world.creatures[worker.0].dig_work.unwrap();
         assert_eq!((work.side, work.tile), ((2, 1), (3, 1)));
         world.tile_mut(3, 1).unwrap().set_terrain_id(1);
         assert!(!world.hero_route_needs_work(&kwd, leader, (2, 1), (5, 1), 1.0));
+        assert!(world.creatures[worker.0].dig_work.is_none());
     }
 
     /// `SEND_TO_ACTION_POINT`: герой получает маршрут к точке, а по

@@ -639,6 +639,7 @@ struct MenuApp {
     /// Пустая сцена: рисуется только UI на чёрном фоне.
     scene: Scene,
     start: Instant,
+    capture: Option<PathBuf>,
     /// Корень установки DK2 — путь к картам кампании.
     dk2_root: PathBuf,
     /// Ассеты меню: бандлы брифинга и картинки FrontEnd.WAD.
@@ -780,6 +781,7 @@ impl MenuApp {
                 static_vertex_count: 0,
             },
             start: Instant::now(),
+            capture: std::env::var_os("OPENKEEPER_MENU_SHOT").map(PathBuf::from),
             dk2_root,
             assets,
             progress,
@@ -2135,7 +2137,7 @@ impl MenuApp {
         }
     }
 
-    fn frame(&mut self) {
+    fn frame(&mut self, event_loop: &ActiveEventLoop) {
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -2261,6 +2263,16 @@ impl MenuApp {
         );
         if let Err(error) = result {
             log::error!("меню: кадр: {error}");
+        }
+        if elapsed >= 0.8 {
+            if let Some(path) = self.capture.take() {
+                let result = renderer.screenshot_rgba().and_then(|(w, h, pixels)|
+                    crate::scene::save_png(&path, w, h, &pixels).map_err(|e| e.to_string()));
+                if let Err(error) = result {
+                    log::error!("menu capture: {error}");
+                }
+                event_loop.exit();
+            }
         }
     }
 }
@@ -2397,7 +2409,7 @@ impl ApplicationHandler for MenuApp {
                     }
                 }
             }
-            WindowEvent::RedrawRequested => self.frame(),
+            WindowEvent::RedrawRequested => self.frame(event_loop),
             _ => {}
         }
     }

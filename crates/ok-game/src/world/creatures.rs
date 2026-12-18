@@ -2598,7 +2598,7 @@ impl World {
             return CreatureOrder::Unavailable;
         };
         let position = creature.pose.position;
-        let plan = PathFinder::new(self, kwd, self.creature_agent(kwd, creature))
+        let plan = PathFinder::new(self, kwd, self.walking_agent(kwd, creature))
             .plan_movement(position, request);
         let creature = &mut self.creatures[id.0];
         match plan {
@@ -2623,6 +2623,13 @@ impl World {
                 CreatureOrder::Moving
             }
         }
+    }
+
+    /// Туннель допустим в плане KillPlayer, но не в приказе идти по маршруту.
+    pub(super) fn walking_agent(&self, kwd: &KwdFile, creature: &WorldCreature) -> CreatureAgent {
+        let mut agent = self.creature_agent(kwd, creature);
+        agent.tunnel = false;
+        agent
     }
 
     pub(super) fn creature_agent(&self, kwd: &KwdFile, creature: &WorldCreature) -> CreatureAgent {
@@ -2672,18 +2679,14 @@ impl World {
             && (i16::from(creature.owner_id) == GOOD_PLAYER_ID
                 || creature.hero_party_id != 0
                 || creature.party_id.is_some());
-        let party_has_worker = (creature.hero_party_id != 0
+        let party_has_worker = (creature.party_id.is_some() || creature.hero_party_id != 0)
             && self.creatures.iter().any(|member| {
-                member.hero_party_id == creature.hero_party_id
-                    && member.worker
-                    && !member.is_incapacitated()
-            }))
-            || (creature.party_id.is_some()
-                && self.creatures.iter().any(|member| {
-                    member.party_id == creature.party_id
-                        && member.worker
-                        && !member.is_incapacitated()
-                }));
+                let same_party = match creature.party_id {
+                    Some(instance) => member.party_id == Some(instance),
+                    None => member.party_id.is_none() && member.hero_party_id == creature.hero_party_id,
+                };
+                same_party && member.worker && !member.is_incapacitated()
+            });
         let tunnel = hero_worker || party_has_worker;
         if tunnel {
             movement.can_move_diagonally = false;
@@ -4289,6 +4292,8 @@ mod tests {
         for (id, label) in [(dwarf, "dwarf"), (knight, "party knight")] {
             let agent = world.creature_agent(&kwd, world.creature(id).unwrap());
             assert!(agent.can_tunnel(), "{label} должен туннелировать");
+            let walking = world.walking_agent(&kwd, world.creature(id).unwrap());
+            assert!(PathFinder::new(&world, &kwd, walking).find_path((0, 0), (3, 0)).is_none());
             assert!(!agent.movement().can_move_diagonally, "{label}: без диагонали");
             let path = PathFinder::new(&world, &kwd, agent)
                 .find_path((0, 0), (3, 0))
@@ -4306,6 +4311,11 @@ mod tests {
                 "{label}: пробивание"
             );
         }
+
+        // Две волны одной записи KWD не делят гномов.
+        world.creatures[dwarf.0].party_id = Some(1);
+        world.creatures[knight.0].party_id = Some(2);
+        assert!(!world.creature_agent(&kwd, &world.creatures[knight.0]).can_tunnel());
 
         // Обычный герой без рабочих в партии путь сквозь породу не находит.
         let loner = world.push_test_creature([0.0, 0.0], 1, false, false);
