@@ -213,6 +213,10 @@ pub fn decode_mpeg(data: &[u8], pcm_bytes: Option<u32>) -> Result<Pcm, DecodeErr
 
         let decoded = match decoder.decode(&packet) {
             Ok(decoded) => decoded,
+            // Некоторым SDT-сегментам недостаёт хвоста последнего пакета.
+            // Сохраняем полностью декодированные кадры перед ним.
+            Err(SymphoniaError::IoError(e)) if !samples.is_empty()
+                && e.kind() == std::io::ErrorKind::UnexpectedEof => continue,
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(SymphoniaError::ResetRequired) => {
                 decoder.reset();

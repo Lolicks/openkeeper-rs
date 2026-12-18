@@ -838,7 +838,8 @@ impl EngineState {
         let decoded = match decoder::decode_clip(&clip.to_sdt_clip()) {
             Ok(decoded) => decoded,
             Err(error) => {
-                log::warn!("failed to decode a sound clip: {error}");
+                log::warn!("decode {:?} {} ({} bytes, {} Hz, {:?} PCM): {error}",
+                    clip.format, clip.clip_name, clip.payload.len(), clip.sample_rate, clip.pcm_bytes);
                 return None;
             }
         };

@@ -123,6 +123,7 @@ pub fn build<T: TexturePresence + ?Sized>(
                     &mut batches,
                     rect,
                     text,
+                    font.starts_with("speechText/"),
                     index,
                     *size,
                     *color,
@@ -270,11 +271,36 @@ fn build_image(
     push_quad(batches, BatchTexture::Image(texture.to_owned()), vertices);
 }
 
+fn wrap_lines(text: &str, width: f32, advance: impl Fn(char) -> f32) -> Vec<&str> {
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut rest = paragraph.trim();
+        loop {
+            let mut used = 0.0;
+            let mut space = None;
+            let mut end = rest.len();
+            for (i, ch) in rest.char_indices() {
+                if ch.is_whitespace() { space = Some(i); }
+                used += advance(ch);
+                if i > 0 && used > width {
+                    end = space.unwrap_or(i);
+                    break;
+                }
+            }
+            lines.push(rest[..end].trim_end());
+            rest = rest[end..].trim_start();
+            if rest.is_empty() { break; }
+        }
+    }
+    lines
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_text(
     batches: &mut Vec<UiBatch>,
     rect: [f32; 4],
     text: &str,
+    wrap: bool,
     font_index: usize,
     size: u32,
     color: u32,
@@ -295,12 +321,23 @@ fn build_text(
         return;
     }
     let native = native_size(&font.fnt).unwrap_or(size).max(1);
-    let scale = size as f32 / native as f32;
+    let mut scale = size as f32 / native as f32;
     if !(scale.is_finite() && scale > 0.0) {
         return;
     }
-    let line_step = line_heights.get(font_index).copied().unwrap_or(0.0) * scale;
-    let lines: Vec<&str> = text.split('\n').collect();
+    let height = line_heights.get(font_index).copied().unwrap_or(0.0);
+    let lines = if wrap && rect[2] > 0.0 && rect[3] > 0.0 {
+        let lines = wrap_lines(text, rect[2], |ch| {
+            glyph_map.get(&(ch as u32)).map_or(0.0, |&i| glyph_advance(&font.glyphs[i]) * scale)
+        });
+        if height > 0.0 {
+            scale = scale.min(rect[3] / (height * lines.len() as f32));
+        }
+        lines
+    } else {
+        text.split('\n').collect()
+    };
+    let line_step = height * scale;
     let advances: Vec<f32> = lines
         .iter()
         .map(|line| line_advance(line, font, glyph_map, scale))
@@ -406,6 +443,12 @@ fn line_height(font: &FontAsset) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn speech_wraps_unicode_words_and_respects_explicit_breaks() {
+        let lines = super::wrap_lines("Сердце Подземелья\nА Б", 6.0, |_| 1.0);
+        assert_eq!(lines, ["Сердце", "Подзем", "елья", "А Б"]);
+        assert_eq!(super::wrap_lines("ЯЯ", 0.1, |_| 1.0), ["Я", "Я"]);
+    }
     use super::*;
 
     fn glyph(character: char, x: u32, y: u32, w: u32, h: u32, xa: i32) -> Glyph {

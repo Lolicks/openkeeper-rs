@@ -1074,7 +1074,7 @@ impl World {
         let Some(step) = obstacle else { return false };
         let (side, tile) = (step[0], step[1]);
         if start != side {
-            if leader.navigation().is_none() {
+            if self.creatures[id.0].navigation().is_none() {
                 self.hero_go_to_tile(kwd, id, side, Some(tile), time);
             }
             return true;

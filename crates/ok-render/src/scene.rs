@@ -7498,6 +7498,8 @@ impl App {
             }
         }
         if self.widescreen {
+            // GameHUD.xml переключается на отдельный экран cinematic.
+            commands.clear();
             if let Some(window) = &self.window {
                 let size = window.inner_size();
                 let (w, h) = (size.width.max(1) as f32, size.height.max(1) as f32);
@@ -7509,7 +7511,11 @@ impl App {
                 }
             }
         }
-        self.push_message_commands(commands);
+        if self.widescreen {
+            self.push_subtitles(commands);
+        } else {
+            self.push_message_commands(commands);
+        }
     }
 
     /// Очередь сообщений (`#systemMessages`), окно `messageBox` и субтитр
@@ -7599,6 +7605,9 @@ impl App {
                 }
             }
         }
+    }
+
+    fn push_subtitles(&self, commands: &mut Vec<ok_ui::DrawCommand>) {
         // Субтитр (`speechText`): нижняя 12%-полоса cinematic-экрана.
         if !self.cinematic_text.is_empty() && self.widescreen {
             if let Some(window) = &self.window {
@@ -7609,7 +7618,7 @@ impl App {
                     rect: [w * 0.05, h - band, w * 0.9, band - 8.0],
                     kind: ok_ui::DrawKind::Text {
                         text: self.cinematic_text.clone(),
-                        font: "Ingame18".to_string(),
+                        font: "speechText/Ingame18".to_string(),
                         size: 18,
                         color: 0xFFBB_BCBB,
                         halign: ok_ui::HAlign::Center,
