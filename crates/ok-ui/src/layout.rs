@@ -164,7 +164,7 @@ fn action_of(node: &UiNode) -> Option<String> {
     if node.tag == "control"
         && matches!(
             node.attrs.get("name").map(String::as_str),
-            Some("horizontalSlider" | "checkbox")
+            Some("horizontalSlider" | "checkbox" | "dropDown")
         )
     {
         return node.id.clone();

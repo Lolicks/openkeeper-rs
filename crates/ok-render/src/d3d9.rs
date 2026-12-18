@@ -473,6 +473,7 @@ impl Matrix {
 
 /// D3D9-рендер.
 pub struct Renderer {
+    display: crate::menu::DisplaySettings,
     d3d: Option<IDirect3D9>,
     device: Option<IDirect3DDevice9>,
     /// Окно устройства: нужно для `DeviceReset` при изменении размера.
@@ -509,6 +510,12 @@ impl Renderer {
     /// Создание устройства (порт этапа инициализации).
     #[allow(clippy::field_reassign_with_default)]
     pub fn new(hwnd: HWND, width: u32, height: u32) -> Result<Renderer, String> {
+        Self::with_display(hwnd, width, height, Default::default())
+    }
+
+    #[allow(clippy::field_reassign_with_default)]
+    pub(crate) fn with_display(hwnd: HWND, width: u32, height: u32,
+        mut display: crate::menu::DisplaySettings) -> Result<Renderer, String> {
         unsafe {
             let d3d = Direct3DCreate9(D3D_SDK_VERSION).ok_or("Direct3DCreate9 failed")?;
 
@@ -527,7 +534,20 @@ impl Renderer {
             pp.hDeviceWindow = hwnd;
             pp.EnableAutoDepthStencil = TRUE;
             pp.AutoDepthStencilFormat = D3DFMT_D16;
-            pp.PresentationInterval = D3DPRESENT_INTERVAL_DEFAULT as u32;
+            if display.samples > 0 {
+                let samples = D3DMULTISAMPLE_TYPE(display.samples as i32);
+                if [mode.Format, D3DFMT_D16].into_iter().all(|format|
+                    d3d.CheckDeviceMultiSampleType(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL,
+                        format, true, samples, std::ptr::null_mut()).is_ok())
+                {
+                    pp.MultiSampleType = samples;
+                } else {
+                    log::warn!("MSAA {}x unavailable", display.samples);
+                    display.samples = 0;
+                }
+            }
+            pp.PresentationInterval = if display.vsync { D3DPRESENT_INTERVAL_DEFAULT }
+                else { D3DPRESENT_INTERVAL_IMMEDIATE } as u32;
 
             // Лестница vertex processing: HW -> SW (старые драйверы Intel
             // могут криво сообщать поддержку HW VP)
@@ -553,6 +573,7 @@ impl Renderer {
             let device = device_out.ok_or(format!("CreateDevice не удался ни в одном режиме ({last_err})"))?;
 
             Ok(Renderer {
+                display,
                 d3d: Some(d3d),
                 device: Some(device),
                 hwnd,
@@ -616,7 +637,9 @@ impl Renderer {
             pp.hDeviceWindow = self.hwnd;
             pp.EnableAutoDepthStencil = TRUE;
             pp.AutoDepthStencilFormat = D3DFMT_D16;
-            pp.PresentationInterval = D3DPRESENT_INTERVAL_DEFAULT as u32;
+            pp.MultiSampleType = D3DMULTISAMPLE_TYPE(self.display.samples as i32);
+            pp.PresentationInterval = if self.display.vsync { D3DPRESENT_INTERVAL_DEFAULT }
+                else { D3DPRESENT_INTERVAL_IMMEDIATE } as u32;
 
             device
                 .Reset(&mut pp)
@@ -995,9 +1018,12 @@ impl Renderer {
             // фильтрация применяется и к атласу пламени, и к текстурам мира.
             // HUD/курсор задают только render/texture stage states, поэтому
             // фильтрация их не ломает.
-            device
-                .SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR.0 as u32)
-                .ok();
+            let anisotropic = self.display.anisotropy > 1
+                && device.SetSamplerState(0, D3DSAMP_MAXANISOTROPY, self.display.anisotropy).is_ok()
+                && device.SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_ANISOTROPIC.0 as u32).is_ok();
+            if !anisotropic {
+                device.SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR.0 as u32).ok();
+            }
             device
                 .SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR.0 as u32)
                 .ok();
@@ -1587,6 +1613,17 @@ impl Renderer {
             rt.GetDesc(&mut desc)
                 .map_err(|e| format!("RT GetDesc: {e}"))?;
             let (w, h) = (desc.Width, desc.Height);
+
+            // GetRenderTargetData не принимает мультисэмплированный буфер.
+            let rt = if desc.MultiSampleType.0 != 0 {
+                let mut resolved = None;
+                device.CreateRenderTarget(w, h, desc.Format, D3DMULTISAMPLE_TYPE(0), 0,
+                    false, &mut resolved, std::ptr::null_mut()).map_err(|e| e.to_string())?;
+                let surface = resolved.ok_or("MSAA resolve failed")?;
+                device.StretchRect(&rt, std::ptr::null(), &surface, std::ptr::null(), D3DTEXF_NONE)
+                    .map_err(|e| e.to_string())?;
+                surface
+            } else { rt };
 
             // Поверхность должна СОВПАДАТЬ по формату с рендер-таргетом
             let mut surface_out: Option<IDirect3DSurface9> = None;

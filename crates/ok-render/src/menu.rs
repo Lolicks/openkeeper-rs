@@ -296,10 +296,91 @@ enum LevelOutcome {
     None,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DisplaySettings {
+    pub resolution: Option<(u32, u32)>,
+    pub fullscreen: bool,
+    pub vsync: bool,
+    pub samples: u32,
+    pub anisotropy: u32,
+}
+
+impl Default for DisplaySettings {
+    fn default() -> Self {
+        Self { resolution: None, fullscreen: false, vsync: true, samples: 0, anisotropy: 1 }
+    }
+}
+
+impl DisplaySettings {
+    pub const CONTROLS: [&'static str; 5] =
+        ["resolution", "fullscreen", "verticalSync", "antialiasing", "anisotropicFiltering"];
+
+    fn from_properties(progress: &CampaignProgress, boolean: impl Fn(&str, bool) -> bool) -> Self {
+        let number = |key| progress.get(key).and_then(|s| s.parse::<u32>().ok());
+        Self {
+            resolution: number("Width").zip(number("Height"))
+                .filter(|&(w, h)| (640..=16384).contains(&w) && (480..=16384).contains(&h)),
+            fullscreen: boolean("Fullscreen", false),
+            vsync: boolean("VSync", true),
+            samples: number("Samples").filter(|v| [2, 4, 8].contains(v)).unwrap_or(0),
+            anisotropy: number("Anisotropy").filter(|v| [2, 4, 8, 16].contains(v)).unwrap_or(1),
+        }
+    }
+
+    pub fn save(self, progress: &mut CampaignProgress) {
+        let (width, height) = self.resolution.unwrap_or_default();
+        for (name, value) in [("Width", width), ("Height", height),
+            ("Samples", self.samples), ("Anisotropy", self.anisotropy)] {
+            progress.set(name, value.to_string());
+        }
+        progress.set("Fullscreen", self.fullscreen.to_string());
+        progress.set("VSync", self.vsync.to_string());
+    }
+
+    pub fn cycle(&mut self, id: &str) {
+        match id {
+            "resolution" => {
+                let modes = [(800, 600), (960, 600), (1024, 768), (1280, 720), (1280, 800),
+                    (1366, 768), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)];
+                self.resolution = match self.resolution {
+                    Some(size) => modes.into_iter().find(|&mode| mode > size),
+                    None => Some(modes[0]),
+                };
+            }
+            "fullscreen" => self.fullscreen = !self.fullscreen,
+            "verticalSync" => self.vsync = !self.vsync,
+            "antialiasing" => self.samples = match self.samples { 0 => 2, 2 => 4, 4 => 8, _ => 0 },
+            "anisotropicFiltering" => self.anisotropy = if self.anisotropy >= 16 { 1 } else { self.anisotropy * 2 },
+            _ => {}
+        }
+    }
+
+    pub fn label(self, id: &str) -> String {
+        match id {
+            "resolution" => self.resolution.map_or_else(|| "Default".into(), |(w,h)| format!("{w} x {h}")),
+            "fullscreen" => if self.fullscreen { "On" } else { "Off" }.into(),
+            "verticalSync" => if self.vsync { "On" } else { "Off" }.into(),
+            "antialiasing" if self.samples > 0 => format!("{}x", self.samples),
+            "anisotropicFiltering" if self.anisotropy > 1 => format!("{}x", self.anisotropy),
+            _ => "Off".into(),
+        }
+    }
+
+    pub fn window(self, title: &str, default: (f64, f64)) -> winit::window::WindowAttributes {
+        let attrs = Window::default_attributes().with_title(title)
+            .with_fullscreen(self.fullscreen.then_some(winit::window::Fullscreen::Borderless(None)));
+        match self.resolution {
+            Some((w,h)) => attrs.with_inner_size(winit::dpi::PhysicalSize::new(w,h)),
+            None => attrs.with_inner_size(winit::dpi::LogicalSize::new(default.0, default.1)),
+        }
+    }
+}
+
 /// Настройки меню, сохраняемые в `openkeeper.properties` теми же ключами,
 /// что и Java `Settings.Setting` (`MasterVolume`, `GameSpeed`, ...).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MenuSettings {
+    pub(crate) display: DisplaySettings,
     pub(crate) master_volume: f32,
     pub(crate) music_volume: f32,
     pub(crate) voice_volume: f32,
@@ -318,6 +399,7 @@ pub(crate) struct MenuSettings {
 impl Default for MenuSettings {
     fn default() -> Self {
         Self {
+            display: DisplaySettings::default(),
             master_volume: 1.0,
             music_volume: 0.5,
             voice_volume: 1.0,
@@ -354,6 +436,7 @@ impl MenuSettings {
             .unwrap_or(fallback)
         };
         Self {
+            display: DisplaySettings::from_properties(progress, boolean),
             master_volume: float(KEY_MASTER_VOLUME, defaults.master_volume),
             music_volume: float(KEY_MUSIC_VOLUME, defaults.music_volume),
             voice_volume: float(KEY_VOICE_VOLUME, defaults.voice_volume),
@@ -371,6 +454,7 @@ impl MenuSettings {
 
     /// Записать настройки в Properties (файл сохраняет вызывающий).
     pub(crate) fn save(&self, progress: &mut CampaignProgress) {
+        self.display.save(progress);
         let mut put = |key: &str, value: String| progress.set(key, value);
         put(KEY_MASTER_VOLUME, self.master_volume.to_string());
         put(KEY_MUSIC_VOLUME, self.music_volume.to_string());
@@ -490,6 +574,7 @@ struct MenuApp {
     progress: CampaignProgress,
     /// Настройки звука/управления из тех же Properties.
     settings: MenuSettings,
+    pending_display: DisplaySettings,
     /// Ползунок, который сейчас тянут мышью.
     dragging_slider: Option<String>,
     /// Прокрутка титров и время прошлого шага.
@@ -623,6 +708,7 @@ impl MenuApp {
             dk2_root,
             assets,
             progress,
+            pending_display: settings.display,
             settings,
             dragging_slider: None,
             credits_scroll: 0.0,
@@ -668,7 +754,7 @@ impl MenuApp {
                 return;
             }
         };
-        match d3d9::Renderer::new(hwnd, size.width.max(1), size.height.max(1)) {
+        match d3d9::Renderer::with_display(hwnd, size.width.max(1), size.height.max(1), self.settings.display) {
             Ok(mut renderer) => {
                 renderer.set_hud_enabled(false);
                 log::warn!("D3D9 адаптер: {}", d3d9::adapter_info());
@@ -1048,6 +1134,13 @@ impl MenuApp {
                 .and_then(|node| node.attrs.get("name"))
                 .map(|name| name.trim().to_string());
             match kind.as_deref() {
+                Some("dropDown") if self.screen == OPTIONS_GRAPHICS => {
+                    self.pending_display.cycle(&action);
+                    if let Some(screen) = self.doc.screen(OPTIONS_GRAPHICS) {
+                        screen.set_drop_down_value(&action, &self.pending_display.label(&action));
+                    }
+                    return;
+                }
                 Some("horizontalSlider") => {
                     self.dragging_slider = Some(action);
                     self.drag_slider_to(position.x as f32);
@@ -1150,7 +1243,12 @@ impl MenuApp {
                 return;
             }
             "applyGraphicsSettings()" => {
-                // Звук/управление портированы; графику пока не применяем.
+                if let Some(screen) = self.doc.screen(OPTIONS_GRAPHICS) {
+                    self.pending_display.fullscreen = screen.is_checked("fullscreen");
+                    self.pending_display.vsync = screen.is_checked("verticalSync");
+                    self.settings.display = self.pending_display;
+                    self.save_settings();
+                }
                 self.show_screen(OPTIONS_MAIN);
                 return;
             }
@@ -1361,6 +1459,16 @@ impl MenuApp {
         match screen {
             SKIRMISH_LOBBY_SCREEN | SKIRMISH_MAP_SCREEN if self.lobby.is_some() => {
                 self.refresh_lobby()
+            }
+            OPTIONS_GRAPHICS => {
+                self.pending_display = self.settings.display;
+                if let Some(page) = self.doc.screen(OPTIONS_GRAPHICS) {
+                    for key in ["resolution", "antialiasing", "anisotropicFiltering"] {
+                        page.set_drop_down_value(key, &self.pending_display.label(key));
+                    }
+                    page.set_checked("fullscreen", self.pending_display.fullscreen);
+                    page.set_checked("verticalSync", self.pending_display.vsync);
+                }
             }
             OPTIONS_SOUND => self.apply_settings_to_sound_screen(),
             OPTIONS_CONTROL => self.apply_settings_to_control_screen(),
@@ -1752,6 +1860,14 @@ impl MenuApp {
     /// Игра завершилась: показать окно меню и экран итога.
     fn finish_game(&mut self, mut game: PendingGame) {
         let _ = game.child.wait();
+        // Пауза дочерней игры пишет тот же файл, что и меню.
+        if let Ok(latest) = CampaignProgress::load(self.progress.path()) {
+            self.progress = latest;
+            self.settings = MenuSettings::load(&self.progress);
+            if let Some(audio) = &self.audio {
+                audio.set_volumes(self.settings.volumes());
+            }
+        }
         if let Some(window) = &self.window {
             window.set_visible(true);
             window.focus_window();
@@ -1825,7 +1941,7 @@ impl MenuApp {
     }
 
     fn collect_secret(progress: &mut CampaignProgress, level: &CampaignLevel, path: &Path) {
-        let mut next = progress.clone();
+        let Ok(mut next) = CampaignProgress::load(progress.path()) else { return };
         if next.discover_secret_level(level) {
             if let Err(error) = next.save() {
                 log::error!("меню: сохранить секрет: {error}");
@@ -2039,9 +2155,7 @@ impl ApplicationHandler for MenuApp {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
-            .with_title("OpenKeeper-rs — меню")
-            .with_inner_size(winit::dpi::LogicalSize::new(1024.0, 768.0));
+        let attrs = self.settings.display.window("OpenKeeper-rs — меню", (1024.0, 768.0));
         match event_loop.create_window(attrs) {
             Ok(window) => {
                 // `MainMenuState`: системный курсор виден всегда; при
@@ -3228,6 +3342,8 @@ mod tests {
         let path = temp_properties("round-trip");
         let mut progress = CampaignProgress::new(&path);
         let settings = MenuSettings {
+            display: DisplaySettings { resolution: Some((1280, 720)), fullscreen: true,
+                vsync: false, samples: 4, anisotropy: 8 },
             master_volume: 0.25,
             music_volume: 0.5,
             voice_volume: 0.75,

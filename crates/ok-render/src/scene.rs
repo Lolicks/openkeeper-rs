@@ -780,6 +780,7 @@ struct App {
     /// Настройки пользователя: страница звука меню паузы читает их и
     /// пишет через `applySound` (`PauseMenuSettings`).
     menu_settings: crate::menu::MenuSettings,
+    pending_display: crate::menu::DisplaySettings,
     /// `Setting.MAP`: клавиша полной карты (по умолчанию M).
     settings_map_key: KeyCode,
     /// Время прошлого кадра (нужно пересборке сцены без аргумента `dt`).
@@ -5570,7 +5571,10 @@ impl App {
                     PauseMenuPage::Game => PauseMenu::game(),
                     PauseMenuPage::Load => PauseMenu::load(),
                     PauseMenuPage::Save => PauseMenu::save(),
-                    PauseMenuPage::Graphics => PauseMenu::graphics(),
+                    PauseMenuPage::Graphics => {
+                        self.pending_display = self.menu_settings.display;
+                        PauseMenu::graphics()
+                    }
                     PauseMenuPage::Sound => PauseMenu::sound(&self.menu_settings),
                     PauseMenuPage::Controls => PauseMenu::controls(),
                     PauseMenuPage::Cameras => PauseMenu::cameras(),
@@ -5604,11 +5608,15 @@ impl App {
             }
             PauseMenuAction::ApplySound => self.apply_pause_sound_settings(),
             PauseMenuAction::ApplyGraphics => {
-                // `PauseMenuSettings.applyGraphics` Java пишет настройки
-                // окна (разрешение, сглаживание), которые в порте не
-                // редактируются; Java тоже предупреждает, что смена
-                // режима дисплея действует после перезапуска.
-                log::info!("меню паузы: настройки графики не редактируются");
+                let mut progress = crate::menu::load_progress();
+                self.pending_display.save(&mut progress);
+                match progress.save() {
+                    Ok(()) => {
+                        self.menu_settings.display = self.pending_display;
+                        self.pause_menu = PauseMenu::game();
+                    }
+                    Err(error) => log::error!("меню паузы: сохранить графику: {error}"),
+                }
             }
         }
     }
@@ -5722,6 +5730,26 @@ impl App {
             });
             label_y += 20.0;
         }
+        if self.pause_menu.page == PauseMenuPage::Graphics {
+            let names = ["Window size", "Fullscreen", "Vertical sync", "Antialiasing", "Anisotropic filtering"];
+            for (index, id) in crate::menu::DisplaySettings::CONTROLS.iter().enumerate() {
+                let rect = [20.0, 110.0 + index as f32 * 36.0, width / 2.0 - 30.0, 30.0];
+                commands.push(ok_ui::DrawCommand { rect, kind: ok_ui::DrawKind::Solid { color: 0xCC22_2222 } });
+                commands.push(ok_ui::DrawCommand { rect, kind: ok_ui::DrawKind::Text {
+                    text: format!("{}   < {} >", names[index], self.pending_display.label(id)),
+                    font: "Ingame16".into(), size: 16, color: 0xFFFF_D778,
+                    halign: ok_ui::HAlign::Center, valign: ok_ui::VAlign::Center,
+                }});
+            }
+            commands.push(ok_ui::DrawCommand {
+                rect: [20.0, 300.0, width - 40.0, 25.0],
+                kind: ok_ui::DrawKind::Text {
+                    text: "Display changes take effect after restart".into(),
+                    font: "Ingame16".into(), size: 16, color: 0xFFFF_FFFF,
+                    halign: ok_ui::HAlign::Left, valign: ok_ui::VAlign::Center,
+                }
+            });
+        }
         // Строки настроек (`PauseMenuSettings.addSlider`): подпись,
         // дорожка с заполнением и бегунок, справа чекбокс включённости.
         for layout in self.pause_menu_slider_layout(width) {
@@ -5820,6 +5848,14 @@ impl App {
         };
         let size = window.inner_size();
         let (x, y) = (cursor.x as f32, cursor.y as f32);
+        if self.pause_menu.page == PauseMenuPage::Graphics && x >= 20.0
+            && x <= size.width as f32 / 2.0 - 10.0 && y >= 110.0 && (y - 110.0) % 36.0 <= 30.0
+        {
+            if let Some(id) = crate::menu::DisplaySettings::CONTROLS.get(((y - 110.0) / 36.0) as usize) {
+                self.pending_display.cycle(id);
+                return true;
+            }
+        }
         // Строки слайдеров раньше пунктов: клик по дорожке задаёт
         // значение (и начинает драг), по чекбоксу — переключает
         // включённость (Java: drag слайдера, клик чекбокса).
@@ -7803,7 +7839,7 @@ impl App {
                 return;
             }
         };
-        match d3d9::Renderer::new(hwnd, size.width.max(1), size.height.max(1)) {
+        match d3d9::Renderer::with_display(hwnd, size.width.max(1), size.height.max(1), self.menu_settings.display) {
             Ok(r) => {
                 log::warn!("D3D9 адаптер: {}", d3d9::adapter_info());
                 self.renderer = Some(r);
@@ -7844,9 +7880,7 @@ impl ApplicationHandler for App {
                 }
             };
         }
-        let attrs = Window::default_attributes()
-            .with_title("OpenKeeper-rs")
-            .with_inner_size(winit::dpi::LogicalSize::new(960.0, 600.0));
+        let attrs = self.menu_settings.display.window("OpenKeeper-rs", (960.0, 600.0));
         match event_loop.create_window(attrs) {
             Ok(window) => {
                 // Руку рисуем сами; системный курсор Windows скрыт.
@@ -10386,6 +10420,7 @@ pub fn run(
         },
         settings_volumes: settings.volumes(),
         settings_use_cursors: settings.use_cursors,
+        pending_display: settings.display,
         menu_settings: settings,
         settings_map_key: KeyCode::KeyM,
         pressed: HashSet::new(),
