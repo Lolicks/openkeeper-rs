@@ -718,6 +718,7 @@ impl World {
             return TrapPlacementFailure::NotEnoughGold;
         }
         let point = tile_to_point(tile).expect("validated trap tile");
+        self.blueprints.push(super::manufacture::Blueprint::Trap(self.traps.len()));
         self.traps.push(WorldTrap {
             trap_id,
             owner_id: player_id,

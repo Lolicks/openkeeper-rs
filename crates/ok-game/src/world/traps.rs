@@ -155,6 +155,9 @@ impl World {
             // `setArmed`: `Health` и `HealthGain` только у взведённой ловушки.
             let health = if armed { i32::from(definition.health) } else { 0 };
             let health_gain = if armed { i32::from(definition.health_gain) } else { 0 };
+            if blueprint {
+                self.blueprints.push(super::manufacture::Blueprint::Trap(self.traps.len()));
+            }
             self.traps.push(WorldTrap {
                 trap_id: trap.trap_id,
                 owner_id: trap.player_id,

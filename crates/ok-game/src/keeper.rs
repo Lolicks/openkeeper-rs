@@ -226,6 +226,11 @@ impl Keeper {
         self.ai_type
     }
 
+    pub(crate) fn assign_lobby_ai(&mut self, ai_type: AiType) {
+        self.ai = true;
+        self.set_ai_type(ai_type);
+    }
+
     pub fn set_ai_type(&mut self, ai_type: AiType) {
         self.ai_type = ai_type;
     }

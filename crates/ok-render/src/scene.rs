@@ -7905,7 +7905,10 @@ impl ApplicationHandler for App {
                     .as_ref()
                     .map(|p| p.keys().copied().collect())
                     .unwrap_or_default();
-                self.world = ok_game::World::new(&self.kwd, &player_ids);
+                self.world = match std::env::var("OPENKEEPER_OPPONENTS") {
+                    Ok(roster) => ok_game::World::skirmish(&self.kwd, &roster),
+                    Err(_) => ok_game::World::new(&self.kwd, &player_ids),
+                };
                 // Порт `GameClientState`: туман войны включён для локального
                 // игрока с начальным раскрытием уровня.
                 if let Some(world) = &mut self.world {
@@ -9780,6 +9783,15 @@ impl App {
         // `DiscoViewState`: музыка дискотек Казино и приглушение музыки
         // уровня по близости к ним.
         for event in &frame_events {
+            if event.event_type == ok_game::world::GameEventType::SpecialActivated
+                && event.subject_id == i32::from(ok_game::world::SPECIAL_LOCATE_HIDDEN_LAND)
+            {
+                if let Some(path) = std::env::var_os("OPENKEEPER_SECRET") {
+                    if let Err(error) = std::fs::write(path, b"discovered") {
+                        log::error!("Locate Hidden Land: {error}");
+                    }
+                }
+            }
             self.disco_view
                 .handle_event(&self.kwd, self.audio.as_ref(), event);
             // `PlayerMapViewState.onCasinoEvent`: эффекты джекпота (91) и

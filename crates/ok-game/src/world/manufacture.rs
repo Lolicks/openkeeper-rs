@@ -12,11 +12,7 @@
 //! ящик остаётся лежать у верстака нейтральным. Без работающих существ
 //! очки раз в секунду сгорают.
 //!
-//! Порядок чертежей между ловушками и дверями: в Java — по глобальному
-//! `EntityId` (`PlayerManufactureSystem.getBlueprints`); в порте общего
-//! счётчика размещения нет, поэтому списки сливаются сортировкой по
-//! индексу внутри своего списка (стабильно, ловушки перед дверями при
-//! равном индексе) — приближение, см. `next_manufacture_order`.
+//! Общая очередь хранит порядок создания дверей и ловушек, как EntityId в Java.
 
 use std::collections::BTreeMap;
 
@@ -31,6 +27,28 @@ use crate::researchable::ResearchableType;
 use super::hunger::animation_seconds;
 use super::pay::misc_value;
 use super::{World, WorldCreatureId, WorldObjectId};
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Blueprint {
+    Door(super::WorldDoorId),
+    Trap(usize),
+}
+
+impl Blueprint {
+    fn item(self, world: &World) -> Option<(u8, ResearchableType, i16)> {
+        match self {
+            Self::Trap(index) => {
+                let trap = world.traps.get(index)?;
+                (trap.blueprint && !trap.removed)
+                    .then_some((trap.owner_id, ResearchableType::Trap, i16::from(trap.trap_id)))
+            }
+            Self::Door(id) => {
+                let door = world.door(id)?;
+                door.blueprint.then_some((door.owner_id, ResearchableType::Door, i16::from(door.door_id)))
+            }
+        }
+    }
+}
 
 /// `WorkshopController` — комната мастерской (id 10).
 pub(super) const WORKSHOP_ROOM_ID: u8 = 10;
@@ -168,6 +186,9 @@ impl World {
     /// Порт `PlayerManufactureSystem.processTick`: заказы по чертежам
     /// и ящикам, сгорание очков без работающих раз в секунду.
     pub(super) fn tick_manufacture(&mut self, kwd: &KwdFile, tpf: f32) {
+        let mut queue = std::mem::take(&mut self.blueprints);
+        queue.retain(|entry| entry.item(self).is_some());
+        self.blueprints = queue;
         let loss = misc_value(kwd, MiscType::ManufacturePointLossWhileNoWorkersPerSecond) as i32;
         let mut players: Vec<u8> = self.players.iter().copied().collect();
         players.sort_unstable();
@@ -199,30 +220,10 @@ impl World {
 
     /// Следующий заказ хранителя (`PlayerManufactureSystem.updateOrders`).
     fn next_manufacture_order(&self, kwd: &KwdFile, player_id: u8) -> Option<ManufactureOrder> {
-        // `PlayerManufactureSystem.getBlueprints`: ловушки и двери — один
-        // список по порядку размещения (в Java — сортировка по EntityId).
-        // В порте общего счётчика нет: стабильная сортировка по индексу
-        // внутри своего списка сливает списки приближённо (при равном
-        // индексе ловушка раньше двери, как порядок вставки ниже).
-        let mut blueprints: Vec<(usize, ResearchableType, i16)> = Vec::new();
-        for (index, trap) in self
-            .traps
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.blueprint && t.owner_id == player_id)
-        {
-            blueprints.push((index, ResearchableType::Trap, i16::from(trap.trap_id)));
-        }
-        for (index, (_, door)) in self
-            .door_entries()
-            .filter(|(_, door)| door.blueprint && door.owner_id == player_id)
-            .enumerate()
-        {
-            blueprints.push((index, ResearchableType::Door, i16::from(door.door_id)));
-        }
-        blueprints.sort_by_key(|&(index, _, _)| index);
-        let blueprints: Vec<(ResearchableType, i16)> =
-            blueprints.into_iter().map(|(_, kind, type_id)| (kind, type_id)).collect();
+        let blueprints: Vec<_> = self.blueprints.iter()
+            .filter_map(|entry| entry.item(self))
+            .filter_map(|(owner, kind, id)| (owner == player_id).then_some((kind, id)))
+            .collect();
         let mut crates: BTreeMap<(ResearchableType, i16), i32> = BTreeMap::new();
         for (&room_index, storage) in &self.workshops {
             let Some(room) = self.rooms.get(room_index as usize) else {

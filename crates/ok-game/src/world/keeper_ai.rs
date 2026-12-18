@@ -409,10 +409,13 @@ impl World {
 
     /// Инициализация компьютерных хранителей (`KeeperAiSystem` ctor):
     /// пресеты по типам или атрибуты уровня, стартовая мана.
-    pub(super) fn init_keeper_ai(&mut self, kwd: &KwdFile) {
+    pub(super) fn init_keeper_ai(&mut self, kwd: &KwdFile, skirmish: bool) {
         let level_name = kwd.level.as_ref().map_or("", |level| level.name.as_str());
         let players_ks: Vec<u8> = self.players.iter().copied().collect();
         for player_id in players_ks {
+            if skirmish && i16::from(player_id) == crate::keeper::KEEPER1_ID {
+                continue;
+            }
             let Some(keeper) = self.keeper(player_id) else { continue };
             let from_level = kwd
                 .players
@@ -2787,6 +2790,20 @@ mod tests {
         };
         let world = World::new(&kwd, &[4]).expect("world");
         (kwd, world)
+    }
+
+    #[test]
+    fn skirmish_respects_lobby_selection() {
+        use ok_assets::kwd::catalog::{Player, AiType};
+        let (mut kwd, _) = fixture();
+        kwd.players.as_mut().unwrap().insert(3, Player { player_id: 3, ai: true, ..Player::default() });
+        let game = World::skirmish(&kwd, "4:1").unwrap();
+        assert!(game.keeper(4).unwrap().is_ai());
+        assert_eq!(game.keeper(4).unwrap().ai_type(), AiType::Conqueror);
+        assert!(!game.keeper_ai.contains_key(&3));
+        assert!(game.keeper_ai.contains_key(&4));
+        assert!(!World::skirmish(&kwd, "").unwrap().players.contains(&4));
+        assert!(World::skirmish(&kwd, "3:0").is_none());
     }
 
     #[test]

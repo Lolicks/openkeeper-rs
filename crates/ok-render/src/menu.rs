@@ -1571,18 +1571,10 @@ impl MenuApp {
         }
     }
 
-    /// Запуск уровня из лобби: карта каталога становится `CampaignLevel`
-    /// вида `Level` (брифинг и загрузка те же, что у кампании).
+    /// Схватка сразу запускает карту лобби без кампанийного брифинга.
     fn start_lobby_level(&mut self, map: MapEntry) {
-        log::warn!("меню: лобби стартует {}", map.name);
-        self.lobby = None;
-        // Карта лобби не уровня кампании: `CampaignLevel` без номера
-        // разрешается в тот же `Data/editor/maps/<file>.kwd`, что выбрало лобби.
-        self.select_campaign(CampaignLevel::with_variation(
-            LevelType::Level,
-            0,
-            map.file,
-        ));
+        self.pending = Some(CampaignLevel::with_variation(LevelType::Skirmish, 0, map.file));
+        self.begin_pending_level();
     }
 
     /// Выбрать уровень и показать его брифинг (`showBriefing`), не запуская
@@ -1615,18 +1607,6 @@ impl MenuApp {
             return;
         };
         log::warn!("меню: старт {}", level.file_name());
-        // `SpecialListenerImpl.onSpecialActivated` (Locate Hidden Land)
-        // сохраняет открытый секрет в прогрессе кампании сразу. Событие
-        // спецпредмета дочерней игры сюда не доставляется, поэтому
-        // проверка идёт по уровню: специальный на уровнях 5/7/10/13
-        // открывает секреты 1..4 (`SecretLevels.discover`).
-        if self.progress.discover_secret_level(&level) {
-            if let Err(error) = self.progress.save() {
-                log::error!("меню: сохранить найденный секрет: {error}");
-            } else {
-                log::warn!("меню: {} открыл секретный уровень", level.file_name());
-            }
-        }
         // `LoadingState`: экран загрузки с картинкой, полосой и именами
         // загружаемого; уровень стартует сразу, прогресс приблизительный.
         self.loading_level = Some(level.clone());
@@ -1664,7 +1644,20 @@ impl MenuApp {
         // Как Java PlayerState.endGame: попытка засчитывается только при
         // победе (см. finish_game), а не при запуске уровня.
         log::warn!("меню: игра {} ({})", level.file_name(), path.display());
-        match std::process::Command::new(&exe)
+        let mut command = std::process::Command::new(&exe);
+        command.env_remove("OPENKEEPER_OPPONENTS").env_remove("OPENKEEPER_SECRET");
+        if level.kind == LevelType::Skirmish {
+            let Some(lobby) = self.lobby.take() else {
+                self.show_screen("start");
+                return;
+            };
+            command.env("OPENKEEPER_OPPONENTS", lobby.opponents());
+        } else if CampaignProgress::located_secret_level(&level).is_some() {
+            let secret = result_path.with_extension("secret");
+            let _ = std::fs::remove_file(&secret);
+            command.env("OPENKEEPER_SECRET", secret);
+        }
+        match command
             .arg("--dk2")
             .arg(&self.dk2_root)
             .arg("render")
@@ -1726,6 +1719,14 @@ impl MenuApp {
 
     /// Опрос дочерней игры; вызывается из `about_to_wait` каждый тик.
     fn poll_game(&mut self) {
+        if let Some(game) = &self.game {
+            if CampaignProgress::located_secret_level(&game.level).is_some() {
+                let path = game.result_path.with_extension("secret");
+                if path.is_file() {
+                    Self::collect_secret(&mut self.progress, &game.level, &path);
+                }
+            }
+        }
         let poll = self.game.as_mut().map(|game| game.child.try_wait());
         match poll {
             None | Some(Ok(None)) => {}
@@ -1756,12 +1757,22 @@ impl MenuApp {
             window.focus_window();
             window.request_redraw();
         }
+        // Предмет мог быть взят между последним опросом и завершением процесса.
+        let secret = game.result_path.with_extension("secret");
+        if secret.is_file() {
+            Self::collect_secret(&mut self.progress, &game.level, &secret);
+        }
         let outcome = read_level_outcome(&game.result_path);
         let _ = std::fs::remove_file(&game.result_path);
         let _ = std::fs::remove_file(&game.progress_path);
         match outcome {
             LevelOutcome::Won => {
                 self.debrief_level = Some(game.level.clone());
+                if game.level.kind == LevelType::Skirmish {
+                    self.start_ambient();
+                    self.show_debriefing(true);
+                    return;
+                }
                 // Java PlayerState.endGame (только победа): увеличить
                 // попытки, отметить COMPLETED, LEVEL_NUMBER = level + 1 и
                 // сохранить настройки. Поражение прогресс не меняет.
@@ -1811,6 +1822,18 @@ impl MenuApp {
                 self.show_screen("start");
             }
         }
+    }
+
+    fn collect_secret(progress: &mut CampaignProgress, level: &CampaignLevel, path: &Path) {
+        let mut next = progress.clone();
+        if next.discover_secret_level(level) {
+            if let Err(error) = next.save() {
+                log::error!("меню: сохранить секрет: {error}");
+                return;
+            }
+            *progress = next;
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     /// Дебрифинг с итогом (`fillDebriefingScreen`) или `start`, если его нет.
@@ -2434,6 +2457,7 @@ fn load_briefing_bundle(
         LevelType::Level => "LEVEL",
         LevelType::Secret => "LEVELS",
         LevelType::MPD => "LEVELMPD",
+        LevelType::Skirmish => "",
     };
     let fallback = format!(
         "{prefix}{}{}_BRIEFING",

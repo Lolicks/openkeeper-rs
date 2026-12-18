@@ -32,7 +32,7 @@ const SPECIAL_RECEIVE_IMPS: u8 = 124;
 const SPECIAL_MAKE_HAPPY: u8 = 125;
 const SPECIAL_MAKE_UNHAPPY: u8 = 126;
 const SPECIAL_HEAL_ALL: u8 = 128;
-const SPECIAL_LOCATE_HIDDEN_LAND: u8 = 129;
+pub const SPECIAL_LOCATE_HIDDEN_LAND: u8 = 129;
 const RECEIVE_IMPS_LEVEL: u8 = 5;
 const MAX_CREATURE_LEVEL: u8 = 10;
 
@@ -176,9 +176,8 @@ impl World {
                     }
                 }
             }
-            SPECIAL_LOCATE_HIDDEN_LAND => {
-                // Слушателей в порту нет; событие SPECIAL_ACTIVATED уже летит.
-            }
+            // GameEventType::SpecialActivated передаётся меню через сцену.
+            SPECIAL_LOCATE_HIDDEN_LAND => {}
             _ => return false,
         }
         true

@@ -36,6 +36,7 @@ pub enum LevelType {
     Level,
     Secret,
     MPD,
+    Skirmish,
 }
 
 impl LevelType {
@@ -45,6 +46,7 @@ impl LevelType {
             LevelType::Level => "Level",
             LevelType::Secret => "Secret",
             LevelType::MPD => "MPD",
+            LevelType::Skirmish => "",
         }
     }
 }
@@ -135,6 +137,9 @@ impl MapEntry {
     fn load(path: &Path) -> Option<Self> {
         let kwd = KwdFile::load(path).ok()?;
         let level = kwd.level.as_ref()?;
+        if level.lvl_flags & 0x0800 == 0 { // GameLevel.LevFlag.IS_SKIRMISH_LEVEL
+            return None;
+        }
         let map = kwd.map.as_ref()?;
         Some(Self {
             file: path.file_stem()?.to_string_lossy().into_owned(),
@@ -336,6 +341,7 @@ impl LocalLobby {
     /// `removePlayer(ClientInfo)`.
     pub fn remove_player(&mut self, client_id: u32) {
         self.players.retain(|player| player.client_id != client_id);
+        self.compact_players();
     }
 
     /// `setMap(IKwdMap)`: карта и число слотов из её заголовка; лишние
@@ -348,22 +354,29 @@ impl LocalLobby {
 
     /// Даже случайная карта выбирается из списка (`selectRandomMap`).
     pub fn select_random_map(&mut self) {
-        if self.maps.is_empty() {
-            self.map = None;
+        use std::hash::BuildHasher;
+        let current = self.map.as_ref().and_then(|map|
+            self.maps.iter().position(|candidate| candidate.file == map.file));
+        let choices = self.maps.len() - usize::from(current.is_some());
+        if choices == 0 {
+            if let Some(map) = self.maps.first().cloned() {
+                self.set_map(map);
+            }
             return;
         }
-        if self.maps.len() == 1 {
-            self.map = self.maps.first().cloned();
-            return;
+        let random = std::collections::hash_map::RandomState::new();
+        let mut index = (random.hash_one(()) % choices as u64) as usize;
+        if current.is_some_and(|skip| index >= skip) {
+            index += 1;
         }
-        // `FastMath.nextRandomInt` в Java: любой слот, кроме текущего.
-        let start = self
-            .map
-            .as_ref()
-            .and_then(|map| self.maps.iter().position(|candidate| candidate == map))
-            .unwrap_or(0);
-        let next = (start + 1) % self.maps.len();
-        self.map = self.maps.get(next).cloned();
+        self.select_map(index);
+    }
+
+    /// Только ИИ. Номер локального игрока всегда KEEPER1_ID.
+    pub fn opponents(&self) -> String {
+        self.players.iter().filter(|p| p.ai)
+            .map(|p| format!("{}:{}", p.keeper_id, p.ai_type.index()))
+            .collect::<Vec<_>>().join(",")
     }
 
     /// `setMap(index)` из таблицы карт (`mapSelected`).
@@ -424,6 +437,7 @@ impl LocalLobby {
                     kicked += 1;
                 }
             }
+            remove.sort_unstable_by(|a, b| b.cmp(a));
             for index in remove {
                 self.players.remove(index);
             }
@@ -655,7 +669,7 @@ impl CampaignProgress {
         let key = match level.kind {
             LevelType::Level => format!("LEVEL_STATUS{}", level.setting_suffix()),
             LevelType::MPD => format!("MPD_LEVEL_STATUS{}{}", level.level, level.variation()),
-            LevelType::Secret => return LevelStatus::NotCompleted,
+            LevelType::Secret | LevelType::Skirmish => return LevelStatus::NotCompleted,
         };
         self.get(&key)
             .and_then(LevelStatus::parse)
@@ -681,7 +695,7 @@ impl CampaignProgress {
                 // асимметрично чтению, см. `level_status`.
                 self.set(format!("MPD_LEVEL_STATUS{}", level.level), status.as_str());
             }
-            LevelType::Secret => {}
+            LevelType::Secret | LevelType::Skirmish => {}
         }
     }
 
@@ -719,6 +733,9 @@ impl CampaignProgress {
     /// (`SecretLevels.LOCATED_SECRET_LEVELS`: специальные на уровнях 5, 7,
     /// 10 и 13 открывают секреты 1..4).
     pub fn located_secret_level(level: &CampaignLevel) -> Option<CampaignLevel> {
+        if level.kind != LevelType::Level {
+            return None;
+        }
         let secret = match level.level {
             5 => 1,
             7 => 2,
@@ -1253,6 +1270,22 @@ mod tests {
             width: 32,
             height: 32,
         }
+    }
+
+    #[test]
+    fn skirmish_keeps_filename_and_compacts_random_map_slots() {
+        let level = CampaignLevel::with_variation(LevelType::Skirmish, 0, "Alcatraz");
+        assert_eq!(level.file_name(), "Alcatraz");
+        assert!(CampaignProgress::located_secret_level(&CampaignLevel::new(LevelType::MPD, 5)).is_none());
+        let mut lobby = LocalLobby::new(vec![test_map("A", 3), test_map("B", 2)]);
+        lobby.set_map(test_map("A", 3));
+        lobby.add_player(true, None);
+        lobby.change_ai(1);
+        assert_eq!(lobby.opponents(), "4:1,5:0");
+        lobby.select_random_map();
+        assert_eq!(lobby.map.as_ref().unwrap().file, "B");
+        assert_eq!(lobby.opponents(), "4:1");
+        assert_eq!(lobby.max_players, 2);
     }
 
     /// `LocalLobby`: человек и ИИ, сжатие слотов под карту, готовность.

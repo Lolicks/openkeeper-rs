@@ -257,6 +257,9 @@ impl World {
             return None;
         }
         let id = WorldDoorId(self.doors.entries.len());
+        if blueprint {
+            self.blueprints.push(super::manufacture::Blueprint::Door(id));
+        }
         self.doors.entries.push(Some(door));
         self.doors.by_tile.entry(point).or_default().push(id);
         Some(id)

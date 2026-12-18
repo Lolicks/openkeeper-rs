@@ -84,6 +84,7 @@ mod mana;
 mod map_info;
 mod traps;
 pub use traps::WorldTrap;
+pub use specials::SPECIAL_LOCATE_HIDDEN_LAND;
 mod shots;
 pub use shots::{ShotSource, WorldShot};
 mod mood;
@@ -976,6 +977,7 @@ pub struct World {
     gold_work: HashMap<WorldCreatureId, dig_work::GoldWork>,
     /// Загруженные ловушки (`TrapsController`) в порядке `Thing.Trap`.
     traps: Vec<traps::WorldTrap>,
+    blueprints: Vec<manufacture::Blueprint>,
     /// `triggerId` из `Thing.Object` по стабильному id объекта.
     object_trigger_ids: BTreeMap<WorldObjectId, u16>,
     /// `triggerId` из `Thing.Door`; порядок — порядок `Thing.Door` в KWD.
@@ -1127,6 +1129,29 @@ const MAX_CREATURE_LEVEL: u8 = 10;
 impl World {
     /// Порт `new MapData(kwdFile, entityData, players)` + `loadRooms()`.
     pub fn new(kwd: &KwdFile, player_ids: &[u8]) -> Option<World> {
+        Self::create(kwd, player_ids, None)
+    }
+
+    /// Слоты лобби заменяют игроков карты. Добро и нейтральные остаются.
+    pub fn skirmish(kwd: &KwdFile, opponents: &str) -> Option<World> {
+        let local = crate::keeper::KEEPER1_ID as u8;
+        let mut ids: Vec<_> = kwd.players.as_ref()?.keys().copied().filter(|id| *id < local).collect();
+        ids.push(local);
+        let mut ai = Vec::new();
+        for entry in opponents.split_terminator(',') {
+            let (id, kind) = entry.split_once(':')?;
+            let id = id.parse::<u8>().ok()?;
+            if id <= local || ids.contains(&id) || !kwd.players.as_ref()?.contains_key(&id) {
+                return None;
+            }
+            ids.push(id);
+            ai.push((id, ok_assets::kwd::catalog::AiType::from_value(kind.parse().ok()?)?));
+        }
+        Self::create(kwd, &ids, Some(&ai))
+    }
+
+    fn create(kwd: &KwdFile, player_ids: &[u8],
+        opponents: Option<&[(u8, ok_assets::kwd::catalog::AiType)]>) -> Option<World> {
         let map = kwd.map.as_ref()?;
         let width = map.width as u16;
         let height = map.height as u16;
@@ -1234,6 +1259,7 @@ impl World {
             treasuries: treasury::Treasuries::default(),
             gold_work: HashMap::new(),
             traps: Vec::new(),
+            blueprints: Vec::new(),
             object_trigger_ids: BTreeMap::new(),
             door_trigger_ids: Vec::new(),
             action_points: Vec::new(),
@@ -1340,7 +1366,12 @@ impl World {
         world.init_mana(kwd);
         // KeeperAiSystem создаётся после загрузки мира (пресеты и
         // стартовая мана компьютерных хранителей).
-        world.init_keeper_ai(kwd);
+        if let Some(roster) = opponents {
+            for &(id, kind) in roster {
+                world.keeper_mut(id)?.assign_lobby_ai(kind);
+            }
+        }
+        world.init_keeper_ai(kwd, opponents.is_some());
 
         Some(world)
     }
