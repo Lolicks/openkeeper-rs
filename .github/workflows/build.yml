@@ -1,8 +1,9 @@
 name: build
 
-# Проверки запускаются вручную, когда блок порта закрыт целиком (gh workflow run build.yml), и для релиза
+# Проверяем ci/* при push, сохраняем ручной запуск и релизные теги.
 on:
   push:
+    branches: ["ci/**"]
     tags: ["v*"]
   workflow_dispatch:
 
