@@ -240,9 +240,7 @@ impl PauseMenu {
 
     /// `buildSoundPage`: громкости каналов и чекбоксы включённости —
     /// порядок и подписи Java `PauseMenuSettings.buildSound`; начальные
-    /// значения — настройки пользователя. Выпадающий список
-    /// `audioOutputMode` в порте не переносился: режим вывода звука
-    /// не выбирается.
+    /// значения — настройки пользователя. Режим вывода обрабатывает сцена.
     pub(crate) fn sound(settings: &crate::menu::MenuSettings) -> Self {
         let mut menu = Self::page(PauseMenuPage::Sound);
         menu.slider_rows = vec![

@@ -781,6 +781,7 @@ struct App {
     /// пишет через `applySound` (`PauseMenuSettings`).
     menu_settings: crate::menu::MenuSettings,
     pending_display: crate::menu::DisplaySettings,
+    pending_output: ok_audio::mixer::OutputMode,
     /// `Setting.MAP`: клавиша полной карты (по умолчанию M).
     settings_map_key: KeyCode,
     /// Время прошлого кадра (нужно пересборке сцены без аргумента `dt`).
@@ -5575,7 +5576,10 @@ impl App {
                         self.pending_display = self.menu_settings.display;
                         PauseMenu::graphics()
                     }
-                    PauseMenuPage::Sound => PauseMenu::sound(&self.menu_settings),
+                    PauseMenuPage::Sound => {
+                        self.pending_output = self.menu_settings.output;
+                        PauseMenu::sound(&self.menu_settings)
+                    }
                     PauseMenuPage::Controls => PauseMenu::controls(),
                     PauseMenuPage::Cameras => PauseMenu::cameras(),
                     PauseMenuPage::Quit => PauseMenu::quit(
@@ -5625,6 +5629,7 @@ impl App {
     /// настройки пользователя, properties-файл и микшер сразу: громкость
     /// слышна без выхода из меню и переживает перезапуск уровня.
     fn apply_pause_sound_settings(&mut self) {
+        self.menu_settings.output = self.pending_output;
         crate::pause_menu::apply_sound_page(&self.pause_menu, &mut self.menu_settings);
         let mut progress = crate::menu::load_progress();
         self.menu_settings.save(&mut progress);
@@ -5633,6 +5638,7 @@ impl App {
         }
         self.settings_volumes = self.menu_settings.volumes();
         if let Some(audio) = &self.audio {
+            audio.set_output_mode(self.menu_settings.output);
             audio.set_volumes(self.settings_volumes);
         }
     }
@@ -5729,6 +5735,15 @@ impl App {
                 },
             });
             label_y += 20.0;
+        }
+        if self.pause_menu.page == PauseMenuPage::Sound {
+            let rect = [20.0, 260.0, width / 2.0 - 30.0, 30.0];
+            commands.push(ok_ui::DrawCommand { rect, kind: ok_ui::DrawKind::Solid { color: 0xCC22_2222 } });
+            commands.push(ok_ui::DrawCommand { rect, kind: ok_ui::DrawKind::Text {
+                text: format!("Spatial audio   < {} >", self.pending_output.label()),
+                font: "Ingame16".into(), size: 16, color: 0xFFFF_D778,
+                halign: ok_ui::HAlign::Center, valign: ok_ui::VAlign::Center,
+            }});
         }
         if self.pause_menu.page == PauseMenuPage::Graphics {
             let names = ["Window size", "Fullscreen", "Vertical sync", "Antialiasing", "Anisotropic filtering"];
@@ -5848,6 +5863,12 @@ impl App {
         };
         let size = window.inner_size();
         let (x, y) = (cursor.x as f32, cursor.y as f32);
+        if self.pause_menu.page == PauseMenuPage::Sound && x >= 20.0
+            && x <= size.width as f32 / 2.0 - 10.0 && (260.0..=290.0).contains(&y)
+        {
+            self.pending_output = self.pending_output.cycle();
+            return true;
+        }
         if self.pause_menu.page == PauseMenuPage::Graphics && x >= 20.0
             && x <= size.width as f32 / 2.0 - 10.0 && y >= 110.0 && (y - 110.0) % 36.0 <= 30.0
         {
@@ -7871,6 +7892,7 @@ impl ApplicationHandler for App {
         if self.audio.is_none() {
             self.audio = match AudioEngine::new(&self.dk2_root) {
                 Ok(audio) => {
+                    audio.set_output_mode(self.menu_settings.output);
                     audio.set_paused(false);
                     Some(audio)
                 }
@@ -10420,6 +10442,7 @@ pub fn run(
         },
         settings_volumes: settings.volumes(),
         settings_use_cursors: settings.use_cursors,
+        pending_output: settings.output,
         pending_display: settings.display,
         menu_settings: settings,
         settings_map_key: KeyCode::KeyM,

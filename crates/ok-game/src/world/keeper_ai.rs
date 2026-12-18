@@ -2796,13 +2796,18 @@ mod tests {
     fn skirmish_respects_lobby_selection() {
         use ok_assets::kwd::catalog::{Player, AiType};
         let (mut kwd, _) = fixture();
+        // Невыбранный игрок теряет землю. В тестовом каталоге порода имеет id 3.
+        kwd.terrain_tiles.as_mut().unwrap().get_mut(&1).unwrap().destroyed_type_terrain_id = 3;
         kwd.players.as_mut().unwrap().insert(3, Player { player_id: 3, ai: true, ..Player::default() });
         let game = World::skirmish(&kwd, "4:1").unwrap();
         assert!(game.keeper(4).unwrap().is_ai());
         assert_eq!(game.keeper(4).unwrap().ai_type(), AiType::Conqueror);
         assert!(!game.keeper_ai.contains_key(&3));
         assert!(game.keeper_ai.contains_key(&4));
-        assert!(!World::skirmish(&kwd, "").unwrap().players.contains(&4));
+        let solo = World::skirmish(&kwd, "").unwrap();
+        assert!(!solo.players.contains(&4));
+        assert_eq!(solo.tile(0, 0).unwrap().terrain_id, 3);
+        assert_eq!(game.tile(0, 0).unwrap().terrain_id, 1);
         assert!(World::skirmish(&kwd, "3:0").is_none());
     }
 

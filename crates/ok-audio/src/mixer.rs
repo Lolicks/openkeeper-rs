@@ -202,13 +202,84 @@ impl Voice {
     }
 }
 
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub enum OutputMode {
+    #[default]
+    Auto,
+    Headphones,
+    Speakers,
+}
+
+impl OutputMode {
+    pub fn from_setting(value: &str) -> Self {
+        match value {
+            "HEADPHONES" => Self::Headphones,
+            "SPEAKERS" => Self::Speakers,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn setting(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Headphones => "HEADPHONES",
+            Self::Speakers => "SPEAKERS",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Headphones => "Headphones",
+            Self::Speakers => "Speakers",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Auto => Self::Headphones,
+            Self::Headphones => Self::Speakers,
+            Self::Speakers => Self::Auto,
+        }
+    }
+}
+
+/// Аналитическая модель для стереовыхода waveOut. Для дальнего уха
+/// задерживаем сигнал и ослабляем высокие частоты. История принадлежит
+/// голосу, поэтому граница буфера не обрывает задержку.
+#[derive(Default)]
+struct HeadFilter {
+    history: [f32; 32],
+    cursor: usize,
+    low: f32,
+}
+
+impl HeadFilter {
+    fn add(&mut self, stereo: &[f32], acc: &mut [f32], pan: f32) {
+        let side = pan.abs().min(1.0);
+        let delay = (side * SAMPLE_RATE as f32 * 0.00065).round() as usize;
+        let near = usize::from(pan > 0.0);
+        for (src, dst) in stereo.chunks_exact(2).zip(acc.chunks_exact_mut(2)) {
+            let sample = (src[0] + src[1]) * 0.5;
+            self.history[self.cursor] = sample;
+            let delayed = self.history[(self.cursor + 32 - delay) % 32];
+            self.cursor = (self.cursor + 1) % 32;
+            self.low += 0.35 * (delayed - self.low);
+            dst[near] += sample;
+            dst[1 - near] += (delayed + (self.low - delayed) * side) * (1.0 - side * 0.35);
+        }
+    }
+}
+
 struct Slot {
+    head: HeadFilter,
     generation: u32,
     voice: Option<Voice>,
 }
 
 /// Пул голосов и их сведение.
 pub struct Mixer {
+    output: OutputMode,
     slots: Vec<Slot>,
     volumes: Volumes,
     next_generation: u32,
@@ -217,14 +288,25 @@ pub struct Mixer {
 impl Mixer {
     pub fn new(volumes: Volumes) -> Self {
         Self {
+            output: OutputMode::Auto,
             slots: (0..MAX_VOICES)
                 .map(|_| Slot {
+                    head: HeadFilter::default(),
                     generation: 0,
                     voice: None,
                 })
                 .collect(),
             volumes: volumes.clamped(),
             next_generation: 0,
+        }
+    }
+
+    pub fn set_output_mode(&mut self, output: OutputMode) {
+        if self.output != output {
+            self.output = output;
+            for slot in &mut self.slots {
+                slot.head = HeadFilter::default();
+            }
         }
     }
 
@@ -270,6 +352,7 @@ impl Mixer {
     pub fn set_voice(&mut self, handle: SoundHandle, voice: Voice) -> bool {
         match self.slot_mut(handle) {
             Some(slot) if slot.voice.is_some() => {
+                slot.head = HeadFilter::default();
                 slot.voice = Some(voice);
                 true
             }
@@ -374,14 +457,26 @@ impl Mixer {
             return;
         }
         let mut acc = vec![0.0f32; frames * CHANNELS];
-        let volumes = self.volumes;
+        let mut scratch = Vec::new();
 
         for slot in &mut self.slots {
             let Some(voice) = slot.voice.as_mut() else {
                 continue;
             };
             let gain = volumes.gain(voice.category);
-            if !mix_voice(voice, gain, &mut acc, frames) {
+            let playing = if self.output == OutputMode::Headphones && voice.position.is_some() {
+                scratch.resize(acc.len(), 0.0);
+                scratch.fill(0.0);
+                let pan = std::mem::take(&mut voice.pan);
+                let playing = mix_voice(voice, gain, &mut scratch, frames);
+                voice.pan = pan;
+                slot.head.add(&scratch, &mut acc, pan);
+                playing
+            } else {
+                // У waveOut нет сигнала о типе устройства. Auto оставляет штатное стерео.
+                mix_voice(voice, gain, &mut acc, frames)
+            };
+            if !playing {
                 slot.voice = None;
             }
         }
@@ -586,6 +681,25 @@ mod tests {
 
     fn full_volume() -> Volumes {
         Volumes::new(1.0, 1.0, 1.0, 1.0)
+    }
+
+    #[test]
+    fn headphone_delay_survives_buffer_boundary_and_skips_nonpositional_audio() {
+        let mut mixer = Mixer::new(full_volume());
+        mixer.set_output_mode(OutputMode::Headphones);
+        let mut impulse = vec![0; 128];
+        impulse[..2].fill(10_000);
+        let mut sound = voice(&impulse, SAMPLE_RATE, MixCategory::Sfx);
+        sound.position = Some(Position::new(1.0, 0.0));
+        sound.pan = 1.0;
+        mixer.add(sound).unwrap();
+        assert_eq!(&mixer.mix_frames(16)[..2], &[0, 10_000]);
+        let second = mixer.mix_frames(16);
+        assert!(second[26] > 0 && second[26] < 10_000);
+        let mut music = Mixer::new(full_volume());
+        music.set_output_mode(OutputMode::Headphones);
+        music.add(voice(&[100, 200], SAMPLE_RATE, MixCategory::Music)).unwrap();
+        assert_eq!(music.mix_frames(1), [100, 200]);
     }
 
     #[test]

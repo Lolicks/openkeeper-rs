@@ -380,6 +380,7 @@ impl DisplaySettings {
 /// что и Java `Settings.Setting` (`MasterVolume`, `GameSpeed`, ...).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MenuSettings {
+    pub(crate) output: ok_audio::mixer::OutputMode,
     pub(crate) display: DisplaySettings,
     pub(crate) master_volume: f32,
     pub(crate) music_volume: f32,
@@ -399,6 +400,7 @@ pub(crate) struct MenuSettings {
 impl Default for MenuSettings {
     fn default() -> Self {
         Self {
+            output: Default::default(),
             display: DisplaySettings::default(),
             master_volume: 1.0,
             music_volume: 0.5,
@@ -436,6 +438,7 @@ impl MenuSettings {
             .unwrap_or(fallback)
         };
         Self {
+            output: ok_audio::mixer::OutputMode::from_setting(progress.get("AudioOutputMode").unwrap_or("AUTO")),
             display: DisplaySettings::from_properties(progress, boolean),
             master_volume: float(KEY_MASTER_VOLUME, defaults.master_volume),
             music_volume: float(KEY_MUSIC_VOLUME, defaults.music_volume),
@@ -454,6 +457,7 @@ impl MenuSettings {
 
     /// Записать настройки в Properties (файл сохраняет вызывающий).
     pub(crate) fn save(&self, progress: &mut CampaignProgress) {
+        progress.set("AudioOutputMode", self.output.setting());
         self.display.save(progress);
         let mut put = |key: &str, value: String| progress.set(key, value);
         put(KEY_MASTER_VOLUME, self.master_volume.to_string());
@@ -575,6 +579,7 @@ struct MenuApp {
     /// Настройки звука/управления из тех же Properties.
     settings: MenuSettings,
     pending_display: DisplaySettings,
+    pending_output: ok_audio::mixer::OutputMode,
     /// Ползунок, который сейчас тянут мышью.
     dragging_slider: Option<String>,
     /// Прокрутка титров и время прошлого шага.
@@ -675,6 +680,7 @@ impl MenuApp {
         let audio = match AudioEngine::new(&dk2_root) {
             Ok(audio) => {
                 // Громкости из openkeeper.properties (умолчания как в игре).
+                audio.set_output_mode(settings.output);
                 audio.set_volumes(settings.volumes());
                 Some(audio)
             }
@@ -708,6 +714,7 @@ impl MenuApp {
             dk2_root,
             assets,
             progress,
+            pending_output: settings.output,
             pending_display: settings.display,
             settings,
             dragging_slider: None,
@@ -1134,6 +1141,13 @@ impl MenuApp {
                 .and_then(|node| node.attrs.get("name"))
                 .map(|name| name.trim().to_string());
             match kind.as_deref() {
+                Some("dropDown") if self.screen == OPTIONS_SOUND && action == "audioOutputMode" => {
+                    self.pending_output = self.pending_output.cycle();
+                    if let Some(screen) = self.doc.screen(OPTIONS_SOUND) {
+                        screen.set_drop_down_value(&action, self.pending_output.label());
+                    }
+                    return;
+                }
                 Some("dropDown") if self.screen == OPTIONS_GRAPHICS => {
                     self.pending_display.cycle(&action);
                     if let Some(screen) = self.doc.screen(OPTIONS_GRAPHICS) {
@@ -1470,7 +1484,10 @@ impl MenuApp {
                     page.set_checked("verticalSync", self.pending_display.vsync);
                 }
             }
-            OPTIONS_SOUND => self.apply_settings_to_sound_screen(),
+            OPTIONS_SOUND => {
+                self.pending_output = self.settings.output;
+                self.apply_settings_to_sound_screen();
+            }
             OPTIONS_CONTROL => self.apply_settings_to_control_screen(),
             HISCORES_SCREEN => fill_hiscores(&mut self.doc, &self.dk2_root, &self.assets.texts),
             MOVIES_SCREEN => fill_movies(&mut self.doc, &self.progress, &self.assets.texts),
@@ -1501,6 +1518,7 @@ impl MenuApp {
         screen.set_checked("musicEnabled", self.settings.music_enabled);
         screen.set_checked("voiceEnabled", self.settings.voice_enabled);
         screen.set_checked("sfxEnabled", self.settings.sfx_enabled);
+        screen.set_drop_down_value("audioOutputMode", self.settings.output.label());
     }
 
     /// Показать сохранённые управление/скорость (`setControlSettingsToGUI`).
@@ -1536,7 +1554,9 @@ impl MenuApp {
         self.settings.music_enabled = screen.is_checked("musicEnabled");
         self.settings.voice_enabled = screen.is_checked("voiceEnabled");
         self.settings.sfx_enabled = screen.is_checked("sfxEnabled");
+        self.settings.output = self.pending_output;
         if let Some(audio) = &self.audio {
+            audio.set_output_mode(self.settings.output);
             audio.set_volumes(self.settings.volumes());
         }
         self.save_settings();
@@ -1865,6 +1885,7 @@ impl MenuApp {
             self.progress = latest;
             self.settings = MenuSettings::load(&self.progress);
             if let Some(audio) = &self.audio {
+                audio.set_output_mode(self.settings.output);
                 audio.set_volumes(self.settings.volumes());
             }
         }
@@ -1941,6 +1962,9 @@ impl MenuApp {
     }
 
     fn collect_secret(progress: &mut CampaignProgress, level: &CampaignLevel, path: &Path) {
+        if !path.is_file() {
+            return;
+        }
         let Ok(mut next) = CampaignProgress::load(progress.path()) else { return };
         if next.discover_secret_level(level) {
             if let Err(error) = next.save() {
@@ -3337,6 +3361,31 @@ mod tests {
         assert_eq!(escape_target("start"), None);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn secret_requires_item_and_preserves_child_settings() {
+        use crate::campaign::SecretLevelStatus;
+        let path = temp_properties("hidden-land");
+        let marker = path.with_extension("secret");
+        let _ = std::fs::remove_file(&marker);
+        let mut progress = CampaignProgress::new(&path);
+        progress.save().unwrap();
+        let level = CampaignLevel::new(LevelType::Level, 5);
+        let secret = CampaignLevel::new(LevelType::Secret, 1);
+        MenuApp::collect_secret(&mut progress, &level, &marker);
+        assert_eq!(progress.secret_level_status(&secret), SecretLevelStatus::NotDiscovered);
+        let mut child = CampaignProgress::load(&path).unwrap();
+        child.set("AudioOutputMode", "SPEAKERS");
+        child.save().unwrap();
+        std::fs::write(&marker, b"discovered").unwrap();
+        MenuApp::collect_secret(&mut progress, &level, &marker);
+        let saved = CampaignProgress::load(&path).unwrap();
+        assert_eq!(saved.secret_level_status(&secret), SecretLevelStatus::Discovered);
+        assert_eq!(saved.get("AudioOutputMode"), Some("SPEAKERS"));
+        assert!(!marker.exists());
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn menu_settings_round_trip_through_properties() {
         let path = temp_properties("round-trip");
@@ -3356,6 +3405,7 @@ mod tests {
             mouse_sensitivity: 1.5,
             mouse_invert: true,
             use_cursors: false,
+            output: ok_audio::mixer::OutputMode::Headphones,
         };
         settings.save(&mut progress);
         progress.save().expect("save properties");

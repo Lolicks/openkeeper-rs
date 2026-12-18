@@ -158,6 +158,7 @@ enum Command {
         reply: SyncSender<Option<u32>>,
     },
     SetListener(Position),
+    SetOutputMode(crate::mixer::OutputMode),
     SetVolumes(Volumes),
     SetPaused(bool),
     Shutdown,
@@ -422,6 +423,10 @@ impl AudioEngine {
     /// Двигает слушателя (позиционные громкость и панорама).
     pub fn set_listener(&self, pos: Position) {
         let _ = self.tx.send(Command::SetListener(pos));
+    }
+
+    pub fn set_output_mode(&self, mode: crate::mixer::OutputMode) {
+        let _ = self.tx.send(Command::SetOutputMode(mode));
     }
 
     /// Задаёт громкости каналов; значения ограничиваются 0..1.
@@ -783,6 +788,7 @@ impl EngineState {
                 let _ = reply.send(self.mixer.is_active(handle));
             }
             Command::SetListener(pos) => self.listener = pos,
+            Command::SetOutputMode(mode) => self.mixer.set_output_mode(mode),
             Command::SetVolumes(volumes) => self.mixer.set_volumes(volumes),
             Command::SetPaused(paused) => {
                 if self.paused != paused {
