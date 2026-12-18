@@ -602,13 +602,28 @@ impl Renderer {
         self.hud_enabled = enabled;
     }
 
-    #[allow(clippy::field_reassign_with_default)]
+    pub(crate) fn apply_display(&mut self, display: crate::menu::DisplaySettings) -> Result<(), String> {
+        let previous = self.display;
+        self.display = display;
+        if previous.samples != display.samples || previous.vsync != display.vsync {
+            if let Err(error) = self.reset(self.width, self.height) {
+                self.display = previous;
+                self.reset(self.width, self.height)?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
         let width = width.max(1);
         let height = height.max(1);
         if (width, height) == (self.width, self.height) {
             return Ok(());
-        }
+        self.reset(width, height)
+    }
+
+    #[allow(clippy::field_reassign_with_default)]
+    fn reset(&mut self, width: u32, height: u32) -> Result<(), String> {
         let device = self.device.clone().ok_or("no device")?;
         let d3d = self.d3d.clone();
         unsafe {
@@ -637,7 +652,16 @@ impl Renderer {
             pp.hDeviceWindow = self.hwnd;
             pp.EnableAutoDepthStencil = TRUE;
             pp.AutoDepthStencilFormat = D3DFMT_D16;
-            pp.MultiSampleType = D3DMULTISAMPLE_TYPE(self.display.samples as i32);
+            let samples = D3DMULTISAMPLE_TYPE(self.display.samples as i32);
+            if self.display.samples != 0 && d3d.as_ref().is_some_and(|api|
+                [mode.Format, D3DFMT_D16].into_iter().all(|format|
+                    api.CheckDeviceMultiSampleType(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL,
+                        format, true, samples, std::ptr::null_mut()).is_ok()))
+            {
+                pp.MultiSampleType = samples;
+            } else {
+                self.display.samples = 0;
+            }
             pp.PresentationInterval = if self.display.vsync { D3DPRESENT_INTERVAL_DEFAULT }
                 else { D3DPRESENT_INTERVAL_IMMEDIATE } as u32;
 
@@ -988,6 +1012,9 @@ impl Renderer {
                 .map_err(|e| format!("SetTransform PROJECTION: {e}"))?;
 
             device.SetRenderState(D3DRS_LIGHTING, FALSE.0 as u32).ok();
+            let gamma = u32::from(self.display.gamma);
+            device.SetRenderState(D3DRS_SRGBWRITEENABLE, gamma).ok();
+            device.SetSamplerState(0, D3DSAMP_SRGBTEXTURE, gamma).ok();
             // Cull-режим для мира задаётся на батч по `DOUBLE_SIDED`
             // (`KmfModelLoader.setMaterialFlags`); по умолчанию — без
             // отсечения, чтобы экранные HUD/курсор-квады не пропали.

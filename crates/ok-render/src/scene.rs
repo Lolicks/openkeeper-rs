@@ -5544,6 +5544,15 @@ impl App {
             }
             PauseMenuAction::ApplySound => self.apply_pause_sound_settings(),
             PauseMenuAction::ApplyGraphics => {
+                if let Some(renderer) = &mut self.renderer {
+                    if let Err(error) = renderer.apply_display(self.pending_display) {
+                        log::error!("меню паузы: {error}");
+                        return;
+                    }
+                }
+                if let Some(window) = &self.window {
+                    self.pending_display.apply_window(window, (960.0, 600.0));
+                }
                 let mut progress = crate::menu::load_progress();
                 self.pending_display.save(&mut progress);
                 match progress.save() {
@@ -5678,7 +5687,8 @@ impl App {
             }});
         }
         if self.pause_menu.page == PauseMenuPage::Graphics {
-            let names = ["Window size", "Fullscreen", "Vertical sync", "Antialiasing", "Anisotropic filtering"];
+            let names = ["Resolution", "Fullscreen", "Vertical sync", "Antialiasing",
+                "Anisotropic filtering", "Gamma correction", "Refresh rate"];
             for (index, id) in crate::menu::DisplaySettings::CONTROLS.iter().enumerate() {
                 let rect = [20.0, 110.0 + index as f32 * 36.0, width / 2.0 - 30.0, 30.0];
                 commands.push(ok_ui::DrawCommand { rect, kind: ok_ui::DrawKind::Solid { color: 0xCC22_2222 } });
@@ -5688,14 +5698,6 @@ impl App {
                     halign: ok_ui::HAlign::Center, valign: ok_ui::VAlign::Center,
                 }});
             }
-            commands.push(ok_ui::DrawCommand {
-                rect: [20.0, 300.0, width - 40.0, 25.0],
-                kind: ok_ui::DrawKind::Text {
-                    text: "Display changes take effect after restart".into(),
-                    font: "Ingame16".into(), size: 16, color: 0xFFFF_FFFF,
-                    halign: ok_ui::HAlign::Left, valign: ok_ui::VAlign::Center,
-                }
-            });
         }
         // Строки настроек (`PauseMenuSettings.addSlider`): подпись,
         // дорожка с заполнением и бегунок, справа чекбокс включённости.
@@ -5805,7 +5807,7 @@ impl App {
             && x <= size.width as f32 / 2.0 - 10.0 && y >= 110.0 && (y - 110.0) % 36.0 <= 30.0
         {
             if let Some(id) = crate::menu::DisplaySettings::CONTROLS.get(((y - 110.0) / 36.0) as usize) {
-                self.pending_display.cycle(id);
+                self.pending_display.change(id, Some(window));
                 return true;
             }
         }
@@ -7836,6 +7838,9 @@ impl ApplicationHandler for App {
         let attrs = self.menu_settings.display.window("OpenKeeper-rs", (960.0, 600.0));
         match event_loop.create_window(attrs) {
             Ok(window) => {
+                if self.menu_settings.display.fullscreen {
+                    self.menu_settings.display.apply_window(&window, (960.0, 600.0));
+                }
                 // Руку рисуем сами; системный курсор Windows скрыт.
                 window.set_cursor_visible(false);
                 // Winit не всегда перебивает ShowCursor-счётчик окна: гасим

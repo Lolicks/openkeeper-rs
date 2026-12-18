@@ -303,17 +303,21 @@ pub(crate) struct DisplaySettings {
     pub vsync: bool,
     pub samples: u32,
     pub anisotropy: u32,
+    pub gamma: bool,
+    pub hz: u32,
 }
 
 impl Default for DisplaySettings {
     fn default() -> Self {
-        Self { resolution: None, fullscreen: false, vsync: true, samples: 0, anisotropy: 1 }
+        Self { resolution: None, fullscreen: false, vsync: true, samples: 0, anisotropy: 1,
+            gamma: false, hz: 0 }
     }
 }
 
 impl DisplaySettings {
-    pub const CONTROLS: [&'static str; 5] =
-        ["resolution", "fullscreen", "verticalSync", "antialiasing", "anisotropicFiltering"];
+    pub const CONTROLS: [&'static str; 7] =
+        ["resolution", "fullscreen", "verticalSync", "antialiasing", "anisotropicFiltering",
+         "gammaCorrection", "refreshRate"];
 
     fn from_properties(progress: &CampaignProgress, boolean: impl Fn(&str, bool) -> bool) -> Self {
         let number = |key| progress.get(key).and_then(|s| s.parse::<u32>().ok());
@@ -322,6 +326,8 @@ impl DisplaySettings {
                 .filter(|&(w, h)| (640..=16384).contains(&w) && (480..=16384).contains(&h)),
             fullscreen: boolean("Fullscreen", false),
             vsync: boolean("VSync", true),
+            gamma: boolean("GammaCorrection", false),
+            hz: number("Frequency").unwrap_or(0),
             samples: number("Samples").filter(|v| [2, 4, 8].contains(v)).unwrap_or(0),
             anisotropy: number("Anisotropy").filter(|v| [2, 4, 8, 16].contains(v)).unwrap_or(1),
         }
@@ -335,11 +341,14 @@ impl DisplaySettings {
         }
         progress.set("Fullscreen", self.fullscreen.to_string());
         progress.set("VSync", self.vsync.to_string());
+        progress.set("GammaCorrection", self.gamma.to_string());
+        progress.set("Frequency", self.hz.to_string());
     }
 
     pub fn cycle(&mut self, id: &str) {
         match id {
             "resolution" => {
+                self.hz = 0;
                 let modes = [(800, 600), (960, 600), (1024, 768), (1280, 720), (1280, 800),
                     (1366, 768), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)];
                 self.resolution = match self.resolution {
@@ -349,6 +358,7 @@ impl DisplaySettings {
             }
             "fullscreen" => self.fullscreen = !self.fullscreen,
             "verticalSync" => self.vsync = !self.vsync,
+            "gammaCorrection" => self.gamma = !self.gamma,
             "antialiasing" => self.samples = match self.samples { 0 => 2, 2 => 4, 4 => 8, _ => 0 },
             "anisotropicFiltering" => self.anisotropy = if self.anisotropy >= 16 { 1 } else { self.anisotropy * 2 },
             _ => {}
@@ -360,9 +370,67 @@ impl DisplaySettings {
             "resolution" => self.resolution.map_or_else(|| "Default".into(), |(w,h)| format!("{w} x {h}")),
             "fullscreen" => if self.fullscreen { "On" } else { "Off" }.into(),
             "verticalSync" => if self.vsync { "On" } else { "Off" }.into(),
+            "gammaCorrection" => if self.gamma { "On" } else { "Off" }.into(),
+            "refreshRate" if !self.fullscreen => "Desktop".into(),
+            "refreshRate" if self.hz == 0 => "Auto".into(),
+            "refreshRate" => format!("{} Hz", self.hz),
             "antialiasing" if self.samples > 0 => format!("{}x", self.samples),
             "anisotropicFiltering" if self.anisotropy > 1 => format!("{}x", self.anisotropy),
             _ => "Off".into(),
+        }
+    }
+
+    fn select_rate(&mut self, rates: impl Iterator<Item = u32>) {
+        if self.fullscreen {
+            self.hz = rates.filter(|&rate| rate > self.hz).min().unwrap_or(0);
+        }
+    }
+
+    pub fn change(&mut self, id: &str, window: Option<&Window>) {
+        if let Some(monitor) = window.and_then(Window::current_monitor) {
+            let size = self.resolution.unwrap_or_else(|| monitor.size().into());
+            if id == "refreshRate" {
+                self.select_rate(monitor.video_modes()
+                    .filter(|m| (m.size().width, m.size().height) == size)
+                    .map(|m| (m.refresh_rate_millihertz() + 500) / 1000));
+                return;
+            }
+            if id == "resolution" && self.fullscreen {
+                self.resolution = monitor.video_modes()
+                    .map(|m| (m.size().width, m.size().height))
+                    .filter(|&s| self.resolution.is_none_or(|current| s > current))
+                    .min();
+                self.hz = 0;
+                return;
+            }
+        }
+        self.cycle(id);
+    }
+
+    pub fn apply_window(self, window: &Window, default: (f64, f64)) {
+        use winit::window::Fullscreen;
+        if self.fullscreen {
+            let mode = window.current_monitor().and_then(|monitor| {
+                let size = self.resolution.unwrap_or_else(|| monitor.size().into());
+                monitor.video_modes().filter(|m| (m.size().width, m.size().height) == size)
+                    .filter(|m| self.hz == 0 || (m.refresh_rate_millihertz() + 500) / 1000 == self.hz)
+                    .max_by_key(|m| m.refresh_rate_millihertz())
+            });
+            let full = if self.resolution.is_none() && self.hz == 0 {
+                Fullscreen::Borderless(None)
+            } else {
+                mode.map(Fullscreen::Exclusive).unwrap_or(Fullscreen::Borderless(None))
+            };
+            window.set_fullscreen(Some(full));
+        } else {
+            if window.fullscreen().is_some() {
+                window.set_fullscreen(None);
+            }
+            if let Some((w, h)) = self.resolution {
+                let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+            } else {
+                let _ = window.request_inner_size(winit::dpi::LogicalSize::new(default.0, default.1));
+            }
         }
     }
 
@@ -1150,9 +1218,10 @@ impl MenuApp {
                     return;
                 }
                 Some("dropDown") if self.screen == OPTIONS_GRAPHICS => {
-                    self.pending_display.cycle(&action);
+                    self.pending_display.change(&action, self.window.as_ref());
                     if let Some(screen) = self.doc.screen(OPTIONS_GRAPHICS) {
                         screen.set_drop_down_value(&action, &self.pending_display.label(&action));
+                        screen.set_drop_down_value("refreshRate", &self.pending_display.label("refreshRate"));
                     }
                     return;
                 }
@@ -1165,6 +1234,10 @@ impl MenuApp {
                     if let Some(screen) = self.doc.screen(&self.screen) {
                         let checked = screen.is_checked(&action);
                         screen.set_checked(&action, !checked);
+                        if self.screen == OPTIONS_GRAPHICS && action == "fullscreen" {
+                            self.pending_display.fullscreen = !checked;
+                            screen.set_drop_down_value("refreshRate", &self.pending_display.label("refreshRate"));
+                        }
                     }
                     return;
                 }
@@ -1261,6 +1334,16 @@ impl MenuApp {
                 if let Some(screen) = self.doc.screen(OPTIONS_GRAPHICS) {
                     self.pending_display.fullscreen = screen.is_checked("fullscreen");
                     self.pending_display.vsync = screen.is_checked("verticalSync");
+                    self.pending_display.gamma = screen.is_checked("gammaCorrection");
+                    if let Some(renderer) = &mut self.renderer {
+                        if let Err(error) = renderer.apply_display(self.pending_display) {
+                            log::error!("меню: {error}");
+                            return;
+                        }
+                    }
+                    if let Some(window) = &self.window {
+                        self.pending_display.apply_window(window, (1024.0, 768.0));
+                    }
                     self.settings.display = self.pending_display;
                     self.save_settings();
                 }
@@ -1484,7 +1567,8 @@ impl MenuApp {
             OPTIONS_GRAPHICS => {
                 self.pending_display = self.settings.display;
                 if let Some(page) = self.doc.screen(OPTIONS_GRAPHICS) {
-                    for key in ["resolution", "antialiasing", "anisotropicFiltering"] {
+                    page.set_checked("gammaCorrection", self.pending_display.gamma);
+                    for key in ["resolution", "antialiasing", "anisotropicFiltering", "refreshRate"] {
                         page.set_drop_down_value(key, &self.pending_display.label(key));
                     }
                     page.set_checked("fullscreen", self.pending_display.fullscreen);
@@ -2190,6 +2274,9 @@ impl ApplicationHandler for MenuApp {
         let attrs = self.settings.display.window("OpenKeeper-rs — меню", (1024.0, 768.0));
         match event_loop.create_window(attrs) {
             Ok(window) => {
+                if self.settings.display.fullscreen {
+                    self.settings.display.apply_window(&window, (1024.0, 768.0));
+                }
                 // `MainMenuState`: системный курсор виден всегда; при
                 // `USE_CURSORS` поверх рисуется курсор DK2.
                 let use_cursors = self.settings.use_cursors;
@@ -3436,12 +3523,26 @@ mod tests {
     }
 
     #[test]
+    fn rates_follow_monitor_and_wrap_to_auto() {
+        let mut display = DisplaySettings::default();
+        display.select_rate([120, 60].into_iter());
+        assert_eq!(display.hz, 0);
+        display.cycle("fullscreen");
+        for expected in [60, 120, 0] {
+            display.select_rate([120, 60, 60].into_iter());
+            assert_eq!(display.hz, expected);
+        }
+        display.cycle("gammaCorrection");
+        assert!(display.gamma);
+    }
+
+    #[test]
     fn menu_settings_round_trip_through_properties() {
         let path = temp_properties("round-trip");
         let mut progress = CampaignProgress::new(&path);
         let settings = MenuSettings {
             display: DisplaySettings { resolution: Some((1280, 720)), fullscreen: true,
-                vsync: false, samples: 4, anisotropy: 8 },
+                vsync: false, samples: 4, anisotropy: 8, gamma: true, hz: 120 },
             master_volume: 0.25,
             music_volume: 0.5,
             voice_volume: 0.75,
