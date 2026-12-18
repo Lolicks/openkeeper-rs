@@ -1029,18 +1029,8 @@ fn combine_highlight(tint: Option<TileTint>, pending: bool) -> Option<TileTint> 
     tint.or_else(|| pending.then_some(TAG_TINT))
 }
 
-/// Цвета игроков (приближение; точная палитра DK2 — отдельным этапом).
-/// TODO(R31): заменить на [`crate::palette::player_color`] — точная палитра
-/// уже портирована, но перевод сцены оставлен отдельным шагом.
 fn player_color(player_id: u8) -> [u8; 3] {
-    match player_id {
-        0 => [255, 255, 255],  // Hero/Good
-        1 => [40, 90, 230],    // Keeper 1 — синий
-        2 => [230, 50, 40],    // Keeper 2 — красный
-        3 => [50, 220, 60],    // Keeper 3 — зелёный
-        4 => [240, 230, 50],   // Keeper 4 — жёлтый
-        _ => [150, 150, 150],  // Нейтральный
-    }
+    crate::palette::player_color(i16::from(player_id))
 }
 
 /// Порт `LightConstants.ROOM_LIGHTING_ENABLED`.
@@ -1729,19 +1719,8 @@ fn default_torch_light(kwd: &KwdFile) -> ([u32; 3], f32, f32, f32) {
 }
 
 /// `PlayerColors.getRgb`: слоты 0..7, отсутствующий/неизвестный — слот 1.
-/// TODO(R31): перейти на [`crate::palette::player_color`], убрав копию таблицы.
 fn light_player_color(player_id: u8) -> [u32; 3] {
-    const COLORS: [[u32; 3]; 8] = [
-        [0, 0, 0],
-        [191, 213, 224],
-        [255, 255, 255],
-        [230, 50, 50],
-        [50, 78, 230],
-        [50, 230, 51],
-        [226, 230, 50],
-        [230, 50, 212],
-    ];
-    COLORS.get(player_id as usize).copied().unwrap_or(COLORS[1])
+    player_color(player_id).map(u32::from)
 }
 
 /// Цвет thing-light в целых каналах: over-bright биты + `PLAYER_COLOURED`.
