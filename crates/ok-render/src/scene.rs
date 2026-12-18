@@ -3231,6 +3231,16 @@ fn append_creature_flowers(
     }
 }
 
+/// AssetUtils.getTextureFrames: до первого пропуска, максимум 32 кадра.
+fn effect_frames(cache: &TextureCache, name: &str, animated: bool) -> Vec<String> {
+    if animated {
+        let frames: Vec<_> = (0..32).map(|i| format!("{name}{i}"))
+            .take_while(|frame| cache.has(frame)).collect();
+        if !frames.is_empty() { return frames; }
+    }
+    if cache.has(name) { vec![name.to_owned()] } else { Vec::new() }
+}
+
 /// R26: частицы эффектов (`EffectParticleEmitter` в Java).
 ///
 /// Билборд-частицы (спрайты) идут квадом к камере; меш-частицы рисуются
@@ -3246,6 +3256,7 @@ fn append_effect_particles(
     mut meshes: Option<&mut MeshCache>,
     camera_eye: [f32; 3],
 ) {
+    let mut sprites = HashMap::new();
     for particle in effects.render_data() {
         if particle.size <= 0.0 {
             continue;
@@ -3285,9 +3296,13 @@ fn append_effect_particles(
         if resource.name.is_empty() {
             continue;
         }
-        let tex = textures
-            .filter(|cache| cache.has(&resource.name))
-            .map(|_| resource.name.clone());
+        let Some(cache) = textures else { continue };
+        let frames = sprites.entry(particle.element_id).or_insert_with(||
+            effect_frames(cache, &resource.name, resource.flags & art_resource_flag::ANIMATING_TEXTURE != 0));
+        if frames.is_empty() { continue; }
+        let phase = particle.random_image.unwrap_or(particle.life_fraction);
+        let frame = ((phase * frames.len() as f32) as usize).min(frames.len() - 1);
+        let tex = Some(frames[frame].clone());
         let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0) as u8;
         let color = argb(
             channel(particle.color[0]),
@@ -3295,7 +3310,7 @@ fn append_effect_particles(
             channel(particle.color[2]),
             channel(particle.color[3]),
         );
-        // Билборды (спрайты) всегда прозрачные; additive — AlphaAdditive.
+        // Particle.j3md не использует освещение геометрии.
         let key = (
             tex.clone().unwrap_or_default(),
             true,
@@ -3304,7 +3319,7 @@ fn append_effect_particles(
             false,
             false,
             false,
-            false,
+            true,
             false,
             DeformKind::None,
         );
@@ -3315,7 +3330,7 @@ fn append_effect_particles(
                 particle.additive,
                 true,
                 false,
-                false,
+                true,
                 false,
                 DeformKind::None,
             ));
@@ -10471,6 +10486,16 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn animated_effect_stops_at_first_missing_texture() {
+        let cache = super::TextureCache::empty();
+        for name in ["mist0", "mist1", "mist3", "static"] {
+            cache.put(name, 1, 1, vec![0xffffffff]);
+        }
+        assert_eq!(super::effect_frames(&cache, "mist", true), ["mist0", "mist1"]);
+        assert_eq!(super::effect_frames(&cache, "static", false), ["static"]);
+        assert!(super::effect_frames(&cache, "absent", true).is_empty());
+    }
     use super::*;
 
     /// Файл этапов загрузки: перезапись новым процентом; без пути

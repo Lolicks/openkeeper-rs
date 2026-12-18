@@ -1098,6 +1098,9 @@ impl Renderer {
                     // (jME `RenderQueue.Bucket.Transparent`, R18).
                     for index in batch_draw_order(&scene.batches, camera.eye) {
                         let batch = &scene.batches[index];
+                        let additive_sprite = batch.unlit && batch.alpha_additive;
+                        let source = if additive_sprite { D3DBLEND_ONE } else { D3DBLEND_SRCALPHA };
+                        device.SetRenderState(D3DRS_SRCBLEND, source.0 as u32).ok();
                         let tex_name = &batch.texture;
                         let (start, count) = (batch.start, batch.count);
                         // Порт `RenderQueue.Bucket.Transparent`: blending и
@@ -1138,7 +1141,7 @@ impl Renderer {
                             .ok();
                         // R17: alpha discard только для Transparent;
                         // у opaque тест выключен (иначе ref 128 резал бы пиксели).
-                        let (alpha_test, alpha_ref) = alpha_test_state(batch.alpha_blend);
+                        let (alpha_test, alpha_ref) = alpha_test_state(batch.alpha_blend && !additive_sprite);
                         device
                             .SetRenderState(
                                 D3DRS_ALPHATESTENABLE,

@@ -486,6 +486,7 @@ pub struct ParticleRenderData {
     pub color: [f32; 4],
     /// 0 — только что создана, 1 — жизнь кончилась.
     pub life_fraction: f32,
+    pub random_image: Option<f32>,
     pub additive: bool,
     pub mesh: bool,
     pub landed: bool,
@@ -493,6 +494,7 @@ pub struct ParticleRenderData {
 
 #[derive(Clone, Debug)]
 struct Particle {
+    random_image: Option<f32>,
     element_id: u16,
     /// Эффект-владелец (нужен для `addEffectElement` смерти).
     effect_id: u16,
@@ -654,6 +656,7 @@ impl EffectSystem {
             let scale = ScaleAnim::for_element(&element, hp, &mut self.rng);
             let color = element_color(&element, NEUTRAL_PLAYER_ID);
             self.digit_particles.push(Particle {
+                random_image: None,
                 element_id: element.effect_element_id,
                 effect_id: 0,
                 owner_id: NEUTRAL_PLAYER_ID,
@@ -1036,7 +1039,11 @@ impl EffectSystem {
         let additive_fade =
             is_additive_element(element) && has_flag(element.flags, effect_element_flag::FADE);
 
+        let random_image = element.art_resource.as_ref()
+            .filter(|art| art.flags & ok_assets::kwd::art::art_resource_flag::RANDOM_START_FRAME != 0)
+            .map(|_| self.rng.next_f32());
         self.particles.push(Particle {
+            random_image,
             element_id: element.effect_element_id,
             effect_id: effect.effect_id,
             owner_id,
@@ -1458,6 +1465,7 @@ impl EffectSystem {
                 size: p.scale.current,
                 color: p.scaled_color(),
                 life_fraction: p.life_fraction(),
+                random_image: p.random_image,
                 additive: p.additive,
                 mesh: p.mesh,
                 landed: p.landed,
