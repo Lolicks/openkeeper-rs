@@ -48,6 +48,7 @@ const MAX_STEPS: i32 = 16;
 pub enum ShotSource {
     Creature(WorldCreatureId),
     Trap(usize),
+    Door(super::WorldDoorId),
 }
 
 /// Порт `Position` + `ShotFlight` летящего выстрела.

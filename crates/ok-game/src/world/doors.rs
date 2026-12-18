@@ -100,6 +100,7 @@ pub struct WorldDoor {
     pub health_gain: i32,
     /// Каталог `Door.health`: из него создаётся `Health` при постройке.
     build_health: i32,
+    pub(super) trap_recharged: f64,
     /// Порт `Regeneration.timeOnOwnLand`: последняя целая секунда на своей
     /// земле; `None` — счётчик сброшен.
     regeneration_time: Option<f64>,
@@ -248,6 +249,7 @@ impl World {
             }),
             health_gain: i32::from(definition.health_gain),
             build_health: i32::from(definition.health),
+            trap_recharged: 0.0,
             regeneration_time: None,
             damage: 0,
             support,

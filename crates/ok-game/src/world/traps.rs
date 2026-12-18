@@ -13,7 +13,7 @@
 //! `manaCostToFire` (`REQUIRE_MANA`). После выстрела ловушка перезаряжается
 //! `rechargeTime`, а `REVEAL_WHEN_FIRED` раскрывает её другим игрокам.
 //! Скрытые ловушки раскрывают существа с `REVEALS_ADJACENT_TRAPS` в 3×3.
-//! Волны Trigger-ловушек и дверные ловушки не перенесены (в отчёте).
+//! После обычных ловушек обрабатываются двери и волны активации.
 
 use ok_assets::kwd::catalog2::{trap_flag, Trap, TrapTriggerType};
 use ok_assets::kwd::creatures::creature_flag;
@@ -23,6 +23,17 @@ use ok_assets::kwd::KwdFile;
 use super::{World, WorldCreatureId, FLOOR_HEIGHT, NEUTRAL_PLAYER_ID};
 use crate::movement::position_tile;
 use crate::navigation::Point;
+
+#[derive(Debug)]
+pub(super) struct TriggerWave {
+    source: usize,
+    owner: u8,
+    origin: Point,
+    victim: WorldCreatureId,
+    started: f64,
+    reached: Vec<usize>,
+}
+
 
 /// Порт `TrapSystem.TRAP_REVEAL_RANGE`: своя клетка и восемь вокруг.
 const TRAP_REVEAL_RANGE: i32 = 1;
@@ -228,13 +239,15 @@ impl World {
         else {
             return false;
         };
-        // `!REQUIRE_MANA || ownerId == Player.GOOD_PLAYER_ID`.
+        self.pay_trap_cost(definition, trap.owner_id)
+    }
+
+    fn pay_trap_cost(&mut self, definition: &Trap, owner_id: u8) -> bool {
         if definition.flags & trap_flag::REQUIRE_MANA == 0
-            || i16::from(trap.owner_id) == crate::keeper::GOOD_PLAYER_ID
+            || i16::from(owner_id) == crate::keeper::GOOD_PLAYER_ID
         {
             return true;
         }
-        let owner_id = trap.owner_id;
         let Some(keeper) = self.keeper(owner_id) else {
             return true;
         };
@@ -257,6 +270,80 @@ impl World {
             }
             self.tick_trap_health_gain(index, time);
             self.process_trap(kwd, index, time);
+        }
+        self.tick_door_traps(kwd, time);
+        let speed = super::pay::misc_value(kwd,
+            ok_assets::kwd::variables::MiscType::TriggerTrapTriggerSpeedTilesPerSecond);
+        self.spread_trigger_waves(kwd, time, speed);
+    }
+
+    fn tick_door_traps(&mut self, kwd: &KwdFile, time: f64) {
+        let (Some(doors), Some(traps)) = (&kwd.doors, &kwd.traps) else { return };
+        let ready: Vec<_> = self.door_entries().filter_map(|(id, door)| {
+            if door.blueprint || door.open || door.health.is_none() || time < door.trap_recharged {
+                return None;
+            }
+            let trap_id = doors.get(&door.door_id)?.trap_type_id;
+            if trap_id == 0 { return None; }
+            Some((id, door.point, door.owner_id, traps.get(&trap_id)?))
+        }).collect();
+        for (id, (x, y), owner, trap) in ready {
+            let origin = [f32::from(x), f32::from(y)];
+            // Java scans the 5x5 square in row order and takes the first visible victim.
+            let target = (y.saturating_sub(2)..=y.saturating_add(2)).find_map(|ty| {
+                (x.saturating_sub(2)..=x.saturating_add(2)).find_map(|tx| {
+                    let victim = self.trap_target_on_tile(kwd, owner, (tx, ty), false)?;
+                    self.trap_has_line_of_sight(kwd, origin, [f32::from(tx), f32::from(ty)])
+                        .then_some(victim)
+                })
+            });
+            let Some(target) = target else { continue };
+            if !self.pay_trap_cost(trap, owner) {
+                if trap.powerless_effect_id != 0 {
+                    self.emit_generated_effect(trap.powerless_effect_id,
+                        [origin[0], FLOOR_HEIGHT, origin[1]], 0.0);
+                }
+                continue;
+            }
+            self.fire_shot(kwd, trap.shot_type_id, trap.shot_data1 as i32, trap.shot_data2 as i32,
+                owner, [origin[0], FLOOR_HEIGHT + 0.5, origin[1]], Some(target),
+                Some(super::shots::ShotSource::Door(id)), 0.0);
+            if let Some(door) = self.door_mut(id) {
+                door.trap_recharged = time + f64::from(trap.recharge_time);
+            }
+        }
+    }
+
+    fn spread_trigger_waves(&mut self, kwd: &KwdFile, time: f64, speed: f64) {
+        // A new wave created while firing a neighbour starts on the following tick.
+        for mut wave in std::mem::take(&mut self.trigger_waves) {
+            let radius = ((time - wave.started) * speed).min(1.0) as f32;
+            for index in 0..self.traps.len() {
+                let trap = self.traps[index];
+                if index == wave.source || trap.removed || trap.blueprint || trap.owner_id != wave.owner {
+                    continue;
+                }
+                let Some((x, y)) = trap.point else { continue };
+                let dx = f32::from(x) - f32::from(wave.origin.0);
+                let dy = f32::from(y) - f32::from(wave.origin.1);
+                if dx * dx + dy * dy > radius * radius || wave.reached.contains(&index) {
+                    continue;
+                }
+                wave.reached.push(index);
+                if time < trap.recharged_time { continue; }
+                let Some(def) = kwd.traps.as_ref().and_then(|t| t.get(&trap.trap_id)) else { continue };
+                if def.shot_type_id == 0 { continue; }
+                let target = self.creature(wave.victim).filter(|c| !c.removed && c.health.is_some() && !c.hand_carried()).and_then(|c| {
+                    let p = c.position();
+                    (def.parsed_trigger_type() == Some(TrapTriggerType::Trigger)
+                        || self.trap_has_line_of_sight(kwd, [f32::from(x), f32::from(y)], [p[0], p[2]]))
+                        .then_some(wave.victim)
+                });
+                self.trap_fire(kwd, index, target, time);
+            }
+            if radius < 1.0 {
+                self.trigger_waves.push(wave);
+            }
         }
     }
 
@@ -317,7 +404,7 @@ impl World {
         };
         let charge_start = trap.charge_start_time.unwrap_or(time);
         if (time - charge_start < f64::from(definition.charge_time)
-            || !self.trap_fire(kwd, index, target, time))
+            || !self.trap_fire(kwd, index, Some(target), time))
             && self.traps[index].charge_start_time != Some(charge_start) {
                 self.traps[index].charge_start_time = Some(charge_start);
             }
@@ -329,7 +416,7 @@ impl World {
         &mut self,
         kwd: &KwdFile,
         index: usize,
-        target: WorldCreatureId,
+        target: Option<WorldCreatureId>,
         time: f64,
     ) -> bool {
         let trap = self.traps[index];
@@ -343,33 +430,26 @@ impl World {
         else {
             return false;
         };
-        let Some(creature) = self.creature(target) else {
-            return false;
-        };
-        let target_position = {
+        let target_position = target.and_then(|id| self.creature(id)).map(|creature| {
             let position = creature.position();
             [position[0], position[1] + creature.height / 2.0, position[2]]
-        };
+        });
         if !self.trap_pay_for_shot(kwd, index) {
             return false;
         }
         let trap_position = [f32::from(point.0), super::FLOOR_HEIGHT, f32::from(point.1)];
-        let start = trap_shot_start(trap_position, target_position, definition.shot_offset);
-        // `fireFlyingShot`: летит только `LINE_OF_SIGHT`; `PRESSURE`/`TRIGGER`
-        // бьют мгновенно (`createShot`).
-        let flying = definition.parsed_trigger_type() == Some(TrapTriggerType::LineOfSight);
-        let fired = flying
-            && self.fire_shot(
+        let fired = definition.parsed_trigger_type() == Some(TrapTriggerType::LineOfSight)
+            && target_position.is_some_and(|position| self.fire_shot(
                 kwd,
                 definition.shot_type_id,
                 definition.shot_data1 as i32,
                 definition.shot_data2 as i32,
                 trap.owner_id,
-                start,
-                Some(target),
+                trap_shot_start(trap_position, position, definition.shot_offset),
+                target,
                 Some(super::shots::ShotSource::Trap(index)),
                 0.0,
-            );
+            ));
         if !fired {
             self.create_shot(
                 kwd,
@@ -378,7 +458,7 @@ impl World {
                 definition.shot_data2 as i32,
                 trap.owner_id,
                 trap_position,
-                Some(target),
+                target,
                 None,
             );
         }
@@ -395,11 +475,15 @@ impl World {
         self.traps[index].threat_end_time = threat_end_time;
         self.traps[index].recharged_time = time + f64::from(definition.recharge_time);
         self.traps[index].charge_start_time = None;
+        if let (Some(TrapTriggerType::Trigger), Some(victim)) = (definition.parsed_trigger_type(), target) {
+            self.trigger_waves.push(TriggerWave {
+                source: index, owner: trap.owner_id, origin: point,
+                victim, started: time, reached: Vec::new(),
+            });
+        }
         true
     }
 
-    /// `TrapSystem.findTarget` по `TriggerType`. Волны Trigger-ловушек и
-    /// захват триггера соседней Trigger-ловушкой не перенесены.
     /// `isTriggeredByTriggerTrap`: соседний тайл (4 стороны) занят
     /// взведённой ловушкой типа TRIGGER того же владельца.
     fn is_triggered_by_trigger_trap(&self, kwd: &KwdFile, trap: &WorldTrap, definition: &Trap) -> bool {
@@ -875,6 +959,54 @@ mod tests {
             world.push_test_creature([2.0, 1.0], ENEMY, false, false);
         }
         (kwd, world)
+    }
+
+    #[test]
+    fn trigger_wave_waits_one_tile_and_skips_diagonals() {
+        let (mut kwd, mut world) = trapping_fixture(0, 0, TrapTriggerType::LineOfSight.value(), true, 0, 0.0);
+        kwd.traps.as_mut().unwrap().insert(2, Trap {
+            trap_id: 2, trigger_type: TrapTriggerType::Trigger.value(),
+            shot_type_id: 1, recharge_time: 10.0, ..Default::default()
+        });
+        let trap = world.traps[0];
+        world.traps.push(WorldTrap { point: Some((2, 1)), trap_id: 2, ..trap });
+        world.traps.push(WorldTrap { point: Some((1, 2)), recharged_time: 0.1, ..trap });
+        world.traps.push(WorldTrap { point: Some((2, 0)), owner_id: ENEMY, ..trap });
+        world.tick_traps(&kwd, 0.0);
+        assert_eq!(world.trigger_waves.len(), 1);
+        assert_eq!(world.traps[0].recharged_time, 0.0);
+        world.spread_trigger_waves(&kwd, 0.49, 2.0);
+        assert_eq!(world.traps[0].recharged_time, 0.0);
+        world.spread_trigger_waves(&kwd, 0.5, 2.0);
+        assert_eq!(world.traps[0].recharged_time, 10.5);
+        assert_eq!(world.traps[2].recharged_time, 0.1);
+        assert_eq!(world.traps[3].recharged_time, 0.0);
+        assert!(world.trigger_waves.is_empty());
+    }
+
+    #[test]
+    fn closed_door_requires_mana_and_obeys_cooldown() {
+        use ok_assets::kwd::catalog2::Door;
+        let (mut kwd, mut world) = trapping_fixture(trap_flag::REQUIRE_MANA, 0,
+            TrapTriggerType::LineOfSight.value(), true, 0, 0.0);
+        world.traps[0].removed = true;
+        kwd.doors = Some([(1, Door { door_id: 1, health: 100, flags: 0x0040,
+            trap_type_id: 1, ..Door::default() })].into());
+        let door = world.add_door_blueprint(&kwd, (1, 1), 1, PLAYER).unwrap();
+        world.build_door(door);
+        world.research.keeper_mut(PLAYER).unwrap().set_mana(0);
+        world.tick_traps(&kwd, 0.0);
+        assert!(world.shots().is_empty());
+        world.research.keeper_mut(PLAYER).unwrap().set_mana(100);
+        world.door_mut(door).unwrap().open = true;
+        world.tick_traps(&kwd, 0.1);
+        assert!(world.shots().is_empty());
+        world.door_mut(door).unwrap().open = false;
+        world.tick_traps(&kwd, 0.2);
+        world.tick_traps(&kwd, 0.3);
+        assert_eq!(world.shots().len(), 1);
+        assert_eq!(world.keeper(PLAYER).unwrap().mana(), 60);
+        assert_eq!(world.shots()[0].shooter, Some(super::super::ShotSource::Door(door)));
     }
 
     /// U29: взведённая ловушка выбирает врага по LOS, заряжается и стреляет,

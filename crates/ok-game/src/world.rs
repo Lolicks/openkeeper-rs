@@ -978,6 +978,7 @@ pub struct World {
     /// Загруженные ловушки (`TrapsController`) в порядке `Thing.Trap`.
     traps: Vec<traps::WorldTrap>,
     blueprints: Vec<manufacture::Blueprint>,
+    trigger_waves: Vec<traps::TriggerWave>,
     /// `triggerId` из `Thing.Object` по стабильному id объекта.
     object_trigger_ids: BTreeMap<WorldObjectId, u16>,
     /// `triggerId` из `Thing.Door`; порядок — порядок `Thing.Door` в KWD.
@@ -1260,6 +1261,7 @@ impl World {
             gold_work: HashMap::new(),
             traps: Vec::new(),
             blueprints: Vec::new(),
+            trigger_waves: Vec::new(),
             object_trigger_ids: BTreeMap::new(),
             door_trigger_ids: Vec::new(),
             action_points: Vec::new(),

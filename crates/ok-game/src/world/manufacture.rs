@@ -27,12 +27,7 @@ use crate::researchable::ResearchableType;
 use super::hunger::animation_seconds;
 use super::pay::misc_value;
 use super::{World, WorldCreatureId, WorldObjectId};
-
-#[derive(Debug, Clone, Copy)]
-pub(super) enum Blueprint {
-    Door(super::WorldDoorId),
-    Trap(usize),
-}
+pub(super) use super::dig_work::BlueprintRef as Blueprint;
 
 impl Blueprint {
     fn item(self, world: &World) -> Option<(u8, ResearchableType, i16)> {
@@ -1053,6 +1048,24 @@ mod tests {
         let mut world = World::new(&kwd, &[OWNER]).expect("world");
         world.creatures[0].manufacture_per_tick = 10;
         (kwd, world, WorldCreatureId(0))
+    }
+
+    #[test]
+    fn mixed_orders_follow_creation_and_skip_cancelled_blueprints() {
+        use ok_assets::kwd::catalog2::Door;
+        let (mut kwd, mut world, _) = fixture();
+        kwd.doors = Some([(1, Door { door_id: 1, flags: 0x0040, ..Door::default() })].into());
+        let door = world.add_door_blueprint(&kwd, (5, 5), 1, OWNER).unwrap();
+        assert_eq!(world.next_manufacture_order(&kwd, OWNER).unwrap().kind, ResearchableType::Trap);
+        // Отменяем первый заказ и ставим такую же ловушку после двери.
+        world.traps[0].removed = true;
+        let mut trap = world.traps[0];
+        trap.removed = false;
+        world.traps.push(trap);
+        world.blueprints.push(Blueprint::Trap(1));
+        assert_eq!(world.next_manufacture_order(&kwd, OWNER).unwrap().kind, ResearchableType::Door);
+        world.remove_door(door);
+        assert_eq!(world.next_manufacture_order(&kwd, OWNER).unwrap().kind, ResearchableType::Trap);
     }
 
     #[test]
