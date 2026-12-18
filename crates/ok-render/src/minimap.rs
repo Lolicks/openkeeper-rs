@@ -1314,7 +1314,7 @@ pub(crate) fn disc_pixels(raw: &[Argb], yaw: f32, corners: &[(f32, f32)]) -> Vec
             let (u, v) = raster_pixel_to_panel_local(x, y, yaw);
             quad.extend([u * size, (1.0 - v) * size]);
         }
-        for edge in clip_to_circle(&quad, half, half, half).chunks_exact(4) {
+        for edge in clip_to_circle(&quad, half, half, half).as_chunks::<4>().0 {
             let dx = edge[2] - edge[0];
             let dy = edge[3] - edge[1];
             let steps = dx.abs().max(dy.abs()).ceil().clamp(1.0, size) as usize;

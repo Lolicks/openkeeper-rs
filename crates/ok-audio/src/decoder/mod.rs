@@ -277,7 +277,7 @@ pub fn decode_mpeg(data: &[u8], pcm_bytes: Option<u32>) -> Result<Pcm, DecodeErr
             max_frames,
         );
         if mono {
-            for frame in samples[previous..].chunks_exact_mut(2) {
+            for frame in samples[previous..].as_chunks_mut::<2>().0 {
                 frame[1] = frame[0];
             }
         }
@@ -392,7 +392,7 @@ mod tests {
         assert_eq!(pcm.rate, 22050);
         assert_eq!(pcm.samples.len(), 2000);
         assert!(pcm.samples.iter().any(|&s| s != 0));
-        assert!(pcm.samples.chunks_exact(2).all(|pair| pair[0] == pair[1]));
+        assert!(pcm.samples.as_chunks::<2>().0.iter().all(|pair| pair[0] == pair[1]));
         clip[3] = 0;
         assert!(mono_layer_one(&clip).is_none());
     }
