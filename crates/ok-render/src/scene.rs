@@ -7818,7 +7818,9 @@ impl App {
             }
         };
         match d3d9::Renderer::with_display(hwnd, size.width.max(1), size.height.max(1), self.menu_settings.display) {
-            Ok(r) => {
+            Ok(mut r) => {
+                // HUD может загрузиться раньше создания устройства D3D.
+                r.set_hud_enabled(self.hud_assets.is_none() && !self.widescreen);
                 log::warn!("D3D9 адаптер: {}", d3d9::adapter_info());
                 self.renderer = Some(r);
                 // Сцена зальётся на первом RedrawRequested (окно уже показано)
@@ -10173,6 +10175,7 @@ impl App {
         let render_started = Instant::now();
         let render_cursor_position = self.pointer_position().map(|p| [p.x, p.y]);
         if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
+            r.set_hud_enabled(self.hud_assets.is_none() && !self.widescreen);
             if !r.scene_uploaded {
                 // Повторяем до успеха (старые драйверы отказывают до показа окна)
                 if let Err(e) = r.upload_scene(scene) {

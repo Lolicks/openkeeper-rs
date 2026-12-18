@@ -174,14 +174,45 @@ fn parse_riff(data: &[u8]) -> Result<(WavFormat, &[u8]), DecodeError> {
     Ok((format, payload))
 }
 
+/// Symphonia 0.5.5 layer1 читает обе таблицы allocation даже при mono.
+/// Для MPEG-2 Layer I без CRC вставляем пустой правый канал. У него нет
+/// scale factors и отсчётов, поэтому звуковые данные копируются побитно.
+fn mono_layer_one(mut data: &[u8]) -> Option<Vec<u8>> {
+    const KBPS: [usize; 15] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256];
+    let mut out = Vec::new();
+    while data.len() >= 4 {
+        if data[..2] != [0xff, 0xf7] || data[3] >> 6 != 3 {
+            return None;
+        }
+        let rate = *[22050, 24000, 16000].get(((data[2] >> 2) & 3) as usize)?;
+        let padding = usize::from((data[2] >> 1) & 1);
+        let bytes = |kbps: usize| (12000 * kbps / rate + padding) * 4;
+        let size = bytes(*KBPS.get((data[2] >> 4) as usize)?);
+        if size < 20 { return None; }
+        if data.len() < size { break; }
+        let index = KBPS.iter().position(|&k| bytes(k) >= size + 16)?;
+        let end = out.len() + bytes(KBPS[index]);
+        out.extend_from_slice(&[0xff, 0xf7, (index as u8) << 4 | (data[2] & 15), data[3] & 15]);
+        for &pair in &data[4..20] {
+            out.extend_from_slice(&[pair & 0xf0, pair << 4]);
+        }
+        out.extend_from_slice(&data[20..size]);
+        out.resize(end, 0);
+        data = &data[size..];
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Декодирует MPEG-клип в стерео 16-бит PCM на его исходной частоте.
 pub fn decode_mpeg(data: &[u8], pcm_bytes: Option<u32>) -> Result<Pcm, DecodeError> {
     if data.is_empty() {
         return Err(DecodeError::Unsupported);
     }
 
+    let adapted = mono_layer_one(data);
+    let mono = adapted.is_some();
     let source = MediaSourceStream::new(
-        Box::new(std::io::Cursor::new(data.to_vec())),
+        Box::new(std::io::Cursor::new(adapted.unwrap_or_else(|| data.to_vec()))),
         Default::default(),
     );
     let mut format = MpaReader::try_new(source, &FormatOptions::default())?;
@@ -231,19 +262,25 @@ pub fn decode_mpeg(data: &[u8], pcm_bytes: Option<u32>) -> Result<Pcm, DecodeErr
         }
         if max_frames.is_none() {
             if let Some(bytes) = pcm_bytes.filter(|bytes| *bytes > 0) {
-                let channels = spec.channels.count().max(1);
+                let channels = if mono { 1 } else { spec.channels.count().max(1) };
                 max_frames = Some(bytes as usize / (2 * channels));
             }
         }
 
         let mut buffer = SampleBuffer::<f32>::new(decoded.frames() as u64, spec);
         buffer.copy_interleaved_ref(decoded);
+        let previous = samples.len();
         append_stereo(
             &mut samples,
             buffer.samples(),
             spec.channels.count().max(1),
             max_frames,
         );
+        if mono {
+            for frame in samples[previous..].chunks_exact_mut(2) {
+                frame[1] = frame[0];
+            }
+        }
 
         if let Some(limit) = max_frames {
             if samples.len() / 2 >= limit {
@@ -341,6 +378,23 @@ mod tests {
             bits_per_sample: 16,
             pcm_bytes: None,
         }
+    }
+
+    #[test]
+    fn mono_layer_one_preserves_padding_duration_and_channels() {
+        let mut clip = Vec::new();
+        for (flags, size) in [(0x42, 140), (0x40, 136), (0x42, 140)] {
+            let end = clip.len() + size;
+            clip.extend_from_slice(&[0xff, 0xf7, flags, 0xc0, 0x10]);
+            clip.resize(end, 0);
+        }
+        let pcm = decode_mpeg(&clip, Some(2000)).unwrap();
+        assert_eq!(pcm.rate, 22050);
+        assert_eq!(pcm.samples.len(), 2000);
+        assert!(pcm.samples.iter().any(|&s| s != 0));
+        assert!(pcm.samples.chunks_exact(2).all(|pair| pair[0] == pair[1]));
+        clip[3] = 0;
+        assert!(mono_layer_one(&clip).is_none());
     }
 
     #[test]
