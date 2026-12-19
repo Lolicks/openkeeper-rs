@@ -2387,6 +2387,12 @@ impl MenuApp {
         };
 
         let Some(renderer) = self.renderer.as_mut() else { return };
+        if frontend_scene.is_some() && !scene.vertices.is_empty() {
+            if let Err(error) = renderer.upload_scene(scene) {
+                log::error!("меню: загрузка геометрии сцены: {error}");
+                return;
+            }
+        }
         if cutscene_frame_dirty {
             renderer.invalidate_texture(cutscene::FRAME_TEXTURE_NAME);
         }
