@@ -113,6 +113,10 @@ impl LevelSimulation {
         self.triggers.state_mut().transition_end();
     }
 
+    pub fn press_gui_button(&mut self, player: u8, category: u16, id: u16) {
+        self.triggers.state_mut().press_gui_button(player, category, id);
+    }
+
     /// Офлайн-прогон без GUI и подтверждений от рендера.
     pub fn new(world: &World, room_seed: i64) -> Self {
         Self {

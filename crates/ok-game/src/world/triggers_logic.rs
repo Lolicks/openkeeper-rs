@@ -16,8 +16,7 @@
 //! - игрок: `PLAYER_GOLD`, `PLAYER_GOLD_MINED`, `PLAYER_MANA`,
 //!   `PLAYER_CREATURES`, `PLAYER_ANGRY_CREATURES`, `PLAYER_ROOMS`,
 //!   `PLAYER_ROOM_SLABS`, `PLAYER_ROOM_FURNITURE`, `PLAYER_KEEPER_SPELL`,
-//!   `PLAYER_KILLED`; `PLAYER_DOORS` и `PLAYER_TRAPS` всегда false, как в
-//!   Java (`PlayerTriggerControl.java:193-196`).
+//!   `PLAYER_KILLED`; двери и ловушки учитываются по состоянию постройки.
 //!
 //! Условия-события игрока: `PLAYER_CREATURE_SLAPPED`, `PLAYER_CREATURE_PICKED_UP`
 //! и `PLAYER_CREATURE_DROPPED` читают `PlayerStatsControl`
@@ -223,6 +222,7 @@ pub enum TriggerEvent {
 /// Порт `GameController.LevelInfo`: флаги, таймеры, лимит и счёт уровня.
 #[derive(Debug, Clone)]
 pub struct TriggerState {
+    pressed: Vec<(u8, u16, u16)>,
     // None: офлайн-прогон, все адресаты, нет клиента для подтверждения камеры.
     local_player: Option<u8>,
     in_transition: bool,
@@ -239,6 +239,7 @@ impl Default for TriggerState {
     fn default() -> Self {
         Self {
             local_player: None,
+            pressed: Vec::new(),
             in_transition: false,
             flags: vec![0; LEVEL_FLAG_MAX_COUNT],
             timers: (0..LEVEL_TIMER_MAX_COUNT).map(|_| GameTimer::new()).collect(),
@@ -249,6 +250,11 @@ impl Default for TriggerState {
 }
 
 impl TriggerState {
+    pub(crate) fn press_gui_button(&mut self, player: u8, category: u16, id: u16) {
+        if !self.pressed.contains(&(player, category, id)) {
+            self.pressed.push((player, category, id));
+        }
+    }
     pub(crate) fn attach_local_player(&mut self, id: u8) {
         self.local_player = Some(id);
     }
@@ -1115,9 +1121,28 @@ impl TriggerControl {
                 // (`PlayerTriggerControl.java:191-192`); в данных нет
                 // привязки к конкретной комнате.
                 target_type::PLAYER_ROOM_SIZE => return false,
-                // `PlayerTriggerControl.java:193-196`: Java всегда false
-                // (счётчики дверей/ловушек в условиях не используются).
-                target_type::PLAYER_DOORS | target_type::PLAYER_TRAPS => return false,
+                target_type::PLAYER_DOORS | target_type::PLAYER_TRAPS => {
+                    let kind = data_u16(data, "targetId") as u8;
+                    let flags = data_u32(data, "flag");
+                    let count = |owner: u8| {
+                        let matches = |id: u8, built: bool| {
+                            (kind == 0 || id == kind) && match flags & 24 {
+                                8 => !built,
+                                16 => built,
+                                _ => true,
+                            }
+                        };
+                        if condition == target_type::PLAYER_DOORS {
+                            world.doors().filter(|d| d.owner_id == owner && matches(d.door_id, !d.blueprint)).count() as i32
+                        } else {
+                            world.traps().iter().filter(|t| !t.removed && t.owner_id == owner
+                                && matches(t.trap_id, !t.blueprint)).count() as i32
+                        }
+                    };
+                    let value = if flags & 1 != 0 { data_u32(data, "value") as i32 }
+                        else { count(player_id_or_keeper1(data_u16(data, "playerId") as u8)) };
+                    return compare(count(player_id), comparison, value);
+                }
                 target_type::PLAYER_KEEPER_SPELL => {
                     // `PlayerTriggerControl.java:197-203`: без сравнения,
                     // только «доступно/недоступно».
@@ -1145,15 +1170,41 @@ impl TriggerControl {
                     };
                     return compare(target, comparison, value);
                 }
-                // `PlayerTriggerControl.java:148-150`.
-                target_type::PLAYER_HAPPY_CREATURES => return false,
-                // `PlayerTriggerControl.java:158-161`.
+                target_type::PLAYER_HAPPY_CREATURES => {
+                    let kind = data_u16(data, "creatureId") as i16;
+                    let happy = world.creatures().filter(|(_, c)| {
+                        if c.owner_id != player_id || c.health.is_none() || (kind != 0 && c.creature_id != kind) {
+                            return false;
+                        }
+                        let Some(def) = kwd.creatures.as_ref().and_then(|defs| defs.get(&c.creature_id)) else { return false };
+                        let threshold = super::CreatureMood::runtime_threshold(i32::from(def.attributes.unhappy_threshold));
+                        c.mood().is_some_and(|mood| mood.state(threshold) == 0)
+                    }).count();
+                    return compare(happy as i32, comparison, data_u32(data, "value") as i32);
+                }
                 target_type::PLAYER_CREATURES_KILLED
-                | target_type::PLAYER_KILLS_CREATURES => return false,
+                | target_type::PLAYER_KILLS_CREATURES => {
+                    let owner = data_u16(data, "playerId") as u8;
+                    let owner = if owner == 0 { player_id } else { owner };
+                    let counts = if condition == target_type::PLAYER_CREATURES_KILLED {
+                        &world.battle_losses
+                    } else {
+                        &world.battle_kills
+                    };
+                    return compare(counts.get(&owner).copied().unwrap_or(0), comparison,
+                        data_u32(data, "value") as i32);
+                }
                 // `PlayerTriggerControl.java:244-245`.
                 target_type::PLAYER_DESTROYS => return false,
                 // `PlayerTriggerControl.java:246-247`.
-                target_type::PLAYER_CREATURES_AT_LEVEL => return false,
+                target_type::PLAYER_CREATURES_AT_LEVEL => {
+                    let level = data_u16(data, "playerId") as u8;
+                    let kind = data_u16(data, "targetId") as i16;
+                    let count = world.creatures().filter(|(_, c)| c.owner_id == player_id
+                        && c.health.is_some() && c.level >= level
+                        && (kind == 0 || c.creature_id == kind)).count();
+                    return compare(count as i32, comparison, data_u32(data, "value") as i32);
+                }
                 target_type::PLAYER_KILLED => {
                     // `PlayerTriggerControl.java:248-251`: без сравнения.
                     return player.is_some_and(|p| {
@@ -1211,8 +1262,8 @@ impl TriggerControl {
                 | target_type::PLAYER_CREATURES_DYING => return false,
                 // LocalGameSession.isInTransition() — один флаг на всю сессию.
                 target_type::GUI_TRANSITION_ENDS => return !state.in_transition,
-                // `PlayerTriggerControl.java:315-316`.
-                target_type::GUI_BUTTON_PRESSED => return false,
+                target_type::GUI_BUTTON_PRESSED => return state.pressed.contains(&(
+                    player_id, data_u16(data, "targetType"), data_u16(data, "targetId"))),
                 _ => {}
             }
         }
@@ -1939,6 +1990,14 @@ impl TriggerControl {
             }
             // `CreatureTriggerControl.java:158-161`: `attachPortalGem` на
             // привязанном существе; в порте — набор `World::portal_gem_creatures`.
+            action_type::CREATE_PORTAL_GEM => {
+                if let (Some(x), Some(y)) = (data_u16(&data, "posX").checked_sub(1),
+                    data_u16(&data, "posY").checked_sub(1)) {
+                    if world.tile(x, y).is_some() {
+                        world.load_portal_gem(kwd, (x, y));
+                    }
+                }
+            }
             action_type::ATTACH_PORTAL_GEM => {
                 if let Some(TriggerInstance::Creature(id)) = self.instance {
                     world.portal_gem_creatures.insert(id);
@@ -2381,6 +2440,7 @@ impl TriggerSystem {
         // Без деревьев триггеров условия никто не читает: не строим снимок
         // мира каждый такт (это важно для длинных парити-прогонов).
         if !self.has_triggers {
+            self.state.pressed.clear();
             return;
         }
 
@@ -2431,6 +2491,7 @@ impl TriggerSystem {
         for control in &mut self.player_controls {
             control.update(state, game_time, &snapshot, kwd, world, events);
         }
+        state.pressed.clear();
     }
 
     /// Регистрация breach-колбэков в `World` (`PlayerTriggerLogicController
@@ -3546,42 +3607,36 @@ mod tests {
         ));
     }
 
-    /// `PlayerTriggerControl.java:193-196`: `PLAYER_DOORS` и `PLAYER_TRAPS`
-    /// в Java безусловно возвращают false, даже если двери/ловушки есть.
     #[test]
-    fn player_doors_and_traps_are_always_false_like_java() {
-        let mut player = PlayerSnapshot::default();
-        // Снимок игрока существует; счётчики дверей/ловушек не читаются.
-        player.rooms.insert(0, 2);
-        let snapshot = with_player(3, player);
-
-        let cases: [(u32, &[(&str, u32)]); 3] = [
-            (
-                target_type::PLAYER_DOORS,
-                &[("targetId", 0), ("flag", 1), ("value", 0)],
-            ),
-            (
-                target_type::PLAYER_DOORS,
-                &[("targetId", 5), ("flag", 0), ("playerId", 4)],
-            ),
-            (
-                target_type::PLAYER_TRAPS,
-                &[("targetId", 9), ("flag", 1), ("value", 0)],
-            ),
-        ];
-        for (target, data) in cases {
-            for comparison in [
-                None,
-                Some(comparison_type::EQUAL_TO),
-                Some(comparison_type::NOT_EQUAL_TO),
-                Some(comparison_type::GREATER_THAN),
-            ] {
-                assert!(
-                    !player_condition(target, comparison, 3, data, &snapshot),
-                    "target={target}, comparison={comparison:?}"
-                );
+    fn level_three_workshop_conditions_count_zero_and_require_actual_construction() {
+        let snapshot = with_player(3, PlayerSnapshot::default());
+        for kind in [target_type::PLAYER_DOORS, target_type::PLAYER_TRAPS] {
+            assert!(player_condition(kind, Some(comparison_type::EQUAL_TO), 3,
+                &[("targetId", 0), ("flag", 1), ("value", 0)], &snapshot));
+            for flag in [9, 17] {
+                assert!(!player_condition(kind, Some(comparison_type::GREATER_OR_EQUAL_TO), 3,
+                    &[("targetId", 3), ("flag", flag), ("value", 1)], &snapshot));
             }
         }
+    }
+
+    #[test]
+    fn campaign_button_matches_player_category_and_id_once() {
+        let kwd = player_tree_kwd(vec![
+            generic(1, target_type::GUI_BUTTON_PRESSED, None, REPEAT_ALWAYS, 0, 2,
+                &[("targetType", 4), ("targetId", 3)]),
+            action(2, action_type::FLAG, 0,
+                &[("flagId", 3), ("flag", flag_action_type::EQUAL), ("value", 7)]),
+        ], 1);
+        let mut system = TriggerSystem::new();
+        system.state_mut().press_gui_button(4, 4, 3);
+        system.state_mut().press_gui_button(3, 3, 3);
+        run_player(&mut system, &kwd, 3);
+        assert_eq!(system.state().flag(3), 0);
+        system.state_mut().press_gui_button(3, 4, 3);
+        run_player(&mut system, &kwd, 3);
+        assert!(system.state().pressed.is_empty());
+        assert_eq!(system.state().flag(3), 7);
     }
 
     /// `PlayerTriggerControl.java:197-203`: `PLAYER_KEEPER_SPELL`.

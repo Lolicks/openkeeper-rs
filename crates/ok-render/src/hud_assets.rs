@@ -136,7 +136,7 @@ pub enum HudAction {
     Objective,
     /// Иконка вкладки (`select(type, id)`): комната, заклинание, существо,
     /// дверь или ловушка.
-    Item(HudTab, i16),
+    Item(HudTab, i16, crate::hud::HudItemKind),
     /// `#back`/`#forward` прокрутки вкладки (`CustomScroll.back/forward`).
     TabScrollBack,
     TabScrollForward,
@@ -801,7 +801,7 @@ impl HudAssets {
                     && y <= panel[1] + panel[3];
                 if inside {
                     if let Some(worker) = items.iter().find(|item| item.is_worker) {
-                        return Some(HudAction::Item(active_tab, worker.id));
+                        return Some(HudAction::Item(active_tab, worker.id, worker.kind));
                     }
                 }
             }
@@ -831,7 +831,7 @@ impl HudAssets {
             };
             if let Some(area) = screen.rect(content_id) {
                 if let Some(index) = tab_item_index_at(area, items.len(), scroll, x, y) {
-                    return Some(HudAction::Item(active_tab, items[index].id));
+                    return Some(HudAction::Item(active_tab, items[index].id, items[index].kind));
                 }
             }
         }

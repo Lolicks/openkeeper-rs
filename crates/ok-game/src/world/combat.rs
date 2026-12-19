@@ -1587,6 +1587,9 @@ impl World {
         let damage = self.melee_damage_taken(kwd, id, target, pit_damage);
         // `dealMeleeDamage`: урон цели и `MELEE_HIT` об атакующем.
         if damage > 0 {
+            if self.creatures[target.0].invulnerable.is_none() {
+                self.creature_attackers.insert(target, self.creatures[id.0].side_id());
+            }
             self.set_damage(target, damage);
         }
         let attacker = &self.creatures[id.0];

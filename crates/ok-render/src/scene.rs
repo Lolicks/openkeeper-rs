@@ -5258,7 +5258,7 @@ impl App {
         let cursor = self.cursor?;
         let items = self.hud_state.active_items.clone()?;
         let assets = self.hud_assets.as_ref()?;
-        let HudAction::Item(tab, id) = assets.hit_with_items(
+        let HudAction::Item(tab, id, kind) = assets.hit_with_items(
             cursor.x as f32,
             cursor.y as f32,
             Some(&items),
@@ -5268,7 +5268,7 @@ impl App {
         else {
             return None;
         };
-        let item = items.iter().find(|item| item.id == id)?;
+        let item = items.iter().find(|item| item.id == id && item.kind == kind)?;
         let text_id = item.tooltip_string_id.or(item.description_string_id)?;
         let template = self.main_texts.get(u32::from(text_id))?.to_string();
         let mut replacer = hover_tooltip::TooltipReplacer::new("IconTextParser");
@@ -5301,7 +5301,8 @@ impl App {
                     );
             }
             HudTab::Workshop => {
-                if let Some(door) = self.kwd.doors.as_ref().and_then(|doors| doors.get(&id)) {
+                if kind == crate::hud::HudItemKind::Door {
+                    let door = self.kwd.doors.as_ref()?.get(&id)?;
                     let trap = self
                         .kwd
                         .traps
@@ -5990,7 +5991,7 @@ impl App {
         let items = self.hud_state.active_items.clone();
         let active_tab = self.hud_state.active_tab;
         let scroll = self.hud_state.tab_scroll;
-        let Some(HudAction::Item(tab, id)) = self.hud_assets.as_ref().and_then(|assets| {
+        let Some(HudAction::Item(tab, id, kind)) = self.hud_assets.as_ref().and_then(|assets| {
             assets.hit_with_items(
                 cursor.x as f32,
                 cursor.y as f32,
@@ -6012,11 +6013,7 @@ impl App {
             return false;
         }
         let item_id = u8::try_from(id).unwrap_or(0);
-        let is_door = self
-            .kwd
-            .doors
-            .as_ref()
-            .is_some_and(|doors| doors.contains_key(&item_id));
+        let is_door = kind == crate::hud::HudItemKind::Door;
         let target = match self.world.as_ref() {
             Some(world) => {
                 if is_door {
@@ -6415,7 +6412,18 @@ impl App {
                 log::debug!("HUD: Query (полноэкранная карта не перенесена)");
             }
             // `select(type, id)` из `PlayerScreenController`: режим руки.
-            HudAction::Item(tab, id) => {
+            HudAction::Item(tab, id, item_kind) => {
+                use crate::hud::HudItemKind;
+                if let Some(sim) = &mut self.simulation {
+                    let button = match item_kind {
+                        HudItemKind::Room => 1,
+                        HudItemKind::Creature => 2,
+                        HudItemKind::Door => 3,
+                        HudItemKind::Trap => 4,
+                        HudItemKind::Spell => 5,
+                    };
+                    sim.press_gui_button(LOCAL_PLAYER, button, id as u16);
+                }
                 // Карточка существа: левый клик поднимает следующее существо
                 // типа в руку, правый (ниже, в hud_right_click) зумит.
                 if tab == HudTab::Creatures {
@@ -6426,19 +6434,8 @@ impl App {
                 let kind = match tab {
                     HudTab::Rooms => InteractionKind::Room,
                     HudTab::Spells => InteractionKind::Spell,
-                    HudTab::Workshop => {
-                        // Мастерская: двери и ловушки различаются по id.
-                        if self
-                            .kwd
-                            .doors
-                            .as_ref()
-                            .is_some_and(|doors| doors.contains_key(&(id as u8)))
-                        {
-                            InteractionKind::Door
-                        } else {
-                            InteractionKind::Trap
-                        }
-                    }
+                    HudTab::Workshop if item_kind == HudItemKind::Door => InteractionKind::Door,
+                    HudTab::Workshop => InteractionKind::Trap,
                     HudTab::Creatures => InteractionKind::None,
                 };
                 // Звук выбора иконки (`select(type, id)`): комната,
