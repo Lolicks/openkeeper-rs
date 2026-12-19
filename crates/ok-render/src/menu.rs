@@ -1220,12 +1220,25 @@ impl MenuApp {
                 let mark = if self.progress.level_status(level) == LevelStatus::Completed { " +" } else { "" };
                 let label = format!("{}{}  [Enter]", level.file_name(), mark);
                 let mut buttons = vec![button(-113., 226., &label, 0)];
+                let columns = self.choices.len().min(4);
+                let rows = self.choices.len().div_ceil(columns);
+                let cell = (w / 4.5).min(180.);
+                let pitch = ((h - 150.) / rows as f32).clamp(32., 60.);
+                for (i, mission) in self.choices.iter().enumerate() {
+                    let x = w * 0.5 + ((i % columns) as f32 - columns as f32 * 0.5) * cell;
+                    let top = (h - 60. - rows as f32 * pitch) * 0.5 + (i / columns) as f32 * pitch;
+                    let done = self.progress.level_status(mission) == LevelStatus::Completed;
+                    let name = mission.file_name().replacen("Level", "Миссия ", 1);
+                    let title = format!("{}{}", name, if done { " +" } else { "" });
+                    buttons.push(([x + 3., top, cell - 6., pitch - 5.], title, i as i8 + 3));
+                }
                 if self.choices.len() > 1 {
                     buttons.push(button(-165., 48., "<", -1));
                     buttons.push(button(117., 48., ">", 1));
                 }
                 buttons
             }
+            BRIEFING_SCREEN => vec![button(-135., 270., "Начать миссию  [Enter]", 0)],
             "debriefing" => {
                 let campaign = self.debrief_level.as_ref().is_some_and(|l| l.kind == LevelType::Level);
                 let label = if !campaign { "OK" } else if !self.debrief_won { "Повторить" }
@@ -1242,7 +1255,10 @@ impl MenuApp {
     fn campaign_action(&mut self, action: i8) {
         if self.screen == SELECT_SCREEN {
             if self.choices.is_empty() { return; }
-            if action == 0 {
+            if action >= 3 {
+                self.choice = (action - 3) as usize;
+                self.select_campaign(self.choices[self.choice].clone());
+            } else if action == 0 {
                 self.select_campaign(self.choices[self.choice].clone());
             } else {
                 self.choice = (self.choice as isize + action as isize)
@@ -2250,11 +2266,20 @@ impl MenuApp {
             return;
         };
         let mut commands = screen.layout(width, height);
-        for (rect, text, _) in self.campaign_buttons(width, height) {
+        if self.screen == SELECT_SCREEN {
+            let title = if self.choices.is_empty() { "Карты кампании не найдены" } else { "Выберите миссию" };
+            commands.push(DrawCommand { rect: [0., 8., width, 52.], kind: DrawKind::Text {
+                text: title.into(), font: "Frontend20".into(), size: 24, color: 0xffff_d377,
+                halign: ok_ui::HAlign::Center, valign: ok_ui::VAlign::Center,
+            }});
+        }
+        for (rect, text, action) in self.campaign_buttons(width, height) {
             let over = self.cursor.is_some_and(|p| (rect[0]..rect[0]+rect[2]).contains(&(p.x as f32))
                 && (rect[1]..rect[1]+rect[3]).contains(&(p.y as f32)));
             commands.push(DrawCommand { rect, kind: DrawKind::Solid {
-                color: if over { 0xff50_3721 } else { 0xef20_1814 }
+                color: if over { 0xff50_3721 } else if action >= 3 && action as usize == self.choice + 3 {
+                    0xff58_185c
+                } else { 0xef20_1814 }
             }});
             commands.push(DrawCommand { rect, kind: DrawKind::Text {
                 text, font: "Frontend20".into(), size: 18, color: 0xffff_d377,
