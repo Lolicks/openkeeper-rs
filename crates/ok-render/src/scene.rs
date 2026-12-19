@@ -747,6 +747,7 @@ struct App {
     possession_last_position: [f32; 2],
     /// Словарь уровня `${level.N}` (`Interface/Texts/<LEVELn>.str`).
     level_texts: LevelTexts,
+    objectives: Vec<String>,
     /// Основной бандл `Interface/Texts/Text.str` для подсказок под курсором.
     main_texts: MainTexts,
     /// Элемент HUD с подсказкой, над которым курсор был в прошлом кадре:
@@ -5670,8 +5671,32 @@ impl App {
                 valign: ok_ui::VAlign::Top,
             },
         });
+        if self.pause_menu.page == PauseMenuPage::Objective {
+            let mut lines = Vec::new();
+            for (index, objective) in self.objectives.iter().enumerate() {
+                if index == 0 || index == 1 {
+                    let key = if index == 0 { 1408 } else { 1409 };
+                    if let Some(title) = self.main_texts.get(key) {
+                        lines.push(title.to_owned());
+                    }
+                }
+                lines.push(objective.clone());
+            }
+            commands.push(ok_ui::DrawCommand {
+                rect: [32.0, 94.0, width - 64.0, (height - 194.0).max(1.0)],
+                kind: ok_ui::DrawKind::Text {
+                    text: lines.join("\n\n"),
+                    font: "speechText/Ingame18".into(),
+                    size: 18,
+                    color: 0xffff_e6b0,
+                    halign: ok_ui::HAlign::Left,
+                    valign: ok_ui::VAlign::Top,
+                },
+            });
+        }
         let mut label_y = 70.0;
         for label in &self.pause_menu.labels {
+            if self.pause_menu.page == PauseMenuPage::Objective { break; }
             let text = match label.text {
                 crate::pause_menu::LabelText::Id(id) => {
                     self.main_texts.get(id).unwrap_or_default().to_string()
@@ -6353,10 +6378,11 @@ impl App {
             }
             // `pauseMenu()`/`onPaused`: optionsMenu виден, пока пауза.
             HudAction::PauseMenu => {
-                self.hud_state.options_visible = !self.hud_state.options_visible
+                self.open_pause_menu();
             }
             HudAction::Objective => {
-                self.hud_state.objective_visible = !self.hud_state.objective_visible
+                self.open_pause_menu();
+                self.pause_menu = PauseMenu::objective();
             }
             // `togglePanel` двигает bottomPanel; здесь — видимость сообщений.
             HudAction::TogglePanel => {
@@ -7934,6 +7960,23 @@ impl ApplicationHandler for App {
                 // `Utils.getMainTextResourceBundle`: основной бандл
                 // `Interface/Texts/Text.str` (подсказки, имена комнат).
                 self.main_texts = MainTexts::load(&self.dk2_root);
+                if self.shot.is_some() && std::env::var_os("OPENKEEPER_SHOT_OBJECTIVE").is_some() {
+                    self.open_pause_menu();
+                    self.pause_menu = PauseMenu::objective();
+                }
+                if let Some(info) = self.kwd.level.as_ref() {
+                    let base = info.text_table().and_then(|table| table.level_dict_file())
+                        .unwrap_or(info.name.as_str());
+                    let name = format!("{base}_BRIEFING");
+                    let briefing = LevelTexts::load(&self.dk2_root, Some(&name));
+                    self.objectives = (2..=5).filter_map(|i| briefing.text(i))
+                        .filter(|s| !s.trim().is_empty()).collect();
+                    if self.objectives.is_empty() {
+                        self.objectives.push(if info.description.trim().is_empty() {
+                            info.name.clone()
+                        } else { info.description.clone() });
+                    }
+                }
                 match MeshCache::open(&self.dk2_root.join("Data").join("Meshes.WAD")) {
                     Ok(m) => self.meshes = Some(m),
                     Err(e) => log::warn!("MeshCache недоступен: {e}"),
@@ -10482,6 +10525,7 @@ pub fn run(
         possession_target: None,
         possession_last_position: [0.0, 0.0],
         level_texts: LevelTexts::default(),
+        objectives: Vec::new(),
         main_texts: MainTexts::new(HashMap::new()),
         hovered_hint: false,
         disco_view: DiscoView::new(),

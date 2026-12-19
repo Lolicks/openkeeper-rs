@@ -1177,7 +1177,7 @@ impl TriggerControl {
                             return false;
                         }
                         let Some(def) = kwd.creatures.as_ref().and_then(|defs| defs.get(&c.creature_id)) else { return false };
-                        let threshold = super::CreatureMood::runtime_threshold(i32::from(def.attributes.unhappy_threshold));
+                        let threshold = crate::world::CreatureMood::runtime_threshold(i32::from(def.attributes.unhappy_threshold));
                         c.mood().is_some_and(|mood| mood.state(threshold) == 0)
                     }).count();
                     return compare(happy as i32, comparison, data_u32(data, "value") as i32);
