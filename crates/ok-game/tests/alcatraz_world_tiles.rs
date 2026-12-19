@@ -195,3 +195,121 @@ fn alcatraz_prison_doors() {
     assert_eq!(prison_tiles.len(), 60);
     assert!(prison_tiles.iter().all(|tile| tile.owner_id == 1));
 }
+
+#[cfg(test)]
+mod alcatraz_reporting {
+    use std::{
+        env, fs,
+        io::ErrorKind,
+        path::{Path, PathBuf},
+        process::{self, Command},
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    use super::common;
+    use ok_core::ConfigError;
+
+    const CHILD_MODE: &str = "OPENKEEPER_ALCATRAZ_REPORT_TEST_CHILD";
+    const TEST_NAME: &str = "alcatraz_reporting::actions_skip_is_truthful";
+    const PRIVATE_PATH: &str = "private-dk2-install-do-not-report";
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = env::temp_dir().join(format!("openkeeper-alcatraz-{}-{id}", process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("cannot create Alcatraz reporting fixture: {err}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn probe(mode: &str, dk2: &Path, summary: Option<&Path>) -> (bool, String) {
+        // Use the same test binary with isolated environment settings.
+        let mut cmd = Command::new(env::current_exe().expect("cannot locate test executable"));
+        cmd.args([TEST_NAME, "--exact", "--nocapture"])
+            .env(CHILD_MODE, mode)
+            .env("DK2_PATH", dk2)
+            .env("GITHUB_ACTIONS", "true")
+            .env_remove("GITHUB_STEP_SUMMARY");
+        if let Some(path) = summary {
+            cmd.env("GITHUB_STEP_SUMMARY", path);
+        }
+        let output = cmd.output().expect("cannot run Alcatraz reporting probe");
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!logs.contains(PRIVATE_PATH), "log leaked an install path");
+        (output.status.success(), logs)
+    }
+
+    #[test]
+    fn actions_skip_is_truthful() {
+        match env::var(CHILD_MODE).as_deref() {
+            Ok("no-config") => {
+                assert!(common::load_alcatraz_with_config(Err(ConfigError::NotFound)).is_none());
+                return;
+            }
+            Ok("detect") => {
+                assert!(common::load_alcatraz().is_none());
+                return;
+            }
+            Err(env::VarError::NotPresent) => {}
+            _ => panic!("unknown Alcatraz reporting probe mode"),
+        }
+
+        let scratch = Scratch::new();
+        let dk2 = scratch.0.join(PRIVATE_PATH);
+        // Empty Data is accepted by Config, but no proprietary files are needed.
+        fs::create_dir_all(dk2.join("Data")).expect("cannot create synthetic Data directory");
+        let summary_path = scratch.0.join("summary.md");
+        fs::write(&summary_path, "previous step summary\n").expect("cannot seed synthetic summary");
+
+        let (success, logs) = probe("no-config", &dk2, Some(&summary_path));
+        assert!(success, "{logs}");
+        assert!(logs.contains("SKIPPED (no assertions)"));
+        let (success, logs) = probe("detect", &dk2, Some(&summary_path));
+        assert!(success, "{logs}");
+        assert!(logs.contains("SKIPPED (no assertions)"));
+        let summary = fs::read_to_string(&summary_path).expect("cannot read synthetic summary");
+        assert!(!summary.contains(PRIVATE_PATH), "summary leaked an install path");
+        assert_eq!(
+            summary,
+            concat!(
+                "previous step summary\n",
+                "- **SKIPPED (no assertions)**: `alcatraz_reporting::actions_skip_is_truthful` — DK2 configuration unavailable. Not evidence of DK2 parity.\n",
+                "- **SKIPPED (no assertions)**: `alcatraz_reporting::actions_skip_is_truthful` — Alcatraz.kwd unavailable. Not evidence of DK2 parity.\n",
+            )
+        );
+
+        // A directory cannot be opened for append; both malformed CI destinations fail.
+        let (success, logs) = probe("detect", &dk2, Some(&scratch.0));
+        assert!(!success && logs.contains("cannot append skipped Alcatraz check"));
+        let (success, logs) = probe("detect", &dk2, None);
+        assert!(!success && logs.contains("Actions must provide GITHUB_STEP_SUMMARY"));
+
+        // DK2_PATH was explicitly supplied, but removal of empty Data invalidates it.
+        fs::remove_dir(dk2.join("Data")).expect("cannot invalidate synthetic install");
+        let (success, logs) = probe("detect", &dk2, Some(&summary_path));
+        assert!(!success && logs.contains("DK2_PATH is set but invalid"));
+        assert!(!logs.contains("SKIPPED (no assertions)"));
+        assert_eq!(
+            fs::read_to_string(summary_path).expect("cannot reread synthetic summary"),
+            summary
+        );
+    }
+}
