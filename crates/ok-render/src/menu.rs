@@ -1644,6 +1644,10 @@ impl MenuApp {
         self.spot_hover = None;
         self.dragging_slider = None;
         self.on_screen_start(screen);
+        if screen == "start" {
+            self.ensure_frontend();
+            self.apply_camera_sweep("EnginePath250", true);
+        }
         if is_map {
             prepare_map_buttons(&mut self.doc);
             self.ensure_frontend();
@@ -2346,7 +2350,7 @@ impl MenuApp {
 
         let elapsed = self.start.elapsed().as_secs_f32();
         // 3D-карта кампании: сцена строится каждый кадр (база внутри клона).
-        let frontend_scene = if self.screen == SELECT_SCREEN {
+        let frontend_scene = if matches!(self.screen.as_str(), "start" | SELECT_SCREEN) {
             self.frontend.as_ref().map(|frontend| {
                 frontend.scene(&self.progress, self.spot_hover, elapsed)
             })
