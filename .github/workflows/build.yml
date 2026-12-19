@@ -93,12 +93,20 @@ jobs:
           cp .github/parity/*ParityTest.java "$test_dir/"
           cp .github/parity/Installed*Probe.java "$test_dir/"
           cd java-reference
-          # Maven Central иногда отвечает 429/таймаутом: короткие повторы
-          # на загрузке зависимостей, а не перезапуск всей сборки.
+          # Повторяем команду для временных ошибок Maven Central.
+          # После четвёртого сбоя пробрасываем код Gradle, а не статус sleep.
           for attempt in 1 2 3 4; do
-            ./gradlew --no-daemon -I ../.github/parity/navigation-probe.gradle test --tests 'toniarts.openkeeper.tools.convert.map.*ParityTest' && break
-            echo "Gradle попытка $attempt не удалась, повтор через $((attempt * 15)) с" >&2
-            sleep $((attempt * 15))
+            if ./gradlew --no-daemon -I ../.github/parity/navigation-probe.gradle test --tests 'toniarts.openkeeper.tools.convert.map.*ParityTest'; then
+              break
+            else
+              status=$?
+              if [ "$attempt" -eq 4 ]; then
+                echo "Проверки паритета Java не прошли после $attempt попыток (код $status)" >&2
+                exit "$status"
+              fi
+              echo "Gradle попытка $attempt не удалась, повтор через $((attempt * 15)) с" >&2
+              sleep $((attempt * 15))
+            fi
           done
       - uses: actions/upload-artifact@v4
         if: failure()
