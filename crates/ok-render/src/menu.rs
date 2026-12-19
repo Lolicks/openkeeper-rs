@@ -558,7 +558,7 @@ fn escape_target(screen: &str) -> Option<&'static str> {
     match screen {
         "singlePlayer" => Some("start"),
         "confirmNewCampaign" => Some("singlePlayer"),
-        SELECT_SCREEN | SKIRMISH_LOBBY_SCREEN => Some("singlePlayer"),
+        SELECT_SCREEN | SKIRMISH_LOBBY_SCREEN | "debriefing" => Some("singlePlayer"),
         SKIRMISH_MAP_SCREEN => Some(SKIRMISH_LOBBY_SCREEN),
         OPTIONS_MAIN => Some("start"),
         OPTIONS_GRAPHICS | OPTIONS_SOUND | OPTIONS_CONTROL => Some(OPTIONS_MAIN),
@@ -616,8 +616,25 @@ fn cutscene_viewable(def: &CutsceneDef, progress: &CampaignProgress) -> bool {
     }
 }
 
+fn campaign_choices(progress: &CampaignProgress) -> Vec<CampaignLevel> {
+    let mut result = Vec::new();
+    for number in 1..=progress.next_playable_level().min(LAST_LEVEL) {
+        if variations(number).is_empty() {
+            result.push(CampaignLevel::new(LevelType::Level, number));
+        } else {
+            for variation in variations(number) {
+                result.push(CampaignLevel::with_variation(LevelType::Level, number, *variation));
+            }
+        }
+    }
+    result
+}
+
 #[cfg(windows)]
 struct MenuApp {
+    choices: Vec<CampaignLevel>,
+    choice: usize,
+    debrief_won: bool,
     window: Option<Window>,
     renderer: Option<d3d9::Renderer>,
     doc: UiDocument,
@@ -809,6 +826,9 @@ impl MenuApp {
             lobby_selection: 0,
             map_selection: 0,
             debrief_level: None,
+            choices: Vec::new(),
+            choice: 0,
+            debrief_won: false,
         })
     }
 
@@ -1123,15 +1143,7 @@ impl MenuApp {
     /// поэтому камера остаётся на последней записи 251.
     fn open_campaign_level(&mut self) {
         self.pending = None;
-        self.ensure_frontend();
-        if self.frontend.is_some() {
-            self.apply_camera_sweep("EnginePath251", false);
-            self.show_screen(SELECT_SCREEN);
-        } else {
-            let next = self.progress.next_playable_level();
-            log::warn!("меню: 3D-карта недоступна — брифинг уровня {next}");
-            self.select_level(next);
-        }
+        self.show_screen(SELECT_SCREEN);
     }
 
     /// Пересчитать действие под указателем и залогировать смену hover.
@@ -1191,12 +1203,80 @@ impl MenuApp {
         frontend.pick(origin, direction)
     }
 
+    fn campaign_buttons(&self, w: f32, h: f32) -> Vec<([f32; 4], String, i8)> {
+        let y = h - 50.0;
+        let cx = (w * 0.5).max(310.0).min(w - 175.0);
+        let button = |offset: f32, width, label: &str, action| {
+            ([cx + offset, y, width, 40.0], label.to_owned(), action)
+        };
+        match self.screen.as_str() {
+            SELECT_SCREEN => {
+                let Some(level) = self.choices.get(self.choice) else { return Vec::new() };
+                let mark = if self.progress.level_status(level) == LevelStatus::Completed { " +" } else { "" };
+                let label = format!("{}{}  [Enter]", level.file_name(), mark);
+                let mut buttons = vec![button(-113., 226., &label, 0)];
+                if self.choices.len() > 1 {
+                    buttons.push(button(-165., 48., "<", -1));
+                    buttons.push(button(117., 48., ">", 1));
+                }
+                buttons
+            }
+            "debriefing" => {
+                let campaign = self.debrief_level.as_ref().is_some_and(|l| l.kind == LevelType::Level);
+                let label = if !campaign { "OK" } else if !self.debrief_won { "Повторить" }
+                    else if self.progress.next_playable_level() > LAST_LEVEL { "Кампания пройдена" }
+                    else { "Продолжить" };
+                let mut buttons = vec![button(-160., 214., label, 0)];
+                if campaign { buttons.push(button(60., 100., "Карта", 2)); }
+                buttons
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn campaign_action(&mut self, action: i8) {
+        if self.screen == SELECT_SCREEN {
+            if self.choices.is_empty() { return; }
+            if action == 0 {
+                self.select_campaign(self.choices[self.choice].clone());
+            } else {
+                self.choice = (self.choice as isize + action as isize)
+                    .rem_euclid(self.choices.len() as isize) as usize;
+            }
+        } else if self.screen == "debriefing" {
+            let Some(level) = self.debrief_level.clone().filter(|l| l.kind == LevelType::Level) else {
+                self.show_screen("singlePlayer");
+                return;
+            };
+            let next = self.progress.next_playable_level();
+            if action == 2 {
+                self.open_campaign_level();
+            } else if !self.debrief_won {
+                self.select_campaign(level);
+            } else if next > LAST_LEVEL {
+                self.show_screen("singlePlayer");
+            } else if !variations(next).is_empty() {
+                self.open_campaign_level();
+            } else {
+                self.select_level(next);
+            }
+        } else if self.screen == BRIEFING_SCREEN && action == 0 {
+            self.begin_pending_level();
+        }
+    }
+
     fn click(&mut self, event_loop: &ActiveEventLoop) {
         let Some(position) = self.cursor else { return };
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 {
             return;
+        }
+        for ([x, y, w, h], _, action) in self.campaign_buttons(size.width as f32, size.height as f32) {
+            if (x..x+w).contains(&(position.x as f32)) && (y..y+h).contains(&(position.y as f32)) {
+                self.campaign_action(action);
+                return;
+            }
         }
         let action = self.doc.screen(&self.screen).and_then(|screen| {
             screen.layout(size.width as f32, size.height as f32);
@@ -1311,13 +1391,7 @@ impl MenuApp {
                 if self.pending.is_some() {
                     log::warn!("меню: брифинг закрыт — карта кампании");
                     self.pending = None;
-                    self.ensure_frontend();
-                    if self.frontend.is_some() {
-                        self.apply_camera_sweep("EnginePath251", false);
-                        self.show_screen(SELECT_SCREEN);
-                    } else {
-                        self.show_screen("singlePlayer");
-                    }
+                    self.open_campaign_level();
                 } else {
                     log::warn!("меню: отмена без уровня — singlePlayer");
                     self.show_screen("singlePlayer");
@@ -1552,6 +1626,11 @@ impl MenuApp {
         if is_map {
             prepare_map_buttons(&mut self.doc);
             self.ensure_frontend();
+            self.apply_camera_sweep("EnginePath251", false);
+            self.choices = campaign_choices(&self.progress);
+            self.choices.retain(|level| level.resolve_path(&self.dk2_root).is_file());
+            self.choice = self.choices.iter().position(|level| level.level == self.progress.next_playable_level())
+                .unwrap_or_else(|| self.choices.len().saturating_sub(1));
             if let Some(frontend) = &self.frontend {
                 let now = self.start.elapsed().as_secs_f32();
                 frontend.set_arrows_visible(true);
@@ -2007,10 +2086,9 @@ impl MenuApp {
                 // Java PlayerState.endGame (только победа): увеличить
                 // попытки, отметить COMPLETED, LEVEL_NUMBER = level + 1 и
                 // сохранить настройки. Поражение прогресс не меняет.
-                let next_level = game.level.level.saturating_add(1);
-                let attempts = self.progress.increase_attempts(&game.level);
-                self.progress.mark_completed(&game.level);
-                self.progress.set_level_number(next_level);
+                self.progress.record_win(&game.level);
+                let attempts = self.progress.level_attempts(&game.level);
+                let next_level = self.progress.next_playable_level();
                 if let Err(error) = self.progress.save() {
                     log::error!(
                         "меню: сохранить прохождение {}: {error}",
@@ -2072,6 +2150,7 @@ impl MenuApp {
 
     /// Дебрифинг с итогом (`fillDebriefingScreen`) или `start`, если его нет.
     fn show_debriefing(&mut self, won: bool) {
+        self.debrief_won = won;
         if fill_debriefing(&mut self.doc, &self.assets.texts, won) {
             // Заголовок (`GameLevel.getTitle`), картинки целей и речь
             // ментора — как в Java для сыгранного уровня.
@@ -2149,6 +2228,17 @@ impl MenuApp {
             return;
         };
         let mut commands = screen.layout(width, height);
+        for (rect, text, _) in self.campaign_buttons(width, height) {
+            let over = self.cursor.is_some_and(|p| (rect[0]..rect[0]+rect[2]).contains(&(p.x as f32))
+                && (rect[1]..rect[1]+rect[3]).contains(&(p.y as f32)));
+            commands.push(DrawCommand { rect, kind: DrawKind::Solid {
+                color: if over { 0xff50_3721 } else { 0xef20_1814 }
+            }});
+            commands.push(DrawCommand { rect, kind: DrawKind::Text {
+                text, font: "Frontend20".into(), size: 18, color: 0xffff_d377,
+                halign: ok_ui::HAlign::Center, valign: ok_ui::VAlign::Center,
+            }});
+        }
         if let Some(action) = self.hovered.clone() {
             if let Some(label) = hover_label(&screen.root, &action) {
                 highlight(&mut commands, &label);
@@ -2318,6 +2408,11 @@ impl ApplicationHandler for MenuApp {
                         Ok("sound") => self.show_screen(OPTIONS_SOUND),
                         Ok("skirmish") => self.start_skirmish(),
                         Ok("campaign") => self.show_screen(SELECT_SCREEN),
+                        Ok("briefing") => self.select_level(self.progress.next_playable_level().min(LAST_LEVEL)),
+                        Ok("debriefing") => {
+                            self.debrief_level = Some(choose_level(&self.dk2_root, 1));
+                            self.show_debriefing(false);
+                        }
                         _ => self.show_screen("start"),
                     }
                 }
@@ -2355,6 +2450,15 @@ impl ApplicationHandler for MenuApp {
                     self.skip_cutscene();
                     return;
                 }
+                if event.state == ElementState::Pressed && !event.repeat && self.game.is_none()
+                    && matches!(self.screen.as_str(), SELECT_SCREEN | BRIEFING_SCREEN | "debriefing") {
+                    match event.physical_key {
+                        PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => self.campaign_action(0),
+                        PhysicalKey::Code(KeyCode::ArrowLeft) if self.screen == SELECT_SCREEN => self.campaign_action(-1),
+                        PhysicalKey::Code(KeyCode::ArrowRight) if self.screen == SELECT_SCREEN => self.campaign_action(1),
+                        _ => {}
+                    }
+                }
                 if event.state == ElementState::Pressed
                     && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
                 {
@@ -2365,13 +2469,7 @@ impl ApplicationHandler for MenuApp {
                             // Esc на брифинге = Cancel (`cancelLevelSelect`).
                             if self.pending.is_some() {
                                 self.pending = None;
-                                self.ensure_frontend();
-                                if self.frontend.is_some() {
-                                    self.apply_camera_sweep("EnginePath251", false);
-                                    self.show_screen(SELECT_SCREEN);
-                                } else {
-                                    self.show_screen("singlePlayer");
-                                }
+                                self.open_campaign_level();
                             } else {
                                 self.show_screen("singlePlayer");
                             }
@@ -2630,6 +2728,8 @@ fn fill_briefing(
     };
 
     prepare_briefing_buttons(screen);
+    screen.set_visible("mainObjectivePanel", true);
+    screen.set_visible("subObjectivePanel", true);
     // Картинки по умолчанию не рисуются (у узлов нет `filename`).
     hide_briefing_image(screen, "mainObjectiveImage");
     hide_briefing_image(screen, "subObjectiveImage");
@@ -2763,11 +2863,9 @@ fn hide_briefing_image(screen: &mut Screen, id: &str) {
     }
 }
 
-/// Скрыть панель: у `ok_ui` нет `hide`, поэтому убираем её содержимое.
+/// Панель используется повторно при выборе другой миссии.
 fn hide_briefing_panel(screen: &mut Screen, id: &str) {
-    if let Some(node) = find_node_mut(&mut screen.root, id) {
-        node.children.clear();
-    }
+    screen.set_visible(id, false);
 }
 
 /// Дать кнопкам брифинга видимый размер и подпись: Nifty-шаблоны
@@ -3457,6 +3555,38 @@ mod tests {
             "openkeeper-menu-{}-{tag}.properties",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn all_campaign_routes_survive_reloads_and_replays() {
+        for six in ["a", "b"] {
+            for eleven in ["a", "b", "c"] {
+                for fifteen in ["a", "b"] {
+                    let path = temp_properties(&format!("route-{six}{eleven}{fifteen}"));
+                    let mut progress = CampaignProgress::new(&path);
+                    progress.set("MusicVolume", "0.25");
+                    for n in 1..=LAST_LEVEL {
+                        assert_eq!(progress.next_playable_level(), n);
+                        let levels = campaign_choices(&progress);
+                        assert!(levels.iter().all(|l| l.level <= n));
+                        let suffix = match n { 6 => six, 11 => eleven, 15 => fifteen, _ => "" };
+                        let mission = levels.iter().find(|l| l.level == n && l.variation() == suffix).unwrap();
+                        progress.record_win(mission);
+                        progress.save().unwrap();
+                        progress = CampaignProgress::load(&path).unwrap();
+                        assert_eq!(progress.level_status(mission), LevelStatus::Completed);
+                        assert_eq!(progress.level_number(), n + 1);
+                    }
+                    assert_eq!(campaign_choices(&progress).len(), 24);
+                    for kind in [LevelType::Level, LevelType::Secret, LevelType::MPD, LevelType::Skirmish] {
+                        progress.record_win(&CampaignLevel::new(kind, 1));
+                        assert_eq!(progress.level_number(), 21);
+                    }
+                    assert_eq!(progress.get("MusicVolume"), Some("0.25"));
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+        }
     }
 
     /// Файл этапов загрузки: целое 0..=100, остальное игнорируется.

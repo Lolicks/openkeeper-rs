@@ -645,7 +645,21 @@ impl CampaignProgress {
                 fs::create_dir_all(parent)?;
             }
         }
-        fs::write(&self.path, self.to_properties())
+        // Не обнулять единственный файл кампании при прерывании записи.
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let tmp = self.path.with_extension(format!("{}.{}.tmp", std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)));
+        let mut file = fs::File::create_new(&tmp)?;
+        let result = (|| {
+            file.write_all(self.to_properties().as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &self.path)
+        })();
+        if result.is_err() { let _ = fs::remove_file(tmp); }
+        result
     }
 
     /// Ключ числа попыток: `LEVEL_ATTEMPTS<level><var>`.
@@ -774,6 +788,19 @@ impl CampaignProgress {
     /// Отметить уровень пройденным.
     pub fn mark_completed(&mut self, level: &CampaignLevel) {
         self.set_level_status(level, LevelStatus::Completed);
+    }
+
+    /// Повторная победа и дополнительные режимы не сдвигают кампанию назад.
+    pub fn record_win(&mut self, level: &CampaignLevel) {
+        match level.kind {
+            LevelType::Level if (1..=LAST_LEVEL).contains(&level.level) => {
+                self.increase_attempts(level);
+                self.mark_completed(level);
+                self.set_level_number(self.next_playable_level());
+            }
+            LevelType::MPD => self.mark_completed(level),
+            _ => {}
+        }
     }
 
     /// Текущий номер уровня (`LevelNumber`, по умолчанию 0).
