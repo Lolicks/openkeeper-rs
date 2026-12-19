@@ -1917,7 +1917,7 @@ impl World {
                 recorded_state: None,
                 state_started_at: 0.0,
                 // CreaturesController: голод только при hungerFill > 0, отсчёт с момента появления
-                hunger: (def.attributes.hunger_fill > 0).then(|| super::CreatureHunger::new(0.0, 0)),
+                hunger: (def.attributes.hunger_fill > 0).then(|| super::CreatureHunger::new(self.game_time, 0)),
                 hunger_fill: attrs.hunger_fill,
                 eat_work: None,
                 // CreaturesController: сон только при timeSleep > 0, без кровати

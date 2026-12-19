@@ -1415,6 +1415,32 @@ mod tests {
     }
 
     #[test]
+    fn hunger_counts_from_each_creatures_own_spawn_time() {
+        let (mut kwd, _) = fixture(false);
+        let def = kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap();
+        def.attributes.hunger_fill = 2;
+        def.attributes.hunger_rate = 30.0;
+        let mut world = World::new(&kwd, &[OWNER]).expect("world");
+        let placed = crate::world::WorldCreatureId(0); // The single keeper creature placed by the fixture.
+        assert_eq!(world.creatures[placed.0].hunger().unwrap().last_eat_time, 0.0);
+
+        world.game_time = 120.0;
+        let recruit = world
+            .spawn_creature(&kwd, 1, OWNER, [8.0, 2.0], 1, SpawnKind::Entrance)
+            .expect("late recruit");
+        // Java CreaturesController.loadCreature starts the clock at creation.
+        // CreatureController.isHungry charges only full intervals since that instant.
+        assert!(world.is_hungry(&kwd, placed, 120.0));
+        assert_eq!(world.creatures[placed.0].hunger().unwrap().amount_needed, 8);
+        assert!(!world.is_hungry(&kwd, recruit, 120.0));
+        assert_eq!(world.creatures[recruit.0].hunger().unwrap().last_eat_time, 120.0);
+        assert!(!world.is_hungry(&kwd, recruit, 149.0));
+        assert!(world.is_hungry(&kwd, recruit, 150.0));
+        let hunger = world.creatures[recruit.0].hunger().unwrap();
+        assert_eq!((hunger.last_eat_time, hunger.amount_needed), (150.0, 2));
+    }
+
+    #[test]
     fn place_spawn_has_no_ai_and_conjure_falls() {
         let (kwd, mut world) = fixture(false);
         world.game_time = 0.0;
