@@ -4787,7 +4787,14 @@ pub(crate) fn build_frontend_scene(
     // Приватные аргументы `build_scene` — дефолтные, как при обычной
     // перестройке статики (`App::rebuild_scene`).
     let pending_tagged = PendingTaggedTiles::default();
-    let ambient = AmbientGrid::from_world(world, kwd);
+    let mut ambient = AmbientGrid::from_world(world, kwd);
+    // The frontend room includes the vault several tiles above its floor lights.
+    // Keep material detail visible there while preserving stronger tile lighting.
+    for color in &mut ambient.colors {
+        for (channel, minimum) in color.iter_mut().zip([104, 91, 79]) {
+            *channel = (*channel).max(minimum);
+        }
+    }
     let static_sources = collect_static_lights(world, kwd);
     let static_lights = LightField::new(static_sources.clone());
     let mut baked_sources = static_sources;
