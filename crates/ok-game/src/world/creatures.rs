@@ -1917,7 +1917,7 @@ impl World {
                 recorded_state: None,
                 state_started_at: 0.0,
                 // CreaturesController: голод только при hungerFill > 0, отсчёт с момента появления
-                hunger: (def.attributes.hunger_fill > 0).then(|| super::CreatureHunger::new(0.0, 0)),
+                hunger: (def.attributes.hunger_fill > 0).then(|| super::CreatureHunger::new(self.game_time, 0)),
                 hunger_fill: attrs.hunger_fill,
                 eat_work: None,
                 // CreaturesController: сон только при timeSleep > 0, без кровати
@@ -2302,7 +2302,21 @@ impl World {
         tile: (u16, u16),
         player_id: u8,
     ) -> bool {
-        if tile.0 >= self.width || tile.1 >= self.height {
+        self.drop_hand_creature_at_position_for_player(
+            id, tile, [f32::from(tile.0), f32::from(tile.1)], player_id,
+        )
+    }
+
+    /// As in GameWorldController.drop(), validate against the picked tile but
+    /// place the creature at the ray hit. The tile alone cannot recover X/Z.
+    pub fn drop_hand_creature_at_position_for_player(
+        &mut self,
+        id: WorldCreatureId,
+        tile: (u16, u16),
+        position: [f32; 2],
+        player_id: u8,
+    ) -> bool {
+        if !position.iter().all(|v| v.is_finite()) || tile.0 >= self.width || tile.1 >= self.height {
             return false;
         }
         let Some(creature) = self.creatures.get(id.0) else { return false };
@@ -2326,7 +2340,7 @@ impl World {
         let effect = self.drop_room_effect(tile, owner_id, creature_id, worker);
 
         let creature = &mut self.creatures[id.0];
-        creature.pose.position = [f32::from(tile.0), f32::from(tile.1)];
+        creature.pose.position = position;
         creature.hand_carried = false;
         creature.fall_recovery = None;
         creature.stop_navigation();
@@ -2413,7 +2427,7 @@ impl World {
                 GameEvent::new(GameEventType::CreatureLand).about_creature(
                     id,
                     creature_id,
-                    [f32::from(tile.0), f32::from(tile.1)],
+                    position,
                 ),
             );
         }
@@ -2425,7 +2439,7 @@ impl World {
             GameEvent::new(GameEventType::Dropped).about_creature(
                 id,
                 creature_id,
-                [f32::from(tile.0), f32::from(tile.1)],
+                position,
             ),
         );
         true
@@ -3684,6 +3698,40 @@ mod tests {
         );
         assert_eq!(creature.position()[1], DROP_HEIGHT);
         assert!(!creature.hand_carried());
+    }
+
+    #[test]
+    fn hand_drop_preserves_java_pointed_coordinates() {
+        // Same vertical rays as tile_picker.trace: Java returns two different
+        // hit positions on (2,2). GameWorldController.dropCreature preserves
+        // those coordinates in Position; only the drop height is substituted.
+        for hit in [[2.25, 1.75], [1.75, 2.375]] {
+            let (_kwd, mut world) = fixture();
+            let id = world.push_test_creature([1.0, 1.0], OWNER, false, true);
+            assert_eq!(world.take_hand_creature_at((1, 1), OWNER), Some(id));
+            world.take_game_events();
+            assert!(world.drop_hand_creature_at_position_for_player(id, (2, 2), hit, OWNER));
+            assert_eq!(world.creature(id).unwrap().position(), [hit[0], DROP_HEIGHT, hit[1]]);
+            let events = world.take_game_events();
+            let event = events.iter().find(|e| e.event_type == GameEventType::Dropped).unwrap();
+            let pos = event.position.unwrap();
+            assert_eq!([pos[0], pos[2]], hit);
+            assert_eq!(event.tile, Some((2, 2)));
+        }
+    }
+
+    #[test]
+    fn rejected_pointed_drop_preserves_hand_and_emits_nothing() {
+        let (_kwd, mut world) = fixture();
+        let id = world.push_test_creature([1.0, 1.0], OWNER, false, true);
+        assert_eq!(world.take_hand_creature_at((1, 1), OWNER), Some(id));
+        world.take_game_events();
+        let before = world.creature(id).unwrap().position();
+        assert!(!world.drop_hand_creature_at_position_for_player(id, (WIDTH, 2), [WIDTH as f32, 2.0], OWNER));
+        let creature = world.creature(id).unwrap();
+        assert!(creature.hand_carried());
+        assert_eq!(creature.position(), before);
+        assert!(world.take_game_events().is_empty());
     }
 
     /// U34: подъём и сброс существа публикуют `PICKED_UP`/`DROPPED`.

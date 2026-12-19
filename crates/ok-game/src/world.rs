@@ -3386,6 +3386,7 @@ impl World {
         let Some(room) = self.rooms.get(room_index as usize).cloned() else {
             return;
         };
+        self.capture_scriptable_portal(room_index, room.room_id, player_id);
         // `AbstractRoomController.captured` -> `objectControls.captured`:
         // сердце в захваченной комнате меняет владельца вместе с комнатой,
         // поэтому его `Mana` переходит новому хранителю.
