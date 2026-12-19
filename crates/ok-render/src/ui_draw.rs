@@ -90,11 +90,22 @@ pub fn build<T: TexturePresence + ?Sized>(
     let glyph_maps: Vec<HashMap<u32, usize>> = fonts
         .iter()
         .map(|font| {
-            font.glyphs
+            let mut map: HashMap<u32, usize> = font.glyphs
                 .iter()
                 .enumerate()
                 .map(|(index, glyph)| (glyph.character, index))
-                .collect()
+                .collect();
+            // Russian BF4 fonts can store Cyrillic at Windows-1251 byte positions.
+            // Keep native Unicode entries and the original STR codes intact.
+            if !map.contains_key(&0x410) && map.contains_key(&0xc0) {
+                for (code, slot) in (0x410..=0x44f).zip(0xc0..=0xff)
+                    .chain([(0x401, 0xa8), (0x451, 0xb8)]) {
+                    if let Some(&index) = map.get(&slot) {
+                        map.entry(code).or_insert(index);
+                    }
+                }
+            }
+            map
         })
         .collect();
     let line_heights: Vec<f32> = fonts.iter().map(line_height).collect();
@@ -653,6 +664,14 @@ mod tests {
             0xFFFF_FFFF,
         )];
         assert!(build(&commands, &fonts, &textures).is_empty());
+    }
+
+    #[test]
+    fn russian_bf4_buttons_accept_unicode_labels() {
+        let fonts = [font_with("Frontend20", 20, vec![glyph('À', 0, 0, 4, 4, 5)])];
+        let commands = [text_cmd([0., 0., 100., 28.], "А", "Frontend20", 20,
+            0xffff_ffff, HAlign::Left, VAlign::Top)];
+        assert_eq!(build(&commands, &fonts, &FakeTextures(Vec::new()))[0].vertices.len(), 6);
     }
 
     #[test]
