@@ -771,6 +771,12 @@ pub struct TriggerControl {
 }
 
 impl TriggerControl {
+    /// Только достижимые из корня узлы, без исполнения действий.
+    pub fn has_win_action(&self) -> bool {
+        self.nodes.iter().any(|node| matches!(node.kind,
+            NodeKind::Action { action_type: action_type::WIN_GAME }))
+    }
+
     /// `TriggerLoader.load(triggerId)` + `TriggerControl` конструктор.
     /// Возвращает `None` для `triggerId == 0` (в Java конструктор бросает
     /// исключение, если корень не загрузился).
@@ -811,7 +817,12 @@ impl TriggerControl {
             return;
         }
         let mut id = first_id;
+        let mut siblings = HashSet::new();
         loop {
+            if !siblings.insert(id) {
+                eprintln!("ok-game trigger: cycle in sibling chain at {id}");
+                break;
+            }
             let Some(trigger) = triggers.get(&id).copied() else {
                 eprintln!("ok-game trigger: trigger id {id} is missing from level triggers");
                 break;
@@ -4804,6 +4815,17 @@ mod tests {
             .expect("keeper 4")
             .available_rooms()
             .is_empty());
+    }
+
+    #[test]
+    fn campaign_win_must_be_reachable_from_the_player_root() {
+        let mut tree = vec![
+            always_active(1, 1, 1, 0),
+            action(2, action_type::WIN_GAME, 0, &[]),
+        ];
+        assert!(!TriggerControl::load(&tree, 1, Some(3)).unwrap().has_win_action());
+        tree[0] = always_active(1, 1, 0, 2);
+        assert!(TriggerControl::load(&tree, 1, Some(3)).unwrap().has_win_action());
     }
 
     /// `GUI_TRANSITION_ENDS`: `!isInTransition()`, переходов нет — true.

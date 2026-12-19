@@ -8464,19 +8464,32 @@ impl ApplicationHandler for App {
 /// (`setGeneralText` в субтитре `speechText`) и затемнением; `SPACE`
 /// (здесь любая клавиша/клик) закрывает окно с записанным итогом.
 fn end_game_commands(result: GameResult, text: &str, width: f32, height: f32) -> Vec<ok_ui::DrawCommand> {
-    let _ = result;
+    let (title, color) = match result {
+        GameResult::Won => ("Победа", 0xffff_d377),
+        GameResult::Lost => ("Поражение", 0xffff_8568),
+        GameResult::None => return Vec::new(),
+    };
     let mut commands = vec![ok_ui::DrawCommand {
         rect: [0.0, 0.0, width, height],
         kind: ok_ui::DrawKind::Solid {
             color: 0xC000_0000,
         },
     }];
-    if !text.is_empty() {
+    commands.push(ok_ui::DrawCommand {
+        rect: [0.0, height * 0.35, width, 100.0],
+        kind: ok_ui::DrawKind::Text {
+            text: format!("{title}\n[Enter]"),
+            font: "Ingame28".into(), size: 28, color,
+            halign: ok_ui::HAlign::Center,
+            valign: ok_ui::VAlign::Center,
+        },
+    });
+    if !text.is_empty() && !text.contains("${level.") {
         commands.push(ok_ui::DrawCommand {
             rect: [width * 0.05, height * 0.88, width * 0.9, height * 0.12 - 8.0],
             kind: ok_ui::DrawKind::Text {
                 text: text.to_string(),
-                font: "Ingame18".to_string(),
+                font: "speechText/Ingame18".to_string(),
                 size: 18,
                 color: 0xFFBB_BCBB,
                 halign: ok_ui::HAlign::Center,

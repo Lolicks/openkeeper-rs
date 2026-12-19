@@ -635,6 +635,7 @@ struct MenuApp {
     choices: Vec<CampaignLevel>,
     choice: usize,
     debrief_won: bool,
+    mission_seconds: i32,
     window: Option<Window>,
     renderer: Option<d3d9::Renderer>,
     doc: UiDocument,
@@ -714,6 +715,9 @@ struct MenuApp {
 /// Дочерний процесс уровня: итог читается после его выхода.
 struct PendingGame {
     child: std::process::Child,
+    recorded: bool,
+    started: Instant,
+    elapsed: Option<i32>,
     level: CampaignLevel,
     result_path: PathBuf,
     /// Файл этапов загрузки (`OPENKEEPER_PROGRESS_FILE`): дочерний
@@ -829,6 +833,7 @@ impl MenuApp {
             choices: Vec::new(),
             choice: 0,
             debrief_won: false,
+            mission_seconds: 0,
         })
     }
 
@@ -1975,6 +1980,9 @@ impl MenuApp {
                 log::warn!("меню: игра запущена, pid {}", child.id());
                 self.game = Some(PendingGame {
                     child,
+                    recorded: false,
+                    started: Instant::now(),
+                    elapsed: None,
                     level,
                     result_path,
                     progress_path,
@@ -2020,6 +2028,25 @@ impl MenuApp {
 
     /// Опрос дочерней игры; вызывается из `about_to_wait` каждый тик.
     fn poll_game(&mut self) {
+        // Дочернее окно остаётся открытым до нажатия клавиши. Фиксируем
+        // победу, пока виден экран результата, без повторного зачёта на выходе.
+        if let Some(game) = self.game.as_mut() {
+            if game.elapsed.is_none() && game.result_path.is_file() {
+                let outcome = read_level_outcome(&game.result_path);
+                if outcome != LevelOutcome::None {
+                    game.elapsed = Some(game.started.elapsed().as_secs().min(i32::MAX as u64) as i32);
+                }
+                if outcome == LevelOutcome::Won && game.level.kind != LevelType::Skirmish {
+                    if let Ok(mut progress) = CampaignProgress::load(self.progress.path()) {
+                        progress.record_win(&game.level);
+                        if progress.save().is_ok() {
+                            game.recorded = true;
+                            self.progress = progress;
+                        }
+                    }
+                }
+            }
+        }
         if let Some(game) = &self.game {
             if CampaignProgress::located_secret_level(&game.level).is_some() {
                 let path = game.result_path.with_extension("secret");
@@ -2053,6 +2080,8 @@ impl MenuApp {
     /// Игра завершилась: показать окно меню и экран итога.
     fn finish_game(&mut self, mut game: PendingGame) {
         let _ = game.child.wait();
+        self.mission_seconds = game.elapsed.unwrap_or_else(||
+            game.started.elapsed().as_secs().min(i32::MAX as u64) as i32);
         // Пауза дочерней игры пишет тот же файл, что и меню.
         if let Ok(latest) = CampaignProgress::load(self.progress.path()) {
             self.progress = latest;
@@ -2086,19 +2115,11 @@ impl MenuApp {
                 // Java PlayerState.endGame (только победа): увеличить
                 // попытки, отметить COMPLETED, LEVEL_NUMBER = level + 1 и
                 // сохранить настройки. Поражение прогресс не меняет.
-                self.progress.record_win(&game.level);
-                let attempts = self.progress.level_attempts(&game.level);
-                let next_level = self.progress.next_playable_level();
-                if let Err(error) = self.progress.save() {
-                    log::error!(
-                        "меню: сохранить прохождение {}: {error}",
-                        game.level.file_name()
-                    );
-                } else {
-                    log::warn!(
-                        "меню: {} пройден (попытка {attempts}), LevelNumber={next_level}",
-                        game.level.file_name()
-                    );
+                if !game.recorded {
+                    self.progress.record_win(&game.level);
+                    if let Err(error) = self.progress.save() {
+                        log::error!("меню: сохранить прохождение {}: {error}", game.level.file_name());
+                    }
                 }
                 // Порт `pendingCutsceneLevel`: катсцена победы только у
                 // кампанейного уровня типа Level, затем дебрифинг.
@@ -2160,6 +2181,7 @@ impl MenuApp {
                 // заглушками "?" — их данные приходят от игрового сервера.
                 if let Some(screen) = self.doc.screen_mut("debriefing") {
                     screen.set_text("attemptsAtLevel", &self.progress.level_attempts(&level).to_string());
+                    screen.set_text("timeTaken", &time_to_string(self.mission_seconds));
                 }
                 let base = briefing_base_name(&level, &self.dk2_root);
                 if let Some(bundle) = load_briefing_bundle(&self.assets, &level, &base) {
