@@ -489,20 +489,20 @@ impl World {
         }
     }
 
-    /// M10: скриптовый спавн через портал (`GENERATE_CREATURE`) участвует
-    /// в каденции портала: `generatedCount` растёт (следующий цикл
-    /// длиннее — `скорость + generated²`), но часы цикла при этом
-    /// НЕ сбрасываются (в отличие от обычного спавна портала).
-    ///
-    /// Точка вызова (делает ветка триггеров): обработчик
-    /// `GENERATE_CREATURE` в `world/triggers_logic.rs` — после успешного
-    /// `spawn_creature` в центре портала, с индексом комнаты портала
-    /// (сейчас там теряется индекс — находится только центр).
-    ///
-    /// Видимость `pub(crate)`, а не `pub(super)`: `triggers_logic`
-    /// подключается в корне крейта (`lib.rs`, `#[path]`), и `pub(super)`-
-    /// метод из этого модуля ему недоступен, как у `spawn_hero_party_at`.
-    #[cfg(test)]
+    /// ThreeByThreeController.captured resets the cadence at capture, not at
+    /// the next scan (which may run after GENERATE_CREATURE in the new owner).
+    pub(super) fn capture_scriptable_portal(&mut self, index: u32, room_id: u8, owner_id: u8) {
+        if room_id == PORTAL_ROOM_ID {
+            self.creature_spawn.entrances.insert(index, EntranceState {
+                owner_id,
+                last_spawn_time: self.game_time,
+                generated_count: 0,
+                last_preparation_time: -1.0,
+            });
+        }
+    }
+
+    /// Record one successful scripted arrival without advancing the portal clock.
     pub(crate) fn note_scripted_spawn(&mut self, room_index: u32) {
         if let Some(state) = self.creature_spawn.entrances.get_mut(&room_index) {
             state.generated_count += 1;
@@ -1687,6 +1687,64 @@ mod tests {
         world.tick_creature_spawn(&kwd, &mut rng);
         assert_eq!(count(&world, 2), 0);
         world.game_time = 11.0;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert_eq!(count(&world, 2), 1);
+    }
+
+    // Pinned Java: PortalSpawnCooldownTest.closedPortalMatchesNativeLevelOneGenerationChecks
+    // and failedScriptedCreationDoesNotCountOrRestartClock. Use TriggerSystem rather
+    // than calling the bookkeeping helper: the old dispatcher silently discarded this event.
+    #[test]
+    fn mission_generated_creature_updates_only_the_successful_portal_cycle() {
+        use crate::triggers_logic::TriggerSystem;
+        use ok_assets::kwd::catalog::Player;
+        use ok_assets::kwd::triggers::{action_type, Trigger, TriggerAction, TriggerCommon};
+
+        for (creature_id, generated) in [(3u32, true), (99, false)] {
+            for initial_scan in [false, true] {
+                let (mut kwd, mut world) = fixture(false);
+                kwd.players = Some([(OWNER, Player {
+                    player_id: OWNER, trigger_id: 1, ..Player::default()
+                })].into());
+                kwd.triggers = Some(vec![Trigger::Action(TriggerAction {
+                    common: TriggerCommon {
+                        id: 1,
+                        data: [("creatureId".to_owned(), creature_id), ("level".to_owned(), 1)].into(),
+                        ..TriggerCommon::default()
+                    },
+                    action_type: action_type::GENERATE_CREATURE,
+                })]);
+                let mut rng = JavaRandom::new(1);
+                if initial_scan {
+                    world.tick_creature_spawn(&kwd, &mut rng);
+                }
+                world.game_time = 5.0;
+                TriggerSystem::new().tick(&kwd, &mut world, 5.0, 1.0);
+                assert_eq!(count(&world, 3), usize::from(generated));
+                world.game_time = 10.0;
+                world.tick_creature_spawn(&kwd, &mut rng);
+                assert_eq!(count(&world, 2), usize::from(!generated), "tick at original deadline");
+                world.game_time = 11.0;
+                world.tick_creature_spawn(&kwd, &mut rng);
+                assert_eq!(count(&world, 2), 1, "success adds one second, not a clock reset");
+            }
+        }
+    }
+
+    #[test]
+    fn recapture_between_scans_restarts_only_that_portal_clock() {
+        let (kwd, mut world) = fixture(false);
+        let portal = world.rooms.iter().position(|room| room.room_id == PORTAL_ROOM_ID).unwrap() as u32;
+        let mut rng = JavaRandom::new(1);
+        world.tick_creature_spawn(&kwd, &mut rng);
+        world.game_time = 4.0;
+        world.transfer_room(&kwd, portal, 4);
+        world.game_time = 5.0;
+        world.transfer_room(&kwd, portal, OWNER);
+        world.game_time = 14.75;
+        world.tick_creature_spawn(&kwd, &mut rng);
+        assert_eq!(count(&world, 2), 0);
+        world.game_time = 15.0;
         world.tick_creature_spawn(&kwd, &mut rng);
         assert_eq!(count(&world, 2), 1);
     }
