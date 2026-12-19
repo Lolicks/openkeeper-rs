@@ -289,7 +289,7 @@ impl World {
 
     /// Порт `ObjectsController.loadObject` в объёме Portal Gem: новый объект
     /// на тайле Сердца, владелец — герои (`Player.GOOD_PLAYER_ID`).
-    fn load_portal_gem(&mut self, kwd: &KwdFile, tile: (u16, u16)) {
+    pub(crate) fn load_portal_gem(&mut self, kwd: &KwdFile, tile: (u16, u16)) {
         let position = [
             f32::from(tile.0),
             super::object_position_y(OBJECT_PORTAL_GEM_ID),

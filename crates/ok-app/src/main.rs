@@ -131,6 +131,19 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("campaign-check") => match rest.get(1) {
+            Some(path) => match check_campaign_mission(Path::new(path), &config) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("{path}: {error}");
+                    ExitCode::FAILURE
+                }
+            },
+            None => {
+                eprintln!("openkeeper-rs campaign-check <mission.kwd>");
+                ExitCode::FAILURE
+            }
+        },
         Some("map") => match rest.get(1) {
             Some(k) => cmd_map(Path::new(k), &config),
             None => {
@@ -388,6 +401,34 @@ fn cmd_verify(wad_path: &Path) -> ExitCode {
 }
 
 /// Порт проверки KWD-уровня: LEVEL + карта + все каталоги по путям.
+fn check_campaign_mission(path: &Path, config: &Config) -> Result<(), String> {
+    use ok_game::level_simulation::LevelSimulation;
+    use ok_game::triggers_logic::TriggerControl;
+    const LOCAL: u8 = 3;
+    let mut kwd = KwdLevel::load(path).map_err(|e| e.to_string())?;
+    kwd.load_level_set(&config.dk2_path).map_err(|e| e.to_string())?;
+    let players = kwd.players.as_ref().ok_or("missing player catalog")?;
+    let root = players.get(&LOCAL).ok_or("missing local keeper")?.trigger_id;
+    let triggers = kwd.triggers.as_deref().ok_or("missing mission triggers")?;
+    let control = TriggerControl::load(triggers, root, Some(LOCAL)).ok_or("missing local trigger root")?;
+    if !control.has_win_action() {
+        return Err(format!("no WIN_GAME under player {LOCAL} root {root}"));
+    }
+    let ids: Vec<_> = players.keys().copied().collect();
+    let mut world = ok_game::World::new(&kwd, &ids).ok_or("cannot create world")?;
+    world.enable_fog_of_war(&kwd, LOCAL);
+    let mut simulation = LevelSimulation::local_session(&world, 42, LOCAL);
+    let mut ticks = 0;
+    simulation.advance_to(&mut world, &kwd, std::time::Duration::from_secs(1), |_, _| ticks += 1);
+    let result = world.game_result(LOCAL);
+    if ticks == 0 || !matches!(result, ok_game::world::GameResult::None) {
+        return Err(format!("unexpected startup state {result:?} after {ticks} ticks"));
+    }
+    println!("campaign-ok root={root} triggers={} ticks={ticks} rooms={} creatures={}",
+        triggers.len(), world.rooms.len(), world.creatures().count());
+    Ok(())
+}
+
 fn cmd_map(kwd_path: &Path, config: &Config) -> ExitCode {
     let mut kwd = match KwdLevel::load(kwd_path) {
         Ok(k) => k,

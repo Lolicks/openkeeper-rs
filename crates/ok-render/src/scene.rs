@@ -747,6 +747,7 @@ struct App {
     possession_last_position: [f32; 2],
     /// Словарь уровня `${level.N}` (`Interface/Texts/<LEVELn>.str`).
     level_texts: LevelTexts,
+    objectives: Vec<String>,
     /// Основной бандл `Interface/Texts/Text.str` для подсказок под курсором.
     main_texts: MainTexts,
     /// Элемент HUD с подсказкой, над которым курсор был в прошлом кадре:
@@ -5258,7 +5259,7 @@ impl App {
         let cursor = self.cursor?;
         let items = self.hud_state.active_items.clone()?;
         let assets = self.hud_assets.as_ref()?;
-        let HudAction::Item(tab, id) = assets.hit_with_items(
+        let HudAction::Item(tab, id, kind) = assets.hit_with_items(
             cursor.x as f32,
             cursor.y as f32,
             Some(&items),
@@ -5268,7 +5269,7 @@ impl App {
         else {
             return None;
         };
-        let item = items.iter().find(|item| item.id == id)?;
+        let item = items.iter().find(|item| item.id == id && item.kind == kind)?;
         let text_id = item.tooltip_string_id.or(item.description_string_id)?;
         let template = self.main_texts.get(u32::from(text_id))?.to_string();
         let mut replacer = hover_tooltip::TooltipReplacer::new("IconTextParser");
@@ -5301,7 +5302,8 @@ impl App {
                     );
             }
             HudTab::Workshop => {
-                if let Some(door) = self.kwd.doors.as_ref().and_then(|doors| doors.get(&id)) {
+                if kind == crate::hud::HudItemKind::Door {
+                    let door = self.kwd.doors.as_ref()?.get(&id)?;
                     let trap = self
                         .kwd
                         .traps
@@ -5669,8 +5671,32 @@ impl App {
                 valign: ok_ui::VAlign::Top,
             },
         });
+        if self.pause_menu.page == PauseMenuPage::Objective {
+            let mut lines = Vec::new();
+            for (index, objective) in self.objectives.iter().enumerate() {
+                if index == 0 || index == 1 {
+                    let key = if index == 0 { 1408 } else { 1409 };
+                    if let Some(title) = self.main_texts.get(key) {
+                        lines.push(title.to_owned());
+                    }
+                }
+                lines.push(objective.clone());
+            }
+            commands.push(ok_ui::DrawCommand {
+                rect: [32.0, 94.0, width - 64.0, (height - 194.0).max(1.0)],
+                kind: ok_ui::DrawKind::Text {
+                    text: lines.join("\n\n"),
+                    font: "speechText/Ingame18".into(),
+                    size: 18,
+                    color: 0xffff_e6b0,
+                    halign: ok_ui::HAlign::Left,
+                    valign: ok_ui::VAlign::Top,
+                },
+            });
+        }
         let mut label_y = 70.0;
         for label in &self.pause_menu.labels {
+            if self.pause_menu.page == PauseMenuPage::Objective { break; }
             let text = match label.text {
                 crate::pause_menu::LabelText::Id(id) => {
                     self.main_texts.get(id).unwrap_or_default().to_string()
@@ -5990,7 +6016,7 @@ impl App {
         let items = self.hud_state.active_items.clone();
         let active_tab = self.hud_state.active_tab;
         let scroll = self.hud_state.tab_scroll;
-        let Some(HudAction::Item(tab, id)) = self.hud_assets.as_ref().and_then(|assets| {
+        let Some(HudAction::Item(tab, id, kind)) = self.hud_assets.as_ref().and_then(|assets| {
             assets.hit_with_items(
                 cursor.x as f32,
                 cursor.y as f32,
@@ -6012,11 +6038,7 @@ impl App {
             return false;
         }
         let item_id = u8::try_from(id).unwrap_or(0);
-        let is_door = self
-            .kwd
-            .doors
-            .as_ref()
-            .is_some_and(|doors| doors.contains_key(&item_id));
+        let is_door = kind == crate::hud::HudItemKind::Door;
         let target = match self.world.as_ref() {
             Some(world) => {
                 if is_door {
@@ -6356,10 +6378,11 @@ impl App {
             }
             // `pauseMenu()`/`onPaused`: optionsMenu виден, пока пауза.
             HudAction::PauseMenu => {
-                self.hud_state.options_visible = !self.hud_state.options_visible
+                self.open_pause_menu();
             }
             HudAction::Objective => {
-                self.hud_state.objective_visible = !self.hud_state.objective_visible
+                self.open_pause_menu();
+                self.pause_menu = PauseMenu::objective();
             }
             // `togglePanel` двигает bottomPanel; здесь — видимость сообщений.
             HudAction::TogglePanel => {
@@ -6415,7 +6438,18 @@ impl App {
                 log::debug!("HUD: Query (полноэкранная карта не перенесена)");
             }
             // `select(type, id)` из `PlayerScreenController`: режим руки.
-            HudAction::Item(tab, id) => {
+            HudAction::Item(tab, id, item_kind) => {
+                use crate::hud::HudItemKind;
+                if let Some(sim) = &mut self.simulation {
+                    let button = match item_kind {
+                        HudItemKind::Room => 1,
+                        HudItemKind::Creature => 2,
+                        HudItemKind::Door => 3,
+                        HudItemKind::Trap => 4,
+                        HudItemKind::Spell => 5,
+                    };
+                    sim.press_gui_button(LOCAL_PLAYER, button, id as u16);
+                }
                 // Карточка существа: левый клик поднимает следующее существо
                 // типа в руку, правый (ниже, в hud_right_click) зумит.
                 if tab == HudTab::Creatures {
@@ -6426,19 +6460,8 @@ impl App {
                 let kind = match tab {
                     HudTab::Rooms => InteractionKind::Room,
                     HudTab::Spells => InteractionKind::Spell,
-                    HudTab::Workshop => {
-                        // Мастерская: двери и ловушки различаются по id.
-                        if self
-                            .kwd
-                            .doors
-                            .as_ref()
-                            .is_some_and(|doors| doors.contains_key(&(id as u8)))
-                        {
-                            InteractionKind::Door
-                        } else {
-                            InteractionKind::Trap
-                        }
-                    }
+                    HudTab::Workshop if item_kind == HudItemKind::Door => InteractionKind::Door,
+                    HudTab::Workshop => InteractionKind::Trap,
                     HudTab::Creatures => InteractionKind::None,
                 };
                 // Звук выбора иконки (`select(type, id)`): комната,
@@ -7937,6 +7960,23 @@ impl ApplicationHandler for App {
                 // `Utils.getMainTextResourceBundle`: основной бандл
                 // `Interface/Texts/Text.str` (подсказки, имена комнат).
                 self.main_texts = MainTexts::load(&self.dk2_root);
+                if self.shot.is_some() && std::env::var_os("OPENKEEPER_SHOT_OBJECTIVE").is_some() {
+                    self.open_pause_menu();
+                    self.pause_menu = PauseMenu::objective();
+                }
+                if let Some(info) = self.kwd.level.as_ref() {
+                    let base = info.text_table().and_then(|table| table.level_dict_file())
+                        .unwrap_or(info.name.as_str());
+                    let name = format!("{base}_BRIEFING");
+                    let briefing = LevelTexts::load(&self.dk2_root, Some(&name));
+                    self.objectives = (2..=5).filter_map(|i| briefing.text(i))
+                        .filter(|s| !s.trim().is_empty()).collect();
+                    if self.objectives.is_empty() {
+                        self.objectives.push(if info.description.trim().is_empty() {
+                            info.name.clone()
+                        } else { info.description.clone() });
+                    }
+                }
                 match MeshCache::open(&self.dk2_root.join("Data").join("Meshes.WAD")) {
                     Ok(m) => self.meshes = Some(m),
                     Err(e) => log::warn!("MeshCache недоступен: {e}"),
@@ -8424,19 +8464,32 @@ impl ApplicationHandler for App {
 /// (`setGeneralText` в субтитре `speechText`) и затемнением; `SPACE`
 /// (здесь любая клавиша/клик) закрывает окно с записанным итогом.
 fn end_game_commands(result: GameResult, text: &str, width: f32, height: f32) -> Vec<ok_ui::DrawCommand> {
-    let _ = result;
+    let (title, color) = match result {
+        GameResult::Won => ("Победа", 0xffff_d377),
+        GameResult::Lost => ("Поражение", 0xffff_8568),
+        GameResult::None => return Vec::new(),
+    };
     let mut commands = vec![ok_ui::DrawCommand {
         rect: [0.0, 0.0, width, height],
         kind: ok_ui::DrawKind::Solid {
             color: 0xC000_0000,
         },
     }];
-    if !text.is_empty() {
+    commands.push(ok_ui::DrawCommand {
+        rect: [0.0, height * 0.35, width, 100.0],
+        kind: ok_ui::DrawKind::Text {
+            text: format!("{title}\n[Enter]"),
+            font: "Ingame28".into(), size: 28, color,
+            halign: ok_ui::HAlign::Center,
+            valign: ok_ui::VAlign::Center,
+        },
+    });
+    if !text.is_empty() && !text.contains("${level.") {
         commands.push(ok_ui::DrawCommand {
             rect: [width * 0.05, height * 0.88, width * 0.9, height * 0.12 - 8.0],
             kind: ok_ui::DrawKind::Text {
                 text: text.to_string(),
-                font: "Ingame18".to_string(),
+                font: "speechText/Ingame18".to_string(),
                 size: 18,
                 color: 0xFFBB_BCBB,
                 halign: ok_ui::HAlign::Center,
@@ -10485,6 +10538,7 @@ pub fn run(
         possession_target: None,
         possession_last_position: [0.0, 0.0],
         level_texts: LevelTexts::default(),
+        objectives: Vec::new(),
         main_texts: MainTexts::new(HashMap::new()),
         hovered_hint: false,
         disco_view: DiscoView::new(),

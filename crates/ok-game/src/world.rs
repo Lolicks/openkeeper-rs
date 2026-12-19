@@ -1036,6 +1036,9 @@ pub struct World {
     /// В `WorldCreature` такого поля нет (см. `creatures.rs`), поэтому
     /// состояние живёт в мире — отклонение, видимое координатору.
     pub(crate) portal_gem_creatures: HashSet<WorldCreatureId>,
+    pub(crate) battle_losses: BTreeMap<u8, i32>,
+    pub(crate) battle_kills: BTreeMap<u8, i32>,
+    creature_attackers: HashMap<WorldCreatureId, u8>,
     /// Общий мастер-выключатель генераторов эффектов (действие
     /// `TOGGLE_EFFECT_GENERATOR` в порте; в Java общего флага нет, только
     /// per-id `EffectGeneratorsController.setEnabled`). По умолчанию включён;
@@ -1290,6 +1293,9 @@ impl World {
             on_dungeon_breach: None,
             on_enemy_breach: None,
             portal_gem_creatures: HashSet::new(),
+            battle_losses: BTreeMap::new(),
+            battle_kills: BTreeMap::new(),
+            creature_attackers: HashMap::new(),
             effect_generators_enabled: true,
             effect_generators: Vec::new(),
             dirty_tiles: Vec::new(),

@@ -1349,6 +1349,9 @@ impl World {
                     }
                     self.shot_set_alight(kwd, shot, target);
                 }
+                if flight.shot_data1 > 0 {
+                    self.creature_attackers.insert(target, flight.owner_id);
+                }
                 self.creatures[target.0].add_damage(flight.shot_data1);
             }
             Some(ShotHitThing::Trap(index)) => {
@@ -1425,6 +1428,9 @@ impl World {
         }
         for id in hits {
             // `damageArea` в Java — статический `setDamage`.
+            if flight.shot_data1 > 0 {
+                self.creature_attackers.insert(id, flight.owner_id);
+            }
             self.creatures[id.0].add_damage(flight.shot_data1);
         }
     }
@@ -1471,7 +1477,12 @@ impl World {
             }
             match target {
                 // `damageFromOrigin` в Java — статический `setDamage`.
-                AreaTarget::Creature(id) => self.creatures[id.0].add_damage(damage),
+                AreaTarget::Creature(id) => {
+                    if damage > 0 {
+                        self.creature_attackers.insert(id, flight.owner_id);
+                    }
+                    self.creatures[id.0].add_damage(damage);
+                }
                 AreaTarget::Object(id) => {
                     self.damage_object(id, damage);
                 }
