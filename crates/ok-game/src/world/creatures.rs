@@ -1917,7 +1917,7 @@ impl World {
                 recorded_state: None,
                 state_started_at: 0.0,
                 // CreaturesController: голод только при hungerFill > 0, отсчёт с момента появления
-                hunger: (def.attributes.hunger_fill > 0).then(|| super::CreatureHunger::new(self.game_time, 0)),
+                hunger: (def.attributes.hunger_fill > 0).then(|| super::CreatureHunger::new(0.0, 0)),
                 hunger_fill: attrs.hunger_fill,
                 eat_work: None,
                 // CreaturesController: сон только при timeSleep > 0, без кровати
@@ -2340,7 +2340,7 @@ impl World {
         let effect = self.drop_room_effect(tile, owner_id, creature_id, worker);
 
         let creature = &mut self.creatures[id.0];
-        creature.pose.position = position;
+        creature.pose.position = [f32::from(tile.0), f32::from(tile.1)];
         creature.hand_carried = false;
         creature.fall_recovery = None;
         creature.stop_navigation();

@@ -489,20 +489,7 @@ impl World {
         }
     }
 
-    /// ThreeByThreeController.captured resets the cadence at capture, not at
-    /// the next scan (which may run after GENERATE_CREATURE in the new owner).
-    pub(super) fn capture_scriptable_portal(&mut self, index: u32, room_id: u8, owner_id: u8) {
-        if room_id == PORTAL_ROOM_ID {
-            self.creature_spawn.entrances.insert(index, EntranceState {
-                owner_id,
-                last_spawn_time: self.game_time,
-                generated_count: 0,
-                last_preparation_time: -1.0,
-            });
-        }
-    }
-
-    /// Record one successful scripted arrival without advancing the portal clock.
+    #[cfg(test)]
     pub(crate) fn note_scripted_spawn(&mut self, room_index: u32) {
         if let Some(state) = self.creature_spawn.entrances.get_mut(&room_index) {
             state.generated_count += 1;

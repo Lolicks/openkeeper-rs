@@ -1852,20 +1852,26 @@ impl TriggerControl {
                 let creature_id = data_u16(&data, "creatureId") as i16;
                 let level = data_u32(&data, "level").min(255) as u8;
                 let player_id = self.player_id.unwrap_or(0);
-                let entrance = world.rooms.iter().enumerate().find_map(|(index, room)| {
-                    if room.destroyed || room.owner_id != player_id || room.room_id != ROOM_PORTAL_ID {
-                        return None;
-                    }
-                    room.center().map(|center| (index as u32, center))
-                });
-                if let Some((index, (x, y))) = entrance {
-                    let spawned = world.spawn_creature(
-                        kwd, creature_id, player_id, [x as f32, y as f32], level, SpawnKind::Entrance,
+                // `ICreatureEntrance.getEntranceCoordinate`: у Портала
+                // (`ThreeByThreeController`) это `roomInstance.getCenter()`
+                // (только у Сердца FiveByFiveRotated берёт матричный старт).
+                let entrance = world
+                    .rooms
+                    .iter()
+                    .filter(|room| {
+                        !room.destroyed && room.owner_id == player_id && room.room_id == ROOM_PORTAL_ID
+                    })
+                    .find_map(|room| room.center());
+                if let Some((x, y)) = entrance {
+                    // `PlayerTriggerControl.java:358`: `SpawnType.ENTRANCE`.
+                    world.spawn_creature(
+                        kwd,
+                        creature_id,
+                        player_id,
+                        [x as f32, y as f32],
+                        level,
+                        SpawnKind::Entrance,
                     );
-                    if spawned.is_some() {
-                        // PlayerTriggerControl.generateCreature: onSpawn(getLastSpawnTime(), id).
-                        world.note_scripted_spawn(index);
-                    }
                 }
             }
             // `TriggerControl.java:279-286`: без action point Java не спавнит
