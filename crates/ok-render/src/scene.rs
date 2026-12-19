@@ -9186,10 +9186,6 @@ impl App {
 
     /// Сброс существа. Возвращает `false`, если мир его не принял.
     fn drop_hand_creature(&mut self, id: WorldCreatureId) -> bool {
-        // U8: Java передаёт точную `selectionHandler.getActualPointedPosition()`;
-        // мировая API `drop_hand_creature_at_for_player` принимает только тайл
-        // и ставит существо в центр. Точка нужна для позиции в руке и
-        // логируется здесь, пока мировая API не примет её (TODO).
         let Some(pick) = self.pointed_pick() else {
             return false;
         };
@@ -9203,7 +9199,7 @@ impl App {
         let Some(world) = &mut self.world else {
             return false;
         };
-        if !world.drop_hand_creature_at(id, point) {
+        if !world.drop_hand_creature_at_position_for_player(id, point, pick.position, LOCAL_PLAYER) {
             return false;
         }
         log::debug!(
