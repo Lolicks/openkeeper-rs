@@ -4842,6 +4842,22 @@ pub(crate) fn build_frontend_scene(
         // Меню без наведения: подсветки нет.
         None,
     );
+    // Lift the vault's diffuse light above the tabletop. Texture modulation
+    // keeps dark mortar dark while increasing the contrast of the stone faces.
+    for batch in &scene.batches {
+        if batch.unlit || batch.alpha_blend || batch.alpha_additive {
+            continue;
+        }
+        for vertex in &mut scene.vertices[batch.start..batch.start + batch.count] {
+            let height = ((vertex.y - 1.7) / 0.65).clamp(0.0, 1.0);
+            if height > 0.0 {
+                let gain = 1.0 + 0.7 * height * height * (3.0 - 2.0 * height);
+                let [alpha, red, green, blue] = vertex.color.to_be_bytes();
+                let channel = |c: u8| (f32::from(c) * gain).round() as u8;
+                vertex.color = argb(channel(red), channel(green), channel(blue), alpha);
+            }
+        }
+    }
     // Extras добавляются после упаковки/освещения обычной сцены.
     let mut groups = Vec::new();
     let mut index_by_key = HashMap::new();
