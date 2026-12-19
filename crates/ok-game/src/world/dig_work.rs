@@ -1537,12 +1537,12 @@ impl World {
         }
     }
 
-    /// `FetchObjectTask`: ближайший подходящий предмет на своей земле.
+    /// `FetchObjectTask`: предмет с минимальной оценкой на своей земле.
     /// Предметы в хранилище комнат и золото не перевозятся этой задачей
-    /// (золото берёт `CarryGoldToTreasuryTask`). Очки — дистанция + 100:
-    /// приоритет задачи в Java читает приоритет подбора предмета из
-    /// данных KWD (`FetchObjectTask.getPriority` →
-    /// `GameObject.pickUpPriority`), данные не разобраны.
+    /// (золото берёт `CarryGoldToTreasuryTask`). Очки — дистанция плюс
+    /// `GameObject.pickUpPriority` из каталога KWD, как в Java.
+    /// Для объекта без определения сохраняется прежняя оценка с 100:
+    /// это защитный случай Rust, а не семантика Java для приоритета 0.
     /// Достижимость не проверяется, предметы не резервируются —
     /// прежнее поведение подбора.
     fn fetch_object_candidate(
@@ -1577,7 +1577,12 @@ impl World {
             if !self.has_storage_for_object(kwd, object) {
                 continue;
             }
-            let score = distance(start, tile) + 100;
+            let priority = kwd
+                .objects
+                .as_ref()
+                .and_then(|objects| objects.get(&object.object_id))
+                .map_or(100, |definition| u32::from(definition.pick_up_priority));
+            let score = distance(start, tile) + priority;
             if best.is_none_or(|(best_score, ..)| score < best_score) {
                 best = Some((score, object_id, tile));
             }
@@ -2242,8 +2247,8 @@ impl World {
 
     /// Перевозки, доступные безработному рабочему: `updateCrateDeliveryTasks`
     /// и задачи `FetchCorpseTask`/`CaptureEnemyCreatureTask`/
-    /// `RescueCreatureTask`/`FetchObjectTask` — все с приоритетом 100
-    /// (`AbstractTask`). Кандидаты попадают в общий пул с копанием
+    /// `RescueCreatureTask` (обычный приоритет 100) и
+    /// `FetchObjectTask` (приоритет из KWD). Кандидаты попадают в общий пул с копанием
     /// (`task_candidates`), где порядок решает
     /// `TaskWorkerPriorityComparator`. Возвращает кандидатов
     /// (очки, задача, тайл) и число просьб `WANTED_PRISONER`.
@@ -2260,8 +2265,7 @@ impl World {
         // задач копания и перевозки берёт и `FetchObjectTask` предмета на
         // своей земле. Приоритет задачи — приоритет подбора предмета из
         // данных KWD (`FetchObjectTask.getPriority` →
-        // `GameObject.pickUpPriority`); данные не разобраны, задача
-        // считается обычной (100).
+        // `GameObject.pickUpPriority`).
         if let Some((points, object, tile)) = self.fetch_object_candidate(kwd, start, owner) {
             candidates.push((
                 points,
@@ -3415,8 +3419,14 @@ mod tests {
     /// Мастерской записи нет (`ObjectsController.addRoomCrate` без
     /// `addItem` — владелец виден на полу).
     fn drop_crate(world: &mut World, x: f32, z: f32, owner: u8) -> WorldObjectId {
+        drop_crate_with_object_id(world, x, z, owner, 40)
+    }
+
+    fn drop_crate_with_object_id(
+        world: &mut World, x: f32, z: f32, owner: u8, object_id: u8,
+    ) -> WorldObjectId {
         let id = world.push_object(super::super::WorldObject {
-            object_id: 40,
+            object_id,
             owner_id: owner,
             position: [x, super::super::FLOOR_HEIGHT, z],
             rotation: 0.0,
@@ -3435,6 +3445,78 @@ mod tests {
             super::super::CrateComponent { kind: ResearchableType::Trap, type_id: 1 },
         );
         id
+    }
+
+    #[test]
+    fn fetch_object_without_definition_keeps_fallback() {
+        let mut kwd = crate_fetch_kwd();
+        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+        let id = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+        for objects in [None, Some(std::collections::BTreeMap::new())] {
+            kwd.objects = objects;
+            assert_eq!(
+                world.fetch_object_candidate(&kwd, (6, 5), PLAYER),
+                Some((101, id, (5, 5)))
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_object_uses_shared_pickup_priority() {
+        use ok_assets::kwd::catalog::GameObject;
+
+        let mut cases = 0;
+        for line in include_str!("../../tests/fixtures/dig_work.trace").lines() {
+            let Some(trace) = line.strip_prefix("# pickup|") else {
+                continue;
+            };
+            cases += 1;
+            let fields: Vec<_> = trace.split('|').collect();
+            assert_eq!(fields.len(), 6, "{line}");
+            let name = fields[0];
+            let near_priority = fields[1].parse::<u8>().expect("near priority");
+            let far_priority = fields[2].parse::<u8>().expect("far priority");
+            let mut kwd = crate_fetch_kwd();
+            kwd.objects = Some(
+                [(40, near_priority), (41, far_priority)]
+                    .into_iter()
+                    .map(|(object_id, pick_up_priority)| {
+                        let definition = GameObject {
+                            object_id,
+                            pick_up_priority,
+                            ..GameObject::default()
+                        };
+                        (object_id, definition)
+                    })
+                    .collect(),
+            );
+            let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+            let worker = WorldCreatureId(0);
+            let near = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+            assert_eq!(
+                world.fetch_object_candidate(&kwd, (6, 5), PLAYER),
+                Some((fields[3].parse().expect("near score"), near, (5, 5))),
+                "{name}"
+            );
+            let far = drop_crate_with_object_id(&mut world, 3.0, 5.0, PLAYER, 41);
+            let (expected_id, expected_points) = match fields[5] {
+                "near" => (near, fields[3]),
+                "far" => (far, fields[4]),
+                other => panic!("invalid winner: {other}"),
+            };
+            let (points, object_id, _) = world
+                .fetch_object_candidate(&kwd, (6, 5), PLAYER)
+                .expect("fetch candidate");
+            assert_eq!(points, expected_points.parse::<u32>().unwrap(), "{name}");
+            assert_eq!(object_id, expected_id, "{name}");
+            let mut rng = JavaRandom::new(9);
+            world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+            assert!(matches!(
+                world.creatures[worker.0].haul_work,
+                Some(HaulWork::FetchObject { object, .. }) if object == expected_id
+            ), "{name}");
+        }
+        assert_eq!(cases, 4, "shared pickup priority scenarios");
     }
 
     /// Порт `FetchObjectTask` + `CarryObjectToStorageTask` +
