@@ -7,7 +7,7 @@
 //! источника относительно слушателя.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::engine::{REF_DISTANCE, ROLLOFF};
@@ -287,17 +287,36 @@ struct Slot {
     voice: Option<Voice>,
 }
 
+/// Last state published by the mixer for each voice slot. Generation zero
+/// means silent; a recycled slot can never make an older handle sound live.
+#[derive(Default)]
+pub(crate) struct VoiceActivity([AtomicU32; MAX_VOICES]);
+
+impl VoiceActivity {
+    pub(crate) fn contains(&self, handle: SoundHandle) -> bool {
+        handle.1 != 0
+            && usize::try_from(handle.0).ok().and_then(|i| self.0.get(i))
+                .is_some_and(|slot| slot.load(Ordering::Acquire) == handle.1)
+    }
+}
+
 /// Пул голосов и их сведение.
 pub struct Mixer {
     output: OutputMode,
     slots: Vec<Slot>,
+    activity: Arc<VoiceActivity>,
     volumes: Volumes,
     next_generation: u32,
 }
 
 impl Mixer {
     pub fn new(volumes: Volumes) -> Self {
+        Self::with_activity(volumes, Arc::default())
+    }
+
+    pub(crate) fn with_activity(volumes: Volumes, activity: Arc<VoiceActivity>) -> Self {
         Self {
+            activity,
             output: OutputMode::Auto,
             slots: (0..MAX_VOICES)
                 .map(|_| Slot {
@@ -345,6 +364,7 @@ impl Mixer {
                     SAMPLE_RATE,
                     MixCategory::Sfx,
                 ));
+                self.activity.0[index].store(slot.generation, Ordering::Release);
                 return Some(SoundHandle(index as u64, slot.generation));
             }
         }
@@ -431,6 +451,7 @@ impl Mixer {
         match self.slot_mut(handle) {
             Some(slot) if slot.voice.is_some() => {
                 slot.voice = None;
+                self.activity.0[handle.0 as usize].store(0, Ordering::Release);
                 true
             }
             _ => false,
@@ -469,7 +490,7 @@ impl Mixer {
         let mut acc = vec![0.0f32; frames * CHANNELS];
         let mut scratch = Vec::new();
 
-        for slot in &mut self.slots {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
             let Some(voice) = slot.voice.as_mut() else {
                 continue;
             };
@@ -488,6 +509,7 @@ impl Mixer {
             };
             if !playing {
                 slot.voice = None;
+                self.activity.0[index].store(0, Ordering::Release);
             }
         }
 
@@ -501,6 +523,15 @@ impl Mixer {
         let mut out = vec![0i16; frames * CHANNELS];
         self.mix(&mut out);
         out
+    }
+}
+
+impl Drop for Mixer {
+    fn drop(&mut self) {
+        // Output can disconnect independently of the render thread.
+        for slot in &self.activity.0 {
+            slot.store(0, Ordering::Release);
+        }
     }
 }
 
@@ -904,5 +935,46 @@ mod tests {
         ring.finish();
         let _ = mixer.mix_frames(BUFFER_FRAMES);
         assert!(!mixer.is_active(handle));
+    }
+}
+
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    #[test]
+    fn activity_handles_finish_stop_reuse_disconnect_and_a_stalled_worker() {
+        let activity = Arc::new(VoiceActivity::default());
+        let mut mixer = Mixer::with_activity(Volumes::default(), activity.clone());
+        let first = mixer.add(Voice::new(vec![1, 1].into(), SAMPLE_RATE, MixCategory::Sfx)).unwrap();
+        assert!(activity.contains(first));
+        // The owner can be completely blocked on the OS output queue; no
+        // command round trip, lock or timeout is needed to answer the query.
+        let (wake, wait) = std::sync::mpsc::sync_channel(0);
+        let worker = std::thread::spawn(move || {
+            wait.recv().unwrap();
+            mixer.mix_frames(4);
+            mixer
+        });
+        for _ in 0..100 {
+            assert!(activity.contains(first));
+        }
+        wake.send(()).unwrap();
+        let mut mixer = worker.join().unwrap();
+        assert!(!activity.contains(first));
+        let next = mixer.reserve().unwrap();
+        assert_eq!(next.0, first.0);
+        assert!(!activity.contains(first));
+        assert!(activity.contains(next));
+        assert!(!activity.contains(SoundHandle(u64::MAX, next.1)));
+        assert!(!activity.contains(SoundHandle::NONE));
+        assert!(!mixer.stop(first));
+        assert!(activity.contains(next));
+        assert!(mixer.stop(next));
+        assert!(!activity.contains(next));
+        let last = mixer.reserve().unwrap();
+        drop(mixer);
+        assert!(!activity.contains(last));
     }
 }

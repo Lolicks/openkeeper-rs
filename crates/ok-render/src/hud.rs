@@ -554,6 +554,17 @@ pub struct TooltipBinding {
     pub dynamic: bool,
 }
 
+impl TooltipBinding {
+    pub(crate) fn original(target: TooltipTarget) -> Option<&'static Self> {
+        TOOLTIP_BINDINGS.iter().find(|binding| binding.target == target)
+    }
+
+    pub(crate) fn body(&self, heart: i32, cost: i32, mut localize: impl FnMut(&str) -> String) -> Option<String> {
+        let text = localize(self.body_key?);
+        Some(if self.dynamic { format_tooltip(&text, heart, cost) } else { text })
+    }
+}
+
 /// Все пары подсказок HUD-экрана (без possession/cinematic).
 pub const TOOLTIP_BINDINGS: [TooltipBinding; 16] = [
     TooltipBinding {
@@ -703,16 +714,9 @@ impl HudTooltips {
     pub fn resolve_body(
         &self,
         target: TooltipTarget,
-        mut localize: impl FnMut(&str) -> String,
+        localize: impl FnMut(&str) -> String,
     ) -> Option<String> {
-        let binding = self.binding(target)?;
-        let key = binding.body_key?;
-        let text = localize(key);
-        Some(if binding.dynamic {
-            format_tooltip(&text, self.heart_health_percent, self.pay_day_cost)
-        } else {
-            text
-        })
+        self.binding(target)?.body(self.heart_health_percent, self.pay_day_cost, localize)
     }
 }
 
@@ -1450,7 +1454,7 @@ impl HudValues {
             pay_day_cost,
             pay_day_clock,
             creatures: HudCreatures::default(),
-            spell_recharge: spell_recharge_from_world(world, &KwdFile::default(), player_id),
+            spell_recharge: Vec::new(), // The spell tab supplies its real catalog when visible.
             battles: world.player_battles(player_id).len(),
             call_to_arms_raised: world
                 .banners()
@@ -1503,18 +1507,16 @@ impl HudCreatures {
                 continue;
             }
 
-            let definition = creature_definition(kwd, card_id);
-            let name = definition.map(|def| def.name.clone());
-            let portrait = definition
-                .and_then(|def| def.portrait_resource.as_ref())
-                .map(|resource| resource.name.clone());
-            let name_string_id = definition.map(|def| def.name_string_id);
-            let card = cards.entry(card_id).or_insert_with(|| CreatureCard {
-                creature_id: card_id,
-                name,
-                portrait,
-                name_string_id,
-                ..CreatureCard::default()
+            let card = cards.entry(card_id).or_insert_with(|| {
+                let definition = creature_definition(kwd, card_id);
+                CreatureCard {
+                    creature_id: card_id,
+                    name: definition.map(|def| def.name.clone()),
+                    portrait: definition.and_then(|def| def.portrait_resource.as_ref())
+                        .map(|resource| resource.name.clone()),
+                    name_string_id: definition.map(|def| def.name_string_id),
+                    ..CreatureCard::default()
+                }
             });
             // Java retains the type card while a creature is in the hand,
             // but a creature without Position contributes to no counters.

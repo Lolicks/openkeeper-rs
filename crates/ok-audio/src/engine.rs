@@ -153,6 +153,7 @@ enum Command {
         reply: SyncSender<bool>,
     },
     /// Громкость группы голоса.
+    ScaleVoiceVolume { handle: SoundHandle, scale: f32 },
     GroupVolumeMax {
         handle: SoundHandle,
         reply: SyncSender<Option<u32>>,
@@ -168,6 +169,7 @@ enum Command {
 /// останавливает поток и закрывает устройство.
 pub struct AudioEngine {
     tx: mpsc::Sender<Command>,
+    activity: Arc<mixer::VoiceActivity>,
     thread: Option<JoinHandle<()>>,
     /// Общий бюджет шагов (3 за 200 мс) на всех существ.
     footsteps: Mutex<FootstepThrottle>,
@@ -186,11 +188,14 @@ impl AudioEngine {
         let thread_bank = SoundBank::open(dk2_root)?;
         let backend = AudioBackend::start()?;
         let (tx, rx) = mpsc::channel();
+        let activity = Arc::new(mixer::VoiceActivity::default());
+        let worker_activity = activity.clone();
         let thread = thread::Builder::new()
             .name("ok-audio".to_string())
-            .spawn(move || EngineState::new(thread_bank, backend).run(rx))?;
+            .spawn(move || EngineState::new(thread_bank, backend, worker_activity).run(rx))?;
         Ok(Self {
             tx,
+            activity,
             thread: Some(thread),
             footsteps: Mutex::new(FootstepThrottle::default()),
             footstep_clock: Instant::now(),
@@ -343,6 +348,11 @@ impl AudioEngine {
         });
     }
 
+    /// Execute the original gain read and write together on the audio thread.
+    pub(crate) fn scale_voice_volume(&self, handle: SoundHandle, scale: f32) {
+        let _ = self.tx.send(Command::ScaleVoiceVolume { handle, scale });
+    }
+
     /// Есть ли свободный голос сверх одного (`AmbienceBeds.Bed`: второй
     /// слой кровати — роскошь, `MAX_VOICES - active > 1`).
     pub fn can_take_extra_voice(&self) -> bool {
@@ -418,6 +428,13 @@ impl AudioEngine {
             return false;
         }
         reply_rx.recv_timeout(REPLY_TIMEOUT).unwrap_or(false)
+    }
+
+    /// Whether the mixer currently has this voice, without waiting behind
+    /// decoding or a full output queue. Use in polling code, not as a FIFO
+    /// barrier for a preceding asynchronous stop command (use is_playing there).
+    pub fn voice_is_live(&self, handle: SoundHandle) -> bool {
+        self.activity.contains(handle)
     }
 
     /// Двигает слушателя (позиционные громкость и панорама).
@@ -536,10 +553,10 @@ pub(crate) fn sound_rng_next_int(bound: u32) -> u32 {
 }
 
 impl EngineState {
-    fn new(bank: SoundBank, backend: AudioBackend) -> Self {
+    fn new(bank: SoundBank, backend: AudioBackend, activity: Arc<mixer::VoiceActivity>) -> Self {
         Self {
             bank,
-            mixer: Mixer::new(Volumes::default()),
+            mixer: Mixer::with_activity(Volumes::default(), activity),
             backend,
             active: Vec::new(),
             listener: Position::default(),
@@ -778,6 +795,12 @@ impl EngineState {
                 let free = crate::mixer::MAX_VOICES.saturating_sub(self.mixer.active_voices());
                 let _ = reply.send(free > 1);
             }
+            Command::ScaleVoiceVolume { handle, scale } => {
+                if let Some(max) = self.mixer.voice_group_volume_max(handle) {
+                    let volume = ((max as f32 * scale).round() as i32).clamp(0, 100);
+                    self.mixer.set_voice_gain(handle, volume as f32 / 100.0);
+                }
+            }
             Command::GroupVolumeMax { handle, reply } => {
                 let _ = reply.send(self.mixer.voice_group_volume_max(handle));
             }
@@ -964,4 +987,28 @@ fn qmixer_maximum_in_tiles(group_maximum: f32) -> f32 {
         QMIXER_MIN_MAX
     };
     maximum / 2.0
+}
+
+#[cfg(all(test, not(windows)))]
+mod voice_poll_bench {
+    use super::*;
+    #[test]
+    #[ignore = "timing comparison using the paced Linux audio backend"]
+    fn compare_live_voice_observation_to_fifo_barrier() {
+        let engine = AudioEngine::new(std::env::temp_dir()).unwrap();
+        // An unfinished PCM stream remains active without original game assets.
+        let stream = engine.play_pcm_stream(mixer::SAMPLE_RATE, MixCategory::Movie);
+        assert!(!stream.handle().is_none());
+        let handle = stream.handle();
+        let calls = 32;
+        let before = Instant::now();
+        for _ in 0..calls { assert!(engine.is_playing(handle)); }
+        let sync = before.elapsed();
+        let after = Instant::now();
+        for _ in 0..calls { assert!(engine.voice_is_live(handle)); }
+        eprintln!("voice status x{calls}: FIFO {sync:?}, observation {:?}", after.elapsed());
+        engine.stop(handle);
+        assert!(!engine.is_playing(handle)); // explicit command barrier
+        assert!(!engine.voice_is_live(handle));
+    }
 }

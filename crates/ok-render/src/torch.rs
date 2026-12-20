@@ -169,6 +169,25 @@ impl TorchPlacement {
     }
 }
 
+/// Layout depends on terrain, room geometry and fog, not on the camera or
+/// animation clocks. Rebuilt with the static scene. Keep lights in the
+/// original tile space and models/flames in terrain-deformed world space.
+#[derive(Default)]
+pub(crate) struct TorchLayout {
+    pub(crate) lights: Vec<TorchPlacement>,
+    pub(crate) models: Vec<TorchPlacement>,
+}
+
+impl TorchLayout {
+    pub(crate) fn new(lights: Vec<TorchPlacement>, deform: impl Fn([f32; 3]) -> [f32; 3]) -> Self {
+        let models = lights.iter().filter(|t| t.has_model()).map(|t| TorchPlacement {
+            position: deform(t.position),
+            ..t.clone()
+        }).collect();
+        Self { lights, models }
+    }
+}
+
 /// Порт `AmbienceState.hasTorch`: на полу `p` (не сплошном) есть стена-сосед с
 /// флагом `TORCH`; у комнаты должен быть свой ресурс факела.
 pub fn has_torch(world: &ok_game::World, kwd: &KwdFile, p: (i32, i32)) -> bool {
@@ -353,6 +372,57 @@ mod tests {
             rooms_by_terrain_id: Some(rooms),
             ..KwdFile::default()
         }
+    }
+
+    #[test]
+    fn layout_keeps_light_order_and_prepares_only_deformed_models() {
+        let make = |model: &str, x| TorchPlacement {
+            model: model.to_owned(), position: [x, 1.5, 3.0], rotation: x,
+        };
+        let layout = TorchLayout::new(vec![make("Torch1", 1.0), make("", 2.0),
+            make("RoomTorch", 3.0)], |[x, y, z]| [x, y + 0.25, z - 0.5]);
+        assert_eq!(layout.lights.iter().map(|t| t.position).collect::<Vec<_>>(),
+            [[1.0, 1.5, 3.0], [2.0, 1.5, 3.0], [3.0, 1.5, 3.0]]);
+        assert_eq!(layout.models.iter().map(|t| (t.model.as_str(), t.position, t.rotation)).collect::<Vec<_>>(),
+            [("Torch1", [1.0, 1.75, 2.5], 1.0), ("RoomTorch", [3.0, 1.75, 2.5], 3.0)]);
+    }
+
+    /// Isolated CPU workload only: no Direct3D, no inference about game FPS.
+    #[test]
+    #[ignore = "requires original Level1 data via DK2_ROOT"]
+    fn level1_torch_layout_reuses_identical_placements_between_static_rebuilds() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        use std::path::{Path, PathBuf};
+
+        let root = PathBuf::from(std::env::var_os("DK2_ROOT").expect("set DK2_ROOT"));
+        let map = ok_assets::kwd::resolve_real_file_name(&root, Path::new("Data/Editor/Maps/Level1.kwd")).unwrap();
+        let mut kwd = KwdFile::load(map).unwrap();
+        kwd.load_level_set(&root).unwrap();
+        let players = kwd.players.as_ref().unwrap().keys().copied().collect::<Vec<_>>();
+        let world = ok_game::World::new(&kwd, &players).unwrap();
+        let expected = build(&world, &kwd);
+        assert!(!expected.is_empty());
+        let frames = 60;
+        let start = Instant::now();
+        for _ in 0..frames {
+            black_box(build(&world, &kwd));
+            black_box(build(&world, &kwd));
+        }
+        let previous = start.elapsed();
+        let start = Instant::now();
+        let layout = TorchLayout::new(build(&world, &kwd), |p| p);
+        for _ in 0..frames {
+            black_box(&layout.lights);
+            black_box(&layout.models);
+        }
+        let cached = start.elapsed();
+        let key = |t: &TorchPlacement| (t.model.clone(), t.position.map(f32::to_bits), t.rotation.to_bits());
+        assert_eq!(expected.iter().map(key).collect::<Vec<_>>(), layout.lights.iter().map(key).collect::<Vec<_>>());
+        assert_eq!(expected.iter().filter(|t| t.has_model()).map(key).collect::<Vec<_>>(),
+            layout.models.iter().map(key).collect::<Vec<_>>());
+        eprintln!("Level1: {} tiles, {} torches, {frames} unchanged frames: two placement scans/frame {previous:?}; one rebuild and reuse {cached:?}",
+            world.tiles.len(), expected.len());
     }
 
     #[test]

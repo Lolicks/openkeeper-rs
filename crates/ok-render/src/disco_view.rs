@@ -98,7 +98,7 @@ impl DiscoView {
         let mut loudest = 0;
         self.music.retain(|&centre, &mut handle| {
             let Some(audio) = audio else { return false };
-            if !audio.is_playing(handle) {
+            if !audio.voice_is_live(handle) {
                 return false;
             }
             let mut volume = 0;

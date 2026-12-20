@@ -1057,7 +1057,7 @@ impl MenuApp {
             if player.phase() == Phase::Speech {
                 let handle = player.speech_handle();
                 let playing = match &self.audio {
-                    Some(audio) if !handle.is_none() => audio.is_playing(handle),
+                    Some(audio) if !handle.is_none() => audio.voice_is_live(handle),
                     _ => false,
                 };
                 if !playing {

@@ -446,6 +446,7 @@ pub struct Renderer {
     height: u32,
     /// Сцена успешно залита (для повторных попыток в scene.rs).
     pub scene_uploaded: bool,
+    pub(crate) profile_present: Option<std::time::Duration>,
     pub(crate) tile_flash_bright: bool,
     /// `static_vertex_count` последней полной заливки: при совпадении можно
     /// копировать только динамический хвост.
@@ -550,6 +551,7 @@ impl Renderer {
                 width,
                 height,
                 scene_uploaded: false,
+                profile_present: None,
                 tile_flash_bright: false,
                 uploaded_static: 0,
                 full_upload: true,
@@ -1249,14 +1251,16 @@ impl Renderer {
                 self.draw_cursor(device, &draw)?;
             }
             device.EndScene().map_err(|e| format!("EndScene: {e}"))?;
-            device
+            let present_start = self.profile_present.map(|_| std::time::Instant::now());
+            let result = device
                 .Present(
                     std::ptr::null(),
                     std::ptr::null(),
                     windows::Win32::Foundation::HWND::default(),
                     std::ptr::null(),
-                )
-                .map_err(|e| format!("Present: {e}"))?;
+                );
+            if let Some(start) = present_start { self.profile_present = Some(start.elapsed()); }
+            result.map_err(|e| format!("Present: {e}"))?;
         }
         Ok(())
     }

@@ -169,7 +169,7 @@ impl GameSoundPlayer {
         self.throttle.tick(now_ms);
         if let Some(audio) = audio {
             // `exclusiveSounds.values().removeIf(handle -> !isPlaying(handle))`.
-            self.exclusive.retain(|_, handle| audio.is_playing(*handle));
+            self.exclusive.retain(|_, handle| audio.voice_is_live(*handle));
         }
         let events = world.take_game_events();
         for event in &events {

@@ -174,7 +174,7 @@ impl AmbienceLayer {
         if self.stopped || self.ended {
             return;
         }
-        self.live.retain(|&handle| engine.is_playing(handle));
+        self.live.retain(|&handle| engine.voice_is_live(handle));
         let Some(event) = self.category.events.get(&self.event_id).cloned() else {
             self.ended = true;
             return;
@@ -268,9 +268,7 @@ impl AmbienceLayer {
             return;
         };
         for &handle in &self.live {
-            if let Some(max) = engine.voice_group_volume_max(handle) {
-                engine.set_voice_volume(handle, (max as f32 * scale).round() as i32);
-            }
+            engine.scale_voice_volume(handle, scale);
         }
     }
 }

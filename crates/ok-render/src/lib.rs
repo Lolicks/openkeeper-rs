@@ -37,6 +37,8 @@ pub mod cutscene;
 mod cinematic_rail;
 pub mod disco_view;
 pub mod effects;
+#[cfg(any(windows, test))]
+mod frame_profile;
 pub mod frontend;
 pub mod full_moon;
 pub mod game_sound;

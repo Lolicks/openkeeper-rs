@@ -17,6 +17,8 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+#[cfg(windows)]
+use crate::frame_profile::{FrameProfile, Phase as FramePhase, Stamp};
 use crate::ceiling;
 use crate::creature_view::{self, CreatureViews};
 use crate::cursor::{self, CursorIconKind, CursorKind, CursorManager, InteractionKind};
@@ -645,8 +647,9 @@ struct App {
     /// Звук игры: `None`, если архив/устройство недоступны (игра без звука).
     audio: Option<AudioEngine>,
     scene: Option<Scene>,
-    /// Кеш статической геометрии (террейн, комнаты, вода, статичные объекты).
-    static_scene: Option<Scene>,
+    /// Static geometry is the prefix of `scene`; never keep a second vertex buffer on the CPU.
+    static_scene: StaticSceneStamp,
+    torch_layout: torch::TorchLayout,
     /// Фаза `DungeonHeartConstruction`, для которой построен кеш.
     static_phase: (bool, bool),
     /// Порт `PlayerCamera` с пресетом GAME из уровня.
@@ -684,16 +687,8 @@ struct App {
     /// Отладка: абсолютная высота камеры (приближение).
     zoom: Option<f32>,
     last_frame: Instant,
-    /// Профилирование (OK_PROFILE=1): fps и время секций.
-    profile: bool,
-    prof_frames: u32,
-    prof_rebuild: f64,
-    prof_static: f64,
-    prof_dynamic: f64,
-    prof_static_verts: usize,
-    prof_dynamic_verts: usize,
-    prof_render: f64,
-    prof_last: Instant,
+    /// Allocated only in an explicit OK_PROFILE run.
+    profile: Option<FrameProfile>,
     world: Option<ok_game::World>,
     simulation: Option<LevelSimulation>,
     creature_views: CreatureViews,
@@ -868,6 +863,24 @@ pub struct Scene {
     /// в D3D9 только хвост `[static_vertex_count..]`, когда статика не
     /// менялась.
     pub static_vertex_count: usize,
+}
+
+/// Metadata for the static prefix installed in the live scene. A missing
+/// stamp means invalidated; an empty/not-flashing map is still a valid cache.
+#[derive(Default)]
+struct StaticSceneStamp {
+    flashes: Option<bool>,
+}
+
+impl StaticSceneStamp {
+    fn invalidate(&mut self) {
+        self.flashes = None;
+    }
+
+    fn install(&mut self, scene: Scene, live: &mut Option<Scene>) {
+        self.flashes = Some(scene.batches.iter().any(|batch| batch.flash_phase.is_some()));
+        *live = Some(scene);
+    }
 }
 
 /// Число вершин статического префикса для части сцены: у Static — все,
@@ -3766,6 +3779,7 @@ fn build_scene(
     // Текущие источники сущностей (объекты/существа).
     dynamic_lights: &LightField,
     part: ScenePart,
+    torch_models: &[torch::TorchPlacement],
     creature_views: &CreatureViews,
     effects: &EffectSystem,
     deformer: Option<&Deformer>,
@@ -3778,17 +3792,15 @@ fn build_scene(
 ) -> Scene {
     let build_static = part != ScenePart::Dynamic;
     let build_dynamic = part != ScenePart::Static;
-    let prof = part == ScenePart::Dynamic && std::env::var_os("OK_PROFILE_DETAILED").is_some();
-    let mut prof_mark = Instant::now();
+    static DETAILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let prof = part == ScenePart::Dynamic
+        && *DETAILED.get_or_init(|| std::env::var_os("OK_PROFILE_DETAILED").is_some());
+    let mut prof_mark = prof.then(Instant::now);
     macro_rules! prof_stage {
         ($name:literal) => {
-            if prof {
-                eprintln!(
-                    "OK_DYN {} {:.2}ms",
-                    $name,
-                    prof_mark.elapsed().as_secs_f64() * 1000.0
-                );
-                prof_mark = Instant::now();
+            if let Some(mark) = prof_mark.as_mut() {
+                eprintln!("OK_DYN {} {:.2}ms", $name, mark.elapsed().as_secs_f64() * 1000.0);
+                *mark = Instant::now();
             }
         };
     }
@@ -4840,18 +4852,7 @@ fn build_scene(
     };
     let mut torch_count = 0usize;
     if let Some(meshes) = meshes.as_mut() {
-        for mut torch in torch::build(world, kwd) {
-            // Java `attachTorchModel`: модель двигается через поле целиком
-            // (`deformer.deform(worldPosition)`), вершины не деформируются.
-            // Пламя — дочерний узел модели, значит едет вместе с ней.
-            if let Some(deformer) = deformer {
-                torch.position = deformer.deform(torch.position);
-            }
-            // Модели может не быть (`Room.torch` пуст) — свет уже собран
-            // отдельно, а модель и пламя в этом случае не рисуются.
-            if !torch.has_model() {
-                continue;
-            }
+        for torch in torch_models {
             torch_count += 1;
             if build_static {
                 let Some(mesh) = meshes.get(&torch.model) else {
@@ -4878,7 +4879,7 @@ fn build_scene(
                 if let Some(group_index) = flame_group {
                     torch_flame::append(
                         &mut groups[group_index].vertices,
-                        &torch,
+                        torch,
                         camera_eye,
                         anim_time,
                     );
@@ -5107,6 +5108,7 @@ pub(crate) fn build_frontend_scene(
     // Нейтральный `DungeonHeartConstruction` без плагов: шаги и арки не
     // показываются.
     let heart_construction = DungeonHeartConstruction::new(0.0, 1, 0, Vec::new());
+    let torches = torch::TorchLayout::new(torch::build(world, kwd), |p| deformer.deform(p));
     let mut scene = build_scene(
         world,
         kwd,
@@ -5121,6 +5123,7 @@ pub(crate) fn build_frontend_scene(
         &static_lights,
         &dynamic_lights,
         ScenePart::Full,
+        &torches.models,
         &creature_views,
         &effects,
         Some(&deformer),
@@ -5550,12 +5553,12 @@ impl App {
     /// имя/цена/мана/уровень из `kwd` через `RoomIconText` и соседей.
     fn hud_item_hint_text(&self) -> Option<String> {
         let cursor = self.cursor?;
-        let items = self.hud_state.active_items.clone()?;
+        let items = self.hud_state.active_items.as_deref()?;
         let assets = self.hud_assets.as_ref()?;
         let HudAction::Item(tab, id, kind) = assets.hit_with_items(
             cursor.x as f32,
             cursor.y as f32,
-            Some(&items),
+            Some(items),
             self.hud_state.active_tab,
             self.hud_state.tab_scroll,
         )?
@@ -5650,16 +5653,6 @@ impl App {
             .tooltip_target_at(cursor.x as f32, cursor.y as f32)
     }
 
-    /// `HudTooltips` с живыми значениями сердца и дня выплаты.
-    fn hud_tooltips(&self) -> crate::hud::HudTooltips {
-        let values = self
-            .world
-            .as_ref()
-            .and_then(|world| HudValues::from_world(world, &self.kwd, LOCAL_PLAYER))
-            .unwrap_or_default();
-        crate::hud::HudTooltips::new(values.heart_health_percent, values.pay_day_cost)
-    }
-
     /// Локализация ключа бандла: `menu.N` или голый `N` (у подсказок сердца
     /// и дня выплаты в XML стоит стиль `${menu.2140}` без префикса).
     fn localize_text_key(&self, key: &str) -> String {
@@ -5676,10 +5669,9 @@ impl App {
     /// `simpleHintEx` элемента HUD под курсором: готовый текст панели
     /// `tooltip` (`HudTooltips::resolve_body` с подстановками сердца и дня
     /// выплаты). `None` — курсор не над подсказываемым элементом.
-    fn hud_hint_text(&self) -> Option<String> {
-        let target = self.hud_hint_target()?;
-        self.hud_tooltips()
-            .resolve_body(target, |key| self.localize_text_key(key))
+    fn hud_hint_text(&self, values: &HudValues) -> Option<String> {
+        let binding = crate::hud::TooltipBinding::original(self.hud_hint_target()?)?;
+        binding.body(values.heart_health_percent, values.pay_day_cost, |key| self.localize_text_key(key))
     }
 
     /// `hint`-эффект Nifty: короткая подсказка у курсора через `hintDelay`.
@@ -5697,14 +5689,9 @@ impl App {
         if self.hint_elapsed < HINT_DELAY {
             return Vec::new();
         }
-        let Some(hint) = self
-            .hud_tooltips()
-            .resolve_hint(target, |key| self.localize_text_key(key))
-        else {
-            return Vec::new();
-        };
-        placement.map_or_else(Vec::new, |placement| {
-            cursor_hint_draw(placement, &hint, 300.0, 0xFFFF_FFFF)
+        let key = crate::hud::TooltipBinding::original(target).and_then(|binding| binding.hint_key);
+        placement.zip(key).map_or_else(Vec::new, |(placement, key)| {
+            cursor_hint_draw(placement, &self.localize_text_key(key), 300.0, 0xFFFF_FFFF)
         })
     }
 
@@ -6332,7 +6319,9 @@ impl App {
         // `updateSpellRecharge`: остаток перезарядки заклинаний в иконках
         // вкладки (пауза останавливает отсчёт, а игровое время в паузе уже
         // не растёт).
-        values.spell_recharge = crate::hud::spell_recharge_from_world(world, &self.kwd, LOCAL_PLAYER);
+        if self.hud_state.active_tab == HudTab::Spells {
+            values.spell_recharge = crate::hud::spell_recharge_from_world(world, &self.kwd, LOCAL_PLAYER);
+        }
         // Панель `tooltip`: наведение на кнопку HUD (`simpleHintEx`) важнее
         // подсказки карты. Уход с кнопки (`onEndHover`) очищает текст, а
         // без кнопки под курсором панель показывает подсказку карты.
@@ -6343,7 +6332,7 @@ impl App {
             })?;
             self.system_messages.get(index).map(|message| message.text.clone())
         });
-        let hint = message_hint.or_else(|| self.hud_hint_text()).or_else(|| self.hud_item_hint_text());
+        let hint = message_hint.or_else(|| self.hud_hint_text(&values)).or_else(|| self.hud_item_hint_text());
         let left_hint = hint.is_none() && self.hovered_hint;
         self.hovered_hint = hint.is_some();
         let mut text = match hint {
@@ -7016,9 +7005,11 @@ impl App {
     /// Пересобрать иконки активной вкладки из мира (`populateRoomTab` и др.).
     fn refresh_hud_items(&mut self) {
         let Some(world) = self.world.as_ref() else { return };
-        if let Some(values) = crate::hud::HudValues::from_world(world, &self.kwd, LOCAL_PLAYER) {
+        if world.keeper(LOCAL_PLAYER).is_some() {
             self.hud_state.active_items = Some(match self.hud_state.active_tab {
-                HudTab::Creatures => crate::hud::creature_items_for(&values.creatures),
+                HudTab::Creatures => crate::hud::creature_items_for(
+                    &crate::hud::HudCreatures::from_world(world, &self.kwd, LOCAL_PLAYER)
+                ),
                 HudTab::Rooms => crate::hud::room_items_for(&self.kwd, world, LOCAL_PLAYER),
                 HudTab::Spells => crate::hud::spell_items_for(world, &self.kwd, LOCAL_PLAYER),
                 HudTab::Workshop => crate::hud::workshop_items_for(&self.kwd, world, LOCAL_PLAYER),
@@ -7186,24 +7177,10 @@ impl App {
     fn rebuild_scene(&mut self) {
         self.refresh_hud_items();
         if let Some(world) = &self.world {
-            // `LightModulators.update`: часы мерцания/пульсации.
-            let torches = torch::build(world, &self.kwd);
-            self.light_state.sync(torches.len(), false);
-            self.light_state.update(self.last_dt);
-            // Свет порталов пульсирует по комнатам; `addPortalLight` заменяет
-            // свет комнаты, `removeRoomLight` снимает свет снятой.
-            self.light_state.sync_portals(
-                world
-                    .rooms
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, room)| room.room_id == 3 || room.room_id == 25)
-                    .map(|(index, _)| index as u32),
-            );
             let phase = self.heart_construction.visibility_phase();
             // Статика строится один раз (и при смене фазы сердца), динамика —
             // каждый кадр: сердце анимировано, пламя — billboard.
-            let static_rebuilt = self.static_scene.is_none() || self.static_phase != phase;
+            let static_rebuilt = self.static_scene.flashes.is_none() || self.scene.is_none() || self.static_phase != phase;
             if static_rebuilt {
                 // Статическое поле пересобрано — кэш его вклада недействителен.
                 self.light_cache.positions.clear();
@@ -7214,14 +7191,15 @@ impl App {
                 self.static_lights = LightField::new(static_sources.clone());
                 self.baked_lights = LightField::new(static_sources);
                 // U22/R27: поле деформации пересобирается вместе со статикой.
-                self.deformer = Some(build_deformer(world, &self.kwd));
+                let deformer = build_deformer(world, &self.kwd);
+                self.torch_layout = torch::TorchLayout::new(torch::build(world, &self.kwd), |p| deformer.deform(p));
+                self.deformer = Some(deformer);
                 self.ceiling_batches = if self.ceiling_visible {
                     ceiling::build_ceiling_with_visibility(world, &self.kwd,
                         self.textures.as_ref(), self.deformer.as_ref(), |x, y| world.is_visible(x, y))
                 } else {
                     Vec::new()
                 };
-                let static_started = Instant::now();
                 let static_scene = build_scene(
                     world,
                     &self.kwd,
@@ -7236,6 +7214,7 @@ impl App {
                     &self.static_lights,
                     &LightField::default(),
                     ScenePart::Static,
+                    &self.torch_layout.models,
                     &self.creature_views,
                     &self.effects,
                     self.deformer.as_ref(),
@@ -7245,12 +7224,23 @@ impl App {
                     // кешируется и не должна знать о курсоре.
                     None,
                 );
-                self.prof_static += static_started.elapsed().as_secs_f64();
-                self.prof_static_verts = static_scene.vertices.len();
                 self.static_relight = StaticRelight::new(&static_scene);
-                self.static_scene = Some(static_scene);
+                self.static_scene.install(static_scene, &mut self.scene);
                 self.static_phase = phase;
             }
+            // `LightModulators.update`: часы мерцания/пульсации.
+            self.light_state.sync(self.torch_layout.lights.len(), false);
+            self.light_state.update(self.last_dt);
+            // Свет порталов пульсирует по комнатам; `addPortalLight` заменяет
+            // свет комнаты, `removeRoomLight` снимает свет снятой.
+            self.light_state.sync_portals(
+                world
+                    .rooms
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, room)| room.room_id == 3 || room.room_id == 25)
+                    .map(|(index, _)| index as u32),
+            );
             // Текущие источники сущностей (двигаются каждый кадр) плюс
             // курсорный свет (`updateCursorLight` вызывается каждый кадр).
             let cheap_lighting = self.light_state.cheap_lighting;
@@ -7266,13 +7256,12 @@ impl App {
                 world,
                 &self.kwd,
                 &self.light_state,
-                &torches,
+                &self.torch_layout.lights,
             ));
             let cursor_light = self.update_cursor_light();
             self.cursor_light_in_scene = cursor_light.is_some();
             dynamic_sources.extend(cursor_light);
             let dynamic_lights = LightField::new(dynamic_sources);
-            let dynamic_started = Instant::now();
             // `interactiveControl` этого кадра: наведение (подсветка модели).
             let hovered = if self.cursor_on_gui() || self.fullscreen_map.is_open() {
                 None
@@ -7294,6 +7283,7 @@ impl App {
                 &self.static_lights,
                 &dynamic_lights,
                 ScenePart::Dynamic,
+                &self.torch_layout.models,
                 &self.creature_views,
                 &self.effects,
                 self.deformer.as_ref(),
@@ -7301,32 +7291,10 @@ impl App {
                 &mut self.ceiling_batches,
                 hovered,
             );
-            self.prof_dynamic += dynamic_started.elapsed().as_secs_f64();
-            self.prof_dynamic_verts = dynamic.vertices.len();
-            let static_vertices = self
-                .static_scene
-                .as_ref()
-                .map(|scene| scene.vertices.len())
-                .unwrap_or(0);
-            // Не клонируем статику каждый кадр: отрезаем прошлый динамический
-            // хвост и дописываем новый.
-            let mut scene = if static_rebuilt {
-                self.static_scene.clone().unwrap_or(Scene {
-                    vertices: Vec::new(),
-                    batches: Vec::new(),
-                    has_animations: false,
-                    static_vertex_count: 0,
-                })
-            } else {
-                self.scene.take().unwrap_or_else(|| {
-                    self.static_scene.clone().unwrap_or(Scene {
-                        vertices: Vec::new(),
-                        batches: Vec::new(),
-                        has_animations: false,
-                        static_vertex_count: 0,
-                    })
-                })
-            };
+            // The newly built static buffer, or the same prefix used by the last
+            // frame. No need for a copy of the whole level on each terrain/fog edit.
+            let mut scene = self.scene.take().expect("static scene was built above");
+            let static_vertices = scene.static_vertex_count;
             scene.vertices.truncate(static_vertices);
             let recolored = self.static_relight.update(&mut scene, &self.ambient,
                 &self.static_lights, dynamic_lights);
@@ -7526,7 +7494,7 @@ impl App {
         let Some(audio) = self.audio.as_ref() else { return };
         let category = self.kwd.level.as_ref().map_or("", |level| level.sound_category.as_str());
         let started = self.narration.update(
-            |handle| audio.is_playing(handle),
+            |handle| audio.voice_is_live(handle),
             |line| {
                 let category = line.category(category);
                 let handle = audio.play_speech_in(category, line.id());
@@ -8942,7 +8910,7 @@ impl App {
             return;
         }
         self.ceiling_visible = visible;
-        self.static_scene = None;
+        self.static_scene.invalidate();
     }
 
     /// Порт `InteractionState.setType` в объёме курсорного света: тип
@@ -9312,7 +9280,7 @@ impl App {
         });
         if picked {
             self.tagging = false;
-            self.static_scene = None;
+            self.static_scene.invalidate();
             self.scene = None;
         }
         picked
@@ -9596,7 +9564,7 @@ impl App {
             point,
             pick.position
         );
-        self.static_scene = None;
+        self.static_scene.invalidate();
         self.scene = None;
         true
     }
@@ -9646,7 +9614,7 @@ impl App {
         if is_gold {
             self.reaction = Some((CursorKind::DropGold, Instant::now()));
         }
-        self.static_scene = None;
+        self.static_scene.invalidate();
         self.scene = None;
         true
     }
@@ -9751,7 +9719,7 @@ impl App {
                     world.is_visible_at(p)
                 });
                 if !changed.is_empty() {
-                    self.static_scene = None;
+                    self.static_scene.invalidate();
                     self.scene = None;
                 }
             }
@@ -10075,6 +10043,7 @@ impl App {
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        let mut stamp = self.profile.as_ref().and_then(|p| p.start(now));
         let elapsed = now - self.start;
         let t = elapsed.as_secs_f32();
         // Порт jME `tpf`: реальное время кадра, без обрезки (как в Java).
@@ -10102,9 +10071,7 @@ impl App {
         let scripted = self.trigger_camera.is_some() || self.widescreen;
         self.update_trigger_camera(dt);
         self.update_flash_buttons(dt);
-        if !paused && self.static_scene.as_ref().is_some_and(|scene| {
-            scene.batches.iter().any(|batch| batch.flash_phase.is_some())
-        }) {
+        if !paused && self.static_scene.flashes == Some(true) {
             self.tile_flash_time = (self.tile_flash_time + dt) % (2.0 * FLASH_BLINK_TIME);
         }
         // Вселение целиком заменяет камеру (`PossessionCameraState`), а
@@ -10122,6 +10089,7 @@ impl App {
             .map(d3d9::Renderer::aspect);
         self.camera.constrain_map_view(gameplay_aspect);
         // Слушатель следует за камерой (позиционные голоса — позже).
+        Stamp::mark(&mut stamp, FramePhase::Prep);
         self.update_audio_listener();
         // `SoundState.update` каждый кадр пересчитывает уровень музыки.
         self.update_music_level();
@@ -10133,6 +10101,7 @@ impl App {
             self.update_ambience(now_ms, possessing);
         }
 
+        Stamp::mark(&mut stamp, FramePhase::Events);
         let mut logic_advanced = false;
         let mut first_result_time = None;
         let waiting_for_result = self.result_publication.outcome.is_none();
@@ -10148,6 +10117,7 @@ impl App {
             simulation.set_paused(paused, elapsed);
             let views = &mut self.creature_views;
             simulation.advance_to(world, &self.kwd, elapsed, |_, world| {
+                Stamp::tick(&mut stamp);
                 logic_advanced = true;
                 if waiting_for_result && first_result_time.is_none()
                     && world.game_result(LOCAL_PLAYER) != GameResult::None
@@ -10158,6 +10128,9 @@ impl App {
             });
             if !paused {
                 views.advance(world, &self.kwd, dt);
+            }
+            Stamp::mark(&mut stamp, FramePhase::Sim);
+            if !paused {
                 // `CreatureViewControl.playFootsteps`: шаг на отметке анимации
                 // ходьбы/бега, общий бюджет в `AudioEngine::play_footstep`.
                 if let Some(audio) = &self.audio {
@@ -10386,6 +10359,7 @@ impl App {
                 }
             }
         }
+        Stamp::mark(&mut stamp, FramePhase::Events);
         if let Some(result) = self.end_game {
             if self.cursor_light_in_scene {
                 self.rebuild_scene();
@@ -10397,16 +10371,19 @@ impl App {
                 // EndGameState.setCinematicText(2901) uses the common Text.str.
                 let text = self.main_texts.get(2901).unwrap_or_default();
                 commands.extend(end_game_commands(result, text, width, height));
-                self.render_frame(Some(commands), None, None, None);
+                Stamp::mark(&mut stamp, FramePhase::Hud);
+                let present = self.render_frame(Some(commands), None, None, None, stamp.is_some());
+                Stamp::finish_draw(&mut stamp, present);
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
             }
+            if let Some(profile) = &mut self.profile { profile.finish(stamp); }
             return;
         }
 
         if tiles_changed {
-            self.static_scene = None;
+            self.static_scene.invalidate();
         }
 
         if let Some(world) = self.world.as_ref() {
@@ -10430,11 +10407,10 @@ impl App {
                 .map(|scene| scene.has_animations)
                 .unwrap_or(false)
         {
-            let started = Instant::now();
             self.rebuild_scene();
-            self.prof_rebuild += started.elapsed().as_secs_f64();
         }
 
+        Stamp::mark(&mut stamp, FramePhase::Rebuild);
         // U17/R28: цвет рамки по валидности действия (BLUE/RED).
         let outline = self.tag_outline().map(|tiles| {
             SelectionOutline::new(tiles, self.selection_color(self.pointed_tile()))
@@ -10588,8 +10564,9 @@ impl App {
         }
         // U22: та же деформация, что и у вершин мира; сам рендер вынесен
         // в render_frame (тот же путь у кадра итога игры).
-        let render_started = Instant::now();
-        self.render_frame(ui_hud, outline, cursor_draw, hand_overlay.as_ref());
+        Stamp::mark(&mut stamp, FramePhase::Hud);
+        let present = self.render_frame(ui_hud, outline, cursor_draw, hand_overlay.as_ref(), stamp.is_some());
+        Stamp::finish_draw(&mut stamp, present);
         if let Some(r) = &self.renderer {
             // Автоскриншот (автономная проверка)
             if let Some((path, delay)) = &self.shot {
@@ -10610,32 +10587,7 @@ impl App {
                 }
             }
         }
-        self.prof_render += render_started.elapsed().as_secs_f64();
-        if self.profile {
-            self.prof_frames += 1;
-            let nowp = Instant::now();
-            let secs = nowp.duration_since(self.prof_last).as_secs_f64();
-            if secs >= 1.0 {
-                let frames = f64::from(self.prof_frames);
-                log::warn!(
-                    "OK_PROFILE fps={:.1} rebuild={:.2}ms static={:.2}ms dynamic={:.2}ms render={:.2}ms verts={}/{}/{}",
-                    frames / secs,
-                    self.prof_rebuild * 1000.0 / frames,
-                    self.prof_static * 1000.0 / frames,
-                    self.prof_dynamic * 1000.0 / frames,
-                    self.prof_render * 1000.0 / frames,
-                    self.prof_static_verts,
-                    self.prof_dynamic_verts,
-                    self.scene.as_ref().map(|s| s.vertices.len()).unwrap_or(0),
-                );
-                self.prof_frames = 0;
-                self.prof_rebuild = 0.0;
-                self.prof_static = 0.0;
-                self.prof_dynamic = 0.0;
-                self.prof_render = 0.0;
-                self.prof_last = nowp;
-            }
-        }
+        if let Some(profile) = &mut self.profile { profile.finish(stamp); }
     }
 
     fn held_item_overlay(&mut self, cursor: Option<[f32; 2]>) -> Option<HandOverlay> {
@@ -10679,12 +10631,13 @@ impl App {
         outline: Option<SelectionOutline>,
         cursor_draw: Option<CursorDraw>,
         hand: Option<&HandOverlay>,
-    ) {
-        let render_started = Instant::now();
+        measure: bool,
+    ) -> std::time::Duration {
+        if let Some(r) = self.renderer.as_mut() { r.profile_present = measure.then_some(std::time::Duration::ZERO); }
         if let Err(error) = self.draw_world_frame(ui_hud, outline, cursor_draw, hand) {
             log::error!("render_frame: {error}");
         }
-        self.prof_render += render_started.elapsed().as_secs_f64();
+        self.renderer.as_mut().and_then(|r| r.profile_present.take()).unwrap_or_default()
     }
 
     fn draw_world_frame(
@@ -11016,7 +10969,8 @@ pub fn run(
         window: None,
         audio: None,
         scene: None,
-        static_scene: None,
+        static_scene: StaticSceneStamp::default(),
+        torch_layout: torch::TorchLayout::default(),
         static_phase: (false, false),
         camera: PlayerCamera::new(CameraPreset::default(), [1.0, 1.0]),
         camera_settings: CameraSettings {
@@ -11044,15 +10998,7 @@ pub fn run(
         start: Instant::now(),
         shot_taken: false,
         last_frame: Instant::now(),
-        profile: std::env::var_os("OK_PROFILE").is_some(),
-        prof_frames: 0,
-        prof_rebuild: 0.0,
-        prof_static: 0.0,
-        prof_dynamic: 0.0,
-        prof_static_verts: 0,
-        prof_dynamic_verts: 0,
-        prof_render: 0.0,
-        prof_last: Instant::now(),
+        profile: std::env::var_os("OK_PROFILE").is_some().then(FrameProfile::new),
         world: None,
         simulation: None,
         creature_views: CreatureViews::default(),
@@ -11133,6 +11079,22 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn static_scene_moves_vertex_allocation_into_live_frame_without_cloning() {
+        let mut stamp = StaticSceneStamp::default();
+        let vertex = Vertex { x: 0.0, y: 0.0, z: 0.0, color: 0xffffffff, u: 0.0, v: 0.0 };
+        let scene = Scene { vertices: vec![vertex; 64], batches: vec![], has_animations: false, static_vertex_count: 64 };
+        let address = scene.vertices.as_ptr();
+        let mut live = None;
+        stamp.install(scene, &mut live);
+        let live = live.unwrap();
+        assert_eq!(address, live.vertices.as_ptr());
+        assert_eq!(live.static_vertex_count, 64);
+        assert_eq!(stamp.flashes, Some(false));
+        stamp.invalidate();
+        assert_eq!(stamp.flashes, None);
+    }
+
     #[test]
     fn cursor_hints_stay_on_screen_without_overlapping_hand_or_tool() {
         for position in [[3.0, 3.0], [1022.0, 4.0], [4.0, 765.0],

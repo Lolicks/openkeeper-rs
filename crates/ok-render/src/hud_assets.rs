@@ -329,9 +329,33 @@ impl HudFlashTarget {
 const FLASH_HILIGHT: &str = "Textures/GUI/Icons/hilight.png";
 const FLASH_HILIGHT_GOLD: &str = "Textures/GUI/Icons/Hilight-2.png";
 
+// Keep the cache specific to this immutable HUD document, not Screen: other
+// screens can freely edit their XML text, images and nodes between frames.
+const XML_VISIBILITY_IDS: [&str; 7] = [
+    "objective", "statistics", "messageBox", "optionsMenu",
+    "battleButton", "callToArms", "bottomBackgroundPanel",
+];
+
+#[derive(Clone, Copy, PartialEq)]
+struct XmlLayoutKey {
+    viewport: [f32; 2],
+    visible: [bool; 7],
+}
+
+impl XmlLayoutKey {
+    fn new(viewport: [f32; 2], state: &HudUiState) -> Self {
+        Self { viewport, visible: [
+            state.objective_visible, state.statistics_visible, state.message_box_visible,
+            state.options_visible, state.battle_visible, state.call_to_arms_visible,
+            !state.bottom_collapsed,
+        ] }
+    }
+}
+
 /// Загруженные ассеты оригинального HUD.
 pub struct HudAssets {
     document: UiDocument,
+    xml_layout: Option<(XmlLayoutKey, Vec<DrawCommand>)>,
     scale: f32,
     top: OriginalTopHud,
     bottom_collapsed: bool,
@@ -400,6 +424,7 @@ impl HudAssets {
 
         Ok(Self {
             document,
+            xml_layout: None,
             scale: DK2_HUD_SCALE,
             top: OriginalTopHud::new(1024.0, 1.0),
             bottom_collapsed: false,
@@ -428,13 +453,19 @@ impl HudAssets {
             return Vec::new();
         };
 
-        screen.set_visible("objective", state.objective_visible);
-        screen.set_visible("statistics", state.statistics_visible);
-        screen.set_visible("messageBox", state.message_box_visible);
-        screen.set_visible("optionsMenu", state.options_visible);
-        screen.set_visible("battleButton", state.battle_visible);
-        screen.set_visible("callToArms", state.call_to_arms_visible);
-        screen.set_visible("bottomBackgroundPanel", !state.bottom_collapsed);
+        // Only these flags and the logical viewport affect the base XML
+        // layout. On a hit Screen still holds the matching rects/hit map;
+        // hover, tabs, counters, recharge, etc. are rebuilt below as usual.
+        let key = XmlLayoutKey::new([width.max(1.0) / scale, height.max(1.0) / scale], state);
+        if self.xml_layout.as_ref().is_none_or(|(old, _)| *old != key) {
+            for (id, visible) in XML_VISIBILITY_IDS.into_iter().zip(key.visible) {
+                screen.set_visible(id, visible);
+            }
+            let mut base = screen.layout(key.viewport[0], key.viewport[1]);
+            strip_xml_top(&mut base, crate::hud::TOP_PANEL_HEIGHT);
+            self.xml_layout = Some((key, base));
+        }
+        let mut commands = self.xml_layout.as_ref().expect("initialized above").1.clone();
 
         let pointer = if state.options_visible || state.console_visible {
             HudPointer::default()
@@ -442,8 +473,6 @@ impl HudAssets {
             state.pointer
         };
         let hud_pointer = pointer.unscaled(scale);
-        let mut commands = screen.layout(width.max(1.0) / scale, height.max(1.0) / scale);
-        strip_xml_top(&mut commands, crate::hud::TOP_PANEL_HEIGHT);
 
         // Активная вкладка: как вложенный `#selector` в `buttonImage`, поверх
         // базовой `t-creatures`/`t-rooms`/... рисуется `selected-*`.
@@ -1466,11 +1495,54 @@ mod tests {
         available.extend(names);
         HudAssets {
             document,
+            xml_layout: None,
             scale: DK2_HUD_SCALE,
             top: OriginalTopHud::new(1024.0, 1.0),
             bottom_collapsed: false,
             fonts: Vec::new(),
             available,
+        }
+    }
+
+    #[test]
+    fn cached_xml_preserves_dynamic_commands_geometry_and_hits() {
+        let (mut cached, mut fresh) = (assets(), assets());
+        let mut state = HudUiState::default();
+        let mut values = HudValues::default();
+        // Alternate warm frames and invalidations. Compare the *entire*
+        // command stream, plus physical input for three different controls.
+        for i in 0..24 {
+            if (2..9).contains(&i) {
+                match i {
+                    2 => state.objective_visible = true,
+                    3 => state.statistics_visible = true,
+                    4 => state.message_box_visible = true,
+                    5 => state.options_visible = true,
+                    6 => state.battle_visible = true,
+                    7 => state.call_to_arms_visible = true,
+                    8 => state.bottom_collapsed = true,
+                    _ => unreachable!(),
+                }
+            }
+            if i == 13 { state = HudUiState::default(); }
+            state.active_tab = [HudTab::Rooms, HudTab::Creatures, HudTab::Spells][i % 3];
+            state.minimap_live = i % 2 == 0;
+            state.minimap_yaw = i as f32 * 0.07;
+            state.pointer.position = Some([20.0 + i as f32, 550.0]);
+            values.gold = 1160 + i as i32;
+            values.tooltip_text = Some(format!("frame {i}"));
+            let (w, h) = if i >= 12 { (1366., 705.) } else { (1024., 768.) };
+            fresh.xml_layout = None;
+            let got = cached.commands(w, h, &values, &state);
+            assert_eq!(got, fresh.commands(w, h, &values, &state), "frame {i}");
+            let old = cached.xml_layout.as_ref().unwrap().1.as_ptr();
+            assert_eq!(got, cached.commands(w, h, &values, &state));
+            assert_eq!(old, cached.xml_layout.as_ref().unwrap().1.as_ptr());
+            for (x,y) in [(15., h - 12.), (180., h - 30.), (w / 2., h / 2.)] {
+                assert_eq!(cached.hit(x, y), fresh.hit(x, y));
+            }
+            assert_eq!(cached.minimap_rect(), fresh.minimap_rect());
+            assert_eq!(cached.tab_content_rect(state.active_tab), fresh.tab_content_rect(state.active_tab));
         }
     }
 

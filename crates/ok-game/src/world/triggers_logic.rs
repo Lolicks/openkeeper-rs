@@ -437,10 +437,14 @@ impl TriggerSnapshot {
         // контроллера комнаты. В `World` такой привязки нет, поэтому мебель
         // ищется по позиции (`liveFurnitureTile`), как и в Java, среди всех
         // объектов мира; тип комнаты и `objects` каталога отсекают лишнее.
-        let furniture: Vec<(u8, [f32; 3])> = world
-            .objects()
-            .map(|(_, object)| (object.object_id, object.position))
-            .collect();
+        // Most rooms (including the Heart and Lair) use the tile count only.
+        // Special rooms share one immutable object snapshot if one is needed.
+        let furniture = std::cell::OnceCell::new();
+        let room_furniture = || {
+            furniture.get_or_init(|| world.objects()
+                .map(|(_, object)| (object.object_id, object.position))
+                .collect::<Vec<_>>()).iter().copied()
+        };
 
         let mut players = BTreeMap::new();
         for player_id in player_ids {
@@ -514,7 +518,7 @@ impl TriggerSnapshot {
                     .as_ref()
                     .and_then(|rooms| rooms.get(&room.terrain_id));
                 let furniture_count =
-                    script_furniture_count(room, room_def, furniture.iter().copied());
+                    script_furniture_count(room, room_def, room_furniture);
                 *player.furniture.entry(room.room_id).or_insert(0) += furniture_count;
                 *player.furniture.entry(0).or_insert(0) += furniture_count;
             }
@@ -589,12 +593,12 @@ const SCRIPT_FURNITURE_UNSIGNED_SHORT_MAX: i32 = 0xffff;
 /// `(objectId, position)`; принадлежность комнате проверяется по тайлу
 /// (`liveFurnitureTile`), как в Java. Удалённые объекты (`Death`) в
 /// `World::objects` уже отсутствуют.
-fn script_furniture_count(
+fn script_furniture_count<I: Iterator<Item = (u8, [f32; 3])>>(
     room: &crate::world::RoomInstance,
     room_def: Option<&ok_assets::kwd::catalog::Room>,
-    furniture: impl Iterator<Item = (u8, [f32; 3])>,
+    furniture: impl FnOnce() -> I,
 ) -> i32 {
-    let coordinates: HashSet<(u16, u16)> = room.coordinates.iter().copied().collect();
+    let coordinates = || room.coordinates.iter().copied().collect::<HashSet<_>>();
     let count = match room.room_id {
         // 3 — Portal.
         3 => 0,
@@ -603,21 +607,22 @@ fn script_furniture_count(
         // 6, 7, 10, 15 — Library, Training Room, Workshop, Casino. Native
         // code adds one for each nonempty room, not once per player.
         6 | 7 | 10 | 15 => {
-            let objects = count_configured_objects(room_def, &coordinates, furniture)
+            let objects = count_configured_objects(room_def, coordinates, furniture)
                 & SCRIPT_FURNITURE_UNSIGNED_SHORT_MAX;
             if objects == 0 { 0 } else { objects + 1 }
         }
         // 12 — Torture Chamber.
-        12 => count_configured_objects(room_def, &coordinates, furniture),
+        12 => count_configured_objects(room_def, coordinates, furniture),
         // 13, 16 — Temple and Combat Pit count the boundary, not the
         // enclosed interior.
         13 | 16 => {
             room.coordinates.len() as i32
-                - count_interior_tiles(&coordinates, &HashSet::new())
+                - count_interior_tiles(&coordinates(), &HashSet::new())
         }
         // 14 — Graveyard excludes crypt tiles from the interior.
         14 => {
-            let crypts = crypt_tiles(&coordinates, furniture);
+            let coordinates = coordinates();
+            let crypts = crypt_tiles(&coordinates, furniture());
             count_interior_tiles(&coordinates, &crypts)
         }
         _ => room.coordinates.len() as i32,
@@ -628,26 +633,23 @@ fn script_furniture_count(
 
 /// `RoomScriptFurnitureCounter.countConfiguredObjects`: живые объекты,
 /// чей тип входит в первые шесть `objects` каталога комнаты.
-fn count_configured_objects(
+fn count_configured_objects<I: Iterator<Item = (u8, [f32; 3])>>(
     room_def: Option<&ok_assets::kwd::catalog::Room>,
-    coordinates: &HashSet<(u16, u16)>,
-    furniture: impl Iterator<Item = (u8, [f32; 3])>,
+    coordinates: impl FnOnce() -> HashSet<(u16, u16)>,
+    furniture: impl FnOnce() -> I,
 ) -> i32 {
     let Some(room_def) = room_def else {
         return 0;
     };
-    let types: HashSet<u8> = room_def.objects[..6.min(room_def.objects.len())]
-        .iter()
-        .copied()
-        .filter(|&object_id| object_id != 0)
-        .collect();
-    if types.is_empty() {
+    let types = &room_def.objects[..6.min(room_def.objects.len())];
+    if types.iter().all(|&id| id == 0) {
         return 0;
     }
+    let coordinates = coordinates();
     let mut count = 0;
-    for (object_id, position) in furniture {
-        if types.contains(&object_id)
-            && live_furniture_tile(coordinates, position).is_some()
+    for (object_id, position) in furniture() {
+        if object_id != 0 && types.contains(&object_id)
+            && live_furniture_tile(&coordinates, position).is_some()
         {
             count += 1;
         }
@@ -3273,14 +3275,14 @@ mod tests {
         let coordinates = [(0, 0), (1, 0), (0, 1), (1, 1)];
         let empty = std::iter::empty::<(u8, [f32; 3])>();
         assert_eq!(
-            script_furniture_count(&room_instance(1, &coordinates), None, empty),
+            script_furniture_count(&room_instance(1, &coordinates), None, || empty),
             4
         );
         assert_eq!(
             script_furniture_count(
                 &room_instance(3, &coordinates),
                 None,
-                std::iter::empty()
+                std::iter::empty
             ),
             0,
             "Portal"
@@ -3289,11 +3291,24 @@ mod tests {
             script_furniture_count(
                 &room_instance(11, &coordinates),
                 None,
-                std::iter::empty()
+                std::iter::empty
             ),
             0xffff,
             "Prison"
         );
+    }
+
+    #[test]
+    fn simple_room_counters_never_enumerate_world_objects() {
+        let never = || -> std::iter::Empty<(u8, [f32; 3])> {
+            panic!("world object scan not needed for this room")
+        };
+        let coords = [(0, 0)];
+        for (id, result) in [(1, 1), (2, 1), (3, 0), (4, 1), (5, 1), (11, 65535), (13, 1), (16, 1)] {
+            assert_eq!(script_furniture_count(&room_instance(id, &coords), None, never), result);
+        }
+        assert_eq!(script_furniture_count(&room_instance(6, &coords),
+            Some(&room_definition(6, [0; 8])), never), 0);
     }
 
     /// `countConfiguredObjects`: Library добавляет 1 за непустую комнату,
@@ -3312,7 +3327,7 @@ mod tests {
             script_furniture_count(
                 &room_instance(6, &coordinates),
                 Some(&definition),
-                furniture.iter().copied()
+                || furniture.iter().copied()
             ),
             3,
             "два объекта + 1 за непустую библиотеку"
@@ -3321,7 +3336,7 @@ mod tests {
             script_furniture_count(
                 &room_instance(12, &coordinates),
                 Some(&definition),
-                furniture.iter().copied()
+                || furniture.iter().copied()
             ),
             2,
             "Torture Chamber без +1"
@@ -3330,7 +3345,7 @@ mod tests {
             script_furniture_count(
                 &room_instance(6, &coordinates),
                 Some(&room_definition(6, [0; 8])),
-                furniture.iter().copied()
+                || furniture.iter().copied()
             ),
             0,
             "нет настроенных типов"
@@ -3348,7 +3363,7 @@ mod tests {
         }
         let empty = std::iter::empty::<(u8, [f32; 3])>();
         assert_eq!(
-            script_furniture_count(&room_instance(13, &coordinates), None, empty),
+            script_furniture_count(&room_instance(13, &coordinates), None, || empty),
             8,
             "3x3: 9 тайлов - 1 внутренний"
         );
@@ -3356,7 +3371,7 @@ mod tests {
             script_furniture_count(
                 &room_instance(16, &coordinates),
                 None,
-                std::iter::empty()
+                std::iter::empty
             ),
             8,
             "Combat Pit"
@@ -3365,7 +3380,7 @@ mod tests {
             script_furniture_count(
                 &room_instance(13, &[(0, 0), (1, 0), (0, 1), (1, 1)]),
                 None,
-                std::iter::empty()
+                std::iter::empty
             ),
             4,
             "2x2: внутренних тайлов нет"
@@ -3376,7 +3391,7 @@ mod tests {
             script_furniture_count(
                 &room_instance(14, &coordinates),
                 None,
-                std::iter::empty()
+                std::iter::empty
             ),
             1
         );
@@ -3385,7 +3400,7 @@ mod tests {
             script_furniture_count(
                 &room_instance(14, &coordinates),
                 None,
-                crypt.iter().copied()
+                || crypt.iter().copied()
             ),
             0,
             "склеп в центре"
@@ -3395,7 +3410,7 @@ mod tests {
             script_furniture_count(
                 &room_instance(14, &coordinates),
                 None,
-                outside.iter().copied()
+                || outside.iter().copied()
             ),
             1,
             "склеп вне комнаты не учитывается"

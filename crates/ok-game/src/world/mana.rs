@@ -168,10 +168,9 @@ impl ManaCalculator {
     }
 
     /// `processTick`: не больше одного обновления за такт.
-    fn process_tick(&mut self, tpf: f32, current: BTreeMap<ManaSourceId, ManaSource>) -> bool {
+    fn advance_tick(&mut self, tpf: f32) -> bool {
         self.tick += tpf;
         if self.tick >= 1.0 {
-            self.update_sources(current);
             self.tick -= 1.0;
             true
         } else {
@@ -308,29 +307,7 @@ impl WorldMana {
         self.reaper_drains.remove(&creature_id)
     }
 
-    /// `updateManaControls`: при обновлении секунды — по контроллеру на
-    /// игрока. Возвращает `(игрок, приход, расход)` в возрастании id.
-    fn process_tick(
-        &mut self,
-        tpf: f32,
-        current: BTreeMap<ManaSourceId, ManaSource>,
-    ) -> Option<Vec<(u8, i32, i32)>> {
-        if !self.calculator.process_tick(tpf, current) {
-            return None;
-        }
-        Some(
-            self.controls
-                .keys()
-                .map(|&player| {
-                    (
-                        player,
-                        self.calculator.gain(player),
-                        self.calculator.loose(player),
-                    )
-                })
-                .collect(),
-        )
-    }
+
 }
 
 impl World {
@@ -366,6 +343,11 @@ impl World {
     fn mana_sources(&self, kwd: &KwdFile) -> BTreeMap<ManaSourceId, ManaSource> {
         let mut sources = BTreeMap::new();
         for tile in &self.tiles {
+            // Zero generation can neither add to nor subtract from a keeper's
+            // totals. Changes to/from zero appear as an addition/removal.
+            if tile.mana_gain == 0 {
+                continue;
+            }
             sources.insert(
                 ManaSourceId::tile(tile.index),
                 ManaSource {
@@ -568,19 +550,25 @@ impl World {
         true
     }
 
-    pub(super) fn tick_mana(&mut self, kwd: &KwdFile, tpf: f32) {
-        if self.mana.controls.is_empty() {
-            return;
+    // Java only samples the current sources at a one-second boundary.
+    // Build the map lazily: the ordinary logic tick must not traverse the level.
+    fn due_mana_sources(&mut self, kwd: &KwdFile, tpf: f32) -> Option<BTreeMap<ManaSourceId, ManaSource>> {
+        if self.mana.controls.is_empty() || !self.mana.calculator.advance_tick(tpf) {
+            return None;
         }
-        let current = self.mana_sources(kwd);
-        let World { mana, research, .. } = self;
-        let Some(updates) = mana.process_tick(tpf, current) else {
+        Some(self.mana_sources(kwd))
+    }
+
+    pub(super) fn tick_mana(&mut self, kwd: &KwdFile, tpf: f32) {
+        let Some(current) = self.due_mana_sources(kwd, tpf) else {
             return;
         };
-        for (player, gain, loose) in updates {
-            let Some(control) = mana.controls.get_mut(&player) else {
-                continue;
-            };
+        let World { mana, research, .. } = self;
+        mana.calculator.update_sources(current);
+        // BTreeMap preserves the original ascending controller update order.
+        for (&player, control) in &mut mana.controls {
+            let gain = mana.calculator.gain(player);
+            let loose = mana.calculator.loose(player);
             let Some(keeper) = research.keeper_mut(player) else {
                 continue;
             };
@@ -669,7 +657,8 @@ mod tests {
         let mut trace = Vec::new();
         for (tpf, sources) in steps {
             let tpf = tpf.parse::<f32>().unwrap();
-            if calculator.process_tick(tpf, parse_sources(sources)) {
+            if calculator.advance_tick(tpf) {
+                calculator.update_sources(parse_sources(sources));
                 for (&player, control) in controls.iter_mut() {
                     let gain = calculator.gain(player);
                     let loose = calculator.loose(player);
@@ -893,6 +882,40 @@ mod tests {
             );
         }
         kwd
+    }
+
+    #[test]
+    fn mana_scans_only_when_due_and_samples_current_land() {
+        let kwd = heart_fixture();
+        let mut world = World::new(&kwd, &[3, 4]).unwrap();
+        let mut snapshots = 0;
+        for tick in 1..=128 {
+            // 32 Hz is exactly representable. A change within the second is
+            // deliberately superseded before the snapshot boundary.
+            if tick == 7 || tick == 38 {
+                world.tiles[0].mana_gain = 9;
+            }
+            if tick == 31 {
+                world.tiles[0].mana_gain = 0;
+            }
+            if tick == 64 {
+                world.tiles[0].owner_id = 4;
+            }
+            if tick == 96 {
+                world.tiles[0].mana_gain = 0;
+            }
+            let sampled = world.due_mana_sources(&kwd, 1.0 / 32.0);
+            assert_eq!(sampled.is_some(), tick % 32 == 0);
+            if let Some(sources) = sampled {
+                snapshots += 1;
+                let key = ManaSourceId::tile(world.tiles[0].index);
+                assert_eq!(sources.get(&key).copied(),
+                    (tick == 64).then_some(ManaSource { owner: 4, generation: 9 }));
+                world.mana.calculator.update_sources(sources);
+                assert_eq!(world.mana.calculator.gain(4), if tick == 64 { 9 } else { 0 });
+            }
+        }
+        assert_eq!(snapshots, 4);
     }
 
     #[test]
