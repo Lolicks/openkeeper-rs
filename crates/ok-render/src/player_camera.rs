@@ -290,7 +290,7 @@ fn rotate_axis(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
 
 /// Порт `Quaternion.fromAngles` (x-z-y extrinsic, y-z'-x" intrinsic).
 #[derive(Debug, Clone, Copy)]
-struct Quat {
+pub(crate) struct Quat {
     x: f32,
     y: f32,
     z: f32,
@@ -327,6 +327,59 @@ impl Quat {
         self.y /= n;
         self.z /= n;
         self.w /= n;
+    }
+
+    /// jME's Quaternion.fromRotationMatrix, given its three rotation columns.
+    pub(crate) fn from_axes(left: [f32; 3], up: [f32; 3], dir: [f32; 3]) -> Self {
+        let unit = |v| {
+            let n = length(v);
+            if n > 0.0 && n != 1.0 { mul(v, 1.0 / n) } else { v }
+        };
+        let [m00, m10, m20] = unit(left);
+        let [m01, m11, m21] = unit(up);
+        let [m02, m12, m22] = unit(dir);
+        let trace = m00 + m11 + m22;
+        let (x, y, z, w) = if trace >= 0.0 {
+            let s = (1.0 + trace).sqrt() * 2.0;
+            ((m21-m12)/s, (m02-m20)/s, (m10-m01)/s, s*0.25)
+        } else if m00 > m11 && m00 > m22 {
+            let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+            (s*0.25, (m01+m10)/s, (m02+m20)/s, (m21-m12)/s)
+        } else if m11 > m22 {
+            let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+            ((m01+m10)/s, s*0.25, (m12+m21)/s, (m02-m20)/s)
+        } else {
+            let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+            ((m02+m20)/s, (m12+m21)/s, s*0.25, (m10-m01)/s)
+        };
+        let mut q = Self { x, y, z, w };
+        q.normalize();
+        q
+    }
+
+    /// Shortest arc, with jME's 0.9 threshold for close keyframes.
+    pub(crate) fn slerp(self, b: Self, t: f32) -> Self {
+        let dot = self.x * b.x + self.y * b.y + self.z * b.z + self.w * b.w;
+        let cos = dot.abs().min(1.0);
+        let (a, b_weight) = if cos < 0.9 {
+            let theta = cos.acos();
+            (((1.0-t)*theta).sin()/theta.sin(), (t*theta).sin()/theta.sin())
+        } else {
+            (1.0 - t, t)
+        };
+        let b_weight = if dot < 0.0 { -b_weight } else { b_weight };
+        let mut q = Self {
+            x: a*self.x + b_weight*b.x,
+            y: a*self.y + b_weight*b.y,
+            z: a*self.z + b_weight*b.z,
+            w: a*self.w + b_weight*b.w,
+        };
+        q.normalize();
+        q
+    }
+
+    pub(crate) fn axes(self) -> [[f32; 3]; 3] {
+        [self.column0(), self.column1(), self.column2()]
     }
 
     /// Порт `Quaternion.getRotationColumn(0)`.
@@ -417,6 +470,13 @@ impl PlayerCamera {
         self.map_fov_tan = None;
     }
 
+    /// In-game Cinematic(Main, ..., start) raises the action-point centre to
+    /// floor level before applying the KCS offset. Menu sweeps already provide
+    /// their own 3D origin and must not receive this offset twice.
+    pub(crate) fn apply_game_sweep_entry(&mut self, entry: &KcsEntry, action_point: [f32; 2]) {
+        self.apply_sweep_entry(entry, [action_point[0], ok_game::world::FLOOR_HEIGHT, action_point[1]]);
+    }
+
     /// Порт `Cinematic.applyCameraSweepEntry` вместе с конверсией записи
     /// `ConvertPaths`: оси KCS переводятся в jME-систему
     /// (`ConversionUtils.convertVector`: `(x, -z, y)`), из них собирается
@@ -443,7 +503,12 @@ impl PlayerCamera {
             start_location[1] + position[1],
             start_location[2] + position[2],
         ];
-        self.lens = lens_fov_scale() / (entry.lens * 0.5).tan();
+        self.set_sweep_fov(entry.lens);
+    }
+
+    /// KCS interpolates the angle of view, not the derived focal length.
+    pub(crate) fn set_sweep_fov(&mut self, radians: f32) {
+        self.lens = lens_fov_scale() / (radians * 0.5).tan();
         self.map_fov_tan = None;
     }
 
@@ -894,6 +959,36 @@ mod tests {
         assert!((cam.dir[2] + 0.4418).abs() < 1e-3, "dir={:?}", cam.dir);
         assert!((cam.eye[1] - 10.0).abs() < 1e-5);
         assert!((cam.focus_height - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cinematic_rotation_matches_jme_slerp_with_roll() {
+        // Numeric oracle: jme3-core 3.9.0-stable Quaternion.slerp/getRotationColumn.
+        let [al, au, ad] = Quat::from_angles(0.2, -0.4, 0.8).axes();
+        let [bl, bu, bd] = Quat::from_angles(-2.0, 0.9, -0.7).axes();
+        let a = Quat::from_axes(al, au, ad);
+        let b = Quat::from_axes(bl, bu, bd);
+        let expected = [[0.67695856, 0.5556777, -0.4826483],
+                        [-0.73168343, 0.43698657, -0.52314633],
+                        [-0.07978986, 0.70729417, 0.702402]];
+        for (axis, java) in a.slerp(b, 0.37).axes().iter().zip(expected) {
+            assert!(length(sub(*axis, java)) < 2e-6);
+        }
+    }
+
+    #[test]
+    fn scripted_sweep_preserves_authored_height_above_floor_at_different_action_points() {
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [80.0, 80.0]);
+        for (ap, dz) in [([3.5, 12.0], -0.25), ([55.0, 1.5], -3.0)] {
+            let entry = KcsEntry {
+                position: [0.125, -0.25, dz],
+                direction: [-1.0, 0.0, 0.0], left: [0.0, 0.0, 1.0],
+                up: [0.0, 1.0, 0.0], lens: 1.1, near: 0.0,
+            };
+            cam.apply_game_sweep_entry(&entry, ap);
+            assert_eq!(cam.eye, [ap[0] + 0.125, 1.0 - dz, ap[1] - 0.25]);
+            assert_eq!([cam.left, cam.up, cam.dir], [[1.,0.,0.], [0.,1.,0.], [0.,0.,1.]]);
+        }
     }
 
     #[test]

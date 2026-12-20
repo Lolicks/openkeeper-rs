@@ -28,10 +28,13 @@ mod launch;
 pub use launch::{report_level_startup_failure, show_error};
 pub mod map_tile_effects;
 pub mod pause_menu;
+#[cfg(any(windows, test))]
+mod hand_projection;
 pub mod hand_view;
 mod creature_view;
 pub mod cursor;
 pub mod cutscene;
+mod cinematic_rail;
 pub mod disco_view;
 pub mod effects;
 pub mod frontend;

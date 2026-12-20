@@ -133,11 +133,17 @@ pub struct GameSoundPlayer {
     throttle: SoundThrottle,
     /// Начало отсчёта для `tick` дросселя; первый кадр только ставит точку.
     throttle_origin: Option<Instant>,
+    /// Mentor lines selected this frame; SoundState serialises them with level speech.
+    mentor_speeches: Vec<u32>,
     /// Снимок состояний дверей с прошлого кадра.
     doors: HashMap<WorldDoorId, DoorState>,
 }
 
 impl GameSoundPlayer {
+    pub(crate) fn drain_mentor_speeches(&mut self) -> impl Iterator<Item = u32> + '_ {
+        self.mentor_speeches.drain(..)
+    }
+
     /// Раз за кадр после `simulation.advance_to`: вычерпывает события и
     /// сравнивает состояния дверей. Без звука очередь всё равно очищается.
     /// `events_out` получает те же события для других подписчиков кадра
@@ -152,6 +158,7 @@ impl GameSoundPlayer {
         events_out: &mut Vec<GameEvent>,
     ) {
         self.seen.clear();
+        self.mentor_speeches.clear();
         let now_ms = match self.throttle_origin {
             Some(origin) => now.saturating_duration_since(origin).as_millis() as u64,
             None => {
@@ -207,7 +214,7 @@ impl GameSoundPlayer {
         for sound in sounds_for(world, event, kwd) {
             match sound {
                 EventSound::Speech(id) => {
-                    audio.play_speech(id);
+                    self.mentor_speeches.push(id);
                 }
                 EventSound::Clip {
                     category,

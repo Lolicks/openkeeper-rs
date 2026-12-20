@@ -106,6 +106,7 @@ impl MainTexts {
 pub enum Hovered {
     Creature(ok_game::world::WorldCreatureId),
     Object(ok_game::world::WorldObjectId),
+    StoredGold { room: u32, tile: (u16, u16) },
     Door(ok_game::world::WorldDoorId),
     Trap(usize),
 }
@@ -127,6 +128,12 @@ pub fn control_tooltip(
     match hovered {
         Hovered::Creature(id) => creature_tooltip(world, kwd, texts, id, player_id),
         Hovered::Object(id) => object_tooltip(world, kwd, texts, id),
+        Hovered::StoredGold { room, tile } => world.stored_gold_at(room, tile).and_then(|gold| {
+            let template = texts.get(2543)?;
+            let mut replacer = TooltipReplacer::new("EntityTextParser")
+                .with(TextParameter::EntityGold, gold.to_string());
+            Some(parse_text(template, &mut replacer))
+        }),
         Hovered::Door(id) => door_tooltip(world, kwd, texts, id, player_id),
         Hovered::Trap(index) => trap_tooltip(world, kwd, texts, index, player_id),
     }
@@ -140,6 +147,7 @@ pub fn control_tooltip(
                 let object = world.object(id)?;
                 ok_game::movement::position_tile([object.position[0], object.position[2]])?
             }
+            Hovered::StoredGold { tile, .. } => tile,
             Hovered::Door(id) => world.door(id)?.point,
             Hovered::Trap(index) => world.traps().get(index)?.point?,
         };
@@ -256,7 +264,11 @@ fn creature_tooltip(
             .dig_work()
             .and_then(|work| world.tile(work.tile.0, work.tile.1))
             .map_or(0, |tile| tile.gold);
-        let task_text = creature.task_tooltip(dig_gold);
+        let task_text = if world.gold_work_target(id).is_some() {
+            ok_game::world::TaskTooltip::Text(2786) // Java CARRY_GOLD_TO_TREASURY.
+        } else {
+            creature.task_tooltip(dig_gold)
+        };
         creature_activity_text_id_for_fields(
             creature.ai_state(),
             task_text,

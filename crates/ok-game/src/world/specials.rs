@@ -217,7 +217,7 @@ impl World {
                     .map(|candidate| candidate.terrain_id)
             })
         };
-        let mut changes: Vec<(u16, u16, u8)> = Vec::new();
+        let mut changes: Vec<(u16, u16, u8, u8)> = Vec::new();
         for y in 0..self.height {
             for x in 0..self.width {
                 let Some(tile) = self.tile(x, y).cloned() else {
@@ -235,11 +235,11 @@ impl World {
                     continue;
                 }
                 if let Some(unclaimed) = unclaimed_for(tile.terrain_id, kwd) {
-                    changes.push((x, y, unclaimed));
+                    changes.push((x, y, tile.terrain_id, unclaimed));
                 }
             }
         }
-        for (x, y, terrain_id) in changes {
+        for (x, y, old_terrain_id, terrain_id) in changes {
             if let Some(tile) = self.tile_mut(x, y) {
                 tile.terrain_id = terrain_id;
                 tile.owner_id = super::NEUTRAL_PLAYER_ID;
@@ -254,6 +254,7 @@ impl World {
             }
             // `alterTerrain` -> `changeTerrain` -> `updateRoomWalls`: смена
             // террейна пересчитывает стены комнат рядом.
+            self.refresh_adjacent_room_wall_sections(kwd, (x, y), old_terrain_id, terrain_id);
             self.mark_dirty(kwd, x, y);
         }
     }

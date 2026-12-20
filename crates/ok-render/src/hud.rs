@@ -391,6 +391,8 @@ pub struct HudTabItem {
     pub is_worker: bool,
     pub count: Option<i32>,
     pub research: Option<i32>,
+    /// Total points for this (type, ID) in the scenario research order.
+    pub research_goal: Option<i32>,
     /// Цифры карточки существа по ярлыкам `#tab-<режим>`
     /// (`CreatureCardControl`): total/idle/busy/work/fight/defence/
     /// happy/unhappy/angry. У иконок не-существ пусто.
@@ -416,6 +418,7 @@ impl Default for HudTabItem {
             is_worker: false,
             count: None,
             research: None,
+            research_goal: None,
             card_counts: None,
         }
     }
@@ -1781,6 +1784,9 @@ fn room_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
             affordable: cost <= keeper.gold(),
             enabled: discovered,
             research: Some(entity.research()),
+            research_goal: Some(ok_game::player_research::PlayerResearchControl::get_research_points(
+                &kwd.vars.research_order, entity,
+            )),
             ..HudTabItem::default()
         });
     }
@@ -1865,6 +1871,9 @@ fn spell_items(world: &World, kwd: &KwdFile, keeper: &Keeper, player_id: u8) -> 
             affordable: discovered && cost <= available_mana,
             enabled: discovered,
             research: Some(entity.research()),
+            research_goal: Some(ok_game::player_research::PlayerResearchControl::get_research_points(
+                &kwd.vars.research_order, entity,
+            )),
             ..HudTabItem::default()
         });
     }
@@ -1916,6 +1925,9 @@ fn workshop_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
             affordable: cost <= keeper.gold(),
             enabled: discovered,
             research: Some(entity.research()),
+            research_goal: Some(ok_game::player_research::PlayerResearchControl::get_research_points(
+                &kwd.vars.research_order, entity,
+            )),
             ..HudTabItem::default()
         });
     }
@@ -1964,6 +1976,9 @@ fn workshop_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
             affordable: cost <= keeper.gold(),
             enabled: discovered,
             research: Some(entity.research()),
+            research_goal: Some(ok_game::player_research::PlayerResearchControl::get_research_points(
+                &kwd.vars.research_order, entity,
+            )),
             ..HudTabItem::default()
         });
     }

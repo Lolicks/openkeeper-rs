@@ -581,6 +581,24 @@ fn escape_target(screen: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MenuEscapeAction {
+    Stay,
+    Navigate(&'static str),
+    CancelBriefing,
+}
+
+/// The launcher never exits on Escape (and must not stop a live level).
+fn menu_escape_action(screen: &str, level_running: bool) -> MenuEscapeAction {
+    if level_running || screen == "start" {
+        MenuEscapeAction::Stay
+    } else if screen == BRIEFING_SCREEN {
+        MenuEscapeAction::CancelBriefing
+    } else {
+        MenuEscapeAction::Navigate(escape_target(screen).unwrap_or("start"))
+    }
+}
+
 /// Пункт списка роликов: `playMovie(...)` или сообщение о блокировке.
 fn movie_action(def: &CutsceneDef, progress: &CampaignProgress) -> String {
     if cutscene_viewable(def, progress) {
@@ -2686,17 +2704,13 @@ impl ApplicationHandler for MenuApp {
                         _ => {}
                     }
                 }
-                if event.state == ElementState::Pressed
+                if event.state == ElementState::Pressed && !event.repeat
                     && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
                 {
-                    // Esc/back как в Java: подэкран — к родителю, start — выход.
-                    match escape_target(&self.screen) {
-                        Some(target) => self.show_screen(target),
-                        None if self.screen == "briefing" => {
-                            // Esc на брифинге = Cancel (`cancelLevelSelect`).
-                            self.cancel_level_select();
-                        }
-                        None => event_loop.exit(),
+                    match menu_escape_action(&self.screen, self.game.is_some()) {
+                        MenuEscapeAction::Stay => {}
+                        MenuEscapeAction::Navigate(target) => self.show_screen(target),
+                        MenuEscapeAction::CancelBriefing => self.cancel_level_select(),
                     }
                 }
             }
@@ -3948,6 +3962,16 @@ mod tests {
         assert_eq!(escape_target(CREDITS_SCREEN), Some(EXTRAS_SCREEN));
         assert_eq!(escape_target(CUTSCENE_LOCKED_SCREEN), Some(EXTRAS_SCREEN));
         assert_eq!(escape_target("start"), None);
+    }
+
+    #[test]
+    fn escape_never_exits_the_launcher_or_a_running_level() {
+        assert_eq!(menu_escape_action("start", false), MenuEscapeAction::Stay);
+        assert_eq!(menu_escape_action("loading", true), MenuEscapeAction::Stay);
+        assert_eq!(menu_escape_action("start", true), MenuEscapeAction::Stay);
+        assert_eq!(menu_escape_action("unknown-subscreen", false), MenuEscapeAction::Navigate("start"));
+        assert_eq!(menu_escape_action(OPTIONS_SOUND, false), MenuEscapeAction::Navigate(OPTIONS_MAIN));
+        assert_eq!(menu_escape_action(BRIEFING_SCREEN, false), MenuEscapeAction::CancelBriefing);
     }
 
     #[test]

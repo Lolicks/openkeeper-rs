@@ -946,6 +946,8 @@ impl HandCatalog {
 
 /// Порт `ObjectsController.OBJECT_GOLD_ID`.
 const OBJECT_GOLD_ID: u8 = 1;
+/// Java ObjectsController.OBJECT_GOLD_PILE_ID: a pile in a room.
+pub const STORED_GOLD_OBJECT_ID: u8 = 3;
 
 /// Порт `MapData` + `MapController` (мир уровня).
 pub struct World {
@@ -1441,7 +1443,7 @@ impl World {
         player_id: u8,
     ) -> bool {
         let special = matches!(object.library_item, Some(LibraryItem::Special));
-        let restricted = object.loose_gold.is_some()
+        let restricted = object.object_id == OBJECT_GOLD_ID
             || special
             || object.owner_id == NEUTRAL_PLAYER_ID;
         if !restricted {
@@ -1619,6 +1621,21 @@ impl World {
         ObjectInteractOutcome::None
     }
 
+    /// The Java view (ObjectViewControl.isPickable) checks pickup flags and
+    /// location but deliberately does not check entity ownership. Some specials
+    /// and furniture intercept the click before the world ownership check.
+    pub fn hand_object_view_pickable(&self, player_id: u8, id: WorldObjectId) -> bool {
+        self.hand_object_pickup_tile(player_id, id).is_some()
+    }
+
+    fn hand_object_pickup_tile(&self, player_id: u8, id: WorldObjectId) -> Option<(u16,u16)> {
+        let object = self.object(id)?;
+        let tile = crate::movement::position_tile([object.position[0], object.position[2]])?;
+        (self.is_visible_for(player_id, tile.0, tile.1)
+            && self.object_is_pick_uppable(object)
+            && self.object_location_allows_pickup(object, tile, player_id)).then_some(tile)
+    }
+
     /// Поднять конкретный объект в руку (`GameWorldController
     /// .canPickUpEntity` для предмета): туман, флаг подъёма, владелец
     /// и место — те же проверки, что у тайловой версии.
@@ -1627,20 +1644,8 @@ impl World {
         player_id: u8,
         id: WorldObjectId,
     ) -> Option<HandObject> {
-        let tile = {
-            let object = self.objects.get(id.0).and_then(Option::as_ref)?;
-            crate::movement::position_tile([object.position[0], object.position[2]])?
-        };
-        if !self.is_visible_for(player_id, tile.0, tile.1) {
-            return None;
-        }
-        let pickable = {
-            let object = self.objects.get(id.0).and_then(Option::as_ref)?;
-            self.object_is_pick_uppable(object)
-                && self.object_owner_allows_pickup(object, player_id)
-                && self.object_location_allows_pickup(object, tile, player_id)
-        };
-        if !pickable {
+        let tile = self.hand_object_pickup_tile(player_id,id)?;
+        if !self.object_owner_allows_pickup(self.object(id)?, player_id) {
             return None;
         }
         let object = self.objects.get_mut(id.0)?.take()?;
@@ -1665,6 +1670,12 @@ impl World {
 
     /// Порт `DropValidator.canDrop` для предмета: не SOLID, только своя
     /// `OWNABLE`-земля (либо ничейная для `CAN_BE_DROPPED_ON_ANY_LAND`).
+    /// PlayerInteractionState.getDropColor and the actual right-click must
+    /// consult the same land ownership, terrain and blocking-door rules.
+    pub fn hand_object_drop_valid(&self, object: &WorldObject, tile: (u16,u16), player_id: u8) -> bool {
+        self.object_can_be_dropped(object, tile, player_id) && !self.drop_is_blocked(tile, false)
+    }
+
     fn object_can_be_dropped(
         &self,
         object: &WorldObject,
@@ -1937,7 +1948,7 @@ impl World {
         if !x.is_finite() || !z.is_finite() || tile.0 >= self.width || tile.1 >= self.height {
             return false;
         }
-        if !self.object_can_be_dropped(&object, tile, player_id) || self.drop_is_blocked(tile, false) {
+        if !self.hand_object_drop_valid(&object, tile, player_id) {
             return false;
         }
 
@@ -2959,6 +2970,7 @@ impl World {
         let Some(tile) = self.tile_mut(x, y) else {
             return;
         };
+        let old_terrain_id = tile.terrain_id;
         tile.terrain_id = terrain_id;
         let Some(terrain) = kwd.terrain_tiles.as_ref().and_then(|t| t.get(&terrain_id)) else {
             return;
@@ -2985,10 +2997,30 @@ impl World {
                 tile.selected_by &= !(1u16 << keeper);
             }
         }
-        // `MapController.updateRoomWalls`: пересчитать секции особых стен
-        // соседних комнат. Статическая сцена обновится через mark_dirty.
+        self.refresh_adjacent_room_wall_sections(kwd, (x, y), old_terrain_id, terrain_id);
+    }
+
+    fn refresh_adjacent_room_wall_sections(
+        &mut self,
+        kwd: &KwdFile,
+        pos: (u16, u16),
+        old_terrain_id: u8,
+        new_terrain_id: u8,
+    ) {
+        let room_wall_supports = |terrain_id| {
+            Self::has_flag(kwd, terrain_id, terrain_flag::SOLID)
+                && Self::has_flag(kwd, terrain_id, terrain_flag::ALLOW_ROOM_WALLS)
+        };
+        if room_wall_supports(old_terrain_id) == room_wall_supports(new_terrain_id) {
+            return;
+        }
+
+        // Java держит две копии секций: MapViewController пересчитывает
+        // стены комнат при обновлении соседних тайлов, а MapController
+        // ещё использует их для SPECIAL_WALLS (настенной мебели).
+        // В Rust копия общая и нужна обеим сторонам.
         let mut rooms = Vec::new();
-        for p in dig_work::around((x, y)) {
+        for p in dig_work::around(pos) {
             if let Some(index) = self.tile(p.0, p.1).and_then(|tile| tile.room_id) {
                 if !rooms.contains(&index) {
                     rooms.push(index);
@@ -2998,7 +3030,7 @@ impl World {
         for index in rooms {
             let room = &self.rooms[index as usize];
             if kwd.rooms_by_terrain_id.as_ref().and_then(|defs| defs.get(&room.terrain_id))
-                .is_some_and(|def| def.has_flag(room_flag::SPECIAL_WALLS))
+                .is_some_and(|def| has_room_walls(def) || def.has_flag(room_flag::SPECIAL_WALLS))
             {
                 self.rooms[index as usize].wall_sections = self.find_wall_sections(kwd, room);
             }
@@ -4107,11 +4139,19 @@ impl World {
             .any(|&(x, y)| self.is_visible(x, y))
     }
 
+    /// Room indices remain stable after a sale, but the retired controller
+    /// must not contribute geometry. A ruined Heart is different: it is
+    /// still referenced by its tiles and must remain visible.
     pub fn visible_rooms(&self) -> impl Iterator<Item = (usize, &RoomInstance)> + '_ {
         self.rooms
             .iter()
             .enumerate()
-            .filter(|(_, room)| self.room_visible(room))
+            .filter(|(index, room)| {
+                room.coordinates.iter().any(|&(x, y)| {
+                    self.tile(x, y).is_some_and(|tile| tile.room_id == Some(*index as u32))
+                        && self.is_visible(x, y)
+                })
+            })
     }
 
 }
@@ -4404,6 +4444,40 @@ mod tests {
         let section = &room.wall_sections[0];
         assert_eq!(section.direction, WallDirection::North);
         assert_eq!(section.coordinates, vec![(0, 1), (1, 1), (2, 1)]);
+    }
+
+    #[test]
+    fn reinforcing_a_room_wall_refreshes_plain_rooms_without_wall_furniture() {
+        let (mut kwd, _) = test_world();
+        const RAW_WALL: u8 = 30;
+        kwd.terrain_tiles.as_mut().unwrap().insert(
+            RAW_WALL,
+            terrain(RAW_WALL, terrain_flag::SOLID, WALL, PATH),
+        );
+        kwd.map.as_mut().unwrap().tiles[2 * 5 + 1].terrain_id = RAW_WALL;
+        kwd.rooms_by_terrain_id.as_mut().unwrap().get_mut(&ROOM).unwrap().flags |=
+            room_flag::HAS_WALLS;
+        set_var(&mut kwd, MiscType::ReinforceWallHealth, -300.0);
+        let mut world = World::new(&kwd, &[PLAYER, OTHER]).unwrap();
+        let index = world.tile(1, 1).unwrap().room_id.unwrap() as usize;
+        let point = (1, 1);
+        let contains_north_side = |world: &World| {
+            world.rooms[index].wall_sections.iter().any(|section| {
+                section.direction == WallDirection::North && section.coordinates.contains(&point)
+            })
+        };
+        assert!(!contains_north_side(&world));
+        world.heal_tile(&kwd, 1, 2, PLAYER);
+        assert_eq!(world.tile(1, 2).unwrap().terrain_id, WALL);
+        assert!(contains_north_side(&world), "no decorated wall after reinforcement");
+        assert_eq!(world.rooms[index].wall_sections[0].coordinates, [(0, 1), (1, 1), (2, 1)]);
+
+        world.apply_terrain_damage(&kwd, 1, 2, 100);
+        assert_eq!(world.tile(1, 2).unwrap().terrain_id, ROCK);
+        assert!(contains_north_side(&world));
+        world.apply_terrain_damage(&kwd, 1, 2, 100);
+        assert_eq!(world.tile(1, 2).unwrap().terrain_id, PATH);
+        assert!(!contains_north_side(&world), "digging the wall did not split the section");
     }
 
     #[test]
@@ -4780,6 +4854,26 @@ mod tests {
     }
 
     #[test]
+    fn owned_gold_bag_does_not_inherit_loose_coin_land_restriction() {
+        // Java EntityPickupValidator singles out OBJECT_GOLD_ID (1), not
+        // OBJECT_TYPE_GOLD: a keeper-owned bag on another keeper's land is valid.
+        for (kind,owner,point,view,pickup) in [
+            (2, PLAYER, (1,0), true, true), (1, PLAYER, (1,0),false,false),
+            (2, NEUTRAL_PLAYER_ID, (1,0), false,false), (2, NEUTRAL_PLAYER_ID, (0,0),true,true),
+            (2, OTHER, (0,0),true,false), (1, NEUTRAL_PLAYER_ID,(0,0),true,true),
+        ] {
+            let (_, mut world) = hand_world();
+            let mut object = hand_gold(owner,point.0,point.1,57);
+            object.object_id = kind;
+            // Real Objects.kwd marks both 1 and 2 pickable.
+            world.hand_catalog.object_flags.insert(kind, object_flag::CAN_BE_PICKED_UP | object_flag::OBJECT_TYPE_GOLD);
+            let id = world.push_object(object);
+            assert_eq!(world.hand_object_view_pickable(PLAYER,id),view,"{kind}/{owner}/{point:?}");
+            assert_eq!(world.take_hand_object_by_id(PLAYER,id).is_some(),pickup);
+        }
+    }
+
+    #[test]
     fn foreign_and_neutral_gold_pickup_follows_land_ownership() {
         let (kwd, mut world) = hand_world();
 
@@ -4830,6 +4924,26 @@ mod tests {
         // Своё, живое и поднимаемое.
         world.push_test_creature([7.0, 3.0], PLAYER, false, true);
         assert!(world.take_hand_creature_at((7, 3), PLAYER).is_some());
+    }
+
+    #[test]
+    fn hand_drop_preview_matches_real_rmb_including_door_and_owner() {
+        for (point, expected) in [((0,0),true),((1,0),false),((3,0),false),((4,0),false),((5,0),false),((4,6),false)] {
+            let (kwd, mut world) = hand_world();
+            let door = world.add_door_blueprint(&kwd,(4,6),DOOR_ID,PLAYER).unwrap();
+            assert!(world.build_door(door));
+            let gold = hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 10);
+            assert_eq!(world.hand_object_drop_valid(&gold,point,PLAYER),expected);
+            assert_eq!(world.drop_hand_object_at_for_player(gold,point,PLAYER),expected);
+        }
+        for (worker,point,expected) in [(true,(2,0),true),(false,(2,0),false),(false,(1,0),false),(false,(0,0),true)] {
+            let (_, mut world) = hand_world();
+            let id = world.push_test_creature([0.0,0.0],PLAYER,worker,true);
+            world.creatures[id.0].hand_carried = true;
+            assert_eq!(world.hand_creature_drop_valid(id,point,PLAYER),expected);
+            assert_eq!(world.drop_hand_creature_at_for_player(id,point,PLAYER),expected);
+            assert_eq!(world.creatures[id.0].hand_carried,!expected);
+        }
     }
 
     #[test]
@@ -5313,17 +5427,16 @@ mod tests {
 
     // ---- R3/N9/U23: туман войны ----
 
+    const FOG_TEST_OBJECT_ID: u8 = 250;
+
     fn fog_object(position: [f32; 3], owner_id: u8) -> WorldObject {
         WorldObject {
-            object_id: 1,
+            object_id: FOG_TEST_OBJECT_ID,
             owner_id,
             position,
             rotation: 0.0,
             additional_mesh: None,
-            library_item: Some(LibraryItem::SpellBook {
-                kind: ResearchableType::Spell,
-                id: 0,
-            }),
+            library_item: None,
             loose_gold: None,
             loose_gold_max: None,
             health: None,
@@ -5483,6 +5596,12 @@ mod tests {
     #[test]
     fn picking_hidden_object_is_blocked_for_the_fog_viewer_only() {
         let (kwd, mut world) = test_world();
+        // Поднимаемый предмет без ограничения на владельца клетки:
+        // здесь проверяем только туман, не правила подбора золота.
+        world
+            .hand_catalog
+            .object_flags
+            .insert(FOG_TEST_OBJECT_ID, object_flag::CAN_BE_PICKED_UP);
         world.enable_fog_of_war(&kwd, PLAYER);
         world.push_object(fog_object([3.0, 0.0, 0.0], PLAYER));
 

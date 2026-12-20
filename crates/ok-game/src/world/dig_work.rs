@@ -192,6 +192,7 @@ enum WorkKind {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct GoldWork {
     pub tile: Point,
+    room_index: u32,
 }
 
 /// Чертёж, куда несут ящик (`ArmTrapTask` — ловушка, `BuildDoorTask` — дверь).
@@ -423,7 +424,7 @@ impl World {
             return false;
         };
 
-        let mut candidates: Vec<(u32, Point)> = Vec::new();
+        let mut candidates: Vec<(u32, Point, u32)> = Vec::new();
         for (room_index, treasury) in self.treasuries.iter() {
             let room = &self.rooms[room_index as usize];
             if room.owner_id != owner || room.destroyed {
@@ -436,7 +437,7 @@ impl World {
                 if !room_accessible(self, kwd, None, tile, room_index) {
                     continue;
                 }
-                candidates.push((distance(start, tile), tile));
+                candidates.push((distance(start, tile), tile, room_index));
             }
         }
 
@@ -449,16 +450,29 @@ impl World {
         // Java `assignClosestRoomTask`: комнаты перебираются от ближайшей, и
         // задача выдаётся только при `navigationService.isReachable(...)`.
         // Без этой проверки ближайший недоступный тайл вечно переназначался.
-        candidates.sort_by_key(|&(dist, _)| dist);
+        candidates.sort_by_key(|&(dist, _, _)| dist);
         let pathfinder =
             PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0]));
-        let Some((_, tile)) = candidates
+        let Some((_, tile, room_index)) = candidates
             .into_iter()
-            .find(|&(_, tile)| pathfinder.is_reachable(start, tile))
+            .find(|&(_, tile, _)| pathfinder.is_reachable(start, tile))
         else {
             return false;
         };
-        self.gold_work.insert(id, GoldWork { tile });
+        self.gold_work.insert(id, GoldWork { tile, room_index });
+        true
+    }
+
+    /// CreatureController.dropGoldToTreasury replaces the worker's task *and*
+    /// routes to its new destination, even if an old walking order is still active.
+    fn begin_gold_delivery(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) -> bool {
+        if !self.too_much_gold(id) || !self.assign_gold_to_treasury(kwd, id) {
+            return false;
+        }
+        let tile = self.gold_work[&id].tile;
+        self.creatures[id.0].dig_work = None;
+        self.creatures[id.0].haul_work = None;
+        self.navigate_creature_to_work(kwd, id, center(tile), None, None, time);
         true
     }
 
@@ -876,6 +890,18 @@ impl World {
 
         // `CarryGoldToTreasuryTask`: рабочий идёт к выданной Сокровищнице и
         // сдаёт золото при прибытии (`executeTask`). Задача одноразовая.
+        // AbstractRoomTask.isValid keeps the originally assigned room, not
+        // whatever room now occupies its tile. The room can be sold, captured
+        // or filled by another worker while this delivery is still in flight.
+        if self.gold_work.get(&id).is_some_and(|work| {
+            self.tile(work.tile.0, work.tile.1).and_then(|t| t.room_id) != Some(work.room_index)
+                || self.rooms[work.room_index as usize].owner_id != owner
+                || self.rooms[work.room_index as usize].destroyed
+                || self.treasury(work.room_index).is_none_or(|t| t.used_capacity() >= t.max_capacity())
+        }) {
+            self.gold_work.remove(&id);
+            self.creatures[id.0].stop_navigation();
+        }
         if let Some(work) = self.gold_work.get(&id).copied() {
             let at_target = self.creatures[id.0].stopped_or_at_walk_end()
                 && distance_squared(self.creatures[id.0].pose.position, center(work.tile)) < 0.5;
@@ -896,7 +922,7 @@ impl World {
                     id,
                     center(work.tile),
                     None,
-                    Some(work.tile),
+                    None,
                     time,
                 );
                 if order == CreatureOrder::Unreachable {
@@ -910,21 +936,10 @@ impl World {
         // `IDLE.enter`/`IDLE.update` и `WORK.update` после исполнения задачи:
         // полный рабочий сдаёт золото, прежде чем брать новую работу
         // (CreatureState.java:136-141). Назначение задачи снимает текущую.
-        if self.too_much_gold(id) && self.assign_gold_to_treasury(kwd, id) {
-            self.creatures[id.0].dig_work = None;
-            if let Some(work) = self.gold_work.get(&id).copied() {
-                if self.creatures[id.0].stopped_or_at_walk_end() {
-                    // `dropGoldToTreasury` -> `navigateToAssignedTask`.
-                    let _ = self.navigate_creature_to_work(
-                        kwd,
-                        id,
-                        center(work.tile),
-                        None,
-                        Some(work.tile),
-                        time,
-                    );
-                }
-            }
+        if self.creatures[id.0].dig_work.is_none()
+            && self.creatures[id.0].haul_work.is_none()
+            && self.begin_gold_delivery(kwd, id, time)
+        {
             return None;
         }
 
@@ -933,6 +948,9 @@ impl World {
         if let Some(work) = self.creatures[id.0].haul_work {
             if self.haul_update(kwd, id, work, time, rng) {
                 self.creatures[id.0].haul_work = None;
+                if self.begin_gold_delivery(kwd, id, time) {
+                    return None;
+                }
                 return Some(WorkRequest::Enter);
             }
             return None;
@@ -983,11 +1001,13 @@ impl World {
             }
             WorkKind::ClaimRoom => task_is_valid(self, kwd, work.tile, owner, work.kind),
         };
-        if !valid && !(self.too_much_gold(id) && self.assign_gold_to_treasury(kwd, id)) {
+        if !valid {
+            if self.begin_gold_delivery(kwd, id, time) {
+                return None;
+            }
             self.creatures[id.0].dig_work = None;
             return Some(WorkRequest::Enter);
         }
-        let execute_allowed = valid;
 
         // `TaskComponent.taskDuration`: время копится только после первого
         // исполнения (`taskStarted` ставится в `executeAssignedTask`), до
@@ -1013,7 +1033,7 @@ impl World {
                     let claim_ground_due = work.kind == WorkKind::Claim
                         && work.swing_end >= 0.0
                         && self.is_ground_tile(kwd, work.tile);
-                    if execute_allowed && (elapsed >= work.swing_end || claim_ground_due) {
+                    if elapsed >= work.swing_end || claim_ground_due {
                         let def_id = creature.creature_id;
                         let def = kwd.creatures.as_ref().and_then(|defs| defs.get(&def_id));
                         match work.kind {
@@ -1087,6 +1107,11 @@ impl World {
                                 }
                             }
                         }
+                    }
+                    // WORK.update executes a valid task before the fullness check;
+                    // it never assigns a second task while still approaching it.
+                    if self.begin_gold_delivery(kwd, id, time) {
+                        return None;
                     }
                 } else if stopped {
                     self.navigate_creature_to_work(kwd, id, center(side), None, Some(work.tile), time);
@@ -2730,6 +2755,72 @@ mod tests {
         assert_eq!(world.keeper(PLAYER).unwrap().gold(), carried);
         let room = world.tile(2, 2).unwrap().room_id.expect("treasury");
         assert_eq!(world.treasury(room).unwrap().used_capacity(), carried);
+    }
+
+    #[test]
+    fn gold_delivery_replaces_the_invalid_task_route_immediately() {
+        let kwd = fixture();
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let id = WorldCreatureId(0);
+        let old_goal = (5, 3);
+        // The old job is no longer valid (another worker finished it); its
+        // walking order still exists. WORK.update should redirect the imp now.
+        world.creatures[id.0].dig_work = Some(test_work(old_goal));
+        assert_eq!(world.navigate_creature_to_work(&kwd, id, center(old_goal), None, Some(old_goal), 0.0),
+            CreatureOrder::Moving);
+        world.creatures[id.0].gold = GOLD_PER_TILE;
+        let mut rng = JavaRandom::new(0);
+        world.tick_digger(&kwd, id, 0.1, 1.0 / 30.0, &mut rng);
+        let room_goal = world.gold_work_target(id).expect("full imp receives delivery");
+        let route = world.creature(id).unwrap().navigation().expect("self-propelled delivery");
+        assert_ne!(old_goal, room_goal);
+        assert_eq!(route.target, room_goal);
+        // AbstractRoomTask inherits isFaceTarget=false.
+        assert_eq!(route.face, None);
+        assert!(world.creatures[id.0].dig_work.is_none());
+    }
+
+    #[test]
+    fn full_worker_on_the_way_to_a_valid_job_does_not_get_two_orders() {
+        let kwd = fixture();
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let id = WorldCreatureId(0);
+        // Dig an edge rock from the open floor immediately south of it.
+        let rock = (5, 0);
+        let side = (5, 1);
+        world.tile_mut(rock.0, rock.1).unwrap().set_selected(true, PLAYER);
+        world.creatures[id.0].dig_work = Some(test_work(rock));
+        assert_eq!(world.navigate_creature_to_work(&kwd, id, center(side), None, Some(rock), 0.0),
+            CreatureOrder::Moving);
+        world.creatures[id.0].gold = GOLD_PER_TILE;
+        let mut rng = JavaRandom::new(0);
+        world.tick_digger(&kwd, id, 0.1, 1.0 / 30.0, &mut rng);
+        assert!(world.gold_work_target(id).is_none());
+        assert_eq!(world.creatures[id.0].dig_work.unwrap().tile, rock);
+        assert_eq!(world.creature(id).unwrap().navigation().unwrap().target, side);
+    }
+
+    // AbstractRoomTask.isValid checks the same room instance and its owner
+    // every tick, not only at assignment. A captured destination is not a bank.
+    #[test]
+    fn carried_gold_is_not_deposited_in_a_captured_destination() {
+        let kwd = fixture();
+        let mut world = World::new(&kwd, &[PLAYER, PLAYER + 1]).unwrap();
+        let id = WorldCreatureId(0);
+        world.creatures[id.0].gold = GOLD_PER_TILE;
+        let mut rng = JavaRandom::new(0);
+        world.tick_digger(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
+        let (x, y) = world.gold_work_target(id).expect("initial delivery");
+        let room = world.tile(x, y).unwrap().room_id.unwrap();
+        world.transfer_room(&kwd, room, PLAYER + 1);
+        world.creatures[id.0].pose.position = center((x, y));
+        world.creatures[id.0].stop_navigation();
+
+        world.tick_digger(&kwd, id, 1.0 / 30.0, 1.0 / 30.0, &mut rng);
+        assert_eq!(world.creatures[id.0].gold, GOLD_PER_TILE);
+        assert!(world.gold_work_target(id).is_none());
+        assert_eq!(world.treasury(room).unwrap().used_capacity(), 0);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold_mined(), 0);
     }
 
     /// Java `TaskManager.assignGoldToTreasuryTask`: при полной вместимости

@@ -1310,6 +1310,66 @@ mod tests {
     }
 
     #[test]
+    fn selling_rooms_through_the_tool_retires_their_floor_and_wall_instances() {
+        use std::time::Duration;
+
+        use ok_game::level_simulation::LevelSimulation;
+        use ok_game::world::GameEventType;
+
+        let (mut kwd, _) = test_world();
+        kwd.terrain_tiles.as_mut().unwrap()
+            .get_mut(&SELL_ROOM_TERRAIN).unwrap().destroyed_type_terrain_id = LAND;
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let mode = modes(InteractionState::sell());
+        let mut simulation = LevelSimulation::new(&world, 1);
+        let original = world.tile(6, 2).unwrap().room_id.unwrap() as usize;
+        assert!(world.visible_rooms().any(|(index, _)| index == original));
+        world.drain_dirty_tiles();
+
+        // Sell one interior tile with the actual tool's release decision
+        // and simulation queue. The two surviving halves stay visible.
+        let ReleaseAction::Sell { start, end } =
+            mode.release_action(&world, &kwd, PLAYER, InteractionTarget::Point((6, 2)))
+        else {
+            panic!("expected a sale command");
+        };
+        simulation.queue_room_sell(start, end, PLAYER);
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(100), |_, _| {});
+        assert_eq!(world.render_terrain_id(6, 2), Some(LAND));
+        assert_eq!(world.tile(6, 2).unwrap().room_id, None);
+        assert!(world.drain_dirty_tiles().contains(&(6, 2)));
+        assert!(world.take_game_events().iter().any(|event| {
+            event.event_type == GameEventType::RoomSold && event.tile == Some((6, 2))
+        }));
+        let visible_slabs: Vec<_> = world.visible_rooms()
+            .filter(|(_, room)| room.room_id == BUILDABLE_ROOM_ID)
+            .flat_map(|(_, room)| room.coordinates.iter().copied())
+            .collect();
+        assert_eq!(visible_slabs.len(), 4);
+        for point in [(6, 0), (6, 1), (6, 3), (6, 4)] {
+            assert!(visible_slabs.contains(&point));
+        }
+        assert!(world.rooms[original].destroyed);
+        assert!(!world.visible_rooms().any(|(index, _)| index == original));
+
+        let area = InteractionTarget::drag((6, 4), (6, 0));
+        let ReleaseAction::Sell { start, end } = mode.release_action(&world, &kwd, PLAYER, area)
+        else {
+            panic!("expected a room sweep");
+        };
+        simulation.queue_room_sell(start, end, PLAYER);
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(500), |_, _| {});
+        assert!((0..5).all(|y| world.render_terrain_id(6, y) == Some(LAND)));
+        assert!(world.visible_rooms().all(|(_, room)| room.room_id != BUILDABLE_ROOM_ID));
+
+        // Other terrain-bound instances must not disappear merely because
+        // the game marks them destroyed (e.g. the ruined Dungeon Heart).
+        let bound = world.tile(0, 0).unwrap().room_id.unwrap() as usize;
+        world.rooms[bound].destroyed = true;
+        assert!(world.visible_rooms().any(|(index, _)| index == bound));
+    }
+
+    #[test]
     fn sell_click_validation_sums_sellable_rooms_in_the_selection() {
         let (kwd, world) = test_world();
         let sell = modes(InteractionState::sell());

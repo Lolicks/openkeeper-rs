@@ -2220,6 +2220,13 @@ impl World {
         Some(id)
     }
 
+    /// Pure query shared by the hand HUD and the authoritative drop command.
+    pub fn hand_creature_drop_valid(&self, id: WorldCreatureId, tile: (u16,u16), player_id: u8) -> bool {
+        self.creatures.get(id.0).is_some_and(|creature| creature.hand_carried
+            && self.creature_can_be_dropped(tile, creature.worker, player_id, creature.tool)
+            && !self.drop_is_blocked(tile, !creature.worker))
+    }
+
     /// Порт `DropValidator.canDrop` для существа: не SOLID, своя `OWNABLE`-земля;
     /// рабочий — ещё ничейная/нейтральная земля без воды и лавы.
     /// Герой-`tool` дополнительно возвращается на Hero Lair (terrain 35).
@@ -2372,20 +2379,11 @@ impl World {
         if !position.iter().all(|v| v.is_finite()) || tile.0 >= self.width || tile.1 >= self.height {
             return false;
         }
-        let Some(creature) = self.creatures.get(id.0) else { return false };
-        if !creature.hand_carried {
+        if !self.hand_creature_drop_valid(id, tile, player_id) {
             return false;
         }
+        let creature = &self.creatures[id.0];
         let worker = creature.worker;
-        let tool = creature.tool;
-        if !self.creature_can_be_dropped(tile, worker, player_id, tool) {
-            return false;
-        }
-        // Не-рабочего нельзя ставить в центральные 3×3 Сердца; дверь —
-        // запрет для всех (общий `isBlocked`).
-        if self.drop_is_blocked(tile, !worker) {
-            return false;
-        }
         let owner_id = creature.owner_id;
         let creature_id = creature.creature_id;
         // Порт `GameWorldController.dropCreature`: особые комнаты — Храм,

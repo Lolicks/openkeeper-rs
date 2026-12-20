@@ -146,6 +146,15 @@ impl MeshCache {
         })
     }
 
+    /// Root translation attached by Java KmfModelLoader (in the same Y-up space
+    /// as the vertex arrays). Not baked into the cached world meshes.
+    pub(crate) fn local_origin(&mut self, name: &str) -> Option<[f32; 3]> {
+        let kmf = self.animation_file(name)?;
+        let [x, y, z] = kmf.anim.as_ref().map(|a| a.pos)
+            .or_else(|| kmf.mesh.as_ref().map(|m| m.pos))?;
+        Some([x, -z, y])
+    }
+
     fn animation_file(&mut self, name: &str) -> Option<Arc<KmfFile>> {
         let key = name.to_lowercase();
         if !self.anims.contains_key(&key) {

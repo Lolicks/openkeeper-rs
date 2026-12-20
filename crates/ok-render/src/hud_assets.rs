@@ -17,8 +17,8 @@ use ok_assets::font::FontAsset;
 use ok_ui::{DrawCommand, DrawKind, UiDocument};
 
 use crate::hud::{
-    HudTab, HudValues, TooltipTarget, TEX_MAP, TEX_MAP_QUERY,
-    TEX_MAP_QUERY_SELECTED, TEX_MENU, TEX_MENU_SELECTED, TEX_SELL, TEX_SELL_SELECTED,
+    HudItemKind, HudTab, HudValues, TooltipTarget, TEX_MAP, TEX_MAP_QUERY,
+    TEX_MENU, TEX_SELL, TEX_SELL_SELECTED,
     TEX_ZOOM, TEX_ZOOM_SELECTED,
 };
 use crate::hud_original_top::{strip_xml_top, OriginalTopHud};
@@ -40,6 +40,65 @@ fn scaled_rect(rect: [f32; 4], scale: f32) -> [f32; 4] {
     rect.map(|value| value * scale)
 }
 
+const HOVER_FRAME: &str = "Textures/GUI/Icons/frame.png";
+const HOVER_HEART: &str = "Textures/GUI/Windows/heart-alarm.png";
+const HOVER_OBJECTIVE: &str = "Textures/GUI/Tabs/Messages/mt-objective-01.png";
+const HOVER_CREATURE: &str = "Textures/GUI/Icons/Hilight-Creature.png";
+const HOVER_WORKER_VIEW: &str = "Textures/GUI/Tabs/t-cp-hilight.png";
+const HOVER_PAGE_FORWARD: &str = "Textures/GUI/Pages/Page_Forward-Hilight.png";
+const HOVER_PAGE_BACK: &str = "Textures/GUI/Pages/Page_Back-Hilight.png";
+const HUD_DYNAMIC_HOVER_ASSETS: &[&str] = &[
+    HOVER_FRAME, HOVER_CREATURE, HOVER_WORKER_VIEW, HOVER_PAGE_FORWARD, HOVER_PAGE_BACK,
+    "Textures/GUI/Icons/selected-door.png", "Textures/GUI/Icons/selected-trap.png",
+];
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HudPointer {
+    pub(crate) position: Option<[f32; 2]>,
+    pub(crate) pressed: bool,
+}
+
+impl HudPointer {
+    fn unscaled(self, scale: f32) -> Self {
+        Self {
+            position: self.position.map(|[x, y]| [x / scale, y / scale]),
+            ..self
+        }
+    }
+
+    pub(crate) fn over(self, rect: [f32; 4]) -> bool {
+        self.position.is_some_and(|point| rect_contains(rect, point))
+    }
+
+    pub(crate) fn button_frame(self, rect: [f32; 4]) -> u8 {
+        if !self.over(rect) { 0 } else if self.pressed { 2 } else { 1 }
+    }
+}
+
+fn rect_contains([x, y, w, h]: [f32; 4], [px, py]: [f32; 2]) -> bool {
+    w > 0.0 && h > 0.0 && px >= x && px < x + w && py >= y && py < y + h
+}
+
+pub(crate) fn hud_image(rect: [f32; 4], texture: impl Into<String>) -> DrawCommand {
+    DrawCommand {
+        rect,
+        kind: DrawKind::Image {
+            texture: texture.into(),
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: 0xFFFF_FFFF,
+        },
+    }
+}
+
+fn push_hover_image(
+    commands: &mut Vec<DrawCommand>, available: &std::collections::HashSet<String>,
+    pointer: HudPointer, rect: [f32; 4], texture: &str,
+) {
+    if available.contains(texture) && pointer.over(rect) {
+        commands.push(hud_image(rect, texture));
+    }
+}
+
 fn hud_document() -> Result<UiDocument, ok_ui::UiError> {
     // Keep the vendored Java reference intact. Its 220px strip is 10 logical
     // pixels shorter than the captured DK2 strip at reference scale.
@@ -52,6 +111,10 @@ fn hud_document() -> Result<UiDocument, ok_ui::UiError> {
                  r#"id="objectivesButton" filename="Textures/GUI/Tabs/Messages/mt-objective-00.png" width="40px""#)
         .replace(r#"filename="Textures/GUI/Icons/i-mise.png" height="64px" width="64px""#,
                  r#"filename="Textures/GUI/Icons/i-mise.png" height="64px" width="48px""#)
+        // Nifty expands the fight control; the Rust layout needs its
+        // actual sized image and interactive rectangle.
+        .replace(r#"<control name="fight" id="battleButton" visible="false" />"#,
+                 r#"<image id="battleButton" width="64px" height="64px" visible="false" filename="Textures/GUI/Icons/a-fight-00.png" />"#)
         .replace(r#"<panel x="0" y="0" width="64px" height="64px" visibleToMouse="true">"#,
                  r#"<panel id="mapQueryButton" x="0" y="0" width="64px" height="64px" visibleToMouse="true">"#)
         .replace(r#"<panel height="100%" width="230px" valign="top" childLayout="center""#,
@@ -137,8 +200,8 @@ pub struct HudUiState {
     pub call_to_arms_visible: bool,
     /// Активная вкладка `CustomTabGroupControl` (`onTabChange`).
     pub active_tab: HudTab,
-    /// Кнопка HUD под курсором (`onHover`): показываем `selected-*` кадр.
-    pub hovered: Option<HudAction>,
+    /// Physical pointer sampled once for the current HUD layout.
+    pub(crate) pointer: HudPointer,
     /// Выбранный режим (`onCustom customKey="select"`).
     pub selected: Option<HudAction>,
     /// Живой растр миникарты уже залит в `TextureCache`.
@@ -147,12 +210,8 @@ pub struct HudUiState {
     pub minimap_yaw: f32,
     /// Collapse the lower body without moving the map or the controls row.
     pub bottom_collapsed: bool,
-    /// Миникарта не в fit-режиме — кнопка `mapbf-03` в selected-кадре.
-    pub minimap_zoomed: bool,
     /// Иконки активной вкладки (`populateRoomTab`/`populateSpellTab`/...).
     pub active_items: Option<Vec<crate::hud::HudTabItem>>,
-    /// Иконка вкладки под курсором (кадр `selected-*`).
-    pub hovered_item: Option<i16>,
     /// Прокрутка вкладки в шагах иконки (`CustomScroll` `#content` X):
     /// стрелки `#back`/`#forward` двигают её на одну колонку.
     pub tab_scroll: i32,
@@ -216,6 +275,60 @@ impl HudAction {
     }
 }
 
+/// Exact script target from Java's HudButtonFlasher.buttonKey.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum HudFlashTarget {
+    Card(HudItemKind, i16),
+    CreatureTab,
+    Sell,
+    Zoom,
+    TogglePanel,
+    Gold,
+    Mana,
+}
+
+impl HudFlashTarget {
+    pub(crate) fn from_trigger(button_type: u32, target_id: u16) -> Option<Self> {
+        let kind = match button_type {
+            0 => return match target_id {
+                255 => Some(Self::Sell),
+                253 => Some(Self::Zoom),
+                248 => Some(Self::CreatureTab),
+                247 => Some(Self::TogglePanel),
+                243 => Some(Self::Gold),
+                242 => Some(Self::Mana),
+                _ => None,
+            },
+            1 => HudItemKind::Room,
+            3 => HudItemKind::Door,
+            4 => HudItemKind::Trap,
+            5 => HudItemKind::Spell,
+            _ => return None,
+        };
+        Some(Self::Card(kind, i16::try_from(target_id).ok()?))
+    }
+
+    /// Closely follows PlayerScreenController's explicit stop() calls.
+    pub(crate) fn acknowledged_by_primary(action: HudAction, active_tab: HudTab) -> Option<Self> {
+        match action {
+            HudAction::Item(_, id, kind) if kind != HudItemKind::Creature => {
+                Some(Self::Card(kind, id))
+            }
+            HudAction::Tab(HudTab::Creatures) if active_tab != HudTab::Creatures => {
+                Some(Self::CreatureTab)
+            }
+            HudAction::Sell => Some(Self::Sell),
+            HudAction::Zoom => Some(Self::Zoom),
+            HudAction::TogglePanel => Some(Self::TogglePanel),
+            HudAction::GrabGold => Some(Self::Gold),
+            _ => None,
+        }
+    }
+}
+
+const FLASH_HILIGHT: &str = "Textures/GUI/Icons/hilight.png";
+const FLASH_HILIGHT_GOLD: &str = "Textures/GUI/Icons/Hilight-2.png";
+
 /// Загруженные ассеты оригинального HUD.
 pub struct HudAssets {
     document: UiDocument,
@@ -263,6 +376,9 @@ impl HudAssets {
         if let Ok(raw) = ok_ui::xml::parse_xml(GAME_HUD_XML) {
             collect_raw_texture_names(&raw, &mut names);
         }
+        // Upgraded spell icons are created dynamically by Nifty's guiIcon.
+        names.extend(HUD_DYNAMIC_HOVER_ASSETS.iter().copied().chain([FLASH_HILIGHT_GOLD])
+            .map(str::to_owned));
         for name in names {
             if textures.has(name.as_str()) {
                 available.insert(name);
@@ -320,6 +436,12 @@ impl HudAssets {
         screen.set_visible("callToArms", state.call_to_arms_visible);
         screen.set_visible("bottomBackgroundPanel", !state.bottom_collapsed);
 
+        let pointer = if state.options_visible || state.console_visible {
+            HudPointer::default()
+        } else {
+            state.pointer
+        };
+        let hud_pointer = pointer.unscaled(scale);
         let mut commands = screen.layout(width.max(1.0) / scale, height.max(1.0) / scale);
         strip_xml_top(&mut commands, crate::hud::TOP_PANEL_HEIGHT);
 
@@ -334,6 +456,13 @@ impl HudAssets {
                     color: 0xFFFF_FFFF,
                 },
             });
+        }
+
+        // CustomTabStyle.xml: only inactive tabs have the hover frame.
+        for tab in HudTab::ALL.into_iter().filter(|&tab| tab != state.active_tab) {
+            if let Some(rect) = screen.rect(tab.id()) {
+                push_hover_image(&mut commands, &self.available, hud_pointer, rect, HOVER_FRAME);
+            }
         }
 
         // Живой растр миникарты: `MinimapPanelState` рисует его вместо
@@ -395,8 +524,7 @@ impl HudAssets {
                     state.active_tab,
                     items,
                     &self.available,
-                    state.hovered_item,
-                    state.tab_scroll,
+                    CardDrawState { selected: state.selected, pointer: hud_pointer, scroll: state.tab_scroll },
                 );
                 // `setSpellRecharge`: полупрозрачный белый «пирог» поверх
                 // иконки заклинания, сжимается по мере перезарядки
@@ -439,6 +567,8 @@ impl HudAssets {
                         items,
                         state.worker_view,
                         state.tab_scroll,
+                        &self.available,
+                        hud_pointer,
                     );
                 }
             }
@@ -467,8 +597,9 @@ impl HudAssets {
                     worker.map_or(0, |worker| worker.fight),
                 ];
                 for (line, count) in counts.into_iter().enumerate() {
+                    let rect = worker_label_rect(panel, line);
                     commands.push(DrawCommand {
-                        rect: worker_label_rect(panel, line),
+                        rect,
                         kind: DrawKind::Text {
                             text: count.to_string(),
                             font: "Ingame18".to_string(),
@@ -478,6 +609,13 @@ impl HudAssets {
                             valign: ok_ui::VAlign::Center,
                         },
                     });
+                    if worker.is_some() {
+                        push_hover_image(&mut commands, &self.available, hud_pointer, rect, HOVER_CREATURE);
+                    }
+                }
+                for line in 0..4 {
+                    push_hover_image(&mut commands, &self.available, hud_pointer,
+                        worker_view_section_rect(panel, line), HOVER_WORKER_VIEW);
                 }
             }
         }
@@ -492,74 +630,52 @@ impl HudAssets {
             });
             let color = if can_scroll { 0xFFFF_FFFF } else { 0xFF64_6464 };
             let half = rect[3] / 2.0;
-            for (index, texture) in [
-                "Textures/GUI/Pages/page_forward.png",
-                "Textures/GUI/Pages/page_back.png",
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                commands.push(DrawCommand {
-                    rect: [rect[0], rect[1] + index as f32 * half, rect[2], half],
-                    kind: DrawKind::Image {
-                        texture: texture.to_string(),
-                        uv: [0.0, 0.0, 1.0, 1.0],
-                        color,
-                    },
-                });
+            for (index, (texture, hover)) in [
+                ("Textures/GUI/Pages/page_forward.png", HOVER_PAGE_FORWARD),
+                ("Textures/GUI/Pages/page_back.png", HOVER_PAGE_BACK),
+            ].into_iter().enumerate() {
+                let rect = [rect[0], rect[1] + index as f32 * half, rect[2], half];
+                let mut command = hud_image(rect, texture);
+                if let DrawKind::Image { color: tint, .. } = &mut command.kind {
+                    *tint = color;
+                }
+                commands.push(command);
+                if can_scroll {
+                    push_hover_image(&mut commands, &self.available, hud_pointer, rect, hover);
+                }
             }
         }
 
-        // Кнопки по углам карты (`mapbf-*`): hit-действия остаются в
-        // `HudAssets::hit`, это только визуальные кадры (`onHover`/`select`
-        // в XML — `selected-*`). В Nifty базовый кадр не рисуется вовсе: в
-        // XML он висит на `onHover`/`onClick`, поэтому по умолчанию кнопка
-        // прозрачна, при наведении/выборе — выделенный кадр.
-        let available = &self.available;
-        let query_rect = screen.rect("mapQueryButton");
-        let sell_rect = screen.rect("tab-sell-content");
-        let menu_rect = screen.rect("menuButton");
-        let zoom_rect = screen.rect("zoomButton");
-        let push_button = |commands: &mut Vec<DrawCommand>,
-                               rect: [f32; 4],
-                               action: HudAction,
-                               base: &str,
-                               selected: &str,
-                               force_selected: bool| {
-            let is_selected =
-                force_selected || state.hovered == Some(action) || state.selected == Some(action);
-            // Базовый кадр в XML показывается только по клику; без наведения
-            // и выбора кнопки нет (Nifty не рисует `onHover`-эффекты заранее).
-            if !is_selected {
-                return;
+        // The minimap's normal corner art is in map.png. GameHUD.xml
+        // specifies independent hover, pressed and persistent tool frames.
+        for (id, hover, active, selected) in [
+            ("mapQueryButton", TEX_MAP_QUERY, None, None),
+            ("tab-sell-content", TEX_SELL, None,
+                (state.selected == Some(HudAction::Sell)).then_some(TEX_SELL_SELECTED)),
+            ("menuButton", TEX_MENU, None, None),
+            ("zoomButton", TEX_ZOOM_SELECTED, Some(TEX_ZOOM), None),
+        ] {
+            let Some(rect) = screen.rect(id) else { continue };
+            let frame = match hud_pointer.button_frame(rect) {
+                2 => active.or(Some(hover)),
+                1 => Some(hover),
+                _ => None,
+            }.filter(|texture| self.available.contains(*texture));
+            if let Some(texture) = frame {
+                commands.push(hud_image(rect, texture));
             }
-            let texture = if available.contains(selected) {
-                selected
-            } else if available.contains(base) {
-                base
-            } else {
-                return;
-            };
-            commands.push(DrawCommand {
-                rect,
-                kind: DrawKind::Image {
-                    texture: texture.to_string(),
-                    uv: [0.0, 0.0, 1.0, 1.0],
-                    color: 0xFFFF_FFFF,
-                },
-            });
-        };
-        if let Some(rect) = query_rect {
-            push_button(&mut commands, rect, HudAction::Query, TEX_MAP_QUERY, TEX_MAP_QUERY_SELECTED, false);
+            if let Some(texture) = selected.filter(|texture| self.available.contains(*texture)) {
+                commands.push(hud_image(rect, texture));
+            }
         }
-        if let Some(rect) = sell_rect {
-            push_button(&mut commands, rect, HudAction::Sell, TEX_SELL, TEX_SELL_SELECTED, false);
-        }
-        if let Some(rect) = menu_rect {
-            push_button(&mut commands, rect, HudAction::PauseMenu, TEX_MENU, TEX_MENU_SELECTED, false);
-        }
-        if let Some(rect) = zoom_rect {
-            push_button(&mut commands, rect, HudAction::Zoom, TEX_ZOOM, TEX_ZOOM_SELECTED, state.minimap_zoomed);
+        for (id, hover) in [
+            ("objectivesButton", HOVER_OBJECTIVE),
+            ("battleButton", HOVER_FRAME),
+            ("callToArms", HOVER_FRAME),
+        ] {
+            if let Some(rect) = screen.rect(id) {
+                push_hover_image(&mut commands, &self.available, hud_pointer, rect, hover);
+            }
         }
 
         for command in &mut commands {
@@ -569,7 +685,58 @@ impl HudAssets {
             }
         }
         self.top.append(&mut commands, values, &self.fonts);
+        push_hover_image(&mut commands, &self.available, pointer, self.top.heart(), HOVER_HEART);
         commands
+    }
+
+    /// Resolve after the current HUD layout. Missing, inactive or scrolled
+    /// away controls don't flash another control in their place.
+    pub(crate) fn flash_command(
+        &self,
+        state: &HudUiState,
+        target: HudFlashTarget,
+    ) -> Option<DrawCommand> {
+        let screen = self.document.screen("hud")?;
+        let physical = |id| screen.rect(id).map(|rect| scaled_rect(rect, self.scale));
+        let (rect, texture) = match target {
+            HudFlashTarget::Card(kind, id) => {
+                let tab = match kind {
+                    HudItemKind::Room => HudTab::Rooms,
+                    HudItemKind::Spell => HudTab::Spells,
+                    HudItemKind::Door | HudItemKind::Trap => HudTab::Workshop,
+                    HudItemKind::Creature => return None,
+                };
+                if tab != state.active_tab || state.bottom_collapsed {
+                    return None;
+                }
+                let items = tab_grid_items(tab, state.active_items.as_deref()?);
+                let (index, item) = items.iter().enumerate()
+                    .find(|(_, item)| item.id == id && item.kind == kind)?;
+                card_texture(item)?;
+                let area = tab_grid_rect(screen, tab)?;
+                let rect = tab_item_rect(area, tab, items.len(), state.tab_scroll, index)?;
+                let texture = if kind == HudItemKind::Spell && item.upgraded {
+                    FLASH_HILIGHT_GOLD
+                } else {
+                    FLASH_HILIGHT
+                };
+                (scaled_rect(rect, self.scale), texture)
+            }
+            HudFlashTarget::CreatureTab => (physical(HudTab::Creatures.id())?, FLASH_HILIGHT),
+            HudFlashTarget::Sell => (physical("tab-sell-content")?, TEX_SELL),
+            HudFlashTarget::Zoom => (physical("zoomButton")?, TEX_ZOOM_SELECTED),
+            HudFlashTarget::TogglePanel => (physical("toggleButton")?, FLASH_HILIGHT),
+            HudFlashTarget::Gold => (self.top.gold(), FLASH_HILIGHT),
+            HudFlashTarget::Mana => (self.top.mana(), FLASH_HILIGHT),
+        };
+        (rect[2] > 0.0 && rect[3] > 0.0 && self.available.contains(texture)).then(|| DrawCommand {
+            rect,
+            kind: DrawKind::Image {
+                texture: texture.to_string(),
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: 0xFFFF_FFFF,
+            },
+        })
     }
 
     pub(crate) fn system_message_rects(&self, count: usize) -> Vec<[f32; 4]> {
@@ -687,17 +854,10 @@ impl HudAssets {
         let items = tab_grid_items(HudTab::Creatures, items);
         let (_, labels) = CARD_SECTIONS.iter().find(|(mode, _)| *mode == view)?;
         let index = portrait_index_at(area, items.len(), scroll, x, y)?;
-        let [icon_x, icon_y, width, height] = portrait_rect(area, items.len(), scroll, index)?;
-        let padding = 6.0;
-        let line_h = ((height - padding * 2.0) / labels.len() as f32).max(1.0);
-        if x < icon_x + padding || x >= icon_x + width - padding
-            || y < icon_y + padding || y >= icon_y + height - padding {
-            return None;
-        }
-        let line = ((y - icon_y - padding) / line_h) as usize;
-        labels
-            .get(line)
-            .and_then(|label| crate::hud::CreatureUiState::from_label(label))
+        let rect = portrait_rect(area, items.len(), scroll, index)?;
+        labels.iter().enumerate().find(|(line, _)| {
+            rect_contains(creature_label_rect(rect, labels.len(), *line), [x, y])
+        }).and_then(|(_, label)| crate::hud::CreatureUiState::from_label(label))
     }
 
     /// Секция панели режима бесов под точкой (вкладка существ): режим
@@ -707,19 +867,13 @@ impl HudAssets {
         let (x, y) = (x / self.scale, y / self.scale);
         let screen = self.document.screen("hud")?;
         let panel = worker_panel_rect(screen)?;
-        let column = [panel[0] + 96.0, panel[1], 32.0, panel[3]];
-        if x < column[0] || y < column[1] || x > column[0] + column[2] || y > column[1] + column[3]
-        {
-            return None;
-        }
-        // Четыре секции панели сверху вниз: total, jobs, combat, moods.
-        let fraction = (y - column[1]) / column[3].max(1.0);
-        Some(match (fraction * 4.0) as u32 {
-            0 => crate::hud::WorkerView::Total,
-            1 => crate::hud::WorkerView::Jobs,
-            2 => crate::hud::WorkerView::Fights,
-            _ => crate::hud::WorkerView::Moods,
-        })
+        let line = (0..4).find(|&line| {
+            rect_contains(worker_view_section_rect(panel, line), [x, y])
+        })?;
+        Some([
+            crate::hud::WorkerView::Total, crate::hud::WorkerView::Jobs,
+            crate::hud::WorkerView::Fights, crate::hud::WorkerView::Moods,
+        ][line])
     }
 
     /// Подпись бесов под точкой (`#workerTotal/#workerIdle/#workerBusy/
@@ -729,15 +883,7 @@ impl HudAssets {
         let (x, y) = (x / self.scale, y / self.scale);
         let screen = self.document.screen("hud")?;
         let panel = worker_panel_rect(screen)?;
-        let label = worker_label_rect(panel, 0);
-        let inside = x >= label[0]
-            && x <= label[0] + label[2]
-            && y >= panel[1]
-            && y <= panel[1] + panel[3];
-        if !inside {
-            return None;
-        }
-        let line = ((y - panel[1]) / (panel[3] / 4.0).max(1.0)) as usize;
+        let line = (0..4).find(|&line| rect_contains(worker_label_rect(panel, line), [x, y]))?;
         Some(match line {
             0 => None,
             1 => Some(crate::hud::CreatureUiState::Idle),
@@ -1093,6 +1239,53 @@ fn worker_label_rect(panel: [f32; 4], line: usize) -> [f32; 4] {
     [panel[0] + 32.0, panel[1] + quarter * line as f32, 64.0, quarter]
 }
 
+fn worker_view_section_rect(panel: [f32; 4], line: usize) -> [f32; 4] {
+    let quarter = panel[3] / 4.0;
+    [panel[0] + 96.0, panel[1] + quarter * line as f32, 32.0, quarter]
+}
+
+fn creature_label_rect(rect: [f32; 4], count: usize, line: usize) -> [f32; 4] {
+    let [x, y, w, h] = rect;
+    let padding = 6.0;
+    let height = (h - 2.0 * padding).max(0.0) / count as f32;
+    [x + padding, y + padding + height * line as f32, (w - 2.0 * padding).max(0.0), height]
+}
+
+fn tab_item_rect(
+    area: [f32; 4],
+    tab: HudTab,
+    count: usize,
+    scroll: i32,
+    index: usize,
+) -> Option<[f32; 4]> {
+    if tab == HudTab::Creatures {
+        return portrait_rect(area, count, scroll, index);
+    }
+    let rows = tab_rows(area, count);
+    let height = tab_row_height(area, count);
+    let step = height + TAB_ICON_MARGIN;
+    let row = index % rows;
+    let column = index / rows;
+    let x = area[0] + column as f32 * step - scroll.max(0) as f32 * step;
+    (x + height > area[0] && x < area[0] + area[2])
+        .then_some([x, area[1] + row as f32 * height, height, height])
+}
+
+fn card_texture(item: &crate::hud::HudTabItem) -> Option<&str> {
+    item.icon.as_deref().filter(|name| !name.is_empty()).or(match item.kind {
+        HudItemKind::Room => Some("gui/rooms/tba"),
+        HudItemKind::Creature => Some("Logo"),
+        _ => None,
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct CardDrawState {
+    selected: Option<HudAction>,
+    pointer: HudPointer,
+    scroll: i32,
+}
+
 /// Путь к заглушке иконки неизученной комнаты и к самой иконке.
 fn draw_tab_items(
     commands: &mut Vec<DrawCommand>,
@@ -1100,37 +1293,12 @@ fn draw_tab_items(
     tab: HudTab,
     items: &[crate::hud::HudTabItem],
     available: &std::collections::HashSet<String>,
-    hovered: Option<i16>,
-    scroll: i32,
+    state: CardDrawState,
 ) {
-    let rows = tab_rows(area, items.len());
-    let height = tab_row_height(area, items.len());
-    let step = height + TAB_ICON_MARGIN;
     for (index, item) in items.iter().enumerate() {
-        let rect = if tab == HudTab::Creatures {
-            let Some(rect) = portrait_rect(area, items.len(), scroll, index) else { continue };
-            rect
-        } else {
-            let row = index % rows;
-            let column = index / rows;
-            let x = area[0] + column as f32 * step - scroll.max(0) as f32 * step;
-            if x + height <= area[0] || x >= area[0] + area[2] {
-                continue;
-            }
-            [x, area[1] + row as f32 * height, height, height]
-        };
-        // A dynamic card's artwork comes from KWD, not GameHUD.xml.
-        // The renderer resolves the original name through TextureCache (case,
-        // separators, .png and mip aliases) when it draws this command.
-        let Some(texture) = item.icon.as_deref().filter(|name| !name.is_empty())
-            .or(match item.kind {
-                crate::hud::HudItemKind::Room => Some("gui/rooms/tba"),
-                crate::hud::HudItemKind::Creature => Some("Logo"),
-                _ => None,
-            })
-        else {
-            continue;
-        };
+        let Some(rect) = tab_item_rect(area, tab, items.len(), state.scroll, index) else { continue };
+        // Dynamic artwork comes from KWD, not from GameHUD.xml.
+        let Some(texture) = card_texture(item) else { continue };
         let texture = texture.replace('\\', "/");
         commands.push(DrawCommand {
             rect,
@@ -1157,26 +1325,24 @@ fn draw_tab_items(
                 kind: DrawKind::Solid { color: 0xAA00_0000 },
             });
         }
-        // Наведение/выбор: выделенный кадр `selected-<type>.png` поверх.
-        if hovered == Some(item.id) {
-            let selected = format!("Textures/GUI/Icons/selected-{}.png", match item.kind {
-                crate::hud::HudItemKind::Room => "room",
-                crate::hud::HudItemKind::Spell => "spell",
-                crate::hud::HudItemKind::Creature => "creature",
-                crate::hud::HudItemKind::Door => "door",
-                crate::hud::HudItemKind::Trap => "trap",
-            });
-            if available.contains(&selected) {
-                commands.push(DrawCommand {
-                    rect,
-                    kind: DrawKind::Image {
-                        texture: selected,
-                        uv: [0.0, 0.0, 1.0, 1.0],
-                        color: 0xFFFF_FFFF,
-                    },
-                });
+        draw_item_research(commands, rect, item);
+        // Nifty: the separately selected tool stays selected while the
+        // pointer hovers another card. Disabled icons aren't mouse targets.
+        if item.enabled && state.selected == Some(HudAction::Item(tab, item.id, item.kind)) {
+            let frame = format!("Textures/GUI/Icons/selected-{}.png", item.kind.prefix());
+            if available.contains(&frame) {
+                commands.push(hud_image(rect, frame));
             }
         }
+        if item.enabled && item.kind != HudItemKind::Creature && state.pointer.over(area) {
+            let texture = if item.kind == HudItemKind::Spell && item.upgraded {
+                FLASH_HILIGHT_GOLD
+            } else {
+                FLASH_HILIGHT
+            };
+            push_hover_image(commands, available, state.pointer, rect, texture);
+        }
+
     }
 }
 
@@ -1199,15 +1365,14 @@ fn draw_tab_item_texts(
     items: &[crate::hud::HudTabItem],
     view: crate::hud::WorkerView,
     scroll: i32,
+    available: &std::collections::HashSet<String>,
+    pointer: HudPointer,
 ) {
     let Some((_, labels)) = CARD_SECTIONS.iter().find(|(mode, _)| *mode == view) else {
         return;
     };
-    let padding = 6.0;
-    let inner_h = (area[3] - padding * 2.0).max(0.0);
-    let line_h = inner_h / labels.len() as f32;
     for (index, item) in items.iter().enumerate() {
-        let Some([x, y, width, _]) = portrait_rect(area, items.len(), scroll, index) else { continue };
+        let Some(card) = portrait_rect(area, items.len(), scroll, index) else { continue };
         for (line, label) in labels.iter().enumerate() {
             let text = item
                 .card_counts
@@ -1215,13 +1380,9 @@ fn draw_tab_item_texts(
                 .and_then(|counts| counts.get(*label))
                 .copied()
                 .unwrap_or(0);
+            let rect = creature_label_rect(card, labels.len(), line);
             commands.push(DrawCommand {
-                rect: [
-                    x + padding,
-                    y + padding + line as f32 * line_h,
-                    (width - padding * 2.0).max(0.0),
-                    line_h,
-                ],
+                rect,
                 kind: DrawKind::Text {
                     text: text.to_string(),
                     font: "Ingame18".to_string(),
@@ -1231,15 +1392,35 @@ fn draw_tab_item_texts(
                     valign: ok_ui::VAlign::Center,
                 },
             });
+            if item.enabled {
+                push_hover_image(commands, available, pointer, rect, HOVER_CREATURE);
+            }
         }
     }
 }
 
-/// Пирог перезарядки заклинания поверх иконки: сектор сверху по часовой
-/// стрелке на долю `left` (1 — только что сотворено, 0 — заряжено).
-/// `DrawCommand` умеет только прямоугольники (`ok_ui::DrawKind`), поэтому
-/// сектор приближается горизонтальными полосами: в каждой строке
-/// высоты 2px рисуется отрезок от левого до правого края круга.
+/// Java setResearchEffect/createSpellIcon/updateEntityResearch: research is a
+/// coloured sector before discovery, or a masked frame when upgrading a spell.
+fn draw_item_research(
+    commands: &mut Vec<DrawCommand>, rect: [f32; 4], item: &crate::hud::HudTabItem,
+) {
+    use crate::hud::HudItemKind;
+    let (Some(progress), Some(goal)) = (item.research, item.research_goal) else { return };
+    if progress <= 0 || item.kind == HudItemKind::Creature || item.upgraded { return; }
+    let (texture, color) = if !item.discovered {
+        (None, 0x9991_1B4F)
+    } else if item.kind == HudItemKind::Spell {
+        (Some("GUI/Icons/Gold_Frame".to_string()), 0xFFFF_FFFF)
+    } else {
+        return;
+    };
+    // A positive progress / zero target gives a full indicator, as in Java.
+    let fraction = if goal == 0 { 1.0 } else { (progress as f32 / goal as f32).clamp(0.0, 1.0) };
+    if fraction > 0.0 {
+        commands.push(DrawCommand { rect, kind: DrawKind::ProgressSector { fraction, texture, color } });
+    }
+}
+
 fn draw_spell_recharge(
     commands: &mut Vec<DrawCommand>,
     area: [f32; 4],
@@ -1247,75 +1428,23 @@ fn draw_spell_recharge(
     recharge: &[(i16, f32)],
     scroll: i32,
 ) {
-    if recharge.is_empty() {
-        return;
-    }
+    if recharge.is_empty() { return; }
     let rows = tab_rows(area, items.len());
     let height = tab_row_height(area, items.len());
     let step = height + TAB_ICON_MARGIN;
-    let radius = height * 0.5;
-    let band = 2.0;
     for (index, item) in items.iter().enumerate() {
-        let Some((_, left)) = recharge.iter().find(|(id, _)| *id == item.id) else {
-            continue;
-        };
-        let left = left.clamp(0.0, 1.0);
-        if left <= 0.0 {
-            continue;
-        }
-        let row = index % rows;
-        let column = index / rows;
-        let x = area[0] + column as f32 * step - scroll.max(0) as f32 * step;
-        let y = area[1] + row as f32 * height;
-        if x + height <= area[0] || x >= area[0] + area[2] {
-            continue;
-        }
-        let centre = [x + radius, y + radius];
-        // Сектор от верхнего направления по часовой стрелке.
-        let covered = |dx: f32, dy: f32| -> bool {
-            // Угол от «12 часов» по часовой стрелке, доля полного круга.
-            let angle = dx.atan2(-dy) / std::f32::consts::TAU;
-            let angle = angle.rem_euclid(1.0);
-            angle <= left
-        };
-        let mut row_y = y;
-        while row_y < y + height {
-            let dy = row_y + band * 0.5 - centre[1];
-            let half = (radius * radius - dy * dy).max(0.0).sqrt();
-            let mut segment: Option<(f32, f32)> = None;
-            // Горизонтальные сэмплы строки: собираем непрерывные отрезки
-            // сектора внутри круга.
-            let sample = 2.0;
-            let mut sx = centre[0] - half;
-            while sx <= centre[0] + half {
-                let inside = covered(sx - centre[0], dy);
-                match (&mut segment, inside) {
-                    (None, true) => segment = Some((sx, sx + sample)),
-                    (Some((_, end)), true) => *end = sx + sample,
-                    (Some(span), false) => {
-                        commands.push(DrawCommand {
-                            rect: [
-                                span.0,
-                                row_y,
-                                (span.1 - span.0).min(centre[0] + half - span.0),
-                                band,
-                            ],
-                            kind: DrawKind::Solid { color: 0x80FF_FFFF },
-                        });
-                        segment = None;
-                    }
-                    (None, false) => {}
-                }
-                sx += sample;
-            }
-            if let Some((start, end)) = segment {
-                commands.push(DrawCommand {
-                    rect: [start, row_y, end - start, band],
-                    kind: DrawKind::Solid { color: 0x80FF_FFFF },
-                });
-            }
-            row_y += band;
-        }
+        // A revoked/undiscovered book has no recharge control in createSpellIcon.
+        if item.kind != crate::hud::HudItemKind::Spell || !item.discovered { continue; }
+        let Some((_, left)) = recharge.iter().find(|(id, _)| *id == item.id) else { continue; };
+        let fraction = left.clamp(0.0, 1.0);
+        if fraction <= 0.0 { continue; }
+        let x = area[0] + (index / rows) as f32 * step - scroll.max(0) as f32 * step;
+        if x + height <= area[0] || x >= area[0] + area[2] { continue; }
+        let y = area[1] + (index % rows) as f32 * height;
+        commands.push(DrawCommand {
+            rect: [x, y, height, height],
+            kind: DrawKind::ProgressSector { fraction, texture: None, color: 0xB3FF_FFFF },
+        });
     }
 }
 
@@ -1332,6 +1461,8 @@ mod tests {
             collect_image_names(&screen.root, &mut names);
         }
         collect_raw_texture_names(&ok_ui::xml::parse_xml(GAME_HUD_XML).expect("сырой XML"), &mut names);
+        names.extend(HUD_DYNAMIC_HOVER_ASSETS.iter().copied().chain([FLASH_HILIGHT_GOLD])
+            .map(str::to_owned));
         available.extend(names);
         HudAssets {
             document,
@@ -1352,8 +1483,124 @@ mod tests {
         })
     }
 
+    #[test]
+    fn room_flash_follows_the_exact_drawn_and_clickable_card() {
+        use crate::hud::HudTabItem;
+        let target = HudFlashTarget::Card(HudItemKind::Room, 2);
+        for (width, height) in [(1024.0, 768.0), (1366.0, 704.0)] {
+            let mut assets = assets();
+            let mut state = HudUiState {
+                active_tab: HudTab::Rooms,
+                active_items: Some(vec![
+                    HudTabItem { icon: Some("other room".into()), ..HudTabItem::new(4, HudItemKind::Room) },
+                    HudTabItem { icon: Some("lair".into()), ..HudTabItem::new(2, HudItemKind::Room) },
+                ]),
+                ..HudUiState::default()
+            };
+            let commands = assets.commands(width, height, &HudValues::default(), &state);
+            let [x, y, w, h] = commands.iter().find(|command| {
+                matches!(&command.kind, DrawKind::Image { texture, .. } if texture == "lair")
+            }).unwrap().rect;
+            let flash = assets.flash_command(&state, target).expect("visible room flashes");
+            assert_eq!(flash.rect, [x, y, w, h]);
+            assert!(image_texture(&[flash], FLASH_HILIGHT));
+            assert_ne!(assets.document.screen("hud").unwrap().rect(HudTab::Rooms.id())
+                .map(|rect| scaled_rect(rect, assets.scale)), Some([x, y, w, h]));
+            let action = assets.hit_with_items(x + w / 2.0, y + h / 2.0, state.active_items.as_deref(),
+                state.active_tab, state.tab_scroll).expect("card hit");
+            assert_eq!(HudFlashTarget::acknowledged_by_primary(action, state.active_tab), Some(target));
+
+            // A missing button never falls back to flashing the tab. An
+            // offscreen card starts flashing if it becomes visible again.
+            assert!(assets.flash_command(&state, HudFlashTarget::Card(HudItemKind::Room, 99)).is_none());
+            state.tab_scroll = 20;
+            assert!(assets.flash_command(&state, target).is_none());
+            state.tab_scroll = 0;
+            state.active_tab = HudTab::Spells;
+            assert!(assets.flash_command(&state, target).is_none());
+            state.active_tab = HudTab::Rooms;
+            assert!(assets.flash_command(&state, target).is_some());
+            state.bottom_collapsed = true;
+            assert!(assets.flash_command(&state, target).is_none());
+        }
+    }
+
+    #[test]
+    fn flash_distinguishes_workshop_types_and_uses_original_misc_art() {
+        use crate::hud::HudTabItem;
+        let mut assets = assets();
+        let mut state = HudUiState {
+            active_tab: HudTab::Workshop,
+            active_items: Some(vec![
+                HudTabItem { icon: Some("door".into()), ..HudTabItem::new(1, HudItemKind::Door) },
+                HudTabItem { icon: Some("trap".into()), ..HudTabItem::new(1, HudItemKind::Trap) },
+            ]),
+            ..HudUiState::default()
+        };
+        assets.commands(1024.0, 768.0, &HudValues::default(), &state);
+        let door = assets.flash_command(&state, HudFlashTarget::Card(HudItemKind::Door, 1)).unwrap();
+        let trap = assets.flash_command(&state, HudFlashTarget::Card(HudItemKind::Trap, 1)).unwrap();
+        assert_ne!(door.rect, trap.rect);
+        for (target, expected_art) in [
+            (HudFlashTarget::Zoom, TEX_ZOOM_SELECTED),
+            (HudFlashTarget::Sell, TEX_SELL),
+            (HudFlashTarget::TogglePanel, FLASH_HILIGHT),
+            (HudFlashTarget::CreatureTab, FLASH_HILIGHT),
+            (HudFlashTarget::Gold, FLASH_HILIGHT),
+            (HudFlashTarget::Mana, FLASH_HILIGHT),
+        ] {
+            assert!(image_texture(&[assets.flash_command(&state, target).unwrap()], expected_art));
+        }
+        assert_eq!(assets.flash_command(&state, HudFlashTarget::Gold).unwrap().rect, assets.top.gold());
+        assert_eq!(assets.flash_command(&state, HudFlashTarget::Mana).unwrap().rect, assets.top.mana());
+        assert_eq!(HudFlashTarget::acknowledged_by_primary(HudAction::Tab(HudTab::Rooms), HudTab::Spells), None);
+        assert_eq!(HudFlashTarget::acknowledged_by_primary(HudAction::Tab(HudTab::Creatures), HudTab::Rooms),
+            Some(HudFlashTarget::CreatureTab));
+
+        assets.available.insert(FLASH_HILIGHT_GOLD.to_string());
+        state.active_tab = HudTab::Spells;
+        state.active_items = Some(vec![HudTabItem {
+            icon: Some("upgrade".into()), upgraded: true, ..HudTabItem::new(9, HudItemKind::Spell)
+        }]);
+        let flash = assets.flash_command(&state, HudFlashTarget::Card(HudItemKind::Spell, 9)).unwrap();
+        assert!(image_texture(&[flash], FLASH_HILIGHT_GOLD));
+    }
+
     /// Активная вкладка меняет текстуру (`selected-*`), а `hit` возвращает
     /// id вкладки при высоте кнопки 64 px.
+    #[test]
+    fn live_research_distinguishes_discovery_upgrade_and_revocation() {
+        use crate::hud::{HudItemKind, HudTabItem};
+        let rect = [10.0, 20.0, 64.0, 64.0];
+        let mut cmd = Vec::new();
+        for kind in [HudItemKind::Room, HudItemKind::Door, HudItemKind::Trap, HudItemKind::Spell] {
+            let mut item = HudTabItem { id: 7, kind, discovered: false, enabled: false,
+                research: Some(25), research_goal: Some(100), ..Default::default() };
+            draw_item_research(&mut cmd, rect, &item);
+            assert_eq!(cmd.pop(), Some(DrawCommand { rect, kind: DrawKind::ProgressSector {
+                fraction: 0.25, color: 0x9991_1B4F, texture: None,
+            }}));
+            if kind == HudItemKind::Spell {
+                // Book is gone, but a last-cast timestamp can legitimately remain.
+                draw_spell_recharge(&mut cmd, rect, std::slice::from_ref(&item), &[(7, 0.5)], 0);
+                assert!(cmd.is_empty());
+            }
+            item.discovered = true;
+            item.enabled = true;
+            draw_item_research(&mut cmd, rect, &item);
+            if kind == HudItemKind::Spell {
+                assert!(matches!(cmd.pop().unwrap().kind, DrawKind::ProgressSector {
+                    texture: Some(name), fraction, .. } if name == "GUI/Icons/Gold_Frame" && fraction == 0.25));
+                draw_spell_recharge(&mut cmd, rect, std::slice::from_ref(&item), &[(7, 0.5)], 0);
+                assert!(matches!(cmd.pop().unwrap().kind, DrawKind::ProgressSector {
+                    texture: None, fraction, color: 0xB3FF_FFFF } if fraction == 0.5));
+                item.upgraded = true;
+                draw_item_research(&mut cmd, rect, &item);
+            }
+            assert!(cmd.is_empty());
+        }
+    }
+
     #[test]
     fn active_tab_icon_and_tab_hit() {
         let mut assets = assets();
@@ -1483,8 +1730,8 @@ mod tests {
         }).collect();
         assert_eq!(max_scroll_for(HudTab::Creatures, area, items.len()), 2);
         let mut commands = Vec::new();
-        draw_tab_items(&mut commands, area, HudTab::Creatures, &items, &Default::default(), None, 1);
-        draw_tab_item_texts(&mut commands, area, &items, WorkerView::Total, 1);
+        draw_tab_items(&mut commands, area, HudTab::Creatures, &items, &Default::default(), CardDrawState { scroll: 1, ..CardDrawState::default() });
+        draw_tab_item_texts(&mut commands, area, &items, WorkerView::Total, 1, &Default::default(), HudPointer::default());
         for (index, x) in [(1, 33.0), (2, 100.0)] {
             let rect = portrait_rect(area, items.len(), 1, index).unwrap();
             assert_eq!(rect, [x, 100.0, 64.0, 128.0]);
@@ -1529,7 +1776,7 @@ mod tests {
         let mut commands = Vec::new();
         draw_tab_items(
             &mut commands, [0.0, 0.0, 128.0, 128.0], HudTab::Rooms, &[HudTabItem::default()],
-            &std::collections::HashSet::new(), None, 0,
+            &std::collections::HashSet::new(), CardDrawState::default(),
         );
         assert!(image_texture(&commands, "gui/rooms/tba"));
     }
@@ -1735,29 +1982,139 @@ mod tests {
         assert!(!image_texture(&commands, "Textures/GUI/Tabs/t-cp-imp.png"));
     }
 
-    /// Как в Nifty: без наведения кнопок нет, hover/select даёт `selected-*`.
+    fn pointer_at([x, y, w, h]: [f32; 4]) -> HudPointer {
+        HudPointer { position: Some([x + w / 2.0, y + h / 2.0]), pressed: false }
+    }
+
+    fn texture_rect(commands: &[DrawCommand], name: &str) -> [f32; 4] {
+        commands.iter().find(|command| {
+            matches!(&command.kind, DrawKind::Image { texture, .. } if texture == name)
+        }).expect(name).rect
+    }
+
     #[test]
-    fn minimap_buttons_use_selected_frames() {
+    fn minimap_buttons_use_the_xml_hover_and_click_frames_only_at_the_pointer() {
         let mut assets = assets();
-        let commands = assets.commands(1280.0, 720.0, &HudValues::default(), &HudUiState::default());
+        let mut state = HudUiState::default();
+        let commands = assets.commands(1280.0, 720.0, &HudValues::default(), &state);
         for base in [TEX_MAP_QUERY, TEX_SELL, TEX_MENU, TEX_ZOOM] {
-            assert!(!image_texture(&commands, base), "base frame {base} без наведения");
+            assert!(!image_texture(&commands, base), "corner artwork is in the map border");
         }
+        for (id, hovered) in [
+            ("mapQueryButton", TEX_MAP_QUERY), ("tab-sell-content", TEX_SELL),
+            ("menuButton", TEX_MENU), ("zoomButton", TEX_ZOOM_SELECTED),
+        ] {
+            let rect = scaled_rect(assets.document.screen("hud").unwrap().rect(id).unwrap(), assets.scale);
+            state.pointer = pointer_at(rect);
+            let commands = assets.commands(1280.0, 720.0, &HudValues::default(), &state);
+            assert_eq!(texture_rect(&commands, hovered), rect);
+        }
+        state.pointer.pressed = true;
+        let pressed = assets.commands(1280.0, 720.0, &HudValues::default(), &state);
+        assert!(image_texture(&pressed, TEX_ZOOM));
+        assert!(!image_texture(&pressed, TEX_ZOOM_SELECTED));
+        state.pointer = HudPointer::default();
+        state.selected = Some(HudAction::Sell);
+        let selected = assets.commands(1280.0, 720.0, &HudValues::default(), &state);
+        assert!(image_texture(&selected, TEX_SELL_SELECTED));
+        assert!(!image_texture(&selected, TEX_ZOOM_SELECTED));
+    }
 
-        let hovered = HudUiState {
-            hovered: Some(HudAction::Zoom),
-            ..HudUiState::default()
+    #[test]
+    fn hover_uses_the_card_kind_and_id_separately_from_selection() {
+        use crate::hud::HudTabItem;
+        let area = [30.0, 100.0, 210.0, 64.0];
+        let items = [
+            HudTabItem { icon: Some("door".into()), ..HudTabItem::new(1, HudItemKind::Door) },
+            HudTabItem { icon: Some("trap".into()), ..HudTabItem::new(1, HudItemKind::Trap) },
+            HudTabItem { icon: Some("disabled".into()), enabled: false, ..HudTabItem::new(2, HudItemKind::Trap) },
+        ];
+        let available = [FLASH_HILIGHT, "Textures/GUI/Icons/selected-door.png"].into_iter()
+            .map(str::to_owned).collect();
+        let mut commands = Vec::new();
+        let mut state = CardDrawState {
+            selected: Some(HudAction::Item(HudTab::Workshop, 1, HudItemKind::Door)),
+            pointer: pointer_at(tab_item_rect(area, HudTab::Workshop, 3, 0, 1).unwrap()),
+            ..CardDrawState::default()
         };
-        let commands = assets.commands(1280.0, 720.0, &HudValues::default(), &hovered);
-        assert!(image_texture(&commands, TEX_ZOOM_SELECTED));
-        assert!(!image_texture(&commands, TEX_ZOOM));
+        draw_tab_items(&mut commands, area, HudTab::Workshop, &items, &available, state);
+        assert_eq!(texture_rect(&commands, FLASH_HILIGHT), texture_rect(&commands, "trap"));
+        assert_eq!(texture_rect(&commands, "Textures/GUI/Icons/selected-door.png"),
+                   texture_rect(&commands, "door"));
+        state.pointer = pointer_at(tab_item_rect(area, HudTab::Workshop, 3, 0, 2).unwrap());
+        commands.clear();
+        draw_tab_items(&mut commands, area, HudTab::Workshop, &items, &available, state);
+        assert!(!image_texture(&commands, FLASH_HILIGHT));
+        assert!(commands.iter().any(|c| c.rect == texture_rect(&commands, "disabled")
+            && matches!(c.kind, DrawKind::Solid { color: 0x8000_0000 })));
+    }
 
-        let zoomed = HudUiState {
-            minimap_zoomed: true,
-            ..HudUiState::default()
+    #[test]
+    fn creature_rows_modes_and_paging_hover_use_their_own_control_rectangles() {
+        use crate::hud::{CreatureUiState, HudCreatures, HudTabItem, WorkerAmount, WorkerView};
+        let mut assets = assets();
+        let values = HudValues {
+            creatures: HudCreatures { workers: Some(WorkerAmount::default()), ..Default::default() },
+            ..Default::default()
         };
-        let commands = assets.commands(1280.0, 720.0, &HudValues::default(), &zoomed);
-        assert!(image_texture(&commands, TEX_ZOOM_SELECTED));
+        let mut state = HudUiState {
+            worker_view: WorkerView::Jobs,
+            active_items: Some(vec![HudTabItem::new(1, HudItemKind::Creature)]),
+            ..Default::default()
+        };
+        assets.commands(1024.0, 768.0, &values, &state);
+        let screen = assets.document.screen("hud").unwrap();
+        let imp_panel = worker_panel_rect(screen).unwrap();
+        let area = tab_grid_rect(screen, HudTab::Creatures).unwrap();
+        let [x, y, w, h] = tab_scroll_rect(screen, HudTab::Creatures).unwrap();
+        let scale = assets.scale;
+        let card = portrait_rect(area, 1, 0, 0).unwrap();
+        for (rect, art) in [
+            (worker_label_rect(imp_panel, 2), HOVER_CREATURE),
+            (worker_view_section_rect(imp_panel, 2), HOVER_WORKER_VIEW),
+            (creature_label_rect(card, 4, 0), HOVER_CREATURE),
+        ] {
+            let rect = scaled_rect(rect, scale);
+            state.pointer = pointer_at(rect);
+            let commands = assets.commands(1024.0, 768.0, &values, &state);
+            assert_eq!(texture_rect(&commands, art), rect);
+        }
+        let [px, py] = state.pointer.position.unwrap();
+        assert_eq!(assets.card_state_at(px, py, state.active_items.as_deref().unwrap(),
+                                       WorkerView::Jobs, 0), Some(CreatureUiState::Idle));
+        let forward = scaled_rect([x, y, w, h / 2.0], scale);
+        state.pointer = pointer_at(forward);
+        let disabled = assets.commands(1024.0, 768.0, &values, &state);
+        assert!(!image_texture(&disabled, HOVER_PAGE_FORWARD));
+        state.active_items = Some((1..80).map(|id| HudTabItem::new(id, HudItemKind::Creature)).collect());
+        let enabled = assets.commands(1024.0, 768.0, &values, &state);
+        assert_eq!(texture_rect(&enabled, HOVER_PAGE_FORWARD), forward);
+        let back = scaled_rect([x, y + h / 2.0, w, h / 2.0], scale);
+        state.pointer = pointer_at(back);
+        let enabled = assets.commands(1024.0, 768.0, &values, &state);
+        assert_eq!(texture_rect(&enabled, HOVER_PAGE_BACK), back);
+    }
+
+    #[test]
+    fn heart_objective_inactive_tabs_battle_and_banner_use_java_overlay_art() {
+        let mut assets = assets();
+        let mut state = HudUiState { battle_visible: true, call_to_arms_visible: true, ..Default::default() };
+        assets.commands(1366.0, 704.0, &HudValues::default(), &state);
+        for (id, art) in [
+            ("objectivesButton", HOVER_OBJECTIVE), ("tab-room", HOVER_FRAME),
+            ("battleButton", HOVER_FRAME), ("callToArms", HOVER_FRAME),
+        ] {
+            let rect = scaled_rect(assets.document.screen("hud").unwrap().rect(id).expect(id), assets.scale);
+            state.pointer = pointer_at(rect);
+            let commands = assets.commands(1366.0, 704.0, &HudValues::default(), &state);
+            assert_eq!(texture_rect(&commands, art), rect, "{id}");
+        }
+        let heart = assets.top.heart();
+        state.pointer = pointer_at(heart);
+        let commands = assets.commands(1366.0, 704.0, &HudValues::default(), &state);
+        assert_eq!(texture_rect(&commands, HOVER_HEART), heart);
+        state.options_visible = true;
+        let commands = assets.commands(1366.0, 704.0, &HudValues::default(), &state);
+        assert!(!image_texture(&commands, HOVER_HEART));
     }
 }
-

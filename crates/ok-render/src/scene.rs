@@ -31,9 +31,11 @@ use crate::effects::{EffectCatalog, EffectSystem, NEUTRAL_PLAYER_ID};
 use crate::game_sound::GameSoundPlayer;
 use crate::hover_tooltip::{self, MainTexts};
 use crate::hud::{HudTab, HudValues};
-use crate::hud_assets::{HudAction, HudAssets, HudUiState};
+use crate::hud_assets::{hud_image, HudAction, HudAssets, HudFlashTarget, HudPointer, HudUiState};
 use crate::mesh_cache::{MeshCache, MeshData, MeshGroup};
-use crate::messages::{LevelTexts, MessageBox, MessageType, SystemMessage, MESSAGE_LIFETIME_MS};
+use crate::messages::{
+    LevelTexts, MessageBox, MessageType, Narration, NarrationQueue, SystemMessage, MESSAGE_LIFETIME_MS,
+};
 use crate::player_camera::{camera_mode, CameraPreset, CameraSettings, PlayerCamera};
 use crate::pause_menu::{
     ConfirmMethod, LabelStyle, PauseColumn, PauseMenu, PauseMenuAction, PauseMenuItem,
@@ -49,8 +51,10 @@ use crate::torch;
 use crate::torch_flame;
 use crate::water;
 use crate::workshop_camera_cycler::WorkshopCameraCycler;
-use ok_assets::kwd::art::{art_resource_flag, light_flag, ArtResourceData, Light};
-use ok_assets::kwd::catalog::{object_flag, room_flag};
+#[cfg(windows)]
+use crate::hand_view::{self, HandOverlay, HandViewModel};
+use ok_assets::kwd::art::{art_resource_flag, light_flag, ArtResource, ArtResourceData, Light};
+use ok_assets::kwd::catalog::{object_flag, room_flag, GameObject};
 use ok_assets::kwd::catalog2::door_flag;
 use ok_assets::kwd::creatures::creature_flag;
 use ok_assets::kwd::terrain::terrain_flag;
@@ -64,7 +68,7 @@ use ok_game::level_simulation::LevelSimulation;
 use ok_game::TriggerEvent;
 use ok_game::tile_selection::{
     PendingTaggedTiles, SelectionColor, SelectionOutline, TileIndex, TileRect, TileSelection,
-    TileTint, FLASH_OVERLAY, TAG_TINT,
+    TAG_TINT,
 };
 use crate::interaction_modes::{
     release_drag_selection, room_drag_tags, InteractionModes, InteractionState, InteractionTarget,
@@ -288,57 +292,6 @@ fn possession_axes(yaw: f32, pitch: f32) -> ([f32; 3], [f32; 3], [f32; 3]) {
     (left, up, dir)
 }
 
-/// Линейная позиция на ломаной свипа камеры: сегменты идут с темпом
-/// `entries_per_second` (Java `Cinematic`: длительность
-/// `entries.size() / 30`, точки — записи KCS). Возвращает точку,
-/// индекс сегмента и долю внутри него.
-fn camera_path_point(
-    points: &[[f32; 3]],
-    elapsed: f32,
-    entries_per_second: f32,
-) -> ([f32; 3], usize, f32) {
-    let first = points.first().copied().unwrap_or([0.0; 3]);
-    if points.len() < 2 || elapsed <= 0.0 {
-        return (first, 0, 0.0);
-    }
-    let segments = (points.len() - 1) as f32;
-    let scaled = (elapsed * entries_per_second).clamp(0.0, segments);
-    let index = (scaled.floor() as usize).min(points.len() - 2);
-    let fraction = scaled - index as f32;
-    let a = points[index];
-    let b = points[index + 1];
-    (
-        [
-            a[0] + (b[0] - a[0]) * fraction,
-            a[1] + (b[1] - a[1]) * fraction,
-            a[2] + (b[2] - a[2]) * fraction,
-        ],
-        index,
-        fraction,
-    )
-}
-
-/// Ключ кнопки HUD для `FLASH_BUTTON` — порт `HudButtonFlasher.buttonKey`
-/// (`MakeType`/`ButtonType` из `TriggerAction.java`).
-fn flash_button_key(button_type: u32, target_id: u16) -> Option<String> {
-    match button_type {
-        0 => match target_id {
-            255 => Some("sell_0".to_string()),
-            253 => Some("zoomButton".to_string()),
-            247 => Some("toggleButton".to_string()),
-            243 => Some("goldButton".to_string()),
-            242 => Some("manaButton".to_string()),
-            248 => Some("tab-creature".to_string()),
-            _ => None,
-        },
-        1 => Some(format!("room_{target_id}")),
-        3 => Some(format!("door_{target_id}")),
-        4 => Some(format!("trap_{target_id}")),
-        5 => Some(format!("spell_{target_id}")),
-        _ => None,
-    }
-}
-
 /// Значение `MAKE_OBJECTIVE` → `PlayerObjective`: `targetId` 0 = Off,
 /// 1 = Kill, 2 = Imprison, 3 = Convert (`CreatureTriggerControl:217-230`).
 /// Внешний `None` — неподдержанное значение (Java switch без default).
@@ -359,51 +312,24 @@ fn widescreen_bars(width: f32, height: f32) -> [[f32; 4]; 2] {
     [[0.0, 0.0, width, bar], [0.0, height - bar, width, bar]]
 }
 
-/// Прямоугольник мигающей кнопки в потоке HUD-команд. Кнопки вкладок
-/// (`tab-creature`, предки `room_*`/`spell_*`/`door_*`/`trap_*`) рисуются
-/// всегда и находятся по текстуре вкладки. Остальные миск-кнопки
-/// (zoom/sell/toggle/gold/mana) `HudAssets` рисует только по наведению,
-/// а их прямоугольники из `scene.rs` недоступны — для них мигание только
-/// в состоянии (`flashing_buttons`), без оверлея.
-fn flash_overlay_rect(
-    commands: &[ok_ui::DrawCommand],
-    key: &str,
-) -> Option<[f32; 4]> {
-    let tab = if key == "tab-creature" {
-        crate::hud::HudTab::Creatures
-    } else if key.starts_with("room_") {
-        crate::hud::HudTab::Rooms
-    } else if key.starts_with("spell_") {
-        crate::hud::HudTab::Spells
-    } else if key.starts_with("door_") || key.starts_with("trap_") {
-        crate::hud::HudTab::Workshop
-    } else {
-        return None;
-    };
-    let images = [tab.button_image(), tab.active_image()];
-    commands.iter().find_map(|command| match &command.kind {
-        ok_ui::DrawKind::Image { texture, .. }
-            if images.contains(&texture.as_str()) =>
-        {
-            Some(command.rect)
-        }
-        _ => None,
-    })
-}
-
 /// Запись свипа камеры для `FOLLOW_CAMERA_PATH` (`EnginePath{path}.KCS`).
 #[derive(Debug, Clone, Copy)]
 struct CameraPathPoint {
     eye: [f32; 3],
-    left: [f32; 3],
-    dir: [f32; 3],
-    lens: f32,
+    rotation: crate::player_camera::Quat,
+    fov: f32,
 }
 
 /// Анимация камеры от триггеров (`PlayerCameraState` + его контролы).
 enum TriggerCameraAnim {
     /// Порт `PlayerCameraControl`: линейный переход точки взгляда.
-    Pan { from: [f32; 2], to: [f32; 2], tick: f32, transition: bool },
+    Pan {
+        from: [f32; 2],
+        to: [f32; 2],
+        tick: f32,
+        transition: bool,
+        cinematic_fallback: bool,
+    },
     /// Порт `PlayerCameraRotateControl`: полный угол (радианы) равномерно
     /// за `duration` секунд вокруг текущей точки взгляда. Java-контрол
     /// крутит `angle * tpf` каждый кадр, пока `time > 0`, — при int-времени
@@ -414,9 +340,36 @@ enum TriggerCameraAnim {
     /// сохранённую камеру (`cameraRestore`) и выключает widescreen.
     Path {
         points: Vec<CameraPathPoint>,
+        rail: crate::cinematic_rail::Rail,
         elapsed: f32,
         stored: PlayerCamera,
     },
+}
+
+/// PlayerState.setWideScreen disables PlayerInteractionState, not only the cursor.
+fn cinematic_blocks_hand(widescreen: bool, anim: Option<&TriggerCameraAnim>) -> bool {
+    widescreen || matches!(anim, Some(TriggerCameraAnim::Path { .. })
+        | Some(TriggerCameraAnim::Pan { cinematic_fallback: true, .. }))
+}
+
+/// Finish an actual cinematic without consuming ordinary camera pans.
+fn skip_trigger_cinematic(
+    animation: &mut Option<TriggerCameraAnim>,
+    camera: &mut PlayerCamera,
+    widescreen: &mut bool,
+) -> bool {
+    match animation.take() {
+        Some(TriggerCameraAnim::Path { stored, .. }) => *camera = stored,
+        Some(TriggerCameraAnim::Pan { to, cinematic_fallback: true, .. }) => {
+            camera.set_look_at(to);
+        }
+        other => {
+            *animation = other;
+            return false;
+        }
+    }
+    *widescreen = false;
+    true
 }
 
 /// Состояние камеры вселения: yaw/pitch хранителя (Java
@@ -513,7 +466,26 @@ enum HandItem {
     Creature(WorldCreatureId),
 }
 
+/// The visible object changes even when two consecutive held chickens
+/// share the same catalog art; stack depth keeps those clips independent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldClip {
+    Creature(WorldCreatureId),
+    Object { kind: u8, depth: usize },
+}
+
 impl HandItem {
+    fn queue_icon<'a>(&self, world: &ok_game::World, kwd: &'a KwdFile) -> Option<&'a str> {
+        let art = match self {
+            Self::Creature(id) => {
+                let creature = world.creature(*id)?;
+                kwd.creatures.as_ref()?.get(&creature.creature_id)?.icon1_resource.as_ref()
+            }
+            Self::Object(object) => kwd.objects.as_ref()?.get(&object.object_id)?.gui_icon_resource.as_ref(),
+        }?;
+        Some(art.name.as_str())
+    }
+
     /// `EntityViewControl.getInHandCursor` / `ObjectViewControl:239-244`.
     fn in_hand_cursor(&self) -> CursorKind {
         match self {
@@ -529,6 +501,27 @@ fn object_in_hand_cursor(is_gold: bool) -> CursorKind {
         CursorKind::HoldGold
     } else {
         CursorKind::HoldThing
+    }
+}
+
+/// Java PlayerInteractionState.onLeftMouseButtonPressed: the view-interact
+/// branch consumes an LMB without issuing GameWorldController.interact.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LeftHandAction { Pickup, ConsumeView, StartSelection }
+
+fn left_hand_action(pickable: bool, full: bool, interactable: bool) -> LeftHandAction {
+    if pickable && !full { LeftHandAction::Pickup }
+    else if interactable { LeftHandAction::ConsumeView }
+    else { LeftHandAction::StartSelection }
+}
+
+/// InteractionSelectionHandler.isVisible on a map tile. Starting a drag
+/// from an ordinary floor with an empty hand is not an original action.
+fn hand_selection_visible(mode: InteractionKind, has_held: bool, taggable: bool, active: bool) -> bool {
+    taggable || active || match mode {
+        InteractionKind::None => has_held,
+        InteractionKind::Room | InteractionKind::Sell | InteractionKind::Door | InteractionKind::Trap => true,
+        _ => false,
     }
 }
 
@@ -607,12 +600,6 @@ impl<T> HandStack<T> {
 }
 
 impl HandStack<HandItem> {
-    fn has_creature(&self) -> bool {
-        self.items
-            .iter()
-            .any(|item| matches!(item, HandItem::Creature(_)))
-    }
-
     /// Убрать предметы, которых мир больше не считает ручными (существо
     /// убито/снято другим кодом).
     fn retain_in_hand(&mut self, world: &ok_game::World) {
@@ -629,6 +616,7 @@ impl HandStack<HandItem> {
 enum HoverTarget {
     Creature(WorldCreatureId),
     Object(WorldObjectId),
+    StoredGold { room: u32, tile: (u16, u16) },
     Door(WorldDoorId),
     Trap(usize),
 }
@@ -687,6 +675,7 @@ struct App {
     middle_drag: bool,
     /// Одноразовая реакция руки (Slap/Drop*): тип и время старта.
     reaction: Option<(CursorKind, Instant)>,
+    hand_animation: Option<(HeldClip, Instant)>,
     start: Instant,
     shot: Option<(String, f32)>,
     shot_taken: bool,
@@ -751,9 +740,12 @@ struct App {
     widescreen: bool,
     /// Порт `HudButtonFlasher.remaining`: ключ кнопки -> осталось секунд
     /// (`f32::INFINITY` — до явной остановки, как `value == 0` у Java).
-    flashing_buttons: HashMap<String, f32>,
+    flashing_buttons: HashMap<HudFlashTarget, f32>,
     /// Фаза мигания кнопок (`HudButtonFlasher.blinkTime`).
     flash_blink_time: f32,
+    tile_flash_time: f32,
+    /// Nifty resynchronizes unread icons every time a new message arrives.
+    message_blink_started_ms: u64,
     /// Камера вселения активного существа (`PossessionCameraState`);
     /// `None`, пока локальный хранитель никого не вселился.
     possession_view: Option<PossessionView>,
@@ -763,6 +755,8 @@ struct App {
     possession_last_position: [f32; 2],
     /// Словарь уровня `${level.N}` (`Interface/Texts/<LEVELn>.str`).
     level_texts: LevelTexts,
+    mentor_texts: LevelTexts,
+    narration: NarrationQueue,
     objectives: Vec<String>,
     /// Основной бандл `Interface/Texts/Text.str` для подсказок под курсором.
     main_texts: MainTexts,
@@ -918,6 +912,8 @@ pub struct SceneBatch {
     pub(crate) tagged: bool,
     /// Java model hover uses the flash tint, not the blue terrain tag.
     pub(crate) model_highlight: bool,
+    /// Alternate materials for a scripted flash without rebuilding the mesh.
+    pub(crate) flash_phase: Option<bool>,
     /// Готовая текстура (UnitFlower) — сцену не освещать.
     pub(crate) unlit: bool,
     /// Билборд поверх мира: `D3DRS_ZENABLE = FALSE` (UnitFlower).
@@ -973,6 +969,7 @@ struct SceneGroup {
     /// `TAG_BASE`, а в рендере — аддитивный `TAG_OVERLAY`.
     tagged: bool,
     model_highlight: bool,
+    flash_phase: Option<bool>,
     /// Геометрия со своей готовой текстурой (UnitFlower) — сцену не освещать.
     unlit: bool,
     /// Билборд поверх мира (UnitFlower): `setDepthTest(false)` в Java.
@@ -1000,6 +997,7 @@ fn scene_group(
         double_sided,
         tagged,
         model_highlight: false,
+        flash_phase: None,
         unlit,
         no_depth_test,
         deform,
@@ -1022,32 +1020,13 @@ type BatchKey = (
     // `no_depth_test`: билборд поверх мира (UnitFlower).
     bool,
     DeformKind,
+    Option<bool>,
 );
 
 /// Аддитивное сложение `overlay` с цветом вершины (порт `TintOverlay`).
 fn tag_color_with(color: u32, overlay: u32) -> u32 {
     let add = |shift: u32| (((color >> shift) & 255) + ((overlay >> shift) & 255)).min(255) << shift;
     (color & 0xff000000) | add(16) | add(8) | add(0)
-}
-
-/// Порт `MapViewController.applyHighlight`: мигание важнее tagged, pending-
-/// метка тумана выглядит как tagged. `World::tint_at` отдаёт уже выбранную
-/// пару для flashed/selected; pending добавляется поверх.
-fn tile_highlight(
-    world: &ok_game::World,
-    tile: &ok_game::world::TileState,
-    pending_tagged: &PendingTaggedTiles,
-    player_id: u8,
-) -> Option<TileTint> {
-    let point = (i32::from(tile.x), i32::from(tile.y));
-    let pending = pending_tagged.is_pending_tagged(point, |p| world.is_visible_at(p));
-    combine_highlight(world.tint_at(point, player_id), pending)
-}
-
-/// Мигание/выделение из `World::tint_at` важнее pending-метки; pending
-/// выглядит как обычный tagged (`TAG_TINT`).
-fn combine_highlight(tint: Option<TileTint>, pending: bool) -> Option<TileTint> {
-    tint.or_else(|| pending.then_some(TAG_TINT))
 }
 
 fn player_color(player_id: u8) -> [u8; 3] {
@@ -1618,7 +1597,7 @@ impl LightField {
 /// Resolves moving light on the static mesh without rebuilding geometry.
 #[derive(Default)]
 struct StaticRelight {
-    cells: HashMap<(i32, i32), Vec<(usize, bool)>>,
+    cells: HashMap<(i32, i32), Vec<(usize, u32)>>,
     previous: LightField,
 }
 
@@ -1631,7 +1610,7 @@ impl StaticRelight {
             }
             for (index, v) in scene.vertices.iter().enumerate().skip(batch.start).take(batch.count) {
                 result.cells.entry((v.x.floor() as i32, v.z.floor() as i32))
-                    .or_default().push((index, batch.tagged));
+                    .or_default().push((index, batch_highlight_base(batch)));
             }
         }
         result
@@ -1650,18 +1629,18 @@ impl StaticRelight {
         let fields = [base, &dynamic];
         let mut start = usize::MAX;
         let mut end = 0;
-        let mut update_cell = |cell, indices: &Vec<(usize, bool)>| {
+        let mut update_cell = |cell, indices: &Vec<(usize, u32)>| {
             let old = self.previous.grid.get(cell).into_iter().flatten().map(|&i| self.previous.sources[i]);
             let new = dynamic.grid.get(cell).into_iter().flatten().map(|&i| dynamic.sources[i]);
             if !wide_changed && old.eq(new) {
                 return;
             }
-            for &(index, tagged) in indices {
+            for &(index, highlight_base) in indices {
                 let vertex = &mut scene.vertices[index];
                 let old = vertex.color;
                 apply_lighting_slice(std::slice::from_mut(vertex), &fields, ambient);
-                if tagged {
-                    vertex.color = tag_color_with(vertex.color, TAG_TINT.base);
+                if highlight_base != 0 {
+                    vertex.color = tag_color_with(vertex.color, highlight_base);
                 }
                 if old != vertex.color {
                     start = start.min(index);
@@ -2645,26 +2624,27 @@ fn apply_lighting_slice(
     }
 }
 
-/// Порт `Tint` из `applyHighlight`: `TAG_BASE` прибавляется к освещённому
-/// цвету вершины (канал клампится). Делается после `apply_lighting`, чтобы
-/// не зависеть от источников. `TAG_OVERLAY` добавляет D3D9-стадия TFACTOR.
+fn batch_highlight_base(batch: &SceneBatch) -> u32 {
+    if batch.model_highlight {
+        ok_game::tile_selection::FLASH_BASE
+    } else if batch.tagged {
+        TAG_TINT.base
+    } else {
+        0
+    }
+}
+
+/// Apply the highlight after lighting, as the D3D texture stage does for its overlay.
 fn add_tag_base(vertices: &mut [Vertex], batches: &[SceneBatch]) {
     for batch in batches {
-        if !(batch.tagged || batch.model_highlight) || batch.count == 0 {
+        let base = batch_highlight_base(batch);
+        if base == 0 {
             continue;
         }
-        let base = if batch.model_highlight { ok_game::tile_selection::FLASH_BASE } else { TAG_TINT.base };
-        let base_r = (base >> 16) & 0xff;
-        let base_g = (base >> 8) & 0xff;
-        let base_b = base & 0xff;
         let start = batch.start.min(vertices.len());
         let end = (batch.start + batch.count).min(vertices.len());
         for vertex in &mut vertices[start..end] {
-            let alpha = vertex.color & 0xff00_0000;
-            let red = ((vertex.color >> 16) & 0xff).saturating_add(base_r).min(255);
-            let green = ((vertex.color >> 8) & 0xff).saturating_add(base_g).min(255);
-            let blue = (vertex.color & 0xff).saturating_add(base_b).min(255);
-            vertex.color = alpha | (red << 16) | (green << 8) | blue;
+            vertex.color = tag_color_with(vertex.color, base);
         }
     }
 }
@@ -2838,7 +2818,31 @@ fn append_mesh(
     animation: Option<AnimatedTexture>,
 ) {
     append_mesh_material(groups, index_by_key, mesh, rotation, translation, fallback_color,
-        textures, tagged, deform, variant, animation, false, false);
+        textures, tagged, deform, variant, animation, false, false, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_highlighted_terrain(
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
+    mesh: &MeshData,
+    rotation: f32,
+    translation: [f32; 3],
+    fallback_color: u32,
+    textures: Option<&TextureCache>,
+    tagged: bool,
+    flashing: bool,
+    variant: TextureVariant,
+) {
+    // Flash the actual visible terrain top and sides; a floor quad is
+    // hidden by solid rock. Only the flashed tile needs two material variants.
+    let normal_color = if tagged { tag_color_with(fallback_color, TAG_TINT.overlay) } else { fallback_color };
+    append_mesh_material(groups, index_by_key, mesh, rotation, translation, normal_color,
+        textures, tagged, DeformKind::Full, variant, None, false, false, flashing.then_some(false));
+    if flashing {
+        append_mesh_material(groups, index_by_key, mesh, rotation, translation, fallback_color,
+            textures, false, DeformKind::Full, variant, None, false, true, Some(true));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2856,6 +2860,7 @@ fn append_mesh_material(
     animation: Option<AnimatedTexture>,
     blueprint: bool,
     model_highlight: bool,
+    flash_phase: Option<bool>,
 ) {
     let (sin_a, cos_a) = rotation.sin_cos();
     for group in &mesh.groups {
@@ -2884,6 +2889,7 @@ fn append_mesh_material(
             blueprint,
             false,
             deform,
+            flash_phase,
         );
         let group_idx = *index_by_key.entry(key).or_insert_with(|| {
             let mut group = scene_group(
@@ -2897,6 +2903,7 @@ fn append_mesh_material(
                 deform,
             );
             group.model_highlight = model_highlight;
+            group.flash_phase = flash_phase;
             groups.push(group);
             groups.len() - 1
         });
@@ -3042,6 +3049,7 @@ fn append_billboard(
         false,
         false,
         DeformKind::None,
+        None,
     );
     let group_idx = *index_by_key.entry(key).or_insert_with(|| {
         groups.push(scene_group(
@@ -3221,6 +3229,14 @@ fn compose_unit_flower(
 /// билборд с оригинальными текстурами `H-0N` и `SL-XX`, тонированный цветом
 /// владельца.
 #[allow(clippy::too_many_arguments)]
+fn flower_center_icon(level: u8, carrying_gold: bool, activity_phase: bool) -> String {
+    if carrying_gold && activity_phase {
+        "GUI/moods/SJ-Take_Gold".into()
+    } else {
+        format!("GUI/moods/SL-{level:02}")
+    }
+}
+
 fn append_flower(
     groups: &mut Vec<SceneGroup>,
     index_by_key: &mut HashMap<BatchKey, usize>,
@@ -3229,15 +3245,14 @@ fn append_flower(
     camera_eye: [f32; 3],
     owner: [u8; 3],
     health_index: u8,
-    level: u8,
+    center_icon: &str,
     experience: f32,
     objective_icon: Option<&str>,
 ) {
-    let icon = format!("GUI/moods/SL-{level:02}");
     let Some(texture) = compose_unit_flower(
         textures,
         health_index,
-        Some(&icon),
+        Some(center_icon),
         objective_icon,
         owner,
         experience,
@@ -3259,6 +3274,7 @@ fn append_flower(
         false,
         true,
         DeformKind::None,
+        None,
     );
     let group_idx = *index_by_key.entry(key).or_insert_with(|| {
         groups.push(scene_group(
@@ -3376,6 +3392,11 @@ fn append_creature_flowers(
             Some(1) => Some("GUI/moods/Objective-2"),
             _ => None,
         };
+        let center_icon = flower_center_icon(
+            creature.level,
+            world.gold_work_target(id).is_some(),
+            ((anim_time / 0.5) as u64) % 2 == 1,
+        );
         append_flower(
             groups,
             index_by_key,
@@ -3384,7 +3405,7 @@ fn append_creature_flowers(
             camera_eye,
             player_color(creature.owner_id),
             creature_view::flower_health_index(health.current, health.maximum),
-            creature.level,
+            &center_icon,
             experience,
             objective_icon,
         );
@@ -3482,6 +3503,7 @@ fn append_effect_particles(
             true,
             false,
             DeformKind::None,
+            None,
         );
         let group_idx = *index_by_key.entry(key).or_insert_with(|| {
             groups.push(scene_group(
@@ -3554,6 +3576,7 @@ fn append_effect_mesh(
             false,
             false,
             DeformKind::None,
+            None,
         );
         let group_idx = *index_by_key.entry(key).or_insert_with(|| {
             groups.push(scene_group(
@@ -3656,6 +3679,68 @@ fn water_surface_material(
         argb(c[0], c[1], c[2], 255)
     };
     (tex_name, color, animated)
+}
+
+// Java ObjectsController.OBJECT_GOLD_PILE_ID (as distinct from loose gold ID 1).
+use ok_game::world::STORED_GOLD_OBJECT_ID;
+
+struct StoredGoldVisual<'a> {
+    room_index: u32,
+    tile: (u16, u16),
+    resource: &'a ArtResource,
+    position: [f32; 3],
+    rotation: f32,
+    owner: u8,
+}
+
+/// StoredGoldVisuals.update: integer thirds of the *individual* pile capacity.
+fn stored_gold_art(definition: &GameObject, amount: i32, capacity: i32) -> Option<&ArtResource> {
+    let variant = if capacity <= 0 || !definition.has_flag(object_flag::OBJECT_TYPE_GOLD) {
+        None
+    } else if amount < capacity / 3 {
+        definition.additional_resources.first()
+    } else if i64::from(amount) < i64::from(capacity) * 2 / 3 {
+        definition.additional_resources.get(1)
+    } else {
+        None
+    };
+    variant
+        .filter(|resource| !resource.name.is_empty())
+        .or(definition.mesh_resource.as_ref())
+        .filter(|resource| !resource.name.is_empty())
+}
+
+fn stored_gold_visuals<'a>(
+    world: &'a ok_game::World,
+    definition: &'a GameObject,
+) -> impl Iterator<Item = StoredGoldVisual<'a>> + 'a {
+    world.treasuries().flat_map(move |(index, storage)| {
+        storage.piles().filter_map(move |((x, y), amount)| {
+            let room = world.rooms.get(index as usize).filter(|room| !room.destroyed)?;
+            if amount <= 0
+                || world.tile(x, y)?.room_id != Some(index)
+                || !world.is_visible(x, y)
+            {
+                return None;
+            }
+            let resource = stored_gold_art(definition, amount, storage.gold_per_tile())?;
+            // Java rolls a 2048-step yaw once for each stored pile. Keep
+            // the same quantization and a stable visual yaw in the port,
+            // without consuming the simulation's gameplay RNG.
+            let seed = i64::from(x) * 1_103_515_245
+                + i64::from(y) * 1_664_525
+                + i64::from(index) * 1_013_904_223;
+            let rotation_step = ok_game::navigation::JavaRandom::new(seed).next_int(2048);
+            Some(StoredGoldVisual {
+                room_index: index,
+                tile: (x, y),
+                resource,
+                position: [f32::from(x), FLOOR_HEIGHT, f32::from(y)],
+                rotation: rotation_step as f32 * (std::f32::consts::TAU / 2048.0),
+                owner: room.owner_id,
+            })
+        })
+    })
 }
 
 /// Построение сцены: меши terrain с UV, батчи по текстуре
@@ -3803,11 +3888,10 @@ fn build_scene(
 
         let is_solid = terrain.has_flag(terrain_flag::SOLID);
         let is_room = terrain.has_flag(terrain_flag::ROOM);
-        // `World::tint_at` (flashed важнее selected) + pending-метки тумана.
-        let highlight = tile_highlight(world, tile, pending_tagged, LOCAL_PLAYER);
-        // TFACTOR общий (`TAG_BLUE`), поэтому синий tagged-батч — только для
-        // selected/pending; мигание рисует отдельный FLASH_OVERLAY.
-        let tagged = highlight.is_some_and(|tint| tint.overlay != FLASH_OVERLAY);
+        let point = (i32::from(tile.x), i32::from(tile.y));
+        let tagged = tile.is_selected(LOCAL_PLAYER)
+            || pending_tagged.is_pending_tagged(point, |p| world.is_visible_at(p));
+        let flashing = tile.is_flashed(LOCAL_PLAYER);
         // Порт `setRandomTexture` + `applyDecayTexture`: DECAY применяется
         // после random-текстуры и поэтому важнее, если флаги совпали.
         let texture_variant = if terrain.has_flag(terrain_flag::DECAY) {
@@ -3836,10 +3920,6 @@ fn build_scene(
                     argb(c[0], c[1], c[2], 255)
                 })
                 .unwrap_or_else(|| argb(0, 0, 0, 255));
-            let bed_color = match highlight {
-                Some(tint) => tag_color_with(bed_base, tint.overlay),
-                None => bed_base,
-            };
             if let Some(meshes) = meshes.as_mut() {
                 for piece in water::build_bed_for_tile(world, kwd, tile) {
                     let Some(mesh) = meshes.get(&piece.model) else {
@@ -3848,7 +3928,7 @@ fn build_scene(
                         }
                         continue;
                     };
-                    append_mesh(
+                    append_highlighted_terrain(
                         &mut groups,
                         &mut index_by_key,
                         mesh,
@@ -3858,12 +3938,11 @@ fn build_scene(
                             piece.translation[1],
                             tz + piece.translation[2],
                         ],
-                        bed_color,
+                        bed_base,
                         textures,
                         tagged,
-                        DeformKind::Full,
+                        flashing,
                         texture_variant,
-                        None,
                     );
                 }
             }
@@ -3874,10 +3953,6 @@ fn build_scene(
         // (`getVertexAmbient`); owner-tint в Java нет.
         let base = terrain_ambient(terrain, false);
         let base_color = argb(base[0], base[1], base[2], 255);
-        let color = match highlight {
-            Some(tint) => tag_color_with(base_color, tint.overlay),
-            None => base_color,
-        };
 
         // Порт `handleTop` -> `WaterConstructor` / `SingleQuadConstructor`:
         // эти terrain строятся кусками, а не прямым complete_resource.
@@ -3889,7 +3964,7 @@ fn build_scene(
                     }
                     continue;
                 };
-                append_mesh(
+                append_highlighted_terrain(
                     &mut groups,
                     &mut index_by_key,
                     mesh,
@@ -3899,12 +3974,11 @@ fn build_scene(
                         piece.translation[1],
                         tz + piece.translation[2],
                     ],
-                    color,
+                    base_color,
                     textures,
                     tagged,
-                    DeformKind::Full,
+                    flashing,
                     texture_variant,
-                    None,
                 );
             }
             continue;
@@ -3917,7 +3991,7 @@ fn build_scene(
                     }
                     continue;
                 };
-                append_mesh(
+                append_highlighted_terrain(
                     &mut groups,
                     &mut index_by_key,
                     mesh,
@@ -3927,12 +4001,11 @@ fn build_scene(
                         piece.translation[1],
                         tz + piece.translation[2],
                     ],
-                    color,
+                    base_color,
                     textures,
                     tagged,
-                    DeformKind::Full,
+                    flashing,
                     texture_variant,
-                    None,
                 );
             }
             // НЕ продолжаем: у твёрдых quad-тайлов (укреплённая стена)
@@ -3996,36 +4069,33 @@ fn build_scene(
                     continue;
                 }
 
-                // Порт `getWallSpatial`: у скалы с ALLOW_ROOM_WALLS соседняя
-                // комната со стенами строит свою стену вместо скальной.
-                let mut room_wall_requested = false;
+                // A decorative room wall replaces the normal terrain side only
+                // when complete. Fog may render solid rock over an actual
+                // open tile (which has no room wall section); don't erase its side.
                 if in_bounds && terrain.has_flag(terrain_flag::ALLOW_ROOM_WALLS) {
-                    if let Some(&room_index) = room_by_coord.get(&(nx as u16, nz as u16)) {
-                        let room_instance = &world.rooms[room_index];
-                        let room_def = kwd
-                            .rooms_by_terrain_id
-                            .as_ref()
-                            .and_then(|rooms| rooms.get(&room_instance.terrain_id));
-                        if let Some(room_def) = room_def {
-                            if has_room_walls(room_def) {
-                                // `getWallSpatial` может вернуть null — тогда
-                                // скальная стена не рисуется вовсе.
-                                room_wall_requested = true;
-                                for piece in room_wall::build_wall(
-                                    room_instance,
-                                    room_def,
-                                    (nx as u16, nz as u16),
-                                    direction,
-                                ) {
-                                    let Some(mesh) =
-                                        meshes.as_deref_mut().and_then(|m| m.get(&piece.model))
-                                    else {
-                                        if missing_wall_models.insert(piece.model.clone()) {
-                                            log::warn!("стена комнаты: нет меша {}", piece.model);
-                                        }
-                                        continue;
-                                    };
-                                    append_mesh(
+                    let neighbor = (nx as u16, nz as u16);
+                    let room = room_by_coord.get(&neighbor).and_then(|&room_index| {
+                        let instance = &world.rooms[room_index];
+                        let def = kwd.rooms_by_terrain_id.as_ref()?.get(&instance.terrain_id)?;
+                        has_room_walls(def).then_some((instance, def))
+                    });
+                    if let Some((instance, def)) = room {
+                        let pieces = room_wall::build_wall(instance, def, neighbor, direction);
+                        let complete = room_wall::replaces_terrain_side(def, &pieces, |model| {
+                            let available = meshes.as_deref_mut().and_then(|m| m.get(model)).is_some();
+                            if !available && missing_wall_models.insert(model.to_owned()) {
+                                log::warn!("стена комнаты: нет меша {model}; рисуем скальную стену");
+                            }
+                            available
+                        });
+                        if complete {
+                            for piece in pieces {
+                                // All pieces were resolved above. MeshCache retains
+                                // them for this batch, so this only looks up the key.
+                                if let Some(mesh) =
+                                    meshes.as_deref_mut().and_then(|m| m.get(&piece.model))
+                                {
+                                    append_highlighted_terrain(
                                         &mut groups,
                                         &mut index_by_key,
                                         mesh,
@@ -4035,20 +4105,17 @@ fn build_scene(
                                             piece.translation[1],
                                             tz + piece.translation[2],
                                         ],
-                                        color,
+                                        base_color,
                                         textures,
                                         tagged,
-                                        DeformKind::Full,
+                                        flashing,
                                         TextureVariant::Default,
-                                        None,
                                     );
                                 }
                             }
+                            continue;
                         }
                     }
-                }
-                if room_wall_requested {
-                    continue;
                 }
 
                 if let Some(side) = side_mesh {
@@ -4058,18 +4125,17 @@ fn build_scene(
         }
 
         for (mesh, rotation) in &mesh_passes {
-            append_mesh(
+            append_highlighted_terrain(
                 &mut groups,
                 &mut index_by_key,
                 mesh,
                 *rotation,
                 [tx, 0.0, tz],
-                color,
+                base_color,
                 textures,
                 tagged,
-                DeformKind::Full,
+                flashing,
                 texture_variant,
-                None,
             );
         }
 
@@ -4178,6 +4244,7 @@ fn build_scene(
                     // `Water.createMesh`: поверхность деформируется только
                     // по X/Z, высота остаётся WATER_LEVEL.
                     DeformKind::SurfaceXz,
+                    None,
                 );
                 let group_idx = *index_by_key.entry(key).or_insert_with(|| {
                     groups.push(scene_group(
@@ -4241,6 +4308,7 @@ fn build_scene(
                         false,
                         // Water surface: только X/Z (`Water.createMesh`).
                         DeformKind::SurfaceXz,
+                        None,
                     );
                     let group_idx = *index_by_key.entry(key).or_insert_with(|| {
                         groups.push(scene_group(
@@ -4273,6 +4341,41 @@ fn build_scene(
 
     prof_stage!("water");
     let mut missing_object_models: HashSet<String> = HashSet::new();
+    // Storage piles are dynamic: depositing/spending gold is not a map
+    // change and does not invalidate the static terrain mesh.
+    if let (true, Some(meshes), Some(definition)) = (
+        build_dynamic,
+        meshes.as_mut(),
+        kwd.objects.as_ref().and_then(|objects| objects.get(&STORED_GOLD_OBJECT_ID)),
+    ) {
+        for pile in stored_gold_visuals(world, definition) {
+            let Some(mesh) = meshes.get(&pile.resource.name) else {
+                if missing_object_models.insert(pile.resource.name.clone()) {
+                    log::warn!("хранимое золото: нет меша {}", pile.resource.name);
+                }
+                continue;
+            };
+            let owner = player_color(pile.owner);
+            let animated_texture = AnimatedTexture::new(pile.resource, anim_time);
+            has_animations |= animated_texture.is_some();
+            append_mesh_material(
+                &mut groups,
+                &mut index_by_key,
+                mesh,
+                pile.rotation,
+                pile.position,
+                argb(owner[0], owner[1], owner[2], 255),
+                textures,
+                false,
+                DeformKind::None,
+                TextureVariant::Default,
+                animated_texture,
+                false,
+                hovered == Some(HoverTarget::StoredGold { room: pile.room_index, tile: pile.tile }),
+                None,
+            );
+        }
+    }
     if let Some(meshes) = meshes.as_mut() {
         if let Some(objects) = &kwd.objects {
             for (object_id, object) in world.visible_objects() {
@@ -4388,6 +4491,7 @@ fn build_scene(
                     texture_animation,
                     false,
                     highlighted,
+                    None,
                 );
             }
         }
@@ -4492,6 +4596,7 @@ fn build_scene(
                     texture_animation,
                     view.blueprint,
                     !view.blueprint && hovered == Some(HoverTarget::Door(id)),
+                    None,
                 );
                 if view.locked && !is_barricade && !view.blueprint {
                     let lock_resource = kwd.objects.as_ref()
@@ -4550,6 +4655,7 @@ fn build_scene(
                     texture_animation,
                     trap.blueprint,
                     !trap.blueprint && hovered == Some(HoverTarget::Trap(index)),
+                    None,
                 );
                 if animated {
                     has_animations = true;
@@ -4633,8 +4739,6 @@ fn build_scene(
                 if local_possessing && creature.possessed_movement().is_some() {
                     continue;
                 }
-                // Существо в руке тоже рисуется: его позицию каждый кадр
-                // переставляет cursor, поэтому перенос виден в мире.
                 if let Some(mesh) = creature_views.mesh(id, creature, kwd, meshes) {
                     // Мёртвые тела обожжены (`CharredOverlay.apply`).
                     let mesh = if creature.condition == CreatureCondition::Dead {
@@ -4666,6 +4770,7 @@ fn build_scene(
                         texture_animation,
                         false,
                         highlighted,
+                        None,
                     );
                 }
             }
@@ -4714,6 +4819,7 @@ fn build_scene(
             false,
             false,
             DeformKind::None,
+            None,
         );
         Some(*index_by_key.entry(key).or_insert_with(|| {
             groups.push(scene_group(
@@ -4855,6 +4961,7 @@ fn build_scene(
             center,
             tagged: group.tagged,
             model_highlight: group.model_highlight,
+            flash_phase: group.flash_phase,
             unlit: group.unlit,
             no_depth_test: group.no_depth_test,
         });
@@ -4921,6 +5028,7 @@ fn append_frontend_mesh(
             false,
             false,
             DeformKind::None,
+            None,
         );
         let group_idx = *index_by_key.entry(key).or_insert_with(|| {
             groups.push(scene_group(
@@ -5091,6 +5199,7 @@ fn push_scene_groups(scene: &mut Scene, groups: Vec<SceneGroup>) {
             center,
             tagged: group.tagged,
             model_highlight: group.model_highlight,
+            flash_phase: group.flash_phase,
             unlit: group.unlit,
             no_depth_test: group.no_depth_test,
         });
@@ -5132,6 +5241,7 @@ fn append_ceiling_groups(
             true,
             false,
             DeformKind::None,
+            None,
         );
         let group_idx = *index_by_key.entry(key).or_insert_with(|| {
             let mut group = scene_group(
@@ -5250,6 +5360,7 @@ impl App {
             self.hovered_entity().map(|target| match target {
                 HoverTarget::Creature(id) => hover_tooltip::Hovered::Creature(id),
                 HoverTarget::Object(id) => hover_tooltip::Hovered::Object(id),
+                HoverTarget::StoredGold { room, tile } => hover_tooltip::Hovered::StoredGold { room, tile },
                 HoverTarget::Door(id) => hover_tooltip::Hovered::Door(id),
                 HoverTarget::Trap(index) => hover_tooltip::Hovered::Trap(index),
             })
@@ -5404,7 +5515,7 @@ impl App {
     /// `MapHoverHint` тумана (`fogHint`): на неисследованном тайле через
     /// `DELAY` 1.5 с у курсора показывается текст 348; уход сбрасывает счёт.
     /// Возвращает команду текста, если подсказка уже видна.
-    fn fog_hint_commands(&mut self, dt: f32) -> Vec<ok_ui::DrawCommand> {
+    fn fog_hint_commands(&mut self, dt: f32, placement: Option<CursorHintPlacement>) -> Vec<ok_ui::DrawCommand> {
         // `isPointedTileUnexplored`: на GUI и вне карты подсказки нет.
         let unexplored = !self.cursor_on_gui()
             && self.pointed_tile().is_some_and(|point| {
@@ -5420,30 +5531,19 @@ impl App {
         if self.fog_hint_elapsed < FOG_HINT_DELAY {
             return Vec::new();
         }
-        let Some(cursor) = self.pointer_position() else {
-            return Vec::new();
-        };
-        let text = self.main_texts.get(348).unwrap_or_default().to_string();
-        vec![ok_ui::DrawCommand {
-            rect: [cursor.x as f32 + 20.0, cursor.y as f32 + 10.0, 250.0, 18.0],
-            kind: ok_ui::DrawKind::Text {
-                text,
-                font: "Ingame10".to_string(),
-                size: 10,
-                color: 0xFFBB_BBBB,
-                halign: ok_ui::HAlign::Left,
-                valign: ok_ui::VAlign::Top,
-            },
-        }]
+        placement.map_or_else(Vec::new, |placement| {
+            let text = self.main_texts.get(348).unwrap_or_default();
+            cursor_hint_draw(placement, text, 250.0, 0xFFBB_BBBB)
+        })
     }
 
     /// `isCursorOnGUI`: курсор над элементом HUD.
     fn cursor_on_gui(&self) -> bool {
-        !self.widescreen && self.cursor.is_some_and(|cursor| {
+        self.hud_state.options_visible || (!self.widescreen && self.cursor.is_some_and(|cursor| {
             self.hud_assets
                 .as_ref()
                 .is_some_and(|assets| assets.cursor_over_hud(cursor.x as f32, cursor.y as f32))
-        })
+        }))
     }
 
     /// Подсказка иконки вкладки под курсором (`IconTextParser` вкладок):
@@ -5584,7 +5684,7 @@ impl App {
 
     /// `hint`-эффект Nifty: короткая подсказка у курсора через `hintDelay`.
     /// Счётчик сбрасывается при уходе с элемента; текст рисуется у руки.
-    fn hint_commands(&mut self, dt: f32) -> Vec<ok_ui::DrawCommand> {
+    fn hint_commands(&mut self, dt: f32, placement: Option<CursorHintPlacement>) -> Vec<ok_ui::DrawCommand> {
         let target = self.hud_hint_target();
         if target != self.hint_target {
             self.hint_target = target;
@@ -5603,20 +5703,9 @@ impl App {
         else {
             return Vec::new();
         };
-        let Some(cursor) = self.pointer_position() else {
-            return Vec::new();
-        };
-        vec![ok_ui::DrawCommand {
-            rect: [cursor.x as f32 + 20.0, cursor.y as f32 - 20.0, 300.0, 18.0],
-            kind: ok_ui::DrawKind::Text {
-                text: hint,
-                font: "Ingame10".to_string(),
-                size: 10,
-                color: 0xFFFF_FFFF,
-                halign: ok_ui::HAlign::Left,
-                valign: ok_ui::VAlign::Top,
-            },
-        }]
+        placement.map_or_else(Vec::new, |placement| {
+            cursor_hint_draw(placement, &hint, 300.0, 0xFFFF_FFFF)
+        })
     }
 
     /// ПКМ по иконкам верхней панели: `zoomToDungeon()` у сердца
@@ -5648,6 +5737,7 @@ impl App {
                 true
             }
             crate::hud::TooltipTarget::Zoom => {
+                self.flashing_buttons.remove(&HudFlashTarget::Zoom);
                 if let Some(minimap) = self.minimap.as_mut() {
                     minimap.zoom_out();
                 }
@@ -5913,7 +6003,7 @@ impl App {
             label_y += 20.0;
         }
         if self.pause_menu.page == PauseMenuPage::Sound {
-            let rect = [20.0, 260.0, width / 2.0 - 30.0, 30.0];
+            let rect = pause_output_rect(width);
             commands.push(ok_ui::DrawCommand { rect, kind: ok_ui::DrawKind::Solid { color: 0xCC22_2222 } });
             commands.push(ok_ui::DrawCommand { rect, kind: ok_ui::DrawKind::Text {
                 text: format!("Spatial audio   < {} >", self.pending_output.label()),
@@ -5925,7 +6015,7 @@ impl App {
             let names = ["Resolution", "Fullscreen", "Vertical sync", "Antialiasing",
                 "Anisotropic filtering", "Gamma correction", "Refresh rate"];
             for (index, id) in crate::menu::DisplaySettings::CONTROLS.iter().enumerate() {
-                let rect = [20.0, 110.0 + index as f32 * 36.0, width / 2.0 - 30.0, 30.0];
+                let rect = pause_graphics_rect(width, index);
                 commands.push(ok_ui::DrawCommand { rect, kind: ok_ui::DrawKind::Solid { color: 0xCC22_2222 } });
                 commands.push(ok_ui::DrawCommand { rect, kind: ok_ui::DrawKind::Text {
                     text: format!("{}   < {} >", names[index], self.pending_display.label(id)),
@@ -5997,17 +6087,29 @@ impl App {
                 }
             }
         }
+        // MyControls.xml iconText: apply the hover texture only to the
+        // image, and brighten the accompanying label independently.
+        let pointer = HudPointer {
+            position: self.cursor.map(|cursor| [cursor.x as f32, cursor.y as f32]),
+            pressed: self.hud_state.pointer.pressed,
+        };
         for (item, rect) in self.pause_menu_layout(width, height) {
+            let hovered = pointer.over(rect);
+            let icon_rect = [rect[0], rect[1], 32.0, 32.0];
             let icon_texture = format!("Textures/GUI/Options/{}.png", item.icon);
             if self.textures.as_ref().is_some_and(|textures| textures.has(&icon_texture)) {
                 commands.push(ok_ui::DrawCommand {
-                    rect: [rect[0], rect[1], 32.0, 32.0],
+                    rect: icon_rect,
                     kind: ok_ui::DrawKind::Image {
                         texture: icon_texture,
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: 0xFFFF_FFFF,
                     },
                 });
+            }
+            const HILIGHT: &str = "Textures/GUI/Icons/hilight.png";
+            if hovered && self.textures.as_ref().is_some_and(|textures| textures.has(HILIGHT)) {
+                commands.push(hud_image(icon_rect, HILIGHT));
             }
             let text = self.main_texts.get(item.text).unwrap_or_default().to_string();
             commands.push(ok_ui::DrawCommand {
@@ -6016,7 +6118,7 @@ impl App {
                     text,
                     font: "Ingame16".to_string(),
                     size: 16,
-                    color: 0xFFFF_FFFF,
+                    color: if hovered { 0xFFFF_FFFF } else { 0xFFBB_BCBB },
                     halign: ok_ui::HAlign::Left,
                     valign: ok_ui::VAlign::Top,
                 },
@@ -6025,67 +6127,36 @@ impl App {
         commands
     }
 
-    /// ЛКМ по меню паузы: пункт под курсором.
+    /// Esc caption hover, cursor and clicks all use the drawn control layout.
+    fn pause_control_under_pointer(&self) -> Option<PauseControl> {
+        let cursor = self.cursor?;
+        let size = self.window.as_ref()?.inner_size();
+        let (width, height) = (size.width.max(1) as f32, size.height.max(1) as f32);
+        pause_control_at(
+            self.pause_menu.page,
+            width,
+            [cursor.x as f32, cursor.y as f32],
+            self.pause_menu_slider_layout(width),
+            self.pause_menu_layout(width, height),
+        )
+    }
+
     fn pause_menu_click(&mut self) -> bool {
-        let (Some(cursor), Some(window)) = (self.cursor, &self.window) else {
-            return false;
-        };
-        let size = window.inner_size();
-        let (x, y) = (cursor.x as f32, cursor.y as f32);
-        if self.pause_menu.page == PauseMenuPage::Sound && x >= 20.0
-            && x <= size.width as f32 / 2.0 - 10.0 && (260.0..=290.0).contains(&y)
-        {
-            self.pending_output = self.pending_output.cycle();
-            return true;
-        }
-        if self.pause_menu.page == PauseMenuPage::Graphics && x >= 20.0
-            && x <= size.width as f32 / 2.0 - 10.0 && y >= 110.0 && (y - 110.0) % 36.0 <= 30.0
-        {
-            if let Some(id) = crate::menu::DisplaySettings::CONTROLS.get(((y - 110.0) / 36.0) as usize) {
-                self.pending_display.change(id, Some(window));
-                return true;
-            }
-        }
-        // Строки слайдеров раньше пунктов: клик по дорожке задаёт
-        // значение (и начинает драг), по чекбоксу — переключает
-        // включённость (Java: drag слайдера, клик чекбокса).
-        for layout in self.pause_menu_slider_layout(size.width.max(1) as f32) {
-            if let Some(box_rect) = layout.checkbox {
-                if x >= box_rect[0]
-                    && y >= box_rect[1]
-                    && x <= box_rect[0] + box_rect[2]
-                    && y <= box_rect[1] + box_rect[3]
-                {
-                    if let Some(checkbox) =
-                        self.pause_menu.slider_rows[layout.index].checkbox.as_mut()
-                    {
-                        checkbox.checked = !checkbox.checked;
-                    }
-                    return true;
+        let Some(control) = self.pause_control_under_pointer() else { return false };
+        match control {
+            PauseControl::AudioOutput => self.pending_output = self.pending_output.cycle(),
+            PauseControl::Graphics(id) => self.pending_display.change(id, self.window.as_ref()),
+            PauseControl::Checkbox(index) => {
+                if let Some(checkbox) = self.pause_menu.slider_rows[index].checkbox.as_mut() {
+                    checkbox.checked = !checkbox.checked;
                 }
             }
-            let track = layout.track;
-            if x >= track[0]
-                && y >= track[1] - 6.0
-                && x <= track[0] + track[2]
-                && y <= track[1] + track[3] + 6.0
-            {
-                self.pause_menu.slider_rows[layout.index].value =
-                    ((x - track[0]) / track[2]).clamp(0.0, 1.0);
-                self.pause_slider_drag = Some(layout.index);
-                return true;
+            PauseControl::Slider(index, value) => {
+                self.pause_menu.slider_rows[index].value = value;
+                self.pause_slider_drag = Some(index);
             }
+            PauseControl::Item(action) => self.activate_pause_menu_item(action),
         }
-        let hit = self
-            .pause_menu_layout(size.width.max(1) as f32, size.height.max(1) as f32)
-            .into_iter()
-            .find(|(_, rect)| {
-                x >= rect[0] && y >= rect[1] && x <= rect[0] + rect[2] && y <= rect[1] + rect[3]
-            });
-        let Some((item, _)) = hit else {
-            return false;
-        };
-        self.activate_pause_menu_item(item.action);
         true
     }
 
@@ -6300,21 +6371,20 @@ impl App {
         values.tooltip_text = text;
         self.hud_state.battle_visible = values.battles > 0;
         self.hud_state.call_to_arms_visible = values.call_to_arms_raised;
-        // `onHover`: selected-кадр кнопки миникарты/вкладки под курсором.
-        let active_tab = self.hud_state.active_tab;
-        self.hud_state.hovered = self.cursor.and_then(|cursor| {
-            self.hud_assets.as_ref()?.hit_with_items(
-                cursor.x as f32, cursor.y as f32, self.hud_state.active_items.as_deref(),
-                active_tab, self.hud_state.tab_scroll,
-            )
-        });
-        self.hud_state.hovered_item = match self.hud_state.hovered {
-            Some(HudAction::Item(tab, id, _)) if tab == active_tab => Some(id),
-            _ => match self.hud_state.selected {
-                Some(HudAction::Item(tab, id, _)) if tab == active_tab => Some(id),
-                _ => None,
-            },
+        // Use this frame's layout for hover, not hit rectangles cached
+        // before a tab switch, resize, panel collapse or changed scroll.
+        let message_cover = if self.hud_state.message_box_visible {
+            self.message_box_rect()
+        } else {
+            None
         };
+        self.hud_state.pointer.position = self.cursor
+            .filter(|_| self.possession_view.is_none() && !self.widescreen
+                && !self.hud_state.options_visible)
+            .map(|cursor| [cursor.x as f32, cursor.y as f32])
+            .filter(|&point| !message_cover.is_some_and(|rect| {
+                HudPointer { position: Some(point), pressed: false }.over(rect)
+            }));
         self.hud_state.minimap_live = self
             .minimap
             .as_ref()
@@ -6322,10 +6392,6 @@ impl App {
         self.hud_state.minimap_yaw = crate::minimap::camera_yaw_radians(
             self.camera.dir[0], self.camera.dir[2],
         );
-        self.hud_state.minimap_zoomed = self
-            .minimap
-            .as_ref()
-            .is_some_and(|minimap| minimap.zoom != crate::minimap::MIN_ZOOM);
         let assets = self.hud_assets.as_mut()?;
         Some(assets.commands(
             size.width.max(1) as f32,
@@ -6557,6 +6623,16 @@ impl App {
         }) else {
             return false;
         };
+        if let HudAction::Item(_, id, kind) = action {
+            if items.as_deref().is_some_and(|items| items.iter()
+                .any(|item| item.id == id && item.kind == kind && !item.enabled))
+            {
+                return true;
+            }
+        }
+        if let Some(target) = HudFlashTarget::acknowledged_by_primary(action, active_tab) {
+            self.flashing_buttons.remove(&target);
+        }
         match action {
             HudAction::Tab(tab) => {
                 // Звук вкладки (`GlobalCategory.GUI_BUTTON_TAB_*`,
@@ -6641,11 +6717,6 @@ impl App {
             // `select(type, id)` из `PlayerScreenController`: режим руки.
             HudAction::Item(tab, id, item_kind) => {
                 use crate::hud::HudItemKind;
-                if items.as_deref().is_some_and(|items| items.iter()
-                    .any(|item| item.id == id && item.kind == item_kind && !item.enabled))
-                {
-                    return true;
-                }
                 if let Some(sim) = &mut self.simulation {
                     let button = match item_kind {
                         HudItemKind::Room => 1,
@@ -7112,24 +7183,6 @@ impl App {
         audio.stop_all("MUSIC");
     }
 
-    /// Синхронизировать мигающие тайлы с рендером (`MapViewController.flashTile`).
-    /// Источник истины — `TileState::is_flashed`, поэтому пересылаем весь
-    /// набор после каждого изменения тайлов (смена размера редка).
-    fn sync_renderer_flash_tiles(&mut self) {
-        let Some(world) = &self.world else { return };
-        let flashed: Vec<TileIndex> = world
-            .tiles
-            .iter()
-            .filter(|tile| tile.is_flashed(LOCAL_PLAYER))
-            .map(|tile| (i32::from(tile.x), i32::from(tile.y)))
-            .collect();
-        let Some(renderer) = &mut self.renderer else { return };
-        renderer.clear_flash_tiles();
-        if !flashed.is_empty() {
-            renderer.flash_tile(true, flashed);
-        }
-    }
-
     fn rebuild_scene(&mut self) {
         self.refresh_hud_items();
         if let Some(world) = &self.world {
@@ -7357,7 +7410,7 @@ impl App {
                     ..
                 } => {
                     if player_id == LOCAL_PLAYER {
-                        if let Some(key) = flash_button_key(button_type, target_id) {
+                        if let Some(key) = HudFlashTarget::from_trigger(button_type, target_id) {
                             if available {
                                 // `HudButtonFlasher.flash`: 0 секунд — до остановки.
                                 let remaining = if value > 0 {
@@ -7423,6 +7476,7 @@ impl App {
                     ..
                 } => {
                     if player_id == LOCAL_PLAYER && !possessing {
+                        if available { self.cancel_cinematic_pointer_drag(); }
                         self.widescreen = available;
                     }
                 }
@@ -7449,39 +7503,8 @@ impl App {
                     let text = self.level_texts.resolve(&format!("${{level.{text_id}}}"));
                     self.push_system_message(MessageType::Info, text);
                 }
-                TriggerEvent::PlaySpeech {
-                    speech_id,
-                    show_text,
-                    introduction,
-                    path_id,
-                    ..
-                } => {
-                    // `GameClientState.onPlaySpeech`: речь категории уровня,
-                    // затем сообщение `${level.<id-1>}`; субтитр при showText.
-                    let category = self
-                        .kwd
-                        .level
-                        .as_ref()
-                        .map(|level| level.sound_category.clone())
-                        .unwrap_or_default();
-                    if let Some(audio) = &self.audio {
-                        if !category.trim().is_empty() {
-                            if audio.play_speech_in(&category, speech_id).is_none() {
-                                log::warn!("речь: событие {speech_id} не найдено в {category}");
-                            }
-                        } else {
-                            audio.play_speech(speech_id);
-                        }
-                    }
-                    let level_id = speech_id.saturating_sub(1);
-                    let text = self.level_texts.resolve(&format!("${{level.{level_id}}}"));
-                    self.push_system_message(MessageType::Info, text.clone());
-                    if show_text {
-                        // `PlayerState.setText` -> `setCinematicText`
-                        // (`introduction`/`pathId` у Java не влияют на текст).
-                        let _ = (introduction, path_id);
-                        self.cinematic_text = text;
-                    }
+                TriggerEvent::PlaySpeech { speech_id, show_text, .. } => {
+                    self.enqueue_narration(Narration::Level { id: speech_id, show_text });
                 }
                 // Остальное (например, союз) — мировая часть уже
                 // выполнена, рендер-действий у этих событий нет.
@@ -7490,9 +7513,42 @@ impl App {
         }
     }
 
+    fn enqueue_narration(&mut self, line: Narration) {
+        let level_category = self.kwd.level.as_ref().map_or("", |level| level.sound_category.as_str());
+        let enabled = self.menu_settings.voice_enabled;
+        let exists = enabled && self.audio.as_ref().is_some_and(|audio| {
+            audio.category(line.category(level_category)).is_some()
+        });
+        self.narration.enqueue(line, enabled, exists);
+    }
+
+    fn update_narration(&mut self) {
+        let Some(audio) = self.audio.as_ref() else { return };
+        let category = self.kwd.level.as_ref().map_or("", |level| level.sound_category.as_str());
+        let started = self.narration.update(
+            |handle| audio.is_playing(handle),
+            |line| {
+                let category = line.category(category);
+                let handle = audio.play_speech_in(category, line.id());
+                if handle.is_none() {
+                    log::warn!("речь: не удалось начать событие {} из {category}", line.id());
+                }
+                handle
+            },
+        );
+        if let Some(line) = started {
+            let text = line.text(&self.level_texts, &self.mentor_texts);
+            if matches!(line, Narration::Level { show_text: true, .. }) {
+                self.cinematic_text.clone_from(&text);
+            }
+            self.push_system_message(MessageType::Info, text);
+        }
+    }
+
     /// `SystemMessageState.addMessageIcon`: сообщение в очередь HUD.
     fn push_system_message(&mut self, kind: MessageType, text: String) {
         let created_ms = self.start.elapsed().as_millis() as u64;
+        self.message_blink_started_ms = created_ms;
         log::info!("сообщение: {kind:?}: {text}");
         self.system_messages.push(SystemMessage {
             kind,
@@ -7547,7 +7603,9 @@ impl App {
         let (x, y) = (cursor.x as f32, cursor.y as f32);
         let inside =
             |[rx, ry, rw, rh]: [f32; 4]| x >= rx && x <= rx + rw && y >= ry && y <= ry + rh;
-        if self.message_box_close_rect().is_some_and(inside) {
+        if self.message_box.as_ref().is_some_and(|message| message.source.is_some())
+            && self.message_box_close_rect().is_some_and(inside)
+        {
             let source = self
                 .message_box
                 .as_ref()
@@ -7580,16 +7638,27 @@ impl App {
             to,
             transition,
             tick: 0.0,
+            cinematic_fallback: false,
         });
+    }
+
+    fn cancel_cinematic_pointer_drag(&mut self) {
+        self.tag_drag.cancel();
+        self.tagging = false;
+        self.minimap_drag = false;
+        self.middle_drag = false;
+        self.hud_state.pointer.pressed = false;
     }
 
     /// Старт свипа `EnginePath{path_id}` от AP (`doTransition`); без файла
     /// свипа — обычный pan на точку AP.
     fn start_camera_path(&mut self, path_id: u16, position: [f32; 2]) {
+        self.cancel_cinematic_pointer_drag();
         let points = self.load_engine_path(path_id, position);
         if points.len() >= 2 {
+            let rail = crate::cinematic_rail::Rail::new(points.iter().map(|p| p.eye).collect());
             self.trigger_camera = Some(TriggerCameraAnim::Path {
-                points,
+                rail, points,
                 elapsed: 0.0,
                 stored: self.camera.clone(),
             });
@@ -7597,6 +7666,9 @@ impl App {
         } else {
             log::warn!("триггер: свип EnginePath{path_id} недоступен — pan на AP");
             self.start_pan(position, true);
+            if let Some(TriggerCameraAnim::Pan { cinematic_fallback, .. }) = &mut self.trigger_camera {
+                *cinematic_fallback = true;
+            }
         }
     }
 
@@ -7626,18 +7698,15 @@ impl App {
         let Ok(kcs) = KcsFile::parse(&data) else {
             return Vec::new();
         };
-        // `ActionPointToVector3f`: центр AP с y = 0.
-        let start_location = [start[0], 0.0, start[1]];
         let mut scratch = self.camera.clone();
         kcs.entries
             .iter()
             .map(|entry| {
-                scratch.apply_sweep_entry(entry, start_location);
+                scratch.apply_game_sweep_entry(entry, start);
                 CameraPathPoint {
                     eye: scratch.eye,
-                    left: scratch.left,
-                    dir: scratch.dir,
-                    lens: scratch.lens,
+                    rotation: crate::player_camera::Quat::from_axes(scratch.left, scratch.up, scratch.dir),
+                    fov: entry.lens,
                 }
             })
             .collect()
@@ -7648,19 +7717,8 @@ impl App {
         let Some(anim) = self.trigger_camera.take() else {
             return;
         };
-        let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| {
-            [
-                a[0] + (b[0] - a[0]) * t,
-                a[1] + (b[1] - a[1]) * t,
-                a[2] + (b[2] - a[2]) * t,
-            ]
-        };
-        let normalize3 = |v: [f32; 3]| {
-            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-            if len > 0.0 { [v[0] / len, v[1] / len, v[2] / len] } else { v }
-        };
         match anim {
-            TriggerCameraAnim::Pan { from, to, mut tick, transition } => {
+            TriggerCameraAnim::Pan { from, to, mut tick, transition, cinematic_fallback } => {
                 // `zoomToPosition(position, animate)`: с анимацией —
                 // линейный переход `PlayerCameraControl` (скорость 1.5),
                 // без неё `setCameraLookAt` сразу ставит точку взгляда.
@@ -7675,7 +7733,9 @@ impl App {
                     from[1] + (to[1] - from[1]) * t,
                 ]);
                 if tick < 1.0 {
-                    self.trigger_camera = Some(TriggerCameraAnim::Pan { from, to, tick, transition });
+                    self.trigger_camera = Some(TriggerCameraAnim::Pan { from, to, tick, transition, cinematic_fallback });
+                } else if cinematic_fallback {
+                    self.widescreen = false;
                 }
             }
             TriggerCameraAnim::Rotate {
@@ -7697,7 +7757,7 @@ impl App {
                 }
             }
             TriggerCameraAnim::Path {
-                points,
+                rail, points,
                 mut elapsed,
                 stored,
             } => {
@@ -7709,32 +7769,17 @@ impl App {
                     self.camera = stored;
                     self.widescreen = false;
                 } else {
-                    let eyes: Vec<[f32; 3]> = points.iter().map(|p| p.eye).collect();
-                    let (eye, index, fraction) =
-                        camera_path_point(&eyes, elapsed, TRIGGER_PATH_FPS);
+                    let (eye, index, t) = rail.sample(elapsed, duration);
                     let a = points[index];
-                    let b = points[(index + 1).min(points.len() - 1)];
-                    let dir = normalize3(lerp3(a.dir, b.dir, fraction));
-                    let mut left = normalize3(lerp3(a.left, b.left, fraction));
-                    // Переортонормировать: left ┴ dir, up = dir × left.
-                    let dot = left[0] * dir[0] + left[1] * dir[1] + left[2] * dir[2];
-                    left = normalize3([
-                        left[0] - dir[0] * dot,
-                        left[1] - dir[1] * dot,
-                        left[2] - dir[2] * dot,
-                    ]);
-                    let up = [
-                        dir[1] * left[2] - dir[2] * left[1],
-                        dir[2] * left[0] - dir[0] * left[2],
-                        dir[0] * left[1] - dir[1] * left[0],
-                    ];
+                    let b = points[index + 1];
+                    let [left, up, dir] = a.rotation.slerp(b.rotation, t).axes();
                     self.camera.eye = eye;
                     self.camera.dir = dir;
                     self.camera.left = left;
                     self.camera.up = up;
-                    self.camera.lens = a.lens + (b.lens - a.lens) * fraction;
+                    self.camera.set_sweep_fov(a.fov + (b.fov - a.fov) * t);
                     self.trigger_camera = Some(TriggerCameraAnim::Path {
-                        points,
+                        rail, points,
                         elapsed,
                         stored,
                     });
@@ -7766,15 +7811,11 @@ impl App {
             return;
         };
         let bright = ((self.flash_blink_time / FLASH_BLINK_TIME) as u64).is_multiple_of(2);
-        if bright && !self.flashing_buttons.is_empty() {
-            let keys: Vec<String> = self.flashing_buttons.keys().cloned().collect();
-            for key in &keys {
-                if let Some(rect) = flash_overlay_rect(commands, key) {
-                    commands.push(ok_ui::DrawCommand {
-                        rect,
-                        kind: ok_ui::DrawKind::Solid { color: 0x80FF_D700 },
-                    });
-                }
+        if bright && !self.widescreen {
+            if let Some(assets) = &self.hud_assets {
+                commands.extend(self.flashing_buttons.keys().filter_map(|&target| {
+                    assets.flash_command(&self.hud_state, target)
+                }));
             }
         }
         if self.widescreen {
@@ -7802,23 +7843,23 @@ impl App {
     /// `speechText` cinematic-экрана.
     fn push_message_commands(&mut self, commands: &mut Vec<ok_ui::DrawCommand>) {
         // Иконки: не прочитанные мигают кадром 02 (`onActive`), иначе 00.
-        let hovered = self.cursor.map(|cursor| [cursor.x as f32, cursor.y as f32]);
-        let blink = ((self.flash_blink_time * 2.0) as u64).is_multiple_of(2);
+        let pointer = HudPointer {
+            position: self.cursor.filter(|_| !self.hud_state.options_visible
+                && !self.hud_state.console_visible && self.possession_view.is_none())
+                .map(|cursor| [cursor.x as f32, cursor.y as f32]),
+            pressed: self.hud_state.pointer.pressed,
+        };
+        let message_cover = if self.hud_state.message_box_visible { self.message_box_rect() } else { None };
+        let pulse_ms = (self.start.elapsed().as_millis() as u64)
+            .saturating_sub(self.message_blink_started_ms);
         let icons = self.system_message_icons();
         for (index, message) in self.system_messages.iter().enumerate() {
             let Some(rect) = icons.get(index).copied() else {
                 break;
             };
-            let over = hovered.is_some_and(|[x, y]| {
-                x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
-            });
-            let frame = if over {
-                1
-            } else if message.unread && blink {
-                2
-            } else {
-                0
-            };
+            let over = pointer.over(rect)
+                && !message_cover.is_some_and(|cover| pointer.over(cover));
+            let frame = message.icon_frame(over, pulse_ms);
             commands.push(ok_ui::DrawCommand {
                 rect,
                 kind: ok_ui::DrawKind::Image {
@@ -7855,20 +7896,22 @@ impl App {
                         valign: ok_ui::VAlign::Top,
                     },
                 });
-                // Кнопки `#buttonPanel`: TICK (закрыть) и EXIT (удалить).
-                let over = |rect: [f32; 4]| {
-                    hovered.is_some_and(|[cx, cy]| {
-                        cx >= rect[0]
-                            && cx <= rect[0] + rect[2]
-                            && cy >= rect[1]
-                            && cy <= rect[1] + rect[3]
-                    })
-                };
-                for (rect, label) in [(tick, "OK"), (close, "X")] {
+                // MessageBoxControl creates mt-tick / mt-exit with the
+                // normal/hover/pressed frames 00/01/02 in MyControls.xml.
+                for (rect, button, label) in [(tick, "tick", "OK"), (close, "exit", "X")] {
+                    if button == "exit" && self.message_box.as_ref().is_some_and(|b| b.source.is_none()) {
+                        continue;
+                    }
+                    let texture = format!("Textures/GUI/Tabs/Messages/mt-{button}-{:02}.png",
+                        pointer.button_frame(rect));
+                    if self.textures.as_ref().is_some_and(|textures| textures.has(&texture)) {
+                        commands.push(hud_image(rect, texture));
+                        continue;
+                    }
                     commands.push(ok_ui::DrawCommand {
                         rect,
                         kind: ok_ui::DrawKind::Solid {
-                            color: if over(rect) { 0xFF55_5555 } else { 0xFF33_3333 },
+                            color: if pointer.over(rect) { 0xFF55_5555 } else { 0xFF33_3333 },
                         },
                     });
                     commands.push(ok_ui::DrawCommand {
@@ -8102,6 +8145,59 @@ struct PauseSliderLayout {
     checkbox: Option<[f32; 4]>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PauseControl {
+    AudioOutput,
+    Graphics(&'static str),
+    Checkbox(usize),
+    Slider(usize, f32),
+    Item(PauseMenuAction),
+}
+
+fn pause_output_rect(width: f32) -> [f32; 4] {
+    [20.0, 260.0, width / 2.0 - 30.0, 30.0]
+}
+
+fn pause_graphics_rect(width: f32, index: usize) -> [f32; 4] {
+    [20.0, 110.0 + index as f32 * 36.0, width / 2.0 - 30.0, 30.0]
+}
+
+fn pause_control_at(
+    page: PauseMenuPage,
+    width: f32,
+    point: [f32; 2],
+    sliders: impl IntoIterator<Item = PauseSliderLayout>,
+    items: impl IntoIterator<Item = (PauseMenuItem, [f32; 4])>,
+) -> Option<PauseControl> {
+    let pointer = HudPointer { position: Some(point), pressed: false };
+    if page == PauseMenuPage::Sound && pointer.over(pause_output_rect(width)) {
+        return Some(PauseControl::AudioOutput);
+    }
+    if page == PauseMenuPage::Graphics {
+        for (index, id) in crate::menu::DisplaySettings::CONTROLS.iter().enumerate() {
+            if pointer.over(pause_graphics_rect(width, index)) {
+                return Some(PauseControl::Graphics(id));
+            }
+        }
+    }
+    for layout in sliders {
+        if layout.checkbox.is_some_and(|rect| pointer.over(rect)) {
+            return Some(PauseControl::Checkbox(layout.index));
+        }
+        let [x, y, w, h] = layout.track;
+        if pointer.over([x, y - 6.0, w, h + 12.0]) {
+            return Some(PauseControl::Slider(layout.index, ((point[0] - x) / w).clamp(0.0, 1.0)));
+        }
+    }
+    items.into_iter().find_map(|(item, rect)| {
+        pointer.over(rect).then_some(PauseControl::Item(item.action))
+    })
+}
+
+fn pause_cursor_kind(over_control: bool) -> CursorKind {
+    if over_control { CursorKind::Pointer } else { CursorKind::Idle }
+}
+
 #[cfg(windows)]
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -8151,6 +8247,7 @@ impl ApplicationHandler for App {
                 self.init_hud_assets();
                 // Порт `TextTable.getLevelDictFile` + STR-бандл уровня: тексты
                 // сообщений и субтитров `${level.N}`.
+                self.mentor_texts = LevelTexts::load(&self.dk2_root, Some("Speech"));
                 self.level_texts = LevelTexts::load(
                     &self.dk2_root,
                     self.kwd
@@ -8277,11 +8374,10 @@ impl ApplicationHandler for App {
                     return;
                 }
                 self.camera.constrain_map_view(self.renderer.as_ref().map(d3d9::Renderer::aspect));
-                self.sync_renderer_flash_tiles();
                 write_load_progress(progress_path.as_deref(), 90);
                 // Только представленный кадр мира доказывает, что игра готова.
                 // Не оставляем меню скрытым, если не создался VB или отказал Present.
-                if let Err(error) = self.draw_world_frame(None, None, None) {
+                if let Err(error) = self.draw_world_frame(None, None, None, None) {
                     self.fail_startup(event_loop, format!(
                         "Не удалось вывести первый кадр уровня Direct3D 9: {error}\nПроверьте драйвер или попробуйте оконный режим."
                     ));
@@ -8370,6 +8466,24 @@ impl ApplicationHandler for App {
                         }
                         return;
                     }
+                    // Space skips authored sweeps, not ordinary pans or
+                    // the possession attack handled below.
+                    if event.physical_key == PhysicalKey::Code(KeyCode::Space)
+                        && !event.repeat
+                        && !self.hud_state.options_visible
+                        && skip_trigger_cinematic(
+                            &mut self.trigger_camera, &mut self.camera, &mut self.widescreen,
+                        )
+                    {
+                        if let Some(simulation) = &mut self.simulation {
+                            simulation.transition_end();
+                        }
+                        self.pressed.remove(&event.physical_key);
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                        return;
+                    }
                     // Читы фразами (`CheatState`): режим включается
                     // Ctrl+Alt+C, дальше символы копятся до точной фразы.
                     let ctrl = self.pressed.contains(&PhysicalKey::Code(KeyCode::ControlLeft))
@@ -8443,7 +8557,7 @@ impl ApplicationHandler for App {
                         // не закрывает приложение (`Main.java:428`).
                         // Меню паузы открыто/закрыто той же клавишей
                         // (`PlayerState.onPauseKey` -> `screen.pauseMenu()`).
-                        PhysicalKey::Code(KeyCode::Escape) => {
+                        PhysicalKey::Code(KeyCode::Escape) if !event.repeat => {
                             if self.hud_state.options_visible {
                                 self.resume_from_pause_menu();
                             } else {
@@ -8583,6 +8697,10 @@ impl ApplicationHandler for App {
                     self.pause_menu_drag_slider(position.x as f32);
                 }
             }
+            // Do not deliver invisible hand clicks to the dungeon or the hidden HUD.
+            // End-of-game controls keep their own priority. Space is handled in KeyInput.
+            WindowEvent::MouseInput { .. } if self.end_game.is_none()
+                && cinematic_blocks_hand(self.widescreen, self.trigger_camera.as_ref()) => {}
             WindowEvent::MouseInput {
                 button: MouseButton::Middle,
                 state,
@@ -8591,6 +8709,8 @@ impl ApplicationHandler for App {
             WindowEvent::CursorLeft { .. } => self.cursor = None,
             WindowEvent::Focused(focused) => {
                 if !focused {
+                    self.hud_state.pointer.pressed = false;
+                    self.cursor = None;
                     self.tag_drag.cancel();
                     self.minimap_drag = false;
                     self.pressed.clear();
@@ -8613,6 +8733,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseInput { .. } if self.end_game.is_some() => {}
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
+                self.hud_state.pointer.pressed = state == ElementState::Pressed;
                 if self.fullscreen_map.is_open() {
                     if state == ElementState::Released {
                         self.fullscreen_map_click(true);
@@ -9000,6 +9121,18 @@ impl App {
             }
         }
 
+        if let Some(definition) = self.kwd.objects.as_ref().and_then(|objects| objects.get(&STORED_GOLD_OBJECT_ID)) {
+            for pile in stored_gold_visuals(world, definition) {
+                let [x, y, z] = pile.position;
+                // The stored pile occupies its slab like a dropped object.
+                let min = [x - 0.5, y, z - 0.5];
+                let max = [x + 0.5, y + 0.7, z + 0.5];
+                if let Some(t) = ray_aabb(origin, direction, min, max) {
+                    consider(t, HoverTarget::StoredGold { room: pile.room_index, tile: pile.tile });
+                }
+            }
+        }
+
         for door in world.doors() {
             let (x, y) = door.point;
             // В тумане сущность не наводится: её spatial не попадает в
@@ -9088,33 +9221,8 @@ impl App {
                             definition.flags & creature_flag::CAN_BE_PICKED_UP != 0
                         })
             }),
-            HoverTarget::Object(id) => world.object(id).is_some_and(|object| {
-                let definition = self
-                    .kwd
-                    .objects
-                    .as_ref()
-                    .and_then(|objects| objects.get(&object.object_id));
-                let uppable = definition.is_some_and(|definition| {
-                    definition.flags & object_flag::CAN_BE_PICKED_UP != 0
-                });
-                if !uppable {
-                    return false;
-                }
-                // Золото/SPECIAL/нейтральное — только со своей земли.
-                let special = matches!(
-                    object.library_item,
-                    Some(ok_game::world::library::LibraryItem::Special)
-                );
-                let restricted = object.loose_gold.is_some()
-                    || special
-                    || object.owner_id == ok_game::world::NEUTRAL_PLAYER_ID;
-                if !restricted {
-                    return true;
-                }
-                ok_game::movement::position_tile([object.position[0], object.position[2]])
-                    .and_then(|(x, y)| world.tile(x, y))
-                    .is_some_and(|tile| tile.owner_id == LOCAL_PLAYER)
-            }),
+            HoverTarget::Object(id) => world.hand_object_view_pickable(LOCAL_PLAYER, id),
+            HoverTarget::StoredGold { room, tile } => world.is_stored_gold_pickable(LOCAL_PLAYER, room, tile),
             HoverTarget::Door(_) | HoverTarget::Trap(_) => false,
         }
     }
@@ -9140,6 +9248,7 @@ impl App {
                             definition.flags & object_flag::CAN_BE_SLAPPED != 0
                         })
             }),
+            HoverTarget::StoredGold { .. } => false,
             HoverTarget::Door(id) => world
                 .door(id)
                 .is_some_and(|door| door.owner_id == LOCAL_PLAYER),
@@ -9152,21 +9261,17 @@ impl App {
 
     /// ЛКМ: поднять наведённую сущность. Шлёпок по существу — только
     /// ПКМ (`PlayerInteractionState`: ЛКМ-`interact` у существа —
-    /// view-операция без серверного шлёпка), поэтому ветка
-    /// `isInteractable` для ЛКМ здесь — no-op.
+    /// view-операция без серверного шлёпка); `isInteractable` поглощает
+    /// клик, но не запускает серверное действие или выделение.
     fn pickup_or_interact_hovered(&mut self, target: HoverTarget) -> bool {
-        if self.target_is_pickable(target) {
-            if self.hand_is_full() {
-                // Java `pickupObject` при полной руке возвращает false и не
-                // переходит к `interact`.
-                return false;
+        match left_hand_action(self.target_is_pickable(target), self.hand_is_full(), self.target_is_interactable(target)) {
+            LeftHandAction::Pickup => {
+                let _ = self.pickup_hovered(target);
+                true // the Java client consumed the click even if the world rejected it
             }
-            // Java входит в ветку pickup и не начинает выделение, даже если
-            // мир отклонил подъём.
-            let _ = self.pickup_hovered(target);
-            return true;
+            LeftHandAction::ConsumeView => true, // EntityViewControl.interact is a no-op, not a slap/door toggle
+            LeftHandAction::StartSelection => false,
         }
-        false
     }
 
     /// Максимум руки: `PlayerHandControl(maxQueueSize)`, где размер —
@@ -9201,6 +9306,8 @@ impl App {
                 }
                 world.take_hand_object_by_id(LOCAL_PLAYER, id).map(HandItem::Object)
             }
+            HoverTarget::StoredGold { room, tile } => world.take_stored_gold_for_hand(LOCAL_PLAYER, room, tile)
+                .map(HandItem::Object),
             HoverTarget::Door(_) | HoverTarget::Trap(_) => None,
         });
         if picked {
@@ -9348,7 +9455,9 @@ impl App {
                         }
                     }
                 }
-                self.tag_mouse_button(state);
+                if hand_selection_visible(self.interaction_kind, !self.hand.is_empty(), pointed.taggable, self.tag_drag.start().is_some()) {
+                    self.tag_mouse_button(state);
+                }
             }
             ElementState::Released => {
                 // `onLeftMouseButtonEvent`: выделение завершается, только
@@ -9604,35 +9713,17 @@ impl App {
     fn cast_selected_keeper_spell(&mut self) {
         let spell_id = i16::try_from(self.interaction_item).unwrap_or(0);
         let Some(pick) = self.pointed_pick() else { return };
-        let target = match self.hovered_entity() {
-            Some(HoverTarget::Creature(id)) => {
-                let Some(world) = self.world.as_ref() else { return };
-                let Some(creature) = world.creature(id) else { return };
-                let def = self
-                    .kwd
-                    .creatures
-                    .as_ref()
-                    .and_then(|defs| defs.get(&creature.creature_id));
-                ok_game::world::KeeperSpellTarget {
-                    creature: true,
-                    owner_id: Some(i16::from(creature.control_id())),
-                    chicken: creature.ai_state() == Some(ok_game::world::AiState::Chicken),
-                    horny: def.is_some_and(|def| {
-                        def.has_flag(ok_assets::kwd::creatures::creature_flag::IS_HORNY)
-                    }),
-                    tile: ok_game::movement::position_tile([creature.position()[0], creature.position()[2]]),
-                    creature_id: Some(id),
-                }
-            }
-            _ => ok_game::world::KeeperSpellTarget::NONE,
-        };
-        // `SelectionHandler.getActualPointedPosition`: плоские [x, z].
+        let Some((tile, target)) = self.spell_cursor_target() else { return };
         let position = pick.position;
-        let now = self
-            .world
-            .as_ref()
-            .map_or(0.0, |world| world.game_time());
         if let Some(world) = &mut self.world {
+            // Same preflight as the icon, then the world validates the
+            // creature's actual tile independently before spending mana.
+            if !world.keeper_spell_cursor(&self.kwd, LOCAL_PLAYER, spell_id, tile, target)
+                .is_some_and(|info| info.castable)
+            {
+                return;
+            }
+            let now = world.game_time();
             world.cast_keeper_spell_at_position(
                 &self.kwd,
                 LOCAL_PLAYER,
@@ -9740,7 +9831,7 @@ impl App {
         feedback.selection_color()
     }
 
-    /// Тайл пригоден для сброса из руки: в пределах карты и не твёрдый.
+    /// Java getDropColor: evaluate the actual top item, not only the terrain.
     fn drop_target_valid(&self, point: TileIndex) -> bool {
         let Some(world) = self.world.as_ref() else {
             return false;
@@ -9748,10 +9839,11 @@ impl App {
         let Some((x, y)) = map_point(world, point) else {
             return false;
         };
-        world
-            .tile(x, y)
-            .and_then(|tile| world.terrain(&self.kwd, tile))
-            .is_some_and(|terrain| !terrain.has_flag(terrain_flag::SOLID))
+        match self.hand.top() {
+            Some(HandItem::Creature(id)) => world.hand_creature_drop_valid(*id, (x, y), LOCAL_PLAYER),
+            Some(HandItem::Object(object)) => world.hand_object_drop_valid(object, (x, y), LOCAL_PLAYER),
+            None => false,
+        }
     }
 
     fn tag_outline(&self) -> Option<TileRect> {
@@ -10010,6 +10102,11 @@ impl App {
         let scripted = self.trigger_camera.is_some() || self.widescreen;
         self.update_trigger_camera(dt);
         self.update_flash_buttons(dt);
+        if !paused && self.static_scene.as_ref().is_some_and(|scene| {
+            scene.batches.iter().any(|batch| batch.flash_phase.is_some())
+        }) {
+            self.tile_flash_time = (self.tile_flash_time + dt) % (2.0 * FLASH_BLINK_TIME);
+        }
         // Вселение целиком заменяет камеру (`PossessionCameraState`), а
         // свип свипит сам (`Cinematic` отключает взаимодействие): пока
         // они активны, пользовательская камера молчит.
@@ -10130,6 +10227,19 @@ impl App {
         if let Some(world) = self.world.as_mut() {
             self.game_sounds
                 .update(world, &self.kwd, self.audio.as_ref(), now, &mut frame_events);
+        }
+        // Map event speech and scripted speech share a single FIFO. The message
+        // and cinematic caption are published by the successful-start callback.
+        if let Some(audio) = self.audio.as_ref() {
+            let enabled = self.menu_settings.voice_enabled;
+            for id in self.game_sounds.drain_mentor_speeches() {
+                let line = Narration::Mentor(id);
+                let exists = enabled && audio.category(ok_audio::archive::SPEECH_MENTOR).is_some();
+                self.narration.enqueue(line, enabled, exists);
+            }
+        }
+        if !paused {
+            self.update_narration();
         }
         self.spawn_room_action_effects(&frame_events);
         // `DiscoViewState`: музыка дискотек Казино и приглушение музыки
@@ -10284,10 +10394,10 @@ impl App {
             if let Some(size) = self.window.as_ref().map(|window| window.inner_size()) {
                 let (width, height) = (size.width.max(1) as f32, size.height.max(1) as f32);
                 let mut commands = self.hud_commands().unwrap_or_default();
-                // `setGeneralText(2901)`: текст из словаря уровня.
-                let text = self.level_texts.resolve("${level.2901}");
-                commands.extend(end_game_commands(result, &text, width, height));
-                self.render_frame(Some(commands), None, None, t);
+                // EndGameState.setCinematicText(2901) uses the common Text.str.
+                let text = self.main_texts.get(2901).unwrap_or_default();
+                commands.extend(end_game_commands(result, text, width, height));
+                self.render_frame(Some(commands), None, None, None);
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -10297,30 +10407,10 @@ impl App {
 
         if tiles_changed {
             self.static_scene = None;
-            // U21/R29: красный FLASH_OVERLAY поверх мигающих тайлов.
-            self.sync_renderer_flash_tiles();
         }
 
-        // Существа в руке следуют за точной точкой курсора
-        // (`getActualPointedPosition`), а не за центром тайла (U8).
         if let Some(world) = self.world.as_ref() {
             self.hand.retain_in_hand(world);
-        }
-        if self.hand.has_creature() {
-            if let Some(pick) = self.pointed_pick() {
-                let base = pick.position;
-                let items = &self.hand.items;
-                if let Some(world) = &mut self.world {
-                    for (index, item) in items.iter().enumerate() {
-                        if let HandItem::Creature(id) = item {
-                            // Верхний предмет руки — под курсором; нижние
-                            // сдвинуты, чтобы не оставлять их в мире.
-                            let offset = index as f32 * 0.02;
-                            world.carry_hand_creature_to(*id, [base[0] + offset, base[1]]);
-                        }
-                    }
-                }
-            }
         }
 
         // Анимации и существа перестраиваются каждый кадр, а такт логики
@@ -10328,8 +10418,6 @@ impl App {
         let phase_changed =
             self.static_phase != self.heart_construction.visibility_phase();
         if phase_changed || logic_advanced || tiles_changed
-            // Позицию существа в руке двигает курсор, а не логика.
-            || self.hand.has_creature()
             || self.effects.particle_count() > 0
             || self.effects.effect_count() > 0
             // Active cursor light follows camera/mouse. On disable, rebuild
@@ -10365,13 +10453,18 @@ impl App {
         }
         let pointed = self.pointed_cursor_state();
         // `isOnGui` в Java тоже даёт POINTER (`updateCursor:657-658`).
+        let cursor_on_gui = self.cursor_on_gui();
+        let spell_mode = self.interaction_kind == InteractionKind::Spell;
         let base_kind = cursor_kind(
             self.hand.top().map(HandItem::in_hand_cursor),
             pointed,
             self.tagging,
-            self.cursor_on_gui() || self.interaction_kind == InteractionKind::Spell,
+            cursor_on_gui || spell_mode,
         );
-        let kind = if self.fullscreen_map.is_open() {
+        let kind = if self.hud_state.options_visible {
+            pause_cursor_kind(self.pause_control_under_pointer().is_some()
+                || self.pause_slider_drag.is_some())
+        } else if self.fullscreen_map.is_open() {
             CursorKind::Idle
         } else {
             reaction.map_or(base_kind, |(kind, _)| kind)
@@ -10388,40 +10481,6 @@ impl App {
         } else {
             self.pointer_position().map(|p| [p.x, p.y])
         };
-        // R25: живая миникарта (`MinimapPanelState`): пересборка по throttle
-        // 0.15 с / грязным тайлам, заливка в TextureCache до сборки HUD.
-        self.update_live_minimap(dt, tiles_changed);
-        // Оригинальный HUD собираем до заимствования `cursors`/`deformer`:
-        // `hud_commands` берёт &mut self.
-        // Открытая полная карта заменяет HUD (Java: экран EMPTY); строится до
-        // заимствования `cursors` ниже.
-        let mut ui_hud = if self.fullscreen_map.is_open() {
-            Some(self.fullscreen_map_commands())
-        } else {
-            self.hud_commands()
-        };
-        // `CursorIcon` рисуется поверх HUD, рядом с рукой.
-        // `MapHoverHint` тумана и короткая подсказка `hint` у курсора.
-        let fog_hint = self.fog_hint_commands(dt);
-        let hint = self.hint_commands(dt);
-        if let (Some(commands), Some(window)) = (&mut ui_hud, &self.window) {
-            let size = window.inner_size();
-            commands.extend(self.cursor_icon_commands(size));
-            commands.extend(self.spell_icon_commands());
-            commands.extend(fog_hint);
-            commands.extend(hint);
-        }
-        self.apply_trigger_hud_overlays(&mut ui_hud);
-        // Меню паузы (`optionsMenu`) и консоль читов поверх HUD
-        // (Nifty-экраны в Java).
-        if let Some(commands) = &mut ui_hud {
-            let size = self.window.as_ref().map(|window| window.inner_size());
-            if let Some(size) = size {
-                let (width, height) = (size.width.max(1) as f32, size.height.max(1) as f32);
-                commands.extend(self.pause_menu_commands(width, height));
-                commands.extend(self.console_commands(width, height));
-            }
-        }
         // `Setting.USE_CURSORS`: свои курсоры DK2 из WAD; выключено —
         // обычный указатель системы (рисуем только встроенный POINTER).
         let cursor_kind = if self.settings_use_cursors {
@@ -10444,10 +10503,93 @@ impl App {
             _ => None,
         };
 
+        let hand_position = render_cursor_position.filter(|_| {
+            !self.fullscreen_map.is_open()
+                && !self.widescreen
+                && !self.hud_state.options_visible
+                && !self.console.is_open()
+                && hand_view::held_model_visible(
+                    self.settings_use_cursors,
+                    reaction.is_some(),
+                    cursor_on_gui,
+                    spell_mode,
+                    matches!(base_kind, CursorKind::HoldThing | CursorKind::HoldGold),
+                )
+        });
+        let hand_position = hand_position.map(|[x, y]| [x as f32, y as f32]);
+        let hand_overlay = self.held_item_overlay(hand_position);
+        let hand_icons = hand_position.zip(self.world.as_ref()).map_or_else(Vec::new, |(cursor, world)| {
+            hand_view::queue_icon_commands(cursor, self.hand.items.iter().map(|item| {
+                item.queue_icon(world, &self.kwd)
+            }))
+        });
+        // R25: живая миникарта (`MinimapPanelState`): пересборка по throttle
+        // 0.15 с / грязным тайлам, заливка в TextureCache до сборки HUD.
+        self.update_live_minimap(dt, tiles_changed);
+        // Оригинальный HUD собираем до заимствования `cursors`/`deformer`:
+        // `hud_commands` берёт &mut self.
+        // Открытая полная карта заменяет HUD (Java: экран EMPTY); строится до
+        // заимствования `cursors` ниже.
+        let mut ui_hud = if self.fullscreen_map.is_open() {
+            Some(self.fullscreen_map_commands())
+        } else {
+            self.hud_commands()
+        };
+        // Put transient labels clear of the cursor quad and tool artwork.
+        let (tool, spell, placement) = if let Some(window) = &self.window {
+            let size = window.inner_size();
+            let tool = self.cursor_icon_commands(size);
+            let spell = self.spell_icon_commands();
+            let placement = render_cursor_position.map(|[x, y]| {
+                let anchor = [x as f32, y as f32];
+                let bounds = cursor_image.as_ref().map_or(
+                    [anchor[0], anchor[1], 28.0, 28.0],
+                    |image| [
+                        anchor[0] - image.layout.hotspot_x as f32,
+                        anchor[1] - image.layout.hotspot_y as f32,
+                        image.layout.frame_width as f32,
+                        image.layout.frame_height as f32,
+                    ],
+                );
+                let mut placement = CursorHintPlacement {
+                    anchor, bounds, viewport: [size.width as f32, size.height as f32],
+                };
+                for command in tool.iter().chain(&spell).chain(&hand_icons) {
+                    placement.include(command.rect);
+                }
+                if let Some(overlay) = &hand_overlay {
+                    placement.include(overlay.screen_bounds());
+                }
+                placement
+            });
+            (tool, spell, placement)
+        } else {
+            (Vec::new(), Vec::new(), None)
+        };
+        let fog_hint = self.fog_hint_commands(dt, placement);
+        let hint = self.hint_commands(dt, placement);
+        if let Some(commands) = &mut ui_hud {
+            commands.extend(tool);
+            commands.extend(spell);
+            commands.extend(hand_icons);
+            commands.extend(fog_hint);
+            commands.extend(hint);
+        }
+        self.apply_trigger_hud_overlays(&mut ui_hud);
+        // Меню паузы (`optionsMenu`) и консоль читов поверх HUD
+        // (Nifty-экраны в Java).
+        if let Some(commands) = &mut ui_hud {
+            let size = self.window.as_ref().map(|window| window.inner_size());
+            if let Some(size) = size {
+                let (width, height) = (size.width.max(1) as f32, size.height.max(1) as f32);
+                commands.extend(self.pause_menu_commands(width, height));
+                commands.extend(self.console_commands(width, height));
+            }
+        }
         // U22: та же деформация, что и у вершин мира; сам рендер вынесен
         // в render_frame (тот же путь у кадра итога игры).
         let render_started = Instant::now();
-        self.render_frame(ui_hud, outline, cursor_draw, t);
+        self.render_frame(ui_hud, outline, cursor_draw, hand_overlay.as_ref());
         if let Some(r) = &self.renderer {
             // Автоскриншот (автономная проверка)
             if let Some((path, delay)) = &self.shot {
@@ -10496,6 +10638,39 @@ impl App {
         }
     }
 
+    fn held_item_overlay(&mut self, cursor: Option<[f32; 2]>) -> Option<HandOverlay> {
+        let key = match self.hand.top() {
+            Some(HandItem::Creature(id)) => HeldClip::Creature(*id),
+            Some(HandItem::Object(obj)) => HeldClip::Object {kind: obj.object_id, depth: self.hand.len()},
+            None => { self.hand_animation = None; return None; }
+        };
+        let now = Instant::now();
+        let started = match self.hand_animation {
+            Some((previous, start)) if previous == key => start,
+            _ => { self.hand_animation = Some((key, now)); now }
+        };
+        let cursor = cursor?;
+        let (resource, repeat, unique) = match key {
+            HeldClip::Creature(id) => {
+                let world = self.world.as_ref()?;
+                let model = HandViewModel::from_world(world, &self.kwd, id, cursor, LOCAL_PLAYER, 0)?;
+                if model.model.name.is_empty() || matches!(model.model.data, ArtResourceData::None) { return None; }
+                let def = self.kwd.creatures.as_ref()?.get(&world.creature(id)?.creature_id)?;
+                (model.model, model.repeat, def.has_flag(creature_flag::IS_UNIQUE))
+            }
+            HeldClip::Object {kind, ..} => {
+                // Java: ObjectViewControl.getInHandMesh, not its scene mesh.
+                // No original gold object has an in-hand mesh; HOLD_GOLD and
+                // the queue icon still render through their dedicated paths.
+                (hand_view::held_object_resource(&self.kwd, kind)?.clone(), true, false)
+            }
+        };
+        let mesh = creature_view::animated_resource_mesh(
+            &resource, started.elapsed().as_secs_f64(), repeat, self.meshes.as_mut()?, true,
+        )?;
+        HandOverlay::from_mesh(cursor, mesh, unique)
+    }
+
     /// Отрисовать кадр: сцена мира, контур выделения, рука-курсор и команды
     /// UI (`ui_hud`) поверх. Общий путь обычного кадра и кадра итога игры.
     fn render_frame(
@@ -10503,11 +10678,10 @@ impl App {
         ui_hud: Option<Vec<ok_ui::DrawCommand>>,
         outline: Option<SelectionOutline>,
         cursor_draw: Option<CursorDraw>,
-        t: f32,
+        hand: Option<&HandOverlay>,
     ) {
-        let _ = t;
         let render_started = Instant::now();
-        if let Err(error) = self.draw_world_frame(ui_hud, outline, cursor_draw) {
+        if let Err(error) = self.draw_world_frame(ui_hud, outline, cursor_draw, hand) {
             log::error!("render_frame: {error}");
         }
         self.prof_render += render_started.elapsed().as_secs_f64();
@@ -10518,6 +10692,7 @@ impl App {
         ui_hud: Option<Vec<ok_ui::DrawCommand>>,
         outline: Option<SelectionOutline>,
         cursor_draw: Option<CursorDraw>,
+        hand: Option<&HandOverlay>,
     ) -> Result<(), String> {
         // U22: та же деформация, что и у вершин мира.
         let deform = {
@@ -10536,6 +10711,7 @@ impl App {
             return Err("сцена уровня не содержит геометрии; проверьте файлы карты и Meshes.WAD".to_string());
         }
         r.set_hud_enabled(self.hud_assets.is_none() && !self.widescreen);
+        r.tile_flash_bright = self.tile_flash_time >= FLASH_BLINK_TIME;
         if !r.scene_uploaded {
             r.upload_scene(scene)?;
         }
@@ -10556,6 +10732,7 @@ impl App {
                 commands,
                 &assets.fonts,
                 ui_textures,
+                hand,
             )
         } else {
             r.render_frame_deformed(
@@ -10567,6 +10744,7 @@ impl App {
                 &deform,
                 render_cursor_position,
                 cursor_draw,
+                hand,
             )
         }
     }
@@ -10656,10 +10834,90 @@ fn hover_target_tile(world: &ok_game::World, target: HoverTarget) -> Option<Tile
         HoverTarget::Object(id) => world.object(id).and_then(|object| {
             ok_game::movement::position_tile([object.position[0], object.position[2]])
         }),
+        HoverTarget::StoredGold { tile, .. } => Some(tile),
         HoverTarget::Door(id) => world.door(id).map(|door| door.point),
         HoverTarget::Trap(index) => world.traps().get(index).and_then(|trap| trap.point),
     }?;
     Some((i32::from(point.0), i32::from(point.1)))
+}
+
+#[derive(Clone, Copy)]
+struct CursorHintPlacement {
+    anchor: [f32; 2],
+    bounds: [f32; 4],
+    viewport: [f32; 2],
+}
+
+impl CursorHintPlacement {
+    fn include(&mut self, [x, y, width, height]: [f32; 4]) {
+        let [left, top, w, h] = self.bounds;
+        let min_x = left.min(x);
+        let min_y = top.min(y);
+        self.bounds = [
+            min_x, min_y, (left + w).max(x + width) - min_x,
+            (top + h).max(y + height) - min_y,
+        ];
+    }
+
+    fn label_rect(self, width: f32, height: f32) -> Option<[f32; 4]> {
+        const EDGE: f32 = 4.0;
+        const GAP: f32 = 6.0;
+        let [vw, vh] = self.viewport;
+        let [left, top, w, h] = self.bounds;
+        let width = width.min(vw - 2.0 * EDGE);
+        if width <= 0.0 || height > vh - 2.0 * EDGE {
+            return None;
+        }
+        let x = (self.anchor[0] + 12.0).clamp(EDGE, vw - width - EDGE);
+        let y = (self.anchor[1] - height * 0.5).clamp(EDGE, vh - height - EDGE);
+        let above = top - height - GAP;
+        let below = top + h + GAP;
+        let left_of = left - width - GAP;
+        let right_of = left + w + GAP;
+        if above >= EDGE && above + height <= vh - EDGE {
+            Some([x, above, width, height])
+        } else if below >= EDGE && below + height <= vh - EDGE {
+            Some([x, below, width, height])
+        } else if right_of >= EDGE && right_of + width <= vw - EDGE {
+            Some([right_of, y, width, height])
+        } else if left_of >= EDGE && left_of + width <= vw - EDGE {
+            Some([left_of, y, width, height])
+        } else {
+            None
+        }
+    }
+}
+
+fn cursor_hint_draw(
+    placement: CursorHintPlacement, value: &str, max_width: f32, color: u32,
+) -> Vec<ok_ui::DrawCommand> {
+    const GLYPH_BUDGET: f32 = 9.0;
+    let count = value.chars().count();
+    if count == 0 {
+        return Vec::new();
+    }
+    let Some(rect) = placement.label_rect((count as f32 * GLYPH_BUDGET + 10.0).min(max_width), 20.0)
+    else {
+        return Vec::new();
+    };
+    let capacity = ((rect[2] - 10.0) / GLYPH_BUDGET).max(0.0) as usize;
+    let text = if count <= capacity {
+        value.to_owned()
+    } else if capacity > 3 {
+        value.chars().take(capacity - 3).chain("...".chars()).collect()
+    } else {
+        return Vec::new();
+    };
+    vec![
+        ok_ui::DrawCommand { rect, kind: ok_ui::DrawKind::Solid { color: 0xD018_0F08 } },
+        ok_ui::DrawCommand {
+            rect: [rect[0] + 5.0, rect[1] + 2.0, rect[2] - 10.0, rect[3] - 4.0],
+            kind: ok_ui::DrawKind::Text {
+                text, font: "Ingame10".into(), size: 10, color,
+                halign: ok_ui::HAlign::Left, valign: ok_ui::VAlign::Center,
+            },
+        },
+    ]
 }
 
 /// Состояние тайла под указателем, доступное в порте.
@@ -10782,6 +11040,7 @@ pub fn run(
         hand: Hand::default(),
         middle_drag: false,
         reaction: None,
+        hand_animation: None,
         start: Instant::now(),
         shot_taken: false,
         last_frame: Instant::now(),
@@ -10824,10 +11083,14 @@ pub fn run(
         widescreen: false,
         flashing_buttons: HashMap::new(),
         flash_blink_time: 0.0,
+        tile_flash_time: 0.0,
+        message_blink_started_ms: 0,
         possession_view: None,
         possession_target: None,
         possession_last_position: [0.0, 0.0],
         level_texts: LevelTexts::default(),
+        mentor_texts: LevelTexts::default(),
+        narration: NarrationQueue::default(),
         objectives: Vec::new(),
         main_texts: MainTexts::new(HashMap::new()),
         hovered_hint: false,
@@ -10870,6 +11133,68 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cursor_hints_stay_on_screen_without_overlapping_hand_or_tool() {
+        for position in [[3.0, 3.0], [1022.0, 4.0], [4.0, 765.0],
+            [1021.0, 767.0], [510.0, 384.0]]
+        {
+            let mut placement = CursorHintPlacement {
+                anchor: position, bounds: [position[0] - 10.0, position[1] - 14.0, 96.0, 64.0],
+                viewport: [1024.0, 768.0],
+            };
+            placement.include([position[0] + 90.0, position[1], 32.0, 32.0]);
+            let commands = cursor_hint_draw(placement, "Туман войны", 250.0, 0xFFFF_FFFF);
+            assert_eq!(commands.len(), 2);
+            let [x, y, w, h] = commands[0].rect;
+            let [cx, cy, cw, ch] = placement.bounds;
+            assert!(x >= 0.0 && y >= 0.0 && x + w <= 1024.0 && y + h <= 768.0);
+            assert!(x + w <= cx || cx + cw <= x || y + h <= cy || cy + ch <= y);
+        }
+    }
+
+    #[test]
+    fn skipping_scripted_camera_restores_pose_and_hides_cinematic_bars() {
+        let mut camera = PlayerCamera::new(CameraPreset::default(), [61.0, 61.0]);
+        camera.set_look_at([20.0, 20.0]);
+        let restored = camera.clone();
+        let mut active = Some(TriggerCameraAnim::Path {
+            rail: Default::default(), points: Vec::new(), elapsed: 0.5, stored: restored.clone(),
+        });
+        let mut widescreen = true;
+        camera.set_look_at([30.0, 30.0]);
+        assert_ne!(camera.eye, restored.eye);
+        assert!(skip_trigger_cinematic(&mut active, &mut camera, &mut widescreen));
+        assert!(active.is_none());
+        assert!(!widescreen);
+        assert_eq!(camera.eye, restored.eye);
+        assert_eq!(camera.dir, restored.dir);
+        assert_eq!(camera.fov(), restored.fov());
+        assert!(!skip_trigger_cinematic(&mut active, &mut camera, &mut widescreen));
+    }
+
+    #[test]
+    fn space_skips_missing_path_fallback_but_leaves_ordinary_pan_intact() {
+        let mut camera = PlayerCamera::new(CameraPreset::default(), [61.0, 61.0]);
+        let mut widescreen = false;
+        let from = camera.look_at_point();
+        let to = [20.0, 20.0];
+        let pan = |cinematic_fallback| TriggerCameraAnim::Pan {
+            from, to, tick: 0.0, transition: true, cinematic_fallback,
+        };
+        let mut active = Some(pan(false));
+        let eye = camera.eye;
+        assert!(!skip_trigger_cinematic(&mut active, &mut camera, &mut widescreen));
+        assert!(matches!(active, Some(TriggerCameraAnim::Pan { cinematic_fallback: false, .. })));
+        assert_eq!(camera.eye, eye);
+        active = Some(pan(true));
+        widescreen = true;
+        assert!(skip_trigger_cinematic(&mut active, &mut camera, &mut widescreen));
+        assert!(active.is_none());
+        assert!(!widescreen);
+        let actual = camera.look_at_point();
+        assert!(actual.iter().zip(to).all(|(a, b)| (a - b).abs() < 1e-4));
+    }
+
     #[test]
     fn animated_effect_stops_at_first_missing_texture() {
         let cache = super::TextureCache::empty();
@@ -10940,6 +11265,104 @@ mod tests {
     fn claim_scan_gamma_only_dims_green_and_blue_channels() {
         assert_eq!(claim_scan_light_color([200, 80, 35], true), [200.0 / 255.0, 32.0 / 255.0, 14.0 / 255.0]);
         assert_eq!(claim_scan_light_color([200, 80, 35], false), [200.0 / 255.0, 80.0 / 255.0, 35.0 / 255.0]);
+    }
+
+    #[test]
+    fn stored_gold_meshes_follow_deposits_in_the_heart_and_treasury() {
+        use ok_assets::kwd::catalog::{Room, TileConstruction};
+        use ok_assets::kwd::terrain::Terrain;
+        use ok_assets::kwd::variables::MiscVariable;
+        use ok_assets::kwd::{BridgeTerrainType, GameMap, LevelInfo, Tile};
+
+        const GROUND: u8 = 1;
+        const HEART: u8 = 5;
+        const TREASURY: u8 = 7;
+        let terrain = |terrain_id, flags| Terrain {
+            terrain_id,
+            flags,
+            ..Terrain::default()
+        };
+        let heart = Room {
+            room_id: 5, terrain_id: HEART, name: "Dungeon Heart".into(),
+            tile_construction: TileConstruction::FiveByFiveRotated,
+            ..Room::default()
+        };
+        let treasury = Room {
+            room_id: 1, terrain_id: TREASURY, name: "Treasury".into(),
+            tile_construction: TileConstruction::Normal,
+            ..Room::default()
+        };
+        let mut kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: 10,
+                height: 7,
+                tiles: (0..7).flat_map(|y| (0..10).map(move |x| Tile {
+                    terrain_id: if (1..=5).contains(&x) && (1..=5).contains(&y) {
+                        HEART
+                    } else if (7..=8).contains(&x) && y == 3 {
+                        TREASURY
+                    } else {
+                        GROUND
+                    },
+                    player_id: LOCAL_PLAYER,
+                    bridge: BridgeTerrainType::None,
+                    unknown: 0,
+                })).collect(),
+            }),
+            terrain_tiles: Some([
+                (GROUND, terrain(GROUND, terrain_flag::OWNABLE)),
+                (HEART, terrain(HEART, terrain_flag::OWNABLE | terrain_flag::ROOM)),
+                (TREASURY, terrain(TREASURY, terrain_flag::OWNABLE | terrain_flag::ROOM)),
+            ].into()),
+            rooms: Some([(5, heart.clone()), (1, treasury.clone())].into()),
+            rooms_by_terrain_id: Some([(HEART, heart), (TREASURY, treasury)].into()),
+            ..KwdFile::default()
+        };
+        for (variable, value) in [
+            (MiscType::MaxGoldPerDungeonHeartTile, 300.0),
+            (MiscType::MaxGoldPerTreasuryTile, 1200.0),
+        ] {
+            let variable_id = variable.value();
+            kwd.vars.variables.insert(variable_id, MiscVariable {
+                variable_id, value, ..MiscVariable::default()
+            });
+        }
+        let art = |name: &str| ArtResource {
+            name: name.into(), flags: 0, type_raw: 0, r#type: None,
+            sometimes_one: 0, start_af: None, end_af: None, unknown_n: None,
+            data: ArtResourceData::None,
+        };
+        let definition = GameObject {
+            object_id: STORED_GOLD_OBJECT_ID,
+            flags: object_flag::OBJECT_TYPE_GOLD,
+            mesh_resource: Some(art("full")),
+            additional_resources: vec![art("small"), art("medium")],
+            ..GameObject::default()
+        };
+        let mut world = ok_game::World::new(&kwd, &[LOCAL_PLAYER]).unwrap();
+        assert_eq!(stored_gold_visuals(&world, &definition).count(), 0);
+        assert_eq!(world.add_gold(&kwd, LOCAL_PLAYER, Some((1, 1)), 99), 0);
+        assert_eq!(world.add_gold(&kwd, LOCAL_PLAYER, Some((7, 3)), 300), 0);
+
+        let visuals: Vec<_> = stored_gold_visuals(&world, &definition).collect();
+        assert_eq!(visuals.len(), 2);
+        let heart = visuals.iter().find(|pile| pile.position == [1.0, FLOOR_HEIGHT, 1.0]).unwrap();
+        let treasury = visuals.iter().find(|pile| pile.position == [7.0, FLOOR_HEIGHT, 3.0]).unwrap();
+        assert_eq!((heart.resource.name.as_str(), treasury.resource.name.as_str()), ("small", "small"));
+        let yaw = heart.rotation;
+        let heart_mesh = |world: &ok_game::World| {
+            let pile = stored_gold_visuals(world, &definition)
+                .find(|pile| pile.position == [1.0, FLOOR_HEIGHT, 1.0]).unwrap();
+            assert_eq!(pile.rotation, yaw);
+            pile.resource.name.clone()
+        };
+        assert_eq!(world.add_gold(&kwd, LOCAL_PLAYER, Some((1, 1)), 1), 0);
+        assert_eq!(heart_mesh(&world), "medium");
+        assert_eq!(world.add_gold(&kwd, LOCAL_PLAYER, Some((1, 1)), 100), 0);
+        assert_eq!(heart_mesh(&world), "full");
+        assert_eq!(world.substract_gold(500, LOCAL_PLAYER), 0);
+        assert_eq!(stored_gold_visuals(&world, &definition).count(), 0);
     }
 
     #[test]
@@ -11083,33 +11506,18 @@ mod tests {
     }
 
     #[test]
-    fn camera_path_point_interpolates_by_entries_per_second() {
-        let points = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]];
-        // Старт и середина первого сегмента (30 записей/с).
-        assert_eq!(camera_path_point(&points, 0.0, 30.0).0, [0.0, 0.0, 0.0]);
-        let mid = camera_path_point(&points, 0.5 / 30.0, 30.0);
-        assert!((mid.0[0] - 5.0).abs() < 1e-4 && mid.0[1] == 0.0, "{:?}", mid.0);
-        assert_eq!(mid.1, 0);
-        // Граница сегментов и зажим за концом.
-        let edge = camera_path_point(&points, 1.0 / 30.0, 30.0).0;
-        assert!((edge[0] - 10.0).abs() < 1e-4 && edge[1] == 0.0, "{edge:?}");
-        assert_eq!(camera_path_point(&points, 99.0, 30.0).0, [10.0, 10.0, 0.0]);
-        // Одна точка — она сама.
-        assert_eq!(camera_path_point(&[[1.0, 2.0, 3.0]], 5.0, 30.0).0, [1.0, 2.0, 3.0]);
-    }
-
-    #[test]
     fn flash_button_keys_match_hud_button_flasher() {
-        assert_eq!(flash_button_key(0, 248).as_deref(), Some("tab-creature"));
-        assert_eq!(flash_button_key(0, 253).as_deref(), Some("zoomButton"));
-        assert_eq!(flash_button_key(0, 255).as_deref(), Some("sell_0"));
-        assert_eq!(flash_button_key(1, 7).as_deref(), Some("room_7"));
-        assert_eq!(flash_button_key(5, 3).as_deref(), Some("spell_3"));
-        assert_eq!(flash_button_key(3, 2).as_deref(), Some("door_2"));
-        assert_eq!(flash_button_key(4, 9).as_deref(), Some("trap_9"));
-        // CREATURE и неизвестные misc-кнопки не мигают.
-        assert_eq!(flash_button_key(2, 1), None);
-        assert_eq!(flash_button_key(0, 246), None);
+        use crate::hud::HudItemKind::{Door, Room, Spell, Trap};
+        use HudFlashTarget::{Card, CreatureTab, Gold, Mana, Sell, TogglePanel, Zoom};
+        for (type_id, target_id, target) in [
+            (0, 248, CreatureTab), (0, 253, Zoom), (0, 255, Sell), (0, 247, TogglePanel),
+            (0, 243, Gold), (0, 242, Mana), (1, 7, Card(Room, 7)), (5, 3, Card(Spell, 3)),
+            (3, 2, Card(Door, 2)), (4, 9, Card(Trap, 9)),
+        ] {
+            assert_eq!(HudFlashTarget::from_trigger(type_id, target_id), Some(target));
+        }
+        assert_eq!(HudFlashTarget::from_trigger(2, 1), None);
+        assert_eq!(HudFlashTarget::from_trigger(0, 246), None);
     }
 
     #[test]
@@ -11147,6 +11555,24 @@ mod tests {
         let after = cam.look_at_point();
         assert!((after[0] - before[0]).abs() > 1e-4, "x: {before:?} -> {after:?}");
         assert!((after[1] - before[1]).abs() > 1e-4, "z: {before:?} -> {after:?}");
+    }
+
+    #[test]
+    fn pause_cursor_points_only_at_interactive_drawn_regions() {
+        for width in [960.0, 1366.0] {
+            let item = PauseMenuItem { icon: "i-continue", text: 0,
+                action: PauseMenuAction::Resume, column: PauseColumn::One };
+            let rect = [20.0, 110.0, width / 2.0 - 30.0, 36.0];
+            let hit = |point| pause_control_at(PauseMenuPage::Main, width, point,
+                [], [(item.clone(), rect)]);
+            assert_eq!(hit([22.0, 112.0]), Some(PauseControl::Item(PauseMenuAction::Resume)));
+            assert_eq!(pause_cursor_kind(hit([22.0, 112.0]).is_some()), CursorKind::Pointer);
+            assert_eq!(pause_cursor_kind(hit([22.0, 146.0]).is_some()), CursorKind::Idle);
+            assert!(matches!(pause_control_at(PauseMenuPage::Graphics, width,
+                [22.0, 111.0], [], []), Some(PauseControl::Graphics(_))));
+            assert_eq!(pause_control_at(PauseMenuPage::Sound, width,
+                [22.0, 264.0], [], []), Some(PauseControl::AudioOutput));
+        }
     }
 
     #[test]
@@ -11224,6 +11650,37 @@ mod tests {
         assert_eq!(hand.take_top(), Some(1));
         assert!(hand.try_pick_with(1, || Some(2)));
         assert_eq!(hand.take_top(), Some(2));
+    }
+
+    #[test]
+    fn cinematic_blocks_hidden_hand_but_normal_objective_pan_does_not() {
+        let pan = |fallback| TriggerCameraAnim::Pan { from:[0.,0.],to:[1.,1.],tick:0.,
+            transition:true,cinematic_fallback:fallback };
+        assert!(cinematic_blocks_hand(true, None));
+        assert!(cinematic_blocks_hand(false, Some(&pan(true))));
+        assert!(!cinematic_blocks_hand(false, Some(&pan(false))));
+        assert!(!cinematic_blocks_hand(false,None));
+    }
+
+    #[test]
+    fn lmb_interactable_consumes_without_pickup_or_world_selection() {
+        use LeftHandAction::*;
+        // A slappable creature under a full hand must not get slapped by LMB,
+        // and dragging from it must not tag adjacent rock on release.
+        assert_eq!(left_hand_action(true, true, true), ConsumeView);
+        // A non-pickable own door: never toggle its lock or start digging on LMB.
+        assert_eq!(left_hand_action(false, false, true), ConsumeView);
+        assert_eq!(left_hand_action(true, false, true), Pickup);
+        assert_eq!(left_hand_action(true, true, false), StartSelection);
+        assert_eq!(left_hand_action(false, true, false), StartSelection);
+    }
+
+    #[test]
+    fn empty_hand_drag_must_start_on_a_taggable_tile() {
+        assert!(!hand_selection_visible(InteractionKind::None,false,false,false));
+        assert!(hand_selection_visible(InteractionKind::None,false,true,false));
+        assert!(hand_selection_visible(InteractionKind::None,true,false,false));
+        assert!(hand_selection_visible(InteractionKind::Room,false,false,false));
     }
 
     #[test]
@@ -11417,6 +11874,13 @@ mod tests {
     }
 
     #[test]
+    fn gold_delivery_uses_the_original_activity_icon() {
+        assert_eq!(flower_center_icon(2, true, true), "GUI/moods/SJ-Take_Gold");
+        assert_eq!(flower_center_icon(2, true, false), "GUI/moods/SL-02");
+        assert_eq!(flower_center_icon(2, false, true), "GUI/moods/SL-02");
+    }
+
+    #[test]
     fn unit_flower_batch_is_not_scene_lit() {
         // UnitFlower: unlit + no_depth_test, в отличие от tagged-тайлов.
         let mut vertices = vec![Vertex {
@@ -11469,14 +11933,31 @@ mod tests {
     }
 
     #[test]
-    fn pending_tag_looks_tagged_but_flash_wins() {
-        use ok_game::tile_selection::FLASH_TINT;
-        // Pending-метка даёт цвет обычного tagged.
-        assert_eq!(combine_highlight(None, true), Some(TAG_TINT));
-        assert_eq!(combine_highlight(None, false), None);
-        // Настоящее состояние важнее pending: мигание перекрывает tag.
-        assert_eq!(combine_highlight(Some(FLASH_TINT), true), Some(FLASH_TINT));
-        assert_eq!(combine_highlight(Some(TAG_TINT), false), Some(TAG_TINT));
+    fn scripted_flash_tints_real_rock_top_and_side_and_restores_tag() {
+        let mesh = |positions| MeshData { groups: vec![MeshGroup {
+            positions,
+            indices: vec![0, 1, 2],
+            ..Default::default()
+        }] };
+        let top = mesh(vec![[0.0, 2.0, 0.0], [1.0, 2.0, 0.0], [0.0, 2.0, 1.0]]);
+        let side = mesh(vec![[0.0, 1.0, 0.0], [0.0, 2.0, 0.0], [0.0, 1.0, 1.0]]);
+        let mut groups = Vec::new();
+        let mut index = HashMap::new();
+        for (model, tagged, flashing) in [(&top, true, true), (&side, true, true), (&top, false, false)] {
+            append_highlighted_terrain(&mut groups, &mut index, model, 0.0, [0.0; 3],
+                argb(20, 20, 20, 255), None, tagged, flashing, TextureVariant::Default);
+        }
+        assert_eq!(groups.len(), 3);
+        let bright = groups.iter().find(|g| g.flash_phase == Some(true)).unwrap();
+        assert!(bright.model_highlight && !bright.tagged);
+        assert_eq!(bright.vertices.len(), 6);
+        assert_eq!(bright.vertices[0].y, 2.0);
+        assert_eq!(bright.vertices[3].y, 1.0);
+        let dim = groups.iter().find(|g| g.flash_phase == Some(false)).unwrap();
+        assert!(dim.tagged && !dim.model_highlight);
+        assert_eq!(dim.vertices.len(), 6);
+        let neighbor = groups.iter().find(|g| g.flash_phase.is_none()).unwrap();
+        assert!(!neighbor.tagged && !neighbor.model_highlight);
     }
 
     fn test_batch(center: [f32; 3], alpha_blend: bool) -> SceneBatch {
@@ -11490,6 +11971,7 @@ mod tests {
             center,
             tagged: false,
             model_highlight: false,
+        flash_phase: None,
             unlit: false,
             no_depth_test: false,
         }

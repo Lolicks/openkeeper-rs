@@ -13,9 +13,12 @@ use windows_numerics::Matrix4x4;
 use windows::Win32::Graphics::Direct3D9::*;
 
 use ok_assets::font::FontAsset;
-use ok_game::tile_selection::{SelectionColor, SelectionOutline, TileIndex, TileRect};
+#[cfg(test)]
+use ok_game::tile_selection::SelectionColor;
+use ok_game::tile_selection::{SelectionOutline, TileRect};
 use ok_game::world::{FLOOR_HEIGHT, TOP_HEIGHT};
 
+use crate::hand_view::{HandOverlay, HandVertex};
 use crate::player_camera::PlayerCamera;
 use crate::scene::{batch_draw_order, Scene, Vertex, TAG_BLUE};
 
@@ -306,47 +309,6 @@ fn outline_vertices_impl(
     vertices
 }
 
-/// Порт аддитивного `FLASH_OVERLAY` (`MapViewController.applyHighlight`).
-/// Плоские квады на полу тайлов; при деформации рельефа это приближение.
-fn flash_overlay_vertices(
-    tiles: impl Iterator<Item = TileIndex>,
-    color: u32,
-    view: &Matrix,
-    projection: &Matrix,
-    width: u32,
-    height: u32,
-) -> Vec<OutlineVertex> {
-    let to_view = |p: [f32; 3]| {
-        std::array::from_fn::<_, 3, _>(|c| {
-            p[0] * view.m[c] + p[1] * view.m[4 + c] + p[2] * view.m[8 + c] + view.m[12 + c]
-        })
-    };
-    let y = FLOOR_HEIGHT + 0.01;
-    let mut vertices = Vec::new();
-    for (tile_x, tile_z) in tiles {
-        let (x, z) = (tile_x as f32, tile_z as f32);
-        let world = [
-            [x - 0.5, y, z - 0.5],
-            [x + 0.5, y, z - 0.5],
-            [x - 0.5, y, z + 0.5],
-            [x + 0.5, y, z + 0.5],
-        ];
-        let projected: [[f32; 3]; 4] = std::array::from_fn(|i| to_view(world[i]));
-        // Тайлы за пределами near/far просто не рисуем.
-        if projected
-            .iter()
-            .any(|p| p[2] < NEAR || p[2] > FAR || !p[2].is_finite())
-        {
-            continue;
-        }
-        let v: [OutlineVertex; 4] = std::array::from_fn(|i| {
-            project_outline_point(projected[i], projection, width, height, color)
-        });
-        vertices.extend([v[0], v[1], v[2], v[2], v[1], v[3]]);
-    }
-    vertices
-}
-
 fn ui_rect(vertices: &mut Vec<UiVertex>, x: f32, y: f32, w: f32, h: f32, color: u32) {
     let (x0, y0, x1, y1) = (x, y, x + w, y + h);
     let v = |x: f32, y: f32| UiVertex { x, y, z: 0.0, rhw: 1.0, color };
@@ -484,6 +446,7 @@ pub struct Renderer {
     height: u32,
     /// Сцена успешно залита (для повторных попыток в scene.rs).
     pub scene_uploaded: bool,
+    pub(crate) tile_flash_bright: bool,
     /// `static_vertex_count` последней полной заливки: при совпадении можно
     /// копировать только динамический хвост.
     uploaded_static: usize,
@@ -494,7 +457,6 @@ pub struct Renderer {
     textures: RefCell<std::collections::HashMap<String, IDirect3DTexture9>>,
     ui_glyph_cache: RefCell<crate::ui_draw::GlyphCache>,
     /// Тайлы с включённым `flashTile` (красное мигание, U21/R29).
-    flashed_tiles: ok_game::tile_selection::FlashedTiles,
     /// HUD мира (верх/низ экрана); в главном меню выключен.
     hud_enabled: bool,
 }
@@ -588,12 +550,12 @@ impl Renderer {
                 width,
                 height,
                 scene_uploaded: false,
+                tile_flash_bright: false,
                 uploaded_static: 0,
                 full_upload: true,
                 static_colors_dirty: None,
                 textures: RefCell::new(std::collections::HashMap::new()),
                 ui_glyph_cache: RefCell::new(crate::ui_draw::GlyphCache::default()),
-                flashed_tiles: ok_game::tile_selection::FlashedTiles::default(),
                 hud_enabled: true,
             })
         }
@@ -807,24 +769,6 @@ impl Renderer {
         Ok(())
     }
 
-    /// Порт `MapViewController.flashTile` на стороне рендера.
-    ///
-    /// `enabled=true` включает красное мигание тайлов, `false` — снимает.
-    /// Возвращает затронутые тайлы для dirty-уведомлений. Вызывающий
-    /// (сцена/триггеры) синхронизирует набор с `TileState.flashed_by`.
-    pub fn flash_tile(
-        &mut self,
-        enabled: bool,
-        points: impl IntoIterator<Item = TileIndex>,
-    ) -> Vec<TileIndex> {
-        self.flashed_tiles.flash(enabled, points)
-    }
-
-    /// Снять всё мигание (перезагрузка уровня/смена игрока).
-    pub fn clear_flash_tiles(&mut self) {
-        self.flashed_tiles.clear();
-    }
-
     /// Кадр: очистка, матрицы, батчи по текстурам, Present.
     ///
     /// Совместимая обёртка: рамка всегда синяя (`TAG_OVERLAY`).
@@ -848,6 +792,7 @@ impl Renderer {
             None,
             cursor_position,
             cursor_image,
+            None,
             None,
         )
     }
@@ -875,6 +820,7 @@ impl Renderer {
             cursor_position,
             cursor_image,
             None,
+            None,
         )
     }
 
@@ -882,7 +828,7 @@ impl Renderer {
     /// `TerrainDeformer.deform`; пока `scene.rs` не передаёт деформер,
     /// используется плоский контур.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_frame_deformed(
+    pub(crate) fn render_frame_deformed(
         &mut self,
         camera: &crate::player_camera::PlayerCamera,
         scene: &Scene,
@@ -892,6 +838,7 @@ impl Renderer {
         deform: &dyn Fn([f32; 3]) -> [f32; 3],
         cursor_position: Option<[f64; 2]>,
         cursor_image: Option<CursorDraw<'_>>,
+        hand: Option<&HandOverlay>,
     ) -> Result<(), String> {
         self.render_frame_impl(
             camera,
@@ -903,6 +850,7 @@ impl Renderer {
             cursor_position,
             cursor_image,
             None,
+            hand,
         )
     }
 
@@ -939,6 +887,7 @@ impl Renderer {
                 fonts: ui_fonts,
                 textures: ui_textures,
             }),
+            None,
         )
     }
 
@@ -949,7 +898,7 @@ impl Renderer {
     /// последним. Нужен, чтобы переход на оригинальный `GameHUD.xml` не
     /// терял деформированный контур выделения.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_frame_with_ui_deformed(
+    pub(crate) fn render_frame_with_ui_deformed(
         &mut self,
         camera: &crate::player_camera::PlayerCamera,
         scene: &Scene,
@@ -962,6 +911,7 @@ impl Renderer {
         ui_commands: &[ok_ui::DrawCommand],
         ui_fonts: &[FontAsset],
         ui_textures: &crate::tex_cache::TextureCache,
+        hand: Option<&HandOverlay>,
     ) -> Result<(), String> {
         self.render_frame_impl(
             camera,
@@ -977,6 +927,7 @@ impl Renderer {
                 fonts: ui_fonts,
                 textures: ui_textures,
             }),
+            hand,
         )
     }
 
@@ -992,6 +943,7 @@ impl Renderer {
         cursor_position: Option<[f64; 2]>,
         cursor_image: Option<CursorDraw<'_>>,
         ui: Option<UiFrame<'_>>,
+        hand: Option<&HandOverlay>,
     ) -> Result<(), String> {
         let device = self.device.as_ref().ok_or("no device")?;
         unsafe {
@@ -1125,6 +1077,9 @@ impl Renderer {
                     let mut last_tint = None;
                     for index in batch_draw_order(&scene.batches, camera.eye) {
                         let batch = &scene.batches[index];
+                        if batch.flash_phase.is_some_and(|phase| phase != self.tile_flash_bright) {
+                            continue;
+                        }
                         let additive_sprite = batch.unlit && batch.alpha_additive;
                         let tex_name = batch.texture.as_deref();
                         let (start, count) = (batch.start, batch.count);
@@ -1208,71 +1163,6 @@ impl Renderer {
                 }
             }
 
-            // U21/R29: красный аддитивный FLASH_OVERLAY поверх мигающих
-            // тайлов. Java рисует его через Tint материала; здесь — плоский
-            // экранный квад на полу тайла.
-            if !self.flashed_tiles.is_empty() {
-                let color = SelectionColor::Red.overlay();
-                let vertices = flash_overlay_vertices(
-                    self.flashed_tiles.iter(),
-                    color,
-                    &view,
-                    &proj,
-                    self.width,
-                    self.height,
-                );
-                if !vertices.is_empty() {
-                    device.SetTexture(0, None).ok();
-                    device
-                        .SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE.0 as u32)
-                        .ok();
-                    device
-                        .SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE.0 as u32)
-                        .ok();
-                    device
-                        .SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE.0 as u32)
-                        .ok();
-                    device
-                        .SetRenderState(D3DRS_ZWRITEENABLE, FALSE.0 as u32)
-                        .ok();
-                    device
-                        .SetRenderState(D3DRS_ALPHATESTENABLE, FALSE.0 as u32)
-                        .ok();
-                    device
-                        .SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1.0 as u32)
-                        .ok();
-                    device
-                        .SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE)
-                        .ok();
-                    device
-                        .SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1.0 as u32)
-                        .ok();
-                    device
-                        .SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE)
-                        .ok();
-                    device
-                        .SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE)
-                        .map_err(|e| format!("SetFVF flash: {e}"))?;
-                    device
-                        .DrawPrimitiveUP(
-                            D3DPT_TRIANGLELIST,
-                            (vertices.len() / 3) as u32,
-                            vertices.as_ptr().cast(),
-                            std::mem::size_of::<OutlineVertex>() as u32,
-                        )
-                        .map_err(|e| format!("DrawPrimitiveUP flash: {e}"))?;
-                    device
-                        .SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE.0 as u32)
-                        .ok();
-                    device
-                        .SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA.0 as u32)
-                        .ok();
-                    device
-                        .SetRenderState(D3DRS_ZWRITEENABLE, TRUE.0 as u32)
-                        .ok();
-                }
-            }
-
             if let Some(outline) = outline {
                 let color = outline.overlay_color();
                 let vertices = match deform {
@@ -1306,6 +1196,11 @@ impl Renderer {
                         vertices.as_ptr().cast(), std::mem::size_of::<OutlineVertex>() as u32)
                         .map_err(|e| format!("DrawPrimitiveUP outline: {e}"))?;
                 }
+            }
+
+            // Java KeeperHandState: separate depth, beneath GUI and cursor.
+            if let Some(hand) = hand {
+                self.draw_held_hand(device, hand, textures)?;
             }
 
             // HUD/рука рисуются в экранных координатах поверх мира.
@@ -1484,6 +1379,68 @@ impl Renderer {
             device.SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE.0 as u32).ok();
             device.SetRenderState(D3DRS_ZWRITEENABLE, TRUE.0 as u32).ok();
             device.SetRenderState(D3DRS_ZENABLE, TRUE.0 as u32).ok();
+        }
+        Ok(())
+    }
+
+    /// Draw the animated hand model above the world, retaining its own depth.
+    fn draw_held_hand(
+        &self,
+        device: &IDirect3DDevice9,
+        hand: &HandOverlay,
+        textures: Option<&crate::tex_cache::TextureCache>,
+    ) -> Result<(), String> {
+        unsafe {
+            device.Clear(0, std::ptr::null(), D3DCLEAR_ZBUFFER as u32, 0, 1.0, 0)
+                .map_err(|e| format!("Clear hand depth: {e}"))?;
+            device.SetFVF(FVF_CURSOR).map_err(|e| format!("SetFVF hand: {e}"))?;
+            device.SetRenderState(D3DRS_ZENABLE, TRUE.0 as u32).ok();
+            device.SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL.0 as u32).ok();
+            device.SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL.0 as u32).ok();
+            device.SetRenderState(D3DRS_ALPHAREF, ALPHA_DISCARD_REF).ok();
+            device.SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA.0 as u32).ok();
+            device.SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE.0 as u32).ok();
+            device.SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE).ok();
+            device.SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE).ok();
+            device.SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE).ok();
+            device.SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE).ok();
+            for group in &hand.batches {
+                let tex = group.texture.as_deref().and_then(|name| {
+                    let variant = hand.unique.then(|| format!("Unique_{name}"));
+                    let chosen = variant.as_deref()
+                        .filter(|candidate| textures.is_some_and(|cache| cache.has(candidate)))
+                        .unwrap_or(name);
+                    let cached = self.textures.borrow().get(chosen).cloned();
+                    cached.or_else(|| {
+                        let (w, h, rgba) = textures?.get(chosen)?;
+                        self.ensure_texture(chosen, w, h, &rgba).ok()
+                    })
+                });
+                let base = tex.as_ref().map(|t| -> &IDirect3DBaseTexture9 { t });
+                device.SetTexture(0, base).map_err(|e| format!("SetTexture hand: {e}"))?;
+                let op = if tex.is_some() { D3DTOP_MODULATE } else { D3DTOP_SELECTARG2 };
+                device.SetTextureStageState(0, D3DTSS_COLOROP, op.0 as u32).ok();
+                device.SetTextureStageState(0, D3DTSS_ALPHAOP, op.0 as u32).ok();
+                // Java's KMF loader reverses WAD index order; Rust keeps it.
+                let cull = if group.double_sided { D3DCULL_NONE } else { D3DCULL_CCW };
+                device.SetRenderState(D3DRS_CULLMODE, cull.0 as u32).ok();
+                device.SetRenderState(D3DRS_ZWRITEENABLE, u32::from(!group.alpha_blend)).ok();
+                device.SetRenderState(D3DRS_ALPHATESTENABLE, u32::from(group.alpha_blend)).ok();
+                device.SetRenderState(D3DRS_ALPHABLENDENABLE, u32::from(group.alpha_blend)).ok();
+                let dest = if group.alpha_additive { D3DBLEND_ONE } else { D3DBLEND_INVSRCALPHA };
+                device.SetRenderState(D3DRS_DESTBLEND, dest.0 as u32).ok();
+                device.DrawPrimitiveUP(
+                    D3DPT_TRIANGLELIST, (group.vertices.len() / 3) as u32,
+                    group.vertices.as_ptr().cast(), std::mem::size_of::<HandVertex>() as u32,
+                ).map_err(|e| format!("DrawPrimitiveUP hand: {e}"))?;
+            }
+            device.SetTexture(0, None).ok();
+            device.SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE.0 as u32).ok();
+            device.SetRenderState(D3DRS_ZENABLE, FALSE.0 as u32).ok();
+            device.SetRenderState(D3DRS_ZWRITEENABLE, TRUE.0 as u32).ok();
+            device.SetRenderState(D3DRS_ALPHATESTENABLE, FALSE.0 as u32).ok();
+            device.SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE.0 as u32).ok();
+            device.SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA.0 as u32).ok();
         }
         Ok(())
     }
@@ -1809,31 +1766,5 @@ mod tests {
         assert!(average_y(&lifted) < average_y(&flat));
     }
 
-    #[test]
-    fn flash_overlay_draws_red_quads_per_tile() {
-        // U21/R29: FLASH_OVERLAY — красный аддитивный слой.
-        let (view, proj) = test_view_projection();
-        let tiles = [(1, 1), (2, 3)];
-        let vertices = flash_overlay_vertices(
-            tiles.iter().copied(),
-            SelectionColor::Red.overlay(),
-            &view,
-            &proj,
-            640,
-            480,
-        );
-        assert_eq!(vertices.len(), tiles.len() * 6);
-        assert!(vertices.iter().all(|v| v.color == 0xFFFF_4041));
-        // За пределами near/far тайл пропускается.
-        let far = flash_overlay_vertices(
-            std::iter::once((0, 10_000)),
-            SelectionColor::Red.overlay(),
-            &view,
-            &proj,
-            640,
-            480,
-        );
-        assert!(far.is_empty());
-    }
 }
 

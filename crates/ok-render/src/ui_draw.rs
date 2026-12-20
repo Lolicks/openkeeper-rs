@@ -155,6 +155,14 @@ pub(crate) fn build_cached<T: TexturePresence + ?Sized>(
                     cache.missing_images.insert(texture.clone());
                 }
             }
+            DrawKind::ProgressSector { fraction, texture, color } => {
+                let source = match texture {
+                    Some(name) if textures.has_texture(name) => BatchTexture::Image(name.clone()),
+                    Some(_) => continue,
+                    None => BatchTexture::Solid,
+                };
+                build_progress_sector(&mut batches, rect, *fraction, source, *color);
+            }
             DrawKind::Text {
                 text,
                 font,
@@ -288,6 +296,39 @@ fn build_solid(batches: &mut Vec<UiBatch>, rect: [f32; 4], color: u32) {
         color,
     );
     push_quad(batches, BatchTexture::Solid, vertices);
+}
+
+/// Angular UV threshold in the Java shader, clipped to the actual icon rectangle.
+fn build_progress_sector(
+    batches: &mut Vec<UiBatch>, rect: [f32; 4], fraction: f32, texture: BatchTexture, color: u32,
+) {
+    if !(fraction > 0.0 && rect[2] > 0.0 && rect[3] > 0.0) { return; }
+    let vertex = |u: f32, v: f32| UiVertex {
+        x: rect[0] + rect[2] * u, y: rect[1] + rect[3] * v,
+        z: 0.0, rhw: 1.0, color, u, v,
+    };
+    if fraction >= 1.0 {
+        push_quad(batches, texture, quad(rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3],
+            0.0, 0.0, 1.0, 1.0, color));
+        return;
+    }
+    if !batches.last().is_some_and(|b| b.texture == texture) {
+        batches.push(UiBatch { texture, vertices: Vec::new() });
+    }
+    let verts = &mut batches.last_mut().unwrap().vertices;
+    let centre = vertex(0.5, 0.5);
+    let mut prev = vertex(0.5, 0.0);
+    for (turn, u, v) in [(0.125, 1.0, 0.0), (0.375, 1.0, 1.0),
+                          (0.625, 0.0, 1.0), (0.875, 0.0, 0.0)] {
+        if fraction <= turn { break; }
+        let corner = vertex(u, v);
+        verts.extend([centre, prev, corner]);
+        prev = corner;
+    }
+    let (dx, cos) = (fraction * std::f32::consts::TAU).sin_cos();
+    let dy = -cos;
+    let r = 0.5 / dx.abs().max(dy.abs());
+    verts.extend([centre, prev, vertex(0.5 + r * dx, 0.5 + r * dy)]);
 }
 
 fn build_image(
@@ -487,6 +528,30 @@ fn line_height(font: &FontAsset) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn research_sector_reveals_square_corners_clockwise_without_stretching_uvs() {
+        let rect = [20.0, 30.0, 80.0, 40.0];
+        let tex = BatchTexture::Image("frame".into());
+        let mut batches = Vec::new();
+        for empty in [0.0, -1.0, f32::NAN] {
+            build_progress_sector(&mut batches, rect, empty, tex.clone(), 0);
+        }
+        assert!(batches.is_empty());
+        build_progress_sector(&mut batches, rect, 0.25, tex.clone(), 123);
+        let v = &batches[0].vertices;
+        assert_eq!(v.len(), 6);
+        assert_eq!((v[1].u, v[1].v), (0.5, 0.0));
+        assert_eq!((v[2].u, v[2].v), (1.0, 0.0));
+        assert!((v[5].u - 1.0).abs() < 1e-5 && (v[5].v - 0.5).abs() < 1e-5);
+        for point in v {
+            assert_eq!(point.x, rect[0] + point.u * rect[2]);
+            assert_eq!(point.y, rect[1] + point.v * rect[3]);
+        }
+        build_progress_sector(&mut batches, rect, 1.5, tex, 123);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].vertices.len(), 12);
+    }
+
     #[test]
     fn speech_wraps_unicode_words_and_respects_explicit_breaks() {
         let lines = super::wrap_lines("Сердце Подземелья\nА Б", 6.0, |_| 1.0);

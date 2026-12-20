@@ -36,6 +36,9 @@ pub enum DrawKind {
         uv: [f32; 4],
         color: u32,
     },
+    /// Fraction of a rectangular image/solid revealed clockwise from 12 o'clock
+    /// (Java ProgressIndicator.frag). Unlike a circular mask this includes corners.
+    ProgressSector { fraction: f32, texture: Option<String>, color: u32 },
     /// Текст с шрифтом и выравниванием внутри прямоугольника.
     Text {
         text: String,

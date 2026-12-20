@@ -308,38 +308,7 @@ impl CreatureViews {
             let (_, frame) = clip_pose(view.clip_time, 0, main, 0, mode);
             return meshes.get_frame(name, frame as f32);
         }
-        let resource = resource?;
-        let Some(main) = meshes.animation_info(&resource.name) else {
-            return meshes.get(&resource.name).cloned();
-        };
-        let start = companion(
-            resource,
-            art_resource_flag::HAS_START_ANIMATION,
-            "Start",
-            meshes,
-        );
-        let end = companion(
-            resource,
-            art_resource_flag::HAS_END_ANIMATION,
-            "End",
-            meshes,
-        );
-        // `CreatureViewControl.isStopAnimation` + `AnimationLoader`:
-        // ходьба/рука/работа повторяются, остальные проигрываются один раз.
-        let mode = loop_mode(main.cycle, view.repeat);
-        let (part, frame) = clip_pose(
-            view.clip_time,
-            start.as_ref().map_or(0, |(_, frames)| *frames),
-            main,
-            end.as_ref().map_or(0, |(_, frames)| *frames),
-            mode,
-        );
-        let name = match part {
-            ClipPart::Start => &start.as_ref()?.0,
-            ClipPart::Main => &resource.name,
-            ClipPart::End => &end.as_ref()?.0,
-        };
-        meshes.get_frame(name, frame as f32)
+        animated_resource_mesh(resource?, view.clip_time, view.repeat, meshes, false)
     }
 
     /// `fps` анимированной текстуры текущей анимации (R30). `None`, если у
@@ -365,6 +334,68 @@ impl CreatureViews {
             .get(&id)
             .is_some_and(|view| view.hidden_in_world)
     }
+}
+
+/// Evaluate a KMF clip independently from any world pose or AI state.
+pub(crate) fn animated_resource_mesh(
+    resource: &ArtResource,
+    clip_time: f64,
+    repeat: bool,
+    meshes: &mut MeshCache,
+    held: bool,
+) -> Option<MeshData> {
+    let Some(main) = meshes.animation_info(&resource.name) else {
+        let mesh = meshes.get(&resource.name).cloned()?;
+        return Some(apply_hand_origin(meshes, &resource.name, mesh, held));
+    };
+    let start = companion(
+        resource,
+        art_resource_flag::HAS_START_ANIMATION,
+        "Start",
+        meshes,
+    );
+    let end = companion(
+        resource,
+        art_resource_flag::HAS_END_ANIMATION,
+        "End",
+        meshes,
+    );
+    // `CreatureViewControl.isStopAnimation` + `AnimationLoader`:
+    // ходьба/рука/работа повторяются, остальные проигрываются один раз.
+    let mode = loop_mode(main.cycle, repeat);
+    let (part, frame) = clip_pose(
+        clip_time,
+        start.as_ref().map_or(0, |(_, frames)| *frames),
+        main,
+        end.as_ref().map_or(0, |(_, frames)| *frames),
+        mode,
+    );
+    let name = match part {
+        ClipPart::Start => &start.as_ref()?.0,
+        ClipPart::Main => &resource.name,
+        ClipPart::End => &end.as_ref()?.0,
+    };
+    let mesh = meshes.get_frame(name, frame as f32)?;
+    Some(apply_hand_origin(meshes, name, mesh, held))
+}
+
+fn apply_hand_origin(
+    meshes: &mut MeshCache,
+    name: &str,
+    mut mesh: MeshData,
+    held: bool,
+) -> MeshData {
+    if let Some(origin) = held.then(|| meshes.local_origin(name)).flatten() {
+        // KeeperHandState sets CurrentItem's rotation from Matrix3f.ZERO.
+        // jME normalizes the rotation for geometry matrices but applies its
+        // quarter-scale to child translations when composing the transforms.
+        for vertex in mesh.groups.iter_mut().flat_map(|g| &mut g.positions) {
+            for axis in 0..3 {
+                vertex[axis] += origin[axis] * 0.25;
+            }
+        }
+    }
+    mesh
 }
 
 /// Вход выбора анимации — перенос `CreatureViewSystem.processTick` на

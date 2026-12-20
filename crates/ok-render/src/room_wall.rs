@@ -86,6 +86,24 @@ pub fn build_wall(
     Vec::new()
 }
 
+/// A room wall replaces the solid terrain side only when all of its pieces are
+/// available. Gate constructors deliberately omit some faces to leave openings.
+pub(crate) fn replaces_terrain_side(
+    room: &Room,
+    pieces: &[WallPiece],
+    mut has_mesh: impl FnMut(&str) -> bool,
+) -> bool {
+    if pieces.is_empty() {
+        return matches!(
+            room.tile_construction,
+            TileConstruction::HeroGate
+                | TileConstruction::HeroGateFrontEnd
+                | TileConstruction::HeroGateThreeByOne
+        );
+    }
+    pieces.iter().all(|piece| has_mesh(&piece.model))
+}
+
 /// Порт `RoomConstructor.createWallEnd`.
 fn create_wall_end(
     resource: &str,
@@ -377,6 +395,34 @@ mod tests {
                 assert_eq!(pieces[0].rotation, PI + yaw);
             }
         }
+    }
+
+    #[test]
+    fn missing_normal_wall_uses_the_terrain_side_not_a_hole() {
+        let room = room("Lair", TileConstruction::Normal);
+        let point = (2, 2);
+        let direction = WallDirection::North;
+        let no_section = instance(&[point], Vec::new(), false);
+        let no_pieces = build_wall(&no_section, &room, point, direction);
+        assert!(!replaces_terrain_side(&room, &no_pieces, |_| true));
+
+        let wall = instance(&[point], vec![section(direction, &[point])], false);
+        let pieces = build_wall(&wall, &room, point, direction);
+        assert_eq!(pieces.len(), 2);
+        assert!(replaces_terrain_side(&room, &pieces, |_| true));
+        // A partially loaded end must not overlap a fallback terrain wall.
+        assert!(!replaces_terrain_side(&room, &pieces, |model| model == "Lair5"));
+    }
+
+    #[test]
+    fn intended_gate_opening_does_not_get_a_terrain_wall() {
+        let room = room("FrontGate", TileConstruction::HeroGateFrontEnd);
+        let point = (2, 2);
+        let direction = WallDirection::North;
+        let wall = instance(&[point], vec![section(direction, &[point])], false);
+        let pieces = build_wall(&wall, &room, point, direction);
+        assert!(pieces.is_empty());
+        assert!(replaces_terrain_side(&room, &pieces, |_| false));
     }
 
     #[test]

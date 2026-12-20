@@ -43,9 +43,9 @@ impl OriginalTopHud {
         xywh.map(|value| (value * self.scale).round())
     }
 
-    fn mana(self) -> [f32; 4] { self.rect([0.0, 1.0, 194.0, 48.0]) }
-    fn gold(self) -> [f32; 4] { self.rect([206.0, 1.0, 196.0, 48.0]) }
-    fn heart(self) -> [f32; 4] { self.rect([0.0, 3.0, 64.0, 64.0]) }
+    pub(crate) fn mana(self) -> [f32; 4] { self.rect([0.0, 1.0, 194.0, 48.0]) }
+    pub(crate) fn gold(self) -> [f32; 4] { self.rect([206.0, 1.0, 196.0, 48.0]) }
+    pub(crate) fn heart(self) -> [f32; 4] { self.rect([0.0, 3.0, 64.0, 64.0]) }
     fn pay_day(self) -> [f32; 4] { self.rect([206.0, 3.0, 64.0, 64.0]) }
 
     fn rail_end(self) -> [f32; 4] {

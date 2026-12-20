@@ -110,6 +110,12 @@ impl Treasury {
         self.max_capacity
     }
 
+    /// Capacity of an individual pile, which differs between the Heart
+    /// and an ordinary Treasury.
+    pub fn gold_per_tile(&self) -> i32 {
+        self.gold_per_tile
+    }
+
     /// Кучи золота: тайл и сумма, в порядке появления тайлов.
     pub fn piles(&self) -> impl Iterator<Item = (Point, i32)> + '_ {
         self.piles.iter().filter_map(|&(tile, gold)| Some((tile, gold?)))
@@ -424,6 +430,52 @@ impl World {
         }
         self.player_gold(player_id, |gold, keeper| gold.add_gold(keeper, sum - left));
         left
+    }
+
+    /// The amount in this actual bound room and tile, not all the room's gold.
+    pub fn stored_gold_at(&self, room_index: u32, tile: Point) -> Option<i32> {
+        if self.tile(tile.0, tile.1)?.room_id != Some(room_index)
+            || self.rooms.get(room_index as usize)?.destroyed
+        {
+            return None;
+        }
+        self.treasury(room_index)?.piles()
+            .find_map(|(point, amount)| (point == tile && amount > 0).then_some(amount))
+    }
+
+    pub fn is_stored_gold_pickable(&self, player: u8, room_index: u32, tile: Point) -> bool {
+        self.rooms.get(room_index as usize).is_some_and(|room| room.owner_id == player)
+            && self.is_visible_for(player, tile.0, tile.1)
+            && self.hand_catalog.object_flags(super::STORED_GOLD_OBJECT_ID)
+                .is_some_and(|flags| flags & ok_assets::kwd::catalog::object_flag::CAN_BE_PICKED_UP != 0)
+            && self.stored_gold_at(room_index, tile)
+                .is_some_and(|amount| self.keeper(player).is_some_and(|keeper| keeper.gold() >= amount))
+    }
+
+    /// GameWorldController.putToKeeperHand removes the targeted room object
+    /// and debits that exact amount. Unlike the HUD button, this takes the
+    /// whole clicked pile, with no withdrawals from its neighbours.
+    pub fn take_stored_gold_for_hand(&mut self, player: u8, room_index: u32, tile: Point) -> Option<super::HandObject> {
+        if !self.is_stored_gold_pickable(player, room_index, tile) {
+            return None;
+        }
+        let storage = self.treasuries.rooms.get_mut(&room_index)?;
+        let (_, entry) = storage.piles.iter_mut().find(|(point, _)| *point == tile)?;
+        let amount = entry.take()?;
+        storage.used_capacity -= amount;
+        let max_gold = storage.gold_per_tile();
+        self.player_gold(player, |gold, keeper| {
+            gold.sub_gold(keeper, amount);
+        });
+        let mut object = self.hand_gold_object(amount, max_gold);
+        object.object_id = super::STORED_GOLD_OBJECT_ID;
+        object.owner_id = player;
+        object.position = [f32::from(tile.0), super::FLOOR_HEIGHT, f32::from(tile.1)];
+        self.emit_game_event(
+            super::GameEvent::new(super::GameEventType::PickedUp)
+                .about_object_type(object.object_id, object.position),
+        );
+        Some(object.into())
     }
 
     /// `GameWorldController.substractGold(amount, playerId, p)`: золото из
@@ -1125,6 +1177,38 @@ mod tests {
             world.keeper(PLAYER).unwrap().dungeon_heart_location(),
             Some((3, 3))
         );
+    }
+
+    #[test]
+    fn keeper_hand_withdraws_the_clicked_pile_and_not_the_neighbour() {
+        use ok_assets::kwd::catalog::{GameObject, object_flag};
+        let (mut kwd, _) = heart_world(2500);
+        kwd.objects = Some([(super::super::STORED_GOLD_OBJECT_ID, GameObject {
+            object_id: super::super::STORED_GOLD_OBJECT_ID,
+            flags: object_flag::CAN_BE_PICKED_UP | object_flag::OBJECT_TYPE_GOLD,
+            ..Default::default()
+        })].into());
+        let mut world = World::new(&kwd, &[PLAYER, PLAYER + 1]).unwrap();
+        let room = heart_room(&world);
+        let starting: Vec<_> = world.treasury(room).unwrap().piles().collect();
+        // Click a non-first pile, so removing from the room in hash order
+        // would take the wrong pile and amount.
+        let &(click, amount) = starting.last().unwrap();
+        let &(neighbor, neighbor_amount) = starting.first().unwrap();
+        assert_ne!(click, neighbor);
+        assert!(world.is_stored_gold_pickable(PLAYER, room, click));
+        assert!(world.take_stored_gold_for_hand(PLAYER + 1, room, click).is_none());
+        assert!(world.take_stored_gold_for_hand(PLAYER, room + 1, click).is_none());
+        let held = world.take_stored_gold_for_hand(PLAYER, room, click).unwrap();
+        assert_eq!(held.object.loose_gold, Some(amount));
+        assert_eq!(held.object.object_id, super::super::STORED_GOLD_OBJECT_ID);
+        assert_eq!(world.stored_gold_at(room, click), None);
+        assert_eq!(world.stored_gold_at(room, neighbor), Some(neighbor_amount));
+        assert!(world.take_stored_gold_for_hand(PLAYER, room, click).is_none());
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 2500 - amount);
+        assert!(world.drop_hand_object_at_for_player(held, click, PLAYER));
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 2500);
+        assert_eq!(world.stored_gold_at(room, click), Some(amount));
     }
 
     /// E2: свободная куча золота на тайле Сердца поглощается хранилищем.
