@@ -250,7 +250,17 @@ impl World {
     /// игрового времени и взмахи вселённых существ.
     ///
     /// Вызывается сразу после `ManaCalculatorLogic`, независимо от частоты руления.
+    #[cfg(test)]
     pub(crate) fn tick_possessed_logic(&mut self, kwd: &KwdFile, tpf: f32) {
+        self.tick_possessed_logic_with_triggers(kwd, tpf, None);
+    }
+
+    pub(super) fn tick_possessed_logic_with_triggers(
+        &mut self,
+        kwd: &KwdFile,
+        tpf: f32,
+        mut triggers: Option<&mut crate::TriggerSystem>,
+    ) {
         // Проверка маны: `timeElapsed - manaCheckTime >= 1`. Успешная
         // проверка ставит `manaCheckTime = timeElapsed` — остаток секунды
         // не переносится, счётчик здесь просто сбрасывается.
@@ -292,7 +302,7 @@ impl World {
             }
             let held = movement.attack_held;
             let press_time = movement.attack_press_time;
-            self.execute_possessed_attack(kwd, id);
+            self.execute_possessed_attack(kwd, id, triggers.as_deref_mut());
             // Отпущенная атака расходует своё единственное нажатие, даже
             // если перезарядка взмах не пустила; новое нажатие за время
             // взмаха не затираем.
@@ -310,7 +320,10 @@ impl World {
     /// первого лица; цель — ближайшее существо-конус перед собой на
     /// окружающих тайлах, рабочий без цели копает впереди. Дальность
     /// ближнего боя не учитывается.
-    fn execute_possessed_attack(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+    fn execute_possessed_attack(
+        &mut self, kwd: &KwdFile, id: WorldCreatureId,
+        triggers: Option<&mut crate::TriggerSystem>,
+    ) {
         let (melee, position, rotation, owner_id, worker) = {
             let creature = &self.creatures[id.0];
             (
@@ -360,7 +373,7 @@ impl World {
             event.target_id = i32::from(target_type_id);
             self.emit_game_event(event);
         } else if worker {
-            self.dig_tile_in_front(kwd, id, position, rotation, owner_id, time);
+            self.dig_tile_in_front_with_triggers(kwd, id, position, rotation, owner_id, time, triggers);
         }
     }
 
@@ -413,7 +426,7 @@ impl World {
     /// `IMPENETRABLE` без золота). Золото от добычи — существу в пределах
     /// `max_gold`; излишек в Java падает кучей под ноги, здесь не
     /// материализуется (нет генератора случайных смещений в сигнатуре).
-    fn dig_tile_in_front(
+    fn dig_tile_in_front_with_triggers(
         &mut self,
         kwd: &KwdFile,
         id: WorldCreatureId,
@@ -421,6 +434,7 @@ impl World {
         rotation: f32,
         owner_id: u8,
         time: f64,
+        triggers: Option<&mut crate::TriggerSystem>,
     ) -> bool {
         let facing_x = rotation.sin();
         let facing_z = rotation.cos();
@@ -447,7 +461,7 @@ impl World {
         if !solid || (impenetrable && gold_on_tile <= 0) {
             return false;
         }
-        let gold = self.damage_tile(kwd, x, y, owner_id);
+        let gold = self.damage_tile_with_worker(kwd, (x, y), owner_id, None, triggers);
         self.creatures[id.0].melee.started_at = Some(time);
         if gold > 0 {
             let creature = &mut self.creatures[id.0];

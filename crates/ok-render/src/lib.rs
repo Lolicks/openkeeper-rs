@@ -21,6 +21,10 @@ pub mod hud_assets;
 pub mod palette;
 pub mod interaction_modes;
 pub mod light_modulator;
+mod launch;
+
+#[cfg(windows)]
+pub use launch::{report_level_startup_failure, show_error};
 pub mod map_tile_effects;
 pub mod pause_menu;
 pub mod hand_view;
@@ -65,6 +69,6 @@ pub fn run_world(
     shot: Option<(String, f32)>,
     look: Option<[f32; 2]>,
     zoom: Option<f32>,
-) {
-    scene::run(kwd, dk2_root, shot, look, zoom);
+) -> Result<u8, String> {
+    scene::run(kwd, dk2_root, shot, look, zoom)
 }

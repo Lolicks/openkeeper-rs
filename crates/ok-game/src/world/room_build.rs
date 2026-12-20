@@ -15,6 +15,7 @@ pub struct RoomSelection {
     pub start: (i32, i32),
     pub end: (i32, i32),
     pub kind: RoomSelectionKind,
+    pub player_id: u8,
 }
 
 /// Что делает заявка: строит комнату или продаёт.
@@ -25,18 +26,20 @@ pub enum RoomSelectionKind {
 }
 
 impl RoomSelection {
-    pub fn build(start: (i32, i32), end: (i32, i32), room_id: u8) -> Self {
+    pub fn build(start: (i32, i32), end: (i32, i32), room_id: u8, player_id: u8) -> Self {
         Self {
             start,
             end,
+            player_id,
             kind: RoomSelectionKind::Build { room_id },
         }
     }
 
-    pub fn sell(start: (i32, i32), end: (i32, i32)) -> Self {
+    pub fn sell(start: (i32, i32), end: (i32, i32), player_id: u8) -> Self {
         Self {
             start,
             end,
+            player_id,
             kind: RoomSelectionKind::Sell,
         }
     }
@@ -127,13 +130,13 @@ impl World {
     }
 
     /// Порт `GameWorldController.build`: заявка на стройку комнаты.
-    pub fn queue_room_build(&mut self, start: (i32, i32), end: (i32, i32), room_id: u8) {
-        self.room_actions.add(RoomSelection::build(start, end, room_id));
+    pub fn queue_room_build(&mut self, start: (i32, i32), end: (i32, i32), room_id: u8, player_id: u8) {
+        self.room_actions.add(RoomSelection::build(start, end, room_id, player_id));
     }
 
     /// Порт `GameWorldController.sell`: заявка на продажу рамки.
-    pub fn queue_room_sell(&mut self, start: (i32, i32), end: (i32, i32)) {
-        self.room_actions.add(RoomSelection::sell(start, end));
+    pub fn queue_room_sell(&mut self, start: (i32, i32), end: (i32, i32), player_id: u8) {
+        self.room_actions.add(RoomSelection::sell(start, end, player_id));
     }
 
     /// Порт `GameWorldController.processRoomActions` (каждый такт логики).
@@ -152,28 +155,30 @@ impl World {
             }
         }
         // `notifyOnRoomSelectionComplete` → `TaskManager.resetCreatures`
-        // игрока, чья заявка завершилась (в порте заявки принимает только
-        // локальный игрок). Пустой список изменённых тайлов не уведомляет.
-        let player_id = self.local_player();
+        // игрока, чья заявка завершилась. Пустой список не уведомляет.
         for request in completed {
             if !request.changed.is_empty() {
-                self.reset_creatures(player_id);
+                self.reset_creatures(request.selection.player_id);
             }
         }
     }
 
     /// Одна волна заявки. `true` — выбор закончен.
     fn process_room_action_wave(&mut self, kwd: &KwdFile, request: &mut ActiveSelection) -> bool {
+        let player_id = request.selection.player_id;
         if !request.prepared {
+            if !self.players.contains(&player_id) {
+                return true;
+            }
             let valid = match request.selection.kind {
                 RoomSelectionKind::Build { room_id } => {
                     let placement = self.validate_room_placement(
                         kwd,
                         (request.selection.start.0 as f32, request.selection.start.1 as f32),
                         (request.selection.end.0 as f32, request.selection.end.1 as f32),
-                        self.local_player(),
+                        player_id,
                         room_id,
-                        self.keeper(self.local_player()).map_or(0, |keeper| keeper.gold()),
+                        self.keeper(player_id).map_or(0, |keeper| keeper.gold()),
                     );
                     // Java `selected`: проверенные plots — волна строит только
                     // их и якорит `ROOM_TILES_LAID` в их углу.
@@ -185,7 +190,7 @@ impl World {
                     // ловушку или дверь — они никогда не продаются вместе
                     // с комнатами (`startTile.equals(endTile)`).
                     let single = request.selection.start == request.selection.end;
-                    if single && self.sell_trap_or_door(kwd, request.selection.start) {
+                    if single && self.sell_trap_or_door(kwd, request.selection.start, player_id) {
                         return true;
                     }
                     true
@@ -202,20 +207,16 @@ impl World {
                 self.apply_build_wave(
                     kwd,
                     room_id,
+                    player_id,
                     &wave,
                     &request.plots,
                     &mut request.placement_announced,
                 )
             }
-            RoomSelectionKind::Sell => self.apply_sell_wave(kwd, &wave),
+            RoomSelectionKind::Sell => self.sell_tiles(kwd, &wave, player_id),
         };
         request.changed.extend(changed);
         request.wave > request.width + request.height
-    }
-
-    /// Игрок заявок: в одиночной игре первый хранитель уровня.
-    fn local_player(&self) -> u8 {
-        self.players.iter().copied().min().unwrap_or(0)
     }
 
     /// `TaskManager.resetCreatures(playerId)` по завершении выбора комнаты:
@@ -296,11 +297,11 @@ impl World {
         &mut self,
         kwd: &KwdFile,
         room_id: u8,
+        player_id: u8,
         wave: &[(i32, i32)],
         plots: &[(u16, u16)],
         placement_announced: &mut bool,
     ) -> Vec<Point> {
-        let player_id = self.local_player();
         let Some(room) = kwd.rooms.as_ref().and_then(|rooms| rooms.get(&room_id)).cloned() else {
             return Vec::new();
         };
@@ -342,7 +343,7 @@ impl World {
 
     /// Один тайл стройки: смена владельца и террейна, затем регистрация
     /// инстанса (загрузка комнаты, если тайл уже в комнате).
-    fn build_room_tile(
+    pub(super) fn build_room_tile(
         &mut self,
         kwd: &KwdFile,
         x: u16,
@@ -355,19 +356,120 @@ impl World {
             tile.owner_id = player_id;
         }
         self.change_terrain(kwd, x, y, room.terrain_id);
-        // `mapController.updateRooms`: loadRoom на построенных тайлах;
-        // новый инстанс сразу получает мебель и хранилища (`construct`) и
-        // регистрацию золота (`addGoldCapacityToPlayer` уже внутри).
-        self.load_room(kwd, x, y, None);
-        if let Some(room_index) = self.tile(x, y).and_then(|tile| tile.room_id) {
+        let point = (x, y);
+        let mut adjacent = Vec::new();
+        // For one slab Java iterates its default-capacity HashSet<Point>.
+        // There are at most five points, so the table stays at 16 buckets.
+        let mut neighbours: Vec<_> = super::dig_work::around(point)
+            .filter(|&tile| tile != point)
+            .collect();
+        neighbours.sort_by_key(|&(x, y)| {
+            let hash = 31 * u32::from(x) + u32::from(y);
+            (hash ^ (hash >> 16)) & 15
+        });
+        for neighbour in neighbours {
+            let Some(tile) = self.tile(neighbour.0, neighbour.1) else { continue };
+            let Some(index) = tile.room_id else { continue };
+            if tile.owner_id == player_id
+                && self.rooms.get(index as usize).is_some_and(|other| {
+                    !other.destroyed && other.room_id == room.room_id && other.owner_id == player_id
+                })
+                && !adjacent.contains(&index)
+            {
+                adjacent.push(index);
+            }
+        }
+
+        // Java extends the first matching controller in place. That controller's
+        // stored objects remain stored; only the secondary controllers are retired.
+        let room_index = if let Some((&primary, rest)) = adjacent.split_first() {
+            let mut instance = self.rooms[primary as usize].clone();
+            let kept_beds = self.room_lair_beds(primary);
+            if room.room_id == 15 {
+                self.remove_casino_furniture(primary);
+            }
+            self.remove_room_furniture(kwd, &instance, &kept_beds, &[]);
+            if let Some(hatchery) = self.hatcheries.get_mut(&primary) {
+                hatchery.coops.clear();
+            }
+            let mut transferred_beds = Vec::new();
+            for &secondary in rest {
+                instance.coordinates.extend_from_slice(&self.rooms[secondary as usize].coordinates);
+                let beds = self.room_lair_beds(secondary);
+                self.detach_lair_items(secondary);
+                self.remove_room_instance(kwd, secondary, &beds);
+                let retired = &mut self.rooms[secondary as usize];
+                retired.coordinates.clear();
+                retired.wall_sections.clear();
+                retired.health = 0;
+                retired.max_health = 0;
+                transferred_beds.extend(beds);
+            }
+            instance.coordinates.push(point);
+            self.write_constructed_room(kwd, primary, instance);
+            self.construct_single_room_furniture(kwd, primary);
+            self.resize_constructed_room(kwd, primary);
+            self.reattach_lairs(&transferred_beds, kwd);
+            primary
+        } else {
+            let room_index = self.rooms.len() as u32;
+            self.write_constructed_room(kwd, room_index, super::RoomInstance {
+                room_id: room.room_id,
+                terrain_id: room.terrain_id,
+                has_thing: false,
+                direction: None,
+                initial_health: 100,
+                coordinates: vec![point],
+                owner_id: player_id,
+                health: 0,
+                max_health: 0,
+                destroyed: false,
+                wall_sections: Vec::new(),
+            });
             self.construct_single_room_furniture(kwd, room_index);
             self.register_built_room(kwd, room_index);
-            // `MapController.notifyTileChange` -> `onTileOwnerChanged` и
-            // `PlayerRoomControl.onBuild` -> `onRoomBuilt`.
-            self.on_tile_owner_changed(&[(x, y)]);
-            self.on_room_built_fog(player_id, room_index);
-        }
+            room_index
+        };
+        self.research.set_room_owned(player_id, room.room_id, true);
+        self.on_tile_owner_changed(&[point]);
+        self.on_room_built_fog(player_id, room_index);
         self.mark_dirty(kwd, x, y);
+    }
+
+    fn write_constructed_room(
+        &mut self,
+        kwd: &KwdFile,
+        index: u32,
+        mut instance: super::RoomInstance,
+    ) {
+        Self::finish_room(&mut instance);
+        instance.coordinates.dedup();
+        instance.wall_sections = self.find_wall_sections(kwd, &instance);
+        instance.health = 0;
+        instance.max_health = 0;
+        for &(x, y) in &instance.coordinates {
+            if let Some(tile) = self.tile_mut(x, y) {
+                tile.room_id = Some(index);
+                instance.health += tile.health;
+                instance.max_health += tile.max_health;
+            }
+        }
+        if let Some(existing) = self.rooms.get_mut(index as usize) {
+            *existing = instance;
+        } else {
+            self.rooms.push(instance);
+        }
+    }
+
+    fn resize_constructed_room(&mut self, kwd: &KwdFile, index: u32) {
+        let size = self.rooms[index as usize].coordinates.len();
+        self.resize_treasury_room(kwd, index, size);
+        self.resize_lair_room(index, size);
+        if let Some(hatchery) = self.hatcheries.get_mut(&index) {
+            hatchery.max_capacity = size as i32;
+        }
+        self.register_library_room(index);
+        self.register_workshop_room(kwd, index);
     }
 
     /// Порт `GameWorldController.sell` для одиночного тайла (Java
@@ -375,24 +477,16 @@ impl World {
     /// затем своя дверь (`sellDoor`); `true` — тайл продан как ловушка или
     /// дверь, комнаты на нём нет. `getMapData().getTile(tile) == null` даёт
     /// ложь — тайл вне карты не продаётся.
-    fn sell_trap_or_door(&mut self, kwd: &KwdFile, tile: (i32, i32)) -> bool {
+    fn sell_trap_or_door(&mut self, kwd: &KwdFile, tile: (i32, i32), player_id: u8) -> bool {
         let (Ok(x), Ok(y)) = (u16::try_from(tile.0), u16::try_from(tile.1)) else {
             return false;
         };
         if !self.tile(x, y).is_some() {
             return false;
         }
-        let player_id = self.local_player();
         self.sell_trap(kwd, (x, y), player_id) || self.sell_door(kwd, (x, y), player_id)
     }
 
-    /// Продажа тайлов волны: порт `sellRoomTiles` — каждый sellable-тайл
-    /// меняется по одному (`sell_tiles`), уцелевшие комнатные тайлы
-    /// пересобираются в новые инстансы.
-    fn apply_sell_wave(&mut self, kwd: &KwdFile, wave: &[(i32, i32)]) -> Vec<Point> {
-        let player_id = self.local_player();
-        self.sell_tiles(kwd, wave, player_id)
-    }
 }
 
 #[cfg(test)]
@@ -512,7 +606,8 @@ mod tests {
             );
         }
         with(&mut kwd);
-        let world = World::new(&kwd, &[PLAYER]).expect("world");
+        let players: Vec<u8> = kwd.players.as_ref().unwrap().keys().copied().collect();
+        let world = World::new(&kwd, &players).expect("world");
         (kwd, world)
     }
 
@@ -520,7 +615,7 @@ mod tests {
     fn waves_sweep_diagonals_from_end() {
         // start (0, 0), end (2, 1): width 2, height 1.
         let mut request = ActiveSelection {
-            selection: RoomSelection::sell((0, 0), (2, 1)),
+            selection: RoomSelection::sell((0, 0), (2, 1), PLAYER),
             width: 2,
             height: 1,
             wave: 0,
@@ -540,7 +635,7 @@ mod tests {
     #[test]
     fn single_tile_is_one_wave() {
         let mut request = ActiveSelection {
-            selection: RoomSelection::sell((3, 3), (3, 3)),
+            selection: RoomSelection::sell((3, 3), (3, 3), PLAYER),
             width: 0,
             height: 0,
             wave: 0,
@@ -576,7 +671,7 @@ mod tests {
         });
         let mut world = world;
 
-        world.queue_room_sell((2, 2), (2, 2));
+        world.queue_room_sell((2, 2), (2, 2), PLAYER);
         world.process_room_actions(&kwd);
 
         assert!(world.traps()[0].removed, "ловушка продана");
@@ -605,7 +700,7 @@ mod tests {
             .expect("door");
         assert!(world.build_door(id));
 
-        world.queue_room_sell((2, 2), (2, 2));
+        world.queue_room_sell((2, 2), (2, 2), PLAYER);
         world.process_room_actions(&kwd);
 
         assert!(world.door(id).is_none(), "дверь продана");
@@ -623,7 +718,7 @@ mod tests {
         assert!(world.tile(2, 2).unwrap().room_id.is_some(), "казна собрана");
         world.take_game_events();
 
-        world.queue_room_sell((2, 2), (2, 2));
+        world.queue_room_sell((2, 2), (2, 2), PLAYER);
         world.process_room_actions(&kwd);
 
         let tile = world.tile(2, 2).unwrap();
@@ -655,6 +750,261 @@ mod tests {
         })
     }
 
+    #[test]
+    fn room_input_keeps_its_keeper_on_campaign_roster() {
+        use std::time::Duration;
+
+        let (kwd, mut world) = build_test_world(|kwd| {
+            for player_id in [1, NEUTRAL] {
+                kwd.players.as_mut().unwrap().insert(player_id, Player {
+                    player_id,
+                    ..Player::default()
+                });
+            }
+        });
+        assert_eq!(world.add_gold(&kwd, PLAYER, None, 1000), 0);
+        let mut simulation = crate::level_simulation::LevelSimulation::new(&world, 1);
+        let point = (4, 1);
+
+        simulation.queue_room_build(point, point, 1, PLAYER);
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(50), |_, _| {});
+        assert_eq!(world.tile(4, 1).unwrap().terrain_id, TREASURY);
+        assert_eq!(world.tile(4, 1).unwrap().owner_id, PLAYER);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 900);
+        assert_eq!(world.keeper(1).unwrap().gold(), 0);
+        assert_eq!(world.keeper(NEUTRAL).unwrap().gold(), 0);
+
+        // The heroes cannot sell a room belonging to the keeper.
+        simulation.queue_room_sell(point, point, 1);
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(100), |_, _| {});
+        assert_eq!(world.tile(4, 1).unwrap().terrain_id, TREASURY);
+
+        simulation.queue_room_sell(point, point, PLAYER);
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(150), |_, _| {});
+        assert_eq!(world.tile(4, 1).unwrap().terrain_id, ROCK);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 950);
+        assert_eq!(world.keeper(1).unwrap().gold(), 0);
+        assert_eq!(world.keeper(NEUTRAL).unwrap().gold(), 0);
+    }
+
+    #[test]
+    fn adding_a_treasury_slab_keeps_one_controller_and_its_gold() {
+        let (kwd, mut world) = build_test_world(|_| {});
+        let primary = world.tile(2, 2).unwrap().room_id.unwrap();
+        assert_eq!(world.add_gold(&kwd, PLAYER, None, 1000), 0);
+        world.queue_room_build((3, 2), (3, 2), 1, PLAYER);
+        world.process_room_actions(&kwd);
+        assert_eq!(world.tile(3, 2).unwrap().room_id, Some(primary));
+        assert_eq!(world.rooms[primary as usize].coordinates, vec![(2, 2), (3, 2)]);
+        assert_eq!(world.room_type_count(PLAYER, 1), 1);
+        let treasury = world.treasury(primary).unwrap();
+        assert_eq!(treasury.max_capacity(), 2000);
+        assert_eq!(treasury.piles().collect::<Vec<_>>(), vec![((2, 2), 900)]);
+        assert_eq!(world.gold_max(PLAYER), 2000);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 900);
+        assert_eq!(world.loose_gold_at((2, 2)), 0);
+    }
+
+    #[test]
+    fn treasury_controller_is_selected_by_catalog_not_numeric_id() {
+        const CUSTOM_TREASURY_ID: u8 = 7;
+        let (kwd, mut world) = build_test_world(|kwd| {
+            let rooms = kwd.rooms.as_mut().unwrap();
+            let mut room = rooms.remove(&1).unwrap();
+            room.room_id = CUSTOM_TREASURY_ID;
+            rooms.insert(CUSTOM_TREASURY_ID, room.clone());
+            kwd.rooms_by_terrain_id.as_mut().unwrap().insert(TREASURY, room);
+        });
+        let primary = world.tile(2, 2).unwrap().room_id.unwrap();
+        assert_eq!(world.add_gold(&kwd, PLAYER, None, 1000), 0);
+        world.queue_room_build((3, 2), (3, 2), CUSTOM_TREASURY_ID, PLAYER);
+        world.process_room_actions(&kwd);
+        assert_eq!(world.gold_max(PLAYER), 2000);
+        assert_eq!(world.treasury(primary).unwrap().used_capacity(), 900);
+
+        world.queue_room_build((1, 1), (1, 1), CUSTOM_TREASURY_ID, PLAYER);
+        world.process_room_actions(&kwd);
+        let separate = world.tile(1, 1).unwrap().room_id.unwrap();
+        assert_ne!(separate, primary);
+        assert_eq!(world.treasury(separate).unwrap().max_capacity(), 1000);
+        assert_eq!(world.gold_max(PLAYER), 3000);
+    }
+
+    #[test]
+    fn inserting_the_middle_slab_retires_secondary_and_reabsorbs_its_gold() {
+        let (kwd, mut world) = build_test_world(|_| {});
+        let left = world.tile(2, 2).unwrap().room_id.unwrap();
+        assert_eq!(world.add_gold(&kwd, PLAYER, None, 1000), 0);
+        world.queue_room_build((4, 2), (4, 2), 1, PLAYER);
+        world.process_room_actions(&kwd);
+        let right = world.tile(4, 2).unwrap().room_id.unwrap();
+        assert_ne!(left, right);
+        assert_eq!(world.add_gold(&kwd, PLAYER, Some((4, 2)), 200), 0);
+
+        // Java HashSet bucket 0 at (2,2) precedes bucket 14 at (4,2).
+        world.queue_room_build((3, 2), (3, 2), 1, PLAYER);
+        world.process_room_actions(&kwd);
+        for x in 2..=4 {
+            assert_eq!(world.tile(x, 2).unwrap().room_id, Some(left));
+        }
+        assert!(world.rooms[right as usize].destroyed);
+        assert!(world.rooms[right as usize].coordinates.is_empty());
+        assert!(world.treasury(right).is_none());
+        assert_eq!(world.rooms[left as usize].coordinates, vec![(2, 2), (3, 2), (4, 2)]);
+        assert_eq!(world.room_type_count(PLAYER, 1), 1);
+        assert_eq!(world.gold_max(PLAYER), 3000);
+        assert_eq!(world.treasury(left).unwrap().used_capacity(), 850);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 850);
+        assert_eq!(world.loose_gold_at((4, 2)), 150);
+        world.tick_loose_objects(&kwd);
+        assert_eq!(world.loose_gold_at((4, 2)), 0);
+        assert_eq!(world.treasury(left).unwrap().used_capacity(), 1000);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 1000);
+    }
+
+    #[test]
+    fn same_type_foreign_room_is_not_absorbed_on_construction_or_sale() {
+        for foreign in [1, NEUTRAL] {
+            let (kwd, mut world) = build_test_world(|kwd| {
+                kwd.players.as_mut().unwrap().insert(foreign, Player {
+                    player_id: foreign,
+                    ..Player::default()
+                });
+            });
+            let room = &kwd.rooms.as_ref().unwrap()[&1];
+            world.build_room_tile(&kwd, 4, 2, room, foreign);
+            let foreign_index = world.tile(4, 2).unwrap().room_id.unwrap();
+            assert_eq!(world.add_gold(&kwd, PLAYER, None, 1000), 0);
+            world.queue_room_build((3, 2), (3, 2), 1, PLAYER);
+            world.process_room_actions(&kwd);
+            world.queue_room_sell((2, 2), (2, 2), PLAYER);
+            world.process_room_actions(&kwd);
+
+            let owned = world.tile(3, 2).unwrap().room_id.unwrap();
+            assert_ne!(owned, foreign_index);
+            assert_eq!(world.rooms[owned as usize].coordinates, vec![(3, 2)]);
+            assert_eq!(world.tile(4, 2).unwrap().owner_id, foreign);
+            assert_eq!(world.tile(4, 2).unwrap().room_id, Some(foreign_index));
+            assert_eq!(world.rooms[foreign_index as usize].coordinates, vec![(4, 2)]);
+            assert!(!world.rooms[foreign_index as usize].destroyed);
+            assert_eq!(world.room_type_count(PLAYER, 1), 1);
+            assert_eq!(world.room_type_count(foreign, 1), 1);
+            assert_eq!(world.gold_max(PLAYER), 1000);
+            assert_eq!(world.gold_max(foreign), 1000);
+        }
+    }
+
+    #[test]
+    fn expanding_a_hatchery_rebuilds_furniture_without_resetting_its_eggs() {
+        use crate::navigation::JavaRandom;
+        use crate::world::hatchery::HATCHERY_ROOM_ID;
+
+        const HATCHERY: u8 = 5;
+        const COOP: u8 = 77;
+
+        let (kwd, mut world) = build_test_world(|kwd| {
+            kwd.map.as_mut().unwrap().tiles[2 + 2 * 6].terrain_id = FLOOR;
+            kwd.terrain_tiles.as_mut().unwrap().insert(HATCHERY, Terrain {
+                terrain_id: HATCHERY,
+                flags: terrain_flag::ROOM | terrain_flag::OWNABLE,
+                ..Terrain::default()
+            });
+            let room = Room {
+                room_id: HATCHERY_ROOM_ID,
+                terrain_id: HATCHERY,
+                tile_construction: TileConstruction::Normal,
+                flags: room_flag::PLACEABLE_ON_LAND | room_flag::BUILDABLE,
+                objects: [COOP, 0, 0, 0, 0, 0, 0, 0],
+                ..Room::default()
+            };
+            kwd.rooms.as_mut().unwrap().insert(HATCHERY_ROOM_ID, room.clone());
+            kwd.rooms_by_terrain_id.as_mut().unwrap().insert(HATCHERY, room);
+        });
+        let room = &kwd.rooms.as_ref().unwrap()[&HATCHERY_ROOM_ID];
+        for y in 1..=3 {
+            for x in 1..=3 {
+                world.build_room_tile(&kwd, x, y, room, PLAYER);
+            }
+        }
+        let index = world.tile(2, 2).unwrap().room_id.unwrap();
+        let old_coop = world.hatcheries[&index].coops[0];
+        world.tick_chicken_spawn(&kwd, 0.1, 0.1, &mut JavaRandom::new(1));
+        assert_eq!(world.hatcheries[&index].used_capacity, 1);
+        let last_spawn = world.hatcheries[&index].last_spawn_time;
+
+        for y in 1..=3 {
+            world.build_room_tile(&kwd, 4, y, room, PLAYER);
+        }
+        assert_eq!(world.hatcheries.len(), 1);
+        assert_eq!(world.tile(4, 3).unwrap().room_id, Some(index));
+        let hatchery = &world.hatcheries[&index];
+        assert_eq!(hatchery.max_capacity, 12);
+        assert_eq!(hatchery.used_capacity, 1);
+        assert_eq!(hatchery.last_spawn_time, last_spawn);
+        assert!(hatchery.spawned);
+        assert!(world.object(old_coop).is_none());
+        assert_eq!(hatchery.coops.len(), 1);
+        assert_eq!(world.objects().filter(|(_, object)| object.object_id == COOP).count(), 1);
+    }
+
+    #[test]
+    fn merging_lairs_reuses_both_existing_beds() {
+        use crate::world::{lair::LAIR_ROOM_ID, WorldObject};
+
+        const LAIR_TERRAIN: u8 = 5;
+        const BED: u8 = 96;
+
+        let (kwd, mut world) = build_test_world(|kwd| {
+            kwd.map.as_mut().unwrap().tiles[2 + 2 * 6].terrain_id = FLOOR;
+            kwd.terrain_tiles.as_mut().unwrap().insert(LAIR_TERRAIN, Terrain {
+                terrain_id: LAIR_TERRAIN,
+                flags: terrain_flag::ROOM | terrain_flag::OWNABLE,
+                ..Terrain::default()
+            });
+            let room = Room {
+                room_id: LAIR_ROOM_ID,
+                terrain_id: LAIR_TERRAIN,
+                tile_construction: TileConstruction::Normal,
+                flags: room_flag::PLACEABLE_ON_LAND | room_flag::BUILDABLE,
+                ..Room::default()
+            };
+            kwd.rooms.as_mut().unwrap().insert(LAIR_ROOM_ID, room.clone());
+            kwd.rooms_by_terrain_id.as_mut().unwrap().insert(LAIR_TERRAIN, room);
+        });
+        let room = &kwd.rooms.as_ref().unwrap()[&LAIR_ROOM_ID];
+        let mut old_beds = Vec::new();
+        for x in [2, 4] {
+            world.build_room_tile(&kwd, x, 2, room, PLAYER);
+            let room_index = world.tile(x, 2).unwrap().room_id.unwrap();
+            let bed = world.push_object(WorldObject {
+                object_id: BED,
+                owner_id: PLAYER,
+                position: [f32::from(x), 0.0, 2.0],
+                rotation: 0.0,
+                additional_mesh: None,
+                library_item: None,
+                loose_gold: None,
+                loose_gold_max: None,
+                health: None,
+                damage: 0,
+                regeneration: 0,
+                regeneration_time: None,
+                decay: None,
+            });
+            world.lairs.get_mut(&room_index).unwrap().move_bed(bed, (x, 2));
+            old_beds.push(((x, 2), bed));
+        }
+        let retired = world.tile(4, 2).unwrap().room_id.unwrap();
+        world.build_room_tile(&kwd, 3, 2, room, PLAYER);
+        let merged = world.tile(3, 2).unwrap().room_id.unwrap();
+        let storage = world.lair(merged).unwrap();
+        assert_eq!(storage.beds().collect::<Vec<_>>(), old_beds);
+        assert_eq!(storage.used_capacity(), 2);
+        assert_eq!(storage.max_capacity(), 3);
+        assert!(world.lair(retired).is_none());
+        assert!(old_beds.iter().all(|&(_, bed)| world.object(bed).is_some()));
+    }
+
     /// OD-1 F1 (аудит п.3): тайл волны стройки повторно проходит
     /// `isConstructionBlocked` — дверь, поставленная после валидации, но до
     /// волны своего тайла, не перекрывается комнатой
@@ -677,7 +1027,7 @@ mod tests {
 
         // Закладка 1×4 на (1..4, 1): волна 0 валидирует рамку и строит
         // угол от конца — (4, 1).
-        world.queue_room_build((1, 1), (4, 1), 1);
+        world.queue_room_build((1, 1), (4, 1), 1, PLAYER);
         world.process_room_actions(&kwd);
         assert_eq!(world.tile(4, 1).unwrap().terrain_id, TREASURY);
 
@@ -709,7 +1059,7 @@ mod tests {
         world.take_game_events();
 
         // Первая волна строит (4, 1), якорь — угол всей закладки (1, 1).
-        world.queue_room_build((1, 1), (4, 1), 1);
+        world.queue_room_build((1, 1), (4, 1), 1, PLAYER);
         world.process_room_actions(&kwd);
 
         let events = world.take_game_events();
@@ -754,7 +1104,7 @@ mod tests {
         assert!(world.tile(2, 2).unwrap().room_id.is_some(), "казна собрана");
         world.take_game_events();
 
-        world.queue_room_sell((2, 2), (3, 2));
+        world.queue_room_sell((2, 2), (3, 2), PLAYER);
         // Волна на такт: (3, 2) — дверь, (2, 2) — тайл комнаты.
         world.process_room_actions(&kwd);
         world.process_room_actions(&kwd);

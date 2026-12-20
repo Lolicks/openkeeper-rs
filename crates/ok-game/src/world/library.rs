@@ -90,6 +90,12 @@ impl LibraryStorage {
         self.furniture.get(index).map(|&(tile, _)| tile)
     }
 
+    /// Rebuilding cabinets must not discard the books/specials already stored.
+    pub(super) fn clear_furniture(&mut self) {
+        self.furniture.clear();
+        self.wall_furniture.clear();
+    }
+
     pub(super) fn add_shelf(&mut self, tile: (u16, u16), furniture: WorldObjectId) {
         self.furniture.push((tile, furniture));
     }

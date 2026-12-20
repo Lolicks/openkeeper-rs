@@ -491,8 +491,7 @@ pub struct WorldActionPoint {
 /// Порт `Thing.HeroParty`: партия героев уровня.
 ///
 /// В мир существа партии пока не превращаются (`CREATE_HERO_PARTY` не
-/// реализован), поэтому хранится только описание и `trigger_id`; условия
-/// `PARTY_*`, которым нужны участники, остаются TODO.
+/// Party conditions bind the first spawned party and preserve its member IDs.
 #[derive(Debug, Clone, Default)]
 pub struct WorldHeroParty {
     pub trigger_id: u16,
@@ -502,6 +501,8 @@ pub struct WorldHeroParty {
     pub member_count: usize,
     /// `PartyController.isCreated`; без спавна партии всегда `false`.
     pub created: bool,
+    /// PartyTriggerControl retains the first instance and its members.
+    pub(crate) first_members: Vec<WorldCreatureId>,
 }
 
 /// Порт `EntityInstance.getCoordinatesAsMatrix()`.
@@ -1380,6 +1381,7 @@ impl World {
             }
         }
         world.init_keeper_ai(kwd, opponents.is_some());
+        world.init_dig_tasks(kwd);
 
         Some(world)
     }
@@ -2101,9 +2103,8 @@ impl World {
                 party_id: party.id,
                 name: party.name.clone(),
                 member_count: party.hero_party_members.len(),
-                // Партия создаётся действием `CREATE_HERO_PARTY`/спавном;
-                // в порте этого ещё нет.
                 created: false,
+                first_members: Vec::new(),
             });
         }
     }
@@ -2452,9 +2453,8 @@ impl World {
         }
     }
 
-    /// Регистрация breach-слушателей триггеров (`PlayerTriggerControl
-    /// .onDungeonBreached/onEnemyBreached`): вызываются из `damage_tile`
-    /// в порядке «подземелье владельцу, затем враг работнику».
+    /// Optional observation callbacks for damage_tile, distinct from the
+    /// campaign TriggerSystem's synchronous world-mutating handlers.
     pub fn set_breach_callbacks(
         &mut self,
         on_dungeon_breach: Option<Box<dyn FnMut(u8) + 'static>>,
@@ -2464,8 +2464,7 @@ impl World {
         self.on_enemy_breach = on_enemy_breach;
     }
 
-    /// Зарегистрированы ли breach-слушатели (повторная регистрация при
-    /// смене экземпляра `World` у того же `TriggerSystem`).
+    /// Whether any optional breach observation callbacks are registered.
     pub fn has_breach_callbacks(&self) -> bool {
         self.on_dungeon_breach.is_some() || self.on_enemy_breach.is_some()
     }
@@ -2629,6 +2628,23 @@ impl World {
         y: u16,
         thing: Option<&ok_assets::kwd::things::RoomThing>,
     ) {
+        self.load_room_inner(kwd, x, y, thing, false);
+    }
+
+    /// Rebuild an affected room from its unbound tiles. An adjacent working
+    /// controller (including a neighbor of another keeper) is not displaced.
+    fn reload_room_after_removal(&mut self, kwd: &KwdFile, x: u16, y: u16) {
+        self.load_room_inner(kwd, x, y, None, true);
+    }
+
+    fn load_room_inner(
+        &mut self,
+        kwd: &KwdFile,
+        x: u16,
+        y: u16,
+        thing: Option<&ok_assets::kwd::things::RoomThing>,
+        rebuilding: bool,
+    ) {
         let Some(tile) = self.tile(x, y) else {
             return;
         };
@@ -2675,7 +2691,7 @@ impl World {
             instance.destroyed = owner_missing || instance.initial_health == 0;
         }
 
-        self.find_room(kwd, x, y, &mut instance);
+        self.find_room(kwd, x, y, &mut instance, rebuilding);
         Self::finish_room(&mut instance);
         // Порт `MapController.loadRoom`: `WallSection.findWallSections`
         // вызывается для каждой комнаты (`hasRoomWalls` — только оптимизация
@@ -2703,11 +2719,21 @@ impl World {
     }
 
     /// Порт `findRoom`: рекурсивный flood-fill по 4 сторонам.
-    fn find_room(&mut self, kwd: &KwdFile, x: u16, y: u16, instance: &mut RoomInstance) {
+    fn find_room(
+        &self,
+        kwd: &KwdFile,
+        x: u16,
+        y: u16,
+        instance: &mut RoomInstance,
+        rebuilding: bool,
+    ) {
         let Some(tile) = self.tile(x, y) else {
             return;
         };
         if !Self::has_flag(kwd, tile.terrain_id, terrain_flag::ROOM) {
+            return;
+        }
+        if rebuilding && (tile.room_id.is_some() || tile.owner_id != instance.owner_id) {
             return;
         }
         if instance.coordinates.contains(&(x, y)) {
@@ -2718,16 +2744,16 @@ impl World {
         }
         instance.coordinates.push((x, y));
         if y > 0 {
-            self.find_room(kwd, x, y - 1, instance);
+            self.find_room(kwd, x, y - 1, instance, rebuilding);
         }
         if x + 1 < self.width {
-            self.find_room(kwd, x + 1, y, instance);
+            self.find_room(kwd, x + 1, y, instance, rebuilding);
         }
         if y + 1 < self.height {
-            self.find_room(kwd, x, y + 1, instance);
+            self.find_room(kwd, x, y + 1, instance, rebuilding);
         }
         if x > 0 {
-            self.find_room(kwd, x - 1, y, instance);
+            self.find_room(kwd, x - 1, y, instance, rebuilding);
         }
     }
 
@@ -2917,6 +2943,18 @@ impl World {
         player_id: u8,
         worker: Option<WorldCreatureId>,
     ) {
+        self.apply_claim_tile_with_triggers(kwd, x, y, player_id, worker, None);
+    }
+
+    fn apply_claim_tile_with_triggers(
+        &mut self,
+        kwd: &KwdFile,
+        x: u16,
+        y: u16,
+        player_id: u8,
+        worker: Option<WorldCreatureId>,
+        triggers: Option<&mut crate::TriggerSystem>,
+    ) {
         let Some(tile) = self.tile(x, y).cloned() else {
             return;
         };
@@ -2941,7 +2979,7 @@ impl World {
                     }
                 }
             } else {
-                self.damage_tile_with_worker(kwd, (x, y), player_id, worker);
+                self.damage_tile_with_worker(kwd, (x, y), player_id, worker, triggers);
             }
         } else {
             self.heal_tile_with_worker(kwd, x, y, player_id, worker);
@@ -2950,15 +2988,16 @@ impl World {
 
     /// Порт `damageTile` — возвращает добытое золото.
     pub fn damage_tile(&mut self, kwd: &KwdFile, x: u16, y: u16, player_id: u8) -> i32 {
-        self.damage_tile_with_worker(kwd, (x, y), player_id, None)
+        self.damage_tile_with_worker(kwd, (x, y), player_id, None, None)
     }
 
-    fn damage_tile_with_worker(
+    pub(crate) fn damage_tile_with_worker(
         &mut self,
         kwd: &KwdFile,
         (x, y): (u16, u16),
         player_id: u8,
         worker: Option<WorldCreatureId>,
+        triggers: Option<&mut crate::TriggerSystem>,
     ) -> i32 {
         let Some(tile) = self.tile(x, y).cloned() else {
             return 0;
@@ -3027,6 +3066,11 @@ impl World {
                 && tile.owner_id != player_id
                 && t.destroyed_type_terrain_id != t.terrain_id
             {
+                // Java dispatches these scripts synchronously before
+                // replacing the breached tile, in owner -> attacker order.
+                if let Some(triggers) = triggers {
+                    triggers.on_breach(kwd, self, tile.owner_id, player_id);
+                }
                 if let Some(cb) = &mut self.on_dungeon_breach {
                     cb(tile.owner_id);
                 }

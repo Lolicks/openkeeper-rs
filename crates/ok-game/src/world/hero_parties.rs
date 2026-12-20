@@ -175,6 +175,7 @@ impl World {
             creature.hero_party_id = i32::from(party_thing.id);
             creature.hero_objective_kind = member.objective;
             creature.hero_objective_target = good_creature_objective_target(member);
+            creature.hero_objective_action_point_id = member.objective_target_action_point_id;
             // `Party(partyController.getId())`: экземпляр этого спавна.
             creature.party_id = Some(party_instance_id);
             // `addMemberInstance` хранит член по вещи в `SequencedMap` —
@@ -253,7 +254,12 @@ impl World {
             .iter_mut()
             .find(|party| party.party_id == party_thing.id)
         {
-            party.created = true;
+            // Java binds the trigger to its first PartyController and never
+            // rebinds it to later waves with the same editor party ID.
+            if !party.created {
+                party.first_members.clone_from(&spawned);
+                party.created = true;
+            }
         }
         spawned
     }
@@ -322,8 +328,8 @@ impl World {
     /// членов и флаг `FOLLOWER` хранит существо с момента спавна
     /// (`hero_party_member_index`, `hero_follower`).
     pub(super) fn check_parties_for_leader_succession(&mut self) {
-        // (экземпляр партии, лидер, его вид задачи, его цель)
-        let mut fallen_leaders: Vec<(u32, WorldCreatureId, u8, i32)> = Vec::new();
+        // (экземпляр партии, лидер, вид и цели его задачи)
+        let mut fallen_leaders: Vec<(u32, WorldCreatureId, u8, i32, i32)> = Vec::new();
         for (index, creature) in self.creatures.iter().enumerate() {
             if creature.is_leader && creature.is_incapacitated() {
                 if let Some(party) = creature.party_id {
@@ -332,11 +338,12 @@ impl World {
                         WorldCreatureId(index),
                         creature.hero_objective_kind,
                         creature.hero_objective_target,
+                        creature.hero_objective_action_point_id,
                     ));
                 }
             }
         }
-        for (party, leader, kind, target) in fallen_leaders {
+        for (party, leader, kind, target, action_point_id) in fallen_leaders {
             // Первый в порядке членов партии стоящий ведомый с
             // `FOLLOWER` (`checkPartyLeader`: обход `members.entrySet()`).
             let Some(candidate) = self
@@ -358,6 +365,7 @@ impl World {
             let candidate_creature = &mut self.creatures[candidate.0];
             candidate_creature.hero_objective_kind = kind;
             candidate_creature.hero_objective_target = target;
+            candidate_creature.hero_objective_action_point_id = action_point_id;
             candidate_creature.is_leader = true;
             self.creatures[leader.0].is_leader = false;
         }
@@ -412,6 +420,7 @@ impl World {
                 // входит в состояние с новой точкой, даже если ещё тормозит.
                 let next = i32::from(ap.next_waypoint_id);
                 self.creatures[id.0].hero_objective_target = next;
+                self.creatures[id.0].hero_objective_action_point_id = next;
                 if next == 0 {
                     self.creatures[id.0].hero_objective_kind = objective::WAIT;
                 } else if let Some(ap) = self.action_points.iter().find(|p| i32::from(p.id) == next) {
@@ -484,6 +493,7 @@ impl World {
         let creature = &mut self.creatures[id.0];
         if wait_seconds <= 0.0 {
             creature.hero_objective_target = i32::from(next_waypoint_id);
+            creature.hero_objective_action_point_id = i32::from(next_waypoint_id);
             if next_waypoint_id == 0 {
                 creature.hero_objective_kind = objective::WAIT;
             }
@@ -1267,6 +1277,46 @@ mod tests {
                 _ => None,
             })
             .expect("party thing")
+    }
+
+    #[test]
+    fn party_trigger_counts_only_first_wave_and_keeps_removed_members() {
+        let (mut kwd, mut world) = fixture();
+        const FLAG_EQUAL: u32 = 0x008;
+
+        let test_condition = |id, id_next, id_child, kind, value| Trigger::Generic(TriggerGeneric {
+            common: TriggerCommon { id, id_next, id_child, repeat_times: 1,
+                data: HashMap::from([("value".to_string(), value)]), ..Default::default() },
+            trigger_type: kind,
+            comparison: Some(comparison_type::EQUAL_TO),
+        });
+        let flag = |id, flag_id| Trigger::Action(TriggerAction {
+            common: TriggerCommon { id, data: HashMap::from([
+                ("flagId".to_string(), flag_id),
+                ("flag".to_string(), FLAG_EQUAL),
+                ("value".to_string(), 1),
+            ]), ..Default::default() },
+            action_type: action_type::FLAG,
+        });
+        kwd.triggers = Some(vec![
+            test_condition(PARTY_TRIGGER_ID, 10, 9, target_type::PARTY_MEMBERS_KILLED, 1),
+            flag(9, 5),
+            test_condition(10, 0, 11, target_type::PARTY_MEMBERS_INCAPACITATED, 2),
+            flag(11, 6),
+        ]);
+        let first = world.spawn_hero_party(&kwd, party_thing(&kwd));
+        let second = world.spawn_hero_party(&kwd, party_thing(&kwd));
+        world.remove_creature(&kwd, first[0]);
+        world.creatures[first[1].0].condition = CreatureCondition::Unconscious;
+        world.creatures[second[0].0].health = None;
+        world.creatures[second[1].0].health = None;
+
+        let mut triggers = TriggerSystem::new();
+        for _ in 0..6 {
+            triggers.tick(&kwd, &mut world, 0.0, 0.0);
+        }
+        assert_eq!(triggers.state().flag(5), 1, "only the first wave's removed dead member");
+        assert_eq!(triggers.state().flag(6), 1, "removed dead member plus unconscious member");
     }
 
     /// `spawnHeroParty`: члены с позициями вещей, задачами и скоростью

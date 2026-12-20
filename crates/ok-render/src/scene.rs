@@ -722,8 +722,9 @@ struct App {
     interaction_kind: InteractionKind,
     /// Порт `InteractionState.itemId`: комната/дверь/ловушка/заклинание.
     interaction_item: i32,
-    /// Итог игры уже записан в `OPENKEEPER_RESULT_FILE` (пишем один раз).
-    result_reported: bool,
+    startup_error: Option<String>,
+    result_publication: ResultPublication,
+    next_result_retry: Instant,
     /// Итог показан экраном `EndGameState`: мир стоит, пока игрок не
     /// подтвердит (выход окна).
     end_game: Option<GameResult>,
@@ -7870,38 +7871,34 @@ impl App {
         }
     }
 
-    fn init_renderer(&mut self, window: &Window) {
+    fn init_renderer(&mut self, window: &Window) -> Result<(), String> {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let size = window.inner_size();
-        let handle = match window.window_handle() {
-            Ok(h) => h,
-            Err(e) => {
-                log::error!("нет дескриптора окна: {e}");
-                return;
-            }
+        let handle = window.window_handle()
+            .map_err(|error| format!("Не удалось получить дескриптор игрового окна: {error}"))?;
+        let RawWindowHandle::Win32(window_handle) = handle.as_raw() else {
+            return Err("Игровое окно не поддерживает Win32.".to_string());
         };
-        let hwnd = match handle.as_raw() {
-            RawWindowHandle::Win32(w) => windows::Win32::Foundation::HWND(
-                w.hwnd.get() as *mut core::ffi::c_void,
-            ),
-            _ => {
-                log::error!("платформа окна не Win32");
-                return;
-            }
-        };
-        match d3d9::Renderer::with_display(hwnd, size.width.max(1), size.height.max(1), self.menu_settings.display) {
-            Ok(mut r) => {
-                // HUD может загрузиться раньше создания устройства D3D.
-                r.set_hud_enabled(self.hud_assets.is_none() && !self.widescreen);
-                log::warn!("D3D9 адаптер: {}", d3d9::adapter_info());
-                self.renderer = Some(r);
-                // Сцена зальётся на первом RedrawRequested (окно уже показано)
-            }
-            Err(e) => {
-                log::error!("D3D9 init: {e}");
-            }
+        let hwnd = windows::Win32::Foundation::HWND(
+            window_handle.hwnd.get() as *mut core::ffi::c_void,
+        );
+        let mut renderer = d3d9::Renderer::with_display(
+            hwnd, size.width.max(1), size.height.max(1), self.menu_settings.display,
+        ).map_err(|error| format!(
+            "Не удалось запустить Direct3D 9 в игре: {error}\nПроверьте драйвер видеокарты или попробуйте оконный режим."
+        ))?;
+        renderer.set_hud_enabled(self.hud_assets.is_none() && !self.widescreen);
+        log::warn!("D3D9 адаптер: {}", d3d9::adapter_info());
+        self.renderer = Some(renderer);
+        Ok(())
+    }
+
+    fn fail_startup(&mut self, event_loop: &ActiveEventLoop, error: String) {
+        if let Some(window) = &self.window {
+            window.set_visible(false);
         }
-        window.request_redraw();
+        self.startup_error = Some(error);
+        event_loop.exit();
     }
 }
 
@@ -7938,16 +7935,6 @@ impl ApplicationHandler for App {
             Ok(window) => {
                 if self.menu_settings.display.fullscreen {
                     self.menu_settings.display.apply_window(&window, (960.0, 600.0));
-                }
-                // Руку рисуем сами; системный курсор Windows скрыт.
-                window.set_cursor_visible(false);
-                // Winit не всегда перебивает ShowCursor-счётчик окна: гасим
-                // его до отрицательного значения (как иначе курсор остаётся).
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::UI::WindowsAndMessaging::ShowCursor;
-                    // windows-rs 0.61: ShowCursor(bool); счётчик уходит < 0.
-                    while ShowCursor(false) >= 0 {}
                 }
                 // Стартовая позиция руки — центр окна (до первого движения мыши).
                 let size = window.inner_size();
@@ -8016,6 +8003,10 @@ impl ApplicationHandler for App {
                     Ok(roster) => ok_game::World::skirmish(&self.kwd, &roster),
                     Err(_) => ok_game::World::new(&self.kwd, &player_ids),
                 };
+                if self.world.is_none() {
+                    self.fail_startup(event_loop, "Не удалось создать мир уровня. Проверьте файлы карты и каталоги DK2.".to_string());
+                    return;
+                }
                 // Порт `GameClientState`: туман войны включён для локального
                 // игрока с начальным раскрытием уровня.
                 if let Some(world) = &mut self.world {
@@ -8069,9 +8060,9 @@ impl ApplicationHandler for App {
                     // new PlayerCamera(cam, GAME) -> setLimit -> loadCameraStartLocation.
                     // Java `PlayerCamera` бросает RuntimeException("Very bad")
                     // если в уровне нет камеры GAME — не подменяем пресетом.
-                    let preset = match game_camera_preset(&self.kwd) {
-                        Some(p) => p,
-                        None => panic!("Very bad"),
+                    let Some(preset) = game_camera_preset(&self.kwd) else {
+                        self.fail_startup(event_loop, "В файлах уровня не найдена игровая камера (GAME). Проверьте каталоги DK2.".to_string());
+                        return;
                     };
                     let start = self
                         .look
@@ -8085,26 +8076,43 @@ impl ApplicationHandler for App {
                     self.camera = camera;
                 }
                 write_load_progress(progress_path.as_deref(), 65);
-                // Вход в уровень: фон, музыка и громкости (если звук есть).
-                if self.world.is_some() {
-                    self.start_level_audio();
-                }
                 self.rebuild_scene();
-                if let Some(w) = self.window.take() {
-                    self.init_renderer(&w);
-                    self.window = Some(w);
+                let window = self.window.take().expect("window created above");
+                let renderer = self.init_renderer(&window);
+                self.window = Some(window);
+                if let Err(error) = renderer {
+                    self.fail_startup(event_loop, error);
+                    return;
                 }
                 self.sync_renderer_flash_tiles();
                 write_load_progress(progress_path.as_deref(), 90);
-                // Время загрузки карты, WAD и устройства не является игровым.
+                // Только представленный кадр мира доказывает, что игра готова.
+                // Не оставляем меню скрытым, если не создался VB или отказал Present.
+                if let Err(error) = self.draw_world_frame(None, None, None) {
+                    self.fail_startup(event_loop, format!(
+                        "Не удалось вывести первый кадр уровня Direct3D 9: {error}\nПроверьте драйвер или попробуйте оконный режим."
+                    ));
+                    return;
+                }
+                // Руку рисуем сами; системный курсор Windows скрыт.
+                if let Some(window) = &self.window {
+                    window.set_cursor_visible(false);
+                }
+                // Winit не всегда перебивает ShowCursor-счётчик окна: гасим
+                // его до отрицательного значения (как иначе курсор остаётся).
+                #[cfg(windows)]
+                unsafe {
+                    use windows::Win32::UI::WindowsAndMessaging::ShowCursor;
+                    // windows-rs 0.61: ShowCursor(bool); счётчик уходит < 0.
+                    while ShowCursor(false) >= 0 {}
+                }
                 self.start = Instant::now();
                 self.last_frame = self.start;
-                // Уровень готов: меню закрывает экран загрузки (100).
                 write_load_progress(progress_path.as_deref(), 100);
+                self.start_level_audio();
             }
             Err(e) => {
-                log::error!("create_window: {e}");
-                event_loop.exit();
+                self.fail_startup(event_loop, format!("Не удалось открыть игровое окно: {e}"));
             }
         }
     }
@@ -8474,15 +8482,14 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        // Выход/закрытие: stop_all для фоновых голосов уровня.
+        // При закрытии пользователем последняя попытка не ждёт таймера.
         self.stop_level_audio();
+        if let Err(error) = self.result_publication.flush() {
+            log::warn!("Итог уровня передаётся кодом завершения: {error}");
+        }
     }
 }
 
-/// Записать итог игры в `OPENKEEPER_RESULT_FILE` (порт `endGame`).
-///
-/// Содержимое — `won`/`lost`; меню читает файл после выхода дочернего
-/// процесса. Без переменной окружения результат только логируется.
 /// Экран итога игры (`EndGameState`): широкий экран с текстом 2901
 /// (`setGeneralText` в субтитре `speechText`) и затемнением; `SPACE`
 /// (здесь любая клавиша/клик) закрывает окно с записанным итогом.
@@ -8523,20 +8530,44 @@ fn end_game_commands(result: GameResult, text: &str, width: f32, height: f32) ->
     commands
 }
 
-fn write_game_result(result: GameResult) {
-    let text = match result {
-        GameResult::Won => "won",
-        GameResult::Lost => "lost",
-        GameResult::None => return,
-    };
-    let Some(path) = std::env::var_os("OPENKEEPER_RESULT_FILE") else {
-        log::warn!("результат игры: {text} (OPENKEEPER_RESULT_FILE не задан)");
-        return;
-    };
-    let path = std::path::PathBuf::from(path);
-    match std::fs::write(&path, text) {
-        Ok(()) => log::warn!("результат игры: {text} -> {}", path.display()),
-        Err(error) => log::error!("результат игры: {}: {error}", path.display()),
+/// Первый достигнутый итог неизменен; успешная запись не повторяется.
+#[derive(Default)]
+struct ResultPublication {
+    path: Option<std::path::PathBuf>,
+    outcome: Option<&'static str>,
+    published: bool,
+}
+
+impl ResultPublication {
+    fn observe(&mut self, result: GameResult) {
+        let text = match result {
+            GameResult::Won => "won",
+            GameResult::Lost => "lost",
+            GameResult::None => return,
+        };
+        self.outcome.get_or_insert(text);
+    }
+
+    fn unpublished_exit_code(&self) -> Option<u8> {
+        if self.published || self.path.is_none() {
+            return None;
+        }
+        match self.outcome {
+            Some("won") => Some(crate::launch::RESULT_WON_EXIT),
+            Some("lost") => Some(crate::launch::RESULT_LOST_EXIT),
+            _ => None,
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.published {
+            return Ok(());
+        }
+        if let (Some(path), Some(outcome)) = (&self.path, self.outcome) {
+            crate::launch::publish(path, outcome)?;
+            self.published = true;
+        }
+        Ok(())
     }
 }
 
@@ -9408,6 +9439,7 @@ impl App {
                             (order.tiles.min.0, order.tiles.min.1),
                             (order.tiles.max.0, order.tiles.max.1),
                             room_id,
+                            order.player_id,
                         );
                     }
                 }
@@ -9417,6 +9449,7 @@ impl App {
                     simulation.queue_room_sell(
                         (order.tiles.min.0, order.tiles.min.1),
                         (order.tiles.max.0, order.tiles.max.1),
+                        order.player_id,
                     );
                 }
             }
@@ -10027,12 +10060,15 @@ impl App {
             .as_ref()
             .map(|world| world.game_result(LOCAL_PLAYER));
         if let Some(result) = game_result {
-            if matches!(result, GameResult::Won | GameResult::Lost)
-                && !self.result_reported
-            {
-                self.result_reported = true;
-                write_game_result(result);
+            if matches!(result, GameResult::Won | GameResult::Lost) && self.end_game.is_none() {
+                self.result_publication.observe(result);
                 self.end_game = Some(result);
+            }
+            if self.end_game.is_some() && now >= self.next_result_retry {
+                self.next_result_retry = now + std::time::Duration::from_secs(1);
+                if let Err(error) = self.result_publication.flush() {
+                    log::warn!("передача итога уровня в меню: {error}");
+                }
             }
         }
         if let Some(result) = self.end_game {
@@ -10262,61 +10298,69 @@ impl App {
         t: f32,
     ) {
         let _ = t;
+        let render_started = Instant::now();
+        if let Err(error) = self.draw_world_frame(ui_hud, outline, cursor_draw) {
+            log::error!("render_frame: {error}");
+        }
+        self.prof_render += render_started.elapsed().as_secs_f64();
+    }
+
+    fn draw_world_frame(
+        &mut self,
+        ui_hud: Option<Vec<ok_ui::DrawCommand>>,
+        outline: Option<SelectionOutline>,
+        cursor_draw: Option<CursorDraw>,
+    ) -> Result<(), String> {
         // U22: та же деформация, что и у вершин мира.
         let deform = {
             let deformer = self.deformer.as_ref();
             move |point: [f32; 3]| deformer.map_or(point, |deformer| deformer.deform(point))
         };
-        let render_started = Instant::now();
         let render_cursor_position = if self.possession_view.is_some() || self.widescreen
             || matches!(self.trigger_camera, Some(TriggerCameraAnim::Path { .. })) {
             None
         } else {
             self.pointer_position().map(|p| [p.x, p.y])
         };
-        if let (Some(r), Some(scene)) = (&mut self.renderer, &self.scene) {
-            r.set_hud_enabled(self.hud_assets.is_none() && !self.widescreen);
-            if !r.scene_uploaded {
-                // Повторяем до успеха (старые драйверы отказывают до показа окна)
-                if let Err(e) = r.upload_scene(scene) {
-                    log::warn!("upload retry: {e}");
-                }
-            }
-            // U22: контур по деформированному рельефу. Когда оригинальный
-            // HUD загружен, его команды рисуются поверх мира и до курсора.
-            let rendered = if let (Some(commands), Some(ui_textures), Some(assets)) =
-                (ui_hud.as_ref(), self.textures.as_ref(), self.hud_assets.as_ref())
-            {
-                r.render_frame_with_ui_deformed(
-                    &self.camera,
-                    scene,
-                    self.textures.as_ref(),
-                    [0.05, 0.15, 0.05, 1.0],
-                    outline,
-                    &deform,
-                    render_cursor_position,
-                    cursor_draw,
-                    commands,
-                    &assets.fonts,
-                    ui_textures,
-                )
-            } else {
-                r.render_frame_deformed(
-                    &self.camera,
-                    scene,
-                    self.textures.as_ref(),
-                    [0.05, 0.15, 0.05, 1.0],
-                    outline,
-                    &deform,
-                    render_cursor_position,
-                    cursor_draw,
-                )
-            };
-            if let Err(e) = rendered {
-                log::error!("render_frame: {e}");
-            }
+        let r = self.renderer.as_mut().ok_or("нет устройства Direct3D 9")?;
+        let scene = self.scene.as_ref().ok_or("сцена уровня не создана")?;
+        if scene.vertices.is_empty() {
+            return Err("сцена уровня не содержит геометрии; проверьте файлы карты и Meshes.WAD".to_string());
         }
-        self.prof_render += render_started.elapsed().as_secs_f64();
+        r.set_hud_enabled(self.hud_assets.is_none() && !self.widescreen);
+        if !r.scene_uploaded {
+            r.upload_scene(scene)?;
+        }
+        // U22: контур по деформированному рельефу. Когда оригинальный
+        // HUD загружен, его команды рисуются поверх мира и до курсора.
+        if let (Some(commands), Some(ui_textures), Some(assets)) =
+            (ui_hud.as_ref(), self.textures.as_ref(), self.hud_assets.as_ref())
+        {
+            r.render_frame_with_ui_deformed(
+                &self.camera,
+                scene,
+                self.textures.as_ref(),
+                [0.05, 0.15, 0.05, 1.0],
+                outline,
+                &deform,
+                render_cursor_position,
+                cursor_draw,
+                commands,
+                &assets.fonts,
+                ui_textures,
+            )
+        } else {
+            r.render_frame_deformed(
+                &self.camera,
+                scene,
+                self.textures.as_ref(),
+                [0.05, 0.15, 0.05, 1.0],
+                outline,
+                &deform,
+                render_cursor_position,
+                cursor_draw,
+            )
+        }
     }
 }
 
@@ -10469,8 +10513,8 @@ pub fn run(
     shot: Option<(String, f32)>,
     look: Option<[f32; 2]>,
     zoom: Option<f32>,
-) {
-    let event_loop = EventLoop::new().expect("event loop");
+) -> Result<u8, String> {
+    let event_loop = EventLoop::new().map_err(|error| format!("Не удалось запустить обработчик игрового окна: {error}"))?;
     let cursors = CursorManager::new(&dk2_root);
     let effects = EffectSystem::new(EffectCatalog::from_kwd(&kwd));
     // Настройки пользователя из `~/.OpenKeeper/openkeeper.properties`:
@@ -10546,7 +10590,12 @@ pub fn run(
         ceiling_batches: Vec::new(),
         interaction_kind: InteractionKind::None,
         interaction_item: 0,
-        result_reported: false,
+        startup_error: None,
+        result_publication: ResultPublication {
+            path: std::env::var_os("OPENKEEPER_RESULT_FILE").map(std::path::PathBuf::from),
+            ..ResultPublication::default()
+        },
+        next_result_retry: Instant::now(),
         end_game: None,
         game_sounds: GameSoundPlayer::default(),
         trigger_camera: None,
@@ -10586,7 +10635,15 @@ pub fn run(
         message_box: None,
         cinematic_text: String::new(),
     };
-    event_loop.run_app(&mut app).expect("run_app");
+    let event_result = event_loop.run_app(&mut app);
+    if let Some(error) = app.startup_error {
+        return Err(error);
+    }
+    // Даже при недоступной TEMP родитель узнает уже достигнутый итог.
+    if let Some(code) = app.result_publication.unpublished_exit_code() {
+        return Ok(code);
+    }
+    event_result.map(|()| 0).map_err(|error| format!("Ошибка игрового окна: {error}"))
 }
 
 #[cfg(test)]
@@ -10602,6 +10659,27 @@ mod tests {
         assert!(super::effect_frames(&cache, "absent", true).is_empty());
     }
     use super::*;
+
+    #[test]
+    fn result_publication_retries_without_overwriting_attained_win() {
+        let directory = std::env::temp_dir().join(format!("openkeeper-result-retry-{}", std::process::id()));
+        let path = directory.join("result.txt");
+        let mut result = ResultPublication { path: Some(path.clone()), ..ResultPublication::default() };
+        result.observe(GameResult::Won);
+        assert!(result.flush().is_err());
+        assert!(!result.published);
+        result.observe(GameResult::Lost);
+        assert_eq!(result.unpublished_exit_code(), Some(crate::launch::RESULT_WON_EXIT));
+        std::fs::create_dir(&directory).unwrap();
+        result.flush().unwrap();
+        assert!(result.published);
+        assert_eq!(result.unpublished_exit_code(), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "won");
+        std::fs::remove_file(&path).unwrap();
+        result.flush().unwrap();
+        assert!(!path.exists());
+        std::fs::remove_dir(directory).unwrap();
+    }
 
     /// Файл этапов загрузки: перезапись новым процентом; без пути
     /// (запуск вне меню) — ничего не пишет и не падает.

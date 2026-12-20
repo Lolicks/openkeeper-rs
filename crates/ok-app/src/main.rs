@@ -265,8 +265,13 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         Some("menu") => {
             println!("Главное меню: {}", config.dk2_path.display());
-            ok_render::menu::run(config.dk2_path.clone());
-            ExitCode::SUCCESS
+            match ok_render::menu::run(config.dk2_path.clone()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    ok_render::show_error(&error);
+                    ExitCode::FAILURE
+                }
+            }
         },
         Some(other) => {
             eprintln!("Неизвестная команда: {other}");
@@ -1636,16 +1641,16 @@ fn cmd_render(
     let mut kwd = match KwdLevel::load(kwd_path) {
         Ok(k) => k,
         Err(e) => {
-            eprintln!("Не удалось прочитать {}: {e}", kwd_path.display());
+            ok_render::report_level_startup_failure(&format!("Не удалось прочитать файл уровня {}: {e}. Проверьте установку DK2.", kwd_path.display()));
             return ExitCode::FAILURE;
         }
     };
     if let Err(e) = kwd.load_level_set(&config.dk2_path) {
-        eprintln!("Не удалось загрузить каталоги уровня: {e}");
+        ok_render::report_level_startup_failure(&format!("Не удалось загрузить каталоги уровня: {e}. Проверьте установку DK2."));
         return ExitCode::FAILURE;
     }
     if kwd.map.is_none() {
-        eprintln!("В уровне нет карты");
+        ok_render::report_level_startup_failure("В уровне нет карты. Проверьте файл уровня и связанный MAP.");
         return ExitCode::FAILURE;
     }
 
@@ -1656,14 +1661,19 @@ fn cmd_render(
         kwd.map.as_ref().unwrap().height
     );
 
-    ok_render::run_world(
+    match ok_render::run_world(
         std::sync::Arc::new(kwd),
         config.dk2_path.clone(),
         shot,
         look,
         zoom,
-    );
-    ExitCode::SUCCESS
+    ) {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            ok_render::report_level_startup_failure(&error);
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn cmd_list(wad_path: &Path) -> ExitCode {

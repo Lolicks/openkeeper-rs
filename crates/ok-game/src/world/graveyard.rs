@@ -42,7 +42,7 @@ use crate::navigation::JavaRandom;
 const TILES_PER_CRYPT: usize = 10;
 
 /// `GraveyardController.OBJECT_CRYPT_ID`, у которого поднимается вампир.
-const OBJECT_CRYPT_ID: u8 = 75;
+pub(super) const OBJECT_CRYPT_ID: u8 = 75;
 
 /// Порт `GraveyardSystem.StoredCorpse`: тело, лежащее в Кладбище.
 #[derive(Debug, Clone, Copy)]

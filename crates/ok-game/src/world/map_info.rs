@@ -182,16 +182,12 @@ impl World {
         false
     }
 
-    /// Порт `Keeper.isAlly` по данным уровня.
-    fn player_is_ally(&self, kwd: &KwdFile, player_id: u8, other_id: u8) -> bool {
-        if player_id == other_id {
-            return true;
-        }
-        let (a, b) = (i32::from(player_id), i32::from(other_id));
-        kwd.vars.player_alliances.iter().any(|alliance| {
-            (alliance.player_id_one == a && alliance.player_id_two == b)
-                || (alliance.player_id_one == b && alliance.player_id_two == a)
-        })
+    /// MapInformation checks the live Keeper; KWD alliances only seed it.
+    fn player_is_ally(&self, player_id: u8, other_id: u8) -> bool {
+        player_id == other_id
+            || self
+                .keeper(player_id)
+                .is_some_and(|keeper| keeper.is_ally(i16::from(other_id)))
     }
 
     /// Порт `MapInformation.isClaimable(tile, terrain, playerId)`.
@@ -209,7 +205,7 @@ impl World {
             // the Hero Lair and the Hero Gates are not
             if terrain.has_flag(terrain_flag::ATTACKABLE)
                 && (tile.owner_id == NEUTRAL_PLAYER_ID
-                    || !self.player_is_ally(kwd, player_id, tile.owner_id))
+                    || !self.player_is_ally(player_id, tile.owner_id))
             {
                 // A Dungeon Heart can't be claimed while its keeper is in the
                 // game, only once it is destroyed
@@ -226,7 +222,7 @@ impl World {
         } else if terrain.has_flag(terrain_flag::OWNABLE) {
             if terrain.has_flag(terrain_flag::ATTACKABLE)
                 && (tile.owner_id == NEUTRAL_PLAYER_ID
-                    || !self.player_is_ally(kwd, player_id, tile.owner_id))
+                    || !self.player_is_ally(player_id, tile.owner_id))
             {
                 claimable = true;
             }

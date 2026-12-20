@@ -875,6 +875,8 @@ pub struct WorldCreature {
     /// В Java `Objective` хранит обе цели; `TaskManager` читает по виду
     /// задачи ровно одну, её и сохраняет это поле при загрузке.
     pub hero_objective_target: i32,
+    /// Independently retained action-point target, as in Java Objective.
+    pub(crate) hero_objective_action_point_id: i32,
     /// Следующий шаг WORK: смена точки либо движение к выбранному пятну.
     pub(crate) waypoint_step: Option<super::hero_parties::WaypointStep>,
     /// Компонент `PlayerObjective` (`CreatureTriggerControl.java:217-230`,
@@ -1231,6 +1233,27 @@ impl WorldCreature {
         self.hero_objective_target
     }
 
+    /// Script's zero AP means no replacement, not clear the current route.
+    pub(crate) fn set_scripted_hero_objective(&mut self, kind: u8, player: u8, point: i32) {
+        let on_route = self.hero_objective_kind == objective::SEND_TO_ACTION_POINT;
+        if point != 0 {
+            self.hero_objective_action_point_id = point;
+        } else if on_route {
+            // Negative is the runtime waypoint wait marker, not an AP ID.
+            self.hero_objective_action_point_id = self.hero_objective_target.saturating_abs();
+            if kind == objective::SEND_TO_ACTION_POINT {
+                return;
+            }
+        }
+        self.hero_objective_kind = kind;
+        self.waypoint_step = None;
+        self.hero_objective_target = if kind == objective::SEND_TO_ACTION_POINT {
+            self.hero_objective_action_point_id
+        } else {
+            i32::from(player)
+        };
+    }
+
     /// Компонент `PlayerObjective`: объектив игрока (`MAKE_OBJECTIVE`) —
     /// `PLAYER_OBJECTIVE_KILL`/`IMPRISON`/`CONVERT`, `None` — выключен.
     pub fn player_objective(&self) -> Option<u8> {
@@ -1585,6 +1608,7 @@ struct Placed {
     hero_party_id: i32,
     hero_objective_kind: u8,
     hero_objective_target: i32,
+    hero_objective_action_point_id: i32,
     /// `ReturnToHeroLair` из флага `RETURN_TO_HERO_LAIR` вещи `GoodCreature`;
     /// у прочих типов вещи — `false`.
     return_to_hero_lair: bool,
@@ -1615,6 +1639,7 @@ impl World {
                 hero_party_id,
                 hero_objective_kind,
                 hero_objective_target,
+                hero_objective_action_point_id,
                 return_to_hero_lair,
                 tool,
             ) = match thing {
@@ -1633,6 +1658,7 @@ impl World {
                     0,
                     t.objective,
                     good_creature_objective_target(t),
+                    t.objective_target_action_point_id,
                     // `spawnCreature(GoodCreature)`: флаг вещи даёт компонент
                     // `ReturnToHeroLair`.
                     t.base.flags & thing_creature_flag::RETURN_TO_HERO_LAIR != 0,
@@ -1652,6 +1678,7 @@ impl World {
                     0,
                     0,
                     0,
+                    0,
                     false,
                     false,
                 ),
@@ -1663,6 +1690,7 @@ impl World {
                     false,
                     t.base.flags & thing_creature_flag::ACT_AS_DROPPED != 0
                         && t.base.flags & thing_creature_flag::START_AS_DYING == 0,
+                    0,
                     0,
                     0,
                     0,
@@ -1687,6 +1715,7 @@ impl World {
                     0,
                     0,
                     0,
+                    0,
                     false,
                     false,
                 ),
@@ -1701,6 +1730,7 @@ impl World {
                 hero_party_id,
                 hero_objective_kind,
                 hero_objective_target,
+                hero_objective_action_point_id,
                 return_to_hero_lair,
                 tool,
             });
@@ -1714,6 +1744,7 @@ impl World {
             hero_party_id,
             hero_objective_kind,
             hero_objective_target,
+            hero_objective_action_point_id,
             return_to_hero_lair,
             tool,
         } in groups.into_iter().flatten()
@@ -1764,6 +1795,7 @@ impl World {
                 return_to_hero_lair,
                 tool,
             );
+            self.creatures[id.0].hero_objective_action_point_id = hero_objective_action_point_id;
             if dropped {
                 // `SpawnType.DROP`: чужая Тюрьма/Пыточная по месту вещи
                 // (`getCreatureStateByMapLocation`).
@@ -1871,6 +1903,7 @@ impl World {
                 hero_follower: false,
                 hero_objective_kind,
                 hero_objective_target,
+                hero_objective_action_point_id: 0,
                 waypoint_step: None,
                 player_objective: None,
                 return_to_hero_lair,
@@ -3533,6 +3566,7 @@ impl World {
             hero_follower: false,
             hero_objective_kind: 0,
             hero_objective_target: 0,
+            hero_objective_action_point_id: 0,
             waypoint_step: None,
             player_objective: None,
             return_to_hero_lair: false,

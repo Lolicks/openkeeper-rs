@@ -234,7 +234,7 @@ impl World {
         // GameLoopManager: ManaCalculatorLogic между ChickenSpawnSystem и
         // PossessedSystem/CreatureAiSystem
         self.tick_mana(kwd, tpf);
-        self.tick_possessed_logic(kwd, tpf);
+        self.tick_possessed_logic_with_triggers(kwd, tpf, Some(&mut *triggers));
         // GameLoopManager: SummonedReaperSystem после PossessedSystem и перед
         // CreatureAiSystem; мана Жнеца уже учтена на этом такте (C17).
         self.tick_summoned_reapers(kwd, time);
@@ -245,7 +245,7 @@ impl World {
         for index in 0..self.creatures.len() {
             let id = WorldCreatureId(index);
             if self.creatures[index].worker {
-                if let Some(request) = self.tick_digger(kwd, id, time, tpf, rng) {
+                if let Some(request) = self.tick_digger_with_triggers(kwd, id, time, tpf, rng, Some(&mut *triggers)) {
                     unemployed.push((id, request));
                 }
             } else {
@@ -768,14 +768,16 @@ impl World {
         let Some(new) = candidate else {
             return Some(WorldCreatureId(old));
         };
-        let (kind, target) = (
+        let (kind, target, action_point_id) = (
             self.creatures[old].hero_objective_kind,
             self.creatures[old].hero_objective_target,
+            self.creatures[old].hero_objective_action_point_id,
         );
         self.creatures[old].is_leader = false;
         self.creatures[new].is_leader = true;
         self.creatures[new].hero_objective_kind = kind;
         self.creatures[new].hero_objective_target = target;
+        self.creatures[new].hero_objective_action_point_id = action_point_id;
         self.creatures[new].follow_target = None;
         for creature in self.creatures.iter_mut() {
             if creature.hero_party_id == party && creature.follow_target == Some(WorldCreatureId(old)) {

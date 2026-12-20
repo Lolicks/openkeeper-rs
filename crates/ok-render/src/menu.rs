@@ -116,7 +116,7 @@ const FRONT_END_BACK: u32 = 0x30E;
 const AMBIENT_BED: u32 = 0x2EA;
 const AMBIENT_BED_2: u32 = 0x2EB;
 
-/// Запуск главного меню. Ошибки загрузки логируются, окно не открывается.
+/// Запуск главного меню. Ошибки загрузки возвращаются вызывающему коду для сообщения игроку.
 ///
 /// `EventLoop` и окно создаются ровно один раз: winit на Windows не даёт
 /// пересоздать event loop в том же процессе. Выбранный уровень запускается
@@ -124,29 +124,18 @@ const AMBIENT_BED_2: u32 = 0x2EB;
 /// а после его выхода меню просто показывает дебрифинг / `start`, не
 /// закрывая и не пересоздавая окно.
 #[cfg(windows)]
-pub fn run(dk2_root: PathBuf) {
-    let assets = match MenuAssets::load(&dk2_root) {
-        Ok(assets) => assets,
-        Err(error) => {
-            log::error!("меню: ассеты не загружены: {error}");
-            eprintln!("Не удалось загрузить ассеты меню: {error}");
-            return;
-        }
-    };
-    let Some(mut app) = MenuApp::new(dk2_root, assets) else {
-        return;
-    };
-
-    let event_loop = match EventLoop::new() {
-        Ok(event_loop) => event_loop,
-        Err(error) => {
-            log::error!("меню: event loop: {error}");
-            return;
-        }
-    };
-    if let Err(error) = event_loop.run_app(&mut app) {
-        log::error!("меню: run_app: {error}");
+pub fn run(dk2_root: PathBuf) -> Result<(), String> {
+    let assets = MenuAssets::load(&dk2_root)
+        .map_err(|error| format!("Не удалось загрузить ресурсы меню DK2: {error}"))?;
+    let mut app = MenuApp::new(dk2_root, assets)
+        .ok_or("Не удалось прочитать разметку главного меню.")?;
+    let event_loop = EventLoop::new()
+        .map_err(|error| format!("Не удалось запустить обработчик окна меню: {error}"))?;
+    let result = event_loop.run_app(&mut app);
+    if let Some(error) = app.startup_error {
+        return Err(error);
     }
+    result.map_err(|error| format!("Ошибка окна меню: {error}"))
 }
 
 /// Прогресс кампании из `~/.OpenKeeper/openkeeper.properties`.
@@ -220,21 +209,26 @@ fn parse_loading_progress(text: &str) -> Option<u8> {
         .filter(|percent| *percent <= 100)
 }
 
-/// Прочитать итог игры; нет файла или пусто — игра не завершена.
-fn read_level_outcome(path: &Path) -> LevelOutcome {
+/// Незавершённая игра не имеет файла. Ошибка чтения не равна поражению.
+fn read_level_outcome(path: &Path) -> std::io::Result<LevelOutcome> {
     match std::fs::read_to_string(path) {
         Ok(text) => match text.trim() {
-            "won" => LevelOutcome::Won,
-            "lost" => LevelOutcome::Lost,
-            _ => LevelOutcome::None,
+            "won" => Ok(LevelOutcome::Won),
+            "lost" => Ok(LevelOutcome::Lost),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "некорректный итог уровня")),
         },
-        Err(error) => {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                log::warn!("меню: результат {}: {error}", path.display());
-            }
-            LevelOutcome::None
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LevelOutcome::None),
+        Err(error) => Err(error),
     }
+}
+
+/// Новый снимок на каждую попытку: ошибка сохранения не увеличивает
+/// число побед в памяти и повтор не считает одну победу дважды.
+fn persist_campaign_win(path: &Path, level: &CampaignLevel) -> std::io::Result<CampaignProgress> {
+    let mut progress = CampaignProgress::load(path)?;
+    progress.record_win(level);
+    progress.save()?;
+    Ok(progress)
 }
 
 /// Уровень для номера: для ветвлений 6/11/15 берём существующую вариацию.
@@ -294,6 +288,16 @@ enum LevelOutcome {
     Won,
     Lost,
     None,
+}
+
+impl LevelOutcome {
+    fn from_exit_code(code: Option<i32>) -> Self {
+        match code {
+            Some(code) if code == i32::from(crate::launch::RESULT_WON_EXIT) => Self::Won,
+            Some(code) if code == i32::from(crate::launch::RESULT_LOST_EXIT) => Self::Lost,
+            _ => Self::None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -688,6 +692,10 @@ struct MenuApp {
     debrief_level: Option<CampaignLevel>,
     /// Запущенная дочерняя игра: пока она идёт, окно меню скрыто.
     game: Option<PendingGame>,
+    /// Незаписанная победа и её временный файл остаются до успешного повтора.
+    pending_win: Option<(CampaignLevel, PathBuf)>,
+    next_win_retry: Instant,
+    startup_error: Option<String>,
     /// Звуковой движок; `None` — звук недоступен, меню работает молча.
     audio: Option<AudioEngine>,
     /// Голоса фонового звукоряда (`FrontEndSounds` в Java).
@@ -716,6 +724,7 @@ struct MenuApp {
 struct PendingGame {
     child: std::process::Child,
     recorded: bool,
+    outcome: LevelOutcome,
     started: Instant,
     elapsed: Option<i32>,
     level: CampaignLevel,
@@ -768,19 +777,6 @@ impl MenuApp {
         // Звук меню не критичен: без движка окно и ввод работают как раньше.
         let progress = load_progress();
         let settings = MenuSettings::load(&progress);
-        let audio = match AudioEngine::new(&dk2_root) {
-            Ok(audio) => {
-                // Громкости из openkeeper.properties (умолчания как в игре).
-                audio.set_output_mode(settings.output);
-                audio.set_volumes(settings.volumes());
-                Some(audio)
-            }
-            Err(error) => {
-                log::warn!("меню: звук недоступен: {error}");
-                None
-            }
-        };
-
         Some(MenuApp {
             window: None,
             renderer: None,
@@ -818,7 +814,10 @@ impl MenuApp {
             loading_level: None,
             hud_creature_selection: std::collections::HashMap::new(),
             game: None,
-            audio,
+            pending_win: None,
+            next_win_retry: Instant::now(),
+            startup_error: None,
+            audio: None,
             ambient: Vec::new(),
             cutscene: None,
             cutscene_last: Instant::now(),
@@ -837,35 +836,40 @@ impl MenuApp {
         })
     }
 
-    fn init_renderer(&mut self) {
+    fn init_renderer(&mut self) -> Result<(), String> {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let Some(window) = &self.window else { return };
+        let window = self.window.as_ref().ok_or("Окно главного меню не создано.")?;
         let size = window.inner_size();
-        let handle = match window.window_handle() {
-            Ok(handle) => handle,
-            Err(error) => {
-                log::error!("меню: нет дескриптора окна: {error}");
-                return;
-            }
+        let handle = window.window_handle()
+            .map_err(|error| format!("Не удалось получить дескриптор окна меню: {error}"))?;
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return Err("Окно главного меню не поддерживает Win32.".to_string());
         };
-        let hwnd = match handle.as_raw() {
-            RawWindowHandle::Win32(w) => windows::Win32::Foundation::HWND(
-                w.hwnd.get() as *mut core::ffi::c_void,
-            ),
-            _ => {
-                log::error!("меню: платформа окна не Win32");
-                return;
-            }
-        };
-        match d3d9::Renderer::with_display(hwnd, size.width.max(1), size.height.max(1), self.settings.display) {
-            Ok(mut renderer) => {
-                renderer.set_hud_enabled(false);
-                log::warn!("D3D9 адаптер: {}", d3d9::adapter_info());
-                self.renderer = Some(renderer);
-            }
-            Err(error) => log::error!("меню: D3D9 init: {error}"),
-        }
+        let hwnd = windows::Win32::Foundation::HWND(win32.hwnd.get() as *mut core::ffi::c_void);
+        let mut renderer = d3d9::Renderer::with_display(
+            hwnd, size.width.max(1), size.height.max(1), self.settings.display,
+        ).map_err(|error| format!(
+            "Не удалось запустить главное меню Direct3D 9: {error}\nПроверьте драйвер видеокарты и настройки разрешения."
+        ))?;
+        renderer.set_hud_enabled(false);
+        // Не запускаем интро или звук, пока устройство не смогло вывести кадр.
+        renderer.render_frame(&self.camera, &self.scene, None, CLEAR, None, None, None)
+            .map_err(|error| format!("Не удалось вывести первый кадр меню Direct3D 9: {error}\nПроверьте драйвер видеокарты и настройки разрешения."))?;
+        log::warn!("D3D9 адаптер: {}", d3d9::adapter_info());
+        self.renderer = Some(renderer);
         window.request_redraw();
+        Ok(())
+    }
+
+    fn init_audio(&mut self) {
+        match AudioEngine::new(&self.dk2_root) {
+            Ok(audio) => {
+                audio.set_output_mode(self.settings.output);
+                audio.set_volumes(self.settings.volumes());
+                self.audio = Some(audio);
+            }
+            Err(error) => log::warn!("меню: звук недоступен: {error}"),
+        }
     }
 
     /// Голос FRONT_END на новый кликабельный пункт (`onStartHover`).
@@ -1853,6 +1857,13 @@ impl MenuApp {
 
     /// Порт `confirmNewCampaign`: сброс прогресса и выбор уровня на карте.
     fn confirm_new_campaign(&mut self) {
+        // Не применять сброс, пока предыдущая победа ещё ожидает записи.
+        if self.pending_win.is_some() {
+            self.retry_pending_win(true);
+            if self.pending_win.is_some() {
+                return;
+            }
+        }
         reset_campaign_progress(&mut self.progress);
         if let Err(error) = self.progress.save() {
             log::error!("меню: сохранить сброс кампании: {error}");
@@ -1903,7 +1914,8 @@ impl MenuApp {
 
     /// Схватка сразу запускает карту лобби без кампанийного брифинга.
     fn start_lobby_level(&mut self, map: MapEntry) {
-        self.pending = Some(CampaignLevel::with_variation(LevelType::Skirmish, 0, map.file));
+        let name = map.file.file_stem().unwrap_or_default().to_string_lossy();
+        self.pending = Some(CampaignLevel::with_variation(LevelType::Skirmish, 0, name));
         self.begin_pending_level();
     }
 
@@ -1932,6 +1944,12 @@ impl MenuApp {
 
     /// `startLevel(campaign)`: запустить `pending` в дочернем процессе.
     fn begin_pending_level(&mut self) {
+        if self.pending_win.is_some() {
+            self.retry_pending_win(true);
+            if self.pending_win.is_some() {
+                return;
+            }
+        }
         let Some(level) = self.pending.take() else {
             log::warn!("меню: нет выбранного уровня для запуска");
             return;
@@ -1953,24 +1971,32 @@ impl MenuApp {
     /// скрывается до выхода игры, итог сообщается через
     /// `OPENKEEPER_RESULT_FILE` (см. `scene.rs`).
     fn spawn_level(&mut self, level: CampaignLevel) {
-        let path = level.resolve_path(&self.dk2_root);
+        let path = if level.kind == LevelType::Skirmish {
+            let Some(map) = self.lobby.as_ref().and_then(|lobby| lobby.map.as_ref()) else {
+                self.show_screen("start");
+                return;
+            };
+            map.file.clone()
+        } else {
+            level.resolve_path(&self.dk2_root)
+        };
         if !path.is_file() {
-            log::error!("меню: {}: файл уровня не найден", path.display());
+            crate::launch::show_error(&format!(
+                "Файл уровня {} не найден. Проверьте папку установки DK2.", path.display()
+            ));
             self.show_screen("start");
             return;
         }
         let exe = match std::env::current_exe() {
             Ok(exe) => exe,
             Err(error) => {
-                log::error!("меню: текущий exe: {error}");
+                crate::launch::show_error(&format!("Не удалось найти исполняемый файл уровня: {error}"));
                 self.show_screen("start");
                 return;
             }
         };
         let result_path = result_file_path();
-        let _ = std::fs::remove_file(&result_path);
         let progress_path = level_progress_file_path();
-        let _ = std::fs::remove_file(&progress_path);
         // Как Java PlayerState.endGame: попытка засчитывается только при
         // победе (см. finish_game), а не при запуске уровня.
         log::warn!("меню: игра {} ({})", level.file_name(), path.display());
@@ -1994,6 +2020,7 @@ impl MenuApp {
             .arg(&path)
             .env("OPENKEEPER_RESULT_FILE", &result_path)
             .env("OPENKEEPER_PROGRESS_FILE", &progress_path)
+            .env(crate::launch::STARTUP_ERROR_FILE, progress_path.with_extension("error"))
             .spawn()
         {
             Ok(child) => {
@@ -2005,6 +2032,7 @@ impl MenuApp {
                 self.game = Some(PendingGame {
                     child,
                     recorded: false,
+                    outcome: LevelOutcome::None,
                     started: Instant::now(),
                     elapsed: None,
                     level,
@@ -2013,7 +2041,7 @@ impl MenuApp {
                 });
             }
             Err(error) => {
-                log::error!("меню: {} не запущен: {error}", level.file_name());
+                crate::launch::show_error(&format!("Не удалось запустить уровень {}: {error}", level.file_name()));
                 let _ = std::fs::remove_file(&result_path);
                 let _ = std::fs::remove_file(&progress_path);
                 self.show_screen("start");
@@ -2050,28 +2078,53 @@ impl MenuApp {
         }
     }
 
-    /// Опрос дочерней игры; вызывается из `about_to_wait` каждый тик.
-    fn poll_game(&mut self) {
-        // Дочернее окно остаётся открытым до нажатия клавиши. Фиксируем
-        // победу, пока виден экран результата, без повторного зачёта на выходе.
-        if let Some(game) = self.game.as_mut() {
-            if game.elapsed.is_none() && game.result_path.is_file() {
-                let outcome = read_level_outcome(&game.result_path);
-                if outcome != LevelOutcome::None {
-                    game.elapsed = Some(game.started.elapsed().as_secs().min(i32::MAX as u64) as i32);
-                }
-                if outcome == LevelOutcome::Won && game.level.kind != LevelType::Skirmish {
-                    if let Ok(mut progress) = CampaignProgress::load(self.progress.path()) {
-                        progress.record_win(&game.level);
-                        if progress.save().is_ok() {
-                            game.recorded = true;
-                            self.progress = progress;
-                        }
-                    }
-                }
-            }
+    fn observe_outcome(game: &mut PendingGame, code: Option<i32>) {
+        if game.outcome != LevelOutcome::None {
+            return;
         }
-        if let Some(game) = &self.game {
+        // Обратный канал на случай, когда TEMP не позволил опубликовать итог.
+        let fallback = LevelOutcome::from_exit_code(code);
+        let outcome = match read_level_outcome(&game.result_path) {
+            Ok(LevelOutcome::None) => fallback,
+            Ok(outcome) => outcome,
+            Err(error) => {
+                log::warn!("меню: результат {}: {error}", game.result_path.display());
+                fallback
+            }
+        };
+        if outcome != LevelOutcome::None {
+            game.outcome = outcome;
+            game.elapsed = Some(game.started.elapsed().as_secs().min(i32::MAX as u64) as i32);
+        }
+    }
+
+    fn persist_observed_win(progress: &mut CampaignProgress, game: &mut PendingGame) {
+        if game.outcome != LevelOutcome::Won || game.recorded || game.level.kind == LevelType::Skirmish {
+            return;
+        }
+        match persist_campaign_win(progress.path(), &game.level) {
+            Ok(next) => {
+                game.recorded = true;
+                *progress = next;
+            }
+            Err(error) => log::warn!("меню: сохранить победу {}: {error}", game.level.file_name()),
+        }
+    }
+
+    /// Игра может ещё показывать итог или уже закрыться. Для обеих веток
+    /// проверяем канал повторно и не сохраним одну победу дважды.
+    fn poll_game(&mut self) {
+        let now = Instant::now();
+        let retry_due = now >= self.next_win_retry;
+        if retry_due {
+            self.next_win_retry = now + Duration::from_secs(1);
+            self.retry_pending_win(false);
+        }
+        if let Some(game) = self.game.as_mut() {
+            Self::observe_outcome(game, None);
+            if retry_due {
+                Self::persist_observed_win(&mut self.progress, game);
+            }
             if CampaignProgress::located_secret_level(&game.level).is_some() {
                 let path = game.result_path.with_extension("secret");
                 if path.is_file() {
@@ -2079,31 +2132,36 @@ impl MenuApp {
                 }
             }
         }
-        let poll = self.game.as_mut().map(|game| game.child.try_wait());
-        match poll {
-            None | Some(Ok(None)) => {}
-            Some(Ok(Some(_status))) => {
-                if let Some(game) = self.game.take() {
-                    self.finish_game(game);
+        match self.game.as_mut().map(|game| game.child.try_wait()) {
+            Some(Ok(Some(status))) => {
+                if let Some(mut game) = self.game.take() {
+                    Self::observe_outcome(&mut game, status.code());
+                    let failure = if game.outcome == LevelOutcome::None && !status.success() {
+                        Some(std::fs::read_to_string(game.progress_path.with_extension("error"))
+                            .unwrap_or_else(|_| format!(
+                                "Не удалось запустить уровень {} ({status}). Проверьте файлы DK2 и драйвер видеокарты.",
+                                game.level.file_name()
+                            )))
+                    } else {
+                        None
+                    };
+                    self.finish_game(game, failure);
                 }
             }
             Some(Err(error)) => {
-                log::warn!("меню: опрос игры: {error}");
                 if let Some(mut game) = self.game.take() {
                     let _ = game.child.kill();
-                    let _ = game.child.wait();
-                    let _ = std::fs::remove_file(&game.result_path);
-                    let _ = std::fs::remove_file(&game.progress_path);
+                    let code = game.child.wait().ok().and_then(|status| status.code());
+                    Self::observe_outcome(&mut game, code);
+                    self.finish_game(game, Some(format!("Связь с уровнем потеряна: {error}")));
                 }
-                self.show_screen("start");
-                self.start_ambient();
             }
+            None | Some(Ok(None)) => {}
         }
     }
 
     /// Игра завершилась: показать окно меню и экран итога.
-    fn finish_game(&mut self, mut game: PendingGame) {
-        let _ = game.child.wait();
+    fn finish_game(&mut self, mut game: PendingGame, failure: Option<String>) {
         self.mission_seconds = game.elapsed.unwrap_or_else(||
             game.started.elapsed().as_secs().min(i32::MAX as u64) as i32);
         // Пауза дочерней игры пишет тот же файл, что и меню.
@@ -2125,25 +2183,22 @@ impl MenuApp {
         if secret.is_file() {
             Self::collect_secret(&mut self.progress, &game.level, &secret);
         }
-        let outcome = read_level_outcome(&game.result_path);
-        let _ = std::fs::remove_file(&game.result_path);
+        Self::persist_observed_win(&mut self.progress, &mut game);
+        if game.outcome == LevelOutcome::Won && !game.recorded && game.level.kind != LevelType::Skirmish {
+            self.pending_win = Some((game.level.clone(), game.result_path));
+            self.show_win_write_error();
+        } else {
+            let _ = std::fs::remove_file(&game.result_path);
+        }
         let _ = std::fs::remove_file(&game.progress_path);
-        match outcome {
+        let _ = std::fs::remove_file(game.progress_path.with_extension("error"));
+        match game.outcome {
             LevelOutcome::Won => {
                 self.debrief_level = Some(game.level.clone());
                 if game.level.kind == LevelType::Skirmish {
                     self.start_ambient();
                     self.show_debriefing(true);
                     return;
-                }
-                // Java PlayerState.endGame (только победа): увеличить
-                // попытки, отметить COMPLETED, LEVEL_NUMBER = level + 1 и
-                // сохранить настройки. Поражение прогресс не меняет.
-                if !game.recorded {
-                    self.progress.record_win(&game.level);
-                    if let Err(error) = self.progress.save() {
-                        log::error!("меню: сохранить прохождение {}: {error}", game.level.file_name());
-                    }
                 }
                 // Порт `pendingCutsceneLevel`: катсцена победы только у
                 // кампанейного уровня типа Level, затем дебрифинг.
@@ -2172,9 +2227,35 @@ impl MenuApp {
                     "меню: {} закрыт без результата — start",
                     game.level.file_name()
                 );
-                self.start_ambient();
                 self.show_screen("start");
+                if let Some(error) = failure {
+                    crate::launch::show_error(&error);
+                }
+                self.start_ambient();
             }
+        }
+    }
+
+    fn show_win_write_error(&self) {
+        crate::launch::show_error(&format!(
+            "Уровень пройден, но записать прогресс пока не удалось. Проверьте доступ и свободное место для файла {}. Оставьте меню открытым: запись повторяется автоматически.",
+            self.progress.path().display(),
+        ));
+    }
+
+    fn retry_pending_win(&mut self, show_error: bool) {
+        let Some((level, result_path)) = &self.pending_win else { return };
+        match persist_campaign_win(self.progress.path(), level) {
+            Ok(next) => {
+                self.progress = next;
+                let _ = std::fs::remove_file(result_path);
+                self.pending_win = None;
+            }
+            Err(error) if show_error => {
+                log::warn!("меню: повтор сохранения победы {}: {error}", level.file_name());
+                self.show_win_write_error();
+            }
+            Err(_) => {}
         }
     }
 
@@ -2255,8 +2336,16 @@ impl MenuApp {
             return;
         };
         let _ = game.child.kill();
-        let _ = game.child.wait();
-        let _ = std::fs::remove_file(&game.result_path);
+        let code = game.child.wait().ok().and_then(|status| status.code());
+        Self::observe_outcome(&mut game, code);
+        Self::persist_observed_win(&mut self.progress, &mut game);
+        if game.outcome == LevelOutcome::Won && !game.recorded && game.level.kind != LevelType::Skirmish {
+            self.pending_win = Some((game.level.clone(), game.result_path));
+        } else {
+            let _ = std::fs::remove_file(&game.result_path);
+        }
+        let _ = std::fs::remove_file(&game.progress_path);
+        let _ = std::fs::remove_file(game.progress_path.with_extension("error"));
         if let Some(window) = &self.window {
             window.set_visible(true);
         }
@@ -2442,10 +2531,26 @@ impl ApplicationHandler for MenuApp {
                 if self.settings.display.fullscreen {
                     self.settings.display.apply_window(&window, (1024.0, 768.0));
                 }
+                let size = window.inner_size();
+                self.cursor = Some(PhysicalPosition::new(
+                    size.width as f64 / 2.0,
+                    size.height as f64 / 2.0,
+                ));
+                self.window = Some(window);
+                if let Err(error) = self.init_renderer() {
+                    if let Some(window) = &self.window {
+                        window.set_visible(false);
+                    }
+                    self.startup_error = Some(error);
+                    event_loop.exit();
+                    return;
+                }
                 // `MainMenuState`: системный курсор виден всегда; при
                 // `USE_CURSORS` поверх рисуется курсор DK2.
                 let use_cursors = self.settings.use_cursors;
-                window.set_cursor_visible(!use_cursors);
+                if let Some(window) = &self.window {
+                    window.set_cursor_visible(!use_cursors);
+                }
                 #[cfg(windows)]
                 if use_cursors {
                     unsafe {
@@ -2453,13 +2558,7 @@ impl ApplicationHandler for MenuApp {
                         while ShowCursor(false) >= 0 {}
                     }
                 }
-                let size = window.inner_size();
-                self.cursor = Some(PhysicalPosition::new(
-                    size.width as f64 / 2.0,
-                    size.height as f64 / 2.0,
-                ));
-                self.window = Some(window);
-                self.init_renderer();
+                self.init_audio();
                 // Старт меню: фон фронтенда включает `FrontEndSounds.start`.
                 self.start_ambient();
                 // Порт `playIntro`: ролики идут до появления экрана start.
@@ -2482,7 +2581,7 @@ impl ApplicationHandler for MenuApp {
                 }
             }
             Err(error) => {
-                log::error!("меню: create_window: {error}");
+                self.startup_error = Some(format!("Не удалось открыть окно главного меню: {error}"));
                 event_loop.exit();
             }
         }
@@ -2611,7 +2710,11 @@ impl ApplicationHandler for MenuApp {
             }
             return;
         }
-        event_loop.set_control_flow(ControlFlow::Wait);
+        event_loop.set_control_flow(if self.pending_win.is_some() {
+            ControlFlow::WaitUntil(self.next_win_retry)
+        } else {
+            ControlFlow::Wait
+        });
         if let Some(window) = &self.window {
             window.request_redraw();
         }
@@ -2621,6 +2724,18 @@ impl ApplicationHandler for MenuApp {
         // Страховка для всех путей выхода: не оставлять игру-сироту.
         self.stop_game();
         self.shutdown_audio();
+        self.retry_pending_win(false);
+        if let Some((level, result_path)) = &self.pending_win {
+            let recovery = if result_path.is_file() {
+                format!(" Временный файл результата сохранён: {}.", result_path.display())
+            } else {
+                String::new()
+            };
+            crate::launch::show_error(&format!(
+                "Победа в {} не сохранена. Проверьте доступ к {}.{recovery}",
+                level.file_name(), self.progress.path().display()
+            ));
+        }
     }
 }
 
@@ -3655,6 +3770,36 @@ mod tests {
 
     /// Файл этапов загрузки: целое 0..=100, остальное игнорируется.
     #[test]
+    fn result_channel_distinguishes_missing_corrupt_and_real_outcomes() {
+        let path = result_file_path();
+        assert_eq!(read_level_outcome(&path).unwrap(), LevelOutcome::None);
+        crate::launch::publish(&path, "error").unwrap();
+        assert_eq!(read_level_outcome(&path).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        std::fs::remove_file(&path).unwrap();
+        crate::launch::publish(&path, "won").unwrap();
+        assert_eq!(read_level_outcome(&path).unwrap(), LevelOutcome::Won);
+        assert_eq!(LevelOutcome::from_exit_code(Some(1)), LevelOutcome::None);
+        assert_eq!(LevelOutcome::from_exit_code(Some(i32::from(crate::launch::RESULT_WON_EXIT))), LevelOutcome::Won);
+        assert_eq!(LevelOutcome::from_exit_code(Some(i32::from(crate::launch::RESULT_LOST_EXIT))), LevelOutcome::Lost);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn campaign_win_is_recorded_once_when_storage_becomes_available() {
+        let blocked = result_file_path();
+        std::fs::write(&blocked, "not a directory").unwrap();
+        let path = blocked.join("openkeeper.properties");
+        let level = CampaignLevel::new(LevelType::Level, 1);
+        assert!(persist_campaign_win(&path, &level).is_err());
+        std::fs::remove_file(&blocked).unwrap();
+        let progress = persist_campaign_win(&path, &level).unwrap();
+        assert_eq!(progress.level_attempts(&level), 1);
+        assert_eq!(CampaignProgress::load(&path).unwrap().level_attempts(&level), 1);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&blocked).unwrap();
+    }
+
+    #[test]
     fn parse_loading_progress_reads_percent() {
         assert_eq!(parse_loading_progress(""), None);
         assert_eq!(parse_loading_progress("40"), Some(40));
@@ -3699,7 +3844,7 @@ mod tests {
         let mut doc = UiDocument::parse(MAIN_MENU_XML).unwrap();
         prepare_extra_screens(&mut doc);
         let maps = (0..11).map(|n| MapEntry {
-            file: format!("map{n}"), name: format!("Map {n}"), player_count: Some(2),
+            file: PathBuf::from(format!("map{n}.kwd")), name: format!("Map {n}"), player_count: Some(2),
             width: 32, height: 32,
         }).collect();
         let lobby = LocalLobby::new(maps);

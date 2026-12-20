@@ -1558,79 +1558,9 @@ impl World {
         if !self.pay_for_room(&room, 1, player_id) {
             return;
         }
-        self.change_terrain(kwd, tile.0, tile.1, room.terrain_id);
-        // Однотипное слияние (`loadRoom` в Java перестраивает контроллер
-        // объединённой комнаты): соседние инстансы того же террейна
-        // снимают мебель и хранилища до перезагрузки, иначе старая
-        // мебель и хранилища остались бы под прежним индексом, а
-        // `ai_finish_built_room` построил бы их заново для объединённого.
-        // Для Сокровищницы `detach_gold_room` снимает старую вместимость,
-        // и регистрация объединённой комнаты начисляет её один раз.
-        let mut old_instances: Vec<u32> = Vec::new();
-        for (dx, dy) in [(0i32, -1i32), (1, 0), (0, 1), (-1, 0)] {
-            let (Ok(nx), Ok(ny)) = (
-                u16::try_from(i32::from(tile.0) + dx),
-                u16::try_from(i32::from(tile.1) + dy),
-            ) else {
-                continue;
-            };
-            let Some(neighbour) = self.tile(nx, ny) else {
-                continue;
-            };
-            if neighbour.terrain_id != room.terrain_id {
-                continue;
-            }
-            if let Some(old) = neighbour.room_id {
-                if !old_instances.contains(&old) {
-                    old_instances.push(old);
-                }
-            }
-        }
-        // `mergeRoomInstances`: кровати соседних логов отделяются
-        // (`detachLairs`), остальная мебель удаляется вместе с инстансом.
-        let mut detached_beds: Vec<WorldObjectId> = Vec::new();
-        for old in old_instances {
-            let old_room_id = self.rooms.get(old as usize).map(|room| room.room_id);
-            let lair_beds = if old_room_id == Some(super::lair::LAIR_ROOM_ID) {
-                self.detach_lair_items(old)
-            } else {
-                Vec::new()
-            };
-            detached_beds.extend(lair_beds);
-            self.remove_room_furniture_objects_keeping(old, kwd, &detached_beds);
-            if old_room_id == Some(super::library::LIBRARY_ROOM_ID) {
-                self.destroy_library_storage(old);
-            }
-            if old_room_id == Some(super::hatchery::HATCHERY_ROOM_ID) {
-                self.free_hatchery_chickens(kwd, old);
-                self.hatcheries.remove(&old);
-            }
-            if old_room_id == Some(super::manufacture::WORKSHOP_ROOM_ID) {
-                self.workshops.remove(&old);
-            }
-            if old_room_id == Some(1) {
-                self.detach_gold_room(kwd, old, false);
-            }
-        }
-        self.load_room(kwd, tile.0, tile.1, None);
-        // `loadRoom` строит контроллер и `construct` сразу (`mergeRoomInstances`
-        // в Java перестраивает объединённую комнату), поэтому мебель и
-        // хранилища регистрируются здесь же, а не отдельной фазой.
-        self.ai_finish_built_room(kwd, tile);
-        // Кровати возвращаются в объединённое логово (`transferLairs`):
-        // после перезагрузки комнаты реестр логова существует.
-        if !detached_beds.is_empty() {
-            self.reattach_lairs(&detached_beds, kwd);
-        }
-    }
-
-    /// Мебель и хранилища свежепостроенной комнаты.
-    fn ai_finish_built_room(&mut self, kwd: &KwdFile, tile: Point) {
-        let Some(room_index) = self.tile(tile.0, tile.1).and_then(|t| t.room_id) else {
-            return;
-        };
-        self.construct_single_room_furniture(kwd, room_index);
-        self.register_built_room(kwd, room_index);
+        // Java sends the AI's paid slab through the same room controller
+        // construction logic as the human keeper's slabs.
+        self.build_room_tile(kwd, tile.0, tile.1, &room, player_id);
     }
 }
 
@@ -2027,8 +1957,11 @@ impl World {
         if room_def.tile_construction == ok_assets::kwd::catalog::TileConstruction::Quad {
             return;
         }
-        let mut library = (room.room_id == super::library::LIBRARY_ROOM_ID)
-            .then(super::library::LibraryStorage::default);
+        let mut library = (room.room_id == super::library::LIBRARY_ROOM_ID).then(|| {
+            let mut storage = self.libraries.remove(&room_index).unwrap_or_default();
+            storage.clear_furniture();
+            storage
+        });
         let has_floor_objects =
             room_def.objects[0] > 0 || room_def.objects[1] > 0 || room_def.objects[2] > 0;
         let floor_enabled = room_def.flags & room_flag::SPECIAL_TILES != 0
@@ -2298,7 +2231,7 @@ impl World {
         if room.room_id == super::lair::LAIR_ROOM_ID {
             self.register_lair_room(room_index);
         }
-        if room.room_id == 1 {
+        if self.is_treasury(kwd, room_index) {
             self.register_treasury_room(kwd, room_index, add_gold_capacity);
         }
         if room.room_id == super::hatchery::HATCHERY_ROOM_ID {
@@ -2809,6 +2742,56 @@ mod tests {
         assert_eq!(solo.tile(0, 0).unwrap().terrain_id, 3);
         assert_eq!(game.tile(0, 0).unwrap().terrain_id, 1);
         assert!(World::skirmish(&kwd, "3:0").is_none());
+    }
+
+    #[test]
+    fn ai_build_tile_charges_once_per_slab_and_extends_one_treasury() {
+        use ok_assets::kwd::variables::{MiscType, MiscVariable};
+
+        let (mut kwd, _) = fixture();
+        const TREASURY: u8 = 1;
+        const TREASURY_TERRAIN: u8 = 7;
+        kwd.terrain_tiles.as_mut().unwrap().insert(TREASURY_TERRAIN, Terrain {
+            terrain_id: TREASURY_TERRAIN,
+            flags: terrain_flag::ROOM | terrain_flag::OWNABLE,
+            ..Terrain::default()
+        });
+        let room = Room {
+            room_id: TREASURY,
+            terrain_id: TREASURY_TERRAIN,
+            name: "Treasury".to_owned(),
+            tile_construction: TileConstruction::Normal,
+            flags: room_flag::BUILDABLE | room_flag::PLACEABLE_ON_LAND,
+            cost: 100,
+            ..Room::default()
+        };
+        kwd.rooms.as_mut().unwrap().insert(TREASURY, room.clone());
+        kwd.rooms_by_terrain_id.as_mut().unwrap().insert(TREASURY_TERRAIN, room);
+        for (setting, value) in [
+            (MiscType::MaxGoldPerDungeonHeartTile, 1000.0),
+            (MiscType::MaxGoldPerTreasuryTile, 1000.0),
+        ] {
+            let variable_id = setting.value();
+            kwd.vars.variables.insert(variable_id, MiscVariable {
+                variable_id,
+                value,
+                ..MiscVariable::default()
+            });
+        }
+        let mut world = World::new(&kwd, &[4]).unwrap();
+        let initial_capacity = world.gold_max(4);
+        assert_eq!(world.add_gold(&kwd, 4, None, 1000), 0);
+
+        world.ai_build_tile(&kwd, 4, TREASURY, (1, 6));
+        let index = world.tile(1, 6).unwrap().room_id.unwrap();
+        assert_eq!(world.keeper(4).unwrap().gold(), 900);
+        world.ai_build_tile(&kwd, 4, TREASURY, (2, 6));
+
+        assert_eq!(world.tile(2, 6).unwrap().room_id, Some(index));
+        assert_eq!(world.room_type_count(4, TREASURY), 1);
+        assert_eq!(world.treasury(index).unwrap().max_capacity(), 2000);
+        assert_eq!(world.gold_max(4), initial_capacity + 2000);
+        assert_eq!(world.keeper(4).unwrap().gold(), 800);
     }
 
     #[test]

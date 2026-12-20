@@ -884,6 +884,11 @@ impl World {
             }
             let furniture_tiles: std::collections::HashSet<Point> =
                 furniture.iter().map(|(tile, _, _)| *tile).collect();
+            // Preserve the primary casino controller's existing payout mode.
+            let payout_mesh = match self.casino_pay_out(room_index) {
+                PayOut::Smiles => 0,
+                PayOut::Money => 1,
+            };
             // Переключатель выплат.
             for &point in &room.coordinates {
                 let Some((_, object, _)) = furniture.iter().find(|(tile, _, _)| *tile == point)
@@ -907,7 +912,7 @@ impl World {
                         f32::from(point.1),
                     ],
                     rotation: 0.0,
-                    additional_mesh: Some(0),
+                    additional_mesh: Some(payout_mesh),
                     library_item: None,
                     loose_gold: None,
                     loose_gold_max: None,
@@ -952,6 +957,11 @@ impl World {
     pub(super) fn remove_casino_objects(&mut self, room_index: u32) {
         self.casinos.remove(&room_index);
         self.casino_discos.remove(&room_index);
+        self.remove_casino_furniture(room_index);
+    }
+
+    /// Construct replaces the furniture without removing the casino controller.
+    pub(super) fn remove_casino_furniture(&mut self, room_index: u32) {
         let targets: Vec<WorldObjectId> = self
             .objects()
             .filter(|(_, object)| {

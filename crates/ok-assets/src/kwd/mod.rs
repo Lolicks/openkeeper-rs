@@ -21,6 +21,7 @@ pub mod catalog2;
 pub mod creatures;
 mod misc_type;
 mod paths;
+pub use paths::resolve_real_file_name;
 pub mod terrain;
 pub mod things;
 pub mod triggers;
@@ -794,6 +795,20 @@ impl KwdFile {
         let mut kwd = KwdFile::default();
         kwd.read_file_contents(&mut r)?;
         Ok(kwd)
+    }
+
+    /// Размеры отдельного файла MAP (обычно KLD), без чтения тайлов.
+    pub fn read_map_dimensions(path: impl AsRef<Path>) -> Result<(u32, u32), KwdError> {
+        use std::io::Read;
+        // У MAP фиксированный заголовок: 36 байт с 32-битным размером
+        // секции или 34 с 16-битным. Остальное для каталога карт не нужно.
+        let mut bytes = Vec::with_capacity(36);
+        fs::File::open(path)?.take(36).read_to_end(&mut bytes)?;
+        let header = read_kwd_header(&mut ByteReader::new(&bytes))?;
+        if header.id != MapDataType::MAP || header.width == 0 || header.height == 0 {
+            return Err(KwdError::Other("Invalid MAP header".into()));
+        }
+        Ok((header.width, header.height))
     }
 
     /// Порт `KwdFile.load()`: читает все каталоги по путям из LEVEL

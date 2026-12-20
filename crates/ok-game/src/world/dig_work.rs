@@ -277,6 +277,15 @@ pub(super) struct DigTasks {
     next_serial: u64,
 }
 
+impl DigTasks {
+    fn push(&mut self, owner: u8, point: Point, kind: WorkKind) {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.queue.entry((owner, point)) {
+            entry.insert(QueuedWork { kind, serial: self.next_serial });
+            self.next_serial += 1;
+        }
+    }
+}
+
 /// Задача в очереди: вид работы и дата добавления (`Task.getTaskCreated`).
 #[derive(Debug, Clone, Copy)]
 struct QueuedWork {
@@ -453,6 +462,68 @@ impl World {
         true
     }
 
+    /// TaskManager.scanInitialTasks: seed all terrain queues once in row-major
+    /// order, after the map/rooms are initialized but before any worker acts.
+    pub(super) fn init_dig_tasks(&mut self, kwd: &KwdFile) {
+        let mut tasks = DigTasks::default();
+        for tile in &self.tiles {
+            self.queue_terrain_tasks_at(kwd, (tile.x, tile.y), &mut tasks);
+        }
+        self.dig_tasks = tasks;
+    }
+
+    fn queue_terrain_tasks_at(&self, kwd: &KwdFile, point: Point, tasks: &mut DigTasks) {
+        for owner in KEEPER1_ID as u8..16 {
+            if !self.players.contains(&owner) {
+                continue;
+            }
+            if let Some(kind) = self.terrain_task(kwd, point, owner) {
+                tasks.push(owner, point, kind);
+            }
+        }
+    }
+
+    /// Refresh only the two affected ownership/worker pairs after a real
+    /// diplomacy change. A break must reopen jobs without a dirty tile;
+    /// unchanged orders keep their original queue age.
+    pub(crate) fn sync_alliance_terrain_tasks(
+        &mut self,
+        kwd: &KwdFile,
+        one: u8,
+        two: u8,
+        one_changed: bool,
+        two_changed: bool,
+    ) {
+        let can_queue = |player| (KEEPER1_ID as u8..16).contains(&player);
+        let one_changed = one_changed && can_queue(one);
+        let two_changed = two_changed && can_queue(two);
+        if !one_changed && !two_changed {
+            return;
+        }
+
+        let mut tasks = std::mem::take(&mut self.dig_tasks);
+        for tile in &self.tiles {
+            let worker = if one_changed && tile.owner_id == two {
+                one
+            } else if two_changed && tile.owner_id == one {
+                two
+            } else {
+                continue;
+            };
+            let point = (tile.x, tile.y);
+            let kind = self.terrain_task(kwd, point, worker);
+            let key = (worker, point);
+            if kind == tasks.queue.get(&key).map(|work| work.kind) {
+                continue;
+            }
+            tasks.queue.remove(&key);
+            if let Some(kind) = kind {
+                tasks.push(worker, point, kind);
+            }
+        }
+        self.dig_tasks = tasks;
+    }
+
     pub(crate) fn sync_dig_tasks(&mut self, kwd: &KwdFile, updated: &[Point]) {
         if updated.is_empty() {
             return;
@@ -472,19 +543,7 @@ impl World {
         // `onTilesChange` обходит изменённый тайл и затем N/E/S/W. Все метки
         // прямоугольника уже записаны; повторный просмотр не меняет дату задачи.
         for point in updated.iter().copied().flat_map(around) {
-            for owner in KEEPER1_ID as u8..16 {
-                if !self.players.contains(&owner) {
-                    continue;
-                }
-                let Some(kind) = self.terrain_task(kwd, point, owner) else {
-                    continue;
-                };
-                tasks.queue.entry((owner, point)).or_insert_with(|| {
-                    let serial = tasks.next_serial;
-                    tasks.next_serial += 1;
-                    QueuedWork { kind, serial }
-                });
-            }
+            self.queue_terrain_tasks_at(kwd, point, &mut tasks);
         }
         self.dig_tasks = tasks;
     }
@@ -605,6 +664,7 @@ impl World {
     }
 
     /// Возвращает запрос на работу, который будет обработан после всех существ.
+    #[cfg(test)]
     pub(super) fn tick_digger(
         &mut self,
         kwd: &KwdFile,
@@ -612,6 +672,18 @@ impl World {
         time: f64,
         tpf: f32,
         rng: &mut JavaRandom,
+    ) -> Option<WorkRequest> {
+        self.tick_digger_with_triggers(kwd, id, time, tpf, rng, None)
+    }
+
+    pub(super) fn tick_digger_with_triggers(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        time: f64,
+        tpf: f32,
+        rng: &mut JavaRandom,
+        mut triggers: Option<&mut crate::TriggerSystem>,
     ) -> Option<WorkRequest> {
         // `CreatureController.processTick`: снятие истёкшего `Armour`
         // (после `HealthSystem` и `InfernoSystem` такта, как у не-рабочих
@@ -901,7 +973,7 @@ impl World {
                                     creature.worker_lost_task = true;
                                     return None;
                                 } else {
-                                    let gold = self.damage_tile_with_worker(kwd, work.tile, owner, Some(id));
+                                    let gold = self.damage_tile_with_worker(kwd, work.tile, owner, Some(id), triggers.as_deref_mut());
                                     self.give_mined_gold(kwd, id, gold, rng);
                                     work.swing_end = swing_end(
                                         def,
@@ -927,7 +999,7 @@ impl World {
                                 } else if self.is_ground_tile(kwd, work.tile) {
                                     if elapsed > 0.0 {
                                         let tile = work.tile;
-                                        self.apply_claim_tile_with_worker(kwd, tile.0, tile.1, owner, Some(id));
+                                        self.apply_claim_tile_with_triggers(kwd, tile.0, tile.1, owner, Some(id), triggers.as_deref_mut());
                                         if !self.is_claimable_tile(kwd, tile.0, tile.1, owner) {
                                             let end = loop_end(def, animation_type::EATING, elapsed);
                                             if end > elapsed {
@@ -937,7 +1009,7 @@ impl World {
                                     }
                                 } else if elapsed > 0.0 && elapsed >= work.swing_end {
                                     let tile = work.tile;
-                                    self.apply_claim_tile_with_worker(kwd, tile.0, tile.1, owner, Some(id));
+                                    self.apply_claim_tile_with_triggers(kwd, tile.0, tile.1, owner, Some(id), triggers.as_deref_mut());
                                     work.swing_end = blow_end(def, animation_type::EATING, elapsed, work.swing_end);
                                     if !self.is_claimable_tile(kwd, tile.0, tile.1, owner) {
                                         let end = loop_end(def, animation_type::EATING, elapsed);
@@ -950,14 +1022,14 @@ impl World {
                             WorkKind::ClaimWall | WorkKind::RepairWall => {
                                 if elapsed > 0.0 && elapsed >= work.swing_end {
                                     let tile = work.tile;
-                                    self.apply_claim_tile_with_worker(kwd, tile.0, tile.1, owner, Some(id));
+                                    self.apply_claim_tile_with_triggers(kwd, tile.0, tile.1, owner, Some(id), triggers.as_deref_mut());
                                     work.swing_end = blow_end(def, animation_type::SLEEPING, elapsed, work.swing_end);
                                 }
                             }
                             WorkKind::ClaimRoom => {
                                 if elapsed > 0.0 && elapsed >= work.swing_end {
                                     let tile = work.tile;
-                                    self.apply_claim_tile_with_worker(kwd, tile.0, tile.1, owner, Some(id));
+                                    self.apply_claim_tile_with_triggers(kwd, tile.0, tile.1, owner, Some(id), triggers.as_deref_mut());
                                     work.swing_end = blow_end(def, animation_type::EATING, elapsed, work.swing_end);
                                 }
                             }
@@ -2708,6 +2780,169 @@ mod tests {
         assert_eq!(pile_point, Some((1, 1)));
     }
 
+    #[test]
+    fn initial_scan_queues_floor_wall_repair_and_room_in_map_order() {
+        const DIRT: u8 = 4;
+        const WALL: u8 = 5;
+        const DAMAGED: u8 = 6;
+
+        let mut kwd = fixture();
+        let mut dirt = terrain(DIRT, 0);
+        dirt.max_health_type_terrain_id = FLOOR;
+        let mut wall = terrain(WALL, terrain_flag::SOLID);
+        wall.max_health_type_terrain_id = DAMAGED;
+        let mut damaged = terrain(DAMAGED, terrain_flag::SOLID | terrain_flag::OWNABLE);
+        damaged.starting_health = 40;
+        damaged.max_health_type_terrain_id = DAMAGED;
+        let terrains = kwd.terrain_tiles.as_mut().unwrap();
+        terrains.get_mut(&ROCK).unwrap().max_health_type_terrain_id = ROCK;
+        terrains.get_mut(&TREASURY).unwrap().flags |= terrain_flag::ATTACKABLE;
+        terrains.extend([(DIRT, dirt), (WALL, wall), (DAMAGED, damaged)]);
+
+        let map = kwd.map.as_mut().unwrap();
+        for (x, y, terrain_id, owner) in [
+            (3, 0, FLOOR, PLAYER), // Own approach for the initial wall job.
+            (2, 1, DIRT, NEUTRAL),
+            (3, 1, WALL, NEUTRAL),
+            (4, 1, DAMAGED, PLAYER),
+            (2, 2, TREASURY, NEUTRAL),
+            (3, 2, TREASURY, NEUTRAL),
+            // An authored diggable wall still has no job without a mark.
+            (6, 2, ROCK, NEUTRAL),
+        ] {
+            let tile = &mut map.tiles[y * 7 + x];
+            tile.terrain_id = terrain_id;
+            tile.player_id = owner;
+        }
+        kwd.terrain_tiles.as_mut().unwrap().get_mut(&ROCK).unwrap().flags |= terrain_flag::TAGGABLE;
+
+        let world = World::new(&kwd, &[PLAYER]).unwrap();
+        let order = |point, kind| {
+            let entry = world.dig_tasks.queue.get(&(PLAYER, point)).expect("initial task");
+            assert_eq!(entry.kind, kind);
+            entry.serial
+        };
+        assert!(order((2, 1), WorkKind::Claim) < order((3, 1), WorkKind::ClaimWall));
+        assert!(order((3, 1), WorkKind::ClaimWall) < order((4, 1), WorkKind::RepairWall));
+        assert!(order((4, 1), WorkKind::RepairWall) < order((2, 2), WorkKind::ClaimRoom));
+        assert!(!world.dig_tasks.queue.contains_key(&(PLAYER, (6, 2))));
+    }
+
+    #[test]
+    fn scripted_alliance_gates_floor_and_room_jobs_in_both_directions() {
+        use ok_assets::kwd::triggers::{
+            action_type, comparison_type, target_type, Trigger, TriggerAction, TriggerCommon,
+            TriggerGeneric,
+        };
+        use ok_assets::kwd::variables::PlayerAlliance;
+
+        const OTHER: u8 = 4;
+        let mut kwd = fixture();
+        let terrains = kwd.terrain_tiles.as_mut().unwrap();
+        for kind in [FLOOR, TREASURY] {
+            let terrain = terrains.get_mut(&kind).unwrap();
+            terrain.flags |= terrain_flag::ATTACKABLE;
+            terrain.max_health_type_terrain_id = kind;
+        }
+        for (x, y, player) in [
+            (2, 1, OTHER),
+            (2, 2, OTHER),
+            (3, 2, OTHER),
+            (5, 1, NEUTRAL),
+        ] {
+            kwd.map.as_mut().unwrap().tiles[y * 7 + x].player_id = player;
+        }
+
+        let at = |id, next, child, second| {
+            Trigger::Generic(TriggerGeneric {
+                trigger_type: target_type::LEVEL_TIME,
+                comparison: Some(comparison_type::EQUAL_TO),
+                common: TriggerCommon {
+                    id,
+                    id_next: next,
+                    id_child: child,
+                    repeat_times: 1,
+                    data: [("value".into(), second)].into_iter().collect(),
+                },
+            })
+        };
+        let alliance = |id, available| {
+            Trigger::Action(TriggerAction {
+                action_type: action_type::SET_ALLIANCE,
+                common: TriggerCommon {
+                    id,
+                    id_next: 0,
+                    id_child: 0,
+                    repeat_times: crate::triggers_logic::REPEAT_ALWAYS,
+                    data: [
+                        ("playerOneId".into(), u32::from(PLAYER)),
+                        ("playerTwoId".into(), u32::from(OTHER)),
+                        ("available".into(), available),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+            })
+        };
+        kwd.level.as_mut().unwrap().trigger_id = 1;
+        kwd.triggers = Some(vec![at(1, 3, 2, 0), alliance(2, 0), at(3, 0, 4, 5), alliance(4, 1)]);
+
+        let assert_claims = |kwd: &KwdFile, world: &World, allowed: bool| {
+            for (player, point, kind) in [
+                (PLAYER, (2, 1), WorkKind::Claim),
+                (PLAYER, (2, 2), WorkKind::ClaimRoom),
+                (OTHER, (1, 1), WorkKind::Claim),
+            ] {
+                let (x, y) = point;
+                assert_eq!(world.is_claimable(kwd, x, y, player), allowed);
+                assert_eq!(
+                    world.dig_tasks.queue.get(&(player, point)).map(|work| work.kind),
+                    allowed.then_some(kind),
+                );
+            }
+        };
+
+        let mut scenario = kwd;
+        for initially_allied in [false, true] {
+            scenario.vars.player_alliances.clear();
+            if initially_allied {
+                scenario.vars.player_alliances.push(PlayerAlliance {
+                    player_id_one: i32::from(PLAYER),
+                    player_id_two: i32::from(OTHER),
+                    unknown1: 0,
+                });
+            }
+            let mut world = World::new(&scenario, &[PLAYER, OTHER, NEUTRAL]).unwrap();
+            assert_claims(&scenario, &world, !initially_allied);
+            let neutral = (PLAYER, (5, 1));
+            let neutral_serial = world.dig_tasks.queue.get(&neutral).unwrap().serial;
+
+            let worker = WorldCreatureId(0);
+            let mut rng = JavaRandom::new(0);
+            let tpf = 1.0 / 30.0;
+            if !initially_allied {
+                let request = world.tick_digger(&scenario, worker, 0.0, tpf, &mut rng).unwrap();
+                world.assign_diggers(&scenario, vec![(worker, request)], 0.0, &mut rng);
+                assert_eq!(world.creatures[worker.0].dig_work.unwrap().tile, (2, 1));
+            }
+
+            let mut scripts = crate::TriggerSystem::new();
+            for _ in 0..2 {
+                scripts.tick(&scenario, &mut world, 0.0, tpf);
+            }
+            assert_claims(&scenario, &world, false);
+            let _ = world.tick_digger(&scenario, worker, 0.1, tpf, &mut rng);
+            assert!(world.creatures[worker.0].dig_work.is_none());
+            assert_eq!(world.tile(2, 1).unwrap().owner_id, OTHER);
+
+            for _ in 0..2 {
+                scripts.tick(&scenario, &mut world, 5.0, tpf);
+            }
+            assert_claims(&scenario, &world, true);
+            assert_eq!(world.dig_tasks.queue.get(&neutral).unwrap().serial, neutral_serial);
+        }
+    }
+
     /// Захват ничейного «пола»: `TaskManager.createTerrainTask` даёт
     /// `ClaimTileTask`, рабочий подходит и захватывает тайл
     /// (`ClaimTileTask.executeTask` → `MapController.applyClaimTile`).
@@ -2731,9 +2966,9 @@ mod tests {
         kwd.map.as_mut().unwrap().tiles[7 + 2].terrain_id = dirt_id;
         let mut world = World::new(&kwd, &[PLAYER]).unwrap();
         let id = WorldCreatureId(0);
-        world.sync_dig_tasks(&kwd, &[(2, 1)]);
         let mut rng = JavaRandom::new(0);
 
+        // No selection, dirty tile, or explicit queue refresh after load.
         let request = world
             .tick_digger(&kwd, id, 0.0, 1.0 / 30.0, &mut rng)
             .expect("work request");

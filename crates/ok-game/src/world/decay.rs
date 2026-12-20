@@ -279,7 +279,7 @@ impl World {
             self.remove_destroyed_room_instances(kwd, &destroyed_instances, &mut updatable_tiles);
         // `mapController.updateRooms(updatableTiles)`: loadRoom по каждому тайлу.
         for &(x, y) in &updatable_tiles {
-            self.load_room(kwd, x, y, None);
+            self.reload_room_after_removal(kwd, x, y);
         }
         // Новые инстансы на прежних координатах (уцелевшие части комнат).
         let mut new_instances: Vec<u32> = Vec::new();
@@ -533,27 +533,6 @@ impl World {
         let Some(room) = self.rooms.get(room_index as usize).cloned() else {
             return;
         };
-        let furniture_ids: Vec<u8> = kwd
-            .rooms_by_terrain_id
-            .as_ref()
-            .and_then(|rooms| rooms.get(&room.terrain_id))
-            .map(|def| {
-                def.objects[0..6]
-                    .iter()
-                    .copied()
-                    .filter(|&id| id != 0)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let object_tile = |object: &super::WorldObject| -> Option<(u16, u16)> {
-            let (Ok(x), Ok(y)) = (
-                u16::try_from(object.position[0].round() as i32),
-                u16::try_from(object.position[2].round() as i32),
-            ) else {
-                return None;
-            };
-            Some((x, y))
-        };
         // Кровати логова: реестр комнаты (`objectsByCoordinate`) и кровати,
         // на которые ссылаются существа и которые стоят на тайлах комнаты.
         // Отданные вызывающему (`kept_beds`) не трогаются вовсе.
@@ -583,6 +562,31 @@ impl World {
             }
         }
         self.lairs.remove(&room_index);
+        self.remove_room_furniture(kwd, &room, kept_beds, &beds);
+    }
+
+    pub(super) fn remove_room_furniture(
+        &mut self,
+        kwd: &KwdFile,
+        room: &super::RoomInstance,
+        kept_beds: &[WorldObjectId],
+        removed_beds: &[WorldObjectId],
+    ) {
+        let mut furniture_ids: Vec<u8> = kwd
+            .rooms_by_terrain_id
+            .as_ref()
+            .and_then(|rooms| rooms.get(&room.terrain_id))
+            .map(|def| def.objects[0..6].iter().copied().filter(|&id| id != 0).collect())
+            .unwrap_or_default();
+        if Self::is_prison_room(kwd, room) {
+            furniture_ids.extend([super::OBJECT_PRISON_DOOR_ID, super::OBJECT_PRISON_DOORBAR_ID]);
+        }
+        if Self::is_torture_room(kwd, room) {
+            furniture_ids.push(super::OBJECT_TORTURE_WHEEL_ID);
+        }
+        if super::graveyard::is_graveyard_room(kwd, room) {
+            furniture_ids.push(super::graveyard::OBJECT_CRYPT_ID);
+        }
         let targets: Vec<WorldObjectId> = self
             .objects()
             .filter(|&(id, object)| {
@@ -595,9 +599,9 @@ impl World {
                 if kept_beds.contains(&id) {
                     return false;
                 }
-                beds.contains(&id)
+                removed_beds.contains(&id)
                     || (furniture_ids.contains(&object.object_id)
-                        && object_tile(object)
+                        && position_tile([object.position[0], object.position[2]])
                             .is_some_and(|tile| room.coordinates.contains(&tile)))
             })
             .map(|(id, _)| id)

@@ -187,6 +187,12 @@ impl World {
         }
     }
 
+    pub(super) fn resize_lair_room(&mut self, room_index: u32, tiles: usize) {
+        if let Some(lair) = self.lairs.get_mut(&room_index) {
+            lair.max_capacity = tiles;
+        }
+    }
+
     /// `LairController.construct`: хранилище кроватей на все тайлы комнаты.
     pub(super) fn init_lairs(&mut self) {
         for (index, room) in self.rooms.iter().enumerate() {

@@ -12,9 +12,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use ok_assets::kwd::KwdFile;
+use ok_assets::kwd::{lev_flag, resolve_real_file_name, KwdFile, MapDataType};
 
 /// Каталог карт внутри установки DK2 (`PathUtils.DKII_MAPS_FOLDER`).
 const MAPS_SUBDIR: &str = "Data/editor/maps";
@@ -120,11 +120,11 @@ pub fn resolve_path(dk2_root: impl AsRef<Path>, level: &CampaignLevel) -> PathBu
     level.resolve_path(dk2_root)
 }
 
-/// Одна карта каталога `Data/editor/maps` для лобби (`MapSelector`):
-/// имя файла без расширения, название уровня, число игроков и размер карты.
+/// Одна карта каталога для лобби. Храним исходный путь, включая точный
+/// регистр расширения и имени, чтобы запускать именно выбранный файл.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MapEntry {
-    pub file: String,
+    pub file: PathBuf,
     pub name: String,
     pub player_count: Option<u8>,
     pub width: u32,
@@ -132,34 +132,41 @@ pub struct MapEntry {
 }
 
 impl MapEntry {
-    /// Прочитать заголовок карты (`KwdFile.loadInfo` в Java): только
-    /// уровень и карта, без прочих каталогов.
-    fn load(path: &Path) -> Option<Self> {
-        let kwd = KwdFile::load(path).ok()?;
-        let level = kwd.level.as_ref()?;
-        if level.lvl_flags & 0x0800 == 0 { // GameLevel.LevFlag.IS_SKIRMISH_LEVEL
+    /// Аналог loadInfo: метаданные уровня и заголовок MAP без каталогов.
+    fn load(root: &Path, file: PathBuf) -> Option<Self> {
+        // Не читать карту-симлинк вне установки.
+        if !file.canonicalize().ok()?.starts_with(root) {
             return None;
         }
-        let map = kwd.map.as_ref()?;
-        Some(Self {
-            file: path.file_stem()?.to_string_lossy().into_owned(),
-            name: if level.name.is_empty() {
-                path.file_stem()?.to_string_lossy().into_owned()
-            } else {
-                level.name.clone()
-            },
-            player_count: level.player_count,
-            width: map.width,
-            height: map.height,
-        })
-    }
+        let kwd = KwdFile::load(&file).ok()?;
+        let level = kwd.level.as_ref()?;
+        if level.lvl_flags & lev_flag::IS_SKIRMISH_LEVEL == 0 {
+            return None;
+        }
 
-    /// Полный путь карты в установке.
-    pub fn resolve_path(&self, dk2_root: impl AsRef<Path>) -> PathBuf {
-        dk2_root
-            .as_ref()
-            .join(MAPS_SUBDIR)
-            .join(format!("{}.kwd", self.file))
+        // У обычного уровня тайлы лежат в отдельном файле, указанном в
+        // LEVEL; встроенная MAP остаётся допустима для упакованных карт.
+        let (width, height) = if let Some(map) = &kwd.map {
+            (map.width, map.height)
+        } else {
+            let relative = Path::new(&level.paths.iter().find(|p| p.id == MapDataType::MAP)?.path);
+            // Каталог не должен открывать произвольный путь из пользовательской карты.
+            if !relative.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
+                return None;
+            }
+            let external = resolve_real_file_name(root, relative).ok()?.canonicalize().ok()?;
+            if !external.starts_with(root) {
+                return None;
+            }
+            KwdFile::read_map_dimensions(external).ok()?
+        };
+
+        let name = if level.name.is_empty() {
+            file.file_stem()?.to_string_lossy().into_owned()
+        } else {
+            level.name.clone()
+        };
+        Some(Self { file, name, player_count: level.player_count, width, height })
     }
 }
 
@@ -454,7 +461,19 @@ impl LocalLobby {
 /// читает каталог и сортирует списки). Ошибки каталога и битых карт
 /// пропускаются с логом.
 pub fn list_maps(dk2_root: impl AsRef<Path>) -> Vec<MapEntry> {
-    let directory = dk2_root.as_ref().join(MAPS_SUBDIR);
+    let Ok(root) = dk2_root.as_ref().canonicalize() else {
+        return Vec::new();
+    };
+    let directory = match resolve_real_file_name(&root, Path::new(MAPS_SUBDIR))
+        .and_then(|path| path.canonicalize())
+    {
+        Ok(directory) if directory.starts_with(&root) => directory,
+        Ok(_) => return Vec::new(),
+        Err(error) => {
+            log::warn!("карты: {}: {error}", root.join(MAPS_SUBDIR).display());
+            return Vec::new();
+        }
+    };
     let entries = match std::fs::read_dir(&directory) {
         Ok(entries) => entries,
         Err(error) => {
@@ -469,7 +488,7 @@ pub fn list_maps(dk2_root: impl AsRef<Path>) -> Vec<MapEntry> {
             path.extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("kwd"))
         })
-        .filter_map(|path| MapEntry::load(&path))
+        .filter_map(|path| MapEntry::load(&root, path))
         .collect();
     maps.sort_by(|a, b| a.name.cmp(&b.name));
     maps
@@ -561,7 +580,7 @@ impl fmt::Display for SecretLevelStatus {
 #[derive(Clone, Debug)]
 pub struct CampaignProgress {
     path: PathBuf,
-    values: BTreeMap<String, String>,
+    values: BTreeMap<String, ProfileProperty>,
 }
 
 impl CampaignProgress {
@@ -590,13 +609,17 @@ impl CampaignProgress {
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         let text = match fs::read(&path) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            // AppSettings writes ASCII with Java escapes. Accept old Rust
+            // UTF-8 profiles and raw Latin-1 Java input as well.
+            Ok(bytes) => String::from_utf8(bytes).unwrap_or_else(|error| {
+                error.as_bytes().iter().copied().map(char::from).collect()
+            }),
             Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(error),
         };
         Ok(Self {
             path,
-            values: parse_properties(&text),
+            values: load_profile_properties(&text),
         })
     }
 
@@ -618,21 +641,26 @@ impl CampaignProgress {
 
     /// Значение произвольного ключа.
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.values.get(key).map(String::as_str)
+        self.values.get(key).map(|property| property.value.as_str())
     }
 
     /// Записать произвольный ключ (в файл попадёт после [`save`](Self::save)).
     pub fn set(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.values.insert(key.into(), value.into());
+        let key = key.into();
+        let kind = ProfileType::for_known_key(&key)
+            .or_else(|| self.values.get(&key).map(|property| property.kind))
+            .unwrap_or(ProfileType::String);
+        self.values.insert(key, ProfileProperty::from_legacy(kind, value.into()));
     }
 
     /// Тело Java Properties: `key=value`, по одной паре на строку.
     pub fn to_properties(&self) -> String {
         let mut out = String::new();
-        for (key, value) in &self.values {
+        for (key, property) in &self.values {
             out.push_str(&escape_property(key, true));
+            out.push_str(property.kind.suffix());
             out.push('=');
-            out.push_str(&escape_property(value, false));
+            out.push_str(&escape_property(&property.value, false));
             out.push('\n');
         }
         out
@@ -640,6 +668,16 @@ impl CampaignProgress {
 
     /// Сохранить свойства (родительский каталог создаётся при необходимости).
     pub fn save(&self) -> io::Result<()> {
+        // A single invalid number makes AppSettings abort loading the whole
+        // profile. Refuse migration before creating/replacing any files.
+        for (key, property) in &self.values {
+            if !property.valid_java_value() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Невозможно сохранить настройку {key} в формате Java: недопустимое число"),
+                ));
+            }
+        }
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -855,6 +893,139 @@ impl CampaignProgress {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileType {
+    Int,
+    Float,
+    Bool,
+    String,
+}
+
+impl ProfileType {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Int => "(int)",
+            Self::Float => "(float)",
+            Self::Bool => "(bool)",
+            Self::String => "(string)",
+        }
+    }
+
+    fn split(key: &str) -> Option<(&str, Self)> {
+        [Self::Int, Self::Float, Self::Bool, Self::String].into_iter()
+            .find_map(|kind| key.strip_suffix(kind.suffix()).map(|key| (key, kind)))
+    }
+
+    // Unknown legacy properties have no type metadata. Keep them as strings,
+    // rather than guessing that a name/code such as "001" is a number.
+    fn for_known_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "Width" | "Height" | "Samples" | "Anisotropy" | "Frequency" | "LevelNumber" => Self::Int,
+            "Fullscreen" | "VSync" | "GammaCorrection" | "MusicEnabled" | "VoiceEnabled"
+            | "SfxEnabled" | "MouseInvert" | "UseCursors" => Self::Bool,
+            "MasterVolume" | "MusicVolume" | "VoiceVolume" | "SfxVolume" | "GameSpeed"
+            | "ScrollSpeed" | "MouseSensitivity" => Self::Float,
+            "AudioOutputMode" => Self::String,
+            _ if key.starts_with("LEVEL_ATTEMPTS") => Self::Int,
+            _ if key.starts_with("LEVEL_STATUS") || key.starts_with("MPD_LEVEL_STATUS")
+                || key.starts_with("SECRET_LEVEL_STATUS") => Self::String,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProfileProperty {
+    kind: ProfileType,
+    value: String,
+}
+
+impl ProfileProperty {
+    fn from_legacy(kind: ProfileType, value: String) -> Self {
+        let trimmed = value.trim();
+        let value = match kind {
+            ProfileType::Bool => matches!(
+                trimmed.to_ascii_lowercase().as_str(), "true" | "on" | "1" | "yes"
+            ).to_string(),
+            ProfileType::Int => trimmed.to_owned(),
+            ProfileType::Float => match trimmed.parse::<f32>() {
+                Ok(number) if number.is_nan() => "NaN".to_owned(),
+                Ok(number) if number == f32::INFINITY => "Infinity".to_owned(),
+                Ok(number) if number == f32::NEG_INFINITY => "-Infinity".to_owned(),
+                _ => trimmed.to_owned(),
+            },
+            ProfileType::String => value,
+        };
+        Self { kind, value }
+    }
+
+    fn valid_java_value(&self) -> bool {
+        let value = self.value.trim_matches(|ch| (ch as u32) <= 0x20);
+        match self.kind {
+            ProfileType::Int => value.parse::<i32>().is_ok(),
+            ProfileType::Float => valid_java_float(value),
+            _ => true,
+        }
+    }
+}
+
+fn valid_java_float(value: &str) -> bool {
+    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
+    if unsigned.starts_with(['+', '-']) {
+        return false;
+    }
+    if matches!(unsigned, "NaN" | "Infinity") {
+        return true;
+    }
+    let unsigned = unsigned.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(unsigned);
+    if let Some(hex) = unsigned.strip_prefix("0x").or_else(|| unsigned.strip_prefix("0X")) {
+        // Float.parseFloat also permits hexadecimal literals in hand-edited profiles.
+        let Some((mantissa, exponent)) = hex.split_once(['p', 'P']) else {
+            return false;
+        };
+        let exponent = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        let mut digits = 0;
+        let mut dots = 0;
+        for byte in mantissa.bytes() {
+            if byte.is_ascii_hexdigit() {
+                digits += 1;
+            } else if byte == b'.' {
+                dots += 1;
+            } else {
+                return false;
+            }
+        }
+        digits > 0 && dots <= 1 && !exponent.is_empty()
+            && exponent.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        // Reject Rust spellings such as "inf" that Java cannot parse, but
+        // accept decimals, exponent notation and optional Java type suffixes.
+        unsigned.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+            && unsigned.parse::<f32>().is_ok()
+    }
+}
+
+fn load_profile_properties(text: &str) -> BTreeMap<String, ProfileProperty> {
+    let mut values = BTreeMap::new();
+    let mut legacy = Vec::new();
+    for (key, value) in parse_properties(text) {
+        if let Some((key, kind)) = ProfileType::split(&key) {
+            values.insert(key.to_owned(), ProfileProperty { kind, value });
+        } else {
+            legacy.push((key, value));
+        }
+    }
+    for (key, value) in legacy {
+        // The old Rust writer could add bare replacements without removing
+        // Java's typed originals. Prefer the latest Rust value.
+        let kind = ProfileType::for_known_key(&key)
+            .or_else(|| values.get(&key).map(|property| property.kind))
+            .unwrap_or(ProfileType::String);
+        values.insert(key, ProfileProperty::from_legacy(kind, value));
+    }
+    values
+}
+
 /// Пустая ли позиция Java Properties (пробел, табуляция, form feed).
 fn is_blank(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\u{0c}')
@@ -882,7 +1053,8 @@ fn logical_lines(text: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut current = String::new();
     let mut continuing = false;
-    for raw in text.lines() {
+    let physical = text.replace("\r\n", "\n").replace('\r', "\n");
+    for raw in physical.lines() {
         let piece = if continuing {
             raw.trim_start_matches(is_blank)
         } else {
@@ -940,36 +1112,37 @@ fn split_property(line: &str) -> (&str, &str) {
 
 /// Раскрыть escapes Java Properties (`\t`, `\n`, `\r`, `\f`, `\uXXXX`, ...).
 fn unescape_property(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
+    // Java Properties escapes encode UTF-16 units, including surrogate pairs.
+    let mut out = Vec::with_capacity(value.len());
+    let mut chars = value.encode_utf16();
+    while let Some(unit) = chars.next() {
+        if unit != u16::from(b'\\') {
+            out.push(unit);
             continue;
         }
         match chars.next() {
-            None => out.push('\\'),
-            Some('t') => out.push('\t'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('f') => out.push('\u{0c}'),
-            Some('u') => {
-                let hex: String = chars.by_ref().take(4).collect();
-                match u32::from_str_radix(&hex, 16)
-                    .ok()
-                    .and_then(char::from_u32)
-                {
-                    Some(decoded) => out.push(decoded),
-                    None => {
-                        out.push_str("\\u");
-                        out.push_str(&hex);
-                    }
+            None => out.push(u16::from(b'\\')),
+            Some(0x74) => out.push(u16::from(b'\t')),
+            Some(0x6e) => out.push(u16::from(b'\n')),
+            Some(0x72) => out.push(u16::from(b'\r')),
+            Some(0x66) => out.push(0x0c),
+            Some(0x75) => {
+                let hex: Vec<u16> = chars.by_ref().take(4).collect();
+                let decoded = (hex.len() == 4)
+                    .then(|| String::from_utf16(&hex).ok())
+                    .flatten()
+                    .and_then(|hex| u16::from_str_radix(&hex, 16).ok());
+                if let Some(decoded) = decoded {
+                    out.push(decoded);
+                } else {
+                    out.extend([u16::from(b'\\'), u16::from(b'u')]);
+                    out.extend(hex);
                 }
             }
             Some(other) => out.push(other),
         }
     }
-    out
+    String::from_utf16_lossy(&out)
 }
 
 /// Экранировать значение для Java Properties; не-ASCII — как `\uXXXX`.
@@ -982,7 +1155,7 @@ fn escape_property(value: &str, is_key: bool) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\u{0c}' => out.push_str("\\f"),
-            ' ' if is_key => out.push_str("\\ "),
+            ' ' if is_key || index == 0 => out.push_str("\\ "),
             '=' if is_key => out.push_str("\\="),
             ':' if is_key => out.push_str("\\:"),
             '#' if is_key && index == 0 => out.push_str("\\#"),
@@ -1168,10 +1341,10 @@ mod tests {
         progress.save().unwrap();
 
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("LEVEL_STATUS6a=COMPLETED"));
-        assert!(text.contains("LEVEL_ATTEMPTS6a=3"));
-        assert!(text.contains("LevelNumber=7"));
-        assert!(text.contains("SoundVolume=0.5"), "чужие настройки сохраняются");
+        assert!(text.contains("LEVEL_STATUS6a(string)=COMPLETED"));
+        assert!(text.contains("LEVEL_ATTEMPTS6a(int)=3"));
+        assert!(text.contains("LevelNumber(int)=7"));
+        assert!(text.contains("SoundVolume(string)=0.5"), "чужие настройки сохраняются");
 
         let loaded = CampaignProgress::load(&path).unwrap();
         assert_eq!(loaded.level_status(&level), LevelStatus::Completed);
@@ -1275,7 +1448,7 @@ mod tests {
         progress.save().unwrap();
 
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("SECRET_LEVEL_STATUS1=IN_PROGRESS"));
+        assert!(text.contains("SECRET_LEVEL_STATUS1(string)=IN_PROGRESS"));
         let mut loaded = CampaignProgress::load(&path).unwrap();
         assert_eq!(
             loaded.secret_level_status(&secret),
@@ -1289,9 +1462,186 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
+    #[test]
+    fn jme_typed_profile_loads_progress_settings_and_unicode() {
+        let path = temp_path("jme-profile");
+        let fixture = concat!(
+            "#jME3 AppSettings\n",
+            "LEVEL_STATUS1(string)=COMPLETED\n",
+            "LEVEL_ATTEMPTS1(int)=3\n",
+            "LevelNumber(int)=2\n",
+            "SECRET_LEVEL_STATUS1(string)=DISCOVERED\n",
+            "GammaCorrection(bool)=true\n",
+            "MusicVolume(float)=0.25\n",
+            "UnrelatedInt(int)=-2147483648\n",
+            "UnrelatedFloat(float)=1.0E-4\n",
+            "DemoFeature(bool)=false\n",
+            "CustomLabel(string)=001\n",
+            "Label\\:one(string)=K\\u00F6nig\\\\DK\\n\\uD83D\\uDE00\n",
+        );
+        fs::write(&path, fixture).unwrap();
+        let mut profile = CampaignProgress::load(&path).unwrap();
+        assert_eq!(profile.level_attempts(&plain_level(1)), 3);
+        assert_eq!(profile.level_number(), 2);
+        assert_eq!(profile.next_playable_level(), 2);
+        assert_eq!(
+            profile.secret_level_status(&CampaignLevel::new(LevelType::Secret, 1)),
+            SecretLevelStatus::Discovered
+        );
+        assert_eq!(profile.get("GammaCorrection"), Some("true"));
+        assert_eq!(profile.get("MusicVolume"), Some("0.25"));
+        assert_eq!(profile.get("Label:one"), Some("König\\DK\n😀"));
+
+        profile.set("MusicVolume", "0.75");
+        profile.increase_attempts(&plain_level(1));
+        profile.save().unwrap();
+        let serialized = fs::read_to_string(&path).unwrap();
+        for property in [
+            "LEVEL_ATTEMPTS1(int)=4", "MusicVolume(float)=0.75",
+            "UnrelatedInt(int)=-2147483648", "UnrelatedFloat(float)=1.0E-4",
+            "DemoFeature(bool)=false", "CustomLabel(string)=001",
+            "Label\\:one(string)=K\\u00F6nig\\\\DK\\n\\uD83D\\uDE00",
+        ] {
+            assert!(serialized.lines().any(|line| line == property), "{property}");
+        }
+        let reloaded = CampaignProgress::load(&path).unwrap();
+        assert_eq!(reloaded.values, profile.values);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_mixed_profile_migrates_without_discarding_typed_properties() {
+        let path = temp_path("jme-migration");
+        fs::write(&path, concat!(
+            "Width=1280\r", "GammaCorrection=on\r\n", "MouseSensitivity=1\n",
+            "LEVEL_ATTEMPTS1(int)=3\n", "LEVEL_ATTEMPTS1=4\n",
+            "LEVEL_STATUS1=COMPLETED\n", "LevelNumber=2\n",
+            "CustomCode=001\n", "Custom\\ key=\\ leading\n",
+            "UnknownFeature(bool)=false\n", "UnknownFeature=yes\n",
+        )).unwrap();
+        let profile = CampaignProgress::load(&path).unwrap();
+        assert_eq!(profile.level_attempts(&plain_level(1)), 4);
+        assert_eq!(profile.next_playable_level(), 2);
+        assert_eq!(profile.get("Custom key"), Some(" leading"));
+        profile.save().unwrap();
+        let serialized = fs::read_to_string(&path).unwrap();
+        let properties = parse_properties(&serialized);
+        assert_eq!(properties.get("Width(int)").map(String::as_str), Some("1280"));
+        assert_eq!(properties.get("GammaCorrection(bool)").map(String::as_str), Some("true"));
+        assert_eq!(properties.get("MouseSensitivity(float)").map(String::as_str), Some("1"));
+        assert_eq!(properties.get("LEVEL_ATTEMPTS1(int)").map(String::as_str), Some("4"));
+        assert_eq!(properties.get("CustomCode(string)").map(String::as_str), Some("001"));
+        assert_eq!(properties.get("UnknownFeature(bool)").map(String::as_str), Some("true"));
+        assert!(properties.keys().all(|key| ProfileType::split(key).is_some()));
+        assert_eq!(CampaignProgress::load(&path).unwrap().values, profile.values);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_numeric_values_cannot_corrupt_a_java_profile() {
+        let path = temp_path("jme-invalid-number");
+        for fixture in [
+            "LEVEL_ATTEMPTS1=2147483648\nGammaCorrection=on\n",
+            "MusicVolume=not-a-float\nGammaCorrection=on\n",
+        ] {
+            fs::write(&path, fixture).unwrap();
+            let profile = CampaignProgress::load(&path).unwrap();
+            assert_eq!(profile.save().unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(fs::read_to_string(&path).unwrap(), fixture);
+        }
+        assert!(valid_java_float("0x1.fP-2"));
+        assert!(!valid_java_float("0x1.fp"));
+        assert!(valid_java_float("-1.25e-3f"));
+        assert!(!valid_java_float("inf"));
+        assert!(!valid_java_float("--1.25"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // Build only the section layouts already accepted by read_kwd_header;
+    // no installation files, full rendering, catalogs, or mocks required.
+    fn fixture_section(id: u32, header: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for value in [id, 4, (20 + header.len() + data.len()) as u32, 0, (header.len() - 8) as u32] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(data);
+        bytes
+    }
+
+    fn write_skirmish_fixture(path: &Path, external_map: &str) {
+        // A modern LEVEL header extends the 25,603-byte fixed part by
+        // 80 bytes (player count, extended rewards/speech, UTF-16 hero name).
+        const FIXED: usize = 25603 + 80;
+        let mut header = vec![0; 36];
+        header[0..2].copy_from_slice(&1u16.to_le_bytes());
+        header[32..36].copy_from_slice(&(FIXED as u32).to_le_bytes());
+        let mut body = vec![0; FIXED + 8 + 72];
+        let level_name = "Split map";
+        for (index, unit) in level_name.encode_utf16().enumerate() {
+            body[index * 2..index * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        body[25484..25486].copy_from_slice(&lev_flag::IS_SKIRMISH_LEVEL.to_le_bytes());
+        body[25604] = 2;
+        body[FIXED..FIXED + 4].copy_from_slice(&222u32.to_le_bytes());
+        body[FIXED + 4..FIXED + 8].copy_from_slice(&72u32.to_le_bytes());
+        body[FIXED + 8..FIXED + 12].copy_from_slice(&MapDataType::MAP.0.to_le_bytes());
+        body[FIXED + 16..FIXED + 16 + external_map.len()].copy_from_slice(external_map.as_bytes());
+        fs::write(path, fixture_section(MapDataType::LEVEL.0, &header, &body)).unwrap();
+    }
+
+    fn write_map_header_fixture(path: &Path) {
+        let mut header = Vec::new();
+        for value in [17u32, 13, 0, 17 * 13 * 4] {
+            header.extend(value.to_le_bytes());
+        }
+        let tiles = vec![0u8; 17 * 13 * 4];
+        fs::write(path, fixture_section(MapDataType::MAP.0, &header, &tiles)).unwrap();
+    }
+
+    #[test]
+    fn skirmish_catalog_loads_external_map_info_preserving_exact_case() {
+        let tmp = temp_path("skirmish-split");
+        let root = tmp.parent().unwrap();
+        let maps = root.join("dAtA/Editor/Maps");
+        fs::create_dir_all(&maps).unwrap();
+        let entry_path = maps.join("MiXeD.KWD");
+        write_skirmish_fixture(&entry_path, "data\\editor\\maps\\TILES.kld");
+        write_map_header_fixture(&maps.join("tiles.KLD"));
+
+        // No Effects/EffectElements, or any other shared gameplay catalogs.
+        let entries = list_maps(root);
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!((entry.name.as_str(), entry.player_count), ("Split map", Some(2)));
+        assert_eq!((entry.width, entry.height), (17, 13));
+        assert_eq!(entry.file.file_name().unwrap(), "MiXeD.KWD");
+        assert_eq!(entry.file.canonicalize().unwrap(), entry_path.canonicalize().unwrap());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn skirmish_catalog_declines_external_map_outside_installation() {
+        let tmp = temp_path("skirmish-safe");
+        let scratch = tmp.parent().unwrap();
+        let root = scratch.join("install");
+        let maps = root.join(MAPS_SUBDIR);
+        fs::create_dir_all(&maps).unwrap();
+        let outside = scratch.join("outside.KLD");
+        write_map_header_fixture(&outside);
+        write_skirmish_fixture(&maps.join("escape.kwd"), "../outside.KLD");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, maps.join("indirect.KLD")).unwrap();
+            write_skirmish_fixture(&maps.join("indirect.kwd"), "Data/editor/maps/indirect.KLD");
+        }
+        assert!(list_maps(root).is_empty());
+        let _ = fs::remove_dir_all(scratch);
+    }
+
     fn test_map(name: &str, players: u8) -> MapEntry {
         MapEntry {
-            file: name.to_string(),
+            file: PathBuf::from(name),
             name: name.to_string(),
             player_count: Some(players),
             width: 32,
@@ -1310,7 +1660,7 @@ mod tests {
         lobby.change_ai(1);
         assert_eq!(lobby.opponents(), "4:1,5:0");
         lobby.select_random_map();
-        assert_eq!(lobby.map.as_ref().unwrap().file, "B");
+        assert_eq!(lobby.map.as_ref().unwrap().file.as_path(), Path::new("B"));
         assert_eq!(lobby.opponents(), "4:1");
         assert_eq!(lobby.max_players, 2);
     }

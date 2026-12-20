@@ -250,7 +250,7 @@ impl World {
     }
 
     /// `RoomControllerFactory`: обычная комната «Treasury» хранит золото.
-    fn is_treasury(&self, kwd: &KwdFile, room_index: u32) -> bool {
+    pub(super) fn is_treasury(&self, kwd: &KwdFile, room_index: u32) -> bool {
         let room = &self.rooms[room_index as usize];
         kwd.rooms_by_terrain_id.as_ref().and_then(|rooms| rooms.get(&room.terrain_id)).is_some_and(|def| {
             def.tile_construction == TileConstruction::Normal && def.name.eq_ignore_ascii_case("Treasury")
@@ -313,6 +313,24 @@ impl World {
             }
         }
         self.treasuries.rooms.insert(room_index, treasury);
+    }
+
+    /// The surviving treasury keeps its piles when construction expands it.
+    pub(super) fn resize_treasury_room(&mut self, kwd: &KwdFile, room_index: u32, tiles: usize) {
+        // The heart has a fixed number of usable gold tiles and uses another layout.
+        if !self.is_treasury(kwd, room_index) {
+            return;
+        }
+        let Some(treasury) = self.treasuries.rooms.get_mut(&room_index) else {
+            return;
+        };
+        let max = tiles as i32 * treasury.gold_per_tile;
+        let extra = max - treasury.max_capacity;
+        treasury.max_capacity = max;
+        let owner = self.rooms[room_index as usize].owner_id;
+        if let Some(gold) = self.treasuries.gold.get_mut(&owner) {
+            gold.set_gold_max(gold.gold_max() + extra);
+        }
     }
 
     /// `GameWorldController.initPlayerMoney`: стартовое золото хранителя
@@ -608,7 +626,7 @@ impl World {
         // `mapController.updateRooms(sale.updatableTiles)`: `loadRoom` по
         // каждому тайлу; уцелевшие тайлы комнат собираются новыми инстансами.
         for &(x, y) in &sale.updatable_tiles {
-            self.load_room(kwd, x, y, None);
+            self.reload_room_after_removal(kwd, x, y);
         }
         // `reattachLairs`: кровати возвращаются в уцелевшее логово или
         // удаляются, если их тайлы тоже проданы.

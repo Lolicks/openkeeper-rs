@@ -154,15 +154,15 @@ impl LevelSimulation {
     }
 
     /// Как `GameServerState.onBuild`: заявка на стройку комнаты.
-    pub fn queue_room_build(&mut self, start: (i32, i32), end: (i32, i32), room_id: u8) {
+    pub fn queue_room_build(&mut self, start: (i32, i32), end: (i32, i32), room_id: u8, player_id: u8) {
         self.room_selections
-            .push(RoomSelection::build(start, end, room_id));
+            .push(RoomSelection::build(start, end, room_id, player_id));
     }
 
     /// Как `GameServerState.onSell`: заявка на продажу рамки.
-    pub fn queue_room_sell(&mut self, start: (i32, i32), end: (i32, i32)) {
+    pub fn queue_room_sell(&mut self, start: (i32, i32), end: (i32, i32), player_id: u8) {
         self.room_selections
-            .push(RoomSelection::sell(start, end));
+            .push(RoomSelection::sell(start, end, player_id));
     }
 
     /// Состояние триггеров уровня: флаги, таймеры, лимит, счёт.
