@@ -1644,6 +1644,14 @@ impl MenuApp {
         self.spot_hover = None;
         self.dragging_slider = None;
         self.on_screen_start(screen);
+        if matches!(screen, "start" | "singlePlayer" | BRIEFING_SCREEN) {
+            self.ensure_frontend();
+            match screen {
+                "singlePlayer" => self.apply_camera_sweep("EnginePath274", true),
+                BRIEFING_SCREEN => self.apply_camera_sweep("EnginePath251", false),
+                _ => self.apply_camera_sweep("EnginePath250", true),
+            }
+        }
         if is_map {
             prepare_map_buttons(&mut self.doc);
             self.ensure_frontend();
@@ -2346,7 +2354,9 @@ impl MenuApp {
 
         let elapsed = self.start.elapsed().as_secs_f32();
         // 3D-карта кампании: сцена строится каждый кадр (база внутри клона).
-        let frontend_scene = if self.screen == SELECT_SCREEN {
+        let frontend_scene = if matches!(
+            self.screen.as_str(), "start" | "singlePlayer" | SELECT_SCREEN | BRIEFING_SCREEN
+        ) {
             self.frontend.as_ref().map(|frontend| {
                 frontend.scene(&self.progress, self.spot_hover, elapsed)
             })
@@ -2383,6 +2393,12 @@ impl MenuApp {
         };
 
         let Some(renderer) = self.renderer.as_mut() else { return };
+        if frontend_scene.is_some() && !scene.vertices.is_empty() {
+            if let Err(error) = renderer.upload_scene(scene) {
+                log::error!("меню: загрузка геометрии сцены: {error}");
+                return;
+            }
+        }
         if cutscene_frame_dirty {
             renderer.invalidate_texture(cutscene::FRAME_TEXTURE_NAME);
         }
@@ -2455,6 +2471,7 @@ impl ApplicationHandler for MenuApp {
                         Ok("sound") => self.show_screen(OPTIONS_SOUND),
                         Ok("skirmish") => self.start_skirmish(),
                         Ok("campaign") => self.show_screen(SELECT_SCREEN),
+                        Ok("singlePlayer") => self.show_screen("singlePlayer"),
                         Ok("briefing") => self.select_level(self.progress.next_playable_level().min(LAST_LEVEL)),
                         Ok("debriefing") => {
                             self.debrief_level = Some(choose_level(&self.dk2_root, 1));
