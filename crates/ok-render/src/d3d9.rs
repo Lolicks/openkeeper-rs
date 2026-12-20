@@ -28,7 +28,7 @@ const FVF_CURSOR: u32 = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
 /// `D3DTS_WORLD` (в windows-rs константа не сгенерирована, значение D3D — 256).
 const D3DTS_WORLD: D3DTRANSFORMSTATETYPE = D3DTRANSFORMSTATETYPE(256);
 const NEAR: f32 = 0.1;
-const FAR: f32 = 100.0;
+const FAR: f32 = crate::player_camera::VIEW_FAR;
 /// Порт `SelectionHandler.OUTLINE_STEP`: шаг деформации контура.
 const OUTLINE_STEP: f32 = 0.25;
 /// Порт `SelectionHandler.FLOOR_CLEARANCE`: контур над изогнутым полом.
@@ -500,11 +500,15 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    pub(crate) fn aspect(&self) -> f32 {
+        self.width as f32 / self.height as f32
+    }
+
     /// Обратная проекция курсора через те же оси и аспект, что и у кадра.
     pub(crate) fn cursor_ray(&self, camera: &PlayerCamera, ndc: [f32; 2]) -> [f32; 3] {
         let view = Matrix::look_at(camera.eye, camera.look_at_3d(), camera.up);
         let tan_half = (camera.fov() * 0.5).tan();
-        let x = ndc[0] * tan_half * self.width as f32 / self.height as f32;
+        let x = ndc[0] * tan_half * self.aspect();
         let y = ndc[1] * tan_half;
         std::array::from_fn(|i| view.m[i * 4] * x + view.m[i * 4 + 1] * y + view.m[i * 4 + 2])
     }
@@ -1015,7 +1019,7 @@ impl Renderer {
             let eye = camera.eye;
             let at = camera.look_at_3d();
             let up = camera.up;
-            let aspect = self.width as f32 / self.height as f32;
+            let aspect = self.aspect();
             let view = Matrix::look_at(eye, at, up);
             let proj = Matrix::perspective(camera.fov(), aspect, NEAR, FAR);
 

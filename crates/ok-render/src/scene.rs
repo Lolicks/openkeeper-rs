@@ -8276,6 +8276,7 @@ impl ApplicationHandler for App {
                     self.fail_startup(event_loop, error);
                     return;
                 }
+                self.camera.constrain_map_view(self.renderer.as_ref().map(d3d9::Renderer::aspect));
                 self.sync_renderer_flash_tiles();
                 write_load_progress(progress_path.as_deref(), 90);
                 // Только представленный кадр мира доказывает, что игра готова.
@@ -10004,6 +10005,9 @@ impl App {
         self.fullscreen_map.frame_start();
 
         self.camera.update(dt);
+        // A trigger controls the pose through its final frame, even when
+        // update_trigger_camera consumes the animation in this tick.
+        let scripted = self.trigger_camera.is_some() || self.widescreen;
         self.update_trigger_camera(dt);
         self.update_flash_buttons(dt);
         // Вселение целиком заменяет камеру (`PossessionCameraState`), а
@@ -10016,6 +10020,10 @@ impl App {
             // Порт `PlayerCameraState.updateEdgeScroll`.
             self.update_edge_scroll(dt);
         }
+        let gameplay_aspect = self.renderer.as_ref()
+            .filter(|_| !possessing && !scripted)
+            .map(d3d9::Renderer::aspect);
+        self.camera.constrain_map_view(gameplay_aspect);
         // Слушатель следует за камерой (позиционные голоса — позже).
         self.update_audio_listener();
         // `SoundState.update` каждый кадр пересчитывает уровень музыки.
@@ -10540,7 +10548,7 @@ impl App {
                 &self.camera,
                 scene,
                 self.textures.as_ref(),
-                [0.05, 0.15, 0.05, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
                 outline,
                 &deform,
                 render_cursor_position,
@@ -10554,7 +10562,7 @@ impl App {
                 &self.camera,
                 scene,
                 self.textures.as_ref(),
-                [0.05, 0.15, 0.05, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
                 outline,
                 &deform,
                 render_cursor_position,

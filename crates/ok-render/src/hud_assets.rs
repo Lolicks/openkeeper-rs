@@ -61,6 +61,18 @@ fn hud_document() -> Result<UiDocument, ok_ui::UiError> {
                  r#"<panel id="minimapFrame" width="224px" height="220px" align="left" valign="top" backgroundImage="Textures/GUI/Map/map.png""#);
     UiDocument::parse(&xml)
 }
+/// GameHUD.xml has one nonzero resize slice: the 112×110 graphic at
+/// the origin of the map atlas. Normalize against the actual texture,
+/// not the size of that slice (which would display the atlas padding).
+fn install_minimap_frame(screen: &mut ok_ui::Screen, width: u32, height: u32) {
+    if width > 0 && height > 0 {
+        screen.set_image("minimapFrame", TEX_MAP, [
+            0.0, 0.0, 112.min(width) as f32 / width as f32,
+            110.min(height) as f32 / height as f32,
+        ]);
+    }
+}
+
 /// Шрифты HUD: (имя грани, кегль, файл BF4).
 const INGAME_FONT_FILES: [(&str, u32, &str); 4] = [
     ("Ingame10", 10, "FONT_INGAME10.bf4"),
@@ -223,7 +235,7 @@ impl HudAssets {
     /// (нет XML-экрана `hud`, BF4, обязательной текстуры) означает fallback
     /// на старый HUD.
     pub fn load(dk2_root: &Path, textures: Option<&TextureCache>) -> Result<Self, String> {
-        let document =
+        let mut document =
             hud_document().map_err(|error| format!("GameHUD.xml: {error}"))?;
         if document.screen("hud").is_none() {
             return Err("GameHUD.xml: нет экрана hud".to_string());
@@ -234,6 +246,11 @@ impl HudAssets {
         for name in REQUIRED_TEXTURES {
             if textures.get(name).is_none() {
                 return Err(format!("текстура HUD {name} не декодировалась"));
+            }
+        }
+        if let Some((width, height, _)) = textures.get(TEX_MAP) {
+            if let Some(screen) = document.screen_mut("hud") {
+                install_minimap_frame(screen, width, height);
             }
         }
         // Остальные имена из XML проверяем и предупреждаем (ui_draw их
@@ -1643,6 +1660,27 @@ mod tests {
         let rect = commands[live].rect;
         assert_eq!(rect[2], 180.0 * assets.scale);
         assert_eq!(rect[3], 180.0 * assets.scale);
+    }
+
+    #[test]
+    fn original_minimap_crop_fills_the_frame_and_matches_corner_hits() {
+        let mut assets = assets();
+        for (w, h, bottom) in [(1024.0, 768.0, 760.0), (1366.0, 705.0, 697.0)] {
+            let screen = assets.document.screen_mut("hud").unwrap();
+            install_minimap_frame(screen, 128, 128);
+            let commands = assets.commands(w, h, &HudValues::default(), &HudUiState::default());
+            let frame = commands.iter().find(|c|
+                matches!(&c.kind, DrawKind::Image { texture, .. } if texture == TEX_MAP)).unwrap();
+            let DrawKind::Image { uv, .. } = &frame.kind else { unreachable!() };
+            assert_eq!(*uv, [0.0, 0.0, 112.0 / 128.0, 110.0 / 128.0]);
+            assert!((frame.rect[0] - 8.0).abs() < 0.01);
+            assert!((frame.rect[0] + frame.rect[2] - 187.2).abs() < 0.01);
+            assert!((frame.rect[1] + frame.rect[3] - bottom).abs() < 0.01);
+            assert_eq!(assets.hit(frame.rect[0] + frame.rect[2] - 12.0, frame.rect[1] + 12.0),
+                Some(HudAction::Sell));
+            assert_eq!(assets.hit(frame.rect[0] + frame.rect[2] - 12.0, bottom - 12.0),
+                Some(HudAction::Zoom));
+        }
     }
 
     #[test]

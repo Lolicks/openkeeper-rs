@@ -142,17 +142,13 @@ fn load_wall_part(model: &str, direction: WallDirection, offset: [f32; 3]) -> Wa
 
 /// Порт `RoomConstructor.createWallMiddle`.
 fn create_wall_middle(model: &str, direction: WallDirection) -> Vec<WallPiece> {
-    let offset = match direction {
-        WallDirection::West => [-1.0, 0.0, 0.0],
-        WallDirection::South => [0.0, 0.0, 1.0],
-        WallDirection::East => [1.0, 0.0, 0.0],
-        WallDirection::North => [0.0, 0.0, -1.0],
-    };
-    let (translation, rotation) = compose_wall_transform(direction, offset);
+    // Java returns the moved Spatial itself, not a child of a rotated
+    // wrapper as for wall ends. handleSide rotates its orientation in
+    // place; it does not rotate its existing local translation.
     vec![WallPiece {
         model: model.to_string(),
-        rotation,
-        translation,
+        rotation: direction.angle() + PI,
+        translation: room_offset(direction),
     }]
 }
 
@@ -355,6 +351,31 @@ mod tests {
         WallSection {
             direction,
             coordinates: coordinates.to_vec(),
+        }
+    }
+
+    #[test]
+    fn normal_wall_middle_stays_anchored_to_room_in_every_direction() {
+        let room = room("Lair", TileConstruction::Normal);
+        for (direction, solid_to_room, yaw, along_x) in [
+            (WallDirection::East, [1.0, 0.0, 0.0], -FRAC_PI_2, false),
+            (WallDirection::North, [0.0, 0.0, -1.0], 0.0, true),
+            (WallDirection::West, [-1.0, 0.0, 0.0], FRAC_PI_2, false),
+            (WallDirection::South, [0.0, 0.0, 1.0], PI, true),
+        ] {
+            let points = if along_x {
+                [(2, 2), (3, 2), (4, 2), (5, 2)]
+            } else {
+                [(2, 2), (2, 3), (2, 4), (2, 5)]
+            };
+            let room_instance = instance(&points, vec![section(direction, &points)], false);
+            for (p, model) in [(points[1], "Lair8"), (points[2], "Lair7")] {
+                let pieces = build_wall(&room_instance, &room, p, direction);
+                assert_eq!(pieces.len(), 1);
+                assert_eq!(pieces[0].model, model);
+                assert_eq!(pieces[0].translation, solid_to_room, "{direction:?} {model}");
+                assert_eq!(pieces[0].rotation, PI + yaw);
+            }
         }
     }
 

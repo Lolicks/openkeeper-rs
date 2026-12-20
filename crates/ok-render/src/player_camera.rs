@@ -21,6 +21,8 @@ const MIN_PITCH_DIRECTION_Y: f32 = -0.98;
 const MAX_PITCH_DIRECTION_Y: f32 = -0.2;
 /// Порт `WorldUtils.TILE_WIDTH`.
 const TILE_WIDTH: f32 = 1.0;
+/// Camera-space far plane shared by the bounds calculation and the D3D projection.
+pub(crate) const VIEW_FAR: f32 = 100.0;
 
 /// Порт `FastMath.clamp`: в отличие от `f32::clamp` не паникует, если
 /// `min > max` (безусловная замена из `PlayerCameraState`).
@@ -234,6 +236,9 @@ pub struct PlayerCamera {
     /// Границы карты в тайлах (порт `limit`).
     pub limit: [f32; 2],
     transition: Option<CameraTransition>,
+    // Only the free keeper view can need a narrower projection on a small map.
+    // Do not overwrite the mode lens (or leak this into a sweep or possession).
+    map_fov_tan: Option<f32>,
 }
 
 // --- Векторная математика jME (только используемые операции) ---
@@ -368,6 +373,7 @@ impl PlayerCamera {
             presets,
             limit,
             transition: None,
+            map_fov_tan: None,
         };
         cam.initialize();
         cam
@@ -408,6 +414,7 @@ impl PlayerCamera {
         self.eye = [0.0, self.presets.height, 0.0];
         self.focus_height = self.presets.focus_height;
         self.lens = self.presets.lens;
+        self.map_fov_tan = None;
     }
 
     /// Порт `Cinematic.applyCameraSweepEntry` вместе с конверсией записи
@@ -437,6 +444,7 @@ impl PlayerCamera {
             start_location[2] + position[2],
         ];
         self.lens = lens_fov_scale() / (entry.lens * 0.5).tan();
+        self.map_fov_tan = None;
     }
 
     /// Порт `focusHeightOf` для переключения режима.
@@ -451,12 +459,102 @@ impl PlayerCamera {
 
     /// Порт `setLens`: FOV в радианах (Java переводит в градусы для jME).
     pub fn fov(&self) -> f32 {
-        2.0 * (lens_fov_scale() / self.lens).atan()
+        2.0 * self.map_fov_tan.unwrap_or_else(|| lens_fov_scale() / self.lens).atan()
     }
 
     /// Порт `setLens`: FOV в градусах (как уходит в `cam.setFrustumPerspective`).
     pub fn fov_degrees(&self) -> f32 {
         self.fov().to_degrees()
+    }
+
+    /// Keep the entire *interactive keeper view* over the map, not just the
+    /// focus point that Java's move() clips. Re-evaluate after input, including
+    /// map jumps, zoom, roll, camera-mode blends and viewport changes. None
+    /// releases the projection for authored cameras without touching their pose.
+    pub(crate) fn constrain_map_view(&mut self, aspect: Option<f32>) {
+        self.map_fov_tan = None;
+        let Some(aspect) = aspect.filter(|a| a.is_finite() && *a > 0.0) else { return };
+        if self.limit.iter().any(|n| !n.is_finite() || *n < 1.0)
+            || !self.lens.is_finite() || self.lens <= 0.0
+        {
+            return;
+        }
+        let requested = lens_fov_scale() / self.lens;
+        // Tile i is centred at i, not i + 0.5. Stay half a tile inside the
+        // outer edge so the viewer cannot see around displaced rock geometry.
+        // Retain a finite interior even for a one-tile map.
+        let inset = self.limit.map(|n| 0.5f32.min(n * 0.25));
+        let low = inset.map(|m| m - 0.5);
+        let high = std::array::from_fn(|i| self.limit[i] - 0.5 - inset[i]);
+        let bounds = |cam: &Self, tan: f32| cam.map_eye_bounds(aspect, tan, low, high);
+        let ranges = if let Some(ranges) = bounds(self, requested) {
+            ranges
+        } else {
+            // A translation alone cannot fit an oversized or horizon-crossing
+            // frustum. Keep the orientation and tighten only the effective FOV.
+            // If even the centre ray cannot span the terrain before the far
+            // plane, fall back to looking down at the same point (tiny/custom maps).
+            if bounds(self, 0.0).is_none() {
+                let focus = self.look_at_point();
+                if !focus.into_iter().all(f32::is_finite) {
+                    return;
+                }
+                let min_height = self.focus_height.max(0.0) + 0.1;
+                if min_height > VIEW_FAR - 0.1 { return; }
+                let height = self.eye[1].clamp(min_height, VIEW_FAR - 0.1);
+                self.place(focus, self.current_yaw(), 0.0, height);
+            }
+            let Some(mut fit) = bounds(self, 0.0) else { return };
+            let (mut good, mut bad) = (0.0, requested);
+            for _ in 0..18 {
+                let mid = (good + bad) * 0.5;
+                if let Some(ranges) = bounds(self, mid) {
+                    good = mid;
+                    fit = ranges;
+                } else {
+                    bad = mid;
+                }
+            }
+            if good <= 0.0 { return; }
+            self.map_fov_tan = Some(good);
+            fit
+        };
+        self.eye[0] = self.eye[0].clamp(ranges[0][0], ranges[0][1]);
+        self.eye[2] = self.eye[2].clamp(ranges[1][0], ranges[1][1]);
+    }
+
+    /// Feasible eye X/Z intervals: all four perspective corner rays must land
+    /// within both the underfloor and the top of the (deformed) perimeter.
+    /// For downward rays the corner extrema bound the whole projected quad;
+    /// checking both planes covers the intermediate terrain heights as well.
+    fn map_eye_bounds(&self, aspect: f32, tan: f32, low: [f32; 2], high: [f32; 2])
+        -> Option<[[f32; 2]; 2]>
+    {
+        use ok_game::world::{TOP_HEIGHT, UNDERFLOOR_HEIGHT};
+        let mut ranges = [[f32::NEG_INFINITY, f32::INFINITY]; 2];
+        for sx in [-tan * aspect, tan * aspect] {
+            for sy in [-tan, tan] {
+                // D3D's look_at frame is (up × dir, up, dir). Interactive
+                // PlayerCamera maintains this orthonormal basis, including roll.
+                let ray = add(self.dir, add(mul(self.left, sx), mul(self.up, sy)));
+                if ray[1] >= -1.0e-6 {
+                    return None;
+                }
+                let t_floor = (UNDERFLOOR_HEIGHT - self.eye[1]) / ray[1];
+                if !(0.0..VIEW_FAR).contains(&t_floor) {
+                    return None;
+                }
+                let t_top = ((TOP_HEIGHT + 0.5 - self.eye[1]) / ray[1]).max(0.0);
+                for t in [t_floor, t_top] {
+                    for (axis, component) in [0, 2].into_iter().enumerate() {
+                        let offset = ray[component] * t;
+                        ranges[axis][0] = ranges[axis][0].max(low[axis] - offset);
+                        ranges[axis][1] = ranges[axis][1].min(high[axis] - offset);
+                    }
+                }
+            }
+        }
+        ranges.iter().all(|r| r[0] <= r[1]).then_some(ranges)
     }
 
     /// Порт `currentTilt()`.
@@ -609,8 +707,9 @@ impl PlayerCamera {
 
         // Порт `setLookAt(Vector3f)`: сдвигаем камеру так, чтобы точка взгляда
         // попала в новую позицию; ориентация не меняется.
-        let current = self.look_at_3d();
-        self.eye = add(self.eye, sub(look, current));
+        // Java's setLookAt(Vector3f) discards Y. With roll, left.y is
+        // nonzero: applying it would lift or sink the camera on side-scroll.
+        self.set_look_at_3d(look);
     }
 
     /// Порт `rotateAround(value)`.
@@ -863,6 +962,88 @@ mod tests {
         let after_look = cam.look_at_point();
         assert!((after_look[0] - before_look[0]).abs() < 1e-4);
         assert!((after_look[1] - before_look[1]).abs() < 1e-4);
+    }
+
+    // Independent oracle: build the same look-at frame as the GPU from
+    // eye/target/up, NOT the extents or left vector used by the clamp.
+    fn assert_view_on_terrain(cam: &PlayerCamera, aspect: f32) {
+        let norm = |v| mul(v, 1.0 / length(v));
+        let forward = norm(sub(cam.look_at_3d(), cam.eye));
+        let right = norm(cross(cam.up, forward));
+        let up = cross(forward, right);
+        let tan = (cam.fov() / 2.0).tan();
+        for u in [-1.0, 0.0, 1.0] {
+            for v in [-1.0, 0.0, 1.0] {
+                let ray = add(forward, add(mul(right, u * aspect * tan), mul(up, v * tan)));
+                assert!(ray[1] < 0.0);
+                for plane in [0.0, 1.0, 2.5_f32.min(cam.eye[1])] {
+                    let depth = (plane - cam.eye[1]) / ray[1];
+                    assert!((0.0..=VIEW_FAR + 1e-3).contains(&depth));
+                    let hit = add(cam.eye, mul(ray, depth));
+                    for (coord, size) in [(hit[0], cam.limit[0]), (hit[2], cam.limit[1])] {
+                        // The bare geometry edge lies half a tile further out.
+                        let inset = 0.5f32.min(0.25 * size);
+                        assert!(coord >= -0.5 + inset - 1e-3 && coord <= size - 0.5 - inset + 1e-3,
+                            "out of map: hit={hit:?} size={:?} eye={:?}", cam.limit, cam.eye);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn free_view_never_crosses_edges_after_scroll_jump_zoom_rotate_and_resize() {
+        for aspect in [4.0 / 3.0, 1366.0 / 705.0, 32.0 / 9.0] {
+            for yaw in [0.0, 0.65, 1.57, 2.81] {
+                for height in [3.0, 10.0, 29.0] {
+                    let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 47.0]);
+                    cam.place([30.0, 23.0], yaw, 0.675, height);
+                    cam.roll_free(0.18);
+                    for target in [[0.0, 0.0], [60.0, 0.0], [60.0, 46.0], [0.0, 46.0]] {
+                        cam.set_look_at(target);
+                        cam.r#move(-260.0, 0.0);
+                        assert!((cam.eye[1] - height).abs() < 1e-4);
+                        cam.constrain_map_view(Some(aspect));
+                        assert_view_on_terrain(&cam, aspect);
+                        cam.set_look_at(target);
+                        cam.constrain_map_view(Some(aspect));
+                        assert_view_on_terrain(&cam, aspect);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn regular_interior_view_is_unchanged_and_does_not_drift() {
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+        cam.set_look_at([31.0, 31.0]);
+        let before = (cam.eye, cam.dir, cam.fov());
+        for _ in 0..30 { cam.constrain_map_view(Some(16.0 / 9.0)); }
+        assert_eq!((cam.eye, cam.dir, cam.fov()), before);
+    }
+
+    #[test]
+    fn minuscule_map_or_horizon_uses_fitted_view_without_overwriting_preset() {
+        for limit in [[1.0, 1.0], [61.0, 45.0]] {
+            let aspect = 32.0 / 9.0;
+            let mut cam = PlayerCamera::new(alcatraz_preset(), limit);
+            let lens = cam.lens;
+            cam.place([0.0, 0.0], 1.24, 1.36, 10.0);
+            cam.roll_free(0.42);
+            cam.constrain_map_view(Some(aspect));
+            assert_view_on_terrain(&cam, aspect);
+            assert!(cam.fov() < 0.5);
+            assert_eq!(cam.lens, lens);
+            // A script/possession takes ownership: no bound on its authored
+            // pose or projection (in particular it can look up).
+            cam.eye = [-2.0, 2.0, -10.0];
+            cam.dir = [0.0, 1.0, 0.0];
+            cam.constrain_map_view(None);
+            assert_eq!(cam.eye, [-2.0, 2.0, -10.0]);
+            assert_eq!(cam.dir, [0.0, 1.0, 0.0]);
+            assert!((cam.fov() - 0.5).abs() < 1e-6);
+        }
     }
 
     #[test]
