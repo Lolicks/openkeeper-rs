@@ -196,8 +196,7 @@ impl World {
             }
             // `goldHeld`: процент от `maxGold` существа
             // (`(int) (percent * 0.01 * maxGold)` с округлением вниз).
-            creature.gold = (i32::from(member.base.gold_held) * creature.max_gold / 100)
-                .min(creature.max_gold);
+            creature.gold = super::creatures::starting_gold(member.base.gold_held, creature.max_gold);
             // `triggerId` вещи (0 — триггера нет).
             creature.trigger_id = (member.base.trigger_id != 0).then_some(member.base.trigger_id);
             // `DIES_INSTANTLY` из `flags2` вещи (к `21|28|29` из
@@ -1286,7 +1285,7 @@ mod tests {
 
         let test_condition = |id, id_next, id_child, kind, value| Trigger::Generic(TriggerGeneric {
             common: TriggerCommon { id, id_next, id_child, repeat_times: 1,
-                data: HashMap::from([("value".to_string(), value)]), ..Default::default() },
+                data: HashMap::from([("value".to_string(), value)]), },
             trigger_type: kind,
             comparison: Some(comparison_type::EQUAL_TO),
         });
@@ -2714,6 +2713,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn hero_worker_follows_its_own_spawned_party_leader() {
+        let (kwd, mut world) = fixture();
+        let other = world.spawn_hero_party(&kwd, party_thing(&kwd));
+        let ours = world.spawn_hero_party(&kwd, party_thing(&kwd));
+        let (leader, worker) = (ours[0], ours[1]);
+        world.creatures[other[0].0].pose.position = [2.0, 1.0];
+        world.creatures[leader.0].pose.position = [5.0, 3.0];
+        world.creatures[worker.0].worker = true;
+        world.creatures[worker.0].pose.position = [2.0, 3.0];
+        let mut rng = JavaRandom::new(0);
+
+        assert!(world.tick_digger(&kwd, worker, 0.0, 1.0 / 30.0, &mut rng).is_none());
+        let creature = &world.creatures[worker.0];
+        assert_eq!(creature.ai_state, Some(AiState::Follow));
+        assert_eq!(creature.follow_target, Some(leader));
+        let destination = creature.navigation().expect("route to the leader").target;
+        assert!(destination.0.abs_diff(5) <= 1 && destination.1.abs_diff(3) <= 1);
+    }
+
     /// H7: ведомый партии задачу сам не исполняет (ведёт `FOLLOW`).
     #[test]
     fn follower_does_not_execute_objective() {
@@ -2782,7 +2801,7 @@ mod tests {
             .get_mut(&1)
             .expect("def")
             .attributes
-            .max_gold_held = 1000;
+            .max_gold_held = 100;
         let mut m = member(
             1,
             3,
@@ -2796,7 +2815,7 @@ mod tests {
         );
         m.base.initial_health = 50;
         // `goldHeld` — процент от `maxGold` (`Thing.java:250`).
-        m.base.gold_held = 50;
+        m.base.gold_held = 29;
         m.base.trigger_id = 42;
         m.flags2 |= thing_creature_flag2::DIES_INSTANTLY;
         let party = HeroParty {
@@ -2811,7 +2830,7 @@ mod tests {
         let creature = world.creature(ids[0]).expect("hero");
         let health = creature.health.expect("health");
         assert_eq!(health.current, health.maximum / 2, "50% здоровья вещи");
-        assert_eq!(creature.gold, 500, "50% от maxGold 1000");
+        assert_eq!(creature.gold, 28, "Java truncates 29 * 0.01 * 100");
         assert_eq!(creature.trigger_id, Some(42));
         assert!(creature.dies_instantly, "DIES_INSTANTLY из flags2 вещи");
         assert_eq!(

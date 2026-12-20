@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ok_assets::tgq::TgqFile;
-use ok_audio::{AudioEngine, MixCategory, PcmStreamHandle, SoundHandle};
+use ok_audio::{AudioEngine, PcmStreamHandle, SoundHandle};
+
+use crate::movie_stream::MovieStream;
 
 /// Задержка чтения названия ролика после речи (`POST_SPEECH_READING_DELAY`).
 pub const READING_DELAY_SECONDS: f32 = 2.0;
@@ -162,6 +164,7 @@ pub struct CutscenePlayer {
     def: CutsceneDef,
     phase: Phase,
     movie: Option<TgqFile>,
+    streaming: Option<MovieStream>,
     /// Речь реально запущена через [`AudioEngine::play_speech`].
     speech_started: bool,
     /// Внешний сигнал «речь закончилась».
@@ -196,6 +199,7 @@ impl CutscenePlayer {
             def,
             phase,
             movie: None,
+            streaming: None,
             speech_started: false,
             speech_done: false,
             speech_elapsed: 0.0,
@@ -219,33 +223,17 @@ impl CutscenePlayer {
         def: CutsceneDef,
         audio: Option<&AudioEngine>,
     ) -> Self {
-        let movie = load_movie(dk2_root.as_ref(), &def.click);
         let mut player = Self::new(def);
-        player.movie = movie;
-        player.open_movie_stream(audio);
+        if let Some(path) = find_movie(dk2_root.as_ref(), &player.def.click) {
+            match MovieStream::open(path, audio.is_some()) {
+                Ok(streaming) => player.streaming = Some(streaming),
+                Err(error) => log::warn!("TGQ worker: {error}"),
+            }
+        } else {
+            log::warn!("TGQ {} не найден в {}", player.def.click, dk2_root.as_ref().join(MOVIES_DIR).display());
+        }
         player.start_speech(audio);
         player
-    }
-
-    /// Открывает аудиопоток ролика (`TgqPlayer.initAudio`): декодированные
-    /// аудиокадры TGQ подаются в микшер из [`Self::update`]. Частота потока —
-    /// из заголовка дорожки (22050 Гц в DK2), категория — `Movie`. Без
-    /// звукового движка ролик немой, как до этого порта.
-    fn open_movie_stream(&mut self, audio: Option<&AudioEngine>) {
-        let Some(audio) = audio else {
-            return;
-        };
-        let Some(header) = self.movie.as_ref().and_then(|movie| movie.audio_header.clone())
-        else {
-            return;
-        };
-        let Ok(rate) = u32::try_from(header.sample_rate) else {
-            return;
-        };
-        if rate == 0 {
-            return;
-        }
-        self.movie_stream = Some(audio.play_pcm_stream(rate, MixCategory::Movie));
     }
 
     /// Подводит аудиодорожку ролика к позиции воспроизведения: кладёт
@@ -320,6 +308,10 @@ impl CutscenePlayer {
 
     /// Продвигает таймлайн на `dt` секунд.
     pub fn update(&mut self, dt: f32) {
+        self.update_with_audio(dt, None);
+    }
+
+    pub fn update_with_audio(&mut self, dt: f32, audio: Option<&AudioEngine>) {
         let dt = dt.max(0.0);
         match self.phase {
             Phase::Speech => {
@@ -342,6 +334,12 @@ impl CutscenePlayer {
                 }
             }
             Phase::Movie => {
+                if let Some(streaming) = &mut self.streaming {
+                    if streaming.update(dt, audio) {
+                        self.finish();
+                    }
+                    return;
+                }
                 // Порт `AudioPlayer.run`: декодер кладёт кадры в линию, пока
                 // есть место; звук идёт, пока не кончатся кадры.
                 self.feed_movie_stream();
@@ -412,7 +410,7 @@ impl CutscenePlayer {
     fn begin_movie(&mut self) {
         self.movie_elapsed = 0.0;
         self.frame_cache = None;
-        if self.movie_duration() <= 0.0 {
+        if self.streaming.is_none() && self.movie_duration() <= 0.0 {
             self.finish();
         } else {
             self.phase = Phase::Movie;
@@ -422,6 +420,7 @@ impl CutscenePlayer {
     /// Конец катсцены: глушит аудиопоток ролика мгновенно (порт
     /// `TgqPlayer.stop`: `line.stop()` + `line.flush()`).
     fn finish(&mut self) {
+        self.streaming = None;
         if let Some(stream) = &self.movie_stream {
             stream.stop();
         }
@@ -445,6 +444,9 @@ impl CutscenePlayer {
         if self.phase != Phase::Movie {
             return None;
         }
+        if let Some(streaming) = &self.streaming {
+            return streaming.current().map(|frame| frame.index);
+        }
         let movie = self.movie.as_ref()?;
         if movie.video_frames.is_empty() {
             return None;
@@ -461,6 +463,9 @@ impl CutscenePlayer {
     /// (чёрный экран речи/названия) возвращает `None`.
     pub fn current_frame(&mut self) -> Option<(u32, u32, Vec<u32>)> {
         let index = self.current_frame_index()?;
+        if let Some(streaming) = &self.streaming {
+            return streaming.current().map(|frame| (frame.width, frame.height, frame.pixels.clone()));
+        }
         if let Some(cached) = &self.frame_cache {
             if cached.index == index {
                 return Some((cached.width, cached.height, cached.pixels.clone()));
@@ -483,7 +488,7 @@ impl CutscenePlayer {
 }
 
 /// RGBA8 от `TgqFrame::to_rgba` → упакованные `0xAARRGGBB` для кеша текстур.
-fn rgba_to_argb(rgba: &[u8]) -> Vec<u32> {
+pub(crate) fn rgba_to_argb(rgba: &[u8]) -> Vec<u32> {
     rgba.as_chunks::<4>().0
         .iter()
         .map(|p| {
@@ -514,27 +519,6 @@ fn find_movie(dk2_root: &Path, click: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn load_movie(dk2_root: &Path, click: &str) -> Option<TgqFile> {
-    let Some(path) = find_movie(dk2_root, click) else {
-        log::warn!("cutscene {click}: ролик не найден в {}", dk2_root.join(MOVIES_DIR).display());
-        return None;
-    };
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            log::warn!("cutscene {click}: не удалось прочитать {}: {error}", path.display());
-            return None;
-        }
-    };
-    match TgqFile::parse(&bytes) {
-        Ok(movie) => Some(movie),
-        Err(error) => {
-            log::warn!("cutscene {click}: ошибка TGQ {}: {error}", path.display());
-            None
-        }
-    }
 }
 
 #[cfg(test)]

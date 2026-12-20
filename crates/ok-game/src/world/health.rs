@@ -889,8 +889,8 @@ impl World {
         // `HealthSystem.processUnconscious`: выбывший боец Ямы выходит из
         // боя, и его контроль возвращается владельцу (`Owner(owner, owner)`)
         // — только в ветки бывшего бойца Ямы.
-        if creature.combat_pit_fighter {
-            creature.combat_pit_fighter = false;
+        if creature.is_combat_pit_fighter() {
+            creature.combat_pit_room = None;
             creature.control_id = creature.owner_id;
         }
         creature.exit_state();
@@ -1410,7 +1410,7 @@ mod tests {
             spell_id: 99,
             recharge_until: 123.0,
         });
-        world.creatures[id.0].cast_pending = Some((99, id));
+        world.creatures[id.0].cast_pending = Some((99, super::super::creatures::CreatureCastTarget::Creature(id)));
 
         world.health_depleted(&kwd, id, false);
 

@@ -356,6 +356,7 @@ fn describe(world: &World, c: &WorldCreature, moody: bool, mood_jobs: bool) -> S
         Some(AiState::Follow) => "FOLLOW".into(),
         Some(AiState::CombatPit) => "COMBAT_PIT".into(),
         Some(AiState::EnteringDungeon) => "ENTERING_DUNGEON".into(),
+        Some(AiState::Wander) => "WANDER".into(),
         None => "-".into(),
     };
     let need = c.sleep().map_or_else(|| "-".into(), |sleep| sleep.sleep_need.to_string());

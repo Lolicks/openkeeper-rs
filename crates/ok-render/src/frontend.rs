@@ -11,7 +11,7 @@ use std::f32::consts::TAU;
 use std::path::Path;
 
 use ok_assets::kwd::catalog::TileConstruction;
-use ok_assets::kwd::KwdFile;
+use ok_assets::kwd::{resolve_real_file_name, KwdFile};
 use ok_game::world::FLOOR_HEIGHT;
 use ok_game::World;
 
@@ -293,7 +293,9 @@ impl Frontend {
     /// этом случае показывает прежний fallback.
     pub fn load(dk2_root: impl AsRef<Path>) -> Result<Self, String> {
         let root = dk2_root.as_ref();
-        let map_path = root.join(MAPS_SUBDIR).join("FrontEnd3DLevel.kwd");
+        let relative = Path::new(MAPS_SUBDIR).join("FrontEnd3DLevel.kwd");
+        let map_path = resolve_real_file_name(root, &relative)
+            .map_err(|e| format!("{}: {e}", root.join(relative).display()))?;
         let mut kwd = KwdFile::load(&map_path)
             .map_err(|e| format!("{}: {e}", map_path.display()))?;
         kwd.load_level_set(root)

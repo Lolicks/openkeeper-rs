@@ -20,6 +20,7 @@ log = "0.4"
 windows-numerics = "0.2"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D9",
     "Win32_Graphics_Gdi",

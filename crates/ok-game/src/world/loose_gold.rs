@@ -150,18 +150,37 @@ impl World {
             }
         }
         let Some(pile) = self.loose_pile_at(point) else { return };
-        let gold = self.objects[pile.0].as_ref().unwrap().loose_gold.unwrap();
+        self.take_gold_from_pile(id, pile, point);
+    }
+
+    /// CreatureController.giveObject: a fetch task can target a specific
+    /// pile, not necessarily the first one in the tile's index.
+    pub(super) fn take_gold_from_pile(
+        &mut self,
+        id: WorldCreatureId,
+        pile: WorldObjectId,
+        point: Point,
+    ) {
+        let creature = &self.creatures[id.0];
+        let free = creature.max_gold - creature.gold;
+        let Some(gold) = self.object(pile).and_then(|object| object.loose_gold) else {
+            return;
+        };
         let taken = gold.min(free);
+        if taken <= 0 {
+            return;
+        }
         self.creatures[id.0].gold += taken;
         let left = gold - taken;
         if left > 0 {
             self.objects[pile.0].as_mut().unwrap().loose_gold = Some(left);
         } else {
             self.objects[pile.0] = None;
-            let piles = self.loose_gold.get_mut(&point).unwrap();
-            piles.remove(0);
-            if piles.is_empty() {
-                self.loose_gold.remove(&point);
+            if let Some(piles) = self.loose_gold.get_mut(&point) {
+                piles.retain(|&indexed| indexed != pile);
+                if piles.is_empty() {
+                    self.loose_gold.remove(&point);
+                }
             }
         }
     }

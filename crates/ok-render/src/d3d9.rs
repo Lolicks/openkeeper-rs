@@ -489,6 +489,7 @@ pub struct Renderer {
     uploaded_static: usize,
     /// Требуется полная перезаливка (статический префикс изменился).
     full_upload: bool,
+    static_colors_dirty: Option<std::ops::Range<usize>>,
     /// Кеш D3D-текстур по имени.
     textures: RefCell<std::collections::HashMap<String, IDirect3DTexture9>>,
     /// Тайлы с включённым `flashTile` (красное мигание, U21/R29).
@@ -584,6 +585,7 @@ impl Renderer {
                 scene_uploaded: false,
                 uploaded_static: 0,
                 full_upload: true,
+                static_colors_dirty: None,
                 textures: RefCell::new(std::collections::HashMap::new()),
                 flashed_tiles: ok_game::tile_selection::FlashedTiles::default(),
                 hud_enabled: true,
@@ -749,6 +751,21 @@ impl Renderer {
                 recreate,
             );
             let vb = self.vertex_buffer.as_ref().unwrap();
+            if !matches!(plan, UploadPlan::Full) {
+                if let Some(dirty) = &self.static_colors_dirty {
+                    let start = dirty.start.min(static_count);
+                    let end = dirty.end.min(static_count);
+                    if start < end {
+                        let bytes = ((end - start) * vertex_size) as u32;
+                        let mut data = std::ptr::null_mut();
+                        vb.Lock((start * vertex_size) as u32, bytes, &mut data, 0)
+                            .map_err(|error| format!("Lock static colours: {error}"))?;
+                        let src = scene.vertices[start..end].as_ptr().cast::<u8>();
+                        std::ptr::copy_nonoverlapping(src, data.cast::<u8>(), bytes as usize);
+                        vb.Unlock().map_err(|error| format!("Unlock static colours: {error}"))?;
+                    }
+                }
+            }
             match plan {
                 UploadPlan::Full => {
                     let mut data = std::ptr::null_mut();
@@ -776,6 +793,7 @@ impl Renderer {
                 }
                 UploadPlan::None => {}
             }
+            self.static_colors_dirty = None;
             self.vertex_count = scene.vertices.len();
             self.scene_uploaded = true;
             self.full_upload = false;
@@ -1141,7 +1159,10 @@ impl Renderer {
                             .ok();
                         // R17: alpha discard только для Transparent;
                         // у opaque тест выключен (иначе ref 128 резал бы пиксели).
-                        let (alpha_test, alpha_ref) = alpha_test_state(batch.alpha_blend && !additive_sprite);
+                        // Transparent solid colours (construction blueprints) use
+                        // alpha blending without discarding their constant alpha.
+                        let solid_unlit = batch.unlit && tex_name.is_none();
+                        let (alpha_test, alpha_ref) = alpha_test_state(batch.alpha_blend && !additive_sprite && !solid_unlit);
                         device
                             .SetRenderState(
                                 D3DRS_ALPHATESTENABLE,
@@ -1193,7 +1214,9 @@ impl Renderer {
                         device
                             .SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE)
                             .ok();
-                        if batch.tagged {
+                        if batch.tagged || batch.model_highlight {
+                            let tint = if batch.model_highlight { ok_game::tile_selection::FLASH_OVERLAY } else { TAG_BLUE };
+                            device.SetRenderState(D3DRS_TEXTUREFACTOR, tint).ok();
                             device
                                 .SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_ADD.0 as u32)
                                 .ok();
@@ -1214,7 +1237,7 @@ impl Renderer {
                                 (count / 3) as u32,
                             )
                             .map_err(|e| format!("DrawPrimitive: {e}"))?;
-                        if batch.tagged {
+                        if batch.tagged || batch.model_highlight {
                             // Стадия 1 общая на кадр — после tagged-батча
                             // вернуть её выключенной.
                             device
@@ -1630,6 +1653,15 @@ impl Renderer {
     /// Перестроилась только динамика: переписать хвост после статики.
     pub fn invalidate_dynamic(&mut self) {
         self.scene_uploaded = false;
+    }
+
+    /// Merge colour changes across frames if the last upload did not succeed.
+    pub(crate) fn invalidate_static_colors(&mut self, range: std::ops::Range<usize>) {
+        self.scene_uploaded = false;
+        self.static_colors_dirty = Some(match self.static_colors_dirty.take() {
+            Some(old) => old.start.min(range.start)..old.end.max(range.end),
+            None => range,
+        });
     }
 
     /// Скриншот: GetRenderTargetData → PNG-совместимые RGBA пиксели.

@@ -222,7 +222,7 @@ impl World {
         if creature.ai_state != Some(AiState::Fight) {
             return false;
         }
-        if creature.combat_pit_fighter {
+        if creature.is_combat_pit_fighter() {
             return false;
         }
         creature

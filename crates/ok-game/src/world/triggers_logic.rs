@@ -1646,7 +1646,7 @@ impl TriggerControl {
                 // `TriggerControl.java:269-277`.
                 let timer_id = data_u16(&data, "timerId");
                 if timer_id == TIME_LIMIT_TIMER_ID {
-                    state.time_limit = Some(data_u32(&data, "value") as f32);
+                    state.time_limit = Some(data_u32(&data, "value") as i32 as f32);
                 } else {
                     // Java: `logger.warning("Only level time limit supported!")`.
                 }
@@ -1952,16 +1952,10 @@ impl TriggerControl {
                 let generator_id = data_u32(&data, "generatorId") as i32;
                 world.set_effect_generator_enabled(generator_id, data_u32(&data, "available") == 1);
             }
-            // `CreatureTriggerControl.java:158-161`: `attachPortalGem` на
-            // привязанном существе; в порте — набор `World::portal_gem_creatures`.
-            action_type::CREATE_PORTAL_GEM => {
-                if let (Some(x), Some(y)) = (data_u16(&data, "posX").checked_sub(1),
-                    data_u16(&data, "posY").checked_sub(1)) {
-                    if world.tile(x, y).is_some() {
-                        world.load_portal_gem(kwd, (x, y));
-                    }
-                }
-            }
+            // Java KwdFile reads CREATE_PORTAL_GEM but none of the
+            // trigger controllers dispatch it. Actual heart drops are separate.
+            action_type::CREATE_PORTAL_GEM => {}
+            // CreatureTriggerControl.java:158–161.
             action_type::ATTACH_PORTAL_GEM => {
                 if let Some(TriggerInstance::Creature(id)) = self.instance {
                     world.portal_gem_creatures.insert(id);
@@ -2062,15 +2056,14 @@ impl TriggerControl {
                 }
             }
             action_type::REVEAL_ACTION_POINT => {
-                if let Some(_player_id) = self.player_id {
+                if let Some(player_id) = self.player_id {
                     if let Some((_, points)) =
                         action_point_context(world, data_u32(&data, "actionPointId"))
                     {
-                        // `available == 0` — Reveal, иначе Conceal.
-                        let reveal = data_u32(&data, "available") == 0;
-                        if let Some(fog) = world.fog_of_war_mut() {
-                            fog.reveal_script_tiles(&points, reveal);
-                        }
+                        // Java MapController sends a player-scoped reveal/conceal.
+                        world.reveal_script_tiles_for(
+                            player_id, &points, data_u32(&data, "available") == 0,
+                        );
                     }
                 }
             }
@@ -5111,6 +5104,54 @@ mod tests {
         assert!(world.tile(0, 0).expect("tile").is_flashed(3));
         let fog = world.fog_of_war().expect("fog");
         assert!(fog.is_explored((0, 0)), "скриптовое раскрытие AP");
+    }
+
+    #[test]
+    fn remote_action_point_script_does_not_reveal_or_conceal_local_fog() {
+        use ok_assets::kwd::things::ActionPoint;
+        for (available, initially_revealed) in [(0, false), (1, true)] {
+            // The script runs for keeper 3, but only keeper 4 has a local view.
+            let mut kwd = player_tree_kwd(vec![
+                action(1, action_type::REVEAL_ACTION_POINT, 0,
+                    &[("actionPointId", 5), ("available", available)]),
+            ], 1);
+            kwd.things = Some(vec![Thing::ActionPoint(ActionPoint {
+                id: 5, ..ActionPoint::default()
+            })]);
+            let mut world = build_world(&kwd, &[3, 4]);
+            world.enable_fog_of_war(&kwd, 4);
+            world.fog_of_war_mut().unwrap().clear();
+            if initially_revealed {
+                world.reveal_script_tiles_for(4, &[(0, 0)], true);
+            }
+            world.drain_dirty_tiles();
+            let mut system = TriggerSystem::new();
+            system.tick(&kwd, &mut world, 0.0, 0.0);
+            assert_eq!(world.fog_of_war().unwrap().is_explored((0, 0)), initially_revealed);
+            assert!(world.drain_dirty_tiles().is_empty());
+        }
+    }
+
+    #[test]
+    fn java_does_not_execute_create_portal_gem_action() {
+        let kwd = level_kwd(vec![action(1, action_type::CREATE_PORTAL_GEM, 0,
+            &[("objectId", 28), ("playerId", 3), ("posX", 1), ("posY", 1)])], 1);
+        let mut world = build_world(&kwd, &[3]);
+        let mut system = TriggerSystem::new();
+        system.tick(&kwd, &mut world, 0.0, 0.0);
+        assert!(!world.objects().any(|(_, object)| object.object_id == 28));
+    }
+
+    #[test]
+    fn set_time_limit_uses_a_signed_value_before_next_tick_clamps_it() {
+        let kwd = level_kwd(vec![action(1, action_type::SET_TIME_LIMIT, 0,
+            &[("timerId", u32::from(TIME_LIMIT_TIMER_ID)), ("value", (-5i32) as u32)])], 1);
+        let mut world = build_world(&kwd, &[3]);
+        let mut system = TriggerSystem::new();
+        system.tick(&kwd, &mut world, 0.0, 1.0);
+        assert_eq!(system.state().time_limit, Some(-5.0));
+        system.tick(&kwd, &mut world, 1.0, 1.0);
+        assert_eq!(system.state().time_limit, Some(0.0));
     }
 
     /// `FlashTileControl`: мигание с временем гаснет по таймеру.

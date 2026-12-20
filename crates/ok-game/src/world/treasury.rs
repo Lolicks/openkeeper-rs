@@ -727,7 +727,7 @@ impl World {
         // произведение округляется к нулю при приведении.
         let cost = room_def.map_or(0, |def| i32::from(def.cost));
         let percentage = misc_value(kwd, MiscType::RoomSellValuePercentageOfCost);
-        let revenue_per_tile = (f64::from(cost) * (percentage / 100.0)) as i32;
+        let revenue_per_tile = (cost as f32 * (percentage as f32 / 100.0)) as i32;
         sale.money_to_return_by_point.push(((x, y), revenue_per_tile));
         // `sale.soldInstances.add(tile.getRoomId())` — до смены террейна.
         if !sale.sold_instances.contains(&room_index) {
@@ -834,7 +834,7 @@ impl World {
     /// Порт `TrapSellRules.getSellValue` (Java TrapSellRules.java:49-51):
     /// `(int) (goldCost * (sellValuePercentage / 100))`.
     fn trap_sell_value(gold_cost: i32, sell_value_percentage: f64) -> i32 {
-        (f64::from(gold_cost) * (sell_value_percentage / 100.0)) as i32
+        (gold_cost as f32 * (sell_value_percentage as f32 / 100.0)) as i32
     }
 
     /// Порт `GameWorldController.returnSaleRevenue` (Java
@@ -1322,6 +1322,27 @@ mod tests {
         world.sell_tiles(&kwd, &tiles, PLAYER);
         let loose: i32 = world.objects().filter_map(|(_, object)| object.loose_gold).sum();
         assert_eq!(loose, 2);
+    }
+
+    #[test]
+    fn room_and_trap_refunds_use_java_float_at_an_integer_boundary() {
+        let layout = |x: u16, y: u16| if (x, y) == (2, 2) {
+            (TREASURY, PLAYER)
+        } else {
+            (FLOOR, PLAYER)
+        };
+        let mut def = treasury_def(TREASURY, 1);
+        def.cost = 100;
+        let (kwd, mut world) = build_world(
+            5, 5, layout, vec![def], vec![player(PLAYER, 0)],
+            &[
+                (MiscType::RoomSellValuePercentageOfCost, 29.0),
+                (MiscType::MaxGoldPileOutsideTreasury, 500.0),
+            ],
+        );
+        assert_eq!(world.sell_tiles(&kwd, &[(2, 2)], PLAYER), vec![(2, 2)]);
+        assert_eq!(world.objects().filter_map(|(_, object)| object.loose_gold).sum::<i32>(), 29);
+        assert_eq!(World::trap_sell_value(100, 29.0), 29);
     }
 
     /// OD-1 A: продажа одного тайла Сокровищницы 3×3 оставляет 8 тайлов

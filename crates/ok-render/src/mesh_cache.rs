@@ -132,6 +132,7 @@ impl MeshCache {
                 anim_frame(&kmf, anim, frame)
             }
             Some(KmfType::Mesh) => self.get(name).cloned(),
+            Some(KmfType::Grop) => self.group_mesh(name, &kmf, frame),
             _ => None,
         }
     }
@@ -163,71 +164,158 @@ impl MeshCache {
 
     fn load_mesh(&mut self, name: &str) -> Option<MeshData> {
         let kmf = self.load_kmf(name)?;
-        match kmf.r#type {
-            Some(KmfType::Mesh) => {
-                let mesh = kmf.mesh.as_ref()?;
-                let mut groups: Vec<MeshGroup> = Vec::new();
+        if kmf.r#type == Some(KmfType::Grop) {
+            self.group_mesh(name, &kmf, 0.0)
+        } else {
+            leaf_mesh(&kmf, 0.0)
+        }
+    }
 
-                for sprite in &mesh.sprites {
-                    let Some(triangles) = sprite.triangles.first() else {
-                        continue;
-                    };
-                    if triangles.is_empty() {
-                        continue;
+    fn group_mesh(&mut self, name: &str, kmf: &KmfFile, frame: f32) -> Option<MeshData> {
+        flatten_group(name, kmf, frame, |part| self.animation_file(part))
+    }
+}
+
+fn leaf_mesh(kmf: &KmfFile, frame: f32) -> Option<MeshData> {
+    match kmf.r#type {
+        Some(KmfType::Mesh) => static_mesh(kmf),
+        Some(KmfType::Anim) => anim_frame(kmf, kmf.anim.as_ref()?, frame),
+        _ => None,
+    }
+}
+
+fn static_mesh(kmf: &KmfFile) -> Option<MeshData> {
+    let mesh = kmf.mesh.as_ref()?;
+    let mut groups: Vec<MeshGroup> = Vec::new();
+
+    for sprite in &mesh.sprites {
+        let Some(triangles) = sprite.triangles.first() else {
+            continue;
+        };
+        if triangles.is_empty() {
+            continue;
+        }
+
+        // Вершины спрайта: порт KmfModelLoader — (v.x, -v.z, v.y),
+        // Y-up. `mesh.pos` НЕ прибавляем: в Java `AssetUtils.loadModel`
+        // сразу вызывает `resetSpatial`, который обнуляет
+        // localTranslation модели (включая `node.setLocalTranslation(pos)`).
+        let positions: Vec<[f32; 3]> = sprite
+            .vertices
+            .iter()
+            .map(|v| {
+                let g = mesh
+                    .geoms
+                    .get(v.geom_index as usize)
+                    .copied()
+                    .unwrap_or([0.0; 3]);
+                [g[0], -g[2], g[1]]
+            })
+            .collect();
+        let normals: Vec<[f32; 3]> = sprite
+            .vertices
+            .iter()
+            .map(|v| {
+                let n = v.normal;
+                [n[0], -n[2], n[1]]
+            })
+            .collect();
+        let uvs: Vec<[f32; 2]> = sprite
+            .vertices
+            .iter()
+            .map(|v| [v.uv.u as f32 / 32768.0, v.uv.v as f32 / 32768.0])
+            .collect();
+
+        push_sprite(
+            &mut groups,
+            kmf,
+            sprite.material_index,
+            positions,
+            normals,
+            uvs,
+            triangles,
+        );
+    }
+
+    if groups.is_empty() {
+        None
+    } else {
+        Some(MeshData { groups })
+    }
+}
+
+// GROP contains named child models, not geometry. Expanding it here makes
+// both the static and explicitly sampled frame consumers see the same parts.
+fn flatten_group(
+    name: &str, root: &KmfFile, frame: f32,
+    load: impl FnMut(&str) -> Option<Arc<KmfFile>>,
+) -> Option<MeshData> {
+    let mut group = GroupAssembly {
+        frame, load, path: vec![group_part_key(name)],
+        groups: Vec::new(), remaining_parts: 1024, remaining_geometry: 1_000_000,
+    };
+    group.append(root, [0.0; 3]);
+    (!group.groups.is_empty()).then_some(MeshData { groups: group.groups })
+}
+
+fn group_part_key(name: &str) -> String {
+    let key = name.to_lowercase();
+    key.strip_suffix(".kmf").unwrap_or(&key).to_owned()
+}
+
+struct GroupAssembly<F> {
+    frame: f32,
+    load: F,
+    path: Vec<String>,
+    groups: Vec<MeshGroup>,
+    remaining_parts: usize,
+    remaining_geometry: usize,
+}
+
+impl<F: FnMut(&str) -> Option<Arc<KmfFile>>> GroupAssembly<F> {
+    fn append(&mut self, kmf: &KmfFile, offset: [f32; 3]) {
+        if kmf.r#type == Some(KmfType::Grop) {
+            // Active-path cycle detection keeps valid repeated sibling
+            // parts, while depth/part budgets bound pathological groups.
+            if self.path.len() >= 32 {
+                return;
+            }
+            for part in &kmf.grops {
+                if self.remaining_parts == 0 || self.remaining_geometry == 0 {
+                    return;
+                }
+                self.remaining_parts -= 1;
+                let key = group_part_key(&part.name);
+                if self.path.contains(&key) {
+                    continue;
+                }
+                let [x, y, z] = part.pos;
+                // KmfModelLoader.createGroup maps KMF translation to Y-up.
+                let translation = [offset[0] + x, offset[1] - z, offset[2] + y];
+                if !translation.iter().all(|coordinate| coordinate.is_finite()) {
+                    continue;
+                }
+                if let Some(child) = (self.load)(&key) {
+                    self.path.push(key);
+                    self.append(&child, translation);
+                    self.path.pop();
+                }
+            }
+        } else if let Some(mesh) = leaf_mesh(kmf, self.frame) {
+            let geometry: usize = mesh.groups.iter()
+                .map(|group| group.positions.len() + group.indices.len()).sum();
+            if geometry > self.remaining_geometry {
+                return;
+            }
+            self.remaining_geometry -= geometry;
+            for mut group in mesh.groups {
+                for vertex in &mut group.positions {
+                    for axis in 0..3 {
+                        vertex[axis] += offset[axis];
                     }
-
-                    // Вершины спрайта: порт KmfModelLoader — (v.x, -v.z, v.y),
-                    // Y-up. `mesh.pos` НЕ прибавляем: в Java `AssetUtils.loadModel`
-                    // сразу вызывает `resetSpatial`, который обнуляет
-                    // localTranslation модели (включая `node.setLocalTranslation(pos)`).
-                    let positions: Vec<[f32; 3]> = sprite
-                        .vertices
-                        .iter()
-                        .map(|v| {
-                            let g = mesh
-                                .geoms
-                                .get(v.geom_index as usize)
-                                .copied()
-                                .unwrap_or([0.0; 3]);
-                            [g[0], -g[2], g[1]]
-                        })
-                        .collect();
-                    let normals: Vec<[f32; 3]> = sprite
-                        .vertices
-                        .iter()
-                        .map(|v| {
-                            let n = v.normal;
-                            [n[0], -n[2], n[1]]
-                        })
-                        .collect();
-                    let uvs: Vec<[f32; 2]> = sprite
-                        .vertices
-                        .iter()
-                        .map(|v| [v.uv.u as f32 / 32768.0, v.uv.v as f32 / 32768.0])
-                        .collect();
-
-                    push_sprite(
-                        &mut groups,
-                        &kmf,
-                        sprite.material_index,
-                        positions,
-                        normals,
-                        uvs,
-                        triangles,
-                    );
                 }
-
-                if groups.is_empty() {
-                    None
-                } else {
-                    Some(MeshData { groups })
-                }
+                self.groups.push(group);
             }
-            Some(KmfType::Anim) => {
-                let anim = kmf.anim.as_ref()?;
-                anim_frame(&kmf, anim, 0.0)
-            }
-            _ => None,
         }
     }
 }
@@ -403,5 +491,60 @@ fn push_sprite(
             uvs,
             indices,
         });
+    }
+}
+
+
+#[cfg(test)]
+mod grop_tests {
+    use super::*;
+    use ok_assets::kmf::{Grop, KmfMesh, MeshSprite, MeshVertex, Triangle};
+
+    fn triangle() -> KmfFile {
+        KmfFile {
+            r#type: Some(KmfType::Mesh),
+            mesh: Some(KmfMesh {
+                geoms: vec![[0.0, 1.0, 2.0], [1.0, 1.0, 2.0], [0.0, 0.0, 2.0]],
+                sprites: vec![MeshSprite {
+                    triangles: vec![vec![Triangle { indices: [0, 1, 2] }]],
+                    vertices: (0..3).map(|geom_index| MeshVertex {
+                        geom_index,
+                        normal: [0.0, 0.0, 1.0], ..MeshVertex::default()
+                    }).collect(),
+                    ..MeshSprite::default()
+                }],
+                ..KmfMesh::default()
+            }),
+            ..KmfFile::default()
+        }
+    }
+
+    fn group(parts: &[(&str, [f32; 3])]) -> KmfFile {
+        KmfFile {
+            r#type: Some(KmfType::Grop),
+            grops: parts.iter().map(|&(name, pos)| Grop { name: name.into(), pos }).collect(),
+            ..KmfFile::default()
+        }
+    }
+
+    #[test]
+    fn nested_grop_shows_each_child_with_converted_offsets_and_skips_only_bad_links() {
+        let table = HashMap::from([
+            ("nested", Arc::new(group(&[
+                ("TrIaNgLe.KMF", [10.0, 20.0, 30.0]),
+                ("root", [0.0; 3]), // cycle: the good sibling must still render
+                ("unavailable", [0.0; 3]),
+            ]))),
+            ("triangle", Arc::new(triangle())),
+        ]);
+        let model = group(&[
+            ("Nested", [1.0, 2.0, 3.0]), ("nested", [4.0, 5.0, 6.0]),
+        ]);
+        let expanded = flatten_group("Root", &model, 0.0, |name| table.get(name).cloned()).unwrap();
+        assert_eq!(expanded.vertex_count(), 6);
+        assert_eq!(expanded.groups[0].positions[0], [11.0, -35.0, 23.0]);
+        assert_eq!(expanded.groups[1].positions[0], [14.0, -38.0, 26.0]);
+        assert_eq!(expanded.groups[0].normals[0], [0.0, -1.0, 0.0]);
+        assert_eq!(expanded.groups[1].indices, [0, 1, 2]);
     }
 }

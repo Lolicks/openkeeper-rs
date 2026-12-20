@@ -66,7 +66,6 @@ const CREATURE_TORTURED: u32 = 0xCF;
 const CREATURE_TORTURE_FIRE: u32 = 0x31B;
 const CREATURE_TORTURE_WATER: u32 = 0x31C;
 const CREATURE_SACRIFICE: u32 = 0xE2;
-const ROOM_CASINO_DISCO_MUSIC: u32 = 0x316;
 const ROOM_CASINO_DISCO_OVER: u32 = 0x33E;
 const FIREWORKS: u32 = 0x344;
 const MENTOR_TORTC004: u32 = 381;
@@ -520,9 +519,8 @@ fn sounds_for(world: &World, event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound
         GameEventType::CasinoDiscoEnd => {
             add(&mut sounds, subject.clone(), ROOM_CASINO_DISCO_OVER, position);
         }
-        GameEventType::CasinoDiscoStart => {
-            add(&mut sounds, subject.clone(), ROOM_CASINO_DISCO_MUSIC, None);
-        }
+        // DiscoView exclusively owns this voice (fade and stop on DiscoEnd).
+        GameEventType::CasinoDiscoStart => {}
         GameEventType::CasinoFireworks => {
             add(&mut sounds, Some("EFFECTS".to_string()), FIREWORKS, position);
         }
@@ -777,6 +775,26 @@ mod tests {
         assert!(seen.insert(frame_key(&tile_b)));
         assert!(seen.insert(frame_key(&bare_a)));
         assert!(!seen.insert(frame_key(&bare_a_dup)));
+    }
+
+    #[test]
+    fn casino_music_is_not_started_by_the_general_event_player() {
+        use ok_assets::kwd::{GameMap, catalog::Room};
+        let kwd = KwdFile {
+            map: Some(GameMap { width: 0, height: 0, tiles: Vec::new() }),
+            rooms: Some([(15, Room {
+                room_id: 15,
+                sound_category: "CASINO".into(),
+                ..Default::default()
+            })].into()),
+            ..Default::default()
+        };
+        let world = World::new(&kwd, &[]).unwrap();
+        let start = event(GameEventType::CasinoDiscoStart).about_room(0, 15, Some((0, 0)));
+        let end = event(GameEventType::CasinoDiscoEnd).about_room(0, 15, Some((0, 0)));
+        assert!(sounds_for(&world, &start, &kwd).is_empty());
+        assert!(matches!(sounds_for(&world, &end, &kwd).as_slice(),
+            [EventSound::Clip { event: ROOM_CASINO_DISCO_OVER, .. }]));
     }
 
     #[test]

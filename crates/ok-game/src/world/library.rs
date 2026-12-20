@@ -438,6 +438,37 @@ mod tests {
         })
     }
 
+    #[test]
+    fn activating_a_stored_special_frees_the_shared_shelf_slot() {
+        use ok_assets::kwd::catalog::{object_flag, GameObject};
+
+        const INCREASE_GOLD: u8 = 121;
+        let (mut kwd, mut world) = library_world();
+        kwd.objects.get_or_insert_with(BTreeMap::new).insert(INCREASE_GOLD, GameObject {
+            object_id: INCREASE_GOLD, flags: object_flag::OBJECT_TYPE_SPECIAL,
+            ..GameObject::default()
+        });
+        let room = world.tile(3, 3).unwrap().room_id.unwrap();
+        let special = spawn_book(&mut world, 3, 3, ResearchableType::Spell, 1);
+        let object = world.objects[special.0].as_mut().unwrap();
+        object.object_id = INCREASE_GOLD;
+        object.library_item = Some(LibraryItem::Special);
+        assert!(world.store_library_item(room, special, Some((3, 3))));
+        let capacity = world.library(room).unwrap().max_capacity();
+        for _ in 1..capacity {
+            let book = spawn_book(&mut world, 3, 3, ResearchableType::Spell, 1);
+            assert!(world.store_library_item(room, book, Some((3, 3))));
+        }
+        let extra = spawn_book(&mut world, 3, 3, ResearchableType::Spell, 1);
+        assert!(!world.store_library_item(room, extra, None));
+
+        assert!(world.activate_special_object(&kwd, PLAYER, special));
+        assert!(world.object(special).is_none());
+        assert_eq!(world.library(room).unwrap().used_special_capacity(), 0);
+        assert_eq!(world.library(room).unwrap().used_capacity(), capacity - 1);
+        assert!(world.store_library_item(room, extra, None));
+    }
+
     /// E17: вместимость — два места на каждую напольную мебель, включая
     /// не-шкафы; полки идут в порядке создания (x, затем y).
     #[test]

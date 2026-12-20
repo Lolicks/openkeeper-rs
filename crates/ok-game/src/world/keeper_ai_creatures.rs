@@ -160,7 +160,8 @@ impl World {
 
     /// `KeeperAiCreatures.makeHappy`.
     fn ai_make_happy(&mut self, kwd: &KwdFile, player_id: u8, id: WorldCreatureId, reason: usize) {
-        let creature_tile = position_tile(self.creatures[id.0].pose.position);
+        let creature_position = self.creatures[id.0].pose.position;
+        let creature_tile = position_tile(creature_position);
         match reason {
             REASON_NO_FOOD => {
                 let Some(hatchery) = self.ai_room_index(player_id, ROOM_HATCHERY) else {
@@ -173,18 +174,12 @@ impl World {
                 let Some(chicken_id) = chicken else {
                     return;
                 };
-                let Some(chicken_tile) = self
-                    .object(chicken_id)
-                    .and_then(|object| position_tile([object.position[0], object.position[2]]))
-                else {
-                    return;
-                };
-                let Some(object) = self.take_hand_object_at_for_player(kwd, chicken_tile, player_id)
-                else {
-                    return;
-                };
                 if let Some(tile) = creature_tile {
-                    self.drop_hand_object_at_for_player(object, tile, player_id);
+                    if let Some(object) = self.take_hand_object_by_id(player_id, chicken_id) {
+                        self.drop_hand_object_at_position_for_player(
+                            kwd, object, tile, creature_position, Some(id), player_id,
+                        );
+                    }
                 }
             }
             REASON_NO_LAIR => {
@@ -262,7 +257,9 @@ impl World {
                     regeneration_time: None,
                     decay: None,
                 };
-                self.drop_hand_object_at_for_player(object, tile, player_id);
+                self.drop_hand_object_at_position_for_player(
+                    kwd, object, tile, creature_position, Some(id), player_id,
+                );
             }
         }
     }
@@ -353,7 +350,7 @@ impl World {
                 if pit_room.is_none()
                     || health.current
                         <= health.maximum * PIT_SHARE_NUMERATOR / PIT_SHARE_DENOMINATOR
-                    || creature.combat_pit_fighter
+                    || creature.is_combat_pit_fighter()
                 {
                     continue;
                 }

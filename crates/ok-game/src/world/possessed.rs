@@ -255,7 +255,7 @@ impl World {
         self.tick_possessed_logic_with_triggers(kwd, tpf, None);
     }
 
-    pub(super) fn tick_possessed_logic_with_triggers(
+    pub(in crate::world) fn tick_possessed_logic_with_triggers(
         &mut self,
         kwd: &KwdFile,
         tpf: f32,
@@ -373,7 +373,7 @@ impl World {
             event.target_id = i32::from(target_type_id);
             self.emit_game_event(event);
         } else if worker {
-            self.dig_tile_in_front_with_triggers(kwd, id, position, rotation, owner_id, time, triggers);
+            self.dig_tile_in_front_with_triggers(kwd, id, (position, rotation), owner_id, time, triggers);
         }
     }
 
@@ -430,12 +430,12 @@ impl World {
         &mut self,
         kwd: &KwdFile,
         id: WorldCreatureId,
-        position: PlanePoint,
-        rotation: f32,
+        pose: (PlanePoint, f32),
         owner_id: u8,
         time: f64,
         triggers: Option<&mut crate::TriggerSystem>,
     ) -> bool {
+        let (position, rotation) = pose;
         let facing_x = rotation.sin();
         let facing_z = rotation.cos();
         let (mut tile_x, mut tile_y) = (tile_coord(position[0]), tile_coord(position[1]));

@@ -239,6 +239,7 @@ fn describe(c: &WorldCreature, moody: bool) -> String {
         Some(AiState::Follow) => "FOLLOW",
         Some(AiState::CombatPit) => "COMBAT_PIT",
         Some(AiState::EnteringDungeon) => "ENTERING_DUNGEON",
+        Some(AiState::Wander) => "WANDER",
         None => "-",
     };
     let owed = c.creature_pay().map_or_else(

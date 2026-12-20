@@ -23,7 +23,7 @@ use ok_assets::kwd::catalog2::door_flag;
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
-use ok_game::tile_selection::{SelectionColor, TileRect};
+use ok_game::tile_selection::{PendingTaggedTiles, SelectionColor, SelectionDrag, TileRect, TileSelection};
 use ok_game::world::{TileState, World};
 
 pub use crate::cursor::{CursorIconKind, InteractionKind, Price, PriceKind};
@@ -42,35 +42,60 @@ pub type TilePoint = (i32, i32);
 pub enum InteractionTarget {
     /// Клик по тайлу: двери, ловушки, продажа, заклинание.
     Point(TilePoint),
-    /// Рамка протяжки: комнаты и продажа области.
-    Rect(TileRect),
+    /// A drag with the real mouse-down and release tiles.
+    Drag { start: TilePoint, end: TilePoint },
 }
 
 impl InteractionTarget {
-    /// Точка, по которой Java красит курсор (`getPointedTileIndex` или
-    /// `getRealStart` рамки).
+    /// Pointed tile or actual mouse-down tile.
     pub const fn point(self) -> TilePoint {
+        self.endpoints().0
+    }
+
+    pub const fn endpoints(self) -> (TilePoint, TilePoint) {
         match self {
-            Self::Point(point) => point,
-            Self::Rect(rect) => rect.min,
+            Self::Point(point) => (point, point),
+            Self::Drag { start, end } => (start, end),
         }
     }
 
-    /// Рамка; одиночный тайл — рамка 1×1.
-    pub const fn rect(self) -> TileRect {
-        match self {
-            Self::Point((x, y)) => TileRect {
-                min: (x, y),
-                max: (x, y),
-            },
-            Self::Rect(rect) => rect,
-        }
+    /// Bounding rectangle for overlays, tag orders and room sales.
+    pub fn rect(self) -> TileRect {
+        let (start, end) = self.endpoints();
+        TileRect::between(start, end)
     }
 
-    /// Рамка от начала протяжки до текущей точки.
-    pub fn drag(start: TilePoint, end: TilePoint) -> Self {
-        Self::Rect(TileRect::between(start, end))
+    pub const fn drag(start: TilePoint, end: TilePoint) -> Self {
+        Self::Drag { start, end }
     }
+}
+
+/// Mouse-release actions, sharing the exact origin with the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReleaseAction {
+    Tag,
+    Build { start: TilePoint, end: TilePoint, room_id: u8 },
+    Sell { start: TilePoint, end: TilePoint },
+    None,
+}
+
+pub(crate) fn release_drag_selection(
+    drag: &mut SelectionDrag,
+    world: &World,
+    pending: &PendingTaggedTiles,
+    end: TilePoint,
+    player_id: u8,
+) -> Option<TileSelection> {
+    drag.release(
+        end,
+        player_id,
+        |origin| to_world_point(origin).is_some_and(|(x, y)| world.is_selected(x, y, player_id)),
+        |origin| pending.is_pending_tagged(origin, |point| world.is_visible_at(point)),
+    )
+}
+
+pub(crate) fn room_drag_tags(world: &World, target: InteractionTarget) -> bool {
+    to_world_point(target.point()).is_some_and(|(x, y)| world.is_highlightable(x, y))
 }
 
 /// Команда выбора режима/предмета.
@@ -312,6 +337,38 @@ impl InteractionModes {
         })
     }
 
+    /// Java PlayerInteractionState.onLeftMouseButtonReleased.
+    pub(crate) fn release_action(
+        &self,
+        world: &World,
+        kwd: &KwdFile,
+        player_id: u8,
+        target: InteractionTarget,
+    ) -> ReleaseAction {
+        match self.state.mode() {
+            InteractionKind::None => ReleaseAction::Tag,
+            InteractionKind::Room if room_drag_tags(world, target) => ReleaseAction::Tag,
+            InteractionKind::Room => {
+                let Some(room_id) = self.state.item_u8() else { return ReleaseAction::None };
+                if room_id == 0 || !self.validate(world, kwd, player_id, target).valid() {
+                    return ReleaseAction::None;
+                }
+                let (start, end) = target.endpoints();
+                ReleaseAction::Build { start, end, room_id }
+            }
+            InteractionKind::Sell => {
+                let origin = target.point();
+                if sellable_device_at(world, player_id, origin) {
+                    ReleaseAction::Sell { start: origin, end: origin }
+                } else {
+                    let rect = target.rect();
+                    ReleaseAction::Sell { start: rect.min, end: rect.max }
+                }
+            }
+            _ => ReleaseAction::None,
+        }
+    }
+
     /// Проверить клик по текущему режиму золотом хранителя.
     pub fn validate(
         &self,
@@ -391,10 +448,11 @@ fn validate_room(
         return (InteractionFailure::OutOfBounds, None);
     }
 
+    let (start, end) = target.endpoints();
     let placement = world.validate_room_placement(
         kwd,
-        (rect.min.0 as f32, rect.min.1 as f32),
-        (rect.max.0 as f32, rect.max.1 as f32),
+        (start.0 as f32, start.1 as f32),
+        (end.0 as f32, end.1 as f32),
         player_id,
         room_id,
         i32::MAX,
@@ -565,7 +623,9 @@ fn is_wall(world: &World, kwd: &KwdFile, x: i32, y: i32) -> bool {
 /// `InteractionSelectionHandler.getSellValue`: сумма стоимости своих комнат
 /// в рамке с долей `ROOM_SELL_VALUE_PERCENTAGE_OF_COST`.
 fn sell_value(world: &World, kwd: &KwdFile, player_id: u8, rect: TileRect) -> i32 {
-    let percentage = world.level_variable(MiscType::RoomSellValuePercentageOfCost.value());
+    let percentage = kwd.vars.variables
+        .get(&MiscType::RoomSellValuePercentageOfCost.value())
+        .map_or(0.0, |setting| setting.value);
     let min_x = rect.min.0.max(0);
     let min_y = rect.min.1.max(0);
     let max_x = rect.max.0.min(i32::from(world.width) - 1);
@@ -587,7 +647,7 @@ fn sell_value(world: &World, kwd: &KwdFile, player_id: u8, rect: TileRect) -> i3
                 .as_ref()
                 .and_then(|rooms| rooms.get(&tile.terrain_id))
                 .map_or(0, |room| i32::from(room.cost));
-            value = value.wrapping_add(cost.wrapping_mul(percentage) / 100);
+            value = value.wrapping_add((cost as f32 * (percentage / 100.0)) as i32);
         }
     }
     value
@@ -595,16 +655,20 @@ fn sell_value(world: &World, kwd: &KwdFile, player_id: u8, rect: TileRect) -> i3
 
 /// `isSellable` комнаты, либо своя ловушка/дверь на тайле.
 fn sellable_at(world: &World, kwd: &KwdFile, player_id: u8, point: TilePoint) -> bool {
-    let Some((x, y)) = to_world_point(point) else {
+    to_world_point(point).is_some_and(|(x, y)| world.is_sellable(kwd, x, y, player_id))
+        || sellable_device_at(world, player_id, point)
+}
+
+fn sellable_device_at(world: &World, player_id: u8, point: TilePoint) -> bool {
+    let Some(point) = to_world_point(point) else {
         return false;
     };
-    world.is_sellable(kwd, x, y, player_id)
+    world
+        .traps()
+        .iter()
+        .any(|trap| !trap.removed && trap.owner_id == player_id && trap.point == Some(point))
         || world
-            .traps()
-            .iter()
-            .any(|trap| trap.owner_id == player_id && trap.point == Some((x, y)))
-        || world
-            .doors_at((x, y))
+            .doors_at(point)
             .any(|(_, door)| door.owner_id == player_id)
 }
 
@@ -1143,6 +1207,106 @@ mod tests {
                 .failure,
             InteractionFailure::InvalidItem
         );
+    }
+
+    #[test]
+    fn room_release_preserves_all_drag_directions_and_uses_real_origin_for_fog() {
+        let (mut kwd, mut world) = test_world();
+        // Give the planning fixture a free room; these checks are about input.
+        kwd.rooms.as_mut().unwrap().get_mut(&BUILDABLE_ROOM_ID).unwrap().cost = 0;
+        let mode = modes(InteractionState::room(BUILDABLE_ROOM_ID));
+        for (start, end) in [
+            ((1, 0), (3, 2)), ((3, 2), (1, 0)),
+            ((1, 2), (3, 0)), ((3, 0), (1, 2)),
+        ] {
+            let target = InteractionTarget::drag(start, end);
+            assert_eq!(target.point(), start);
+            assert_eq!(
+                mode.release_action(&world, &kwd, PLAYER, target),
+                ReleaseAction::Build { start, end, room_id: BUILDABLE_ROOM_ID }
+            );
+        }
+
+        world.enable_fog_of_war(&kwd, PLAYER);
+        let fog = world.fog_of_war_mut().unwrap().state_mut();
+        fog.set_explored(2, 0, false);
+        fog.set_explored(3, 0, true);
+        assert_eq!(
+            mode.release_action(&world, &kwd, PLAYER, InteractionTarget::drag((3, 0), (2, 0))),
+            ReleaseAction::Build { start: (3, 0), end: (2, 0), room_id: BUILDABLE_ROOM_ID }
+        );
+        assert_eq!(
+            mode.release_action(&world, &kwd, PLAYER, InteractionTarget::drag((2, 0), (3, 0))),
+            ReleaseAction::Tag
+        );
+        assert_eq!(
+            modes(InteractionState::spell(1)).release_action(
+                &world, &kwd, PLAYER, InteractionTarget::drag((2, 0), (3, 0))
+            ),
+            ReleaseAction::None
+        );
+    }
+
+    #[test]
+    fn sale_drag_on_a_device_uses_only_real_start_tile() {
+        use ok_assets::kwd::things::{Thing, TrapThing};
+        let (mut kwd, _) = test_world();
+        kwd.things = Some(vec![Thing::Trap(TrapThing {
+            pos_x: 5,
+            pos_y: 0,
+            trap_id: TRAP_ID,
+            player_id: PLAYER,
+            ..TrapThing::default()
+        })]);
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        world.add_door_blueprint(&kwd, (4, 1), DOOR_ID, PLAYER).unwrap();
+        let mode = modes(InteractionState::sell());
+        for start in [(4, 1), (5, 0)] {
+            let end = (6, 0); // an occupied room, not the clicked device
+            let target = InteractionTarget::drag(start, end);
+            assert!(mode.validate(&world, &kwd, PLAYER, target).valid());
+            assert_eq!(
+                mode.release_action(&world, &kwd, PLAYER, target),
+                ReleaseAction::Sell { start, end: start }
+            );
+            let rect = TileRect::between(start, end);
+            assert_eq!(
+                mode.release_action(&world, &kwd, PLAYER, InteractionTarget::drag(end, start)),
+                ReleaseAction::Sell { start: rect.min, end: rect.max }
+            );
+        }
+    }
+
+    #[test]
+    fn real_drag_origin_controls_tag_inversion_even_when_end_disagrees() {
+        let (_kwd, mut world) = test_world();
+        let start = (4, 1);
+        let end = (2, 0);
+        world.tile_mut(4, 1).unwrap().set_selected(true, PLAYER);
+        let mut drag = SelectionDrag::default();
+        let pending = PendingTaggedTiles::default();
+        drag.press(start);
+        let order = release_drag_selection(&mut drag, &world, &pending, end, PLAYER).unwrap();
+        assert!(!order.select);
+        assert_eq!(order.tiles, TileRect::between(start, end));
+
+        world.tile_mut(4, 1).unwrap().set_selected(false, PLAYER);
+        world.tile_mut(2, 0).unwrap().set_selected(true, PLAYER);
+        drag.press(start);
+        let reverse = release_drag_selection(&mut drag, &world, &pending, end, PLAYER).unwrap();
+        assert!(reverse.select);
+    }
+
+    #[test]
+    fn sale_cursor_displays_fractional_percentage_refund() {
+        let (mut kwd, world) = test_world();
+        let variable_id = MiscType::RoomSellValuePercentageOfCost.value();
+        kwd.vars.variables.get_mut(&variable_id).unwrap().value = 33.5;
+        let room = kwd.rooms_by_terrain_id.as_mut().unwrap().get_mut(&SELL_ROOM_TERRAIN).unwrap();
+        room.cost = 200;
+        let feedback = modes(InteractionState::sell())
+            .validate(&world, &kwd, PLAYER, InteractionTarget::Point((6, 0)));
+        assert_eq!(feedback.price, Price::sale(67));
     }
 
     #[test]

@@ -63,7 +63,25 @@ const FLOOR_EPSILON: f32 = 0.01;
 #[derive(Default)]
 pub(crate) struct CreatureViews(HashMap<WorldCreatureId, CreatureView>);
 
+#[derive(Default)]
+struct ScriptedFlower(f32);
+
+impl ScriptedFlower {
+    fn show(&mut self, now: f32, seconds: i32) {
+        if seconds > 0 {
+            // UnitFlowerControl.show extends an already visible interval,
+            // but never shortens it.
+            self.0 = self.0.max(now + seconds as f32);
+        }
+    }
+
+    fn visible(&self, now: f32) -> bool {
+        now < self.0
+    }
+}
+
 struct CreatureView {
+    scripted_flower: ScriptedFlower,
     animation: u8,
     clip_time: f64,
     /// Время клипа в прошлом кадре (кадры клипа): шаги ищут пересечённые
@@ -102,6 +120,16 @@ pub(crate) enum FallPhase {
 }
 
 impl CreatureViews {
+    pub(crate) fn show_scripted_flower(&mut self, id: WorldCreatureId, now: f32, seconds: i32) {
+        if let Some(view) = self.0.get_mut(&id) {
+            view.scripted_flower.show(now, seconds);
+        }
+    }
+
+    pub(crate) fn scripted_flower_visible(&self, id: WorldCreatureId, now: f32) -> bool {
+        self.0.get(&id).is_some_and(|view| view.scripted_flower.visible(now))
+    }
+
     /// Как в `CreatureViewSystem`, состояние меняется в конце такта логики,
     /// а не в момент, когда отдельный такт движения удалил `Navigation`.
     pub(crate) fn observe(&mut self, world: &World, kwd: &KwdFile) {
@@ -121,6 +149,7 @@ impl CreatureViews {
             let repeat = animation_repeats(input);
             let hidden = hidden_in_world(creature);
             let view = self.0.entry(id).or_insert(CreatureView {
+                scripted_flower: ScriptedFlower::default(),
                 animation,
                 clip_time: 0.0,
                 previous_clip_time: -1.0,
@@ -868,6 +897,7 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
             }
         }
         Some(AiState::Idle) => animation::IDLE_1,
+        Some(AiState::Wander) => animation::STAND_STILL,
         // Задачи обработаны веткой выше; `WORK` без задачи у Java —
         // `default` в `getAnimation(CreatureState)`.
         Some(AiState::Work) => animation::STAND_STILL,
@@ -1210,6 +1240,21 @@ fn clip_pose(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scripted_health_flower_expires_and_shorter_requests_do_not_truncate_it() {
+        let mut flower = ScriptedFlower::default();
+        assert!(!flower.visible(12.0));
+        flower.show(12.0, 3);
+        flower.show(13.0, 1);
+        assert!(flower.visible(14.5));
+        assert!(!flower.visible(15.0));
+        flower.show(14.0, 5);
+        assert!(flower.visible(18.9));
+        assert!(!flower.visible(19.0));
+        flower.show(19.0, 0);
+        assert!(!flower.visible(19.0));
+    }
 
     fn input() -> AnimInput {
         AnimInput {

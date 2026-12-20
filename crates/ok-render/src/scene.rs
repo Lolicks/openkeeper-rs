@@ -66,10 +66,13 @@ use ok_game::tile_selection::{
     PendingTaggedTiles, SelectionColor, SelectionOutline, TileIndex, TileRect, TileSelection,
     TileTint, FLASH_OVERLAY, TAG_TINT,
 };
-use crate::interaction_modes::{InteractionModes, InteractionState, InteractionTarget};
+use crate::interaction_modes::{
+    release_drag_selection, room_drag_tags, InteractionModes, InteractionState, InteractionTarget,
+    ReleaseAction,
+};
 use ok_game::world::{
-    has_room_walls, CreatureCondition, GameResult, ObjectInteractOutcome, WallDirection,
-    WorldCreatureId, WorldDoorId, WorldObject, WorldObjectId, FLOOR_HEIGHT, OBJECT_PLUG_ID,
+    has_room_walls, CreatureCondition, GameResult, HandObject, ObjectInteractOutcome, WallDirection,
+    WorldCreatureId, WorldDoorId, WorldObjectId, FLOOR_HEIGHT, OBJECT_PLUG_ID,
     OBJECT_PRISON_DOORBAR_ID, OBJECT_PRISON_DOOR_ID, TOP_HEIGHT,
 };
 use ok_audio::{AudioEngine, Position, Volumes};
@@ -433,13 +436,14 @@ struct PossessionView {
 /// (флаг хранителя ставит кастер, а `end_possession` гасит его по
 /// владельцу существа — доверять только флагу нельзя).
 fn possessed_creature(world: &ok_game::World) -> Option<WorldCreatureId> {
-    let local_possessing = world
-        .keeper(LOCAL_PLAYER)
-        .is_some_and(|keeper| keeper.is_possession());
+    possessed_creature_for(world, LOCAL_PLAYER)
+}
+
+pub(crate) fn possessed_creature_for(world: &ok_game::World, viewer: u8) -> Option<WorldCreatureId> {
+    let local_possessing = world.keeper(viewer).is_some_and(|keeper| keeper.is_possession());
     world.creatures().find_map(|(id, creature)| {
-        (creature.possessed_movement().is_some()
-            && (local_possessing || creature.owner_id == LOCAL_PLAYER))
-        .then_some(id)
+        (creature.possessed_movement().is_some() && (local_possessing || creature.owner_id == viewer))
+            .then_some(id)
     })
 }
 
@@ -505,7 +509,7 @@ fn hand_after_drop<T>(object: T, dropped: bool) -> Option<T> {
 /// существо (`CreatureViewControl`).
 #[derive(Debug, Clone)]
 enum HandItem {
-    Object(WorldObject),
+    Object(HandObject),
     Creature(WorldCreatureId),
 }
 
@@ -701,6 +705,8 @@ struct App {
     static_lights: LightField,
     /// Снимок статики + сущностей для запекания в статичную геометрию.
     baked_lights: LightField,
+    static_relight: StaticRelight,
+    cursor_light_in_scene: bool,
     /// Время анимаций (секунды от запуска) для Anim-мешей.
     anim_time: f32,
     /// Порт `DungeonHeartConstruction` — видимость плага, шагов и арок.
@@ -901,6 +907,8 @@ pub struct SceneBatch {
     pub(crate) center: [f32; 3],
     /// Выделенный/помеченный тайл: аддитивный `TAG_OVERLAY` (TFACTOR).
     pub(crate) tagged: bool,
+    /// Java model hover uses the flash tint, not the blue terrain tag.
+    pub(crate) model_highlight: bool,
     /// Готовая текстура (UnitFlower) — сцену не освещать.
     pub(crate) unlit: bool,
     /// Билборд поверх мира: `D3DRS_ZENABLE = FALSE` (UnitFlower).
@@ -956,6 +964,7 @@ struct SceneGroup {
     /// Выделенный/помеченный тайл: к освещённому цвету добавляется
     /// `TAG_BASE`, а в рендере — аддитивный `TAG_OVERLAY`.
     tagged: bool,
+    model_highlight: bool,
     /// Геометрия со своей готовой текстурой (UnitFlower) — сцену не освещать.
     unlit: bool,
     /// Билборд поверх мира (UnitFlower): `setDepthTest(false)` в Java.
@@ -982,6 +991,7 @@ fn scene_group(
         alpha_additive,
         double_sided,
         tagged,
+        model_highlight: false,
         unlit,
         no_depth_test,
         deform,
@@ -1112,10 +1122,9 @@ fn terrain_ambient(
 // каждый кадр идут в dynamic-набор с `getEffectiveIntensity`/
 // `updatePresentation`. PULSE-флаги thing-света (существа, объекты) пока
 // не читают модулятор.
-// Движущиеся источники (существа/объекты и курсорный свет,
-// `App::update_cursor_light`) освещают только dynamic-вершины, а не
-// закэшированный террейн; claim scan (цвет по воспринятому тайлу),
-// ambient-карта тумана, эффекты и снаряды пока не перенесены.
+// Движущиеся источники меняют цвета затронутых клеток закэшированного
+// террейна (без повторной сборки мешей). Отдельный вклад во ambient-карту
+// тумана и свет эффектов/снарядов остаётся вне этого пути.
 // ---------------------------------------------------------------------------
 
 /// `LightConstants.MAX_LIGHT_RADIUS_TILES`.
@@ -1195,7 +1204,7 @@ const LIGHT_FLAG_TORCH: u16 = 8;
 /// Один источник света. Позиция — jME-координаты (Y вверх), цвет уже
 /// поделён на 255 (over-bright каналы могут быть > 1), интенсивность —
 /// эффективная (у статики без мерцания).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct LightSource {
     position: [f32; 3],
     color: [f32; 3],
@@ -1598,6 +1607,65 @@ impl LightField {
     }
 }
 
+/// Resolves moving light on the static mesh without rebuilding geometry.
+#[derive(Default)]
+struct StaticRelight {
+    cells: HashMap<(i32, i32), Vec<(usize, bool)>>,
+    previous: LightField,
+}
+
+impl StaticRelight {
+    fn new(scene: &Scene) -> Self {
+        let mut result = Self::default();
+        for batch in &scene.batches {
+            if batch.unlit || batch.alpha_additive {
+                continue;
+            }
+            for (index, v) in scene.vertices.iter().enumerate().skip(batch.start).take(batch.count) {
+                result.cells.entry((v.x.floor() as i32, v.z.floor() as i32))
+                    .or_default().push((index, batch.tagged));
+            }
+        }
+        result
+    }
+
+    fn update(
+        &mut self,
+        scene: &mut Scene,
+        ambient: &AmbientGrid,
+        base: &LightField,
+        dynamic: LightField,
+    ) -> Option<std::ops::Range<usize>> {
+        let old_wide = self.previous.wide.iter().map(|&i| self.previous.sources[i]);
+        let new_wide = dynamic.wide.iter().map(|&i| dynamic.sources[i]);
+        let wide_changed = !old_wide.eq(new_wide);
+        let fields = [base, &dynamic];
+        let mut start = usize::MAX;
+        let mut end = 0;
+        for (cell, indices) in &self.cells {
+            let old = self.previous.grid.get(cell).into_iter().flatten().map(|&i| self.previous.sources[i]);
+            let new = dynamic.grid.get(cell).into_iter().flatten().map(|&i| dynamic.sources[i]);
+            if !wide_changed && old.eq(new) {
+                continue;
+            }
+            for &(index, tagged) in indices {
+                let vertex = &mut scene.vertices[index];
+                let old = vertex.color;
+                apply_lighting_slice(std::slice::from_mut(vertex), &fields, ambient);
+                if tagged {
+                    vertex.color = tag_color_with(vertex.color, TAG_TINT.base);
+                }
+                if old != vertex.color {
+                    start = start.min(index);
+                    end = end.max(index + 1);
+                }
+            }
+        }
+        self.previous = dynamic;
+        (start < end).then_some(start..end)
+    }
+}
+
 /// Ambient-карта тайлов (порт `SceneLights.initAmbientMap`): цвет
 /// `getVertexAmbient`, билинейная выборка в мировых координатах, как
 /// `textureLod(AmbientMap, (worldPos.xz + 0.5) / size)`.
@@ -1976,16 +2044,24 @@ fn tile_light_visible(world: &ok_game::World, x: u16, y: u16) -> bool {
     world.is_explored(x, y) || world.is_perceived(x, y)
 }
 
+const CLAIM_SCAN_LIGHT_INTENSITY: f32 = 0.4;
+const CLAIM_SCAN_LIGHT_RGB_IDS: [i32; 3] = [236, 237, 238];
+
+fn claim_scan_light_color(rgb: [i32; 3], gamma: bool) -> [f32; 3] {
+    let scale = if gamma { CLAIM_SCAN_LIGHT_INTENSITY } else { 1.0 };
+    [rgb[0] as f32, (rgb[1] as f32 * scale).round(), (rgb[2] as f32 * scale).round()]
+        .map(|channel| channel / 255.0)
+}
+
 /// Источники, не зависящие от сущностей: terrain/slab/torch/portal.
-fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSource> {
+fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile, gamma: bool) -> Vec<LightSource> {
     let mut sources = Vec::new();
     let room_by_coord = room_coordinate_index(world);
 
     // handleTerrainLight: TERRAIN_LIGHT у обычных тайлов и у интерьера
     // комнат (кроме Сердца Подземелья). Тайловые источники неисследованного
     // и невоспринятого тайла не подставляются вовсе (`SceneLights.hiddenByFog`,
-    // 251-256). Claim scan (цвет по воспринятому тайлу) и ambient-карта
-    // тумана в fixed-function пути пока не перенесены (TODO).
+    // 251-256). Воспринятые тайлы отдельно выбирают цвет Claim Scan.
     for tile in &world.tiles {
         let Some(terrain) = kwd
             .terrain_tiles
@@ -1997,8 +2073,18 @@ fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
         if !tile_light_visible(world, tile.x, tile.y) {
             continue;
         }
-        let is_room = terrain.has_flag(terrain_flag::ROOM);
-        let mut intensity = TERRAIN_LIGHT_INTENSITY;
+        let perceived = !world.is_explored(tile.x, tile.y) && world.is_perceived(tile.x, tile.y);
+        let is_room = !perceived && terrain.has_flag(terrain_flag::ROOM);
+        let terrain = if perceived && !terrain.has_flag(terrain_flag::REVEAL_THROUGH_FOG_OF_WAR) {
+            let Some(placeholder) = kwd.terrain_tiles.as_ref()
+                .and_then(|terrains| terrains.get(&ok_game::world::fog::CLAIM_SCAN_TERRAIN_ID)) else { continue };
+            placeholder
+        } else {
+            terrain
+        };
+        let claim_scan = terrain.terrain_id == ok_game::world::fog::CLAIM_SCAN_TERRAIN_ID
+            || (perceived && terrain.gold_value == 0);
+        let mut intensity = if claim_scan { CLAIM_SCAN_LIGHT_INTENSITY } else { TERRAIN_LIGHT_INTENSITY };
         if is_room {
             if !ROOM_LIGHTING_ENABLED {
                 continue;
@@ -2025,7 +2111,11 @@ fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile) -> Vec<LightSour
         }
         sources.push(LightSource {
             position: [tile.x as f32, terrain.light_height, tile.y as f32],
-            color: terrain_light_color(terrain),
+            color: if claim_scan {
+                claim_scan_light_color(CLAIM_SCAN_LIGHT_RGB_IDS.map(|id| world.level_variable(id)), gamma)
+            } else {
+                terrain_light_color(terrain)
+            },
             intensity,
             radius: TERRAIN_LIGHT_RADIUS_TILES,
             flags,
@@ -2535,14 +2625,14 @@ fn apply_lighting_slice(
 /// цвету вершины (канал клампится). Делается после `apply_lighting`, чтобы
 /// не зависеть от источников. `TAG_OVERLAY` добавляет D3D9-стадия TFACTOR.
 fn add_tag_base(vertices: &mut [Vertex], batches: &[SceneBatch]) {
-    let base = TAG_TINT.base;
-    let base_r = (base >> 16) & 0xff;
-    let base_g = (base >> 8) & 0xff;
-    let base_b = base & 0xff;
     for batch in batches {
-        if !batch.tagged || batch.count == 0 {
+        if !(batch.tagged || batch.model_highlight) || batch.count == 0 {
             continue;
         }
+        let base = if batch.model_highlight { ok_game::tile_selection::FLASH_BASE } else { TAG_TINT.base };
+        let base_r = (base >> 16) & 0xff;
+        let base_g = (base >> 8) & 0xff;
+        let base_b = base & 0xff;
         let start = batch.start.min(vertices.len());
         let end = (batch.start + batch.count).min(vertices.len());
         for vertex in &mut vertices[start..end] {
@@ -2654,6 +2744,19 @@ impl AnimatedTexture {
     }
 }
 
+fn trap_mesh_frame(resource: &ok_assets::kwd::art::ArtResource, age: f64, blueprint: bool) -> Option<f32> {
+    let ArtResourceData::AnimatingMesh { frames, fps, .. } = resource.data else { return None };
+    if frames == 0 || fps == 0 || blueprint {
+        return Some(0.0);
+    }
+    let phase = age.max(0.0) * f64::from(fps);
+    Some(if resource.flags & art_resource_flag::DOESNT_LOOP != 0 {
+        phase.min(f64::from(frames - 1)) as f32
+    } else {
+        phase.rem_euclid(f64::from(frames)) as f32
+    })
+}
+
 /// Текстура группы меша с учётом варианта тайла.
 ///
 /// Выбранная альтернатива должна быть в кеше EngineTextures; иначе остаётся
@@ -2710,40 +2813,67 @@ fn append_mesh(
     variant: TextureVariant,
     animation: Option<AnimatedTexture>,
 ) {
+    append_mesh_material(groups, index_by_key, mesh, rotation, translation, fallback_color,
+        textures, tagged, deform, variant, animation, false, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_mesh_material(
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
+    mesh: &MeshData,
+    rotation: f32,
+    translation: [f32; 3],
+    fallback_color: u32,
+    textures: Option<&TextureCache>,
+    tagged: bool,
+    deform: DeformKind,
+    variant: TextureVariant,
+    animation: Option<AnimatedTexture>,
+    blueprint: bool,
+    model_highlight: bool,
+) {
     let (sin_a, cos_a) = rotation.sin_cos();
     for group in &mesh.groups {
         // Текстура группы должна быть в кеше EngineTextures.
-        let tex_name = group_texture(group, variant, textures, animation);
+        let tex_name = if blueprint { None } else { group_texture(group, variant, textures, animation) };
+        let alpha_blend = blueprint || group.alpha_blend;
+        let alpha_additive = !blueprint && group.alpha_additive;
+        // EntityViewControl.setBlueprint: untextured blue, alpha 0.4.
         // Текстурные тайлы: белый diffuse (MODULATE затемнил бы текстуру);
         // освещение и tag-тинт считаются позже в apply_lighting/add_tag_base.
-        let color = if tex_name.is_some() {
+        let color = if blueprint {
+            argb(0, 0, 204, 102)
+        } else if tex_name.is_some() {
             argb(255, 255, 255, 255)
         } else {
             fallback_color
         };
         let key = (
             tex_name.clone().unwrap_or_default(),
-            group.alpha_blend,
-            group.alpha_additive,
+            alpha_blend,
+            alpha_additive,
             group.double_sided,
             tagged,
+            model_highlight,
             false,
-            false,
-            false,
+            blueprint,
             false,
             deform,
         );
         let group_idx = *index_by_key.entry(key).or_insert_with(|| {
-            groups.push(scene_group(
+            let mut group = scene_group(
                 tex_name,
-                group.alpha_blend,
-                group.alpha_additive,
+                alpha_blend,
+                alpha_additive,
                 group.double_sided,
                 tagged,
-                false,
+                blueprint,
                 false,
                 deform,
-            ));
+            );
+            group.model_highlight = model_highlight;
+            groups.push(group);
             groups.len() - 1
         });
         let verts = &mut groups[group_idx].vertices;
@@ -3138,13 +3268,15 @@ fn append_creature_flowers(
     world: &ok_game::World,
     textures: &TextureCache,
     camera_eye: [f32; 3],
+    views: &CreatureViews,
+    anim_time: f32,
 ) {
     // Вселённое существо скрыто из вида (`setHiddenEntity` у Java):
     // ни модели, ни цветка у него не рисуем.
     let local_possessing = world
         .keeper(LOCAL_PLAYER)
         .is_some_and(|keeper| keeper.is_possession());
-    for (_id, creature) in world.visible_creatures() {
+    for (id, creature) in world.visible_creatures() {
         if creature.hand_carried() {
             continue;
         }
@@ -3165,6 +3297,7 @@ fn append_creature_flowers(
         // выбрано или ранено.
         if !creature_view::flower_visible(selected, damaged, impaired)
             && creature.player_objective().is_none()
+            && !views.scripted_flower_visible(id, anim_time)
         {
             continue;
         }
@@ -4217,7 +4350,7 @@ fn build_scene(
                 } else {
                     object.rotation
                 };
-                append_mesh(
+                append_mesh_material(
                     &mut groups,
                     &mut index_by_key,
                     mesh,
@@ -4225,10 +4358,12 @@ fn build_scene(
                     object.position,
                     argb(owner[0], owner[1], owner[2], 255),
                     textures,
-                    highlighted,
+                    false,
                     DeformKind::None,
                     TextureVariant::Default,
                     texture_animation,
+                    false,
+                    highlighted,
                 );
             }
         }
@@ -4256,7 +4391,7 @@ fn build_scene(
                 let Some(definition) = doors.get(&door.door_id) else {
                     continue;
                 };
-                if !build_dynamic {
+                if !build_dynamic || !world.is_visible(door.point.0, door.point.1) {
                     continue;
                 }
                 let is_barricade = definition.flags & door_flag::IS_BARRICADE != 0;
@@ -4317,29 +4452,44 @@ fn build_scene(
                 };
                 let owner = player_color(door.owner_id);
                 let (x, y) = door.point;
-                append_mesh(
+                let translation = [f32::from(x), FLOOR_HEIGHT, f32::from(y)];
+                let fallback = argb(owner[0], owner[1], owner[2], 255);
+                append_mesh_material(
                     &mut groups,
                     &mut index_by_key,
                     mesh,
                     door.rotation(),
-                    [f32::from(x), FLOOR_HEIGHT, f32::from(y)],
-                    argb(owner[0], owner[1], owner[2], 255),
+                    translation,
+                    fallback,
                     textures,
                     false,
                     DeformKind::None,
                     TextureVariant::Default,
                     texture_animation,
+                    view.blueprint,
+                    !view.blueprint && hovered == Some(HoverTarget::Door(id)),
                 );
+                if view.locked && !is_barricade && !view.blueprint {
+                    let lock_resource = kwd.objects.as_ref()
+                        .and_then(|objects| objects.get(&definition.key_object_id))
+                        .and_then(|object| object.mesh_resource.as_ref());
+                    if let Some(lock) = lock_resource.and_then(|resource| meshes.get(&resource.name)) {
+                        // Java attaches an unhighlighted lock as a child of the door root.
+                        append_mesh(&mut groups, &mut index_by_key, lock, door.rotation(),
+                            translation, fallback, textures, false, DeformKind::None,
+                            TextureVariant::Default, None);
+                    }
+                }
                 if animated {
                     has_animations = true;
                 }
             }
         }
-        if let Some(traps) = &kwd.traps {
-            for trap in world.traps() {
+        // Traps may disappear or be revealed without rebuilding the terrain.
+        if let Some(traps) = kwd.traps.as_ref().filter(|_| build_dynamic) {
+            for (index, trap) in world.traps().iter().enumerate() {
                 let Some((x, y)) = trap.point else { continue };
-                // `TrapViewState.isShownTo(ownerId, localPlayer)`.
-                if trap.owner_id != LOCAL_PLAYER && (trap.blueprint || trap.hidden) {
+                if !trap.is_shown_to(LOCAL_PLAYER) || !world.is_visible(x, y) {
                     continue;
                 }
                 let Some(resource) = traps
@@ -4351,19 +4501,18 @@ fn build_scene(
                 if resource.name.is_empty() {
                     continue;
                 }
-                let texture_animation = AnimatedTexture::new(resource, anim_time);
-                let animated = texture_animation.is_some();
-                if (animated && !build_dynamic) || (!animated && !build_static) {
-                    continue;
-                }
-                let Some(mesh) = meshes.get(&resource.name) else {
+                let texture_animation = (!trap.blueprint).then(|| AnimatedTexture::new(resource, anim_time)).flatten();
+                let frame = trap_mesh_frame(resource, world.logic_time() - trap.built_at, trap.blueprint);
+                let animated = texture_animation.is_some() || (frame.is_some() && !trap.blueprint);
+                let frame_mesh = frame.and_then(|frame| meshes.get_frame(&resource.name, frame));
+                let Some(mesh) = frame_mesh.as_ref().or_else(|| meshes.get(&resource.name)) else {
                     if missing_trap_models.insert(resource.name.clone()) {
                         log::warn!("ловушка: нет меша {}", resource.name);
                     }
                     continue;
                 };
                 let owner = player_color(trap.owner_id);
-                append_mesh(
+                append_mesh_material(
                     &mut groups,
                     &mut index_by_key,
                     mesh,
@@ -4375,6 +4524,8 @@ fn build_scene(
                     DeformKind::None,
                     TextureVariant::Default,
                     texture_animation,
+                    trap.blueprint,
+                    !trap.blueprint && hovered == Some(HoverTarget::Trap(index)),
                 );
                 if animated {
                     has_animations = true;
@@ -4477,7 +4628,7 @@ fn build_scene(
                     // `onHoverStart`: подсветка наведённого существа
                     // (`setModelHighlight(COLOR_FLASH)`).
                     let highlighted = hovered == Some(HoverTarget::Creature(id));
-                    append_mesh(
+                    append_mesh_material(
                         &mut groups,
                         &mut index_by_key,
                         &mesh,
@@ -4485,10 +4636,12 @@ fn build_scene(
                         creature.position(),
                         argb(255, 255, 255, 255),
                         textures,
-                        highlighted,
+                        false,
                         DeformKind::None,
                         TextureVariant::Default,
                         texture_animation,
+                        false,
+                        highlighted,
                     );
                 }
             }
@@ -4502,6 +4655,8 @@ fn build_scene(
                 world,
                 textures,
                 camera_eye,
+                creature_views,
+                anim_time,
             );
         }
         // R26: частицы эффектов — билборды и меши с вершинным цветом.
@@ -4675,6 +4830,7 @@ fn build_scene(
             double_sided: group.double_sided,
             center,
             tagged: group.tagged,
+            model_highlight: group.model_highlight,
             unlit: group.unlit,
             no_depth_test: group.no_depth_test,
         });
@@ -4796,7 +4952,7 @@ pub(crate) fn build_frontend_scene(
             *channel = (*channel).max(minimum);
         }
     }
-    let static_sources = collect_static_lights(world, kwd);
+    let static_sources = collect_static_lights(world, kwd, crate::menu::DisplaySettings::default().gamma);
     let static_lights = LightField::new(static_sources.clone());
     let mut baked_sources = static_sources;
     let mut light_state = LightState::default();
@@ -4910,6 +5066,7 @@ fn push_scene_groups(scene: &mut Scene, groups: Vec<SceneGroup>) {
             double_sided: group.double_sided,
             center,
             tagged: group.tagged,
+            model_highlight: group.model_highlight,
             unlit: group.unlit,
             no_depth_test: group.no_depth_test,
         });
@@ -6619,7 +6776,7 @@ impl App {
         // куча золота на тайле (0, 0), нейтральная, затем в руку.
         let pile = world.hand_gold_object(taken, max_gold);
         let max = self.hand_max();
-        self.hand.push(HandItem::Object(pile), max);
+        self.hand.push(HandItem::Object(pile.into()), max);
     }
 
     /// Команды открытой полной карты: растр и оверлей из мира.
@@ -6982,17 +7139,9 @@ impl App {
                 // R1: ambient и источники света пересобираются вместе со
                 // статикой (террейн мог измениться).
                 self.ambient = AmbientGrid::from_world(world, &self.kwd);
-                let static_sources = collect_static_lights(world, &self.kwd);
+                let static_sources = collect_static_lights(world, &self.kwd, self.menu_settings.display.gamma);
                 self.static_lights = LightField::new(static_sources.clone());
-                let mut baked_sources = static_sources;
-                let cheap_lighting = self.light_state.cheap_lighting;
-                baked_sources.extend(collect_entity_lights(
-                    world,
-                    &self.kwd,
-                    &mut self.light_state,
-                    cheap_lighting,
-                ));
-                self.baked_lights = LightField::new(baked_sources);
+                self.baked_lights = LightField::new(static_sources);
                 // U22/R27: поле деформации пересобирается вместе со статикой.
                 self.deformer = Some(build_deformer(world, &self.kwd));
                 self.ceiling_batches = if self.ceiling_visible {
@@ -7027,6 +7176,7 @@ impl App {
                 );
                 self.prof_static += static_started.elapsed().as_secs_f64();
                 self.prof_static_verts = static_scene.vertices.len();
+                self.static_relight = StaticRelight::new(&static_scene);
                 self.static_scene = Some(static_scene);
                 self.static_phase = phase;
             }
@@ -7047,11 +7197,15 @@ impl App {
                 &self.light_state,
                 &torches,
             ));
-            dynamic_sources.extend(self.update_cursor_light());
+            let cursor_light = self.update_cursor_light();
+            self.cursor_light_in_scene = cursor_light.is_some();
+            dynamic_sources.extend(cursor_light);
             let dynamic_lights = LightField::new(dynamic_sources);
             let dynamic_started = Instant::now();
             // `interactiveControl` этого кадра: наведение (подсветка модели).
-            let hovered = self.hovered_entity();
+            let hovered = self.hovered_entity().filter(|&target| {
+                self.target_is_pickable(target) || self.target_is_interactable(target)
+            });
             let dynamic = build_scene(
                 world,
                 &self.kwd,
@@ -7100,6 +7254,8 @@ impl App {
                 })
             };
             scene.vertices.truncate(static_vertices);
+            let recolored = self.static_relight.update(&mut scene, &self.ambient,
+                &self.static_lights, dynamic_lights);
             scene.batches.retain(|batch| batch.start < static_vertices);
             for mut batch in dynamic.batches {
                 batch.start += static_vertices;
@@ -7120,6 +7276,9 @@ impl App {
                     r.invalidate_scene();
                 } else {
                     r.invalidate_dynamic();
+                    if let Some(range) = recolored {
+                        r.invalidate_static_colors(range);
+                    }
                 }
             }
         }
@@ -7142,6 +7301,18 @@ impl App {
             .is_some_and(|world| possessed_creature(world).is_some());
         for event in events {
             match event {
+                TriggerEvent::ShowHealthFlower { player_id, creature_id, value, .. } => {
+                    if player_id == LOCAL_PLAYER && self.world.as_ref().is_some_and(|world| {
+                        world.visible_creatures().any(|(id, creature)| {
+                            id == creature_id && creature.health.is_some()
+                        })
+                    }) {
+                        self.creature_views.show_scripted_flower(
+                            creature_id, self.anim_time, value as i32,
+                        );
+                    }
+                }
+
                 TriggerEvent::MakeObjective {
                     target_id,
                     creature_id,
@@ -7291,7 +7462,7 @@ impl App {
                         self.cinematic_text = text;
                     }
                 }
-                // Остальное (союз, цветок здоровья) — мировая часть уже
+                // Остальное (например, союз) — мировая часть уже
                 // выполнена, рендер-действий у этих событий нет.
                 _ => {}
             }
@@ -8126,12 +8297,18 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. } => {
-                // Экран итога (`EndGameState.onKeyEvent`): после итога мир
-                // стоит, любая клавиша подтверждает и закрывает окно (итог
-                // уже записан в файл, меню покажет дебрифинг).
+                // EndGameState: Space returns to debriefing; Esc/left Ctrl
+                // dismiss the overlay and return control without undoing the result.
                 if self.end_game.is_some() {
-                    if event.state == ElementState::Pressed {
-                        event_loop.exit();
+                    if event.state == ElementState::Pressed && !event.repeat {
+                        match end_game_key(event.physical_key) {
+                            Some(EndGameAction::Debriefing) => event_loop.exit(),
+                            Some(EndGameAction::Resume) => {
+                                self.end_game = None;
+                                self.pressed.clear();
+                            }
+                            None => {}
+                        }
                     }
                     return;
                 }
@@ -8412,13 +8589,8 @@ impl ApplicationHandler for App {
                     audio.set_paused(!focused);
                 }
             }
+            WindowEvent::MouseInput { .. } if self.end_game.is_some() => {}
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
-                if self.end_game.is_some() {
-                    if state == ElementState::Pressed {
-                        event_loop.exit();
-                    }
-                    return;
-                }
                 if self.fullscreen_map.is_open() {
                     if state == ElementState::Released {
                         self.fullscreen_map_click(true);
@@ -8490,9 +8662,21 @@ impl ApplicationHandler for App {
     }
 }
 
-/// Экран итога игры (`EndGameState`): широкий экран с текстом 2901
-/// (`setGeneralText` в субтитре `speechText`) и затемнением; `SPACE`
-/// (здесь любая клавиша/клик) закрывает окно с записанным итогом.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndGameAction {
+    Debriefing,
+    Resume,
+}
+
+fn end_game_key(key: PhysicalKey) -> Option<EndGameAction> {
+    match key {
+        PhysicalKey::Code(KeyCode::Space) => Some(EndGameAction::Debriefing),
+        PhysicalKey::Code(KeyCode::Escape | KeyCode::ControlLeft) => Some(EndGameAction::Resume),
+        _ => None,
+    }
+}
+
+/// Экран итога игры (`EndGameState`): текст уровня и подсказка клавиш.
 fn end_game_commands(result: GameResult, text: &str, width: f32, height: f32) -> Vec<ok_ui::DrawCommand> {
     let (title, color) = match result {
         GameResult::Won => ("Победа", 0xffff_d377),
@@ -8508,7 +8692,7 @@ fn end_game_commands(result: GameResult, text: &str, width: f32, height: f32) ->
     commands.push(ok_ui::DrawCommand {
         rect: [0.0, height * 0.35, width, 100.0],
         kind: ok_ui::DrawKind::Text {
-            text: format!("{title}\n[Enter]"),
+            text: format!("{title}\n[Space] Итоги   [Esc] Остаться"),
             font: "Ingame28".into(), size: 28, color,
             halign: ok_ui::HAlign::Center,
             valign: ok_ui::VAlign::Center,
@@ -8536,16 +8720,20 @@ struct ResultPublication {
     path: Option<std::path::PathBuf>,
     outcome: Option<&'static str>,
     published: bool,
+    elapsed_seconds: i32,
 }
 
 impl ResultPublication {
-    fn observe(&mut self, result: GameResult) {
+    fn observe(&mut self, result: GameResult, game_time: f64) {
         let text = match result {
             GameResult::Won => "won",
             GameResult::Lost => "lost",
             GameResult::None => return,
         };
-        self.outcome.get_or_insert(text);
+        if self.outcome.is_none() {
+            self.outcome = Some(text);
+            self.elapsed_seconds = game_time.round().max(0.0) as i32;
+        }
     }
 
     fn unpublished_exit_code(&self) -> Option<u8> {
@@ -8564,7 +8752,7 @@ impl ResultPublication {
             return Ok(());
         }
         if let (Some(path), Some(outcome)) = (&self.path, self.outcome) {
-            crate::launch::publish(path, outcome)?;
+            crate::launch::publish(path, &format!("{outcome}\nseconds={}\n", self.elapsed_seconds))?;
             self.published = true;
         }
         Ok(())
@@ -8641,6 +8829,9 @@ impl App {
     /// `None` = света в кадре нет (`enabled = false`): не на карте, на GUI,
     /// в режиме ROOM или луч не пересекает плоскость света.
     fn update_cursor_light(&self) -> Option<LightSource> {
+        if self.end_game.is_some() || self.hud_state.options_visible || self.fullscreen_map.is_open() {
+            return None;
+        }
         let world = self.world.as_ref()?;
         let (origin, direction) = self.pointer_ray()?;
         // `isOnGui`: курсор над кнопкой HUD (`isCursorOnGUI`).
@@ -8810,7 +9001,7 @@ impl App {
 
         for (index, trap) in world.traps().iter().enumerate() {
             let Some((x, y)) = trap.point else { continue };
-            if trap.removed || !world.is_visible(x, y) {
+            if !trap.is_shown_to(LOCAL_PLAYER) || !world.is_visible(x, y) {
                 continue;
             }
             let center = [f32::from(x), FLOOR_HEIGHT + 0.15, f32::from(y)];
@@ -8822,19 +9013,19 @@ impl App {
             }
         }
 
-        let mut hit = best.map(|(_, target)| target);
-
-        // `PlayerInteractionState:535-540`: если луч попал не в существо,
-        // жертва пыток на тайле устройства имеет приоритет.
-        if !matches!(hit, Some(HoverTarget::Creature(_))) {
-            if let Some(point) = hit.and_then(|target| hover_target_tile(world, target)) {
-                if let Some(victim) = self.torture_victim_on(point) {
-                    hit = Some(HoverTarget::Creature(victim));
-                }
-            }
-        }
-
-        hit
+        let hit = best.map(|(_, target)| target);
+        let device_tile = hit.and_then(|target| match target {
+            HoverTarget::Object(_) => hover_target_tile(world, target),
+            _ => None,
+        });
+        // Java first resolves a direct hit on the wheel; then also accepts
+        // the pointed tile when the ray missed the suspended victim/model.
+        let pointed_tile = self.pointed_tile().filter(|&point| {
+            map_point(world, point).is_some_and(|(x, y)| world.is_visible(x, y))
+        });
+        resolve_torture_hover(hit, device_tile, pointed_tile, |point| {
+            self.torture_victim_on(point).map(HoverTarget::Creature)
+        })
     }
 
     /// Приоритет жертвы пыток: если под курсором устройство, а на том же
@@ -9268,7 +9459,7 @@ impl App {
     }
 
     /// Сброс предмета. Возвращает `false`, если мир его не принял.
-    fn drop_hand_object(&mut self, object: &WorldObject) -> bool {
+    fn drop_hand_object(&mut self, object: &HandObject) -> bool {
         // U8: точная точка попадания (см. `drop_hand_creature`).
         let Some(pick) = self.pointed_pick() else {
             return false;
@@ -9287,12 +9478,18 @@ impl App {
         // `EntityViewControl:157-159` возвращает null. Поэтому для не-золота
         // `DROP_THING` не проигрываем.
         let is_gold = object.loose_gold.is_some();
+        let target = match self.hovered_entity() {
+            Some(HoverTarget::Creature(id)) => Some(id),
+            _ => None,
+        };
         let Some(world) = &mut self.world else {
             return false;
         };
         // D1: `drop` забирает предмет; на `false` мир его не принял.
         // Клонируем, чтобы исходный предмет можно было вернуть в руку.
-        let dropped = world.drop_hand_object_at_for_player(object.clone(), point, LOCAL_PLAYER);
+        let dropped = world.drop_hand_object_at_position_for_player(
+            &self.kwd, object.clone(), point, pick.position, target, LOCAL_PLAYER,
+        );
         if !dropped {
             return false;
         }
@@ -9413,56 +9610,37 @@ impl App {
         }
     }
 
-    /// Порт `PlayerInteractionState.onLeftMouseButtonReleased` по текущему
-    /// режиму (`InteractionState.type`): ROOM строит, SELL продаёт,
-    /// остальные режимы пока только выделяют тайлы.
-    fn apply_interaction_on_release(&mut self, order: TileSelection) {
-        match self.interaction_kind {
-            InteractionKind::Room => {
-                // `PlayerInteractionState:795-798`: в режиме ROOM драг по
-                // неисследованному стартовому тайлу ещё выделяет, а не строит.
-                let highlightable = self.world.as_ref().is_some_and(|world| {
-                    world.is_highlightable(order.tiles.min.0 as u16, order.tiles.min.1 as u16)
-                });
-                if highlightable {
-                    if let Some(simulation) = &mut self.simulation {
-                        simulation.queue_tile_selection(order);
-                    }
-                    return;
-                }
-                let room_id = u8::try_from(self.interaction_item).unwrap_or(0);
-                if room_id != 0
-                    && self.placement_valid(InteractionTarget::Rect(order.tiles))
-                {
-                    if let Some(simulation) = &mut self.simulation {
-                        simulation.queue_room_build(
-                            (order.tiles.min.0, order.tiles.min.1),
-                            (order.tiles.max.0, order.tiles.max.1),
-                            room_id,
-                            order.player_id,
-                        );
-                    }
-                }
-            }
-            InteractionKind::Sell => {
-                if let Some(simulation) = &mut self.simulation {
-                    simulation.queue_room_sell(
-                        (order.tiles.min.0, order.tiles.min.1),
-                        (order.tiles.max.0, order.tiles.max.1),
-                        order.player_id,
-                    );
-                }
-            }
-            // `Type.NONE`: обычное выделение тайлов.
-            InteractionKind::None => {
+    /// Apply the release action; only an actual tag order creates fog tags.
+    fn apply_interaction_on_release(&mut self, target: InteractionTarget, order: TileSelection) {
+        let Some(world) = self.world.as_ref() else { return };
+        let modes = InteractionModes::with_state(InteractionState::new(
+            self.interaction_kind,
+            self.interaction_item,
+        ));
+        match modes.release_action(world, &self.kwd, order.player_id, target) {
+            ReleaseAction::Tag => {
                 if let Some(simulation) = &mut self.simulation {
                     simulation.queue_tile_selection(order);
                 }
+                let changed = self.pending_tagged.mark(order.tiles.points(), order.select, |p| {
+                    world.is_visible_at(p)
+                });
+                if !changed.is_empty() {
+                    self.static_scene = None;
+                    self.scene = None;
+                }
             }
-            // Java на отпускании в прочих режимах (заклинание, дверь,
-            // ловушка, предмет в руке) ничего не делает: рамка только
-            // рисуется.
-            _ => {}
+            ReleaseAction::Build { start, end, room_id } => {
+                if let Some(simulation) = &mut self.simulation {
+                    simulation.queue_room_build(start, end, room_id, order.player_id);
+                }
+            }
+            ReleaseAction::Sell { start, end } => {
+                if let Some(simulation) = &mut self.simulation {
+                    simulation.queue_room_sell(start, end, order.player_id);
+                }
+            }
+            ReleaseAction::None => {}
         }
     }
 
@@ -9487,38 +9665,12 @@ impl App {
             }
             ElementState::Released => {
                 self.tagging = false;
-                // Java `onLeftMouseButtonReleased`: select/deselect по
-                // реальному старту, pending-метка тумана — тоже tagged.
-                let start_selected = map_point(world, point)
-                    .and_then(|(x, y)| world.tile(x, y))
-                    .is_some_and(|tile| tile.is_selected(LOCAL_PLAYER));
-                let start_pending =
-                    self.pending_tagged.is_pending_tagged(point, |p| world.is_visible_at(p));
-                let visibility: Vec<(TileIndex, bool)> = self
-                    .tag_drag
-                    .rect_to(point)
-                    .map(|rect| rect.points().map(|p| (p, world.is_visible_at(p))).collect())
-                    .unwrap_or_default();
-                if let Some(order) = self.tag_drag.release(
-                    point,
-                    LOCAL_PLAYER,
-                    |_| start_selected,
-                    |_| start_pending,
+                let Some(start) = self.tag_drag.start() else { return };
+                let target = InteractionTarget::drag(start, point);
+                if let Some(order) = release_drag_selection(
+                    &mut self.tag_drag, world, &self.pending_tagged, point, LOCAL_PLAYER,
                 ) {
-                    let select = order.select;
-                    let points: Vec<TileIndex> = order.tiles.points().collect();
-                    self.apply_interaction_on_release(order);
-                    // Java `markPendingTaggedTiles(getRectPoints(selectionArea), select)`:
-                    // неисследованные тайлы драга локально выглядят tagged.
-                    let visible: std::collections::HashMap<TileIndex, bool> =
-                        visibility.into_iter().collect();
-                    let changed = self.pending_tagged.mark(points, select, |p| {
-                        visible.get(&p).copied().unwrap_or(false)
-                    });
-                    if !changed.is_empty() {
-                        self.static_scene = None;
-                        self.scene = None;
-                    }
+                    self.apply_interaction_on_release(target, order);
                 }
             }
         }
@@ -9543,6 +9695,9 @@ impl App {
         let Some(world) = self.world.as_ref() else {
             return SelectionColor::from_valid(false);
         };
+        if self.interaction_kind == InteractionKind::Room && room_drag_tags(world, target) {
+            return SelectionColor::Blue;
+        }
         let modes = InteractionModes::with_state(InteractionState::new(
             self.interaction_kind,
             self.interaction_item,
@@ -9801,7 +9956,7 @@ impl App {
         self.anim_time += dt;
         // Пауза оригинала (`GameLoopManager.pause`): логика, руление и
         // анимационные системы стоят, рендер и камера продолжают.
-        let paused = self.hud_state.options_visible;
+        let paused = self.hud_state.options_visible || self.end_game.is_some();
         // Порт `DungeonHeartConstruction.processTick` (видимость плага,
         // шагов и арок, эффекты строительства).
         if !paused {
@@ -9839,6 +9994,8 @@ impl App {
         }
 
         let mut logic_advanced = false;
+        let mut first_result_time = None;
+        let waiting_for_result = self.result_publication.outcome.is_none();
         let mut tiles_changed = false;
         let mut dirty_tiles: Vec<(u16, u16)> = Vec::new();
         if let (Some(world), Some(simulation)) = (&mut self.world, &mut self.simulation) {
@@ -9852,6 +10009,11 @@ impl App {
             let views = &mut self.creature_views;
             simulation.advance_to(world, &self.kwd, elapsed, |_, world| {
                 logic_advanced = true;
+                if waiting_for_result && first_result_time.is_none()
+                    && world.game_result(LOCAL_PLAYER) != GameResult::None
+                {
+                    first_result_time = Some(world.game_time());
+                }
                 views.observe(world, &self.kwd);
             });
             if !paused {
@@ -10052,19 +10214,19 @@ impl App {
         }
 
         // Порт `GameController.endGame`: раз в кадр проверяем итог игры.
-        // Победа/поражение один раз записывают результат и открывают экран
-        // `EndGameState` (в порте — строка итога и выход по любой клавише),
-        // как в Java: игра замирает до подтверждения.
+        // Результат сохраняется независимо от того, оставлен ли открыт
+        // экран итога: Esc/левый Ctrl возвращают управление на карте.
         let game_result = self
             .world
             .as_ref()
-            .map(|world| world.game_result(LOCAL_PLAYER));
-        if let Some(result) = game_result {
-            if matches!(result, GameResult::Won | GameResult::Lost) && self.end_game.is_none() {
-                self.result_publication.observe(result);
+            .map(|world| (world.game_result(LOCAL_PLAYER),
+                first_result_time.unwrap_or_else(|| world.game_time())));
+        if let Some((result, game_time)) = game_result {
+            if matches!(result, GameResult::Won | GameResult::Lost) && self.result_publication.outcome.is_none() {
+                self.result_publication.observe(result, game_time);
                 self.end_game = Some(result);
             }
-            if self.end_game.is_some() && now >= self.next_result_retry {
+            if self.result_publication.outcome.is_some() && now >= self.next_result_retry {
                 self.next_result_retry = now + std::time::Duration::from_secs(1);
                 if let Err(error) = self.result_publication.flush() {
                     log::warn!("передача итога уровня в меню: {error}");
@@ -10072,9 +10234,10 @@ impl App {
             }
         }
         if let Some(result) = self.end_game {
-            // Мир стоит, пока игрок не подтвердит итог (любая клавиша/клик
-            // закрывает окно, `EndGameState.onKeyEvent`). Кадр всё равно
-            // рисуется: последняя сцена и строка итога поверх неё.
+            if self.cursor_light_in_scene {
+                self.rebuild_scene();
+            }
+            // Пока открыт экран, рисуем последний кадр и затемнение.
             if let Some(size) = self.window.as_ref().map(|window| window.inner_size()) {
                 let (width, height) = (size.width.max(1) as f32, size.height.max(1) as f32);
                 let mut commands = self.hud_commands().unwrap_or_default();
@@ -10126,7 +10289,9 @@ impl App {
             || self.hand.has_creature()
             || self.effects.particle_count() > 0
             || self.effects.effect_count() > 0
-            // Курсорный свет двигается с мышью и камерой каждый кадр.
+            // Active cursor light follows camera/mouse. On disable, rebuild
+            // once so the previous light footprint is erased even while paused.
+            || self.cursor_light_in_scene
             || self.update_cursor_light().is_some()
             || self
                 .scene
@@ -10364,6 +10529,20 @@ impl App {
     }
 }
 
+fn resolve_torture_hover(
+    hit: Option<HoverTarget>,
+    device_tile: Option<TileIndex>,
+    pointed_tile: Option<TileIndex>,
+    mut victim_at: impl FnMut(TileIndex) -> Option<HoverTarget>,
+) -> Option<HoverTarget> {
+    if matches!(hit, Some(HoverTarget::Creature(_))) {
+        return hit;
+    }
+    device_tile.and_then(&mut victim_at)
+        .or_else(|| pointed_tile.filter(|point| Some(*point) != device_tile).and_then(victim_at))
+        .or(hit)
+}
+
 fn map_point(world: &ok_game::World, (x, y): TileIndex) -> Option<(u16, u16)> {
     let (x, y) = (u16::try_from(x).ok()?, u16::try_from(y).ok()?);
     (x < world.width && y < world.height).then_some((x, y))
@@ -10580,6 +10759,8 @@ pub fn run(
         ambient: AmbientGrid::default(),
         static_lights: LightField::default(),
         baked_lights: LightField::default(),
+        static_relight: StaticRelight::default(),
+        cursor_light_in_scene: false,
         anim_time: 0.0,
         heart_construction: DungeonHeartConstruction::new(0.0, 30, 0, Vec::new()),
         effects,
@@ -10661,20 +10842,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn moving_light_recolors_static_mesh_and_removes_the_old_light() {
+        let ambient = AmbientGrid::default();
+        let base = LightField::default();
+        let mut scene = Scene {
+            vertices: [0.0, 10.0].map(|x| Vertex {
+                x, y: 0.0, z: 0.0, color: 0xff00_0000, u: 0.0, v: 0.0,
+            }).into(),
+            batches: vec![SceneBatch { count: 2, ..test_batch([0.0, 0.0, 0.0], false) }],
+            has_animations: false,
+            static_vertex_count: 2,
+        };
+        let light = |x| LightField::new(vec![LightSource {
+            position: [x, 0.0, 0.0], color: [1.0, 0.0, 0.0], intensity: 1.0,
+            radius: 1.0, flags: 0,
+        }]);
+        let mut relight = StaticRelight::new(&scene);
+        assert_eq!(relight.update(&mut scene, &ambient, &base, light(0.0)), Some(0..1));
+        assert_ne!(scene.vertices[0].color, 0xff00_0000);
+        assert_eq!(relight.update(&mut scene, &ambient, &base, light(0.0)), None);
+        assert_eq!(relight.update(&mut scene, &ambient, &base, light(10.0)), Some(0..2));
+        assert_eq!(scene.vertices[0].color, 0xff00_0000);
+        assert_ne!(scene.vertices[1].color, 0xff00_0000);
+        assert_eq!(relight.update(&mut scene, &ambient, &base, LightField::default()), Some(1..2));
+        assert_eq!(scene.vertices[1].color, 0xff00_0000);
+        assert_eq!(relight.update(&mut scene, &ambient, &base, LightField::default()), None);
+    }
+
+    #[test]
+    fn claim_scan_gamma_only_dims_green_and_blue_channels() {
+        assert_eq!(claim_scan_light_color([200, 80, 35], true), [200.0 / 255.0, 32.0 / 255.0, 14.0 / 255.0]);
+        assert_eq!(claim_scan_light_color([200, 80, 35], false), [200.0 / 255.0, 80.0 / 255.0, 35.0 / 255.0]);
+    }
+
+    #[test]
+    fn trap_mesh_respects_authored_rate_and_non_looping_or_blueprint_state() {
+        use ok_assets::kwd::art::ArtResource;
+        let mut resource = ArtResource {
+            name: "test".into(), flags: 0, type_raw: 0, r#type: None,
+            sometimes_one: 0, start_af: None, end_af: None, unknown_n: None,
+            data: ArtResourceData::AnimatingMesh { frames: 8, fps: 4, start_dist: 0, end_dist: 0 },
+        };
+        assert_eq!(trap_mesh_frame(&resource, 2.5, false), Some(2.0));
+        resource.flags |= art_resource_flag::DOESNT_LOOP;
+        assert_eq!(trap_mesh_frame(&resource, 2.5, false), Some(7.0));
+        assert_eq!(trap_mesh_frame(&resource, 2.5, true), Some(0.0));
+    }
+
+    #[test]
+    fn torture_hover_can_resolve_victim_when_no_model_is_hit() {
+        // Sentinel: the actual world lookup wraps the tortured creature ID.
+        let found = HoverTarget::Trap(7);
+        let lookup = |point| (point == (3, 4)).then_some(found);
+        assert_eq!(resolve_torture_hover(None, None, Some((3, 4)), lookup), Some(found));
+        assert_eq!(resolve_torture_hover(None, None, Some((4, 3)), lookup), None);
+        assert_eq!(resolve_torture_hover(None, Some((3, 4)), Some((4, 3)), lookup), Some(found));
+    }
+
+    #[test]
+    fn end_game_only_space_leaves_and_escape_or_left_ctrl_resume() {
+        let key = |key| end_game_key(PhysicalKey::Code(key));
+        assert_eq!(key(KeyCode::Space), Some(EndGameAction::Debriefing));
+        assert_eq!(key(KeyCode::Escape), Some(EndGameAction::Resume));
+        assert_eq!(key(KeyCode::ControlLeft), Some(EndGameAction::Resume));
+        assert_eq!(key(KeyCode::ControlRight), None);
+        assert_eq!(key(KeyCode::Enter), None);
+        assert_eq!(key(KeyCode::KeyX), None);
+    }
+
+    #[test]
     fn result_publication_retries_without_overwriting_attained_win() {
         let directory = std::env::temp_dir().join(format!("openkeeper-result-retry-{}", std::process::id()));
         let path = directory.join("result.txt");
         let mut result = ResultPublication { path: Some(path.clone()), ..ResultPublication::default() };
-        result.observe(GameResult::Won);
+        result.observe(GameResult::Won, 42.25);
         assert!(result.flush().is_err());
         assert!(!result.published);
-        result.observe(GameResult::Lost);
+        result.observe(GameResult::Lost, 72.25);
         assert_eq!(result.unpublished_exit_code(), Some(crate::launch::RESULT_WON_EXIT));
         std::fs::create_dir(&directory).unwrap();
         result.flush().unwrap();
         assert!(result.published);
         assert_eq!(result.unpublished_exit_code(), None);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "won");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "won\nseconds=42\n");
         std::fs::remove_file(&path).unwrap();
         result.flush().unwrap();
         assert!(!path.exists());
@@ -11142,6 +11392,7 @@ mod tests {
             double_sided: false,
             center,
             tagged: false,
+            model_highlight: false,
             unlit: false,
             no_depth_test: false,
         }

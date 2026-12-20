@@ -233,7 +233,7 @@ impl World {
             return;
         }
         // Арена учит только до своего предела.
-        if i32::from(creature.level) >= combat_pit_max_level && creature.combat_pit_fighter {
+        if i32::from(creature.level) >= combat_pit_max_level && creature.is_combat_pit_fighter() {
             return;
         }
 
@@ -809,7 +809,7 @@ mod tests {
             if parts[6] != "-" {
                 creature.attack_target = Some(WorldCreatureId(parts[6].parse().unwrap()));
             }
-            creature.combat_pit_fighter = parts[9] == "1";
+            creature.combat_pit_room = (parts[9] == "1").then_some(0);
             if parts.len() > 10 && parts[10] == "1" {
                 creature.navigation = Some(Route {
                     target: (0, 0),

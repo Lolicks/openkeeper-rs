@@ -177,7 +177,13 @@ fn fixture(fields: &[&str]) -> KwdFile {
                 (ROCK, terrain_flag::SOLID),
                 (JAIL, terrain_flag::ROOM | terrain_flag::OWNABLE),
             ]
-            .map(|(terrain_id, flags)| (terrain_id, Terrain { terrain_id, flags, ..Terrain::default() }))
+            // The Java PrisonParityTest map proxy rejects every terrain
+            // job (including isClaimableWall). A zero/default max-health
+            // terrain would make the Rust startup scanner reinforce rock.
+            .map(|(terrain_id, flags)| (
+                terrain_id,
+                Terrain { terrain_id, flags, max_health_type_terrain_id: terrain_id, ..Terrain::default() },
+            ))
             .into(),
         ),
         rooms: Some([(11, prison.clone())].into()),
@@ -264,6 +270,7 @@ fn describe(world: &World, c: &WorldCreature) -> String {
         Some(AiState::Follow) => "FOLLOW",
         Some(AiState::CombatPit) => "COMBAT_PIT",
         Some(AiState::EnteringDungeon) => "ENTERING_DUNGEON",
+        Some(AiState::Wander) => "WANDER",
         None => "null",
     };
     let target = c.attack_target().map_or_else(

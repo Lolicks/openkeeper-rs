@@ -460,6 +460,27 @@ pub struct WorldObject {
     pub decay: Option<Decay>,
 }
 
+/// A map object held outside Position/ChickenAi queries until the hand drops it.
+#[derive(Debug, Clone)]
+pub struct HandObject {
+    object: WorldObject,
+    chicken: Option<(WorldObjectId, hatchery::ChickenInHand)>,
+}
+
+impl From<WorldObject> for HandObject {
+    fn from(object: WorldObject) -> Self {
+        Self { object, chicken: None }
+    }
+}
+
+impl std::ops::Deref for HandObject {
+    type Target = WorldObject;
+
+    fn deref(&self) -> &Self::Target {
+        &self.object
+    }
+}
+
 /// Порт компонента `Decay` (`game.component.Decay`): время начала и срок.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Decay {
@@ -880,6 +901,7 @@ struct HandCatalog {
     /// `Creature.creatureId` беса (`kwdFile.getImp()`), нужен правилам
     /// сброса в Портал/Пытки без `KwdFile` в сигнатуре.
     imp_creature_id: Option<i16>,
+    electrocutable_creatures: HashSet<i16>,
     /// Флаги определений ловушек (`Trap.getFlags()`): нужны счётчику постов
     /// охраны (`GuardPostCounter`).
     trap_flags: BTreeMap<u8, u32>,
@@ -902,6 +924,12 @@ impl HandCatalog {
             gold_health: object_health(kwd, OBJECT_GOLD_ID),
             gold_regeneration: object_regeneration(kwd, OBJECT_GOLD_ID),
             imp_creature_id: kwd.imp().map(|imp| imp.creature_id),
+            electrocutable_creatures: kwd.creatures.as_ref().map(|definitions| {
+                definitions.iter().filter_map(|(&id, creature)| {
+                    creature.has_flag(ok_assets::kwd::creatures::creature_flag::CAN_BE_ELECTROCUTED)
+                        .then_some(id)
+                }).collect()
+            }).unwrap_or_default(),
             trap_flags: kwd
                 .traps
                 .as_ref()
@@ -1439,7 +1467,7 @@ impl World {
         &mut self,
         kwd: &KwdFile,
         tile: (u16, u16),
-    ) -> Option<WorldObject> {
+    ) -> Option<HandObject> {
         self.take_hand_object_at_for_player(kwd, tile, KEEPER1_ID as u8)
     }
 
@@ -1451,7 +1479,7 @@ impl World {
         kwd: &KwdFile,
         tile: (u16, u16),
         player_id: u8,
-    ) -> Option<WorldObject> {
+    ) -> Option<HandObject> {
         // U23: то, что скрыто туманом, нельзя поднять с карты.
         if !self.is_visible_for(player_id, tile.0, tile.1) {
             return None;
@@ -1598,7 +1626,7 @@ impl World {
         &mut self,
         player_id: u8,
         id: WorldObjectId,
-    ) -> Option<WorldObject> {
+    ) -> Option<HandObject> {
         let tile = {
             let object = self.objects.get(id.0).and_then(Option::as_ref)?;
             crate::movement::position_tile([object.position[0], object.position[2]])?
@@ -1616,6 +1644,9 @@ impl World {
             return None;
         }
         let object = self.objects.get_mut(id.0)?.take()?;
+        let decay_on_storage_release = self.hand_catalog.object_flags(object.object_id)
+            .is_some_and(|flags| flags & object_flag::DIE_OVER_TIME_IF_NOT_IN_ROOM != 0);
+        let chicken = self.take_chicken_for_hand(id, decay_on_storage_release);
         if object.loose_gold.is_some() {
             if let Some(piles) = self.loose_gold.get_mut(&tile) {
                 piles.retain(|candidate| *candidate != id);
@@ -1629,7 +1660,7 @@ impl World {
             GameEvent::new(GameEventType::PickedUp)
                 .about_object(id, object.object_id, object.position),
         );
-        Some(object)
+        Some(HandObject { object, chicken: chicken.map(|chicken| (id, chicken)) })
     }
 
     /// Порт `DropValidator.canDrop` для предмета: не SOLID, только своя
@@ -1724,16 +1755,18 @@ impl World {
     /// существо удерживает половину, долг и гнев без жалованья сняты);
     /// иначе Сокровищница получает через `addGold` (владелец комнаты — в
     /// счёт хранителя), остаток — кучей.
-    fn drop_gold_object(&mut self, tile: (u16, u16), player_id: u8, amount: i32) {
-        let payee = self.creatures.iter().position(|creature| {
-            !creature.removed
-                && !creature.hand_carried
-                && creature.health.is_some()
-                && creature.pay > 0
-                && crate::movement::position_tile(creature.pose.position) == Some(tile)
+    fn drop_gold_object(
+        &mut self,
+        tile: (u16, u16),
+        position: [f32; 2],
+        drop_on: Option<WorldCreatureId>,
+        player_id: u8,
+        amount: i32,
+    ) {
+        let payee = drop_on.and_then(|id| self.creatures.get_mut(id.0)).filter(|creature| {
+            !creature.removed && !creature.hand_carried && creature.pay > 0
         });
-        if let Some(index) = payee {
-            let creature = &mut self.creatures[index];
+        if let Some(creature) = payee {
             // `takePay`: половина суммы в золото существа (Java ограничивает
             // `maxGold`; нуль там у синтетических существ — не ограничиваем).
             let kept = creature.gold.saturating_add(amount / 2);
@@ -1747,20 +1780,22 @@ impl World {
             return;
         }
         let mut left = amount;
+        let mut loose_position = Some(position);
         if let Some(room) = self.tile(tile.0, tile.1).and_then(|state| state.room_id) {
             if self.treasuries.has_gold_control(room) {
                 let kwd = self.hand_kwd();
                 left = self.add_gold(&kwd, player_id, Some(tile), amount);
+                loose_position = None; // Treasury overflow spills anywhere on its tile.
             }
         }
         if left > 0 {
-            self.drop_loose_gold_at(tile, left);
+            self.drop_loose_gold_at(tile, left, loose_position);
         }
     }
 
     /// Порт `GameWorldController.dropLooseGold`: слияние с кучей на тайле,
     /// иначе новая нейтральная куча.
-    fn drop_loose_gold_at(&mut self, tile: (u16, u16), amount: i32) {
+    fn drop_loose_gold_at(&mut self, tile: (u16, u16), amount: i32, position: Option<[f32; 2]>) {
         let pile = self
             .loose_gold
             .get(&tile)
@@ -1781,10 +1816,13 @@ impl World {
             let jitter = crate::map_data::fast_math_next_random_float() - 0.5;
             f32::from(value) + jitter * TILE_WIDTH
         };
+
+        let random_position = [offset(tile.0), offset(tile.1)];
+        let [x, z] = position.unwrap_or(random_position);
         self.push_object(WorldObject {
             object_id: OBJECT_GOLD_ID,
             owner_id: NEUTRAL_PLAYER_ID,
-            position: [offset(tile.0), FLOOR_HEIGHT, offset(tile.1)],
+            position: [x, FLOOR_HEIGHT, z],
             rotation: 0.0,
             additional_mesh: None,
             library_item: None,
@@ -1857,42 +1895,80 @@ impl World {
     }
 
     /// Положить предмет из руки на валидный тайл. Владелец — локальный игрок.
-    pub fn drop_hand_object_at(&mut self, object: WorldObject, tile: (u16, u16)) -> bool {
+    pub fn drop_hand_object_at(&mut self, object: impl Into<HandObject>, tile: (u16, u16)) -> bool {
         self.drop_hand_object_at_for_player(object, tile, KEEPER1_ID as u8)
     }
 
-    /// Порт `GameWorldController.drop` для предмета. `false` — предмет
-    /// остаётся в руке (тайл недопустим или заблокирован).
+    /// Drop an object at tile center without an explicitly pointed entity.
     pub fn drop_hand_object_at_for_player(
         &mut self,
-        mut object: WorldObject,
+        object: impl Into<HandObject>,
         tile: (u16, u16),
         player_id: u8,
     ) -> bool {
-        if tile.0 >= self.width || tile.1 >= self.height {
+        let position = [f32::from(tile.0), f32::from(tile.1)];
+        self.drop_hand_object_at_pick(None, object.into(), tile, position, None, player_id)
+    }
+
+    /// Java's drop uses a tile to validate, exact position to place an
+    /// object, and a separate pointed entity for feeding or direct wages.
+    pub fn drop_hand_object_at_position_for_player(
+        &mut self,
+        kwd: &KwdFile,
+        object: impl Into<HandObject>,
+        tile: (u16, u16),
+        position: [f32; 2],
+        drop_on: Option<WorldCreatureId>,
+        player_id: u8,
+    ) -> bool {
+        self.drop_hand_object_at_pick(Some(kwd), object.into(), tile, position, drop_on, player_id)
+    }
+
+    fn drop_hand_object_at_pick(
+        &mut self,
+        kwd: Option<&KwdFile>,
+        held: HandObject,
+        tile: (u16, u16),
+        [x, z]: [f32; 2],
+        drop_on: Option<WorldCreatureId>,
+        player_id: u8,
+    ) -> bool {
+        let HandObject { mut object, chicken } = held;
+        if !x.is_finite() || !z.is_finite() || tile.0 >= self.width || tile.1 >= self.height {
             return false;
         }
-        if !self.object_can_be_dropped(&object, tile, player_id) {
+        if !self.object_can_be_dropped(&object, tile, player_id) || self.drop_is_blocked(tile, false) {
             return false;
         }
-        if self.drop_is_blocked(tile, false) {
-            return false;
-        }
-        // Золото не становится объектом: Сокровищница/куча, исходный удалён.
+
+        self.emit_game_event(GameEvent::new(GameEventType::Dropped)
+            .about_object_type(object.object_id, [x, 0.0, z]));
         if let Some(gold) = object.loose_gold.take() {
-            let event = GameEvent::new(GameEventType::Dropped).about_object_type(
-                object.object_id,
-                [f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)],
-            );
-            self.drop_gold_object(tile, player_id, gold);
-            self.emit_game_event(event);
+            self.drop_gold_object(tile, [x, z], drop_on, player_id, gold);
             return true;
         }
-        object.position = [f32::from(tile.0), FLOOR_HEIGHT, f32::from(tile.1)];
-        let event = GameEvent::new(GameEventType::Dropped)
-            .about_object_type(object.object_id, object.position);
-        self.push_object(object);
-        self.emit_game_event(event);
+        if let Some((kwd, id)) = kwd.zip(drop_on) {
+            let eats_chickens = self.creatures.get(id.0).is_some_and(|creature| {
+                !creature.removed && !creature.hand_carried && creature.hunger_fill > 0
+            });
+            let food = kwd.objects.as_ref().and_then(|objects| objects.get(&object.object_id))
+                .is_some_and(|definition| definition.has_flag(object_flag::OBJECT_TYPE_FOOD));
+            if eats_chickens && food {
+                if object.health.is_some() {
+                    self.apply_eaten_food(kwd, id, self.game_time);
+                }
+                return true;
+            }
+        }
+
+        object.position = [x, FLOOR_HEIGHT, z];
+        object.rotation = 0.0;
+        if let Some((id, chicken)) = chicken {
+            self.objects[id.0] = Some(object);
+            self.restore_chicken_from_hand(id, chicken);
+        } else {
+            self.push_object(object);
+        }
         true
     }
 
@@ -3445,6 +3521,7 @@ impl World {
         }
         self.capture_room_object_owners(room_index, player_id);
         self.release_prisoners(room_index);
+        self.release_combat_pit_fighters(room_index);
         // `MapController.notifyOnCapturedByEnemy(owner, room)` и
         // `notifyOnCaptured(playerId, room)` -> `PlayerGoldControl`.
         self.apply_room_captured_gold(room_index, owner, player_id);
@@ -3556,6 +3633,20 @@ impl World {
 
     pub fn fog_of_war_mut(&mut self) -> Option<&mut fog::FogOfWar> {
         self.fog.as_mut()
+    }
+
+    /// LocalGameSession delivers fog mutations only to the targeted player.
+    fn fog_of_war_for_mut(&mut self, player_id: u8) -> Option<&mut fog::FogOfWar> {
+        self.fog.as_mut().filter(|fog| fog.viewer_id() == player_id)
+    }
+
+    pub(crate) fn reveal_script_tiles_for(
+        &mut self, player_id: u8, points: &[crate::navigation::Point], reveal: bool,
+    ) {
+        if let Some(fog) = self.fog_of_war_for_mut(player_id) {
+            let changed = fog.reveal_script_tiles(points, reveal);
+            self.dirty_tiles.extend(changed);
+        }
     }
 
     fn catalog_terrain_has_flag(&self, terrain_id: u8, flag: u32) -> bool {
@@ -3704,11 +3795,9 @@ impl World {
         centre: crate::navigation::Point,
         radius: i32,
         duration_ticks: i32,
-        _caster_id: u8,
+        caster_id: u8,
     ) {
-        // `PlayerMapViewState.onSightOfEvil` не смотрит на keeperId: окно
-        // открывается в тумане локального клиента, чей бы каст ни был.
-        if let Some(fog) = &mut self.fog {
+        if let Some(fog) = self.fog_of_war_for_mut(caster_id) {
             fog.start_sight_of_evil(centre, radius, duration_ticks);
         }
     }
@@ -4825,14 +4914,13 @@ mod tests {
         assert_eq!(gold_piles_on(&world, (0, 0)), vec![150]);
     }
 
-    /// `takePay` (`CreatureController.java:2447-2460`): золото из руки на
-    /// тайле существа с жалованьем — половина ему (с ограничением
-    /// `max_gold`), долг снят, гнев без жалованья очищен; кучи и
-    /// Сокровищницы нет.
     #[test]
     fn gold_dropped_on_paid_creature_is_take_pay() {
-        let (_kwd, mut world) = hand_world();
-        let creature_id = world.push_test_creature([0.0, 0.0], PLAYER, false, false);
+        let (kwd, mut world) = hand_world();
+        let not_pointed = world.push_test_creature([0.0, 0.0], PLAYER, false, false);
+        world.creatures[not_pointed.0].pay = 30;
+        world.creatures[not_pointed.0].max_gold = 500;
+        let creature_id = world.push_test_creature([0.2, 0.0], PLAYER, false, false);
         let creature = &mut world.creatures[creature_id.0];
         creature.gold = 100;
         creature.max_gold = 1000;
@@ -4847,17 +4935,64 @@ mod tests {
             counters: [0, 0, 0, 0, 1234, 0],
         });
 
-        assert!(world.drop_hand_object_at_for_player(
-            hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 101),
-            (0, 0),
-            PLAYER
+        assert!(world.drop_hand_object_at_position_for_player(
+            &kwd, hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 101), (0, 0), [0.2, 0.0], Some(creature_id), PLAYER,
         ));
 
+        assert_eq!(world.creatures[not_pointed.0].gold, 0);
         let creature = &world.creatures[creature_id.0];
         assert_eq!(creature.gold, 150, "половина от 101 — 50 (целочисленно)");
         assert_eq!(creature.creature_pay, None, "долг снят");
         assert_eq!(creature.mood.expect("mood").get(REASON_NO_PAY), 0, "гнев без жалованья снят");
         assert!(gold_piles_on(&world, (0, 0)).is_empty(), "кучи нет");
+    }
+
+    #[test]
+    fn hand_gold_not_pointed_at_a_creature_is_placed_at_the_hit() {
+        let (kwd, mut world) = hand_world();
+        let bystander = world.push_test_creature([0.0, 0.0], PLAYER, false, false);
+        world.creatures[bystander.0].pay = 30;
+        let point = [0.25, 0.125];
+        assert!(world.drop_hand_object_at_position_for_player(
+            &kwd, hand_gold(NEUTRAL_PLAYER_ID, 0, 0, 25), (0, 0), point, None, PLAYER,
+        ));
+        let pile = world.objects().find(|(_, object)| object.loose_gold == Some(25)).unwrap().1;
+        assert_eq!(pile.position, [point[0], FLOOR_HEIGHT, point[1]]);
+        assert_eq!(world.creatures[bystander.0].gold, 0);
+        assert_eq!(world.take_game_events().last().unwrap().position, Some([point[0], 0.0, point[1]]));
+    }
+
+    #[test]
+    fn hand_food_only_feeds_the_pointed_creature() {
+        let (mut kwd, mut world) = hand_world();
+        const FOOD: u8 = 9;
+        kwd.objects.get_or_insert_with(Default::default).insert(FOOD, ok_assets::kwd::catalog::GameObject {
+            object_id: FOOD,
+            flags: object_flag::OBJECT_TYPE_FOOD,
+            hp: 10,
+            ..Default::default()
+        });
+        let bystander = world.push_test_creature([0.0, 0.0], PLAYER, false, false);
+        let pointed = world.push_test_creature([0.25, 0.0], OTHER, false, false);
+        for id in [bystander, pointed] {
+            world.creatures[id.0].hunger_fill = 2;
+            world.creatures[id.0].hunger = Some(CreatureHunger::new(0.0, 2));
+        }
+        let mut food = hand_gold(PLAYER, 0, 0, 25);
+        food.loose_gold = None;
+        food.object_id = FOOD;
+        food.health = Some(Health { current: 10, maximum: 10 });
+        assert!(world.drop_hand_object_at_position_for_player(
+            &kwd, food.clone(), (0, 0), [0.25, 0.0], Some(pointed), PLAYER,
+        ));
+        assert_eq!(world.creatures[bystander.0].hunger.unwrap().amount_needed, 2);
+        assert_eq!(world.creatures[pointed.0].hunger.unwrap().amount_needed, 1);
+        assert!(!world.objects().any(|(_, object)| object.object_id == FOOD));
+        assert!(world.drop_hand_object_at_position_for_player(
+            &kwd, food, (0, 0), [0.125, 0.25], None, PLAYER,
+        ));
+        let dropped = world.objects().find(|(_, object)| object.object_id == FOOD).unwrap().1;
+        assert_eq!(dropped.position, [0.125, FLOOR_HEIGHT, 0.25]);
     }
 
     /// U34: рука публикует `PICKED_UP`/`DROPPED` с типом предмета и местом,
@@ -5100,10 +5235,9 @@ mod tests {
         assert!(!creature.is_tortured());
     }
 
-    /// Комната Пыток: статус `tortured` и контроль владельца комнаты
-    /// (устройства пыток не портированы, TODO на Java 1429-1443).
+    /// A torture room with no available device uses the usual drop.
     #[test]
-    fn torture_room_drop_sets_tortured_status() {
+    fn torture_room_without_devices_drops_creature_normally() {
         let (_kwd, mut world) = special_drop_world();
         let id = world.push_test_creature([0.0, 0.0], OTHER, false, true);
         world.creatures[id.0].hand_carried = true;
@@ -5111,10 +5245,10 @@ mod tests {
         assert!(world.drop_hand_creature_at_for_player(id, (1, 5), PLAYER));
 
         let creature = world.creature(id).expect("creature");
-        assert!(creature.is_tortured());
+        assert!(!creature.is_tortured());
         assert!(!creature.is_imprisoned());
-        assert_eq!(creature.control_id(), PLAYER);
-        assert!(!creature.is_falling());
+        assert_eq!(creature.control_id(), OTHER);
+        assert!(creature.is_falling());
     }
 
     /// Арена: флаг `CombatPitFighter` и контроль хранителя ямы; падение
@@ -5131,6 +5265,28 @@ mod tests {
         assert!(creature.is_combat_pit_fighter());
         assert_eq!(creature.control_id(), PLAYER);
         assert!(creature.is_falling());
+    }
+
+    #[test]
+    fn combat_pit_capture_and_removal_restore_control_even_off_the_pit() {
+        for capture in [false, true] {
+            let (kwd, mut world) = special_drop_world();
+            let fighter = world.push_test_creature([0.0, 0.0], OTHER, false, true);
+            world.creatures[fighter.0].hand_carried = true;
+            let room = world.tile(6, 7).unwrap().room_id.unwrap();
+            assert!(world.drop_hand_creature_at_for_player(fighter, (6, 7), PLAYER));
+            assert_eq!(world.creatures[fighter.0].combat_pit_room, Some(room));
+            assert_eq!(world.creatures[fighter.0].control_id(), PLAYER);
+
+            world.creatures[fighter.0].pose.position = [9.0, 7.0];
+            if capture {
+                world.capture_room(&kwd, room, OTHER);
+            } else {
+                world.remove_room_instance(&kwd, room, &[]);
+            }
+            assert!(!world.creatures[fighter.0].is_combat_pit_fighter());
+            assert_eq!(world.creatures[fighter.0].control_id(), OTHER);
+        }
     }
 
     /// Обычная земля не трогает особые ветки: обычное падение, контроль
@@ -5205,6 +5361,18 @@ mod tests {
             .flat_map(|x| (0..world.height).map(move |y| (x, y)))
             .filter(|&(x, y)| fog.is_explored((x, y)))
             .count()
+    }
+
+    #[test]
+    fn sight_of_evil_does_not_reveal_for_a_nonlocal_caster() {
+        let (kwd, mut world) = test_world();
+        world.enable_fog_of_war(&kwd, PLAYER);
+        world.reveal_sight_of_evil((0, 0), 2, 10, PLAYER + 1);
+        world.fog_of_war_mut().unwrap().tick_sight(1.0);
+        assert!(!world.fog_of_war().unwrap().state().is_sight_revealed(0, 0));
+        world.reveal_sight_of_evil((0, 0), 2, 10, PLAYER);
+        world.fog_of_war_mut().unwrap().tick_sight(1.0);
+        assert!(world.fog_of_war().unwrap().state().is_sight_revealed(0, 0));
     }
 
     #[test]

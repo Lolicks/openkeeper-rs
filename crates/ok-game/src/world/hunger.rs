@@ -220,7 +220,7 @@ impl World {
             self.creatures[id.0].eat_work = Some(work);
             if self.eat_work_valid(kwd, id, work, time) {
                 // GoToEat.executeTask: одноразовая задача отмечается после eat
-                self.eat(kwd, id, def, work.food, time, rng);
+                self.eat(kwd, id, work.food, time);
                 if let Some(work) = self.creatures[id.0].eat_work.as_mut() {
                     work.executed = true;
                 }
@@ -231,11 +231,11 @@ impl World {
     }
 
     /// `CreatureController.eat`: еда исчезает сразу, чтобы её не съел другой.
-    /// Существо, занятое своим делом (`IDLE`, `WORK`), садится есть;
+    /// Существо, занятое своим делом, садится есть;
     /// прочие состояния здесь не встречаются, им достаётся сытость без
     /// остановки, если существо не выведено из строя (`isIncapacitated`).
     /// Еда без `Health` (`hp` = 0) не съедается вовсе.
-    fn eat(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, food: WorldObjectId, time: f64, rng: &mut JavaRandom) {
+    fn eat(&mut self, kwd: &KwdFile, id: WorldCreatureId, food: WorldObjectId, time: f64) {
         let has_health = self
             .object(food)
             .and_then(|object| object_def(kwd, object.object_id))
@@ -246,14 +246,20 @@ impl World {
         // EntityController.remove: removeFromRoomStrorage, затем removeEntity
         self.remove_chicken(food);
         self.objects[food.0] = None;
+        self.apply_eaten_food(kwd, id, time);
+    }
+
+    pub(super) fn apply_eaten_food(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
         // `EAT_INTERRUPTIBLE_STATES` Java: IDLE, WANDER, WORK, DANCING.
-        // Блуждание в порте — не отдельное состояние (пустое у `IDLE`),
-        // поэтому хватает IDLE/WORK/Dancing.
         if matches!(
             self.creatures[id.0].ai_state,
-            Some(AiState::Idle | AiState::Work | AiState::Dancing)
+            Some(AiState::Idle | AiState::Wander | AiState::Work | AiState::Dancing)
         ) {
-            self.change_state(kwd, id, def, AiState::Eating, time, rng);
+            // Entering EATING itself has no enter callback; WORK still exits
+            // and releases its task, exactly as with change_state.
+            let creature = &mut self.creatures[id.0];
+            creature.exit_state();
+            creature.ai_state = Some(AiState::Eating);
         } else if !self.creatures[id.0].is_incapacitated() {
             self.sate(kwd, id, time);
         }

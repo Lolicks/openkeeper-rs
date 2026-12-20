@@ -1375,6 +1375,7 @@ pub fn clip_to_circle(xy: &[f32], cx: f32, cy: f32, radius: f32) -> Vec<f32> {
 /// (свои рисуются всегда, как в Java).
 pub fn collect_world_markers(
     world: &World,
+    kwd: &KwdFile,
     viewer: u8,
     heart_radius_tiles: f32,
     guard_radius_tiles: f32,
@@ -1393,6 +1394,7 @@ pub fn collect_world_markers(
             viewer as i16,
         ));
     }
+    let possessed = crate::scene::possessed_creature_for(world, viewer);
     for (id, creature) in world.creatures() {
         if world.creature_is_hand_carried(id) {
             continue;
@@ -1408,7 +1410,7 @@ pub fn collect_world_markers(
         }
         markers.push(Marker::new(
             MarkerKind::Creature {
-                possessed: false,
+                possessed: possessed == Some(id),
                 pulse_max_radius_tiles: heart_radius_tiles * 1.5,
             },
             x,
@@ -1423,7 +1425,7 @@ pub fn collect_world_markers(
             continue;
         }
         markers.push(Marker::new(
-            MarkerKind::Door { rotation: 0.0 },
+            MarkerKind::Door { rotation: door.rotation() },
             x as f32,
             y as f32,
             door.owner_id as i16,
@@ -1432,12 +1434,15 @@ pub fn collect_world_markers(
     for trap in world.traps() {
         let Some((x, y)) = trap.point else { continue };
         let own = trap.owner_id == viewer;
-        if !own && (trap.hidden || trap.blueprint || !world.is_explored(x, y)) {
+        if !trap.is_shown_to(viewer) || (!own && !world.is_explored(x, y)) {
             continue;
         }
+        let guard_post = own && !trap.blueprint && kwd.traps.as_ref()
+            .and_then(|traps| traps.get(&trap.trap_id))
+            .is_some_and(|definition| definition.flags & ok_assets::kwd::catalog2::trap_flag::GUARD_POST != 0);
         markers.push(Marker::new(
             MarkerKind::Trap {
-                guard_post: false,
+                guard_post,
                 guard_post_radius_tiles: guard_radius_tiles,
             },
             x as f32,
@@ -1579,6 +1584,7 @@ impl LiveMinimap {
         recompute_grid_from_world(world, kwd, &mut self.grid);
         let markers = collect_world_markers(
             world,
+            kwd,
             self.viewer,
             self.heart_radius_tiles,
             self.guard_radius_tiles,

@@ -244,7 +244,7 @@ impl World {
             || c.hauled_by.is_some()
             || c.falling
             || c.fall_recovery.is_some()
-            || c.combat_pit_fighter
+            || c.is_combat_pit_fighter()
             || c.ai_state == Some(AiState::EnteringDungeon)
             || c.ai_state == Some(AiState::Stunned)
             || c.recuperating.is_some()
@@ -561,7 +561,7 @@ impl World {
         for creature_id in self.ai_creatures(player_id) {
             let creature = &self.creatures[creature_id.0];
             let Some(health) = creature.health else { continue };
-            let reason = if creature.combat_pit_fighter {
+            let reason = if creature.is_combat_pit_fighter() {
                 if health.current < health.maximum * PIT_FIGHTER_RETREAT_HEALTH_PERCENTAGE / 100 {
                     true
                 } else { creature_level > 0 && i32::from(creature.level) >= creature_level }

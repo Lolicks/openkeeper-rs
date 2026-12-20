@@ -273,6 +273,7 @@ impl World {
                     AiState::Sleeping | AiState::Eating => false,
                     AiState::Work => creature.lair_work.is_none() && creature.eat_work.is_none(),
                     AiState::Idle
+                    | AiState::Wander
                     | AiState::Fight
                     | AiState::Flee
                     | AiState::BackOff
@@ -610,6 +611,27 @@ impl World {
         Some(bed)
     }
 
+    /// Consume the manual GO_TO_SLEEP target after landing/getting up.
+    /// A fight or retreat selected by the rest attempt takes precedence.
+    pub(super) fn try_rest_after_hand_drop(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) -> bool {
+        if !std::mem::take(&mut self.creatures[id.0].lair_rest_on_landing) {
+            return false;
+        }
+        let before = self.creatures[id.0].ai_state;
+        if self.go_to_sleep_after_lair_drop(kwd, id, def, time, rng) {
+            self.change_state(kwd, id, def, AiState::Work, time, rng);
+            return true;
+        }
+        self.creatures[id.0].ai_state != before
+    }
+
     /// `CreatureController.goToSleepAfterLairDrop`: раненое существо сразу
     /// ложится в только что поставленную кровать, если стоит в её логове.
     fn go_to_sleep_after_lair_drop(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) -> bool {
@@ -842,9 +864,55 @@ mod tests {
         assert_eq!(world.creatures[id.0].condition, CreatureCondition::Dead);
     }
 
+    #[test]
+    fn manual_lair_drop_requests_own_bed_even_without_sleep_debt() {
+        let (mut kwd, _) = fixture();
+        kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap().flags |=
+            ok_assets::kwd::creatures::creature_flag::CAN_BE_PICKED_UP;
+        let mut world = World::new(&kwd, &[OWNER]).unwrap();
+        let id = WorldCreatureId(0);
+        let room = world.tile(3, 2).unwrap().room_id.unwrap();
+        let def = &kwd.creatures.as_ref().unwrap()[&1];
+        let mut rng = JavaRandom::new(0);
+        let bed = world.add_bed(&kwd, id, def, room, (3, 2), &mut rng).unwrap();
+        world.creatures[id.0].sleep.as_mut().unwrap().lair = Some(bed);
+        assert!(!world.is_need_for_sleep(def, id));
+
+        assert_eq!(world.take_hand_creature_by_id(OWNER, id), Some(id));
+        assert!(world.drop_hand_creature_at_for_player(id, (4, 2), OWNER));
+        world.tick_researcher(&kwd, id, 0.0, 0.25, &mut rng);
+        assert!(world.creatures[id.0].lair_work.is_none());
+        world.tick_creature_fall(&kwd, 1.0);
+        world.tick_researcher(&kwd, id, 1.0, 0.25, &mut rng);
+        assert!(matches!(world.creatures[id.0].lair_work, Some(LairWork::Sleep { .. })));
+        assert!(!world.creatures[id.0].lair_rest_on_landing);
+    }
+
     /// Пауза усталости в Казино (`CreatureSleepSystem`): с начатой задачей
     /// `GAMBLE` в `WORK` такт сна полностью пропускается — ни защёлка
     /// усталости, ни урон за невозможность спать; без задачи защёлка есть.
+    #[test]
+    fn late_spawn_accumulates_fatigue_from_its_own_spawn_time() {
+        let (mut kwd, mut world) = fixture();
+        let def = kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap();
+        def.attributes.time_awake = 30;
+        world.game_time = 120.0;
+        let id = world.spawn_creature(
+            &kwd, 1, OWNER, [1.0, 1.0], 1, crate::world::SpawnKind::Place,
+        ).unwrap();
+
+        for now in [120.0, 149.75] {
+            world.tick_sleep(&kwd, now);
+            let sleep = world.creatures[id.0].sleep.unwrap();
+            assert_eq!(sleep.sleep_need, 0);
+            assert_eq!(sleep.last_sleep_time, 120.0);
+        }
+        world.tick_sleep(&kwd, 150.0);
+        let sleep = world.creatures[id.0].sleep.unwrap();
+        assert_eq!(sleep.sleep_need, 10 * 30);
+        assert_eq!(sleep.last_sleep_time, 150.0);
+    }
+
     #[test]
     fn started_gamble_pauses_sleep_fatigue() {
         let (kwd, mut world) = fixture();

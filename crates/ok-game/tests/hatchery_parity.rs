@@ -236,6 +236,7 @@ fn keeper(world: &World, creature: &WorldCreature, healthy: bool, moody: bool) -
         Some(AiState::Follow) => "FOLLOW",
         Some(AiState::CombatPit) => "COMBAT_PIT",
         Some(AiState::EnteringDungeon) => "ENTERING_DUNGEON",
+        Some(AiState::Wander) => "WANDER",
         None => "null",
     };
     let hunger = creature.hunger().map_or_else(|| "-".into(), |h| h.amount_needed.to_string());

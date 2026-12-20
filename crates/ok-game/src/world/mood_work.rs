@@ -326,7 +326,7 @@ impl World {
     /// `TaskManager.assignLeaveTask`: ближайший по прямой портал (квадрат
     /// расстояния `float` до его середины, первый из равных). Бунтарь берёт
     /// только порталы своего хранителя и только достижимые.
-    fn assign_leave_task(&mut self, kwd: &KwdFile, id: WorldCreatureId, rebel: bool) -> bool {
+    pub(super) fn assign_leave_task(&mut self, kwd: &KwdFile, id: WorldCreatureId, rebel: bool) -> bool {
         let creature = &self.creatures[id.0];
         let [x, z] = creature.pose.position;
         let mut nearest = None;
@@ -338,7 +338,7 @@ impl World {
                 .as_ref()
                 .and_then(|rooms| rooms.get(&room.terrain_id))
                 .is_some_and(|def| def.tile_construction == TileConstruction::ThreeByThree);
-            if !portal || (rebel && room.owner_id != creature.owner_id) {
+            if room.destroyed || !portal || (rebel && room.owner_id != creature.owner_id) {
                 continue;
             }
             let Some((cx, cz)) = room.center() else { continue };

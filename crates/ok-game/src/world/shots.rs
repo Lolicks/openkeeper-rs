@@ -60,6 +60,7 @@ pub struct WorldShot {
     pub shooter: Option<ShotSource>,
     /// `ShotFlight.target`: существо, в которое целились.
     pub target: Option<WorldCreatureId>,
+    pub(super) target_trap: Option<usize>,
     pub shot_data1: i32,
     pub shot_data2: i32,
     /// `ShotFlight.velocity`: тайлов за ход.
@@ -179,10 +180,36 @@ impl World {
         shooter: Option<ShotSource>,
         max_range: f32,
     ) -> bool {
+        self.fire_shot_at(kwd, shot_id, shot_data1, shot_data2, owner_id, position, target, None, shooter, max_range)
+    }
+
+    pub(super) fn trap_shot_position(&self, index: usize) -> Option<[f32; 3]> {
+        let point = self.trap_position_tile(index)?;
+        Some([f32::from(point.0), super::FLOOR_HEIGHT, f32::from(point.1)])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fire_shot_at(
+        &mut self,
+        kwd: &KwdFile,
+        shot_id: u8,
+        shot_data1: i32,
+        shot_data2: i32,
+        owner_id: u8,
+        position: [f32; 3],
+        target: Option<WorldCreatureId>,
+        target_trap: Option<usize>,
+        shooter: Option<ShotSource>,
+        max_range: f32,
+    ) -> bool {
         let Some(definition) = kwd.shots.as_ref().and_then(|shots| shots.get(&shot_id)) else {
             return false;
         };
-        let target_position = self.shot_aim_point(target);
+        let target_position = if let Some(trap) = target_trap {
+            self.trap_shot_position(trap)
+        } else {
+            self.shot_aim_point(target)
+        };
         // `creatureShot`: стрелок — живое существо мира (`CreatureComponent`
         // на сущности стрелка в Java).
         let creature_shooter = matches!(shooter, Some(ShotSource::Creature(id))
@@ -202,6 +229,7 @@ impl World {
             owner_id,
             shooter,
             target,
+            target_trap,
             shot_data1,
             shot_data2,
             velocity,
@@ -229,6 +257,22 @@ impl World {
         target: Option<WorldCreatureId>,
         shooter: Option<ShotSource>,
     ) -> bool {
+        self.create_shot_at(kwd, shot_id, shot_data1, shot_data2, owner_id, position, target, None, shooter)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn create_shot_at(
+        &mut self,
+        kwd: &KwdFile,
+        shot_id: u8,
+        shot_data1: i32,
+        shot_data2: i32,
+        owner_id: u8,
+        position: [f32; 3],
+        target: Option<WorldCreatureId>,
+        target_trap: Option<usize>,
+        shooter: Option<ShotSource>,
+    ) -> bool {
         let Some(definition) = kwd.shots.as_ref().and_then(|shots| shots.get(&shot_id)) else {
             return false;
         };
@@ -244,6 +288,7 @@ impl World {
             owner_id,
             shooter,
             target,
+            target_trap,
             shot_data1,
             shot_data2,
             velocity: [0.0; 3],
@@ -257,7 +302,8 @@ impl World {
         if let Some(target) = target {
             self.notify_shot_hit(kwd, shot_id, target);
         }
-        self.shot_hit_thing_damage(kwd, definition, &shot, target.map(ShotHitThing::Creature), false);
+        let hit = target.map(ShotHitThing::Creature).or_else(|| target_trap.map(ShotHitThing::Trap));
+        self.shot_hit_thing_damage(kwd, definition, &shot, hit, false);
         self.shot_damage_area(kwd, definition, &shot);
         // `ShotsController.createShot`: `damage` затем `process`.
         self.shot_process(kwd, &shot, target);
@@ -1022,14 +1068,17 @@ impl World {
         let mut hit_position = shot.position;
         let mut thing = None;
         if definition.parsed_process_type() == Some(ShotProcessType::InstantaneousHit) {
-            if let Some(target) = shot.target {
-                if let Some(creature) = self.creature(target).filter(|creature| !creature.removed)
-                {
-                    hit_position = creature.position();
-                    thing = Some(ShotHitThing::Creature(target));
-                } else {
-                    health = 0;
-                }
+            if let Some((position, trap)) = shot.target_trap.and_then(|trap| {
+                self.trap_shot_position(trap).map(|position| (position, trap))
+            }) {
+                hit_position = position;
+                thing = Some(ShotHitThing::Trap(trap));
+            } else if let Some((position, creature)) = shot.target.and_then(|target| {
+                self.creature(target).filter(|creature| !creature.removed)
+                    .map(|creature| (creature.position(), target))
+            }) {
+                hit_position = position;
+                thing = Some(ShotHitThing::Creature(creature));
             } else {
                 health = 0;
             }
@@ -1110,6 +1159,7 @@ impl World {
             owner_id: shot.owner_id,
             shooter: shot.shooter,
             target: shot.target,
+            target_trap: shot.target_trap,
             shot_data1: shot.shot_data1,
             shot_data2: shot.shot_data2,
             velocity: [0.0; 3],
@@ -1715,6 +1765,7 @@ mod tests {
             owner_id: PLAYER,
             shooter: None,
             target: None,
+            target_trap: None,
             shot_data1: 10,
             shot_data2: 0,
             velocity,
@@ -2348,6 +2399,7 @@ mod tests {
             max_health: 50,
             health_gain: 0,
             health_gain_time: None,
+            built_at: 0.0,
             recharged_time: 0.0,
             charge_start_time: None,
             threat: 0,
@@ -2377,7 +2429,7 @@ mod tests {
         );
         let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
         world.creatures[enemy.0].ai_state = Some(crate::world::AiState::CastSpell);
-        world.creatures[enemy.0].cast_pending = Some((9, enemy));
+        world.creatures[enemy.0].cast_pending = Some((9, super::super::creatures::CreatureCastTarget::Creature(enemy)));
 
         assert!(world.create_shot(&kwd, 1, 5, 0, PLAYER, [0.0, 1.0, 0.0], Some(enemy), None));
         let creature = world.creature(enemy).unwrap();

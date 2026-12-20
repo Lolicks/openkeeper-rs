@@ -46,14 +46,13 @@ const COMBAT_PIT_RECHECK_INTERVAL: f32 = 4.0;
 const TRAP_WORKER_REACH: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// `TrapAttackTarget.JACK_IN_THE_BOX_ID`: никогда не цель.
 const JACK_IN_THE_BOX_TRAP_ID: u8 = 16;
-/// `ATTACK_WORK_MODIFIER` из `combat.rs` (приватная там): перезарядка
-/// ближнего удара делится на 0.8 (`isAttackRecharged`).
-const ATTACK_WORK_MODIFIER: f32 = 0.8;
 
 /// Перенесённые состояния `CreatureState` существа, которое не рабочий.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiState {
     Idle,
+    /// WANDER after defeat: the defeat system, not normal AI, retries exit.
+    Wander,
     Work,
     /// `HERO_RECUPERATING`: раненый герой отступает в Логово героев и
     /// бродит по своей земле до полного здоровья (`hero_retreat.rs`).
@@ -80,7 +79,7 @@ pub enum AiState {
     TellingOff,
     /// `CALL_TO_ARMS`: существо идёт к знамени Призыва к оружию.
     CallToArms,
-    /// `STUNNED`: заморожено (`FreezeSystem`) — стоит до оттаивания.
+    /// STUNNED: special-imposed or temporary while frozen.
     Stunned,
     /// `CHICKEN`: заклинание Chicken — клюёт землю до `chicken_end`.
     Chicken,
@@ -421,8 +420,13 @@ impl World {
         if creature.possessed_movement.is_some() {
             return;
         }
-        // `FreezeSystem`: замороженное существо стоит в `STUNNED`.
-        if creature.frozen.is_some() {
+        // STUNNED.update is empty, except that a thaw can request IDLE.
+        if creature.frozen.is_some()
+            || (creature.ai_state == Some(AiState::Stunned) && !creature.landed_pending_idle)
+        {
+            return;
+        }
+        if creature.ai_state == Some(AiState::Wander) {
             return;
         }
         // `SummonedReaperSystem.leave` удалил `CreatureAi`: уходящий Жнец
@@ -447,7 +451,9 @@ impl World {
         // отложен флагом до этого такта (`creatures.rs`).
         if self.creatures[id.0].landed_pending_idle {
             self.creatures[id.0].landed_pending_idle = false;
-            self.change_state(kwd, id, def, AiState::Idle, time, rng);
+            if !self.try_rest_after_hand_drop(kwd, id, def, time, rng) {
+                self.change_state(kwd, id, def, AiState::Idle, time, rng);
+            }
         }
         // `ENTERING_DUNGEON.update` пуст, кроме завершения входа: ни
         // работы, ни боя, ни окружения — только срок анимации `ENTRANCE`
@@ -583,6 +589,7 @@ impl World {
         }
         match state {
             AiState::Idle => self.idle_enter(kwd, id, def, time, rng),
+            AiState::Wander => {},
             AiState::Work => self.navigate_to_assigned_task(kwd, id, time, rng),
             // HERO_RECUPERATING.enter пуст: навигацию к Логову героев уже
             // создал `withdrawToHeroLair` (`hero_retreat.rs`).
@@ -689,7 +696,7 @@ impl World {
         // `IDLE.enter`: боец Ямы уходит в `COMBAT_PIT` до всего прочего.
         // Сюда же сворачивает `FIGHT` без цели (`combat.rs` перенаправить
         // не может): `FIGHT.update` без цели меняет состояние на `IDLE`.
-        if self.creatures[id.0].combat_pit_fighter {
+        if self.creatures[id.0].is_combat_pit_fighter() {
             self.change_state(kwd, id, def, AiState::CombatPit, time, rng);
             return;
         }
@@ -697,7 +704,7 @@ impl World {
             return;
         }
         // `IDLE.enter`: вражеская ловушка в поле зрения.
-        if self.attack_visible_trap(kwd, id, def, time) {
+        if self.attack_visible_trap(kwd, id, def, time, rng) {
             return;
         }
         // `IDLE.enter`: вражеская дверь на соседнем тайле (C18).
@@ -746,8 +753,12 @@ impl World {
         if party == 0 {
             return None;
         }
+        let instance = self.creatures[id.0].party_id;
+        let same_party = |creature: &super::WorldCreature| {
+            creature.hero_party_id == party && creature.party_id == instance
+        };
         let old = self.creatures.iter().position(|creature| {
-            creature.hero_party_id == party && creature.is_leader && !creature.removed
+            same_party(creature) && creature.is_leader && !creature.removed
         })?;
         if !self.creatures[old].is_incapacitated() {
             return Some(WorldCreatureId(old));
@@ -757,7 +768,7 @@ impl World {
             .iter()
             .enumerate()
             .filter(|(_, creature)| {
-                creature.hero_party_id == party
+                same_party(creature)
                     && !creature.is_leader
                     && !creature.removed
                     && !creature.is_incapacitated()
@@ -780,7 +791,7 @@ impl World {
         self.creatures[new].hero_objective_action_point_id = action_point_id;
         self.creatures[new].follow_target = None;
         for creature in self.creatures.iter_mut() {
-            if creature.hero_party_id == party && creature.follow_target == Some(WorldCreatureId(old)) {
+            if same_party(creature) && creature.follow_target == Some(WorldCreatureId(old)) {
                 creature.follow_target = Some(WorldCreatureId(new));
             }
         }
@@ -789,7 +800,7 @@ impl World {
 
     /// Лидер, за которым ведомое существо может идти сейчас: стоящий
     /// и не само существо (преемник лидером не следует).
-    fn party_follow_leader(&mut self, id: WorldCreatureId) -> Option<WorldCreatureId> {
+    pub(super) fn party_follow_leader(&mut self, id: WorldCreatureId) -> Option<WorldCreatureId> {
         let leader = self.hero_party_leader(id)?;
         if leader == id || self.creatures[leader.0].is_incapacitated() {
             None
@@ -833,6 +844,17 @@ impl World {
             self.change_state(kwd, id, def, AiState::Work, time, rng);
             return;
         }
+        self.keep_near_party_leader(kwd, id, leader, time, rng);
+    }
+
+    pub(super) fn keep_near_party_leader(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        leader: WorldCreatureId,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) {
         let creature = &self.creatures[id.0];
         let stopped = creature.navigation().is_none();
         let distance2 = distance_squared(
@@ -887,10 +909,10 @@ impl World {
     /// каждые 4 неподвижных секунды — случайный внутренний тайл Ямы
     /// с гневом без работы (`navigateToRandomPointInCombatPit`).
     fn combat_pit_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
-        if !self.creatures[id.0].combat_pit_fighter {
+        let Some(room_index) = self.creatures[id.0].combat_pit_room else {
             self.change_state(kwd, id, def, AiState::Idle, time, rng);
             return;
-        }
+        };
         if self.combat_pit_opponent(kwd, id).is_some() {
             self.change_state(kwd, id, def, AiState::Fight, time, rng);
             return;
@@ -899,14 +921,10 @@ impl World {
             return;
         }
         self.creatures[id.0].motionless = 0.0;
-        let creature = &self.creatures[id.0];
-        let Some(start) = position_tile(creature.pose.position) else {
+        let Some(room) = self.rooms.get(room_index as usize).filter(|room| !room.destroyed) else {
             return;
         };
-        let Some(room_index) = self.tile(start.0, start.1).and_then(|tile| tile.room_id) else {
-            return;
-        };
-        let tiles: Vec<Point> = self.rooms[room_index as usize]
+        let tiles: Vec<Point> = room
             .inside_coordinates()
             .into_iter()
             .filter(|&tile| room_accessible(self, kwd, None, tile, room_index))
@@ -935,13 +953,14 @@ impl World {
     /// `CreatureController.attackVisibleTrap`: ближайшая видимая
     /// вражеская ловушка (не чертёж, не скрытая, не Jack-in-the-Box,
     /// с здоровьем) в дальности зрения, достижимая для удара; в
-    /// досягаемости — удар как по двери, иначе — путь к ней.
+    /// досягаемости — обычный удар или заклинание, иначе — путь к ней.
     pub(super) fn attack_visible_trap(
         &mut self,
         kwd: &KwdFile,
         id: WorldCreatureId,
         def: &Creature,
         time: f64,
+        rng: &mut JavaRandom,
     ) -> bool {
         let creature = &self.creatures[id.0];
         if creature.peaceful || def.fight_style == 0 || creature.owner_id == NEUTRAL_PLAYER_ID {
@@ -977,9 +996,11 @@ impl World {
         let Some(start) = position_tile(creature.pose.position) else {
             return false;
         };
-        for (index, distance) in candidates {
+        let range = self.preferred_attack_distance(kwd, id, def)
+            .max(self.possible_attack_distance(kwd, id, time));
+        for (index, _) in candidates {
             let point = self.traps[index].point.unwrap();
-            let within = distance <= self.creatures[id.0].melee.range;
+            let within = self.trap_attack_in_range(id, point, range);
             let reachable = within
                 || PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0]))
                     .is_reachable(start, point);
@@ -988,7 +1009,7 @@ impl World {
             }
             if within {
                 self.creatures[id.0].stop_navigation();
-                self.attack_trap_now(index, id, time);
+                self.execute_trap_attack(kwd, id, def, index, time, rng);
             } else {
                 self.navigate_creature_to_work(kwd, id, center(point), None, Some(point), time);
             }
@@ -997,34 +1018,10 @@ impl World {
         false
     }
 
-    /// Удар по ловушке как `attackDoor` в `combat.rs`: перезарядка
-    /// ближнего боя, состояние `MELEE_ATTACK`, урон сразу в здоровье
-    /// ловушки (у `MeleeHit` цели-ловушки в порте нет).
-    fn attack_trap_now(&mut self, trap_index: usize, id: WorldCreatureId, time: f64) {
-        let melee = self.creatures[id.0].melee;
-        if melee
-            .started_at
-            .is_some_and(|started| started + f64::from(melee.recharge / ATTACK_WORK_MODIFIER) >= time)
-        {
-            return;
-        }
-        let mut updated = melee;
-        updated.started_at = Some(time);
-        self.creatures[id.0].melee = updated;
-        if self.creatures[id.0].ai_state != Some(AiState::MeleeAttack) {
-            self.creatures[id.0].exit_state();
-            let creature = &mut self.creatures[id.0];
-            creature.ai_state = Some(AiState::MeleeAttack);
-            creature.state_started_at = time;
-        }
-        let trap = &mut self.traps[trap_index];
-        trap.health = (trap.health - melee.damage).max(0);
-    }
-
     /// `IDLE.update`: боец Ямы, бегство/бой, ловушка, дверь, нужды, поиск работы.
     fn idle_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
         // `IDLE.update`: боец Ямы уходит в `COMBAT_PIT`.
-        if self.creatures[id.0].combat_pit_fighter {
+        if self.creatures[id.0].is_combat_pit_fighter() {
             self.change_state(kwd, id, def, AiState::CombatPit, time, rng);
             return;
         }
@@ -1032,7 +1029,7 @@ impl World {
             return;
         }
         // `IDLE.update`: вражеская ловушка в поле зрения.
-        if self.attack_visible_trap(kwd, id, def, time) {
+        if self.attack_visible_trap(kwd, id, def, time, rng) {
             return;
         }
         // `IDLE.update`: вражеская дверь на соседнем тайле (C18).
@@ -1814,12 +1811,12 @@ mod tests {
         let mut rng = JavaRandom::new(0);
 
         // Один боец: IDLE перенаправляет в COMBAT_PIT и ждёт.
-        world.creatures[us.0].combat_pit_fighter = true;
+        world.creatures[us.0].combat_pit_room = Some(0);
         world.tick_researcher(&kwd, us, 0.0, 1.0 / 30.0, &mut rng);
         assert_eq!(world.creatures[us.0].ai_state, Some(AiState::CombatPit));
 
         // Второй боец той же Ямы: COMBAT_PIT берёт соперника в FIGHT.
-        world.creatures[enemy.0].combat_pit_fighter = true;
+        world.creatures[enemy.0].combat_pit_room = Some(0);
         world.tick_researcher(&kwd, us, 0.1, 1.0 / 30.0, &mut rng);
         assert_eq!(world.creatures[us.0].ai_state, Some(AiState::Fight));
         assert_eq!(world.creatures[us.0].attack_target, Some(enemy));

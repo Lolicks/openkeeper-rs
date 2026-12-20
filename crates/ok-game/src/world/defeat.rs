@@ -14,8 +14,8 @@
 //! оставляет Portal Gem (object 28).
 //!
 //! Итог хранителя фиксируется через `Keeper::claim_result_with`.
-//! Не перенесён сам вынос существа через портал
-//! (`CreatureFall(PORTAL_DROP)`/удаление, C6).
+//! Обычные существа побеждённого идут к порталу и падают только у входа;
+//! без портала остаются в мире и ищут выход после блуждания.
 
 use ok_assets::kwd::lev_flag;
 use ok_assets::kwd::terrain::terrain_flag;
@@ -23,6 +23,7 @@ use ok_assets::kwd::KwdFile;
 
 use super::{CreatureCondition, World, WorldCreatureId, NEUTRAL_PLAYER_ID};
 use crate::keeper::{GOOD_PLAYER_ID, KEEPER1_ID};
+use crate::navigation::JavaRandom;
 use crate::world::research_work::AiState;
 use crate::world::MoodTask;
 
@@ -70,7 +71,7 @@ impl World {
     ///
     /// Вызывать после `HealthSystem` (`tick_health`) и до `DeathSystem`
     /// (`tick_death`), как в `GameLoopManager`.
-    pub fn tick_defeat(&mut self, _kwd: &KwdFile, time: f64) {
+    pub fn tick_defeat(&mut self, kwd: &KwdFile, time: f64) {
         let delay = (TURNS_BEFORE_CREATURES_GO - 0.5) / f64::from(self.logic_ticks_per_second());
         let due: Vec<u8> = self
             .defeats
@@ -79,31 +80,20 @@ impl World {
             .map(|defeat| defeat.player_id)
             .collect();
         for player_id in due {
-            // «Все существа ушли»: живые и дееспособные (не падающие в
-            // портал) ещё остались. Трупы и ушедшие не считаются.
-            let remaining = self.creatures.iter().any(|creature| {
-                creature.owner_id == player_id
-                    && !creature.removed
-                    && !creature.falling
-                    && creature.condition == CreatureCondition::Mobile
-            });
-            if remaining {
-                self.send_creatures_away(player_id);
+            // Java's Owner + CreatureComponent set includes corpses,
+            // unconscious creatures and those still falling into a portal.
+            if self.creatures.iter().any(|c| c.owner_id == player_id && !c.removed) {
+                self.send_creatures_away(kwd, player_id, time);
             } else if let Some(defeat) = self.defeats.get_mut(&player_id) {
                 defeat.creatures_gone = true;
             }
         }
     }
 
-    /// Порт `KeeperDefeatSystem.sendCreaturesAway` (Java KeeperDefeatSystem.java:
-    /// 262-304). Рабочий получает урон, равный его здоровью, чтобы никто не
-    /// вернул землю. Прочие существа уходят: как и `Leave.executeTask`, в
-    /// порте они помечаются падающими в портал (`CreatureFall(PORTAL_DROP)`).
-    /// Пленный (`CreatureImprisoned`) пропускается раньше всех, в том числе
-    /// рабочий. Прочие существа `LEFT_ALONE` — в руке, пытаемые, без
-    /// сознания/мёртвые, падающие, в замахе или с задачей `LEAVE` — не
-    /// трогаются.
-    fn send_creatures_away(&mut self, player_id: u8) {
+    /// Keep non-workers in the world until they reach a portal; without
+    /// one, retry after wandering. This is distinct from the actual portal
+    /// fall emitted by Leave.executeTask after arriving.
+    fn send_creatures_away(&mut self, kwd: &KwdFile, player_id: u8, time: f64) {
         let mut workers = Vec::new();
         let mut leaving = Vec::new();
         for (index, creature) in self.creatures.iter().enumerate() {
@@ -120,18 +110,17 @@ impl World {
                 }
                 continue;
             }
-            // `LEFT_ALONE`: к уже портированным состояниям добавлены пытки
-            // (`CreatureTortured`).
             if creature.hand_carried
                 || creature.tortured
                 || creature.condition != CreatureCondition::Mobile
-                || creature.falling
-                || creature.ai_state == Some(AiState::EnteringDungeon)
-                || creature.ai_state == Some(AiState::MeleeAttack)
-                || creature.ai_state == Some(AiState::CastSpell)
-                || creature
-                    .mood_work
-                    .is_some_and(|work| matches!(work.task, MoodTask::Leave { .. }))
+                || creature.falling || creature.fall_recovery.is_some()
+                || creature.hauled_by.is_some() || creature.slap_started_at.is_some()
+                || matches!(creature.ai_state, Some(
+                    AiState::EnteringDungeon | AiState::Stunned | AiState::MeleeAttack
+                    | AiState::CastSpell | AiState::Chicken
+                ))
+                || (creature.ai_state == Some(AiState::Wander) && !creature.stopped_or_at_walk_end())
+                || creature.mood_work.is_some_and(|work| matches!(work.task, MoodTask::Leave { .. }))
             {
                 continue;
             }
@@ -141,10 +130,25 @@ impl World {
         for (id, health) in workers {
             self.set_damage(id, health);
         }
+        let mut rng = JavaRandom::new((time.to_bits().rotate_right(22) ^ u64::from(player_id)) as i64);
         for id in leaving {
-            self.creatures[id.0].clear_tasks();
-            // `Leave.executeTask`: `CreatureFall(PORTAL_DROP)`.
-            self.creatures[id.0].falling = true;
+            let creature = &mut self.creatures[id.0];
+            creature.exit_state();
+            creature.clear_tasks();
+            creature.stop_navigation();
+            creature.ai_state = Some(AiState::Wander);
+            creature.recorded_state = Some(AiState::Wander);
+            creature.state_started_at = time;
+            if self.assign_leave_task(kwd, id, false) {
+                let creature = &mut self.creatures[id.0];
+                creature.ai_state = Some(AiState::Work);
+                creature.recorded_state = Some(AiState::Work);
+                if let Some(work) = creature.mood_work {
+                    self.navigate_to_mood_work(kwd, id, work, time);
+                }
+            } else {
+                self.navigate_to_random_point(kwd, id, time, &mut rng);
+            }
         }
     }
 
@@ -704,12 +708,18 @@ mod tests {
             .map(|(_, creature)| creature)
             .find(|creature| creature.owner_id == PLAYER && !creature.worker)
             .expect("other");
-        assert!(other.is_falling());
+        assert!(!other.is_falling());
+        assert_eq!(other.ai_state(), Some(AiState::Wander));
         assert!(!world.keeper_defeated(PLAYER).unwrap().creatures_gone);
 
-        // Урон применяется `HealthSystem`; рабочих больше нет в строю.
+        // No portal: even after worker damage the wanderer stays in the
+        // keeper's entity set, so the defeat continues to be processed.
         world.tick_health(&kwd, 1.0, 1.0);
         world.tick_defeat(&kwd, 1.1);
+        assert!(!world.keeper_defeated(PLAYER).unwrap().creatures_gone);
+        let remaining: Vec<_> = world.creatures().map(|(id, _)| id).collect();
+        for id in remaining { world.remove_creature(&kwd, id); }
+        world.tick_defeat(&kwd, 1.2);
         assert!(world.keeper_defeated(PLAYER).unwrap().creatures_gone);
     }
 
@@ -728,12 +738,49 @@ mod tests {
         world.creatures[tortured.0].tortured = true;
         world.creatures[imprisoned_worker.0].imprisoned = true;
 
-        world.send_creatures_away(PLAYER);
+        world.send_creatures_away(&kwd, PLAYER, 1.0);
 
         assert!(!world.creatures[imprisoned.0].falling);
         assert!(!world.creatures[tortured.0].falling);
-        assert!(world.creatures[free.0].falling);
+        assert!(!world.creatures[free.0].falling);
+        assert_eq!(world.creature(free).unwrap().ai_state(), Some(AiState::Wander));
         assert_eq!(world.creatures[imprisoned_worker.0].damage, None);
+    }
+
+    #[test]
+    fn defeated_creature_walks_to_a_portal_instead_of_falling_in_place() {
+        use ok_assets::kwd::catalog::TileConstruction;
+        let mut kwd = land_kwd();
+        kwd.rooms_by_terrain_id.as_mut().unwrap().get_mut(&ROOM_TERRAIN).unwrap()
+            .tile_construction = TileConstruction::ThreeByThree;
+        kwd.rooms.as_mut().unwrap().get_mut(&ROOM_TERRAIN).unwrap()
+            .tile_construction = TileConstruction::ThreeByThree;
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let creature = world.push_test_creature([4.0, 1.0], PLAYER, false, true);
+
+        world.send_creatures_away(&kwd, PLAYER, 1.0);
+        let creature = world.creature(creature).unwrap();
+        assert_eq!(creature.ai_state(), Some(AiState::Work));
+        assert!(!creature.is_falling());
+        assert!(creature.mood_work.is_some_and(|work| matches!(work.task, MoodTask::Leave { .. })));
+    }
+
+    #[test]
+    fn defeat_waits_for_unconscious_and_falling_entities_to_leave() {
+        let kwd = land_kwd();
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let unconscious = world.push_test_creature([4.0, 1.0], PLAYER, false, true);
+        let falling = world.push_test_creature([4.0, 1.0], PLAYER, false, true);
+        world.creatures[unconscious.0].condition = CreatureCondition::Unconscious;
+        world.creatures[falling.0].falling = true;
+        world.defeats.insert(PLAYER, KeeperDefeated { player_id: PLAYER, time: 0.0, creatures_gone: false });
+
+        world.tick_defeat(&kwd, 1.0);
+        assert!(!world.keeper_defeated(PLAYER).unwrap().creatures_gone);
+        world.creatures[unconscious.0].condition = CreatureCondition::Mobile;
+        world.tick_defeat(&kwd, 2.0);
+        assert_eq!(world.creature(unconscious).unwrap().ai_state(), Some(AiState::Wander));
+        assert!(!world.keeper_defeated(PLAYER).unwrap().creatures_gone);
     }
 
     /// E23: lastKeeperWins — последний выживший хранитель получает результат.

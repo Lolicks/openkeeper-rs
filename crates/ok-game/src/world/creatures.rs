@@ -721,16 +721,23 @@ enum DropRoomEffect {
     /// Бассейн Храма: существо приносится в жертву. `SacrificeController`
     /// не портирован, поэтому сброс отклоняется (TODO в вызове).
     Sacrifice,
-    /// Тюрьма или Комната Пыток: существо становится пленником/пытаемым,
-    /// падение не начинается. `imprisoned == false` означает пытки.
-    Captive { control_id: u8, imprisoned: bool },
+    /// Prison or free torture device: a captive does not fall.
+    Prisoner { control_id: u8 },
+    Torture { room: u32, device: super::WorldObjectId },
     /// Центр своего Портала: существо уходит из подземелья
     /// (`CreatureFall(PORTAL_DROP)`).
     Portal,
     /// Яма Арены: `CombatPitFighter`, контроль переходит хранителю Арены.
-    PitFighter { control_id: u8 },
+    PitFighter { control_id: u8, room: u32 },
     /// Своя тюрьма: пленник освобождается и сбрасывается обычным падением.
     ReleasePrisoner,
+}
+
+/// Stable identity retained until a spell leaves the caster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CreatureCastTarget {
+    Creature(WorldCreatureId),
+    Trap(usize),
 }
 
 /// Только состояние при загрузке; не FSM `CreatureAi`.
@@ -801,7 +808,7 @@ pub struct WorldCreature {
     /// `TaskComponent.taskStarted`: существо уже входит в обучаемый набор.
     pub(super) training_started: bool,
     /// `CombatPitFighter` (Арена ещё не перенесена).
-    pub(super) combat_pit_fighter: bool,
+    pub(super) combat_pit_room: Option<u32>,
     pub trigger_id: Option<u16>,
     pub condition: CreatureCondition,
     /// `Death.startTime`: с этого времени `DeathSystem` отсчитывает распад.
@@ -997,6 +1004,8 @@ pub struct WorldCreature {
     /// через `changeState` (Java `CreatureFallSystem` меняет состояние
     /// сразу, но в рулении нет ни def, ни rng для `IDLE.enter`).
     pub(super) landed_pending_idle: bool,
+    /// Pending GO_TO_SLEEP after a deliberate hand drop in the owner's Lair.
+    pub(super) lair_rest_on_landing: bool,
     /// `CreatureComponent.stunDuration` (не масштабируется уровнем).
     pub(super) stun_duration: f32,
     /// `Objective(KILL_PLAYER, игрок)` взбунтовавшегося существа.
@@ -1029,7 +1038,7 @@ pub struct WorldCreature {
     /// `CreatureSpells`: заклинания, доступные по уровню (`setSpells`).
     pub(super) spellbook: Vec<CreatureSpellSlot>,
     /// `CastShot`: заклинание, которое существо ещё не выпустило, и его цель.
-    pub(super) cast_pending: Option<(u8, WorldCreatureId)>,
+    pub(super) cast_pending: Option<(u8, CreatureCastTarget)>,
 }
 
 impl WorldCreature {
@@ -1085,7 +1094,7 @@ impl WorldCreature {
 
     /// `CombatPitFighter`: существо сброшено в яму Арены.
     pub fn is_combat_pit_fighter(&self) -> bool {
-        self.combat_pit_fighter
+        self.combat_pit_room.is_some()
     }
 
     /// Компонент `ReturnToHeroLair`: герой возвращается в Логово героев
@@ -1621,6 +1630,12 @@ struct Placed {
     tool: bool,
 }
 
+/// CreaturesController.getStartingGold: preserve the double operations in
+/// order, their truncation to int, and the absence of a cap.
+pub(super) fn starting_gold(percent: u16, max_gold: i32) -> i32 {
+    (f64::from(percent) * 0.01 * f64::from(max_gold)) as i32
+}
+
 impl World {
     pub(super) fn load_creatures(&mut self, kwd: &KwdFile) {
         let (Some(things), Some(definitions)) = (&kwd.things, &kwd.creatures) else {
@@ -1782,7 +1797,6 @@ impl World {
                 &base,
                 owner,
                 condition,
-                corpse,
                 peaceful,
                 dies_instantly,
                 attrs,
@@ -1815,7 +1829,6 @@ impl World {
         base: &CreatureThing,
         owner: u8,
         condition: CreatureCondition,
-        corpse: bool,
         peaceful: bool,
         dies_instantly: bool,
         attrs: super::experience::LevelAttributes,
@@ -1861,16 +1874,15 @@ impl World {
                 experience_work_time: None,
                 training_task: false,
                 training_started: false,
-                combat_pit_fighter: false,
+                combat_pit_room: None,
                 trigger_id: (base.trigger_id != 0).then_some(base.trigger_id),
                 condition,
-                dead_body_since: corpse.then_some(0.0),
+                // An editor creature that dies immediately also gets Death(now).
+                dead_body_since: (condition == CreatureCondition::Dead).then_some(self.game_time),
                 removed: false,
                 health: (condition != CreatureCondition::Dead)
                     .then_some(Health { current, maximum }),
-                // `getStartingGold`: `(int) (percent * 0.01 * maxGold)`; float
-                // точно не даёт целого при 100 %, поэтому округление вниз.
-                gold: (i32::from(base.gold_held) * attrs.max_gold / 100).min(attrs.max_gold),
+                gold: starting_gold(base.gold_held, attrs.max_gold),
                 max_gold: attrs.max_gold,
                 efficiency: 80, // CreaturesController устанавливает CreatureEfficiency при создании.
                 hand_carried: false,
@@ -1954,7 +1966,8 @@ impl World {
                 hunger_fill: attrs.hunger_fill,
                 eat_work: None,
                 // CreaturesController: сон только при timeSleep > 0, без кровати
-                sleep: (def.attributes.time_sleep > 0).then(|| super::CreatureSleep::new(0.0)),
+                sleep: (def.attributes.time_sleep > 0)
+                    .then(|| super::CreatureSleep::new(self.game_time)),
                 lair_work: None,
                 pay: attrs.pay,
                 creature_pay: None,
@@ -1976,6 +1989,7 @@ impl World {
                 fall: None,
                 fall_recovery: None,
                 landed_pending_idle: false,
+                lair_rest_on_landing: false,
                 stun_duration: def.attributes.stun_duration,
                 kill_player: None,
                 senses: (condition != CreatureCondition::Dead).then_some(super::combat::Senses {
@@ -2057,7 +2071,6 @@ impl World {
             &base,
             owner_id,
             CreatureCondition::Mobile,
-            false,
             false,
             false,
             attrs,
@@ -2166,12 +2179,16 @@ impl World {
         }
         let creature_id = self.creatures[id.0].creature_id;
         let position = self.creatures[id.0].pose.position;
+        if self.creatures[id.0].tortured_info.is_some() {
+            self.leave_device(id);
+        }
         // Порт `CreatureController.pickUpCreature`: статистика поднятий.
         self.player_stats_mut(player_id)
             .creature_picked_up_id(creature_id);
         let creature = &mut self.creatures[id.0];
         creature.hand_carried = true;
         creature.pending_sacrifice = false;
+        creature.lair_rest_on_landing = false;
         // Порт `GameWorldController.putToKeeperHand`: автомат и всё, что
         // он вёл (задачу снимает ИИ при виде пропавшего `CreatureAi`, в
         // Rust — здесь, чтобы резервы комнат не зависали), цель и боец
@@ -2186,9 +2203,9 @@ impl World {
         creature.attack_door = None;
         creature.back_off = None;
         creature.cast_pending = None;
+        // Pickup cancels the hit, not the CreatureMeleeAttack cooldown.
         creature.melee_hit = None;
-        creature.melee.started_at = None;
-        creature.combat_pit_fighter = false;
+        creature.combat_pit_room = None;
         creature.recuperating = None;
         creature.imprisoned = false;
         creature.tortured = false;
@@ -2294,19 +2311,22 @@ impl World {
             if imp && room.owner_id == creature_owner_id {
                 return DropRoomEffect::None;
             }
-            return DropRoomEffect::Captive {
-                control_id: room.owner_id,
-                imprisoned: false,
+            let Some(room_index) = self.tile(tile.0, tile.1).and_then(|state| state.room_id) else {
+                return DropRoomEffect::None;
             };
+            if !room.destroyed {
+                if let Some(device) = self.free_torture_device(room_index, definition, tile) {
+                    return DropRoomEffect::Torture { room: room_index, device };
+                }
+            }
+            // Full: no captive state/control is installed.
+            return DropRoomEffect::None;
         }
         if definition.name.eq_ignore_ascii_case("Prison")
             && room.inside_coordinates().contains(&tile)
         {
             if room.owner_id != creature_owner_id {
-                return DropRoomEffect::Captive {
-                    control_id: room.owner_id,
-                    imprisoned: true,
-                };
+                return DropRoomEffect::Prisoner { control_id: room.owner_id };
             }
             return DropRoomEffect::ReleasePrisoner;
         }
@@ -2315,9 +2335,9 @@ impl World {
             && !worker
             && room.inside_coordinates().contains(&tile)
         {
-            return DropRoomEffect::PitFighter {
-                control_id: room.owner_id,
-            };
+            if let Some(index) = self.tile(tile.0, tile.1).and_then(|tile| tile.room_id) {
+                return DropRoomEffect::PitFighter { control_id: room.owner_id, room: index };
+            }
         }
         DropRoomEffect::None
     }
@@ -2371,8 +2391,17 @@ impl World {
         // Порт `GameWorldController.dropCreature`: особые комнаты — Храм,
         // Портал, Тюрьма/Пытки, Арена.
         let effect = self.drop_room_effect(tile, owner_id, creature_id, worker);
+        let lair_rest = matches!(effect, DropRoomEffect::None)
+            && creature.sleep.is_some()
+            && self.tile(tile.0, tile.1).and_then(|tile| tile.room_id).is_some_and(|room| {
+                self.lairs.contains_key(&room)
+                    && self.rooms.get(room as usize)
+                        .is_some_and(|state| !state.destroyed && state.owner_id == owner_id)
+            });
 
+        let electrocutable = self.hand_catalog.electrocutable_creatures.contains(&creature_id);
         let creature = &mut self.creatures[id.0];
+        creature.lair_rest_on_landing = lair_rest;
         creature.pose.position = position;
         creature.hand_carried = false;
         creature.fall_recovery = None;
@@ -2388,22 +2417,25 @@ impl World {
                 creature.falling = false;
                 creature.fall = None;
                 creature.pending_sacrifice = true;
-                creature.combat_pit_fighter = false;
+                creature.combat_pit_room = None;
             }
             // Порт `tortureOrImprisonment`: без падения, на полу комнаты.
-            DropRoomEffect::Captive {
-                control_id,
-                imprisoned,
-            } => {
+            DropRoomEffect::Prisoner { control_id } => {
                 no_fall_landing = true;
                 creature.falling = false;
                 creature.fall = None;
                 creature.control_id = control_id;
-                creature.imprisoned = imprisoned;
-                // TODO(U7): GameWorldController.java:1429-1443 — устройств пыток
-                // (`RoomTortureeControl`) в Rust нет, храним только статус.
-                creature.tortured = !imprisoned;
-                creature.combat_pit_fighter = false;
+                creature.imprisoned = true;
+                creature.tortured = false;
+                creature.combat_pit_room = None;
+            }
+            DropRoomEffect::Torture { room, device } => {
+                no_fall_landing = true;
+                creature.falling = false;
+                creature.fall = None;
+                creature.imprisoned = false;
+                creature.combat_pit_room = None;
+                self.place_torture_victim(room, id, device, electrocutable);
             }
             // Порт `ThreeByThreeController.isLeavingDungeon` +
             // `CreatureFall(PORTAL_DROP)`: проваливается и уходит из мира
@@ -2418,10 +2450,8 @@ impl World {
             }
             // Порт `CombatPitController.addFighter`: флаг бойца и контроль
             // хранителя Арены; падение обычное (`DROPPED`).
-            DropRoomEffect::PitFighter { control_id } => {
-                // TODO(U7): GameWorldController.java:1448 — система боёв Арены
-                // (`CombatPitFighter`/`CombatPitController`) не портирована.
-                creature.combat_pit_fighter = true;
+            DropRoomEffect::PitFighter { control_id, room } => {
+                creature.combat_pit_room = Some(room);
                 creature.control_id = control_id;
                 creature.fall = Some(CreatureFall {
                     fall_type: FallType::Dropped,
@@ -2435,7 +2465,7 @@ impl World {
                 creature.imprisoned = false;
                 creature.tortured = false;
                 creature.control_id = owner_id;
-                creature.combat_pit_fighter = false;
+                creature.combat_pit_room = None;
                 creature.fall = Some(CreatureFall {
                     fall_type: FallType::Dropped,
                     height: DROP_HEIGHT,
@@ -2446,7 +2476,7 @@ impl World {
                 // Обычная земля/комната: контроль возвращается владельцу,
                 // `CreatureFall(DROPPED)` роняет существо с оглушением.
                 creature.control_id = owner_id;
-                creature.combat_pit_fighter = false;
+                creature.combat_pit_room = None;
                 creature.fall = Some(CreatureFall {
                     fall_type: FallType::Dropped,
                     height: DROP_HEIGHT,
@@ -3528,7 +3558,7 @@ impl World {
             experience_work_time: None,
             training_task: false,
             training_started: false,
-            combat_pit_fighter: false,
+            combat_pit_room: None,
             trigger_id: None,
             condition: CreatureCondition::Mobile,
             dead_body_since: None,
@@ -3636,6 +3666,7 @@ impl World {
             fall: None,
             fall_recovery: None,
             landed_pending_idle: false,
+            lair_rest_on_landing: false,
             stun_duration: 0.0,
             kill_player: None,
             senses: None,
@@ -3712,6 +3743,109 @@ mod tests {
         };
         let world = World::new(&kwd, &[OWNER]).expect("world");
         (kwd, world)
+    }
+
+    #[test]
+    fn preplaced_instantly_dying_hero_expires_on_dead_body_deadline() {
+        use ok_assets::kwd::things::GoodCreature;
+
+        let (mut kwd, _) = fixture();
+        kwd.creatures = Some([(
+            1,
+            Creature {
+                creature_id: 1,
+                attributes: ok_assets::kwd::creatures::CreatureAttributes {
+                    hp: 100,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )].into());
+        kwd.things = Some(vec![Thing::GoodCreature(GoodCreature {
+            base: CreatureThing {
+                creature_id: 1,
+                pos_x: 2,
+                pos_y: 2,
+                level: 1,
+                initial_health: 100,
+                flags: thing_creature_flag::START_AS_DYING,
+                ..Default::default()
+            },
+            flags2: thing_creature_flag2::DIES_INSTANTLY,
+            ..Default::default()
+        })]);
+        let decay = ok_assets::kwd::variables::MiscType::DeadBodyDiesAfterSeconds.value();
+        kwd.vars.variables.insert(decay, MiscVariable {
+            variable_id: decay,
+            value: 4.0,
+            ..Default::default()
+        });
+
+        let mut world = World::new(&kwd, &[OWNER, GOOD_PLAYER_ID as u8]).unwrap();
+        let body = WorldCreatureId(0);
+        assert_eq!(world.creatures[body.0].condition, CreatureCondition::Dead);
+        assert_eq!(world.creatures[body.0].dead_body_since, Some(0.0));
+        world.game_time = 3.75;
+        world.tick_death(&kwd, 0.25);
+        assert!(!world.creatures[body.0].removed);
+        world.game_time = 4.0;
+        world.tick_death(&kwd, 0.25);
+        assert!(world.creatures[body.0].removed);
+    }
+
+    #[test]
+    fn placed_creature_gold_uses_unclamped_java_double_truncation() {
+        use ok_assets::kwd::things::KeeperCreature;
+
+        let (mut kwd, _) = fixture();
+        kwd.creatures = Some([(
+            1,
+            Creature {
+                creature_id: 1,
+                attributes: ok_assets::kwd::creatures::CreatureAttributes {
+                    max_gold_held: 100,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )].into());
+        let cases = [(0, 0), (29, 28), (58, 57), (125, 125)];
+        kwd.things = Some(cases.iter().enumerate().map(|(index, &(percentage, _))| {
+            Thing::KeeperCreature(KeeperCreature {
+                player_id: OWNER,
+                base: CreatureThing {
+                    creature_id: 1,
+                    pos_x: index as i32 + 1,
+                    pos_y: 2,
+                    level: 1,
+                    initial_health: 100,
+                    gold_held: percentage,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        }).collect());
+
+        let world = World::new(&kwd, &[OWNER]).unwrap();
+        assert_eq!(
+            world.creatures().map(|(_, creature)| creature.gold).collect::<Vec<_>>(),
+            cases.map(|(_, expected)| expected),
+        );
+    }
+
+    #[test]
+    fn hand_pickup_cancels_pending_strike_but_preserves_cooldown() {
+        let (_kwd, mut world) = fixture();
+        let attacker = world.push_test_creature([2.0, 2.0], OWNER, false, true);
+        let target = world.push_test_creature([3.0, 2.0], OWNER, false, true);
+        world.creatures[attacker.0].melee.started_at = Some(10.0);
+        world.creatures[attacker.0].melee_hit =
+            Some(crate::world::combat::MeleeHit::creature(target, 11.0));
+
+        assert_eq!(world.take_hand_creature_by_id(OWNER, attacker), Some(attacker));
+        assert!(world.creatures[attacker.0].melee_hit.is_none());
+        assert!(world.drop_hand_creature_at_for_player(attacker, (2, 2), OWNER));
+        assert_eq!(world.creatures[attacker.0].melee.started_at, Some(10.0));
     }
 
     /// C15: сброс из руки начинает `CreatureFall(DROPPED)` с высоты
@@ -3838,7 +3972,7 @@ mod tests {
             creature.recorded_state = Some(AiState::Work);
             creature.research_work = Some(crate::world::research_work::test_research_work(true));
             creature.attack_target = Some(other);
-            creature.combat_pit_fighter = true;
+            creature.combat_pit_room = Some(0);
             creature.imprisoned = true;
             creature.follow_target = Some(other);
         }

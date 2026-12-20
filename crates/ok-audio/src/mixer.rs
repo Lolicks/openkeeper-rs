@@ -109,6 +109,16 @@ impl PcmRing {
         }
     }
 
+    /// Append only whole stereo frames that fit without overwriting unread
+    /// audio, returning the number of accepted samples.
+    pub fn write_available(&self, samples: &[i16]) -> usize {
+        let Ok(mut buffer) = self.buffer.lock() else { return 0 };
+        let free = buffer.capacity().saturating_sub(buffer.len());
+        let count = free.min(samples.len()) / CHANNELS * CHANNELS;
+        buffer.extend(samples[..count].iter().copied().map(f32::from));
+        count
+    }
+
     /// Завершает запись: голос доиграет остаток буфера и кончится.
     pub fn finish(&self) {
         self.finished.store(true, Ordering::Release);
@@ -673,6 +683,16 @@ fn mix_stream_voice(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn pcm_stream_writer_does_not_overwrite_unread_samples() {
+        let ring = PcmRing::new(22_050, 2);
+        assert_eq!(ring.write_available(&[1, 2, 3]), 2);
+        assert_eq!(ring.write_available(&[4, 5, 6, 7]), 2);
+        assert_eq!(ring.write_available(&[8, 9]), 0);
+        assert_eq!(ring.buffered_samples(), [1, 2, 4, 5]);
+    }
+
     use super::*;
 
     fn voice(samples: &[i16], rate: u32, category: MixCategory) -> Voice {

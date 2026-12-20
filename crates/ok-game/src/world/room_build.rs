@@ -4,7 +4,10 @@
 //!
 //! Оригинал: Copyright (C) 2014-2026 OpenKeeper, GPL-3.0-or-later.
 
-use ok_assets::kwd::KwdFile;
+use std::collections::BTreeMap;
+
+use ok_assets::kwd::catalog::room_flag;
+use ok_assets::kwd::{BridgeTerrainType, KwdFile};
 
 use super::{AiState, World};
 use crate::navigation::Point;
@@ -58,6 +61,9 @@ struct ActiveSelection {
     /// на `isConstructionBlocked` («Queued tiles can have changed ownership,
     /// terrain or occupants»).
     plots: Vec<Point>,
+    /// Bridges are validated as a whole. Recheck the original liquid,
+    /// not whether the earlier diagonal waves have reached the shore.
+    bridge_origins: Option<BTreeMap<Point, u8>>,
     /// Java `placementAnnounced` из `Consumer`: `ROOM_TILES_LAID` приходит
     /// один раз на всю закладку, а не на каждую волну.
     placement_announced: bool,
@@ -100,6 +106,7 @@ impl RoomActionQueue {
                 wave: 0,
                 prepared: false,
                 plots: Vec::new(),
+                bridge_origins: None,
                 placement_announced: false,
                 changed: Vec::new(),
             });
@@ -182,8 +189,18 @@ impl World {
                     );
                     // Java `selected`: проверенные plots — волна строит только
                     // их и якорит `ROOM_TILES_LAID` в их углу.
-                    request.plots = placement.plots.clone();
-                    placement.is_valid()
+                    let bridge = kwd.rooms.as_ref()
+                        .and_then(|rooms| rooms.get(&room_id))
+                        .is_some_and(|room| room.has_flag(room_flag::PLACEABLE_ON_LAVA)
+                            || room.has_flag(room_flag::PLACEABLE_ON_WATER));
+                    if bridge && placement.is_valid() {
+                        request.bridge_origins = Some(placement.plots.iter().filter_map(|&(x, y)| {
+                            self.tile(x, y).map(|tile| ((x, y), tile.terrain_id))
+                        }).collect());
+                    }
+                    let valid = placement.is_valid();
+                    request.plots = placement.plots;
+                    valid
                 }
                 RoomSelectionKind::Sell => {
                     // Java `sell`: только одиночный тайл сначала продаёт
@@ -204,14 +221,7 @@ impl World {
         let wave = RoomActionQueue::next_wave(request);
         let changed = match request.selection.kind {
             RoomSelectionKind::Build { room_id } => {
-                self.apply_build_wave(
-                    kwd,
-                    room_id,
-                    player_id,
-                    &wave,
-                    &request.plots,
-                    &mut request.placement_announced,
-                )
+                self.apply_build_wave(kwd, room_id, &wave, request)
             }
             RoomSelectionKind::Sell => self.sell_tiles(kwd, &wave, player_id),
         };
@@ -220,16 +230,16 @@ impl World {
     }
 
     /// `TaskManager.resetCreatures(playerId)` по завершении выбора комнаты:
-    /// существа игрока сбрасывают задачи в `IDLE`, если они стоят в `IDLE`
-    /// (не рабочий или без пути) или это не рабочий в `WORK`, идущий к
+    /// существа игрока сбрасывают задачи в `IDLE`, если они в `IDLE`
+    /// (не рабочий или рабочий с маршрутом) или не рабочий в `WORK`, идущий к
     /// комнате задачи (`isWalkingToJobRoom`). Существа в бою, еде, сне и
     /// прочих состояниях не трогаются.
     ///
     /// `stopCreature` в Java снимает только `Navigation`. В порте
     /// безработный рабочий получает новую задачу из очереди только по
     /// `worker_lost_task` (так `IDLE` замечает снятую задачу), а `exit_state`
-    /// для `WORK` очищает задачи; поэтому флаг ставится, если у существа
-    /// была задача.
+    /// для `WORK` очищает задачи; флаг также будит остановленного
+    /// бездельника-рабочего в ближайшем такте.
     pub(super) fn reset_creatures(&mut self, player_id: u8) {
         let time = self.game_time;
         for index in 0..self.creatures.len() {
@@ -239,7 +249,7 @@ impl World {
             }
             let in_idle = creature.ai_state.is_none_or(|state| state == AiState::Idle);
             let reset = if in_idle {
-                !creature.worker || creature.navigation().is_none()
+                !creature.worker || creature.navigation().is_some()
             } else {
                 !creature.worker
                     && creature.ai_state == Some(AiState::Work)
@@ -249,10 +259,10 @@ impl World {
                 // `changeState(IDLE)`: `exit` прежнего состояния (у WORK
                 // снимает задачи), `enter` нового в порте отложен до такта
                 // безработных; флаг заставляет его искать работу.
-                let had_work = self.creatures[index].ai_state == Some(AiState::Work);
+                let repick = creature.worker || creature.ai_state == Some(AiState::Work);
                 self.creatures[index].stop_navigation();
                 self.creatures[index].exit_state();
-                if had_work {
+                if repick {
                     self.creatures[index].worker_lost_task = true;
                 }
                 self.creatures[index].ai_state = Some(AiState::Idle);
@@ -270,16 +280,41 @@ impl World {
         if matches!(creature.lair_work, Some(super::LairWork::Claim { .. })) {
             return false;
         }
-        let target = creature.lair_work.map(|work| work.tile()).or_else(|| {
-            creature.pay_work.map(|work| work.tile)
-        });
-        let Some(target) = target else {
+        let center = |(x, y): Point| [f32::from(x), f32::from(y)];
+        let centered = |tile: Point| (tile, center(tile));
+        let target = if let Some(work) = creature.research_work {
+            Some((work.furniture_tile, work.position))
+        } else if let Some(work) = creature.manufacture_work {
+            Some((work.bench_tile, work.position))
+        } else if let Some(work) = creature.train_work {
+            Some((work.dummy_tile, work.position))
+        } else if let Some(work) = creature.guard_work {
+            Some((work.reserved_tile, center(work.post)))
+        } else if let Some(work) = creature.pray_work {
+            Some((work.tile, work.position))
+        } else if let Some(work) = creature.torture_work {
+            Some((work.device_tile, work.position))
+        } else if let Some(work) = creature.gamble_work {
+            Some((work.furniture_tile, work.position))
+        } else if let Some(work) = creature.collect_work {
+            Some(centered(work.tile))
+        } else if let Some(work) = creature.eat_work {
+            let position = self.object(work.food).map_or(center(work.tile), |food| {
+                [food.position[0], food.position[2]]
+            });
+            Some((work.tile, position))
+        } else if let Some(work) = creature.lair_work {
+            Some(centered(work.tile()))
+        } else if let Some(work) = creature.pay_work {
+            Some((work.tile, work.work_position.unwrap_or_else(|| center(work.tile))))
+        } else {
+            creature.mood_work.map(|work| centered(work.tile))
+        };
+        let Some((target, exact)) = target else {
             return false;
         };
-        if creature.is_at_work_target(
-            [f32::from(target.0), f32::from(target.1)],
-            [f32::from(target.0), f32::from(target.1)],
-        ) {
+        let approach = crate::movement::position_tile(exact).unwrap_or(target);
+        if creature.is_at_work_target(center(approach), exact) {
             return false;
         }
         let Some(creature_tile) = crate::movement::position_tile(creature.pose.position) else {
@@ -297,11 +332,12 @@ impl World {
         &mut self,
         kwd: &KwdFile,
         room_id: u8,
-        player_id: u8,
         wave: &[(i32, i32)],
-        plots: &[(u16, u16)],
-        placement_announced: &mut bool,
+        request: &mut ActiveSelection,
     ) -> Vec<Point> {
+        let player_id = request.selection.player_id;
+        let plots = &request.plots;
+        let bridge_origins = request.bridge_origins.as_ref();
         let Some(room) = kwd.rooms.as_ref().and_then(|rooms| rooms.get(&room_id)).cloned() else {
             return Vec::new();
         };
@@ -310,14 +346,17 @@ impl World {
             let (Ok(tx), Ok(ty)) = (u16::try_from(x), u16::try_from(y)) else {
                 continue;
             };
-            // Java: `!selected.containsKey(tile) || isConstructionBlocked(tile)
-            // || !isBuildable(...) || !payForRoom(...)` — каждый тайл волны
-            // повторно проходит проверку блокировки («Queued tiles can have
-            // changed ownership, terrain or occupants»).
-            if !plots.contains(&(tx, ty))
-                || self.is_construction_blocked((tx, ty))
-                || !self.is_buildable(kwd, tx, ty, player_id, room_id)
-            {
+            let point = (tx, ty);
+            if !plots.contains(&point) || self.is_construction_blocked(point) {
+                continue;
+            }
+            let still_buildable = match bridge_origins {
+                Some(origins) => self.tile(tx, ty).is_some_and(|tile| {
+                    origins.get(&point) == Some(&tile.terrain_id)
+                }),
+                None => self.is_buildable(kwd, tx, ty, player_id, room_id),
+            };
+            if !still_buildable {
                 continue;
             }
             if !self.pay_for_room(&room, 1, player_id) {
@@ -336,8 +375,8 @@ impl World {
         // (`placementAnnounced`) в её верхнем левом тайле — `(minX, minY)`
         // всех plots, не первый построенный тайл; и `ROOM_TILE_BUILT` на
         // каждый построенный тайл.
-        self.notify_room_build_events(room_id, plots, &built, !*placement_announced);
-        *placement_announced = true;
+        self.notify_room_build_events(room_id, plots, &built, !request.placement_announced);
+        request.placement_announced = true;
         built
     }
 
@@ -351,11 +390,19 @@ impl World {
         room: &ok_assets::kwd::catalog::Room,
         player_id: u8,
     ) {
-        if let Some(tile) = self.tile_mut(x, y) {
-            // `buildRoomTiles`: владелец и террейн комнаты.
-            tile.owner_id = player_id;
+        let Some(tile) = self.tile_mut(x, y) else { return };
+        // Java buildRoomTiles only replaces the owner and terrain. The
+        // tile keeps its existing health, gold and random texture index.
+        tile.set_owner_id(player_id);
+        tile.set_terrain_id(room.terrain_id);
+        if !room.has_flag(room_flag::PLACEABLE_ON_LAND) {
+            tile.mana_gain = crate::map_data::BRIDGE_MANA_GAIN as i16;
         }
-        self.change_terrain(kwd, x, y, room.terrain_id);
+        let burns = room.room_id == super::decay::WOODEN_BRIDGE_ROOM_ID
+            && tile.bridge == BridgeTerrainType::Lava;
+        if burns {
+            self.add_wooden_bridge_decay(kwd, x, y);
+        }
         let point = (x, y);
         let mut adjacent = Vec::new();
         // For one slab Java iterates its default-capacity HashSet<Point>.
@@ -621,6 +668,7 @@ mod tests {
             wave: 0,
             prepared: false,
             plots: Vec::new(),
+            bridge_origins: None,
             placement_announced: false,
             changed: Vec::new(),
         };
@@ -641,6 +689,7 @@ mod tests {
             wave: 0,
             prepared: false,
             plots: Vec::new(),
+            bridge_origins: None,
             placement_announced: false,
             changed: Vec::new(),
         };
@@ -855,6 +904,10 @@ mod tests {
         assert_eq!(world.gold_max(PLAYER), 3000);
         assert_eq!(world.treasury(left).unwrap().used_capacity(), 850);
         assert_eq!(world.keeper(PLAYER).unwrap().gold(), 850);
+        // The new pile exists immediately, but positional lookups use the
+        // tick's snapshot. Advance that snapshot before checking its tile.
+        assert_eq!(world.loose_gold_at((4, 2)), 0);
+        world.begin_gold_lookup_tick();
         assert_eq!(world.loose_gold_at((4, 2)), 150);
         world.tick_loose_objects(&kwd);
         assert_eq!(world.loose_gold_at((4, 2)), 0);
@@ -1003,6 +1056,181 @@ mod tests {
         assert_eq!(storage.max_capacity(), 3);
         assert!(world.lair(retired).is_none());
         assert!(old_beds.iter().all(|&(_, bed)| world.object(bed).is_some()));
+    }
+
+    const WATER: u8 = 21;
+    const WATER_ALT: u8 = 22;
+    const LAVA: u8 = 23;
+    const BRIDGE: u8 = 24;
+    const WOOD_BRIDGE: u8 = super::super::decay::WOODEN_BRIDGE_ROOM_ID;
+
+    fn bridge_world(liquid: u8) -> (KwdFile, World) {
+        build_test_world(|kwd| {
+            let map = kwd.map.as_mut().unwrap();
+            for x in 2..=4 {
+                map.tiles[6 + x].terrain_id = liquid;
+                map.tiles[6 + x].player_id = NEUTRAL;
+            }
+            // The leftmost liquid tile touches our shore; the others cannot
+            // pass a per-tile adjacency check before the bridge exists.
+            for x in 3..=4 {
+                map.tiles[12 + x].terrain_id = ROCK;
+                map.tiles[12 + x].player_id = NEUTRAL;
+            }
+            for (terrain_id, flags, mana_gain) in [
+                (WATER, terrain_flag::WATER, 3),
+                (WATER_ALT, terrain_flag::WATER, 3),
+                (LAVA, terrain_flag::LAVA, 7),
+                (BRIDGE, terrain_flag::OWNABLE | terrain_flag::ROOM, 9),
+            ] {
+                kwd.terrain_tiles.as_mut().unwrap().insert(terrain_id, Terrain {
+                    terrain_id, flags, mana_gain, ..Terrain::default()
+                });
+            }
+            kwd.lava_terrain_id = Some(LAVA);
+            kwd.water_terrain_id = Some(WATER);
+            let room = Room {
+                room_id: WOOD_BRIDGE,
+                terrain_id: BRIDGE,
+                flags: room_flag::BUILDABLE | room_flag::PLACEABLE_ON_WATER
+                    | room_flag::PLACEABLE_ON_LAVA,
+                cost: 100,
+                ..Room::default()
+            };
+            kwd.rooms.as_mut().unwrap().insert(WOOD_BRIDGE, room.clone());
+            kwd.rooms_by_terrain_id.as_mut().unwrap().insert(BRIDGE, room);
+            let variable_id = MiscType::WoodBridgeLifeOnLavaSeconds.value();
+            kwd.vars.variables.insert(variable_id, ok_assets::kwd::variables::MiscVariable {
+                variable_id,
+                value: 5.0,
+                ..Default::default()
+            });
+        })
+    }
+
+    #[test]
+    fn accepted_bridge_builds_far_end_before_shore() {
+        let (kwd, mut world) = bridge_world(WATER);
+        assert_eq!(world.add_gold(&kwd, PLAYER, None, 1000), 0);
+        assert!(!world.is_buildable(&kwd, 4, 1, PLAYER, WOOD_BRIDGE));
+        world.queue_room_build((2, 1), (4, 1), WOOD_BRIDGE, PLAYER);
+        world.process_room_actions(&kwd);
+        assert_eq!(world.tile(4, 1).unwrap().terrain_id, BRIDGE);
+        assert_eq!(world.tile(2, 1).unwrap().terrain_id, WATER);
+        for _ in 0..2 {
+            world.process_room_actions(&kwd);
+        }
+        let first = world.tile(4, 1).unwrap().room_id;
+        assert!(first.is_some());
+        for x in 2..=4 {
+            let tile = world.tile(x, 1).unwrap();
+            assert_eq!(tile.room_id, first);
+            assert_eq!(tile.owner_id, PLAYER);
+            assert_eq!(tile.mana_gain, 1);
+            assert!(!world.has_wooden_bridge_decay(x, 1));
+        }
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 700);
+    }
+
+    #[test]
+    fn bridge_wave_does_not_build_or_charge_if_original_liquid_changed() {
+        let (kwd, mut world) = bridge_world(WATER);
+        assert_eq!(world.add_gold(&kwd, PLAYER, None, 1000), 0);
+        world.queue_room_build((2, 1), (4, 1), WOOD_BRIDGE, PLAYER);
+        world.process_room_actions(&kwd);
+        assert_eq!(world.tile(4, 1).unwrap().terrain_id, BRIDGE);
+        world.tile_mut(3, 1).unwrap().set_terrain_id(WATER_ALT);
+        assert!(world.is_buildable(&kwd, 3, 1, PLAYER, WOOD_BRIDGE));
+        world.process_room_actions(&kwd);
+        assert_eq!(world.tile(3, 1).unwrap().terrain_id, WATER_ALT);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 900);
+        world.process_room_actions(&kwd);
+        assert_eq!(world.tile(2, 1).unwrap().terrain_id, BRIDGE);
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 800);
+    }
+
+    #[test]
+    fn newly_built_wooden_bridge_on_lava_expires_at_placement_time_plus_lifetime() {
+        let (kwd, mut world) = bridge_world(LAVA);
+        assert_eq!(world.add_gold(&kwd, PLAYER, None, 1000), 0);
+        world.game_time = 10.0;
+        world.queue_room_build((2, 1), (2, 1), WOOD_BRIDGE, PLAYER);
+        world.process_room_actions(&kwd);
+        assert_eq!(world.tile(2, 1).unwrap().terrain_id, BRIDGE);
+        assert!(world.has_wooden_bridge_decay(2, 1));
+        assert_eq!(world.tile(2, 1).unwrap().mana_gain, 1);
+
+        world.game_time = 14.9;
+        world.tick_wooden_bridge_decay(&kwd);
+        assert_eq!(world.tile(2, 1).unwrap().terrain_id, BRIDGE);
+        world.game_time = 15.0;
+        world.tick_wooden_bridge_decay(&kwd);
+        let tile = world.tile(2, 1).unwrap();
+        assert_eq!(tile.terrain_id, LAVA);
+        assert_eq!(tile.mana_gain, 7);
+        assert_eq!(tile.room_id, None);
+        assert!(!world.has_wooden_bridge_decay(2, 1));
+    }
+
+    #[test]
+    fn land_construction_keeps_health_gold_mana_and_texture_index() {
+        let (kwd, mut world) = build_test_world(|_| {});
+        assert_eq!(world.add_gold(&kwd, PLAYER, None, 1000), 0);
+        let tile = world.tile_mut(4, 1).unwrap();
+        tile.health = 19;
+        tile.max_health = 71;
+        tile.gold = 11;
+        tile.mana_gain = 6;
+        tile.random_texture_index = 13;
+        world.queue_room_build((4, 1), (4, 1), 1, PLAYER);
+        world.process_room_actions(&kwd);
+        let tile = world.tile(4, 1).unwrap();
+        assert_eq!(tile.terrain_id, TREASURY);
+        assert_eq!((tile.health, tile.max_health, tile.gold), (19, 71, 11));
+        assert_eq!((tile.mana_gain, tile.random_texture_index), (6, 13));
+    }
+
+    #[test]
+    fn room_selection_completion_resets_walking_workers_and_jobs_outside_their_room() {
+        use crate::movement::Route;
+        use crate::world::research_work::test_research_work;
+
+        let (kwd, mut world) = build_test_world(|_| {});
+        let treasury = &kwd.rooms.as_ref().unwrap()[&1];
+        world.build_room_tile(&kwd, 3, 2, treasury, PLAYER);
+        let worker_walk = world.push_test_creature([1.0, 1.0], PLAYER, true, false);
+        let worker_still = world.push_test_creature([1.0, 2.0], PLAYER, true, false);
+        let research_walk = world.push_test_creature([4.0, 1.0], PLAYER, false, false);
+        let research_inside = world.push_test_creature([2.0, 2.0], PLAYER, false, false);
+        let route = || Route { target: (3, 2), face: None, waypoints: vec![[3.0, 2.0]] };
+        for id in [worker_walk, worker_still] {
+            world.creatures[id.0].ai_state = Some(AiState::Idle);
+            world.creatures[id.0].state_started_at = 0.0;
+        }
+        world.creatures[worker_walk.0].navigation = Some(route());
+        for id in [research_walk, research_inside] {
+            let mut work = test_research_work(false);
+            work.furniture_tile = (3, 2);
+            work.destination = (3, 2);
+            work.position = [3.0, 2.0];
+            world.creatures[id.0].research_work = Some(work);
+            world.creatures[id.0].ai_state = Some(AiState::Work);
+            world.creatures[id.0].navigation = Some(route());
+        }
+        world.game_time = 42.0;
+
+        world.reset_creatures(PLAYER);
+
+        assert!(world.creatures[worker_walk.0].navigation().is_none());
+        assert!(world.creatures[worker_walk.0].worker_lost_task);
+        assert_eq!(world.creatures[worker_walk.0].state_started_at, 42.0);
+        assert_eq!(world.creatures[worker_still.0].state_started_at, 0.0);
+        assert!(!world.creatures[worker_still.0].worker_lost_task);
+        assert_eq!(world.creatures[research_walk.0].ai_state, Some(AiState::Idle));
+        assert!(world.creatures[research_walk.0].research_work.is_none());
+        assert_eq!(world.creatures[research_inside.0].ai_state, Some(AiState::Work));
+        assert!(world.creatures[research_inside.0].research_work.is_some());
+        assert!(world.creatures[research_inside.0].navigation().is_some());
     }
 
     /// OD-1 F1 (аудит п.3): тайл волны стройки повторно проходит

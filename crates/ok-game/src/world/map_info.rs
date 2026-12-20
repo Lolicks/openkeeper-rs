@@ -730,6 +730,7 @@ impl World {
             max_health: 0,
             health_gain: 0,
             health_gain_time: None,
+            built_at: 0.0,
             recharged_time: 0.0,
             charge_start_time: None,
             threat: 0,

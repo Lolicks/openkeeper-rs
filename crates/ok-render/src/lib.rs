@@ -41,6 +41,7 @@ pub mod menu_assets;
 pub mod mesh_cache;
 pub mod messages;
 pub mod minimap;
+mod movie_stream;
 pub mod player_camera;
 pub mod possession_walk_cycle;
 pub mod room_action_effects;

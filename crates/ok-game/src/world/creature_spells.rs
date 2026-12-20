@@ -25,7 +25,7 @@ use super::super::combat::java_distance;
 use super::super::hunger::animation_seconds;
 use super::super::research_work::AiState;
 use super::super::surroundings::Sensed;
-use super::{CreatureCondition, CreatureSpellSlot, World, WorldCreature, WorldCreatureId};
+use super::{CreatureCastTarget, CreatureCondition, CreatureSpellSlot, World, WorldCreature, WorldCreatureId};
 use crate::movement::position_tile;
 use crate::navigation::JavaRandom;
 
@@ -64,7 +64,7 @@ fn is_fighting(creature: &WorldCreature) -> bool {
 
 /// `CreatureController.isCaptive`: пленник, пытаемый или боец Арены.
 fn is_captive(creature: &WorldCreature) -> bool {
-    creature.imprisoned || creature.tortured_info.is_some() || creature.combat_pit_fighter
+    creature.imprisoned || creature.tortured_info.is_some() || creature.is_combat_pit_fighter()
 }
 
 impl World {
@@ -154,7 +154,7 @@ impl World {
         time: f64,
         rng: &mut JavaRandom,
         spell_id: u8,
-        target: WorldCreatureId,
+        target: CreatureCastTarget,
         recharge_time: f64,
     ) -> bool {
         {
@@ -196,7 +196,31 @@ impl World {
         {
             return false;
         }
-        let mut candidates: Vec<(u8, u16, f64)> = Vec::new();
+        self.cast_attack_spell_in_range(kwd, id, def, CreatureCastTarget::Creature(target), time, rng)
+    }
+
+    pub(crate) fn creature_cast_attack_spell_at_trap(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        trap: usize,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) -> bool {
+        self.cast_attack_spell_in_range(kwd, id, def, CreatureCastTarget::Trap(trap), time, rng)
+    }
+
+    fn cast_attack_spell_in_range(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        target: CreatureCastTarget,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) -> bool {
+        let mut preferred: Option<(u8, u16, f64)> = None;
         for slot in &self.creatures[id.0].spellbook {
             if !spell_is_ready(slot.recharge_until, time) {
                 continue;
@@ -204,21 +228,20 @@ impl World {
             let Some(catalog) = Self::catalog_spell(kwd, slot.spell_id) else {
                 continue;
             };
-            if catalog.flags & creature_spell_flag::IS_ATTACKING == 0
-                || !self.spell_in_range(id, target, catalog.range)
-            {
+            if catalog.flags & creature_spell_flag::IS_ATTACKING == 0 {
                 continue;
             }
-            candidates.push((
-                slot.spell_id,
-                catalog.combat_points,
-                f64::from(catalog.recharge_time),
-            ));
+            let in_range = match target {
+                CreatureCastTarget::Creature(target) => self.spell_in_range(id, target, catalog.range),
+                CreatureCastTarget::Trap(index) => self.trap_position_tile(index)
+                    .is_some_and(|point| self.trap_attack_in_range(id, point, catalog.range)),
+            };
+            if in_range && preferred.is_none_or(|(_, points, _)| catalog.combat_points > points) {
+                // On ties keep the first available slot, as the Java stable ordering does.
+                preferred = Some((slot.spell_id, catalog.combat_points, f64::from(catalog.recharge_time)));
+            }
         }
-        // Сортировка по убыванию боевых очков устойчива: при равенстве
-        // побеждает заклинание раньше в книге, как в потоке Java.
-        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.1));
-        let Some(&(spell_id, _, recharge_time)) = candidates.first() else {
+        let Some((spell_id, _, recharge_time)) = preferred else {
             return false;
         };
         self.begin_cast(kwd, id, def, time, rng, spell_id, target, recharge_time)
@@ -270,7 +293,7 @@ impl World {
         let Some((spell_id, corpse, recharge_time)) = chosen else {
             return false;
         };
-        self.begin_cast(kwd, id, def, time, rng, spell_id, corpse, recharge_time)
+        self.begin_cast(kwd, id, def, time, rng, spell_id, CreatureCastTarget::Creature(corpse), recharge_time)
     }
 
     /// `getNearestDeadBody`: ближайший ощущаемый труп не дальше `range`
@@ -328,7 +351,7 @@ impl World {
         let Some(target) = self.support_spell_target(kwd, id, &catalog) else {
             return false;
         };
-        self.begin_cast(kwd, id, def, time, rng, spell_id, target, recharge_time)
+        self.begin_cast(kwd, id, def, time, rng, spell_id, CreatureCastTarget::Creature(target), recharge_time)
     }
 
     /// `getSupportSpellTarget`: заклинание только на себя требует, чтобы
@@ -489,7 +512,7 @@ impl World {
         def: &Creature,
         id: WorldCreatureId,
         spell_id: u8,
-        target: WorldCreatureId,
+        target_position: [f32; 3],
     ) -> [f32; 3] {
         let base = self.creatures[id.0].position();
         let Some(slot) = def
@@ -499,10 +522,6 @@ impl World {
         else {
             return base;
         };
-        let target_position = self
-            .creatures
-            .get(target.0)
-            .map_or(base, |creature| creature.position());
         let forward = [
             target_position[0] - base[0],
             0.0,
@@ -540,13 +559,13 @@ impl World {
             return;
         }
         self.creatures[id.0].cast_pending = None;
-        if self
-            .creatures
-            .get(target.0)
-            .is_none_or(|creature| creature.removed)
-        {
-            return;
-        }
+        let target_position = match target {
+            CreatureCastTarget::Creature(target) => self.creature(target)
+                .filter(|creature| !creature.removed)
+                .map(|creature| creature.position()),
+            CreatureCastTarget::Trap(trap) => self.trap_shot_position(trap),
+        };
+        let Some(target_position) = target_position else { return };
         let Some(catalog) = Self::catalog_spell(kwd, spell_id).cloned() else {
             return;
         };
@@ -556,37 +575,40 @@ impl World {
         };
         let shot_data1 = catalog.shot_data1 as i32;
         let shot_data2 = catalog.shot_data2 as i32;
-        let flying_on_caster = target == id
-            && kwd
-                .shots
-                .as_ref()
-                .and_then(|shots| shots.get(&catalog.shot_type_id))
-                .is_some_and(|shot| shot.speed > 0.0);
-        let fired = !flying_on_caster
-            && self.fire_shot(
-                kwd,
-                catalog.shot_type_id,
-                shot_data1,
-                shot_data2,
-                owner_id,
-                self.shot_position(def, id, spell_id, target),
-                Some(target),
-                Some(super::super::ShotSource::Creature(id)),
-                catalog.range,
-            );
-        if !fired {
-            self.create_shot(
-                kwd,
-                catalog.shot_type_id,
-                shot_data1,
-                shot_data2,
-                owner_id,
-                position,
-                Some(target),
-                Some(super::super::ShotSource::Creature(id)),
-            );
-            if catalog.flags & creature_spell_flag::CREATURE == 0 {
-                self.set_damage(target, shot_data1);
+        let origin = self.shot_position(def, id, spell_id, target_position);
+        let shooter = Some(super::super::ShotSource::Creature(id));
+        let damage_fallback = catalog.flags & creature_spell_flag::CREATURE == 0;
+        match target {
+            CreatureCastTarget::Creature(target) => {
+                let flying_on_caster = target == id
+                    && kwd.shots.as_ref().and_then(|shots| shots.get(&catalog.shot_type_id))
+                        .is_some_and(|shot| shot.speed > 0.0);
+                if flying_on_caster || !self.fire_shot(
+                    kwd, catalog.shot_type_id, shot_data1, shot_data2,
+                    owner_id, origin, Some(target), shooter, catalog.range,
+                ) {
+                    self.create_shot(
+                        kwd, catalog.shot_type_id, shot_data1, shot_data2,
+                        owner_id, position, Some(target), shooter,
+                    );
+                    if damage_fallback {
+                        self.set_damage(target, shot_data1);
+                    }
+                }
+            }
+            CreatureCastTarget::Trap(trap) => {
+                if !self.fire_shot_at(
+                    kwd, catalog.shot_type_id, shot_data1, shot_data2,
+                    owner_id, origin, None, Some(trap), shooter, catalog.range,
+                ) {
+                    self.create_shot_at(
+                        kwd, catalog.shot_type_id, shot_data1, shot_data2,
+                        owner_id, position, None, Some(trap), shooter,
+                    );
+                    if damage_fallback {
+                        self.damage_positioned_trap(trap, shot_data1);
+                    }
+                }
             }
         }
     }
@@ -767,6 +789,79 @@ mod tests {
         (kwd, world)
     }
 
+    fn trap_fixture(distance: u16) -> (KwdFile, World) {
+        use ok_assets::kwd::art::{ArtResource, ArtResourceData};
+        use ok_assets::kwd::catalog2::{shot_flag, Trap};
+        use ok_assets::kwd::things::TrapThing;
+
+        let (mut kwd, _) = fixture(&[(3, 1, 1)]);
+        let def = kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap();
+        def.shot_delay = 0.5;
+        def.animations.insert(animation_type::CAST_SPELL, Some(ArtResource {
+            name: "Cast".into(),
+            flags: 0,
+            type_raw: 0,
+            r#type: None,
+            sometimes_one: 0,
+            start_af: None,
+            end_af: None,
+            unknown_n: None,
+            data: ArtResourceData::AnimatingMesh { frames: 30, fps: 30, start_dist: 0, end_dist: 0 },
+        }));
+        let shot = kwd.shots.as_mut().unwrap().get_mut(&1).unwrap();
+        shot.flags |= shot_flag::DIE_WHEN_HIT_THING;
+        shot.speed = 0.0;
+        shot.process_type = ShotProcessType::InstantaneousHit.value();
+        kwd.traps = Some(BTreeMap::from([(1, Trap { trap_id: 1, health: 50, ..Trap::default() })]));
+        kwd.things.as_mut().unwrap().push(Thing::Trap(TrapThing {
+            pos_x: i32::from(1 + distance), pos_y: 1, number_of_shots: 1,
+            trap_id: 1, player_id: 4, ..TrapThing::default()
+        }));
+        let mut world = World::new(&kwd, &[3, 4]).expect("world");
+        world.begin_gold_lookup_tick();
+        (kwd, world)
+    }
+
+    #[test]
+    fn visible_trap_melee_respects_normal_windup_and_wins_over_a_ready_spell() {
+        let (kwd, mut world) = trap_fixture(1);
+        let attacker = WorldCreatureId(0);
+        world.level_up_creature(&kwd, attacker, 3, 0);
+        let mut rng = JavaRandom::new(0);
+        let def = &kwd.creatures.as_ref().unwrap()[&1];
+        let damage = world.creatures[attacker.0].melee.damage;
+
+        assert!(world.attack_visible_trap(&kwd, attacker, def, 10.0, &mut rng));
+        assert_eq!(world.creatures[attacker.0].ai_state, Some(AiState::MeleeAttack));
+        assert_eq!(world.creatures[attacker.0].cast_pending, None);
+        assert_eq!(world.traps[0].health, 50);
+        world.melee_attack_update(&kwd, attacker, def, 10.49, &mut rng);
+        assert_eq!(world.traps[0].health, 50);
+        world.melee_attack_update(&kwd, attacker, def, 10.5, &mut rng);
+        assert_eq!(world.traps[0].health, 50 - damage);
+    }
+
+    #[test]
+    fn visible_trap_outside_melee_range_receives_the_delayed_spell_shot() {
+        let (kwd, mut world) = trap_fixture(3);
+        let attacker = WorldCreatureId(0);
+        world.level_up_creature(&kwd, attacker, 3, 0);
+        let mut rng = JavaRandom::new(0);
+        let def = &kwd.creatures.as_ref().unwrap()[&1];
+
+        assert!(world.attack_visible_trap(&kwd, attacker, def, 10.0, &mut rng));
+        assert_eq!(world.creatures[attacker.0].ai_state, Some(AiState::CastSpell));
+        assert_eq!(world.creatures[attacker.0].cast_pending, Some((ATTACK_SPELL, CreatureCastTarget::Trap(0))));
+        assert!(world.creatures[attacker.0].melee.started_at.is_none());
+        world.release_cast_shot(&kwd, attacker, def, 10.49);
+        assert!(world.shots().is_empty());
+        world.release_cast_shot(&kwd, attacker, def, 10.5);
+        assert_eq!(world.shots()[0].target_trap, Some(0));
+        assert_eq!(world.traps[0].health, 50);
+        world.tick_shots(&kwd, 1.0 / 30.0);
+        assert_eq!(world.traps[0].health, 35);
+    }
+
     fn spell_ids(world: &World, id: WorldCreatureId) -> Vec<u8> {
         world.creatures[id.0]
             .spellbook()
@@ -812,7 +907,7 @@ mod tests {
         assert_eq!(world.creatures[caster.0].ai_state, Some(AiState::CastSpell));
         assert_eq!(
             world.creatures[caster.0].cast_pending,
-            Some((ATTACK_SPELL, enemy))
+            Some((ATTACK_SPELL, CreatureCastTarget::Creature(enemy)))
         );
         assert!(world.creatures[caster.0].melee.started_at.is_none());
         let slot = world.creatures[caster.0]
@@ -852,7 +947,7 @@ mod tests {
         assert_eq!(world.creatures[caster.0].ai_state, Some(AiState::CastSpell));
         assert_eq!(
             world.creatures[caster.0].cast_pending,
-            Some((HEAL_SPELL, ally))
+            Some((HEAL_SPELL, CreatureCastTarget::Creature(ally)))
         );
 
         world.cast_spell_update(&kwd, caster, &def, 10.1, &mut rng);
@@ -913,7 +1008,7 @@ mod tests {
         world.creatures[corpse.0].pose.position = [3.0, 1.0];
         assert!(world.creature_cast_corpse_spell(&kwd, caster, &def, 10.0, &mut rng));
         assert_eq!(world.creatures[caster.0].ai_state, Some(AiState::CastSpell));
-        assert_eq!(world.creatures[caster.0].cast_pending, Some((CORPSE_SPELL, corpse)));
+        assert_eq!(world.creatures[caster.0].cast_pending, Some((CORPSE_SPELL, CreatureCastTarget::Creature(corpse))));
         let slot = world.creatures[caster.0]
             .spellbook()
             .iter()

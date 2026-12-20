@@ -70,7 +70,7 @@ impl World {
         if i16::from(creature.owner_id) != GOOD_PLAYER_ID
             || !creature.return_to_hero_lair
             || creature.fearless
-            || creature.combat_pit_fighter
+            || creature.is_combat_pit_fighter()
         {
             return false;
         }
@@ -188,15 +188,14 @@ impl World {
     ///
     /// Отклонения от сигнатуры задания, вынужденные Java-семантикой:
     /// метод принимает `&mut self`, потому что оригинал ставит
-    /// `AttackTarget` и начисляет гнев. «Та же Яма» в Rust определяется
-    /// по комнате физического тайла: у `CombatPitFighter` в порте только
-    /// флаг без id Ямы; оба без комнаты считаются одной Ямой.
+    /// `AttackTarget` и начисляет гнев. Игроки одной Ямы определяются
+    /// по экземпляру комнаты, назначенному при сбросе.
     pub(in crate::world) fn combat_pit_opponent(
         &mut self,
         kwd: &KwdFile,
         id: WorldCreatureId,
     ) -> Option<WorldCreatureId> {
-        if !self.creatures[id.0].combat_pit_fighter {
+        if !self.creatures[id.0].is_combat_pit_fighter() {
             return None;
         }
         if let Some(current) = self.creatures[id.0].attack_target {
@@ -251,13 +250,13 @@ impl World {
         kwd: &KwdFile,
         id: WorldCreatureId,
     ) -> bool {
-        if !self.creatures[id.0].combat_pit_fighter {
+        if !self.creatures[id.0].is_combat_pit_fighter() {
             return false;
         }
         let Some(beaten) = self.creatures[id.0].attack_target else {
             return false;
         };
-        if !self.creatures[beaten.0].combat_pit_fighter
+        if !self.creatures[beaten.0].is_combat_pit_fighter()
             || !self.same_combat_pit(id, beaten)
             || !self.creatures[beaten.0].is_incapacitated()
             || self.creatures[id.0].mood.is_none()
@@ -275,23 +274,20 @@ impl World {
         true
     }
 
-    /// `CombatPitFighter.pit` в порте: комната тайла существа (`None` вне
-    /// комнаты). Два существа вне комнат считаются одной Ямой.
     fn same_combat_pit(&self, one: WorldCreatureId, other: WorldCreatureId) -> bool {
-        if !self.creatures[one.0].combat_pit_fighter
-            || !self.creatures[other.0].combat_pit_fighter
-        {
-            return false;
-        }
-        let room_of = |id: WorldCreatureId| {
-            position_tile(self.creatures[id.0].pose.position)
-                .and_then(|(x, y)| self.tile(x, y))
-                .and_then(|tile| tile.room_id)
-        };
-        match (room_of(one), room_of(other)) {
-            (Some(left), Some(right)) => left == right,
-            (None, None) => true,
-            _ => false,
+        self.creatures[one.0].combat_pit_room.is_some_and(|pit| {
+            self.creatures[other.0].combat_pit_room == Some(pit)
+        })
+    }
+
+    /// CombatPitController.remove/captured releases its own fighters, even
+    /// if they are no longer standing on one of its tiles.
+    pub(in crate::world) fn release_combat_pit_fighters(&mut self, room_index: u32) {
+        for creature in &mut self.creatures {
+            if creature.combat_pit_room == Some(room_index) {
+                creature.combat_pit_room = None;
+                creature.control_id = creature.owner_id;
+            }
         }
     }
 
@@ -514,7 +510,7 @@ mod tests {
         world.creatures[id.0].fearless = true;
         assert!(!world.withdraw_to_hero_lair(&kwd, id, &def));
         world.creatures[id.0].fearless = false;
-        world.creatures[id.0].combat_pit_fighter = true;
+        world.creatures[id.0].combat_pit_room = Some(0);
         assert!(!world.withdraw_to_hero_lair(&kwd, id, &def));
     }
 
@@ -576,7 +572,7 @@ mod tests {
             .collect();
         let (kwd, mut world) = fixture(things, &[1, 3, 4]);
         for creature in &mut world.creatures {
-            creature.combat_pit_fighter = true;
+            creature.combat_pit_room = Some(0);
         }
         (kwd, world)
     }
@@ -586,6 +582,20 @@ mod tests {
             kind.value(),
             MiscVariable { variable_id: kind.value(), value, ..MiscVariable::default() },
         );
+    }
+
+    #[test]
+    fn pit_fighters_keep_separate_arena_ids_even_when_they_leave_the_tiles() {
+        let (kwd, mut world) = pit_fixture(&[(3, 5, 5), (4, 6, 5), (4, 8, 5)]);
+        let us = WorldCreatureId(0);
+        let other_pit = WorldCreatureId(1);
+        let same_pit = WorldCreatureId(2);
+        world.creatures[other_pit.0].combat_pit_room = Some(1);
+        assert_eq!(world.combat_pit_opponent(&kwd, us), Some(same_pit));
+        world.release_combat_pit_fighters(0);
+        assert!(!world.creatures[us.0].is_combat_pit_fighter());
+        assert!(world.creatures[other_pit.0].is_combat_pit_fighter());
+        assert!(!world.creatures[same_pit.0].is_combat_pit_fighter());
     }
 
     #[test]

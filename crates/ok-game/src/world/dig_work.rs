@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use ok_assets::kwd::art::{art_resource_flag, ArtResourceData};
+use ok_assets::kwd::catalog::object_flag;
 use ok_assets::kwd::creatures::{animation_type, Creature};
 use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::variables::MiscType;
@@ -22,14 +23,12 @@ use crate::researchable::ResearchableType;
 const SPOTS_PER_SIDE: usize = 3;
 const IDLE_RECHECK_SECONDS: f32 = 5.0;
 
-/// Порт `Task.getPriority`: `DigTileTask` переопределяет на 10, остальные
-/// наследуют 100 из `AbstractTask`.
+/// RepairWallTileTask inherits DigTileTask.getPriority; ClaimWall overrides it.
 fn task_priority(kind: WorkKind) -> u32 {
     match kind {
-        WorkKind::Dig => 10,
-        // ClaimWallTileTask переопределяет приоритет.
+        WorkKind::Dig | WorkKind::RepairWall => 10,
         WorkKind::ClaimWall => 176,
-        WorkKind::Claim | WorkKind::RepairWall | WorkKind::ClaimRoom => 100,
+        WorkKind::Claim | WorkKind::ClaimRoom => 100,
     }
 }
 /// Кандидат назначения: порт `TaskManager.TaskWorkerPriority` — задача,
@@ -238,7 +237,8 @@ pub enum HaulWork {
         phase: HaulPhase,
     },
     /// `FetchObjectTask` + `CarryObjectToStorageTask`: подобрать предмет
-    /// (книгу, спецпредмет, ящик) и отнести в хранилище своей комнаты.
+    /// (книгу, спецпредмет, ящик) и отнести в хранилище своей комнаты,
+    /// либо сразу взять золото.
     FetchObject {
         object: WorldObjectId,
         /// Комната-хранилище, назначенная после подбора; `None` до него.
@@ -598,12 +598,8 @@ impl World {
         self.loose_gold_at(point) > SPOTS_PER_SIDE as i32 * max_pile
     }
 
-    /// Точка работы по `Task.getTarget`: `ClaimTileTask`/`ClaimRoomTask`
-    /// возвращают сам тайл задачи (рабочий встаёт на него и захватывает
-    /// землю/комнату с этого тайла), остальные — доступную сторону
-    /// (`DigTileTask.getAccessibleTargetNextToLocation`). Если тайл
-    /// захвата рабочему недоступен (правила комнатной конструкции),
-    /// остаёмся на стороне, как раньше, чтобы задача не потерялась.
+    /// ClaimTileTask and ClaimRoomTask require access to the actual target
+    /// tile. Digging, reinforcing and repairing can work from an adjacent tile.
     fn work_target(
         &self,
         kwd: &KwdFile,
@@ -612,37 +608,38 @@ impl World {
         tile: Point,
         kind: WorkKind,
     ) -> Option<Point> {
-        if matches!(kind, WorkKind::Claim | WorkKind::ClaimRoom) {
-            let on_map = |point: &Point| self.tile(point.0, point.1).is_some();
-            if on_map(&tile) {
-                // `AbstractTask.isReachable(creature, target)`: у тайла
-                // должен быть доступный переход, и путь до него сам.
-                let agent = self.creature_agent(kwd, &self.creatures[id.0]);
-                let enterable = around(tile)
-                    .filter(on_map)
-                    .any(|from| agent.cost(self, kwd, from, tile).is_some());
-                if enterable {
-                    let pathfinder =
-                        PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0]));
-                    if pathfinder.is_reachable(start, tile) {
-                        return Some(tile);
-                    }
-                }
-            }
+        if !matches!(kind, WorkKind::Claim | WorkKind::ClaimRoom) {
+            // Only normal mining registers the gold-pile lookup in Java.
+            return self.dig_target(kwd, id, start, tile, kind == WorkKind::Dig);
         }
-        self.dig_target(kwd, id, start, tile)
+        self.tile(tile.0, tile.1)?;
+        let agent = self.creature_agent(kwd, &self.creatures[id.0]);
+        let enterable = around(tile)
+            .filter(|&(x, y)| self.tile(x, y).is_some())
+            .any(|from| agent.cost(self, kwd, from, tile).is_some());
+        if !enterable {
+            return None;
+        }
+        PathFinder::new(self, kwd, agent).is_reachable(start, tile).then_some(tile)
     }
 
     /// `AbstractTask.getAccessibleTargetNextToLocation`: при равном
     /// расстоянии важен порядок первого обнаружения подходов.
-    fn dig_target(&self, kwd: &KwdFile, id: WorldCreatureId, start: Point, tile: Point) -> Option<Point> {
+    fn dig_target(
+        &self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        start: Point,
+        tile: Point,
+        avoid_full_gold_piles: bool,
+    ) -> Option<Point> {
         let agent = self.creature_agent(kwd, &self.creatures[id.0]);
         let on_map = |point: &Point| self.tile(point.0, point.1).is_some();
         let mut accessible = Vec::with_capacity(4);
         for to in around(tile).filter(on_map) {
             for side in neighbors(tile).filter(on_map) {
                 if !accessible.contains(&side)
-                    && !self.full_dig_side(side)
+                    && (!avoid_full_gold_piles || !self.full_dig_side(side))
                     && agent.cost(self, kwd, side, to).is_some()
                 {
                     accessible.push(side);
@@ -695,8 +692,8 @@ impl World {
             self.creatures[id.0].armour = None;
         }
         let creature = &mut self.creatures[id.0];
-        // В руке рабочий не тикает (`putToKeeperHand` снял `CreatureAi`).
-        if creature.hand_carried {
+        // Neither a carried nor a falling worker can choose tasks.
+        if creature.hand_carried || creature.falling {
             return None;
         }
         // Рабочий геройской партии (владелец GOOD) тикает здесь же:
@@ -723,8 +720,11 @@ impl World {
         if creature.possessed_movement.is_some() {
             return None;
         }
-        // `FreezeSystem`: замороженный рабочий стоит в `STUNNED`.
-        if creature.frozen.is_some() {
+        // STUNNED.update is empty. A timed Freeze can still exit through
+        // landed_pending_idle when it thaws; the artifact does not thaw.
+        if creature.frozen.is_some()
+            || (creature.ai_state == Some(super::AiState::Stunned) && !creature.landed_pending_idle)
+        {
             return None;
         }
         // `CHICKEN`: рабочий клюёт землю до конца срока заклинания.
@@ -760,7 +760,16 @@ impl World {
             creature.landed_pending_idle = false;
             creature.ai_state = Some(super::AiState::Idle);
             creature.state_started_at = time;
+            let (wants_rest, creature_id) = (creature.lair_rest_on_landing, creature.creature_id);
+            if wants_rest
+                && kwd.creatures.as_ref().and_then(|defs| defs.get(&creature_id))
+                    .is_some_and(|def| self.try_rest_after_hand_drop(kwd, id, def, time, rng))
+            {
+                self.sync_worker_ai_state(id, time);
+                return None;
+            }
         }
+        let creature = &mut self.creatures[id.0];
         let feet = position_tile(creature.pose.position)?;
         let stopped = creature.navigation().is_none();
         let first = creature.worker_motionless.is_none();
@@ -783,6 +792,20 @@ impl World {
         // как `WORK.exit`/`FIGHT.enter`/`FLEE.enter` (`unassingCurrentTask`);
         // отпущенный груз подберёт `tick_hauling`.
         if let Some(def) = kwd.creatures.as_ref().and_then(|defs| defs.get(&def_id)) {
+            // The normal Imp has no sleep component, but authored worker
+            // species with a bed can take the same explicit Lair rest order.
+            if self.creatures[id.0].ai_state == Some(super::AiState::Sleeping) {
+                self.sleeping_update(kwd, id, def, time, rng);
+                self.sync_worker_ai_state(id, time);
+                return None;
+            }
+            if let Some(work) = self.creatures[id.0].lair_work {
+                if !self.should_flee_or_attack(kwd, id, def, time, rng) {
+                    self.lair_work_update(kwd, id, def, work, time, rng);
+                }
+                self.sync_worker_ai_state(id, time);
+                return None;
+            }
             match self.creatures[id.0].ai_state {
                 Some(
                     super::AiState::Fight
@@ -815,10 +838,40 @@ impl World {
             return Some(WorkRequest::Enter);
         }
 
-        // Герой-рабочий партии: задачу исполняет лидер здесь (ведомые
-        // партию не ведут; `FOLLOW` у рабочих в порту не заведён).
-        if self.creatures[id.0].hero_party_id != 0 && self.creatures[id.0].is_leader {
-            self.hero_objective_update(kwd, id, time);
+        // A worker follows its own party leader unless the leader has given
+        // it an objective excavation. Combat above still interrupts either.
+        if self.creatures[id.0].hero_party_id != 0 {
+            let is_leader = self.creatures[id.0].is_leader;
+            let excavating_for_leader =
+                self.creatures[id.0].dig_work.is_some_and(|work| work.objective_leader.is_some());
+            if !is_leader && !excavating_for_leader {
+                if let Some(leader) = self.party_follow_leader(id) {
+                    let creature = &mut self.creatures[id.0];
+                    if creature.ai_state != Some(super::AiState::Follow) {
+                        creature.clear_tasks();
+                        creature.stop_navigation();
+                        creature.ai_state = Some(super::AiState::Follow);
+                        self.gold_work.remove(&id);
+                    }
+                    creature.follow_target = Some(leader);
+                    self.keep_near_party_leader(kwd, id, leader, time, rng);
+                    self.sync_worker_ai_state(id, time);
+                    return None;
+                }
+            }
+            if self.creatures[id.0].ai_state == Some(super::AiState::Follow) {
+                let creature = &mut self.creatures[id.0];
+                creature.follow_target = None;
+                creature.stop_navigation();
+                creature.ai_state = Some(if excavating_for_leader {
+                    super::AiState::Work
+                } else {
+                    super::AiState::Idle
+                });
+            }
+            if self.creatures[id.0].is_leader {
+                self.hero_objective_update(kwd, id, time);
+            }
         }
 
         // `CarryGoldToTreasuryTask`: рабочий идёт к выданной Сокровищнице и
@@ -1029,7 +1082,7 @@ impl World {
                             WorkKind::ClaimRoom => {
                                 if elapsed > 0.0 && elapsed >= work.swing_end {
                                     let tile = work.tile;
-                                    self.apply_claim_tile_with_triggers(kwd, tile.0, tile.1, owner, Some(id), triggers.as_deref_mut());
+                                    self.apply_claim_tile_with_triggers(kwd, tile.0, tile.1, owner, Some(id), triggers);
                                     work.swing_end = blow_end(def, animation_type::EATING, elapsed, work.swing_end);
                                 }
                             }
@@ -1358,9 +1411,16 @@ impl World {
                     && creature.condition == CreatureCondition::Unconscious
                     && creature.hauled_by.is_none()
             }
-            // Предметы не резервируются (`FetchObjectTask` без пометки
-            // занятости) — прежнее поведение подбора.
-            HaulWork::FetchObject { .. } => true,
+            // AbstractTask allows one assignee. Recheck after earlier
+            // candidates in this batch may already have claimed this object.
+            HaulWork::FetchObject { object, .. } => self.object(object).is_some()
+                && !self.creatures.iter().any(|creature| {
+                    !creature.removed && matches!(
+                        creature.haul_work,
+                        Some(HaulWork::FetchObject { object: claimed, .. }
+                            | HaulWork::Crate { object: claimed, .. }) if claimed == object
+                    )
+                }),
         }
     }
 
@@ -1609,60 +1669,53 @@ impl World {
         }
     }
 
-    /// `FetchObjectTask`: ближайший подходящий предмет на своей земле.
-    /// Предметы в хранилище комнат и золото не перевозятся этой задачей
-    /// (золото берёт `CarryGoldToTreasuryTask`). Очки — дистанция + 100:
-    /// приоритет задачи в Java читает приоритет подбора предмета из
-    /// данных KWD (`FetchObjectTask.getPriority` →
-    /// `GameObject.pickUpPriority`), данные не разобраны.
-    /// Достижимость не проверяется, предметы не резервируются —
-    /// прежнее поведение подбора.
-    fn fetch_object_candidate(
+    /// FetchObjectTask: placeable, loose, on the worker's land. The
+    /// object's owner does not decide who can collect it.
+    fn fetch_object_location(
         &self,
         kwd: &KwdFile,
-        start: Point,
-        owner: u8,
-    ) -> Option<(u32, WorldObjectId, Point)> {
-        let mut best: Option<(u32, WorldObjectId, Point)> = None;
-        for (object_id, object) in self.objects() {
-            if object.loose_gold.is_some() {
-                // Золото имеет свою задачу (`CarryGoldToTreasuryTask`).
-                continue;
-            }
-            if object.library_item.is_none()
-                && !self.crate_components.contains_key(&object_id.0)
-            {
-                // Только книги/спецпредметы/ящики; прочие предметы
-                // (`ObjectType` = null в Java) задач не получают
-                // (`createFetchObjectTask`).
-                continue;
-            }
-            if self.object_is_stored_in_room(object_id) || object.owner_id != owner {
-                continue;
-            }
-            let Some(tile) = position_tile([object.position[0], object.position[2]]) else {
-                continue;
-            };
-            if self.tile(tile.0, tile.1).is_none_or(|t| t.owner_id != owner) {
-                continue;
-            }
-            if !self.has_storage_for_object(kwd, object) {
-                continue;
-            }
-            let score = distance(start, tile) + 100;
-            if best.is_none_or(|(best_score, ..)| score < best_score) {
-                best = Some((score, object_id, tile));
-            }
+        worker: WorldCreatureId,
+        id: WorldObjectId,
+        object: &WorldObject,
+    ) -> Option<(Point, u8)> {
+        let def = kwd.objects.as_ref()?.get(&object.object_id)?;
+        if !def.has_flag(object_flag::PLACEABLE) || self.object_is_stored_in_room(id) {
+            return None;
         }
-        best
+        let tile = position_tile([object.position[0], object.position[2]])?;
+        let creature = &self.creatures[worker.0];
+        let owner = creature.owner_id;
+        if self.tile(tile.0, tile.1)?.owner_id != owner {
+            return None;
+        }
+        if let Some(gold) = object.loose_gold {
+            // Java fetches gold even with full/no treasuries, provided that
+            // the worker has space and is not already considered full.
+            if gold <= 0
+                || creature.gold >= creature.max_gold
+                || self.too_much_gold(worker)
+            {
+                return None;
+            }
+        } else if (object.library_item.is_none() && !self.crate_components.contains_key(&id.0))
+            || !self.has_storage_for_object(kwd, object, owner)
+        {
+            return None;
+        }
+        Some((tile, def.pick_up_priority))
     }
 
-    /// `FetchObjectTask.isPlayerCapacityFull`: есть ли у хранителя предмета
-    /// комнатное хранилище этого типа с местом. Нет комнаты — «полно»:
-    /// ящик без Мастерской не подбирается вовсе.
-    fn has_storage_for_object(&self, kwd: &KwdFile, object: &WorldObject) -> bool {
+    /// FetchObjectTask.isPlayerCapacityFull uses the keeper of the
+    /// worker, not the previous owner of a loose object.
+    fn has_storage_for_object(&self, kwd: &KwdFile, object: &WorldObject, owner: u8) -> bool {
         if let Some(item) = object.library_item {
-            return self.libraries.values().any(|storage| {
+            return self.libraries.iter().any(|(&room_index, storage)| {
+                let Some(room) = self.rooms.get(room_index as usize) else {
+                    return false;
+                };
+                if room.owner_id != owner || room.destroyed {
+                    return false;
+                }
                 let used = match item {
                     super::library::LibraryItem::Special => storage.used_special_capacity(),
                     super::library::LibraryItem::SpellBook { .. } => storage.used_capacity(),
@@ -1670,14 +1723,9 @@ impl World {
                 used < storage.max_capacity()
             });
         }
-        // Ящик: `getRoomsByFunction(CRATE, playerId)` — комнаты хранителя
-        // с `RoomCrateControl`, т.е. Мастерские; `isFullCapacity()` — по
-        // замороженной при регистрации вместимости (`crate_capacity`).
-        // Ни одной комнаты — цикл в Java пуст, `isPlayerCapacityFull`
-        // возвращает true: ящик не подбирается вовсе.
         self.rooms.iter().enumerate().any(|(room_index, room)| {
             room.room_id == manufacture::WORKSHOP_ROOM_ID
-                && room.owner_id == object.owner_id
+                && room.owner_id == owner
                 && !room.destroyed
                 && self.workshop_crate_count(room_index as u32)
                     < self.crate_capacity(kwd, room_index as u32)
@@ -1686,9 +1734,10 @@ impl World {
 
     /// Предмет уже принят хранилищем комнаты (`Stored` в Java).
     fn object_is_stored_in_room(&self, object: WorldObjectId) -> bool {
-        self.libraries
-            .values()
-            .any(|storage| storage.stored_objects().any(|stored| stored == object))
+        self.find_crate(object).is_some()
+            || self.libraries
+                .values()
+                .any(|storage| storage.stored_objects().any(|stored| stored == object))
     }
 
     /// `FetchObjectTask.executeTask` (`creaturePicksUp`) и
@@ -1709,10 +1758,7 @@ impl World {
         let owner = self.creatures[id.0].owner_id;
         match phase {
             HaulPhase::Fetch => {
-                if self.object_is_stored_in_room(object) {
-                    return true;
-                }
-                let Some(tile) = position_tile([definition.position[0], definition.position[2]])
+                let Some((tile, _)) = self.fetch_object_location(kwd, id, object, &definition)
                 else {
                     return true;
                 };
@@ -1720,6 +1766,10 @@ impl World {
                 let at_target = creature.stopped_or_at_walk_end()
                     && distance_squared(creature.pose.position, center(tile)) < 0.5;
                 if at_target {
+                    if definition.loose_gold.is_some() {
+                        self.take_gold_from_pile(id, object, tile);
+                        return true;
+                    }
                     // `CarryObjectToStorageTask.isValid`: у комнаты есть
                     // свободное место на тайле под предмет.
                     let Some((room_index, spot)) =
@@ -2314,8 +2364,7 @@ impl World {
 
     /// Перевозки, доступные безработному рабочему: `updateCrateDeliveryTasks`
     /// и задачи `FetchCorpseTask`/`CaptureEnemyCreatureTask`/
-    /// `RescueCreatureTask`/`FetchObjectTask` — все с приоритетом 100
-    /// (`AbstractTask`). Кандидаты попадают в общий пул с копанием
+    /// `RescueCreatureTask`/`FetchObjectTask`. Кандидаты попадают в общий пул с копанием
     /// (`task_candidates`), где порядок решает
     /// `TaskWorkerPriorityComparator`. Возвращает кандидатов
     /// (очки, задача, тайл) и число просьб `WANTED_PRISONER`.
@@ -2328,18 +2377,18 @@ impl World {
         let owner = self.creatures[id.0].owner_id;
         let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0]));
         let mut candidates: Vec<(u32, HaulWork, Point)> = Vec::new();
-        // `TaskManager.processUnemployedWorkers`: свободный рабочий среди
-        // задач копания и перевозки берёт и `FetchObjectTask` предмета на
-        // своей земле. Приоритет задачи — приоритет подбора предмета из
-        // данных KWD (`FetchObjectTask.getPriority` →
-        // `GameObject.pickUpPriority`); данные не разобраны, задача
-        // считается обычной (100).
-        if let Some((points, object, tile)) = self.fetch_object_candidate(kwd, start, owner) {
-            candidates.push((
-                points,
-                HaulWork::FetchObject { object, storage: None, phase: HaulPhase::Fetch },
-                tile,
-            ));
+        // Each reachable pickup competes in the same pool as terrain jobs.
+        for (object, definition) in self.objects() {
+            let Some((tile, priority)) = self.fetch_object_location(kwd, id, object, definition) else {
+                continue;
+            };
+            if pathfinder.is_reachable(start, tile) {
+                candidates.push((
+                    distance(start, tile) + u32::from(priority),
+                    HaulWork::FetchObject { object, storage: None, phase: HaulPhase::Fetch },
+                    tile,
+                ));
+            }
         }
         // Ящики к чертежам (`TrapDeliveries.next` по видам).
         let under_way_objects: Vec<WorldObjectId> = self
@@ -2781,6 +2830,58 @@ mod tests {
     }
 
     #[test]
+    fn repair_wall_priority_matches_dig_and_precedes_ordinary_claim() {
+        assert_eq!(task_priority(WorkKind::RepairWall), task_priority(WorkKind::Dig));
+        assert_eq!(task_priority(WorkKind::RepairWall), 10);
+        assert!(task_priority(WorkKind::RepairWall) < task_priority(WorkKind::Claim));
+    }
+
+    #[test]
+    fn full_gold_side_blocks_mining_but_not_repair_or_reinforcement() {
+        let mut kwd = fixture();
+        set_var(&mut kwd, MiscType::MaxGoldPileOutsideTreasury, 10);
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let worker = WorldCreatureId(0);
+        let side = (1, 1);
+        let wall = (1, 0);
+        world.add_loose_gold_pile_new(side, 31, 0);
+        world.begin_gold_lookup_tick();
+        assert!(world.full_dig_side(side));
+        assert_eq!(world.work_target(&kwd, worker, side, wall, WorkKind::Dig), None);
+        for kind in [WorkKind::ClaimWall, WorkKind::RepairWall] {
+            assert_eq!(world.work_target(&kwd, worker, side, wall, kind), Some(side));
+        }
+    }
+
+    #[test]
+    fn inaccessible_claim_target_is_not_replaced_by_an_accessible_neighbour() {
+        use ok_assets::kwd::catalog2::{door_flag, Door};
+
+        let mut kwd = fixture();
+        let terrain = kwd.terrain_tiles.as_mut().unwrap();
+        terrain.get_mut(&FLOOR).unwrap().flags |= terrain_flag::ATTACKABLE;
+        terrain.get_mut(&TREASURY).unwrap().flags |= terrain_flag::ATTACKABLE;
+        kwd.doors = Some([(1, Door {
+            door_id: 1,
+            health: 100,
+            flags: door_flag::IS_BARRICADE,
+            ..Door::default()
+        })].into());
+
+        for (target, kind) in [((2, 1), WorkKind::Claim), ((2, 2), WorkKind::ClaimRoom)] {
+            let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+            let id = WorldCreatureId(0);
+            let door = world.add_door_blueprint(&kwd, target, 1, PLAYER).unwrap();
+            assert!(world.build_door(door));
+            assert!(world.toggle_door_lock(door, PLAYER));
+            world.tile_mut(target.0, target.1).unwrap().owner_id = NEUTRAL;
+            assert!(task_is_valid(&world, &kwd, target, PLAYER, kind));
+            assert!(world.dig_target(&kwd, id, (1, 1), target, false).is_some());
+            assert_eq!(world.work_target(&kwd, id, (1, 1), target, kind), None);
+        }
+    }
+
+    #[test]
     fn initial_scan_queues_floor_wall_repair_and_room_in_map_order() {
         const DIRT: u8 = 4;
         const WALL: u8 = 5;
@@ -3132,23 +3233,25 @@ mod tests {
     #[test]
     fn reinforcing_rock_becomes_wall_only_at_full_health() {
         const WALL: u8 = 6;
+        const REINFORCEABLE_ROCK: u8 = 7;
         let mut kwd = fixture();
         let mut wall = terrain(WALL, terrain_flag::SOLID | terrain_flag::OWNABLE);
         wall.max_health_type_terrain_id = WALL;
-        if let Some(terrains) = kwd.terrain_tiles.as_mut() {
-            terrains.insert(WALL, wall);
-            let rock = terrains.get_mut(&ROCK).unwrap();
-            rock.starting_health = 25;
-            rock.max_health = 100;
-            rock.max_health_type_terrain_id = WALL;
-        }
+        let mut reinforceable = terrain(REINFORCEABLE_ROCK, terrain_flag::SOLID);
+        reinforceable.starting_health = 25;
+        reinforceable.max_health_type_terrain_id = WALL;
+        let terrains = kwd.terrain_tiles.as_mut().unwrap();
+        // The map-wide initial scan must not offer the border rock as a
+        // competing reinforcement task. Only the scenario's tile can turn.
+        terrains.get_mut(&ROCK).unwrap().max_health_type_terrain_id = ROCK;
+        terrains.insert(WALL, wall);
+        terrains.insert(REINFORCEABLE_ROCK, reinforceable);
         let tile = &mut kwd.map.as_mut().unwrap().tiles[7 + 2];
-        tile.terrain_id = ROCK;
+        tile.terrain_id = REINFORCEABLE_ROCK;
         tile.player_id = NEUTRAL;
         set_var(&mut kwd, MiscType::ReinforceWallHealth, -300);
         let mut world = World::new(&kwd, &[PLAYER]).unwrap();
         let id = WorldCreatureId(0);
-        world.sync_dig_tasks(&kwd, &[(2, 1)]);
         let mut rng = JavaRandom::new(0);
         let tpf = 1.0 / 30.0;
 
@@ -3166,7 +3269,7 @@ mod tests {
         // Первый удар лечит, но скала ещё не стена и не своя.
         let _ = world.tick_digger(&kwd, id, 2.0 * f64::from(tpf), tpf, &mut rng);
         let reinforcing = world.tile(2, 1).unwrap();
-        assert_eq!(reinforcing.terrain_id, ROCK);
+        assert_eq!(reinforcing.terrain_id, REINFORCEABLE_ROCK);
         assert_eq!(reinforcing.owner_id, NEUTRAL);
         assert!(reinforcing.health > 25 && reinforcing.health < 100, "health {}", reinforcing.health);
 
@@ -3612,6 +3715,20 @@ mod tests {
                 .map(|room| (room.terrain_id, room))
                 .collect(),
             ),
+            objects: Some([
+                (1, ok_assets::kwd::catalog::GameObject {
+                    object_id: 1,
+                    flags: object_flag::OBJECT_TYPE_GOLD | object_flag::PLACEABLE,
+                    pick_up_priority: 10,
+                    ..Default::default()
+                }),
+                (40, ok_assets::kwd::catalog::GameObject {
+                    object_id: 40,
+                    flags: object_flag::PLACEABLE,
+                    pick_up_priority: 100,
+                    ..Default::default()
+                }),
+            ].into()),
             creatures: Some(
                 [(
                     1,
@@ -3622,6 +3739,7 @@ mod tests {
                             width: 0.75,
                             hp: 100,
                             speed: 2.0,
+                            max_gold_held: 100,
                             ..CreatureAttributes::default()
                         },
                         ..Creature::default()
@@ -3679,7 +3797,7 @@ mod tests {
     #[test]
     fn dropped_crate_is_fetched_back_to_workshop_stack() {
         // (5,5) — пол хранителя вне Мастерской, (1,3) — пол Мастерской.
-        for (x, z) in [(5.0, 5.0), (1.0, 3.0)] {
+        for (x, z, former_owner) in [(5.0, 5.0, 4), (1.0, 3.0, PLAYER)] {
             let kwd = crate_fetch_kwd();
             let (mut world, worker) = {
                 let world = World::new(&kwd, &[PLAYER]).expect("world");
@@ -3690,7 +3808,7 @@ mod tests {
                 .iter()
                 .position(|room| room.room_id == manufacture::WORKSHOP_ROOM_ID)
                 .expect("workshop") as u32;
-            let crate_object = drop_crate(&mut world, x, z, PLAYER);
+            let crate_object = drop_crate(&mut world, x, z, former_owner);
             let mut rng = JavaRandom::new(9);
             world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
             let work = world.creatures[worker.0].haul_work.expect("fetch assigned");
@@ -3727,6 +3845,78 @@ mod tests {
             assert_eq!(stored.owner_id, PLAYER);
             assert_eq!(stored.position, [1.0, super::super::FLOOR_HEIGHT, 1.0]);
         }
+    }
+
+    #[test]
+    fn imp_fetches_by_kwd_priority_and_skips_unreachable_objects() {
+        use ok_assets::kwd::catalog::GameObject;
+
+        let mut kwd = crate_fetch_kwd();
+        kwd.terrain_tiles.as_mut().unwrap().insert(2, terrain(2, terrain_flag::OWNABLE | terrain_flag::SOLID));
+        kwd.map.as_mut().unwrap().tiles[5 * 12 + 7].terrain_id = 2;
+        for (id, priority) in [(41, 10), (42, 0)] {
+            kwd.objects.as_mut().unwrap().insert(id, GameObject {
+                object_id: id,
+                flags: object_flag::PLACEABLE,
+                pick_up_priority: priority,
+                ..Default::default()
+            });
+        }
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        drop_crate(&mut world, 6.0, 4.0, PLAYER);
+        let preferred = drop_crate(&mut world, 4.0, 5.0, PLAYER);
+        world.objects[preferred.0].as_mut().unwrap().object_id = 41;
+        let unreachable = drop_crate(&mut world, 7.0, 5.0, PLAYER);
+        world.objects[unreachable.0].as_mut().unwrap().object_id = 42;
+        let worker = WorldCreatureId(0);
+        let mut rng = JavaRandom::new(9);
+        world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+        assert!(matches!(
+            world.creatures[worker.0].haul_work,
+            Some(HaulWork::FetchObject { object, .. }) if object == preferred
+        ));
+    }
+
+    #[test]
+    fn enemy_library_does_not_offer_storage_for_own_loose_special() {
+        let kwd = crate_fetch_kwd();
+        let mut world = World::new(&kwd, &[PLAYER, 4]).unwrap();
+        let room = world.rooms.iter().position(|room| room.room_id == manufacture::WORKSHOP_ROOM_ID)
+            .unwrap();
+        world.rooms[room].owner_id = 4;
+        let special = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+        world.crate_components.remove(&special.0);
+        world.objects[special.0].as_mut().unwrap().library_item = Some(super::super::library::LibraryItem::Special);
+        let mut library = super::super::library::LibraryStorage::default();
+        library.add_shelf((2, 2), special);
+        world.libraries.insert(room as u32, library);
+        let worker = WorldCreatureId(0);
+        let mut rng = JavaRandom::new(9);
+        world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+        assert!(world.creatures[worker.0].haul_work.is_none());
+    }
+
+    #[test]
+    fn imp_walks_to_placeable_gold_without_a_treasury_and_picks_it_up() {
+        let kwd = crate_fetch_kwd();
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        world.add_loose_gold_pile_new((4, 5), 60, 0);
+        let target = world.objects().find(|(_, object)| object.loose_gold == Some(60)).unwrap().0;
+        let worker = WorldCreatureId(0);
+        let mut rng = JavaRandom::new(9);
+        world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+        assert!(matches!(
+            world.creatures[worker.0].haul_work,
+            Some(HaulWork::FetchObject { object, phase: HaulPhase::Fetch, .. }) if object == target
+        ));
+        assert_eq!(world.creatures[worker.0].navigation().unwrap().target, (4, 5));
+        assert_eq!(world.creatures[worker.0].gold, 0);
+        world.creatures[worker.0].pose.position = [4.0, 5.0];
+        world.creatures[worker.0].stop_navigation();
+        let _ = world.tick_digger(&kwd, worker, 0.25, 0.25, &mut rng);
+        assert_eq!(world.creatures[worker.0].gold, 60);
+        assert!(world.creatures[worker.0].haul_work.is_none());
+        assert!(world.object(target).is_none());
     }
 
     /// Паритет `isPlayerCapacityFull`: полная Мастерская — ящик не
@@ -3769,19 +3959,27 @@ mod tests {
         );
     }
 
-    /// Паритет `isPickableByPlayerCreature`: нейтральный ящик у верстака
-    /// не подбирается (у нейтрального объекта подбор запрещён).
+    /// `ObjectController.isPickableByPlayerCreature` only checks Placeable,
+    /// Position and tile ownership, not the loose crate's former owner.
     #[test]
-    fn neutral_crate_is_not_fetched() {
-        let kwd = crate_fetch_kwd();
-        let mut world = World::new(&kwd, &[PLAYER]).expect("world");
-        drop_crate(&mut world, 1.0, 3.0, super::super::NEUTRAL_PLAYER_ID);
-        let mut rng = JavaRandom::new(9);
-        world.assign_diggers(&kwd, vec![(WorldCreatureId(0), WorkRequest::Enter)], 0.0, &mut rng);
-        assert!(
-            world.creatures[0].haul_work.is_none(),
-            "нейтральный ящик не подбирается (isPickableByPlayerCreature)"
-        );
+    fn crate_fetch_depends_on_tile_owner_not_object_owner() {
+        let neutral = super::super::NEUTRAL_PLAYER_ID;
+        for (tile_owner, object_owner, should_fetch) in [(PLAYER, neutral, true), (neutral, PLAYER, false)] {
+            let kwd = crate_fetch_kwd();
+            let mut world = World::new(&kwd, &[PLAYER]).expect("world");
+            // Model an ownership change on the same reachable tile after loading.
+            world.tile_mut(5, 5).expect("crate tile").owner_id = tile_owner;
+            let crate_id = drop_crate(&mut world, 5.0, 5.0, object_owner);
+            let mut rng = JavaRandom::new(9);
+            world.assign_diggers(&kwd, vec![(WorldCreatureId(0), WorkRequest::Enter)], 0.0, &mut rng);
+            let work = world.creatures[0].haul_work;
+            if should_fetch {
+                assert!(matches!(work, Some(HaulWork::FetchObject { object, .. }) if object == crate_id));
+            } else {
+                assert!(work.is_none());
+                assert!(world.object(crate_id).is_some());
+            }
+        }
     }
 
     /// Фикстура боевого такта: рабочий (1,1) и враг игрока 4 на (2,1),

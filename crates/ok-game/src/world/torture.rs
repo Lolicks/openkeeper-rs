@@ -27,6 +27,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use ok_assets::kwd::catalog::Room;
 use ok_assets::kwd::creatures::{creature_flag2, Creature};
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
@@ -471,6 +472,28 @@ mod tests {
         let creature = &world.creatures[own.0];
         assert_eq!(creature.owner_id, OWNER);
         assert!(creature.tortured_info.is_some(), "своя жертва на устройстве");
+    }
+
+    #[test]
+    fn hand_drop_reserves_device_immediately_and_does_not_queue_a_second_victim() {
+        let (kwd, mut world) = fixture();
+        let first = WorldCreatureId(0);
+        world.creatures[first.0].hand_carried = true;
+        assert!(world.drop_hand_creature_at_for_player(first, (2, 2), OWNER));
+        assert!(world.creatures[first.0].tortured_info.is_some());
+        assert_eq!(world.creatures[first.0].control_id, OWNER);
+        assert!(!world.creatures[first.0].falling);
+
+        let second = world.push_test_creature([2.0, 2.0], ENEMY, false, true);
+        world.creatures[second.0].hand_carried = true;
+        assert!(world.drop_hand_creature_at_for_player(second, (2, 2), OWNER));
+        assert!(world.creatures[second.0].falling);
+        assert_eq!(world.creatures[second.0].control_id, ENEMY);
+        assert!(!world.creatures[second.0].tortured);
+        world.leave_device(first);
+        world.tick_torturing(&kwd, 1.0 / 30.0);
+        assert!(world.creatures[second.0].tortured_info.is_none());
+        assert_eq!(world.creatures[second.0].control_id, ENEMY);
     }
 
     /// Своя жертва в полную Пыточную не кладётся, и флаг с неё
@@ -933,6 +956,14 @@ impl World {
         else {
             return Vec::new();
         };
+        self.torture_devices_from_definition(room_index, def)
+    }
+
+    fn torture_devices_from_definition(
+        &self,
+        room_index: u32,
+        def: &Room,
+    ) -> Vec<(WorldObjectId, Point)> {
         let mut ids: Vec<u8> = def.objects[0..6].iter().copied().filter(|&id| id != 0).collect();
         ids.retain(|id| !TROUGH_OBJECT_IDS.contains(id));
         if !ids.contains(&TORTURE_WHEEL_OBJECT_ID) {
@@ -1027,25 +1058,51 @@ impl World {
         victim: WorldCreatureId,
         dropped_at: Point,
     ) -> Option<WorldObjectId> {
-        let devices = self.torture_devices(kwd, room_index);
-        let mut best: Option<(u32, WorldObjectId, Point)> = None;
-        for (device, tile) in devices {
-            if self.device_victim(room_index, device).is_some() || self.device_volunteered(device) {
-                continue;
-            }
-            let score = manhattan(dropped_at, tile);
-            if best.is_none_or(|(best_score, _, _)| score < best_score) {
-                best = Some((score, device, tile));
-            }
-        }
-        let (_, device, _) = best?;
+        let room = self.rooms.get(room_index as usize)?;
+        let definition = kwd.rooms_by_terrain_id.as_ref()?.get(&room.terrain_id)?;
+        let device = self.free_torture_device(room_index, definition, dropped_at)?;
+        let electrocutable = kwd
+            .creatures
+            .as_ref()
+            .and_then(|defs| defs.get(&self.creatures[victim.0].creature_id))
+            .is_some_and(|def| def.has_flag(ok_assets::kwd::creatures::creature_flag::CAN_BE_ELECTROCUTED));
+        self.place_torture_victim(room_index, victim, device, electrocutable);
+        Some(device)
+    }
+
+    pub(super) fn free_torture_device(
+        &self,
+        room_index: u32,
+        definition: &Room,
+        dropped_at: Point,
+    ) -> Option<WorldObjectId> {
+        self.torture_devices_from_definition(room_index, definition).into_iter()
+            .filter(|&(device, _)| {
+                self.device_victim(room_index, device).is_none() && !self.device_volunteered(device)
+            })
+            .min_by_key(|&(_, tile)| manhattan(dropped_at, tile))
+            .map(|(device, _)| device)
+    }
+
+    /// Reserve a device selected from this room in the same world action.
+    pub(super) fn place_torture_victim(
+        &mut self,
+        room_index: u32,
+        victim: WorldCreatureId,
+        device: WorldObjectId,
+        electrocutable: bool,
+    ) {
         let owner = self.rooms[room_index as usize].owner_id;
-        let device_position = self.object(device)?.position;
+        let Some(device_object) = self.object(device) else { return };
+        let [x, _, z] = device_object.position;
+        let rotation = device_object.rotation;
+        let device_kind = device_object.object_id;
         {
             let creature = &mut self.creatures[victim.0];
             creature.tortured = true;
             creature.control_id = owner;
-            creature.pose.position = [device_position[0], device_position[2]];
+            creature.pose.position = [x, z];
+            creature.pose.rotation = rotation;
             creature.hauled_by = None;
             creature.stop_navigation();
             creature.tortured_info = Some(CreatureTorturedInfo {
@@ -1063,55 +1120,41 @@ impl World {
             .or_default()
             .victims
             .push((victim, device));
-        // `killIfNotElectrocutable`.
-        let electrocutable = kwd
-            .creatures
-            .as_ref()
-            .and_then(|defs| defs.get(&self.creatures[victim.0].creature_id))
-            .is_some_and(|def| def.has_flag(ok_assets::kwd::creatures::creature_flag::CAN_BE_ELECTROCUTED));
-        let device_kind = self.object(device).map(|object| object.object_id);
-        if device_kind == Some(ELECTRIC_CHAIR_OBJECT_ID) && !electrocutable {
+        // RoomTortureeControl.killIfNotElectrocutable.
+        if device_kind == ELECTRIC_CHAIR_OBJECT_ID && !electrocutable {
             if let Some(health) = self.creatures[victim.0].health {
                 self.set_damage(victim, health.current);
             }
         }
-        Some(device)
     }
 
-    /// Жертва, сброшенная рукой в Пыточную (`tortureOrImprisonment` в
-    /// `GameWorldController.dropCreature`): путь сброса в `creatures.rs`
-    /// ставит только флаг `tortured` и контроль владельца комнаты, а
-    /// устройство жертве здесь даёт такт пыток. Своих бесов Пыточная
-    /// не пытает (`getCaptiveState`: `imp` владельца пропускается).
-    /// Полная комната жертву не берёт: для своей жертвы флаг тогда
-    /// снимается, как в Java, где `addItem == null` означает, что
-    /// существо вовсе не пытают; у чужой флаг остаётся до следующего
-    /// такта сканирования.
-    pub(super) fn store_hand_dropped_victim(
+    /// Revalidate legacy/transitional victim flags without repeatedly
+    /// capturing a creature whose original drop found the room full.
+    fn store_hand_dropped_victim(
         &mut self,
         kwd: &KwdFile,
         victim: WorldCreatureId,
         room_index: u32,
         dropped_at: Point,
     ) -> Option<WorldObjectId> {
-        let (creature_id, owner_id) = {
-            let creature = &self.creatures[victim.0];
-            (creature.creature_id, creature.owner_id)
+        let creature = &self.creatures[victim.0];
+        let owner_id = creature.owner_id;
+        let is_own_imp = self.rooms[room_index as usize].owner_id == owner_id
+            && kwd.imp().is_some_and(|def| def.creature_id == creature.creature_id);
+        let stored = if is_own_imp {
+            None
+        } else {
+            self.store_victim(kwd, room_index, victim, dropped_at)
         };
-        let room_owner = self.rooms[room_index as usize].owner_id;
-        let is_imp = kwd.imp().is_some_and(|def| def.creature_id == creature_id);
-        if is_imp && room_owner == owner_id {
-            return None;
-        }
-        let stored = self.store_victim(kwd, room_index, victim, dropped_at);
-        if stored.is_none() && owner_id == room_owner {
+        if stored.is_none() {
             self.creatures[victim.0].tortured = false;
+            self.creatures[victim.0].control_id = owner_id;
         }
         stored
     }
 
     /// Снять жертву с устройства (`leaveDevice`).
-    fn leave_device(&mut self, victim: WorldCreatureId) {
+    pub(super) fn leave_device(&mut self, victim: WorldCreatureId) {
         for storage in self.tortures.values_mut() {
             storage.victims.retain(|(id, _)| *id != victim);
         }

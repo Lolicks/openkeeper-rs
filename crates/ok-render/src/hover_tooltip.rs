@@ -119,6 +119,11 @@ pub fn control_tooltip(
     hovered: Hovered,
     player_id: u8,
 ) -> Option<String> {
+    if let Hovered::Trap(index) = hovered {
+        if !world.traps().get(index)?.is_shown_to(player_id) {
+            return None;
+        }
+    }
     match hovered {
         Hovered::Creature(id) => creature_tooltip(world, kwd, texts, id, player_id),
         Hovered::Object(id) => object_tooltip(world, kwd, texts, id),
@@ -382,9 +387,6 @@ fn trap_tooltip(
     player_id: u8,
 ) -> Option<String> {
     let trap = world.traps().get(index)?;
-    if trap.removed {
-        return None;
-    }
     let definition = kwd.traps.as_ref()?.get(&trap.trap_id)?;
     let is_owner = trap.owner_id == player_id;
     let is_guard_post = ok_assets::kwd::catalog2::trap_flag::GUARD_POST & definition.flags != 0;

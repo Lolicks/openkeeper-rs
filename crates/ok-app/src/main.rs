@@ -16,6 +16,14 @@ mod navigation;
 mod research;
 mod research_replay;
 
+/// Java PathUtils stores the setup path via SettingUtils in the Java
+/// working directory, not in the separate ~/.OpenKeeper user profile.
+fn saved_java_dk2_path(directory: &Path) -> Option<PathBuf> {
+    let settings = ok_render::campaign::CampaignProgress::load(directory.join("openkeeper.properties")).ok()?;
+    let path = settings.get("DungeonKeeperIIFolder")?.trim();
+    (!path.is_empty()).then(|| directory.join(path))
+}
+
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args: Vec<String> = env::args().skip(1).collect();
@@ -49,7 +57,9 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        None => match Config::detect() {
+        None => match Config::detect_with_saved_path(|| {
+            env::current_dir().ok().and_then(|dir| saved_java_dk2_path(&dir))
+        }) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("Ошибка: {e}");
@@ -1747,5 +1757,22 @@ fn cmd_extract_all(wad_path: &Path, dir: &Path) -> ExitCode {
             eprintln!("Ошибка извлечения: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn java_setup_file_supplies_a_previously_selected_dk2_directory() {
+        let directory = env::temp_dir().join(format!("ok-java-setup-test-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let settings = directory.join("openkeeper.properties");
+        std::fs::write(&settings, "#jME3 AppSettings\nDungeonKeeperIIFolder(string)=My DK2\\u0021\n").unwrap();
+        assert_eq!(saved_java_dk2_path(&directory), Some(directory.join("My DK2!")));
+        std::fs::write(&settings, "DungeonKeeperIIFolder(string)=\n").unwrap();
+        assert_eq!(saved_java_dk2_path(&directory), None);
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

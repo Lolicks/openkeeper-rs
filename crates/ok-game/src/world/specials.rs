@@ -4,7 +4,7 @@
 //! Спецпредмет на своей земле при клике исполняет эффект и
 //! расходуется, вместо подъёма в руку. Известные эффекты:
 //! уровень +1 всем своим, раскрыть карту, Claim стен, разрушение
-//! чужих стен, золото, мана, заморозка чужих бесов, бесы 5 уровня,
+//! чужих стен, золото, мана, оглушение чужих бесов, бесы 5 уровня,
 //! счастье своим, гнев чужим, полное лечение; «найти скрытую землю»
 //! только уведомляет слушателей (в порту — событие, без подсветки).
 
@@ -81,7 +81,13 @@ impl World {
             GameEvent::new(GameEventType::SpecialActivated)
                 .about_object(object, def.object_id, def.position),
         );
-        self.objects[object.0] = None;
+        // ObjectsController.remove also frees a stored special's shared shelf slot.
+        let storage_room = self.libraries.iter().find_map(|(&room, storage)|
+            storage.special_objects().any(|id| id == object).then_some(room));
+        if let Some(room) = storage_room {
+            self.release_library_item(room, object);
+        }
+        self.remove_object(kwd, object);
         true
     }
 
@@ -110,9 +116,8 @@ impl World {
                 }
             }
             SPECIAL_REVEAL_MAP => {
-                // Туман в порту один на локального игрока.
-                if let Some(fog) = self.fog_of_war_mut() {
-                    fog.reveal_all();
+                if let Some(fog) = self.fog_of_war_for_mut(player_id) {
+                    fog.disable();
                 }
             }
             SPECIAL_MAKE_SAFE => self.special_make_safe(kwd, player_id),
@@ -185,47 +190,19 @@ impl World {
 
     /// `GameWorldController.makeSafe`.
     fn special_make_safe(&mut self, kwd: &KwdFile, player_id: u8) {
-        let mut claims: Vec<(u16, u16, u8)> = Vec::new();
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let Some(tile) = self.tile(x, y).cloned() else {
-                    continue;
-                };
+        // Java MapController.alterTerrain also notifies the map view and
+        // updates adjacent room walls, visibility and per-tile attributes.
+        for x in 0..self.width {
+            for y in 0..self.height {
+                let Some(tile) = self.tile(x, y) else { continue };
                 if tile.owner_id != super::NEUTRAL_PLAYER_ID {
                     continue;
                 }
-                let Some(terrain) = self.terrain(kwd, &tile).cloned() else {
-                    continue;
-                };
-                if terrain.max_health_type_terrain_id == 0 {
-                    continue;
+                let Some(terrain) = self.terrain(kwd, tile) else { continue };
+                let fortified = terrain.max_health_type_terrain_id;
+                if fortified != 0 && self.is_claimable_wall(kwd, x, y, player_id) {
+                    self.alter_terrain(kwd, x, y, fortified, player_id);
                 }
-                let solid = terrain.has_flag(ok_assets::kwd::terrain::terrain_flag::SOLID);
-                let ownable_ok = !terrain
-                    .has_flag(ok_assets::kwd::terrain::terrain_flag::OWNABLE)
-                    || tile.health < tile.max_health;
-                if !solid || !ownable_ok {
-                    continue;
-                }
-                if !self.is_claimable_tile_state(kwd, &tile, &terrain, player_id) {
-                    continue;
-                }
-                claims.push((x, y, terrain.max_health_type_terrain_id));
-            }
-        }
-        for (x, y, terrain_id) in claims {
-            if let Some(tile) = self.tile_mut(x, y) {
-                tile.terrain_id = terrain_id;
-                tile.owner_id = player_id;
-                if let Some(new_terrain) = kwd
-                    .terrain_tiles
-                    .as_ref()
-                    .and_then(|terrains| terrains.get(&terrain_id))
-                {
-                    tile.max_health = i32::from(new_terrain.max_health);
-                    tile.health = i32::from(new_terrain.starting_health);
-                }
-                tile.room_id = None;
             }
         }
     }
@@ -281,44 +258,100 @@ impl World {
         }
     }
 
-    /// `GameWorldController.stunEnemyImps`: чужие бесы — в STUNNED
-    /// (в порту заморозкой на длительность выстрела Freeze; в Java
-    /// состояние постоянное до внешнего снятия).
+    /// CreaturesController.stunImps transitions the enemy imps to STUNNED.
+    /// It does not install a Freeze component or a timed thaw.
     fn special_stun_imps(&mut self, kwd: &KwdFile, player_id: u8) {
         let Some(imp) = kwd.imp() else { return };
-        let imp_id = imp.creature_id;
-        let duration = kwd
-            .shots
-            .as_ref()
-            .and_then(|shots| {
-                shots
-                    .values()
-                    .find(|shot| {
-                        shot.parsed_process_type()
-                            == Some(ok_assets::kwd::catalog2::ShotProcessType::Freeze)
-                    })
-                    .map(|shot| f64::from(shot.data1))
-            })
-            .unwrap_or(5.0);
         let now = self.game_time;
-        for index in 0..self.creatures.len() {
-            let creature = &mut self.creatures[index];
-            if creature.owner_id == player_id
-                || creature.creature_id != imp_id
-                || creature.removed
-                || creature.health.is_none()
-            {
+        for creature in &mut self.creatures {
+            if creature.owner_id == player_id || creature.creature_id != imp.creature_id
+                || creature.removed || creature.health.is_none() {
                 continue;
             }
-            creature.frozen = Some(super::creatures::Frozen {
-                start_time: now,
-                duration,
-            });
             creature.exit_state();
             creature.clear_tasks();
             creature.stop_navigation();
+            creature.landed_pending_idle = false;
             creature.ai_state = Some(AiState::Stunned);
+            creature.recorded_state = Some(AiState::Stunned);
             creature.state_started_at = now;
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ok_assets::kwd::terrain::{terrain_flag, Terrain};
+    use ok_assets::kwd::{BridgeTerrainType, GameMap, Tile};
+
+    const LOCAL: u8 = 3;
+    const OTHER: u8 = 4;
+
+    fn special_wall_map() -> (KwdFile, World) {
+        let kwd = KwdFile {
+            map: Some(GameMap {
+                width: 2, height: 1,
+                tiles: vec![
+                    Tile { terrain_id: 1, player_id: LOCAL, bridge: BridgeTerrainType::None, unknown: 0 },
+                    Tile { terrain_id: 2, player_id: super::super::NEUTRAL_PLAYER_ID, bridge: BridgeTerrainType::None, unknown: 0 },
+                ],
+            }),
+            terrain_tiles: Some([
+                (1, Terrain { terrain_id: 1, flags: terrain_flag::OWNABLE, ..Terrain::default() }),
+                (2, Terrain { terrain_id: 2, flags: terrain_flag::SOLID,
+                    max_health_type_terrain_id: 3, ..Terrain::default() }),
+                (3, Terrain { terrain_id: 3, flags: terrain_flag::SOLID | terrain_flag::OWNABLE,
+                    starting_health: 50, max_health: 50, ..Terrain::default() }),
+            ].into()),
+            ..KwdFile::default()
+        };
+        let world = World::new(&kwd, &[LOCAL, OTHER]).unwrap();
+        (kwd, world)
+    }
+
+    #[test]
+    fn reveal_map_only_disables_fog_for_the_player_activating_it() {
+        let (kwd, mut world) = special_wall_map();
+        world.enable_fog_of_war(&kwd, LOCAL);
+        assert!(world.activate_special_effect(&kwd, OTHER, SPECIAL_REVEAL_MAP, [0.0; 3]));
+        assert!(world.fog_of_war().unwrap().is_fog_enabled());
+        assert!(world.activate_special_effect(&kwd, LOCAL, SPECIAL_REVEAL_MAP, [0.0; 3]));
+        assert!(!world.fog_of_war().unwrap().is_fog_enabled());
+    }
+
+    #[test]
+    fn stun_imps_has_no_freeze_or_thaw_and_uses_the_stunned_damage_rule() {
+        use ok_assets::kwd::creatures::{creature_flag, Creature};
+        let (mut kwd, mut world) = special_wall_map();
+        kwd.creatures = Some([(1, Creature {
+            creature_id: 1,
+            flags: creature_flag::IS_WORKER | creature_flag::IS_EVIL,
+            ..Creature::default()
+        })].into());
+        let own = world.push_test_creature([0.0, 0.0], LOCAL, true, true);
+        let enemy = world.push_test_creature([0.0, 0.0], OTHER, true, true);
+
+        world.special_stun_imps(&kwd, LOCAL);
+        assert_ne!(world.creature(own).unwrap().ai_state(), Some(AiState::Stunned));
+        assert!(world.creatures[enemy.0].frozen.is_none());
+        world.set_damage(enemy, 10);
+        assert_eq!(world.creature(enemy).unwrap().damage(), Some(20));
+
+        world.tick_freeze(1_000.0);
+        let mut rng = crate::navigation::JavaRandom::new(1);
+        assert!(world.tick_digger(&kwd, enemy, 1_000.0, 1.0, &mut rng).is_none());
+        assert_eq!(world.creature(enemy).unwrap().ai_state(), Some(AiState::Stunned));
+    }
+
+    #[test]
+    fn make_safe_refreshes_terrain_and_marks_the_fortified_wall_dirty() {
+        let (kwd, mut world) = special_wall_map();
+        world.drain_dirty_tiles();
+        world.special_make_safe(&kwd, LOCAL);
+        let wall = world.tile(1, 0).unwrap();
+        assert_eq!((wall.owner_id, wall.terrain_id, wall.health), (LOCAL, 3, 50));
+        assert!(world.drain_dirty_tiles().contains(&(1, 0)));
     }
 }

@@ -107,6 +107,14 @@ pub struct Chicken {
     steering: Option<Steering>,
 }
 
+/// Java keeps ChickenAi and Decay but removes Navigation and Position in hand.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ChickenInHand {
+    state: ChickenState,
+    state_start: f64,
+    decay_start: Option<f64>,
+}
+
 /// `ChickenSpawnSystem.getCooldownByHatcherySize`.
 pub fn cooldown_by_hatchery_size(tiles: usize) -> i32 {
     let tiles = i32::try_from(tiles).unwrap_or(i32::MAX);
@@ -441,6 +449,31 @@ impl World {
         }
     }
 
+    pub(super) fn take_chicken_for_hand(&mut self, id: WorldObjectId, decay_on_storage_release: bool) -> Option<ChickenInHand> {
+        let chicken = self.chickens.remove(&id)?;
+        if let Some(hatchery) = chicken.stored_in.and_then(|index| self.hatcheries.get_mut(&index)) {
+            hatchery.used_capacity -= 1;
+        }
+        let decay_start = if chicken.stored_in.is_some() && decay_on_storage_release {
+            Some(self.game_time)
+        } else {
+            chicken.decay_start
+        };
+        Some(ChickenInHand { state: chicken.state, state_start: chicken.state_start, decay_start })
+    }
+
+    pub(super) fn restore_chicken_from_hand(&mut self, id: WorldObjectId, saved: ChickenInHand) {
+        self.chickens.insert(id, Chicken {
+            state: saved.state,
+            state_start: saved.state_start,
+            stored_in: None,
+            decay_start: saved.decay_start,
+            navigation: None,
+            started: false,
+            steering: None,
+        });
+    }
+
     /// Курица исчезла (съедена): `removeFromRoomStrorage` — `RoomFoodControl.removeItem`
     /// уменьшает ёмкость инкубатора, в котором курица хранится, даже если
     /// она ушла с его тайлов. Контроллер ИИ снимается вместе с сущностью.
@@ -596,6 +629,57 @@ mod tests {
         };
         let world = World::new(&kwd, &[PLAYER]).unwrap();
         (kwd, world)
+    }
+
+    #[test]
+    fn freely_dropped_chicken_keeps_its_identity_ai_and_original_decay() {
+        use ok_assets::kwd::catalog::{object_flag, GameObject};
+
+        let (mut kwd, _) = bare_world();
+        kwd.terrain_tiles.as_mut().unwrap().get_mut(&ROCK).unwrap().flags = terrain_flag::OWNABLE;
+        kwd.objects = Some(BTreeMap::from([(
+            OBJECT_CHICKEN_ID,
+            GameObject {
+                object_id: OBJECT_CHICKEN_ID,
+                flags: object_flag::CAN_BE_PICKED_UP | object_flag::OBJECT_TYPE_FOOD
+                    | object_flag::DIE_OVER_TIME_IF_NOT_IN_ROOM,
+                hp: 10,
+                ..GameObject::default()
+            },
+        )]));
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let chicken = world.spawn_chicken(&kwd, PLAYER, [0.0, 1.0, 0.0], 1.0);
+        world.objects[chicken.0].as_mut().unwrap().object_id = OBJECT_CHICKEN_ID;
+        let saved = world.chickens.get_mut(&chicken).unwrap();
+        saved.state = ChickenState::Pecking;
+        saved.state_start = 8.0;
+        saved.decay_start = Some(2.0);
+
+        world.game_time = 10.0;
+        let held = world.take_hand_object_by_id(PLAYER, chicken).expect("pick up chicken");
+        assert!(world.object(chicken).is_none());
+        assert!(!world.chickens.contains_key(&chicken));
+        let point = [0.25, 0.125];
+        world.game_time = 12.0;
+        assert!(world.drop_hand_object_at_position_for_player(&kwd, held, (0, 0), point, None, PLAYER));
+        assert_eq!(world.object(chicken).unwrap().position, [point[0], super::super::FLOOR_HEIGHT, point[1]]);
+        let restored = &world.chickens[&chicken];
+        assert_eq!(restored.state, ChickenState::Pecking);
+        assert_eq!(restored.state_start, 8.0);
+        assert_eq!(restored.decay_start, Some(2.0));
+        assert!(restored.navigation.is_none());
+        world.game_time = 61.99;
+        world.tick_chicken_decay(&kwd, 61.99);
+        assert!(world.object(chicken).is_some());
+        let held = world.take_hand_object_by_id(PLAYER, chicken).expect("pick up before deadline");
+        // Java DecaySystem requires Position. Time elapses, but a held bird
+        // is not in that system; restoring Position makes it eligible again.
+        world.game_time = 62.1;
+        world.tick_chicken_decay(&kwd, 62.1);
+        assert!(world.drop_hand_object_at_position_for_player(&kwd, held, (0, 0), point, None, PLAYER));
+        assert!(world.object(chicken).is_some());
+        world.tick_chicken_decay(&kwd, 62.1);
+        assert!(world.object(chicken).is_none());
     }
 
     /// E14: вольная курица/яйцо исчезает через `OBJECT_TIME_TO_LIVE` (60 с).

@@ -61,6 +61,7 @@ const SELECT_SCREEN: &str = "selectCampaignLevel";
 const SKIRMISH_LOBBY_SCREEN: &str = "skirmishLobby";
 /// Экран выбора карты лобби (`doTransition(272,skirmishMapSelect,274)`).
 const SKIRMISH_MAP_SCREEN: &str = "skirmishMapSelect";
+const CUSTOM_MPD_MAP_SCREEN: &str = "myPetDungeonMapSelect";
 /// Корень настроек и дополнительные экраны `MainMenu.xml`.
 const OPTIONS_MAIN: &str = "optionsMain";
 const OPTIONS_SOUND: &str = "optionsSound";
@@ -71,8 +72,6 @@ const HISCORES_SCREEN: &str = "hiscores";
 const MOVIES_SCREEN: &str = "movies";
 const CREDITS_SCREEN: &str = "credits";
 const CUTSCENE_LOCKED_SCREEN: &str = "cutsceneLocked";
-/// HiScores.dat из установки (Java конвертирует его в HiScores.okh).
-const HISCORES_FILE: &str = "Data/Settings/HiScores.dat";
 /// Шаг прокрутки титров, px/с.
 const CREDITS_SCROLL_SPEED: f32 = 36.0;
 /// Высота ленты титров: после неё прокрутка начинается заново.
@@ -210,14 +209,21 @@ fn parse_loading_progress(text: &str) -> Option<u8> {
 }
 
 /// Незавершённая игра не имеет файла. Ошибка чтения не равна поражению.
-fn read_level_outcome(path: &Path) -> std::io::Result<LevelOutcome> {
+fn read_level_outcome(path: &Path) -> std::io::Result<(LevelOutcome, Option<i32>)> {
     match std::fs::read_to_string(path) {
-        Ok(text) => match text.trim() {
-            "won" => Ok(LevelOutcome::Won),
-            "lost" => Ok(LevelOutcome::Lost),
-            _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "некорректный итог уровня")),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LevelOutcome::None),
+        Ok(text) => {
+            let mut lines = text.trim().lines();
+            let outcome = match lines.next().map(str::trim) {
+                Some("won") => LevelOutcome::Won,
+                Some("lost") => LevelOutcome::Lost,
+                _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "некорректный итог уровня")),
+            };
+            // The old result format supplied only the outcome.
+            let elapsed = lines.next().and_then(|line| line.trim().strip_prefix("seconds="))
+                .and_then(|text| text.parse::<i32>().ok()).filter(|&seconds| seconds >= 0);
+            Ok((outcome, elapsed))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((LevelOutcome::None, None)),
         Err(error) => Err(error),
     }
 }
@@ -314,7 +320,7 @@ pub(crate) struct DisplaySettings {
 impl Default for DisplaySettings {
     fn default() -> Self {
         Self { resolution: None, fullscreen: false, vsync: true, samples: 0, anisotropy: 1,
-            gamma: false, hz: 0 }
+            gamma: true, hz: 0 }
     }
 }
 
@@ -330,7 +336,7 @@ impl DisplaySettings {
                 .filter(|&(w, h)| (640..=16384).contains(&w) && (480..=16384).contains(&h)),
             fullscreen: boolean("Fullscreen", false),
             vsync: boolean("VSync", true),
-            gamma: boolean("GammaCorrection", false),
+            gamma: boolean("GammaCorrection", DisplaySettings::default().gamma),
             hz: number("Frequency").unwrap_or(0),
             samples: number("Samples").filter(|v| [2, 4, 8].contains(v)).unwrap_or(0),
             anisotropy: number("Anisotropy").filter(|v| [2, 4, 8, 16].contains(v)).unwrap_or(1),
@@ -564,6 +570,7 @@ fn escape_target(screen: &str) -> Option<&'static str> {
         "confirmNewCampaign" => Some("singlePlayer"),
         SELECT_SCREEN | SKIRMISH_LOBBY_SCREEN | "debriefing" => Some("singlePlayer"),
         SKIRMISH_MAP_SCREEN => Some(SKIRMISH_LOBBY_SCREEN),
+        CUSTOM_MPD_MAP_SCREEN => Some("myPetDungeon"),
         OPTIONS_MAIN => Some("start"),
         OPTIONS_GRAPHICS | OPTIONS_SOUND | OPTIONS_CONTROL => Some(OPTIONS_MAIN),
         EXTRAS_SCREEN => Some("start"),
@@ -633,6 +640,27 @@ fn campaign_choices(progress: &CampaignProgress) -> Vec<CampaignLevel> {
     }
     result
 }
+
+/// The 3D campaign map includes discovered secrets (and the full moon
+/// bonus), so the fallback must expose those same playable missions.
+fn fallback_campaign_choices(progress: &CampaignProgress, full_moon: bool) -> Vec<CampaignLevel> {
+    let mut choices = campaign_choices(progress);
+    let next = progress.next_playable_level();
+    for number in 1..=5.min(next) {
+        let secret = CampaignLevel::new(LevelType::Secret, number);
+        let visible = if number == 5 {
+            full_moon
+        } else {
+            matches!(progress.secret_level_status(&secret),
+                SecretLevelStatus::Discovered | SecretLevelStatus::InProgress)
+        };
+        if visible {
+            choices.push(secret);
+        }
+    }
+    choices
+}
+
 
 #[cfg(windows)]
 struct MenuApp {
@@ -718,6 +746,8 @@ struct MenuApp {
     /// Выбранная строка таблиц лобби (`playersTable`, `mapsTable`).
     lobby_selection: usize,
     map_selection: usize,
+    custom_mpd_maps: Vec<MapEntry>,
+    custom_mpd_selection: usize,
 }
 
 /// Дочерний процесс уровня: итог читается после его выхода.
@@ -725,7 +755,6 @@ struct PendingGame {
     child: std::process::Child,
     recorded: bool,
     outcome: LevelOutcome,
-    started: Instant,
     elapsed: Option<i32>,
     level: CampaignLevel,
     result_path: PathBuf,
@@ -828,6 +857,8 @@ impl MenuApp {
             lobby: None,
             lobby_selection: 0,
             map_selection: 0,
+            custom_mpd_maps: Vec::new(),
+            custom_mpd_selection: 0,
             debrief_level: None,
             choices: Vec::new(),
             choice: 0,
@@ -1015,7 +1046,7 @@ impl MenuApp {
                     player.finish_speech();
                 }
             }
-            player.update(dt);
+            player.update_with_audio(dt, self.audio.as_ref());
             player.is_done()
         };
         if done {
@@ -1232,7 +1263,11 @@ impl MenuApp {
                     let x = w * 0.5 + ((i % columns) as f32 - columns as f32 * 0.5) * cell;
                     let top = (h - 60. - rows as f32 * pitch) * 0.5 + (i / columns) as f32 * pitch;
                     let done = self.progress.level_status(mission) == LevelStatus::Completed;
-                    let name = mission.file_name().replacen("Level", "Миссия ", 1);
+                    let name = if mission.kind == LevelType::Secret {
+                        format!("Секретный уровень {}", mission.level)
+                    } else {
+                        mission.file_name().replacen("Level", "Миссия ", 1)
+                    };
                     let title = format!("{}{}", name, if done { " +" } else { "" });
                     buttons.push(([x + 3., top, cell - 6., pitch - 5.], title, i as i8 + 3));
                 }
@@ -1270,7 +1305,7 @@ impl MenuApp {
             }
         } else if self.screen == "debriefing" {
             let Some(level) = self.debrief_level.clone().filter(|l| l.kind == LevelType::Level) else {
-                self.show_screen("singlePlayer");
+                self.cancel_level_select();
                 return;
             };
             let next = self.progress.next_playable_level();
@@ -1410,17 +1445,7 @@ impl MenuApp {
                 return;
             }
             "cancelLevelSelect()" => {
-                // `MainMenuScreenController.cancelLevelSelect`: выбранный
-                // уровень есть (кампания) -> назад на 3D-карту, иначе (после
-                // дебрifинга сирмиша) -> экран одиночной игры.
-                if self.pending.is_some() {
-                    log::warn!("меню: брифинг закрыт — карта кампании");
-                    self.pending = None;
-                    self.open_campaign_level();
-                } else {
-                    log::warn!("меню: отмена без уровня — singlePlayer");
-                    self.show_screen("singlePlayer");
-                }
+                self.cancel_level_select();
                 return;
             }
             "applySoundSettings()" => {
@@ -1553,6 +1578,24 @@ impl MenuApp {
             self.refresh_lobby();
             return;
         }
+        if self.screen == CUSTOM_MPD_MAP_SCREEN {
+            let index = |command: &str| action.strip_prefix(command)
+                .and_then(|rest| rest.strip_suffix(')'))
+                .and_then(|index| index.parse::<usize>().ok());
+            if let Some(index) = index("selectCustomMpd(") {
+                if let Some(map) = self.custom_mpd_maps.get(index) {
+                    let level = CampaignLevel::custom_mpd(map.file.clone());
+                    self.custom_mpd_selection = index;
+                    self.select_campaign(level);
+                }
+                return;
+            }
+            if let Some(index) = index("pageCustomMpd(") {
+                self.custom_mpd_selection = index.min(self.custom_mpd_maps.len().saturating_sub(1));
+                fill_custom_mpd_map_screen(&mut self.doc, &self.custom_mpd_maps, self.custom_mpd_selection);
+                return;
+            }
+        }
         if let Some(movie) = action
             .strip_prefix("playMovie(")
             .and_then(|rest| rest.strip_suffix(')'))
@@ -1660,9 +1703,14 @@ impl MenuApp {
             prepare_map_buttons(&mut self.doc);
             self.ensure_frontend();
             self.apply_camera_sweep("EnginePath251", false);
-            self.choices = campaign_choices(&self.progress);
+            self.choices = if self.frontend.is_none() {
+                fallback_campaign_choices(&self.progress, crate::full_moon::is_full_moon_now())
+            } else {
+                campaign_choices(&self.progress)
+            };
             self.choices.retain(|level| level.resolve_path(&self.dk2_root).is_file());
-            self.choice = self.choices.iter().position(|level| level.level == self.progress.next_playable_level())
+            self.choice = self.choices.iter().position(|level| level.kind == LevelType::Level
+                && level.level == self.progress.next_playable_level())
                 .unwrap_or_else(|| self.choices.len().saturating_sub(1));
             if let Some(frontend) = &self.frontend {
                 let now = self.start.elapsed().as_secs_f32();
@@ -1703,6 +1751,11 @@ impl MenuApp {
             }
             // `unlockMPDMaps`: уровень открыт, если предыдущий MPD пройден.
             "myPetDungeon" => unlock_mpd_maps(&mut self.doc, &self.progress),
+            CUSTOM_MPD_MAP_SCREEN => {
+                self.custom_mpd_maps = crate::campaign::list_custom_mpd_maps(&self.dk2_root);
+                self.custom_mpd_selection = self.custom_mpd_selection.min(self.custom_mpd_maps.len().saturating_sub(1));
+                fill_custom_mpd_map_screen(&mut self.doc, &self.custom_mpd_maps, self.custom_mpd_selection);
+            }
             _ => {}
         }
     }
@@ -1878,12 +1931,10 @@ impl MenuApp {
     fn start_skirmish(&mut self) {
         let maps = crate::campaign::list_maps(&self.dk2_root);
         let mut lobby = LocalLobby::new(maps);
-        if let Some(map) = lobby.maps().first().cloned() {
-            lobby.set_map(map);
-        }
+        lobby.select_random_map();
+        self.map_selection = lobby.selected_map_index().unwrap_or(0);
         self.lobby = Some(lobby);
         self.lobby_selection = 0;
-        self.map_selection = 0;
         self.show_screen(SKIRMISH_LOBBY_SCREEN);
     }
 
@@ -1924,6 +1975,19 @@ impl MenuApp {
     fn select_level(&mut self, number: u8) {
         let level = choose_level(&self.dk2_root, number);
         self.select_campaign(level);
+    }
+
+    fn cancel_level_select(&mut self) {
+        let kind = self.pending.take().map(|level| level.kind).or_else(|| {
+            (self.screen == "debriefing")
+                .then(|| self.debrief_level.as_ref().map(|level| level.kind)).flatten()
+        });
+        match kind {
+            Some(LevelType::CustomMpd) => self.show_screen(CUSTOM_MPD_MAP_SCREEN),
+            Some(LevelType::MPD) => self.show_screen("myPetDungeon"),
+            Some(LevelType::Level | LevelType::Secret) => self.open_campaign_level(),
+            _ => self.show_screen("singlePlayer"),
+        }
     }
 
     /// Показать брифинг выбранного уровня (клик по карте или fallback).
@@ -2033,7 +2097,6 @@ impl MenuApp {
                     child,
                     recorded: false,
                     outcome: LevelOutcome::None,
-                    started: Instant::now(),
                     elapsed: None,
                     level,
                     result_path,
@@ -2084,22 +2147,22 @@ impl MenuApp {
         }
         // Обратный канал на случай, когда TEMP не позволил опубликовать итог.
         let fallback = LevelOutcome::from_exit_code(code);
-        let outcome = match read_level_outcome(&game.result_path) {
-            Ok(LevelOutcome::None) => fallback,
-            Ok(outcome) => outcome,
+        let (outcome, elapsed) = match read_level_outcome(&game.result_path) {
+            Ok((LevelOutcome::None, _)) => (fallback, None),
+            Ok(report) => report,
             Err(error) => {
                 log::warn!("меню: результат {}: {error}", game.result_path.display());
-                fallback
+                (fallback, None)
             }
         };
         if outcome != LevelOutcome::None {
             game.outcome = outcome;
-            game.elapsed = Some(game.started.elapsed().as_secs().min(i32::MAX as u64) as i32);
+            game.elapsed = elapsed;
         }
     }
 
     fn persist_observed_win(progress: &mut CampaignProgress, game: &mut PendingGame) {
-        if game.outcome != LevelOutcome::Won || game.recorded || game.level.kind == LevelType::Skirmish {
+        if game.outcome != LevelOutcome::Won || game.recorded || !game.level.kind.records_campaign_progress() {
             return;
         }
         match persist_campaign_win(progress.path(), &game.level) {
@@ -2162,8 +2225,9 @@ impl MenuApp {
 
     /// Игра завершилась: показать окно меню и экран итога.
     fn finish_game(&mut self, mut game: PendingGame, failure: Option<String>) {
-        self.mission_seconds = game.elapsed.unwrap_or_else(||
-            game.started.elapsed().as_secs().min(i32::MAX as u64) as i32);
+        // Without a simulation timestamp (legacy result or exit-code
+        // fallback), keep Java's empty-time value instead of wall clock.
+        self.mission_seconds = game.elapsed.unwrap_or(0);
         // Пауза дочерней игры пишет тот же файл, что и меню.
         if let Ok(latest) = CampaignProgress::load(self.progress.path()) {
             self.progress = latest;
@@ -2184,7 +2248,7 @@ impl MenuApp {
             Self::collect_secret(&mut self.progress, &game.level, &secret);
         }
         Self::persist_observed_win(&mut self.progress, &mut game);
-        if game.outcome == LevelOutcome::Won && !game.recorded && game.level.kind != LevelType::Skirmish {
+        if game.outcome == LevelOutcome::Won && !game.recorded && game.level.kind.records_campaign_progress() {
             self.pending_win = Some((game.level.clone(), game.result_path));
             self.show_win_write_error();
         } else {
@@ -2195,7 +2259,7 @@ impl MenuApp {
         match game.outcome {
             LevelOutcome::Won => {
                 self.debrief_level = Some(game.level.clone());
-                if game.level.kind == LevelType::Skirmish {
+                if !game.level.kind.records_campaign_progress() {
                     self.start_ambient();
                     self.show_debriefing(true);
                     return;
@@ -2339,7 +2403,7 @@ impl MenuApp {
         let code = game.child.wait().ok().and_then(|status| status.code());
         Self::observe_outcome(&mut game, code);
         Self::persist_observed_win(&mut self.progress, &mut game);
-        if game.outcome == LevelOutcome::Won && !game.recorded && game.level.kind != LevelType::Skirmish {
+        if game.outcome == LevelOutcome::Won && !game.recorded && game.level.kind.records_campaign_progress() {
             self.pending_win = Some((game.level.clone(), game.result_path));
         } else {
             let _ = std::fs::remove_file(&game.result_path);
@@ -2630,12 +2694,7 @@ impl ApplicationHandler for MenuApp {
                         Some(target) => self.show_screen(target),
                         None if self.screen == "briefing" => {
                             // Esc на брифинге = Cancel (`cancelLevelSelect`).
-                            if self.pending.is_some() {
-                                self.pending = None;
-                                self.open_campaign_level();
-                            } else {
-                                self.show_screen("singlePlayer");
-                            }
+                            self.cancel_level_select();
                         }
                         None => event_loop.exit(),
                     }
@@ -2919,6 +2978,18 @@ fn fill_briefing(
     else {
         hide_briefing_panel(screen, "mainObjectivePanel");
         hide_briefing_panel(screen, "subObjectivePanel");
+        if level.kind == LevelType::CustomMpd {
+            let info = KwdFile::load(level.resolve_path(dk2_root)).ok().and_then(|kwd| kwd.level);
+            let title = info.as_ref().filter(|level| !level.name.is_empty()).map_or_else(
+                || level.file_name(), |level| level.name.clone(),
+            );
+            screen.set_text("levelTitle", &title);
+            if let Some(info) = info.filter(|level| !level.description.trim().is_empty()) {
+                screen.set_visible("mainObjectivePanel", true);
+                screen.set_text("mainObjective", &info.description);
+            }
+            return;
+        }
         screen.set_text("levelTitle", NO_BRIEFING);
         return;
     };
@@ -2991,7 +3062,7 @@ fn load_briefing_bundle(
         LevelType::Level => "LEVEL",
         LevelType::Secret => "LEVELS",
         LevelType::MPD => "LEVELMPD",
-        LevelType::Skirmish => "",
+        LevelType::CustomMpd | LevelType::Skirmish => "",
     };
     let fallback = format!(
         "{prefix}{}{}_BRIEFING",
@@ -3328,7 +3399,7 @@ fn list_row(columns: &[(&str, &str, &str)]) -> UiNode {
     }
 }
 
-/// `generateHiscoreList`: первые 10 записей из `HiScores.dat`.
+/// Таблица Java HiScores.okh, либо оригинальный DAT при её отсутствии.
 fn fill_hiscores(doc: &mut UiDocument, dk2_root: &Path, texts: &HashMap<u32, String>) {
     let Some(screen) = doc.screen_mut(HISCORES_SCREEN) else {
         return;
@@ -3354,16 +3425,16 @@ fn fill_hiscores(doc: &mut UiDocument, dk2_root: &Path, texts: &HashMap<u32, Str
         (header[3].0.as_str(), header[3].1, header[3].2),
     ]));
 
-    let path = dk2_root.join(HISCORES_FILE);
-    let mut entries = match HiScoresFile::open(&path) {
-        Ok(file) => file.entries,
+    let entries = match std::env::current_dir()
+        .map_err(ok_assets::hiscores::HiScoresError::from)
+        .and_then(|java_directory| HiScoresFile::open_ranked(&java_directory, dk2_root))
+    {
+        Ok(entries) => entries,
         Err(error) => {
-            log::warn!("меню: {}: {error}", path.display());
+            log::warn!("меню: таблица рекордов: {error}");
             Vec::new()
         }
     };
-    entries.sort_by_key(|entry| std::cmp::Reverse(entry.score));
-    entries.truncate(10);
     for (index, entry) in entries.iter().enumerate() {
         let rank = (index + 1).to_string();
         let score = entry.score.to_string();
@@ -3542,6 +3613,31 @@ fn fill_map_select_screen(
         return;
     };
     let maps = lobby.maps();
+    fill_map_rows(screen, maps, selected, "skirmish-map", "lobbySelectMap", "lobbySelectMap");
+    if let Some(map) = maps.get(selected) {
+        screen.set_text("mapNameTitle", &map.name);
+        screen.set_text(
+            "playerCount",
+            &format!(": {}", map.player_count.unwrap_or(1)),
+        );
+        screen.set_text("mapSize", &format!("{} x {}", map.width, map.height));
+    }
+}
+
+fn fill_custom_mpd_map_screen(doc: &mut UiDocument, maps: &[MapEntry], selected: usize) {
+    let Some(screen) = doc.screen_mut(CUSTOM_MPD_MAP_SCREEN) else { return };
+    fill_map_rows(screen, maps, selected, "custom-mpd-map", "selectCustomMpd", "pageCustomMpd");
+    if maps.is_empty() {
+        if let Some(table) = find_node_mut(&mut screen.root, "mapsTable") {
+            table.children.push(list_row(&[("Нет карт My Pet Dungeon", "100%", "center")]));
+        }
+    }
+}
+
+fn fill_map_rows(
+    screen: &mut Screen, maps: &[MapEntry], selected: usize,
+    prefix: &str, choose: &str, page: &str,
+) {
     if let Some(table) = find_node_mut(&mut screen.root, "mapsTable") {
         table.children.clear();
         table.tag = "panel".into();
@@ -3558,11 +3654,11 @@ fn fill_map_select_screen(
                 (size.as_str(), "25%", "right"),
             ]);
             let mut attrs = row.attrs.clone();
-            attrs.insert("click".to_string(), format!("lobbySelectMap({index})"));
+            attrs.insert("click".to_string(), format!("{choose}({index})"));
             if index == selected {
                 attrs.insert("backgroundColor".to_string(), "#40ffffff".to_string());
             }
-            row.id = Some(format!("skirmish-map-{index}"));
+            row.id = Some(format!("{prefix}-{index}"));
             row.attrs = attrs;
             table.children.push(row);
         }
@@ -3570,18 +3666,10 @@ fn fill_map_select_screen(
             let counter = format!("{}/{}", start / page_size + 1, maps.len().div_ceil(page_size));
             let mut pager = list_row(&[("<", "33%", "center"), (&counter, "34%", "center"), (">", "33%", "center")]);
             for (column, next) in [(0, start.saturating_sub(page_size)), (2, (start + page_size).min(maps.len() - 1))] {
-                pager.children[column].attrs.insert("click".into(), format!("lobbySelectMap({next})"));
+                pager.children[column].attrs.insert("click".into(), format!("{page}({next})"));
             }
             table.children.push(pager);
         }
-    }
-    if let Some(map) = maps.get(selected) {
-        screen.set_text("mapNameTitle", &map.name);
-        screen.set_text(
-            "playerCount",
-            &format!(": {}", map.player_count.unwrap_or(1)),
-        );
-        screen.set_text("mapSize", &format!("{} x {}", map.width, map.height));
     }
 }
 
@@ -3737,6 +3825,24 @@ mod tests {
     }
 
     #[test]
+    fn fallback_map_keeps_the_same_discovered_and_full_moon_secrets() {
+        let mut progress = CampaignProgress::new("fallback.properties");
+        for n in 1..=4 {
+            progress.mark_completed(&CampaignLevel::new(LevelType::Level, n));
+        }
+        let first = CampaignLevel::new(LevelType::Secret, 1);
+        let second = CampaignLevel::new(LevelType::Secret, 2);
+        let hidden = CampaignLevel::new(LevelType::Secret, 3);
+        let full_moon = CampaignLevel::new(LevelType::Secret, 5);
+        progress.set_secret_level_status(&first, SecretLevelStatus::Discovered);
+        progress.set_secret_level_status(&second, SecretLevelStatus::InProgress);
+        let regular = fallback_campaign_choices(&progress, false);
+        assert!(regular.contains(&first) && regular.contains(&second));
+        assert!(!regular.contains(&hidden) && !regular.contains(&full_moon));
+        assert!(fallback_campaign_choices(&progress, true).contains(&full_moon));
+    }
+
+    #[test]
     fn all_campaign_routes_survive_reloads_and_replays() {
         for six in ["a", "b"] {
             for eleven in ["a", "b", "c"] {
@@ -3759,7 +3865,10 @@ mod tests {
                     assert_eq!(campaign_choices(&progress).len(), 24);
                     for kind in [LevelType::Level, LevelType::Secret, LevelType::MPD, LevelType::Skirmish] {
                         progress.record_win(&CampaignLevel::new(kind, 1));
-                        assert_eq!(progress.level_number(), 21);
+                        // Java records last win + 1 even on replay or
+                        // alternate mode; map unlocks still use statuses.
+                        assert_eq!(progress.level_number(), 2);
+                        assert_eq!(progress.next_playable_level(), 21);
                     }
                     assert_eq!(progress.get("MusicVolume"), Some("0.25"));
                     std::fs::remove_file(path).unwrap();
@@ -3772,12 +3881,14 @@ mod tests {
     #[test]
     fn result_channel_distinguishes_missing_corrupt_and_real_outcomes() {
         let path = result_file_path();
-        assert_eq!(read_level_outcome(&path).unwrap(), LevelOutcome::None);
+        assert_eq!(read_level_outcome(&path).unwrap(), (LevelOutcome::None, None));
         crate::launch::publish(&path, "error").unwrap();
         assert_eq!(read_level_outcome(&path).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
         std::fs::remove_file(&path).unwrap();
         crate::launch::publish(&path, "won").unwrap();
-        assert_eq!(read_level_outcome(&path).unwrap(), LevelOutcome::Won);
+        assert_eq!(read_level_outcome(&path).unwrap(), (LevelOutcome::Won, None));
+        std::fs::write(&path, "lost\nseconds=42\n").unwrap();
+        assert_eq!(read_level_outcome(&path).unwrap(), (LevelOutcome::Lost, Some(42)));
         assert_eq!(LevelOutcome::from_exit_code(Some(1)), LevelOutcome::None);
         assert_eq!(LevelOutcome::from_exit_code(Some(i32::from(crate::launch::RESULT_WON_EXIT))), LevelOutcome::Won);
         assert_eq!(LevelOutcome::from_exit_code(Some(i32::from(crate::launch::RESULT_LOST_EXIT))), LevelOutcome::Lost);
@@ -3858,6 +3969,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn custom_mpd_map_rows_select_briefing_not_skirmish() {
+        let mut doc = UiDocument::parse(MAIN_MENU_XML).unwrap();
+        prepare_extra_screens(&mut doc);
+        let maps: Vec<_> = (0..11).map(|n| MapEntry {
+            file: PathBuf::from(format!("pet{n}.kwd")), name: format!("Pet {n}"),
+            player_count: Some(1), width: 32, height: 32,
+        }).collect();
+        for index in [0, 8, 10] {
+            fill_custom_mpd_map_screen(&mut doc, &maps, index);
+            let screen = doc.screen(CUSTOM_MPD_MAP_SCREEN).unwrap();
+            screen.layout(960.0, 600.0);
+            let [x, y, w, h] = screen.rect(&format!("custom-mpd-map-{index}")).unwrap();
+            assert!(w > 0.0 && h > 0.0 && y >= 0.0 && y + h <= 600.0);
+            assert_eq!(screen.hit(x+w/2.0, y+h/2.0), Some(format!("selectCustomMpd({index})")));
+        }
+        assert_eq!(escape_target(CUSTOM_MPD_MAP_SCREEN), Some("myPetDungeon"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn secret_requires_item_and_preserves_child_settings() {
@@ -3893,8 +4023,17 @@ mod tests {
             display.select_rate([120, 60, 60].into_iter());
             assert_eq!(display.hz, expected);
         }
-        display.cycle("gammaCorrection");
         assert!(display.gamma);
+        display.cycle("gammaCorrection");
+        assert!(!display.gamma);
+    }
+
+    #[test]
+    fn gamma_defaults_to_java_srgb_but_explicitly_disabled_wins() {
+        let mut progress = CampaignProgress::new("unused.properties");
+        assert!(MenuSettings::load(&progress).display.gamma);
+        progress.set("GammaCorrection", "false");
+        assert!(!MenuSettings::load(&progress).display.gamma);
     }
 
     #[test]

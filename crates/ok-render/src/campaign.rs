@@ -36,6 +36,7 @@ pub enum LevelType {
     Level,
     Secret,
     MPD,
+    CustomMpd,
     Skirmish,
 }
 
@@ -46,9 +47,14 @@ impl LevelType {
             LevelType::Level => "Level",
             LevelType::Secret => "Secret",
             LevelType::MPD => "MPD",
-            LevelType::Skirmish => "",
+            LevelType::CustomMpd | LevelType::Skirmish => "",
         }
     }
+
+    pub(crate) fn records_campaign_progress(self) -> bool {
+        !matches!(self, Self::CustomMpd | Self::Skirmish)
+    }
+
 }
 
 impl fmt::Display for LevelType {
@@ -63,6 +69,7 @@ pub struct CampaignLevel {
     pub kind: LevelType,
     pub level: u8,
     pub variation: Option<String>,
+    map_file: Option<PathBuf>,
 }
 
 impl CampaignLevel {
@@ -72,6 +79,7 @@ impl CampaignLevel {
             kind,
             level,
             variation: None,
+            map_file: None,
         }
     }
 
@@ -81,7 +89,13 @@ impl CampaignLevel {
             kind,
             level,
             variation: Some(variation.into()),
+            map_file: None,
         }
+    }
+
+    /// A selected map is not one of the numbered MPD campaign levels.
+    pub(crate) fn custom_mpd(file: PathBuf) -> Self {
+        Self { kind: LevelType::CustomMpd, level: 0, variation: None, map_file: Some(file) }
     }
 
     /// Вариация или пустая строка (`CampaignLevel.getVariation`).
@@ -93,6 +107,9 @@ impl CampaignLevel {
     ///
     /// Как в Java: префикс + номер (если он больше нуля) + вариация.
     pub fn file_name(&self) -> String {
+        if let Some(stem) = self.map_file.as_ref().and_then(|file| file.file_stem()) {
+            return stem.to_string_lossy().into_owned();
+        }
         let number = if self.level > 0 {
             self.level.to_string()
         } else {
@@ -103,10 +120,12 @@ impl CampaignLevel {
 
     /// Полный путь к карте: `<dk2_root>/Data/editor/maps/<file>.kwd`.
     pub fn resolve_path(&self, dk2_root: impl AsRef<Path>) -> PathBuf {
-        dk2_root
-            .as_ref()
-            .join(MAPS_SUBDIR)
-            .join(format!("{}.kwd", self.file_name()))
+        if let Some(file) = &self.map_file {
+            return file.clone();
+        }
+        let root = dk2_root.as_ref();
+        let relative = Path::new(MAPS_SUBDIR).join(format!("{}.kwd", self.file_name()));
+        resolve_real_file_name(root, &relative).unwrap_or_else(|_| root.join(relative))
     }
 
     /// Суффикс ключей `LEVEL_STATUS`/`LEVEL_ATTEMPTS` (номер + вариация).
@@ -133,14 +152,14 @@ pub struct MapEntry {
 
 impl MapEntry {
     /// Аналог loadInfo: метаданные уровня и заголовок MAP без каталогов.
-    fn load(root: &Path, file: PathBuf) -> Option<Self> {
+    fn load(root: &Path, file: PathBuf, required_flag: u16) -> Option<Self> {
         // Не читать карту-симлинк вне установки.
         if !file.canonicalize().ok()?.starts_with(root) {
             return None;
         }
         let kwd = KwdFile::load(&file).ok()?;
         let level = kwd.level.as_ref()?;
-        if level.lvl_flags & lev_flag::IS_SKIRMISH_LEVEL == 0 {
+        if level.lvl_flags & required_flag == 0 {
             return None;
         }
 
@@ -359,24 +378,29 @@ impl LocalLobby {
         self.compact_players();
     }
 
-    /// Даже случайная карта выбирается из списка (`selectRandomMap`).
+    /// Индекс выбранной карты для таблицы в меню.
+    pub fn selected_map_index(&self) -> Option<usize> {
+        let map = self.map.as_ref()?;
+        self.maps.iter().position(|candidate| candidate.file == map.file)
+    }
+
+    /// Случайная карта при входе в лобби и по кнопке смены карты.
     pub fn select_random_map(&mut self) {
         use std::hash::BuildHasher;
-        let current = self.map.as_ref().and_then(|map|
-            self.maps.iter().position(|candidate| candidate.file == map.file));
+        let draw = std::collections::hash_map::RandomState::new().hash_one(());
+        if let Some(index) = self.random_map_index(draw) {
+            self.select_map(index);
+        }
+    }
+
+    fn random_map_index(&self, draw: u64) -> Option<usize> {
+        if self.maps.len() <= 1 {
+            return (!self.maps.is_empty()).then_some(0);
+        }
+        let current = self.selected_map_index();
         let choices = self.maps.len() - usize::from(current.is_some());
-        if choices == 0 {
-            if let Some(map) = self.maps.first().cloned() {
-                self.set_map(map);
-            }
-            return;
-        }
-        let random = std::collections::hash_map::RandomState::new();
-        let mut index = (random.hash_one(()) % choices as u64) as usize;
-        if current.is_some_and(|skip| index >= skip) {
-            index += 1;
-        }
-        self.select_map(index);
+        let index = (draw % choices as u64) as usize;
+        Some(index + usize::from(current.is_some_and(|skip| index >= skip)))
     }
 
     /// Только ИИ. Номер локального игрока всегда KEEPER1_ID.
@@ -461,6 +485,14 @@ impl LocalLobby {
 /// читает каталог и сортирует списки). Ошибки каталога и битых карт
 /// пропускаются с логом.
 pub fn list_maps(dk2_root: impl AsRef<Path>) -> Vec<MapEntry> {
+    list_maps_with_flag(dk2_root, lev_flag::IS_SKIRMISH_LEVEL)
+}
+
+pub(crate) fn list_custom_mpd_maps(dk2_root: impl AsRef<Path>) -> Vec<MapEntry> {
+    list_maps_with_flag(dk2_root, lev_flag::IS_MY_PET_DUNGEON_LEVEL)
+}
+
+fn list_maps_with_flag(dk2_root: impl AsRef<Path>, required_flag: u16) -> Vec<MapEntry> {
     let Ok(root) = dk2_root.as_ref().canonicalize() else {
         return Vec::new();
     };
@@ -488,10 +520,43 @@ pub fn list_maps(dk2_root: impl AsRef<Path>) -> Vec<MapEntry> {
             path.extension()
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("kwd"))
         })
-        .filter_map(|path| MapEntry::load(&root, path))
+        .filter_map(|path| MapEntry::load(&root, path, required_flag))
         .collect();
-    maps.sort_by(|a, b| a.name.cmp(&b.name));
+    maps.sort_by(|a, b| compare_map_names(&a.name, &b.name));
     maps
+}
+
+fn compare_map_names(a: &str, b: &str) -> std::cmp::Ordering {
+    #[cfg(windows)]
+    if let Some(order) = compare_map_names_in_locale(a, b, windows::core::PCWSTR::null()) {
+        return order;
+    }
+    // Non-Windows builds do not provide the game menu, but still give
+    // callers a deterministic, case-aware fallback for catalogue queries.
+    a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b))
+}
+
+#[cfg(windows)]
+fn compare_map_names_in_locale(a: &str, b: &str, locale: windows::core::PCWSTR) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    use windows::Win32::Globalization::{
+        CompareStringEx, COMPARE_STRING_FLAGS, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN,
+    };
+
+    if a.is_empty() || b.is_empty() {
+        return Some(a.is_empty().cmp(&b.is_empty()).reverse());
+    }
+    let a: Vec<_> = a.encode_utf16().collect();
+    let b: Vec<_> = b.encode_utf16().collect();
+    // PCWSTR::null() selects LOCALE_NAME_USER_DEFAULT; explicit-length
+    // string slices are valid until this synchronous comparison returns.
+    let result = unsafe { CompareStringEx(locale, COMPARE_STRING_FLAGS(0), &a, &b, None, None, None) };
+    match result {
+        CSTR_LESS_THAN => Some(Ordering::Less),
+        CSTR_EQUAL => Some(Ordering::Equal),
+        CSTR_GREATER_THAN => Some(Ordering::Greater),
+        _ => None,
+    }
 }
 
 /// Статус прохождения уровня (`Settings.LevelStatus`).
@@ -721,7 +786,7 @@ impl CampaignProgress {
         let key = match level.kind {
             LevelType::Level => format!("LEVEL_STATUS{}", level.setting_suffix()),
             LevelType::MPD => format!("MPD_LEVEL_STATUS{}{}", level.level, level.variation()),
-            LevelType::Secret | LevelType::Skirmish => return LevelStatus::NotCompleted,
+            LevelType::Secret | LevelType::CustomMpd | LevelType::Skirmish => return LevelStatus::NotCompleted,
         };
         self.get(&key)
             .and_then(LevelStatus::parse)
@@ -747,7 +812,7 @@ impl CampaignProgress {
                 // асимметрично чтению, см. `level_status`.
                 self.set(format!("MPD_LEVEL_STATUS{}", level.level), status.as_str());
             }
-            LevelType::Secret | LevelType::Skirmish => {}
+            LevelType::Secret | LevelType::CustomMpd | LevelType::Skirmish => {}
         }
     }
 
@@ -828,17 +893,18 @@ impl CampaignProgress {
         self.set_level_status(level, LevelStatus::Completed);
     }
 
-    /// Повторная победа и дополнительные режимы не сдвигают кампанию назад.
+    /// PlayerState.endGame records the played level + 1 for every
+    /// campaign victory. The next unlocked mission is separately derived
+    /// from completion flags, not from this last-win pointer.
     pub fn record_win(&mut self, level: &CampaignLevel) {
-        match level.kind {
-            LevelType::Level if (1..=LAST_LEVEL).contains(&level.level) => {
-                self.increase_attempts(level);
-                self.mark_completed(level);
-                self.set_level_number(self.next_playable_level());
-            }
-            LevelType::MPD => self.mark_completed(level),
-            _ => {}
+        if !level.kind.records_campaign_progress()
+            || (level.kind == LevelType::Level && !(1..=LAST_LEVEL).contains(&level.level))
+        {
+            return;
         }
+        self.increase_attempts(level);
+        self.mark_completed(level);
+        self.set_level_number(level.level.saturating_add(1));
     }
 
     /// Текущий номер уровня (`LevelNumber`, по умолчанию 0).
@@ -1322,6 +1388,27 @@ mod tests {
     }
 
     #[test]
+    fn win_counters_follow_java_on_replay_and_in_special_modes() {
+        let mut progress = CampaignProgress::new("win-counters.properties");
+        for n in 1..=4 { progress.record_win(&plain_level(n)); }
+        progress.record_win(&plain_level(1));
+        assert_eq!(progress.level_attempts(&plain_level(1)), 2);
+        assert_eq!(progress.level_number(), 2);
+        assert_eq!(progress.next_playable_level(), 5);
+
+        let mpd = CampaignLevel::new(LevelType::MPD, 2);
+        let secret = CampaignLevel::new(LevelType::Secret, 4);
+        progress.record_win(&mpd);
+        assert_eq!(progress.level_attempts(&mpd), 2, "same-number attempt keys are shared in Java");
+        assert_eq!(progress.level_status(&mpd), LevelStatus::Completed);
+        assert_eq!(progress.level_number(), 3);
+        progress.record_win(&secret);
+        assert_eq!(progress.level_attempts(&secret), 2);
+        assert_eq!(progress.level_number(), 5);
+        assert_eq!(progress.next_playable_level(), 5);
+    }
+
+    #[test]
     fn properties_round_trip_and_preserve_other_settings() {
         let path = temp_path("roundtrip");
         fs::write(
@@ -1570,6 +1657,10 @@ mod tests {
     }
 
     fn write_skirmish_fixture(path: &Path, external_map: &str) {
+        write_level_catalog_fixture(path, external_map, lev_flag::IS_SKIRMISH_LEVEL);
+    }
+
+    fn write_level_catalog_fixture(path: &Path, external_map: &str, flag: u16) {
         // A modern LEVEL header extends the 25,603-byte fixed part by
         // 80 bytes (player count, extended rewards/speech, UTF-16 hero name).
         const FIXED: usize = 25603 + 80;
@@ -1581,7 +1672,7 @@ mod tests {
         for (index, unit) in level_name.encode_utf16().enumerate() {
             body[index * 2..index * 2 + 2].copy_from_slice(&unit.to_le_bytes());
         }
-        body[25484..25486].copy_from_slice(&lev_flag::IS_SKIRMISH_LEVEL.to_le_bytes());
+        body[25484..25486].copy_from_slice(&flag.to_le_bytes());
         body[25604] = 2;
         body[FIXED..FIXED + 4].copy_from_slice(&222u32.to_le_bytes());
         body[FIXED + 4..FIXED + 8].copy_from_slice(&72u32.to_le_bytes());
@@ -1621,6 +1712,31 @@ mod tests {
     }
 
     #[test]
+    fn custom_mpd_uses_a_separate_catalog_and_the_exact_map_filename() {
+        let tmp = temp_path("custom-mpd-catalog");
+        let root = tmp.parent().unwrap();
+        let maps = root.join("Data/Editor/Maps");
+        fs::create_dir_all(&maps).unwrap();
+        let file = maps.join("Pet Demo.KWD");
+        let tiles = "Data/Editor/Maps/tiles.kld";
+        write_level_catalog_fixture(&file, tiles, lev_flag::IS_MY_PET_DUNGEON_LEVEL);
+        write_skirmish_fixture(&maps.join("skirmish.kwd"), tiles);
+        write_map_header_fixture(&maps.join("tiles.kld"));
+        let listed = list_custom_mpd_maps(root);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].file.canonicalize().unwrap(), file.canonicalize().unwrap());
+        assert_eq!(list_maps(root).len(), 1);
+        let selected = CampaignLevel::custom_mpd(listed[0].file.clone());
+        assert_eq!(selected.resolve_path(root), listed[0].file);
+        assert_eq!(selected.file_name(), "Pet Demo");
+        let mut profile = CampaignProgress::new(&tmp);
+        profile.record_win(&selected);
+        assert_eq!(profile.level_number(), 0);
+        assert_eq!(profile.level_attempts(&selected), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn skirmish_catalog_declines_external_map_outside_installation() {
         let tmp = temp_path("skirmish-safe");
         let scratch = tmp.parent().unwrap();
@@ -1647,6 +1763,46 @@ mod tests {
             width: 32,
             height: 32,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn skirmish_catalog_orders_localized_titles_using_locale_not_codepoints() {
+        let locale = windows::core::w!("en-US");
+        let mut names = ["Zulu", "Étalon", "apple"];
+        names.sort_by(|a, b| compare_map_names_in_locale(a, b, locale).unwrap());
+        assert_eq!(names, ["apple", "Étalon", "Zulu"]);
+    }
+
+    #[test]
+    fn initial_skirmish_map_draw_can_choose_each_map() {
+        assert_eq!(LocalLobby::new(Vec::new()).random_map_index(0), None);
+        let maps = ["A", "B", "C"].into_iter().map(|name| test_map(name, 2)).collect();
+        let mut lobby = LocalLobby::new(maps);
+        assert_eq!(lobby.random_map_index(0), Some(0));
+        assert_eq!(lobby.random_map_index(1), Some(1));
+        assert_eq!(lobby.random_map_index(2), Some(2));
+        lobby.select_map(1);
+        assert_eq!(lobby.random_map_index(0), Some(0));
+        assert_eq!(lobby.random_map_index(1), Some(2));
+    }
+
+    #[test]
+    fn campaign_and_mpd_level_paths_use_real_case_when_available() {
+        let tmp = temp_path("level-path-case");
+        let root = tmp.parent().unwrap();
+        let maps = root.join("data/Editor/Maps");
+        fs::create_dir_all(&maps).unwrap();
+        for (kind, actual) in [(LevelType::Level, "LEVEL1.KWD"), (LevelType::MPD, "mpd1.KWD")] {
+            let actual = maps.join(actual);
+            fs::write(&actual, b"test-map").unwrap();
+            assert_eq!(
+                CampaignLevel::new(kind, 1).resolve_path(root).canonicalize().unwrap(),
+                actual.canonicalize().unwrap()
+            );
+        }
+        assert_eq!(CampaignLevel::new(LevelType::Level, 2).resolve_path(root), root.join("Data/editor/maps/Level2.kwd"));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

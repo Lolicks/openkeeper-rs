@@ -103,24 +103,28 @@ pub struct MeleeAttack {
 }
 
 /// Порт компонента `MeleeHit`: удар, который достигнет цели в `hit_time`.
-/// Ровно одно из полей `target`/`heart_target` задано: цель — существо или
-/// Сердце Подземелья (объект `OBJECT_HEART_ID`), как `MeleeHit.target` в Java.
+/// One target kind is set: creature, Dungeon Heart, or trap.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeleeHit {
     pub target: Option<WorldCreatureId>,
     pub heart_target: Option<WorldObjectId>,
+    trap_target: Option<usize>,
     pub hit_time: f64,
 }
 
 impl MeleeHit {
     /// Удар по существу.
     pub fn creature(target: WorldCreatureId, hit_time: f64) -> Self {
-        Self { target: Some(target), heart_target: None, hit_time }
+        Self { target: Some(target), heart_target: None, trap_target: None, hit_time }
     }
 
     /// Удар по Сердцу Подземелья.
     pub fn heart(heart_target: WorldObjectId, hit_time: f64) -> Self {
-        Self { target: None, heart_target: Some(heart_target), hit_time }
+        Self { target: None, heart_target: Some(heart_target), trap_target: None, hit_time }
+    }
+
+    fn trap(trap_target: usize, hit_time: f64) -> Self {
+        Self { target: None, heart_target: None, trap_target: Some(trap_target), hit_time }
     }
 }
 
@@ -166,7 +170,7 @@ fn can_be_hurt_by(attacker: &Creature, target: &Creature) -> bool {
 
 /// `isCaptive`: в тюрьме, на пытках или боец Арены («своего рода плен»).
 fn is_captive_creature(creature: &WorldCreature) -> bool {
-    creature.imprisoned || creature.tortured_info.is_some() || creature.combat_pit_fighter
+    creature.imprisoned || creature.tortured_info.is_some() || creature.is_combat_pit_fighter()
 }
 
 /// Курица-заклинание: срок `chicken_end` ещё не истёк.
@@ -595,7 +599,7 @@ impl World {
         let fighter = self.creatures[id.0].fighter;
         let mut in_heart = false;
         if !self.creatures[id.0].fearless
-            && !self.creatures[id.0].combat_pit_fighter
+            && !self.creatures[id.0].is_combat_pit_fighter()
             && self.is_threat_too_high(kwd, id, def)
         {
             // Боец не бежит со своего целого Сердца; не-боец стоит на месте
@@ -678,7 +682,7 @@ impl World {
     /// новая цель — ближайший враг, а если бойцов среди замеченных врагов
     /// нет — Сердце врага ближе этой цели (или любое достижимое без неё).
     pub(super) fn get_attack_target(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature) -> Option<FightTarget> {
-        if self.creatures[id.0].combat_pit_fighter {
+        if self.creatures[id.0].is_combat_pit_fighter() {
             return self.combat_pit_opponent(kwd, id).map(FightTarget::Creature);
         }
         let peaceful = self.creatures[id.0].peaceful;
@@ -1052,7 +1056,7 @@ impl World {
         let creature = &self.creatures[id.0];
         let back_off = creature.back_off;
         let mut checks = 0;
-        if !creature.fearless && !creature.combat_pit_fighter && self.fight_threat(kwd, id) > creature.fear {
+        if !creature.fearless && !creature.is_combat_pit_fighter() && self.fight_threat(kwd, id) > creature.fear {
             checks = back_off.map_or(1, |b| b.over_threat_checks + 1).min(SCARED_OVER_THREAT_CHECKS);
         }
         if back_off.is_none_or(|b| b.over_threat_checks != checks) {
@@ -1507,8 +1511,27 @@ impl World {
             }
             return;
         }
-        if !is_attack_recharged(&melee, time) {
+        let Some(hit_time) = self.start_melee_windup(kwd, id, def, time, rng) else {
             return;
+        };
+        self.creatures[id.0].melee_hit = Some(match target {
+            FightTarget::Creature(enemy) => MeleeHit::creature(enemy, hit_time),
+            FightTarget::Heart(heart) => MeleeHit::heart(heart, hit_time),
+        });
+        self.release_melee_hit(kwd, id, time);
+    }
+
+    fn start_melee_windup(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) -> Option<f64> {
+        let melee = self.creatures[id.0].melee;
+        if !is_attack_recharged(&melee, time) {
+            return None;
         }
         let random_swipe = def.animation(animation_type::MELEE_ATTACK).is_some_and(|melee| melee.flags & art_resource_flag::RANDOM_SWIPE != 0)
             && def.animation(animation_type::SWIPE).is_some();
@@ -1517,12 +1540,36 @@ impl World {
         self.change_state(kwd, id, def, AiState::MeleeAttack, time, rng);
         let ticks_per_sec = i32::from(self.logic_ticks_per_second());
         let hit_delay = f64::from((def.shot_delay * ticks_per_sec as f32) as i32) / f64::from(ticks_per_sec);
-        let hit_time = time + hit_delay;
-        self.creatures[id.0].melee_hit = Some(match target {
-            FightTarget::Creature(enemy) => MeleeHit::creature(enemy, hit_time),
-            FightTarget::Heart(heart) => MeleeHit::heart(heart, hit_time),
-        });
-        self.release_melee_hit(kwd, id, time);
+        Some(time + hit_delay)
+    }
+
+    pub(super) fn trap_attack_in_range(&self, id: WorldCreatureId, point: Point, range: f32) -> bool {
+        let creature = &self.creatures[id.0];
+        let position = [f32::from(point.0), f32::from(point.1)];
+        range >= java_distance(creature.pose.position, position)
+            || (creature.navigation().is_none() && position_tile(creature.pose.position) == Some(point))
+    }
+
+    pub(super) fn execute_trap_attack(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        def: &Creature,
+        trap: usize,
+        time: f64,
+        rng: &mut JavaRandom,
+    ) {
+        let Some(point) = self.trap_position_tile(trap) else {
+            return;
+        };
+        if self.trap_attack_in_range(id, point, self.creatures[id.0].melee.range) {
+            if let Some(hit_time) = self.start_melee_windup(kwd, id, def, time, rng) {
+                self.creatures[id.0].melee_hit = Some(MeleeHit::trap(trap, hit_time));
+                self.release_melee_hit(kwd, id, time);
+            }
+        } else {
+            self.creature_cast_attack_spell_at_trap(kwd, id, def, trap, time, rng);
+        }
     }
 
     /// `releaseMeleeHit`: удар достигает цели, даже если та отошла (в Rust
@@ -1563,20 +1610,32 @@ impl World {
             self.emit_game_event(event);
             return;
         }
+        if let Some(trap) = hit.trap_target {
+            if self.trap_position_tile(trap).is_none() {
+                return;
+            }
+            let target_type_id = self.traps[trap].trap_id;
+            let damage = self.pit_attacker_melee_damage(kwd, id, melee_damage);
+            if damage > 0 {
+                self.damage_positioned_trap(trap, damage);
+            }
+            let attacker = &self.creatures[id.0];
+            let mut event = GameEvent::new(GameEventType::MeleeHit)
+                .about_creature(id, attacker.creature_id, attacker.pose.position);
+            event.target_kind = Some(super::ThingFlag::Trap);
+            event.target_id = i32::from(target_type_id);
+            event.target_material = kwd.traps.as_ref()
+                .and_then(|defs| defs.get(&target_type_id))
+                .map(|definition| definition.material);
+            self.emit_game_event(event);
+            return;
+        }
         let Some(target) = hit.target else { return };
         // `getCombatPitDamage`: сначала поправка атакующего-бойца Арены,
         // затем — получающего удар; каждая применяется в целых процентах
         // последовательно (как в Java `damage * pct / 100`), до бонуса за спину.
-        let mut pit_damage = melee_damage;
-        if self.creatures[id.0].combat_pit_fighter {
-            let percentage = misc_percentage(
-                kwd,
-                MiscType::CombatPitMeleeDamageModifierPercentage,
-                DEFAULT_COMBAT_PIT_MELEE_DAMAGE_PERCENTAGE,
-            );
-            pit_damage = pit_damage.wrapping_mul(percentage) / 100;
-        }
-        if self.creatures[target.0].combat_pit_fighter {
+        let mut pit_damage = self.pit_attacker_melee_damage(kwd, id, melee_damage);
+        if self.creatures[target.0].is_combat_pit_fighter() {
             let percentage = misc_percentage(
                 kwd,
                 MiscType::PitPercentageDamageTakenOfNormalCombat,
@@ -1606,6 +1665,18 @@ impl World {
         event.target_kind = Some(super::ThingFlag::Creature);
         event.target_id = i32::from(target_type_id);
         self.emit_game_event(event);
+    }
+
+    fn pit_attacker_melee_damage(&self, kwd: &KwdFile, id: WorldCreatureId, damage: i32) -> i32 {
+        if !self.creatures[id.0].is_combat_pit_fighter() {
+            return damage;
+        }
+        let percentage = misc_percentage(
+            kwd,
+            MiscType::CombatPitMeleeDamageModifierPercentage,
+            DEFAULT_COMBAT_PIT_MELEE_DAMAGE_PERCENTAGE,
+        );
+        damage.wrapping_mul(percentage) / 100
     }
 
     /// `getMeleeDamageTaken`: неуязвимые по `canBeHurtBy` не ранятся, удар
@@ -2153,6 +2224,7 @@ mod tests {
             max_health: 100,
             health_gain: 0,
             health_gain_time: None,
+            built_at: 0.0,
             recharged_time: 0.0,
             charge_start_time: None,
             threat,
@@ -2374,7 +2446,7 @@ mod tests {
 
         world.creatures[us.0].ai_state = None;
         world.creatures[us.0].back_off = None;
-        world.creatures[us.0].combat_pit_fighter = true;
+        world.creatures[us.0].combat_pit_room = Some(0);
         assert!(!world.should_flee_or_attack(&kwd, us, def, 2.0, &mut rng));
         assert_ne!(world.creatures[us.0].ai_state, Some(AiState::Flee));
         for _ in 0..3 {
@@ -2394,7 +2466,7 @@ mod tests {
         let (kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
         let attacker = WorldCreatureId(0);
         let target = WorldCreatureId(1);
-        world.creatures[target.0].combat_pit_fighter = true;
+        world.creatures[target.0].combat_pit_room = Some(0);
         world.creatures[target.0].pose.rotation = -std::f32::consts::FRAC_PI_2;
         world.creatures[attacker.0].melee.damage = 100;
         world.creatures[attacker.0].melee_hit = Some(MeleeHit::creature(target, 0.0));
@@ -2413,8 +2485,8 @@ mod tests {
                 MiscVariable { variable_id: kind.value(), value, ..MiscVariable::default() },
             );
         }
-        world.creatures[attacker.0].combat_pit_fighter = true;
-        world.creatures[target.0].combat_pit_fighter = true;
+        world.creatures[attacker.0].combat_pit_room = Some(0);
+        world.creatures[target.0].combat_pit_room = Some(0);
         world.creatures[target.0].pose.rotation = -std::f32::consts::FRAC_PI_2;
         world.creatures[attacker.0].melee.damage = 100;
         world.creatures[attacker.0].melee_hit = Some(MeleeHit::creature(target, 0.0));
@@ -2455,7 +2527,7 @@ mod tests {
         assert!(world.is_threat(&kwd, Sensed::Creature(enemy.0)));
 
         world.creatures[enemy.0].chicken_end = None;
-        world.creatures[enemy.0].combat_pit_fighter = true;
+        world.creatures[enemy.0].combat_pit_room = Some(0);
         assert!(!world.is_threat(&kwd, Sensed::Creature(enemy.0)));
         assert_eq!(world.nearest_enemy(&kwd, us, def, false), None);
     }

@@ -232,6 +232,7 @@ pub enum TaskTooltip {
 pub fn creature_activity_text_id(ai_state: Option<AiState>) -> Option<u16> {
     Some(match ai_state? {
         AiState::Idle => 2599,
+        AiState::Wander => 2628,
         AiState::Work => return None,
         AiState::Flee => 2658,
         AiState::MeleeAttack | AiState::CastSpell | AiState::Fight => 2651,

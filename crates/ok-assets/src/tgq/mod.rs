@@ -24,6 +24,10 @@ pub const FPS: u32 = 25;
 /// Errors raised while parsing a TGQ container.
 #[derive(Error, Debug)]
 pub enum TgqError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("TGQ chunk payload exceeds the streaming limit: {0} bytes")]
+    OversizedChunk(usize),
     #[error("truncated TGQ container: need {requested} byte(s) at offset {offset}, only {remaining} left")]
     Truncated {
         offset: usize,
@@ -78,6 +82,113 @@ impl<'a> Cursor<'a> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
+}
+
+/// A single track, read independently so audio cannot starve on a full video
+/// queue, or video on a full audio queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Track {
+    Audio,
+    Video,
+}
+
+pub enum TrackChunk {
+    AudioHeader(EAAudioHeader),
+    Audio(EAAudioFrame),
+    Video(TgqFrame),
+}
+
+/// Decode one track, reading at most one compressed payload at a time.
+/// Skipped chunks are seeked over; the callback supplies backpressure and
+/// returns false to stop. A separate predicate cancels even while seeking.
+pub fn decode_track(
+    mut reader: impl std::io::Read + std::io::Seek,
+    track: Track,
+    mut active: impl FnMut() -> bool,
+    mut emit: impl FnMut(TrackChunk) -> bool,
+) -> Result<(), TgqError> {
+    use std::io::SeekFrom;
+    const MAX_VIDEO_PAYLOAD: usize = 16 * 1024 * 1024;
+    const MAX_AUDIO_PAYLOAD: usize = 512 * 1024;
+    const MAX_VIDEO_PIXELS: u32 = 1920 * 1080;
+    const MAX_VIDEO_SIDE: u32 = 2048;
+    let length = reader.seek(SeekFrom::End(0))?;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut offset = 0u64;
+    let mut frame_index = 0u32;
+    let mut audio_header = None;
+    let mut payload = Vec::new();
+    while offset < length && active() {
+        let mut head = [0u8; 8];
+        if length - offset < 8 {
+            return Err(TgqError::Truncated {
+                offset: offset as usize, requested: 8, remaining: (length - offset) as usize,
+            });
+        }
+        reader.read_exact(&mut head)?;
+        offset += 8;
+        let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        if size < 8 {
+            return Err(TgqError::BadFrameSize { size });
+        }
+        let payload_size = size - 8;
+        let (bytes, decode) = match &head[..4] {
+            b"SCHl" | b"SHEN" | b"SDEN" | b"SCDl" => (payload_size, track == Track::Audio),
+            b"pIQT" => (payload_size, track == Track::Video),
+            b"SCCl" | b"SCEN" if payload_size >= 4 => (4, false),
+            b"SCCl" | b"SCEN" => return Err(TgqError::Truncated {
+                offset: offset as usize, requested: 4, remaining: payload_size,
+            }),
+            b"SEEN" | b"SCEl" => (0, false),
+            _ => break,
+        };
+        if bytes as u64 > length - offset {
+            return Err(TgqError::Truncated {
+                offset: offset as usize, requested: bytes, remaining: (length - offset) as usize,
+            });
+        }
+        offset += bytes as u64;
+        if !decode {
+            reader.seek(SeekFrom::Start(offset))?;
+            continue;
+        }
+        let max_payload = match track { Track::Audio => MAX_AUDIO_PAYLOAD, Track::Video => MAX_VIDEO_PAYLOAD };
+        if bytes > max_payload {
+            return Err(TgqError::OversizedChunk(bytes));
+        }
+        payload.resize(bytes, 0);
+        reader.read_exact(&mut payload)?;
+        let chunk = match &head[..4] {
+            b"SCHl" | b"SHEN" => {
+                let header = parse_audio_header(&payload)?;
+                audio_header = Some(header.clone());
+                TrackChunk::AudioHeader(header)
+            }
+            b"SDEN" | b"SCDl" => {
+                let header = audio_header.as_ref().ok_or(TgqError::MissingAudioHeader)?;
+                let frame = EAAudioFrame::decode(header, &payload, frame_index)?;
+                frame_index += 1;
+                TrackChunk::Audio(frame)
+            }
+            b"pIQT" => {
+                if let Some([w_lo, w_hi, h_lo, h_hi]) = payload.get(..4) {
+                    let width = u32::from(u16::from_le_bytes([*w_lo, *w_hi]));
+                    let height = u32::from(u16::from_le_bytes([*h_lo, *h_hi]));
+                    if width > MAX_VIDEO_SIDE || height > MAX_VIDEO_SIDE || width * height > MAX_VIDEO_PIXELS {
+                        return Err(TgqFrameError::InvalidDimensions { width, height }.into());
+                    }
+                }
+                let frame = TgqFrame::decode(&payload, frame_index)?;
+                frame_index += 1;
+                TrackChunk::Video(frame)
+            }
+            _ => unreachable!("not a track payload"),
+        };
+        if !emit(chunk) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Parsed TGQ movie.
@@ -414,6 +525,32 @@ mod tests {
         push_tag(&mut file, b"pIQT", &video_payload());
         file
     }
+
+    #[test]
+    fn decode_tracks_independently_match_eager_parse_and_can_cancel() {
+        let bytes = synthetic_movie();
+        let all = TgqFile::parse(&bytes).unwrap();
+        let mut video = Vec::new();
+        decode_track(std::io::Cursor::new(&bytes), Track::Video, || true, |chunk| {
+            let TrackChunk::Video(frame) = chunk else { panic!("not video") };
+            video.push(frame.to_rgba());
+            true
+        }).unwrap();
+        assert_eq!(video, all.video_frames.iter().map(TgqFrame::to_rgba).collect::<Vec<_>>());
+
+        let mut audio = Vec::new();
+        decode_track(std::io::Cursor::new(&bytes), Track::Audio, || true, |chunk| {
+            if let TrackChunk::Audio(frame) = chunk {
+                audio.push(frame.pcm_i16());
+            }
+            true
+        }).unwrap();
+        assert_eq!(audio, all.audio_frames.iter().map(EAAudioFrame::pcm_i16).collect::<Vec<_>>());
+
+        decode_track(std::io::Cursor::new(&bytes), Track::Video, || false,
+            |_| panic!("cancelled decoder must not emit")).unwrap();
+    }
+
 
     #[test]
     fn parses_synthetic_container_header() {

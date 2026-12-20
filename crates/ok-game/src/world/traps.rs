@@ -61,6 +61,8 @@ pub struct WorldTrap {
     pub health_gain: i32,
     /// `HealthGain.nextGainTime`; `None` — прибавка ещё не запланирована.
     pub health_gain_time: Option<f64>,
+    /// Logic timestamp at construction; the view animation starts here.
+    pub built_at: f64,
     /// `TrapFiring.rechargedTime`: до этого времени ловушка не стреляет.
     pub recharged_time: f64,
     /// `TrapFiring.chargeStartTime`; `None` — `NOT_CHARGING`.
@@ -77,7 +79,27 @@ pub struct WorldTrap {
     pub removed: bool,
 }
 
+impl WorldTrap {
+    /// Visibility shared by the world renderer, picking and the minimap.
+    /// Fog is checked separately because the minimap remembers explored tiles.
+    pub fn is_shown_to(&self, player_id: u8) -> bool {
+        !self.removed && (self.owner_id == player_id || !(self.blueprint || self.hidden))
+    }
+}
+
 impl World {
+    /// Java targets identify individual trap entities, not the tile after a replacement.
+    pub(super) fn trap_position_tile(&self, index: usize) -> Option<Point> {
+        self.traps.get(index).filter(|trap| !trap.removed)?.point
+    }
+
+    pub(super) fn damage_positioned_trap(&mut self, index: usize, damage: i32) {
+        if self.trap_position_tile(index).is_some() {
+            let trap = &mut self.traps[index];
+            trap.health = trap.health.saturating_sub(damage).max(0);
+        }
+    }
+
     /// `HealthSystem.processHealthDepleted` для ловушек: уничтоженная
     /// ловушка удаляется из мира (`entityPositionLookup.getEntityController
     /// (entityId).remove()`), а `triggerDestroyedEffect` играет эффект
@@ -181,6 +203,7 @@ impl World {
                 max_health: health,
                 health_gain,
                 health_gain_time: None,
+                built_at: 0.0,
                 recharged_time: 0.0,
                 charge_start_time: None,
                 threat: 0,
@@ -210,7 +233,11 @@ impl World {
         };
         let health = if armed { i32::from(definition.health) } else { 0 };
         let health_gain = if armed { i32::from(definition.health_gain) } else { 0 };
+        let now = self.logic_time();
         let trap = &mut self.traps[index];
+        if armed && trap.blueprint {
+            trap.built_at = now;
+        }
         trap.armed = armed;
         trap.mana_generation = mana_generation;
         trap.health = health;
@@ -548,6 +575,7 @@ impl World {
         let trap_position = [f32::from(point.0), f32::from(point.1)];
         let mut closest = (range * range) as f32;
         let mut target = None;
+        let mut target_tile = None;
         for (id, creature) in self.creatures() {
             if !self.is_enemy_of(trap.owner_id, creature.owner_id)
                 || !self.can_set_off_traps(kwd, creature, true)
@@ -558,7 +586,14 @@ impl World {
             let dx = position[0] - trap_position[0];
             let dz = position[2] - trap_position[1];
             let distance_squared = dx * dx + dz * dz;
-            if distance_squared < closest
+            let Some(tile) = position_tile(creature.pose.position) else {
+                continue;
+            };
+            // Java scans x first, then y, and only replaces with a closer
+            // target. Keep that tie order without a second map traversal.
+            let earlier_tie = distance_squared == closest
+                && target_tile.is_some_and(|previous| tile < previous);
+            if (distance_squared < closest || earlier_tie)
                 && self.trap_has_line_of_sight(
                     kwd,
                     trap_position,
@@ -567,6 +602,7 @@ impl World {
             {
                 closest = distance_squared;
                 target = Some(id);
+                target_tile = Some(tile);
             }
         }
         target
@@ -614,6 +650,8 @@ impl World {
             || creature.condition != super::CreatureCondition::Mobile
             || creature.hand_carried()
             || creature.imprisoned
+            || creature.is_tortured()
+            || creature.tortured_info.is_some()
             || creature.removed
         {
             return false;
@@ -805,6 +843,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn trap_visibility_disallows_removed_or_other_keepers_hidden_traps() {
+        let kwd = fixture(PLAYER, 0, 0);
+        let mut world = World::new(&kwd, &[PLAYER, ENEMY]).unwrap();
+        let trap = &mut world.traps[0];
+        assert!(trap.is_shown_to(PLAYER));
+        assert!(!trap.is_shown_to(ENEMY)); // blueprint
+        trap.blueprint = false;
+        trap.hidden = true;
+        assert!(trap.is_shown_to(PLAYER));
+        assert!(!trap.is_shown_to(ENEMY));
+        trap.hidden = false;
+        assert!(trap.is_shown_to(ENEMY));
+        trap.removed = true;
+        assert!(!trap.is_shown_to(PLAYER));
+        assert!(!trap.is_shown_to(ENEMY));
+    }
+
     /// E12: `setArmed` даёт ловушке `Mana(-manaUsage)`; blueprint её не имеет.
     #[test]
     fn arming_trap_sets_and_clears_mana_usage() {
@@ -959,6 +1015,34 @@ mod tests {
             world.push_test_creature([2.0, 1.0], ENEMY, false, false);
         }
         (kwd, world)
+    }
+
+    #[test]
+    fn traps_skip_torture_victims_in_sight_and_on_the_same_tile() {
+        let (kwd, mut world) =
+            trapping_fixture(0, 0, TrapTriggerType::LineOfSight.value(), false, 0, 0.0);
+        let victim = world.push_test_creature([1.0, 1.0], ENEMY, false, false);
+        let trap = world.traps[0];
+        assert_eq!(world.trap_target_in_sight(&kwd, &trap, (1, 1), 5), Some(victim));
+        assert_eq!(world.trap_target_on_tile(&kwd, PLAYER, (1, 1), true), Some(victim));
+        world.creatures[victim.0].tortured = true;
+        assert_eq!(world.trap_target_in_sight(&kwd, &trap, (1, 1), 5), None);
+        assert_eq!(world.trap_target_on_tile(&kwd, PLAYER, (1, 1), true), None);
+    }
+
+    #[test]
+    fn sight_trap_breaks_distance_ties_by_tile_x_then_y() {
+        let (kwd, mut world) =
+            trapping_fixture(0, 0, TrapTriggerType::LineOfSight.value(), false, 0, 0.0);
+        world.push_test_creature([2.0, 1.0], ENEMY, false, false);
+        world.push_test_creature([1.0, 2.0], ENEMY, false, false);
+        let earlier_y = world.push_test_creature([1.0, 0.0], ENEMY, false, false);
+        let earlier_x = world.push_test_creature([0.0, 1.0], ENEMY, false, false);
+        let trap = world.traps[0];
+        assert_eq!(world.trap_target_in_sight(&kwd, &trap, (1, 1), 5), Some(earlier_x));
+        world.creatures[earlier_x.0].removed = true;
+        assert_eq!(world.trap_target_in_sight(&kwd, &trap, (1, 1), 5), Some(earlier_y));
+        assert_eq!(world.trap_target_in_sight(&kwd, &trap, (1, 1), 1), None);
     }
 
     #[test]
