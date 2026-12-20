@@ -922,21 +922,20 @@ pub(crate) fn batch_draw_order(batches: &[SceneBatch], eye: [f32; 3]) -> Vec<usi
         let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
         d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
     };
-    let mut order: Vec<usize> = (0..batches.len())
-        .filter(|&i| batches[i].count > 0)
-        .collect();
-    // Стабильная сортировка: непрозрачные сохраняют исходный порядок,
-    // прозрачные упорядочиваются по убыванию расстояния до камеры.
-    order.sort_by(|&a, &b| {
-        let ta = batches[a].alpha_blend;
-        let tb = batches[b].alpha_blend;
-        match ta.cmp(&tb) {
-            std::cmp::Ordering::Equal if ta => dist_sq(batches[b].center)
-                .total_cmp(&dist_sq(batches[a].center)),
-            other => other,
+    let mut opaque = Vec::with_capacity(batches.len());
+    let mut transparent = Vec::new();
+    for (index, batch) in batches.iter().enumerate().filter(|(_, b)| b.count > 0) {
+        if batch.alpha_blend {
+            transparent.push((index, dist_sq(batch.center)));
+        } else {
+            opaque.push(index);
         }
-    });
-    order
+    }
+    // Sort only transparent batches and compute distance once per batch.
+    // Break exact ties by input index, preserving the previous stable order.
+    transparent.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    opaque.extend(transparent.into_iter().map(|(index, _)| index));
+    opaque
 }
 
 /// Как применяется изгиб рельефа к группе вершин.
@@ -1524,7 +1523,7 @@ impl LightField {
                 }
             }
         }
-        if std::env::var_os("OK_PROFILE").is_some() {
+        if std::env::var_os("OK_PROFILE_DETAILED").is_some() {
             let entries: usize = grid.values().map(|v| v.len()).sum();
             let max_list = grid.values().map(|v| v.len()).max().unwrap_or(0);
             let max_r = sources.iter().map(|l| l.radius).fold(0.0f32, f32::max);
@@ -1642,11 +1641,11 @@ impl StaticRelight {
         let fields = [base, &dynamic];
         let mut start = usize::MAX;
         let mut end = 0;
-        for (cell, indices) in &self.cells {
+        let mut update_cell = |cell, indices: &Vec<(usize, bool)>| {
             let old = self.previous.grid.get(cell).into_iter().flatten().map(|&i| self.previous.sources[i]);
             let new = dynamic.grid.get(cell).into_iter().flatten().map(|&i| dynamic.sources[i]);
             if !wide_changed && old.eq(new) {
-                continue;
+                return;
             }
             for &(index, tagged) in indices {
                 let vertex = &mut scene.vertices[index];
@@ -1658,6 +1657,22 @@ impl StaticRelight {
                 if old != vertex.color {
                     start = start.min(index);
                     end = end.max(index + 1);
+                }
+            }
+        };
+        // A local source can affect only cells covered by its old or new
+        // footprint. Visit the whole mesh only for a changing wide light
+        // or when enumerating the two footprints would cost more.
+        if wide_changed || self.previous.grid.len() + dynamic.grid.len() >= self.cells.len() {
+            for (cell, indices) in &self.cells {
+                update_cell(cell, indices);
+            }
+        } else {
+            for cell in dynamic.grid.keys().chain(
+                self.previous.grid.keys().filter(|cell| !dynamic.grid.contains_key(*cell)),
+            ) {
+                if let Some(indices) = self.cells.get(cell) {
+                    update_cell(cell, indices);
                 }
             }
         }
@@ -2485,7 +2500,7 @@ fn apply_lighting(
                 }
             });
         }
-        if std::env::var_os("OK_PROFILE").is_some() {
+        if std::env::var_os("OK_PROFILE_DETAILED").is_some() {
             eprintln!("OK_CACHE lit={} hits={}", total, hits);
         }
         return;
@@ -2529,7 +2544,7 @@ fn apply_lighting(
     if !current.is_empty() {
         chunks.push(current);
     }
-    if std::env::var_os("OK_PROFILE").is_some() {
+    if std::env::var_os("OK_PROFILE_DETAILED").is_some() {
         eprintln!(
             "OK_LIT workers={} total={} slices={} chunks={}",
             workers,
@@ -3669,7 +3684,7 @@ fn build_scene(
 ) -> Scene {
     let build_static = part != ScenePart::Dynamic;
     let build_dynamic = part != ScenePart::Static;
-    let prof = part == ScenePart::Dynamic && std::env::var_os("OK_PROFILE").is_some();
+    let prof = part == ScenePart::Dynamic && std::env::var_os("OK_PROFILE_DETAILED").is_some();
     let mut prof_mark = Instant::now();
     macro_rules! prof_stage {
         ($name:literal) => {
@@ -10885,6 +10900,32 @@ mod tests {
     }
 
     #[test]
+    fn local_relight_sparse_cells_match_full_recalculation() {
+        let ambient = AmbientGrid::default();
+        let base = LightField::default();
+        let mut scene = Scene {
+            vertices: (0..512).map(|i| Vertex {
+                x: i as f32, y: 0.0, z: 0.0, color: 0xff00_0000, u: 0.0, v: 0.0,
+            }).collect(),
+            batches: vec![SceneBatch { count: 512, ..test_batch([0.0, 0.0, 0.0], false) }],
+            has_animations: false,
+            static_vertex_count: 512,
+        };
+        let mut relight = StaticRelight::new(&scene);
+        for position in [Some(5.0), Some(19.0), Some(19.0), None] {
+            let dynamic = LightField::new(position.into_iter().map(|x| LightSource {
+                position: [x, 0.0, 0.0], color: [1.0, 0.2, 0.0], intensity: 1.0,
+                radius: 2.0, flags: 0,
+            }).collect());
+            assert!(relight.previous.grid.len() + dynamic.grid.len() < relight.cells.len());
+            let mut full = scene.vertices.clone();
+            apply_lighting_slice(&mut full, &[&base, &dynamic], &ambient);
+            relight.update(&mut scene, &ambient, &base, dynamic);
+            assert!(scene.vertices.iter().zip(full).all(|(a,b)| a.color == b.color));
+        }
+    }
+
+    #[test]
     fn claim_scan_gamma_only_dims_green_and_blue_channels() {
         assert_eq!(claim_scan_light_color([200, 80, 35], true), [200.0 / 255.0, 32.0 / 255.0, 14.0 / 255.0]);
         assert_eq!(claim_scan_light_color([200, 80, 35], false), [200.0 / 255.0, 80.0 / 255.0, 35.0 / 255.0]);
@@ -11576,8 +11617,10 @@ mod tests {
             test_batch([0.0, 0.0, 4.0], true),   // 1: near
             test_batch([0.0, 0.0, 10.0], true),  // 2: far
             test_batch([0.0, 0.0, 6.0], true),   // 3: mid
+            test_batch([6.0, 0.0, 0.0], true),   // 4: equal distance
+            test_batch([0.0, 0.0, 9.0], false),  // 5: opaque far
         ];
-        assert_eq!(batch_draw_order(&batches, eye), vec![0, 2, 3, 1]);
+        assert_eq!(batch_draw_order(&batches, eye), vec![0, 5, 2, 3, 4, 1]);
     }
 
     fn variant_group(alternatives: &[&str]) -> MeshGroup {

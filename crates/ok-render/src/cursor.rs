@@ -235,7 +235,7 @@ pub struct CursorImage {
     pub file: &'static str,
     pub layout: FrameLayout,
     /// `layout.frame_width × layout.texture_height()`, 0xAARRGGBB.
-    pub pixels: Vec<u32>,
+    pub pixels: std::sync::Arc<[u32]>,
 }
 
 impl CursorImage {
@@ -420,7 +420,7 @@ impl CursorManager {
         Some(CursorImage {
             file: spec.file,
             layout,
-            pixels,
+            pixels: pixels.into(),
         })
     }
 

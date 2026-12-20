@@ -492,6 +492,7 @@ pub struct Renderer {
     static_colors_dirty: Option<std::ops::Range<usize>>,
     /// Кеш D3D-текстур по имени.
     textures: RefCell<std::collections::HashMap<String, IDirect3DTexture9>>,
+    ui_glyph_cache: RefCell<crate::ui_draw::GlyphCache>,
     /// Тайлы с включённым `flashTile` (красное мигание, U21/R29).
     flashed_tiles: ok_game::tile_selection::FlashedTiles,
     /// HUD мира (верх/низ экрана); в главном меню выключен.
@@ -587,6 +588,7 @@ impl Renderer {
                 full_upload: true,
                 static_colors_dirty: None,
                 textures: RefCell::new(std::collections::HashMap::new()),
+                ui_glyph_cache: RefCell::new(crate::ui_draw::GlyphCache::default()),
                 flashed_tiles: ok_game::tile_selection::FlashedTiles::default(),
                 hud_enabled: true,
             })
@@ -1114,121 +1116,65 @@ impl Renderer {
                     );
                     // Непрозрачные — в порядке сцены, Transparent — far-to-near
                     // (jME `RenderQueue.Bucket.Transparent`, R18).
+                    let mut last_states = [None; 8];
+                    let mut last_texture: Option<Option<&str>> = None;
+                    let mut last_tint = None;
                     for index in batch_draw_order(&scene.batches, camera.eye) {
                         let batch = &scene.batches[index];
                         let additive_sprite = batch.unlit && batch.alpha_additive;
-                        let source = if additive_sprite { D3DBLEND_ONE } else { D3DBLEND_SRCALPHA };
-                        device.SetRenderState(D3DRS_SRCBLEND, source.0 as u32).ok();
-                        let tex_name = &batch.texture;
+                        let tex_name = batch.texture.as_deref();
                         let (start, count) = (batch.start, batch.count);
-                        // Порт `RenderQueue.Bucket.Transparent`: blending и
-                        // без записи Z; для непрозрачных — alpha test.
-                        device
-                            .SetRenderState(
-                                D3DRS_ALPHABLENDENABLE,
-                                if batch.alpha_blend {
-                                    TRUE.0 as u32
-                                } else {
-                                    FALSE.0 as u32
-                                },
-                            )
-                            .ok();
-                        device
-                            .SetRenderState(
-                                D3DRS_DESTBLEND,
-                                if batch.alpha_additive {
-                                    D3DBLEND_ONE.0 as u32
-                                } else {
-                                    D3DBLEND_INVSRCALPHA.0 as u32
-                                },
-                            )
-                            .ok();
-                        device
-                            .SetRenderState(
-                                D3DRS_ZWRITEENABLE,
-                                if batch.alpha_blend {
-                                    FALSE.0 as u32
-                                } else {
-                                    TRUE.0 as u32
-                                },
-                            )
-                            .ok();
-                        // R16: cull off только для DOUBLE_SIDED.
-                        device
-                            .SetRenderState(D3DRS_CULLMODE, cull_mode(batch.double_sided))
-                            .ok();
-                        // R17: alpha discard только для Transparent;
-                        // у opaque тест выключен (иначе ref 128 резал бы пиксели).
-                        // Transparent solid colours (construction blueprints) use
-                        // alpha blending without discarding their constant alpha.
                         let solid_unlit = batch.unlit && tex_name.is_none();
-                        let (alpha_test, alpha_ref) = alpha_test_state(batch.alpha_blend && !additive_sprite && !solid_unlit);
-                        device
-                            .SetRenderState(
-                                D3DRS_ALPHATESTENABLE,
-                                if alpha_test { TRUE.0 as u32 } else { FALSE.0 as u32 },
-                            )
-                            .ok();
-                        if alpha_test {
-                            device
-                                .SetRenderState(D3DRS_ALPHAREF, alpha_ref)
-                                .ok();
-                        }
-                        // Ленивое создание D3D-текстуры из кеша
-                        let tex = tex_name.as_ref().and_then(|name| {
-                            if !self.textures.borrow().contains_key(name) {
-                                if let Some((w, h, px)) = textures.and_then(|c| c.get(name)) {
-                                    if let Err(e) = self.ensure_texture(name, w, h, &px) {
-                                        log::error!("ensure_texture {name} ({w}x{h}): {e}");
-                                    }
-                                }
-                            }
-                            self.textures.borrow().get(name).cloned()
-                        });
-                        match &tex {
-                            Some(t) => {
-                                let base: &IDirect3DBaseTexture9 = t;
-                                device
-                                    .SetTexture(0, base)
-                                    .map_err(|e| format!("SetTexture: {e}"))?;
-                            }
-                            None => {
-                                device.SetTexture(0, None).ok();
+                        let (alpha_test, alpha_ref) = alpha_test_state(
+                            batch.alpha_blend && !additive_sprite && !solid_unlit,
+                        );
+                        // Consecutive materials often have identical fixed-function
+                        // state. Avoid sending the same state to the driver again.
+                        let states = [
+                            (D3DRS_SRCBLEND, if additive_sprite { D3DBLEND_ONE } else { D3DBLEND_SRCALPHA }.0 as u32),
+                            (D3DRS_ALPHABLENDENABLE, u32::from(batch.alpha_blend)),
+                            (D3DRS_DESTBLEND, if batch.alpha_additive { D3DBLEND_ONE } else { D3DBLEND_INVSRCALPHA }.0 as u32),
+                            (D3DRS_ZWRITEENABLE, u32::from(!batch.alpha_blend)),
+                            (D3DRS_CULLMODE, cull_mode(batch.double_sided)),
+                            (D3DRS_ALPHATESTENABLE, u32::from(alpha_test)),
+                            (D3DRS_ALPHAREF, alpha_ref),
+                            (D3DRS_ZENABLE, z_enable(batch.no_depth_test)),
+                        ];
+                        for ((state, value), previous) in states.into_iter().zip(&mut last_states) {
+                            if *previous != Some(value) && device.SetRenderState(state, value).is_ok() {
+                                *previous = Some(value);
                             }
                         }
-                        // R22: UnitFlower в Java создан с
-                        // `setDepthTest(false)` — цветок всегда поверх мира.
-                        // Это отдельный флаг: tagged-тайлы глубину не
-                        // отключают (`applyHighlight` не трогает ZENABLE).
-                        device
-                            .SetRenderState(D3DRS_ZENABLE, z_enable(batch.no_depth_test))
-                            .ok();
-                        // Базовая стадия: MODULATE(текстура, освещённый
-                        // diffuse). У tagged-тайлов к diffuse уже прибавлен
-                        // TAG_BASE (`add_tag_base`), а здесь аддитивная
-                        // стадия 1 добавляет постоянный TAG_OVERLAY (TFACTOR)
-                        // поверх текстуры — порт `TintOverlay`.
-                        device
-                            .SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE.0 as u32)
-                            .ok();
-                        device
-                            .SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE)
-                            .ok();
-                        if batch.tagged || batch.model_highlight {
-                            let tint = if batch.model_highlight { ok_game::tile_selection::FLASH_OVERLAY } else { TAG_BLUE };
-                            device.SetRenderState(D3DRS_TEXTUREFACTOR, tint).ok();
-                            device
-                                .SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_ADD.0 as u32)
-                                .ok();
-                            device
-                                .SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT)
-                                .ok();
-                            device
-                                .SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_TFACTOR)
-                                .ok();
-                            device
-                                .SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE.0 as u32)
-                                .ok();
+                        if last_texture != Some(tex_name) {
+                            let tex = tex_name.and_then(|name| {
+                                let cached = self.textures.borrow().get(name).cloned();
+                                cached.or_else(|| {
+                                    let (w, h, px) = textures?.get(name)?;
+                                    self.ensure_texture(name, w, h, &px)
+                                        .inspect_err(|e| log::error!("ensure_texture {name} ({w}x{h}): {e}"))
+                                        .ok()
+                                })
+                            });
+                            let base = tex.as_ref().map(|t| -> &IDirect3DBaseTexture9 { t });
+                            device.SetTexture(0, base).map_err(|e| format!("SetTexture: {e}"))?;
+                            last_texture = Some(tex_name);
+                        }
+                        let tint = if batch.model_highlight {
+                            Some(ok_game::tile_selection::FLASH_OVERLAY)
+                        } else {
+                            batch.tagged.then_some(TAG_BLUE)
+                        };
+                        if tint != last_tint {
+                            if let Some(color) = tint {
+                                device.SetRenderState(D3DRS_TEXTUREFACTOR, color).ok();
+                                device.SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_ADD.0 as u32).ok();
+                                device.SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT).ok();
+                                device.SetTextureStageState(1, D3DTSS_COLORARG2, D3DTA_TFACTOR).ok();
+                                device.SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE.0 as u32).ok();
+                            } else {
+                                device.SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE.0 as u32).ok();
+                            }
+                            last_tint = tint;
                         }
                         device
                             .DrawPrimitive(
@@ -1237,13 +1183,9 @@ impl Renderer {
                                 (count / 3) as u32,
                             )
                             .map_err(|e| format!("DrawPrimitive: {e}"))?;
-                        if batch.tagged || batch.model_highlight {
-                            // Стадия 1 общая на кадр — после tagged-батча
-                            // вернуть её выключенной.
-                            device
-                                .SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE.0 as u32)
-                                .ok();
-                        }
+                    }
+                    if last_tint.is_some() {
+                        device.SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE.0 as u32).ok();
                     }
                     device.SetTexture(0, None).ok();
                     device
@@ -1452,7 +1394,9 @@ impl Renderer {
         fonts: &[FontAsset],
         textures: &crate::tex_cache::TextureCache,
     ) -> Result<(), String> {
-        let batches = crate::ui_draw::build(commands, fonts, textures);
+        let batches = crate::ui_draw::build_cached(
+            commands, fonts, textures, &mut self.ui_glyph_cache.borrow_mut(),
+        );
         if batches.is_empty() {
             return Ok(());
         }
@@ -1491,11 +1435,17 @@ impl Renderer {
                 let texture: Option<IDirect3DTexture9> = match &batch.texture {
                     crate::ui_draw::BatchTexture::Solid => None,
                     crate::ui_draw::BatchTexture::Image(name) => {
-                        let Some((w, h, pixels)) = textures.get(name) else {
-                            log::warn!("UI: текстура {name:?} не декодировалась");
-                            continue;
-                        };
-                        Some(self.ensure_texture(name, w, h, pixels.as_slice())?)
+                        // Reuse the GPU texture before touching CPU pixels:
+                        // TextureCache::get clones its decoded ARGB image.
+                        let cached = self.textures.borrow().get(name).cloned();
+                        if let Some(texture) = cached {
+                            Some(texture)
+                        } else {
+                            let Some((w, h, pixels)) = textures.get(name) else {
+                                continue;
+                            };
+                            Some(self.ensure_texture(name, w, h, &pixels)?)
+                        }
                     }
                     crate::ui_draw::BatchTexture::FontPage { font, page } => {
                         let Some(font_asset) = fonts.get(*font) else {

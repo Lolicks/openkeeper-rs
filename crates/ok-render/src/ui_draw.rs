@@ -86,10 +86,30 @@ pub fn build<T: TexturePresence + ?Sized>(
     fonts: &[FontAsset],
     textures: &T,
 ) -> Vec<UiBatch> {
-    // Код символа → индекс глифа, по одному словарю на шрифт.
-    let glyph_maps: Vec<HashMap<u32, usize>> = fonts
-        .iter()
-        .map(|font| {
+    build_cached(commands, fonts, textures, &mut GlyphCache::default())
+}
+
+/// Cache glyph indices, not glyph geometry or atlas pixels. Compare the
+/// character sequence so replacing a screen's fonts cannot reuse stale indices.
+#[derive(Default)]
+pub(crate) struct GlyphCache {
+    characters: Vec<Vec<u32>>,
+    maps: Vec<HashMap<u32, usize>>,
+    missing_images: std::collections::HashSet<String>,
+}
+
+impl GlyphCache {
+    fn refresh(&mut self, fonts: &[FontAsset]) {
+        if self.characters.len() == fonts.len()
+            && self.characters.iter().zip(fonts).all(|(codes, font)|
+                codes.iter().copied().eq(font.glyphs.iter().map(|glyph| glyph.character)))
+        {
+            return;
+        }
+        self.characters = fonts.iter().map(|font| {
+            font.glyphs.iter().map(|glyph| glyph.character).collect()
+        }).collect();
+        self.maps = fonts.iter().map(|font| {
             let mut map: HashMap<u32, usize> = font.glyphs
                 .iter()
                 .enumerate()
@@ -106,8 +126,20 @@ pub fn build<T: TexturePresence + ?Sized>(
                 }
             }
             map
-        })
-        .collect();
+        }).collect();
+    }
+}
+
+pub(crate) fn build_cached<T: TexturePresence + ?Sized>(
+    commands: &[DrawCommand],
+    fonts: &[FontAsset],
+    textures: &T,
+    cache: &mut GlyphCache,
+) -> Vec<UiBatch> {
+    if commands.iter().any(|cmd| matches!(&cmd.kind, DrawKind::Text { .. })) {
+        cache.refresh(fonts);
+    }
+    let glyph_maps = &cache.maps;
     let line_heights: Vec<f32> = fonts.iter().map(line_height).collect();
 
     let mut batches: Vec<UiBatch> = Vec::new();
@@ -118,8 +150,9 @@ pub fn build<T: TexturePresence + ?Sized>(
             DrawKind::Image { texture, uv, color } => {
                 if textures.has_texture(texture) {
                     build_image(&mut batches, rect, texture, *uv, *color);
-                } else {
+                } else if !cache.missing_images.contains(texture) {
                     log::warn!("UI: нет оригинальной текстуры {:?}", texture);
+                    cache.missing_images.insert(texture.clone());
                 }
             }
             DrawKind::Text {
@@ -141,7 +174,7 @@ pub fn build<T: TexturePresence + ?Sized>(
                     *halign,
                     *valign,
                     fonts,
-                    &glyph_maps,
+                    glyph_maps,
                     &line_heights,
                 ),
                 None => log::warn!("UI: нет шрифта {:?} размера {}", font, size),
@@ -528,6 +561,32 @@ mod tests {
         fn has_texture(&self, name: &str) -> bool {
             self.0.contains(&name)
         }
+    }
+
+    #[test]
+    fn cached_glyphs_match_uncached_output_after_a_font_reorder() {
+        let textures = FakeTextures(Vec::new());
+        let commands = [text_cmd(
+            [10.0, 20.0, 30.0, 25.0], "AБ", "Frontend10", 10,
+            u32::MAX, HAlign::Left, VAlign::Top,
+        )];
+        let mut cache = GlyphCache::default();
+        let mut fonts = [font_with("Frontend10", 10,
+            vec![glyph('A', 0, 0, 2, 2, 3), glyph('Б', 2, 0, 2, 2, 3)])];
+        let compare = |fonts: &[FontAsset], cache: &mut GlyphCache| {
+            let expected = build(&commands, fonts, &textures);
+            let cached = build_cached(&commands, fonts, &textures, cache);
+            assert_eq!(expected.len(), cached.len());
+            assert_eq!(cached[0].vertices.len(), 12);
+            for (expected, actual) in expected.iter().zip(&cached) {
+                assert_eq!(expected.texture, actual.texture);
+                assert_eq!(expected.vertices, actual.vertices);
+            }
+        };
+        compare(&fonts, &mut cache);
+        compare(&fonts, &mut cache);
+        fonts[0].glyphs.swap(0, 1);
+        compare(&fonts, &mut cache);
     }
 
     #[test]
