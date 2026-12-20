@@ -368,6 +368,7 @@ pub struct HudAssets {
 pub(crate) struct PossessionHud<'a> {
     pub(crate) creature: &'a ok_assets::kwd::creatures::Creature,
     pub(crate) focus: &'a str,
+    pub(crate) reveal_filter: bool,
     pub(crate) health_fraction: f32,
     pub(crate) minimap_live: bool,
 }
@@ -519,7 +520,7 @@ impl HudAssets {
             3 => 0x1A_00_00_FF, 4 => 0x1A_FF_00_00,
             _ => 0,
         };
-        if tint != 0 {
+        if view.reveal_filter && tint != 0 {
             commands.push(DrawCommand { rect: [0.0, 0.0, w, h], kind: DrawKind::Solid { color: tint } });
         }
         let filter = creature.first_person_filter_resource.as_ref().map(possession_resource)
@@ -530,7 +531,7 @@ impl HudAssets {
                 25 => "Textures/GUI/Filters/F-Guard.png",
                 _ => return None,
             }.to_string()));
-        if let Some(filter) = filter {
+        if let Some(filter) = filter.filter(|_| view.reveal_filter) {
             commands.push(hud_image([0.0, 0.0, w, h], filter));
         }
         let mut layout = screen.layout(w, h);
@@ -2341,6 +2342,7 @@ fn possession_hud_uses_portrait_ability_and_focus_from_java_screen() {
         PossessionHud {
             creature: &creature,
             focus: "creature-ability_1",
+            reveal_filter: true,
             health_fraction: 0.5,
             minimap_live: true,
         },

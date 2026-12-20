@@ -202,16 +202,18 @@ impl World {
         id: WorldCreatureId,
     ) -> Option<KeeperSpellTarget> {
         let creature = self.creature(id)?;
-        let horny = kwd
-            .creatures
-            .as_ref()?
-            .get(&creature.creature_id)?
-            .has_flag(creature_flag::IS_HORNY);
+        if creature.removed || creature.hand_carried() {
+            // The Java position lookup cannot resolve an entity in the hand
+            // or one destroyed before the queued cast runs.
+            return None;
+        }
+        let horny = kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id))
+            .is_some_and(|def| def.has_flag(creature_flag::IS_HORNY));
         Some(KeeperSpellTarget {
             creature: true,
             owner_id: Some(i16::from(creature.control_id())),
-            // В порте куры — отдельный тип (`WorldObjectId`), не WorldCreature.
-            chicken: false,
+            // A spell-transformed creature retains its identity and AI state.
+            chicken: creature.ai_state() == Some(super::AiState::Chicken),
             horny,
             tile: position_tile(creature.pose.position),
             creature_id: Some(id),

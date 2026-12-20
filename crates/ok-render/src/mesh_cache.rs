@@ -41,6 +41,49 @@ pub struct MeshData {
 }
 
 impl MeshData {
+    /// Intersect in local mesh space with the same yaw/translation as the
+    /// renderer. A direction need not be normalized if all candidates use
+    /// the same ray.
+    pub(crate) fn ray_hit(
+        &self, origin: [f32; 3], direction: [f32; 3], translation: [f32; 3], yaw: f32,
+    ) -> Option<f32> {
+        let (sin, cos) = yaw.sin_cos();
+        let rotate = |[x, y, z]: [f32; 3]| [x * cos - z * sin, y, x * sin + z * cos];
+        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let cross = |a: [f32; 3], b: [f32; 3]| [
+            a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0],
+        ];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+        let origin = rotate(sub(origin, translation));
+        let direction = rotate(direction);
+        let mut hit: Option<f32> = None;
+        for group in &self.groups {
+            for indices in group.indices.chunks_exact(3) {
+                let (Some(&a), Some(&b), Some(&c)) = (
+                    group.positions.get(indices[0] as usize),
+                    group.positions.get(indices[1] as usize),
+                    group.positions.get(indices[2] as usize),
+                ) else { continue };
+                let edge1 = sub(b, a);
+                let edge2 = sub(c, a);
+                let p = cross(direction, edge2);
+                let det = dot(edge1, p);
+                if det.abs() < 1e-6 { continue; }
+                let rel = sub(origin, a);
+                let u = dot(rel, p) / det;
+                if !(0.0..=1.0).contains(&u) { continue; }
+                let q = cross(rel, edge1);
+                let v = dot(direction, q) / det;
+                if v < 0.0 || u + v > 1.0 { continue; }
+                let t = dot(edge2, q) / det;
+                if t >= 0.0 && hit.is_none_or(|best| t < best) {
+                    hit = Some(t);
+                }
+            }
+        }
+        hit
+    }
+
     /// Общее число вершин (после развёртки индексов).
     pub fn vertex_count(&self) -> usize {
         self.groups.iter().map(|g| g.indices.len()).sum()
@@ -153,6 +196,20 @@ impl MeshCache {
         let [x, y, z] = kmf.anim.as_ref().map(|a| a.pos)
             .or_else(|| kmf.mesh.as_ref().map(|m| m.pos))?;
         Some([x, -z, y])
+    }
+
+    /// Java VisualEffect.loadMeshCollectionParts: independently rendered
+    /// immediate children, not the flattened KMF group mesh.
+    pub(crate) fn collection_parts(&mut self, name: &str) -> Vec<(String, [f32; 3])> {
+        self.animation_file(name)
+            .filter(|kmf| kmf.r#type == Some(KmfType::Grop))
+            .map(|kmf| kmf.grops.iter().filter_map(|part| {
+                let [x, y, z] = part.pos;
+                let key = group_part_key(&part.name);
+                (!key.is_empty() && x.is_finite() && y.is_finite() && z.is_finite())
+                    .then_some((key, [x, -z, y]))
+            }).take(256).collect())
+            .unwrap_or_default()
     }
 
     fn animation_file(&mut self, name: &str) -> Option<Arc<KmfFile>> {
@@ -563,4 +620,19 @@ mod grop_tests {
         assert_eq!(expanded.groups[0].normals[0], [0.0, -1.0, 0.0]);
         assert_eq!(expanded.groups[1].indices, [0, 1, 2]);
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn mesh_pick_passes_through_empty_box_and_respects_translation_and_yaw() {
+    let mesh = MeshData { groups: vec![MeshGroup {
+        positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        indices: vec![0, 1, 2],
+        ..Default::default()
+    }] };
+    let rotation = std::f32::consts::FRAC_PI_2;
+    let translation = [5.0, 2.0, 8.0];
+    assert_eq!(mesh.ray_hit([6.0, 2.2, 7.8], [-1.0, 0.0, 0.0], translation, rotation), Some(1.0));
+    assert_eq!(mesh.ray_hit([6.0, 2.8, 7.2], [-1.0, 0.0, 0.0], translation, rotation), None);
 }

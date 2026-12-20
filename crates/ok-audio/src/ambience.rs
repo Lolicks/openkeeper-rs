@@ -13,10 +13,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::task::Poll;
 
 use crate::archive::SoundCategory;
 use crate::archive::SoundEvent;
-use crate::engine::AudioEngine;
+use crate::engine::{AudioEngine, PendingVoice, StartedVoice};
 use crate::{Position, SoundHandle};
 
 /// `AmbienceDriver.AMBIENCE_EVENT`.
@@ -107,6 +108,7 @@ pub struct AmbienceLayer {
     position: Option<Position>,
     property: i32,
     live: Vec<SoundHandle>,
+    pending: Option<PendingVoice>,
     volume_scale: Option<f32>,
     next_at: u64,
     scheduled: bool,
@@ -127,6 +129,7 @@ impl AmbienceLayer {
             position,
             property,
             live: Vec::new(),
+            pending: None,
             volume_scale: None,
             next_at: 0,
             scheduled: false,
@@ -159,6 +162,7 @@ impl AmbienceLayer {
     /// `stop`: слой гаснет и больше не используется.
     pub fn stop(&mut self, engine: &AudioEngine) {
         self.stopped = true;
+        self.pending = None;
         for &handle in &self.live {
             engine.stop(handle);
         }
@@ -175,10 +179,26 @@ impl AmbienceLayer {
             return;
         }
         self.live.retain(|&handle| engine.voice_is_live(handle));
-        let Some(event) = self.category.events.get(&self.event_id).cloned() else {
+        let category = self.category.clone();
+        let Some(event) = category.events.get(&self.event_id) else {
             self.ended = true;
             return;
         };
+        if let Some(pending) = self.pending.as_ref() {
+            if let Poll::Ready(started) = pending.poll() {
+                self.pending = None;
+                if let Some(voice) = started {
+                    if let Some(position) = self.position {
+                        engine.move_voice(voice.handle, position);
+                    }
+                    self.accept_start(now, event, voice);
+                } else {
+                    self.retry_later(now);
+                }
+            }
+            self.apply_volume(engine);
+            return;
+        }
         let due = if self.next_at == 0 {
             true
         } else if self.scheduled {
@@ -187,7 +207,7 @@ impl AmbienceLayer {
             self.live.is_empty() && now >= self.next_at
         };
         if due {
-            self.spawn(engine, now, &event);
+            self.spawn(engine, now, event);
         }
         self.apply_volume(engine);
     }
@@ -203,20 +223,14 @@ impl AmbienceLayer {
             self.retry_later(now);
             return;
         }
-        let handle = engine.play_with_property(
-            &self.category.name,
-            self.event_id,
-            self.position,
-            self.property,
-        );
-        if handle.is_none() {
-            self.retry_later(now);
-            return;
-        }
-        self.live.push(handle);
+        self.pending = Some(engine.play_ambience(
+            &self.category.name, self.event_id, self.position, self.property,
+        ));
+    }
 
-        let group = event.groups.first();
-        let delay = group.map_or(0, |group| delay(group.delay_min, group.delay_max));
+    fn accept_start(&mut self, now: u64, event: &SoundEvent, voice: StartedVoice) {
+        self.live.push(voice.handle);
+        let delay = delay(voice.delay_min, voice.delay_max);
         if chains_itself(event.flags) {
             // Движок сам играет следующие клипы, слой не должен запускать
             // больше голосов: каждый зацепился бы сам, и все звучали бы разом.
@@ -244,8 +258,8 @@ impl AmbienceLayer {
                 self.next_at = now;
             }
             _ => {
-                let duration = engine.clip_duration_ms(&self.category.name, self.event_id);
-                if duration == 0 {
+                let duration = voice.duration_ms;
+                if duration <= 0 {
                     self.scheduled = false;
                     self.next_at = now;
                     return;
@@ -253,7 +267,7 @@ impl AmbienceLayer {
                 // Без зазора следующий сегмент вступает под конец этого.
                 let lead = if delay == 0 { FADE_IN_MS } else { 0 };
                 self.scheduled = true;
-                self.next_at = now + ((duration as i64 + delay as i64 - lead as i64).max(REPEATER_GAP_MS as i64) as u64);
+                self.next_at = now + (i64::from(duration) + i64::from(delay) - lead as i64).max(REPEATER_GAP_MS as i64) as u64;
             }
         }
     }
@@ -277,10 +291,11 @@ impl AmbienceLayer {
 const FADE_IN_MS: u64 = 250;
 
 /// `SoundRng.delay(group)`.
-fn delay(min: u16, max: u16) -> u32 {
+pub(crate) fn delay(min: u16, max: u16) -> u32 {
     if max == 0 {
         return 0;
     }
+    let min = min.min(max);
     let span = u32::from(max) - u32::from(min) + 1;
     u32::from(min) + crate::engine::sound_rng_next_int(span)
 }
@@ -546,6 +561,7 @@ impl AmbienceDriver {
         }
 
         if let Some(ambience) = self.ambience.as_mut() {
+            ambience.property = music_intensity;
             ambience.tick(engine, now);
         }
         if let Some(atmos) = self.atmos.as_mut() {
@@ -645,4 +661,47 @@ fn create_layer(
         return None;
     }
     Some(AmbienceLayer::new(category, event_id, None, property))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn category() -> Arc<SoundCategory> {
+        Arc::new(SoundCategory {
+            name: "AMBIENCE".into(), folder: std::path::PathBuf::new(), channel_mask: 0,
+            eax_environment: 0, eax_volume: 0.0, eax_decay: 0.0, eax_damping: 0.0,
+            events: Default::default(),
+        })
+    }
+
+    #[test]
+    fn layer_schedules_from_the_started_voice_metadata() {
+        let event = SoundEvent { id: 1, priority: 0, flags: 0, groups: Vec::new() };
+        let mut layer = AmbienceLayer::new(category(), 1, None, 50);
+        layer.accept_start(100, &event, StartedVoice {
+            handle: SoundHandle(1, 1), duration_ms: 2100, delay_min: 250, delay_max: 250,
+        });
+        assert!(layer.scheduled);
+        assert_eq!(layer.next_at, 2450);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stopping_ambience_preserves_unrelated_music_voice() {
+        use crate::mixer::{MixCategory, SAMPLE_RATE};
+        let engine = AudioEngine::new(std::env::temp_dir()).unwrap();
+        let ambient = engine.play_pcm_stream(SAMPLE_RATE, MixCategory::Sfx);
+        let music = engine.play_pcm_stream(SAMPLE_RATE, MixCategory::Music);
+        assert!(!ambient.handle().is_none() && !music.handle().is_none());
+        let mut driver = AmbienceDriver::new();
+        driver.started = true;
+        let mut layer = AmbienceLayer::new(category(), 1, None, 50);
+        layer.live.push(ambient.handle());
+        driver.ambience = Some(layer);
+        driver.stop(&engine);
+        assert!(!engine.is_playing(ambient.handle())); // worker FIFO barrier
+        assert!(engine.is_playing(music.handle()));
+        assert!(driver.ambience.is_none() && !driver.started);
+    }
 }

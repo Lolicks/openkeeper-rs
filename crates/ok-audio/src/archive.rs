@@ -167,8 +167,17 @@ pub struct ClipRequest {
     /// Длина в байтах 16-битного PCM: клипы обрезаются до неё, чтобы
     /// последовательные сегменты музыки стыковались без щелчков.
     pub pcm_bytes: Option<u32>,
+    /// SFX map metadata of this exact selected sample/group.
+    pub duration_ms: i32,
+    pub delay_min: u16,
+    pub delay_max: u16,
+    pub event_id: u32,
+    pub event_flags: u16,
+    pub priority: i32,
     /// Громкость группы (volumeMin..volumeMax), 0..1.
     pub gain: f32,
+    /// Java SoundRng.pitch, as a rate multiplier (unity = 1).
+    pub pitch: f32,
     /// Максимальная слышимость группы в тайлах (`SoundEventGroup.maxDistance`).
     pub max_distance: f32,
     /// Голос зациклен (музыка, ambience bed).
@@ -178,6 +187,12 @@ pub struct ClipRequest {
 }
 
 impl ClipRequest {
+    /// The decoder and metadata keep their native sample rate; only the
+    /// rate consumed by the playback resampler is adjusted.
+    pub(crate) fn playback_rate(&self, native_rate: u32) -> u32 {
+        pitch_adjusted_rate(native_rate, self.pitch)
+    }
+
     /// Представление для [`crate::decoder::decode_clip`].
     pub fn to_sdt_clip(&self) -> SdtClip {
         SdtClip {
@@ -190,6 +205,14 @@ impl ClipRequest {
             pcm_bytes: self.pcm_bytes,
         }
     }
+}
+
+fn authored_pitch(percent_offset: i32) -> f32 {
+    ((100 + percent_offset) as f32 * 0.01).clamp(0.5, 2.0)
+}
+
+fn pitch_adjusted_rate(native_rate: u32, pitch: f32) -> u32 {
+    (f64::from(native_rate) * f64::from(pitch)).round() as u32
 }
 
 /// Сегмент музыки, выбранный по property-ссылкам (`SoundSequencer.next`).
@@ -472,6 +495,11 @@ impl SoundBank {
         None
     }
 
+    #[cfg(test)]
+    pub(crate) fn add_test_category(&self, category: SoundCategory) {
+        self.categories.borrow_mut().insert((true, category.name.to_ascii_uppercase()), Some(Arc::new(category)));
+    }
+
     fn cached_category(&self, name: &str, use_global: bool) -> Option<Arc<SoundCategory>> {
         let key = (use_global, name.to_ascii_uppercase());
         if let Some(hit) = self.categories.borrow().get(&key) {
@@ -594,7 +622,7 @@ impl SoundBank {
         let group = self.select_group(event, property)?;
         let sample = self.pick_sample(&group.samples)?;
         let clip = sample.read_clip()?;
-        Some(self.clip_request(category_name, group, event.is_repeating(), clip))
+        Some(self.clip_request(category_name, group, event, clip, sample.duration_ms))
     }
 
     /// Собирает [`ClipRequest`] из группы и уже извлечённого клипа.
@@ -602,8 +630,9 @@ impl SoundBank {
         &self,
         category_name: &str,
         group: &SoundEventGroup,
-        looping: bool,
+        event: &SoundEvent,
         clip: SdtClip,
+        duration_ms: i32,
     ) -> ClipRequest {
         ClipRequest {
             payload: clip.bytes,
@@ -613,11 +642,39 @@ impl SoundBank {
             channels: clip.channels,
             bits_per_sample: clip.bits_per_sample,
             pcm_bytes: clip.pcm_bytes,
+            duration_ms,
+            delay_min: group.delay_min,
+            delay_max: group.delay_max,
             gain: self.group_gain(group),
+            pitch: authored_pitch(if group.pitch_min == group.pitch_max {
+                i32::from(group.pitch_min)
+            } else {
+                self.random_range(i32::from(group.pitch_min), i32::from(group.pitch_max))
+            }),
             max_distance: group.max_distance,
-            looping,
+            looping: event.is_repeating(),
+            event_id: event.id,
+            event_flags: event.flags,
+            priority: event.priority,
             category: mix_category(category_name),
         }
+    }
+
+    /// Chained events choose from all groups afresh, not only the primary
+    /// group used to create the voice (SoundEngine.updateChain).
+    pub(crate) fn resolve_chain_child(&self, category_name: &str, event_id: u32) -> Option<ClipRequest> {
+        let category = self.category(category_name)?;
+        let event = category.events.get(&event_id)?;
+        let groups: Vec<_> = (0..event.groups.len()).collect();
+        if groups.is_empty() {
+            return None;
+        }
+        let index = self.pick_index(&groups, |index| i32::from(event.groups[index].cumulative_weight));
+        let group = &event.groups[index];
+        let sample = self.pick_sample(&group.samples)?;
+        let mut request = self.clip_request(category_name, group, event, sample.read_clip()?, sample.duration_ms);
+        request.looping = false;
+        Some(request)
     }
 
     /// Речь по id события (`SoundManager.playSound` для SPEECH_*).
@@ -678,7 +735,7 @@ impl SoundBank {
         let clip = sample.read_clip()?;
         Some(MusicSegment {
             group_index: index,
-            clip: self.clip_request(&category.name, group, event.is_repeating(), clip),
+            clip: self.clip_request(&category.name, group, event, clip, sample.duration_ms),
         })
     }
 
@@ -825,6 +882,15 @@ mod tests {
     }
 
     #[test]
+    fn event_group_pitch_changes_only_the_playback_rate_and_clamps_as_java() {
+        assert_eq!(pitch_adjusted_rate(48_000, authored_pitch(0)), 48_000);
+        assert_eq!(pitch_adjusted_rate(48_000, authored_pitch(25)), 60_000);
+        assert_eq!(pitch_adjusted_rate(48_000, authored_pitch(-25)), 36_000);
+        assert_eq!(pitch_adjusted_rate(48_000, authored_pitch(-128)), 24_000);
+        assert_eq!(pitch_adjusted_rate(48_000, authored_pitch(127)), 96_000);
+    }
+
+    #[test]
     fn reads_a_synthetic_sdt_clip() {
         let sdt = SdtFile::parse(&synthetic_sdt()).unwrap();
         let clip = sdt.read_clip(1).unwrap();
@@ -884,6 +950,39 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn resolves_timing_from_selected_property_group_and_sample() {
+        let mut primary = sample_group(&[(2, 40, 60)], true);
+        let mut selected = sample_group(&[(2, 40, 60)], true);
+        let archive = Arc::new(SoundArchive {
+            name: "fixture".into(), sdt_path: None,
+            sdt: Some(Arc::new(SdtFile::parse(&synthetic_sdt()).unwrap())),
+            clip_names: vec![Some("TEST.WAV".into())],
+            clip_pcm_bytes: vec![4],
+        });
+        primary.samples[0].archive = Some(archive.clone());
+        primary.samples[0].duration_ms = 600;
+        primary.cumulative_weight = 0;
+        selected.samples[0].archive = Some(archive);
+        selected.samples[0].duration_ms = 2100;
+        selected.delay_min = 250;
+        selected.delay_max = 400;
+        let category = SoundCategory {
+            name: "AMBIENCE".into(), folder: PathBuf::new(), channel_mask: 0,
+            eax_environment: 0, eax_volume: 0.0, eax_decay: 0.0, eax_damping: 0.0,
+            events: [(1, SoundEvent {
+                id: 1, priority: 0, flags: event_flag::PROPERTY_LINKS,
+                groups: vec![primary, selected],
+            })].into(),
+        };
+        let bank = SoundBank::open(Path::new("/")).unwrap();
+        bank.categories.borrow_mut().insert((true, category.name.clone()), Some(Arc::new(category)));
+        let primary = bank.resolve("AMBIENCE", 1, -1).unwrap();
+        assert_eq!((primary.duration_ms, primary.delay_min, primary.delay_max), (600, 0, 0));
+        let selected = bank.resolve("AMBIENCE", 1, 50).unwrap();
+        assert_eq!((selected.duration_ms, selected.delay_min, selected.delay_max), (2100, 250, 400));
     }
 
     /// MUSIC-событие как 343/345: первичная группа без сэмплов ссылается на

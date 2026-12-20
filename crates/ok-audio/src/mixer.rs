@@ -285,6 +285,15 @@ struct Slot {
     head: HeadFilter,
     generation: u32,
     voice: Option<Voice>,
+    waiting: bool,
+    chain: Option<ChainMix>,
+}
+
+#[derive(Default)]
+struct ChainMix {
+    /// Hold the generation during silence between scheduled segments.
+    more_expected: bool,
+    children: Vec<(Voice, HeadFilter)>,
 }
 
 /// Last state published by the mixer for each voice slot. Generation zero
@@ -293,10 +302,14 @@ struct Slot {
 pub(crate) struct VoiceActivity([AtomicU32; MAX_VOICES]);
 
 impl VoiceActivity {
+    pub(crate) fn free_voices(&self) -> usize {
+        self.0.iter().filter(|slot| slot.load(Ordering::Acquire) == 0).count()
+    }
+
     pub(crate) fn contains(&self, handle: SoundHandle) -> bool {
-        handle.1 != 0
-            && usize::try_from(handle.0).ok().and_then(|i| self.0.get(i))
-                .is_some_and(|slot| slot.load(Ordering::Acquire) == handle.1)
+        let Ok(index) = usize::try_from(handle.0) else { return false };
+        handle.1 != 0 && self.0.get(index)
+            .is_some_and(|slot| slot.load(Ordering::Acquire) == handle.1)
     }
 }
 
@@ -323,6 +336,8 @@ impl Mixer {
                     head: HeadFilter::default(),
                     generation: 0,
                     voice: None,
+                    waiting: false,
+                    chain: None,
                 })
                 .collect(),
             volumes: volumes.clamped(),
@@ -349,21 +364,17 @@ impl Mixer {
 
     /// Резервирует слот и возвращает handle с новым поколением.
     ///
-    /// Слот сразу занят пустым голосом: [`Mixer::set_voice`] заменяет его,
-    /// [`Mixer::stop`] освобождает. Пустой голос не производит звука.
+    /// Reserved handles remain live without emitting PCM until set_voice.
+    /// An empty mixing buffer must not expire a queued/deferred handle.
     pub fn reserve(&mut self) -> Option<SoundHandle> {
         for (index, slot) in self.slots.iter_mut().enumerate() {
-            if slot.voice.is_none() {
+            if slot.voice.is_none() && !slot.waiting && slot.chain.is_none() {
                 self.next_generation = self.next_generation.wrapping_add(1);
                 if self.next_generation == 0 {
                     self.next_generation = 1;
                 }
                 slot.generation = self.next_generation;
-                slot.voice = Some(Voice::new(
-                    Arc::from(Vec::<i16>::new()),
-                    SAMPLE_RATE,
-                    MixCategory::Sfx,
-                ));
+                slot.waiting = true;
                 self.activity.0[index].store(slot.generation, Ordering::Release);
                 return Some(SoundHandle(index as u64, slot.generation));
             }
@@ -381,12 +392,34 @@ impl Mixer {
     /// Заменяет зарезервированный голос; false для устаревшего handle.
     pub fn set_voice(&mut self, handle: SoundHandle, voice: Voice) -> bool {
         match self.slot_mut(handle) {
-            Some(slot) if slot.voice.is_some() => {
+            Some(slot) if slot.voice.is_some() || slot.waiting => {
+                slot.waiting = false;
                 slot.head = HeadFilter::default();
                 slot.voice = Some(voice);
                 true
             }
             _ => false,
+        }
+    }
+
+    pub(crate) fn start_chain(&mut self, handle: SoundHandle) -> bool {
+        let Some(slot) = self.slot_mut(handle) else { return false; };
+        if slot.voice.is_none() {
+            return false;
+        }
+        slot.chain = Some(ChainMix { more_expected: true, children: Vec::new() });
+        true
+    }
+
+    pub(crate) fn add_chain_child(&mut self, handle: SoundHandle, voice: Voice) {
+        if let Some(chain) = self.slot_mut(handle).and_then(|slot| slot.chain.as_mut()) {
+            chain.children.push((voice, HeadFilter::default()));
+        }
+    }
+
+    pub(crate) fn finish_chain(&mut self, handle: SoundHandle) {
+        if let Some(chain) = self.slot_mut(handle).and_then(|slot| slot.chain.as_mut()) {
+            chain.more_expected = false;
         }
     }
 
@@ -398,26 +431,31 @@ impl Mixer {
         position: Position,
         listener: Position,
     ) -> bool {
-        match self.slot_mut(handle) {
-            Some(slot) => match slot.voice.as_mut() {
-                Some(voice) => {
-                    voice.position = Some(position);
-                    let distance = listener.distance(position);
-                    voice.gain = (REF_DISTANCE
-                        / (REF_DISTANCE
-                            + ROLLOFF * (distance.max(REF_DISTANCE) - REF_DISTANCE)))
-                        .clamp(0.0, 1.0);
-                    voice.pan = if voice.max_distance > 0.0 {
-                        ((position.x - listener.x) / voice.max_distance).clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    true
-                }
-                None => false,
-            },
-            None => false,
+        let Some(slot) = self.slot_mut(handle) else { return false; };
+        let update = |voice: &mut Voice| {
+            voice.position = Some(position);
+            let distance = listener.distance(position);
+            voice.gain = (REF_DISTANCE
+                / (REF_DISTANCE + ROLLOFF * (distance.max(REF_DISTANCE) - REF_DISTANCE)))
+                .clamp(0.0, 1.0);
+            voice.pan = if voice.max_distance > 0.0 {
+                ((position.x - listener.x) / voice.max_distance).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+        };
+        let mut present = false;
+        if let Some(voice) = slot.voice.as_mut() {
+            update(voice);
+            present = true;
         }
+        if let Some(chain) = slot.chain.as_mut() {
+            for (child, _) in &mut chain.children {
+                update(child);
+            }
+            present = true;
+        }
+        present
     }
 
     /// Громкость клипа голоса 0..1 (`SoundVoice.setVolume`).
@@ -449,8 +487,10 @@ impl Mixer {
     /// Останавливает голос, если поколение handle совпадает.
     pub fn stop(&mut self, handle: SoundHandle) -> bool {
         match self.slot_mut(handle) {
-            Some(slot) if slot.voice.is_some() => {
+            Some(slot) if slot.voice.is_some() || slot.waiting || slot.chain.is_some() => {
                 slot.voice = None;
+                slot.waiting = false;
+                slot.chain = None;
                 self.activity.0[handle.0 as usize].store(0, Ordering::Release);
                 true
             }
@@ -458,11 +498,15 @@ impl Mixer {
         }
     }
 
+    pub(crate) fn is_playing(&self, handle: SoundHandle) -> bool {
+        self.activity.contains(handle)
+    }
+
     /// Существует ли ещё голос с этим handle.
     pub fn is_active(&self, handle: SoundHandle) -> bool {
         self.slots
             .get(handle.0 as usize)
-            .map(|slot| slot.generation == handle.1 && slot.voice.is_some())
+            .map(|slot| slot.generation == handle.1 && (slot.voice.is_some() || slot.waiting || slot.chain.is_some()))
             .unwrap_or(false)
     }
 
@@ -470,8 +514,16 @@ impl Mixer {
     pub fn active_voices(&self) -> usize {
         self.slots
             .iter()
-            .filter(|slot| slot.voice.is_some())
+            .filter(|slot| slot.voice.is_some() || slot.waiting || slot.chain.is_some())
             .count()
+    }
+
+    pub(crate) fn audible_event_voices(&self) -> usize {
+        self.slots.iter().filter(|slot| {
+            slot.chain.is_some() || slot.voice.as_ref().is_some_and(|voice| {
+                !matches!(voice.category, MixCategory::Music | MixCategory::Movie)
+            })
+        }).count()
     }
 
     fn slot_mut(&mut self, handle: SoundHandle) -> Option<&mut Slot> {
@@ -491,24 +543,26 @@ impl Mixer {
         let mut scratch = Vec::new();
 
         for (index, slot) in self.slots.iter_mut().enumerate() {
-            let Some(voice) = slot.voice.as_mut() else {
+            if slot.voice.is_none() && slot.chain.is_none() {
                 continue;
-            };
-            let gain = self.volumes.gain(voice.category);
-            let playing = if self.output == OutputMode::Headphones && voice.position.is_some() {
-                scratch.resize(acc.len(), 0.0);
-                scratch.fill(0.0);
-                let pan = std::mem::take(&mut voice.pan);
-                let playing = mix_voice(voice, gain, &mut scratch, frames);
-                voice.pan = pan;
-                slot.head.add(&scratch, &mut acc, pan);
-                playing
-            } else {
-                // У waveOut нет сигнала о типе устройства. Auto оставляет штатное стерео.
-                mix_voice(voice, gain, &mut acc, frames)
-            };
-            if !playing {
+            }
+            let voice_playing = slot.voice.as_mut().is_some_and(|voice| {
+                mix_slot_clip(voice, &mut slot.head, self.output, &self.volumes,
+                    &mut scratch, &mut acc, frames)
+            });
+            if !voice_playing {
                 slot.voice = None;
+            }
+            if let Some(chain) = slot.chain.as_mut() {
+                chain.children.retain_mut(|(child, head)| {
+                    mix_slot_clip(child, head, self.output, &self.volumes,
+                        &mut scratch, &mut acc, frames)
+                });
+                if !chain.more_expected && chain.children.is_empty() {
+                    slot.chain = None;
+                }
+            }
+            if !slot.waiting && slot.voice.is_none() && slot.chain.is_none() {
                 self.activity.0[index].store(0, Ordering::Release);
             }
         }
@@ -533,6 +587,26 @@ impl Drop for Mixer {
             slot.store(0, Ordering::Release);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mix_slot_clip(
+    voice: &mut Voice, head: &mut HeadFilter, output: OutputMode, volumes: &Volumes,
+    scratch: &mut Vec<f32>, acc: &mut [f32], frames: usize,
+) -> bool {
+    let volume = volumes.gain(voice.category);
+    let binaural = output == OutputMode::Headphones && voice.position.is_some();
+    if !binaural {
+        return mix_voice(voice, volume, acc, frames);
+    }
+    scratch.resize(acc.len(), 0.0);
+    scratch.fill(0.0);
+    let pan = voice.pan;
+    voice.pan = 0.0;
+    let playing = mix_voice(voice, volume, scratch, frames);
+    voice.pan = pan;
+    head.add(scratch, acc, pan);
+    playing
 }
 
 /// Сводит один голос; возвращает false, если голос закончился.
@@ -714,6 +788,38 @@ fn mix_stream_voice(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn overlapping_repeater_children_share_the_root_handle_and_stop() {
+        let mut mixer = Mixer::new(full_volume());
+        let root = mixer.add(voice(&[1000; 16], SAMPLE_RATE, MixCategory::Sfx)).unwrap();
+        assert!(mixer.start_chain(root));
+        mixer.add_chain_child(root, voice(&[500; 8], SAMPLE_RATE, MixCategory::Sfx));
+        assert_eq!(mixer.audible_event_voices(), 1);
+        assert_eq!(mixer.mix_frames(4), [1500; 8]);
+        // The short child ended without expiring the parent.
+        assert!(mixer.is_playing(root));
+        assert_eq!(mixer.mix_frames(4), [1000; 8]);
+        assert_eq!(mixer.mix_frames(1), [0; 2]);
+        assert!(mixer.is_playing(root)); // next child has not arrived yet
+        mixer.add_chain_child(root, voice(&[1000; 12], SAMPLE_RATE, MixCategory::Sfx));
+        assert!(mixer.stop(root));
+        assert!(!mixer.is_playing(root));
+        assert_eq!(mixer.mix_frames(6), [0; 12]);
+        assert!(!mixer.is_active(root));
+    }
+
+    #[test]
+    fn normal_stop_releases_audible_and_virtual_handles_immediately() {
+        let mut mixer = Mixer::new(full_volume());
+        let normal = mixer.add(voice(&[1200; 12], SAMPLE_RATE, MixCategory::Sfx)).unwrap();
+        let pending = mixer.reserve().unwrap();
+        assert!(mixer.stop(normal));
+        assert!(mixer.stop(pending));
+        assert_eq!(mixer.mix_frames(6), [0; 12]);
+        assert!(!mixer.is_playing(normal) && !mixer.is_playing(pending));
+        assert_eq!(mixer.active_voices(), 0);
+    }
 
     #[test]
     fn pcm_stream_writer_does_not_overwrite_unread_samples() {

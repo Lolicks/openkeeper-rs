@@ -1,20 +1,30 @@
 //! Такты уже подключённых систем уровня. Общие для окна игры и офлайн-прогона.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ok_assets::kwd::KwdFile;
+use ok_assets::kwd::{variables::MiscType, KwdFile};
 
 use crate::{
+    dungeon_heart::{DungeonHeartConstruction, HeartConstructionView, HeartPlug},
     navigation::JavaRandom, tile_selection::TileSelection,
-    world::RoomSelection,
+    player_hand_input::{HandEntry, HandFeedback, HandInput, PlayerHands},
+    world::{KeeperSpellTarget, RoomSelection, WorldCreatureId, WorldDoorId, FLOOR_HEIGHT, OBJECT_PLUG_ID},
     triggers_logic::{TriggerEvent, TriggerState, TriggerSystem}, GameEvent, GameEventType, World,
 };
 
 const STEERING_HZ: u16 = 60;
+const ANIMATION_HZ: u16 = 60;
+const PHASE_60_HZ_NS: u128 = 16_666_667;
+
+/// Leave time for input and drawing when several phases are overdue. The
+/// hard cap also applies if all phases are cheap or timer resolution is poor.
+const LIVE_MAX_PHASES_PER_FRAME: usize = 12;
+const LIVE_SIMULATION_CPU_BUDGET: Duration = Duration::from_millis(4);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LevelPhase {
     Logic(u64),
+    Animation,
     Steering,
 }
 
@@ -24,22 +34,30 @@ struct Clock {
     live: bool,
     logic_hz: u16,
     logic: u64,
+    animation: u64,
     steering: u64,
 }
 
 impl Clock {
     // GameLoopManager: период логики усечён до нс; INTERVAL_FPS_60 округлён.
-    fn deadlines(&self) -> (u128, u128) {
+    fn deadlines(&self) -> (u128, u128, u128) {
         let logic_ns = 1_000_000_000 / u128::from(self.logic_hz);
-        ((u128::from(self.logic) + 1) * logic_ns,
-         (u128::from(self.steering) + 1) * 16_666_667)
+        (
+            (u128::from(self.logic) + 1) * logic_ns,
+            (u128::from(self.animation) + 1) * PHASE_60_HZ_NS,
+            (u128::from(self.steering) + 1) * PHASE_60_HZ_NS,
+        )
     }
 
     fn next(&self) -> LevelPhase {
         if self.live {
-            let (logic, steering) = self.deadlines();
-            return if logic <= steering {
+            let (logic, animation, steering) = self.deadlines();
+            // Keep logic first and process falling before steering when due
+            // together. Java runs both 60 Hz streams independently.
+            return if logic <= animation.min(steering) {
                 LevelPhase::Logic(self.logic + 1)
+            } else if animation <= steering {
+                LevelPhase::Animation
             } else {
                 LevelPhase::Steering
             };
@@ -57,11 +75,12 @@ impl Clock {
 
     fn due(&self, elapsed: Duration) -> bool {
         if self.live {
-            let (logic, steering) = self.deadlines();
-            return logic.min(steering) <= elapsed.as_nanos();
+            let (logic, animation, steering) = self.deadlines();
+            return logic.min(animation).min(steering) <= elapsed.as_nanos();
         }
         let (completed, rate) = match self.next() {
             LevelPhase::Logic(_) => (self.logic, self.logic_hz),
+            LevelPhase::Animation => unreachable!("only live sessions schedule animation"),
             LevelPhase::Steering => (self.steering, STEERING_HZ),
         };
         u128::from(completed) * 1_000_000_000 < elapsed.as_nanos() * u128::from(rate)
@@ -71,23 +90,41 @@ impl Clock {
         let phase = self.next();
         match phase {
             LevelPhase::Logic(tick) => self.logic = tick,
+            LevelPhase::Animation => self.animation += 1,
             LevelPhase::Steering => self.steering += 1,
         }
         phase
     }
 }
 
+/// Commands targeting the authoritative world, in the order received from
+/// the local player. The render snapshot is used for pointing only; entity
+/// position, eligibility, ownership and costs are read again when applied.
+#[derive(Debug, Clone, Copy)]
+pub enum PlayerWorldAction {
+    Tiles(TileSelection),
+    Room(RoomSelection),
+    GuiButton { player: u8, category: u16, id: u16 },
+    Door { player: u8, id: u8, tile: (i32, i32) },
+    Trap { player: u8, id: u8, tile: (i32, i32) },
+    ToggleDoor { player: u8, id: WorldDoorId },
+    Cast { player: u8, spell: i16, point: [f32; 2], target: Option<WorldCreatureId> },
+    CancelCallToArms { player: u8 },
+    Hand { player: u8, input: HandInput },
+}
+
 pub struct LevelSimulation {
     clock: Clock,
     room_rng: JavaRandom,
-    tile_orders: Vec<TileSelection>,
-    /// Заявки стройки/продажи от клиента, применяются перед логикой такта.
-    room_selections: Vec<RoomSelection>,
+    player_actions: Vec<PlayerWorldAction>,
+    hands: PlayerHands,
+    hand_feedback: Vec<(u8, HandFeedback)>,
     research_only: bool,
     /// Тикать ли `CreatureFallSystem`. Java-прогоны, записавшие эталонные
     /// трассы без этой системы (например, `MoodParityTest`), отключают её,
     /// иначе уход через портал удаляет существо и сдвигает индексы.
     falls: bool,
+    heart_construction: Option<DungeonHeartConstruction>,
     /// Движок триггеров (`TriggerControl` + `PlayerTriggerLogicController`).
     /// Загружается при первом такте, когда доступен `KwdFile`.
     triggers: TriggerSystem,
@@ -114,7 +151,7 @@ impl LevelSimulation {
     }
 
     pub fn press_gui_button(&mut self, player: u8, category: u16, id: u16) {
-        self.triggers.state_mut().press_gui_button(player, category, id);
+        self.queue_player_action(PlayerWorldAction::GuiButton { player, category, id });
     }
 
     /// Офлайн-прогон без GUI и подтверждений от рендера.
@@ -124,13 +161,16 @@ impl LevelSimulation {
                 live: false,
                 logic_hz: world.logic_ticks_per_second(),
                 logic: 0,
+                animation: 0,
                 steering: 0,
             },
             room_rng: JavaRandom::new(room_seed),
-            tile_orders: Vec::new(),
-            room_selections: Vec::new(),
+            player_actions: Vec::new(),
+            hands: PlayerHands::default(),
+            hand_feedback: Vec::new(),
             research_only: false,
             falls: true,
+            heart_construction: None,
             triggers: TriggerSystem::new(),
             paused_at: None,
             paused_total: Duration::ZERO,
@@ -147,22 +187,73 @@ impl LevelSimulation {
         Self { falls: false, ..Self::new(world, seed) }
     }
 
-    /// Как `GameServerState.onSelectTiles`: применить действие перед логикой,
-    /// не менять карту из обработчика мыши.
+    pub fn queue_player_action(&mut self, action: PlayerWorldAction) {
+        self.player_actions.push(action);
+    }
+
+    /// Как `GameServerState.onSelectTiles`: передать действие логике.
     pub fn queue_tile_selection(&mut self, order: TileSelection) {
-        self.tile_orders.push(order);
+        self.queue_player_action(PlayerWorldAction::Tiles(order));
     }
 
-    /// Как `GameServerState.onBuild`: заявка на стройку комнаты.
     pub fn queue_room_build(&mut self, start: (i32, i32), end: (i32, i32), room_id: u8, player_id: u8) {
-        self.room_selections
-            .push(RoomSelection::build(start, end, room_id, player_id));
+        self.queue_player_action(PlayerWorldAction::Room(RoomSelection::build(start, end, room_id, player_id)));
     }
 
-    /// Как `GameServerState.onSell`: заявка на продажу рамки.
     pub fn queue_room_sell(&mut self, start: (i32, i32), end: (i32, i32), player_id: u8) {
-        self.room_selections
-            .push(RoomSelection::sell(start, end, player_id));
+        self.queue_player_action(PlayerWorldAction::Room(RoomSelection::sell(start, end, player_id)));
+    }
+
+    pub fn hand_entries(&self, player: u8) -> &[HandEntry] {
+        self.hands.entries(player)
+    }
+
+    pub fn take_hand_feedback(&mut self) -> Vec<(u8, HandFeedback)> {
+        std::mem::take(&mut self.hand_feedback)
+    }
+
+    fn process_player_actions(&mut self, world: &mut World, kwd: &KwdFile) {
+        self.hands.retain_existing(world);
+        for action in self.player_actions.drain(..) {
+            match action {
+                PlayerWorldAction::Room(selection) => world.queue_room_selection(selection),
+                PlayerWorldAction::Tiles(order) => {
+                    if world.select_tiles(kwd, order) {
+                        world.emit_game_event(GameEvent::new(GameEventType::TilesTagged)
+                            .to_player(order.player_id));
+                    }
+                }
+                PlayerWorldAction::GuiButton { player, category, id } =>
+                    self.triggers.state_mut().press_gui_button(player, category, id),
+                PlayerWorldAction::Door { player, id, tile } => {
+                    world.place_door(kwd, id, tile, player);
+                }
+                PlayerWorldAction::Trap { player, id, tile } => {
+                    world.place_trap(kwd, id, tile, player);
+                }
+                PlayerWorldAction::ToggleDoor { player, id } => {
+                    world.toggle_door_lock(id, player);
+                }
+                PlayerWorldAction::Cast { player, spell, point, target } => {
+                    let target = match target {
+                        Some(id) => {
+                            let Some(current) = world.keeper_spell_target(kwd, id) else { continue };
+                            current
+                        }
+                        None => KeeperSpellTarget::NONE,
+                    };
+                    world.cast_keeper_spell_at_position(kwd, player, spell, target, point, world.game_time());
+                }
+                PlayerWorldAction::CancelCallToArms { player } => {
+                    world.cancel_call_to_arms(kwd, player, world.game_time());
+                }
+                PlayerWorldAction::Hand { player, input } => {
+                    if let Some(feedback) = self.hands.apply(world, kwd, player, input) {
+                        self.hand_feedback.push((player, feedback));
+                    }
+                }
+            }
+        }
     }
 
     /// Состояние триггеров уровня: флаги, таймеры, лимит, счёт.
@@ -181,24 +272,43 @@ impl LevelSimulation {
         world.take_game_events()
     }
 
+    pub fn heart_construction_view(&self) -> HeartConstructionView {
+        self.heart_construction.as_ref().map(DungeonHeartConstruction::view).unwrap_or_default()
+    }
+
+    fn animate(&mut self, world: &mut World, kwd: &KwdFile) {
+        let tpf = 1.0 / f32::from(ANIMATION_HZ);
+        let heart = self.heart_construction.get_or_insert_with(|| {
+            let delay = world.level_variable(MiscType::TimeBeforeDungeonHeartConstructionBegins.value());
+            let effect_id = kwd.objects.as_ref()
+                .and_then(|objects| objects.get(&OBJECT_PLUG_ID))
+                .map_or(0, |object| object.misc_effect_id);
+            let plugs = world.objects()
+                .filter(|(_, object)| object.object_id == OBJECT_PLUG_ID)
+                .map(|(id, object)| HeartPlug {
+                    position: [object.position[0], FLOOR_HEIGHT, object.position[2]],
+                    owner_id: object.owner_id,
+                    object: id,
+                }).collect();
+            DungeonHeartConstruction::new(delay as f32, world.logic_ticks_per_second(), effect_id, plugs)
+        });
+        heart.process_tick(tpf);
+        for plug in heart.take_removed_plugs() {
+            world.remove_world_object(kwd, plug);
+        }
+        for effect in heart.take_effects() {
+            world.emit_generated_effect(effect.effect_id, effect.position, 0.0);
+        }
+        if self.falls {
+            world.tick_creature_fall(kwd, tpf);
+        }
+    }
+
     fn step(&mut self, world: &mut World, kwd: &KwdFile) -> LevelPhase {
         let phase = self.clock.step();
         match phase {
             LevelPhase::Logic(tick) => {
-                for selection in self.room_selections.drain(..) {
-                    world.queue_room_selection(selection);
-                }
-                for order in self.tile_orders.drain(..) {
-                    // `MapController.selectTiles`: `true`, если был хотя бы
-                    // один taggable тайл — Java шлёт `TILES_TAGGED` игроку.
-                    let tagged = world.select_tiles(kwd, order);
-                    if tagged {
-                        world.emit_game_event(
-                            GameEvent::new(GameEventType::TilesTagged)
-                                .to_player(order.player_id),
-                        );
-                    }
-                }
+                self.process_player_actions(world, kwd);
                 let hz = f64::from(self.clock.logic_hz);
                 let time = tick as f64 / hz;
                 let tpf = (1.0 / hz) as f32;
@@ -211,10 +321,13 @@ impl LevelSimulation {
                 } else {
                     world.tick_level_logic(kwd, time, tpf, &mut self.room_rng, &mut self.triggers);
                 }
+                self.hands.retain_existing(world);
             }
+            LevelPhase::Animation => self.animate(world, kwd),
             LevelPhase::Steering => {
                 let tpf = 1.0 / f32::from(STEERING_HZ);
-                if self.falls {
+                if !self.clock.live && self.falls {
+                    // Preserve the legacy headless trace schedule.
                     world.tick_creature_fall(kwd, tpf);
                 }
                 // `GameLoopManager` кладёт в steering-`GameLogicManager` сначала
@@ -253,17 +366,53 @@ impl LevelSimulation {
         }
     }
 
-    /// Обновляет мир до абсолютного времени уровня, не завися от частей,
-    /// которыми время поступило от рендера. Обработчик видит конец такта логики.
+    /// Drain all overdue work in chronological order. Offline callers use a
+    /// deterministic clock: host performance never determines their results.
     pub fn advance_to(
         &mut self,
         world: &mut World,
         kwd: &KwdFile,
         elapsed: Duration,
+        after_logic: impl FnMut(u64, &World),
+    ) {
+        self.advance_budgeted(world, kwd, elapsed, usize::MAX, || true, after_logic);
+    }
+
+    /// Advance a displayed game without processing an unbounded backlog in
+    /// a single frame. Complete at least one due phase while unpaused; the
+    /// CPU budget cannot interrupt an individual logic or steering phase.
+    /// Pending phases remain due, in the same order, on subsequent frames.
+    pub fn advance_frame(
+        &mut self,
+        world: &mut World,
+        kwd: &KwdFile,
+        elapsed: Duration,
+        after_logic: impl FnMut(u64, &World),
+    ) {
+        if self.is_paused() {
+            return;
+        }
+        let start = Instant::now();
+        self.advance_budgeted(
+            world, kwd, elapsed, LIVE_MAX_PHASES_PER_FRAME,
+            || start.elapsed() < LIVE_SIMULATION_CPU_BUDGET, after_logic,
+        );
+    }
+
+    fn advance_budgeted(
+        &mut self,
+        world: &mut World,
+        kwd: &KwdFile,
+        elapsed: Duration,
+        max_phases: usize,
+        mut can_continue: impl FnMut() -> bool,
         mut after_logic: impl FnMut(u64, &World),
     ) {
         let elapsed = self.effective_elapsed(elapsed);
-        while self.clock.due(elapsed) {
+        for phase in 0..max_phases {
+            if !self.clock.due(elapsed) || (phase > 0 && !can_continue()) {
+                break;
+            }
             if let LevelPhase::Logic(tick) = self.step(world, kwd) {
                 after_logic(tick, world);
             }
@@ -281,6 +430,7 @@ mod tests {
             live: false,
             logic_hz: 25,
             logic: 0,
+            animation: 0,
             steering: 0,
         };
         use LevelPhase::{Logic, Steering};
@@ -306,6 +456,7 @@ mod tests {
                 live: false,
                 logic_hz,
                 logic: 0,
+                animation: 0,
                 steering: 0,
             };
             for elapsed in [0, 22, 100, 145, 315, 517, 950, 1_000, 5_000] {
@@ -449,6 +600,111 @@ mod tests {
         (kwd, world)
     }
 
+    #[test]
+    fn competing_player_devices_are_applied_in_arrival_order_at_logic_boundary() {
+        use crate::researchable::{ResearchableEntity, ResearchableType};
+        use ok_assets::kwd::catalog2::{door_flag, Door};
+
+        let (mut kwd, mut world) = flat_world();
+        kwd.doors = Some([1, 2].into_iter().map(|id| (id, Door {
+            door_id: id, flags: door_flag::IS_BARRICADE, ..Door::default()
+        })).collect());
+        let keeper = world.keeper_mut(3).unwrap();
+        for id in [1, 2] {
+            keeper.add_available_researchable(ResearchableEntity::with_discovered(
+                id, true, ResearchableType::Door,
+            ));
+        }
+        let mut simulation = LevelSimulation::local_session(&world, 0, 3);
+        for id in [2, 1] {
+            simulation.queue_player_action(PlayerWorldAction::Door { player: 3, id, tile: (1, 1) });
+        }
+        assert!(world.doors_at((1, 1)).next().is_none());
+        simulation.advance_to(&mut world, &kwd, Duration::ZERO, |_, _| {});
+        assert!(world.doors_at((1, 1)).next().is_none());
+        simulation.advance_to(&mut world, &kwd, Duration::from_secs(1), |_, _| {});
+        let mut placed = world.doors_at((1, 1));
+        assert_eq!(placed.next().map(|(_, door)| door.door_id), Some(2));
+        assert!(placed.next().is_none());
+    }
+
+    #[test]
+    fn authoritative_hand_waits_for_tick_and_never_drops_the_next_item_on_retry() {
+        use crate::player_hand_input::{HandItem, PickTarget};
+
+        let (kwd, mut world) = flat_world();
+        let older = world.push_test_creature([0.0, 0.0], 3, false, true);
+        let newer = world.push_test_creature([2.0, 1.0], 3, false, true);
+        let mut simulation = LevelSimulation::local_session(&world, 0, 3);
+        for id in [older, newer] {
+            simulation.queue_player_action(PlayerWorldAction::Hand {
+                player: 3,
+                input: HandInput::Pick(PickTarget::Creature(id)),
+            });
+        }
+        simulation.advance_to(&mut world, &kwd, Duration::ZERO, |_, _| {});
+        assert!(simulation.hand_entries(3).is_empty());
+        assert!(!world.creature_is_hand_carried(newer));
+        assert!(simulation.take_hand_feedback().is_empty());
+
+        let period = Duration::from_secs_f64(1.0 / f64::from(world.logic_ticks_per_second()));
+        simulation.advance_to(&mut world, &kwd, period, |_, _| {});
+        let hand = simulation.hand_entries(3);
+        assert_eq!(hand.len(), 2);
+        assert!(matches!(hand[0].item, HandItem::Creature(id) if id == newer));
+        assert!(world.creature_is_hand_carried(newer));
+        assert_eq!(simulation.take_hand_feedback(), vec![(3, HandFeedback::Picked); 2]);
+
+        let serial = simulation.hand_entries(3)[0].serial;
+        for tile in [(999, 999), (1, 1), (1, 1)] {
+            simulation.queue_player_action(PlayerWorldAction::Hand {
+                player: 3,
+                input: HandInput::Drop { serial, tile, point: [1.25, 0.9], on: None },
+            });
+        }
+        assert_eq!(simulation.hand_entries(3).len(), 2);
+        simulation.advance_to(&mut world, &kwd, period * 2, |_, _| {});
+        let hand = simulation.hand_entries(3);
+        assert_eq!(hand.len(), 1);
+        assert!(matches!(hand[0].item, HandItem::Creature(id) if id == older));
+        assert!(world.creature_is_hand_carried(older));
+        assert!(!world.creature_is_hand_carried(newer));
+        let position = world.creature(newer).unwrap().position();
+        assert_eq!([position[0], position[2]], [1.25, 0.9]);
+        assert_eq!(simulation.take_hand_feedback(), vec![(3, HandFeedback::Dropped { gold: false })]);
+    }
+
+    #[test]
+    fn hand_pick_earlier_in_fifo_invalidates_a_targeted_cast() {
+        use crate::player_hand_input::PickTarget;
+        use crate::researchable::ResearchableEntity;
+        use ok_assets::kwd::catalog2::{KeeperSpell, Shot};
+
+        let (mut kwd, mut world) = flat_world();
+        let selected = world.push_test_creature([1.0, 1.0], 3, false, true);
+        kwd.keeper_spells = Some([(7, KeeperSpell {
+            keeper_spell_id: 7, shot_type_id: 1, mana_cost: 100, cast_rule: 5,
+            target_rule: 5, ..KeeperSpell::default()
+        })].into());
+        kwd.shots = Some([(1, Shot::default())].into());
+        let keeper = world.keeper_mut(3).unwrap();
+        keeper.set_mana(1000);
+        keeper.add_available_researchable(ResearchableEntity::player_spell(7, true));
+
+        let mut simulation = LevelSimulation::local_session(&world, 0, 3);
+        simulation.queue_player_action(PlayerWorldAction::Hand {
+            player: 3, input: HandInput::Pick(PickTarget::Creature(selected)),
+        });
+        simulation.queue_player_action(PlayerWorldAction::Cast {
+            player: 3, spell: 7, point: [1.0, 1.0], target: Some(selected),
+        });
+        let period = Duration::from_secs_f64(1.0 / f64::from(world.logic_ticks_per_second()));
+        simulation.advance_to(&mut world, &kwd, period, |_, _| {});
+        assert!(world.creature_is_hand_carried(selected));
+        assert_eq!(world.keeper(3).unwrap().mana(), 1000);
+        assert!(!world.spell_casts.contains_key(&(3, 7)));
+    }
+
     /// `MovementSystem` пропускает вселённое существо, поэтому фаза
     /// `Steering` обязана сразу за ним вызывать `PossessedMovementSystem`
     /// (`GameLoopManager.java:216-218`), иначе существо не двигается.
@@ -476,6 +732,114 @@ mod tests {
             (x - expected).abs() < 1e-5,
             "x={x}, expected={expected}: PossessedMovementSystem не тикает"
         );
+    }
+
+    #[test]
+    fn live_animation_owns_heart_visibility_and_removes_plugs() {
+        use crate::dungeon_heart::{ARCHES_FADE_IN_EFFECT_ID, START_LEVEL_EFFECT_ID};
+        use crate::world::OBJECT_ARCHES_ID;
+        use ok_assets::kwd::catalog::GameObject;
+        use ok_assets::kwd::things::{ObjectThing, Thing};
+
+        let (mut kwd, _) = flat_world();
+        kwd.objects = Some([(OBJECT_PLUG_ID, GameObject {
+            object_id: OBJECT_PLUG_ID, misc_effect_id: 249, ..GameObject::default()
+        })].into());
+        kwd.things = Some(vec![Thing::Object(ObjectThing {
+            object_id: OBJECT_PLUG_ID, player_id: 3, pos_x: 1, pos_y: 1,
+            ..ObjectThing::default()
+        })]);
+        let mut world = World::new(&kwd, &[3]).unwrap();
+        let plug = world.objects().find(|(_, object)| object.object_id == OBJECT_PLUG_ID).unwrap().0;
+        let mut simulation = LevelSimulation::local_session(&world, 0, 3);
+
+        assert!(simulation.heart_construction_view().object_visible(OBJECT_PLUG_ID));
+        assert!(!simulation.heart_construction_view().object_visible(OBJECT_ARCHES_ID));
+        assert_eq!(simulation.step(&mut world, &kwd), LevelPhase::Animation);
+        assert!(world.take_generated_effects().iter().any(|e| e.effect_id == START_LEVEL_EFFECT_ID));
+        assert_eq!(simulation.step(&mut world, &kwd), LevelPhase::Steering);
+
+        simulation.advance_to(&mut world, &kwd, Duration::from_secs(8), |_, _| {});
+        assert!(world.object(plug).is_none());
+        assert!(!simulation.heart_construction_view().object_visible(OBJECT_PLUG_ID));
+        assert!(!simulation.heart_construction_view().object_visible(OBJECT_ARCHES_ID));
+        let effects = world.take_generated_effects();
+        assert_eq!(effects.iter().filter(|e| e.effect_id == 249).count(), 1);
+        assert!(effects.iter().any(|e| e.effect_id == ARCHES_FADE_IN_EFFECT_ID));
+
+        simulation.advance_to(&mut world, &kwd, Duration::from_secs(12), |_, _| {});
+        assert!(simulation.heart_construction_view().object_visible(OBJECT_ARCHES_ID));
+        assert!(!world.take_generated_effects().iter().any(|e| e.effect_id == 249));
+    }
+
+    #[test]
+    fn live_frame_limits_catch_up_but_eventually_runs_every_due_phase() {
+        let (kwd, mut world) = flat_world();
+        let elapsed = Duration::from_secs(1);
+        let mut simulation = LevelSimulation::local_session(&world, 0, 3);
+        let mut reference_world = World::new(&kwd, &[3]).unwrap();
+        let mut reference = LevelSimulation::local_session(&reference_world, 0, 3);
+        let mut expected = Vec::new();
+        reference.advance_to(&mut reference_world, &kwd, elapsed, |tick, world| {
+            expected.push((tick, world.game_time()));
+        });
+
+        let mut actual = Vec::new();
+        let mut frames = 0;
+        while simulation.clock.due(elapsed) {
+            let before = simulation.clock.logic + simulation.clock.animation + simulation.clock.steering;
+            simulation.advance_frame(&mut world, &kwd, elapsed, |tick, world| {
+                actual.push((tick, world.game_time()));
+            });
+            let added = simulation.clock.logic + simulation.clock.animation + simulation.clock.steering - before;
+            assert!(added > 0 && added <= LIVE_MAX_PHASES_PER_FRAME as u64);
+            frames += 1;
+            assert!(frames < 200, "the render budget must not starve the clock");
+        }
+        assert!(frames > 1);
+        assert_eq!(actual, expected);
+        assert_eq!(simulation.clock.animation, reference.clock.animation);
+        assert_eq!(simulation.clock.steering, reference.clock.steering);
+    }
+
+    #[test]
+    fn live_cpu_budget_always_retires_one_phase_without_skipping_order() {
+        let (kwd, mut world) = flat_world();
+        let mut simulation = LevelSimulation::local_session(&world, 0, 3);
+        let elapsed = Duration::from_millis(500);
+        let mut reference = Clock {
+            live: true, logic_hz: simulation.clock.logic_hz, logic: 0, animation: 0, steering: 0,
+        };
+
+        for _ in 0..8 {
+            simulation.advance_budgeted(&mut world, &kwd, elapsed, 12, || false, |_, _| {});
+            reference.step();
+            assert_eq!((simulation.clock.logic, simulation.clock.animation, simulation.clock.steering), (reference.logic, reference.animation, reference.steering));
+        }
+        assert!(simulation.clock.due(elapsed), "budget exhaustion preserves the remaining debt");
+    }
+
+    #[test]
+    fn live_pause_freezes_existing_debt_without_counting_paused_time() {
+        let (kwd, mut world) = flat_world();
+        let mut simulation = LevelSimulation::local_session(&world, 0, 3);
+        let before_pause = Duration::from_millis(500);
+        simulation.advance_frame(&mut world, &kwd, before_pause, |_, _| {});
+        assert!(simulation.clock.due(before_pause), "the test needs a pre-pause backlog");
+        let before = (simulation.clock.logic, simulation.clock.animation, simulation.clock.steering);
+
+        simulation.set_paused(true, before_pause);
+        let resume = Duration::from_secs(10);
+        simulation.advance_frame(&mut world, &kwd, resume, |_, _| panic!("logic ran while paused"));
+        assert_eq!((simulation.clock.logic, simulation.clock.animation, simulation.clock.steering), before);
+
+        simulation.set_paused(false, resume);
+        assert_eq!(simulation.effective_elapsed(resume), before_pause);
+        while simulation.clock.due(before_pause) {
+            simulation.advance_frame(&mut world, &kwd, resume, |_, _| {});
+        }
+        assert!(!simulation.clock.due(simulation.effective_elapsed(resume)));
+        assert!(simulation.clock.logic > before.0);
     }
 
     /// Пауза (`GameLoopManager.pause`) замораживает часы: за время паузы

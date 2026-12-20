@@ -62,6 +62,32 @@ pub struct HeartEffect {
     pub position: [f32; 3],
 }
 
+/// Immutable view data for the renderer. Construction effects and removals
+/// are simulation events; the renderer never advances these flags itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeartConstructionView {
+    plug_removed: bool,
+    complete: bool,
+}
+
+impl HeartConstructionView {
+    pub fn object_visible(self, object_id: u8) -> bool {
+        match object_id {
+            OBJECT_PLUG_ID => !self.plug_removed,
+            OBJECT_ARCHES_ID | OBJECT_BIG_STEPS_ID => self.complete,
+            _ => true,
+        }
+    }
+
+    pub fn done(self) -> bool {
+        self.complete
+    }
+
+    pub fn visibility_phase(self) -> (bool, bool) {
+        (self.plug_removed, self.complete)
+    }
+}
+
 /// Порт `DungeonHeartConstruction`.
 pub struct DungeonHeartConstruction {
     /// Порт `delay` — `TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS`.
@@ -86,7 +112,7 @@ pub struct DungeonHeartConstruction {
     done: bool,
     /// Эффекты, ожидающие передачи в `ok-render`.
     pending_effects: Vec<HeartEffect>,
-    /// Плаги, подлежащие удалению из мира вызывающим (`ok-render`).
+    /// Plugs to remove from the simulation world on this animation phase.
     pending_removed: Vec<WorldObjectId>,
 }
 
@@ -209,11 +235,11 @@ impl DungeonHeartConstruction {
     /// Плаг виден до удаления; шаги и арки скрыты, пока строительство не
     /// закончится; остальные объекты не затрагиваются.
     pub fn object_visible(&self, object_id: u8) -> bool {
-        match object_id {
-            OBJECT_PLUG_ID => !self.plugs_removed,
-            OBJECT_ARCHES_ID | OBJECT_BIG_STEPS_ID => self.done,
-            _ => true,
-        }
+        self.view().object_visible(object_id)
+    }
+
+    pub fn view(&self) -> HeartConstructionView {
+        HeartConstructionView { plug_removed: self.plugs_removed, complete: self.done }
     }
 
     /// Строительство завершено — сцену больше не нужно перестраивать

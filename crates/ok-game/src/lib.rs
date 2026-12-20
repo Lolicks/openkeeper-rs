@@ -16,6 +16,7 @@ pub mod map_data;
 pub mod movement;
 pub mod navigation;
 pub mod player_gold;
+pub mod player_hand_input;
 pub mod player_mana;
 pub mod player_research;
 pub mod player_stats;

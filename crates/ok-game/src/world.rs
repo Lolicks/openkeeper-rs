@@ -86,7 +86,7 @@ mod traps;
 pub use traps::WorldTrap;
 pub use specials::SPECIAL_LOCATE_HIDDEN_LAND;
 mod shots;
-pub use shots::{ShotSource, WorldShot};
+pub use shots::{ShotSource, WorldShot, WorldShotVisual};
 mod mood;
 pub use mood::{
     CreatureMood, REASON_GENERAL, REASON_NO_FOOD, REASON_NO_LAIR, REASON_NO_PAY, REASON_NO_WORK,
@@ -1021,6 +1021,8 @@ pub struct World {
     hero_parties: Vec<WorldHeroParty>,
     /// Летящие выстрелы (`ShotSystem`/`ShotsController`).
     shots: Vec<shots::WorldShot>,
+    shot_visuals: Vec<WorldShotVisual>,
+    next_shot_render_id: u64,
     /// Поднятые тревоги (`Alarm`, `DecaySystem` снимает по сроку).
     alarms: Vec<shots::WorldAlarm>,
     /// Дрожания земли (`TremorSystem`).
@@ -1299,6 +1301,8 @@ impl World {
             action_points: Vec::new(),
             hero_parties: Vec::new(),
             shots: Vec::new(),
+            shot_visuals: Vec::new(),
+            next_shot_render_id: 0,
             alarms: Vec::new(),
             tremors: Vec::new(),
             infernos: Vec::new(),
@@ -1425,6 +1429,11 @@ impl World {
 
     pub fn object(&self, id: WorldObjectId) -> Option<&WorldObject> {
         self.objects.get(id.0)?.as_ref()
+    }
+
+    /// True for objects tracked by the workshop/hauling systems as crates.
+    pub fn has_crate_component(&self, id: WorldObjectId) -> bool {
+        self.crate_components.contains_key(&id.0)
     }
 
     /// Порт `EntityPickupValidator.isValidOwner`: `controlId` пока = `owner_id`.

@@ -351,6 +351,11 @@ fn is_additive_element(element: &EffectElement) -> bool {
     )
 }
 
+fn is_mesh_collection(effect: &Effect) -> bool {
+    use ok_assets::kwd::art::ArtResourceType;
+    effect.art_resource.as_ref().is_some_and(|r| r.r#type == Some(ArtResourceType::MeshCollection))
+}
+
 /// Режим масштаба (`EffectControl` / `EffectElementControl`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScaleMode {
@@ -474,9 +479,10 @@ impl ScaleAnim {
 
 /// Снимок частицы для рендера. `element_id` позволяет вызывающему взять
 /// `ArtResource` из `EffectCatalog` (текстура/меш), не копируя его каждый кадр.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ParticleRenderData {
     pub element_id: u16,
+    pub mesh_override: Option<std::sync::Arc<str>>,
     pub position: [f32; 3],
     pub velocity: [f32; 3],
     /// Углы Эйлера, радианы.
@@ -505,6 +511,8 @@ pub(crate) struct EffectRenderData<'a> {
 
 #[derive(Clone, Debug)]
 struct Particle {
+    attachment_root: Option<u64>,
+    mesh_override: Option<std::sync::Arc<str>>,
     random_image: Option<f32>,
     element_id: u16,
     /// Эффект-владелец (нужен для `addEffectElement` смерти).
@@ -575,6 +583,7 @@ impl Particle {
 #[derive(Clone, Debug)]
 struct EffectInstance {
     id: u64,
+    attachment_root: Option<u64>,
     effect_id: u16,
     origin: [f32; 3],
     model_position: [f32; 3],
@@ -603,6 +612,7 @@ thread_local! {
     /// Флаги террейна текущего строящегося эффекта: `emit_element_burst` из
     /// `load` не видит инстанс, а hit-элементу нужен террейн под эффектом.
     static CURRENT_TERRAIN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static ATTACHMENT_ROOT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Менеджер всех эффектов и частиц мира (порт `EffectManagerState`).
@@ -616,6 +626,9 @@ pub struct EffectSystem {
     /// мира, снимаются целиком, когда догорит последняя.
     digit_particles: Vec<Particle>,
     next_id: u64,
+    hidden_attachments: std::collections::HashSet<u64>,
+    attachment_origins: std::collections::HashMap<u64, [f32; 3]>,
+    pending_collections: Vec<u64>,
 }
 
 impl EffectSystem {
@@ -631,6 +644,9 @@ impl EffectSystem {
             particles: Vec::new(),
             digit_particles: Vec::new(),
             next_id: 1,
+            hidden_attachments: Default::default(),
+            attachment_origins: Default::default(),
+            pending_collections: Vec::new(),
         }
     }
 
@@ -667,6 +683,8 @@ impl EffectSystem {
             let scale = ScaleAnim::for_element(&element, hp, &mut self.rng);
             let color = element_color(&element, NEUTRAL_PLAYER_ID);
             self.digit_particles.push(Particle {
+                attachment_root: None,
+                mesh_override: None,
                 random_image: None,
                 element_id: element.effect_element_id,
                 effect_id: 0,
@@ -755,6 +773,22 @@ impl EffectSystem {
         Some(self.create_instance_on(effect, position, owner_id, infinite, false, 0, flags))
     }
 
+    pub(crate) fn spawn_attachment_in(
+        &mut self,
+        world: &ok_game::World,
+        effect_id: u16,
+        position: [f32; 3],
+        owner_id: i16,
+    ) -> Option<u64> {
+        let saved = ATTACHMENT_ROOT.with(|root| root.replace(Some(self.next_id)));
+        let id = self.spawn_in(world, effect_id, position, owner_id, false);
+        ATTACHMENT_ROOT.with(|root| root.set(saved));
+        if let Some(id) = id {
+            self.attachment_origins.insert(id, position);
+        }
+        id
+    }
+
     /// Порт `load(..., emitOverLifetime)`.
     pub fn spawn_with(
         &mut self,
@@ -835,6 +869,7 @@ impl EffectSystem {
 
         let instance = EffectInstance {
             id,
+            attachment_root: ATTACHMENT_ROOT.with(|root| root.get()),
             effect_id: effect.effect_id,
             origin: position,
             model_position: position,
@@ -857,6 +892,9 @@ impl EffectSystem {
             yaw: 0.0,
         };
         self.instances.push(instance);
+        if is_mesh_collection(&effect) {
+            self.pending_collections.push(id);
+        }
 
         let lifetime_elements = self.emit_children_for(
             &effect,
@@ -1000,6 +1038,30 @@ impl EffectSystem {
         false
     }
 
+    /// Java MESH_COLLECTION emits one independent particle per exported
+    /// group member, even if its shared debris element has no graphic art.
+    pub(crate) fn prepare_mesh_collections(
+        &mut self,
+        mut parts: impl FnMut(&str) -> Vec<(String, [f32; 3])>,
+    ) {
+        for id in std::mem::take(&mut self.pending_collections) {
+            let Some(instance) = self.instances.iter().find(|instance| instance.id == id) else { continue };
+            let Some(effect) = self.catalog.effect(instance.effect_id).cloned() else { continue };
+            let Some(name) = effect.art_resource.as_ref().map(|r| r.name.as_str()) else { continue };
+            let Some(element) = effect.generate_ids.first().and_then(|n| self.catalog.element(*n)).cloned() else { continue };
+            let (origin, owner, yaw) = (instance.origin, instance.owner_id, instance.yaw);
+            let saved = ATTACHMENT_ROOT.with(|root| root.replace(instance.attachment_root));
+            let (sin, cos) = yaw.sin_cos();
+            for (mesh, [x, y, z]) in parts(name) {
+                let position = add(origin, [x * cos + z * sin, y, -x * sin + z * cos]);
+                self.spawn_particle_with_mesh(
+                    &effect, &element, origin, false, owner, id, Some(position), Some(mesh.into()),
+                );
+            }
+            ATTACHMENT_ROOT.with(|root| root.set(saved));
+        }
+    }
+
     /// Порт `loadElement` + `spawnOne`/`emitAllParticles`.
     #[allow(clippy::too_many_arguments)]
     fn spawn_particle(
@@ -1012,7 +1074,22 @@ impl EffectSystem {
         parent_id: u64,
         spawn_position: Option<[f32; 3]>,
     ) -> Option<u64> {
-        if effect.generation_type == 0 || element.art_resource.is_none() {
+        self.spawn_particle_with_mesh(effect, element, origin, cube_gen, owner_id, parent_id, spawn_position, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_particle_with_mesh(
+        &mut self,
+        effect: &Effect,
+        element: &EffectElement,
+        origin: [f32; 3],
+        cube_gen: bool,
+        owner_id: i16,
+        parent_id: u64,
+        spawn_position: Option<[f32; 3]>,
+        mesh_override: Option<std::sync::Arc<str>>,
+    ) -> Option<u64> {
+        if mesh_override.is_none() && (effect.generation_type == 0 || element.art_resource.is_none()) {
             return None;
         }
         let id = self.next_id;
@@ -1030,7 +1107,7 @@ impl EffectSystem {
             position[1] += offset[1];
             position[2] += offset[2];
         }
-        let (rotation, spin) = if is_sprite_element(element) {
+        let (rotation, spin) = if mesh_override.is_none() && is_sprite_element(element) {
             // ParticleEmitter starts at a random angle and advances the
             // positive spin about its quad normal, not in three world axes.
             (
@@ -1049,7 +1126,11 @@ impl EffectSystem {
                 random_spin_rate(effect.sprite_spin_rate_range, &mut self.rng),
             ])
         };
-        let scale = ScaleAnim::for_element(element, hp, &mut self.rng);
+        let scale = if mesh_override.is_some() {
+            ScaleAnim { current: 1.0, min: 1.0, max: 1.0, ratio: 0.0, mode: ScaleMode::Fixed, hp_total: hp }
+        } else {
+            ScaleAnim::for_element(element, hp, &mut self.rng)
+        };
         let color = element_color(element, owner_id);
         let mut end_alpha = 1.0;
         if has_flag(element.flags, effect_element_flag::FADE) {
@@ -1063,6 +1144,8 @@ impl EffectSystem {
             .filter(|art| art.flags & ok_assets::kwd::art::art_resource_flag::RANDOM_START_FRAME != 0)
             .map(|_| self.rng.next_f32());
         self.particles.push(Particle {
+            attachment_root: ATTACHMENT_ROOT.with(|root| root.get()),
+            mesh_override: mesh_override.clone(),
             random_image,
             element_id: element.effect_element_id,
             effect_id: effect.effect_id,
@@ -1096,7 +1179,7 @@ impl EffectSystem {
                     (rgb[2] * 255.0).round() as i32,
                 ]
             },
-            mesh: is_mesh_element(element),
+            mesh: mesh_override.is_some() || is_mesh_element(element),
             seed: id,
             alive: true,
         });
@@ -1135,9 +1218,11 @@ impl EffectSystem {
         let old_instances = std::mem::take(&mut self.instances);
         let mut kept_instances = Vec::with_capacity(old_instances.len());
         for mut instance in old_instances {
+            let saved = ATTACHMENT_ROOT.with(|root| root.replace(instance.attachment_root));
             if self.update_instance(&mut instance, dt) {
                 kept_instances.push(instance);
             }
+            ATTACHMENT_ROOT.with(|root| root.set(saved));
         }
         // Дети, порождённые во время апдейта, обновятся на следующем кадре.
         kept_instances.append(&mut self.instances);
@@ -1148,9 +1233,11 @@ impl EffectSystem {
         let old_particles = std::mem::take(&mut self.particles);
         let mut kept_particles = Vec::with_capacity(old_particles.len());
         for mut particle in old_particles {
+            let saved = ATTACHMENT_ROOT.with(|root| root.replace(particle.attachment_root));
             if self.update_particle(&mut particle, dt) {
                 kept_particles.push(particle);
             }
+            ATTACHMENT_ROOT.with(|root| root.set(saved));
         }
         // Частицы, порождённые смертями в этом кадре, стартуют со следующего.
         kept_particles.append(&mut self.particles);
@@ -1286,6 +1373,9 @@ impl EffectSystem {
         instance.velocity = effect_velocity(effect, &mut self.rng);
         instance.scale = ScaleAnim::for_effect(effect, instance.hp, &mut self.rng);
         instance.model_position = instance.origin;
+        if is_mesh_collection(effect) {
+            self.pending_collections.push(instance.id);
+        }
         instance.death_spawned = false;
         instance.tick_accumulator = EFFECT_TICK;
         instance.lifetime_left = if instance.emit_over_lifetime {
@@ -1476,9 +1566,10 @@ impl EffectSystem {
         self.particles
             .iter()
             .chain(self.digit_particles.iter())
-            .filter(|p| p.alive)
+            .filter(|p| p.alive && !self.hidden_attachments.contains(&p.attachment_root.unwrap_or(p.parent_effect)))
             .map(|p| ParticleRenderData {
                 element_id: p.element_id,
+                mesh_override: p.mesh_override.clone(),
                 position: p.position,
                 velocity: p.velocity,
                 rotation: p.rotation,
@@ -1498,7 +1589,7 @@ impl EffectSystem {
     }
 
     pub(crate) fn active_models(&self) -> impl Iterator<Item = EffectRenderData<'_>> {
-        self.instances.iter().filter_map(|i| Some(EffectRenderData {
+        self.instances.iter().filter(|i| !self.hidden_attachments.contains(&i.attachment_root.unwrap_or(i.id))).filter_map(|i| Some(EffectRenderData {
             id: i.id,
             definition: self.catalog.effect(i.effect_id)?,
             origin: i.origin,
@@ -1546,10 +1637,59 @@ impl EffectSystem {
         true
     }
 
+    /// Trail entities live in the projectile's local coordinates in Java.
+    /// Traverse active particles once irrespective of how many shots are flying.
+    pub(crate) fn sync_attachments(
+        &mut self,
+        placement: &std::collections::HashMap<u64, ([f32; 3], bool)>,
+        removed: &std::collections::HashSet<u64>,
+    ) {
+        if placement.is_empty() && removed.is_empty() {
+            return;
+        }
+        self.hidden_attachments.retain(|id| !removed.contains(id));
+        for (&id, &(_, visible)) in placement {
+            if visible {
+                self.hidden_attachments.remove(&id);
+            } else {
+                self.hidden_attachments.insert(id);
+            }
+        }
+        let mut deltas = std::collections::HashMap::new();
+        for (&id, &(position, _)) in placement {
+            let previous = self.attachment_origins.insert(id, position)
+                .or_else(|| self.instances.iter().find(|instance| instance.id == id)
+                    .map(|instance| instance.origin));
+            if let Some(previous) = previous {
+                deltas.insert(id, std::array::from_fn(|i| position[i] - previous[i]));
+            }
+        }
+        self.attachment_origins.retain(|id, _| !removed.contains(id));
+        self.instances.retain_mut(|instance| {
+            let root = instance.attachment_root.unwrap_or(instance.id);
+            if let Some(&delta) = deltas.get(&root) {
+                instance.origin = add(instance.origin, delta);
+                instance.model_position = add(instance.model_position, delta);
+            }
+            !removed.contains(&root)
+        });
+        self.particles.retain_mut(|particle| {
+            let root = particle.attachment_root.unwrap_or(particle.parent_effect);
+            if let Some(&delta) = deltas.get(&root) {
+                particle.origin = add(particle.origin, delta);
+                particle.position = add(particle.position, delta);
+            }
+            !removed.contains(&root)
+        });
+    }
+
     /// Убрать всё (порт `clearActiveEffects`).
     pub fn clear(&mut self) {
         self.instances.clear();
         self.particles.clear();
+        self.hidden_attachments.clear();
+        self.attachment_origins.clear();
+        self.pending_collections.clear();
     }
 }
 
@@ -1569,6 +1709,50 @@ mod tests {
     use ok_assets::kwd::art::{
         art_resource_flag, ArtResource, ArtResourceData, ArtResourceType,
     };
+
+    #[test]
+    fn attached_projectile_effect_follows_hides_and_detaches() {
+        let mut catalog = EffectCatalog::new();
+        catalog.insert_effect(Effect { effect_id: 8, min_hp: 10, max_hp: 10, ..Effect::default() });
+        let mut effects = EffectSystem::new(catalog);
+        let id = effects.spawn(8, [2.0, 3.0, 4.0], 3, false).unwrap();
+        effects.sync_attachments(&[(id, ([7.0, 8.0, 9.0], true))].into(), &Default::default());
+        assert_eq!(effects.active_models().next().unwrap().position, [7.0, 8.0, 9.0]);
+        effects.sync_attachments(&[(id, ([7.0, 8.0, 10.0], false))].into(), &Default::default());
+        assert!(effects.active_models().next().is_none());
+        effects.sync_attachments(&[(id, ([7.0, 8.0, 11.0], true))].into(), &Default::default());
+        assert_eq!(effects.active_models().next().unwrap().position, [7.0, 8.0, 11.0]);
+        effects.sync_attachments(&Default::default(), &[id].into());
+        assert_eq!(effects.effect_count(), 0);
+    }
+
+    #[test]
+    fn mesh_collection_emits_each_part_even_without_element_art() {
+        let mut catalog = EffectCatalog::new();
+        let mut group = sprite_art(0);
+        group.r#type = Some(ArtResourceType::MeshCollection);
+        group.name = "group".into();
+        catalog.insert_effect(Effect {
+            effect_id: 8, min_hp: 10, max_hp: 10, art_resource: Some(group),
+            generate_ids: vec![3], ..Effect::default()
+        });
+        catalog.insert_element(EffectElement {
+            effect_element_id: 3, min_hp: 10, max_hp: 10, ..EffectElement::default()
+        });
+        let mut effects = EffectSystem::new(catalog);
+        effects.spawn(8, [2.0, 3.0, 4.0], 3, false).unwrap();
+        effects.prepare_mesh_collections(|name| {
+            assert_eq!(name, "group");
+            vec![("a".into(), [0.5, 1.0, 0.0]), ("b".into(), [0.0, 0.0, -1.0])]
+        });
+        let particles = effects.render_data();
+        assert_eq!(particles.len(), 2);
+        assert_eq!(particles[0].mesh_override.as_deref(), Some("a"));
+        assert_eq!(particles[0].position, [2.5, 4.0, 4.0]);
+        assert_eq!(particles[1].position, [2.0, 3.0, 3.0]);
+        assert!(particles.iter().all(|p| p.mesh && p.size == 1.0));
+        effects.prepare_mesh_collections(|_| panic!("no duplicate emission"));
+    }
 
     fn sprite_art(flags: u32) -> ArtResource {
         ArtResource {

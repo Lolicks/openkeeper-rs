@@ -2573,7 +2573,7 @@ impl World {
     }
 
     pub fn creature_is_hand_carried(&self, id: WorldCreatureId) -> bool {
-        self.creatures.get(id.0).is_some_and(|creature| creature.hand_carried)
+        self.creatures.get(id.0).is_some_and(|creature| creature.hand_carried && !creature.removed)
     }
 
     pub fn creatures(&self) -> impl Iterator<Item = (WorldCreatureId, &WorldCreature)> {

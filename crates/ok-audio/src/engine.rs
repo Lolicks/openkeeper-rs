@@ -4,7 +4,9 @@
 //! кладёт голос в микшер и отдаёт 20-мс стереобуферы в [`AudioBackend`].
 //! Разрешение категории/события оставлено модулю [`crate::archive`].
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -20,6 +22,9 @@ use crate::{AudioError, Position, SoundHandle};
 
 /// Сколько ждать, пока поток звука выделит слот под handle.
 const REPLY_TIMEOUT: Duration = Duration::from_millis(500);
+
+const MAX_AUDIBLE_EVENT_VOICES: usize = 24;
+const MAX_PENDING_AGE: Duration = Duration::from_millis(500);
 
 /// Ссылка на максимальную слышимость группы для позиционного звука.
 const QMIXER_MIN_MAX: f32 = 2.1;
@@ -91,6 +96,57 @@ impl PcmStreamHandle {
     }
 }
 
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StartedVoice {
+    pub handle: SoundHandle,
+    pub duration_ms: i32,
+    pub delay_min: u16,
+    pub delay_max: u16,
+}
+
+// The in-transit grant owns the voice. Dropping a receiver after the worker
+// has played it still stops it, even if no caller ever read the handle.
+struct VoiceGrant {
+    voice: Option<StartedVoice>,
+    tx: mpsc::Sender<Command>,
+}
+
+impl VoiceGrant {
+    fn accept(mut self) -> Option<StartedVoice> {
+        self.voice.take()
+    }
+}
+
+impl Drop for VoiceGrant {
+    fn drop(&mut self) {
+        if let Some(voice) = self.voice.take() {
+            let _ = self.tx.send(Command::StopImmediately(voice.handle));
+        }
+    }
+}
+
+pub(crate) struct PendingVoice {
+    reply: Receiver<Option<VoiceGrant>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl PendingVoice {
+    pub(crate) fn poll(&self) -> std::task::Poll<Option<StartedVoice>> {
+        match self.reply.try_recv() {
+            Ok(grant) => std::task::Poll::Ready(grant.and_then(VoiceGrant::accept)),
+            Err(TryRecvError::Empty) => std::task::Poll::Pending,
+            Err(TryRecvError::Disconnected) => std::task::Poll::Ready(None),
+        }
+    }
+}
+
+impl Drop for PendingVoice {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
 enum Command {
     Play {
         category: Arc<str>,
@@ -99,6 +155,15 @@ enum Command {
         /// Свойство для выбора группы по property-ссылкам (-1 — не задано).
         property: i32,
         reply: SyncSender<SoundHandle>,
+    },
+    PlayAmbience {
+        category: Arc<str>,
+        event: u32,
+        pos: Option<Position>,
+        property: i32,
+        reply: SyncSender<Option<VoiceGrant>>,
+        cancelled: Arc<AtomicBool>,
+        tx: mpsc::Sender<Command>,
     },
     Speech {
         id: u32,
@@ -135,6 +200,7 @@ enum Command {
         reply: SyncSender<PcmStreamHandle>,
     },
     Stop(SoundHandle),
+    StopImmediately(SoundHandle),
     /// Переместить звучащий голос (`SoundVoice.setPosition`).
     Move {
         handle: SoundHandle,
@@ -146,10 +212,6 @@ enum Command {
     /// Запрос «голос ещё звучит» (порт `SoundManager.isPlaying`).
     IsPlaying {
         handle: SoundHandle,
-        reply: SyncSender<bool>,
-    },
-    /// Есть ли свободный голос сверх одного.
-    CanTakeExtraVoice {
         reply: SyncSender<bool>,
     },
     /// Громкость группы голоса.
@@ -230,6 +292,25 @@ impl AudioEngine {
             property,
             reply,
         })
+    }
+
+    /// Start an ambience clip off the render thread; polling never waits for
+    /// archive I/O, the decoder or the audio device. There is one in-flight
+    /// ticket per layer, and dropping that ticket cancels or reclaims it.
+    pub(crate) fn play_ambience(
+        &self,
+        category: &str,
+        event: u32,
+        pos: Option<Position>,
+        property: i32,
+    ) -> PendingVoice {
+        let (reply, rx) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _ = self.tx.send(Command::PlayAmbience {
+            category: Arc::from(category), event, pos, property, reply,
+            cancelled: cancelled.clone(), tx: self.tx.clone(),
+        });
+        PendingVoice { reply: rx, cancelled }
     }
 
     /// Двигает звучащий голос (`SoundVoice.setPosition`).
@@ -356,15 +437,7 @@ impl AudioEngine {
     /// Есть ли свободный голос сверх одного (`AmbienceBeds.Bed`: второй
     /// слой кровати — роскошь, `MAX_VOICES - active > 1`).
     pub fn can_take_extra_voice(&self) -> bool {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if self
-            .tx
-            .send(Command::CanTakeExtraVoice { reply: reply_tx })
-            .is_err()
-        {
-            return false;
-        }
-        reply_rx.recv_timeout(REPLY_TIMEOUT).unwrap_or(false)
+        self.activity.free_voices() > 1
     }
 
     /// Громкость группы звучащего голоса по шкале 0..100 (`SoundVoice
@@ -385,22 +458,6 @@ impl AudioEngine {
             return None;
         }
         reply_rx.recv_timeout(REPLY_TIMEOUT).ok().flatten()
-    }
-
-    /// Длительность клипа события в мс (`0` — неизвестна): для планирования
-    /// следующего клипа слоя.
-    pub fn clip_duration_ms(&self, category: &str, event: u32) -> u64 {
-        let Some(clip) = self.bank.resolve(category, event, -1) else {
-            return 0;
-        };
-        let Ok(pcm) = decoder::decode_clip(&clip.to_sdt_clip()) else {
-            return 0;
-        };
-        if pcm.rate == 0 {
-            return 0;
-        }
-        // Стерео: два сэмпла на кадр, 1000 мс в секунде.
-        (pcm.frames() as u64 * 1000) / u64::from(pcm.rate)
     }
 
     /// Останавливает все голоса категории `category`.
@@ -497,12 +554,52 @@ struct MusicPlayback {
     handle: SoundHandle,
 }
 
+struct ScheduledVoice {
+    handle: SoundHandle,
+    clip: ClipRequest,
+    pos: Option<Position>,
+    /// Distance contributes to rank when the event is created (SoundVoice).
+    rank: i64,
+    start_time: Instant,
+}
+
+impl ScheduledVoice {
+    fn repeating(&self) -> bool {
+        matches!(crate::ambience::behaviour(self.clip.event_flags),
+            crate::ambience::Behaviour::Repeat | crate::ambience::Behaviour::RepeatLoopEach)
+    }
+}
+
+struct PlayingChain {
+    parent: SoundHandle,
+    category: Arc<str>,
+    event_id: u32,
+    pos: Option<Position>,
+    next_at: Instant,
+}
+
+impl PlayingChain {
+    /// Java schedules segmented loops by authored sample duration and
+    /// repeaters by a separate random delay after each segment starts.
+    fn next_delay(clip: &ClipRequest) -> Option<Duration> {
+        if clip.event_flags & crate::category::event_flag::SEGMENTED != 0 {
+            Some(Duration::from_millis(clip.duration_ms.max(1) as u64))
+        } else {
+            let delay = crate::ambience::delay(clip.delay_min, clip.delay_max);
+            (delay != 0).then(|| Duration::from_millis(250 + u64::from(delay)))
+        }
+    }
+}
+
 struct EngineState {
     bank: SoundBank,
     mixer: Mixer,
     backend: AudioBackend,
     /// Активные голоса и их категория (для `stop_all`).
     active: Vec<(SoundHandle, Arc<str>)>,
+    pending: Vec<ScheduledVoice>,
+    deferred: VecDeque<ScheduledVoice>,
+    chains: Vec<PlayingChain>,
     listener: Position,
     paused: bool,
     music: Option<MusicPlayback>,
@@ -559,6 +656,9 @@ impl EngineState {
             mixer: Mixer::with_activity(Volumes::default(), activity),
             backend,
             active: Vec::new(),
+            pending: Vec::new(),
+            deferred: VecDeque::new(),
+            chains: Vec::new(),
             listener: Position::default(),
             paused: false,
             music: None,
@@ -584,6 +684,9 @@ impl EngineState {
             if self.paused {
                 buffer.fill(0);
             } else {
+                let now = Instant::now();
+                self.advance_event_voices(now);
+                self.advance_chains(now);
                 self.mixer.mix(&mut buffer);
             }
             self.prune_active();
@@ -608,11 +711,36 @@ impl EngineState {
                 } else {
                     match self.bank.resolve(&category, event, property) {
                         Some(clip) => {
-                            self.start_clip(category, clip, pos, reply);
+                            self.request_event_voice(category, clip, pos, reply);
                         }
                         None => {
                             let _ = reply.send(SoundHandle::NONE);
                         }
+                    }
+                }
+            }
+            Command::PlayAmbience { category, event, pos, property, reply, cancelled, tx } => {
+                if self.paused || cancelled.load(Ordering::Acquire) {
+                    let _ = reply.send(None);
+                    return true;
+                }
+                let Some(clip) = self.bank.resolve(&category, event, property) else {
+                    let _ = reply.send(None);
+                    return true;
+                };
+                if cancelled.load(Ordering::Acquire) {
+                    return true;
+                }
+                let (duration_ms, delay_min, delay_max) = (clip.duration_ms, clip.delay_min, clip.delay_max);
+                let grant = self.queue_event_voice(category, clip, pos, Instant::now()).map(|handle| {
+                    VoiceGrant {
+                        voice: Some(StartedVoice { handle, duration_ms, delay_min, delay_max }),
+                        tx,
+                    }
+                });
+                if let Err(mpsc::SendError(Some(grant))) = reply.send(grant) {
+                    if let Some(voice) = grant.accept() {
+                        self.stop_immediately(voice.handle);
                     }
                 }
             }
@@ -632,12 +760,13 @@ impl EngineState {
                 match clip {
                     Some(mut clip) => {
                         clip.looping = false;
+                        clip.event_flags &= !crate::category::event_flag::REPEATING;
                         clip.category = MixCategory::Voice;
                         let name: Arc<str> = match &category {
                             Some(category) => category.clone(),
                             None => Arc::from(archive::SPEECH_PREFIX),
                         };
-                        let _ = self.start_clip(name, clip, None, reply);
+                        self.request_event_voice(name, clip, None, reply);
                     }
                     None => {
                         let _ = reply.send(SoundHandle::NONE);
@@ -722,7 +851,7 @@ impl EngineState {
                 } else {
                     match self.bank.resolve(&category, step.event_in_water(in_water), -1) {
                         Some(clip) => {
-                            let _ = self.start_clip(category, clip, pos, reply);
+                            self.request_event_voice(category, clip, pos, reply);
                         }
                         None => {
                             let _ = reply.send(SoundHandle::NONE);
@@ -766,34 +895,26 @@ impl EngineState {
                 });
             }
             Command::Move { handle, pos } => {
+                if let Some(queued) = self.pending.iter_mut().chain(self.deferred.iter_mut())
+                    .find(|queued| queued.handle == handle && queued.pos.is_some())
+                {
+                    queued.pos = Some(pos);
+                }
+                if let Some(chain) = self.chains.iter_mut().find(|chain| chain.parent == handle && chain.pos.is_some()) {
+                    chain.pos = Some(pos);
+                }
                 let _ = self.mixer.set_voice_position(handle, pos, self.listener);
             }
-            Command::Stop(handle) => {
-                self.mixer.stop(handle);
-                self.active.retain(|(active, _)| *active != handle);
-                if self.music.is_some_and(|music| music.handle == handle) {
-                    self.music = None;
-                }
-            }
+            // Java marks the voice stopped, then update sees isFinished
+            // and stops backend and children before reaching its fade branch.
+            Command::Stop(handle) | Command::StopImmediately(handle) => self.stop_immediately(handle),
             Command::StopAll(category) => {
-                let music = category.as_ref().eq_ignore_ascii_case("MUSIC");
-                let mixer = &mut self.mixer;
-                self.active.retain(|(handle, name)| {
-                    if name.as_ref().eq_ignore_ascii_case(category.as_ref()) {
-                        mixer.stop(*handle);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if music {
-                    self.music = None;
+                let handles: Vec<_> = self.active.iter()
+                    .filter_map(|(handle, name)| name.eq_ignore_ascii_case(&category).then_some(*handle))
+                    .collect();
+                for handle in handles {
+                    self.stop_immediately(handle);
                 }
-            }
-            Command::CanTakeExtraVoice { reply } => {
-                // `SoundEngine.MAX_VOICES - engine.getActiveVoiceCount() > 1`.
-                let free = crate::mixer::MAX_VOICES.saturating_sub(self.mixer.active_voices());
-                let _ = reply.send(free > 1);
             }
             Command::ScaleVoiceVolume { handle, scale } => {
                 if let Some(max) = self.mixer.voice_group_volume_max(handle) {
@@ -805,10 +926,15 @@ impl EngineState {
                 let _ = reply.send(self.mixer.voice_group_volume_max(handle));
             }
             Command::SetVoiceVolume { handle, volume } => {
+                if let Some(queued) = self.pending.iter_mut().chain(self.deferred.iter_mut())
+                    .find(|queued| queued.handle == handle)
+                {
+                    queued.clip.gain = volume as f32 / 100.0;
+                }
                 self.mixer.set_voice_gain(handle, volume as f32 / 100.0);
             }
             Command::IsPlaying { handle, reply } => {
-                let _ = reply.send(self.mixer.is_active(handle));
+                let _ = reply.send(self.mixer.is_playing(handle));
             }
             Command::SetListener(pos) => self.listener = pos,
             Command::SetOutputMode(mode) => self.mixer.set_output_mode(mode),
@@ -822,6 +948,137 @@ impl EngineState {
             Command::Shutdown => return false,
         }
         true
+    }
+
+    fn stop_immediately(&mut self, handle: SoundHandle) {
+        self.mixer.stop(handle);
+        self.remove_active_tracking(handle);
+    }
+
+    fn remove_active_tracking(&mut self, handle: SoundHandle) {
+        self.active.retain(|(active, _)| *active != handle);
+        self.pending.retain(|queued| queued.handle != handle);
+        self.deferred.retain(|queued| queued.handle != handle);
+        self.chains.retain(|chain| chain.parent != handle);
+        self.mixer.finish_chain(handle);
+        if self.music.is_some_and(|music| music.handle == handle) {
+            self.music = None;
+        }
+    }
+
+    fn request_event_voice(
+        &mut self, category: Arc<str>, clip: ClipRequest,
+        pos: Option<Position>, reply: SyncSender<SoundHandle>,
+    ) {
+        let handle = self.queue_event_voice(category, clip, pos, Instant::now())
+            .unwrap_or(SoundHandle::NONE);
+        if reply.send(handle).is_err() {
+            self.stop_immediately(handle);
+        }
+    }
+
+    fn queue_event_voice(
+        &mut self, category: Arc<str>, mut clip: ClipRequest, pos: Option<Position>, now: Instant,
+    ) -> Option<SoundHandle> {
+        // Only REPEAT_LOOP_EACH loops its actual PCM. Repeating events
+        // instead schedule selected segments or are driven by the layer.
+        clip.looping = crate::ambience::behaviour(clip.event_flags) == crate::ambience::Behaviour::RepeatLoopEach;
+        let delayed = clip.event_flags & crate::category::event_flag::DEFERRED != 0;
+        let repeating = matches!(crate::ambience::behaviour(clip.event_flags),
+            crate::ambience::Behaviour::Repeat | crate::ambience::Behaviour::RepeatLoopEach);
+        if (delayed || !repeating) && self.spatial(&clip, pos).is_none() {
+            return None;
+        }
+        let handle = self.mixer.reserve()?;
+        let distance = pos.map_or(0.0, |p| self.listener.distance(p));
+        let rank = (i64::from(clip.priority) << 40)
+            + (((clip.gain * 100.0).round() as i64) << 24) - (distance * 16.0) as i64;
+        let delay = crate::ambience::delay(clip.delay_min, clip.delay_max);
+        let voice = ScheduledVoice { handle, clip, pos, rank, start_time: now + Duration::from_millis(delay.into()) };
+        self.active.push((handle, category));
+        if delayed {
+            self.deferred.push_back(voice);
+        } else {
+            self.pending.push(voice);
+        }
+        Some(handle)
+    }
+
+    fn advance_event_voices(&mut self, now: Instant) {
+        self.pending.sort_by_key(|v| std::cmp::Reverse(v.rank));
+        let mut audible = self.mixer.audible_event_voices();
+        for voice in std::mem::take(&mut self.pending) {
+            if !self.mixer.is_active(voice.handle) {
+                continue;
+            }
+            let eligible = self.spatial(&voice.clip, voice.pos).is_some();
+            if !voice.repeating() && (!eligible || now.saturating_duration_since(voice.start_time) > MAX_PENDING_AGE) {
+                self.stop_immediately(voice.handle);
+            } else if !eligible || audible >= MAX_AUDIBLE_EVENT_VOICES {
+                self.pending.push(voice);
+            } else if let Some(decoded) = self.decode_voice(&voice.clip, voice.pos) {
+                if self.mixer.set_voice(voice.handle, decoded) {
+                    audible += 1;
+                    self.maybe_start_chain(&voice, now);
+                }
+            } else {
+                self.stop_immediately(voice.handle);
+            }
+        }
+        // Java promotes deferred voices FIFO after completing this mixer tick's
+        // pending-admission pass. A later due entry cannot jump the queue.
+        while let Some(front) = self.deferred.front() {
+            if !self.mixer.is_active(front.handle) {
+                self.deferred.pop_front();
+            } else if front.start_time <= now {
+                self.pending.push(self.deferred.pop_front().unwrap());
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn maybe_start_chain(&mut self, voice: &ScheduledVoice, now: Instant) {
+        if !crate::ambience::chains_itself(voice.clip.event_flags) {
+            return;
+        }
+        let Some(delay) = PlayingChain::next_delay(&voice.clip) else { return; };
+        let Some((_, category)) = self.active.iter().find(|(handle, _)| *handle == voice.handle) else {
+            return;
+        };
+        if self.mixer.start_chain(voice.handle) {
+            self.chains.push(PlayingChain {
+                parent: voice.handle, category: category.clone(), event_id: voice.clip.event_id,
+                pos: voice.pos, next_at: now + delay,
+            });
+        }
+    }
+
+    fn advance_chains(&mut self, now: Instant) {
+        let chains = std::mem::take(&mut self.chains);
+        for mut chain in chains {
+            if !self.mixer.is_playing(chain.parent) {
+                self.mixer.finish_chain(chain.parent);
+                continue;
+            }
+            if now < chain.next_at {
+                self.chains.push(chain);
+                continue;
+            }
+            let Some(clip) = self.bank.resolve_chain_child(&chain.category, chain.event_id) else {
+                self.mixer.finish_chain(chain.parent);
+                continue;
+            };
+            if let Some(voice) = self.decode_voice(&clip, chain.pos) {
+                self.mixer.add_chain_child(chain.parent, voice);
+            }
+            if let Some(delay) = PlayingChain::next_delay(&clip) {
+                chain.next_at = now + delay;
+                self.chains.push(chain);
+            } else {
+                self.mixer.finish_chain(chain.parent);
+            }
+        }
     }
 
     fn prune_active(&mut self) {
@@ -842,14 +1099,13 @@ impl EngineState {
             let _ = reply.send(SoundHandle::NONE);
             return None;
         };
-        let Some(handle) = self.mixer.reserve() else {
+        let Some(handle) = self.mixer.add(voice) else {
             let _ = reply.send(SoundHandle::NONE);
             return None;
         };
         self.active.push((handle, category));
-        let _ = reply.send(handle);
-        if !self.mixer.set_voice(handle, voice) {
-            self.active.retain(|(active, _)| *active != handle);
+        if reply.send(handle).is_err() {
+            self.stop_immediately(handle);
             return None;
         }
         Some(handle)
@@ -870,7 +1126,7 @@ impl EngineState {
         Some(Voice {
             source: VoiceSource::Clip {
                 samples: Arc::from(decoded.samples),
-                rate: decoded.rate,
+                rate: clip.playback_rate(decoded.rate),
                 pos: 0.0,
                 looped: clip.looping,
             },
@@ -972,7 +1228,14 @@ fn clip_from_file(path: &Path) -> Option<ClipRequest> {
         channels: 0,
         bits_per_sample: 16,
         pcm_bytes: None,
+        duration_ms: 0,
+        delay_min: 0,
+        delay_max: 0,
+        event_id: 0,
+        event_flags: 0,
+        priority: 0,
         gain: 1.0,
+        pitch: 1.0,
         max_distance: 0.0,
         looping: true,
         category: MixCategory::Music,
@@ -987,6 +1250,182 @@ fn qmixer_maximum_in_tiles(group_maximum: f32) -> f32 {
         QMIXER_MIN_MAX
     };
     maximum / 2.0
+}
+
+#[cfg(test)]
+mod pending_voice_tests {
+    use super::*;
+
+    #[test]
+    fn grant_reclaims_unclaimed_voice_but_never_cancels_accepted_voice() {
+        for accept in [false, true] {
+            let (tx, commands) = mpsc::channel();
+            let (reply, rx) = mpsc::sync_channel(1);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let pending = PendingVoice { reply: rx, cancelled: cancelled.clone() };
+            assert!(pending.poll().is_pending());
+            let handle = SoundHandle(2, 3);
+            assert!(reply.send(Some(VoiceGrant {
+                voice: Some(StartedVoice { handle, duration_ms: 2100, delay_min: 250, delay_max: 400 }),
+                tx,
+            })).is_ok());
+            if accept {
+                let std::task::Poll::Ready(Some(voice)) = pending.poll() else { panic!("missing grant") };
+                assert_eq!((voice.handle, voice.duration_ms, voice.delay_min, voice.delay_max),
+                    (handle, 2100, 250, 400));
+            }
+            drop(pending);
+            assert!(cancelled.load(Ordering::Acquire));
+            if accept {
+                assert!(commands.try_recv().is_err());
+            } else {
+                assert!(matches!(commands.try_recv(), Ok(Command::StopImmediately(voice)) if voice == handle));
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod event_scheduler_tests {
+    use super::*;
+    use crate::category::event_flag;
+
+    fn state() -> EngineState {
+        EngineState::new(SoundBank::open(std::env::temp_dir()).unwrap(),
+            AudioBackend::start().unwrap(), Arc::default())
+    }
+
+    fn clip(priority: i32, event_flags: u16, delay: u16) -> ClipRequest {
+        ClipRequest {
+            payload: Arc::from([255u8, 127, 255, 127]),
+            format: ClipFormat::Wav, clip_name: "Fixture".into(),
+            sample_rate: mixer::SAMPLE_RATE, channels: 1, bits_per_sample: 16,
+            pcm_bytes: Some(4), duration_ms: 100, delay_min: delay, delay_max: delay,
+            event_id: 1, event_flags, priority, gain: 1.0, pitch: 1.0, max_distance: 8.0,
+            looping: false, category: MixCategory::Sfx,
+        }
+    }
+
+    #[test]
+    fn deferred_voices_remain_silent_and_follow_fifo_until_due() {
+        let mut state = state();
+        let now = Instant::now();
+        let slow = state.queue_event_voice(Arc::from("slow"),
+            clip(0, event_flag::DEFERRED, 260), None, now).unwrap();
+        let fast = state.queue_event_voice(Arc::from("fast"),
+            clip(0, event_flag::DEFERRED, 10), None, now).unwrap();
+        state.advance_event_voices(now + Duration::from_millis(90));
+        assert!(state.mixer.is_active(slow) && state.mixer.is_active(fast));
+        assert_eq!(state.mixer.mix_frames(8), [0; 16]);
+        assert_eq!(state.deferred.len(), 2);
+        let due = now + Duration::from_millis(260);
+        state.advance_event_voices(due);
+        assert!(state.deferred.is_empty());
+        assert_eq!(state.pending[0].handle, slow);
+        assert_eq!(state.pending[1].handle, fast);
+        state.advance_event_voices(due);
+        assert_eq!(state.mixer.audible_event_voices(), 2);
+    }
+
+    #[test]
+    fn audible_budget_ranks_waiters_and_expires_a_stale_one_shot() {
+        let mut state = state();
+        let now = Instant::now();
+        let blocker = Voice::new(Arc::from([0i16; 2]), mixer::SAMPLE_RATE, MixCategory::Sfx);
+        for _ in 0..23 {
+            state.mixer.add(blocker.clone()).unwrap();
+        }
+        let low = state.queue_event_voice(Arc::from("low"), clip(1, 0, 0), None, now).unwrap();
+        let high = state.queue_event_voice(Arc::from("high"), clip(10, 0, 0), None, now).unwrap();
+        state.advance_event_voices(now);
+        assert_eq!(state.mixer.audible_event_voices(), 24);
+        assert!(state.mixer.voice_group_volume_max(high).is_some());
+        assert!(state.mixer.voice_group_volume_max(low).is_none());
+        assert!(state.mixer.is_active(low));
+        state.advance_event_voices(now + MAX_PENDING_AGE + Duration::from_millis(1));
+        assert!(!state.mixer.is_active(low));
+        assert!(state.mixer.is_active(high));
+    }
+
+    fn chain_group(amplitude: i16, duration_ms: i32, weight: u16) -> archive::SoundEventGroup {
+        let mut sdt = Vec::new();
+        for value in [1u32, 8, 40, 4] { sdt.extend(value.to_le_bytes()); }
+        let mut name = [0u8; 16];
+        name[..9].copy_from_slice(b"CHAIN.WAV");
+        sdt.extend(name);
+        sdt.extend((mixer::SAMPLE_RATE as u16).to_le_bytes());
+        sdt.extend([16, 2]); // mono i16
+        for value in [0u32, 4, 0] { sdt.extend(value.to_le_bytes()); }
+        for _ in 0..2 { sdt.extend(amplitude.to_le_bytes()); }
+        let archive = archive::SoundArchive {
+            name: "chain".into(), sdt_path: None,
+            sdt: Some(Arc::new(archive::SdtFile::parse(&sdt).unwrap())),
+            clip_names: vec![Some("CHAIN.WAV".into())], clip_pcm_bytes: vec![4],
+        };
+        archive::SoundEventGroup {
+            volume_min: 100, volume_max: 100, pitch_min: 0, pitch_max: 0,
+            delay_min: 0, delay_max: 0, property_key1: 0, property_flags1: 0,
+            property_key2: 0, property_flags2: 0, cumulative_weight: weight, max_distance: 0.0,
+            samples: vec![archive::SoundSample {
+                clip: 1, cumulative_weight: 1, duration_ms, bank_ref: 1,
+                archive: Some(Arc::new(archive)),
+            }],
+            links: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn segmented_event_selects_another_sample_at_its_authored_boundary() {
+        let mut state = state();
+        state.mixer.set_volumes(Volumes::new(1.0, 1.0, 1.0, 1.0));
+        state.bank.add_test_category(archive::SoundCategory {
+            name: "CHAIN".into(), folder: PathBuf::new(), channel_mask: 0,
+            eax_environment: 0, eax_volume: 0.0, eax_decay: 0.0, eax_damping: 0.0,
+            events: [(1, archive::SoundEvent {
+                id: 1, priority: 0, flags: event_flag::REPEATING | event_flag::SEGMENTED,
+                groups: vec![chain_group(1000, 50, 0), chain_group(2000, 100, 10)],
+            })].into(),
+        });
+        let now = Instant::now();
+        let request = state.bank.resolve("CHAIN", 1, -1).unwrap();
+        let handle = state.queue_event_voice(Arc::from("CHAIN"), request, None, now).unwrap();
+        state.advance_event_voices(now);
+        assert_eq!(state.mixer.mix_frames(3), [1000, 1000, 1000, 1000, 0, 0]);
+        state.advance_chains(now + Duration::from_millis(49));
+        assert_eq!(state.mixer.mix_frames(1), [0, 0]);
+        state.advance_chains(now + Duration::from_millis(50));
+        assert_eq!(state.mixer.mix_frames(1), [2000, 2000]);
+        assert!(state.mixer.is_playing(handle));
+        assert_eq!(state.mixer.active_voices(), 1);
+        assert!(state.handle(Command::Stop(handle)));
+        state.advance_chains(now + Duration::from_secs(1));
+        assert!(state.chains.is_empty());
+        assert!(!state.mixer.is_playing(handle));
+    }
+
+    #[test]
+    fn repeater_without_delay_plays_only_one_sample() {
+        let mut state = state();
+        let now = Instant::now();
+        let request = clip(1, event_flag::REPEATING, 0);
+        let handle = state.queue_event_voice(Arc::from("repeat"), request, None, now).unwrap();
+        state.advance_event_voices(now);
+        assert!(state.chains.is_empty());
+        state.mixer.mix_frames(5);
+        assert!(!state.mixer.is_active(handle));
+    }
+
+    #[test]
+    fn stopped_waiting_handle_does_not_start_when_its_time_arrives() {
+        let mut state = state();
+        let now = Instant::now();
+        let handle = state.queue_event_voice(Arc::from("cancelled"),
+            clip(0, event_flag::DEFERRED, 100), None, now).unwrap();
+        assert!(state.handle(Command::Stop(handle)));
+        state.advance_event_voices(now + Duration::from_millis(100));
+        state.advance_event_voices(now + Duration::from_millis(101));
+        assert_eq!(state.mixer.active_voices(), 0);
+    }
 }
 
 #[cfg(all(test, not(windows)))]

@@ -54,6 +54,9 @@ pub enum ShotSource {
 /// Порт `Position` + `ShotFlight` летящего выстрела.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WorldShot {
+    /// Identity and spawn time for the rendered model/trail only.
+    pub render_id: u64,
+    pub rendered_since: f64,
     pub shot_id: u8,
     pub owner_id: u8,
     /// `ShotFlight.shooter`; `None` — выстрел без стрелка (заклинание).
@@ -75,6 +78,16 @@ pub struct WorldShot {
     pub position: [f32; 3],
     /// `Position.rotation` (`FastMath.atan2(velocity.x, velocity.z)`).
     pub rotation: f32,
+}
+
+/// Short-lived view-only entity, as in Java ShotEntityFactory. This never
+/// enters flight, hit detection, damage, or tracking a target.
+#[derive(Debug, Clone, Copy)]
+pub struct WorldShotVisual {
+    pub shot_id: u8,
+    pub position: [f32; 3],
+    pub rendered_since: f64,
+    expires: f64,
 }
 
 /// Порт сущности `Alarm`: тревога хранителя на `ALARM_DURATION` секунд
@@ -147,6 +160,8 @@ impl World {
     /// дочерние выстрелы вступают в игру со следующего такта, как
     /// `EntitySet.applyChanges()` в Java.
     pub fn tick_shots(&mut self, kwd: &KwdFile, _tpf: f32) {
+        let now = self.game_time();
+        self.shot_visuals.retain(|visual| visual.expires > now);
         let shots = std::mem::take(&mut self.shots);
         for shot in shots {
             if let Some(shot) = self.process_shot(kwd, shot) {
@@ -156,8 +171,15 @@ impl World {
     }
 
     /// Порт `ShotsController.addShot`.
-    pub fn add_shot(&mut self, shot: WorldShot) {
+    pub fn add_shot(&mut self, mut shot: WorldShot) {
+        self.next_shot_render_id = self.next_shot_render_id.wrapping_add(1);
+        shot.render_id = self.next_shot_render_id;
+        shot.rendered_since = self.game_time();
         self.shots.push(shot);
+    }
+
+    pub fn shot_visuals(&self) -> &[WorldShotVisual] {
+        &self.shot_visuals
     }
 
     /// Порт `ShotsController.fireShot`: летящий выстрел к цели. `false`, если
@@ -224,7 +246,9 @@ impl World {
             return false;
         }
         let velocity = shot_aim(position, target_position.unwrap(), definition.speed);
-        self.shots.push(WorldShot {
+        self.add_shot(WorldShot {
+            render_id: 0,
+            rendered_since: 0.0,
             shot_id,
             owner_id,
             shooter,
@@ -284,6 +308,8 @@ impl World {
             return false;
         }
         let shot = WorldShot {
+            render_id: 0,
+            rendered_since: 0.0,
             shot_id,
             owner_id,
             shooter,
@@ -347,6 +373,8 @@ impl World {
             self.damage_object(target, shot_data1);
         }
         let shot = WorldShot {
+            render_id: 0,
+            rendered_since: 0.0,
             shot_id,
             owner_id,
             shooter: Some(ShotSource::Creature(caster)),
@@ -1081,6 +1109,16 @@ impl World {
     /// `ShotEntityFactory` (Lightning/Inferno): эффект создания всегда,
     /// `hitThing`-эффект — при флаге `AT_START` (выстрел бьёт в месте старта).
     fn emit_shot_visual_effects(&mut self, definition: &Shot, position: [f32; 3]) {
+        if definition.mesh_resource.is_some() {
+            let rendered_since = self.game_time();
+            self.shot_visuals.push(WorldShotVisual {
+                shot_id: definition.shot_id,
+                position,
+                rendered_since,
+                expires: rendered_since + (f64::from(definition.health) * 0.1)
+                    .max(1.0 / f64::from(self.logic_ticks_per_second())),
+            });
+        }
         self.emit_shot_effect(definition.creation_effect_id, position);
         if definition.shot_process_flags & shot_process_flag::AT_START != 0 {
             self.emit_shot_effect(definition.hit_thing_effect_id, position);
@@ -1207,7 +1245,9 @@ impl World {
         let Some(child) = kwd.shots.as_ref().and_then(|shots| shots.get(&child_id)) else {
             return;
         };
-        self.shots.push(WorldShot {
+        self.add_shot(WorldShot {
+            render_id: 0,
+            rendered_since: 0.0,
             shot_id: child_id,
             owner_id: shot.owner_id,
             shooter: shot.shooter,
@@ -1814,6 +1854,8 @@ mod tests {
 
     fn shot_at(position: [f32; 3], velocity: [f32; 3], health: i32) -> WorldShot {
         WorldShot {
+            render_id: 0,
+            rendered_since: 0.0,
             shot_id: 1,
             owner_id: PLAYER,
             shooter: None,
@@ -1828,6 +1870,32 @@ mod tests {
             position,
             rotation: 0.0,
         }
+    }
+
+    #[test]
+    fn transient_projectile_art_has_a_view_lifetime_but_never_flies() {
+        use ok_assets::kwd::art::{ArtResource, ArtResourceData, ArtResourceType};
+        let definition = Shot {
+            shot_id: 1, health: 5,
+            mesh_resource: Some(ArtResource {
+                name: "Lightning".into(), flags: 0, type_raw: 7,
+                r#type: Some(ArtResourceType::ProceduralMesh), sometimes_one: 0,
+                start_af: None, end_af: None, unknown_n: None,
+                data: ArtResourceData::ProceduralMesh { id: 2, unknown: [0; 2] },
+            }),
+            ..Shot::default()
+        };
+        let (kwd, mut world) = world_with(2, vec![1; 2], vec![definition.clone()]);
+        world.emit_shot_visual_effects(&definition, [1.0, 2.0, 3.0]);
+        assert!(world.shots().is_empty());
+        assert_eq!(world.shot_visuals()[0].position, [1.0, 2.0, 3.0]);
+        world.advance_logic_time(0.49);
+        world.tick_shots(&kwd, 0.49);
+        assert_eq!(world.shot_visuals().len(), 1);
+        world.advance_logic_time(0.02);
+        world.tick_shots(&kwd, 0.02);
+        assert!(world.shots().is_empty());
+        assert!(world.shot_visuals().is_empty());
     }
 
     /// U28: полёт, попадание в существо и урон через `Damage`/`Health`.

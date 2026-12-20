@@ -63,10 +63,11 @@ use ok_assets::kwd::terrain::terrain_flag;
 use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
-use ok_game::dungeon_heart::{DungeonHeartConstruction, HeartPlug};
+use ok_game::dungeon_heart::HeartConstructionView;
 use ok_game::keeper::KEEPER1_ID;
 use ok_game::fullscreen_map::{FullscreenMapInput, MapLayout};
-use ok_game::level_simulation::LevelSimulation;
+use ok_game::level_simulation::{LevelSimulation, PlayerWorldAction};
+use ok_game::player_hand_input::{hand_capacity, HandEntry, HandFeedback, HandInput, HandItem, PickTarget, SlapTarget};
 use ok_game::TriggerEvent;
 use ok_game::tile_selection::{
     PendingTaggedTiles, SelectionColor, SelectionOutline, TileIndex, TileRect, TileSelection,
@@ -77,15 +78,12 @@ use crate::interaction_modes::{
     ReleaseAction,
 };
 use ok_game::world::{
-    has_room_walls, CreatureCondition, GameResult, HandObject, ObjectInteractOutcome, WallDirection,
-    WorldCreatureId, WorldDoorId, WorldObjectId, FLOOR_HEIGHT, OBJECT_PLUG_ID,
+    has_room_walls, CreatureCondition, GameResult, WallDirection,
+    WorldCreatureId, WorldDoorId, WorldObjectId, FLOOR_HEIGHT,
     OBJECT_PRISON_DOORBAR_ID, OBJECT_PRISON_DOOR_ID, TOP_HEIGHT,
 };
 use ok_audio::{AudioEngine, Position, Volumes};
 
-/// `GlobalType.AMBIENCE`: событие категории `AMBIENCE`
-/// (`AmbienceDriver.AMBIENCE_EVENT = 0x155`).
-const AMBIENCE_EVENT: u32 = 0x155;
 /// `SoundState.MUSIC_TRACKS`: трек уровня -> событие категории `MUSIC`.
 /// Трек 2 (событие 344) в данных отсутствует — как в Java.
 const MUSIC_TRACKS: [u32; 4] = [343, 343, 344, 345];
@@ -152,17 +150,6 @@ fn cursor_icon_texture(icon: CursorIconKind) -> &'static str {
 /// допустимости сброса на тайл (RED — невалидно).
 fn selection_valid(has_hand_item: bool, target_ok: bool) -> bool {
     !has_hand_item || target_ok
-}
-
-/// Значение по умолчанию `MAX_NUMBER_OF_THINGS_IN_HAND`
-/// (`Variable.java:412`, `// value=64`): уровень без этой переменной
-/// всё равно даёт руку на 64 предмета.
-const DEFAULT_MAX_THINGS_IN_HAND: usize = 64;
-
-/// Zero is a real limit, not an omitted variable. Reject negative data.
-fn hand_max_from_level_var(level_var: Option<i32>) -> usize {
-    level_var.and_then(|value| usize::try_from(value).ok())
-        .unwrap_or(DEFAULT_MAX_THINGS_IN_HAND)
 }
 
 /// Порт конструктора `TerrainDeformer`: поле собирается из terrain тайлов и
@@ -379,6 +366,14 @@ fn cinematic_blocks_hand(widescreen: bool, anim: Option<&TriggerCameraAnim>) -> 
         | Some(TriggerCameraAnim::Pan { cinematic_fallback: true, .. }))
 }
 
+/// Java only opens the options menu on the HUD screen, not the cinematic
+/// screen. Still allow a menu already open to close with Escape.
+fn escape_can_toggle_pause(
+    options_visible: bool, widescreen: bool, anim: Option<&TriggerCameraAnim>,
+) -> bool {
+    options_visible || !cinematic_blocks_hand(widescreen, anim)
+}
+
 /// Finish an actual cinematic without consuming ordinary camera pans.
 fn skip_trigger_cinematic(
     animation: &mut Option<TriggerCameraAnim>,
@@ -463,6 +458,37 @@ struct PossessionView {
     pitch: f32,
     /// Покачивание головы и крен (`PossessionWalkCycle`).
     walk_cycle: PossessionWalkCycle,
+}
+
+/// PossessionCameraControl flies for two seconds; positions are linear and
+/// orientation takes the shortest quaternion arc.
+#[derive(Clone, Copy)]
+struct PossessionFlight {
+    from_eye: [f32; 3],
+    to_eye: [f32; 3],
+    from_rotation: crate::player_camera::Quat,
+    to_rotation: crate::player_camera::Quat,
+    elapsed: f32,
+}
+
+impl PossessionFlight {
+    fn new(from: &PlayerCamera, to: &PlayerCamera) -> Self {
+        Self {
+            from_eye: from.eye,
+            to_eye: to.eye,
+            from_rotation: crate::player_camera::Quat::from_axes(from.left, from.up, from.dir),
+            to_rotation: crate::player_camera::Quat::from_axes(to.left, to.up, to.dir),
+            elapsed: 0.0,
+        }
+    }
+
+    fn advance(&mut self, dt: f32, camera: &mut PlayerCamera) -> bool {
+        self.elapsed += dt.max(0.0);
+        let t = (self.elapsed * 0.5).min(1.0);
+        camera.eye = std::array::from_fn(|i| self.from_eye[i] + (self.to_eye[i] - self.from_eye[i]) * t);
+        [camera.left, camera.up, camera.dir] = self.from_rotation.slerp(self.to_rotation, t).axes();
+        t == 1.0
+    }
 }
 
 fn configured_key(progress: &crate::campaign::CampaignProgress, name: &str, fallback: KeyCode) -> KeyCode {
@@ -566,23 +592,20 @@ fn hand_after_drop<T>(object: T, dropped: bool) -> Option<T> {
     }
 }
 
-/// Предмет в руке хранителя: объект карты (`ObjectViewControl`) или
-/// существо (`CreatureViewControl`).
-#[derive(Debug, Clone)]
-enum HandItem {
-    Object(HandObject),
-    Creature(WorldCreatureId),
-}
-
 /// The visible object changes even when two consecutive held chickens
 /// share the same catalog art; stack depth keeps those clips independent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeldClip {
     Creature(WorldCreatureId),
-    Object { kind: u8, depth: usize },
+    Object { kind: u8, serial: u64 },
 }
 
-impl HandItem {
+trait HandItemView {
+    fn queue_icon<'a>(&self, world: &ok_game::World, kwd: &'a KwdFile) -> Option<&'a str>;
+    fn in_hand_cursor(&self) -> CursorKind;
+}
+
+impl HandItemView for HandItem {
     fn queue_icon<'a>(&self, world: &ok_game::World, kwd: &'a KwdFile) -> Option<&'a str> {
         let art = match self {
             Self::Creature(id) => {
@@ -639,21 +662,21 @@ fn hand_selection_visible(mode: InteractionKind, has_held: bool, taggable: bool,
 /// `PlayerHandControl.push`/`pop`. `KeeperHandState.updateHand` сортирует по
 /// `InHand.index` (`maxCount - count`), поэтому верхний в стеке и есть
 /// `queue.get(0)` у `getItem()`.
+#[cfg(test)]
 #[derive(Debug)]
 struct HandStack<T> {
     /// index 0 — следующий на сброс (верх стека).
     items: Vec<T>,
 }
 
+#[cfg(test)]
 impl<T> Default for HandStack<T> {
     fn default() -> Self {
         Self { items: Vec::new() }
     }
 }
 
-/// Рука хранителя.
-type Hand = HandStack<HandItem>;
-
+#[cfg(test)]
 impl<T> HandStack<T> {
     #[allow(dead_code)] // Часть контракта стека, как у коллекции.
     fn len(&self) -> usize {
@@ -707,17 +730,6 @@ impl<T> HandStack<T> {
     }
 }
 
-impl HandStack<HandItem> {
-    /// Убрать предметы, которых мир больше не считает ручными (существо
-    /// убито/снято другим кодом).
-    fn retain_in_hand(&mut self, world: &ok_game::World) {
-        self.items.retain(|item| match item {
-            HandItem::Creature(id) => world.creature_is_hand_carried(*id),
-            HandItem::Object(_) => true,
-        });
-    }
-}
-
 /// Сущность под курсором — порт `interactiveControl` из
 /// `PlayerInteractionState.updateInteractiveObjectOnCursor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -747,7 +759,7 @@ struct App {
     /// ЛКМ зажата на панели миникарты: drag-scroll камеры курсором
     /// (порт `MinimapPanelState.leftButtonDown`).
     minimap_drag: bool,
-    meshes: Option<MeshCache>,
+    meshes: Option<std::cell::RefCell<MeshCache>>,
     renderer: Option<d3d9::Renderer>,
     window: Option<Window>,
     /// Звук игры: `None`, если архив/устройство недоступны (игра без звука).
@@ -777,9 +789,6 @@ struct App {
     /// Pending-метки тумана (`FogOfWarController.markPendingTagged`): тайлы,
     /// которые должны выглядеть tagged до раскрытия их настоящего terrain.
     pending_tagged: PendingTaggedTiles,
-    /// Предметы, удерживаемые рукой хранителя (стек до
-    /// `MAX_NUMBER_OF_THINGS_IN_HAND`).
-    hand: Hand,
     /// Средняя кнопка мыши: вращение/наклон камеры (`PlayerCameraState`).
     middle_drag: bool,
     /// Одноразовая реакция руки (Slap/Drop*): тип и время старта.
@@ -808,11 +817,13 @@ struct App {
     cursor_light_in_scene: bool,
     /// Время анимаций (секунды от запуска) для Anim-мешей.
     anim_time: f32,
+    shot_subtick: f32,
     /// Порт `DungeonHeartConstruction` — видимость плага, шагов и арок.
-    heart_construction: DungeonHeartConstruction,
+    heart_visibility: HeartConstructionView,
     /// Симуляция эффектов (`Effects.kwd`/`EffectElements.kwd`): частицы
     /// рисуются в Dynamic-части сцены.
     effects: EffectSystem,
+    shot_trails: HashMap<u64, u64>,
     /// Поле деформации рельефа (`deform::Deformer`): вершины сцены и контур.
     deformer: Option<Deformer>,
     /// Кэш статического освещения динамических вершин (см. `StaticLightCache`).
@@ -854,6 +865,7 @@ struct App {
     /// Вселённое существо прошлого кадра (переходы вход/выход).
     possession_target: Option<WorldCreatureId>,
     possession_action: PossessionAction,
+    possession_flight: Option<PossessionFlight>,
     possession_keys: [KeyCode; 6],
     hud_hidden: bool,
     hand_voice_deadlines: HashMap<WorldCreatureId, Instant>,
@@ -1003,6 +1015,17 @@ fn static_prefix_len(part: ScenePart, total: usize) -> usize {
     }
 }
 
+
+/// A static mesh is not necessarily a static world object: crates get
+/// picked up, hauled and restacked independently of terrain invalidation.
+fn object_in_scene_part(part: ScenePart, catalog_flags: u32, dynamic: bool) -> bool {
+    let dynamic = dynamic || catalog_flags & object_flag::OBJECT_TYPE_CRATE != 0;
+    match part {
+        ScenePart::Static => !dynamic,
+        ScenePart::Dynamic => dynamic,
+        ScenePart::Full => true,
+    }
+}
 
 /// Какая часть сцены строится: статика кешируется, динамика — каждый кадр.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3195,6 +3218,112 @@ fn shot_visible(world: &ok_game::World, [x, _, z]: [f32; 3]) -> bool {
         .is_some_and(|(x, y)| world.is_visible(x, y))
 }
 
+fn shot_draw_position(shot: &ok_game::world::WorldShot, subtick: f32) -> [f32; 3] {
+    std::array::from_fn(|axis| shot.position[axis] + shot.velocity[axis] * subtick)
+}
+
+fn append_thunderbolt(
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
+    position: [f32; 3],
+    age: f32,
+    camera_eye: [f32; 3],
+) {
+    // Java LightningBoltMesh and LightningBoltControl: two axial ribbons
+    // around a wandering path, pointing up three tiles from the strike.
+    const SEGMENTS: usize = 12;
+    const HEIGHT: f32 = 3.0;
+    const JITTER: f32 = 0.2;
+    let step = (age * 20.0).floor().max(0.0) as u64;
+    let seed = u64::from(position[0].to_bits())
+        ^ u64::from(position[2].to_bits()).rotate_left(19)
+        ^ step.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut rng = crate::effects::Rng::new(seed);
+    let mut path = [0.0; SEGMENTS + 1];
+    for i in 1..=SEGMENTS {
+        path[i] = (path[i - 1] + rng.next_range(-0.6 * JITTER, 0.6 * JITTER))
+            .clamp(-JITTER, JITTER);
+    }
+    let intensity = rng.next_range(0.55, 1.0);
+    let (x, z) = (position[2] - camera_eye[2], camera_eye[0] - position[0]);
+    let horizontal = x.hypot(z);
+    let (x, z) = if horizontal > 1e-6 { (x / horizontal, z / horizontal) } else { (1.0, 0.0) };
+    let key = (String::new(), true, true, true, false, false, false, true, false, DeformKind::None, None);
+    let index = *index_by_key.entry(key).or_insert_with(|| {
+        groups.push(scene_group(None, true, true, true, false, true, false, DeformKind::None));
+        groups.len() - 1
+    });
+    for (width, rgba) in [(0.03, [0.9, 0.95, 1.0, 1.0]), (0.14, [0.45, 0.6, 1.0, 0.5])] {
+        let vertex = |point: usize, stripe: i32| {
+            let offset = path[point] + width * stripe as f32;
+            let fade = ((SEGMENTS - point) as f32 / 3.0).min(1.0);
+            // D3D's unlit additive path uses ONE+ONE. Bake the Java
+            // SRC_ALPHA multiplier into the diffuse RGB, including edges.
+            let weight = if stripe == 0 { rgba[3] * intensity * fade } else { 0.0 };
+            let rgb: [u8; 3] = std::array::from_fn(|i| (rgba[i] * weight * 255.0) as u8);
+            Vertex {
+                x: position[0] + x * offset,
+                y: position[1] + HEIGHT * point as f32 / SEGMENTS as f32,
+                z: position[2] + z * offset,
+                color: argb(rgb[0], rgb[1], rgb[2], 255),
+                u: 0.0, v: 0.0,
+            }
+        };
+        for point in 0..SEGMENTS {
+            for stripe in -1..=0 {
+                let (a, b) = (vertex(point, stripe), vertex(point, stripe + 1));
+                let (c, d) = (vertex(point + 1, stripe), vertex(point + 1, stripe + 1));
+                groups[index].vertices.extend([a, b, d, a, d, c]);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_shot_art(
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
+    resource: &ArtResource,
+    position: [f32; 3],
+    rotation: f32,
+    age: f32,
+    textures: Option<&TextureCache>,
+    meshes: Option<&mut MeshCache>,
+    camera_eye: [f32; 3],
+) {
+    use ok_assets::kwd::art::ArtResourceType;
+    match resource.data {
+        ArtResourceData::Mesh { .. } | ArtResourceData::AnimatingMesh { .. } => {
+            let Some(cache) = meshes else { return };
+            let presented = trap_mesh_frame(resource, f64::from(age), false)
+                .and_then(|frame| cache.get_frame(&resource.name, frame));
+            let Some(mesh) = presented.as_ref().or_else(|| cache.get(&resource.name)) else { return };
+            append_mesh(groups, index_by_key, mesh, rotation, position, 0xFFFF_FFFF,
+                textures, false, DeformKind::None, TextureVariant::Default,
+                AnimatedTexture::new(resource, age));
+        }
+        ArtResourceData::Sprite { width, height, frames } => {
+            let Some(cache) = textures else { return };
+            let split = effect_frames(cache, &resource.name, resource.flags & art_resource_flag::ANIMATING_TEXTURE != 0);
+            if split.is_empty() { return; }
+            let (tex, u) = if split.len() > 1 || split[0] != resource.name {
+                (&split[effect_animation_frame(split.len(), age, 0, true)], [0.0, 1.0])
+            } else {
+                let count = frames.max(1) as usize;
+                let index = effect_animation_frame(count, age, 0, true);
+                (&split[0], [index as f32 / count as f32, (index + 1) as f32 / count as f32])
+            };
+            append_sprite_quad(groups, index_by_key, position, [width, height], 0xFFFF_FFFF,
+                tex, resource.r#type == Some(ArtResourceType::AdditiveAlpha),
+                billboard_axes(position, camera_eye), u);
+        }
+        ArtResourceData::ProceduralMesh { id: 2, .. } => {
+            append_thunderbolt(groups, index_by_key, position, age, camera_eye);
+        }
+        _ => {}
+    }
+}
+
 /// Квад-билборд `width x height` (в тайлах) с центром в `center`,
 /// развёрнутый к камере: так Java рисует спрайт выстрела
 /// (`ShotLoader.createSprite` + `BillboardControl`, размер из записи).
@@ -3642,6 +3771,7 @@ fn append_effect_models(
     effects: &EffectSystem,
     textures: Option<&TextureCache>,
     mut meshes: Option<&mut MeshCache>,
+    camera_eye: [f32; 3],
 ) {
     for model in effects.active_models() {
         let Some(resource) = model.definition.art_resource.as_ref().filter(|r| !r.is_null()) else {
@@ -3663,7 +3793,8 @@ fn append_effect_models(
                         };
                         (Some(frame), model.scale)
                     }
-                    ArtResourceData::Mesh { scale, .. } => (None, model.scale * scale),
+                    // EffectControl.setSpatial overrides the direct mesh scale.
+                    ArtResourceData::Mesh { .. } => (None, model.scale),
                     _ => (None, model.scale),
                 };
                 let animated = frame.and_then(|frame| cache.get_frame(&resource.name, frame));
@@ -3697,6 +3828,11 @@ fn append_effect_models(
                     ([cos, 0.0, -sin], up), [0.0, 1.0],
                 );
             }
+            Some(ArtResourceType::ProceduralMesh)
+                if matches!(resource.data, ArtResourceData::ProceduralMesh { id: 2, .. }) =>
+            {
+                append_thunderbolt(groups, index_by_key, model.position, model.age, camera_eye);
+            }
             _ => {}
         }
     }
@@ -3717,7 +3853,7 @@ fn append_effect_particles(
     mut meshes: Option<&mut MeshCache>,
     camera_eye: [f32; 3],
 ) {
-    append_effect_models(groups, index_by_key, effects, textures, meshes.as_deref_mut());
+    append_effect_models(groups, index_by_key, effects, textures, meshes.as_deref_mut(), camera_eye);
     let mut sprites = HashMap::new();
     for particle in effects.render_data() {
         if particle.size <= 0.0 {
@@ -3725,16 +3861,12 @@ fn append_effect_particles(
         }
         // Меш-частица: геометрия из Meshes.WAD, а не квад.
         if particle.mesh {
-            let Some(element) = effects.catalog().element(particle.element_id) else {
-                continue;
-            };
-            let Some(resource) = element.art_resource.as_ref() else {
-                continue;
-            };
-            if resource.name.is_empty() {
-                continue;
-            }
-            let Some(mesh) = meshes.as_deref_mut().and_then(|cache| cache.get(&resource.name)) else {
+            let name = particle.mesh_override.as_deref().or_else(|| {
+                effects.catalog().element(particle.element_id)?
+                    .art_resource.as_ref().map(|r| r.name.as_str())
+            });
+            let Some(name) = name.filter(|name| !name.is_empty()) else { continue };
+            let Some(mesh) = meshes.as_deref_mut().and_then(|cache| cache.get(name)) else {
                 continue;
             };
             append_effect_mesh(
@@ -4040,7 +4172,8 @@ fn build_scene(
     textures: Option<&TextureCache>,
     mut meshes: Option<&mut MeshCache>,
     anim_time: f32,
-    heart_construction: &DungeonHeartConstruction,
+    shot_subtick: f32,
+    heart_construction: &HeartConstructionView,
     camera_eye: [f32; 3],
     ambient: &AmbientGrid,
     // Свет, запекаемый в статику (статические источники + снимок
@@ -4485,7 +4618,10 @@ fn build_scene(
 
     // Объекты карты: порт `PlayerEntityViewState.ObjectModelContainer` +
     // `ObjectViewControl` (модель — ресурс из текущего ObjectViewState).
-    let mut has_animations = false;
+    let mut has_animations = build_dynamic && (
+        !world.shots().is_empty() || !world.shot_visuals().is_empty()
+            || effects.effect_count() > 0 || effects.particle_count() > 0
+    );
 
     // Поверхности воды/лавы: порт `refreshWaterAndLavaSurfaces` ->
     // `Water.createMesh`. Вода прозрачная, лава — непрозрачная.
@@ -4673,17 +4809,11 @@ fn build_scene(
                     }
                     continue;
                 }
-                let Some(resource) = objects
-                    .get(&object.object_id)
-                    .and_then(|definition| {
-                        object
-                            .additional_mesh
-                            .and_then(|index| definition.additional_resources.get(usize::from(index)))
-                            .or(definition.mesh_resource.as_ref())
-                    })
-                else {
-                    continue;
-                };
+                let Some(definition) = objects.get(&object.object_id) else { continue };
+                let Some(resource) = object.additional_mesh
+                    .and_then(|index| definition.additional_resources.get(usize::from(index)))
+                    .or(definition.mesh_resource.as_ref())
+                else { continue };
                 if resource.name.is_empty() {
                     continue;
                 }
@@ -4714,8 +4844,9 @@ fn build_scene(
                 let is_dynamic = banner_time.is_some() || is_animated
                     || texture_animation.is_some()
                     || object.library_item.is_some()
-                    || object.loose_gold.is_some();
-                if (is_dynamic && !build_dynamic) || (!is_dynamic && !build_static) {
+                    || object.loose_gold.is_some()
+                    || world.has_crate_component(object_id);
+                if !object_in_scene_part(part, definition.flags, is_dynamic) {
                     continue;
                 }
                 let mut frame_mesh = None;
@@ -4952,73 +5083,30 @@ fn build_scene(
         }
     }
 
-    // Выстрелы (ShotLoader): летящий снаряд рисуется мешем или спрайтом
-    // на своей позиции. Только динамика: они живут такт.
-    if build_dynamic {
-        if let Some(shots) = kwd.shots.as_ref() {
-            for shot in world.shots() {
-                if !shot_visible(world, shot.position) {
-                    continue;
-                }
-                let Some(definition) = shots.get(&shot.shot_id) else {
-                    continue;
-                };
-                let Some(resource) = definition.mesh_resource.as_ref() else {
-                    continue;
-                };
-                if resource.name.is_empty() {
-                    continue;
-                }
-                match &resource.data {
-                    // Меши выстрела берутся из Meshes.WAD.
-                    ok_assets::kwd::art::ArtResourceData::Mesh { .. }
-                    | ok_assets::kwd::art::ArtResourceData::AnimatingMesh { .. } => {
-                        let Some(meshes) = meshes.as_deref_mut() else {
-                            continue;
-                        };
-                        let Some(mesh) = meshes.get(&resource.name) else {
-                            continue;
-                        };
-                        append_mesh(
-                            &mut groups,
-                            &mut index_by_key,
-                            mesh,
-                            shot.rotation,
-                            shot.position,
-                            argb(255, 255, 255, 255),
-                            textures,
-                            false,
-                            DeformKind::None,
-                            TextureVariant::Default,
-                            None,
-                        );
-                    }
-                    // Спрайт — картинка к камере, размер из записи.
-                    ok_assets::kwd::art::ArtResourceData::Sprite { width, height, .. } => {
-                        let Some(tex) = textures
-                            .filter(|cache| cache.has(&resource.name))
-                            .map(|_| resource.name.clone())
-                        else {
-                            continue;
-                        };
-                        append_sprite_quad(
-                            &mut groups,
-                            &mut index_by_key,
-                            shot.position,
-                            [*width, *height],
-                            argb(255, 255, 255, 255),
-                            &tex,
-                            resource.r#type == Some(ok_assets::kwd::art::ArtResourceType::AdditiveAlpha),
-                            billboard_axes(shot.position, camera_eye),
-                            [0.0, 1.0],
-                        );
-                    }
-                    _ => {}
-                }
+    // Keep the authoritative tile for fog, but move the visible model along
+    // its velocity between world ticks, as Java ShotFlightControl does.
+    if let (true, Some(shots)) = (build_dynamic, kwd.shots.as_ref()) {
+        let time = world.game_time() + f64::from(shot_subtick) / f64::from(world.logic_ticks_per_second());
+        for shot in world.shots() {
+            if !shot_visible(world, shot.position) {
+                continue;
             }
+            let Some(resource) = shots.get(&shot.shot_id).and_then(|s| s.mesh_resource.as_ref()) else { continue };
+            append_shot_art(&mut groups, &mut index_by_key, resource,
+                shot_draw_position(shot, shot_subtick), shot.rotation,
+                (time - shot.rendered_since).max(0.0) as f32,
+                textures, meshes.as_deref_mut(), camera_eye);
+        }
+        for shot in world.shot_visuals() {
+            if !shot_visible(world, shot.position) {
+                continue;
+            }
+            let Some(resource) = shots.get(&shot.shot_id).and_then(|s| s.mesh_resource.as_ref()) else { continue };
+            append_shot_art(&mut groups, &mut index_by_key, resource, shot.position,
+                0.0, (time - shot.rendered_since).max(0.0) as f32,
+                textures, meshes.as_deref_mut(), camera_eye);
         }
     }
-
     if build_dynamic {
         if let Some(meshes) = meshes.as_deref_mut() {
             // Вселённое локальным хранителем существо скрыто из вида
@@ -5385,9 +5473,7 @@ pub(crate) fn build_frontend_scene(
     let deformer = build_deformer(world, kwd);
     let creature_views = CreatureViews::default();
     let effects = EffectSystem::new(EffectCatalog::from_kwd(kwd));
-    // Нейтральный `DungeonHeartConstruction` без плагов: шаги и арки не
-    // показываются.
-    let heart_construction = DungeonHeartConstruction::new(0.0, 1, 0, Vec::new());
+    let heart_construction = HeartConstructionView::default();
     let torches = torch::TorchLayout::new(torch::build(world, kwd), |p| deformer.deform(p));
     let mut scene = build_scene(
         world,
@@ -5395,6 +5481,7 @@ pub(crate) fn build_frontend_scene(
         &pending_tagged,
         textures,
         Some(&mut *meshes),
+        0.0,
         0.0,
         &heart_construction,
         camera_eye,
@@ -6041,6 +6128,12 @@ impl App {
 
     /// `pauseMenu()` при открытии: пауза и главная страница меню.
     fn open_pause_menu(&mut self) {
+        // Java disables AmbienceState here. Stop its own layer handles,
+        // including pending starts, without pausing music or UI audio.
+        if let (Some(audio), Some(mut ambience)) = (self.audio.as_ref(), self.ambience.take()) {
+            ambience.stop(audio);
+        }
+        self.ambience_scan = None;
         self.hud_state.options_visible = true;
         self.pause_menu = PauseMenu::main();
     }
@@ -6592,6 +6685,7 @@ impl App {
             crate::hud_assets::PossessionHud {
                 creature: definition,
                 focus: self.possession_action.focus_id(),
+                reveal_filter: self.possession_flight.is_none(),
                 health_fraction: creature.health.map_or(0.0, |health| {
                     health.current as f32 / health.maximum.max(1) as f32
                 }),
@@ -6960,10 +7054,7 @@ impl App {
             // `cancelCallToArms()`: знамя опускается, если оно поднято и
             // волна уже началась (`ObjectsController.cancelCallToArms`).
             HudAction::CallToArms => {
-                let now = self.world.as_ref().map_or(0.0, |world| world.game_time());
-                if let Some(world) = &mut self.world {
-                    world.cancel_call_to_arms(&self.kwd, LOCAL_PLAYER, now);
-                }
+                self.queue_world_input(PlayerWorldAction::CancelCallToArms { player: LOCAL_PLAYER });
             }
             // `mapbf-03` (`resizeMap()`): левый клик — зум внутрь; растровый
             // throttle пересоберёт кадр на следующем `update`.
@@ -7134,22 +7225,9 @@ impl App {
     /// из сокровищниц забирается не больше `amount` и не больше
     /// `MAX_GOLD_PILE_OUTSIDE_TREASURY`, куча кладётся в руку.
     fn grab_gold(&mut self, amount: i32) {
-        if self.hand_is_full() {
-            return;
+        if !self.hand_is_full() {
+            self.queue_hand_input(HandInput::GrabGold(amount));
         }
-        let Some(world) = self.world.as_mut() else { return };
-        let max_gold = world.level_variable(MiscType::MaxGoldPileOutsideTreasury.value());
-        let real_amount = amount.min(max_gold);
-        let left = world.substract_gold(real_amount, LOCAL_PLAYER);
-        let taken = real_amount - left;
-        if taken <= 0 {
-            return;
-        }
-        // `objectsController.addLooseGold(0, 0, realAmount, maxGold)`:
-        // куча золота на тайле (0, 0), нейтральная, затем в руку.
-        let pile = world.hand_gold_object(taken, max_gold);
-        let max = self.hand_max();
-        self.hand.push(HandItem::Object(pile.into()), max);
     }
 
     /// Команды открытой полной карты: растр и оверлей из мира.
@@ -7438,14 +7516,13 @@ impl App {
         );
     }
 
-    /// Порт `SoundState.startLevelBackground` и `AmbienceDriver`: фон уровня
-    /// (`AMBIENCE` 0x155) и трек уровня из `MUSIC_TRACKS`, если он есть.
+    /// `SoundState.startLevelBackground` starts only music. The ambient
+    /// event belongs to `AmbienceDriver`, which owns and stops its voices.
     fn start_level_audio(&mut self) {
         let Some(audio) = &self.audio else { return };
         // `Main.applySoundSettings`: громкости настроек игры (дефолты Java).
         audio.set_volumes(self.settings_volumes);
         self.update_audio_listener();
-        audio.play("AMBIENCE", AMBIENCE_EVENT, None);
         // `SoundState.startLevelBackground`: MusicLevel начинается с SILENT,
         // поэтому интенсивность 0; без события остаётся только ambient.
         let track = self.kwd.level.as_ref().map_or(0, |level| level.soundtrack);
@@ -7471,7 +7548,7 @@ impl App {
     fn rebuild_scene(&mut self) {
         self.refresh_hud_items();
         if let Some(world) = &self.world {
-            let phase = self.heart_construction.visibility_phase();
+            let phase = self.heart_visibility.visibility_phase();
             // Статика строится один раз (и при смене фазы сердца), динамика —
             // каждый кадр: сердце анимировано, пламя — billboard.
             let static_rebuilt = self.static_scene.flashes.is_none() || self.scene.is_none() || self.static_phase != phase;
@@ -7499,9 +7576,10 @@ impl App {
                     &self.kwd,
                     &self.pending_tagged,
                     self.textures.as_ref(),
-                    self.meshes.as_mut(),
+                    self.meshes.as_mut().map(std::cell::RefCell::get_mut),
                     self.anim_time,
-                    &self.heart_construction,
+                    self.shot_subtick,
+                    &self.heart_visibility,
                     self.camera.eye,
                     &self.ambient,
                     &self.baked_lights,
@@ -7569,9 +7647,10 @@ impl App {
                 &self.kwd,
                 &self.pending_tagged,
                 self.textures.as_ref(),
-                self.meshes.as_mut(),
+                self.meshes.as_mut().map(std::cell::RefCell::get_mut),
                 self.anim_time,
-                &self.heart_construction,
+                self.shot_subtick,
+                &self.heart_visibility,
                 self.camera.eye,
                 &self.ambient,
                 &self.baked_lights,
@@ -8212,26 +8291,51 @@ impl App {
             .as_ref()
             .and_then(possessed_creature);
         let Some(id) = current else {
-            if self.possession_target.is_some() {
-                // Выход: Java `PossessionInteractionState.setEnabled(false)`
-                // — `PlayerCamera.initialize()` + взгляд на существо.
-                self.possession_target = None;
+            if let Some(previous) = self.possession_target.take() {
                 self.possession_view = None;
                 self.possession_action = PossessionAction::default();
                 self.cancel_tool_selection();
-                self.camera.initialize();
-                self.camera.set_look_at(self.possession_last_position);
+                let mut target = self.camera.clone();
+                target.initialize();
+                target.set_look_at(self.possession_last_position);
+                if let Some(creature) = self.world.as_ref().and_then(|world| world.creature(previous)) {
+                    let mut source = self.camera.clone();
+                    source.eye = creature.position();
+                    let (left, up, dir) = possession_axes(creature.pose.rotation, 0.0);
+                    source.left = left;
+                    source.up = up;
+                    source.dir = dir;
+                    self.possession_flight = Some(PossessionFlight::new(&source, &target));
+                } else {
+                    self.possession_flight = None;
+                    self.set_ceiling_visible(false);
+                }
+                self.camera = target;
+            }
+            if let Some(flight) = &mut self.possession_flight {
+                if !flight.advance(dt, &mut self.camera) {
+                    return true;
+                }
+                self.possession_flight = None;
                 self.set_ceiling_visible(false);
             }
             return false;
         };
         if self.possession_target != Some(id) {
-            // Вход (Java сначала летит в существо `PossessionCameraControl`;
-            // здесь вход мгновенный). Yaw — от текущего поворота существа.
             self.possession_target = Some(id);
             self.possession_action = PossessionAction::default();
             let creature = self.world.as_ref().and_then(|world| world.creature(id));
             let yaw = creature.map_or(0.0, |creature| creature.pose.rotation);
+            self.possession_flight = creature.map(|creature| {
+                let mut subject = self.camera.clone();
+                subject.eye = creature.position();
+                let (left, up, dir) = possession_axes(yaw, 0.0);
+                subject.left = left;
+                subject.up = up;
+                subject.dir = dir;
+                self.possession_last_position = [subject.eye[0], subject.eye[2]];
+                PossessionFlight::new(&self.camera, &subject)
+            });
             let walk_cycle = creature
                 .and_then(|creature| {
                     self.kwd
@@ -8258,6 +8362,15 @@ impl App {
             });
             self.trigger_camera = None;
             self.widescreen = false;
+            if self.possession_flight.is_none() {
+                self.set_ceiling_visible(true);
+            }
+        }
+        if let Some(flight) = &mut self.possession_flight {
+            if !flight.advance(dt, &mut self.camera) {
+                return true;
+            }
+            self.possession_flight = None;
             self.set_ceiling_visible(true);
         }
         let Some(view) = self.possession_view else {
@@ -8512,7 +8625,7 @@ impl ApplicationHandler for App {
                     }
                 }
                 match MeshCache::open(&self.dk2_root.join("Data").join("Meshes.WAD")) {
-                    Ok(m) => self.meshes = Some(m),
+                    Ok(m) => self.meshes = Some(std::cell::RefCell::new(m)),
                     Err(e) => log::warn!("MeshCache недоступен: {e}"),
                 }
                 write_load_progress(progress_path.as_deref(), 40);
@@ -8547,39 +8660,6 @@ impl ApplicationHandler for App {
                         LOCAL_PLAYER,
                     ));
                     self.creature_views.observe(world, &self.kwd);
-                    // Порт `DungeonHeartConstruction(...)`: задержка берётся из
-                    // переменной уровня
-                    // `TIME_BEFORE_DUNGEON_HEART_CONSTRUCTION_BEGINS`,
-                    // эффект разлёта плага — из `miscEffectId` объекта 96,
-                    // а плаги и их позиции — из объектов мира (как
-                    // `EntityData.findEntities` в Java).
-                    let delay = world.level_variable(
-                        ok_assets::kwd::variables::MiscType::TimeBeforeDungeonHeartConstructionBegins
-                            .value(),
-                    ) as f32;
-                    let plug_effect_id = self
-                        .kwd
-                        .objects
-                        .as_ref()
-                        .and_then(|objects| objects.get(&OBJECT_PLUG_ID))
-                        .map(|object| object.misc_effect_id)
-                        .unwrap_or(0);
-                    let heart_plugs: Vec<HeartPlug> = world
-                        .objects()
-                        .filter(|(_, object)| object.object_id == OBJECT_PLUG_ID)
-                        .map(|(id, object)| HeartPlug {
-                            // Java ставит эффекты на пол в центре сердца.
-                            position: [object.position[0], FLOOR_HEIGHT, object.position[2]],
-                            owner_id: object.owner_id,
-                            object: id,
-                        })
-                        .collect();
-                    self.heart_construction = DungeonHeartConstruction::new(
-                        delay,
-                        world.logic_ticks_per_second(),
-                        plug_effect_id,
-                        heart_plugs,
-                    );
                     // Порт PlayerCameraState.initialize:
                     // new PlayerCamera(cam, GAME) -> setLimit -> loadCameraStartLocation.
                     // Java `PlayerCamera` бросает RuntimeException("Very bad")
@@ -8784,7 +8864,12 @@ impl ApplicationHandler for App {
                         // не закрывает приложение (`Main.java:428`).
                         // Меню паузы открыто/закрыто той же клавишей
                         // (`PlayerState.onPauseKey` -> `screen.pauseMenu()`).
-                        PhysicalKey::Code(KeyCode::Escape) if !event.repeat => {
+                        PhysicalKey::Code(KeyCode::Escape)
+                            if !event.repeat && escape_can_toggle_pause(
+                                self.hud_state.options_visible, self.widescreen,
+                                self.trigger_camera.as_ref(),
+                            ) =>
+                        {
                             if self.hud_state.options_visible {
                                 self.resume_from_pause_menu();
                             } else {
@@ -8868,6 +8953,10 @@ impl ApplicationHandler for App {
                 // `camera.rotate(-value, true)` на CAMERA_VIEW_RIGHT),
                 // вверх — вверх; pitch ограничен `dir.y` ±0.8.
                 if self.possession_view.is_some() {
+                    if self.possession_flight.is_some() {
+                        self.cursor = Some(position);
+                        return;
+                    }
                     if let (Some(previous), Some(view)) =
                         (self.cursor, self.possession_view.as_mut())
                     {
@@ -8937,6 +9026,9 @@ impl ApplicationHandler for App {
             }
             // Do not deliver invisible hand clicks to the dungeon or the hidden HUD.
             // End-of-game controls keep their own priority. Space is handled in KeyInput.
+            WindowEvent::MouseInput { .. } if self.end_game.is_none()
+                && self.possession_flight.is_some() && self.possession_view.is_none()
+                && !self.hud_state.options_visible => {}
             WindowEvent::MouseInput { .. } if self.end_game.is_none()
                 && cinematic_blocks_hand(self.widescreen, self.trigger_camera.as_ref()) => {}
             WindowEvent::MouseInput {
@@ -9335,74 +9427,140 @@ impl App {
             }
         };
 
+        // Broad phase: only prepare animated mesh poses close to the
+        // ray. Reject hits in the empty portions of those broad boxes.
+        let mut mesh_cache = self.meshes.as_ref().map(|cache| cache.borrow_mut());
+        let bound = |p: [f32; 3], r: f32, height: f32| {
+            ray_aabb(origin, direction,
+                [p[0] - r, p[1] - 0.25, p[2] - r],
+                [p[0] + r, p[1] + height, p[2] + r])
+        };
+        let mesh_hit = |mesh: &MeshData, p: [f32; 3], angle| {
+            mesh.ray_hit(origin, direction, p, angle)
+        };
         for (id, creature) in world.visible_creatures() {
-            // Существа в руке/убитые/падающие не находятся на карте.
             if creature.hand_carried() || creature.is_falling() {
                 continue;
             }
-            let base = creature.position();
-            let height = creature.height.max(0.5);
-            let half = 0.4;
-            let min = [base[0] - half, base[1], base[2] - half];
-            let max = [base[0] + half, base[1] + height, base[2] + half];
-            if let Some(t) = ray_aabb(origin, direction, min, max) {
-                consider(t, HoverTarget::Creature(id));
-            }
+            let p = creature.position();
+            let Some(box_hit) = bound(p, 1.8, creature.height.max(0.5) + 1.2) else { continue };
+            let hit = if let Some(meshes) = mesh_cache.as_deref_mut() {
+                self.creature_views.mesh(id, creature, &self.kwd, meshes)
+                    .as_ref().and_then(|mesh| mesh_hit(mesh, p, creature.pose.rotation))
+            } else {
+                Some(box_hit)
+            };
+            if let Some(hit) = hit { consider(hit, HoverTarget::Creature(id)); }
         }
 
-        for (id, object) in world.visible_objects() {
-            let center = object.position;
-            let half = 0.5;
-            let min = [center[0] - half, center[1], center[2] - half];
-            let max = [center[0] + half, center[1] + 1.0, center[2] + half];
-            if let Some(t) = ray_aabb(origin, direction, min, max) {
-                consider(t, HoverTarget::Object(id));
+        if let Some(definitions) = &self.kwd.objects {
+            for (id, object) in world.visible_objects() {
+                if !self.heart_visibility.object_visible(object.object_id) { continue; }
+                let p = object.position;
+                let Some(box_hit) = bound(p, 2.5, 3.5) else { continue };
+                let hit = if let Some(meshes) = mesh_cache.as_deref_mut() {
+                    let Some(resource) = definitions.get(&object.object_id).and_then(|definition| {
+                        object.additional_mesh.and_then(|i| definition.additional_resources.get(usize::from(i)))
+                            .or(definition.mesh_resource.as_ref())
+                    }) else { continue };
+                    let rotation = if object.object_id == ok_game::world::OBJECT_TORTURE_WHEEL_ID && p[1] > FLOOR_HEIGHT {
+                        ok_game::movement::position_tile([p[0], p[2]]).map_or(object.rotation, |tile| {
+                            ok_game::world::torture_wheel_angle(tile, world.logic_time(), f32::from(world.logic_ticks_per_second()))
+                        })
+                    } else {
+                        object.rotation
+                    };
+                    let frame_mesh = match resource.data {
+                        ArtResourceData::AnimatingMesh { frames, fps, .. }
+                            if frames > 0 && fps > 0
+                                && !matches!(object.object_id, OBJECT_PRISON_DOOR_ID | OBJECT_PRISON_DOORBAR_ID) =>
+                        {
+                            let frame = self.anim_time * fps as f32;
+                            let frame = if resource.flags & art_resource_flag::DOESNT_LOOP != 0 {
+                                frame.min((frames - 1) as f32)
+                            } else { frame };
+                            meshes.get_frame(&resource.name, frame)
+                        }
+                        _ => None,
+                    };
+                    frame_mesh.as_ref().or_else(|| meshes.get(&resource.name))
+                        .and_then(|mesh| mesh_hit(mesh, p, rotation))
+                } else {
+                    Some(box_hit)
+                };
+                if let Some(hit) = hit { consider(hit, HoverTarget::Object(id)); }
             }
-        }
-
-        if let Some(definition) = self.kwd.objects.as_ref().and_then(|objects| objects.get(&STORED_GOLD_OBJECT_ID)) {
-            for pile in stored_gold_visuals(world, definition) {
-                let [x, y, z] = pile.position;
-                // The stored pile occupies its slab like a dropped object.
-                let min = [x - 0.5, y, z - 0.5];
-                let max = [x + 0.5, y + 0.7, z + 0.5];
-                if let Some(t) = ray_aabb(origin, direction, min, max) {
-                    consider(t, HoverTarget::StoredGold { room: pile.room_index, tile: pile.tile });
+            if let Some(definition) = definitions.get(&STORED_GOLD_OBJECT_ID) {
+                for pile in stored_gold_visuals(world, definition) {
+                    let p = pile.position;
+                    let Some(box_hit) = bound(p, 0.75, 1.0) else { continue };
+                    let hit = if let Some(meshes) = mesh_cache.as_deref_mut() {
+                        meshes.get(&pile.resource.name).and_then(|mesh| mesh_hit(mesh, p, pile.rotation))
+                    } else { Some(box_hit) };
+                    if let Some(hit) = hit {
+                        consider(hit, HoverTarget::StoredGold { room: pile.room_index, tile: pile.tile });
+                    }
                 }
             }
         }
 
-        for door in world.doors() {
-            let (x, y) = door.point;
-            // В тумане сущность не наводится: её spatial не попадает в
-            // вид игрока (`PlayerEntityViewState`).
-            if !world.is_visible(x, y) {
-                continue;
-            }
-            let Some(id) = world
-                .doors_at(door.point)
-                .find_map(|(id, candidate)| std::ptr::eq(candidate, door).then_some(id))
-            else {
-                continue;
-            };
-            let min = [f32::from(x) - 0.5, FLOOR_HEIGHT, f32::from(y) - 0.5];
-            let max = [f32::from(x) + 0.5, TOP_HEIGHT, f32::from(y) + 0.5];
-            if let Some(t) = ray_aabb(origin, direction, min, max) {
-                consider(t, HoverTarget::Door(id));
+        if let Some(definitions) = &self.kwd.doors {
+            for (id, view) in world.door_views() {
+                let Some(door) = world.door(id) else { continue };
+                let (x, y) = door.point;
+                if !world.is_visible(x, y) { continue; }
+                let p = [f32::from(x), FLOOR_HEIGHT, f32::from(y)];
+                let Some(box_hit) = bound(p, 1.25, TOP_HEIGHT + 0.5) else { continue };
+                let hit = if let Some(meshes) = mesh_cache.as_deref_mut() {
+                    let Some(definition) = definitions.get(&door.door_id) else { continue };
+                    let barricade = definition.flags & door_flag::IS_BARRICADE != 0;
+                    let resource = if barricade { definition.mesh.as_ref() }
+                        else if view.open { definition.open_resource.as_ref().or(definition.close_resource.as_ref()) }
+                        else { definition.close_resource.as_ref().or(definition.open_resource.as_ref()) };
+                    let Some(resource) = resource else { continue };
+                    let frame_mesh = match resource.data {
+                        ArtResourceData::AnimatingMesh { frames, fps, .. } if !barricade && frames > 0 && fps > 0 => {
+                            let last = (frames - 1) as f32;
+                            let duration = f64::from(frames) / f64::from(fps);
+                            let frame = view.animation_elapsed(world.logic_time()).filter(|&elapsed| elapsed < duration)
+                                .map_or(if view.open { last } else { 0.0 }, |elapsed| (elapsed as f32 * fps as f32).min(last));
+                            meshes.get_frame(&resource.name, frame)
+                        }
+                        _ => None,
+                    };
+                    let rotation = door.rotation();
+                    let panel_hit = frame_mesh.as_ref().or_else(|| meshes.get(&resource.name))
+                        .and_then(|mesh| mesh_hit(mesh, p, rotation));
+                    let lock_hit = if view.locked && !barricade && !view.blueprint {
+                        self.kwd.objects.as_ref().and_then(|objects| objects.get(&definition.key_object_id))
+                            .and_then(|object| object.mesh_resource.as_ref())
+                            .and_then(|resource| meshes.get(&resource.name))
+                            .and_then(|mesh| mesh_hit(mesh, p, rotation))
+                    } else { None };
+                    match (panel_hit, lock_hit) {
+                        (Some(panel), Some(lock)) => Some(panel.min(lock)),
+                        (panel, lock) => panel.or(lock),
+                    }
+                } else { Some(box_hit) };
+                if let Some(hit) = hit { consider(hit, HoverTarget::Door(id)); }
             }
         }
 
-        for (index, trap) in world.traps().iter().enumerate() {
-            let Some((x, y)) = trap.point else { continue };
-            if !trap.is_shown_to(LOCAL_PLAYER) || !world.is_visible(x, y) {
-                continue;
-            }
-            let center = [f32::from(x), FLOOR_HEIGHT + 0.15, f32::from(y)];
-            let half = [0.5, 0.15, 0.5];
-            let min = [center[0] - half[0], center[1] - half[1], center[2] - half[2]];
-            let max = [center[0] + half[0], center[1] + half[1], center[2] + half[2]];
-            if let Some(t) = ray_aabb(origin, direction, min, max) {
-                consider(t, HoverTarget::Trap(index));
+        if let Some(definitions) = &self.kwd.traps {
+            for (index, trap) in world.traps().iter().enumerate() {
+                let Some((x, y)) = trap.point else { continue };
+                if !trap.is_shown_to(LOCAL_PLAYER) || !world.is_visible(x, y) {
+                    continue;
+                }
+                let p = [f32::from(x), FLOOR_HEIGHT, f32::from(y)];
+                let Some(box_hit) = bound(p, 1.25, 2.0) else { continue };
+                let hit = if let Some(meshes) = mesh_cache.as_deref_mut() {
+                    let Some(resource) = definitions.get(&trap.trap_id).and_then(|d| d.mesh_resource.as_ref()) else { continue };
+                    let frame = trap_mesh_frame(resource, world.logic_time() - trap.built_at, trap.blueprint);
+                    let frame_mesh = frame.and_then(|frame| meshes.get_frame(&resource.name, frame));
+                    frame_mesh.as_ref().or_else(|| meshes.get(&resource.name)).and_then(|mesh| mesh_hit(mesh, p, 0.0))
+                } else { Some(box_hit) };
+                if let Some(hit) = hit { consider(hit, HoverTarget::Trap(index)); }
             }
         }
 
@@ -9515,46 +9673,42 @@ impl App {
 
     /// Максимум руки: `PlayerHandControl(maxQueueSize)`, где размер —
     /// `MiscType.MAX_NUMBER_OF_THINGS_IN_HAND` уровня.
-    fn hand_max(&self) -> usize {
-        let level_var = self.world.as_ref().and_then(|world| {
-            world.explicit_level_variable(MiscType::MaxNumberOfThingsInHand.value())
-        });
-        hand_max_from_level_var(level_var)
+    fn hand_entries(&self) -> &[HandEntry] {
+        self.simulation.as_ref().map_or(&[], |simulation| simulation.hand_entries(LOCAL_PLAYER))
+    }
+
+    fn hand_top(&self) -> Option<&HandItem> {
+        self.hand_entries().first().map(|entry| &entry.item)
     }
 
     fn hand_is_full(&self) -> bool {
-        self.hand.is_full(self.hand_max())
+        let limit = self.world.as_ref().and_then(|world| {
+            world.explicit_level_variable(MiscType::MaxNumberOfThingsInHand.value())
+        });
+        self.hand_entries().len() >= hand_capacity(limit)
     }
 
-    /// Поднять наведённый предмет/существо в руку — ровно наведённую
-    /// сущность по id (мир проверяет
-    /// `GameWorldController.canPickUpEntity`).
-    fn pickup_hovered(&mut self, target: HoverTarget) -> bool {
-        let max = self.hand_max();
-        let kwd = &self.kwd;
-        let Some(world) = &mut self.world else { return false };
-        let picked = self.hand.try_pick_with(max, || match target {
-            HoverTarget::Creature(id) => world.take_hand_creature_by_id(LOCAL_PLAYER, id)
-                .map(HandItem::Creature),
-            HoverTarget::Object(id) => {
-                // Interactable specials execute here rather than entering the hand.
-                if world.interact_object_by_id(kwd, LOCAL_PLAYER, id)
-                    != ObjectInteractOutcome::None
-                {
-                    return None;
-                }
-                world.take_hand_object_by_id(LOCAL_PLAYER, id).map(HandItem::Object)
-            }
-            HoverTarget::StoredGold { room, tile } => world.take_stored_gold_for_hand(LOCAL_PLAYER, room, tile)
-                .map(HandItem::Object),
-            HoverTarget::Door(_) | HoverTarget::Trap(_) => None,
-        });
-        if picked {
-            self.tagging = false;
-            self.static_scene.invalidate();
-            self.scene = None;
+    fn queue_world_input(&mut self, action: PlayerWorldAction) {
+        if let Some(simulation) = &mut self.simulation {
+            simulation.queue_player_action(action);
         }
-        picked
+    }
+
+    fn queue_hand_input(&mut self, input: HandInput) {
+        self.queue_world_input(PlayerWorldAction::Hand { player: LOCAL_PLAYER, input });
+    }
+
+    /// Snapshot the actual pointed identity. The world validates visibility,
+    /// ownership and hand capacity again when this command reaches its tick.
+    fn pickup_hovered(&mut self, target: HoverTarget) -> bool {
+        let target = match target {
+            HoverTarget::Creature(id) => PickTarget::Creature(id),
+            HoverTarget::Object(id) => PickTarget::Object(id),
+            HoverTarget::StoredGold { room, tile } => PickTarget::StoredGold { room, tile },
+            HoverTarget::Door(_) | HoverTarget::Trap(_) => return false,
+        };
+        self.queue_hand_input(HandInput::Pick(target));
+        true
     }
 
     /// Состояние под указателем: тайл, `isTaggable` и `interactiveControl`
@@ -9656,9 +9810,9 @@ impl App {
                     let door_id = u8::try_from(self.interaction_item).unwrap_or(0);
                     if let Some(point) = self.to_world_point_at_cursor() {
                         if self.placement_valid(InteractionTarget::Point(point)) {
-                            if let Some(world) = &mut self.world {
-                                world.place_door(&self.kwd, door_id, point, LOCAL_PLAYER);
-                            }
+                            self.queue_world_input(PlayerWorldAction::Door {
+                                player: LOCAL_PLAYER, id: door_id, tile: point,
+                            });
                         }
                     }
                     return;
@@ -9667,9 +9821,9 @@ impl App {
                     let trap_id = u8::try_from(self.interaction_item).unwrap_or(0);
                     if let Some(point) = self.to_world_point_at_cursor() {
                         if self.placement_valid(InteractionTarget::Point(point)) {
-                            if let Some(world) = &mut self.world {
-                                world.place_trap(&self.kwd, trap_id, point, LOCAL_PLAYER);
-                            }
+                            self.queue_world_input(PlayerWorldAction::Trap {
+                                player: LOCAL_PLAYER, id: trap_id, tile: point,
+                            });
                         }
                     }
                     return;
@@ -9704,7 +9858,7 @@ impl App {
                         }
                     }
                 }
-                if hand_selection_visible(self.interaction_kind, !self.hand.is_empty(), pointed.taggable, self.tag_drag.start().is_some()) {
+                if hand_selection_visible(self.interaction_kind, !self.hand_entries().is_empty(), pointed.taggable, self.tag_drag.start().is_some()) {
                     self.tag_mouse_button(state);
                 }
             }
@@ -9736,9 +9890,7 @@ impl App {
             .as_ref()
             .and_then(possessed_creature)
         {
-            if let Some(world) = &mut self.world {
-                world.end_possession(id);
-            }
+            self.queue_hand_input(HandInput::ExitPossession(id));
             self.cancel_tool_selection();
             return;
         }
@@ -9755,178 +9907,28 @@ impl App {
         if had_tool {
             return;
         }
-        if let Some(item) = self.hand.take_top() {
-            let restored = match item {
-                HandItem::Creature(id) => {
-                    if self.drop_hand_creature(id) {
-                        None
-                    } else {
-                        Some(HandItem::Creature(id))
-                    }
-                }
-                HandItem::Object(object) => {
-                    if self.drop_hand_object(&object) {
-                        None
-                    } else {
-                        Some(HandItem::Object(object))
-                    }
-                }
+        if let Some(serial) = self.hand_entries().first().map(|entry| entry.serial) {
+            let Some(pick) = self.pointed_pick() else { return };
+            let Some(tile) = self.world.as_ref().and_then(|world| map_point(world, pick.tile)) else { return };
+            let on = match self.hovered_entity() {
+                Some(HoverTarget::Creature(id)) => Some(id),
+                _ => None,
             };
-            if let Some(item) = restored {
-                self.hand.restore_top(item);
-            }
+            // Retain the same item and precise target even when input waits
+            // for the next tick. The authority pops only on successful drop.
+            self.queue_hand_input(HandInput::Drop { serial, tile, point: pick.position, on });
             return;
         }
 
-        // Java: `interactiveControl != null && interactiveControl.isSlappable`,
-        // иначе `isInteractable` -> `interact`. При `isTaggable`
-        // (включая неисследованный тайл) `interactiveControl` сброшен
-        // (`:399-402`).
         if !self.taggable_at_pointer() {
-            let target = self.hovered_entity();
-            // A slappable object can be removed by the command: capture its
-            // model position and effect before mutating the world.
-            let slap_visual = target.and_then(|target| self.slap_visual(target));
-            match target {
-                Some(HoverTarget::Creature(id)) => {
-                    if self
-                        .world
-                        .as_mut()
-                        .is_some_and(|world| world.slap_creature_by(id, LOCAL_PLAYER))
-                    {
-                        // Одноразовая анимация Slap.png (15 кадров).
-                        self.finish_slap(slap_visual);
-                        return;
-                    }
-                }
-                Some(HoverTarget::Object(id)) => {
-                    let kwd = self.kwd.clone();
-                    if self.world.as_mut().is_some_and(|world| {
-                        world.slap_object(&kwd, id, LOCAL_PLAYER)
-                    }) {
-                        self.finish_slap(slap_visual);
-                        return;
-                    }
-                }
-                Some(HoverTarget::Door(id)) => {
-                    // Пустая рука + дверь: `interact` переключает замок
-                    // (`toggle_door_lock` сам проверяет владельца и
-                    // чертёж); курсор не меняем.
-                    if self
-                        .world
-                        .as_mut()
-                        .is_some_and(|world| world.toggle_door_lock(id, LOCAL_PLAYER))
-                    {
-                        return;
-                    }
-                }
+            match self.hovered_entity() {
+                Some(HoverTarget::Creature(id)) => self.queue_hand_input(HandInput::Slap(SlapTarget::Creature(id))),
+                Some(HoverTarget::Object(id)) => self.queue_hand_input(HandInput::Slap(SlapTarget::Object(id))),
+                Some(HoverTarget::Door(id)) =>
+                    self.queue_world_input(PlayerWorldAction::ToggleDoor { player: LOCAL_PLAYER, id }),
                 _ => {}
             }
         }
-    }
-
-    /// Сброс существа. Возвращает `false`, если мир его не принял.
-    fn slap_visual(&self, target: HoverTarget) -> Option<(u16, [f32; 3], u8)> {
-        let world = self.world.as_ref()?;
-        let (effect, position, owner) = match target {
-            HoverTarget::Creature(id) => {
-                let creature = world.creature(id)?;
-                let definition = self.kwd.creatures.as_ref()?.get(&creature.creature_id)?;
-                (definition.slap_effect_id, creature.position(), creature.owner_id)
-            }
-            HoverTarget::Object(id) => {
-                let object = world.object(id)?;
-                let definition = self.kwd.objects.as_ref()?.get(&object.object_id)?;
-                (definition.slap_effect_id, object.position, object.owner_id)
-            }
-            _ => return None,
-        };
-        (effect != 0).then_some((effect, position, owner))
-    }
-
-    fn finish_slap(&mut self, visual: Option<(u16, [f32; 3], u8)>) {
-        self.reaction = Some((CursorKind::Slap, Instant::now()));
-        if let (Some(world), Some((effect, position, owner))) = (self.world.as_ref(), visual) {
-            self.effects.spawn_in(world, effect, position, i16::from(owner), false);
-        }
-    }
-
-    fn drop_hand_creature(&mut self, id: WorldCreatureId) -> bool {
-        let Some(pick) = self.pointed_pick() else {
-            return false;
-        };
-        let Some(point) = self
-            .world
-            .as_ref()
-            .and_then(|world| map_point(world, pick.tile))
-        else {
-            return false;
-        };
-        let Some(world) = &mut self.world else {
-            return false;
-        };
-        if !world.drop_hand_creature_with_catalog(&self.kwd, id, point, pick.position, LOCAL_PLAYER) {
-            return false;
-        }
-        log::debug!(
-            "drop creature {:?} at tile {:?}, actual position {:?}",
-            id,
-            point,
-            pick.position
-        );
-        self.static_scene.invalidate();
-        self.scene = None;
-        true
-    }
-
-    /// Сброс предмета. Возвращает `false`, если мир его не принял.
-    fn drop_hand_object(&mut self, object: &HandObject) -> bool {
-        // U8: точная точка попадания (см. `drop_hand_creature`).
-        let Some(pick) = self.pointed_pick() else {
-            return false;
-        };
-        let Some(point) = self
-            .world
-            .as_ref()
-            .and_then(|world| map_point(world, pick.tile))
-        else {
-            return false;
-        };
-        // Java `PlayerInteractionState:848-851`: реакция сброса запускается
-        // только если `entityViewControl.getDropCursor() != null`.
-        // `ObjectViewControl:247-252` возвращает `DROP_GOLD` только для
-        // `OBJECT_TYPE_GOLD`, для остальных — `super.getDropCursor()`, а
-        // `EntityViewControl:157-159` возвращает null. Поэтому для не-золота
-        // `DROP_THING` не проигрываем.
-        let is_gold = object.loose_gold.is_some();
-        let target = match self.hovered_entity() {
-            Some(HoverTarget::Creature(id)) => Some(id),
-            _ => None,
-        };
-        let Some(world) = &mut self.world else {
-            return false;
-        };
-        // D1: `drop` забирает предмет; на `false` мир его не принял.
-        // Клонируем, чтобы исходный предмет можно было вернуть в руку.
-        let dropped = world.drop_hand_object_at_position_for_player(
-            &self.kwd, object.clone(), point, pick.position, target, LOCAL_PLAYER,
-        );
-        if !dropped {
-            return false;
-        }
-        log::debug!(
-            "drop object {} at tile {:?}, actual position {:?}",
-            object.object_id,
-            point,
-            pick.position
-        );
-        // Java играет реакцию после успешного `drop` (848-851).
-        if is_gold {
-            self.reaction = Some((CursorKind::DropGold, Instant::now()));
-        }
-        self.static_scene.invalidate();
-        self.scene = None;
-        true
     }
 
     /// Проверка размещения для текущего режима (`RoomPlacementValidator`/
@@ -9960,27 +9962,7 @@ impl App {
             .and_then(|(x, y)| u16::try_from(x).ok().zip(u16::try_from(y).ok()))?;
         let world = self.world.as_ref()?;
         let target = match self.hovered_entity() {
-            Some(HoverTarget::Creature(id)) => world
-                .creature(id)
-                .map(|creature| ok_game::world::KeeperSpellTarget {
-                    creature: true,
-                    owner_id: Some(i16::from(creature.control_id())),
-                    chicken: creature.ai_state() == Some(ok_game::world::AiState::Chicken),
-                    horny: self
-                        .kwd
-                        .creatures
-                        .as_ref()
-                        .and_then(|defs| defs.get(&creature.creature_id))
-                        .is_some_and(|def| {
-                            def.has_flag(ok_assets::kwd::creatures::creature_flag::IS_HORNY)
-                        }),
-                    tile: ok_game::movement::position_tile([
-                        creature.position()[0],
-                        creature.position()[2],
-                    ]),
-                    creature_id: Some(id),
-                })
-                .unwrap_or(ok_game::world::KeeperSpellTarget::NONE),
+            Some(HoverTarget::Creature(id)) => world.keeper_spell_target(&self.kwd, id)?,
             _ => ok_game::world::KeeperSpellTarget::NONE,
         };
         Some((tile, target))
@@ -9992,25 +9974,15 @@ impl App {
         let spell_id = i16::try_from(self.interaction_item).unwrap_or(0);
         let Some(pick) = self.pointed_pick() else { return };
         let Some((tile, target)) = self.spell_cursor_target() else { return };
-        let position = pick.position;
-        if let Some(world) = &mut self.world {
-            // Same preflight as the icon, then the world validates the
-            // creature's actual tile independently before spending mana.
-            if !world.keeper_spell_cursor(&self.kwd, LOCAL_PLAYER, spell_id, tile, target)
-                .is_some_and(|info| info.castable)
-            {
-                return;
-            }
-            let now = world.game_time();
-            world.cast_keeper_spell_at_position(
-                &self.kwd,
-                LOCAL_PLAYER,
-                spell_id,
-                target,
-                position,
-                now,
-            );
+        let Some(world) = &self.world else { return };
+        if !world.keeper_spell_cursor(&self.kwd, LOCAL_PLAYER, spell_id, tile, target)
+            .is_some_and(|info| info.castable)
+        {
+            return;
         }
+        self.queue_world_input(PlayerWorldAction::Cast {
+            player: LOCAL_PLAYER, spell: spell_id, point: pick.position, target: target.creature_id,
+        });
     }
 
     /// Apply the release action; only an actual tag order creates fog tags.
@@ -10085,7 +10057,7 @@ impl App {
     /// режимы — по `interaction_modes`.
     fn selection_color(&self, point: Option<TileIndex>) -> SelectionColor {
         if matches!(self.interaction_kind, InteractionKind::None)
-            && self.hand.top().is_some()
+            && self.hand_top().is_some()
         {
             let target_ok = point.is_some_and(|point| self.drop_target_valid(point));
             return SelectionColor::from_valid(target_ok);
@@ -10117,7 +10089,7 @@ impl App {
         let Some((x, y)) = map_point(world, point) else {
             return false;
         };
-        match self.hand.top() {
+        match self.hand_top() {
             Some(HandItem::Creature(id)) => world.hand_creature_drop_valid(*id, (x, y), LOCAL_PLAYER),
             Some(HandItem::Object(object)) => world.hand_object_drop_valid(object, (x, y), LOCAL_PLAYER),
             None => false,
@@ -10243,33 +10215,8 @@ impl App {
         move_camera_axes(&mut self.camera, dx, dz);
     }
 
-    /// Порт `PlayerEntityViewState.showGeneratedEffect` для эффектов
-    /// `DungeonHeartConstruction`: эффект ставится на пол сердца, а
-    /// `CUBE_GEN`-эффекты (сырое значение 4) эмитятся всю свою жизнь.
-    fn spawn_heart_construction_effects(&mut self) {
-        // `entityData.removeEntity` в Java: плаг удаляется из мира, а не
-        // только скрывается из вида.
-        for object in self.heart_construction.take_removed_plugs() {
-            if let Some(world) = &mut self.world {
-                world.remove_world_object(&self.kwd, object);
-            }
-        }
-        for effect in self.heart_construction.take_effects() {
-            self.spawn_visible_effect(effect.effect_id, effect.position);
-        }
-    }
-
-    /// Общая постановка порождённого эффекта: Java
-    /// `showGeneratedEffect` не играет эффект в тумане войны, а
-    /// `CUBE_GEN`-эффекты (сырое значение 4) эмитятся всю свою жизнь.
-    /// `yaw` из `emitEffect` портал не несёт — `EffectSystem::spawn`
-    /// ориентацию не принимает (как у `HeartEffect`).
-    fn spawn_visible_effect(&mut self, effect_id: u16, position: [f32; 3]) {
-        self.spawn_visible_effect_id(effect_id, position);
-    }
-
-    /// Как [`App::spawn_visible_effect`], но возвращает id эффекта (для
-    /// поворота на `yaw` события).
+    /// Spawn a world effect only if its tile is visible; return its instance
+    /// ID to apply the event yaw.
     fn spawn_visible_effect_id(&mut self, effect_id: u16, position: [f32; 3]) -> Option<u64> {
         let visible = match (
             &self.world,
@@ -10334,6 +10281,43 @@ impl App {
         }
     }
 
+    fn update_shot_trails(&mut self) {
+        let (Some(world), Some(definitions)) = (&self.world, &self.kwd.shots) else { return };
+        if world.shots().is_empty() && self.shot_trails.is_empty() {
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut placement = HashMap::new();
+        for shot in world.shots() {
+            let Some(definition) = definitions.get(&shot.shot_id) else { continue };
+            if definition.general_effect_id == 0 {
+                continue;
+            }
+            seen.insert(shot.render_id);
+            let position = shot_draw_position(shot, self.shot_subtick);
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.shot_trails.entry(shot.render_id) {
+                if let Some(id) = self.effects.spawn_attachment_in(
+                    world, definition.general_effect_id, position, i16::from(shot.owner_id),
+                ) {
+                    self.effects.generate_throughout_lifetime(id);
+                    slot.insert(id);
+                }
+            }
+            if let Some(&effect) = self.shot_trails.get(&shot.render_id) {
+                placement.insert(effect, (position, shot_visible(world, shot.position)));
+            }
+        }
+        let mut removed = std::collections::HashSet::new();
+        self.shot_trails.retain(|id, effect| {
+            let alive = seen.contains(id);
+            if !alive {
+                removed.insert(*effect);
+            }
+            alive
+        });
+        self.effects.sync_attachments(&placement, &removed);
+    }
+
     /// Порт `showGeneratedEffect` для эффектов такта логики
     /// (`OnFireSystem`, `SpecialIdleEffectSystem`): очередь мира
     /// забирается после `advance_to`, туман войны проверяет
@@ -10364,12 +10348,6 @@ impl App {
         // Пауза оригинала (`GameLoopManager.pause`): логика, руление и
         // анимационные системы стоят, рендер и камера продолжают.
         let paused = self.hud_state.options_visible || self.end_game.is_some();
-        // Порт `DungeonHeartConstruction.processTick` (видимость плага,
-        // шагов и арок, эффекты строительства).
-        if !paused {
-            self.heart_construction.process_tick(dt);
-        }
-        self.spawn_heart_construction_effects();
         // R26: симуляция эффектов (тик 20 Гц внутри).
         self.effects.update(dt);
         // `FullscreenMapState.update`: сброс флага одного кадра.
@@ -10427,7 +10405,7 @@ impl App {
             }
             simulation.set_paused(paused, elapsed);
             let views = &mut self.creature_views;
-            simulation.advance_to(world, &self.kwd, elapsed, |_, world| {
+            simulation.advance_frame(world, &self.kwd, elapsed, |_, world| {
                 Stamp::tick(&mut stamp);
                 logic_advanced = true;
                 if waiting_for_result && first_result_time.is_none()
@@ -10437,8 +10415,37 @@ impl App {
                 }
                 views.observe(world, &self.kwd);
             });
+            self.heart_visibility = simulation.heart_construction_view();
             if !paused {
                 views.advance(world, &self.kwd, dt);
+                self.shot_subtick = if logic_advanced { 0.0 } else {
+                    (self.shot_subtick + dt * f32::from(world.logic_ticks_per_second())).min(1.0)
+                };
+            }
+            for (player, feedback) in simulation.take_hand_feedback() {
+                if player != LOCAL_PLAYER { continue; }
+                match feedback {
+                    HandFeedback::Picked => {
+                        self.tagging = false;
+                        self.static_scene.invalidate();
+                        self.scene = None;
+                    }
+                    HandFeedback::UpdatedWorld | HandFeedback::Dropped { gold: false } => {
+                        self.static_scene.invalidate();
+                        self.scene = None;
+                    }
+                    HandFeedback::Dropped { gold: true } => {
+                        self.reaction = Some((CursorKind::DropGold, Instant::now()));
+                        self.static_scene.invalidate();
+                        self.scene = None;
+                    }
+                    HandFeedback::Slapped { effect } => {
+                        self.reaction = Some((CursorKind::Slap, Instant::now()));
+                        if let Some((effect, position, owner)) = effect {
+                            self.effects.spawn_in(world, effect, position, i16::from(owner), false);
+                        }
+                    }
+                }
             }
             Stamp::mark(&mut stamp, FramePhase::Sim);
             if !paused {
@@ -10502,6 +10509,7 @@ impl App {
         // Эффекты, порождённые тактом логики выше (`emitEffect`):
         // пламя `OnFire` и искры спецпредметов, с проверкой тумана.
         self.spawn_generated_effects();
+        self.update_shot_trails();
 
         // Порт `GameEventSoundPlayer`: события этого такта (после
         // `advance_to`) и разница состояний дверей. Без звукового движка
@@ -10526,6 +10534,9 @@ impl App {
             self.update_narration();
         }
         self.spawn_room_action_effects(&frame_events);
+        if let Some(meshes) = self.meshes.as_mut() {
+            self.effects.prepare_mesh_collections(|name| meshes.get_mut().collection_parts(name));
+        }
         // `DiscoViewState`: музыка дискотек Казино и приглушение музыки
         // уровня по близости к ним.
         for event in &frame_events {
@@ -10697,14 +10708,10 @@ impl App {
             self.static_scene.invalidate();
         }
 
-        if let Some(world) = self.world.as_ref() {
-            self.hand.retain_in_hand(world);
-        }
-
         // Анимации и существа перестраиваются каждый кадр, а такт логики
         // может добавить или передвинуть книгу даже при отсутствии анимаций.
         let phase_changed =
-            self.static_phase != self.heart_construction.visibility_phase();
+            self.static_phase != self.heart_visibility.visibility_phase();
         if phase_changed || logic_advanced || tiles_changed
             || self.effects.particle_count() > 0
             || self.effects.effect_count() > 0
@@ -10743,7 +10750,7 @@ impl App {
         let cursor_on_gui = self.cursor_on_gui();
         let spell_mode = self.interaction_kind == InteractionKind::Spell;
         let base_kind = cursor_kind(
-            self.hand.top().map(HandItem::in_hand_cursor),
+            self.hand_top().map(HandItemView::in_hand_cursor),
             pointed,
             self.tagging,
             cursor_on_gui || spell_mode,
@@ -10804,11 +10811,11 @@ impl App {
                 )
         });
         let hand_position = hand_position.map(|[x, y]| [x as f32, y as f32]);
-        self.update_held_creature_voice(hand_position.is_some());
+        self.update_held_creature_voice();
         let hand_overlay = self.held_item_overlay(hand_position);
         let hand_icons = hand_position.zip(self.world.as_ref()).map_or_else(Vec::new, |(cursor, world)| {
-            hand_view::queue_icon_commands(cursor, self.hand.items.iter().map(|item| {
-                item.queue_icon(world, &self.kwd)
+            hand_view::queue_icon_commands(cursor, self.hand_entries().iter().map(|entry| {
+                entry.item.queue_icon(world, &self.kwd)
             }))
         });
         // R25: живая миникарта (`MinimapPanelState`): пересборка по throttle
@@ -10904,14 +10911,14 @@ impl App {
         if let Some(profile) = &mut self.profile { profile.finish(stamp); }
     }
 
-    fn update_held_creature_voice(&mut self, visible: bool) {
-        self.hand_voice_deadlines.retain(|id, _| self.hand.items.iter().any(|item| {
-            matches!(item, HandItem::Creature(held) if held == id)
+    fn update_held_creature_voice(&mut self) {
+        let entries = self.simulation.as_ref().map_or(&[][..], |sim| sim.hand_entries(LOCAL_PLAYER));
+        self.hand_voice_deadlines.retain(|id, _| entries.iter().any(|entry| {
+            matches!(&entry.item, HandItem::Creature(held) if held == id)
         }));
-        if !visible {
-            return;
-        }
-        let Some(HandItem::Creature(id)) = self.hand.top() else { return };
+        // KeeperHandState updates logical controls even while its viewport
+        // is hidden (e.g. when hovering over the HUD).
+        let Some(HandItem::Creature(id)) = entries.first().map(|entry| &entry.item) else { return };
         let Some(creature) = self.world.as_ref().and_then(|world| world.creature(*id)) else { return };
         let Some(definition) = self.kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id)) else { return };
         if definition.animation(ok_assets::kwd::creatures::animation_type::IN_HAND).is_none() {
@@ -10930,9 +10937,10 @@ impl App {
     }
 
     fn held_item_overlay(&mut self, cursor: Option<[f32; 2]>) -> Option<HandOverlay> {
-        let key = match self.hand.top() {
-            Some(HandItem::Creature(id)) => HeldClip::Creature(*id),
-            Some(HandItem::Object(obj)) => HeldClip::Object {kind: obj.object_id, depth: self.hand.len()},
+        let key = match self.hand_entries().first() {
+            Some(HandEntry { item: HandItem::Creature(id), .. }) => HeldClip::Creature(*id),
+            Some(HandEntry { item: HandItem::Object(obj), serial }) =>
+                HeldClip::Object { kind: obj.object_id, serial: *serial },
             None => { self.hand_animation = None; return None; }
         };
         let now = Instant::now();
@@ -10957,7 +10965,7 @@ impl App {
             }
         };
         let mesh = creature_view::animated_resource_mesh(
-            &resource, started.elapsed().as_secs_f64(), repeat, self.meshes.as_mut()?, true,
+            &resource, started.elapsed().as_secs_f64(), repeat, self.meshes.as_mut()?.get_mut(), true,
         )?;
         HandOverlay::from_mesh(cursor, mesh, unique)
     }
@@ -11331,7 +11339,6 @@ pub fn run(
         tag_drag: TagDrag::default(),
         tagging: false,
         pending_tagged: PendingTaggedTiles::default(),
-        hand: Hand::default(),
         middle_drag: false,
         reaction: None,
         hand_animation: None,
@@ -11348,8 +11355,10 @@ pub fn run(
         static_relight: StaticRelight::default(),
         cursor_light_in_scene: false,
         anim_time: 0.0,
-        heart_construction: DungeonHeartConstruction::new(0.0, 30, 0, Vec::new()),
+        shot_subtick: 0.0,
+        heart_visibility: HeartConstructionView::default(),
         effects,
+        shot_trails: HashMap::new(),
         deformer: None,
         light_cache: StaticLightCache::default(),
         // `PlayerMapViewState:191`: потолок скрыт до вселения.
@@ -11375,6 +11384,7 @@ pub fn run(
         possession_view: None,
         possession_target: None,
         possession_action: PossessionAction::default(),
+        possession_flight: None,
         possession_keys: [
             ("CameraUp", KeyCode::KeyW), ("CameraDown", KeyCode::KeyS),
             ("CameraLeft", KeyCode::KeyA), ("CameraRight", KeyCode::KeyD),
@@ -11428,6 +11438,20 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn authored_thunderbolt_is_unlit_and_rises_three_tiles() {
+        let mut groups = Vec::new();
+        let basis = [4.0, 2.0, 7.0];
+        append_thunderbolt(&mut groups, &mut HashMap::new(), basis, 0.0, [2.0, 5.0, 10.0]);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].unlit && groups[0].alpha_additive);
+        let points = &groups[0].vertices;
+        assert_eq!(points.len(), 2 * 12 * 2 * 6);
+        assert!(points.iter().any(|v| v.y == 5.0));
+        assert!(points.iter().any(|v| v.y == 2.0 && v.x == 4.0 && v.z == 7.0));
+        assert!(points.iter().filter(|v| v.y == 5.0).all(|v| v.color & 0xFF_FFFF == 0));
+    }
+
     #[test]
     fn active_light_only_effect_illuminates_during_its_lifetime() {
         use ok_assets::kwd::catalog2::Effect;
@@ -12077,6 +12101,11 @@ mod tests {
         assert!(cinematic_blocks_hand(false, Some(&pan(true))));
         assert!(!cinematic_blocks_hand(false, Some(&pan(false))));
         assert!(!cinematic_blocks_hand(false,None));
+        assert!(escape_can_toggle_pause(false, false, None));
+        assert!(escape_can_toggle_pause(false, false, Some(&pan(false))));
+        assert!(!escape_can_toggle_pause(false, true, None));
+        assert!(!escape_can_toggle_pause(false, false, Some(&pan(true))));
+        assert!(escape_can_toggle_pause(true, true, None));
     }
 
     #[test]
@@ -12098,6 +12127,25 @@ mod tests {
         assert!(hand_selection_visible(InteractionKind::None,false,true,false));
         assert!(hand_selection_visible(InteractionKind::None,true,false,false));
         assert!(hand_selection_visible(InteractionKind::Room,false,false,false));
+    }
+
+    #[test]
+    fn possession_flight_crosses_halfway_at_one_second() {
+        let mut from = PlayerCamera::new(CameraPreset::default(), [64.0, 64.0]);
+        from.eye = [2.0, 9.0, 15.0];
+        let mut to = from.clone();
+        to.eye = [4.0, 1.0, 17.0];
+        let (left, up, dir) = possession_axes(1.0, 0.0);
+        to.left = left;
+        to.up = up;
+        to.dir = dir;
+        let mut camera = from.clone();
+        let mut flight = PossessionFlight::new(&from, &to);
+        assert!(!flight.advance(1.0, &mut camera));
+        assert_eq!(camera.eye, [3.0, 5.0, 16.0]);
+        assert!(flight.advance(1.0, &mut camera));
+        assert_eq!(camera.eye, to.eye);
+        assert!(camera.dir.iter().zip(to.dir).all(|(a,b)| (a-b).abs() < 1e-5));
     }
 
     #[test]
@@ -12161,10 +12209,10 @@ mod tests {
     #[test]
     fn hand_max_falls_back_to_java_default() {
         // `Variable.MAX_NUMBER_OF_THINGS_IN_HAND` // value=64.
-        assert_eq!(hand_max_from_level_var(None), 64);
-        assert_eq!(hand_max_from_level_var(Some(0)), 0);
-        assert_eq!(hand_max_from_level_var(Some(-3)), 64);
-        assert_eq!(hand_max_from_level_var(Some(7)), 7);
+        assert_eq!(hand_capacity(None), 64);
+        assert_eq!(hand_capacity(Some(0)), 0);
+        assert_eq!(hand_capacity(Some(-3)), 64);
+        assert_eq!(hand_capacity(Some(7)), 7);
     }
 
     #[test]
@@ -12351,6 +12399,17 @@ mod tests {
         );
         // Цвет готовой текстуры не перезаписан сценой.
         assert_eq!(vertices[0].color, argb(1, 2, 3, 255));
+    }
+
+    #[test]
+    fn even_static_crate_art_is_rebuilt_in_the_dynamic_scene() {
+        use ok_assets::kwd::catalog::object_flag::OBJECT_TYPE_CRATE;
+        assert!(!object_in_scene_part(ScenePart::Static, OBJECT_TYPE_CRATE, false));
+        assert!(object_in_scene_part(ScenePart::Dynamic, OBJECT_TYPE_CRATE, false));
+        assert!(object_in_scene_part(ScenePart::Full, OBJECT_TYPE_CRATE, false));
+        assert!(object_in_scene_part(ScenePart::Static, 0, false));
+        assert!(!object_in_scene_part(ScenePart::Dynamic, 0, false));
+        assert!(object_in_scene_part(ScenePart::Dynamic, 0, true));
     }
 
     #[test]
