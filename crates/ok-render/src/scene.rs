@@ -587,7 +587,16 @@ impl<T> HandStack<T> {
         self.items.insert(0, item);
     }
 
-    /// `pop`: снять верхний предмет.
+    /// Reserve capacity before running a world mutation. HUD pickup and
+    /// direct pickup both use this path, so overflow cannot strand an entity.
+    fn try_pick_with(&mut self, max: usize, pick: impl FnOnce() -> Option<T>) -> bool {
+        if self.is_full(max) {
+            return false;
+        }
+        pick().is_some_and(|item| self.push(item, max))
+    }
+
+    /// Pop the most recently picked-up item.
     fn take_top(&mut self) -> Option<T> {
         if self.items.is_empty() {
             None
@@ -5230,16 +5239,7 @@ impl App {
     /// подсказки там не обновляется.
     fn hover_tooltip_text(&self) -> Option<String> {
         let world = self.world.as_ref()?;
-        if self.fullscreen_map.is_open() {
-            return None;
-        }
-        let cursor = self.pointer_position()?;
-        // `isOnGui`: курсор над кнопкой HUD (`isCursorOnGUI`).
-        let on_gui = self
-            .hud_assets
-            .as_ref()
-            .is_some_and(|assets| assets.hit(cursor.x as f32, cursor.y as f32).is_some());
-        if on_gui {
+        if self.fullscreen_map.is_open() || self.cursor_on_gui() {
             return None;
         }
         // `isOnMap`: луч попал в тайл карты.
@@ -5272,8 +5272,8 @@ impl App {
 
     /// `CursorIcon.update`: значок режима рядом с рукой и цена.
     ///
-    /// Значок (32x32) ставится правее и выше курсора: `x + OFFSET_X`,
-    /// `y - OFFSET_Y - SIZE`; при невозможном действии сдвигается влево на
+    /// Значок (32x32) ставится правее и ниже курсора: `x + OFFSET_X`,
+    /// y + OFFSET_Y; при невозможном действии сдвигается влево на
     /// `NO_GO_SHIFT` и поверх рисуется `I-No_Go`. Цифры цены идут от
     /// `PRICE_OFFSET_X` значок-относительно, шаг и кегль масштабируются от
     /// разрешения GUI оригинала (2560x1920, `getDigitSize`/`getDigitStep`).
@@ -5281,29 +5281,28 @@ impl App {
         let Some(cursor) = self.pointer_position() else {
             return Vec::new();
         };
-        // `visible = isOnMap && !isOnGui`: карта под лучом и курсор не на HUD.
-        let visible = self.pointed_tile().is_some()
-            && !self.cursor_on_gui()
-            && !self.fullscreen_map.is_open();
-        let Some(icon) = self.interaction_kind.icon().filter(|_| visible) else {
+        if self.cursor_on_gui() || self.fullscreen_map.is_open() {
+            return Vec::new();
+        }
+        let (Some(world), Some(end), Some(icon)) = (
+            self.world.as_ref(), self.to_world_point_at_cursor(), self.interaction_kind.icon(),
+        ) else {
             return Vec::new();
         };
-        let feedback = self
-            .world
-            .as_ref()
-            .and_then(|world| self.to_world_point_at_cursor().map(|point| {
-                let modes = InteractionModes::with_state(InteractionState::new(
-                    self.interaction_kind,
-                    self.interaction_item,
-                ));
-                modes.validate(world, &self.kwd, LOCAL_PLAYER, InteractionTarget::Point(point))
-            }));
-        let possible = feedback.is_none_or(|feedback| feedback.possible());
-        let price = feedback.and_then(|feedback| feedback.price);
+        let target = self.tag_drag.start().map_or(InteractionTarget::Point(end), |start| {
+            InteractionTarget::drag(start, end)
+        });
+        let modes = InteractionModes::with_state(InteractionState::new(
+            self.interaction_kind, self.interaction_item,
+        ));
+        let feedback = modes.validate(world, &self.kwd, LOCAL_PLAYER, target);
+        let possible = feedback.possible()
+            || (self.interaction_kind == InteractionKind::Room && room_drag_tags(world, target));
+        let price = feedback.price;
         let (cursor_x, cursor_y) = (cursor.x as f32, cursor.y as f32);
         let mut commands = Vec::new();
         let mut x = cursor_x + CURSOR_ICON_OFFSET_X;
-        let y = cursor_y - CURSOR_ICON_OFFSET_Y - CURSOR_ICON_SIZE;
+        let y = cursor_y + CURSOR_ICON_OFFSET_Y;
         if !possible {
             x -= CURSOR_ICON_NO_GO_SHIFT;
         }
@@ -5356,7 +5355,9 @@ impl App {
     /// рукой (`spellIconNode` в (90, -32) от курсора) и `I-No_Go` поверх,
     /// если каст невозможен.
     fn spell_icon_commands(&self) -> Vec<ok_ui::DrawCommand> {
-        if self.interaction_kind != InteractionKind::Spell {
+        if self.interaction_kind != InteractionKind::Spell
+            || self.cursor_on_gui() || self.fullscreen_map.is_open()
+        {
             return Vec::new();
         }
         let Some(cursor) = self.pointer_position() else {
@@ -5366,22 +5367,18 @@ impl App {
             return Vec::new();
         };
         let spell_id = i16::try_from(self.interaction_item).unwrap_or(0);
-        let Some(info) = self
-            .spell_cursor_target()
-            .and_then(|(tile, target)| {
-                world.keeper_spell_cursor(&self.kwd, LOCAL_PLAYER, spell_id, tile, target)
-            })
+        let Some(icon) = ok_game::World::keeper_spell(&self.kwd, spell_id)
+            .and_then(|spell| spell.gui_icon.as_ref())
         else {
             return Vec::new();
         };
-        // Текстура иконки: GuiIcon — запись EngineTextures.
-        let Some(icon) = &info.icon else {
-            return Vec::new();
-        };
+        let castable = self.spell_cursor_target().and_then(|(tile, target)| {
+            world.keeper_spell_cursor(&self.kwd, LOCAL_PLAYER, spell_id, tile, target)
+        }).is_some_and(|info| info.castable);
         let texture = format!("Textures/{}.png", icon.name.replace('\\', "/"));
         let (x, y) = (
             cursor.x as f32 + SPELL_ICON_OFFSET_X,
-            cursor.y as f32 - SPELL_ICON_OFFSET_Y - CURSOR_ICON_SIZE,
+            cursor.y as f32 + SPELL_ICON_OFFSET_Y - CURSOR_ICON_SIZE,
         );
         let mut commands = vec![ok_ui::DrawCommand {
             rect: [x, y, CURSOR_ICON_SIZE, CURSOR_ICON_SIZE],
@@ -5391,7 +5388,7 @@ impl App {
                 color: 0xFFFF_FFFF,
             },
         }];
-        if !info.castable {
+        if !castable {
             commands.push(ok_ui::DrawCommand {
                 rect: [x, y, CURSOR_ICON_SIZE, CURSOR_ICON_SIZE],
                 kind: ok_ui::DrawKind::Image {
@@ -6625,9 +6622,7 @@ impl App {
                     audio.play("GUI_SELL", 260, None);
                 }
                 if self.hud_state.selected == Some(HudAction::Sell) {
-                    self.hud_state.selected = None;
-                    self.interaction_kind = InteractionKind::None;
-                    self.interaction_item = 0;
+                    self.cancel_tool_selection();
                 } else {
                     self.hud_state.selected = Some(HudAction::Sell);
                     self.interaction_kind = InteractionKind::Sell;
@@ -6894,8 +6889,7 @@ impl App {
             return false;
         }
         // `cancelToolAndRecompute`: режим руки сбрасывается в NONE.
-        self.interaction_kind = InteractionKind::None;
-        self.interaction_item = 0;
+        self.cancel_tool_selection();
         let can_open = self.can_open_fullscreen_map();
         self.fullscreen_map.open(can_open)
     }
@@ -7227,9 +7221,12 @@ impl App {
             let dynamic_lights = LightField::new(dynamic_sources);
             let dynamic_started = Instant::now();
             // `interactiveControl` этого кадра: наведение (подсветка модели).
-            let hovered = self.hovered_entity().filter(|&target| {
-                self.target_is_pickable(target) || self.target_is_interactable(target)
-            });
+            let hovered = if self.cursor_on_gui() || self.fullscreen_map.is_open() {
+                None
+            } else {
+                let pointed = self.pointed_cursor_state();
+                pointed.hovered.filter(|_| pointed.own_interactive)
+            };
             let dynamic = build_scene(
                 world,
                 &self.kwd,
@@ -8628,6 +8625,9 @@ impl ApplicationHandler for App {
                 state: ElementState::Released,
                 ..
             } => {
+                if self.hud_state.options_visible {
+                    return;
+                }
                 // Открытая полная карта забирает ПКМ (`FullscreenMapState.
                 // onMouseButtonEvent`: правый клик закрывает её).
                 if self.fullscreen_map.is_open() {
@@ -8859,11 +8859,7 @@ impl App {
         let world = self.world.as_ref()?;
         let (origin, direction) = self.pointer_ray()?;
         // `isOnGui`: курсор над кнопкой HUD (`isCursorOnGUI`).
-        let on_gui = self.cursor.is_some_and(|cursor| {
-            self.hud_assets
-                .as_ref()
-                .is_some_and(|assets| assets.hit(cursor.x as f32, cursor.y as f32).is_some())
-        });
+        let on_gui = self.cursor_on_gui();
         // `isOnMap` (`PlayerInteractionState.java:630-634`): не на GUI, и
         // пик по карте попал в её тайл. Отсечение туманом (`isBlock`) уже
         // внутри пика; луч за карту даёт тайл вне её границ.
@@ -9190,30 +9186,22 @@ impl App {
     /// `GameWorldController.canPickUpEntity`).
     fn pickup_hovered(&mut self, target: HoverTarget) -> bool {
         let max = self.hand_max();
-        let kwd = self.kwd.clone();
+        let kwd = &self.kwd;
         let Some(world) = &mut self.world else { return false };
-        let picked = match target {
-            HoverTarget::Creature(id) => {
-                let Some(taken) = world.take_hand_creature_by_id(LOCAL_PLAYER, id) else {
-                    return false;
-                };
-                self.hand.push(HandItem::Creature(taken), max)
-            }
+        let picked = self.hand.try_pick_with(max, || match target {
+            HoverTarget::Creature(id) => world.take_hand_creature_by_id(LOCAL_PLAYER, id)
+                .map(HandItem::Creature),
             HoverTarget::Object(id) => {
-                // Перехват клика (спецпредмет/мебель/индикатор) —
-                // объект в руку не уходит.
-                if world.interact_object_by_id(&kwd, LOCAL_PLAYER, id)
+                // Interactable specials execute here rather than entering the hand.
+                if world.interact_object_by_id(kwd, LOCAL_PLAYER, id)
                     != ObjectInteractOutcome::None
                 {
-                    return false;
+                    return None;
                 }
-                let Some(object) = world.take_hand_object_by_id(LOCAL_PLAYER, id) else {
-                    return false;
-                };
-                self.hand.push(HandItem::Object(object), max)
+                world.take_hand_object_by_id(LOCAL_PLAYER, id).map(HandItem::Object)
             }
-            HoverTarget::Door(_) | HoverTarget::Trap(_) => false,
-        };
+            HoverTarget::Door(_) | HoverTarget::Trap(_) => None,
+        });
         if picked {
             self.tagging = false;
             self.static_scene = None;
@@ -9237,7 +9225,8 @@ impl App {
         // `PlayerInteractionState:561-569`: `isTaggable` — порт
         // `FogOfWarController.isHighlightable`: неисследованный тайл
         // выделяем, исследованный — только с флагом `Terrain.TAGGABLE`.
-        let taggable = world.is_taggable(&self.kwd, point);
+        let taggable = matches!(self.interaction_kind, InteractionKind::None | InteractionKind::Room)
+            && world.is_taggable(&self.kwd, point);
         // `PlayerInteractionState:399-402,429-431`: при taggable (или
         // неисследованном тайле) `interactiveControl` сброшен — указатель
         // не нужен; иначе POINTER по `isPickable`/`isInteractable`.
@@ -9351,7 +9340,7 @@ impl App {
                 // `isPickable`, иначе `interact`. При taggable Java сбрасывает
                 // interactiveControl и начинает выделение (`:399-402`).
                 let pointed = self.pointed_cursor_state();
-                if !pointed.taggable {
+                if self.interaction_kind == InteractionKind::None && !pointed.taggable {
                     if let Some(target) = pointed.hovered {
                         if self.pickup_or_interact_hovered(target) {
                             return;
@@ -9366,6 +9355,16 @@ impl App {
                 self.tag_mouse_button(state);
             }
         }
+    }
+
+    fn cancel_tool_selection(&mut self) {
+        reset_tool_selection(
+            &mut self.interaction_kind,
+            &mut self.interaction_item,
+            &mut self.hud_state.selected,
+            &mut self.tag_drag,
+            &mut self.tagging,
+        );
     }
 
     /// ПКМ: сбросить верхний предмет из руки (`PlayerInteractionState:835-892`).
@@ -9388,7 +9387,13 @@ impl App {
             }
             return;
         }
-        if self.cursor_on_gui() {
+        if self.cursor_on_gui() || self.to_world_point_at_cursor().is_none() {
+            return;
+        }
+        // Tool mode consumes this release without changing the hand stack.
+        let had_tool = self.interaction_kind != InteractionKind::None;
+        self.cancel_tool_selection();
+        if had_tool {
             return;
         }
         if let Some(item) = self.hand.take_top() {
@@ -9455,8 +9460,6 @@ impl App {
                 _ => {}
             }
         }
-        self.tag_drag.cancel();
-        self.tagging = false;
     }
 
     /// Сброс существа. Возвращает `false`, если мир его не принял.
@@ -9752,12 +9755,14 @@ impl App {
 
     fn tag_outline(&self) -> Option<TileRect> {
         let point = self.pointed_tile()?;
-        // `SelectionHandler.isVisible`: активный драг виден всегда, а без
-        // него — только над taggable-тайлом (рамка в один тайл).
-        let taggable = self.world.as_ref()?.is_taggable(&self.kwd, point);
-        self.tag_drag
-            .outline(point)
-            .or_else(|| taggable.then(|| TileRect::between(point, point)))
+        let world = self.world.as_ref()?;
+        map_point(world, point)?;
+        let single_tile = world.is_taggable(&self.kwd, point)
+            || matches!(self.interaction_kind,
+                InteractionKind::Room | InteractionKind::Sell
+                | InteractionKind::Door | InteractionKind::Trap);
+        self.tag_drag.outline(point)
+            .or_else(|| single_tile.then(|| TileRect::between(point, point)))
     }
 
     /// Порт `PlayerCameraState.updateEdgeScroll`: курсор у края окна
@@ -10336,8 +10341,7 @@ impl App {
 
         // U17/R28: цвет рамки по валидности действия (BLUE/RED).
         let outline = self.tag_outline().map(|tiles| {
-            let point = self.tag_drag.start().or_else(|| self.pointed_tile());
-            SelectionOutline::new(tiles, self.selection_color(point))
+            SelectionOutline::new(tiles, self.selection_color(self.pointed_tile()))
         });
 
         // Порт `PlayerInteractionState.updateCursor` (638-677).
@@ -10353,16 +10357,17 @@ impl App {
         }
         let pointed = self.pointed_cursor_state();
         // `isOnGui` в Java тоже даёт POINTER (`updateCursor:657-658`).
-        let base_kind = if self.cursor_on_gui() {
-            CursorKind::Pointer
+        let base_kind = cursor_kind(
+            self.hand.top().map(HandItem::in_hand_cursor),
+            pointed,
+            self.tagging,
+            self.cursor_on_gui() || self.interaction_kind == InteractionKind::Spell,
+        );
+        let kind = if self.fullscreen_map.is_open() {
+            CursorKind::Idle
         } else {
-            cursor_kind(
-                self.hand.top().map(HandItem::in_hand_cursor),
-                pointed,
-                self.tagging,
-            )
+            reaction.map_or(base_kind, |(kind, _)| kind)
         };
-        let kind = reaction.map_or(base_kind, |(kind, _)| kind);
         let cursor_time = reaction.map_or(t, |(_, started)| started.elapsed().as_secs_f32());
         // Автоскриншот без событий мыши: `pointer_position` ставит указатель
         // в центр окна (обычный запуск это не затрагивает).
@@ -10658,41 +10663,39 @@ struct PointedCursorState {
     hovered: Option<HoverTarget>,
 }
 
-/// Курсор руки — порт `PlayerInteractionState.updateCursor` (638-677).
-///
-/// Порядок в Java: `reactionCursor` (653-656) → POINTER при
-/// `isOnGui || isInteractable || SPELL` (657-658) → pickaxe по
-/// `selectionHandler.isActive() && isTaggable` / `isTaggable` (662-665) →
-/// `keeperHandState.getItem().getInHandCursor()` (666-670) → IDLE (671-672).
-///
-/// В порте нет GUI и заклинаний, а `isTaggable` — это флаг `TAGGABLE`
-/// (`FogOfWarController:573-581`). `isInteractable()` при `isTaggable`
-/// сбрасывает `interactiveControl` (`PlayerInteractionState:399-402`),
-/// поэтому taggable проверяется раньше POINTER. Рука проверяется ещё раньше:
-/// иначе переноска золота/предмета над обычной землёй теряла бы HOLD_GOLD/
-/// HOLD_THING. Java на наведение над taggable возвращает HOLD_PICKAXE
-/// (и HOLD_PICKAXE_TAGGING при активном выделении); `CursorType.PICKAXE_TAG`
-/// в `PlayerInteractionState` не используется (`CursorFactory:93` — только
-/// объявление), поэтому берём именно курсоры PickAxeHold*.
+/// Clear tool state together with the HUD selection and the drag.
+fn reset_tool_selection(
+    mode: &mut InteractionKind,
+    item: &mut i32,
+    selected: &mut Option<HudAction>,
+    drag: &mut TagDrag,
+    tagging: &mut bool,
+) {
+    *mode = InteractionKind::None;
+    *item = 0;
+    *selected = None;
+    drag.cancel();
+    *tagging = false;
+}
+
+/// Java PlayerInteractionState.updateCursor priority after one-shot reactions.
 fn cursor_kind(
     hand_cursor: Option<CursorKind>,
     pointed: PointedCursorState,
     tagging: bool,
+    gui_or_spell: bool,
 ) -> CursorKind {
-    if let Some(kind) = hand_cursor {
-        return kind;
-    }
-    if pointed.taggable {
-        return if tagging {
+    if gui_or_spell || (pointed.own_interactive && !pointed.taggable) {
+        CursorKind::Pointer
+    } else if pointed.taggable {
+        if tagging {
             CursorKind::HoldPickaxeTagging
         } else {
             CursorKind::HoldPickaxe
-        };
+        }
+    } else {
+        hand_cursor.unwrap_or(CursorKind::Idle)
     }
-    if pointed.own_interactive {
-        return CursorKind::Pointer;
-    }
-    CursorKind::Idle
 }
 
 /// Сохранение RGBA в PNG.
@@ -11141,19 +11144,19 @@ mod tests {
     #[test]
     fn cursor_follows_interaction_state() {
         let empty = PointedCursorState::default();
-        assert_eq!(cursor_kind(None, empty, false), CursorKind::Idle);
+        assert_eq!(cursor_kind(None, empty, false, false), CursorKind::Idle);
         // `PlayerInteractionState:664-665` — HOLD_PICKAXE над taggable.
         let taggable = PointedCursorState {
             taggable: true,
             ..empty
         };
         assert_eq!(
-            cursor_kind(None, taggable, false),
+            cursor_kind(None, taggable, false, false),
             CursorKind::HoldPickaxe
         );
         // `PlayerInteractionState:662-663` — вариант с активным выделением.
         assert_eq!(
-            cursor_kind(None, taggable, true),
+            cursor_kind(None, taggable, true, false),
             CursorKind::HoldPickaxeTagging
         );
         // `PlayerInteractionState:657-658` — POINTER над своим
@@ -11162,7 +11165,7 @@ mod tests {
             own_interactive: true,
             ..empty
         };
-        assert_eq!(cursor_kind(None, interactive, false), CursorKind::Pointer);
+        assert_eq!(cursor_kind(None, interactive, false, false), CursorKind::Pointer);
         // `PlayerInteractionState:399-402`: при isTaggable интерактивный
         // контрол сбрасывается, поэтому pickaxe важнее POINTER.
         let both = PointedCursorState {
@@ -11170,19 +11173,49 @@ mod tests {
             own_interactive: true,
             ..empty
         };
-        assert_eq!(cursor_kind(None, both, false), CursorKind::HoldPickaxe);
-        // Существо/предмет в руке перекрывает состояние тайла.
+        assert_eq!(cursor_kind(None, both, false, false), CursorKind::HoldPickaxe);
+        // Pickaxe/pointer temporarily hide the held-item cursor.
         assert_eq!(
-            cursor_kind(Some(CursorKind::HoldThing), taggable, true),
-            CursorKind::HoldThing
+            cursor_kind(Some(CursorKind::HoldThing), taggable, true, false),
+            CursorKind::HoldPickaxeTagging
         );
         assert_eq!(
-            cursor_kind(Some(CursorKind::HoldGold), empty, false),
+            cursor_kind(Some(CursorKind::HoldGold), empty, false, false),
             CursorKind::HoldGold
         );
+        assert_eq!(cursor_kind(Some(CursorKind::HoldThing), interactive, false, false),
+            CursorKind::Pointer);
+        assert_eq!(cursor_kind(None, taggable, false, true), CursorKind::Pointer);
+        assert_eq!(cursor_kind(None, empty, false, true), CursorKind::Pointer);
         // `ObjectViewControl:239-244`.
         assert_eq!(object_in_hand_cursor(true), CursorKind::HoldGold);
         assert_eq!(object_in_hand_cursor(false), CursorKind::HoldThing);
+    }
+
+    #[test]
+    fn cancelling_room_tool_clears_preview_drag_and_hud_selection() {
+        let mut mode = InteractionKind::Room;
+        let mut item = 2;
+        let mut selection = Some(HudAction::Item(HudTab::Rooms, 2, crate::hud::HudItemKind::Room));
+        let mut drag = TagDrag::default();
+        drag.press((4, 7));
+        let mut tagging = true;
+        reset_tool_selection(&mut mode, &mut item, &mut selection, &mut drag, &mut tagging);
+        assert_eq!(mode, InteractionKind::None);
+        assert_eq!(item, 0);
+        assert_eq!(selection, None);
+        assert_eq!(drag.start(), None);
+        assert!(!tagging);
+    }
+
+    #[test]
+    fn full_hand_does_not_mutate_world_before_rejecting_pickup() {
+        let mut hand = HandStack::<u32>::default();
+        assert!(hand.try_pick_with(1, || Some(1)));
+        assert!(!hand.try_pick_with(1, || panic!("would remove the entity from the world")));
+        assert_eq!(hand.take_top(), Some(1));
+        assert!(hand.try_pick_with(1, || Some(2)));
+        assert_eq!(hand.take_top(), Some(2));
     }
 
     #[test]
