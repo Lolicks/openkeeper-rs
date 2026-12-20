@@ -5427,10 +5427,10 @@ impl App {
 
     /// `isCursorOnGUI`: курсор над элементом HUD.
     fn cursor_on_gui(&self) -> bool {
-        self.cursor.is_some_and(|cursor| {
+        !self.widescreen && self.cursor.is_some_and(|cursor| {
             self.hud_assets
                 .as_ref()
-                .is_some_and(|assets| assets.hit(cursor.x as f32, cursor.y as f32).is_some())
+                .is_some_and(|assets| assets.cursor_over_hud(cursor.x as f32, cursor.y as f32))
         })
     }
 
@@ -6243,6 +6243,9 @@ impl App {
         let size = self.window.as_ref()?.inner_size();
         let world = self.world.as_ref()?;
         let mut values = HudValues::panel_from_world(world, LOCAL_PLAYER).unwrap_or_default();
+        if self.hud_state.active_tab == HudTab::Creatures {
+            values.creatures = crate::hud::HudCreatures::from_world(world, &self.kwd, LOCAL_PLAYER);
+        }
         // `updateSpellRecharge`: остаток перезарядки заклинаний в иконках
         // вкладки (пауза останавливает отсчёт, а игровое время в паузе уже
         // не растёт).
@@ -6250,7 +6253,14 @@ impl App {
         // Панель `tooltip`: наведение на кнопку HUD (`simpleHintEx`) важнее
         // подсказки карты. Уход с кнопки (`onEndHover`) очищает текст, а
         // без кнопки под курсором панель показывает подсказку карты.
-        let hint = self.hud_hint_text().or_else(|| self.hud_item_hint_text());
+        let message_hint = self.cursor.and_then(|cursor| {
+            let (x, y) = (cursor.x as f32, cursor.y as f32);
+            let index = self.system_message_icons().iter().position(|&[rx, ry, w, h]| {
+                x >= rx && x < rx + w && y >= ry && y < ry + h
+            })?;
+            self.system_messages.get(index).map(|message| message.text.clone())
+        });
+        let hint = message_hint.or_else(|| self.hud_hint_text()).or_else(|| self.hud_item_hint_text());
         let left_hint = hint.is_none() && self.hovered_hint;
         self.hovered_hint = hint.is_some();
         let mut text = match hint {
@@ -6279,16 +6289,27 @@ impl App {
         self.hud_state.battle_visible = values.battles > 0;
         self.hud_state.call_to_arms_visible = values.call_to_arms_raised;
         // `onHover`: selected-кадр кнопки миникарты/вкладки под курсором.
-        if let Some(cursor) = self.cursor {
-            self.hud_state.hovered = self
-                .hud_assets
-                .as_ref()
-                .and_then(|assets| assets.hit(cursor.x as f32, cursor.y as f32));
-        }
+        let active_tab = self.hud_state.active_tab;
+        self.hud_state.hovered = self.cursor.and_then(|cursor| {
+            self.hud_assets.as_ref()?.hit_with_items(
+                cursor.x as f32, cursor.y as f32, self.hud_state.active_items.as_deref(),
+                active_tab, self.hud_state.tab_scroll,
+            )
+        });
+        self.hud_state.hovered_item = match self.hud_state.hovered {
+            Some(HudAction::Item(tab, id, _)) if tab == active_tab => Some(id),
+            _ => match self.hud_state.selected {
+                Some(HudAction::Item(tab, id, _)) if tab == active_tab => Some(id),
+                _ => None,
+            },
+        };
         self.hud_state.minimap_live = self
             .minimap
             .as_ref()
             .is_some_and(|minimap| minimap.revision() > 0);
+        self.hud_state.minimap_yaw = crate::minimap::camera_yaw_radians(
+            self.camera.dir[0], self.camera.dir[2],
+        );
         self.hud_state.minimap_zoomed = self
             .minimap
             .as_ref()
@@ -6436,22 +6457,10 @@ impl App {
         true
     }
 
-    /// Прямоугольники иконок очереди сообщений: панель `systemMessages`
-    /// живёт в верхней полосе `bottomPanel` (220 px, у нижнего края) после
-    /// `toggleButton` (64 px) и objective (32 px), с `paddingLeft` 280 px
-    /// (`GameHUD.xml:209,289-312`); иконка 32x64.
+    /// Visible messages share their exact physical rectangles with pointer input.
     fn system_message_icons(&self) -> Vec<[f32; 4]> {
-        let Some(window) = &self.window else {
-            return Vec::new();
-        };
-        let height = window.inner_size().height.max(1) as f32;
-        let start_x = 280.0 + 64.0 + 32.0;
-        let y = (height - 220.0).max(0.0);
-        self.system_messages
-            .iter()
-            .enumerate()
-            .map(|(index, _)| [start_x + index as f32 * 32.0, y, 32.0, 64.0])
-            .collect()
+        self.hud_assets.as_ref()
+            .map_or_else(Vec::new, |assets| assets.system_message_rects(self.system_messages.len()))
     }
 
     /// ЛКМ по иконке сообщения: открыть окно (`showMessage`).
@@ -6554,8 +6563,9 @@ impl App {
                     // У каждой вкладки свой `CustomScroll`: смещение не
                     // переносится между ними.
                     self.hud_state.tab_scroll = 0;
+                    self.hud_state.active_tab = tab;
+                    self.refresh_hud_items();
                 }
-                self.hud_state.active_tab = tab;
             }
             // `pauseMenu()`/`onPaused`: optionsMenu виден, пока пауза.
             HudAction::PauseMenu => {
@@ -6567,7 +6577,7 @@ impl App {
             }
             // `togglePanel` двигает bottomPanel; здесь — видимость сообщений.
             HudAction::TogglePanel => {
-                self.hud_state.message_box_visible = !self.hud_state.message_box_visible
+                self.hud_state.bottom_collapsed = !self.hud_state.bottom_collapsed
             }
             // `grabGold()`: взять до 100 золота из сокровищниц в руку.
             HudAction::GrabGold => {
@@ -6621,6 +6631,11 @@ impl App {
             // `select(type, id)` из `PlayerScreenController`: режим руки.
             HudAction::Item(tab, id, item_kind) => {
                 use crate::hud::HudItemKind;
+                if items.as_deref().is_some_and(|items| items.iter()
+                    .any(|item| item.id == id && item.kind == item_kind && !item.enabled))
+                {
+                    return true;
+                }
                 if let Some(sim) = &mut self.simulation {
                     let button = match item_kind {
                         HudItemKind::Room => 1,
@@ -6670,14 +6685,14 @@ impl App {
                 let count = self
                     .hud_state
                     .active_items
-                    .as_ref()
-                    .map_or(0, Vec::len);
+                    .as_deref()
+                    .map_or(0, |items| crate::hud_assets::tab_grid_items(self.hud_state.active_tab, items).len());
                 let area = self
                     .hud_assets
                     .as_ref()
                     .and_then(|assets| assets.tab_content_rect(self.hud_state.active_tab));
                 let max = area
-                    .map(|area| crate::hud_assets::tab_max_scroll(area, count))
+                    .map(|area| crate::hud_assets::max_scroll_for(self.hud_state.active_tab, area, count))
                     .unwrap_or(0);
                 let delta = if action == HudAction::TabScrollForward { 1 } else { -1 };
                 self.hud_state.tab_scroll = (self.hud_state.tab_scroll + delta).clamp(0, max);
@@ -6723,30 +6738,24 @@ impl App {
         zoom: bool,
     ) {
         let Some(world) = self.world.as_ref() else { return };
-        let creatures: Vec<ok_game::world::WorldCreatureId> = world
-            .creatures()
+        let creatures: Vec<_> = world.creatures()
             .filter(|(_, creature)| {
                 creature.owner_id == LOCAL_PLAYER
                     && crate::hud::card_type_id(&self.kwd, creature.creature_id) == creature_type
             })
-            .filter(|(_, creature)| match state {
-                Some(state) => state.matches(
-                    creature,
-                    crate::hud::creature_mood_state(creature, &self.kwd),
-                ),
-                None => true,
-            })
-            .map(|(id, _)| id)
             .collect();
-        if creatures.is_empty() {
+        let next = self.hud_creature_selection.get(&creature_type).copied().unwrap_or(0);
+        let Some((index, next)) = crate::hud::next_card_selection(creatures.len(), next, |index| {
+            let (_, creature) = creatures[index];
+            !creature.hand_carried()
+                && state.is_none_or(|state| state.matches(
+                    creature, crate::hud::creature_mood_state(creature, &self.kwd),
+                ))
+        }) else {
             return;
-        }
-        let index = self.hud_creature_selection.entry(creature_type).or_insert(0);
-        if *index >= creatures.len() {
-            *index = 0;
-        }
-        let creature = creatures[*index];
-        *index += 1;
+        };
+        self.hud_creature_selection.insert(creature_type, next);
+        let creature = creatures[index].0;
         if zoom {
             if let Some(position) = world.creature(creature).map(|c| c.pose.position) {
                 self.start_pan(position, false);
@@ -9319,6 +9328,9 @@ impl App {
                     self.minimap_drag = true;
                     return;
                 }
+                if self.cursor_on_gui() {
+                    return;
+                }
                 // `PlayerInteractionState:768-775`: при `Type.NONE` и
                 // наведённой сущности — поднять, если рука не полна и
                 // `isPickable`, иначе `interact`. При taggable Java сбрасывает
@@ -9359,6 +9371,9 @@ impl App {
             if let Some(world) = &mut self.world {
                 world.end_possession(id);
             }
+            return;
+        }
+        if self.cursor_on_gui() {
             return;
         }
         if let Some(item) = self.hand.take_top() {

@@ -18,6 +18,7 @@ pub mod deform;
 pub mod hover_tooltip;
 pub mod hud;
 pub mod hud_assets;
+mod hud_original_top;
 pub mod palette;
 pub mod interaction_modes;
 pub mod light_modulator;

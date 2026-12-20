@@ -1485,7 +1485,7 @@ impl HudCreatures {
                     });
                 }
                 let worker = workers.as_mut().expect("worker just created");
-                if creature.condition != CreatureCondition::Dead {
+                if !creature.hand_carried() && creature.condition != CreatureCondition::Dead {
                     // `updateWorkerStatistics`: чужая логика — idle, затем
                     // fight по AttackTarget, иначе busy.
                     worker.total += 1;
@@ -1513,6 +1513,11 @@ impl HudCreatures {
                 name_string_id,
                 ..CreatureCard::default()
             });
+            // Java retains the type card while a creature is in the hand,
+            // but a creature without Position contributes to no counters.
+            if creature.hand_carried() {
+                continue;
+            }
             card.total += 1;
             // Каждый ярлык считается своим `matches`, как `updateCreatureCardCounts`:
             // WORK входит и в BUSY (занятое существо), IDLE/FIGHT/BUSY
@@ -1644,6 +1649,27 @@ pub fn creature_mood_state(creature: &WorldCreature, kwd: &KwdFile) -> u8 {
             ))
         });
     mood.state(threshold)
+}
+
+/// Advance in the stable list of this type, skipping off-map creatures and
+/// those that do not match the current label without reindexing the list.
+pub(crate) fn next_card_selection(
+    len: usize, cursor: usize, mut matches: impl FnMut(usize) -> bool,
+) -> Option<(usize, usize)> {
+    if len == 0 { return None; }
+    let start = if cursor < len { cursor } else { 0 };
+    (start..len).chain(0..start).find(|&index| matches(index))
+        .map(|index| (index, index + 1))
+}
+
+#[cfg(test)]
+#[test]
+fn card_selection_cycles_stable_indices_past_creatures_without_a_position() {
+    assert_eq!(next_card_selection(4, 1, |i| matches!(i, 0 | 2)), Some((2, 3)));
+    assert_eq!(next_card_selection(4, 3, |i| matches!(i, 0 | 2)), Some((0, 1)));
+    assert_eq!(next_card_selection(4, 4, |i| i == 2), Some((2, 3)));
+    assert_eq!(next_card_selection(4, 0, |_| false), None);
+    assert_eq!(next_card_selection(0, 0, |_| true), None);
 }
 
 fn creature_items(creatures: &HudCreatures) -> Vec<HudTabItem> {

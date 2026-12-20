@@ -17,16 +17,50 @@ use ok_assets::font::FontAsset;
 use ok_ui::{DrawCommand, DrawKind, UiDocument};
 
 use crate::hud::{
-    HudTab, HudValues, TooltipTarget, MAP_BUTTON_SIZE, TEX_MAP, TEX_MAP_QUERY,
-    TEX_MAP_QUERY_SELECTED, TEX_MENU, TEX_MENU_SELECTED, TEX_PAY_DAY, TEX_SELL, TEX_SELL_SELECTED,
+    HudTab, HudValues, TooltipTarget, TEX_MAP, TEX_MAP_QUERY,
+    TEX_MAP_QUERY_SELECTED, TEX_MENU, TEX_MENU_SELECTED, TEX_SELL, TEX_SELL_SELECTED,
     TEX_ZOOM, TEX_ZOOM_SELECTED,
 };
+use crate::hud_original_top::{strip_xml_top, OriginalTopHud};
 use crate::minimap::LIVE_TEXTURE_NAME;
 use crate::tex_cache::TextureCache;
 
 /// Встроенная разметка Java-эталона.
 const GAME_HUD_XML: &str =
     include_str!("../../../vendor/OpenKeeper/assets/Interface/GameHUD.xml");
+
+/// DK2's 1024×768 view uses 51px tab frames and a 184px bottom strip.
+const DK2_HUD_SCALE: f32 = 0.8;
+
+fn hud_scale(width: f32, height: f32) -> f32 {
+    DK2_HUD_SCALE * (width / 800.0).min(height / 600.0).clamp(0.1, 1.0)
+}
+
+fn scaled_rect(rect: [f32; 4], scale: f32) -> [f32; 4] {
+    rect.map(|value| value * scale)
+}
+
+fn hud_document() -> Result<UiDocument, ok_ui::UiError> {
+    // Keep the vendored Java reference intact. Its 220px strip is 10 logical
+    // pixels shorter than the captured DK2 strip at reference scale.
+    let xml = GAME_HUD_XML
+        .replace(r#"id="bottomPanel" height="220px""#, r#"id="bottomPanel" height="230px""#)
+        .replace(r#"paddingLeft="280px""#, r#"paddingLeft="278px""#)
+        .replace(r#"height="100%" width="128px" valign="center" backgroundImage="Textures/GUI/Windows/Bar-02.png""#,
+                 r#"height="100%" width="240px" valign="center" backgroundImage="Textures/GUI/Windows/Bar-02.png""#)
+        .replace(r#"filename="Textures/GUI/Tabs/Messages/mt-objective-00.png" width="32px""#,
+                 r#"id="objectivesButton" filename="Textures/GUI/Tabs/Messages/mt-objective-00.png" width="40px""#)
+        .replace(r#"filename="Textures/GUI/Icons/i-mise.png" height="64px" width="64px""#,
+                 r#"filename="Textures/GUI/Icons/i-mise.png" height="64px" width="48px""#)
+        .replace(r#"<panel x="0" y="0" width="64px" height="64px" visibleToMouse="true">"#,
+                 r#"<panel id="mapQueryButton" x="0" y="0" width="64px" height="64px" visibleToMouse="true">"#)
+        .replace(r#"<panel height="100%" width="230px" valign="top" childLayout="center""#,
+                 r#"<panel id="minimapColumn" height="100%" width="230px" valign="top" childLayout="center""#)
+        .replace(r#"padding="0px,6px,6px,6px""#, r#"padding="0px,0px,0px,10px""#)
+        .replace(r#"<panel valign="center" backgroundImage="Textures/GUI/Map/map.png""#,
+                 r#"<panel id="minimapFrame" width="224px" height="220px" align="left" valign="top" backgroundImage="Textures/GUI/Map/map.png""#);
+    UiDocument::parse(&xml)
+}
 /// Шрифты HUD: (имя грани, кегль, файл BF4).
 const INGAME_FONT_FILES: [(&str, u32, &str); 4] = [
     ("Ingame10", 10, "FONT_INGAME10.bf4"),
@@ -36,10 +70,6 @@ const INGAME_FONT_FILES: [(&str, u32, &str); 4] = [
 ];
 /// Каталог установки DK2 со шрифтами.
 const TEXT_DIR: &str = "Data/Text/Default";
-/// Заливка здоровья сердца (`heartHint`), UV по проценту.
-pub const TEX_HEART_HP: &str = "Textures/GUI/Windows/heart-hp.png";
-/// Кольцо дня выплаты (`payDay`), UV по оставшейся доле.
-pub const TEX_PAYDAY_RING: &str = "Textures/GUI/Windows/payday-Hp.png";
 /// Текстуры, без которых оригинальный HUD не имеет смысла (fallback).
 const REQUIRED_TEXTURES: [&str; 5] = [
     "Textures/GUI/Windows/Bar-00.png",
@@ -101,6 +131,10 @@ pub struct HudUiState {
     pub selected: Option<HudAction>,
     /// Живой растр миникарты уже залит в `TextureCache`.
     pub minimap_live: bool,
+    /// Camera heading puts the upright compass marker on the map rim.
+    pub minimap_yaw: f32,
+    /// Collapse the lower body without moving the map or the controls row.
+    pub bottom_collapsed: bool,
     /// Миникарта не в fit-режиме — кнопка `mapbf-03` в selected-кадре.
     pub minimap_zoomed: bool,
     /// Иконки активной вкладки (`populateRoomTab`/`populateSpellTab`/...).
@@ -173,6 +207,9 @@ impl HudAction {
 /// Загруженные ассеты оригинального HUD.
 pub struct HudAssets {
     document: UiDocument,
+    scale: f32,
+    top: OriginalTopHud,
+    bottom_collapsed: bool,
     /// Шрифты в порядке `INGAME_FONT_FILES` (грани `Ingame10..28`).
     pub fonts: Vec<FontAsset>,
     /// Имена картинок XML, реально присутствующие в `TextureCache`.
@@ -187,7 +224,7 @@ impl HudAssets {
     /// на старый HUD.
     pub fn load(dk2_root: &Path, textures: Option<&TextureCache>) -> Result<Self, String> {
         let document =
-            UiDocument::parse(GAME_HUD_XML).map_err(|error| format!("GameHUD.xml: {error}"))?;
+            hud_document().map_err(|error| format!("GameHUD.xml: {error}"))?;
         if document.screen("hud").is_none() {
             return Err("GameHUD.xml: нет экрана hud".to_string());
         }
@@ -230,6 +267,9 @@ impl HudAssets {
 
         Ok(Self {
             document,
+            scale: DK2_HUD_SCALE,
+            top: OriginalTopHud::new(1024.0, 1.0),
+            bottom_collapsed: false,
             fonts,
             available,
         })
@@ -247,18 +287,13 @@ impl HudAssets {
         values: &HudValues,
         state: &HudUiState,
     ) -> Vec<DrawCommand> {
+        self.scale = hud_scale(width, height);
+        self.bottom_collapsed = state.bottom_collapsed;
+        let scale = self.scale;
+        self.top = OriginalTopHud::new(width, scale / DK2_HUD_SCALE);
         let Some(screen) = self.document.screen_mut("hud") else {
             return Vec::new();
         };
-
-        screen.set_text("gold", &values.gold.to_string());
-        screen.set_text("mana", &values.mana.to_string());
-        screen.set_text("manaGet", &values.mana_gain.to_string());
-        screen.set_text("manaLose", &values.mana_loose.to_string());
-        // Общая панель `tooltip`: текст подсказки под курсором, если есть.
-        if let Some(text) = &values.tooltip_text {
-            screen.set_text("tooltip", text);
-        }
 
         screen.set_visible("objective", state.objective_visible);
         screen.set_visible("statistics", state.statistics_visible);
@@ -266,12 +301,10 @@ impl HudAssets {
         screen.set_visible("optionsMenu", state.options_visible);
         screen.set_visible("battleButton", state.battle_visible);
         screen.set_visible("callToArms", state.call_to_arms_visible);
+        screen.set_visible("bottomBackgroundPanel", !state.bottom_collapsed);
 
-        // `heart-hp.png` рисуется фоном `heartHint`; UV-доля — здоровье 0..100.
-        let health = values.heart_health_percent.clamp(0, 100) as f32 / 100.0;
-        screen.set_image("heartHint", TEX_HEART_HP, [0.0, 0.0, 1.0, health]);
-
-        let mut commands = screen.layout(width.max(1.0), height.max(1.0));
+        let mut commands = screen.layout(width.max(1.0) / scale, height.max(1.0) / scale);
+        strip_xml_top(&mut commands, crate::hud::TOP_PANEL_HEIGHT);
 
         // Активная вкладка: как вложенный `#selector` в `buttonImage`, поверх
         // базовой `t-creatures`/`t-rooms`/... рисуется `selected-*`.
@@ -286,42 +319,11 @@ impl HudAssets {
             });
         }
 
-        // Кольцо дня выплаты: доля оставшегося времени (`timeLeft/period`),
-        // как `ResearchEffectControl` с `ProgressIndicator.frag` — виден
-        // только сектор, а не UV-обрезка кольца по прямоугольнику. Как в
-        // Java, кольцо лежит под монетой `payDay`, поэтому вставляем его
-        // прямо перед командой монеты.
-        if let Some(clock) = values.pay_day_clock {
-            let fraction = clock.time_left_fraction();
-            if fraction > 0.0 {
-                if let Some(rect) = screen.rect("payDay") {
-                    let ring = progress_sector_commands(
-                        rect,
-                        fraction,
-                        TEX_PAYDAY_RING,
-                        0xFFFF_FFFF,
-                    );
-                    let coin = commands.iter().position(|command| {
-                        matches!(
-                            &command.kind,
-                            DrawKind::Image { texture, .. } if texture == TEX_PAY_DAY
-                        )
-                    });
-                    match coin {
-                        Some(index) => {
-                            commands.splice(index..index, ring);
-                        }
-                        None => commands.extend(ring),
-                    }
-                }
-            }
-        }
-
         // Живой растр миникарты: `MinimapPanelState` рисует его вместо
         // `map.png`-подложки, но под рамкой и кнопками. Вставляем перед
         // командой `map.png` (она — рамка карты).
         if state.minimap_live {
-            if let Some(rect) = screen.rect("minimapImage") {
+            if let Some(rect) = minimap_image_rect(screen) {
                 let minimap = DrawCommand {
                     rect,
                     kind: DrawKind::Image {
@@ -336,27 +338,44 @@ impl HudAssets {
                         DrawKind::Image { texture, .. } if texture == TEX_MAP
                     )
                 });
-                match frame {
-                    Some(index) => commands.insert(index, minimap),
-                    None => commands.push(minimap),
-                }
+                let (nx, ny) = crate::minimap::north_indicator_position(state.minimap_yaw);
+                let size = rect[2].min(rect[3]) * 8.0 / 128.0;
+                let marker = DrawCommand {
+                    rect: [rect[0] + nx * rect[2] - size / 2.0,
+                           rect[1] + (1.0 - ny) * rect[3] - size / 2.0, size, size],
+                    kind: DrawKind::Image {
+                        texture: "Textures/GUI/Map/north.png".into(),
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: 0xFFFF_FFFF,
+                    },
+                };
+                let index = frame.unwrap_or(commands.len());
+                commands.splice(index..index, [minimap, marker]);
             }
         }
 
+        if !state.bottom_collapsed {
+            let w = width.max(1.0) / scale;
+            let h = height.max(1.0) / scale;
+            commands.push(DrawCommand {
+                rect: [w - 142.0, h - 152.0, 132.0, 132.0],
+                kind: DrawKind::Image {
+                    texture: "Textures/GUI/Spells/reaper_talisman-00.png".into(),
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: 0xFFFF_FFFF,
+                },
+            });
+        }
         // Иконки вкладки (`createIcon`: комната, заклинание, существо,
         // дверь, ловушка) в сетке `CustomTabGroupControl`. Клик по иконке
         // в Java вызывает `select(type, id)`.
         if let Some(items) = state.active_items.as_ref() {
-            let content_id = match state.active_tab {
-                HudTab::Creatures => "tab-creature-content",
-                HudTab::Rooms => "tab-room-content",
-                HudTab::Spells => "tab-spell-content",
-                HudTab::Workshop => "tab-workshop-content",
-            };
-            if let Some(area) = screen.rect(content_id) {
+            let items = tab_grid_items(state.active_tab, items);
+            if let Some(area) = tab_grid_rect(screen, state.active_tab) {
                 draw_tab_items(
                     &mut commands,
                     area,
+                    state.active_tab,
                     items,
                     &self.available,
                     state.hovered_item,
@@ -380,24 +399,23 @@ impl HudAssets {
         // режима карточек `t-cp-<state>.png` поверх `#equal`, цифры карточек
         // под ним (текст `#tab-*` контрола `creature`, стиль `text`).
         if state.active_tab == HudTab::Creatures {
-            if let Some(rect) = screen.rect("tab-workers-equal") {
+            if let Some(rect) = worker_equal_rect(screen) {
                 let texture = format!(
                     "Textures/GUI/Tabs/t-cp-{}.png",
                     state.worker_view.name()
                 );
-                if self.available.contains(&texture) {
-                    commands.push(DrawCommand {
-                        rect,
-                        kind: DrawKind::Image {
-                            texture,
-                            uv: [0.0, 0.0, 1.0, 1.0],
-                            color: 0xFFFF_FFFF,
-                        },
-                    });
-                }
+                commands.push(DrawCommand {
+                    rect,
+                    kind: DrawKind::Image {
+                        texture,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: 0xFFFF_FFFF,
+                    },
+                });
             }
             if let Some(items) = state.active_items.as_ref() {
-                if let Some(area) = screen.rect("tab-creature-content") {
+                let items = tab_grid_items(HudTab::Creatures, items);
+                if let Some(area) = tab_grid_rect(screen, HudTab::Creatures) {
                     draw_tab_item_texts(
                         &mut commands,
                         area,
@@ -407,38 +425,23 @@ impl HudAssets {
                     );
                 }
             }
-            // Панель бесов (`workerAmount`, в Java строится в рантайме
-            // первым ребёнком `tab-creature-container`, перед стрелками
-            // прокрутки): 32px полоса `t-cp-imp.png`, 32px панель режима
-            // `t-creature_panel-<state>.png` и подписи total/idle/busy/fight.
-            if let Some(container) = screen.rect("tab-creature-container") {
-                let panel = worker_panel_rect(container);
-                let height = panel[3];
-                for (offset, texture) in [
-                    (0.0, "Textures/GUI/Tabs/t-cp-imp.png".to_string()),
-                    (
-                        32.0,
-                        format!(
-                            "Textures/GUI/Tabs/t-creature_panel-{}.png",
-                            state.worker_view as u32
-                        ),
-                    ),
+            // The Java HUD inserts its imp panel at runtime, below the tab buttons.
+            if let Some(panel) = worker_panel_rect(screen) {
+                for (offset, width, texture) in [
+                    (0.0, 32.0, "Textures/GUI/Tabs/t-cp-imp.png".to_string()),
+                    (32.0, 64.0, "Textures/GUI/Creatures/Evil/imp-bg.png".to_string()),
+                    (96.0, 32.0, format!("Textures/GUI/Tabs/t-creature_panel-{}.png",
+                        state.worker_view as u32)),
                 ] {
-                    if self.available.contains(&texture) {
-                        commands.push(DrawCommand {
-                            rect: [panel[0] + offset, panel[1], 32.0, height],
-                            kind: DrawKind::Image {
-                                texture,
-                                uv: [0.0, 0.0, 1.0, 1.0],
-                                color: 0xFFFF_FFFF,
-                            },
-                        });
-                    }
+                    commands.push(DrawCommand {
+                        rect: [panel[0] + offset, panel[1], width, panel[3]],
+                        kind: DrawKind::Image {
+                            texture,
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: 0xFFFF_FFFF,
+                        },
+                    });
                 }
-                // Подписи `#workerTotal/#workerIdle/#workerBusy/#workerFight`
-                // в 64px колонке `imp-bg`, сверху вниз по 25%. Картинка шире
-                // своей 32px панели, поэтому центрируется и выступает на
-                // 16px в обе стороны (`childLayout="center"`).
                 let worker = values.creatures.workers.as_ref();
                 let counts = [
                     worker.map_or(0, |worker| worker.total),
@@ -464,16 +467,11 @@ impl HudAssets {
 
         // Стрелки прокрутки вкладки (`tabScroll` `#forward`/`#back`):
         // `PagingButtons` рисует их всегда, неактивные затемнены до 100/255.
-        if let Some(rect) = screen.rect("tab-scroll") {
+        if let Some(rect) = tab_scroll_rect(screen, state.active_tab) {
             let can_scroll = state.active_items.as_ref().is_some_and(|items| {
-                screen
-                    .rect(match state.active_tab {
-                        HudTab::Creatures => "tab-creature-content",
-                        HudTab::Rooms => "tab-room-content",
-                        HudTab::Spells => "tab-spell-content",
-                        HudTab::Workshop => "tab-workshop-content",
-                    })
-                    .is_some_and(|area| tab_max_scroll(area, items.len()) > 0)
+                let items = tab_grid_items(state.active_tab, items);
+                tab_grid_rect(screen, state.active_tab)
+                    .is_some_and(|area| max_scroll_for(state.active_tab, area, items.len()) > 0)
             });
             let color = if can_scroll { 0xFFFF_FFFF } else { 0xFF64_6464 };
             let half = rect[3] / 2.0;
@@ -484,9 +482,6 @@ impl HudAssets {
             .into_iter()
             .enumerate()
             {
-                if !self.available.contains(texture) {
-                    continue;
-                }
                 commands.push(DrawCommand {
                     rect: [rect[0], rect[1] + index as f32 * half, rect[2], half],
                     kind: DrawKind::Image {
@@ -504,10 +499,7 @@ impl HudAssets {
         // XML он висит на `onHover`/`onClick`, поэтому по умолчанию кнопка
         // прозрачна, при наведении/выборе — выделенный кадр.
         let available = &self.available;
-        let minimap_rect = screen.rect("minimapImage");
-        let query_rect = minimap_rect.map(|rect| {
-            [rect[0], rect[1], MAP_BUTTON_SIZE, MAP_BUTTON_SIZE]
-        });
+        let query_rect = screen.rect("mapQueryButton");
         let sell_rect = screen.rect("tab-sell-content");
         let menu_rect = screen.rect("menuButton");
         let zoom_rect = screen.rect("zoomButton");
@@ -553,24 +545,54 @@ impl HudAssets {
             push_button(&mut commands, rect, HudAction::Zoom, TEX_ZOOM, TEX_ZOOM_SELECTED, state.minimap_zoomed);
         }
 
+        for command in &mut commands {
+            command.rect = scaled_rect(command.rect, scale);
+            if let DrawKind::Text { size, .. } = &mut command.kind {
+                *size = (*size as f32 * scale).round().max(1.0) as u32;
+            }
+        }
+        self.top.append(&mut commands, values, &self.fonts);
         commands
+    }
+
+    pub(crate) fn system_message_rects(&self, count: usize) -> Vec<[f32; 4]> {
+        let Some(screen) = self.document.screen("hud") else { return Vec::new() };
+        let Some([ox, y, ow, height]) = screen.rect("objectivesButton") else {
+            return Vec::new();
+        };
+        // The generic XML layout over-reserves width for the control group;
+        // anchor the first notification to the actual objective button instead.
+        let x = HudTab::ALL.into_iter().filter_map(|tab| screen.rect(tab.id()))
+            .map(|rect| rect[0] + rect[2] + 4.0).fold(ox + ow + 4.0, f32::max);
+        let Some(bottom) = screen.rect("bottomPanel") else { return Vec::new() };
+        let right = bottom[0] + bottom[2] - 240.0;
+        message_cells(x, y, right, height, count, self.scale)
+    }
+
+    /// The HUD body consumes pointer input, including space between cards.
+    pub fn cursor_over_hud(&self, x: f32, y: f32) -> bool {
+        let Some(screen) = self.document.screen("hud") else { return false };
+        let point_in = |rect: [f32; 4]| {
+            let [left, top, width, height] = scaled_rect(rect, self.scale);
+            x >= left && x < left + width && y >= top && y < top + height
+        };
+        self.top.blocks_world_at(x, y) || self.hit(x, y).is_some()
+            || screen.rect("minimapColumn").is_some_and(point_in)
+            || screen.rect("bottomPanel").is_some_and(|mut rect| {
+                if self.bottom_collapsed { rect[3] = 64.0; }
+                point_in(rect)
+            })
     }
 
     /// Прямоугольник живого растра миникарты (`minimapImage`) после
     /// последней раскладки `commands`.
     pub fn minimap_rect(&self) -> Option<[f32; 4]> {
-        self.document.screen("hud")?.rect("minimapImage")
+        minimap_image_rect(self.document.screen("hud")?).map(|r| scaled_rect(r, self.scale))
     }
 
     /// Прямоугольник иконок вкладки (`tab-<tab>-content`) после раскладки.
     pub fn tab_content_rect(&self, tab: HudTab) -> Option<[f32; 4]> {
-        let content_id = match tab {
-            HudTab::Creatures => "tab-creature-content",
-            HudTab::Rooms => "tab-room-content",
-            HudTab::Spells => "tab-spell-content",
-            HudTab::Workshop => "tab-workshop-content",
-        };
-        self.document.screen("hud")?.rect(content_id)
+        tab_grid_rect(self.document.screen("hud")?, tab)
     }
 
     /// Команды полноэкранной карты (`FullscreenMapView` + `FullscreenMapOverlay`):
@@ -642,24 +664,20 @@ impl HudAssets {
         view: crate::hud::WorkerView,
         scroll: i32,
     ) -> Option<crate::hud::CreatureUiState> {
+        let (x, y) = (x / self.scale, y / self.scale);
         let screen = self.document.screen("hud")?;
-        let area = screen.rect("tab-creature-content")?;
+        let area = tab_grid_rect(screen, HudTab::Creatures)?;
+        let items = tab_grid_items(HudTab::Creatures, items);
         let (_, labels) = CARD_SECTIONS.iter().find(|(mode, _)| *mode == view)?;
-        let index = tab_item_index_at(area, items.len(), scroll, x, y)?;
-        let rows = tab_rows(area, items.len());
-        let height = tab_row_height(area, items.len());
-        let step = height + TAB_ICON_MARGIN;
-        let column = index / rows;
-        let row = index % rows;
-        let icon_x = area[0] + column as f32 * step - scroll.max(0) as f32 * step;
-        let icon_y = area[1] + row as f32 * height;
+        let index = portrait_index_at(area, items.len(), scroll, x, y)?;
+        let [icon_x, icon_y, width, height] = portrait_rect(area, items.len(), scroll, index)?;
         let padding = 6.0;
-        let inner = (height - padding * 2.0).max(0.0);
-        let line_h = inner / labels.len() as f32;
-        if x < icon_x + padding || x > icon_x + height - padding {
+        let line_h = ((height - padding * 2.0) / labels.len() as f32).max(1.0);
+        if x < icon_x + padding || x >= icon_x + width - padding
+            || y < icon_y + padding || y >= icon_y + height - padding {
             return None;
         }
-        let line = ((y - icon_y - padding) / line_h.max(1.0)).floor() as usize;
+        let line = ((y - icon_y - padding) / line_h) as usize;
         labels
             .get(line)
             .and_then(|label| crate::hud::CreatureUiState::from_label(label))
@@ -669,9 +687,10 @@ impl HudAssets {
     /// карточек `workersAmount(<state>)` из `MyControls.xml` (четыре панели
     /// `#total/#jobs/#combat/#moods` в `#t-creature_panel`).
     pub fn worker_view_at(&self, x: f32, y: f32) -> Option<crate::hud::WorkerView> {
+        let (x, y) = (x / self.scale, y / self.scale);
         let screen = self.document.screen("hud")?;
-        let panel = worker_panel_rect(screen.rect("tab-creature-container")?);
-        let column = [panel[0] + 32.0, panel[1], 32.0, panel[3]];
+        let panel = worker_panel_rect(screen)?;
+        let column = [panel[0] + 96.0, panel[1], 32.0, panel[3]];
         if x < column[0] || y < column[1] || x > column[0] + column[2] || y > column[1] + column[3]
         {
             return None;
@@ -690,8 +709,9 @@ impl HudAssets {
     /// #workerFight`): `Some(None)` у total (фильтра нет), `Some(Some(state))`
     /// у idle/busy/fight (`zoomTo(idle)` и т.п.), `None` вне подписей.
     pub fn worker_state_at(&self, x: f32, y: f32) -> Option<Option<crate::hud::CreatureUiState>> {
+        let (x, y) = (x / self.scale, y / self.scale);
         let screen = self.document.screen("hud")?;
-        let panel = worker_panel_rect(screen.rect("tab-creature-container")?);
+        let panel = worker_panel_rect(screen)?;
         let label = worker_label_rect(panel, 0);
         let inside = x >= label[0]
             && x <= label[0] + label[2]
@@ -713,6 +733,7 @@ impl HudAssets {
     /// ресурсов верхней панели (у них нет `HudAction`, только эффекты) и
     /// элементы с действием.
     pub fn tooltip_target_at(&self, x: f32, y: f32) -> Option<TooltipTarget> {
+        let (x, y) = (x / self.scale, y / self.scale);
         let screen = self.document.screen("hud")?;
         let contains = |id: &str| {
             screen.rect(id).is_some_and(|rect| {
@@ -722,24 +743,15 @@ impl HudAssets {
                     && y <= rect[1] + rect[3]
             })
         };
-        if contains("manaButton") {
-            return Some(TooltipTarget::Mana);
-        }
-        if contains("heartHint") {
-            return Some(TooltipTarget::Heart);
-        }
-        if contains("goldButton") {
-            return Some(TooltipTarget::Gold);
-        }
-        if contains("payDayHint") {
-            return Some(TooltipTarget::PayDay);
+        if let Some(target) = self.top.target_at(x * self.scale, y * self.scale) {
+            return Some(target);
         }
         // Вкладка боя: у `fight`-контрола нет `HudAction`, но ПКМ по нему
         // зумит к следующей битве (`zoomToBattle`).
         if contains("battleButton") {
             return Some(TooltipTarget::Battle);
         }
-        Some(match self.hit(x, y)? {
+        Some(match self.hit(x * self.scale, y * self.scale)? {
             HudAction::PauseMenu => TooltipTarget::PauseMenu,
             HudAction::Query => TooltipTarget::MapQuery,
             HudAction::Sell => TooltipTarget::Sell,
@@ -771,6 +783,13 @@ impl HudAssets {
         active_tab: HudTab,
         scroll: i32,
     ) -> Option<HudAction> {
+        if self.top.gold_click_at(x, y) {
+            return Some(HudAction::GrabGold);
+        }
+        if self.top.blocks_world_at(x, y) {
+            return None;
+        }
+        let (x, y) = (x / self.scale, y / self.scale);
         let screen = self.document.screen("hud")?;
         if let Some(hit) = screen.hit(x, y) {
             if let Some(action) = HudAction::from_hit(&hit) {
@@ -792,23 +811,13 @@ impl HudAssets {
         }
         // Панель бесов (`workerAmount`) слева от прокрутки: её цифры делают
         // то же, что карточка беса (`pickUp`/`zoomTo` с состоянием).
-        if active_tab == HudTab::Creatures {
-            if let (Some(rect), Some(items)) = (screen.rect("tab-creature-scroll"), state_items) {
-                let panel = [rect[0] - 35.0, rect[1], 32.0, 128.0];
-                let inside = x >= panel[0]
-                    && y >= panel[1]
-                    && x <= panel[0] + panel[2]
-                    && y <= panel[1] + panel[3];
-                if inside {
-                    if let Some(worker) = items.iter().find(|item| item.is_worker) {
-                        return Some(HudAction::Item(active_tab, worker.id, worker.kind));
-                    }
-                }
+        if active_tab == HudTab::Creatures && self.worker_state_at(x * self.scale, y * self.scale).is_some() {
+            if let Some(worker) = state_items.and_then(|items| items.iter().find(|item| item.is_worker)) {
+                return Some(HudAction::Item(active_tab, worker.id, worker.kind));
             }
         }
-        // Стрелки прокрутки вкладки (`#forward`/`#back` в `tabScroll`,
-        // вертикальная полоса 32px слева от контента).
-        if let Some(rect) = screen.rect("tab-scroll") {
+        // Hit testing uses the same body coordinates as the icon renderer.
+        if let Some(rect) = tab_scroll_rect(screen, active_tab) {
             let arrow = |top: bool| {
                 let half = rect[3] / 2.0;
                 let y0 = if top { rect[1] } else { rect[1] + half };
@@ -823,14 +832,14 @@ impl HudAssets {
         }
         // Иконки вкладки: прямоугольник контента и сетка потока.
         if let Some(items) = state_items {
-            let content_id = match active_tab {
-                HudTab::Creatures => "tab-creature-content",
-                HudTab::Rooms => "tab-room-content",
-                HudTab::Spells => "tab-spell-content",
-                HudTab::Workshop => "tab-workshop-content",
-            };
-            if let Some(area) = screen.rect(content_id) {
-                if let Some(index) = tab_item_index_at(area, items.len(), scroll, x, y) {
+            let items = tab_grid_items(active_tab, items);
+            if let Some(area) = tab_grid_rect(screen, active_tab) {
+                let index = if active_tab == HudTab::Creatures {
+                    portrait_index_at(area, items.len(), scroll, x, y)
+                } else {
+                    tab_item_index_at(area, items.len(), scroll, x, y)
+                };
+                if let Some(index) = index {
                     return Some(HudAction::Item(active_tab, items[index].id, items[index].kind));
                 }
             }
@@ -847,11 +856,10 @@ impl HudAssets {
         if contains("callToArms") {
             return Some(HudAction::CallToArms);
         }
-        // Золото верхней панели (`goldButton`, onClick `grabGold()`).
-        if contains("goldButton") {
-            return Some(HudAction::GrabGold);
-        }
         // Кнопки миникарты тоже могут перекрываться внутренними узлами.
+        if contains("mapQueryButton") {
+            return Some(HudAction::Query);
+        }
         if contains("menuButton") {
             return Some(HudAction::PauseMenu);
         }
@@ -871,6 +879,26 @@ impl HudAssets {
             && y <= sell[1] + sell[3];
         contains.then_some(HudAction::Sell)
     }
+}
+
+fn minimap_image_rect(screen: &ok_ui::Screen) -> Option<[f32; 4]> {
+    let [fx, fy, fw, fh] = screen.rect("minimapFrame")?;
+    let [_, _, w, h] = screen.rect("minimapImage")?;
+    let side = w.min(h).min(fw).min(fh);
+    (side > 0.0).then_some([
+        fx + (fw - side) * 0.5,
+        fy + (fh - side) * 0.5,
+        side,
+        side,
+    ])
+}
+
+fn message_cells(x: f32, y: f32, right: f32, height: f32, count: usize, scale: f32) -> Vec<[f32; 4]> {
+    (0..count)
+        .map(|index| [x + index as f32 * 44.0, y, 42.0, height])
+        .take_while(|rect| rect[0] + rect[2] <= right)
+        .map(|rect| scaled_rect(rect, scale))
+        .collect()
 }
 
 /// Отступ иконки вкладки в `CustomScroll` (`ICON_MARGIN`).
@@ -942,98 +970,117 @@ fn tab_item_index_at(
     let row_height = tab_row_height(area, count);
     let step = row_height + TAB_ICON_MARGIN;
     let row = (((y - area[1]) / row_height) as usize).min(rows - 1);
-    let column = (((x - area[0]) / step) as usize) + scroll.max(0) as usize;
+    let offset_x = x - area[0];
+    let visible_column = (offset_x / step) as usize;
+    if offset_x - visible_column as f32 * step >= row_height {
+        return None;
+    }
+    let column = visible_column + scroll.max(0) as usize;
     // Иконка i в ряду row имеет колонку i / rows.
     let index = column * rows + row;
     (index < count).then_some(index)
 }
 
-/// Полоса `workerAmount` (128px высотой) в начале `tab-creature-container`:
-/// x контейнера, y прокрутки, 32px ширины (картинка выступает за панель).
-fn worker_panel_rect(container: [f32; 4]) -> [f32; 4] {
-    [container[0], container[1], 32.0, 128.0]
+// XML describes a 64px button for each customTab; Nifty puts each
+// tab's contents in a separate body. Anchor that body to the HUD background,
+// not to the children laid out inside the Rust tab-button rectangles.
+fn tab_body_rect(screen: &ok_ui::Screen) -> Option<[f32; 4]> {
+    let group = screen.rect("tabs-hud")?;
+    let background = screen.rect("bottomBackgroundPanel")?;
+    let button = screen.rect(HudTab::Creatures.id())?;
+    let x = group[0].max(background[0]) + 6.0;
+    let y = (button[1] + button[3]).max(background[1]) + 4.0;
+    let right = (group[0] + group[2]).min(background[0] + background[2]) - 6.0;
+    let bottom = (group[1] + group[3]).min(background[1] + background[3]) - 4.0;
+    (right > x && bottom > y).then_some([x, y, right - x, bottom - y])
 }
 
-/// Подпись бесов `line` (0..4) в 64px колонке после панели режима:
-/// ширина 64px от `panel[0] + 64`, высота панели на четверть.
+fn tab_scroll_rect(screen: &ok_ui::Screen, tab: HudTab) -> Option<[f32; 4]> {
+    let [x,y,w,h] = tab_body_rect(screen)?;
+    let prefix = if tab == HudTab::Creatures { 132.0 } else { 0.0 };
+    (w > prefix + 32.0).then_some([x + prefix, y, 32.0, h.min(128.0)])
+}
+
+fn tab_grid_rect(screen: &ok_ui::Screen, tab: HudTab) -> Option<[f32; 4]> {
+    let [x,y,w,h] = tab_body_rect(screen)?;
+    let prefix = if tab == HudTab::Creatures { 204.0 } else { 36.0 };
+    (w > prefix).then_some([x + prefix, y, w - prefix, h.min(128.0)])
+}
+
+fn worker_equal_rect(screen: &ok_ui::Screen) -> Option<[f32; 4]> {
+    let [x, y, w, h] = tab_body_rect(screen)?;
+    (w >= 200.0).then_some([x + 168.0, y, 32.0, h.min(128.0)])
+}
+
+// CreaturePortraitScrollControl keeps one horizontal strip of 64×128 portraits
+// (3px left margin). Other tabs continue to use FlowLayoutControl's square grid.
+const PORTRAIT_MARGIN: f32 = 3.0;
+
+fn portrait_width(area: [f32; 4]) -> f32 {
+    (area[3] * 0.5).min(64.0)
+}
+
+fn portrait_slots(area: [f32; 4]) -> usize {
+    (area[2] / (portrait_width(area) + PORTRAIT_MARGIN)) as usize
+}
+
+pub fn max_scroll_for(tab: HudTab, area: [f32; 4], count: usize) -> i32 {
+    if tab == HudTab::Creatures {
+        count.saturating_sub(portrait_slots(area).max(1)) as i32
+    } else {
+        tab_max_scroll(area, count)
+    }
+}
+
+fn portrait_rect(area: [f32; 4], count: usize, scroll: i32, index: usize) -> Option<[f32; 4]> {
+    let first = scroll.clamp(0, max_scroll_for(HudTab::Creatures, area, count)) as usize;
+    let slot = index.checked_sub(first)?;
+    if index >= count || slot >= portrait_slots(area) {
+        return None;
+    }
+    let width = portrait_width(area);
+    Some([area[0] + PORTRAIT_MARGIN + slot as f32 * (width + PORTRAIT_MARGIN), area[1], width, area[3]])
+}
+
+fn portrait_index_at(area: [f32; 4], count: usize, scroll: i32, x: f32, y: f32) -> Option<usize> {
+    let relative_x = x - area[0];
+    if relative_x < 0.0 || relative_x >= area[2] || y < area[1] || y >= area[1] + area[3] {
+        return None;
+    }
+    let step = portrait_width(area) + PORTRAIT_MARGIN;
+    let slot = (relative_x / step) as usize;
+    if slot >= portrait_slots(area) || relative_x - slot as f32 * step < PORTRAIT_MARGIN {
+        return None;
+    }
+    let first = scroll.clamp(0, max_scroll_for(HudTab::Creatures, area, count)) as usize;
+    let index = first + slot;
+    (index < count).then_some(index)
+}
+
+/// The imp entry stays in the HUD model for pickup/zoom, not in the normal grid.
+pub(crate) fn tab_grid_items(tab: HudTab, items: &[crate::hud::HudTabItem]) -> &[crate::hud::HudTabItem] {
+    if tab == HudTab::Creatures && items.first().is_some_and(|item| item.is_worker) {
+        &items[1..]
+    } else {
+        items
+    }
+}
+
+fn worker_panel_rect(screen: &ok_ui::Screen) -> Option<[f32; 4]> {
+    let [x,y,w,h] = tab_body_rect(screen)?;
+    (w >= 128.0).then_some([x, y, 128.0, h.min(128.0)])
+}
+
 fn worker_label_rect(panel: [f32; 4], line: usize) -> [f32; 4] {
     let quarter = panel[3] / 4.0;
-    [panel[0] + 64.0, panel[1] + quarter * line as f32, 64.0, quarter]
+    [panel[0] + 32.0, panel[1] + quarter * line as f32, 64.0, quarter]
 }
 
-/// Сектор `ProgressIndicator.frag` из прямоугольника `rect` (обычно
-/// квадрат иконки): `sweep < progress` от «12 часов» по часовой стрелке,
-/// где `sweep = (-atan(x, -y) + PI) / (2 PI)`.
-///
-/// `DrawCommand` умеет только текстурированные прямоугольники, поэтому
-/// сектор нарезается горизонтальными полосами высоты 2 px; в каждой полосе
-/// непрерывный участок сектора становится одним прямоугольником со своими
-/// UV, так что текстура остаётся на своём месте.
-fn progress_sector_commands(
-    rect: [f32; 4],
-    progress: f32,
-    texture: &str,
-    color: u32,
-) -> Vec<DrawCommand> {
-    let progress = progress.clamp(0.0, 1.0);
-    let mut commands = Vec::new();
-    if progress <= 0.0 {
-        return commands;
-    }
-    let centre = [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5];
-    let radius = rect[2].min(rect[3]) * 0.5;
-    let covered = |dx: f32, dy: f32| {
-        dx.atan2(-dy).rem_euclid(std::f32::consts::TAU)
-            < progress * std::f32::consts::TAU
-    };
-    let band = 2.0;
-    let sample = 2.0;
-    let mut row_y = centre[1] - radius;
-    while row_y < centre[1] + radius {
-        let dy = (row_y + band * 0.5 - centre[1]).min(radius);
-        let half = (radius * radius - dy * dy).max(0.0).sqrt();
-        let mut segment: Option<(f32, f32)> = None;
-        let flush = |span: (f32, f32), commands: &mut Vec<DrawCommand>| {
-            let u0 = ((span.0 - rect[0]) / rect[2].max(1.0)).clamp(0.0, 1.0);
-            let u1 = ((span.1 - rect[0]) / rect[2].max(1.0)).clamp(0.0, 1.0);
-            let v0 = ((row_y - rect[1]) / rect[3].max(1.0)).clamp(0.0, 1.0);
-            let v1 = ((row_y + band - rect[1]) / rect[3].max(1.0)).clamp(0.0, 1.0);
-            commands.push(DrawCommand {
-                rect: [span.0, row_y, span.1 - span.0, band],
-                kind: DrawKind::Image {
-                    texture: texture.to_string(),
-                    uv: [u0, v0, u1, v1],
-                    color,
-                },
-            });
-        };
-        let mut sx = centre[0] - half;
-        while sx <= centre[0] + half {
-            let inside = covered(sx - centre[0], dy);
-            match (&mut segment, inside) {
-                (None, true) => segment = Some((sx, sx + sample)),
-                (Some((_, end)), true) => *end = sx + sample,
-                (Some(span), false) => {
-                    flush((span.0, span.1.min(centre[0] + half)), &mut commands);
-                    segment = None;
-                }
-                (None, false) => {}
-            }
-            sx += sample;
-        }
-        if let Some((start, end)) = segment {
-            flush((start, end.min(centre[0] + half)), &mut commands);
-        }
-        row_y += band;
-    }
-    commands
-}
-
-/// Иконки вкладки: `GuiIconControl` (64px картинка `room_<id>.png`).
 /// Путь к заглушке иконки неизученной комнаты и к самой иконке.
 fn draw_tab_items(
     commands: &mut Vec<DrawCommand>,
     area: [f32; 4],
+    tab: HudTab,
     items: &[crate::hud::HudTabItem],
     available: &std::collections::HashSet<String>,
     hovered: Option<i16>,
@@ -1043,21 +1090,33 @@ fn draw_tab_items(
     let height = tab_row_height(area, items.len());
     let step = height + TAB_ICON_MARGIN;
     for (index, item) in items.iter().enumerate() {
-        let row = index % rows;
-        let column = index / rows;
-        let x = area[0] + column as f32 * step - scroll.max(0) as f32 * step;
-        if x + height <= area[0] || x >= area[0] + area[2] {
+        let rect = if tab == HudTab::Creatures {
+            let Some(rect) = portrait_rect(area, items.len(), scroll, index) else { continue };
+            rect
+        } else {
+            let row = index % rows;
+            let column = index / rows;
+            let x = area[0] + column as f32 * step - scroll.max(0) as f32 * step;
+            if x + height <= area[0] || x >= area[0] + area[2] {
+                continue;
+            }
+            [x, area[1] + row as f32 * height, height, height]
+        };
+        // A dynamic card's artwork comes from KWD, not GameHUD.xml.
+        // The renderer resolves the original name through TextureCache (case,
+        // separators, .png and mip aliases) when it draws this command.
+        let Some(texture) = item.icon.as_deref().filter(|name| !name.is_empty())
+            .or(match item.kind {
+                crate::hud::HudItemKind::Room => Some("gui/rooms/tba"),
+                crate::hud::HudItemKind::Creature => Some("Logo"),
+                _ => None,
+            })
+        else {
             continue;
-        }
-        let y = area[1] + row as f32 * height;
-        let texture = item.icon.as_deref().unwrap_or(r"gui
-ooms	ba");
+        };
         let texture = texture.replace('\\', "/");
-        if !available.contains(&texture) {
-            continue;
-        }
         commands.push(DrawCommand {
-            rect: [x, y, height, height],
+            rect,
             kind: DrawKind::Image {
                 texture,
                 uv: [0.0, 0.0, 1.0, 1.0],
@@ -1068,7 +1127,7 @@ ooms	ba");
         // `createIcon` с `enabled=false` (`GUI_I_TAB_ELEMENT_DISABLED`).
         if !item.enabled {
             commands.push(DrawCommand {
-                rect: [x, y, height, height],
+                rect,
                 kind: DrawKind::Solid { color: 0x8000_0000 },
             });
         }
@@ -1077,7 +1136,7 @@ ooms	ba");
         // `updateSpellAffordability`).
         if item.enabled && !item.affordable {
             commands.push(DrawCommand {
-                rect: [x, y, height, height],
+                rect,
                 kind: DrawKind::Solid { color: 0xAA00_0000 },
             });
         }
@@ -1092,7 +1151,7 @@ ooms	ba");
             });
             if available.contains(&selected) {
                 commands.push(DrawCommand {
-                    rect: [x, y, height, height],
+                    rect,
                     kind: DrawKind::Image {
                         texture: selected,
                         uv: [0.0, 0.0, 1.0, 1.0],
@@ -1127,20 +1186,11 @@ fn draw_tab_item_texts(
     let Some((_, labels)) = CARD_SECTIONS.iter().find(|(mode, _)| *mode == view) else {
         return;
     };
-    let rows = tab_rows(area, items.len());
-    let height = tab_row_height(area, items.len());
-    let step = height + TAB_ICON_MARGIN;
     let padding = 6.0;
-    let inner_h = (height - padding * 2.0).max(0.0);
+    let inner_h = (area[3] - padding * 2.0).max(0.0);
     let line_h = inner_h / labels.len() as f32;
     for (index, item) in items.iter().enumerate() {
-        let row = index % rows;
-        let column = index / rows;
-        let x = area[0] + column as f32 * step - scroll.max(0) as f32 * step;
-        if x + height <= area[0] || x >= area[0] + area[2] {
-            continue;
-        }
-        let y = area[1] + row as f32 * height;
+        let Some([x, y, width, _]) = portrait_rect(area, items.len(), scroll, index) else { continue };
         for (line, label) in labels.iter().enumerate() {
             let text = item
                 .card_counts
@@ -1152,7 +1202,7 @@ fn draw_tab_item_texts(
                 rect: [
                     x + padding,
                     y + padding + line as f32 * line_h,
-                    (height - padding * 2.0).max(0.0),
+                    (width - padding * 2.0).max(0.0),
                     line_h,
                 ],
                 kind: DrawKind::Text {
@@ -1255,11 +1305,10 @@ fn draw_spell_recharge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hud::PayDayClock;
-    use ok_ui::UiDocument;
+    use crate::hud::{PayDayClock, TEX_PAY_DAY, TEX_PAY_DAY_RING};
 
     fn assets() -> HudAssets {
-        let document = UiDocument::parse(GAME_HUD_XML).expect("GameHUD.xml");
+        let document = hud_document().expect("GameHUD.xml");
         let mut available = std::collections::HashSet::new();
         let mut names = Vec::new();
         if let Some(screen) = document.screen("hud") {
@@ -1269,6 +1318,9 @@ mod tests {
         available.extend(names);
         HudAssets {
             document,
+            scale: DK2_HUD_SCALE,
+            top: OriginalTopHud::new(1024.0, 1.0),
+            bottom_collapsed: false,
             fonts: Vec::new(),
             available,
         }
@@ -1305,9 +1357,164 @@ mod tests {
             .expect("tab-room rect");
         assert_eq!(rect[3], 64.0);
         assert_eq!(
-            assets.hit(rect[0] + 32.0, rect[1] + 32.0),
+            assets.hit((rect[0] + 32.0) * assets.scale, (rect[1] + 32.0) * assets.scale),
             Some(HudAction::Tab(HudTab::Rooms))
         );
+    }
+
+    #[test]
+    fn dynamic_room_and_creature_icons_draw_and_can_be_clicked_without_xml_assets() {
+        use crate::hud::{HudItemKind, HudTabItem};
+
+        for (tab, kind, id, src, expected) in [
+            (HudTab::Rooms, HudItemKind::Room, 2, r"gui\rooms\lair", "gui/rooms/lair"),
+            (HudTab::Creatures, HudItemKind::Creature, 7, r"gui\portraits\goblin", "gui/portraits/goblin"),
+        ] {
+            let mut assets = assets();
+            assert!(!assets.available.contains(expected), "the XML does not declare this icon");
+            let items = vec![HudTabItem {
+                id,
+                kind,
+                icon: Some(src.into()),
+                enabled: true,
+                affordable: true,
+                discovered: true,
+                ..HudTabItem::default()
+            }];
+            let state = HudUiState {
+                active_tab: tab,
+                active_items: Some(items.clone()),
+                ..HudUiState::default()
+            };
+            let commands = assets.commands(1280.0, 720.0, &HudValues::default(), &state);
+            let icon = commands.iter().find(|command|
+                matches!(&command.kind, DrawKind::Image { texture, .. } if texture == expected)
+            ).expect("the UI renderer must get the dynamic texture name");
+            let [x, y, width, height] = icon.rect;
+            assert!(width > 0.0 && height > 0.0);
+            assert_eq!(
+                assets.hit_with_items(x + width / 2.0, y + height / 2.0, Some(&items), tab, 0),
+                Some(HudAction::Item(tab, id, kind)),
+            );
+        }
+    }
+
+    #[test]
+    fn imp_panel_uses_live_counts_clickable_labels_and_separate_portrait_below_tabs() {
+        use crate::hud::{CreatureUiState, HudCreatures, HudItemKind, HudTabItem, WorkerAmount, WorkerView};
+
+        for (width, height) in [(1024.0, 768.0), (1366.0, 704.0)] {
+            let mut assets = assets();
+            let worker_icon = "gui/portraits/imp";
+            let items = vec![
+                HudTabItem {
+                    id: 20, kind: HudItemKind::Creature, is_worker: true,
+                    icon: Some(worker_icon.into()), ..HudTabItem::default()
+                },
+                HudTabItem {
+                    id: 7, kind: HudItemKind::Creature, icon: Some("gui/portraits/goblin".into()),
+                    discovered: true, enabled: true, affordable: true, ..HudTabItem::default()
+                },
+            ];
+            let state = HudUiState { active_items: Some(items.clone()), ..HudUiState::default() };
+            let values = HudValues {
+                creatures: HudCreatures {
+                    workers: Some(WorkerAmount {
+                        creature_id: 20, total: 4, idle: 1, busy: 3, fight: 0,
+                        ..WorkerAmount::default()
+                    }),
+                    ..HudCreatures::default()
+                },
+                ..HudValues::default()
+            };
+            let commands = assets.commands(width, height, &values, &state);
+            assert!(image_texture(&commands, "Textures/GUI/Tabs/t-cp-imp.png"));
+            assert!(image_texture(&commands, "Textures/GUI/Creatures/Evil/imp-bg.png"));
+            assert!(image_texture(&commands, "gui/portraits/goblin"));
+            assert!(!image_texture(&commands, worker_icon), "imps only use the separate panel");
+            let screen = assets.document.screen("hud").unwrap();
+            let panel = worker_panel_rect(screen).expect("worker panel");
+            let tab = screen.rect(HudTab::Creatures.id()).unwrap();
+            let cards = tab_grid_rect(screen, HudTab::Creatures).unwrap();
+            assert!(panel[1] >= tab[1] + tab[3]);
+            assert!(panel[0] + panel[2] <= cards[0]);
+            for (line, (count, filter)) in [
+                ("4", None), ("1", Some(CreatureUiState::Idle)),
+                ("3", Some(CreatureUiState::Busy)), ("0", Some(CreatureUiState::Fight)),
+            ].into_iter().enumerate() {
+                let rect = scaled_rect(worker_label_rect(panel, line), assets.scale);
+                let x = rect[0] + rect[2] / 2.0;
+                let y = rect[1] + rect[3] / 2.0;
+                assert!(commands.iter().any(|cmd| cmd.rect == rect
+                    && matches!(&cmd.kind, DrawKind::Text { text, .. } if text == count)));
+                assert_eq!(assets.worker_state_at(x, y), Some(filter));
+                assert_eq!(assets.hit_with_items(x, y, Some(&items), HudTab::Creatures, 0),
+                    Some(HudAction::Item(HudTab::Creatures, 20, HudItemKind::Creature)));
+            }
+            assert_eq!(assets.worker_view_at((panel[0] + 112.0) * assets.scale, (panel[1] + 0.4 * panel[3]) * assets.scale),
+                Some(WorkerView::Jobs));
+        }
+    }
+
+    #[test]
+    fn portraits_show_only_whole_slots_scroll_one_at_a_time_and_share_hit_geometry() {
+        use crate::hud::{HudItemKind, HudTabItem, WorkerView};
+        let area = [30.0, 100.0, 167.0, 128.0];
+        let items: Vec<_> = (1..=4).map(|id| HudTabItem {
+            id, kind: HudItemKind::Creature, icon: Some(format!("portrait{id}")),
+            ..HudTabItem::default()
+        }).collect();
+        assert_eq!(max_scroll_for(HudTab::Creatures, area, items.len()), 2);
+        let mut commands = Vec::new();
+        draw_tab_items(&mut commands, area, HudTab::Creatures, &items, &Default::default(), None, 1);
+        draw_tab_item_texts(&mut commands, area, &items, WorkerView::Total, 1);
+        for (index, x) in [(1, 33.0), (2, 100.0)] {
+            let rect = portrait_rect(area, items.len(), 1, index).unwrap();
+            assert_eq!(rect, [x, 100.0, 64.0, 128.0]);
+            assert!(commands.iter().any(|c| c.rect == rect && matches!(&c.kind,
+                DrawKind::Image { texture, .. } if texture == &format!("portrait{}", index + 1))));
+            assert!(commands.iter().any(|c| c.rect == [x + 6.0, 106.0, 52.0, 116.0]
+                && matches!(&c.kind, DrawKind::Text { .. })));
+            assert_eq!(portrait_index_at(area, items.len(), 1, x + 32.0, 200.0), Some(index));
+        }
+        assert_eq!(portrait_index_at(area, 4, 1, 98.0, 160.0), None); // 3px margin
+        assert_eq!(portrait_index_at(area, 4, 1, 170.0, 160.0), None); // clipped partial slot
+        assert!(!image_texture(&commands, "portrait1"));
+        assert!(!image_texture(&commands, "portrait4"));
+        assert_eq!(portrait_index_at(area, 4, 50, 65.0, 160.0), Some(2)); // clamps after resize/removal
+    }
+
+    #[test]
+    fn worker_equal_mode_and_arrows_render_in_body_without_static_xml_texture_list() {
+        use crate::hud::WorkerView;
+        let mut assets = assets();
+        assets.available.clear();
+        for view in [WorkerView::Total, WorkerView::Jobs, WorkerView::Fights, WorkerView::Moods] {
+            let state = HudUiState { worker_view: view, ..HudUiState::default() };
+            let commands = assets.commands(1366.0, 704.0, &HudValues::default(), &state);
+            let screen = assets.document.screen("hud").unwrap();
+            let equal = worker_equal_rect(screen).unwrap();
+            let scroll = tab_scroll_rect(screen, HudTab::Creatures).unwrap();
+            let grid = tab_grid_rect(screen, HudTab::Creatures).unwrap();
+            let tex = format!("Textures/GUI/Tabs/t-cp-{}.png", view.name());
+            assert!(commands.iter().any(|c| c.rect == scaled_rect(equal, assets.scale) && matches!(&c.kind,
+                DrawKind::Image { texture, .. } if texture == &tex)));
+            assert!(image_texture(&commands, "Textures/GUI/Pages/page_forward.png"));
+            assert_eq!(scroll[1], equal[1]);
+            assert!(scroll[0] + scroll[2] <= equal[0] && equal[0] + equal[2] <= grid[0]);
+        }
+    }
+
+    #[test]
+    fn unknown_room_icon_uses_the_original_tba_resource_name() {
+        use crate::hud::HudTabItem;
+
+        let mut commands = Vec::new();
+        draw_tab_items(
+            &mut commands, [0.0, 0.0, 128.0, 128.0], HudTab::Rooms, &[HudTabItem::default()],
+            &std::collections::HashSet::new(), None, 0,
+        );
+        assert!(image_texture(&commands, "gui/rooms/tba"));
     }
 
     /// Кольцо дня выплаты: сектор на долю `timeLeft/period` лежит под
@@ -1333,16 +1540,11 @@ mod tests {
         let ring: Vec<_> = commands[..coin]
             .iter()
             .filter(|command| {
-                matches!(&command.kind, DrawKind::Image { texture, .. } if texture == TEX_PAYDAY_RING)
+                matches!(&command.kind, DrawKind::Image { texture, .. } if texture == TEX_PAY_DAY_RING)
             })
             .collect();
         assert!(!ring.is_empty(), "ring is drawn under the coin");
-        let rect = assets
-            .document
-            .screen("hud")
-            .expect("hud")
-            .rect("payDay")
-            .expect("payDay");
+        let rect = commands[coin].rect;
         let (origin, size) = ([rect[0], rect[1]], rect[2]);
         // Доля 0.25: сектор от «12 часов» по часовой стрелке, поэтому все
         // куски выше центра, и у каждого правый край правее центра.
@@ -1375,17 +1577,17 @@ mod tests {
 
         let menu = screen.rect("menuButton").expect("menu");
         assert_eq!(
-            assets.hit(menu[0] + 32.0, menu[1] + 8.0),
+            assets.hit((menu[0] + 32.0) * assets.scale, (menu[1] + 8.0) * assets.scale),
             Some(HudAction::PauseMenu)
         );
         let zoom = screen.rect("zoomButton").expect("zoom");
         assert_eq!(
-            assets.hit(zoom[0] + 32.0, zoom[1] + 8.0),
+            assets.hit((zoom[0] + 32.0) * assets.scale, (zoom[1] + 8.0) * assets.scale),
             Some(HudAction::Zoom)
         );
         let sell = screen.rect("tab-sell-content").expect("sell");
         assert_eq!(
-            assets.hit(sell[0] + 32.0, sell[1] + 32.0),
+            assets.hit((sell[0] + 32.0) * assets.scale, (sell[1] + 32.0) * assets.scale),
             Some(HudAction::Sell)
         );
         // `mapbf-00` (`playButtonSound`) — действие запроса миникарты.
@@ -1439,8 +1641,60 @@ mod tests {
             .expect("map frame command");
         assert!(live < frame, "live {live} must be under frame {frame}");
         let rect = commands[live].rect;
-        assert_eq!(rect[2], 180.0);
-        assert_eq!(rect[3], 180.0);
+        assert_eq!(rect[2], 180.0 * assets.scale);
+        assert_eq!(rect[3], 180.0 * assets.scale);
+    }
+
+    #[test]
+    fn dk2_bottom_strip_and_message_buttons_match_reference_anchors_after_resize() {
+        let mut assets = assets();
+        for (width, height) in [(1024.0, 768.0), (1366.0, 705.0), (640.0, 480.0)] {
+            let state = HudUiState { minimap_live: true, ..HudUiState::default() };
+            let commands = assets.commands(width, height, &HudValues::default(), &state);
+            let screen = assets.document.screen("hud").unwrap();
+            let physical = |id| scaled_rect(screen.rect(id).unwrap(), assets.scale);
+            let [map_x, map_y, map_w, map_h] = assets.minimap_rect().unwrap();
+            let rooms = physical(HudTab::Rooms.id());
+            let spells = physical(HudTab::Spells.id());
+            let creatures = physical(HudTab::Creatures.id());
+            let objective = physical("objectivesButton");
+            let visible = assets.system_message_rects(100);
+            let first = visible[0];
+            let last = visible.last().unwrap();
+            assert!(map_x + map_w <= creatures[0]);
+            assert!(map_y >= creatures[1] && map_y + map_h <= height);
+            assert!(first[0] >= objective[0] + objective[2] - 0.01);
+            assert!(first[0] > spells[0] + spells[2]);
+            assert!(last[0] + last[2] <= width - 240.0 * assets.scale + 0.01);
+            assert_eq!(assets.hit(rooms[0] + rooms[2] / 2.0, rooms[1] + rooms[3] / 2.0),
+                Some(HudAction::Tab(HudTab::Rooms)));
+            assert_eq!(assets.hit(first[0] + first[2] / 2.0, first[1] + first[3] / 2.0), None);
+            assert!(image_texture(&commands, "Textures/GUI/Map/north.png"));
+            assert!(image_texture(&commands, "Textures/GUI/Spells/reaper_talisman-00.png"));
+            if width == 1024.0 {
+                for (actual, expected) in [
+                    (creatures[0], 187.2), (creatures[1], 584.0), (creatures[2], 51.2),
+                    (objective[0], 444.8), (first[0], 480.0), (first[1], 584.0),
+                ] {
+                    assert!((actual - expected).abs() < 0.6, "{actual} vs {expected}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collapsing_card_panel_keeps_map_and_messages_without_capturing_world_below() {
+        let mut assets = assets();
+        let state = HudUiState { minimap_live: true, ..HudUiState::default() };
+        assets.commands(1024.0, 768.0, &HudValues::default(), &state);
+        let map = assets.minimap_rect();
+        let message = assets.system_message_rects(1);
+        let state = HudUiState { bottom_collapsed: true, ..state };
+        let commands = assets.commands(1024.0, 768.0, &HudValues::default(), &state);
+        assert_eq!(assets.minimap_rect(), map);
+        assert_eq!(assets.system_message_rects(1), message);
+        assert!(!assets.cursor_over_hud(500.0, 700.0));
+        assert!(!image_texture(&commands, "Textures/GUI/Tabs/t-cp-imp.png"));
     }
 
     /// Как в Nifty: без наведения кнопок нет, hover/select даёт `selected-*`.
