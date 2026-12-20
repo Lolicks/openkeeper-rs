@@ -1564,6 +1564,11 @@ impl World {
             return;
         }
         let Some(target) = hit.target else { return };
+        // The delayed hit can land after the target moves, but only while
+        // it has a position on the map. Picking it up removes Position in Java.
+        if self.creature(target).is_none_or(|creature| creature.removed || creature.hand_carried) {
+            return;
+        }
         // `getCombatPitDamage`: сначала поправка атакующего-бойца Арены,
         // затем — получающего удар; каждая применяется в целых процентах
         // последовательно (как в Java `damage * pct / 100`), до бонуса за спину.
@@ -1875,6 +1880,25 @@ mod tests {
         assert_eq!(events[0].target_id, 4);
         assert_ne!(events[0].target_id, target.0 as i32);
         assert_eq!(events[0].tile, Some((2, 2)));
+    }
+
+    /// Delayed melee cannot strike a creature whose map position was removed.
+    #[test]
+    fn delayed_melee_hit_cannot_land_off_map() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
+        let attacker = WorldCreatureId(0);
+        let target = WorldCreatureId(1);
+        world.creatures[attacker.0].melee.damage = 10;
+        for held in [true, false] {
+            world.creatures[target.0].hand_carried = held;
+            world.creatures[target.0].removed = !held;
+            world.creatures[attacker.0].melee_hit = Some(MeleeHit::creature(target, 0.0));
+            world.take_game_events();
+            world.release_melee_hit(&kwd, attacker, 1.0);
+            assert!(world.creatures[attacker.0].melee_hit.is_none());
+            assert!(world.creatures[target.0].damage.is_none());
+            assert!(world.take_game_events().is_empty());
+        }
     }
 
     /// C4: удалённый (`removed`) труп не занимает слот ближнего боя.

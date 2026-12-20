@@ -1268,8 +1268,19 @@ impl TriggerControl {
                     return compare(target.cmp(&value) as i32, comparison, 0);
                 }
                 // `PlayerTriggerControl.java:305-310`.
+                target_type::PLAYER_CREATURES_GROUPED => {
+                    let grouped = |owner| world.creatures().filter(|(_, c)| {
+                        c.owner_id == owner && c.health.is_some()
+                            && (c.party_id().is_some() || c.hero_party_id() != 0)
+                    }).count() as i32;
+                    let value = if data_u32(data, "flag") == 1 {
+                        data_u32(data, "value") as i32
+                    } else {
+                        grouped(player_id_or_keeper1(data_u16(data, "playerId") as u8))
+                    };
+                    return compare(grouped(player_id), comparison, value);
+                }
                 target_type::PLAYER_SLAPS
-                | target_type::PLAYER_CREATURES_GROUPED
                 | target_type::PLAYER_CREATURES_DYING => return false,
                 // LocalGameSession.isInTransition() — один флаг на всю сессию.
                 target_type::GUI_TRANSITION_ENDS => return !state.in_transition,
@@ -1357,8 +1368,10 @@ impl TriggerControl {
                     target_type::CREATURE_SLAPPED => {
                         Some(creature.is_some_and(|c| c.slap_started_at().is_some()))
                     }
-                    // `:62-66`: `isAttacked()` в Java всегда false.
-                    target_type::CREATURE_ATTACKED => Some(false),
+                    // Remember an actual hit, including projectile damage.
+                    target_type::CREATURE_ATTACKED => Some(
+                        world.creature_attackers.contains_key(&id)
+                    ),
                     target_type::CREATURE_IMPRISONED => {
                         Some(creature.is_some_and(|c| c.is_imprisoned()))
                     }
@@ -1561,11 +1574,39 @@ impl TriggerControl {
     ) -> Option<bool> {
         let ap = world.action_point(index)?;
         match condition {
-            // `:65-91`: Java считает существа на тайлах AP, но безусловно
-            // возвращает false в конце ветки — паритета ради только false.
-            target_type::AP_CONGREGATE_IN => Some(false),
-            // `:93-109`: Java возвращает false.
-            target_type::AP_POSESSED_CREATURE_ENTERS => Some(false),
+            target_type::AP_CONGREGATE_IN | target_type::AP_POSESSED_CREATURE_ENTERS => {
+                let player_id = data_u16(data, "playerId") as u8;
+                let target_id = data_u16(data, "targetId");
+                let target_type = data_u16(data, "targetType");
+                let possession = condition == target_type::AP_POSESSED_CREATURE_ENTERS;
+                let in_area = |position: [f32; 3]| {
+                    let x = position[0].round() as i32;
+                    let y = position[2].round() as i32;
+                    x >= ap.start_x as i32 && x <= ap.end_x as i32
+                        && y >= ap.start_y as i32 && y <= ap.end_y as i32
+                };
+                let count = match target_type {
+                    0 | 3 => world.creatures().filter(|(_, c)| {
+                        c.health.is_some()
+                            && !c.hand_carried()
+                            && (player_id == 0 || c.owner_id == player_id)
+                            && (target_id == 0 || c.creature_id == target_id as i16)
+                            && (!possession || c.possessed_movement().is_some())
+                            && in_area(c.position())
+                    }).count(),
+                    6 if !possession => world.objects().filter(|(_, object)| {
+                        (player_id == 0 || object.owner_id == player_id)
+                            && (target_id == 0 || u16::from(object.object_id) == target_id)
+                            && in_area(object.position)
+                    }).count(),
+                    _ => return Some(false),
+                };
+                Some(if possession {
+                    count > 0
+                } else {
+                    compare(count as i32, comparison, data_u32(data, "value") as i32)
+                })
+            }
             // `:110-125`: число тайлов AP, принадлежащих игроку.
             target_type::AP_CLAIM_PART_OF => {
                 let player_id = data_u16(data, "playerId") as u8;
@@ -4660,6 +4701,55 @@ mod tests {
         assert!(world.keeper(3).expect("keeper 3").result_claimed());
     }
 
+    /// Связь контролов существа и игрока: смерть устанавливает флаг,
+    /// игрок ждёт окончания перехода и таймер, затем фиксирует победу.
+    #[test]
+    fn creature_death_unlocks_timed_player_victory() {
+        use ok_assets::kwd::catalog::Player;
+
+        let mut kwd = creature_instance_kwd(
+            vec![
+                generic(1, target_type::CREATURE_KILLED, None, 1, 0, 2, &[]),
+                action(2, action_type::FLAG, 0, &[
+                    ("flagId", 20), ("flag", flag_action_type::EQUAL | flag_action_type::VALUE),
+                    ("value", 1),
+                ]),
+                generic(3, target_type::FLAG, Some(comparison_type::EQUAL_TO),
+                    1, 0, 4, &[("targetId", 20), ("flag", 1), ("value", 1)]),
+                generic(4, target_type::GUI_TRANSITION_ENDS, None, 1, 5, 6, &[]),
+                generic(5, target_type::TIMER, Some(comparison_type::GREATER_OR_EQUAL_TO),
+                    1, 0, 7, &[("targetId", 12), ("flag", 1), ("value", 6)]),
+                action(6, action_type::INITIALIZE_TIMER, 0, &[("timerId", 12)]),
+                action(7, action_type::WIN_GAME, 0, &[]),
+            ],
+            1,
+            0,
+        );
+        kwd.players = Some([(3, Player {
+            player_id: 3,
+            trigger_id: 3,
+            ..Player::default()
+        })].into());
+        let mut world = build_world(&kwd, &[3]);
+        let id = world.creatures().next().expect("scripted creature").0;
+        let mut system = TriggerSystem::new();
+        for _ in 0..10 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(system.state().flag(20), 0);
+        assert_eq!(world.game_result(3), GameResult::None);
+        world.creature_mut(id).expect("scripted creature").health = None;
+        for _ in 0..4 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(system.state().flag(20), 1);
+        assert_eq!(world.game_result(3), GameResult::None);
+        for _ in 0..20 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(world.game_result(3), GameResult::Won);
+    }
+
     /// В уровневом дереве `WIN_GAME` — no-op (`TriggerControl` default):
     /// результат не фиксируется.
     #[test]
@@ -5201,12 +5291,12 @@ mod tests {
         assert_eq!(world.creatures().count(), before);
     }
 
-    /// `AP_CONGREGATE_IN` и `OBJECT_CLAIMED` в Java — безусловный false.
+    /// A zero threshold succeeds even in an empty action point.
     #[test]
-    fn ap_congregate_and_object_claimed_are_false_like_java() {
+    fn ap_congregate_checks_threshold_and_object_claimed_stays_false() {
         use ok_assets::kwd::things::{ActionPoint, ObjectThing, Thing};
 
-        // AP_CONGREGATE_IN: существо игрока на тайлах AP, условие всё равно false.
+        // AP_CONGREGATE_IN: an empty area meets a threshold of zero.
         let kwd = instance_kwd(
             vec![
                 generic(
@@ -5244,7 +5334,7 @@ mod tests {
         for _ in 0..3 {
             system.tick(&kwd, &mut world, 0.0, 1.0);
         }
-        assert_eq!(system.state().flag(11), 0, "Java возвращает false");
+        assert_eq!(system.state().flag(11), 1);
 
         // OBJECT_CLAIMED: объект игрока, условие всё равно false.
         let kwd = instance_kwd(
