@@ -436,6 +436,14 @@ pub fn build_quad(
 
 /// Порт `findTerrainBatch`: одна связная область (N/E/S/W, без диагоналей)
 /// тайлов с одинаковым эффективным terrain (bridge-terrain заменяет terrain).
+// Match Java's getTerrain(tile) before applying a bridge substrate. A hidden
+// liquid tile may resolve to rock and must not enter the visible lake batch.
+fn surface_terrain_id(world: &World, kwd: &KwdFile, tile: &TileState) -> u8 {
+    let rendered_id = world.render_terrain_id(tile.x, tile.y).unwrap_or(tile.terrain_id);
+    kwd.terrain_bridge(tile.bridge, rendered_id)
+        .map_or(rendered_id, |terrain| terrain.terrain_id)
+}
+
 fn find_terrain_batch(
     world: &World,
     kwd: &KwdFile,
@@ -450,10 +458,7 @@ fn find_terrain_batch(
     let Some(tile) = world.tile(p.0, p.1) else {
         return;
     };
-    let effective_id = kwd
-        .terrain_bridge(tile.bridge, tile.terrain_id)
-        .map(|terrain| terrain.terrain_id)
-        .unwrap_or(tile.terrain_id);
+    let effective_id = surface_terrain_id(world, kwd, tile);
     if effective_id != terrain_id {
         return;
     }
@@ -501,10 +506,7 @@ pub fn build_surface_animated(
         // Порт `MapViewController.refreshWaterAndLavaSurfaces` +
         // `findTerrainBatch`: поверхность рисуется и под мостами, когда
         // bridge-terrain заменяет terrain тайла (вода/лава под комнатой).
-        let effective_id = kwd
-            .terrain_bridge(tile.bridge, tile.terrain_id)
-            .map(|terrain| terrain.terrain_id)
-            .unwrap_or(tile.terrain_id);
+        let effective_id = surface_terrain_id(world, kwd, tile);
         if effective_id != terrain_id || visited.contains(&(tile.x, tile.y)) {
             continue;
         }
@@ -563,6 +565,30 @@ pub fn build_surface_quads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_liquid_only_enters_surface_after_script_reveal() {
+        use ok_assets::kwd::{BridgeTerrainType, GameMap, LevelInfo, Tile};
+        const ROCK: u8 = 1;
+        const WATER: u8 = 2;
+        let kwd = KwdFile {
+            level: Some(LevelInfo::default()),
+            map: Some(GameMap { width: 3, height: 3, tiles: vec![Tile {
+                terrain_id: WATER, player_id: 2, bridge: BridgeTerrainType::None, unknown: 0,
+            }; 9] }),
+            terrain_tiles: Some([
+                (ROCK, Terrain { terrain_id: ROCK, name: "Rock".into(), flags: terrain_flag::SOLID, ..Terrain::default() }),
+                (WATER, Terrain { terrain_id: WATER, flags: terrain_flag::WATER | terrain_flag::CONSTRUCTION_TYPE_WATER, ..Terrain::default() }),
+            ].into_iter().collect()),
+            ..KwdFile::default()
+        };
+        let mut world = World::new(&kwd, &[3]).unwrap();
+        assert_eq!(build_surface(&world, &kwd, WATER).len(), 9 * 6);
+        world.enable_fog_of_war(&kwd, 3);
+        assert!(build_surface(&world, &kwd, WATER).is_empty());
+        world.fog_of_war_mut().unwrap().reveal_script_tiles(&[(1, 1)], true);
+        assert_eq!(build_surface(&world, &kwd, WATER).len(), 6);
+    }
 
     #[test]
     fn full_surround_is_piece_3() {

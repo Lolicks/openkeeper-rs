@@ -642,6 +642,7 @@ const REAPER_MANA_CHECK_INTERVAL_SECONDS: f64 = 1.0;
 pub(super) struct Frozen {
     pub(super) start_time: f64,
     pub(super) duration: f64,
+    pub(super) applied_to_ai: bool,
 }
 
 /// Порт компонента `Poisoned`: урон яда каждый такт, пока не вышли тики
@@ -753,9 +754,9 @@ pub struct WorldCreature {
     /// `CreatureComponent.creatureId` (`short` в Java).
     pub creature_id: i16,
     /// `CreatureComponent.name` (`Utils.generateCreatureName`).
-    name: String,
+    pub(super) name: String,
     /// `CreatureComponent.bloodType` (`Utils.generateBloodType`).
-    blood_type: String,
+    pub(super) blood_type: String,
     pub owner_id: u8,
     /// `Owner.controlId`: хранитель, управляющий существом. У свободного
     /// существа совпадает с `owner_id`, у пленника — держатель.
@@ -884,8 +885,11 @@ pub struct WorldCreature {
     pub hero_objective_target: i32,
     /// Independently retained action-point target, as in Java Objective.
     pub(crate) hero_objective_action_point_id: i32,
+    pub(crate) hero_objective_player_id: u8,
+    pub(crate) waypoint_destination: Option<(u8, Point)>,
     /// Следующий шаг WORK: смена точки либо движение к выбранному пятну.
     pub(crate) waypoint_step: Option<super::hero_parties::WaypointStep>,
+    pub(crate) gold_theft: Option<super::hero_parties::HeroGoldTheft>,
     /// Компонент `PlayerObjective` (`CreatureTriggerControl.java:217-230`,
     /// действие `MAKE_OBJECTIVE`): объектив игрока на это существо —
     /// `PLAYER_OBJECTIVE_KILL`/`IMPRISON`/`CONVERT`; `None` — Off (targetId 0).
@@ -1244,6 +1248,12 @@ impl WorldCreature {
 
     /// Script's zero AP means no replacement, not clear the current route.
     pub(crate) fn set_scripted_hero_objective(&mut self, kind: u8, player: u8, point: i32) {
+        if (kind != self.hero_objective_kind || player != self.hero_objective_player_id)
+            && matches!(self.gold_theft, Some(super::hero_parties::HeroGoldTheft::ToGold { .. }))
+        {
+            self.gold_theft = None;
+        }
+        self.hero_objective_player_id = player;
         let on_route = self.hero_objective_kind == objective::SEND_TO_ACTION_POINT;
         if point != 0 {
             self.hero_objective_action_point_id = point;
@@ -1256,11 +1266,29 @@ impl WorldCreature {
         }
         self.hero_objective_kind = kind;
         self.waypoint_step = None;
+        self.waypoint_destination = None;
         self.hero_objective_target = if kind == objective::SEND_TO_ACTION_POINT {
             self.hero_objective_action_point_id
         } else {
             i32::from(player)
         };
+    }
+
+    /// PartyController copies the objective kind and AP, not the old
+    /// leader's target player or the state of his active task.
+    pub(super) fn inherit_party_objective(&mut self, kind: u8, ap: i32) {
+        self.hero_objective_kind = kind;
+        self.hero_objective_action_point_id = ap;
+        self.hero_objective_target = if kind == objective::SEND_TO_ACTION_POINT {
+            ap
+        } else {
+            i32::from(self.hero_objective_player_id)
+        };
+        self.waypoint_step = None;
+        self.waypoint_destination = None;
+        if matches!(self.gold_theft, Some(super::hero_parties::HeroGoldTheft::ToGold { .. })) {
+            self.gold_theft = None;
+        }
     }
 
     /// Компонент `PlayerObjective`: объектив игрока (`MAKE_OBJECTIVE`) —
@@ -1618,6 +1646,7 @@ struct Placed {
     hero_objective_kind: u8,
     hero_objective_target: i32,
     hero_objective_action_point_id: i32,
+    hero_objective_player_id: u8,
     /// `ReturnToHeroLair` из флага `RETURN_TO_HERO_LAIR` вещи `GoodCreature`;
     /// у прочих типов вещи — `false`.
     return_to_hero_lair: bool,
@@ -1746,6 +1775,10 @@ impl World {
                 hero_objective_kind,
                 hero_objective_target,
                 hero_objective_action_point_id,
+                hero_objective_player_id: match thing {
+                    Thing::GoodCreature(t) => t.objective_target_player_id,
+                    _ => 0,
+                },
                 return_to_hero_lair,
                 tool,
             });
@@ -1760,6 +1793,7 @@ impl World {
             hero_objective_kind,
             hero_objective_target,
             hero_objective_action_point_id,
+            hero_objective_player_id,
             return_to_hero_lair,
             tool,
         } in groups.into_iter().flatten()
@@ -1810,6 +1844,7 @@ impl World {
                 tool,
             );
             self.creatures[id.0].hero_objective_action_point_id = hero_objective_action_point_id;
+            self.creatures[id.0].hero_objective_player_id = hero_objective_player_id;
             if dropped {
                 // `SpawnType.DROP`: чужая Тюрьма/Пыточная по месту вещи
                 // (`getCreatureStateByMapLocation`).
@@ -1916,7 +1951,10 @@ impl World {
                 hero_objective_kind,
                 hero_objective_target,
                 hero_objective_action_point_id: 0,
+                hero_objective_player_id: 0,
+                waypoint_destination: None,
                 waypoint_step: None,
+                gold_theft: None,
                 player_objective: None,
                 return_to_hero_lair,
                 tool,
@@ -2146,6 +2184,7 @@ impl World {
             && creature.health.is_some()
             && !creature.hand_carried
             && !creature.falling
+            && !creature.pending_sacrifice
             && !creature.removed
     }
 
@@ -2369,6 +2408,25 @@ impl World {
 
     /// As in GameWorldController.drop(), validate against the picked tile but
     /// place the creature at the ray hit. The tile alone cannot recover X/Z.
+    /// Human input has the catalog available and commits temple offerings
+    /// in the same action, like GameWorldController.dropCreature.
+    pub fn drop_hand_creature_with_catalog(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        tile: (u16, u16),
+        position: [f32; 2],
+        player_id: u8,
+    ) -> bool {
+        if !self.drop_hand_creature_at_position_for_player(id, tile, position, player_id) {
+            return false;
+        }
+        if self.creatures[id.0].pending_sacrifice {
+            self.sacrifice_one(kwd, id);
+        }
+        true
+    }
+
     pub fn drop_hand_creature_at_position_for_player(
         &mut self,
         id: WorldCreatureId,
@@ -2397,10 +2455,18 @@ impl World {
                         .is_some_and(|state| !state.destroyed && state.owner_id == owner_id)
             });
 
+        // Java posts the drop before changing captive state, emitting any
+        // landing event or removing a temple offering.
+        self.emit_game_event(
+            GameEvent::new(GameEventType::Dropped).about_creature(id, creature_id, position),
+        );
         let electrocutable = self.hand_catalog.electrocutable_creatures.contains(&creature_id);
         let creature = &mut self.creatures[id.0];
         creature.lair_rest_on_landing = lair_rest;
         creature.pose.position = position;
+        // Java installs Position(0, ...) except on a torture device, which
+        // overrides the rotation in place_torture_victim below.
+        creature.pose.rotation = 0.0;
         creature.hand_carried = false;
         creature.fall_recovery = None;
         creature.stop_navigation();
@@ -2408,10 +2474,9 @@ impl World {
         // объявит касание пола, Java шлёт `CREATURE_LAND` сразу.
         let mut no_fall_landing = false;
         match effect {
-            // Порт `SacrificeController`: жертва следующим тактом
-            // (`tick_sacrifice`), без падения, как в `tortureOrImprisonment`.
+            // An offering has no landing event. The catalog-aware hand
+            // entry point commits it immediately while AI may defer it.
             DropRoomEffect::Sacrifice => {
-                no_fall_landing = true;
                 creature.falling = false;
                 creature.fall = None;
                 creature.pending_sacrifice = true;
@@ -2495,14 +2560,6 @@ impl World {
         // Порт `CreatureController.dropCreature`: статистика сбросов.
         self.player_stats_mut(owner_id)
             .creature_dropped_id(creature_id);
-        // `GameWorldController.drop`: `DROPPED` о существе на месте сброса.
-        self.emit_game_event(
-            GameEvent::new(GameEventType::Dropped).about_creature(
-                id,
-                creature_id,
-                position,
-            ),
-        );
         true
     }
 
@@ -2723,23 +2780,12 @@ impl World {
         // включая отсутствующих в `players`: дверь чужого владельца,
         // которого нет в списке игроков, ломают так же. Без хранителя
         // стороны врагов нет, как `levelInfo.getPlayer(side) == null`.
-        // Пока `vars.player_alliances` не посеяны в `Keeper`, союз уровня
-        // дополнительно исключает врага — тот же запасной путь, что у
-        // `combat::is_enemy_owner`.
         let side_id = creature.side_id();
         let mut enemy_owners = Vec::new();
         if creature.fighter {
-            if let Some(keeper) = self.keeper(side_id) {
-                let side = i32::from(side_id);
-                enemy_owners.extend((0..=u8::MAX).filter(|&other| {
-                    let enemy = i32::from(other);
-                    keeper.is_enemy(i16::from(other))
-                        && !kwd.vars.player_alliances.iter().any(|a| {
-                            let pair = (a.player_id_one, a.player_id_two);
-                            pair == (side, enemy) || pair == (enemy, side)
-                        })
-                }));
-            }
+            enemy_owners.extend(
+                (0..=u8::MAX).filter(|&other| self.is_enemy_owner(side_id, other)),
+            );
         }
         // Туннелирование: `KillPlayer.getNavigable` — рабочий герой
         // в одиночку (`Tunneller`, по диагонали не копает), партия —
@@ -2772,6 +2818,23 @@ impl World {
             party_follower: creature.party_id.is_some() && !creature.is_leader,
             tunnel,
         }
+    }
+
+    /// StealGold.findGoldTile asks for a path the entire active party can
+    /// take. The leader's actor alone would admit water/lava and flying paths
+    /// that a still-active follower could not use.
+    pub(super) fn hero_theft_agent(&self, kwd: &KwdFile, thief: &WorldCreature) -> CreatureAgent {
+        let mut agent = self.creature_agent(kwd, thief);
+        if let Some(party) = thief.party_id {
+            for member in self.creatures.iter().filter(|c| {
+                c.party_id == Some(party) && !c.is_incapacitated()
+            }) {
+                agent.movement.can_fly &= member.movement.can_fly;
+                agent.movement.can_walk_on_water &= member.movement.can_walk_on_water;
+                agent.movement.can_walk_on_lava &= member.movement.can_walk_on_lava;
+            }
+        }
+        agent
     }
 
     /// `CreatureFallSystem.processTick`: гравитация, приземление и
@@ -3595,7 +3658,10 @@ impl World {
             hero_objective_kind: 0,
             hero_objective_target: 0,
             hero_objective_action_point_id: 0,
+            hero_objective_player_id: 0,
+            waypoint_destination: None,
             waypoint_step: None,
+            gold_theft: None,
             player_objective: None,
             return_to_hero_lair: false,
             tool: false,

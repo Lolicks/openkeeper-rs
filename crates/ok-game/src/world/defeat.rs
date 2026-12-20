@@ -864,6 +864,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn lobby_players_not_map_flags_select_last_keeper_wins() {
+        let mut kwd = land_kwd();
+        kwd.players = Some(
+            [(PLAYER, player(PLAYER, false)), (KILLER, player(KILLER, true))]
+                .into_iter()
+                .collect(),
+        );
+        kwd.level.as_mut().unwrap().lvl_flags |= ok_assets::kwd::lev_flag::IS_SKIRMISH_LEVEL;
+        assert!(!World::new(&kwd, &[PLAYER, KILLER]).unwrap().last_keeper_wins());
+        kwd.level.as_mut().unwrap().lvl_flags &= !ok_assets::kwd::lev_flag::IS_SKIRMISH_LEVEL;
+        assert!(World::skirmish(&kwd, &format!("{KILLER}:0")).unwrap().last_keeper_wins());
+    }
+
     /// E23: без lastKeeperWins последнее вражеское Сердце оставляет Portal
     /// Gem (object 28) героев на своём тайле.
     #[test]

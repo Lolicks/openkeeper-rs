@@ -365,6 +365,46 @@ pub struct HudAssets {
     available: std::collections::HashSet<String>,
 }
 
+pub(crate) struct PossessionHud<'a> {
+    pub(crate) creature: &'a ok_assets::kwd::creatures::Creature,
+    pub(crate) focus: &'a str,
+    pub(crate) health_fraction: f32,
+    pub(crate) minimap_live: bool,
+}
+
+fn possession_ability_image(id: u8) -> Option<&'static str> {
+    Some(match id {
+        1 => "throw-mode", 2 => "sniper-mode", 3 => "bat-mode",
+        5 => "hypnotise-mode", 6 => "sneak-mode", 7 => "pray-mode",
+        _ => return None,
+    })
+}
+
+fn possession_image(id: &str, texture: String, square: u32) -> ok_ui::model::UiNode {
+    ok_ui::model::UiNode {
+        id: Some(id.into()),
+        tag: "image".into(),
+        attrs: [
+            ("filename".into(), texture),
+            ("width".into(), format!("{square}px")),
+            ("height".into(), format!("{square}px")),
+            ("valign".into(), "center".into()),
+        ].into(),
+        ..Default::default()
+    }
+}
+
+fn possession_panel<'a>(node: &'a mut ok_ui::model::UiNode, id: &str) -> Option<&'a mut ok_ui::model::UiNode> {
+    if node.id.as_deref() == Some(id) {
+        return Some(node);
+    }
+    node.children.iter_mut().find_map(|child| possession_panel(child, id))
+}
+
+fn possession_resource(resource: &ok_assets::kwd::art::ArtResource) -> String {
+    format!("Textures/{}.png", resource.name.replace('\\', "/"))
+}
+
 impl HudAssets {
     /// Разобрать `GameHUD.xml`, загрузить шрифты и проверить текстуры.
     ///
@@ -431,6 +471,93 @@ impl HudAssets {
             fonts,
             available,
         })
+    }
+
+    /// Original possession layout switches to a dedicated screen rather
+    /// than receiving clicks through the dungeon HUD. The Java screen only
+    /// populates the actual melee icon; creature-spell icons are not wired.
+    pub(crate) fn possession_commands(
+        &mut self,
+        width: f32,
+        height: f32,
+        values: &HudValues,
+        view: PossessionHud<'_>,
+    ) -> Vec<DrawCommand> {
+        let Some(screen) = self.document.screen_mut("possession") else { return Vec::new() };
+        let creature = view.creature;
+        let scale = hud_scale(width, height);
+        let (w, h) = (width / scale, height / scale);
+        for (id, value) in [("mana", values.mana), ("manaGet", values.mana_gain), ("manaLose", values.mana_loose)] {
+            screen.set_text(id, &value.to_string());
+        }
+        if let Some(panel) = possession_panel(&mut screen.root, "creature-icon") {
+            if let Some(icon) = &creature.icon1_resource {
+                panel.children = vec![possession_image("possessed-portrait", possession_resource(icon), 64)];
+            } else {
+                panel.children.clear();
+            }
+        }
+        if let Some(panel) = possession_panel(&mut screen.root, "creature-attacks") {
+            panel.children = creature.first_person_melee_resource.as_ref().map(|icon| {
+                possession_image("creature-melee", possession_resource(icon), 64)
+            }).into_iter().collect();
+        }
+        if let Some(panel) = possession_panel(&mut screen.root, "creature-abilities") {
+            panel.children = [creature.first_person_special_ability1, creature.first_person_special_ability2]
+                .into_iter().enumerate().filter_map(|(i, ability)| {
+                    let texture = possession_ability_image(ability)?;
+                    Some(possession_image(
+                        &format!("creature-ability_{}", i + 1),
+                        format!("Textures/GUI/Icons/1st-person/{texture}.png"),
+                        64,
+                    ))
+                }).collect();
+        }
+        let mut commands = Vec::new();
+        let tint = match creature.first_person_gamma_effect {
+            1 => 0x33_CC_00_00, 2 => 0x33_E6_00_E6,
+            3 => 0x1A_00_00_FF, 4 => 0x1A_FF_00_00,
+            _ => 0,
+        };
+        if tint != 0 {
+            commands.push(DrawCommand { rect: [0.0, 0.0, w, h], kind: DrawKind::Solid { color: tint } });
+        }
+        let filter = creature.first_person_filter_resource.as_ref().map(possession_resource)
+            .or_else(|| Some(match creature.creature_id {
+                12 => "Textures/GUI/Filters/F-FireFly.png",
+                13 => "Textures/GUI/Filters/F-Knight.png",
+                22 => "Textures/GUI/Filters/F-Black_Knight.png",
+                25 => "Textures/GUI/Filters/F-Guard.png",
+                _ => return None,
+            }.to_string()));
+        if let Some(filter) = filter {
+            commands.push(hud_image([0.0, 0.0, w, h], filter));
+        }
+        let mut layout = screen.layout(w, h);
+        let health = screen.rect("creature-health");
+        if let Some(rect) = health {
+            if let Some(bar) = layout.iter_mut().find(|cmd| cmd.rect == rect && matches!(&cmd.kind, DrawKind::Image { texture, .. } if texture.eq_ignore_ascii_case("Textures/GUI/Map/m-hp.png"))) {
+                bar.rect[2] *= view.health_fraction.clamp(0.0, 1.0);
+            }
+        }
+        if view.minimap_live {
+            if let Some(rect) = screen.rect("minimapImage") {
+                let frame = layout.iter().position(|cmd| matches!(&cmd.kind, DrawKind::Image { texture, .. } if texture.eq_ignore_ascii_case("Textures/GUI/Map/map-2.png"))).unwrap_or(layout.len());
+                layout.insert(frame, hud_image(rect, LIVE_TEXTURE_NAME));
+            }
+        }
+        commands.extend(layout);
+        if let Some(rect) = screen.rect(view.focus) {
+            commands.push(hud_image(rect, if view.focus == "creature-group" {
+                "Textures/GUI/Icons/selected_group.png"
+            } else {
+                "Textures/GUI/Icons/selected-creature.png"
+            }));
+        }
+        for command in &mut commands {
+            command.rect = scaled_rect(command.rect, scale);
+        }
+        commands
     }
 
     /// Собрать команды отрисовки экрана `hud` для физического viewport.
@@ -2189,4 +2316,41 @@ mod tests {
         let commands = assets.commands(1366.0, 704.0, &HudValues::default(), &state);
         assert!(!image_texture(&commands, HOVER_HEART));
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn possession_hud_uses_portrait_ability_and_focus_from_java_screen() {
+    let mut assets = HudAssets {
+        document: hud_document().unwrap(),
+        xml_layout: None,
+        scale: DK2_HUD_SCALE,
+        top: OriginalTopHud::new(1024.0, 1.0),
+        bottom_collapsed: false,
+        fonts: Vec::new(),
+        available: Default::default(),
+    };
+    let creature = ok_assets::kwd::creatures::Creature {
+        creature_id: 12,
+        first_person_special_ability1: 3,
+        ..Default::default()
+    };
+    let draw = assets.possession_commands(
+        1024.0, 768.0, &HudValues::default(),
+        PossessionHud {
+            creature: &creature,
+            focus: "creature-ability_1",
+            health_fraction: 0.5,
+            minimap_live: true,
+        },
+    );
+    let has_texture = |name: &str| draw.iter().any(|cmd| {
+        matches!(&cmd.kind, DrawKind::Image { texture, .. } if texture == name)
+    });
+    assert!(has_texture("Textures/GUI/Filters/F-FireFly.png"));
+    assert!(has_texture("Textures/GUI/Icons/1st-person/bat-mode.png"));
+    assert!(has_texture("Textures/GUI/Icons/selected-creature.png"));
+    assert!(has_texture(LIVE_TEXTURE_NAME));
+    assert!(!has_texture(TEX_MAP));
 }

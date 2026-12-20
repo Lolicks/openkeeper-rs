@@ -172,7 +172,10 @@ impl World {
             .creatures
             .iter()
             .map(|creature| {
-                (creature.training_started && creature.condition != CreatureCondition::Dead).then_some(
+                (creature.training_started
+                    && !creature.hand_carried
+                    && !creature.removed
+                    && creature.condition != CreatureCondition::Dead).then_some(
                     TrainingSnapshot {
                         level: creature.level,
                         experience: creature.experience,
@@ -184,12 +187,13 @@ impl World {
             })
             .collect();
 
-        // `experienceEntities`: существ с `CreatureAi`; труп из набора выбывает.
-        // В Rust потеря сознания снимает `ai_state`, но `CreatureAi` в Java
-        // остаётся, поэтому критерий — не труп, а не наличие `ai_state`.
+        // Java drops a creature out of the CreatureAi query on pickup or
+        // removal, including its accumulated work time. Unconsciousness
+        // alone is not a reason to exclude it.
         for index in 0..self.creatures.len() {
             let id = WorldCreatureId(index);
-            if self.creatures[index].condition == CreatureCondition::Dead {
+            let creature = &self.creatures[index];
+            if creature.hand_carried || creature.removed || creature.condition == CreatureCondition::Dead {
                 self.creatures[index].experience_work_time = None;
                 continue;
             }
@@ -464,7 +468,9 @@ impl World {
     /// переходом в точку (`GO_TO_LOCATION`, `KILL_PLAYER`).
     fn is_entity_working(&self, id: WorldCreatureId) -> bool {
         let creature = &self.creatures[id.0];
-        creature.ai_state == Some(AiState::Work) && creature.worker && has_worker_job(creature)
+        creature.ai_state == Some(AiState::Work)
+            && creature.worker
+            && (has_worker_job(creature) || self.gold_work.contains_key(&id))
     }
 
     /// `getCreatureExperienceGain`.
@@ -508,6 +514,7 @@ fn has_worker_job(creature: &super::WorldCreature) -> bool {
         return false;
     }
     creature.dig_work.is_some()
+        || creature.haul_work.is_some()
         || creature.research_work.is_some()
         || creature.eat_work.is_some()
         || creature.lair_work.is_some()
@@ -835,6 +842,41 @@ mod tests {
             }
         }
         trace.join(";")
+    }
+
+    #[test]
+    fn carried_creature_keeps_experience_and_resets_work_time() {
+        let kwd = fixture(&["held-loss", "0", "1:1:1:1:IDLE:-:-:10:100:0",
+            "worker=0,expnext=100", "-", "7,2,5,2"]);
+        let mut world = World::new(&kwd, &[OWNER]).unwrap();
+        let creature = &mut world.creatures[0];
+        creature.experience = 10;
+        creature.experience_work_time = Some(0.5);
+        creature.hand_carried = true;
+        world.tick_creature_experience(&kwd, 1.0 / 30.0);
+        assert_eq!(world.creatures[0].experience, 10);
+        assert_eq!(world.creatures[0].experience_work_time, None);
+
+        world.creatures[0].hand_carried = false;
+        world.tick_creature_experience(&kwd, 1.0 / 30.0);
+        assert_eq!(world.creatures[0].experience, 8);
+    }
+
+    #[test]
+    fn hauling_object_counts_as_worker_experience() {
+        let kwd = fixture(&["haul-xp", "0", "1:1:1:1:WORK:-:-:0:100:0",
+            "worker=1,expnext=100", "-", "7,2,5,0"]);
+        let mut world = World::new(&kwd, &[OWNER]).unwrap();
+        let creature = &mut world.creatures[0];
+        creature.ai_state = Some(AiState::Work);
+        creature.haul_work = Some(crate::world::dig_work::HaulWork::FetchObject {
+            object: crate::world::WorldObjectId(0),
+            storage: None,
+            phase: crate::world::dig_work::HaulPhase::Fetch,
+        });
+        world.tick_creature_experience(&kwd, 1.0);
+        world.tick_creature_experience(&kwd, 1.0);
+        assert_eq!(world.creatures[0].experience, 7);
     }
 
     #[test]

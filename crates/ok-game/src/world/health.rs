@@ -200,21 +200,39 @@ impl World {
         }
     }
 
-    /// `FreezeSystem.processTick`: оттаивание по истечении срока;
-    /// оглушённое заморозкой существо возвращается в `IDLE` сменой
-    /// состояния. В Java `changeState(IDLE)` исполняет `IDLE.enter` сразу,
-    /// здесь вход отложен флагом `landed_pending_idle` до такта ИИ
-    /// (`tick_researcher`/`tick_digger`); до него существо стоит в `STUNNED`.
+    /// Frozen survives a temporarily missing CreatureAi (e.g. possession).
+    /// Its duration starts at the hit, not when the AI returns.
+    pub(super) fn apply_frozen_to_ai(&mut self, id: WorldCreatureId, time: f64) {
+        let creature = &mut self.creatures[id.0];
+        if creature.removed || creature.hand_carried || creature.falling
+            || creature.possessed_movement.is_some()
+            || creature.frozen.is_none_or(|state| state.applied_to_ai)
+        {
+            return;
+        }
+        self.gold_work.remove(&id);
+        let creature = &mut self.creatures[id.0];
+        creature.exit_state();
+        creature.clear_tasks();
+        creature.stop_navigation();
+        creature.frozen.as_mut().expect("validated Frozen").applied_to_ai = true;
+        creature.ai_state = Some(super::AiState::Stunned);
+        creature.state_started_at = time;
+    }
+
+    /// `FreezeSystem.processTick`: apply newly eligible freezes, then thaw at
+    /// the original deadline. The normal AI phase re-enters Idle later.
     pub(super) fn tick_freeze(&mut self, time: f64) {
         for index in 0..self.creatures.len() {
-            let creature = &mut self.creatures[index];
-            if let Some(frozen) = creature.frozen {
-                if time >= frozen.start_time + frozen.duration {
-                    creature.frozen = None;
-                    if creature.ai_state == Some(super::AiState::Stunned) {
-                        creature.landed_pending_idle = true;
-                    }
+            let Some(frozen) = self.creatures[index].frozen else { continue };
+            if time >= frozen.start_time + frozen.duration {
+                let creature = &mut self.creatures[index];
+                creature.frozen = None;
+                if frozen.applied_to_ai && creature.ai_state == Some(super::AiState::Stunned) {
+                    creature.landed_pending_idle = true;
                 }
+            } else {
+                self.apply_frozen_to_ai(WorldCreatureId(index), time);
             }
         }
     }
@@ -412,6 +430,7 @@ impl World {
             return;
         };
         self.hidden_objects.remove(&id);
+        self.forget_banner_object(id);
         if let Some(point) = position_tile([object.position[0], object.position[2]]) {
             if object.loose_gold.is_some() {
                 if let Some(piles) = self.loose_gold.get_mut(&point) {
@@ -1333,6 +1352,7 @@ mod tests {
         world.creatures[0].frozen = Some(super::super::creatures::Frozen {
             start_time: 0.0,
             duration: 10.0,
+            applied_to_ai: true,
         });
         world.take_game_events();
 

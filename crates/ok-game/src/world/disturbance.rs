@@ -129,7 +129,12 @@ impl World {
 
     /// `getRoom`: только Библиотека и Тренировка.
     fn disturbance_room(&self, index: usize) -> Option<u32> {
-        let tile = crate::movement::position_tile(self.creatures[index].pose.position)?;
+        let creature = &self.creatures[index];
+        // A creature in the hand no longer has a position in Java's query.
+        if creature.hand_carried || creature.removed {
+            return None;
+        }
+        let tile = crate::movement::position_tile(creature.pose.position)?;
         let room = self.tile(tile.0, tile.1)?.room_id?;
         let room_id = self.rooms.get(room as usize)?.room_id;
         (room_id == LIBRARY_ROOM_ID || room_id == TRAINING_ROOM_ID).then_some(room)
@@ -444,6 +449,27 @@ mod tests {
             }
         }
         trace.join(";")
+    }
+
+    #[test]
+    fn held_creature_does_not_disturb_trainees_at_previous_position() {
+        let kwd = fixture(&["held-bystander", "7", "1",
+            "3,5,5,TRAIN,1,WORK,0,0,0,0;3,6,5,-,0,IDLE,0,0,0,0", "70,50,300,25"]);
+        let mut world = World::new(&kwd, &[3]).unwrap();
+        let trainee = &mut world.creatures[0];
+        trainee.training_task = true;
+        trainee.training_started = true;
+        trainee.ai_state = Some(AiState::Work);
+        trainee.mood = Some(CreatureMood::default());
+        world.creatures[1].hand_carried = true;
+
+        let mut rng = JavaRandom::new(0);
+        world.tick_disturbance(&kwd, 1.0, 0.25, &mut rng);
+        assert_eq!(world.creatures[0].mood.unwrap().counters[REASON_NO_WORK], 0);
+
+        world.creatures[1].hand_carried = false;
+        world.tick_disturbance(&kwd, 2.0, 0.25, &mut rng);
+        assert!(world.creatures[0].mood.unwrap().counters[REASON_NO_WORK] > 0);
     }
 
     #[test]

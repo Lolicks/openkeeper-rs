@@ -94,6 +94,73 @@ impl World {
             }
             self.store_library_item(room, id, Some(point));
         }
+        self.store_loose_food_and_crates(kwd);
+    }
+
+    /// RoomFoodControl/RoomCrateControl are also LooseObjectSystem targets:
+    /// an item on a keeper's own room tile does not require an imp to fetch it.
+    fn store_loose_food_and_crates(&mut self, kwd: &KwdFile) {
+        use super::dig_work::{HaulPhase, HaulWork};
+        use ok_assets::kwd::catalog::object_flag;
+
+        let Some(definitions) = &kwd.objects else { return };
+        let find_room = |id| {
+            let object = self.object(id)?;
+            let flags = definitions.get(&object.object_id)?.flags;
+            if flags & object_flag::PLACEABLE == 0 {
+                return None;
+            }
+            let point = position_tile([object.position[0], object.position[2]])?;
+            let tile = self.tile(point.0, point.1)?;
+            if matches!(tile.owner_id, NEUTRAL_PLAYER_ID | GOOD_PLAYER_ID) {
+                return None;
+            }
+            Some((tile.room_id?, point, flags, tile.owner_id))
+        };
+        let foods: Vec<_> = self.chickens.iter().filter_map(|(&id, chicken)| {
+            if chicken.stored_in.is_some() { return None; }
+            let (room, _, flags, _) = find_room(id)?;
+            (flags & object_flag::OBJECT_TYPE_FOOD != 0 && self.hatcheries.contains_key(&room))
+                .then_some((id, room, flags))
+        }).collect();
+        let stored_crates: std::collections::BTreeSet<_> = self.workshops.values()
+            .flat_map(|storage| storage.crates.iter().map(|item| item.object))
+            .collect();
+        let carried_crates: std::collections::BTreeSet<_> = self.creatures().filter_map(|(_, creature)| {
+            match creature.haul_work {
+                Some(HaulWork::FetchObject { object, phase: HaulPhase::Deliver, .. }
+                   | HaulWork::Crate { object, phase: HaulPhase::Deliver, .. }) => Some(object),
+                _ => None,
+            }
+        }).collect();
+        let crates: Vec<_> = self.crate_components.iter().filter_map(|(&index, &component)| {
+            let id = WorldObjectId(index);
+            if stored_crates.contains(&id) || carried_crates.contains(&id) { return None; }
+            let (room, tile, flags, owner) = find_room(id)?;
+            // A pre-placed workshop may not yet have an entry in the Rust
+            // storage map; the room itself defines whether it can take crates.
+            (flags & object_flag::OBJECT_TYPE_CRATE != 0 && self.valid_manufacture_room(room, owner))
+                .then_some((id, room, tile, component))
+        }).collect();
+        for (id, room, flags) in foods {
+            let instance = &self.rooms[room as usize];
+            let storage = self.hatcheries.get_mut(&room).expect("food storage");
+            let capacity = if storage.max_capacity > 0 { storage.max_capacity }
+                else { instance.coordinates.len() as i32 };
+            if storage.used_capacity >= capacity || instance.destroyed {
+                continue;
+            }
+            let chicken = self.chickens.get_mut(&id).expect("loose chicken");
+            chicken.stored_in = Some(room);
+            if flags & object_flag::DIE_OVER_TIME_IF_NOT_IN_ROOM != 0 {
+                chicken.decay_start = None;
+            }
+            storage.used_capacity += 1;
+            self.objects[id.0].as_mut().expect("loose food").owner_id = instance.owner_id;
+        }
+        for (id, room, tile, component) in crates {
+            self.store_workshop_crate_at(kwd, room, id, component.kind, component.type_id, Some(tile));
+        }
     }
 
     fn remove_loose_object(&mut self, kwd: &KwdFile, id: WorldObjectId, point: Point) {

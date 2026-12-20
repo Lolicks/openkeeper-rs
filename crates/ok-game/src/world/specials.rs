@@ -217,7 +217,7 @@ impl World {
                     .map(|candidate| candidate.terrain_id)
             })
         };
-        let mut changes: Vec<(u16, u16, u8, u8)> = Vec::new();
+        let mut changes: Vec<(u16, u16, u8)> = Vec::new();
         for y in 0..self.height {
             for x in 0..self.width {
                 let Some(tile) = self.tile(x, y).cloned() else {
@@ -235,27 +235,12 @@ impl World {
                     continue;
                 }
                 if let Some(unclaimed) = unclaimed_for(tile.terrain_id, kwd) {
-                    changes.push((x, y, tile.terrain_id, unclaimed));
+                    changes.push((x, y, unclaimed));
                 }
             }
         }
-        for (x, y, old_terrain_id, terrain_id) in changes {
-            if let Some(tile) = self.tile_mut(x, y) {
-                tile.terrain_id = terrain_id;
-                tile.owner_id = super::NEUTRAL_PLAYER_ID;
-                if let Some(new_terrain) = kwd
-                    .terrain_tiles
-                    .as_ref()
-                    .and_then(|terrains| terrains.get(&terrain_id))
-                {
-                    tile.max_health = i32::from(new_terrain.max_health);
-                    tile.health = i32::from(new_terrain.starting_health);
-                }
-            }
-            // `alterTerrain` -> `changeTerrain` -> `updateRoomWalls`: смена
-            // террейна пересчитывает стены комнат рядом.
-            self.refresh_adjacent_room_wall_sections(kwd, (x, y), old_terrain_id, terrain_id);
-            self.mark_dirty(kwd, x, y);
+        for (x, y, terrain_id) in changes {
+            self.alter_terrain(kwd, x, y, terrain_id, super::NEUTRAL_PLAYER_ID);
         }
     }
 
@@ -344,6 +329,24 @@ mod tests {
         let mut rng = crate::navigation::JavaRandom::new(1);
         assert!(world.tick_digger(&kwd, enemy, 1_000.0, 1.0, &mut rng).is_none());
         assert_eq!(world.creature(enemy).unwrap().ai_state(), Some(AiState::Stunned));
+    }
+
+    #[test]
+    fn destroy_walls_replaces_tile_attributes_and_invalid_tags() {
+        let (mut kwd, mut world) = special_wall_map();
+        world.alter_terrain(&kwd, 1, 0, 3, OTHER);
+        let wall = world.tile_mut(1, 0).unwrap();
+        wall.gold = 40;
+        wall.mana_gain = 8;
+        wall.selected_by = 1 << LOCAL;
+        let dirt = kwd.terrain_tiles.as_mut().unwrap().get_mut(&2).unwrap();
+        dirt.gold_value = 7;
+        dirt.mana_gain = 2;
+
+        world.special_destroy_walls(&kwd, LOCAL);
+        let tile = world.tile(1, 0).unwrap();
+        assert_eq!(tile.owner_id, super::super::NEUTRAL_PLAYER_ID);
+        assert_eq!((tile.terrain_id, tile.gold, tile.mana_gain, tile.selected_by), (2, 7, 2, 0));
     }
 
     #[test]

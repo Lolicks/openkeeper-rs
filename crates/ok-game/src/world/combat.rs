@@ -391,26 +391,16 @@ impl World {
         sensed
     }
 
-    /// Хранитель игрока и союзы из уровня: `GameController` добавляет каждую
-    /// пару `PlayerAlliance` обоим игрокам, а Rust держит их только в уровне.
-    fn allied_in_level(kwd: &KwdFile, one: u8, two: u8) -> bool {
-        let (one, two) = (i32::from(one), i32::from(two));
-        kwd.vars.player_alliances.iter().any(|a| {
-            let pair = (a.player_id_one, a.player_id_two);
-            pair == (one, two) || pair == (two, one)
-        })
+    /// Initial KWD alliances are already seeded in each keeper. Read only
+    /// the live relationship here: SET_ALLIANCE may have removed that seed.
+    pub(crate) fn is_enemy_owner(&self, ours: u8, theirs: u8) -> bool {
+        self.keeper(ours)
+            .is_some_and(|keeper| keeper.is_enemy(i16::from(theirs)))
     }
 
-    /// `Keeper.isEnemy` хранителя нашей стороны; без хранителя — false.
-    fn is_enemy_owner(&self, kwd: &KwdFile, ours: u8, theirs: u8) -> bool {
+    fn is_ally_owner(&self, ours: u8, theirs: u8) -> bool {
         self.keeper(ours)
-            .is_some_and(|keeper| keeper.is_enemy(i16::from(theirs)) && !Self::allied_in_level(kwd, ours, theirs))
-    }
-
-    /// `Keeper.isAlly` хранителя нашей стороны; без хранителя — false.
-    fn is_ally_owner(&self, kwd: &KwdFile, ours: u8, theirs: u8) -> bool {
-        self.keeper(ours)
-            .is_some_and(|keeper| keeper.is_ally(i16::from(theirs)) || Self::allied_in_level(kwd, ours, theirs))
+            .is_some_and(|keeper| keeper.is_ally(i16::from(theirs)))
     }
 
     /// Владелец для не-существа; существа с `Turncoat` сражаются за сторону
@@ -422,16 +412,16 @@ impl World {
         }
     }
 
-    fn is_enemy(&self, kwd: &KwdFile, id: WorldCreatureId, entity: Sensed) -> bool {
+    fn is_enemy(&self, id: WorldCreatureId, entity: Sensed) -> bool {
         let ours = self.creature_side_id(id);
         self.sensed_side(entity)
-            .is_some_and(|theirs| self.is_enemy_owner(kwd, ours, theirs))
+            .is_some_and(|theirs| self.is_enemy_owner(ours, theirs))
     }
 
-    fn is_ally(&self, kwd: &KwdFile, id: WorldCreatureId, entity: Sensed) -> bool {
+    fn is_ally(&self, id: WorldCreatureId, entity: Sensed) -> bool {
         let ours = self.creature_side_id(id);
         self.sensed_side(entity)
-            .is_some_and(|theirs| self.is_ally_owner(kwd, ours, theirs))
+            .is_some_and(|theirs| self.is_ally_owner(ours, theirs))
     }
 
     /// `isIncapacitated` для любой сущности: без `Health` — недееспособна.
@@ -492,7 +482,7 @@ impl World {
         sensed
             .iter()
             .filter(|&&entity| {
-                self.is_ally(kwd, id, entity)
+                self.is_ally(id, entity)
                     && !self.is_entity_incapacitated(kwd, entity)
                     && match entity {
                         Sensed::Creature(index) => self.creatures[index].fighter,
@@ -507,7 +497,7 @@ impl World {
         sensed
             .iter()
             .filter(|&&entity| {
-                self.is_enemy(kwd, id, entity) && self.is_threat(kwd, entity) && self.is_threatening_us(entity, id)
+                self.is_enemy(id, entity) && self.is_threat(kwd, entity) && self.is_threatening_us(entity, id)
             })
             .map(|&entity| self.entity_threat(entity))
             .sum()
@@ -517,7 +507,7 @@ impl World {
     fn our_threat(&self, kwd: &KwdFile, id: WorldCreatureId, sensed: &[Sensed]) -> i32 {
         sensed
             .iter()
-            .filter(|&&entity| self.is_ally(kwd, id, entity) && self.is_threat(kwd, entity))
+            .filter(|&&entity| self.is_ally(id, entity) && self.is_threat(kwd, entity))
             .map(|&entity| self.entity_threat(entity))
             .sum()
     }
@@ -695,7 +685,7 @@ impl World {
         }
         // Java сначала разбирает уже выбранное Сердце.
         if let Some(heart) = heart_target {
-            if self.is_heart_to_attack(kwd, id, def, heart) {
+            if self.is_heart_to_attack(id, def, heart) {
                 return Some(self.get_target_while_attacking_heart(kwd, id, def, heart));
             }
             self.creatures[id.0].heart_attack_target = None;
@@ -707,7 +697,7 @@ impl World {
                 || (self.is_fleeing(target) && !horny)
                 || is_captive_creature(&self.creatures[target.0])
                 || self.creatures[target.0].invisible.is_some()
-                || !self.is_enemy(kwd, id, enemy)
+                || !self.is_enemy(id, enemy)
                 || self.is_unreachable(kwd, id, def, target))
         });
         if let Some(target) = keep {
@@ -735,14 +725,14 @@ impl World {
 
     /// `isHeartToAttack`: живое (есть `Health` больше нуля) Сердце врага,
     /// а существо — боец по стилю боя (`NON_FIGHTER` Сердца не атакует).
-    fn is_heart_to_attack(&self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, heart: WorldObjectId) -> bool {
+    fn is_heart_to_attack(&self, id: WorldCreatureId, def: &Creature, heart: WorldObjectId) -> bool {
         if def.fight_style == 0 {
             return false;
         }
         let Some(object) = self.object(heart) else { return false };
         object.object_id == OBJECT_HEART_ID
             && object.health.is_some_and(|health| health.current > 0)
-            && self.is_enemy_owner(kwd, self.creature_side_id(id), object.owner_id)
+            && self.is_enemy_owner(self.creature_side_id(id), object.owner_id)
     }
 
     /// `getTargetWhileAttackingHeart`: боец врага прерывает атаку Сердца
@@ -771,7 +761,7 @@ impl World {
         for entity in self.sensed_entities(kwd, id) {
             let Sensed::Object(index) = entity else { continue };
             let heart = WorldObjectId(index);
-            if !self.is_heart_to_attack(kwd, id, def, heart) || self.heart_attack_tile(kwd, id, heart).is_none() {
+            if !self.is_heart_to_attack(id, def, heart) || self.heart_attack_tile(kwd, id, heart).is_none() {
                 continue;
             }
             let distance = self.distance_to_heart(id, heart);
@@ -904,7 +894,7 @@ impl World {
         let mut attacker = None;
         let mut attacker_distance = f32::MAX;
         for other in self.creatures_in_notice_range(id) {
-            if !(self.is_enemy(kwd, id, Sensed::Creature(other.0))
+            if !(self.is_enemy(id, Sensed::Creature(other.0))
                 && !(self.creatures[other.0].is_incapacitated()
                     || self.is_fleeing(other)
                     || is_captive_creature(&self.creatures[other.0])
@@ -982,7 +972,7 @@ impl World {
 
     /// `PositionSystem.hasLineOfSight`: по линии от тайла к тайлу; через угол
     /// линию закрывает и любой из двух тайлов возле него (DKII.EXE 0x4512F0).
-    fn has_line_of_sight(&self, kwd: &KwdFile, from: PlanePoint, to: PlanePoint) -> bool {
+    pub(super) fn has_line_of_sight(&self, kwd: &KwdFile, from: PlanePoint, to: PlanePoint) -> bool {
         let Some(start) = position_tile(from) else { return false };
         let (mut x, mut y) = (i32::from(start.0), i32::from(start.1));
         let dx = to[0] - from[0];
@@ -1094,7 +1084,7 @@ impl World {
             let enemy_target = self.creatures[enemy.0].attack_target;
             let shares = i32::from(enemy_target == Some(id)) + i32::from(our_target == Some(enemy));
             let entity = Sensed::Creature(enemy.0);
-            if shares > 0 && self.is_enemy(kwd, id, entity) && self.is_threat(kwd, entity) {
+            if shares > 0 && self.is_enemy(id, entity) && self.is_threat(kwd, entity) {
                 let opponents = self
                     .creatures
                     .iter()
@@ -1268,7 +1258,7 @@ impl World {
         };
         let mut nearest: Option<Point> = None;
         for entity in self.sensed_entities(kwd, id) {
-            if !(self.is_enemy(kwd, id, entity)
+            if !(self.is_enemy(id, entity)
                 && self.is_threat(kwd, entity)
                 && self.entity_threat(entity) > 0
                 && self.is_threatening_us(entity, id))
@@ -1374,7 +1364,7 @@ impl World {
     /// размечает, поэтому `attackVisibleTrap` не перенесён.
     pub(super) fn attack_adjacent_door(
         &mut self,
-        kwd: &KwdFile,
+        _kwd: &KwdFile,
         id: WorldCreatureId,
         def: &Creature,
         time: f64,
@@ -1409,7 +1399,7 @@ impl World {
             };
             if door.blueprint
                 || !door.is_breakable()
-                || !self.is_enemy_owner(kwd, side, door.owner_id)
+                || !self.is_enemy_owner(side, door.owner_id)
             {
                 continue;
             }
@@ -2093,29 +2083,29 @@ mod tests {
     /// по истечении срока и при нокауте возвращается своя сторона.
     #[test]
     fn turncoat_switches_side_and_expires() {
-        let (kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
+        let (_kwd, mut world) = fixture(&[(3, 2, 2), (4, 3, 2)]);
         let us = WorldCreatureId(0);
         let other = WorldCreatureId(1);
         let sensed = Sensed::Creature(other.0);
 
         assert_eq!(world.creature_side_id(us), 3);
-        assert!(world.is_enemy(&kwd, us, sensed));
-        assert!(!world.is_ally(&kwd, us, sensed));
+        assert!(world.is_enemy(us, sensed));
+        assert!(!world.is_ally(us, sensed));
 
         // Сторона существа — игрок 4, теперь он союзник существу 4.
         assert!(world.turncoat_creature(us, 4, 10.0));
         assert_eq!(world.creature_side_id(us), 4);
-        assert!(!world.is_enemy(&kwd, us, sensed));
-        assert!(world.is_ally(&kwd, us, sensed));
+        assert!(!world.is_enemy(us, sensed));
+        assert!(world.is_ally(us, sensed));
         // Существо 4 тоже считает нас своим.
-        assert!(!world.is_enemy(&kwd, other, Sensed::Creature(us.0)));
-        assert!(world.is_ally(&kwd, other, Sensed::Creature(us.0)));
+        assert!(!world.is_enemy(other, Sensed::Creature(us.0)));
+        assert!(world.is_ally(other, Sensed::Creature(us.0)));
 
         // Через 10 секунд заклинание кончается (время такта растёт до систем).
         world.advance_logic_time(10.0);
         world.tick_turncoat();
         assert!(world.creature(us).unwrap().turncoat().is_none());
-        assert!(world.is_enemy(&kwd, us, sensed));
+        assert!(world.is_enemy(us, sensed));
     }
 
     /// C16: потеря сознания снимает `Turncoat` (как `TurncoatSystem`).

@@ -30,7 +30,7 @@ const FVF_CURSOR: u32 = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1;
 
 /// `D3DTS_WORLD` (в windows-rs константа не сгенерирована, значение D3D — 256).
 const D3DTS_WORLD: D3DTRANSFORMSTATETYPE = D3DTRANSFORMSTATETYPE(256);
-const NEAR: f32 = 0.1;
+const NEAR: f32 = crate::player_camera::VIEW_NEAR;
 const FAR: f32 = crate::player_camera::VIEW_FAR;
 /// Порт `SelectionHandler.OUTLINE_STEP`: шаг деформации контура.
 const OUTLINE_STEP: f32 = 0.25;
@@ -975,7 +975,8 @@ impl Renderer {
             let up = camera.up;
             let aspect = self.aspect();
             let view = Matrix::look_at(eye, at, up);
-            let proj = Matrix::perspective(camera.fov(), aspect, NEAR, FAR);
+            let (near, far) = camera.clip_planes();
+            let proj = Matrix::perspective(camera.fov(), aspect, near, far);
 
             let view_matrix = to_matrix4x4(&view);
             let proj_matrix = to_matrix4x4(&proj);

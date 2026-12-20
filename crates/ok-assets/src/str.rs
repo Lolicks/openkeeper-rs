@@ -189,7 +189,7 @@ impl StrFile {
 /// Порт `decodeEntry`: чанки [word: тип+длина], выравнивание на 4.
 fn decode_entry(codepage: &MbToUniFile, data: &[u8]) -> Option<String> {
     let mut r = ByteReader::new(data);
-    let mut buffer = String::new();
+    let mut buffer = Vec::<u16>::new();
     let mut chunk_type;
 
     loop {
@@ -205,13 +205,9 @@ fn decode_entry(codepage: &MbToUniFile, data: &[u8]) -> Option<String> {
                 }
             }
             CHUNK_TYPE_PARAM => {
-                buffer.push('%');
-                let val = (chunk_length + 1) / 10;
-                if val > 0 {
-                    buffer.push_str(&val.to_string());
-                }
-                let val = (chunk_length + 1) % 10;
-                buffer.push_str(&val.to_string());
+                // A single percent denotes a parameter; double percent
+                // denotes a literal percent for Java TextUtils/the Rust parser.
+                buffer.extend(format!("%{}", chunk_length + 1).encode_utf16());
             }
             CHUNK_TYPE_STRING => {
                 if chunk_length > r.remaining() {
@@ -219,7 +215,7 @@ fn decode_entry(codepage: &MbToUniFile, data: &[u8]) -> Option<String> {
                     return None;
                 }
                 let chunk = r.read_bytes(chunk_length).ok()?;
-                buffer.push_str(&decode_chunk(codepage, chunk)?);
+                decode_chunk(codepage, chunk, &mut buffer)?;
             }
             _ => {
                 log::error!("Invalid chunk type!");
@@ -238,22 +234,15 @@ fn decode_entry(codepage: &MbToUniFile, data: &[u8]) -> Option<String> {
         }
     }
 
-    Some(buffer)
+    // Decode the whole entry at once so a surrogate pair can straddle two
+    // adjacent string chunks (as with Java's StringBuilder).
+    Some(String::from_utf16_lossy(&buffer))
 }
 
-/// Потеряная граница code unit → `char`: одиночный суррогат (0xD800–0xDFFF)
-/// не представим в Rust `char`/`String`, а Java хранит его в String как есть
-/// (`StringBuilder.append(char)`). Ближайший эквивалент — U+FFFD.
-fn code_unit_to_char(unit: u16) -> char {
-    char::from_u32(unit as u32).unwrap_or('\u{FFFD}')
-}
-
-/// Порт `decodeChunk`: байты → символы через кодовую страницу, экранирование.
-///
-/// Многобайтовый символ занимает ДВА байта: второй читается внутри той же
-/// итерации (Java `chunk.get()`), а не на следующем шаге.
-fn decode_chunk(codepage: &MbToUniFile, chunk: &[u8]) -> Option<String> {
-    let mut buffer = String::with_capacity(chunk.len());
+/// Decode text units, not the transport escapes written by Java ConvertTexts
+/// into .properties. STR consumers do not pass through Properties, so a LF
+/// must remain a LF and the two literal characters backslash+n must stay so.
+fn decode_chunk(codepage: &MbToUniFile, chunk: &[u8], buffer: &mut Vec<u16>) -> Option<()> {
     let threshold = codepage.threshold() as i64;
     let mut i = 0usize;
     while i < chunk.len() {
@@ -275,27 +264,13 @@ fn decode_chunk(codepage: &MbToUniFile, chunk: &[u8]) -> Option<String> {
         // Java бросает IndexOutOfBoundsException на отрицательном индексе или
         // на индексе за реальным charBuffer. Сравнения — по code unit, как
         // в Java: суррогат с экранирующими символами не совпадает.
-        let mut character = codepage.character_at(code_page_index)?;
-
-        // Экранирование
-        if character == b'%' as u16 {
-            buffer.push('%');
-        } else if character == b'\\' as u16
-            || character == b'\n' as u16
-            || character == b'\t' as u16
-        {
-            buffer.push('\\');
-            if character == b'\n' as u16 {
-                character = b'n' as u16;
-            } else if character == b'\t' as u16 {
-                character = b't' as u16;
-            }
+        let character = codepage.character_at(code_page_index)?;
+        if character == u16::from(b'%') {
+            buffer.push(character);
         }
-        // Граница в String: сырой суррогат не представим в Rust — потеряная
-        // замена U+FFFD (см. `code_unit_to_char`).
-        buffer.push(code_unit_to_char(character));
+        buffer.push(character);
     }
-    Some(buffer)
+    Some(())
 }
 
 #[cfg(test)]
@@ -329,6 +304,12 @@ mod tests {
             data.extend_from_slice(&c.to_le_bytes());
         }
         MbToUniFile::parse(&data).unwrap()
+    }
+
+    fn chunk_text(cp: &MbToUniFile, bytes: &[u8]) -> Option<String> {
+        let mut buffer = Vec::new();
+        decode_chunk(cp, bytes, &mut buffer)?;
+        Some(String::from_utf16_lossy(&buffer))
     }
 
     fn string_chunk(bytes: &[u8]) -> Vec<u8> {
@@ -374,19 +355,40 @@ mod tests {
         // Сырой code unit сохранён, как у Java charAt.
         assert_eq!(cp.character_at(0), Some(0xD800));
         // Экранирование суррогат не задевает; в String — потеряная U+FFFD.
-        assert_eq!(decode_chunk(&cp, &[1]).as_deref(), Some("\u{FFFD}"));
+        assert_eq!(chunk_text(&cp, &[1]).as_deref(), Some("\u{FFFD}"));
+    }
+
+    #[test]
+    fn runtime_str_preserves_real_whitespace_and_literal_backslash_n() {
+        let mut cp = codepage();
+        cp.chars[..5].copy_from_slice(&[b'\n' as u16, b'\t' as u16, b'\\' as u16, b'n' as u16, b'%' as u16]);
+        // LF, tab, literal backslash, literal n, literal percent, parameter 1.
+        let mut data = string_chunk(&[1, 2, 3, 4, 5]);
+        data.extend_from_slice(&param_chunk(0));
+        data.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode_entry(&cp, &data).as_deref(), Some("\n\t\\n%%%1"));
+    }
+
+    #[test]
+    fn utf16_pairs_are_decoded_even_across_adjacent_chunks() {
+        let mut cp = codepage();
+        cp.chars[..2].copy_from_slice(&[0xd83d, 0xde00]);
+        let mut data = string_chunk(&[1]);
+        data.extend_from_slice(&string_chunk(&[2]));
+        data.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode_entry(&cp, &data).as_deref(), Some("😀"));
     }
 
     #[test]
     fn decode_chunk_reads_two_bytes_for_multibyte() {
         let cp = codepage();
         // (6 - 1) * 255 - 5 * 254 + (1 - 1) = 5 → 'Я'
-        assert_eq!(decode_chunk(&cp, &[6, 1]).as_deref(), Some("Я"));
+        assert_eq!(chunk_text(&cp, &[6, 1]).as_deref(), Some("Я"));
         // (6 - 1) * 255 - 5 * 254 + (6 - 1) = 10 → 'т'
-        assert_eq!(decode_chunk(&cp, &[6, 6]).as_deref(), Some("т"));
+        assert_eq!(chunk_text(&cp, &[6, 6]).as_deref(), Some("т"));
         // Однобайтовые: 1 → 'A', 2 → '%'. Java добавляет '%' дважды:
         // сначала в ветке экранирования, затем общим append.
-        assert_eq!(decode_chunk(&cp, &[1, 2]).as_deref(), Some("A%%"));
+        assert_eq!(chunk_text(&cp, &[1, 2]).as_deref(), Some("A%%"));
     }
 
     #[test]
@@ -394,7 +396,7 @@ mod tests {
         let cp = codepage();
         // Первый байт 6 даёт индекс >= threshold, но второго байта нет:
         // Java `chunk.get()` бросает BufferUnderflowException.
-        assert_eq!(decode_chunk(&cp, &[6]), None);
+        assert_eq!(chunk_text(&cp, &[6]), None);
     }
 
     #[test]
@@ -402,7 +404,7 @@ mod tests {
         let cp = codepage();
         // Байт 0 даёт индекс -1: Java charAt(-1) бросает
         // IndexOutOfBoundsException, раньше Rust подставлял '\0'.
-        assert_eq!(decode_chunk(&cp, &[0]), None);
+        assert_eq!(chunk_text(&cp, &[0]), None);
     }
 
     #[test]

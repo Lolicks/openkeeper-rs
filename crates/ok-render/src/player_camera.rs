@@ -23,6 +23,9 @@ const MAX_PITCH_DIRECTION_Y: f32 = -0.2;
 const TILE_WIDTH: f32 = 1.0;
 /// Camera-space far plane shared by the bounds calculation and the D3D projection.
 pub(crate) const VIEW_FAR: f32 = 100.0;
+pub(crate) const VIEW_NEAR: f32 = 0.1;
+const POSSESSION_VIEW_FAR: f32 = 15.0 * TILE_WIDTH;
+const POSSESSION_VIEW_NEAR: f32 = 0.01;
 
 /// Порт `FastMath.clamp`: в отличие от `f32::clamp` не паникует, если
 /// `min > max` (безусловная замена из `PlayerCameraState`).
@@ -239,6 +242,7 @@ pub struct PlayerCamera {
     // Only the free keeper view can need a narrower projection on a small map.
     // Do not overwrite the mode lens (or leak this into a sweep or possession).
     map_fov_tan: Option<f32>,
+    possession_projection: bool,
 }
 
 // --- Векторная математика jME (только используемые операции) ---
@@ -427,6 +431,7 @@ impl PlayerCamera {
             limit,
             transition: None,
             map_fov_tan: None,
+            possession_projection: false,
         };
         cam.initialize();
         cam
@@ -468,6 +473,7 @@ impl PlayerCamera {
         self.focus_height = self.presets.focus_height;
         self.lens = self.presets.lens;
         self.map_fov_tan = None;
+        self.possession_projection = false;
     }
 
     /// In-game Cinematic(Main, ..., start) raises the action-point centre to
@@ -507,7 +513,22 @@ impl PlayerCamera {
     }
 
     /// KCS interpolates the angle of view, not the derived focal length.
+    /// Java PossessionCameraState uses a separate 45-degree, 15-tile frustum.
+    pub(crate) fn set_possession_fov(&mut self) {
+        self.set_sweep_fov(45.0_f32.to_radians());
+        self.possession_projection = true;
+    }
+
+    pub(crate) fn clip_planes(&self) -> (f32, f32) {
+        if self.possession_projection {
+            (POSSESSION_VIEW_NEAR, POSSESSION_VIEW_FAR)
+        } else {
+            (VIEW_NEAR, VIEW_FAR)
+        }
+    }
+
     pub(crate) fn set_sweep_fov(&mut self, radians: f32) {
+        self.possession_projection = false;
         self.lens = lens_fov_scale() / (radians * 0.5).tan();
         self.map_fov_tan = None;
     }

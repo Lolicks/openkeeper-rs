@@ -1596,6 +1596,15 @@ impl MenuApp {
             self.refresh_lobby();
             return;
         }
+        if self.screen == OPTIONS_CONTROL {
+            if let Some(page) = action.strip_prefix("keyboardPage(")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .and_then(|page| page.parse::<usize>().ok())
+            {
+                prepare_keyboard_table(&mut self.doc, &self.assets.texts, page);
+                return;
+            }
+        }
         if self.screen == CUSTOM_MPD_MAP_SCREEN {
             let index = |command: &str| action.strip_prefix(command)
                 .and_then(|rest| rest.strip_suffix(')'))
@@ -1667,30 +1676,29 @@ impl MenuApp {
         let Some(screen) = self.doc.screen_mut(LOADING_SCREEN) else {
             return;
         };
-        // Разрешение ближе всего к окну (`SingleBarLoadingState`:
-        // двоичный поиск по доступным ширинам).
         let width = self
             .window
             .as_ref()
             .map(|window| window.inner_size().width.max(1))
             .unwrap_or(1024);
-        let screens = [
-            (400u32, 300u32),
-            (512, 384),
-            (640, 480),
-            (800, 600),
-            (1024, 768),
-            (1280, 1024),
-            (1600, 1200),
-        ];
-        let &(w, h) = screens
-            .iter()
-            .min_by_key(|&&(w, _)| (w as i64 - width as i64).abs())
-            .unwrap_or(&(1024, 768));
-        let name = format!("Textures/LoadingScreen/LoadingScreen{w}x{h}.png");
-        if let Some((iw, ih, pixels)) = self.assets.frontend_image(&name) {
-            self.textures.put(&name, iw, ih, logo_argb(&pixels));
+        let mut found = None;
+        for name in loading_screen_names(width, japanese_loading_locale()) {
+            if let Some((iw, ih, pixels)) = self.assets.frontend_image(&name) {
+                self.textures.put(&name, iw, ih, logo_argb(&pixels));
+                found = Some(name);
+                break;
+            }
+            // A repack can also supply the image in the DAT texture cache.
+            if self.textures.get(&name).is_some() {
+                found = Some(name);
+                break;
+            }
+        }
+        if let Some(name) = found {
             screen.set_image("loadingImage", &name, [0.0, 0.0, 1.0, 1.0]);
+            screen.set_visible("loadingImage", true);
+        } else {
+            screen.set_visible("loadingImage", false);
         }
         screen.set_text("loadingText", &level.file_name());
         screen.set_slider_value("loadingBar", self.loading_progress);
@@ -1759,7 +1767,10 @@ impl MenuApp {
                 self.pending_output = self.settings.output;
                 self.apply_settings_to_sound_screen();
             }
-            OPTIONS_CONTROL => self.apply_settings_to_control_screen(),
+            OPTIONS_CONTROL => {
+                prepare_keyboard_table(&mut self.doc, &self.assets.texts, 0);
+                self.apply_settings_to_control_screen();
+            }
             HISCORES_SCREEN => fill_hiscores(&mut self.doc, &self.dk2_root, &self.assets.texts),
             MOVIES_SCREEN => fill_movies(&mut self.doc, &self.progress, &self.assets.texts),
             CREDITS_SCREEN => {
@@ -1965,6 +1976,13 @@ impl MenuApp {
         self.lobby_selection = self.lobby_selection.min(lobby.players.len().saturating_sub(1));
         fill_lobby_screen(&mut self.doc, &lobby, &self.assets.texts, self.lobby_selection);
         fill_map_select_screen(&mut self.doc, &lobby, &self.assets.texts, self.map_selection);
+        if self.screen == SKIRMISH_MAP_SCREEN {
+            set_map_thumbnail(&mut self.doc, &self.textures, &self.dk2_root, SKIRMISH_MAP_SCREEN,
+                lobby.maps().get(self.map_selection));
+        } else if self.screen == SKIRMISH_LOBBY_SCREEN {
+            set_map_thumbnail(&mut self.doc, &self.textures, &self.dk2_root, SKIRMISH_LOBBY_SCREEN,
+                lobby.map.as_ref());
+        }
     }
 
     /// `setPlayerReady`: переключить готовность; когда готовы все, игра
@@ -2370,8 +2388,9 @@ impl MenuApp {
                     screen.set_text("attemptsAtLevel", &self.progress.level_attempts(&level).to_string());
                     screen.set_text("timeTaken", &time_to_string(self.mission_seconds));
                 }
-                let base = briefing_base_name(&level, &self.dk2_root);
-                if let Some(bundle) = load_briefing_bundle(&self.assets, &level, &base) {
+                let info = load_briefing_level_info(&level, &self.dk2_root);
+                let base = briefing_image_base(&level, info.as_ref());
+                if let Some(bundle) = load_briefing_bundle(&self.assets, &level, info.as_ref()) {
                     let level_name = bundle.get(&0).cloned().unwrap_or_default();
                     let subtitle = bundle.get(&1).cloned().unwrap_or_default();
                     let title = if level_name.is_empty() {
@@ -2387,13 +2406,14 @@ impl MenuApp {
                     hide_briefing_image(screen, "dMainObjectiveImage");
                     hide_briefing_image(screen, "dSubObjectiveImage");
                 }
-                if let Some(texture) = briefing_image(&self.assets, &self.textures, &base, 0) {
+                let legacy_base = briefing_legacy_image_base(info.as_ref());
+                if let Some(texture) = briefing_image(&self.assets, &self.textures, &base, legacy_base, 0) {
                     if let Some(screen) = self.doc.screen_mut("debriefing") {
                         show_briefing_image(screen, "dMainObjectiveImage", &texture);
                     }
                 }
                 if level.kind == LevelType::Level {
-                    if let Some(texture) = briefing_image(&self.assets, &self.textures, &base, 1) {
+                    if let Some(texture) = briefing_image(&self.assets, &self.textures, &base, legacy_base, 1) {
                         if let Some(screen) = self.doc.screen_mut("debriefing") {
                             show_briefing_image(screen, "dSubObjectiveImage", &texture);
                         }
@@ -2986,14 +3006,13 @@ fn fill_briefing(
     hide_briefing_image(screen, "mainObjectiveImage");
     hide_briefing_image(screen, "subObjectiveImage");
 
-    let base = briefing_base_name(level, dk2_root);
-    let Some(bundle) = load_briefing_bundle(assets, level, &base)
-        .filter(|bundle| !bundle.is_empty())
+    let info = load_briefing_level_info(level, dk2_root);
+    let base = briefing_image_base(level, info.as_ref());
+    let Some(bundle) = load_briefing_bundle(assets, level, info.as_ref())
     else {
         hide_briefing_panel(screen, "mainObjectivePanel");
         hide_briefing_panel(screen, "subObjectivePanel");
         if level.kind == LevelType::CustomMpd {
-            let info = KwdFile::load(level.resolve_path(dk2_root)).ok().and_then(|kwd| kwd.level);
             let title = info.as_ref().filter(|level| !level.name.is_empty()).map_or_else(
                 || level.file_name(), |level| level.name.clone(),
             );
@@ -3027,11 +3046,12 @@ fn fill_briefing(
     screen.set_text("subObjective2", &sub2);
     screen.set_text("subObjective3", &sub3);
 
-    if let Some(texture) = briefing_image(assets, textures, &base, 0) {
+    let legacy_base = briefing_legacy_image_base(info.as_ref());
+    if let Some(texture) = briefing_image(assets, textures, &base, legacy_base, 0) {
         show_briefing_image(screen, "mainObjectiveImage", &texture);
     }
     if has_subs {
-        if let Some(texture) = briefing_image(assets, textures, &base, 1) {
+        if let Some(texture) = briefing_image(assets, textures, &base, legacy_base, 1) {
             show_briefing_image(screen, "subObjectiveImage", &texture);
         }
     } else {
@@ -3039,39 +3059,31 @@ fn fill_briefing(
     }
 }
 
-/// База бандла брифинга: `GameLevel.getResourceBundle` берёт
-/// `TextTable.getLevelBriefingDictFile` (Level6a -> LEVEL6A_BRIEFING, секрет 1
-/// -> LEVELS1_BRIEFING), а без text table — `getName() + "_BRIEFING"`.
-fn briefing_base_name(level: &CampaignLevel, dk2_root: &Path) -> String {
-    match KwdFile::load(level.resolve_path(dk2_root)) {
-        Ok(kwd) => {
-            if let Some(dict) = kwd
-                .level
-                .as_ref()
-                .and_then(|info| info.text_table())
-                .and_then(|table| table.level_dict_file())
-            {
-                return dict.to_string();
-            }
-            match kwd.level {
-                Some(info) if !info.name.is_empty() => info.name,
-                _ => level.file_name(),
-            }
-        }
-        Err(error) => {
+fn load_briefing_level_info(level: &CampaignLevel, dk2_root: &Path) -> Option<ok_assets::kwd::LevelInfo> {
+    KwdFile::load(level.resolve_path(dk2_root)).map(|kwd| kwd.level)
+        .unwrap_or_else(|error| {
             log::debug!("меню: KWD {}: {error}", level.file_name());
-            level.file_name()
-        }
-    }
+            None
+        })
 }
 
-/// Прочитать бандл `LEVEL<n>_BRIEFING`; порядок кандидатов как в Java.
+/// Briefing illustrations use the KWD's name, unlike the briefing STR.
+fn briefing_image_base(level: &CampaignLevel, info: Option<&ok_assets::kwd::LevelInfo>) -> String {
+    info.map(|info| info.name.as_str()).filter(|name| !name.is_empty())
+        .map(str::to_owned).unwrap_or_else(|| level.file_name())
+}
+
+/// Use Java's briefing metadata and preserve numbered-package fallbacks.
 fn load_briefing_bundle(
     assets: &MenuAssets,
     level: &CampaignLevel,
-    base: &str,
+    info: Option<&ok_assets::kwd::LevelInfo>,
 ) -> Option<HashMap<u32, String>> {
-    let mut candidates = vec![format!("{base}_BRIEFING")];
+    let mut candidates = info.map_or_else(Vec::new, ok_assets::kwd::LevelInfo::briefing_bundle_names);
+    let file_name = format!("{}_BRIEFING", level.file_name());
+    if !candidates.iter().any(|name| name.eq_ignore_ascii_case(&file_name)) {
+        candidates.push(file_name);
+    }
     let prefix = match level.kind {
         LevelType::Level => "LEVEL",
         LevelType::Secret => "LEVELS",
@@ -3092,7 +3104,8 @@ fn load_briefing_bundle(
 
     for name in candidates {
         match assets.load_str_bundle(&name) {
-            Ok(bundle) => return Some(bundle),
+            Ok(bundle) if !bundle.is_empty() => return Some(bundle),
+            Ok(_) => {},
             // Нет файла (обычный случай) или битый бандл — пробуем дальше.
             Err(error) => log::debug!("меню: бандл {name}: {error}"),
         }
@@ -3101,17 +3114,73 @@ fn load_briefing_bundle(
     None
 }
 
+#[cfg(test)]
+#[test]
+fn loading_screen_prefers_java_width_and_locale_before_package_fallback() {
+    assert_eq!(loading_screen_names(1366, true), [
+        "Textures/LoadingScreen-Japanese/LoadingScreen1600x1200.png",
+        "Textures/LoadingScreen-Japanese/LoadingScreen1280x1024.png",
+        "Textures/LoadingScreen/LoadingScreen1600x1200.png",
+        "Textures/LoadingScreen/LoadingScreen1280x1024.png",
+    ]);
+    assert_eq!(loading_screen_names(1024, false), ["Textures/LoadingScreen/LoadingScreen1024x768.png"]);
+}
+
+fn loading_screen_names(width: u32, japanese: bool) -> Vec<String> {
+    const SCREENS: [(u32, u32); 7] = [
+        (400, 300), (512, 384), (640, 480), (800, 600),
+        (1024, 768), (1280, 1024), (1600, 1200),
+    ];
+    let index = SCREENS.binary_search_by_key(&width, |&(w, _)| w)
+        .unwrap_or_else(|insertion| (insertion + 1).min(SCREENS.len() - 1));
+    let (w, h) = SCREENS[index];
+    let (nearest_w, nearest_h) = *SCREENS.iter()
+        .min_by_key(|&&(w, _)| width.abs_diff(w)).expect("nonempty screen table");
+    let mut names = Vec::new();
+    for folder in ["LoadingScreen-Japanese", "LoadingScreen"]
+        .into_iter().skip(usize::from(!japanese))
+    {
+        for (w, h) in [(w, h), (nearest_w, nearest_h)] {
+            let name = format!("Textures/{folder}/LoadingScreen{w}x{h}.png");
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+#[cfg(windows)]
+fn japanese_loading_locale() -> bool {
+    // Primary language occupies the low ten bits of the Windows LANGID.
+    (unsafe { windows::Win32::Globalization::GetUserDefaultLCID() } & 0x3ff) == 0x11
+}
+
+fn briefing_legacy_image_base(info: Option<&ok_assets::kwd::LevelInfo>) -> Option<&'static str> {
+    info.and_then(ok_assets::kwd::LevelInfo::text_table)
+        .and_then(ok_assets::kwd::TextTable::level_dict_file)
+}
+
 /// Пиксели `Textures/Obj_Shots/<base>-<index>.png` в кеш текстур.
 fn briefing_image(
     assets: &MenuAssets,
     textures: &TextureCache,
     base: &str,
+    legacy_base: Option<&str>,
     index: u8,
 ) -> Option<String> {
-    let name = format!("{OBJECTIVE_IMAGE_URL}/{base}-{index}.png");
-    let (width, height, pixels) = assets.frontend_image(&name)?;
-    textures.put(&name, width, height, logo_argb(&pixels));
-    Some(name)
+    let legacy_base = legacy_base.filter(|legacy| !legacy.eq_ignore_ascii_case(base));
+    for base in std::iter::once(base).chain(legacy_base) {
+        let name = format!("{OBJECTIVE_IMAGE_URL}/{base}-{index}.png");
+        if let Some((width, height, pixels)) = assets.frontend_image(&name) {
+            textures.put(&name, width, height, logo_argb(&pixels));
+            return Some(name);
+        }
+        if textures.get(&name).is_some() {
+            return Some(name);
+        }
+    }
+    None
 }
 
 fn show_briefing_image(screen: &mut Screen, id: &str, texture: &str) {
@@ -3245,7 +3314,6 @@ fn prepare_extra_screens(doc: &mut UiDocument) {
             prepare_controls(&mut screen.root);
         }
     }
-    prepare_keyboard_table(doc);
     if let Some(screen) = doc.screen_mut(CREDITS_SCREEN) {
         if let Some(panel) = find_control_mut(&mut screen.root, "creditsPanel") {
             panel
@@ -3336,26 +3404,96 @@ fn prepare_controls(node: &mut UiNode) {
     }
 }
 
-/// Заполнить `keyboardSetup` таблицей по умолчанию (только чтение).
-fn prepare_keyboard_table(doc: &mut UiDocument) {
-    let Some(screen) = doc.screen_mut(OPTIONS_CONTROL) else {
-        return;
-    };
-    let Some(table) = find_control_mut(&mut screen.root, "keyboardSetup") else {
-        return;
-    };
-    table
-        .attrs
-        .insert("childLayout".to_string(), "vertical".to_string());
-    table.attrs.insert("height".to_string(), "*".to_string());
-    table.children = vec![
-        list_row(&[("Action", "55%", "left"), ("Keys", "45%", "left")]),
-        list_row(&[("Camera up", "55%", "left"), ("W", "45%", "left")]),
-        list_row(&[("Camera down", "55%", "left"), ("S", "45%", "left")]),
-        list_row(&[("Camera left", "55%", "left"), ("A", "45%", "left")]),
-        list_row(&[("Camera right", "55%", "left"), ("D", "45%", "left")]),
-        list_row(&[("Pause / Options", "55%", "left"), ("Esc", "45%", "left")]),
-    ];
+/// Java Settings.CONTROLS in declaration order, and its menu string IDs.
+/// This is a reference table; it does not enable multiplayer hotkeys.
+const DEFAULT_CONTROL_KEYS: &[(u32, &str)] = &[
+    (124, "Ctrl + W"),
+    (125, "Ctrl + S"),
+    (118, "W"),
+    (119, "S"),
+    (106, "A"),
+    (107, "D"),
+    (122, "Ctrl + A"),
+    (123, "Ctrl + D"),
+    (1748, "Insert"),
+    (1729, "Num 0"),
+    (2044, "Space"),
+    (1730, "Ctrl"),
+    (1732, "Shift"),
+    (1733, "1"),
+    (1734, "2"),
+    (1735, "3"),
+    (1736, "4"),
+    (1737, "5"),
+    (1738, "6"),
+    (1739, "7"),
+    (1740, "Ctrl + G"),
+    (121, "Shift"),
+    (1727, "Esc"),
+    (1728, "Print Screen"),
+    (1744, "Page Up"),
+    (2831, "Tab"),
+    (2830, "Alt + A"),
+    (2832, "Alt + 1"),
+    (2833, "Alt + 2"),
+    (2834, "Alt + 3"),
+    (2835, "Alt + 4"),
+    (2848, "Ctrl + P"),
+    (1749, "="),
+    (1750, "-"),
+    (1741, "F1"),
+    (1742, "F2"),
+    (1743, "F3"),
+    (1486, "F4"),
+    (1487, "F5"),
+    (1488, "F6"),
+    (1751, "A"),
+    (126, "F"),
+    (1745, "G"),
+    (1298, "H"),
+    (1752, "I"),
+    (533, "M"),
+    (1299, "P"),
+    (1746, "X"),
+    (1747, "Z"),
+    (1761, "Shift + ."),
+    (1762, "Shift + ,"),
+    (1757, "Ctrl + Home"),
+    (1758, "Ctrl + End"),
+    (1756, "Ctrl + Insert"),
+    (1755, "Ctrl + Delete"),
+    (1759, "Ctrl + Page Up"),
+    (1760, "Ctrl + Page Down"),
+    (1763, "Ctrl + ."),
+    (1764, "Ctrl + ,"),
+    (1753, "Ctrl + L"),
+    (1754, "Ctrl + S"),
+    (1269, "Ctrl + R"),
+];
+
+fn prepare_keyboard_table(doc: &mut UiDocument, texts: &HashMap<u32, String>, page: usize) {
+    let Some(screen) = doc.screen_mut(OPTIONS_CONTROL) else { return };
+    let Some(table) = find_control_mut(&mut screen.root, "keyboardSetup") else { return };
+    const ROWS: usize = 4;
+    let pages = DEFAULT_CONTROL_KEYS.len().div_ceil(ROWS);
+    let page = page.min(pages - 1);
+    let translate = |id: u32| crate::menu_assets::substitute(&format!("${{menu.{id}}}"), texts);
+    table.attrs.insert("childLayout".into(), "vertical".into());
+    table.attrs.insert("height".into(), "*".into());
+    let action = translate(2845);
+    let keys = translate(2846);
+    table.children = vec![list_row(&[(&action, "55%", "left"), (&keys, "45%", "left")])];
+    for &(id, keys) in &DEFAULT_CONTROL_KEYS[page * ROWS..((page + 1) * ROWS).min(DEFAULT_CONTROL_KEYS.len())] {
+        table.children.push(list_row(&[(&translate(id), "55%", "left"), (keys, "45%", "left")]));
+    }
+    let label = format!("{}/{}", page + 1, pages);
+    let mut pager = list_row(&[("<", "33%", "center"), (&label, "34%", "center"), (">", "33%", "center")]);
+    for (cell, dest) in [(0, page.checked_sub(1)), (2, (page + 1 < pages).then_some(page + 1))] {
+        if let Some(dest) = dest {
+            pager.children[cell].attrs.insert("click".into(), format!("keyboardPage({dest})"));
+        }
+    }
+    table.children.push(pager);
 }
 
 /// Найти узел `control` по атрибуту `name`.
@@ -3608,7 +3746,7 @@ fn fill_lobby_screen(
         screen.set_text("mapNameTitle", &map.name);
         screen.set_text(
             "playerCount",
-            &format!(": {}", map.player_count.unwrap_or(1)),
+            &format!(": {}", map.player_count.unwrap_or(0)),
         );
     }
     // Чат есть только в онлайн-лобби (`chatPanel` скрыт).
@@ -3632,7 +3770,7 @@ fn fill_map_select_screen(
         screen.set_text("mapNameTitle", &map.name);
         screen.set_text(
             "playerCount",
-            &format!(": {}", map.player_count.unwrap_or(1)),
+            &format!(": {}", map.player_count.unwrap_or(0)),
         );
         screen.set_text("mapSize", &format!("{} x {}", map.width, map.height));
     }
@@ -3648,6 +3786,94 @@ fn fill_custom_mpd_map_screen(doc: &mut UiDocument, maps: &[MapEntry], selected:
     }
 }
 
+/// Port of MapThumbnailGenerator.drawMap for the level selector (not the
+/// keeper's fogged live minimap). Use only MAP and TERRAIN under the DK2 root.
+fn map_thumbnail_index(kwd: &KwdFile, width: u32, height: u32, x: u32, y: u32, tile: &ok_assets::kwd::Tile) -> usize {
+    use ok_assets::kwd::terrain::terrain_flag as f;
+    if x == 0 || y == 0 || x + 1 == width || y + 1 == height {
+        return 46;
+    }
+    if kwd.lava_terrain_id == Some(tile.terrain_id) { return 10; }
+    if kwd.water_terrain_id == Some(tile.terrain_id) { return 8; }
+    let Some(terrain) = kwd.terrain_tiles.as_ref().and_then(|defs| defs.get(&tile.terrain_id)) else {
+        return 0;
+    };
+    if terrain.has_flag(f::IMPENETRABLE) {
+        return if terrain.gold_value > 0 { 4 } else { 2 };
+    }
+    if terrain.gold_value > 0 { return 6; }
+    if !terrain.has_flag(f::OWNABLE) {
+        return if terrain.has_flag(f::SOLID) { 3 } else { 1 };
+    }
+    usize::from(tile.player_id) + if terrain.has_flag(f::ROOM) { 35 }
+        else if terrain.has_flag(f::SOLID) { 15 } else { 25 }
+}
+
+fn set_map_thumbnail(
+    doc: &mut UiDocument, textures: &TextureCache, root: &Path, screen_id: &str, entry: Option<&MapEntry>,
+) {
+    let Some(screen) = doc.screen_mut(screen_id) else { return };
+    let placeholder = "Textures/Unique_NoTextureName.png";
+    let image = entry.and_then(|map| map_thumbnail(textures, root, map));
+    let (texture, width, height) = image.unwrap_or_else(|| (placeholder.into(), 128, 128));
+    screen.set_image("mapImage", &texture, [0.0, 0.0, 1.0, 1.0]);
+    if let Some(node) = find_node_mut(&mut screen.root, "mapImage") {
+        node.attrs.insert("width".into(), format!("{width}px"));
+        node.attrs.insert("height".into(), format!("{height}px"));
+    }
+}
+
+fn map_thumbnail(textures: &TextureCache, root: &Path, entry: &MapEntry) -> Option<(String, u32, u32)> {
+    use std::hash::{Hash, Hasher};
+    use std::path::Component;
+    use ok_assets::kwd::MapDataType;
+    let root = root.canonicalize().ok()?;
+    let map_file = entry.file.canonicalize().ok()?;
+    if !map_file.starts_with(&root) || entry.width == 0 || entry.height == 0 {
+        return None;
+    }
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    map_file.hash(&mut hash);
+    let key = format!("__menu_map_thumbnail_{:016x}", hash.finish());
+    let max_side = u64::from(entry.width.max(entry.height));
+    let side = |dim| ((128 * u64::from(dim) / max_side) as u32).max(1);
+    let (w, h) = (side(entry.width), side(entry.height));
+    if !textures.has(&key) {
+        let (columns, _, palette) = textures.get("Textures/Thumbnails/MapColours.png")?;
+        let first_row = palette.get(..usize::try_from(columns).ok()?)?;
+        let mut kwd = KwdFile::load(&map_file).ok()?;
+        let paths = kwd.level.as_ref()?.paths.clone();
+        for kind in [MapDataType::MAP, MapDataType::TERRAIN] {
+            for path in paths.iter().filter(|path| path.id == kind) {
+                let relative = Path::new(&path.path);
+                if !relative.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
+                    return None;
+                }
+                let file = ok_assets::kwd::resolve_real_file_name(&root, relative).ok()?.canonicalize().ok()?;
+                if !file.starts_with(&root) {
+                    return None;
+                }
+                kwd.load_file(file).ok()?;
+            }
+        }
+        let map = kwd.map.as_ref()?;
+        if (map.width, map.height) != (entry.width, entry.height) {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let coordinate = |i, input, output| (u64::from(i) * u64::from(input) / u64::from(output)) as u32;
+                let (tx, ty) = (coordinate(x, map.width, w), coordinate(y, map.height, h));
+                let index = map_thumbnail_index(&kwd, map.width, map.height, tx, ty, map.tile(tx, ty)?);
+                pixels.push(first_row.get(index).copied().unwrap_or(0) | 0xFF00_0000);
+            }
+        }
+        textures.put(&key, w, h, pixels);
+    }
+    Some((key, w, h))
+}
+
 fn fill_map_rows(
     screen: &mut Screen, maps: &[MapEntry], selected: usize,
     prefix: &str, choose: &str, page: &str,
@@ -3660,10 +3886,10 @@ fn fill_map_rows(
         let page_size = 8;
         let start = selected / page_size * page_size;
         for (index, map) in maps.iter().enumerate().skip(start).take(page_size) {
-            let players = map.player_count.unwrap_or(1).to_string();
+            let players = map.player_count.unwrap_or(0).to_string();
             let size = format!("{} x {}", map.width, map.height);
             let mut row = list_row(&[
-                (map.name.as_str(), "50%", "left"),
+                (map.localized_name.as_deref().unwrap_or(&map.name), "50%", "left"),
                 (players.as_str(), "25%", "right"),
                 (size.as_str(), "25%", "right"),
             ]);
@@ -3979,7 +4205,7 @@ mod tests {
         let mut doc = UiDocument::parse(MAIN_MENU_XML).unwrap();
         prepare_extra_screens(&mut doc);
         let maps = (0..11).map(|n| MapEntry {
-            file: PathBuf::from(format!("map{n}.kwd")), name: format!("Map {n}"), player_count: Some(2),
+            file: PathBuf::from(format!("map{n}.kwd")), name: format!("Map {n}"), localized_name: None, player_count: Some(2),
             width: 32, height: 32,
         }).collect();
         let lobby = LocalLobby::new(maps);
@@ -3999,12 +4225,15 @@ mod tests {
         prepare_extra_screens(&mut doc);
         let maps: Vec<_> = (0..11).map(|n| MapEntry {
             file: PathBuf::from(format!("pet{n}.kwd")), name: format!("Pet {n}"),
-            player_count: Some(1), width: 32, height: 32,
+            localized_name: Some("Localized MPD".to_string()), player_count: Some(1), width: 32, height: 32,
         }).collect();
         for index in [0, 8, 10] {
             fill_custom_mpd_map_screen(&mut doc, &maps, index);
             let screen = doc.screen(CUSTOM_MPD_MAP_SCREEN).unwrap();
-            screen.layout(960.0, 600.0);
+            let commands = screen.layout(960.0, 600.0);
+            assert!(commands.iter().any(|cmd| matches!(
+                &cmd.kind, ok_ui::DrawKind::Text { text, .. } if text == "Localized MPD"
+            )));
             let [x, y, w, h] = screen.rect(&format!("custom-mpd-map-{index}")).unwrap();
             assert!(w > 0.0 && h > 0.0 && y >= 0.0 && y + h <= 600.0);
             assert_eq!(screen.hit(x+w/2.0, y+h/2.0), Some(format!("selectCustomMpd({index})")));
@@ -4196,4 +4425,25 @@ mod tests {
             "playMovie(CutSceneLevel1)"
         );
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn offline_map_thumbnail_uses_java_palette_indexes() {
+    use ok_assets::kwd::terrain::{terrain_flag as f, Terrain};
+    let kwd = KwdFile {
+        water_terrain_id: Some(2),
+        terrain_tiles: Some([(1, Terrain {
+            terrain_id: 1, flags: f::ROOM | f::OWNABLE, ..Default::default()
+        })].into_iter().collect()),
+        ..Default::default()
+    };
+    let mut tile = ok_assets::kwd::Tile {
+        terrain_id: 1, player_id: 3, bridge: ok_assets::kwd::BridgeTerrainType::None, unknown: 0
+    };
+    assert_eq!(map_thumbnail_index(&kwd, 10, 10, 1, 2, &tile), 38);
+    tile.terrain_id = 2;
+    assert_eq!(map_thumbnail_index(&kwd, 10, 10, 1, 2, &tile), 8);
+    assert_eq!(map_thumbnail_index(&kwd, 10, 10, 0, 2, &tile), 46);
 }

@@ -145,6 +145,7 @@ pub fn resolve_path(dk2_root: impl AsRef<Path>, level: &CampaignLevel) -> PathBu
 pub struct MapEntry {
     pub file: PathBuf,
     pub name: String,
+    pub localized_name: Option<String>,
     pub player_count: Option<u8>,
     pub width: u32,
     pub height: u32,
@@ -163,13 +164,11 @@ impl MapEntry {
             return None;
         }
 
-        // У обычного уровня тайлы лежат в отдельном файле, указанном в
-        // LEVEL; встроенная MAP остаётся допустима для упакованных карт.
-        let (width, height) = if let Some(map) = &kwd.map {
-            (map.width, map.height)
-        } else {
+        // Java loadInfo uses the referenced MAP header. Also support
+        // standalone packed maps with no accessible external geometry.
+        let external_dimensions = || {
             let relative = Path::new(&level.paths.iter().find(|p| p.id == MapDataType::MAP)?.path);
-            // Каталог не должен открывать произвольный путь из пользовательской карты.
+            // Keep user maps inside the installation even if the path is a symlink.
             if !relative.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
                 return None;
             }
@@ -177,15 +176,25 @@ impl MapEntry {
             if !external.starts_with(root) {
                 return None;
             }
-            KwdFile::read_map_dimensions(external).ok()?
+            KwdFile::read_map_dimensions(external).ok()
         };
+        let (width, height) = external_dimensions()
+            .or_else(|| kwd.map.as_ref().map(|map| (map.width, map.height)))?;
 
         let name = if level.name.is_empty() {
             file.file_stem()?.to_string_lossy().into_owned()
         } else {
             level.name.clone()
         };
-        Some(Self { file, name, player_count: level.player_count, width, height })
+        // MapSelector sorts by the KWD name, but the MPD picker displays
+        // resource-bundle key 0 when that title is present.
+        let localized_name = if level.lvl_flags & lev_flag::IS_MY_PET_DUNGEON_LEVEL != 0 {
+            crate::messages::LevelTexts::load_briefing(root, level).get(0)
+                .filter(|title| !title.is_empty()).map(str::to_owned)
+        } else {
+            None
+        };
+        Some(Self { file, name, localized_name, player_count: level.player_count, width, height })
     }
 }
 
@@ -1121,6 +1130,12 @@ fn logical_lines(text: &str) -> Vec<String> {
     let mut continuing = false;
     let physical = text.replace("\r\n", "\n").replace('\r', "\n");
     for raw in physical.lines() {
+        // Properties comments are physical lines: a terminal backslash
+        // never consumes the next property, unless this is already part
+        // of a continued non-comment value.
+        if !continuing && raw.trim_start_matches(is_blank).starts_with(['#', '!']) {
+            continue;
+        }
         let piece = if continuing {
             raw.trim_start_matches(is_blank)
         } else {
@@ -1256,6 +1271,18 @@ mod tests {
 
     fn plain_level(number: u8) -> CampaignLevel {
         CampaignLevel::new(LevelType::Level, number)
+    }
+
+    #[test]
+    fn properties_comment_with_backslash_does_not_swallow_next_property() {
+        let properties = parse_properties(concat!(
+            " # Windows path ends with \\", "\n",
+            "LevelNumber(int)=3\n",
+            "foo=first\\", "\n",
+            "  !second\n",
+        ));
+        assert_eq!(properties.get("LevelNumber(int)").map(String::as_str), Some("3"));
+        assert_eq!(properties.get("foo").map(String::as_str), Some("first!second"));
     }
 
     #[test]
@@ -1712,6 +1739,44 @@ mod tests {
     }
 
     #[test]
+    fn catalog_prefers_external_dimensions_without_rejecting_embedded_maps() {
+        let tmp = temp_path("skirmish-both-maps");
+        let root = tmp.parent().unwrap();
+        let maps = root.join(MAPS_SUBDIR);
+        fs::create_dir_all(&maps).unwrap();
+        let map_file = maps.join("packed.kwd");
+        let tiles_file = maps.join("tiles.kld");
+        write_skirmish_fixture(&map_file, "Data/editor/maps/tiles.kld");
+        let mut bytes = fs::read(&map_file).unwrap();
+        let header: Vec<_> = [2u32, 3, 0, 24].into_iter().flat_map(u32::to_le_bytes).collect();
+        bytes.extend(fixture_section(MapDataType::MAP.0, &header, &[0; 24]));
+        fs::write(&map_file, bytes).unwrap();
+        write_map_header_fixture(&tiles_file);
+        let entries = list_maps(root);
+        assert_eq!((entries[0].width, entries[0].height), (17, 13));
+        fs::remove_file(tiles_file).unwrap();
+        let entries = list_maps(root);
+        assert_eq!((entries[0].width, entries[0].height), (2, 3));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn write_briefing_title_fixture(dir: &Path, file_name: &str, title: &str) {
+        fs::create_dir_all(dir).unwrap();
+        let mut cp = b"BFMU".to_vec();
+        cp.extend([127, 0, 1, 0]); // threshold = 128
+        cp.extend((0..128u16).flat_map(u16::to_le_bytes));
+        fs::write(dir.join("MBToUni.dat"), cp).unwrap();
+        let mut str_data = b"BFST".to_vec();
+        let chunk = ((title.len() as u32) << 8) | 1;
+        for val in [0u32, 1, 4, chunk] {
+            str_data.extend(val.to_le_bytes());
+        }
+        str_data.extend(title.bytes().map(|b| b + 1));
+        str_data.resize(str_data.len().next_multiple_of(4) + 4, 0);
+        fs::write(dir.join(file_name), str_data).unwrap();
+    }
+
+    #[test]
     fn custom_mpd_uses_a_separate_catalog_and_the_exact_map_filename() {
         let tmp = temp_path("custom-mpd-catalog");
         let root = tmp.parent().unwrap();
@@ -1722,8 +1787,11 @@ mod tests {
         write_level_catalog_fixture(&file, tiles, lev_flag::IS_MY_PET_DUNGEON_LEVEL);
         write_skirmish_fixture(&maps.join("skirmish.kwd"), tiles);
         write_map_header_fixture(&maps.join("tiles.kld"));
+        write_briefing_title_fixture(&root.join("Data/Text/Default"), "Split map_BRIEFING.str", "Localized MPD");
         let listed = list_custom_mpd_maps(root);
         assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Split map");
+        assert_eq!(listed[0].localized_name.as_deref(), Some("Localized MPD"));
         assert_eq!(listed[0].file.canonicalize().unwrap(), file.canonicalize().unwrap());
         assert_eq!(list_maps(root).len(), 1);
         let selected = CampaignLevel::custom_mpd(listed[0].file.clone());
@@ -1759,6 +1827,7 @@ mod tests {
         MapEntry {
             file: PathBuf::from(name),
             name: name.to_string(),
+            localized_name: None,
             player_count: Some(players),
             width: 32,
             height: 32,

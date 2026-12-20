@@ -9,10 +9,7 @@
 //! не поднимается, а Кладбище продолжает копить.
 //!
 //! Отличия порта:
-//! - `Stored`/`RoomCorpseControl` в Rust нет: телом считается труп
-//!   (`CreatureCondition::Dead` с `dead_body_since`), лежащий на тайле
-//!   Кладбища. Импы пока не таскают тела в комнату (U7), поэтому «положено
-//!   в Кладбище» — это «умерло/лежит на его тайле».
+//! - Только доставленное тело получает отметку хранения, как в Java.
 //! - `World::spawn_creature` повторяет `CreaturesController.spawnCreature`
 //!   для `SpawnType.PLACE`: вампир поднимается `created_creature_id` первого
 //!   уровня за владельцем у склепа (`OBJECT_CRYPT_ID = 75`) или в центре
@@ -26,7 +23,7 @@
 //!   окружённые тайлы минус размещённые склепы; до их размещения — оценка
 //!   `tileCount / TILES_PER_CRYPT`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use ok_assets::kwd::creatures::creature_flag;
 use ok_assets::kwd::variables::MiscType;
@@ -117,34 +114,31 @@ impl World {
     /// `removed`.
     pub(crate) fn tick_graveyard(&mut self, kwd: &KwdFile) {
         let needed = (misc_value(kwd, MiscType::DecomposeValueNeededForVampire) as i32).max(0);
-        let current = self.graveyard_corpses(kwd);
         let previous = std::mem::take(&mut self.stored_corpses);
-        let mut decomposed: Vec<(u32, i32)> = Vec::new();
-
-        for (&id, stored) in &previous {
-            // Тело всё ещё в Кладбище — переносим отметку на этот такт.
-            if current.contains_key(&id) {
-                continue;
-            }
-            // Тело вынесли из Кладбища, но оно ещё существует: как в Java,
-            // `processRemovedCorpses` пропускает такую сущность, потому что у
-            // неё остался `CreatureComponent`. Убираем отметку навсегда.
-            let removed = self
-                .creatures
-                .get(id.0)
-                .is_none_or(|creature| creature.removed);
-            if !removed {
-                continue;
-            }
-            let room_alive = self.rooms.get(stored.room_index as usize).is_some_and(|room| {
-                !room.destroyed && is_graveyard_room(kwd, room)
-            });
-            if room_alive {
+        let mut decomposed = Vec::new();
+        for (id, stored) in previous {
+            let Some(room) = self.rooms.get(stored.room_index as usize)
+                .filter(|room| !room.destroyed && is_graveyard_room(kwd, room))
+            else { continue };
+            let creature = self.creatures.get(id.0);
+            if creature.is_none_or(|creature| creature.removed) {
                 decomposed.push((stored.room_index, stored.decompose_value));
+                continue;
+            }
+            let creature = creature.expect("existing creature");
+            // Moving a body out of storage or raising it isn't decay.
+            if creature.condition == CreatureCondition::Dead
+                && creature.dead_body_since.is_some()
+                && creature.hauled_by.is_none()
+                && position_tile(creature.pose.position).is_some_and(|tile| {
+                    self.tile(tile.0, tile.1).and_then(|cell| cell.room_id) == Some(stored.room_index)
+                        && self.is_graveyard_spot(room, tile)
+                })
+            {
+                self.stored_corpses.insert(id, stored);
             }
         }
-
-        self.stored_corpses = current;
+        decomposed.sort_unstable_by_key(|&(room, _)| room);
 
         for (room_index, value) in decomposed {
             self.corpse_decomposed(kwd, room_index, value, needed);
@@ -157,55 +151,46 @@ impl World {
         self.crypt_tiles(room).contains(&tile)
     }
 
-    /// Порт `GraveyardSystem.processAddedCorpses` поверх
-    /// `RoomCorpseControl.getCoordinates`: тело регистрируется только на
-    /// внутреннем тайле Кладбища, не на склепе, не на уже занятом
-    /// зарегистрированным телом тайле и лишь пока вместимость комнаты
-    /// не исчерпана. Порядок — по возрастанию `EntityId`; лишние тела
-    /// первыми не регистрируются повторно.
-    fn graveyard_corpses(&self, kwd: &KwdFile) -> HashMap<WorldCreatureId, StoredCorpse> {
-        let mut registered: HashMap<WorldCreatureId, StoredCorpse> = HashMap::new();
-        let mut occupied: HashSet<(u32, (u16, u16))> = HashSet::new();
-        let mut counts: HashMap<u32, i32> = HashMap::new();
-        for (index, creature) in self.creatures.iter().enumerate() {
-            if creature.removed
-                || creature.condition != CreatureCondition::Dead
-                || creature.dead_body_since.is_none()
-            {
-                continue;
-            }
-            let Some(tile) = position_tile(creature.pose.position) else {
-                continue;
-            };
-            let Some(room_index) = self.tile(tile.0, tile.1).and_then(|t| t.room_id) else {
-                continue;
-            };
-            let Some(room) = self.rooms.get(room_index as usize) else {
-                continue;
-            };
-            // `RoomCorpseControl.addItem`: тайл из `getCoordinates`, свободный
-            // (одно тело на тайл) и вместимость не исчерпана.
-            if !is_graveyard_room(kwd, room)
-                || !self.is_graveyard_spot(room, tile)
-                || occupied.contains(&(room_index, tile))
-            {
-                continue;
-            }
-            let count = counts.entry(room_index).or_insert(0);
-            if *count >= self.corpse_capacity_for_room(room) {
-                continue;
-            }
-            *count += 1;
-            occupied.insert((room_index, tile));
-            registered.insert(
-                WorldCreatureId(index),
-                StoredCorpse {
-                    room_index,
-                    decompose_value: creature.decompose_value.max(0),
-                },
-            );
+    /// RoomCorpseControl.addItem: only an explicit delivery claims storage.
+    pub(super) fn store_graveyard_corpse(
+        &mut self,
+        kwd: &KwdFile,
+        id: WorldCreatureId,
+        room_index: u32,
+        tile: (u16, u16),
+    ) -> bool {
+        let Some(room) = self.rooms.get(room_index as usize) else { return false };
+        let Some(creature) = self.creatures.get(id.0) else { return false };
+        if creature.removed
+            || creature.condition != CreatureCondition::Dead
+            || creature.dead_body_since.is_none()
+            || room.destroyed
+            || !is_graveyard_room(kwd, room)
+            || self.tile(tile.0, tile.1).and_then(|cell| cell.room_id) != Some(room_index)
+            || !self.is_graveyard_spot(room, tile)
+            || self.stored_corpses.contains_key(&id)
+        {
+            return false;
         }
-        registered
+        let mut bodies = 0;
+        for (other, stored) in &self.stored_corpses {
+            if stored.room_index != room_index {
+                continue;
+            }
+            bodies += 1;
+            if self.creatures.get(other.0).and_then(|body| position_tile(body.pose.position)) == Some(tile) {
+                return false;
+            }
+        }
+        if bodies >= self.corpse_capacity_for_room(room) {
+            return false;
+        }
+        let decompose_value = creature.decompose_value.max(0);
+        let corpse = &mut self.creatures[id.0];
+        corpse.pose.position = [f32::from(tile.0), f32::from(tile.1)];
+        corpse.hauled_by = None;
+        self.stored_corpses.insert(id, StoredCorpse { room_index, decompose_value });
+        true
     }
 
     /// `RoomCorpseControl.addItem`: тело принимается на тайл из
@@ -653,7 +638,7 @@ mod tests {
         let (kwd, mut world) = fixture(6, 6, &(0..6).flat_map(|y| (0..6).map(move |x| (x, y))).collect::<Vec<_>>(), vec![dead_body(2, 2)], 5.0);
         assert_eq!(world.creatures().count(), 1);
 
-        world.tick_graveyard(&kwd);
+        assert!(world.store_graveyard_corpse(&kwd, WorldCreatureId(0), 0, (2, 2)));
         world.creatures[0].removed = true;
         world.tick_graveyard(&kwd);
 
@@ -698,7 +683,7 @@ mod tests {
             "неизвестный вид не спавнится"
         );
 
-        world.tick_graveyard(&kwd);
+        assert!(world.store_graveyard_corpse(&kwd, WorldCreatureId(0), 0, (2, 2)));
         world.creatures[0].removed = true;
         world.tick_graveyard(&kwd);
 
@@ -736,14 +721,15 @@ mod tests {
             .find(|(_, creature)| creature.condition == CreatureCondition::Dead)
             .map(|(id, _)| id)
             .expect("corpse");
+        assert!(world.store_graveyard_corpse(&kwd, corpse, 0, (2, 2)));
         let mut rng = crate::navigation::JavaRandom::new(0);
 
-        world.tick_level_logic(&kwd, 0.0, 1.0 / 30.0, &mut rng, &mut crate::TriggerSystem::new());
+        world.tick_level_logic(&kwd, 0.0, 1.0, &mut rng, &mut crate::TriggerSystem::new());
 
-        assert!(
-            world.stored_corpses.contains_key(&corpse),
-            "GraveyardSystem отработала внутри tick_level_logic"
-        );
+        assert!(!world.stored_corpses.contains_key(&corpse));
+        assert!(world.take_game_events().iter().any(|event| {
+            event.event_type == GameEventType::GraveyardVampireRisen
+        }));
     }
 
     /// Пока лимит вампиров достигнут (3×3 кладбище: один внутренний
@@ -764,7 +750,7 @@ mod tests {
             .find(|(_, creature)| creature.condition == CreatureCondition::Dead)
             .map(|(id, _)| id)
             .expect("corpse");
-        world.tick_graveyard(&kwd);
+        assert!(world.store_graveyard_corpse(&kwd, corpse, 0, (1, 1)));
         assert!(world.stored_corpses.contains_key(&corpse));
         world.creatures[corpse.0].removed = true;
         world.tick_graveyard(&kwd);
@@ -791,11 +777,23 @@ mod tests {
             .find(|(_, creature)| creature.condition == CreatureCondition::Dead)
             .map(|(id, _)| id)
             .expect("corpse");
-        world.tick_graveyard(&kwd);
+        assert!(world.store_graveyard_corpse(&kwd, corpse, 0, (1, 1)));
         world.creatures[corpse.0].removed = true;
         world.tick_graveyard(&kwd);
 
         assert_eq!(world.graveyard_decompose(0), DECOMPOSE_VALUE as i32);
+        assert!(world.take_game_events().is_empty());
+    }
+
+    #[test]
+    fn unstored_corpse_on_graveyard_tile_does_not_count_at_decay() {
+        let grave: Vec<(u16, u16)> = (0..3).flat_map(|y| (0..3).map(move |x| (x, y))).collect();
+        let (kwd, mut world) = fixture(3, 3, &grave, vec![dead_body(1, 1)], 5.0);
+        world.tick_graveyard(&kwd);
+        assert!(world.stored_corpses.is_empty());
+        world.creatures[0].removed = true;
+        world.tick_graveyard(&kwd);
+        assert_eq!(world.graveyard_decompose(0), 0);
         assert!(world.take_game_events().is_empty());
     }
 
@@ -807,7 +805,7 @@ mod tests {
         let (kwd, mut world) = fixture(6, 6, &grave, vec![dead_body(1, 1)], 5.0);
         let id = WorldCreatureId(0);
 
-        world.tick_graveyard(&kwd);
+        assert!(world.store_graveyard_corpse(&kwd, id, 0, (1, 1)));
         // Вынесли на обычную землю — GraveyardSystem теряет тело из виду.
         world.creatures[id.0].pose.position = [5.0, 5.0];
         world.tick_graveyard(&kwd);
@@ -912,7 +910,9 @@ mod tests {
         let crypt_tiles = crypt_tiles_in_world(&world);
         assert!(!crypt_tiles.is_empty(), "склепы расставлены");
 
-        world.tick_graveyard(&kwd);
+        let storage_tile = (1..5).flat_map(|y| (1..5).map(move |x| (x, y)))
+            .find(|tile| !crypt_tiles.contains(tile)).unwrap();
+        assert!(world.store_graveyard_corpse(&kwd, WorldCreatureId(0), 0, storage_tile));
         world.creatures[0].removed = true;
         world.tick_graveyard(&kwd);
 
@@ -962,6 +962,10 @@ mod tests {
         world.creatures[ids[2].0].pose.position =
             [f32::from(crypts[0].0), f32::from(crypts[0].1)];
 
+        assert!(world.store_graveyard_corpse(&kwd, ids[0], 0, (2, 2)));
+        assert!(!world.store_graveyard_corpse(&kwd, ids[1], 0, (2, 2)));
+        assert!(!world.store_graveyard_corpse(&kwd, ids[2], 0, crypts[0]));
+        assert!(!world.store_graveyard_corpse(&kwd, ids[3], 0, (5, 5)));
         world.tick_graveyard(&kwd);
 
         assert!(world.stored_corpses.contains_key(&ids[0]), "первое тело на (2,2)");
@@ -992,6 +996,10 @@ mod tests {
         world.construct_one_graveyard_crypts(&kwd, 0);
         let crypts = crypt_tiles_in_world(&world);
         assert_eq!(crypts.len(), 1, "16 / 10 склепов");
+        for index in 0..world.creatures.len() {
+            let tile = position_tile(world.creatures[index].pose.position).unwrap();
+            let _ = world.store_graveyard_corpse(&kwd, WorldCreatureId(index), 0, tile);
+        }
         world.tick_graveyard(&kwd);
         assert_eq!(world.stored_corpses.len(), 3, "вместимость 4 − 1 склеп");
         let on_crypt = world

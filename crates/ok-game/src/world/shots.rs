@@ -310,6 +310,61 @@ impl World {
         true
     }
 
+    /// The wall furniture can be a training spell's direct target. Just
+    /// like createShot, reject creature casts with a non-friendly collide
+    /// type; this path does not start projectile flight.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn create_training_shot_on_object(
+        &mut self,
+        kwd: &KwdFile,
+        shot_id: u8,
+        shot_data1: i32,
+        shot_data2: i32,
+        owner_id: u8,
+        position: [f32; 3],
+        caster: WorldCreatureId,
+        target: WorldObjectId,
+    ) {
+        let Some(definition) = kwd.shots.as_ref().and_then(|shots| shots.get(&shot_id)) else {
+            return;
+        };
+        if definition.collide_type != ShotCollideType::OwnCreatures.value() {
+            return;
+        }
+        let Some(object) = self.object(target) else { return };
+        let mut event = GameEvent::new(GameEventType::ShotHit);
+        event.subject_kind = Some(ThingFlag::Shot);
+        event.subject_id = i32::from(shot_id);
+        event.target_kind = Some(ThingFlag::Object);
+        event.target_id = i32::from(object.object_id);
+        event.target_material = kwd.objects.as_ref()
+            .and_then(|objects| objects.get(&object.object_id)).map(|object| object.material);
+        event.entity = Some(GameEventEntity::Object(target));
+        let event = event.at_position(object.position);
+        self.emit_game_event(event);
+
+        if definition.parsed_damage_type() == Some(ShotDamageType::HitThing) {
+            self.damage_object(target, shot_data1);
+        }
+        let shot = WorldShot {
+            shot_id,
+            owner_id,
+            shooter: Some(ShotSource::Creature(caster)),
+            target: None,
+            target_trap: None,
+            shot_data1,
+            shot_data2,
+            velocity: [0.0; 3],
+            start: position,
+            max_range: 0.0,
+            health: i32::from(definition.health),
+            position,
+            rotation: 0.0,
+        };
+        self.shot_damage_area(kwd, definition, &shot);
+        self.shot_process(kwd, &shot, None);
+    }
+
     /// Порт `ShotsController.process` (процессоры `Shot.ProcessType`):
     /// параллельно с Java подключены процессоры, опирающиеся на
     /// существующие системы мира; остальные — no-op (см. заголовок).
@@ -339,6 +394,11 @@ impl World {
                 }
             }
             Some(ShotProcessType::CreateObject) => {
+                if Self::is_call_to_arms_shot(kwd, shot.shot_id, shot.shot_data1) {
+                    self.raise_call_to_arms(kwd, shot.owner_id,
+                        [shot.position[0], shot.position[2]], self.game_time);
+                    return;
+                }
                 let object_id = shot.shot_data1 as u8;
                 let gold = kwd
                     .objects
@@ -420,27 +480,17 @@ impl World {
                             .and_then(|defs| defs.get(&creature.creature_id))
                             .is_some_and(|def| def.has_flag(creature_flag::IS_HORNY))
                     });
-                    // Вселённое и падающее существо заморозка не берёт:
-                    // у него нет обычного автомата, который можно оглушить.
-                    let valid = !horny
-                        && self.creature(target).is_some_and(|creature| {
-                            !creature.removed
-                                && creature.frozen.is_none()
-                                && creature.possessed_movement.is_none()
-                                && creature.fall.is_none()
-                        });
+                    // Java creates Frozen even while CreatureAi is absent.
+                    // Only the state transition waits for that component.
+                    let valid = !horny && self.creature(target)
+                        .is_some_and(|creature| !creature.removed && creature.frozen.is_none());
                     if valid {
-                        self.gold_work.remove(&target);
-                        let creature = &mut self.creatures[target.0];
-                        creature.frozen = Some(super::creatures::Frozen {
+                        self.creatures[target.0].frozen = Some(super::creatures::Frozen {
                             start_time: self.game_time,
                             duration: f64::from(shot.shot_data1),
+                            applied_to_ai: false,
                         });
-                        creature.exit_state();
-                        creature.clear_tasks();
-                        creature.stop_navigation();
-                        creature.ai_state = Some(super::AiState::Stunned);
-                        creature.state_started_at = self.game_time;
+                        self.apply_frozen_to_ai(target, self.game_time);
                     }
                 }
             }
@@ -553,10 +603,8 @@ impl World {
             Some(ShotProcessType::RaiseDead) => {
                 // Порт `raiseDead` + `turnCreatureIntoAnother`: трупы на
                 // тайле цели заменяются новым существом у того же места,
-                // эффект 324 эмитится у каждого тела, а триггер прежнего
-                // существа копируется на новое (полей имени/крови в порте
-                // нет — `CreatureComponent.name`/`bloodType` Java остаются
-                // за кадром).
+                // эффект 324 эмитится у каждого тела, а триггер и
+                // идентичность прежнего существа переходят к новому.
                 if let Some(target) = target {
                     if let Some(tile) =
                         self.creature(target).and_then(|creature| position_tile(creature.pose.position))
@@ -570,12 +618,14 @@ impl World {
                             .map(|(id, _)| id)
                             .collect();
                         for id in bodies {
-                            let (position, rotation, trigger_id) = {
+                            let (position, rotation, trigger_id, name, blood_type) = {
                                 let creature = &self.creatures[id.0];
                                 (
                                     creature.pose.position,
                                     creature.pose.rotation,
                                     creature.trigger_id,
+                                    creature.name.clone(),
+                                    creature.blood_type.clone(),
                                 )
                             };
                             // `emitEffect(RAISE_DEAD_EFFECT_ID, позиция тела, 0)`.
@@ -601,6 +651,8 @@ impl World {
                                 let created = &mut self.creatures[new_id.0];
                                 created.pose.rotation = rotation;
                                 created.trigger_id = trigger_id;
+                                created.name = name;
+                                created.blood_type = blood_type;
                             }
                         }
                     }
@@ -711,6 +763,7 @@ impl World {
                                 continue;
                             };
                             if Some(id) == shooter
+                                || creature.hand_carried()
                                 || !(x0..x1).contains(&i32::from(tile.0))
                                 || !(y0..y1).contains(&i32::from(tile.1))
                                 || creature.health.is_none()
@@ -2061,6 +2114,22 @@ mod tests {
         assert!(world.alarms().is_empty());
     }
 
+    #[test]
+    fn freeze_is_retained_until_possession_releases_the_creature() {
+        let (kwd, mut world) = world_with(5, vec![1; 5], vec![process_shot(ShotProcessType::Freeze)]);
+        let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, true);
+        world.set_possessed_movement(enemy, [0.0, 0.0], 0.0, 0.0);
+        assert!(world.create_shot(&kwd, 1, 5, 0, PLAYER, [2.0, 1.0, 0.0], Some(enemy), None));
+        assert!(world.creatures[enemy.0].frozen.is_some());
+        assert_ne!(world.creatures[enemy.0].ai_state(), Some(super::super::AiState::Stunned));
+        world.end_possession(enemy);
+        world.tick_freeze(2.0);
+        assert_eq!(world.creatures[enemy.0].ai_state(), Some(super::super::AiState::Stunned));
+        world.tick_freeze(5.0);
+        assert!(world.creatures[enemy.0].frozen.is_none());
+        assert!(world.creatures[enemy.0].landed_pending_idle);
+    }
+
     /// `INFERNO`: каждый такт жжёт в радиусе, первый ожог — полрадиуса.
     #[test]
     fn inferno_burns_creatures_in_radius() {
@@ -2085,6 +2154,9 @@ mod tests {
         let (mut kwd, mut world) = world_with(5, vec![1; 5], vec![process_shot(ShotProcessType::Wind)]);
         kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap().attributes.hp = 100;
         let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+        let carried = world.push_test_creature([2.0, 0.0], ENEMY, false, true);
+        world.creatures[carried.0].hand_carried = true;
+        let carried_rotation = world.creatures[carried.0].pose.rotation;
         let rotation_before = world.creature(enemy).unwrap().pose.rotation;
 
         assert!(world.create_shot(&kwd, 1, 3, 10, PLAYER, [2.0, 1.0, 0.0], None, None));
@@ -2092,6 +2164,9 @@ mod tests {
         assert_ne!(creature.pose.rotation, rotation_before);
         assert!(creature.fall_recovery.is_some());
         world.tick_health(&kwd, 0.0, 0.0);
+        assert_eq!(world.creatures[carried.0].pose.rotation, carried_rotation);
+        assert_eq!(world.creatures[carried.0].health.unwrap().current, 100);
+        assert!(world.creatures[carried.0].fall_recovery.is_none());
         // Дистанция 0: 100 * (0+3)/(2*3) = 50; 50*10/100 = 5.
         assert_eq!(world.creature(enemy).unwrap().health.unwrap().current, 95);
     }
@@ -2439,14 +2514,18 @@ mod tests {
 
     /// `FREEZE` вселённое существо не берёт.
     #[test]
-    fn freeze_skips_possessed_creature() {
+    fn freeze_expires_without_disrupting_continued_possession() {
         let (kwd, mut world) = world_with(5, vec![1; 5], vec![process_shot(ShotProcessType::Freeze)]);
         let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
         world.creatures[enemy.0].possessed_movement =
             Some(super::super::creatures::PossessedMovement::new([0.0, 0.0], 0.0, 0.0));
 
         assert!(world.create_shot(&kwd, 1, 5, 0, PLAYER, [0.0, 1.0, 0.0], Some(enemy), None));
-        assert!(world.creature(enemy).unwrap().frozen.is_none());
+        assert!(!world.creatures[enemy.0].frozen.unwrap().applied_to_ai);
+        world.tick_freeze(5.0);
+        assert!(world.creatures[enemy.0].frozen.is_none());
+        assert!(world.creatures[enemy.0].possessed_movement.is_some());
+        assert_ne!(world.creatures[enemy.0].ai_state(), Some(super::super::AiState::Stunned));
     }
 
     /// Мгновенный `HIT_THING` с неположительным уроном применяет
@@ -2482,9 +2561,9 @@ mod tests {
         assert_eq!(world.creature(friend).unwrap().health.unwrap().current, 70);
     }
 
-    /// `RAISE_DEAD`: новое существо наследует триггер прежнего тела.
+    /// `RAISE_DEAD`: новое существо наследует триггер и идентичность прежнего тела.
     #[test]
-    fn raise_dead_preserves_trigger_id() {
+    fn raise_dead_preserves_trigger_and_identity() {
         let (kwd, mut world) = world_with(
             5,
             vec![1; 5],
@@ -2493,6 +2572,8 @@ mod tests {
         let body = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
         world.creatures[body.0].condition = crate::world::CreatureCondition::Dead;
         world.creatures[body.0].trigger_id = Some(7);
+        world.creatures[body.0].name = "Skeleton's former name".into();
+        world.creatures[body.0].blood_type = "AB+".into();
 
         assert!(world.create_shot(&kwd, 1, 1, 0, PLAYER, [0.0, 1.0, 0.0], Some(body), None));
         let raised: Vec<_> = world
@@ -2501,6 +2582,8 @@ mod tests {
             .collect();
         assert_eq!(raised.len(), 1);
         assert_eq!(raised[0].1.trigger_id, Some(7));
+        assert_eq!(raised[0].1.name(), "Skeleton's former name");
+        assert_eq!(raised[0].1.blood_type(), "AB+");
     }
 
     /// U28: `DIE_OVER_TIME` — истечение по тактам; на смерти остаётся

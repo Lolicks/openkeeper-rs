@@ -779,16 +779,13 @@ impl World {
         let Some(new) = candidate else {
             return Some(WorldCreatureId(old));
         };
-        let (kind, target, action_point_id) = (
+        let (kind, action_point_id) = (
             self.creatures[old].hero_objective_kind,
-            self.creatures[old].hero_objective_target,
             self.creatures[old].hero_objective_action_point_id,
         );
         self.creatures[old].is_leader = false;
         self.creatures[new].is_leader = true;
-        self.creatures[new].hero_objective_kind = kind;
-        self.creatures[new].hero_objective_target = target;
-        self.creatures[new].hero_objective_action_point_id = action_point_id;
+        self.creatures[new].inherit_party_objective(kind, action_point_id);
         self.creatures[new].follow_target = None;
         for creature in self.creatures.iter_mut() {
             if same_party(creature) && creature.follow_target == Some(WorldCreatureId(old)) {
@@ -937,19 +934,6 @@ impl World {
         self.navigate_creature_to_work(kwd, id, center(destination), None, Some(destination), time);
     }
 
-    /// Сторона-владелец ловушки — враг существа (`isEnemy` для
-    /// не-существа; в `combat.rs` эта проверка приватна).
-    fn trap_enemy_owner(&self, kwd: &KwdFile, id: WorldCreatureId, their_owner: u8) -> bool {
-        let ours = self.creature_side_id(id);
-        let allied = kwd.vars.player_alliances.iter().any(|alliance| {
-            let pair = (alliance.player_id_one, alliance.player_id_two);
-            pair == (i32::from(ours), i32::from(their_owner))
-                || pair == (i32::from(their_owner), i32::from(ours))
-        });
-        self.keeper(ours)
-            .is_some_and(|keeper| keeper.is_enemy(i16::from(their_owner)) && !allied)
-    }
-
     /// `CreatureController.attackVisibleTrap`: ближайшая видимая
     /// вражеская ловушка (не чертёж, не скрытая, не Jack-in-the-Box,
     /// с здоровьем) в дальности зрения, достижимая для удара; в
@@ -980,7 +964,7 @@ impl World {
             let Some(point) = trap.point else {
                 continue;
             };
-            if !self.trap_enemy_owner(kwd, id, trap.owner_id) {
+            if !self.is_enemy_owner(self.creature_side_id(id), trap.owner_id) {
                 continue;
             }
             let distance = java_distance(
@@ -1831,7 +1815,7 @@ mod tests {
         let follower = WorldCreatureId(1);
         let far = WorldCreatureId(2);
         world.creatures[leader.0].hero_objective_kind = objective::SEND_TO_ACTION_POINT;
-        world.creatures[leader.0].hero_objective_target = 5;
+        world.creatures[leader.0].set_scripted_hero_objective(objective::SEND_TO_ACTION_POINT, 0, 5);
         let mut rng = JavaRandom::new(0);
 
         world.tick_researcher(&kwd, follower, 0.0, 1.0 / 30.0, &mut rng);
@@ -1868,7 +1852,7 @@ mod tests {
         // Второй член — без FOLLOWER, но по порядку раньше третьего.
         world.creatures[no_flag.0].hero_follower = false;
         world.creatures[leader.0].hero_objective_kind = objective::SEND_TO_ACTION_POINT;
-        world.creatures[leader.0].hero_objective_target = 5;
+        world.creatures[leader.0].set_scripted_hero_objective(objective::SEND_TO_ACTION_POINT, 0, 5);
         let mut rng = JavaRandom::new(0);
 
         world.creatures[leader.0].condition = CreatureCondition::Unconscious;

@@ -772,7 +772,7 @@ mod tests {
 
         let tile = world.tile(2, 2).unwrap();
         assert_eq!(tile.terrain_id, ROCK);
-        assert_eq!(tile.owner_id, NEUTRAL);
+        assert_eq!(tile.owner_id, PLAYER); // Java replaces only terrainId.
         assert_eq!(tile.room_id, None);
     }
 
@@ -797,6 +797,23 @@ mod tests {
             );
             with(kwd);
         })
+    }
+
+    #[test]
+    fn land_room_sale_keeps_existing_cell_attributes() {
+        let (kwd, mut world) = sell_world(true, |_| {});
+        let point = (2u16, 2u16);
+        assert!(world.is_sellable(&kwd, point.0, point.1, PLAYER));
+        let cell = world.tile_mut(point.0, point.1).unwrap();
+        cell.health = 8;
+        cell.max_health = 97;
+        cell.gold = 21;
+        cell.mana_gain = 6;
+        cell.random_texture_index = 4;
+        assert_eq!(world.sell_tiles(&kwd, &[(i32::from(point.0), i32::from(point.1))], PLAYER), vec![point]);
+        let cell = world.tile(point.0, point.1).unwrap();
+        assert_eq!((cell.health, cell.max_health, cell.gold, cell.mana_gain, cell.random_texture_index),
+            (8, 97, 21, 6, 4));
     }
 
     #[test]

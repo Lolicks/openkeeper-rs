@@ -682,6 +682,29 @@ mod tests {
         assert!(world.object(chicken).is_none());
     }
 
+    #[test]
+    fn placeable_chicken_returns_to_open_hatchery_storage() {
+        use ok_assets::kwd::catalog::{object_flag, GameObject};
+
+        let (mut kwd, mut world) = hatchery_world();
+        kwd.objects.get_or_insert_with(BTreeMap::new).insert(OBJECT_CHICKEN_ID, GameObject {
+            object_id: OBJECT_CHICKEN_ID,
+            flags: object_flag::PLACEABLE | object_flag::OBJECT_TYPE_FOOD | object_flag::DIE_OVER_TIME_IF_NOT_IN_ROOM,
+            ..GameObject::default()
+        });
+        let (&room, _) = world.hatcheries.iter().next().unwrap();
+        let tile = world.rooms[room as usize].coordinates[0];
+        let chicken = world.spawn_chicken(&kwd, PLAYER, [f32::from(tile.0), 1.0, f32::from(tile.1)], 1.0);
+        world.objects[chicken.0].as_mut().unwrap().object_id = OBJECT_CHICKEN_ID;
+        world.chickens.get_mut(&chicken).unwrap().decay_start = Some(2.0);
+        let before = world.hatcheries[&room].used_capacity;
+        world.tick_loose_objects(&kwd);
+        world.tick_loose_objects(&kwd);
+        assert_eq!(world.chickens[&chicken].stored_in, Some(room));
+        assert_eq!(world.chickens[&chicken].decay_start, None);
+        assert_eq!(world.hatcheries[&room].used_capacity, before + 1);
+    }
+
     /// E14: вольная курица/яйцо исчезает через `OBJECT_TIME_TO_LIVE` (60 с).
     #[test]
     fn free_range_chicken_dies_after_time_to_live() {

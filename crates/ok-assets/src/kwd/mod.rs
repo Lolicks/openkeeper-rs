@@ -381,6 +381,27 @@ impl LevelInfo {
     pub fn text_table(&self) -> Option<TextTable> {
         TextTable::from_value(self.text_table_id)
     }
+
+    /// Separate briefing and in-level script resources, following GameLevel.
+    /// Keep the port's historical alias as a fallback for alternate packages.
+    pub fn briefing_bundle_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let table = self.text_table();
+        if self.name.eq_ignore_ascii_case("mpd7") {
+            names.push("LEVELMPD7_BRIEFING".into());
+        } else if let Some(name) = table.and_then(TextTable::briefing_dict_file) {
+            names.push(name.into());
+        }
+        for base in [Some(self.name.as_str()), table.and_then(TextTable::level_dict_file)]
+            .into_iter().flatten().filter(|name| !name.is_empty())
+        {
+            let name = format!("{base}_BRIEFING");
+            if !names.iter().any(|it: &String| it.eq_ignore_ascii_case(&name)) {
+                names.push(name);
+            }
+        }
+        names
+    }
 }
 
 /// `HEADER_SIZE` из оригинала: порог «современного» формата LEVEL.
@@ -467,6 +488,34 @@ impl TextTable {
             _ => None,
         }
     }
+
+    /// The second resource name in GameLevel.TextTable.
+    pub fn briefing_dict_file(self) -> Option<&'static str> {
+        const NAMES: [&str; 60] = [
+            "", "LEVEL1_BRIEFING", "LEVEL2_BRIEFING",
+            "LEVEL3_BRIEFING", "LEVEL4_BRIEFING", "LEVEL5_BRIEFING",
+            "LEVEL6A_BRIEFING", "LEVEL6B_BRIEFING", "LEVEL7_BRIEFING",
+            "LEVEL8_BRIEFING", "LEVEL9_BRIEFING", "LEVEL10_BRIEFING",
+            "LEVEL11A_BRIEFING", "LEVEL11B_BRIEFING", "LEVEL11C_BRIEFING",
+            "LEVEL12_BRIEFING", "LEVEL13_BRIEFING", "LEVEL14_BRIEFING",
+            "LEVEL15A_BRIEFING", "LEVEL15B_BRIEFING", "LEVEL16_BRIEFING",
+            "LEVEL17_BRIEFING", "LEVEL18_BRIEFING", "LEVEL19_BRIEFING",
+            "LEVEL20_BRIEFING", "LEVELM1_BRIEFING", "LEVELMPD1_BRIEFING",
+            "LEVELS1_BRIEFING", "LEVELS2_BRIEFING", "LEVELS3_BRIEFING",
+            "LEVELS4_BRIEFING", "LEVELS5_BRIEFING", "",
+            "", "", "LEVELMPD2_BRIEFING",
+            "LEVELMPD3_BRIEFING", "LEVELMPD4_BRIEFING", "LEVELMPD5_BRIEFING",
+            "LEVELMPD6_BRIEFING", "LEVELMPD7_BRIEFING", "LEVELM2_BRIEFING",
+            "LEVELM3_BRIEFING", "LEVELM4_BRIEFING", "LEVELM5_BRIEFING",
+            "LEVELM6_BRIEFING", "LEVELM7_BRIEFING", "LEVELM8_BRIEFING",
+            "LEVELM9_BRIEFING", "LEVELM10_BRIEFING", "LEVELM11_BRIEFING",
+            "LEVELM12_BRIEFING", "LEVELM13_BRIEFING", "LEVELM14_BRIEFING",
+            "LEVELM15_BRIEFING", "LEVELM16_BRIEFING", "LEVELM17_BRIEFING",
+            "LEVELM18_BRIEFING", "LEVELM19_BRIEFING", "LEVELM20_BRIEFING",
+        ];
+        let name = NAMES[usize::from(self.0)];
+        (!name.is_empty()).then_some(name)
+    }
 }
 
 /// `GameLevel.LevelReward` — известные значения Java-перечисления.
@@ -484,8 +533,13 @@ fn push_reward(list: &mut Vec<LevelReward>, value: u8) {
 }
 
 /// Порт `KwdFile.readMapInfo(KwdHeader, IResourceReader)`.
-fn read_level(header: &KwdHeader, r: &mut ByteReader) -> Result<LevelInfo, KwdError> {
-    let mut level = LevelInfo::default();
+fn read_level(header: &KwdHeader, r: &mut ByteReader, mut level: LevelInfo) -> Result<LevelInfo, KwdError> {
+    // Java reuses GameLevel. Most fields are set wholesale; rewards are
+    // appended, and extension-only fields survive a shorter override.
+    level.messages.clear();
+    level.introduction_override_text_ids.clear();
+    level.paths.clear();
+    level.unknown.clear();
 
     // Java читает chunk(dataSize + 8): фиксированные поля + checkThree + contentSize
     let fixed = r.read_bytes(header.data_size as usize + 8)?;
@@ -935,7 +989,7 @@ impl KwdFile {
                     if self.level.is_some() {
                         warn!("Overrides level!");
                     }
-                    self.level = Some(read_level(&header, r)?);
+                    self.level = Some(read_level(&header, r, self.level.take().unwrap_or_default())?);
                 }
                 MapDataType::MAP => {
                     // Java: `if (map == null) map = new GameMap(header.width, header.height);`
@@ -1231,6 +1285,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn briefing_text_table_is_not_the_script_bundle() {
+        let cases = [
+            (27, "Secret1", "SECRET1", "LEVELS1_BRIEFING"),
+            (31, "Secret5", "SECRET5", "LEVELS5_BRIEFING"),
+            (35, "MPD2", "MYPETDUNGEON", "LEVELMPD2_BRIEFING"),
+            (6, "Level6a", "LEVEL6A", "LEVEL6A_BRIEFING"),
+            (26, "mpd7", "MYPETDUNGEON", "LEVELMPD7_BRIEFING"),
+        ];
+        for (text_table_id, name, script, expected) in cases {
+            let level = LevelInfo { name: name.into(), text_table_id, ..Default::default() };
+            assert_eq!(level.text_table().unwrap().level_dict_file(), Some(script));
+            assert_eq!(level.briefing_bundle_names()[0], expected);
+        }
+        let custom = LevelInfo { name: "Homemade".into(), ..Default::default() };
+        assert_eq!(custom.briefing_bundle_names(), ["Homemade_BRIEFING"]);
+    }
+
+    #[test]
     fn map_data_type_names() {
         assert_eq!(MapDataType::LEVEL.name(), "LEVEL");
         assert_eq!(MapDataType(999).name(), "UNKNOWN");
@@ -1401,6 +1473,29 @@ mod tests {
         p.extend_from_slice(&0u32.to_le_bytes()); // checkTwo
         p.extend_from_slice(&data_size.to_le_bytes());
         p
+    }
+
+    #[test]
+    fn short_override_preserves_extended_metadata_and_appends_rewards() {
+        fn level(fixed_len: usize, player_count: Option<u8>, reward: u8, name: u8) -> Vec<u8> {
+            let mut body = vec![0; fixed_len + 8];
+            body[0] = name;
+            body[25519] = reward; // prev reward slots start after talisman
+            if let Some(player_count) = player_count {
+                body[HEADER_SIZE as usize + 1] = player_count;
+            }
+            body[fixed_len..fixed_len + 4].copy_from_slice(&222u32.to_le_bytes());
+            let mut out = Vec::new();
+            push_section(&mut out, MapDataType::LEVEL.0,
+                &level_payload(fixed_len as u32, 0, 0), &body);
+            out
+        }
+        let mut bytes = level(HEADER_SIZE as usize + 80, Some(4), 2, b'A');
+        bytes.extend(level(HEADER_SIZE as usize, None, 3, b'B'));
+        let info = parse(&bytes).level.unwrap();
+        assert_eq!(info.name, "B");
+        assert_eq!(info.reward_prev, [2, 3]);
+        assert_eq!(info.player_count, Some(4));
     }
 
     #[test]

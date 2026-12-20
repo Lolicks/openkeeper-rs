@@ -465,11 +465,12 @@ pub struct WorldObject {
 pub struct HandObject {
     object: WorldObject,
     chicken: Option<(WorldObjectId, hatchery::ChickenInHand)>,
+    banner: Option<WorldObjectId>,
 }
 
 impl From<WorldObject> for HandObject {
     fn from(object: WorldObject) -> Self {
-        Self { object, chicken: None }
+        Self { object, chicken: None, banner: None }
     }
 }
 
@@ -1028,6 +1029,7 @@ pub struct World {
     infernos: Vec<shots::WorldInferno>,
     /// Знамена Призыва к оружию (`CallToArmsSystem`).
     banners: Vec<Option<call_to_arms::WorldBanner>>,
+    banner_objects: BTreeMap<WorldObjectId, call_to_arms::BannerObject>,
     /// `ManaCalculatorLogic` и контроллеры маны хранителей.
     mana: mana::WorldMana,
     /// Игровое время последнего сотворения заклинания `KeeperSpellCast`
@@ -1123,6 +1125,7 @@ pub struct World {
     tortures: BTreeMap<u32, torture::TortureStorage>,
     /// Состояния компьютерных хранителей (`KeeperAi`).
     keeper_ai: BTreeMap<u8, keeper_ai::KeeperAiState>,
+    ai_creature_hands: BTreeMap<u8, Vec<WorldCreatureId>>,
     /// Параметры компьютерных хранителей (`AI` по игроку).
     keeper_ai_attrs: BTreeMap<u8, ok_assets::kwd::catalog::Ai>,
     /// Очередь просьб комнат от существ по хранителям (`RoomWanted`).
@@ -1265,14 +1268,9 @@ impl World {
             players,
             destroyed_players: HashSet::new(),
             defeats: BTreeMap::new(),
-            // `GameLoopManager`: `players != null && !players.isEmpty()` —
-            // лобби в порте нет, поэтому признак берётся из флагов уровня.
-            last_keeper_wins: kwd.level.as_ref().is_some_and(|level| {
-                level.lvl_flags
-                    & (ok_assets::kwd::lev_flag::IS_MULTIPLAYER_LEVEL
-                        | ok_assets::kwd::lev_flag::IS_SKIRMISH_LEVEL)
-                    != 0
-            }),
+            // Java GameLoopManager chooses the victory mode by whether the
+            // session has lobby players, not by the KWD catalogue flags.
+            last_keeper_wins: opponents.is_some(),
             object_attackers: BTreeMap::new(),
             rooms: Vec::new(),
             objects: Vec::new(),
@@ -1305,6 +1303,7 @@ impl World {
             tremors: Vec::new(),
             infernos: Vec::new(),
             banners: Vec::new(),
+            banner_objects: BTreeMap::new(),
             mana: mana::WorldMana::default(),
             spell_casts: std::collections::BTreeMap::new(),
             research_only: false,
@@ -1349,6 +1348,7 @@ impl World {
             prisons: BTreeMap::new(),
             tortures: BTreeMap::new(),
             keeper_ai: BTreeMap::new(),
+            ai_creature_hands: BTreeMap::new(),
             keeper_ai_attrs: BTreeMap::new(),
             room_wanted: BTreeMap::new(),
             keeper_ai_enemies: BTreeMap::new(),
@@ -1665,7 +1665,8 @@ impl World {
             GameEvent::new(GameEventType::PickedUp)
                 .about_object(id, object.object_id, object.position),
         );
-        Some(HandObject { object, chicken: chicken.map(|chicken| (id, chicken)) })
+        let banner = self.pause_held_banner(id).then_some(id);
+        Some(HandObject { object, chicken: chicken.map(|chicken| (id, chicken)), banner })
     }
 
     /// Порт `DropValidator.canDrop` для предмета: не SOLID, только своя
@@ -1944,7 +1945,7 @@ impl World {
         drop_on: Option<WorldCreatureId>,
         player_id: u8,
     ) -> bool {
-        let HandObject { mut object, chicken } = held;
+        let HandObject { mut object, chicken, banner } = held;
         if !x.is_finite() || !z.is_finite() || tile.0 >= self.width || tile.1 >= self.height {
             return false;
         }
@@ -1974,7 +1975,9 @@ impl World {
 
         object.position = [x, FLOOR_HEIGHT, z];
         object.rotation = 0.0;
-        if let Some((id, chicken)) = chicken {
+        if let Some(id) = banner {
+            self.restore_held_banner(id, object, tile);
+        } else if let Some((id, chicken)) = chicken {
             self.objects[id.0] = Some(object);
             self.restore_chicken_from_hand(id, chicken);
         } else {
@@ -2685,7 +2688,12 @@ impl World {
     /// Порт `gameController.getLevelVariable` — значение переменной уровня
     /// или 0, если её нет (как в оригинале).
     pub fn level_variable(&self, id: i32) -> i32 {
-        self.level_variables.get(&id).copied().unwrap_or(0)
+        self.explicit_level_variable(id).unwrap_or(0)
+    }
+
+    /// Distinguish an explicitly configured zero from an omitted variable.
+    pub fn explicit_level_variable(&self, id: i32) -> Option<i32> {
+        self.level_variables.get(&id).copied()
     }
 
     fn has_flag(kwd: &KwdFile, terrain_id: u8, flag: u32) -> bool {

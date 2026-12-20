@@ -345,20 +345,6 @@ impl World {
     ) -> Option<KeeperSpellCastOutcome> {
         let spell = Self::keeper_spell(kwd, spell_id)?;
 
-        // Призыв к оружию — заклинание хранителя с id 3 (как
-        // `SPELL_CALL_TO_ARMS` у ИИ): `SHOT_LAUNCH` эмитится после общей
-        // проверки, но до создания знамени — как в Java
-        // (`castKeeperSpell` сначала платит и эмитит, `createShot` —
-        // потом). `cast_call_to_arms` сам повторяет общую проверку
-        // (цена/перезарядка с id 3), платит и записывает `KeeperSpellCast`.
-        if spell_id == 3 {
-            self.validate_keeper_spell_cast(kwd, player_id, spell_id, tile, target, Some(now))
-                .ok()?;
-            self.emit_keeper_spell_launch(spell, origin);
-            let banner = self.cast_call_to_arms(kwd, player_id, tile, now)?;
-            return Some(KeeperSpellCastOutcome::CallToArms(banner));
-        }
-
         let check = self
             .validate_keeper_spell_cast(kwd, player_id, spell_id, tile, target, Some(now))
             .ok()?;
@@ -402,6 +388,10 @@ impl World {
         } else {
             (spell.shot_data1, spell.shot_data2)
         };
+        if Self::is_call_to_arms_shot(kwd, shot_type_id, shot_data1) {
+            return self.raise_call_to_arms(kwd, player_id, [origin[0], origin[2]], now)
+                .map(KeeperSpellCastOutcome::CallToArms);
+        }
         // `SIGHT_OF_EVIL` (`ShotsController`): радиус — shot data 1, срок —
         // здоровье выстрела в игровых тактах.
         if kwd

@@ -220,7 +220,7 @@ impl World {
                     self.creatures[id.0].pose.position,
                     self.creatures[other.0].pose.position,
                 );
-                if self.is_pit_enemy(kwd, id, other) {
+                if self.is_enemy_owner(self.creature_side_id(id), self.creature_side_id(other)) {
                     if distance < nearest_enemy_distance {
                         nearest_enemy_distance = distance;
                         nearest_enemy = Some(other);
@@ -316,20 +316,7 @@ impl World {
             && !self.is_at_top_combat_pit_level(kwd, other)
     }
 
-    /// `isEnemy` для существа Ямы: сторона с учётом `Turncoat`, хранитель
-    /// и союзы уровня — как `combat::is_enemy_owner` (приватная, поэтому
-    /// повторена здесь).
-    fn is_pit_enemy(&self, kwd: &KwdFile, id: WorldCreatureId, other: WorldCreatureId) -> bool {
-        let ours = self.creature_side_id(id);
-        let theirs = self.creature_side_id(other);
-        let (one, two) = (i32::from(ours), i32::from(theirs));
-        let allied = kwd.vars.player_alliances.iter().any(|alliance| {
-            let pair = (alliance.player_id_one, alliance.player_id_two);
-            pair == (one, two) || pair == (two, one)
-        });
-        self.keeper(ours)
-            .is_some_and(|keeper| keeper.is_enemy(i16::from(theirs)) && !allied)
-    }
+
 }
 
 #[cfg(test)]

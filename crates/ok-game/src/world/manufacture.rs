@@ -798,6 +798,18 @@ impl World {
         kind: ResearchableType,
         type_id: i16,
     ) {
+        self.store_workshop_crate_at(kwd, room_index, object_id, kind, type_id, None);
+    }
+
+    pub(super) fn store_workshop_crate_at(
+        &mut self,
+        kwd: &KwdFile,
+        room_index: u32,
+        object_id: WorldObjectId,
+        kind: ResearchableType,
+        type_id: i16,
+        preferred: Option<Point>,
+    ) {
         if self.workshop_crate_count(room_index) >= self.crate_capacity(kwd, room_index) {
             return;
         }
@@ -832,11 +844,13 @@ impl World {
                     .collect()
             })
             .unwrap_or_default();
-        let stack_tile = available
-            .iter()
-            .copied()
-            .find(|tile| stacked.contains(tile))
-            .or_else(|| available.first().copied());
+        let count_at = |tile| stacked.iter().filter(|&&point| point == tile).count();
+        let can_stack = |tile| count_at(tile) < CRATES_PER_STACK as usize;
+        let stack_tile = preferred.filter(|p| available.contains(p) && can_stack(*p))
+            .or_else(|| available.iter().copied().find(|&tile| {
+                stacked.contains(&tile) && can_stack(tile)
+            }))
+            .or_else(|| available.iter().copied().find(|&tile| can_stack(tile)));
         let Some(stack_tile) = stack_tile else {
             return;
         };
@@ -1106,6 +1120,42 @@ mod tests {
         assert_eq!(object.position, [1.0, super::super::FLOOR_HEIGHT, 1.0]);
         // Чертёж закрыт ящиком: следующего заказа нет.
         assert!(world.manufactures[&OWNER].order().is_none());
+    }
+
+    #[test]
+    fn loose_placeable_crate_stacks_without_waiting_for_an_imp() {
+        use ok_assets::kwd::catalog::{object_flag, GameObject};
+
+        let (mut kwd, mut world, _) = fixture();
+        kwd.objects.get_or_insert_with(BTreeMap::new).insert(40, GameObject {
+            object_id: 40,
+            flags: object_flag::PLACEABLE | object_flag::OBJECT_TYPE_CRATE,
+            ..GameObject::default()
+        });
+        let room = world.tile(1, 1).unwrap().room_id.expect("workshop tile");
+        let loose = world.push_object(super::super::WorldObject {
+            object_id: 40,
+            owner_id: super::super::NEUTRAL_PLAYER_ID,
+            position: [1.0, super::super::FLOOR_HEIGHT, 1.0],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            loose_gold_max: None,
+            health: None,
+            damage: 0,
+            regeneration: 0,
+            regeneration_time: None,
+            decay: None,
+        });
+        world.crate_components.insert(loose.0,
+            CrateComponent { kind: ResearchableType::Trap, type_id: 1 });
+        world.tick_loose_objects(&kwd);
+        world.tick_loose_objects(&kwd);
+        let storage = &world.workshops[&room];
+        assert_eq!(storage.crates.len(), 1);
+        assert_eq!(storage.crates[0].object, loose);
+        assert_eq!(world.object(loose).unwrap().owner_id, OWNER);
     }
 
     /// H4: при полной мастерской готовый ящик остаётся лежать у верстака

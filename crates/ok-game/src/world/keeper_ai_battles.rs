@@ -175,17 +175,10 @@ impl World {
 
     /// Перенос существа рукой на тайл (`carry`): поднять и бросить.
     pub(super) fn ai_carry(&mut self, player_id: u8, creature: WorldCreatureId, tile: Point) -> bool {
-        let Some(from) = position_tile(self.creatures[creature.0].pose.position) else {
-            return false;
-        };
-        let taken = self.take_hand_creature_at(from, player_id);
-        if taken != Some(creature) {
-            if let Some(other) = taken {
-                self.drop_hand_creature_at_for_player(other, from, player_id);
-            }
+        if !self.ai_take_creature(player_id, creature) {
             return false;
         }
-        let dropped = self.drop_hand_creature_at_for_player(creature, tile, player_id);
+        let dropped = self.ai_drop_held_creature(player_id, creature, tile);
         dropped && !self.creatures[creature.0].hand_carried
     }
 

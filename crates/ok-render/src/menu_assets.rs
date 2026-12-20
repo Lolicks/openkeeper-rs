@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use ok_assets::bf4::{Bf4Error, Bf4File};
 use ok_assets::font::FontAsset;
 use ok_assets::str::{StrError, StrFile};
+use ok_assets::textures::LoadingScreenFile;
 use ok_assets::wad::{WadError, WadFile};
 
 /// Шрифты главного меню: (имя грани, размер, имя файла BF4).
@@ -35,6 +36,7 @@ const FONT_FILES: [(&str, u32, &str); 4] = [
 const TEXT_DIR: &str = "Data/Text/Default";
 /// WAD с логотипом и прочими изображениями фронтенда.
 const FRONTEND_WAD: &str = "Data/FrontEnd.WAD";
+const ENGINE_WAD: &str = "Data/EngineTextures.WAD";
 /// Имя записи логотипа внутри `FrontEnd.WAD`.
 const LOGO_ENTRY: &str = "Logo.png";
 
@@ -104,6 +106,7 @@ pub struct MenuAssets {
     text_dir: PathBuf,
     /// `Data/FrontEnd.WAD` — картинки целей брифинга.
     frontend_wad: PathBuf,
+    engine_wad: PathBuf,
     /// Кеш изображений FrontEnd.WAD по запрошенному имени записи.
     images: RefCell<HashMap<String, Option<MenuImage>>>,
 }
@@ -115,7 +118,7 @@ impl MenuAssets {
     /// необязателен — при отсутствии или ошибке он будет `None` (с
     /// предупреждением в лог), чтобы меню всё равно запустилось.
     pub fn load(dk2_root: &Path) -> Result<Self, MenuAssetsError> {
-        let text_dir = dk2_root.join(TEXT_DIR);
+        let text_dir = game_file(dk2_root, TEXT_DIR);
 
         let mut fonts = Vec::with_capacity(FONT_FILES.len());
         for &(face, size, file) in &FONT_FILES {
@@ -125,7 +128,7 @@ impl MenuAssets {
 
         let texts = load_texts(&text_dir.join("Text.str"))?;
 
-        let frontend_wad = dk2_root.join(FRONTEND_WAD);
+        let frontend_wad = game_file(dk2_root, FRONTEND_WAD);
         let logo = match load_logo(&frontend_wad) {
             Ok(logo) => logo,
             Err(error) => {
@@ -140,6 +143,7 @@ impl MenuAssets {
             logo,
             text_dir,
             frontend_wad,
+            engine_wad: game_file(dk2_root, ENGINE_WAD),
             images: RefCell::new(HashMap::new()),
         })
     }
@@ -153,15 +157,11 @@ impl MenuAssets {
         &self,
         name: &str,
     ) -> Result<HashMap<u32, String>, MenuAssetsError> {
-        load_texts(&self.text_dir.join(format!("{name}.str")))
+        load_texts(&game_file(&self.text_dir, &format!("{name}.str")))
     }
 
-    /// Достать PNG из `Data/FrontEnd.WAD` и декодировать в RGBA-пиксели
-    /// `(ширина, высота, 0xRRGGBBAA)`.
-    ///
-    /// Разделители пути и регистр не важны: записи WAD на Windows хранят
-    /// `\`, а Nifty-имена используют `/`. Результат кешируется по
-    /// запрошенному имени; `None` — записи нет или PNG не декодировался.
+    /// Images in Java's converted Textures tree are relative archive
+    /// entries in FrontEnd or EngineTextures; loading screens can be .444.
     pub fn frontend_image(&self, name: &str) -> Option<(u32, u32, Vec<u32>)> {
         if let Some(cached) = self.images.borrow().get(name) {
             return (*cached).clone();
@@ -173,33 +173,44 @@ impl MenuAssets {
         image
     }
 
-    /// Загрузка одного изображения FrontEnd.WAD без учёта кеша.
     fn read_frontend_image(&self, name: &str) -> Option<(u32, u32, Vec<u32>)> {
-        let wad = match WadFile::open(&self.frontend_wad) {
-            Ok(wad) => wad,
-            Err(error) => {
-                log::warn!("меню: FrontEnd.WAD: {error}");
-                return None;
-            }
-        };
-        let Some(entry) = find_wad_entry(&wad, name) else {
-            log::warn!("меню: в FrontEnd.WAD нет {name}");
-            return None;
-        };
-        let bytes = match wad.get_file_data(&entry) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                log::warn!("меню: {entry}: {error}");
-                return None;
-            }
-        };
-        match decode_png_rgba(&bytes, &entry) {
-            Ok(image) => Some(image),
-            Err(error) => {
-                log::warn!("меню: {error}");
-                None
+        let candidates = wad_image_candidates(name);
+        for path in [&self.frontend_wad, &self.engine_wad] {
+            let wad = match WadFile::open(path) {
+                Ok(wad) => wad,
+                Err(error) => {
+                    log::debug!("меню: {}: {error}", path.display());
+                    continue;
+                }
+            };
+            for candidate in &candidates {
+                let Some(entry) = wad.wad_file_entries()
+                    .find(|entry| normalize_wad_name(entry) == *candidate)
+                else {
+                    continue;
+                };
+                match wad.get_file_data(entry).ok().and_then(|bytes| decode_wad_image(&bytes, entry)) {
+                    Some(image) => return Some(image),
+                    None => log::warn!("меню: некорректная картинка {entry} в {}", path.display()),
+                }
             }
         }
+        None
+    }
+}
+
+fn game_file(root: &Path, relative: &str) -> PathBuf {
+    ok_assets::kwd::resolve_real_file_name(root, Path::new(relative))
+        .unwrap_or_else(|_| root.join(relative))
+}
+
+fn decode_wad_image(bytes: &[u8], entry: &str) -> Option<(u32, u32, Vec<u32>)> {
+    if normalize_wad_name(entry).ends_with(".444") {
+        let image = LoadingScreenFile::parse(bytes).ok()?.image;
+        // PNG decoding returns RGBA; the existing menu uploader accepts it.
+        Some((image.width, image.height, image.pixels.into_iter().map(|p| p.rotate_left(8)).collect()))
+    } else {
+        decode_png_rgba(bytes, entry).ok()
     }
 }
 
@@ -216,12 +227,21 @@ fn normalize_wad_name(name: &str) -> String {
         .collect()
 }
 
-/// Найти запись WAD по имени без учёта регистра и вида разделителей.
-fn find_wad_entry(wad: &WadFile, name: &str) -> Option<String> {
-    let wanted = normalize_wad_name(name);
-    wad.wad_file_entries()
-        .find(|candidate| normalize_wad_name(candidate) == wanted)
-        .map(|candidate| candidate.to_string())
+fn wad_image_candidates(name: &str) -> Vec<String> {
+    let name = normalize_wad_name(name);
+    let relative = name.strip_prefix("textures/").unwrap_or(&name);
+    let mut wanted = vec![name.clone()];
+    if relative != name {
+        wanted.push(relative.to_owned());
+    }
+    // Keep an existing PNG preferred within each archive; also accept both
+    // relative (normal) and prefixed (repacked) loading-screen assets.
+    for png in wanted.clone() {
+        if let Some(stem) = png.strip_suffix(".png") {
+            wanted.push(format!("{stem}.444"));
+        }
+    }
+    wanted
 }
 
 /// Разобрать один BF4-шрифт в `FontAsset` с именем грани `face`.
@@ -434,6 +454,58 @@ mod tests {
             (72, "Multiplayer".to_string()),
             (134, "Credits".to_string()),
         ])
+    }
+
+    #[test]
+    fn loading_screen_finds_and_decodes_444_from_engine_archive() {
+        // 8x8, no alpha. Each color channel has an 8-bit DC value and
+        // the two-bit 10 end-of-block code. A second word pads look-ahead.
+        let texture_words = [(2u32 << 22) | (2 << 12) | (2 << 2), 0];
+        let mut texture: Vec<u8> = [8u16, 8].into_iter().flat_map(u16::to_le_bytes).collect();
+        texture.extend(0u32.to_le_bytes());
+        texture.extend(texture_words.into_iter().flat_map(u32::to_le_bytes));
+
+        let directory = std::env::temp_dir().join(format!("openkeeper-444-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let engine_wad = directory.join("EngineTextures.WAD");
+        let entry = b"LoadingScreen\\LoadingScreen800x600.444";
+        let name_offset = 0x80u32;
+        let mut archive = b"DWFB".to_vec();
+        archive.extend(2u32.to_le_bytes());
+        archive.resize(0x48, 0);
+        for word in [1u32, name_offset, entry.len() as u32, 0,
+            0, name_offset, entry.len() as u32, name_offset + entry.len() as u32,
+            texture.len() as u32, 0, texture.len() as u32, 0, 0, 0,
+        ] {
+            archive.extend(word.to_le_bytes());
+        }
+        archive.extend(entry);
+        archive.extend(texture);
+        std::fs::write(&engine_wad, archive).unwrap();
+
+        let assets = MenuAssets {
+            fonts: Vec::new(), texts: HashMap::new(), logo: None,
+            text_dir: directory.clone(), frontend_wad: directory.join("absent.wad"),
+            engine_wad, images: RefCell::new(HashMap::new()),
+        };
+        let (w, h, pixels) = assets.frontend_image("Textures/LoadingScreen/LoadingScreen800x600.png")
+            .expect("decode the stock .444 entry via the converted PNG key");
+        assert_eq!((w, h, pixels.len()), (8, 8, 64));
+        assert!(pixels.iter().all(|pixel| pixel & 0xff == 0xff));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn accepts_both_stock_and_repacked_wad_image_names() {
+        assert_eq!(
+            wad_image_candidates("Textures\\LoadingScreen\\LoadingScreen1600x1200.PNG"),
+            [
+                "textures/loadingscreen/loadingscreen1600x1200.png",
+                "loadingscreen/loadingscreen1600x1200.png",
+                "textures/loadingscreen/loadingscreen1600x1200.444",
+                "loadingscreen/loadingscreen1600x1200.444",
+            ],
+        );
     }
 
     #[test]

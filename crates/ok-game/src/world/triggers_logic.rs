@@ -818,7 +818,9 @@ pub struct TriggerControl {
     trigger: usize,
     /// `None` для уровня, `Some(id)` для `PlayerTriggerControl`.
     player_id: Option<u8>,
-    /// `AbstractThingTriggerControl.instanceControl`; `None` — уровень/игрок.
+    /// A thing control can exist before its entity is bound (e.g. a hero wave).
+    instance_kind: Option<TriggerInstanceKind>,
+    /// `AbstractThingTriggerControl.instanceControl`.
     instance: Option<TriggerInstance>,
 }
 
@@ -843,6 +845,7 @@ impl TriggerControl {
             root: 0,
             trigger: 0,
             player_id,
+            instance_kind: None,
             instance: None,
         };
         control.parse(0, trigger_id, &by_id, 0);
@@ -852,6 +855,7 @@ impl TriggerControl {
     /// Привязать экземпляр (порт `AbstractThingTriggerControl.setThing`;
     /// у `PlayerTriggerControl` id игрока тоже относится к экземпляру).
     fn bind_instance(&mut self, instance: TriggerInstance, player_id: Option<u8>) {
+        self.instance_kind = Some(instance.kind());
         self.instance = Some(instance);
         self.player_id = player_id;
     }
@@ -2396,9 +2400,8 @@ impl TriggerSystem {
             return;
         }
 
-        // Новые сущности (существа/объекты, появившиеся после создания мира)
-        // получают контролы по своему `trigger_id`, как `entities.applyChanges`
-        // в `AbstractThingTriggerLogicController.processTick`.
+        // Bind new non-creature things. Creature bindings update at their own
+        // Java-equivalent phase below, after level and hero-party actions.
         self.sync_new_instances(kwd, world);
 
         // Шина `U34`: события руки публикуются мировой логикой до такта
@@ -2413,13 +2416,11 @@ impl TriggerSystem {
 
         self.creature_census = creature_census(kwd, world);
         let mut read = TriggerRead::new(&self.hand_stats, &self.creature_census);
-        let state = &mut self.state;
-        let events = &mut self.events;
         // Порядок `GameController.processTick` (`GameController.java:305-311`):
         // уровень, затем Party, Creature, Object, Door, ActionPoint,
         // игроковые контролы (`PlayerTriggerLogicController` в списке последним).
         if let Some(level) = &mut self.level_control {
-            level.update(state, game_time, &mut read, kwd, world, events);
+            level.update(&mut self.state, game_time, &mut read, kwd, world, &mut self.events);
         }
         for kind in [
             TriggerInstanceKind::HeroParty,
@@ -2428,12 +2429,22 @@ impl TriggerSystem {
             TriggerInstanceKind::Door,
             TriggerInstanceKind::ActionPoint,
         ] {
+            if kind == TriggerInstanceKind::Creature {
+                if let Some(triggers) = &kwd.triggers {
+                    Self::bind_creature_controls(
+                        triggers, world, &mut self.instance_controls,
+                        &mut self.instance_keys, &mut self.bound_instances,
+                    );
+                }
+            }
             for control in &mut self.instance_controls {
-                if control.instance.is_some_and(|instance| instance.kind() == kind) {
-                    control.update(state, game_time, &mut read, kwd, world, events);
+                if control.instance_kind == Some(kind) {
+                    control.update(&mut self.state, game_time, &mut read, kwd, world, &mut self.events);
                 }
             }
         }
+        let state = &mut self.state;
+        let events = &mut self.events;
         for control in &mut self.player_controls {
             control.update(state, game_time, &mut read, kwd, world, events);
         }
@@ -2519,24 +2530,47 @@ impl TriggerSystem {
                 self.player_controls.push(control);
             }
         }
+        // Java CreatureTriggerLogicController creates controls from authored
+        // things (including party members whose entities have not spawned).
+        // Its type passes are ordered Good -> Keeper -> Neutral -> HeroParty.
+        let mut authored = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for thing in kwd.things.iter().flatten() {
+            match thing {
+                Thing::GoodCreature(c) =>
+                    authored[0].push((c.base.trigger_id, GOOD_PLAYER_ID as u8)),
+                Thing::KeeperCreature(c) =>
+                    authored[1].push((c.base.trigger_id, c.player_id)),
+                Thing::NeutralCreature(c) =>
+                    authored[2].push((c.trigger_id, NEUTRAL_PLAYER_ID)),
+                Thing::HeroParty(party) => authored[3].extend(
+                    party.hero_party_members.iter().map(|c| (c.base.trigger_id, GOOD_PLAYER_ID as u8)),
+                ),
+                _ => {}
+            }
+        }
+        for (id, owner) in authored.into_iter().flatten() {
+            let key = (TriggerInstanceKind::Creature, id);
+            if let Some(&index) = self.instance_keys.get(&key) {
+                self.instance_controls[index].player_id = Some(owner);
+            } else if let Some(mut control) = TriggerControl::load(triggers, id, Some(owner)) {
+                control.instance_kind = Some(TriggerInstanceKind::Creature);
+                self.instance_keys.insert(key, self.instance_controls.len());
+                self.instance_controls.push(control);
+            }
+        }
         self.load_instance_controls(triggers, world, false);
     }
 
-    /// Создать контролы для всех экземпляров, загруженных из `Thing.*`.
-    /// `only_new` — пропускать уже привязанные экземпляры (динамический синк).
-    fn load_instance_controls(
-        &mut self,
+    fn bind_creature_controls(
         triggers: &[Trigger],
         world: &World,
-        only_new: bool,
+        controls: &mut Vec<TriggerControl>,
+        keys: &mut HashMap<(TriggerInstanceKind, u16), usize>,
+        bound: &mut HashSet<TriggerInstance>,
     ) {
-        // `CreatureTriggerLogicController.initTriggers`
-        // (`CreatureTriggerLogicController.java:52-81`): контролы создаются
-        // по категориям Good -> Keeper -> Neutral -> члены HeroParty, и
-        // `put` на тот же `triggerId` перезаписывает предыдущий — финальная
-        // привязка контрола (игрок и экземпляр) считается последней категорией.
-        // Порядок загрузки существ мира при этом не меняется: категории лишь
-        // переупорядочивают регистрацию.
+        // Existing ordinary things use the same category binding order.
+        // For authored member controls the player context stays fixed when a
+        // creature (including the next wave) is bound to the existing tree.
         let creatures: Vec<(WorldCreatureId, u8, i32, Option<u16>)> = world
             .creatures()
             .map(|(id, creature)| {
@@ -2563,18 +2597,24 @@ impl TriggerSystem {
                     continue;
                 };
                 let instance = TriggerInstance::Creature(id);
-                if only_new && self.bound_instances.contains(&instance) {
+                if !bound.insert(instance) {
                     continue;
                 }
-                self.add_instance_control(
-                    triggers,
-                    trigger_id,
-                    Some(owner_id),
-                    instance,
-                    true,
-                );
+                let key = (TriggerInstanceKind::Creature, trigger_id);
+                if let Some(&index) = keys.get(&key) {
+                    let control = &mut controls[index];
+                    control.bind_instance(instance, control.player_id);
+                } else if let Some(mut control) = TriggerControl::load(triggers, trigger_id, Some(owner_id)) {
+                    control.bind_instance(instance, Some(owner_id));
+                    keys.insert(key, controls.len());
+                    controls.push(control);
+                }
             }
         }
+    }
+
+    /// Bind non-creature things, or skip those handled on earlier ticks.
+    fn load_instance_controls(&mut self, triggers: &[Trigger], world: &World, only_new: bool) {
         // `ObjectTriggerLogicController`: `Thing.Object.trigger_id`.
         for (id, trigger_id) in world.object_trigger_ids() {
             let instance = TriggerInstance::Object(id);
@@ -4678,6 +4718,39 @@ mod tests {
         assert!(!world.keeper(3).expect("keeper 3").is_ally(5));
     }
 
+    #[test]
+    fn breaking_kwd_alliance_changes_combat_hostility_both_ways() {
+        use ok_assets::kwd::variables::PlayerAlliance;
+
+        let mut kwd = level_kwd(
+            vec![action(
+                1,
+                action_type::SET_ALLIANCE,
+                0,
+                &[("available", 1), ("playerOneId", 3), ("playerTwoId", 4)],
+            )],
+            1,
+        );
+        kwd.vars.player_alliances.push(PlayerAlliance {
+            player_id_one: 3,
+            player_id_two: 4,
+            unknown1: 0,
+        });
+        let mut world = build_world(&kwd, &[3, 4]);
+        for (a, b) in [(3, 4), (4, 3)] {
+            assert!(!world.is_enemy_owner(a, b));
+        }
+
+        TriggerSystem::new().tick(&kwd, &mut world, 0.0, 1.0);
+
+        // The immutable map records the starting alliance, not the current one.
+        assert_eq!(kwd.vars.player_alliances.len(), 1);
+        for (a, b) in [(3, 4), (4, 3)] {
+            assert!(!world.keeper(a).expect("keeper").is_ally(i16::from(b)));
+            assert!(world.is_enemy_owner(a, b));
+        }
+    }
+
     /// `PLAYER_ROOM_SLABS` с `roomId == 0`: `PlayerRoomControl
     /// .getRoomSlabsCount()` обходит все типы из `types` (история владения
     /// игрока), поэтому включает и недоступные сейчас типы, и Сердце.
@@ -5197,6 +5270,53 @@ mod tests {
                 assert!(!flashed, "такт {tick}: таймер истёк");
             }
         }
+    }
+
+    #[test]
+    fn hero_member_tree_runs_before_spawn_and_keeps_its_state_after_binding() {
+        use ok_assets::kwd::things::{CreatureThing, GoodCreature, HeroParty};
+
+        let set = |id, next, flag| {
+            action(id, action_type::FLAG, next,
+                &[("flagId", flag), ("flag", flag_action_type::PLUS), ("value", 1)])
+        };
+        let party = HeroParty {
+            id: 3,
+            hero_party_members: vec![GoodCreature {
+                base: CreatureThing {
+                    creature_id: 1, level: 1, initial_health: 100, trigger_id: 1,
+                    ..CreatureThing::default()
+                },
+                ..GoodCreature::default()
+            }],
+            ..HeroParty::default()
+        };
+        let mut kwd = instance_kwd(vec![
+            always_active(1, 1, 3, 2),
+            set(2, 0, 5),
+            generic(3, target_type::CREATURE_CREATED, None, 1, 0, 4, &[]),
+            set(4, 0, 6),
+        ], vec![Thing::HeroParty(party.clone())]);
+        kwd.creatures = Some([(1, ok_assets::kwd::creatures::Creature {
+            creature_id: 1,
+            ..Default::default()
+        })].into());
+        let mut world = build_world(&kwd, &[3]);
+        let mut system = TriggerSystem::new();
+
+        for _ in 0..4 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(world.creatures().count(), 0);
+        assert_eq!(system.state().flag(5), 1, "an ordinary action needs no bound entity");
+        assert_eq!(system.state().flag(6), 0, "CREATURE_CREATED waits for the entity");
+
+        assert_eq!(world.spawn_hero_party_at(&kwd, &party, Some([0., 0.])).len(), 1);
+        for _ in 0..4 {
+            system.tick(&kwd, &mut world, 0.0, 1.0);
+        }
+        assert_eq!(system.state().flag(5), 1, "binding must not restart the tree");
+        assert_eq!(system.state().flag(6), 1, "a bound entity enables its predicate");
     }
 
     /// `CREATE_HERO_PARTY` без action point не спавнит ничего.

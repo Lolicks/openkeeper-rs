@@ -45,7 +45,7 @@ impl World {
         }
     }
 
-    fn sacrifice_one(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+    pub(super) fn sacrifice_one(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
         let creature = &self.creatures[id.0];
         let tile = position_tile(creature.pose.position);
         let room_index = tile
@@ -321,6 +321,23 @@ mod tests {
     }
 
     #[test]
+    fn hand_offering_removes_victim_before_return_and_does_not_emit_landing() {
+        let (kwd, mut world) = fixture();
+        let victim = world
+            .spawn_creature(&kwd, 2, OWNER, [0.0, 0.0], 3, SpawnKind::Place)
+            .expect("spawn");
+        world.creatures[victim.0].hand_carried = true;
+        world.take_game_events();
+        assert!(world.drop_hand_creature_with_catalog(&kwd, victim, (3, 3), [3.0, 3.0], OWNER));
+        assert!(world.creatures[victim.0].removed);
+        assert_eq!(world.take_hand_creature_by_id(OWNER, victim), None);
+        let events = world.take_game_events();
+        assert_eq!(events.first().map(|e| e.event_type), Some(GameEventType::Dropped));
+        assert!(events.iter().any(|e| e.event_type == GameEventType::CreatureSacrificed));
+        assert!(!events.iter().any(|e| e.event_type == GameEventType::CreatureLand));
+    }
+
+    #[test]
     fn drop_into_pool_sacrifices_and_rewards_gold() {
         let (kwd, mut world) = fixture();
         let victim = world
@@ -330,6 +347,7 @@ mod tests {
         let gold_before = world.keeper(OWNER).expect("keeper").gold();
         assert!(world.drop_hand_creature_at_for_player(victim, (3, 3), OWNER));
         assert!(world.creatures[victim.0].pending_sacrifice);
+        assert_eq!(world.take_hand_creature_by_id(OWNER, victim), None);
         world.tick_sacrifice(&kwd);
         assert!(world.creatures[victim.0].removed);
         // Рецепт выполнен: +500 золота хранителю, история очищена.

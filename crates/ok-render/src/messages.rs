@@ -169,13 +169,23 @@ impl LevelTexts {
         let Some(name) = name else {
             return Self::default();
         };
-        let path: PathBuf = dk2_root
-            .join("Data")
-            .join("Text")
-            .join("Default")
-            .join(format!("{name}.str"));
+        Self::try_load(dk2_root, name).unwrap_or_default()
+    }
+
+    /// Follow GameLevel's briefing metadata first, with packaged aliases
+    /// retained only as fallbacks.
+    pub(crate) fn load_briefing(dk2_root: &Path, level: &ok_assets::kwd::LevelInfo) -> Self {
+        level.briefing_bundle_names().iter()
+            .find_map(|name| Self::try_load(dk2_root, name).filter(|file| !file.entries.is_empty()))
+            .unwrap_or_default()
+    }
+
+    fn try_load(dk2_root: &Path, name: &str) -> Option<Self> {
+        let relative = PathBuf::from("Data/Text/Default").join(format!("{name}.str"));
+        let path = ok_assets::kwd::resolve_real_file_name(dk2_root, &relative)
+            .unwrap_or_else(|_| dk2_root.join(relative));
         match StrFile::open(&path) {
-            Ok(file) => Self {
+            Ok(file) => Some(Self {
                 entries: file
                     .entries
                     .into_iter()
@@ -183,10 +193,10 @@ impl LevelTexts {
                         u32::try_from(index).ok().map(|index| (index, text))
                     })
                     .collect(),
-            },
+            }),
             Err(error) => {
-                log::warn!("сообщения: бандл {}: {error}", path.display());
-                Self::default()
+                log::debug!("сообщения: бандл {}: {error}", path.display());
+                None
             }
         }
     }

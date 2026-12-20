@@ -1428,9 +1428,7 @@ impl HudValues {
             creatures: HudCreatures::from_world(world, kwd, player_id),
             spell_recharge: spell_recharge_from_world(world, kwd, player_id),
             battles: world.player_battles(player_id).len(),
-            call_to_arms_raised: world
-                .banners()
-                .any(|(_, banner)| banner.owner_id == player_id && banner.is_up()),
+            call_to_arms_raised: world.raised_call_to_arms_position(player_id).is_some(),
             tooltip_text: None,
         })
     }
@@ -1456,9 +1454,7 @@ impl HudValues {
             creatures: HudCreatures::default(),
             spell_recharge: Vec::new(), // The spell tab supplies its real catalog when visible.
             battles: world.player_battles(player_id).len(),
-            call_to_arms_raised: world
-                .banners()
-                .any(|(_, banner)| banner.owner_id == player_id && banner.is_up()),
+            call_to_arms_raised: world.raised_call_to_arms_position(player_id).is_some(),
             tooltip_text: None,
         })
     }

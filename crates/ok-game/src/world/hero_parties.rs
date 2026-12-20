@@ -80,18 +80,14 @@ fn tile_distance2(a: Point, b: Point) -> i64 {
     dx * dx + dy * dy
 }
 
-/// Sentinel фазы побега `STEAL_GOLD` в `hero_objective_target`: кража
-/// совершена, игрок-цель больше не нужен (Java `StolenGold`-метка,
-/// `StealGold.java:80-87,170`). Выход (тайл входа) в Java хранится в
-/// компоненте `StolenGold.exit`; в порте отдельного поля существа нет,
-/// поэтому тайл выхода пересчитывается каждый такт как ближайший
-/// достижимый тайл портала стороны героев (см. `hero_escape_gold`).
-const STEAL_GOLD_ESCAPE_TARGET: i32 = -1;
+/// StealGold retains its assignment position and chosen gold tile. Once
+/// stolen, Java's StolenGold component keeps that same exit across tasks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeroGoldTheft {
+    ToGold { player: u8, tile: Point, exit: Point },
+    Escaping { exit: Point },
+}
 
-/// Комната портала (`PortalCreatureChoice.PORTAL_ROOM_ID`).
-const PORTAL_ROOM_ID: u8 = 3;
-/// Геройский портал (`CreatureSpawnSystem.HERO_PORTAL_ROOM_ID`).
-const HERO_PORTAL_ROOM_ID: u8 = 25;
 /// Комната Сердца Подземелья (`Room.DUNGEON_HEART` по id каталога).
 const HEART_ROOM_ID: u8 = 5;
 
@@ -176,6 +172,7 @@ impl World {
             creature.hero_objective_kind = member.objective;
             creature.hero_objective_target = good_creature_objective_target(member);
             creature.hero_objective_action_point_id = member.objective_target_action_point_id;
+            creature.hero_objective_player_id = member.objective_target_player_id;
             // `Party(partyController.getId())`: экземпляр этого спавна.
             creature.party_id = Some(party_instance_id);
             // `addMemberInstance` хранит член по вещи в `SequencedMap` —
@@ -327,8 +324,8 @@ impl World {
     /// членов и флаг `FOLLOWER` хранит существо с момента спавна
     /// (`hero_party_member_index`, `hero_follower`).
     pub(super) fn check_parties_for_leader_succession(&mut self) {
-        // (экземпляр партии, лидер, вид и цели его задачи)
-        let mut fallen_leaders: Vec<(u32, WorldCreatureId, u8, i32, i32)> = Vec::new();
+        // (party instance, leader, objective kind and AP)
+        let mut fallen_leaders: Vec<(u32, WorldCreatureId, u8, i32)> = Vec::new();
         for (index, creature) in self.creatures.iter().enumerate() {
             if creature.is_leader && creature.is_incapacitated() {
                 if let Some(party) = creature.party_id {
@@ -336,13 +333,12 @@ impl World {
                         party,
                         WorldCreatureId(index),
                         creature.hero_objective_kind,
-                        creature.hero_objective_target,
                         creature.hero_objective_action_point_id,
                     ));
                 }
             }
         }
-        for (party, leader, kind, target, action_point_id) in fallen_leaders {
+        for (party, leader, kind, action_point_id) in fallen_leaders {
             // Первый в порядке членов партии стоящий ведомый с
             // `FOLLOWER` (`checkPartyLeader`: обход `members.entrySet()`).
             let Some(candidate) = self
@@ -362,9 +358,7 @@ impl World {
             };
             // Swap duties: задача — кандидату, лидерство — кандидату.
             let candidate_creature = &mut self.creatures[candidate.0];
-            candidate_creature.hero_objective_kind = kind;
-            candidate_creature.hero_objective_target = target;
-            candidate_creature.hero_objective_action_point_id = action_point_id;
+            candidate_creature.inherit_party_objective(kind, action_point_id);
             candidate_creature.is_leader = true;
             self.creatures[leader.0].is_leader = false;
         }
@@ -380,7 +374,7 @@ impl World {
     /// закодирована отрицательной (`-ap_id`), начало ожидания —
     /// `state_started_at` (Java держит это в самой задаче; отдельного
     /// поля существа в порте нет). `nextWaypointId == 0` — конец
-    /// цепочки: задача завершается `WAIT`.
+    /// цепочки: ID точки становится 0, тип цели сохраняется.
     ///
     /// Во время ожидания герой не стоит: `executeTask` при
     /// `executionDuration < waitDelay/tps` зовёт `millAbout` — шаг к
@@ -420,10 +414,9 @@ impl World {
                 let next = i32::from(ap.next_waypoint_id);
                 self.creatures[id.0].hero_objective_target = next;
                 self.creatures[id.0].hero_objective_action_point_id = next;
-                if next == 0 {
-                    self.creatures[id.0].hero_objective_kind = objective::WAIT;
-                } else if let Some(ap) = self.action_points.iter().find(|p| i32::from(p.id) == next) {
-                    let destination = self.hero_action_point_destination(kwd, id, ap);
+                self.creatures[id.0].waypoint_destination = None;
+                if let Some(ap) = self.action_points.iter().find(|p| next != 0 && i32::from(p.id) == next).cloned() {
+                    let destination = self.hero_action_point_destination(kwd, id, &ap);
                     self.navigate_creature_to_work(kwd, id, tile_center(destination), None, None, time);
                 }
                 return;
@@ -451,6 +444,7 @@ impl World {
             }
         } else {
             let destination = self.hero_action_point_destination(kwd, id, &ap);
+            let creature = &self.creatures[id.0];
             if !at_walk_end_or_stopped(creature, creature.pose.position) {
                 return;
             }
@@ -493,9 +487,7 @@ impl World {
         if wait_seconds <= 0.0 {
             creature.hero_objective_target = i32::from(next_waypoint_id);
             creature.hero_objective_action_point_id = i32::from(next_waypoint_id);
-            if next_waypoint_id == 0 {
-                creature.hero_objective_kind = objective::WAIT;
-            }
+            creature.waypoint_destination = None;
         } else {
             creature.hero_objective_target = -ap_id;
             creature.state_started_at = time;
@@ -508,8 +500,7 @@ impl World {
     /// (`Utils.getRandom().nextInt(4)`), берётся первый существующий,
     /// не сплошной и достижимый от пятна; встаёт в одну из девяти
     /// точек тайла: смещения `(nextInt(3)-1)/3` по обеим осям от угла
-    /// тайла. Случайность — `fast_math` мира (в Java общий
-    /// `Utils.getRandom()`): порядок бросков сохранён — старт, затем
+    /// тайла. Случайность — общий Java `Utils.getRandom()`: порядок бросков сохранён — старт, затем
     /// два смещения принятого соседа. Если соседа нет — герой
     /// остаётся на месте (Java так же; следующий такт пробует снова).
     fn hero_mill_about(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
@@ -517,7 +508,7 @@ impl World {
         let Some(spot) = position_tile(creature.pose.position) else {
             return;
         };
-        let start = self.fast_math.next_int(4) as usize;
+        let start = self.utils_random.next_int(4) as usize;
         let neighbour = {
             let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
             (0..SIDE_NEIGHBOURS.len()).find_map(|i| {
@@ -544,8 +535,8 @@ impl World {
         };
         let offset = |rng: &mut JavaRandom| (rng.next_int(3) as i32 - 1) as f32 / 3.0;
         let spot_position = [
-            f32::from(neighbour.0) + offset(&mut self.fast_math),
-            f32::from(neighbour.1) + offset(&mut self.fast_math),
+            f32::from(neighbour.0) + offset(&mut self.utils_random),
+            f32::from(neighbour.1) + offset(&mut self.utils_random),
         ];
         if self.creatures[id.0].navigation().is_some() {
             let target = self.creatures[id.0].hero_objective_target;
@@ -557,22 +548,20 @@ impl World {
         }
     }
 
-    /// Место назначения `SendToActionPoint`: тайлы точки перемешаны,
-    /// сплошные пропускаются (кроме тайла самого героя), берётся первый
-    /// достижимый; если ни одного — центр области (`getDestination`).
-    ///
-    /// Отклонение: у вызова нет RNG (сигнатура `hero_objective_update`
-    /// без него — вызывающий в `research_work.rs`), поэтому перемешивание
-    /// детерминировано `JavaRandom` от (существо, точка) и стабильно
-    /// между тактами; выбор первого достижимого совпадает с Java.
+    /// SendToActionPoint draws from the shared Utils random stream once
+    /// per assignment; the chosen tile stays constant during that task.
     fn hero_action_point_destination(
-        &self,
+        &mut self,
         kwd: &KwdFile,
         id: WorldCreatureId,
         ap: &WorldActionPoint,
     ) -> Point {
-        let creature = &self.creatures[id.0];
-        let start = position_tile(creature.pose.position);
+        if let Some((point_id, tile)) = self.creatures[id.0].waypoint_destination {
+            if point_id == ap.id {
+                return tile;
+            }
+        }
+        let start = position_tile(self.creatures[id.0].pose.position);
         let mut tiles: Vec<Point> = Vec::new();
         for y in ap.start_y..=ap.end_y {
             for x in ap.start_x..=ap.end_x {
@@ -581,72 +570,48 @@ impl World {
                 }
             }
         }
-        let mut rng = JavaRandom::new(id.0 as i64 * 31 + i64::from(ap.id));
         for i in (1..tiles.len()).rev() {
-            let j = rng.next_int((i + 1) as u32) as usize;
+            let j = self.utils_random.next_int((i + 1) as u32) as usize;
             tiles.swap(i, j);
         }
-        if let Some(start) = start {
-            let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
-            for &tile in &tiles {
-                let solid = self
-                    .tile(tile.0, tile.1)
+        let chosen = start.and_then(|start| {
+            let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, &self.creatures[id.0]));
+            tiles.into_iter().find(|&tile| {
+                let solid = self.tile(tile.0, tile.1)
                     .and_then(|tile| self.terrain(kwd, tile))
                     .is_some_and(|terrain| terrain.has_flag(terrain_flag::SOLID));
-                if tile != start && solid {
-                    continue;
-                }
-                if pathfinder.is_reachable(start, tile) {
-                    return tile;
-                }
-            }
-        }
-        // Запасной вариант Java: центр области (даже сплошной).
-        (
+                (tile == start || !solid) && pathfinder.is_reachable(start, tile)
+            })
+        }).unwrap_or_else(|| (
             u16::try_from((ap.start_x + ap.end_x) / 2).unwrap_or(0),
             u16::try_from((ap.start_y + ap.end_y) / 2).unwrap_or(0),
-        )
+        ));
+        self.creatures[id.0].waypoint_destination = Some((ap.id, chosen));
+        chosen
     }
 
-    /// `STEAL_GOLD` (`StealGold.java`, назначение — `TaskManager.java:1170-1172`):
-    /// вор идёт к ближайшей достижимой куче золота Сокровищниц игрока-цели
-    /// (`hero_objective_target`; золото Сердца не трогается), на месте
-    /// забирает золото и бежит к выходу с меткой `StolenGold`
-    /// (`StealGold.executeTask`: всё унесённое снимается с вора, и
-    /// `TaskManager.removeEscapedThieves` удаляет его из уровня).
-    ///
-    /// Фаза побега кодируется sentinel'ом цели (`STEAL_GOLD_ESCAPE_TARGET`):
-    /// после кражи цель-игрок больше не нужна, как в Java
-    /// (`hasStolenGold || target == ...` в `isValid`).
-    ///
-    /// Отклонение от Java: точка входа (`StolenGold.exit`, тайл, где вор
-    /// вошёл в уровень) не хранится — поля существа здесь не добавить.
-    /// Выход пересчитывается каждый такт: ближайший достижимый тайл
-    /// геройского портала (`HERO_PORTAL_ROOM_ID`, любой владелец) или
-    /// собственного портала стороны героя (`PORTAL_ROOM_ID` владельца
-    /// вора). Если красть нечего или цель — сам вор, задача не
-    /// назначается, как `getCurrentTask() == null` в Java, и герой
-    /// попробует снова позже.
+    /// Choose a reachable treasury and return to the tile from which the
+    /// theft task was assigned, even if there is no portal on the map.
     fn hero_steal_gold(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
-        let (owner, target_raw, position) = {
-            let creature = &self.creatures[id.0];
-            (
-                creature.owner_id,
-                creature.hero_objective_target,
-                creature.pose.position,
-            )
-        };
-        if target_raw == STEAL_GOLD_ESCAPE_TARGET {
-            // Уже с золотом: бежит к выходу (`StealGold.getExit`).
-            self.hero_escape_gold(kwd, id, time);
+        let creature = &self.creatures[id.0];
+        let position = creature.pose.position;
+        if let Some(HeroGoldTheft::Escaping { exit }) = creature.gold_theft {
+            self.hero_escape_gold(kwd, id, position, exit, time);
             return;
         }
-        let Ok(target) = u8::try_from(target_raw) else {
+        let Ok(target) = u8::try_from(creature.hero_objective_target) else {
             return;
         };
-        if target == owner {
-            // `StealGold.createStealTask`: цель — сам вор, красть нечего.
+        if target == creature.owner_id {
             return;
+        }
+        if let Some(HeroGoldTheft::ToGold { player, tile, exit }) = creature.gold_theft {
+            if target == player {
+                self.follow_theft_assignment(kwd, id, target, tile, exit, time);
+                return;
+            }
+            self.creatures[id.0].gold_theft = None;
+            self.creatures[id.0].stop_navigation();
         }
 
         // `StealGold.getGoldTiles`: тайлы с кучами золота Сокровищниц цели,
@@ -677,78 +642,37 @@ impl World {
         };
         gold_tiles.sort_by_key(|&tile| tile_distance2(hero_tile, tile));
 
-        // `StealGold.findGoldTile`: ближайшая куча, до которой есть путь.
-        // Прибытие засчитывается только на выбранной куче (L23: без
-        // «любой кучи в радиусе»).
-        let chosen = {
-            let creature = &self.creatures[id.0];
-            let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
-            gold_tiles
-                .iter()
-                .copied()
-                .find(|&tile| pathfinder.is_reachable(hero_tile, tile))
-        };
-        let Some(tile) = chosen else {
+        // StealGold.findGoldTile tests the party, not just the thief.
+        let pathfinder = PathFinder::new(self, kwd, self.hero_theft_agent(kwd, &self.creatures[id.0]));
+        let Some(tile) = gold_tiles.into_iter().find(|&tile| pathfinder.is_reachable(hero_tile, tile)) else {
             return;
         };
-        if distance_squared(position, tile_center(tile)) < ARRIVAL_DISTANCE2 {
-            self.hero_steal_gold_at(id, target, tile);
-            return;
-        }
-        if self.creatures[id.0].navigation().is_some() {
-            // Уже идёт к выбранной куче: маршрут не строим заново.
-            return;
-        }
-        if self.hero_go_to_tile(kwd, id, tile, None, time) {
-            self.hero_steal_gold_at(id, target, tile);
+        self.creatures[id.0].gold_theft = Some(HeroGoldTheft::ToGold {
+            player: target, tile, exit: hero_tile,
+        });
+        self.follow_theft_assignment(kwd, id, target, tile, hero_tile, time);
+    }
+
+    fn follow_theft_assignment(
+        &mut self, kwd: &KwdFile, id: WorldCreatureId, target: u8, tile: Point, exit: Point, time: f64,
+    ) {
+        let creature = &self.creatures[id.0];
+        let arrived = distance_squared(creature.pose.position, tile_center(tile)) < ARRIVAL_DISTANCE2
+            || (creature.navigation().is_none() && self.hero_go_to_tile(kwd, id, tile, None, time));
+        if arrived {
+            self.hero_steal_gold_at(id, target, tile, exit);
         }
     }
 
-    /// Фаза побега вора с золотом: ближайший достижимый тайл выхода
-    /// (геройский портал или собственный портал стороны вора —
-    /// см. отклонение в `hero_steal_gold`); по прибытии всё золото
-    /// снимается с вора и он удаляется из уровня, как
-    /// `StealGold.executeTask` + `removeEscapedThieves`. Золото обнуляется
-    /// до удаления, иначе `remove_creature` выбросил бы его кучами.
-    fn hero_escape_gold(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
-        let (owner, position) = {
-            let creature = &self.creatures[id.0];
-            (creature.owner_id, creature.pose.position)
-        };
-        let mut tiles: Vec<Point> = Vec::new();
-        for room in &self.rooms {
-            if room.destroyed {
-                continue;
-            }
-            let is_hero_portal = room.room_id == HERO_PORTAL_ROOM_ID;
-            let is_own_portal = room.room_id == PORTAL_ROOM_ID && room.owner_id == owner;
-            if is_hero_portal || is_own_portal {
-                tiles.extend(room.coordinates.iter().copied());
-            }
-        }
-        if tiles.is_empty() {
-            return;
-        }
-        let Some(hero_tile) = position_tile(position) else {
-            return;
-        };
-        tiles.sort_by_key(|&tile| tile_distance2(hero_tile, tile));
-        let chosen = {
-            let creature = &self.creatures[id.0];
-            let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
-            tiles
-                .iter()
-                .copied()
-                .find(|&tile| pathfinder.is_reachable(hero_tile, tile))
-        };
-        let Some(tile) = chosen else {
-            return;
-        };
-        let arrived = distance_squared(position, tile_center(tile)) < ARRIVAL_DISTANCE2
+    fn hero_escape_gold(
+        &mut self, kwd: &KwdFile, id: WorldCreatureId, position: [f32; 2], exit: Point, time: f64,
+    ) {
+        let arrived = distance_squared(position, tile_center(exit)) < ARRIVAL_DISTANCE2
             || (self.creatures[id.0].navigation().is_none()
-                && self.hero_go_to_tile(kwd, id, tile, None, time));
+                && self.hero_go_to_tile(kwd, id, exit, None, time));
         if arrived {
             self.creatures[id.0].gold = 0;
+            self.creatures[id.0].gold_theft = None;
             self.remove_creature(kwd, id);
         }
     }
@@ -756,8 +680,8 @@ impl World {
     /// `StealGold.steal`: вор просит всё, что может унести
     /// (`maxGold - gold`), хранитель теряет всё взятое, а вор удерживает
     /// только половину (`taken / 2`) и получает метку побега (здесь —
-    /// sentinel цели; вид задачи остаётся `STEAL_GOLD`).
-    fn hero_steal_gold_at(&mut self, id: WorldCreatureId, target: u8, tile: Point) {
+    /// отдельное состояние, игрок-цель не меняется).
+    fn hero_steal_gold_at(&mut self, id: WorldCreatureId, target: u8, tile: Point, exit: Point) {
         let creature = &self.creatures[id.0];
         let wanted = (creature.max_gold - creature.gold).max(0);
         // `substract_gold_at` (`pub(super)`, `treasury.rs`): золото из
@@ -773,7 +697,7 @@ impl World {
             creature.gold = creature.gold.min(creature.max_gold);
         }
         creature.stop_navigation();
-        creature.hero_objective_target = STEAL_GOLD_ESCAPE_TARGET;
+        creature.gold_theft = Some(HeroGoldTheft::Escaping { exit });
     }
 
     /// Сердце Подземелья на месте комнаты (`treasury.rs`: приватный
@@ -1395,7 +1319,7 @@ mod tests {
     }
 
     /// `SEND_TO_ACTION_POINT`: герой получает маршрут к точке, а по
-    /// прибытии задача переходит в `WAIT` и герой стоит.
+    /// прибытии ID точки становится 0 и герой останавливается.
     #[test]
     fn send_to_action_point_navigates_then_waits() {
         let (kwd, mut world) = fixture();
@@ -1420,14 +1344,16 @@ mod tests {
         world.creatures[id.0].stop_navigation();
         world.hero_objective_update(&kwd, id, 0.1);
         let creature = world.creature(id).expect("hero");
-        assert_eq!(creature.hero_objective_kind(), objective::WAIT);
+        assert_eq!(creature.hero_objective_kind(), objective::SEND_TO_ACTION_POINT);
+        assert_eq!(creature.hero_objective_target(), 0);
         assert!(creature.navigation().is_none());
 
-        // WAIT: стоит, даже если его унесли от точки.
+        // Не назначает маршрут, даже если его унесли от последней точки.
         world.creatures[id.0].pose.position = [1.0, 1.0];
         world.hero_objective_update(&kwd, id, 0.2);
         let creature = world.creature(id).expect("hero");
-        assert_eq!(creature.hero_objective_kind(), objective::WAIT);
+        assert_eq!(creature.hero_objective_kind(), objective::SEND_TO_ACTION_POINT);
+        assert_eq!(creature.hero_objective_target(), 0);
         assert!(creature.navigation().is_none());
         assert_eq!(creature.pose.position, [1.0, 1.0]);
     }
@@ -1445,7 +1371,8 @@ mod tests {
         world.tick_researcher(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
 
         let creature = world.creature(id).expect("hero");
-        assert_eq!(creature.hero_objective_kind(), objective::WAIT);
+        assert_eq!(creature.hero_objective_kind(), objective::SEND_TO_ACTION_POINT);
+        assert_eq!(creature.hero_objective_target(), 0);
         assert!(creature.navigation().is_none());
     }
 
@@ -1635,7 +1562,7 @@ mod tests {
 
     /// `STEAL_GOLD`: вор идёт к ближайшей куче Сокровищницы цели, на
     /// месте забирает половину от взятого (хранитель теряет всё) и
-    /// переходит в фазу побега (sentinel цели, вид задачи тот же —
+    /// переходит в фазу побега (вид задачи тот же —
     /// `StealGold.steal` + метка `StolenGold`).
     #[test]
     fn steal_gold_navigates_then_takes_half_and_escapes() {
@@ -1666,9 +1593,9 @@ mod tests {
             "фазу побега вид задачи не меняет"
         );
         assert_eq!(
-            creature.hero_objective_target(),
-            STEAL_GOLD_ESCAPE_TARGET,
-            "после кражи игрок-цель заменён sentinel'ом побега"
+            creature.gold_theft,
+            Some(HeroGoldTheft::Escaping { exit: (1, 1) }),
+            "выход запомнен на месте назначения задачи"
         );
         assert!(creature.navigation().is_none());
         assert_eq!(
@@ -1678,62 +1605,42 @@ mod tests {
         assert_eq!(world.treasury(room).unwrap().used_capacity(), 0);
         assert_eq!(world.keeper(TARGET_PLAYER).unwrap().gold(), 0);
 
-        // Бегство: порталов в фикстуре нет — вор ждёт с золотом, повторно не крадёт.
+        // Даже без портала он возвращается на тайл назначения задачи.
         world.hero_objective_update(&kwd, id, 0.2);
-        assert_eq!(world.creature(id).expect("thief").gold, 250);
-        assert!(!world.creatures[id.0].removed);
-    }
-
-    /// `STEAL_GOLD` побег: у портала вор теряет всё золото и удаляется
-    /// из уровня (`executeTask` + `removeEscapedThieves`), куча на месте
-    /// не выпадает.
-    #[test]
-    fn steal_gold_escape_removes_thief_at_portal() {
-        let (kwd, mut world) = steal_fixture();
-        // Геройский портал на тайле (1, 1) — стартовом тайле вора.
-        world.rooms.push(crate::world::RoomInstance {
-            room_id: HERO_PORTAL_ROOM_ID,
-            terrain_id: 0,
-            has_thing: false,
-            direction: None,
-            initial_health: 100,
-            coordinates: vec![(1, 1)],
-            owner_id: crate::world::NEUTRAL_PLAYER_ID,
-            health: 100,
-            max_health: 100,
-            destroyed: false,
-            wall_sections: Vec::new(),
-        });
-        let ids = world.spawn_hero_party(&kwd, party_thing(&kwd));
-        let id = ids[0];
-        world.creatures[id.0].max_gold = 1000;
-        assert_eq!(world.add_gold(&kwd, TARGET_PLAYER, Some((6, 2)), 500), 0);
-
-        world.creatures[id.0].pose.position = [6.0, 2.0];
-        world.hero_objective_update(&kwd, id, 0.0);
-        assert_eq!(world.creatures[id.0].gold, 250);
-        assert_eq!(
-            world.creatures[id.0].hero_objective_target,
-            STEAL_GOLD_ESCAPE_TARGET
-        );
-
-        // Маршрут к порталу; по прибытии — удаление без выпавшего золота.
-        world.hero_objective_update(&kwd, id, 0.1);
-        assert_eq!(
-            world.creature(id).expect("thief").navigation().expect("route").target,
-            (1, 1),
-            "маршрут побега ведёт к геройскому порталу"
-        );
+        assert_eq!(world.creature(id).expect("thief").navigation().expect("route").target, (1, 1));
         let objects_before = world.objects().count();
         world.creatures[id.0].pose.position = [1.0, 1.0];
-        world.hero_objective_update(&kwd, id, 0.2);
-        assert!(world.creatures[id.0].removed, "вор ушёл из уровня");
-        assert_eq!(world.creatures[id.0].gold, 0, "золото унесено, не выброшено");
-        assert_eq!(
-            world.objects().count(),
-            objects_before,
-            "куч золота на месте удаления не выпало"
-        );
+        world.hero_objective_update(&kwd, id, 0.3);
+        assert!(world.creatures[id.0].removed);
+        assert_eq!(world.creatures[id.0].gold, 0);
+        assert_eq!(world.objects().count(), objects_before, "the escaped gold is not dropped");
+    }
+
+    #[test]
+    fn steal_gold_reachability_requires_the_whole_active_party() {
+        use crate::navigation::NavigationAgent;
+
+        use ok_assets::kwd::creatures::creature_flag;
+        let (mut kwd, mut world) = steal_fixture();
+        let mut party = party_thing(&kwd).clone();
+        let mut follower = party.hero_party_members[0].clone();
+        follower.base.creature_id = 2;
+        party.hero_party_members.push(follower);
+        let defs = kwd.creatures.as_mut().unwrap();
+        defs.insert(2, creature_def(2, 2.0));
+        defs.get_mut(&1).unwrap().flags |= creature_flag::CAN_FLY | creature_flag::CAN_WALK_ON_LAVA;
+        let ids = world.spawn_hero_party(&kwd, &party);
+        let thief = ids[0];
+        let follower = ids[1];
+        {
+            let agent = world.hero_theft_agent(&kwd, &world.creatures[thief.0]);
+            assert!(!agent.movement().can_fly);
+            assert!(!agent.movement().can_walk_on_lava);
+        }
+        world.creatures[follower.0].condition = CreatureCondition::Unconscious;
+        let agent = world.hero_theft_agent(&kwd, &world.creatures[thief.0]);
+        assert!(agent.movement().can_fly);
+        assert!(agent.movement().can_walk_on_lava);
     }
 
     /// `StealGold`: без золота в Сокровищницах цели задача не назначается
@@ -2474,7 +2381,7 @@ mod tests {
     }
 
     /// Цепочка `SEND_TO_ACTION_POINT` (H1): AP 7 (ожидание 30 тактов =
-    /// 1 с при 30 tps) → AP 8 (`nextWaypointId`) → `WAIT`.
+    /// 1 с при 30 tps) → AP 8 (`nextWaypointId`) → конец цепочки.
     fn two_ap_fixture() -> (KwdFile, World) {
         let party = HeroParty {
             trigger_id: PARTY_TRIGGER_ID,
@@ -2599,7 +2506,7 @@ mod tests {
         assert_eq!(creature.hero_objective_target(), 8);
         assert_eq!(creature.hero_objective_kind(), objective::SEND_TO_ACTION_POINT);
 
-        // Идёт ко второй; по прибытии (waitDelay 0, next 0) — `WAIT`.
+        // Идёт ко второй; по прибытии next=0 завершает цепочку.
         world.hero_objective_update(&kwd, id, 1.3);
         assert_eq!(
             world.creature(id).expect("hero").navigation().expect("route").target,
@@ -2609,7 +2516,7 @@ mod tests {
         world.creatures[id.0].stop_navigation();
         world.hero_objective_update(&kwd, id, 1.4);
         let creature = world.creature(id).expect("hero");
-        assert_eq!(creature.hero_objective_kind(), objective::WAIT);
+        assert_eq!(creature.hero_objective_kind(), objective::SEND_TO_ACTION_POINT);
         assert_eq!(creature.hero_objective_target(), 0);
         assert!(creature.navigation().is_none());
     }
@@ -2711,6 +2618,42 @@ mod tests {
             !world.creature(leader).expect("leader").is_party_leader(),
             "прежний лидер флаг потерял"
         );
+    }
+
+    #[test]
+    fn promoted_leader_keeps_own_target_player() {
+        let (kwd, mut world) = fixture();
+        let ids = world.spawn_hero_party(&kwd, party_thing(&kwd));
+        let (leader, follower) = (ids[0], ids[1]);
+        world.creatures[leader.0].set_scripted_hero_objective(objective::KILL_PLAYER, 3, 2);
+        world.creatures[follower.0].set_scripted_hero_objective(objective::SEND_TO_ACTION_POINT, 4, 1);
+        world.creatures[leader.0].condition = CreatureCondition::Unconscious;
+        world.check_parties_for_leader_succession();
+        let promoted = &world.creatures[follower.0];
+        assert!(promoted.is_leader);
+        assert_eq!(promoted.hero_objective_kind, objective::KILL_PLAYER);
+        assert_eq!(promoted.hero_objective_target, 4);
+        assert_eq!(promoted.hero_objective_action_point_id, 2);
+    }
+
+    #[test]
+    fn waypoint_shuffle_uses_shared_random_once_per_assignment() {
+        let (kwd, mut world) = fixture();
+        let id = world.spawn_hero_party(&kwd, party_thing(&kwd))[0];
+        let mut ap = world.action_points()[0].clone();
+        ap.start_x = 3;
+        ap.end_x = 8;
+        ap.start_y = 2;
+        ap.end_y = 2;
+        world.utils_random = JavaRandom::new(47);
+        let mut choices = std::collections::BTreeSet::new();
+        for _ in 0..10 {
+            world.creatures[id.0].waypoint_destination = None;
+            let tile = world.hero_action_point_destination(&kwd, id, &ap);
+            assert_eq!(world.hero_action_point_destination(&kwd, id, &ap), tile);
+            choices.insert(tile);
+        }
+        assert!(choices.len() > 1, "new tasks should not keep the same per-creature seed");
     }
 
     #[test]

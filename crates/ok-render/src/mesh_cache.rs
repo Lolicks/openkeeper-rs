@@ -55,7 +55,7 @@ fn texture_number(name: &str) -> Option<u32> {
     let stem = lower.strip_suffix(".png").unwrap_or(&lower);
     let digits = stem.len() - stem.chars().rev().take_while(|c| c.is_ascii_digit()).count();
     // `\D+` — перед числом должен быть хотя бы один нецифровой символ.
-    if digits == 0 || digits == stem.len() {
+    if digits == 0 || digits == stem.len() || stem[..digits].bytes().any(|b| b.is_ascii_digit()) {
         return None;
     }
     stem[digits..].parse().ok()
@@ -534,6 +534,13 @@ mod grop_tests {
             grops: parts.iter().map(|&(name, pos)| Grop { name: name.into(), pos }).collect(),
             ..KmfFile::default()
         }
+    }
+
+    #[test]
+    fn texture_sorting_uses_lexical_order_when_the_prefix_contains_digits() {
+        use std::cmp::Ordering;
+        assert_eq!(texture_sorter("Room2Wall2", "Room2Wall10"), Ordering::Greater);
+        assert_eq!(texture_sorter("Wall2", "Wall10"), Ordering::Less);
     }
 
     #[test]

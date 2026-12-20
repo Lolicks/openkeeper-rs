@@ -156,14 +156,12 @@ fn selection_valid(has_hand_item: bool, target_ok: bool) -> bool {
 
 /// Значение по умолчанию `MAX_NUMBER_OF_THINGS_IN_HAND`
 /// (`Variable.java:412`, `// value=64`): уровень без этой переменной
-/// (или с нулём) всё равно даёт руку на 64 предмета.
+/// всё равно даёт руку на 64 предмета.
 const DEFAULT_MAX_THINGS_IN_HAND: usize = 64;
 
-/// Максимум руки по переменной уровня: ноль/минус — дефолт Java.
-fn hand_max_from_level_var(level_var: i32) -> usize {
-    usize::try_from(level_var)
-        .ok()
-        .filter(|&max| max > 0)
+/// Zero is a real limit, not an omitted variable. Reject negative data.
+fn hand_max_from_level_var(level_var: Option<i32>) -> usize {
+    level_var.and_then(|value| usize::try_from(value).ok())
         .unwrap_or(DEFAULT_MAX_THINGS_IN_HAND)
 }
 
@@ -332,11 +330,6 @@ enum TriggerCameraAnim {
         transition: bool,
         cinematic_fallback: bool,
     },
-    /// Порт `PlayerCameraRotateControl`: полный угол (радианы) равномерно
-    /// за `duration` секунд вокруг текущей точки взгляда. Java-контрол
-    /// крутит `angle * tpf` каждый кадр, пока `time > 0`, — при int-времени
-    /// это бесконечный поворот; здесь угол делится на длительность.
-    Rotate { total_angle: f32, duration: f32, elapsed: f32 },
     /// Порт `Cinematic` (`doTransition`): свип по записям KCS от AP;
     /// по окончании Java применяет последнюю запись и восстанавливает
     /// сохранённую камеру (`cameraRestore`) и выключает widescreen.
@@ -346,6 +339,38 @@ enum TriggerCameraAnim {
         elapsed: f32,
         stored: PlayerCamera,
     },
+}
+
+/// Java PlayerCameraState's container updates separate look-at and rotation
+/// controls in insertion order, independently of the cutscene sweep.
+enum ScriptCameraControl {
+    Pan { from: [f32; 2], to: [f32; 2], tick: f32 },
+    Rotate { radians_per_second: f32, remaining: f32 },
+}
+
+fn update_script_camera_controls(
+    controls: &mut Vec<ScriptCameraControl>, camera: &mut PlayerCamera, dt: f32,
+) {
+    controls.retain_mut(|control| match control {
+        ScriptCameraControl::Pan { from, to, tick } => {
+            if *tick > 1.0 {
+                return false;
+            }
+            camera.set_look_at(std::array::from_fn(|axis| {
+                from[axis] + (to[axis] - from[axis]) * *tick
+            }));
+            *tick += dt * TRIGGER_ZOOM_SPEED;
+            true
+        }
+        ScriptCameraControl::Rotate { radians_per_second, remaining } => {
+            if *remaining <= 0.0 {
+                return false;
+            }
+            camera.rotate_around(*radians_per_second * dt);
+            *remaining -= dt;
+            true
+        }
+    });
 }
 
 /// PlayerState.setWideScreen disables PlayerInteractionState, not only the cursor.
@@ -374,6 +399,62 @@ fn skip_trigger_cinematic(
     true
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PossessionAction {
+    #[default]
+    Melee,
+    Spell1,
+    Spell2,
+    Spell3,
+    Ability1,
+    Ability2,
+    Group,
+}
+
+impl PossessionAction {
+    fn from_key(key: PhysicalKey) -> Option<Self> {
+        Some(match key {
+            PhysicalKey::Code(KeyCode::Digit1) => Self::Melee,
+            PhysicalKey::Code(KeyCode::Digit2) => Self::Spell1,
+            PhysicalKey::Code(KeyCode::Digit3) => Self::Spell2,
+            PhysicalKey::Code(KeyCode::Digit4) => Self::Spell3,
+            PhysicalKey::Code(KeyCode::Digit5) => Self::Ability1,
+            PhysicalKey::Code(KeyCode::Digit6) => Self::Ability2,
+            PhysicalKey::Code(KeyCode::Digit7) => Self::Group,
+            _ => return None,
+        })
+    }
+
+    /// Java only dispatches melee, but always dispatches the release to
+    /// clear a held attack even if a different action was selected meanwhile.
+    fn focus_id(self) -> &'static str {
+        match self {
+            Self::Melee => "creature-melee",
+            Self::Spell1 => "creature-spell_1",
+            Self::Spell2 => "creature-spell_2",
+            Self::Spell3 => "creature-spell_3",
+            Self::Ability1 => "creature-ability_1",
+            Self::Ability2 => "creature-ability_2",
+            Self::Group => "creature-group",
+        }
+    }
+
+    fn melee_input(self, pressed: bool) -> Option<bool> {
+        (!pressed || self == Self::Melee).then_some(pressed)
+    }
+}
+
+fn apply_possession_orientation(camera: &mut PlayerCamera, yaw: f32, pitch: f32, roll: f32) {
+    let (left, up, dir) = possession_axes(yaw, pitch);
+    camera.left = left;
+    camera.up = up;
+    camera.dir = dir;
+    // These axes were just reconstructed from yaw/pitch, unlike Java's
+    // retained quaternion. Apply the whole current roll, not its delta.
+    camera.roll_free(roll);
+    camera.set_possession_fov();
+}
+
 /// Состояние камеры вселения: yaw/pitch хранителя (Java
 /// `PossessionCamera`), позиция следует за существом каждый кадр.
 #[derive(Debug, Clone, Copy)]
@@ -382,14 +463,39 @@ struct PossessionView {
     pitch: f32,
     /// Покачивание головы и крен (`PossessionWalkCycle`).
     walk_cycle: PossessionWalkCycle,
-    /// Применённый к осям крен камеры в радианах (`appliedRoll`).
-    applied_roll: f32,
 }
 
-/// Вселённое существо локального хранителя: компонент движения есть, и
-/// либо хранитель поднял флаг вселения, либо владелец — локальный игрок
-/// (флаг хранителя ставит кастер, а `end_possession` гасит его по
-/// владельцу существа — доверять только флагу нельзя).
+fn configured_key(progress: &crate::campaign::CampaignProgress, name: &str, fallback: KeyCode) -> KeyCode {
+    progress.get(name).and_then(|s| s.parse::<u16>().ok())
+        .and_then(lwjgl_key_code).unwrap_or(fallback)
+}
+
+/// Java Settings persists LWJGL 2/JME key numbers, not Winit discriminants
+/// or text typed on the current keyboard layout.
+fn lwjgl_key_code(value: u16) -> Option<KeyCode> {
+    use KeyCode::*;
+    Some(match value {
+        1 => Escape, 2..=11 => [Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9, Digit0][(value - 2) as usize],
+        12 => Minus, 13 => Equal, 14 => Backspace, 15 => Tab,
+        16..=25 => [KeyQ, KeyW, KeyE, KeyR, KeyT, KeyY, KeyU, KeyI, KeyO, KeyP][(value - 16) as usize],
+        26 => BracketLeft, 27 => BracketRight, 28 => Enter, 29 => ControlLeft,
+        30..=38 => [KeyA, KeyS, KeyD, KeyF, KeyG, KeyH, KeyJ, KeyK, KeyL][(value - 30) as usize],
+        39 => Semicolon, 40 => Quote, 41 => Backquote, 42 => ShiftLeft, 43 => Backslash,
+        44..=50 => [KeyZ, KeyX, KeyC, KeyV, KeyB, KeyN, KeyM][(value - 44) as usize],
+        51 => Comma, 52 => Period, 53 => Slash, 54 => ShiftRight, 55 => NumpadMultiply,
+        56 => AltLeft, 57 => Space, 58 => CapsLock,
+        59..=68 => [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10][(value - 59) as usize],
+        71 => Numpad7, 72 => Numpad8, 73 => Numpad9, 74 => NumpadSubtract,
+        75 => Numpad4, 76 => Numpad5, 77 => Numpad6, 78 => NumpadAdd,
+        79 => Numpad1, 80 => Numpad2, 81 => Numpad3, 82 => Numpad0, 83 => NumpadDecimal,
+        87 => F11, 88 => F12, 156 => NumpadEnter, 157 => ControlRight, 181 => NumpadDivide,
+        184 => AltRight, 199 => Home, 200 => ArrowUp, 201 => PageUp, 203 => ArrowLeft,
+        205 => ArrowRight, 207 => End, 208 => ArrowDown, 209 => PageDown,
+        210 => Insert, 211 => Delete, _ => return None,
+    })
+}
+
+/// Worlds report an active possession by movement component and owner/keeper flag.
 fn possessed_creature(world: &ok_game::World) -> Option<WorldCreatureId> {
     possessed_creature_for(world, LOCAL_PLAYER)
 }
@@ -731,6 +837,7 @@ struct App {
     game_sounds: GameSoundPlayer,
     /// Анимация камеры от триггерных событий (zoom/rotate/path).
     trigger_camera: Option<TriggerCameraAnim>,
+    script_camera_controls: Vec<ScriptCameraControl>,
     /// Порт `PlayerState.setWideScreen`: letterbox-полосы `cinematic`.
     widescreen: bool,
     /// Порт `HudButtonFlasher.remaining`: ключ кнопки -> осталось секунд
@@ -746,6 +853,10 @@ struct App {
     possession_view: Option<PossessionView>,
     /// Вселённое существо прошлого кадра (переходы вход/выход).
     possession_target: Option<WorldCreatureId>,
+    possession_action: PossessionAction,
+    possession_keys: [KeyCode; 6],
+    hud_hidden: bool,
+    hand_voice_deadlines: HashMap<WorldCreatureId, Instant>,
     /// Последняя позиция вселённого существа (точка возврата камеры).
     possession_last_position: [f32; 2],
     /// Словарь уровня `${level.N}` (`Interface/Texts/<LEVELn>.str`).
@@ -1225,6 +1336,8 @@ struct LightState {
     creatures: HashMap<ok_game::world::WorldCreatureId, crate::light_modulator::LightSourceState>,
     /// Свет объектов (`THING`), по объекту.
     objects: HashMap<ok_game::world::WorldObjectId, crate::light_modulator::LightSourceState>,
+    /// Dynamic effect lights follow the lifetime of their owning instance.
+    effects: std::collections::BTreeMap<u64, crate::light_modulator::LightSourceState>,
     /// Общий поток случайности мерцания (`LightModulators.random`) —
     /// никогда не пересекается с потоком симуляции.
     flicker_random: ok_game::navigation::JavaRandom,
@@ -1242,6 +1355,7 @@ impl Default for LightState {
             portals: HashMap::new(),
             creatures: HashMap::new(),
             objects: HashMap::new(),
+            effects: Default::default(),
             flicker_random: ok_game::navigation::JavaRandom::new(0),
             cheap_lighting: false,
             tick_accumulator: 0.0,
@@ -1258,6 +1372,7 @@ impl LightState {
             .values_mut()
             .chain(self.creatures.values_mut())
             .chain(self.objects.values_mut())
+            .chain(self.effects.values_mut())
     }
 
     /// `LightModulators.update(tpf)`: такты симуляции для пульсации и
@@ -1280,6 +1395,7 @@ impl LightState {
                 portals,
                 creatures,
                 objects,
+                effects,
                 flicker_random,
                 ..
             } = self;
@@ -1290,6 +1406,7 @@ impl LightState {
                 .values_mut()
                 .chain(creatures.values_mut())
                 .chain(objects.values_mut())
+                .chain(effects.values_mut())
             {
                 source.flicker_step(flicker_random);
             }
@@ -2356,6 +2473,41 @@ fn collect_entity_lights(
     sources
 }
 
+fn collect_effect_lights(effects: &EffectSystem, state: &mut LightState) -> Vec<LightSource> {
+    let mut live = std::collections::HashSet::new();
+    let mut lights = Vec::new();
+    let cheap_lighting = state.cheap_lighting;
+    for model in effects.active_models() {
+        let light = &model.definition.light;
+        let owner = u8::try_from(model.owner_id).unwrap_or(2);
+        let Some(base) = thing_light_channels(light, owner, true) else { continue };
+        live.insert(model.id);
+        let source = state.effects.entry(model.id).or_insert_with(|| {
+            let mut source = crate::light_modulator::LightSourceState::new(
+                base, OBJECT_LIGHTS_PULSE && light.flags & light_flag::FLICKER != 0,
+            );
+            if OBJECT_LIGHTS_PULSE && light.flags & light_flag::PULSE != 0 {
+                source.modulator_mut().pulse();
+            }
+            source
+        });
+        source.set_base_colour(base);
+        source.apply_cheap_lighting(cheap_lighting);
+        let offset = to_jme_offset(light.pos);
+        lights.push(LightSource {
+            // Java uses the effect node position rather than the moving
+            // submodel on which EffectControl runs.
+            position: std::array::from_fn(|i| model.origin[i] + offset[i]),
+            color: source.colour(),
+            intensity: source.flicker_scale(),
+            radius: thing_light_radius(light, is_player_coloured(light, true)),
+            flags: 0,
+        });
+    }
+    state.effects.retain(|id, _| live.contains(id));
+    lights
+}
+
 /// Запечь освещение в вершинные цвета группы (fixed-function путь вместо
 /// `DkLighting/Vertex.vert`). Аддитивные батчи (пламя, эффекты) и
 /// unlit-батчи (UnitFlower, готовая текстура) не трогаем. Tagged теперь
@@ -3037,11 +3189,17 @@ fn push_flower_quad(
     ]);
 }
 
+/// Keep the authoritative shot's tile as the fog gate for all of its model art.
+fn shot_visible(world: &ok_game::World, [x, _, z]: [f32; 3]) -> bool {
+    ok_game::movement::position_tile([x, z])
+        .is_some_and(|(x, y)| world.is_visible(x, y))
+}
+
 /// Квад-билборд `width x height` (в тайлах) с центром в `center`,
 /// развёрнутый к камере: так Java рисует спрайт выстрела
 /// (`ShotLoader.createSprite` + `BillboardControl`, размер из записи).
 #[allow(clippy::too_many_arguments)]
-fn append_billboard(
+fn append_sprite_quad(
     groups: &mut Vec<SceneGroup>,
     index_by_key: &mut HashMap<BatchKey, usize>,
     center: [f32; 3],
@@ -3049,7 +3207,8 @@ fn append_billboard(
     color: u32,
     texture: &str,
     additive: bool,
-    camera_eye: [f32; 3],
+    (right, up): ([f32; 3], [f32; 3]),
+    [u0, u1]: [f32; 2],
 ) {
     let key = (
         texture.to_string(),
@@ -3059,7 +3218,7 @@ fn append_billboard(
         false,
         false,
         false,
-        false,
+        true,
         false,
         DeformKind::None,
         None,
@@ -3071,13 +3230,12 @@ fn append_billboard(
             additive,
             true,
             false,
-            false,
+            true,
             false,
             DeformKind::None,
         ));
         groups.len() - 1
     });
-    let (right, up) = billboard_axes(center, camera_eye);
     let (half_w, half_h) = (size[0] * 0.5, size[1] * 0.5);
     let at = |sx: f32, sy: f32, u: f32, v: f32| Vertex {
         x: center[0] + right[0] * sx * half_w + up[0] * sy * half_h,
@@ -3088,12 +3246,12 @@ fn append_billboard(
         v,
     };
     groups[group_idx].vertices.extend([
-        at(-1.0, -1.0, 0.0, 1.0),
-        at(1.0, -1.0, 1.0, 1.0),
-        at(1.0, 1.0, 1.0, 0.0),
-        at(-1.0, -1.0, 0.0, 1.0),
-        at(1.0, 1.0, 1.0, 0.0),
-        at(-1.0, 1.0, 0.0, 0.0),
+        at(-1.0, -1.0, u0, 1.0),
+        at(1.0, -1.0, u1, 1.0),
+        at(1.0, 1.0, u1, 0.0),
+        at(-1.0, -1.0, u0, 1.0),
+        at(1.0, 1.0, u1, 0.0),
+        at(-1.0, 1.0, u0, 0.0),
     ]);
 }
 
@@ -3435,6 +3593,115 @@ fn effect_frames(cache: &TextureCache, name: &str, animated: bool) -> Vec<String
     if cache.has(name) { vec![name.to_owned()] } else { Vec::new() }
 }
 
+/// Match ParticleEmitter's FLAT-over-velocity precedence. A degenerate
+/// velocity (parallel to the view ray, or at rest) falls back to a normal quad.
+fn particle_axes(
+    billboard: ([f32; 3], [f32; 3]),
+    flat: bool,
+    velocity_aligned: bool,
+    velocity: [f32; 3],
+    angle: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let (mut right, mut up) = billboard;
+    if flat {
+        right = [1.0, 0.0, 0.0];
+        up = [0.0, 0.0, -1.0];
+    } else if velocity_aligned {
+        let dot = |a: [f32; 3], b: [f32; 3]| a.into_iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+        let (x, y) = (dot(right, velocity), dot(up, velocity));
+        let length = x.hypot(y);
+        if length > 1e-6 {
+            return (
+                std::array::from_fn(|i| (right[i] * y - up[i] * x) / length),
+                std::array::from_fn(|i| (right[i] * x + up[i] * y) / length),
+            );
+        }
+    }
+    let (sin, cos) = angle.sin_cos();
+    (
+        std::array::from_fn(|i| right[i] * cos + up[i] * sin),
+        std::array::from_fn(|i| up[i] * cos - right[i] * sin),
+    )
+}
+
+fn effect_animation_frame(frames: usize, age: f32, initial: usize, looping: bool) -> usize {
+    if frames <= 1 {
+        return 0;
+    }
+    let step = (4096 / frames).max(1) as u64;
+    let tick = (f64::from(age) * 20.0 + 1e-6).floor().max(0.0) as u64;
+    let phase = (initial as u64 % 4096).saturating_add(tick.saturating_mul(step));
+    let phase = if looping { phase % 4096 } else { phase.min(4095) };
+    ((phase * frames as u64) / 4096) as usize
+}
+
+/// VisualEffect.load attaches its own art in addition to any generated emitters.
+fn append_effect_models(
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
+    effects: &EffectSystem,
+    textures: Option<&TextureCache>,
+    mut meshes: Option<&mut MeshCache>,
+) {
+    for model in effects.active_models() {
+        let Some(resource) = model.definition.art_resource.as_ref().filter(|r| !r.is_null()) else {
+            continue;
+        };
+        use ok_assets::kwd::art::ArtResourceType;
+        match resource.r#type {
+            Some(ArtResourceType::Mesh | ArtResourceType::AnimatingMesh) => {
+                let Some(cache) = meshes.as_deref_mut() else { continue };
+                let (frame, scale) = match resource.data {
+                    ArtResourceData::AnimatingMesh { frames, fps, .. } => {
+                        let phase = model.age * (if fps == 0 { 30 } else { fps }) as f32;
+                        let frame = if frames <= 1 {
+                            0.0
+                        } else if resource.flags & art_resource_flag::DOESNT_LOOP != 0 {
+                            phase.min((frames - 1) as f32)
+                        } else {
+                            phase.rem_euclid(frames as f32)
+                        };
+                        (Some(frame), model.scale)
+                    }
+                    ArtResourceData::Mesh { scale, .. } => (None, model.scale * scale),
+                    _ => (None, model.scale),
+                };
+                let animated = frame.and_then(|frame| cache.get_frame(&resource.name, frame));
+                let Some(mesh) = animated.as_ref().or_else(|| cache.get(&resource.name)) else {
+                    continue;
+                };
+                append_effect_mesh(
+                    groups, index_by_key, mesh, model.position, [0.0, model.yaw, 0.0],
+                    scale, [1.0; 4], textures,
+                );
+            }
+            Some(ArtResourceType::Alpha | ArtResourceType::AdditiveAlpha | ArtResourceType::Sprite) => {
+                let Some(cache) = textures else { continue };
+                let frames = effect_frames(cache, &resource.name, resource.flags & art_resource_flag::ANIMATING_TEXTURE != 0);
+                if frames.is_empty() {
+                    continue;
+                }
+                let initial = if resource.flags & art_resource_flag::RANDOM_START_FRAME != 0 {
+                    (model.id.wrapping_mul(0x9E37_79B9) as usize) & 4095
+                } else { 0 };
+                let frame = effect_animation_frame(
+                    frames.len(), model.age, initial, resource.flags & art_resource_flag::DOESNT_LOOP == 0,
+                );
+                let (sin, cos) = model.yaw.sin_cos();
+                let flat = resource.flags & art_resource_flag::FLAT != 0;
+                let up = if flat { [sin, 0.0, cos] } else { [0.0, 1.0, 0.0] };
+                let center = std::array::from_fn(|i| model.position[i] + up[i] * model.scale * 0.5);
+                append_sprite_quad(
+                    groups, index_by_key, center, [model.scale; 2], 0xFFFF_FFFF,
+                    &frames[frame], resource.r#type == Some(ArtResourceType::AdditiveAlpha),
+                    ([cos, 0.0, -sin], up), [0.0, 1.0],
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
 /// R26: частицы эффектов (`EffectParticleEmitter` в Java).
 ///
 /// Билборд-частицы (спрайты) идут квадом к камере; меш-частицы рисуются
@@ -3450,6 +3717,7 @@ fn append_effect_particles(
     mut meshes: Option<&mut MeshCache>,
     camera_eye: [f32; 3],
 ) {
+    append_effect_models(groups, index_by_key, effects, textures, meshes.as_deref_mut());
     let mut sprites = HashMap::new();
     for particle in effects.render_data() {
         if particle.size <= 0.0 {
@@ -3531,7 +3799,13 @@ fn append_effect_particles(
             ));
             groups.len() - 1
         });
-        let (right, up) = billboard_axes(particle.position, camera_eye);
+        let (right, up) = particle_axes(
+            billboard_axes(particle.position, camera_eye),
+            resource.flags & art_resource_flag::FLAT != 0,
+            element.flags & ok_assets::kwd::catalog2::effect_element_flag::ROTATE_TO_MOVEMENT_DIRECTION != 0,
+            particle.velocity,
+            particle.rotation[2],
+        );
         let half = particle.size * 0.5;
         let corner = |sx: f32, sy: f32| Vertex {
             x: particle.position[0] + right[0] * sx * half + up[0] * sy * half,
@@ -4432,10 +4706,12 @@ fn build_scene(
                     );
                 // R30: анимированная текстура выбирается по времени сцены,
                 // поэтому модель нельзя кешировать в статике.
-                let texture_animation = AnimatedTexture::new(resource, anim_time);
+                let banner_time = world.call_to_arms_animation_time(object_id);
+                let object_anim_time = banner_time.unwrap_or(anim_time);
+                let texture_animation = AnimatedTexture::new(resource, object_anim_time);
                 // Книга может появиться, исчезнуть или сменить позицию даже
                 // со статичным KMF. Она не должна попасть в кеш террейна.
-                let is_dynamic = is_animated
+                let is_dynamic = banner_time.is_some() || is_animated
                     || texture_animation.is_some()
                     || object.library_item.is_some()
                     || object.loose_gold.is_some();
@@ -4446,7 +4722,7 @@ fn build_scene(
                 if !is_prison_door {
                     if let ArtResourceData::AnimatingMesh { frames, fps, .. } = resource.data {
                         if frames > 0 && fps > 0 {
-                            let mut frame = anim_time * fps as f32;
+                            let mut frame = object_anim_time * fps as f32;
                             if resource.flags & art_resource_flag::DOESNT_LOOP != 0 {
                                 frame = frame.min((frames - 1) as f32);
                             }
@@ -4681,6 +4957,9 @@ fn build_scene(
     if build_dynamic {
         if let Some(shots) = kwd.shots.as_ref() {
             for shot in world.shots() {
+                if !shot_visible(world, shot.position) {
+                    continue;
+                }
                 let Some(definition) = shots.get(&shot.shot_id) else {
                     continue;
                 };
@@ -4722,15 +5001,16 @@ fn build_scene(
                         else {
                             continue;
                         };
-                        append_billboard(
+                        append_sprite_quad(
                             &mut groups,
                             &mut index_by_key,
                             shot.position,
                             [*width, *height],
                             argb(255, 255, 255, 255),
                             &tex,
-                            false,
-                            camera_eye,
+                            resource.r#type == Some(ok_assets::kwd::art::ArtResourceType::AdditiveAlpha),
+                            billboard_axes(shot.position, camera_eye),
+                            [0.0, 1.0],
                         );
                     }
                     _ => {}
@@ -5542,7 +5822,7 @@ impl App {
 
     /// `isCursorOnGUI`: курсор над элементом HUD.
     fn cursor_on_gui(&self) -> bool {
-        self.hud_state.options_visible || (!self.widescreen && self.cursor.is_some_and(|cursor| {
+        self.hud_state.options_visible || (!self.hud_hidden && !self.widescreen && self.cursor.is_some_and(|cursor| {
             self.hud_assets
                 .as_ref()
                 .is_some_and(|assets| assets.cursor_over_hud(cursor.x as f32, cursor.y as f32))
@@ -5731,19 +6011,9 @@ impl App {
                 true
             }
             crate::hud::TooltipTarget::CallToArms => {
-                // `zoomToCallToArms()`: камера к поднятому знамени.
-                // `getRaisedBanner` в Java требует ещё и анимацию ресурса 1;
-                // такого состояния знамени в порте нет, берётся поднятое.
-                let position = self.world.as_ref().and_then(|world| {
-                    world
-                        .banners()
-                        .find(|(_, banner)| {
-                            banner.owner_id == LOCAL_PLAYER && banner.is_up()
-                        })
-                        .map(|(_, banner)| {
-                            [f32::from(banner.position.0), f32::from(banner.position.1)]
-                        })
-                });
+                // Java only zooms to the visible, waving map object.
+                let position = self.world.as_ref()
+                    .and_then(|world| world.raised_call_to_arms_position(LOCAL_PLAYER));
                 if let Some(position) = position {
                     self.start_pan(position, false);
                 }
@@ -6309,7 +6579,31 @@ impl App {
     }
 
     /// Команды экрана `hud` на текущий кадр (значения мира + видимость).
+    fn possession_hud_commands(&mut self) -> Option<Vec<ok_ui::DrawCommand>> {
+        let size = self.window.as_ref()?.inner_size();
+        let world = self.world.as_ref()?;
+        let creature = world.creature(self.possession_target?)?;
+        let definition = self.kwd.creatures.as_ref()?.get(&creature.creature_id)?;
+        let values = HudValues::panel_from_world(world, LOCAL_PLAYER).unwrap_or_default();
+        Some(self.hud_assets.as_mut()?.possession_commands(
+            size.width.max(1) as f32,
+            size.height.max(1) as f32,
+            &values,
+            crate::hud_assets::PossessionHud {
+                creature: definition,
+                focus: self.possession_action.focus_id(),
+                health_fraction: creature.health.map_or(0.0, |health| {
+                    health.current as f32 / health.maximum.max(1) as f32
+                }),
+                minimap_live: self.minimap.as_ref().is_some_and(|minimap| minimap.revision() > 0),
+            },
+        ))
+    }
+
     fn hud_commands(&mut self) -> Option<Vec<ok_ui::DrawCommand>> {
+        if self.hud_hidden {
+            return Some(Vec::new());
+        }
         let size = self.window.as_ref()?.inner_size();
         let world = self.world.as_ref()?;
         let mut values = HudValues::panel_from_world(world, LOCAL_PLAYER).unwrap_or_default();
@@ -7258,6 +7552,7 @@ impl App {
                 &self.light_state,
                 &self.torch_layout.lights,
             ));
+            dynamic_sources.extend(collect_effect_lights(&self.effects, &mut self.light_state));
             let cursor_light = self.update_cursor_light();
             self.cursor_light_in_scene = cursor_light.is_some();
             dynamic_sources.extend(cursor_light);
@@ -7409,7 +7704,7 @@ impl App {
                     ..
                 } => {
                     if player_id == LOCAL_PLAYER && !possessing {
-                        self.start_pan(position, false);
+                        self.add_script_pan(position);
                     }
                 }
                 TriggerEvent::RotateAroundActionPoint {
@@ -7421,10 +7716,9 @@ impl App {
                     // Позиция/relative Java-контролом не используются
                     // (вращение вокруг собственной точки взгляда камеры).
                     if player_id == LOCAL_PLAYER && !possessing && time > 0 {
-                        self.trigger_camera = Some(TriggerCameraAnim::Rotate {
-                            total_angle: (angle as f32).to_radians(),
-                            duration: time as f32,
-                            elapsed: 0.0,
+                        self.script_camera_controls.push(ScriptCameraControl::Rotate {
+                            radians_per_second: (angle as f32).to_radians(),
+                            remaining: time as f32,
                         });
                     }
                 }
@@ -7435,7 +7729,7 @@ impl App {
                 } => {
                     // Java `DISPLAY_OBJECTIVE` — только zoom на AP.
                     if player_id == LOCAL_PLAYER && !possessing {
-                        self.start_pan(position, false);
+                        self.add_script_pan(position);
                     }
                 }
                 TriggerEvent::SetWidescreenMode {
@@ -7460,7 +7754,7 @@ impl App {
                             .and_then(|world| world.creature(creature_id))
                             .map(|creature| creature.pose.position);
                         if let Some(position) = target {
-                            self.start_pan(position, false);
+                            self.add_script_pan(position);
                         }
                     }
                 }
@@ -7595,6 +7889,14 @@ impl App {
         false
     }
 
+    fn add_script_pan(&mut self, to: [f32; 2]) {
+        self.script_camera_controls.push(ScriptCameraControl::Pan {
+            from: self.camera.look_at_point(),
+            to,
+            tick: 0.0,
+        });
+    }
+
     /// Линейный переход точки взгляда (`PlayerCameraControl`, zoom-to).
     fn start_pan(&mut self, to: [f32; 2], transition: bool) {
         if let Some(TriggerCameraAnim::Path { stored, .. }) = self.trigger_camera.take() {
@@ -7706,24 +8008,6 @@ impl App {
                     self.widescreen = false;
                 }
             }
-            TriggerCameraAnim::Rotate {
-                total_angle,
-                duration,
-                mut elapsed,
-            } => {
-                elapsed += dt;
-                if duration > 0.0 {
-                    self.camera
-                        .rotate_around(total_angle * (dt / duration));
-                }
-                if elapsed < duration {
-                    self.trigger_camera = Some(TriggerCameraAnim::Rotate {
-                        total_angle,
-                        duration,
-                        elapsed,
-                    });
-                }
-            }
             TriggerCameraAnim::Path {
                 rail, points,
                 mut elapsed,
@@ -7779,7 +8063,7 @@ impl App {
             return;
         };
         let bright = ((self.flash_blink_time / FLASH_BLINK_TIME) as u64).is_multiple_of(2);
-        if bright && !self.widescreen {
+        if bright && !self.widescreen && !self.hud_hidden && self.possession_view.is_none() {
             if let Some(assets) = &self.hud_assets {
                 commands.extend(self.flashing_buttons.keys().filter_map(|&target| {
                     assets.flash_command(&self.hud_state, target)
@@ -7802,7 +8086,7 @@ impl App {
         }
         if self.widescreen {
             self.push_subtitles(commands);
-        } else {
+        } else if !self.hud_hidden && self.possession_view.is_none() {
             self.push_message_commands(commands);
         }
     }
@@ -7933,6 +8217,8 @@ impl App {
                 // — `PlayerCamera.initialize()` + взгляд на существо.
                 self.possession_target = None;
                 self.possession_view = None;
+                self.possession_action = PossessionAction::default();
+                self.cancel_tool_selection();
                 self.camera.initialize();
                 self.camera.set_look_at(self.possession_last_position);
                 self.set_ceiling_visible(false);
@@ -7943,6 +8229,7 @@ impl App {
             // Вход (Java сначала летит в существо `PossessionCameraControl`;
             // здесь вход мгновенный). Yaw — от текущего поворота существа.
             self.possession_target = Some(id);
+            self.possession_action = PossessionAction::default();
             let creature = self.world.as_ref().and_then(|world| world.creature(id));
             let yaw = creature.map_or(0.0, |creature| creature.pose.rotation);
             let walk_cycle = creature
@@ -7968,7 +8255,6 @@ impl App {
                 yaw,
                 pitch: 0.0,
                 walk_cycle,
-                applied_roll: 0.0,
             });
             self.trigger_camera = None;
             self.widescreen = false;
@@ -8006,18 +8292,12 @@ impl App {
                 def.map_or(base * 0.5, |d| d.attributes.shuffle_speed),
             )
         };
+        let [forward, backward, left, right, run, creep] = self.possession_keys;
         let key = |code: KeyCode| self.pressed.contains(&PhysicalKey::Code(code));
-        let direction = possession_direction(
-            view.yaw,
-            key(KeyCode::KeyW),
-            key(KeyCode::KeyS),
-            key(KeyCode::KeyA),
-            key(KeyCode::KeyD),
-        );
-        // `POSSESSED_RUN`/`POSSESSED_CREEP` по умолчанию — LShift/LControl.
-        let mode_speed = if key(KeyCode::ShiftLeft) {
+        let direction = possession_direction(view.yaw, key(forward), key(backward), key(left), key(right));
+        let mode_speed = if key(run) {
             run_speed
-        } else if key(KeyCode::ControlLeft) {
+        } else if key(creep) {
             creep_speed
         } else {
             walk
@@ -8037,26 +8317,16 @@ impl App {
         };
         // Камера в голове существа (`PossessionCameraState
         // .updateCameraLocation`): глаз на высоте глаз + покачивание, FOV 45°.
-        let moving_backward = key(KeyCode::KeyS) && !key(KeyCode::KeyW);
+        let moving_backward = key(backward) && !key(forward);
         let bob = view.walk_cycle.bob_height(moving_backward);
         self.possession_last_position = [position[0], position[2]];
-        let (left, up, dir) = possession_axes(view.yaw, view.pitch);
         self.camera.eye = [position[0], position[1] + eye_height + bob, position[2]];
-        // `PossessionCamera.setRoll`: крен ставится абсолютно, к осям
-        // применяется только разница с прошлым креном.
-        let roll = view.walk_cycle.roll_degrees().to_radians();
-        let delta = roll - view.applied_roll;
-        self.camera.left = left;
-        self.camera.up = up;
-        self.camera.dir = dir;
-        if delta != 0.0 {
-            if let Some(view) = self.possession_view.as_mut() {
-                view.applied_roll = roll;
-            }
-            self.camera.roll_free(delta);
-        }
-        self.camera.lens =
-            (0.25f32.tan() * 2.0) / (45.0f32.to_radians() * 0.5).tan();
+        apply_possession_orientation(
+            &mut self.camera,
+            view.yaw,
+            view.pitch,
+            view.walk_cycle.roll_degrees().to_radians(),
+        );
         true
     }
 
@@ -8232,10 +8502,7 @@ impl ApplicationHandler for App {
                     self.pause_menu = PauseMenu::objective();
                 }
                 if let Some(info) = self.kwd.level.as_ref() {
-                    let base = info.text_table().and_then(|table| table.level_dict_file())
-                        .unwrap_or(info.name.as_str());
-                    let name = format!("{base}_BRIEFING");
-                    let briefing = LevelTexts::load(&self.dk2_root, Some(&name));
+                    let briefing = LevelTexts::load_briefing(&self.dk2_root, info);
                     self.objectives = (2..=5).filter_map(|i| briefing.text(i))
                         .filter(|s| !s.trim().is_empty()).collect();
                     if self.objectives.is_empty() {
@@ -8484,17 +8751,9 @@ impl ApplicationHandler for App {
                     // (`PossessionInteractionState.useAttack`, USE_ATTACK);
                     // повтор зажатой клавиши не считается новым нажатием.
                     if event.physical_key == PhysicalKey::Code(KeyCode::Space)
-                        && !event.repeat
+                        && !event.repeat && !self.hud_state.options_visible
                     {
-                        if let Some(id) = self
-                            .world
-                            .as_ref()
-                            .and_then(possessed_creature)
-                        {
-                            if let Some(world) = &mut self.world {
-                                world.set_possessed_attack(id, true);
-                            }
-                        }
+                        self.possession_attack_input(true);
                     }
                     // `FullscreenMapState.onKeyEvent`: клавиша карты или Esc
                     // закрывает открытую карту, клавиша карты открывает
@@ -8532,6 +8791,19 @@ impl ApplicationHandler for App {
                                 self.open_pause_menu();
                             }
                         }
+                        PhysicalKey::Code(KeyCode::KeyG | KeyCode::KeyI)
+                            if !event.repeat && !self.widescreen && !self.hud_state.options_visible
+                                && !self.fullscreen_map.is_open()
+                                && self.world.as_ref().and_then(possessed_creature).is_none() =>
+                        {
+                            if event.physical_key == PhysicalKey::Code(KeyCode::KeyG) {
+                                self.hud_hidden = !self.hud_hidden;
+                                self.minimap_drag = false;
+                                self.hud_state.pointer.position = None;
+                            } else if !self.hud_hidden {
+                                self.hud_state.statistics_visible = !self.hud_state.statistics_visible;
+                            }
+                        }
                         // Порт PlayerCameraState.onAction: F1/F2/F3.
                         // При вселении и на свипе режимы не переключаются:
                         // камерой владеют `PossessionCameraState`/`Cinematic`.
@@ -8561,14 +8833,12 @@ impl ApplicationHandler for App {
                 } else {
                     self.pressed.remove(&event.physical_key);
                     if event.physical_key == PhysicalKey::Code(KeyCode::Space) {
-                        if let Some(id) = self
-                            .world
-                            .as_ref()
-                            .and_then(possessed_creature)
-                        {
-                            if let Some(world) = &mut self.world {
-                                world.set_possessed_attack(id, false);
-                            }
+                        self.possession_attack_input(false);
+                    } else if !self.hud_state.options_visible && !self.console.is_open()
+                        && self.world.as_ref().and_then(possessed_creature).is_some()
+                    {
+                        if let Some(action) = PossessionAction::from_key(event.physical_key) {
+                            self.possession_action = action;
                         }
                     }
                 }
@@ -8726,9 +8996,10 @@ impl ApplicationHandler for App {
                 }
                 // Nifty поглощает ПКМ над HUD (иконки Мастерской, сердца и
                 // зума, панель миникарты); иначе — мировое действие руки.
-                if !self.hud_right_click()
-                    && !self.hud_secondary_click()
-                    && !self.open_fullscreen_map_from_minimap()
+                if self.hud_hidden || self.world.as_ref().and_then(possessed_creature).is_some()
+                    || (!self.hud_right_click()
+                        && !self.hud_secondary_click()
+                        && !self.open_fullscreen_map_from_minimap())
                 {
                     self.right_mouse_button();
                 }
@@ -9245,8 +9516,8 @@ impl App {
     /// Максимум руки: `PlayerHandControl(maxQueueSize)`, где размер —
     /// `MiscType.MAX_NUMBER_OF_THINGS_IN_HAND` уровня.
     fn hand_max(&self) -> usize {
-        let level_var = self.world.as_ref().map_or(0, |world| {
-            world.level_variable(MiscType::MaxNumberOfThingsInHand.value())
+        let level_var = self.world.as_ref().and_then(|world| {
+            world.explicit_level_variable(MiscType::MaxNumberOfThingsInHand.value())
         });
         hand_max_from_level_var(level_var)
     }
@@ -9329,6 +9600,23 @@ impl App {
     }
 
     /// ЛКМ: порт `onLeftMouseButtonEvent`/`onLeftMouseButtonPressed`.
+    fn possession_attack_input(&mut self, pressed: bool) -> bool {
+        let Some(id) = self.world.as_ref().and_then(possessed_creature) else {
+            return false;
+        };
+        let action = if self.possession_target == Some(id) {
+            self.possession_action
+        } else {
+            PossessionAction::default()
+        };
+        if let Some(pressed) = action.melee_input(pressed) {
+            if let Some(world) = &mut self.world {
+                world.set_possessed_attack(id, pressed);
+            }
+        }
+        true
+    }
+
     fn hand_mouse_button(&mut self, state: ElementState) {
         // Отпускание ЛКМ после drag'а миникарты поглощается здесь
         // (`leftButtonDown = false` в Java), а не завершает выделение
@@ -9350,14 +9638,7 @@ impl App {
         }
         // Вселение: ЛКМ — атака (`PossessionInteractionState.useAttack`),
         // рука и HUD кликами не управляются.
-        if let Some(id) = self
-            .world
-            .as_ref()
-            .and_then(possessed_creature)
-        {
-            if let Some(world) = &mut self.world {
-                world.set_possessed_attack(id, state == ElementState::Pressed);
-            }
+        if self.possession_attack_input(state == ElementState::Pressed) {
             return;
         }
         // Режимы руки (`InteractionState.type`): заклинание творится кликом,
@@ -9399,12 +9680,12 @@ impl App {
         match state {
             ElementState::Pressed => {
                 // Оригинальный HUD рисуется поверх мира: сначала Nifty-клик.
-                if self.hud_click() {
+                if !self.hud_hidden && self.hud_click() {
                     return;
                 }
                 // Панель миникарты — тоже HUD: клик по ней двигает камеру,
                 // а не уходит в пикинг/выделение мира под панелью.
-                if self.minimap_jump_at_cursor() {
+                if !self.hud_hidden && self.minimap_jump_at_cursor() {
                     self.minimap_drag = true;
                     return;
                 }
@@ -9448,11 +9729,6 @@ impl App {
     /// ПКМ: сбросить верхний предмет из руки (`PlayerInteractionState:835-892`).
     /// Если рука пуста — шлепнуть наведённое существо (`isSlappable`).
     fn right_mouse_button(&mut self) {
-        // ПКМ по иконке сообщения убирает её (`onSecondaryRelease`
-        // `dismissMessage`), как у Java до мировых действий.
-        if self.dismiss_message_under_cursor() {
-            return;
-        }
         // Вселение: отпускание ПКМ завершает вселение
         // (`PossessionInteractionState.onMouseButtonEvent`, BUTTON_RIGHT).
         if let Some(id) = self
@@ -9463,6 +9739,11 @@ impl App {
             if let Some(world) = &mut self.world {
                 world.end_possession(id);
             }
+            self.cancel_tool_selection();
+            return;
+        }
+        // The normal HUD does not receive input from possession.
+        if !self.hud_hidden && self.dismiss_message_under_cursor() {
             return;
         }
         if self.cursor_on_gui() || self.to_world_point_at_cursor().is_none() {
@@ -9502,7 +9783,11 @@ impl App {
         // (включая неисследованный тайл) `interactiveControl` сброшен
         // (`:399-402`).
         if !self.taggable_at_pointer() {
-            match self.hovered_entity() {
+            let target = self.hovered_entity();
+            // A slappable object can be removed by the command: capture its
+            // model position and effect before mutating the world.
+            let slap_visual = target.and_then(|target| self.slap_visual(target));
+            match target {
                 Some(HoverTarget::Creature(id)) => {
                     if self
                         .world
@@ -9510,7 +9795,7 @@ impl App {
                         .is_some_and(|world| world.slap_creature_by(id, LOCAL_PLAYER))
                     {
                         // Одноразовая анимация Slap.png (15 кадров).
-                        self.reaction = Some((CursorKind::Slap, Instant::now()));
+                        self.finish_slap(slap_visual);
                         return;
                     }
                 }
@@ -9519,7 +9804,7 @@ impl App {
                     if self.world.as_mut().is_some_and(|world| {
                         world.slap_object(&kwd, id, LOCAL_PLAYER)
                     }) {
-                        self.reaction = Some((CursorKind::Slap, Instant::now()));
+                        self.finish_slap(slap_visual);
                         return;
                     }
                 }
@@ -9541,6 +9826,31 @@ impl App {
     }
 
     /// Сброс существа. Возвращает `false`, если мир его не принял.
+    fn slap_visual(&self, target: HoverTarget) -> Option<(u16, [f32; 3], u8)> {
+        let world = self.world.as_ref()?;
+        let (effect, position, owner) = match target {
+            HoverTarget::Creature(id) => {
+                let creature = world.creature(id)?;
+                let definition = self.kwd.creatures.as_ref()?.get(&creature.creature_id)?;
+                (definition.slap_effect_id, creature.position(), creature.owner_id)
+            }
+            HoverTarget::Object(id) => {
+                let object = world.object(id)?;
+                let definition = self.kwd.objects.as_ref()?.get(&object.object_id)?;
+                (definition.slap_effect_id, object.position, object.owner_id)
+            }
+            _ => return None,
+        };
+        (effect != 0).then_some((effect, position, owner))
+    }
+
+    fn finish_slap(&mut self, visual: Option<(u16, [f32; 3], u8)>) {
+        self.reaction = Some((CursorKind::Slap, Instant::now()));
+        if let (Some(world), Some((effect, position, owner))) = (self.world.as_ref(), visual) {
+            self.effects.spawn_in(world, effect, position, i16::from(owner), false);
+        }
+    }
+
     fn drop_hand_creature(&mut self, id: WorldCreatureId) -> bool {
         let Some(pick) = self.pointed_pick() else {
             return false;
@@ -9555,7 +9865,7 @@ impl App {
         let Some(world) = &mut self.world else {
             return false;
         };
-        if !world.drop_hand_creature_at_position_for_player(id, point, pick.position, LOCAL_PLAYER) {
+        if !world.drop_hand_creature_with_catalog(&self.kwd, id, point, pick.position, LOCAL_PLAYER) {
             return false;
         }
         log::debug!(
@@ -10069,6 +10379,7 @@ impl App {
         // A trigger controls the pose through its final frame, even when
         // update_trigger_camera consumes the animation in this tick.
         let scripted = self.trigger_camera.is_some() || self.widescreen;
+        update_script_camera_controls(&mut self.script_camera_controls, &mut self.camera, dt);
         self.update_trigger_camera(dt);
         self.update_flash_buttons(dt);
         if !paused && self.static_scene.flashes == Some(true) {
@@ -10493,6 +10804,7 @@ impl App {
                 )
         });
         let hand_position = hand_position.map(|[x, y]| [x as f32, y as f32]);
+        self.update_held_creature_voice(hand_position.is_some());
         let hand_overlay = self.held_item_overlay(hand_position);
         let hand_icons = hand_position.zip(self.world.as_ref()).map_or_else(Vec::new, |(cursor, world)| {
             hand_view::queue_icon_commands(cursor, self.hand.items.iter().map(|item| {
@@ -10508,6 +10820,8 @@ impl App {
         // заимствования `cursors` ниже.
         let mut ui_hud = if self.fullscreen_map.is_open() {
             Some(self.fullscreen_map_commands())
+        } else if self.possession_view.is_some() {
+            Some(self.possession_hud_commands().unwrap_or_default())
         } else {
             self.hud_commands()
         };
@@ -10588,6 +10902,31 @@ impl App {
             }
         }
         if let Some(profile) = &mut self.profile { profile.finish(stamp); }
+    }
+
+    fn update_held_creature_voice(&mut self, visible: bool) {
+        self.hand_voice_deadlines.retain(|id, _| self.hand.items.iter().any(|item| {
+            matches!(item, HandItem::Creature(held) if held == id)
+        }));
+        if !visible {
+            return;
+        }
+        let Some(HandItem::Creature(id)) = self.hand.top() else { return };
+        let Some(creature) = self.world.as_ref().and_then(|world| world.creature(*id)) else { return };
+        let Some(definition) = self.kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id)) else { return };
+        if definition.animation(ok_assets::kwd::creatures::animation_type::IN_HAND).is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let deadline = self.hand_voice_deadlines.entry(*id).or_insert(now);
+        if now >= *deadline {
+            *deadline = now + std::time::Duration::from_secs(8);
+            if let Some(audio) = &self.audio {
+                if !definition.sound_category.is_empty() {
+                    audio.play(&definition.sound_category, 0xC9, None);
+                }
+            }
+        }
     }
 
     fn held_item_overlay(&mut self, cursor: Option<[f32; 2]>) -> Option<HandOverlay> {
@@ -10950,7 +11289,8 @@ pub fn run(
     let effects = EffectSystem::new(EffectCatalog::from_kwd(&kwd));
     // Настройки пользователя из `~/.OpenKeeper/openkeeper.properties`:
     // в Java `Settings` читается в каждом обработчике ввода и при звуке.
-    let settings = crate::menu::MenuSettings::load(&crate::menu::load_progress());
+    let progress = crate::menu::load_progress();
+    let settings = crate::menu::MenuSettings::load(&progress);
     let mut app = App {
         kwd,
         dk2_root,
@@ -11026,6 +11366,7 @@ pub fn run(
         end_game: None,
         game_sounds: GameSoundPlayer::default(),
         trigger_camera: None,
+        script_camera_controls: Vec::new(),
         widescreen: false,
         flashing_buttons: HashMap::new(),
         flash_blink_time: 0.0,
@@ -11033,6 +11374,14 @@ pub fn run(
         message_blink_started_ms: 0,
         possession_view: None,
         possession_target: None,
+        possession_action: PossessionAction::default(),
+        possession_keys: [
+            ("CameraUp", KeyCode::KeyW), ("CameraDown", KeyCode::KeyS),
+            ("CameraLeft", KeyCode::KeyA), ("CameraRight", KeyCode::KeyD),
+            ("PossessedRun", KeyCode::ShiftLeft), ("PossessedCreep", KeyCode::ControlLeft),
+        ].map(|(property, fallback)| configured_key(&progress, property, fallback)),
+        hud_hidden: false,
+        hand_voice_deadlines: HashMap::new(),
         possession_last_position: [0.0, 0.0],
         level_texts: LevelTexts::default(),
         mentor_texts: LevelTexts::default(),
@@ -11079,6 +11428,84 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn active_light_only_effect_illuminates_during_its_lifetime() {
+        use ok_assets::kwd::catalog2::Effect;
+        let mut catalog = EffectCatalog::new();
+        let mut effect = Effect { effect_id: 10, min_hp: 20, max_hp: 20, ..Effect::default() };
+        effect.light.color.red = 255;
+        effect.light.radius = 2.0;
+        catalog.insert_effect(effect);
+        let mut effects = EffectSystem::new(catalog);
+        let mut state = LightState::default();
+        effects.spawn(10, [1.0, 2.0, 3.0], 3, false).unwrap();
+        let active = collect_effect_lights(&effects, &mut state);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(active[0].color[0], 1.0);
+        effects.update(1.01);
+        assert!(collect_effect_lights(&effects, &mut state).is_empty());
+        assert!(state.effects.is_empty());
+    }
+
+    #[test]
+    fn effect_art_frame_phase_wraps_or_stays_on_last_frame() {
+        assert_eq!(effect_animation_frame(4, 0.0, 0, true), 0);
+        assert_eq!(effect_animation_frame(4, 0.10, 0, true), 2);
+        assert_eq!(effect_animation_frame(4, 0.20, 0, true), 0);
+        assert_eq!(effect_animation_frame(4, 0.20, 0, false), 3);
+    }
+
+    #[test]
+    fn flat_particle_stays_in_world_plane_and_takes_precedence() {
+        let billboard = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let flat = particle_axes(billboard, true, true, [0.0, 1.0, 0.0], 0.4);
+        assert_eq!((flat.0[1], flat.1[1]), (0.0, 0.0));
+        let oriented = particle_axes(billboard, false, true, [2.0, 0.0, 0.0], 0.4);
+        assert_eq!(oriented.1, [1.0, 0.0, 0.0]);
+        let still = particle_axes(billboard, false, true, [0.0; 3], 0.0);
+        assert_eq!(still, billboard);
+    }
+
+    #[test]
+    fn possession_keeps_absolute_roll_and_uses_short_frustum() {
+        let mut camera = PlayerCamera::new(CameraPreset::default(), [30.0, 30.0]);
+        assert_eq!(camera.clip_planes(), (0.1, 100.0));
+        let (_, level_up, _) = possession_axes(0.4, 0.2);
+        apply_possession_orientation(&mut camera, 0.4, 0.2, 0.1);
+        let rolled_up = camera.up;
+        assert_ne!(rolled_up, level_up);
+        apply_possession_orientation(&mut camera, 0.4, 0.2, 0.1);
+        assert_eq!(camera.up, rolled_up);
+        assert_eq!(camera.clip_planes(), (0.01, 15.0));
+        assert!((camera.fov().to_degrees() - 45.0).abs() < 1e-5);
+        camera.initialize();
+        assert_eq!(camera.clip_planes(), (0.1, 100.0));
+    }
+
+    #[test]
+    fn projectile_model_visibility_uses_authoritative_tile() {
+        use ok_assets::kwd::{BridgeTerrainType, GameMap, LevelInfo, Tile};
+        let kwd = KwdFile {
+            level: Some(LevelInfo::default()),
+            map: Some(GameMap { width: 3, height: 3, tiles: vec![Tile {
+                terrain_id: 1, player_id: 2, bridge: BridgeTerrainType::None, unknown: 0,
+            }; 9] }),
+            terrain_tiles: Some([(1, ok_assets::kwd::terrain::Terrain {
+                terrain_id: 1, ..Default::default()
+            })].into_iter().collect()),
+            ..KwdFile::default()
+        };
+        let mut world = ok_game::World::new(&kwd, &[LOCAL_PLAYER]).unwrap();
+        assert!(shot_visible(&world, [1.0, 10.0, 1.0]));
+        assert!(!shot_visible(&world, [-1.0, 10.0, 1.0]));
+        world.enable_fog_of_war(&kwd, LOCAL_PLAYER);
+        assert!(!shot_visible(&world, [1.0, 10.0, 1.0]));
+        world.fog_of_war_mut().unwrap().reveal_script_tiles(&[(1, 1)], true);
+        assert!(shot_visible(&world, [1.0, 10.0, 1.0]));
+        assert!(!shot_visible(&world, [1.5, 10.0, 1.0]));
+    }
+
     #[test]
     fn static_scene_moves_vertex_allocation_into_live_frame_without_cloning() {
         let mut stamp = StaticSceneStamp::default();
@@ -11132,6 +11559,34 @@ mod tests {
         assert_eq!(camera.dir, restored.dir);
         assert_eq!(camera.fov(), restored.fov());
         assert!(!skip_trigger_cinematic(&mut active, &mut camera, &mut widescreen));
+    }
+
+    #[test]
+    fn scripted_pan_and_rotate_run_together_at_java_speed() {
+        let mut camera = PlayerCamera::new(CameraPreset::default(), [61.0, 61.0]);
+        camera.set_look_at([30., 30.]);
+        let from = camera.look_at_point();
+        let yaw = camera.current_yaw();
+        let to = [35., 35.];
+        let mut controls = vec![
+            ScriptCameraControl::Pan { from, to, tick: 0.0 },
+            ScriptCameraControl::Rotate { radians_per_second: 90_f32.to_radians(), remaining: 2.0 },
+        ];
+
+        // Java initializes a pan at t=0 and integrates rotation as angle * dt.
+        update_script_camera_controls(&mut controls, &mut camera, 0.25);
+        assert!((camera.look_at_point()[0] - from[0]).abs() < 0.001);
+        update_script_camera_controls(&mut controls, &mut camera, 0.25);
+        let x = camera.look_at_point()[0];
+        assert!(x > from[0] && x < to[0], "pan must move smoothly");
+        for _ in 0..6 {
+            update_script_camera_controls(&mut controls, &mut camera, 0.25);
+        }
+        let delta = (camera.current_yaw() - yaw).cos();
+        assert!((delta + 1.0).abs() < 0.001, "90°/s over 2s must rotate 180°");
+        assert!(camera.look_at_point()[0] > from[0] + 1.0, "rotation did not replace the pan");
+        update_script_camera_controls(&mut controls, &mut camera, 0.25);
+        assert!(controls.is_empty());
     }
 
     #[test]
@@ -11646,6 +12101,24 @@ mod tests {
     }
 
     #[test]
+    fn possession_hotkeys_change_attack_mode_and_never_swallow_release() {
+        use PossessionAction::*;
+        let keys = [
+            (KeyCode::Digit1, Melee), (KeyCode::Digit2, Spell1),
+            (KeyCode::Digit3, Spell2), (KeyCode::Digit4, Spell3),
+            (KeyCode::Digit5, Ability1), (KeyCode::Digit6, Ability2),
+            (KeyCode::Digit7, Group),
+        ];
+        for (key, action) in keys {
+            assert_eq!(PossessionAction::from_key(PhysicalKey::Code(key)), Some(action));
+            assert_eq!(action.melee_input(true), (action == Melee).then_some(true));
+            assert_eq!(action.melee_input(false), Some(false));
+        }
+        assert_eq!(PossessionAction::from_key(PhysicalKey::Code(KeyCode::Digit8)), None);
+        assert_eq!(PossessionAction::default(), Melee);
+    }
+
+    #[test]
     fn hand_is_a_lifo_stack_limited_by_max() {
         // `PlayerHandControl`: push кладёт наверх, pop снимает верх.
         let mut hand: HandStack<u32> = HandStack::default();
@@ -11675,11 +12148,23 @@ mod tests {
     }
 
     #[test]
+    fn possession_keys_use_lwjgl_profile_values() {
+        let mut progress = crate::campaign::CampaignProgress::new("unused.properties");
+        progress.set("CameraUp", "200".to_string());
+        progress.set("PossessedRun", "54".to_string());
+        progress.set("PossessedCreep", "garbage".to_string());
+        assert_eq!(configured_key(&progress, "CameraUp", KeyCode::KeyW), KeyCode::ArrowUp);
+        assert_eq!(configured_key(&progress, "PossessedRun", KeyCode::ShiftLeft), KeyCode::ShiftRight);
+        assert_eq!(configured_key(&progress, "PossessedCreep", KeyCode::ControlLeft), KeyCode::ControlLeft);
+    }
+
+    #[test]
     fn hand_max_falls_back_to_java_default() {
         // `Variable.MAX_NUMBER_OF_THINGS_IN_HAND` // value=64.
-        assert_eq!(hand_max_from_level_var(0), 64);
-        assert_eq!(hand_max_from_level_var(-3), 64);
-        assert_eq!(hand_max_from_level_var(7), 7);
+        assert_eq!(hand_max_from_level_var(None), 64);
+        assert_eq!(hand_max_from_level_var(Some(0)), 0);
+        assert_eq!(hand_max_from_level_var(Some(-3)), 64);
+        assert_eq!(hand_max_from_level_var(Some(7)), 7);
     }
 
     #[test]

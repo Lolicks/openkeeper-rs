@@ -214,7 +214,11 @@ impl World {
             // Без сознания и мёртвые не устают. Пауза — только на настоящем
             // падении (`CreatureFall` с высотой): приземлившееся существо
             // в `fall_recovery` такт сна не пропускает.
-            if creature.condition != super::CreatureCondition::Mobile || creature.fall.is_some() {
+            if creature.condition != super::CreatureCondition::Mobile
+                || creature.fall.is_some()
+                || creature.hand_carried
+                || creature.removed
+            {
                 continue;
             }
             let Some(sleep) = creature.sleep.as_mut() else { continue };
@@ -911,6 +915,25 @@ mod tests {
         let sleep = world.creatures[id.0].sleep.unwrap();
         assert_eq!(sleep.sleep_need, 10 * 30);
         assert_eq!(sleep.last_sleep_time, 150.0);
+    }
+
+    #[test]
+    fn carried_creature_does_not_accrue_sleep_fatigue() {
+        let (kwd, mut world) = fixture();
+        let creature = &mut world.creatures[0];
+        let sleep = creature.sleep.as_mut().unwrap();
+        sleep.last_sleep_time = 0.0;
+        sleep.sleep_need = 0;
+        creature.hand_carried = true;
+
+        world.tick_sleep(&kwd, 4000.0);
+        assert_eq!(world.creatures[0].sleep.unwrap().last_sleep_time, 0.0);
+        assert_eq!(world.creatures[0].sleep.unwrap().sleep_need, 0);
+        assert_eq!(world.creatures[0].damage, None);
+
+        world.creatures[0].hand_carried = false;
+        world.tick_sleep(&kwd, 4000.0);
+        assert_eq!(world.creatures[0].sleep.unwrap().sleep_need, 10 * 30);
     }
 
     #[test]

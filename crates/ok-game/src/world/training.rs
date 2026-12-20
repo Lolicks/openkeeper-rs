@@ -14,10 +14,8 @@
 //! Настенные цели (`TaskManager.getTrainingSpot`/`getShootingTile`, задача
 //! `Train` с `wallTarget`): готовое дальнобойное заклинание с вероятностью
 //! 1/2 выбирает настенную мишень вместо манекена, боец без заклинания —
-//! только если манекенов нет. Выстрел по мишени — минимальный: откат
-//! мишени и перезарядка заклинания (`castTrainingShot` без снаряда, см.
-//! `cast_training_shot_minimal`). Не перенесена ветка TRAIN в любимых
-//! работах (выбирается только RESEARCH).
+//! только если манекенов нет. Настенная мишень требует прямой видимости;
+//! выстрел идёт через тот же мгновенный обработчик, что в Java.
 
 use std::collections::BTreeMap;
 
@@ -236,7 +234,7 @@ mod tests {
     /// первой) получает задачу на настенную цель и кастует в неё: откат
     /// мишени срабатывает в первый такт исполнения.
     #[test]
-    fn ranged_trainee_picks_wall_target_and_recoils_it() {
+    fn ranged_trainee_picks_wall_target_without_artificial_recoil() {
         use ok_assets::kwd::catalog2::{creature_spell_flag, CreatureSpell as CatalogSpell};
 
         use super::super::WorldObject;
@@ -250,11 +248,18 @@ mod tests {
                     creature_spell_id: 1,
                     flags: creature_spell_flag::IS_ATTACKING,
                     recharge_time: 2.0,
+                    shot_type_id: 1,
                     ..CatalogSpell::default()
                 },
             )]
             .into(),
         );
+        kwd.shots = Some([(1, ok_assets::kwd::catalog2::Shot {
+            shot_id: 1,
+            speed: 1.0,
+            collide_type: ok_assets::kwd::catalog2::ShotCollideType::AllCreatures.value(),
+            ..ok_assets::kwd::catalog2::Shot::default()
+        })].into());
         kwd.rooms_by_terrain_id
             .as_mut()
             .expect("rooms")
@@ -314,7 +319,31 @@ mod tests {
         world.creatures[id.0].ai_state = Some(AiState::Work);
         world.tick_researcher(&kwd, id, 0.5, 1.0 / 30.0, &mut rng);
         assert!(world.creatures[id.0].training_started);
-        assert_eq!(world.object(wall).expect("wall").additional_mesh, Some(0));
+        assert_eq!(world.object(wall).expect("wall").additional_mesh, None);
+        assert_eq!(world.creatures[id.0].spellbook[0].recharge_until, 3.0);
+        assert!(world.shots.is_empty());
+    }
+
+    #[test]
+    fn ranged_training_rejects_nearest_tile_behind_solid_terrain() {
+        let (mut kwd, mut world, _) = fixture();
+        let room = world.tile(1, 2).unwrap().room_id.unwrap();
+        world.rooms[room as usize].coordinates = vec![(1, 2), (3, 2)];
+        kwd.rooms_by_terrain_id.as_mut().unwrap().get_mut(&7).unwrap().objects = [0; 8];
+        kwd.terrain_tiles.as_mut().unwrap().insert(99, Terrain {
+            terrain_id: 99, flags: terrain_flag::SOLID, ..Terrain::default()
+        });
+        let wall_target = world.push_object(crate::world::WorldObject {
+            object_id: 31, owner_id: 0, position: [4.0, 0.0, 2.0], rotation: 0.0,
+            additional_mesh: None, library_item: None, loose_gold: None, loose_gold_max: None,
+            health: None, damage: 0, regeneration: 0, regeneration_time: None, decay: None,
+        });
+        assert_eq!(world.training_shooting_tile(&kwd, room, (1, 2), wall_target), Some((1, 2)));
+
+        world.tile_mut(2, 2).unwrap().terrain_id = 99;
+        assert_eq!(world.training_shooting_tile(&kwd, room, (1, 2), wall_target), Some((3, 2)));
+        world.rooms[room as usize].coordinates.pop();
+        assert_eq!(world.training_shooting_tile(&kwd, room, (1, 2), wall_target), None);
     }
 
     /// H3: точка делится, пока комната не полна задачами и начавшими;
@@ -517,16 +546,17 @@ impl World {
             .map(|(id, _)| id)
     }
 
-    /// `TaskManager.getShootingTile`: ближайший к существу тайл комнаты
-    /// без мебели, доступный с него. Проверка прямой видимости
-    /// (`hasLineOfSight` — приватный помощник `combat.rs`) не перенесена.
+    /// TaskManager.getShootingTile: first rule out candidates that cannot
+    /// actually see the chosen target.
     fn training_shooting_tile(
         &self,
         kwd: &KwdFile,
         room_index: u32,
         start: Point,
+        wall_target: WorldObjectId,
     ) -> Option<Point> {
         let room = self.rooms.get(room_index as usize)?;
+        let target = self.object(wall_target)?.position;
         let (floor, wall, _) = self.training_spots(kwd, room_index);
         let mut furniture: Vec<Point> = floor;
         furniture.extend(wall);
@@ -534,7 +564,9 @@ impl World {
             .iter()
             .copied()
             .filter(|tile| {
-                !furniture.contains(tile) && room_accessible(self, kwd, None, *tile, room_index)
+                !furniture.contains(tile)
+                    && room_accessible(self, kwd, None, *tile, room_index)
+                    && self.has_line_of_sight(kwd, center(*tile), [target[0], target[2]])
             })
             .min_by_key(|&tile| manhattan(start, tile))
     }
@@ -633,7 +665,7 @@ impl World {
                 let Some(wall_target) = self.wall_furniture_at(kwd, index, chosen) else {
                     continue;
                 };
-                let Some(shooting) = self.training_shooting_tile(kwd, index, start) else {
+                let Some(shooting) = self.training_shooting_tile(kwd, index, start, wall_target) else {
                     continue;
                 };
                 if pathfinder.is_reachable(start, chosen) {
@@ -739,7 +771,7 @@ impl World {
             self.creatures[id.0].training_started = true;
             // `Train.executeTask` с настенной мишенью: каст при готовности.
             if let Some(wall_target) = task.wall_target {
-                self.cast_training_shot_minimal(kwd, id, wall_target, time);
+                self.cast_training_shot(kwd, id, wall_target, time);
             }
             if task.elapsed - task.last_step >= 1.0 {
                 task.last_step += 1.0;
@@ -764,12 +796,9 @@ impl World {
         }
     }
 
-    /// Минимальный `CreatureController.castTrainingShot`: первое готовое
-    /// атакующее заклинание уходит в перезарядку (`recharge/0.8`), мишень
-    /// получает откат. Снаряд не создаётся: выстрел существа в порте
-    /// целится только в существо (`creature_cast_attack_spell`), урона
-    /// настенной мебели выстрелы тренировки не наносят.
-    fn cast_training_shot_minimal(
+    /// Java's training cast uses createShot, not fireShot. Attacking
+    /// projectiles are rejected by that handler; there is no forced recoil.
+    fn cast_training_shot(
         &mut self,
         kwd: &KwdFile,
         id: WorldCreatureId,
@@ -788,13 +817,16 @@ impl World {
             return;
         };
         let spell_id = self.creatures[id.0].spellbook[slot_index].spell_id;
-        let recharge = kwd
-            .creature_spells
-            .as_ref()
-            .and_then(|spells| spells.get(&spell_id))
-            .map_or(0.0, |def| f64::from(def.recharge_time));
-        self.creatures[id.0].spellbook[slot_index].recharge_until = time + recharge / 0.8;
-        self.trigger_dummy_recoil(kwd, wall_target, time);
+        let Some(spell) = kwd.creature_spells.as_ref().and_then(|spells| spells.get(&spell_id))
+        else { return };
+        let creature = &mut self.creatures[id.0];
+        creature.spellbook[slot_index].recharge_until = time + f64::from(spell.recharge_time) / 0.8;
+        let owner = creature.owner_id;
+        let position = creature.position();
+        self.create_training_shot_on_object(
+            kwd, spell.shot_type_id, spell.shot_data1 as i32, spell.shot_data2 as i32,
+            owner, position, id, wall_target,
+        );
     }
 
     /// Откат объекта (`TrainingDummySystem.hitDummy`): только если у

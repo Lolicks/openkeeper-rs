@@ -2075,7 +2075,10 @@ impl World {
                 let at_target = creature.stopped_or_at_walk_end()
                     && distance_squared(creature.pose.position, center(spot)) < 0.5;
                 if at_target {
-                    // Тело положено: `tick_graveyard` увидит его на тайле.
+                    // The death position is not enough to count as storage.
+                    if let Some(room) = spot_room {
+                        self.store_graveyard_corpse(kwd, corpse, room, spot);
+                    }
                     self.creatures[corpse.0].hauled_by = None;
                     return true;
                 }

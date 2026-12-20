@@ -369,7 +369,7 @@ impl World {
                 .terrain(kwd, &tile)
                 .map(|terrain| terrain.destroyed_type_terrain_id);
             if let Some(destroyed) = destroyed {
-                self.change_terrain(kwd, point.0, point.1, destroyed);
+                self.remove_land_room_terrain(kwd, point, destroyed);
             }
         } else {
             self.remove_bridge(kwd, point);
@@ -382,9 +382,18 @@ impl World {
         }
     }
 
-    /// Порт `GameWorldController.removeBridge` (Java GameWorldController.java:
-    /// 827-833): мост отдаётся воде или лаве под ним, мана тайла становится
-    /// маной жидкости. `pub(super)` — ветка моста при продаже в `treasury.rs`.
+    /// Selling or destroying a land room uses MapTileController.setTerrainId,
+    /// not alterTerrain: keep the cell's current resources, owner and health.
+    pub(super) fn remove_land_room_terrain(&mut self, kwd: &KwdFile, point: (u16, u16), terrain: u8) {
+        if let Some(tile) = self.tile_mut(point.0, point.1) {
+            let old = tile.terrain_id;
+            tile.set_terrain_id(terrain);
+            self.refresh_adjacent_room_wall_sections(kwd, point, old, terrain);
+        }
+    }
+
+    /// Порт `GameWorldController.removeBridge`: мост отдаётся воде или лаве.
+    /// Мана тайла становится маной жидкости.
     pub(super) fn remove_bridge(&mut self, kwd: &KwdFile, (x, y): (u16, u16)) {
         let Some(tile) = self.tile(x, y).cloned() else {
             return;

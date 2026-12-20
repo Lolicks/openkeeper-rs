@@ -114,6 +114,9 @@ impl World {
             GameEvent::new(GameEventType::Slapped).about_object(id, object_id, position),
         );
 
+        if self.slap_banner_object(kwd, id) {
+            return true;
+        }
         if self.is_level_indicator_object(kwd, object_id) {
             self.turn_level_indicator(kwd, id, -1);
         }

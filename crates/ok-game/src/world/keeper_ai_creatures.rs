@@ -6,10 +6,8 @@
 //! место исследователю, кладёт руку, поднимает праздных на работу,
 //! шлёпает праздных и решает судьбу пленников.
 //!
-//! Рука в порту — без стека (`hand_carried`): «верх» руки — последнее
-//! поднятое по порядку списка существ; «полна» — уже несёт хоть
-//! кого-то. Жертва в бассейне Храма пока не работает (нет
-//! `SacrificeController` в порту).
+//! Стек руки ИИ хранит поднятых существ в порядке подбора.
+
 
 use ok_assets::kwd::catalog::Ai;
 use ok_assets::kwd::creatures::job_type;
@@ -164,6 +162,9 @@ impl World {
         let creature_tile = position_tile(creature_position);
         match reason {
             REASON_NO_FOOD => {
+                if self.ai_hand_full(player_id) {
+                    return;
+                }
                 let Some(hatchery) = self.ai_room_index(player_id, ROOM_HATCHERY) else {
                     return;
                 };
@@ -220,7 +221,7 @@ impl World {
                 }
             }
             _ => {
-                if self.ai_room_index(player_id, ROOM_TREASURY).is_none() {
+                if self.ai_hand_full(player_id) || self.ai_room_index(player_id, ROOM_TREASURY).is_none() {
                     return;
                 }
                 let pay = self.creatures[id.0].pay;
@@ -445,18 +446,43 @@ impl World {
         first + (portals - 1) * additional
     }
 
+    fn ai_holding(&self, player_id: u8) -> impl DoubleEndedIterator<Item = WorldCreatureId> + '_ {
+        self.ai_creature_hands.get(&player_id).into_iter().flatten().copied()
+            .filter(move |id| self.creature(*id).is_some_and(|creature| {
+                creature.hand_carried && creature.control_id == player_id && !creature.removed
+            }))
+    }
+
     fn ai_hand_held(&self, player_id: u8) -> Option<WorldCreatureId> {
-        // «Верх» руки в порту без стека: последнее поднятое существо.
-        self.creatures
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, c)| c.hand_carried && c.control_id == player_id && !c.removed)
-            .map(|(index, _)| WorldCreatureId(index))
+        self.ai_holding(player_id).next_back()
     }
 
     fn ai_hand_full(&self, player_id: u8) -> bool {
-        self.ai_hand_held(player_id).is_some()
+        // Match the human hand's fallback when a synthetic level omits the setting.
+        let capacity = self.level_variables.get(&MiscType::MaxNumberOfThingsInHand.value())
+            .map_or(64, |&size| size.max(0) as usize);
+        self.ai_holding(player_id).count() >= capacity
+    }
+
+    pub(super) fn ai_take_creature(&mut self, player_id: u8, id: WorldCreatureId) -> bool {
+        if self.ai_hand_full(player_id) || self.take_hand_creature_by_id(player_id, id).is_none() {
+            return false;
+        }
+        let hand = self.ai_creature_hands.entry(player_id).or_default();
+        hand.retain(|candidate| *candidate != id && self.creatures.get(candidate.0)
+            .is_some_and(|creature| creature.hand_carried && creature.control_id == player_id && !creature.removed));
+        hand.push(id);
+        true
+    }
+
+    pub(super) fn ai_drop_held_creature(&mut self, player_id: u8, id: WorldCreatureId, tile: Point) -> bool {
+        if !self.drop_hand_creature_at_for_player(id, tile, player_id) {
+            return false;
+        }
+        if let Some(hand) = self.ai_creature_hands.get_mut(&player_id) {
+            hand.retain(|candidate| *candidate != id);
+        }
+        true
     }
 
     /// `KeeperAiCreatures.emptyHand`.
@@ -484,13 +510,13 @@ impl World {
             }
         }
         let Some(tile) = tile else { return false };
-        if self.drop_hand_creature_at_for_player(held, tile, player_id) {
+        if self.ai_drop_held_creature(player_id, held, tile) {
             return true;
         }
         if let Some(fallback) = self.ai_nearest_own_open_tile(kwd, player_id, tile, FALLBACK_DROP_TILES)
         {
             if fallback != tile {
-                return self.drop_hand_creature_at_for_player(held, fallback, player_id);
+                return self.ai_drop_held_creature(player_id, held, fallback);
             }
         }
         false
@@ -551,10 +577,7 @@ impl World {
                 if !self.ai_job_wanted(kwd, player_id, ai, job, creature_level) {
                     continue;
                 }
-                let Some(tile) = position_tile(self.creatures[id.0].pose.position) else {
-                    continue;
-                };
-                if self.take_hand_creature_at(tile, player_id) == Some(id) {
+                if self.ai_take_creature(player_id, id) {
                     actions -= 1;
                     break;
                 }

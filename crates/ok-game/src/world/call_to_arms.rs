@@ -8,7 +8,7 @@
 //! существо получает `call_to_arms` и состояние `AiState::CallToArms`.
 //!
 //! Перенесено:
-//! - заклинание Призыва к оружию по id 3, проверки каста — общие
+//! - заклинание по эффекту CREATE_OBJECT для знамени, проверки каста — общие
 //!   (`check_keeper_spell_cast` в `spells.rs`);
 //! - подъём/замена знамени, время до содержания
 //!   (`mana_cost / mana_drain`), время взмаха по кадрам/фпс ресурса;
@@ -27,19 +27,17 @@
 //! `WorldMana` (в Rust нет отдельной ECS-сущности `KeeperSpellCast`), поэтому
 //! запись живёт столько же, сколько контроллер маны.
 //!
-//! Не перенесено: удержание знамени в руке хранителя (в Rust нет руки),
-//! выбор доступного тайла комнаты под знаменем (используется сам тайл),
-//! анимационные состояния `ObjectViewState` и событие `CALL_TO_ARMS`
-//! (`CALL_TO_ARMS_UNREACHABLE` публикуется из `call_to_arms_update`).
+//! Представление и рука используют обычный WorldObject, а отдельная запись
+//! хранит только правила призыва, удержание и фазу анимации.
 
 use ok_assets::kwd::art::{ArtResource, ArtResourceData};
-use ok_assets::kwd::catalog2::KeeperSpell;
+use ok_assets::kwd::catalog2::{KeeperSpell, ShotProcessType};
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
 use super::combat::java_distance;
 use super::pay::misc_value;
-use super::{AiState, CreatureCondition, GameEvent, GameEventType, World, WorldCreatureId};
+use super::{AiState, CreatureCondition, GameEvent, GameEventType, World, WorldCreatureId, WorldObject, WorldObjectId};
 use crate::navigation::{room_accessible, JavaRandom, PathFinder, Point};
 
 /// `ObjectsController.OBJECT_CALL_TO_ARMS_ID`.
@@ -54,6 +52,7 @@ const BUSY_STATES: &[AiState] = &[
     AiState::MeleeAttack,
     AiState::Flee,
     AiState::CastSpell,
+    AiState::Stunned,
 ];
 
 /// Идентификатор знамени. Индексы стабильны, удалённое знамя остаётся
@@ -88,6 +87,14 @@ impl WorldBanner {
     }
 }
 
+/// Links a stable map/hand object to the simulation. Missing Position while
+/// held is represented by an empty object slot, not removal of this link.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BannerObject {
+    banner: WorldBannerId,
+    phase_start: f64,
+}
+
 impl World {
     /// Все знамёна, включая опускающиеся.
     pub fn banners(&self) -> impl Iterator<Item = (WorldBannerId, &WorldBanner)> {
@@ -101,19 +108,20 @@ impl World {
         self.banners.get(id.0)?.as_ref()
     }
 
-    /// Заклинание Призыва к оружию — хранительское заклинание с id 3
-    /// (`SPELL_CALL_TO_ARMS` у ИИ хранителей; в данных уровня это то же
-    /// заклинание, чей выстрел создаёт объект знамени).
+    /// Java finds the spell by its catalogue effect rather than by an id.
     pub fn call_to_arms_spell(kwd: &KwdFile) -> Option<&KeeperSpell> {
-        kwd.keeper_spells.as_ref()?.get(&3)
+        kwd.keeper_spells.as_ref()?.values().find(|spell| {
+            Self::is_call_to_arms_shot(kwd, spell.shot_type_id, spell.shot_data1)
+        })
     }
 
-    /// Сотворение Призыва к оружию: проверка доступности заклинания, правил
-    /// сотворения и заряда, оплата, замена прежнего знамени и создание нового.
-    ///
-    /// Java делает проверки в `GameWorldController.castKeeperSpell`, а само
-    /// знамя создаёт `PlayerSpellControl`; здесь обе части сведены в один
-    /// метод, чтобы вызывающий код не мог создать знамя без оплаты.
+    pub(super) fn is_call_to_arms_shot(kwd: &KwdFile, shot: u8, data1: i32) -> bool {
+        data1 == i32::from(OBJECT_CALL_TO_ARMS_ID)
+            && kwd.shots.as_ref().and_then(|shots| shots.get(&shot))
+                .and_then(|shot| shot.parsed_process_type()) == Some(ShotProcessType::CreateObject)
+    }
+
+    /// Keep the public tile-based casting entry point on the normal spell path.
     pub fn cast_call_to_arms(
         &mut self,
         kwd: &KwdFile,
@@ -122,41 +130,43 @@ impl World {
         now: f64,
     ) -> Option<WorldBannerId> {
         let spell = Self::call_to_arms_spell(kwd)?;
-        let spell_id = i16::from(spell.keeper_spell_id);
+        self.cast_keeper_spell(kwd, owner_id, i16::from(spell.keeper_spell_id), position,
+            super::spells::KeeperSpellTarget::NONE, now)?.banner_id()
+    }
 
-        // Общая проверка `castKeeperSpell` для заклинания id 3: открыто,
-        // мана (`KeeperSpellCost` без дополнительного зажима), правила
-        // каста/цели и перезарядка — одним путём со всеми заклинаниями.
-        let check = self.check_keeper_spell_cast(
-            kwd,
-            owner_id,
-            spell_id,
-            position,
-            super::spells::KeeperSpellTarget::NONE,
-            now,
-        ).ok()?;
-        let cost = check.mana_cost;
-
-        // `PlayerManaControl.addMana(-manaCost)`.
-        self.add_keeper_mana(owner_id, -cost);
-        // `entityData.setComponent(lastCast, new KeeperSpellCast(...))`.
-        self.mana.record_spell_cast(owner_id, spell_id, now);
-        self.spell_casts.insert((owner_id, spell_id), now);
-
+    /// ObjectsController + CallToArmsSystem.raise, after the cast was paid.
+    pub(super) fn raise_call_to_arms(
+        &mut self,
+        kwd: &KwdFile,
+        owner_id: u8,
+        origin: [f32; 2],
+        now: f64,
+    ) -> Option<WorldBannerId> {
+        let position = crate::movement::position_tile(origin)?;
+        let initial_upkeep_delay = Self::call_to_arms_spell(kwd).map_or(0, |spell| {
+            let drain = i32::from(spell.mana_drain);
+            if drain > 0 { i32::from(spell.mana_cost) / drain } else { 0 }
+        });
         // Старое знамя того же хранителя опускается, а время содержания
         // нового не сдвигается: перемещение знамени не покупает время.
         let old = self.banners.iter().enumerate().find_map(|(index, banner)| {
             let banner = banner.as_ref()?;
             (banner.owner_id == owner_id && banner.is_up()).then_some(index)
         });
+        if let Some(index) = old {
+            let id = WorldBannerId(index);
+            if self.call_to_arms_object(id).is_some_and(|object| self.object(object).is_none()) {
+                // Casting while the old banner is held pays for the spell but
+                // discards the new object, just as Java raise().
+                return Some(id);
+            }
+        }
         let upkeep_time = if let Some(index) = old {
             let old_banner = self.banners[index].expect("banner exists");
             self.take_down(kwd, index, now, 2);
             old_banner.upkeep_time
-        } else if spell.mana_drain > 0 {
-            now + f64::from(cost / i32::from(spell.mana_drain))
         } else {
-            now
+            now + f64::from(initial_upkeep_delay)
         };
 
         let wave_time = now + self.banner_resource_seconds(kwd, 0);
@@ -172,6 +182,25 @@ impl World {
             mana_generation: 0,
         }));
 
+        let object_type = OBJECT_CALL_TO_ARMS_ID;
+        let position = [origin[0], super::FLOOR_HEIGHT, origin[1]];
+        let object = self.push_object(WorldObject {
+            object_id: object_type,
+            owner_id,
+            position,
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: None,
+            loose_gold_max: None,
+            health: super::object_health(kwd, object_type),
+            damage: 0,
+            regeneration: super::object_regeneration(kwd, object_type),
+            regeneration_time: None,
+            decay: None,
+        });
+        self.banner_objects.insert(object, BannerObject { banner: id, phase_start: now });
+
         // `raise`: существа, шедшие к старому знамени, идут к новому.
         if let Some(old) = old {
             for creature in &mut self.creatures {
@@ -183,6 +212,73 @@ impl World {
         Some(id)
     }
 
+    pub(super) fn call_to_arms_object(&self, banner: WorldBannerId) -> Option<WorldObjectId> {
+        self.banner_objects.iter().find_map(|(&object, link)| (link.banner == banner).then_some(object))
+    }
+
+    /// The Java HUD uses Position and ADDITIONAL_RESOURCE_1 for its
+    /// indicator; an active banner in hand or still rising does not qualify.
+    pub fn raised_call_to_arms_position(&self, player: u8) -> Option<[f32; 2]> {
+        self.banners().find_map(|(id, banner)| {
+            if banner.owner_id != player || !banner.is_up() {
+                return None;
+            }
+            let object = self.object(self.call_to_arms_object(id)?)?;
+            (object.additional_mesh == Some(0)).then_some([object.position[0], object.position[2]])
+        })
+    }
+
+    /// An animation clock local to this banner's current mesh phase;
+    /// also identifies banners as dynamic even if an asset is a static mesh.
+    pub fn call_to_arms_animation_time(&self, object: WorldObjectId) -> Option<f32> {
+        let link = self.banner_objects.get(&object)?;
+        Some((self.game_time - link.phase_start).max(0.0) as f32)
+    }
+
+    pub(super) fn pause_held_banner(&mut self, object: WorldObjectId) -> bool {
+        let Some(link) = self.banner_objects.get(&object) else { return false };
+        if let Some(banner) = self.banners[link.banner.0].as_mut() {
+            banner.mana_generation = 0;
+        }
+        true
+    }
+
+    pub(super) fn restore_held_banner(
+        &mut self, object_id: WorldObjectId, object: WorldObject, tile: Point
+    ) {
+        let Some(link) = self.banner_objects.get(&object_id) else { return };
+        if let Some(banner) = self.banners[link.banner.0].as_mut() {
+            banner.position = tile;
+            self.objects[object_id.0] = Some(object);
+        }
+    }
+
+    pub(super) fn forget_banner_object(&mut self, object: WorldObjectId) {
+        if let Some(link) = self.banner_objects.remove(&object) {
+            self.banners[link.banner.0] = None;
+        }
+    }
+
+    pub(super) fn slap_banner_object(&mut self, kwd: &KwdFile, object: WorldObjectId) -> bool {
+        let Some(link) = self.banner_objects.get(&object) else { return false };
+        let index = link.banner.0;
+        if self.banners[index].is_some_and(|banner| banner.is_up()) {
+            self.take_down(kwd, index, self.game_time, 3);
+        }
+        true
+    }
+
+    fn set_banner_mesh(&mut self, object: WorldObjectId, mesh: u8, now: f64) {
+        if let Some(placed) = self.objects.get_mut(object.0).and_then(Option::as_mut) {
+            if placed.additional_mesh != Some(mesh) {
+                placed.additional_mesh = Some(mesh);
+                if let Some(link) = self.banner_objects.get_mut(&object) {
+                    link.phase_start = now;
+                }
+            }
+        }
+    }
+
     /// `ObjectsController.cancelCallToArms`: снять поднятые знамёна
     /// хранителя, которые уже успели взмахнуть.
     pub fn cancel_call_to_arms(&mut self, kwd: &KwdFile, owner_id: u8, now: f64) -> bool {
@@ -191,7 +287,9 @@ impl World {
             let Some(banner) = self.banners[index].as_ref() else {
                 continue;
             };
-            if banner.owner_id == owner_id && banner.is_up() && now >= banner.wave_time {
+            if banner.owner_id == owner_id && banner.is_up() && now >= banner.wave_time
+                && self.call_to_arms_object(WorldBannerId(index)).is_none_or(|id| self.object(id).is_some())
+            {
                 self.take_down(kwd, index, now, 3);
                 removed = true;
             }
@@ -206,11 +304,23 @@ impl World {
             let Some(banner) = self.banners[index] else {
                 continue;
             };
+            let object_id = self.call_to_arms_object(WorldBannerId(index));
             if !banner.is_up() {
                 if now >= banner.remove_time {
+                    if let Some(object) = object_id {
+                        self.remove_object(kwd, object);
+                    }
                     self.banners[index] = None;
                 }
                 continue;
+            }
+            if let Some(object) = object_id {
+                if self.object(object).is_none() {
+                    continue; // The banner is in the keeper's hand.
+                }
+                if now >= banner.wave_time {
+                    self.set_banner_mesh(object, 0, banner.wave_time);
+                }
             }
 
             if now >= banner.upkeep_time {
@@ -240,11 +350,16 @@ impl World {
                 // подписчиков). Java шлёт его о сущности знамени всем; в порте
                 // у события сразу позиция знамени, владелец ищется по ней.
                 if calls % 3 == 0 {
-                    self.emit_game_event(GameEvent::new(GameEventType::CallToArms).at_position([
-                        f32::from(banner.position.0),
-                        super::FLOOR_HEIGHT,
-                        f32::from(banner.position.1),
-                    ]));
+                    let position = object_id.and_then(|id| self.object(id)).map_or(
+                        [f32::from(banner.position.0), super::FLOOR_HEIGHT, f32::from(banner.position.1)],
+                        |object| object.position,
+                    );
+                    let event = GameEvent::new(GameEventType::CallToArms);
+                    self.emit_game_event(if let Some(object) = object_id {
+                        event.about_object(object, OBJECT_CALL_TO_ARMS_ID, position)
+                    } else {
+                        event.at_position(position)
+                    });
                 }
                 self.call_creatures(kwd, index, banner.owner_id, now, rng);
             }
@@ -302,6 +417,9 @@ impl World {
             self.change_state(kwd, id, def, AiState::Idle, now, rng);
             return;
         };
+        if self.call_to_arms_object(banner_id).is_some_and(|object| self.object(object).is_none()) {
+            return; // Keep following the same entity, but wait while it is held.
+        }
         // `heedCallToArms`: пока существо идёт, оно ничего не переназначает
         // (`if (!isStopped()) return true`).
         if !self.creatures[id.0].stopped_or_at_walk_end() {
@@ -423,9 +541,13 @@ impl World {
             let creature = &self.creatures[index];
             // `BUSY_STATES` Java дополнительно содержит IMPRISONED, TORTURED,
             // PICKED_UP, FALLEN/GETTING_UP, UNCONSCIOUS и DEAD. В Rust это
-            // флаги/условие существа: плен, пытки, рука хранителя, падение и
-            // `condition != Mobile`; остальных состояний автомата в порте нет.
-            if creature.owner_id != owner_id
+            // флаги существа. `None` в ai_state не равнозначно отсутствию
+            // CreatureAi в Java: у обычного нового существа это deferred Idle.
+            if creature.removed
+                || creature.owner_id != owner_id
+                || creature.possessed_movement.is_some()
+                || creature.frozen.is_some()
+                || creature.hauled_by.is_some()
                 || creature.worker
                 || creature.imprisoned
                 || creature.tortured
@@ -477,6 +599,9 @@ impl World {
             banner.remove_time = now + duration;
             banner.mana_generation = 0;
         }
+        if let Some(object) = self.call_to_arms_object(WorldBannerId(index)) {
+            self.set_banner_mesh(object, (resource - 1) as u8, now);
+        }
         // Компонент `Mana` удаляется сразу, а знамя остаётся до конца
         // анимации; сама запись исчезает в `tick_call_to_arms`.
     }
@@ -499,7 +624,7 @@ impl World {
 }
 
 // Проверки каста Призыва к оружию — общие `World::check_keeper_spell_cast`
-// из `spells.rs` (id заклинания 3); дублей правил здесь больше нет.
+// из `spells.rs`; дублей правил здесь больше нет.
 
 fn resource_seconds(resource: Option<&ArtResource>) -> f64 {    match resource.map(|resource| &resource.data) {
         Some(ArtResourceData::AnimatingMesh { frames, fps, .. }) if *fps > 0 => {
@@ -589,6 +714,9 @@ mod tests {
             KeeperSpell {
                 keeper_spell_id: 3,
                 shot_data1: i32::from(OBJECT_CALL_TO_ARMS_ID),
+                // Java uses bonus data even when an absent bonus shot
+                // definition falls back to the normal CREATE_OBJECT shot.
+                bonus_shot_data1: i32::from(OBJECT_CALL_TO_ARMS_ID),
                 shot_type_id: 1,
                 mana_cost: 100,
                 mana_drain: 5,
@@ -699,6 +827,73 @@ mod tests {
     }
 
     #[test]
+    fn banner_object_keeps_identity_and_position_through_hand_and_cancel() {
+        use ok_assets::kwd::catalog::object_flag;
+        let (_, mut kwd) = world_with_banner_data();
+        kwd.objects.as_mut().unwrap().get_mut(&OBJECT_CALL_TO_ARMS_ID).unwrap().flags =
+            object_flag::CAN_BE_PICKED_UP | object_flag::CAN_BE_SLAPPED;
+        kwd.terrain_tiles.as_mut().unwrap().get_mut(&1).unwrap().flags =
+            ok_assets::kwd::terrain::terrain_flag::OWNABLE;
+        let mut world = World::new(&kwd, &[3]).unwrap();
+        let keeper = world.research.keeper_mut(3).unwrap();
+        keeper.set_mana(1000);
+        keeper.add_available_researchable(ResearchableEntity::player_spell(3, true));
+        assert!(world.cast_keeper_spell_at_position(&kwd, 3, 3,
+            super::super::spells::KeeperSpellTarget::NONE, [2.25, 2.125], 0.0));
+        let (banner, _) = world.banners().next().expect("raised");
+        let object = world.call_to_arms_object(banner).expect("object");
+        assert_eq!(world.object(object).unwrap().position,
+            [2.25, super::super::FLOOR_HEIGHT, 2.125]);
+
+        let mut rng = JavaRandom::new(0);
+        world.tick_call_to_arms(&kwd, 25.0, &mut rng);
+        assert_eq!(world.banner(banner).unwrap().mana_generation, -5);
+        assert_eq!(world.object(object).unwrap().additional_mesh, Some(0));
+        assert_eq!(world.raised_call_to_arms_position(3), Some([2.25, 2.125]));
+        let held = world.take_hand_object_by_id(3, object).expect("pick up flag");
+        assert_eq!(world.visible_objects().filter(|(_, item)| item.object_id == OBJECT_CALL_TO_ARMS_ID).count(), 0);
+        assert_eq!(world.banner(banner).unwrap().mana_generation, 0);
+        assert_eq!(world.raised_call_to_arms_position(3), None);
+        let calls = world.banner(banner).unwrap().calls;
+        assert!(world.cast_keeper_spell_at_position(&kwd, 3, 3,
+            super::super::spells::KeeperSpellTarget::NONE, [3.5, 3.25], 26.0));
+        world.tick_call_to_arms(&kwd, 26.0, &mut rng);
+        assert_eq!(world.banners().count(), 1);
+        assert_eq!(world.banner(banner).unwrap().calls, calls);
+        assert!(world.drop_hand_object_at_position_for_player(&kwd, held, (3, 4), [3.25, 3.8], None, 3));
+        assert_eq!(world.banner(banner).unwrap().position, (3, 4));
+        assert_eq!(world.object(object).unwrap().position, [3.25, super::super::FLOOR_HEIGHT, 3.8]);
+
+        assert!(world.slap_object(&kwd, object, 3));
+        assert!(!world.banner(banner).unwrap().is_up());
+        world.tick_call_to_arms(&kwd, 30.0, &mut rng);
+        assert!(world.banner(banner).is_none());
+        assert!(world.object(object).is_none());
+    }
+
+    #[test]
+    fn catalogue_creates_banner_without_assuming_spell_id_three() {
+        let (mut world, mut kwd) = world_with_banner_data();
+        let spells = kwd.keeper_spells.as_mut().unwrap();
+        let mut original = spells.remove(&3).unwrap();
+        original.keeper_spell_id = 8;
+        let mut other = original.clone();
+        other.keeper_spell_id = 3;
+        other.shot_type_id = 2;
+        spells.insert(3, other);
+        spells.insert(8, original);
+        kwd.shots.as_mut().unwrap().insert(2, Shot::default());
+        world.research.keeper_mut(3).unwrap()
+            .add_available_researchable(ResearchableEntity::player_spell(8, true));
+
+        let target = super::super::spells::KeeperSpellTarget::NONE;
+        assert!(world.cast_keeper_spell(&kwd, 3, 3, (2, 2), target, 0.0).unwrap().banner_id().is_none());
+        assert_eq!(world.banners().count(), 0);
+        assert!(world.cast_call_to_arms(&kwd, 3, (2, 2), 0.0).is_some());
+        assert_eq!(world.banners().count(), 1);
+    }
+
+    #[test]
     fn banner_is_taken_down_when_keeper_cannot_pay() {
         let (mut world, kwd) = world_with_banner_data();
         world.research.keeper_mut(3).expect("keeper").set_mana(100);
@@ -772,6 +967,11 @@ mod tests {
         world.creatures[hand_carried.0].hand_carried = true;
         world.creatures[falling.0].falling = true;
 
+        let stunned = world.push_test_creature([2.0, 2.0], 3, false, false);
+        world.creatures[stunned.0].ai_state = Some(AiState::Stunned);
+        let possessed = world.push_test_creature([2.0, 2.0], 3, false, false);
+        world.set_possessed_movement(possessed, [0.0, 0.0], 0.0, 0.0);
+
         let id = world
             .cast_call_to_arms(&kwd, 3, (2, 2), 0.0)
             .expect("banner");
@@ -781,7 +981,7 @@ mod tests {
             world.creature(free).unwrap().ai_state(),
             Some(AiState::CallToArms)
         );
-        for busy in [imprisoned, tortured, hand_carried, falling] {
+        for busy in [imprisoned, tortured, hand_carried, falling, stunned, possessed] {
             assert_ne!(
                 world.creature(busy).unwrap().ai_state(),
                 Some(AiState::CallToArms),

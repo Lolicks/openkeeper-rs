@@ -492,6 +492,17 @@ pub struct ParticleRenderData {
     pub landed: bool,
 }
 
+pub(crate) struct EffectRenderData<'a> {
+    pub id: u64,
+    pub definition: &'a Effect,
+    pub origin: [f32; 3],
+    pub position: [f32; 3],
+    pub scale: f32,
+    pub yaw: f32,
+    pub age: f32,
+    pub owner_id: i16,
+}
+
 #[derive(Clone, Debug)]
 struct Particle {
     random_image: Option<f32>,
@@ -1019,16 +1030,25 @@ impl EffectSystem {
             position[1] += offset[1];
             position[2] += offset[2];
         }
-        let rotation = if cube_gen && is_mesh_element(element) {
-            random_orientation(effect.orientation_range, &mut self.rng)
+        let (rotation, spin) = if is_sprite_element(element) {
+            // ParticleEmitter starts at a random angle and advances the
+            // positive spin about its quad normal, not in three world axes.
+            (
+                [0.0, 0.0, self.rng.next_f32() * TAU],
+                [0.0, 0.0, random_spin_rate(effect.sprite_spin_rate_range, &mut self.rng).abs()],
+            )
         } else {
-            [0.0, 0.0, 0.0]
+            let rotation = if cube_gen && is_mesh_element(element) {
+                random_orientation(effect.orientation_range, &mut self.rng)
+            } else {
+                [0.0; 3]
+            };
+            (rotation, [
+                random_spin_rate(effect.sprite_spin_rate_range, &mut self.rng),
+                random_spin_rate(effect.sprite_spin_rate_range, &mut self.rng),
+                random_spin_rate(effect.sprite_spin_rate_range, &mut self.rng),
+            ])
         };
-        let spin = [
-            random_spin_rate(effect.sprite_spin_rate_range, &mut self.rng),
-            random_spin_rate(effect.sprite_spin_rate_range, &mut self.rng),
-            random_spin_rate(effect.sprite_spin_rate_range, &mut self.rng),
-        ];
         let scale = ScaleAnim::for_element(element, hp, &mut self.rng);
         let color = element_color(element, owner_id);
         let mut end_alpha = 1.0;
@@ -1477,13 +1497,17 @@ impl EffectSystem {
         self.particles.len() + self.digit_particles.len()
     }
 
-    /// Позиция собственной модели эффекта (то, к чему в Java крепится
-    /// `EffectControl`); пригодится рендеру меша эффекта.
-    pub fn effect_model_positions(&self) -> Vec<(u64, [f32; 3], f32)> {
-        self.instances
-            .iter()
-            .map(|i| (i.id, i.model_position, i.scale.current))
-            .collect()
+    pub(crate) fn active_models(&self) -> impl Iterator<Item = EffectRenderData<'_>> {
+        self.instances.iter().filter_map(|i| Some(EffectRenderData {
+            id: i.id,
+            definition: self.catalog.effect(i.effect_id)?,
+            origin: i.origin,
+            position: i.model_position,
+            scale: i.scale.current,
+            yaw: i.yaw,
+            age: (i.hp - i.hp_current).max(0.0),
+            owner_id: i.owner_id,
+        }))
     }
 
     pub fn effect_count(&self) -> usize {

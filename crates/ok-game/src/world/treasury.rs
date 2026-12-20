@@ -769,7 +769,7 @@ impl World {
                     .as_ref()
                     .is_some_and(|terrains| terrains.contains_key(&id))
             }) {
-                self.change_terrain(kwd, x, y, destroyed);
+                self.remove_land_room_terrain(kwd, (x, y), destroyed);
             }
         } else {
             self.remove_bridge(kwd, (x, y));
@@ -1367,9 +1367,9 @@ mod tests {
         assert_eq!(loose, 1500 + 100);
         assert_eq!(world.tile(2, 2).unwrap().room_id, None);
         assert_eq!(world.tile(3, 2).unwrap().room_id, None);
-        // `sellTile`: местность стала destroyed-типом, владелец нейтрал.
+        // Java sellTile calls setTerrainId alone, even for synthetic rock.
         assert_eq!(world.tile(2, 2).unwrap().terrain_id, ROCK);
-        assert_eq!(world.tile(3, 2).unwrap().owner_id, NEUTRAL);
+        assert_eq!(world.tile(3, 2).unwrap().owner_id, PLAYER);
         // Повторная продажа уже разрушенной комнаты невозможна.
         assert_eq!(world.sell_tiles(&kwd, &tiles, PLAYER), Vec::new());
     }
@@ -1483,10 +1483,10 @@ mod tests {
         let new_room = world.tile(3, 3).unwrap().room_id.expect("surviving instance");
         assert_ne!(new_room, old_room);
         assert_eq!(world.rooms[new_room as usize].coordinates.len(), 8);
-        // Проданный тайл — скала, нейтральная, без комнаты.
+        // The destroyed terrain replaces only the type, not its owner.
         let sold_tile = world.tile(2, 2).unwrap();
         assert_eq!(sold_tile.terrain_id, ROCK);
-        assert_eq!(sold_tile.owner_id, NEUTRAL);
+        assert_eq!(sold_tile.owner_id, PLAYER);
         assert_eq!(sold_tile.room_id, None);
         // Уцелевшие тайлы ссылаются на новый инстанс.
         assert_eq!(world.tile(4, 4).unwrap().room_id, Some(new_room));
