@@ -464,6 +464,7 @@ impl World {
         room_index: u32,
         kept_beds: &[WorldObjectId],
     ) {
+        self.forget_portal_acquisition(room_index);
         // `CasinoController.remove`: переключатель и колёса рулетки.
         self.remove_casino_objects(room_index);
         // `RoomPrisonerControl.destroy`: пленники тюрьмы на свободе.

@@ -22,27 +22,46 @@ impl World {
     /// Сокровищницу (`RoomGoldControl`), книги и артефакты — на полки
     /// Библиотеки (`RoomSpellBookControl`/`RoomSpecialControl`).
     pub(super) fn tick_loose_objects(&mut self, kwd: &KwdFile) {
-        // Сначала снимок: `add_gold` ниже занимает `&mut self`.
-        let piles: Vec<(WorldObjectId, Point, i32)> = self
-            .objects()
-            .filter_map(|(id, object)| {
-                let gold = object.loose_gold?;
-                let point = position_tile([object.position[0], object.position[2]])?;
-                Some((id, point, gold))
-            })
-            .collect();
+        use std::collections::BTreeSet;
+        use ok_assets::kwd::catalog::object_flag;
+        use super::dig_work::{HaulPhase, HaulWork};
+
+        let Some(definitions) = &kwd.objects else { return };
+        let hauled: BTreeSet<_> = self.creatures().filter_map(|(_, creature)| match creature.haul_work {
+            Some(HaulWork::FetchObject { object, phase: HaulPhase::Deliver, .. }
+              | HaulWork::Crate { object, phase: HaulPhase::Deliver, .. }) => Some(object),
+            _ => None,
+        }).collect();
+        let stored_books: BTreeSet<_> = self.libraries.values().flat_map(|s| s.stored_objects()).collect();
+        let mut piles = Vec::new();
+        let mut library_items = Vec::new();
+        let mut foods = Vec::new();
+        // One traversal of the entity set, including non-animated FOOD from
+        // the map or CREATE_OBJECT. Stored/HauledBy are not loose objects.
+        for (id, object) in self.objects() {
+            let Some(def) = definitions.get(&object.object_id) else { continue };
+            if !def.has_flag(object_flag::PLACEABLE) || hauled.contains(&id) { continue; }
+            let Some(point) = position_tile([object.position[0], object.position[2]]) else { continue };
+            if let Some(gold) = object.loose_gold {
+                piles.push((id, point, gold));
+            } else if let Some(item) = object.library_item {
+                if !stored_books.contains(&id) {
+                    library_items.push((id, point, item == LibraryItem::Special));
+                }
+            } else if def.has_flag(object_flag::OBJECT_TYPE_FOOD)
+                && !self.stored_plain_food.contains_key(&id)
+                && !self.chickens.get(&id).is_some_and(|chicken| chicken.stored_in.is_some())
+            {
+                let Some(tile) = self.tile(point.0, point.1) else { continue };
+                if matches!(tile.owner_id, NEUTRAL_PLAYER_ID | GOOD_PLAYER_ID) { continue; }
+                if let Some(room) = tile.room_id.filter(|room| self.hatcheries.contains_key(room)) {
+                    foods.push((id, room, def.flags));
+                }
+            }
+        }
 
         for (id, point, gold) in piles {
-            // Java LooseObjectSystem.java:104-110: на земле GOOD/NEUTRAL не
-            // подбираются не-золотые предметы. В индексе `loose_gold` лежат
-            // только кучи золота, поэтому правило для нас всегда ложно.
-            let is_gold = self.objects.get(id.0).is_some_and(|object| {
-                object.as_ref().is_some_and(|object| object.loose_gold.is_some())
-            });
             let Some(tile) = self.tile(point.0, point.1) else { continue };
-            if (tile.owner_id == GOOD_PLAYER_ID || tile.owner_id == NEUTRAL_PLAYER_ID) && !is_gold {
-                continue;
-            }
             let Some(room) = tile.room_id else { continue };
             // `roomController.hasObjectControl(GOLD) && !isFullCapacity()`
             if !self.treasuries.has_gold_control(room) || self.treasuries.is_gold_full(room) {
@@ -63,14 +82,6 @@ impl World {
 
         // `LooseObjectSystem`: книги/артефакты без `Stored` кладутся в
         // `RoomSpellBookControl`/`RoomSpecialControl` библиотеки под ними.
-        let library_items: Vec<(WorldObjectId, Point, bool)> = self
-            .objects()
-            .filter_map(|(id, object)| {
-                let item = object.library_item?;
-                let point = position_tile([object.position[0], object.position[2]])?;
-                Some((id, point, item == LibraryItem::Special))
-            })
-            .collect();
         for (id, point, object_is_special) in library_items {
             // Java LooseObjectSystem.java:104-110: на земле GOOD/NEUTRAL
             // не-золотые предметы не подбираются.
@@ -94,13 +105,15 @@ impl World {
             }
             self.store_library_item(room, id, Some(point));
         }
-        self.store_loose_food_and_crates(kwd);
+        self.store_loose_food_and_crates(kwd, &hauled, foods);
     }
 
     /// RoomFoodControl/RoomCrateControl are also LooseObjectSystem targets:
     /// an item on a keeper's own room tile does not require an imp to fetch it.
-    fn store_loose_food_and_crates(&mut self, kwd: &KwdFile) {
-        use super::dig_work::{HaulPhase, HaulWork};
+    fn store_loose_food_and_crates(
+        &mut self, kwd: &KwdFile, hauled: &std::collections::BTreeSet<WorldObjectId>,
+        foods: Vec<(WorldObjectId, u32, u32)>,
+    ) {
         use ok_assets::kwd::catalog::object_flag;
 
         let Some(definitions) = &kwd.objects else { return };
@@ -117,25 +130,12 @@ impl World {
             }
             Some((tile.room_id?, point, flags, tile.owner_id))
         };
-        let foods: Vec<_> = self.chickens.iter().filter_map(|(&id, chicken)| {
-            if chicken.stored_in.is_some() { return None; }
-            let (room, _, flags, _) = find_room(id)?;
-            (flags & object_flag::OBJECT_TYPE_FOOD != 0 && self.hatcheries.contains_key(&room))
-                .then_some((id, room, flags))
-        }).collect();
         let stored_crates: std::collections::BTreeSet<_> = self.workshops.values()
             .flat_map(|storage| storage.crates.iter().map(|item| item.object))
             .collect();
-        let carried_crates: std::collections::BTreeSet<_> = self.creatures().filter_map(|(_, creature)| {
-            match creature.haul_work {
-                Some(HaulWork::FetchObject { object, phase: HaulPhase::Deliver, .. }
-                   | HaulWork::Crate { object, phase: HaulPhase::Deliver, .. }) => Some(object),
-                _ => None,
-            }
-        }).collect();
         let crates: Vec<_> = self.crate_components.iter().filter_map(|(&index, &component)| {
             let id = WorldObjectId(index);
-            if stored_crates.contains(&id) || carried_crates.contains(&id) { return None; }
+            if stored_crates.contains(&id) || hauled.contains(&id) { return None; }
             let (room, tile, flags, owner) = find_room(id)?;
             // A pre-placed workshop may not yet have an entry in the Rust
             // storage map; the room itself defines whether it can take crates.
@@ -150,13 +150,17 @@ impl World {
             if storage.used_capacity >= capacity || instance.destroyed {
                 continue;
             }
-            let chicken = self.chickens.get_mut(&id).expect("loose chicken");
-            chicken.stored_in = Some(room);
-            if flags & object_flag::DIE_OVER_TIME_IF_NOT_IN_ROOM != 0 {
-                chicken.decay_start = None;
+            let decays = flags & object_flag::DIE_OVER_TIME_IF_NOT_IN_ROOM != 0;
+            if let Some(chicken) = self.chickens.get_mut(&id) {
+                chicken.stored_in = Some(room);
+                if decays { chicken.decay_start = None; }
+            } else {
+                self.stored_plain_food.insert(id, room);
             }
             storage.used_capacity += 1;
-            self.objects[id.0].as_mut().expect("loose food").owner_id = instance.owner_id;
+            let object = self.objects[id.0].as_mut().expect("loose food");
+            object.owner_id = instance.owner_id;
+            if decays { object.decay = None; }
         }
         for (id, room, tile, component) in crates {
             self.store_workshop_crate_at(kwd, room, id, component.kind, component.type_id, Some(tile));
@@ -414,7 +418,7 @@ mod tests {
             rooms: Some([(1, treasury.clone())].into()),
             rooms_by_terrain_id: Some([(TREASURY_TERRAIN, treasury)].into()),
             objects: Some(
-                [(OBJECT_GOLD_ID, object_flag::OBJECT_TYPE_GOLD)]
+                [(OBJECT_GOLD_ID, object_flag::OBJECT_TYPE_GOLD | object_flag::PLACEABLE)]
                     .map(|(object_id, flags)| {
                         (object_id, GameObject { object_id, width: 0.0, flags, ..GameObject::default() })
                     })
@@ -481,6 +485,17 @@ mod tests {
         assert!(loose_piles(&world).is_empty());
         assert_eq!(world.treasury(room).unwrap().used_capacity(), 50);
         assert_eq!(world.keeper(OWNER).unwrap().gold(), 50);
+    }
+
+    #[test]
+    fn nonplaceable_gold_is_not_absorbed() {
+        let mut kwd = fixture();
+        kwd.objects.as_mut().unwrap().get_mut(&OBJECT_GOLD_ID).unwrap().flags &= !object_flag::PLACEABLE;
+        let mut world = world(&kwd);
+        spawn_gold(&mut world, 2, 1, 50);
+        world.tick_loose_objects(&kwd);
+        assert_eq!(loose_piles(&world), vec![((2, 1), 50)]);
+        assert_eq!(world.keeper(OWNER).unwrap().gold(), 0);
     }
 
     /// `isFullCapacity`: на полной Сокровищнице куча остаётся лежать.

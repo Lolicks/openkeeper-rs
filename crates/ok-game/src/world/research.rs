@@ -331,6 +331,18 @@ impl World {
         self.research.set_room_availability_by_script(player_id, room_id, available);
     }
 
+    /// Console and scripted room unlocks share Java's explicit availability
+    /// path: future ownership changes must not undo the unlock.
+    pub(crate) fn unlock_researchable_for_debug(
+        &mut self, player: u8, kind: ResearchableType, id: u8,
+    ) {
+        if kind == ResearchableType::Room {
+            self.set_room_availability_by_script(player, id, true);
+        } else if let Some(keeper) = self.keeper_mut(player) {
+            set_available(keeper, kind, id, true, true);
+        }
+    }
+
     pub fn research_target_cost(&self, player_id: u8) -> Option<i32> {
         let target = self.keeper(player_id)?.current_research()?;
         Some(PlayerResearchControl::get_research_points(

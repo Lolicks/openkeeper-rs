@@ -462,6 +462,39 @@ pub struct Renderer {
     hud_enabled: bool,
 }
 
+/// A requested depth format must be supported on this adapter with the
+/// actual back buffer. Check it again after a resize or display change.
+fn supported_depth_format(
+    api: &IDirect3D9, target: D3DFORMAT, display: crate::menu::DisplaySettings,
+) -> D3DFORMAT {
+    for bits in display.depth_order() {
+        let candidates: &[D3DFORMAT] = match bits {
+            32 => &[D3DFMT_D32, D3DFMT_D32F_LOCKABLE],
+            24 => &[D3DFMT_D24X8, D3DFMT_D24S8],
+            _ => &[D3DFMT_D16],
+        };
+        for &fmt in candidates {
+            // SAFETY: both calls inspect capabilities only; the COM API is
+            // live and uses the same adapter/type/back-buffer as creation.
+            let supported = unsafe {
+                api.CheckDeviceFormat(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, target,
+                    D3DUSAGE_DEPTHSTENCIL as u32, D3DRTYPE_SURFACE, fmt).is_ok()
+                    && api.CheckDepthStencilMatch(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL,
+                        target, target, fmt).is_ok()
+            };
+            if supported {
+                if bits != display.depth_bits {
+                    log::warn!("Requested {}-bit depth unavailable; using {bits} bit", display.depth_bits);
+                }
+                return fmt;
+            }
+        }
+    }
+    // Some older drivers fail capability queries despite creating a D16
+    // surface successfully; preserve the original compatibility path.
+    D3DFMT_D16
+}
+
 impl Renderer {
     pub(crate) fn aspect(&self) -> f32 {
         self.width as f32 / self.height as f32
@@ -502,10 +535,10 @@ impl Renderer {
             pp.Windowed = TRUE;
             pp.hDeviceWindow = hwnd;
             pp.EnableAutoDepthStencil = TRUE;
-            pp.AutoDepthStencilFormat = D3DFMT_D16;
+            pp.AutoDepthStencilFormat = supported_depth_format(&d3d, mode.Format, display);
             if display.samples > 0 {
                 let samples = D3DMULTISAMPLE_TYPE(display.samples as i32);
-                if [mode.Format, D3DFMT_D16].into_iter().all(|format|
+                if [mode.Format, pp.AutoDepthStencilFormat].into_iter().all(|format|
                     d3d.CheckDeviceMultiSampleType(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL,
                         format, true, samples, std::ptr::null_mut()).is_ok())
                 {
@@ -577,7 +610,9 @@ impl Renderer {
     pub(crate) fn apply_display(&mut self, display: crate::menu::DisplaySettings) -> Result<(), String> {
         let previous = self.display;
         self.display = display;
-        if previous.samples != display.samples || previous.vsync != display.vsync {
+        if previous.samples != display.samples || previous.vsync != display.vsync
+            || previous.depth_bits != display.depth_bits
+        {
             if let Err(error) = self.reset(self.width, self.height) {
                 self.display = previous;
                 self.reset(self.width, self.height)?;
@@ -624,10 +659,11 @@ impl Renderer {
             pp.Windowed = TRUE;
             pp.hDeviceWindow = self.hwnd;
             pp.EnableAutoDepthStencil = TRUE;
-            pp.AutoDepthStencilFormat = D3DFMT_D16;
+            pp.AutoDepthStencilFormat = d3d.as_ref()
+                .map_or(D3DFMT_D16, |api| supported_depth_format(api, mode.Format, self.display));
             let samples = D3DMULTISAMPLE_TYPE(self.display.samples as i32);
             if self.display.samples != 0 && d3d.as_ref().is_some_and(|api|
-                [mode.Format, D3DFMT_D16].into_iter().all(|format|
+                [mode.Format, pp.AutoDepthStencilFormat].into_iter().all(|format|
                     api.CheckDeviceMultiSampleType(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL,
                         format, true, samples, std::ptr::null_mut()).is_ok()))
             {

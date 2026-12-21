@@ -490,6 +490,9 @@ pub struct ParticleRenderData {
     /// Полный размер (как `Spatial.setLocalScale` / jME `size`).
     pub size: f32,
     pub color: [f32; 4],
+    /// Seconds since emission, independent of the authored lifetime.
+    pub(crate) age: f32,
+    pub(crate) mesh_poses: Vec<(u32, u32)>,
     /// 0 — только что создана, 1 — жизнь кончилась.
     pub life_fraction: f32,
     pub random_image: Option<f32>,
@@ -511,6 +514,7 @@ pub(crate) struct EffectRenderData<'a> {
 
 #[derive(Clone, Debug)]
 struct Particle {
+    clip_clocks: Option<Vec<crate::effect_clip::ClipClock>>,
     attachment_root: Option<u64>,
     mesh_override: Option<std::sync::Arc<str>>,
     random_image: Option<f32>,
@@ -683,6 +687,7 @@ impl EffectSystem {
             let scale = ScaleAnim::for_element(&element, hp, &mut self.rng);
             let color = element_color(&element, NEUTRAL_PLAYER_ID);
             self.digit_particles.push(Particle {
+            clip_clocks: None,
                 attachment_root: None,
                 mesh_override: None,
                 random_image: None,
@@ -773,20 +778,21 @@ impl EffectSystem {
         Some(self.create_instance_on(effect, position, owner_id, infinite, false, 0, flags))
     }
 
-    pub(crate) fn spawn_attachment_in(
+    /// Java PlayerEntityViewState.addShotTrail uses EffectManagerState's
+    /// owner-less overload: conditional player tint uses the neutral player.
+    pub(crate) fn spawn_shot_trail(
         &mut self,
         world: &ok_game::World,
         effect_id: u16,
         position: [f32; 3],
-        owner_id: i16,
     ) -> Option<u64> {
         let saved = ATTACHMENT_ROOT.with(|root| root.replace(Some(self.next_id)));
-        let id = self.spawn_in(world, effect_id, position, owner_id, false);
+        let id = self.spawn_in(world, effect_id, position, NEUTRAL_PLAYER_ID, false);
         ATTACHMENT_ROOT.with(|root| root.set(saved));
-        if let Some(id) = id {
-            self.attachment_origins.insert(id, position);
-        }
-        id
+        let id = id?;
+        self.attachment_origins.insert(id, position);
+        self.generate_throughout_lifetime(id);
+        Some(id)
     }
 
     /// Порт `load(..., emitOverLifetime)`.
@@ -1144,6 +1150,7 @@ impl EffectSystem {
             .filter(|art| art.flags & ok_assets::kwd::art::art_resource_flag::RANDOM_START_FRAME != 0)
             .map(|_| self.rng.next_f32());
         self.particles.push(Particle {
+            clip_clocks: None,
             attachment_root: ATTACHMENT_ROOT.with(|root| root.get()),
             mesh_override: mesh_override.clone(),
             random_image,
@@ -1189,7 +1196,7 @@ impl EffectSystem {
     /// Порт `EffectParticleEmitter.respawnSelf`: тот же элемент, позиция/поворот/
     /// спин сохранены, скорость/жизнь/масштаб — новые.
     fn respawn_particle(&mut self, old: &Particle, effect: &Effect, element: &EffectElement) {
-        if let Some(id) = self.spawn_particle(
+        if let Some(id) = self.spawn_particle_with_mesh(
             effect,
             element,
             old.origin,
@@ -1197,6 +1204,7 @@ impl EffectSystem {
             old.owner_id,
             old.parent_effect,
             Some(old.position),
+            old.mesh_override.clone(),
         ) {
             if let Some(p) = self.particles.iter_mut().find(|p| p.seed == id) {
                 p.rotation = old.rotation;
@@ -1208,6 +1216,12 @@ impl EffectSystem {
 
     /// Порт `EffectManagerState.update`: обновить все эффекты и частицы.
     pub fn update(&mut self, dt: f32) {
+        self.update_with_mesh_clips(dt, |_| Default::default());
+    }
+
+    pub(crate) fn update_with_mesh_clips(
+        &mut self, dt: f32, mut clip_lengths: impl FnMut(&str) -> std::sync::Arc<[u32]>,
+    ) {
         // Отрицание, а не `<=`: NaN тоже пропускается, как в Java.
         #[allow(clippy::neg_cmp_op_on_partial_ord)]
         if !(dt > 0.0) {
@@ -1234,7 +1248,7 @@ impl EffectSystem {
         let mut kept_particles = Vec::with_capacity(old_particles.len());
         for mut particle in old_particles {
             let saved = ATTACHMENT_ROOT.with(|root| root.replace(particle.attachment_root));
-            if self.update_particle(&mut particle, dt) {
+            if self.update_particle(&mut particle, dt, &mut clip_lengths) {
                 kept_particles.push(particle);
             }
             ATTACHMENT_ROOT.with(|root| root.set(saved));
@@ -1427,11 +1441,27 @@ impl EffectSystem {
         }
     }
 
-    fn update_particle(&mut self, particle: &mut Particle, dt: f32) -> bool {
+    fn update_particle(
+        &mut self, particle: &mut Particle, dt: f32,
+        clip_lengths: &mut impl FnMut(&str) -> std::sync::Arc<[u32]>,
+    ) -> bool {
         let Some(element) = self.catalog.element(particle.element_id).cloned() else {
             return false;
         };
         let effect = self.catalog.effect(particle.effect_id).cloned();
+
+        if particle.mesh {
+            let clocks = particle.clip_clocks.get_or_insert_with(|| {
+                use ok_assets::kwd::art::ArtResourceType::{Mesh, AnimatingMesh};
+                let name = particle.mesh_override.as_deref().or_else(|| {
+                    let art = element.art_resource.as_ref()?;
+                    matches!(art.r#type, Some(Mesh | AnimatingMesh)).then_some(art.name.as_str())
+                });
+                name.map_or_else(Vec::new, |name| clip_lengths(name).iter().copied()
+                    .map(crate::effect_clip::ClipClock::new).collect())
+            });
+            for clock in clocks { clock.tick(dt); }
+        }
 
         particle.scale.update(dt, (particle.life - particle.age).max(0.0));
 
@@ -1575,6 +1605,8 @@ impl EffectSystem {
                 rotation: p.rotation,
                 size: p.scale.current,
                 color: p.scaled_color(),
+                age: p.age,
+                mesh_poses: p.clip_clocks.as_deref().unwrap_or(&[]).iter().map(|c| (c.frames, c.pose)).collect(),
                 life_fraction: p.life_fraction(),
                 random_image: p.random_image,
                 additive: p.additive,
@@ -1727,17 +1759,43 @@ mod tests {
     }
 
     #[test]
+    fn authored_shot_trail_inherits_neutral_colour_not_the_projectile_owner() {
+        use ok_assets::kwd::{BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile};
+        let kwd = KwdFile {
+            level: Some(LevelInfo::default()),
+            map: Some(GameMap { width: 1, height: 1, tiles: vec![Tile {
+                terrain_id: 1, player_id: 3, bridge: BridgeTerrainType::None, unknown: 0,
+            }] }),
+            terrain_tiles: Some([(1, ok_assets::kwd::terrain::Terrain {
+                terrain_id: 1, ..Default::default()
+            })].into()),
+            ..KwdFile::default()
+        };
+        let world = ok_game::World::new(&kwd, &[3]).unwrap();
+        let mut child = element(2);
+        child.art_resource = Some(sprite_art(art_resource_flag::PLAYER_COLOURED));
+        let mut effects = system_with(effect(1, &[2], 1), child, 18);
+        let position = [0.0, 1.0, 0.0];
+        let id = effects.spawn_shot_trail(&world, 1, position).unwrap();
+        assert_eq!(effects.active_models().next().unwrap().owner_id, NEUTRAL_PLAYER_ID);
+        assert_eq!(effects.render_data()[0].color, player_color(NEUTRAL_PLAYER_ID));
+        assert_ne!(effects.render_data()[0].color, player_color(3));
+        assert_eq!(effects.attachment_origins.get(&id), Some(&position));
+        assert!(effects.instances[0].generation_steps_remaining > 0);
+    }
+
+    #[test]
     fn mesh_collection_emits_each_part_even_without_element_art() {
         let mut catalog = EffectCatalog::new();
         let mut group = sprite_art(0);
         group.r#type = Some(ArtResourceType::MeshCollection);
         group.name = "group".into();
         catalog.insert_effect(Effect {
-            effect_id: 8, min_hp: 10, max_hp: 10, art_resource: Some(group),
+            effect_id: 8, min_hp: 60, max_hp: 60, art_resource: Some(group),
             generate_ids: vec![3], ..Effect::default()
         });
         catalog.insert_element(EffectElement {
-            effect_element_id: 3, min_hp: 10, max_hp: 10, ..EffectElement::default()
+            effect_element_id: 3, death_element_id: 3, min_hp: 10, max_hp: 10, ..EffectElement::default()
         });
         let mut effects = EffectSystem::new(catalog);
         effects.spawn(8, [2.0, 3.0, 4.0], 3, false).unwrap();
@@ -1752,6 +1810,15 @@ mod tests {
         assert_eq!(particles[1].position, [2.0, 3.0, 3.0]);
         assert!(particles.iter().all(|p| p.mesh && p.size == 1.0));
         effects.prepare_mesh_collections(|_| panic!("no duplicate emission"));
+        effects.update_with_mesh_clips(0.6, |_| std::sync::Arc::from([4u32]));
+        let respawned = effects.render_data();
+        assert_eq!(respawned.len(), 2);
+        for (before, after) in particles.iter().zip(&respawned) {
+            assert_eq!(after.mesh_override, before.mesh_override);
+            assert_eq!(after.position, before.position);
+            assert_eq!(after.age, 0.0);
+            assert!(after.mesh_poses.is_empty());
+        }
     }
 
     fn sprite_art(flags: u32) -> ArtResource {

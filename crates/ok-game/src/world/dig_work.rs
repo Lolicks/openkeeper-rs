@@ -1,6 +1,6 @@
 //! `TaskManager` и `DigTileTask`: задачи по меткам, подход и удары рабочего.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ok_assets::kwd::art::{art_resource_flag, ArtResourceData};
 use ok_assets::kwd::catalog::object_flag;
@@ -37,12 +37,8 @@ fn task_priority(kind: WorkKind) -> u32 {
 struct TaskCandidate {
     /// `points = WorldUtils.calculateDistance + Task.getPriority()`.
     points: u32,
-    /// Дата добавления (`Task.getTaskCreated`) — серийный номер задачи
-    /// очереди террейна. Перевозочные задачи Java создаёт один раз при
-    /// появлении предмета и хранит в очереди; Rust выводит их заново
-    /// каждый такт, даты нет — при равных очках решает порядок
-    /// обнаружения (стабильная сортировка).
-    created: Option<u64>,
+    /// One creation serial namespace for terrain and hauling tasks.
+    created: u64,
     creature: WorldCreatureId,
     /// Откуда рабочий рассматривал задачу.
     start: Point,
@@ -196,7 +192,7 @@ pub(super) struct GoldWork {
 }
 
 /// Чертёж, куда несут ящик (`ArmTrapTask` — ловушка, `BuildDoorTask` — дверь).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlueprintRef {
     Trap(usize),
     Door(super::WorldDoorId),
@@ -248,6 +244,37 @@ pub enum HaulWork {
     },
 }
 
+/// Position, assignment and reachability do not change the age of a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum HaulTaskKey {
+    Rescue(WorldCreatureId),
+    Capture(WorldCreatureId),
+    Corpse(WorldCreatureId),
+    FetchObject(WorldObjectId),
+    Crate(BlueprintRef, WorldObjectId),
+}
+
+impl HaulWork {
+    /// Non-creature load is represented by the task's Deliver phase rather than a HauledBy field.
+    pub fn object_in_transit(&self) -> Option<WorldObjectId> {
+        match *self {
+            Self::Crate { object, phase: HaulPhase::Deliver, .. }
+            | Self::FetchObject { object, phase: HaulPhase::Deliver, .. } => Some(object),
+            _ => None,
+        }
+    }
+
+    fn creation_key(self) -> HaulTaskKey {
+        match self {
+            Self::Rescue { target, .. } => HaulTaskKey::Rescue(target),
+            Self::Capture { target, .. } => HaulTaskKey::Capture(target),
+            Self::Corpse { corpse, .. } => HaulTaskKey::Corpse(corpse),
+            Self::FetchObject { object, .. } => HaulTaskKey::FetchObject(object),
+            Self::Crate { object, blueprint, .. } => HaulTaskKey::Crate(blueprint, object),
+        }
+    }
+}
+
 /// Заглушка для сценариев сверки, где важен только факт назначенной работы.
 #[cfg(test)]
 pub(super) fn test_work(tile: Point) -> DigWork {
@@ -275,6 +302,7 @@ pub(super) enum WorkRequest {
 #[derive(Default)]
 pub(super) struct DigTasks {
     queue: BTreeMap<(u8, Point), QueuedWork>,
+    haul_created: HashMap<(u8, HaulTaskKey), u64>,
     next_serial: u64,
 }
 
@@ -282,6 +310,13 @@ impl DigTasks {
     fn push(&mut self, owner: u8, point: Point, kind: WorkKind) {
         if let std::collections::btree_map::Entry::Vacant(entry) = self.queue.entry((owner, point)) {
             entry.insert(QueuedWork { kind, serial: self.next_serial });
+            self.next_serial += 1;
+        }
+    }
+
+    fn push_haul(&mut self, owner: u8, key: HaulTaskKey) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.haul_created.entry((owner, key)) {
+            entry.insert(self.next_serial);
             self.next_serial += 1;
         }
     }
@@ -484,6 +519,7 @@ impl World {
             self.queue_terrain_tasks_at(kwd, (tile.x, tile.y), &mut tasks);
         }
         self.dig_tasks = tasks;
+        self.sync_haul_task_ages(kwd);
     }
 
     fn queue_terrain_tasks_at(&self, kwd: &KwdFile, point: Point, tasks: &mut DigTasks) {
@@ -556,8 +592,27 @@ impl World {
         });
         // `onTilesChange` обходит изменённый тайл и затем N/E/S/W. Все метки
         // прямоугольника уже записаны; повторный просмотр не меняет дату задачи.
-        for point in updated.iter().copied().flat_map(around) {
-            self.queue_terrain_tasks_at(kwd, point, &mut tasks);
+        let mut pickups = BTreeMap::<Point, Vec<(u8, WorldObjectId)>>::new();
+        for (id, object) in self.objects() {
+            if let Some(tile) = position_tile([object.position[0], object.position[2]]) {
+                if updated.contains(&tile) {
+                    if let Some((_, owner, _)) = self.fetch_task_source(kwd, id, object) {
+                        pickups.entry(tile).or_default().push((owner, id));
+                    }
+                }
+            }
+        }
+        for &point in updated {
+            for adjacent in around(point) {
+                self.queue_terrain_tasks_at(kwd, adjacent, &mut tasks);
+            }
+            // Java's onTilesChange scans pickups on the changed tile after
+            // the tile and its neighboring terrain jobs.
+            if let Some(pickups) = pickups.get(&point) {
+                for &(owner, id) in pickups {
+                    tasks.push_haul(owner, HaulTaskKey::FetchObject(id));
+                }
+            }
         }
         self.dig_tasks = tasks;
     }
@@ -696,15 +751,8 @@ impl World {
         rng: &mut JavaRandom,
         mut triggers: Option<&mut crate::TriggerSystem>,
     ) -> Option<WorkRequest> {
-        // `CreatureController.processTick`: снятие истёкшего `Armour`
-        // (после `HealthSystem` и `InfernoSystem` такта, как у не-рабочих
-        // в `tick_researcher`).
-        if self.creatures[id.0]
-            .armour
-            .is_some_and(|end| end <= time)
-        {
-            self.creatures[id.0].armour = None;
-        }
+        // Same CreatureController.processTick effect expiry as non-workers.
+        self.creatures[id.0].expire_creature_ai_effects(time);
         let creature = &mut self.creatures[id.0];
         // Neither a carried nor a falling worker can choose tasks.
         if creature.hand_carried || creature.falling {
@@ -1197,6 +1245,7 @@ impl World {
         time: f64,
         rng: &mut JavaRandom,
     ) {
+        self.sync_haul_task_ages(kwd);
         waiting.sort_by_key(|&(id, _)| self.creatures[id.0].owner_id);
         // Единый пул: задачи копания и перевозки соревнуются в одном списке
         // (`TaskManager.processUnemployedWorkers`, `TaskManager.java:1516`),
@@ -1272,7 +1321,7 @@ impl World {
                 }
                 candidates.push(TaskCandidate {
                     points: distance(start, tile) + task_priority(work.kind),
-                    created: Some(work.serial),
+                    created: work.serial,
                     creature: id,
                     start,
                     tile,
@@ -1285,9 +1334,12 @@ impl World {
             }
             let (hauls, prisoners) = self.haul_candidates(kwd, id, start);
             for (points, work, tile) in hauls {
+                let Some(&created) = self.dig_tasks.haul_created.get(&(owner, work.creation_key())) else {
+                    continue;
+                };
                 candidates.push(TaskCandidate {
                     points,
-                    created: None,
+                    created,
                     creature: id,
                     start,
                     tile,
@@ -1338,7 +1390,7 @@ impl World {
             let Some(entry) = self.dig_tasks.queue.get(&(owner, candidate.tile)) else {
                 return false;
             };
-            if Some(entry.serial) != candidate.created {
+            if entry.serial != candidate.created {
                 return false;
             }
             entry.serial
@@ -1703,14 +1755,9 @@ impl World {
         id: WorldObjectId,
         object: &WorldObject,
     ) -> Option<(Point, u8)> {
-        let def = kwd.objects.as_ref()?.get(&object.object_id)?;
-        if !def.has_flag(object_flag::PLACEABLE) || self.object_is_stored_in_room(id) {
-            return None;
-        }
-        let tile = position_tile([object.position[0], object.position[2]])?;
+        let (tile, owner, priority) = self.fetch_task_source(kwd, id, object)?;
         let creature = &self.creatures[worker.0];
-        let owner = creature.owner_id;
-        if self.tile(tile.0, tile.1)?.owner_id != owner {
+        if creature.owner_id != owner {
             return None;
         }
         if let Some(gold) = object.loose_gold {
@@ -1727,7 +1774,20 @@ impl World {
         {
             return None;
         }
-        Some((tile, def.pick_up_priority))
+        Some((tile, priority))
+    }
+
+    fn fetch_task_source(
+        &self, kwd: &KwdFile, id: WorldObjectId, object: &WorldObject,
+    ) -> Option<(Point, u8, u8)> {
+        let def = kwd.objects.as_ref()?.get(&object.object_id)?;
+        if !def.has_flag(object_flag::PLACEABLE) || self.object_is_stored_in_room(id) {
+            return None;
+        }
+        let tile = position_tile([object.position[0], object.position[2]])?;
+        let owner = self.tile(tile.0, tile.1)?.owner_id;
+        (owner >= KEEPER1_ID as u8 && self.players.contains(&owner))
+            .then_some((tile, owner, def.pick_up_priority))
     }
 
     /// FetchObjectTask.isPlayerCapacityFull uses the keeper of the
@@ -2418,89 +2478,11 @@ impl World {
                 ));
             }
         }
-        // Ящики к чертежам (`TrapDeliveries.next` по видам).
-        let under_way_objects: Vec<WorldObjectId> = self
-            .creatures
-            .iter()
-            .filter_map(|creature| match creature.haul_work {
-                Some(HaulWork::Crate { object, .. }) => Some(object),
-                _ => None,
-            })
-            .collect();
-        let under_way_blueprints: Vec<BlueprintRef> = self
-            .creatures
-            .iter()
-            .filter_map(|creature| match creature.haul_work {
-                Some(HaulWork::Crate { blueprint, .. }) => Some(blueprint),
-                _ => None,
-            })
-            .collect();
-        let mut promised: Vec<WorldObjectId> = Vec::new();
-        let mut deliver = |blueprints: &[(BlueprintRef, i16)],
-                           crates: &[(WorldObjectId, i16, Point)],
-                           candidates: &mut Vec<(u32, HaulWork, Point)>| {
-            for &(blueprint, type_id) in blueprints {
-                if under_way_blueprints.contains(&blueprint) {
-                    continue;
-                }
-                for &(object, crate_type, crate_tile) in crates {
-                    if crate_type == type_id
-                        && !promised.contains(&object)
-                        && !under_way_objects.contains(&object)
-                    {
-                        promised.push(object);
-                        if pathfinder.is_reachable(start, crate_tile) {
-                            candidates.push((
-                                distance(start, crate_tile) + 100,
-                                HaulWork::Crate {
-                                    object,
-                                    blueprint,
-                                    phase: HaulPhase::Fetch,
-                                },
-                                crate_tile,
-                            ));
-                        }
-                        break;
-                    }
-                }
-            }
-        };
-        let trap_blueprints: Vec<(BlueprintRef, i16)> = self
-            .traps
-            .iter()
-            .enumerate()
-            .filter(|(_, trap)| trap.blueprint && trap.owner_id == owner)
-            .map(|(index, trap)| (BlueprintRef::Trap(index), i16::from(trap.trap_id)))
-            .collect();
-        let door_blueprints: Vec<(BlueprintRef, i16)> = self
-            .door_entries()
-            .filter(|(_, door)| door.blueprint && door.owner_id == owner)
-            .map(|(door_id, door)| (BlueprintRef::Door(door_id), i16::from(door.door_id)))
-            .collect();
-        let mut trap_crates: Vec<(WorldObjectId, i16, Point)> = Vec::new();
-        let mut door_crates: Vec<(WorldObjectId, i16, Point)> = Vec::new();
-        for (&room_index, storage) in &self.workshops {
-            let Some(room) = self.rooms.get(room_index as usize) else { continue };
-            if room.owner_id != owner || room.destroyed {
-                continue;
-            }
-            for krate in &storage.crates {
-                if krate.hauled_by.is_some() {
-                    continue;
-                }
-                let Some(object) = self.object(krate.object) else { continue };
-                let Some(tile) = position_tile([object.position[0], object.position[2]]) else {
-                    continue;
-                };
-                match krate.kind {
-                    ResearchableType::Trap => trap_crates.push((krate.object, krate.type_id, tile)),
-                    ResearchableType::Door => door_crates.push((krate.object, krate.type_id, tile)),
-                    _ => {}
-                }
+        for (work, tile) in self.crate_haul_sources(owner) {
+            if pathfinder.is_reachable(start, tile) {
+                candidates.push((distance(start, tile) + 100, work, tile));
             }
         }
-        deliver(&trap_blueprints, &trap_crates, &mut candidates);
-        deliver(&door_blueprints, &door_crates, &mut candidates);
 
         // Трупы в Кладбище (`FetchCorpseTask`).
         for (index, creature) in self.creatures.iter().enumerate() {
@@ -2595,6 +2577,140 @@ impl World {
             }
         }
         (candidates, prisoner_requests)
+    }
+
+    fn crate_haul_sources(&self, owner: u8) -> Vec<(HaulWork, Point)> {
+        // Ящики к чертежам (`TrapDeliveries.next` по видам).
+        let under_way_objects: Vec<WorldObjectId> = self
+            .creatures
+            .iter()
+            .filter_map(|creature| match creature.haul_work {
+                Some(HaulWork::Crate { object, .. }) => Some(object),
+                _ => None,
+            })
+            .collect();
+        let under_way_blueprints: Vec<BlueprintRef> = self
+            .creatures
+            .iter()
+            .filter_map(|creature| match creature.haul_work {
+                Some(HaulWork::Crate { blueprint, .. }) => Some(blueprint),
+                _ => None,
+            })
+            .collect();
+        let mut promised: Vec<WorldObjectId> = Vec::new();
+        let mut deliver = |blueprints: &[(BlueprintRef, i16)],
+                           crates: &[(WorldObjectId, i16, Point)],
+                           sources: &mut Vec<(HaulWork, Point)>| {
+            for &(blueprint, type_id) in blueprints {
+                if under_way_blueprints.contains(&blueprint) {
+                    continue;
+                }
+                for &(object, crate_type, crate_tile) in crates {
+                    if crate_type == type_id
+                        && !promised.contains(&object)
+                        && !under_way_objects.contains(&object)
+                    {
+                        promised.push(object);
+                        sources.push((HaulWork::Crate {
+                            object, blueprint, phase: HaulPhase::Fetch,
+                        }, crate_tile));
+                        break;
+                    }
+                }
+            }
+        };
+        let trap_blueprints: Vec<(BlueprintRef, i16)> = self
+            .traps
+            .iter()
+            .enumerate()
+            .filter(|(_, trap)| trap.blueprint && trap.owner_id == owner)
+            .map(|(index, trap)| (BlueprintRef::Trap(index), i16::from(trap.trap_id)))
+            .collect();
+        let door_blueprints: Vec<(BlueprintRef, i16)> = self
+            .door_entries()
+            .filter(|(_, door)| door.blueprint && door.owner_id == owner)
+            .map(|(door_id, door)| (BlueprintRef::Door(door_id), i16::from(door.door_id)))
+            .collect();
+        let mut trap_crates: Vec<(WorldObjectId, i16, Point)> = Vec::new();
+        let mut door_crates: Vec<(WorldObjectId, i16, Point)> = Vec::new();
+        for (&room_index, storage) in &self.workshops {
+            let Some(room) = self.rooms.get(room_index as usize) else { continue };
+            if room.owner_id != owner || room.destroyed {
+                continue;
+            }
+            for krate in &storage.crates {
+                if krate.hauled_by.is_some() {
+                    continue;
+                }
+                let Some(object) = self.object(krate.object) else { continue };
+                let Some(tile) = position_tile([object.position[0], object.position[2]]) else {
+                    continue;
+                };
+                match krate.kind {
+                    ResearchableType::Trap => trap_crates.push((krate.object, krate.type_id, tile)),
+                    ResearchableType::Door => door_crates.push((krate.object, krate.type_id, tile)),
+                    _ => {}
+                }
+            }
+        }
+        let mut sources = Vec::new();
+        deliver(&trap_blueprints, &trap_crates, &mut sources);
+        deliver(&door_blueprints, &door_crates, &mut sources);
+        sources
+    }
+
+    /// TaskManager registers tasks on entity additions, not when a worker
+    /// first sees them. Keep scores dynamic but preserve that creation age
+    /// across worker/path/room eligibility changes.
+    fn sync_haul_task_ages(&mut self, kwd: &KwdFile) {
+        let mut owners: Vec<u8> = self.players.iter().copied()
+            .filter(|&owner| owner >= KEEPER1_ID as u8).collect();
+        owners.sort_unstable();
+        let mut keys = Vec::new();
+        for (id, creature) in self.creatures() {
+            if creature.condition != CreatureCondition::Unconscious || creature.health.is_none() {
+                continue;
+            }
+            for &owner in &owners {
+                if owner == creature.owner_id {
+                    keys.push((owner, HaulTaskKey::Rescue(id)));
+                } else if self.keeper(owner).is_some_and(|keeper| keeper.is_enemy(i16::from(creature.owner_id)))
+                    && !(self.keeper_ai_attrs.contains_key(&owner)
+                        && creature.no_prisoner_mask & super::keeper_ai_battles::no_prisoner_bit(owner) != 0)
+                {
+                    keys.push((owner, HaulTaskKey::Capture(id)));
+                }
+            }
+        }
+        for (id, creature) in self.creatures() {
+            if creature.has_map_position() && creature.condition == CreatureCondition::Dead
+                && creature.dead_body_since.is_some()
+                && kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id))
+                    .is_some_and(|def| def.has_flag(ok_assets::kwd::creatures::creature_flag::GENERATE_DEAD_BODY))
+            {
+                keys.extend(owners.iter().map(|&owner| (owner, HaulTaskKey::Corpse(id))));
+            }
+        }
+        for (id, object) in self.objects() {
+            if let Some((_, owner, _)) = self.fetch_task_source(kwd, id, object) {
+                keys.push((owner, HaulTaskKey::FetchObject(id)));
+            }
+        }
+        for &owner in &owners {
+            keys.extend(self.crate_haul_sources(owner).into_iter().map(|(work, _)| (owner, work.creation_key())));
+        }
+        // A crate being actively collected remains a pending fetch task
+        // until completion, so an interruption does not reset its age.
+        for (_, creature) in self.creatures() {
+            if let Some(work @ HaulWork::Crate { phase: HaulPhase::Fetch, .. }) = creature.haul_work {
+                keys.push((creature.owner_id, work.creation_key()));
+            }
+        }
+        let live: HashSet<_> = keys.iter().copied().collect();
+        self.dig_tasks.haul_created.retain(|key, _| live.contains(key));
+        for (owner, key) in keys {
+            self.dig_tasks.push_haul(owner, key);
+        }
     }
 }
 
@@ -3597,7 +3713,7 @@ mod tests {
         fn queue_candidate(kind: WorkKind, points: u32, serial: u64) -> TaskCandidate {
             TaskCandidate {
                 points,
-                created: Some(serial),
+                created: serial,
                 creature: WorldCreatureId(0),
                 start: (0, 0),
                 tile: (1, 1),
@@ -3608,7 +3724,7 @@ mod tests {
         fn crate_candidate(points: u32) -> TaskCandidate {
             TaskCandidate {
                 points,
-                created: None,
+                created: 0,
                 creature: WorldCreatureId(0),
                 start: (0, 0),
                 tile: (1, 1),
@@ -3938,6 +4054,41 @@ mod tests {
             let stored = world.object(crate_object).expect("crate");
             assert_eq!(stored.owner_id, PLAYER);
             assert_eq!(stored.position, [1.0, super::super::FLOOR_HEIGHT, 1.0]);
+        }
+    }
+
+    #[test]
+    fn equal_score_terrain_and_carry_tasks_choose_the_older_one() {
+        let mut kwd = crate_fetch_kwd();
+        kwd.terrain_tiles.as_mut().unwrap().get_mut(&1).unwrap().flags |= terrain_flag::ATTACKABLE;
+        let mut rng = JavaRandom::new(9);
+        let claim = (7, 5);
+        let worker = WorldCreatureId(0);
+        for crate_first in [false, true] {
+            let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+            let mut target = None;
+            if crate_first {
+                target = Some(drop_crate(&mut world, 5.0, 5.0, PLAYER));
+                // The task exists even during a tick with no unemployed workers.
+                world.assign_diggers(&kwd, Vec::new(), 0.0, &mut rng);
+            }
+            world.tile_mut(claim.0, claim.1).unwrap().set_owner_id(NEUTRAL);
+            world.sync_dig_tasks(&kwd, &[claim]);
+            let target = target.unwrap_or_else(|| drop_crate(&mut world, 5.0, 5.0, PLAYER));
+
+            // Both jobs are one tile away and have priority 100.
+            world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 1.0, &mut rng);
+
+            let ground_age = world.dig_tasks.queue[&(PLAYER, claim)].serial;
+            let haul_age = world.dig_tasks.haul_created[&(PLAYER, HaulTaskKey::FetchObject(target))];
+            if crate_first {
+                assert!(haul_age < ground_age);
+                assert!(matches!(world.creatures[worker.0].haul_work,
+                    Some(HaulWork::FetchObject { object, .. }) if object == target));
+            } else {
+                assert!(ground_age < haul_age);
+                assert_eq!(world.creatures[worker.0].dig_work.unwrap().tile, claim);
+            }
         }
     }
 

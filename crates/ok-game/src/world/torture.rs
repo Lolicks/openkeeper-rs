@@ -211,6 +211,11 @@ mod tests {
     fn victim_is_tortured_and_converted() {
         let (kwd, mut world) = fixture();
         let victim = WorldCreatureId(0);
+        let creature = &mut world.creatures[victim.0];
+        creature.set_scripted_hero_objective(ok_assets::kwd::things::objective::SEND_TO_ACTION_POINT, ENEMY, 5);
+        creature.waypoint_step = Some(super::super::hero_parties::WaypointStep::Next { id: 5 });
+        creature.waypoint_destination = Some((5, (4, 4)));
+        creature.player_objective = Some(1);
         drop_flag(&mut world, victim);
         world.tick_torturing(&kwd, 1.0 / 30.0);
         assert!(world.creatures[victim.0].tortured);
@@ -218,8 +223,11 @@ mod tests {
         assert_eq!(world.creatures[victim.0].control_id, OWNER);
         // Здоровье падает на torture_hp_change раз в интервал.
         world.game_time = 1.1;
+        world.take_game_events();
+        world.set_damage(victim, 7);
         world.tick_health(&kwd, 1.1, 1.0 / 30.0);
-        assert_eq!(world.creatures[victim.0].health.expect("health").current, 95);
+        assert_eq!(world.creatures[victim.0].health.expect("health").current, 88);
+        assert!(world.take_game_events().iter().any(|e| e.event_type == GameEventType::CreatureHurt));
         // Секунды пыток: 1, 2 — ещё враг; 3 — обращение.
         world.tick_torturing(&kwd, 1.0 / 30.0);
         assert_eq!(world.creatures[victim.0].owner_id, ENEMY);
@@ -230,7 +238,35 @@ mod tests {
         world.tick_torturing(&kwd, 1.0 / 30.0);
         assert_eq!(world.creatures[victim.0].owner_id, OWNER);
         assert!(!world.creatures[victim.0].tortured);
-        assert!(world.creatures[victim.0].tortured_info.is_none());
+        let creature = &world.creatures[victim.0];
+        assert!(creature.tortured_info.is_none());
+        assert_eq!(creature.hero_objective_kind(), ok_assets::kwd::things::objective::NONE);
+        assert_eq!(creature.hero_objective_target(), 0);
+        assert_eq!(creature.hero_objective_action_point_id, 0);
+        assert!(creature.waypoint_step.is_none());
+        assert!(creature.waypoint_destination.is_none());
+        assert_eq!(creature.player_objective(), Some(1));
+    }
+
+    #[test]
+    fn interrogated_room_is_revealed_only_to_the_interrogating_keeper() {
+        let (mut kwd, mut world) = fixture();
+        kwd.creatures.as_mut().unwrap().get_mut(&2).unwrap().job_class = u8::MAX;
+        let room = world.rooms.iter().position(|room| !room.destroyed).unwrap();
+        world.rooms[room].owner_id = ENEMY;
+        let tile = world.rooms[room].coordinates[0];
+        let uninvolved = 5;
+        world.fog = Some(super::super::fog::FogOfWar::new(uninvolved, world.width, world.height, &kwd));
+        assert!(!world.is_explored(tile.0, tile.1));
+        world.set_torture_random_seed(0); // nextInt(2) = 1 (INFO_ROOM)
+        world.reveal_information(&kwd, OWNER, ENEMY, 2);
+        assert!(world.keeper_info[&(OWNER, ENEMY)].rooms_revealed.contains(&(room as u32)));
+        assert!(!world.is_explored(tile.0, tile.1));
+
+        world.fog = Some(super::super::fog::FogOfWar::new(uninvolved, world.width, world.height, &kwd));
+        world.set_torture_random_seed(0);
+        world.reveal_information(&kwd, uninvolved, ENEMY, 2);
+        assert!(world.is_explored(tile.0, tile.1));
     }
 
     /// Спавн `SpawnType.DROP` на чужой Пыточной (`getCreatureStateByMapLocation`)
@@ -1490,8 +1526,18 @@ impl World {
                     creature.tortured_info = None;
                     creature.owner_id = chamber_owner;
                     creature.control_id = chamber_owner;
+                    // CreatureController.convertCreature removes Objective, not
+                    // the separate campaign PlayerObjective marker.
                     creature.kill_player = None;
+                    creature.hero_objective_kind = ok_assets::kwd::things::objective::NONE;
+                    creature.hero_objective_target = 0;
+                    creature.hero_objective_action_point_id = 0;
+                    creature.hero_objective_player_id = 0;
+                    creature.waypoint_destination = None;
+                    creature.waypoint_step = None;
+                    creature.gold_theft = None;
                     creature.ai_state = None;
+                    creature.recorded_state = None;
                     creature.stop_navigation();
                 }
                 self.emit_game_event(
@@ -1565,9 +1611,7 @@ impl World {
                 .or_default()
                 .rooms_revealed
                 .insert(index);
-            if let Some(fog) = self.fog_of_war_mut() {
-                fog.reveal_script_tiles(&tiles, true);
-            }
+            self.reveal_script_tiles_for(player, &tiles, true);
         }
     }
 

@@ -155,6 +155,8 @@ enum AreaTarget {
     Trap(usize),
 }
 
+use super::SpellEntity;
+
 impl World {
     /// Порт `ShotSystem.processTick`: один ход каждого выстрела. Новые
     /// дочерние выстрелы вступают в игру со следующего такта, как
@@ -297,6 +299,17 @@ impl World {
         target_trap: Option<usize>,
         shooter: Option<ShotSource>,
     ) -> bool {
+        let entity = target.map(SpellEntity::Creature).or_else(|| target_trap.map(SpellEntity::Trap));
+        self.create_addressed_shot(kwd, shot_id, shot_data1, shot_data2, owner_id, position, entity, shooter)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn create_addressed_shot(
+        &mut self, kwd: &KwdFile, shot_id: u8, shot_data1: i32, shot_data2: i32, owner_id: u8,
+        position: [f32; 3], entity: Option<SpellEntity>, shooter: Option<ShotSource>,
+    ) -> bool {
+        let target = match entity { Some(SpellEntity::Creature(id)) => Some(id), _ => None };
+        let target_trap = match entity { Some(SpellEntity::Trap(id)) => Some(id), _ => None };
         let Some(definition) = kwd.shots.as_ref().and_then(|shots| shots.get(&shot_id)) else {
             return false;
         };
@@ -325,15 +338,63 @@ impl World {
             rotation: 0.0,
         };
         // `ShotsController.createShot`: `notifyShotHit` до урона.
-        if let Some(target) = target {
-            self.notify_shot_hit(kwd, shot_id, target);
+        if let Some(id) = target {
+            self.notify_shot_hit(kwd, shot_id, id);
+        } else if let Some(entity) = entity {
+            self.notify_noncreature_shot_hit(kwd, shot_id, entity);
         }
-        let hit = target.map(ShotHitThing::Creature).or_else(|| target_trap.map(ShotHitThing::Trap));
-        self.shot_hit_thing_damage(kwd, definition, &shot, hit, false);
+        if let Some(entity) = entity.filter(|e| !matches!(e, SpellEntity::Creature(_))) {
+            if definition.parsed_damage_type() == Some(ShotDamageType::HitThing) {
+                self.damage_spell_entity(entity, shot_data1);
+            }
+        } else {
+            self.shot_hit_thing_damage(kwd, definition, &shot, target.map(ShotHitThing::Creature), false);
+        }
         self.shot_damage_area(kwd, definition, &shot);
-        // `ShotsController.createShot`: `damage` затем `process`.
-        self.shot_process(kwd, &shot, target);
+        self.shot_process_addressed(kwd, &shot, entity);
         true
+    }
+
+    fn damage_spell_entity(&mut self, entity: SpellEntity, amount: i32) {
+        match entity {
+            SpellEntity::Creature(id) => self.set_damage(id, amount),
+            SpellEntity::Object(id) => { self.damage_object(id, amount); }
+            SpellEntity::Door(id) => { self.damage_door(id, amount); }
+            SpellEntity::Trap(index) => self.damage_positioned_trap(index, amount),
+            // The visual pile has no Health component.
+            SpellEntity::StoredGold { .. } => {}
+        }
+    }
+
+    fn notify_noncreature_shot_hit(&mut self, kwd: &KwdFile, shot_id: u8, entity: SpellEntity) {
+        let Some(pos) = self.spell_entity_position(entity) else { return };
+        let (kind, id, attached, mat) = match entity {
+            SpellEntity::Object(id) => {
+                let t = self.object(id).unwrap().object_id;
+                (ThingFlag::Object, t, Some(GameEventEntity::Object(id)), kwd.objects.as_ref().and_then(|defs| defs.get(&t)).map(|def| def.material))
+            }
+            SpellEntity::Door(id) => {
+                let t = self.door(id).unwrap().door_id;
+                (ThingFlag::Door, t, Some(GameEventEntity::Door(id)), kwd.doors.as_ref().and_then(|defs| defs.get(&t)).map(|def| def.material))
+            }
+            SpellEntity::Trap(index) => {
+                let t = self.traps[index].trap_id;
+                (ThingFlag::Trap, t, None, kwd.traps.as_ref().and_then(|defs| defs.get(&t)).map(|def| def.material))
+            }
+            SpellEntity::StoredGold { .. } => {
+                let t = super::STORED_GOLD_OBJECT_ID;
+                (ThingFlag::Object, t, None, kwd.objects.as_ref().and_then(|defs| defs.get(&t)).map(|def| def.material))
+            }
+            SpellEntity::Creature(_) => return,
+        };
+        let mut e = GameEvent::new(GameEventType::ShotHit).at_position(pos);
+        e.subject_kind = Some(ThingFlag::Shot);
+        e.subject_id = i32::from(shot_id);
+        e.target_kind = Some(kind);
+        e.target_id = i32::from(id);
+        e.entity = attached;
+        e.target_material = mat;
+        self.emit_game_event(e);
     }
 
     /// The wall furniture can be a training spell's direct target. Just
@@ -397,6 +458,11 @@ impl World {
     /// параллельно с Java подключены процессоры, опирающиеся на
     /// существующие системы мира; остальные — no-op (см. заголовок).
     fn shot_process(&mut self, kwd: &KwdFile, shot: &WorldShot, target: Option<WorldCreatureId>) {
+        self.shot_process_addressed(kwd, shot, target.map(SpellEntity::Creature));
+    }
+
+    fn shot_process_addressed(&mut self, kwd: &KwdFile, shot: &WorldShot, entity: Option<SpellEntity>) {
+        let target = match entity { Some(SpellEntity::Creature(id)) => Some(id), _ => None };
         let Some(definition) = kwd.shots.as_ref().and_then(|shots| shots.get(&shot.shot_id)) else {
             return;
         };
@@ -473,8 +539,8 @@ impl World {
                 }
             }
             Some(ShotProcessType::ModifyHealth) => {
-                if let Some(target) = target {
-                    self.set_damage(target, -shot.shot_data1);
+                if let Some(entity) = entity {
+                    self.damage_spell_entity(entity, shot.shot_data1.wrapping_neg());
                 }
             }
             Some(ShotProcessType::Turncoat) => {
@@ -566,14 +632,14 @@ impl World {
             }
             Some(ShotProcessType::InstantaneousHit) => {
                 if definition.death_shot_id != 0 {
-                    self.create_shot(
+                    self.create_addressed_shot(
                         kwd,
                         definition.death_shot_id,
                         shot.shot_data1,
                         shot.shot_data2,
                         shot.owner_id,
                         shot.position,
-                        target,
+                        entity,
                         None,
                     );
                 }
@@ -633,9 +699,8 @@ impl World {
                 // тайле цели заменяются новым существом у того же места,
                 // эффект 324 эмитится у каждого тела, а триггер и
                 // идентичность прежнего существа переходят к новому.
-                if let Some(target) = target {
-                    if let Some(tile) =
-                        self.creature(target).and_then(|creature| position_tile(creature.pose.position))
+                if let Some(pos) = entity.and_then(|target| self.spell_entity_position(target)) {
+                    if let Some(tile) = position_tile([pos[0], pos[2]])
                     {
                         let bodies: Vec<WorldCreatureId> = self
                             .creatures()
@@ -646,42 +711,15 @@ impl World {
                             .map(|(id, _)| id)
                             .collect();
                         for id in bodies {
-                            let (position, rotation, trigger_id, name, blood_type) = {
-                                let creature = &self.creatures[id.0];
-                                (
-                                    creature.pose.position,
-                                    creature.pose.rotation,
-                                    creature.trigger_id,
-                                    creature.name.clone(),
-                                    creature.blood_type.clone(),
-                                )
-                            };
+                            let [x, z] = self.creatures[id.0].pose.position;
                             // `emitEffect(RAISE_DEAD_EFFECT_ID, позиция тела, 0)`.
                             self.emit_shot_effect(
                                 RAISE_DEAD_EFFECT_ID,
-                                [position[0], super::FLOOR_HEIGHT, position[1]],
+                                [x, super::FLOOR_HEIGHT, z],
                             );
-                            self.end_possession_mana(id);
-                            let old = &mut self.creatures[id.0];
-                            old.removed = true;
-                            old.possessed_movement = None;
-                            old.fall = None;
-                            old.falling = false;
-                            old.creature_pay = None;
-                            if let Some(new_id) = self.spawn_creature(
-                                kwd,
-                                shot.shot_data1 as i16,
-                                shot.owner_id,
-                                position,
-                                1,
-                                super::creatures::SpawnKind::Place,
-                            ) {
-                                let created = &mut self.creatures[new_id.0];
-                                created.pose.rotation = rotation;
-                                created.trigger_id = trigger_id;
-                                created.name = name;
-                                created.blood_type = blood_type;
-                            }
+                            self.turn_creature_into_another(
+                                kwd, id, shot.owner_id, shot.shot_data1 as i16,
+                            );
                         }
                     }
                 }
@@ -871,6 +909,14 @@ impl World {
                     // эффектов в точке, где стоит цель.
                     if let Some(position) = self.creature(target).map(|creature| creature.position()) {
                         self.emit_shot_visual_effects(definition, position);
+                    }
+                } else if let Some(entity) = entity {
+                    if let Some(pos) = self.spell_entity_position(entity) {
+                        let water = position_tile([pos[0], pos[2]]).and_then(|p| self.tile(p.0, p.1))
+                            .and_then(|tile| self.terrain(kwd, tile))
+                            .is_some_and(|t| t.has_flag(terrain_flag::WATER));
+                        self.damage_spell_entity(entity, if water { shot.shot_data1.wrapping_mul(2) } else { shot.shot_data1 });
+                        self.emit_shot_visual_effects(definition, pos);
                     }
                 }
             }
@@ -1570,7 +1616,7 @@ impl World {
             if (x0..x1).contains(&i32::from(creature_tile.0))
                 && (y0..y1).contains(&i32::from(creature_tile.1))
                 && creature.owner_id != flight.owner_id
-                && creature.health.is_some_and(|health| health.current > 0)
+                && creature.health.is_some()
             {
                 hits.push(id);
             }
@@ -1657,7 +1703,7 @@ impl World {
             if creature.has_map_position()
                 && position_tile(creature.pose.position) == Some(point)
                 && creature.owner_id != owner_id
-                && creature.health.is_some_and(|health| health.current > 0)
+                && creature.health.is_some()
             {
                 targets.push((AreaTarget::Creature(id), creature.position()));
             }
@@ -1680,7 +1726,7 @@ impl World {
         if !gas {
             for (id, door) in self.doors_at(point) {
                 if door.owner_id != owner_id
-                    && door.health.is_some_and(|health| health.current > 0)
+                    && door.health.is_some()
                 {
                     targets.push((
                         AreaTarget::Door(id),
@@ -1692,7 +1738,7 @@ impl World {
                 if !trap.removed
                     && trap.point == Some(point)
                     && trap.owner_id != owner_id
-                    && trap.health > 0
+                    && !trap.blueprint
                 {
                     targets.push((
                         AreaTarget::Trap(index),
@@ -2227,6 +2273,35 @@ mod tests {
     }
 
     #[test]
+    fn area_damage_requires_health_component_not_positive_hit_points() {
+        let ranged = shot_definition(1, 0, 0, 100, ShotDamageType::RangeFromOrigin, ShotCollideType::None);
+        let constant = shot_definition(2, 0, 0, 100, ShotDamageType::Constant, ShotCollideType::None);
+        let (kwd, mut world) = world_with(5, vec![1; 5], vec![ranged.clone(), constant.clone()]);
+        let down = world.push_test_creature([1.0, 0.0], ENEMY, false, false);
+        let standing = world.push_test_creature([3.0, 0.0], ENEMY, false, false);
+        world.creatures[down.0].condition = crate::world::CreatureCondition::Unconscious;
+        world.creatures[down.0].health.as_mut().unwrap().current = 0;
+        let mut flight = shot_at([2.0, 1.0, 0.0], [0.0; 3], 100);
+        flight.shot_data1 = 100;
+        flight.shot_data2 = 2;
+
+        world.shot_damage_area(&kwd, &ranged, &flight);
+        assert_eq!(world.creatures[down.0].damage(), Some(50));
+        assert_eq!(world.creatures[standing.0].damage(), Some(25));
+        world.shot_damage_area(&kwd, &constant, &flight);
+        assert_eq!(world.creatures[down.0].damage(), Some(150));
+
+        // The dead body still has Position, but no Health component.
+        world.creatures[down.0].condition = crate::world::CreatureCondition::Dead;
+        world.creatures[down.0].health = None;
+        world.creatures[down.0].damage = None;
+        world.creatures[standing.0].damage = None;
+        world.shot_damage_area(&kwd, &ranged, &flight);
+        assert_eq!(world.creatures[down.0].damage(), None);
+        assert_eq!(world.creatures[standing.0].damage(), Some(50));
+    }
+
+    #[test]
     fn held_creature_has_no_spatial_projectile_or_inferno_target() {
         let area = shot_definition(1, 0, 0, 100, ShotDamageType::RangeFromOrigin, ShotCollideType::EnemyCreatures);
         let constant = shot_definition(2, 0, 0, 100, ShotDamageType::Constant, ShotCollideType::EnemyCreatures);
@@ -2636,9 +2711,9 @@ mod tests {
         assert_eq!(creature.cast_pending, None);
     }
 
-    /// `FREEZE` вселённое существо не берёт.
+    /// FreezeSystem needs CreatureAi: possession defers thaw without restarting the timer.
     #[test]
-    fn freeze_expires_without_disrupting_continued_possession() {
+    fn expired_freeze_waits_for_possession_to_end() {
         let (kwd, mut world) = world_with(5, vec![1; 5], vec![process_shot(ShotProcessType::Freeze)]);
         let enemy = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
         world.creatures[enemy.0].possessed_movement =
@@ -2647,9 +2722,14 @@ mod tests {
         assert!(world.create_shot(&kwd, 1, 5, 0, PLAYER, [0.0, 1.0, 0.0], Some(enemy), None));
         assert!(!world.creatures[enemy.0].frozen.unwrap().applied_to_ai);
         world.tick_freeze(5.0);
-        assert!(world.creatures[enemy.0].frozen.is_none());
+        assert!(world.creatures[enemy.0].frozen.is_some());
         assert!(world.creatures[enemy.0].possessed_movement.is_some());
         assert_ne!(world.creatures[enemy.0].ai_state(), Some(super::super::AiState::Stunned));
+
+        assert!(world.end_possession(enemy));
+        world.tick_freeze(5.0);
+        assert!(world.creatures[enemy.0].frozen.is_none());
+        assert!(world.creatures[enemy.0].landed_pending_idle);
     }
 
     /// Мгновенный `HIT_THING` с неположительным уроном применяет

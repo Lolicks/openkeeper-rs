@@ -272,7 +272,7 @@ impl World {
     }
 
     /// `TaskManager.assignTask` для работ настроения.
-    fn assign_job(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, job: u32, time: f64, rng: &mut JavaRandom) -> bool {
+    pub(super) fn assign_job(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, job: u32, time: f64, rng: &mut JavaRandom) -> bool {
         match job {
             job_type::RESEARCH => self.assign_research_task(kwd, id, def, rng),
             job_type::MANUFACTURE => self.assign_manufacture_task(kwd, id, def, rng),
@@ -285,7 +285,11 @@ impl World {
             job_type::DRINK => self.go_gambling(kwd, id, def, time, rng),
             job_type::SULK => self.assign_sulk_task(kwd, id, def),
             job_type::LEAVE => self.assign_leave_task(kwd, id, false),
-            job_type::EXPLORE => self.assign_explore_task(kwd, id, rng),
+            job_type::EXPLORE => {
+                let Some(tile) = self.explore_job_tile(kwd, id) else { return false };
+                self.set_mood_work(id, MoodWork::new(MoodTask::Explore, tile));
+                true
+            }
             job_type::REBEL => {
                 if self.assign_leave_task(kwd, id, true) {
                     return true;
@@ -303,6 +307,23 @@ impl World {
         }
     }
 
+    /// TaskManager.isTaskAvailable probes these jobs without assignment.
+    pub(super) fn other_happy_job_available(
+        &mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, job: u32,
+        time: f64, rng: &mut JavaRandom,
+    ) -> bool {
+        match job {
+            job_type::TRAIN => self.train_available(kwd, id, time, rng),
+            job_type::DRINK => self.drink_available(kwd, id, rng),
+            job_type::SULK => self.sulk_job_tile(kwd, id, def).is_some(),
+            job_type::LEAVE => self.leave_work(kwd, id, false).is_some(),
+            job_type::EXPLORE => self.explore_job_tile(kwd, id).is_some(),
+            job_type::REBEL => self.leave_work(kwd, id, true).is_some()
+                || i16::from(self.creatures[id.0].owner_id) != GOOD_PLAYER_ID,
+            _ => false,
+        }
+    }
+
     /// `setAssignedTask`: новая задача снимает прежнюю.
     fn set_mood_work(&mut self, id: WorldCreatureId, work: MoodWork) {
         let creature = &mut self.creatures[id.0];
@@ -312,21 +333,29 @@ impl World {
 
     /// `SULK`: только спящее существо с кроватью, до которой можно дойти.
     fn assign_sulk_task(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature) -> bool {
-        if !self.has_lair(id) || def.attributes.time_sleep == 0 {
-            return false;
-        }
-        let Some(tile) = self.lair_location(id) else { return false };
-        if !self.task_reachable(kwd, id, tile) {
-            return false;
-        }
+        let Some(tile) = self.sulk_job_tile(kwd, id, def) else { return false };
         self.set_mood_work(id, MoodWork::new(MoodTask::Sulk, tile));
         true
+    }
+
+    fn sulk_job_tile(&self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature) -> Option<Point> {
+        if !self.has_lair(id) || def.attributes.time_sleep == 0 {
+            return None;
+        }
+        let tile = self.lair_location(id)?;
+        self.task_reachable(kwd, id, tile).then_some(tile)
     }
 
     /// `TaskManager.assignLeaveTask`: ближайший по прямой портал (квадрат
     /// расстояния `float` до его середины, первый из равных). Бунтарь берёт
     /// только порталы своего хранителя и только достижимые.
     pub(super) fn assign_leave_task(&mut self, kwd: &KwdFile, id: WorldCreatureId, rebel: bool) -> bool {
+        let Some(work) = self.leave_work(kwd, id, rebel) else { return false };
+        self.set_mood_work(id, work);
+        true
+    }
+
+    fn leave_work(&self, kwd: &KwdFile, id: WorldCreatureId, rebel: bool) -> Option<MoodWork> {
         let creature = &self.creatures[id.0];
         let [x, z] = creature.pose.position;
         let mut nearest = None;
@@ -349,38 +378,33 @@ impl World {
                 nearest_distance = distance;
             }
         }
-        let Some((room, (cx, cz))) = nearest else { return false };
-        let (Ok(tx), Ok(tz)) = (u16::try_from(cx), u16::try_from(cz)) else { return false };
+        let (room, (cx, cz)) = nearest?;
+        let (tx, tz) = (u16::try_from(cx).ok()?, u16::try_from(cz).ok()?);
         let work = MoodWork::new(MoodTask::Leave { room }, (tx, tz));
-        if rebel {
-            let reachable = position_tile(work.target()).is_some_and(|target| self.task_reachable(kwd, id, target));
-            if !reachable {
-                return false;
-            }
+        if rebel && !position_tile(work.target()).is_some_and(|target| self.task_reachable(kwd, id, target)) {
+            return None;
         }
-        self.set_mood_work(id, work);
-        true
+        Some(work)
     }
 
     /// `EXPLORE`: до 20 случайных тайлов (x, затем y), первый ничейный, не
     /// твёрдый и достижимый.
-    fn assign_explore_task(&mut self, kwd: &KwdFile, id: WorldCreatureId, rng: &mut JavaRandom) -> bool {
+    fn explore_job_tile(&mut self, kwd: &KwdFile, id: WorldCreatureId) -> Option<Point> {
         if self.width == 0 || self.height == 0 {
-            return false;
+            return None;
         }
         for _ in 0..EXPLORE_TRIES {
-            let x = rng.next_int(u32::from(self.width)) as u16;
-            let z = rng.next_int(u32::from(self.height)) as u16;
+            let x = self.utils_random.next_int(u32::from(self.width)) as u16;
+            let z = self.utils_random.next_int(u32::from(self.height)) as u16;
             let Some(tile) = self.tile(x, z) else { continue };
             if tile.owner_id == NEUTRAL_PLAYER_ID
                 && !Self::has_flag(kwd, tile.terrain_id, terrain_flag::SOLID)
                 && self.task_reachable(kwd, id, (x, z))
             {
-                self.set_mood_work(id, MoodWork::new(MoodTask::Explore, (x, z)));
-                return true;
+                return Some((x, z));
             }
         }
-        false
+        None
     }
 
     /// `isValid` задачи настроения.

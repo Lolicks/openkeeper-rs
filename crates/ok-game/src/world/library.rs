@@ -388,6 +388,12 @@ mod tests {
                     },
                 ),
             ])),
+            objects: Some([(OBJECT_SPELL_BOOK_ID, ok_assets::kwd::catalog::GameObject {
+                object_id: OBJECT_SPELL_BOOK_ID,
+                flags: ok_assets::kwd::catalog::object_flag::PLACEABLE
+                    | ok_assets::kwd::catalog::object_flag::OBJECT_TYPE_SPELL_BOOK,
+                ..Default::default()
+            })].into()),
             keeper_spells: Some(BTreeMap::from([(
                 1,
                 KeeperSpell {
@@ -493,6 +499,18 @@ mod tests {
                 (4, 4),
             ]
         );
+    }
+
+    #[test]
+    fn nonplaceable_book_is_not_shelved() {
+        let (mut kwd, mut world) = library_world();
+        kwd.objects.as_mut().unwrap().get_mut(&OBJECT_SPELL_BOOK_ID).unwrap().flags &=
+            !ok_assets::kwd::catalog::object_flag::PLACEABLE;
+        let room = world.tile(3, 3).unwrap().room_id.unwrap();
+        let book = spawn_book(&mut world, 3, 3, ResearchableType::Spell, 1);
+        world.tick_loose_objects(&kwd);
+        assert!(world.object(book).is_some());
+        assert_eq!(world.library(room).unwrap().used_capacity(), 0);
     }
 
     /// E16: свободная книга на тайле Библиотеки кладётся на полку, получает

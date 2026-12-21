@@ -265,7 +265,7 @@ impl World {
 
     /// `FiveByFiveRotatedController` (в `RoomControllerFactory` — единственная
     /// комната с такой раскладкой) — Сердце Подземелья.
-    fn is_dungeon_heart(&self, kwd: &KwdFile, room_index: u32) -> bool {
+    pub(super) fn is_dungeon_heart(&self, kwd: &KwdFile, room_index: u32) -> bool {
         let room = &self.rooms[room_index as usize];
         kwd.rooms_by_terrain_id
             .as_ref()
@@ -1164,6 +1164,21 @@ mod tests {
     /// E1: стартовое золото уровня кладётся в Сердце, а его вместимость
     /// (`MAX_GOLD_PER_DUNGEON_HEART_TILE * 16`) входит в `goldMax`.
     #[test]
+    fn captured_heart_with_custom_id_registers_the_new_keepers_center() {
+        let (mut kwd, _) = heart_world(0);
+        let heart = kwd.rooms_by_terrain_id.as_mut().unwrap().values_mut()
+            .find(|room| room.tile_construction == TileConstruction::FiveByFiveRotated).unwrap();
+        heart.room_id = 73;
+        let other = PLAYER + 1;
+        let mut world = World::new(&kwd, &[PLAYER, other]).unwrap();
+        let index = world.rooms.iter().position(|room| room.room_id == 73).unwrap() as u32;
+        let center = world.rooms[index as usize].center();
+        assert_eq!(world.keeper(other).unwrap().dungeon_heart_location(), None);
+        world.transfer_room(&kwd, index, other);
+        assert_eq!(world.keeper(other).unwrap().dungeon_heart_location(), center);
+    }
+
+    #[test]
     fn starting_gold_goes_to_dungeon_heart_and_counts_in_gold_max() {
         let (_kwd, world) = heart_world(2500);
         let heart = heart_room(&world);
@@ -1214,7 +1229,10 @@ mod tests {
     /// E2: свободная куча золота на тайле Сердца поглощается хранилищем.
     #[test]
     fn loose_gold_on_dungeon_heart_is_absorbed() {
-        let (kwd, mut world) = heart_world(0);
+        let (mut kwd, mut world) = heart_world(0);
+        use ok_assets::kwd::catalog::{GameObject, object_flag};
+        kwd.objects = Some([(1, GameObject { object_id: 1,
+            flags: object_flag::PLACEABLE | object_flag::OBJECT_TYPE_GOLD, ..GameObject::default() })].into());
         let heart = heart_room(&world);
         spawn_gold(&mut world, 3, 3, 400);
 

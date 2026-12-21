@@ -2726,6 +2726,29 @@ mod tests {
     }
 
     #[test]
+    fn computer_player_setting_skips_keeper_ai_without_removing_the_keeper() {
+        let (mut kwd, enabled) = fixture();
+        assert!(enabled.keeper_ai.contains_key(&4));
+        let mut disabled = World::new_with_keeper_ai(&kwd, &[4], false).unwrap();
+        assert!(disabled.keeper(4).is_some());
+        disabled.tick_keeper_ai(&kwd);
+        assert!(disabled.keeper_ai.is_empty());
+        assert!(disabled.keeper_ai_attrs.is_empty());
+
+        use ok_assets::kwd::catalog::Player;
+        kwd.players.as_mut().unwrap().insert(3, Player { player_id: 3, ..Player::default() });
+        let enabled = World::skirmish(&kwd, "4:1").unwrap();
+        let disabled = World::skirmish_with_keeper_ai(&kwd, "4:1", false).unwrap();
+        assert!(enabled.keeper_ai.contains_key(&4));
+        assert!(disabled.keeper(4).unwrap().is_ai());
+        assert!(disabled.keeper_ai.is_empty());
+        assert_eq!(
+            disabled.keeper(4).unwrap().mana(), 0,
+            "disabling KeeperAiSystem also suppresses preset starting mana",
+        );
+    }
+
+    #[test]
     fn skirmish_respects_lobby_selection() {
         use ok_assets::kwd::catalog::{Player, AiType};
         let (mut kwd, _) = fixture();

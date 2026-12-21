@@ -216,8 +216,7 @@ impl World {
             // в `fall_recovery` такт сна не пропускает.
             if creature.condition != super::CreatureCondition::Mobile
                 || creature.fall.is_some()
-                || creature.hand_carried
-                || creature.removed
+                || !creature.has_creature_ai()
             {
                 continue;
             }
@@ -932,6 +931,25 @@ mod tests {
         assert_eq!(world.creatures[0].damage, None);
 
         world.creatures[0].hand_carried = false;
+        world.tick_sleep(&kwd, 4000.0);
+        assert_eq!(world.creatures[0].sleep.unwrap().sleep_need, 10 * 30);
+    }
+
+    #[test]
+    fn possessed_creature_does_not_accrue_sleep_fatigue() {
+        let (kwd, mut world) = fixture();
+        let id = WorldCreatureId(0);
+        let sleep = world.creatures[0].sleep.as_mut().unwrap();
+        sleep.last_sleep_time = 0.0;
+        sleep.sleep_need = 0;
+        world.set_possessed_movement(id, [0.0, 0.0], 0.0, 0.0);
+
+        world.tick_sleep(&kwd, 4000.0);
+        assert_eq!(world.creatures[0].sleep.unwrap().last_sleep_time, 0.0);
+        assert_eq!(world.creatures[0].sleep.unwrap().sleep_need, 0);
+        assert!(world.creatures[0].damage.is_none());
+
+        world.end_possession(id);
         world.tick_sleep(&kwd, 4000.0);
         assert_eq!(world.creatures[0].sleep.unwrap().sleep_need, 10 * 30);
     }

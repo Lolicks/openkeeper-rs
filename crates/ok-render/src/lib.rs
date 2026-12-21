@@ -11,6 +11,7 @@
 //! неиспользуемые Windows-функции не считаются мёртвым кодом.
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
+mod activity_sound;
 pub mod ceiling;
 pub mod campaign;
 pub mod charred;
@@ -36,6 +37,7 @@ pub mod cursor;
 pub mod cutscene;
 mod cinematic_rail;
 pub mod disco_view;
+mod effect_clip;
 pub mod effects;
 #[cfg(any(windows, test))]
 mod frame_profile;

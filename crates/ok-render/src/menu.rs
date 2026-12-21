@@ -23,7 +23,7 @@ use ok_audio::{AudioEngine, SoundHandle, Volumes};
 use ok_ui::{DrawCommand, DrawKind, Screen, UiDocument, UiNode};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -315,19 +315,30 @@ pub(crate) struct DisplaySettings {
     pub anisotropy: u32,
     pub gamma: bool,
     pub hz: u32,
+    pub depth_bits: u32,
 }
 
 impl Default for DisplaySettings {
     fn default() -> Self {
         Self { resolution: None, fullscreen: false, vsync: true, samples: 0, anisotropy: 1,
-            gamma: true, hz: 0 }
+            gamma: true, hz: 0, depth_bits: 16 }
     }
 }
 
 impl DisplaySettings {
-    pub const CONTROLS: [&'static str; 7] =
+    pub const CONTROLS: [&'static str; 8] =
         ["resolution", "fullscreen", "verticalSync", "antialiasing", "anisotropicFiltering",
-         "gammaCorrection", "refreshRate"];
+         "gammaCorrection", "refreshRate", "bitDepth"];
+
+    /// Device-supported fallback depth precisions; old hardware defaults
+    /// to 16-bit just as previous versions of the port did.
+    pub fn depth_order(self) -> [u32; 3] {
+        match self.depth_bits {
+            32 => [32, 24, 16],
+            24 => [24, 16, 32],
+            _ => [16, 24, 32],
+        }
+    }
 
     fn from_properties(progress: &CampaignProgress, boolean: impl Fn(&str, bool) -> bool) -> Self {
         let number = |key| progress.get(key).and_then(|s| s.parse::<u32>().ok());
@@ -338,6 +349,8 @@ impl DisplaySettings {
             vsync: boolean("VSync", true),
             gamma: boolean("GammaCorrection", DisplaySettings::default().gamma),
             hz: number("Frequency").unwrap_or(0),
+            depth_bits: number("DepthBits").filter(|bits| [16, 24, 32].contains(bits))
+                .unwrap_or_else(|| Self::default().depth_bits),
             samples: number("Samples").filter(|v| [2, 4, 8].contains(v)).unwrap_or(0),
             anisotropy: number("Anisotropy").filter(|v| [2, 4, 8, 16].contains(v)).unwrap_or(1),
         }
@@ -346,7 +359,7 @@ impl DisplaySettings {
     pub fn save(self, progress: &mut CampaignProgress) {
         let (width, height) = self.resolution.unwrap_or_default();
         for (name, value) in [("Width", width), ("Height", height),
-            ("Samples", self.samples), ("Anisotropy", self.anisotropy)] {
+            ("Samples", self.samples), ("Anisotropy", self.anisotropy), ("DepthBits", self.depth_bits)] {
             progress.set(name, value.to_string());
         }
         progress.set("Fullscreen", self.fullscreen.to_string());
@@ -369,6 +382,7 @@ impl DisplaySettings {
             "fullscreen" => self.fullscreen = !self.fullscreen,
             "verticalSync" => self.vsync = !self.vsync,
             "gammaCorrection" => self.gamma = !self.gamma,
+            "bitDepth" => self.depth_bits = match self.depth_bits { 16 => 24, 24 => 32, _ => 16 },
             "antialiasing" => self.samples = match self.samples { 0 => 2, 2 => 4, 4 => 8, _ => 0 },
             "anisotropicFiltering" => self.anisotropy = if self.anisotropy >= 16 { 1 } else { self.anisotropy * 2 },
             _ => {}
@@ -381,6 +395,7 @@ impl DisplaySettings {
             "fullscreen" => if self.fullscreen { "On" } else { "Off" }.into(),
             "verticalSync" => if self.vsync { "On" } else { "Off" }.into(),
             "gammaCorrection" => if self.gamma { "On" } else { "Off" }.into(),
+            "bitDepth" => format!("{} bit", self.depth_bits),
             "refreshRate" if !self.fullscreen => "Desktop".into(),
             "refreshRate" if self.hz == 0 => "Auto".into(),
             "refreshRate" => format!("{} Hz", self.hz),
@@ -473,6 +488,7 @@ pub(crate) struct MenuSettings {
     pub(crate) mouse_invert: bool,
     /// `USE_CURSORS`: собственный курсор DK2 вместо системного.
     pub(crate) use_cursors: bool,
+    pub(crate) computer_player: bool,
 }
 
 impl Default for MenuSettings {
@@ -492,6 +508,7 @@ impl Default for MenuSettings {
             mouse_sensitivity: 1.0,
             mouse_invert: false,
             use_cursors: true,
+            computer_player: true,
         }
     }
 }
@@ -530,6 +547,7 @@ impl MenuSettings {
             mouse_sensitivity: float(KEY_MOUSE_SENSITIVITY, defaults.mouse_sensitivity),
             mouse_invert: boolean(KEY_MOUSE_INVERT, defaults.mouse_invert),
             use_cursors: boolean(KEY_USE_CURSORS, defaults.use_cursors),
+            computer_player: boolean("ComputerPlayer", defaults.computer_player),
         }
     }
 
@@ -550,6 +568,7 @@ impl MenuSettings {
         put(KEY_MOUSE_SENSITIVITY, self.mouse_sensitivity.to_string());
         put(KEY_MOUSE_INVERT, self.mouse_invert.to_string());
         put(KEY_USE_CURSORS, self.use_cursors.to_string());
+        put("ComputerPlayer", self.computer_player.to_string());
     }
 
     /// Громкости для [`AudioEngine::set_volumes`].
@@ -680,6 +699,78 @@ fn fallback_campaign_choices(progress: &CampaignProgress, full_moon: bool) -> Ve
 }
 
 
+struct FrontendTransition<'a> {
+    path: u16,
+    target: &'a str,
+    static_path: Option<u16>,
+}
+
+impl<'a> FrontendTransition<'a> {
+    fn parse(action: &'a str) -> Option<Self> {
+        let values = action.strip_prefix("doTransition(")?.strip_suffix(')')?;
+        let mut values = values.split(',').map(str::trim);
+        let path = values.next()?.parse().ok()?;
+        let target = values.next().filter(|target| !target.is_empty())?;
+        let static_path = match values.next()? {
+            "null" => None,
+            value => Some(value.parse().ok()?),
+        };
+        values.next().is_none().then_some(Self { path, target, static_path })
+    }
+}
+
+struct FrontendMotion {
+    target: String,
+    static_path: Option<u16>,
+    started: Instant,
+    entries: Vec<KcsEntry>,
+    origin: [f32; 3],
+    rail: crate::cinematic_rail::Rail,
+    rotations: Vec<crate::player_camera::Quat>,
+}
+
+impl FrontendMotion {
+    fn new(transition: &FrontendTransition<'_>, entries: Vec<KcsEntry>,
+           origin: [f32; 3], mut camera: PlayerCamera, started: Instant) -> Option<Self> {
+        if entries.is_empty() {
+            return None;
+        }
+        let mut positions = Vec::with_capacity(entries.len());
+        let mut rotations = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            camera.apply_sweep_entry(entry, origin);
+            positions.push(camera.eye);
+            rotations.push(crate::player_camera::Quat::from_axes(camera.left, camera.up, camera.dir));
+        }
+        Some(Self {
+            target: transition.target.into(), static_path: transition.static_path,
+            started, entries, origin, rail: crate::cinematic_rail::Rail::new(positions), rotations,
+        })
+    }
+
+    /// Cinematic.JME samples the Catmull–Rom rail by distance and interpolates yaw/pitch/roll and FOV.
+    /// Its onStop callback applies the last key exactly before the next screen.
+    fn sample(&self, elapsed: f32, camera: &mut PlayerCamera) -> bool {
+        let duration = self.entries.len() as f32 / 30.0;
+        if elapsed >= duration {
+            if let Some(last) = self.entries.last() {
+                camera.apply_sweep_entry(last, self.origin);
+            }
+            return true;
+        }
+        if self.entries.len() == 1 {
+            camera.apply_sweep_entry(&self.entries[0], self.origin);
+        } else {
+            let (eye, i, t) = self.rail.sample(elapsed, duration);
+            camera.eye = eye;
+            [camera.left, camera.up, camera.dir] = self.rotations[i].slerp(self.rotations[i + 1], t).axes();
+            let a = self.entries[i].lens;
+            camera.set_sweep_fov(a + (self.entries[i + 1].lens - a) * t);
+        }
+        false
+    }
+}
+
 #[cfg(windows)]
 struct MenuApp {
     choices: Vec<CampaignLevel>,
@@ -758,6 +849,7 @@ struct MenuApp {
     cutscene_frame_size: Option<(u32, u32)>,
     /// Очередь следующих роликов intro (`BullfrogIntro.tgq` -> `INTRO.TGQ`).
     cutscene_queue: Vec<CutsceneDef>,
+    frontend_motion: Option<FrontendMotion>,
     /// Локальное лобби (`LobbyState` + `LocalLobby`): участники, карта,
     /// готовность. Создаётся при `startSkirmish`, живёт до запуска уровня.
     lobby: Option<LocalLobby>,
@@ -799,7 +891,7 @@ impl MenuApp {
         // Попап подтверждения не собирается `UiDocument` (это `<popup>`),
         // поэтому добавляем его синтетическим экраном с оригинальными текстами.
         doc.screens.push(confirm_screen());
-        apply_texts(&mut doc, &assets.texts);
+        apply_texts(&mut doc, &assets);
         prepare_extra_screens(&mut doc);
 
         // Оригинальные EngineTextures нужны только для команд-картинок;
@@ -872,6 +964,7 @@ impl MenuApp {
             cutscene_frame: None,
             cutscene_frame_size: None,
             cutscene_queue: Vec::new(),
+            frontend_motion: None,
             lobby: None,
             lobby_selection: 0,
             map_selection: 0,
@@ -987,7 +1080,7 @@ impl MenuApp {
 
     /// Запустить катсцену (порт `playLevelWonCutscene` + `showCutscene`).
     ///
-    /// Чёрный экран `cutscene` получает название ролика из `Text.str`,
+    /// Чёрный экран `cutscene` получает локализованное название ролика,
     /// речь ментора и TGQ-ролик играет [`CutscenePlayer`]. Звукоряд меню
     /// умолкает на время катсцены (Java отключает `FrontEndSounds`).
     fn start_cutscene(&mut self, def: CutsceneDef, to_debriefing: bool) {
@@ -1005,12 +1098,8 @@ impl MenuApp {
             def.click,
             def.level
         );
-        let mut player = CutscenePlayer::open(&self.dk2_root, def.clone(), self.audio.as_ref());
-        // Без речи Java запускает ролик сразу, без паузы на чтение названия.
-        if def.speech_id.is_none() {
-            player.update(cutscene::READING_DELAY_SECONDS);
-        }
-        let movie_name = crate::menu_assets::substitute(&def.movie, &self.assets.texts);
+        let movie_name = self.assets.substitute(&def.movie);
+        let player = CutscenePlayer::open(&self.dk2_root, def, self.audio.as_ref());
         if let Some(screen) = self.doc.screen_mut(CUTSCENE_SCREEN) {
             screen.set_text("cutsceneMovieName", &movie_name);
         }
@@ -1062,6 +1151,8 @@ impl MenuApp {
                 };
                 if !playing {
                     player.finish_speech();
+                    // Reading time starts after this frame detects the end of speech.
+                    return;
                 }
             }
             player.update_with_audio(dt, self.audio.as_ref());
@@ -1106,18 +1197,11 @@ impl MenuApp {
         }
     }
 
-    /// Пропуск катсцены (Esc/Space/Enter/ЛКМ): сразу к следующему экрану.
-    fn skip_cutscene(&mut self) {
-        {
-            let Some(player) = self.cutscene.as_mut() else {
-                return;
-            };
-            log::warn!("меню: катсцена пропущена");
-            player.skip();
+    /// Stop only the currently playing movie; its normal completion advances the intro queue.
+    fn skip_cutscene_movie(&mut self) {
+        if self.cutscene.as_mut().is_some_and(CutscenePlayer::skip_movie) {
+            self.finish_cutscene();
         }
-        // Пропуск intro пропускает всю последовательность роликов.
-        self.cutscene_queue.clear();
-        self.finish_cutscene();
     }
 
     /// Загрузить 3D-фронтенд ровно один раз. Камеру здесь не ставим: в
@@ -1141,28 +1225,66 @@ impl MenuApp {
         self.frontend = Some(frontend);
     }
 
-    /// Запись свипа камеры из `Data/Paths.WAD` (`EnginePath251.KCS` и т.п.):
-    /// первая по `first=true`, иначе последняя (Java на стопе перехода
-    /// применяет последнюю запись свипа, `Cinematic.onStop`).
-    fn sweep_entry(&self, path_name: &str, first: bool) -> Option<KcsEntry> {
-        let wad_path = self.dk2_root.join("Data").join("Paths.WAD");
-        let wad = match WadFile::open(&wad_path) {
-            Ok(wad) => wad,
-            Err(error) => {
-                log::warn!("меню: {}: {error}", wad_path.display());
-                return None;
-            }
-        };
+    fn sweep_entries(&self, path_name: &str) -> Option<Vec<KcsEntry>> {
+        let wad_path = ok_assets::kwd::resolve_real_file_name(
+            &self.dk2_root, Path::new("Data/Paths.WAD"),
+        ).ok()?;
+        let wad = WadFile::open(&wad_path).ok()?;
         let target = format!("{path_name}.KCS");
-        let name = wad
-            .wad_file_entries()
-            .find(|entry| entry.eq_ignore_ascii_case(&target))?;
+        let name = wad.wad_file_entries().find(|entry| entry.eq_ignore_ascii_case(&target))?;
         let data = wad.get_file_data(name).ok()?;
-        let kcs = KcsFile::parse(&data).ok()?;
-        if first {
-            kcs.entries.first().copied()
+        Some(KcsFile::parse(&data).ok()?.entries)
+    }
+
+    fn sweep_entry(&self, path_name: &str, first: bool) -> Option<KcsEntry> {
+        let entries = self.sweep_entries(path_name)?;
+        if first { entries.first().copied() } else { entries.last().copied() }
+    }
+
+    fn transition_to(&mut self, path: u16, target: &str, static_path: Option<u16>) {
+        if self.doc.screen(target).is_none() {
+            return;
+        }
+        self.ensure_frontend();
+        let motion = if self.capture.is_none() {
+            self.frontend.as_ref().and_then(|frontend| {
+                let [x, z] = frontend_start_tile(frontend);
+                let entries = self.sweep_entries(&format!("EnginePath{path}"))?;
+                FrontendMotion::new(
+                    &FrontendTransition { path, target, static_path }, entries,
+                    [x, ok_game::world::FLOOR_HEIGHT, z], self.camera.clone(), Instant::now(),
+                )
+            })
         } else {
-            kcs.entries.last().copied()
+            None
+        };
+        if let Some(motion) = motion {
+            self.show_screen("empty");
+            motion.sample(0.0, &mut self.camera);
+            self.frontend_motion = Some(motion);
+        } else {
+            // Keep the menu usable with missing original assets.
+            if let Some(id) = static_path {
+                self.apply_camera_sweep(&format!("EnginePath{id}"), true);
+                self.show_screen_with_camera(target, false);
+            } else {
+                self.show_screen(target);
+            }
+        }
+    }
+
+    fn update_frontend_motion(&mut self) {
+        let Some(motion) = self.frontend_motion.take() else { return };
+        if !motion.sample(motion.started.elapsed().as_secs_f32(), &mut self.camera) {
+            self.frontend_motion = Some(motion);
+        } else {
+            if let Some(id) = motion.static_path {
+                self.apply_camera_sweep(&format!("EnginePath{id}"), true);
+            }
+            self.show_screen_with_camera(&motion.target, false);
+        }
+        if let Some(audio) = &self.audio {
+            audio.set_listener(ok_audio::Position::new(self.camera.eye[0], self.camera.eye[2]));
         }
     }
 
@@ -1201,7 +1323,7 @@ impl MenuApp {
     /// поэтому камера остаётся на последней записи 251.
     fn open_campaign_level(&mut self) {
         self.pending = None;
-        self.show_screen(SELECT_SCREEN);
+        self.transition_to(251, SELECT_SCREEN, None);
     }
 
     /// Пересчитать действие под указателем и залогировать смену hover.
@@ -1378,6 +1500,9 @@ impl MenuApp {
                     return;
                 }
                 Some("dropDown") if self.screen == OPTIONS_GRAPHICS => {
+                    if !DisplaySettings::CONTROLS.contains(&action.as_str()) {
+                        return;
+                    }
                     self.pending_display.change(&action, self.window.as_ref());
                     if let Some(screen) = self.doc.screen(OPTIONS_GRAPHICS) {
                         screen.set_drop_down_value(&action, &self.pending_display.label(&action));
@@ -1647,22 +1772,15 @@ impl MenuApp {
             }
             return;
         }
-        // `doTransition(...,selectCampaignLevel,...)` из XML: 3D-карта.
-        if action.starts_with("doTransition(") && action.contains(",selectCampaignLevel,") {
-            self.open_campaign_level();
-            return;
-        }
-        // Остальные `doTransition(id, screen, static)` просто меняют экран.
-        if let Some(target) = action
-            .strip_prefix("doTransition(")
-            .and_then(|rest| rest.strip_suffix(')'))
-            .and_then(|inner| inner.split(',').nth(1))
-        {
-            let target = target.trim();
-            if self.doc.screen(target).is_some() {
-                self.show_screen(target);
+        if let Some(transition) = FrontendTransition::parse(action) {
+            // This project deliberately keeps the multiplayer/network flow out of scope.
+            if transition.target == "multiplayer" {
+                self.show_screen(transition.target);
             } else {
-                log::warn!("меню: нет экрана {target} в действии {action}");
+                if transition.target == SELECT_SCREEN {
+                    self.pending = None;
+                }
+                self.transition_to(transition.path, transition.target, transition.static_path);
             }
             return;
         }
@@ -1705,6 +1823,10 @@ impl MenuApp {
     }
 
     fn show_screen(&mut self, screen: &str) {
+        self.show_screen_with_camera(screen, true);
+    }
+
+    fn show_screen_with_camera(&mut self, screen: &str, reset_camera: bool) {
         let was_map = self.screen == SELECT_SCREEN;
         let is_map = screen == SELECT_SCREEN;
         if was_map && !is_map {
@@ -1717,7 +1839,7 @@ impl MenuApp {
         self.spot_hover = None;
         self.dragging_slider = None;
         self.on_screen_start(screen);
-        if matches!(screen, "start" | "singlePlayer" | BRIEFING_SCREEN) {
+        if reset_camera && matches!(screen, "start" | "singlePlayer" | BRIEFING_SCREEN) {
             self.ensure_frontend();
             match screen {
                 "singlePlayer" => self.apply_camera_sweep("EnginePath274", true),
@@ -1728,7 +1850,7 @@ impl MenuApp {
         if is_map {
             prepare_map_buttons(&mut self.doc);
             self.ensure_frontend();
-            self.apply_camera_sweep("EnginePath251", false);
+            if reset_camera { self.apply_camera_sweep("EnginePath251", false); }
             self.choices = if self.frontend.is_none() {
                 fallback_campaign_choices(&self.progress, crate::full_moon::is_full_moon_now())
             } else {
@@ -1754,9 +1876,11 @@ impl MenuApp {
             }
             OPTIONS_GRAPHICS => {
                 self.pending_display = self.settings.display;
-                if let Some(page) = self.doc.screen(OPTIONS_GRAPHICS) {
+                if let Some(page) = self.doc.screen_mut(OPTIONS_GRAPHICS) {
+                    prepare_graphics_backend_ui(&mut page.root);
+                    page.set_drop_down_value("openGl", "Direct3D 9");
                     page.set_checked("gammaCorrection", self.pending_display.gamma);
-                    for key in ["resolution", "antialiasing", "anisotropicFiltering", "refreshRate"] {
+                    for key in ["resolution", "antialiasing", "anisotropicFiltering", "refreshRate", "bitDepth"] {
                         page.set_drop_down_value(key, &self.pending_display.label(key));
                     }
                     page.set_checked("fullscreen", self.pending_display.fullscreen);
@@ -1772,7 +1896,7 @@ impl MenuApp {
                 self.apply_settings_to_control_screen();
             }
             HISCORES_SCREEN => fill_hiscores(&mut self.doc, &self.dk2_root, &self.assets.texts),
-            MOVIES_SCREEN => fill_movies(&mut self.doc, &self.progress, &self.assets.texts),
+            MOVIES_SCREEN => fill_movies(&mut self.doc, &self.progress, &self.assets),
             CREDITS_SCREEN => {
                 self.credits_scroll = 0.0;
                 self.credits_last = Instant::now();
@@ -1964,7 +2088,7 @@ impl MenuApp {
         self.map_selection = lobby.selected_map_index().unwrap_or(0);
         self.lobby = Some(lobby);
         self.lobby_selection = 0;
-        self.show_screen(SKIRMISH_LOBBY_SCREEN);
+        self.transition_to(271, SKIRMISH_LOBBY_SCREEN, Some(273));
     }
 
     /// Перезаполнить экраны лобби из состояния (`showSkirmishLobbyScreen`
@@ -2021,8 +2145,8 @@ impl MenuApp {
         match kind {
             Some(LevelType::CustomMpd) => self.show_screen(CUSTOM_MPD_MAP_SCREEN),
             Some(LevelType::MPD) => self.show_screen("myPetDungeon"),
-            Some(LevelType::Level | LevelType::Secret) => self.open_campaign_level(),
-            _ => self.show_screen("singlePlayer"),
+            Some(LevelType::Level | LevelType::Secret) => self.transition_to(254, SELECT_SCREEN, None),
+            _ => self.transition_to(272, "singlePlayer", Some(274)),
         }
     }
 
@@ -2036,10 +2160,15 @@ impl MenuApp {
             &self.dk2_root,
             &level,
         );
+        let campaign = matches!(level.kind, LevelType::Level | LevelType::Secret);
         self.pending = Some(level);
         // Новая «карточка менеджера» в Java: выбор существ по типам с нуля.
         self.hud_creature_selection.clear();
-        self.show_screen(BRIEFING_SCREEN);
+        if campaign {
+            self.transition_to(253, BRIEFING_SCREEN, None);
+        } else {
+            self.show_screen_with_camera(BRIEFING_SCREEN, false);
+        }
     }
 
     /// `startLevel(campaign)`: запустить `pending` в дочернем процессе.
@@ -2545,7 +2674,7 @@ impl MenuApp {
 
         let elapsed = self.start.elapsed().as_secs_f32();
         // 3D-карта кампании: сцена строится каждый кадр (база внутри клона).
-        let frontend_scene = if matches!(
+        let frontend_scene = if self.frontend_motion.is_some() || matches!(
             self.screen.as_str(), "start" | "singlePlayer" | SELECT_SCREEN | BRIEFING_SCREEN
         ) {
             self.frontend.as_ref().map(|frontend| {
@@ -2702,9 +2831,12 @@ impl ApplicationHandler for MenuApp {
                 event_loop.exit();
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                // Катсцену пропускают Esc/Space/Enter (до обработки экранов).
-                if event.state == ElementState::Pressed
-                    && self.cutscene.is_some()
+                if self.frontend_motion.is_some() {
+                    // This cinematic displays Java's empty screen, not the destination's controls.
+                    return;
+                }
+                // Swallow skip keys during speech too, but only MovieState responds on release.
+                if self.cutscene.is_some()
                     && matches!(
                         event.physical_key,
                         PhysicalKey::Code(
@@ -2712,7 +2844,9 @@ impl ApplicationHandler for MenuApp {
                         )
                     )
                 {
-                    self.skip_cutscene();
+                    if event.state == ElementState::Released {
+                        self.skip_cutscene_movie();
+                    }
                     return;
                 }
                 if event.state == ElementState::Pressed && !event.repeat && self.game.is_none()
@@ -2748,17 +2882,29 @@ impl ApplicationHandler for MenuApp {
                 ..
             } => {
                 self.dragging_slider = None;
+                if self.cutscene.as_mut().is_some_and(CutscenePlayer::release_pointer) {
+                    self.finish_cutscene();
+                }
             }
             WindowEvent::MouseInput {
                 button: MouseButton::Left,
                 state: ElementState::Pressed,
                 ..
             } => {
-                // ЛКМ по катсцене — пропуск, а не клик по UI.
-                if self.cutscene.is_some() {
-                    self.skip_cutscene();
+                if let Some(player) = &mut self.cutscene {
+                    player.press_pointer();
                 } else {
                     self.click(event_loop);
+                }
+            }
+            WindowEvent::Touch(touch) => {
+                if let Some(player) = &mut self.cutscene {
+                    match touch.phase {
+                        TouchPhase::Started => player.press_pointer(),
+                        TouchPhase::Cancelled => player.cancel_pointer(),
+                        TouchPhase::Ended if player.release_pointer() => self.finish_cutscene(),
+                        _ => {}
+                    }
                 }
             }
             WindowEvent::Resized(size) => {
@@ -2779,6 +2925,7 @@ impl ApplicationHandler for MenuApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(audio) = &self.audio { audio.tick_throttle(); }
         self.poll_game();
         self.update_loading();
         if self.game.is_some() {
@@ -2792,6 +2939,14 @@ impl ApplicationHandler for MenuApp {
         // Катсцена требует покадрового `dt`, даже без оконных событий.
         if self.cutscene.is_some() {
             self.update_cutscene();
+        }
+        if self.frontend_motion.is_some() {
+            self.update_frontend_motion();
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16)));
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return;
         }
         if self.screen == CREDITS_SCREEN {
             self.update_credits();
@@ -3375,6 +3530,22 @@ fn prepare_button(button: &mut UiNode, label: &str) {
 }
 
 /// Дать ползункам/чекбоксам/спискам минимальный видимый размер.
+/// The bundled Java layout advertises two features not supplied by the
+/// D3D9 backend. Do not give the user fake checkboxes for those features.
+fn prepare_graphics_backend_ui(node: &mut UiNode) {
+    node.children.retain(|child| {
+        !child.children.iter().any(|control| matches!(control.id.as_deref(), Some("ssao" | "hdTextures")))
+    });
+    if node.children.iter().any(|control| control.id.as_deref() == Some("openGl")) {
+        for label in node.children.iter_mut().filter(|child| child.tag == "text") {
+            label.attrs.insert("text".into(), "Renderer:".into());
+        }
+    }
+    for child in &mut node.children {
+        prepare_graphics_backend_ui(child);
+    }
+}
+
 fn prepare_controls(node: &mut UiNode) {
     if node.tag == "control" {
         match node.attrs.get("name").map(String::as_str) {
@@ -3600,7 +3771,7 @@ fn fill_hiscores(doc: &mut UiDocument, dk2_root: &Path, texts: &HashMap<u32, Str
 }
 
 /// `generateMovieList`: список роликов с locked-состоянием.
-fn fill_movies(doc: &mut UiDocument, progress: &CampaignProgress, texts: &HashMap<u32, String>) {
+fn fill_movies(doc: &mut UiDocument, progress: &CampaignProgress, assets: &MenuAssets) {
     let Some(screen) = doc.screen_mut(MOVIES_SCREEN) else {
         return;
     };
@@ -3610,7 +3781,7 @@ fn fill_movies(doc: &mut UiDocument, progress: &CampaignProgress, texts: &HashMa
     list.children.clear();
     for def in cutscene::cutscenes() {
         let viewable = cutscene_viewable(def, progress);
-        let name = crate::menu_assets::substitute(&def.movie, texts);
+        let name = assets.substitute(&def.movie);
         let label = if viewable {
             name
         } else {
@@ -3988,22 +4159,22 @@ fn apply_credits_scroll(doc: &mut UiDocument, scroll: f32) {
     }
 }
 
-/// Развернуть `${menu.N}` и `${PROP.VERSION}` прямо в узлах разметки.
-fn apply_texts(doc: &mut UiDocument, texts: &HashMap<u32, String>) {
+/// Развернуть ссылки на словари прямо в узлах разметки.
+fn apply_texts(doc: &mut UiDocument, assets: &MenuAssets) {
     for screen in &mut doc.screens {
-        substitute_node(&mut screen.root, texts);
+        substitute_node(&mut screen.root, assets);
     }
 }
 
-fn substitute_node(node: &mut UiNode, texts: &HashMap<u32, String>) {
+fn substitute_node(node: &mut UiNode, assets: &MenuAssets) {
     if let Some(text) = &node.text {
-        let replaced = crate::menu_assets::substitute(text, texts);
+        let replaced = assets.substitute(text);
         if replaced != *text {
             node.text = Some(replaced);
         }
     }
     for child in &mut node.children {
-        substitute_node(child, texts);
+        substitute_node(child, assets);
     }
 }
 
@@ -4055,6 +4226,15 @@ fn highlight(commands: &mut [DrawCommand], label: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn computer_player_setting_defaults_on_and_reads_profile_override() {
+        let mut profile = super::CampaignProgress::new("unused.properties");
+        assert!(super::MenuSettings::load(&profile).computer_player);
+        profile.set("ComputerPlayer", "false");
+        assert!(!super::MenuSettings::load(&profile).computer_player);
+        assert!(profile.to_properties().contains("ComputerPlayer(bool)=false"));
+    }
+
     use super::*;
 
     fn temp_properties(tag: &str) -> PathBuf {
@@ -4290,12 +4470,26 @@ mod tests {
     }
 
     #[test]
+    fn depth_settings_cycle_with_adapter_safe_fallback_order() {
+        let mut display = DisplaySettings::default();
+        assert_eq!(display.depth_order(), [16, 24, 32]);
+        for (selected, expected) in [(24, [24, 16, 32]), (32, [32, 24, 16]), (16, [16, 24, 32])] {
+            display.cycle("bitDepth");
+            assert_eq!(display.depth_bits, selected);
+            assert_eq!(display.depth_order(), expected);
+        }
+        let mut progress = CampaignProgress::new("unused.properties");
+        progress.set("DepthBits", "8");
+        assert_eq!(MenuSettings::load(&progress).display.depth_bits, 16);
+    }
+
+    #[test]
     fn menu_settings_round_trip_through_properties() {
         let path = temp_properties("round-trip");
         let mut progress = CampaignProgress::new(&path);
         let settings = MenuSettings {
             display: DisplaySettings { resolution: Some((1280, 720)), fullscreen: true,
-                vsync: false, samples: 4, anisotropy: 8, gamma: true, hz: 120 },
+                vsync: false, samples: 4, anisotropy: 8, gamma: true, hz: 120, depth_bits: 24 },
             master_volume: 0.25,
             music_volume: 0.5,
             voice_volume: 0.75,
@@ -4308,6 +4502,7 @@ mod tests {
             mouse_sensitivity: 1.5,
             mouse_invert: true,
             use_cursors: false,
+            computer_player: false,
             output: ok_audio::mixer::OutputMode::Headphones,
         };
         settings.save(&mut progress);
@@ -4446,4 +4641,27 @@ fn offline_map_thumbnail_uses_java_palette_indexes() {
     tile.terrain_id = 2;
     assert_eq!(map_thumbnail_index(&kwd, 10, 10, 1, 2, &tile), 8);
     assert_eq!(map_thumbnail_index(&kwd, 10, 10, 0, 2, &tile), 46);
+}
+
+#[test]
+fn menu_cinematic_samples_between_authored_keys_then_holds_the_last_pose() {
+    let spec = FrontendTransition::parse("doTransition(253, briefing, null)").unwrap();
+    assert_eq!((spec.path, spec.target, spec.static_path), (253, "briefing", None));
+    let skirmish = FrontendTransition::parse("doTransition(271,skirmishLobby,273)").unwrap();
+    assert_eq!(skirmish.static_path, Some(273));
+    assert!(FrontendTransition::parse("doTransition(271,screen,null,spurious)").is_none());
+    let key = KcsEntry {
+        position: [0., 0., 0.], direction: [1., 0., 0.],
+        left: [0., 0., 1.], up: [0., -1., 0.], lens: 0.5, near: 0.1,
+    };
+    let end = KcsEntry { position: [12., 0., 0.], lens: 0.9, ..key };
+    let mut camera = PlayerCamera::new(CameraPreset::default(), [1., 1.]);
+    let motion = FrontendMotion::new(&spec, vec![key, end], [3., 1., 4.],
+        camera.clone(), Instant::now()).unwrap();
+    assert!(!motion.sample(0., &mut camera));
+    assert_eq!(camera.eye, [3., 1., 4.]);
+    assert!(!motion.sample(1. / 30., &mut camera));
+    assert!((camera.eye[0] - 9.).abs() < 0.0001);
+    assert!(motion.sample(2. / 30., &mut camera));
+    assert_eq!(camera.eye, [15., 1., 4.]);
 }

@@ -8,7 +8,7 @@ use crate::{
     dungeon_heart::{DungeonHeartConstruction, HeartConstructionView, HeartPlug},
     navigation::JavaRandom, tile_selection::TileSelection,
     player_hand_input::{HandEntry, HandFeedback, HandInput, PlayerHands},
-    world::{KeeperSpellTarget, RoomSelection, WorldCreatureId, WorldDoorId, FLOOR_HEIGHT, OBJECT_PLUG_ID},
+    world::{KeeperSpellTarget, RoomSelection, SpellEntity, WorldDoorId, FLOOR_HEIGHT, OBJECT_PLUG_ID},
     triggers_logic::{TriggerEvent, TriggerState, TriggerSystem}, GameEvent, GameEventType, World,
 };
 
@@ -108,9 +108,10 @@ pub enum PlayerWorldAction {
     Door { player: u8, id: u8, tile: (i32, i32) },
     Trap { player: u8, id: u8, tile: (i32, i32) },
     ToggleDoor { player: u8, id: WorldDoorId },
-    Cast { player: u8, spell: i16, point: [f32; 2], target: Option<WorldCreatureId> },
+    Cast { player: u8, spell: i16, point: [f32; 2], target: Option<SpellEntity> },
     CancelCallToArms { player: u8 },
     Hand { player: u8, input: HandInput },
+    Cheat(crate::cheat_console::CheatType),
 }
 
 pub struct LevelSimulation {
@@ -237,7 +238,7 @@ impl LevelSimulation {
                 PlayerWorldAction::Cast { player, spell, point, target } => {
                     let target = match target {
                         Some(id) => {
-                            let Some(current) = world.keeper_spell_target(kwd, id) else { continue };
+                            let Some(current) = world.keeper_spell_entity(kwd, id) else { continue };
                             current
                         }
                         None => KeeperSpellTarget::NONE,
@@ -247,6 +248,7 @@ impl LevelSimulation {
                 PlayerWorldAction::CancelCallToArms { player } => {
                     world.cancel_call_to_arms(kwd, player, world.game_time());
                 }
+                PlayerWorldAction::Cheat(cheat) => crate::cheat_console::execute_cheat(world, kwd, cheat),
                 PlayerWorldAction::Hand { player, input } => {
                     if let Some(feedback) = self.hands.apply(world, kwd, player, input) {
                         self.hand_feedback.push((player, feedback));
@@ -562,6 +564,28 @@ mod tests {
         assert!(simulation.take_trigger_events().is_empty());
     }
 
+    #[test]
+    fn phrase_cheat_runs_on_first_unpaused_logic_tick() {
+        use crate::cheat_console::CheatType;
+        use crate::world::GameResult;
+
+        let (kwd, mut world) = flat_world();
+        let mut sim = LevelSimulation::local_session(&world, 0, 3);
+        sim.queue_player_action(PlayerWorldAction::Cheat(CheatType::WinLevel));
+        sim.set_paused(true, Duration::ZERO);
+        sim.advance_frame(&mut world, &kwd, Duration::from_secs(1), |_, _| {});
+        assert_eq!(world.game_result(3), GameResult::None);
+        sim.set_paused(false, Duration::from_secs(1));
+        let mut observed = None;
+        sim.advance_to(&mut world, &kwd, Duration::from_secs(2), |tick, world| {
+            if observed.is_none() && world.game_result(3) != GameResult::None {
+                observed = Some(tick);
+            }
+        });
+        assert_eq!(observed, Some(1));
+        assert_eq!(world.game_result(3), GameResult::Won);
+    }
+
     /// Ровная карта 4x3 из земли игрока 3 для проверки фазы `Steering`.
     fn flat_world() -> (KwdFile, World) {
         use ok_assets::kwd::terrain::{terrain_flag, Terrain};
@@ -696,7 +720,7 @@ mod tests {
             player: 3, input: HandInput::Pick(PickTarget::Creature(selected)),
         });
         simulation.queue_player_action(PlayerWorldAction::Cast {
-            player: 3, spell: 7, point: [1.0, 1.0], target: Some(selected),
+            player: 3, spell: 7, point: [1.0, 1.0], target: Some(SpellEntity::Creature(selected)),
         });
         let period = Duration::from_secs_f64(1.0 / f64::from(world.logic_ticks_per_second()));
         simulation.advance_to(&mut world, &kwd, period, |_, _| {});

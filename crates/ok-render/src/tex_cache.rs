@@ -186,6 +186,22 @@ impl TextureCache {
         self.find_entry(name).is_some()
     }
 
+    /// Source format, not whether the decoded ARGB happens to be opaque.
+    /// Java's png exporter passes EngineTextureEntry.alphaFlag to ImageUtil,
+    /// which explicitly chooses TYPE_INT_RGB versus TYPE_INT_ARGB.
+    pub(crate) fn source_alpha_channel(&self, name: &str) -> Option<bool> {
+        self.find_entry(name).map(|entry| entry.alpha_flag)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn put_test_engine_texture(&mut self, name: &str, alpha_flag: bool, pixel: u32) {
+        self.by_name.insert(name.into(), self.file.entries.len());
+        self.file.entries.push(ok_assets::textures::EngineTextureEntry {
+            name: name.into(), alpha_flag, ..ok_assets::textures::EngineTextureEntry::default()
+        });
+        self.put(name, 1, 1, vec![pixel]);
+    }
+
     /// Есть ли все кадры `prefix0..prefixN` (без декодирования).
     /// Порт проверки кадров атласа `TorchControl.createTexture`.
     pub fn has_frames(&self, prefix: &str, frames: usize) -> bool {

@@ -98,8 +98,9 @@ type MenuImage = (u32, u32, Vec<u32>);
 pub struct MenuAssets {
     /// Шрифты `(имя грани, актив)` в порядке 14, 20, 28, 36.
     pub fonts: Vec<(String, FontAsset)>,
-    /// Тексты `Text.str` по числовому индексу (`menu.N`/`speech.N` -> `N`).
+    /// Тексты `Text.str` для menu.N и ручных числовых подписей.
     pub texts: HashMap<u32, String>,
+    localized: HashMap<String, HashMap<u32, String>>,
     /// Логотип `(ширина, высота, пиксели 0xRRGGBBAA)`; `None`, если нет.
     pub logo: Option<(u32, u32, Vec<u32>)>,
     /// Каталог `Data/Text/Default` — откуда читаются STR-бандлы уровней.
@@ -126,7 +127,8 @@ impl MenuAssets {
             fonts.push(load_font(&path, face, size)?);
         }
 
-        let texts = load_texts(&text_dir.join("Text.str"))?;
+        let texts = load_texts(&game_file(&text_dir, "Text.str"))?;
+        let localized = optional_bundles(&text_dir);
 
         let frontend_wad = game_file(dk2_root, FRONTEND_WAD);
         let logo = match load_logo(&frontend_wad) {
@@ -140,6 +142,7 @@ impl MenuAssets {
         Ok(Self {
             fonts,
             texts,
+            localized,
             logo,
             text_dir,
             frontend_wad,
@@ -158,6 +161,17 @@ impl MenuAssets {
         name: &str,
     ) -> Result<HashMap<u32, String>, MenuAssetsError> {
         load_texts(&game_file(&self.text_dir, &format!("{name}.str")))
+    }
+
+    /// Resolves the same distinct names registered by Main.setupNiftyResourceBundles.
+    pub fn substitute(&self, text: &str) -> String {
+        substitute_with(text, |bundle, index| {
+            if bundle == "menu" {
+                self.texts.get(&index)
+            } else {
+                self.localized.get(bundle)?.get(&index)
+            }
+        })
     }
 
     /// Images in Java's converted Textures tree are relative archive
@@ -396,12 +410,30 @@ fn decode_png_rgba(
     Ok((info.width, info.height, pixels))
 }
 
-/// Заменить плейсхолдеры `${menu.N}`, `${speech.N}` и `${PROP.VERSION}`.
-///
-/// `N` — числовой ключ в [`MenuAssets::texts`]. Неизвестные плейсхолдеры
-/// (включая `N`, которого нет в карте) остаются в тексте как есть, чтобы
-/// вызывающий код мог показать их или подставить позже.
+fn optional_bundles(text_dir: &Path) -> HashMap<String, HashMap<u32, String>> {
+    let paths = [("speech".to_string(), "Speech.str".to_string())]
+        .into_iter()
+        .chain((1..=6).map(|index| {
+            (format!("mpd{index}"), format!("LEVELMPD{index}_BRIEFING.str"))
+        }));
+    paths.filter_map(|(alias, filename)| {
+        let path = game_file(text_dir, &filename);
+        match load_texts(&path) {
+            Ok(bundle) => Some((alias, bundle)),
+            Err(error) => {
+                log::debug!("меню: {error}");
+                None
+            }
+        }
+    }).collect()
+}
+
+/// Resolve placeholders for consumers that only use the numeric menu table.
 pub fn substitute(text: &str, texts: &HashMap<u32, String>) -> String {
+    substitute_with(text, |bundle, index| (bundle == "menu").then(|| texts.get(&index)).flatten())
+}
+
+fn substitute_with<'a>(text: &str, resolve: impl Fn(&str, u32) -> Option<&'a String>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
 
@@ -415,8 +447,15 @@ pub fn substitute(text: &str, texts: &HashMap<u32, String>) -> String {
         };
 
         let key = &after[..end];
-        match expand_placeholder(key, texts) {
-            Some(value) => out.push_str(&value),
+        let value = if key == "PROP.VERSION" {
+            Some(env!("CARGO_PKG_VERSION"))
+        } else {
+            key.split_once('.')
+                .and_then(|(bundle, index)| resolve(bundle, index.parse().ok()?))
+                .map(String::as_str)
+        };
+        match value {
+            Some(value) => out.push_str(value),
             None => {
                 out.push_str("${");
                 out.push_str(key);
@@ -428,20 +467,6 @@ pub fn substitute(text: &str, texts: &HashMap<u32, String>) -> String {
 
     out.push_str(rest);
     out
-}
-
-/// Значение одного плейсхолдера без `${` и `}`.
-fn expand_placeholder(key: &str, texts: &HashMap<u32, String>) -> Option<String> {
-    if key == "PROP.VERSION" {
-        return Some(env!("CARGO_PKG_VERSION").to_string());
-    }
-
-    let index = key
-        .strip_prefix("menu.")
-        .or_else(|| key.strip_prefix("speech."))?
-        .parse::<u32>()
-        .ok()?;
-    texts.get(&index).cloned()
 }
 
 #[cfg(test)]
@@ -484,7 +509,7 @@ mod tests {
         std::fs::write(&engine_wad, archive).unwrap();
 
         let assets = MenuAssets {
-            fonts: Vec::new(), texts: HashMap::new(), logo: None,
+            fonts: Vec::new(), texts: HashMap::new(), localized: HashMap::new(), logo: None,
             text_dir: directory.clone(), frontend_wad: directory.join("absent.wad"),
             engine_wad, images: RefCell::new(HashMap::new()),
         };
@@ -509,11 +534,20 @@ mod tests {
     }
 
     #[test]
-    fn replaces_menu_and_speech_placeholders() {
-        let texts = sample_texts();
-        assert_eq!(substitute("${menu.71}", &texts), "Single Player");
-        assert_eq!(substitute("${speech.72}", &texts), "Multiplayer");
-        assert_eq!(substitute("${menu.134}", &texts), "Credits");
+    fn resolves_menu_speech_and_mpd_by_bundle_even_when_ids_collide() {
+        let assets = MenuAssets {
+            fonts: Vec::new(),
+            texts: HashMap::from([(0, "menu name".into()), (1417, "wrong film title".into())]),
+            localized: HashMap::from([
+                ("speech".into(), HashMap::from([(1417, "Right film title".into())])),
+                ("mpd1".into(), HashMap::from([(0, "Pet Dungeon title".into())])),
+            ]),
+            logo: None, text_dir: PathBuf::new(), frontend_wad: PathBuf::new(),
+            engine_wad: PathBuf::new(), images: RefCell::new(HashMap::new()),
+        };
+        assert_eq!(assets.substitute("${menu.0} / ${speech.1417} / ${mpd1.0}"),
+            "menu name / Right film title / Pet Dungeon title");
+        assert_eq!(assets.substitute("${mpd2.0} ${speech.0}"), "${mpd2.0} ${speech.0}");
     }
 
     #[test]

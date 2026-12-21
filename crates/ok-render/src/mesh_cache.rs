@@ -4,7 +4,7 @@
 //! группировка по материалу. Для `Anim` берётся bind-поза кадра 0
 //! (`itab[0][i] + offsets[i][0]`), как в `KmfModelLoader.handleAnim`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -90,6 +90,68 @@ impl MeshData {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct MeshPickRay {
+    pub origin: [f32; 3],
+    pub direction: [f32; 3],
+    pub translation: [f32; 3],
+    pub yaw: f32,
+}
+
+impl MeshPickRay {
+    pub(crate) fn hit(self, mesh: &MeshData) -> Option<f32> {
+        mesh.ray_hit(self.origin, self.direction, self.translation, self.yaw)
+    }
+
+    fn may_hit(self, bounds: Option<([f32; 3], [f32; 3])>) -> bool {
+        let Some((min, max)) = bounds else { return true };
+        let (sin, cos) = self.yaw.sin_cos();
+        let rotate = |[x, y, z]: [f32; 3]| [x * cos - z * sin, y, x * sin + z * cos];
+        let relative = std::array::from_fn(|axis| self.origin[axis] - self.translation[axis]);
+        let dir = rotate(self.direction);
+        if dir.into_iter().any(|value| value != 0.0 && value.abs() < 1e-8) {
+            return true;
+        }
+        crate::scene::ray_aabb(rotate(relative), dir, min, max).is_some()
+    }
+}
+
+type PickBounds = ([f32; 3], [f32; 3]);
+
+/// Static and all-keyframe bounds in the same local axes as MeshData. Each
+/// anim vertex is a clamped lerp of two stored geometries, so it cannot
+/// leave the envelope. Zero covers missing static geometry index fallback.
+fn mesh_pick_bounds(kmf: &KmfFile) -> Option<PickBounds> {
+    let mut min = [0.0f32; 3];
+    let mut max = [0.0f32; 3];
+    let expand = |[x, y, z]: [f32; 3]| {
+        for (i, v) in [x, -z, y].into_iter().enumerate() {
+            if !v.is_finite() || v.abs() > 1e20 { return false; }
+            min[i] = min[i].min(v);
+            max[i] = max[i].max(v);
+        }
+        true
+    };
+    let bounded = match kmf.r#type {
+        Some(KmfType::Mesh) => kmf.mesh.as_ref()?.geoms.iter().copied().all(expand),
+        Some(KmfType::Anim) => kmf.anim.as_ref()?.geometries.iter().flatten()
+            .map(|geom| geom.geometry).all(expand),
+        // Group children can have arbitrary local translations. Treat an
+        // unknown/group bound as inconclusive and perform exact picking.
+        _ => false,
+    };
+    bounded.then(|| {
+        // Float rounding of keyframe interpolation and slab edges. Expand,
+        // never shrink, the conservative envelope.
+        for i in 0..3 {
+            let epsilon = 1e-4 + 8.0 * f32::EPSILON * min[i].abs().max(max[i].abs());
+            min[i] -= epsilon;
+            max[i] += epsilon;
+        }
+        (min, max)
+    })
+}
+
 /// Числовой суффикс имени текстуры — порт `KmfModelLoader.TextureSorter`:
 /// регулярное выражение `\D+(?<number>\d+)\.png`. В KMF имена хранятся без
 /// расширения, поэтому `.png` отбрасывается.
@@ -126,8 +188,11 @@ pub struct MeshCache {
     /// Имя entry в нижнем регистре → настоящее имя в WAD (как canonical path в Java).
     names: HashMap<String, String>,
     parsed: HashMap<String, Option<MeshData>>,
+    /// Unique moving clip lengths in the actual loaded KMF tree.
+    effect_clips: HashMap<String, Arc<[u32]>>,
     /// KMF анимаций для покадровой выборки (Anim).
     anims: HashMap<String, Option<Arc<KmfFile>>>,
+    pick_bounds: HashMap<String, Option<PickBounds>>,
 }
 
 #[derive(Clone, Copy)]
@@ -149,7 +214,9 @@ impl MeshCache {
             wad,
             names,
             parsed: HashMap::new(),
+            effect_clips: HashMap::new(),
             anims: HashMap::new(),
+            pick_bounds: HashMap::new(),
         })
     }
 
@@ -161,6 +228,16 @@ impl MeshCache {
             self.parsed.insert(key.clone(), data);
         }
         self.parsed.get(&key).and_then(|m| m.as_ref())
+    }
+
+    pub(crate) fn may_pick_resource(&mut self, name: &str, ray: MeshPickRay) -> bool {
+        let key = name.to_lowercase();
+        if let Some(bounds) = self.pick_bounds.get(&key) {
+            return ray.may_hit(*bounds);
+        }
+        let bounds = self.animation_file(name).as_deref().and_then(mesh_pick_bounds);
+        self.pick_bounds.insert(key, bounds);
+        ray.may_hit(bounds)
     }
 
     /// Кадр Anim-меша (интерполяция между ключевыми позами, как PoseTrack).
@@ -178,6 +255,45 @@ impl MeshCache {
             Some(KmfType::Grop) => self.group_mesh(name, &kmf, frame),
             _ => None,
         }
+    }
+
+    /// EffectEmitter starts the baked composer clip at 1x. Its PoseTracks
+    /// select discrete keys, unlike the general native pose interpolation.
+    /// Grouped models may contain clips of different lengths.
+    pub(crate) fn get_effect_particle_pose(&mut self, name: &str, poses: &[(u32, u32)]) -> Option<MeshData> {
+        if poses.is_empty() { return None; }
+        let kmf = self.animation_file(name)?;
+        let sample = MeshSample::EffectPoses(poses);
+        match kmf.r#type {
+            Some(KmfType::Anim) => leaf_mesh(&kmf, sample.frame(&kmf)),
+            Some(KmfType::Grop) => flatten_group(name, &kmf, sample, |part| self.animation_file(part)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn effect_clip_frames(&mut self, name: &str) -> Arc<[u32]> {
+        if let Some(frames) = self.effect_clips.get(name) { return Arc::clone(frames); }
+        // Traverse once per distinct model, not once per instance or frame.
+        // Process shallower references first; revisiting the same KMF from
+        // another parent cannot introduce a different clip length.
+        let mut pending = std::collections::VecDeque::from([(group_part_key(name), 0)]);
+        let mut visited = HashSet::new();
+        let mut frames = Vec::new();
+        while let Some((key, depth)) = pending.pop_front() {
+            if !visited.insert(key.clone()) { continue; }
+            let Some(kmf) = self.animation_file(&key) else { continue; };
+            if has_moving_clip(&kmf) {
+                frames.push(kmf.anim.as_ref().unwrap().frames);
+            } else if kmf.r#type == Some(KmfType::Grop) && depth + 1 < 32 {
+                let room = 1024usize.saturating_sub(visited.len() + pending.len());
+                pending.extend(kmf.grops.iter().take(room).map(|part| (group_part_key(&part.name), depth + 1)));
+            }
+        }
+        frames.sort_unstable();
+        frames.dedup();
+        let frames = Arc::<[u32]>::from(frames);
+        self.effect_clips.insert(name.to_owned(), Arc::clone(&frames));
+        frames
     }
 
     pub(crate) fn animation_info(&mut self, name: &str) -> Option<AnimationInfo> {
@@ -238,7 +354,7 @@ impl MeshCache {
     }
 
     fn group_mesh(&mut self, name: &str, kmf: &KmfFile, frame: f32) -> Option<MeshData> {
-        flatten_group(name, kmf, frame, |part| self.animation_file(part))
+        flatten_group(name, kmf, MeshSample::NativeFrame(frame), |part| self.animation_file(part))
     }
 }
 
@@ -310,18 +426,46 @@ fn static_mesh(kmf: &KmfFile) -> Option<MeshData> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MeshSample<'a> {
+    NativeFrame(f32),
+    EffectPoses(&'a [(u32,u32)]),
+}
+
+impl MeshSample<'_> {
+    fn frame(self, file: &KmfFile) -> f32 {
+        match self {
+            Self::NativeFrame(frame) => frame,
+            Self::EffectPoses(poses) => file.anim.as_ref().and_then(|anim| {
+                poses.iter().find(|(frames, _)| *frames == anim.frames)
+            }).map_or(0.0, |(_, pose)| *pose as f32),
+        }
+    }
+}
+
 // GROP contains named child models, not geometry. Expanding it here makes
 // both the static and explicitly sampled frame consumers see the same parts.
 fn flatten_group(
-    name: &str, root: &KmfFile, frame: f32,
+    name: &str, root: &KmfFile, sample: MeshSample,
     load: impl FnMut(&str) -> Option<Arc<KmfFile>>,
 ) -> Option<MeshData> {
+    assemble_group(name, root, sample, load).0
+}
+
+fn assemble_group(
+    name: &str, root: &KmfFile, sample: MeshSample,
+    load: impl FnMut(&str) -> Option<Arc<KmfFile>>,
+) -> (Option<MeshData>, bool) {
     let mut group = GroupAssembly {
-        frame, load, path: vec![group_part_key(name)],
+        sample, load, path: vec![group_part_key(name)], moving_clip: false,
         groups: Vec::new(), remaining_parts: 1024, remaining_geometry: 1_000_000,
     };
     group.append(root, [0.0; 3]);
-    (!group.groups.is_empty()).then_some(MeshData { groups: group.groups })
+    ((!group.groups.is_empty()).then_some(MeshData { groups: group.groups }), group.moving_clip)
+}
+
+fn has_moving_clip(file: &KmfFile) -> bool {
+    file.r#type == Some(KmfType::Anim) && file.anim.as_ref().is_some_and(|anim| anim.frames > 1)
 }
 
 fn group_part_key(name: &str) -> String {
@@ -329,8 +473,9 @@ fn group_part_key(name: &str) -> String {
     key.strip_suffix(".kmf").unwrap_or(&key).to_owned()
 }
 
-struct GroupAssembly<F> {
-    frame: f32,
+struct GroupAssembly<'a, F> {
+    sample: MeshSample<'a>,
+    moving_clip: bool,
     load: F,
     path: Vec<String>,
     groups: Vec<MeshGroup>,
@@ -338,7 +483,7 @@ struct GroupAssembly<F> {
     remaining_geometry: usize,
 }
 
-impl<F: FnMut(&str) -> Option<Arc<KmfFile>>> GroupAssembly<F> {
+impl<F: FnMut(&str) -> Option<Arc<KmfFile>>> GroupAssembly<'_, F> {
     fn append(&mut self, kmf: &KmfFile, offset: [f32; 3]) {
         if kmf.r#type == Some(KmfType::Grop) {
             // Active-path cycle detection keeps valid repeated sibling
@@ -367,12 +512,13 @@ impl<F: FnMut(&str) -> Option<Arc<KmfFile>>> GroupAssembly<F> {
                     self.path.pop();
                 }
             }
-        } else if let Some(mesh) = leaf_mesh(kmf, self.frame) {
+        } else if let Some(mesh) = leaf_mesh(kmf, self.sample.frame(kmf)) {
             let geometry: usize = mesh.groups.iter()
                 .map(|group| group.positions.len() + group.indices.len()).sum();
             if geometry > self.remaining_geometry {
                 return;
             }
+            self.moving_clip |= has_moving_clip(kmf);
             self.remaining_geometry -= geometry;
             for mut group in mesh.groups {
                 for vertex in &mut group.positions {
@@ -594,6 +740,66 @@ mod grop_tests {
     }
 
     #[test]
+    fn effect_group_animates_loaded_children_and_leaves_static_debris_fixed() {
+        use ok_assets::kmf::{AnimGeom, AnimSprite, AnimVertex};
+        let moving = KmfFile {
+            r#type: Some(KmfType::Anim),
+            anim: Some(KmfAnim {
+                frames: 4, itab: vec![vec![0]], offsets: vec![vec![0; 4]],
+                geometries: vec![
+                    Some(AnimGeom { geometry: [0.0; 3], frame_base: 0 }),
+                    Some(AnimGeom { geometry: [3.0, 0.0, 0.0], frame_base: 3 }),
+                ],
+                sprites: vec![AnimSprite {
+                    triangles: vec![vec![Triangle { indices: [0, 1, 2] }]],
+                    vertices: vec![AnimVertex::default(); 3],
+                    ..AnimSprite::default()
+                }],
+                ..KmfAnim::default()
+            }),
+            ..KmfFile::default()
+        };
+        let table = HashMap::from([
+            ("part", Arc::new(moving)), ("stone", Arc::new(triangle())),
+            ("fragment", Arc::new(group(&[("part", [0.0; 3])]))),
+        ]);
+        let sample = |root: &KmfFile, frame| assemble_group("all", root, MeshSample::EffectPoses(&[(4, frame)]),
+            |name| table.get(name).cloned());
+        let root = group(&[("fragment", [0.0; 3]), ("stone", [0.0; 3])]);
+        let (zero, animated) = sample(&root, 0);
+        let (later, _) = sample(&root, 2);
+        assert!(animated);
+        let (zero, later) = (zero.unwrap(), later.unwrap());
+        assert_eq!(zero.groups[0].positions[0][0], 0.0);
+        assert_eq!(later.groups[0].positions[0][0], 2.0);
+        assert_eq!(zero.groups[1].positions, later.groups[1].positions);
+        assert!(!sample(&group(&[("stone", [0.0; 3])]), 2).1);
+    }
+
+    #[test]
+    fn picking_bounds_include_far_animated_parts_and_rotated_mesh_geometry() {
+        use ok_assets::kmf::{AnimGeom, KmfMesh};
+        let ray = MeshPickRay {
+            origin: [4.0, 5.0, 0.0], direction: [0.0, -1.0, 0.0],
+            translation: [0.0; 3], yaw: 0.0,
+        };
+        let k = KmfFile { r#type: Some(KmfType::Anim), anim: Some(KmfAnim {
+            geometries: vec![Some(AnimGeom { geometry: [-1.0,0.0,-1.0], frame_base: 0 }),
+                Some(AnimGeom { geometry: [6.0,0.0,-1.0], frame_base: 10 })],
+            ..Default::default()
+        }), ..Default::default() };
+        assert!(ray.may_hit(mesh_pick_bounds(&k)), "movement beyond old 1.8-tile box");
+        let far = MeshPickRay { origin: [40.0, 5.0, 0.0], ..ray };
+        assert!(!far.may_hit(mesh_pick_bounds(&k)), "still rejects distant geometry");
+        let k = KmfFile { r#type: Some(KmfType::Mesh), mesh: Some(KmfMesh {
+            geoms: vec![[0.0, 5.0, -1.0], [0.0, 0.0, 0.0]], ..Default::default()
+        }), ..Default::default() };
+        let rotated = MeshPickRay { yaw: std::f32::consts::FRAC_PI_2, ..ray };
+        assert!(rotated.may_hit(mesh_pick_bounds(&k)), "bounds rotate with the actual model");
+        assert!(far.may_hit(None), "groups/unknown cannot be rejected incorrectly");
+    }
+
+    #[test]
     fn texture_sorting_uses_lexical_order_when_the_prefix_contains_digits() {
         use std::cmp::Ordering;
         assert_eq!(texture_sorter("Room2Wall2", "Room2Wall10"), Ordering::Greater);
@@ -613,7 +819,8 @@ mod grop_tests {
         let model = group(&[
             ("Nested", [1.0, 2.0, 3.0]), ("nested", [4.0, 5.0, 6.0]),
         ]);
-        let expanded = flatten_group("Root", &model, 0.0, |name| table.get(name).cloned()).unwrap();
+        let expanded = flatten_group("Root", &model, MeshSample::NativeFrame(0.0),
+            |name| table.get(name).cloned()).unwrap();
         assert_eq!(expanded.vertex_count(), 6);
         assert_eq!(expanded.groups[0].positions[0], [11.0, -35.0, 23.0]);
         assert_eq!(expanded.groups[1].positions[0], [14.0, -38.0, 26.0]);

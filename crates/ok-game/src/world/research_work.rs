@@ -355,16 +355,8 @@ impl World {
         tpf: f32,
         rng: &mut JavaRandom,
     ) {
-        // `CreatureController.processTick`: снятие истёкшего `Armour`.
-        // В такте это после `HealthSystem` и `InfernoSystem` (цикл
-        // существ в `tick_level_logic` идёт позже них), поэтому броня
-        // ещё действует против урона и адского огня этого такта.
-        if self.creatures[id.0]
-            .armour
-            .is_some_and(|end| end <= time)
-        {
-            self.creatures[id.0].armour = None;
-        }
+        // CreatureController.processTick expires defensive effects after the health phase.
+        self.creatures[id.0].expire_creature_ai_effects(time);
         let creature = &self.creatures[id.0];
         if creature.worker {
             return;
@@ -1118,7 +1110,7 @@ impl World {
                     job_type::TORTURE => self.torture_available(kwd, id),
                     job_type::PRAY => self.pray_available(kwd, id),
                     job_type::GUARD => self.guard_available(kwd, id, rng),
-                    _ => false,
+                    other => self.other_happy_job_available(kwd, id, def, other, time, rng),
                 };
                 if job_available {
                     available.push((job.job_type, i32::from(job.chance)));
@@ -1134,7 +1126,7 @@ impl World {
                         job_type::TORTURE => self.try_assign_torture(kwd, id, def, time, rng),
                         job_type::PRAY => self.try_assign_pray(kwd, id, def, time, rng),
                         job_type::GUARD => self.try_assign_guard(kwd, id, def, time, rng),
-                        _ => false,
+                        other => self.assign_job(kwd, id, def, other, time, rng),
                     };
                     if assigned {
                         self.creatures[id.0].research_job_picked_at = Some(time);

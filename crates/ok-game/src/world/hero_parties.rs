@@ -643,7 +643,7 @@ impl World {
         gold_tiles.sort_by_key(|&tile| tile_distance2(hero_tile, tile));
 
         // StealGold.findGoldTile tests the party, not just the thief.
-        let pathfinder = PathFinder::new(self, kwd, self.hero_theft_agent(kwd, &self.creatures[id.0]));
+        let pathfinder = PathFinder::new(self, kwd, self.hero_party_objective_agent(kwd, &self.creatures[id.0]));
         let Some(tile) = gold_tiles.into_iter().find(|&tile| pathfinder.is_reachable(hero_tile, tile)) else {
             return;
         };
@@ -720,9 +720,9 @@ impl World {
     /// `attack_target` + `AiState::Fight`; новая добыча выбирается, когда
     /// прежняя мертва/недееспособна/ушла.
     ///
-    /// Когда добычи не осталось, задача проваливается в логику Сердца
-    /// (`KillCreatures.create`: пустой список существ → `KillPlayer`,
-    /// если Сердце есть) — не в вечный `WAIT`. Порядок кандидатов —
+    /// Только пустой список существ хранителя разрешает цель Сердца.
+    /// Если существа есть, но все недоступны или недееспособны, задачи нет.
+    /// Порядок кандидатов —
     /// по тайловому расстоянию (`Point.distance` от тайла героя, L23).
     fn hero_kill_creatures(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
         let (owner, target_raw, position, current) = {
@@ -749,6 +749,14 @@ impl World {
             return;
         }
 
+        // PlayerCreatureSystem tracks CreatureComponent + Health + Owner.
+        // Keep incapacitated living creatures in this census; findPrey filters
+        // them only after KillCreatures.create checks whether the list is empty.
+        if !self.creatures.iter().any(|c| c.owner_id == target && !c.removed && c.health.is_some()) {
+            self.hero_attack_player_heart(kwd, id, time);
+            return;
+        }
+
         let mut candidates: Vec<WorldCreatureId> = self
             .creatures
             .iter()
@@ -770,7 +778,7 @@ impl World {
         // `KillCreatures.findPrey`: ближайшая добыча, до которой есть путь.
         let prey = position_tile(position).and_then(|hero_tile| {
             let creature = &self.creatures[id.0];
-            let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
+            let pathfinder = PathFinder::new(self, kwd, self.hero_party_objective_agent(kwd, creature));
             candidates.iter().copied().find(|&candidate| {
                 position_tile(self.creatures[candidate.0].pose.position)
                     .is_some_and(|tile| pathfinder.is_reachable(hero_tile, tile))
@@ -787,8 +795,9 @@ impl World {
                 creature.ai_state = Some(AiState::Fight);
             }
             None => {
-                // Добычи нет: `KillCreatures.create` ставит целью Сердце.
-                self.hero_attack_player_heart(kwd, id, time);
+                let creature = &mut self.creatures[id.0];
+                creature.attack_target = None;
+                creature.heart_attack_target = None;
             }
         }
     }
@@ -1633,14 +1642,55 @@ mod tests {
         let thief = ids[0];
         let follower = ids[1];
         {
-            let agent = world.hero_theft_agent(&kwd, &world.creatures[thief.0]);
+            let agent = world.hero_party_objective_agent(&kwd, &world.creatures[thief.0]);
             assert!(!agent.movement().can_fly);
             assert!(!agent.movement().can_walk_on_lava);
         }
         world.creatures[follower.0].condition = CreatureCondition::Unconscious;
-        let agent = world.hero_theft_agent(&kwd, &world.creatures[thief.0]);
+        let agent = world.hero_party_objective_agent(&kwd, &world.creatures[thief.0]);
         assert!(agent.movement().can_fly);
         assert!(agent.movement().can_walk_on_lava);
+    }
+
+    #[test]
+    fn party_liquid_access_uses_each_active_members_current_tile() {
+        use crate::navigation::NavigationAgent;
+        use ok_assets::kwd::creatures::creature_flag;
+
+        let (mut kwd, mut world) = kill_fixture(false);
+        let mut party = party_thing(&kwd).clone();
+        let mut follower = party.hero_party_members[0].clone();
+        follower.base.creature_id = 2;
+        follower.base.flags = thing_creature_flag::FOLLOWER;
+        party.hero_party_members.push(follower);
+        kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap().flags |=
+            creature_flag::CAN_WALK_ON_WATER | creature_flag::CAN_WALK_ON_LAVA;
+        let ids = world.spawn_hero_party(&kwd, &party);
+        world.creatures[ids[1].0].pose.position = [2.0, 1.0];
+
+        for (terrain_id, flags, water, lava) in [
+            (7, terrain_flag::WATER, true, false),
+            (8, terrain_flag::LAVA, false, true),
+        ] {
+            kwd.terrain_tiles.as_mut().unwrap().insert(terrain_id, Terrain {
+                terrain_id, flags, ..Terrain::default()
+            });
+            world.tile_mut(2, 1).unwrap().set_terrain_id(terrain_id);
+            let movement = world.hero_party_objective_agent(&kwd, &world.creatures[ids[0].0]).movement();
+            assert_eq!((movement.can_walk_on_water, movement.can_walk_on_lava), (water, lava));
+        }
+    }
+
+    #[test]
+    fn solitary_worker_hunting_prey_uses_ordinary_creature_navigation() {
+        use crate::navigation::NavigationAgent;
+        let (kwd, mut world) = kill_fixture(false);
+        let id = world.spawn_creature(&kwd, 1, GOOD_PLAYER_ID as u8,
+            [1.0, 1.0], 1, SpawnKind::Place).unwrap();
+        world.creatures[id.0].worker = true;
+        let agent = world.hero_party_objective_agent(&kwd, &world.creatures[id.0]);
+        assert!(!agent.can_tunnel());
+        assert!(agent.movement().can_move_diagonally);
     }
 
     /// `StealGold`: без золота в Сокровищницах цели задача не назначается
@@ -1763,10 +1813,28 @@ mod tests {
             decay: None,
         });
 
+        // Living but unreachable prey does not count as an empty keeper census.
+        // Surround the south-east corner with solid, non-tunnelable terrain.
+        let mut kwd = kwd;
+        const SOLID: u8 = 7;
+        kwd.terrain_tiles.as_mut().unwrap().insert(SOLID, Terrain {
+            terrain_id: SOLID,
+            flags: terrain_flag::SOLID,
+            ..Terrain::default()
+        });
+        for (x, y) in [(WIDTH - 2, HEIGHT - 2), (WIDTH - 1, HEIGHT - 2), (WIDTH - 2, HEIGHT - 1)] {
+            world.tile_mut(x, y).unwrap().set_terrain_id(SOLID);
+        }
+        let prey = world.spawn_creature(&kwd, 2, TARGET_PLAYER,
+            [f32::from(WIDTH - 1), f32::from(HEIGHT - 1)], 1, SpawnKind::Place).unwrap();
         let ids = world.spawn_hero_party(&kwd, party_thing(&kwd));
         let id = ids[0];
         world.hero_objective_update(&kwd, id, 0.0);
+        assert_eq!(world.creature(id).unwrap().attack_target(), None);
+        assert_eq!(world.creature(id).unwrap().heart_attack_target(), None);
 
+        world.remove_creature(&kwd, prey);
+        world.hero_objective_update(&kwd, id, 0.1);
         let creature = world.creature(id).expect("hero");
         assert_eq!(creature.heart_attack_target(), Some(heart));
         assert_eq!(creature.attack_target(), None);
@@ -1776,6 +1844,36 @@ mod tests {
             objective::KILL_CREATURES,
             "запасной ход вид задачи не меняет"
         );
+    }
+
+    #[test]
+    fn kill_creatures_requires_reachable_route_for_active_followers() {
+        use ok_assets::kwd::creatures::creature_flag;
+        let (mut kwd, mut world) = kill_fixture(false);
+        let mut party = party_thing(&kwd).clone();
+        let mut follower = party.hero_party_members[0].clone();
+        follower.base.creature_id = 2;
+        follower.base.flags = thing_creature_flag::FOLLOWER;
+        party.hero_party_members.push(follower);
+        kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap().flags |= creature_flag::CAN_FLY;
+        const LAVA: u8 = 7;
+        kwd.terrain_tiles.as_mut().unwrap().insert(LAVA, Terrain {
+            terrain_id: LAVA,
+            flags: terrain_flag::LAVA,
+            ..Terrain::default()
+        });
+        for y in 0..HEIGHT {
+            world.tile_mut(2, y).unwrap().set_terrain_id(LAVA);
+        }
+        let ids = world.spawn_hero_party(&kwd, &party);
+        let prey = world.spawn_creature(&kwd, 2, TARGET_PLAYER, [4.0, 1.0], 1, SpawnKind::Place).unwrap();
+
+        world.hero_objective_update(&kwd, ids[0], 0.0);
+        assert_eq!(world.creature(ids[0]).unwrap().attack_target(), None);
+        world.creatures[ids[1].0].condition = CreatureCondition::Unconscious;
+        world.begin_navigation_tick();
+        world.hero_objective_update(&kwd, ids[0], 0.1);
+        assert_eq!(world.creature(ids[0]).unwrap().attack_target(), Some(prey));
     }
 
     /// Существо игрока-цели (вид 2) для фикстур ниже.

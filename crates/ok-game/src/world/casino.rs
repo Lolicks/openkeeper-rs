@@ -326,6 +326,26 @@ impl World {
         }
     }
 
+    pub(super) fn drink_available(
+        &mut self, kwd: &KwdFile, id: WorldCreatureId, rng: &mut JavaRandom,
+    ) -> bool {
+        let creature = &self.creatures[id.0];
+        if creature.worker || i16::from(creature.owner_id) < KEEPER1_ID
+            || creature.casino_big_winner.is_some()
+            || creature.gold <= gamble_settings(kwd).money_gold.abs()
+        {
+            return false;
+        }
+        let owner = creature.owner_id;
+        let Some((room, _)) = self.closest_casino_spot(kwd, id, rng) else {
+            if self.room_type_count(owner, 15) == 0 {
+                self.publish_room_wanted(owner, super::keeper_ai::WANTED_GAMBLER);
+            }
+            return false;
+        };
+        !self.casino_discos.contains_key(&room)
+    }
+
     /// `CreatureController.goGambling`: не рабочий, золото больше
     /// ставки, задача `DRINK` доступна.
     pub(super) fn go_gambling(
@@ -501,6 +521,16 @@ impl World {
             u16::try_from(tile.1).unwrap_or(0),
         );
         self.add_loose_gold_pile_new(tile, amount, cap);
+    }
+
+    /// `CheatController.hitJackpot`: only an already-started Gamble task
+    /// owned by the requesting keeper can win. Use the ordinary winner path.
+    pub(crate) fn force_casino_jackpot(&mut self, kwd: &KwdFile, owner: u8) -> bool {
+        let gambler = self.creatures().find_map(|(id, creature)| {
+            (creature.owner_id == owner && creature.gamble_work.is_some_and(|task| task.started))
+                .then_some(id)
+        });
+        gambler.is_some_and(|id| self.hit_jackpot(kwd, id, owner, &gamble_settings(kwd)))
     }
 
     /// `Gamble.hitJackpot`: один крупный победитель на хранителя,
@@ -1398,6 +1428,92 @@ mod tests {
         let mood = world.creatures[id.0].mood.expect("mood");
         assert_eq!(mood.get(REASON_OTHER), 400);
         assert!(world.objects().any(|(_, object)| object.loose_gold == Some(32)));
+    }
+
+    #[test]
+    fn console_unlock_commands_apply_the_same_research_state_as_cheat_phrases() {
+        use crate::cheat_console::{execute_cheat, execute_console, CheatOutcome, CheatType, ConsoleCommand};
+        use crate::researchable::ResearchableType;
+        use ok_assets::kwd::catalog2::{Door, KeeperSpell, Trap};
+        use ok_assets::kwd::variables::{Availability, AvailabilityType, AvailabilityValue};
+
+        let (mut kwd, _, _) = fixture();
+        // The map fixture only needs the terrain lookup, while the cheat enumerates
+        // the canonical room catalog. Fill both as the KWD loader would.
+        let rooms_by_terrain = kwd.rooms_by_terrain_id.as_mut().expect("room terrain lookup");
+        rooms_by_terrain.get_mut(&CASINO_ROOM_ID).expect("casino").flags |= room_flag::BUILDABLE;
+        kwd.rooms = Some(rooms_by_terrain.values().map(|room| (room.room_id, room.clone())).collect());
+        kwd.doors = Some([(1, Door { door_id: 1, ..Door::default() })].into_iter().collect());
+        kwd.traps = Some([(2, Trap { trap_id: 2, ..Trap::default() })].into_iter().collect());
+        kwd.keeper_spells = Some([(3, KeeperSpell { keeper_spell_id: 3, ..KeeperSpell::default() })]
+            .into_iter().collect());
+        kwd.vars.availabilities.push(Availability {
+            r#type: AvailabilityType::Room as u16,
+            player_id: u16::from(OWNER),
+            type_id: i32::from(CASINO_ROOM_ID),
+            value: AvailabilityValue::UnavailableRoom as i32,
+        });
+
+        let mut world = World::new(&kwd, &[OWNER, OWNER + 1]).expect("console world");
+        let mut phrase_world = World::new(&kwd, &[OWNER, OWNER + 1]).expect("phrase world");
+        let room_index = world.tile(2, 2).unwrap().room_id.unwrap();
+        let kinds = [
+            (ResearchableType::Room, i16::from(CASINO_ROOM_ID)),
+            (ResearchableType::Door, 1),
+            (ResearchableType::Trap, 2),
+            (ResearchableType::Spell, 3),
+        ];
+        let is_discovered = |world: &World, kind, id| {
+            world.keeper(OWNER).unwrap().available_researchable(kind, id)
+                .is_some_and(|entry| entry.is_discovered())
+        };
+        for world in [&mut world, &mut phrase_world] {
+            assert!(is_discovered(world, kinds[0].0, kinds[0].1));
+            world.transfer_room(&kwd, room_index, OWNER + 1);
+            for (kind, id) in kinds {
+                assert!(!is_discovered(world, kind, id));
+            }
+        }
+
+        for (command, cheat) in [
+            (ConsoleCommand::UnlockRooms, CheatType::UnlockRooms),
+            (ConsoleCommand::UnlockSpells, CheatType::UnlockSpells),
+            (ConsoleCommand::UnlockDoorsTraps, CheatType::UnlockDoorsTraps),
+        ] {
+            assert_eq!(execute_console(&mut world, &kwd, command), CheatOutcome::Executed(cheat));
+            execute_cheat(&mut phrase_world, &kwd, cheat);
+        }
+
+        for world in [&mut world, &mut phrase_world] {
+            // Explicit unlock must stay in effect after another capture/loss cycle.
+            world.transfer_room(&kwd, room_index, OWNER);
+            world.transfer_room(&kwd, room_index, OWNER + 1);
+            for (kind, id) in kinds {
+                assert!(is_discovered(world, kind, id), "{kind:?} {id}");
+            }
+            assert!(!is_discovered(world, ResearchableType::Room, i16::from(TREASURY_ROOM_ID)));
+        }
+    }
+
+    #[test]
+    fn debug_jackpot_uses_only_a_started_gamble_task_of_the_requesting_keeper() {
+        use crate::cheat_console::{execute_console, CheatOutcome, CheatType, ConsoleCommand, ConsoleError};
+        let (kwd, mut world, id) = fixture();
+        assert_eq!(execute_console(&mut world, &kwd, ConsoleCommand::Jackpot),
+            CheatOutcome::Error(ConsoleError::JackpotUnavailable));
+        let mut rng = JavaRandom::new(5);
+        world.tick_researcher(&kwd, id, 0.0, 1.0 / 30.0, &mut rng);
+        let task = world.creatures[id.0].gamble_work.expect("gamble assigned");
+        assert!(!task.started);
+        assert!(!world.force_casino_jackpot(&kwd, OWNER));
+        world.creatures[id.0].pose.position = task.position;
+        world.creatures[id.0].stop_navigation();
+        world.tick_researcher(&kwd, id, 0.5, 1.0 / 30.0, &mut rng);
+        assert!(!world.force_casino_jackpot(&kwd, OWNER + 1));
+        assert_eq!(execute_console(&mut world, &kwd, ConsoleCommand::Jackpot),
+            CheatOutcome::Executed(CheatType::Jackpot));
+        assert_eq!(world.creatures[id.0].casino_big_winner.expect("winner").winnings, 1000);
+        assert!(!world.force_casino_jackpot(&kwd, OWNER));
     }
 
     #[test]

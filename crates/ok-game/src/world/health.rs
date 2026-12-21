@@ -159,22 +159,10 @@ impl World {
         self.creatures[id.0].add_damage(amount);
     }
 
-    /// Снятие истёкших `Invulnerable`/`Invisible`/`OnFire`;
-    /// `HealthSystem.poison` идёт до основного цикла здоровья: яд
-    /// замороженного ждёт (без тиков), в руке и без сознания урона нет,
-    /// но тики тратятся. `Armour` здесь не снимается: в Java снятие брони
-    /// — часть `CreatureController.processTick` (такт ИИ существ, уже
-    /// после `HealthSystem` и `InfernoSystem`), поэтому оно живёт в
-    /// `tick_researcher`/`tick_digger` (`research_work.rs`/`dig_work.rs`).
+    /// OnFire decays independently of the creature AI. Poison waits while
+    /// Frozen and spends ticks without damage in the hand or unconscious.
     fn tick_effect_expiry_and_poison(&mut self, time: f64) {
-        for index in 0..self.creatures.len() {
-            let creature = &mut self.creatures[index];
-            if creature.invulnerable.is_some_and(|end| end <= time) {
-                creature.invulnerable = None;
-            }
-            if creature.invisible.is_some_and(|end| end <= time) {
-                creature.invisible = None;
-            }
+        for creature in &mut self.creatures {
             if creature.on_fire.is_some_and(|end| end <= time) {
                 creature.on_fire = None;
             }
@@ -204,8 +192,7 @@ impl World {
     /// Its duration starts at the hit, not when the AI returns.
     pub(super) fn apply_frozen_to_ai(&mut self, id: WorldCreatureId, time: f64) {
         let creature = &mut self.creatures[id.0];
-        if creature.removed || creature.hand_carried || creature.falling
-            || creature.possessed_movement.is_some()
+        if !creature.has_creature_ai()
             || creature.frozen.is_none_or(|state| state.applied_to_ai)
         {
             return;
@@ -224,15 +211,23 @@ impl World {
     /// the original deadline. The normal AI phase re-enters Idle later.
     pub(super) fn tick_freeze(&mut self, time: f64) {
         for index in 0..self.creatures.len() {
+            let id = WorldCreatureId(index);
             let Some(frozen) = self.creatures[index].frozen else { continue };
+            if !self.creatures[index].has_creature_ai() {
+                // It leaves the Java Frozen + CreatureAi entity set and
+                // will enter it again with the original deadline.
+                if let Some(frozen) = self.creatures[index].frozen.as_mut() {
+                    frozen.applied_to_ai = false;
+                }
+                continue;
+            }
+            self.apply_frozen_to_ai(id, time);
             if time >= frozen.start_time + frozen.duration {
                 let creature = &mut self.creatures[index];
                 creature.frozen = None;
-                if frozen.applied_to_ai && creature.ai_state == Some(super::AiState::Stunned) {
+                if creature.ai_state == Some(super::AiState::Stunned) {
                     creature.landed_pending_idle = true;
                 }
-            } else {
-                self.apply_frozen_to_ai(WorldCreatureId(index), time);
             }
         }
     }
@@ -429,6 +424,7 @@ impl World {
         let Some(object) = self.objects.get_mut(id.0).and_then(Option::take) else {
             return;
         };
+        self.remove_chicken(id);
         self.hidden_objects.remove(&id);
         self.forget_banner_object(id);
         if let Some(point) = position_tile([object.position[0], object.position[2]]) {
@@ -459,18 +455,22 @@ impl World {
             .map_or(0, |def| i32::from(def.attributes.torture_hp_change));
         let hero_lair = self.hero_lair_healing(kwd, id);
         let own_land = self.on_own_land(id);
-        let creature = &mut self.creatures[id.0];
-        let Some(health) = creature.health else { return 0 };
+        let Some(health) = self.creatures[id.0].health else { return 0 };
         let mut delta = 0;
-        let mut hurt = false;
-        if let Some(damage) = creature.damage.take() {
-            // Рогатого жнеца можно только лечить
+        if let Some(damage) = self.creatures[id.0].damage.take() {
+            // Рогатого жнеца можно только лечить.
             if damage < 0 || !horny {
                 delta -= damage;
-                hurt = damage > 0;
+                if damage > 0 {
+                    let creature = &self.creatures[id.0];
+                    let event = GameEvent::new(GameEventType::CreatureHurt)
+                        .about_creature(id, creature.creature_id, creature.pose.position);
+                    self.emit_game_event(event);
+                    self.extend_stun(kwd, id);
+                }
             }
         }
-        let hero_lair = if health.current != health.maximum { hero_lair } else { 0 };
+        let creature = &mut self.creatures[id.0];
         // Тюрьма: раз в секунду лечение, прочие изменения не идут.
         if creature.imprisoned {
             // imprison() ставит метку по накопленной сумме tpf. Читаем те же
@@ -491,6 +491,7 @@ impl World {
                 return delta;
             }
         }
+        let hero_lair = if health.current != health.maximum { hero_lair } else { 0 };
         delta += hero_lair;
         // Регенерация на своей земле: у существа — каждый такт, с округлением вниз
         if health.current != health.maximum && hero_lair == 0 && creature.own_land_health_increase > 0 && own_land {
@@ -500,16 +501,6 @@ impl World {
             if time - recuperating.health_check_time >= 1.0 {
                 recuperating.health_check_time += 1.0;
                 delta += in_lair;
-            }
-        }
-        if hurt {
-            // `HealthSystem.calculateHealthChange`: `CREATURE_HURT` и
-            // продление оглушения ударом (`extendStun`).
-            self.extend_stun(kwd, id);
-            if let Some(creature) = self.creatures.get(id.0) {
-                let event = GameEvent::new(GameEventType::CreatureHurt)
-                    .about_creature(id, creature.creature_id, creature.pose.position);
-                self.emit_game_event(event);
             }
         }
         delta
@@ -593,6 +584,7 @@ impl World {
         let leaves_body =
             self.creature_def(kwd, id).is_some_and(|def| def.has_flag(creature_flag::GENERATE_DEAD_BODY));
         if !leaves_body {
+            self.shatter_frozen_creature(id);
             // Java: `EntityController.remove` → `removePossession` (золото и
             // логово) → `removeEntity`, без `Death` и без срока распада.
             self.remove_creature(kwd, id);
@@ -617,12 +609,9 @@ impl World {
             // а не бессознательное ожидание.
             if !had_damage {
                 if let Some(skeleton_id) = self.room_created_creature_id(kwd, id) {
-                    let skeleton_exists = kwd
-                        .creatures
-                        .as_ref()
-                        .is_some_and(|defs| defs.contains_key(&skeleton_id));
-                    if skeleton_exists && self.can_rise_as_skeleton(kwd, id, skeleton_id) {
-                        self.rise_as_skeleton(kwd, id, skeleton_id);
+                    if self.can_rise_as_skeleton(kwd, id, skeleton_id)
+                        && self.rise_as_skeleton(kwd, id, skeleton_id)
+                    {
                         return;
                     }
                 }
@@ -666,67 +655,25 @@ impl World {
             .creatures
             .iter()
             .filter(|creature| {
-                !creature.removed && creature.owner_id == control_id && creature.creature_id == skeleton_id
+                !creature.removed
+                    && creature.health.is_some()
+                    && creature.owner_id == control_id
+                    && creature.creature_id == skeleton_id
             })
             .count() as i32;
         capacity > count
     }
 
-    /// Подъём Скелета на месте пленника: порт `turnCreatureIntoAnother`
-    /// (в Java — новая сущность уровня 1; здесь тот же слот существа).
-    /// Хранитель тюрьмы (`control_id`) становится владельцем Скелета.
-    fn rise_as_skeleton(&mut self, kwd: &KwdFile, id: WorldCreatureId, skeleton_id: i16) {
+    /// Хранитель тюрьмы (`control_id`) становится владельцем нового Скелета.
+    fn rise_as_skeleton(&mut self, kwd: &KwdFile, id: WorldCreatureId, skeleton_id: i16) -> bool {
         let keeper_id = self.creatures[id.0].control_id;
-        let Some(def) = kwd.creatures.as_ref().and_then(|defs| defs.get(&skeleton_id)) else {
-            return;
-        };
-        let max_health = super::experience::attributes_at_level(kwd, def, 1).max_health;
-        let worker = def.has_flag(creature_flag::IS_WORKER);
-        // `removePossession`: золото, логово и место в хранилище тюрьмы.
-        self.drop_loot(kwd, id);
-        self.remove_lair(id);
-        for storage in self.prisons.values_mut() {
-            storage.prisoners.retain(|(prisoner, _)| *prisoner != id);
+        if self.turn_creature_into_another(kwd, id, keeper_id, skeleton_id).is_none() {
+            return false;
         }
-        let creature = &mut self.creatures[id.0];
-        creature.exit_state();
-        creature.clear_tasks();
-        creature.creature_id = skeleton_id;
-        creature.owner_id = keeper_id;
-        creature.control_id = keeper_id;
-        creature.worker = worker;
-        creature.level = 1;
-        creature.imprisoned = false;
-        creature.imprisoned_health_check = None;
-        creature.tortured = false;
-        creature.tortured_info = None;
-        creature.condition = CreatureCondition::Mobile;
-        creature.health = Some(crate::movement::Health { current: max_health, maximum: max_health });
-        creature.unconscious_since = None;
-        creature.dead_body_since = None;
-        creature.damage = None;
-        creature.frozen = None;
-        creature.poisoned = None;
-        creature.on_fire = None;
-        creature.hauled_by = None;
-        creature.attack_target = None;
-        creature.attack_door = None;
-        creature.back_off = None;
-        creature.melee_hit = None;
-        creature.cast_pending = None;
-        creature.battle_member = None;
-        creature.ai_state = None;
-        creature.recorded_state = None;
-        if creature.mood.is_some() {
-            creature.mood = Some(super::mood::CreatureMood::default());
-        }
-        creature.stop_navigation();
-        // Вид существа сменился: книга заклинаний перестраивается под
-        // Скелета (чужие заклинания пленника не достаются ему).
-        self.set_spells(kwd, id);
         self.emit_game_event(
             GameEvent::new(GameEventType::PrisonSkeletonRisen).to_player(keeper_id),
         );
+        true
     }
 
     /// `processDeath`: остаётся труп без здоровья, настроения, автомата и
@@ -769,11 +716,7 @@ impl World {
         self.remove_prisoner_storage(id);
         // Замороженное существо раскалывается (`shatter`): без трупа,
         // `remove` уносит золото/логово и саму сущность.
-        if self.creatures[id.0].frozen.is_some() {
-            // `shatter`: эффект Frozen Body Explode (260) на позиции.
-            const FROZEN_BODY_EXPLODE_EFFECT_ID: u16 = 260;
-            let [x, z] = self.creatures[id.0].pose.position;
-            self.emit_generated_effect(FROZEN_BODY_EXPLODE_EFFECT_ID, [x, super::FLOOR_HEIGHT, z], 0.0);
+        if self.shatter_frozen_creature(id) {
             self.remove_creature(kwd, id);
             return;
         }
@@ -799,6 +742,21 @@ impl World {
         creature.mana_generation = 0;
         creature.ai_state = None;
         creature.stop_navigation();
+    }
+
+    /// HealthSystem.shatter: Frozen disallows a body even if its Position
+    /// was removed by pickup; only a positioned creature emits the effect.
+    fn shatter_frozen_creature(&mut self, id: WorldCreatureId) -> bool {
+        const FROZEN_BODY_EXPLODE_EFFECT_ID: u16 = 260;
+        let creature = &self.creatures[id.0];
+        if creature.frozen.is_none() {
+            return false;
+        }
+        if creature.has_map_position() {
+            let position = creature.position();
+            self.emit_generated_effect(FROZEN_BODY_EXPLODE_EFFECT_ID, position, 0.0);
+        }
+        true
     }
 
     /// `EntityController.remove` для существа без `GENERATE_DEAD_BODY`:
@@ -1174,6 +1132,72 @@ mod tests {
         assert_eq!(effects[0].position, [2.0, super::super::FLOOR_HEIGHT, 3.0]);
     }
 
+    #[test]
+    fn prison_hurt_event_is_not_suppressed_by_periodic_health_change() {
+        let (kwd, mut world, prisoner) = prison_fixture();
+        let attacker = world.push_test_creature([3.0, 2.0], OWNER, false, false);
+        world.creatures[attacker.0].attack_target = Some(prisoner);
+        world.game_time = 1.0;
+        world.set_damage(prisoner, 4);
+
+        world.tick_health(&kwd, 1.0, 1.0 / 30.0);
+
+        assert_eq!(world.creatures[prisoner.0].health.unwrap().current, 96);
+        assert_eq!(world.take_game_events().iter()
+            .filter(|event| event.event_type == GameEventType::CreatureHurt).count(), 1);
+    }
+
+    #[test]
+    fn frozen_no_body_species_shatters_before_despawning() {
+        let (mut kwd, mut world) = fixture(&[(1, 2, 2)]);
+        kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap().flags &= !creature_flag::GENERATE_DEAD_BODY;
+        let id = WorldCreatureId(0);
+        world.creatures[id.0].frozen = Some(super::super::creatures::Frozen {
+            start_time: 0.0, duration: 5.0, applied_to_ai: true,
+        });
+        world.health_depleted(&kwd, id, true);
+
+        assert!(world.creatures[id.0].removed);
+        let effects = world.take_generated_effects();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].effect_id, 260);
+        assert_eq!(effects[0].position, [2.0, super::super::FLOOR_HEIGHT, 2.0]);
+    }
+
+    #[test]
+    fn possessed_creature_keeps_expired_effects_and_frozen_poison_until_ai_returns() {
+        let (kwd, mut world) = fixture(&[(1, 2, 2)]);
+        let id = WorldCreatureId(0);
+        world.set_possessed_movement(id, [0.0, 0.0], 0.0, 0.0);
+        world.creatures[id.0].invulnerable = Some(1.0);
+        world.creatures[id.0].invisible = Some(1.0);
+        world.creatures[id.0].armour = Some(1.0);
+        world.creatures[id.0].frozen = Some(super::super::creatures::Frozen {
+            start_time: 0.0, duration: 1.0, applied_to_ai: false,
+        });
+        world.creatures[id.0].poisoned = Some(super::super::creatures::Poisoned {
+            ticks_left: 2, damage: 4,
+        });
+
+        world.tick_freeze(2.0);
+        world.tick_health(&kwd, 2.0, 1.0 / 30.0);
+        let mut rng = crate::navigation::JavaRandom::new(0);
+        world.tick_researcher(&kwd, id, 2.0, 1.0 / 30.0, &mut rng);
+        let creature = &world.creatures[id.0];
+        assert!(creature.invulnerable.is_some() && creature.invisible.is_some() && creature.armour.is_some());
+        assert!(creature.frozen.is_some());
+        assert_eq!(creature.poisoned.unwrap().ticks_left, 2);
+
+        world.end_possession(id);
+        world.tick_researcher(&kwd, id, 3.0, 1.0 / 30.0, &mut rng);
+        world.tick_freeze(3.0);
+        world.tick_health(&kwd, 3.0, 1.0 / 30.0);
+        let creature = &world.creatures[id.0];
+        assert!(creature.invulnerable.is_none() && creature.invisible.is_none() && creature.armour.is_none());
+        assert!(creature.frozen.is_none());
+        assert_eq!(creature.poisoned.unwrap().ticks_left, 1);
+    }
+
     const ENEMY: u8 = 4;
     const PRISON_TERRAIN: u8 = 11;
     const SKELETON_ID: i16 = 3;
@@ -1276,7 +1300,9 @@ mod tests {
 
         world.health_depleted(&kwd, id, false);
 
-        let creature = &world.creatures[id.0];
+        assert!(world.creatures[id.0].removed, "the prisoner is replaced, not mutated");
+        let (id_new, creature) = world.creatures().find(|(_, creature)| creature.creature_id == SKELETON_ID).unwrap();
+        assert_ne!(id, id_new);
         assert_eq!(creature.creature_id, SKELETON_ID);
         assert_eq!(creature.owner_id, OWNER);
         assert_eq!(creature.control_id(), OWNER);
@@ -1313,6 +1339,23 @@ mod tests {
         assert!(!creature.removed);
         let events = world.take_game_events();
         assert!(events.iter().all(|event| event.event_type != GameEventType::PrisonSkeletonRisen));
+    }
+
+    #[test]
+    fn skeleton_corpse_does_not_fill_living_skeleton_capacity() {
+        let (kwd, mut world, prisoner) = prison_fixture();
+        let living = world.spawn_creature(&kwd, SKELETON_ID, OWNER, [5.0, 5.0], 1, crate::world::SpawnKind::Place).unwrap();
+        let corpse = world.spawn_creature(&kwd, SKELETON_ID, OWNER, [6.0, 5.0], 1, crate::world::SpawnKind::Place).unwrap();
+        world.process_death(&kwd, corpse);
+        assert!(world.creatures[corpse.0].health.is_none());
+        assert!(!world.creatures[corpse.0].removed);
+
+        world.health_depleted(&kwd, prisoner, false);
+
+        assert!(world.creatures[prisoner.0].removed);
+        assert!(!world.creatures[corpse.0].removed);
+        assert!(world.creatures[living.0].health.is_some());
+        assert_eq!(world.creatures().filter(|(_, c)| c.creature_id == SKELETON_ID && c.health.is_some()).count(), 2);
     }
 
     /// Пленник, убитый уроном в такт смерти (`Damage`), не поднимается.
@@ -1431,13 +1474,41 @@ mod tests {
             recharge_until: 123.0,
         });
         world.creatures[id.0].cast_pending = Some((99, super::super::creatures::CreatureCastTarget::Creature(id)));
+        world.creatures[id.0].name = "Former prisoner".into();
+        world.creatures[id.0].blood_type = "PoE".into();
+        world.creatures[id.0].pose.rotation = 0.75;
+        world.creatures[id.0].pose.position = [2.25, 2.0];
+        world.creatures[id.0].trigger_id = Some(21);
+        world.creatures[id.0].level = 9;
+        world.creatures[id.0].experience = 400;
+        world.creatures[id.0].base_speed = 42.0;
+        world.creatures[id.0].melee.damage = 80;
+        world.creatures[id.0].melee.started_at = Some(123.0);
+        world.creatures[id.0].hero_objective_kind = 1;
+        world.set_utils_random_seed(31);
 
         world.health_depleted(&kwd, id, false);
 
-        let creature = &world.creatures[id.0];
+        assert!(world.creatures[id.0].removed, "the prisoner is replaced, not mutated");
+        let (id_new, creature) = world.creatures().find(|(_, creature)| creature.creature_id == SKELETON_ID).unwrap();
+        assert_ne!(id, id_new);
         assert_eq!(creature.creature_id, SKELETON_ID);
         assert!(creature.spellbook().is_empty());
         assert_eq!(creature.cast_pending, None);
+        assert_eq!(creature.name(), "Former prisoner");
+        assert_eq!(creature.blood_type(), "PoE");
+        assert_eq!(creature.pose.rotation, 0.75);
+        assert_eq!(creature.pose.position, [2.25, 2.0]);
+        assert_eq!(creature.trigger_id, Some(21));
+        assert_eq!(creature.level, 1);
+        assert_eq!(creature.experience, 0);
+        let def = kwd.creatures.as_ref().unwrap().get(&SKELETON_ID).unwrap();
+        let attrs = super::super::experience::attributes_at_level(&kwd, def, 1);
+        assert_eq!(creature.base_speed, attrs.speed);
+        assert_eq!(creature.melee.damage, attrs.melee_damage);
+        assert!(creature.melee.started_at.is_none());
+        assert_eq!(creature.hero_objective_kind, 0);
+        assert_eq!(world.utils_random.next_int(100), crate::navigation::JavaRandom::new(31).next_int(100));
     }
 
     /// `extendStun`: лежащего бьёт не бес — остаток продлевается на

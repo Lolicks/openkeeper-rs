@@ -38,7 +38,7 @@ mod tests {
     use super::*;
     use ok_assets::kwd::art::ArtResource;
     use ok_assets::kwd::catalog::{room_flag, GameObject, Room, TileConstruction};
-    use ok_assets::kwd::creatures::CreatureAttributes;
+    use ok_assets::kwd::creatures::{creature_flag, CreatureAttributes};
     use ok_assets::kwd::terrain::{terrain_flag, Terrain};
     use ok_assets::kwd::things::{thing_creature_flag, CreatureThing, KeeperCreature, Thing};
     use ok_assets::kwd::variables::{MiscVariable, Variables};
@@ -197,6 +197,30 @@ mod tests {
         assert_eq!(world.keeper(OWNER).expect("keeper").gold(), 95);
         world.tick_researcher(&kwd, id, 2.5, 1.0 / 30.0, &mut rng);
         assert_eq!(world.keeper(OWNER).expect("keeper").gold(), 90);
+    }
+
+    #[test]
+    fn preferred_training_is_not_idle_fallback_and_does_not_add_no_work_anger() {
+        use ok_assets::kwd::creatures::{job_type, JobPreference};
+        use super::super::mood::REASON_NO_WORK;
+
+        let (mut kwd, mut world, id) = fixture();
+        let def = kwd.creatures.as_mut().unwrap().get_mut(&2).unwrap();
+        // This flag suppresses idle training, but not a preferred TRAIN job.
+        def.flags |= creature_flag::NOT_TRAIN_WHEN_IDLE;
+        def.attributes.anger_no_work = 10;
+        def.happy_jobs[0] = JobPreference {
+            job_type: job_type::TRAIN,
+            chance: 100,
+            ..JobPreference::default()
+        };
+        let mut rng = JavaRandom::new(42);
+        world.tick_researcher(&kwd, id, 1.0, 1.0 / 30.0, &mut rng);
+
+        let creature = &world.creatures[id.0];
+        assert!(creature.train_work.is_some());
+        assert_eq!(creature.research_job_picked_at, Some(1.0));
+        assert_eq!(creature.mood().unwrap().get(REASON_NO_WORK), 0);
     }
 
     #[test]
@@ -676,6 +700,20 @@ impl World {
             }
         }
         None
+    }
+
+    pub(super) fn train_available(
+        &mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, rng: &mut JavaRandom,
+    ) -> bool {
+        let creature = &self.creatures[id.0];
+        let owner = creature.owner_id;
+        let available = self.closest_train_spot(kwd, id, time, rng).is_some();
+        if !available && self.room_type_count(owner, 7) == 0 {
+            self.publish_room_wanted(owner, super::keeper_ai::WANTED_TRAINEE);
+        }
+        available
+            && self.keeper(owner).is_some_and(|keeper| keeper.gold() >= training_cost(kwd))
+            && i32::from(self.creatures[id.0].level) < training_max_level(kwd)
     }
 
     /// `assignTask(TRAIN)` из `findWork`: после любимых работ и гнева

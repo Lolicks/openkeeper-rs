@@ -220,41 +220,14 @@ impl World {
             .filter_map(|(owner, kind, id)| (owner == player_id).then_some((kind, id)))
             .collect();
         let mut crates: BTreeMap<(ResearchableType, i16), i32> = BTreeMap::new();
-        for (&room_index, storage) in &self.workshops {
-            let Some(room) = self.rooms.get(room_index as usize) else {
-                continue;
-            };
-            if room.owner_id != player_id || room.destroyed {
-                continue;
-            }
-            for krate in &storage.crates {
-                *crates.entry((krate.kind, krate.type_id)).or_insert(0) += 1;
-            }
-        }
-        // Ящик в пути к чертежу тоже выполняет заказ (`Crate` в Java —
-        // сущность, а не запись хранилища: подбор снимает его из хранилища).
-        for creature in &self.creatures {
-            if creature.removed || creature.owner_id != player_id {
-                continue;
-            }
-            if let Some(super::dig_work::HaulWork::Crate {
-                blueprint,
-                phase: super::dig_work::HaulPhase::Deliver,
-                ..
-            }) = creature.haul_work
-            {
-                let item = match blueprint {
-                    super::dig_work::BlueprintRef::Trap(index) => self
-                        .traps
-                        .get(index)
-                        .map(|trap| (ResearchableType::Trap, i16::from(trap.trap_id))),
-                    super::dig_work::BlueprintRef::Door(door_id) => self
-                        .door(door_id)
-                        .map(|door| (ResearchableType::Door, i16::from(door.door_id))),
-                };
-                if let Some(item) = item {
-                    *crates.entry(item).or_insert(0) += 1;
-                }
+        // PlayerManufactureSystem.getCrates queries Crate + Owner, not Stored
+        // or the carrier's owner. A sold room releases its crates onto the floor.
+        for (&slot, crate_type) in &self.crate_components {
+            let id = WorldObjectId(slot);
+            let owner = self.object(id).map(|o| o.owner_id)
+                .or_else(|| self.held_crate_owners.get(&id).copied());
+            if owner == Some(player_id) {
+                *crates.entry((crate_type.kind, crate_type.type_id)).or_default() += 1;
             }
         }
         let (kind, type_id) = next_item(&blueprints, &crates)?;
@@ -1156,6 +1129,34 @@ mod tests {
         assert_eq!(storage.crates.len(), 1);
         assert_eq!(storage.crates[0].object, loose);
         assert_eq!(world.object(loose).unwrap().owner_id, OWNER);
+    }
+
+    #[test]
+    fn released_crate_still_covers_its_order_in_room_on_floor_and_in_hand() {
+        use ok_assets::kwd::catalog::object_flag;
+        let (kwd, mut world, _) = fixture();
+        let room = world.tile(1, 1).unwrap().room_id.unwrap();
+        let id = world.push_object(super::super::WorldObject {
+            object_id: 40, owner_id: OWNER, position: [1.0, super::super::FLOOR_HEIGHT, 1.0],
+            rotation: 0.0, additional_mesh: None, library_item: None, loose_gold: None,
+            loose_gold_max: None, health: None, damage: 0, regeneration: 0, regeneration_time: None, decay: None,
+        });
+        world.crate_components.insert(id.0, CrateComponent { kind: ResearchableType::Trap, type_id: 1 });
+        world.store_workshop_crate(&kwd, room, id, ResearchableType::Trap, 1);
+        assert!(world.next_manufacture_order(&kwd, OWNER).is_none());
+        world.remove_room_instance(&kwd, room, &[]);
+        assert!(world.workshops.get(&room).is_none());
+        assert!(world.next_manufacture_order(&kwd, OWNER).is_none());
+        world.hand_catalog.object_flags.insert(40, object_flag::CAN_BE_PICKED_UP);
+        let held = world.take_hand_object_by_id(OWNER, id).expect("pick up released crate");
+        assert!(world.next_manufacture_order(&kwd, OWNER).is_none());
+        assert!(world.drop_hand_object_at_for_player(held, (5,5), OWNER));
+        assert!(world.object(id).is_some());
+        assert!(world.next_manufacture_order(&kwd, OWNER).is_none());
+        world.objects[id.0].as_mut().unwrap().owner_id = super::super::NEUTRAL_PLAYER_ID;
+        assert!(world.next_manufacture_order(&kwd, OWNER).is_some());
+        world.remove_object(&kwd, id);
+        assert!(world.next_manufacture_order(&kwd, OWNER).is_some());
     }
 
     /// H4: при полной мастерской готовый ящик остаётся лежать у верстака

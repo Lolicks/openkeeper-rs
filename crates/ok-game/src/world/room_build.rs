@@ -473,8 +473,10 @@ impl World {
                 destroyed: false,
                 wall_sections: Vec::new(),
             });
+            self.note_portal_acquisition(room_index, room.room_id);
             self.construct_single_room_furniture(kwd, room_index);
             self.register_built_room(kwd, room_index);
+            self.on_room_built(kwd, room_index);
             room_index
         };
         self.research.set_room_owned(player_id, room.room_id, true);
@@ -898,7 +900,11 @@ mod tests {
 
     #[test]
     fn inserting_the_middle_slab_retires_secondary_and_reabsorbs_its_gold() {
-        let (kwd, mut world) = build_test_world(|_| {});
+        let (kwd, mut world) = build_test_world(|kwd| {
+            use ok_assets::kwd::catalog::{GameObject, object_flag};
+            kwd.objects = Some([(1, GameObject { object_id: 1,
+                flags: object_flag::PLACEABLE | object_flag::OBJECT_TYPE_GOLD, ..GameObject::default() })].into());
+        });
         let left = world.tile(2, 2).unwrap().room_id.unwrap();
         assert_eq!(world.add_gold(&kwd, PLAYER, None, 1000), 0);
         world.queue_room_build((4, 2), (4, 2), 1, PLAYER);

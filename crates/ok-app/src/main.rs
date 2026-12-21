@@ -30,6 +30,13 @@ fn starts_menu(verb: Option<&str>) -> bool {
     matches!(verb, None | Some("menu"))
 }
 
+#[test]
+fn launch_defaults_to_menu_but_explicit_report_does_not() {
+    assert!(starts_menu(None));
+    assert!(starts_menu(Some("menu")));
+    assert!(!starts_menu(Some("report")));
+}
+
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args: Vec<String> = env::args().skip(1).collect();

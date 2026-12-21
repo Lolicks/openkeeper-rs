@@ -17,7 +17,7 @@ use crate::backend::AudioBackend;
 use crate::decoder;
 use crate::mixer::{self, MixCategory, Mixer, PcmRing, Voice, VoiceSource, BUFFER_FRAMES, DEFAULT_RING_CAPACITY};
 use crate::settings::Volumes;
-use crate::throttle::{Footstep, FootstepThrottle};
+use crate::throttle::{Footstep, FootstepThrottle, SoundThrottle};
 use crate::{AudioError, Position, SoundHandle};
 
 /// Сколько ждать, пока поток звука выделит слот под handle.
@@ -220,6 +220,7 @@ enum Command {
         handle: SoundHandle,
         reply: SyncSender<Option<u32>>,
     },
+    TickThrottle(u64),
     SetListener(Position),
     SetOutputMode(crate::mixer::OutputMode),
     SetVolumes(Volumes),
@@ -494,6 +495,13 @@ impl AudioEngine {
         self.activity.contains(handle)
     }
 
+    /// Once per rendered application frame, before submitting frame audio.
+    /// A bounded check happens on the same worker queue as each voice request.
+    pub fn tick_throttle(&self) {
+        let elapsed_ms = self.footstep_clock.elapsed().as_millis() as u64;
+        let _ = self.tx.send(Command::TickThrottle(elapsed_ms));
+    }
+
     /// Двигает слушателя (позиционные громкость и панорама).
     pub fn set_listener(&self, pos: Position) {
         let _ = self.tx.send(Command::SetListener(pos));
@@ -602,6 +610,7 @@ struct EngineState {
     chains: Vec<PlayingChain>,
     listener: Position,
     paused: bool,
+    throttle: SoundThrottle,
     music: Option<MusicPlayback>,
     music_intensity: i32,
 }
@@ -661,6 +670,7 @@ impl EngineState {
             chains: Vec::new(),
             listener: Position::default(),
             paused: false,
+            throttle: SoundThrottle::new(),
             music: None,
             music_intensity: 0,
         }
@@ -697,6 +707,13 @@ impl EngineState {
         }
     }
 
+    fn can_play(&mut self, category: &str, event: u32) -> bool {
+        // Java discards the request before RNG/sample resolution, but after event lookup.
+        !SoundThrottle::is_throttled(event)
+            || (self.bank.category(category).is_some_and(|bank| bank.events.contains_key(&event))
+                && self.throttle.allow(event))
+    }
+
     fn handle(&mut self, command: Command) -> bool {
         match command {
             Command::Play {
@@ -706,7 +723,7 @@ impl EngineState {
                 property,
                 reply,
             } => {
-                if self.paused {
+                if self.paused || !self.can_play(&category, event) {
                     let _ = reply.send(SoundHandle::NONE);
                 } else {
                     match self.bank.resolve(&category, event, property) {
@@ -720,7 +737,7 @@ impl EngineState {
                 }
             }
             Command::PlayAmbience { category, event, pos, property, reply, cancelled, tx } => {
-                if self.paused || cancelled.load(Ordering::Acquire) {
+                if self.paused || cancelled.load(Ordering::Acquire) || !self.can_play(&category, event) {
                     let _ = reply.send(None);
                     return true;
                 }
@@ -846,10 +863,11 @@ impl EngineState {
                 pos,
                 reply,
             } => {
-                if self.paused {
+                let event = step.event_in_water(in_water);
+                if self.paused || !self.can_play(&category, event) {
                     let _ = reply.send(SoundHandle::NONE);
                 } else {
-                    match self.bank.resolve(&category, step.event_in_water(in_water), -1) {
+                    match self.bank.resolve(&category, event, -1) {
                         Some(clip) => {
                             self.request_event_voice(category, clip, pos, reply);
                         }
@@ -936,6 +954,7 @@ impl EngineState {
             Command::IsPlaying { handle, reply } => {
                 let _ = reply.send(self.mixer.is_playing(handle));
             }
+            Command::TickThrottle(elapsed_ms) => self.throttle.tick(elapsed_ms),
             Command::SetListener(pos) => self.listener = pos,
             Command::SetOutputMode(mode) => self.mixer.set_output_mode(mode),
             Command::SetVolumes(volumes) => self.mixer.set_volumes(volumes),
@@ -1372,6 +1391,31 @@ mod event_scheduler_tests {
             }],
             links: Vec::new(),
         }
+    }
+
+    #[test]
+    fn worker_footstep_path_respects_global_slow_frame_throttle() {
+        let mut state = state();
+        let id = Footstep::WADING_A;
+        state.bank.add_test_category(archive::SoundCategory {
+            name: "STEP".into(), folder: PathBuf::new(), channel_mask: 0,
+            eax_environment: 0, eax_volume: 0.0, eax_decay: 0.0, eax_damping: 0.0,
+            events: [(id, archive::SoundEvent {
+                id, priority: 0, flags: 0, groups: vec![chain_group(1000, 50, 10)],
+            })].into(),
+        });
+        let footstep = |state: &mut EngineState| {
+            let (reply, rx) = mpsc::sync_channel(1);
+            state.handle(Command::Footstep {
+                category: Arc::from("STEP"), step: Footstep::A, in_water: true, pos: None, reply,
+            });
+            rx.recv().unwrap()
+        };
+        state.handle(Command::TickThrottle(0));
+        state.handle(Command::TickThrottle(550));
+        assert!(footstep(&mut state).is_none(), "500+ ms suppresses a wading request");
+        state.handle(Command::TickThrottle(570));
+        assert!(!footstep(&mut state).is_none(), "normal frames admit the same sound");
     }
 
     #[test]

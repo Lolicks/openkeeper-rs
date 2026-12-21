@@ -189,12 +189,30 @@ impl World {
         hatchery.max_capacity = room.coordinates.len() as i32;
     }
 
+    /// Remove Stored from a non-ChickenAi food without accidentally granting it chicken AI.
+    pub(super) fn release_plain_food(&mut self, id: WorldObjectId) -> bool {
+        let Some(room) = self.stored_plain_food.remove(&id) else { return false };
+        if let Some(storage) = self.hatcheries.get_mut(&room) {
+            storage.used_capacity -= 1;
+        }
+        true
+    }
+
     /// `RoomFoodControl.destroy`: хранимые куры выпускаются — `Stored`
     /// снимается, и если у объекта есть флаг DIE_OVER_TIME_IF_NOT_IN_ROOM
     /// (`AbstractRoomObjectControl.addNoRoomDecay`), ставится распад от
     /// текущего времени игры. Сама запись хранилища снимает вызывающий.
     pub(super) fn free_hatchery_chickens(&mut self, kwd: &KwdFile, room_index: u32) {
         let now = self.game_time;
+        let generic: Vec<_> = self.stored_plain_food.iter()
+            .filter_map(|(&id, &room)| (room == room_index).then_some(id)).collect();
+        for id in generic {
+            self.release_plain_food(id);
+            if self.object(id).and_then(|o| kwd.objects.as_ref()?.get(&o.object_id))
+                .is_some_and(|d| d.has_flag(ok_assets::kwd::catalog::object_flag::DIE_OVER_TIME_IF_NOT_IN_ROOM)) {
+                self.add_decay(id, now, OBJECT_TIME_TO_LIVE);
+            }
+        }
         let freed: Vec<WorldObjectId> = self
             .chickens
             .iter()
@@ -478,6 +496,7 @@ impl World {
     /// уменьшает ёмкость инкубатора, в котором курица хранится, даже если
     /// она ушла с его тайлов. Контроллер ИИ снимается вместе с сущностью.
     pub(super) fn remove_chicken(&mut self, id: WorldObjectId) {
+        self.release_plain_food(id);
         let Some(chicken) = self.chickens.remove(&id) else { return };
         if let Some(hatchery) = chicken.stored_in.and_then(|index| self.hatcheries.get_mut(&index)) {
             hatchery.used_capacity -= 1;
@@ -703,6 +722,48 @@ mod tests {
         assert_eq!(world.chickens[&chicken].stored_in, Some(room));
         assert_eq!(world.chickens[&chicken].decay_start, None);
         assert_eq!(world.hatcheries[&room].used_capacity, before + 1);
+    }
+
+    #[test]
+    fn plain_placeable_food_counts_once_transfers_and_releases_without_chicken_ai() {
+        use ok_assets::kwd::catalog::{object_flag, GameObject};
+        const FOOD: u8 = 181;
+        let (mut kwd, _) = hatchery_world();
+        let flags = object_flag::PLACEABLE | object_flag::OBJECT_TYPE_FOOD
+            | object_flag::DIE_OVER_TIME_IF_NOT_IN_ROOM | object_flag::CAN_BE_PICKED_UP;
+        kwd.objects.get_or_insert_with(BTreeMap::new).insert(FOOD, GameObject {
+            object_id: FOOD, flags, ..GameObject::default()
+        });
+        let mut world = World::new(&kwd, &[PLAYER, OTHER]).unwrap();
+        let (&room, _) = world.hatcheries.iter().next().unwrap();
+        let tile = world.rooms[room as usize].coordinates[0];
+        let start = world.hatcheries[&room].used_capacity;
+        let id = world.push_object(WorldObject {
+            object_id: FOOD, owner_id: super::super::NEUTRAL_PLAYER_ID,
+            position: [f32::from(tile.0), 1.0, f32::from(tile.1)], rotation: 0.0,
+            additional_mesh: None, library_item: None, loose_gold: None, loose_gold_max: None,
+            health: None, damage: 0, regeneration: 0, regeneration_time: None, decay: None,
+        });
+        world.add_decay(id, 0.0, 60.0);
+        world.tick_loose_objects(&kwd);
+        world.tick_loose_objects(&kwd);
+        assert_eq!(world.stored_plain_food.get(&id), Some(&room));
+        assert!(!world.chickens.contains_key(&id));
+        assert_eq!(world.hatcheries[&room].used_capacity, start + 1);
+        assert_eq!(world.object(id).unwrap().owner_id, PLAYER);
+        assert!(!world.has_decay(id));
+        world.capture_room_object_owners(room, OTHER);
+        assert_eq!(world.object(id).unwrap().owner_id, OTHER);
+        world.capture_room_object_owners(room, PLAYER);
+        let held = world.take_hand_object_by_id(PLAYER, id).unwrap();
+        assert!(held.decay.is_some());
+        assert_eq!(world.hatcheries[&room].used_capacity, start);
+        assert!(world.drop_hand_object_at_for_player(held, tile, PLAYER));
+        world.tick_loose_objects(&kwd);
+        let restored = world.stored_plain_food.iter().find_map(|(&id, &r)| (r == room).then_some(id)).unwrap();
+        world.remove_room_instance(&kwd, room, &[]);
+        assert!(world.has_decay(restored));
+        assert!(world.stored_plain_food.is_empty());
     }
 
     /// E14: вольная курица/яйцо исчезает через `OBJECT_TIME_TO_LIVE` (60 с).

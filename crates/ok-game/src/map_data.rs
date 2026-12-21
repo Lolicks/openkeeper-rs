@@ -26,7 +26,7 @@ use crate::navigation::JavaRandom;
 pub const BRIDGE_MANA_GAIN: i32 = 1;
 
 /// Сид `new Random()`: текущее время в наносекундах, как `System.nanoTime()`.
-fn time_seed() -> i64 {
+pub(crate) fn time_seed() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos() as i64)

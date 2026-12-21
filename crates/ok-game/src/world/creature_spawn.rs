@@ -224,6 +224,9 @@ struct EntranceState {
 pub(super) struct CreatureSpawnState {
     /// Часы входов по индексу комнаты.
     entrances: BTreeMap<u32, EntranceState>,
+    /// PlayerRoomControl's LinkedHashSet order for scripted arrivals.
+    /// Acquisition is distinct from map/slot order after a capture.
+    scripted_portal_acquisitions: Vec<u32>,
     /// `CreatureTypeAttraction`: (игрок, тип существа) → оставшееся
     /// благоволение в поколениях.
     pub(super) favour: BTreeMap<(u8, i16), i32>,
@@ -489,10 +492,32 @@ impl World {
         }
     }
 
+    pub(super) fn note_portal_acquisition(&mut self, index: u32, room_id: u8) {
+        if room_id == PORTAL_ROOM_ID {
+            self.forget_portal_acquisition(index);
+            self.creature_spawn.scripted_portal_acquisitions.push(index);
+        }
+    }
+
+    pub(super) fn forget_portal_acquisition(&mut self, index: u32) {
+        self.creature_spawn.scripted_portal_acquisitions.retain(|&existing| existing != index);
+    }
+
+    pub(crate) fn first_scripted_portal(&self, player: u8) -> Option<(u32, (i32, i32))> {
+        self.creature_spawn.scripted_portal_acquisitions.iter().find_map(|&index| {
+            let room = self.rooms.get(index as usize)?;
+            if room.destroyed || room.room_id != PORTAL_ROOM_ID || room.owner_id != player {
+                return None;
+            }
+            room.center().map(|center| (index, center))
+        })
+    }
+
     /// ThreeByThreeController.captured resets the cadence at capture, not at
     /// the next scan (which may run after GENERATE_CREATURE in the new owner).
     pub(super) fn capture_scriptable_portal(&mut self, index: u32, room_id: u8, owner_id: u8) {
         if room_id == PORTAL_ROOM_ID {
+            self.note_portal_acquisition(index, room_id);
             self.creature_spawn.entrances.insert(index, EntranceState {
                 owner_id,
                 last_spawn_time: self.game_time,
@@ -1729,6 +1754,60 @@ mod tests {
                 assert_eq!(count(&world, 2), 1, "success adds one second, not a clock reset");
             }
         }
+    }
+
+    #[test]
+    fn scripted_arrivals_follow_portal_acquisition_order_after_capture() {
+        use crate::triggers_logic::TriggerSystem;
+        use ok_assets::kwd::catalog::Player;
+        use ok_assets::kwd::triggers::{action_type, Trigger, TriggerAction, TriggerCommon};
+
+        let (mut kwd, _) = fixture(false);
+        let terrain = kwd.rooms_by_terrain_id.as_ref().unwrap().iter()
+            .find_map(|(&terrain, room)| (room.room_id == PORTAL_ROOM_ID).then_some(terrain)).unwrap();
+        // Keep initial room creation ordered from left to right. The left
+        // portal starts with another keeper and is the last capture.
+        let map = kwd.map.as_mut().unwrap();
+        let portal_cells: Vec<_> = map.tiles.iter().enumerate()
+            .filter_map(|(i, cell)| (cell.terrain_id == terrain).then_some(i))
+            .collect();
+        assert!(!portal_cells.is_empty());
+        let first_tile = portal_cells[0];
+        let x1 = (first_tile % (map.width as usize)) as u16;
+        let y1 = (first_tile / (map.width as usize)) as u16;
+        for i in portal_cells { map.tiles[i].player_id = 4; }
+        let x2 = map.width as u16 - 3;
+        let y2 = map.height as u16 - 3;
+        for y in y2..y2 + 3 {
+            for x in x2..x2 + 3 {
+                let tile = &mut map.tiles[usize::from(y) * (map.width as usize) + usize::from(x)];
+                tile.terrain_id = terrain;
+                tile.player_id = OWNER;
+            }
+        }
+        kwd.players = Some([(OWNER, Player { player_id: OWNER, trigger_id: 1, ..Player::default() })].into());
+        kwd.triggers = Some(vec![Trigger::Action(TriggerAction {
+            common: TriggerCommon {
+                id: 1, data: [("creatureId".to_owned(), 3), ("level".to_owned(), 1)].into(),
+                ..TriggerCommon::default()
+            },
+            action_type: action_type::GENERATE_CREATURE,
+        })]);
+        let mut world = World::new(&kwd, &[OWNER, 4]).unwrap();
+        let earlier_slot = world.tile(x1, y1).unwrap().room_id.unwrap();
+        let owned_first = world.tile(x2, y2).unwrap().room_id.unwrap();
+        assert!(earlier_slot < owned_first);
+        assert_eq!(world.first_scripted_portal(OWNER).unwrap().0, owned_first);
+        world.transfer_room(&kwd, earlier_slot, OWNER);
+        assert_eq!(world.first_scripted_portal(OWNER).unwrap().0, owned_first);
+        TriggerSystem::new().tick(&kwd, &mut world, 5.0, 1.0);
+        assert!(world.creatures().any(|(_, creature)|
+            creature.creature_id == 3 && creature.pose.position == [f32::from(x2 + 1), f32::from(y2 + 1)]));
+        assert_eq!(world.creature_spawn.entrances.get(&owned_first).unwrap().generated_count, 1);
+        assert_eq!(world.creature_spawn.entrances.get(&earlier_slot).unwrap().generated_count, 0);
+
+        world.transfer_room(&kwd, owned_first, 4);
+        assert_eq!(world.first_scripted_portal(OWNER).unwrap().0, earlier_slot);
     }
 
     #[test]

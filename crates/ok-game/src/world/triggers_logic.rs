@@ -76,8 +76,6 @@ use crate::World;
 pub const LEVEL_SCORE_FLAG_ID: u16 = 128;
 /// `TriggerControl.TIME_LIMIT_TIMER_ID`: `targetId`/`timerId` == 16 — лимит.
 pub const TIME_LIMIT_TIMER_ID: u16 = 16;
-/// Порт `KwdFile.ROOM_PORTAL_ID`: комната портала (`GENERATE_CREATURE`).
-const ROOM_PORTAL_ID: u8 = 3;
 /// `TriggerGenericData.repeatTimes`: 255 = повторять всегда.
 pub const REPEAT_ALWAYS: u8 = 255;
 
@@ -1817,12 +1815,7 @@ impl TriggerControl {
                 let creature_id = data_u16(&data, "creatureId") as i16;
                 let level = data_u32(&data, "level").min(255) as u8;
                 let player_id = self.player_id.unwrap_or(0);
-                let entrance = world.rooms.iter().enumerate().find_map(|(index, room)| {
-                    if room.destroyed || room.owner_id != player_id || room.room_id != ROOM_PORTAL_ID {
-                        return None;
-                    }
-                    room.center().map(|center| (index as u32, center))
-                });
+                let entrance = world.first_scripted_portal(player_id);
                 if let Some((index, (x, y))) = entrance {
                     let spawned = world.spawn_creature(
                         kwd, creature_id, player_id, [x as f32, y as f32], level, SpawnKind::Entrance,
@@ -1977,18 +1970,21 @@ impl TriggerControl {
             // `CreatureTriggerControl.java:212-230` (targetId: 0 = Off,
             // 1 = Kill, 2 = Imprison, 3 = Convert) + `PlayerTriggerControl
             // .java:401-408` (`makeObjectiveOff` — пустой TODO оригинала).
-            // Поля объектива на существе в `creatures.rs` нет, поэтому только
-            // событие; потребителю (цветок) нужен рендер-батч.
+            // The trigger owns the objective, even when no renderer runs.
             action_type::MAKE_OBJECTIVE => {
                 if let Some(player_id) = self.player_id {
+                    let target_id = data_u16(&data, "targetId");
+                    let creature_id = match self.instance {
+                        Some(TriggerInstance::Creature(id)) => Some(id),
+                        _ => None,
+                    };
+                    if let (Some(id), Some(objective)) =
+                        (creature_id, player_objective_from_target(target_id))
+                    {
+                        world.set_player_objective(id, objective);
+                    }
                     events.push(TriggerEvent::MakeObjective {
-                        player_id,
-                        target_id: data_u16(&data, "targetId"),
-                        creature_id: match self.instance {
-                            Some(TriggerInstance::Creature(id)) => Some(id),
-                            _ => None,
-                        },
-                        trigger_id,
+                        player_id, target_id, creature_id, trigger_id,
                     });
                 }
             }
@@ -2186,6 +2182,19 @@ impl TriggerControl {
     }
 }
 
+/// Значение `MAKE_OBJECTIVE` → `PlayerObjective`: `targetId` 0 = Off,
+/// 1 = Kill, 2 = Imprison, 3 = Convert (`CreatureTriggerControl:217-230`).
+/// Внешний `None` — неподдержанное значение (Java switch без default).
+fn player_objective_from_target(target_id: u16) -> Option<Option<u8>> {
+    match target_id {
+        0 => Some(None),
+        1 => Some(Some(1)),
+        2 => Some(Some(2)),
+        3 => Some(Some(3)),
+        _ => None,
+    }
+}
+
 /// `setTypeAvailable(type, available)` у Java-контроллеров доступности:
 /// существующая запись меняет `discovered` на `available`, недоступность
 /// убирает запись из списка (как `set_available` в `world::research`).
@@ -2312,12 +2321,8 @@ fn compare_f32(target: f32, comparison: Option<u8>, value: f32) -> bool {
     }
 }
 
-/// Слушатель шины `U34` для условий руки. Java-условия
-/// `PLAYER_CREATURE_PICKED_UP`/`_DROPPED`/`_SLAPPED` читают
-/// `PlayerStatsControl`, который пополняют `GameWorldController` и
-/// `SlapSystem`; в порте статистики нет публичного чтения, поэтому события
-/// `PICKED_UP`/`DROPPED`/`SLAPPED` копятся здесь и разбираются в такте
-/// триггеров по владельцу существа.
+/// Only SlapSystem records an action in the playable Java PlayerStatsControl.
+/// Pickup/drop still reach the client event bus, not these historical counters.
 #[derive(Debug, Default)]
 pub(crate) struct HandEventRecorder {
     events: Vec<GameEvent>,
@@ -2325,10 +2330,9 @@ pub(crate) struct HandEventRecorder {
 
 impl GameEventListener for HandEventRecorder {
     fn on_game_event(&mut self, event: &GameEvent) {
-        if matches!(
-            event.event_type,
-            GameEventType::PickedUp | GameEventType::Dropped | GameEventType::Slapped
-        ) {
+        // Java emits pickup/drop on the client bus, but only SlapSystem
+        // feeds PlayerStatsControl in the playable path.
+        if event.event_type == GameEventType::Slapped {
             self.events.push(event.clone());
         }
     }
@@ -2472,8 +2476,7 @@ impl TriggerSystem {
         }
     }
 
-    /// Разобрать события руки в `PlayerStatsControl` по владельцу существа
-    /// (как `GameWorldController.pickUp/drop` и `SlapSystem` в Java).
+    /// Record slaps for the creature owner (Java SlapSystem).
     fn drain_hand_events(&mut self, world: &World) {
         let mut recorder = self
             .hand_events
@@ -2486,19 +2489,8 @@ impl TriggerSystem {
             let Some(creature) = world.creature(id) else {
                 continue;
             };
-            let stats = self.hand_stats.entry(creature.owner_id).or_default();
-            match event.event_type {
-                GameEventType::PickedUp => {
-                    stats.creature_picked_up_id(creature.creature_id)
-                }
-                GameEventType::Dropped => {
-                    stats.creature_dropped_id(creature.creature_id)
-                }
-                GameEventType::Slapped => {
-                    stats.creature_slapped_id(creature.creature_id)
-                }
-                _ => {}
-            }
+            self.hand_stats.entry(creature.owner_id).or_default()
+                .creature_slapped_id(creature.creature_id);
         }
     }
 
@@ -4488,6 +4480,26 @@ mod tests {
         )
     }
 
+    #[test]
+    fn pickup_drop_events_do_not_feed_player_trigger_stats_but_slap_does() {
+        let kwd = creature_instance_kwd(
+            vec![always_active(1, 1, 0, 2), action(2, action_type::MAKE_OBJECTIVE, 0, &[])],
+            1,
+            0,
+        );
+        let mut world = build_world(&kwd, &[3]);
+        let id = world.creatures().next().unwrap().0;
+        let mut system = TriggerSystem::new();
+        system.tick(&kwd, &mut world, 0.0, 0.02);
+        for event_type in [GameEventType::PickedUp, GameEventType::Dropped, GameEventType::Slapped] {
+            world.emit_game_event(GameEvent::new(event_type).about_creature(id, 1, [0.0; 2]));
+        }
+        system.tick(&kwd, &mut world, 0.02, 0.02);
+        let stats = &system.hand_stats[&3];
+        assert!(!stats.has_picked_up() && !stats.has_dropped());
+        assert!(stats.has_slapped());
+    }
+
     /// `PlayerTriggerControl.java:257-279`: `PLAYER_CREATURE_PICKED_UP` и
     /// `_DROPPED` читают `PlayerStatsControl.hasPickedUp/hasDropped`:
     /// `creatureId` 0 — любое существо, иначе конкретный тип (`Creature`
@@ -4586,12 +4598,10 @@ mod tests {
         ));
     }
 
-    /// Шина `U34`: `take_hand_creature_at` публикует `PICKED_UP`, слушатель
-    /// `TriggerSystem` превращает его в `PlayerStatsControl`, и условие
-    /// `PLAYER_CREATURE_PICKED_UP` (`creatureId` 0 — любое существо)
-    /// открывает ветку игрока.
+    /// A successful pickup keeps the client notification but does not open
+    /// a PLAYER_CREATURE_PICKED_UP branch in the live reference.
     #[test]
-    fn picked_up_event_opens_player_branch() {
+    fn picked_up_event_does_not_open_player_branch() {
         use ok_assets::kwd::catalog::Player;
         use ok_assets::kwd::creatures::creature_flag;
 
@@ -4641,13 +4651,8 @@ mod tests {
         for _ in 0..2 {
             system.tick(&kwd, &mut world, 0.0, 1.0);
         }
-        assert!(
-            system
-                .take_events()
-                .iter()
-                .any(|event| matches!(event, TriggerEvent::DisplayTextString { .. })),
-            "поднятие открыло ветку игрока"
-        );
+        assert!(world.take_game_events().iter().any(|event| event.event_type == GameEventType::PickedUp));
+        assert!(!system.take_events().iter().any(|event| matches!(event, TriggerEvent::DisplayTextString { .. })));
     }
 
     // ---- Аудит триггеров: claim результата, breach, союзы, слэбы -----------
@@ -5157,10 +5162,9 @@ mod tests {
         assert_eq!(creature.hero_objective_target(), 7);
     }
 
-    /// `MAKE_OBJECTIVE` в дереве существа emit-ит событие с целью
-    /// (хранилища объектива на существе нет — см. `TriggerEvent::MakeObjective`).
+    /// The objective must already exist even when no renderer observes the event.
     #[test]
-    fn make_objective_emits_event_for_creature_tree() {
+    fn make_objective_updates_world_before_publishing_event() {
         let kwd = creature_instance_kwd(
             vec![
                 always_active(1, 1, 0, 2),
@@ -5175,6 +5179,7 @@ mod tests {
         for _ in 0..2 {
             system.tick(&kwd, &mut world, 0.0, 1.0);
         }
+        assert_eq!(world.creature(id).unwrap().player_objective(), Some(2));
         assert_eq!(
             system.take_events(),
             vec![TriggerEvent::MakeObjective {
@@ -5885,4 +5890,13 @@ mod tests {
             &snapshot,
         ));
     }
+    #[test]
+    fn make_objective_targets_map_to_player_objective() {
+        assert_eq!(player_objective_from_target(0), Some(None));
+        assert_eq!(player_objective_from_target(1), Some(Some(1)));
+        assert_eq!(player_objective_from_target(2), Some(Some(2)));
+        assert_eq!(player_objective_from_target(3), Some(Some(3)));
+        assert_eq!(player_objective_from_target(4), None);
+    }
+
 }

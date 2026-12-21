@@ -78,7 +78,7 @@ mod lair;
 pub use lair::{CreatureSleep, Lair, LairWork, LAIR_ROOM_ID};
 pub mod fog;
 mod spells;
-pub use spells::{KeeperSpellCastFailure, KeeperSpellCursorInfo, KeeperSpellTarget};
+pub use spells::{KeeperSpellCastFailure, KeeperSpellCursorInfo, KeeperSpellTarget, SpellEntity};
 mod loose_gold;
 mod mana;
 mod map_info;
@@ -466,11 +466,12 @@ pub struct HandObject {
     object: WorldObject,
     chicken: Option<(WorldObjectId, hatchery::ChickenInHand)>,
     banner: Option<WorldObjectId>,
+    crate_id: Option<WorldObjectId>,
 }
 
 impl From<WorldObject> for HandObject {
     fn from(object: WorldObject) -> Self {
-        Self { object, chicken: None, banner: None }
+        Self { object, chicken: None, banner: None, crate_id: None }
     }
 }
 
@@ -990,6 +991,8 @@ pub struct World {
     hatcheries: BTreeMap<u32, hatchery::Hatchery>,
     /// Яйца и куры с `ChickenAi`.
     chickens: BTreeMap<WorldObjectId, hatchery::Chicken>,
+    /// FOOD may be placed by a map or a shot without ChickenAi.
+    stored_plain_food: BTreeMap<WorldObjectId, u32>,
     /// `ChickenSpawnSystem.timeElapsed`: собственный счётчик системы (Java
     /// `GameTimeCounter`), от него считается `lastSpawnTime` инкубатора.
     chicken_spawn_time: f64,
@@ -1048,7 +1051,7 @@ pub struct World {
     /// генератор систем без собственного поля — смерть при конверсии пыток
     /// (`CreatureTorturingSystem.java:155`), броски ИИ хранителей
     /// (`KeeperAiSystem`/`KeeperAiCreatures`). В Java засеян временем;
-    /// здесь — нулём, засев задаёт `set_utils_random_seed`.
+    /// в игре — временем; тесты могут задать `set_utils_random_seed`.
     utils_random: crate::navigation::JavaRandom,
     /// Порт собственного `Random random` `CreatureTorturingSystem`
     /// (`CreatureTorturingSystem.java:87`): выбор выдаваемой тайны (:309).
@@ -1117,6 +1120,8 @@ pub struct World {
     /// вид и тип изделия ящика по объекту. Записи живут до конца игры —
     /// id объектов не переиспользуются.
     crate_components: BTreeMap<usize, manufacture::CrateComponent>,
+    /// Position disappears in hand, but its Crate and Owner still count for orders.
+    held_crate_owners: BTreeMap<WorldObjectId, u8>,
     /// Порт `BattleSystem`: битвы (`Battle` — сущности оригинала).
     battles: Vec<battles::Battle>,
     /// Состояния Казино по номеру комнаты (`Casino` на комнате).
@@ -1169,11 +1174,20 @@ const MAX_CREATURE_LEVEL: u8 = 10;
 impl World {
     /// Порт `new MapData(kwdFile, entityData, players)` + `loadRooms()`.
     pub fn new(kwd: &KwdFile, player_ids: &[u8]) -> Option<World> {
-        Self::create(kwd, player_ids, None)
+        Self::new_with_keeper_ai(kwd, player_ids, true)
+    }
+
+    /// Start a level using the profile's `ComputerPlayer` setting.
+    pub fn new_with_keeper_ai(kwd: &KwdFile, player_ids: &[u8], enabled: bool) -> Option<World> {
+        Self::create(kwd, player_ids, None, enabled)
     }
 
     /// Слоты лобби заменяют игроков карты. Добро и нейтральные остаются.
     pub fn skirmish(kwd: &KwdFile, opponents: &str) -> Option<World> {
+        Self::skirmish_with_keeper_ai(kwd, opponents, true)
+    }
+
+    pub fn skirmish_with_keeper_ai(kwd: &KwdFile, opponents: &str, enabled: bool) -> Option<World> {
         let local = crate::keeper::KEEPER1_ID as u8;
         let mut ids: Vec<_> = kwd.players.as_ref()?.keys().copied().filter(|id| *id < local).collect();
         ids.push(local);
@@ -1187,11 +1201,13 @@ impl World {
             ids.push(id);
             ai.push((id, ok_assets::kwd::catalog::AiType::from_value(kind.parse().ok()?)?));
         }
-        Self::create(kwd, &ids, Some(&ai))
+        Self::create(kwd, &ids, Some(&ai), enabled)
     }
 
     fn create(kwd: &KwdFile, player_ids: &[u8],
-        opponents: Option<&[(u8, ok_assets::kwd::catalog::AiType)]>) -> Option<World> {
+        opponents: Option<&[(u8, ok_assets::kwd::catalog::AiType)]>,
+        keeper_ai_enabled: bool,
+    ) -> Option<World> {
         let map = kwd.map.as_ref()?;
         let width = map.width as u16;
         let height = map.height as u16;
@@ -1286,6 +1302,7 @@ impl World {
             room_actions: room_build::RoomActionQueue::default(),
             hatcheries: BTreeMap::new(),
             chickens: BTreeMap::new(),
+            stored_plain_food: BTreeMap::new(),
             chicken_spawn_time: 0.0,
             game_time: 0.0,
             logic_tick: 0,
@@ -1312,7 +1329,9 @@ impl World {
             spell_casts: std::collections::BTreeMap::new(),
             research_only: false,
             fast_math: crate::navigation::JavaRandom::new(0),
-            utils_random: crate::navigation::JavaRandom::new(0),
+            utils_random: crate::navigation::JavaRandom::new(
+                if cfg!(test) { 0 } else { crate::map_data::time_seed() },
+            ),
             torture_random: crate::navigation::JavaRandom::new(0),
             flee_random: crate::navigation::JavaRandom::new(0),
             reachability: RefCell::default(),
@@ -1346,6 +1365,7 @@ impl World {
             manufactures: BTreeMap::new(),
             workshops: BTreeMap::new(),
             crate_components: BTreeMap::new(),
+            held_crate_owners: BTreeMap::new(),
             battles: Vec::new(),
             next_battle_id: 1,
             casinos: BTreeMap::new(),
@@ -1414,7 +1434,9 @@ impl World {
                 world.keeper_mut(id)?.assign_lobby_ai(kind);
             }
         }
-        world.init_keeper_ai(kwd, opponents.is_some());
+        if keeper_ai_enabled {
+            world.init_keeper_ai(kwd, opponents.is_some());
+        }
         world.init_dig_tasks(kwd);
 
         Some(world)
@@ -1657,9 +1679,12 @@ impl World {
         if !self.object_owner_allows_pickup(self.object(id)?, player_id) {
             return None;
         }
-        let object = self.objects.get_mut(id.0)?.take()?;
+        let mut object = self.objects.get_mut(id.0)?.take()?;
         let decay_on_storage_release = self.hand_catalog.object_flags(object.object_id)
             .is_some_and(|flags| flags & object_flag::DIE_OVER_TIME_IF_NOT_IN_ROOM != 0);
+        if self.release_plain_food(id) && decay_on_storage_release {
+            object.decay = Some(Decay { start_time: self.game_time, duration: OBJECT_TIME_TO_LIVE });
+        }
         let chicken = self.take_chicken_for_hand(id, decay_on_storage_release);
         if object.loose_gold.is_some() {
             if let Some(piles) = self.loose_gold.get_mut(&tile) {
@@ -1675,7 +1700,14 @@ impl World {
                 .about_object(id, object.object_id, object.position),
         );
         let banner = self.pause_held_banner(id).then_some(id);
-        Some(HandObject { object, chicken: chicken.map(|chicken| (id, chicken)), banner })
+        let crate_id = self.crate_components.contains_key(&id.0).then_some(id);
+        if crate_id.is_some() {
+            for storage in self.workshops.values_mut() {
+                storage.crates.retain(|entry| entry.object != id);
+            }
+            self.held_crate_owners.insert(id, object.owner_id);
+        }
+        Some(HandObject { object, chicken: chicken.map(|chicken| (id, chicken)), banner, crate_id })
     }
 
     /// Порт `DropValidator.canDrop` для предмета: не SOLID, только своя
@@ -1954,7 +1986,7 @@ impl World {
         drop_on: Option<WorldCreatureId>,
         player_id: u8,
     ) -> bool {
-        let HandObject { mut object, chicken, banner } = held;
+        let HandObject { mut object, chicken, banner, crate_id } = held;
         if !x.is_finite() || !z.is_finite() || tile.0 >= self.width || tile.1 >= self.height {
             return false;
         }
@@ -1984,7 +2016,10 @@ impl World {
 
         object.position = [x, FLOOR_HEIGHT, z];
         object.rotation = 0.0;
-        if let Some(id) = banner {
+        if let Some(id) = crate_id {
+            self.held_crate_owners.remove(&id);
+            self.objects[id.0] = Some(object);
+        } else if let Some(id) = banner {
             self.restore_held_banner(id, object, tile);
         } else if let Some((id, chicken)) = chicken {
             self.objects[id.0] = Some(object);
@@ -2810,7 +2845,9 @@ impl World {
                 t.room_id = Some(room_index);
             }
         }
+        let kind = instance.room_id;
         self.rooms.push(instance);
+        self.note_portal_acquisition(room_index, kind);
     }
 
     /// Привести координаты комнаты к порядку `EntityInstance.PointComparator`
@@ -3484,7 +3521,7 @@ impl World {
             room.owner_id = player_id;
             room.health = room.max_health;
         }
-        self.notify_room_captured(room_index, player_id, owner);
+        self.notify_room_captured(kwd, room_index, player_id, owner);
         // `MapController.captureRoom`: `ROOM_CAPTURED` только новому
         // владельцу и только если это не прежний владелец/нейтрал.
         if player_id != owner && player_id != 0 && player_id != NEUTRAL_PLAYER_ID {
@@ -3545,13 +3582,13 @@ impl World {
         if let Some(room) = self.rooms.get_mut(room_index as usize) {
             room.owner_id = player_id;
         }
-        self.notify_room_captured(room_index, player_id, previous_owner);
+        self.notify_room_captured(kwd, room_index, player_id, previous_owner);
     }
 
     /// Порт `AbstractRoomController.captured` и уведомлений
     /// `notifyOnCapturedByEnemy` / `notifyOnCaptured`: владелец комнаты и
     /// зависимых объектов, хранилище золота, библиотека и исследование.
-    fn notify_room_captured(&mut self, room_index: u32, player_id: u8, owner: u8) {
+    fn notify_room_captured(&mut self, kwd: &KwdFile, room_index: u32, player_id: u8, owner: u8) {
         let Some(room) = self.rooms.get(room_index as usize).cloned() else {
             return;
         };
@@ -3581,7 +3618,7 @@ impl World {
         self.research.set_room_owned(player_id, room.room_id, true);
         // `PlayerRoomControl.onCaptured` -> `onBuild`: у нового владельца
         // появляется комната, а с ней и местоположение Сердца (E24).
-        self.on_room_built(room_index);
+        self.on_room_built(kwd, room_index);
         // `FogOfWarController.onTileOwnerChanged`: захваченные тайлы нового
         // владельца раскрываются, особая комната — целиком.
         self.on_tile_owner_changed(&room.coordinates);
@@ -3592,12 +3629,12 @@ impl World {
     /// (Java PlayerRoomControl.java:103-118): при появлении у хранителя
     /// комнаты Сердца Подземелья запоминается её центр. Как и в оригинале,
     /// уже известное местоположение не перезаписывается.
-    fn on_room_built(&mut self, room_index: u32) {
+    fn on_room_built(&mut self, kwd: &KwdFile, room_index: u32) {
         let Some(room) = self.rooms.get(room_index as usize) else {
             return;
         };
-        // `FiveByFiveRotatedController` — комната Сердца (roomId 5).
-        if room.room_id != 5 {
+        // The Java controller grants DungeonHeart from the construction, not the catalog id.
+        if !self.is_dungeon_heart(kwd, room_index) {
             return;
         }
         let (owner_id, center) = (room.owner_id, room.center());
@@ -3625,7 +3662,9 @@ impl World {
             .filter(|(_, chicken)| chicken.stored_in == Some(room_index))
             .map(|(&id, _)| id)
             .collect();
-        for id in beds.into_iter().chain(chickens) {
+        let plain_food = self.stored_plain_food.iter()
+            .filter_map(|(&id, &room)| (room == room_index).then_some(id));
+        for id in beds.into_iter().chain(chickens).chain(plain_food) {
             if let Some(object) = self.objects.get_mut(id.0).and_then(Option::as_mut) {
                 object.owner_id = player_id;
             }

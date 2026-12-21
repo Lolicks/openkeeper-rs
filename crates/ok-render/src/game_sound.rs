@@ -8,8 +8,7 @@
 //! Очередь событий вычерпывается всегда, даже без звукового устройства:
 //! иначе она росла бы безгранично.
 //!
-//! Что подключено: [`SoundThrottle`] тикает раз за кадр и режет 29 частых
-//! событий на медленных кадрах; `exclusive` не даёт перезапускать
+//! Дроссель частых событий общий в [`AudioEngine`]; `exclusive` не даёт перезапускать
 //! `CREATURE_HURT`/`TORTURE_WHEEL`, пока звучит предыдущий голос;
 //! `CreatureLand` играет шаг по материалу тайла (`AudioEngine::play_footstep`).
 //!
@@ -20,12 +19,11 @@
 //! (`scene.rs`), а не этот модуль.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
 
 use ok_assets::kwd::catalog::Material;
 use ok_assets::kwd::catalog2::{door_flag, shot_flag};
 use ok_assets::kwd::KwdFile;
-use ok_audio::{AudioEngine, Footstep, Position, SoundHandle, SoundThrottle};
+use ok_audio::{AudioEngine, Footstep, Position, SoundHandle};
 use ok_game::movement::position_tile;
 use ok_game::world::{
     GameEvent, GameEventEntity, GameEventType, ThingFlag, World, WorldDoorId,
@@ -129,10 +127,6 @@ pub struct GameSoundPlayer {
     seen: HashSet<FrameKey>,
     /// `isExclusive`: событие не перезапускается, пока звучит предыдущее.
     exclusive: HashMap<(GameEventEntity, GameEventType), SoundHandle>,
-    /// Медленные кадры: [`SoundThrottle`] отбрасывает часть частых событий.
-    throttle: SoundThrottle,
-    /// Начало отсчёта для `tick` дросселя; первый кадр только ставит точку.
-    throttle_origin: Option<Instant>,
     /// Mentor lines selected this frame; SoundState serialises them with level speech.
     mentor_speeches: Vec<u32>,
     /// Снимок состояний дверей с прошлого кадра.
@@ -154,19 +148,10 @@ impl GameSoundPlayer {
         world: &mut World,
         kwd: &KwdFile,
         audio: Option<&AudioEngine>,
-        now: Instant,
         events_out: &mut Vec<GameEvent>,
     ) {
         self.seen.clear();
         self.mentor_speeches.clear();
-        let now_ms = match self.throttle_origin {
-            Some(origin) => now.saturating_duration_since(origin).as_millis() as u64,
-            None => {
-                self.throttle_origin = Some(now);
-                0
-            }
-        };
-        self.throttle.tick(now_ms);
         if let Some(audio) = audio {
             // `exclusiveSounds.values().removeIf(handle -> !isPlaying(handle))`.
             self.exclusive.retain(|_, handle| audio.voice_is_live(*handle));
@@ -221,9 +206,6 @@ impl GameSoundPlayer {
                     event: event_id,
                     position,
                 } => {
-                    if !self.throttle.allow(event_id) {
-                        continue;
-                    }
                     let handle = audio.play(&category, event_id, position);
                     if let Some(key) = exclusive_key {
                         if !handle.is_none() {
@@ -806,7 +788,7 @@ mod tests {
 
     #[test]
     fn sound_throttle_is_inert_at_normal_frame_rates() {
-        let mut throttle = SoundThrottle::new();
+        let mut throttle = ok_audio::SoundThrottle::new();
         throttle.tick(0);
         throttle.tick(20);
         for _ in 0..50 {

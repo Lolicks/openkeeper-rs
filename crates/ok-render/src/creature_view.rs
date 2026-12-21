@@ -18,7 +18,7 @@ use ok_game::world::{
 };
 use ok_game::World;
 
-use crate::mesh_cache::{AnimationInfo, MeshCache, MeshData};
+use crate::mesh_cache::{AnimationInfo, MeshCache, MeshData, MeshPickRay};
 
 const CLIP_FPS: f32 = 30.0;
 /// `FootstepSounds.FRAME_DURATION`: отметки шагов заданы в кадрах по 30 fps.
@@ -57,6 +57,13 @@ fn footstep_step(marks: &[u16], previous: f64, current: f64, length: f64) -> Opt
     }
     crossed(current, length).then_some(Footstep::B)
 }
+/// Java's CreatureViewControl guards footsteps with the owning model's fog cull hint.
+pub(crate) fn visible_footstep_tile(
+    position: [f32; 2], visible: impl FnOnce(u16, u16) -> bool,
+) -> Option<(u16, u16)> {
+    ok_game::movement::position_tile(position).filter(|&(x, y)| visible(x, y))
+}
+
 /// Допуск «существо ещё в воздухе» (мировые единицы; тайл = 1).
 const FLOOR_EPSILON: f32 = 0.01;
 
@@ -84,9 +91,8 @@ struct CreatureView {
     scripted_flower: ScriptedFlower,
     animation: u8,
     clip_time: f64,
-    /// Время клипа в прошлом кадре (кадры клипа): шаги ищут пересечённые
-    /// отметки между двумя значениями (`FootstepSounds.getStep`).
-    previous_clip_time: f64,
+    /// Previous audible sample of the KMF action. Fog or changing the action invalidates it.
+    previous_step_time: Option<f64>,
     last_position: [f32; 2],
     /// `CreatureViewControl.isStopAnimation`: работа/ходьба/рука повторяются.
     repeat: bool,
@@ -152,7 +158,7 @@ impl CreatureViews {
                 scripted_flower: ScriptedFlower::default(),
                 animation,
                 clip_time: 0.0,
-                previous_clip_time: -1.0,
+                previous_step_time: None,
                 last_position: creature.pose.position,
                 repeat,
                 hidden_in_world: hidden,
@@ -166,6 +172,7 @@ impl CreatureViews {
             if view.animation != animation {
                 view.animation = animation;
                 view.clip_time = 0.0;
+                view.previous_step_time = None;
                 if animation == TORTURED_CHAIR_SKELETON_ANIM {
                     view.skeleton_pick = view.skeleton_pick.wrapping_add(1);
                 }
@@ -205,6 +212,7 @@ impl CreatureViews {
                 if view.animation != animation {
                     view.animation = animation;
                     view.clip_time = 0.0;
+                    view.previous_step_time = None;
                     if animation == TORTURED_CHAIR_SKELETON_ANIM {
                         view.skeleton_pick = view.skeleton_pick.wrapping_add(1);
                     }
@@ -228,7 +236,6 @@ impl CreatureViews {
                 1.0
             };
             view.last_position = position;
-            view.previous_clip_time = view.clip_time;
             view.clip_time += f64::from(dt * speed);
         }
     }
@@ -238,9 +245,17 @@ impl CreatureViews {
     /// `Footstep::A`/`B`, `None` без шага. Только для анимаций с отметками
     /// (`getMarkSlot`: WALK/RUN/RECOIL_FORWARDS/ANGRY/BACK_OFF), пока
     /// существо видно и не в руке.
-    pub(crate) fn footstep(&self, id: WorldCreatureId, creature: &WorldCreature, kwd: &KwdFile) -> Option<Footstep> {
-        let view = self.0.get(&id)?;
-        if hidden_in_world(creature) {
+    pub(crate) fn animation(&self, id: WorldCreatureId) -> Option<u8> {
+        self.0.get(&id).map(|view| view.animation)
+    }
+
+    pub(crate) fn footstep(
+        &mut self, id: WorldCreatureId, creature: &WorldCreature, kwd: &KwdFile,
+        visible: bool, meshes: &mut MeshCache,
+    ) -> Option<Footstep> {
+        let view = self.0.get_mut(&id)?;
+        let old_time = view.previous_step_time.take();
+        if !visible || hidden_in_world(creature) {
             return None;
         }
         let def = kwd.creatures.as_ref()?.get(&creature.creature_id)?;
@@ -257,13 +272,13 @@ impl CreatureViews {
             return None;
         }
         let marks = [frames.left, if frames.right != 0 { frames.right } else { frames.left }];
-        let previous = view.previous_clip_time;
-        if previous < 0.0 {
-            return None;
-        }
-        // Длина анимации в секундах (`action.getLength()` в Java).
-        let length = f64::from(animation_seconds(kwd, creature.creature_id, view.animation));
-        footstep_step(&marks, previous, view.clip_time, length)
+        let resource = animation_resource(def, view.animation)?;
+        let main = meshes.animation_info(&resource.name)?;
+        let start = companion(resource, art_resource_flag::HAS_START_ANIMATION, "Start", meshes);
+        let time = step_clock(view.clip_time, start.as_ref().map_or(0, |(_, count)| *count),
+            main.frames, loop_mode(main.cycle, view.repeat))?;
+        view.previous_step_time = Some(time);
+        footstep_step(&marks, old_time?, time, duration(main.frames))
     }
 
     pub(crate) fn mesh(
@@ -281,6 +296,16 @@ impl CreatureViews {
         self.hand_mesh(id, creature, kwd, meshes)
     }
 
+    pub(crate) fn mesh_for_pick(
+        &self, id: WorldCreatureId, creature: &WorldCreature, kwd: &KwdFile,
+        meshes: &mut MeshCache, ray: MeshPickRay,
+    ) -> Option<MeshData> {
+        if hidden_in_world(creature) {
+            return None;
+        }
+        self.pose_mesh(id, creature, kwd, meshes, Some(ray))
+    }
+
     /// Меш для hand-viewport (`InHandLoader`): то же, что [`Self::mesh`],
     /// но поднятое существо не скрывается — его рисует hand-viewport.
     #[allow(dead_code)] // Интегратор hand-viewport ещё не подключён.
@@ -290,6 +315,13 @@ impl CreatureViews {
         creature: &WorldCreature,
         kwd: &KwdFile,
         meshes: &mut MeshCache,
+    ) -> Option<MeshData> {
+        self.pose_mesh(id, creature, kwd, meshes, None)
+    }
+
+    fn pose_mesh(
+        &self, id: WorldCreatureId, creature: &WorldCreature, kwd: &KwdFile,
+        meshes: &mut MeshCache, ray: Option<MeshPickRay>,
     ) -> Option<MeshData> {
         let view = self.0.get(&id)?;
         let def = kwd.creatures.as_ref()?.get(&creature.creature_id)?;
@@ -303,12 +335,15 @@ impl CreatureViews {
                 .is_none_or(|r| matches!(r.data, ArtResourceData::None) || r.name.is_empty())
         {
             let name = electrocute_pick(view.skeleton_pick, creature.creature_id);
+            if ray.is_some_and(|ray| !meshes.may_pick_resource(name, ray)) {
+                return None;
+            }
             let main = meshes.animation_info(name)?;
             let mode = loop_mode(main.cycle, view.repeat);
             let (_, frame) = clip_pose(view.clip_time, 0, main, 0, mode);
             return meshes.get_frame(name, frame as f32);
         }
-        animated_resource_mesh(resource?, view.clip_time, view.repeat, meshes, false)
+        animated_resource_mesh_for_ray(resource?, view.clip_time, view.repeat, meshes, false, ray)
     }
 
     /// `fps` анимированной текстуры текущей анимации (R30). `None`, если у
@@ -344,7 +379,17 @@ pub(crate) fn animated_resource_mesh(
     meshes: &mut MeshCache,
     held: bool,
 ) -> Option<MeshData> {
+    animated_resource_mesh_for_ray(resource, clip_time, repeat, meshes, held, None)
+}
+
+fn animated_resource_mesh_for_ray(
+    resource: &ArtResource, clip_time: f64, repeat: bool, meshes: &mut MeshCache,
+    held: bool, ray: Option<MeshPickRay>,
+) -> Option<MeshData> {
     let Some(main) = meshes.animation_info(&resource.name) else {
+        if ray.is_some_and(|ray| !meshes.may_pick_resource(&resource.name, ray)) {
+            return None;
+        }
         let mesh = meshes.get(&resource.name).cloned()?;
         return Some(apply_hand_origin(meshes, &resource.name, mesh, held));
     };
@@ -375,6 +420,9 @@ pub(crate) fn animated_resource_mesh(
         ClipPart::Main => &resource.name,
         ClipPart::End => &end.as_ref()?.0,
     };
+    if ray.is_some_and(|ray| !meshes.may_pick_resource(name, ray)) {
+        return None;
+    }
     let mesh = meshes.get_frame(name, frame as f32)?;
     Some(apply_hand_origin(meshes, name, mesh, held))
 }
@@ -1236,6 +1284,24 @@ fn pose_at(time: f64, frames: u32) -> u32 {
     low.clamp(1, frames - 1)
 }
 
+/// Java samples AnimComposer's *current action* clock, which wraps in the clip.
+/// The Rust view clock only grows; sampling it unmodified silences later loops.
+fn step_clock(time: f64, start: u32, main: u32, mode: LoopMode) -> Option<f64> {
+    let length = duration(main);
+    let time = time - duration(start);
+    if length <= 0.0 || time < 0.0 {
+        return None;
+    }
+    Some(match mode {
+        LoopMode::Loop => time.rem_euclid(length),
+        LoopMode::Cycle => {
+            let cycle = time.rem_euclid(2.0 * length);
+            cycle.min(2.0 * length - cycle)
+        }
+        LoopMode::Once => time.min(length),
+    })
+}
+
 fn clip_pose(
     time: f64,
     start: u32,
@@ -1271,6 +1337,23 @@ fn clip_pose(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn footsteps_continue_on_later_animated_walk_cycles_and_skip_start_clip() {
+        assert_eq!(step_clock(0.2, 12, 30, LoopMode::Loop), None);
+        let start = step_clock(2.2, 0, 30, LoopMode::Loop).unwrap();
+        let end = step_clock(2.4, 0, 30, LoopMode::Loop).unwrap();
+        assert_eq!(footstep_step(&[9, 9], start, end, 1.0), Some(Footstep::A));
+        assert_eq!(step_clock(2.2, 0, 30, LoopMode::Once), Some(1.0));
+    }
+
+    #[test]
+    fn steps_outside_fog_do_not_reach_the_shared_step_budget() {
+        assert_eq!(visible_footstep_tile([2.1, 3.1], |_, _| false), None);
+        assert_eq!(visible_footstep_tile([2.1, 3.1], |x, y| (x, y) == (2, 3)), Some((2, 3)));
+        assert_eq!(visible_footstep_tile([-2., 3.], |_, _| true), None);
+    }
+
 
     #[test]
     fn scripted_health_flower_expires_and_shorter_requests_do_not_truncate_it() {

@@ -167,6 +167,7 @@ pub struct CutscenePlayer {
     streaming: Option<MovieStream>,
     /// Речь реально запущена через [`AudioEngine::play_speech`].
     speech_started: bool,
+    pointer_skip_armed: bool,
     /// Внешний сигнал «речь закончилась».
     speech_done: bool,
     speech_elapsed: f32,
@@ -186,9 +187,7 @@ pub struct CutscenePlayer {
 impl CutscenePlayer {
     /// Плеер без ролика и без звука (тесты, а также сцена без TGQ).
     ///
-    /// Если у катсцены есть речь, первая фаза — [`Phase::Speech`]; так как
-    /// звук не запущен, первый `update` сразу переведёт в
-    /// [`Phase::ReadingDelay`] (аудио нет).
+    /// Production callers use [`Self::open`] to schedule actual audio and video.
     pub fn new(def: CutsceneDef) -> Self {
         let phase = if def.speech_id.is_some() {
             Phase::Speech
@@ -201,6 +200,7 @@ impl CutscenePlayer {
             movie: None,
             streaming: None,
             speech_started: false,
+            pointer_skip_armed: false,
             speech_done: false,
             speech_elapsed: 0.0,
             speech_duration: None,
@@ -216,8 +216,7 @@ impl CutscenePlayer {
     /// Загружает `Data/Movies/<click>.TGQ` и запускает речь, если есть звук.
     ///
     /// Отсутствующий или битый ролик не ошибка: как в Java-эталоне, пишет
-    /// предупреждение в лог, и после задержки плеер сразу переходит в
-    /// [`Phase::Done`].
+    /// предупреждение в лог и завершает катсцену, когда пришло время фильма.
     pub fn open(
         dk2_root: impl AsRef<Path>,
         def: CutsceneDef,
@@ -301,9 +300,27 @@ impl CutscenePlayer {
         self.speech_elapsed = 0.0;
     }
 
-    /// Пропуск катсцены: сразу в [`Phase::Done`].
-    pub fn skip(&mut self) {
+    /// A menu press may *start* this player. Its release must not immediately skip it.
+    /// Tracking this on the player also isolates adjacent films in the intro queue.
+    pub(crate) fn press_pointer(&mut self) {
+        self.pointer_skip_armed = self.phase == Phase::Movie;
+    }
+
+    pub(crate) fn cancel_pointer(&mut self) {
+        self.pointer_skip_armed = false;
+    }
+
+    pub(crate) fn release_pointer(&mut self) -> bool {
+        std::mem::take(&mut self.pointer_skip_armed) && self.skip_movie()
+    }
+
+    /// Java installs the skip mapping on MovieState, never during narration.
+    pub fn skip_movie(&mut self) -> bool {
+        if self.phase != Phase::Movie {
+            return false;
+        }
         self.finish();
+        true
     }
 
     /// Продвигает таймлайн на `dt` секунд.
@@ -315,8 +332,11 @@ impl CutscenePlayer {
         let dt = dt.max(0.0);
         match self.phase {
             Phase::Speech => {
-                if !self.speech_started || self.speech_done {
-                    // Аудио нет (или оно уже закончилось) — сразу к названию.
+                if !self.speech_started {
+                    self.begin_movie();
+                    return;
+                }
+                if self.speech_done {
                     self.begin_reading();
                     return;
                 }
@@ -384,17 +404,12 @@ impl CutscenePlayer {
     }
 
     fn start_speech(&mut self, audio: Option<&AudioEngine>) {
-        let Some(event_id) = self.def.speech_event_id() else {
-            self.begin_reading();
-            return;
-        };
-        let Some(audio) = audio else {
-            self.begin_reading();
-            return;
-        };
-        let handle = audio.play_speech(event_id as u32);
+        let handle = self.def.speech_event_id()
+            .zip(audio)
+            .map_or(SoundHandle::NONE, |(id, audio)| audio.play_speech(u32::from(id)));
         if handle.is_none() {
-            self.begin_reading();
+            // CutsceneState skips the reading delay if no voice was accepted.
+            self.begin_movie();
         } else {
             self.speech_handle = handle;
             self.speech_started = true;
@@ -608,13 +623,13 @@ mod tests {
     }
 
     #[test]
-    fn speech_without_audio_goes_to_reading_delay() {
-        let mut player = CutscenePlayer::new(def(1, Some(149)));
-        assert_eq!(player.phase(), Phase::Speech);
-        player.update(0.016);
-        assert_eq!(player.phase(), Phase::ReadingDelay);
-        player.update(2.0);
-        assert_eq!(player.phase(), Phase::Done);
+    fn unavailable_speech_and_silent_intro_start_the_movie_without_reading_delay() {
+        for speech in [Some(149), None] {
+            let mut player = CutscenePlayer::new(def(1, speech));
+            player.movie = Some(TgqFile::parse(&synthetic_movie_bytes()).unwrap());
+            player.start_speech(None);
+            assert_eq!(player.phase(), Phase::Movie);
+        }
     }
 
     #[test]
@@ -636,18 +651,33 @@ mod tests {
     }
 
     #[test]
-    fn skip_finishes_from_any_phase() {
-        let mut player = CutscenePlayer::new(def(1, None));
-        player.skip();
+    fn skip_is_available_only_in_the_movie_phase() {
+        let mut player = CutscenePlayer::new(def(1, Some(149)));
+        player.speech_started = true;
+        player.movie = Some(TgqFile::parse(&synthetic_movie_bytes()).unwrap());
+        assert!(!player.skip_movie());
+        player.finish_speech();
+        assert!(!player.skip_movie());
+        player.update(READING_DELAY_SECONDS);
+        assert_eq!(player.phase(), Phase::Movie);
+        assert!(player.skip_movie());
+        assert!(!player.skip_movie());
         assert!(player.is_done());
-        assert_eq!(player.current_frame(), None);
-        player.skip();
-        assert!(player.is_done());
+    }
 
-        let mut waiting = CutscenePlayer::new(def(1, Some(149)));
-        waiting.speech_started = true;
-        waiting.skip();
-        assert!(waiting.is_done());
+    #[test]
+    fn opening_click_does_not_skip_the_movie_it_just_started() {
+        let mut player = CutscenePlayer::new(def(0, None));
+        player.movie = Some(TgqFile::parse(&synthetic_movie_bytes()).unwrap());
+        player.start_speech(None);
+        assert!(!player.release_pointer());
+        assert_eq!(player.phase(), Phase::Movie);
+        player.press_pointer();
+        player.cancel_pointer();
+        assert!(!player.release_pointer());
+        player.press_pointer();
+        assert!(player.release_pointer());
+        assert!(player.is_done());
     }
 
     #[test]
@@ -756,13 +786,14 @@ mod tests {
         player.movie = Some(movie);
         player.movie_stream = Some(PcmStreamHandle::detached(22_050));
         let stream = player.movie_stream.as_ref().unwrap().clone();
+        player.begin_movie();
         player.feed_movie_stream();
 
         // Кадр подан в буфер потока без искажений; его аудио-часы ещё нулевые
         // (микшер в тесте ничего не вычерпывал).
         assert_eq!(stream.ring().buffered_samples(), expected);
         assert!(stream.played_seconds() < 0.001);
-        player.skip();
+        assert!(player.skip_movie());
         assert!(stream.ring().buffered_samples().is_empty());
     }
 
@@ -783,7 +814,7 @@ mod tests {
         player.update(0.016);
         assert!(!stream.ring().buffered_samples().is_empty());
 
-        player.skip();
+        assert!(player.skip_movie());
         assert!(player.is_done());
         // Мгновенное глушение: буфер пуст, часы не двигаются.
         assert!(stream.ring().buffered_samples().is_empty());
@@ -817,6 +848,6 @@ mod tests {
         // вручную: как только аудио-часы сдвинулись, видео отстаёт от них не
         // больше кадра.
         // (Точное сведение проверено тестами микшера ok-audio.)
-        player.skip();
+        assert!(player.skip_movie());
     }
 }

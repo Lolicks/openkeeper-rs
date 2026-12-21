@@ -545,19 +545,12 @@ pub const CREATURE_NAMES: [&str; 499] = [
     "Delver",
 ];
 
-/// `Utils.generateCreatureName`: имя из таблицы. В Java `new Random()` на
-/// каждый вызов; здесь rng засеян индексом создаваемого существа, чтобы имя
-/// было своё у каждого и стабильно в пределах запуска.
-pub fn creature_name(creature_index: usize) -> String {
-    let mut rng = crate::navigation::JavaRandom::new(creature_index as i64);
-    CREATURE_NAMES[rng.next_int(CREATURE_NAMES.len() as u32) as usize].to_string()
-}
-
-/// `Utils.generateBloodType`: тип крови из таблицы (тот же rng-приём, что
-/// у имени, но с другим сдвигом).
-pub fn blood_type(creature_index: usize) -> &'static str {
-    let mut rng = crate::navigation::JavaRandom::new((creature_index as i64).wrapping_mul(7919));
-    BLOOD_TYPES[rng.next_int(BLOOD_TYPES.len() as u32) as usize]
+/// Java Utils.generateCreatureName/Utils.generateBloodType share Utils.RANDOM
+/// with the systems that call Utils.getRandomItem and Utils.getRandomInteger.
+fn creature_identity(rng: &mut crate::navigation::JavaRandom) -> (String, String) {
+    let name = CREATURE_NAMES[rng.next_int(CREATURE_NAMES.len() as u32) as usize];
+    let blood = BLOOD_TYPES[rng.next_int(BLOOD_TYPES.len() as u32) as usize];
+    (name.to_string(), blood.to_string())
 }
 
 /// Порт `CreatureFall.FallType`.
@@ -893,8 +886,7 @@ pub struct WorldCreature {
     /// Компонент `PlayerObjective` (`CreatureTriggerControl.java:217-230`,
     /// действие `MAKE_OBJECTIVE`): объектив игрока на это существо —
     /// `PLAYER_OBJECTIVE_KILL`/`IMPRISON`/`CONVERT`; `None` — Off (targetId 0).
-    /// Ставит рендер-потребитель события `TriggerEvent::MakeObjective`
-    /// (`World::set_player_objective`); иконку цветка рисует `ok-render`.
+    /// Сценарный триггер меняет цель; рендер только рисует иконку.
     pub player_objective: Option<u8>,
     /// Компонент `ReturnToHeroLair`: флаг `RETURN_TO_HERO_LAIR` вещи
     /// `GoodCreature` (раненый герой отступает в Логово героев,
@@ -1050,6 +1042,27 @@ impl WorldCreature {
     /// Java Position component is absent until it is dropped.
     pub(super) fn has_map_position(&self) -> bool {
         !self.removed && !self.hand_carried
+    }
+
+    /// The Rust state machine initializes Idle lazily, so an absent
+    /// `ai_state` alone does not mean the Java CreatureAi component is absent.
+    pub(super) fn has_creature_ai(&self) -> bool {
+        self.has_map_position()
+            && self.condition != CreatureCondition::Dead
+            && self.possessed_movement.is_none()
+            && !self.fall.is_some_and(|fall| fall.fall_type == FallType::Conjured)
+            && !self.summoned_reaper.is_some_and(|reaper| reaper.is_leaving())
+    }
+
+    pub(super) fn expire_creature_ai_effects(&mut self, time: f64) {
+        if !self.has_creature_ai() {
+            return;
+        }
+        for effect in [&mut self.armour, &mut self.invulnerable, &mut self.invisible] {
+            if effect.is_some_and(|end| end <= time) {
+                *effect = None;
+            }
+        }
     }
 
     pub fn position(&self) -> [f32; 3] {
@@ -1848,6 +1861,7 @@ impl World {
                 hero_objective_target,
                 return_to_hero_lair,
                 tool,
+                None,
             );
             self.creatures[id.0].hero_objective_action_point_id = hero_objective_action_point_id;
             self.creatures[id.0].hero_objective_player_id = hero_objective_player_id;
@@ -1881,12 +1895,14 @@ impl World {
         hero_objective_target: i32,
         return_to_hero_lair: bool,
         tool: bool,
+        identity: Option<(String, String)>,
     ) -> WorldCreatureId {
         let id = WorldCreatureId(self.creatures.len());
+        let (name, blood_type) = identity.unwrap_or_else(|| creature_identity(&mut self.utils_random));
         self.creatures.push(WorldCreature {
                 creature_id: base.creature_id,
-                name: creature_name(id.0),
-                blood_type: blood_type(id.0).to_string(),
+                name,
+                blood_type,
                 owner_id: owner,
                 // `CreaturesController`: `Owner(ownerId, ownerId)`; пленника
                 // переводит под контроль держателя (`CreatureImprisoned`).
@@ -2096,6 +2112,20 @@ impl World {
         level: u8,
         kind: SpawnKind,
     ) -> Option<WorldCreatureId> {
+        self.spawn_creature_with_identity(kwd, creature_id, owner_id, position, level, kind, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_creature_with_identity(
+        &mut self,
+        kwd: &KwdFile,
+        creature_id: i16,
+        owner_id: u8,
+        position: [f32; 2],
+        level: u8,
+        kind: SpawnKind,
+        identity: Option<(String, String)>,
+    ) -> Option<WorldCreatureId> {
         let def = kwd.creatures.as_ref()?.get(&creature_id)?;
         let base = CreatureThing {
             creature_id,
@@ -2130,6 +2160,7 @@ impl World {
             0,
             false,
             false,
+            identity,
         );
         self.creatures[id.0].pose.position = position;
         // `setCreatureStateAndPosition`: `ENTRANCE` — `CreatureAi` в
@@ -2164,6 +2195,36 @@ impl World {
             }
         }
         Some(id)
+    }
+
+    /// CreaturesController.turnCreatureIntoAnother: replace the entity so
+    /// the old tasks, effects, attacks and stats cannot follow it. The
+    /// identity and authored trigger belong to the new level-one creature.
+    pub(super) fn turn_creature_into_another(
+        &mut self,
+        kwd: &KwdFile,
+        old_id: WorldCreatureId,
+        owner: u8,
+        creature_id: i16,
+    ) -> Option<WorldCreatureId> {
+        kwd.creatures.as_ref()?.get(&creature_id)?;
+        let old = self.creatures.get(old_id.0).filter(|old| old.has_map_position())?;
+        let pose = old.pose;
+        let trigger_id = old.trigger_id;
+        let identity = (old.name.clone(), old.blood_type.clone());
+
+        self.end_possession_mana(old_id);
+        self.remove_prisoner_storage(old_id);
+        self.creature_attackers.remove(&old_id);
+        self.remove_creature(kwd, old_id);
+
+        let created = self.spawn_creature_with_identity(
+            kwd, creature_id, owner, pose.position, 1, SpawnKind::Place, Some(identity),
+        )?;
+        let creature = &mut self.creatures[created.0];
+        creature.pose.rotation = pose.rotation;
+        creature.trigger_id = trigger_id;
+        Some(created)
     }
 
     /// Порт `GameWorldController.canPickUpEntity` +
@@ -2614,7 +2675,7 @@ impl World {
 
     /// Порт `CreatureController.setPlayerObjective` (`MAKE_OBJECTIVE`):
     /// объектив игрока на существо (`PLAYER_OBJECTIVE_*`); `None` — Off.
-    /// Вызывает рендер-потребитель `TriggerEvent::MakeObjective`.
+    /// Вызывает авторитетный сценарный триггер `MAKE_OBJECTIVE`.
     /// `false` — существа нет или оно удалено.
     pub fn set_player_objective(
         &mut self,
@@ -2774,7 +2835,7 @@ impl World {
         agent
     }
 
-    pub(super) fn creature_agent(&self, kwd: &KwdFile, creature: &WorldCreature) -> CreatureAgent {
+    fn movement_at_creature(&self, kwd: &KwdFile, creature: &WorldCreature) -> Navigable {
         let position = creature.pose.position;
         let mut movement = creature.movement;
         // Существо, сброшенное в жидкость, должно суметь выбраться из неё.
@@ -2783,6 +2844,11 @@ impl World {
             movement.can_walk_on_water |= Self::has_flag(kwd, tile.terrain_id, terrain_flag::WATER);
             movement.can_walk_on_lava |= Self::has_flag(kwd, tile.terrain_id, terrain_flag::LAVA);
         }
+        movement
+    }
+
+    pub(super) fn creature_agent(&self, kwd: &KwdFile, creature: &WorldCreature) -> CreatureAgent {
+        let mut movement = self.movement_at_creature(kwd, creature);
         // `CreatureController.isEnemy(door)`/`DoorAttackTarget.canBreak`:
         // сторона существа — с учётом `Turncoat` (`side_id`), а не владелец;
         // враг — по рантайм-`Keeper.isEnemy` этой стороны (союзники
@@ -2830,19 +2896,26 @@ impl World {
         }
     }
 
-    /// StealGold.findGoldTile asks for a path the entire active party can
-    /// take. The leader's actor alone would admit water/lava and flying paths
-    /// that a still-active follower could not use.
-    pub(super) fn hero_theft_agent(&self, kwd: &KwdFile, thief: &WorldCreature) -> CreatureAgent {
-        let mut agent = self.creature_agent(kwd, thief);
-        if let Some(party) = thief.party_id {
-            for member in self.creatures.iter().filter(|c| {
-                c.party_id == Some(party) && !c.is_incapacitated()
-            }) {
-                agent.movement.can_fly &= member.movement.can_fly;
-                agent.movement.can_walk_on_water &= member.movement.can_walk_on_water;
-                agent.movement.can_walk_on_lava &= member.movement.can_walk_on_lava;
-            }
+    /// StealGold.findGoldTile and KillCreatures.findPrey ask for a path
+    /// that all active party members can take, including access to liquids.
+    pub(super) fn hero_party_objective_agent(&self, kwd: &KwdFile, hero: &WorldCreature) -> CreatureAgent {
+        let Some(party) = hero.party_id else {
+            let mut agent = self.walking_agent(kwd, hero);
+            // KillCreatures and StealGold use an ordinary creature, not the
+            // KillPlayer tunneller. CreatureController always allows diagonals.
+            agent.movement.can_move_diagonally = hero.movement.can_move_diagonally;
+            return agent;
+        };
+        let mut agent = self.creature_agent(kwd, hero);
+        for member in self.creatures.iter().filter(|c| {
+            c.party_id == Some(party) && !c.is_incapacitated()
+        }) {
+            // Java asks the member controller, not just its Mobile flags:
+            // a creature already on water/lava can get back out of it.
+            let movement = self.movement_at_creature(kwd, member);
+            agent.movement.can_fly &= movement.can_fly;
+            agent.movement.can_walk_on_water &= movement.can_walk_on_water;
+            agent.movement.can_walk_on_lava &= movement.can_walk_on_lava;
         }
         agent
     }
@@ -3600,10 +3673,11 @@ impl World {
         can_be_picked_up: bool,
     ) -> WorldCreatureId {
         let id = WorldCreatureId(self.creatures.len());
+        // A synthetic fixture is not an in-game spawn.
         self.creatures.push(WorldCreature {
             creature_id: 1,
-            name: creature_name(id.0),
-            blood_type: blood_type(id.0).to_string(),
+            name: format!("Test creature {}", id.0),
+            blood_type: BLOOD_TYPES[0].into(),
             owner_id,
             control_id: owner_id,
             imprisoned: false,
@@ -3781,6 +3855,23 @@ mod tests {
     const WIDTH: u16 = 8;
     const HEIGHT: u16 = 6;
     const STEERING_TICK: f32 = 1.0 / 60.0;
+
+    #[test]
+    fn ordinary_creature_identity_draws_twice_from_shared_utils_random() {
+        let (mut kwd, mut world) = fixture();
+        let creature_id = 1;
+        kwd.creatures = Some([(creature_id, Creature { creature_id, ..Creature::default() })].into());
+        world.set_utils_random_seed(73);
+        let mut java = crate::navigation::JavaRandom::new(73);
+        for _ in 0..2 {
+            let id = world.spawn_creature(&kwd, creature_id, 3, [2.0, 2.0], 1, SpawnKind::Place).unwrap();
+            let creature = world.creature(id).unwrap();
+            let name = CREATURE_NAMES[java.next_int(CREATURE_NAMES.len() as u32) as usize];
+            let blood = BLOOD_TYPES[java.next_int(BLOOD_TYPES.len() as u32) as usize];
+            assert_eq!((creature.name(), creature.blood_type()), (name, blood));
+        }
+        assert_eq!(world.utils_random.next_int(100), java.next_int(100));
+    }
 
     fn fixture() -> (KwdFile, World) {
         let kwd = KwdFile {

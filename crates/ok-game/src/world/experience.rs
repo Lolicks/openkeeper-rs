@@ -193,7 +193,7 @@ impl World {
         for index in 0..self.creatures.len() {
             let id = WorldCreatureId(index);
             let creature = &self.creatures[index];
-            if creature.hand_carried || creature.removed || creature.condition == CreatureCondition::Dead {
+            if !creature.has_creature_ai() {
                 self.creatures[index].experience_work_time = None;
                 continue;
             }
@@ -858,6 +858,24 @@ mod tests {
         assert_eq!(world.creatures[0].experience_work_time, None);
 
         world.creatures[0].hand_carried = false;
+        world.tick_creature_experience(&kwd, 1.0 / 30.0);
+        assert_eq!(world.creatures[0].experience, 8);
+    }
+
+    #[test]
+    fn possession_pauses_experience_loss_until_creature_ai_returns() {
+        let kwd = fixture(&["possessed-loss", "0", "1:1:1:1:IDLE:-:-:10:100:0",
+            "worker=0,expnext=100", "-", "7,2,5,2"]);
+        let mut world = World::new(&kwd, &[OWNER]).unwrap();
+        let id = WorldCreatureId(0);
+        world.creatures[0].experience = 10;
+        world.creatures[0].experience_work_time = Some(0.5);
+        world.set_possessed_movement(id, [0.0, 0.0], 0.0, 0.0);
+        world.tick_creature_experience(&kwd, 1.0 / 30.0);
+        assert_eq!(world.creatures[0].experience, 10);
+        assert_eq!(world.creatures[0].experience_work_time, None);
+
+        world.end_possession(id);
         world.tick_creature_experience(&kwd, 1.0 / 30.0);
         assert_eq!(world.creatures[0].experience, 8);
     }

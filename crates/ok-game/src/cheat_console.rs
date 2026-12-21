@@ -8,10 +8,10 @@
 //!
 //! Оригинал: Copyright (C) 2014-2026 OpenKeeper, GPL-3.0-or-later.
 
-use ok_assets::kwd::KwdFile;
+use ok_assets::kwd::{catalog::room_flag, KwdFile};
 
 use crate::keeper::KEEPER1_ID;
-use crate::researchable::{ResearchableEntity, ResearchableType};
+use crate::researchable::ResearchableType;
 use crate::world::{SpawnKind, World, WorldCreatureId};
 
 /// Меньше 1 существа не спавнится (`GameConsole.spawnCreature`).
@@ -114,6 +114,14 @@ impl CheatTyping {
     }
 }
 
+/// Command names registered by Java GameConsole. Creature-name arguments
+/// are registered as complete strings rather than as unrelated words.
+const COMPLETABLE_COMMANDS: &[&str] = &[
+    "clear", "exit", "help", "loose_level", "level_max", "payday",
+    "unlock_rooms", "unlock_spells", "unlock_doors_traps", "remove_fow",
+    "reset_fow", "win_level", "jackpot", "add_gold", "add_mana", "spawn_imps",
+];
+
 /// Команда консоли (`GameConsole`): простые и с параметрами.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsoleCommand {
@@ -149,6 +157,8 @@ pub enum ConsoleError {
     UnknownCreature(String),
     /// Количество меньше 1.
     AmountTooSmall,
+    /// No eligible started Gamble task, or a winner already exists.
+    JackpotUnavailable,
     /// Неверная форма команды с параметрами.
     Usage(&'static str),
 }
@@ -162,6 +172,7 @@ impl ConsoleError {
             Self::NotANumber => "First parameter must be a number!".to_string(),
             Self::UnknownCreature(name) => format!("Creature {name} doesn't exist"),
             Self::AmountTooSmall => "Amount must be at least 1!".to_string(),
+            Self::JackpotUnavailable => "No gambler could hit the jackpot".to_string(),
             Self::Usage(usage) => format!("Usage: {usage}"),
         }
     }
@@ -220,7 +231,7 @@ pub fn parse_console_command(args: &[&str]) -> Result<ConsoleCommand, ConsoleErr
             })?;
             ConsoleCommand::SpawnImps { level, amount }
         }
-        _ if name.starts_with("spawn_creature") => {
+        "spawn_creature" => {
             // Автодополнение Java регистрирует `spawn_creature <имя>` одной
             // командой: имя идёт вторым словом, после него уровень и число.
             let Some(first) = rest.first() else {
@@ -264,6 +275,7 @@ pub enum CheatOutcome {
 #[derive(Debug, Default, Clone)]
 pub struct ConsoleState {
     open: bool,
+    welcome_shown: bool,
     input: String,
     /// Строки вывода (как `console.output`).
     output: Vec<String>,
@@ -274,7 +286,12 @@ impl ConsoleState {
     /// выключает `PlayerInteractionState`.
     pub fn toggle(&mut self) -> bool {
         self.open = !self.open;
-        if !self.open {
+        if self.open {
+            if !self.welcome_shown {
+                self.output.push(help_text());
+                self.welcome_shown = true;
+            }
+        } else {
             self.input.clear();
         }
         self.open
@@ -296,6 +313,35 @@ impl ConsoleState {
 
     pub fn backspace(&mut self) {
         self.input.pop();
+    }
+
+    /// Complete registered names, then the creature argument for spawn.
+    /// Do not overwrite a pasted argument (level, count or gold amount).
+    pub fn complete(&mut self, kwd: &KwdFile) {
+        if !self.open {
+            return;
+        }
+        let input = self.input.trim_start().to_lowercase();
+        let mut candidates = COMPLETABLE_COMMANDS.iter().map(|command| (*command).to_owned())
+            .chain(kwd.creatures.iter().flat_map(|creatures| creatures.values()).map(|creature| {
+                format!("spawn_creature {}", creature.name.to_lowercase().replace(' ', "_"))
+            }))
+            .filter(|name| name.starts_with(&input)).collect::<Vec<_>>();
+        candidates.sort_unstable();
+        candidates.dedup();
+        let Some(first) = candidates.first() else { return };
+        if candidates.len() == 1 {
+            self.input = format!("{first} ");
+            return;
+        }
+        let last = candidates.last().expect("nonempty candidates");
+        let common_bytes = first.chars().zip(last.chars())
+            .take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum::<usize>();
+        if common_bytes > input.len() {
+            self.input = first[..common_bytes].to_owned();
+        } else {
+            self.output.extend(candidates);
+        }
     }
 
     /// Enter: разбор и исполнение строки, строка уходит в вывод.
@@ -374,9 +420,15 @@ pub fn execute_console(world: &mut World, kwd: &KwdFile, command: ConsoleCommand
             execute_cheat(world, kwd, CheatType::PayDay);
             CheatOutcome::Executed(CheatType::PayDay)
         }
-        ConsoleCommand::UnlockRooms => CheatOutcome::Executed(CheatType::UnlockRooms),
-        ConsoleCommand::UnlockSpells => CheatOutcome::Executed(CheatType::UnlockSpells),
-        ConsoleCommand::UnlockDoorsTraps => CheatOutcome::Executed(CheatType::UnlockDoorsTraps),
+        ConsoleCommand::UnlockRooms | ConsoleCommand::UnlockSpells | ConsoleCommand::UnlockDoorsTraps => {
+            let cheat = match command {
+                ConsoleCommand::UnlockRooms => CheatType::UnlockRooms,
+                ConsoleCommand::UnlockSpells => CheatType::UnlockSpells,
+                _ => CheatType::UnlockDoorsTraps,
+            };
+            execute_cheat(world, kwd, cheat);
+            CheatOutcome::Executed(cheat)
+        }
         ConsoleCommand::RemoveFow => {
             execute_cheat(world, kwd, CheatType::RemoveFow);
             CheatOutcome::Executed(CheatType::RemoveFow)
@@ -389,7 +441,13 @@ pub fn execute_console(world: &mut World, kwd: &KwdFile, command: ConsoleCommand
             execute_cheat(world, kwd, CheatType::WinLevel);
             CheatOutcome::Executed(CheatType::WinLevel)
         }
-        ConsoleCommand::Jackpot => CheatOutcome::Executed(CheatType::Jackpot),
+        ConsoleCommand::Jackpot => {
+            if world.force_casino_jackpot(kwd, LOCAL_PLAYER) {
+                CheatOutcome::Executed(CheatType::Jackpot)
+            } else {
+                CheatOutcome::Error(ConsoleError::JackpotUnavailable)
+            }
+        }
         ConsoleCommand::AddGold(amount) => {
             execute_cheat_amount(world, kwd, CheatType::Money, amount);
             CheatOutcome::Executed(CheatType::Money)
@@ -431,10 +489,11 @@ pub fn execute_console(world: &mut World, kwd: &KwdFile, command: ConsoleCommand
 
 /// Существо каталога по имени без учёта регистра (`GameConsole.findCreature`).
 pub fn find_creature(kwd: &KwdFile, name: &str) -> Option<i16> {
+    let name = name.to_lowercase();
     kwd.creatures
         .as_ref()?
         .iter()
-        .find(|(_, creature)| creature.name.eq_ignore_ascii_case(name))
+        .find(|(_, creature)| creature.name.to_lowercase() == name)
         .map(|(&id, _)| id)
 }
 
@@ -496,30 +555,25 @@ pub fn execute_cheat_amount(world: &mut World, kwd: &KwdFile, cheat: CheatType, 
                 keeper.claim_result_with(true);
             }
         }
-        // `UNLOCK_ROOMS`: все комнаты каталога доступны.
         CheatType::UnlockRooms => {
-            let ids: Vec<i16> = kwd.rooms.as_ref().map_or(Vec::new(), |rooms| {
-                rooms.keys().map(|&id| i16::from(id)).collect()
-            });
-            unlock_researchables(world, ResearchableType::Room, &ids);
+            for (&id, room) in kwd.rooms.iter().flatten() {
+                if room.flags & room_flag::BUILDABLE != 0 {
+                    world.unlock_researchable_for_debug(LOCAL_PLAYER, ResearchableType::Room, id);
+                }
+            }
         }
-        // `UNLOCK_DOORS_TRAPS`: все двери и ловушки доступны.
         CheatType::UnlockDoorsTraps => {
-            let doors: Vec<i16> = kwd.doors.as_ref().map_or(Vec::new(), |doors| {
-                doors.keys().map(|&id| i16::from(id)).collect()
-            });
-            let traps: Vec<i16> = kwd.traps.as_ref().map_or(Vec::new(), |traps| {
-                traps.keys().map(|&id| i16::from(id)).collect()
-            });
-            unlock_researchables(world, ResearchableType::Door, &doors);
-            unlock_researchables(world, ResearchableType::Trap, &traps);
+            for (&id, _) in kwd.doors.iter().flatten() {
+                world.unlock_researchable_for_debug(LOCAL_PLAYER, ResearchableType::Door, id);
+            }
+            for (&id, _) in kwd.traps.iter().flatten() {
+                world.unlock_researchable_for_debug(LOCAL_PLAYER, ResearchableType::Trap, id);
+            }
         }
-        // `UNLOCK_SPELLS`: все заклинания доступны и открыты.
         CheatType::UnlockSpells => {
-            let ids: Vec<i16> = kwd.keeper_spells.as_ref().map_or(Vec::new(), |spells| {
-                spells.keys().map(|&id| i16::from(id)).collect()
-            });
-            unlock_researchables(world, ResearchableType::Spell, &ids);
+            for (&id, _) in kwd.keeper_spells.iter().flatten() {
+                world.unlock_researchable_for_debug(LOCAL_PLAYER, ResearchableType::Spell, id);
+            }
         }
         // `LOOSE_LEVEL`: поражение игрока (`endGame(playerId, false)`).
         CheatType::LooseLevel => {
@@ -527,32 +581,11 @@ pub fn execute_cheat_amount(world: &mut World, kwd: &KwdFile, cheat: CheatType, 
                 keeper.claim_result_with(false);
             }
         }
-        // `JACKPOT`: удача в Казино зависит от задач игроков; в порте
-        // выигрыш выдаёт сама система Казино, подтолкнуть её читом нельзя.
         CheatType::Jackpot => {
-            log::info!("чит JACKPOT ещё не исполняется портом");
+            if !world.force_casino_jackpot(kwd, LOCAL_PLAYER) {
+                log::info!("No gambler of player {LOCAL_PLAYER} could hit the jackpot");
+            }
         }
-    }
-}
-
-/// `PlayerRoomControl.setTypeAvailable`/`PlayerSpellControl.setTypeAvailable`
-/// (+ `setSpellDiscovered`): запись появляется в списке доступного и
-/// помечается открытой.
-fn unlock_researchables(world: &mut World, kind: ResearchableType, ids: &[i16]) {
-    let Some(keeper) = world.keeper_mut(LOCAL_PLAYER) else {
-        return;
-    };
-    for &id in ids {
-        if let Some(entry) = keeper.available_researchable_mut(kind, id) {
-            entry.set_discovered(true);
-            continue;
-        }
-        let entry = if kind == ResearchableType::Spell {
-            ResearchableEntity::player_spell(id, true)
-        } else {
-            ResearchableEntity::with_discovered(id, true, kind)
-        };
-        keeper.add_available_researchable(entry);
     }
 }
 
@@ -623,6 +656,40 @@ mod tests {
             parse_console_command(&parse_console_line("unknown")),
             Err(ConsoleError::NotSupported)
         );
+    }
+
+    #[test]
+    fn first_console_open_shows_help_once_and_tab_completes_registered_prefixes() {
+        use ok_assets::kwd::creatures::Creature;
+        let mut state = ConsoleState::default();
+        let kwd = KwdFile {
+            creatures: Some([
+                (2, Creature { name: "Black Knight".to_owned(), ..Default::default() }),
+                (3, Creature { name: "Black Wizard".to_owned(), ..Default::default() }),
+            ].into_iter().collect()),
+            ..Default::default()
+        };
+        assert!(state.toggle());
+        assert_eq!(state.output(), &[help_text()]);
+        assert!(!state.toggle());
+        assert!(state.toggle());
+        assert_eq!(state.output(), &[help_text()]);
+        for c in "spawn_c".chars() { state.push_char(c); }
+        state.complete(&kwd);
+        assert_eq!(state.input(), "spawn_creature black_");
+        state.push_char('k');
+        state.complete(&kwd);
+        assert_eq!(state.input(), "spawn_creature black_knight ");
+        state.push_char('3');
+        state.complete(&kwd);
+        assert_eq!(state.input(), "spawn_creature black_knight 3");
+        assert!(matches!(parse_console_command(&parse_console_line(state.input())),
+            Ok(ConsoleCommand::SpawnCreature { name, level: 3, amount: 1 }) if name == "black knight"));
+        state.toggle();
+        state.toggle();
+        for c in "unlock_".chars() { state.push_char(c); }
+        state.complete(&kwd);
+        assert!(state.output().iter().any(|line| line == "unlock_spells"));
     }
 
     /// Ошибки печатаются теми же строками, что в Java.

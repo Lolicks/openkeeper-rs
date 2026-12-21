@@ -859,7 +859,7 @@ impl CampaignProgress {
     /// (`SecretLevels.LOCATED_SECRET_LEVELS`: специальные на уровнях 5, 7,
     /// 10 и 13 открывают секреты 1..4).
     pub fn located_secret_level(level: &CampaignLevel) -> Option<CampaignLevel> {
-        if level.kind != LevelType::Level {
+        if level.kind != LevelType::Level || !level.variation().is_empty() {
             return None;
         }
         let secret = match level.level {
@@ -995,9 +995,9 @@ impl ProfileType {
     // rather than guessing that a name/code such as "001" is a number.
     fn for_known_key(key: &str) -> Option<Self> {
         Some(match key {
-            "Width" | "Height" | "Samples" | "Anisotropy" | "Frequency" | "LevelNumber" => Self::Int,
+            "Width" | "Height" | "Samples" | "Anisotropy" | "Frequency" | "DepthBits" | "LevelNumber" => Self::Int,
             "Fullscreen" | "VSync" | "GammaCorrection" | "MusicEnabled" | "VoiceEnabled"
-            | "SfxEnabled" | "MouseInvert" | "UseCursors" => Self::Bool,
+            | "SfxEnabled" | "MouseInvert" | "UseCursors" | "ComputerPlayer" => Self::Bool,
             "MasterVolume" | "MusicVolume" | "VoiceVolume" | "SfxVolume" | "GameSpeed"
             | "ScrollSpeed" | "MouseSensitivity" => Self::Float,
             "AudioOutputMode" => Self::String,
@@ -1872,6 +1872,19 @@ mod tests {
         }
         assert_eq!(CampaignLevel::new(LevelType::Level, 2).resolve_path(root), root.join("Data/editor/maps/Level2.kwd"));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn located_secret_rejects_named_campaign_variations() {
+        for (level, secret) in [(5, 1), (7, 2), (10, 3), (13, 4)] {
+            let plain = CampaignLevel::new(LevelType::Level, level);
+            let variant = CampaignLevel::with_variation(LevelType::Level, level, "a");
+            assert_eq!(
+                CampaignProgress::located_secret_level(&plain),
+                Some(CampaignLevel::new(LevelType::Secret, secret)),
+            );
+            assert_eq!(CampaignProgress::located_secret_level(&variant), None);
+        }
     }
 
     #[test]

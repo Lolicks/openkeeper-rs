@@ -81,6 +81,17 @@ impl KeeperSpellCastFailure {
     }
 }
 
+/// Identity passed from the cursor to the simulation. Do not derive an entity
+/// again from cursor coordinates: overlaps and removals change the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpellEntity {
+    Creature(WorldCreatureId),
+    Object(super::WorldObjectId),
+    Door(super::WorldDoorId),
+    Trap(usize),
+    StoredGold { room: u32, tile: Point },
+}
+
 /// Порт аргументов `checkTargetRule`: цель-существо и её владелец.
 ///
 /// Java передаёт `Creature`, `Owner.controlId` и два флага (`chicken`,
@@ -104,7 +115,7 @@ pub struct KeeperSpellTarget {
     /// Тайл цели (`entityPositionLookup.getEntityLocation(target)`).
     pub tile: Option<Point>,
     /// Существо-цель (`EntityId target` в Java) для `createShot`.
-    pub creature_id: Option<WorldCreatureId>,
+    pub entity: Option<SpellEntity>,
 }
 
 impl KeeperSpellTarget {
@@ -115,7 +126,7 @@ impl KeeperSpellTarget {
         chicken: false,
         horny: false,
         tile: None,
-        creature_id: None,
+        entity: None,
     };
 
     /// Цель — обычное существо хранителя `owner_id`.
@@ -126,7 +137,7 @@ impl KeeperSpellTarget {
             chicken: false,
             horny: false,
             tile: None,
-            creature_id: None,
+            entity: None,
         }
     }
 }
@@ -216,7 +227,39 @@ impl World {
             chicken: creature.ai_state() == Some(super::AiState::Chicken),
             horny,
             tile: position_tile(creature.pose.position),
-            creature_id: Some(id),
+            entity: Some(SpellEntity::Creature(id)),
+        })
+    }
+
+    pub(super) fn spell_entity_position(&self, entity: SpellEntity) -> Option<[f32; 3]> {
+        let tile = match entity {
+            SpellEntity::Creature(id) => {
+                let c = self.creature(id)?;
+                return (!c.removed && !c.hand_carried()).then(|| c.position());
+            }
+            SpellEntity::Object(id) => return Some(self.object(id)?.position),
+            SpellEntity::Door(id) => self.door(id)?.point,
+            SpellEntity::Trap(id) => self.trap_position_tile(id)?,
+            SpellEntity::StoredGold { room, tile } => {
+                self.stored_gold_at(room, tile)?;
+                tile
+            }
+        };
+        Some([f32::from(tile.0), super::FLOOR_HEIGHT, f32::from(tile.1)])
+    }
+
+    pub fn keeper_spell_entity(&self, kwd: &KwdFile, entity: SpellEntity) -> Option<KeeperSpellTarget> {
+        let owner = match entity {
+            SpellEntity::Creature(id) => return self.keeper_spell_target(kwd, id),
+            SpellEntity::Object(id) => self.object(id)?.owner_id,
+            SpellEntity::Door(id) => self.door(id)?.owner_id,
+            SpellEntity::Trap(index) => self.traps.get(index)?.owner_id,
+            SpellEntity::StoredGold { room, .. } => self.rooms.get(room as usize)?.owner_id,
+        };
+        let pos = self.spell_entity_position(entity)?;
+        Some(KeeperSpellTarget {
+            entity: Some(entity), owner_id: Some(i16::from(owner)),
+            tile: Some(position_tile([pos[0], pos[2]])?), ..KeeperSpellTarget::NONE
         })
     }
 
@@ -413,16 +456,8 @@ impl World {
                 self.reveal_sight_of_evil(tile, radius, duration, player_id);
             }
         }
-        self.create_shot(
-            kwd,
-            shot_type_id,
-            shot_data1,
-            shot_data2,
-            player_id,
-            origin,
-            target.creature_id,
-            None,
-        );
+        self.create_addressed_shot(kwd, shot_type_id, shot_data1, shot_data2,
+            player_id, origin, target.entity, None);
         Some(KeeperSpellCastOutcome::ShotCreated { shot_type_id })
     }
 
@@ -465,7 +500,7 @@ impl World {
         // цели (`entityPositionLookup.getEntityLocation(target)`), а не из
         // переданного тайла каста; цели без тайла каст отменяет целиком
         // (`mapTile == null` — ранний выход до оплаты).
-        let rule_tile = if target.creature {
+        let rule_tile = if target.creature || target.entity.is_some() {
             target.tile.ok_or(KeeperSpellCastFailure::UnknownTile)?
         } else {
             tile
@@ -927,6 +962,98 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].position, Some([2.4, SPELL_CAST_HEIGHT, 2.6]));
         assert_eq!(events[0].tile, Some((2, 3)));
+    }
+
+    fn target_object(world: &mut World, tile: (u16, u16)) -> super::super::WorldObjectId {
+        world.push_object(super::super::WorldObject {
+            object_id: 94, owner_id: 3, position: [f32::from(tile.0), 1.0, f32::from(tile.1)],
+            rotation: 0.0, additional_mesh: None, library_item: None, loose_gold: None, loose_gold_max: None,
+            health: Some(crate::movement::Health { current: 100, maximum: 100 }),
+            damage: 0, regeneration: 0, regeneration_time: None, decay: None,
+        })
+    }
+
+    #[test]
+    fn queued_keeper_cast_uses_noncreature_identity_and_rechecks_target_tile() {
+        use crate::level_simulation::{LevelSimulation, PlayerWorldAction};
+        use ok_assets::kwd::catalog2::ShotDamageType;
+        let (mut world, mut kwd) = world_with_spells();
+        let spell = kwd.keeper_spells.as_mut().unwrap().get_mut(&2).unwrap();
+        spell.shot_data1 = 13; spell.cast_rule = KeeperSpellCastRule::OwnLand.value();
+        let def = kwd.shots.as_mut().unwrap().get_mut(&2).unwrap();
+        def.damage_type = ShotDamageType::HitThing.value();
+        let item = target_object(&mut world, (2, 3));
+        let other = target_object(&mut world, (2, 3));
+        let target = SpellEntity::Object(item);
+        let reference = world.keeper_spell_entity(&kwd, target).unwrap();
+        assert!(!reference.creature);
+        world.tile_mut(4, 4).unwrap().owner_id = 4;
+        world.tile_mut(2, 3).unwrap().owner_id = 3;
+        assert!(world.check_keeper_spell_cast(&kwd, 3, 2, (4, 4), reference, 0.0).is_ok());
+        let action = PlayerWorldAction::Cast { player: 3, spell: 2, point: [4.0,4.0], target: Some(target) };
+        let mut sim = LevelSimulation::local_session(&world, 0, 3);
+        sim.queue_player_action(action);
+        sim.advance_to(&mut world, &kwd, std::time::Duration::from_millis(100), |_, _| {});
+        assert_eq!(world.object(item).unwrap().health.unwrap().current, 87);
+        assert_eq!(world.object(other).unwrap().health.unwrap().current, 100);
+        assert_eq!(world.keeper(3).unwrap().mana(), 950);
+        let evs = world.take_game_events();
+        assert!(evs.iter().any(|e| e.event_type == GameEventType::ShotHit && e.target_kind == Some(ThingFlag::Object)
+                    && e.entity == Some(super::super::GameEventEntity::Object(item)) && e.tile == Some((2,3))));
+
+        // Queue a cast over own land, but remove the uniquely selected thing
+        // before the tick. It may not become a ground cast or hit its neighbour.
+        sim.advance_to(&mut world, &kwd, std::time::Duration::from_secs(5), |_, _| {});
+        let old = world.spell_casts.get(&(3,2)).copied();
+        world.remove_object(&kwd, item);
+        sim.queue_player_action(PlayerWorldAction::Cast { player: 3, spell: 2, point: [2.0,3.0], target: Some(target) });
+        sim.advance_to(&mut world, &kwd, std::time::Duration::from_secs(6), |_, _| {});
+        assert_eq!(old, world.spell_casts.get(&(3,2)).copied());
+        assert_eq!(world.object(other).unwrap().health.unwrap().current, 100);
+    }
+
+    #[test]
+    fn addressed_door_and_trap_are_not_replaced_by_ground_casts() {
+        use ok_assets::kwd::catalog2::{door_flag, Door, Trap, ShotDamageType};
+        use ok_assets::kwd::things::{Thing, TrapThing};
+        let (mut world, mut kwd) = world_with_spells();
+        kwd.doors = Some([(1, Door { door_id: 1, health: 100, flags: door_flag::IS_BARRICADE, ..Door::default() })].into());
+        kwd.traps = Some([(1, Trap { trap_id: 1, health: 110, ..Trap::default() })].into());
+        kwd.things = Some(vec![Thing::Trap(TrapThing {
+            pos_x: 1, pos_y: 1, number_of_shots: 1, trap_id: 1, player_id: 3, ..TrapThing::default()
+        })]);
+        world.tile_mut(2, 2).unwrap().owner_id = 3; // A door must stand on its owner's land.
+        world.load_traps(&kwd);
+        let door = world.add_door_blueprint(&kwd, (2, 2), 1, 3).unwrap();
+        assert!(world.build_door(door));
+        kwd.keeper_spells.as_mut().unwrap().get_mut(&2).unwrap().shot_data1 = 12;
+        kwd.shots.as_mut().unwrap().get_mut(&2).unwrap().damage_type = ShotDamageType::HitThing.value();
+        for (t, id) in [(0.0, SpellEntity::Door(door)), (5.0, SpellEntity::Trap(0))] {
+            let reference = world.keeper_spell_entity(&kwd, id).unwrap();
+            assert!(world.cast_keeper_spell_at_position(&kwd, 3, 2, reference, [3.0,3.0], t));
+        }
+        let events = world.take_game_events();
+        assert!(events.iter().any(|e| e.event_type == GameEventType::ShotHit && e.target_kind == Some(ThingFlag::Door) && e.tile == Some((2,2))));
+        assert!(events.iter().any(|e| e.event_type == GameEventType::ShotHit && e.target_kind == Some(ThingFlag::Trap) && e.tile == Some((1,1))));
+        assert_eq!(world.traps[0].health, 98);
+        world.tick_door_health(&kwd, 0.1);
+        assert_eq!(world.door(door).unwrap().health.unwrap().current, 88);
+    }
+
+    #[test]
+    fn lightning_on_water_hits_object_but_creature_only_spell_rejects_it() {
+        let (mut world, mut kwd) = world_with_spells();
+        let item = target_object(&mut world, (2, 3));
+        let reference = world.keeper_spell_entity(&kwd, SpellEntity::Object(item)).unwrap();
+        kwd.keeper_spells.as_mut().unwrap().get_mut(&2).unwrap().target_rule = KeeperSpellTargetRule::AllCreatures.value();
+        assert_eq!(world.check_keeper_spell_cast(&kwd, 3, 2, (4,4), reference, 0.0), Err(KeeperSpellCastFailure::TargetRule));
+        let spell = kwd.keeper_spells.as_mut().unwrap().get_mut(&2).unwrap();
+        spell.target_rule = KeeperSpellTargetRule::Land.value();
+        spell.shot_data1 = 11;
+        kwd.terrain_tiles.as_mut().unwrap().get_mut(&1).unwrap().flags |= terrain_flag::WATER;
+        kwd.shots.as_mut().unwrap().get_mut(&2).unwrap().process_type = ShotProcessType::Lightning.value();
+        assert!(world.cast_keeper_spell_at_position(&kwd, 3, 2, reference, [4.0,4.0], 0.0));
+        assert_eq!(world.object(item).unwrap().damage, 22);
     }
 
     #[test]
