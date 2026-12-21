@@ -71,6 +71,13 @@ impl PlayerHands {
         self.entries.get(&player).map_or(&[], Vec::as_slice)
     }
 
+    pub(crate) fn objects(&self) -> impl Iterator<Item = &HandObject> {
+        self.entries.values().flatten().filter_map(|entry| match &entry.item {
+            HandItem::Object(object) => Some(object),
+            HandItem::Creature(_) => None,
+        })
+    }
+
     fn push(&mut self, player: u8, item: HandItem) {
         self.next_serial = self.next_serial.wrapping_add(1);
         self.entries.entry(player).or_default().insert(0, HandEntry { serial: self.next_serial, item });

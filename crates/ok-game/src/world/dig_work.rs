@@ -1862,7 +1862,6 @@ impl World {
         let Some(definition) = self.object(object).cloned() else {
             return true;
         };
-        let owner = self.creatures[id.0].owner_id;
         match phase {
             HaulPhase::Fetch => {
                 let Some((tile, _)) = self.fetch_object_location(kwd, id, object, &definition)
@@ -1880,7 +1879,7 @@ impl World {
                     // `CarryObjectToStorageTask.isValid`: у комнаты есть
                     // свободное место на тайле под предмет.
                     let Some((room_index, spot)) =
-                        self.storage_spot_for(kwd, &definition, owner)
+                        self.storage_spot_for(kwd, &definition, id)
                     else {
                         return true;
                     };
@@ -1959,14 +1958,18 @@ impl World {
         self.store_workshop_crate(kwd, room_index, object, component.kind, component.type_id);
     }
 
-    /// `assignClosestRoomTask(SPECIAL/SPELL_BOOK)`: ближайшая к предмету
-    /// комната хранителя с местом на полке.
+    /// TaskManager.assignClosestRoomTask skips an unreachable room's spot
+    /// and continues with the next room before it assigns delivery.
     fn storage_spot_for(
         &self,
         kwd: &KwdFile,
         object: &WorldObject,
-        owner: u8,
+        worker: WorldCreatureId,
     ) -> Option<(u32, Point)> {
+        let creature = self.creature(worker)?;
+        let owner = creature.owner_id;
+        let start = position_tile(creature.pose.position)?;
+        let paths = PathFinder::new(self, kwd, self.walking_agent(kwd, creature));
         if object.library_item.is_none() {
             // `assignClosestRoomTask(CRATE)`: комнаты по возрастанию
             // дистанции (TreeMap), точка — случайный доступный тайл
@@ -2001,7 +2004,9 @@ impl World {
                 let Some(spot) = self.free_crate_spot(kwd, room_index) else {
                     continue;
                 };
-                return Some((room_index, spot));
+                if paths.is_reachable(start, spot) {
+                    return Some((room_index, spot));
+                }
             }
             return None;
         }
@@ -2026,6 +2031,9 @@ impl World {
             let Some(spot) = storage.shelf_tile(shelf) else {
                 continue;
             };
+            if !paths.is_reachable(start, spot) {
+                continue;
+            }
             // `getShortestDistance` до координат комнаты, комната берётся
             // по возрастанию номера при равной дистанции (TreeMap).
             let score = source
@@ -4020,6 +4028,103 @@ mod tests {
             super::super::CrateComponent { kind: ResearchableType::Trap, type_id: 1 },
         );
         id
+    }
+
+    #[test]
+    fn loose_crate_fetch_skips_the_nearer_isolated_workshop() {
+        fetch_uses_reachable_storage_instead_of_nearer_isolated_room(false);
+    }
+
+    #[test]
+    fn loose_book_fetch_skips_the_nearer_isolated_library() {
+        fetch_uses_reachable_storage_instead_of_nearer_isolated_room(true);
+    }
+
+    fn fetch_uses_reachable_storage_instead_of_nearer_isolated_room(book: bool) {
+        use super::super::library::{LibraryItem, LIBRARY_ROOM_ID, OBJECT_BOOKCASE_ID, OBJECT_SPELL_BOOK_ID};
+        let mut kwd = crate_fetch_kwd();
+        let mut room_id = manufacture::WORKSHOP_ROOM_ID;
+        if book {
+            room_id = LIBRARY_ROOM_ID;
+            let room = kwd.rooms_by_terrain_id.as_mut().unwrap().get_mut(&10).unwrap();
+            room.room_id = room_id;
+            room.objects[0] = OBJECT_BOOKCASE_ID;
+            kwd.objects.as_mut().unwrap().insert(OBJECT_SPELL_BOOK_ID, ok_assets::kwd::catalog::GameObject {
+                object_id: OBJECT_SPELL_BOOK_ID,
+                flags: object_flag::PLACEABLE | object_flag::OBJECT_TYPE_SPELL_BOOK,
+                ..Default::default()
+            });
+        }
+        let map = kwd.map.as_mut().unwrap();
+        for y in 0..map.height {
+            for x in 0..map.width {
+                let tile = &mut map.tiles[(y * map.width + x) as usize];
+                if x == 4 {
+                    tile.terrain_id = 20;
+                } else if (8..=10).contains(&x) && (4..=6).contains(&y) {
+                    tile.terrain_id = 10;
+                }
+            }
+        }
+        kwd.terrain_tiles.as_mut().unwrap().insert(20, Terrain {
+            terrain_id: 20,
+            flags: terrain_flag::SOLID | terrain_flag::IMPENETRABLE,
+            ..Terrain::default()
+        });
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let worker = WorldCreatureId(0);
+        let location = (5, 2);
+        let target = drop_crate(&mut world, 5.0, 2.0, PLAYER);
+        if book {
+            let object = world.objects[target.0].as_mut().unwrap();
+            object.object_id = OBJECT_SPELL_BOOK_ID;
+            object.library_item = Some(LibraryItem::SpellBook { kind: ResearchableType::Spell, id: 1 });
+            world.crate_components.remove(&target.0);
+        }
+        let place = |x: u16, world: &World| world.rooms.iter().position(|room|
+            room.room_id == room_id
+                && room.coordinates.iter().any(|&(tx, _)| tx == x)).unwrap() as u32;
+        let (near, far) = (place(1, &world), place(8, &world));
+        assert_ne!(near, far);
+        let location_for = |room| {
+            if book {
+                let storage = &world.libraries[&room];
+                let pos = world.object(target).unwrap().position;
+                return storage.find_shelf(pos, None).and_then(|index| storage.shelf_tile(index)).unwrap();
+            }
+            world.free_crate_spot(&kwd, room).unwrap()
+        };
+        let (near_spot, far_spot) = (location_for(near), location_for(far));
+        let room_score = |room: u32| world.rooms[room as usize].coordinates.iter()
+            .map(|&tile| distance(location, tile)).min().unwrap();
+        assert!(room_score(near) < room_score(far));
+        {
+            let creature = world.creature(worker).unwrap();
+            let paths = PathFinder::new(&world, &kwd, world.creature_agent(&kwd, creature));
+            assert!(!paths.is_reachable(location, near_spot));
+            assert!(paths.is_reachable(location, far_spot));
+        }
+        let mut rng = JavaRandom::new(9);
+        world.assign_diggers(&kwd, vec![(worker, WorkRequest::Enter)], 0.0, &mut rng);
+        assert!(matches!(world.creatures[worker.0].haul_work,
+            Some(HaulWork::FetchObject { object, phase: HaulPhase::Fetch, .. }) if object == target));
+        world.creatures[worker.0].pose.position = center(location);
+        world.creatures[worker.0].stop_navigation();
+        world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
+        assert!(matches!(world.creatures[worker.0].haul_work,
+            Some(HaulWork::FetchObject { object, storage: Some((room, tile)), phase: HaulPhase::Deliver })
+                if object == target && room == far && tile == far_spot),
+            "the worker must choose the reachable second storage room");
+        world.creatures[worker.0].pose.position = center(far_spot);
+        world.creatures[worker.0].stop_navigation();
+        world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
+        if book {
+            assert!(world.libraries[&far].stored_objects().any(|id| id == target));
+            assert_eq!(world.libraries[&near].stored_objects().count(), 0);
+        } else {
+            assert_eq!(world.find_crate(target).unwrap().0, far);
+            assert_eq!(world.workshop_crate_count(near), 0);
+        }
     }
 
     /// Порт `FetchObjectTask` + `CarryObjectToStorageTask` +

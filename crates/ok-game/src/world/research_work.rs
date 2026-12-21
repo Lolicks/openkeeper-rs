@@ -17,6 +17,7 @@ use crate::keeper::{GOOD_PLAYER_ID, KEEPER1_ID};
 use crate::movement::{distance_squared, position_tile, PlanePoint};
 use crate::movement::RouteRequest;
 use crate::navigation::{offset, room_accessible, JavaRandom, PathFinder, Point};
+use crate::player_hand_input::PlayerHands;
 
 // `world/hero_retreat.rs` объявлен здесь, потому что `world.rs` принадлежит
 // другому агенту (прецедент `possessed` в `creatures.rs`). При переносе
@@ -160,6 +161,7 @@ impl World {
         tpf: f32,
         rng: &mut JavaRandom,
         triggers: &mut crate::TriggerSystem,
+        hands: &PlayerHands,
     ) {
         // Часы такта: `GameTimeController` тикает внутри `GameController`
         // (позже большинства систем), но каждая система-наследник
@@ -229,7 +231,7 @@ impl World {
         // GameLoopManager: CreatureSpawnSystem идёт перед ChickenSpawnSystem.
         self.tick_creature_spawn(kwd, rng);
         // GameLoopManager: ChickenSpawnSystem идёт до CreatureAiSystem
-        self.tick_chicken_spawn(kwd, time, tpf, rng);
+        self.tick_chicken_spawn_with_hand(kwd, time, tpf, rng, hands.objects());
         // GameLoopManager: ManaCalculatorLogic между ChickenSpawnSystem и
         // PossessedSystem/CreatureAiSystem
         self.tick_mana(kwd, tpf);

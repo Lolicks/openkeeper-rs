@@ -438,7 +438,9 @@ impl LevelSimulation {
                     world.tick_research_logic(kwd, time, tpf, &mut self.room_rng);
                     self.triggers.tick(kwd, world, time, tpf);
                 } else {
-                    world.tick_level_logic(kwd, time, tpf, &mut self.room_rng, &mut self.triggers);
+                    world.tick_level_logic(
+                        kwd, time, tpf, &mut self.room_rng, &mut self.triggers, &self.hands,
+                    );
                 }
                 self.hands.retain_existing(world);
             }

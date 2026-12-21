@@ -724,7 +724,9 @@ mod tests {
         assert!(world.store_graveyard_corpse(&kwd, corpse, 0, (2, 2)));
         let mut rng = crate::navigation::JavaRandom::new(0);
 
-        world.tick_level_logic(&kwd, 0.0, 1.0, &mut rng, &mut crate::TriggerSystem::new());
+        world.tick_level_logic(
+            &kwd, 0.0, 1.0, &mut rng, &mut crate::TriggerSystem::new(), &Default::default(),
+        );
 
         assert!(!world.stored_corpses.contains_key(&corpse));
         assert!(world.take_game_events().iter().any(|event| {

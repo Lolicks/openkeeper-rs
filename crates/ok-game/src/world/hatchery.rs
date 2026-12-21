@@ -38,9 +38,10 @@ use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 
 use ok_assets::kwd::art::{ArtResource, ArtResourceData};
+use ok_assets::kwd::catalog::object_flag;
 use ok_assets::kwd::terrain::terrain_flag;
 
-use super::{World, WorldObject, WorldObjectId};
+use super::{HandObject, World, WorldObject, WorldObjectId};
 use crate::movement::{max_speed, position_tile, Ground, Pose, Route, Steering};
 use crate::navigation::{JavaRandom, Navigable, PathFinder};
 
@@ -241,6 +242,17 @@ impl World {
     /// по владельцам, затем `evaluateAndSpawnCreature` для каждого инкубатора
     /// игроков уровня.
     pub fn tick_chicken_spawn(&mut self, kwd: &KwdFile, game_time: f64, tpf: f32, rng: &mut JavaRandom) {
+        self.tick_chicken_spawn_with_hand(kwd, game_time, tpf, rng, std::iter::empty());
+    }
+
+    pub(super) fn tick_chicken_spawn_with_hand<'a>(
+        &mut self,
+        kwd: &KwdFile,
+        game_time: f64,
+        tpf: f32,
+        rng: &mut JavaRandom,
+        mut held_objects: impl Iterator<Item = &'a HandObject>,
+    ) {
         // `DecaySystem` идёт раньше `ChickenSpawnSystem`: вольные куры
         // умирают до подсчёта лимита `MAX_FREE_RANGE_CHICKENS_PER_PLAYER`.
         self.tick_chicken_decay(kwd, game_time);
@@ -257,15 +269,9 @@ impl World {
         let first_delay = self.level_variable(MiscType::ChickenGenerationTimePerHatchery.value());
         let max_free_range = self.level_variable(MiscType::MaxFreeRangeChickensPerPlayer.value());
 
-        // Сущности с Food + Decay + Owner
-        let mut free_range: BTreeMap<u8, i32> = BTreeMap::new();
-        for (&id, chicken) in &self.chickens {
-            if chicken.decay_start.is_some() && self.is_food(kwd, id) {
-                if let Some(object) = self.object(id) {
-                    *free_range.entry(object.owner_id).or_default() += 1;
-                }
-            }
-        }
+        // Like Java's entity set, take one census for this pass. It is only
+        // needed when a full hatchery is ready to spawn from a coop.
+        let mut free_range = None;
 
         let mut order: Vec<(u8, u32)> = self
             .hatcheries
@@ -309,7 +315,12 @@ impl World {
                 hatchery.used_capacity += 1;
                 hatchery.last_spawn_time = elapsed;
                 hatchery.spawned = true;
-            } else if free_range.get(&owner).copied().unwrap_or(0) < max_free_range && !hatchery.coops.is_empty() {
+            } else if !hatchery.coops.is_empty()
+                && max_free_range > 0
+                && free_range
+                    .get_or_insert_with(|| self.free_range_food_by_owner(kwd, &mut held_objects))
+                    .get(&owner).copied().unwrap_or(0) < max_free_range
+            {
                 // Utils.getRandomItem(Collection) всегда тянет nextInt
                 let coop = hatchery.coops[rng.next_int(hatchery.coops.len() as u32) as usize];
                 let Some(position) = self.object(coop).map(|object| object.position) else { continue };
@@ -320,6 +331,36 @@ impl World {
                 hatchery.spawned = true;
             }
         }
+    }
+
+    fn free_range_food_by_owner<'a>(
+        &self,
+        kwd: &KwdFile,
+        held_objects: impl Iterator<Item = &'a HandObject>,
+    ) -> BTreeMap<u8, i32> {
+        let mut counts = BTreeMap::new();
+        let Some(objects) = kwd.objects.as_ref() else { return counts };
+        // Java's Food + Decay + Owner query does not require Position.
+        // World objects and hand entries are disjoint; a held object's
+        // owner is not necessarily the owner of the hand.
+        let generic = self.objects().filter_map(|(_, object)| object.decay.is_some().then_some(object));
+        let chicken = self.chickens.iter().filter_map(|(&id, state)| {
+            if state.decay_start.is_none() {
+                return None;
+            }
+            self.object(id).filter(|object| object.decay.is_none())
+        });
+        let held = held_objects.filter_map(|held| {
+            (held.decay.is_some()
+                || held.chicken.as_ref().is_some_and(|(_, state)| state.decay_start.is_some()))
+                .then_some(&held.object)
+        });
+        for object in generic.chain(chicken).chain(held) {
+            if objects.get(&object.object_id).is_some_and(|def| def.has_flag(object_flag::OBJECT_TYPE_FOOD)) {
+                *counts.entry(object.owner_id).or_default() += 1;
+            }
+        }
+        counts
     }
 
     /// `HatcheryController.captured`: `ChickenGenerator(gameTime)` —
@@ -890,6 +931,109 @@ mod tests {
         );
         let world = World::new(&kwd, &[PLAYER, OTHER]).unwrap();
         (kwd, world)
+    }
+
+    fn full_hatchery_with_food() -> (KwdFile, World, u32) {
+        use ok_assets::kwd::catalog::{object_flag, GameObject};
+        use ok_assets::kwd::things::{ObjectThing, Thing};
+
+        let (mut kwd, _) = hatchery_world();
+        kwd.terrain_tiles.as_mut().unwrap().get_mut(&ROCK).unwrap().flags = terrain_flag::OWNABLE;
+        kwd.objects = Some(BTreeMap::from([
+            (OBJECT_CHICKEN_ID, GameObject {
+                object_id: OBJECT_CHICKEN_ID,
+                flags: object_flag::OBJECT_TYPE_FOOD | object_flag::CAN_BE_PICKED_UP,
+                ..GameObject::default()
+            }),
+            (PLAIN_FOOD, GameObject {
+                object_id: PLAIN_FOOD,
+                flags: object_flag::OBJECT_TYPE_FOOD | object_flag::CAN_BE_PICKED_UP,
+                ..GameObject::default()
+            }),
+        ]));
+        kwd.things = Some(vec![Thing::Object(ObjectThing {
+            object_id: PLAIN_FOOD, player_id: PLAYER, pos_x: 0, pos_y: 1,
+            ..ObjectThing::default()
+        })]);
+        for (variable, value) in [
+            (MiscType::ChickenGenerationTimePerHatchery, 1.0),
+            (MiscType::MaxFreeRangeChickensPerPlayer, 1.0),
+        ] {
+            let variable_id = variable.value();
+            kwd.vars.variables.insert(variable_id, MiscVariable { variable_id, value, ..Default::default() });
+        }
+        let mut world = World::new(&kwd, &[PLAYER, OTHER]).unwrap();
+        let room = world.tile(2, 2).unwrap().room_id.unwrap();
+        let hatchery = world.hatcheries.get_mut(&room).unwrap();
+        hatchery.used_capacity = hatchery.max_capacity;
+        assert!(!hatchery.coops.is_empty());
+        (kwd, world, room)
+    }
+
+    const PLAIN_FOOD: u8 = 181;
+
+    #[test]
+    fn held_free_range_chicken_occupies_spawn_cap_until_returned_to_decay() {
+        use crate::level_simulation::{LevelSimulation, PlayerWorldAction};
+        use crate::player_hand_input::{HandInput, PickTarget};
+        use std::time::Duration;
+
+        let (kwd, mut world, room) = full_hatchery_with_food();
+        let chicken = world.spawn_chicken(&kwd, PLAYER, [0.0, 0.0, 0.0], 0.0);
+        world.grow_into_chicken(&kwd, chicken);
+        world.chickens.get_mut(&chicken).unwrap().decay_start = Some(0.0);
+        let mut simulation = LevelSimulation::new(&world, 11);
+        let hand = |input| PlayerWorldAction::Hand { player: PLAYER, input };
+        simulation.queue_player_action(hand(HandInput::Pick(PickTarget::Object(chicken))));
+        simulation.advance_to(&mut world, &kwd, Duration::from_secs(2), |_, _| {});
+        let serial = simulation.hand_entries(PLAYER)[0].serial;
+        assert!(world.object(chicken).is_none());
+        assert!(!world.hatchery(room).unwrap().spawned, "held Food with Decay still fills the cap");
+
+        simulation.advance_to(&mut world, &kwd, Duration::from_secs(61), |_, _| {});
+        assert_eq!(simulation.hand_entries(PLAYER)[0].serial, serial, "no Position: no decay in hand");
+        assert!(!world.hatchery(room).unwrap().spawned, "elapsed decay cannot free the cap while held");
+
+        simulation.queue_player_action(hand(HandInput::Drop {
+            serial, tile: (0, 0), point: [0.0, 0.0], on: None,
+        }));
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(61_100), |_, _| {});
+        assert!(simulation.hand_entries(PLAYER).is_empty());
+        assert!(world.object(chicken).is_none(), "the previous decay timestamp still applies after drop");
+        assert!(world.hatchery(room).unwrap().spawned, "the coop can now spawn a free-range egg");
+        assert_eq!(world.chickens().count(), 1);
+    }
+
+    #[test]
+    fn ordinary_food_with_decay_counts_on_map_and_in_hand_but_without_decay_does_not() {
+        use crate::level_simulation::{LevelSimulation, PlayerWorldAction};
+        use crate::player_hand_input::{HandInput, PickTarget};
+        use std::time::Duration;
+
+        let (kwd, mut world, room) = full_hatchery_with_food();
+        let food = world.objects().find(|(_, o)| o.object_id == PLAIN_FOOD).unwrap().0;
+        assert!(!world.chickens.contains_key(&food), "authored Food has no ChickenAi");
+        world.add_decay(food, 0.0, 60.0);
+        let mut simulation = LevelSimulation::new(&world, 13);
+        simulation.advance_to(&mut world, &kwd, Duration::from_secs(2), |_, _| {});
+        assert!(!world.hatchery(room).unwrap().spawned, "Food + Decay on the map fills the cap");
+
+        simulation.queue_player_action(PlayerWorldAction::Hand {
+            player: PLAYER, input: HandInput::Pick(PickTarget::Object(food)),
+        });
+        simulation.advance_to(&mut world, &kwd, Duration::from_secs(3), |_, _| {});
+        assert_eq!(simulation.hand_entries(PLAYER).len(), 1);
+        assert!(!world.hatchery(room).unwrap().spawned, "ordinary Food + Decay in hand fills it too");
+
+        let (kwd, mut world, room) = full_hatchery_with_food();
+        let food = world.objects().find(|(_, o)| o.object_id == PLAIN_FOOD).unwrap().0;
+        let mut simulation = LevelSimulation::new(&world, 13);
+        simulation.queue_player_action(PlayerWorldAction::Hand {
+            player: PLAYER, input: HandInput::Pick(PickTarget::Object(food)),
+        });
+        simulation.advance_to(&mut world, &kwd, Duration::from_secs(2), |_, _| {});
+        assert_eq!(simulation.hand_entries(PLAYER).len(), 1);
+        assert!(world.hatchery(room).unwrap().spawned, "Food without Decay never fills the cap");
     }
 
     #[test]
