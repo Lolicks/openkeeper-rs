@@ -91,6 +91,7 @@ impl ScriptedFlower {
 }
 
 struct CreatureView {
+    carrying_portal_gem: bool,
     scripted_flower: ScriptedFlower,
     animation: u8,
     clip_time: f64,
@@ -146,6 +147,7 @@ impl CreatureViews {
             let repeat = animation_repeats(input);
             let hidden = creature.animation.hand_carried;
             let view = self.0.entry(id).or_insert(CreatureView {
+                carrying_portal_gem: creature.animation.carrying_portal_gem,
                 previous_step_time: None,
                 scripted_flower: ScriptedFlower::default(),
                 animation,
@@ -157,6 +159,7 @@ impl CreatureViews {
                 recovery_elapsed,
                 skeleton_pick: 0,
             });
+            view.carrying_portal_gem = creature.animation.carrying_portal_gem;
             view.fall_phase = phase;
             view.recovery_elapsed = recovery_elapsed;
             view.hidden_in_world = hidden;
@@ -204,7 +207,8 @@ impl CreatureViews {
                 &mut view.recovery_elapsed,
             );
             if phase != view.fall_phase {
-                view.fall_phase = phase;
+                view.carrying_portal_gem = creature.animation.carrying_portal_gem;
+            view.fall_phase = phase;
                 let input = AnimInput { fall: phase, current_animation: current, ..creature.animation };
                 let animation = choose_animation(input);
                 view.repeat = animation_repeats(input);
@@ -371,7 +375,27 @@ impl CreatureViews {
             let (_, frame) = clip_pose(view.clip_time, 0, main, 0, mode);
             return meshes.get_frame(name, frame as f32);
         }
-        animated_resource_mesh_for_ray(resource?, view.clip_time, view.repeat, meshes, false, ray)
+        let mesh = resource.and_then(|r|
+            animated_resource_mesh_for_ray(r, view.clip_time, view.repeat, meshes, false, ray));
+        if view.carrying_portal_gem && view.animation == animation::PRAYING && mesh.is_none()
+            && ray.is_none() {
+            // Incomplete/custom catalogs can omit the pickup. Keep the actor
+            // on screen without claiming there is a marker on a substitute mesh.
+            return [animation::STAND_STILL, animation::IDLE_1].into_iter().find_map(|slot|
+                animated_resource_mesh(animation_resource(def, slot)?,0.0,false,meshes,false));
+        }
+        mesh
+    }
+
+    pub(crate) fn gem_markers(&self, id: WorldCreatureId, creature_id:i16,
+        kwd:&KwdFile, meshes:&mut MeshCache, beam:bool) -> Option<(Option<[f32;3]>,Option<[f32;3]>)> {
+        let view = self.0.get(&id)?;
+        if view.hidden_in_world || view.animation != animation::PRAYING {return None}
+        let resource = animation_resource(kwd.creatures.as_ref()?.get(&creature_id)?, view.animation)?;
+        let (name,frame) = resource_pose(resource, view.clip_time, view.repeat, meshes)?;
+        let frame = frame.unwrap_or(0) as f32;
+        Some((meshes.control_point(&name,frame,10001),
+            if beam {meshes.control_point(&name,frame,8000)} else {None}))
     }
 
     /// `fps` анимированной текстуры текущей анимации (R30). `None`, если у
@@ -414,12 +438,21 @@ fn animated_resource_mesh_for_ray(
     resource: &ArtResource, clip_time: f64, repeat: bool, meshes: &mut MeshCache,
     held: bool, ray: Option<MeshPickRay>,
 ) -> Option<MeshData> {
+    let (name, frame) = resource_pose(resource, clip_time, repeat, meshes)?;
+    if ray.is_some_and(|ray| !meshes.may_pick_resource(&name, ray)) { return None }
+    let mesh = match frame {
+        Some(f) => meshes.get_frame(&name, f as f32)?,
+        None => meshes.get(&name).cloned()?,
+    };
+    Some(apply_hand_origin(meshes, &name, mesh, held))
+}
+
+// Share clip/companion selection between the visible geometry and its native markers.
+fn resource_pose<'a>(resource:&'a ArtResource, clip_time:f64, repeat:bool, meshes:&mut MeshCache)
+    -> Option<(std::borrow::Cow<'a,str>, Option<u32>)> {
+    use std::borrow::Cow;
     let Some(main) = meshes.animation_info(&resource.name) else {
-        if ray.is_some_and(|ray| !meshes.may_pick_resource(&resource.name, ray)) {
-            return None;
-        }
-        let mesh = meshes.get(&resource.name).cloned()?;
-        return Some(apply_hand_origin(meshes, &resource.name, mesh, held));
+        return Some((Cow::Borrowed(&resource.name),None));
     };
     let start = companion(
         resource,
@@ -444,15 +477,11 @@ fn animated_resource_mesh_for_ray(
         mode,
     );
     let name = match part {
-        ClipPart::Start => &start.as_ref()?.0,
-        ClipPart::Main => &resource.name,
-        ClipPart::End => &end.as_ref()?.0,
+        ClipPart::Start => Cow::Owned(start?.0),
+        ClipPart::Main => Cow::Borrowed(resource.name.as_str()),
+        ClipPart::End => Cow::Owned(end?.0),
     };
-    if ray.is_some_and(|ray| !meshes.may_pick_resource(name, ray)) {
-        return None;
-    }
-    let mesh = meshes.get_frame(name, frame as f32)?;
-    Some(apply_hand_origin(meshes, name, mesh, held))
+    Some((name,Some(frame)))
 }
 
 fn apply_hand_origin(
@@ -599,6 +628,11 @@ pub(crate) fn choose_animation(input: AnimInput) -> u8 {
         CreatureCondition::Dead => return animation::DEATH_POSE,
         CreatureCondition::Unconscious => return animation::DIE,
         CreatureCondition::Mobile => {}
+    }
+    // The finale owns the fetcher's AI: at the gem it stops navigating and
+    // plays REA3_PickUpGem4, authored in the PRAYING slot (not SPECIAL).
+    if input.carrying_portal_gem {
+        return animation::PRAYING;
     }
     // `getPossessedAnimation`: взмах — половину перезарядки после
     // старта, иначе ходьба при движении и стояние без него.
@@ -1094,6 +1128,7 @@ mod tests {
             eat_work: false,
             eat_started: false,
             pray_work: false,
+            carrying_portal_gem: false,
             imprisoned: false,
             tortured: false,
             gamble_present: false,
@@ -1255,6 +1290,18 @@ mod tests {
         assert_eq!(choose_animation(i), animation::IDLE_1);
         i.ai_state = None;
         assert_eq!(choose_animation(i), animation::IDLE_1);
+    }
+
+    #[test]
+    fn gem_fetcher_walks_to_the_gem_then_plays_pickup_in_its_authored_slot() {
+        let mut i = input();
+        i.carrying_portal_gem = true;
+        i.navigation = true;
+        assert_eq!(choose_animation(i), animation::WALK);
+        i.navigation = false;
+        assert_eq!(choose_animation(i), animation::PRAYING);
+        i.condition = CreatureCondition::Dead;
+        assert_eq!(choose_animation(i), animation::DEATH_POSE);
     }
 
     #[test]

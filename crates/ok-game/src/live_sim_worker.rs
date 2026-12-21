@@ -87,6 +87,7 @@ pub struct SceneSnapshot {
     pub level_elapsed: Duration,
     pub game_time: f64,
     pub result: GameResult,
+    pub gem_chase_target: Option<GemChaseTarget>,
     pub gold_mana: Option<(i32, i32)>,
     pub hand: Box<[HandEntry]>,
     pub heart: HeartConstructionView,
@@ -104,6 +105,17 @@ pub struct SceneSnapshot {
 
     /// Continuous view data, not reliable one-shot notices.
     pub presentation_doors: Arc<[PresentedDoor]>,
+}
+
+/// Authoritative state of this keeper's gem collector. Films on other maps,
+/// losses and victories without a gem need no marker or camera target.
+#[derive(Debug, Clone, Copy)]
+pub struct GemChaseTarget {
+    pub id: WorldCreatureId,
+    pub feet: [f32;3],
+    pub height: f32,
+    pub collected: bool,
+    pub beams_ready: bool,
 }
 
 /// Immutable sound input; dynamic alliances are sampled at the same boundary
@@ -484,13 +496,24 @@ struct WorkerCore {
 
 impl WorkerCore {
     fn publish(&self, phase_sequence: u64, phase: Option<LevelPhase>, level_elapsed: Duration) {
+        let result = self.world.game_result(self.viewer);
+        let gem_chase_target = if result == GameResult::Won {
+            self.world.portal_gem_fetcher(self.viewer)
+                .and_then(|id| {
+                    let c = self.world.creature(id)?;
+                    (c.condition == crate::world::CreatureCondition::Mobile && !c.hand_carried())
+                        .then(|| GemChaseTarget {id, feet:c.position(), height:c.height,
+                            collected:self.world.portal_gem_collected_by(id),
+                            beams_ready:self.world.portal_gem_beams_ready(id)})
+                })
+        } else { None };
         self.shared.publish(SceneSnapshot {
             generation: self.generation,
             phase_sequence,
             phase,
             level_elapsed,
             game_time: self.world.game_time(),
-            result: self.world.game_result(self.viewer),
+            result, gem_chase_target,
             gold_mana: self.world.keeper(self.viewer).map(|keeper| (keeper.gold(), keeper.mana())),
             hand: self.sim.hand_entries(self.viewer).into(),
             heart: self.sim.heart_construction_view(),

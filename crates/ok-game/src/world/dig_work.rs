@@ -761,7 +761,10 @@ impl World {
         // Рабочий геройской партии (владелец GOOD) тикает здесь же:
         // боевые состояния и задачу лидера ведёт этот такт, а не
         // `tick_researcher`, которого у рабочих нет.
-        if creature.owner_id < KEEPER1_ID as u8 && creature.hero_party_id == 0 {
+        if creature.owner_id < KEEPER1_ID as u8
+            && i16::from(creature.owner_id) != crate::keeper::GOOD_PLAYER_ID
+            && creature.party_id.is_none()
+        {
             return None;
         }
         if creature.condition != CreatureCondition::Mobile {
@@ -902,7 +905,7 @@ impl World {
 
         // A worker follows its own party leader unless the leader has given
         // it an objective excavation. Combat above still interrupts either.
-        if self.creatures[id.0].hero_party_id != 0 {
+        if self.creatures[id.0].party_id.is_some() {
             let is_leader = self.creatures[id.0].is_leader;
             let excavating_for_leader =
                 self.creatures[id.0].dig_work.is_some_and(|work| work.objective_leader.is_some());
@@ -931,8 +934,26 @@ impl World {
                     super::AiState::Idle
                 });
             }
-            if self.creatures[id.0].is_leader {
-                self.hero_objective_update(kwd, id, time);
+        }
+        // CreatureState.IDLE.findStuffToDo tests the party and the scripted
+        // objective before requesting ordinary worker jobs. A dwarf placed
+        // directly on the map has no party but must still patrol, fight or
+        // execute objective excavation. WAIT is not a request for imp work.
+        let hero = &self.creatures[id.0];
+        if (i16::from(hero.owner_id) == crate::keeper::GOOD_PLAYER_ID || hero.party_id.is_some())
+            && (hero.party_id.is_none() || hero.is_leader)
+        {
+            self.hero_objective_update(kwd, id, time);
+            let hero = &mut self.creatures[id.0];
+            let waiting_or_assigned = matches!(hero.hero_objective_kind,
+                ok_assets::kwd::things::objective::WAIT | ok_assets::kwd::things::objective::SEND_TO_ACTION_POINT)
+                || hero.navigation().is_some()
+                || hero.attack_target.is_some()
+                || hero.heart_attack_target.is_some();
+            if hero.dig_work.is_none() && waiting_or_assigned {
+                hero.ai_state.get_or_insert(super::AiState::Idle);
+                self.sync_worker_ai_state(id, time);
+                return None;
             }
         }
 
@@ -4375,6 +4396,7 @@ mod tests {
             assert!(creature.worker);
             creature.owner_id = crate::keeper::GOOD_PLAYER_ID as u8;
             creature.hero_party_id = 7;
+            creature.party_id = Some(1);
             creature.is_leader = true;
             creature.hero_objective_kind = objective::SEND_TO_ACTION_POINT;
             creature.hero_objective_target = 9;

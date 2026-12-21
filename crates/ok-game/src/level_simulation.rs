@@ -301,6 +301,7 @@ impl LevelSimulation {
                         if world.select_tiles(kwd, order) {
                             world.emit_game_event(GameEvent::new(GameEventType::TilesTagged)
                                 .to_player(order.player_id));
+                            self.hand_feedback.push((order.player_id, HandFeedback::Tagged));
                         }
                     } else {
                         world.queue_room_selection(RoomSelection::build(start, end, room_id, order.player_id));
@@ -315,6 +316,7 @@ impl LevelSimulation {
                     if world.select_tiles(kwd, order) {
                         world.emit_game_event(GameEvent::new(GameEventType::TilesTagged)
                             .to_player(order.player_id));
+                        self.hand_feedback.push((order.player_id, HandFeedback::Tagged));
                     }
                 }
                 PlayerWorldAction::GuiButton { player, category, id } =>
@@ -336,7 +338,9 @@ impl LevelSimulation {
                         }
                         None => KeeperSpellTarget::NONE,
                     };
-                    world.cast_keeper_spell_at_position(kwd, player, spell, target, point, world.game_time());
+                    if world.cast_keeper_spell_at_position(kwd, player, spell, target, point, world.game_time()) {
+                        self.hand_feedback.push((player, HandFeedback::Cast));
+                    }
                 }
                 PlayerWorldAction::CancelCallToArms { player } => {
                     world.cancel_call_to_arms(kwd, player, world.game_time());
@@ -914,6 +918,29 @@ mod tests {
     }
 
     #[test]
+    fn keeper_hand_cast_feedback_is_only_sent_for_an_accepted_local_cast() {
+        use crate::researchable::ResearchableEntity;
+        use ok_assets::kwd::catalog2::{KeeperSpell, Shot};
+        let (mut kwd, mut world) = flat_world();
+        kwd.keeper_spells = Some([(7, KeeperSpell {
+            keeper_spell_id: 7, shot_type_id: 1, mana_cost: 100, cast_rule: 5,
+            target_rule: 5, recharge_time: 3.0, ..KeeperSpell::default()
+        })].into());
+        kwd.shots = Some([(1, Shot::default())].into());
+        let keeper = world.keeper_mut(3).unwrap();
+        keeper.set_mana(1000);
+        keeper.add_available_researchable(ResearchableEntity::player_spell(7, true));
+        let mut sim = LevelSimulation::local_session(&world, 0, 3);
+        for (player, spell) in [(3, 99), (4, 7), (3, 7), (3, 7)] {
+            sim.queue_player_action(PlayerWorldAction::Cast { player, spell, point: [1.,1.], target: None });
+        }
+        sim.process_player_actions(&mut world, &kwd);
+        assert_eq!(sim.take_hand_feedback(), vec![(3, HandFeedback::Cast)]);
+        assert!(sim.take_hand_feedback().is_empty());
+        assert_eq!(world.keeper(3).unwrap().mana(), 900);
+    }
+
+    #[test]
     fn hand_pick_earlier_in_fifo_invalidates_a_targeted_cast() {
         use crate::player_hand_input::PickTarget;
         use crate::researchable::ResearchableEntity;
@@ -942,6 +969,7 @@ mod tests {
         assert!(world.creature_is_hand_carried(selected));
         assert_eq!(world.keeper(3).unwrap().mana(), 1000);
         assert!(!world.spell_casts.contains_key(&(3, 7)));
+        assert_eq!(simulation.take_hand_feedback(), vec![(3, HandFeedback::Picked)]);
     }
 
     /// `MovementSystem` пропускает вселённое существо, поэтому фаза

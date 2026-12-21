@@ -76,6 +76,8 @@ pub struct AnimInput {
     /// `EatWork.started`: существо у еды, а не в пути к ней.
     pub eat_started: bool,
     pub pray_work: bool,
+    /// The gem has actually been collected, not just assigned to this Reaper.
+    pub carrying_portal_gem: bool,
     pub imprisoned: bool,
     pub tortured: bool,
     /// Задача `Gamble`: есть работа, она начата (`taskStarted`) и
@@ -239,6 +241,7 @@ impl AnimInput {
             eat_work: creature.eat_work().is_some(),
             eat_started: creature.eat_work().is_some_and(|work| work.started),
             pray_work: creature.pray_work().is_some(),
+            carrying_portal_gem: world.portal_gem_collected_by(id),
             imprisoned: creature.is_imprisoned(),
             tortured: creature.is_tortured(),
             gamble_present: gamble_work.is_some(),
@@ -286,6 +289,7 @@ impl AnimInput {
             eat_work: false,
             eat_started: false,
             pray_work: false,
+            carrying_portal_gem: false,
             imprisoned: false,
             tortured: false,
             gamble_present: false,

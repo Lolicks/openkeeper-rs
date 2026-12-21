@@ -276,7 +276,7 @@ impl World {
     /// (поэтому здесь — гейты жизненного цикла, аудит M9/H7):
     /// сначала преемственность лидера партии
     /// (`check_parties_for_leader_succession`), затем ведомые партии
-    /// (`hero_party_id != 0 && !is_leader`) задачу не исполняют — ими
+    /// (`party_id.is_some() && !is_leader`) задачу не исполняют — ими
     /// ведёт состояние `FOLLOW` (другая ветка); затем завершающие
     /// действия и приказы навигации отдаются только в состояниях
     /// `Idle`/`Work` (или до первой записи состояния): в
@@ -287,7 +287,7 @@ impl World {
     pub(super) fn hero_objective_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
         self.check_parties_for_leader_succession();
         let creature = &self.creatures[id.0];
-        if creature.hero_party_id != 0 && !creature.is_leader {
+        if creature.party_id.is_some() && !creature.is_leader {
             // Ведомый: независимого преследования цели нет (`FOLLOW`).
             return;
         }
@@ -2772,6 +2772,66 @@ mod tests {
         assert_eq!(creature.follow_target, Some(leader));
         let destination = creature.navigation().expect("route to the leader").target;
         assert!(destination.0.abs_diff(5) <= 1 && destination.1.abs_diff(3) <= 1);
+    }
+
+    #[test]
+    fn placed_hero_workers_obey_their_own_patrol_or_wait_orders() {
+        use crate::level_simulation::LevelSimulation;
+        use ok_assets::kwd::creatures::creature_flag;
+        use std::time::Duration;
+
+        let (mut kwd, _) = fixture();
+        kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap().flags |= creature_flag::IS_WORKER;
+        let flags = thing_creature_flag::WILL_FIGHT | thing_creature_flag::WILL_BE_ATTACKED;
+        kwd.things.as_mut().unwrap().extend([
+            Thing::GoodCreature(member(1, 1, 2, flags, objective::SEND_TO_ACTION_POINT,
+                i32::from(ACTION_POINT_ID), 3)),
+            Thing::GoodCreature(member(1, 1, 4, flags, objective::WAIT, 0, 3)),
+        ]);
+        let mut world = World::new(&kwd, &[3]).unwrap();
+        let mut sim = LevelSimulation::local_session(&world, 42, 3);
+        sim.advance_to(&mut world, &kwd, Duration::from_secs(5), |_, _| {});
+
+        let (patrol, guard) = (&world.creatures[0], &world.creatures[1]);
+        assert!(patrol.worker && guard.worker && patrol.party_id.is_none() && guard.party_id.is_none());
+        assert!(patrol.pose.position[0] > 2.5, "placed hero worker never left spawn: {:?}", patrol.pose.position);
+        assert_eq!(guard.pose.position, [1.0, 4.0], "WAIT must not fall through to ordinary imp work");
+    }
+
+    #[test]
+    fn zero_editor_party_members_follow_their_own_instance() {
+        let (kwd, mut world) = fixture();
+        let mut party = party_thing(&kwd).clone();
+        party.id = 0; // Level 2's Lord party; zero is a valid Thing.HeroParty.id.
+        party.hero_party_members[1].objective = objective::WAIT;
+        let old = world.spawn_hero_party(&kwd, &party);
+        let current = world.spawn_hero_party(&kwd, &party);
+        let (leader, follower) = (current[0], current[1]);
+        world.creatures[old[0].0].pose.position = [3.0, 2.0];
+        world.creatures[leader.0].pose.position = [6.0, 3.0];
+        world.creatures[follower.0].pose.position = [4.0, 3.0];
+        assert_eq!(world.navigate_creature_to_work(&kwd, leader, [8.0, 3.0], None, None, 0.0),
+            CreatureOrder::Moving);
+        let mut rng = JavaRandom::new(0);
+
+        assert_eq!(world.party_follow_leader(follower), Some(leader));
+        assert_eq!(world.party_follow_leader(old[1]), Some(old[0]));
+        for tick in 0..600 {
+            let time = f64::from(tick) / 30.0;
+            world.tick_researcher(&kwd, follower, time, 1.0 / 30.0, &mut rng);
+            world.tick_creature_steering(&kwd, 1.0 / 30.0);
+        }
+        let hero = &world.creatures[follower.0];
+        assert_eq!(hero.follow_target, Some(leader));
+        assert!(world.creatures[leader.0].pose.position[0] > 7.5, "leader must traverse the route");
+        assert!(hero.pose.position[0] > 4.5, "follower must physically pursue its moving leader, got {:?}", hero.pose.position);
+        // A worker in an independently spawned instance also gets its normal AI tick.
+        let worker = old[1];
+        world.creatures[worker.0].worker = true;
+        world.creatures[worker.0].pose.position = [7.0, 3.0];
+        world.tick_digger(&kwd, worker, 20.0, 1.0 / 30.0, &mut rng);
+        assert_eq!(world.creatures[worker.0].follow_target, Some(old[0]));
+        assert!(world.creatures[worker.0].navigation().is_some());
     }
 
     /// H7: ведомый партии задачу сам не исполняет (ведёт `FOLLOW`).

@@ -52,6 +52,9 @@ pub enum HandInput {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HandFeedback {
     Picked,
+    /// Successful *local command*, not an ambient shot from another keeper.
+    Cast,
+    Tagged,
     UpdatedWorld,
     Dropped { gold: bool },
     Slapped { effect: Option<(u16, [f32; 3], u8)> },

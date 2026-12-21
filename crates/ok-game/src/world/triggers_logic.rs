@@ -1952,9 +1952,17 @@ impl TriggerControl {
                 let generator_id = data_u32(&data, "generatorId") as i32;
                 world.set_effect_generator_enabled(generator_id, data_u32(&data, "available") == 1);
             }
-            // Java KwdFile reads CREATE_PORTAL_GEM but none of the
-            // trigger controllers dispatch it. Actual heart drops are separate.
-            action_type::CREATE_PORTAL_GEM => {}
+            // DK2's explicit object action (OpenKeeper scottyhutch/429bec65):
+            // the reader passes unsigned map coordinates straight to loadObject.
+            action_type::CREATE_PORTAL_GEM => {
+                let kind = data_u32(&data, "objectId") as u8;
+                let owner = data_u32(&data, "playerId") as u8;
+                let x = data_u32(&data, "posX") as u16;
+                let y = data_u32(&data, "posY") as u16;
+                if kwd.objects.as_ref().is_some_and(|defs| defs.contains_key(&kind)) && world.tile(x,y).is_some() {
+                    world.place_level_gem(kwd, kind, owner, [f32::from(x), crate::world::object_position_y(kind), f32::from(y)]);
+                }
+            }
             // CreatureTriggerControl.java:158–161.
             action_type::ATTACH_PORTAL_GEM => {
                 if let Some(TriggerInstance::Creature(id)) = self.instance {
@@ -1968,9 +1976,8 @@ impl TriggerControl {
             // creature/door/object деревьями, но не уровнем/AP/party.
             action_type::WIN_GAME | action_type::LOSE_GAME => {
                 if let Some(player_id) = self.player_id {
-                    if let Some(keeper) = world.keeper_mut(player_id) {
-                        keeper.claim_result_with(action == action_type::WIN_GAME);
-                    }
+                    let win = action == action_type::WIN_GAME;
+                    world.claim_level_result(kwd, player_id, win);
                 }
             }
             // `CreatureTriggerControl.java:212-230` (targetId: 0 = Off,
@@ -2565,26 +2572,26 @@ impl TriggerSystem {
         // Existing ordinary things use the same category binding order.
         // For authored member controls the player context stays fixed when a
         // creature (including the next wave) is bound to the existing tree.
-        let creatures: Vec<(WorldCreatureId, u8, i32, Option<u16>)> = world
+        let creatures: Vec<(WorldCreatureId, u8, bool, Option<u16>)> = world
             .creatures()
             .map(|(id, creature)| {
                 (
                     id,
                     creature.owner_id,
-                    creature.hero_party_id(),
+                    creature.party_id.is_some(),
                     creature.trigger_id,
                 )
             })
             .collect();
-        let categories: [fn(u8, i32) -> bool; 4] = [
-            |owner, party| owner == GOOD_PLAYER_ID as u8 && party == 0,
-            |owner, party| owner >= KEEPER1_ID as u8 && party == 0,
-            |owner, party| owner == NEUTRAL_PLAYER_ID && party == 0,
-            |_, party| party != 0,
+        let categories: [fn(u8, bool) -> bool; 4] = [
+            |owner, member| owner == GOOD_PLAYER_ID as u8 && !member,
+            |owner, member| owner >= KEEPER1_ID as u8 && !member,
+            |owner, member| owner == NEUTRAL_PLAYER_ID && !member,
+            |_, member| member,
         ];
         for in_category in categories {
-            for &(id, owner_id, party_id, trigger_id) in &creatures {
-                if !in_category(owner_id, party_id) {
+            for &(id, owner_id, party_member, trigger_id) in &creatures {
+                if !in_category(owner_id, party_member) {
                     continue;
                 }
                 let Some(trigger_id) = trigger_id else {
@@ -5271,13 +5278,16 @@ mod tests {
     }
 
     #[test]
-    fn java_does_not_execute_create_portal_gem_action() {
-        let kwd = level_kwd(vec![action(1, action_type::CREATE_PORTAL_GEM, 0,
-            &[("objectId", 28), ("playerId", 3), ("posX", 1), ("posY", 1)])], 1);
+    fn create_portal_gem_uses_script_object_owner_and_map_coordinates() {
+        let mut kwd = level_kwd(vec![action(1, action_type::CREATE_PORTAL_GEM, 0,
+            &[("objectId", 57), ("playerId", 3), ("posX", 0), ("posY", 0)])], 1);
+        kwd.objects.get_or_insert_with(Default::default).insert(57, ok_assets::kwd::catalog::GameObject {
+            object_id: 57, ..Default::default()
+        });
         let mut world = build_world(&kwd, &[3]);
         let mut system = TriggerSystem::new();
         system.tick(&kwd, &mut world, 0.0, 0.0);
-        assert!(!world.objects().any(|(_, object)| object.object_id == 28));
+        assert!(world.objects().any(|(_, o)| o.object_id == 57 && o.owner_id == 3 && o.position[0] == 0.0 && o.position[2] == 0.0));
     }
 
     #[test]

@@ -856,7 +856,7 @@ pub struct WorldCreature {
     pub party_id: Option<u32>,
     /// `PartyController.isPartyLeader(this)`: ведомый дверь не ломает (N14).
     pub is_leader: bool,
-    /// `Thing.HeroParty.id` геройской партии существа (`0` — вне партии).
+    /// `Thing.HeroParty.id` геройской партии существа (в KWD допустим и id 0).
     /// Отдельно от `party_id` (`Party`-компонент Java): здесь id вещи
     /// партии из KWD, по нему `PARTY_*`-условия и спавн партии находят
     /// своих существ. Поля — `pub`, как соседние `party_id`/`is_leader`:
@@ -1250,7 +1250,7 @@ impl WorldCreature {
         self.is_leader
     }
 
-    /// `Thing.HeroParty.id` геройской партии (`0` — вне партии).
+    /// `Thing.HeroParty.id` геройской партии (id 0 допустим; принадлежность определяет `party_id`).
     pub fn hero_party_id(&self) -> i32 {
         self.hero_party_id
     }
@@ -2873,17 +2873,12 @@ impl World {
         // скалу в Java не прокладывается). По диагонали в туннельном
         // режиме не ходит никто (`PartyController.canMoveDiagonally`).
         let hero_worker = creature.worker
-            && (i16::from(creature.owner_id) == GOOD_PLAYER_ID
-                || creature.hero_party_id != 0
-                || creature.party_id.is_some());
-        let party_has_worker = (creature.party_id.is_some() || creature.hero_party_id != 0)
-            && self.creatures.iter().any(|member| {
-                let same_party = match creature.party_id {
-                    Some(instance) => member.party_id == Some(instance),
-                    None => member.party_id.is_none() && member.hero_party_id == creature.hero_party_id,
-                };
-                same_party && member.worker && !member.is_incapacitated()
-            });
+            && (i16::from(creature.owner_id) == GOOD_PLAYER_ID || creature.party_id.is_some());
+        let party_has_worker = creature.party_id.is_some_and(|instance| {
+            self.creatures.iter().any(|member| {
+                member.party_id == Some(instance) && member.worker && !member.is_incapacitated()
+            })
+        });
         let tunnel = hero_worker || party_has_worker;
         if tunnel {
             movement.can_move_diagonally = false;
@@ -3364,6 +3359,10 @@ impl World {
                 continue;
             };
             if self.creatures[index].removed {
+                continue;
+            }
+            if self.is_gem_fetcher(id) {
+                self.tick_gem_fetch(kwd, id, time);
                 continue;
             }
             if let Some(leave_time) = reaper.leave_time {
@@ -4669,6 +4668,8 @@ mod tests {
         let knight = world.push_test_creature([0.0, 0.0], 1, false, false);
         world.creatures[dwarf.0].hero_party_id = 7;
         world.creatures[knight.0].hero_party_id = 7;
+        world.creatures[dwarf.0].party_id = Some(1);
+        world.creatures[knight.0].party_id = Some(1);
 
         for (id, label) in [(dwarf, "dwarf"), (knight, "party knight")] {
             let agent = world.creature_agent(&kwd, world.creature(id).unwrap());

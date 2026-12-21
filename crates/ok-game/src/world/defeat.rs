@@ -183,10 +183,8 @@ impl World {
         let killer_id = if killer_id == owner_id { 0 } else { killer_id };
         if let Some(keeper) = self.research.keeper_mut(owner_id) {
             keeper.set_destroyed(i16::from(killer_id));
-            if !keeper_is_ai {
-                keeper.claim_result_with(false);
-            }
         }
+        if !keeper_is_ai { self.claim_level_result(kwd, owner_id, false); }
         // `entityData.setComponent(..., KeeperDefeated(playerId, time, false))`.
         self.defeats.insert(
             owner_id,
@@ -202,7 +200,7 @@ impl World {
         self.ruin_heart_room(kwd, owner_id);
         self.abandon_land(kwd, owner_id);
         if self.last_keeper_wins {
-            self.check_last_keeper_standing();
+            self.check_last_keeper_standing(kwd);
         } else {
             self.check_portal_gem(kwd, owner_id);
         }
@@ -226,7 +224,7 @@ impl World {
     /// KeeperDefeatSystem.java:306-336). Победа отдаётся только когда
     /// оставшиеся хранители не считают друг друга врагами (союз взаимный);
     /// иначе игра продолжается.
-    fn check_last_keeper_standing(&mut self) {
+    fn check_last_keeper_standing(&mut self, kwd: &KwdFile) {
         let standing = self.keepers_standing();
         if standing.is_empty() {
             return;
@@ -241,9 +239,7 @@ impl World {
             }
         }
         for keeper_id in standing {
-            if let Some(keeper) = self.research.keeper_mut(keeper_id) {
-                keeper.claim_result_with(true);
-            }
+            self.claim_level_result(kwd, keeper_id, true);
         }
     }
 
@@ -299,22 +295,30 @@ impl World {
             super::object_position_y(OBJECT_PORTAL_GEM_ID),
             f32::from(tile.1),
         ];
+        self.place_level_gem(kwd, OBJECT_PORTAL_GEM_ID, GOOD_PLAYER_ID as u8, position);
+    }
+
+    pub(crate) fn place_level_gem(&mut self, kwd: &KwdFile, object_id: u8, owner: u8, position: [f32; 3]) -> super::WorldObjectId {
+        let id = super::WorldObjectId(self.objects.len());
         self.objects.push(Some(super::WorldObject {
-            object_id: OBJECT_PORTAL_GEM_ID,
-            owner_id: GOOD_PLAYER_ID as u8,
+            object_id,
+            owner_id: owner,
             position,
             rotation: 0.0,
             additional_mesh: None,
             library_item: None,
             loose_gold: None,
             loose_gold_max: None,
-            health: super::object_health(kwd, OBJECT_PORTAL_GEM_ID),
+            health: super::object_health(kwd, object_id),
             damage: 0,
-            regeneration: super::object_regeneration(kwd, OBJECT_PORTAL_GEM_ID),
+            regeneration: super::object_regeneration(kwd, object_id),
             regeneration_time: None,
             decay: None,
         }));
-        self.mark_dirty(kwd, tile.0, tile.1);
+        if let Some((x, y)) = crate::movement::position_tile([position[0], position[2]]) {
+            self.mark_dirty(kwd, x, y);
+        }
+        id
     }
     /// Порт `MapController.alterTerrain`: владелец ставится до смены
     /// местности (`changeTerrain` сам делает нейтральным не-ownable тайл),

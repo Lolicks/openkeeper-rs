@@ -920,7 +920,7 @@ struct App {
     /// Средняя кнопка мыши: вращение/наклон камеры (`PlayerCameraState`).
     middle_drag: bool,
     /// Одноразовая реакция руки (Slap/Drop*): тип и время старта.
-    reaction: Option<(CursorKind, Instant)>,
+    reaction: cursor::ReactionCursor,
     hand_animation: Option<(HeldClip, Instant)>,
     start: Instant,
     shot: Option<(String, f32)>,
@@ -975,6 +975,7 @@ struct App {
     /// Итог показан экраном `EndGameState`: мир стоит, пока игрок не
     /// подтвердит (выход окна).
     end_game: Option<GameResult>,
+    gem_beam_event: GemBeamEvent<WorldCreatureId>,
     /// Порт `GameEventSoundPlayer`: звуки событий и дверей (R...).
     game_sounds: GameSoundPlayer,
     activity_sound: crate::activity_sound::ActivitySound,
@@ -5998,7 +5999,7 @@ impl App {
                 color: 0xFFFF_FFFF,
             },
         }];
-        if castable == Some(false) {
+        if castable != Some(true) {
             commands.push(ok_ui::DrawCommand {
                 rect: [x, y, CURSOR_ICON_SIZE, CURSOR_ICON_SIZE],
                 kind: ok_ui::DrawKind::Image {
@@ -6270,7 +6271,7 @@ impl App {
     /// `pauseMenu()` при закрытии: меню скрыто, игра продолжается.
     fn resume_from_pause_menu(&mut self) {
         self.hud_state.options_visible = false;
-        if let Some(session)=&self.session { session.set_paused(self.end_game.is_some()); }
+        if let Some(session)=&self.session { session.set_paused(false); }
     }
 
     /// `pauseMenuNavigate` для пункта меню: страницы, подтверждения,
@@ -8546,7 +8547,7 @@ impl App {
         ).map_err(|error| format!(
             "Не удалось запустить Direct3D 9 в игре: {error}\nПроверьте драйвер видеокарты или попробуйте оконный режим."
         ))?;
-        renderer.set_hud_enabled(self.hud_assets.is_none() && !self.widescreen);
+        renderer.set_hud_enabled(self.hud_assets.is_none() && !self.widescreen && self.end_game.is_none());
         log::warn!("D3D9 адаптер: {}", d3d9::adapter_info());
         self.renderer = Some(renderer);
         Ok(())
@@ -8761,17 +8762,15 @@ impl ApplicationHandler for App {
                     ));
                     return;
                 }
-                // Руку рисуем сами; системный курсор Windows скрыт.
                 if let Some(window) = &self.window {
-                    window.set_cursor_visible(false);
+                    window.set_cursor_visible(!self.settings_use_cursors);
                 }
-                // Winit не всегда перебивает ShowCursor-счётчик окна: гасим
-                // его до отрицательного значения (как иначе курсор остаётся).
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::UI::WindowsAndMessaging::ShowCursor;
-                    // windows-rs 0.61: ShowCursor(bool); счётчик уходит < 0.
-                    while ShowCursor(false) >= 0 {}
+                if self.settings_use_cursors {
+                    // Native pointer is replaced only when DK2 artwork is enabled.
+                    unsafe {
+                        use windows::Win32::UI::WindowsAndMessaging::ShowCursor;
+                        while ShowCursor(false) >= 0 {}
+                    }
                 }
                 self.start = Instant::now();
                 self.last_frame = self.start;
@@ -9151,26 +9150,12 @@ fn end_game_key(key: PhysicalKey) -> Option<EndGameAction> {
 
 /// Экран итога игры (`EndGameState`): текст уровня и подсказка клавиш.
 fn end_game_commands(result: GameResult, text: &str, width: f32, height: f32) -> Vec<ok_ui::DrawCommand> {
-    let (title, color) = match result {
-        GameResult::Won => ("Победа", 0xffff_d377),
-        GameResult::Lost => ("Поражение", 0xffff_8568),
-        GameResult::None => return Vec::new(),
-    };
-    let mut commands = vec![ok_ui::DrawCommand {
-        rect: [0.0, 0.0, width, height],
-        kind: ok_ui::DrawKind::Solid {
-            color: 0xC000_0000,
-        },
-    }];
-    commands.push(ok_ui::DrawCommand {
-        rect: [0.0, height * 0.35, width, 100.0],
-        kind: ok_ui::DrawKind::Text {
-            text: format!("{title}\n[Space] Итоги   [Esc] Остаться"),
-            font: "Ingame28".into(), size: 28, color,
-            halign: ok_ui::HAlign::Center,
-            valign: ok_ui::VAlign::Center,
-        },
-    });
+    if result == GameResult::None { return Vec::new() }
+    // Java switches to a cinematic HUD, not a scene-covering debrief modal.
+    let mut commands: Vec<_> = widescreen_bars(width, height).into_iter()
+        .map(|rect| ok_ui::DrawCommand {
+            rect, kind: ok_ui::DrawKind::Solid { color: 0xFF00_0000 },
+        }).collect();
     if !text.is_empty() && !text.contains("${level.") {
         commands.push(ok_ui::DrawCommand {
             rect: [width * 0.05, height * 0.88, width * 0.9, height * 0.12 - 8.0],
@@ -9185,6 +9170,19 @@ fn end_game_commands(result: GameResult, text: &str, width: f32, height: f32) ->
         });
     }
     commands
+}
+
+/// The presentation can receive the authoritative latch before the visible
+/// mesh is ready. Only a real spawn consumes the notice; never substitute the feet.
+struct GemBeamEvent<T>(Option<T>);
+impl<T> Default for GemBeamEvent<T> { fn default() -> Self { Self(None) } }
+impl<T: Copy + Eq> GemBeamEvent<T> {
+    fn pending(&self, id: T, ready: bool) -> bool {
+        ready && self.0 != Some(id)
+    }
+    fn observe(&mut self, id: T, spawned: Option<u64>) {
+        if spawned.is_some() { self.0 = Some(id); }
+    }
 }
 
 /// Первый достигнутый итог неизменен; успешная запись не повторяется.
@@ -10105,14 +10103,16 @@ impl App {
     fn present_phase(&mut self,batch:EventBatch) {
         for ((player,feedback),flags) in batch.hand.into_iter().zip(batch.slap_flags) {
             if player!=LOCAL_PLAYER {continue}
+            if let Some(kind) = cursor::gesture_for_feedback(feedback) {
+                self.reaction.play(kind);
+            }
             match feedback {
+                HandFeedback::Tagged | HandFeedback::Cast => {}
                 HandFeedback::Picked=>{self.tagging=false;self.static_scene.invalidate();self.scene=None;},
-                HandFeedback::UpdatedWorld|HandFeedback::Dropped{gold:false}=>{
+                HandFeedback::UpdatedWorld|HandFeedback::Dropped{..}=>{
                     self.static_scene.invalidate();self.scene=None;
                 },
-                HandFeedback::Dropped{gold:true}=>{self.reaction=Some((CursorKind::DropGold,Instant::now()));
-                    self.static_scene.invalidate();self.scene=None;},
-                HandFeedback::Slapped{effect}=>{self.reaction=Some((CursorKind::Slap,Instant::now()));
+                HandFeedback::Slapped{effect}=>{
                     if let Some((id,p,owner))=effect {self.effects.spawn_on_terrain_flags(id,p,i16::from(owner),false,flags);}
                 }
             }
@@ -10216,7 +10216,7 @@ impl App {
         self.anim_time += dt;
         // Пауза оригинала (`GameLoopManager.pause`): логика, руление и
         // анимационные системы стоят, рендер продолжает выводить меню.
-        let paused = self.hud_state.options_visible || self.end_game.is_some();
+        let paused = self.hud_state.options_visible;
         // R26: симуляция эффектов (тик 20 Гц внутри).
         let Some(session)=&mut self.session else {return};
         session.set_paused(paused);
@@ -10228,6 +10228,33 @@ impl App {
         self.snapshot=Some(Arc::clone(&view));
         self.creature_visuals=Arc::clone(&view.visuals);
         self.heart_visibility=view.heart;
+        // Порт `GameController.endGame`: раз в кадр проверяем итог игры.
+        // Результат сохраняется независимо от того, оставлен ли открыт
+        // экран итога: Esc/левый Ctrl возвращают управление на карте.
+        let game_result=view.first_result.or(Some((view.result,view.game_time)));
+        if let Some((result, game_time)) = game_result {
+            if matches!(result, GameResult::Won | GameResult::Lost) && self.result_publication.outcome.is_none() {
+                self.result_publication.observe(result, game_time);
+                self.end_game = Some(result);
+                if self.hud_state.options_visible { self.resume_from_pause_menu(); }
+                self.cancel_held_game_input();
+                if self.possession_view.is_some() || self.possession_flight.is_some() {
+                    // Release the first-person projection, not the world possession.
+                    self.camera.initialize();
+                    self.camera.set_look_at(self.possession_last_position);
+                    self.possession_flight = None;
+                    self.possession_target = None;
+                    self.possession_view = None;
+                    self.set_ceiling_visible(false);
+                }
+            }
+            if self.result_publication.outcome.is_some() && now >= self.next_result_retry {
+                self.next_result_retry = now + std::time::Duration::from_secs(1);
+                if let Err(error) = self.result_publication.flush() {
+                    log::warn!("передача итога уровня в меню: {error}");
+                }
+            }
+        }
         if let Some(meshes) = self.meshes.as_mut() {
             self.effects.update_with_mesh_clips(dt, |name| meshes.get_mut().effect_clip_frames(name));
         } else {
@@ -10236,7 +10263,7 @@ impl App {
         // `FullscreenMapState.update`: сброс флага одного кадра.
         self.fullscreen_map.frame_start();
 
-        if !paused && !self.fullscreen_map.is_open() {
+        if !paused && self.end_game.is_none() && !self.fullscreen_map.is_open() {
             self.camera.update(dt);
         }
         // A trigger controls the pose through its final frame, even when
@@ -10251,7 +10278,7 @@ impl App {
         // Вселение целиком заменяет камеру (`PossessionCameraState`), а
         // свип свипит сам (`Cinematic` отключает взаимодействие): пока
         // они активны, пользовательская камера молчит.
-        let possessing = self.update_possession(dt);
+        let possessing = self.end_game.is_none() && self.update_possession(dt);
         self.sync_possession_mouse(self.window.as_ref().is_some_and(Window::has_focus));
         if !possessing && self.input_scope().camera() {
             self.update_camera_input(dt);
@@ -10259,9 +10286,14 @@ impl App {
             self.update_edge_scroll(dt);
         }
         let gameplay_aspect = self.renderer.as_ref()
-            .filter(|_| !possessing && !scripted)
+            .filter(|_| !possessing && !scripted && self.end_game.is_none())
             .map(d3d9::Renderer::aspect);
         self.camera.constrain_map_view(gameplay_aspect);
+        if self.end_game == Some(GameResult::Won) {
+            if let Some(target) = view.gem_chase_target {
+                self.camera.chase_gem_reaper(target.feet, target.height, dt);
+            }
+        }
         // Слушатель следует за камерой (позиционные голоса — позже).
         Stamp::mark(&mut stamp, FramePhase::Prep);
         if let Some(audio) = &self.audio { audio.tick_throttle(); }
@@ -10305,6 +10337,25 @@ impl App {
             self.play_frame_steps(&view.visuals);
             self.update_narration();
         }
+        if !paused {
+            if let Some(target) = view.gem_chase_target.filter(|g| g.collected) {
+                let beam = self.gem_beam_event.pending(target.id, target.beams_ready);
+                if let Some((row, meshes)) = view.entities.creatures.iter()
+                    .find(|c| c.id == target.id && !c.hidden_body).zip(self.meshes.as_mut()) {
+                    if let Some((sparkle, beams)) = self.creature_views.gem_markers(row.id,
+                        row.creature_id, &self.kwd, meshes.get_mut(), beam) {
+                        let (sin,cos) = row.rotation.sin_cos();
+                        for (marker,effect) in [(sparkle,257),(beams,258)] {
+                            let Some([x,y,z]) = marker else {continue};
+                            let [a,b,c] = row.position;
+                            let spawned = self.effects.spawn(effect,
+                                [a+x*cos+z*sin,b+y,c-x*sin+z*cos],NEUTRAL_PLAYER_ID,false);
+                            if effect == 258 { self.gem_beam_event.observe(target.id, spawned); }
+                        }
+                    }
+                }
+            }
+        }
         Stamp::mark(&mut stamp,FramePhase::Sim);
         self.expire_system_messages();
         self.update_shot_trails();
@@ -10346,46 +10397,7 @@ impl App {
             }
         }
 
-        // Порт `GameController.endGame`: раз в кадр проверяем итог игры.
-        // Результат сохраняется независимо от того, оставлен ли открыт
-        // экран итога: Esc/левый Ctrl возвращают управление на карте.
-        let game_result=view.first_result.or(Some((view.result,view.game_time)));
-        if let Some((result, game_time)) = game_result {
-            if matches!(result, GameResult::Won | GameResult::Lost) && self.result_publication.outcome.is_none() {
-                self.result_publication.observe(result, game_time);
-                self.end_game = Some(result);
-                if let Some(session)=&self.session { session.set_paused(true); }
-            }
-            if self.result_publication.outcome.is_some() && now >= self.next_result_retry {
-                self.next_result_retry = now + std::time::Duration::from_secs(1);
-                if let Err(error) = self.result_publication.flush() {
-                    log::warn!("передача итога уровня в меню: {error}");
-                }
-            }
-        }
         Stamp::mark(&mut stamp, FramePhase::Events);
-        if let Some(result) = self.end_game {
-            if self.cursor_light_in_scene {
-                self.rebuild_scene();
-            }
-            // Пока открыт экран, рисуем последний кадр и затемнение.
-            if let Some(size) = self.window.as_ref().map(|window| window.inner_size()) {
-                let (width, height) = (size.width.max(1) as f32, size.height.max(1) as f32);
-                let mut commands = self.hud_commands().unwrap_or_default();
-                // EndGameState.setCinematicText(2901) uses the common Text.str.
-                let text = self.main_texts.get(2901).unwrap_or_default();
-                commands.extend(end_game_commands(result, text, width, height));
-                Stamp::mark(&mut stamp, FramePhase::Hud);
-                let present = self.render_frame(Some(commands), None, None, None, stamp.is_some());
-                Stamp::finish_draw(&mut stamp, present);
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
-            }
-            if let Some(profile) = &mut self.profile { profile.finish(stamp); }
-            return;
-        }
-
         if tiles_changed {
             self.static_scene.invalidate();
         }
@@ -10411,65 +10423,75 @@ impl App {
         }
 
         Stamp::mark(&mut stamp, FramePhase::Rebuild);
+        // Keep rebuilding the live world while the Reaper collects the gem.
+        if let Some(result) = self.end_game {
+            if let Some(window) = self.window.as_ref() {
+                window.set_cursor_visible(false);
+                let size = window.inner_size();
+                let (width, height) = (size.width.max(1) as f32, size.height.max(1) as f32);
+                // EndGameState.setCinematicText(2901) uses the common Text.str.
+                let text = self.main_texts.get(2901).unwrap_or_default();
+                let commands = end_game_commands(result, text, width, height);
+                Stamp::mark(&mut stamp, FramePhase::Hud);
+                let present = self.render_frame(Some(commands), None, None, None, stamp.is_some());
+                Stamp::finish_draw(&mut stamp, present);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            if let Some(profile) = &mut self.profile { profile.finish(stamp); }
+            return;
+        }
+
         // U17/R28: цвет рамки по валидности действия (BLUE/RED).
         let outline = self.tag_outline().map(|tiles| {
             SelectionOutline::new(tiles, self.selection_color(self.pointed_tile()))
         });
 
         // Порт `PlayerInteractionState.updateCursor` (638-677).
-        // Реакция руки (Slap/DropGold) проигрывается один раз и перекрывает
-        // базовый выбор.
-        let reaction = self.reaction.filter(|(kind, started)| {
-            let frames = cursor::spec(*kind).frames.max(1);
-            started.elapsed().as_secs_f32()
-                < frames as f32 * (cursor::DELAY_MS as f32 / 1000.0)
-        });
-        if reaction.is_none() {
-            self.reaction = None;
-        }
+        // Confirmed world actions play one gesture; all other poses use an idle loop.
+        let now = Instant::now();
+        let reaction = self.reaction.sample(now);
         let pointed = self.pointed_cursor_state();
         // `isOnGui` в Java тоже даёт POINTER (`updateCursor:657-658`).
         let cursor_on_gui = self.cursor_on_gui();
         let spell_mode = self.interaction_kind == InteractionKind::Spell;
-        let base_kind = cursor_kind(
-            self.hand_top().map(HandItemView::in_hand_cursor),
-            pointed,
-            self.tagging,
-            cursor_on_gui || spell_mode,
-        );
-        let kind = if self.hud_state.options_visible {
-            pause_cursor_kind(self.pause_control_under_pointer().is_some()
-                || self.pause_slider_drag.is_some())
-        } else if self.fullscreen_map.is_open() {
-            CursorKind::Idle
+        let base_kind = if spell_mode && !cursor_on_gui && !self.console.is_open() {
+            let spell = i16::try_from(self.interaction_item).ok()
+                .and_then(|id| ok_game::World::keeper_spell(&self.kwd, id));
+            cursor::aimed_spell_cursor(spell, self.input_feedback().is_some_and(|f| f.castable))
         } else {
-            reaction.map_or(base_kind, |(kind, _)| kind)
+            cursor_kind(self.hand_top().map(HandItemView::in_hand_cursor), pointed,
+                self.tagging, cursor_on_gui || self.console.is_open())
         };
-        let cursor_time = reaction.map_or(t, |(_, started)| started.elapsed().as_secs_f32());
+        let modal_kind = if self.hud_state.options_visible {
+            Some(pause_cursor_kind(self.pause_control_under_pointer().is_some()
+                || self.pause_slider_drag.is_some()))
+        } else if self.fullscreen_map.is_open() {
+            Some(CursorKind::Idle)
+        } else {
+            self.console.is_open().then_some(CursorKind::Pointer)
+        };
+        let kind = cursor::display_kind(modal_kind, reaction.map(|(gesture, _)| gesture), base_kind);
+        let cursor_time = self.reaction.displayed_elapsed(kind, now, reaction).as_secs_f32();
         // Автоскриншот без событий мыши: `pointer_position` ставит указатель
         // в центр окна (обычный запуск это не затрагивает).
         // Курсор скрыт при вселении (`setCursorVisible(false)` у Java) и
         // на свипе камеры (`Cinematic.onPlay`).
         let hide_cursor = self.possession_view.is_some()
-            || matches!(self.trigger_camera, Some(TriggerCameraAnim::Path { .. }));
+            || cinematic_blocks_hand(self.widescreen, self.trigger_camera.as_ref());
+        if !self.settings_use_cursors {
+            if let Some(window) = &self.window { window.set_cursor_visible(!hide_cursor); }
+        }
         let render_cursor_position = if hide_cursor {
             None
         } else {
             self.pointer_position().map(|p| [p.x, p.y])
         };
         // `Setting.USE_CURSORS`: свои курсоры DK2 из WAD; выключено —
-        // обычный указатель системы (рисуем только встроенный POINTER).
-        let cursor_kind = if self.settings_use_cursors {
-            kind
-        } else {
-            CursorKind::Pointer
-        };
-        // Образ курсора копируется: кеш курсоров заимствован из self, а
-        // render_frame берёт self мутабельно.
-        let cursor_image = self
-            .cursors
-            .load_with_fallback(cursor_kind)
-            .cloned();
+        // обычный указатель системы; второй PNG поверх него не рисуем.
+        let cursor_image = self.settings_use_cursors
+            .then(|| self.cursors.load_with_fallback(kind).cloned()).flatten();
         let cursor_draw = match (render_cursor_position, cursor_image.as_ref()) {
             (Some(position), Some(image)) => Some(CursorDraw {
                 screen: [position[0] as f32, position[1] as f32],
@@ -10518,7 +10540,9 @@ impl App {
         let (tool, spell, placement) = if let Some(window) = &self.window {
             let size = window.inner_size();
             let tool = self.cursor_icon_commands(size);
-            let spell = self.spell_icon_commands();
+            let spell = if render_cursor_position.is_some() && !self.console.is_open()
+                && (!self.settings_use_cursors || reaction.is_none())
+            { self.spell_icon_commands() } else { Vec::new() };
             let placement = render_cursor_position.map(|[x, y]| {
                 let anchor = [x as f32, y as f32];
                 let bounds = cursor_image.as_ref().map_or(
@@ -10682,8 +10706,8 @@ impl App {
             let deformer = self.deformer.as_ref();
             move |point: [f32; 3]| deformer.map_or(point, |deformer| deformer.deform(point))
         };
-        let render_cursor_position = if self.possession_view.is_some() || self.widescreen
-            || matches!(self.trigger_camera, Some(TriggerCameraAnim::Path { .. })) {
+        let render_cursor_position = if !self.settings_use_cursors || self.end_game.is_some()
+            || self.possession_view.is_some() || cinematic_blocks_hand(self.widescreen, self.trigger_camera.as_ref()) {
             None
         } else {
             self.pointer_position().map(|p| [p.x, p.y])
@@ -10693,7 +10717,7 @@ impl App {
         if scene.vertices.is_empty() {
             return Err("сцена уровня не содержит геометрии; проверьте файлы карты и Meshes.WAD".to_string());
         }
-        r.set_hud_enabled(self.hud_assets.is_none() && !self.widescreen);
+        r.set_hud_enabled(self.hud_assets.is_none() && !self.widescreen && self.end_game.is_none());
         r.tile_flash_bright = self.tile_flash_time >= FLASH_BLINK_TIME;
         if !r.scene_uploaded {
             r.upload_scene(scene)?;
@@ -11007,7 +11031,7 @@ pub fn run(
         tagging: false,
         pending_tagged: PendingTaggedTiles::default(),
         middle_drag: false,
-        reaction: None,
+        reaction: cursor::ReactionCursor::default(),
         hand_animation: None,
         start: Instant::now(),
         shot_taken: false,
@@ -11043,6 +11067,7 @@ pub fn run(
         },
         next_result_retry: Instant::now(),
         end_game: None,
+        gem_beam_event: GemBeamEvent::default(),
         game_sounds: GameSoundPlayer::default(),
         activity_sound: crate::activity_sound::ActivitySound::default(),
         trigger_camera: None,
@@ -11771,6 +11796,28 @@ mod tests {
         assert_eq!(HudFlashTarget::from_trigger(0, 246), None);
     }
 
+
+    #[test]
+    fn gem_beam_waits_for_real_marker_and_asset_then_emits_once() {
+        let id = 23;
+        let mut beam = GemBeamEvent::default();
+        assert!(!beam.pending(id, false));
+        assert!(beam.pending(id, true));
+        beam.observe(id, None); // frame/target/asset not ready
+        assert!(beam.pending(id, true));
+        beam.observe(id, Some(10));
+        assert!(!beam.pending(id, true));
+    }
+
+    #[test]
+    fn victory_bars_leave_scene_visible_even_without_localized_text() {
+        let bars = end_game_commands(GameResult::Won, "", 800.0, 600.0);
+        assert_eq!(bars.len(), 2);
+        assert_eq!([bars[0].rect, bars[1].rect], widescreen_bars(800.0,600.0));
+        let with_text = end_game_commands(GameResult::Lost, "Space", 800.0,600.0);
+        assert_eq!(with_text.len(), 3);
+        assert!(with_text[2].rect[1] >= bars[1].rect[1]);
+    }
 
     #[test]
     fn widescreen_bars_are_twelve_percent() {

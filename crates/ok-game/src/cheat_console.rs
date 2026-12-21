@@ -591,9 +591,7 @@ pub fn execute_cheat_amount(world: &mut World, kwd: &KwdFile, cheat: CheatType, 
         CheatType::RemoveFow => world.disable_fog_of_war(),
         CheatType::ResetFow => world.reset_fog_of_war(kwd),
         CheatType::WinLevel => {
-            if let Some(keeper) = world.keeper_mut(LOCAL_PLAYER) {
-                keeper.claim_result_with(true);
-            }
+            world.claim_level_result(kwd, LOCAL_PLAYER, true);
         }
         CheatType::UnlockRooms => {
             for (&id, room) in kwd.rooms.iter().flatten() {
@@ -617,9 +615,7 @@ pub fn execute_cheat_amount(world: &mut World, kwd: &KwdFile, cheat: CheatType, 
         }
         // `LOOSE_LEVEL`: поражение игрока (`endGame(playerId, false)`).
         CheatType::LooseLevel => {
-            if let Some(keeper) = world.keeper_mut(LOCAL_PLAYER) {
-                keeper.claim_result_with(false);
-            }
+            world.claim_level_result(kwd, LOCAL_PLAYER, false);
         }
         CheatType::Jackpot => {
             if !world.force_casino_jackpot(kwd, LOCAL_PLAYER) {

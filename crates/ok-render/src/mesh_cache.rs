@@ -328,6 +328,10 @@ impl MeshCache {
             .unwrap_or_default()
     }
 
+    pub(crate) fn control_point(&mut self, name: &str, frame: f32, id: u32) -> Option<[f32; 3]> {
+        kmf_control_point(&*self.animation_file(name)?, frame, id)
+    }
+
     fn animation_file(&mut self, name: &str) -> Option<Arc<KmfFile>> {
         let key = name.to_lowercase();
         if !self.anims.contains_key(&key) {
@@ -356,6 +360,40 @@ impl MeshCache {
     fn group_mesh(&mut self, name: &str, kmf: &KmfFile, frame: f32) -> Option<MeshData> {
         flatten_group(name, kmf, MeshSample::NativeFrame(frame), |part| self.animation_file(part))
     }
+}
+
+/// Native KMF controls reference geometry, not named child models. Animated
+/// controls address a sprite/vertex of the current pose, before material merging.
+fn kmf_control_point(file: &KmfFile, frame: f32, id: u32) -> Option<[f32; 3]> {
+    if let Some(m) = file.mesh.as_ref() {
+        let control = m.controls.iter().find(|c| c.unknown2 == id)?;
+        let [x, y, z] = *m.geoms.get(control.unknown1 as usize)?;
+        return Some([x, -z, y]);
+    }
+    let a = file.anim.as_ref()?;
+    if a.frames == 0 || !frame.is_finite() { return None }
+    let frame = frame.rem_euclid(a.frames as f32);
+    let base = frame.floor() as usize;
+    for c in a.controls.iter().filter(|c| c.unknown3 == id) {
+        let Some(sprite) = a.sprites.get(usize::from(c.unknown1)) else {continue};
+        if sprite.triangles.first().is_none_or(Vec::is_empty) {continue}
+        let v = sprite.vertices.get(usize::from(c.unknown2))?;
+        return anim_vertex_position(a, usize::from(v.itab_index), base,
+            (base & 0x7f) as f32 + frame.fract());
+    }
+    None
+}
+
+fn anim_vertex_position(anim:&KmfAnim, itab:usize, base:usize, local:f32) -> Option<[f32;3]> {
+    let geom = i32::try_from(*anim.itab.get(base >> 7)?.get(itab)?).ok()?
+        .checked_add(i32::from(*anim.offsets.get(itab)?.get(base)?))?;
+    let i = usize::try_from(geom).ok()?;
+    let g0 = anim.geometries.get(i).copied().flatten()?;
+    let g1 = anim.geometries.get(i + 1).copied().flatten().unwrap_or(g0);
+    let span = f32::from(g1.frame_base) - f32::from(g0.frame_base);
+    let f = if span > 0.0 {((local - f32::from(g0.frame_base)) / span).clamp(0.0,1.0)} else {0.0};
+    let p:[f32;3] = std::array::from_fn(|i| g0.geometry[i] + (g1.geometry[i]-g0.geometry[i])*f);
+    Some([p[0], -p[2], p[1]])
 }
 
 fn leaf_mesh(kmf: &KmfFile, frame: f32) -> Option<MeshData> {
@@ -545,7 +583,6 @@ fn anim_frame(kmf: &KmfFile, anim: &KmfAnim, frame: f32) -> Option<MeshData> {
     }
     let frame = frame.rem_euclid(anim.frames as f32);
     let base = frame.floor() as usize;
-    let chunk_index = base >> 7;
     // Локальный кадр внутри 128-кадрового чанка (дробный).
     let local_frame = (base & 0x7f) as f32 + (frame - base as f32);
     let mut groups: Vec<MeshGroup> = Vec::new();
@@ -564,57 +601,11 @@ fn anim_frame(kmf: &KmfFile, anim: &KmfAnim, frame: f32) -> Option<MeshData> {
         let mut uvs = Vec::with_capacity(sprite.vertices.len());
         let mut valid = true;
         for vertex in &sprite.vertices {
-            let itab_index = vertex.itab_index as usize;
-            let Some(chunk) = anim.itab.get(chunk_index) else {
+            let Some(position) = anim_vertex_position(anim, usize::from(vertex.itab_index), base, local_frame) else {
                 valid = false;
                 break;
             };
-            let Some(&geom_base) = chunk.get(itab_index) else {
-                valid = false;
-                break;
-            };
-            let Some(offsets) = anim.offsets.get(itab_index) else {
-                valid = false;
-                break;
-            };
-            let Some(&geom_offset) = offsets.get(base) else {
-                valid = false;
-                break;
-            };
-            // Java: `int geomIndex = geomBase + geomOffset` — offset знаковый
-            // (short); отрицательные значения допустимы.
-            let geom_index = geom_base as i32 + geom_offset as i32;
-            if geom_index < 0 {
-                valid = false;
-                break;
-            }
-            let geom_index = geom_index as usize;
-            let Some(geom0) = anim.geometries.get(geom_index).copied().flatten() else {
-                valid = false;
-                break;
-            };
-            // Для интерполяции в конце списка продублирован последний элемент;
-            // None — порт null-элемента Java (потребитель с null упал бы NPE).
-            let geom1 = anim
-                .geometries
-                .get(geom_index + 1)
-                .copied()
-                .flatten()
-                .unwrap_or(geom0);
-            let span = geom1.frame_base as f32 - geom0.frame_base as f32;
-            let factor = if span > 0.0 {
-                ((local_frame - geom0.frame_base as f32) / span).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let c0 = geom0.geometry;
-            let c1 = geom1.geometry;
-            let c = [
-                c0[0] + (c1[0] - c0[0]) * factor,
-                c0[1] + (c1[1] - c0[1]) * factor,
-                c0[2] + (c1[2] - c0[2]) * factor,
-            ];
-            positions.push([c[0], -c[2], c[1]]);
+            positions.push(position);
             let n = vertex.normal;
             normals.push([n[0], -n[2], n[1]]);
             uvs.push([
@@ -737,6 +728,39 @@ mod grop_tests {
             grops: parts.iter().map(|&(name, pos)| Grop { name: name.into(), pos }).collect(),
             ..KmfFile::default()
         }
+    }
+
+    #[test]
+    #[ignore = "requires original retail Meshes.WAD at DK2_MESHES_WAD"]
+    fn retail_reaper_beam_uses_a_real_moving_control_point() {
+        let path = std::path::PathBuf::from(std::env::var_os("DK2_MESHES_WAD").unwrap());
+        let mut cache = MeshCache::open(&path).unwrap();
+        assert_eq!(cache.animation_info("REA3_PickUpGem4").unwrap().frames, 600);
+        let at_start = cache.control_point("REA3_PickUpGem4", 0.0, 8000).unwrap();
+        let at_beam = cache.control_point("REA3_PickUpGem4", 390.0, 8000).unwrap();
+        assert!(at_beam.into_iter().all(f32::is_finite));
+        assert_ne!(at_start,at_beam);
+        assert!(cache.control_point("REA3_GemIntro", 0.0, 8000).is_none());
+    }
+
+    #[test]
+    fn native_gem_markers_use_the_actual_animated_vertex_or_static_point() {
+        use ok_assets::kmf::{AnimControl, AnimGeom, AnimSprite, AnimVertex, MeshControl};
+        let mut file = triangle();
+        file.mesh.as_mut().unwrap().controls.push(MeshControl {unknown1:0, unknown2:10001});
+        assert_eq!(kmf_control_point(&file, 5.0, 10001), Some([0.0,-2.0,1.0]));
+        assert_eq!(kmf_control_point(&file, 5.0, 8000), None);
+        let moving = KmfFile { anim: Some(KmfAnim {
+            frames: 4, itab: vec![vec![0]], offsets: vec![vec![0;4]],
+            geometries: vec![Some(AnimGeom {geometry:[0.0;3],frame_base:0}),
+                Some(AnimGeom {geometry:[3.0,6.0,9.0],frame_base:3})],
+            controls: vec![AnimControl {unknown1:0,unknown2:1,unknown3:8000}],
+            sprites: vec![AnimSprite {triangles:vec![vec![Triangle {indices:[0,1,2]}]],
+                vertices:vec![AnimVertex::default();3],..Default::default()}],
+            ..Default::default()
+        }), ..Default::default() };
+        assert_eq!(kmf_control_point(&moving,2.0,8000),Some([2.0,-6.0,4.0]));
+        assert_eq!(kmf_control_point(&moving,1.0,10001),None);
     }
 
     #[test]

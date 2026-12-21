@@ -275,6 +275,9 @@ impl World {
     /// его тайле. До 1000 — одна куча, до 3000 — две, иначе три; доли равные,
     /// остаток теряется (DKII.EXE 0x48F930).
     pub(super) fn drop_loot(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+        // An incapacitated carrier may release the level gem before the eventual
+        // death. Removing its marker makes subsequent death/cleanup idempotent.
+        self.drop_attached_portal_gem(kwd, id);
         let gold = self.creatures[id.0].gold;
         if gold <= 0 {
             return;

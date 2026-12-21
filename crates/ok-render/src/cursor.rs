@@ -128,6 +128,68 @@ pub enum CursorKind {
     SpellCast,
 }
 
+/// DK2 defines targeting and action artwork in addition to the ordinary
+/// pointer that the Java client uses when a spell is selected.
+pub(crate) fn aimed_spell_cursor(spell: Option<&ok_assets::kwd::catalog2::KeeperSpell>, castable: bool) -> CursorKind {
+    use ok_assets::kwd::catalog2::KeeperSpellTargetRule;
+    if spell.is_some_and(|s| s.parsed_target_rule() == Some(KeeperSpellTargetRule::Posession)) {
+        if castable { CursorKind::SpellPossess } else { CursorKind::NoSpellPossess }
+    } else {
+        CursorKind::HoldSpell
+    }
+}
+
+pub(crate) fn gesture_for_feedback(feedback: ok_game::player_hand_input::HandFeedback) -> Option<CursorKind> {
+    use ok_game::player_hand_input::HandFeedback;
+    Some(match feedback {
+        HandFeedback::Cast => CursorKind::SpellCast,
+        HandFeedback::Tagged => CursorKind::PickaxeTag,
+        HandFeedback::Dropped { gold: true } => CursorKind::DropGold,
+        HandFeedback::Dropped { gold: false } => CursorKind::DropThing,
+        HandFeedback::Slapped { .. } => CursorKind::Slap,
+        HandFeedback::Picked | HandFeedback::UpdatedWorld => return None,
+    })
+}
+
+/// A modal pointer is never a world action. Over the ordinary HUD, Java's
+/// updateCursor plays a pending reaction first, then reverts to its GUI pointer.
+pub(crate) fn display_kind(modal: Option<CursorKind>, reaction: Option<CursorKind>, base: CursorKind) -> CursorKind {
+    modal.or(reaction).unwrap_or(base)
+}
+
+/// The clock starts when drawing, not when the worker acknowledges an action:
+/// on a slow frame a short one-shot must not expire without being shown.
+#[derive(Default)]
+pub(crate) struct ReactionCursor {
+    active: Option<(CursorKind, Option<std::time::Instant>)>,
+    displayed: Option<(CursorKind, std::time::Instant)>,
+}
+
+impl ReactionCursor {
+    pub fn play(&mut self, kind: CursorKind) { self.active = Some((kind, None)); }
+
+    /// Native animated cursors start at their first frame when selected;
+    /// a new pose must not inherit the application's global animation phase.
+    pub fn displayed_elapsed(&mut self, kind: CursorKind, now: std::time::Instant,
+        reaction: Option<(CursorKind, std::time::Duration)>) -> std::time::Duration {
+        let (last, start) = self.displayed.get_or_insert((kind, now));
+        if *last != kind { *last = kind; *start = now; }
+        reaction.filter(|(active, _)| *active == kind)
+            .map_or_else(|| now.saturating_duration_since(*start), |(_, elapsed)| elapsed)
+    }
+
+    pub fn sample(&mut self, now: std::time::Instant) -> Option<(CursorKind, std::time::Duration)> {
+        let (kind, start) = self.active.as_mut()?;
+        let elapsed = now.saturating_duration_since(*start.get_or_insert(now));
+        if elapsed.as_millis() < u128::from(spec(*kind).frames) * u128::from(DELAY_MS) {
+            Some((*kind, elapsed))
+        } else {
+            self.active = None;
+            None
+        }
+    }
+}
+
 /// Описание курсора: имя PNG, hotspot и число кадров (`populateCursors`).
 #[derive(Debug, Clone, Copy)]
 pub struct CursorSpec {
@@ -501,6 +563,93 @@ mod tests {
         let price = Price::cost(i64::from(i32::MAX) + 10, 1).unwrap();
         assert_eq!(price.amount, i32::MAX);
         assert_eq!(price.kind, PriceKind::TooExpensive);
+    }
+
+    #[test]
+    fn keeper_hand_spell_poses_and_confirmed_gestures_cover_catalog() {
+        use ok_assets::kwd::catalog2::{KeeperSpell, KeeperSpellTargetRule};
+        use ok_game::player_hand_input::HandFeedback;
+        use CursorKind::*;
+        let fields = |rule: KeeperSpellTargetRule| KeeperSpell { target_rule: rule.value(), ..Default::default() };
+        let possess = fields(KeeperSpellTargetRule::Posession);
+        let lightning = fields(KeeperSpellTargetRule::All);
+        assert_eq!(aimed_spell_cursor(Some(&lightning), true), HoldSpell);
+        assert_eq!(aimed_spell_cursor(Some(&lightning), false), HoldSpell);
+        assert_eq!(aimed_spell_cursor(Some(&possess), true), SpellPossess);
+        assert_eq!(aimed_spell_cursor(Some(&possess), false), NoSpellPossess);
+        for (feedback, expected) in [
+            (HandFeedback::Cast, Some(SpellCast)),
+            (HandFeedback::Tagged, Some(PickaxeTag)),
+            (HandFeedback::Dropped { gold: false }, Some(DropThing)),
+            (HandFeedback::Dropped { gold: true }, Some(DropGold)),
+            (HandFeedback::Slapped { effect: None }, Some(Slap)),
+            (HandFeedback::Picked, None), (HandFeedback::UpdatedWorld, None),
+        ] {
+            assert_eq!(gesture_for_feedback(feedback), expected);
+        }
+    }
+
+    #[test]
+    fn keeper_hand_modal_and_normal_hud_gesture_priorities() {
+        use CursorKind::{Idle, Pointer, SpellCast};
+        assert_eq!(display_kind(None, Some(SpellCast), Pointer), SpellCast);
+        assert_eq!(display_kind(None, None, Pointer), Pointer);
+        for modal in [Idle, Pointer] {
+            assert_eq!(display_kind(Some(modal), Some(SpellCast), Pointer), modal);
+        }
+    }
+
+    #[test]
+    fn animated_aim_begins_at_frame_zero_on_each_pose_transition() {
+        use std::time::{Duration, Instant};
+        use CursorKind::{Idle, SpellPossess};
+        let mut cursor = ReactionCursor::default();
+        let now = Instant::now();
+        let later = now + Duration::from_millis(95);
+        assert_eq!(cursor.displayed_elapsed(Idle, now, None), Duration::ZERO);
+        let elapsed = cursor.displayed_elapsed(Idle, later, None);
+        assert_eq!(frame_index(spec(Idle).frames, elapsed.as_secs_f32()), 3);
+        assert_eq!(cursor.displayed_elapsed(SpellPossess, later, None), Duration::ZERO);
+        assert_eq!(cursor.displayed_elapsed(Idle, later, None), Duration::ZERO);
+    }
+
+    #[test]
+    fn keeper_hand_gesture_starts_at_frame_zero_then_finishes_once_or_restarts() {
+        use std::time::{Duration, Instant};
+        let at = Instant::now();
+        let mut reaction = ReactionCursor::default();
+        reaction.play(CursorKind::SpellCast);
+        let first_render = at + Duration::from_secs(1);
+        assert_eq!(reaction.sample(first_render), Some((CursorKind::SpellCast, Duration::ZERO)));
+        let frame = reaction.sample(first_render + Duration::from_millis(335)).unwrap();
+        assert_eq!(frame_index(spec(frame.0).frames, frame.1.as_secs_f32()), 11);
+        assert_eq!(reaction.sample(first_render + Duration::from_millis(360)), None);
+        assert_eq!(reaction.sample(first_render + Duration::from_secs(2)), None);
+        reaction.play(CursorKind::DropGold);
+        reaction.sample(first_render);
+        reaction.play(CursorKind::DropThing);
+        assert_eq!(reaction.sample(first_render + Duration::from_millis(120)), Some((CursorKind::DropThing, Duration::ZERO)));
+    }
+
+    /// Sprite.WAD source dimensions, measured from an original installation.
+    /// No copyrighted image bytes are required for this strip-layout check.
+    #[test]
+    fn keeper_hand_all_fourteen_original_strips_have_whole_frames_and_hotspots() {
+        use CursorKind::*;
+        let sheets = [
+            (Idle,82,2173),(Pointer,83,39),(SpellCast,87,1248),(SpellPossess,64,384),
+            (DropGold,87,1520),(DropThing,88,1442),(Slap,126,1485),(PickaxeTag,88,65),
+            (HoldPickaxe,84,86),(HoldPickaxeTagging,88,65),(HoldSpell,63,100),
+            (HoldGold,63,43),(HoldThing,74,70),(NoSpellPossess,64,64),
+        ];
+        assert_eq!(sheets.len(), CURSORS.len());
+        for (kind,w,h) in sheets {
+            let s = spec(kind);
+            assert_eq!(h % s.frames, 0, "{}", s.file);
+            let layout = FrameLayout::new(w,h,s.frames,s.hotspot_x,s.hotspot_y).unwrap();
+            assert!((0..layout.frame_width as i32).contains(&s.hotspot_x));
+            assert!((0..layout.frame_height as i32).contains(&s.hotspot_y));
+        }
     }
 
     #[test]

@@ -355,6 +355,11 @@ impl World {
         tpf: f32,
         rng: &mut JavaRandom,
     ) {
+        // FetchPortalGem has priority over all ordinary creature decisions (including
+        // starting an idle job in the same tick). Steering and fall physics still run.
+        if self.is_gem_fetcher(id) {
+            return;
+        }
         // CreatureController.processTick expires defensive effects after the health phase.
         self.creatures[id.0].expire_creature_ai_effects(time);
         let creature = &self.creatures[id.0];
@@ -433,7 +438,7 @@ impl World {
         // при любом обращении к партии): преемник назначается здесь,
         // а ведомые проверяют то же в `FOLLOW.update`.
         if creature.is_leader
-            && creature.hero_party_id != 0
+            && creature.party_id.is_some()
             && creature.is_incapacitated()
         {
             let _ = self.hero_party_leader(id);
@@ -462,7 +467,7 @@ impl World {
         // герой без партии задачу исполняет сам.
         let runs_hero_objective = {
             let creature = &self.creatures[id.0];
-            creature.hero_party_id == 0 || creature.is_leader
+            creature.party_id.is_none() || creature.is_leader
         };
         if runs_hero_objective
             && matches!(
@@ -741,14 +746,8 @@ impl World {
     /// партии стоящий ведомый с флагом вещи `FOLLOWER` получает задачу
     /// прежнего лидера (порядок и флаг хранит существо с момента спавна).
     pub(super) fn hero_party_leader(&mut self, id: WorldCreatureId) -> Option<WorldCreatureId> {
-        let party = self.creatures[id.0].hero_party_id;
-        if party == 0 {
-            return None;
-        }
-        let instance = self.creatures[id.0].party_id;
-        let same_party = |creature: &super::WorldCreature| {
-            creature.hero_party_id == party && creature.party_id == instance
-        };
+        let instance = self.creatures[id.0].party_id?;
+        let same_party = |creature: &super::WorldCreature| creature.party_id == Some(instance);
         let old = self.creatures.iter().position(|creature| {
             same_party(creature) && creature.is_leader && !creature.removed
         })?;
@@ -1041,7 +1040,7 @@ impl World {
         // `findStuffToDo`: ведомый член партии прежде всего идёт за
         // лидером (`FOLLOW`); лидер при этом должен стоять на ногах —
         // выбывший лидер сначала сменяется преемником.
-        if self.creatures[id.0].hero_party_id != 0 && !self.creatures[id.0].is_leader {
+        if self.creatures[id.0].party_id.is_some() && !self.creatures[id.0].is_leader {
             if let Some(leader) = self.party_follow_leader(id) {
                 self.creatures[id.0].follow_target = Some(leader);
                 self.change_state(kwd, id, def, AiState::Follow, time, rng);
@@ -1768,6 +1767,7 @@ mod tests {
         let mut world = World::new(&kwd, &[OWNER]).expect("world");
         for index in 0..world.creatures.len() {
             world.creatures[index].hero_party_id = 7;
+            world.creatures[index].party_id = Some(1);
             // Как у заспавненной партии: член 0 — лидер, остальные —
             // ведомые с флагом вещи FOLLOWER (см. spawn_hero_party_at).
             world.creatures[index].hero_party_member_index = index as u8;

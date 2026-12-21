@@ -553,6 +553,25 @@ impl PlayerCamera {
         self.fov().to_degrees()
     }
 
+    /// ReaperChaseCamera: retain the viewing axis and ease toward the chest.
+    /// Translating the current eye toward the framed eye is equivalent to
+    /// Java's separate interpolation of the chest-plane intersection and height.
+    pub(crate) fn chase_gem_reaper(&mut self, feet: [f32; 3], height: f32, dt: f32) {
+        let half_visible = (self.fov() * 0.5).tan() * 0.75;
+        if !height.is_finite() || height <= 0.0 || !dt.is_finite() || dt <= 0.0
+            || !half_visible.is_finite() || half_visible <= 0.0
+            || feet.iter().chain(self.dir.iter()).any(|v| !v.is_finite()) {
+            return;
+        }
+        let chase = (2.0 * dt).min(1.0);
+        let distance = height / half_visible;
+        let chest = [feet[0], feet[1] + 0.5 * height, feet[2]];
+        for (i, coordinate) in chest.into_iter().enumerate() {
+            let framed = coordinate - distance * self.dir[i];
+            self.eye[i] += chase * (framed - self.eye[i]);
+        }
+    }
+
     /// Keep the entire *interactive keeper view* over the map, not just the
     /// focus point that Java's move() clips. Re-evaluate after input, including
     /// map jumps, zoom, roll, camera-mode blends and viewport changes. None
@@ -960,6 +979,25 @@ mod tests {
                 | camera_flag::DISABLE_PITCH
                 | camera_flag::DISABLE_LENS,
         }
+    }
+
+    #[test]
+    fn gem_chase_tracks_world_height_and_is_independent_of_zoom_and_map_edges() {
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0, 61.0]);
+        let feet = [12.0, 3.0, 44.0];
+        let (start, axis) = (cam.eye, cam.dir);
+        cam.chase_gem_reaper(feet, 2.0, 0.25);
+        let middle = cam.eye;
+        cam.chase_gem_reaper(feet, 2.0, 1.0);
+        let distance = 2.0 / (0.75 * (cam.fov() * 0.5).tan());
+        for i in 0..3 {
+            assert!((middle[i] - 0.5*(start[i]+cam.eye[i])).abs() < 1e-4);
+            assert!((cam.eye[i]+axis[i]*distance-[12.0,4.0,44.0][i]).abs() < 1e-4);
+        }
+        assert_eq!(axis, cam.dir);
+        let before = cam.eye;
+        cam.chase_gem_reaper(feet, f32::NAN, 1.0);
+        assert_eq!(before, cam.eye);
     }
 
     #[test]

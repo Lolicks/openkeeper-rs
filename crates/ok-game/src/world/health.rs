@@ -682,6 +682,7 @@ impl World {
     /// вызывает `exit` текущего состояния. `removeLair` — из
     /// `DeathSystem.processAddedEntities` → `removePossession`.
     pub(super) fn process_death(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+        self.drop_attached_portal_gem(kwd, id);
         // Считаем смерть один раз, без повторного зачёта при удалении трупа.
         if let Some(victim) = self.creatures.get(id.0).filter(|c| !c.removed && c.health.is_some()) {
             *self.battle_losses.entry(victim.owner_id).or_default() += 1;

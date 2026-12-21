@@ -42,6 +42,7 @@ pub use events::{
 };
 mod graveyard;
 mod defeat;
+mod portal_gem;
 pub use defeat::KeeperDefeated;
 mod result;
 pub use result::GameResult;
@@ -784,7 +785,7 @@ pub fn get_tile_random(p: (i32, i32), bound: i32) -> i32 {
 }
 
 /// Порт `ObjectsController.loadObject`: высота зависит от objectId.
-fn object_position_y(object_id: u8) -> f32 {
+pub(crate) fn object_position_y(object_id: u8) -> f32 {
     match object_id {
         OBJECT_HEART_ID | OBJECT_BIG_STEPS_ID | OBJECT_ARCHES_ID | OBJECT_TEMPLE_HAND_ID => UNDERFLOOR_HEIGHT,
         _ => FLOOR_HEIGHT,
@@ -1074,6 +1075,8 @@ pub struct World {
     /// В `WorldCreature` такого поля нет (см. `creatures.rs`), поэтому
     /// состояние живёт в мире — отклонение, видимое координатору.
     pub(crate) portal_gem_creatures: HashSet<WorldCreatureId>,
+    /// First winner's in-world ritual, retained while the end screen watches.
+    portal_gem_fetch: Option<portal_gem::GemFetch>,
     pub(crate) battle_losses: BTreeMap<u8, i32>,
     pub(crate) battle_kills: BTreeMap<u8, i32>,
     creature_attackers: HashMap<WorldCreatureId, u8>,
@@ -1347,6 +1350,7 @@ impl World {
             on_dungeon_breach: None,
             on_enemy_breach: None,
             portal_gem_creatures: HashSet::new(),
+            portal_gem_fetch: None,
             battle_losses: BTreeMap::new(),
             battle_kills: BTreeMap::new(),
             creature_attackers: HashMap::new(),
