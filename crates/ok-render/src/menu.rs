@@ -123,10 +123,10 @@ const AMBIENT_BED_2: u32 = 0x2EB;
 /// а после его выхода меню просто показывает дебрифинг / `start`, не
 /// закрывая и не пересоздавая окно.
 #[cfg(windows)]
-pub fn run(dk2_root: PathBuf) -> Result<(), String> {
+pub fn run(dk2_root: PathBuf, skip_intro: bool) -> Result<(), String> {
     let assets = MenuAssets::load(&dk2_root)
         .map_err(|error| format!("Не удалось загрузить ресурсы меню DK2: {error}"))?;
-    let mut app = MenuApp::new(dk2_root, assets)
+    let mut app = MenuApp::new(dk2_root, assets, skip_intro)
         .ok_or("Не удалось прочитать разметку главного меню.")?;
     let event_loop = EventLoop::new()
         .map_err(|error| format!("Не удалось запустить обработчик окна меню: {error}"))?;
@@ -771,8 +771,28 @@ impl FrontendMotion {
     }
 }
 
+/// Main.onLoadComplete only uses "nomovies" to bypass the initial
+/// logo/intro sequence. Mission and Extras cutscenes never consult it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuStartup {
+    Intro,
+    Main,
+    Capture,
+}
+
+fn menu_startup(skip_intro: bool, capture: bool) -> MenuStartup {
+    if capture {
+        MenuStartup::Capture
+    } else if skip_intro {
+        MenuStartup::Main
+    } else {
+        MenuStartup::Intro
+    }
+}
+
 #[cfg(windows)]
 struct MenuApp {
+    skip_intro: bool,
     choices: Vec<CampaignLevel>,
     choice: usize,
     debrief_won: bool,
@@ -879,7 +899,7 @@ struct PendingGame {
 #[cfg(windows)]
 impl MenuApp {
     /// Собрать меню: разметка, ассеты и прогресс. `None` — ошибка разметки.
-    fn new(dk2_root: PathBuf, assets: MenuAssets) -> Option<MenuApp> {
+    fn new(dk2_root: PathBuf, assets: MenuAssets, skip_intro: bool) -> Option<MenuApp> {
         let mut doc = match UiDocument::parse(MAIN_MENU_XML) {
             Ok(doc) => doc,
             Err(error) => {
@@ -970,6 +990,7 @@ impl MenuApp {
             cutscene_frame_size: None,
             cutscene_queue: Vec::new(),
             frontend_motion: None,
+            skip_intro,
             lobby: None,
             lobby_selection: 0,
             map_selection: 0,
@@ -2812,11 +2833,10 @@ impl ApplicationHandler for MenuApp {
                 self.init_audio();
                 // Старт меню: фон фронтенда включает `FrontEndSounds.start`.
                 self.start_ambient();
-                // Порт `playIntro`: ролики идут до появления экрана start.
-                if self.capture.is_none() {
-                    self.start_intro();
-                } else {
-                    match std::env::var("OPENKEEPER_MENU_PAGE").as_deref() {
+                match menu_startup(self.skip_intro, self.capture.is_some()) {
+                    MenuStartup::Intro => self.start_intro(),
+                    MenuStartup::Main => self.show_screen("start"),
+                    MenuStartup::Capture => match std::env::var("OPENKEEPER_MENU_PAGE").as_deref() {
                         Ok("graphics") => self.show_screen(OPTIONS_GRAPHICS),
                         Ok("sound") => self.show_screen(OPTIONS_SOUND),
                         Ok("skirmish") => self.start_skirmish(),
@@ -2828,7 +2848,7 @@ impl ApplicationHandler for MenuApp {
                             self.show_debriefing(false);
                         }
                         _ => self.show_screen("start"),
-                    }
+                    },
                 }
             }
             Err(error) => {
@@ -4359,6 +4379,15 @@ fn highlight(commands: &mut [DrawCommand], label: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nomovies_changes_only_the_initial_menu_transition() {
+        assert_eq!(menu_startup(false, false), MenuStartup::Intro);
+        assert_eq!(menu_startup(true, false), MenuStartup::Main);
+        // The established automation override must keep its own destination.
+        assert_eq!(menu_startup(false, true), MenuStartup::Capture);
+        assert_eq!(menu_startup(true, true), MenuStartup::Capture);
+    }
+
     #[test]
     fn computer_player_setting_defaults_on_and_reads_profile_override() {
         let mut profile = super::CampaignProgress::new("unused.properties");

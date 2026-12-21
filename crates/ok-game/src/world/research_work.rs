@@ -1193,11 +1193,12 @@ impl World {
             return;
         }
         let creature = &self.creatures[id.0];
-        if creature.hero_objective_kind == objective::SEND_TO_ACTION_POINT
-            && (creature.waypoint_destination.is_some() || creature.waypoint_step.is_some())
+        if creature.hero_march.is_some()
+            || (creature.hero_objective_kind == objective::SEND_TO_ACTION_POINT
+                && (creature.waypoint_destination.is_some() || creature.waypoint_step.is_some()))
         {
-            // The tick_hero_objective path runs the waypoint task. It is
-            // distinct from research, including its invalid-task transition.
+            // tick_hero_objective maintains scripted navigation, distinct
+            // from the ordinary job dispatcher. Combat above can pre-empt it.
             return;
         }
         if let Some(work) = self.creatures[id.0].eat_work {

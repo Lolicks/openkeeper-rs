@@ -37,36 +37,93 @@ fn launch_defaults_to_menu_but_explicit_report_does_not() {
     assert!(!starts_menu(Some("report")));
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LaunchArgs {
+    dk2: Option<PathBuf>,
+    rest: Vec<String>,
+    skip_intro: bool,
+}
+
+fn parse_launch_args(args: &[String]) -> Result<LaunchArgs, &'static str> {
+    let mut parsed = LaunchArgs::default();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--dk2" {
+            parsed.dk2 = Some(PathBuf::from(args.next().ok_or("--dk2 требует путь")?));
+        } else if arg.eq_ignore_ascii_case("-nomovies") {
+            // Java lowercases flags. This one only skips startup logos,
+            // not campaign cutscenes or explicitly selected movies.
+            parsed.skip_intro = true;
+        } else {
+            parsed.rest.push(arg.clone());
+        }
+    }
+    Ok(parsed)
+}
+
+#[cfg(test)]
+mod launch_args_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<LaunchArgs, &'static str> {
+        parse_launch_args(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn nomovies_preserves_the_default_windows_menu_route() {
+        let default = parse(&[]).unwrap();
+        assert_eq!(default, LaunchArgs::default());
+        assert!(starts_menu(default.rest.first().map(String::as_str)));
+
+        for flag in ["-nomovies", "-NoMovies"] {
+            let parsed = parse(&[flag]).unwrap();
+            assert!(parsed.skip_intro);
+            assert!(starts_menu(parsed.rest.first().map(String::as_str)));
+            assert_eq!(parsed.dk2, None);
+        }
+    }
+
+    #[test]
+    fn nomovies_is_a_launch_option_not_a_subcommand_or_the_dk2_path() {
+        for args in [
+            ["-nomovies", "menu", "--dk2", "C:/Dungeon Keeper 2"],
+            ["--dk2", "C:/Dungeon Keeper 2", "menu", "-nomovies"],
+        ] {
+            let parsed = parse(&args).unwrap();
+            assert_eq!(parsed, LaunchArgs {
+                dk2: Some("C:/Dungeon Keeper 2".into()),
+                rest: vec!["menu".into()],
+                skip_intro: true,
+            });
+        }
+        let path_literal = parse(&["--dk2", "-nomovies"]).unwrap();
+        assert!(!path_literal.skip_intro);
+        assert_eq!(path_literal.dk2, Some("-nomovies".into()));
+
+        let diagnostic = parse(&["-nomovies", "report"]).unwrap();
+        assert!(!starts_menu(diagnostic.rest.first().map(String::as_str)));
+        assert_eq!(parse(&["-nomovies", "--dk2"]), Err("--dk2 требует путь"));
+    }
+}
+
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args: Vec<String> = env::args().skip(1).collect();
-
-    // Разбор общих флагов
-    let mut dk2: Option<PathBuf> = None;
-    let mut rest: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--dk2" => match args.get(i + 1) {
-                Some(p) => {
-                    dk2 = Some(PathBuf::from(p));
-                    i += 1;
-                }
-                None => {
-                    eprintln!("--dk2 требует путь");
-                    return usage();
-                }
-            },
-            other => rest.push(other.to_string()),
+    let LaunchArgs { dk2, rest, skip_intro } = match parse_launch_args(&args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("{error}");
+            return usage();
         }
-        i += 1;
-    }
+    };
+    #[cfg(not(windows))]
+    let _ = skip_intro; // no startup movies in the CLI-only build
 
     let verb = rest.first().map(String::as_str);
     #[cfg(windows)]
     if starts_menu(verb) {
         return match setup::menu_install(dk2.as_deref()) {
-            Ok(Some(config)) => match ok_render::menu::run(config.dk2_path) {
+            Ok(Some(config)) => match ok_render::menu::run(config.dk2_path, skip_intro) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     ok_render::show_error(&error);
@@ -317,7 +374,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Использование:\n  openkeeper-rs [--dk2 <путь>] [команда]\n\nКоманды:\n  (без команды)      главное меню на Windows\n  report             отчёт по EngineTextures.WAD из установки DK2\n  list <wad>         список содержимого архива\n  extract <wad> <имя> <файл>\n  extract-all <wad> <папка>\n  sdt <файл.sdt>     список записей SDT-архива\n  bankmap <*.map>    список архивов *BANK.map\n  sfxmap <*.map>     дерево *SFX.map\n  loadingscreen <файл.444>\n  sf <файл.sf2>      дерево чанков SoundFont 2\n  research <уровень.kwd> [<x> <y> <очки>...]\n  research-replay <уровень.kwd> <игрок> <секунды> <seed>\n  navigation <уровень.kwd> <игрок> <x1> <y1> <x2> <y2> [...]\n  menu               главное меню (D3D9, оригинальные ассеты DK2)"
+        "Использование:\n  openkeeper-rs [--dk2 <путь>] [-nomovies] [команда]\n  -nomovies          пропустить только вступительные ролики\n\nКоманды:\n  (без команды)      главное меню на Windows\n  report             отчёт по EngineTextures.WAD из установки DK2\n  list <wad>         список содержимого архива\n  extract <wad> <имя> <файл>\n  extract-all <wad> <папка>\n  sdt <файл.sdt>     список записей SDT-архива\n  bankmap <*.map>    список архивов *BANK.map\n  sfxmap <*.map>     дерево *SFX.map\n  loadingscreen <файл.444>\n  sf <файл.sf2>      дерево чанков SoundFont 2\n  research <уровень.kwd> [<x> <y> <очки>...]\n  research-replay <уровень.kwd> <игрок> <секунды> <seed>\n  navigation <уровень.kwd> <игрок> <x1> <y1> <x2> <y2> [...]\n  menu               главное меню (D3D9, оригинальные ассеты DK2)"
     );
     ExitCode::FAILURE
 }

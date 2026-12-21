@@ -947,6 +947,7 @@ impl World {
             let hero = &mut self.creatures[id.0];
             let waiting_or_assigned = matches!(hero.hero_objective_kind,
                 ok_assets::kwd::things::objective::WAIT | ok_assets::kwd::things::objective::SEND_TO_ACTION_POINT)
+                || hero.hero_march.is_some()
                 || hero.navigation().is_some()
                 || hero.attack_target.is_some()
                 || hero.heart_attack_target.is_some();

@@ -1928,14 +1928,20 @@ impl World {
         }
     }
 
-    /// Порт `ObjectsController.addLooseGold(x, y, gold, maxGold)` (Java
-    /// `RoomGoldControl.destroy`, `GameWorldController.returnSaleRevenue`):
-    /// создать НОВЫЕ кучи по `max_gold` каждая, без слияния с уже лежащими
-    /// на тайле. В Java у кучи есть `Gold(gold, maxGold)`; здесь
-    /// `WorldObject.loose_gold` хранит только сумму, поэтому сумма режется
-    /// на отдельные объекты мира по `max_gold`. При `max_gold <= 0`
-    /// создаётся одна куча со всей суммой.
+    /// Keep legacy splitting for gold released from room storage; sale
+    /// revenue uses `spawn_distinct_gold_pile` once per overflow instead.
     pub(super) fn add_loose_gold_pile_new(&mut self, tile: (u16, u16), amount: i32, max_gold: i32) {
+        let mut left = amount;
+        while left > 0 {
+            let pile = if max_gold > 0 { left.min(max_gold) } else { left };
+            left -= pile;
+            self.spawn_distinct_gold_pile(tile, pile, None);
+        }
+    }
+
+    /// Java ObjectsController.addLooseGold creates one new neutral object;
+    /// the maxGold field is metadata, not a clamp on its initial gold.
+    pub(super) fn spawn_distinct_gold_pile(&mut self, tile: (u16, u16), amount: i32, max_gold: Option<i32>) {
         if amount <= 0 {
             return;
         }
@@ -1943,26 +1949,21 @@ impl World {
             let jitter = crate::map_data::fast_math_next_random_float() - 0.5;
             f32::from(value) + jitter * TILE_WIDTH
         };
-        let mut left = amount;
-        while left > 0 {
-            let pile = if max_gold > 0 { left.min(max_gold) } else { left };
-            left -= pile;
-            self.push_object(WorldObject {
-                object_id: OBJECT_GOLD_ID,
-                owner_id: NEUTRAL_PLAYER_ID,
-                position: [offset(tile.0), FLOOR_HEIGHT, offset(tile.1)],
-                rotation: 0.0,
-                additional_mesh: None,
-                library_item: None,
-                loose_gold: Some(pile),
-                loose_gold_max: None,
-                health: self.hand_catalog.gold_health,
-                damage: 0,
-                regeneration: self.hand_catalog.gold_regeneration,
-                regeneration_time: None,
-                decay: None,
-            });
-        }
+        self.push_object(WorldObject {
+            object_id: OBJECT_GOLD_ID,
+            owner_id: NEUTRAL_PLAYER_ID,
+            position: [offset(tile.0), FLOOR_HEIGHT, offset(tile.1)],
+            rotation: 0.0,
+            additional_mesh: None,
+            library_item: None,
+            loose_gold: Some(amount),
+            loose_gold_max: max_gold,
+            health: self.hand_catalog.gold_health,
+            damage: 0,
+            regeneration: self.hand_catalog.gold_regeneration,
+            regeneration_time: None,
+            decay: None,
+        });
     }
 
     /// Положить предмет из руки на валидный тайл. Владелец — локальный игрок.

@@ -882,6 +882,7 @@ pub struct WorldCreature {
     pub(crate) waypoint_destination: Option<(u8, Point)>,
     /// Следующий шаг WORK: смена точки либо движение к выбранному пятну.
     pub(crate) waypoint_step: Option<super::hero_parties::WaypointStep>,
+    pub(crate) hero_march: Option<super::hero_parties::HeroMarch>,
     pub(crate) gold_theft: Option<super::hero_parties::HeroGoldTheft>,
     /// Компонент `PlayerObjective` (`CreatureTriggerControl.java:217-230`,
     /// действие `MAKE_OBJECTIVE`): объектив игрока на это существо —
@@ -1272,6 +1273,9 @@ impl WorldCreature {
         {
             self.gold_theft = None;
         }
+        if (kind != self.hero_objective_kind || player != self.hero_objective_player_id) && self.hero_march.take().is_some() {
+            self.stop_navigation();
+        }
         self.hero_objective_player_id = player;
         let on_route = self.hero_objective_kind == objective::SEND_TO_ACTION_POINT;
         if point != 0 {
@@ -1296,6 +1300,9 @@ impl WorldCreature {
     /// PartyController copies the objective kind and AP, not the old
     /// leader's target player or the state of his active task.
     pub(super) fn inherit_party_objective(&mut self, kind: u8, ap: i32) {
+        if self.hero_march.take().is_some() {
+            self.stop_navigation();
+        }
         self.hero_objective_kind = kind;
         self.hero_objective_action_point_id = ap;
         self.hero_objective_target = if kind == objective::SEND_TO_ACTION_POINT {
@@ -1501,6 +1508,7 @@ impl WorldCreature {
             self.waypoint_destination = None;
             self.waypoint_step = None;
         }
+        self.hero_march = None;
         self.research_work = None;
         self.train_work = None;
         self.manufacture_work = None;
@@ -1983,6 +1991,7 @@ impl World {
                 hero_objective_player_id: 0,
                 waypoint_destination: None,
                 waypoint_step: None,
+                hero_march: None,
                 gold_theft: None,
                 player_objective: None,
                 return_to_hero_lair,
@@ -3751,6 +3760,7 @@ impl World {
             hero_objective_player_id: 0,
             waypoint_destination: None,
             waypoint_step: None,
+            hero_march: None,
             gold_theft: None,
             player_objective: None,
             return_to_hero_lair: false,

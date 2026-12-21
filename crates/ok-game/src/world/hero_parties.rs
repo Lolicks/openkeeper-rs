@@ -62,6 +62,14 @@ pub(crate) enum WaypointStep {
     Next { id: i32 },
 }
 
+/// The script's navigation task is not a combat target. WORK may still
+/// yield to the ordinary sensing, threat and combat state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeroMarch {
+    Prey { id: WorldCreatureId, arrived: bool },
+    Heart(WorldObjectId),
+}
+
 /// Сторонние соседи, к которым `millAbout` ведёт существо на точке
 /// (`SendToActionPoint.SIDE_NEIGHBOURS`): порядок берётся с случайного
 /// старта, проходимые проверяются по кругу.
@@ -666,92 +674,80 @@ impl World {
             .is_some_and(|def| def.tile_construction == TileConstruction::FiveByFiveRotated)
     }
 
-    /// `KILL_CREATURES` (`KillCreatures.java`, назначение —
-    /// `TaskManager.java:1165-1168`): герой преследует ближайшего
-    /// достижимого живого существа игрока-цели (`hero_objective_target`;
-    /// список Java собирает `TaskManager.getCreatures(targetPlayerId)`).
-    /// Этот такт только выбирает цель — бой ведёт `fight_update` через
-    /// `attack_target` + `AiState::Fight`; новая добыча выбирается, когда
-    /// прежняя мертва/недееспособна/ушла.
-    ///
-    /// Только пустой список существ хранителя разрешает цель Сердца.
-    /// Если существа есть, но все недоступны или недееспособны, задачи нет.
-    /// Порядок кандидатов —
-    /// по тайловому расстоянию (`Point.distance` от тайла героя, L23).
+    /// KillCreatures creates a GO_TO_LOCATION task for the closest reachable
+    /// living prey. The prey can be invisible (or otherwise invalid for
+    /// combat): the script only walks towards its current position.
     fn hero_kill_creatures(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
-        let (owner, target_raw, position, current) = {
-            let creature = &self.creatures[id.0];
-            (
-                creature.owner_id,
-                creature.hero_objective_target,
-                creature.pose.position,
-                creature.attack_target,
-            )
-        };
-        let Some(target) = u8::try_from(target_raw).ok().filter(|&target| target != owner) else {
-            // Игрока-цели нет: преследовать некого.
-            let creature = &mut self.creatures[id.0];
-            creature.attack_target = None;
-            creature.stop_navigation();
-            creature.hero_objective_kind = objective::WAIT;
+        let Some((_, target)) = self.hero_enemy_player(id) else {
+            self.clear_hero_march(id);
             return;
         };
-
-        // Цель ещё годна — не вмешиваемся: состояние боя (FIGHT/FLEE/
-        // BACK_OFF/MELEE_ATTACK) ведёт боевой автомат.
-        if current.is_some_and(|prey| self.is_kill_prey(id, prey, target)) {
-            return;
+        if let Some(HeroMarch::Prey { id: prey, arrived: false }) = self.creatures[id.0].hero_march {
+            if self.is_kill_prey(id, prey, target) {
+                self.advance_hero_pursuit(kwd, id, prey, time);
+                return;
+            }
         }
-
-        // PlayerCreatureSystem tracks CreatureComponent + Health + Owner.
-        // Keep incapacitated living creatures in this census; findPrey filters
-        // them only after KillCreatures.create checks whether the list is empty.
+        // A living but unavailable creature is still in PlayerCreatureSystem's
+        // census. Only an empty census uses the heart fallback.
         if !self.creatures.iter().any(|c| c.owner_id == target && !c.removed && c.health.is_some()) {
             self.hero_attack_player_heart(kwd, id, time);
             return;
         }
-
-        let mut candidates: Vec<WorldCreatureId> = self
-            .creatures
-            .iter()
-            .enumerate()
-            .filter_map(|(index, _)| {
-                let candidate = WorldCreatureId(index);
-                (candidate != id && self.is_kill_prey(id, candidate, target)).then_some(candidate)
+        let Some(hero_tile) = position_tile(self.creatures[id.0].pose.position) else {
+            self.clear_hero_march(id);
+            return;
+        };
+        let prey = {
+            let agent = self.hero_party_objective_agent(kwd, &self.creatures[id.0]);
+            let pathfinder = PathFinder::new(self, kwd, agent);
+            let mut candidates = self.creatures().filter_map(|(prey, candidate)| {
+                self.is_kill_prey(id, prey, target).then_some(())?;
+                let tile = position_tile(candidate.pose.position)?;
+                Some((tile_distance2(hero_tile, tile), prey, tile))
+            }).collect::<Vec<_>>();
+            candidates.sort_by_key(|&(distance, _, _)| distance);
+            candidates.into_iter().find_map(|(_, prey, tile)| {
+                pathfinder.is_reachable(hero_tile, tile).then_some(prey)
             })
-            .collect();
-        // L23: `findPrey` сортирует по `Point.distance` от координат
-        // героя (тайлы), не по float-позициям.
-        if let Some(hero_tile) = position_tile(position) {
-            candidates.sort_by_key(|&candidate| {
-                position_tile(self.creatures[candidate.0].pose.position)
-                    .map_or(i64::MAX, |tile| tile_distance2(hero_tile, tile))
-            });
-        }
-
-        // `KillCreatures.findPrey`: ближайшая добыча, до которой есть путь.
-        let prey = position_tile(position).and_then(|hero_tile| {
-            let creature = &self.creatures[id.0];
-            let pathfinder = PathFinder::new(self, kwd, self.hero_party_objective_agent(kwd, creature));
-            candidates.iter().copied().find(|&candidate| {
-                position_tile(self.creatures[candidate.0].pose.position)
-                    .is_some_and(|tile| pathfinder.is_reachable(hero_tile, tile))
-            })
-        });
-
-        match prey {
-            Some(prey) => {
-                let creature = &mut self.creatures[id.0];
-                creature.attack_target = Some(prey);
-                creature.heart_attack_target = None;
-                // Прямую установку поля, как в боевой паре `battles.rs`:
-                // `change_state` здесь недоступен (нет def/rng).
-                creature.ai_state = Some(AiState::Fight);
+        };
+        if let Some(prey) = prey {
+            // Arrival invalidates the previous Java task; if the next task
+            // needs a different route, the previous steering is replaced.
+            if !matches!(self.creatures[id.0].hero_march, Some(HeroMarch::Prey { id, .. }) if id == prey) {
+                self.clear_hero_march(id);
             }
-            None => {
-                let creature = &mut self.creatures[id.0];
-                creature.attack_target = None;
-                creature.heart_attack_target = None;
+            self.creatures[id.0].hero_march = Some(HeroMarch::Prey { id: prey, arrived: false });
+            self.advance_hero_pursuit(kwd, id, prey, time);
+        } else {
+            self.clear_hero_march(id);
+        }
+    }
+
+    fn advance_hero_pursuit(&mut self, kwd: &KwdFile, hero: WorldCreatureId, prey: WorldCreatureId, time: f64) {
+        let Some(tile) = position_tile(self.creatures[prey.0].pose.position) else {
+            self.clear_hero_march(hero);
+            return;
+        };
+        let creature = &mut self.creatures[hero.0];
+        creature.ai_state = Some(AiState::Work);
+        if !at_walk_end_or_stopped(creature, creature.pose.position) {
+            return;
+        }
+        if distance_squared(creature.pose.position, tile_center(tile)) < ARRIVAL_DISTANCE2 {
+            // KillCreatures.executeTask just invalidates the completed visit.
+            creature.hero_march = Some(HeroMarch::Prey { id: prey, arrived: true });
+        } else if creature.navigation().is_none() {
+            self.hero_go_to_tile(kwd, hero, tile, None, time);
+        }
+    }
+
+    fn clear_hero_march(&mut self, id: WorldCreatureId) {
+        let creature = &mut self.creatures[id.0];
+        if creature.hero_march.take().is_some() {
+            creature.stop_navigation();
+            if creature.ai_state == Some(AiState::Work) {
+                creature.ai_state = Some(AiState::Idle);
             }
         }
     }
@@ -832,85 +828,67 @@ impl World {
         })
     }
 
-    /// `KILL_PLAYER` (`KillPlayer.java`, назначение —
-    /// `TaskManager.java:1157-1163`): герой идёт на Сердце игрока-цели.
-    /// Выбор цели и путь — `hero_attack_player_heart` (общий с запасным
-    /// ходом `KILL_CREATURES`); бой ведёт `fight_update` через
-    /// `heart_attack_target` + `AiState::Fight`.
+    /// KillPlayer plans a way into the target keeper's heart room. Java
+    /// executeTask does nothing; being ordered there doesn't grant a combat
+    /// target. Ordinary sensing may interrupt WORK and choose the heart or
+    /// any legal threat encountered on the way.
     fn hero_kill_player(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
         self.hero_attack_player_heart(kwd, id, time);
     }
 
-    /// Цель «убить игрока»: Сердце игрока-цели и путь к нему.
-    ///
-    /// Назначение в Java гейтится только тем, что хранитель-цель есть,
-    /// не разрушен и Сердце существует (`KillPlayer.isTargetPresent` /
-    /// `isHeartToAttack`): мирности (`Peaceful`) и боевого стиля здесь
-    /// гейтов нет (H3 — прежние Rust-гейты удалены; союзы и прочее
-    /// пересматривает `getAttackTarget` боевого автомата).
-    ///
-    /// Кандидаты пути — тайлы комнаты Сердца (`KillPlayer.getTarget`:
-    /// ближайший по `Point.distance` тайл комнаты сердца), не
-    /// центр±1: ближайший достижимый тайл комнаты выбирает Сердце
-    /// целью боя. Планирование — `creature_agent`: у героя-рабочего и
-    /// у партии с доступными рабочими агент туннелирующий
-    /// (`can_tunnel`, `KillPlayer.getNavigable`), достижимость тогда
-    /// включает туннельные стоимости копаемых тайлов.
-    ///
-    /// Доступность через породу используется только для планирования.
-    /// Для продвижения до препятствия и копания нужны разные задачи.
     fn hero_attack_player_heart(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
         let Some((_, target)) = self.hero_enemy_player(id) else {
+            self.clear_hero_march(id);
             return;
         };
-        // `isTargetPresent`: хранитель есть и не разрушен.
         if !self.keeper(target).is_some_and(|keeper| !keeper.is_destroyed()) {
-            let creature = &mut self.creatures[id.0];
-            creature.attack_target = None;
-            creature.heart_attack_target = None;
+            self.clear_hero_march(id);
             return;
         }
-        let (current, position) = {
-            let creature = &self.creatures[id.0];
-            (creature.heart_attack_target, creature.pose.position)
-        };
-        // Выбранное Сердце ещё живо — не вмешиваемся: состояние боя
-        // ведёт боевой автомат.
-        if current.is_some_and(|heart| self.hero_heart_target(target, heart)) {
-            return;
-        }
-
-        let Some(hero_tile) = position_tile(position) else {
+        let Some(hero_tile) = position_tile(self.creatures[id.0].pose.position) else {
+            self.clear_hero_march(id);
             return;
         };
-        // Живые Сердца игрока-цели по тайловому расстоянию (L23).
-        let mut hearts: Vec<(WorldObjectId, Point)> = Vec::new();
-        for (heart, object) in self.objects() {
-            if self.hero_heart_target(target, heart) {
-                if let Some(tile) = position_tile([object.position[0], object.position[2]]) {
-                    hearts.push((heart, tile));
-                }
+        let current = self.creatures[id.0].hero_march.and_then(|order| match order {
+            HeroMarch::Heart(heart) if self.hero_heart_target(target, heart) => {
+                let object = self.object(heart)?;
+                Some((heart, position_tile([object.position[0], object.position[2]])?))
             }
-        }
-        if hearts.is_empty() {
-            // Сердца нет (`getDungeonHeartLocation() == null`): задачи нет.
-            let creature = &mut self.creatures[id.0];
-            creature.attack_target = None;
-            creature.heart_attack_target = None;
+            _ => None,
+        });
+        let selected = current.or_else(|| {
+            self.objects().filter_map(|(heart, object)| {
+                self.hero_heart_target(target, heart).then_some(())?;
+                Some((heart, position_tile([object.position[0], object.position[2]])?))
+            }).min_by_key(|&(_, tile)| tile_distance2(hero_tile, tile))
+        });
+        let Some((heart, heart_tile)) = selected else {
+            self.clear_hero_march(id);
+            return;
+        };
+        if current.is_none() {
+            self.clear_hero_march(id);
+        } else if self.creatures[id.0].navigation().is_some() {
+            // The assigned GoTo/ObjectiveDig task owns the walk until it
+            // stops. Re-evaluate the way from the new position on arrival.
             return;
         }
-        hearts.sort_by_key(|&(_, tile)| tile_distance2(hero_tile, tile));
-
-        let (heart, heart_tile) = hearts[0];
         let Some(goal) = self.hero_heart_room_tiles(target, heart_tile)
-            .into_iter().min_by_key(|&tile| tile_distance2(hero_tile, tile)) else { return };
-        if self.hero_route_needs_work(kwd, id, hero_tile, goal, time) {
+            .into_iter().min_by_key(|&tile| tile_distance2(hero_tile, tile)) else {
+            self.clear_hero_march(id);
             return;
-        }
+        };
+        let route_has_digging = self.hero_route_needs_work(kwd, id, hero_tile, goal, time);
+        let Some(route_has_digging) = route_has_digging else {
+            self.clear_hero_march(id);
+            return;
+        };
         let creature = &mut self.creatures[id.0];
-        creature.attack_target = None;
-        creature.heart_attack_target = Some(heart);
-        creature.ai_state = Some(AiState::Fight);
+        creature.hero_march = Some(HeroMarch::Heart(heart));
+        creature.ai_state = Some(AiState::Work);
+        if !route_has_digging {
+            self.hero_go_to_tile(kwd, id, goal, None, time);
+        }
     }
 
     /// Тайлы комнаты Сердца: комната тайла Сердца, иначе все комнаты
@@ -942,13 +920,13 @@ impl World {
     /// KillPlayer.createSubTasks. Перепланирование после каждого пролома
     /// учитывает изменения карты и потерю рабочего отрядом.
     fn hero_route_needs_work(&mut self, kwd: &KwdFile, id: WorldCreatureId,
-        start: Point, goal: Point, time: f64) -> bool {
+        start: Point, goal: Point, time: f64) -> Option<bool> {
         let leader = &self.creatures[id.0];
         let party = leader.party_id;
         let agent = self.creature_agent(kwd, leader);
         let Some(path) = PathFinder::new(self, kwd, agent).find_path(start, goal) else {
             // Нет пути даже для туннельщика. Задача будет проверена позже.
-            return true;
+            return None;
         };
         let obstacle = path.points.windows(2).find(|step| {
             self.tile(step[1].0, step[1].1).and_then(|tile| self.terrain(kwd, tile))
@@ -961,19 +939,19 @@ impl World {
                 if next == Some((work.side, work.tile)) && !c.is_incapacitated()
                     && !c.hand_carried() && c.possessed_movement.is_none()
                 {
-                    return true;
+                    return Some(true);
                 }
                 c.dig_work = None;
                 c.stop_navigation();
             }
         }
-        let Some(step) = obstacle else { return false };
+        let Some(step) = obstacle else { return Some(false) };
         let (side, tile) = (step[0], step[1]);
         if start != side {
             if self.creatures[id.0].navigation().is_none() {
                 self.hero_go_to_tile(kwd, id, side, Some(tile), time);
             }
-            return true;
+            return Some(true);
         }
         // ObjectiveDigTileTask.executeTask выполняется только рабочими.
         let worker = self.creatures().filter_map(|(member, c)| {
@@ -999,7 +977,7 @@ impl World {
                 c.ai_state = Some(AiState::Work);
             }
         }
-        true
+        Some(true)
     }
 }
 
@@ -1275,15 +1253,15 @@ mod tests {
         for y in 0..HEIGHT {
             world.tile_mut(3, y).unwrap().set_terrain_id(7);
         }
-        assert!(world.hero_route_needs_work(&kwd, leader, (2, 1), (5, 1), 0.0));
+        assert_eq!(world.hero_route_needs_work(&kwd, leader, (2, 1), (5, 1), 0.0), Some(true));
         assert!(world.creatures[worker.0].dig_work.is_none());
         world.creatures[worker.0].pose.position = [1.0, 1.0];
-        assert!(world.hero_route_needs_work(&kwd, leader, (2, 1), (5, 1), 0.1));
+        assert_eq!(world.hero_route_needs_work(&kwd, leader, (2, 1), (5, 1), 0.1), Some(true));
         assert!(world.creatures[leader.0].dig_work.is_none());
         let work = world.creatures[worker.0].dig_work.unwrap();
         assert_eq!((work.side, work.tile), ((2, 1), (3, 1)));
         world.tile_mut(3, 1).unwrap().set_terrain_id(1);
-        assert!(!world.hero_route_needs_work(&kwd, leader, (2, 1), (5, 1), 1.0));
+        assert_eq!(world.hero_route_needs_work(&kwd, leader, (2, 1), (5, 1), 1.0), Some(false));
         assert!(world.creatures[worker.0].dig_work.is_none());
     }
 
@@ -1669,10 +1647,91 @@ mod tests {
         assert_eq!(creature.gold, 0);
     }
 
-    /// `KILL_CREATURES`: герой выбирает ближайшее существо игрока-цели
-    /// целью боя (`attack_target` + `Fight`), при смерти добычи —
-    /// следующую; добычи (и Сердца) нет — вид задачи сохраняется,
-    /// цели сняты (`KillCreatures.findPrey` + запасной ход к Сердцу).
+    #[test]
+    fn scripted_pursuit_walks_to_invisible_prey_without_locking_combat() {
+        use crate::level_simulation::LevelSimulation;
+        use std::time::Duration;
+
+        let (mut kwd, _) = kill_fixture(false);
+        let def = kwd.creatures.as_mut().unwrap().get_mut(&1).unwrap();
+        def.fight_style = 1;
+        def.attributes.distance_can_see = 8.0;
+        def.attributes.distance_can_hear = 8.0;
+        // The real maps include a controller for the Good faction; the
+        // test needs that player's hostility check when the prey is revealed.
+        let mut world = World::new(&kwd, &[GOOD_PLAYER_ID as u8, TARGET_PLAYER]).unwrap();
+        let id = world.spawn_hero_party(&kwd, party_thing(&kwd))[0];
+        let prey = world.spawn_creature(&kwd, 2, TARGET_PLAYER, [7.0, 1.0], 1, SpawnKind::Place).unwrap();
+        world.creatures[prey.0].invisible = Some(60.0);
+        // Keep the fixture's prey in place without making it incapacitated.
+        world.creatures[prey.0].ai_state = Some(AiState::Stunned);
+        let mut simulation = LevelSimulation::local_session(&world, 42, TARGET_PLAYER);
+        simulation.advance_to(&mut world, &kwd, Duration::from_secs(2), |_, _| {});
+        let hero = world.creature(id).unwrap();
+        assert!(hero.pose.position[0] > 2.5, "scripted order must move hero: {:?}", hero.pose.position);
+        assert_eq!(hero.ai_state(), Some(AiState::Work));
+        assert_eq!(hero.attack_target(), None, "invisibility still prevents ordinary combat");
+        assert_eq!(hero.navigation().unwrap().target, (7, 1));
+
+        // Once the moving prey is reached the task is reassigned; a vanished
+        // or repositioned target must not wedge the hero in FIGHT.
+        world.creatures[prey.0].pose.position = [8.0, 4.0];
+        simulation.advance_to(&mut world, &kwd, Duration::from_secs(8), |_, _| {});
+        let hero = world.creature(id).unwrap();
+        assert!(hero.pose.position[1] > 2.5, "reroute to prey's current tile: {:?}", hero.pose.position);
+        assert!(hero.attack_target().is_none());
+
+        // Once revealed nearby, the prey is an ordinary combat target.
+        // WORK exits and releases the walk order; the script itself had
+        // no authority to bypass the invisibility filter.
+        world.creatures[prey.0].invisible = None;
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(8100), |_, _| {});
+        let hero = world.creature(id).unwrap();
+        assert_eq!(hero.attack_target(), Some(prey));
+        assert!(!matches!(hero.ai_state(), Some(AiState::Work | AiState::Idle)));
+        assert!(hero.hero_march.is_none());
+    }
+
+    #[test]
+    fn scripted_heart_order_walks_a_peaceful_nonfighter_to_the_heart_room() {
+        use crate::level_simulation::LevelSimulation;
+        use std::time::Duration;
+
+        let (kwd, mut world) = kill_fixture(false);
+        let mut party = party_thing(&kwd).clone();
+        party.hero_party_members[0].objective = objective::KILL_PLAYER;
+        party.hero_party_members[0].base.flags = thing_creature_flag::LEADER;
+        let id = world.spawn_hero_party(&kwd, &party)[0];
+        world.rooms.push(crate::world::RoomInstance {
+            room_id: HEART_ROOM_ID,
+            terrain_id: 0,
+            has_thing: false, direction: None, initial_health: 100,
+            coordinates: vec![(6, 1), (7, 1), (7, 2)],
+            owner_id: TARGET_PLAYER, health: 100, max_health: 100,
+            destroyed: false, wall_sections: Vec::new(),
+        });
+        let heart = world.push_object(crate::world::WorldObject {
+            object_id: OBJECT_HEART_ID, owner_id: TARGET_PLAYER,
+            position: [7.0, crate::world::FLOOR_HEIGHT, 1.0], rotation: 0.0,
+            additional_mesh: None, library_item: None,
+            loose_gold: None, loose_gold_max: None,
+            health: Some(crate::movement::Health { current: 100, maximum: 100 }),
+            damage: 0, regeneration: 0, regeneration_time: None, decay: None,
+        });
+        let mut simulation = LevelSimulation::local_session(&world, 42, TARGET_PLAYER);
+        simulation.advance_to(&mut world, &kwd, Duration::from_secs(2), |_, _| {});
+        let hero = world.creature(id).unwrap();
+        assert!(hero.pose.position[0] > 2.5, "heart order must move hero: {:?}", hero.pose.position);
+        assert_eq!(hero.ai_state(), Some(AiState::Work));
+        assert_eq!(hero.heart_attack_target(), None);
+        assert_eq!(hero.navigation().unwrap().target, (6, 1));
+        simulation.advance_to(&mut world, &kwd, Duration::from_secs(6), |_, _| {});
+        assert!(world.creature(id).unwrap().pose.position[0] > 5.0);
+        assert_eq!(world.object(heart).unwrap().health.unwrap().current, 100);
+    }
+
+    /// KillCreatures follows one reachable prey at a time, then tries the
+    /// next or keeps the authored objective with no assigned task.
     #[test]
     fn kill_creatures_acquires_nearest_then_reacquires_then_clears() {
         let (kwd, mut world) = kill_fixture(true);
@@ -1689,8 +1748,8 @@ mod tests {
 
         world.hero_objective_update(&kwd, id, 0.0);
         let creature = world.creature(id).expect("hero");
-        assert_eq!(creature.attack_target(), Some(near));
-        assert_eq!(creature.ai_state(), Some(AiState::Fight));
+        assert_eq!(creature.hero_march, Some(HeroMarch::Prey { id: near, arrived: false }));
+        assert_eq!(creature.ai_state(), Some(AiState::Work));
         assert_eq!(
             creature.hero_objective_kind(),
             objective::KILL_CREATURES,
@@ -1701,8 +1760,8 @@ mod tests {
         world.creatures[near.0].health = None;
         world.hero_objective_update(&kwd, id, 0.1);
         let creature = world.creature(id).expect("hero");
-        assert_eq!(creature.attack_target(), Some(far));
-        assert_eq!(creature.ai_state(), Some(AiState::Fight));
+        assert_eq!(creature.hero_march, Some(HeroMarch::Prey { id: far, arrived: false }));
+        assert_eq!(creature.ai_state(), Some(AiState::Work));
 
         // Существ цели не осталось, Сердца в фикстуре нет — запасной
         // ход пуст: цели сняты, вид задачи сохраняется для повтора.
@@ -1734,10 +1793,8 @@ mod tests {
         assert_eq!(creature.heart_attack_target(), None);
     }
 
-    /// `KILL_CREATURES` → Сердце (H5): добычи нет, живое Сердце
-    /// игрока-цели в достижимой комнате — герой берёт его целью боя
-    /// (`heart_attack_target` + `Fight`), вид задачи остаётся
-    /// `KILL_CREATURES`.
+    /// KillCreatures uses the heart's room as the work destination only
+    /// when the owner's live-creature census is empty.
     #[test]
     fn kill_creatures_without_prey_falls_back_to_enemy_heart() {
         let (kwd, mut world) = kill_fixture(false);
@@ -1796,9 +1853,9 @@ mod tests {
         world.remove_creature(&kwd, prey);
         world.hero_objective_update(&kwd, id, 0.1);
         let creature = world.creature(id).expect("hero");
-        assert_eq!(creature.heart_attack_target(), Some(heart));
+        assert_eq!(creature.hero_march, Some(HeroMarch::Heart(heart)));
         assert_eq!(creature.attack_target(), None);
-        assert_eq!(creature.ai_state(), Some(AiState::Fight));
+        assert_eq!(creature.ai_state(), Some(AiState::Work));
         assert_eq!(
             creature.hero_objective_kind(),
             objective::KILL_CREATURES,
@@ -1833,7 +1890,7 @@ mod tests {
         world.creatures[ids[1].0].condition = CreatureCondition::Unconscious;
         world.begin_navigation_tick();
         world.hero_objective_update(&kwd, ids[0], 0.1);
-        assert_eq!(world.creature(ids[0]).unwrap().attack_target(), Some(prey));
+        assert_eq!(world.creature(ids[0]).unwrap().hero_march, Some(HeroMarch::Prey { id: prey, arrived: false }));
     }
 
     /// Существо игрока-цели (вид 2) для фикстур ниже.
@@ -2224,12 +2281,8 @@ mod tests {
         assert_eq!(world.prison_prisoner_count(room_index), 1);
     }
 
-    /// `KILL_PLAYER`: герой берёт Сердце игрока-цели целью боя
-    /// (`heart_attack_target` + `Fight`, бой ведёт боевой автомат);
-    /// Сердце погибло — цель снята, вид задачи сохраняется
-    /// (`KillPlayer.isTargetPresent` ложно — задачи нет).
-    /// Гейтов мирности/боевого стиля нет (H3): герой здесь мирный
-    /// (`peaceful`), у вида боевой стиль 0 — Сердце всё равно берётся.
+    /// KILL_PLAYER can assign travel even to a peaceful hero. Destroying
+    /// the heart releases the travel task, not the authored objective.
     #[test]
     fn kill_player_targets_enemy_heart_then_clears_when_destroyed() {
         let (kwd, mut world) = room_objective_fixture(
@@ -2283,9 +2336,9 @@ mod tests {
 
         world.hero_objective_update(&kwd, id, 0.0);
         let creature = world.creature(id).expect("hero");
-        assert_eq!(creature.heart_attack_target(), Some(heart));
+        assert_eq!(creature.hero_march, Some(HeroMarch::Heart(heart)));
         assert_eq!(creature.attack_target(), None);
-        assert_eq!(creature.ai_state(), Some(AiState::Fight));
+        assert_eq!(creature.ai_state(), Some(AiState::Work));
         assert_eq!(
             creature.hero_objective_kind(),
             objective::KILL_PLAYER,
@@ -2684,11 +2737,11 @@ mod tests {
 
         let creature = world.creature(id).expect("hero");
         assert_eq!(
-            creature.heart_attack_target(),
-            Some(heart),
-            "Сердце берётся целью по достижимому тайлу его комнаты"
+            creature.hero_march,
+            Some(HeroMarch::Heart(heart)),
+            "Сердце задаёт путь по достижимому тайлу комнаты"
         );
-        assert_eq!(creature.ai_state(), Some(AiState::Fight));
+        assert_eq!(creature.ai_state(), Some(AiState::Work));
     }
 
     /// H7: лидер недееспособен — первый стоящий ведомый получает его

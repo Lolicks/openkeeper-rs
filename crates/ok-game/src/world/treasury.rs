@@ -713,15 +713,10 @@ impl World {
                 self.research.set_room_owned(owner, room_id, false);
             }
         }
-        // `returnSaleRevenue`: на каждый проданный тайл — в Сокровищницы,
-        // остаток — новыми кучами по `MAX_GOLD_PILE_OUTSIDE_TREASURY` на
-        // этом же тайле.
-        let max_pile = misc_value(kwd, MiscType::MaxGoldPileOutsideTreasury) as i32;
-        for &(tile, value) in &sale.money_to_return_by_point {
-            let left = self.add_gold(kwd, player_id, None, value);
-            if left > 0 {
-                self.add_loose_gold_pile_new(tile, left, max_pile);
-            }
+        // Keep authored sale order: an early tile can fill the remaining
+        // Treasury capacity, changing the next tile's overflow amount.
+        for (tile, value) in sale.money_to_return_by_point {
+            self.return_sale_revenue(kwd, tile, player_id, value);
         }
         sale.sold_tiles
     }
@@ -896,7 +891,7 @@ impl World {
         let max_pile = misc_value(kwd, MiscType::MaxGoldPileOutsideTreasury) as i32;
         let left = self.add_gold(kwd, player_id, None, value);
         if left > 0 {
-            self.add_loose_gold_pile_new(tile, left, max_pile);
+            self.spawn_distinct_gold_pile(tile, left, Some(max_pile));
         }
     }
 
@@ -1390,6 +1385,40 @@ mod tests {
         assert_eq!(world.tile(3, 2).unwrap().owner_id, PLAYER);
         // Повторная продажа уже разрушенной комнаты невозможна.
         assert_eq!(world.sell_tiles(&kwd, &tiles, PLAYER), Vec::new());
+    }
+
+    #[test]
+    fn room_sale_overflow_is_one_distinct_pile_per_tile_above_nominal_size() {
+        let layout = |x, y| match (x, y) {
+            (2 | 3 | 5, 2) => (TREASURY, PLAYER),
+            _ => (FLOOR, PLAYER),
+        };
+        let mut def = treasury_def(TREASURY, 1);
+        def.cost = 1_000;
+        let (kwd, mut world) = build_world(7, 5, layout, vec![def], vec![player(PLAYER, 0)], &[
+            (MiscType::MaxGoldPerTreasuryTile, 100.0),
+            (MiscType::MaxGoldPileOutsideTreasury, 100.0),
+            (MiscType::RoomSellValuePercentageOfCost, 50.0),
+        ]);
+        // There's room for the first 50 of the 500 gold returned for the
+        // first tile. The pre-existing loose pile is not part of the sale.
+        assert_eq!(world.add_gold(&kwd, PLAYER, Some((5, 2)), 50), 0);
+        let old = spawn_gold(&mut world, 2, 2, 60);
+        assert_eq!(world.sell_tiles(&kwd, &[(2, 2), (3, 2)], PLAYER), [(2, 2), (3, 2)]);
+
+        assert_eq!(world.keeper(PLAYER).unwrap().gold(), 100);
+        assert_eq!(world.object(old).unwrap().loose_gold, Some(60));
+        let refunded: Vec<_> = world.objects().filter_map(|(id, object)| {
+            if id == old { return None; }
+            Some((crate::movement::position_tile([object.position[0], object.position[2]])?,
+                object.loose_gold?, object.loose_gold_max, object.owner_id))
+        }).collect();
+        assert_eq!(refunded, [
+            ((2, 2), 450, Some(100), NEUTRAL),
+            ((3, 2), 500, Some(100), NEUTRAL),
+        ]);
+        let loose: i32 = world.objects().filter_map(|(_, object)| object.loose_gold).sum();
+        assert_eq!(world.keeper(PLAYER).unwrap().gold() + loose, 50 + 60 + 1_000);
     }
 
     /// M7: выручка — `(int)(cost * (pct / 100))` в плавающей арифметике:
