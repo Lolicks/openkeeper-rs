@@ -738,24 +738,72 @@ impl World {
         self.store_workshop_crate(kwd, room_index, object_id, order.kind, order.type_id);
     }
 
-    /// `RoomCrateControl.getAvailableCoordinates`: свободный тайл штабеля
-    /// ближайшей к предмету Мастерской — точка доставки задачи
-    /// `CarryObjectToStorageTask`. Java берёт случайный доступный тайл
-    /// (`getRandomItem`); в порте — первый, как в `store_workshop_crate`.
-    pub(super) fn free_crate_spot(&self, kwd: &KwdFile, room_index: u32) -> Option<Point> {
+    /// RoomCrateControl.getAvailableCoordinates excludes furniture and full
+    /// stacks even while the room has capacity elsewhere.
+    pub(super) fn free_crate_spots(&self, kwd: &KwdFile, room_index: u32) -> Vec<Point> {
         if self.workshop_crate_count(room_index) >= self.crate_capacity(kwd, room_index) {
-            return None;
+            return Vec::new();
         }
-        let room = self.rooms.get(room_index as usize)?;
+        let Some(room) = self.rooms.get(room_index as usize) else {
+            return Vec::new();
+        };
         let (floor, _) = self.room_furniture_tiles(kwd, room);
         let floor_set: std::collections::HashSet<Point> = floor.into_iter().collect();
-        room
-            .coordinates
-            .iter()
-            .copied()
-            .find(|tile| {
-                !floor_set.contains(tile) && room_accessible(self, kwd, None, *tile, room_index)
-            })
+        let mut stacks = BTreeMap::<Point, i32>::new();
+        if let Some(storage) = self.workshops.get(&room_index) {
+            for krate in &storage.crates {
+                if let Some(point) = self.object(krate.object)
+                    .and_then(|object| position_tile([object.position[0], object.position[2]]))
+                {
+                    *stacks.entry(point).or_default() += 1;
+                }
+            }
+        }
+        room.coordinates.iter().copied().filter(|tile| {
+            !floor_set.contains(tile)
+                && stacks.get(tile).copied().unwrap_or(0) < CRATES_PER_STACK
+                && room_accessible(self, kwd, None, *tile, room_index)
+        }).collect()
+    }
+
+    /// All active capacity-critical tasks in Java's per-room roomTasks,
+    /// including bench assignments as well as incoming crate deliveries.
+    pub(super) fn filter_crate_delivery_spots(
+        &self, kwd: &KwdFile, room: u32, worker: WorldCreatureId, spots: Vec<Point>,
+    ) -> Vec<Point> {
+        use super::dig_work::{HaulPhase, HaulWork};
+        if spots.is_empty() {
+            return spots;
+        }
+        let busy: Vec<_> = self.creatures().filter(|(id, _)| *id != worker).flat_map(|(_, creature)| {
+            let delivery = match creature.haul_work {
+                Some(HaulWork::FetchObject { storage: Some((index, spot)), phase: HaulPhase::Deliver, .. })
+                    if index == room => Some(spot),
+                _ => None,
+            };
+            let bench = creature.manufacture_work.filter(|work| work.room_index == room).map(|work| work.bench_tile);
+            [delivery, bench].into_iter().flatten()
+        }).collect();
+        if busy.is_empty() {
+            return spots;
+        }
+        let unreserved: Vec<_> = spots.iter().copied().filter(|point| !busy.contains(point)).collect();
+        if !unreserved.is_empty() || self.workshop_crate_count(room)
+            .saturating_add(busy.len() as i32) >= self.crate_capacity(kwd, room) {
+            unreserved
+        } else {
+            spots
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn crate_delivery_spots(&self, kwd: &KwdFile, room: u32, worker: WorldCreatureId) -> Vec<Point> {
+        self.filter_crate_delivery_spots(kwd, room, worker, self.free_crate_spots(kwd, room))
+    }
+
+    #[cfg(test)]
+    pub(super) fn free_crate_spot(&self, kwd: &KwdFile, room_index: u32) -> Option<Point> {
+        self.free_crate_spots(kwd, room_index).into_iter().next()
     }
 
     /// `RoomCrateControl.addItem(crate, null)` из `Manufacture.executeTask`:

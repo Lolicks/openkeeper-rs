@@ -1641,7 +1641,7 @@ impl World {
                 self.haul_capture_update(kwd, id, target, spot, phase, time, rng)
             }
             HaulWork::FetchObject { object, storage, phase } => {
-                self.haul_fetch_object_update(kwd, id, object, storage, phase, time)
+                self.haul_fetch_object_update(kwd, id, object, storage, phase, time, rng)
             }
             HaulWork::Rescue { target, spot, phase } => {
                 self.haul_rescue_update(kwd, id, target, spot, phase, time, rng)
@@ -1850,6 +1850,7 @@ impl World {
     /// `FetchObjectTask.executeTask` (`creaturePicksUp`) и
     /// `CarryObjectToStorageTask.executeTask` (`Room*Control.addItem`):
     /// подобрать предмет и положить его в хранилище своей комнаты.
+    #[allow(clippy::too_many_arguments)]
     fn haul_fetch_object_update(
         &mut self,
         kwd: &KwdFile,
@@ -1858,6 +1859,7 @@ impl World {
         storage: Option<(u32, Point)>,
         phase: HaulPhase,
         time: f64,
+        rng: &mut JavaRandom,
     ) -> bool {
         let Some(definition) = self.object(object).cloned() else {
             return true;
@@ -1879,7 +1881,7 @@ impl World {
                     // `CarryObjectToStorageTask.isValid`: у комнаты есть
                     // свободное место на тайле под предмет.
                     let Some((room_index, spot)) =
-                        self.storage_spot_for(kwd, &definition, id)
+                        self.storage_spot_for(kwd, &definition, id, rng)
                     else {
                         return true;
                     };
@@ -1918,6 +1920,16 @@ impl World {
                     return true;
                 };
                 let creature = &self.creatures[id.0];
+                // AbstractRoomTask.isValid: destination may have been lost
+                // or filled since assignment. A full stack is not a full
+                // room: addItem can still choose another eligible stack.
+                if definition.library_item.is_none()
+                    && (!self.valid_manufacture_room(room_index, creature.owner_id)
+                        || self.workshop_crate_count(room_index) >= self.crate_capacity(kwd, room_index))
+                {
+                    self.creatures[id.0].stop_navigation();
+                    return true;
+                }
                 let at_target = creature.stopped_or_at_walk_end()
                     && distance_squared(creature.pose.position, center(spot)) < 0.5;
                 if !at_target {
@@ -1955,7 +1967,7 @@ impl World {
         let Some(component) = self.crate_components.get(&object.0).copied() else {
             return;
         };
-        self.store_workshop_crate(kwd, room_index, object, component.kind, component.type_id);
+        self.store_workshop_crate_at(kwd, room_index, object, component.kind, component.type_id, spot);
     }
 
     /// TaskManager.assignClosestRoomTask skips an unreachable room's spot
@@ -1965,44 +1977,37 @@ impl World {
         kwd: &KwdFile,
         object: &WorldObject,
         worker: WorldCreatureId,
+        rng: &mut JavaRandom,
     ) -> Option<(u32, Point)> {
         let creature = self.creature(worker)?;
         let owner = creature.owner_id;
         let start = position_tile(creature.pose.position)?;
         let paths = PathFinder::new(self, kwd, self.walking_agent(kwd, creature));
         if object.library_item.is_none() {
-            // `assignClosestRoomTask(CRATE)`: комнаты по возрастанию
-            // дистанции (TreeMap), точка — случайный доступный тайл
-            // (`getRandomItem`); в порте — первый доступный тайл
-            // ближайшей комнаты, как у штабелей при производстве.
-            // `isFullCapacity()` отсекает полные комнаты ещё в `spots`.
-            let source = position_tile([object.position[0], object.position[2]]);
-            let mut rooms: BTreeMap<u32, u32> = BTreeMap::new();
+            // Java ranks by the worker's tile. Its pickup radius can
+            // permit grabbing a crate from the adjacent tile.
+            let mut rooms = BTreeMap::new();
             for (room_index, room) in self.rooms.iter().enumerate() {
                 let room_index = room_index as u32;
-                if room.room_id != manufacture::WORKSHOP_ROOM_ID
-                    || room.owner_id != owner
-                    || room.destroyed
-                {
+                if !self.valid_manufacture_room(room_index, owner) {
                     continue;
                 }
-                if self.workshop_crate_count(room_index) >= self.crate_capacity(kwd, room_index) {
+                let spots = self.free_crate_spots(kwd, room_index);
+                if spots.is_empty() {
                     continue;
                 }
-                let score = source
-                    .map(|source| {
-                        room.coordinates
-                            .iter()
-                            .map(|&tile| distance(source, tile))
-                            .min()
-                            .unwrap_or(u32::MAX)
-                    })
-                    .unwrap_or(u32::MAX);
-                rooms.insert(score, room_index);
+                let score = room.coordinates.iter().map(|&tile| distance(start, tile))
+                    .min().unwrap_or(u32::MAX);
+                // Java TreeMap retains the later room on equal distance,
+                // before reserved task positions are filtered.
+                rooms.insert(score, (room_index, spots));
             }
-            for (_, room_index) in rooms {
-                let Some(spot) = self.free_crate_spot(kwd, room_index) else {
-                    continue;
+            for (_, (room_index, spots)) in rooms {
+                let spots = self.filter_crate_delivery_spots(kwd, room_index, worker, spots);
+                let spot = match spots.as_slice() {
+                    [] => continue,
+                    [one] => *one, // Utils.getRandomItem(List) does not draw for a singleton.
+                    list => list[rng.next_int(list.len() as u32) as usize],
                 };
                 if paths.is_reachable(start, spot) {
                     return Some((room_index, spot));
@@ -4111,11 +4116,17 @@ mod tests {
         world.creatures[worker.0].pose.position = center(location);
         world.creatures[worker.0].stop_navigation();
         world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
-        assert!(matches!(world.creatures[worker.0].haul_work,
-            Some(HaulWork::FetchObject { object, storage: Some((room, tile)), phase: HaulPhase::Deliver })
-                if object == target && room == far && tile == far_spot),
-            "the worker must choose the reachable second storage room");
-        world.creatures[worker.0].pose.position = center(far_spot);
+        let Some(HaulWork::FetchObject { object, storage: Some((room, selected)), phase: HaulPhase::Deliver }) =
+            world.creatures[worker.0].haul_work else {
+                panic!("the worker must choose the reachable second storage room");
+            };
+        assert_eq!((object, room), (target, far));
+        if book {
+            assert_eq!(selected, far_spot);
+        } else {
+            assert!(world.free_crate_spots(&kwd, far).contains(&selected));
+        }
+        world.creatures[worker.0].pose.position = center(selected);
         world.creatures[worker.0].stop_navigation();
         world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
         if book {
@@ -4124,6 +4135,186 @@ mod tests {
         } else {
             assert_eq!(world.find_crate(target).unwrap().0, far);
             assert_eq!(world.workshop_crate_count(near), 0);
+        }
+    }
+
+    #[test]
+    fn workshop_delivery_excludes_full_stacks_and_honors_valid_destination() {
+        let kwd = crate_fetch_kwd();
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let room = world.rooms.iter().position(|room| room.room_id == manufacture::WORKSHOP_ROOM_ID).unwrap() as u32;
+        let first = world.free_crate_spot(&kwd, room).unwrap();
+        for _ in 0..3 {
+            let old = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+            world.store_workshop_crate_at(&kwd, room, old, ResearchableType::Trap, 1, Some(first));
+            let at = world.object(old).unwrap().position;
+            assert_eq!(position_tile([at[0], at[2]]), Some(first));
+        }
+        assert!(!world.free_crate_spots(&kwd, room).contains(&first));
+        let second = world.free_crate_spot(&kwd, room).unwrap();
+        let old = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+        world.store_workshop_crate_at(&kwd, room, old, ResearchableType::Trap, 1, Some(second));
+        let chosen = *world.free_crate_spots(&kwd, room).last().unwrap();
+        assert_ne!(chosen, second);
+        let carried = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+        let worker = WorldCreatureId(0);
+        world.creatures[worker.0].pose.position = center(chosen);
+        world.creatures[worker.0].haul_work = Some(HaulWork::FetchObject {
+            object: carried, storage: Some((room, chosen)), phase: HaulPhase::Deliver,
+        });
+        let mut rng = JavaRandom::new(9);
+        assert!(world.haul_fetch_object_update(&kwd, worker, carried, Some((room, chosen)),
+            HaulPhase::Deliver, 0.1, &mut rng));
+        let at = world.object(carried).unwrap().position;
+        assert_eq!(position_tile([at[0], at[2]]), Some(chosen));
+        assert_eq!(world.find_crate(carried).unwrap().0, room);
+    }
+
+    #[test]
+    fn workshop_delivery_prefers_unreserved_tiles_and_consumes_one_java_list_draw() {
+        let kwd = crate_fetch_kwd();
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let room = world.rooms.iter().position(|room| room.room_id == manufacture::WORKSHOP_ROOM_ID).unwrap() as u32;
+        let reserved = world.free_crate_spot(&kwd, room).unwrap();
+        let first = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+        let next = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+        let other = world.spawn_creature(&kwd, 1, PLAYER, [6.0, 5.0], 1, crate::world::SpawnKind::Place).unwrap();
+        world.creatures[other.0].haul_work = Some(HaulWork::FetchObject {
+            object: first, storage: Some((room, reserved)), phase: HaulPhase::Deliver,
+        });
+        let spots = world.free_crate_spots(&kwd, room).into_iter()
+            .filter(|&point| point != reserved).collect::<Vec<_>>();
+        assert!(spots.len() > 1);
+        let mut rng = JavaRandom::new(9);
+        let mut oracle = JavaRandom::new(9);
+        let expected = spots[oracle.next_int(spots.len() as u32) as usize];
+        assert_eq!(
+            world.storage_spot_for(&kwd, world.object(next).unwrap(), WorldCreatureId(0), &mut rng),
+            Some((room, expected))
+        );
+        assert_eq!(rng.next_int(100_000), oracle.next_int(100_000));
+    }
+
+    #[test]
+    fn crate_delivery_reservation_capacity_includes_other_workers_at_benches() {
+        let mut kwd = crate_fetch_kwd();
+        let map = kwd.map.as_mut().unwrap();
+        for y in 1..=3 {
+            for x in 9..=11 {
+                map.tiles[(y * map.width + x) as usize].terrain_id = 10;
+            }
+        }
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let mut workshops = world.rooms.iter().enumerate().filter(|(_, r)| r.room_id == manufacture::WORKSHOP_ROOM_ID);
+        let first_room = workshops.next().unwrap().0 as u32;
+        let room = workshops.next().unwrap().0 as u32;
+        let from = position_tile(world.creatures[0].pose.position).unwrap();
+        let score = |index: u32| world.rooms[index as usize].coordinates.iter()
+            .map(|&tile| distance(from, tile)).min().unwrap();
+        assert_eq!(score(first_room), score(room));
+        assert!(world.rooms[room as usize].coordinates.iter().all(|&(x,_)| x >= 9));
+        let spots = world.free_crate_spots(&kwd, room);
+        let sole = spots[0];
+        for (i, &spot) in spots.iter().enumerate() {
+            for _ in 0..if i == 0 { 1 } else { 3 } {
+                let object = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+                world.store_workshop_crate_at(&kwd, room, object, ResearchableType::Trap, 1, Some(spot));
+            }
+        }
+        assert_eq!(world.free_crate_spots(&kwd, room), [sole]);
+        assert_eq!(world.crate_capacity(&kwd, room) - world.workshop_crate_count(room), 2);
+        let in_transit = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+        let prior = world.spawn_creature(&kwd, 1, PLAYER, [5.0, 5.0], 1, crate::world::SpawnKind::Place).unwrap();
+        world.creatures[prior.0].haul_work = Some(HaulWork::FetchObject {
+            object: in_transit, storage: Some((room, sole)), phase: HaulPhase::Deliver,
+        });
+        let worker = WorldCreatureId(0);
+        assert_eq!(world.crate_delivery_spots(&kwd, room, worker), [sole]);
+
+        let pending = drop_crate(&mut world, 6.0, 5.0, PLAYER);
+        let mut rng = JavaRandom::new(9);
+        assert_eq!(world.storage_spot_for(&kwd, world.object(pending).unwrap(), worker, &mut rng), Some((room, sole)));
+        let bench = world.spawn_creature(&kwd, 1, PLAYER, [10.0, 4.0], 1, crate::world::SpawnKind::Place).unwrap();
+        world.creatures[bench.0].manufacture_per_tick = 1;
+        assert!(world.assign_manufacture_task(&kwd, bench, &kwd.creatures.as_ref().unwrap()[&1], &mut JavaRandom::new(3)));
+        let task = world.creatures[bench.0].manufacture_work.unwrap();
+        assert_eq!(task.room_index, room);
+        assert_ne!(task.bench_tile, sole);
+        assert!(world.crate_delivery_spots(&kwd, room, worker).is_empty());
+        assert_eq!(world.storage_spot_for(&kwd, world.object(pending).unwrap(), worker, &mut rng), None,
+            "the later room replaced the equal-distance earlier room before reservations filtered it");
+        assert_eq!(rng.next_int(100_000), JavaRandom::new(9).next_int(100_000));
+        world.creatures[bench.0].manufacture_work = None;
+        assert_eq!(world.crate_delivery_spots(&kwd, room, worker), [sole]);
+    }
+
+    #[test]
+    fn crate_delivery_room_distance_uses_worker_tile_after_fractional_pickup() {
+        let mut kwd = crate_fetch_kwd();
+        let map = kwd.map.as_mut().unwrap();
+        for y in 1..=3 {
+            for x in 8..=10 {
+                map.tiles[(y * map.width + x) as usize].terrain_id = 10;
+            }
+        }
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let worker = WorldCreatureId(0);
+        world.creatures[worker.0].pose.position = [5.6, 2.0];
+        let object = drop_crate(&mut world, 5.0, 2.0, PLAYER);
+        let (_, point) = world.storage_spot_for(&kwd, world.object(object).unwrap(), worker,
+            &mut JavaRandom::new(9)).unwrap();
+        assert!(point.0 >= 8, "worker tile is (6,2), item is on (5,2)");
+    }
+
+    #[test]
+    fn crate_delivery_cancels_stale_room_and_preserves_same_room_stack_fallback() {
+        for change in 0..5 {
+            let mut kwd = crate_fetch_kwd();
+            kwd.rooms_by_terrain_id.as_mut().unwrap().get_mut(&10).unwrap().flags |= room_flag::BUILDABLE;
+            let mut world = World::new(&kwd, &[PLAYER, 4]).unwrap();
+            let room = world.rooms.iter().position(|r| r.room_id == manufacture::WORKSHOP_ROOM_ID).unwrap() as u32;
+            let spots = world.free_crate_spots(&kwd, room);
+            let chosen = spots[0];
+            let fallback = *spots.last().unwrap();
+            let worker = WorldCreatureId(0);
+            world.creatures[worker.0].pose.position = center(chosen);
+            let carried = drop_crate(&mut world, 5.0, 5.0, PLAYER);
+            world.creatures[worker.0].haul_work = Some(HaulWork::FetchObject {
+                object: carried, storage: Some((room, chosen)), phase: HaulPhase::Deliver,
+            });
+            world.tick_hauling();
+            let add_crate = |world: &mut World, tile| {
+                let old = drop_crate(world, 5.0, 5.0, PLAYER);
+                world.store_workshop_crate_at(&kwd, room, old, ResearchableType::Trap, 1, Some(tile));
+            };
+            match change {
+                0 => world.change_room_owner(&kwd, chosen.0, chosen.1, 4),
+                1 => {
+                    let coords = world.rooms[room as usize].coordinates.iter()
+                        .map(|&(x,y)| (i32::from(x),i32::from(y))).collect::<Vec<_>>();
+                    assert_eq!(world.sell_tiles(&kwd, &coords, PLAYER).len(), coords.len());
+                }
+                2 => world.rooms[room as usize].destroyed = true,
+                3 => {
+                    add_crate(&mut world, fallback);
+                    for _ in 0..3 { add_crate(&mut world, chosen); }
+                }
+                4 => for &tile in &spots {
+                    for _ in 0..3 { add_crate(&mut world, tile); }
+                },
+                _ => unreachable!(),
+            }
+            assert!(world.haul_fetch_object_update(&kwd, worker, carried, Some((room, chosen)),
+                HaulPhase::Deliver, 0.1, &mut JavaRandom::new(9)));
+            let object = world.object(carried).unwrap();
+            if change == 3 {
+                assert_eq!(world.find_crate(carried).unwrap().0, room);
+                assert_eq!(position_tile([object.position[0], object.position[2]]), Some(fallback));
+            } else {
+                assert!(world.find_crate(carried).is_none(), "invalid destination {change}");
+                assert_eq!(object.owner_id, PLAYER);
+                assert_eq!(position_tile([object.position[0], object.position[2]]), Some(chosen));
+            }
         }
     }
 
@@ -4157,7 +4348,7 @@ mod tests {
             world.creatures[worker.0].pose.position = [x, z];
             world.creatures[worker.0].stop_navigation();
             let _ = world.tick_digger(&kwd, worker, 0.1, 1.0 / 30.0, &mut rng);
-            let Some(HaulWork::FetchObject { storage: Some(_), phase: HaulPhase::Deliver, .. }) =
+            let Some(HaulWork::FetchObject { storage: Some((selected_room, selected_tile)), phase: HaulPhase::Deliver, .. }) =
                 world.creatures[worker.0].haul_work
             else {
                 panic!("после подбора должна начаться доставка в штабель");
@@ -4170,7 +4361,8 @@ mod tests {
                 [5.0, super::super::FLOOR_HEIGHT, 5.0]
             );
             // До точки штабеля: ящик принят в хранилище, владелец — мастерская.
-            world.creatures[worker.0].pose.position = [1.0, 1.0];
+            assert_eq!(selected_room, room_index);
+            world.creatures[worker.0].pose.position = center(selected_tile);
             world.creatures[worker.0].stop_navigation();
             let _ = world.tick_digger(&kwd, worker, 0.2, 1.0 / 30.0, &mut rng);
             assert!(world.creatures[worker.0].haul_work.is_none());
@@ -4180,7 +4372,8 @@ mod tests {
             assert_eq!(storage.crates[0].kind, ResearchableType::Trap);
             let stored = world.object(crate_object).expect("crate");
             assert_eq!(stored.owner_id, PLAYER);
-            assert_eq!(stored.position, [1.0, super::super::FLOOR_HEIGHT, 1.0]);
+            assert_eq!([stored.position[0], stored.position[2]], center(selected_tile));
+            assert_eq!(stored.position[1], super::super::FLOOR_HEIGHT);
         }
     }
 
