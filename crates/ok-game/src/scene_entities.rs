@@ -6,7 +6,7 @@ pub use creature_visual::{AnimInput, DigKindView, FallPhase, CreatureVisual, Cre
 
 use crate::{
     movement::{position_tile, Health},
-    world::{CreatureCondition, World, WorldCreature, WorldCreatureId, FLOOR_HEIGHT, OBJECT_TORTURE_WHEEL_ID},
+    world::{AiState, CreatureCondition, CreatureMood, CreatureTaskKind, World, WorldCreature, WorldCreatureId, FLOOR_HEIGHT, OBJECT_TORTURE_WHEEL_ID},
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -39,12 +39,19 @@ pub struct SceneMapCreature {
 pub struct SceneFlower {
     pub center: [f32; 3],
     pub health: Health,
-    pub selected: bool,
-    pub impaired: bool,
+    pub mood: Option<CreatureMood>,
+    pub activity: Option<FlowerActivity>,
     pub objective: Option<u8>,
     pub level: u8,
-    pub hauling_gold: bool,
     pub experience: f32,
+}
+
+/// Activity center icons of CreatureFlowerControl, not the creature's tooltip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowerActivity {
+    Fighting, Fear, Unconscious, Stunned, Rest, Torture, Prison,
+    TakeCrate, TakeGold, Claim, Reinforce, Dig, Library, Workshop, Hungry,
+    Training, Temple, Guarding, Casino, Sulk, Leaving,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -122,7 +129,7 @@ impl SceneEntities {
             falling: creature.is_falling(),
             tortured: creature.is_tortured(),
             hidden_body: possessing && creature.possessed_movement().is_some(),
-            flower: creature.health.map(|health| flower(world, viewer, id, creature, health)),
+            flower: creature.health.map(|health| flower(world, id, creature, health)),
         }));
         self.flying_shots.clear();
         self.flying_shots.extend(world.shots().iter().map(|shot| SceneShot {
@@ -156,12 +163,9 @@ pub fn shot_visible(world: &World, [x, _, z]: [f32; 3]) -> bool {
 }
 
 fn flower(
-    world: &World, viewer: u8, id: WorldCreatureId, creature: &WorldCreature, health: Health,
+    world: &World, id: WorldCreatureId, creature: &WorldCreature, health: Health,
 ) -> SceneFlower {
     let tile = position_tile(creature.pose.position);
-    let selected = tile.and_then(|(x, y)| world.tile(x, y)).is_some_and(|tile| tile.is_selected(viewer));
-    let impaired = creature.condition != CreatureCondition::Mobile
-        || creature.is_falling() || creature.is_imprisoned() || creature.is_tortured();
     let mut center = creature.position();
     center[1] += creature.height;
     if let Some((x, y)) = tile.filter(|_| creature.is_tortured()) {
@@ -184,9 +188,56 @@ fn flower(
         (creature.experience as f32 / creature.experience_to_next_level as f32).clamp(0.0, 1.0)
     } else { 0.0 };
     SceneFlower {
-        center, health, selected, impaired, objective: creature.player_objective(),
-        level: creature.level, hauling_gold: world.gold_work_target(id).is_some(), experience,
+        center, health, mood: creature.mood().copied(),
+        activity: flower_activity(creature, world.gold_work_target(id).is_some()),
+        objective: creature.player_objective(), level: creature.level, experience,
     }
+}
+
+fn flower_activity(creature: &WorldCreature, hauling_gold: bool) -> Option<FlowerActivity> {
+    use FlowerActivity::*;
+    if creature.condition == CreatureCondition::Unconscious {
+        return Some(Unconscious);
+    }
+    if creature.is_tortured() {
+        return Some(Torture);
+    }
+    if creature.is_imprisoned() {
+        return Some(Prison);
+    }
+
+    Some(match creature.ai_state()? {
+        AiState::CastSpell | AiState::Fight | AiState::MeleeAttack => Fighting,
+        AiState::Flee => Fear,
+        AiState::Stunned => Stunned,
+        AiState::Sleeping | AiState::HeroRecuperating => Rest,
+        AiState::Work => match creature.current_task_kind() {
+            _ if hauling_gold => TakeGold,
+            _ if creature.guard_work().is_some() => Guarding,
+            _ if creature.gamble_work().is_some() => Casino,
+            _ if creature.torture_work().is_some() => Torture,
+            CreatureTaskKind::CarryCreatureToLair | CreatureTaskKind::CaptureEnemyCreature
+            | CreatureTaskKind::CarryCreatureToJail | CreatureTaskKind::CarryObjectToStorage
+            | CreatureTaskKind::CarryCorpseToGraveyard | CreatureTaskKind::RescueCreature
+            | CreatureTaskKind::FetchTrapCrate | CreatureTaskKind::DeliverTrapCrate
+            | CreatureTaskKind::FetchDoorCrate | CreatureTaskKind::DeliverDoorCrate => TakeCrate,
+            CreatureTaskKind::CarryGoldToTreasury => TakeGold,
+            CreatureTaskKind::ClaimTile | CreatureTaskKind::ClaimRoom
+            | CreatureTaskKind::FetchObject | CreatureTaskKind::FetchCorpse => Claim,
+            CreatureTaskKind::RepairWall | CreatureTaskKind::ClaimWall => Reinforce,
+            CreatureTaskKind::DigTile => Dig,
+            CreatureTaskKind::ClaimLair | CreatureTaskKind::GoToSleep => Rest,
+            CreatureTaskKind::Research => Library,
+            CreatureTaskKind::Manufacture => Workshop,
+            CreatureTaskKind::GoToEat => Hungry,
+            CreatureTaskKind::Train => Training,
+            CreatureTaskKind::Pray => Temple,
+            CreatureTaskKind::Sulk => Sulk,
+            CreatureTaskKind::Leave => Leaving,
+            _ => return None,
+        },
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -249,7 +300,7 @@ mod tests {
             [0.9, FLOOR_HEIGHT, 1.0], Some(target), None, 10.0));
         let mut view = SceneEntities::capture(&world, 3);
         assert_eq!(view.creatures[0].id, target);
-        assert!(view.creatures[0].flower.unwrap().selected);
+        assert!(view.creatures[0].flower.is_some());
         let frozen = view.creatures[0];
         let capacity = view.creatures.capacity();
 

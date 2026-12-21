@@ -1393,7 +1393,7 @@ impl WorldCreature {
     }
 
     /// `TaskComponent.taskType` по назначенной работе.
-    fn current_task_kind(&self) -> CreatureTaskKind {
+    pub(crate) fn current_task_kind(&self) -> CreatureTaskKind {
         if self.research_work.is_some() {
             return CreatureTaskKind::Research;
         }
@@ -2220,7 +2220,6 @@ impl World {
         let trigger_id = old.trigger_id;
         let identity = (old.name.clone(), old.blood_type.clone());
 
-        self.end_possession_mana(old_id);
         self.remove_prisoner_storage(old_id);
         self.creature_attackers.remove(&old_id);
         self.remove_creature(kwd, old_id);
@@ -3117,6 +3116,7 @@ impl World {
                 super::creature_spawn::PENALTY_GENERATIONS,
             );
         }
+        self.release_creature_possession(id);
         self.remove_lair(id);
         let position = {
             let creature = &mut self.creatures[id.0];

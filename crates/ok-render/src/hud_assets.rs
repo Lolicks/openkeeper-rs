@@ -122,6 +122,27 @@ fn hud_document() -> Result<UiDocument, ok_ui::UiError> {
         .replace(r#"padding="0px,6px,6px,6px""#, r#"padding="0px,0px,0px,10px""#)
         .replace(r#"<panel valign="center" backgroundImage="Textures/GUI/Map/map.png""#,
                  r#"<panel id="minimapFrame" width="224px" height="220px" align="left" valign="top" backgroundImage="Textures/GUI/Map/map.png""#);
+    // Resolve the authored Objective panel's one composite iconText control;
+    // the generic XML path understands its icon but not this control's label.
+    let xml = xml.replace(
+        r#"<control name="iconText" icon="Textures/GUI/Options/i-accept.png"
+                             text="${menu.11}" click="toggleObjective()" />"#,
+        r#"<panel id="objectivesClose" width="300px" height="64px" childLayout="horizontal">
+                <image id="objectivesCloseIcon" width="64px" height="64px" marginRight="29px"
+                    filename="Textures/GUI/Options/i-accept.png" />
+                <text id="objectivesCloseText" text="${menu.11}" style="textNormal"
+                    textHAlign="left" textVAlign="center" />
+                <interact onClick="toggleObjective()" />
+            </panel>"#,
+    );
+    // Nifty measures wrapped labels. Give the same authored text blocks a
+    // bounded wrap area in the port's layout rather than spilling over controls.
+    let xml = xml.replace(r#"id="mainObjective" style="text""#,
+        r#"id="mainObjective" height="23%" style="text" font="speechText/Ingame18""#);
+    let xml = (1..=3).fold(xml, |xml, index| xml.replace(
+        &format!(r#"id="subObjective{index}" style="text""#),
+        &format!(r#"id="subObjective{index}" height="16%" style="text" font="speechText/Ingame18""#),
+    ));
     UiDocument::parse(&xml)
 }
 /// GameHUD.xml has one nonzero resize slice: the 112×110 graphic at
@@ -224,6 +245,12 @@ pub struct HudUiState {
 
 /// Действие HUD, которое вернул `Screen::hit` (строки `interact`/id из
 /// `GameHUD.xml`). Пока чисто визуальное состояние, игровые панели — TODO.
+impl HudUiState {
+    pub(crate) fn toggle_objective(&mut self) {
+        self.objective_visible = !self.objective_visible;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudAction {
     Tab(HudTab),
@@ -472,6 +499,23 @@ impl HudAssets {
             fonts,
             available,
         })
+    }
+
+    /// GameLevel's briefing resources: slot 2 is the main objective,
+    /// followed by the three numbered sub-objectives (some may be empty).
+    pub(crate) fn set_objective_texts(&mut self, objectives: &[String], texts: &ok_game::hover_tooltip::MainTexts) {
+        let Some(screen) = self.document.screen_mut("hud") else { return };
+        for (index, id) in ["mainObjective", "subObjective1", "subObjective2", "subObjective3"].into_iter().enumerate() {
+            screen.set_text(id, objectives.get(index).map_or("", String::as_str));
+        }
+        for (id, key, fallback) in [
+            ("mainObjectivesTitle", 1408, "Main objective"),
+            ("subObjectivesTitle", 1409, "Sub-objectives"),
+            ("objectivesCloseText", 11, "Close"),
+        ] {
+            screen.set_text(id, texts.get(key).unwrap_or(fallback));
+        }
+        self.xml_layout = None;
     }
 
     /// Original possession layout switches to a dedicated screen rather
@@ -827,6 +871,7 @@ impl HudAssets {
         }
         for (id, hover) in [
             ("objectivesButton", HOVER_OBJECTIVE),
+            ("objectivesCloseIcon", HOVER_FRAME),
             ("battleButton", HOVER_FRAME),
             ("callToArms", HOVER_FRAME),
         ] {
@@ -918,6 +963,8 @@ impl HudAssets {
             x >= left && x < left + width && y >= top && y < top + height
         };
         self.top.blocks_world_at(x, y) || self.hit(x, y).is_some()
+            || (screen.is_visible("objective") == Some(true)
+                && screen.rect("objective").is_some_and(point_in))
             || screen.rect("minimapColumn").is_some_and(point_in)
             || screen.rect("bottomPanel").is_some_and(|mut rect| {
                 if self.bottom_collapsed { rect[3] = 64.0; }
@@ -2320,6 +2367,44 @@ mod tests {
         state.pointer = pointer_at(back);
         let enabled = assets.commands(1024.0, 768.0, &values, &state);
         assert_eq!(texture_rect(&enabled, HOVER_PAGE_BACK), back);
+    }
+
+    #[test]
+    fn objectives_overlay_keeps_hud_ready_and_consumes_clicks_only_when_open() {
+        use ok_game::hover_tooltip::MainTexts;
+        let mut assets = assets();
+        let mut state = HudUiState::default();
+        let values = HudValues::default();
+        let headings = MainTexts::new([(1408, "Primary".into()), (1409, "Secondary".into()),
+            (11, "Close objective".into())].into());
+        assets.set_objective_texts(&["Main task".into(), "".into(),
+            "Find the portal".into(), "".into()], &headings);
+        for (width, height) in [(1024.0, 768.0), (1366.0, 705.0)] {
+            assert!(!state.options_visible);
+            let closed = assets.commands(width, height, &values, &state);
+            let text = |c: &DrawCommand, label| matches!(&c.kind, DrawKind::Text { text, .. } if text == label);
+            assert!(!closed.iter().any(|c| text(c, "Main task")));
+            let icon = scaled_rect(assets.document.screen("hud").unwrap().rect("objectivesButton").unwrap(), assets.scale);
+            let center = |[x, y, w, h]: [f32; 4]| [x + w / 2.0, y + h / 2.0];
+            let [x, y] = center(icon);
+            assert_eq!(assets.hit(x, y), Some(HudAction::Objective));
+            state.toggle_objective();
+            assert!(!state.options_visible, "goals do not open pause");
+            let opened = assets.commands(width, height, &values, &state);
+            for label in ["Primary", "Main task", "Secondary", "Find the portal", "Close objective"] {
+                let r = opened.iter().find(|c| text(c, label)).unwrap_or_else(|| panic!("missing {label}")).rect;
+                assert!(r[2] > 0.0 && r[3] > 0.0, "{label}: {r:?}");
+            }
+            let screen = assets.document.screen("hud").unwrap();
+            let [px, py] = center(scaled_rect(screen.rect("objective").unwrap(), assets.scale));
+            assert!(assets.cursor_over_hud(px, py), "world clicks must not reach under the overlay");
+            let [cx, cy] = center(scaled_rect(screen.rect("objectivesClose").unwrap(), assets.scale));
+            assert_eq!(assets.hit(cx, cy), Some(HudAction::Objective));
+            assert_eq!(assets.hit(x, y), Some(HudAction::Objective), "HUD toggle is still reachable");
+            state.toggle_objective();
+            assets.commands(width, height, &values, &state);
+            assert!(!assets.cursor_over_hud(px, py), "closing restores world input");
+        }
     }
 
     #[test]

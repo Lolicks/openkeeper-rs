@@ -1392,8 +1392,8 @@ fn terrain_ambient(
 // `updatePresentation`. PULSE-флаги thing-света (существа, объекты) пока
 // не читают модулятор.
 // Движущиеся источники меняют цвета затронутых клеток закэшированного
-// террейна (без повторной сборки мешей). Отдельный вклад во ambient-карту
-// тумана и свет эффектов/снарядов остаётся вне этого пути.
+// террейна (без повторной сборки мешей). Нормали (кроме потолка)
+// и свет эффектов/снарядов пока остаются вне этого пути.
 // ---------------------------------------------------------------------------
 
 /// `LightConstants.MAX_LIGHT_RADIUS_TILES`.
@@ -1466,9 +1466,10 @@ const CURSOR_LIGHT_MAX_COLOUR: f32 = 511.0;
 
 /// Флаги источника (`SceneLights.writeLight`).
 const LIGHT_FLAG_SMOOTH_FALLOFF: u16 = 1;
-const LIGHT_FLAG_OBJECT: u16 = 2;
+const LIGHT_FLAG_UNEXPLORED: u16 = 2;
 const LIGHT_FLAG_YIELDS_TO_TORCHES: u16 = 4;
 const LIGHT_FLAG_TORCH: u16 = 8;
+const LIGHT_FLAG_OBJECT: u16 = 32;
 
 /// Один источник света. Позиция — jME-координаты (Y вверх), цвет уже
 /// поделён на 255 (over-bright каналы могут быть > 1), интенсивность —
@@ -1721,6 +1722,10 @@ fn light_contribution(light: &LightSource, point: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+fn light_visibility(flags: u16, explored: f32) -> f32 {
+    if flags & LIGHT_FLAG_UNEXPLORED != 0 { 1.0 } else { explored }
+}
+
 /// `dkTorchEdgeTint`: к краю пятна факела зелёный/синий гаснут быстрее
 /// красного.
 fn torch_edge_tint(contribution: [f32; 3], color: [f32; 3]) -> [f32; 3] {
@@ -1752,7 +1757,8 @@ fn torch_edge_tint(contribution: [f32; 3], color: [f32; 3]) -> [f32; 3] {
 /// один-в-один.
 #[derive(Debug, Clone, Default)]
 struct StaticLightCache {
-    positions: Vec<[f32; 3]>,
+    /// XYZ key and the last sampled fog alpha, stored together.
+    samples: Vec<[f32; 4]>,
     sums: Vec<[f32; 3]>,
 }
 
@@ -1844,7 +1850,7 @@ impl LightField {
     /// Суммарный вклад всех источников в точку с учётом
     /// `yields-to-torches`: вода/лава уступают факелу пропорционально его
     /// силе (шейдер `Vertex.vert`).
-    fn contribution(&self, point: [f32; 3]) -> [f32; 3] {
+    fn contribution(&self, point: [f32; 3], explored: f32) -> [f32; 3] {
         if self.sources.is_empty() {
             return [0.0, 0.0, 0.0];
         }
@@ -1855,7 +1861,12 @@ impl LightField {
         let mut torch_strength = 0.0f32;
         let local = self.grid.get(&(cx, cz));
         let mut accumulate = |light: &LightSource| {
-            let mut c = light_contribution(light, point);
+            let visibility = light_visibility(light.flags, explored);
+            if visibility <= 0.0 {
+                return;
+            }
+            // Vertex.vert masks before measuring torch strength or tinting.
+            let mut c = light_contribution(light, point).map(|channel| channel * visibility);
             if c == [0.0, 0.0, 0.0] {
                 return;
             }
@@ -1978,38 +1989,38 @@ impl StaticRelight {
 struct AmbientGrid {
     width: usize,
     height: usize,
-    colors: Vec<[u8; 3]>,
+    texels: Vec<[u8; 4]>,
 }
 
 impl AmbientGrid {
     fn from_world(world: &MapSceneSnapshot, kwd: &KwdFile) -> Self {
         let width = world.width as usize;
         let height = world.height as usize;
-        let mut colors = vec![[0u8; 3]; width * height];
+        let mut texels = vec![[0u8; 4]; width * height];
         for tile in world.tiles() {
             let x = tile.x as usize;
             let y = tile.y as usize;
             if x >= width || y >= height {
                 continue;
             }
-            let ambient = kwd
-                .terrain_tiles
-                .as_ref()
-                .and_then(|tiles| tiles.get(&tile.terrain_id))
+            // MapViewController uses the drawn terrain, not the hidden room
+            // underneath the placeholder; even the border must not leak it.
+            let [r, g, b] = world.render_terrain(kwd, tile.x, tile.y)
                 .map(|terrain| terrain_ambient(terrain, false))
-                .unwrap_or([0, 0, 0]);
-            colors[y * width + x] = ambient;
+                .unwrap_or_default();
+            let explored = if world.is_explored(tile.x, tile.y) { 255 } else { 0 };
+            texels[y * width + x] = [r, g, b, explored];
         }
         Self {
             width,
             height,
-            colors,
+            texels,
         }
     }
 
-    fn at(&self, x: f32, z: f32) -> [f32; 3] {
+    fn at(&self, x: f32, z: f32) -> ([f32; 3], f32) {
         if self.width == 0 || self.height == 0 {
-            return [0.0, 0.0, 0.0];
+            return ([0.0; 3], 1.0); // no terrain, no fog map
         }
         // Тексельный центр тайла i — i+0.5; координата текселя = world + 0.5.
         let qx = x + 0.5;
@@ -2027,25 +2038,22 @@ impl AmbientGrid {
         let x1i = clamp(x0 + 1.0, self.width);
         let z0i = clamp(z0, self.height);
         let z1i = clamp(z0 + 1.0, self.height);
-        let sample = |xi: usize, zi: usize| -> [f32; 3] {
-            let c = self.colors[zi * self.width + xi];
-            [
-                c[0] as f32 / 255.0,
-                c[1] as f32 / 255.0,
-                c[2] as f32 / 255.0,
-            ]
-        };
+        let sample = |xi: usize, zi: usize| self.texels[zi * self.width + xi];
         let a = sample(x0i, z0i);
         let b = sample(x1i, z0i);
         let c = sample(x0i, z1i);
         let d = sample(x1i, z1i);
-        let mut result = [0.0f32; 3];
-        for i in 0..3 {
-            let top = a[i] + (b[i] - a[i]) * tx;
-            let bottom = c[i] + (d[i] - c[i]) * tx;
-            result[i] = top + (bottom - top) * tz;
-        }
-        result
+        let blend = |i: usize| {
+            let a = f32::from(a[i]);
+            let b = f32::from(b[i]);
+            let c = f32::from(c[i]);
+            let d = f32::from(d[i]);
+            let top = a + (b - a) * tx;
+            let bottom = c + (d - c) * tx;
+            (top + (bottom - top) * tz) / 255.0
+        };
+        let explored = blend(3);
+        ([blend(0) * explored, blend(1) * explored, blend(2) * explored], explored)
     }
 }
 
@@ -2410,7 +2418,9 @@ fn collect_static_lights(world: &MapSceneSnapshot, kwd: &KwdFile, gamma: bool) -
         if !terrain.has_flag(terrain_flag::TERRAIN_LIGHT) {
             continue;
         }
-        let mut flags = 0;
+        // SceneLights: all terrain light from perceived/unexplored tiles
+        // may reach the fog, including reveal-through-fog water/lava.
+        let mut flags = if perceived { LIGHT_FLAG_UNEXPLORED } else { 0 };
         if terrain.has_flag(terrain_flag::WATER) || terrain.has_flag(terrain_flag::LAVA) {
             flags |= LIGHT_FLAG_YIELDS_TO_TORCHES;
         }
@@ -2713,18 +2723,18 @@ fn apply_lighting(
     // источников добавляется каждый кадр.
     if let Some(cache) = cache {
         let len = vertices.len();
-        if cache.positions.len() != len {
-            cache.positions.clear();
-            cache.positions.resize(len, [f32::NAN; 3]);
+        if cache.samples.len() != len {
+            cache.samples.clear();
+            cache.samples.resize(len, [f32::NAN; 4]);
             cache.sums.clear();
             cache.sums.resize(len, [0.0; 3]);
         }
         // Вырезаем диапазоны из буфера вершин и из обоих массивов кэша.
         let mut vertex_slices: Vec<&mut [Vertex]> = Vec::with_capacity(ranges.len());
-        let mut position_slices: Vec<&mut [[f32; 3]]> = Vec::with_capacity(ranges.len());
+        let mut position_slices: Vec<&mut [[f32; 4]]> = Vec::with_capacity(ranges.len());
         let mut sum_slices: Vec<&mut [[f32; 3]]> = Vec::with_capacity(ranges.len());
         let mut rest_vertices = vertices;
-        let mut rest_positions: &mut [[f32; 3]] = cache.positions.as_mut_slice();
+        let mut rest_positions: &mut [[f32; 4]] = cache.samples.as_mut_slice();
         let mut rest_sums: &mut [[f32; 3]] = cache.sums.as_mut_slice();
         let mut cursor = 0usize;
         for (start, end) in ranges {
@@ -2782,7 +2792,7 @@ fn apply_lighting(
             // Раскладка срезов по границам: (вершины, суммы, позиции).
             type Buckets<'a> = (
                 Vec<&'a mut [Vertex]>,
-                Vec<&'a mut [[f32; 3]]>,
+                Vec<&'a mut [[f32; 4]]>,
                 Vec<&'a mut [[f32; 3]]>,
             );
             let mut buckets: Vec<Buckets> = Vec::new();
@@ -2896,35 +2906,35 @@ fn apply_lighting(
 
 fn apply_lighting_cached_slice(
     vertices: &mut [Vertex],
-    positions: &mut [[f32; 3]],
+    samples: &mut [[f32; 4]],
     sums: &mut [[f32; 3]],
     fields: &[&LightField],
     ambient: &AmbientGrid,
 ) -> usize {
     let mut hits = 0usize;
-    for ((vertex, position), sum_slot) in vertices
+    for ((vertex, sample), sum_slot) in vertices
         .iter_mut()
-        .zip(positions.iter_mut())
+        .zip(samples.iter_mut())
         .zip(sums.iter_mut())
     {
         let point = [vertex.x, vertex.y, vertex.z];
-        let mut sum = if *position == point {
+        let (mut sum, explored) = if sample[..3] == point {
             hits += 1;
-            *sum_slot
+            (*sum_slot, sample[3])
         } else {
-            let mut sum = ambient.at(point[0], point[2]);
+            let (mut sum, explored) = ambient.at(point[0], point[2]);
             if let Some(field) = fields.first() {
-                let contribution = field.contribution(point);
+                let contribution = field.contribution(point, explored);
                 for channel in 0..3 {
                     sum[channel] += contribution[channel];
                 }
             }
-            *position = point;
+            *sample = [point[0], point[1], point[2], explored];
             *sum_slot = sum;
-            sum
+            (sum, explored)
         };
-        for field in &fields[1..] {
-            let contribution = field.contribution(point);
+        for field in fields.iter().skip(1) {
+            let contribution = field.contribution(point, explored);
             for channel in 0..3 {
                 sum[channel] += contribution[channel];
             }
@@ -2949,9 +2959,9 @@ fn apply_lighting_slice(
     for vertex in slice {
         let alpha = ((vertex.color >> 24) & 0xff) as u8;
         let point = [vertex.x, vertex.y, vertex.z];
-        let mut sum = ambient.at(point[0], point[2]);
+        let (mut sum, explored) = ambient.at(point[0], point[2]);
         for field in fields {
-            let contribution = field.contribution(point);
+            let contribution = field.contribution(point, explored);
             sum[0] += contribution[0];
             sum[1] += contribution[1];
             sum[2] += contribution[2];
@@ -3742,13 +3752,36 @@ fn compose_unit_flower(
 /// R22: цветок над существом — порт `CreatureFlowerControl`/`UnitFlowerControl`:
 /// билборд с оригинальными текстурами `H-0N` и `SL-XX`, тонированный цветом
 /// владельца.
-#[allow(clippy::too_many_arguments)]
-fn flower_center_icon(level: u8, carrying_gold: bool, activity_phase: bool) -> String {
-    if carrying_gold && activity_phase {
-        "GUI/moods/SJ-Take_Gold".into()
-    } else {
-        format!("GUI/moods/SL-{level:02}")
-    }
+fn flower_center_icon(level: u8, center: creature_view::FlowerCenter) -> std::borrow::Cow<'static, str> {
+    use creature_view::FlowerCenter;
+    use ok_game::scene_entities::FlowerActivity::*;
+    let path = match center {
+        FlowerCenter::Level => return format!("GUI/moods/SL-{level:02}").into(),
+        FlowerCenter::Sad => "GUI/moods/SM-Sad",
+        FlowerCenter::Angry => "GUI/moods/SM-Angry",
+        FlowerCenter::NoLair | FlowerCenter::Activity(Rest) => "GUI/moods/SJ-Rest",
+        FlowerCenter::Activity(Fighting) => "GUI/moods/SJ-Fighting",
+        FlowerCenter::Activity(Fear) => "GUI/moods/ST-Fear",
+        FlowerCenter::Activity(Unconscious) => "GUI/moods/SJ-Unconscious",
+        FlowerCenter::Activity(Stunned) => "GUI/moods/SJ-Stunned",
+        FlowerCenter::Activity(Torture) => "GUI/moods/SJ-Torture",
+        FlowerCenter::Activity(Prison) => "GUI/moods/SJ-Prison",
+        FlowerCenter::Activity(TakeCrate) => "GUI/moods/SJ-Take_Crate",
+        FlowerCenter::Activity(TakeGold) => "GUI/moods/SJ-Take_Gold",
+        FlowerCenter::Activity(Claim) => "GUI/moods/SJ-Claim",
+        FlowerCenter::Activity(Reinforce) => "GUI/moods/SJ-Reinforce",
+        FlowerCenter::Activity(Dig) => "GUI/moods/SJ-Dig",
+        FlowerCenter::Activity(Library) => "GUI/moods/SJ-Library",
+        FlowerCenter::Activity(Workshop) => "GUI/moods/SJ-Workshop",
+        FlowerCenter::Activity(Hungry) => "GUI/moods/SJ-Hungry",
+        FlowerCenter::Activity(Training) => "GUI/moods/SJ-Training",
+        FlowerCenter::Activity(Temple) => "GUI/moods/SJ-Temple",
+        FlowerCenter::Activity(Guarding) => "GUI/moods/SJ-Guarding",
+        FlowerCenter::Activity(Casino) => "GUI/moods/SJ-Casino",
+        FlowerCenter::Activity(Sulk) => "GUI/moods/SJ-Sulk",
+        FlowerCenter::Activity(Leaving) => "GUI/moods/SJ-Leaving",
+    };
+    path.into()
 }
 
 fn append_flower(
@@ -3815,7 +3848,7 @@ fn append_flower(
     );
 }
 
-/// R22: показать цветок выбранным/раненым/недееспособным существам.
+/// Draw only the flowers shown by the creature view's hover/script/mood state.
 fn append_creature_flowers(
     groups: &mut Vec<SceneGroup>,
     index_by_key: &mut HashMap<BatchKey, usize>,
@@ -3823,30 +3856,23 @@ fn append_creature_flowers(
     textures: &TextureCache,
     camera_eye: [f32; 3],
     views: &CreatureViews,
-    anim_time: f32,
 ) {
     for creature in creatures.iter().filter(|body| !body.hidden_body) {
         let Some(flower) = creature.flower else { continue };
+        let Some(presentation) = views.flower_presentation(creature.id) else { continue };
         let health = flower.health;
-        if !creature_view::flower_visible(flower.selected, health.current < health.maximum, flower.impaired)
-            && flower.objective.is_none()
-            && !views.scripted_flower_visible(creature.id, anim_time)
-        {
-            continue;
-        }
         let objective_icon = match flower.objective {
             Some(2 | 3) => Some("GUI/moods/Imprison"),
             Some(1) => Some("GUI/moods/Objective-2"),
             _ => None,
         };
-        let center_icon = flower_center_icon(
-            flower.level, flower.hauling_gold, ((anim_time / 0.5) as u64) % 2 == 1,
-        );
+        let center_icon = flower_center_icon(flower.level, presentation.center);
+        let experience = if presentation.experience { flower.experience } else { 1.0 };
         append_flower(
             groups, index_by_key, textures, flower.center, camera_eye,
             player_color(creature.owner_id),
             creature_view::flower_health_index(health.current, health.maximum),
-            &center_icon, flower.experience, objective_icon,
+            &center_icon, experience, objective_icon,
         );
     }
 }
@@ -5286,7 +5312,6 @@ fn build_scene(
                 textures,
                 camera_eye,
                 creature_views,
-                anim_time,
             );
         }
         // R26: частицы эффектов — билборды и меши с вершинным цветом.
@@ -5389,13 +5414,15 @@ fn build_scene(
     if build_dynamic && !ceiling_batches.is_empty() {
         for batch in &mut *ceiling_batches {
             batch.compute_local_brightness(|point| {
+                let (_, explored) = ambient.at(point[0], point[2]);
                 static_lights.ceiling_sources(point)
                     .chain(dynamic_lights.ceiling_sources(point))
-                    .map(|source| (
+                    .map(move |source| (
                         (source.position, source.radius, source.intensity, source.color),
                         source.flags & LIGHT_FLAG_SMOOTH_FALLOFF != 0,
                         source.flags & LIGHT_FLAG_TORCH != 0,
                         source.flags & LIGHT_FLAG_YIELDS_TO_TORCHES != 0,
+                        light_visibility(source.flags, explored),
                     ))
             });
         }
@@ -5572,7 +5599,7 @@ pub(crate) fn build_frontend_scene(
     let mut ambient = AmbientGrid::from_world(world, kwd);
     // The frontend room includes the vault several tiles above its floor lights.
     // Keep material detail visible there while preserving stronger tile lighting.
-    for color in &mut ambient.colors {
+    for color in &mut ambient.texels {
         for (channel, minimum) in color.iter_mut().zip([104, 91, 79]) {
             *channel = (*channel).max(minimum);
         }
@@ -6442,7 +6469,7 @@ impl App {
                         lines.push(title.to_owned());
                     }
                 }
-                lines.push(objective.clone());
+                if !objective.trim().is_empty() { lines.push(objective.clone()); }
             }
             commands.push(ok_ui::DrawCommand {
                 rect: [32.0, 94.0, width - 64.0, (height - 194.0).max(1.0)],
@@ -7160,8 +7187,11 @@ impl App {
                 self.open_pause_menu();
             }
             HudAction::Objective => {
-                self.open_pause_menu();
-                self.pause_menu = PauseMenu::objective();
+                self.hud_state.toggle_objective();
+                if let Some(audio) = &self.audio {
+                    // PlayerScreenController.toggleObjective uses OPTIONS_CLICK_10.
+                    audio.play("OPTIONS", 781, None);
+                }
             }
             // `togglePanel` двигает bottomPanel; здесь — видимость сообщений.
             HudAction::TogglePanel => {
@@ -7650,7 +7680,7 @@ impl App {
                 || self.static_scene.map_revision != Some(world.geometry_revision);
             if static_rebuilt {
                 // Статическое поле пересобрано — кэш его вклада недействителен.
-                self.light_cache.positions.clear();
+                self.light_cache.samples.clear();
                 // R1: ambient и источники света пересобираются вместе со
                 // статикой (террейн мог измениться).
                 self.ambient = AmbientGrid::from_world(world, &self.kwd);
@@ -7734,13 +7764,22 @@ impl App {
             self.cursor_light_in_scene = cursor_light.is_some();
             dynamic_sources.extend(cursor_light);
             let dynamic_lights = LightField::new(dynamic_sources);
-            // `interactiveControl` этого кадра: наведение (подсветка модели).
-            let hovered = if self.cursor_on_gui() || self.fullscreen_map.is_open() {
+            // The same ray hit selects the model and the unit flower.
+            // EntityViewControl.onHover still shows a flower for an enemy the
+            // player can't pick up or slap; only the model highlight is gated.
+            let blocked = self.cursor_on_gui() || self.fullscreen_map.is_open();
+            let pointed = if blocked { PointedCursorState::default() } else { self.pointed_cursor_state() };
+            let hovered = pointed.hovered.filter(|_| pointed.own_interactive);
+            let flower_hovered = if self.console.is_open() || self.end_game.is_some()
+                || self.possession_view.is_some() || cinematic_blocks_hand(self.widescreen, self.trigger_camera.as_ref())
+            {
                 None
             } else {
-                let pointed = self.pointed_cursor_state();
-                pointed.hovered.filter(|_| pointed.own_interactive)
+                pointed.flower_hover()
             };
+            self.creature_views.update_flowers(
+                &entities.creatures, &self.kwd, flower_hovered, self.anim_time,
+            );
             let dynamic = build_scene(
                 world,
                 entities,
@@ -8690,13 +8729,15 @@ impl ApplicationHandler for App {
                 }
                 if let Some(info) = self.kwd.level.as_ref() {
                     let briefing = LevelTexts::load_briefing(&self.dk2_root, info);
-                    self.objectives = (2..=5).filter_map(|i| briefing.text(i))
-                        .filter(|s| !s.trim().is_empty()).collect();
-                    if self.objectives.is_empty() {
-                        self.objectives.push(if info.description.trim().is_empty() {
+                    self.objectives = (2..=5).map(|i| briefing.text(i).unwrap_or_default()).collect();
+                    if self.objectives.iter().all(|text| text.trim().is_empty()) {
+                        self.objectives[0] = if info.description.trim().is_empty() {
                             info.name.clone()
-                        } else { info.description.clone() });
+                        } else { info.description.clone() };
                     }
+                }
+                if let Some(assets) = &mut self.hud_assets {
+                    assets.set_objective_texts(&self.objectives, &self.main_texts);
                 }
                 match MeshCache::open(&self.dk2_root.join("Data").join("Meshes.WAD")) {
                     Ok(m) => self.meshes = Some(std::cell::RefCell::new(m)),
@@ -9356,7 +9397,7 @@ impl App {
             intensity: CURSOR_LIGHT_INTENSITY,
             radius: CURSOR_LIGHT_RADIUS_TILES,
             // `LightSource.needsSmoothFalloff`: только курсор.
-            flags: LIGHT_FLAG_SMOOTH_FALLOFF,
+            flags: LIGHT_FLAG_SMOOTH_FALLOFF | LIGHT_FLAG_UNEXPLORED,
         })
     }
 
@@ -9675,9 +9716,9 @@ impl App {
         let Some(snapshot) = self.snapshot.as_deref() else {
             return PointedCursorState::default();
         };
-        if map_point(&snapshot.map, point).is_none() {
+        let Some((x, y)) = map_point(&snapshot.map, point) else {
             return PointedCursorState::default();
-        }
+        };
         // `PlayerInteractionState:561-569`: `isTaggable` — порт
         // `FogOfWarController.isHighlightable`: неисследованный тайл
         // выделяем, исследованный — только с флагом `Terrain.TAGGABLE`.
@@ -9694,6 +9735,7 @@ impl App {
         PointedCursorState {
             taggable,
             own_interactive,
+            explored: snapshot.map.is_explored(x, y),
             hovered,
         }
     }
@@ -10916,8 +10958,18 @@ fn cursor_hint_draw(
 struct PointedCursorState {
     taggable: bool,
     own_interactive: bool,
+    explored: bool,
     /// Наведённая сущность (`interactiveControl`), U13.
     hovered: Option<HoverTarget>,
+}
+
+impl PointedCursorState {
+    fn flower_hover(self) -> Option<WorldCreatureId> {
+        match self.hovered {
+            Some(HoverTarget::Creature(id)) if self.explored && !self.taggable => Some(id),
+            _ => None,
+        }
+    }
 }
 
 /// Clear tool state together with the HUD selection and the drag.
@@ -11866,6 +11918,39 @@ mod tests {
     }
 
     #[test]
+    fn flower_hover_accepts_an_enemy_the_cursor_cannot_interact_with() {
+        use ok_assets::kwd::{BridgeTerrainType, GameMap, LevelInfo, Tile};
+        use ok_assets::kwd::creatures::Creature;
+        use ok_assets::kwd::terrain::Terrain;
+        use ok_assets::kwd::things::{CreatureThing, KeeperCreature};
+        let kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() }),
+            map: Some(GameMap { width: 2, height: 2, tiles: vec![
+                Tile { terrain_id: 1, player_id: LOCAL_PLAYER, bridge: BridgeTerrainType::None, unknown: 0 }; 4
+            ] }),
+            terrain_tiles: Some([(1, Terrain { terrain_id: 1, ..Terrain::default() })].into()),
+            creatures: Some([(1, Creature { creature_id: 1, ..Creature::default() })].into()),
+            things: Some(vec![Thing::KeeperCreature(KeeperCreature {
+                player_id: 4,
+                base: CreatureThing { creature_id: 1, level: 1, initial_health: 100, ..CreatureThing::default() },
+                ..KeeperCreature::default()
+            })]),
+            ..KwdFile::default()
+        };
+        let world = ok_game::World::new(&kwd, &[LOCAL_PLAYER, 4]).unwrap();
+        let id = world.creatures().next().unwrap().0;
+        let enemy = PointedCursorState {
+            explored: true, hovered: Some(HoverTarget::Creature(id)), ..PointedCursorState::default()
+        };
+        assert!(!enemy.own_interactive);
+        assert_eq!(enemy.flower_hover(), Some(id));
+        assert_eq!(PointedCursorState { taggable: true, ..enemy }.flower_hover(), None);
+        assert_eq!(PointedCursorState { explored: false, ..enemy }.flower_hover(), None);
+        assert_eq!(PointedCursorState { hovered: None, ..enemy }.flower_hover(), None);
+        assert_eq!(PointedCursorState::default().flower_hover(), None);
+    }
+
+    #[test]
     fn cursor_follows_interaction_state() {
         let empty = PointedCursorState::default();
         assert_eq!(cursor_kind(None, empty, false, false), CursorKind::Idle);
@@ -12308,9 +12393,12 @@ mod tests {
 
     #[test]
     fn gold_delivery_uses_the_original_activity_icon() {
-        assert_eq!(flower_center_icon(2, true, true), "GUI/moods/SJ-Take_Gold");
-        assert_eq!(flower_center_icon(2, true, false), "GUI/moods/SL-02");
-        assert_eq!(flower_center_icon(2, false, true), "GUI/moods/SL-02");
+        use creature_view::FlowerCenter;
+        use ok_game::scene_entities::FlowerActivity;
+        assert_eq!(flower_center_icon(2, FlowerCenter::Activity(FlowerActivity::TakeGold)), "GUI/moods/SJ-Take_Gold");
+        assert_eq!(flower_center_icon(2, FlowerCenter::Level), "GUI/moods/SL-02");
+        assert_eq!(flower_center_icon(2, FlowerCenter::Angry), "GUI/moods/SM-Angry");
+        assert_eq!(flower_center_icon(2, FlowerCenter::NoLair), "GUI/moods/SJ-Rest");
     }
 
     #[test]
@@ -12466,9 +12554,9 @@ mod tests {
     fn no_lights_means_no_light() {
         // R1: без источников и без ambient всё чёрное.
         let field = LightField::default();
-        assert_eq!(field.contribution([3.0, 1.0, 4.0]), [0.0, 0.0, 0.0]);
+        assert_eq!(field.contribution([3.0, 1.0, 4.0], 1.0), [0.0, 0.0, 0.0]);
         let ambient = AmbientGrid::default();
-        assert_eq!(ambient.at(3.0, 4.0), [0.0, 0.0, 0.0]);
+        assert_eq!(ambient.at(3.0, 4.0), ([0.0, 0.0, 0.0], 1.0));
     }
 
     #[test]
@@ -12556,14 +12644,85 @@ mod tests {
         let grid = AmbientGrid {
             width: 2,
             height: 1,
-            colors: vec![[255, 0, 0], [0, 255, 0]],
+            texels: vec![[255, 0, 0, 255], [0, 255, 0, 255]],
         };
-        assert_eq!(grid.at(0.0, 0.0), [1.0, 0.0, 0.0]);
-        assert_eq!(grid.at(1.0, 0.0), [0.0, 1.0, 0.0]);
+        assert_eq!(grid.at(0.0, 0.0), ([1.0, 0.0, 0.0], 1.0));
+        assert_eq!(grid.at(1.0, 0.0), ([0.0, 1.0, 0.0], 1.0));
         // На границе тайлов — 50/50.
-        let middle = grid.at(0.5, 0.0);
+        let (middle, _) = grid.at(0.5, 0.0);
         assert!((middle[0] - 0.5).abs() < 1e-6);
         assert!((middle[1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fog_blends_vertex_ambient_and_masks_coloured_light_before_torch_yield() {
+        let grid = AmbientGrid {
+            width: 2, height: 1, texels: vec![[255, 0, 0, 255], [0, 0, 0, 0]],
+        };
+        // Two bilinear samples multiplied, not a nearest-tile test or a
+        // blend of already-multiplied texels: (0.5 colour) * (0.5 explored).
+        assert_eq!(grid.at(0.5, 0.0), ([0.25, 0.0, 0.0], 0.5));
+        assert_eq!(grid.at(1.0, 0.0), ([0.0; 3], 0.0));
+
+        let p = [0.5, 0.0, 0.0];
+        let mut torch = test_light(p, [1.0, 0.0, 0.0], 1.0, 1.5);
+        torch.flags = LIGHT_FLAG_TORCH;
+        let mut glow = test_light(p, [0.0, 0.0, 1.0], 1.0, 1.5);
+        glow.flags = LIGHT_FLAG_UNEXPLORED | LIGHT_FLAG_YIELDS_TO_TORCHES;
+        let field = LightField::new(vec![torch, glow]);
+        assert_eq!(field.contribution(p, 1.0), [1.0, 0.0, 0.0]);
+        assert_eq!(field.contribution(p, 0.5), [0.5, 0.0, 0.5]);
+        assert_eq!(field.contribution(p, 0.0), [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn moving_wall_light_obeys_fog_in_both_cached_and_uncached_paths() {
+        let grid = AmbientGrid {
+            width: 2, height: 1, texels: vec![[0, 0, 0, 255], [0, 0, 0, 0]],
+        };
+        let p = [1.0, 0.0, 0.0];
+        let wall = Vertex { x:p[0], y:p[1], z:p[2], color:0x7fff_ffff, u:0.0,v:0.0 };
+        let base = LightField::new(vec![test_light(p, [1.0, 1.0, 1.0], 1.0, 1.5)]);
+        let mut cursor = test_light(p, [0.0, 0.5, 0.0], 1.0, 1.5);
+        cursor.flags = LIGHT_FLAG_UNEXPLORED | LIGHT_FLAG_SMOOTH_FALLOFF;
+        let dynamic = LightField::new(vec![cursor]);
+        let fields = [&base, &dynamic];
+        let mut full = [wall];
+        apply_lighting_slice(&mut full, &fields, &grid);
+        assert_eq!(full[0].color, 0x7f00_8000);
+        let (mut cache, mut samples, mut sums) = ([wall], [[f32::NAN; 4]], [[0.0; 3]]);
+        assert_eq!(apply_lighting_cached_slice(&mut cache, &mut samples, &mut sums, &fields, &grid),0);
+        assert_eq!(cache[0].color,full[0].color);
+        assert_eq!(apply_lighting_cached_slice(&mut cache, &mut samples, &mut sums, &fields, &grid),1);
+        assert_eq!(cache[0].color,full[0].color);
+        apply_lighting_cached_slice(&mut cache, &mut samples, &mut sums, &[&base], &grid);
+        assert_eq!(cache[0].color, 0x7f00_0000);
+    }
+
+    #[test]
+    #[ignore = "requires original Level1 data via DK2_ROOT"]
+    fn authored_level1_fog_updates_surface_lighting_after_script_reveal() {
+        use std::path::{Path, PathBuf};
+        let root = PathBuf::from(std::env::var_os("DK2_ROOT").unwrap());
+        let map = ok_assets::kwd::resolve_real_file_name(&root, Path::new("Data/Editor/Maps/Level1.kwd")).unwrap();
+        let mut kwd = KwdFile::load(map).unwrap();
+        kwd.load_level_set(&root).unwrap();
+        let players = kwd.players.as_ref().unwrap().keys().copied().collect::<Vec<_>>();
+        let mut world = ok_game::World::new(&kwd, &players).unwrap();
+        world.enable_fog_of_war(&kwd, LOCAL_PLAYER);
+        let before = MapSceneSnapshot::new(&world, &kwd, LOCAL_PLAYER);
+        let (x, z) = before.tiles().map(|tile| (tile.x, tile.y)).find(|&(x,z)|
+            x > 1 && z > 1 && !before.is_explored(x,z)).unwrap();
+        let field = LightField::new(vec![test_light([x as f32,0.0,z as f32], [0.2,0.0,0.0],1.0,1.5)]);
+        let sample = |map:&MapSceneSnapshot| {
+            let grid=AmbientGrid::from_world(map,&kwd);
+            let (_,alpha)=grid.at(x as f32,z as f32);
+            (alpha,field.contribution([x as f32,0.0,z as f32],alpha))
+        };
+        assert_eq!(sample(&before),(0.0,[0.0;3]));
+        world.fog_of_war_mut().unwrap().reveal_script_tiles(&[(x,z)],true);
+        let after = MapSceneSnapshot::new(&world, &kwd, LOCAL_PLAYER);
+        assert_eq!(sample(&after),(1.0,[0.2,0.0,0.0]));
     }
 
     #[test]

@@ -244,13 +244,15 @@ impl World {
         // `DecaySystem` идёт раньше `ChickenSpawnSystem`: вольные куры
         // умирают до подсчёта лимита `MAX_FREE_RANGE_CHICKENS_PER_PLAYER`.
         self.tick_chicken_decay(kwd, game_time);
-        if self.hatcheries.is_empty() {
-            return;
-        }
+        // The Java ChickenSpawnSystem clock runs even before the first
+        // hatchery is built. Its room clock is stamped at construction time.
         // `timeElapsed` системы: сумма `tpf` с её старта, отдельно от
         // `GameTimeController` (в Java это два разных счётчика, и
         // `lastSpawnTime` хранит именно этот).
         self.chicken_spawn_time += f64::from(tpf);
+        if self.hatcheries.is_empty() {
+            return;
+        }
         let elapsed = self.chicken_spawn_time;
         let first_delay = self.level_variable(MiscType::ChickenGenerationTimePerHatchery.value());
         let max_free_range = self.level_variable(MiscType::MaxFreeRangeChickensPerPlayer.value());
@@ -888,6 +890,45 @@ mod tests {
         );
         let world = World::new(&kwd, &[PLAYER, OTHER]).unwrap();
         (kwd, world)
+    }
+
+    #[test]
+    fn late_hatcheries_get_their_own_first_delay_not_the_time_before_construction() {
+        let (mut kwd, _) = hatchery_world();
+        const FLOOR: u8 = 42;
+        kwd.terrain_tiles.as_mut().unwrap().insert(FLOOR, Terrain {
+            terrain_id: FLOOR, flags: terrain_flag::OWNABLE, ..Terrain::default()
+        });
+        for tile in &mut kwd.map.as_mut().unwrap().tiles {
+            if tile.terrain_id == HATCH { tile.terrain_id = FLOOR; }
+        }
+        kwd.vars.variables.get_mut(&MiscType::ChickenGenerationTimePerHatchery.value()).unwrap().value = 5.0;
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let mut rng = JavaRandom::new(21);
+        let tick = |world: &mut World, rng: &mut JavaRandom| {
+            world.game_time += 1.0;
+            world.tick_chicken_spawn(&kwd, world.game_time, 1.0, rng);
+        };
+        let build = |world: &mut World, tile: (u16, u16)| {
+            let def = &kwd.rooms.as_ref().unwrap()[&HATCHERY_ROOM_ID];
+            world.build_room_tile(&kwd, tile.0, tile.1, def, PLAYER);
+            world.tile(tile.0, tile.1).unwrap().room_id.unwrap()
+        };
+        assert!(world.hatcheries.is_empty());
+        for _ in 0..120 { tick(&mut world, &mut rng); }
+        let first = build(&mut world, (1, 1));
+        for _ in 0..4 { tick(&mut world, &mut rng); }
+        let second = build(&mut world, (3, 3));
+        assert_ne!(first, second);
+        assert_eq!(world.hatcheries[&first].used_capacity, 0);
+        tick(&mut world, &mut rng);
+        assert_eq!(world.hatcheries[&first].used_capacity, 1, "first hatchery: first egg at t=125");
+        assert_eq!(world.hatcheries[&second].used_capacity, 0);
+        for _ in 0..3 { tick(&mut world, &mut rng); }
+        assert_eq!(world.hatcheries[&second].used_capacity, 0, "new room does not backfill old eggs");
+        tick(&mut world, &mut rng);
+        assert_eq!(world.hatcheries[&second].used_capacity, 1);
+        assert_eq!(world.chickens().count(), 2);
     }
 
     /// E15: захват инкубатора сбрасывает `ChickenGenerator` нового владельца.

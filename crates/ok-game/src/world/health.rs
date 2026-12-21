@@ -764,6 +764,7 @@ impl World {
     /// `removePossession` (золото и логово) и мгновенное исчезновение, без
     /// `Death` и без отсчёта `DEAD_BODY_DIES_AFTER_SECONDS`.
     pub(super) fn remove_creature(&mut self, kwd: &KwdFile, id: WorldCreatureId) {
+        self.release_creature_possession(id);
         self.drop_loot(kwd, id);
         self.remove_lair(id);
         let position = {
@@ -802,7 +803,8 @@ impl World {
     pub(super) fn tick_death(&mut self, kwd: &KwdFile, tpf: f32) {
         let decay = f64::from(misc_value(kwd, MiscType::DeadBodyDiesAfterSeconds) as i32);
         let now = self.game_time;
-        for creature in &mut self.creatures {
+        for index in 0..self.creatures.len() {
+            let creature = &mut self.creatures[index];
             if creature.removed || creature.condition != CreatureCondition::Dead {
                 continue;
             }
@@ -816,7 +818,10 @@ impl World {
                 .dead_body_since
                 .is_some_and(|start| now - start >= decay)
             {
+                self.release_creature_possession(WorldCreatureId(index));
+                let creature = &mut self.creatures[index];
                 creature.removed = true;
+                creature.mana_generation = 0;
             }
         }
     }

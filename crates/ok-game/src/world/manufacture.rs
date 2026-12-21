@@ -1096,6 +1096,53 @@ mod tests {
     }
 
     #[test]
+    fn authored_crates_keep_script_payload_and_respect_placeable_storage() {
+        use ok_assets::kwd::catalog::{object_flag, GameObject};
+        use ok_assets::kwd::things::ObjectThing;
+
+        let (mut kwd, _, _) = fixture();
+        // Object 40 also supplies the manufactured trap 1, but Java does
+        // not infer that product from a crate's model.
+        for (object_id, flags) in [
+            (40, object_flag::PLACEABLE | object_flag::CAN_BE_PICKED_UP),
+            (41, 0),
+        ] {
+            kwd.objects.get_or_insert_with(BTreeMap::new).insert(object_id, GameObject {
+                object_id,
+                flags: object_flag::OBJECT_TYPE_CRATE | flags,
+                ..GameObject::default()
+            });
+            kwd.things.as_mut().unwrap().push(Thing::Object(ObjectThing {
+                object_id, pos_x: 1, pos_y: 1, player_id: OWNER, keeper_spell_id: 1,
+                ..ObjectThing::default()
+            }));
+        }
+        let mut world = World::new(&kwd, &[OWNER]).unwrap();
+        let (loose, _) = world.objects().find(|(_, o)| o.object_id == 40).unwrap();
+        let (nonplaceable, _) = world.objects().find(|(_, o)| o.object_id == 41).unwrap();
+        let spell_crate = CrateComponent { kind: ResearchableType::Spell, type_id: 1 };
+        assert_eq!(world.crate_components.get(&loose.0), Some(&spell_crate));
+        assert_eq!(world.crate_components.get(&nonplaceable.0), Some(&spell_crate));
+        let order = world.next_manufacture_order(&kwd, OWNER).expect("crate is not a built trap");
+        assert_eq!((order.kind, order.type_id), (ResearchableType::Trap, 1));
+
+        let room = world.tile(1, 1).unwrap().room_id.unwrap();
+        world.tick_loose_objects(&kwd);
+        world.tick_loose_objects(&kwd);
+        let storage = &world.workshops[&room];
+        assert_eq!(storage.crates.len(), 1);
+        assert_eq!(storage.crates[0].object, loose);
+        assert_eq!(storage.crates[0].kind, ResearchableType::Spell);
+        let held = world.take_hand_object_by_id(OWNER, loose).expect("authored crate picked up");
+        assert!(world.object(loose).is_none());
+        assert!(world.drop_hand_object_at_for_player(held, (2, 1), OWNER));
+        world.tick_loose_objects(&kwd);
+        assert_eq!(world.crate_components.get(&loose.0), Some(&spell_crate));
+        assert_eq!(world.workshops[&room].crates[0].object, loose);
+        assert_eq!(world.workshops[&room].crates.len(), 1);
+    }
+
+    #[test]
     fn loose_placeable_crate_stacks_without_waiting_for_an_imp() {
         use ok_assets::kwd::catalog::{object_flag, GameObject};
 

@@ -233,7 +233,7 @@ impl World {
         // GameLoopManager: ManaCalculatorLogic между ChickenSpawnSystem и
         // PossessedSystem/CreatureAiSystem
         self.tick_mana(kwd, tpf);
-        self.tick_possessed_logic_with_triggers(kwd, tpf, Some(&mut *triggers));
+        self.tick_possessed_logic_with_triggers(kwd, tpf, rng, Some(&mut *triggers));
         // GameLoopManager: SummonedReaperSystem после PossessedSystem и перед
         // CreatureAiSystem; мана Жнеца уже учтена на этом такте (C17).
         self.tick_summoned_reapers(kwd, time);

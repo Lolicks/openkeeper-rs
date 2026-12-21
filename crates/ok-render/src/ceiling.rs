@@ -468,19 +468,21 @@ impl CeilingBatch {
     {
         // (позиция, радиус, интенсивность, цвет), smooth, torch, yields.
         let lights: Vec<_> = lights.into_iter().collect();
-        self.compute_local_brightness(|_| lights.iter().copied());
+        self.compute_local_brightness(|_| lights.iter().copied()
+            .map(|(light, smooth, torch, yields)| (light, smooth, torch, yields, 1.0)));
     }
 
     /// Обход только источников, попавших в ячейку сетки данной вершины.
     pub(crate) fn compute_local_brightness<L>(&mut self, nearby: impl Fn([f32; 3]) -> L)
     where
-        L: IntoIterator<Item = (([f32; 3], f32, f32, [f32; 3]), bool, bool, bool)>,
+        L: IntoIterator<Item = (([f32; 3], f32, f32, [f32; 3]), bool, bool, bool, f32)>,
     {
         for vertex in &mut self.vertices {
             let mut sum = [0.0f32; 3];
             let mut yielding = [0.0f32; 3];
             let mut torch_strength = 0.0f32;
-            for ((position, radius, intensity, color), smooth, torch, yields) in nearby(vertex.position) {
+            for ((position, radius, intensity, color), smooth, torch, yields, visibility) in nearby(vertex.position) {
+                if visibility <= 0.0 { continue; }
                 // `dkPointLightContribution` возвращает `lightColor * min(k, 1)`:
                 // насыщение по k до умножения на цвет (в `source_brightness`
                 // уже внутри).
@@ -491,7 +493,7 @@ impl CeilingBatch {
                     radius,
                     intensity,
                     smooth,
-                );
+                ) * visibility;
                 if k <= 0.0 {
                     continue;
                 }
@@ -1432,6 +1434,11 @@ mod tests {
         assert!(plain[0] > 0.0 && plain[0] < 1.0);
         assert_eq!(plain[0], plain[1]);
         assert_eq!(plain[1], plain[2]);
+        let (args, smooth, torch, yields) = light;
+        batch.compute_local_brightness(|_| [(args, smooth, torch, yields, 0.5)]);
+        assert_eq!(batch.vertices[0].brightness, plain.map(|c| c * 0.5));
+        batch.compute_local_brightness(|_| [(args, smooth, torch, yields, 0.0)]);
+        assert_eq!(batch.vertices[0].brightness, [0.0; 3]);
 
         // Только факел.
         let torch = (([0.0, 3.0, 0.0], 1.5, 1.0, [1.0, 1.0, 1.0]), false, true, false);

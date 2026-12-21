@@ -2172,6 +2172,18 @@ impl World {
                 regeneration_time: None,
                 decay: None,
             });
+            // Java ObjectsController.loadObject(Thing.Object) passes SPELL
+            // and keeperSpellId for authored objects. A Crate component is
+            // independent of PLACEABLE and of the model's manufacture uses.
+            if flags & object_flag::OBJECT_TYPE_CRATE != 0 {
+                self.crate_components.insert(
+                    id.0,
+                    manufacture::CrateComponent {
+                        kind: ResearchableType::Spell,
+                        type_id: object.keeper_spell_id as i16,
+                    },
+                );
+            }
             // `Thing.Object.trigger_id`: корень триггера экземпляра.
             if object.trigger_id != 0 {
                 self.object_trigger_ids.insert(id, object.trigger_id);

@@ -30,7 +30,7 @@ use super::super::combat::java_distance;
 use super::super::ThingFlag;
 use super::{CreatureAgent, GameEvent, GameEventType, World, WorldCreatureId};
 use crate::movement::PlanePoint;
-use crate::navigation::get_cost;
+use crate::navigation::{get_cost, JavaRandom};
 
 /// `CreatureController.ATTACK_WORK_MODIFIER`: перезарядка делится на него.
 const ATTACK_WORK_MODIFIER: f32 = 0.8;
@@ -191,31 +191,34 @@ impl World {
     /// взводится на старте вселения (выстрел `PossessCreature` в
     /// `shots.rs`). `false` — существа нет или вселения не было.
     pub fn end_possession(&mut self, id: WorldCreatureId) -> bool {
-        let owner_id = {
-            let Some(creature) = self.creatures.get_mut(id.0) else {
-                return false;
-            };
-            if creature.removed || creature.possessed_movement.is_none() {
-                return false;
-            }
-            let owner_id = creature.owner_id;
-            creature.possessed_movement = None;
-            creature.stop_navigation();
-            creature.clear_tasks();
-            creature.dig_work = None;
-            creature.haul_work = None;
-            // Java пишет `CreatureAi(IDLE)` напрямую; здесь вход в `IDLE`
-            // отложен флагом до такта ИИ (как оттаивание заморозки), иначе
-            // `IDLE.enter` такта ИИ не исполнится.
-            creature.landed_pending_idle = true;
-            owner_id
-        };
-        self.end_possession_mana(id);
-        self.gold_work.remove(&id);
-        if let Some(keeper) = self.keeper_mut(owner_id) {
-            keeper.set_possession(false);
+        if !self.creature(id).is_some_and(|creature|
+            !creature.removed && creature.possessed_movement.is_some()
+        ) {
+            return false;
         }
+        self.release_creature_possession(id);
+        let creature = &mut self.creatures[id.0];
+        creature.stop_navigation();
+        creature.clear_tasks();
+        // A still-living creature returns to IDLE on its AI tick.
+        creature.landed_pending_idle = true;
+        self.gold_work.remove(&id);
         true
+    }
+
+    /// PossessedSystem.processDeletedEntities releases the player's camera
+    /// and mana even if the controlled entity disappeared. Unlike the normal
+    /// end_possession path, deletion must not enqueue a new idle state.
+    pub(crate) fn release_creature_possession(&mut self, id: WorldCreatureId) {
+        let creature = &mut self.creatures[id.0];
+        let owner_id = creature.owner_id;
+        let was_controlled = creature.possessed_movement.take().is_some();
+        let had_drain = self.end_possession_mana(id);
+        if was_controlled || had_drain {
+            if let Some(keeper) = self.keeper_mut(owner_id) {
+                keeper.set_possession(false);
+            }
+        }
     }
 
     /// `Party` component для правил партии (N14): `party_id` = `None` —
@@ -274,13 +277,14 @@ impl World {
     /// Вызывается сразу после `ManaCalculatorLogic`, независимо от частоты руления.
     #[cfg(test)]
     pub(crate) fn tick_possessed_logic(&mut self, kwd: &KwdFile, tpf: f32) {
-        self.tick_possessed_logic_with_triggers(kwd, tpf, None);
+        self.tick_possessed_logic_with_triggers(kwd, tpf, &mut JavaRandom::new(0), None);
     }
 
     pub(in crate::world) fn tick_possessed_logic_with_triggers(
         &mut self,
         kwd: &KwdFile,
         tpf: f32,
+        rng: &mut JavaRandom,
         mut triggers: Option<&mut crate::TriggerSystem>,
     ) {
         // Проверка маны: `timeElapsed - manaCheckTime >= 1`. Успешная
@@ -324,7 +328,7 @@ impl World {
             }
             let held = movement.attack_held;
             let press_time = movement.attack_press_time;
-            self.execute_possessed_attack(kwd, id, triggers.as_deref_mut());
+            self.execute_possessed_attack(kwd, id, rng, triggers.as_deref_mut());
             // Отпущенная атака расходует своё единственное нажатие, даже
             // если перезарядка взмах не пустила; новое нажатие за время
             // взмаха не затираем.
@@ -343,7 +347,7 @@ impl World {
     /// окружающих тайлах, рабочий без цели копает впереди. Дальность
     /// ближнего боя не учитывается.
     fn execute_possessed_attack(
-        &mut self, kwd: &KwdFile, id: WorldCreatureId,
+        &mut self, kwd: &KwdFile, id: WorldCreatureId, rng: &mut JavaRandom,
         triggers: Option<&mut crate::TriggerSystem>,
     ) {
         let (melee, position, rotation, owner_id, worker) = {
@@ -395,7 +399,7 @@ impl World {
             event.target_id = i32::from(target_type_id);
             self.emit_game_event(event);
         } else if worker {
-            self.dig_tile_in_front_with_triggers(kwd, id, (position, rotation), owner_id, time, triggers);
+            self.dig_tile_in_front_with_triggers(kwd, id, rng, triggers);
         }
     }
 
@@ -443,21 +447,17 @@ impl World {
         nearest.map(|(_, target)| target)
     }
 
-    /// `digTileInFront`: рабочий вселённого копает тайл строго по
-    /// доминирующей оси взгляда, если местность твёрдая (а не
-    /// `IMPENETRABLE` без золота). Золото от добычи — существу в пределах
-    /// `max_gold`; излишек в Java падает кучей под ноги, здесь не
-    /// материализуется (нет генератора случайных смещений в сигнатуре).
+    /// digTileInFront passes the actual worker to damageTile, then invokes
+    /// CreatureController.addGold just like a normal mining task.
     fn dig_tile_in_front_with_triggers(
         &mut self,
         kwd: &KwdFile,
         id: WorldCreatureId,
-        pose: (PlanePoint, f32),
-        owner_id: u8,
-        time: f64,
+        rng: &mut JavaRandom,
         triggers: Option<&mut crate::TriggerSystem>,
     ) -> bool {
-        let (position, rotation) = pose;
+        let creature = &self.creatures[id.0];
+        let (position, rotation, owner_id) = (creature.pose.position, creature.pose.rotation, creature.owner_id);
         let facing_x = rotation.sin();
         let facing_z = rotation.cos();
         let (mut tile_x, mut tile_y) = (tile_coord(position[0]), tile_coord(position[1]));
@@ -483,14 +483,10 @@ impl World {
         if !solid || (impenetrable && gold_on_tile <= 0) {
             return false;
         }
-        let gold = self.damage_tile_with_worker(kwd, (x, y), owner_id, None, triggers);
-        self.creatures[id.0].melee.started_at = Some(time);
+        let gold = self.damage_tile_with_worker(kwd, (x, y), owner_id, Some(id), triggers);
+        self.creatures[id.0].melee.started_at = Some(self.game_time);
         if gold > 0 {
-            let creature = &mut self.creatures[id.0];
-            let room = creature.max_gold - creature.gold;
-            if room > 0 {
-                creature.gold += gold.min(room);
-            }
+            self.give_mined_gold(kwd, id, gold, rng);
         }
         true
     }
@@ -1073,4 +1069,99 @@ mod tests {
 
         assert_eq!(world.creatures[worker.0].melee.started_at, Some(0.0));
     }
+
+    #[test]
+    fn possessed_worker_mines_at_own_efficiency_and_keeps_all_released_gold() {
+        use crate::level_simulation::{LevelSimulation, PlayerWorldAction};
+        use std::time::Duration;
+
+        // A real possession attack from the session queue, aimed north at
+        // a neutral gold seam. At 80% efficiency the 80 HP hit takes 64 HP,
+        // releasing 640 gold. Only 100 of that fits in the worker's bag.
+        for (carrying, existing, expected_pile) in [(900, 0, 540), (1000, 40, 680)] {
+            let (mut kwd, _) = flat_world(5, 5, &[(2, 3)]);
+            let terrain = kwd.terrain_tiles.as_mut().unwrap().get_mut(&ROCK).unwrap();
+            terrain.starting_health = 100;
+            terrain.max_health = 100;
+            terrain.gold_value = 1000;
+            terrain.destroyed_type_terrain_id = LAND;
+            kwd.map.as_mut().unwrap().tiles[3 * 5 + 2].player_id = 0;
+            kwd.level = Some(LevelInfo { ticks_per_sec: 30, ..LevelInfo::default() });
+            for (kind, value) in [
+                (MiscType::MineGoldHealth, -2400.0),
+                (MiscType::MaxGoldPileOutsideTreasury, 2000.0),
+            ] {
+                let variable_id = kind.value();
+                kwd.vars.variables.insert(variable_id, MiscVariable {
+                    variable_id, value, ..MiscVariable::default()
+                });
+            }
+            let mut world = World::new(&kwd, &[OWNER]).unwrap();
+            let worker = world.push_test_creature([2.1, 2.2], OWNER, true, true);
+            world.creatures[worker.0].gold = carrying;
+            world.creatures[worker.0].max_gold = 1000;
+            world.creatures[worker.0].efficiency = 80;
+            if existing > 0 {
+                world.give_mined_gold(&kwd, worker, existing, &mut crate::navigation::JavaRandom::new(7));
+            }
+            world.keeper_mut(OWNER).unwrap().set_possession(true);
+            assert!(world.set_possessed_movement(worker, [0.0, 0.0], 0.0, 0.0));
+            let mut simulation = LevelSimulation::local_session(&world, 42, OWNER);
+            simulation.queue_player_action(PlayerWorldAction::PossessionAttack {
+                player: OWNER, id: worker, pressed: true,
+            });
+            simulation.advance_to(&mut world, &kwd, Duration::from_millis(34), |_, _| {});
+
+            assert_eq!(world.creature(worker).unwrap().gold, 1000);
+            let piles: Vec<_> = world.objects().filter_map(|(_, o)| {
+                Some((crate::movement::position_tile([o.position[0], o.position[2]]), o.loose_gold?, o.loose_gold_max))
+            }).collect();
+            assert_eq!(piles, vec![(Some((2, 2)), expected_pile, Some(2000))], "excess joins the one pile at the worker's feet");
+            assert_eq!(world.tile(2, 3).unwrap().gold, 360);
+            assert_eq!(1000 + carrying + existing, world.tile(2, 3).unwrap().gold + world.creature(worker).unwrap().gold + expected_pile);
+        }
+    }
+
+    #[test]
+    fn removing_possessed_creature_releases_mana_and_a_scripted_camera_action() {
+        use crate::level_simulation::LevelSimulation;
+        use crate::TriggerEvent;
+        use ok_assets::kwd::catalog::Player;
+        use ok_assets::kwd::things::ActionPoint;
+        use ok_assets::kwd::triggers::{action_type, Trigger, TriggerAction, TriggerCommon};
+        use std::time::Duration;
+
+        let (mut kwd, _, id) = possession_mana_world();
+        // This definition has no GENERATE_DEAD_BODY: a lethal hit deletes
+        // the entity through HealthSystem rather than waiting for corpse decay.
+        kwd.players = Some([(OWNER, Player { player_id: OWNER, trigger_id: 1, ..Player::default() })].into());
+        // World reads the AP at construction; preserve the actual authored keeper creature.
+        kwd.things.as_mut().unwrap().push(Thing::ActionPoint(ActionPoint {
+            id: 7, start_x: 1, end_x: 1, start_y: 1, end_y: 1, ..ActionPoint::default()
+        }));
+        kwd.triggers = Some(vec![Trigger::Action(TriggerAction {
+            common: TriggerCommon {
+                id: 1, data: [("pathId".to_owned(), 5), ("actionPointId".to_owned(), 7)].into(),
+                ..TriggerCommon::default()
+            },
+            action_type: action_type::FOLLOW_CAMERA_PATH,
+        })]);
+        let mut world = World::new(&kwd, &[OWNER]).unwrap();
+        world.creatures[id.0].health = Some(crate::movement::Health { current: 10, maximum: 10 });
+        assert!(world.set_possessed_movement(id, [0., 0.], 0., 0.));
+        assert!(world.start_possession_mana(id, 20));
+        world.keeper_mut(OWNER).unwrap().set_possession(true);
+        world.set_damage(id, 24); // Possession halves the incoming hit.
+        let mut simulation = LevelSimulation::local_session(&world, 7, OWNER);
+        simulation.advance_to(&mut world, &kwd, Duration::from_millis(100), |_, _| {});
+
+        assert!(!world.creatures().any(|(live, _)| live == id));
+        assert!(!world.keeper(OWNER).unwrap().is_possession());
+        assert!(world.possession_drain(id).is_none());
+        assert!(world.possessed_movement(id).is_none());
+        assert_eq!(world.creatures[id.0].mana_generation, 0, "removed units cannot emit mana");
+        assert!(simulation.take_trigger_events().iter().any(|event| matches!(event,
+            TriggerEvent::FollowCameraPath { player_id: OWNER, path_id: 5, action_point_id: 7, .. })));
+    }
+
 }

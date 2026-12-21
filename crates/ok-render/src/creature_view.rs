@@ -73,26 +73,83 @@ const FLOOR_EPSILON: f32 = 0.01;
 #[derive(Default)]
 pub(crate) struct CreatureViews(HashMap<WorldCreatureId, CreatureView>);
 
-#[derive(Default)]
-struct ScriptedFlower(f32);
+const FLOWER_SHOW_SECONDS: f32 = 2.5;
+const FLOWER_STATUS_SECONDS: f32 = 0.5;
 
-impl ScriptedFlower {
-    fn show(&mut self, now: f32, seconds: i32) {
-        if seconds > 0 {
-            // UnitFlowerControl.show extends an already visible interval,
-            // but never shortens it.
-            self.0 = self.0.max(now + seconds as f32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlowerCenter {
+    Level,
+    Activity(ok_game::scene_entities::FlowerActivity),
+    Sad,
+    Angry,
+    NoLair,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FlowerPresentation {
+    pub(crate) center: FlowerCenter,
+    pub(crate) experience: bool,
+}
+
+#[derive(Default)]
+struct CreatureFlower {
+    expires: f32,
+    shown_on_attach: bool,
+    next_status: Option<f32>,
+    status: usize,
+    drawn: Option<FlowerPresentation>,
+}
+
+impl CreatureFlower {
+    fn show(&mut self, now: f32, seconds: f32) {
+        if seconds > 0.0 {
+            // UnitFlowerControl.show: existing duration can only be extended.
+            self.expires = self.expires.max(now + seconds);
         }
     }
 
-    fn visible(&self, now: f32) -> bool {
-        now < self.0
+    fn update(&mut self, now: f32, hovered: bool, icons: [Option<FlowerCenter>; 4]) {
+        // UnitFlowerControl.setSpatial calls show once, and onHover extends
+        // the same 2.5s linger regardless of whether the entity is pickable.
+        let unhappy = icons[2].is_some();
+        // UnitFlowerControl.update calls show if a hidden creature becomes
+        // unhappy. Recovery during this new interval keeps the flower visible.
+        if !self.shown_on_attach || hovered || (unhappy && self.next_status.is_none()) {
+            self.show(now, FLOWER_SHOW_SECONDS);
+            self.shown_on_attach = true;
+        }
+        // Only discontent makes the flower persistent. A health ring
+        // describes health; injury or a tagged terrain tile doesn't show it.
+        if now >= self.expires && !unhappy {
+            self.next_status = None;
+            self.status = 0;
+            self.drawn = None;
+            return;
+        }
+        if self.next_status.is_none() {
+            self.next_status = Some(now + FLOWER_STATUS_SECONDS);
+        } else if self.next_status.is_some_and(|next| now >= next) {
+            // CreatureFlowerControl.changeStatus: skip missing statuses and
+            // advance once, even if a frame took more than half a second.
+            for offset in 1..=icons.len() {
+                let next = (self.status + offset) % icons.len();
+                if icons[next].is_some() {
+                    self.status = next;
+                    break;
+                }
+            }
+            self.next_status = Some(now + FLOWER_STATUS_SECONDS);
+        }
+        self.drawn = Some(FlowerPresentation {
+            center: icons[self.status].unwrap_or(FlowerCenter::Level),
+            experience: self.status == 0,
+        });
     }
 }
 
 struct CreatureView {
     carrying_portal_gem: bool,
-    scripted_flower: ScriptedFlower,
+    flower: CreatureFlower,
     animation: u8,
     clip_time: f64,
     /// Previous audible sample of the KMF action. Fog or changing the action invalidates it.
@@ -115,12 +172,35 @@ struct CreatureView {
 impl CreatureViews {
     pub(crate) fn show_scripted_flower(&mut self, id: WorldCreatureId, now: f32, seconds: i32) {
         if let Some(view) = self.0.get_mut(&id) {
-            view.scripted_flower.show(now, seconds);
+            view.flower.show(now, seconds as f32);
         }
     }
 
-    pub(crate) fn scripted_flower_visible(&self, id: WorldCreatureId, now: f32) -> bool {
-        self.0.get(&id).is_some_and(|view| view.scripted_flower.visible(now))
+    pub(crate) fn update_flowers(
+        &mut self,
+        creatures: &[ok_game::scene_entities::SceneCreature],
+        kwd: &KwdFile,
+        hovered: Option<WorldCreatureId>,
+        now: f32,
+    ) {
+        use ok_game::world::{CreatureMood, REASON_NO_LAIR};
+        for body in creatures.iter().filter(|body| !body.hidden_body) {
+            let Some(flower) = body.flower else { continue };
+            let Some(view) = self.0.get_mut(&body.id) else { continue };
+            let mood = flower.mood.zip(kwd.creatures.as_ref().and_then(|defs| defs.get(&body.creature_id)))
+                .map_or(0, |(mood, def)| mood.state(CreatureMood::runtime_threshold(i32::from(def.attributes.unhappy_threshold))));
+            let reason = mood != 0 && flower.mood.is_some_and(|mood| mood.dominant_reason() == REASON_NO_LAIR);
+            view.flower.update(now, hovered == Some(body.id), [
+                Some(FlowerCenter::Level),
+                flower.activity.map(FlowerCenter::Activity),
+                match mood { 1 => Some(FlowerCenter::Sad), 2 => Some(FlowerCenter::Angry), _ => None },
+                reason.then_some(FlowerCenter::NoLair),
+            ]);
+        }
+    }
+
+    pub(crate) fn flower_presentation(&self, id: WorldCreatureId) -> Option<FlowerPresentation> {
+        self.0.get(&id)?.flower.drawn
     }
 
     /// Как в `CreatureViewSystem`, состояние меняется в конце такта логики,
@@ -149,7 +229,7 @@ impl CreatureViews {
             let view = self.0.entry(id).or_insert(CreatureView {
                 carrying_portal_gem: creature.animation.carrying_portal_gem,
                 previous_step_time: None,
-                scripted_flower: ScriptedFlower::default(),
+                flower: CreatureFlower::default(),
                 animation,
                 clip_time: 0.0,
                 last_position: [creature.position[0], creature.position[2]],
@@ -952,11 +1032,6 @@ pub(crate) fn flower_health_index(current: i32, maximum: i32) -> u8 {
     (i64::from(FLOWER_HEALTH_SEGMENTS) - segments) as u8
 }
 
-/// Порт `UnitFlowerControl.show`/`onHover`: выделение важнее урона.
-pub(crate) fn flower_visible(selected: bool, damaged: bool, impaired: bool) -> bool {
-    selected || damaged || impaired
-}
-
 /// Уровень показывается не длиннее десяти делений.
 #[allow(dead_code)] // Цветок уровня рисуется рендером позже.
 pub(crate) fn flower_level_pips(level: u8) -> u8 {
@@ -1097,18 +1172,73 @@ mod tests {
 
 
     #[test]
-    fn scripted_health_flower_expires_and_shorter_requests_do_not_truncate_it() {
-        let mut flower = ScriptedFlower::default();
-        assert!(!flower.visible(12.0));
-        flower.show(12.0, 3);
-        flower.show(13.0, 1);
-        assert!(flower.visible(14.5));
-        assert!(!flower.visible(15.0));
-        flower.show(14.0, 5);
-        assert!(flower.visible(18.9));
-        assert!(!flower.visible(19.0));
-        flower.show(19.0, 0);
-        assert!(!flower.visible(19.0));
+    fn flower_attach_hover_and_script_requests_share_the_original_timeout() {
+        let mut flower = CreatureFlower::default();
+        let level = [Some(FlowerCenter::Level), None, None, None];
+        flower.update(12.0, false, level);
+        assert!(flower.drawn.is_some());
+        flower.show(13.0, 1.0); // Shorter script can't truncate spawn timeout.
+        flower.update(14.49, false, level);
+        assert!(flower.drawn.is_some());
+        flower.update(14.5, false, level);
+        assert_eq!(flower.drawn, None);
+        flower.update(16.0, true, level);
+        flower.update(17.0, true, level);
+        flower.update(19.49, false, level);
+        assert!(flower.drawn.is_some());
+        flower.update(19.5, false, level);
+        assert_eq!(flower.drawn, None);
+        flower.show(20.0, 4.0);
+        flower.update(23.99, false, level);
+        assert!(flower.drawn.is_some());
+        flower.update(24.0, false, level);
+        assert_eq!(flower.drawn, None);
+    }
+
+    #[test]
+    fn flower_cycles_through_level_activity_mood_reason_and_skips_absent_icons() {
+        use ok_game::scene_entities::FlowerActivity::TakeGold;
+        use FlowerCenter::*;
+        let mut flower = CreatureFlower::default();
+        let full = [Some(Level), Some(Activity(TakeGold)), Some(Angry), Some(NoLair)];
+        let no_activity = [Some(Level), None, Some(Sad), Some(NoLair)];
+        for (time, expected) in [(0.0, Level), (0.49, Level), (0.5, Activity(TakeGold)),
+            (1.0, Angry), (1.5, NoLair), (2.0, Level)] {
+            flower.update(time, false, full);
+            assert_eq!(flower.drawn, Some(FlowerPresentation { center: expected, experience: expected == Level }));
+        }
+        flower.update(2.5, false, no_activity);
+        assert_eq!(flower.drawn.unwrap().center, Sad); // persists after ordinary expiry
+        flower.update(3.0, false, no_activity);
+        assert_eq!(flower.drawn.unwrap().center, NoLair);
+        let calm = [Some(Level), None, None, None];
+        flower.update(3.1, false, calm);
+        assert_eq!(flower.drawn, None);
+        flower.update(3.2, true, full);
+        assert_eq!(flower.drawn.unwrap().center, Level); // hiding resets the cycle
+    }
+
+    #[test]
+    fn a_hidden_flower_gets_a_full_new_interval_when_the_creature_becomes_unhappy() {
+        use FlowerCenter::*;
+        let mut flower = CreatureFlower::default();
+        let calm = [Some(Level), None, None, None];
+        let unhappy = [Some(Level), None, Some(Sad), Some(NoLair)];
+        flower.update(0.0, false, calm);
+        flower.update(3.0, false, calm);
+        assert_eq!(flower.drawn, None);
+        flower.update(4.0, false, unhappy);
+        assert!(flower.drawn.is_some());
+        flower.update(4.2, false, calm);
+        assert!(flower.drawn.is_some()); // recovered before the new show() interval expired
+        flower.update(6.5, false, calm);
+        assert_eq!(flower.drawn, None);
+
+        flower.update(7.0, false, unhappy);
+        flower.update(10.0, false, unhappy);
+        assert!(flower.drawn.is_some()); // past the deadline, because still unhappy
+        flower.update(10.1, false, calm);
+        assert_eq!(flower.drawn, None); // the existing deadline wasn't extended per frame
     }
 
     fn input() -> AnimInput {
@@ -1781,15 +1911,6 @@ mod tests {
         assert_eq!(flower_health_index(80, 100), 1);
         assert_eq!(flower_health_index(79, 100), 1);
         assert_eq!(flower_health_index(81, 100), 0);
-    }
-
-    #[test]
-    fn flower_visibility_prioritizes_selection() {
-        // Полностью здоровое выделенное существо всё равно показывает цветок.
-        assert!(flower_visible(true, false, false));
-        assert!(flower_visible(false, true, false));
-        assert!(flower_visible(false, false, true));
-        assert!(!flower_visible(false, false, false));
     }
 
     #[test]
