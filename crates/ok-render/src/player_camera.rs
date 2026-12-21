@@ -543,6 +543,15 @@ impl PlayerCamera {
         mode.tilt
     }
 
+    /// D3D9's view uses up × forward for positive screen X. Pass its
+    /// X/Z components to audio so panning follows the visible world.
+    pub(crate) fn audio_right(&self) -> [f32; 2] {
+        let right = cross(self.up, self.dir);
+        let l = length(right);
+        if !l.is_finite() || l <= f32::EPSILON { return [1.0, 0.0] }
+        [right[0] / l, right[2] / l]
+    }
+
     /// Порт `setLens`: FOV в радианах (Java переводит в градусы для jME).
     pub fn fov(&self) -> f32 {
         2.0 * self.map_fov_tan.unwrap_or_else(|| lens_fov_scale() / self.lens).atan()
@@ -998,6 +1007,18 @@ mod tests {
         let before = cam.eye;
         cam.chase_gem_reaper(feet, f32::NAN, 1.0);
         assert_eq!(before, cam.eye);
+    }
+
+    #[test]
+    fn audio_right_tracks_camera_yaw_in_the_rendered_coordinate_system() {
+        let mut cam = PlayerCamera::new(alcatraz_preset(), [61.0,61.0]);
+        cam.up = [0.,1.,0.];
+        cam.dir = [0.,0.,1.];
+        assert_eq!(cam.audio_right(),[1.,0.]);
+        cam.dir = [1.,0.,0.];
+        assert_eq!(cam.audio_right(),[0.,-1.]);
+        cam.dir = [0.,0.,-1.];
+        assert_eq!(cam.audio_right(),[-1.,0.]);
     }
 
     #[test]

@@ -175,15 +175,13 @@ pub struct Voice {
     pub source: VoiceSource,
     /// Громкость клипа 0..1.
     pub gain: f32,
-    /// Панорама -1 (слева) .. 1 (справа).
+    /// Manual pan for nonpositional clips; world sources follow the listener.
     pub pan: f32,
     /// Канал громкости.
     pub category: MixCategory,
     /// Позиция источника на карте (`None` — 2D-голос): нужна, чтобы
     /// двигать голос вместе со слоем ambience.
     pub position: Option<Position>,
-    /// Максимальная дистанция слышимости клипа в тайлах (для панорамы).
-    pub max_distance: f32,
 }
 
 impl Voice {
@@ -198,7 +196,6 @@ impl Voice {
             gain: 1.0,
             pan: 0.0,
             position: None,
-            max_distance: 1.0,
             category,
         }
     }
@@ -313,9 +310,34 @@ impl VoiceActivity {
     }
 }
 
+/// The camera's positive screen-x basis, projected onto the map. Keep
+/// its projected length (roll can reduce how much of the plane is lateral).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Listener {
+    pub(crate) position: Position,
+    pub(crate) right: [f32; 2],
+}
+impl Default for Listener {
+    fn default() -> Self {
+        Self { position: Position::default(), right: [1.0, 0.0] }
+    }
+}
+impl Listener {
+    fn pan(self, source: Position) -> f32 {
+        let dx = source.x - self.position.x;
+        let dz = source.y - self.position.y;
+        let distance_sq = dx * dx + dz * dz;
+        if !distance_sq.is_finite() || distance_sq <= f32::EPSILON {
+            return 0.0;
+        }
+        ((dx * self.right[0] + dz * self.right[1]) / distance_sq.sqrt()).clamp(-1.0, 1.0)
+    }
+}
+
 /// Пул голосов и их сведение.
 pub struct Mixer {
     output: OutputMode,
+    listener: Listener,
     slots: Vec<Slot>,
     activity: Arc<VoiceActivity>,
     volumes: Volumes,
@@ -331,6 +353,7 @@ impl Mixer {
         Self {
             activity,
             output: OutputMode::Auto,
+            listener: Listener::default(),
             slots: (0..MAX_VOICES)
                 .map(|_| Slot {
                     head: HeadFilter::default(),
@@ -343,6 +366,10 @@ impl Mixer {
             volumes: volumes.clamped(),
             next_generation: 0,
         }
+    }
+
+    pub(crate) fn set_listener(&mut self, listener: Listener) {
+        self.listener = listener;
     }
 
     pub fn set_output_mode(&mut self, output: OutputMode) {
@@ -423,8 +450,8 @@ impl Mixer {
         }
     }
 
-    /// Двигает голос на карте (`SoundVoice.setPosition`): громкость и
-    /// панорама пересчитываются от нового расстояния, как при запуске.
+    /// Moves a voice and updates distance gain. Pan is applied at mix time,
+    /// using the latest listener pose rather than an event's initial camera.
     pub fn set_voice_position(
         &mut self,
         handle: SoundHandle,
@@ -438,11 +465,6 @@ impl Mixer {
             voice.gain = (REF_DISTANCE
                 / (REF_DISTANCE + ROLLOFF * (distance.max(REF_DISTANCE) - REF_DISTANCE)))
                 .clamp(0.0, 1.0);
-            voice.pan = if voice.max_distance > 0.0 {
-                ((position.x - listener.x) / voice.max_distance).clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
         };
         let mut present = false;
         if let Some(voice) = slot.voice.as_mut() {
@@ -547,7 +569,7 @@ impl Mixer {
                 continue;
             }
             let voice_playing = slot.voice.as_mut().is_some_and(|voice| {
-                mix_slot_clip(voice, &mut slot.head, self.output, &self.volumes,
+                mix_slot_clip(voice, &mut slot.head, self.output, &self.volumes, self.listener,
                     &mut scratch, &mut acc, frames)
             });
             if !voice_playing {
@@ -555,7 +577,7 @@ impl Mixer {
             }
             if let Some(chain) = slot.chain.as_mut() {
                 chain.children.retain_mut(|(child, head)| {
-                    mix_slot_clip(child, head, self.output, &self.volumes,
+                    mix_slot_clip(child, head, self.output, &self.volumes, self.listener,
                         &mut scratch, &mut acc, frames)
                 });
                 if !chain.more_expected && chain.children.is_empty() {
@@ -591,20 +613,17 @@ impl Drop for Mixer {
 
 #[allow(clippy::too_many_arguments)]
 fn mix_slot_clip(
-    voice: &mut Voice, head: &mut HeadFilter, output: OutputMode, volumes: &Volumes,
+    voice: &mut Voice, head: &mut HeadFilter, output: OutputMode, volumes: &Volumes, listener: Listener,
     scratch: &mut Vec<f32>, acc: &mut [f32], frames: usize,
 ) -> bool {
     let volume = volumes.gain(voice.category);
-    let binaural = output == OutputMode::Headphones && voice.position.is_some();
-    if !binaural {
-        return mix_voice(voice, volume, acc, frames);
+    let pan = voice.position.map_or(voice.pan, |position| listener.pan(position));
+    if output != OutputMode::Headphones || voice.position.is_none() {
+        return mix_voice(voice, volume, pan, acc, frames);
     }
     scratch.resize(acc.len(), 0.0);
     scratch.fill(0.0);
-    let pan = voice.pan;
-    voice.pan = 0.0;
-    let playing = mix_voice(voice, volume, scratch, frames);
-    voice.pan = pan;
+    let playing = mix_voice(voice, volume, 0.0, scratch, frames);
     head.add(scratch, acc, pan);
     playing
 }
@@ -615,7 +634,7 @@ fn mix_slot_clip(
 /// (не-зацикленный клип). Источник [`VoiceSource::Stream`] кончается, когда
 /// запись завершена (`PcmRing::finish`) и буфер вычерпан; пока запись идёт,
 /// недостающие кадры отдаются тишиной, а не завершают голос.
-fn mix_voice(voice: &mut Voice, category_gain: f32, out: &mut [f32], frames: usize) -> bool {
+fn mix_voice(voice: &mut Voice, category_gain: f32, pan: f32, out: &mut [f32], frames: usize) -> bool {
     match &mut voice.source {
         VoiceSource::Clip {
             samples,
@@ -629,12 +648,12 @@ fn mix_voice(voice: &mut Voice, category_gain: f32, out: &mut [f32], frames: usi
             *looped,
             voice.gain,
             category_gain,
-            voice.pan,
+            pan,
             out,
             frames,
         ),
         VoiceSource::Stream(ring) => {
-            mix_stream_voice(ring, voice.gain, category_gain, voice.pan, out, frames)
+            mix_stream_voice(ring, voice.gain, category_gain, pan, out, frames)
         }
     }
 }
@@ -790,6 +809,38 @@ fn mix_stream_voice(
 mod tests {
 
     #[test]
+    fn rotation_rebalances_already_playing_world_sound_but_not_movie_stereo() {
+        let mut mixer = Mixer::new(full_volume());
+        let mut world = voice(&[1000; 16], SAMPLE_RATE, MixCategory::Sfx);
+        world.position = Some(Position::new(1.0, 0.0));
+        let handle = mixer.add(world).unwrap();
+        let movie = [125, 250].repeat(8);
+        let _movie = mixer.add(voice(&movie, SAMPLE_RATE, MixCategory::Movie)).unwrap();
+        assert_eq!(mixer.mix_frames(1), [125, 1250]);
+        mixer.set_listener(Listener { right:[-1.0, 0.0], ..Listener::default() });
+        assert!(mixer.is_playing(handle), "turning doesn't restart or cancel the sound");
+        assert_eq!(mixer.mix_frames(1), [1125, 250]);
+        mixer.set_listener(Listener { right:[0.0, 1.0], ..Listener::default() });
+        assert_eq!(mixer.mix_frames(1), [1125, 1250]);
+    }
+
+    #[test]
+    fn chain_children_and_moved_sources_follow_current_camera_axis() {
+        let mut mixer = Mixer::new(full_volume());
+        let parent = mixer.add(voice(&[0; 16], SAMPLE_RATE, MixCategory::Sfx)).unwrap();
+        assert!(mixer.start_chain(parent));
+        let mut world = voice(&[1200; 16], SAMPLE_RATE, MixCategory::Sfx);
+        world.position = Some(Position::new(0.0, 1.0));
+        mixer.add_chain_child(parent, world);
+        mixer.set_listener(Listener { right:[0.0,1.0], ..Listener::default() });
+        assert_eq!(mixer.mix_frames(1), [0, 1200]);
+        assert!(mixer.set_voice_position(parent, Position::new(0.0,-1.0), Position::default()));
+        assert_eq!(mixer.mix_frames(1), [1200, 0]);
+        mixer.set_listener(Listener { position:Position::new(0.0,-1.0), right:[0.0,1.0] });
+        assert_eq!(mixer.mix_frames(1), [1200, 1200]);
+    }
+
+    #[test]
     fn overlapping_repeater_children_share_the_root_handle_and_stop() {
         let mut mixer = Mixer::new(full_volume());
         let root = mixer.add(voice(&[1000; 16], SAMPLE_RATE, MixCategory::Sfx)).unwrap();
@@ -938,7 +989,6 @@ mod tests {
                 pan: 0.0,
                 category: MixCategory::Movie,
                 position: None,
-                max_distance: 1.0,
             })
             .unwrap();
 
@@ -973,7 +1023,6 @@ mod tests {
                 pan: 0.0,
                 category: MixCategory::Movie,
                 position: None,
-                max_distance: 1.0,
             })
             .unwrap();
 
@@ -997,7 +1046,6 @@ mod tests {
                 pan: 0.0,
                 category: MixCategory::Movie,
                 position: None,
-                max_distance: 1.0,
             })
             .unwrap();
 
@@ -1030,7 +1078,6 @@ mod tests {
                 pan: 0.0,
                 category: MixCategory::Movie,
                 position: None,
-                max_distance: 1.0,
             })
             .unwrap();
 

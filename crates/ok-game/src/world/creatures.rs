@@ -1494,6 +1494,13 @@ impl WorldCreature {
 
     /// `unassingCurrentTask`/`setAssignedTask`: снять задачу существа, какая бы ни была.
     pub(super) fn clear_tasks(&mut self) {
+        if self.hero_objective_kind == objective::SEND_TO_ACTION_POINT {
+            // Unassign the task, not the scripted objective, when combat or
+            // manual handling interrupts an action-point visit.
+            self.hero_objective_target = self.hero_objective_action_point_id;
+            self.waypoint_destination = None;
+            self.waypoint_step = None;
+        }
         self.research_work = None;
         self.train_work = None;
         self.manufacture_work = None;

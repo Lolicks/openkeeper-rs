@@ -483,7 +483,7 @@ impl World {
                 | objective::JAIL_BREAK
                 | objective::KILL_PLAYER
         ) {
-            self.hero_objective_update(kwd, id, time);
+            self.tick_hero_objective(kwd, id, time, rng);
         }
         if self.creatures[id.0].ai_state.is_none() {
             self.change_state(kwd, id, def, AiState::Idle, time, rng);
@@ -1047,6 +1047,15 @@ impl World {
                 return true;
             }
         }
+        // Java keeps an explicit WAIT or a finished waypoint chain at its
+        // post, without falling through to basic needs or another job.
+        let creature = &self.creatures[id.0];
+        if creature.hero_objective_kind == objective::WAIT
+            || (creature.hero_objective_kind == objective::SEND_TO_ACTION_POINT
+                && creature.hero_objective_target == 0)
+        {
+            return true;
+        }
         // Цель KILL_PLAYER у взбунтовавшегося: задача KillPlayer к Сердцу
         // хранителя-цели
         if self.follow_objective(kwd, id) {
@@ -1181,6 +1190,14 @@ impl World {
     /// `WORK.update`: из прерываний перенесены голод, сон и жалованье.
     fn work_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, def: &Creature, time: f64, rng: &mut JavaRandom) {
         if self.should_flee_or_attack(kwd, id, def, time, rng) {
+            return;
+        }
+        let creature = &self.creatures[id.0];
+        if creature.hero_objective_kind == objective::SEND_TO_ACTION_POINT
+            && (creature.waypoint_destination.is_some() || creature.waypoint_step.is_some())
+        {
+            // The tick_hero_objective path runs the waypoint task. It is
+            // distinct from research, including its invalid-task transition.
             return;
         }
         if let Some(work) = self.creatures[id.0].eat_work {

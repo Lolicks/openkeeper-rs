@@ -7490,13 +7490,13 @@ impl App {
     /// вниз — точка взгляда на полу (`getLookAt`).
     fn update_audio_listener(&self) {
         let Some(audio) = &self.audio else { return };
-        let position = if self.camera.dir[1] < -0.01 {
+        let position = if self.possession_view.is_none() && self.camera.dir[1] < -0.01 {
             let [x, y] = self.camera.look_at_point();
             Position::new(x, y)
         } else {
             Position::new(self.camera.eye[0], self.camera.eye[2])
         };
-        audio.set_listener(position);
+        audio.set_listener_pose(position, self.camera.audio_right());
     }
 
     /// Порт `MusicLevelState.update` + `SoundState.update` для музыки:

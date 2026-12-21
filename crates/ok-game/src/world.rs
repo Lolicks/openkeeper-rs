@@ -467,12 +467,13 @@ pub struct HandObject {
     object: WorldObject,
     chicken: Option<(WorldObjectId, hatchery::ChickenInHand)>,
     banner: Option<WorldObjectId>,
-    crate_id: Option<WorldObjectId>,
+    /// Crates and library items keep their entity ID across pickup and drop.
+    restore_id: Option<WorldObjectId>,
 }
 
 impl From<WorldObject> for HandObject {
     fn from(object: WorldObject) -> Self {
-        Self { object, chicken: None, banner: None, crate_id: None }
+        Self { object, chicken: None, banner: None, restore_id: None }
     }
 }
 
@@ -1713,7 +1714,18 @@ impl World {
             }
             self.held_crate_owners.insert(id, object.owner_id);
         }
-        Some(HandObject { object, chicken: chicken.map(|chicken| (id, chicken)), banner, crate_id })
+        let library_item = object.library_item.is_some();
+        if library_item {
+            // GameWorldController.putToKeeperHand notifies the original room
+            // after removing Position. On pickup the shelf must not keep this ID.
+            for storage in self.libraries.values_mut() {
+                if storage.detach(id) {
+                    break;
+                }
+            }
+        }
+        let restore_id = crate_id.or_else(|| library_item.then_some(id));
+        Some(HandObject { object, chicken: chicken.map(|chicken| (id, chicken)), banner, restore_id })
     }
 
     /// Порт `DropValidator.canDrop` для предмета: не SOLID, только своя
@@ -1992,7 +2004,7 @@ impl World {
         drop_on: Option<WorldCreatureId>,
         player_id: u8,
     ) -> bool {
-        let HandObject { mut object, chicken, banner, crate_id } = held;
+        let HandObject { mut object, chicken, banner, restore_id } = held;
         if !x.is_finite() || !z.is_finite() || tile.0 >= self.width || tile.1 >= self.height {
             return false;
         }
@@ -2022,7 +2034,7 @@ impl World {
 
         object.position = [x, FLOOR_HEIGHT, z];
         object.rotation = 0.0;
-        if let Some(id) = crate_id {
+        if let Some(id) = restore_id {
             self.held_crate_owners.remove(&id);
             self.objects[id.0] = Some(object);
         } else if let Some(id) = banner {

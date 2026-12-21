@@ -221,7 +221,7 @@ enum Command {
         reply: SyncSender<Option<u32>>,
     },
     TickThrottle(u64),
-    SetListener(Position),
+    SetListener(mixer::Listener),
     SetOutputMode(crate::mixer::OutputMode),
     SetVolumes(Volumes),
     SetPaused(bool),
@@ -502,9 +502,16 @@ impl AudioEngine {
         let _ = self.tx.send(Command::TickThrottle(elapsed_ms));
     }
 
-    /// Двигает слушателя (позиционные громкость и панорама).
+    /// Moves the listener with the default (positive X to the right) axis.
     pub fn set_listener(&self, pos: Position) {
-        let _ = self.tx.send(Command::SetListener(pos));
+        self.set_listener_pose(pos, [1.0, 0.0]);
+    }
+
+    /// Moves and turns the listener. The right basis is already projected
+    /// onto X/Z by the renderer and needs no device-specific camera types.
+    pub fn set_listener_pose(&self, position: Position, right: [f32; 2]) {
+        let right = if right.iter().all(|r| r.is_finite()) { right } else { [1.0, 0.0] };
+        let _ = self.tx.send(Command::SetListener(mixer::Listener { position, right }));
     }
 
     pub fn set_output_mode(&self, mode: crate::mixer::OutputMode) {
@@ -897,7 +904,6 @@ impl EngineState {
                     pan: 0.0,
                     category,
                     position: None,
-                    max_distance: 1.0,
                 };
                 if !self.mixer.set_voice(slot, voice) {
                     let _ = reply.send(PcmStreamHandle {
@@ -955,7 +961,10 @@ impl EngineState {
                 let _ = reply.send(self.mixer.is_playing(handle));
             }
             Command::TickThrottle(elapsed_ms) => self.throttle.tick(elapsed_ms),
-            Command::SetListener(pos) => self.listener = pos,
+            Command::SetListener(listener) => {
+                self.listener = listener.position;
+                self.mixer.set_listener(listener);
+            }
             Command::SetOutputMode(mode) => self.mixer.set_output_mode(mode),
             Command::SetVolumes(volumes) => self.mixer.set_volumes(volumes),
             Command::SetPaused(paused) => {
@@ -1130,9 +1139,9 @@ impl EngineState {
         Some(handle)
     }
 
-    /// Декодирует клип в голос и считает позиционную громкость/панораму.
+    /// Декодирует клип и проверяет дальность; микшер панорамирует по текущей камере.
     fn decode_voice(&self, clip: &ClipRequest, pos: Option<Position>) -> Option<Voice> {
-        let (distance_gain, pan) = self.spatial(clip, pos)?;
+        let distance_gain = self.spatial(clip, pos)?;
         let decoded = match decoder::decode_clip(&clip.to_sdt_clip()) {
             Ok(decoded) => decoded,
             Err(error) => {
@@ -1150,10 +1159,9 @@ impl EngineState {
                 looped: clip.looping,
             },
             gain,
-            pan,
+            pan: 0.0,
             category: clip.category,
             position: pos.filter(|_| clip.max_distance > 0.0),
-            max_distance: qmixer_maximum_in_tiles(clip.max_distance),
         })
     }
 
@@ -1200,10 +1208,10 @@ impl EngineState {
         }
     }
 
-    /// Громкость расстояния и панорама; `None` — источник вне слышимости.
-    fn spatial(&self, clip: &ClipRequest, pos: Option<Position>) -> Option<(f32, f32)> {
+    /// Громкость расстояния; `None` — источник вне слышимости.
+    fn spatial(&self, clip: &ClipRequest, pos: Option<Position>) -> Option<f32> {
         let Some(position) = pos else {
-            return Some((1.0, 0.0));
+            return Some(1.0);
         };
         let max_distance = qmixer_maximum_in_tiles(clip.max_distance);
         let distance = self.listener.distance(position);
@@ -1212,12 +1220,7 @@ impl EngineState {
         }
         let gain =
             REF_DISTANCE / (REF_DISTANCE + ROLLOFF * (distance.max(REF_DISTANCE) - REF_DISTANCE));
-        let pan = if max_distance > 0.0 {
-            ((position.x - self.listener.x) / max_distance).clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
-        Some((gain, pan))
+        Some(gain)
     }
 }
 

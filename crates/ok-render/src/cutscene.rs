@@ -26,6 +26,20 @@ pub const READING_DELAY_SECONDS: f32 = 2.0;
 /// Частота кадров ролика (значение `TgqFile::fps` в Java-эталоне).
 pub const MOVIE_FPS: u32 = 25;
 
+/// Java MovieState disables letterbox below 1.6; MovieMaterial otherwise
+/// scales the UV of one axis by the authored frame aspect (or its reciprocal).
+/// Drawing the unmodified frame in this rect reproduces the shader's valid
+/// UV interval; outside it the viewport stays black.
+pub(crate) fn movie_frame_rect(width: f32, height: f32, frame: (u32,u32)) -> [f32;4] {
+    if width < height * 1.6 {
+        return [0.0, 0.0, width, height];
+    }
+    let aspect = frame.0.max(1) as f32 / frame.1.max(1) as f32;
+    let w = width / (1.0/aspect).max(1.0);
+    let h = height / aspect.max(1.0);
+    [(width-w)*0.5, (height-h)*0.5, w, h]
+}
+
 /// Имя текстуры кадра для `TextureCache::put` (постоянное для всех кадров).
 pub const FRAME_TEXTURE_NAME: &str = "cutscene_frame";
 
@@ -548,6 +562,14 @@ mod tests {
             movie: "${menu.1}".to_string(),
             speech_id: speech,
         }
+    }
+
+    #[test]
+    fn movie_quad_matches_java_widescreen_shader_and_narrow_fill() {
+        assert_eq!(movie_frame_rect(1024.0,768.0,(640,360)),[0.0,0.0,1024.0,768.0]);
+        assert_eq!(movie_frame_rect(1280.0,720.0,(640,360)),[0.0,157.5,1280.0,405.0]);
+        assert_eq!(movie_frame_rect(1600.0,1000.0,(400,800)),[400.0,0.0,800.0,1000.0]);
+        assert_eq!(movie_frame_rect(1599.0,1000.0,(400,800)),[0.0,0.0,1599.0,1000.0]);
     }
 
     #[test]

@@ -127,6 +127,19 @@ impl LibraryStorage {
         self.special_objects.iter().copied()
     }
 
+    /// Detach the slot, not the item's position: keeper pickup has already
+    /// removed Position and its event must retain the original shelf coordinates.
+    pub(super) fn detach(&mut self, id: WorldObjectId) -> bool {
+        for items in self.slots.values_mut() {
+            if let Some(index) = items.iter().position(|&item| item == id) {
+                items.remove(index);
+                self.special_objects.remove(&id);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Индекс напольной мебели (порядок создания) со свободным местом —
     /// API для `research.rs`; сам предмет хранится по тайлу в `slots`.
     pub(super) fn find_shelf(
@@ -245,15 +258,11 @@ impl World {
         let Some(storage) = self.libraries.get_mut(&room_index) else {
             return false;
         };
-        for items in storage.slots.values_mut() {
-            if let Some(index) = items.iter().position(|&item| item == id) {
-                items.remove(index);
-                storage.special_objects.remove(&id);
-                self.lower_library_item(id);
-                return true;
-            }
+        if !storage.detach(id) {
+            return false;
         }
-        false
+        self.lower_library_item(id);
+        true
     }
 
     /// Убирает напольный шкаф и освобождает его содержимое (`furnitureChanged`).
@@ -442,6 +451,41 @@ mod tests {
             regeneration_time: None,
             decay: None,
         })
+    }
+
+    #[test]
+    fn picked_up_library_book_releases_its_shelf_before_next_placement_and_capture() {
+        use crate::player_hand_input::{HandFeedback, HandInput, PickTarget, PlayerHands};
+        use ok_assets::kwd::catalog::object_flag::CAN_BE_PICKED_UP;
+
+        let (mut kwd, _) = library_world();
+        kwd.objects.as_mut().unwrap().get_mut(&OBJECT_SPELL_BOOK_ID).unwrap().flags |= CAN_BE_PICKED_UP;
+        let mut world = World::new(&kwd, &[PLAYER]).unwrap();
+        let tile = (3, 3);
+        let room = world.tile(tile.0, tile.1).unwrap().room_id.unwrap();
+        let book = spawn_book(&mut world, tile.0, tile.1, ResearchableType::Spell, 1);
+        assert!(world.store_library_item(room, book, Some(tile)));
+        let mut hands = PlayerHands::default();
+        assert_eq!(hands.apply(&mut world, &kwd, PLAYER + 1, HandInput::Pick(PickTarget::Object(book))), None);
+        assert_eq!(world.library(room).unwrap().used_capacity(), 1);
+        assert_eq!(hands.apply(&mut world, &kwd, PLAYER, HandInput::Pick(PickTarget::Object(book))),
+            Some(HandFeedback::Picked));
+        assert!(world.object(book).is_none());
+        let other = spawn_book(&mut world, tile.0, tile.1, ResearchableType::Spell, 1);
+        // Old code dereferenced the missing first item here ("stored object").
+        assert!(world.store_library_item(room, other, Some(tile)));
+        assert_eq!(world.library(room).unwrap().stored_objects().collect::<Vec<_>>(), vec![other]);
+        world.capture_library_items(room, PLAYER + 1);
+        assert_eq!(world.object(other).unwrap().owner_id, PLAYER + 1);
+        let serial = hands.entries(PLAYER)[0].serial;
+        assert_eq!(hands.apply(&mut world, &kwd, PLAYER, HandInput::Drop {
+            serial, tile, point: [3.0, 3.0], on: None
+        }), Some(HandFeedback::Dropped { gold: false }));
+        assert!(hands.entries(PLAYER).is_empty());
+        world.tick_loose_objects(&kwd);
+        assert_eq!(world.library(room).unwrap().used_capacity(), 2);
+        assert!(world.library(room).unwrap().stored_objects().any(|id| id == book));
+        assert_eq!(world.object(book).unwrap().owner_id, PLAYER);
     }
 
     #[test]

@@ -2550,16 +2550,36 @@ impl TriggerSystem {
             }
         }
         for (id, owner) in authored.into_iter().flatten() {
-            let key = (TriggerInstanceKind::Creature, id);
-            if let Some(&index) = self.instance_keys.get(&key) {
-                self.instance_controls[index].player_id = Some(owner);
-            } else if let Some(mut control) = TriggerControl::load(triggers, id, Some(owner)) {
-                control.instance_kind = Some(TriggerInstanceKind::Creature);
-                self.instance_keys.insert(key, self.instance_controls.len());
-                self.instance_controls.push(control);
+            self.load_authored_thing(triggers, TriggerInstanceKind::Creature, id, owner);
+        }
+        // The Java Object/Door controllers own a KWD trigger even when its
+        // Thing could not be placed. Player/level branches of the tree are
+        // active; instance-only predicates require a bound entity.
+        for thing in kwd.things.iter().flatten() {
+            match thing {
+                Thing::Object(object) => self.load_authored_thing(
+                    triggers, TriggerInstanceKind::Object, object.trigger_id, object.player_id,
+                ),
+                Thing::Door(door) => self.load_authored_thing(
+                    triggers, TriggerInstanceKind::Door, door.trigger_id, door.player_id,
+                ),
+                _ => {}
             }
         }
         self.load_instance_controls(triggers, world, false);
+    }
+
+    fn load_authored_thing(
+        &mut self, triggers: &[Trigger], kind: TriggerInstanceKind, trigger_id: u16, owner: u8,
+    ) {
+        let key = (kind, trigger_id);
+        if let Some(&index) = self.instance_keys.get(&key) {
+            self.instance_controls[index].player_id = Some(owner);
+        } else if let Some(mut control) = TriggerControl::load(triggers, trigger_id, Some(owner)) {
+            control.instance_kind = Some(kind);
+            self.instance_keys.insert(key, self.instance_controls.len());
+            self.instance_controls.push(control);
+        }
     }
 
     fn bind_creature_controls(
@@ -2693,7 +2713,10 @@ impl TriggerSystem {
         let key = (instance.kind(), trigger_id);
         if dedup {
             if let Some(&index) = self.instance_keys.get(&key) {
-                self.instance_controls[index].bind_instance(instance, player_id);
+                // Java setThing only replaces the entity; PlayerTriggerControl's
+                // authoring owner must survive loot/capture/replacement.
+                let control = &mut self.instance_controls[index];
+                control.bind_instance(instance, control.player_id);
                 self.bound_instances.insert(instance);
                 return;
             }
@@ -3906,6 +3929,69 @@ mod tests {
 
         assert_eq!(world.action_points()[0].trigger_id, 7);
         assert_eq!(world.hero_parties()[0].trigger_id, 8);
+    }
+
+    #[test]
+    fn authored_door_and_object_trees_run_unbound_and_keep_the_scenario_owner() {
+        use ok_assets::kwd::things::ObjectThing;
+
+        let mut kwd = instance_kwd(
+            vec![
+                always_active(5, 1, 12, 6),
+                text_action(6, 0, 41),
+                generic(12, target_type::DOOR_DESTROYED, None, 1, 0, 13, &[]),
+                text_action(13, 0, 43),
+                always_active(7, 1, 0, 8),
+                text_action(8, 0, 42),
+            ],
+            vec![
+                instance_door(5),
+                Thing::Object(ObjectThing {
+                    pos_x: 1, trigger_id: 7, object_id: 1, player_id: 3,
+                    ..ObjectThing::default()
+                }),
+            ],
+        );
+        // The authored KWD is present even when these placements aren't in
+        // the world. Do not confuse an unbound door with a destroyed door.
+        let things = kwd.things.take();
+        let mut world = build_world(&kwd, &[3, 4]);
+        kwd.things = things;
+        let mut system = TriggerSystem::new();
+        for _ in 0..3 {
+            system.tick(&kwd, &mut world, 0.0, 0.0);
+        }
+        assert_eq!(system.take_events(), [
+            TriggerEvent::DisplayTextString { player_id: 3, text_id: 42, trigger_id: 8 },
+            TriggerEvent::DisplayTextString { player_id: 3, text_id: 41, trigger_id: 6 },
+        ]);
+        let door_key = (TriggerInstanceKind::Door, 5);
+        let object_key = (TriggerInstanceKind::Object, 7);
+        let door_index = system.instance_keys[&door_key];
+        let object_index = system.instance_keys[&object_key];
+        assert!(system.instance_controls[door_index].instance.is_none());
+        assert!(system.instance_controls[object_index].instance.is_none());
+
+        let mut runtime = instance_kwd(Vec::new(), kwd.things.clone().unwrap());
+        let Some(Thing::Object(object)) = runtime.things.as_mut().and_then(|things| things.get_mut(1)) else {
+            panic!("object fixture");
+        };
+        object.player_id = 4;
+        let mut world = build_world(&runtime, &[3, 4]);
+        for _ in 0..3 {
+            system.tick(&kwd, &mut world, 0.0, 0.0);
+        }
+        assert!(system.take_events().is_empty(), "one-shot branches were not reset on binding");
+        assert_eq!(system.instance_controls[object_index].player_id, Some(3));
+        assert!(matches!(system.instance_controls[object_index].instance, Some(TriggerInstance::Object(_))));
+        let door = world.doors_at((0, 0)).next().unwrap().0;
+        assert!(world.remove_door(door));
+        for _ in 0..3 {
+            system.tick(&kwd, &mut world, 0.0, 0.0);
+        }
+        assert_eq!(system.take_events(), [
+            TriggerEvent::DisplayTextString { player_id: 3, text_id: 43, trigger_id: 13 },
+        ]);
     }
 
     /// U27/U26: корень из `Thing.Door.trigger_id` привязан к двери, а

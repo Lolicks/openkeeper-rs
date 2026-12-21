@@ -36,12 +36,8 @@
 //! `ROOM_WANTED` (как `assign_research_task`); для пыток —
 //! `try_assign_torture` с её просьбой о Пыточной.
 //!
-//! Не перенесены: `CreatureFallSystem` (падение и уход из подземелья —
-//! существо в портале так и стоит, `CreatureFall` с него не снимается),
-//! событие `CREATURE_SULK` и анимация `ANGRY` (логики не меняют),
-//! `removeFromRoomStrorage` (существа в хранилищах
-//! комнат в Rust нет). Удаления комнат в Rust нет,
-//! поэтому `Leave.isValid` (портал не снесён) всегда истинно.
+//! `Leave` запускает обычное падение в портал (`tick_creature_falls`);
+//! `Sulk` публикует `CREATURE_SULK`, а вид существа подбирает `ANGRY`.
 
 use ok_assets::kwd::catalog::TileConstruction;
 use ok_assets::kwd::creatures::{job_type, Creature, JobPreference};
@@ -286,7 +282,7 @@ impl World {
             job_type::SULK => self.assign_sulk_task(kwd, id, def),
             job_type::LEAVE => self.assign_leave_task(kwd, id, false),
             job_type::EXPLORE => {
-                let Some(tile) = self.explore_job_tile(kwd, id) else { return false };
+                let Some(tile) = self.explore_job_tile(kwd, id, rng) else { return false };
                 self.set_mood_work(id, MoodWork::new(MoodTask::Explore, tile));
                 true
             }
@@ -317,7 +313,7 @@ impl World {
             job_type::DRINK => self.drink_available(kwd, id, rng),
             job_type::SULK => self.sulk_job_tile(kwd, id, def).is_some(),
             job_type::LEAVE => self.leave_work(kwd, id, false).is_some(),
-            job_type::EXPLORE => self.explore_job_tile(kwd, id).is_some(),
+            job_type::EXPLORE => self.explore_job_tile(kwd, id, rng).is_some(),
             job_type::REBEL => self.leave_work(kwd, id, true).is_some()
                 || i16::from(self.creatures[id.0].owner_id) != GOOD_PLAYER_ID,
             _ => false,
@@ -388,14 +384,16 @@ impl World {
     }
 
     /// `EXPLORE`: до 20 случайных тайлов (x, затем y), первый ничейный, не
-    /// твёрдый и достижимый.
-    fn explore_job_tile(&mut self, kwd: &KwdFile, id: WorldCreatureId) -> Option<Point> {
+    /// твёрдый и достижимый. Броски принадлежат тому же потоку Utils
+    /// игровой логики, что и выбор пути при блуждании и работы в комнате.
+    /// И проба наличия работы, и её назначение расходуют этот поток.
+    fn explore_job_tile(&self, kwd: &KwdFile, id: WorldCreatureId, rng: &mut JavaRandom) -> Option<Point> {
         if self.width == 0 || self.height == 0 {
             return None;
         }
         for _ in 0..EXPLORE_TRIES {
-            let x = self.utils_random.next_int(u32::from(self.width)) as u16;
-            let z = self.utils_random.next_int(u32::from(self.height)) as u16;
+            let x = rng.next_int(u32::from(self.width)) as u16;
+            let z = rng.next_int(u32::from(self.height)) as u16;
             let Some(tile) = self.tile(x, z) else { continue };
             if tile.owner_id == NEUTRAL_PLAYER_ID
                 && !Self::has_flag(kwd, tile.terrain_id, terrain_flag::SOLID)
@@ -419,7 +417,14 @@ impl World {
             MoodTask::KillPlayer { keeper } => {
                 self.creatures[id.0].kill_player == Some(keeper) && self.kill_player_present(keeper)
             }
-            MoodTask::Leave { .. } | MoodTask::Rebel | MoodTask::Explore => true,
+            // Java Leave держит ссылку на конкретный контроллер портала.
+            // У удалённого/заменённого инстанса не остаётся привязанных тайлов.
+            MoodTask::Leave { room } => self.rooms.get(room as usize).is_some_and(|instance| {
+                instance.coordinates.iter().any(|&(x, z)| {
+                    self.tile(x, z).is_some_and(|tile| tile.room_id == Some(room))
+                })
+            }),
+            MoodTask::Rebel | MoodTask::Explore => true,
         }
     }
 
@@ -470,7 +475,7 @@ impl World {
         let duration = work.duration;
         match work.task {
             MoodTask::Sulk => self.sulk(kwd, id, work, time),
-            // Leave.executeTask: CreatureFall(PORTAL_DROP); падение не перенесено
+            // Leave.executeTask: CreatureFall(PORTAL_DROP) подхватит система падения.
             MoodTask::Leave { .. } => self.creatures[id.0].falling = true,
             MoodTask::Rebel => {
                 if duration * f32::from(self.logic_ticks_per_second()) > TICKS_BEFORE_TURNING {
@@ -844,6 +849,76 @@ mod tests {
         world.banners.clear();
         assert!(world.find_mood_job(&kwd, id, &def, 10.0, &mut rng), "no banner: mood job given");
         assert!(world.creatures[id.0].mood_work.is_some());
+    }
+
+    /// `TaskManager`: проба EXPLORE выбирает точку, но не назначает её;
+    /// назначение использует следующие броски общего генератора задач.
+    #[test]
+    fn explore_probe_and_assignment_continue_the_room_and_wander_random_stream() {
+        let (kwd, mut world) = fixture(&[(OWNER, 2, 2)]);
+        let id = WorldCreatureId(0);
+        let def = definition(&kwd);
+        for tile in &mut world.tiles {
+            tile.owner_id = NEUTRAL_PLAYER_ID;
+        }
+        // java.util.Random(67): кровать 1485, проба (6, 2), работа (0, 4).
+        let mut rng = JavaRandom::new(67);
+        world.set_utils_random_seed(1);
+        assert_eq!(rng.next_int(2048), 1485);
+        assert!(world.other_happy_job_available(&kwd, id, def, job_type::EXPLORE, 0.0, &mut rng));
+        assert!(world.creatures[id.0].mood_work.is_none());
+        assert!(world.assign_job(&kwd, id, def, job_type::EXPLORE, 0.0, &mut rng));
+        let work = world.creatures[id.0].mood_work.expect("Explore task");
+        assert_eq!(work.task, MoodTask::Explore);
+        assert_eq!(work.tile, (0, 4));
+        assert_eq!(rng.next_int(100), 93);
+    }
+
+    /// `Leave.isValid`: нельзя упасть в пустоту, если прежнего портала уже нет.
+    #[test]
+    fn leaving_creature_cancels_task_if_portal_instance_is_removed() {
+        use ok_assets::kwd::catalog::{room_flag, Room};
+        use ok_assets::kwd::terrain::Terrain;
+
+        let (mut kwd, _) = fixture(&[(OWNER, 1, 1)]);
+        let portal_terrain = 10_u8;
+        let portal = Room {
+            room_id: 12,
+            terrain_id: portal_terrain,
+            tile_construction: TileConstruction::ThreeByThree,
+            flags: room_flag::PLACEABLE_ON_LAND,
+            ..Room::default()
+        };
+        kwd.rooms = Some([(portal.room_id, portal.clone())].into());
+        kwd.rooms_by_terrain_id = Some([(portal_terrain, portal)].into());
+        kwd.terrain_tiles.as_mut().unwrap().insert(portal_terrain, Terrain {
+            terrain_id: portal_terrain,
+            flags: terrain_flag::ROOM | terrain_flag::OWNABLE,
+            destroyed_type_terrain_id: 1,
+            ..Terrain::default()
+        });
+        let map = kwd.map.as_mut().unwrap();
+        for z in 2..=4 {
+            for x in 2..=4 {
+                map.tiles[(z * u32::from(WIDTH) + x) as usize].terrain_id = portal_terrain;
+            }
+        }
+        let mut world = World::new(&kwd, &[OWNER]).unwrap();
+        let id = WorldCreatureId(0);
+        let def = definition(&kwd);
+        let mut rng = JavaRandom::new(0);
+        assert!(world.assign_leave_task(&kwd, id, false));
+        let work = world.creatures[id.0].mood_work.expect("Leave task");
+        assert_eq!(work.tile, (3, 3));
+        assert!(world.mood_work_valid(id, &work));
+        world.creatures[id.0].ai_state = Some(AiState::Work);
+
+        // Удаление меняет инстанс комнаты; старый task не оживает.
+        world.destroy_room_tiles(&kwd, &[work.tile]);
+        assert!(!world.mood_work_valid(id, &work));
+        world.mood_work_update(&kwd, id, def, work, 1.0, &mut rng);
+        assert!(world.creatures[id.0].mood_work.is_none());
+        assert!(!world.creatures[id.0].falling);
     }
 
     /// `chooseOnWeight`: одна работа выбирается всегда; из двух

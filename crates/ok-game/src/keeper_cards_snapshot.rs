@@ -6,7 +6,7 @@ use ok_assets::kwd::{creatures::creature_flag, KwdFile};
 use crate::{
     player_research::PlayerResearchControl,
     researchable::ResearchableType,
-    world::{CreatureCondition, CreatureMood, WorldCreature, WorldCreatureId, OBJECT_HEART_ID},
+    world::{map_info::WORKSHOP_ROOM_ID, CreatureCondition, CreatureMood, WorldCreature, WorldCreatureId, OBJECT_HEART_ID},
     World,
 };
 
@@ -67,6 +67,8 @@ pub struct KeeperCardsSnapshot {
     pub spells: Vec<ResearchCardFacts>,
     pub doors: Vec<ResearchCardFacts>,
     pub traps: Vec<ResearchCardFacts>,
+    /// PlayerState.hasWorkshop drives the manufacture card tint, not gold.
+    pub has_workshop: bool,
     pub spell_recharge: Vec<(i16, f32)>,
 }
 
@@ -136,6 +138,7 @@ impl KeeperCardsSnapshot {
         if matches!(scope, CardScope::All | CardScope::Workshop) {
             snapshot.doors = research_cards(world, kwd, player, ResearchableType::Door);
             snapshot.traps = research_cards(world, kwd, player, ResearchableType::Trap);
+            snapshot.has_workshop = world.room_type_count(player, WORKSHOP_ROOM_ID) > 0;
         }
         Some(snapshot)
     }
@@ -243,6 +246,50 @@ mod tests {
         terrain::{terrain_flag, Terrain},
         BridgeTerrainType, GameMap, Tile,
     };
+
+    #[test]
+    fn workshop_hud_tracks_live_owned_workshops_including_last_sale() {
+        use ok_assets::kwd::{catalog::room_flag, LevelInfo};
+        use std::time::Duration;
+
+        let workshop = Room {
+            room_id: WORKSHOP_ROOM_ID, terrain_id: 2,
+            flags: room_flag::BUILDABLE | room_flag::PLACEABLE_ON_LAND,
+            ..Room::default()
+        };
+        let tile = |terrain_id, player_id| Tile {
+            terrain_id, player_id, bridge: BridgeTerrainType::None, unknown: 0,
+        };
+        let kwd = KwdFile {
+            level: Some(LevelInfo { ticks_per_sec: 20, ..LevelInfo::default() }),
+            map: Some(GameMap {
+                width: 4, height: 2,
+                tiles: vec![tile(1, 3), tile(2, 3), tile(1, 3), tile(2, 4),
+                            tile(1, 3), tile(1, 3), tile(1, 3), tile(1, 4)],
+            }),
+            terrain_tiles: Some([
+                (1, Terrain { terrain_id: 1, flags: terrain_flag::OWNABLE, ..Default::default() }),
+                (2, Terrain { terrain_id: 2, flags: terrain_flag::OWNABLE | terrain_flag::ROOM,
+                    destroyed_type_terrain_id: 1, ..Default::default() }),
+            ].into()),
+            rooms: Some([(WORKSHOP_ROOM_ID, workshop.clone())].into()),
+            rooms_by_terrain_id: Some([(2, workshop)].into()),
+            ..Default::default()
+        };
+        let mut world = World::new(&kwd, &[3, 4]).unwrap();
+        let has_workshop = |world: &World, player| {
+            KeeperCardsSnapshot::capture(world, &kwd, player, CardScope::Workshop).unwrap().has_workshop
+        };
+        assert!(has_workshop(&world, 3));
+        assert!(has_workshop(&world, 4));
+
+        let mut sim = crate::level_simulation::LevelSimulation::local_session(&world, 0, 3);
+        sim.queue_room_sell((1, 0), (1, 0), 3);
+        sim.advance_to(&mut world, &kwd, Duration::from_millis(500), |_, _| {});
+        assert!(!has_workshop(&world, 3), "selling the last Workshop must shade only its owner");
+        assert!(has_workshop(&world, 4));
+        assert!(!KeeperCardsSnapshot::capture(&world, &kwd, 3, CardScope::All).unwrap().has_workshop);
+    }
 
     #[test]
     fn owner_card_snapshot_survives_pickup_and_new_research() {

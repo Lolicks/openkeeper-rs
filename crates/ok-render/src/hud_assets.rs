@@ -1159,8 +1159,8 @@ impl HudAssets {
                 } else {
                     tab_item_index_at(area, items.len(), scroll, x, y)
                 };
-                if let Some(index) = index {
-                    return Some(HudAction::Item(active_tab, items[index].id, items[index].kind));
+                if let Some(item) = index.and_then(|index| items.get(index)).filter(|item| item.enabled) {
+                    return Some(HudAction::Item(active_tab, item.id, item.kind));
                 }
             }
         }
@@ -1465,22 +1465,8 @@ fn draw_tab_items(
                 color: 0xFFFF_FFFF,
             },
         });
-        // Иконка недоступного (неизученного) типа затемняется и без клика:
-        // `createIcon` с `enabled=false` (`GUI_I_TAB_ELEMENT_DISABLED`).
-        if !item.enabled {
-            commands.push(DrawCommand {
-                rect,
-                kind: DrawKind::Solid { color: 0x8000_0000 },
-            });
-        }
-        // Нехватает золота/маны: `onCustom colorBar #000000AA
-        // customKey="unaffordable"` (`updateRoomAffordability` и
-        // `updateSpellAffordability`).
-        if item.enabled && !item.affordable {
-            commands.push(DrawCommand {
-                rect,
-                kind: DrawKind::Solid { color: 0xAA00_0000 },
-            });
+        if let Some(color) = item.card_shade() {
+            commands.push(DrawCommand { rect, kind: DrawKind::Solid { color } });
         }
         draw_item_research(commands, rect, item);
         // Nifty: the separately selected tool stays selected while the
@@ -2245,8 +2231,49 @@ mod tests {
         commands.clear();
         draw_tab_items(&mut commands, area, HudTab::Workshop, &items, &available, state);
         assert!(!image_texture(&commands, FLASH_HILIGHT));
-        assert!(commands.iter().any(|c| c.rect == texture_rect(&commands, "disabled")
-            && matches!(c.kind, DrawKind::Solid { color: 0x8000_0000 })));
+        assert!(!commands.iter().any(|c| c.rect == texture_rect(&commands, "disabled")
+            && matches!(c.kind, DrawKind::Solid { .. })));
+    }
+
+    #[test]
+    fn workshop_hud_cards_dim_only_without_workshop_and_still_take_clicks() {
+        use ok_game::keeper_cards_snapshot::{KeeperCardsSnapshot, ResearchCardFacts};
+        use crate::hud::hud_items_from_snapshot;
+        let mut cards = KeeperCardsSnapshot {
+            doors: vec![ResearchCardFacts { id: 1, discovered: true, affordable: false, ..Default::default() }],
+            traps: vec![ResearchCardFacts { id: 2, discovered: false, affordable: false, ..Default::default() }],
+            ..Default::default()
+        };
+        let mut kwd = ok_assets::kwd::KwdFile::default();
+        kwd.doors = Some([(1, ok_assets::kwd::catalog2::Door {
+            door_id: 1,
+            gui_icon: Some(ok_assets::kwd::art::ArtResource {
+                name: "known_door".into(), flags: 0, type_raw: 0, r#type: None,
+                sometimes_one: 0, start_af: None, end_af: None, unknown_n: None,
+                data: ok_assets::kwd::art::ArtResourceData::None,
+            }),
+            ..Default::default()
+        })].into());
+        let mut assets = assets();
+        for has_workshop in [true, false, true] {
+            cards.has_workshop = has_workshop;
+            let state = HudUiState {
+                active_tab: HudTab::Workshop,
+                active_items: Some(hud_items_from_snapshot(&kwd, &cards, HudTab::Workshop)),
+                ..Default::default()
+            };
+            let commands = assets.commands(1024.0, 768.0, &HudValues::default(), &state);
+            let tinted = |rect| commands.iter().any(|c| c.rect == rect && matches!(c.kind,
+                DrawKind::Solid { color: 0x8000_0000 | 0xAA00_0000 }));
+            let door = texture_rect(&commands, "known_door");
+            let unknown = texture_rect(&commands, "gui/traps/w-tba");
+            assert_eq!(tinted(door), !has_workshop);
+            assert!(!tinted(unknown), "disabled card uses authored TBA art");
+            let click = |[x, y, w, h]: [f32; 4]| assets.hit_with_items(x + w / 2.0, y + h / 2.0,
+                state.active_items.as_deref(), HudTab::Workshop, 0);
+            assert_eq!(click(door), Some(HudAction::Item(HudTab::Workshop, 1, HudItemKind::Door)));
+            assert_eq!(click(unknown), None);
+        }
     }
 
     #[test]

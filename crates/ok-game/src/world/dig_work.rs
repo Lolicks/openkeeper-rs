@@ -943,7 +943,7 @@ impl World {
         if (i16::from(hero.owner_id) == crate::keeper::GOOD_PLAYER_ID || hero.party_id.is_some())
             && (hero.party_id.is_none() || hero.is_leader)
         {
-            self.hero_objective_update(kwd, id, time);
+            self.tick_hero_objective(kwd, id, time, rng);
             let hero = &mut self.creatures[id.0];
             let waiting_or_assigned = matches!(hero.hero_objective_kind,
                 ok_assets::kwd::things::objective::WAIT | ok_assets::kwd::things::objective::SEND_TO_ACTION_POINT)

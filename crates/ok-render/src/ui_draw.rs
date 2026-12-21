@@ -356,6 +356,22 @@ fn build_image(
     push_quad(batches, BatchTexture::Image(texture.to_owned()), vertices);
 }
 
+/// Measure and wrap at the native text size. Briefing's Nifty labels relayout
+/// around the text height, rather than squeezing a paragraph into one row.
+pub(crate) fn wrap_to_natural_height(
+    text: &str, font_name: &str, size: u32, width: f32, fonts: &[FontAsset],
+) -> Option<(String, u32)> {
+    let font = &fonts[resolve_font(fonts, font_name, size)?];
+    if width <= 0.0 || size == 0 { return None; }
+    let scale = size as f32 / native_size(&font.fnt).unwrap_or(size).max(1) as f32;
+    let advances: HashMap<u32, f32> = font.glyphs.iter().map(|glyph| {
+        (glyph.character, glyph_advance(glyph) * scale)
+    }).collect();
+    let lines = wrap_lines(text, width, |ch| advances.get(&(ch as u32)).copied().unwrap_or_default());
+    let height = line_height(font) * scale * lines.len() as f32;
+    Some((lines.join("\n"), height.ceil() as u32))
+}
+
 fn wrap_lines(text: &str, width: f32, advance: impl Fn(char) -> f32) -> Vec<&str> {
     let mut lines = Vec::new();
     for paragraph in text.split('\n') {

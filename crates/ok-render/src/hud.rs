@@ -398,6 +398,8 @@ pub struct HudTabItem {
     pub discovered: bool,
     pub upgraded: bool,
     pub affordable: bool,
+    /// Discovered door/trap icon while the keeper owns no Workshop.
+    pub workshopless: bool,
     pub selected: bool,
     pub enabled: bool,
     pub is_worker: bool,
@@ -425,6 +427,7 @@ impl Default for HudTabItem {
             discovered: false,
             upgraded: false,
             affordable: true,
+            workshopless: false,
             selected: false,
             enabled: true,
             is_worker: false,
@@ -437,6 +440,18 @@ impl Default for HudTabItem {
 }
 
 impl HudTabItem {
+    /// MyControls.xml has separate Nifty effects for mana/gold and Workshop.
+    /// A disabled TBA card has its own artwork: disabling only removes mouse
+    /// events in GuiIconControl, it does not darken the image a second time.
+    pub(crate) fn card_shade(&self) -> Option<Argb> {
+        if !self.enabled { return None; }
+        match self.kind {
+            HudItemKind::Room | HudItemKind::Spell if !self.affordable => Some(0xAA00_0000),
+            HudItemKind::Door | HudItemKind::Trap if self.workshopless => Some(0x8000_0000),
+            _ => None,
+        }
+    }
+
     pub fn new(id: i16, kind: HudItemKind) -> Self {
         Self {
             id,
@@ -1663,7 +1678,7 @@ pub fn hud_items_from_snapshot(kwd: &KwdFile, snapshot: &KeeperCardsSnapshot, ta
         HudTab::Creatures => creature_items(&HudCreatures::from_snapshot(kwd, snapshot)),
         HudTab::Rooms => room_items(kwd, &snapshot.rooms),
         HudTab::Spells => spell_items(kwd, &snapshot.spells),
-        HudTab::Workshop => workshop_items(kwd, &snapshot.doors, &snapshot.traps),
+        HudTab::Workshop => workshop_items(kwd, &snapshot.doors, &snapshot.traps, snapshot.has_workshop),
     }
 }
 
@@ -1801,7 +1816,7 @@ fn spell_items(kwd: &KwdFile, facts: &[ResearchCardFacts]) -> Vec<HudTabItem> {
 }
 
 /// Порт `populateManufactureTab`: двери и ловушки мастерской.
-fn workshop_items(kwd: &KwdFile, doors: &[ResearchCardFacts], traps: &[ResearchCardFacts]) -> Vec<HudTabItem> {
+fn workshop_items(kwd: &KwdFile, doors: &[ResearchCardFacts], traps: &[ResearchCardFacts], has_workshop: bool) -> Vec<HudTabItem> {
     let mut items = Vec::new();
     // Порядок — `orderInEditor` дверей, как `typesAvailable` в Java.
     let mut entities: Vec<_> = doors.iter().collect();
@@ -1842,6 +1857,7 @@ fn workshop_items(kwd: &KwdFile, doors: &[ResearchCardFacts], traps: &[ResearchC
             hint_string_id: discovered.then_some(1783),
             discovered,
             affordable: entity.affordable,
+            workshopless: discovered && !has_workshop,
             enabled: discovered,
             research: Some(entity.research),
             research_goal: Some(entity.research_goal),
@@ -1890,6 +1906,7 @@ fn workshop_items(kwd: &KwdFile, doors: &[ResearchCardFacts], traps: &[ResearchC
             hint_string_id: discovered.then_some(1783),
             discovered,
             affordable: entity.affordable,
+            workshopless: discovered && !has_workshop,
             enabled: discovered,
             research: Some(entity.research),
             research_goal: Some(entity.research_goal),
@@ -2107,8 +2124,9 @@ impl HudModel {
                     HudElementKind::Icon,
                 );
                 element.texture = item.icon.clone();
-                if !item.affordable {
-                    element.color = COLOR_UNAFFORDABLE;
+                if let Some(shade) = item.card_shade() {
+                    let lit = 255 - (shade >> 24);
+                    element.color = 0xFF00_0000 | (lit * 0x0001_0101);
                 }
                 out.push(element);
             }

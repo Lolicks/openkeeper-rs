@@ -284,7 +284,9 @@ impl World {
     /// автомат ведёт существо сам. Повторы на такт при недоступной
     /// цели остаются (Java пересоздаёт задачу при следующем поиске
     /// работы, а не каждый такт — это лучшая доступная здесь мера).
-    pub(super) fn hero_objective_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
+    pub(super) fn tick_hero_objective(
+        &mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, rng: &mut JavaRandom,
+    ) {
         self.check_parties_for_leader_succession();
         let creature = &self.creatures[id.0];
         if creature.party_id.is_some() && !creature.is_leader {
@@ -300,7 +302,7 @@ impl World {
             return;
         }
         match self.creatures[id.0].hero_objective_kind {
-            objective::SEND_TO_ACTION_POINT => self.hero_send_to_action_point(kwd, id, time),
+            objective::SEND_TO_ACTION_POINT => self.hero_send_to_action_point(kwd, id, time, rng),
             objective::STEAL_GOLD => self.hero_steal_gold(kwd, id, time),
             objective::KILL_CREATURES => self.hero_kill_creatures(kwd, id, time),
             objective::KILL_PLAYER => self.hero_kill_player(kwd, id, time),
@@ -364,69 +366,43 @@ impl World {
         }
     }
 
-    /// `SEND_TO_ACTION_POINT` (`SendToActionPoint.java`): герой идёт в
-    /// случайный достижимый тайл action point (`hero_action_point_destination`),
-    /// по прибытии стоит `waitDelay` тактов (`waitDelay/ticksPerSecond`
-    /// секунд), затем целью становится `nextWaypointId` — цепочка точек
-    /// (`executeTask`: «Past the last waypoint (0) there is no action
-    /// point left to go to»). Вид задачи остаётся
-    /// `SEND_TO_ACTION_POINT` до конца цепочки; в фазе ожидания цель
-    /// закодирована отрицательной (`-ap_id`), начало ожидания —
-    /// `state_started_at` (Java держит это в самой задаче; отдельного
-    /// поля существа в порте нет). `nextWaypointId == 0` — конец
-    /// цепочки: ID точки становится 0, тип цели сохраняется.
-    ///
-    /// Во время ожидания герой не стоит: `executeTask` при
-    /// `executionDuration < waitDelay/tps` зовёт `millAbout` — шаг к
-    /// случайному стороннему соседу текущего пятна (см.
-    /// `hero_mill_about`); `executionDuration` в Java — время с первого
-    /// исполнения задачи на рабочей позиции, здесь та же роль у
-    /// `state_started_at` (штамп прибытия на рабочую позицию точки;
-    /// автомат дополнительно пишет его при смене состояния, но герой
-    /// в `Work` состояние не меняет). Пока герой идёт к mill-пятну,
-    /// навигация есть и `executeTask` не зовётся — как в Java.
-    fn hero_send_to_action_point(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
-        let creature = &self.creatures[id.0];
-        let target = creature.hero_objective_target;
-        if target == 0 {
-            // Дальше идти некуда (`assignObjectiveTask`: задачи нет).
-            return;
-        }
-        let waiting = target < 0;
-        let ap_id = if waiting { -target } else { target };
-        let Some(ap) = self
-            .action_points
-            .iter()
-            .find(|ap| i32::from(ap.id) == ap_id)
-            .cloned()
+    /// SendToActionPoint is a real WORK task. Executing it updates the scripted
+    /// AP at once; the next WORK tick notices the old task is invalid and
+    /// assigns the next one or enters IDLE. Existing steering is not cleared
+    /// when a task finishes, even for the last waypoint.
+    fn hero_send_to_action_point(
+        &mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, rng: &mut JavaRandom,
+    ) {
+        let target = self.creatures[id.0].hero_objective_target;
+        let pending = self.creatures[id.0].waypoint_step.take();
+        let assign_next = matches!(pending, Some(WaypointStep::Next { id }) if id == target);
+        let ap_id = target.saturating_abs();
+        let Some(ap) = self.action_points.iter()
+            .find(|ap| ap_id != 0 && i32::from(ap.id) == ap_id).cloned()
         else {
-            // `TaskManager`: точки нет — задачи нет (Java пишет ошибку).
+            if assign_next {
+                self.creatures[id.0].ai_state = Some(AiState::Idle);
+            }
             return;
         };
+        self.creatures[id.0].ai_state = Some(AiState::Work);
         let wait_seconds = f64::from(ap.wait_delay)
             / f64::from(self.logic_ticks_per_second().max(1));
-        let pending = self.creatures[id.0].waypoint_step.take();
+        let destination = self.hero_action_point_destination(kwd, id, &ap, rng);
         let creature = &self.creatures[id.0];
-        if let Some(WaypointStep::Next { id: old }) = pending {
-            if old == target {
-                // На следующем такте WORK видит невалидную задачу и заново
-                // входит в состояние с новой точкой, даже если ещё тормозит.
-                let next = i32::from(ap.next_waypoint_id);
-                self.creatures[id.0].hero_objective_target = next;
-                self.creatures[id.0].hero_objective_action_point_id = next;
-                self.creatures[id.0].waypoint_destination = None;
-                if let Some(ap) = self.action_points.iter().find(|p| next != 0 && i32::from(p.id) == next).cloned() {
-                    let destination = self.hero_action_point_destination(kwd, id, &ap);
-                    self.navigate_creature_to_work(kwd, id, tile_center(destination), None, None, time);
-                }
-                return;
+        if assign_next {
+            // Reassignment enters WORK even if the old route is still
+            // coming to a stop. It must not execute the new task this tick.
+            if distance_squared(creature.pose.position, tile_center(destination)) >= ARRIVAL_DISTANCE2 {
+                self.navigate_creature_to_work(kwd, id, tile_center(destination), None, None, time);
             }
+            return;
         }
-        if waiting {
+        if target < 0 {
             if let Some(WaypointStep::Mill { id: old, tile, position }) = pending {
                 if old == target {
-                    // До остановки остаётся навигация к старой точке. Место
-                    // уже выбрано — не перемешиваем соседей повторно.
+                    // WORK only starts this new route after steering has
+                    // dropped the old Navigation component.
                     if creature.navigation().is_some() {
                         self.creatures[id.0].waypoint_step = pending;
                     } else {
@@ -439,12 +415,10 @@ impl World {
                 return;
             }
             if time - creature.state_started_at < wait_seconds {
-                self.hero_mill_about(kwd, id, time);
+                self.hero_mill_about(kwd, id, time, rng);
                 return;
             }
         } else {
-            let destination = self.hero_action_point_destination(kwd, id, &ap);
-            let creature = &self.creatures[id.0];
             if !at_walk_end_or_stopped(creature, creature.pose.position) {
                 return;
             }
@@ -454,44 +428,21 @@ impl World {
                 }
                 return;
             }
-            // TaskComponent.taskStarted включается при isAtWalkEnd, а не
-            // после полного снятия Navigation в MovementSystem.
+            // Task duration starts on the first execution at the destination,
+            // not when the old route is finally removed by MovementSystem.
             if wait_seconds > 0.0 {
-                self.hero_arrive_action_point(id, ap_id, ap.next_waypoint_id, wait_seconds, time);
-                self.hero_mill_about(kwd, id, time);
+                self.creatures[id.0].hero_objective_target = -ap_id;
+                self.creatures[id.0].state_started_at = time;
+                self.hero_mill_about(kwd, id, time, rng);
                 return;
             }
         }
-        if self.creatures[id.0].navigation().is_some() {
-            self.creatures[id.0].waypoint_step = Some(WaypointStep::Next { id: target });
-        } else {
-            self.hero_arrive_action_point(id, ap_id, ap.next_waypoint_id, 0.0, time);
-        }
-    }
-
-    /// Прибытие в точку действия; при нулевом `waitDelay` цепочка
-    /// продвигается в тот же такт (Java: `executionDuration <
-    /// waitDelay/tps` ложно сразу), иначе фаза ожидания с отрицательной
-    /// целью и штампом `state_started_at`. Навигация НЕ снимается: в
-    /// Java `executeTask` её не трогает — steering доходит до конца
-    /// пути сам и `MovementSystem` снимает компонент тогда.
-    fn hero_arrive_action_point(
-        &mut self,
-        id: WorldCreatureId,
-        ap_id: i32,
-        next_waypoint_id: u8,
-        wait_seconds: f64,
-        time: f64,
-    ) {
+        let next = i32::from(ap.next_waypoint_id);
         let creature = &mut self.creatures[id.0];
-        if wait_seconds <= 0.0 {
-            creature.hero_objective_target = i32::from(next_waypoint_id);
-            creature.hero_objective_action_point_id = i32::from(next_waypoint_id);
-            creature.waypoint_destination = None;
-        } else {
-            creature.hero_objective_target = -ap_id;
-            creature.state_started_at = time;
-        }
+        creature.hero_objective_target = next;
+        creature.hero_objective_action_point_id = next;
+        creature.waypoint_destination = None;
+        creature.waypoint_step = Some(WaypointStep::Next { id: next });
     }
 
     /// `millAbout` (`SendToActionPoint.java:140-153`): герой на рабочей
@@ -503,12 +454,14 @@ impl World {
     /// тайла. Случайность — общий Java `Utils.getRandom()`: порядок бросков сохранён — старт, затем
     /// два смещения принятого соседа. Если соседа нет — герой
     /// остаётся на месте (Java так же; следующий такт пробует снова).
-    fn hero_mill_about(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
+    fn hero_mill_about(
+        &mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64, rng: &mut JavaRandom,
+    ) {
         let creature = &self.creatures[id.0];
         let Some(spot) = position_tile(creature.pose.position) else {
             return;
         };
-        let start = self.utils_random.next_int(4) as usize;
+        let start = rng.next_int(4) as usize;
         let neighbour = {
             let pathfinder = PathFinder::new(self, kwd, self.creature_agent(kwd, creature));
             (0..SIDE_NEIGHBOURS.len()).find_map(|i| {
@@ -535,8 +488,8 @@ impl World {
         };
         let offset = |rng: &mut JavaRandom| (rng.next_int(3) as i32 - 1) as f32 / 3.0;
         let spot_position = [
-            f32::from(neighbour.0) + offset(&mut self.utils_random),
-            f32::from(neighbour.1) + offset(&mut self.utils_random),
+            f32::from(neighbour.0) + offset(rng),
+            f32::from(neighbour.1) + offset(rng),
         ];
         if self.creatures[id.0].navigation().is_some() {
             let target = self.creatures[id.0].hero_objective_target;
@@ -555,6 +508,7 @@ impl World {
         kwd: &KwdFile,
         id: WorldCreatureId,
         ap: &WorldActionPoint,
+        rng: &mut JavaRandom,
     ) -> Point {
         if let Some((point_id, tile)) = self.creatures[id.0].waypoint_destination {
             if point_id == ap.id {
@@ -571,7 +525,7 @@ impl World {
             }
         }
         for i in (1..tiles.len()).rev() {
-            let j = self.utils_random.next_int((i + 1) as u32) as usize;
+            let j = rng.next_int((i + 1) as u32) as usize;
             tiles.swap(i, j);
         }
         let chosen = start.and_then(|start| {
@@ -1070,6 +1024,12 @@ mod tests {
     use crate::researchable::ResearchableType;
     use crate::triggers_logic::TriggerSystem;
     use crate::world::CreatureCondition;
+
+    impl World {
+        fn hero_objective_update(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
+            self.tick_hero_objective(kwd, id, time, &mut JavaRandom::new(0));
+        }
+    }
 
     const WIDTH: u16 = 10;
     const HEIGHT: u16 = 6;
@@ -2619,6 +2579,48 @@ mod tests {
         assert!(creature.navigation().is_none());
     }
 
+    #[test]
+    fn completing_last_waypoint_releases_work_without_cancelling_steering() {
+        let (kwd, mut world) = fixture();
+        let id = world.spawn_hero_party(&kwd, party_thing(&kwd))[0];
+        let mut rng = JavaRandom::new(21);
+        world.tick_hero_objective(&kwd, id, 0.0, &mut rng);
+        let creature = world.creature(id).unwrap();
+        assert_eq!(creature.ai_state(), Some(AiState::Work));
+        assert!(creature.navigation().is_some());
+
+        // MovementSystem hasn't removed the route yet, but this is its
+        // final position. Java executes the task on this tick nonetheless.
+        world.creatures[id.0].pose.position = AP_CENTER;
+        world.tick_hero_objective(&kwd, id, 0.1, &mut rng);
+        let creature = world.creature(id).unwrap();
+        assert_eq!(creature.hero_objective_target(), 0);
+        assert_eq!(creature.ai_state(), Some(AiState::Work));
+        assert!(creature.navigation().is_some());
+
+        // WORK is invalid on the next tick and leaves the route intact.
+        world.tick_hero_objective(&kwd, id, 0.2, &mut rng);
+        let creature = world.creature(id).unwrap();
+        assert_eq!(creature.ai_state(), Some(AiState::Idle));
+        assert!(creature.navigation().is_some());
+        assert_eq!(creature.hero_objective_kind(), objective::SEND_TO_ACTION_POINT);
+    }
+
+    #[test]
+    fn unassigning_waypoint_work_preserves_scripted_target_not_the_waiting_spot() {
+        let (kwd, mut world) = two_ap_fixture();
+        let id = world.spawn_hero_party(&kwd, party_thing(&kwd))[0];
+        let mut rng = JavaRandom::new(21);
+        world.creatures[id.0].pose.position = AP_CENTER;
+        world.tick_hero_objective(&kwd, id, 0.0, &mut rng);
+        let creature = &mut world.creatures[id.0];
+        assert_eq!(creature.hero_objective_target(), -i32::from(ACTION_POINT_ID));
+        creature.clear_tasks();
+        assert_eq!(creature.hero_objective_target(), i32::from(ACTION_POINT_ID));
+        assert!(creature.waypoint_destination.is_none());
+        assert!(creature.waypoint_step.is_none());
+    }
+
     /// H3: Сердце в комнате 5x5 — целью становится Сердце, когда
     /// достижим любой тайл его комнаты (кольцо), даже если центр
     /// (сам тайл Сердца) недостижим по проходимости комнаты.
@@ -2743,12 +2745,12 @@ mod tests {
         ap.end_x = 8;
         ap.start_y = 2;
         ap.end_y = 2;
-        world.utils_random = JavaRandom::new(47);
+        let mut rng = JavaRandom::new(47);
         let mut choices = std::collections::BTreeSet::new();
         for _ in 0..10 {
             world.creatures[id.0].waypoint_destination = None;
-            let tile = world.hero_action_point_destination(&kwd, id, &ap);
-            assert_eq!(world.hero_action_point_destination(&kwd, id, &ap), tile);
+            let tile = world.hero_action_point_destination(&kwd, id, &ap, &mut rng);
+            assert_eq!(world.hero_action_point_destination(&kwd, id, &ap, &mut rng), tile);
             choices.insert(tile);
         }
         assert!(choices.len() > 1, "new tasks should not keep the same per-creature seed");

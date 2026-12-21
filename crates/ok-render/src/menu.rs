@@ -818,6 +818,9 @@ struct MenuApp {
     cutscene_return: Option<String>,
     /// Уровень, чей брифинг сейчас показан (стартует по `startLevel(campaign)`).
     pending: Option<CampaignLevel>,
+    briefing_mentor: Option<u16>,
+    /// Java stops each briefing/debriefing voice when the screen closes.
+    mission_narration: SoundHandle,
     /// Ход загрузки уровня 0..1 (`LoadingState.progress`) и что грузится.
     loading_progress: f32,
     loading_level: Option<CampaignLevel>,
@@ -949,6 +952,8 @@ impl MenuApp {
             credits_last: Instant::now(),
             cutscene_return: None,
             pending: None,
+            briefing_mentor: None,
+            mission_narration: SoundHandle::NONE,
             loading_progress: 0.0,
             loading_level: None,
             hud_creature_selection: std::collections::HashMap::new(),
@@ -1069,8 +1074,16 @@ impl MenuApp {
         }
     }
 
+    fn stop_mission_narration(&mut self) {
+        let handle = std::mem::replace(&mut self.mission_narration, SoundHandle::NONE);
+        if let Some(audio) = self.audio.as_ref().filter(|_| !handle.is_none()) {
+            audio.stop(handle);
+        }
+    }
+
     /// Выход: снять фоновые голоса и все голоса меню.
     fn shutdown_audio(&mut self) {
+        self.stop_mission_narration();
         self.stop_ambient();
         let Some(audio) = &self.audio else { return };
         for category in [FRONT_END, OBJECT_FE_PARCHMENT, ONE_SHOT_ATMOS, ROOM_HERO_GATE] {
@@ -1282,9 +1295,6 @@ impl MenuApp {
                 self.apply_camera_sweep(&format!("EnginePath{id}"), true);
             }
             self.show_screen_with_camera(&motion.target, false);
-        }
-        if let Some(audio) = &self.audio {
-            audio.set_listener(ok_audio::Position::new(self.camera.eye[0], self.camera.eye[2]));
         }
     }
 
@@ -1827,6 +1837,7 @@ impl MenuApp {
     }
 
     fn show_screen_with_camera(&mut self, screen: &str, reset_camera: bool) {
+        self.stop_mission_narration();
         let was_map = self.screen == SELECT_SCREEN;
         let is_map = screen == SELECT_SCREEN;
         if was_map && !is_map {
@@ -1870,7 +1881,24 @@ impl MenuApp {
 
     /// Действия `onStartScreen`: заполнить списки и значения из настроек.
     fn on_screen_start(&mut self, screen: &str) {
+        let mentor_event = match screen {
+            BRIEFING_SCREEN => self.briefing_mentor,
+            "debriefing" => self.debrief_level.as_ref().and_then(|level| {
+                cutscene::mentor_level_event_id(level.level, if self.debrief_won { 1 } else { 2 })
+            }),
+            _ => None,
+        };
+        if let Some((event, audio)) = mentor_event.zip(self.audio.as_ref()) {
+            self.mission_narration = audio.play_speech(u32::from(event));
+        }
+
         match screen {
+            BRIEFING_SCREEN => {
+                if let Some((window, page)) = self.window.as_ref().zip(self.doc.screen_mut(screen)) {
+                    let size = window.inner_size();
+                    reflow_briefing_objectives(page, &self.fonts, Some(&self.textures), size.width as f32, size.height as f32);
+                }
+            }
             SKIRMISH_LOBBY_SCREEN | SKIRMISH_MAP_SCREEN if self.lobby.is_some() => {
                 self.refresh_lobby()
             }
@@ -2153,7 +2181,7 @@ impl MenuApp {
     /// Показать брифинг выбранного уровня (клик по карте или fallback).
     fn select_campaign(&mut self, level: CampaignLevel) {
         log::warn!("меню: выбран {} — брифинг", level.file_name());
-        fill_briefing(
+        self.briefing_mentor = fill_briefing(
             &mut self.doc,
             &self.assets,
             &self.textures,
@@ -2548,12 +2576,6 @@ impl MenuApp {
                         }
                     }
                 }
-                // `playLevelSpeech(level, won ? 1 : 2)` (`SPEECH_MENTOR`).
-                if let Some(event) = cutscene::mentor_level_event_id(level.level, if won { 1 } else { 2 }) {
-                    if let Some(audio) = &self.audio {
-                        audio.play_speech(u32::from(event));
-                    }
-                }
             }
             self.show_screen("debriefing");
         } else {
@@ -2589,6 +2611,12 @@ impl MenuApp {
             return;
         }
         let (width, height) = (size.width as f32, size.height as f32);
+        if let Some(audio) = &self.audio {
+            audio.set_listener_pose(
+                ok_audio::Position::new(self.camera.eye[0], self.camera.eye[2]),
+                self.camera.audio_right(),
+            );
+        }
         let Some(screen) = self.doc.screen(&self.screen) else {
             log::warn!("меню: экран {} не найден", self.screen);
             return;
@@ -2620,8 +2648,8 @@ impl MenuApp {
             }
         }
 
-        // Катсцена: чёрный фон (letterbox) и кадр ролика по центру с
-        // сохранением пропорций. Название ролика рисует экран `cutscene`.
+        // MovieState/MovieMaterial: black outside the frame on wide
+        // displays, full-quad playback on narrower displays.
         let mut cutscene_frame_dirty = false;
         if self.cutscene.is_some() {
             commands.insert(
@@ -2653,16 +2681,8 @@ impl MenuApp {
                 frame_size = self.cutscene_frame_size;
             }
             if let Some((fw, fh)) = frame_size {
-                let (fw, fh) = (fw.max(1) as f32, fh.max(1) as f32);
-                let scale = (width / fw).min(height / fh);
-                let (dw, dh) = (fw * scale, fh * scale);
                 commands.push(DrawCommand {
-                    rect: [
-                        (width - dw) * 0.5,
-                        (height - dh) * 0.5,
-                        dw,
-                        dh,
-                    ],
+                    rect: cutscene::movie_frame_rect(width, height, (fw, fh)),
                     kind: DrawKind::Image {
                         texture: cutscene::FRAME_TEXTURE_NAME.to_string(),
                         uv: [0.0, 0.0, 1.0, 1.0],
@@ -2909,6 +2929,11 @@ impl ApplicationHandler for MenuApp {
             }
             WindowEvent::Resized(size) => {
                 if size.width > 0 && size.height > 0 {
+                    if self.screen == BRIEFING_SCREEN {
+                        if let Some(page) = self.doc.screen_mut(BRIEFING_SCREEN) {
+                            reflow_briefing_objectives(page, &self.fonts, Some(&self.textures), size.width as f32, size.height as f32);
+                        }
+                    }
                     if let Some(renderer) = &mut self.renderer {
                         if let Err(error) = renderer.resize(size.width, size.height) {
                             log::error!("меню: D3D9 resize: {error}");
@@ -3148,13 +3173,14 @@ fn fill_briefing(
     textures: &TextureCache,
     dk2_root: &Path,
     level: &CampaignLevel,
-) {
+) -> Option<u16> {
     let Some(screen) = doc.screen_mut(BRIEFING_SCREEN) else {
         log::warn!("меню: в MainMenu.xml нет экрана briefing");
-        return;
+        return None;
     };
 
     prepare_briefing_buttons(screen);
+    prepare_briefing_objective_panels(screen);
     screen.set_visible("mainObjectivePanel", true);
     screen.set_visible("subObjectivePanel", true);
     // Картинки по умолчанию не рисуются (у узлов нет `filename`).
@@ -3174,12 +3200,12 @@ fn fill_briefing(
             screen.set_text("levelTitle", &title);
             if let Some(info) = info.filter(|level| !level.description.trim().is_empty()) {
                 screen.set_visible("mainObjectivePanel", true);
-                screen.set_text("mainObjective", &info.description);
+                set_briefing_caption(screen, "mainObjective", &info.description);
             }
-            return;
+            return None;
         }
         screen.set_text("levelTitle", NO_BRIEFING);
-        return;
+        return None;
     };
 
     let text = |index: u32| bundle.get(&index).cloned().unwrap_or_default();
@@ -3191,26 +3217,133 @@ fn fill_briefing(
         format!("\"{level_name}\" - {subtitle}")
     };
     screen.set_text("levelTitle", &title);
-    screen.set_text("mainObjective", &text(2));
+    set_briefing_caption(screen, "mainObjective", &text(2));
 
-    let sub1 = text(3);
-    let sub2 = text(4);
-    let sub3 = text(5);
-    let has_subs = !(sub1.is_empty() && sub2.is_empty() && sub3.is_empty());
-    screen.set_text("subObjective1", &sub1);
-    screen.set_text("subObjective2", &sub2);
-    screen.set_text("subObjective3", &sub3);
+    let subobjectives = [text(3), text(4), text(5)];
+    let regular_subobjectives = set_briefing_subobjectives(
+        screen, level.kind, subobjectives.each_ref().map(String::as_str),
+    );
 
     let legacy_base = briefing_legacy_image_base(info.as_ref());
     if let Some(texture) = briefing_image(assets, textures, &base, legacy_base, 0) {
         show_briefing_image(screen, "mainObjectiveImage", &texture);
     }
-    if has_subs {
-        if let Some(texture) = briefing_image(assets, textures, &base, legacy_base, 1) {
-            show_briefing_image(screen, "subObjectiveImage", &texture);
+    // The ordinary campaign's second illustration and briefing line share
+    // an authored gate, but missing artwork must never suppress the line.
+    if !regular_subobjectives {
+        return None;
+    }
+    if let Some(texture) = briefing_image(assets, textures, &base, legacy_base, 1) {
+        show_briefing_image(screen, "subObjectiveImage", &texture);
+    }
+    cutscene::mentor_level_event_id(level.level, 0)
+}
+
+const BRIEFING_SUBOBJECTIVE_IDS: [&str; 3] = ["subObjective1", "subObjective2", "subObjective3"];
+const BRIEFING_OBJECTIVE_PANELS: [(&str, &str); 2] = [
+    ("mainObjectivePanel", "mainObjectiveImage"),
+    ("subObjectivePanel", "subObjectiveImage"),
+];
+
+/// Nifty's nested percentage heights fill their resolved parent; they do
+/// not set the intrinsic height of either outer auto-sized objective panel.
+/// In the port's generic XML layout, the image's 100% and right column's 90%
+/// would otherwise grow the outer panel almost to a full screen.
+fn prepare_briefing_objective_panels(screen: &mut Screen) {
+    for (panel_id, image_id) in BRIEFING_OBJECTIVE_PANELS {
+        if let Some(panel) = find_node_mut(&mut screen.root, panel_id) {
+            if let Some(right) = panel.children.get_mut(1) {
+                right.attrs.remove("height");
+                if let Some(body) = right.children.get_mut(1) {
+                    body.attrs.remove("height");
+                }
+            }
+            if let Some(image) = find_node_mut(panel, image_id) {
+                image.attrs.remove("height");
+            }
         }
-    } else {
-        hide_briefing_panel(screen, "subObjectivePanel");
+    }
+}
+
+fn set_briefing_caption(screen: &mut Screen, id: &str, text: &str) {
+    if let Some(node) = find_node_mut(&mut screen.root, id) {
+        // Preserve the original words across multiple window resizes.
+        node.text = Some(text.to_owned());
+        node.attrs.remove("height");
+    }
+    screen.set_text(id, text);
+}
+
+/// Java MainMenuScreenController.setupSubObjectiveLabel leaves empty slots
+/// blank; collapsing them here keeps the remaining objectives together.
+fn set_briefing_subobjectives(screen: &mut Screen, kind: LevelType, captions: [&str; 3]) -> bool {
+    let mut any = false;
+    for (id, caption) in BRIEFING_SUBOBJECTIVE_IDS.into_iter().zip(captions) {
+        let visible = !caption.is_empty();
+        let text = if visible { format!("- {caption}") } else { String::new() };
+        set_briefing_caption(screen, id, &text);
+        screen.set_visible(id, visible);
+        any |= visible;
+    }
+    screen.set_visible("subObjectivePanel", any);
+    any && kind == LevelType::Level
+}
+
+fn reflow_briefing_objectives(
+    screen: &mut Screen, fonts: &[FontAsset], textures: Option<&TextureCache>, w: f32, h: f32,
+) {
+    if w <= 0.0 || h <= 0.0 { return; }
+    prepare_briefing_objective_panels(screen);
+    let ids = std::iter::once("mainObjective").chain(BRIEFING_SUBOBJECTIVE_IDS);
+    for id in ids.clone() {
+        if let Some(node) = find_node_mut(&mut screen.root, id) {
+            node.attrs.remove("height");
+        }
+    }
+    // Capture each XML label's computed width and font at the current window
+    // size. Explicit line breaks keep the normal UI drawing path.
+    let draft = screen.layout(w, h);
+    for id in ids {
+        let Some(rect) = screen.rect(id) else { continue };
+        let Some((font, size)) = draft.iter().find_map(|command| match &command.kind {
+            DrawKind::Text { font, size, .. } if command.rect == rect => Some((font, *size)),
+            _ => None,
+        }) else { continue };
+        let Some(node) = find_node_mut(&mut screen.root, id) else { continue };
+        let Some((lines, height)) = node.text.as_deref().filter(|t| !t.is_empty()).and_then(|text| {
+            crate::ui_draw::wrap_to_natural_height(text, font, size, rect[2], fonts)
+        }) else { continue };
+        node.attrs.insert("height".to_owned(), format!("{height}px"));
+        screen.set_text(id, &lines);
+    }
+    screen.layout(w, h);
+
+    // Use the pictures' natural aspect ratios, but leave room for both
+    // authored text panels and the footer buttons on shorter displays.
+    if let Some(textures) = textures {
+        let artwork = BRIEFING_OBJECTIVE_PANELS.map(|(panel, image)| {
+            let panel = screen.rect(panel)?;
+            let bounds = screen.rect(image)?;
+            let node = find_node_mut(&mut screen.root, image)?;
+            let texture = node.attrs.get("filename")?;
+            let (width, height, _) = textures.get(texture)?;
+            let natural = bounds[2] * height as f32 / width.max(1) as f32;
+            Some((image, panel, natural))
+        });
+        let bottom = BRIEFING_OBJECTIVE_PANELS.iter()
+            .filter_map(|(panel, _)| screen.rect(panel).map(|r| r[1] + r[3]))
+            .fold(0.0, f32::max);
+        let space = (h - bottom - 64.0).max(0.0);
+        let extra: f32 = artwork.iter().flatten().map(|(_, panel, natural)| (natural - panel[3]).max(0.0)).sum();
+        let factor = if extra > space { space / extra } else { 1.0 };
+        for (image, panel, natural) in artwork.into_iter().flatten() {
+            if let Some(node) = find_node_mut(&mut screen.root, image) {
+                let height = natural.min(panel[3] + (natural - panel[3]).max(0.0) * factor);
+                node.attrs.insert("height".to_owned(), format!("{}px", height.floor()));
+            }
+        }
+        // Refresh element rectangles and click targets after dimensions change.
+        screen.layout(w, h);
     }
 }
 
@@ -4664,4 +4797,64 @@ fn menu_cinematic_samples_between_authored_keys_then_holds_the_last_pose() {
     assert!((camera.eye[0] - 9.).abs() < 0.0001);
     assert!(motion.sample(2. / 30., &mut camera));
     assert_eq!(camera.eye, [15., 1., 4.]);
+}
+
+#[cfg(test)]
+#[test]
+fn briefing_renders_only_the_authored_subobjectives_and_gates_campaign_extras() {
+    use ok_ui::DrawKind;
+    let mut doc = UiDocument::parse(MAIN_MENU_XML).unwrap();
+    let screen = doc.screen_mut(BRIEFING_SCREEN).unwrap();
+    prepare_briefing_objective_panels(screen);
+    let expected = [("- Первая цель", "- Третья цель"), ("- First", "- Third")];
+
+    // The same screen is reused. Neither a hidden row nor a hidden panel
+    // from a previous level should suppress a newly supplied caption.
+    for (index, kind) in [LevelType::Level, LevelType::Secret].into_iter().enumerate() {
+        let input = if index == 0 { ["Первая цель", "", "Третья цель"] } else { ["First", "", "Third"] };
+        assert_eq!(set_briefing_subobjectives(screen, kind, input), kind == LevelType::Level);
+        for (width, height) in [(1024., 768.), (1366., 768.)] {
+            let commands = screen.layout(width, height);
+            let y = |wanted: &str| commands.iter().find_map(|command| match &command.kind {
+                DrawKind::Text { text, .. } if text == wanted => Some(command.rect[1]),
+                _ => None,
+            }).expect("localized objective drawn");
+            assert!(y(expected[index].0) < y(expected[index].1));
+        }
+    }
+    assert!(!set_briefing_subobjectives(screen, LevelType::MPD, ["", "", ""]));
+    let next = screen.layout(1024., 768.);
+    assert!(!next.iter().any(|c| matches!(&c.kind, DrawKind::Text { text, .. } if text == "- Third")));
+    assert!(!set_briefing_subobjectives(screen, LevelType::CustomMpd, ["", "Pet Dungeon goal", ""]));
+    assert!(!set_briefing_subobjectives(screen, LevelType::Level, ["", "", ""]));
+}
+
+
+#[cfg(test)]
+#[test]
+fn briefing_resizes_long_objective_rows_without_losing_authored_words() {
+    let mut doc = UiDocument::parse(MAIN_MENU_XML).unwrap();
+    let screen = doc.screen_mut(BRIEFING_SCREEN).unwrap();
+    let glyphs = (' '..='~').map(|ch| ok_assets::font::Glyph {
+        character: ch as u32, x: 0, y: 0, width: 10, height: 14,
+        x_offset: 0, y_offset: 0, x_advance: 10, page: 0,
+    }).collect();
+    let fonts = [FontAsset {
+        fnt: "info face=\"Frontend14\" size=14
+common lineHeight=14
+".to_owned(),
+        pages: Vec::new(), glyphs, page_file_names: Vec::new(), image_size: 16,
+    }];
+    let long = "Build rooms for your creatures and claim a Portal before digging any more passages.";
+    set_briefing_subobjectives(screen, LevelType::Level, [long, "A second objective", ""]);
+    reflow_briefing_objectives(screen, &fonts, None, 480., 720.);
+    let narrow = screen.text("subObjective1").unwrap().to_owned();
+    assert!(narrow.contains('\n'));
+    let first = screen.rect("subObjective1").unwrap();
+    let second = screen.rect("subObjective2").unwrap();
+    assert!(first[1] + first[3] <= second[1], "the rows overlap: {first:?}, {second:?}");
+    reflow_briefing_objectives(screen, &fonts, None, 1600., 900.);
+    let wide = screen.text("subObjective1").unwrap();
+    assert!(wide.lines().count() < narrow.lines().count());
+    assert_eq!(wide.split_whitespace().collect::<Vec<_>>(), format!("- {long}").split_whitespace().collect::<Vec<_>>());
 }
