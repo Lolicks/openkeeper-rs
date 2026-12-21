@@ -3575,10 +3575,7 @@ impl World {
         // `notifyOnCaptured(playerId, room)` -> `PlayerGoldControl`.
         self.apply_room_captured_gold(room_index, owner, player_id);
         self.capture_library_items(room_index, player_id);
-        let old_owner_has_room = self
-            .rooms
-            .iter()
-            .any(|r| r.room_id == room.room_id && r.owner_id == owner);
+        let old_owner_has_room = self.room_type_count(owner, room.room_id) != 0;
         self.research
             .set_room_owned(owner, room.room_id, old_owner_has_room);
         self.research.set_room_owned(player_id, room.room_id, true);
@@ -4515,6 +4512,47 @@ mod tests {
         let tile = world.tile(1, 0).unwrap();
         assert_eq!(tile.terrain_id, PATH);
         assert_eq!(tile.owner_id, NEUTRAL_PLAYER_ID);
+    }
+
+    #[test]
+    fn owned_only_room_ignores_sold_instance_when_final_live_room_is_captured() {
+        use ok_assets::kwd::variables::{Availability, AvailabilityType, AvailabilityValue};
+
+        let (mut kwd, _) = test_world();
+        let room = kwd.rooms_by_terrain_id.as_mut().unwrap().get_mut(&ROOM).unwrap();
+        room.flags |= room_flag::BUILDABLE;
+        kwd.rooms = Some([(ROOM_ID, room.clone())].into());
+        let sold = (4, 0);
+        let tiles = &mut kwd.map.as_mut().unwrap().tiles;
+        tiles[4].terrain_id = ROOM;
+        tiles[4].player_id = PLAYER;
+        for player in [PLAYER, OTHER] {
+            kwd.vars.availabilities.push(Availability {
+                r#type: AvailabilityType::Room as u16,
+                player_id: u16::from(player),
+                type_id: i32::from(ROOM_ID),
+                value: AvailabilityValue::UnavailableRoom as i32,
+            });
+        }
+        let mut world = World::new(&kwd, &[PLAYER, OTHER]).unwrap();
+        let is_open = |world: &World, owner| {
+            world.keeper(owner).unwrap().available_rooms().iter()
+                .any(|entry| entry.id() == i16::from(ROOM_ID) && entry.is_discovered())
+        };
+        assert_eq!(world.room_type_count(PLAYER, ROOM_ID), 2);
+        assert!(is_open(&world, PLAYER));
+        assert!(!is_open(&world, OTHER));
+        let sold_index = world.tile(sold.0, sold.1).unwrap().room_id.unwrap();
+        assert_eq!(world.sell_tiles(&kwd, &[(i32::from(sold.0), i32::from(sold.1))], PLAYER), [sold]);
+        assert!(world.rooms[sold_index as usize].destroyed);
+        assert_eq!(world.rooms[sold_index as usize].owner_id, PLAYER);
+        assert_eq!(world.room_type_count(PLAYER, ROOM_ID), 1);
+        assert!(is_open(&world, PLAYER));
+
+        world.change_room_owner(&kwd, 0, 1, OTHER);
+        assert_eq!(world.room_type_count(PLAYER, ROOM_ID), 0);
+        assert!(!is_open(&world, PLAYER), "a former owner's destroyed slot is not a room");
+        assert!(is_open(&world, OTHER));
     }
 
     #[test]

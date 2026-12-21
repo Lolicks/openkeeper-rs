@@ -1033,7 +1033,7 @@ impl World {
             if let Some(centre) = position_tile([fire.position[0], fire.position[2]]) {
                 let mut victims = Vec::new();
                 for (id, creature) in self.creatures() {
-                    if creature.health.is_none() {
+                    if !creature.has_map_position() || creature.health.is_none() {
                         continue;
                     }
                     let Some(tile) = position_tile(creature.pose.position) else {
@@ -1129,7 +1129,7 @@ impl World {
     /// существо (`Position` в Java снята) цели не даёт — выстрел отменяется.
     fn shot_aim_point(&self, target: Option<WorldCreatureId>) -> Option<[f32; 3]> {
         let target = target?;
-        let creature = self.creature(target).filter(|creature| !creature.removed)?;
+        let creature = self.creature(target).filter(|creature| creature.has_map_position())?;
         let position = creature.position();
         Some([
             position[0],
@@ -1165,7 +1165,7 @@ impl World {
                 hit_position = position;
                 thing = Some(ShotHitThing::Trap(trap));
             } else if let Some((position, creature)) = shot.target.and_then(|target| {
-                self.creature(target).filter(|creature| !creature.removed)
+                self.creature(target).filter(|creature| creature.has_map_position())
                     .map(|creature| (creature.position(), target))
             }) {
                 hit_position = position;
@@ -1391,13 +1391,16 @@ impl World {
         shot_owner: u8,
         creature: &super::WorldCreature,
     ) -> bool {
+        if !creature.has_map_position() {
+            return false;
+        }
         let Some(collide) = shot.parsed_collide_type() else {
             return false;
         };
         if collide == ShotCollideType::DeadBodies {
             return creature.condition == super::CreatureCondition::Dead;
         }
-        if creature.health.is_none_or(|health| health.current <= 0) || creature.removed {
+        if creature.health.is_none_or(|health| health.current <= 0) {
             return false;
         }
         match collide {
@@ -1558,6 +1561,9 @@ impl World {
         let (y0, y1) = (i32::from(tile.1) - radius, i32::from(tile.1) + radius);
         let mut hits = Vec::new();
         for (id, creature) in self.creatures() {
+            if !creature.has_map_position() {
+                continue;
+            }
             let Some(creature_tile) = position_tile(creature.pose.position) else {
                 continue;
             };
@@ -1583,7 +1589,7 @@ impl World {
     /// Порядок тайлов — Java `damageFromOrigin` (y внешний, x внутренний);
     /// внутри тайла Java идёт одним lookup-списком, в порте коллекции
     /// раздельные, поэтому порядок внутри тайла — creatures→objects→
-    /// doors→traps (суммарный порядок тайлов и затухание урона — точь-в-точь).
+    /// doors→traps (порядок тайлов одинаков; смешанный порядок внутри тайла отличается).
     fn shot_damage_from_origin(&mut self, kwd: &KwdFile, shot: &Shot, flight: &WorldShot) {
         let Some(tile) = position_tile([flight.position[0], flight.position[2]]) else {
             return;
@@ -1599,10 +1605,8 @@ impl World {
                 hits.extend(self.shot_area_targets_at(kwd, (x, y), flight.owner_id, gas));
             }
         }
-        // `damage` в Java объявлен один раз на вызов и НЕ переписывается:
-        // каждая цель получает полный shotData1, затухающий только от её
-        // собственного расстояния.
-        let damage = flight.shot_data1;
+        // The Java shot carries its remaining damage from one target to the next.
+        let mut damage = flight.shot_data1;
         for (target, position) in hits {
             // Java: `float distance = FastMath.sqrt(sqr(dx) + sqr(dz))`
             // сравнивается с `radius` (int) и идёт в целочисленное
@@ -1614,7 +1618,7 @@ impl World {
                 continue;
             }
             // `(int)`-арифметика: приведение float к int в Java усекает.
-            let damage = ((damage as f32) * (radius as f32 - distance) / radius as f32) as i32;
+            damage = ((damage as f32) * (radius as f32 - distance) / radius as f32) as i32;
             if damage == 0 {
                 return;
             }
@@ -1650,7 +1654,8 @@ impl World {
     ) -> Vec<(AreaTarget, [f32; 3])> {
         let mut targets = Vec::new();
         for (id, creature) in self.creatures() {
-            if position_tile(creature.pose.position) == Some(point)
+            if creature.has_map_position()
+                && position_tile(creature.pose.position) == Some(point)
                 && creature.owner_id != owner_id
                 && creature.health.is_some_and(|health| health.current > 0)
             {
@@ -2196,6 +2201,57 @@ mod tests {
         world.tick_freeze(5.0);
         assert!(world.creatures[enemy.0].frozen.is_none());
         assert!(world.creatures[enemy.0].landed_pending_idle);
+    }
+
+    #[test]
+    fn damage_from_origin_carries_remaining_damage_in_tile_order() {
+        let definition = shot_definition(1, 0, 0, 100, ShotDamageType::RangeFromOrigin, ShotCollideType::None);
+        let (kwd, mut world) = world_with(5, vec![1; 5], vec![definition.clone()]);
+        // Spawn in the opposite order: tiles still determine which one is hit first.
+        let right = world.push_test_creature([3.0, 0.0], ENEMY, false, false);
+        let left = world.push_test_creature([1.0, 0.0], ENEMY, false, false);
+        let mut flight = shot_at([2.0, 1.0, 0.0], [0.0; 3], 100);
+        flight.shot_data1 = 100;
+        flight.shot_data2 = 2;
+        world.shot_damage_area(&kwd, &definition, &flight);
+        assert_eq!(world.creatures[left.0].damage(), Some(50));
+        assert_eq!(world.creatures[right.0].damage(), Some(25));
+
+        world.creatures[left.0].damage = None;
+        world.creatures[right.0].damage = None;
+        world.creatures[right.0].pose.position[0] = 2.0;
+        flight.shot_data1 = 1;
+        world.shot_damage_area(&kwd, &definition, &flight);
+        assert_eq!(world.creatures[left.0].damage(), None);
+        assert_eq!(world.creatures[right.0].damage(), None, "zero terminates before the center tile");
+    }
+
+    #[test]
+    fn held_creature_has_no_spatial_projectile_or_inferno_target() {
+        let area = shot_definition(1, 0, 0, 100, ShotDamageType::RangeFromOrigin, ShotCollideType::EnemyCreatures);
+        let constant = shot_definition(2, 0, 0, 100, ShotDamageType::Constant, ShotCollideType::EnemyCreatures);
+        let mut inferno = process_shot(ShotProcessType::Inferno);
+        inferno.shot_id = 3;
+        inferno.health = 300;
+        let (kwd, mut world) = world_with(5, vec![1; 5], vec![area.clone(), constant.clone(), inferno]);
+        let held = world.push_test_creature([1.0, 0.0], ENEMY, false, true);
+        let standing = world.push_test_creature([2.0, 0.0], ENEMY, false, false);
+        assert_eq!(world.take_hand_creature_by_id(ENEMY, held), Some(held));
+        assert_eq!(world.shot_aim_point(Some(held)), None);
+        let mut flight = shot_at([2.0, 1.0, 0.0], [0.0; 3], 100);
+        flight.shot_data1 = 10;
+        flight.shot_data2 = 2;
+        assert!(world.find_thing_hit(&kwd, &area, &flight, [1.0, 1.0, 0.0]).is_none());
+        world.shot_damage_area(&kwd, &area, &flight);
+        assert_eq!(world.creatures[held.0].damage(), None);
+        assert_eq!(world.creatures[standing.0].damage(), Some(10), "held target does not consume falloff");
+        world.shot_damage_area(&kwd, &constant, &flight);
+        assert_eq!(world.creatures[held.0].damage(), None);
+        assert_eq!(world.creatures[standing.0].damage(), Some(20));
+        assert!(world.create_shot(&kwd, 3, 10, 2, PLAYER, [2.0, 1.0, 0.0], None, None));
+        world.tick_infernos(&kwd);
+        assert_eq!(world.creatures[held.0].damage(), None);
+        assert_eq!(world.creatures[standing.0].damage(), Some(30));
     }
 
     /// `INFERNO`: каждый такт жжёт в радиусе, первый ожог — полрадиуса.

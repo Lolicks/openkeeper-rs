@@ -1879,16 +1879,11 @@ impl TriggerControl {
                 match data_u32(&data, "type") {
                     1 => {
                         // Комната: только BUILDABLE (`PlayerRoomControl`).
-                        let buildable = u8::try_from(target_id).ok().and_then(|id| {
-                            kwd.rooms
-                                .as_ref()
-                                .and_then(|rooms| rooms.get(&id))
-                                .map(|room| room.has_flag(room_flag::BUILDABLE))
-                        });
-                        if buildable == Some(true) {
-                            if let Some(keeper) = world.keeper_mut(player_id) {
-                                set_make_available(keeper, ResearchableType::Room, target_id, available);
-                            }
+                        if let Some(id) = u8::try_from(target_id).ok().filter(|id| {
+                            kwd.rooms.as_ref().and_then(|rooms| rooms.get(id))
+                                .is_some_and(|room| room.has_flag(room_flag::BUILDABLE))
+                        }) {
+                            world.set_room_availability_by_script(player_id, id, available);
                         }
                     }
                     2 => {
@@ -4143,6 +4138,49 @@ mod tests {
         assert_eq!(creature.creature_id, 9);
         assert_eq!(creature.owner_id, 3);
         assert_eq!(creature.pose.position, [2.0, 1.0]);
+    }
+
+    #[test]
+    fn make_room_replaces_owned_only_rule_in_both_directions() {
+        use ok_assets::kwd::catalog::{room_flag, Room};
+        use ok_assets::kwd::variables::{Availability, AvailabilityType, AvailabilityValue};
+
+        for available in [false, true] {
+            let mut kwd = level_kwd(vec![
+                always_active(1, 1, 0, 2),
+                action(2, action_type::MAKE, 0,
+                    &[("type", 1), ("available", u32::from(available)), ("playerId", 3), ("targetId", 7)]),
+            ], 1);
+            let terrain_id = 7;
+            let room = Room { room_id: 7, terrain_id, flags: room_flag::BUILDABLE, ..Room::default() };
+            kwd.rooms = Some([(7, room.clone())].into());
+            kwd.rooms_by_terrain_id = Some([(terrain_id, room)].into());
+            kwd.terrain_tiles.as_mut().unwrap().insert(terrain_id, ok_assets::kwd::terrain::Terrain {
+                terrain_id, flags: ok_assets::kwd::terrain::terrain_flag::ROOM
+                    | ok_assets::kwd::terrain::terrain_flag::OWNABLE, ..Default::default()
+            });
+            let tile = &mut kwd.map.as_mut().unwrap().tiles[0];
+            tile.terrain_id = terrain_id;
+            tile.player_id = if available { 4 } else { 3 };
+            kwd.vars.availabilities.push(Availability {
+                r#type: AvailabilityType::Room as u16, player_id: 3, type_id: 7,
+                value: AvailabilityValue::UnavailableRoom as i32,
+            });
+            let mut world = build_world(&kwd, &[3, 4]);
+            let room_index = world.tile(0, 0).unwrap().room_id.unwrap();
+            let is_open = |world: &World| world.keeper(3).unwrap().available_rooms().iter()
+                .any(|room| room.id() == 7 && room.is_discovered());
+            // Ownership genuinely controls the type before the script runs.
+            assert_eq!(is_open(&world), !available);
+            let mut system = TriggerSystem::new();
+            for _ in 0..2 { system.tick(&kwd, &mut world, 0.0, 1.0); }
+            assert_eq!(is_open(&world), available);
+            // Both loss and re-acquisition must leave explicit script access alone.
+            for next_owner in [4, 3, 4] {
+                world.transfer_room(&kwd, room_index, next_owner);
+                assert_eq!(is_open(&world), available);
+            }
+        }
     }
 
     /// `TriggerControl.java:217-240`: `MAKE` включает доступность комнат,

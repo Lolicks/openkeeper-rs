@@ -1562,8 +1562,8 @@ impl World {
         }
     }
 
-    /// `releaseMeleeHit`: удар достигает цели, даже если та отошла (в Rust
-    /// существа не исчезают с карты, и цель всегда на ней).
+    /// `releaseMeleeHit`: удар достигает отошедшей цели, но не цели
+    /// без Position (например, поднятой рукой за время замаха).
     fn release_melee_hit(&mut self, kwd: &KwdFile, id: WorldCreatureId, time: f64) {
         let Some(hit) = self.creatures[id.0].melee_hit else { return };
         if time < hit.hit_time {
@@ -1621,6 +1621,9 @@ impl World {
             return;
         }
         let Some(target) = hit.target else { return };
+        if !self.creatures[target.0].has_map_position() {
+            return;
+        }
         // `getCombatPitDamage`: сначала поправка атакующего-бойца Арены,
         // затем — получающего удар; каждая применяется в целых процентах
         // последовательно (как в Java `damage * pct / 100`), до бонуса за спину.
@@ -1905,6 +1908,23 @@ mod tests {
         world.creatures[id.0].melee.range = 0.5;
         let def = kwd.creatures.as_mut().and_then(|defs| defs.get_mut(&1)).expect("creature def");
         def.fight_style = 1;
+    }
+
+    #[test]
+    fn melee_windup_misses_target_picked_up_before_impact() {
+        let (kwd, mut world) = fixture(&[(3, 2, 2)]);
+        let attacker = WorldCreatureId(0);
+        let target = world.push_test_creature([3.0, 2.0], 4, false, true);
+        world.creatures[attacker.0].melee.damage = 5;
+        world.creatures[attacker.0].melee_hit = Some(MeleeHit::creature(target, 1.0));
+        assert_eq!(world.take_hand_creature_by_id(4, target), Some(target));
+        world.take_game_events();
+
+        world.release_melee_hit(&kwd, attacker, 1.0);
+
+        assert!(world.creatures[attacker.0].melee_hit.is_none());
+        assert_eq!(world.creatures[target.0].damage(), None);
+        assert!(world.take_game_events().is_empty());
     }
 
     /// U34: `releaseMeleeHit`/`dealMeleeDamage` публикует `MELEE_HIT`:

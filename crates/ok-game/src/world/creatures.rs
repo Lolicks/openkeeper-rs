@@ -1046,6 +1046,12 @@ pub struct WorldCreature {
 }
 
 impl WorldCreature {
+    /// A keeper-held creature keeps its last pose for bookkeeping, but its
+    /// Java Position component is absent until it is dropped.
+    pub(super) fn has_map_position(&self) -> bool {
+        !self.removed && !self.hand_carried
+    }
+
     pub fn position(&self) -> [f32; 3] {
         [
             self.pose.position[0],
@@ -2220,6 +2226,10 @@ impl World {
         let position = self.creatures[id.0].pose.position;
         if self.creatures[id.0].tortured_info.is_some() {
             self.leave_device(id);
+        }
+        if self.creatures[id.0].imprisoned {
+            // GameWorldController.putToKeeperHand also removes RoomPrisonerControl storage.
+            self.remove_prisoner_storage(id);
         }
         // Порт `CreatureController.pickUpCreature`: статистика поднятий.
         self.player_stats_mut(player_id)

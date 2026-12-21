@@ -1,7 +1,6 @@
 //! OpenKeeper-rs: точка входа (Windows-first).
 //!
-//! Пока — CLI-инструмент для проверки порта парсеров на реальных файлах игры.
-//! Рендер и игровой цикл подключаются в последующих вехах.
+//! На Windows запускает меню; подкоманды диагностики остаются доступны через CLI.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -15,6 +14,8 @@ use ok_core::Config;
 mod navigation;
 mod research;
 mod research_replay;
+#[cfg(any(windows, test))]
+mod setup;
 
 /// Java PathUtils stores the setup path via SettingUtils in the Java
 /// working directory, not in the separate ~/.OpenKeeper user profile.
@@ -22,6 +23,11 @@ fn saved_java_dk2_path(directory: &Path) -> Option<PathBuf> {
     let settings = ok_render::campaign::CampaignProgress::load(directory.join("openkeeper.properties")).ok()?;
     let path = settings.get("DungeonKeeperIIFolder")?.trim();
     (!path.is_empty()).then(|| directory.join(path))
+}
+
+#[cfg(any(windows, test))]
+fn starts_menu(verb: Option<&str>) -> bool {
+    matches!(verb, None | Some("menu"))
 }
 
 fn main() -> ExitCode {
@@ -49,6 +55,25 @@ fn main() -> ExitCode {
         i += 1;
     }
 
+    let verb = rest.first().map(String::as_str);
+    #[cfg(windows)]
+    if starts_menu(verb) {
+        return match setup::menu_install(dk2.as_deref()) {
+            Ok(Some(config)) => match ok_render::menu::run(config.dk2_path) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    ok_render::show_error(&error);
+                    ExitCode::FAILURE
+                }
+            },
+            Ok(None) => ExitCode::SUCCESS, // user closed the folder picker
+            Err(error) => {
+                ok_render::show_error(&error);
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let config = match dk2 {
         Some(p) => match Config::from_path(&p) {
             Ok(c) => c,
@@ -69,8 +94,10 @@ fn main() -> ExitCode {
     };
     println!("DK2 install: {}", config.dk2_path.display());
 
-    match rest.first().map(String::as_str) {
+    match verb {
+        #[cfg(not(windows))]
         None => default_report(&config),
+        Some("report") => default_report(&config),
         #[cfg(windows)]
         Some("render") => {
             // render <map> [--shot <png> <задержка>] [--look <x> <z>]
@@ -273,16 +300,7 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         },
         #[cfg(windows)]
-        Some("menu") => {
-            println!("Главное меню: {}", config.dk2_path.display());
-            match ok_render::menu::run(config.dk2_path.clone()) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    ok_render::show_error(&error);
-                    ExitCode::FAILURE
-                }
-            }
-        },
+        None => unreachable!("Windows menu was dispatched before CLI parsing"),
         Some(other) => {
             eprintln!("Неизвестная команда: {other}");
             usage()
@@ -292,12 +310,12 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Использование:\n  openkeeper-rs [--dk2 <путь>] [команда]\n\nКоманды:\n  (без команды)      отчёт по EngineTextures.WAD из установки DK2\n  list <wad>         список содержимого архива\n  extract <wad> <имя> <файл>\n  extract-all <wad> <папка>\n  sdt <файл.sdt>     список записей SDT-архива\n  bankmap <*.map>    список архивов *BANK.map\n  sfxmap <*.map>     дерево *SFX.map\n  loadingscreen <файл.444>\n  sf <файл.sf2>      дерево чанков SoundFont 2\n  research <уровень.kwd> [<x> <y> <очки>...]\n  research-replay <уровень.kwd> <игрок> <секунды> <seed>\n  navigation <уровень.kwd> <игрок> <x1> <y1> <x2> <y2> [...]\n  menu               главное меню (D3D9, оригинальные ассеты DK2)"
+        "Использование:\n  openkeeper-rs [--dk2 <путь>] [команда]\n\nКоманды:\n  (без команды)      главное меню на Windows\n  report             отчёт по EngineTextures.WAD из установки DK2\n  list <wad>         список содержимого архива\n  extract <wad> <имя> <файл>\n  extract-all <wad> <папка>\n  sdt <файл.sdt>     список записей SDT-архива\n  bankmap <*.map>    список архивов *BANK.map\n  sfxmap <*.map>     дерево *SFX.map\n  loadingscreen <файл.444>\n  sf <файл.sf2>      дерево чанков SoundFont 2\n  research <уровень.kwd> [<x> <y> <очки>...]\n  research-replay <уровень.kwd> <игрок> <секунды> <seed>\n  navigation <уровень.kwd> <игрок> <x1> <y1> <x2> <y2> [...]\n  menu               главное меню (D3D9, оригинальные ассеты DK2)"
     );
     ExitCode::FAILURE
 }
 
-/// Отчёт по умолчанию: полный прогон EngineTextures.WAD через парсер
+/// Явная команда report: полный прогон EngineTextures.WAD через парсер
 /// и распаковку — проверка порта на реальных данных игры.
 fn default_report(config: &Config) -> ExitCode {
     let wad_path = config.data_path().join("EngineTextures.WAD");

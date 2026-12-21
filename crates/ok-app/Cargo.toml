@@ -16,3 +16,10 @@ ok-game = { path = "../ok-game" }
 ok-render = { path = "../ok-render" }
 png = "0.18"
 env_logger = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }

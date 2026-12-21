@@ -294,6 +294,30 @@ mod tests {
         assert_eq!(world.creatures[a.0].control_id, ENEMY);
     }
 
+    #[test]
+    fn pickup_frees_full_prison_capacity_and_pending_overcrowding_immediately() {
+        let (kwd, mut world) = fixture();
+        let room_index = world.rooms.iter().position(|room| room.room_id == 11).unwrap() as u32;
+        world.disable_fog_of_war();
+        let picked = world.push_test_creature([2.0, 2.0], ENEMY, false, true);
+        let capacity = world.prison_capacity(room_index);
+        assert!(capacity > 0);
+        for _ in 1..capacity {
+            let prisoner = world.spawn_creature(&kwd, 2, ENEMY, [2.0, 2.0], 1, crate::world::SpawnKind::Place).unwrap();
+            world.store_prisoner(&kwd, room_index, prisoner, (2, 2));
+        }
+        world.store_prisoner(&kwd, room_index, picked, (2, 2));
+        assert!(world.prison_is_full(room_index));
+
+        assert_eq!(world.take_hand_creature_by_id(OWNER, picked), Some(picked));
+
+        assert_eq!(world.prison_prisoner_count(room_index), capacity - 1);
+        assert!(!world.prison_is_full(room_index));
+        assert!(!world.prisons[&room_index].pending_overcrowding.contains(&picked));
+        world.tick_prisons(&kwd);
+        assert_eq!(world.prison_prisoner_count(room_index), capacity - 1);
+    }
+
     /// Смерть пленника освобождает место в хранилище сразу
     /// (`processDeath`), а не на следующем такте синхронизации.
     #[test]

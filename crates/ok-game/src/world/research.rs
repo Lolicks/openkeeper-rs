@@ -203,6 +203,14 @@ impl WorldResearch {
         }
     }
 
+    /// Java PlayerRoomControl.setTypeAvailable replaces the ownership rule.
+    fn set_room_availability_by_script(&mut self, owner_id: u8, room_id: u8, available: bool) {
+        if let Some(player) = self.players.get_mut(&owner_id) {
+            player.owned_only_rooms.remove(&room_id);
+            set_available(&mut player.keeper, ResearchableType::Room, room_id, available, available);
+        }
+    }
+
     pub(super) fn set_room_owned(&mut self, owner_id: u8, room_id: u8, owned: bool) {
         if let Some(player) = self.players.get_mut(&owner_id) {
             if player.owned_only_rooms.contains(&room_id) {
@@ -315,6 +323,12 @@ impl World {
     /// Изменяемый хранитель игрока (действия триггеров `MAKE`).
     pub fn keeper_mut(&mut self, player_id: u8) -> Option<&mut Keeper> {
         self.research.keeper_mut(player_id)
+    }
+
+    pub(crate) fn set_room_availability_by_script(
+        &mut self, player_id: u8, room_id: u8, available: bool,
+    ) {
+        self.research.set_room_availability_by_script(player_id, room_id, available);
     }
 
     pub fn research_target_cost(&self, player_id: u8) -> Option<i32> {
