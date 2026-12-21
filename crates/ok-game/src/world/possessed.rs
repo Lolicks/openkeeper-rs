@@ -83,6 +83,28 @@ impl PossessedMovement {
 }
 
 impl World {
+    /// This is a check of an existing possession, not a way to initiate
+    /// one. Normal possession casts are restricted to the player's units.
+    pub(crate) fn can_control_possessed(&self, id: WorldCreatureId, player: u8) -> bool {
+        self.keeper(player).is_some_and(|keeper| keeper.is_possession())
+            && self.creatures.get(id.0).is_some_and(|creature| {
+                !creature.removed && creature.owner_id == player
+                    && creature.condition != super::CreatureCondition::Dead
+                    && creature.possessed_movement.is_some()
+            })
+    }
+
+    pub(crate) fn cancel_possessed_input(&mut self, id: WorldCreatureId, player: u8) {
+        if !self.can_control_possessed(id, player) {
+            return;
+        }
+        if let Some(movement) = &mut self.creatures[id.0].possessed_movement {
+            movement.direction = [0.0, 0.0];
+            movement.attack_held = false;
+            movement.attack_press_time = None;
+        }
+    }
+
     /// Порт `CreatureController.setPossessedMovement`: установить намерение
     /// движения. Как `startPossession`, вселение снимает старый маршрут —
     /// `MovementSystem` вселённым существом не управляет (N1).

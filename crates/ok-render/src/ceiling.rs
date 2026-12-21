@@ -19,7 +19,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ok_assets::kwd::terrain::{terrain_flag, Terrain};
 use ok_assets::kwd::KwdFile;
-use ok_game::world::{RoomInstance, TileState, World};
+use ok_game::map_scene_snapshot::MapSceneSnapshot;
+use ok_game::world::{RoomInstance, TileState};
+#[cfg(test)]
+use ok_game::world::World;
 
 use crate::deform::Deformer;
 use crate::mesh_cache::MeshCache;
@@ -361,9 +364,9 @@ fn get_pillar_tiles(room: &RoomInstance, out: &mut HashSet<(u16, u16)>) {
 
 /// Все тайлы-столбы карты: порт `PillarPlacement.getPillarTiles` по всем
 /// инстансам комнат.
-pub fn pillar_tiles(world: &World) -> HashSet<(u16, u16)> {
+pub fn pillar_tiles(world: &MapSceneSnapshot) -> HashSet<(u16, u16)> {
     let mut tiles = HashSet::new();
-    for room in &world.rooms {
+    for room in world.rooms.iter() {
         get_pillar_tiles(room, &mut tiles);
     }
     tiles
@@ -784,7 +787,7 @@ fn material_for(
 
 /// Оверрайд текстуры потолка комнаты на тайле (`getRoomCeilingResource`).
 fn room_ceiling_resource(
-    world: &World,
+    world: &MapSceneSnapshot,
     kwd: &KwdFile,
     tile: &TileState,
     room_by_coord: &HashMap<(u16, u16), usize>,
@@ -803,7 +806,7 @@ fn room_ceiling_resource(
     (!resource.name.is_empty()).then(|| resource.name.clone())
 }
 
-fn room_coordinate_index(world: &World) -> HashMap<(u16, u16), usize> {
+fn room_coordinate_index(world: &MapSceneSnapshot) -> HashMap<(u16, u16), usize> {
     let mut index = HashMap::new();
     for (room_index, room) in world.rooms.iter().enumerate() {
         for &coordinate in &room.coordinates {
@@ -819,7 +822,7 @@ fn room_coordinate_index(world: &World) -> HashMap<(u16, u16), usize> {
 /// процедурный и меши KMF не использует. `textures` проверяет наличие
 /// текстуры батча в кеше EngineTextures.
 pub fn build_ceiling(
-    world: &World,
+    world: &MapSceneSnapshot,
     kwd: &KwdFile,
     _meshes: Option<&mut MeshCache>,
     textures: Option<&TextureCache>,
@@ -831,7 +834,7 @@ pub fn build_ceiling(
 /// То же, но с фильтром видимости fog-of-war: невидимые тайлы патча не
 /// получают (порт проверки `fogOfWarInformation.isVisible`).
 pub fn build_ceiling_with_visibility<F>(
-    world: &World,
+    world: &MapSceneSnapshot,
     kwd: &KwdFile,
     textures: Option<&TextureCache>,
     deformer: Option<&Deformer>,
@@ -861,7 +864,7 @@ where
     // туманом потолок упирается в «каменную» стену и заканчивается точно на
     // границе видимости.
     let mut solid = vec![false; width * height];
-    for tile in &world.tiles {
+    for tile in world.tiles() {
         let index = tile.y as usize * width + tile.x as usize;
         if index >= solid.len() {
             continue;
@@ -883,7 +886,7 @@ where
     type CeilingBatchKey = (u8, Option<String>);
     let mut batch_tiles: BTreeMap<CeilingBatchKey, Vec<(u16, u16)>> = BTreeMap::new();
     let mut ceiling_tile_count = 0usize;
-    for tile in &world.tiles {
+    for tile in world.tiles() {
         // Java `refreshCeilingSurface` (443-449) берёт `getTerrain(tile)`:
         // невидимый тайл разрешается в заглушку тумана, а он SOLID и в
         // батч не попадает (тот же отсев, что и явная проверка `isVisible`).
@@ -1177,7 +1180,7 @@ mod tests {
     #[test]
     fn open_map_builds_one_batch_with_nine_vertices_per_tile() {
         let (kwd, world) = make_world(&[LAND; 9], 3, 3, None);
-        let batches = build_ceiling(&world, &kwd, None, None, None);
+        let batches = build_ceiling(&MapSceneSnapshot::new(&world, &kwd, 0), &kwd, None, None, None);
         assert_eq!(batches.len(), 1);
         let batch = &batches[0];
         assert_eq!(batch.terrain_id, LAND);
@@ -1214,7 +1217,7 @@ mod tests {
     fn solid_tiles_have_no_patch_and_are_not_in_batches() {
         let layout = [LAND, LAND, LAND, LAND, ROCK, LAND, LAND, LAND, LAND];
         let (kwd, world) = make_world(&layout, 3, 3, None);
-        let batches = build_ceiling(&world, &kwd, None, None, None);
+        let batches = build_ceiling(&MapSceneSnapshot::new(&world, &kwd, 0), &kwd, None, None, None);
         assert_eq!(batches.len(), 1);
         let batch = &batches[0];
         assert_eq!(batch.tiles.len(), 8);
@@ -1230,7 +1233,7 @@ mod tests {
         assert_eq!(world.rooms.len(), 1);
         assert_eq!(world.tile(1, 1).unwrap().room_id, Some(0));
 
-        let batches = build_ceiling(&world, &kwd, None, None, None);
+        let batches = build_ceiling(&MapSceneSnapshot::new(&world, &kwd, 0), &kwd, None, None, None);
         assert_eq!(batches.len(), 2);
 
         let default = batches
@@ -1259,7 +1262,7 @@ mod tests {
     fn visibility_filter_drops_invisible_tiles() {
         let (kwd, world) = make_world(&[LAND; 9], 3, 3, None);
         let batches =
-            build_ceiling_with_visibility(&world, &kwd, None, None, |x, y| !(x == 0 && y == 0));
+            build_ceiling_with_visibility(&MapSceneSnapshot::new(&world, &kwd, 0), &kwd, None, None, |x, y| !(x == 0 && y == 0));
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].tiles.len(), 8);
         assert!(!batches[0].tiles.contains(&(0, 0)));
@@ -1267,7 +1270,7 @@ mod tests {
 
     #[test]
     fn pillars_are_the_four_corners_of_a_full_square_room() {
-        let (_, mut world) = make_world(&[LAND; 25], 5, 5, None);
+        let (kwd, mut world) = make_world(&[LAND; 25], 5, 5, None);
         let mut coordinates = Vec::new();
         for y in 0..5 {
             for x in 0..5 {
@@ -1276,7 +1279,7 @@ mod tests {
         }
         world.rooms.push(room_instance(1, coordinates));
 
-        let pillars = pillar_tiles(&world);
+        let pillars = pillar_tiles(&MapSceneSnapshot::new(&world, &kwd, 0));
         assert_eq!(pillars.len(), 4);
         for corner in [(0, 0), (4, 0), (0, 4), (4, 4)] {
             assert!(pillars.contains(&corner), "нет столба {corner:?}");
@@ -1285,7 +1288,7 @@ mod tests {
 
     #[test]
     fn rooms_without_pillar_objects_have_no_pillar_tiles() {
-        let (_, mut world) = make_world(&[LAND; 25], 5, 5, None);
+        let (kwd, mut world) = make_world(&[LAND; 25], 5, 5, None);
         let mut coordinates = Vec::new();
         for y in 0..5 {
             for x in 0..5 {
@@ -1293,7 +1296,7 @@ mod tests {
             }
         }
         world.rooms.push(room_instance(ROOM_ID, coordinates));
-        assert!(pillar_tiles(&world).is_empty());
+        assert!(pillar_tiles(&MapSceneSnapshot::new(&world, &kwd, 0)).is_empty());
     }
 
     #[test]
@@ -1307,7 +1310,7 @@ mod tests {
         }
         world.rooms.push(room_instance(1, coordinates));
 
-        let batches = build_ceiling(&world, &kwd, None, None, None);
+        let batches = build_ceiling(&MapSceneSnapshot::new(&world, &kwd, 0), &kwd, None, None, None);
         let tiles: Vec<(u16, u16)> = batches.iter().flat_map(|b| b.tiles.clone()).collect();
         assert_eq!(tiles.len(), 21);
         for corner in [(0, 0), (4, 0), (0, 4), (4, 4)] {
@@ -1381,8 +1384,8 @@ mod tests {
         };
         let deformer = Deformer::new(3, 3, shape, &DeformPins::new());
 
-        let plain = build_ceiling(&world, &kwd, None, None, None);
-        let bent = build_ceiling(&world, &kwd, None, None, Some(&deformer));
+        let plain = build_ceiling(&MapSceneSnapshot::new(&world, &kwd, 0), &kwd, None, None, None);
+        let bent = build_ceiling(&MapSceneSnapshot::new(&world, &kwd, 0), &kwd, None, None, Some(&deformer));
         assert_eq!(plain.len(), bent.len());
         let changed = plain
             .iter()

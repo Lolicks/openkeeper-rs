@@ -14,10 +14,13 @@ use ok_audio::Footstep;
 use ok_assets::kwd::creatures::animation_type as animation;
 use ok_assets::kwd::KwdFile;
 use ok_game::world::{
-    AiState, CreatureCondition, MoodTask, WorldCreature, WorldCreatureId, FLOOR_HEIGHT,
+    AiState, CreatureCondition, WorldCreature, WorldCreatureId, FLOOR_HEIGHT,
 };
 use ok_game::World;
+use ok_game::scene_entities::{AnimInput, DigKindView, FallPhase, CreatureVisual, CreatureVisuals, animation_seconds};
 
+#[cfg(test)]
+use ok_game::scene_entities::has_animation;
 use crate::mesh_cache::{AnimationInfo, MeshCache, MeshData, MeshPickRay};
 
 const CLIP_FPS: f32 = 30.0;
@@ -108,23 +111,6 @@ struct CreatureView {
     skeleton_pick: u8,
 }
 
-/// `CreatureFall.FallType` в объёме, который виден рендеру, плюс две фазы
-/// восстановления после приземления (`FALLEN`/`GETTING_UP`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FallPhase {
-    /// `DROPPED`: падает из руки, приземляется оглушённым (`FALLBACK`).
-    Dropped,
-    /// `CONJURED`: вызванное существо приземляется стоя (`IDLE_1`).
-    #[allow(dead_code)]
-    Conjured,
-    /// `PORTAL_DROP`: проваливается в портал, барахтается (`IN_HAND`).
-    PortalDrop,
-    /// `FALLEN`: лежит после приземления (`FALLBACK`).
-    Fallen,
-    /// `GETTING_UP`: встаёт (`GET_UP`).
-    GettingUp,
-}
-
 impl CreatureViews {
     pub(crate) fn show_scripted_flower(&mut self, id: WorldCreatureId, now: f32, seconds: i32) {
         if let Some(view) = self.0.get_mut(&id) {
@@ -139,8 +125,13 @@ impl CreatureViews {
     /// Как в `CreatureViewSystem`, состояние меняется в конце такта логики,
     /// а не в момент, когда отдельный такт движения удалил `Navigation`.
     pub(crate) fn observe(&mut self, world: &World, kwd: &KwdFile) {
-        self.0.retain(|id, _| world.creature(*id).is_some());
-        for (id, creature) in world.creatures() {
+        self.observe_from(&CreatureVisuals::capture(world, kwd), kwd);
+    }
+
+    pub(crate) fn observe_from(&mut self, rows: &CreatureVisuals, kwd: &KwdFile) {
+        self.0.retain(|id, _| rows.get(*id).is_some());
+        for creature in &rows.rows {
+            let id = creature.id;
             let fallback = animation_seconds(kwd, creature.creature_id, animation::FALLBACK);
             let get_up = animation_seconds(kwd, creature.creature_id, animation::GET_UP);
             // Новая запись стартует с нулём; у существующей фаза уже
@@ -150,16 +141,16 @@ impl CreatureViews {
             // Текущая анимация нужна ветке «нет AI» (`CreatureViewSystem`
             // оставляет `state.state` без изменений).
             let current = self.0.get(&id).map_or(0, |view| view.animation);
-            let input = AnimInput::from_creature(world, id, creature, phase, kwd, current);
+            let input = AnimInput { fall: phase, current_animation: current, ..creature.animation };
             let animation = choose_animation(input);
             let repeat = animation_repeats(input);
-            let hidden = hidden_in_world(creature);
+            let hidden = creature.animation.hand_carried;
             let view = self.0.entry(id).or_insert(CreatureView {
+                previous_step_time: None,
                 scripted_flower: ScriptedFlower::default(),
                 animation,
                 clip_time: 0.0,
-                previous_step_time: None,
-                last_position: creature.pose.position,
+                last_position: [creature.position[0], creature.position[2]],
                 repeat,
                 hidden_in_world: hidden,
                 fall_phase: phase,
@@ -169,10 +160,13 @@ impl CreatureViews {
             view.fall_phase = phase;
             view.recovery_elapsed = recovery_elapsed;
             view.hidden_in_world = hidden;
+            if creature.visible_tile.is_none() || hidden {
+                view.previous_step_time = None;
+            }
             if view.animation != animation {
                 view.animation = animation;
-                view.clip_time = 0.0;
                 view.previous_step_time = None;
+                view.clip_time = 0.0;
                 if animation == TORTURED_CHAIR_SKELETON_ANIM {
                     view.skeleton_pick = view.skeleton_pick.wrapping_add(1);
                 }
@@ -182,17 +176,22 @@ impl CreatureViews {
     }
 
     pub(crate) fn advance(&mut self, world: &World, kwd: &KwdFile, dt: f32) {
+        self.advance_from(&CreatureVisuals::capture(world, kwd), kwd, dt);
+    }
+
+    pub(crate) fn advance_from(&mut self, rows: &CreatureVisuals, kwd: &KwdFile, dt: f32) {
         let Some(definitions) = &kwd.creatures else {
             return;
         };
-        for (id, creature) in world.creatures() {
+        for creature in &rows.rows {
+            let id = creature.id;
             let current = self.0.get(&id).map_or(0, |view| view.animation);
             let Some(view) = self.0.get_mut(&id) else {
                 continue;
             };
             // Подъём/сброс могут случиться между тактами логики, поэтому
             // флаг обновляется и в кадровом `advance`.
-            view.hidden_in_world = hidden_in_world(creature);
+            view.hidden_in_world = creature.animation.hand_carried;
             // `CreatureFallSystem`: FALLEN/GETTING_UP отсчитываются по кадрам,
             // а `CreatureViewSystem` в это время показывает FALLBACK/GET_UP.
             let fallback = animation_seconds(kwd, creature.creature_id, animation::FALLBACK);
@@ -206,19 +205,19 @@ impl CreatureViews {
             );
             if phase != view.fall_phase {
                 view.fall_phase = phase;
-                let input = AnimInput::from_creature(world, id, creature, phase, kwd, current);
+                let input = AnimInput { fall: phase, current_animation: current, ..creature.animation };
                 let animation = choose_animation(input);
                 view.repeat = animation_repeats(input);
                 if view.animation != animation {
                     view.animation = animation;
-                    view.clip_time = 0.0;
                     view.previous_step_time = None;
+                    view.clip_time = 0.0;
                     if animation == TORTURED_CHAIR_SKELETON_ANIM {
                         view.skeleton_pick = view.skeleton_pick.wrapping_add(1);
                     }
                 }
             }
-            let position = creature.pose.position;
+            let position = [creature.position[0], creature.position[2]];
             let speed = if matches!(view.animation, animation::WALK | animation::RUN) {
                 definitions
                     .get(&creature.creature_id)
@@ -229,7 +228,7 @@ impl CreatureViews {
                             position[0] - view.last_position[0],
                             position[1] - view.last_position[1],
                             dt,
-                            world.logic_ticks_per_second(),
+                            rows.logic_hz,
                         )
                     })
             } else {
@@ -240,11 +239,6 @@ impl CreatureViews {
         }
     }
 
-    /// Шаг анимации этого кадра (`FootstepSounds.getStep`): какие отметки
-    /// (кадры) анимации пересеклись между прошлым и текущим временем клипа.
-    /// `Footstep::A`/`B`, `None` без шага. Только для анимаций с отметками
-    /// (`getMarkSlot`: WALK/RUN/RECOIL_FORWARDS/ANGRY/BACK_OFF), пока
-    /// существо видно и не в руке.
     pub(crate) fn animation(&self, id: WorldCreatureId) -> Option<u8> {
         self.0.get(&id).map(|view| view.animation)
     }
@@ -253,12 +247,36 @@ impl CreatureViews {
         &mut self, id: WorldCreatureId, creature: &WorldCreature, kwd: &KwdFile,
         visible: bool, meshes: &mut MeshCache,
     ) -> Option<Footstep> {
+        self.footstep_clip(
+            id, creature.creature_id, visible && !hidden_in_world(creature), kwd, meshes,
+        )
+    }
+
+    /// Шаг анимации этого кадра (`FootstepSounds.getStep`): какие отметки
+    /// (кадры) анимации пересеклись между прошлым и текущим временем клипа.
+    /// `Footstep::A`/`B`, `None` без шага. Только для анимаций с отметками
+    /// (`getMarkSlot`: WALK/RUN/RECOIL_FORWARDS/ANGRY/BACK_OFF), пока
+    /// существо видно и не в руке.
+    pub(crate) fn footstep_from(
+        &mut self, creature: &CreatureVisual, kwd: &KwdFile, meshes: &mut MeshCache,
+    ) -> Option<Footstep> {
+        self.footstep_clip(
+            creature.id, creature.creature_id,
+            creature.visible_tile.is_some() && !creature.animation.hand_carried,
+            kwd, meshes,
+        )
+    }
+
+    fn footstep_clip(
+        &mut self, id: WorldCreatureId, creature_id: i16, audible: bool,
+        kwd: &KwdFile, meshes: &mut MeshCache,
+    ) -> Option<Footstep> {
         let view = self.0.get_mut(&id)?;
         let old_time = view.previous_step_time.take();
-        if !visible || hidden_in_world(creature) {
+        if !audible {
             return None;
         }
-        let def = kwd.creatures.as_ref()?.get(&creature.creature_id)?;
+        let def = kwd.creatures.as_ref()?.get(&creature_id)?;
         let slot = match view.animation {
             animation::WALK => 1,
             animation::RUN => 2,
@@ -293,7 +311,7 @@ impl CreatureViews {
         if hidden_in_world(creature) {
             return None;
         }
-        self.hand_mesh(id, creature, kwd, meshes)
+        self.mesh_for_type(id, creature.creature_id, kwd, meshes)
     }
 
     pub(crate) fn mesh_for_pick(
@@ -303,28 +321,38 @@ impl CreatureViews {
         if hidden_in_world(creature) {
             return None;
         }
-        self.pose_mesh(id, creature, kwd, meshes, Some(ray))
+        self.mesh_for_pick_type(id, creature.creature_id, kwd, meshes, ray)
     }
 
-    /// Меш для hand-viewport (`InHandLoader`): то же, что [`Self::mesh`],
-    /// но поднятое существо не скрывается — его рисует hand-viewport.
-    #[allow(dead_code)] // Интегратор hand-viewport ещё не подключён.
-    pub(crate) fn hand_mesh(
+    /// Reject an impossible ray against authored clip bounds before
+    /// decompression, using the immutable scene row's kind and ID.
+    pub(crate) fn mesh_for_pick_type(
+        &self, id: WorldCreatureId, creature_id: i16, kwd: &KwdFile,
+        meshes: &mut MeshCache, ray: MeshPickRay,
+    ) -> Option<MeshData> {
+        if self.is_hidden_in_world(id) {
+            return None;
+        }
+        self.pose_mesh(id, creature_id, kwd, meshes, Some(ray))
+    }
+
+    /// Evaluate the cached animation using only the creature ID and type.
+    pub(crate) fn mesh_for_type(
         &self,
         id: WorldCreatureId,
-        creature: &WorldCreature,
+        creature_id: i16,
         kwd: &KwdFile,
         meshes: &mut MeshCache,
     ) -> Option<MeshData> {
-        self.pose_mesh(id, creature, kwd, meshes, None)
+        self.pose_mesh(id, creature_id, kwd, meshes, None)
     }
 
     fn pose_mesh(
-        &self, id: WorldCreatureId, creature: &WorldCreature, kwd: &KwdFile,
+        &self, id: WorldCreatureId, creature_id: i16, kwd: &KwdFile,
         meshes: &mut MeshCache, ray: Option<MeshPickRay>,
     ) -> Option<MeshData> {
         let view = self.0.get(&id)?;
-        let def = kwd.creatures.as_ref()?.get(&creature.creature_id)?;
+        let def = kwd.creatures.as_ref()?.get(&creature_id)?;
         let resource = animation_resource(def, view.animation);
         // `CreatureViewControl.getAnimationData`: у существа без ресурса
         // `TORTURED_CHAIR_SKELETON` (нет записи или тип NONE) Java играет
@@ -334,7 +362,7 @@ impl CreatureViews {
             && resource
                 .is_none_or(|r| matches!(r.data, ArtResourceData::None) || r.name.is_empty())
         {
-            let name = electrocute_pick(view.skeleton_pick, creature.creature_id);
+            let name = electrocute_pick(view.skeleton_pick, creature_id);
             if ray.is_some_and(|ray| !meshes.may_pick_resource(name, ray)) {
                 return None;
             }
@@ -351,11 +379,11 @@ impl CreatureViews {
     pub(crate) fn texture_animation_fps(
         &self,
         id: WorldCreatureId,
-        creature: &WorldCreature,
+        creature_id: i16,
         kwd: &KwdFile,
     ) -> Option<u32> {
         let view = self.0.get(&id)?;
-        let def = kwd.creatures.as_ref()?.get(&creature.creature_id)?;
+        let def = kwd.creatures.as_ref()?.get(&creature_id)?;
         let resource = animation_resource(def, view.animation)?;
         animated_texture_fps(resource)
     }
@@ -446,296 +474,6 @@ fn apply_hand_origin(
     mesh
 }
 
-/// Вход выбора анимации — перенос `CreatureViewSystem.processTick` на
-/// доступные рендеру поля `WorldCreature`.
-/// Вид работы по тайлам для анимации (`TaskType` в Java): зеркало
-/// `DigWorkKind` из ok-game (код приходит через `DigWork.kind_code`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DigKindView {
-    Dig,
-    ClaimTile,
-    ClaimRoom,
-    RepairWall,
-    ClaimWall,
-}
-
-impl DigKindView {
-    fn from_code(code: u8) -> Self {
-        match code {
-            1 => Self::ClaimTile,
-            2 => Self::ClaimRoom,
-            3 => Self::RepairWall,
-            4 => Self::ClaimWall,
-            _ => Self::Dig,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct AnimInput {
-    pub condition: CreatureCondition,
-    pub hand_carried: bool,
-    pub navigation: bool,
-    /// `PossessedMovement.SPEED_RUN` (в Rust вселение не перенесено).
-    pub run: bool,
-    pub fall: Option<FallPhase>,
-    pub ai_state: Option<AiState>,
-    /// Текущий вид работы по тайлам; `None` — такой работы нет.
-    pub dig_kind: Option<DigKindView>,
-    pub research_work: bool,
-    /// Задача `Train` назначена (гейта `taskStarted` у Java нет).
-    pub training: bool,
-    /// `Train` по настенной мишени (`wallTarget`/`targetEntity != null`):
-    /// в Java это `CAST_SPELL`, по манекену — `MELEE_ATTACK`.
-    pub training_wall_target: bool,
-    /// Задача из «default»-ветки Java `getAnimation(TaskComponent)`
-    /// (`STAND_STILL`): перевозка (`FETCH_*`/`CARRY_*`/`DELIVER_*`:
-    /// ящики, тела, пленные, золото), `GUARD`, `COLLECT_PAY`, задачи логова
-    /// (`CLAIM_LAIR`/`GO_TO_SLEEP`) и настроения, кроме `Sulk`/`Leave`.
-    /// В Java наличие задачи бьёт ветку состояния уже без задачи.
-    pub default_task_work: bool,
-    /// Анимация `Manufacture` (`MANUFACTURING` или `MELEE_ATTACK`); 0 — задачи нет.
-    pub manufacture_animation: u8,
-    pub eat_work: bool,
-    /// `EatWork.started`: существо у еды, а не в пути к ней.
-    pub eat_started: bool,
-    pub pray_work: bool,
-    pub imprisoned: bool,
-    pub tortured: bool,
-    /// Задача `Gamble`: есть работа, она начата (`taskStarted`) и
-    /// сколько секунд идёт игра у стола.
-    pub gamble_present: bool,
-    pub gamble_started: bool,
-    pub gamble_elapsed: f32,
-    /// Есть ли у вида анимации `HAPPY` / `RESEARCHING` (ресурс не `None`).
-    pub gamble_has_happy: bool,
-    pub gamble_has_researching: bool,
-    /// Длительность опорной анимации цикла азартной игры (секунды).
-    pub gamble_cycle_len: f32,
-    /// Задача `Torture` палача бьёт жертву на устройстве (хлыст).
-    pub torture_whip: bool,
-    /// Устройство добровольца-палача (object id), если он сам на устройстве.
-    pub torture_device: Option<u8>,
-    /// Устройство жертвы (object id), если существо — жертва пыток.
-    pub tortured_device: Option<u8>,
-    /// Электростул сейчас в фазе шока (скелет), а не сидения (стул).
-    pub device_chair_skeleton: bool,
-    /// Задача настроения `Sulk` и время её исполнения.
-    pub sulking: bool,
-    pub sulk_elapsed: f32,
-    /// Длительность анимации `ANGRY` (секунды, 0 — нет данных).
-    pub sulk_angry_len: f32,
-    /// Вселённое существо: есть ли движение и активен ли взмах атаки
-    /// (половина перезарядки после взмаха, как в Java).
-    pub possessed: bool,
-    pub possessed_moving: bool,
-    pub possessed_attack: bool,
-    /// `CreatureMeleeAttack.swipe`: текущий взмах — `SWIPE`.
-    pub swipe: bool,
-    /// Секунды с входа в `CELEBRATING`; длина `DANCE` (0 — танца нет).
-    pub celebrating_elapsed: Option<f32>,
-    pub dance_len: f32,
-    /// Анимация, которую вид уже играет; 0 — неизвестна (новое существо).
-    /// Ветка «нет AI» в Java оставляет её без изменений.
-    pub current_animation: u8,
-}
-
-impl AnimInput {
-    #[allow(clippy::too_many_arguments)]
-    fn from_creature(
-        world: &World,
-        id: WorldCreatureId,
-        creature: &WorldCreature,
-        fall: Option<FallPhase>,
-        kwd: &ok_assets::kwd::KwdFile,
-        current_animation: u8,
-    ) -> Self {
-        let now = world.game_time();
-        let creature_id = creature.creature_id;
-
-        // Задача `Gamble` (`casino.rs`): поля `elapsed`/`seconds_gambled`
-        // видны только модулю `world`, наружу отданы аксессоры существа.
-        let gamble_work = creature.gamble_work();
-        let gamble_cycle_len = if has_animation(kwd, creature_id, animation::RESEARCHING) {
-            animation_seconds(kwd, creature_id, animation::RESEARCHING)
-        } else if has_animation(kwd, creature_id, animation::HAPPY) {
-            animation_seconds(kwd, creature_id, animation::HAPPY)
-        } else {
-            animation_seconds(kwd, creature_id, animation::IDLE_1)
-        };
-
-        // Пытки: палач с хлыстом или доброволец на устройстве; жертва —
-        // устройство и фаза электростула. У жертвы время посадки
-        // восстанавливается из `torture_check_time - time_tortured *
-        // интервал` (`next_shock_time` в `torture.rs` приватно): шок
-        // идёт первые 3 с каждого 6-секундного цикла от посадки.
-        let (torture_whip, torture_device) = match creature.torture_work() {
-            Some(work) if work.whip => (true, None),
-            Some(work) => (
-                false,
-                world.object(work.device).map(|object| object.object_id),
-            ),
-            None => (false, None),
-        };
-        let tortured_device = creature
-            .tortured_info()
-            .and_then(|info| world.object(info.device))
-            .map(|object| object.object_id);
-        let device_chair_skeleton = if tortured_device == Some(ELECTRIC_CHAIR_OBJECT_ID) {
-            let tps = f64::from(world.logic_ticks_per_second().max(1));
-            let interval = (tps + 1.0) / tps;
-            creature.tortured_info().is_some_and(|info| {
-                let seated_at = info.torture_check_time - info.time_tortured * interval;
-                (now - seated_at).rem_euclid(2.0 * ELECTROCUTION_SECONDS) < ELECTROCUTION_SECONDS
-            })
-        } else if torture_device == Some(ELECTRIC_CHAIR_OBJECT_ID) {
-            // Доброволец: времени посадки в задаче нет, фаза — от входа
-            // в состояние WORK (приближение, см. отчёт).
-            (now - creature.state_started_at())
-                .rem_euclid(2.0 * ELECTROCUTION_SECONDS)
-                < ELECTROCUTION_SECONDS
-        } else {
-            false
-        };
-
-        // Вселение: взмах виден половину перезарядки после старта
-        // взмаха (`getPossessedAnimation`); без старта — по намерению.
-        let possessed_movement = creature.possessed_movement();
-        let possessed_attack = possessed_movement.is_some_and(|movement| {
-            let melee = creature.melee();
-            match melee.started_at {
-                Some(started) if melee.recharge > 0.0 => {
-                    now >= started && now < started + f64::from(melee.recharge) / 2.0
-                }
-                _ => movement.is_attack_pending(),
-            }
-        });
-
-        let has_dance = has_animation(kwd, creature_id, animation::DANCE);
-        let dance_len = if has_dance {
-            let seconds = animation_seconds(kwd, creature_id, animation::DANCE);
-            if seconds > 0.0 { seconds } else { 1.0 }
-        } else {
-            0.0
-        };
-
-        Self {
-            condition: creature.condition,
-            hand_carried: creature.hand_carried(),
-            navigation: creature.navigation().is_some(),
-            // `PossessedMovement.SPEED_RUN` не перенесён (N1), поэтому RUN
-            // выбирается только когда флаг явно выставлен вызывающим;
-            // вселённое существо ведёт отдельная ветка ниже.
-            run: false,
-            fall,
-            ai_state: creature.ai_state(),
-            dig_kind: creature
-                .dig_work()
-                .map(|work| DigKindView::from_code(work.kind_code())),
-            research_work: creature.research_work().is_some(),
-            training: creature.train_work().is_some(),
-            training_wall_target: creature
-                .train_work()
-                .is_some_and(|work| work.wall_target.is_some()),
-            // `HaulWork`/`GuardWork`/`PayWork`/`LairWork` и настроение,
-            // кроме `Sulk` (выше) и `Leave` (падение в портал выше):
-            // все — `default`-ветка Java, `STAND_STILL` на месте.
-            default_task_work: creature.haul_work().is_some()
-                || creature.collect_work().is_some()
-                || world.gold_work_target(id).is_some()
-                || creature.guard_work().is_some()
-                || creature.pay_work().is_some()
-                || creature.lair_work().is_some()
-                || creature.mood_work().is_some_and(|work| {
-                    !matches!(work.task, MoodTask::Sulk | MoodTask::Leave { .. })
-                }),
-            // `CreatureViewSystem.getManufactureAnimation`: только
-            // настоящий ресурс (не `ArtResourceData::None`).
-            manufacture_animation: if creature.manufacture_work().is_some() {
-                if has_animation(kwd, creature_id, animation::MANUFACTURING) {
-                    animation::MANUFACTURING
-                } else {
-                    animation::MELEE_ATTACK
-                }
-            } else {
-                0
-            },
-            eat_work: creature.eat_work().is_some(),
-            eat_started: creature.eat_work().is_some_and(|work| work.started),
-            pray_work: creature.pray_work().is_some(),
-            imprisoned: creature.is_imprisoned(),
-            tortured: creature.is_tortured(),
-            gamble_present: gamble_work.is_some(),
-            gamble_started: gamble_work.is_some_and(|work| work.started),
-            gamble_elapsed: creature.gamble_elapsed().unwrap_or(0.0),
-            gamble_has_happy: has_animation(kwd, creature_id, animation::HAPPY),
-            gamble_has_researching: has_animation(kwd, creature_id, animation::RESEARCHING),
-            gamble_cycle_len,
-            torture_whip,
-            torture_device,
-            tortured_device,
-            device_chair_skeleton,
-            sulking: creature.is_sulking(),
-            sulk_elapsed: creature.mood_work().map_or(0.0, |work| work.duration),
-            sulk_angry_len: animation_seconds(kwd, creature.creature_id, animation::ANGRY),
-            possessed: possessed_movement.is_some(),
-            possessed_moving: possessed_movement
-                .is_some_and(|movement| movement.direction != [0.0, 0.0]),
-            possessed_attack,
-            swipe: creature.melee().swipe,
-            celebrating_elapsed: (creature.ai_state() == Some(AiState::Celebrating))
-                .then(|| (now - creature.state_started_at()).max(0.0) as f32),
-            dance_len,
-            current_animation,
-        }
-    }
-
-    /// Вход hand-viewport: `InHandLoader` создаёт `CreatureViewControl`
-    /// сразу с `Creature.AnimationType.IN_HAND`, поэтому мировой приоритет
-    /// падения/ходьбы к руке не применяется.
-    pub(crate) fn hand_view() -> Self {
-        Self {
-            condition: CreatureCondition::Mobile,
-            hand_carried: true,
-            navigation: false,
-            run: false,
-            fall: None,
-            ai_state: None,
-            dig_kind: None,
-            research_work: false,
-            training: false,
-            training_wall_target: false,
-            default_task_work: false,
-            manufacture_animation: 0,
-            eat_work: false,
-            eat_started: false,
-            pray_work: false,
-            imprisoned: false,
-            tortured: false,
-            gamble_present: false,
-            gamble_started: false,
-            gamble_elapsed: 0.0,
-            gamble_has_happy: false,
-            gamble_has_researching: false,
-            gamble_cycle_len: 0.0,
-            torture_whip: false,
-            torture_device: None,
-            tortured_device: None,
-            device_chair_skeleton: false,
-            sulking: false,
-            sulk_elapsed: 0.0,
-            sulk_angry_len: 0.0,
-            possessed: false,
-            possessed_moving: false,
-            possessed_attack: false,
-            swipe: false,
-            celebrating_elapsed: None,
-            dance_len: 0.0,
-            current_animation: 0,
-        }
-    }
-}
-
 /// `CreatureViewSystem.ELECTRIC_CHAIR_OBJECT_ID`.
 const ELECTRIC_CHAIR_OBJECT_ID: u8 = 61;
 /// Отдельная константа: в `observe`/`advance` имя `animation` занято
@@ -751,8 +489,8 @@ const ELECTROCUTE_SKELETONS: [&str; 6] = [
     "Electrocute5",
     "Electrocute6",
 ];
-/// `CreatureViewSystem.ELECTROCUTION_TIME`: 3 с шока, 3 с сидения.
-const ELECTROCUTION_SECONDS: f64 = 3.0;
+
+
 /// `Sulk.SOUND_INTERVAL`: возглас каждые 4 с стояния.
 const SULK_SOUND_INTERVAL: f32 = 4.0;
 
@@ -787,16 +525,6 @@ fn animation_resource(
 fn electrocute_pick(pick: u8, creature_id: i16) -> &'static str {
     let index = (usize::from(pick) + creature_id.rem_euclid(6) as usize) % 6;
     ELECTROCUTE_SKELETONS[index]
-}
-
-/// Есть ли настоящая анимация: ресурс есть и его тип не `None`
-/// (`hasAnimation` в Java; в порте тип `None` — это `ArtResourceData::None`).
-fn has_animation(kwd: &KwdFile, creature_id: i16, kind: u8) -> bool {
-    kwd.creatures
-        .as_ref()
-        .and_then(|defs| defs.get(&creature_id))
-        .and_then(|def| def.animation(kind))
-        .is_some_and(|resource| !matches!(resource.data, ArtResourceData::None))
 }
 
 /// Анимация жертвы/добровольца на устройстве: электростул — скелет
@@ -1091,24 +819,6 @@ pub(crate) fn loop_mode(frame_factor_cycle: bool, repeat: bool) -> LoopMode {
     }
 }
 
-/// Длительность анимации существа по данным KWD (секунды).
-fn animation_seconds(kwd: &KwdFile, creature_id: i16, kind: u8) -> f32 {
-    let Some(resource) = kwd
-        .creatures
-        .as_ref()
-        .and_then(|defs| defs.get(&creature_id))
-        .and_then(|def| def.animation(kind))
-    else {
-        return 0.0;
-    };
-    match resource.data {
-        ArtResourceData::AnimatingMesh { frames, fps, .. } if frames > 0 && fps > 0 => {
-            frames as f32 / fps as f32
-        }
-        _ => 0.0,
-    }
-}
-
 /// Высота над полом → фаза падения (без учёта `Leave`, который виден по
 /// `MoodWork::Leave`). `FALLEN`/`GETTING_UP` — после приземления:
 /// когда остаток восстановления <= длины `GET_UP`, уже подъём.
@@ -1140,34 +850,31 @@ fn fall_phase_at_height(
 }
 
 fn infer_fall_phase(
-    creature: &WorldCreature,
+    creature: &CreatureVisual,
     dt: f32,
     fallback: f32,
     get_up: f32,
     recovery_elapsed: &mut f32,
 ) -> Option<FallPhase> {
-    if !creature.is_falling() {
+    if !creature.falling {
         *recovery_elapsed = 0.0;
         return None;
     }
     // `Leave` выставляет только `falling` (+ MoodWork::Leave): это
     // `CreatureFall(PORTAL_DROP)` с самого начала, а не обычное падение.
-    if matches!(
-        creature.mood_work().map(|work| work.task),
-        Some(MoodTask::Leave { .. })
-    ) {
+    if creature.portal_drop {
         return Some(FallPhase::PortalDrop);
     }
     // `CONJURED`: вызванное существо спускается стоя (`IDLE_1`).
-    if creature.is_conjured_falling() {
+    if creature.conjured_falling {
         return Some(FallPhase::Conjured);
     }
     *recovery_elapsed += dt.max(0.0);
     fall_phase_at_height(
-        creature.position()[1],
+        creature.position[1],
         *recovery_elapsed,
         fallback,
-        creature.fall_recovery_remaining(),
+        creature.fall_recovery,
         get_up,
     )
 }

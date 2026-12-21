@@ -5,10 +5,12 @@ use std::time::{Duration, Instant};
 use ok_assets::kwd::{variables::MiscType, KwdFile};
 
 use crate::{
+    cheat_console::{CheatType, ConsoleReply, ConsoleSubmission},
+    movement::Health,
     dungeon_heart::{DungeonHeartConstruction, HeartConstructionView, HeartPlug},
     navigation::JavaRandom, tile_selection::TileSelection,
     player_hand_input::{HandEntry, HandFeedback, HandInput, PlayerHands},
-    world::{KeeperSpellTarget, RoomSelection, SpellEntity, WorldDoorId, FLOOR_HEIGHT, OBJECT_PLUG_ID},
+    world::{KeeperSpellTarget, RoomSelection, SpellEntity, WorldCreatureId, WorldDoorId, FLOOR_HEIGHT, OBJECT_PLUG_ID},
     triggers_logic::{TriggerEvent, TriggerState, TriggerSystem}, GameEvent, GameEventType, World,
 };
 
@@ -100,10 +102,14 @@ impl Clock {
 /// Commands targeting the authoritative world, in the order received from
 /// the local player. The render snapshot is used for pointing only; entity
 /// position, eligibility, ownership and costs are read again when applied.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum PlayerWorldAction {
+    TransitionFinished,
+    TransitionAck(u64),
     Tiles(TileSelection),
     Room(RoomSelection),
+    RoomDrag { order: TileSelection, start: (i32, i32), end: (i32, i32), room_id: u8 },
+    SellDrag { player: u8, start: (i32, i32), end: (i32, i32) },
     GuiButton { player: u8, category: u16, id: u16 },
     Door { player: u8, id: u8, tile: (i32, i32) },
     Trap { player: u8, id: u8, tile: (i32, i32) },
@@ -111,7 +117,68 @@ pub enum PlayerWorldAction {
     Cast { player: u8, spell: i16, point: [f32; 2], target: Option<SpellEntity> },
     CancelCallToArms { player: u8 },
     Hand { player: u8, input: HandInput },
-    Cheat(crate::cheat_console::CheatType),
+    Console(ConsoleSubmission),
+    Cheat(CheatType),
+    PossessionMove { player: u8, id: WorldCreatureId, direction: [f32; 2], yaw: f32, speed: f32 },
+    PossessionAttack { player: u8, id: WorldCreatureId, pressed: bool },
+    /// Losing focus/modal control cancels a held attack, without turning
+    /// that interruption into a new click.
+    PossessionCancel { player: u8, id: WorldCreatureId },
+}
+
+/// Authoritative local possession facts needed by the camera, HUD and
+/// command producer. Do not infer control from the visible creature list.
+#[derive(Clone, Copy, Debug)]
+pub struct PossessionInputSnapshot {
+    pub id: WorldCreatureId,
+    pub creature_id: i16,
+    pub position: [f32; 3],
+    pub rotation: f32,
+    pub height: f32,
+    pub base_speed: f32,
+    pub health: Option<Health>,
+}
+
+impl PossessionInputSnapshot {
+    pub fn capture(world: &World, player: u8) -> Option<Self> {
+        if !world.keeper(player).is_some_and(|keeper|keeper.is_possession()) {return None;}
+        let (id, creature) = world.creatures().find(|(id, _)| world.can_control_possessed(*id, player))?;
+        Some(Self {
+            id,
+            creature_id: creature.creature_id,
+            position: creature.position(),
+            rotation: creature.pose.rotation,
+            height: creature.height,
+            base_speed: creature.base_speed(),
+            health: creature.health,
+        })
+    }
+}
+
+/// Common setup for the ordinary level window and a detached simulation.
+#[derive(Clone, Debug)]
+pub struct LevelBootstrap {
+    pub viewer: u8,
+    pub room_seed: i64,
+    pub lobby_roster: Option<String>,
+    pub computer_player: bool,
+}
+
+impl LevelBootstrap {
+    pub fn build_local(&self, kwd: &KwdFile) -> Option<(World, LevelSimulation)> {
+        let mut world = match self.lobby_roster.as_deref() {
+            Some(roster) => World::skirmish_with_keeper_ai(kwd, roster, self.computer_player),
+            None => {
+                let players = kwd.players.as_ref()
+                    .map(|players| players.keys().copied().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                World::new_with_keeper_ai(kwd, &players, self.computer_player)
+            }
+        }?;
+        world.enable_fog_of_war(kwd, self.viewer);
+        let simulation = LevelSimulation::local_session(&world, self.room_seed, self.viewer);
+        Some((world, simulation))
+    }
 }
 
 pub struct LevelSimulation {
@@ -120,6 +187,7 @@ pub struct LevelSimulation {
     player_actions: Vec<PlayerWorldAction>,
     hands: PlayerHands,
     hand_feedback: Vec<(u8, HandFeedback)>,
+    console_outcomes: Vec<ConsoleReply>,
     research_only: bool,
     /// Тикать ли `CreatureFallSystem`. Java-прогоны, записавшие эталонные
     /// трассы без этой системы (например, `MoodParityTest`), отключают её,
@@ -147,6 +215,7 @@ impl LevelSimulation {
     }
 
     /// Клиент завершил или отменил переход. Повторный вызов безопасен.
+    pub fn pending_transition(&self)->Option<u64> { self.triggers.state().pending_transition() }
     pub fn transition_end(&mut self) {
         self.triggers.state_mut().transition_end();
     }
@@ -169,6 +238,7 @@ impl LevelSimulation {
             player_actions: Vec::new(),
             hands: PlayerHands::default(),
             hand_feedback: Vec::new(),
+            console_outcomes: Vec::new(),
             research_only: false,
             falls: true,
             heart_construction: None,
@@ -213,11 +283,34 @@ impl LevelSimulation {
         std::mem::take(&mut self.hand_feedback)
     }
 
+    pub fn take_console_outcomes(&mut self) -> Vec<ConsoleReply> {
+        std::mem::take(&mut self.console_outcomes)
+    }
+
     fn process_player_actions(&mut self, world: &mut World, kwd: &KwdFile) {
         self.hands.retain_existing(world);
         for action in self.player_actions.drain(..) {
             match action {
+                PlayerWorldAction::TransitionAck(epoch) => self.triggers.state_mut().acknowledge_transition(epoch),
+                PlayerWorldAction::TransitionFinished => self.triggers.state_mut().transition_end(),
                 PlayerWorldAction::Room(selection) => world.queue_room_selection(selection),
+                PlayerWorldAction::RoomDrag { order, start, end, room_id } => {
+                    let tag_origin = crate::input_preview::as_tile(start)
+                        .is_some_and(|(x, y)| world.is_highlightable(x, y));
+                    if tag_origin {
+                        if world.select_tiles(kwd, order) {
+                            world.emit_game_event(GameEvent::new(GameEventType::TilesTagged)
+                                .to_player(order.player_id));
+                        }
+                    } else {
+                        world.queue_room_selection(RoomSelection::build(start, end, room_id, order.player_id));
+                    }
+                }
+                PlayerWorldAction::SellDrag { player, start, end } => {
+                    let one_device = crate::input_preview::as_tile(start)
+                        .is_some_and(|point| crate::input_preview::sellable_device(world, player, point));
+                    world.queue_room_selection(RoomSelection::sell(start, if one_device { start } else { end }, player));
+                }
                 PlayerWorldAction::Tiles(order) => {
                     if world.select_tiles(kwd, order) {
                         world.emit_game_event(GameEvent::new(GameEventType::TilesTagged)
@@ -248,7 +341,27 @@ impl LevelSimulation {
                 PlayerWorldAction::CancelCallToArms { player } => {
                     world.cancel_call_to_arms(kwd, player, world.game_time());
                 }
-                PlayerWorldAction::Cheat(cheat) => crate::cheat_console::execute_cheat(world, kwd, cheat),
+                PlayerWorldAction::Console(submission) => {
+                    self.console_outcomes.push(submission.execute(world, kwd));
+                }
+                PlayerWorldAction::Cheat(cheat) => {
+                    crate::cheat_console::execute_cheat(world, kwd, cheat);
+                }
+                PlayerWorldAction::PossessionMove { player, id, direction, yaw, speed } => {
+                    if world.can_control_possessed(id, player) && yaw.is_finite() && speed.is_finite()
+                        && speed >= 0.0 && direction.into_iter().all(f32::is_finite)
+                    {
+                        world.set_possessed_movement(id, direction, yaw, speed);
+                    }
+                }
+                PlayerWorldAction::PossessionAttack { player, id, pressed } => {
+                    if world.can_control_possessed(id, player) {
+                        world.set_possessed_attack(id, pressed);
+                    }
+                }
+                PlayerWorldAction::PossessionCancel { player, id } => {
+                    world.cancel_possessed_input(id, player);
+                }
                 PlayerWorldAction::Hand { player, input } => {
                     if let Some(feedback) = self.hands.apply(world, kwd, player, input) {
                         self.hand_feedback.push((player, feedback));
@@ -344,6 +457,20 @@ impl LevelSimulation {
         phase
     }
 
+    /// The detached runtime uses the same phase clocks as the window without
+    /// using its per-render catch-up budget or its offline trace schedule.
+    pub(crate) fn next_live_phase(&self) -> (Duration, LevelPhase) {
+        debug_assert!(self.clock.live);
+        let (logic, animation, steering) = self.clock.deadlines();
+        let nanos = logic.min(animation).min(steering);
+        (Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX)), self.clock.next())
+    }
+
+    pub(crate) fn run_live_phase(&mut self, world: &mut World, kwd: &KwdFile) -> LevelPhase {
+        debug_assert!(self.clock.live);
+        self.step(world, kwd)
+    }
+
     /// Пауза/возобновление (`GameLoopManager.pause`/`resume`): `elapsed` —
     /// то же абсолютное время, что получает `advance_to`. Повторная
     /// постановка на паузу начало отрезка не сдвигает.
@@ -425,6 +552,25 @@ impl LevelSimulation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_bootstrap_seeds_a_live_clock_and_viewer() {
+        use ok_assets::kwd::{BridgeTerrainType, GameMap, Tile};
+        let kwd = KwdFile {
+            map: Some(GameMap { width: 1, height: 1, tiles: vec![Tile {
+                terrain_id: 1, player_id: 3, bridge: BridgeTerrainType::None, unknown: 0,
+            }] }),
+            terrain_tiles:Some([(1,ok_assets::kwd::terrain::Terrain {
+                terrain_id:1, ..Default::default()
+            })].into()),
+            ..KwdFile::default()
+        };
+        let config = LevelBootstrap { viewer: 3, room_seed: 12, lobby_roster: None, computer_player: false };
+        let (world, simulation) = config.build_local(&kwd).expect("campaign level");
+        assert_eq!(world.fog_of_war().unwrap().viewer_id(), 3);
+        assert!(simulation.clock.live);
+        assert!(config.build_local(&KwdFile::default()).is_none());
+    }
 
     #[test]
     fn logic_precedes_steering_at_shared_boundary() {
@@ -622,6 +768,75 @@ mod tests {
         };
         let world = World::new(&kwd, &[3]).expect("world");
         (kwd, world)
+    }
+
+    #[test]
+    fn stale_and_foreign_possession_inputs_do_not_create_or_control_possession() {
+        let (kwd, mut world) = flat_world();
+        let id = world.push_test_creature([1.0, 1.0], 3, false, true);
+        let mut sim = LevelSimulation::local_session(&world, 0, 3);
+        let movement = |player| PlayerWorldAction::PossessionMove {
+            player, id, direction: [1.0, 0.0], yaw: 0.2, speed: 2.0,
+        };
+        // An old direction packet must not re-create possession after a release.
+        sim.queue_player_action(movement(3));
+        sim.process_player_actions(&mut world, &kwd);
+        assert!(world.possessed_movement(id).is_none());
+
+        world.keeper_mut(3).unwrap().set_possession(true);
+        world.set_possessed_movement(id, [0.0, 0.0], 0.0, 0.0);
+        assert_eq!(PossessionInputSnapshot::capture(&world, 3).unwrap().id, id);
+        sim.queue_player_action(movement(4));
+        sim.queue_player_action(PlayerWorldAction::PossessionAttack { player: 4, id, pressed: true });
+        sim.process_player_actions(&mut world, &kwd);
+        assert_eq!(world.possessed_movement(id).unwrap().direction, [0.0, 0.0]);
+        assert!(!world.possessed_movement(id).unwrap().is_attack_pending());
+
+        sim.queue_player_action(movement(3));
+        sim.queue_player_action(PlayerWorldAction::PossessionAttack { player: 3, id, pressed: true });
+        sim.queue_player_action(PlayerWorldAction::PossessionCancel { player: 3, id });
+        sim.process_player_actions(&mut world, &kwd);
+        let movement_state = world.possessed_movement(id).unwrap();
+        assert_eq!(movement_state.direction, [0.0, 0.0]);
+        assert_eq!(movement_state.rotation, 0.2, "controls arrived in FIFO order");
+        assert!(!movement_state.is_attack_pending(), "focus loss must not commit a click");
+
+        assert!(world.end_possession(id));
+        sim.queue_player_action(movement(3));
+        sim.process_player_actions(&mut world, &kwd);
+        assert!(world.possessed_movement(id).is_none());
+    }
+
+    #[test]
+    fn console_replies_are_ordered_and_exit_does_not_close_a_reopened_session() {
+        use crate::cheat_console::{CheatOutcome, ConsoleState};
+
+        let (kwd, mut world) = flat_world();
+        let mut sim = LevelSimulation::local_session(&world, 0, 3);
+        let mut console = ConsoleState::default();
+        console.toggle();
+        for (line, expected_submit) in [("help", true), ("clear", true), ("exit", true), ("help", false)] {
+            for c in line.chars() {
+                console.push_char(c);
+            }
+            let input = console.take_submission();
+            assert_eq!(input.is_some(), expected_submit);
+            if let Some(input) = input {
+                sim.queue_player_action(PlayerWorldAction::Console(input));
+            }
+        }
+        assert_eq!(console.output(), &[crate::cheat_console::help_text()]);
+        assert!(!console.toggle());
+        assert!(console.toggle());
+        sim.advance_to(&mut world, &kwd, Duration::ZERO, |_, _| {});
+        assert!(sim.take_console_outcomes().is_empty());
+        sim.advance_to(&mut world, &kwd, Duration::from_secs(1), |_, _| {});
+        let replies = sim.take_console_outcomes();
+        assert_eq!(replies.len(), 3);
+        let observed = replies.into_iter().map(|reply| console.accept_result(reply)).collect::<Vec<_>>();
+        assert_eq!(observed, [CheatOutcome::Help, CheatOutcome::Cleared, CheatOutcome::Closed]);
+        assert_eq!(console.output(), &["> exit"]);
+        assert!(console.is_open());
     }
 
     #[test]

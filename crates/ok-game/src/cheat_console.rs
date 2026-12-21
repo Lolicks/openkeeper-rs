@@ -271,10 +271,38 @@ pub enum CheatOutcome {
     Error(ConsoleError),
 }
 
+/// Owned console input. The echo and outcome are delivered together in
+/// simulation order (so e.g. clear cannot overtake a pending command).
+#[derive(Debug, Clone)]
+pub struct ConsoleSubmission {
+    session: u64,
+    line: String,
+    command: Result<ConsoleCommand, ConsoleError>,
+}
+
+impl ConsoleSubmission {
+    pub(crate) fn execute(self, world: &mut World, kwd: &KwdFile) -> ConsoleReply {
+        let outcome = match self.command {
+            Ok(command) => execute_console(world, kwd, command),
+            Err(error) => CheatOutcome::Error(error),
+        };
+        ConsoleReply { session: self.session, line: self.line, outcome }
+    }
+}
+
+#[derive(Debug)]
+pub struct ConsoleReply {
+    session: u64,
+    line: String,
+    outcome: CheatOutcome,
+}
+
 /// Состояние консоли: открыта ли и буфер ввода.
 #[derive(Debug, Default, Clone)]
 pub struct ConsoleState {
     open: bool,
+    session: u64,
+    exit_pending: bool,
     welcome_shown: bool,
     input: String,
     /// Строки вывода (как `console.output`).
@@ -287,6 +315,8 @@ impl ConsoleState {
     pub fn toggle(&mut self) -> bool {
         self.open = !self.open;
         if self.open {
+            self.session = self.session.wrapping_add(1);
+            self.exit_pending = false;
             if !self.welcome_shown {
                 self.output.push(help_text());
                 self.welcome_shown = true;
@@ -344,15 +374,20 @@ impl ConsoleState {
         }
     }
 
-    /// Enter: разбор и исполнение строки, строка уходит в вывод.
-    pub fn submit(&mut self, world: &mut World, kwd: &KwdFile) -> CheatOutcome {
+    /// Drain Enter on the UI thread without touching game state.
+    pub fn take_submission(&mut self) -> Option<ConsoleSubmission> {
+        if !self.open || self.exit_pending {
+            return None;
+        }
         let line = std::mem::take(&mut self.input);
+        let command = parse_console_command(&parse_console_line(&line));
+        self.exit_pending = matches!(command, Ok(ConsoleCommand::Exit));
+        Some(ConsoleSubmission { session: self.session, line, command })
+    }
+
+    pub fn accept_result(&mut self, reply: ConsoleReply) -> CheatOutcome {
+        let ConsoleReply { session, line, outcome } = reply;
         self.output.push(format!("> {line}"));
-        let args = parse_console_line(&line);
-        let outcome = match parse_console_command(&args) {
-            Ok(command) => execute_console(world, kwd, command),
-            Err(error) => CheatOutcome::Error(error),
-        };
         match &outcome {
             CheatOutcome::Error(error) => self.output.push(error.message()),
             CheatOutcome::Executed(cheat) => {
@@ -367,7 +402,12 @@ impl ConsoleState {
                 "Spawned {amount} of creature {creature_id} at level {level}"
             )),
             CheatOutcome::Cleared => self.output.clear(),
-            CheatOutcome::Closed => self.open = false,
+            CheatOutcome::Closed if session == self.session => {
+                self.open = false;
+                self.exit_pending = false;
+                self.input.clear();
+            }
+            CheatOutcome::Closed => {}
         }
         outcome
     }

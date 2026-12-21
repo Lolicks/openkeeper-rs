@@ -279,6 +279,13 @@ pub struct GeneratedEffect {
     pub yaw: f32,
 }
 
+/// The two ordered audiovisual streams, transferred together to the view.
+#[derive(Debug, Default)]
+pub struct PresentationEvents {
+    pub gameplay: Vec<GameEvent>,
+    pub effects: Vec<GeneratedEffect>,
+}
+
 /// Подписчик шины событий. Как `PlayerGoldListenerRef`, держится в `Arc`,
 /// чтобы его можно было снять по идентичности.
 pub trait GameEventListener {
@@ -343,6 +350,14 @@ impl World {
     /// `GameEventService.emit*` — единственная точка публикации.
     pub(crate) fn emit_game_event(&mut self, event: GameEvent) {
         self.events.emit(event);
+    }
+
+    /// Drain both queues once; headless readers may still read each separately.
+    pub fn take_presentation_events(&mut self) -> PresentationEvents {
+        PresentationEvents {
+            gameplay: self.take_game_events(),
+            effects: self.take_generated_effects(),
+        }
     }
 
     /// Эффекты с прошлого вызова (порт клиентской очереди

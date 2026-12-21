@@ -136,10 +136,7 @@ impl PlayerHands {
                 accepted.then_some(HandFeedback::Slapped { effect })
             }
             HandInput::ExitPossession(id) => {
-                let creature = world.creature(id)?;
-                let ours = creature.owner_id == player
-                    || world.keeper(player).is_some_and(|keeper| keeper.is_possession());
-                if ours { world.end_possession(id); }
+                if world.can_control_possessed(id, player) { world.end_possession(id); }
                 None
             }
         }

@@ -21,6 +21,25 @@ pub struct TileEffect {
     pub owner_id: u8,
 }
 
+/// Build cues from the producing worker phase rather than the newest
+/// (possibly several phases newer) tile image. Order matches the batch.
+pub fn from_changes(kwd: &KwdFile, changes: &[ok_game::map_scene_snapshot::MapTileChange]) -> Vec<TileEffect> {
+    changes.iter().filter_map(|c| {
+        let old = kwd.terrain_tiles.as_ref()?.get(&c.old_terrain)?;
+        let neutral = ok_game::world::NEUTRAL_PLAYER_ID;
+        let (effect_id, owner_id) = if c.terrain != c.old_terrain {
+            if c.terrain == old.max_health_type_terrain_id { (old.max_health_effect_id, c.owner) }
+            else if c.terrain == old.destroyed_type_terrain_id { (old.destroyed_effect_id, neutral) }
+            else { return None; }
+        } else if c.owner != c.old_owner && c.owner != 0 && c.owner != neutral
+            && old.has_flag(terrain_flag::ROOM) && c.explored
+        {
+            (ROOM_CLAIM_EFFECT_ID, c.owner)
+        } else { return None; };
+        Some(TileEffect { effect_id, x: c.tile.0, y: c.tile.1, owner_id })
+    }).collect()
+}
+
 /// Снимок террейна и владельцев тайлов до первого кадра.
 pub struct MapTileEffectTracker {
     terrain_ids: Vec<u8>,

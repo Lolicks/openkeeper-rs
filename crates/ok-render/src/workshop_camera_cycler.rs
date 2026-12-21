@@ -34,38 +34,56 @@ impl WorkshopCameraCycler {
     /// `nextDoor`: следующая дверь того же типа у игрока по возрастанию id,
     /// иначе первая. `None` — таких дверей нет.
     pub fn next_door(&mut self, world: &World, player_id: u8, door_id: u8) -> Option<[f32; 3]> {
-        let candidates: Vec<usize> = world
-            .doors_with_ids()
+        self.door_position(door_id, world.doors_with_ids()
             .filter(|(_, door)| door.door_id == door_id && door.owner_id == player_id)
-            .map(|(id, _)| id.index())
-            .collect();
+            .map(|(id, door)| (id, door.point)).collect())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn next_map_door(
+        &mut self, map: &ok_game::map_scene_snapshot::MapSceneSnapshot, player_id: u8, door_id: u8,
+    ) -> Option<[f32; 3]> {
+        self.door_position(door_id, map.doors_with_ids()
+            .filter(|(_, door)| door.door_id == door_id && door.owner_id == player_id)
+            .map(|(id, door)| (id, door.point)).collect())
+    }
+
+    fn door_position(
+        &mut self, door_id: u8, candidates: Vec<(WorldDoorId, (u16, u16))>,
+    ) -> Option<[f32; 3]> {
+        let ids: Vec<_> = candidates.iter().map(|(id, _)| id.index()).collect();
         let last = self.last_doors.get(&door_id).map(|id| id.index());
-        let selected = next_in_cycle(&candidates, last)?;
+        let selected = next_in_cycle(&ids, last)?;
         let id = WorldDoorId::from_index(selected);
         self.last_doors.insert(door_id, id);
-        let door = world.door(id)?;
-        Some([
-            f32::from(door.point.0),
-            ok_game::world::FLOOR_HEIGHT,
-            f32::from(door.point.1),
-        ])
+        let (_, (x, y)) = candidates.into_iter().find(|(candidate, _)| *candidate == id)?;
+        Some([f32::from(x), ok_game::world::FLOOR_HEIGHT, f32::from(y)])
     }
 
     /// `nextTrap`: следующая ловушка того же типа у игрока по возрастанию
     /// индекса, иначе первая.
     pub fn next_trap(&mut self, world: &World, player_id: u8, trap_id: u8) -> Option<[f32; 3]> {
-        let candidates: Vec<usize> = world
-            .traps()
-            .iter()
-            .enumerate()
+        self.trap_position(world.traps(), player_id, trap_id)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn next_map_trap(
+        &mut self, map: &ok_game::map_scene_snapshot::MapSceneSnapshot, player_id: u8, trap_id: u8,
+    ) -> Option<[f32; 3]> {
+        self.trap_position(map.traps(), player_id, trap_id)
+    }
+
+    fn trap_position(
+        &mut self, traps: &[ok_game::world::WorldTrap], player_id: u8, trap_id: u8,
+    ) -> Option<[f32; 3]> {
+        let candidates: Vec<usize> = traps.iter().enumerate()
             .filter(|(_, trap)| trap.trap_id == trap_id && trap.owner_id == player_id && !trap.removed)
             .map(|(index, _)| index)
             .collect();
         let last = self.last_traps.get(&trap_id).copied();
         let selected = next_in_cycle(&candidates, last)?;
         self.last_traps.insert(trap_id, selected);
-        let trap = world.traps().get(selected)?;
-        let (x, y) = trap.point?;
+        let (x, y) = traps.get(selected)?.point?;
         Some([f32::from(x), ok_game::world::FLOOR_HEIGHT, f32::from(y)])
     }
 }

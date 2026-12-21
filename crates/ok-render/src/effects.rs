@@ -774,6 +774,17 @@ impl EffectSystem {
         infinite: bool,
     ) -> Option<u64> {
         let flags = self.catalog.terrain_at(world, position).map_or(0, |t| t.flags);
+        self.spawn_on_terrain_flags(effect_id, position, owner_id, infinite, flags)
+    }
+
+    pub(crate) fn spawn_on_terrain_flags(
+        &mut self,
+        effect_id: u16,
+        position: [f32; 3],
+        owner_id: i16,
+        infinite: bool,
+        flags: u32,
+    ) -> Option<u64> {
         let effect = self.catalog.effect(effect_id)?.clone();
         Some(self.create_instance_on(effect, position, owner_id, infinite, false, 0, flags))
     }
@@ -786,8 +797,13 @@ impl EffectSystem {
         effect_id: u16,
         position: [f32; 3],
     ) -> Option<u64> {
-        let saved = ATTACHMENT_ROOT.with(|root| root.replace(Some(self.next_id)));
-        let id = self.spawn_in(world, effect_id, position, NEUTRAL_PLAYER_ID, false);
+        let flags = self.catalog.terrain_at(world, position).map_or(0, |t|t.flags);
+        self.spawn_shot_trail_on_flags(effect_id,position,flags)
+    }
+
+    pub(crate) fn spawn_shot_trail_on_flags(&mut self,effect_id:u16,position:[f32;3],flags:u32)->Option<u64> {
+        let saved=ATTACHMENT_ROOT.with(|root|root.replace(Some(self.next_id)));
+        let id=self.spawn_on_terrain_flags(effect_id,position,NEUTRAL_PLAYER_ID,false,flags);
         ATTACHMENT_ROOT.with(|root| root.set(saved));
         let id = id?;
         self.attachment_origins.insert(id, position);

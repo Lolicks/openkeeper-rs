@@ -28,7 +28,7 @@ use crate::d3d9;
 use crate::d3d9::CursorDraw;
 use crate::deform::{self, DeformPins, Deformer, TileShape};
 use crate::disco_view::DiscoView;
-use crate::map_tile_effects::MapTileEffectTracker;
+use ok_game::live_sim_worker::{LiveLevelClient,SceneSnapshot,EventBatch,TriggerFacts};
 use crate::effects::{EffectCatalog, EffectSystem, NEUTRAL_PLAYER_ID};
 use crate::game_sound::GameSoundPlayer;
 use crate::hover_tooltip::{self, MainTexts};
@@ -64,18 +64,21 @@ use ok_assets::kwd::things::Thing;
 use ok_assets::kwd::variables::MiscType;
 use ok_assets::kwd::KwdFile;
 use ok_game::dungeon_heart::HeartConstructionView;
+#[cfg(windows)]
+use ok_game::input_preview::{InputFeedback, InputProbe, PreviewTool};
 use ok_game::keeper::KEEPER1_ID;
 use ok_game::fullscreen_map::{FullscreenMapInput, MapLayout};
-use ok_game::level_simulation::{LevelSimulation, PlayerWorldAction};
+use ok_game::level_simulation::{LevelBootstrap,PlayerWorldAction};
 use ok_game::player_hand_input::{hand_capacity, HandEntry, HandFeedback, HandInput, HandItem, PickTarget, SlapTarget};
+use ok_game::presentation_snapshot::{PresentedEffect,PresentedGameEvent};
 use ok_game::TriggerEvent;
+use ok_game::map_scene_snapshot::MapSceneSnapshot;
+use ok_game::scene_entities::{CreatureVisuals,SceneCreature, SceneEntities};
+#[cfg(test)]
+use ok_game::scene_entities::shot_visible;
 use ok_game::tile_selection::{
     PendingTaggedTiles, SelectionColor, SelectionOutline, TileIndex, TileRect, TileSelection,
     TAG_TINT,
-};
-use crate::interaction_modes::{
-    release_drag_selection, room_drag_tags, InteractionModes, InteractionState, InteractionTarget,
-    ReleaseAction,
 };
 use ok_game::world::{
     has_room_walls, CreatureCondition, GameResult, WallDirection,
@@ -154,7 +157,7 @@ fn selection_valid(has_hand_item: bool, target_ok: bool) -> bool {
 
 /// Порт конструктора `TerrainDeformer`: поле собирается из terrain тайлов и
 /// пинов дверей (точки двери не двигаются, чтобы рама совпадала со стеной).
-fn build_deformer(world: &ok_game::World, kwd: &KwdFile) -> Deformer {
+fn build_deformer(world: &MapSceneSnapshot, kwd: &KwdFile) -> Deformer {
     let mut pins = DeformPins::new();
     for door in world.doors() {
         let (x, y) = door.point;
@@ -715,15 +718,15 @@ enum HeldClip {
 }
 
 trait HandItemView {
-    fn queue_icon<'a>(&self, world: &ok_game::World, kwd: &'a KwdFile) -> Option<&'a str>;
+    fn queue_icon<'a>(&self, creatures: &CreatureVisuals, kwd: &'a KwdFile) -> Option<&'a str>;
     fn in_hand_cursor(&self) -> CursorKind;
 }
 
 impl HandItemView for HandItem {
-    fn queue_icon<'a>(&self, world: &ok_game::World, kwd: &'a KwdFile) -> Option<&'a str> {
+    fn queue_icon<'a>(&self, creatures: &CreatureVisuals, kwd: &'a KwdFile) -> Option<&'a str> {
         let art = match self {
             Self::Creature(id) => {
-                let creature = world.creature(*id)?;
+                let creature = creatures.get(*id)?;
                 kwd.creatures.as_ref()?.get(&creature.creature_id)?.icon1_resource.as_ref()
             }
             Self::Object(object) => kwd.objects.as_ref()?.get(&object.object_id)?.gui_icon_resource.as_ref(),
@@ -855,6 +858,17 @@ enum HoverTarget {
     Trap(usize),
 }
 
+#[cfg(windows)]
+fn tooltip_hover(target: HoverTarget) -> hover_tooltip::Hovered {
+    match target {
+        HoverTarget::Creature(id) => hover_tooltip::Hovered::Creature(id),
+        HoverTarget::Object(id) => hover_tooltip::Hovered::Object(id),
+        HoverTarget::StoredGold { room, tile } => hover_tooltip::Hovered::StoredGold { room, tile },
+        HoverTarget::Door(id) => hover_tooltip::Hovered::Door(id),
+        HoverTarget::Trap(index) => hover_tooltip::Hovered::Trap(index),
+    }
+}
+
 /// Приложение мира.
 #[cfg(windows)]
 struct App {
@@ -918,9 +932,12 @@ struct App {
     last_frame: Instant,
     /// Allocated only in an explicit OK_PROFILE run.
     profile: Option<FrameProfile>,
-    world: Option<ok_game::World>,
-    simulation: Option<LevelSimulation>,
+    session:Option<LiveLevelClient>,
+    snapshot:Option<Arc<SceneSnapshot>>,
+    transition_seen:Option<u64>,
     creature_views: CreatureViews,
+    creature_visuals:Arc<CreatureVisuals>,
+
     /// R1: ambient-карта тайлов и запечённые источники статики.
     ambient: AmbientGrid,
     /// Статические источники (террейн/факелы/порталы).
@@ -980,6 +997,7 @@ struct App {
     /// Вселённое существо прошлого кадра (переходы вход/выход).
     possession_target: Option<WorldCreatureId>,
     possession_action: PossessionAction,
+    last_possession_input: Option<(WorldCreatureId, [f32; 2], f32, f32)>,
     possession_flight: Option<PossessionFlight>,
     possession_mouse_captured: bool,
     possession_keys: [KeyCode; 6],
@@ -994,6 +1012,7 @@ struct App {
     objectives: Vec<String>,
     /// Основной бандл `Interface/Texts/Text.str` для подсказок под курсором.
     main_texts: MainTexts,
+    current_input_probe: Option<InputProbe>,
     /// Элемент HUD с подсказкой, над которым курсор был в прошлом кадре:
     /// `onEndHover` очищает панель `tooltip` при уходе с него.
     hovered_hint: bool,
@@ -1050,8 +1069,7 @@ struct App {
     /// (текст показывается через `hintDelay` 200 мс).
     hint_target: Option<crate::hud::TooltipTarget>,
     hint_elapsed: f32,
-    /// `MapTileEffectTracker`: переходы тайлов для одноразовых эффектов.
-    tile_effects: Option<MapTileEffectTracker>,
+
     /// Отладочный режим (`Main.isDebug`, `OK_DEBUG`): консоль F11.
     debug: bool,
     /// Консоль читов (F11, `ConsoleState`).
@@ -1107,6 +1125,7 @@ pub struct Scene {
 /// stamp means invalidated; an empty/not-flashing map is still a valid cache.
 #[derive(Default)]
 struct StaticSceneStamp {
+    map_revision: Option<u64>,
     flashes: Option<bool>,
 }
 
@@ -1962,11 +1981,11 @@ struct AmbientGrid {
 }
 
 impl AmbientGrid {
-    fn from_world(world: &ok_game::World, kwd: &KwdFile) -> Self {
+    fn from_world(world: &MapSceneSnapshot, kwd: &KwdFile) -> Self {
         let width = world.width as usize;
         let height = world.height as usize;
         let mut colors = vec![[0u8; 3]; width * height];
-        for tile in &world.tiles {
+        for tile in world.tiles() {
             let x = tile.x as usize;
             let y = tile.y as usize;
             if x >= width || y >= height {
@@ -2197,7 +2216,7 @@ fn torch_light_position(
 /// Цвет/интенсивность/радиус/высота факела — порт `MapViewController.addTorch`
 /// (ветка комнаты и глобальные `DEFAULT_TORCH_LIGHT_*`).
 fn torch_light_params(
-    world: &ok_game::World,
+    world: &MapSceneSnapshot,
     kwd: &KwdFile,
     x: u16,
     y: u16,
@@ -2267,7 +2286,7 @@ fn torch_light_params(
     ))
 }
 
-fn room_coordinate_index(world: &ok_game::World) -> HashMap<(u16, u16), usize> {
+fn room_coordinate_index(world: &MapSceneSnapshot) -> HashMap<(u16, u16), usize> {
     let mut index = HashMap::new();
     for (room_index, room) in world.visible_rooms() {
         for &coordinate in &room.coordinates {
@@ -2325,7 +2344,7 @@ fn terrain_light_color(terrain: &ok_assets::kwd::terrain::Terrain) -> [f32; 3] {
 /// В Java проверка идёт по `fogOfWar.isExplored`/`isPerceived` владельца
 /// (`Point` источника); в порте источник не несёт владельца, поэтому
 /// проверяется тайл, на котором он стоит.
-fn tile_light_visible(world: &ok_game::World, x: u16, y: u16) -> bool {
+fn tile_light_visible(world: &MapSceneSnapshot, x: u16, y: u16) -> bool {
     world.is_explored(x, y) || world.is_perceived(x, y)
 }
 
@@ -2339,7 +2358,7 @@ fn claim_scan_light_color(rgb: [i32; 3], gamma: bool) -> [f32; 3] {
 }
 
 /// Источники, не зависящие от сущностей: terrain/slab/torch/portal.
-fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile, gamma: bool) -> Vec<LightSource> {
+fn collect_static_lights(world: &MapSceneSnapshot, kwd: &KwdFile, gamma: bool) -> Vec<LightSource> {
     let mut sources = Vec::new();
     let room_by_coord = room_coordinate_index(world);
 
@@ -2347,7 +2366,7 @@ fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile, gamma: bool) -> 
     // комнат (кроме Сердца Подземелья). Тайловые источники неисследованного
     // и невоспринятого тайла не подставляются вовсе (`SceneLights.hiddenByFog`,
     // 251-256). Воспринятые тайлы отдельно выбирают цвет Claim Scan.
-    for tile in &world.tiles {
+    for tile in world.tiles() {
         let Some(terrain) = kwd
             .terrain_tiles
             .as_ref()
@@ -2408,7 +2427,7 @@ fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile, gamma: bool) -> 
     }
 
     // handleSlabLight: собственный Light-блок террейна.
-    for tile in &world.tiles {
+    for tile in world.tiles() {
         let Some(terrain) = kwd
             .terrain_tiles
             .as_ref()
@@ -2444,7 +2463,7 @@ fn collect_static_lights(world: &ok_game::World, kwd: &KwdFile, gamma: bool) -> 
 /// (`addPortalLight`, пульсация). Они пересчитываются каждый кадр
 /// (`LightState`), поэтому не входят в статическую запечку.
 fn collect_modulated_lights(
-    world: &ok_game::World,
+    world: &MapSceneSnapshot,
     kwd: &KwdFile,
     state: &LightState,
     torches: &[torch::TorchPlacement],
@@ -2522,7 +2541,8 @@ fn collect_modulated_lights(
 /// `state` хранит их цвет, PULSE-модуляторы и мерцание; `cheap_lighting`
 /// (настройка `CHEAP_LIGHTING`) гасит мерцание.
 fn collect_entity_lights(
-    world: &ok_game::World,
+    world: &MapSceneSnapshot,
+    entities: &SceneEntities,
     kwd: &KwdFile,
     state: &mut LightState,
     cheap_lighting: bool,
@@ -2577,10 +2597,11 @@ fn collect_entity_lights(
         }
     }
 
-    let hidden = possessed_creature(world);
+    let hidden = entities.possessed_marker;
     state.observe_hidden_creature(hidden);
     if let Some(creatures) = &kwd.creatures {
-        for (id, creature) in world.visible_creatures() {
+        for creature in &entities.creatures {
+            let id = creature.id;
             let Some(definition) = creatures.get(&creature.creature_id) else {
                 continue;
             };
@@ -2607,7 +2628,7 @@ fn collect_entity_lights(
             let scale = entry.flicker_scale();
             let player_coloured = is_player_coloured(&light, apply_owner_colour);
             let offset = to_jme_offset(light.pos);
-            let position = creature.position();
+            let position = creature.position;
             sources.push(LightSource {
                 position: [
                     position[0] + offset[0],
@@ -2983,7 +3004,7 @@ fn game_camera_preset(kwd: &KwdFile) -> Option<CameraPreset> {
 /// В Java `PlayerCameraState` создаётся для игрока; в одиночной игре
 /// камера GAME принадлежит Keeper 1 (id 3). Пока нет выбора игрока,
 /// берём id 3, иначе первого «не ИИ».
-fn starting_camera_tile(kwd: &KwdFile, world: &ok_game::World) -> [f32; 2] {
+fn starting_camera_tile(kwd: &KwdFile, world: &ok_game::map_scene_snapshot::MapSceneSnapshot) -> [f32; 2] {
     let players = kwd.players.as_ref();
     let player = players
         .and_then(|p| p.get(&LOCAL_PLAYER))
@@ -3344,12 +3365,6 @@ fn push_flower_quad(
     ]);
 }
 
-/// Keep the authoritative shot's tile as the fog gate for all of its model art.
-fn shot_visible(world: &ok_game::World, [x, _, z]: [f32; 3]) -> bool {
-    ok_game::movement::position_tile([x, z])
-        .is_some_and(|(x, y)| world.is_visible(x, y))
-}
-
 fn shot_draw_position(shot: &ok_game::world::WorldShot, subtick: f32) -> [f32; 3] {
     std::array::from_fn(|axis| shot.position[axis] + shot.velocity[axis] * subtick)
 }
@@ -3489,6 +3504,31 @@ fn append_shot_art(
             append_thunderbolt(groups, index_by_key, position, age, camera_eye);
         }
         _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_shots(
+    groups: &mut Vec<SceneGroup>,
+    index_by_key: &mut HashMap<BatchKey, usize>,
+    entities: &SceneEntities,
+    kwd: &KwdFile,
+    textures: Option<&TextureCache>,
+    mut meshes: Option<&mut MeshCache>,
+    camera_eye: [f32; 3],
+    subtick: f32,
+) {
+    let Some(definitions) = &kwd.shots else { return };
+    let time = entities.game_time + f64::from(subtick) / f64::from(entities.logic_hz.max(1));
+    // Test fog at the authoritative tile before extrapolating the moving body.
+    let rows = entities.flying_shots.iter().map(|shot| (shot, shot.position_at(subtick)))
+        .chain(entities.transient_shots.iter().map(|shot| (shot, shot.position)));
+    for (shot, position) in rows.filter(|(shot, _)| shot.visible) {
+        let Some(resource) = definitions.get(&shot.shot_id).and_then(|s| s.mesh_resource.as_ref())
+        else { continue };
+        append_shot_art(groups, index_by_key, resource, position, shot.rotation,
+            (time - shot.rendered_since).max(0.0) as f32,
+            textures, meshes.as_deref_mut(), camera_eye);
     }
 }
 
@@ -3778,109 +3818,34 @@ fn append_flower(
 fn append_creature_flowers(
     groups: &mut Vec<SceneGroup>,
     index_by_key: &mut HashMap<BatchKey, usize>,
-    world: &ok_game::World,
+    creatures: &[SceneCreature],
     textures: &TextureCache,
     camera_eye: [f32; 3],
     views: &CreatureViews,
     anim_time: f32,
 ) {
-    // Вселённое существо скрыто из вида (`setHiddenEntity` у Java):
-    // ни модели, ни цветка у него не рисуем.
-    let local_possessing = world
-        .keeper(LOCAL_PLAYER)
-        .is_some_and(|keeper| keeper.is_possession());
-    for (id, creature) in world.visible_creatures() {
-        if creature.hand_carried() {
-            continue;
-        }
-        if local_possessing && creature.possessed_movement().is_some() {
-            continue;
-        }
-        let Some(health) = creature.health else { continue };
-        let selected = ok_game::movement::position_tile(creature.pose.position)
-            .and_then(|(x, y)| world.tile(x, y))
-            .is_some_and(|tile| tile.is_selected(LOCAL_PLAYER));
-        let damaged = health.current < health.maximum;
-        let impaired = creature.condition != CreatureCondition::Mobile
-            || creature.is_falling()
-            || creature.is_imprisoned()
-            || creature.is_tortured();
-        // Объектив игрока сам по себе показывает цветок: иначе метка
-        // Kill/Imprison/Convert была бы видна, только когда существо
-        // выбрано или ранено.
-        if !creature_view::flower_visible(selected, damaged, impaired)
-            && creature.player_objective().is_none()
-            && !views.scripted_flower_visible(id, anim_time)
+    for creature in creatures.iter().filter(|body| !body.hidden_body) {
+        let Some(flower) = creature.flower else { continue };
+        let health = flower.health;
+        if !creature_view::flower_visible(flower.selected, health.current < health.maximum, flower.impaired)
+            && flower.objective.is_none()
+            && !views.scripted_flower_visible(creature.id, anim_time)
         {
             continue;
         }
-        // `CreatureFlowerControl.getHeight`: центр квада на высоте существа
-        // (меш `createMesh` центрирован по y на `getHeight()`).
-        let mut center = [
-            creature.pose.position[0],
-            creature.position()[1] + creature.height,
-            creature.pose.position[1],
-        ];
-        // Жертва на настенном колесе висит перед колесом, в сторону комнаты:
-        // `TortureWheelSpinControl` сдвигает её модель на
-        // `WALL_WHEEL_VICTIM_DISTANCE` от колеса по направлению от его
-        // позиции к центру тайла. Цветок следует за сдвинутой моделью.
-        if creature.is_tortured() {
-            if let Some(tile) = ok_game::movement::position_tile(creature.pose.position) {
-                let wheel = world.objects().find_map(|(_, object)| {
-                    (object.object_id == ok_game::world::OBJECT_TORTURE_WHEEL_ID
-                        && object.position[1] > ok_game::world::FLOOR_HEIGHT
-                        && ok_game::movement::position_tile([
-                            object.position[0],
-                            object.position[2],
-                        ]) == Some(tile))
-                    .then_some(object.position)
-                });
-                if let Some(wheel) = wheel {
-                    let towards = [
-                        f32::from(tile.0) - wheel[0],
-                        f32::from(tile.1) - wheel[2],
-                    ];
-                    let length = towards[0].hypot(towards[1]);
-                    if length > 0.0 {
-                        const WALL_WHEEL_VICTIM_DISTANCE: f32 = 0x1C2 as f32 / 4096.0;
-                        center[0] += towards[0] / length * WALL_WHEEL_VICTIM_DISTANCE;
-                        center[2] += towards[1] / length * WALL_WHEEL_VICTIM_DISTANCE;
-                    }
-                }
-            }
-        }
-        let experience = if creature.experience_to_next_level > 0 {
-            (creature.experience as f32 / creature.experience_to_next_level as f32)
-                .clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        // `CreatureFlowerControl.getObjectiveIcon`: Convert/Imprison —
-        // `Imprison`, Kill — `Objective` с портал-гемом и `Objective-2`
-        // без. Набора портал-гемов из `ok-render` не видно (`pub(crate)`
-        // в `world.rs`), поэтому Kill всегда рисуем вариантом без гема.
-        let objective_icon = match creature.player_objective() {
+        let objective_icon = match flower.objective {
             Some(2 | 3) => Some("GUI/moods/Imprison"),
             Some(1) => Some("GUI/moods/Objective-2"),
             _ => None,
         };
         let center_icon = flower_center_icon(
-            creature.level,
-            world.gold_work_target(id).is_some(),
-            ((anim_time / 0.5) as u64) % 2 == 1,
+            flower.level, flower.hauling_gold, ((anim_time / 0.5) as u64) % 2 == 1,
         );
         append_flower(
-            groups,
-            index_by_key,
-            textures,
-            center,
-            camera_eye,
+            groups, index_by_key, textures, flower.center, camera_eye,
             player_color(creature.owner_id),
             creature_view::flower_health_index(health.current, health.maximum),
-            &center_icon,
-            experience,
-            objective_icon,
+            &center_icon, flower.experience, objective_icon,
         );
     }
 }
@@ -4313,19 +4278,13 @@ fn stored_gold_art(definition: &GameObject, amount: i32, capacity: i32) -> Optio
 }
 
 fn stored_gold_visuals<'a>(
-    world: &'a ok_game::World,
+    world: &'a MapSceneSnapshot,
     definition: &'a GameObject,
 ) -> impl Iterator<Item = StoredGoldVisual<'a>> + 'a {
-    world.treasuries().flat_map(move |(index, storage)| {
-        storage.piles().filter_map(move |((x, y), amount)| {
-            let room = world.rooms.get(index as usize).filter(|room| !room.destroyed)?;
-            if amount <= 0
-                || world.tile(x, y)?.room_id != Some(index)
-                || !world.is_visible(x, y)
-            {
-                return None;
-            }
-            let resource = stored_gold_art(definition, amount, storage.gold_per_tile())?;
+    world.gold_piles().iter().filter_map(move |pile| {
+            let (x, y) = pile.tile;
+            let index = pile.room_index;
+            let resource = stored_gold_art(definition, pile.amount, pile.capacity)?;
             // Java rolls a 2048-step yaw once for each stored pile. Keep
             // the same quantization and a stable visual yaw in the port,
             // without consuming the simulation's gameplay RNG.
@@ -4339,9 +4298,8 @@ fn stored_gold_visuals<'a>(
                 resource,
                 position: [f32::from(x), FLOOR_HEIGHT, f32::from(y)],
                 rotation: rotation_step as f32 * (std::f32::consts::TAU / 2048.0),
-                owner: room.owner_id,
+                owner: pile.owner,
             })
-        })
     })
 }
 
@@ -4349,7 +4307,8 @@ fn stored_gold_visuals<'a>(
 /// (`complete_resource`/`top_resource`/`side_resource`, как `handleTop`/`handleSide`).
 #[allow(clippy::too_many_arguments)]
 fn build_scene(
-    world: &ok_game::World,
+    world: &MapSceneSnapshot,
+    entities: &SceneEntities,
     kwd: &KwdFile,
     pending_tagged: &PendingTaggedTiles,
     textures: Option<&TextureCache>,
@@ -4399,7 +4358,7 @@ fn build_scene(
     let mut resolved: HashMap<u8, (Option<MeshData>, Option<MeshData>)> = HashMap::new();
     if build_static {
     if let Some(meshes) = meshes.as_mut() {
-        for tile in &world.tiles {
+        for tile in world.tiles() {
             // Невидимые туманом тайлы рисуются placeholder-terrain
             // (`MapViewController.getTerrain` -> `World::render_terrain_id`).
             let Some(tid) = world.render_terrain_id(tile.x, tile.y) else {
@@ -4470,7 +4429,7 @@ fn build_scene(
     let mut missing_special_models: HashSet<String> = HashSet::new();
 
     if build_static {
-    for tile in &world.tiles {
+    for tile in world.tiles() {
         // Невидимый тайл — простой камень (`render_terrain_id`), поэтому
         // флаги ROOM/SOLID/вода берутся у отрендеренного terrain.
         let Some(render_terrain_id) = world.render_terrain_id(tile.x, tile.y) else {
@@ -4802,7 +4761,7 @@ fn build_scene(
     // Объекты карты: порт `PlayerEntityViewState.ObjectModelContainer` +
     // `ObjectViewControl` (модель — ресурс из текущего ObjectViewState).
     let mut has_animations = build_dynamic && (
-        !world.shots().is_empty() || !world.shot_visuals().is_empty()
+        entities.has_shots()
             || effects.effect_count() > 0 || effects.particle_count() > 0
     );
 
@@ -5266,43 +5225,21 @@ fn build_scene(
         }
     }
 
-    // Keep the authoritative tile for fog, but move the visible model along
-    // its velocity between world ticks, as Java ShotFlightControl does.
-    if let (true, Some(shots)) = (build_dynamic, kwd.shots.as_ref()) {
-        let time = world.game_time() + f64::from(shot_subtick) / f64::from(world.logic_ticks_per_second());
-        for shot in world.shots() {
-            if !shot_visible(world, shot.position) {
-                continue;
-            }
-            let Some(resource) = shots.get(&shot.shot_id).and_then(|s| s.mesh_resource.as_ref()) else { continue };
-            append_shot_art(&mut groups, &mut index_by_key, resource,
-                shot_draw_position(shot, shot_subtick), shot.rotation,
-                (time - shot.rendered_since).max(0.0) as f32,
-                textures, meshes.as_deref_mut(), camera_eye);
-        }
-        for shot in world.shot_visuals() {
-            if !shot_visible(world, shot.position) {
-                continue;
-            }
-            let Some(resource) = shots.get(&shot.shot_id).and_then(|s| s.mesh_resource.as_ref()) else { continue };
-            append_shot_art(&mut groups, &mut index_by_key, resource, shot.position,
-                0.0, (time - shot.rendered_since).max(0.0) as f32,
-                textures, meshes.as_deref_mut(), camera_eye);
-        }
+    if build_dynamic {
+        append_shots(
+            &mut groups, &mut index_by_key, entities, kwd, textures,
+            meshes.as_deref_mut(), camera_eye, shot_subtick,
+        );
     }
     if build_dynamic {
         if let Some(meshes) = meshes.as_deref_mut() {
-            // Вселённое локальным хранителем существо скрыто из вида
-            // (`PossessionCameraState.setEnabled` -> `setHiddenEntity`).
-            let local_possessing = world
-                .keeper(LOCAL_PLAYER)
-                .is_some_and(|keeper| keeper.is_possession());
-            for (id, creature) in world.visible_creatures() {
+            for creature in &entities.creatures {
+                let id = creature.id;
                 has_animations = true;
-                if local_possessing && creature.possessed_movement().is_some() {
+                if creature.hidden_body {
                     continue;
                 }
-                if let Some(mesh) = creature_views.mesh(id, creature, kwd, meshes) {
+                if let Some(mesh) = creature_views.mesh_for_type(id, creature.creature_id, kwd, meshes) {
                     // Мёртвые тела обожжены (`CharredOverlay.apply`).
                     let mesh = if creature.condition == CreatureCondition::Dead {
                         crate::charred::charred_mesh(&mesh, textures)
@@ -5311,7 +5248,7 @@ fn build_scene(
                     };
                     // R30: анимированная текстура текущей анимации существа.
                     let texture_animation = creature_views
-                        .texture_animation_fps(id, creature, kwd)
+                        .texture_animation_fps(id, creature.creature_id, kwd)
                         .map(|fps| AnimatedTexture {
                             fps,
                             time: anim_time,
@@ -5323,8 +5260,8 @@ fn build_scene(
                         &mut groups,
                         &mut index_by_key,
                         &mesh,
-                        creature.pose.rotation,
-                        creature.position(),
+                        creature.rotation,
+                        creature.position,
                         argb(255, 255, 255, 255),
                         textures,
                         false,
@@ -5344,7 +5281,7 @@ fn build_scene(
             append_creature_flowers(
                 &mut groups,
                 &mut index_by_key,
-                world,
+                &entities.creatures,
                 textures,
                 camera_eye,
                 creature_views,
@@ -5628,6 +5565,9 @@ pub(crate) fn build_frontend_scene(
     // Приватные аргументы `build_scene` — дефолтные, как при обычной
     // перестройке статики (`App::rebuild_scene`).
     let pending_tagged = PendingTaggedTiles::default();
+    let entities = SceneEntities::capture(world, LOCAL_PLAYER);
+    let map = MapSceneSnapshot::new(world, kwd, LOCAL_PLAYER);
+    let world = &map;
     let mut ambient = AmbientGrid::from_world(world, kwd);
     // The frontend room includes the vault several tiles above its floor lights.
     // Keep material detail visible there while preserving stronger tile lighting.
@@ -5642,6 +5582,7 @@ pub(crate) fn build_frontend_scene(
     let mut light_state = LightState::default();
     baked_sources.extend(collect_entity_lights(
         world,
+        &entities,
         kwd,
         &mut light_state,
         false,
@@ -5649,6 +5590,7 @@ pub(crate) fn build_frontend_scene(
     let baked_lights = LightField::new(baked_sources);
     let dynamic_lights = LightField::new(collect_entity_lights(
         world,
+        &entities,
         kwd,
         &mut light_state,
         false,
@@ -5657,9 +5599,10 @@ pub(crate) fn build_frontend_scene(
     let creature_views = CreatureViews::default();
     let effects = EffectSystem::new(EffectCatalog::from_kwd(kwd));
     let heart_construction = HeartConstructionView::default();
-    let torches = torch::TorchLayout::new(torch::build(world, kwd), |p| deformer.deform(p));
+    let torches = torch::TorchLayout::new(torch::build_from_snapshot(world, kwd), |p| deformer.deform(p));
     let mut scene = build_scene(
         world,
+        &entities,
         kwd,
         &pending_tagged,
         textures,
@@ -5901,37 +5844,49 @@ impl App {
     /// указателем. Полная карта в Java заменяет HUD своим экраном, панель
     /// подсказки там не обновляется.
     fn hover_tooltip_text(&self) -> Option<String> {
-        let world = self.world.as_ref()?;
-        if self.fullscreen_map.is_open() || self.cursor_on_gui() {
+        self.input_feedback()?.tooltip.clone()
+    }
+
+    /// Translate the ray hits once, after the camera and snapshot changed.
+    /// Repeatedly drawing the scene must not enqueue a stack of stale probes.
+    fn refresh_input_preview(&mut self) {
+        self.current_input_probe = self.input_probe();
+        if let Some(session) = &self.session {
+            session.request_preview(self.current_input_probe);
+        }
+    }
+
+    fn input_feedback(&self) -> Option<Arc<InputFeedback>> {
+        let probe = self.current_input_probe?;
+        self.session.as_ref()?.preview().filter(|feedback| feedback.probe == probe)
+    }
+
+    fn input_probe(&self) -> Option<InputProbe> {
+        if self.hud_state.options_visible || self.console.is_open() || self.end_game.is_some()
+            || self.fullscreen_map.is_open() || self.cursor_on_gui()
+            || self.snapshot.as_deref()?.possession.is_some()
+            || cinematic_blocks_hand(self.widescreen, self.trigger_camera.as_ref())
+        {
             return None;
         }
-        // `isOnMap`: луч попал в тайл карты.
-        let point = map_point(world, self.pointed_tile()?)?;
-        // `isPointedTileUnexplored`: под туманом контрол не наводится,
-        // остаётся подсказка тайла (348).
-        let hovered = if world.is_explored(point.0, point.1) {
-            self.hovered_entity().map(|target| match target {
-                HoverTarget::Creature(id) => hover_tooltip::Hovered::Creature(id),
-                HoverTarget::Object(id) => hover_tooltip::Hovered::Object(id),
-                HoverTarget::StoredGold { room, tile } => hover_tooltip::Hovered::StoredGold { room, tile },
-                HoverTarget::Door(id) => hover_tooltip::Hovered::Door(id),
-                HoverTarget::Trap(index) => hover_tooltip::Hovered::Trap(index),
-            })
-        } else {
-            None
+        let map = &self.snapshot.as_deref()?.map;
+        let end = self.pointed_tile()?;
+        let tile = map_point(map, end)?;
+        let hovered = map.is_explored(tile.0, tile.1)
+            .then(|| self.hovered_entity().map(tooltip_hover)).flatten();
+        let item = u8::try_from(self.interaction_item).unwrap_or(0);
+        let tool = match self.interaction_kind {
+            InteractionKind::Room => PreviewTool::Room(item),
+            InteractionKind::Door => PreviewTool::Door(item),
+            InteractionKind::Trap => PreviewTool::Trap(item),
+            InteractionKind::Sell => PreviewTool::Sell,
+            InteractionKind::Spell => PreviewTool::Spell(i16::try_from(self.interaction_item).ok()?),
+            _ => PreviewTool::None,
         };
-        if let Some(hovered) = hovered {
-            // У контрола с пустой подсказкой (чужое существо) Java
-            // оставляет пустую строку, а не подсказку тайла.
-            return hover_tooltip::control_tooltip(
-                world,
-                &self.kwd,
-                &self.main_texts,
-                hovered,
-                LOCAL_PLAYER,
-            );
-        }
-        hover_tooltip::tile_tooltip(world, &self.kwd, &self.main_texts, point, LOCAL_PLAYER)
+        Some(InputProbe {
+            tile, start: self.tag_drag.start().unwrap_or(end), end, hovered, tool,
+            hand_serial: self.hand_entries().first().map(|entry| entry.serial),
+        })
     }
 
     /// `CursorIcon.update`: значок режима рядом с рукой и цена.
@@ -5948,21 +5903,17 @@ impl App {
         if self.cursor_on_gui() || self.fullscreen_map.is_open() {
             return Vec::new();
         }
-        let (Some(world), Some(end), Some(icon)) = (
-            self.world.as_ref(), self.to_world_point_at_cursor(), self.interaction_kind.icon(),
+        let (Some(feedback), Some(icon), Some(snapshot)) = (
+            self.input_feedback(), self.interaction_kind.icon(), self.snapshot.as_deref(),
         ) else {
-            return Vec::new();
+            return Vec::new(); // never display a previous target's price
         };
-        let target = self.tag_drag.start().map_or(InteractionTarget::Point(end), |start| {
-            InteractionTarget::drag(start, end)
-        });
-        let modes = InteractionModes::with_state(InteractionState::new(
-            self.interaction_kind, self.interaction_item,
-        ));
-        let feedback = modes.validate(world, &self.kwd, LOCAL_PLAYER, target);
-        let possible = feedback.possible()
-            || (self.interaction_kind == InteractionKind::Room && room_drag_tags(world, target));
-        let price = feedback.price;
+        let possible = feedback.placement_valid
+            || (self.interaction_kind == InteractionKind::Room
+                && snapshot.map.is_taggable(&self.kwd, feedback.probe.start));
+        let gold = snapshot.hud_panel.as_ref().map_or(0, |panel| panel.gold);
+        let price = feedback.cost.and_then(|cost| crate::cursor::Price::cost(cost, gold))
+            .or_else(|| feedback.sale.and_then(crate::cursor::Price::sale));
         let (cursor_x, cursor_y) = (cursor.x as f32, cursor.y as f32);
         let mut commands = Vec::new();
         let mut x = cursor_x + CURSOR_ICON_OFFSET_X;
@@ -6027,18 +5978,13 @@ impl App {
         let Some(cursor) = self.pointer_position() else {
             return Vec::new();
         };
-        let Some(world) = self.world.as_ref() else {
-            return Vec::new();
-        };
         let spell_id = i16::try_from(self.interaction_item).unwrap_or(0);
         let Some(icon) = ok_game::World::keeper_spell(&self.kwd, spell_id)
             .and_then(|spell| spell.gui_icon.as_ref())
         else {
             return Vec::new();
         };
-        let castable = self.spell_cursor_target().and_then(|(tile, target)| {
-            world.keeper_spell_cursor(&self.kwd, LOCAL_PLAYER, spell_id, tile, target)
-        }).is_some_and(|info| info.castable);
+        let castable = self.input_feedback().map(|feedback| feedback.castable);
         let texture = format!("Textures/{}.png", icon.name.replace('\\', "/"));
         let (x, y) = (
             cursor.x as f32 + SPELL_ICON_OFFSET_X,
@@ -6052,7 +5998,7 @@ impl App {
                 color: 0xFFFF_FFFF,
             },
         }];
-        if !castable {
+        if castable == Some(false) {
             commands.push(ok_ui::DrawCommand {
                 rect: [x, y, CURSOR_ICON_SIZE, CURSOR_ICON_SIZE],
                 kind: ok_ui::DrawKind::Image {
@@ -6072,9 +6018,7 @@ impl App {
         // `isPointedTileUnexplored`: на GUI и вне карты подсказки нет.
         let unexplored = !self.cursor_on_gui()
             && self.pointed_tile().is_some_and(|point| {
-                self.world.as_ref().is_some_and(|world| {
-                    map_point(world, point).is_some_and(|(x, y)| !world.is_explored(x, y))
-                })
+                self.snapshot.as_deref().is_some_and(|snapshot| !snapshot.map.is_explored_at(point) && map_point(&snapshot.map, point).is_some())
             });
         if !unexplored {
             self.fog_hint_elapsed = 0.0;
@@ -6135,10 +6079,10 @@ impl App {
             }
             HudTab::Spells => {
                 let spell = self.kwd.keeper_spells.as_ref()?.get(&id)?;
-                let mana_cost = self.world.as_ref().map_or(
-                    i32::from(spell.mana_cost),
-                    |world| world.keeper_spell_cost(&self.kwd, LOCAL_PLAYER, spell),
-                );
+                let mana_cost = self.snapshot.as_deref().and_then(|snapshot| snapshot.cards.as_deref())
+                    .and_then(|cards| cards.spells.iter().find(|card| card.id == item.id))
+                    .and_then(|card| card.spell_mana_cost)
+                    .unwrap_or(i32::from(spell.mana_cost));
                 replacer = replacer
                     .with(TextParameter::Name, spell.name_string_id.to_string())
                     .with(TextParameter::Cost, mana_cost.to_string())
@@ -6263,11 +6207,8 @@ impl App {
         match target {
             crate::hud::TooltipTarget::Heart => {
                 // `zoomToDungeon`: мгновенный `setCameraLookAt` на Сердце.
-                if let Some((hx, hy)) = self
-                    .world
-                    .as_ref()
-                    .and_then(|world| world.keeper(LOCAL_PLAYER))
-                    .and_then(|keeper| keeper.dungeon_heart_location())
+                if let Some((hx, hy)) = self.snapshot.as_deref()
+                    .and_then(|snapshot| snapshot.hud_panel.as_ref()).and_then(|panel| panel.heart_tile)
                 {
                     self.start_pan([hx as f32, hy as f32], false);
                 }
@@ -6282,8 +6223,8 @@ impl App {
             }
             crate::hud::TooltipTarget::CallToArms => {
                 // Java only zooms to the visible, waving map object.
-                let position = self.world.as_ref()
-                    .and_then(|world| world.raised_call_to_arms_position(LOCAL_PLAYER));
+                let position = self.snapshot.as_deref()
+                    .and_then(|snapshot| snapshot.hud_panel.as_ref()).and_then(|panel| panel.call_to_arms);
                 if let Some(position) = position {
                     self.start_pan(position, false);
                 }
@@ -6299,13 +6240,13 @@ impl App {
 
     /// Shared by the Battle HUD button and the configured keyboard shortcut.
     fn zoom_to_next_battle(&mut self) {
-        let next = self.world.as_ref().and_then(|world| {
-            let battles = world.player_battles(LOCAL_PLAYER);
+        let next = self.snapshot.as_deref().and_then(|snapshot| snapshot.hud_panel.as_deref()).and_then(|panel| {
+            let battles = &panel.battle_centers;
             if battles.is_empty() {
                 return None;
             }
             self.battle_index = (self.battle_index + 1) % battles.len();
-            battles.get(self.battle_index).map(|battle| battle.center)
+            battles.get(self.battle_index).copied()
         });
         if let Some(position) = next {
             self.start_pan(position, false);
@@ -6320,15 +6261,16 @@ impl App {
             ambience.stop(audio);
         }
         self.ambience_scan = None;
+        self.cancel_held_game_input();
         self.hud_state.options_visible = true;
-        self.middle_drag = false;
-        self.minimap_drag = false;
+        if let Some(session)=&self.session { session.set_paused(true); }
         self.pause_menu = PauseMenu::main();
     }
 
     /// `pauseMenu()` при закрытии: меню скрыто, игра продолжается.
     fn resume_from_pause_menu(&mut self) {
         self.hud_state.options_visible = false;
+        if let Some(session)=&self.session { session.set_paused(self.end_game.is_some()); }
     }
 
     /// `pauseMenuNavigate` для пункта меню: страницы, подтверждения,
@@ -6354,9 +6296,7 @@ impl App {
                     PauseMenuPage::Controls => PauseMenu::controls(),
                     PauseMenuPage::Cameras => PauseMenu::cameras(),
                     PauseMenuPage::Quit => PauseMenu::quit(
-                        self.world.as_ref().is_some_and(|world| {
-                            !matches!(world.game_result(LOCAL_PLAYER), ok_game::world::GameResult::None)
-                        }),
+                        self.snapshot.as_deref().is_some_and(|snapshot| snapshot.result != GameResult::None),
                         cfg!(windows),
                     ),
                     // CAMERA_EDIT и CONFIRMATION открываются только с данными.
@@ -6743,12 +6683,11 @@ impl App {
             ((x - layout.track[0]) / layout.track[2]).clamp(0.0, 1.0);
     }
 
-    /// Побочные действия результата команды консоли: закрытие и показ
-    /// сообщений. Мир уже изменён `ConsoleState::submit`.
-    fn apply_console_outcome(&mut self, outcome: ok_game::cheat_console::CheatOutcome) {
+    /// The worker posts the console echo and result together, in command order.
+    fn apply_console_outcome(&mut self, reply: ok_game::cheat_console::ConsoleReply) {
         use ok_game::cheat_console::CheatOutcome;
-        match outcome {
-            CheatOutcome::Closed => self.hud_state.console_visible = false,
+        match self.console.accept_result(reply) {
+            CheatOutcome::Closed => self.hud_state.console_visible = self.console.is_open(),
             CheatOutcome::Executed(cheat) => {
                 log::info!("чит {cheat:?} исполнен");
             }
@@ -6842,16 +6781,13 @@ impl App {
         }
         let item_id = u8::try_from(id).unwrap_or(0);
         let is_door = kind == crate::hud::HudItemKind::Door;
-        let target = match self.world.as_ref() {
-            Some(world) => {
-                if is_door {
-                    self.workshop_cycler.next_door(world, LOCAL_PLAYER, item_id)
-                } else {
-                    self.workshop_cycler.next_trap(world, LOCAL_PLAYER, item_id)
-                }
+        let target = self.snapshot.as_deref().and_then(|snapshot| {
+            if is_door {
+                self.workshop_cycler.next_map_door(&snapshot.map, LOCAL_PLAYER, item_id)
+            } else {
+                self.workshop_cycler.next_map_trap(&snapshot.map, LOCAL_PLAYER, item_id)
             }
-            None => None,
-        };
+        });
         let Some(position) = target else {
             // Клик по иконке всё равно поглощён HUD.
             return true;
@@ -6863,10 +6799,10 @@ impl App {
     /// Команды экрана `hud` на текущий кадр (значения мира + видимость).
     fn possession_hud_commands(&mut self) -> Option<Vec<ok_ui::DrawCommand>> {
         let size = self.window.as_ref()?.inner_size();
-        let world = self.world.as_ref()?;
-        let creature = world.creature(self.possession_target?)?;
+        let snapshot = self.snapshot.as_deref()?;
+        let creature = snapshot.possession.filter(|c| Some(c.id) == self.possession_target)?;
         let definition = self.kwd.creatures.as_ref()?.get(&creature.creature_id)?;
-        let values = HudValues::panel_from_world(world, LOCAL_PLAYER).unwrap_or_default();
+        let values = snapshot.hud_panel.as_deref().map(HudValues::panel_from_snapshot).unwrap_or_default();
         Some(self.hud_assets.as_mut()?.possession_commands(
             size.width.max(1) as f32,
             size.height.max(1) as f32,
@@ -6888,16 +6824,14 @@ impl App {
             return Some(Vec::new());
         }
         let size = self.window.as_ref()?.inner_size();
-        let world = self.world.as_ref()?;
-        let mut values = HudValues::panel_from_world(world, LOCAL_PLAYER).unwrap_or_default();
-        if self.hud_state.active_tab == HudTab::Creatures {
-            values.creatures = crate::hud::HudCreatures::from_world(world, &self.kwd, LOCAL_PLAYER);
-        }
-        // `updateSpellRecharge`: остаток перезарядки заклинаний в иконках
-        // вкладки (пауза останавливает отсчёт, а игровое время в паузе уже
-        // не растёт).
-        if self.hud_state.active_tab == HudTab::Spells {
-            values.spell_recharge = crate::hud::spell_recharge_from_world(world, &self.kwd, LOCAL_PLAYER);
+        let snapshot = self.snapshot.as_deref()?;
+        let mut values = snapshot.hud_panel.as_deref().map(HudValues::panel_from_snapshot).unwrap_or_default();
+        if let Some(cards) = snapshot.cards.as_deref() {
+            match self.hud_state.active_tab {
+                HudTab::Creatures => values.creatures = crate::hud::HudCreatures::from_snapshot(&self.kwd, cards),
+                HudTab::Spells => values.spell_recharge.clone_from(&cards.spell_recharge),
+                _ => {}
+            }
         }
         // Панель `tooltip`: наведение на кнопку HUD (`simpleHintEx`) важнее
         // подсказки карты. Уход с кнопки (`onEndHover`) очищает текст, а
@@ -6922,9 +6856,7 @@ impl App {
         // (`getDebugTooltip`, координаты 1-based).
         if self.debug {
             if let Some(point) = self.pointed_tile().and_then(|point| {
-                self.world
-                    .as_ref()
-                    .and_then(|world| map_point(world, point))
+                self.snapshot.as_deref().and_then(|snapshot| map_point(&snapshot.map, point))
             }) {
                 text = Some(format!(
                     "({}, {}): {}",
@@ -6974,9 +6906,10 @@ impl App {
         if self.hud_assets.is_none() || self.minimap_failed {
             return;
         }
-        let Some(world) = self.world.as_ref() else {
+        let Some(snapshot) = self.snapshot.as_ref() else {
             return;
         };
+        let world = &snapshot.map;
         if self.minimap.is_none() {
             let Some(textures) = self.textures.as_ref() else {
                 return;
@@ -7017,7 +6950,7 @@ impl App {
         let Some(minimap) = self.minimap.as_mut() else {
             return;
         };
-        let changed = minimap.update(dt, world, &self.kwd, camera_tile);
+        let changed = minimap.update(dt, world, &snapshot.entities.map_creatures, &self.kwd, camera_tile);
         let yaw = crate::minimap::camera_yaw_radians(self.camera.dir[0], self.camera.dir[2]);
         let mut corners = [(0.0, 0.0); 4];
         let mut visible = false;
@@ -7280,16 +7213,16 @@ impl App {
             // `select(type, id)` из `PlayerScreenController`: режим руки.
             HudAction::Item(tab, id, item_kind) => {
                 use crate::hud::HudItemKind;
-                if let Some(sim) = &mut self.simulation {
-                    let button = match item_kind {
-                        HudItemKind::Room => 1,
-                        HudItemKind::Creature => 2,
-                        HudItemKind::Door => 3,
-                        HudItemKind::Trap => 4,
-                        HudItemKind::Spell => 5,
-                    };
-                    sim.press_gui_button(LOCAL_PLAYER, button, id as u16);
-                }
+                let category = match item_kind {
+                    HudItemKind::Room => 1,
+                    HudItemKind::Creature => 2,
+                    HudItemKind::Door => 3,
+                    HudItemKind::Trap => 4,
+                    HudItemKind::Spell => 5,
+                };
+                self.queue_world_input(PlayerWorldAction::GuiButton {
+                    player: LOCAL_PLAYER, category, id: id as u16,
+                });
                 // Карточка существа: левый клик поднимает следующее существо
                 // типа в руку, правый (ниже, в hud_right_click) зумит.
                 if tab == HudTab::Creatures {
@@ -7381,31 +7314,21 @@ impl App {
         state: Option<crate::hud::CreatureUiState>,
         zoom: bool,
     ) {
-        let Some(world) = self.world.as_ref() else { return };
-        let creatures: Vec<_> = world.creatures()
-            .filter(|(_, creature)| {
-                creature.owner_id == LOCAL_PLAYER
-                    && crate::hud::card_type_id(&self.kwd, creature.creature_id) == creature_type
-            })
-            .collect();
+        let Some(cards) = self.snapshot.as_deref().and_then(|snapshot| snapshot.cards.as_deref()) else { return };
+        let creatures: Vec<_> = cards.targets.iter().filter(|c| c.card_type == creature_type).collect();
         let next = self.hud_creature_selection.get(&creature_type).copied().unwrap_or(0);
         let Some((index, next)) = crate::hud::next_card_selection(creatures.len(), next, |index| {
-            let (_, creature) = creatures[index];
-            !creature.hand_carried()
-                && state.is_none_or(|state| state.matches(
-                    creature, crate::hud::creature_mood_state(creature, &self.kwd),
-                ))
+            let c = creatures[index];
+            !c.held && state.is_none_or(|state| state.matches_target(c))
         }) else {
             return;
         };
+        let creature = *creatures[index];
         self.hud_creature_selection.insert(creature_type, next);
-        let creature = creatures[index].0;
         if zoom {
-            if let Some(position) = world.creature(creature).map(|c| c.pose.position) {
-                self.start_pan(position, false);
-            }
+            self.start_pan(creature.position, false);
         } else {
-            self.pickup_hovered(HoverTarget::Creature(creature));
+            self.pickup_hovered(HoverTarget::Creature(creature.id));
         }
     }
 
@@ -7424,9 +7347,10 @@ impl App {
         let Some(assets) = self.hud_assets.as_ref() else {
             return Vec::new();
         };
-        let Some(world) = self.world.as_ref() else {
+        let Some(snapshot) = self.snapshot.as_ref() else {
             return Vec::new();
         };
+        let world = &snapshot.map;
         let layout = self.fullscreen_map_layout();
         let hover = self.cursor.and_then(|cursor| {
             layout
@@ -7440,7 +7364,9 @@ impl App {
         // Иконка комнаты под курсором: GUI-иконка из каталога.
         let room_icon = hover
             .and_then(|(x, y)| {
-                let tile = world.tile(x as u16, y as u16)?;
+                let (x, y) = (x as u16, y as u16);
+                if !world.is_explored(x, y) { return None; }
+                let tile = world.tile(x, y)?;
                 let room = tile.room_id?;
                 let room = world.rooms.get(room as usize)?;
                 if room.destroyed {
@@ -7457,17 +7383,10 @@ impl App {
             Some(minimap) => {
                 let palette = minimap.palette();
                 let phase = minimap.rotation_phase();
-                world
-                    .creatures()
-                    .filter(|(_, creature)| !creature.hand_carried())
-                    .filter_map(|(_, creature)| {
-                        let [x, z] = [creature.position()[0], creature.position()[2]];
-                        let (Ok(tx), Ok(ty)) = (u16::try_from(x as i32), u16::try_from(z as i32)) else {
-                            return None;
-                        };
-                        if !world.is_explored(tx, ty) {
-                            return None;
-                        }
+                snapshot.entities.map_creatures.iter()
+                    .filter(|creature| creature.full_map_visible)
+                    .map(|creature| {
+                        let [x, z] = creature.position;
                         let (sx, sy) = layout.tile_to_screen(x, z, world.width as i32, world.height as i32);
                         let argb = if creature.owner_id == ok_game::world::NEUTRAL_PLAYER_ID {
                             crate::minimap::neutral_rotation_colour(phase)
@@ -7477,7 +7396,7 @@ impl App {
                                     + creature.owner_id as usize,
                             )
                         };
-                        Some((sx, layout.screen_height() as f32 - sy, argb))
+                        (sx, layout.screen_height() as f32 - sy, argb)
                     })
                     .collect()
             }
@@ -7514,11 +7433,9 @@ impl App {
         }
         // `cancelToolAndRecompute`: режим руки сбрасывается в NONE.
         self.cancel_tool_selection();
-        if self.fullscreen_map.open(true) {
-            self.middle_drag = false;
-            self.minimap_drag = false;
-        }
-        true
+        let opened = self.fullscreen_map.open(true);
+        if opened { self.cancel_held_game_input(); }
+        opened
     }
 
     fn input_scope(&self) -> GameplayInputScope {
@@ -7527,7 +7444,7 @@ impl App {
             map_open: self.fullscreen_map.is_open(),
             cinematic: cinematic_blocks_hand(self.widescreen, self.trigger_camera.as_ref()),
             possessing: self.possession_view.is_some() || self.possession_flight.is_some()
-                || self.world.as_ref().and_then(possessed_creature).is_some(),
+                || self.snapshot.as_deref().and_then(|snapshot| snapshot.possession).is_some(),
             hud_hidden: self.hud_hidden,
             console_open: self.console.is_open(),
         }
@@ -7548,8 +7465,8 @@ impl App {
         let Some(cursor) = self.cursor else { return };
         let layout = self.fullscreen_map_layout();
         let (width, height) = self
-            .world
-            .as_ref()
+            .snapshot
+            .as_ref().map(|view| &view.map)
             .map_or((1, 1), |world| (world.width as i32, world.height as i32));
         // winit: начало сверху; `MapLayout` тоже сверху (в отличие от jME).
         let input = self.fullscreen_map.mouse_released(
@@ -7558,19 +7475,14 @@ impl App {
         apply_fullscreen_map_input(&mut self.camera, input);
     }
 
-    /// Пересобрать иконки активной вкладки из мира (`populateRoomTab` и др.).
+    /// The same card facts can be supplied by the worker. The viewer still
+    /// resolves asset names, layout and pointing; facts never authorize actions.
     fn refresh_hud_items(&mut self) {
-        let Some(world) = self.world.as_ref() else { return };
-        if world.keeper(LOCAL_PLAYER).is_some() {
-            self.hud_state.active_items = Some(match self.hud_state.active_tab {
-                HudTab::Creatures => crate::hud::creature_items_for(
-                    &crate::hud::HudCreatures::from_world(world, &self.kwd, LOCAL_PLAYER)
-                ),
-                HudTab::Rooms => crate::hud::room_items_for(&self.kwd, world, LOCAL_PLAYER),
-                HudTab::Spells => crate::hud::spell_items_for(world, &self.kwd, LOCAL_PLAYER),
-                HudTab::Workshop => crate::hud::workshop_items_for(&self.kwd, world, LOCAL_PLAYER),
-            });
-        }
+        let cards = self.snapshot.as_deref().and_then(|snapshot| snapshot.cards.as_deref());
+        let tab = self.hud_state.active_tab;
+        self.hud_state.active_items = cards.map(|cards| {
+            crate::hud::hud_items_from_snapshot(&self.kwd, cards, tab)
+        });
     }
 
     /// Порт `PlayerCameraState`: слушатель — позиция камеры, а при взгляде
@@ -7591,12 +7503,9 @@ impl App {
     /// сразу до четвёртого; затем уровень публикуется как интенсивность и
     /// откатывается к первому. Интенсивность уходит в звуковой движок.
     fn update_music_level(&mut self) {
-        let (Some(audio), Some(world)) = (self.audio.as_ref(), self.world.as_ref()) else {
-            return;
-        };
-        let Some(keeper) = world.keeper(LOCAL_PLAYER) else {
-            return;
-        };
+        let (Some(audio),Some(view))=(&self.audio,&self.snapshot) else{return};
+        let Some(music)=&view.music else{return};
+        let world=&view.map;
         // `getVariable(type, default)` в Java: отсутствующая переменная
         // (значение 0) даёт значение по умолчанию.
         let threshold = |kind: ok_assets::kwd::variables::MiscType, default: i32| {
@@ -7612,12 +7521,11 @@ impl App {
                 threshold(ok_assets::kwd::variables::MiscType::MusicLevelFourThreatThreshold, 1500),
             ],
         );
-        let creatures = world.music_creatures(&self.kwd);
         state.update(
             &mut self.music_level,
-            &creatures,
-            |player| keeper.is_ally(player),
-            |player| keeper.is_enemy(player),
+            &music.creatures,
+            |player| music.allies.contains(&player),
+            |player| music.enemies.contains(&player),
         );
         self.music_level.update();
         audio.set_music_intensity(self.music_level.intensity());
@@ -7628,7 +7536,7 @@ impl App {
     /// атмосферные слои. Скан берёт только исследованные тайлы (`getExploredTerrain`).
     fn update_ambience(&mut self, now_ms: u64, possessing: bool) {
         let Some(audio) = self.audio.as_ref() else { return };
-        let Some(world) = self.world.as_ref() else { return };
+        let Some(world) = self.snapshot.as_ref().map(|view| view.map.as_ref()) else { return };
         let listener = if self.camera.dir[1] < -0.01 {
             let [x, y] = self.camera.look_at_point();
             Position::new(x, y)
@@ -7731,11 +7639,14 @@ impl App {
 
     fn rebuild_scene(&mut self) {
         self.refresh_hud_items();
-        if let Some(world) = &self.world {
+        if let Some(snapshot) = self.snapshot.clone() {
+            let world = snapshot.map.as_ref();
+            let entities = snapshot.entities.as_ref();
             let phase = self.heart_visibility.visibility_phase();
             // Статика строится один раз (и при смене фазы сердца), динамика —
             // каждый кадр: сердце анимировано, пламя — billboard.
-            let static_rebuilt = self.static_scene.flashes.is_none() || self.scene.is_none() || self.static_phase != phase;
+            let static_rebuilt = self.static_scene.flashes.is_none() || self.scene.is_none() || self.static_phase != phase
+                || self.static_scene.map_revision != Some(world.geometry_revision);
             if static_rebuilt {
                 // Статическое поле пересобрано — кэш его вклада недействителен.
                 self.light_cache.positions.clear();
@@ -7747,7 +7658,7 @@ impl App {
                 self.baked_lights = LightField::new(static_sources);
                 // U22/R27: поле деформации пересобирается вместе со статикой.
                 let deformer = build_deformer(world, &self.kwd);
-                self.torch_layout = torch::TorchLayout::new(torch::build(world, &self.kwd), |p| deformer.deform(p));
+                self.torch_layout = torch::TorchLayout::new(torch::build_from_snapshot(world, &self.kwd), |p| deformer.deform(p));
                 self.deformer = Some(deformer);
                 self.ceiling_batches = if self.ceiling_visible {
                     ceiling::build_ceiling_with_visibility(world, &self.kwd,
@@ -7757,6 +7668,7 @@ impl App {
                 };
                 let static_scene = build_scene(
                     world,
+                    entities,
                     &self.kwd,
                     &self.pending_tagged,
                     self.textures.as_ref(),
@@ -7783,6 +7695,7 @@ impl App {
                 self.static_relight = StaticRelight::new(&static_scene);
                 self.static_scene.install(static_scene, &mut self.scene);
                 self.static_phase = phase;
+                self.static_scene.map_revision = Some(world.geometry_revision);
             }
             // `LightModulators.update`: часы мерцания/пульсации.
             self.light_state.sync(self.torch_layout.lights.len(), false);
@@ -7802,6 +7715,7 @@ impl App {
             let cheap_lighting = self.light_state.cheap_lighting;
             let mut dynamic_sources = collect_entity_lights(
                 world,
+                &entities,
                 &self.kwd,
                 &mut self.light_state,
                 cheap_lighting,
@@ -7828,6 +7742,7 @@ impl App {
             };
             let dynamic = build_scene(
                 world,
+                entities,
                 &self.kwd,
                 &self.pending_tagged,
                 self.textures.as_ref(),
@@ -7887,26 +7802,12 @@ impl App {
     /// Забрать и применить триггерные события кадра (`PlayerService` у Java).
     /// Камера и widescreen дополнительно гейтятся вселением здесь, хотя
     /// `triggers_logic` их уже не эмитит вселённому хранителю в Java-паритете.
-    fn drain_trigger_events(&mut self) {
-        let events = match &mut self.simulation {
-            Some(simulation) => simulation.take_trigger_events(),
-            None => return,
-        };
-        if events.is_empty() {
-            return;
-        }
-        let possessing = self
-            .world
-            .as_ref()
-            .is_some_and(|world| possessed_creature(world).is_some());
+    fn apply_trigger_events(&mut self, events:Vec<TriggerEvent>, facts:&TriggerFacts, pending:Option<u64>) {
+        let possessing=facts.possessing;
         for event in events {
             match event {
                 TriggerEvent::ShowHealthFlower { player_id, creature_id, value, .. } => {
-                    if player_id == LOCAL_PLAYER && self.world.as_ref().is_some_and(|world| {
-                        world.visible_creatures().any(|(id, creature)| {
-                            id == creature_id && creature.health.is_some()
-                        })
-                    }) {
+                    if player_id == LOCAL_PLAYER && facts.flowers.contains(&creature_id) {
                         self.creature_views.show_scripted_flower(
                             creature_id, self.anim_time, value as i32,
                         );
@@ -7943,6 +7844,7 @@ impl App {
                     player_id,
                     ..
                 } => {
+                    if player_id == LOCAL_PLAYER {self.transition_seen=pending;}
                     if player_id == LOCAL_PLAYER && !possessing {
                         self.start_camera_path(path_id, position);
                     }
@@ -7997,11 +7899,7 @@ impl App {
                     ..
                 } => {
                     if player_id == LOCAL_PLAYER && !possessing {
-                        let target = self
-                            .world
-                            .as_ref()
-                            .and_then(|world| world.creature(creature_id))
-                            .map(|creature| creature.pose.position);
+                        let target=facts.targets.iter().find(|(id,_)| *id==creature_id).map(|(_,p)|*p);
                         if let Some(position) = target {
                             self.add_script_pan(position);
                         }
@@ -8456,22 +8354,22 @@ impl App {
     /// Вселение: вход/выход, подача движения в мир, камера в голове
     /// существа. Возвращает `true`, пока локальный хранитель вселился.
     fn update_possession(&mut self, dt: f32) -> bool {
-        let current = self
-            .world
-            .as_ref()
-            .and_then(possessed_creature);
-        let Some(id) = current else {
+        let current = self.snapshot.as_deref().and_then(|snapshot| snapshot.possession);
+        let Some(creature) = current else {
             if let Some(previous) = self.possession_target.take() {
+                self.last_possession_input = None;
                 self.possession_view = None;
                 self.possession_action = PossessionAction::default();
                 self.cancel_tool_selection();
                 let mut target = self.camera.clone();
                 target.initialize();
                 target.set_look_at(self.possession_last_position);
-                if let Some(creature) = self.world.as_ref().and_then(|world| world.creature(previous)) {
+                if let Some(creature) = self.snapshot.as_deref().and_then(|snapshot| {
+                    snapshot.entities.creatures.iter().find(|creature| creature.id == previous)
+                }) {
                     let mut source = self.camera.clone();
-                    source.eye = creature.position();
-                    let (left, up, dir) = possession_axes(creature.pose.rotation, 0.0);
+                    source.eye = creature.position;
+                    let (left, up, dir) = possession_axes(creature.rotation, 0.0);
                     source.left = left;
                     source.up = up;
                     source.dir = dir;
@@ -8491,50 +8389,35 @@ impl App {
             }
             return false;
         };
+        let id = creature.id;
+
         if self.possession_target != Some(id) {
             self.possession_target = Some(id);
+            self.last_possession_input = None;
             self.possession_action = PossessionAction::default();
-            let creature = self.world.as_ref().and_then(|world| world.creature(id));
-            let yaw = creature.map_or(0.0, |creature| creature.pose.rotation);
-            self.possession_flight = creature.map(|creature| {
-                let mut subject = self.camera.clone();
-                subject.eye = creature.position();
-                let (left, up, dir) = possession_axes(yaw, 0.0);
-                subject.left = left;
-                subject.up = up;
-                subject.dir = dir;
-                self.possession_last_position = [subject.eye[0], subject.eye[2]];
-                PossessionFlight::new(&self.camera, &subject)
-            });
-            let walk_cycle = creature
-                .and_then(|creature| {
-                    self.kwd
-                        .creatures
-                        .as_ref()
-                        .and_then(|defs| defs.get(&creature.creature_id))
-                })
-                .map_or_else(
-                    || PossessionWalkCycle::new(1.0, 1.0, 1.0, false, false),
-                    |def| {
-                        PossessionWalkCycle::new(
-                            f32::from(def.first_person_walk_cycle_scale),
-                            def.first_person_waddle_scale,
-                            def.first_person_oscillate_scale,
-                            def.has_flag(creature_flag::CAN_FLY),
-                            def.has_flag(creature_flag::CAMERA_ROLLS_WHEN_TURNING),
-                        )
-                    },
-                );
-            self.possession_view = Some(PossessionView {
-                yaw,
-                pitch: 0.0,
-                walk_cycle,
-            });
+            let yaw = creature.rotation;
+            let mut subject = self.camera.clone();
+            subject.eye = creature.position;
+            let (left, up, dir) = possession_axes(yaw, 0.0);
+            subject.left = left;
+            subject.up = up;
+            subject.dir = dir;
+            self.possession_last_position = [subject.eye[0], subject.eye[2]];
+            self.possession_flight = Some(PossessionFlight::new(&self.camera, &subject));
+            let definition = self.kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id));
+            let walk_cycle = definition.map_or_else(
+                || PossessionWalkCycle::new(1.0, 1.0, 1.0, false, false),
+                |def| PossessionWalkCycle::new(
+                    f32::from(def.first_person_walk_cycle_scale),
+                    def.first_person_waddle_scale,
+                    def.first_person_oscillate_scale,
+                    def.has_flag(creature_flag::CAN_FLY),
+                    def.has_flag(creature_flag::CAMERA_ROLLS_WHEN_TURNING),
+                ),
+            );
+            self.possession_view = Some(PossessionView { yaw, pitch: 0.0, walk_cycle });
             self.trigger_camera = None;
             self.widescreen = false;
-            if self.possession_flight.is_none() {
-                self.set_ceiling_visible(true);
-            }
         }
         if let Some(flight) = &mut self.possession_flight {
             if !flight.advance(dt, &mut self.camera) {
@@ -8546,38 +8429,23 @@ impl App {
         let Some(view) = self.possession_view else {
             return true;
         };
-        // Данные существа и каталога (скорости режимов — `Creature
-        // .Attributes`: walk/run/shuffle, как в Java `setPossessedMovement`).
-        let (position, eye_height, walk, run_speed, creep_speed) = {
-            let Some(world) = self.world.as_ref() else {
-                return true;
-            };
-            let Some(creature) = world.creature(id) else {
-                return true;
-            };
-            let def = self
-                .kwd
-                .creatures
-                .as_ref()
-                .and_then(|defs| defs.get(&creature.creature_id));
-            let base = creature.base_speed();
-            (
-                creature.position(),
-                def.map_or(creature.height, |d| {
-                    if d.attributes.eye_height > 0.0 {
-                        d.attributes.eye_height
-                    } else {
-                        creature.height
-                    }
-                }),
-                def.map_or(base, |d| d.attributes.speed),
-                def.map_or(base, |d| d.attributes.run_speed),
-                def.map_or(base * 0.5, |d| d.attributes.shuffle_speed),
-            )
-        };
+        let position = creature.position;
+        let definition = self.kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id));
+        let (eye_height, walk, run_speed, creep_speed) = definition.map_or(
+            (creature.height, creature.base_speed, creature.base_speed, creature.base_speed * 0.5),
+            |def| {
+                let a = &def.attributes;
+                (if a.eye_height > 0.0 { a.eye_height } else { creature.height },
+                    a.speed, a.run_speed, a.shuffle_speed)
+            },
+        );
         let [forward, backward, left, right, run, creep] = self.possession_keys;
         let key = |code: KeyCode| self.pressed.contains(&PhysicalKey::Code(code));
-        let direction = possession_direction(view.yaw, key(forward), key(backward), key(left), key(right));
+        let input_enabled = self.possession_accepts_commands();
+        let moving_backward = input_enabled && key(backward) && !key(forward);
+        let direction = if input_enabled {
+            possession_direction(view.yaw, key(forward), key(backward), key(left), key(right))
+        } else { [0.0, 0.0] };
         let mode_speed = if key(run) {
             run_speed
         } else if key(creep) {
@@ -8586,8 +8454,17 @@ impl App {
             walk
         };
         let speed = possession_speed(mode_speed, direction, view.yaw);
-        if let Some(world) = &mut self.world {
-            world.set_possessed_movement(id, direction, view.yaw, speed);
+        if input_enabled {
+            let intent = (id, direction, view.yaw, speed);
+            // Rendering more frames (or idling) does not enqueue more inputs.
+            if self.last_possession_input != Some(intent) {
+                self.last_possession_input = Some(intent);
+                self.queue_world_input(PlayerWorldAction::PossessionMove {
+                    player: LOCAL_PLAYER, id, direction, yaw: view.yaw, speed,
+                });
+            }
+        } else if let Some((last, _, _, _)) = self.last_possession_input.take() {
+            self.queue_world_input(PlayerWorldAction::PossessionCancel { player: LOCAL_PLAYER, id: last });
         }
         // `PossessionCameraState.update`: часы походки идут при движении
         // (или у летающих всегда), покачивание головы и крен камеры.
@@ -8600,7 +8477,6 @@ impl App {
         };
         // Камера в голове существа (`PossessionCameraState
         // .updateCameraLocation`): глаз на высоте глаз + покачивание, FOV 45°.
-        let moving_backward = key(backward) && !key(forward);
         let bob = view.walk_cycle.bob_height(moving_backward);
         self.possession_last_position = [position[0], position[2]];
         self.camera.eye = [position[0], position[1] + eye_height + bob, position[2]];
@@ -8826,38 +8702,27 @@ impl ApplicationHandler for App {
                     Err(e) => log::warn!("MeshCache недоступен: {e}"),
                 }
                 write_load_progress(progress_path.as_deref(), 40);
-                // Мир из kwd (порт new MapData + loadRooms)
-                let player_ids: Vec<u8> = self
-                    .kwd
-                    .players
-                    .as_ref()
-                    .map(|p| p.keys().copied().collect())
-                    .unwrap_or_default();
-                let keeper_ai = self.menu_settings.computer_player;
-                self.world = match std::env::var("OPENKEEPER_OPPONENTS") {
-                    Ok(roster) => ok_game::World::skirmish_with_keeper_ai(&self.kwd, &roster, keeper_ai),
-                    Err(_) => ok_game::World::new_with_keeper_ai(&self.kwd, &player_ids, keeper_ai),
+                let setup = LevelBootstrap {
+                    viewer: LOCAL_PLAYER,
+                    computer_player:self.menu_settings.computer_player,
+                    room_seed: RandomState::new().hash_one(()) as i64,
+                    lobby_roster: std::env::var("OPENKEEPER_OPPONENTS").ok(),
                 };
-                if self.world.is_none() {
-                    self.fail_startup(event_loop, "Не удалось создать мир уровня. Проверьте файлы карты и каталоги DK2.".to_string());
-                    return;
-                }
-                // Порт `GameClientState`: туман войны включён для локального
-                // игрока с начальным раскрытием уровня.
-                if let Some(world) = &mut self.world {
-                    world.enable_fog_of_war(&self.kwd, LOCAL_PLAYER);
-                    // Снимок тайлов: загрузка не повторяет захваты комнат
-                    // (`MapTileEffectTracker`).
-                    self.tile_effects = Some(MapTileEffectTracker::new(world));
-                }
-
-                if let Some(world) = &self.world {
-                    self.simulation = Some(LevelSimulation::local_session(
-                        world,
-                        RandomState::new().hash_one(()) as i64,
-                        LOCAL_PLAYER,
-                    ));
-                    self.creature_views.observe(world, &self.kwd);
+                // Authoritative world is created *only* on the simulation thread.
+                // Stay paused while preparing D3D; never fall back to simulation on draw.
+                static NEXT_LEVEL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+                let generation=NEXT_LEVEL.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                let (session,view)=match LiveLevelClient::open_with_texts(generation,Arc::clone(&self.kwd),setup,self.main_texts.clone()) {
+                    Ok(opened)=>opened,
+                    Err(error)=>{self.fail_startup(event_loop,format!("Не удалось создать мир уровня: {error}")); return}
+                };
+                self.session=Some(session);
+                self.snapshot=Some(Arc::clone(&view));
+                self.heart_visibility=view.heart;
+                self.creature_visuals=Arc::clone(&view.visuals);
+                self.creature_views.observe_from(&view.visuals,&self.kwd);
+                {
+                    let world=view.map.as_ref();
                     // Порт PlayerCameraState.initialize:
                     // new PlayerCamera(cam, GAME) -> setLimit -> loadCameraStartLocation.
                     // Java `PlayerCamera` бросает RuntimeException("Very bad")
@@ -8912,6 +8777,7 @@ impl ApplicationHandler for App {
                 self.last_frame = self.start;
                 write_load_progress(progress_path.as_deref(), 100);
                 self.start_level_audio();
+                self.session.as_ref().unwrap().set_paused(self.hud_state.options_visible);
             }
             Err(e) => {
                 self.fail_startup(event_loop, format!("Не удалось открыть игровое окно: {e}"));
@@ -8936,6 +8802,7 @@ impl ApplicationHandler for App {
                             Some(EndGameAction::Debriefing) => event_loop.exit(),
                             Some(EndGameAction::Resume) => {
                                 self.end_game = None;
+                                if let Some(session)=&self.session {session.set_paused(self.hud_state.options_visible);}
                                 self.pressed.clear();
                             }
                             None => {}
@@ -8954,14 +8821,16 @@ impl ApplicationHandler for App {
                     {
                         let open = self.console.toggle();
                         self.hud_state.console_visible = open;
+                        self.cancel_held_game_input();
                         return;
                     }
                     if self.console.is_open() {
                         match event.physical_key {
                             PhysicalKey::Code(KeyCode::Enter) => {
-                                if let Some(world) = &mut self.world {
-                                    let outcome = self.console.submit(world, &self.kwd);
-                                    self.apply_console_outcome(outcome);
+                                if !event.repeat {
+                                    if let Some(submission) = self.console.take_submission() {
+                                        self.queue_world_input(PlayerWorldAction::Console(submission));
+                                    }
                                 }
                             }
                             PhysicalKey::Code(KeyCode::Backspace) => self.console.backspace(),
@@ -8991,8 +8860,7 @@ impl ApplicationHandler for App {
                         let outcome = self.fullscreen_map.map_key(map_key, escape, can_open);
                         apply_fullscreen_map_input(&mut self.camera, outcome);
                         if was_open || self.fullscreen_map.is_open() {
-                            self.middle_drag = false;
-                            self.minimap_drag = false;
+                            self.cancel_held_game_input();
                             return;
                         }
                     } else if self.fullscreen_map.is_open() {
@@ -9007,9 +8875,7 @@ impl ApplicationHandler for App {
                             &mut self.trigger_camera, &mut self.camera, &mut self.widescreen,
                         )
                     {
-                        if let Some(simulation) = &mut self.simulation {
-                            simulation.transition_end();
-                        }
+                        self.queue_world_input(PlayerWorldAction::TransitionFinished);
                         self.pressed.remove(&event.physical_key);
                         if let Some(window) = &self.window {
                             window.request_redraw();
@@ -9081,7 +8947,7 @@ impl ApplicationHandler for App {
                     if event.physical_key == PhysicalKey::Code(KeyCode::Space) {
                         self.possession_attack_input(false);
                     } else if !self.hud_state.options_visible && !self.console.is_open()
-                        && self.world.as_ref().and_then(possessed_creature).is_some()
+                        && self.snapshot.as_deref().and_then(|s| s.possession).is_some()
                     {
                         if let Some(action) = PossessionAction::from_key(event.physical_key) {
                             self.possession_action = action;
@@ -9152,6 +9018,7 @@ impl ApplicationHandler for App {
                     self.pause_menu_drag_slider(position.x as f32);
                 }
             }
+            WindowEvent::MouseInput { .. } if self.console.is_open() => {}
             // Do not deliver invisible hand clicks to the dungeon or the hidden HUD.
             // End-of-game controls keep their own priority. Space is handled in KeyInput.
             WindowEvent::MouseInput { .. } if self.end_game.is_none()
@@ -9168,23 +9035,8 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(focused) => {
                 self.sync_possession_mouse(focused);
                 if !focused {
-                    self.hud_state.pointer.pressed = false;
                     self.cursor = None;
-                    self.tag_drag.cancel();
-                    self.minimap_drag = false;
-                    self.middle_drag = false;
-                    self.pressed.clear();
-                    // Потеря фокуса с зажатой атакой вселения: отпустить её,
-                    // иначе существо продолжит махать без кнопки.
-                    if let Some(id) = self
-                        .world
-                        .as_ref()
-                        .and_then(possessed_creature)
-                    {
-                        if let Some(world) = &mut self.world {
-                            world.set_possessed_attack(id, false);
-                        }
-                    }
+                    self.cancel_held_game_input();
                 }
                 // Пауза окна: `SoundState.setEnabled` -> `setPaused`.
                 if let Some(audio) = &self.audio {
@@ -9218,7 +9070,7 @@ impl ApplicationHandler for App {
                 }
                 // Nifty поглощает ПКМ над HUD (иконки Мастерской, сердца и
                 // зума, панель миникарты); иначе — мировое действие руки.
-                if self.hud_hidden || self.world.as_ref().and_then(possessed_creature).is_some()
+                if self.hud_hidden || self.snapshot.as_deref().and_then(|s| s.possession).is_some()
                     || (!self.hud_right_click()
                         && !self.hud_secondary_click()
                         && !self.open_fullscreen_map_from_minimap())
@@ -9271,6 +9123,10 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Stop and join before the window, audio controls or asset resources are torn down.
+        drop(self.session.take());
+        self.snapshot=None;
+
         // При закрытии пользователем последняя попытка не ждёт таймера.
         self.stop_level_audio();
         if let Err(error) = self.result_publication.flush() {
@@ -9449,7 +9305,7 @@ impl App {
         if self.end_game.is_some() || self.hud_state.options_visible || self.fullscreen_map.is_open() {
             return None;
         }
-        let world = self.world.as_ref()?;
+        let world = self.snapshot.as_ref()?.map.as_ref();
         let (origin, direction) = self.pointer_ray()?;
         // `isOnGui`: курсор над кнопкой HUD (`isCursorOnGUI`).
         let on_gui = self.cursor_on_gui();
@@ -9544,7 +9400,7 @@ impl App {
     /// (`SelectionHandler.getActualPointedPosition`).
     fn pointed_pick(&self) -> Option<tile_picker::Pick> {
         let (origin, direction) = self.pointer_ray()?;
-        let world = self.world.as_ref()?;
+        let world = self.snapshot.as_ref()?.map.as_ref();
         // U23: `SelectionHandler.isBlock` — за картой, под туманом или на
         // SOLID-тайле луч останавливается.
         tile_picker::pick(origin, direction, |point| world.is_block(point))
@@ -9559,7 +9415,8 @@ impl App {
     /// позиции существа в руке (U8/U13).
     fn hovered_entity(&self) -> Option<HoverTarget> {
         let (origin, direction) = self.pointer_ray()?;
-        let world = self.world.as_ref()?;
+        let snapshot = self.snapshot.as_ref()?;
+        let world = snapshot.map.as_ref();
         let mut best: Option<(f32, HoverTarget)> = None;
         let mut consider = |t: f32, target: HoverTarget| {
             if t >= 0.0 && best.is_none_or(|(best_t, _)| t < best_t) {
@@ -9576,14 +9433,16 @@ impl App {
                 [p[0] + r, p[1] + height, p[2] + r])
         };
         let query = |translation, yaw| MeshPickRay { origin, direction, translation, yaw };
-        for (id, creature) in world.visible_creatures() {
-            if creature.hand_carried() || creature.is_falling() {
+        for creature in &snapshot.entities.creatures {
+            if creature.hidden_body || creature.falling {
                 continue;
             }
-            let p = creature.position();
+            let id = creature.id;
+            let p = creature.position;
             let hit = if let Some(meshes) = mesh_cache.as_deref_mut() {
-                let ray = query(p, creature.pose.rotation);
-                self.creature_views.mesh_for_pick(id, creature, &self.kwd, meshes, ray)
+                let ray = query(p, creature.rotation);
+                self.creature_views
+                    .mesh_for_pick_type(id, creature.creature_id, &self.kwd, meshes, ray)
                     .as_ref().and_then(|mesh| ray.hit(mesh))
             } else {
                 bound(p, 1.8, creature.height.max(0.5) + 1.2)
@@ -9614,7 +9473,8 @@ impl App {
                             if frames > 0 && fps > 0
                                 && !matches!(object.object_id, OBJECT_PRISON_DOOR_ID | OBJECT_PRISON_DOORBAR_ID) =>
                         {
-                            let frame = self.anim_time * fps as f32;
+                            let animation_time = world.call_to_arms_animation_time(id).unwrap_or(self.anim_time);
+                            let frame = animation_time * fps as f32;
                             let frame = if resource.flags & art_resource_flag::DOESNT_LOOP != 0 {
                                 frame.min((frames - 1) as f32)
                             } else { frame };
@@ -9708,7 +9568,10 @@ impl App {
 
         let hit = best.map(|(_, target)| target);
         let device_tile = hit.and_then(|target| match target {
-            HoverTarget::Object(_) => hover_target_tile(world, target),
+            HoverTarget::Object(id) => world.object(id).and_then(|object| {
+                ok_game::movement::position_tile([object.position[0], object.position[2]])
+                    .map(|(x, y)| (i32::from(x), i32::from(y)))
+            }),
             _ => None,
         });
         // Java first resolves a direct hit on the wheel; then also accepts
@@ -9728,74 +9591,21 @@ impl App {
             u16::try_from(point.0).ok()?,
             u16::try_from(point.1).ok()?,
         );
-        self.world.as_ref()?.creatures().find_map(|(id, creature)| {
-            (!creature.hand_carried()
-                && creature.is_tortured()
-                && ok_game::movement::position_tile(creature.pose.position) == Some(target))
-            .then_some(id)
+        self.snapshot.as_ref()?.entities.creatures.iter().find_map(|creature| {
+            (creature.tortured && ok_game::movement::position_tile([creature.position[0], creature.position[2]])
+                == Some(target)).then_some(creature.id)
         })
     }
 
     /// `interactiveControl.isPickable`: флаг `CAN_BE_PICKED_UP`; для объектов
     /// ещё проверяется `EntityPickupValidator.isValidLocation`.
     fn target_is_pickable(&self, target: HoverTarget) -> bool {
-        let Some(world) = self.world.as_ref() else {
-            return false;
-        };
-        match target {
-            HoverTarget::Creature(id) => world.creature(id).is_some_and(|creature| {
-                // `EntityPickupValidator.isValidOwner`: контролёр
-                // (`controlId`, у пленника — держатель) или герой-tool
-                // для любого хранителя; `Turncoat` не поднимается.
-                let owner_ok = creature.control_id() == LOCAL_PLAYER
-                    || (creature.is_tool() && LOCAL_PLAYER >= KEEPER1_ID as u8);
-                owner_ok
-                    && creature.turncoat().is_none()
-                    && self
-                        .kwd
-                        .creatures
-                        .as_ref()
-                        .and_then(|creatures| creatures.get(&creature.creature_id))
-                        .is_some_and(|definition| {
-                            definition.flags & creature_flag::CAN_BE_PICKED_UP != 0
-                        })
-            }),
-            HoverTarget::Object(id) => world.hand_object_view_pickable(LOCAL_PLAYER, id),
-            HoverTarget::StoredGold { room, tile } => world.is_stored_gold_pickable(LOCAL_PLAYER, room, tile),
-            HoverTarget::Door(_) | HoverTarget::Trap(_) => false,
-        }
+        self.snapshot.as_deref().is_some_and(|s| s.pick_targets.pickable.contains(&tooltip_hover(target)))
     }
 
-    /// `interactiveControl.isInteractable`: `(interactable || slappable) &&
-    /// controlId == player`.
+    /// `interactiveControl.isInteractable`: same immediate snapshot as picking.
     fn target_is_interactable(&self, target: HoverTarget) -> bool {
-        let Some(world) = self.world.as_ref() else {
-            return false;
-        };
-        match target {
-            HoverTarget::Creature(id) => world.creature(id).is_some_and(|creature| {
-                creature.control_id() == LOCAL_PLAYER && creature.is_slappable()
-            }),
-            HoverTarget::Object(id) => world.object(id).is_some_and(|object| {
-                object.owner_id == LOCAL_PLAYER
-                    && self
-                        .kwd
-                        .objects
-                        .as_ref()
-                        .and_then(|objects| objects.get(&object.object_id))
-                        .is_some_and(|definition| {
-                            definition.flags & object_flag::CAN_BE_SLAPPED != 0
-                        })
-            }),
-            HoverTarget::StoredGold { .. } => false,
-            HoverTarget::Door(id) => world
-                .door(id)
-                .is_some_and(|door| door.owner_id == LOCAL_PLAYER),
-            HoverTarget::Trap(index) => world
-                .traps()
-                .get(index)
-                .is_some_and(|trap| trap.owner_id == LOCAL_PLAYER),
-        }
+        self.snapshot.as_deref().is_some_and(|s| s.pick_targets.interactable.contains(&tooltip_hover(target)))
     }
 
     /// ЛКМ: поднять наведённую сущность. Шлёпок по существу — только
@@ -9816,7 +9626,7 @@ impl App {
     /// Максимум руки: `PlayerHandControl(maxQueueSize)`, где размер —
     /// `MiscType.MAX_NUMBER_OF_THINGS_IN_HAND` уровня.
     fn hand_entries(&self) -> &[HandEntry] {
-        self.simulation.as_ref().map_or(&[], |simulation| simulation.hand_entries(LOCAL_PLAYER))
+        self.snapshot.as_deref().map_or(&[], |snapshot| snapshot.hand.as_ref())
     }
 
     fn hand_top(&self) -> Option<&HandItem> {
@@ -9824,15 +9634,20 @@ impl App {
     }
 
     fn hand_is_full(&self) -> bool {
-        let limit = self.world.as_ref().and_then(|world| {
-            world.explicit_level_variable(MiscType::MaxNumberOfThingsInHand.value())
+        let limit = self.snapshot.as_deref().and_then(|snapshot| {
+            snapshot.map.explicit_level_variable(MiscType::MaxNumberOfThingsInHand.value())
         });
         self.hand_entries().len() >= hand_capacity(limit)
     }
 
     fn queue_world_input(&mut self, action: PlayerWorldAction) {
-        if let Some(simulation) = &mut self.simulation {
-            simulation.queue_player_action(action);
+        let action=match action {
+            PlayerWorldAction::TransitionFinished=>match self.transition_seen.take(){
+                Some(epoch)=>PlayerWorldAction::TransitionAck(epoch), None=>return,
+            }, other=>other,
+        };
+        if let Some(session)=&mut self.session {
+            if let Err(error)=session.queue(action) { log::error!("Simulation input: {error:?}"); }
         }
     }
 
@@ -9859,17 +9674,17 @@ impl App {
         let Some(point) = self.pointed_tile() else {
             return PointedCursorState::default();
         };
-        let Some(world) = self.world.as_ref() else {
+        let Some(snapshot) = self.snapshot.as_deref() else {
             return PointedCursorState::default();
         };
-        if map_point(world, point).is_none() {
+        if map_point(&snapshot.map, point).is_none() {
             return PointedCursorState::default();
         }
         // `PlayerInteractionState:561-569`: `isTaggable` — порт
         // `FogOfWarController.isHighlightable`: неисследованный тайл
         // выделяем, исследованный — только с флагом `Terrain.TAGGABLE`.
         let taggable = matches!(self.interaction_kind, InteractionKind::None | InteractionKind::Room)
-            && world.is_taggable(&self.kwd, point);
+            && snapshot.map.is_taggable(&self.kwd, point);
         // `PlayerInteractionState:399-402,429-431`: при taggable (или
         // неисследованном тайле) `interactiveControl` сброшен — указатель
         // не нужен; иначе POINTER по `isPickable`/`isInteractable`.
@@ -9889,26 +9704,48 @@ impl App {
     /// `interactiveControl` (`:399-402`), поэтому ЛКМ начинает выделение.
     fn taggable_at_pointer(&self) -> bool {
         self.pointed_tile().is_some_and(|point| {
-            self.world
-                .as_ref()
-                .is_some_and(|world| world.is_taggable(&self.kwd, point))
+            self.snapshot.as_deref().is_some_and(|snapshot| snapshot.map.is_taggable(&self.kwd, point))
         })
+    }
+
+    fn possession_accepts_commands(&self) -> bool {
+        self.window.as_ref().is_some_and(Window::has_focus)
+            && self.possession_flight.is_none()
+            && !self.console.is_open()
+            && !self.hud_state.options_visible
+            && !self.fullscreen_map.is_open()
+            && self.end_game.is_none()
+            && !cinematic_blocks_hand(self.widescreen, self.trigger_camera.as_ref())
+    }
+
+    fn cancel_held_game_input(&mut self) {
+        self.hud_state.pointer.pressed = false;
+        self.tag_drag.cancel();
+        self.tagging = false;
+        self.minimap_drag = false;
+        self.middle_drag = false;
+        self.pressed.clear();
+        self.last_possession_input = None;
+        if let Some(id) = self.snapshot.as_deref().and_then(|v| v.possession).map(|v| v.id) {
+            self.queue_world_input(PlayerWorldAction::PossessionCancel { player: LOCAL_PLAYER, id });
+        }
     }
 
     /// ЛКМ: порт `onLeftMouseButtonEvent`/`onLeftMouseButtonPressed`.
     fn possession_attack_input(&mut self, pressed: bool) -> bool {
-        let Some(id) = self.world.as_ref().and_then(possessed_creature) else {
+        let Some(id) = self.snapshot.as_deref().and_then(|v| v.possession).map(|c| c.id) else {
             return false;
         };
+        if pressed && !self.possession_accepts_commands() {
+            return true;
+        }
         let action = if self.possession_target == Some(id) {
             self.possession_action
         } else {
             PossessionAction::default()
         };
         if let Some(pressed) = action.melee_input(pressed) {
-            if let Some(world) = &mut self.world {
-                world.set_possessed_attack(id, pressed);
-            }
+            self.queue_world_input(PlayerWorldAction::PossessionAttack { player: LOCAL_PLAYER, id, pressed });
         }
         true
     }
@@ -9951,22 +9788,18 @@ impl App {
                 InteractionKind::Door => {
                     let door_id = u8::try_from(self.interaction_item).unwrap_or(0);
                     if let Some(point) = self.to_world_point_at_cursor() {
-                        if self.placement_valid(InteractionTarget::Point(point)) {
-                            self.queue_world_input(PlayerWorldAction::Door {
-                                player: LOCAL_PLAYER, id: door_id, tile: point,
-                            });
-                        }
+                        self.queue_world_input(PlayerWorldAction::Door {
+                            player: LOCAL_PLAYER, id: door_id, tile: point,
+                        });
                     }
                     return;
                 }
                 InteractionKind::Trap => {
                     let trap_id = u8::try_from(self.interaction_item).unwrap_or(0);
                     if let Some(point) = self.to_world_point_at_cursor() {
-                        if self.placement_valid(InteractionTarget::Point(point)) {
-                            self.queue_world_input(PlayerWorldAction::Trap {
-                                player: LOCAL_PLAYER, id: trap_id, tile: point,
-                            });
-                        }
+                        self.queue_world_input(PlayerWorldAction::Trap {
+                            player: LOCAL_PLAYER, id: trap_id, tile: point,
+                        });
                     }
                     return;
                 }
@@ -10027,10 +9860,7 @@ impl App {
     fn right_mouse_button(&mut self) {
         // Вселение: отпускание ПКМ завершает вселение
         // (`PossessionInteractionState.onMouseButtonEvent`, BUTTON_RIGHT).
-        if let Some(id) = self
-            .world
-            .as_ref()
-            .and_then(possessed_creature)
+        if let Some(id) = self.snapshot.as_deref().and_then(|snapshot| snapshot.possession).map(|v| v.id)
         {
             self.queue_hand_input(HandInput::ExitPossession(id));
             self.cancel_tool_selection();
@@ -10051,7 +9881,7 @@ impl App {
         }
         if let Some(serial) = self.hand_entries().first().map(|entry| entry.serial) {
             let Some(pick) = self.pointed_pick() else { return };
-            let Some(tile) = self.world.as_ref().and_then(|world| map_point(world, pick.tile)) else { return };
+            let Some(tile) = self.snapshot.as_deref().and_then(|s| map_point(&s.map, pick.tile)) else { return };
             let on = match self.hovered_entity() {
                 Some(HoverTarget::Creature(id)) => Some(id),
                 _ => None,
@@ -10073,188 +9903,116 @@ impl App {
         }
     }
 
-    /// Проверка размещения для текущего режима (`RoomPlacementValidator`/
-    /// `DoorPlacementValidator`/`TrapPlacementValidator` через
-    /// `interaction_modes`): синяя рамка/курсор означает, что клик сработает.
-    /// Нехватка золота тоже отказ (`Failure.NONE` строго).
-    fn placement_valid(&self, target: InteractionTarget) -> bool {
-        let Some(world) = self.world.as_ref() else {
-            return false;
-        };
-        let modes = InteractionModes::with_state(InteractionState::new(
-            self.interaction_kind,
-            self.interaction_item,
-        ));
-        modes.validate(world, &self.kwd, LOCAL_PLAYER, target).valid()
-    }
-
-    /// Тайл мира под курсором (для установки дверей и ловушек).
+    /// Тайлы и точку выстрела подтверждает авторитетная логика. Запуск
+    /// команды не зависит от того, успела ли отрисоваться подсказка.
     fn to_world_point_at_cursor(&self) -> Option<(i32, i32)> {
         let point = self.pointed_tile()?;
-        let world = self.world.as_ref()?;
-        let (x, y) = map_point(world, point)?;
+        let map = &self.snapshot.as_deref()?.map;
+        let (x, y) = map_point(map, point)?;
         Some((i32::from(x), i32::from(y)))
     }
 
-    /// Наведённое существо как цель заклинания и тайл под курсором
-    /// (`canCastSpell`): `(tile, target)`, если курсор над картой.
-    fn spell_cursor_target(&self) -> Option<((u16, u16), ok_game::world::KeeperSpellTarget)> {
-        let tile = self
-            .to_world_point_at_cursor()
-            .and_then(|(x, y)| u16::try_from(x).ok().zip(u16::try_from(y).ok()))?;
-        let world = self.world.as_ref()?;
-        use ok_game::world::SpellEntity;
-        let target = match self.hovered_entity() {
-            Some(hover) => world.keeper_spell_entity(&self.kwd, match hover {
-                HoverTarget::Creature(id) => SpellEntity::Creature(id),
-                HoverTarget::Object(id) => SpellEntity::Object(id),
-                HoverTarget::Door(id) => SpellEntity::Door(id),
-                HoverTarget::Trap(id) => SpellEntity::Trap(id),
-                HoverTarget::StoredGold { room, tile } => SpellEntity::StoredGold { room, tile },
-            })?,
-            None => ok_game::world::KeeperSpellTarget::NONE,
-        };
-        Some((tile, target))
-    }
-
-    /// Порт `castSpell` с проверкой `canCastSpell`: наведённое существо как
-    /// цель, позиция курсора как точка выстрела.
     fn cast_selected_keeper_spell(&mut self) {
-        let spell_id = i16::try_from(self.interaction_item).unwrap_or(0);
+        let Ok(spell) = i16::try_from(self.interaction_item) else { return };
         let Some(pick) = self.pointed_pick() else { return };
-        let Some((tile, target)) = self.spell_cursor_target() else { return };
-        let Some(world) = &self.world else { return };
-        if !world.keeper_spell_cursor(&self.kwd, LOCAL_PLAYER, spell_id, tile, target)
-            .is_some_and(|info| info.castable)
-        {
-            return;
-        }
-        self.queue_world_input(PlayerWorldAction::Cast {
-            player: LOCAL_PLAYER, spell: spell_id, point: pick.position, target: target.entity,
-        });
+        let Some(snapshot) = self.snapshot.as_deref() else { return };
+        if map_point(&snapshot.map, pick.tile).is_none() { return; }
+        let target = self.hovered_entity().map(tooltip_hover).map(hover_tooltip::Hovered::spell_entity);
+        self.queue_world_input(PlayerWorldAction::Cast { player: LOCAL_PLAYER, spell, point: pick.position, target });
     }
 
-    /// Apply the release action; only an actual tag order creates fog tags.
-    fn apply_interaction_on_release(&mut self, target: InteractionTarget, order: TileSelection) {
-        let Some(world) = self.world.as_ref() else { return };
-        let modes = InteractionModes::with_state(InteractionState::new(
-            self.interaction_kind,
-            self.interaction_item,
-        ));
-        match modes.release_action(world, &self.kwd, order.player_id, target) {
-            ReleaseAction::Tag => {
-                if let Some(simulation) = &mut self.simulation {
-                    simulation.queue_tile_selection(order);
-                }
-                let changed = self.pending_tagged.mark(order.tiles.points(), order.select, |p| {
-                    world.is_visible_at(p)
-                });
-                if !changed.is_empty() {
-                    self.static_scene.invalidate();
-                    self.scene = None;
-                }
+    /// Prediction draws a fog tag immediately; the authority independently
+    /// decides room-vs-tag with its current origin tile, never the cached price.
+    fn apply_interaction_on_release(&mut self, start: TileIndex, end: TileIndex, order: TileSelection) {
+        let Some(snapshot) = self.snapshot.as_deref() else { return; };
+        let map = &snapshot.map;
+        let predicts_tag = self.interaction_kind == InteractionKind::None
+            || (self.interaction_kind == InteractionKind::Room && map.is_taggable(&self.kwd, start));
+        let action = match self.interaction_kind {
+            InteractionKind::None => PlayerWorldAction::Tiles(order),
+            InteractionKind::Room => {
+                let Ok(room_id) = u8::try_from(self.interaction_item) else { return; };
+                if room_id == 0 { return; }
+                PlayerWorldAction::RoomDrag { order, start, end, room_id }
             }
-            ReleaseAction::Build { start, end, room_id } => {
-                if let Some(simulation) = &mut self.simulation {
-                    simulation.queue_room_build(start, end, room_id, order.player_id);
-                }
+            InteractionKind::Sell => PlayerWorldAction::SellDrag { player: order.player_id, start, end },
+            _ => return,
+        };
+        if predicts_tag {
+            let changed = self.pending_tagged.mark(order.tiles.points(), order.select, |p| map.is_visible_at(p));
+            if !changed.is_empty() {
+                self.static_scene.invalidate();
+                self.scene = None;
             }
-            ReleaseAction::Sell { start, end } => {
-                if let Some(simulation) = &mut self.simulation {
-                    simulation.queue_room_sell(start, end, order.player_id);
-                }
-            }
-            ReleaseAction::None => {}
         }
+        self.queue_world_input(action);
     }
 
     fn tag_mouse_button(&mut self, state: ElementState) {
         let Some(point) = self.pointed_tile() else {
-            if state == ElementState::Released && self.cursor.is_none() {
+            if state == ElementState::Released {
                 self.tag_drag.cancel();
                 self.tagging = false;
             }
             return;
         };
-        let Some(world) = self.world.as_ref() else { return };
-        if map_point(world, point).is_none() {
+        let Some(snapshot) = self.snapshot.as_deref() else { return };
+        let map = &snapshot.map;
+        if map_point(map, point).is_none() {
+            if state == ElementState::Released {
+                self.tag_drag.cancel();
+                self.tagging = false;
+            }
             return;
         }
         match state {
             ElementState::Pressed => {
-                // U19: Java `selectionHandler.setActive(true)` — драг
-                // начинается на любом видимом тайле, а не только taggable.
                 self.tagging = true;
                 self.tag_drag.press(point);
             }
             ElementState::Released => {
                 self.tagging = false;
                 let Some(start) = self.tag_drag.start() else { return };
-                let target = InteractionTarget::drag(start, point);
-                if let Some(order) = release_drag_selection(
-                    &mut self.tag_drag, world, &self.pending_tagged, point, LOCAL_PLAYER,
-                ) {
-                    self.apply_interaction_on_release(target, order);
+                let order = self.tag_drag.release(
+                    point, LOCAL_PLAYER,
+                    |origin| map_point(map, origin).and_then(|(x, y)| map.tile(x, y))
+                        .is_some_and(|tile| tile.is_selected(LOCAL_PLAYER)),
+                    |origin| self.pending_tagged.is_pending_tagged(origin, |p| map.is_visible_at(p)),
+                );
+                if let Some(order) = order {
+                    self.apply_interaction_on_release(start, point, order);
                 }
             }
         }
     }
 
-    /// Цвет рамки (`SelectionColor::from_valid`): BLUE — действие возможно,
-    /// RED — нет. Порт `InteractionSelectionHandler.getColorIndicator`:
-    /// предмет в руке при `Type.NONE` проверяется по сбросу, остальные
-    /// режимы — по `interaction_modes`.
+    /// BLUE/RED uses the exact pointed tile, item and hand serial. While an
+    /// asynchronous reply for a changed pointer is pending, avoid using the
+    /// previous target's result.
     fn selection_color(&self, point: Option<TileIndex>) -> SelectionColor {
-        if matches!(self.interaction_kind, InteractionKind::None)
-            && self.hand_top().is_some()
-        {
-            let target_ok = point.is_some_and(|point| self.drop_target_valid(point));
-            return SelectionColor::from_valid(target_ok);
-        }
-        let target = match (point, self.tag_drag.start()) {
-            (Some(end), Some(start)) => InteractionTarget::drag(start, end),
-            (Some(point), None) => InteractionTarget::Point(point),
-            _ => return SelectionColor::from_valid(false),
-        };
-        let Some(world) = self.world.as_ref() else {
-            return SelectionColor::from_valid(false);
-        };
-        if self.interaction_kind == InteractionKind::Room && room_drag_tags(world, target) {
+        let Some(point) = point else { return SelectionColor::Red; };
+        let Some(snapshot) = self.snapshot.as_deref() else { return SelectionColor::Red; };
+        let origin = self.tag_drag.start().unwrap_or(point);
+        if self.interaction_kind == InteractionKind::Room && snapshot.map.is_taggable(&self.kwd, origin) {
             return SelectionColor::Blue;
         }
-        let modes = InteractionModes::with_state(InteractionState::new(
-            self.interaction_kind,
-            self.interaction_item,
-        ));
-        let feedback = modes.validate(world, &self.kwd, LOCAL_PLAYER, target);
-        feedback.selection_color()
-    }
-
-    /// Java getDropColor: evaluate the actual top item, not only the terrain.
-    fn drop_target_valid(&self, point: TileIndex) -> bool {
-        let Some(world) = self.world.as_ref() else {
-            return false;
-        };
-        let Some((x, y)) = map_point(world, point) else {
-            return false;
-        };
-        match self.hand_top() {
-            Some(HandItem::Creature(id)) => world.hand_creature_drop_valid(*id, (x, y), LOCAL_PLAYER),
-            Some(HandItem::Object(object)) => world.hand_object_drop_valid(object, (x, y), LOCAL_PLAYER),
-            None => false,
+        let feedback = self.input_feedback().filter(|feedback| feedback.probe.end == point);
+        if matches!(self.interaction_kind, InteractionKind::None) {
+            return SelectionColor::from_valid(self.hand_top().is_none()
+                || feedback.is_some_and(|info| info.drop_valid));
         }
+        SelectionColor::from_valid(feedback.is_some_and(|info| info.placement_valid))
     }
 
     fn tag_outline(&self) -> Option<TileRect> {
         let point = self.pointed_tile()?;
-        let world = self.world.as_ref()?;
-        map_point(world, point)?;
-        let single_tile = world.is_taggable(&self.kwd, point)
+        let map = &self.snapshot.as_deref()?.map;
+        map_point(map, point)?;
+        let single_tile = map.is_taggable(&self.kwd, point)
             || matches!(self.interaction_kind,
                 InteractionKind::Room | InteractionKind::Sell
                 | InteractionKind::Door | InteractionKind::Trap);
-        self.tag_drag.outline(point)
-            .or_else(|| single_tile.then(|| TileRect::between(point, point)))
+        self.tag_drag.outline(point).or_else(|| single_tile.then(|| TileRect::between(point, point)))
     }
 
     /// Порт `PlayerCameraState.updateEdgeScroll`: курсор у края окна
@@ -10286,93 +10044,51 @@ impl App {
 
     /// Spawn a world effect only if its tile is visible; return its instance
     /// ID to apply the event yaw.
-    fn spawn_visible_effect_id(&mut self, effect_id: u16, position: [f32; 3]) -> Option<u64> {
-        let visible = match (
-            &self.world,
-            ok_game::movement::position_tile([position[0], position[2]]),
-        ) {
-            (Some(world), Some((x, y))) => world.is_visible(x, y),
-            _ => false,
-        };
-        if !visible {
-            return None;
-        }
-        let cube_gen = self
-            .effects
-            .catalog()
-            .effect(effect_id)
-            .is_some_and(|definition| definition.generation_type == 4);
-        let world = self.world.as_ref()?;
-        let id = self
-            .effects
-            .spawn_in(world, effect_id, position, NEUTRAL_PLAYER_ID, false)?;
-        if cube_gen {
-            self.effects.generate_throughout_lifetime(id);
-        }
-        Some(id)
-    }
-
     /// Порт `RoomActionEffects` через `PlayerMapViewState.newEvent`:
     /// постройка тайла комнаты играет эффект 81, продажа — цифры выручки.
     /// Как и Java, эффект не играет в тумане войны.
-    fn spawn_room_action_effects(&mut self, events: &[ok_game::world::GameEvent]) {
-        if events.is_empty() {
-            return;
-        }
-        let Some(world) = self.world.as_ref() else { return };
-        let mut spawns = Vec::new();
-        for event in events {
-            let Some(request) = crate::room_action_effects::resolve(event, &self.kwd) else {
-                continue;
-            };
-            let Some(position) = event.position else { continue };
-            let visible = match event.tile {
-                Some((x, y)) => world.is_visible(x, y),
-                None => ok_game::movement::position_tile([position[0], position[2]])
-                    .is_some_and(|(x, y)| world.is_visible(x, y)),
-            };
-            spawns.push((request, position, visible));
-        }
-        // `camera.getLeft().negate()`: мировой «вправо» камеры.
-        let camera_right = [
-            -self.camera.left[0],
-            -self.camera.left[1],
-            -self.camera.left[2],
-        ];
-        for (request, position, visible) in spawns {
-            crate::room_action_effects::spawn_request(
-                &mut self.effects,
-                &request,
-                position,
-                visible,
-                camera_right,
-            );
+    fn spawn_room_action_effects(&mut self, events: &[PresentedGameEvent]) {
+        let camera_right = self.camera.left.map(|value| -value);
+        for observation in events {
+            let event = &observation.event;
+            if let (Some(request), Some(position)) = (
+                crate::room_action_effects::resolve(event, &self.kwd), event.position,
+            ) {
+                crate::room_action_effects::spawn_request(
+                    &mut self.effects, &request, position,
+                    observation.visible == Some(true), camera_right,
+                );
+            }
         }
     }
 
     fn update_shot_trails(&mut self) {
-        let (Some(world), Some(definitions)) = (&self.world, &self.kwd.shots) else { return };
-        if world.shots().is_empty() && self.shot_trails.is_empty() {
+        let (Some(view), Some(definitions)) = (&self.snapshot, &self.kwd.shots) else { return };
+        if view.entities.flying_shots.is_empty() && self.shot_trails.is_empty() {
             return;
         }
         let mut seen = std::collections::HashSet::new();
         let mut placement = HashMap::new();
-        for shot in world.shots() {
+        for shot in &view.entities.flying_shots {
+            let Some(render_id)=shot.render_id else{continue};
             let Some(definition) = definitions.get(&shot.shot_id) else { continue };
             if definition.general_effect_id == 0 {
                 continue;
             }
-            seen.insert(shot.render_id);
-            let position = shot_draw_position(shot, self.shot_subtick);
-            if let std::collections::hash_map::Entry::Vacant(slot) = self.shot_trails.entry(shot.render_id) {
-                if let Some(id) = self.effects.spawn_shot_trail(
-                    world, definition.general_effect_id, position,
+            seen.insert(render_id);
+            let position = shot.position_at(self.shot_subtick);
+            let flags=ok_game::movement::position_tile([position[0],position[2]])
+                .and_then(|(x,y)|view.map.tile(x,y)).and_then(|tile|view.map.terrain(&self.kwd,tile))
+                .map_or(0,|terrain|terrain.flags);
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.shot_trails.entry(render_id) {
+                if let Some(id) = self.effects.spawn_shot_trail_on_flags(
+                    definition.general_effect_id, position, flags,
                 ) {
                     slot.insert(id);
                 }
             }
-            if let Some(&effect) = self.shot_trails.get(&shot.render_id) {
-                placement.insert(effect, (position, shot_visible(world, shot.position)));
+            if let Some(&effect) = self.shot_trails.get(&render_id) {
+                placement.insert(effect, (position, shot.visible));
             }
         }
         let mut removed = std::collections::HashSet::new();
@@ -10386,20 +10102,105 @@ impl App {
         self.effects.sync_attachments(&placement, &removed);
     }
 
-    /// Порт `showGeneratedEffect` для эффектов такта логики
-    /// (`OnFireSystem`, `SpecialIdleEffectSystem`): очередь мира
-    /// забирается после `advance_to`, туман войны проверяет
-    /// `spawn_visible_effect`.
-    fn spawn_generated_effects(&mut self) {
-        let generated = match &mut self.world {
-            Some(world) => world.take_generated_effects(),
-            None => return,
-        };
-        for effect in generated {
-            // `showGeneratedEffect`: эффект поворачивается на `yaw` события.
-            if let Some(id) = self.spawn_visible_effect_id(effect.effect_id, effect.position) {
-                self.effects.set_instance_yaw(id, effect.yaw);
+    fn present_phase(&mut self,batch:EventBatch) {
+        for ((player,feedback),flags) in batch.hand.into_iter().zip(batch.slap_flags) {
+            if player!=LOCAL_PLAYER {continue}
+            match feedback {
+                HandFeedback::Picked=>{self.tagging=false;self.static_scene.invalidate();self.scene=None;},
+                HandFeedback::UpdatedWorld|HandFeedback::Dropped{gold:false}=>{
+                    self.static_scene.invalidate();self.scene=None;
+                },
+                HandFeedback::Dropped{gold:true}=>{self.reaction=Some((CursorKind::DropGold,Instant::now()));
+                    self.static_scene.invalidate();self.scene=None;},
+                HandFeedback::Slapped{effect}=>{self.reaction=Some((CursorKind::Slap,Instant::now()));
+                    if let Some((id,p,owner))=effect {self.effects.spawn_on_terrain_flags(id,p,i16::from(owner),false,flags);}
+                }
             }
+        }
+        for e in crate::map_tile_effects::from_changes(&self.kwd,&batch.map_changes) {
+            self.effects.spawn(e.effect_id,[f32::from(e.x),FLOOR_HEIGHT,f32::from(e.y)],i16::from(e.owner_id),false);
+        }
+        for reply in batch.console {self.apply_console_outcome(reply);}
+        self.apply_trigger_events(batch.trigger,&batch.trigger_facts,batch.pending_transition);
+        spawn_generated_effects(&mut self.effects,&batch.presentation.effects);
+        self.game_sounds.present(&batch.presentation,&self.kwd,self.audio.as_ref());
+        let frame_events=&batch.presentation.gameplay[..];
+        // Map event speech and scripted speech share a single FIFO. The message
+        // and cinematic caption are published by the successful-start callback.
+        if let Some(audio) = self.audio.as_ref() {
+            let enabled = self.menu_settings.voice_enabled;
+            for id in self.game_sounds.drain_mentor_speeches() {
+                let line = Narration::Mentor(id);
+                let exists = enabled && audio.category(ok_audio::archive::SPEECH_MENTOR).is_some();
+                self.narration.enqueue(line, enabled, exists);
+            }
+        }
+        self.spawn_room_action_effects(frame_events);
+        // `DiscoViewState`: музыка дискотек Казино и приглушение музыки
+        // уровня по близости к ним.
+        for observation in frame_events {
+            let event = &observation.event;
+            if event.event_type == ok_game::world::GameEventType::SpecialActivated
+                && event.subject_id == i32::from(ok_game::world::SPECIAL_LOCATE_HIDDEN_LAND)
+            {
+                if let Some(path) = std::env::var_os("OPENKEEPER_SECRET") {
+                    if let Err(error) = std::fs::write(path, b"discovered") {
+                        log::error!("Locate Hidden Land: {error}");
+                    }
+                }
+            }
+            self.disco_view
+                .handle_event(&self.kwd, self.audio.as_ref(), event);
+            // `PlayerMapViewState.onCasinoEvent`: эффекты джекпота (91) и
+            // фейерверка (320) на позиции события (джекпот на полу,
+            // фейерверк на высоте тайла).
+            // `PortalEffectState`: подготовка Портала играет третий эффект
+            // комнаты (index 2) на позиции события, если комнату ещё не
+            // разрушили и id совпадает.
+            if event.event_type == ok_game::world::GameEventType::PortalPreparing {
+                // `roomId` события сверяется с id живой (не разрушенной) комнаты.
+                let effect = observation.live_portal.then_some(event.subject_id)
+                    .and_then(|id| u8::try_from(id).ok())
+                    .and_then(|id| self.kwd.rooms.as_ref()?.get(&id))
+                    .and_then(|definition| definition.effects.get(2).copied())
+                    .filter(|effect| *effect != 0);
+                if let (Some(effect), Some(position)) = (effect, event.position) {
+                    if let Some(id) = self.effects.spawn_on_terrain_flags(
+                        effect, position, 0, false, observation.effect_terrain_flags,
+                    ) {
+                        self.effects.generate_throughout_lifetime(id);
+                    }
+                }
+                continue;
+            }
+            let (effect, height) = match event.event_type {
+                ok_game::world::GameEventType::CasinoJackpot => (91, FLOOR_HEIGHT),
+                ok_game::world::GameEventType::CasinoFireworks => (320, 1.0),
+                _ => continue,
+            };
+            if let Some(position) = event.position {
+                // The casino instant effect is placed even in fog.
+                self.effects.spawn_on_terrain_flags(
+                    effect, [position[0], height, position[2]], 0, false, observation.effect_terrain_flags,
+                );
+            }
+        }
+        let second=batch.presentation.game_time.floor();
+        if second!=self.last_trough_splash.floor() || self.last_trough_splash.is_infinite() {
+            for trough in frame_events.iter().filter_map(|e|e.torture_trough) {
+                let [x,z]=trough.position;
+                self.effects.spawn_on_terrain_flags(if trough.coals{274}else{279},[x,FLOOR_HEIGHT,z],0,false,trough.terrain_flags);
+                self.last_trough_splash=second;
+            }
+        }
+    }
+
+    fn play_frame_steps(&mut self,visuals:&ok_game::scene_entities::CreatureVisuals) {
+        let (Some(audio),Some(meshes))=(&self.audio,self.meshes.as_mut()) else{return};
+        for row in &visuals.rows {
+            let Some(step)=self.creature_views.footstep_from(row,&self.kwd,meshes.get_mut()) else{continue};
+            let Some(category)=self.kwd.creatures.as_ref().and_then(|c|c.get(&row.creature_id)).map(|c|&c.sound_category) else{continue};
+            if let Some((x,y))=row.visible_tile.filter(|_| !category.is_empty()) { audio.play_footstep(category,step,row.in_water,Some(ok_audio::Position::new(f32::from(x),f32::from(y)))); }
         }
     }
 
@@ -10417,6 +10218,16 @@ impl App {
         // анимационные системы стоят, рендер продолжает выводить меню.
         let paused = self.hud_state.options_visible || self.end_game.is_some();
         // R26: симуляция эффектов (тик 20 Гц внутри).
+        let Some(session)=&mut self.session else {return};
+        session.set_paused(paused);
+        let received=match session.poll() {
+            Ok(frame)=>frame,
+            Err(state)=>{self.fail_startup(event_loop,format!("Симуляция уровня остановилась: {state:?}"));return;}
+        };
+        let view=received.view;
+        self.snapshot=Some(Arc::clone(&view));
+        self.creature_visuals=Arc::clone(&view.visuals);
+        self.heart_visibility=view.heart;
         if let Some(meshes) = self.meshes.as_mut() {
             self.effects.update_with_mesh_clips(dt, |name| meshes.get_mut().effect_clip_frames(name));
         } else {
@@ -10466,232 +10277,41 @@ impl App {
         }
 
         Stamp::mark(&mut stamp, FramePhase::Events);
-        let mut logic_advanced = false;
-        let mut first_result_time = None;
-        let waiting_for_result = self.result_publication.outcome.is_none();
-        let mut tiles_changed = false;
-        let mut dirty_tiles: Vec<(u16, u16)> = Vec::new();
-        if let (Some(world), Some(simulation)) = (&mut self.world, &mut self.simulation) {
-            // До следующего пакета тактов снимаем ожидание завершённого,
-            // пропущенного или вытесненного пути. Обычный zoom не блокирует GUI.
-            if !matches!(self.trigger_camera, Some(TriggerCameraAnim::Path { .. })
-                | Some(TriggerCameraAnim::Pan { transition: true, .. })) {
-                simulation.transition_end();
-            }
-            simulation.set_paused(paused, elapsed);
-            let views = &mut self.creature_views;
-            simulation.advance_frame(world, &self.kwd, elapsed, |_, world| {
+        let mut logic_advanced=false;
+        let mut tiles_changed=false;
+        self.game_sounds.begin_frame(self.audio.as_ref());
+        for batch in received.events {
+            if let Some(visuals)=&batch.visuals {
                 Stamp::tick(&mut stamp);
-                logic_advanced = true;
-                if waiting_for_result && first_result_time.is_none()
-                    && world.game_result(LOCAL_PLAYER) != GameResult::None
-                {
-                    first_result_time = Some(world.game_time());
-                }
-                views.observe(world, &self.kwd);
-            });
-            self.heart_visibility = simulation.heart_construction_view();
-            if !paused {
-                views.advance(world, &self.kwd, dt);
-                self.shot_subtick = if logic_advanced { 0.0 } else {
-                    (self.shot_subtick + dt * f32::from(world.logic_ticks_per_second())).min(1.0)
-                };
+                logic_advanced=true;
+                self.creature_views.observe_from(visuals,&self.kwd);
             }
-            for (player, feedback) in simulation.take_hand_feedback() {
-                if player != LOCAL_PLAYER { continue; }
-                match feedback {
-                    HandFeedback::Picked => {
-                        self.tagging = false;
-                        self.static_scene.invalidate();
-                        self.scene = None;
-                    }
-                    HandFeedback::UpdatedWorld | HandFeedback::Dropped { gold: false } => {
-                        self.static_scene.invalidate();
-                        self.scene = None;
-                    }
-                    HandFeedback::Dropped { gold: true } => {
-                        self.reaction = Some((CursorKind::DropGold, Instant::now()));
-                        self.static_scene.invalidate();
-                        self.scene = None;
-                    }
-                    HandFeedback::Slapped { effect } => {
-                        self.reaction = Some((CursorKind::Slap, Instant::now()));
-                        if let Some((effect, position, owner)) = effect {
-                            self.effects.spawn_in(world, effect, position, i16::from(owner), false);
-                        }
-                    }
-                }
-            }
-            Stamp::mark(&mut stamp, FramePhase::Sim);
-            if !paused {
-                // `CreatureViewControl.playFootsteps`: шаг на отметке анимации
-                // ходьбы/бега, общий бюджет в `AudioEngine::play_footstep`.
-                if let Some(audio) = &self.audio {
-                    self.activity_sound.update(dt, views, world, &self.kwd, audio);
-                    if let Some(meshes) = self.meshes.as_mut().map(std::cell::RefCell::get_mut) {
-                        for (id, creature) in world.creatures() {
-                            let tile = crate::creature_view::visible_footstep_tile(
-                                creature.pose.position, |x, y| world.is_visible(x, y),
-                            );
-                            let step = views.footstep(id, creature, &self.kwd, tile.is_some(), meshes);
-                            let (Some(step), Some((x, y))) = (step, tile) else { continue };
-                            let Some(definition) = self.kwd.creatures.as_ref()
-                                .and_then(|definitions| definitions.get(&creature.creature_id))
-                                .filter(|definition| !definition.sound_category.is_empty())
-                            else { continue };
-                            audio.play_footstep(
-                                &definition.sound_category, step, world.is_water(&self.kwd, x, y),
-                                Some(ok_audio::Position::new(f32::from(x), f32::from(y))),
-                            );
-                        }
-                    }
-                }
-            }
-            dirty_tiles = world.drain_dirty_tiles();
-            tiles_changed = !dirty_tiles.is_empty();
+            tiles_changed |= !batch.dirty_tiles.is_empty();
+            self.present_phase(batch);
         }
 
-        // `MapTileEffectTracker.update`: одноразовые эффекты переходов
-        // тайлов (постройка, разрушение, захват комнаты).
-        if let (Some(tracker), Some(world)) = (self.tile_effects.as_mut(), self.world.as_ref()) {
-            let effects = tracker.update(world, &self.kwd, &dirty_tiles);
-            for effect in effects {
-                self.effects.spawn(
-                    effect.effect_id,
-                    [f32::from(effect.x), FLOOR_HEIGHT, f32::from(effect.y)],
-                    i16::from(effect.owner_id),
-                    false,
-                );
-            }
+        // A superseded cinematic ACK cannot finish a newer script transition.
+        if self.transition_seen.is_some() && !matches!(self.trigger_camera,
+            Some(TriggerCameraAnim::Path{..})|Some(TriggerCameraAnim::Pan{transition:true,..})) {
+            self.queue_world_input(PlayerWorldAction::TransitionFinished);
         }
-
-        // Триггерные события этого кадра (`PlayerService` у Java):
-        // камера, мигание кнопок, widescreen, объектив на существе.
-        self.drain_trigger_events();
-        // `SystemMessageState.update`: срок жизни иконок сообщений.
-        self.expire_system_messages();
-
-        // Эффекты, порождённые тактом логики выше (`emitEffect`):
-        // пламя `OnFire` и искры спецпредметов, с проверкой тумана.
-        self.spawn_generated_effects();
-        self.update_shot_trails();
-
-        // Порт `GameEventSoundPlayer`: события этого такта (после
-        // `advance_to`) и разница состояний дверей. Без звукового движка
-        // очередь всё равно вычерпывается. Те же события уходят
-        // подписчикам эффектов (`PlayerMapViewState.newEvent`).
-        let mut frame_events = Vec::new();
-        if let Some(world) = self.world.as_mut() {
-            self.game_sounds
-                .update(world, &self.kwd, self.audio.as_ref(), &mut frame_events);
-        }
-        // Map event speech and scripted speech share a single FIFO. The message
-        // and cinematic caption are published by the successful-start callback.
-        if let Some(audio) = self.audio.as_ref() {
-            let enabled = self.menu_settings.voice_enabled;
-            for id in self.game_sounds.drain_mentor_speeches() {
-                let line = Narration::Mentor(id);
-                let exists = enabled && audio.category(ok_audio::archive::SPEECH_MENTOR).is_some();
-                self.narration.enqueue(line, enabled, exists);
-            }
-        }
+        self.game_sounds.observe_doors(&view.presentation_doors,&self.kwd,self.audio.as_ref());
         if !paused {
+            self.creature_views.advance_from(&view.visuals,&self.kwd,dt);
+            self.shot_subtick=if logic_advanced {0.0} else {(self.shot_subtick+dt*f32::from(view.entities.logic_hz)).min(1.0)};
+            if let Some(audio)=&self.audio {
+                self.activity_sound.update_from(dt,&self.creature_views,&view.visuals,&view.map.rooms,&self.kwd,audio);
+            }
+            self.play_frame_steps(&view.visuals);
             self.update_narration();
         }
-        self.spawn_room_action_effects(&frame_events);
-        if let Some(meshes) = self.meshes.as_mut() {
+        Stamp::mark(&mut stamp,FramePhase::Sim);
+        self.expire_system_messages();
+        self.update_shot_trails();
+        if let Some(meshes)=self.meshes.as_mut() {
             self.effects.prepare_mesh_collections(|name| meshes.get_mut().collection_parts(name));
         }
-        // `DiscoViewState`: музыка дискотек Казино и приглушение музыки
-        // уровня по близости к ним.
-        for event in &frame_events {
-            if event.event_type == ok_game::world::GameEventType::SpecialActivated
-                && event.subject_id == i32::from(ok_game::world::SPECIAL_LOCATE_HIDDEN_LAND)
-            {
-                if let Some(path) = std::env::var_os("OPENKEEPER_SECRET") {
-                    if let Err(error) = std::fs::write(path, b"discovered") {
-                        log::error!("Locate Hidden Land: {error}");
-                    }
-                }
-            }
-            self.disco_view
-                .handle_event(&self.kwd, self.audio.as_ref(), event);
-            // `PlayerMapViewState.onCasinoEvent`: эффекты джекпота (91) и
-            // фейерверка (320) на позиции события (джекпот на полу,
-            // фейерверк на высоте тайла).
-            // `PortalEffectState`: подготовка Портала играет третий эффект
-            // комнаты (index 2) на позиции события, если комнату ещё не
-            // разрушили и id совпадает.
-            if event.event_type == ok_game::world::GameEventType::PortalPreparing {
-                // `roomId` события сверяется с id живой (не разрушенной) комнаты.
-                let room_id = event.subject_id;
-                let effect = self
-                    .world
-                    .as_ref()
-                    .and_then(|world| {
-                        world.rooms.iter().find(|room| {
-                            !room.destroyed && i32::from(room.room_id) == room_id
-                        })
-                    })
-                    .and_then(|room| {
-                        self.kwd
-                            .rooms
-                            .as_ref()
-                            .and_then(|rooms| rooms.get(&room.room_id))
-                    })
-                    .and_then(|definition| definition.effects.get(2).copied())
-                    .filter(|effect| *effect != 0);
-                if let (Some(effect), Some(position)) = (effect, event.position) {
-                    if let Some(world) = self.world.as_ref() {
-                        if let Some(id) = self.effects.spawn_in(world, effect, position, 0, false) {
-                            self.effects.generate_throughout_lifetime(id);
-                        }
-                    }
-                }
-                continue;
-            }
-            let (effect, height) = match event.event_type {
-                ok_game::world::GameEventType::CasinoJackpot => (91, FLOOR_HEIGHT),
-                ok_game::world::GameEventType::CasinoFireworks => (320, 1.0),
-                _ => continue,
-            };
-            if let (Some(position), Some(world)) = (event.position, self.world.as_ref()) {
-                // `effectManager.load(worldNode, ...)` без проверки тумана:
-                // эффект ставится в мир как есть.
-                self.effects
-                    .spawn_in(world, effect, [position[0], height, position[2]], 0, false);
-            }
-        }
-        // `splashTrough`: раз в секунду, пока жертва на колесе висит вверх
-        // ногами, подставка под ней брызгает эффектом углей/воды
-        // (`TORTURE_COALS_EFFECT_ID` / `TORTURE_WATER_EFFECT_ID`). Секунда
-        // общая на все колёса (`TortureWheelSpinControl` на каждом делят
-        // игровой таймер), событие приходит каждый такт.
-        if let Some(world) = self.world.as_ref() {
-            let second = world.game_time().floor();
-            if second != self.last_trough_splash.floor() || self.last_trough_splash.is_infinite() {
-                let splashes: Vec<(u16, [f32; 3])> = frame_events
-                    .iter()
-                    .filter(|event| {
-                        event.event_type == ok_game::world::GameEventType::TortureWheel
-                    })
-                    .filter_map(|event| {
-                        let (coals, trough) = crate::game_sound::torture_trough(world, event)?;
-                        Some((
-                            if coals { 274 } else { 279 },
-                            [trough.x, FLOOR_HEIGHT, trough.y],
-                        ))
-                    })
-                    .collect();
-                if !splashes.is_empty() {
-                    self.last_trough_splash = second;
-                    for (effect, position) in splashes {
-                        self.effects
-                            .spawn_in(world, effect, position, 0, false);
-                    }
-                }
-            }
-        }
+        self.refresh_input_preview();
         // `SoundEngine.getListener`: тайл камеры (точка взгляда на полу,
         // если камера смотрит вниз), округление `WorldUtils.vectorToPoint`.
         let listener_point = if self.camera.dir[1] < -0.01 {
@@ -10702,7 +10322,7 @@ impl App {
         };
         let listener = ok_game::movement::position_tile(listener_point)
             .map(|(x, y)| (i32::from(x), i32::from(y)));
-        if let (Some(world), Some(audio)) = (self.world.as_ref(), self.audio.as_ref()) {
+        if let (Some(world), Some(audio)) = (self.snapshot.as_ref().map(|v|v.map.as_ref()), self.audio.as_ref()) {
             let explored = |x: i32, y: i32| match (u16::try_from(x), u16::try_from(y)) {
                 (Ok(x), Ok(y)) => world.is_explored(x, y),
                 _ => false,
@@ -10729,15 +10349,12 @@ impl App {
         // Порт `GameController.endGame`: раз в кадр проверяем итог игры.
         // Результат сохраняется независимо от того, оставлен ли открыт
         // экран итога: Esc/левый Ctrl возвращают управление на карте.
-        let game_result = self
-            .world
-            .as_ref()
-            .map(|world| (world.game_result(LOCAL_PLAYER),
-                first_result_time.unwrap_or_else(|| world.game_time())));
+        let game_result=view.first_result.or(Some((view.result,view.game_time)));
         if let Some((result, game_time)) = game_result {
             if matches!(result, GameResult::Won | GameResult::Lost) && self.result_publication.outcome.is_none() {
                 self.result_publication.observe(result, game_time);
                 self.end_game = Some(result);
+                if let Some(session)=&self.session { session.set_paused(true); }
             }
             if self.result_publication.outcome.is_some() && now >= self.next_result_retry {
                 self.next_result_retry = now + std::time::Duration::from_secs(1);
@@ -10878,9 +10495,9 @@ impl App {
         let hand_position = hand_position.map(|[x, y]| [x as f32, y as f32]);
         self.update_held_creature_voice();
         let hand_overlay = self.held_item_overlay(hand_position);
-        let hand_icons = hand_position.zip(self.world.as_ref()).map_or_else(Vec::new, |(cursor, world)| {
+        let hand_icons = hand_position.map_or_else(Vec::new, |cursor| {
             hand_view::queue_icon_commands(cursor, self.hand_entries().iter().map(|entry| {
-                entry.item.queue_icon(world, &self.kwd)
+                entry.item.queue_icon(&self.creature_visuals, &self.kwd)
             }))
         });
         // R25: живая миникарта (`MinimapPanelState`): пересборка по throttle
@@ -10977,20 +10594,21 @@ impl App {
     }
 
     fn update_held_creature_voice(&mut self) {
-        let entries = self.simulation.as_ref().map_or(&[][..], |sim| sim.hand_entries(LOCAL_PLAYER));
-        self.hand_voice_deadlines.retain(|id, _| entries.iter().any(|entry| {
+        let mut deadlines = std::mem::take(&mut self.hand_voice_deadlines);
+        deadlines.retain(|id, _| self.hand_entries().iter().any(|entry| {
             matches!(&entry.item, HandItem::Creature(held) if held == id)
         }));
+        self.hand_voice_deadlines = deadlines;
         // KeeperHandState updates logical controls even while its viewport
         // is hidden (e.g. when hovering over the HUD).
-        let Some(HandItem::Creature(id)) = entries.first().map(|entry| &entry.item) else { return };
-        let Some(creature) = self.world.as_ref().and_then(|world| world.creature(*id)) else { return };
+        let Some(&HandItem::Creature(id)) = self.hand_top() else { return };
+        let Some(creature) = self.creature_visuals.get(id).filter(|c| c.animation.hand_carried) else { return };
         let Some(definition) = self.kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id)) else { return };
         if definition.animation(ok_assets::kwd::creatures::animation_type::IN_HAND).is_none() {
             return;
         }
         let now = Instant::now();
-        let deadline = self.hand_voice_deadlines.entry(*id).or_insert(now);
+        let deadline = self.hand_voice_deadlines.entry(id).or_insert(now);
         if now >= *deadline {
             *deadline = now + std::time::Duration::from_secs(8);
             if let Some(audio) = &self.audio {
@@ -11016,10 +10634,10 @@ impl App {
         let cursor = cursor?;
         let (resource, repeat, unique) = match key {
             HeldClip::Creature(id) => {
-                let world = self.world.as_ref()?;
-                let model = HandViewModel::from_world(world, &self.kwd, id, cursor, LOCAL_PLAYER, 0)?;
+                let creature = self.creature_visuals.get(id)?;
+                let model = HandViewModel::from_visual(creature, &self.kwd, cursor, LOCAL_PLAYER, 0)?;
                 if model.model.name.is_empty() || matches!(model.model.data, ArtResourceData::None) { return None; }
-                let def = self.kwd.creatures.as_ref()?.get(&world.creature(id)?.creature_id)?;
+                let def = self.kwd.creatures.as_ref()?.get(&creature.creature_id)?;
                 (model.model, model.repeat, def.has_flag(creature_flag::IS_UNIQUE))
             }
             HeldClip::Object {kind, ..} => {
@@ -11129,7 +10747,7 @@ fn resolve_torture_hover(
         .or(hit)
 }
 
-fn map_point(world: &ok_game::World, (x, y): TileIndex) -> Option<(u16, u16)> {
+fn map_point(world: &MapSceneSnapshot, (x, y): TileIndex) -> Option<(u16, u16)> {
     let (x, y) = (u16::try_from(x).ok()?, u16::try_from(y).ok()?);
     (x < world.width && y < world.height).then_some((x, y))
 }
@@ -11188,22 +10806,6 @@ fn point_ray_at_height(
         height,
         origin[2] + direction[2] * t,
     ])
-}
-
-/// Тайл наведённой сущности (для приоритета жертвы пыток).
-fn hover_target_tile(world: &ok_game::World, target: HoverTarget) -> Option<TileIndex> {
-    let point = match target {
-        HoverTarget::Creature(id) => world
-            .creature(id)
-            .and_then(|creature| ok_game::movement::position_tile(creature.pose.position)),
-        HoverTarget::Object(id) => world.object(id).and_then(|object| {
-            ok_game::movement::position_tile([object.position[0], object.position[2]])
-        }),
-        HoverTarget::StoredGold { tile, .. } => Some(tile),
-        HoverTarget::Door(id) => world.door(id).map(|door| door.point),
-        HoverTarget::Trap(index) => world.traps().get(index).and_then(|trap| trap.point),
-    }?;
-    Some((i32::from(point.0), i32::from(point.1)))
 }
 
 #[derive(Clone, Copy)]
@@ -11411,9 +11013,12 @@ pub fn run(
         shot_taken: false,
         last_frame: Instant::now(),
         profile: std::env::var_os("OK_PROFILE").is_some().then(FrameProfile::new),
-        world: None,
-        simulation: None,
+        session:None,
+        snapshot:None,
+        transition_seen:None,
         creature_views: CreatureViews::default(),
+        creature_visuals:Arc::new(CreatureVisuals::default()),
+
         ambient: AmbientGrid::default(),
         static_lights: LightField::default(),
         baked_lights: LightField::default(),
@@ -11450,6 +11055,7 @@ pub fn run(
         possession_view: None,
         possession_target: None,
         possession_action: PossessionAction::default(),
+        last_possession_input: None,
         possession_flight: None,
         possession_mouse_captured: false,
         possession_keys: [
@@ -11465,6 +11071,7 @@ pub fn run(
         narration: NarrationQueue::default(),
         objectives: Vec::new(),
         main_texts: MainTexts::new(HashMap::new()),
+        current_input_probe: None,
         hovered_hint: false,
         disco_view: DiscoView::new(),
         light_state: LightState::default(),
@@ -11482,7 +11089,7 @@ pub fn run(
         last_trough_splash: f64::NEG_INFINITY,
         hint_target: None,
         hint_elapsed: 0.0,
-        tile_effects: None,
+
         debug: std::env::var_os("OK_DEBUG").is_some(),
         console: ok_game::cheat_console::ConsoleState::default(),
         cheat_typing: ok_game::cheat_console::CheatTyping::default(),
@@ -11501,6 +11108,24 @@ pub fn run(
         return Ok(code);
     }
     event_result.map(|()| 0).map_err(|error| format!("Ошибка игрового окна: {error}"))
+}
+
+/// `showGeneratedEffect`: fog, terrain interaction and yaw belong to the
+/// observed event, not an independently updated scene.
+fn spawn_generated_effects(effects: &mut EffectSystem, batch: &[PresentedEffect]) {
+    for cue in batch.iter().filter(|cue| cue.visible) {
+        let effect = cue.event;
+        let cube = effects.catalog().effect(effect.effect_id)
+            .is_some_and(|definition| definition.generation_type == 4);
+        if let Some(id) = effects.spawn_on_terrain_flags(
+            effect.effect_id, effect.position, NEUTRAL_PLAYER_ID, false, cue.terrain_flags,
+        ) {
+            if cube {
+                effects.generate_throughout_lifetime(id);
+            }
+            effects.set_instance_yaw(id, effect.yaw);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -11619,18 +11244,18 @@ mod tests {
         let mut world = ok_game::World::new(&kwd, &[LOCAL_PLAYER]).unwrap();
         let id = world.creatures().next().unwrap().0;
         let mut state = LightState::default();
-        let lit = collect_entity_lights(&world, &kwd, &mut state, false);
+        let lit = collect_entity_lights(&MapSceneSnapshot::new(&world,&kwd,LOCAL_PLAYER), &SceneEntities::capture(&world,LOCAL_PLAYER), &kwd, &mut state, false);
         assert_eq!(lit.len(), 1);
         assert!(world.set_possessed_movement(id, [0.0; 2], 0.0, 0.0));
         world.keeper_mut(LOCAL_PLAYER).unwrap().set_possession(true);
-        let hidden = collect_entity_lights(&world, &kwd, &mut state, false);
+        let hidden = collect_entity_lights(&MapSceneSnapshot::new(&world,&kwd,LOCAL_PLAYER), &SceneEntities::capture(&world,LOCAL_PLAYER), &kwd, &mut state, false);
         assert_eq!(hidden.len(), 1);
         assert_ne!(lit[0].color, hidden[0].color);
         assert!(hidden[0].color[1] > hidden[0].color[0]);
         assert_eq!(hidden[0].radius, thing_light_radius(&light, false));
         assert!(world.clear_possessed_movement(id));
         world.keeper_mut(LOCAL_PLAYER).unwrap().set_possession(false);
-        let restored = collect_entity_lights(&world, &kwd, &mut state, false);
+        let restored = collect_entity_lights(&MapSceneSnapshot::new(&world,&kwd,LOCAL_PLAYER), &SceneEntities::capture(&world,LOCAL_PLAYER), &kwd, &mut state, false);
         assert_eq!(restored[0].color, lit[0].color);
         assert_eq!(restored[0].radius, lit[0].radius);
     }
@@ -11965,18 +11590,20 @@ mod tests {
             ..GameObject::default()
         };
         let mut world = ok_game::World::new(&kwd, &[LOCAL_PLAYER]).unwrap();
-        assert_eq!(stored_gold_visuals(&world, &definition).count(), 0);
+        assert_eq!(stored_gold_visuals(&MapSceneSnapshot::new(&world, &kwd, LOCAL_PLAYER), &definition).count(), 0);
         assert_eq!(world.add_gold(&kwd, LOCAL_PLAYER, Some((1, 1)), 99), 0);
         assert_eq!(world.add_gold(&kwd, LOCAL_PLAYER, Some((7, 3)), 300), 0);
 
-        let visuals: Vec<_> = stored_gold_visuals(&world, &definition).collect();
+        let map = MapSceneSnapshot::new(&world, &kwd, LOCAL_PLAYER);
+        let visuals: Vec<_> = stored_gold_visuals(&map, &definition).collect();
         assert_eq!(visuals.len(), 2);
         let heart = visuals.iter().find(|pile| pile.position == [1.0, FLOOR_HEIGHT, 1.0]).unwrap();
         let treasury = visuals.iter().find(|pile| pile.position == [7.0, FLOOR_HEIGHT, 3.0]).unwrap();
         assert_eq!((heart.resource.name.as_str(), treasury.resource.name.as_str()), ("small", "small"));
         let yaw = heart.rotation;
         let heart_mesh = |world: &ok_game::World| {
-            let pile = stored_gold_visuals(world, &definition)
+            let map = MapSceneSnapshot::new(world, &kwd, LOCAL_PLAYER);
+            let pile = stored_gold_visuals(&map, &definition)
                 .find(|pile| pile.position == [1.0, FLOOR_HEIGHT, 1.0]).unwrap();
             assert_eq!(pile.rotation, yaw);
             pile.resource.name.clone()
@@ -11986,7 +11613,7 @@ mod tests {
         assert_eq!(world.add_gold(&kwd, LOCAL_PLAYER, Some((1, 1)), 100), 0);
         assert_eq!(heart_mesh(&world), "full");
         assert_eq!(world.substract_gold(500, LOCAL_PLAYER), 0);
-        assert_eq!(stored_gold_visuals(&world, &definition).count(), 0);
+        assert_eq!(stored_gold_visuals(&MapSceneSnapshot::new(&world, &kwd, LOCAL_PLAYER), &definition).count(), 0);
     }
 
     #[test]

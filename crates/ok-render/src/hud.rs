@@ -21,13 +21,12 @@
 //! (`World::keeper`, `World::creatures`, `World::pay_days`, ...); сам
 //! `ok-game` не меняется.
 
-use std::collections::BTreeMap;
 
 use ok_assets::kwd::catalog2::trap_flag;
-use ok_assets::kwd::creatures::{creature_flag, Creature};
+use ok_assets::kwd::creatures::Creature;
 use ok_assets::kwd::KwdFile;
-use ok_game::keeper::Keeper;
-use ok_game::world::{CreatureCondition, CreatureMood, WorldCreature, OBJECT_HEART_ID};
+use ok_game::world::{WorldCreature, OBJECT_HEART_ID};
+use ok_game::keeper_cards_snapshot::{KeeperCardsSnapshot,CardScope,CreatureCardCounts,ResearchCardFacts,spell_recharge as spell_recharge_from_world};
 use ok_game::World;
 
 /// Цвет 0xAARRGGBB — как `D3DCOLOR` и Java `int[] argb`.
@@ -193,6 +192,19 @@ impl CreatureUiState {
             Self::Happy => mood_state == 0,
             Self::Unhappy => mood_state == 1,
             Self::Angry => mood_state == 2,
+        }
+    }
+
+    pub fn matches_target(self, target: &ok_game::keeper_cards_snapshot::CreatureCardTarget) -> bool {
+        match self {
+            Self::Idle => target.idle,
+            Self::Busy => target.busy,
+            Self::Fight => target.fighting,
+            Self::Work => target.working,
+            Self::Defence => false,
+            Self::Happy => target.mood == 0,
+            Self::Unhappy => target.mood == 1,
+            Self::Angry => target.mood == 2,
         }
     }
 
@@ -1433,6 +1445,24 @@ impl HudValues {
         })
     }
 
+    pub fn panel_from_snapshot(panel: &ok_game::keeper_cards_snapshot::HudPanelSnapshot) -> Self {
+        Self {
+            gold: panel.gold,
+            mana: panel.mana,
+            mana_gain: panel.mana_gain,
+            mana_loose: panel.mana_loose,
+            heart_health_percent: panel.heart_health_percent,
+            pay_day_days: panel.pay_day_days,
+            pay_day_cost: panel.pay_day_cost,
+            pay_day_clock: panel.pay_day_clock.map(|(time_left, period)| PayDayClock {
+                time_left, period, cost: panel.pay_day_cost,
+            }),
+            battles: panel.battle_centers.len(),
+            call_to_arms_raised: panel.call_to_arms.is_some(),
+            ..Self::default()
+        }
+    }
+
     /// Только значения верхней панели для оригинального `GameHUD.xml`:
     /// золото, мана, сердце и день выплаты. Карточки существ и статистика
     /// не собираются — это дешёвый путь для каждого кадра.
@@ -1461,89 +1491,50 @@ impl HudValues {
 }
 
 impl HudCreatures {
-    /// Порт `CreatureCardManager`: бесы отдельно, остальные существа — по
-    /// типу карточки. Настроение (`happy/unhappy/angry`) считается по
-    /// `CreatureMood::state` с порогом вида, как `CreatureUIState.matches`;
-    /// остальные состояния — по `AiState`.
-    pub fn from_world(world: &World, kwd: &KwdFile, player_id: u8) -> Self {
-        let imp_id = kwd.imp_id;
-        let mut workers: Option<WorkerAmount> = None;
-        let mut cards: BTreeMap<i16, CreatureCard> = BTreeMap::new();
+    pub fn from_world(world: &World, kwd: &KwdFile, player: u8) -> Self {
+        let (workers, cards) = ok_game::keeper_cards_snapshot::creature_cards(world, kwd, player);
+        Self::from_counts(kwd, workers, &cards)
+    }
 
-        for (_, creature) in world.creatures() {
-            if creature.owner_id != player_id {
-                continue;
-            }
-            let card_id = card_type_id(kwd, creature.creature_id);
-            if Some(card_id) == imp_id {
-                if workers.is_none() {
-                    let definition = creature_definition(kwd, card_id);
-                    workers = Some(WorkerAmount {
-                        creature_id: card_id,
-                        name: definition.map(|def| def.name.clone()),
-                        portrait: definition
-                            .and_then(|def| def.portrait_resource.as_ref())
-                            .map(|resource| resource.name.clone()),
-                        ..WorkerAmount::default()
-                    });
-                }
-                let worker = workers.as_mut().expect("worker just created");
-                if !creature.hand_carried() && creature.condition != CreatureCondition::Dead {
-                    // `updateWorkerStatistics`: чужая логика — idle, затем
-                    // fight по AttackTarget, иначе busy.
-                    worker.total += 1;
-                    if creature.is_idle() {
-                        worker.idle += 1;
-                    } else if creature.attack_target().is_some() {
-                        worker.fight += 1;
-                    } else {
-                        worker.busy += 1;
-                    }
-                }
-                continue;
-            }
+    pub fn from_snapshot(kwd: &KwdFile, snapshot: &KeeperCardsSnapshot) -> Self {
+        Self::from_counts(kwd, snapshot.workers, &snapshot.creatures)
+    }
 
-            let card = cards.entry(card_id).or_insert_with(|| {
-                let definition = creature_definition(kwd, card_id);
-                CreatureCard {
-                    creature_id: card_id,
-                    name: definition.map(|def| def.name.clone()),
-                    portrait: definition.and_then(|def| def.portrait_resource.as_ref())
-                        .map(|resource| resource.name.clone()),
-                    name_string_id: definition.map(|def| def.name_string_id),
-                    ..CreatureCard::default()
-                }
-            });
-            // Java retains the type card while a creature is in the hand,
-            // but a creature without Position contributes to no counters.
-            if creature.hand_carried() {
-                continue;
+    fn from_counts(kwd: &KwdFile, workers: Option<CreatureCardCounts>, rows: &[CreatureCardCounts]) -> Self {
+        let workers = workers.map(|row| {
+            let definition = creature_definition(kwd, row.id);
+            WorkerAmount {
+                creature_id: row.id,
+                name: definition.map(|def| def.name.clone()),
+                portrait: definition.and_then(|def| def.portrait_resource.as_ref())
+                    .map(|resource| resource.name.clone()),
+                total: row.total,
+                idle: row.idle,
+                busy: row.busy,
+                fight: row.fight,
+                ..WorkerAmount::default()
             }
-            card.total += 1;
-            // Каждый ярлык считается своим `matches`, как `updateCreatureCardCounts`:
-            // WORK входит и в BUSY (занятое существо), IDLE/FIGHT/BUSY
-            // исключают друг друга, настроения считаются отдельно.
-            let mood_state = creature_mood_state(creature, kwd);
-            for state in CreatureUiState::ALL {
-                if state.matches(creature, mood_state) {
-                    match state {
-                        CreatureUiState::Idle => card.idle += 1,
-                        CreatureUiState::Busy => card.busy += 1,
-                        CreatureUiState::Fight => card.fight += 1,
-                        CreatureUiState::Work => card.work += 1,
-                        CreatureUiState::Defence => card.defence += 1,
-                        CreatureUiState::Happy => card.happy += 1,
-                        CreatureUiState::Unhappy => card.unhappy += 1,
-                        CreatureUiState::Angry => card.angry += 1,
-                    }
-                }
+        });
+        let cards = rows.iter().map(|row| {
+            let definition = creature_definition(kwd, row.id);
+            CreatureCard {
+                creature_id: row.id,
+                name: definition.map(|def| def.name.clone()),
+                portrait: definition.and_then(|def| def.portrait_resource.as_ref())
+                    .map(|resource| resource.name.clone()),
+                name_string_id: definition.map(|def| def.name_string_id),
+                total: row.total,
+                idle: row.idle,
+                busy: row.busy,
+                fight: row.fight,
+                work: row.work,
+                happy: row.happy,
+                unhappy: row.unhappy,
+                angry: row.angry,
+                ..CreatureCard::default()
             }
-        }
-
-        Self {
-            workers,
-            cards: cards.into_values().collect(),
-        }
+        }).collect();
+        Self { workers, cards }
     }
 }
 
@@ -1595,61 +1586,8 @@ fn heart_health_percent(world: &World, player_id: u8) -> i32 {
         .unwrap_or(0)
 }
 
-/// `PlayerScreenController.updateSpellRecharge`: у каждого сотворённого
-/// заклинания с `KeeperSpellCast` остаток перезарядки от момента каста
-/// (доля 0..1 от `rechargeTime`; пауза время не двигает, а клиентское
-/// время мира в порте уже стоит на паузе).
-pub fn spell_recharge_from_world(
-    world: &World,
-    kwd: &KwdFile,
-    player_id: u8,
-) -> Vec<(i16, f32)> {
-    let now = world.game_time();
-    world
-        .spell_casts
-        .iter()
-        .filter(|((player, _), _)| *player == player_id)
-        .filter_map(|(&(_, spell_id), &cast_time)| {
-            let recharge = World::keeper_spell(kwd, spell_id)?.recharge_time;
-            if recharge <= 0.0 {
-                return None;
-            }
-            let left = (f64::from(recharge) - (now - cast_time)).max(0.0);
-            (left > 0.0).then(|| (spell_id, (left / f64::from(recharge)) as f32))
-        })
-        .collect()
-}
-
-pub fn card_type_id(kwd: &KwdFile, creature_id: i16) -> i16 {
-    kwd.creatures
-        .as_ref()
-        .and_then(|creatures| creatures.get(&creature_id))
-        .filter(|creature| creature.has_flag(creature_flag::IS_UNIQUE))
-        .map_or(creature_id, |creature| creature.clone_creature_id)
-}
-
 fn creature_definition(kwd: &KwdFile, card_id: i16) -> Option<&Creature> {
     kwd.creatures.as_ref()?.get(&card_id)
-}
-
-/// `CreatureUIState.matches` для HAPPY/UNHAPPY/ANGRY: `mood.getState(
-/// toRuntimeThreshold(Creature.Attributes.unhappyThreshold))`, у существа
-/// без настроения — 0. Состояния активности (`matches`) живут у
-/// `CreatureUiState` и `WorldCreature` (`is_idle`/`is_fighting`/...).
-pub fn creature_mood_state(creature: &WorldCreature, kwd: &KwdFile) -> u8 {
-    let Some(mood) = creature.mood() else {
-        return 0;
-    };
-    let threshold = kwd
-        .creatures
-        .as_ref()
-        .and_then(|defs| defs.get(&creature.creature_id))
-        .map_or(0, |def| {
-            CreatureMood::runtime_threshold(i32::from(
-                def.attributes.unhappy_threshold,
-            ))
-        });
-    mood.state(threshold)
 }
 
 /// Advance in the stable list of this type, skipping off-map creatures and
@@ -1705,57 +1643,50 @@ fn creature_items(creatures: &HudCreatures) -> Vec<HudTabItem> {
     items
 }
 
-fn build_tabs(
-    world: &World,
-    kwd: &KwdFile,
-    player_id: u8,
-    values: &HudValues,
-) -> Vec<HudTabContent> {
-    let Some(keeper) = world.keeper(player_id) else {
-        return HudTab::ALL
-            .into_iter()
-            .map(|tab| HudTabContent {
-                tab,
-                items: Vec::new(),
-            })
-            .collect();
-    };
+fn build_tabs(world: &World, kwd: &KwdFile, player_id: u8, values: &HudValues) -> Vec<HudTabContent> {
+    let snapshot = KeeperCardsSnapshot::capture(world, kwd, player_id, CardScope::All);
+    HudTab::ALL.into_iter().map(|tab| HudTabContent {
+        tab,
+        items: snapshot.as_ref().map_or_else(Vec::new, |snapshot| {
+            if tab == HudTab::Creatures {
+                creature_items(&values.creatures)
+            } else {
+                hud_items_from_snapshot(kwd, snapshot, tab)
+            }
+        }),
+    }).collect()
+}
 
-    HudTab::ALL
-        .into_iter()
-        .map(|tab| {
-            let items = match tab {
-                HudTab::Creatures => creature_items(&values.creatures),
-                HudTab::Rooms => room_items(kwd, keeper),
-                HudTab::Spells => spell_items(world, kwd, keeper, player_id),
-                HudTab::Workshop => workshop_items(kwd, keeper),
-            };
-            HudTabContent { tab, items }
-        })
-        .collect()
+/// Worker and synchronous scene can render exactly the same card facts.
+pub fn hud_items_from_snapshot(kwd: &KwdFile, snapshot: &KeeperCardsSnapshot, tab: HudTab) -> Vec<HudTabItem> {
+    match tab {
+        HudTab::Creatures => creature_items(&HudCreatures::from_snapshot(kwd, snapshot)),
+        HudTab::Rooms => room_items(kwd, &snapshot.rooms),
+        HudTab::Spells => spell_items(kwd, &snapshot.spells),
+        HudTab::Workshop => workshop_items(kwd, &snapshot.doors, &snapshot.traps),
+    }
 }
 
 /// Порт `populateRoomTab` + `createRoomIcon`.
-fn room_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
+fn room_items(kwd: &KwdFile, facts: &[ResearchCardFacts]) -> Vec<HudTabItem> {
     let mut items = Vec::new();
     // Java держит списки доступного сортированными по `orderInEditor`
     // (`Room.compareTo`, binarySearch-вставка): вкладка обходит именно
     // этот порядок, а не порядок id.
-    let mut entities: Vec<_> = keeper.available_rooms().iter().collect();
+    let mut entities: Vec<_> = facts.iter().collect();
     let editor_order = kwd.get_rooms();
     entities.sort_by_key(|entity| {
         editor_order
             .iter()
-            .position(|room| i16::from(room.room_id) == entity.id())
+            .position(|room| i16::from(room.room_id) == entity.id)
             .unwrap_or(usize::MAX)
     });
     for entity in entities {
-        let Ok(id) = u8::try_from(entity.id()) else {
+        let Ok(id) = u8::try_from(entity.id) else {
             continue;
         };
         let definition = kwd.rooms.as_ref().and_then(|rooms| rooms.get(&id));
-        let discovered = entity.is_discovered();
-        let cost = definition.map_or(0, |room| i32::from(room.cost));
+        let discovered = entity.discovered;
         let icon = if discovered {
             definition
                 .and_then(|room| room.gui_icon.as_ref())
@@ -1764,7 +1695,7 @@ fn room_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
             Some("gui\\rooms\\tba".to_string())
         };
         items.push(HudTabItem {
-            id: entity.id(),
+            id: entity.id,
             kind: HudItemKind::Room,
             name: definition.map(|room| room.name.clone()),
             icon,
@@ -1779,78 +1710,71 @@ fn room_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
                 .flatten(),
             hint_string_id: discovered.then_some(1783),
             discovered,
-            affordable: cost <= keeper.gold(),
+            affordable: entity.affordable,
             enabled: discovered,
-            research: Some(entity.research()),
-            research_goal: Some(ok_game::player_research::PlayerResearchControl::get_research_points(
-                &kwd.vars.research_order, entity,
-            )),
+            research: Some(entity.research),
+            research_goal: Some(entity.research_goal),
             ..HudTabItem::default()
         });
     }
     items
 }
 
-/// Иконки вкладки существ (для `refresh_hud_items`).
 pub fn creature_items_for(creatures: &HudCreatures) -> Vec<HudTabItem> {
     creature_items(creatures)
 }
 
-/// Иконки вкладки комнат (для `refresh_hud_items`).
 pub fn room_items_for(kwd: &KwdFile, world: &World, player_id: u8) -> Vec<HudTabItem> {
-    world.keeper(player_id).map_or_else(Vec::new, |keeper| room_items(kwd, keeper))
+    KeeperCardsSnapshot::capture(world, kwd, player_id, CardScope::Rooms)
+        .map_or_else(Vec::new, |snapshot| hud_items_from_snapshot(kwd, &snapshot, HudTab::Rooms))
 }
 
-/// Иконки вкладки заклинаний.
 pub fn spell_items_for(world: &World, kwd: &KwdFile, player_id: u8) -> Vec<HudTabItem> {
-    world
-        .keeper(player_id)
-        .map_or_else(Vec::new, |keeper| spell_items(world, kwd, keeper, player_id))
+    KeeperCardsSnapshot::capture(world, kwd, player_id, CardScope::Spells)
+        .map_or_else(Vec::new, |snapshot| hud_items_from_snapshot(kwd, &snapshot, HudTab::Spells))
 }
 
-/// Иконки вкладки мастерской (двери и ловушки).
 pub fn workshop_items_for(kwd: &KwdFile, world: &World, player_id: u8) -> Vec<HudTabItem> {
-    world.keeper(player_id).map_or_else(Vec::new, |keeper| workshop_items(kwd, keeper))
+    KeeperCardsSnapshot::capture(world, kwd, player_id, CardScope::Workshop)
+        .map_or_else(Vec::new, |snapshot| hud_items_from_snapshot(kwd, &snapshot, HudTab::Workshop))
 }
 
 /// Порт `populateSpellTab` + `createSpellIcon`.
-fn spell_items(world: &World, kwd: &KwdFile, keeper: &Keeper, player_id: u8) -> Vec<HudTabItem> {
+fn spell_items(kwd: &KwdFile, facts: &[ResearchCardFacts]) -> Vec<HudTabItem> {
     let mut items = Vec::new();
-    let available_mana = keeper.mana().wrapping_sub(keeper.mana_loose());
     // Порядок вкладки — `orderInEditor` заклинаний, как `typesAvailable` в Java.
-    let mut entities: Vec<_> = keeper.available_spells().iter().collect();
+    let mut entities: Vec<_> = facts.iter().collect();
     let editor_order = kwd.get_keeper_spells();
     entities.sort_by_key(|entity| {
         editor_order
             .iter()
-            .position(|spell| i16::from(spell.keeper_spell_id) == entity.id())
+            .position(|spell| i16::from(spell.keeper_spell_id) == entity.id)
             .unwrap_or(usize::MAX)
     });
     for entity in entities {
-        if entity.id() == ONE_SHOT_REAPER_SPELL_ID {
+        if entity.id == ONE_SHOT_REAPER_SPELL_ID {
             continue;
         }
-        let Ok(id) = u8::try_from(entity.id()) else {
+        let Ok(id) = u8::try_from(entity.id) else {
             continue;
         };
         let definition = kwd
             .keeper_spells
             .as_ref()
             .and_then(|spells| spells.get(&id));
-        let discovered = entity.is_discovered();
-        let cost = definition.map_or(0, |spell| world.keeper_spell_cost(kwd, player_id, spell));
+        let discovered = entity.discovered;
         let base_icon = definition
             .and_then(|spell| spell.gui_icon.as_ref())
             .map(|resource| resource.name.clone());
         let icon = if !discovered {
             Some("gui\\spells\\s-tba".to_string())
-        } else if entity.is_upgraded() {
+        } else if entity.upgraded {
             base_icon.map(|name| format!("{name}-2"))
         } else {
             base_icon
         };
         items.push(HudTabItem {
-            id: entity.id(),
+            id: entity.id,
             kind: HudItemKind::Spell,
             name: definition.map(|spell| spell.name.clone()),
             icon,
@@ -1865,13 +1789,11 @@ fn spell_items(world: &World, kwd: &KwdFile, keeper: &Keeper, player_id: u8) -> 
                 .flatten(),
             hint_string_id: discovered.then_some(1785),
             discovered,
-            upgraded: entity.is_upgraded(),
-            affordable: discovered && cost <= available_mana,
+            upgraded: entity.upgraded,
+            affordable: entity.affordable,
             enabled: discovered,
-            research: Some(entity.research()),
-            research_goal: Some(ok_game::player_research::PlayerResearchControl::get_research_points(
-                &kwd.vars.research_order, entity,
-            )),
+            research: Some(entity.research),
+            research_goal: Some(entity.research_goal),
             ..HudTabItem::default()
         });
     }
@@ -1879,24 +1801,23 @@ fn spell_items(world: &World, kwd: &KwdFile, keeper: &Keeper, player_id: u8) -> 
 }
 
 /// Порт `populateManufactureTab`: двери и ловушки мастерской.
-fn workshop_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
+fn workshop_items(kwd: &KwdFile, doors: &[ResearchCardFacts], traps: &[ResearchCardFacts]) -> Vec<HudTabItem> {
     let mut items = Vec::new();
     // Порядок — `orderInEditor` дверей, как `typesAvailable` в Java.
-    let mut entities: Vec<_> = keeper.available_doors().iter().collect();
+    let mut entities: Vec<_> = doors.iter().collect();
     let editor_order = kwd.get_doors();
     entities.sort_by_key(|entity| {
         editor_order
             .iter()
-            .position(|door| i16::from(door.door_id) == entity.id())
+            .position(|door| i16::from(door.door_id) == entity.id)
             .unwrap_or(usize::MAX)
     });
     for entity in entities {
-        let Ok(id) = u8::try_from(entity.id()) else {
+        let Ok(id) = u8::try_from(entity.id) else {
             continue;
         };
         let definition = kwd.doors.as_ref().and_then(|doors| doors.get(&id));
-        let discovered = entity.is_discovered();
-        let cost = definition.map_or(0, |door| i32::from(door.gold_cost));
+        let discovered = entity.discovered;
         let icon = if discovered {
             definition
                 .and_then(|door| door.gui_icon.as_ref())
@@ -1905,7 +1826,7 @@ fn workshop_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
             Some("gui\\traps\\w-tba".to_string())
         };
         items.push(HudTabItem {
-            id: entity.id(),
+            id: entity.id,
             kind: HudItemKind::Door,
             name: definition.map(|door| door.name.clone()),
             icon,
@@ -1920,34 +1841,31 @@ fn workshop_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
                 .flatten(),
             hint_string_id: discovered.then_some(1783),
             discovered,
-            affordable: cost <= keeper.gold(),
+            affordable: entity.affordable,
             enabled: discovered,
-            research: Some(entity.research()),
-            research_goal: Some(ok_game::player_research::PlayerResearchControl::get_research_points(
-                &kwd.vars.research_order, entity,
-            )),
+            research: Some(entity.research),
+            research_goal: Some(entity.research_goal),
             ..HudTabItem::default()
         });
     }
     // Порядок ловушек — `orderInEditor`, как `typesAvailable` в Java.
-    let mut entities: Vec<_> = keeper.available_traps().iter().collect();
+    let mut entities: Vec<_> = traps.iter().collect();
     let editor_order = kwd.get_traps();
     entities.sort_by_key(|entity| {
         editor_order
             .iter()
-            .position(|trap| i16::from(trap.trap_id) == entity.id())
+            .position(|trap| i16::from(trap.trap_id) == entity.id)
             .unwrap_or(usize::MAX)
     });
     for entity in entities {
-        let Ok(id) = u8::try_from(entity.id()) else {
+        let Ok(id) = u8::try_from(entity.id) else {
             continue;
         };
         let definition = kwd.traps.as_ref().and_then(|traps| traps.get(&id));
         if definition.is_some_and(|trap| trap.flags & trap_flag::DOOR_TRAP != 0) {
             continue;
         }
-        let discovered = entity.is_discovered();
-        let cost = definition.map_or(0, |trap| i32::from(trap.gold_cost));
+        let discovered = entity.discovered;
         let icon = if discovered {
             definition
                 .and_then(|trap| trap.gui_icon.as_ref())
@@ -1956,7 +1874,7 @@ fn workshop_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
             Some("gui\\traps\\w-tba".to_string())
         };
         items.push(HudTabItem {
-            id: entity.id(),
+            id: entity.id,
             kind: HudItemKind::Trap,
             name: definition.map(|trap| trap.name.clone()),
             icon,
@@ -1971,12 +1889,10 @@ fn workshop_items(kwd: &KwdFile, keeper: &Keeper) -> Vec<HudTabItem> {
                 .flatten(),
             hint_string_id: discovered.then_some(1783),
             discovered,
-            affordable: cost <= keeper.gold(),
+            affordable: entity.affordable,
             enabled: discovered,
-            research: Some(entity.research()),
-            research_goal: Some(ok_game::player_research::PlayerResearchControl::get_research_points(
-                &kwd.vars.research_order, entity,
-            )),
+            research: Some(entity.research),
+            research_goal: Some(entity.research_goal),
             ..HudTabItem::default()
         });
     }
@@ -2557,7 +2473,6 @@ mod tests {
     #[test]
     fn room_tab_follows_editor_order_not_id_order() {
         use ok_assets::kwd::catalog::Room;
-        use ok_game::researchable::{ResearchableEntity, ResearchableType};
 
         let room = |room_id: u8, order_in_editor: u8| Room {
             room_id,
@@ -2568,15 +2483,8 @@ mod tests {
             rooms: Some([(1, room(1, 30)), (2, room(2, 10)), (3, room(3, 20))].into()),
             ..KwdFile::default()
         };
-        let mut keeper = Keeper::default();
-        for id in [1, 2, 3] {
-            assert!(keeper.add_available_researchable(ResearchableEntity::new(
-                id,
-                ResearchableType::Room
-            )));
-        }
-
-        let items = room_items(&kwd, &keeper);
+        let facts = [1, 2, 3].map(|id| ResearchCardFacts { id, ..Default::default() });
+        let items = room_items(&kwd, &facts);
         let ids: Vec<i16> = items.iter().map(|item| item.id).collect();
         assert_eq!(ids, vec![2, 3, 1]);
     }

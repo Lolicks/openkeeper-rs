@@ -38,7 +38,7 @@ pub use text_parser::{
 };
 pub use events::{
     GameEvent, GameEventEntity, GameEventType, GameEventListener, GameEventListenerRef,
-    GeneratedEffect, ThingFlag,
+    GeneratedEffect, PresentationEvents, ThingFlag,
 };
 mod graveyard;
 mod defeat;
@@ -49,7 +49,7 @@ mod dig_work;
 pub use dig_work::{DigWork, HaulWork};
 mod disturbance;
 mod doors;
-pub use doors::{WorldDoor, WorldDoorId};
+pub use doors::{DoorViewState, WorldDoor, WorldDoorId};
 mod experience;
 mod hatchery;
 mod health;
@@ -81,7 +81,7 @@ mod spells;
 pub use spells::{KeeperSpellCastFailure, KeeperSpellCursorInfo, KeeperSpellTarget, SpellEntity};
 mod loose_gold;
 mod mana;
-mod map_info;
+pub(crate) mod map_info;
 mod traps;
 pub use traps::WorldTrap;
 pub use specials::SPECIAL_LOCATE_HIDDEN_LAND;
@@ -1088,6 +1088,7 @@ pub struct World {
     pub(crate) effect_generators: Vec<effects_tick::EffectGeneratorState>,
     /// Изменённые тайлы с прошлого слива уведомлений.
     dirty_tiles: Vec<(u16, u16)>,
+    map_snapshot_writes: Option<Vec<(u16, u16)>>,
     /// Правила руки без `KwdFile` в сигнатурах `take_hand_*`/`drop_hand_*`.
     hand_catalog: HandCatalog,
     /// Шина `GameEventType`: очередь для клиентов и подписчики.
@@ -1352,6 +1353,7 @@ impl World {
             effect_generators_enabled: true,
             effect_generators: Vec::new(),
             dirty_tiles: Vec::new(),
+            map_snapshot_writes: None,
             hand_catalog: HandCatalog::from_kwd(kwd),
             events: events::GameEventBus::default(),
             pending_generated_effects: Vec::new(),
@@ -2558,8 +2560,23 @@ impl World {
         if x >= self.width || y >= self.height {
             return None;
         }
+        if let Some(writes) = &mut self.map_snapshot_writes {
+            writes.push((x, y));
+        }
         let w = self.width as usize;
         self.tiles.get_mut(y as usize * w + x as usize)
+    }
+
+    pub(crate) fn track_map_snapshot_writes(&mut self) {
+        self.map_snapshot_writes = Some(Vec::new());
+    }
+
+    pub(crate) fn take_map_snapshot_writes(&mut self) -> Vec<(u16, u16)> {
+        self.map_snapshot_writes.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    pub(crate) fn map_snapshot_variables(&self) -> BTreeMap<i32, i32> {
+        self.level_variables.clone()
     }
 
     /// Изменяемое существо по стабильному id. Нужно движку триггеров

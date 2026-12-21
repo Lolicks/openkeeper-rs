@@ -226,6 +226,7 @@ pub struct TriggerState {
     // None: офлайн-прогон, все адресаты, нет клиента для подтверждения камеры.
     local_player: Option<u8>,
     in_transition: bool,
+    transition_epoch:u64,
     flags: Vec<i32>,
     timers: Vec<GameTimer>,
     /// `LevelInfo.timeLimit`: `None` — лимит не задан. Миллисекунды? Нет —
@@ -241,6 +242,7 @@ impl Default for TriggerState {
             local_player: None,
             pressed: Vec::new(),
             in_transition: false,
+            transition_epoch:0,
             flags: vec![0; LEVEL_FLAG_MAX_COUNT],
             timers: (0..LEVEL_TIMER_MAX_COUNT).map(|_| GameTimer::new()).collect(),
             time_limit: None,
@@ -259,6 +261,10 @@ impl TriggerState {
         self.local_player = Some(id);
     }
 
+    pub(crate) fn pending_transition(&self) -> Option<u64> { self.in_transition.then_some(self.transition_epoch) }
+    pub(crate) fn acknowledge_transition(&mut self, epoch:u64) {
+        if self.pending_transition()==Some(epoch) { self.transition_end(); }
+    }
     pub(crate) fn transition_end(&mut self) {
         self.in_transition = false;
     }
@@ -2073,6 +2079,7 @@ impl TriggerControl {
                             // Ставим флаг до обхода соседних условий и до следующего такта,
                             // даже если рендер заберёт события только через несколько тактов.
                             state.in_transition = state.local_player.is_some();
+                            state.transition_epoch=state.transition_epoch.wrapping_add(1);
                             events.push(TriggerEvent::FollowCameraPath {
                                 path_id: data_u16(&data, "pathId"),
                                 action_point_id: data_u32(&data, "actionPointId"),

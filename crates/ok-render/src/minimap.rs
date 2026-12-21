@@ -17,7 +17,7 @@
 //! Зум (`rebuild_zoomed_mode`) и маркеры поддерживаются полностью.
 
 use ok_assets::kwd::{terrain::terrain_flag, KwdFile};
-use ok_game::World;
+use ok_game::{map_scene_snapshot::MapSceneSnapshot, scene_entities::SceneMapCreature};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 /// Порт `MinimapRasteriser.RASTER_SIZE`.
@@ -389,7 +389,7 @@ fn player_slot(owner_id: i16) -> u16 {
 
 /// Пересчитать сетку классов из мира: туман, комнаты, владельцы и флаги
 /// террейна (`MapColourClassifier` + `MapColourGrid.recomputeRect`).
-pub fn recompute_grid_from_world(world: &World, kwd: &KwdFile, grid: &mut ColourGrid) {
+pub fn recompute_grid_from_world(world: &MapSceneSnapshot, kwd: &KwdFile, grid: &mut ColourGrid) {
     let neutral = NEUTRAL_PLAYER_ID;
     for y in 0..grid.height() {
         for x in 0..grid.width() {
@@ -401,7 +401,7 @@ pub fn recompute_grid_from_world(world: &World, kwd: &KwdFile, grid: &mut Colour
 
 /// Класс одного тайла мира (порт `MapColourClassifier.classify`).
 pub fn classify_world_tile(
-    world: &World,
+    world: &MapSceneSnapshot,
     kwd: &KwdFile,
     x: usize,
     y: usize,
@@ -1374,17 +1374,15 @@ pub fn clip_to_circle(xy: &[f32], cx: f32, cy: f32, radius: f32) -> Vec<f32> {
 /// ловушки и двери. Видимость — исследованность тайла для чужих объектов
 /// (свои рисуются всегда, как в Java).
 pub fn collect_world_markers(
-    world: &World,
+    world: &MapSceneSnapshot,
+    creatures: &[SceneMapCreature],
     kwd: &KwdFile,
     viewer: u8,
     heart_radius_tiles: f32,
     guard_radius_tiles: f32,
 ) -> Vec<Marker> {
     let mut markers = Vec::new();
-    if let Some((x, y)) = world
-        .keeper(viewer)
-        .and_then(|keeper| keeper.dungeon_heart_location())
-    {
+    if let Some((x, y)) = world.dungeon_heart {
         markers.push(Marker::new(
             MarkerKind::HeartRing {
                 radius_tiles: heart_radius_tiles,
@@ -1394,23 +1392,11 @@ pub fn collect_world_markers(
             viewer as i16,
         ));
     }
-    let possessed = crate::scene::possessed_creature_for(world, viewer);
-    for (id, creature) in world.creatures() {
-        if world.creature_is_hand_carried(id) {
-            continue;
-        }
-        let [x, z] = creature.pose.position;
-        let own = creature.owner_id == viewer;
-        if !own {
-            let explored = ok_game::movement::position_tile([x, z])
-                .is_some_and(|(tx, ty)| world.is_explored(tx, ty));
-            if !explored {
-                continue;
-            }
-        }
+    for creature in creatures.iter().filter(|c| c.minimap_visible) {
+        let [x, z] = creature.position;
         markers.push(Marker::new(
             MarkerKind::Creature {
-                possessed: possessed == Some(id),
+                possessed: creature.possessed,
                 pulse_max_radius_tiles: heart_radius_tiles * 1.5,
             },
             x,
@@ -1468,6 +1454,7 @@ pub struct LiveMinimap {
     rotation_phase: i32,
     dirty: bool,
     revision: u64,
+    grid_geometry_revision: Option<u64>,
     viewer: u8,
     neutral_player_number: i16,
     heart_radius_tiles: f32,
@@ -1525,6 +1512,7 @@ impl LiveMinimap {
             rotation_phase: 0,
             dirty: true,
             revision: 0,
+            grid_geometry_revision: None,
             viewer,
             neutral_player_number: NEUTRAL_PLAYER_ID,
             heart_radius_tiles,
@@ -1571,19 +1559,25 @@ impl LiveMinimap {
     pub fn update(
         &mut self,
         dt: f32,
-        world: &World,
+        world: &MapSceneSnapshot,
+        creatures: &[SceneMapCreature],
         kwd: &KwdFile,
         camera_tile: (f32, f32),
     ) -> bool {
-        let dirty = self.dirty || self.revision == 0;
+        let map_changed = self.grid_geometry_revision != Some(world.geometry_revision);
+        let dirty = self.dirty || map_changed || self.revision == 0;
         if !self.cadence.tick(dt, self.zoom, dirty) {
             return false;
         }
         self.dirty = false;
         self.rotation_phase = self.rotation_phase.wrapping_add(1);
-        recompute_grid_from_world(world, kwd, &mut self.grid);
+        if map_changed {
+            recompute_grid_from_world(world, kwd, &mut self.grid);
+            self.grid_geometry_revision = Some(world.geometry_revision);
+        }
         let markers = collect_world_markers(
             world,
+            creatures,
             kwd,
             self.viewer,
             self.heart_radius_tiles,
@@ -1625,10 +1619,7 @@ impl LiveMinimap {
             self.rotation_phase,
             blink,
         );
-        let heart_tile = world
-            .keeper(self.viewer)
-            .and_then(|keeper| keeper.dungeon_heart_location())
-            .map(|(x, y)| (x as f32, y as f32));
+        let heart_tile = world.dungeon_heart.map(|(x, y)| (x as f32, y as f32));
         paint_heart_direction_line(
             &mut self.raster,
             projection,
@@ -2098,6 +2089,7 @@ mod tests {
             rotation_phase: 0,
             dirty: true,
             revision: 0,
+            grid_geometry_revision: None,
             viewer: 1,
             neutral_player_number: NEUTRAL_PLAYER_ID,
             heart_radius_tiles: 0.0,

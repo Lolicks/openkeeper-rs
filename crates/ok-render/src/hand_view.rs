@@ -136,6 +136,17 @@ impl HandViewModel {
         })
     }
 
+    /// Worldless hand model: held creatures are absent from the visible map rows.
+    pub fn from_visual(
+        creature: &ok_game::scene_entities::CreatureVisual, kwd: &KwdFile,
+        cursor: [f32; 2], player_id: u8, index: i32,
+    ) -> Option<Self> {
+        if !creature.animation.hand_carried { return None; }
+        let mut model = Self::from_creature(kwd, creature.creature_id, cursor, player_id, index)?;
+        model.creature = Some(creature.id);
+        Some(model)
+    }
+
     /// Модель руки для существа мира. `None`, если существо не в руке:
     /// `InHandLoader` подписан только на `InHand`-сущности.
     pub fn from_world(
@@ -406,6 +417,41 @@ mod tests {
         let (lo, hi) = vertex_extent(&a).unwrap();
         assert!((hi[0]-lo[0]) > 8. && (hi[1]-lo[1]) > 8. && lo[2] > 0. && hi[2] < 1.);
         assert!(a.iter().zip(b).any(|(x,y)| (x.x-y.x).abs() + (x.y-y.y).abs() > 0.1));
+    }
+
+    #[test]
+    fn frozen_hand_observation_outlives_the_world_and_drives_views_and_hand_model() {
+        use ok_assets::kwd::{
+            creatures::creature_flag, things::{CreatureThing, KeeperCreature, Thing}, terrain::Terrain,
+            GameMap, LevelInfo, Tile, BridgeTerrainType,
+        };
+        use ok_game::scene_entities::CreatureVisuals;
+        let mut kwd = kwd_with_in_hand(Some(art_resource("Keeper-Hand")));
+        kwd.creatures.as_mut().unwrap().get_mut(&7).unwrap().flags |= creature_flag::CAN_BE_PICKED_UP;
+        kwd.map = Some(GameMap { width: 1, height: 1, tiles: vec![Tile {
+            terrain_id: 1, player_id: 3, bridge: BridgeTerrainType::None, unknown: 0,
+        }] });
+        kwd.level = Some(LevelInfo { ticks_per_sec: 20, ..Default::default() });
+        kwd.terrain_tiles = Some([(1, Terrain { terrain_id: 1, ..Default::default() })].into());
+        kwd.things = Some(vec![Thing::KeeperCreature(KeeperCreature { player_id: 3,
+            base: CreatureThing { creature_id: 7, level: 1, initial_health: 100, ..Default::default() },
+            ..Default::default() })]);
+        let mut world = World::new(&kwd, &[3]).unwrap();
+        let id = world.creatures().next().unwrap().0;
+        let before = CreatureVisuals::capture(&world, &kwd);
+        assert_eq!(world.take_hand_creature_by_id(3, id), Some(id));
+        let held = CreatureVisuals::capture(&world, &kwd);
+        drop(world);
+        let mut views = creature_view::CreatureViews::default();
+        views.observe_from(&before, &kwd);
+        assert!(!views.is_hidden_in_world(id));
+        assert!(HandViewModel::from_visual(before.get(id).unwrap(), &kwd, [3.,4.],3,0).is_none());
+        views.observe_from(&held, &kwd);
+        views.advance_from(&held, &kwd, 1. / 60.);
+        assert!(views.is_hidden_in_world(id));
+        let hand = HandViewModel::from_visual(held.get(id).unwrap(), &kwd, [3.,4.],3,0).unwrap();
+        assert_eq!((hand.creature, hand.model.name.as_str(), hand.animation),
+            (Some(id), "Keeper-Hand", animation_type::IN_HAND));
     }
 
     #[test]

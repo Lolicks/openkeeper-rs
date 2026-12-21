@@ -1,7 +1,7 @@
 //! Звук игровых событий: порт `GameEventSounds`, `GameEventSoundPlayer`,
 //! `ThingSounds`, `CombatSounds` и `SoundThrottle` (OpenKeeper, GPL-3.0-or-later).
 //!
-//! Клиент забирает события из [`World::take_game_events`] после шага логики,
+//! Клиент принимает готовые наблюдения после обновления мира,
 //! отбрасывает чужие и невидимые события, дубли одного кадра и играет клипы
 //! через [`AudioEngine`]. Позиция звука — тайл события (`position_tile`).
 //!
@@ -24,12 +24,10 @@ use ok_assets::kwd::catalog::Material;
 use ok_assets::kwd::catalog2::{door_flag, shot_flag};
 use ok_assets::kwd::KwdFile;
 use ok_audio::{AudioEngine, Footstep, Position, SoundHandle};
-use ok_game::movement::position_tile;
-use ok_game::world::{
-    GameEvent, GameEventEntity, GameEventType, ThingFlag, World, WorldDoorId,
+use ok_game::presentation_snapshot::{
+    event_tile, PresentationSnapshot, PresentedDoor, PresentedGameEvent, TortureTrough,
 };
-
-use crate::scene::LOCAL_PLAYER;
+use ok_game::world::{GameEvent, GameEventEntity, GameEventType, ThingFlag, WorldDoorId};
 
 // `ThingSounds`
 const PICK_UP: u32 = 0xC3;
@@ -138,48 +136,45 @@ impl GameSoundPlayer {
         self.mentor_speeches.drain(..)
     }
 
-    /// Раз за кадр после `simulation.advance_to`: вычерпывает события и
-    /// сравнивает состояния дверей. Без звука очередь всё равно очищается.
-    /// `events_out` получает те же события для других подписчиков кадра
-    /// (порт рассылки `GameEventService` всем слушателям), чтобы никто не
-    /// вычерпывал очередь дважды.
+    /// Once per frame: process the immutable one-shot stream and observe doors.
     pub fn update(
         &mut self,
-        world: &mut World,
+        frame: &PresentationSnapshot,
         kwd: &KwdFile,
         audio: Option<&AudioEngine>,
-        events_out: &mut Vec<GameEvent>,
     ) {
+        self.begin_frame(audio);
+        self.present(&frame.events,kwd,audio);
+        self.observe_doors(&frame.doors,kwd,audio);
+    }
+
+    pub(crate) fn begin_frame(&mut self,audio:Option<&AudioEngine>) {
         self.seen.clear();
         self.mentor_speeches.clear();
         if let Some(audio) = audio {
             // `exclusiveSounds.values().removeIf(handle -> !isPlaying(handle))`.
             self.exclusive.retain(|_, handle| audio.voice_is_live(*handle));
         }
-        let events = world.take_game_events();
-        for event in &events {
-            self.play_event(world, kwd, audio, event);
-        }
-        events_out.extend(events);
-        self.sync_doors(world, kwd, audio);
+    }
+    pub(crate) fn present(&mut self,events:&ok_game::presentation_snapshot::PresentedEvents,kwd:&KwdFile,audio:Option<&AudioEngine>) {
+        self.seen.clear();
+        for observation in &events.gameplay {self.play_event(observation,events.viewer,kwd,audio);}
+    }
+    pub(crate) fn observe_doors(&mut self,doors:&[ok_game::presentation_snapshot::PresentedDoor],kwd:&KwdFile,audio:Option<&AudioEngine>) {
+        self.sync_doors(doors,kwd,audio);
     }
 
     fn play_event(
         &mut self,
-        world: &World,
+        observation: &PresentedGameEvent,
+        viewer: u8,
         kwd: &KwdFile,
         audio: Option<&AudioEngine>,
-        event: &GameEvent,
     ) {
         let Some(audio) = audio else { return };
-        // Только события для всех или для локального хранителя.
-        if event.player.is_some_and(|player| player != LOCAL_PLAYER) {
+        let event = &observation.event;
+        if event.player.is_some_and(|player| player != viewer) || observation.visible == Some(false) {
             return;
-        }
-        if let Some((x, y)) = event_tile(event) {
-            if !world.is_visible(x, y) {
-                return;
-            }
         }
         if !self.seen.insert(frame_key(event)) {
             return;
@@ -196,7 +191,7 @@ impl GameSoundPlayer {
                 return; // ещё звучит
             }
         }
-        for sound in sounds_for(world, event, kwd) {
+        for sound in sounds_for(observation.torture_trough, event, kwd) {
             match sound {
                 EventSound::Speech(id) => {
                     self.mentor_speeches.push(id);
@@ -215,32 +210,30 @@ impl GameSoundPlayer {
                 }
             }
         }
-        self.play_landing_footstep(world, kwd, audio, event);
+        self.play_landing_footstep(observation, kwd, audio);
     }
 
     /// `CreatureLand` — шаг по материалу тайла (существо/террейн), общий
     /// бюджет 3 шага за 200 мс держит [`AudioEngine::play_footstep`].
     fn play_landing_footstep(
         &self,
-        world: &World,
+        observation: &PresentedGameEvent,
         kwd: &KwdFile,
         audio: &AudioEngine,
-        event: &GameEvent,
     ) {
-        if event.event_type != GameEventType::CreatureLand {
-            return;
-        }
-        let Some((x, y)) = event_tile(event) else {
-            return;
-        };
-        let category = terrain_category(world, kwd, x, y)
+        let (Some((x, y)), Some(surface)) = (observation.tile, observation.landing) else { return; };
+        let event = &observation.event;
+        let category = surface.terrain_id
+            .and_then(|id| kwd.terrain_tiles.as_ref()?.get(&id))
+            .map(|terrain| terrain.sound_category.trim())
+            .filter(|category| !category.is_empty())
+            .map(str::to_owned)
             .or_else(|| category(kwd, event.subject_kind, event.subject_id));
         if let Some(category) = category {
-            let in_water = world.is_water(kwd, x, y);
             audio.play_footstep(
                 &category,
                 Footstep::A,
-                in_water,
+                surface.in_water,
                 Some(Position::new(f32::from(x), f32::from(y))),
             );
         }
@@ -249,16 +242,16 @@ impl GameSoundPlayer {
     /// Порт `DoorViewControl.setState`: open/close и lock/unlock по разнице
     /// состояний, blueprint -> built играет `MANUFACTURED`. Новые двери
     /// получают снимок без звука (как `current == null` в Java).
-    fn sync_doors(&mut self, world: &World, kwd: &KwdFile, audio: Option<&AudioEngine>) {
+    fn sync_doors(&mut self, doors: &[PresentedDoor], kwd: &KwdFile, audio: Option<&AudioEngine>) {
         let mut current = HashMap::with_capacity(self.doors.len());
-        for (id, view) in world.door_views() {
+        for door in doors {
+            let id = door.id;
             let state = DoorState {
-                open: view.open,
-                locked: view.locked,
-                blueprint: view.blueprint,
+                open: door.open,
+                locked: door.locked,
+                blueprint: door.blueprint,
             };
             if let Some(previous) = self.doors.get(&id) {
-                let Some(door) = world.door(id) else { continue };
                 let (x, y) = door.point;
                 let definition = kwd
                     .doors
@@ -270,7 +263,7 @@ impl GameSoundPlayer {
                     .map(|door| door.sound_category.as_str())
                     .filter(|category| !category.is_empty());
                 if let (Some(audio), Some(category)) = (audio, category) {
-                    if world.is_visible(x, y) {
+                    if door.visible {
                         let play = |event_id: u32| {
                             audio.play(
                                 category,
@@ -306,21 +299,6 @@ fn is_exclusive(event_type: GameEventType) -> bool {
     )
 }
 
-/// Тайл события: явный `tile` или `position_tile` от мировой позиции.
-fn event_tile(event: &GameEvent) -> Option<(u16, u16)> {
-    event
-        .tile
-        .or_else(|| event.position.and_then(|p| position_tile([p[0], p[2]])))
-}
-
-/// Категория материала тайла (`Terrain.sound_category`), если она есть.
-fn terrain_category(world: &World, kwd: &KwdFile, x: u16, y: u16) -> Option<String> {
-    let tile = world.tile(x, y)?;
-    let terrain = world.terrain(kwd, tile)?;
-    let category = terrain.sound_category.trim();
-    (!category.is_empty()).then(|| category.to_string())
-}
-
 fn frame_key(event: &GameEvent) -> FrameKey {
     if let Some(entity) = event.entity {
         return FrameKey::Entity(event.event_type, entity);
@@ -333,7 +311,7 @@ fn frame_key(event: &GameEvent) -> FrameKey {
 
 /// Какие звуки делает событие, в порядке проигрывания. Только события из
 /// порта `GameEventSounds`; остальные молчат.
-fn sounds_for(world: &World, event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
+fn sounds_for(trough: Option<TortureTrough>, event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound> {
     let mut sounds = Vec::with_capacity(2);
     let subject = category(kwd, event.subject_kind, event.subject_id);
     let position = event_tile(event).map(|(x, y)| Position::new(f32::from(x), f32::from(y)));
@@ -472,19 +450,19 @@ fn sounds_for(world: &World, event: &GameEvent, kwd: &KwdFile) -> Vec<EventSound
             // Жертва на настенном колесе висит вверх ногами: раз в секунду,
             // пока она в этом положении, подставка с углями/водой брызгает,
             // а жертва кричит своими звуками (DK II 0x499300).
-            if let Some((coals, trough_position)) = torture_trough(world, event) {
+            if let Some(trough) = trough {
                 // Звук принадлежит категории самого существа
                 // (`creature.getSoundCategory()`), не подставки.
                 let victim_category = category(kwd, event.target_kind, event.target_id)
                     .unwrap_or_default();
                 sounds.push(EventSound::Clip {
                     category: victim_category,
-                    event: if coals {
+                    event: if trough.coals {
                         CREATURE_TORTURE_FIRE
                     } else {
                         CREATURE_TORTURE_WATER
                     },
-                    position: Some(trough_position),
+                    position: Some(Position::new(trough.position[0], trough.position[1])),
                 });
             }
         }
@@ -645,35 +623,6 @@ fn add(
     }
 }
 
-/// Подставка с углями/водой под жертвой настенного колеса: тайл и вид
-/// (угли?). В Java `splashTrough` из `TortureWheelSpinControl` срабатывает
-/// раз в секунду, только пока жертва висит вверх ногами (сектор поворота
-/// колеса 0x3A0..0x45F). Угол колеса — та же формула, что при его отрисовке
-/// (`torture_wheel_angle`). Используется и звуком, и эффектом брызг.
-pub(crate) fn torture_trough(world: &World, event: &GameEvent) -> Option<(bool, Position)> {
-    let GameEventEntity::Creature(victim) = event.entity? else {
-        return None;
-    };
-    let creature = world.creature(victim)?;
-    let tile = position_tile(creature.pose.position)?;
-    // Подставка с углями (62) и водой (63) на тайле жертвы.
-    let (_, trough) = world.objects().find(|(_, object)| {
-        (object.object_id == 62 || object.object_id == 63)
-            && position_tile([object.position[0], object.position[2]]) == Some(tile)
-    })?;
-    ok_game::world::torture_wheel_upside_down(
-        tile,
-        world.logic_time(),
-        f32::from(world.logic_ticks_per_second()),
-    )
-    .then(|| {
-        (
-            trough.object_id == 62,
-            Position::new(trough.position[0], trough.position[2]),
-        )
-    })
-}
-
 fn category(kwd: &KwdFile, kind: Option<ThingFlag>, id: i32) -> Option<String> {
     let kind = kind?;
     let category = match kind {
@@ -778,11 +727,10 @@ mod tests {
             })].into()),
             ..Default::default()
         };
-        let world = World::new(&kwd, &[]).unwrap();
         let start = event(GameEventType::CasinoDiscoStart).about_room(0, 15, Some((0, 0)));
         let end = event(GameEventType::CasinoDiscoEnd).about_room(0, 15, Some((0, 0)));
-        assert!(sounds_for(&world, &start, &kwd).is_empty());
-        assert!(matches!(sounds_for(&world, &end, &kwd).as_slice(),
+        assert!(sounds_for(None, &start, &kwd).is_empty());
+        assert!(matches!(sounds_for(None, &end, &kwd).as_slice(),
             [EventSound::Clip { event: ROOM_CASINO_DISCO_OVER, .. }]));
     }
 

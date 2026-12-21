@@ -17,7 +17,10 @@ use std::collections::HashSet;
 use ok_assets::kwd::art::{ArtResource, ArtResourceData};
 use ok_assets::kwd::terrain::{terrain_flag, Terrain};
 use ok_assets::kwd::KwdFile;
-use ok_game::world::{TileState, World};
+use ok_game::map_scene_snapshot::MapSceneSnapshot;
+use ok_game::world::TileState;
+#[cfg(test)]
+use ok_game::world::World;
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -111,7 +114,7 @@ pub struct SurfaceVertex {
 ///
 /// Тайл считается «тем же», если совпадает terrain id либо его bridge-terrain
 /// (комната-мост над водой/лавой) равен искомому terrain.
-fn has_same_tile(world: &World, kwd: &KwdFile, x: i32, y: i32, terrain_id: u8) -> bool {
+fn has_same_tile(world: &MapSceneSnapshot, kwd: &KwdFile, x: i32, y: i32, terrain_id: u8) -> bool {
     if x < 0 || y < 0 || x >= world.width as i32 || y >= world.height as i32 {
         return false;
     }
@@ -244,7 +247,7 @@ fn water_quad_pieces(model: &str, neighbours: [bool; 8]) -> Vec<BedPiece> {
 }
 
 /// Порт `WaterConstructor.construct`: куски дна для одного тайла воды/лавы.
-pub fn build_bed(world: &World, kwd: &KwdFile, tile: &TileState, terrain: &Terrain) -> Vec<BedPiece> {
+pub fn build_bed(world: &MapSceneSnapshot, kwd: &KwdFile, tile: &TileState, terrain: &Terrain) -> Vec<BedPiece> {
     let Some(resource) = terrain.complete_resource.as_ref() else {
         return Vec::new();
     };
@@ -286,7 +289,7 @@ pub fn effective_terrain<'a>(kwd: &'a KwdFile, tile: &TileState) -> Option<&'a T
 /// вызывает `handleTop` — то есть строит `WaterConstructor` под комнатой.
 /// Здесь terrain разрешается тем же правилом, поэтому вызов работает и для
 /// обычного тайла воды/лавы, и для тайла комнаты над водой/лавой.
-pub fn build_bed_for_tile(world: &World, kwd: &KwdFile, tile: &TileState) -> Vec<BedPiece> {
+pub fn build_bed_for_tile(world: &MapSceneSnapshot, kwd: &KwdFile, tile: &TileState) -> Vec<BedPiece> {
     let Some(terrain) = effective_terrain(kwd, tile) else {
         return Vec::new();
     };
@@ -297,7 +300,7 @@ pub fn build_bed_for_tile(world: &World, kwd: &KwdFile, tile: &TileState) -> Vec
 }
 
 /// Порт `SingleTileConstructor.isSolidTile`.
-fn is_solid_tile(world: &World, kwd: &KwdFile, x: i32, y: i32) -> bool {
+fn is_solid_tile(world: &MapSceneSnapshot, kwd: &KwdFile, x: i32, y: i32) -> bool {
     if x < 0 || y < 0 || x >= world.width as i32 || y >= world.height as i32 {
         return false;
     }
@@ -338,7 +341,7 @@ pub fn quad_model_name(terrain: &Terrain, owner_id: u8) -> Option<String> {
 /// Порт `SingleQuadConstructor.construct`: 2×2 куска пола/верха terrain
 /// с `CONSTRUCTION_TYPE_QUAD`.
 pub fn build_quad(
-    world: &World,
+    world: &MapSceneSnapshot,
     kwd: &KwdFile,
     tile: &TileState,
     terrain: &Terrain,
@@ -438,14 +441,14 @@ pub fn build_quad(
 /// тайлов с одинаковым эффективным terrain (bridge-terrain заменяет terrain).
 // Match Java's getTerrain(tile) before applying a bridge substrate. A hidden
 // liquid tile may resolve to rock and must not enter the visible lake batch.
-fn surface_terrain_id(world: &World, kwd: &KwdFile, tile: &TileState) -> u8 {
+fn surface_terrain_id(world: &MapSceneSnapshot, kwd: &KwdFile, tile: &TileState) -> u8 {
     let rendered_id = world.render_terrain_id(tile.x, tile.y).unwrap_or(tile.terrain_id);
     kwd.terrain_bridge(tile.bridge, rendered_id)
         .map_or(rendered_id, |terrain| terrain.terrain_id)
 }
 
 fn find_terrain_batch(
-    world: &World,
+    world: &MapSceneSnapshot,
     kwd: &KwdFile,
     p: (u16, u16),
     terrain_id: u8,
@@ -484,7 +487,7 @@ fn find_terrain_batch(
 /// Возвращает квады поверхности для всех связных водоёмов/лавовых озёр
 /// заданного terrain. UV каждого тайла — (0,0)…(1,1), индексы
 /// `3,4,2,2,1,3` (0-based: `2,3,1,1,0,2`).
-pub fn build_surface(world: &World, kwd: &KwdFile, terrain_id: u8) -> Vec<SurfaceVertex> {
+pub fn build_surface(world: &MapSceneSnapshot, kwd: &KwdFile, terrain_id: u8) -> Vec<SurfaceVertex> {
     build_surface_animated(world, kwd, terrain_id, None)
 }
 
@@ -494,7 +497,7 @@ pub fn build_surface(world: &World, kwd: &KwdFile, terrain_id: u8) -> Vec<Surfac
 /// Порт `LavaWaveControl.controlUpdate`: смещение считается для каждой
 /// вершины по её базовым координатам X/Z.
 pub fn build_surface_animated(
-    world: &World,
+    world: &MapSceneSnapshot,
     kwd: &KwdFile,
     terrain_id: u8,
     wave_time: Option<f32>,
@@ -502,7 +505,7 @@ pub fn build_surface_animated(
     let mut visited = HashSet::new();
     let mut vertices = Vec::new();
 
-    for tile in &world.tiles {
+    for tile in world.tiles() {
         // Порт `MapViewController.refreshWaterAndLavaSurfaces` +
         // `findTerrainBatch`: поверхность рисуется и под мостами, когда
         // bridge-terrain заменяет terrain тайла (вода/лава под комнатой).
@@ -583,11 +586,11 @@ mod tests {
             ..KwdFile::default()
         };
         let mut world = World::new(&kwd, &[3]).unwrap();
-        assert_eq!(build_surface(&world, &kwd, WATER).len(), 9 * 6);
+        assert_eq!(build_surface(&MapSceneSnapshot::new(&world, &kwd, 3), &kwd, WATER).len(), 9 * 6);
         world.enable_fog_of_war(&kwd, 3);
-        assert!(build_surface(&world, &kwd, WATER).is_empty());
+        assert!(build_surface(&MapSceneSnapshot::new(&world, &kwd, 3), &kwd, WATER).is_empty());
         world.fog_of_war_mut().unwrap().reveal_script_tiles(&[(1, 1)], true);
-        assert_eq!(build_surface(&world, &kwd, WATER).len(), 6);
+        assert_eq!(build_surface(&MapSceneSnapshot::new(&world, &kwd, 3), &kwd, WATER).len(), 6);
     }
 
     #[test]
@@ -785,7 +788,7 @@ mod tests {
             .as_ref()
             .and_then(|t| t.get(&HERO_LAIR_TERRAIN_ID))
             .expect("terrain");
-        let pieces = build_quad(&world, &kwd, tile, lair);
+        let pieces = build_quad(&MapSceneSnapshot::new(&world, &kwd, 3), &kwd, tile, lair);
         assert_eq!(pieces.len(), 4);
         assert!(
             pieces
@@ -846,7 +849,7 @@ mod tests {
             effective_terrain(&kwd, tile).map(|t| t.terrain_id),
             Some(WATER_TERRAIN)
         );
-        let bed = build_bed_for_tile(&world, &kwd, tile);
+        let bed = build_bed_for_tile(&MapSceneSnapshot::new(&world, &kwd, 3), &kwd, tile);
         assert!(!bed.is_empty());
         assert!(bed.iter().all(|p| p.model.starts_with("Water")), "{bed:?}");
     }
@@ -881,7 +884,7 @@ mod tests {
             effective_terrain(&kwd, tile).map(|t| t.terrain_id),
             Some(3)
         );
-        assert!(!build_bed_for_tile(&world, &kwd, tile).is_empty());
+        assert!(!build_bed_for_tile(&MapSceneSnapshot::new(&world, &kwd, 3), &kwd, tile).is_empty());
     }
 
     #[test]

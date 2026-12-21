@@ -1,12 +1,11 @@
 //! Positional entity sounds that are driven by view state, not GameEvent.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use ok_assets::kwd::{KwdFile, creatures::animation_type as anim};
 use ok_audio::{AudioEngine, Position, SoundHandle};
 use ok_game::{
-    World,
-    movement::position_tile,
-    world::{CreatureCondition, WorldCreatureId},
+    scene_entities::CreatureVisuals,
+    world::{CreatureCondition, RoomInstance, WorldCreatureId},
 };
 
 use crate::creature_view::CreatureViews;
@@ -45,56 +44,60 @@ pub(crate) struct ActivitySound {
 }
 
 impl ActivitySound {
-    pub(crate) fn update(
-        &mut self, dt: f32, views: &CreatureViews, world: &World, kwd: &KwdFile, audio: &AudioEngine,
+    pub(crate) fn update_from(
+        &mut self, dt: f32, views: &CreatureViews, visuals: &CreatureVisuals,
+        rooms: &[RoomInstance], kwd: &KwdFile, audio: &AudioEngine,
+    ) {
+        self.apply_snapshot(dt, views, visuals, rooms, kwd, audio);
+    }
+
+    fn apply_snapshot(
+        &mut self, dt: f32, views: &CreatureViews, visuals: &CreatureVisuals,
+        rooms: &[RoomInstance], kwd: &KwdFile, audio: &impl PositionalAudio,
     ) {
         self.elapsed += f64::from(dt.max(0.0));
         let now = self.elapsed;
         self.creatures.retain(|&id, state| {
-            if world.creature(id).is_some() {
+            if visuals.get(id).is_some() {
                 true
             } else {
                 state.hide(audio);
                 false
             }
         });
+        let request_interval = 1.0 / f64::from(visuals.logic_hz.max(1));
 
-        let hauling: HashSet<WorldCreatureId> = world.creatures().filter_map(|(_, c)| c.hauled_by())
-            .chain(world.creatures().filter_map(|(id, c)| {
-                let carried = c.haul_work()?.object_in_transit()?;
-                world.object(carried).map(|_| id)
-            })).collect();
-        let request_interval = 1.0 / f64::from(world.logic_ticks_per_second().max(1));
-
-        for (id, creature) in world.creatures() {
+        for creature in &visuals.rows {
+            let id = creature.id;
             let subject = kwd.creatures.as_ref().and_then(|defs| defs.get(&creature.creature_id));
             let category = subject.map_or("", |def| def.sound_category.as_str());
-            let tile = position_tile(creature.pose.position);
-            let visible = !creature.hand_carried() && tile.is_some_and(|(x, y)| world.is_visible(x, y));
-            let position = tile.map(|(x, y)| Position::new(f32::from(x), f32::from(y)));
+            let position = creature.visible_tile.filter(|_| !creature.animation.hand_carried)
+                .map(|(x, y)| Position::new(f32::from(x), f32::from(y)));
 
             if let Some(animation) = views.animation(id) {
                 let animation_audio = self.creatures.entry(id).or_default();
-                if let Some(pos) = position.filter(|_| visible) {
+                if let Some(pos) = position {
                     animation_audio.update(audio, category, animation, pos, now);
                 } else {
                     animation_audio.hide(audio);
-                    // Java doesn't play transition sounds just because a hidden creature reappears.
+                    // Reappearance is not a new animation transition.
                     animation_audio.last_animation = Some(animation);
                 }
             }
 
-            if hauling.contains(&id) {
+            if creature.hauling {
                 let voice = self.haulers.entry(id).or_default();
-                if let Some(pos) = position.filter(|_| visible && creature.condition == CreatureCondition::Mobile) {
+                if let Some(pos) = position
+                    .filter(|_| creature.animation.condition == CreatureCondition::Mobile)
+                {
                     voice.update(audio, creature.creature_id, category, pos, now, request_interval);
                 } else {
                     voice.stop(audio);
                 }
             }
         }
-        self.haulers.retain(|id, state| {
-            if hauling.contains(id) && world.creature(*id).is_some() {
+        self.haulers.retain(|&id, state| {
+            if visuals.get(id).is_some_and(|creature| creature.hauling) {
                 true
             } else {
                 state.stop(audio);
@@ -103,8 +106,8 @@ impl ActivitySound {
         });
 
         let definitions = kwd.rooms.as_ref();
-        self.rooms.retain(|&i, _| world.rooms.get(i).is_some_and(|room| !room.destroyed));
-        for (i, room) in world.rooms.iter().enumerate().filter(|(_, room)| !room.destroyed) {
+        self.rooms.retain(|&i, _| rooms.get(i).is_some_and(|room| !room.destroyed));
+        for (i, room) in rooms.iter().enumerate().filter(|(_, room)| !room.destroyed) {
             let Some((x, y)) = room.center() else { continue };
             let Some(def) = definitions.and_then(|defs| defs.get(&room.room_id)) else { continue };
             let category = &def.sound_category;
@@ -259,7 +262,7 @@ fn workshop_delay(rng: &mut u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::{Cell, RefCell};
+    use std::{cell::{Cell, RefCell}, collections::HashSet};
 
     #[derive(Default)]
     struct Audio {
@@ -298,6 +301,49 @@ mod tests {
         state.update(&audio, "IMP", anim::SLEEPING, pos, 1.5);
         assert!(!audio.live(paper));
         assert_eq!(audio.requests.borrow().last(), Some(&0xCE));
+    }
+
+    #[test]
+    fn snapshot_hides_a_carried_load_voice_and_cleans_it_when_the_carrier_goes_away() {
+        use ok_assets::kwd::{
+            creatures::Creature, terrain::Terrain, things::{CreatureThing, KeeperCreature, Thing},
+            BridgeTerrainType, GameMap, KwdFile, LevelInfo, Tile,
+        };
+        let kwd = KwdFile {
+            map: Some(GameMap { width: 1, height: 1, tiles: vec![Tile {
+                terrain_id: 1, player_id: 3, bridge: BridgeTerrainType::None, unknown: 0,
+            }] }),
+            terrain_tiles: Some([(1, Terrain { terrain_id: 1, ..Default::default() })].into()),
+            level: Some(LevelInfo { ticks_per_sec: 20, ..Default::default() }),
+            creatures: Some([(1, Creature {
+                creature_id: 1, sound_category: "IMP".into(), ..Default::default()
+            })].into()),
+            things: Some(vec![Thing::KeeperCreature(KeeperCreature { player_id: 3,
+                base: CreatureThing { creature_id: 1, level: 1, initial_health: 100,
+                    ..Default::default() }, ..Default::default()
+            })]),
+            ..Default::default()
+        };
+        let world = ok_game::World::new(&kwd, &[3]).unwrap();
+        let mut visuals = CreatureVisuals::capture(&world, &kwd);
+        drop(world);
+        let row = &mut visuals.rows[0];
+        let id = row.id;
+        row.hauling = true;
+        let audio = Audio::default();
+        let mut state = ActivitySound::default();
+        let mut views = CreatureViews::default();
+        views.observe_from(&visuals, &kwd);
+        state.apply_snapshot(0.05, &views, &visuals, &[], &kwd, &audio);
+        let handle = state.haulers[&id].handle;
+        assert!(audio.live(handle));
+        visuals.rows[0].visible_tile = None;
+        state.apply_snapshot(0.05, &views, &visuals, &[], &kwd, &audio);
+        assert!(!audio.live(handle));
+        state.apply_snapshot(0.05, &views, &CreatureVisuals::default(), &[], &kwd, &audio);
+        assert!(!state.haulers.contains_key(&id));
+        assert!(!state.creatures.contains_key(&id));
+        assert_eq!(*audio.requests.borrow(), [DRAG]);
     }
 
     #[test]

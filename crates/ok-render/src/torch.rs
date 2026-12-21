@@ -136,7 +136,7 @@ fn has_resource(resource: &Option<ArtResource>) -> bool {
 /// fog-aware `getTerrain` (`World::render_terrain`), а не из сырого тайла.
 fn torch_terrain<'a>(
     kwd: &'a KwdFile,
-    world: &ok_game::World,
+    world: &ok_game::map_scene_snapshot::MapSceneSnapshot,
     x: i32,
     y: i32,
 ) -> Option<&'a Terrain> {
@@ -190,7 +190,7 @@ impl TorchLayout {
 
 /// Порт `AmbienceState.hasTorch`: на полу `p` (не сплошном) есть стена-сосед с
 /// флагом `TORCH`; у комнаты должен быть свой ресурс факела.
-pub fn has_torch(world: &ok_game::World, kwd: &KwdFile, p: (i32, i32)) -> bool {
+pub fn has_torch(world: &ok_game::map_scene_snapshot::MapSceneSnapshot, kwd: &KwdFile, p: (i32, i32)) -> bool {
     let (Ok(px), Ok(py)) = (u16::try_from(p.0), u16::try_from(p.1)) else {
         return false;
     };
@@ -225,8 +225,13 @@ pub fn has_torch(world: &ok_game::World, kwd: &KwdFile, p: (i32, i32)) -> bool {
     false
 }
 
-/// Порт `handleTorch`/`addTorch` для всех тайлов карты.
+/// The CLI diagnostic has its own offline world; only game rendering uses the live projection.
 pub fn build(world: &ok_game::World, kwd: &KwdFile) -> Vec<TorchPlacement> {
+    build_from_snapshot(&ok_game::map_scene_snapshot::MapSceneSnapshot::new(world, kwd, 3), kwd)
+}
+
+/// Порт `handleTorch`/`addTorch` для всех тайлов карты.
+pub fn build_from_snapshot(world: &ok_game::map_scene_snapshot::MapSceneSnapshot, kwd: &KwdFile) -> Vec<TorchPlacement> {
     // Тайл → инстанс комнаты (порт `roomCoordinates`).
     let mut room_by_coord: HashMap<(u16, u16), usize> = HashMap::new();
     for (index, room) in world.rooms.iter().enumerate() {
@@ -236,7 +241,7 @@ pub fn build(world: &ok_game::World, kwd: &KwdFile) -> Vec<TorchPlacement> {
     }
 
     let mut result = Vec::new();
-    for tile in &world.tiles {
+    for tile in world.tiles() {
         // Java: `torchesEnabled && fogOfWarInformation.isExplored(p)` — на
         // неисследованном тайле факела (и света от него) нет.
         if !world.is_explored(tile.x, tile.y) {
